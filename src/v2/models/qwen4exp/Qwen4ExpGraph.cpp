@@ -1380,19 +1380,25 @@ std::string Qwen4ExpGraph::addServingLayerInput(ComputeGraph &graph,const Forwar
         dependency.empty()?std::vector<std::string>{}:std::vector<std::string>{dependency});
     if(config_.grouped_mtp_verifier)
     {
-        const auto &history=histories.front();
-        const auto keep=[&](const char *name,const void *source,BufferId kept,void *state,std::size_t row_bytes,int history_rows) {
-            graph.addNode(prefix+name,std::make_unique<ServingRowHistoryStage>(ServingRowHistoryStage::Params{
-                .device_id=device,.mpi_ctx=mpi_ctx_.get(),.seat=input.servingSeats().front(),.source=source,
-                .kept=tensor(kept).raw_mutable_data(),.history=state,.row_bytes=row_bytes,
-                .rows=static_cast<int>(rows),.history_rows=history_rows}),device);
-            graph.addDependency(prefix+name,terminal);
-            terminal=prefix+name;
-        };
         const auto at=[](auto binding) { return static_cast<std::byte *>(binding.tensor->raw_mutable_data())+binding.byteOffset; };
-        keep("keep_tokens",tokens.data,BufferId::QFN_PLE_RETAINED_TOKENS,at(history.acceptedTokens),sizeof(std::int32_t),2);
-        keep("keep_convolution",at(normalized),BufferId::QFN_PLE_RETAINED_NORMALIZED,at(history.acceptedConvolution),
-            config_.residualWidth()*sizeof(float),9);
+        const auto seats=input.servingSeats();
+        const auto own=rows/seats.size();
+        const auto keep=[&](const char *name,std::size_t request,const void *source,BufferId kept,void *state,std::size_t row_bytes,int history_rows) {
+            const auto node=(seats.size()==1?prefix:prefix+"r"+std::to_string(request)+"_")+name;
+            const auto first=request*own*row_bytes;
+            graph.addNode(node,std::make_unique<ServingRowHistoryStage>(ServingRowHistoryStage::Params{
+                .device_id=device,.mpi_ctx=mpi_ctx_.get(),.seat=seats[request],.source=static_cast<const std::byte *>(source)+first,
+                .kept=static_cast<std::byte *>(tensor(kept).raw_mutable_data())+first,.history=state,.row_bytes=row_bytes,
+                .rows=static_cast<int>(own),.request=static_cast<int>(request),.history_rows=history_rows}),device);
+            graph.addDependency(node,terminal);
+            terminal=node;
+        };
+        for(std::size_t i=0;i<seats.size();++i)
+        {
+            keep("keep_tokens",i,tokens.data,BufferId::QFN_PLE_RETAINED_TOKENS,at(histories[i].acceptedTokens),sizeof(std::int32_t),2);
+            keep("keep_convolution",i,at(normalized),BufferId::QFN_PLE_RETAINED_NORMALIZED,at(histories[i].acceptedConvolution),
+                config_.residualWidth()*sizeof(float),9);
+        }
         return terminal;
     }
     const auto each=rows/histories.size();
@@ -1453,15 +1459,22 @@ std::string Qwen4ExpGraph::addServingAttention(ComputeGraph &graph,const Attenti
     if(!config_.grouped_mtp_verifier)return node;
     constexpr std::size_t kKeyBytes=qwen4exp::QwenSparseIndexDim*sizeof(float);
     const auto candidates=static_cast<std::size_t>(resolveMTPRetainedTargetQueryRows(config_.mtp));
-    const auto keep=binding.prefix+"keep_index_keys";
-    graph.addNode(keep,std::make_unique<ServingRowHistoryStage>(ServingRowHistoryStage::Params{
-        .device_id=binding.device,.mpi_ctx=mpi_ctx_.get(),.seat=seats.front(),.source=tensor(BufferId::QFN_QSA_RAW_KEY).raw_data(),
-        .kept=static_cast<std::byte *>(tensor(BufferId::QFN_QSA_CANDIDATE_RAW_KEYS).raw_mutable_data())+
-            static_cast<std::size_t>(sparse)*candidates*kKeyBytes,
-        .history=tensor(BufferId::QFN_QSA_PARTIAL_KEYS).mutable_data()+partialKeysOffset(sparse,seats.front()->slot()),
-        .row_bytes=kKeyBytes,.rows=binding.queryRows,.history_rows=qwen4exp::QwenSparsePool,.groups=true}),binding.device);
-    graph.addDependency(keep,node);
-    return keep;
+    std::string ready_state=node;
+    for(std::size_t i=0;i<seats.size();++i)
+    {
+        const auto keep=binding.prefix+(seats.size()==1?std::string{}:"r"+std::to_string(i)+"_")+"keep_index_keys";
+        const auto first=i*static_cast<std::size_t>(rows)*kKeyBytes;
+        graph.addNode(keep,std::make_unique<ServingRowHistoryStage>(ServingRowHistoryStage::Params{
+            .device_id=binding.device,.mpi_ctx=mpi_ctx_.get(),.seat=seats[i],
+            .source=static_cast<const std::byte *>(tensor(BufferId::QFN_QSA_RAW_KEY).raw_data())+first,
+            .kept=static_cast<std::byte *>(tensor(BufferId::QFN_QSA_CANDIDATE_RAW_KEYS).raw_mutable_data())+
+                static_cast<std::size_t>(sparse)*candidates*kKeyBytes+first,
+            .history=tensor(BufferId::QFN_QSA_PARTIAL_KEYS).mutable_data()+partialKeysOffset(sparse,seats[i]->slot()),
+            .row_bytes=kKeyBytes,.rows=rows,.request=static_cast<int>(i),.history_rows=qwen4exp::QwenSparsePool,.groups=true}),binding.device);
+        graph.addDependency(keep,ready_state);
+        ready_state=keep;
+    }
+    return ready_state;
 }
 std::string Qwen4ExpGraph::addModelAttentionPreparation(ComputeGraph &graph,const AttentionConsumerBinding &binding)
 {

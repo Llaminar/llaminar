@@ -140,7 +140,7 @@ public:
         instance_ = make(options_.frames, kLayers, PagedKVPageRole::Main);
         EXPECT_EQ(instance_->pool().geometry().page.bytes(), kFrameBytes);
         if (options_.mtp)
-            shifted_ = make(options_.frames + pooledShiftedSpareFrames(options_.prompts), 1, PagedKVPageRole::Shifted);
+            shifted_ = make(options_.frames + pooledShiftedSpareFrames(options_.seats, options_.prompts - options_.seats), 1, PagedKVPageRole::Shifted);
         owner_ = std::make_unique<PooledServingSlotOwner>(*instance_, options_.seats, options_.prompts, options_.reuse,
             shifted_ ? &*shifted_ : nullptr, testClock);
         if (options_.mtp)

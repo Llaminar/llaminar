@@ -236,7 +236,7 @@ std::optional<PackedCPUServingRolePlans> planPackedCPUServingRoles(const PackedC
             auto main = plan_role(main_limit, PagedKVPageRole::Main);
             if (!main || main->total_bytes > limit) return std::nullopt;
             auto shifted = plan_role(limit - main->total_bytes, PagedKVPageRole::Shifted, main->idle_prefixes);
-            const auto needed = main->pool_geometry.frames + pooledShiftedSpareFrames(count + main->idle_prefixes);
+            const auto needed = main->pool_geometry.frames + pooledShiftedSpareFrames(count, main->idle_prefixes);
             if (!shifted || shifted->pool_geometry.frames < needed) return std::nullopt;
             return PackedCPUServingRolePlans{.main = std::move(*main), .shifted = std::move(*shifted)};
         };

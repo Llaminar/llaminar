@@ -1097,13 +1097,16 @@ namespace llaminar2
         if (verifier_state_capture_ && shared_slots_ &&
             byteRangesOverlap(state,static_cast<size_t>(layout.floats())*sizeof(float),shared_slots_,shared_slot_floats_*sizeof(float))) return false;
         // Serving rows: each request advances its own persistent slot state in
-        // place; there is no request bank and no request-zero mirror.
+        // place, or leaves it alone while the states after its rows are kept.
+        // There is no request bank and no request-zero mirror.
         const std::vector<float *> *row_states = serving_row_states_;
         if (row_states)
         {
-            if (verifier_state_capture_ || static_cast<int>(row_states->size()) != request_count) return false;
+            if (static_cast<int>(row_states->size()) != request_count) return false;
             for (float *slot_state : *row_states)
-                if (!slot_state || !layout.valid(slot_state)) return false;
+                if (!slot_state || !layout.valid(slot_state) || (shared_slots_ && verifier_state_capture_ &&
+                    byteRangesOverlap(slot_state, static_cast<size_t>(layout.floats())*sizeof(float), shared_slots_, shared_slot_floats_*sizeof(float))))
+                    return false;
         }
         else
         {

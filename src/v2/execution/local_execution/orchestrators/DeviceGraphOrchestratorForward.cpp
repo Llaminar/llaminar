@@ -650,7 +650,7 @@ namespace llaminar2
             if (compute_all_position_logits_ &&
                 compute_row_indexed_all_position_logits_)
             {
-                if (batch_size > 1 &&
+                if (batch_size > 1 && !pooled_verifier_forward_ &&
                     !pending_mtp_spec_verifier_input_plan_ &&
                     request_batched_prefill_logits_row_count_ <= 0)
                 {
@@ -823,9 +823,9 @@ namespace llaminar2
         if (pooled_attached)
         {
             if ((pooled_kv_binding_ && !pooled_kv_binding_group_.empty()) ||
-                (!pooled_kv_binding_group_.empty() && seq_len != 1))
+                (!pooled_kv_binding_group_.empty() && seq_len != 1 && !pooled_verifier_forward_))
             {
-                LOG_ERROR("[DeviceGraphOrchestrator] Packed KV requires one seat per compact decoder row");
+                LOG_ERROR("[DeviceGraphOrchestrator] Packed KV decodes one row per seat");
                 return std::nullopt;
             }
             packed_step.members = pooled_kv_binding_
@@ -839,12 +839,11 @@ namespace llaminar2
             }
             const auto *first = packed_step.members.front();
             // A verifier forward appends every one of its rows (fed token
-            // and proposals) to its single seat; decode groups append one.
+            // and proposals) to each of its seats; decode groups append one.
             const bool verifier = pooled_verifier_forward_;
-            if (verifier && (!pooled_kv_binding_ || !pooled_kv_binding_group_.empty() ||
-                             execution_role != ForwardExecutionRole::GroupedMTPVerifier))
+            if (verifier && execution_role != ForwardExecutionRole::GroupedMTPVerifier)
             {
-                LOG_ERROR("[DeviceGraphOrchestrator] Pooled MTP verifier requires one seat in the verifier role");
+                LOG_ERROR("[DeviceGraphOrchestrator] Pooled MTP verifier requires the verifier role");
                 return std::nullopt;
             }
             const int rows = input.execution_phase == ForwardExecutionPhase::Prefill || verifier ? seq_len : 1;
@@ -936,6 +935,12 @@ namespace llaminar2
         else
         {
             input.sequence_lengths = nullptr;
+        }
+        if (pooled_verifier_forward_ && input.sequence_lengths)
+        {
+            // The stages read them again when the verifier settles, after this forward.
+            serving_verifier_lengths_ = std::move(transaction_request_lengths);
+            input.sequence_lengths = &serving_verifier_lengths_;
         }
         if (execution_role == ForwardExecutionRole::GroupedMTPVerifier &&
             state_.device_id.is_gpu())

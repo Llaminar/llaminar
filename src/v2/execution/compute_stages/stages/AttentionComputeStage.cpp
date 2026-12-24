@@ -341,7 +341,7 @@ namespace llaminar2
         }
     } // namespace
 
-    /** @brief One native read operand and its synchronous borrow per compact decoder row. */
+    /** @brief One native read operand and its synchronous borrow per request. */
     struct AttentionComputeStage::PooledOperands
     {
         explicit PooledOperands(std::size_t rows)
@@ -1050,7 +1050,6 @@ namespace llaminar2
             !params_.Q || !params_.output || params_.pooled_layer < 0 || params_.seq_len <= 0 ||
             params_.head_dim <= 0 || params_.batch_size <= 0 ||
             members.size() != static_cast<std::size_t>(params_.batch_size) ||
-            (grouped && params_.seq_len != 1) ||
             !attention::isValidHeadMapping({params_.n_heads, params_.n_kv_heads,
                 params_.head_start, params_.gqa_n_rep}))
         {
@@ -1108,7 +1107,7 @@ namespace llaminar2
                         for (std::size_t row = 0; row < views.size(); ++row)
                         {
                             const int start = members[row]->position();
-                            if (views[row].rows - start != 1) return false;
+                            if (views[row].rows - start != params_.seq_len) return false;
                             scratch.positions[row] = start;
                         }
                         return in_native_basis([&] {

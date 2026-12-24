@@ -1,6 +1,6 @@
 /**
  * @file ServingMTPWindow.cpp
- * @brief The serving session's MTP decode window: one speculative round per ready request.
+ * @brief The serving session's MTP decode window: one speculative round for every ready request.
  *
  * Ownership. The session owns every request's sampler, law, depth learner,
  * grant, forced tokens and output; the executor (`ServingMTPBinding`) owns
@@ -30,8 +30,8 @@
  * develop's probability-ratio acceptance with residual correction, keyed by
  * the request's resolved seed and logical position.
  *
- * Economy (M1.a): each request's verifier is its own forward. Grouping the
- * verifiers of a step into one ragged forward is the next slice.
+ * Requests share the forwards: step 3 runs for all of them together, and
+ * steps 4 to 6 for all that got the same number of drafts.
  */
 #include "execution/serving/ServingSession.h"
 
@@ -163,162 +163,212 @@ namespace llaminar2
         std::vector<std::vector<int>> verifier_rows;
         for (std::size_t i = 0; i < rows.size(); ++i)
             verifier_rows.emplace_back(static_cast<std::size_t>(depths[i]) + 1, rows_[rows[i]].last_token);
-        const auto order = planRows(rows, verifier_rows);
-
-        std::vector<int32_t> drafts;
-        std::vector<int32_t> verifier;
-        std::vector<std::vector<SamplingDistributionEntry>> draft_distributions;
-        for (const std::size_t index : order)
+        const std::size_t vocab = static_cast<std::size_t>(vocab_);
+        struct Round
         {
-            if (index >= rows.size())
-                continue;
-            const std::size_t r = rows[index];
-            Row &row = rows_[r];
-            const int planned = depths[index];
-            const int base = row.cached_tokens; // KV length P before the fed token
-            const int32_t fed = row.last_token;
-            const MTPLaw law = row.mtp.law;
-            const SamplingParams &params = row.request.sampling;
-            const std::size_t vocab = static_cast<std::size_t>(vocab_);
+            std::size_t r;     ///< Its row of the session.
+            int planned, base; ///< Depth asked for, and KV length P before the fed token.
+            std::vector<int32_t> drafts;
+            std::vector<std::vector<SamplingDistributionEntry>> distributions; ///< Of the drafts, for rejection.
+        };
+        std::vector<Round> rounds;
+        for (const std::size_t index : planRows(rows, verifier_rows))
+            if (index < rows.size())
+                rounds.push_back({.r = rows[index], .planned = depths[index], .base = rows_[rows[index]].cached_tokens});
+        if (rounds.empty())
+            return true;
 
-            // 3. Proposals, chosen by the request's law from the predictor.
-            draft_distributions.assign(law == MTPLaw::Rejection ? static_cast<std::size_t>(planned) : 0u, {});
-            auto &learner = *row.mtp.learner;
-            const bool per_draft = decidesPerDraft(learner);
-            const ServingDraftSelector select = [&](int j, std::span<const float> logits) -> ServingDraft {
-                const bool more = !per_draft || learner.afterDraftHop(j, draftConfidence(logits));
-                if (law == MTPLaw::Greedy)
-                    return {argmax(logits), more};
-                // Draft j proposes the token decided at position P + j + 1:
-                // the serial sample threshold of that position.
-                auto distribution = row.sampler.compute_distribution(logits.data(), vocab, params);
-                const auto drafted = sampleMTPDistributionWithThreshold(
-                    distribution, keyedThreshold(params, base + j + 1, MTPDraw::Sample));
-                if (law == MTPLaw::Rejection)
-                    draft_distributions[static_cast<std::size_t>(j)] = std::move(distribution);
-                return {drafted, more};
-            };
-            learner.beginDraftTransaction();
-            if (!mtp.proposeServingDrafts(row.slot, fed, planned, select, drafts) ||
-                drafts.empty() || drafts.size() > static_cast<std::size_t>(planned))
-                return false;
-            const int depth = static_cast<int>(drafts.size());
+        // 3. Proposals, chosen by each request's law from the predictor.
+        std::vector<ServingDraftRequest> requests;
+        for (auto &round : rounds)
+        {
+            Row &row = rows_[round.r];
+            if (row.mtp.law == MTPLaw::Rejection) round.distributions.resize(static_cast<std::size_t>(round.planned));
+            row.mtp.learner->beginDraftTransaction();
+            const bool per_draft = decidesPerDraft(*row.mtp.learner);
+            requests.push_back({.slot = row.slot, .fed_token = row.last_token, .depth = round.planned,
+                .select = [&round, &row, per_draft, vocab](int j, std::span<const float> logits) -> ServingDraft {
+                    const bool more = !per_draft || row.mtp.learner->afterDraftHop(j, draftConfidence(logits));
+                    if (row.mtp.law == MTPLaw::Greedy)
+                        return {argmax(logits), more};
+                    // Draft j proposes the token decided at position P + j + 1:
+                    // the serial sample threshold of that position.
+                    const SamplingParams &params = row.request.sampling;
+                    auto distribution = row.sampler.compute_distribution(logits.data(), vocab, params);
+                    const auto drafted = sampleMTPDistributionWithThreshold(
+                        distribution, keyedThreshold(params, round.base + j + 1, MTPDraw::Sample));
+                    if (row.mtp.law == MTPLaw::Rejection)
+                        round.distributions[static_cast<std::size_t>(j)] = std::move(distribution);
+                    return {drafted, more};
+                }, .drafts = &round.drafts});
+        }
+        if (!mtp.proposeServingDrafts(requests) || !std::ranges::all_of(rounds, [](const Round &round) {
+                return !round.drafts.empty() && round.drafts.size() <= static_cast<std::size_t>(round.planned); }))
+            return false;
 
+        // Requests with the same number of drafts share a verifier.
+        std::map<std::size_t, std::vector<Round *>> by_drafts;
+        for (auto &round : rounds) by_drafts[round.drafts.size()].push_back(&round);
+        for (auto &[count, group] : by_drafts)
+        {
             // 4. Verifier rows: the fed token, then the drafts.
-            verifier.assign(1, fed);
-            verifier.insert(verifier.end(), drafts.begin(), drafts.end());
-            if (!mtp.forwardServingVerifier(row.slot, verifier))
+            for (bool submitted = false; !submitted && !group.empty();)
             {
+                std::vector<int> slots;
+                std::vector<int32_t> tokens;
+                for (const auto *round : group)
+                {
+                    slots.push_back(rows_[round->r].slot);
+                    tokens.push_back(rows_[round->r].last_token);
+                    tokens.insert(tokens.end(), round->drafts.begin(), round->drafts.end());
+                }
+                submitted = mtp.forwardServingVerifier(slots, tokens);
+                if (submitted) break;
                 if (!mtp.servingVerifierRefusedBeforeSubmission())
                     return false;
-                // Pool pressure before anything was submitted: only this
-                // request fails; its peers keep their state.
-                channels.finish[r] = ServingFinishReason::Error;
-                channels.finish_error[r] = executor_.servingRowError().empty()
+                // Pool pressure before anything was submitted: the newest
+                // request fails; its peers keep their state and their drafts.
+                const auto newest = std::ranges::max_element(group, {}, &Round::r);
+                channels.finish[(*newest)->r] = ServingFinishReason::Error;
+                channels.finish_error[(*newest)->r] = executor_.servingRowError().empty()
                     ? std::string("pooled KV pool is out of frames for this MTP round")
                     : executor_.servingRowError();
                 PerfStatsCollector::addCounter("serving", "pool_step_refusals", 1.0, "serving_rows", "cpu");
+                group.erase(newest);
+            }
+            if (group.empty())
                 continue;
-            }
-            row.needs_feed = false;
 
-            // 5. Decide each verifier row as serial decode would.
-            int published = 0; // verifier rows whose token is history (fed + accepted drafts)
-            int decided = 0;
-            auto &rounds = row.mtp.rounds;
-            const auto rejected_before = rounds.summary.rejected_tokens;
-            const auto windows_before = learner.stats().windows;
-            for (int j = 0; j <= depth; ++j)
+            // 5. Decide every row as serial decode would.
+            std::vector<RoundDecision> decisions;
+            std::vector<int> published;
+            for (std::size_t i = 0; i < group.size(); ++i)
             {
-                const float *logits = mtp.servingVerifierLogits(j);
-                if (!logits)
+                const auto &round = *group[i];
+                const auto decision = decideMTPRound(round.r, round.base, round.drafts, round.distributions, channels,
+                    [&](int j) { return mtp.servingVerifierLogits(static_cast<int>(i), j); });
+                if (!decision)
                     return false;
-                published = j + 1;
-                row.cached_tokens = base + j + 1;
-                std::copy(logits, logits + vocab, decisionLogits(row.slot));
-                row.has_logits = true;
-                if (row.forced.empty() && row.request.paced && row.grant <= 0)
-                    break; // the decision waits for a grant, its logits retained
-                std::optional<int32_t> token;
-                bool accepted = false;
-                if (law == MTPLaw::Rejection && j < depth && row.forced.empty())
-                {
-                    const auto target = row.sampler.compute_distribution(logits, vocab, params);
-                    const auto result = sampleMTPRejectionRowFromDistributions(target,
-                        draft_distributions[static_cast<std::size_t>(j)], drafts[static_cast<std::size_t>(j)],
-                        keyedThreshold(params, base + j + 1, MTPDraw::Accept),
-                        keyedThreshold(params, base + j + 1, MTPDraw::Residual));
-                    if (!result.ok)
-                        return false;
-                    token = result.token;
-                    accepted = result.accepted;
-                }
-                // The one serial decision (forced, grant, stop, length); the
-                // rejection law supplies its token in place of the draw.
-                auto &event = channels.event_of(row);
-                const auto ended = decideRow(row, decisionLogits(row.slot), event, token);
-                const int32_t committed = event.tokens.back();
-                if (ended != ServingFinishReason::None)
-                    channels.finish[r] = ended;
-                ++decided;
-                if (law != MTPLaw::Rejection)
-                    accepted = j < depth && committed == drafts[static_cast<std::size_t>(j)];
-                if (law != MTPLaw::Greedy && j < depth)
-                {
-                    ++rounds.summary.stochastic_accept_tests;
-                    ++(accepted ? rounds.summary.stochastic_accepts : rounds.summary.stochastic_residual_samples);
-                }
-                else if (law != MTPLaw::Greedy)
-                    ++rounds.summary.stochastic_terminal_samples;
-                if (channels.finish[r] != ServingFinishReason::None || !accepted)
-                    break;
-                // The committed token is draft j, already in verifier row j + 1.
-                row.needs_feed = false;
+                decisions.push_back(*decision);
+                published.push_back(decision->published);
             }
 
-            // 6. History: the fed token and the accepted drafts, together.
-            if (!mtp.settleServingVerifier(row.slot, published))
+            // 6. History: the fed tokens and the accepted drafts, together.
+            if (!mtp.settleServingVerifier(published))
                 return false;
-            const int accepted_drafts = published - 1;
-            ++rounds.verifier_runs;
-            rounds.verifier_tokens += verifier.size();
-            rounds.summary.draft_steps += drafts.size();
-            rounds.summary.accepted_tokens += static_cast<std::uint64_t>(accepted_drafts);
-            // A round is rejected when a draft is wrong, not when the request ended or has to wait.
-            if (accepted_drafts < depth && decided == published && channels.finish[r] == ServingFinishReason::None)
-            {
-                ++rounds.summary.rejected_tokens;
-                ++rounds.summary.rollbacks;
-            }
-            if (decided > 0)
-            {
-                MTPPublicationWitness publication;
-                if (MTPPublicationWitness::fromCounts(1 + decided, 1, published,
-                        channels.finish[r] == ServingFinishReason::Stop, &publication))
-                {
-                    const int requested = learner.requestedDepthForStep();
-                    learner.recordStep(MTPDepthObservation{
-                        .requested_depth = requested,
-                        .effective_depth = depth,
-                        .accepted_speculative_prefix = accepted_drafts,
-                        .budget_limited = planned < requested,
-                        .rollback = accepted_drafts < depth,
-                        .newly_emitted_tokens = publication.newlyEmittedTokens(),
-                        .publication = publication,
-                    });
-                }
-            }
-            // The names that server certification looks for on every backend.
-            const auto counted = [](const char *name, std::size_t value) {
-                if (value) PerfStatsCollector::addCounter("mtp", name, static_cast<double>(value), "decode", "cpu");
-            };
-            counted("verifier_runs", 1);
-            counted("verifier_tokens", verifier.size());
-            counted("draft_steps", drafts.size());
-            counted("accepted_tokens", static_cast<std::size_t>(accepted_drafts));
-            counted("rejected_tokens", rounds.summary.rejected_tokens - rejected_before);
-            counted("depth_policy_windows", learner.stats().windows - windows_before);
+            for (std::size_t i = 0; i < group.size(); ++i)
+                recordMTPRound(group[i]->r, group[i]->planned, static_cast<int>(count), decisions[i], channels);
         }
         return true;
+    }
+
+    std::optional<ServingSession::RoundDecision> ServingSession::decideMTPRound(std::size_t r, int base,
+        const std::vector<int32_t> &drafts, const std::vector<std::vector<SamplingDistributionEntry>> &distributions,
+        MTPStepChannels &channels, const std::function<const float *(int)> &logits_of)
+    {
+        Row &row = rows_[r];
+        row.needs_feed = false;
+        const MTPLaw law = row.mtp.law;
+        const SamplingParams &params = row.request.sampling;
+        const std::size_t vocab = static_cast<std::size_t>(vocab_);
+        const int depth = static_cast<int>(drafts.size());
+        auto &summary = row.mtp.rounds.summary;
+        RoundDecision round;
+        for (int j = 0; j <= depth; ++j)
+        {
+            const float *logits = logits_of(j);
+            if (!logits)
+                return std::nullopt;
+            round.published = j + 1;
+            row.cached_tokens = base + j + 1;
+            std::copy(logits, logits + vocab, decisionLogits(row.slot));
+            row.has_logits = true;
+            if (row.forced.empty() && row.request.paced && row.grant <= 0)
+                break; // the decision waits for a grant, its logits retained
+            std::optional<int32_t> token;
+            bool accepted = false;
+            if (law == MTPLaw::Rejection && j < depth && row.forced.empty())
+            {
+                const auto target = row.sampler.compute_distribution(logits, vocab, params);
+                const auto result = sampleMTPRejectionRowFromDistributions(target,
+                    distributions[static_cast<std::size_t>(j)], drafts[static_cast<std::size_t>(j)],
+                    keyedThreshold(params, base + j + 1, MTPDraw::Accept),
+                    keyedThreshold(params, base + j + 1, MTPDraw::Residual));
+                if (!result.ok)
+                    return std::nullopt;
+                token = result.token;
+                accepted = result.accepted;
+            }
+            // The one serial decision (forced, grant, stop, length); the
+            // rejection law supplies its token in place of the draw.
+            auto &event = channels.event_of(row);
+            const auto ended = decideRow(row, decisionLogits(row.slot), event, token);
+            const int32_t committed = event.tokens.back();
+            if (ended != ServingFinishReason::None)
+                channels.finish[r] = ended;
+            ++round.decided;
+            if (law != MTPLaw::Rejection)
+                accepted = j < depth && committed == drafts[static_cast<std::size_t>(j)];
+            if (law != MTPLaw::Greedy && j < depth)
+            {
+                ++summary.stochastic_accept_tests;
+                ++(accepted ? summary.stochastic_accepts : summary.stochastic_residual_samples);
+            }
+            else if (law != MTPLaw::Greedy)
+                ++summary.stochastic_terminal_samples;
+            if (channels.finish[r] != ServingFinishReason::None || !accepted)
+                break;
+            // The committed token is draft j, already in verifier row j + 1.
+            row.needs_feed = false;
+        }
+        return round;
+    }
+
+    void ServingSession::recordMTPRound(std::size_t r, int planned, int depth, const RoundDecision &round,
+                                        const MTPStepChannels &channels)
+    {
+        auto &mtp = rows_[r].mtp;
+        auto &rounds = mtp.rounds;
+        auto &learner = *mtp.learner;
+        const int accepted_drafts = round.published - 1;
+        const int tokens = depth + 1;
+        const auto windows_before = learner.stats().windows;
+        ++rounds.verifier_runs;
+        rounds.verifier_tokens += static_cast<std::uint64_t>(tokens);
+        rounds.summary.draft_steps += static_cast<std::uint64_t>(depth);
+        rounds.summary.accepted_tokens += static_cast<std::uint64_t>(accepted_drafts);
+        // A round is rejected when a draft is wrong, not when the request ended or has to wait.
+        const bool rejected = accepted_drafts < depth && round.decided == round.published &&
+            channels.finish[r] == ServingFinishReason::None;
+        if (rejected)
+        {
+            ++rounds.summary.rejected_tokens;
+            ++rounds.summary.rollbacks;
+        }
+        if (MTPPublicationWitness publication; round.decided > 0 &&
+            MTPPublicationWitness::fromCounts(1 + round.decided, 1, round.published,
+                channels.finish[r] == ServingFinishReason::Stop, &publication))
+        {
+            const int requested = learner.requestedDepthForStep();
+            learner.recordStep(MTPDepthObservation{
+                .requested_depth = requested,
+                .effective_depth = depth,
+                .accepted_speculative_prefix = accepted_drafts,
+                .budget_limited = planned < requested,
+                .rollback = accepted_drafts < depth,
+                .newly_emitted_tokens = publication.newlyEmittedTokens(),
+                .publication = publication,
+            });
+        }
+        // The names that server certification looks for on every backend.
+        const auto counted = [](const char *name, std::size_t value) {
+            if (value) PerfStatsCollector::addCounter("mtp", name, static_cast<double>(value), "decode", "cpu");
+        };
+        counted("verifier_runs", 1);
+        counted("verifier_tokens", static_cast<std::size_t>(tokens));
+        counted("draft_steps", static_cast<std::size_t>(depth));
+        counted("accepted_tokens", static_cast<std::size_t>(accepted_drafts));
+        counted("rejected_tokens", rejected);
+        counted("depth_policy_windows", learner.stats().windows - windows_before);
     }
 } // namespace llaminar2

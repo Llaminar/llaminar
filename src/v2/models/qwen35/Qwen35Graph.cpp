@@ -1343,10 +1343,11 @@ namespace llaminar2
          * capture-address bank alive, so append-only workspace growth retains
          * both allocations and can exhaust an otherwise healthy GPU.
          */
+        // A serving verifier on CPU has as many requests as got the same number of drafts.
         const int verifier_state_capture_rows =
-            verifier_state_capture_supported
-                ? resolveMTPMaxTargetQueryRows(config_.mtp)
-                : 0;
+            !verifier_state_capture_supported ? 0
+            : device.is_cpu() ? batch_size * (resolveMTPMaximumDraftDepth(config_.mtp) + 1)
+                              : resolveMTPMaxTargetQueryRows(config_.mtp);
         const bool force_decode_equivalent_gdn_verifier_prefill =
             config_.usesMTPGroupedDecodeEquivalentRows() &&
             (device.is_cpu() || device.is_cuda() || device.is_rocm()) &&

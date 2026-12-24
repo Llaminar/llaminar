@@ -16,7 +16,7 @@ ServingRowHistoryStage::ServingRowHistoryStage(Params params)
       destination_{params.history, params.row_bytes * static_cast<std::size_t>(std::max(0, params.history_rows))}
 {
     const auto &p = params_;
-    if (!p.device_id.is_cpu() || !p.seat || !p.source || !p.kept || !p.history || !p.row_bytes || p.rows <= 0 || p.history_rows <= 0)
+    if (!p.device_id.is_cpu() || !p.seat || !p.source || !p.kept || !p.history || !p.row_bytes || p.rows <= 0 || p.history_rows <= 0 || p.request < 0)
         throw std::invalid_argument("The history of a serving request needs CPU rows and a seat");
 }
 
@@ -30,13 +30,28 @@ bool ServingRowHistoryStage::execute(IDeviceContext *)
 CPUVerifierStateRestorePlan ServingRowHistoryStage::planCPUVerifierStateRestoreRow(int row)
 {
     if (row < 0) return {.status = CPUVerifierStateRestorePlanStatus::NoOp};
-    if (row >= params_.rows || position_ < 0) return {.status = CPUVerifierStateRestorePlanStatus::Invalid};
+    row -= params_.request * params_.rows;
+    if (row < 0 || row >= params_.rows || position_ < 0) return {.status = CPUVerifierStateRestorePlanStatus::Invalid};
     return {.status = CPUVerifierStateRestorePlanStatus::Ready, .kind = CPUVerifierStateRestorePlanKind::NativeAcceptedPrefixCommit,
         .native_destinations = {&destination_, 1}};
 }
 
+bool ServingRowHistoryStage::planCPUVerifierStateRestoreRows(const int *rows, int requests, std::vector<CPUVerifierStateRestorePlan> &plans)
+{
+    if (!rows || params_.request >= requests) return false;
+    plans.push_back(planCPUVerifierStateRestoreRow(rows[params_.request]));
+    return plans.back().status != CPUVerifierStateRestorePlanStatus::Invalid;
+}
+
+bool ServingRowHistoryStage::restoreVerifierStateCaptureRows(const int *rows, int requests, void *stream)
+{
+    if (!rows || params_.request >= requests) return false;
+    return rows[params_.request] < 0 || restoreVerifierStateCaptureRow(rows[params_.request], stream);
+}
+
 bool ServingRowHistoryStage::restoreVerifierStateCaptureRow(int row, void *)
 {
+    row -= params_.request * params_.rows;
     if (row < 0 || row >= params_.rows || position_ < 0) return false;
     const int accepted = row + 1;
     // The old rows of the history, followed by the accepted ones, minus those that are no longer needed.

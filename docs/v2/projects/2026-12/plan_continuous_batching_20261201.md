@@ -62,6 +62,7 @@ Target for every row: the new system, and the other paths deleted (design
 | Server with two MPI ranks on one CPU node, on the old path: ten requests at once, an abandoned stream, 45 requests at once | Output equals each request alone; the rank keeps serving; 34 answers and 11 times 503 |
 | Throughput with 1 to 16 clients at `209ba82e1`, against the pool as it was at `e2c1079ed` (llama-benchy, Qwen2.5-0.5B) | 0.98 to 1.02 times the output rate, lower median time to first token at every level |
 | The same at `3d309b416` (grouped rows computed as if alone), against the commit before it | 1.00 to 1.01 times the output rate with one client, 1.09 to 1.23 times with 2 to 16 |
+| MTP with grouped drafts and verifiers, against one forward per request (Qwen3.5-0.8B) | 1.00, 1.10, 1.17 and 1.26 times the output rate with 1, 2, 4 and 8 clients; equal answers |
 
 Not run for case 1, and needed to close it (design §15): x86, native NUMA and
 more than one socket, frozen-history KLD panels, and Release measurements on a
@@ -70,12 +71,20 @@ processes that this container cannot provide.
 
 ### Known gaps of case 1
 
-- An MTP step runs one verifier forward per request, not one grouped forward
-  over the rows of all requests (design §8.5).
-- The graph of a serving forward is rebuilt at every step.
+- MTP does not pay for every model on CPU. With Qwen3.5-0.8B a server decodes
+  29 tokens/s instead of 35 with one client and 37 instead of 59 with eight:
+  fewer than half the drafts are right, and a row costs nearly the same in a
+  group as alone. `--no-mtp` turns it off. Larger models are not measured.
+- The predictor of Qwen4exp drafts for one request at a time. Its verifiers
+  are grouped.
+- The graph of a serving forward is rebuilt at every step. This takes 0.8 ms,
+  3 % of a step of Qwen3.5-0.8B with one client and 1 % with eight.
 - Encoding an image on the host stops the other requests while it runs.
-- For models whose wide projections stay in floating point it is not proved
-  that a prompt gives the same bytes at every split.
+- With FP32 weights the last bits of the logits depend on where a prompt is
+  split, because BLAS chooses its blocks by the number of rows. A reused prefix
+  can therefore give other bytes than a cold prompt. All sampled tokens were
+  equal (Qwen2.5-0.5B, widened from FP16). Quantized weights give the same
+  bytes at every split.
 
 ## 2. Steps
 

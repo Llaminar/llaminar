@@ -353,6 +353,27 @@ TEST(ServingRowHistoryStage, KeepsTheLastAcceptedRows)
     }
 }
 
+/** @test Each request of a verifier takes its own accepted row. */
+TEST(ServingRowHistoryStage, TakesTheRowsOfItsRequest)
+{
+    Pages pages(KVStorageFormat::FP32);
+    const std::vector<std::int32_t> source{10, 11, 12, 20, 21, 22};
+    std::vector<std::int32_t> history{-2, -1}, kept(3);
+    ServingRowHistoryStage second({.device_id = DeviceId::cpu(), .seat = &pages.seat(1), .source = source.data() + 3,
+        .kept = kept.data(), .history = history.data(), .row_bytes = sizeof(std::int32_t), .rows = 3, .request = 1, .history_rows = 2});
+    ASSERT_TRUE(second.execute(nullptr));
+    std::vector<CPUVerifierStateRestorePlan> plans;
+    const int own[]{0, 4}, foreign[]{4, 1};
+    EXPECT_FALSE(second.planCPUVerifierStateRestoreRows(own, 1, plans)) << "the request is not in the verifier";
+    EXPECT_FALSE(second.planCPUVerifierStateRestoreRows(foreign, 2, plans)) << "row 1 belongs to the first request";
+    plans.clear();
+    ASSERT_TRUE(second.planCPUVerifierStateRestoreRows(own, 2, plans));
+    ASSERT_EQ(plans.size(), 1u);
+    EXPECT_TRUE(plans.front().ready());
+    ASSERT_TRUE(second.restoreVerifierStateCaptureRows(own, 2, nullptr));
+    EXPECT_EQ(history, (std::vector<std::int32_t>{20, 21}));
+}
+
 INSTANTIATE_TEST_SUITE_P(EveryCodec, PooledSparseServing,
     ::testing::Values(KVStorageFormat::FP32, KVStorageFormat::FP16, KVStorageFormat::Q16_1, KVStorageFormat::Q8_1),
     [](const auto &info) { return std::string(KVStorageFormatName(info.param)); });

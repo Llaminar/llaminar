@@ -1479,8 +1479,7 @@ namespace llaminar2
             return false;
         // A retired seat's staged verifier was withdrawn with its pages; its
         // pending hidden rows never reach the next request.
-        if (serving_verifier_slot_ == slot)
-            serving_verifier_slot_ = -1;
+        std::erase(serving_verifier_slots_, slot);
         if (serving_mtp_state_)
             serving_mtp_state_->resetSeat(slot);
         return true;
@@ -3242,6 +3241,8 @@ namespace llaminar2
         {
             if (rows <= 0 || rows > maximum_rows || !terminal_hidden)
                 return false;
+            // Drafts are one row for each of several requests, all else rows of one request.
+            const int requests = kv_cache_only ? 1 : rows;
 
             const int condition_slot = state_.device_id.is_gpu()
                                            ? mtp_sidecar_capture_layout_
@@ -3283,8 +3284,8 @@ namespace llaminar2
                                            : nullptr,
                 .sequence_lengths = nullptr,
                 .sequence_lengths_device = nullptr,
-                .batch_size = 1,
-                .seq_len = rows,
+                .batch_size = requests,
+                .seq_len = rows / requests,
                 .first_sequence_index = 0,
                 .device_state_publication_stream = publication_stream,
                 .device = state_.device_id,
@@ -3294,7 +3295,7 @@ namespace llaminar2
                 .graph_submission_intent = ForwardGraphSubmissionIntent::WorkspaceDeclaration,
             };
 
-            input.pooled_kv = pooled_shifted_binding_;
+            if (!pooled_shifted_seats_.empty()) input.pooled_kv = pooled_shifted_seats_.front();
             ComputeGraph sidecar = graph_builder_->buildMTPGraph(
                 0,
                 bindings.mtp.depths[0],
@@ -3320,15 +3321,17 @@ namespace llaminar2
          * different terminal-hidden owners. Declare both because BufferId and
          * stage policy can legitimately select different workspace consumers.
          */
+        const int draft_requests = pooled_shifted_history && !graph_builder_->config().flash_next
+            ? std::min(maximum_rows, state_.batch_size) : 1;
         if (!append_sidecar(
                 MTPSidecarCaptureRole::Full,
-                1,
+                draft_requests,
                 state_.prefix_terminal_hidden.get(),
                 BufferId::PREFIX_TERMINAL_HIDDEN,
                 /*kv_cache_only=*/false) ||
             !append_sidecar(
                 MTPSidecarCaptureRole::Chained,
-                1,
+                draft_requests,
                 output.hidden,
                 BufferId::MTP_HIDDEN,
                 /*kv_cache_only=*/false))
@@ -3447,11 +3450,11 @@ namespace llaminar2
             {
                 owner.setPooledDecodeGroup({});
                 owner.setPooledDecodeBinding(nullptr);
-                owner.pooled_shifted_binding_ = nullptr;
+                owner.pooled_shifted_seats_.clear();
             }
         } detach{*this};
         setPooledDecodeGroup(seats);
-        pooled_shifted_binding_ = shifted;
+        if (shifted) pooled_shifted_seats_ = {shifted};
         return materializeForwardGraphForShape(/*seq_len=*/1, static_cast<int>(seats.size()));
     }
 
@@ -3560,9 +3563,18 @@ namespace llaminar2
         input.moe_overlay_collective_step_id = 0;
         input.device = state_.device_id;
         input.kv_cache = state_.kv_cache.get();
-        // A decode step has a row of every seat; a prompt chunk and a verifier have one seat.
+        // A decode step has a row of every seat, a prompt chunk one seat, a verifier either.
         std::vector<int> seat_slots;
-        const bool serving_seats = !pooled_kv_binding_group_.empty();
+        const auto declared_seats = pooled_kv_binding_group_;
+        const bool serving_seats = !declared_seats.empty();
+        const auto bind_seats = [&](std::size_t count) {
+            const bool single = count == 1;
+            setPooledDecodeGroup(single ? std::vector<PooledKVBlockForward *>{} : declared_seats);
+            setPooledDecodeBinding(single ? declared_seats.front() : nullptr);
+            seat_slots.resize(count);
+            std::iota(seat_slots.begin(), seat_slots.end(), 0);
+            batch_size = static_cast<int>(count);
+        };
         if (serving_seats)
         {
             seat_slots.resize(pooled_kv_binding_group_.size());
@@ -3614,11 +3626,7 @@ namespace llaminar2
 
         if (serving_seats)
         {
-            auto *const seat = pooled_kv_binding_group_.front();
-            setPooledDecodeGroup({});
-            setPooledDecodeBinding(seat);
-            seat_slots.resize(1);
-            batch_size = 1;
+            bind_seats(1);
             input.batch_size = 1;
         }
 
@@ -3897,8 +3905,14 @@ namespace llaminar2
         std::vector<int> grouped_verifier_tokens;
         std::vector<int> grouped_verifier_positions;
         std::vector<int> grouped_verifier_request_lengths;
-        if (retainsMTPGraphCapacity(graph_builder_->config().mtp) &&
-            mtp_max_verifier_rows_ > 1)
+        // The widest one first: a later one leaves its rows in place. One seat stays bound.
+        std::vector<std::size_t> verifier_widths;
+        if (retainsMTPGraphCapacity(graph_builder_->config().mtp) && mtp_max_verifier_rows_ > 1)
+        {
+            if (declared_seats.size() > 1) verifier_widths.push_back(declared_seats.size());
+            verifier_widths.push_back(1);
+        }
+        for (const auto verifier_seats : verifier_widths)
         {
             /*
              * The grouped verifier is a main-model graph, not an MTP sidecar.
@@ -3913,7 +3927,13 @@ namespace llaminar2
              */
             // GPU metadata has exactly the admitted generation R entries,
             // independently of the ordinary/prefill batch passed to this method.
-            ForwardInput grouped_input = groupedVerifierWorkspaceInput(input, mtp_graph_owner_plan_);
+            ForwardInput ordinary_input = input;
+            if (serving_seats)
+            {
+                bind_seats(verifier_seats);
+                ordinary_input.batch_size = batch_size;
+            }
+            ForwardInput grouped_input = groupedVerifierWorkspaceInput(ordinary_input, mtp_graph_owner_plan_);
             const int grouped_requests = grouped_input.batch_size;
             const int grouped_rows = grouped_input.seq_len;
             const int grouped_total_rows = DeviceRequestRowRanges::fullyActiveRequests(

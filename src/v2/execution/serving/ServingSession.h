@@ -292,6 +292,24 @@ namespace llaminar2
          */
         bool runMTPWindow(const std::vector<std::size_t> &rows, const std::vector<int> &depths,
                           MTPStepChannels &channels);
+        /** @brief What a request decided on its verifier rows. */
+        struct RoundDecision
+        {
+            int published = 0; ///< Rows whose token is history: the fed one and the accepted drafts.
+            int decided = 0;   ///< Rows that gave a token.
+        };
+        /**
+         * @brief Decide the verifier rows of one request in order, as serial decode would.
+         * @param base KV length before the fed token.
+         * @param distributions What each draft was drawn from; only for the rejection law.
+         * @param logits_of Logits of one verifier row.
+         * @return Empty when a row has no usable logits.
+         */
+        std::optional<RoundDecision> decideMTPRound(std::size_t r, int base, const std::vector<int32_t> &drafts,
+            const std::vector<std::vector<SamplingDistributionEntry>> &distributions, MTPStepChannels &channels,
+            const std::function<const float *(int)> &logits_of);
+        /** @brief Count a settled round of @p depth drafts and tell the depth learner. */
+        void recordMTPRound(std::size_t r, int planned, int depth, const RoundDecision &round, const MTPStepChannels &channels);
 
         /**
          * @brief Fail all resident and queued requests, seal, and return @p events.

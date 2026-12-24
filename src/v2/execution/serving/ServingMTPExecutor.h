@@ -4,30 +4,31 @@
  *
  * The serving session owns each request's sampler, verification law, depth
  * learner and output; the executor owns the pages and the model arithmetic.
- * One speculative round of a request on seat `s`:
+ * One speculative round of the requests of a step:
  *
- *  1. `proposeServingDrafts(s, fed, depth, select)` pairs the seat's pending
- *     main hidden row with the fed token (the token the session just decided
- *     and will feed next) in the predictor's shifted history, then proposes
- *     up to `depth` drafts. The session's selector chooses every draft from the
+ *  1. `proposeServingDrafts(requests)` pairs each seat's pending main hidden
+ *     row with the fed token (the token the session just decided and will feed
+ *     next) in the predictor's shifted history, then proposes up to `depth`
+ *     drafts for each. The selector of a request chooses every draft from the
  *     predictor logits (argmax, or its law's keyed sample), so proposals
  *     never consume another request's random draws, and it ends the chain when
  *     another draft is not worth its time. Chained proposal rows are
  *     seat-private and withdrawn before return.
- *  2. `forwardServingVerifier(s, rows)` stages `rows` = [fed token, drafts]
- *     on the main history, with every row computed by the serial one-row
- *     decode program, and exposes every row's logits.
+ *  2. `forwardServingVerifier(slots, rows)` stages [fed token, drafts] of
+ *     requests with the same number of drafts on their main histories, with
+ *     every row computed by the serial one-row decode program, and exposes
+ *     every row's logits.
  *  3. The session decides each row exactly as serial decode would, then
- *     `settleServingVerifier(s, accepted_rows)` publishes the fed token and
- *     the accepted drafts as history together; rejected rows never become
- *     history. The last accepted row's hidden state waits for the next round.
+ *     `settleServingVerifier(accepted)` publishes the fed token and the
+ *     accepted drafts as history together; rejected rows never become history.
+ *     The last accepted row's hidden state waits for the next round.
  *
  * Prompt chunks and plain decode rows still enter through
  * `IServingRowExecutor::forwardServingRows`; on an MTP seat the executor also
  * appends the shifted pairs those tokens complete.
  *
- * Each call addresses one seat. The work of one seat never depends on which
- * other seats run, so a request computes the same bytes alone and in company.
+ * Requests share forwards, never rows. A request computes the same bytes alone
+ * and in company.
  */
 #pragma once
 
@@ -56,6 +57,16 @@ namespace llaminar2
      */
     using ServingDraftSelector = std::function<ServingDraft(int depth_index, std::span<const float> mtp_logits)>;
 
+    /** @brief One request that wants drafts. */
+    struct ServingDraftRequest
+    {
+        int slot = -1;                          ///< Serving seat.
+        int32_t fed_token = -1;                 ///< The decided token the verifier will feed first.
+        int depth = 0;                          ///< Most drafts: positive, at most maxServingDraftDepth().
+        ServingDraftSelector select;            ///< Chooses the drafts of this request.
+        std::vector<int32_t> *drafts = nullptr; ///< Receives them: at least one, fewer than depth only when the selector ended the chain.
+    };
+
     /** @brief Seat-addressed MTP rounds on the pooled CPU serving route. */
     class IServingMTPExecutor
     {
@@ -72,41 +83,34 @@ namespace llaminar2
         virtual int maxServingDraftDepth() const = 0;
 
         /**
-         * @brief Pair the fed token with the seat's pending row and propose drafts.
-         * @param slot Serving seat.
-         * @param fed_token The decided token the verifier will feed first.
-         * @param depth Most drafts to propose (positive, at most maxServingDraftDepth()).
-         * @param select The session's draft selector for this request.
-         * @param drafts Receives the proposals: at least one, and fewer than @p depth
-         *        only when the selector ended the chain.
-         * @return False on a model or page failure (the seat is then unusable).
+         * @brief Pair the fed tokens with the pending rows of their seats and propose drafts.
+         * @return False on a model or page failure (the seats are then unusable).
          */
-        virtual bool proposeServingDrafts(int slot, int32_t fed_token, int depth,
-                                          const ServingDraftSelector &select, std::vector<int32_t> &drafts) = 0;
+        virtual bool proposeServingDrafts(std::span<const ServingDraftRequest> requests) = 0;
 
         /**
-         * @brief Tentative verifier forward of one seat.
-         * @param slot Serving seat.
-         * @param rows Fed token followed by the drafts (at most maxServingDraftDepth() + 1 rows).
+         * @brief Tentative verifier forward of one or more seats.
+         * @param slots Serving seats.
+         * @param rows For each seat its fed token followed by its drafts: the same number for
+         *        every seat, at most maxServingDraftDepth() + 1.
          * @return False on a model or page failure; nothing became history.
          */
-        virtual bool forwardServingVerifier(int slot, std::span<const int32_t> rows) = 0;
+        virtual bool forwardServingVerifier(std::span<const int> slots, std::span<const int32_t> rows) = 0;
 
-        /** @return Logits of verifier row @p row of the latest verifier forward, or null. */
-        virtual const float *servingVerifierLogits(int row) const = 0;
+        /** @return Logits of verifier row @p row of the @p request-th seat of the latest verifier forward, or null. */
+        virtual const float *servingVerifierLogits(int request, int row) const = 0;
 
         /**
-         * @brief Publish the fed token and the accepted drafts of the seat's verifier.
-         * @param accepted_rows Fed token plus accepted drafts (1..rows). A request that
-         *        stops instead retires its seat, which withdraws the staged verifier.
+         * @brief Publish the fed tokens and the accepted drafts of the latest verifier.
+         * @param accepted_rows For each of its seats the fed token plus accepted drafts (1..rows).
          * @return False when the accepted rows cannot be published.
          */
-        virtual bool settleServingVerifier(int slot, int accepted_rows) = 0;
+        virtual bool settleServingVerifier(std::span<const int> accepted_rows) = 0;
 
         /**
          * @brief Whether the verifier of the latest forwardServingVerifier() was
-         *        refused before anything was submitted (pool pressure), so the
-         *        seat is unchanged and only that request fails.
+         *        refused before anything was submitted (pool pressure), so its
+         *        seats are unchanged and one of them has to go.
          */
         virtual bool servingVerifierRefusedBeforeSubmission() const = 0;
     };

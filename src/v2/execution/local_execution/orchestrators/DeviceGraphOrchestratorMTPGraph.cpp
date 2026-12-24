@@ -3078,16 +3078,16 @@ namespace llaminar2
         if (!graph_builder_ || (!graph_builder_->config().mtp.enabled &&
             !(materialize_only && retainsMTPGraphCapacity(graph_builder_->config().mtp))))
             return false;
-        // The pooled serving route keeps the shifted history in a pooled
-        // seat bound for this one transaction instead of a ring cache.
-        PooledKVBlockForward *const pooled_shifted = pooled_shifted_binding_;
-        if (pooled_shifted && (!state_.device_id.is_cpu() || materialize_only ||
-                               request_batch != 1 || first_seq_idx != 0))
+        // The pooled serving route keeps the shifted histories in pooled
+        // seats bound for this one transaction instead of a ring cache.
+        const auto &pooled_shifted = pooled_shifted_seats_;
+        if (!pooled_shifted.empty() && (!state_.device_id.is_cpu() || materialize_only ||
+                               static_cast<std::size_t>(request_batch) != pooled_shifted.size() || first_seq_idx != 0))
         {
-            LOG_ERROR("[DeviceGraphOrchestrator] A pooled MTP seat serves one CPU request transaction");
+            LOG_ERROR("[DeviceGraphOrchestrator] A pooled MTP transaction needs one CPU seat per request");
             return false;
         }
-        if (!pooled_shifted && (state_.mtp_kv_caches.empty() || !state_.mtp_kv_caches[0]))
+        if (pooled_shifted.empty() && (state_.mtp_kv_caches.empty() || !state_.mtp_kv_caches[0]))
         {
             LOG_ERROR("[DeviceGraphOrchestrator] MTP sidecar requires an initialized MTP KV cache");
             return false;
@@ -3317,8 +3317,9 @@ namespace llaminar2
         input.draft_token_ids_device =
             use_device_condition_tokens ? condition_token_device : nullptr;
         input.terminal_hidden = terminal_hidden;
-        input.kv_cache = pooled_shifted ? nullptr : state_.mtp_kv_caches[0].get();
-        input.pooled_kv = pooled_shifted;
+        input.kv_cache = pooled_shifted.empty() ? state_.mtp_kv_caches[0].get() : nullptr;
+        if (pooled_shifted.size() == 1) input.pooled_kv = pooled_shifted.front();
+        else if (!pooled_shifted.empty()) input.pooled_kv_group = &pooled_shifted;
         input.position_ids = &position_id;
         input.position_ids_device = effective_position_ids_device;
         input.sequence_lengths = nullptr;
@@ -3366,7 +3367,7 @@ namespace llaminar2
             sidecar_cache.seq_len != token_count ||
             sidecar_cache.batch_size != request_batch ||
             sidecar_cache.first_seq_idx != first_seq_idx ||
-            sidecar_cache.pooled_kv != pooled_shifted;
+            sidecar_cache.pooled_seats != pooled_shifted;
         const bool token_binding_changed =
             sidecar_cache.uses_device_token_ids != use_device_condition_tokens ||
             sidecar_cache.condition_token_slot != condition_token_slot ||
@@ -3430,7 +3431,7 @@ namespace llaminar2
             sidecar_cache.seq_len = token_count;
             sidecar_cache.batch_size = request_batch;
             sidecar_cache.first_seq_idx = first_seq_idx;
-            sidecar_cache.pooled_kv = pooled_shifted;
+            sidecar_cache.pooled_seats = pooled_shifted;
             sidecar_cache.uses_device_token_ids = use_device_condition_tokens;
             sidecar_cache.uses_device_position_ids = use_device_position_ids;
             sidecar_cache.compact_shard_argmax = use_compact_shard_argmax;
@@ -4477,22 +4478,23 @@ namespace llaminar2
 
         const bool has_sidecar_collectives = !sidecar_cache.collective_nodes.empty();
 
-        // A pooled seat's rows are admitted before any stage runs and are
+        // The rows of pooled seats are admitted before any stage runs and are
         // published only after the whole graph completed; any exit between
-        // retires the unpublished transaction.
+        // retires the unpublished transactions.
         struct PooledShiftedTransaction
         {
-            PooledKVBlockForward *seat = nullptr;
-            ~PooledShiftedTransaction() { if (seat) seat->cancel(); }
-        } pooled_transaction;
-        if (pooled_shifted)
+            std::span<PooledKVBlockForward *const> seats;
+            std::size_t prepared = 0;
+            ~PooledShiftedTransaction() { while (prepared) seats[--prepared]->cancel(); }
+        } pooled_transaction{pooled_shifted};
+        for (auto *seat : pooled_shifted)
         {
-            if (!pooled_shifted->prepare(total_rows))
+            if (!seat->prepare(token_count))
             {
                 LOG_ERROR("[DeviceGraphOrchestrator] Pooled MTP shifted rows could not be admitted");
                 return false;
             }
-            pooled_transaction.seat = pooled_shifted;
+            ++pooled_transaction.prepared;
         }
 
         bool ok = false;
@@ -4842,15 +4844,15 @@ namespace llaminar2
                               ? DeviceGraphCaptureController::replayModeName(sidecar_cache.segment_cache)
                               : "plain"}});
         }
-        if (ok && pooled_transaction.seat)
+        if (ok && !pooled_shifted.empty())
         {
-            if (!pooled_shifted->ready())
+            if (!std::ranges::all_of(pooled_shifted, [](const auto *seat) { return seat->ready(); }))
             {
                 LOG_ERROR("[DeviceGraphOrchestrator] Pooled MTP shifted graph left an incomplete layer");
                 return false;
             }
-            pooled_shifted->commit();
-            pooled_transaction.seat = nullptr;
+            for (auto *seat : pooled_shifted) seat->commit();
+            pooled_transaction.prepared = 0;
         }
         if (ok && terminal_hidden_read)
         {

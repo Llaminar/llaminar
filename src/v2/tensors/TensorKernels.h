@@ -2263,11 +2263,11 @@ namespace llaminar2
          * layer is NOT — it would turn the production graph into a row-replay
          * loop crossing the polymorphic dispatch path per request.
          *
-         * @param Q Row-major query tensor `[request_count, q_dim]`.
+         * @param Q Row-major query tensor `[request_count * rows, q_dim]`: the new rows of one request
+         *        after those of the other. Every request has the same number of new rows.
          * @param paged_views One exact pooled paged view per request (distinct
          *        publications; never the same view twice).
-         * @param positions One logical decode position per request (publication
-         *        row count - 1; the publication is the authority).
+         * @param positions Position of the first new row of each request; its view ends with the last one.
          * @param output Row-major output tensor matching @p Q.
          * @return true only when the grouped pooled implementation executed.
          */

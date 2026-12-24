@@ -143,8 +143,8 @@ public:
      * @brief Invoke one grouped kernel with simultaneous staged operands of one layer.
      * @param section The section with K and V of that layer.
      * @param members Exactly the live forwards in projection order.
-     * @param reads Preconstructed graph-local lease cells, one per live row.
-     * @param views Preconstructed graph-local kernel view cells, one per live row.
+     * @param reads Preconstructed graph-local lease cells, one per member.
+     * @param views Preconstructed graph-local kernel view cells, one per member.
      * @param consume Synchronous consumer; the view cells are invalidated before return.
      * @return The kernel result. False or an exception preserves all members' section frontiers.
      */
@@ -155,7 +155,7 @@ public:
     {
         if (members.empty() || members.size() != reads.size() || members.size() != views.size() ||
             !members.front())
-            throw std::invalid_argument("Grouped pooled attention requires one prepared operand per live row");
+            throw std::invalid_argument("Grouped pooled attention requires one prepared operand per member");
         struct ClearOperands
         {
             std::span<PooledKVReadViewLease> reads;
@@ -172,8 +172,8 @@ public:
             auto *member = members[row];
             if (!member || &member->table_ != &first.table_ || &member->pool_ != &first.pool_ ||
                 member->heads_ != first.heads_ || member->dimension_ != first.dimension_ ||
-                member->step_rows_ != 1)
-                throw std::invalid_argument("Grouped pooled attention requires original one-row peer operands");
+                member->step_rows_ != first.step_rows_)
+                throw std::invalid_argument("Grouped pooled attention requires peers with the same number of new rows");
             reads[row] = PooledKVReadViewLease(*member, section);
             views[row] = {.native_handle = &*member->native_view_, .rows = member->native_view_->rows(),
                 .heads = member->heads_, .dimension = member->dimension_, .page_tokens = member->block_,

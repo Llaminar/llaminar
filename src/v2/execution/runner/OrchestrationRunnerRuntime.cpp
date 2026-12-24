@@ -2391,26 +2391,33 @@ namespace llaminar2
                 return runner_.bindServingMTP(seats, state);
             }
             int maxServingDraftDepth() const override { return runner_.maxServingDraftDepth(); }
-            bool proposeServingDrafts(int slot, int32_t fed_token, int depth, const ServingDraftSelector &select,
-                                      std::vector<int32_t> &drafts) override
+            bool proposeServingDrafts(std::span<const ServingDraftRequest> requests) override
             {
-                return runner_.proposeServingDrafts(slot, fed_token, depth, select, drafts);
+                return runner_.proposeServingDrafts(requests);
             }
-            bool forwardServingVerifier(int slot, std::span<const int32_t> rows) override
+            bool forwardServingVerifier(std::span<const int> slots, std::span<const int32_t> rows) override
             {
                 refused_before_submission_ = false;
                 error_.clear();
-                if (!pooled_.hasRoom({slot}, {std::vector<int>(rows.begin(), rows.end())}, error_))
+                const auto each = slots.empty() ? 0u : rows.size() / slots.size();
+                std::vector<std::vector<int>> tokens;
+                for (std::size_t i = 0; i < slots.size(); ++i)
+                    tokens.emplace_back(rows.begin() + static_cast<std::ptrdiff_t>(i * each),
+                                        rows.begin() + static_cast<std::ptrdiff_t>((i + 1) * each));
+                if (!pooled_.hasRoom({slots.begin(), slots.end()}, tokens, error_))
                 {
                     refused_before_submission_ = true;
                     return false;
                 }
-                return runner_.forwardServingVerifier(slot, rows);
+                return runner_.forwardServingVerifier(slots, rows);
             }
-            const float *servingVerifierLogits(int row) const override { return runner_.servingVerifierLogits(row); }
-            bool settleServingVerifier(int slot, int accepted_rows) override
+            const float *servingVerifierLogits(int request, int row) const override
             {
-                return runner_.settleServingVerifier(slot, accepted_rows);
+                return runner_.servingVerifierLogits(request, row);
+            }
+            bool settleServingVerifier(std::span<const int> accepted_rows) override
+            {
+                return runner_.settleServingVerifier(accepted_rows);
             }
             bool servingVerifierRefusedBeforeSubmission() const override { return refused_before_submission_; }
             /** @return Why the pool refused the latest verifier, or empty. */

@@ -945,7 +945,9 @@ namespace llaminar2
         {
             NemoChonkMQADSAMegakernelStage::Params p;
             p.layer_idx = source_layer;
-            if (input.pooled_kv) p.seats = {input.pooled_kv}; // Its pages hold the predictor alone.
+            // Pages of its own hold the predictor alone.
+            if (input.pooled_kv) p.seats = {input.pooled_kv};
+            else if (input.pooled_kv_group) p.seats = *input.pooled_kv_group;
             p.mqa_layer_ordinal = mqa_mtp_ordinal;
             p.device = device;
             p.prepared_store = core_.preparedWeightStore();

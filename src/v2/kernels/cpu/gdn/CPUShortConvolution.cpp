@@ -529,11 +529,12 @@ namespace llaminar2
             verifier_state_capture_rows_ >= seq_len &&
             verifier_state_capture_size_ >= state_floats;
         // Serving rows: each request advances its own persistent slot state in
-        // place; there is no request bank and no request-zero mirror.
+        // place, or a copy of it while the states after its rows are kept.
+        // There is no request bank and no request-zero mirror.
         const std::vector<float *> *row_states = serving_row_states_;
         if (row_states)
         {
-            if (capture_active || static_cast<int>(row_states->size()) != request_count)
+            if (static_cast<int>(row_states->size()) != request_count)
                 return false;
             for (float *slot_state : *row_states)
                 if (!slot_state)
@@ -558,10 +559,12 @@ namespace llaminar2
                     static_cast<size_t>(total_state_floats));
                 effective_states = owned_speculative_state_work_.data();
             }
-            std::memcpy(
-                effective_states,
-                request_state_bank_.data(),
-                static_cast<size_t>(total_state_floats) * sizeof(float));
+            for (int request = 0; request < request_count; ++request)
+                std::memcpy(
+                    effective_states + static_cast<size_t>(request) * state_floats,
+                    row_states ? (*row_states)[static_cast<size_t>(request)]
+                               : request_state_bank_.data() + static_cast<size_t>(request) * state_floats,
+                    state_floats_wide * sizeof(float));
         }
 
         const float *raw_input = input;
@@ -621,8 +624,8 @@ namespace llaminar2
                 const int real_rows = std::clamp(
                     host_request_seq_lens[request], 0, request_seq_len);
                 float *request_state =
-                    row_states ? (*row_states)[static_cast<size_t>(request)]
-                               : effective_states + static_cast<size_t>(request) * state_floats;
+                    effective_states ? effective_states + static_cast<size_t>(request) * state_floats
+                                     : (*row_states)[static_cast<size_t>(request)];
                 alignas(64) float sums[16];
 
                 for (int row = 0; row < real_rows; ++row)

@@ -320,7 +320,7 @@ TEST(PooledKVSpeculation, RolePairPlansAndRefusesCrossRoleUse)
     EXPECT_EQ(roles->shifted->table_geometry.role, PagedKVPageRole::Shifted);
     EXPECT_LE(roles->main.total_bytes + roles->shifted->total_bytes, limits.pool_cap_bytes);
     EXPECT_GE(roles->shifted->pool_geometry.frames,
-        roles->main.pool_geometry.frames + pooledShiftedSpareFrames(kSeats + roles->main.idle_prefixes));
+        roles->main.pool_geometry.frames + pooledShiftedSpareFrames(kSeats, roles->main.idle_prefixes));
     EXPECT_EQ(roles->shifted->idle_prefixes, roles->main.idle_prefixes) << "a prompt is kept in both or in neither";
     EXPECT_TRUE(roles->main.disk && !roles->shifted->disk) << "one store holds both halves of a page";
     EXPECT_EQ(roles->main.pool_geometry.page.sections.size(), 6u);

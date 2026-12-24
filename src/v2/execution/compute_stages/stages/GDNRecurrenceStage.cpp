@@ -844,15 +844,12 @@ namespace llaminar2
         if(params_.device_id.is_gpu() || !rows || requests<=0 || requests!=params_.request_count ||
             !hasVerifierStateCapture() || !ensureVerifierStateCaptureWorkspaceBound())return false;
         if(requests==1)return IComputeStage::planCPUVerifierStateRestoreRows(rows,requests,plans);
-        auto *owner=dynamic_cast<ICPURequestStateBankView *>(params_.kernel);
-        if(!owner || !params_.recurrence_state)return false;
-        const auto bank=owner->cpuRequestStateBankView();
+        const CPUGDNStateLayout layout(params_.n_heads,params_.d_k,params_.d_v);
+        const auto live=cpuRequestStates(params_.serving_row_states,params_.kernel,params_.recurrence_state,requests,layout.floats());
         const auto *capture=cpuVerifierStateCaptureWorkspace();
         const int stride=params_.request_seq_len;
-        const CPUGDNStateLayout layout(params_.n_heads,params_.d_k,params_.d_v);
-        if(!capture || stride<=0 || !bank.contains(requests,bank.stateElements) ||
-            bank.stateElements!=layout.floats() ||
-            verifier_capture_state_size_bound_!=bank.stateElements ||
+        if(!capture || stride<=0 || live.empty() ||
+            verifier_capture_state_size_bound_!=layout.floats() ||
             verifier_capture_rows_bound_%requests ||
             (params_.request_seq_lens_host && params_.request_seq_lens_host->size()!=std::size_t(requests)))return false;
         const int width=verifier_capture_rows_bound_/requests;
@@ -866,9 +863,9 @@ namespace llaminar2
         // destination spans before scattering any accepted state.
         for(int request=0;request<requests;++request) {
             const int row=rows[request];
-            const int live=params_.request_seq_lens_host ? (*params_.request_seq_lens_host)[request] : stride;
+            const int rows_used=params_.request_seq_lens_host ? (*params_.request_seq_lens_host)[request] : stride;
             const auto first=std::int64_t(request)*stride;
-            if(live<0 || live>stride || (row>=0 && (row<first || row>=first+live || row>=verifier_capture_rows_bound_)))return false;
+            if(rows_used<0 || rows_used>stride || (row>=0 && (row<first || row>=first+rows_used || row>=verifier_capture_rows_bound_)))return false;
             if(row<0)continue;
             const int local_row=static_cast<int>(row-first);
             auto *selected=const_cast<float *>(capture)+static_cast<size_t>(request)*request_span;
@@ -877,17 +874,12 @@ namespace llaminar2
                     return false;
             CPUSharedGDNTransaction transaction{
                 .slots=selected,.slot_floats=request_span,.width=width,.requests=1,
-                .live_width=live,.heads=params_.n_heads,.dk=params_.d_k,.dv=params_.d_v,
+                .live_width=rows_used,.heads=params_.n_heads,.dk=params_.d_k,.dv=params_.d_v,
                 .generation_authority=&cpu_capture_generation_,.generation=cpu_capture_generation_};
-            const auto bytes=std::size_t(bank.stateElements)*sizeof(float);
-            auto *destination=bank.storage.data()+std::size_t(request)*bank.stateElements;
-            plans.push_back({.status=CPUVerifierStateRestorePlanStatus::Ready,
-                .destination=destination,.source=selected,.bytes=bytes,
-                .kind=CPUVerifierStateRestorePlanKind::SharedGDNPrefixScatter,
-                .shared_gdn_prefix=CPUSharedGDNAcceptedPrefix{transaction,local_row}});
-            if(request==0 && params_.recurrence_state!=destination)
+            const auto bytes=std::size_t(layout.floats())*sizeof(float);
+            for(auto *destination:live[std::size_t(request)])
                 plans.push_back({.status=CPUVerifierStateRestorePlanStatus::Ready,
-                    .destination=params_.recurrence_state,.source=selected,.bytes=bytes,
+                    .destination=destination,.source=selected,.bytes=bytes,
                     .kind=CPUVerifierStateRestorePlanKind::SharedGDNPrefixScatter,
                     .shared_gdn_prefix=CPUSharedGDNAcceptedPrefix{transaction,local_row}});
         }

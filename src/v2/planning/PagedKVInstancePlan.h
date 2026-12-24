@@ -127,11 +127,15 @@ struct ServingPageContent
  * ends with the first token of the next page. This costs one page per request
  * that starts from a prompt which ends at a page boundary, and one per kept
  * prompt, or two while a newer copy replaces one that is still being written.
- * The drafts of a proposal need two more: they never change the last page of
- * their request, and they can reach the next one.
- * @param prompts Admitted number of prompts, running and cached together.
+ * The drafts of a request need two more: they never change the last page of
+ * their request, and they can reach the next one. All seats draft together.
+ * @param seats Requests that run together.
+ * @param idle Cached prompts that no request runs.
  */
-constexpr std::size_t pooledShiftedSpareFrames(std::size_t prompts) noexcept { return 2 * prompts + 2; }
+constexpr std::size_t pooledShiftedSpareFrames(std::size_t seats, std::size_t idle) noexcept
+{
+    return 2 * (seats + idle) + 2 * seats;
+}
 
 /** @brief The main and MTP-shifted pool instances of one CPU serving participant. */
 struct PackedCPUServingRolePlans

@@ -1071,7 +1071,7 @@ namespace llaminar2
         {
             if (!device.is_cpu() || kv_cache || (pooled && pooled_group) ||
                 (pooled && batch_size != 1) ||
-                (pooled_group && (pooled_group->empty() || seq_len != 1 ||
+                (pooled_group && (pooled_group->empty() ||
                     pooled_group->size() != static_cast<std::size_t>(batch_size))))
                 throw std::invalid_argument("Packed KV requires one CPU seat per live request, without a ring cache");
 
@@ -1088,8 +1088,8 @@ namespace llaminar2
                 const auto node = pooled ? prefix + "kv_append" : prefix + "kv_append_r" + std::to_string(row);
                 graph.addNode(node, ComputeStageFactory::createPooledKVAppend({
                     .device_id = device, .K = buffers.K, .V = buffers.V, .forward = member,
-                    .layer_idx = pooledKVLayerFor(*member, kv_stage_layer), .live_rows = pooled ? total_tokens : 1,
-                    .row_offset = static_cast<int>(row), .kv_rotation = config_.kv_rotation,
+                    .layer_idx = pooledKVLayerFor(*member, kv_stage_layer), .live_rows = seq_len,
+                    .row_offset = static_cast<int>(row) * seq_len, .kv_rotation = config_.kv_rotation,
                     .turboquant_ctx = config_.turboquant_ctx,
                     // A KV-only predictor graph has no attention reader of the layer; sparse
                     // attention reads the rows of the completed one.

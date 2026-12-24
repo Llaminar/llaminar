@@ -286,11 +286,8 @@ namespace llaminar2
             inv_.ssm_state = resolveMutableFloatPtr(params_.ssm_state, dev) +
                              static_cast<std::size_t>(params_.gdp_layer_ordinal) * ssm_stride;
         }
-        else if (params_.save_mtp_snapshot && params_.requests.size() != 1)
-            throw std::invalid_argument("A NemoChonk verifier step on serving pages holds one request");
         else
         {
-            // The one request of a verifier gets the state of its last accepted row back.
             inv_.conv_state = params_.requests.front().conv_state;
             inv_.ssm_state = params_.requests.front().ssm_state;
         }
@@ -348,23 +345,27 @@ namespace llaminar2
     bool NemoChonkGDPMegakernelStage::planCPUVerifierStateRestoreRows(
         const int *rows, int requests, std::vector<CPUVerifierStateRestorePlan> &plans)
     {
-        if (!device().is_cpu() || !params_.save_mtp_snapshot || !rows || requests != 1 || rows[0] >= params_.max_rows)
+        if (!device().is_cpu() || !params_.save_mtp_snapshot || !rows || requests <= 0 ||
+            static_cast<std::size_t>(requests) != std::max<std::size_t>(1, params_.requests.size()))
             return false;
-        if (rows[0] < 0)
-        {
-            plans.push_back({.status = CPUVerifierStateRestorePlanStatus::NoOp});
-            return true;
-        }
         if (!bound_) bindInvocation();
         if (!inv_.save_mtp_snapshot || !inv_.conv_state || !inv_.ssm_state) return false;
         const std::size_t q_dim = static_cast<std::size_t>(params_.h_local) * params_.d_k;
         const std::size_t v_dim = static_cast<std::size_t>(params_.h_local) * params_.d_v;
-        const auto copy = [&](float *live, const float *saved, std::size_t floats) {
-            plans.push_back({.status = CPUVerifierStateRestorePlanStatus::Ready, .destination = live,
-                             .source = saved + static_cast<std::size_t>(rows[0]) * floats, .bytes = floats * sizeof(float)});
-        };
-        copy(inv_.conv_state, inv_.conv_snapshot, 3 * (q_dim + 3 * (q_dim + v_dim)));
-        copy(inv_.ssm_state, inv_.ssm_snapshot, q_dim * static_cast<std::size_t>(params_.d_v));
+        // Every request gets the state after its last accepted row.
+        for (int request = 0; request < requests; ++request)
+        {
+            const auto *own = params_.requests.empty() ? nullptr : &params_.requests[static_cast<std::size_t>(request)];
+            const int first = own ? own->first_row : 0, count = own ? own->rows : params_.max_rows, row = rows[request];
+            if (row < 0) continue;
+            if (row < first || row >= first + count) return false;
+            const auto copy = [&](float *live, const float *saved, std::size_t floats) {
+                plans.push_back({.status = CPUVerifierStateRestorePlanStatus::Ready, .destination = live,
+                                 .source = saved + static_cast<std::size_t>(row) * floats, .bytes = floats * sizeof(float)});
+            };
+            copy(own ? own->conv_state : inv_.conv_state, inv_.conv_snapshot, 3 * (q_dim + 3 * (q_dim + v_dim)));
+            copy(own ? own->ssm_state : inv_.ssm_state, inv_.ssm_snapshot, q_dim * static_cast<std::size_t>(params_.d_v));
+        }
         return true;
     }
 

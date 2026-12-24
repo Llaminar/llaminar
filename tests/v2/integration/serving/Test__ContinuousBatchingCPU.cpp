@@ -2271,6 +2271,22 @@ namespace llaminar2::test
                 // The serial decoder's bytes: the same requests with MTP off.
                 const auto serial = mtpOffReference(together, 2);
                 expectSameAs(serial, solo_pool, "MTP off oracle");
+
+                // All seats, and requests that end one after the other: verifiers of
+                // four, three and two requests. Each still gets its own bytes.
+                std::vector<ServingBatchRequest> four;
+                for (int i = 0; i < kCapacity; ++i)
+                    four.push_back(makeRequest(10 + i, 12 + 7 * i, 10 + 8 * i, i % 2 ? 0.8f : 0.0f, 3 + i));
+                std::map<std::uint64_t, Outcome> alone;
+                for (auto &request : four)
+                {
+                    request.record_logit_digests = true;
+                    alone[request.id] = solo(request);
+                }
+                PerfStatsCollector::reset();
+                expectSameAs(run({{0, four}}), alone, "MTP, all seats");
+                EXPECT_LT(perfCounter("mtp", "verifier_forwards") * 3, perfCounter("mtp", "verifier_runs") * 2)
+                    << "requests share verifiers";
             }
         };
 

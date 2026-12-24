@@ -695,7 +695,7 @@ TEST(Test__MemoryPlanner, PackedCPUMTPPricesBothHistoriesAndTheirPromptEnds)
     ASSERT_TRUE(main && shifted);
     EXPECT_EQ(shifted->pool_geometry.page.sections.size(), 1u);
     EXPECT_GT(main->pool_geometry.page.sections.size(), 1u);
-    EXPECT_GE(shifted->pool_geometry.frames, main->pool_geometry.frames + pooledShiftedSpareFrames(2 + main->idle_prefixes));
+    EXPECT_GE(shifted->pool_geometry.frames, main->pool_geometry.frames + pooledShiftedSpareFrames(2, main->idle_prefixes));
     EXPECT_TRUE(main->disk && !shifted->disk);
     const auto *bom = plan.physicalPlan().find({0, cpu});
     EXPECT_EQ(bom->bytes(PhysicalMemoryOwner::KVCache), main->total_bytes + shifted->total_bytes);

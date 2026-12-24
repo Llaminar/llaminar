@@ -52,6 +52,7 @@ public:
     }
     int refused_slot = -1;           ///< The pool has no room for this seat's verifiers.
     std::size_t drafts = 0, verifiers = 0, shortened = 0;
+    std::size_t draft_calls = 0, verifier_calls = 0;
 
     // Rows
     bool forwardServingRows(const std::vector<int> &slots, const std::vector<std::vector<int>> &rows) override
@@ -75,43 +76,71 @@ public:
     // MTP
     bool bindServingMTP(PooledServingSlotOwner *, CPUServingMTPState *) override { return true; }
     int maxServingDraftDepth() const override { return 7; }
-    bool proposeServingDrafts(int slot, std::int32_t fed, int depth, const ServingDraftSelector &select,
-        std::vector<std::int32_t> &out) override
+    bool proposeServingDrafts(std::span<const ServingDraftRequest> requests) override
     {
-        auto history = seats_.at(slot);
-        history.push_back(fed);
-        out.clear();
-        for (bool more = true; more && static_cast<int>(out.size()) < depth;)
+        ++draft_calls;
+        std::vector<Tokens> histories;
+        std::vector<bool> more(requests.size(), true);
+        for (const auto &request : requests)
         {
-            const auto draft = select(static_cast<int>(out.size()), logitsAfter(history, noise_));
-            out.push_back(draft.token);
-            history.push_back(draft.token);
-            more = draft.more;
+            histories.push_back(seats_.at(request.slot));
+            histories.back().push_back(request.fed_token);
+            request.drafts->clear();
         }
-        drafts += out.size();
-        shortened += static_cast<int>(out.size()) < depth;
+        // One draft of every request that wants it, then the next one.
+        for (int hop = 0; std::ranges::contains(more, true); ++hop)
+            for (std::size_t i = 0; i < requests.size(); ++i)
+            {
+                if (!more[i]) continue;
+                const auto draft = requests[i].select(hop, logitsAfter(histories[i], noise_));
+                requests[i].drafts->push_back(draft.token);
+                histories[i].push_back(draft.token);
+                more[i] = draft.more && hop + 1 < requests[i].depth;
+            }
+        for (const auto &request : requests)
+        {
+            drafts += request.drafts->size();
+            shortened += static_cast<int>(request.drafts->size()) < request.depth;
+        }
         return true;
     }
-    bool forwardServingVerifier(int slot, std::span<const std::int32_t> rows) override
+    bool forwardServingVerifier(std::span<const int> slots, std::span<const std::int32_t> rows) override
     {
-        if (slot == refused_slot) return false;
-        ++verifiers;
-        staged_.assign(rows.begin(), rows.end());
-        auto history = seats_.at(slot);
-        EXPECT_LE(history.size() + rows.size(), static_cast<std::size_t>(kContext));
+        EXPECT_TRUE(staged_.empty()) << "the last verifier has been settled";
+        if (std::ranges::contains(slots, refused_slot)) return false;
+        ++verifier_calls;
+        verifiers += slots.size();
+        rows_ = rows.size() / slots.size();
+        EXPECT_EQ(rows.size(), rows_ * slots.size());
         logits_.clear();
-        for (const auto token : rows)
+        for (std::size_t i = 0; i < slots.size(); ++i)
         {
-            history.push_back(token);
-            logits_.push_back(logitsAfter(history));
+            auto history = seats_.at(slots[i]);
+            EXPECT_LE(history.size() + rows_, static_cast<std::size_t>(kContext));
+            staged_.emplace_back(slots[i], Tokens{});
+            for (const auto token : rows.subspan(i * rows_, rows_))
+            {
+                history.push_back(token);
+                staged_.back().second.push_back(token);
+                logits_.push_back(logitsAfter(history));
+            }
         }
         return true;
     }
-    const float *servingVerifierLogits(int row) const override { return servingRowLogits(row); }
-    bool settleServingVerifier(int slot, int accepted) override
+    const float *servingVerifierLogits(int request, int row) const override
     {
-        auto &history = seats_.at(slot);
-        history.insert(history.end(), staged_.begin(), staged_.begin() + accepted);
+        return servingRowLogits(request * static_cast<int>(rows_) + row);
+    }
+    bool settleServingVerifier(std::span<const int> accepted) override
+    {
+        EXPECT_EQ(accepted.size(), staged_.size());
+        for (std::size_t i = 0; i < accepted.size(); ++i)
+        {
+            auto &[slot, tokens] = staged_[i];
+            auto &history = seats_.at(slot);
+            history.insert(history.end(), tokens.begin(), tokens.begin() + accepted[i]);
+        }
+        staged_.clear();
         return true;
     }
     bool servingVerifierRefusedBeforeSubmission() const override { return true; }
@@ -122,7 +151,8 @@ private:
     mutable llaminar2::test::UnlimitedServingSeats room_;
     std::map<int, Tokens> seats_;
     std::vector<std::vector<float>> logits_;
-    Tokens staged_;
+    std::vector<std::pair<int, Tokens>> staged_; ///< Verifier rows of every seat.
+    std::size_t rows_ = 0;                       ///< Verifier rows per seat.
 };
 
 /** @brief A request, and what its client does. */
@@ -207,7 +237,7 @@ MTPDepthPolicyConfig dynamicDepth(int min = 1)
  */
 TEST(ServingMTPWindow, RoundsGiveTheTokensOfPlainDecoding)
 {
-    std::size_t accepted = 0, rejected = 0, shortened = 0, stops = 0;
+    std::size_t accepted = 0, rejected = 0, shortened = 0, stops = 0, calls = 0, rounds = 0;
     for (unsigned seed = 1; seed <= 200; ++seed)
     {
         std::mt19937 random(seed);
@@ -263,6 +293,8 @@ TEST(ServingMTPWindow, RoundsGiveTheTokensOfPlainDecoding)
                 }
                 EXPECT_EQ(runs, model.verifiers);
                 EXPECT_EQ(drafts, model.drafts);
+                calls += model.verifier_calls;
+                rounds += model.verifiers;
                 if (name != "dynamic") EXPECT_EQ(model.shortened, 0u) << "only the dynamic policy ends a chain";
                 shortened += model.shortened;
                 if (testing::Test::HasFailure()) return;
@@ -272,6 +304,7 @@ TEST(ServingMTPWindow, RoundsGiveTheTokensOfPlainDecoding)
     EXPECT_GT(rejected, 5000u);
     EXPECT_GT(shortened, 1000u);
     EXPECT_GT(stops, 100u);
+    EXPECT_LT(calls * 5, rounds * 4) << "requests share verifiers";
 }
 
 /**
@@ -334,6 +367,27 @@ TEST(ServingMTPWindow, UnseededRequestsKeepTheDistributionOfTheModel)
     }
     EXPECT_GT(degrees, 1000);
     EXPECT_LT(std::abs(statistic - degrees) / std::sqrt(2 * degrees), 6.0) << statistic << " for " << degrees;
+}
+
+/** @test Requests with drafts of equal number go through one draft call and one verifier per step. */
+TEST(ServingMTPWindow, EqualRequestsShareEveryForward)
+{
+    std::vector<Client> clients(4);
+    for (int i = 0; i < 4; ++i)
+    {
+        auto &request = clients[static_cast<std::size_t>(i)].request;
+        request.id = static_cast<std::uint64_t>(i + 1);
+        request.prompt = {i, 2, 3};
+        request.max_new_tokens = 21;
+        request.sampling.temperature = 0.0f;
+    }
+    HashModel model(fixedDepth(), 0.0f); // Every draft is right, so all stay in step.
+    const auto outcomes = serve(model, clients, 4);
+    for (const auto &[id, outcome] : outcomes) EXPECT_EQ(outcome.tokens.size(), 21u);
+    // One prompt enters per step, so the five rounds of four requests overlap in eight steps.
+    EXPECT_EQ(model.verifiers, 20u);
+    EXPECT_EQ(model.verifier_calls, 8u);
+    EXPECT_EQ(model.draft_calls, 8u);
 }
 
 /** @test A verifier that finds no room ends only its own request. */

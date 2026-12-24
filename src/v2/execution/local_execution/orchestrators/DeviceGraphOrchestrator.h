@@ -782,21 +782,22 @@ namespace llaminar2
         PooledServingSlotOwner *serving_mtp_seats_ = nullptr;
         CPUServingMTPState *serving_mtp_state_ = nullptr;
         /**
-         * Seat whose verifier transaction stays staged after its forward and
-         * awaits settleServingVerifier; -1 when none. While set, the forward
-         * leaves its packed member staged instead of committing it.
+         * Seats whose verifier transactions stay staged after their forward and
+         * await settleServingVerifier, in row order; empty when there are none.
          */
-        int serving_verifier_slot_ = -1;
-        /** The next pooled forward is a verifier: keep its transaction staged. */
+        std::vector<int> serving_verifier_slots_;
+        /** The next pooled forward is a verifier: keep its transactions staged. */
         bool pooled_verifier_forward_ = false;
-        /** Rows of the latest verifier forward; its logits stay readable until the next forward. */
+        /** Rows per seat of the latest verifier forward; its logits stay readable until the next forward. */
         int serving_verifier_rows_ = 0;
-        /** Tokens of the staged verifier (fed token, drafts); sized once when the session binds. */
+        /** Its rows of every seat, for the stages of the retained verifier graph. */
+        std::vector<int> serving_verifier_lengths_;
+        /** Tokens of the staged verifier: fed token and drafts of one seat after those of the other. */
         std::vector<int32_t> serving_verifier_tokens_;
         /** The latest serving forward produced one terminal row in the ordinary logits (MTP prefill). */
         bool serving_logits_terminal_only_ = false;
-        /** Shifted-history seat bound to the predictor forward being built; null for the ring cache. */
-        PooledKVBlockForward *pooled_shifted_binding_ = nullptr;
+        /** Shifted-history seats of the predictor forward being built, one per request; empty for the ring cache. */
+        std::vector<PooledKVBlockForward *> pooled_shifted_seats_;
     private:
         // Only the original Rank can order these phases across every participant.
         /** @brief Join original prior producers and publish this grouped channel's reset close before any TP peer awaits. */
@@ -7415,14 +7416,13 @@ namespace llaminar2
         /** @copydoc IServingMTPExecutor::maxServingDraftDepth */
         int maxServingDraftDepth() const override;
         /** @copydoc IServingMTPExecutor::proposeServingDrafts */
-        bool proposeServingDrafts(int slot, int32_t fed_token, int depth,
-                                  const ServingDraftSelector &select, std::vector<int32_t> &drafts) override;
+        bool proposeServingDrafts(std::span<const ServingDraftRequest> requests) override;
         /** @copydoc IServingMTPExecutor::forwardServingVerifier */
-        bool forwardServingVerifier(int slot, std::span<const int32_t> rows) override;
+        bool forwardServingVerifier(std::span<const int> slots, std::span<const int32_t> rows) override;
         /** @copydoc IServingMTPExecutor::servingVerifierLogits */
-        const float *servingVerifierLogits(int row) const override;
+        const float *servingVerifierLogits(int request, int row) const override;
         /** @copydoc IServingMTPExecutor::settleServingVerifier */
-        bool settleServingVerifier(int slot, int accepted_rows) override;
+        bool settleServingVerifier(std::span<const int> accepted_rows) override;
         /** @brief The runner itself never refuses before submission; the serving adapter's pool gate does. */
         bool servingVerifierRefusedBeforeSubmission() const override { return false; }
     private:
@@ -7451,14 +7451,20 @@ namespace llaminar2
         bool appendServingShiftedAfterMain(int slot, std::span<const int32_t> tokens,
                                            std::span<const float> hidden);
         /**
-         * @brief One predictor transaction over consecutive shifted rows of a seat.
-         * @param hidden Row-major main (or chained predictor) hidden rows.
-         * @param tokens One successor token per hidden row.
+         * @brief One predictor transaction over new shifted rows of some seats.
+         * @param slots Their seats.
+         * @param hidden For every seat its row-major main hidden rows, the same number for each.
+         * @param tokens One successor token per hidden row, seat after seat.
          * @param kv_only Append only (no logits) when true.
-         * @return The rows are committed to the seat's shifted history.
+         * @return The rows are committed to the shifted histories.
          */
-        bool runServingShiftedRows(int slot, std::span<const float> hidden,
+        bool runServingShiftedRows(std::span<const int> slots, std::span<const std::span<const float>> hidden,
                                    std::span<const int32_t> tokens, bool kv_only);
+        /** @brief The predictor forward behind it, on hidden rows that are in place. */
+        bool runServingPredictor(std::span<const int> slots, TensorBase *hidden, BufferId hidden_id,
+                                 std::span<const int32_t> tokens, bool kv_only, const char *context);
+        /** @brief Propose for requests whose drafts share every predictor forward. */
+        bool proposeServingDraftGroup(std::span<const ServingDraftRequest> requests);
 
         /**
          * @brief Submit one retained depth-zero MTP sidecar transaction.
@@ -7717,8 +7723,8 @@ namespace llaminar2
             int seq_len = 0;
             int batch_size = 1;
             int first_seq_idx = 0;
-            /// Pooled shifted-history seat the graph's stages are bound to; null for the ring cache.
-            PooledKVBlockForward *pooled_kv = nullptr;
+            /// Pooled shifted-history seats the graph's stages are bound to; empty for the ring cache.
+            std::vector<PooledKVBlockForward *> pooled_seats;
             bool uses_device_token_ids = false;
             bool uses_device_position_ids = false;
             bool compact_shard_argmax = false;
@@ -7797,7 +7803,7 @@ namespace llaminar2
                 condition_token_slot = -1;
                 condition_token_device = nullptr;
                 position_ids_device = nullptr;
-                pooled_kv = nullptr;
+                pooled_seats.clear();
                 valid = false;
             }
         };

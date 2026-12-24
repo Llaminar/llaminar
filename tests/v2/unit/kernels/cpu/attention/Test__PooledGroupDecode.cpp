@@ -6,7 +6,8 @@
  * call may give every thread a complete request or put all threads on one
  * request after the other. Neither that choice, nor the thread count, nor the
  * lengths of the other requests may change a request's output. The histories
- * here end inside, on and after a page and a canonical span of 256 rows.
+ * here end inside, on and after a page and a canonical span of 256 rows. A
+ * verifier computes several rows of every request in the same way.
  *
  * Device-free; no model.
  */
@@ -25,6 +26,7 @@
 #include <memory>
 #include <omp.h>
 #include <optional>
+#include <tuple>
 #include <vector>
 
 namespace llaminar2
@@ -52,13 +54,13 @@ std::vector<float> bank(std::size_t count, std::uint32_t seed)
     return values;
 }
 
-/** @brief One seat per history, each with a different prompt, and the decode row staged. */
-class PooledGroupDecode : public testing::TestWithParam<KVStorageFormat>
+/** @brief One seat per history, each with a different prompt, and the rows of the step staged. */
+class PooledGroupDecode : public testing::TestWithParam<std::tuple<KVStorageFormat, int>>
 {
 protected:
     void SetUp() override
     {
-        const auto format = GetParam();
+        const auto format = std::get<0>(GetParam());
         static const TurboQuantContext shared(kDimension);
         const auto *rotations = format == KVStorageFormat::TQ4 || format == KVStorageFormat::TQ8 ? &shared : nullptr;
         constexpr std::size_t available = 128u << 20;
@@ -75,24 +77,25 @@ protected:
         {
             auto &seat = instance_->forwardSeat(request);
             seat.open(request + 1);
-            const auto rows = bank(static_cast<std::size_t>(kHistories[request]) * kWidth, 77 + static_cast<std::uint32_t>(request));
-            for (int at = 0; at < kHistories[request];)
+            const int total = kHistories[request] - 1 + rows_;
+            const auto rows = bank(static_cast<std::size_t>(total) * kWidth, 77 + static_cast<std::uint32_t>(request));
+            for (int at = 0; at < total;)
             {
-                // The last row is the decode step of this request.
+                // The last rows are the step of this request.
                 const int left = kHistories[request] - 1 - at;
-                const int step = left > 0 ? std::min(left, kChunk) : 1;
+                const int step = left > 0 ? std::min(left, kChunk) : rows_;
                 ASSERT_TRUE(seat.prepare(step));
                 const auto part = std::span(rows).subspan(static_cast<std::size_t>(at) * kWidth, static_cast<std::size_t>(step) * kWidth);
                 seat.writeLayer({0}, part, part, nullptr, rotations);
                 at += step;
-                if (at == kHistories[request]) break;
+                if (at == total) break;
                 ASSERT_TRUE(seat.consumeLayer({0}, [](const auto &) { return true; }));
                 seat.commit();
             }
             seats_.push_back(&seat);
         }
-        query_ = factory_.createFP32({kHistories.size(), static_cast<std::size_t>(kQueryWidth)}, cpu_);
-        const auto queries = bank(kHistories.size() * kQueryWidth, 5);
+        query_ = factory_.createFP32({kHistories.size() * static_cast<std::size_t>(rows_), static_cast<std::size_t>(kQueryWidth)}, cpu_);
+        const auto queries = bank(kHistories.size() * own_, 5);
         std::memcpy(query_->mutable_data(), queries.data(), queries.size() * sizeof(float));
     }
     void TearDown() override
@@ -101,16 +104,17 @@ protected:
         for (auto *seat : seats_) seat->clear();
     }
 
-    /** @brief Decode the given requests in one call. */
+    /** @brief Compute the step of the given requests in one call. */
     std::vector<float> decode(const std::vector<std::size_t> &requests)
     {
-        auto query = factory_.createFP32({requests.size(), static_cast<std::size_t>(kQueryWidth)}, cpu_);
-        auto output = factory_.createFP32({requests.size(), static_cast<std::size_t>(kQueryWidth)}, cpu_);
+        const auto rows = requests.size() * static_cast<std::size_t>(rows_);
+        auto query = factory_.createFP32({rows, static_cast<std::size_t>(kQueryWidth)}, cpu_);
+        auto output = factory_.createFP32({rows, static_cast<std::size_t>(kQueryWidth)}, cpu_);
         std::vector<PooledKVBlockForward *> members;
         std::vector<int> positions;
         for (std::size_t row = 0; row < requests.size(); ++row)
         {
-            std::memcpy(query->mutable_data() + row * kQueryWidth, query_->data() + requests[row] * kQueryWidth, kQueryWidth * sizeof(float));
+            std::memcpy(query->mutable_data() + row * own_, query_->data() + requests[row] * own_, own_ * sizeof(float));
             members.push_back(seats_[requests[row]]);
             positions.push_back(seats_[requests[row]]->position());
         }
@@ -126,9 +130,11 @@ protected:
             return false;
         });
         EXPECT_TRUE(computed);
-        return {output->data(), output->data() + requests.size() * kQueryWidth};
+        return {output->data(), output->data() + requests.size() * own_};
     }
 
+    const int rows_ = std::get<1>(GetParam()); ///< New rows of every request.
+    const std::size_t own_ = static_cast<std::size_t>(rows_) * kQueryWidth;
     const DeviceId cpu_ = DeviceId::cpu();
     const int threads_ = omp_get_max_threads();
     MPIContext mpi_{0, 1, MPI_COMM_WORLD};
@@ -156,14 +162,14 @@ TEST_P(PooledGroupDecode, EveryRequestDecodesAsIfAlone)
             for (std::size_t i = 0; i < size; ++i) group.push_back((i * 4 + static_cast<std::size_t>(threads)) % kHistories.size());
             const auto together = decode(group);
             for (std::size_t row = 0; row < size; ++row)
-                EXPECT_EQ(std::memcmp(together.data() + row * kQueryWidth, alone[group[row]].data(), kQueryWidth * sizeof(float)), 0)
+                EXPECT_EQ(std::memcmp(together.data() + row * own_, alone[group[row]].data(), own_ * sizeof(float)), 0)
                     << "request with " << kHistories[group[row]] << " rows";
         }
     }
 }
 
 INSTANTIATE_TEST_SUITE_P(EveryCodec, PooledGroupDecode,
-    testing::Values(KVStorageFormat::FP32, KVStorageFormat::FP16, KVStorageFormat::Q8_1, KVStorageFormat::Q16_1,
-        KVStorageFormat::TQ4, KVStorageFormat::TQ8),
-    [](const auto &info) { return std::string(KVStorageFormatName(info.param)); });
+    testing::Combine(testing::Values(KVStorageFormat::FP32, KVStorageFormat::FP16, KVStorageFormat::Q8_1, KVStorageFormat::Q16_1,
+        KVStorageFormat::TQ4, KVStorageFormat::TQ8), testing::Values(1, 3)),
+    [](const auto &info) { return std::string(KVStorageFormatName(std::get<0>(info.param))) + "_" + std::to_string(std::get<1>(info.param)); });
 } // namespace llaminar2

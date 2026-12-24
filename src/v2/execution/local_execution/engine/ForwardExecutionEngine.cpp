@@ -1411,7 +1411,12 @@ namespace llaminar2
             });
 
         // Build forward graph via host callback
-        GraphBuildResult build_result = host.buildForwardGraph(effective_input);
+        auto build_result = [&] {
+            PerfStatsCollector::ScopedTimer timer("forward_graph", "graph_build",
+                effective_input.execution_phase == ForwardExecutionPhase::Decode ? "decode" : "prefill",
+                effective_input.device.toString());
+            return host.buildForwardGraph(effective_input);
+        }();
 
         if (!build_result)
         {

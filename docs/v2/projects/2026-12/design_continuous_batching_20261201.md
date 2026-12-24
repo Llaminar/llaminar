@@ -847,7 +847,8 @@ role map to the main history is defined by the model
 - A correction updates KV, history and output once.
 - Depth, seed, sampler and learner stay per request inside one grouped
   verification, and grouped verification is byte-identical to verifying each
-  row alone.
+  row alone. Requests with the same number of drafts share a verifier; rows are
+  never padded to a common width.
 - The main page and the shifted page of the same tokens are kept, shared,
   moved and dropped as one. On disk they share one slot.
 - The last pair of a shifted history needs the token that follows it. The
