@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace llaminar2::qwen4exp
 {
@@ -96,10 +97,33 @@ public:
     void residualExpand(const ResidualExpandArgs &a, void *) const override
     {
         detail::validate(a);
+        const int rows = liveRows(a.extent);
         const auto hidden = static_cast<std::size_t>(a.hidden);
-        pointwise(static_cast<std::size_t>(liveRows(a.extent)) * 4 * hidden, [&](std::size_t i) {
-            a.output[i] = a.input[(i / (4 * hidden)) * hidden + i % hidden];
-        });
+        const std::size_t rowBytes = hidden * sizeof(float);
+        if (rows == 0 || rowBytes == 0)
+            return;
+        // Broadcast each source row once from L1d across its four contiguous
+        // branch destinations, avoiding per-element 64-bit integer divisions.
+        auto copyRow = [&](int row) noexcept {
+            const float *src = a.input + static_cast<std::size_t>(row) * hidden;
+            float *dst = a.output + static_cast<std::size_t>(row) * 4u * hidden;
+            std::memcpy(dst, src, rowBytes);
+            std::memcpy(dst + hidden, src, rowBytes);
+            std::memcpy(dst + 2u * hidden, src, rowBytes);
+            std::memcpy(dst + 3u * hidden, src, rowBytes);
+        };
+        if (rows <= 2 && !::llaminar::v2::inLexicalWorkshare())
+        {
+            for (int row = 0; row < rows; ++row)
+                copyRow(row);
+            return;
+        }
+        auto work = [&]() {
+#pragma omp for schedule(static)
+            for (int row = 0; row < rows; ++row)
+                copyRow(row);
+        };
+        OMP_WORKSHARE_REGION(work);
     }
     /** @copydoc IQwen4ExpKernels::residualDown */
     void residualDown(const ResidualDownArgs &a, void *) const override

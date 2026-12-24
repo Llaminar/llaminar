@@ -33,6 +33,7 @@
 #include "attention/CPUAttentionKeyQ8.h"
 #include "turboquant/TurboQuantQuantizeTQ4.h"
 #include "turboquant/TurboQuantQuantizeTQ8.h"
+#include "../../tensors/Q16QuantizeSIMD.h"
 #include "../../tensors/SIMDHelpers.h"
 #include "../../utils/KVCacheProfiler.h"
 #include "../../utils/OpenMPUtils.h"
@@ -588,6 +589,9 @@ namespace llaminar2
             if constexpr (KPrecision == ActivationPrecision::FP16 && VPrecision == ActivationPrecision::FP16)
                 return appendConvertedFP16(layer, seq_idx, *new_k, *new_v, num_tokens,
                     ConvertedAppendGeometry::Ordinary);
+            if constexpr (KPrecision == ActivationPrecision::Q16_1 && VPrecision == ActivationPrecision::Q16_1)
+                return appendConvertedQ16(layer, seq_idx, *new_k, *new_v, num_tokens,
+                    ConvertedAppendGeometry::Ordinary);
             return false;
         }
 
@@ -683,6 +687,248 @@ namespace llaminar2
         return true;
     }
 
+    /** @copydoc CPURingKVCache::appendConvertedQ16 */
+    template <ActivationPrecision KPrecision, ActivationPrecision VPrecision>
+    bool CPURingKVCache<KPrecision, VPrecision>::appendConvertedQ16(
+        int layer, int seq_idx, const TensorBase &keys, const TensorBase &values,
+        int rows, ConvertedAppendGeometry geometry)
+        requires (KPrecision == ActivationPrecision::Q16_1 && VPrecision == ActivationPrecision::Q16_1)
+    {
+        auto &entry = entries_[layer][seq_idx];
+        if (!entry.K || !entry.V || &keys == entry.K.get() || &keys == entry.V.get() ||
+            &values == entry.K.get() || &values == entry.V.get() || rows <= 0)
+            return false;
+
+        if (keys.native_type() != TensorType::FP32 || values.native_type() != TensorType::FP32)
+            return false;
+
+        const Q16BlockSize block_size = entry.K->q16_block_size();
+        if (entry.V->q16_block_size() != block_size)
+            return false;
+
+        struct Source
+        {
+            const float *data = nullptr;
+            bool head_major = false;
+        };
+
+        const auto prepare = [&](const TensorBase &tensor) -> Source {
+            if (tensor.shape().size() != 2)
+                return {};
+            const bool row_major =
+                tensor.cols() == static_cast<size_t>(kv_dim_) &&
+                tensor.rows() >= static_cast<size_t>(rows);
+            const bool head_major =
+                geometry == ConvertedAppendGeometry::Verifier &&
+                tensor.cols() == static_cast<size_t>(head_dim_) &&
+                tensor.rows() == static_cast<size_t>(local_n_kv_heads_) * static_cast<size_t>(rows);
+            if (!row_major && !head_major)
+                return {};
+            return {tensor.fp32_data(), head_major && !row_major};
+        };
+
+        const Source k = prepare(keys);
+        const Source v = prepare(values);
+        if (!k.data || !v.data)
+            return false;
+
+        const size_t block_elements = q16_block_size_elements(block_size);
+        if (head_dim_ <= 0 || kv_dim_ <= 0 || local_n_kv_heads_ <= 0)
+            return false;
+        if (layout_mode_ == KVCacheLayoutMode::POSITION_MAJOR &&
+            (k.head_major || v.head_major) &&
+            (static_cast<size_t>(head_dim_) % block_elements) != 0)
+            return false;
+
+        void *raw_k = entry.K->raw_mutable_data();
+        void *raw_v = entry.V->raw_mutable_data();
+        if (!raw_k || !raw_v)
+            return false;
+
+        const int skipped = geometry == ConvertedAppendGeometry::Ordinary
+            ? std::max(0, rows - max_seq_len_) : 0;
+        const KVRingAppendPlan plan(max_seq_len_, entry.head, entry.size, rows - skipped);
+        if (plan.overwrittenRows() > 0 && !wrap_warned_)
+        {
+            LOG_WARN("Context window full (" << max_seq_len_
+                                             << " tokens). Sliding window is now overwriting oldest tokens. "
+                                             << "Use -c <size> to increase context length.");
+            wrap_warned_ = true;
+        }
+
+        const auto start = std::chrono::steady_clock::now();
+        const int first = plan.firstRetainedSourceRow();
+        const int retained = plan.retainedRows();
+        const ISALevel isa = activeISALevel();
+        // Callers inside a retained CPU team (e.g. grouped verifier / MTP0 shifted KV)
+        // invoke non-anchored cache append from OMP_SINGLE; never enter nested OpenMP
+        // worksharing or OMP_SINGLE when already inside an enclosing parallel region.
+        const bool use_parallel = !::llaminar::v2::inLexicalWorkshare() && retained > 2;
+
+        auto dispatch_encode = [&]<typename BlockType>() {
+            constexpr size_t kBlockElems = BlockType::BLOCK_SIZE;
+            auto *dst_k = static_cast<BlockType *>(raw_k);
+            auto *dst_v = static_cast<BlockType *>(raw_v);
+
+            if (layout_mode_ == KVCacheLayoutMode::HEAD_MAJOR)
+            {
+                const size_t blocks_per_head =
+                    (static_cast<size_t>(head_dim_) + kBlockElems - 1u) / kBlockElems;
+                // Partition (is_v, head, retained_idx) so each thread writes consecutive
+                // ring positions within a single head, avoiding false sharing across
+                // non-64B-aligned Q16 block boundaries (e.g., 264 B for BLOCK_128).
+                const size_t head_span = static_cast<size_t>(retained);
+                const size_t bank_span = static_cast<size_t>(local_n_kv_heads_) * head_span;
+                const size_t total_tasks = 2u * bank_span;
+
+                auto encode_task = [&](size_t task) noexcept {
+                    const bool is_v = task >= bank_span;
+                    const size_t bank_task = is_v ? (task - bank_span) : task;
+                    const int head = static_cast<int>(bank_task / head_span);
+                    const int i = static_cast<int>(bank_task - static_cast<size_t>(head) * head_span);
+                    const int plan_row = first + i;
+                    const int src_row = plan_row + skipped;
+                    const int dst_pos = plan.destination(plan_row);
+
+                    const Source &src = is_v ? v : k;
+                    BlockType *dst = is_v ? dst_v : dst_k;
+                    const size_t src_head_row = src.head_major
+                        ? static_cast<size_t>(head) * static_cast<size_t>(rows) + static_cast<size_t>(src_row)
+                        : static_cast<size_t>(src_row) * static_cast<size_t>(local_n_kv_heads_) + static_cast<size_t>(head);
+                    const float *src_ptr = src.data + src_head_row * static_cast<size_t>(head_dim_);
+                    const size_t dst_block_base =
+                        (static_cast<size_t>(head) * static_cast<size_t>(max_seq_len_) +
+                         static_cast<size_t>(dst_pos)) * blocks_per_head;
+
+                    for (size_t b = 0; b < blocks_per_head; ++b)
+                    {
+                        const size_t elem_off = b * kBlockElems;
+                        const size_t count = std::min(kBlockElems, static_cast<size_t>(head_dim_) - elem_off);
+                        q16_detail::quantizeQ16Block(src_ptr + elem_off, dst[dst_block_base + b], count, isa);
+                    }
+                };
+
+                if (!use_parallel)
+                {
+                    for (size_t task = 0; task < total_tasks; ++task)
+                        encode_task(task);
+                }
+                else
+                {
+                    ::llaminar::v2::noteOpenMPTeamFork();
+#pragma omp parallel for schedule(static)
+                    for (size_t task = 0; task < total_tasks; ++task)
+                        encode_task(task);
+                }
+            }
+            else
+            {
+                const size_t blocks_per_row =
+                    (static_cast<size_t>(kv_dim_) + kBlockElems - 1u) / kBlockElems;
+                const size_t blocks_per_head =
+                    static_cast<size_t>(head_dim_) / kBlockElems;
+                const size_t bank_span = static_cast<size_t>(retained);
+                const size_t total_tasks = 2u * bank_span;
+
+                auto encode_row_task = [&](size_t task) noexcept {
+                    const bool is_v = task >= bank_span;
+                    const int i = static_cast<int>(is_v ? (task - bank_span) : task);
+                    const int plan_row = first + i;
+                    const int src_row = plan_row + skipped;
+                    const int dst_pos = plan.destination(plan_row);
+
+                    const Source &src = is_v ? v : k;
+                    BlockType *dst = is_v ? dst_v : dst_k;
+                    const size_t dst_block_base = static_cast<size_t>(dst_pos) * blocks_per_row;
+
+                    if (!src.head_major)
+                    {
+                        const float *src_ptr = src.data + static_cast<size_t>(src_row) * static_cast<size_t>(kv_dim_);
+                        for (size_t b = 0; b < blocks_per_row; ++b)
+                        {
+                            const size_t elem_off = b * kBlockElems;
+                            const size_t count = std::min(kBlockElems, static_cast<size_t>(kv_dim_) - elem_off);
+                            q16_detail::quantizeQ16Block(src_ptr + elem_off, dst[dst_block_base + b], count, isa);
+                        }
+                    }
+                    else
+                    {
+                        for (int head = 0; head < local_n_kv_heads_; ++head)
+                        {
+                            const size_t src_head_row =
+                                static_cast<size_t>(head) * static_cast<size_t>(rows) + static_cast<size_t>(src_row);
+                            const float *src_ptr = src.data + src_head_row * static_cast<size_t>(head_dim_);
+                            const size_t head_dst_base = dst_block_base + static_cast<size_t>(head) * blocks_per_head;
+                            for (size_t b = 0; b < blocks_per_head; ++b)
+                            {
+                                const size_t elem_off = b * kBlockElems;
+                                q16_detail::quantizeQ16Block(src_ptr + elem_off, dst[head_dst_base + b], kBlockElems, isa);
+                            }
+                        }
+                    }
+                };
+
+                if (!use_parallel)
+                {
+                    for (size_t task = 0; task < total_tasks; ++task)
+                        encode_row_task(task);
+                }
+                else
+                {
+                    ::llaminar::v2::noteOpenMPTeamFork();
+#pragma omp parallel for schedule(static)
+                    for (size_t task = 0; task < total_tasks; ++task)
+                        encode_row_task(task);
+                }
+            }
+        };
+
+        switch (block_size)
+        {
+        case Q16BlockSize::BLOCK_32:
+            dispatch_encode.template operator()<Q16_1Block>();
+            break;
+        case Q16BlockSize::BLOCK_64:
+            dispatch_encode.template operator()<Q16_1Block_64>();
+            break;
+        case Q16BlockSize::BLOCK_128:
+            dispatch_encode.template operator()<Q16_1Block_128>();
+            break;
+        default:
+            return false;
+        }
+
+        entry.head = plan.headAfter();
+        entry.size = plan.sizeAfter();
+        const size_t q16_row_bytes =
+            detail::CPUKVCacheTensor<ActivationPrecision::Q16_1>::row_bytes(entry.K.get(), kv_dim_, head_dim_);
+        KVCacheProfiler::record(
+            KVCacheOpType::CONVERT_TO_Q16_1,
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - start).count(),
+            static_cast<std::uint64_t>(retained),
+            static_cast<std::uint64_t>(retained) * q16_row_bytes * 2u);
+        if (geometry == ConvertedAppendGeometry::Verifier)
+        {
+            PerfStatsCollector::addCounter(
+                "kernel",
+                "cpu_kv_cache_grouped_verifier_append_calls",
+                1.0,
+                "verifier",
+                "cpu",
+                {{"k_format", activationPrecisionToString(KPrecision)},
+                 {"v_format", activationPrecisionToString(VPrecision)},
+                 {"verifier_rows", std::to_string(rows)},
+                 {"source_k_layout", k.head_major ? "head_major" : "position_major"},
+                 {"source_v_layout", v.head_major ? "head_major" : "position_major"},
+                 {"destination_layout", layout_mode_ == KVCacheLayoutMode::HEAD_MAJOR
+                                            ? "head_major"
+                                            : "position_major"},
+                 {"commit_policy", "single_grouped_metadata_commit"}});
+        }
+        return true;
+    }
+
     /**
      * @brief Core append implementation — handles both layout modes and all precisions.
      *
@@ -749,105 +995,100 @@ namespace llaminar2
         const size_t k_rb = KTrait::row_bytes(dst_k, kv_dim_, head_dim_);
         const size_t v_rb = VTrait::row_bytes(dst_v, kv_dim_, head_dim_);
 
-        auto copy_position_major_token = [&](int src_row, int dst_row)
+        // -----------------------------------------------------------------
+        // Main token-write loop: compute all ring destinations up front via
+        // KVRingAppendPlan so prefill chunks can write disjoint slots in
+        // parallel and publish ring metadata once.
+        // -----------------------------------------------------------------
+        const auto *sk = reinterpret_cast<const uint8_t *>(new_k->raw_data());
+        const auto *sv = reinterpret_cast<const uint8_t *>(new_v->raw_data());
+        auto *dk = reinterpret_cast<uint8_t *>(dst_k->raw_mutable_data());
+        auto *dv = reinterpret_cast<uint8_t *>(dst_v->raw_mutable_data());
+        if (!sk || !sv || !dk || !dv)
         {
-            const auto *sk = reinterpret_cast<const uint8_t *>(new_k->raw_data());
-            const auto *sv = reinterpret_cast<const uint8_t *>(new_v->raw_data());
-            auto *dk = reinterpret_cast<uint8_t *>(dst_k->raw_mutable_data());
-            auto *dv = reinterpret_cast<uint8_t *>(dst_v->raw_mutable_data());
-            if (!sk || !sv || !dk || !dv)
-            {
-                return false;
-            }
+            return false;
+        }
+        if (layout_mode_ == KVCacheLayoutMode::HEAD_MAJOR &&
+            (local_n_kv_heads_ <= 0 || head_dim_ <= 0))
+        {
+            return false;
+        }
 
-            std::memcpy(dk + static_cast<size_t>(dst_row) * k_rb, sk + static_cast<size_t>(src_row) * k_rb, k_rb);
-            std::memcpy(dv + static_cast<size_t>(dst_row) * v_rb, sv + static_cast<size_t>(src_row) * v_rb, v_rb);
-            return true;
-        };
+        const KVRingAppendPlan plan(max_seq_len_, entry.head, entry.size, tokens_to_write);
+        if (plan.overwrittenRows() > 0 && !wrap_warned_)
+        {
+            LOG_WARN("Context window full (" << max_seq_len_
+                                             << " tokens). Sliding window is now overwriting oldest tokens. "
+                                             << "Use -c <size> to increase context length.");
+            wrap_warned_ = true;
+        }
 
-        // -----------------------------------------------------------------
-        // Lambda: copy one token in HEAD_MAJOR layout.
-        //
-        // HEAD_MAJOR stores data as [head][position][head_dim]. The source
-        // tensor (from the projection stage) is in POSITION_MAJOR format:
-        // [position][n_heads * head_dim]. So for each source token, we need
-        // to scatter the per-head slices into their respective head blocks.
-        //
-        // Source addressing (bytes):  src + src_row * rb + h * hb
-        // Dest addressing (bytes):    dst + (h * max_seq_len + dst_pos) * hb
-        // -----------------------------------------------------------------
         const size_t k_hb = KTrait::head_bytes(dst_k, kv_dim_, head_dim_);
         const size_t v_hb = VTrait::head_bytes(dst_v, kv_dim_, head_dim_);
 
-        auto copy_head_major_token = [&](int src_row, int dst_pos)
+        const int first = plan.firstRetainedSourceRow();
+        const int retained = plan.retainedRows();
+        // Never emit nested OpenMP worksharing when invoked from a caller's OMP_SINGLE
+        // inside a retained CPU team (M=1..16 decode/verifier).
+        const bool use_parallel = !::llaminar::v2::inLexicalWorkshare() && retained >= 16;
+
+        if (layout_mode_ == KVCacheLayoutMode::HEAD_MAJOR)
         {
-            if (local_n_kv_heads_ <= 0 || head_dim_ <= 0)
-            {
-                return false;
-            }
-
-            const auto *sk = reinterpret_cast<const uint8_t *>(new_k->raw_data());
-            const auto *sv = reinterpret_cast<const uint8_t *>(new_v->raw_data());
-            auto *dk = reinterpret_cast<uint8_t *>(dst_k->raw_mutable_data());
-            auto *dv = reinterpret_cast<uint8_t *>(dst_v->raw_mutable_data());
-            if (!sk || !sv || !dk || !dv)
-            {
-                return false;
-            }
-
-            const auto *src_k_row = sk + static_cast<size_t>(src_row) * k_rb;
-            const auto *src_v_row = sv + static_cast<size_t>(src_row) * v_rb;
-            for (int h = 0; h < local_n_kv_heads_; ++h)
-            {
-                const auto *src_k_head = src_k_row + static_cast<size_t>(h) * k_hb;
-                const auto *src_v_head = src_v_row + static_cast<size_t>(h) * v_hb;
+            auto copy_head_pos = [&](int h, int i) noexcept {
+                const int plan_row = first + i;
+                const int src_row = src_start + plan_row;
+                const int dst_pos = plan.destination(plan_row);
+                const auto *src_k_head = sk + static_cast<size_t>(src_row) * k_rb + static_cast<size_t>(h) * k_hb;
+                const auto *src_v_head = sv + static_cast<size_t>(src_row) * v_rb + static_cast<size_t>(h) * v_hb;
                 auto *dst_k_head = dk + (static_cast<size_t>(h) * max_seq_len_ + static_cast<size_t>(dst_pos)) * k_hb;
                 auto *dst_v_head = dv + (static_cast<size_t>(h) * max_seq_len_ + static_cast<size_t>(dst_pos)) * v_hb;
                 std::memcpy(dst_k_head, src_k_head, k_hb);
                 std::memcpy(dst_v_head, src_v_head, v_hb);
-            }
-            return true;
-        };
-
-        // -----------------------------------------------------------------
-        // Main token-write loop: iterate over each token to append.
-        // -----------------------------------------------------------------
-        for (int i = 0; i < tokens_to_write; ++i)
-        {
-            const int src_row = src_start + i;
-            int dst_pos = 0;
-
-            if (entry.size < max_seq_len_)
+            };
+            if (!use_parallel)
             {
-                // Ring buffer is not yet full: append at the next free slot.
-                // The next free slot is (head + size) wrapped around.
-                dst_pos = (entry.head + entry.size) % max_seq_len_;
-                ++entry.size;
+                for (int i = 0; i < retained; ++i)
+                    for (int h = 0; h < local_n_kv_heads_; ++h)
+                        copy_head_pos(h, i);
             }
             else
             {
-                // Ring buffer is full: overwrite the oldest token at `head`,
-                // then advance head to the next oldest.
-                if (!wrap_warned_)
+                const size_t total = static_cast<size_t>(local_n_kv_heads_) * static_cast<size_t>(retained);
+                ::llaminar::v2::noteOpenMPTeamFork();
+#pragma omp parallel for schedule(static)
+                for (size_t task = 0; task < total; ++task)
                 {
-                    LOG_WARN("Context window full (" << max_seq_len_
-                                                     << " tokens). Sliding window is now overwriting oldest tokens. "
-                                                     << "Use -c <size> to increase context length.");
-                    wrap_warned_ = true;
+                    const int h = static_cast<int>(task / static_cast<size_t>(retained));
+                    const int i = static_cast<int>(task - static_cast<size_t>(h) * static_cast<size_t>(retained));
+                    copy_head_pos(h, i);
                 }
-                dst_pos = entry.head;
-                entry.head = (entry.head + 1) % max_seq_len_;
             }
-
-            const bool ok = (layout_mode_ == KVCacheLayoutMode::HEAD_MAJOR)
-                                ? copy_head_major_token(src_row, dst_pos)
-                                : copy_position_major_token(src_row, dst_pos);
-            if (!ok)
+        }
+        else
+        {
+            auto copy_pos = [&](int i) noexcept {
+                const int plan_row = first + i;
+                const int src_row = src_start + plan_row;
+                const int dst_pos = plan.destination(plan_row);
+                std::memcpy(dk + static_cast<size_t>(dst_pos) * k_rb, sk + static_cast<size_t>(src_row) * k_rb, k_rb);
+                std::memcpy(dv + static_cast<size_t>(dst_pos) * v_rb, sv + static_cast<size_t>(src_row) * v_rb, v_rb);
+            };
+            if (!use_parallel)
             {
-                return false;
+                for (int i = 0; i < retained; ++i)
+                    copy_pos(i);
+            }
+            else
+            {
+                ::llaminar::v2::noteOpenMPTeamFork();
+#pragma omp parallel for schedule(static)
+                for (int i = 0; i < retained; ++i)
+                    copy_pos(i);
             }
         }
 
+        entry.head = plan.headAfter();
+        entry.size = plan.sizeAfter();
         return true;
     }
 
@@ -892,6 +1133,14 @@ namespace llaminar2
                 const auto *values = dynamic_cast<const TensorBase *>(V);
                 if (keys && values)
                     return appendConvertedFP16(layer, seq_idx, *keys, *values, verifier_rows,
+                        ConvertedAppendGeometry::Verifier);
+            }
+            if constexpr (KPrecision == ActivationPrecision::Q16_1 && VPrecision == ActivationPrecision::Q16_1)
+            {
+                const auto *keys = dynamic_cast<const TensorBase *>(K);
+                const auto *values = dynamic_cast<const TensorBase *>(V);
+                if (keys && values)
+                    return appendConvertedQ16(layer, seq_idx, *keys, *values, verifier_rows,
                         ConvertedAppendGeometry::Verifier);
             }
             LOG_ERROR("[CPURingKVCache] Grouped verifier append type mismatch: K="
