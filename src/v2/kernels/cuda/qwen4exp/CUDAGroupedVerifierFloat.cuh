@@ -139,6 +139,8 @@ namespace llaminar2::cuda::grouped_verifier
             const int orig_r = packed >> 8;
             const int slot = packed & 0xFF;
             const std::size_t flat_slot = static_cast<std::size_t>(orig_r) * a.top_k + slot;
+            if (a.out1 != nullptr)
+                val = __fmul_rn(a.out1[flat_slot], val);
             a.out0[flat_slot * a.out_ld + col] = val;
         }
     }

@@ -14,6 +14,21 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
 {
 namespace
 {
+    __device__ __forceinline__ const DeviceMoEPlacementBank *resolvePrefillFloatPlacementBank(
+        const DeviceMoELayerRuntime *runtime) noexcept
+    {
+        if (!runtime)
+            return nullptr;
+        const DeviceMoEPlacementBank *banks =
+            (runtime->current_batch_llep_transient_bank_active != 0u)
+                ? runtime->banks
+                : (runtime->overlay_placement_banks ? runtime->overlay_placement_banks : runtime->banks);
+        const std::uint32_t bank_idx = runtime->overlay_epoch_ticket
+            ? static_cast<std::uint32_t>(runtime->overlay_epoch_ticket->selector & 1u)
+            : (runtime->active_bank & 1u);
+        return &banks[bank_idx];
+    }
+
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 890)
     __global__ __launch_bounds__(256, 2)
 #else
@@ -27,10 +42,12 @@ namespace
 
         __shared__ detail::PrefillHCFFNShared sh;
         __shared__ volatile std::uintptr_t s_scratch_addr;
+        __shared__ const DeviceMoEPlacementBank *s_bank;
         __shared__ volatile int s_ctx[6]; // [0]=live_rows, [1]=cta_id, [2]=num_ctas, [3]=r_sk, [4]=hc_dn_sk, [5]=status
         if (retained_prefill::localTid() == 0)
         {
             s_scratch_addr = reinterpret_cast<std::uintptr_t>(inv.scratch);
+            s_bank = resolvePrefillFloatPlacementBank(inv.runtime_layer);
             s_ctx[0] = live_rows_init;
             s_ctx[1] = static_cast<int>(blockIdx.x);
             s_ctx[2] = static_cast<int>(gridDim.x);
@@ -214,9 +231,7 @@ namespace
             const unsigned lane = static_cast<unsigned>(tid & 31);
             auto *router_logits = reinterpret_cast<float *>(sptr(11));
             auto *expert_counts = reinterpret_cast<std::uint32_t *>(sptr(12));
-            const std::uint8_t *local_mask = inv.runtime_layer
-                ? inv.runtime_layer->banks[inv.runtime_layer->active_bank & 1u].local_compute_mask
-                : inv.direct_local_mask;
+            const std::uint8_t *local_mask = s_bank ? s_bank->local_compute_mask : inv.direct_local_mask;
             const int r_sk = s_ctx[3];
             const int n_exp = inv.num_experts;
             const int top_k = inv.top_k;
@@ -448,8 +463,7 @@ namespace
             auto *dn_tile_off    = gu_tile_off + (inv.num_experts + 1);
             if (tid == 0)
             {
-                const auto *rt_exp = inv.runtime_layer
-                    ? inv.runtime_layer->banks[inv.runtime_layer->active_bank & 1u].experts : nullptr;
+                const auto *rt_exp = s_bank ? s_bank->experts : nullptr;
                 const std::uint32_t gu_tn64 = static_cast<std::uint32_t>((inv.routed_intermediate + 63) / 64);
                 const std::uint32_t dn_tn64 = static_cast<std::uint32_t>((inv.hidden + 63) / 64);
                 const std::uint32_t dn_tn128 = static_cast<std::uint32_t>((inv.hidden + 127) / 128);
@@ -499,9 +513,7 @@ namespace
             auto *expert_counts  = reinterpret_cast<std::uint32_t *>(sptr(12));
             auto *expert_offsets = reinterpret_cast<std::uint32_t *>(sptr(13));
             auto *packed_src     = reinterpret_cast<std::int32_t *>(sptr(16));
-            const std::uint8_t *local_mask = inv.runtime_layer
-                ? inv.runtime_layer->banks[inv.runtime_layer->active_bank & 1u].local_compute_mask
-                : inv.direct_local_mask;
+            const std::uint8_t *local_mask = s_bank ? s_bank->local_compute_mask : inv.direct_local_mask;
             const int total_pairs = live_rows * inv.top_k;
             const int total_threads = num_ctas * 256;
             for (int p = cta_id * 256 + tid; p < total_pairs; p += total_threads)
@@ -609,8 +621,7 @@ namespace
                             const std::uint32_t start_row = e_off[eid];
                             const int cnt = static_cast<int>(e_off[eid + 1] - start_row);
                             const auto *pk_src = reinterpret_cast<const std::int32_t *>(sptr(16)) + start_row;
-                            const auto *rt_exp = inv.runtime_layer
-                                ? inv.runtime_layer->banks[inv.runtime_layer->active_bank & 1u].experts : nullptr;
+                            const auto *rt_exp = s_bank ? s_bank->experts : nullptr;
                             const DeviceMoEWeightFormat e_fmt = rt_exp ? rt_exp[eid].weight_format : inv.direct_floating_format;
                             if (deviceMoEWeightFormatIsFloating(e_fmt))
                             {
@@ -668,8 +679,7 @@ namespace
                     const int32_t eid = sh.moe.loop_state[2];
                     const int local_tile = sh.moe.loop_state[3];
                     const int Fr = inv.routed_intermediate;
-                    const auto *rt_exp = inv.runtime_layer
-                        ? inv.runtime_layer->banks[inv.runtime_layer->active_bank & 1u].experts : nullptr;
+                    const auto *rt_exp = s_bank ? s_bank->experts : nullptr;
                     const DeviceMoEWeightFormat e_fmt = rt_exp ? rt_exp[eid].weight_format : inv.direct_floating_format;
                     const auto enc = retained_prefill::moeWeightFormatToEncoding(e_fmt);
                     const auto &fg = rt_exp ? rt_exp[eid].floating_gate : inv.direct_floating_gate_descs[eid];
@@ -737,8 +747,7 @@ namespace
                             const std::uint32_t start_row = e_off[eid];
                             const int cnt = static_cast<int>(e_off[eid + 1] - start_row);
                             const auto *pk_src = reinterpret_cast<const std::int32_t *>(sptr(16)) + start_row;
-                            const auto *rt_exp = inv.runtime_layer
-                                ? inv.runtime_layer->banks[inv.runtime_layer->active_bank & 1u].experts : nullptr;
+                            const auto *rt_exp = s_bank ? s_bank->experts : nullptr;
                             const DeviceMoEWeightFormat e_fmt = rt_exp ? rt_exp[eid].weight_format : inv.direct_floating_format;
                             if (deviceMoEWeightFormatIsFloating(e_fmt))
                             {
@@ -798,8 +807,7 @@ namespace
                     const int32_t eid = sh.moe.loop_state[2];
                     const int local_tile = sh.moe.loop_state[3];
                     const int Fr = inv.routed_intermediate;
-                    const auto *rt_exp = inv.runtime_layer
-                        ? inv.runtime_layer->banks[inv.runtime_layer->active_bank & 1u].experts : nullptr;
+                    const auto *rt_exp = s_bank ? s_bank->experts : nullptr;
                     const DeviceMoEWeightFormat e_fmt = rt_exp ? rt_exp[eid].weight_format : inv.direct_floating_format;
                     const auto enc = retained_prefill::moeWeightFormatToEncoding(e_fmt);
                     const auto &fd = rt_exp ? rt_exp[eid].floating_down : inv.direct_floating_down_descs[eid];
@@ -838,9 +846,7 @@ namespace
         {
             const int tid = retained_prefill::localTid();
             auto *sh_gate_fac = reinterpret_cast<float *>(sptr(10));
-            const std::uint8_t *local_mask = inv.runtime_layer
-                ? inv.runtime_layer->banks[inv.runtime_layer->active_bank & 1u].local_compute_mask
-                : inv.direct_local_mask;
+            const std::uint8_t *local_mask = s_bank ? s_bank->local_compute_mask : inv.direct_local_mask;
             const int hidden4 = inv.hidden >> 2;
             const int total_v4 = live_rows * hidden4;
             const int total_threads = num_ctas * 256;
