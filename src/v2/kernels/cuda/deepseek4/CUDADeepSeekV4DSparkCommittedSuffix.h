@@ -36,6 +36,23 @@ struct DSparkCommittedSuffixSource
 void recordCUDADeepSeekV4DSparkCommittedFCNorm(DSparkCommittedSuffixSource source, std::span<const float> gain,
     std::span<float> projected, float eps, void *exactStream);
 
+/** @brief One BF16 matrix of the committed context, whole and in its original representation. */
+struct DSparkCommittedBF16Projection
+{
+    std::span<const std::uint16_t> weights; ///< [columns, reduction].
+    std::span<const float> input;           ///< [retained pitch, reduction]; the live suffix begins at row zero.
+    std::span<float> output;                ///< [retained pitch, columns]; only live rows are written.
+    int columns, reduction;                 ///< Multiples of 8 and of 512.
+};
+
+/**
+ * @brief Record the projection of exactly the live suffix rows.
+ * @throws std::invalid_argument For another shape, wrong extents, aliased operands or a missing stream.
+ * @details A block computes eight columns for up to eight rows from weights that it loads once. The chains of a row do not depend on the
+ * other rows, so a row has the same bits in a prefill chunk and among the accepted rows of a transaction.
+ */
+void recordCUDADeepSeekV4DSparkCommittedBF16(DSparkCommittedSuffixSource source, const DSparkCommittedBF16Projection &projection, void *exactStream);
+
 /** @brief Exact committed output interval and the native arithmetic policy of one draft stage. */
 struct DSparkCommittedSuffixKVArgs
 {

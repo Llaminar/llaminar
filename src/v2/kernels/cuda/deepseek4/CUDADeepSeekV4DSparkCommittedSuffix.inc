@@ -104,6 +104,70 @@ __global__ __launch_bounds__(cuda_detail::kThreads) void packCommittedDSparkKVKe
     cuda_detail::packKVShared(a.format, vec, exponents, entry);
 }
 
+/** @brief Work of one counted BF16 projection. */
+struct CountedBF16Work
+{
+    static constexpr int kRows = 8, kColumns = 8, kChunk = 512; ///< Rows and columns of a block; reduction elements in shared memory at a time.
+    DSparkCommittedSuffixSource source;
+    const std::uint16_t *weights;
+    const float *input;
+    float *output;
+    int columns, reduction;
+};
+
+#if CUDART_VERSION >= 13000
+/** @brief Give the projection node one block per eight columns and eight live rows. */
+__global__ void prepareCommittedBF16Kernel(cudaGraphDeviceNode_t work, DSparkCommittedSuffixSource source, unsigned columnTiles)
+{
+    const auto rows = static_cast<unsigned>(liveSuffix(*source.liveRows, source));
+    const unsigned blocks = (rows + CountedBF16Work::kRows - 1u) / CountedBF16Work::kRows * columnTiles;
+    if (cudaGraphKernelNodeSetEnabled(work, blocks != 0) != cudaSuccess || (blocks && cudaGraphKernelNodeSetGridDim(work, dim3(blocks)) != cudaSuccess)) __trap();
+}
+#endif
+
+/**
+ * @brief Warp w computes column w of the tile. Lane l adds the elements l, l + 32, ... of the reduction in this order, then the lanes are joined
+ * pairwise at distances 16, 8, 4, 2, 1.
+ */
+__global__ __launch_bounds__(cuda_detail::kThreads) void projectCommittedBF16Kernel(const __grid_constant__ CountedBF16Work a)
+{
+    using W = CountedBF16Work;
+    __shared__ float x[W::kRows][W::kChunk];
+    const int live = liveSuffix(*a.source.liveRows, a.source), tiles = a.columns / W::kColumns;
+    const int first = static_cast<int>(blockIdx.x) / tiles * W::kRows, rows = min(W::kRows, live - first);
+    const int column = static_cast<int>(blockIdx.x) % tiles * W::kColumns + static_cast<int>(threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (rows <= 0) __trap();
+    const auto *const weights = a.weights + static_cast<std::size_t>(column) * a.reduction;
+    float sum[W::kRows] = {};
+#pragma unroll 1
+    for (int k = 0; k < a.reduction; k += W::kChunk)
+    {
+        // The weights of the chunk are requested before its input is staged. 16 elements per lane, neighbours 32 apart.
+        unsigned short w[W::kChunk / 32];
+#pragma unroll
+        for (int j = 0; j < W::kChunk / 32; ++j) w[j] = weights[k + 32 * j + lane];
+#pragma unroll 1
+        for (int cell = threadIdx.x; cell < rows * W::kChunk; cell += cuda_detail::kThreads)
+            x[cell / W::kChunk][cell % W::kChunk] = a.input[static_cast<std::size_t>(first + cell / W::kChunk) * a.reduction + k + cell % W::kChunk];
+        __syncthreads();
+#pragma unroll
+        for (int r = 0; r < W::kRows; ++r)
+            if (r < rows)
+#pragma unroll
+                for (int j = 0; j < W::kChunk / 32; ++j) sum[r] = __fmaf_rn(x[r][32 * j + lane], __uint_as_float(static_cast<unsigned>(w[j]) << 16), sum[r]);
+        __syncthreads();
+    }
+#pragma unroll
+    for (int r = 0; r < W::kRows; ++r)
+        if (r < rows)
+        {
+            float total = sum[r];
+#pragma unroll
+            for (int distance = 16; distance; distance >>= 1) total = __fadd_rn(total, __shfl_down_sync(0xffffffffu, total, distance));
+            if (!lane) a.output[static_cast<std::size_t>(first + r) * a.columns + column] = total;
+        }
+}
+
 /** @return Exact overflow-checked native address interval for a cold span. */
 std::pair<std::uintptr_t, std::uintptr_t> interval(const void *p, std::size_t bytes, std::size_t alignment)
 {
@@ -199,5 +263,39 @@ void recordCUDADeepSeekV4DSparkCommittedSuffixKV(const DSparkCommittedSuffixKVAr
     auto *kernel = a.projectionPlanes == 1 ? reinterpret_cast<void *>(packCommittedDSparkKVKernel<false>) :
         reinterpret_cast<void *>(packCommittedDSparkKVKernel<true>);
     recordContextPrimitive<false>(a.source, work, kernel, stream);
+}
+
+void recordCUDADeepSeekV4DSparkCommittedBF16(DSparkCommittedSuffixSource source, const DSparkCommittedBF16Projection &p, void *stream)
+{
+    using W = CountedBF16Work;
+    const auto pitch = static_cast<std::size_t>(requireSource(source));
+    if (p.columns <= 0 || p.columns % W::kColumns || p.reduction <= 0 || p.reduction % W::kChunk ||
+        p.weights.size() != static_cast<std::size_t>(p.columns) * p.reduction || p.input.size() != pitch * p.reduction || p.output.size() != pitch * p.columns)
+        throw std::invalid_argument("DeepSeek-V4 DSpark committed BF16 projection has another shape or incomplete operands");
+    requireDisjoint(interval(p.output.data(), p.output.size_bytes(), alignof(float)),
+        {interval(p.weights.data(), p.weights.size_bytes(), alignof(std::uint16_t)), interval(p.input.data(), p.input.size_bytes(), alignof(float)),
+         interval(source.liveRows, sizeof(int), alignof(int))});
+    const auto native = cuda_detail::explicitStream(stream);
+#if CUDART_VERSION >= 13000
+    CountedBF16Work args{source, p.weights.data(), p.input.data(), p.output.data(), p.columns, p.reduction};
+    auto columnTiles = static_cast<unsigned>(p.columns / W::kColumns);
+    cudaGraphDeviceNode_t workNode{};
+    void *controlArgs[]{&workNode, &source, &columnTiles};
+    void *workArgs[]{&args};
+    cudaKernelNodeParams control{};
+    control.func = reinterpret_cast<void *>(prepareCommittedBF16Kernel);
+    control.gridDim = control.blockDim = dim3(1);
+    control.kernelParams = controlArgs;
+    cudaKernelNodeParams work{};
+    work.func = reinterpret_cast<void *>(projectCommittedBF16Kernel);
+    work.gridDim = dim3(1); // The controller sets the real nonempty grid before execution.
+    work.blockDim = dim3(cuda_detail::kThreads);
+    work.kernelParams = workArgs;
+    if (const auto status = appendCUDADeferredKernelLaunch(native, control, std::size(controlArgs), work); status != cudaSuccess)
+        throw std::runtime_error(std::string("DeepSeek-V4 DSpark committed BF16 projection could not be recorded: ") + cudaGetErrorString(status));
+#else
+    (void)native;
+    throw std::runtime_error("DeepSeek-V4 DSpark counted context requires CUDA 13");
+#endif
 }
 } // namespace llaminar2::deepseek4
