@@ -24,8 +24,10 @@
 
 #include "../../../../utils/PagedKVTestPools.h"
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -368,6 +370,29 @@ void record(std::ostream &output)
     }
     output << "end\n";
 }
+/**
+ * @brief Compare a ring's outputs with the recording.
+ *
+ * The recording comes from an ARM64 machine and holds there byte for byte. The
+ * vector kernels of other instruction sets add in another order, so their
+ * last bits differ: by 5e-7 of the largest value at most with AVX-512.
+ */
+void expectRecorded(const std::vector<float> &ring, const std::vector<float> &recorded)
+{
+    ASSERT_EQ(ring.size(), recorded.size());
+#if defined(__aarch64__)
+    EXPECT_EQ(std::memcmp(ring.data(), recorded.data(), ring.size() * sizeof(float)), 0);
+#else
+    float largest = 0.0f, difference = 0.0f;
+    for (std::size_t i = 0; i < ring.size(); ++i)
+    {
+        ASSERT_TRUE(std::isfinite(ring[i])) << i;
+        largest = std::max(largest, std::abs(recorded[i]));
+        difference = std::max(difference, std::abs(ring[i] - recorded[i]));
+    }
+    EXPECT_LE(difference, 2e-6f * largest);
+#endif
+}
 } // namespace
 
 /** @test Independent serial Q16 ring and native packed stage agree for both basis policies. */
@@ -394,18 +419,17 @@ TEST(CPUQ16PagedKV, RecordedRingBoundariesReplayAtOneAndThreeSeats)
     for (const bool rotated : {false, true})
     {
         SCOPED_TRACE(rotated);
+        std::vector<std::vector<float>> rings;
         for (const auto &seat : trace)
         {
-            const auto ring = runRing(seat, rotated);
-            const auto &frozen = seat.output[rotated];
-            ASSERT_EQ(ring.size(), frozen.size());
-            EXPECT_EQ(std::memcmp(ring.data(), frozen.data(), ring.size() * sizeof(float)), 0);
+            const auto &ring = rings.emplace_back(runRing(seat, rotated));
+            expectRecorded(ring, seat.output[rotated]);
         }
         for (const int seats : {1, 3})
         {
             SCOPED_TRACE(seats);
-            // Both retained and disk-restored histories must match the same
-            // independent frozen ring oracle across fresh PMA instances.
+            // Both retained and disk-restored histories must match the ring of
+            // this machine byte for byte, across fresh PMA instances.
             for (const auto &tiers : {PagedKVTierLimits{},
                      PagedKVTierLimits{.disk_cap_bytes = 1u << 20, .disk_dir = path}})
             for (int replay = 0; replay < 2; ++replay)
@@ -415,9 +439,9 @@ TEST(CPUQ16PagedKV, RecordedRingBoundariesReplayAtOneAndThreeSeats)
                 for (int i = 0; i < seats; ++i)
                 {
                     SCOPED_TRACE(i);
-                    const auto &frozen = trace[i].output[rotated];
-                    ASSERT_EQ(packed[i].size(), frozen.size());
-                    EXPECT_EQ(std::memcmp(packed[i].data(), frozen.data(), frozen.size() * sizeof(float)), 0);
+                    const auto &ring = rings[static_cast<std::size_t>(i)];
+                    ASSERT_EQ(packed[i].size(), ring.size());
+                    EXPECT_EQ(std::memcmp(packed[i].data(), ring.data(), ring.size() * sizeof(float)), 0);
                 }
             }
         }
