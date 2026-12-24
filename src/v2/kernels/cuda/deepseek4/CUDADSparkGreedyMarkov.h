@@ -36,6 +36,13 @@ namespace llaminar2::deepseek4
         float *confidence = nullptr;      ///< Original raw confidence logit for this exact row.
     };
 
+    /** @return Vocabulary winners that the resident grid publishes per row: one per block, and a block has at least one batch of 32 columns. */
+    constexpr std::size_t dsparkMarkovPartials(int vocab) noexcept
+    {
+        constexpr std::size_t most = 1024; // More blocks than any admitted device keeps resident.
+        const auto batches = (static_cast<std::size_t>(vocab) + 31u) / 32u;
+        return batches < most ? batches : most;
+    }
     /** @brief Stable physical operands of the original W1→W2→singleton proposal law. */
     struct CUDADSparkGreedyMarkovBinding
     {

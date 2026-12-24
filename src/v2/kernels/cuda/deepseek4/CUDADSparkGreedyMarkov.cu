@@ -51,12 +51,16 @@ namespace
         std::int32_t *proposal;
     };
 
+    constexpr int kHeldConfidence = 4608; ///< Widest confidence operand that a block holds. The release model has 4096 + 256.
+    constexpr unsigned kResidents = 3;    ///< Blocks per processor.
+
     /** @brief One CTA owns its current Q8 tile and final vocabulary winner. */
     struct MarkovScratch
     {
         float kpart[projection::kPartitionChunk][32];
         float warpValues[warps];
         int warpIds[warps];
+        float confidenceInput[kHeldConfidence], confidenceWeight[kHeldConfidence]; ///< Operands of the confidence, for publishHeldConfidence().
     };
 
     /** @brief Decode the existing native W1 source row, without another target-side table. */
@@ -70,6 +74,45 @@ namespace
         case TensorType::Q8_0: return native_embedding::decode<TensorType::Q8_0>(row, column, {});
         default: __trap(); return 0.f;
         }
+    }
+
+    /**
+     * @brief cuda_markov::publishConfidence() by a whole block, with the bits of its chains.
+     *
+     * One warp reads 136 steps there, and each step waits for the one before: about 0.1 ms per row for which the whole grid waits. Here all threads fetch the
+     * operands at once and the first warp runs the same chains from shared memory.
+     */
+    __device__ __forceinline__ void publishHeldConfidence(const DSparkMarkovOperands &a, MarkovScratch &s)
+    {
+        const int width = a.hidden + a.rank, t = static_cast<int>(threadIdx.x);
+#pragma unroll 8
+        for (int c = t; c < width; c += static_cast<int>(threads))
+        {
+            const float input = c < a.hidden ? a.preNorm[c] : a.embedding[c - a.hidden];
+            float first, second = input; // The chain adds first * second.
+            if (a.confidenceFormat == WeightFormat::Q8_0)
+            {
+                const auto *b = static_cast<const std::uint8_t *>(a.confidenceWeight) + static_cast<std::size_t>(c / 32) * math::kQ8BlockBytes;
+                first = math::halfToFloat(static_cast<std::uint16_t>(b[0] | (b[1] << 8)));
+                second = static_cast<float>(static_cast<std::int8_t>(b[2 + (c & 31)])) * input;
+            }
+            else
+                first = a.confidenceFormat == WeightFormat::BF16 ? math::bf16ToFloat(static_cast<const std::uint16_t *>(a.confidenceWeight)[c])
+                                                                : static_cast<const float *>(a.confidenceWeight)[c];
+            s.confidenceWeight[c] = first;
+            s.confidenceInput[c] = second;
+        }
+        __syncthreads();
+        if (t < 32)
+        {
+            float sum = 0.0f;
+            for (int c = t; c < width; c += 32) sum = fmaf(s.confidenceWeight[c], s.confidenceInput[c], sum);
+#pragma unroll
+            for (int stride = 16; stride > 0; stride /= 2) sum += __shfl_xor_sync(0xffffffffu, sum, stride);
+            if (!t) *a.confidence = sum;
+        }
+        for (int c = t; c < width; c += static_cast<int>(threads)) a.confidenceInput[c] = c < a.hidden ? a.preNorm[c] : a.embedding[c - a.hidden]; // For observation.
+        __syncthreads();
     }
 
     /** @brief Exact standalone FP32 column tree with eight physically independent columns per CTA. */
@@ -183,7 +226,7 @@ namespace
 
     /** @brief Retain the inherently sequential predecessor edge, not any serial target or repeated GPU launch. */
     template<projection::DecodeKind Kind>
-    __global__ __launch_bounds__(threads) void residentDSparkGreedyMarkovKernel(const __grid_constant__ NativeArgs a)
+    __global__ __launch_bounds__(threads, kResidents) void residentDSparkGreedyMarkovKernel(const __grid_constant__ NativeArgs a)
     {
         __shared__ MarkovScratch scratch;
         const auto grid = cooperative_groups::this_grid();
@@ -201,7 +244,11 @@ namespace
             operands.preNorm += std::size_t(row) * a.base.hidden;
             operands.logits += std::size_t(row) * a.base.vocab;
             operands.confidence += row;
-            if (blockIdx.x == 0u && threadIdx.x < 32u) cuda_markov::publishConfidence(operands);
+            if (blockIdx.x == 0u)
+            {
+                if (operands.hidden + operands.rank <= kHeldConfidence) publishHeldConfidence(operands, scratch);
+                else if (threadIdx.x < 32u) cuda_markov::publishConfidence(operands);
+            }
             const auto candidate = projectAndOffer<Kind>(a, operands.logits, scratch, grid);
             const auto best = cuda_argmax_block_reduce(candidate, scratch.warpValues, scratch.warpIds);
             if (threadIdx.x == 0u)
@@ -280,11 +327,10 @@ CUDADSparkGreedyMarkovProgram CUDADSparkGreedyMarkovProgram::prepare(DeviceId de
     const NativeArgs args{a, w2, b.inputWeights, b.inputFormat, stride, b.blockRows, b.anchor,
         b.codes.data(), b.scales.data(), b.partialIds.data(), b.partialValues.data(), b.supportStride, b.support, b.probability, b.proposal};
     const auto native = Boundary::prepare(device, function, threads, 0u, workspaceGeneration);
-    // Quote the original vocabulary's exact argmax partition extent, then
-    // cap it by the loaded native resources. No allocation capacity selects work.
-    const auto original = 1u + (static_cast<unsigned>(b.vocab) - 1u) / (ARGMAX_REDUCE_THREADS * ARGMAX_ELEMS_PER_THREAD);
-    const auto blocks = std::min(original, native.maximumGrid());
-    if (!blocks || b.partialIds.size() < blocks || b.partialValues.size() < blocks)
+    // Every block has columns of its own. The winner does not depend on their number: ties go to the lowest identifier.
+    const auto blocks = static_cast<unsigned>(std::min({dsparkMarkovPartials(b.vocab), static_cast<std::size_t>(native.maximumGrid()),
+        b.partialIds.size(), b.partialValues.size()}));
+    if (!blocks)
         throw std::invalid_argument("DeepSeek-V4 resident Markov lost its original vocabulary partials");
     return CUDADSparkGreedyMarkovProgram(std::make_shared<const Impl>(Impl{args, native, blocks}));
 }

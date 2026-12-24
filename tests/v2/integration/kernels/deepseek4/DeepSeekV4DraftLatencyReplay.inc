@@ -72,10 +72,13 @@ TEST_F(DeepSeekV4CUDAKernels, MixerWarpArithmeticReplay)
         }
 }
 
-/** @test The release rank of 256 keeps the bias fold, the biased logits and the winners of the original column dot. */
+/**
+ * @test The release rank of 256 keeps the bias fold, the biased logits and the winners of the original column dot, and the release width of the confidence keeps
+ * the chains of the original single warp.
+ */
 TEST_F(DeepSeekV4CUDAKernels, DSparkGreedyMarkovHeldRankReplay)
 {
-    constexpr int vocab = 2500, rows = 5, hidden = 32, rank = 256, stride = 1, partials = 3;
+    constexpr int vocab = 2500, rows = 5, hidden = 4096, rank = 256, stride = 1, partials = 79;
     int ordinal = -1;
     CUDA_OK(cudaGetDevice(&ordinal));
     const auto device = llaminar2::DeviceId::cuda(ordinal);
@@ -103,8 +106,9 @@ TEST_F(DeepSeekV4CUDAKernels, DSparkGreedyMarkovHeldRankReplay)
         else std::memcpy(native.data(), matrix.data(), native.size());
         upload(w1, lookup);
         upload(w2, native);
-        upload(h, std::vector<float>(h.count, 0.f));
-        upload(confWeight, std::vector<float>(confWeight.count, 0.f));
+        const auto states = randomVector(h.count, 184), confidenceWeights = randomVector(confWeight.count, 185);
+        upload(h, states);
+        upload(confWeight, confidenceWeights);
         upload(anchor, std::vector<int>{1234});
         // The host fold of floating_projection::originalWarpDot() for one block of 256 columns.
         const auto dot = [](const float *a, const float *w) {
@@ -122,9 +126,15 @@ TEST_F(DeepSeekV4CUDAKernels, DSparkGreedyMarkovHeldRankReplay)
         };
         auto expected = prior;
         std::vector<int> winners(rows);
-        std::vector<float> lastBias(vocab);
+        std::vector<float> lastBias(vocab), confidences(rows);
         for (int row = 0, token = 1234; row < rows; ++row)
         {
+            float lane[32] = {};
+            for (int c = 0; c < hidden + rank; ++c)
+                lane[c % 32] = std::fma(confidenceWeights[c], c < hidden ? states[std::size_t(row) * hidden + c] : lookup[std::size_t(token) * rank + c - hidden], lane[c % 32]);
+            for (int d = 16; d > 0; d /= 2)
+                for (int l = 0; l < d; ++l) lane[l] += lane[l + d];
+            confidences[row] = lane[0];
             int best = -1;
             for (int c = 0; c < vocab; ++c)
             {
@@ -152,6 +162,8 @@ TEST_F(DeepSeekV4CUDAKernels, DSparkGreedyMarkovHeldRankReplay)
             upload(logits, prior);
             ASSERT_TRUE(graph.launch());
             EXPECT_EQ(download(proposal), winners);
+            const auto gotConfidences = download(conf);
+            EXPECT_EQ(std::memcmp(gotConfidences.data(), confidences.data(), confidences.size() * sizeof(float)), 0);
             const auto gotLogits = download(logits), gotBias = download(bias);
             EXPECT_EQ(std::memcmp(gotLogits.data(), expected.data(), expected.size() * sizeof(float)), 0);
             EXPECT_EQ(std::memcmp(gotBias.data(), lastBias.data(), lastBias.size() * sizeof(float)), 0);

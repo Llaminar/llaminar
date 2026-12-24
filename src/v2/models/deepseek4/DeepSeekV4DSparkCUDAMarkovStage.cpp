@@ -52,7 +52,7 @@ public:
     MarkovStage(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, Roots roots,
         std::shared_ptr<const PreparedEmbeddingWeights> lookup, const int stride)
         : IComputeStage(owner->device()), owner_(std::move(owner)), roots_(std::move(roots)), lookup_(std::move(lookup)), stride_(stride),
-          storage_(device(), addresses()), partials_(1u + (owner_->manifest().block().vocab - 1u) / 1024u),
+          storage_(device(), addresses()), partials_(dsparkMarkovPartials(owner_->manifest().block().vocab)),
           codesCount_(owner_->global(G::MarkovOutput).tensor->native_type() == TensorType::Q8_0 ? owner_->manifest().markovRank() : 0) {}
 
     /** @return Bounded serial argmax partitions and optional native K32 pack. */
@@ -235,7 +235,7 @@ WorkspaceRequirements DSparkCUDAMarkovStage::quoteWorkspace(const DeepSeekV4Draf
 {
 #ifdef HAVE_CUDA
     WorkspaceRequirements out;
-    const auto partials = 1u + (m.block().vocab - 1u) / 1024u;
+    const auto partials = dsparkMarkovPartials(m.block().vocab);
     out.buffers.emplace_back(kValues, partials * sizeof(float));
     out.buffers.emplace_back(kIds, partials * sizeof(std::int32_t));
     if (ggufToTensorType(m.global(G::MarkovOutput).tensor.type) == TensorType::Q8_0)
