@@ -640,11 +640,12 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
                     {row, hc, hidden, reducedFFN.data, ptr(Post), ptr(Comb), trunk.data, trunk.data},
                     mapped ? routedFFN.data : nullptr};
             }
-            // With the whole grid the dataflow also exchanges both of its rows with another card. The reference reads and writes complete rows.
+            // With the whole grid every program also exchanges both of its rows with another card. The reference reads and writes complete rows.
+            // A program that ignores a declared sum leaves the other card waiting for ever, so no layout is exempt.
             std::optional<ScriptedPeer> peer;
             const auto peerPartial = randomVector(hidden, 1116, 0.0625f);
-            const bool receives = flow && guard == 4 && inv.priorFFN;
-            if (flow && guard == 4) peer.emplace(ratio == 4 ? 0 : 1, stream_);
+            const bool receives = guard == 4 && inv.priorFFN && !inv.priorFFN->routed;
+            if (guard == 4) peer.emplace(ratio == 4 ? 0 : 1, stream_);
             if (receives)
             {
                 auto complete = download(reducedFFN);
