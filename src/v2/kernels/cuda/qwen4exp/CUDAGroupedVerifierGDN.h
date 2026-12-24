@@ -37,6 +37,7 @@ namespace llaminar2::cuda::grouped_verifier_gdn
         Q8_Q6,
         Q8_Q6_Q8,
         Q5_Q5_HC6,
+        FloatMixed,
         GeneralCompat,
     };
 
@@ -107,6 +108,7 @@ namespace llaminar2::cuda::grouped_verifier_gdn
         VerifierProjection hc_down{};
         float *activated_down_out = nullptr;
         DeviceNativeQuantisedMatrixDesc hc_up_weights{};
+        PrefillMatrixOperand hc_up_float{}; ///< Non-Absent when hc_up is FP16/BF16/FP32.
         float *read_logits_out = nullptr;
         float *mixed_out = nullptr;
 
@@ -116,6 +118,8 @@ namespace llaminar2::cuda::grouped_verifier_gdn
         const std::uint16_t *beta_weights = nullptr;
         PrefillMatrixOperand alpha_alt{};
         PrefillMatrixOperand beta_alt{};
+        VerifierProjection alpha_quant{}; ///< Used when alpha weight is NativeQuantised (e.g. UD-Q8_K_XL).
+        VerifierProjection beta_quant{};  ///< Used when beta weight is NativeQuantised.
         float *alpha_output = nullptr;
         float *beta_output = nullptr;
 

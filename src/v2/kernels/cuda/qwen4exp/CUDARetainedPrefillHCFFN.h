@@ -54,6 +54,7 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
         ShardIQ1,
         ShardQ3X,
         ShardIQ3S,
+        FloatMixed,
         GeneralCompat,
     };
 
@@ -202,10 +203,15 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
         const DeviceNativeQuantisedMatrixDesc *direct_gate_descs = nullptr;
         const DeviceNativeQuantisedMatrixDesc *direct_up_descs = nullptr;
         const DeviceNativeQuantisedMatrixDesc *direct_down_descs = nullptr;
+        const DeviceMoEFloatingMatrixDesc *direct_floating_gate_descs = nullptr;
+        const DeviceMoEFloatingMatrixDesc *direct_floating_up_descs = nullptr;
+        const DeviceMoEFloatingMatrixDesc *direct_floating_down_descs = nullptr;
+        DeviceMoEWeightFormat direct_floating_format = DeviceMoEWeightFormat::NativeQuantised;
         const std::uint8_t *direct_local_mask = nullptr;
         std::uint64_t routed_gate_up_codebook_mask = 0;
         std::uint64_t routed_down_codebook_mask = 0;
         bool routed_gate_up_all_coded = false;
+        bool routed_has_floating = false;
 
         float *route_partials = nullptr;
         float *routed_out = nullptr;
@@ -231,7 +237,8 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
         int routed_intermediate,
         int shared_intermediate,
         std::size_t (&off)[24],
-        bool *overlay_routed_in_partials = nullptr) noexcept
+        bool *overlay_routed_in_partials = nullptr,
+        bool routed_has_floating = false) noexcept
     {
         const std::size_t M = static_cast<std::size_t>(row_capacity);
         const std::size_t H = static_cast<std::size_t>(hidden);
@@ -267,10 +274,15 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
         alloc(6,  M * (R / 32u) * sizeof(float));
         const std::size_t region_a_end = cur;
 
-        // Region B (Phases 5b..8 SwiGLU Q8 — strictly disjoint from Region A):
+        // Region B (Phases 5b..8 SwiGLU — strictly disjoint from Region A AND inv.route_partials):
+        // When routed_has_floating, slot 22 holds FP32 SwiGLU [max(M*Fs, MK*Fr)] disjoint from route_partials,
+        // and slot 23 holds optional Q8 codes+scales+sums if a layer mixes quantised & floating experts.
         cur = overlay_base;
-        alloc(22, std::max(M * Fs, MK * Fr) * sizeof(std::int8_t));
-        alloc(23, std::max(M * (Fs / 32u), MK * (Fr / 32u)) * (sizeof(float) + 4u * sizeof(std::int16_t)));
+        const std::size_t max_sw_elems = std::max(M * Fs, MK * Fr);
+        const std::size_t max_sw_blks = std::max(M * (Fs / 32u), MK * (Fr / 32u));
+        alloc(22, max_sw_elems * (routed_has_floating ? sizeof(float) : sizeof(std::int8_t)));
+        alloc(23, max_sw_blks * (sizeof(float) + 4u * sizeof(std::int16_t)) +
+                  (routed_has_floating ? alignUp64(max_sw_elems * sizeof(std::int8_t)) : 0u));
 
         // Slots 17..21 (scattered Q8 + Compat FP32 gate/up, live ONLY in Phases 5a..7) are strictly
         // time-disjoint from `inv.route_partials` (live ONLY in Phase 4a..4b Router Split-K and Phase 8..9).
@@ -281,8 +293,8 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
         rp_alloc(0, MK * H * sizeof(std::int8_t));
         rp_alloc(1, MK * (H / 32u) * sizeof(float));
         rp_alloc(2, MK * (H / 32u) * 4u * sizeof(std::int16_t));
-        rp_alloc(3, std::max(M * Fs, MK * Fr) * sizeof(float));
-        rp_alloc(4, std::max(M * Fs, MK * Fr) * sizeof(float));
+        rp_alloc(3, max_sw_elems * sizeof(float));
+        rp_alloc(4, max_sw_elems * sizeof(float));
         const std::size_t rp_cap = MK * H * sizeof(float);
         const bool fit_in_rp = (rp_cur <= rp_cap);
         if (overlay_routed_in_partials != nullptr)
@@ -297,19 +309,21 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
             alloc(17, MK * H * sizeof(std::int8_t));
             alloc(18, MK * (H / 32u) * sizeof(float));
             alloc(19, MK * (H / 32u) * 4u * sizeof(std::int16_t));
-            alloc(20, std::max(M * Fs, MK * Fr) * sizeof(float));
-            alloc(21, std::max(M * Fs, MK * Fr) * sizeof(float));
+            alloc(20, max_sw_elems * sizeof(float));
+            alloc(21, max_sw_elems * sizeof(float));
         }
         return (cur > region_a_end) ? cur : region_a_end;
     }
 
     [[nodiscard]] inline std::size_t retainedCUDAPrefillHCFFNScratchBytes(
         int row_capacity, int hidden, int low_rank, int num_experts, int top_k,
-        int routed_intermediate, int shared_intermediate) noexcept
+        int routed_intermediate, int shared_intermediate,
+        bool routed_has_floating = false) noexcept
     {
         std::size_t off[24]{};
         return populateCUDAPrefillHCFFNScratchOffsets(
-            row_capacity, hidden, low_rank, num_experts, top_k, routed_intermediate, shared_intermediate, off);
+            row_capacity, hidden, low_rank, num_experts, top_k, routed_intermediate, shared_intermediate,
+            off, nullptr, routed_has_floating);
     }
 
     struct PrefillHCFFNAdmission

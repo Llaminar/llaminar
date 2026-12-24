@@ -37,6 +37,7 @@ namespace llaminar2::cuda::retained_prefill_gdn
         Q5_Q6_Q6,
         Q8_Q6_Q8,
         Q5_Q5_HC6,
+        FloatMixed,
         GeneralCompat,
     };
 

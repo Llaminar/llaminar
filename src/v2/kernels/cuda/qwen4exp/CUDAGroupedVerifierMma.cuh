@@ -4186,7 +4186,9 @@ namespace llaminar2::cuda::grouped_verifier
         int cta_id,
         int num_ctas,
         float *__restrict__ tmp2 = nullptr,
-        unsigned hd_slots2 = 0u)
+        unsigned hd_slots2 = 0u,
+        float *__restrict__ tmp3 = nullptr,
+        unsigned hd_slots3 = 0u)
     {
         const unsigned hd_kb = static_cast<unsigned>(hc_down.k_partitions);
         const bool use_hd16 = (!Compat) && (live_rows >= 2) &&
@@ -4217,7 +4219,7 @@ namespace llaminar2::cuda::grouped_verifier
                 hc_down, live_rows, norm_codes, norm_scales,
                 hd_slots0, tmp0, tmp1, hd_slots1,
                 cta_id, hd_ctas, tmp2, hd_slots2,
-                Compat ? nullptr : &sh);
+                Compat ? nullptr : &sh, tmp3, hd_slots3);
         }
 
         const bool run_inj = overlap_inj

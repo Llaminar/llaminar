@@ -39,8 +39,10 @@ namespace detail
 {
     const void *lookupVerifierQSAPreShard1Entry(VerifierQSACodebookMode mode) noexcept;
     const void *lookupVerifierQSAPreShard2Entry(VerifierQSACodebookMode mode) noexcept;
+    const void *lookupVerifierQSAPreShardFloatEntry() noexcept;
     const void *lookupVerifierQSAPreShardCompatEntry() noexcept;
     const void *lookupVerifierQSAPostShard1Entry(VerifierQSACodebookMode mode) noexcept;
+    const void *lookupVerifierQSAPostShardFloatEntry() noexcept;
     const void *lookupVerifierQSAPostShardCompatEntry() noexcept;
 } // namespace detail
 
@@ -52,10 +54,22 @@ namespace
     constexpr unsigned kMaxM1RankBlocks = 10u;
     constexpr unsigned kM1PartChunk = 16u;
 
+    bool isFloatingWeight(const PrefillMatrixOperand &op) noexcept
+    {
+        return op.encoding == WeightEncoding::FP16 ||
+               op.encoding == WeightEncoding::BF16 ||
+               op.encoding == WeightEncoding::FP32;
+    }
+
     bool validProj(const VerifierProjection &p, int n, int k, bool require_out = true) noexcept
     {
-        return p.weights.valid() && p.weights.n == n && p.weights.k == k &&
-               (!require_out || p.output != nullptr) && p.k_partitions > 0 && p.blocks_per_partition > 0;
+        return p.validFor(n, k) && (!require_out || p.output != nullptr);
+    }
+
+    bool isFloatOrQ8Proj(const VerifierProjection &p) noexcept
+    {
+        return p.isFloating() ||
+               (p.encoding == WeightEncoding::NativeQuantised && p.weights.codebook_id == 19u);
     }
 
     __device__ __forceinline__ int2 ldCsInt2(const int2 *p)
@@ -1954,6 +1968,11 @@ GroupedVerifierQSAPreAdmission prepareCUDAGroupedVerifierQSAPre(
     const auto &hardware = cudaHardwareMetadata().at(device.ordinal);
     const std::size_t req_scratch = populateCUDAGroupedVerifierQSAPreScratchOffsets(
         inv.row_capacity, inv.hidden, inv.low_rank, inv.scratch_off);
+    const bool hc_up_is_float = isFloatingWeight(inv.hc_up_float) &&
+        inv.hc_up_float.n == 4 * inv.hidden && inv.hc_up_float.k == inv.low_rank &&
+        inv.hc_up_float.floating_weights != nullptr;
+    const bool hc_up_is_quant = !hc_up_is_float &&
+        inv.hc_up_weights.valid() && inv.hc_up_weights.n == 4 * inv.hidden && inv.hc_up_weights.k == inv.low_rank;
     if (inv.row_capacity <= 0 || inv.row_capacity > kMaxVerifierRows ||
         inv.hidden <= 0 || (inv.hidden % 64) != 0 ||
         inv.low_rank <= 0 || (inv.low_rank % 32) != 0 ||
@@ -1961,7 +1980,7 @@ GroupedVerifierQSAPreAdmission prepareCUDAGroupedVerifierQSAPre(
         !inv.trunk_out || !inv.norm_gain || !inv.normalized_out ||
         !inv.read_logits_out || !inv.mixed_out ||
         !validProj(inv.hc_down, inv.low_rank, 4 * inv.hidden) ||
-        !inv.hc_up_weights.valid() || inv.hc_up_weights.n != 4 * inv.hidden || inv.hc_up_weights.k != inv.low_rank ||
+        (!hc_up_is_float && !hc_up_is_quant) ||
         !validProj(inv.wq, inv.local_q_heads * 512, inv.hidden, false) ||
         !validProj(inv.wk, inv.local_kv_heads * 256, inv.hidden) ||
         !validProj(inv.wv, inv.local_kv_heads * 256, inv.hidden) ||
@@ -1977,15 +1996,19 @@ GroupedVerifierQSAPreAdmission prepareCUDAGroupedVerifierQSAPre(
     if (!llaminar2::cudamoe_detail::ensureCudaMoEIQGridTablesInitialized(device.ordinal))
         throw std::runtime_error("CUDAGroupedVerifierQSAPre failed to initialize device IQ lookup tables");
 
+    const bool has_core_float =
+        inv.hc_down.isFloating() || hc_up_is_float ||
+        inv.wq.isFloating() || inv.wk.isFloating() || inv.wv.isFloating();
+
     const std::uint8_t wq_cb = inv.wq.weights.codebook_id;
-    const unsigned hd_kb = static_cast<unsigned>(inv.hc_down.k_partitions);
+    const unsigned hd_kb = inv.hc_down.isFloating() ? 0u : static_cast<unsigned>(inv.hc_down.k_partitions);
     const unsigned hd_slots0 = static_cast<unsigned>(inv.hidden * 4) / static_cast<unsigned>(inv.low_rank);
     const unsigned hd_slots1 = (static_cast<unsigned>(inv.local_q_heads) * 256u) / static_cast<unsigned>(inv.low_rank);
     const unsigned hd_slots2 = (inv.fa_gate != nullptr) ? hd_slots1 : 0u;
     const unsigned hd_slots3 = (inv.mixed_out != nullptr)
         ? (static_cast<unsigned>(inv.hidden) / static_cast<unsigned>(inv.low_rank))
         : 0u;
-    const bool hc_allwarp_ok =
+    const bool hc_allwarp_ok = !inv.hc_down.isFloating() &&
         ((inv.hc_injection.encoding != WeightEncoding::NativeQuantised) ||
          (inv.hc_injection_quant.weights.valid() && inv.hc_injection_quant.weights.codebook_id == 19u)) &&
         (hd_kb >= 8u) && ((inv.low_rank & 15) == 0) &&
@@ -1998,6 +2021,37 @@ GroupedVerifierQSAPreAdmission prepareCUDAGroupedVerifierQSAPre(
         (inv.qsa_query_quant.weights.valid() &&
          (inv.qsa_query_quant.weights.codebook_id == 19u || inv.qsa_query_quant.weights.codebook_id == wq_cb));
 
+    bool dense_fa_m1_fast = false;
+    VerifierQSACodebookMode mode = VerifierQSACodebookMode::GeneralCompat;
+    const void *entry = nullptr;
+
+    if (has_core_float)
+    {
+        const bool inj_q8_or_float =
+            (inv.hc_injection.encoding != WeightEncoding::NativeQuantised) ||
+            (inv.hc_injection_quant.weights.valid() && inv.hc_injection_quant.weights.codebook_id == 19u);
+        const bool hc_up_q8_or_float = hc_up_is_float || (inv.hc_up_weights.codebook_id == 19u);
+        const bool key_q8_or_float = !inv.qsa_key_out || isFloatingWeight(inv.qsa_key_float) ||
+            (inv.qsa_key_quant.weights.valid() && inv.qsa_key_quant.weights.codebook_id == 19u);
+        const bool qry_q8_or_float = !inv.qsa_query_out || isFloatingWeight(inv.qsa_query_float) ||
+            (inv.qsa_query_quant.weights.valid() && inv.qsa_query_quant.weights.codebook_id == 19u);
+        const bool float_q8_only =
+            isFloatOrQ8Proj(inv.hc_down) && hc_up_q8_or_float && inj_q8_or_float &&
+            isFloatOrQ8Proj(inv.wq) && isFloatOrQ8Proj(inv.wk) && isFloatOrQ8Proj(inv.wv) &&
+            key_q8_or_float && qry_q8_or_float;
+        if (float_q8_only)
+        {
+            mode = VerifierQSACodebookMode::FloatMixed;
+            entry = detail::lookupVerifierQSAPreShardFloatEntry();
+        }
+        else
+        {
+            mode = VerifierQSACodebookMode::GeneralCompat;
+            entry = detail::lookupVerifierQSAPreShardCompatEntry();
+        }
+    }
+    else
+    {
     const bool inj_m1_ok =
         (inv.injection_out == nullptr) ||
         (inv.hc_injection.encoding == WeightEncoding::FP32) ||
@@ -2038,7 +2092,7 @@ GroupedVerifierQSAPreAdmission prepareCUDAGroupedVerifierQSAPre(
         (wq_cb == 8u) && (inv.wk.weights.codebook_id == 8u) && (inv.wv.weights.codebook_id == 8u) &&
         ((inv.wq.weights.n & 15) == 0) && ((inv.wk.weights.n & 7) == 0) && ((inv.wv.weights.n & 7) == 0) &&
         (inv.wq.k_partitions <= 80) && (inv.wk.k_partitions <= 80) && (inv.wv.k_partitions <= 80);
-    const bool dense_fa_m1_fast = dense_fa_m1_q8 || dense_fa_m1_q6_hc6;
+    dense_fa_m1_fast = dense_fa_m1_q8 || dense_fa_m1_q6_hc6;
 
     if (inv.row_capacity == 1 && !dense_fa_m1_fast && (wq_cb == 19u || wq_cb == 8u))
     {
@@ -2056,7 +2110,7 @@ GroupedVerifierQSAPreAdmission prepareCUDAGroupedVerifierQSAPre(
                      << " inj_cb=" << int(inv.hc_injection_quant.weights.codebook_id));
     }
 
-    VerifierQSACodebookMode mode = dense_fa_m1_q8
+    mode = dense_fa_m1_q8
         ? VerifierQSACodebookMode::Q8Only
         : (dense_fa_m1_q6_hc6
                ? VerifierQSACodebookMode::Q6Fast_HC6
@@ -2065,13 +2119,14 @@ GroupedVerifierQSAPreAdmission prepareCUDAGroupedVerifierQSAPre(
                      wq_cb, inv.wk.weights.codebook_id, inv.wv.weights.codebook_id,
                      key_fast, query_fast, hc_allwarp_ok));
 
-    const void *entry = dense_fa_m1_q8
+    entry = dense_fa_m1_q8
         ? reinterpret_cast<const void *>(&cudaGroupedVerifierDenseFAPreM1Kernel<19u, 19u>)
         : (dense_fa_m1_q6_hc6
                ? reinterpret_cast<const void *>(&cudaGroupedVerifierDenseFAPreM1Kernel<8u, 8u>)
                : detail::lookupVerifierQSAPreShard1Entry(mode));
     if (!entry) entry = detail::lookupVerifierQSAPreShard2Entry(mode);
     if (!entry) entry = detail::lookupVerifierQSAPreShardCompatEntry();
+    }
 
     // DenseFA M=1 uses <= 8 KB SMEM -> 4 CTAs/SM (320 CTAs on 82-SM sm_86!).
     // General M=1..16 uses <= 24 KB SMEM -> 2 CTAs/SM (160 CTAs), keeping 80 KB L1 cache for Q8 activations.
@@ -2105,7 +2160,7 @@ GroupedVerifierQSAPreAdmission prepareCUDAGroupedVerifierQSAPre(
                 " key_ok=" + std::to_string(int(key_fast)) +
                 " qry_ok=" + std::to_string(int(query_fast)) +
                 " hd_kb=" + std::to_string(hd_kb) +
-                " slots=" + std::to_string(hd_slots0 + hd_slots1 + hd_slots2) +
+                " slots=" + std::to_string(hd_slots0 + hd_slots1 + hd_slots2 + hd_slots3) +
                 " inj_enc=" + std::to_string(int(inv.hc_injection.encoding)) +
                 " inj_cb=" + std::to_string(int(inv.hc_injection_quant.weights.codebook_id)));
         PerfStatsCollector::addCounter("qfn_cuda_megakernel",
@@ -2163,23 +2218,36 @@ GroupedVerifierQSAPostAdmission prepareCUDAGroupedVerifierQSAPost(
         throw std::runtime_error("CUDAGroupedVerifierQSAPost failed to initialize device IQ lookup tables");
 
     const std::uint8_t wo_cb = inv.wo.weights.codebook_id;
-    const VerifierQSACodebookMode mode = selectVerifierQSAPostCodebookMode(wo_cb);
-    const bool use_m1_q8_dense_post =
-        dense_fa_post && (inv.row_capacity == 1) && (wo_cb == 19u);
-    const bool use_m1_q6_dense_post =
-        dense_fa_post && (inv.row_capacity == 1) && (wo_cb == 8u) && (inv.wo.k_partitions <= 128);
-    const bool use_m1_dense_post = use_m1_q8_dense_post || use_m1_q6_dense_post;
-    const bool use_m1_q8_post_w7 = use_m1_q8_dense_post && (inv.wo.k_partitions == 7);
-    const unsigned post_threads = use_m1_q8_post_w7 ? (7u * 32u) : kThreads;
+    VerifierQSACodebookMode mode = VerifierQSACodebookMode::GeneralCompat;
+    bool use_m1_dense_post = false;
+    bool use_m1_q8_post_w7 = false;
+    unsigned post_threads = kThreads;
+    const void *entry = nullptr;
+    if (inv.wo.isFloating())
+    {
+        mode = VerifierQSACodebookMode::FloatMixed;
+        entry = detail::lookupVerifierQSAPostShardFloatEntry();
+    }
+    else
+    {
+        mode = selectVerifierQSAPostCodebookMode(wo_cb);
+        const bool use_m1_q8_dense_post =
+            dense_fa_post && (inv.row_capacity == 1) && (wo_cb == 19u);
+        const bool use_m1_q6_dense_post =
+            dense_fa_post && (inv.row_capacity == 1) && (wo_cb == 8u) && (inv.wo.k_partitions <= 128);
+        use_m1_dense_post = use_m1_q8_dense_post || use_m1_q6_dense_post;
+        use_m1_q8_post_w7 = use_m1_q8_dense_post && (inv.wo.k_partitions == 7);
+        post_threads = use_m1_q8_post_w7 ? (7u * 32u) : kThreads;
 
-    const void *entry = use_m1_q8_dense_post
-        ? (use_m1_q8_post_w7
-               ? reinterpret_cast<const void *>(&cudaGroupedVerifierDenseFAPostM1Q8Kernel<7u>)
-               : reinterpret_cast<const void *>(&cudaGroupedVerifierDenseFAPostM1Q8Kernel<8u>))
-        : (use_m1_q6_dense_post
-               ? reinterpret_cast<const void *>(&cudaGroupedVerifierDenseFAPostM1Q6Kernel)
-               : detail::lookupVerifierQSAPostShard1Entry(mode));
-    if (!entry) entry = detail::lookupVerifierQSAPostShardCompatEntry();
+        entry = use_m1_q8_dense_post
+            ? (use_m1_q8_post_w7
+                   ? reinterpret_cast<const void *>(&cudaGroupedVerifierDenseFAPostM1Q8Kernel<7u>)
+                   : reinterpret_cast<const void *>(&cudaGroupedVerifierDenseFAPostM1Q8Kernel<8u>))
+            : (use_m1_q6_dense_post
+                   ? reinterpret_cast<const void *>(&cudaGroupedVerifierDenseFAPostM1Q6Kernel)
+                   : detail::lookupVerifierQSAPostShard1Entry(mode));
+        if (!entry) entry = detail::lookupVerifierQSAPostShardCompatEntry();
+    }
 
     if (isVerifierQSACompatCodebookMode(mode))
     {

@@ -793,12 +793,13 @@ struct CUDARetainedEarlyRouteReaders
     std::shared_ptr<IEarlyPacketPublication> cpu_ticket; ///< Original host dispatch ticket's separate transport.
 };
 
-/** @brief Populate and flip the active DeviceMoELayerRuntime bank for single-GPU local NativeQuantised MoE. */
+/** @brief Populate and flip the active DeviceMoELayerRuntime bank for single-GPU local MoE. */
 void ensureSingleGPULocalMoERuntimeBankPrepared(
     const MoEExpertComputeStage::Params &c,
     int H,
     int Fr,
-    void *stream)
+    void *stream,
+    bool allow_floating = false)
 {
     IMoERuntimeTable *const rt = c.moe_runtime_table;
     if (!rt || c.layer_idx < 0 || c.num_experts <= 0)
@@ -850,8 +851,9 @@ void ensureSingleGPULocalMoERuntimeBankPrepared(
         if (!exportDeviceMoEExpertWeightDescriptors(
                 c.prepared_gate_gemm[idx], c.prepared_up_gemm[idx], c.prepared_down_gemm[idx],
                 H, Fr, desc) ||
-            desc.weight_format != DeviceMoEWeightFormat::NativeQuantised)
-            throw std::runtime_error("SingleGPU MoE HCFFN requires NativeQuantised expert descriptors");
+            (desc.weight_format != DeviceMoEWeightFormat::NativeQuantised &&
+             !(allow_floating && deviceMoEWeightFormatIsFloating(desc.weight_format))))
+            throw std::runtime_error("SingleGPU MoE HCFFN requires supported expert descriptors");
         desc.logical_expert_id = e;
         desc.owner_participant = participant_id;
         desc.local_slot = e;
@@ -1736,6 +1738,7 @@ namespace
         std::string gate_name;
         TensorBase *routed_out = nullptr;
         BufferId routed_out_buffer_id = BufferId::MOE_COMBINED_OUTPUT;
+        bool has_floating_experts = false;
     };
 
     bool discoverSingleGPULocalMoEFFN(
@@ -1749,7 +1752,8 @@ namespace
         const SharedExpertFFNStage::Params &sh,
         int min_rows,
         int max_rows,
-        SingleGPULocalMoEFFNMatch &out)
+        SingleGPULocalMoEFFNMatch &out,
+        bool allow_floating = false)
     {
         const auto depends = [](const ComputeNode &node, const std::string &producer) {
             return std::find(node.dependencies.begin(), node.dependencies.end(), producer) != node.dependencies.end();
@@ -1793,6 +1797,7 @@ namespace
             c.prepared_up_gemm.size() != static_cast<std::size_t>(r.num_experts) ||
             c.prepared_down_gemm.size() != static_cast<std::size_t>(r.num_experts))
             return false;
+        bool saw_floating = false;
         for (std::size_t e = 0u; e < c.prepared_gate_gemm.size(); ++e)
         {
             if (!c.prepared_gate_gemm[e] || !c.prepared_up_gemm[e] || !c.prepared_down_gemm[e])
@@ -1800,10 +1805,16 @@ namespace
             DeviceMoEExpertDescriptor desc{};
             if (!exportDeviceMoEExpertWeightDescriptors(
                     c.prepared_gate_gemm[e], c.prepared_up_gemm[e], c.prepared_down_gemm[e],
-                    H, Fr, desc) ||
-                desc.weight_format != DeviceMoEWeightFormat::NativeQuantised)
+                    H, Fr, desc))
                 return false;
+            if (desc.weight_format != DeviceMoEWeightFormat::NativeQuantised)
+            {
+                if (!allow_floating || !deviceMoEWeightFormatIsFloating(desc.weight_format))
+                    return false;
+                saw_floating = true;
+            }
         }
+        out.has_floating_experts = saw_floating;
 
         std::string reduce_name;
         TensorBase *routed_out = c.output;
@@ -2108,17 +2119,24 @@ bool lowerROCmRetainedPrefillHCFFN(ComputeGraph &graph, const std::string &previ
         .branch_norm = *norm_op,
         .injection = inj_params,
         .hc_down = dp,
+        .hc_activation = std::move(hc_act_op),
         .hc_up = up,
         .read = *read_op,
         .terminal_name = gate_name,
         .single_gpu_compute = single_gpu ? std::optional<MoEExpertComputeStage::Params>(single_gpu->compute) : std::nullopt,
         .single_gpu_routed_out = single_gpu ? single_gpu->routed_out : nullptr,
         .single_gpu_routed_out_buffer_id = single_gpu ? single_gpu->routed_out_buffer_id : BufferId::MOE_COMBINED_OUTPUT,
+        .single_gpu_routed_floating = single_gpu ? single_gpu->has_floating_experts : false,
     };
 
     std::vector<std::string> member_names{
-        region.previous_write, region.branch_norm, region.down, region.up, region.read,
-        router_name, shared_name};
+        region.previous_write, region.branch_norm, region.down};
+    if (!region.activation.empty())
+        member_names.push_back(region.activation);
+    member_names.push_back(region.up);
+    member_names.push_back(region.read);
+    member_names.push_back(router_name);
+    member_names.push_back(shared_name);
     if (binding)
     {
         member_names.push_back(compute_name);
@@ -3876,7 +3894,8 @@ bool lowerCUDAIntermediateShardHCFFNImpl(
                 s->binding()->local_result == LocalResult::FoldedPartial &&
                 s->binding()->route_authority == RouteAuthority::OriginalRouter &&
                 phase_ok &&
-                s->binding()->format == DeviceMoEWeightFormat::NativeQuantised &&
+                (s->binding()->format == DeviceMoEWeightFormat::NativeQuantised ||
+                 deviceMoEWeightFormatIsFloating(s->binding()->format)) &&
                 s->binding()->params.router_node == router_name &&
                 depends(node, router_name))
             {
@@ -3910,7 +3929,7 @@ bool lowerCUDAIntermediateShardHCFFNImpl(
         if (!discoverSingleGPULocalMoEFFN(
                 graph, order, read_node->device, mixed.tensor, router_name, shared_name,
                 router_stage->declaration(), shared_stage->declaration(),
-                min_rows, max_rows, sg))
+                min_rows, max_rows, sg, true))
             return reject("missing_binding_compute_fold_gate");
         binding.reset();
         gate_stage = sg.gate_stage;
@@ -3973,10 +3992,27 @@ bool lowerCUDAIntermediateShardHCFFNImpl(
 
     const auto &dp = down_stage->getParams();
     const auto &up = up_stage->getParams();
+    const bool hc_up_two_term =
+        (up.quantized_operand_precision == QuantizedActivationOperandPrecision::TwoTermQ8) &&
+        up.hc_residual_down.has_value() && region.activation.empty();
+    std::optional<HC::ResidualDown> hc_act_op;
+    if (!hc_up_two_term)
+    {
+        if (region.activation.empty()) return reject("hc_missing_activation");
+        const auto *act_node = graph.getNode(region.activation);
+        const auto *act_prim = act_node ? dynamic_cast<const HC *>(act_node->stage.get()) : nullptr;
+        const auto *act = act_prim ? std::get_if<HC::ResidualDown>(&act_prim->getParams().operation) : nullptr;
+        if (!act || act_prim->getParams().rows.capacity != M || act->lowRank != dp.n ||
+            act->input.byteOffset != 0 || act->output.byteOffset != 0 ||
+            !up.B || (up.B->native_type() != TensorType::FP16 &&
+                      up.B->native_type() != TensorType::BF16 &&
+                      up.B->native_type() != TensorType::FP32))
+            return reject("hc_invalid_floating_activation");
+        hc_act_op = *act;
+    }
+
     if (norm_prim->getParams().rows.capacity != M ||
         boundary_prim->getParams().rows.capacity != M ||
-        up.quantized_operand_precision != QuantizedActivationOperandPrecision::TwoTermQ8 ||
-        !up.hc_residual_down.has_value() ||
         dp.m != M || up.m != M || dp.n <= 0 || (dp.n % 32) != 0 ||
         dp.k != 4 * H || up.n != 4 * H || up.k != dp.n ||
         !dp.C || !dp.c_buffer_id || !up.C || !up.c_buffer_id ||
@@ -3995,11 +4031,11 @@ bool lowerCUDAIntermediateShardHCFFNImpl(
         cuda_prefill_hc_ffn::PrefillMatrixOperand tmp{};
         return exportCUDAPrefillHCFFNMatrixOperand(store->gemmKernel(*ref), n, k, allow_floating, tmp);
     };
-    if (!checkEngine(dp.prepared_store, dp.prepared_ref, dp.n, 4 * H, false) ||
-        !checkEngine(up.prepared_store, up.prepared_ref, 4 * H, dp.n, false) ||
-        !checkEngine(sh.prepared_store, sh.prepared_ref_gate, sh.intermediate, H, false) ||
-        !checkEngine(sh.prepared_store, sh.prepared_ref_up, sh.intermediate, H, false) ||
-        !checkEngine(sh.prepared_store, sh.prepared_ref_down, H, sh.intermediate, false))
+    if (!checkEngine(dp.prepared_store, dp.prepared_ref, dp.n, 4 * H, true) ||
+        !checkEngine(up.prepared_store, up.prepared_ref, 4 * H, dp.n, true) ||
+        !checkEngine(sh.prepared_store, sh.prepared_ref_gate, sh.intermediate, H, true) ||
+        !checkEngine(sh.prepared_store, sh.prepared_ref_up, sh.intermediate, H, true) ||
+        !checkEngine(sh.prepared_store, sh.prepared_ref_down, H, sh.intermediate, true))
         return reject("check_engine_failed");
 
     std::optional<GEMMStage::Params> inj_params;
@@ -4044,17 +4080,24 @@ bool lowerCUDAIntermediateShardHCFFNImpl(
         .branch_norm = *norm_op,
         .injection = inj_params,
         .hc_down = dp,
+        .hc_activation = std::move(hc_act_op),
         .hc_up = up,
         .read = *read_op,
         .terminal_name = gate_name,
         .single_gpu_compute = single_gpu ? std::optional<MoEExpertComputeStage::Params>(single_gpu->compute) : std::nullopt,
         .single_gpu_routed_out = single_gpu ? single_gpu->routed_out : nullptr,
         .single_gpu_routed_out_buffer_id = single_gpu ? single_gpu->routed_out_buffer_id : BufferId::MOE_COMBINED_OUTPUT,
+        .single_gpu_routed_floating = single_gpu ? single_gpu->has_floating_experts : false,
     };
 
     std::vector<std::string> member_names{
-        region.previous_write, region.branch_norm, region.down, region.up, region.read,
-        router_name, shared_name};
+        region.previous_write, region.branch_norm, region.down};
+    if (!region.activation.empty())
+        member_names.push_back(region.activation);
+    member_names.push_back(region.up);
+    member_names.push_back(region.read);
+    member_names.push_back(router_name);
+    member_names.push_back(shared_name);
     if (binding)
     {
         member_names.push_back(compute_name);

@@ -20,6 +20,7 @@
 #include "kernels/common/NativeCooperativeKernel.cuh"
 #include "kernels/common/OriginalSingleQ8Block32.cuh"
 #include "kernels/cuda/moe/CUDARetainedHCPrefix.cuh"
+#include "kernels/cuda/qwen4exp/CUDAGroupedVerifierFloat.cuh"
 #include "kernels/qwen4exp/GPUBranchRMSNormBody.cuh"
 #include "kernels/common/GeneralCompatDispatchWarning.h"
 #include "utils/Logger.h"
@@ -615,6 +616,33 @@ namespace
                 out[(static_cast<std::size_t>(row) * 4u + warp) * n + col] = total_br;
         }
     }
+
+    /** @brief Roofline 0-ULP M=1..16 Floating (BF16/FP16/FP32) MTP InputMix megakernel. */
+    __global__ __launch_bounds__(kThreads, 2)
+    void cudaGroupedVerifierMTPInputMixFloatKernel(
+        const __grid_constant__ GroupedVerifierMTPInputMixInvocation inv)
+    {
+        const int live = inv.live_rows ? *inv.live_rows : inv.row_capacity;
+        if (live <= 0)
+            return;
+        if (live > inv.row_capacity)
+            __trap();
+
+        __shared__ float norm256[256];
+        auto grid = cooperative_groups::this_grid();
+        auto *sb = static_cast<unsigned char *>(inv.scratch);
+        auto *compact_q8 = reinterpret_cast<std::int8_t *>(sb + inv.scratch_off[0]);
+        auto *compact_sc = reinterpret_cast<float *>(sb + inv.scratch_off[1]);
+
+        runInputMixPhase1(inv, live, compact_q8, compact_sc, norm256);
+        grid.sync();
+
+        grouped_verifier::verifierFloatMTPInputMixBody(
+            inv.norm_embedding_out, inv.norm_hidden_out,
+            inv.fc.floating_weights, static_cast<std::uint8_t>(inv.fc.encoding),
+            inv.fc.output, live, inv.hidden,
+            static_cast<int>(blockIdx.x), static_cast<int>(gridDim.x));
+    }
 } // namespace
 
 GroupedVerifierMTPInputMixAdmission prepareCUDAGroupedVerifierMTPInputMix(
@@ -632,8 +660,7 @@ GroupedVerifierMTPInputMixAdmission prepareCUDAGroupedVerifierMTPInputMix(
         !std::isfinite(inv.eps) || inv.eps <= 0.0f ||
         !inv.hidden_in || !inv.hidden_norm_gamma || !inv.norm_hidden_out ||
         !inv.embedding_in || !inv.embedding_norm_gamma || !inv.norm_embedding_out ||
-        !inv.fc.weights.valid() || inv.fc.weights.n != inv.hidden || inv.fc.weights.k != 2 * inv.hidden ||
-        !inv.fc.output || inv.fc.k_partitions <= 0 || inv.fc.blocks_per_partition <= 0 ||
+        !inv.fc.validFor(inv.hidden, 2 * inv.hidden) || !inv.fc.output ||
         !inv.scratch || inv.scratch_bytes < req_scratch)
     {
         throw std::invalid_argument("CUDAGroupedVerifierMTPInputMix received invalid operands or scratch");
@@ -652,7 +679,12 @@ GroupedVerifierMTPInputMixAdmission prepareCUDAGroupedVerifierMTPInputMix(
     const bool even_m1_split = ((fc_kb & 1u) == 0u) && ((fc_kb >> 1) <= kPartChunk) &&
                                ((fc_kb >> 1) * fc_bps == blocks_h);
     unsigned launch_threads = kThreads;
-    if (fc_cb == 19u)
+    if (inv.fc.isFloating())
+    {
+        mode = VerifierMTPInputMixMode::FloatFast;
+        entry = reinterpret_cast<const void *>(&cudaGroupedVerifierMTPInputMixFloatKernel);
+    }
+    else if (fc_cb == 19u)
     {
         if (inv.row_capacity == 1 && even_m1_split)
         {

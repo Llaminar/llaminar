@@ -29,6 +29,7 @@ namespace llaminar2::cuda::retained_prefill_qsa
         Q5Fast,
         Q4Fast,
         Q6Fast_HC6,
+        FloatMixed,
         GeneralCompat,
     };
 
@@ -70,6 +71,7 @@ namespace llaminar2::cuda::retained_prefill_qsa
         Q6Fast,
         Q5Fast,
         Q4Fast,
+        FloatMixed,
         GeneralCompat,
     };
 

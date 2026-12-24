@@ -19,9 +19,11 @@
 
 #include "kernels/cuda/qwen4exp/CUDAGroupedVerifierHCFFN.h"
 #include "kernels/cuda/qwen4exp/CUDAGroupedVerifierCommon.cuh"
+#include "kernels/cuda/qwen4exp/CUDAGroupedVerifierFloat.cuh"
 #include "kernels/cuda/qwen4exp/CUDAGroupedVerifierHCFFNRoofline.cuh"
 #include "kernels/cuda/qwen4exp/CUDAGroupedVerifierMma.cuh"
 #include "kernels/cuda/qwen4exp/CUDARetainedPrefillCommon.cuh"
+#include "kernels/cuda/qwen4exp/CUDARetainedPrefillFloat.cuh"
 
 #include <cooperative_groups.h>
 #include <cuda_fp16.h>
@@ -62,6 +64,59 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             int loop_meta[12]; // 48 B, outside union (never clobbered by proj/mma/hc_down_sp!)
         };
         static_assert(sizeof(VerifierHCFFNShared) <= 24576u);
+
+        /** @brief Compact 19-codebook GeneralCompat K-parallel tile helper (zero ABI spills under -rdc=true). */
+        template <bool Dual64>
+        __device__ __forceinline__ void dispatchVerifierReduceTileCompatBody(
+            const DeviceNativeQuantisedMatrixDesc &w,
+            unsigned col_base,
+            int r_cnt,
+            unsigned kb,
+            unsigned bps,
+            const std::int32_t *__restrict__ packed_rows,
+            bool gather_input,
+            const int8_t *__restrict__ act_codes,
+            const float *__restrict__ act_scales,
+            int act_stride_k,
+            int act_stride_blocks,
+            grouped_verifier::VerifierProjectShared &sh,
+            float &t_lo,
+            float &t_hi,
+            float *__restrict__ dst_out,
+            int dst_stride_n,
+            bool scatter_route_partials,
+            int top_k)
+        {
+#define LLAMINAR_RED_COMPAT(CB)                                                                    \
+    grouped_verifier::verifierReduceOrDualWriteTile<CB, Dual64, false>(                            \
+        w, col_base, r_cnt, kb, bps, packed_rows, gather_input,                                    \
+        act_codes, act_scales, act_stride_k, act_stride_blocks, sh, t_lo, t_hi,                    \
+        dst_out, dst_stride_n, scatter_route_partials, top_k)
+            switch (w.codebook_id)
+            {
+            case 19: LLAMINAR_RED_COMPAT(19); return;
+            case 8:  LLAMINAR_RED_COMPAT(8);  return;
+            case 7:  LLAMINAR_RED_COMPAT(7);  return;
+            case 5:  LLAMINAR_RED_COMPAT(5);  return;
+            case 6:  LLAMINAR_RED_COMPAT(6);  return;
+            case 0:  LLAMINAR_RED_COMPAT(0);  return;
+            case 4:  LLAMINAR_RED_COMPAT(4);  return;
+            case 24: LLAMINAR_RED_COMPAT(24); return;
+            case 25: LLAMINAR_RED_COMPAT(25); return;
+            case 26: LLAMINAR_RED_COMPAT(26); return;
+            case 9:  LLAMINAR_RED_COMPAT(9);  return;
+            case 10: LLAMINAR_RED_COMPAT(10); return;
+            case 11: LLAMINAR_RED_COMPAT(11); return;
+            case 12: LLAMINAR_RED_COMPAT(12); return;
+            case 13: LLAMINAR_RED_COMPAT(13); return;
+            case 14: LLAMINAR_RED_COMPAT(14); return;
+            case 15: LLAMINAR_RED_COMPAT(15); return;
+            case 16: LLAMINAR_RED_COMPAT(16); return;
+            case 17: LLAMINAR_RED_COMPAT(17); return;
+            default: __trap();
+            }
+#undef LLAMINAR_RED_COMPAT
+        }
 
         /**
          * @brief Unified 1D shard-specialized K-parallel fallback (`GeneralCompat`, `kb > 16`, or `!bps1`).
@@ -215,29 +270,10 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             }
             else
             {
-                switch (w.codebook_id)
-                {
-                case 19: LLAMINAR_RED_SHARD(19); return;
-                case 8:  LLAMINAR_RED_SHARD(8);  return;
-                case 7:  LLAMINAR_RED_SHARD(7);  return;
-                case 5:  LLAMINAR_RED_SHARD(5);  return;
-                case 6:  LLAMINAR_RED_SHARD(6);  return;
-                case 0:  LLAMINAR_RED_SHARD(0);  return;
-                case 4:  LLAMINAR_RED_SHARD(4);  return;
-                case 24: LLAMINAR_RED_SHARD(24); return;
-                case 25: LLAMINAR_RED_SHARD(25); return;
-                case 26: LLAMINAR_RED_SHARD(26); return;
-                case 9:  LLAMINAR_RED_SHARD(9);  return;
-                case 10: LLAMINAR_RED_SHARD(10); return;
-                case 11: LLAMINAR_RED_SHARD(11); return;
-                case 12: LLAMINAR_RED_SHARD(12); return;
-                case 13: LLAMINAR_RED_SHARD(13); return;
-                case 14: LLAMINAR_RED_SHARD(14); return;
-                case 15: LLAMINAR_RED_SHARD(15); return;
-                case 16: LLAMINAR_RED_SHARD(16); return;
-                case 17: LLAMINAR_RED_SHARD(17); return;
-                default: __trap();
-                }
+                dispatchVerifierReduceTileCompatBody<Dual64>(
+                    w, col_base, r_cnt, kb, bps, packed_rows, gather_input,
+                    act_codes, act_scales, act_stride_k, act_stride_blocks, sh, t_lo, t_hi,
+                    dst_out, dst_stride_n, scatter_route_partials, top_k);
             }
 #undef LLAMINAR_RED_SHARD
         }
@@ -1258,12 +1294,16 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             const unsigned warp = threadIdx.x >> 5;
             const unsigned lane = threadIdx.x & 31u;
             float g_lo = 0.0f, g_hi = 0.0f, u_lo = 0.0f, u_hi = 0.0f;
-            dispatchVerifierReduceTile<Shard, false>(
-                w_gate, col_base32, r_cnt, kb, bps, packed_rows, gather_input,
-                act_codes, act_scales, act_stride_k, act_stride_blocks, sh, g_lo, g_hi);
-            dispatchVerifierReduceTile<Shard, false>(
-                w_up, col_base32, r_cnt, kb, bps, packed_rows, gather_input,
-                act_codes, act_scales, act_stride_k, act_stride_blocks, sh, u_lo, u_hi);
+#pragma unroll 1
+            for (int gu = 0; gu < 2; ++gu)
+            {
+                float t_lo = 0.0f, t_hi = 0.0f;
+                dispatchVerifierReduceTile<Shard, false>(
+                    (gu == 0) ? w_gate : w_up, col_base32, r_cnt, kb, bps, packed_rows, gather_input,
+                    act_codes, act_scales, act_stride_k, act_stride_blocks, sh, t_lo, t_hi);
+                if (gu == 0) { g_lo = t_lo; g_hi = t_hi; }
+                else         { u_lo = t_lo; u_hi = t_hi; }
+            }
             const bool is_sh_out = (loop_meta[7] != 0);
             int8_t *dst_codes = is_sh_out
                 ? reinterpret_cast<int8_t *>(sb + inv.scratch_off[17])
@@ -1552,7 +1592,9 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                 sh.proj, live_rows, inv.hidden, inv.hc_eps,
                 inv.has_previous_write, inv.prev_write_residual, inv.prev_write_block, inv.prev_write_gates,
                 inv.trunk_out, inv.hc_norm_gain, inv.hc_normalized_out,
-                norm_codes, norm_scales, &inv.hc_down.weights, cta_id, num_ctas);
+                norm_codes, norm_scales,
+                (kCompat && inv.hc_down.isFloating()) ? nullptr : &inv.hc_down.weights,
+                cta_id, num_ctas);
             grid.sync();
 
             const bool has_float_inj = (inv.hc_injection_out != nullptr) &&
@@ -1563,12 +1605,12 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                 (inv.hc_injection.encoding == WeightEncoding::NativeQuantised);
             const unsigned inj_tasks = has_float_inj ? 4u : (has_quant_inj ? 1u : 0u);
 
-            const unsigned hd_kb = static_cast<unsigned>(inv.hc_down.k_partitions);
+            const unsigned hd_kb = inv.hc_down.isFloating() ? 0u : static_cast<unsigned>(inv.hc_down.k_partitions);
             const unsigned hd_slots0 = static_cast<unsigned>(inv.hidden * 4) / static_cast<unsigned>(inv.low_rank);
             const unsigned hd_slots1 = (static_cast<unsigned>(inv.top_k) * static_cast<unsigned>(inv.hidden)) / static_cast<unsigned>(inv.low_rank);
             constexpr bool kAllowSlowHC = kCompat || (Shard == PrefillHCFFNCodebookShard::ShardIQd);
             const bool use_allwarp_hd = (!kAllowSlowHC) ||
-                ((inv.hc_down.weights.codebook_id == 19u) &&
+                ((!inv.hc_down.isFloating()) && (inv.hc_down.weights.codebook_id == 19u) &&
                  (hd_kb >= 8u) && ((static_cast<unsigned>(inv.low_rank) & 15u) == 0u) &&
                  (hd_kb <= hd_slots0 + hd_slots1) && (num_ctas >= 1));
 
@@ -1585,64 +1627,50 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             }
             else if constexpr (kAllowSlowHC)
             {
-                if (inv.hc_down.weights.codebook_id == 19u)
+                const bool down_float = kCompat && inv.hc_down.isFloating();
+                const bool down_q8 = (!down_float) && (inv.hc_down.weights.codebook_id == 19u);
+                if (down_float)
                 {
-                    const unsigned down_tiles4 = (static_cast<unsigned>(inv.low_rank) + 3u) >> 2;
-                    for (unsigned task = static_cast<unsigned>(cta_id); task < inj_tasks + down_tiles4; task += static_cast<unsigned>(num_ctas))
-                    {
-                        if (task < inj_tasks)
-                        {
-                            if (has_float_inj)
-                                grouped_verifier::verifierFloatingRowProjection(
-                                    inv.hc_normalized_out, inv.hc_injection.floating_weights,
-                                    static_cast<std::uint8_t>(inv.hc_injection.encoding),
-                                    inv.hc_injection_out, live_rows, 4, inv.hidden * 4, sh.proj,
-                                    static_cast<int>(task), 4);
-                            else if constexpr (kCompat)
-                                grouped_verifier::verifierProjectTile32Dynamic(
-                                    inv.hc_injection_quant, 0u, live_rows, norm_codes, norm_scales, sh.proj);
-                            else
-                                grouped_verifier::verifierProjectTile32<19, false, false>(
-                                    inv.hc_injection_quant, 0u, live_rows, norm_codes, norm_scales, sh.proj);
-                        }
-                        else
-                        {
-                            const unsigned tile4 = task - inj_tasks;
-                            grouped_verifier::verifierHCDownQ8SubWarp4Col(
-                                inv.hc_down, tile4 << 2, live_rows, norm_codes, norm_scales, sh.proj);
-                        }
-                    }
+                    grouped_verifier::runVerifierFloatProjection(
+                        inv.hc_normalized_out, inv.hc_down, inv.hc_down.output, nullptr,
+                        live_rows, inv.low_rank, cta_id, num_ctas, sh.norm_256);
                 }
-                else
+                const unsigned down_tasks = down_float ? 0u
+                    : (down_q8 ? ((static_cast<unsigned>(inv.low_rank) + 3u) >> 2)
+                               : ((static_cast<unsigned>(inv.low_rank) + 31u) >> 5));
+#pragma unroll 1
+                for (unsigned task = static_cast<unsigned>(cta_id); task < inj_tasks + down_tasks; task += static_cast<unsigned>(num_ctas))
                 {
-                    const unsigned down_tiles = (static_cast<unsigned>(inv.low_rank) + 31u) >> 5;
-                    for (unsigned task = static_cast<unsigned>(cta_id); task < inj_tasks + down_tiles; task += static_cast<unsigned>(num_ctas))
+                    if (task < inj_tasks)
                     {
-                        if (task < inj_tasks)
-                        {
-                            if (has_float_inj)
-                                grouped_verifier::verifierFloatingRowProjection(
-                                    inv.hc_normalized_out, inv.hc_injection.floating_weights,
-                                    static_cast<std::uint8_t>(inv.hc_injection.encoding),
-                                    inv.hc_injection_out, live_rows, 4, inv.hidden * 4, sh.proj,
-                                    static_cast<int>(task), 4);
-                            else if constexpr (kCompat)
-                                grouped_verifier::verifierProjectTile32Dynamic(
-                                    inv.hc_injection_quant, 0u, live_rows, norm_codes, norm_scales, sh.proj);
-                            else
-                                grouped_verifier::verifierProjectTile32<19, false, false>(
-                                    inv.hc_injection_quant, 0u, live_rows, norm_codes, norm_scales, sh.proj);
-                        }
+                        if (has_float_inj)
+                            grouped_verifier::verifierFloatingRowProjection(
+                                inv.hc_normalized_out, inv.hc_injection.floating_weights,
+                                static_cast<std::uint8_t>(inv.hc_injection.encoding),
+                                inv.hc_injection_out, live_rows, 4, inv.hidden * 4, sh.proj,
+                                static_cast<int>(task), 4);
+                        else if constexpr (kCompat)
+                            grouped_verifier::verifierProjectTile32Dynamic(
+                                inv.hc_injection_quant, 0u, live_rows, norm_codes, norm_scales, sh.proj);
                         else
-                        {
-                            const unsigned tile = task - inj_tasks;
-                            if constexpr (kCompat)
-                                grouped_verifier::verifierProjectTile32Dynamic(
-                                    inv.hc_down, tile << 5, live_rows, norm_codes, norm_scales, sh.proj);
-                            else
-                                grouped_verifier::verifierProjectTile32<4, false, false>(
-                                    inv.hc_down, tile << 5, live_rows, norm_codes, norm_scales, sh.proj);
-                        }
+                            grouped_verifier::verifierProjectTile32<19, false, false>(
+                                inv.hc_injection_quant, 0u, live_rows, norm_codes, norm_scales, sh.proj);
+                    }
+                    else if (down_q8)
+                    {
+                        const unsigned tile4 = task - inj_tasks;
+                        grouped_verifier::verifierHCDownQ8SubWarp4Col(
+                            inv.hc_down, tile4 << 2, live_rows, norm_codes, norm_scales, sh.proj);
+                    }
+                    else
+                    {
+                        const unsigned tile = task - inj_tasks;
+                        if constexpr (kCompat)
+                            grouped_verifier::verifierProjectTile32Dynamic(
+                                inv.hc_down, tile << 5, live_rows, norm_codes, norm_scales, sh.proj);
+                        else
+                            grouped_verifier::verifierProjectTile32<4, false, false>(
+                                inv.hc_down, tile << 5, live_rows, norm_codes, norm_scales, sh.proj);
                     }
                 }
             }
@@ -1656,8 +1684,16 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             {
                 grouped_verifier::phaseVerifierHCDownReduce2BufSiluTwoTerm(
                     live_rows, inv.low_rank, hd_kb, hd_slots0, inv.hc_read_logits_out,
-                    hd_slots1, inv.route_partials, inv.hc_down.output, inv.hc_activated_down_out,
+                    hd_slots1, inv.route_partials, inv.hc_down.output,
+                    (kCompat && retained_prefill::isFloatingWeightEncoding(inv.hc_up_float.encoding) && inv.hc_activated_down_out == nullptr)
+                        ? inv.hc_down.output : inv.hc_activated_down_out,
                     down_p_codes, down_p_sc, down_r_codes, down_r_sc, cta_id, num_ctas);
+            }
+            else if (kCompat && retained_prefill::isFloatingWeightEncoding(inv.hc_up_float.encoding))
+            {
+                float *act_down = inv.hc_activated_down_out ? inv.hc_activated_down_out : inv.hc_down.output;
+                retained_prefill::phasePrefillHCDownSiluFloatOnly(
+                    live_rows, inv.low_rank, inv.hc_down.output, act_down, nullptr, 1, cta_id, num_ctas);
             }
             else if constexpr (kAllowSlowHC)
             {
@@ -1735,7 +1771,14 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             }
             else
             {
-                if (!kAllowSlowHC || inv.hc_up_weights.codebook_id == 19u)
+                if (kCompat && retained_prefill::isFloatingWeightEncoding(inv.hc_up_float.encoding))
+                {
+                    const float *act_down = inv.hc_activated_down_out ? inv.hc_activated_down_out : inv.hc_down.output;
+                    grouped_verifier::runVerifierFloatOperand(
+                        act_down, inv.hc_up_float, inv.hc_read_logits_out,
+                        lr_up, cta_id, num_ctas, sh.norm_256);
+                }
+                else if (!kAllowSlowHC || inv.hc_up_weights.codebook_id == 19u)
                 {
                     grouped_verifier::verifierTwoTermUpQ8Fast(
                         inv.hc_up_weights, lr_up,
@@ -3544,11 +3587,93 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
         }
         else
         {
+            const bool has_shared_loc = (inv.shared_intermediate > 0 && inv.shared_output != nullptr);
+            const bool sh_has_float = has_shared_loc &&
+                (inv.shared_gate.isFloating() || inv.shared_up.isFloating() || inv.shared_down.isFloating());
+            const bool run_sh_first = has_shared_loc && (sh_has_float || inv.routed_has_floating);
+
+            if (run_sh_first)
+            {
+                const int Fs = inv.shared_intermediate;
+                const float *ffn_in = (inv.ffn_norm_gain != nullptr) ? inv.ffn_normalized_out : inv.hc_mixed_out;
+                auto *sh_g = reinterpret_cast<float *>(sb + inv.scratch_off[17]);
+                auto *sh_u = sh_g + static_cast<std::size_t>(live_rows) * static_cast<std::size_t>(Fs);
+                const bool both_sh_gu_float = inv.shared_gate.isFloating() && inv.shared_up.isFloating();
+                if (both_sh_gu_float)
+                {
+                    grouped_verifier::verifierFloatFusedGateUpSwiGLUBody(
+                        ffn_in, inv.shared_gate.floating_weights, inv.shared_up.floating_weights,
+                        static_cast<std::uint8_t>(inv.shared_gate.encoding),
+                        static_cast<std::uint8_t>(inv.shared_up.encoding),
+                        nullptr, false, sh_g, live_rows, Fs, inv.hidden, cta_id, num_ctas, sh.norm_256);
+                    grid.sync();
+                }
+#pragma unroll 1
+                for (int step = both_sh_gu_float ? 2 : 0; step < 3; ++step)
+                {
+                    if (step == 2 && !both_sh_gu_float)
+                    {
+                        grid.sync();
+                        retained_prefill::phasePrefillSwiGLUFloat(
+                            sh_g, sh_u, sh_g, static_cast<std::size_t>(live_rows) * static_cast<std::size_t>(Fs),
+                            cta_id, num_ctas);
+                        grid.sync();
+                    }
+                    const auto &proj = (step == 0) ? inv.shared_gate
+                        : ((step == 1) ? inv.shared_up : inv.shared_down);
+                    const float *in_f32 = (step == 2) ? sh_g : ffn_in;
+                    float *out_f32 = (step == 0) ? sh_g : ((step == 1) ? sh_u : inv.shared_output);
+                    const int out_n = (step == 2) ? inv.hidden : Fs;
+                    if (proj.isFloating())
+                    {
+                        grouped_verifier::runVerifierFloatProjection(
+                            in_f32, proj, out_f32, nullptr, live_rows, out_n, cta_id, num_ctas, sh.norm_256);
+                        __syncthreads();
+                    }
+                    else
+                    {
+                        const int8_t *qc = reinterpret_cast<const int8_t *>(sb + inv.scratch_off[6]);
+                        const float *qs = reinterpret_cast<const float *>(sb + inv.scratch_off[7]);
+                        int in_k = inv.hidden;
+                        if (step == 2)
+                        {
+                            auto *sh_qc = reinterpret_cast<int8_t *>(sb + inv.scratch_off[15]);
+                            auto *sh_qs = reinterpret_cast<float *>(sb + inv.scratch_off[16]);
+                            const unsigned total_blks = static_cast<unsigned>(live_rows) * static_cast<unsigned>(Fs >> 5);
+                            const unsigned g_warp = static_cast<unsigned>(cta_id) * 8u + (tid >> 5);
+                            const unsigned g_warps = static_cast<unsigned>(num_ctas) * 8u;
+                            const unsigned ln = tid & 31u;
+                            for (unsigned bi = g_warp; bi < total_blks; bi += g_warps)
+                            {
+                                const float y = sh_g[static_cast<std::size_t>(bi) * 32u + ln];
+                                grouped_verifier::verifierQuantizeBlock32(y, sh_qc + static_cast<std::size_t>(bi) * 32u, sh_qs + bi, ln);
+                            }
+                            grid.sync();
+                            qc = sh_qc;
+                            qs = sh_qs;
+                            in_k = Fs;
+                        }
+                        const unsigned tiles64 = (static_cast<unsigned>(out_n) + 63u) >> 6;
+                        const unsigned kb = static_cast<unsigned>(proj.k_partitions);
+                        const unsigned bps = (static_cast<unsigned>(proj.weights.blocks_per_row) + kb - 1u) / kb;
+                        for (unsigned t = static_cast<unsigned>(cta_id); t < tiles64; t += static_cast<unsigned>(num_ctas))
+                        {
+                            float d0 = 0.0f, d1 = 0.0f;
+                            detail::dispatchVerifierReduceTile<Shard, true>(
+                                proj.weights, t << 6, live_rows, kb, bps, nullptr, false,
+                                qc, qs, in_k, in_k >> 5, sh.proj, d0, d1, out_f32, out_n, false, 0);
+                        }
+                        __syncthreads();
+                    }
+                }
+                grid.sync();
+            }
+
             if (tid == 0u)
             {
                 const int n_act = reinterpret_cast<std::int32_t *>(sb + inv.scratch_off[14])[0];
-                const bool has_shared_loc = (inv.shared_intermediate > 0 && inv.shared_output != nullptr);
-                const int sh_gu_tiles32 = has_shared_loc ? static_cast<int>((static_cast<unsigned>(inv.shared_intermediate) + 31u) >> 5) : 0;
+                const int sh_gu_tiles32 = (has_shared_loc && !run_sh_first)
+                    ? static_cast<int>((static_cast<unsigned>(inv.shared_intermediate) + 31u) >> 5) : 0;
                 const int rt_gu_tiles = static_cast<int>((static_cast<unsigned>(inv.routed_intermediate) + 31u) >> 5);
                 sh.loop_meta[0] = sh_gu_tiles32;
                 sh.loop_meta[1] = rt_gu_tiles;
@@ -3569,6 +3694,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                 const std::int32_t *pk_gu = nullptr;
                 int row_base_gu = 0;
                 int bpr_gu = inv.shared_intermediate >> 5;
+                bool skip_q_gu = false;
                 if (!is_sh)
                 {
                     const auto *rt_exp = inv.runtime_layer
@@ -3578,15 +3704,25 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                     const int ae = rt_task / rt_gu_tiles;
                     blk_in_row = rt_task - ae * rt_gu_tiles;
                     const int32_t eid = reinterpret_cast<std::int32_t *>(sb + inv.scratch_off[13])[ae];
-                    r_cnt_gu = static_cast<int>(reinterpret_cast<std::uint32_t *>(sb + inv.scratch_off[11])[eid]);
-                    const std::uint32_t start = reinterpret_cast<std::uint32_t *>(sb + inv.scratch_off[12])[eid];
-                    wg_p = rt_exp ? &rt_exp[eid].gate : &inv.direct_gate_descs[eid];
-                    wu_p = rt_exp ? &rt_exp[eid].up   : &inv.direct_up_descs[eid];
-                    kb_gu = static_cast<unsigned>(inv.routed_gate_up_k_partitions);
-                    pk_gu = reinterpret_cast<std::int32_t *>(sb + inv.scratch_off[14]) + 8 + start;
-                    row_base_gu = static_cast<int>(start);
-                    bpr_gu = inv.routed_intermediate >> 5;
+                    if (inv.routed_has_floating &&
+                        deviceMoEWeightFormatIsFloating(rt_exp ? rt_exp[eid].weight_format : inv.direct_floating_format))
+                    {
+                        skip_q_gu = true;
+                    }
+                    else
+                    {
+                        r_cnt_gu = static_cast<int>(reinterpret_cast<std::uint32_t *>(sb + inv.scratch_off[11])[eid]);
+                        const std::uint32_t start = reinterpret_cast<std::uint32_t *>(sb + inv.scratch_off[12])[eid];
+                        wg_p = rt_exp ? &rt_exp[eid].gate : &inv.direct_gate_descs[eid];
+                        wu_p = rt_exp ? &rt_exp[eid].up   : &inv.direct_up_descs[eid];
+                        kb_gu = static_cast<unsigned>(inv.routed_gate_up_k_partitions);
+                        pk_gu = reinterpret_cast<std::int32_t *>(sb + inv.scratch_off[14]) + 8 + start;
+                        row_base_gu = static_cast<int>(start);
+                        bpr_gu = inv.routed_intermediate >> 5;
+                    }
                 }
+                if (skip_q_gu)
+                    continue;
                 if (tid == 0u) { sh.loop_meta[4] = row_base_gu; sh.loop_meta[5] = bpr_gu; sh.loop_meta[6] = blk_in_row; sh.loop_meta[7] = is_sh ? 1 : 0; }
                 __syncthreads();
                 detail::dispatchVerifierFusedGateUpCompat<Shard>(
@@ -3594,6 +3730,34 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                     reinterpret_cast<const int8_t *>(sb + inv.scratch_off[6]),
                     reinterpret_cast<const float *>(sb + inv.scratch_off[7]),
                     inv.hidden, inv.hidden >> 5, sh.proj, sh.loop_meta, sb, inv, live_rows);
+            }
+
+            if (inv.routed_has_floating)
+            {
+                const int n_act = reinterpret_cast<const std::int32_t *>(sb + inv.scratch_off[14])[0];
+                const auto *rt_exp = inv.runtime_layer
+                    ? inv.runtime_layer->banks[inv.runtime_layer->active_bank & 1u].experts : nullptr;
+                const float *ffn_in = (inv.ffn_norm_gain != nullptr) ? inv.ffn_normalized_out : inv.hc_mixed_out;
+                auto *rt_sw_f32 = reinterpret_cast<float *>(sb + inv.scratch_off[17]);
+                const int Fr = inv.routed_intermediate;
+                for (int ae = 0; ae < n_act; ++ae)
+                {
+                    const int32_t eid = reinterpret_cast<const std::int32_t *>(sb + inv.scratch_off[13])[ae];
+                    const DeviceMoEWeightFormat e_fmt = rt_exp ? rt_exp[eid].weight_format : inv.direct_floating_format;
+                    if (!deviceMoEWeightFormatIsFloating(e_fmt))
+                        continue;
+                    const int r_cnt = static_cast<int>(reinterpret_cast<const std::uint32_t *>(sb + inv.scratch_off[11])[eid]);
+                    const std::uint32_t start = reinterpret_cast<const std::uint32_t *>(sb + inv.scratch_off[12])[eid];
+                    const auto *pk = reinterpret_cast<const std::int32_t *>(sb + inv.scratch_off[14]) + 8 + start;
+                    const auto enc = static_cast<std::uint8_t>(retained_prefill::moeWeightFormatToEncoding(e_fmt));
+                    const auto &fg = rt_exp ? rt_exp[eid].floating_gate : inv.direct_floating_gate_descs[eid];
+                    const auto &fu = rt_exp ? rt_exp[eid].floating_up   : inv.direct_floating_up_descs[eid];
+                    grouped_verifier::verifierFloatFusedGateUpSwiGLUBody(
+                        ffn_in, fg.data, fu.data, enc, enc, pk, true,
+                        rt_sw_f32 + static_cast<std::size_t>(start) * Fr,
+                        r_cnt, Fr, inv.hidden, cta_id, num_ctas, sh.norm_256);
+                    __syncthreads();
+                }
             }
 
             const std::uint8_t *local_mask = inv.runtime_layer
@@ -4075,111 +4239,58 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
         }
         else
         {
-            const bool has_shared_c = (inv.shared_intermediate > 0 && inv.shared_output != nullptr);
-            const bool sh_bps1 = (!has_shared_c) ||
-                (static_cast<unsigned>(inv.shared_down.k_partitions) ==
-                 static_cast<unsigned>(inv.shared_down.weights.blocks_per_row));
-            const bool rt_bps1 = (inv.routed_down_k_partitions == static_cast<int>(static_cast<unsigned>(inv.routed_intermediate) >> 5));
-            if (rt_bps1 && sh_bps1)
+            // Unified 64-col K-parallel Down for GeneralCompat (4x more CTA parallelism & 4x K-parallelism
+            // than legacy 256-col bps==1 serial path; exact 0-ULP ascending block/partition order!).
+            const bool has_shared_c = (inv.shared_intermediate > 0 && inv.shared_output != nullptr) &&
+                !(inv.shared_gate.isFloating() || inv.shared_up.isFloating() || inv.shared_down.isFloating() ||
+                  inv.routed_has_floating);
+            if (tid == 0u)
             {
-                if (tid == 0u)
-                {
-                    const int n_act = reinterpret_cast<std::int32_t *>(sb + inv.scratch_off[14])[0];
-                    const int d256 = static_cast<int>((static_cast<unsigned>(inv.hidden) + 255u) >> 8);
-                    const int sh_tasks = has_shared_c ? d256 : 0;
-                    sh.loop_meta[0] = d256;
-                    sh.loop_meta[1] = sh_tasks;
-                    sh.loop_meta[2] = sh_tasks + n_act * d256;
-                }
-                __syncthreads();
-                const int gd = static_cast<int>(gridDim.x);
-#pragma unroll 1
-                for (int task = detail::readCtaIdFresh(); task < sh.loop_meta[2]; task += gd)
-                {
-                    const bool is_sh = (task < sh.loop_meta[1]);
-                    unsigned col_b = 0u;
-                    int r_cnt = live_rows;
-                    const DeviceNativeQuantisedMatrixDesc *d_ptr = &inv.shared_down.weights;
-                    const std::int32_t *pk_v = nullptr;
-                    const int8_t *ac_v = nullptr;
-                    const float *as_v = nullptr;
-                    float *out_v = inv.shared_output;
-                    int stride_k = inv.shared_intermediate, stride_b = inv.shared_intermediate / 32;
-                    if (is_sh)
-                    {
-                        col_b = static_cast<unsigned>(task * 256);
-                        ac_v = reinterpret_cast<const int8_t *>(sb + inv.scratch_off[17]);
-                        as_v = reinterpret_cast<const float *>(
-                            sb + inv.scratch_off[17] + ((static_cast<unsigned>(live_rows) * static_cast<unsigned>(inv.shared_intermediate) + 63u) & ~63u));
-                    }
-                    else
-                    {
-                        const auto *rt_exp = inv.runtime_layer
-                            ? inv.runtime_layer->banks[inv.runtime_layer->active_bank & 1u].experts : nullptr;
-                        const int d256 = sh.loop_meta[0];
-                        const int rt_task = task - sh.loop_meta[1];
-                        const int ae = rt_task / d256;
-                        col_b = static_cast<unsigned>((rt_task - ae * d256) * 256);
-                        const int32_t eid = reinterpret_cast<std::int32_t *>(sb + inv.scratch_off[13])[ae];
-                        r_cnt = static_cast<int>(reinterpret_cast<std::uint32_t *>(sb + inv.scratch_off[11])[eid]);
-                        const std::uint32_t start = reinterpret_cast<std::uint32_t *>(sb + inv.scratch_off[12])[eid];
-                        d_ptr = rt_exp ? &rt_exp[eid].down : &inv.direct_down_descs[eid];
-                        pk_v = reinterpret_cast<std::int32_t *>(sb + inv.scratch_off[14]) + 8 + start;
-                        ac_v = reinterpret_cast<const int8_t *>(sb + inv.scratch_off[15]) +
-                            static_cast<std::size_t>(start) * inv.routed_intermediate;
-                        as_v = reinterpret_cast<const float *>(sb + inv.scratch_off[16]) +
-                            static_cast<std::size_t>(start) * (inv.routed_intermediate / 32);
-                        out_v = inv.route_partials;
-                        stride_k = inv.routed_intermediate;
-                        stride_b = inv.routed_intermediate / 32;
-                    }
-                    detail::dispatchVerifierDirectBps1Compat<Shard>(
-                        *d_ptr, col_b, r_cnt, is_sh ? nullptr : pk_v, false,
-                        ac_v, as_v, stride_k, stride_b,
-                        out_v, inv.hidden, !is_sh, inv.top_k);
-                }
+                const int n_act = reinterpret_cast<std::int32_t *>(sb + inv.scratch_off[14])[0];
+                const int d64 = (inv.hidden + 63) / 64;
+                const int sh_tasks = has_shared_c ? d64 : 0;
+                sh.loop_meta[0] = d64;
+                sh.loop_meta[1] = sh_tasks;
+                sh.loop_meta[2] = sh_tasks + n_act * d64;
             }
-            else
-            {
-                if (tid == 0u)
-                {
-                    const int n_act = reinterpret_cast<std::int32_t *>(sb + inv.scratch_off[14])[0];
-                    const int d64 = (inv.hidden + 63) / 64;
-                    const int sh_tasks = has_shared_c ? d64 : 0;
-                    sh.loop_meta[0] = d64;
-                    sh.loop_meta[1] = sh_tasks;
-                    sh.loop_meta[2] = sh_tasks + n_act * d64;
-                }
-                __syncthreads();
+            __syncthreads();
 #pragma unroll 1
-                for (int task = detail::readCtaIdFresh(); task < sh.loop_meta[2]; task += static_cast<int>(gridDim.x))
+            for (int task = detail::readCtaIdFresh(); task < sh.loop_meta[2]; task += static_cast<int>(gridDim.x))
+            {
+                const bool is_sh = (task < sh.loop_meta[1]);
+                unsigned col_b = 0u, kb_v = static_cast<unsigned>(inv.routed_down_k_partitions);
+                int r_cnt = live_rows;
+                const DeviceNativeQuantisedMatrixDesc *d_ptr = &inv.shared_down.weights;
+                const std::int32_t *pk_v = nullptr;
+                const int8_t *ac_v = nullptr;
+                const float *as_v = nullptr;
+                float *out_v = inv.shared_output;
+                int stride_k = inv.shared_intermediate, stride_b = inv.shared_intermediate / 32;
+                bool skip_q_dn = false;
+                if (is_sh)
                 {
-                    const bool is_sh = (task < sh.loop_meta[1]);
-                    unsigned col_b = 0u, kb_v = static_cast<unsigned>(inv.routed_down_k_partitions);
-                    int r_cnt = live_rows;
-                    const DeviceNativeQuantisedMatrixDesc *d_ptr = &inv.shared_down.weights;
-                    const std::int32_t *pk_v = nullptr;
-                    const int8_t *ac_v = nullptr;
-                    const float *as_v = nullptr;
-                    float *out_v = inv.shared_output;
-                    int stride_k = inv.shared_intermediate, stride_b = inv.shared_intermediate / 32;
-                    if (is_sh)
+                    col_b = static_cast<unsigned>(task * 64);
+                    kb_v = static_cast<unsigned>(inv.shared_down.k_partitions);
+                    ac_v = reinterpret_cast<const int8_t *>(sb + inv.scratch_off[17]);
+                    as_v = reinterpret_cast<const float *>(
+                        sb + inv.scratch_off[17] + ((static_cast<unsigned>(live_rows) * static_cast<unsigned>(inv.shared_intermediate) + 63u) & ~63u));
+                }
+                else
+                {
+                    const auto *rt_exp = inv.runtime_layer
+                        ? inv.runtime_layer->banks[inv.runtime_layer->active_bank & 1u].experts : nullptr;
+                    const int d64 = sh.loop_meta[0];
+                    const int rt_task = task - sh.loop_meta[1];
+                    const int ae = rt_task / d64;
+                    col_b = static_cast<unsigned>((rt_task - ae * d64) * 64);
+                    const int32_t eid = reinterpret_cast<std::int32_t *>(sb + inv.scratch_off[13])[ae];
+                    if (inv.routed_has_floating &&
+                        deviceMoEWeightFormatIsFloating(rt_exp ? rt_exp[eid].weight_format : inv.direct_floating_format))
                     {
-                        col_b = static_cast<unsigned>(task * 64);
-                        kb_v = static_cast<unsigned>(inv.shared_down.k_partitions);
-                        ac_v = reinterpret_cast<const int8_t *>(sb + inv.scratch_off[17]);
-                        as_v = reinterpret_cast<const float *>(
-                            sb + inv.scratch_off[17] + ((static_cast<unsigned>(live_rows) * static_cast<unsigned>(inv.shared_intermediate) + 63u) & ~63u));
+                        skip_q_dn = true;
                     }
                     else
                     {
-                        const auto *rt_exp = inv.runtime_layer
-                            ? inv.runtime_layer->banks[inv.runtime_layer->active_bank & 1u].experts : nullptr;
-                        const int d64 = sh.loop_meta[0];
-                        const int rt_task = task - sh.loop_meta[1];
-                        const int ae = rt_task / d64;
-                        col_b = static_cast<unsigned>((rt_task - ae * d64) * 64);
-                        const int32_t eid = reinterpret_cast<std::int32_t *>(sb + inv.scratch_off[13])[ae];
                         r_cnt = static_cast<int>(reinterpret_cast<std::uint32_t *>(sb + inv.scratch_off[11])[eid]);
                         const std::uint32_t start = reinterpret_cast<std::uint32_t *>(sb + inv.scratch_off[12])[eid];
                         d_ptr = rt_exp ? &rt_exp[eid].down : &inv.direct_down_descs[eid];
@@ -4192,13 +4303,53 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                         stride_k = inv.routed_intermediate;
                         stride_b = inv.routed_intermediate / 32;
                     }
-                    const unsigned blocks_v = static_cast<unsigned>(d_ptr->blocks_per_row);
-                    const unsigned bps_v = (blocks_v + kb_v - 1u) / kb_v;
-                    float dummy_lo = 0.0f, dummy_hi = 0.0f;
-                    detail::dispatchVerifierReduceTile<Shard, true>(
-                        *d_ptr, col_b, r_cnt, kb_v, bps_v, pk_v, false,
-                        ac_v, as_v, stride_k, stride_b, sh.proj,
-                        dummy_lo, dummy_hi, out_v, inv.hidden, !is_sh, inv.top_k);
+                }
+                if (skip_q_dn)
+                    continue;
+                const unsigned blocks_v = static_cast<unsigned>(d_ptr->blocks_per_row);
+                const unsigned bps_v = (blocks_v + kb_v - 1u) / kb_v;
+                float dummy_lo = 0.0f, dummy_hi = 0.0f;
+                detail::dispatchVerifierReduceTile<Shard, true>(
+                    *d_ptr, col_b, r_cnt, kb_v, bps_v, pk_v, false,
+                    ac_v, as_v, stride_k, stride_b, sh.proj,
+                    dummy_lo, dummy_hi, out_v, inv.hidden, !is_sh, inv.top_k);
+            }
+
+            if (inv.routed_has_floating)
+            {
+                const int n_act = reinterpret_cast<const std::int32_t *>(sb + inv.scratch_off[14])[0];
+                const auto *rt_exp = inv.runtime_layer
+                    ? inv.runtime_layer->banks[inv.runtime_layer->active_bank & 1u].experts : nullptr;
+                const auto *rt_sw_f32 = reinterpret_cast<const float *>(sb + inv.scratch_off[17]);
+                const int Fr = inv.routed_intermediate;
+                for (int ae = 0; ae < n_act; ++ae)
+                {
+                    const int32_t eid = reinterpret_cast<const std::int32_t *>(sb + inv.scratch_off[13])[ae];
+                    const DeviceMoEWeightFormat e_fmt = rt_exp ? rt_exp[eid].weight_format : inv.direct_floating_format;
+                    if (!deviceMoEWeightFormatIsFloating(e_fmt))
+                        continue;
+                    const int r_cnt = static_cast<int>(reinterpret_cast<const std::uint32_t *>(sb + inv.scratch_off[11])[eid]);
+                    const std::uint32_t start = reinterpret_cast<const std::uint32_t *>(sb + inv.scratch_off[12])[eid];
+                    const auto *pk = reinterpret_cast<const std::int32_t *>(sb + inv.scratch_off[14]) + 8 + start;
+                    const auto &fd = rt_exp ? rt_exp[eid].floating_down : inv.direct_floating_down_descs[eid];
+                    grouped_verifier::VerifierFloatGemmArgs fa{};
+                    fa.x = rt_sw_f32 + static_cast<std::size_t>(start) * Fr;
+                    fa.w = fd.data;
+                    fa.out0 = inv.route_partials;
+                    fa.out1 = nullptr;
+                    fa.packed_rows = pk;
+                    fa.live_rows = r_cnt;
+                    fa.N = inv.hidden;
+                    fa.K = Fr;
+                    fa.out_ld = inv.hidden;
+                    fa.top_k = inv.top_k;
+                    fa.cta_id = cta_id;
+                    fa.num_ctas = num_ctas;
+                    fa.encoding = static_cast<std::uint8_t>(retained_prefill::moeWeightFormatToEncoding(e_fmt));
+                    fa.epilogue = static_cast<std::uint8_t>(grouped_verifier::VerifierFloatEpilogue::RoutedDownScatter);
+                    fa.gather_input = 0u;
+                    grouped_verifier::verifierFloatGemmBody(fa, sh.norm_256);
+                    __syncthreads();
                 }
             }
         }

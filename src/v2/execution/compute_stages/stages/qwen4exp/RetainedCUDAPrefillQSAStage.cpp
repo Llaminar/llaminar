@@ -189,6 +189,7 @@ namespace
         Qwen4ExpPrimitiveStage::BranchRMSNorm branch_norm;
         std::optional<GEMMStage::Params> injection;
         GEMMStage::Params hc_down;
+        std::optional<Qwen4ExpPrimitiveStage::ResidualDown> hc_activation;
         GEMMStage::Params hc_up;
         Qwen4ExpPrimitiveStage::ResidualRead read;
 
@@ -222,6 +223,7 @@ namespace
                 .branch_norm = decl_.branch_norm,
                 .injection = decl_.injection,
                 .hc_down = decl_.hc_down,
+                .hc_activation = decl_.hc_activation,
                 .hc_up = decl_.hc_up,
                 .read = decl_.read,
                 .iq4nl_hc_fast = false,
@@ -293,7 +295,9 @@ namespace
                 if (decl_.injection)
                     addOut(dynamic_cast<TensorBase *>(decl_.injection->C), *decl_.injection->c_buffer_id, 0, uM * 4u * sizeof(float));
                 addOut(dynamic_cast<TensorBase *>(decl_.hc_down.C), *decl_.hc_down.c_buffer_id, 0, uM * uR * sizeof(float));
-                if (decl_.hc_up.hc_residual_down)
+                if (decl_.hc_activation)
+                    addOut(decl_.hc_activation->output.tensor, decl_.hc_activation->output.buffer, 0, uM * uR * sizeof(float));
+                else if (decl_.hc_up.hc_residual_down)
                     addOut(decl_.hc_up.hc_residual_down->activated, decl_.hc_up.hc_residual_down->buffer, 0, uM * uR * sizeof(float));
                 addOut(dynamic_cast<TensorBase *>(decl_.hc_up.C), *decl_.hc_up.c_buffer_id, 0, uM * 4u * uH * sizeof(float));
                 addOut(decl_.read.output.tensor, decl_.read.output.buffer, 0, uM * uH * sizeof(float));
@@ -507,12 +511,14 @@ namespace
             }
             inv.normalized_out = static_cast<float *>(decl_.branch_norm.output.tensor->gpu_data_ptr());
 
-            require(exportOperand(decl_.hc_down.prepared_store->gemmKernel(*decl_.hc_down.prepared_ref), R, 4 * H, false, inv.hc_down),
+            require(exportOperand(decl_.hc_down.prepared_store->gemmKernel(*decl_.hc_down.prepared_ref), R, 4 * H, true, inv.hc_down),
                 "RetainedCUDAPrefillQSAPre failed to export hc_down operand");
             inv.raw_down_out = static_cast<float *>(decl_.hc_down.C->gpu_data_ptr());
             inv.activated_down_out = static_cast<float *>(
-                decl_.hc_up.hc_residual_down ? decl_.hc_up.hc_residual_down->activated->gpu_data_ptr() : decl_.hc_down.C->gpu_data_ptr());
-            require(exportOperand(decl_.hc_up.prepared_store->gemmKernel(*decl_.hc_up.prepared_ref), 4 * H, R, false, inv.hc_up),
+                decl_.hc_activation
+                    ? decl_.hc_activation->output.tensor->gpu_data_ptr()
+                    : (decl_.hc_up.hc_residual_down ? decl_.hc_up.hc_residual_down->activated->gpu_data_ptr() : decl_.hc_down.C->gpu_data_ptr()));
+            require(exportOperand(decl_.hc_up.prepared_store->gemmKernel(*decl_.hc_up.prepared_ref), 4 * H, R, true, inv.hc_up),
                 "RetainedCUDAPrefillQSAPre failed to export hc_up operand");
             inv.read_logits_out = static_cast<float *>(decl_.hc_up.C->gpu_data_ptr());
             inv.mixed_out = static_cast<float *>(decl_.read.output.tensor->gpu_data_ptr());
@@ -521,9 +527,9 @@ namespace
                                      const std::optional<OriginalOutputSlice> &slice) -> ITensorGemm * {
                 return slice ? slice->retainedEngine() : decl_.qkv.prepared_store->gemmKernel(*ref);
             };
-            require(exportOperand(resolveQKVEng(decl_.qkv.prepared_ref_q, decl_.qkv.original_output_slice_q), decl_.qkv.n_q, H, false, inv.wq) &&
-                    exportOperand(resolveQKVEng(decl_.qkv.prepared_ref_k, decl_.qkv.original_output_slice_k), decl_.qkv.n_k, H, false, inv.wk) &&
-                    exportOperand(resolveQKVEng(decl_.qkv.prepared_ref_v, decl_.qkv.original_output_slice_v), decl_.qkv.n_v, H, false, inv.wv),
+            require(exportOperand(resolveQKVEng(decl_.qkv.prepared_ref_q, decl_.qkv.original_output_slice_q), decl_.qkv.n_q, H, true, inv.wq) &&
+                    exportOperand(resolveQKVEng(decl_.qkv.prepared_ref_k, decl_.qkv.original_output_slice_k), decl_.qkv.n_k, H, true, inv.wk) &&
+                    exportOperand(resolveQKVEng(decl_.qkv.prepared_ref_v, decl_.qkv.original_output_slice_v), decl_.qkv.n_v, H, true, inv.wv),
                 "RetainedCUDAPrefillQSAPre failed to export QKV operands");
 
             require(exportOperand(decl_.key_proj.prepared_store->gemmKernel(*decl_.key_proj.prepared_ref), 128, H, true, inv.qsa_key),
@@ -629,6 +635,12 @@ namespace
                 mix(static_cast<std::uint64_t>(admission_->invocation.kv_is_q8_1));
                 mix(static_cast<std::uint64_t>(admission_->invocation.kv_k_hadamard_basis));
                 mix(static_cast<std::uint64_t>(admission_->invocation.kv_v_hadamard_basis));
+                mix(static_cast<std::uint64_t>(admission_->invocation.hc_down.encoding));
+                mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.hc_down.floating_weights));
+                mix(static_cast<std::uint64_t>(admission_->invocation.hc_up.encoding));
+                mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.hc_up.floating_weights));
+                mix(static_cast<std::uint64_t>(admission_->invocation.wq.encoding));
+                mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.wq.floating_weights));
                 mix(workspace_id_);
             }
             return h ? h : 1u;
@@ -800,7 +812,7 @@ namespace
             inv.attn_in_out = static_cast<float *>(outputs_[0].tensor->gpu_data_ptr());
             inv.fa_gate = static_cast<const float *>(inputs_[1].tensor->gpu_data_ptr());
             require(exportOperand(decl_.wo.prepared_store->gemmKernel(*decl_.wo.prepared_ref),
-                                  decl_.hidden, decl_.feature_dim, false, inv.wo),
+                                  decl_.hidden, decl_.feature_dim, true, inv.wo),
                 "RetainedCUDAPrefillQSAPost failed to export Wo operand");
             inv.wo_out = static_cast<float *>(outputs_[1].tensor->gpu_data_ptr());
             inv.terminal_row_only = decl_.terminal_row_only;
@@ -845,6 +857,9 @@ namespace
                 mix(admission_->grid);
                 mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.scratch));
                 mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.live_rows));
+                mix(static_cast<std::uint64_t>(admission_->invocation.wo.encoding));
+                mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.wo.quantised.payload));
+                mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.wo.floating_weights));
                 mix(workspace_id_);
             }
             return h ? h : 1u;
@@ -1019,20 +1034,37 @@ bool lowerRetainedCUDAPrefillQSA(
     const auto &dp = down_stage->getParams();
     const auto &up = up_stage->getParams();
 
+    const bool hc_up_two_term =
+        (up.quantized_operand_precision == QuantizedActivationOperandPrecision::TwoTermQ8) &&
+        up.hc_residual_down.has_value() && region.activation.empty();
+    std::optional<Primitive::ResidualDown> hc_act_op;
+    if (!hc_up_two_term)
+    {
+        if (region.activation.empty()) return false;
+        const auto *act_node = graph.getNode(region.activation);
+        const auto *act_stage = act_node ? dynamic_cast<const Primitive *>(act_node->stage.get()) : nullptr;
+        const auto *act = act_stage ? std::get_if<Primitive::ResidualDown>(&act_stage->getParams().operation) : nullptr;
+        if (!act || act_stage->getParams().rows.capacity != M || act->lowRank != dp.n ||
+            act->input.byteOffset != 0 || act->output.byteOffset != 0 ||
+            !up.B || (up.B->native_type() != TensorType::FP16 &&
+                      up.B->native_type() != TensorType::BF16 &&
+                      up.B->native_type() != TensorType::FP32))
+            return false;
+        hc_act_op = *act;
+    }
+
     if (norm_stage->getParams().rows.capacity != M ||
-        up.quantized_operand_precision != QuantizedActivationOperandPrecision::TwoTermQ8 ||
-        !up.hc_residual_down.has_value() ||
         dp.m != M || up.m != M || dp.n <= 0 || (dp.n % 32) != 0 ||
         dp.k != 4 * H || up.n != 4 * H || up.k != dp.n ||
         !dp.C || !dp.c_buffer_id || !up.C || !up.c_buffer_id)
         return false;
 
     const DeviceId dev = qkv.device_id;
-    if (!isEngineSupported(dp.prepared_store, dp.prepared_ref, std::nullopt, dp.B, dev, dp.n, 4 * H, false) ||
-        !isEngineSupported(up.prepared_store, up.prepared_ref, std::nullopt, up.B, dev, 4 * H, dp.n, false) ||
-        !isEngineSupported(qkv.prepared_store, qkv.prepared_ref_q, qkv.original_output_slice_q, qkv.wq, dev, qkv.n_q, H, false) ||
-        !isEngineSupported(qkv.prepared_store, qkv.prepared_ref_k, qkv.original_output_slice_k, qkv.wk, dev, qkv.n_k, H, false) ||
-        !isEngineSupported(qkv.prepared_store, qkv.prepared_ref_v, qkv.original_output_slice_v, qkv.wv, dev, qkv.n_v, H, false) ||
+    if (!isEngineSupported(dp.prepared_store, dp.prepared_ref, std::nullopt, dp.B, dev, dp.n, 4 * H, true) ||
+        !isEngineSupported(up.prepared_store, up.prepared_ref, std::nullopt, up.B, dev, 4 * H, dp.n, true) ||
+        !isEngineSupported(qkv.prepared_store, qkv.prepared_ref_q, qkv.original_output_slice_q, qkv.wq, dev, qkv.n_q, H, true) ||
+        !isEngineSupported(qkv.prepared_store, qkv.prepared_ref_k, qkv.original_output_slice_k, qkv.wk, dev, qkv.n_k, H, true) ||
+        !isEngineSupported(qkv.prepared_store, qkv.prepared_ref_v, qkv.original_output_slice_v, qkv.wv, dev, qkv.n_v, H, true) ||
         !isEngineSupported(kp.prepared_store, kp.prepared_ref, std::nullopt, kp.B, dev, 128, H, true))
         return false;
 
@@ -1100,7 +1132,7 @@ bool lowerRetainedCUDAPrefillQSA(
             wp.m == M && wp.n == H && wp.k == gp.feature_dim && wp.A == gp.output &&
             !wp.bias && !wp.bias_tensor && wp.alpha == 1.0f && wp.beta == 0.0f &&
             wp.prepared_store && wp.prepared_ref && wp.C && wp.c_buffer_id &&
-            isEngineSupported(wp.prepared_store, wp.prepared_ref, std::nullopt, wp.B, dev, H, gp.feature_dim, false));
+            isEngineSupported(wp.prepared_store, wp.prepared_ref, std::nullopt, wp.B, dev, H, gp.feature_dim, true));
     }
 
     const std::string indexer_name = layerPrefix + "qsa_indexer";
@@ -1172,6 +1204,7 @@ bool lowerRetainedCUDAPrefillQSA(
         .branch_norm = *norm_op,
         .injection = std::move(inj_opt),
         .hc_down = dp,
+        .hc_activation = std::move(hc_act_op),
         .hc_up = up,
         .read = *read_op,
         .qkv = qkv,
@@ -1196,6 +1229,7 @@ bool lowerRetainedCUDAPrefillQSA(
         if (!region.previous_write.empty()) members.push_back(composer.ref(region.previous_write));
         members.push_back(composer.ref(region.branch_norm));
         members.push_back(composer.ref(region.down));
+        if (!region.activation.empty()) members.push_back(composer.ref(region.activation));
         members.push_back(composer.ref(region.up));
         members.push_back(composer.ref(region.read));
         if (!region.injection.empty()) members.push_back(composer.ref(region.injection));

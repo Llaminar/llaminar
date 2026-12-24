@@ -19,6 +19,7 @@
 #include "kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFN.h"
 #include "kernels/cuda/qwen4exp/CUDAMappedOverlayDeviceHelpers.cuh"
 #include "kernels/cuda/qwen4exp/CUDARetainedPrefillCommon.cuh"
+#include "kernels/cuda/qwen4exp/CUDARetainedPrefillFloat.cuh"
 #include "kernels/cuda/qwen4exp/CUDARetainedPrefillHCUp.cuh"
 #include "kernels/cuda/qwen4exp/CUDARetainedPrefillMoeKernels.cuh"
 #include "kernels/cuda/qwen4exp/CUDARetainedPrefillLargeQuantMoe.cuh"
@@ -473,6 +474,8 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
     template <PrefillHCFFNCodebookShard Shard, int IQ2SubMode = 0>
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ >= 1200)
     __global__ __launch_bounds__(256, 1)
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 890)
+    __global__ __launch_bounds__(256, 2)
 #else
     __global__ __launch_bounds__(256, Shard == PrefillHCFFNCodebookShard::GeneralCompat ? 1 : 2)
 #endif
@@ -554,9 +557,15 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                     retained_prefill::dispatchImmaGemmAll19(
                         sh.imma, norm_codes, norm_scales, norm_sums, inv.hc_injection.quantised, live_rows,
                         cta_id, num_ctas, retained_prefill::DirectStoreEpilogue{inv.hc_injection_out, 4});
-                retained_prefill::dispatchImmaGemmAll19(
-                    sh.imma, norm_codes, norm_scales, norm_sums, inv.hc_down.quantised, live_rows,
-                    cta_id, num_ctas, retained_prefill::DirectStoreEpilogue{inv.hc_raw_down_out, inv.low_rank});
+                if (retained_prefill::isFloatingWeightEncoding(inv.hc_down.encoding))
+                    (void)retained_prefill::runPrefillFloatGemm(
+                        sh.moe.raw, inv.hc_normalized_out, inv.hc_down.floating_weights, inv.hc_down.encoding,
+                        inv.hc_raw_down_out, nullptr, nullptr, nullptr,
+                        live_rows, inv.low_rank, 4 * inv.hidden, inv.low_rank, 0, 1, cta_id, num_ctas);
+                else
+                    retained_prefill::dispatchImmaGemmAll19(
+                        sh.imma, norm_codes, norm_scales, norm_sums, inv.hc_down.quantised, live_rows,
+                        cta_id, num_ctas, retained_prefill::DirectStoreEpilogue{inv.hc_raw_down_out, inv.low_rank});
             }
             else
             {
@@ -651,12 +660,21 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
             if (!inv.skip_hc_prefix)
             {
                 const int hc_dn_sk = static_cast<volatile int *>(sh.moe.loop_state)[7];
-                retained_prefill::phasePrefillHCDownSiluTwoTerm(
-                    live_rows, inv.low_rank, inv.hc_raw_down_out, inv.hc_activated_down_out,
-                    reinterpret_cast<int8_t *>(sptr(3)), reinterpret_cast<float *>(sptr(4)),
-                    reinterpret_cast<int8_t *>(sptr(5)), reinterpret_cast<float *>(sptr(6)),
-                    cta_id, num_ctas,
-                    (!kCompat && hc_dn_sk > 1) ? inv.hc_read_logits_out : nullptr, hc_dn_sk);
+                if (kCompat && retained_prefill::isFloatingWeightEncoding(inv.hc_up.encoding))
+                {
+                    float *act_down = inv.hc_activated_down_out ? inv.hc_activated_down_out : inv.hc_raw_down_out;
+                    retained_prefill::phasePrefillHCDownSiluFloatOnly(
+                        live_rows, inv.low_rank, inv.hc_raw_down_out, act_down, nullptr, 1, cta_id, num_ctas);
+                }
+                else
+                {
+                    retained_prefill::phasePrefillHCDownSiluTwoTerm(
+                        live_rows, inv.low_rank, inv.hc_raw_down_out, inv.hc_activated_down_out,
+                        reinterpret_cast<int8_t *>(sptr(3)), reinterpret_cast<float *>(sptr(4)),
+                        reinterpret_cast<int8_t *>(sptr(5)), reinterpret_cast<float *>(sptr(6)),
+                        cta_id, num_ctas,
+                        (!kCompat && hc_dn_sk > 1) ? inv.hc_read_logits_out : nullptr, hc_dn_sk);
+                }
                 grid_sync();
             }
 
@@ -750,9 +768,20 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                     auto *down_r_sc    = reinterpret_cast<float *>(sptr(6));
                     if constexpr (kCompat)
                     {
-                        retained_prefill::dispatchTwoTermImmaGemmAll19(
-                            sh.two_term, down_p_codes, down_p_sc, down_r_codes, down_r_sc,
-                            inv.hc_up.quantised, live_rows, inv.hc_read_logits_out, cta_id, num_ctas);
+                        if (retained_prefill::isFloatingWeightEncoding(inv.hc_up.encoding))
+                        {
+                            const float *act_down = inv.hc_activated_down_out ? inv.hc_activated_down_out : inv.hc_raw_down_out;
+                            (void)retained_prefill::runPrefillFloatGemm(
+                                sh.moe.raw, act_down, inv.hc_up.floating_weights, inv.hc_up.encoding,
+                                inv.hc_read_logits_out, nullptr, nullptr, nullptr,
+                                live_rows, 4 * inv.hidden, inv.low_rank, 4 * inv.hidden, 0, 1, cta_id, num_ctas);
+                        }
+                        else
+                        {
+                            retained_prefill::dispatchTwoTermImmaGemmAll19(
+                                sh.two_term, down_p_codes, down_p_sc, down_r_codes, down_r_sc,
+                                inv.hc_up.quantised, live_rows, inv.hc_read_logits_out, cta_id, num_ctas);
+                        }
                     }
                     else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQd && IQ2SubMode == 0)
                     {
@@ -1430,9 +1459,9 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                 : (kShardHasLargeQuantMoe
                     ? static_cast<std::uint32_t>((inv.hidden + 127) / 128)
                     : static_cast<std::uint32_t>((inv.hidden + 255) / 256));
-            const std::uint32_t gu_grp = kCompat ? ((live_rows >= 32) ? 4u : 1u) : 1u;
+            const std::uint32_t gu_grp = kCompat ? ((live_rows >= 32) ? 2u : 1u) : 1u;
             const std::uint32_t dn_grp = kCompat
-                ? ((live_rows >= 32) ? 8u : 1u)
+                ? ((live_rows >= 32) ? 4u : 1u)
                 : (kShardHasLargeQuantMoe
                     ? ((live_rows >= 32) ? 4u : 1u)
                     : (kShardHasQ20Down
@@ -1580,8 +1609,11 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                         {
                             constexpr bool kUseM16Tiles =
                                 (Shard == PrefillHCFFNCodebookShard::ShardIQ2) && (IQ2SubMode == 2);
+                            const bool compat_e_float = kCompat && inv.routed_has_floating &&
+                                deviceMoEWeightFormatIsFloating(
+                                    rt_exp_p ? rt_exp_p[e].weight_format : inv.direct_floating_format);
                             const std::uint32_t tm_gu = kCompat
-                                ? ((cnt + 63u) / 64u)
+                                ? (compat_e_float ? ((cnt + 31u) / 32u) : ((cnt + 63u) / 64u))
                                 : ((kShardUseBN160 && !kUseM16Tiles) ? ((cnt + 31u) / 32u) : ((cnt + 15u) / 16u));
                             gu_w = (tm_gu * gu_tn + gu_grp - 1u) / gu_grp;
                         }
@@ -1602,7 +1634,12 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                         }
                         else
                         {
-                            const std::uint32_t tm_dn = kCompat ? ((cnt + 63u) / 64u) : (use_bm32_dn ? ((cnt + 31u) / 32u) : ((cnt + 15u) / 16u));
+                            const bool compat_e_float_dn = kCompat && inv.routed_has_floating &&
+                                deviceMoEWeightFormatIsFloating(
+                                    rt_exp_p ? rt_exp_p[e].weight_format : inv.direct_floating_format);
+                            const std::uint32_t tm_dn = kCompat
+                                ? (compat_e_float_dn ? ((cnt + 31u) / 32u) : ((cnt + 63u) / 64u))
+                                : (use_bm32_dn ? ((cnt + 31u) / 32u) : ((cnt + 15u) / 16u));
                             dn_w = (tm_dn * dn_tn + dn_grp - 1u) / dn_grp;
                         }
                     }
@@ -1761,31 +1798,66 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                      inv.overlay->peer_route_publish->lane.shared_payload != nullptr)
                         ? inv.overlay->peer_route_publish->lane.shared_payload
                         : inv.shared_output;
+                const std::size_t max_sw_elems = max(
+                    static_cast<std::size_t>(live_rows) * static_cast<std::size_t>(inv.shared_intermediate),
+                    static_cast<std::size_t>(live_rows) * inv.top_k * static_cast<std::size_t>(inv.routed_intermediate));
                 const std::size_t max_sw_blocks = max(
                     static_cast<std::size_t>(live_rows) * (inv.shared_intermediate / 32),
                     static_cast<std::size_t>(live_rows) * inv.top_k * (inv.routed_intermediate / 32));
-                auto *swiglu_codes  = reinterpret_cast<int8_t *>(sptr(22));
-                auto *swiglu_scales = reinterpret_cast<float *>(sptr(23));
+                auto *swiglu_codes = inv.routed_has_floating
+                    ? reinterpret_cast<int8_t *>(sptr(23))
+                    : reinterpret_cast<int8_t *>(sptr(22));
+                auto *swiglu_scales = inv.routed_has_floating
+                    ? reinterpret_cast<float *>(sptr(23) + ((max_sw_elems + 63u) & ~std::size_t{63}))
+                    : reinterpret_cast<float *>(sptr(23));
                 auto *swiglu_sums   = reinterpret_cast<int16_t *>(swiglu_scales + max_sw_blocks);
                 auto *ffn_codes  = reinterpret_cast<int8_t *>(sptr(7));
                 auto *ffn_scales = reinterpret_cast<float *>(sptr(8));
                 auto *ffn_sums   = reinterpret_cast<int16_t *>(sptr(9));
+                const float *ffn_in = (inv.ffn_norm_gain != nullptr) ? inv.ffn_normalized_out : inv.hc_mixed_out;
                 auto *gate_buf   = reinterpret_cast<float *>(sptr(20));
                 auto *up_buf     = reinterpret_cast<float *>(sptr(21));
-                retained_prefill::dispatchImmaGemmAll19(
-                    sh.imma, ffn_codes, ffn_scales, ffn_sums, inv.shared_gate.quantised, live_rows,
-                    cta_id, num_ctas, retained_prefill::DirectStoreEpilogue{gate_buf, inv.shared_intermediate});
-                retained_prefill::dispatchImmaGemmAll19(
-                    sh.imma, ffn_codes, ffn_scales, ffn_sums, inv.shared_up.quantised, live_rows,
-                    cta_id, num_ctas, retained_prefill::DirectStoreEpilogue{up_buf, inv.shared_intermediate});
+                if (retained_prefill::isFloatingWeightEncoding(inv.shared_gate.encoding))
+                    (void)retained_prefill::runPrefillFloatGemm(
+                        sh.moe.raw, ffn_in, inv.shared_gate.floating_weights, inv.shared_gate.encoding,
+                        gate_buf, nullptr, nullptr, nullptr,
+                        live_rows, inv.shared_intermediate, inv.hidden, inv.shared_intermediate, 0, 1, cta_id, num_ctas);
+                else
+                    retained_prefill::dispatchImmaGemmAll19(
+                        sh.imma, ffn_codes, ffn_scales, ffn_sums, inv.shared_gate.quantised, live_rows,
+                        cta_id, num_ctas, retained_prefill::DirectStoreEpilogue{gate_buf, inv.shared_intermediate});
+                if (retained_prefill::isFloatingWeightEncoding(inv.shared_up.encoding))
+                    (void)retained_prefill::runPrefillFloatGemm(
+                        sh.moe.raw, ffn_in, inv.shared_up.floating_weights, inv.shared_up.encoding,
+                        up_buf, nullptr, nullptr, nullptr,
+                        live_rows, inv.shared_intermediate, inv.hidden, inv.shared_intermediate, 0, 1, cta_id, num_ctas);
+                else
+                    retained_prefill::dispatchImmaGemmAll19(
+                        sh.imma, ffn_codes, ffn_scales, ffn_sums, inv.shared_up.quantised, live_rows,
+                        cta_id, num_ctas, retained_prefill::DirectStoreEpilogue{up_buf, inv.shared_intermediate});
                 grid_sync();
-                detail::phaseSwiGLUQ8(
-                    gate_buf, up_buf, swiglu_codes, swiglu_scales, swiglu_sums,
-                    live_rows, inv.shared_intermediate, cta_id, num_ctas);
-                grid_sync();
-                retained_prefill::dispatchImmaGemmAll19(
-                    sh.imma, swiglu_codes, swiglu_scales, swiglu_sums, inv.shared_down.quantised, live_rows,
-                    cta_id, num_ctas, retained_prefill::DirectStoreEpilogue{shared_dst, inv.hidden});
+                if (retained_prefill::isFloatingWeightEncoding(inv.shared_down.encoding))
+                {
+                    retained_prefill::phasePrefillSwiGLUFloat(
+                        gate_buf, up_buf, gate_buf,
+                        static_cast<std::size_t>(live_rows) * static_cast<std::size_t>(inv.shared_intermediate),
+                        cta_id, num_ctas);
+                    grid_sync();
+                    (void)retained_prefill::runPrefillFloatGemm(
+                        sh.moe.raw, gate_buf, inv.shared_down.floating_weights, inv.shared_down.encoding,
+                        shared_dst, nullptr, nullptr, nullptr,
+                        live_rows, inv.hidden, inv.shared_intermediate, inv.hidden, 0, 1, cta_id, num_ctas);
+                }
+                else
+                {
+                    detail::phaseSwiGLUQ8(
+                        gate_buf, up_buf, swiglu_codes, swiglu_scales, swiglu_sums,
+                        live_rows, inv.shared_intermediate, cta_id, num_ctas);
+                    grid_sync();
+                    retained_prefill::dispatchImmaGemmAll19(
+                        sh.imma, swiglu_codes, swiglu_scales, swiglu_sums, inv.shared_down.quantised, live_rows,
+                        cta_id, num_ctas, retained_prefill::DirectStoreEpilogue{shared_dst, inv.hidden});
+                }
             }
         }
         grid_sync();
@@ -1857,7 +1929,7 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                 const bool is_up = (work & 1u) != 0u;
                 const std::uint32_t flat_chunk = work >> 1;
                 const int ae = find_active_expert(gu_tile_off, num_active, flat_chunk);
-                const int gu_grp = (live_rows >= 32) ? 4 : 1;
+                const int gu_grp = (live_rows >= 32) ? 2 : 1;
                 const int local_tile_start = static_cast<int>(flat_chunk - gu_tile_off[ae]) * gu_grp;
                 const int32_t eid = reinterpret_cast<std::int32_t *>(sptr(14))[ae];
                 const auto *e_off = reinterpret_cast<std::uint32_t *>(sptr(13));
@@ -1865,18 +1937,38 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                 const int cnt = static_cast<int>(e_off[eid + 1] - start_row);
                 const auto *rt_experts = inv.runtime_layer
                     ? inv.runtime_layer->banks[inv.runtime_layer->active_bank & 1u].experts : nullptr;
-                const DeviceNativeQuantisedMatrixDesc desc = is_up
-                    ? (rt_experts ? rt_experts[eid].up   : inv.direct_up_descs[eid])
-                    : (rt_experts ? rt_experts[eid].gate : inv.direct_gate_descs[eid]);
-                retained_prefill::dispatchImmaGemmAll19(
-                    sh.imma,
-                    reinterpret_cast<int8_t *>(sptr(17))  + static_cast<std::size_t>(start_row) * inv.hidden,
-                    reinterpret_cast<float *>(sptr(18))   + static_cast<std::size_t>(start_row) * blocks_h,
-                    reinterpret_cast<int16_t *>(sptr(19)) + static_cast<std::size_t>(start_row) * blocks_h * 4u,
-                    desc, cnt, local_tile_start, 1,
-                    retained_prefill::DirectStoreEpilogue{
-                        reinterpret_cast<float *>(sptr(is_up ? 21 : 20)) + static_cast<std::size_t>(start_row) * Fr, Fr},
-                    local_tile_start + gu_grp);
+                const DeviceMoEWeightFormat e_fmt = rt_experts ? rt_experts[eid].weight_format : inv.direct_floating_format;
+                if (inv.routed_has_floating && deviceMoEWeightFormatIsFloating(e_fmt))
+                {
+                    const auto enc = retained_prefill::moeWeightFormatToEncoding(e_fmt);
+                    const auto &fd = is_up
+                        ? (rt_experts ? rt_experts[eid].floating_up   : inv.direct_floating_up_descs[eid])
+                        : (rt_experts ? rt_experts[eid].floating_gate : inv.direct_floating_gate_descs[eid]);
+                    const float *ffn_in = (inv.ffn_norm_gain != nullptr) ? inv.ffn_normalized_out : inv.hc_mixed_out;
+                    const auto *pk_src = reinterpret_cast<const std::int32_t *>(sptr(16)) + start_row;
+                    const int tot_t = ((cnt + 31) / 32) * ((Fr + 63) / 64);
+                    const int t_end = min(local_tile_start + gu_grp, tot_t);
+                    (void)retained_prefill::runPrefillFloatGemm(
+                        sh.moe.raw, ffn_in, fd.data, enc,
+                        reinterpret_cast<float *>(sptr(is_up ? 21 : 20)) + static_cast<std::size_t>(start_row) * Fr,
+                        nullptr, nullptr, pk_src, cnt, Fr, inv.hidden, Fr, 0, 1, 0, 1,
+                        retained_prefill::FloatGemmEpilogue::DirectStore, true, local_tile_start, t_end);
+                }
+                else
+                {
+                    const DeviceNativeQuantisedMatrixDesc desc = is_up
+                        ? (rt_experts ? rt_experts[eid].up   : inv.direct_up_descs[eid])
+                        : (rt_experts ? rt_experts[eid].gate : inv.direct_gate_descs[eid]);
+                    retained_prefill::dispatchImmaGemmAll19(
+                        sh.imma,
+                        reinterpret_cast<int8_t *>(sptr(17))  + static_cast<std::size_t>(start_row) * inv.hidden,
+                        reinterpret_cast<float *>(sptr(18))   + static_cast<std::size_t>(start_row) * blocks_h,
+                        reinterpret_cast<int16_t *>(sptr(19)) + static_cast<std::size_t>(start_row) * blocks_h * 4u,
+                        desc, cnt, local_tile_start, 1,
+                        retained_prefill::DirectStoreEpilogue{
+                            reinterpret_cast<float *>(sptr(is_up ? 21 : 20)) + static_cast<std::size_t>(start_row) * Fr, Fr},
+                        local_tile_start + gu_grp);
+                }
             }
             else
             {
@@ -2391,15 +2483,36 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
             const int total_scattered = static_cast<int>(reinterpret_cast<std::uint32_t *>(sptr(13))[inv.num_experts]);
             if (total_scattered > 0)
             {
+                const std::size_t max_sw_elems = max(
+                    static_cast<std::size_t>(live_rows) * static_cast<std::size_t>(inv.shared_intermediate),
+                    static_cast<std::size_t>(live_rows) * inv.top_k * static_cast<std::size_t>(inv.routed_intermediate));
                 const std::size_t max_sw_blocks = max(
                     static_cast<std::size_t>(live_rows) * (inv.shared_intermediate / 32),
                     static_cast<std::size_t>(live_rows) * inv.top_k * (inv.routed_intermediate / 32));
-                auto *swiglu_scales = reinterpret_cast<float *>(sptr(23));
-                detail::phaseSwiGLUQ8(
-                    reinterpret_cast<float *>(sptr(20)), reinterpret_cast<float *>(sptr(21)),
-                    reinterpret_cast<int8_t *>(sptr(22)), swiglu_scales,
-                    reinterpret_cast<int16_t *>(swiglu_scales + max_sw_blocks),
-                    total_scattered, inv.routed_intermediate, cta_id, num_ctas);
+                if (inv.routed_has_floating)
+                {
+                    retained_prefill::phasePrefillSwiGLUFloat(
+                        reinterpret_cast<const float *>(sptr(20)),
+                        reinterpret_cast<const float *>(sptr(21)),
+                        reinterpret_cast<float *>(sptr(22)),
+                        static_cast<std::size_t>(total_scattered) * static_cast<std::size_t>(inv.routed_intermediate),
+                        cta_id, num_ctas);
+                    auto *q8_c = reinterpret_cast<int8_t *>(sptr(23));
+                    auto *q8_s = reinterpret_cast<float *>(sptr(23) + ((max_sw_elems + 63u) & ~std::size_t{63}));
+                    detail::phaseSwiGLUQ8(
+                        reinterpret_cast<float *>(sptr(20)), reinterpret_cast<float *>(sptr(21)),
+                        q8_c, q8_s, reinterpret_cast<int16_t *>(q8_s + max_sw_blocks),
+                        total_scattered, inv.routed_intermediate, cta_id, num_ctas);
+                }
+                else
+                {
+                    auto *swiglu_scales = reinterpret_cast<float *>(sptr(23));
+                    detail::phaseSwiGLUQ8(
+                        reinterpret_cast<float *>(sptr(20)), reinterpret_cast<float *>(sptr(21)),
+                        reinterpret_cast<int8_t *>(sptr(22)), swiglu_scales,
+                        reinterpret_cast<int16_t *>(swiglu_scales + max_sw_blocks),
+                        total_scattered, inv.routed_intermediate, cta_id, num_ctas);
+                }
             }
             grid_sync();
         }
@@ -2429,7 +2542,7 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                     if (flat_tile >= total_dn_tiles)
                         break;
                     const int ae = find_active_expert(dn_tile_off, num_active, flat_tile);
-                    const int dn_grp = (live_rows >= 32) ? 8 : 1;
+                    const int dn_grp = (live_rows >= 32) ? 4 : 1;
                     const int local_tile_start = static_cast<int>(flat_tile - dn_tile_off[ae]) * dn_grp;
                     const int32_t eid = reinterpret_cast<std::int32_t *>(sptr(14))[ae];
                     const auto *e_off = reinterpret_cast<std::uint32_t *>(sptr(13));
@@ -2437,27 +2550,54 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                     const int cnt = static_cast<int>(e_off[eid + 1] - start_row);
                     const auto *rt_experts = inv.runtime_layer
                         ? inv.runtime_layer->banks[inv.runtime_layer->active_bank & 1u].experts : nullptr;
-                    const DeviceNativeQuantisedMatrixDesc d_desc = rt_experts ? rt_experts[eid].down : inv.direct_down_descs[eid];
                     const int Fr = inv.routed_intermediate;
                     const int blocks_fr = Fr / 32;
-                    const std::size_t max_sw_blocks = max(
-                        static_cast<std::size_t>(live_rows) * (inv.shared_intermediate / 32),
-                        static_cast<std::size_t>(live_rows) * inv.top_k * blocks_fr);
-                    auto *sw_scales = reinterpret_cast<float *>(sptr(23));
-                    auto *sw_sums   = reinterpret_cast<int16_t *>(sw_scales + max_sw_blocks);
-                    const detail::RoutedDownScatterEpilogue ep{
-                        inv.route_partials,
-                        reinterpret_cast<std::int32_t *>(sptr(16)) + start_row,
-                        inv.top_k, inv.hidden,
-                        (inv.overlay != nullptr && inv.overlay->preweight_route_slots != 0u)
-                            ? inv.routing_weights_out
-                            : nullptr};
-                    retained_prefill::dispatchImmaGemmAll19(
-                        sh.imma,
-                        reinterpret_cast<int8_t *>(sptr(22)) + static_cast<std::size_t>(start_row) * Fr,
-                        sw_scales + static_cast<std::size_t>(start_row) * blocks_fr,
-                        sw_sums   + static_cast<std::size_t>(start_row) * blocks_fr * 4u,
-                        d_desc, cnt, local_tile_start, 1, ep, local_tile_start + dn_grp);
+                    const DeviceMoEWeightFormat e_fmt = rt_experts ? rt_experts[eid].weight_format : inv.direct_floating_format;
+                    if (inv.routed_has_floating && deviceMoEWeightFormatIsFloating(e_fmt))
+                    {
+                        const auto enc = retained_prefill::moeWeightFormatToEncoding(e_fmt);
+                        const auto &fd = rt_experts ? rt_experts[eid].floating_down : inv.direct_floating_down_descs[eid];
+                        const auto *sw_f32 = reinterpret_cast<const float *>(sptr(22)) + static_cast<std::size_t>(start_row) * Fr;
+                        float *pw_ptr = (inv.overlay != nullptr && inv.overlay->preweight_route_slots != 0u)
+                            ? const_cast<float *>(inv.routing_weights_out) : nullptr;
+                        const int tot_t = ((cnt + 31) / 32) * ((inv.hidden + 63) / 64);
+                        const int t_end = min(local_tile_start + dn_grp, tot_t);
+                        (void)retained_prefill::runPrefillFloatGemm(
+                            sh.moe.raw, sw_f32, fd.data, enc, inv.route_partials, pw_ptr, nullptr,
+                            reinterpret_cast<std::int32_t *>(sptr(16)) + start_row,
+                            cnt, inv.hidden, Fr, inv.hidden, inv.top_k, 1, 0, 1,
+                            retained_prefill::FloatGemmEpilogue::RoutedDownScatter, false, local_tile_start, t_end);
+                    }
+                    else
+                    {
+                        const DeviceNativeQuantisedMatrixDesc d_desc = rt_experts ? rt_experts[eid].down : inv.direct_down_descs[eid];
+                        const std::size_t max_sw_elems = max(
+                            static_cast<std::size_t>(live_rows) * static_cast<std::size_t>(inv.shared_intermediate),
+                            static_cast<std::size_t>(live_rows) * inv.top_k * static_cast<std::size_t>(Fr));
+                        const std::size_t max_sw_blocks = max(
+                            static_cast<std::size_t>(live_rows) * (inv.shared_intermediate / 32),
+                            static_cast<std::size_t>(live_rows) * inv.top_k * blocks_fr);
+                        auto *sw_codes  = inv.routed_has_floating
+                            ? reinterpret_cast<int8_t *>(sptr(23))
+                            : reinterpret_cast<int8_t *>(sptr(22));
+                        auto *sw_scales = inv.routed_has_floating
+                            ? reinterpret_cast<float *>(sptr(23) + ((max_sw_elems + 63u) & ~std::size_t{63}))
+                            : reinterpret_cast<float *>(sptr(23));
+                        auto *sw_sums   = reinterpret_cast<int16_t *>(sw_scales + max_sw_blocks);
+                        const detail::RoutedDownScatterEpilogue ep{
+                            inv.route_partials,
+                            reinterpret_cast<std::int32_t *>(sptr(16)) + start_row,
+                            inv.top_k, inv.hidden,
+                            (inv.overlay != nullptr && inv.overlay->preweight_route_slots != 0u)
+                                ? inv.routing_weights_out
+                                : nullptr};
+                        retained_prefill::dispatchImmaGemmAll19(
+                            sh.imma,
+                            sw_codes  + static_cast<std::size_t>(start_row) * Fr,
+                            sw_scales + static_cast<std::size_t>(start_row) * blocks_fr,
+                            sw_sums   + static_cast<std::size_t>(start_row) * blocks_fr * 4u,
+                            d_desc, cnt, local_tile_start, 1, ep, local_tile_start + dn_grp);
+                    }
                 }
                 else
                 {

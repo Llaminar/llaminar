@@ -30,6 +30,7 @@ namespace detail
     const void *lookupPrefillGDNShard1Entry(PrefillGDNCodebookMode mode, bool skip_hc) noexcept;
     const void *lookupPrefillGDNShard2Entry(PrefillGDNCodebookMode mode, bool skip_hc) noexcept;
     const void *lookupPrefillGDNShard3Entry(PrefillGDNCodebookMode mode, bool skip_hc) noexcept;
+    const void *lookupPrefillGDNShardFloatEntry(bool skip_hc) noexcept;
     const void *lookupPrefillGDNShardCompatEntry(bool skip_hc) noexcept;
 } // namespace detail
 
@@ -43,6 +44,19 @@ namespace
                op.encoding == WeightEncoding::FP16 ||
                op.encoding == WeightEncoding::BF16 ||
                op.encoding == WeightEncoding::FP32;
+    }
+
+    bool isFloatingWeight(const PrefillMatrixOperand &op) noexcept
+    {
+        return op.encoding == WeightEncoding::FP16 ||
+               op.encoding == WeightEncoding::BF16 ||
+               op.encoding == WeightEncoding::FP32;
+    }
+
+    bool isFloatOrQ8OrAbsent(const PrefillMatrixOperand &op) noexcept
+    {
+        return isFloatingOrAbsent(op) ||
+               (op.encoding == WeightEncoding::NativeQuantised && op.quantised.codebook_id == 19u);
     }
 
     bool validOperand(const PrefillMatrixOperand &op, int n, int k, bool allow_floating) noexcept
@@ -85,13 +99,13 @@ PrefillGDNAdmission prepareCUDARetainedPrefillGDN(
         !inv.ssm_norm_gamma || !inv.attn_proj_out ||
         !std::isfinite(inv.hc_eps) || inv.hc_eps <= 0.0f ||
         !std::isfinite(inv.ssm_norm_eps) || inv.ssm_norm_eps <= 0.0f ||
-        !validOperand(inv.hc_down, inv.low_rank, 4 * inv.hidden, false) ||
-        !validOperand(inv.hc_up, 4 * inv.hidden, inv.low_rank, false) ||
-        !validOperand(inv.w_qkv, n_qkv, inv.hidden, false) ||
-        !validOperand(inv.w_z, n_z, inv.hidden, false) ||
+        !validOperand(inv.hc_down, inv.low_rank, 4 * inv.hidden, true) ||
+        !validOperand(inv.hc_up, 4 * inv.hidden, inv.low_rank, true) ||
+        !validOperand(inv.w_qkv, n_qkv, inv.hidden, true) ||
+        !validOperand(inv.w_z, n_z, inv.hidden, true) ||
         !validOperand(inv.w_a, inv.n_v_heads, inv.hidden, true) ||
         !validOperand(inv.w_b, inv.n_v_heads, inv.hidden, true) ||
-        !validOperand(inv.ssm_out, inv.hidden, n_z, false) ||
+        !validOperand(inv.ssm_out, inv.hidden, n_z, true) ||
         !inv.scratch || inv.scratch_bytes < req_scratch)
     {
         throw std::invalid_argument("CUDARetainedPrefillGDN received invalid operands or scratch");
@@ -107,30 +121,58 @@ PrefillGDNAdmission prepareCUDARetainedPrefillGDN(
         !cudaNativeEmbeddingIQTableView(device.ordinal, &inv.iq_tables))
         throw std::runtime_error("CUDARetainedPrefillGDN failed to initialize device IQ lookup tables");
 
+    const bool has_core_float =
+        isFloatingWeight(inv.hc_down) || isFloatingWeight(inv.hc_up) ||
+        isFloatingWeight(inv.w_qkv) || isFloatingWeight(inv.w_z) || isFloatingWeight(inv.ssm_out);
+
     const std::uint8_t hc_down_cb = inv.hc_down.quantised.codebook_id;
     const std::uint8_t hc_up_cb = inv.hc_up.quantised.codebook_id;
     const std::uint8_t qkv_cb = inv.w_qkv.quantised.codebook_id;
     const std::uint8_t z_cb = inv.w_z.quantised.codebook_id;
     const std::uint8_t out_cb = inv.ssm_out.quantised.codebook_id;
-    const bool inj_fast = isFloatingOrAbsent(inv.injection) ||
-        (inv.injection.encoding == WeightEncoding::NativeQuantised && inv.injection.quantised.codebook_id == 19u);
-    const bool a_fast = isFloatingOrAbsent(inv.w_a) ||
-        (inv.w_a.encoding == WeightEncoding::NativeQuantised &&
-         (inv.w_a.quantised.codebook_id == 19u || inv.w_a.quantised.codebook_id == qkv_cb));
-    const bool b_fast = isFloatingOrAbsent(inv.w_b) ||
-        (inv.w_b.encoding == WeightEncoding::NativeQuantised &&
-         (inv.w_b.quantised.codebook_id == 19u || inv.w_b.quantised.codebook_id == qkv_cb));
 
-    const PrefillGDNCodebookMode mode = selectPrefillGDNCodebookMode(
-        hc_down_cb, hc_up_cb, qkv_cb, z_cb, out_cb, inj_fast && a_fast && b_fast);
+    PrefillGDNCodebookMode mode = PrefillGDNCodebookMode::GeneralCompat;
+    const void *entry = nullptr;
+    if (has_core_float)
+    {
+        const bool float_q8_only =
+            isFloatOrQ8OrAbsent(inv.hc_down) && isFloatOrQ8OrAbsent(inv.hc_up) &&
+            isFloatOrQ8OrAbsent(inv.injection) && isFloatOrQ8OrAbsent(inv.w_qkv) &&
+            isFloatOrQ8OrAbsent(inv.w_z) && isFloatOrQ8OrAbsent(inv.w_a) &&
+            isFloatOrQ8OrAbsent(inv.w_b) && isFloatOrQ8OrAbsent(inv.ssm_out);
+        if (float_q8_only)
+        {
+            mode = PrefillGDNCodebookMode::FloatMixed;
+            entry = detail::lookupPrefillGDNShardFloatEntry(inv.skip_hc_prefix);
+        }
+        else
+        {
+            mode = PrefillGDNCodebookMode::GeneralCompat;
+            entry = detail::lookupPrefillGDNShardCompatEntry(inv.skip_hc_prefix);
+        }
+    }
+    else
+    {
+        const bool inj_fast = isFloatingOrAbsent(inv.injection) ||
+            (inv.injection.encoding == WeightEncoding::NativeQuantised && inv.injection.quantised.codebook_id == 19u);
+        const bool a_fast = isFloatingOrAbsent(inv.w_a) ||
+            (inv.w_a.encoding == WeightEncoding::NativeQuantised &&
+             (inv.w_a.quantised.codebook_id == 19u || inv.w_a.quantised.codebook_id == qkv_cb));
+        const bool b_fast = isFloatingOrAbsent(inv.w_b) ||
+            (inv.w_b.encoding == WeightEncoding::NativeQuantised &&
+             (inv.w_b.quantised.codebook_id == 19u || inv.w_b.quantised.codebook_id == qkv_cb));
 
-    const void *entry = detail::lookupPrefillGDNShard1Entry(mode, inv.skip_hc_prefix);
-    if (!entry)
-        entry = detail::lookupPrefillGDNShard2Entry(mode, inv.skip_hc_prefix);
-    if (!entry)
-        entry = detail::lookupPrefillGDNShard3Entry(mode, inv.skip_hc_prefix);
-    if (!entry)
-        entry = detail::lookupPrefillGDNShardCompatEntry(inv.skip_hc_prefix);
+        mode = selectPrefillGDNCodebookMode(
+            hc_down_cb, hc_up_cb, qkv_cb, z_cb, out_cb, inj_fast && a_fast && b_fast);
+
+        entry = detail::lookupPrefillGDNShard1Entry(mode, inv.skip_hc_prefix);
+        if (!entry)
+            entry = detail::lookupPrefillGDNShard2Entry(mode, inv.skip_hc_prefix);
+        if (!entry)
+            entry = detail::lookupPrefillGDNShard3Entry(mode, inv.skip_hc_prefix);
+        if (!entry)
+            entry = detail::lookupPrefillGDNShardCompatEntry(inv.skip_hc_prefix);
+    }
 
     if (isPrefillGDNCompatCodebookMode(mode))
     {

@@ -498,7 +498,7 @@ Qwen4ExpFullNativeHCRegion Qwen4ExpHyperconnectionBuilder::describeFullNativeRea
     const auto* r=read?std::get_if<Qwen4ExpPrimitiveStage::ResidualRead>(&read->getParams().operation):nullptr;
     require(r,"Full HC lowering requires the named original residual-read stage");
     const Qwen4ExpPrimitiveStage* norm=nullptr;const GEMMStage* up=nullptr;const GEMMStage* down=nullptr;
-    std::string norm_name,up_name,down_name,injection_name;
+    std::string norm_name,up_name,down_name,injection_name,activation_name;
     for(const auto& dependency:read_node->dependencies) {
         const auto* node=graph.getNode(dependency);
         const auto* primitive=dynamic_cast<const Qwen4ExpPrimitiveStage*>(node->stage.get());
@@ -513,9 +513,24 @@ Qwen4ExpFullNativeHCRegion Qwen4ExpHyperconnectionBuilder::describeFullNativeRea
     }
     require(norm&&up,"Full HC read lost its direct norm/up declarations");
     for(const auto& dependency:graph.getNode(up_name)->dependencies) {
-        const auto* projection=dynamic_cast<const GEMMStage*>(graph.getNode(dependency)->stage.get());
+        const auto* dep_node=graph.getNode(dependency);
+        const auto* projection=dynamic_cast<const GEMMStage*>(dep_node->stage.get());
         if(projection&&projection->getParams().C==up->getParams().A) {
             require(!down,"Full HC up has ambiguous original down projection");down=projection;down_name=dependency;
+            continue;
+        }
+        const auto* primitive=dynamic_cast<const Qwen4ExpPrimitiveStage*>(dep_node->stage.get());
+        const auto* act=primitive?std::get_if<Qwen4ExpPrimitiveStage::ResidualDown>(&primitive->getParams().operation):nullptr;
+        if(act&&act->output.tensor==up->getParams().A) {
+            require(activation_name.empty(),"Full HC up has ambiguous original down activation");
+            activation_name=dependency;
+            for(const auto& act_dep:dep_node->dependencies) {
+                const auto* act_dep_proj=dynamic_cast<const GEMMStage*>(graph.getNode(act_dep)->stage.get());
+                if(act_dep_proj&&act_dep_proj->getParams().C==act->input.tensor) {
+                    require(!down,"Full HC up has ambiguous original down projection");
+                    down=act_dep_proj;down_name=act_dep;
+                }
+            }
         }
     }
     require(down,"Full HC up lost its direct down producer");
@@ -548,7 +563,7 @@ Qwen4ExpFullNativeHCRegion Qwen4ExpHyperconnectionBuilder::describeFullNativeRea
         .arithmetic=resolved_arithmetic,.projectionRows=dp.verifier_row_range,
         .readNodeName=read_name,.upOperandPrecision=up_params.quantized_operand_precision,
         .upProjectionRows=up_params.verifier_row_range};
-    return {std::move(c),previous_write,norm_name,down_name,up_name,read_name,injection_name};
+    return {std::move(c),previous_write,norm_name,down_name,up_name,read_name,injection_name,activation_name};
 }
 /** @copydoc Qwen4ExpHyperconnectionBuilder::retainFullNativeReadPhase */
 std::shared_ptr<Qwen4ExpHCReadPhaseOwner> Qwen4ExpHyperconnectionBuilder::retainFullNativeReadPhase(
@@ -605,6 +620,7 @@ std::shared_ptr<Qwen4ExpHCReadPhaseOwner> Qwen4ExpHyperconnectionBuilder::retain
         r->normalized.tensor==n->output.tensor&&r->normalized.buffer==n->output.buffer&&
         r->normalized.byteOffset==0&&r->gateLogits.tensor==up->getParams().C,
         "Full HC write/norm/read original public boundaries differ");
+    require(region.activation.empty(),"Full native HC read phase requires fused TwoTermQ8 down activation");
     require(up->getParams().hc_residual_down.has_value(),"Full HC up requires original activated-down publication");
     const auto& publication=*up->getParams().hc_residual_down;
     require(down->getParams().a_buffer_id&&*down->getParams().a_buffer_id==n->output.buffer&&
