@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cstdio>
 #include "backends/BackendManager.h"
+#include "kernels/deepseek4/DeepSeekV4DSparkKernels.h"
 #include "kernels/deepseek4/DeepSeekV4RowsFlow.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4VerifierUndo.h"
 #include "backends/cuda/CUDAHardwareMetadata.h"
@@ -299,6 +300,98 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
                 }
             return image;
         };
+        // Rows of a draft block: the same projections, but every row sees the committed window and the whole block, and nothing is committed.
+        for (const unsigned count : {1u, 2u, 5u, most})
+        {
+            if (ratio) break; // A draft layer has a raw window only.
+            SCOPED_TRACE(count);
+            CUDA_OK(cudaStreamSynchronize(stream_));
+            const auto draft = backend::NativeAttentionRowsGrid::prepare(device, std::span(programs).first(count), generation,
+                llaminar2::NativeCoResidencyReservation::none(), backend::PreAttentionRowsKind::DraftBlock);
+            llaminar2::CUDAGraphCapture block(stream_, ordinal);
+            ASSERT_TRUE(block.beginCapture());
+            draft.record(stream_, generation);
+            ASSERT_TRUE(block.endCapture());
+            ASSERT_EQ(block.computeNodeCount(), 1u);
+            ASSERT_TRUE(block.instantiate());
+            const auto wideA = download(outputA.wide), wideB = download(outputB.wide);
+            const auto weight = [](std::uint16_t half) { return double(std::bit_cast<float>(std::uint32_t(half) << 16)); };
+            double worstAttention = 0., worstOutput = 0.;
+            for (const int start : {0, 2, 123, 128, 2045, 2})
+            {
+                SCOPED_TRACE(start);
+                const auto projections = [&] {
+                    std::vector<std::vector<float>> all;
+                    for (unsigned r = 0; r < count; ++r)
+                    {
+                        all.push_back(download(rows[r]->trunk));
+                        for (int j = 0; j < RegionCount; ++j) all.push_back(download(*rows[r]->regions[j]));
+                    }
+                    return all;
+                };
+                const auto results = [&](unsigned r) { return std::array{download(rows[r]->attention), download(rows[r]->low), download(rows[r]->sum)}; };
+                const auto same = [](const std::vector<float> &x, const std::vector<float> &y) {
+                    return x.size() == y.size() && std::memcmp(x.data(), y.data(), x.size() * sizeof(float)) == 0;
+                };
+                seed(start);
+                for (unsigned r = 0; r < count; ++r) ASSERT_TRUE(serial[r]->launch());
+                CUDA_OK(cudaStreamSynchronize(stream_));
+                const auto expected = projections();
+                const auto alone = results(0);
+                seed(start);
+                ASSERT_TRUE(block.launch());
+                CUDA_OK(cudaStreamSynchronize(stream_));
+                const auto actual = projections();
+                for (std::size_t i = 0; i < expected.size(); ++i)
+                    ASSERT_TRUE(same(actual[i], expected[i])) << "row " << i / (RegionCount + 1) << " differs from serial decode in region " << int(i % (RegionCount + 1)) - 1;
+                ASSERT_EQ(download(ring), ringSeed) << "a draft must not commit its rows";
+                // One row in a window that is not full sees what a decode row sees, in the same order.
+                if (count == 1u && start < window)
+                {
+                    const auto own = results(0);
+                    for (std::size_t i = 0; i < own.size(); ++i) ASSERT_TRUE(same(own[i], alone[i])) << "result " << i << " of a single draft row differs from decode";
+                }
+                std::vector<float> query, keys, reference(std::size_t(count) * heads * dim), context(std::size_t(window) * dim);
+                std::vector<std::int32_t> at;
+                for (unsigned r = 0; r < count; ++r)
+                {
+                    const auto q = download(*rows[r]->regions[QueryB]), k = download(*rows[r]->regions[RawKV]);
+                    query.insert(query.end(), q.begin(), q.end());
+                    keys.insert(keys.end(), k.begin(), k.end());
+                    at.push_back(start + int(r));
+                }
+                const auto sink = download(sinks);
+                runCPUDeepSeekV4DSparkBlockAttention({.blockRows = int(count), .heads = heads, .format = fmt, .window = window, .scale = 1.f / std::sqrt(float(dim)),
+                    .rope = positiveRope, .positions = at.data(), .query = query.data(), .blockKV = keys.data(), .ring = ringSeed.data(), .sinks = sink.data(),
+                    .output = reference.data()}, context);
+                /** @return Largest error in units of the largest reference value. */
+                const auto distance = [](std::span<const float> values, const auto &wanted) {
+                    double error = 0., largest = 0.;
+                    for (std::size_t i = 0; i < values.size(); ++i)
+                    {
+                        if (!std::isfinite(values[i])) return std::numeric_limits<double>::infinity();
+                        error = std::max(error, std::fabs(double(values[i]) - double(wanted[i])));
+                        largest = std::max(largest, std::fabs(double(wanted[i])));
+                    }
+                    return largest > 0. ? error / largest : std::numeric_limits<double>::infinity();
+                };
+                for (unsigned r = 0; r < count; ++r)
+                {
+                    const auto [attention, low, sum] = results(r);
+                    worstAttention = std::max(worstAttention, distance(attention, std::span(reference).subspan(std::size_t(r) * heads * dim, std::size_t(heads) * dim)));
+                    if (r + 1u != count) continue; // The double products of one row take long enough.
+                    std::vector<double> rankRow(reduction), full(hidden);
+                    for (int n = 0; n < reduction; ++n)
+                        for (int k = 0; k < hidden; ++k) rankRow[n] += weight(wideA[std::size_t(n) * hidden + k]) * attention[std::size_t(n / rank) * hidden + k];
+                    for (int n = 0; n < hidden; ++n)
+                        for (int k = 0; k < reduction; ++k) full[n] += weight(wideB[std::size_t(n) * reduction + k]) * rankRow[k];
+                    worstOutput = std::max({worstOutput, distance(low, rankRow), distance(sum, full)});
+                }
+                ASSERT_LT(worstAttention, 1e-4);
+                ASSERT_LT(worstOutput, 1e-4);
+            }
+            std::printf("PRE_ROWS_FLOW draft rows=%u attention_error=%.2e output_error=%.2e\n", count, worstAttention, worstOutput);
+        }
         const auto undoBytes = programs[0].committedAttentionState().bytes(most);
         DeviceBuffer<std::uint8_t> saved(undoBytes), undoTable(backend::VerifierUndoProgram::tableBytes(1));
         DeviceBuffer<std::int32_t> counts(2); // Rows of the forward, rows that stay.
