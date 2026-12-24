@@ -20,7 +20,7 @@ The published `UD-Q8_K_XL` GGUF of Vision-Exp contains the target only. Export a
 |---|---|---|
 | One CPU participant | Admitted | Admitted |
 | One CUDA participant | Implemented, not admitted: tiny models pass on one H100 | Implemented, not admitted: tiny models pass on one H100 |
-| One local CUDA tensor-parallel domain | Implemented, not admitted: text equals ordinary decode, [as fast on code, slower on other text](DEEPSEEK_V4_SPECULATIVE_EVIDENCE.md#gpu-runs-december-24) | Implemented, not admitted: text equals ordinary decode, [slower at every depth](DEEPSEEK_V4_SPECULATIVE_EVIDENCE.md#gpu-runs-december-24) |
+| One local CUDA tensor-parallel domain | Implemented, not admitted: text equals ordinary decode, [as fast on code, slower on other text](DEEPSEEK_V4_SPECULATIVE_EVIDENCE.md#gpu-runs-december-24) | Implemented, not admitted: text equals ordinary decode, [at best 5% faster on code, slower on other text](DEEPSEEK_V4_SPECULATIVE_EVIDENCE.md#gpu-runs-december-24) |
 | That domain with one CPU expert shard per GPU (2 CUDA + 2 CPU) | Implemented, not admitted: the last tiny run ended with a driver fault, not repeated since its fix | Implemented, not admitted: same |
 | Other ExpertOverlay placements, such as one GPU with CPU experts | Not implemented | Not implemented |
 | ROCm, pipeline parallelism, more than one request | Not implemented | Not implemented |
@@ -67,13 +67,13 @@ revision and a digest of sampled embedding and head rows. The exporter and the l
 target, so a drafter from another checkpoint with equal shapes is rejected.
 
 Weights keep their exact values by default (FP4 experts as MXFP4, FP8 matrices as BF16). `--dense q8_0` quantizes
-the FP8 matrices. The CUDA programs take both forms.
+the FP8 matrices. The CUDA programs take both forms; only BF16 can be split over two cards, which is faster.
 
 ## Tensor parallelism
 
 Each member holds all target banks and whole vocabulary tables, so depth and acceptance need no collective. A Q8_0 drafter runs
-whole on every member. Two members on Hopper cards split a DSpark drafter with BF16 matrices: each computes one half of the heads, of the
-shared expert and of every routed expert on the two decode grids, and the layers sum the halves like the target. The target verifies K + 1 rows on its shards: every member contributes its attention heads and
+whole on every member. Two members on Hopper cards split a drafter with BF16 matrices: each computes one half of the heads, of the
+shared expert and of every routed expert on the two decode grids, and the layers sum the halves like the target. A NextN step is an ordinary decode row there and stores its key in the private ring. The target verifies K + 1 rows on its shards: every member contributes its attention heads and
 expert columns, and the two sums per layer use the FP32 rank order of ordinary decode. A sharded layer completes its
 residual in the next layer's ingress, or in the head for the last layer. DSpark observes it there.
 

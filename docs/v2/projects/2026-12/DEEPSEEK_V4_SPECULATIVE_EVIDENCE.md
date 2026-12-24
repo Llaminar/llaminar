@@ -74,8 +74,8 @@ DSpark, and between 7% slower and 17% faster for NextN, which has already paid f
 
 ## GPU runs, December 24
 
-Two H100 NVL cards, TP2, sources of `672586056` with the GPU placements switched on for the test, cards exclusive, CPU shared with other jobs.
-**Both methods return the text of ordinary decode, but neither is faster yet, so the placements stay off.**
+Two H100 NVL cards, TP2, sources of `672586056` (DSpark) and `16330b4f9` (NextN) with the GPU placements switched on for the test, cards exclusive, CPU shared with other jobs.
+**Both methods return the text of ordinary decode, but neither is clearly faster yet, so the placements stay off.**
 
 Release server, Vision-Exp `UD-Q8_K_XL` with its BF16 drafter, seven prompts in three rounds, up to 1,024 greedy tokens, first round left out of the medians:
 
@@ -89,14 +89,23 @@ Release server, Vision-Exp `UD-Q8_K_XL` with its BF16 drafter, seven prompts in 
 All 21 texts equal those without a drafter. A transaction takes 20.5 ms and yields 3.4 tokens on average. Each card holds 12 GiB more than without a drafter
 (82,985 → 95,025 MiB), because it still keeps whole drafter experts, of which it computes one half.
 
-The same server, prompts and rounds with V4-Flash `UD-Q8_K_XL` and its own NextN weights. All 63 texts equal those without a drafter:
+The same prompts and rounds with V4-Flash `UD-Q8_K_XL` and its own NextN weights in BF16, all rows from one session. All 63 texts equal those without a drafter:
 
 | NextN proposals | Median, coding | Median, general | Time per transaction | Tokens per transaction | Memory per card |
 |---:|---:|---:|---:|---:|---:|
-| off | 216.4 tok/s | 216.5 tok/s | n/a | n/a | 82,985 MiB |
-| 1 | 172.4 tok/s | 165.5 tok/s | 11.5 ms | 1.9 | 87,471 MiB |
-| 2 | 175.1 tok/s | 160.3 tok/s | 15.7 ms | 2.5 | 87,473 MiB |
-| 3 | 156.5 tok/s | 133.4 tok/s | 19.9 ms | 2.7 | 87,477 MiB |
+| off | 216.7 tok/s | 216.8 tok/s | n/a | n/a | 82,985 MiB |
+| 1 | 216.6 tok/s | 207.9 tok/s | 9.1 ms | 1.9 | 87,687 MiB |
+| 2 | **227.3 tok/s** | 206.9 tok/s | 12.1 ms | 2.5 | 87,689 MiB |
+| 3 | 206.0 tok/s | 175.5 tok/s | 15.0 ms | 2.7 | 87,693 MiB |
+
+With Q8_0 drafter matrices and the sources of `672586056` the same three rows gave 172.4 / 165.5, 175.1 / 160.3 and 156.5 / 133.4 tok/s. Two changes made
+the difference, by GPU clock readings of a diagnostic build with three proposals on one prompt:
+
+| Part of a transaction | Before | After |
+|---|---:|---:|
+| Three draft steps: each now runs on the two decode grids, split over the cards (`42baa63f9`) | 5.84 ms | 1.86 ms |
+| Update of the drafter's context: one warp per mixer output (`16330b4f9`) | 1.35 ms | 0.28 ms |
+| Verifier with four rows, unchanged | 13.2 ms | 13.2 ms |
 
 DSpark: GPU clock readings in a separate diagnostic build, one prompt of 128 tokens, five proposals:
 
