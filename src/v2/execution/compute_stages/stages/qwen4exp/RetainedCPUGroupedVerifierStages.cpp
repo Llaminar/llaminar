@@ -45,6 +45,7 @@
 #include "kernels/IKVCache.h"
 #include "kernels/KernelFactory.h"
 #include "kernels/cpu/CPUInvocationWorkspace.h"
+#include "kernels/cpu/CPURetainedTeamBarrier.h"
 #include "kernels/cpu/gdn/CPUGatedDeltaNet.h"
 #include "kernels/cpu/gdn/CPUShortConvolution.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.h"
@@ -196,7 +197,7 @@ namespace
         if ((k % 64) == 0)
         {
             const int total_pairs = live_rows * pairs_per_row;
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
             for (int t = 0; t < total_pairs; ++t)
             {
                 const int r = t / pairs_per_row;
@@ -208,10 +209,11 @@ namespace
                     dst[static_cast<size_t>(r) * static_cast<size_t>(bpr) + static_cast<size_t>(kb + 1)],
                     policy);
             }
+            cpu::retainedTeamBarrier();
             return;
         }
         const int total_blocks = live_rows * bpr;
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
         for (int t = 0; t < total_blocks; ++t)
         {
             const int r = t / bpr;
@@ -222,6 +224,7 @@ namespace
                 dst[static_cast<size_t>(r) * static_cast<size_t>(bpr) + static_cast<size_t>(blk)],
                 std::min(32, k - off), policy);
         }
+        cpu::retainedTeamBarrier();
     }
 
     inline void applyAttentionOutputGateRange(
@@ -606,12 +609,12 @@ namespace
                     }
                 }
             }
-#pragma omp barrier
+            cpu::retainedTeamBarrier();
             return;
         }
 #endif
 
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
         for (int gc = 0; gc < total_chunks; ++gc)
         {
             int p = 0;
@@ -634,6 +637,7 @@ namespace
                     static_cast<size_t>(cols) * sizeof(float));
             }
         }
+        cpu::retainedTeamBarrier();
     }
 
     /**
@@ -665,10 +669,11 @@ namespace
                 proj.fp_weight_type == TensorType::FP16 && rounded_a_rows != nullptr)
             {
                 const int total = live_rows * K;
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
                 for (int idx = 0; idx < total; ++idx)
                     rounded_a_rows[idx] = fp16_to_fp32(fp32_to_fp16(input_ptr[idx]));
-#pragma omp for schedule(static)
+                cpu::retainedTeamBarrier();
+#pragma omp for schedule(static) nowait
                 for (int col = 0; col < N; ++col)
                 {
                     const size_t w_off = static_cast<size_t>(col) * static_cast<size_t>(K);
@@ -680,6 +685,7 @@ namespace
                                 proj.fp_weight_data, w_off, K, isa);
                     }
                 }
+                cpu::retainedTeamBarrier();
                 return true;
             }
             if (proj.fp_operand_precision == FloatingActivationOperandPrecision::Native ||
@@ -693,7 +699,7 @@ namespace
                     {
                         // Small N (e.g. hc_inject N=4): parallelize across (r, col) so up to 4*live cores work.
                         const int tasks = live_rows * N;
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
                         for (int t = 0; t < tasks; ++t)
                         {
                             const int r = t / N;
@@ -703,9 +709,10 @@ namespace
                                     input_ptr + static_cast<size_t>(r) * static_cast<size_t>(K),
                                     w + static_cast<size_t>(col) * static_cast<size_t>(K), K, isa);
                         }
+                        cpu::retainedTeamBarrier();
                         return true;
                     }
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
                     for (int col = 0; col < N; ++col)
                     {
                         const float *w_row = w + static_cast<size_t>(col) * static_cast<size_t>(K);
@@ -717,6 +724,7 @@ namespace
                                            : dotFP32SerialFMA(a_row, w_row, K);
                         }
                     }
+                    cpu::retainedTeamBarrier();
                     return true;
                 }
                 if (proj.fp_weight_type == TensorType::BF16)
@@ -725,7 +733,7 @@ namespace
                     if (isa >= ISALevel::AVX512 && (K % 256) == 0 && (N % 4) == 0)
                     {
                         const int n_quads = N / 4;
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
                         for (int q = 0; q < n_quads; ++q)
                         {
                             const size_t w_off = static_cast<size_t>(q * 4) * static_cast<size_t>(K);
@@ -750,10 +758,11 @@ namespace
                                             out4, 4u * sizeof(float));
                             }
                         }
+                        cpu::retainedTeamBarrier();
                         return true;
                     }
 #endif
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
                     for (int col = 0; col < N; ++col)
                     {
                         const size_t w_off = static_cast<size_t>(col) * static_cast<size_t>(K);
@@ -765,6 +774,7 @@ namespace
                                     proj.fp_weight_data, w_off, K, isa);
                         }
                     }
+                    cpu::retainedTeamBarrier();
                     return true;
                 }
                 if (proj.fp_weight_type == TensorType::FP16)
@@ -773,7 +783,7 @@ namespace
                     if (isa >= ISALevel::AVX512 && (K % 256) == 0 && (N % 4) == 0)
                     {
                         const int n_quads = N / 4;
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
                         for (int q = 0; q < n_quads; ++q)
                         {
                             const size_t w_off = static_cast<size_t>(q * 4) * static_cast<size_t>(K);
@@ -798,10 +808,11 @@ namespace
                                             out4, 4u * sizeof(float));
                             }
                         }
+                        cpu::retainedTeamBarrier();
                         return true;
                     }
 #endif
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
                     for (int col = 0; col < N; ++col)
                     {
                         const size_t w_off = static_cast<size_t>(col) * static_cast<size_t>(K);
@@ -813,6 +824,7 @@ namespace
                                     proj.fp_weight_data, w_off, K, isa);
                         }
                     }
+                    cpu::retainedTeamBarrier();
                     return true;
                 }
             }
@@ -855,10 +867,11 @@ namespace
             p0.fp_weight_type == TensorType::FP16 && rounded_a_rows != nullptr)
         {
             const int total = live_rows * K;
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
             for (int idx = 0; idx < total; ++idx)
                 rounded_a_rows[idx] = fp16_to_fp32(fp32_to_fp16(input_ptr[idx]));
-#pragma omp for schedule(static)
+            cpu::retainedTeamBarrier();
+#pragma omp for schedule(static) nowait
             for (int col = 0; col < total_n; ++col)
             {
                 const bool is1 = (col >= N0);
@@ -874,6 +887,7 @@ namespace
                             rounded_a_rows + static_cast<size_t>(r) * static_cast<size_t>(K), w, w_off, K, isa);
                 }
             }
+            cpu::retainedTeamBarrier();
             return true;
         }
         if (p0.fp_operand_precision == FloatingActivationOperandPrecision::Native ||
@@ -886,7 +900,7 @@ namespace
                 const int q0 = N0 / 4;
                 const int total_q = total_n / 4;
                 auto run_paired_4 = [&]<TensorType WT>() {
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
                     for (int q = 0; q < total_q; ++q)
                     {
                         const bool is1 = (q >= q0);
@@ -916,6 +930,7 @@ namespace
                                         out4, 4u * sizeof(float));
                         }
                     }
+                    cpu::retainedTeamBarrier();
                 };
                 if (p0.fp_weight_type == TensorType::BF16)
                     run_paired_4.template operator()<TensorType::BF16>();
@@ -928,7 +943,7 @@ namespace
                 p0.fp_weight_type == TensorType::BF16 ||
                 p0.fp_weight_type == TensorType::FP16)
             {
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
                 for (int col = 0; col < total_n; ++col)
                 {
                     const bool is1 = (col >= N0);
@@ -950,6 +965,7 @@ namespace
                         dst[static_cast<size_t>(r) * static_cast<size_t>(ld) + static_cast<size_t>(c)] = val;
                     }
                 }
+                cpu::retainedTeamBarrier();
                 return true;
             }
         }
@@ -1362,7 +1378,7 @@ namespace
             const auto down_policy = down_.isSingleQ8Native()
                 ? down_.native_engine->packedWeights().numerical_policy
                 : CPUProjectionNumericalPolicy::BackendNative;
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
             for (int rb = 0; rb < total_branches; ++rb)
             {
                 const int r = rb >> 2;
@@ -1402,7 +1418,8 @@ namespace
                     }
                 }
             }
-            // Implicit barrier publishes norm_output and norm_q8_.
+            cpu::retainedTeamBarrier();
+            // Barrier publishes norm_output and norm_q8_.
 
             bool use_avx512 = false;
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
@@ -1467,7 +1484,7 @@ namespace
                         // Overlapped K-partitioned multi-row hc_down + optional Q8/FP32 hc_inject.
                         const bool inject_is_q8 = inject_params_ && share_norm_q8 && inject_.n <= 64;
                         const int extra_inj_task = inject_is_q8 ? 1 : 0;
-#pragma omp for schedule(static, 1)
+#pragma omp for schedule(static, 1) nowait
                         for (int task = 0; task < total_down_tasks + extra_inj_task; ++task)
                         {
                             if (task == total_down_tasks)
@@ -1504,6 +1521,7 @@ namespace
                                 std::memcpy(dst, tmp[r], 64u * sizeof(float));
                             }
                         }
+                        cpu::retainedTeamBarrier();
 
                         if (inject_params_ && !inject_is_q8)
                         {
@@ -1621,7 +1639,7 @@ namespace
                             else
                             {
                             const int red_tasks = live_rows * local_down_chunks;
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
                             for (int t = 0; t < red_tasks; ++t)
                             {
                                 const int r = t / local_down_chunks;
@@ -1642,12 +1660,13 @@ namespace
                                         static_cast<size_t>(lc) * 64u,
                                     a_row + col_base, 64u * sizeof(float));
                             }
+                            cpu::retainedTeamBarrier();
                             if (!tp_ctx_->allgatherFloats(
                                     local_hc_act_.data(), gathered_hc_act_.data(),
                                     static_cast<size_t>(live_rows * local_down_n)))
                                 return false;
                             const int q_tasks = live_rows * tp_degree_ * local_down_chunks;
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
                             for (int t = 0; t < q_tasks; ++t)
                             {
                                 const int r = t / (tp_degree_ * local_down_chunks);
@@ -1676,6 +1695,7 @@ namespace
                                     fused_hc_failed_.store(true, std::memory_order_relaxed);
                                 }
                             }
+                            cpu::retainedTeamBarrier();
                             if (fused_hc_failed_.load(std::memory_order_relaxed))
                                 return false;
                             }
@@ -1683,7 +1703,7 @@ namespace
                         else
                         {
                             const int red_tasks = live_rows * down_n_chunks;
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
                             for (int t = 0; t < red_tasks; ++t)
                             {
                                 const int r = t / down_n_chunks;
@@ -1711,6 +1731,7 @@ namespace
                                     fused_hc_failed_.store(true, std::memory_order_relaxed);
                                 }
                             }
+                            cpu::retainedTeamBarrier();
                             if (fused_hc_failed_.load(std::memory_order_relaxed))
                                 return false;
                         }
@@ -1786,13 +1807,14 @@ namespace
                 if (act_op_)
                 {
                     const int low_rank = act_op_->lowRank;
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
                     for (int r = 0; r < live_rows; ++r)
                     {
                         const size_t off = static_cast<size_t>(r) * static_cast<size_t>(low_rank);
                         qwen4exp::cpu_detail::residualDownChannels(
                             ptrs.act_input + off, ptrs.act_output + off, 0, low_rank, vectorWidth);
                     }
+                    cpu::retainedTeamBarrier();
                 }
 
                 if (up_.isTwoTermQ8Native())
@@ -1802,7 +1824,7 @@ namespace
                     const float *src_up = ptrs.activated_out ? ptrs.activated_out : ptrs.down_out;
                     const bool do_rd = (up_params_.hc_residual_down.has_value() && ptrs.activated_out != nullptr);
                     const int total_blks = live_rows * up_bpr;
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
                     for (int t = 0; t < total_blks; ++t)
                     {
                         const int r = t / up_bpr;
@@ -1823,6 +1845,7 @@ namespace
                             fused_hc_failed_.store(true, std::memory_order_relaxed);
                         }
                     }
+                    cpu::retainedTeamBarrier();
                     if (fused_hc_failed_.load(std::memory_order_relaxed))
                         return false;
                     cpu::native_quantised::cpuQ8ResidualProjectionWorkshare(
@@ -1946,7 +1969,7 @@ namespace
                 const int local_blocks = local_hidden / 64;
                 const int global_blk_off = tp_rank_ * local_blocks;
                 const int total_local = live_rows * local_blocks;
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
                 for (int t = 0; t < total_local; ++t)
                 {
                     const int r = t / local_blocks;
@@ -1961,6 +1984,7 @@ namespace
                     if (post_quant)
                         quantize_post_block64(r, gblk, ldst);
                 }
+                cpu::retainedTeamBarrier();
                 if (!tp_ctx_->allgatherFloats(
                         local_mixed_.data(), gathered_mixed_.data(),
                         static_cast<size_t>(live_rows * local_hidden)))
@@ -1968,7 +1992,7 @@ namespace
 
                 const int remote_ranks = tp_degree_ - 1;
                 const int total_remote = live_rows * remote_ranks * local_blocks;
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
                 for (int t = 0; t < total_remote; ++t)
                 {
                     const int r = t / (remote_ranks * local_blocks);
@@ -1985,6 +2009,7 @@ namespace
                     if (post_quant)
                         quantize_post_block64(r, gblk, src);
                 }
+                cpu::retainedTeamBarrier();
                 if (post_quant)
                 {
                     post_quant->fused_completed =
@@ -1997,7 +2022,7 @@ namespace
             {
                 const int n_blocks = hidden / 64;
                 const int total_blks = live_rows * n_blocks;
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
                 for (int t = 0; t < total_blks; ++t)
                 {
                     const int r = t / n_blocks;
@@ -2007,6 +2032,7 @@ namespace
                     if (post_quant)
                         quantize_post_block64(r, blk, dst);
                 }
+                cpu::retainedTeamBarrier();
                 if (post_quant)
                 {
                     post_quant->fused_completed =
@@ -2017,12 +2043,13 @@ namespace
             }
             else
             {
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
                 for (int r = 0; r < live_rows; ++r)
                 {
                     compute_read_range(r, 0, hidden,
                                        ptrs.read_output + static_cast<size_t>(r) * static_cast<size_t>(hidden));
                 }
+                cpu::retainedTeamBarrier();
             }
             return true;
         }
@@ -2345,6 +2372,7 @@ namespace
                 ok.store(true, std::memory_order_relaxed);
 
             auto run_team = [&]() {
+                cpu::RetainedTeamBarrierScope bar_scope(this);
                 // 1. HC prefix (+ fused TwoTermQ8 / SingleQ8 quantization of mixed[live, H] in L1d).
                 CPUGroupedHCPrefix::PostReadQuant post_quant{};
                 const bool want_fused_two_term_qkv =
@@ -2415,11 +2443,11 @@ namespace
                         {
                             if (omp_get_thread_num() == 0)
                                 q8_corr_failed_.store(false, std::memory_order_relaxed);
-#pragma omp barrier
+                            cpu::retainedTeamBarrier();
                             const int bpr = qkv_packed.blocks_per_row;
                             const int total_blks = live * bpr;
                             const bool use_avx512 = (r.isa >= ISALevel::AVX512);
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
                             for (int t = 0; t < total_blks; ++t)
                             {
                                 const int row = t / bpr;
@@ -2433,6 +2461,7 @@ namespace
                                     q8_corr_failed_.store(true, std::memory_order_relaxed);
                                 }
                             }
+                            cpu::retainedTeamBarrier();
                             if (q8_corr_failed_.load(std::memory_order_relaxed))
                             {
                                 ok.store(false, std::memory_order_relaxed);
@@ -2554,7 +2583,7 @@ namespace
                         : CPUProjectionNumericalPolicy::BackendNative;
                     const int bpr_out = out_proj_.k / 32;
                     const int total_groups = live * r.gn_groups;
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
                     for (int rg = 0; rg < total_groups; ++rg)
                     {
                         const int row = rg / r.gn_groups;
@@ -2579,6 +2608,7 @@ namespace
                             }
                         }
                     }
+                    cpu::retainedTeamBarrier();
 
                     if (out_proj_.isSingleQ8Native())
                     {
@@ -3014,6 +3044,7 @@ namespace
             }
 
             auto run_team = [&]() {
+                cpu::RetainedTeamBarrierScope bar_scope(this);
                 // Phase 0: PrepareReplay + optional SnapshotPrior (BEFORE KV append!) + RoPE angles.
                 if (omp_get_thread_num() == 0)
                 {
@@ -3072,7 +3103,7 @@ namespace
                 }
                 if (r.has_snapshot)
                 {
-#pragma omp barrier
+                    cpu::retainedTeamBarrier();
                     qsa_kernels_->snapshotPrior(
                         {r.snap_replay_ptr, r.snap_accepted_partial, r.snap_out_prior, r.snap_traffic,
                          decl_.snapshot_stage->rowCapacity, decl_.snapshot_stage->tokenCapacity, r.snap_counters},
@@ -3191,7 +3222,7 @@ namespace
                                          decl_.rope.n_heads == nh && decl_.rope.head_dim == hd;
                     const int half_rotary = rope_eff_rotary_ / 2;
                     const int total_rh = live * heads_per_row;
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
                     for (int rh = 0; rh < total_rh; ++rh)
                     {
                         const int row = rh / heads_per_row;
@@ -3228,6 +3259,7 @@ namespace
                                 primitives::rotate_rope_head_in_place(k_dst, cos_ptr, sin_ptr, half_rotary);
                         }
                     }
+                    cpu::retainedTeamBarrier();
                 }
 
                 // Phase 4: KV Cache Append across all `live` rows.
@@ -3235,7 +3267,7 @@ namespace
                 {
                     if (r.kv_is_q16)
                     {
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
                         for (int row = 0; row < live; ++row)
                         {
                             if (!quantizeFP32RowToQ16(*q16_k_scratch_, r.q16_k_raw,
@@ -3246,7 +3278,9 @@ namespace
                                 ok.store(false, std::memory_order_relaxed);
                             }
                         }
-                        OMP_SINGLE([&]() {
+                        cpu::retainedTeamBarrier();
+                        if (omp_get_thread_num() == 0)
+                        {
                             if (ok.load(std::memory_order_relaxed) &&
                                 !decl_.kv_append.kv_cache->append(
                                     decl_.kv_append.layer_idx, decl_.kv_append.seq_idx,
@@ -3254,7 +3288,8 @@ namespace
                             {
                                 ok.store(false, std::memory_order_relaxed);
                             }
-                        });
+                        }
+                        cpu::retainedTeamBarrier();
                     }
                     else if (r.kv_is_aq8)
                     {
@@ -3352,7 +3387,7 @@ namespace
                     const int n_blocks = (r.gate_cols + 63) / 64;
                     const int bpr_wo = wo_proj_.k / 32;
                     const int total_blks = live * n_blocks;
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
                     for (int t = 0; t < total_blks; ++t)
                     {
                         const int row = t / n_blocks;
@@ -3369,6 +3404,7 @@ namespace
                                 r.gate_out_ptr + roff, wo_q8_[qoff], wo_q8_[qoff + 1u], wo_policy);
                         }
                     }
+                    cpu::retainedTeamBarrier();
 
                     if (wo_proj_.isSingleQ8Native())
                     {
@@ -3695,6 +3731,7 @@ namespace
             const auto &sh = decl_.shared;
 
             auto run_team = [&]() {
+                cpu::RetainedTeamBarrierScope bar_scope(this);
                 // 1. HC prefix (+ fused router_q8_ & shared_in_q8_ quantization in L1d).
                 Q8_1Block *router_q8_dst = router_q8_local_.data();
                 if (!decl_.routed.has_value() && team_cpu_moe_kernel_)
@@ -3741,13 +3778,14 @@ namespace
                     const float *act_rows = r.mixed_ptr;
                     if (r.gate_type == TensorType::FP16)
                     {
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
                         for (int row = 0; row < live; ++row)
                         {
                             const size_t off = static_cast<size_t>(row) * static_cast<size_t>(r.d_model);
                             gemm::round_fp32_to_fp16_rne_as_fp32_range(
                                 r.mixed_ptr + off, rounded_a_rows_.data() + off, 0, r.d_model, r.isa);
                         }
+                        cpu::retainedTeamBarrier();
                         act_rows = rounded_a_rows_.data();
                     }
                     const size_t lstride = static_cast<size_t>(local_experts);
@@ -3758,7 +3796,7 @@ namespace
                     {
                         const int n_quads = local_experts / 4;
                         const int tasks = n_quads * live;
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
                         for (int t = 0; t < tasks; ++t)
                         {
                             const int q = t / live;
@@ -3775,6 +3813,7 @@ namespace
                                     in_row, r.router_gate_data,
                                     static_cast<std::size_t>(e0) * static_cast<std::size_t>(r.d_model), r.d_model, dst);
                         }
+                        cpu::retainedTeamBarrier();
                         quad_done = true;
                     }
 #endif
@@ -3783,7 +3822,7 @@ namespace
                         const float *w_fp32 = static_cast<const float *>(r.router_gate_data);
                         const int n_quads = local_experts / 4;
                         const int tasks = n_quads * live;
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
                         for (int t = 0; t < tasks; ++t)
                         {
                             const int q = t / live;
@@ -3797,11 +3836,12 @@ namespace
                             std::memcpy(dst_logits + static_cast<size_t>(row) * lstride + static_cast<size_t>(q * 4),
                                         tmp4, 4u * sizeof(float));
                         }
+                        cpu::retainedTeamBarrier();
                         quad_done = true;
                     }
                     if (!quad_done)
                     {
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
                         for (int le = 0; le < local_experts; ++le)
                         {
                             const int e = e_start + le;
@@ -3819,6 +3859,7 @@ namespace
                                 dst_logits[static_cast<size_t>(row) * lstride + static_cast<size_t>(le)] = logit;
                             }
                         }
+                        cpu::retainedTeamBarrier();
                     }
 
                     if (tp_sharded_router_)
@@ -3832,7 +3873,7 @@ namespace
                         else
                         {
                             // Parallel scatter + softmax + top-k per row across `live` rows!
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
                             for (int row = 0; row < live; ++row)
                             {
                                 float *row_logits = router_logits_.data() + static_cast<size_t>(row) * static_cast<size_t>(r.num_experts);
@@ -3847,29 +3888,33 @@ namespace
                                 finalizeRowRouting(row, row_logits, r.num_experts, r.top_k, rt.norm_topk_prob,
                                                    r.out_idx_ptr, r.out_wt_ptr);
                             }
+                            cpu::retainedTeamBarrier();
                         }
                     }
                     else
                     {
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
                         for (int row = 0; row < live; ++row)
                         {
                             float *row_logits = router_logits_.data() + static_cast<size_t>(row) * static_cast<size_t>(r.num_experts);
                             finalizeRowRouting(row, row_logits, r.num_experts, r.top_k, rt.norm_topk_prob,
                                                r.out_idx_ptr, r.out_wt_ptr);
                         }
+                        cpu::retainedTeamBarrier();
                     }
                 }
 
                 // 3. Single-owner active-expert bucketing & grouped MoE plan prep (1 barrier!).
                 if (ok.load(std::memory_order_relaxed))
                 {
-                    OMP_SINGLE([&]() {
+                    if (omp_get_thread_num() == 0)
+                    {
                         if (!decl_.routed.has_value() && team_cpu_moe_kernel_)
                             team_cpu_moe_kernel_->markRouterQ8HiddenPublished(r.mixed_ptr, live, r.d_model);
                         if (decl_.routed)
                             prepareActiveMoEPlanOnMaster(live, r, router_q8_dst, ok);
-                    });
+                    }
+                    cpu::retainedTeamBarrier();
                 }
 
                 // 4. Shared Expert FFN (when not fused into routed grouped MoE).
@@ -3890,7 +3935,7 @@ namespace
                         const int sh_chunks = (r.sh_inter + 63) / 64;
                         const int bpr_sh = (r.sh_inter + 31) / 32;
                         const int total_sc = live * sh_chunks;
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
                         for (int t = 0; t < total_sc; ++t)
                         {
                             const int row = t / sh_chunks;
@@ -3917,6 +3962,7 @@ namespace
                                         sw + b * 32, qdst[b], std::min(32, len - b * 32), down_pol);
                             }
                         }
+                        cpu::retainedTeamBarrier();
 
                         MultiRowNativeDesc dd{.packed = &shared_down_.native_engine->packedWeights(),
                                               .output = r.shared_out_ptr, .n = r.d_model, .policy_n = shared_down_.policy_n};
@@ -3937,7 +3983,7 @@ namespace
                         {
                             const int sh_chunks = (r.sh_inter + 63) / 64;
                             const int total_sc = live * sh_chunks;
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
                             for (int t = 0; t < total_sc; ++t)
                             {
                                 const int row = t / sh_chunks;
@@ -3949,6 +3995,7 @@ namespace
                                     shared_gate_buf_.data() + roff, shared_up_buf_.data() + roff,
                                     shared_swiglu_fp32_.data() + roff, len);
                             }
+                            cpu::retainedTeamBarrier();
                             if (!runMultiRowFloatGemvInTeam(sh.gate_scratch, shared_swiglu_fp32_.data(), live,
                                                             shared_down_, sh.output, r.shared_out_ptr,
                                                             rounded_a_rows_.data(), &float_status_, workspace_, r.isa))
@@ -3980,7 +4027,7 @@ namespace
                         // Compute per-row shared gate scalar (exact sigmoid(dot(mixed[r], shared_gate_inp))).
                         if (r.shared_gate_inp_ptr && r.combined_out)
                         {
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
                             for (int row = 0; row < live; ++row)
                             {
                                 // Exact M=1 shared-gate arithmetic: vec_dot(shared_gate_inp, mixed).
@@ -3990,13 +4037,14 @@ namespace
                                     r.d_model);
                                 shared_gate_scalars_[static_cast<size_t>(row)] = 1.0f / (1.0f + std::exp(-logit));
                             }
+                            cpu::retainedTeamBarrier();
                         }
 
                         // Weighted route accumulation (ascending k = 0..top_k-1) + SharedExpertGate in 64-float strips!
                         constexpr int kStrip = 64;
                         const int n_strips = (r.d_model + kStrip - 1) / kStrip;
                         const int total_strips = live * n_strips;
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
                         for (int t = 0; t < total_strips; ++t)
                         {
                             const int row = t / n_strips;
@@ -4021,6 +4069,7 @@ namespace
                                     shared_gate_scalars_[static_cast<size_t>(row)], len, r.isa);
                             }
                         }
+                        cpu::retainedTeamBarrier();
                     }
                 }
             };
@@ -4927,6 +4976,19 @@ namespace
                         {
                             const int col = col_begin + q * 4;
                             const size_t w_off = static_cast<size_t>(col) * static_cast<size_t>(K);
+                            if (q + 1 < n_quads)
+                            {
+                                const auto *nw = static_cast<const uint16_t *>(proj.fp_weight_data) +
+                                                 static_cast<size_t>(col + 4) * static_cast<size_t>(K);
+                                for (int r_pf = 0; r_pf < 4; ++r_pf)
+                                {
+                                    const char *rp = reinterpret_cast<const char *>(nw + static_cast<size_t>(r_pf) * static_cast<size_t>(K));
+                                    _mm_prefetch(rp + 0, _MM_HINT_T0);
+                                    _mm_prefetch(rp + 128, _MM_HINT_T0);
+                                    _mm_prefetch(rp + 256, _MM_HINT_T0);
+                                    _mm_prefetch(rp + 384, _MM_HINT_T0);
+                                }
+                            }
                             int row = 0;
                             for (; row + 4 <= live; row += 4)
                             {
@@ -4977,6 +5039,19 @@ namespace
                         {
                             const int col = col_begin + q * 4;
                             const size_t w_off = static_cast<size_t>(col) * static_cast<size_t>(K);
+                            if (q + 1 < n_quads)
+                            {
+                                const auto *nw = static_cast<const uint16_t *>(proj.fp_weight_data) +
+                                                 static_cast<size_t>(col + 4) * static_cast<size_t>(K);
+                                for (int r_pf = 0; r_pf < 4; ++r_pf)
+                                {
+                                    const char *rp = reinterpret_cast<const char *>(nw + static_cast<size_t>(r_pf) * static_cast<size_t>(K));
+                                    _mm_prefetch(rp + 0, _MM_HINT_T0);
+                                    _mm_prefetch(rp + 128, _MM_HINT_T0);
+                                    _mm_prefetch(rp + 256, _MM_HINT_T0);
+                                    _mm_prefetch(rp + 384, _MM_HINT_T0);
+                                }
+                            }
                             int row = 0;
                             for (; row + 4 <= live; row += 4)
                             {
@@ -5071,6 +5146,7 @@ namespace
             };
 
             auto run_team = [&]() {
+                cpu::RetainedTeamBarrierScope bar_scope(this);
                 if (tp_sharded_)
                 {
                     const int key_begin = tp_rank_ * local_key_n_;
@@ -5086,6 +5162,66 @@ namespace
                         quantizeRowsToQ8InTeam(r.emb_ptr, emb_q8_.data(), live, key_proj_.k, pol);
                     }
                     bool key_ok = false, val_ok = false;
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+                    const bool fused_bf16_m1 =
+                        (live == 1) && !key_native && !val_native &&
+                        r.isa >= ISALevel::AVX512 &&
+                        key_proj_.transpose_b && val_proj_.transpose_b &&
+                        key_proj_.fp_weight_data != nullptr && val_proj_.fp_weight_data != nullptr &&
+                        key_proj_.fp_weight_type == TensorType::BF16 &&
+                        val_proj_.fp_weight_type == TensorType::BF16 &&
+                        key_proj_.k == val_proj_.k &&
+                        (key_proj_.k % 256) == 0 && key_proj_.k <= 4096 &&
+                        (local_key_n_ % 4) == 0 && (local_val_n_ % 4) == 0 &&
+                        (key_proj_.fp_operand_precision == FloatingActivationOperandPrecision::Native ||
+                         key_proj_.fp_operand_precision == FloatingActivationOperandPrecision::FP32) &&
+                        (val_proj_.fp_operand_precision == FloatingActivationOperandPrecision::Native ||
+                         val_proj_.fp_operand_precision == FloatingActivationOperandPrecision::FP32);
+                    if (fused_bf16_m1)
+                    {
+                        const int K = key_proj_.k;
+                        alignas(64) float local_emb[4096];
+                        const int nt_p = std::max(1, omp_get_num_threads());
+                        const int tid_p = omp_get_thread_num();
+                        const int k_lines = K / 16;
+                        const int start_l = (tid_p * k_lines) / nt_p;
+                        for (int step = 0; step < k_lines; ++step)
+                        {
+                            int l = start_l + step;
+                            if (l >= k_lines) l -= k_lines;
+                            std::memcpy(local_emb + l * 16, r.emb_ptr + l * 16, 16u * sizeof(float));
+                        }
+                        const int key_quads = local_key_n_ / 4;
+                        const int val_quads = local_val_n_ / 4;
+                        const int total_quads = key_quads + val_quads;
+#pragma omp for schedule(static) nowait
+                        for (int q = 0; q < total_quads; ++q)
+                        {
+                            float out4[4];
+                            if (q < key_quads)
+                            {
+                                const int col = key_begin + q * 4;
+                                gemm::dot_gpu_aligned_expert_1x4_avx512<TensorType::BF16, false, false>(
+                                    local_emb, key_proj_.fp_weight_data,
+                                    static_cast<size_t>(col) * static_cast<size_t>(K), K, out4);
+                                std::memcpy(local_kv_buf_.data() + q * 4, out4, 4u * sizeof(float));
+                            }
+                            else
+                            {
+                                const int vq = q - key_quads;
+                                const int col = val_begin + vq * 4;
+                                gemm::dot_gpu_aligned_expert_1x4_avx512<TensorType::BF16, false, false>(
+                                    local_emb, val_proj_.fp_weight_data,
+                                    static_cast<size_t>(col) * static_cast<size_t>(K), K, out4);
+                                std::memcpy(local_kv_buf_.data() + local_key_n_ + vq * 4, out4, 4u * sizeof(float));
+                            }
+                        }
+                        key_ok = true;
+                        val_ok = true;
+                    }
+                    else
+#endif
+                    {
                     if (key_native)
                     {
                         project_slice_native(key_proj_, key_begin, local_key_n_, local_kv_buf_.data(), local_stride, 0);
@@ -5101,7 +5237,7 @@ namespace
                             val_proj_.native_engine->packedWeights().numerical_policy !=
                                 key_proj_.native_engine->packedWeights().numerical_policy)
                         {
-#pragma omp barrier
+                            cpu::retainedTeamBarrier();
                             quantizeRowsToQ8InTeam(r.emb_ptr, emb_q8_.data(), live, val_proj_.k,
                                                    val_proj_.native_engine->packedWeights().numerical_policy);
                         }
@@ -5112,7 +5248,8 @@ namespace
                     {
                         val_ok = project_slice_fp(val_proj_, val_begin, local_val_n_, local_kv_buf_.data(), local_stride, local_key_n_);
                     }
-#pragma omp barrier
+                    }
+                    cpu::retainedTeamBarrier();
                     if (!key_ok || !val_ok)
                     {
                         ok.store(false, std::memory_order_relaxed);
@@ -5132,7 +5269,7 @@ namespace
                         const int val_chunks = (local_val_n_ + kScatterChunk - 1) / kScatterChunk;
                         const int chunks_per_slice = key_chunks + val_chunks;
                         const int total_tasks = live * tp_degree_ * chunks_per_slice;
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
                         for (int task = 0; task < total_tasks; ++task)
                         {
                             const int s = task / chunks_per_slice;
@@ -5160,6 +5297,7 @@ namespace
                                     src + local_key_n_ + off, static_cast<size_t>(cnt) * sizeof(float));
                             }
                         }
+                        cpu::retainedTeamBarrier();
                     }
                 }
                 else
@@ -5203,7 +5341,7 @@ namespace
                     const int hidden = decl_.key_norm_op.hidden;
                     const int vw = qwen4exp::cpu_detail::vectorWidth();
                     const int total_b = live * 4;
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
                     for (int rb = 0; rb < total_b; ++rb)
                     {
                         const int row = rb >> 2;
@@ -5215,6 +5353,7 @@ namespace
                             r.key_norm_in + off, r.key_norm_gain + static_cast<size_t>(b) * static_cast<size_t>(hidden),
                             r.key_norm_out + off, vw);
                     }
+                    cpu::retainedTeamBarrier();
                     // In-team PLEGate (uses OMP_WORKSHARE_REGION internally, 0-ULP bit-exact!).
                     ple_kernels_->pleGate(
                         qwen4exp::PLEGateArgs{
