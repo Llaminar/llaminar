@@ -72,6 +72,38 @@ A simulation with these costs and invented confidences compared rules for the ad
 2.1%, so the simple rule stays. Against the best fixed depth for each case, the adaptive one was between 0.3% slower and 16% faster for
 DSpark, and between 7% slower and 17% faster for NextN, which has already paid for the proposal that it declines.
 
+## GPU runs, December 24
+
+Two H100 NVL cards, TP2, sources of `672586056` with the GPU placements switched on for the test, cards exclusive, CPU shared with other jobs.
+**DSpark returns the text of ordinary decode, but is not faster yet, so the placements stay off.**
+
+Release server, Vision-Exp `UD-Q8_K_XL` with its BF16 drafter, seven prompts in three rounds, up to 1,024 greedy tokens, first round left out of the medians:
+
+| Prompt | Off | DSpark, 5 proposals | Ratio |
+|---|---:|---:|---:|
+| Coding: game / parser / cache | 217.0 / 216.8 / 216.9 tok/s | 226.0 / 213.2 / 191.7 tok/s | 1.04 / 0.98 / 0.88 |
+| General: code / explain / story / facts | 216.8 / 216.8 / 217.0 / 230.7 tok/s | 202.8 / 134.0 / 103.3 / 174.6 tok/s | 0.94 / 0.62 / 0.48 / 0.76 |
+| **Median, coding** | **216.9 tok/s** | **213.2 tok/s** | 0.98 |
+| **Median, general** | **216.9 tok/s** | **154.3 tok/s** | 0.71 |
+
+All 21 texts equal those without a drafter. A transaction takes 20.5 ms and yields 3.4 tokens on average. Each card holds 12 GiB more than without a drafter
+(82,985 → 95,025 MiB), because it still keeps whole drafter experts, of which it computes one half.
+
+GPU clock readings in a separate diagnostic build, one prompt of 128 tokens, five proposals:
+
+| Part | Drafter whole on each card (Q8_0) | Drafter split over the cards (BF16) |
+|---|---:|---:|
+| Drafter | 7.23 ms | 2.86 ms |
+| Verifier, first grid of all 43 layers, six rows | 9.70 ms | 9.74 ms |
+| Verifier, second grid of all 43 layers, six rows | 6.67 ms | 6.67 ms |
+| Target head | 1.09 ms | 1.09 ms |
+
+Before the first grid computed all rows in one launch, it took 17.7 ms (`8c1f7f31d`). One, three and five proposals give the same text as ordinary decode in
+these runs. On V4-Flash `UD-Q8_K_XL`, NextN with one, two and three proposals does too (one prompt of 128 tokens, sources of `6b2d72756`).
+
+**A launch failure (Xid 43)** ended the first run of the split drafter at `0595d577e`. Each card had put its own half of the FFN output into its residual streams, so the
+two cards drafted different tokens. `6038dc612` fixes that, and the runs above came after it. That this caused the failure is likely, not proven.
+
 ## GPU runs, December 23
 
 Two H100 NVL cards, product sources of `c9dde6f16` with the GPU placements switched on for the test, Q8_0 drafters, fixed

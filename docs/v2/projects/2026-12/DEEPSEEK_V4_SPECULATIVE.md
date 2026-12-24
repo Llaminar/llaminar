@@ -20,7 +20,7 @@ The published `UD-Q8_K_XL` GGUF of Vision-Exp contains the target only. Export a
 |---|---|---|
 | One CPU participant | Admitted | Admitted |
 | One CUDA participant | Implemented, not admitted: tiny models pass on one H100 | Implemented, not admitted: tiny models pass on one H100 |
-| One local CUDA tensor-parallel domain | Implemented, not admitted: published weights equal ordinary decode, but slower than without a drafter | Implemented, not admitted: published weights equal ordinary decode, but slower than without a drafter |
+| One local CUDA tensor-parallel domain | Implemented, not admitted: text equals ordinary decode, [as fast on code, slower on other text](DEEPSEEK_V4_SPECULATIVE_EVIDENCE.md#gpu-runs-december-24) | Implemented, not admitted: published weights equal ordinary decode, but slower than without a drafter |
 | That domain with one CPU expert shard per GPU (2 CUDA + 2 CPU) | Implemented, not admitted: the last tiny run ended with a driver fault, not repeated since its fix | Implemented, not admitted: same |
 | Other ExpertOverlay placements, such as one GPU with CPU experts | Not implemented | Not implemented |
 | ROCm, pipeline parallelism, more than one request | Not implemented | Not implemented |
@@ -71,8 +71,9 @@ the FP8 matrices. The CUDA programs take both forms.
 
 ## Tensor parallelism
 
-Each member holds the whole drafter, all target banks and whole vocabulary tables, so proposals, depth and acceptance
-need no collective. The target verifies K + 1 rows on its shards: every member contributes its attention heads and
+Each member holds all target banks and whole vocabulary tables, so depth and acceptance need no collective. A Q8_0 drafter runs
+whole on every member. Two members on Hopper cards split a DSpark drafter with BF16 matrices: each computes one half of the heads, of the
+shared expert and of every routed expert on the two decode grids, and the layers sum the halves like the target. The target verifies K + 1 rows on its shards: every member contributes its attention heads and
 expert columns, and the two sums per layer use the FP32 rank order of ordinary decode. A sharded layer completes its
 residual in the next layer's ingress, or in the head for the last layer. DSpark observes it there.
 
@@ -80,8 +81,8 @@ residual in the next layer's ingress, or in the head for the last layer. DSpark 
 tokens, counts and frontiers, and any difference is fatal. A speculative service runs in the arithmetic family that
 planning resolves for ordinary serving, so a request without speculation is its control and no setting selects another
 family. Where that is grouped BF16 (Vision-Exp on two H100s), prefill writes E4M3 index keys and ordinary decode runs
-its dataflow programs. The verifier rows are then ordinary decode rows: row r runs the decode programs at position
-frontier + r on the committed attention state, in the order of serial decode. Before the first row a layer saves the
+its dataflow programs. The verifier rows are then ordinary decode rows at positions frontier + r on the committed attention state. Each of the
+two grids of a layer computes all rows in one launch, with the results of serial decode. Before the first row a layer saves the
 ring entry and the compressor carries that each row will replace, and after the decision one launch restores them for
 the rows that the transaction does not commit (`DeepSeekV4VerifierUndo.h`). Everywhere else (exact Q8, for example
 V4-Flash with Q8_0 shared experts, and every other card) the rows read tentative banks beside the committed ones and
