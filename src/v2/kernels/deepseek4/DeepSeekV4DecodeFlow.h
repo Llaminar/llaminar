@@ -247,6 +247,11 @@ namespace llaminar2::deepseek4::decode_flow
         static constexpr unsigned kStateBlocks = kOutputBlocks - kJobs;
         static_assert(kStateBlocks >= kRowBlocks); // The rings are sized for this many.
         /**
+         * @return Row block that publishes the results for later kernels. Only meaningful without a shortlist. It is idle from query A on: only long contexts give the
+         * last key blocks a tile. An output block would do this before its share of the low-rank row, and the whole grid would wait for that one block.
+         */
+        DSV4_FLOW_HD unsigned lateBlock() const noexcept { return (keyBlocks() < early + kRowBlocks ? keyBlocks() : early + kRowBlocks) - 1u; }
+        /**
          * @return Columns of the output projection for block @p b. The attention blocks are idle while the low-rank row is formed and load a whole panel in that
          * time. The output blocks can only start to load when their share of that row is done, so they get half a panel or nothing.
          */

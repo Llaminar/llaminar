@@ -85,6 +85,13 @@ TEST(DeepSeekV4DecodeFlow, PreAttentionRangesCoverTheGrid)
             // Side jobs run on output blocks behind the row blocks, and never on a block that finishes a query head.
             EXPECT_GE(s.firstJob(), s.attention);
             EXPECT_GE(s.firstJob(), s.early + Schedule::kRowBlocks);
+            if (!indexHeads)
+            {
+                // Without a shortlist the blocks behind the side jobs project the state, and an idle row block publishes the late results.
+                EXPECT_EQ(s.firstJob() + Schedule::kJobs + Schedule::kStateBlocks, grid);
+                EXPECT_GE(s.lateBlock(), s.early);
+                EXPECT_LT(s.lateBlock(), std::min(s.keyBlocks(), s.early + Schedule::kRowBlocks));
+            }
             EXPECT_GE(s.holder(s.firstJob() + Schedule::kJobs - 1u), 32u);
         }
         EXPECT_TRUE(admitted);

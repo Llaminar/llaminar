@@ -948,7 +948,15 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
             const float inverse = projectHidden(args.read, memory.residual, raw ? exact.rawKV : exact.queryA, raw ? unit - Schedule::kQueryAPanels : unit,
                                                 args.normalized.projections[raw ? 1 : 0].output, panel, [&] { phase.await(Hidden, residual::kWorkers); });
             phase.arrive(raw ? RawState : QueryA);
-            if constexpr (Selected)
+            if constexpr (!Selected)
+            {
+                if (b == roles.lateBlock())
+                {
+                    __syncthreads(); // The panel is done.
+                    publishLate(args, memory, tag, storage);
+                }
+            }
+            else
             {
                 const StateMatrices<Selected> matrices{args};
                 __syncthreads();
@@ -1068,7 +1076,10 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
         const auto doBeside = [&](unsigned job) {
             __syncthreads();
             position = positionNow();
-            if (job == Beside::Late) publishLate(args, memory, tag, storage);
+            if (job == Beside::Late)
+            {
+                if constexpr (Selected) publishLate(args, memory, tag, storage); // Otherwise a row block has done it.
+            }
             else if (job >= Beside::FirstFold)
             {
                 if (!Selected && completes(position))
