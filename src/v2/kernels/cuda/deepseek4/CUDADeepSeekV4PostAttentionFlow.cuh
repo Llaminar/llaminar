@@ -452,14 +452,36 @@ namespace
         }
 
         // ------------------------------------------------------------------------------------------ shared expert
+        /** @brief This thread's share of one row for projectHeld(): codes and factors of its weight sweeps. */
+        template <unsigned K>
+        struct HeldInput
+        {
+            static constexpr unsigned kPasses = K == 4096u ? 2u : 1u;
+            uint2 codes[kPasses];
+            float factor[kPasses];
+        };
+        /** @brief Request a row for projectHeld(). For several rows: request the next one before this one is multiplied. */
+        template <unsigned K>
+        __device__ __forceinline__ HeldInput<K> requestHeld(const unsigned char *codes, const float *scales, const unsigned char *exponents)
+        {
+            const unsigned lane = threadIdx.x % 128u, group = threadIdx.x / 128u;
+            HeldInput<K> x;
+#pragma unroll
+            for (unsigned pass = 0; pass < HeldInput<K>::kPasses; ++pass)
+            {
+                const unsigned p = K == 4096u ? (group + pass * 2u) * 8u : 0u;
+                x.codes[pass] = *reinterpret_cast<const uint2 *>(codes + p * 128u + lane * 8u);
+                x.factor[pass] = lane < 8u ? scales[p + lane] * __uint_as_float(unsigned(exponents[p + lane]) << 23u) : 0.f;
+            }
+            return x;
+        }
         /**
          * @brief shared_fp8::diagonal::project() for weights that this block already holds, one weight sweep at a time.
          * The original keeps both sweeps in registers to overlap their global reads. Held weights need no overlap, and half the
          * registers let three blocks share an SM. K = 4096: eight columns of both warpgroups; K = 1024: eight columns per warpgroup.
          */
         template <unsigned K>
-        __device__ __forceinline__ void projectHeld(shared_fp8::diagonal::Partials &s, const unsigned char *codes, const float *scales, const unsigned char (*weights)[K + kRowSkew],
-                                                    const unsigned char *exponents, float *out)
+        __device__ __forceinline__ void projectHeld(shared_fp8::diagonal::Partials &s, const HeldInput<K> &input, const unsigned char (*weights)[K + kRowSkew], float *out)
         {
             using namespace cute;
             using E = float_e4m3_t;
@@ -478,8 +500,8 @@ namespace
                 const unsigned slot = group + pass * 2u, p = K == 4096u ? slot * 8u : 0u;
                 auto b = make_tensor(make_smem_ptr(reinterpret_cast<E *>(s.bank[slot].bytes)), Layout{});
                 const unsigned col = lane / 16u, off = (lane % 16u) * 8u;
-                *reinterpret_cast<uint2 *>(&b(col, off)) = *reinterpret_cast<const uint2 *>(codes + p * 128u + lane * 8u);
-                if (lane < 8u) s.factor[rowBase + p + lane] = scales[p + lane] * __uint_as_float(unsigned(exponents[p + lane]) << 23u);
+                *reinterpret_cast<uint2 *>(&b(col, off)) = input.codes[pass];
+                if (lane < 8u) s.factor[rowBase + p + lane] = input.factor[pass];
             }
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
             asm volatile("bar.sync %0,128;" :: "r"(group + 1u) : "memory");
@@ -803,7 +825,7 @@ namespace
                 held_columns::awaitAllBut<0>();
                 __syncthreads();
                 const unsigned col = stripe * 8u;
-                projectHeld<4096>(s.panel, wave.activationCodes, wave.activationScales, s.early.gateUp, wave.gateUpExponents + (col / 64u) * 32u,
+                projectHeld<4096>(s.panel, requestHeld<4096>(wave.activationCodes, wave.activationScales, wave.gateUpExponents + (col / 64u) * 32u), s.early.gateUp,
                                   (col & 64u ? wave.up : wave.gate) + (col / 128u) * 64u + col % 64u);
                 phase.arrive(SharedGates);
             }
@@ -852,7 +874,7 @@ namespace
                 phase.awaitBoth(SharedRow, 1u, Coefficients, 1u);
                 const unsigned epoch = pa::openDecodeFFNSum(a.experts.ffnSum, stripe * 16u);
                 const shared_fp8::SharedDownInput live(wave.gate);
-                projectHeld<1024>(s.panel, live.codes, live.scales, s.sharedDown, wave.downExponents + (stripe * 16u / 128u) * 8u, s.sharedOut);
+                projectHeld<1024>(s.panel, requestHeld<1024>(live.codes, live.scales, wave.downExponents + (stripe * 16u / 128u) * 8u), s.sharedDown, s.sharedOut);
                 phase.await(Gates, kTiles);
                 stageRouted(a, s.down);
                 const float routed = routedDown(s);

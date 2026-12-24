@@ -186,12 +186,19 @@ namespace
                 held_columns::awaitAllBut<0>();
                 __syncthreads();
                 const unsigned col = (parked(s, 0) - Rows::kFirstStripe) * 8u;
+const auto request = [&](unsigned row) {
+                    const auto wave = waveOf(table[row], banks[row]);
+                    return requestHeld<4096>(wave.activationCodes, wave.activationScales, wave.gateUpExponents + (col / 64u) * 32u);
+                };
+                auto next = request(0u);
 #pragma unroll 1
                 for (unsigned row = 0; row < rows; ++row)
                 {
+                    // The next row travels while this one is multiplied.
+                    const auto own = next;
+                    if (row + 1u < rows) next = request(row + 1u);
                     const auto wave = waveOf(table[row], banks[row]);
-                    projectHeld<4096>(s.panel, wave.activationCodes, wave.activationScales, s.early.gateUp, wave.gateUpExponents + (col / 64u) * 32u,
-                                      (col & 64u ? wave.up : wave.gate) + (col / 128u) * 64u + col % 64u);
+                    projectHeld<4096>(s.panel, own, s.early.gateUp, (col & 64u ? wave.up : wave.gate) + (col / 128u) * 64u + col % 64u);
                 }
                 flow::Phase{banks[0].signals, parked(s, 1)}.arrive(SharedGates);
             }
@@ -239,13 +246,18 @@ namespace
                     {
                         // Shared Down of every row. Its activations were ready before the first half tile was. At the end it would delay the last stripes.
                         flow::Phase{banks[0].signals, parked(s, 1)}.await(SharedRow, rows);
+const auto request = [&](unsigned row) {
+                            const auto wave = waveOf(table[row], banks[row]);
+                            const shared_fp8::SharedDownInput live(wave.gate);
+                            return requestHeld<1024>(live.codes, live.scales, wave.downExponents + ((parked(s, 0) - Rows::kFirstStripe) * 16u / 128u) * 8u);
+                        };
+                        auto next = request(0u);
 #pragma unroll 1
                         for (unsigned row = 0; row < rows; ++row)
                         {
-                            const unsigned stripe = parked(s, 0) - Rows::kFirstStripe;
-                            const auto wave = waveOf(table[row], banks[row]);
-                            const shared_fp8::SharedDownInput live(wave.gate);
-                            projectHeld<1024>(s.panel, live.codes, live.scales, s.sharedDown, wave.downExponents + (stripe * 16u / 128u) * 8u, rs.sharedOut[row]);
+                            const auto own = next;
+                            if (row + 1u < rows) next = request(row + 1u);
+                            projectHeld<1024>(s.panel, own, s.sharedDown, rs.sharedOut[row]);
                         }
                     }
                 }
