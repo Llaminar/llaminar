@@ -25670,6 +25670,14 @@ if(HAVE_ROCM)
     if(TEST V2_Integration_ROCm_NativeQ8PreparedFamily)
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ROCm_NativeQ8PreparedFamily)
     endif()
+    add_v2_test(V2_Integration_ROCm_Q6KPrefillLiveRows
+        COMMAND $<TARGET_FILE:v2_integration_rocm_native_quantised_gemm>
+            --gtest_filter=NativeQuantisedGEMMTest.Q6KPrefillWithLiveRowsLaunchesTheCheckedTile
+        LABELS "V2;Integration;ProductionTestPreflight;ROCm;GEMM;NativeQuantised;Prefill;ByteExact;Regression"
+        MPI_PROCS 1 NO_MODELS TIMEOUT 120)
+    if(TEST V2_Integration_ROCm_Q6KPrefillLiveRows)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ROCm_Q6KPrefillLiveRows)
+    endif()
     add_v2_test(V2_Integration_ROCm_NativeQuantised_PrefillHeuristic
         COMMAND $<TARGET_FILE:v2_integration_rocm_native_quantised_gemm>
                 --gtest_filter=AllDispatchPaths/NativeQuantisedGEMMTest.MatchesFP32Reference/*M32*

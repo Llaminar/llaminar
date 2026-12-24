@@ -4605,8 +4605,20 @@ static bool launch_native_quantised_gemm(
                              int unroll,
                              bool full_tiles) -> bool
     {
-        if (d_live_rows != nullptr)
+        if (d_live_rows != nullptr && full_tiles)
+        {
+            // Rows past the live count need the checked kernels. The checked Q6_K
+            // twin of the full N128/M32/MB2 tile is not compiled, because it spills;
+            // its spill-free winner for partial rows is N128/M16/MB1.
             full_tiles = false;
+            if constexpr (FMT == NATIVE_QUANTISED_GEMM_Q6_K)
+                if (n_tile == 128 && m_tile_cfg == 32 && min_blocks == 2)
+                {
+                    m_tile_cfg = 16;
+                    min_blocks = 1;
+                    unroll = 4;
+                }
+        }
         if ((min_blocks != 1 && min_blocks != 2) ||
             (unroll != 0 && unroll != 1 && unroll != 2 && unroll != 4))
         {
