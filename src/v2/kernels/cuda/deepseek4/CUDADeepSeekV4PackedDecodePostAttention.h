@@ -62,13 +62,12 @@ namespace llaminar2::deepseek4::cuda
     enum class DecodeDemandPublication : std::uint8_t { None, OriginalDeviceLedger };
 
     /**
-     * @brief Experts of a draft layer: whole MXFP4 matrices in a fixed device table, of which every participant computes one half of the middle
-     * width. The table is immutable. No placement, epoch or demand belongs to it.
+     * @brief Experts of a draft layer: MXFP4 matrices in a fixed device table, which hold the middle columns of this participant only, like those of a
+     * target layer. The table is immutable. No placement, epoch or demand belongs to it.
      */
-    struct StaticExpertHalves
+    struct StaticExperts
     {
         const DeviceMoEExpertDescriptor *table; ///< One descriptor per expert, in device memory.
-        std::uint32_t half;                     ///< 0 or 1.
     };
 
     /**
@@ -106,7 +105,7 @@ namespace llaminar2::deepseek4::cuda
         decode_flow::PostAttentionBank *flow = nullptr;
         PeerPushBinding ffnSum{}; ///< Declared inline sum of the combined FFN partial; the next ingress receives it.
         /** Instead of `runtime`, for PackedDecodePostAttentionRowsProgram only. The caller has checked every matrix with postAttentionFlowTakes(). */
-        std::optional<StaticExpertHalves> staticExperts{};
+        std::optional<StaticExperts> staticExperts{};
     };
 
     /** @brief Cold verification and one native cooperative submission on the original stream. */

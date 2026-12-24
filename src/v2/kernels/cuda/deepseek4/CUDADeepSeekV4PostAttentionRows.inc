@@ -60,7 +60,7 @@ PackedDecodePostAttentionRowsProgram PackedDecodePostAttentionRowsProgram::prepa
         if (!rows[r].flow || rows[r].flow != rows[0].flow + r)
             throw std::invalid_argument("DeepSeek-V4 post-attention rows: every row needs the next bank of one array");
         if (rows[r].staticExperts.has_value() != rows[0].staticExperts.has_value() ||
-            (rows[r].staticExperts && (rows[r].staticExperts->table != rows[0].staticExperts->table || rows[r].staticExperts->half != rows[0].staticExperts->half)) ||
+            (rows[r].staticExperts && rows[r].staticExperts->table != rows[0].staticExperts->table) ||
             rows[r].runtime != rows[0].runtime || rows[r].router.gate.data() != rows[0].router.gate.data() || rows[r].ffnRead.gain != rows[0].ffnRead.gain)
             throw std::invalid_argument("DeepSeek-V4 post-attention rows: the rows belong to different layers");
         sealed.push_back(PackedDecodePostAttentionProgram::prepare(device, rows[r], workspaceGeneration));

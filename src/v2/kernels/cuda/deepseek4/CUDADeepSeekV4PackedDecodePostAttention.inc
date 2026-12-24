@@ -53,7 +53,6 @@ namespace
         pa::HostedTicketEndpoints ticket;
         GridVisit visit{};
         const void *staticExperts = nullptr; ///< Fixed descriptor table of a draft layer. Such a layer has no runtime table.
-        std::uint64_t expertHalf = 0;        ///< Which half of the middle width of static experts this participant computes.
     };
 
     /** @brief CTA memory can be recycled only at a paired whole-grid producer/consumer frontier. */
@@ -562,7 +561,7 @@ PackedDecodePostAttentionProgram PackedDecodePostAttentionProgram::prepare(Devic
         (b.demand != DecodeDemandPublication::None && b.demand != DecodeDemandPublication::OriginalDeviceLedger) ||
         b.ffnMix.output != h.mixes || b.ffnMix.columns != (h.hc + 2) * h.hc || !h.output || !h.post || !h.comb ||
         (b.runtime != nullptr) == b.staticExperts.has_value() ||
-        (b.staticExperts && (!b.staticExperts->table || b.staticExperts->half > 1u || !b.flow || b.router.hashTable ||
+        (b.staticExperts && (!b.staticExperts->table || !b.flow || b.router.hashTable ||
             b.localOwnership != Owner::FullyReplicatedLocal || b.demand != DecodeDemandPublication::None)) ||
         experts <= 0 || experts > 1024 || topK <= 0 || topK > 16 || topK > experts ||
         (!b.router.hashTable && !b.router.selectionBias) || !std::isfinite(b.router.routeScale) || b.router.routeScale <= 0.f ||
@@ -710,7 +709,7 @@ PackedDecodePostAttentionProgram PackedDecodePostAttentionProgram::prepare(Devic
         .terminal = {b.canonical.data(), topK, b.routed.data(), sharedFloating.output ? sharedFloating.output : shared.output,
             b.combined.data(), t},
         .ticket = ticket, .visit = b.visit,
-        .staticExperts = b.staticExperts ? b.staticExperts->table : nullptr, .expertHalf = b.staticExperts ? b.staticExperts->half : 0u,
+        .staticExperts = b.staticExperts ? b.staticExperts->table : nullptr,
     };
     const auto entry = [&]<bool FloatingRoutes>() -> const void * {
         if (mapped)

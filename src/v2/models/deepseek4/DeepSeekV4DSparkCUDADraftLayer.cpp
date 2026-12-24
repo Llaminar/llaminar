@@ -287,7 +287,7 @@ private:
         else pre_.emplace(cuda::NativeAttentionRowsGrid::prepare(device(), rows, generation_, NativeCoResidencyReservation::none(), cuda::PreAttentionRowsKind::DraftBlock));
     }
 
-    /** @return The device table of the whole experts of this layer, uploaded once per workspace. */
+    /** @return The device table of this participant's part of the experts of this layer, uploaded once per workspace. */
     const DeviceMoEExpertDescriptor *expertTable(const Shape &s, void *stream)
     {
         const auto name = expertsOf(layer_);
@@ -296,7 +296,9 @@ private:
         const PersistentWorkspacePublicationKey key{.word0 = workspace_->id(), .word1 = reinterpret_cast<std::uintptr_t>(owner_.get()), .word2 = layer_, .word3 = s.experts};
         const auto published = workspace_->getOrCreatePersistentPublication(name, key, 1, [&](std::size_t slot) -> std::shared_ptr<void> {
             require(slot == 0, "the expert table has one slot");
-            const auto directory = owner_->inspectCUDAExpertDirectory(layer_);
+            std::array<std::vector<DeviceNativeQuantisedMatrixDesc>, kDrafterExpertMatrices> directory;
+            for (std::size_t role = 0; role < directory.size(); ++role)
+                for (std::size_t e = 0; e < s.experts; ++e) directory[role].push_back(owner_->halves()->expert(layer_, role, int(e)));
             for (std::size_t role = 0; role < directory.size(); ++role)
                 for (std::size_t e = 0; e < s.experts; ++e)
                     if (const auto &d = directory[role][e]; !cuda::postAttentionFlowTakes(d))
@@ -322,7 +324,7 @@ private:
         const auto &policy = m.stagePolicy(layer_);
         const auto &halves = *owner_->halves();
         const int middle = g.sharedWidth / int(kHalves), expertMiddle = g.expertWidth / int(kHalves);
-        const cuda::StaticExpertHalves experts{expertTable(s, stream), halves.half()};
+        const cuda::StaticExperts experts{expertTable(s, stream)};
         auto *const banks = clearedBanks<decode_flow::PostAttentionBank>(kPostBanks, s.rows, stream);
         const auto scratch = bank<std::byte>(kPostScratch, s.rows * decode_flow::kPostRowScratchBytes);
         const auto logits = bank<float>(kLogits, s.rows * s.experts);

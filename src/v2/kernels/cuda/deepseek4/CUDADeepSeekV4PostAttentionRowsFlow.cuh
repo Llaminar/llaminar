@@ -71,7 +71,7 @@ namespace
         }
 
         /**
-         * @tparam Experts PlacedExperts for verifier rows, StaticHalves for the rows of a draft block.
+         * @tparam Experts PlacedExperts for verifier rows, StaticExpertTable for the rows of a draft block.
          * @param table One argument image per row. @param banks One bank per row; the counters and the launch number of the first serve all.
          * @param rows Rows of this launch, 1 to Rows::kMaxRows.
          */
@@ -88,7 +88,7 @@ namespace
                     a.routes.selection.experts != int(kExperts) || a.routes.selection.topK != int(kRoutes) || a.experts.routed.intermediate != 1024 ||
                     a.experts.width != 4096 || !a.sharedFloating.output || a.experts.shared.output || (reinterpret_cast<std::uintptr_t>(a.routerGate) & 15u))
                     cuda_detail::invalidDeviceState();
-                if (!Experts::kPlaced && (a.routes.selection.hashTable || a.expertHalf > 1u)) cuda_detail::invalidDeviceState();
+                if (!Experts::kPlaced && a.routes.selection.hashTable) cuda_detail::invalidDeviceState();
             }
             const unsigned tag = flow::launchTag(banks[0].signals);
             const flow::Phase phase{banks[0].signals, tag};
@@ -186,7 +186,7 @@ namespace
                         stageHidden(requestHidden(table[row]), s.early.expert);
                         learnWhere(banks[row], half >> 6, 1u, half & 1u, parked(s, 1), &s.own);
                     }
-                    const float own = halfTile<Experts::kPitch>(plane(s.own), (parkedJob(rs) % Rows::kJobsPerRow >> 1 & 31u) * 32u, s.early.expert, [](unsigned) {});
+                    const float own = halfTile(plane(s.own), (parkedJob(rs) % Rows::kJobsPerRow >> 1 & 31u) * 32u, s.early.expert, [](unsigned) {});
                     const unsigned done = parkedJob(rs), row = done / Rows::kJobsPerRow, half = done % Rows::kJobsPerRow, tag = parked(s, 1);
                     const unsigned tile = half >> 1, which = half & 1u, route = tile >> 5, first = (tile & 31u) * 32u;
                     if (t < 32u)
@@ -306,7 +306,7 @@ namespace
         decode_flow::PostAttentionBank *banks, unsigned rows)
     {
         __shared__ post_attention_rows::Scratch scratch;
-        post_attention_rows::execute<post_attention_flow::StaticHalves>(table, banks, rows, scratch);
+        post_attention_rows::execute<post_attention_flow::StaticExpertTable>(table, banks, rows, scratch);
     }
 }
 }
