@@ -1079,12 +1079,11 @@ namespace
             const auto &hardware = cudaHardwareMetadata().at(device().ordinal);
             return hardware.sm_major == 9 && hardware.sm_minor == 0 && S::admits(decode_flow::kResidents * static_cast<unsigned>(hardware.sm_count));
         }
-        /** @return Whether the dataflow can multiply every matrix of a published layer: MXFP4 in plain planes, aligned for its 16-byte loads. */
+        /** @return Whether the dataflow can multiply every matrix of a published layer. */
         static bool admitsPostAttentionFlow(const DeviceMoELayerRuntime &layer)
         {
             const auto usable = [](const DeviceNativeQuantisedMatrixDesc &m) {
-                return !m.valid() || (m.codebook_id == kNativeQuantisedMXFP4Codebook && !m.metadata_layout &&
-                    !((reinterpret_cast<std::uintptr_t>(m.payload) | reinterpret_cast<std::uintptr_t>(m.scales)) % 16u));
+                return !m.valid() || backend::postAttentionFlowTakes(m);
             };
             for (const auto &bank : layer.banks)
                 for (std::uint32_t e = 0; e < layer.expert_count; ++e)

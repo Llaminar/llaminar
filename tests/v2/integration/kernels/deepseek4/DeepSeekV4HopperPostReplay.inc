@@ -542,6 +542,16 @@ TEST_F(DeepSeekV4CUDAKernels, PostAttentionRowsFlowEqualsOneRow)
                 {
                     b.runtime = nullptr;
                     b.staticExperts = backend::StaticExpertHalves{wholeExperts.data, half};
+                    // Two participants sum the halves later, so neither may put its half into the streams.
+                    if (count % 2u == 0u) b.terminal = HCWriteArgs{.hidden = width};
+                }
+                if (count == 1u)
+                {
+                    auto early = drafted;
+                    static llaminar2::PeerPushEndpoint nobody[1];
+                    early[0].ffnSum.endpoints = nobody;
+                    EXPECT_THROW(Rows::prepare(device, early, std::span<std::byte>{reinterpret_cast<std::byte *>(halfTables.data) + half * Rows::tableBytes(most),
+                        Rows::tableBytes(most)}, stream_, generation), std::invalid_argument);
                 }
                 EXPECT_THROW(Post::prepare(device, drafted[0], generation).record(stream_, generation), std::logic_error);
                 const auto draft = Rows::prepare(device, drafted,
@@ -630,6 +640,23 @@ TEST_F(DeepSeekV4CUDAKernels, PostAttentionRowsFlowEqualsOneRow)
                         continue;
                     }
                     ASSERT_EQ(words.size(), expected.size());
+                    if (run == Run::StaticHalf && count % 2u == 0u)
+                    {
+                        // The streams hold the update of the attention and nothing else.
+                        const auto x = download(residual), value = download(wo), p = download(post), c = download(comb);
+                        std::vector<float> streams(std::size_t(count) * hc * width);
+                        for (unsigned row = 0; row < count; ++row)
+                            for (int k = 0; k < hc; ++k)
+                                for (int column = 0; column < width; ++column)
+                                {
+                                    float y = p[row * hc + k] * value[row * width + column];
+                                    for (int i = 0; i < hc; ++i) y = std::fma(c[row * hc * hc + i * hc + k], x[(row * hc + i) * width + column], y);
+                                    streams[(row * hc + k) * width + column] = y;
+                                }
+                        ASSERT_STREQ(expected[0].first, "streams");
+                        ASSERT_EQ(expected[0].second.size(), streams.size() * sizeof(float));
+                        std::memcpy(expected[0].second.data(), streams.data(), expected[0].second.size());
+                    }
                     for (std::size_t i = 0; i < words.size(); ++i)
                     {
                         ASSERT_EQ(words[i].second.size(), expected[i].second.size());

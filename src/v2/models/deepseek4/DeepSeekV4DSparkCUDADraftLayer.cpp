@@ -283,7 +283,15 @@ private:
         const PersistentWorkspacePublicationKey key{.word0 = workspace_->id(), .word1 = reinterpret_cast<std::uintptr_t>(owner_.get()), .word2 = layer_, .word3 = s.experts};
         const auto published = workspace_->getOrCreatePersistentPublication(name, key, 1, [&](std::size_t slot) -> std::shared_ptr<void> {
             require(slot == 0, "the expert table has one slot");
-            const auto [gate, up, down] = owner_->inspectCUDAExpertDirectory(layer_);
+            const auto directory = owner_->inspectCUDAExpertDirectory(layer_);
+            for (std::size_t role = 0; role < directory.size(); ++role)
+                for (std::size_t e = 0; e < s.experts; ++e)
+                    if (const auto &d = directory[role][e]; !cuda::postAttentionFlowTakes(d))
+                        throw std::invalid_argument("DeepSeek-V4 CUDA draft layer " + std::to_string(layer_) + ": matrix " + std::to_string(role) + " of expert " +
+                            std::to_string(e) + " does not fit the dataflow (codebook " + std::to_string(d.codebook_id) + ", layout " + std::to_string(d.metadata_layout) +
+                            ", payload mod 16 = " + std::to_string(reinterpret_cast<std::uintptr_t>(d.payload) % 16u) + ", exponents mod 16 = " +
+                            std::to_string(reinterpret_cast<std::uintptr_t>(d.scales) % 16u) + ")");
+            const auto &[gate, up, down] = directory;
             std::vector<DeviceMoEExpertDescriptor> entries(s.experts);
             for (std::size_t e = 0; e < s.experts; ++e)
                 entries[e] = {.gate = gate[e], .up = up[e], .down = down[e], .logical_expert_id = int(e), .owner_participant = 0, .local_slot = int(e)};
@@ -327,7 +335,7 @@ private:
                 .routedScratch = cuda::PackedDecodeExpertWorkspace{{bytes + decode_flow::kPostRowHidden, decode_flow::kPostRowMiddle}, middleScales, expertMiddle, policy.routed},
                 .shared = cuda::FloatingDecodeSharedExpertBinding{{nullptr, middle, m.hidden()}, {nullptr, middle, m.hidden()}, {nullptr, m.hidden(), middle},
                     DeviceMoEWeightFormat::BF16, policy.shared, gate, up, row(Shared, s.hidden), halves.shared(layer_)},
-                .routed = row(Routed, s.hidden), .combined = row(Combined, s.hidden), .terminal = writeOf(r, Combined),
+                .routed = row(Routed, s.hidden), .combined = row(Combined, s.hidden), .terminal = HCWriteArgs{.hidden = m.hidden()},
                 .boundary = cuda::DeviceOnlyPostAttention{cuda::NativePrefillLocalOwnership::CompleteReplica}, .flow = banks + r,
                 .ffnSum = layer_ + 1u < m.stages() ? sum_.channel(r) : PeerPushBinding{}, .staticExperts = experts});
         }

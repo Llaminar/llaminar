@@ -549,10 +549,14 @@ PackedDecodePostAttentionProgram PackedDecodePostAttentionProgram::prepare(Devic
     const int width = h.hidden, experts = b.router.experts, topK = b.router.topK;
     using Owner = RoutedExpertRowExecutionPolicy;
     const bool sharded = b.localOwnership == Owner::IntermediateShardLocal;
+    // The FFN output is a partial of a shard, and of static halves whose caller names no streams. A partial never goes into the streams.
+    const bool partial = sharded || (b.staticExperts && !t.output);
+    if (b.ffnSum.endpoints && !partial)
+        throw std::invalid_argument("DeepSeek-V4 decode post-attention cannot update the residual streams before the FFN sum of the participants");
     if (!originalSingleRow(h.extent) || width != attentionHC.hidden ||
         width <= 0 || width % 32 || h.hc != attentionHC.hc || width > INT_MAX / h.hc ||
         t.hidden != width || h.trunk != attentionHC.output ||
-        (sharded ? (!reduced || !b.shared || b.demand != DecodeDemandPublication::None || t.output || t.block || t.trunk || t.post || t.comb)
+        (partial ? (!reduced || !b.shared || b.demand != DecodeDemandPublication::None || t.output || t.block || t.trunk || t.post || t.comb)
                  : (!originalSingleRow(t.extent) || h.hc != t.hc || h.trunk != t.trunk ||
                     h.post != t.post || h.comb != t.comb || t.block != b.combined.data() || !t.output)) ||
         (b.demand != DecodeDemandPublication::None && b.demand != DecodeDemandPublication::OriginalDeviceLedger) ||

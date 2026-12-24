@@ -71,6 +71,16 @@ namespace llaminar2::deepseek4::cuda
         std::uint32_t half;                     ///< 0 or 1.
     };
 
+    /**
+     * @return Whether the dataflow can multiply a routed expert matrix: MXFP4 in plain planes, aligned for its 16-byte loads. The kernel traps on
+     * any other matrix that it chooses, so every matrix of a layer is checked before the first launch.
+     */
+    [[nodiscard]] inline bool postAttentionFlowTakes(const DeviceNativeQuantisedMatrixDesc &m) noexcept
+    {
+        return m.valid() && m.codebook_id == kNativeQuantisedMXFP4Codebook && !m.metadata_layout &&
+            !((reinterpret_cast<std::uintptr_t>(m.payload) | reinterpret_cast<std::uintptr_t>(m.scales)) % 16u);
+    }
+
     /** @brief Complete exact-row post-attention roles, independent of capacity-controlled prefill. */
     struct PackedDecodePostAttentionBinding
     {
@@ -88,14 +98,14 @@ namespace llaminar2::deepseek4::cuda
         DecodeRoutedExpertWorkspace routedScratch;
         std::optional<DecodeSharedExpertBinding> shared;
         std::span<float> canonical, routed, combined;
-        HCWriteArgs terminal;
+        HCWriteArgs terminal; ///< Residual streams that take the FFN output. Only `hidden` is set when `combined` is a partial that is summed later.
         PrefillPostAttentionBoundary boundary; ///< Same physical ticket ABI, no prefill row inference.
         GridVisit visit{}; ///< Diagnostic device cursor for the admitted TP layer.
         /** Persistent memory of the dataflow, zero before its first launch. Null selects the program with phases. The caller has checked that every
          *  routed expert of the layer has MXFP4 matrices, see admitsPostAttentionFlow(). */
         decode_flow::PostAttentionBank *flow = nullptr;
         PeerPushBinding ffnSum{}; ///< Declared inline sum of the combined FFN partial; the next ingress receives it.
-        /** Instead of `runtime`, for PackedDecodePostAttentionRowsProgram only. The caller has checked the matrices as for `flow`. */
+        /** Instead of `runtime`, for PackedDecodePostAttentionRowsProgram only. The caller has checked every matrix with postAttentionFlowTakes(). */
         std::optional<StaticExpertHalves> staticExperts{};
     };
 
