@@ -3621,16 +3621,18 @@ namespace llaminar2
         {
             ScopedWeightLoadDetailTimer timer("graph.build.configure_weights");
 
-            // Set up cross-rank progress aggregation (MPI collective — all ranks must participate).
-            // The aggregator uses MPI_Win_allocate to create a shared window for progress data.
-            // This MUST be unconditional (not gated on log level) since it's a collective.
+            // Set up cross-rank progress aggregation. MPI_Win_allocate is collective, so this
+            // MUST NOT depend on the log level, and its communicator must contain exactly the
+            // ranks that build this runner. Ranks that share a pipeline stage are only some of
+            // all ranks; the others build a runner without this window.
             std::shared_ptr<WeightLoadProgressAggregator> aggregator;
-            const int rank = mpi_ctx ? mpi_ctx->rank() : 0;
-            const int world_size = mpi_ctx ? mpi_ctx->world_size() : 1;
+            const auto *stage = injected_global_tp_ctx && injected_global_tp_ctx->degree() > 1 ? injected_global_tp_ctx : nullptr;
+            const int rank = !mpi_ctx ? 0 : stage ? stage->myIndex() : mpi_ctx->rank();
+            const int world_size = !mpi_ctx ? 1 : stage ? stage->degree() : mpi_ctx->world_size();
             if (mpi_ctx && world_size > 1)
             {
                 aggregator = WeightLoadProgressAggregator::create(
-                    mpi_ctx->communicator(), rank, world_size);
+                    stage ? stage->communicator() : mpi_ctx->communicator(), rank, world_size);
             }
 
             // Set up progress renderer (rank 0 only, gated on log level)
