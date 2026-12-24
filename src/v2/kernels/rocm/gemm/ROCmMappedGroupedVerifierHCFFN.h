@@ -51,7 +51,9 @@ namespace llaminar2::rocm
         int num_experts,
         int top_k,
         int routed_intermediate,
-        int shared_intermediate) noexcept
+        int shared_intermediate,
+        bool floating_routed = false,
+        bool floating_shared = false) noexcept
     {
         using grouped_verifier::align64;
         const std::size_t m = static_cast<std::size_t>(row_capacity > 0 ? row_capacity : 1);
@@ -81,6 +83,10 @@ namespace llaminar2::rocm
         total1024 += align64(m * fs * sizeof(std::int8_t));
         total1024 += align64(m * ((fs + 31u) >> 5u) * sizeof(float) * 2u);
         total1024 += align64(m * h * sizeof(float));
+        if (floating_routed)
+            total1024 += align64(m * k * fr * sizeof(float));
+        if (floating_shared)
+            total1024 += align64(m * fs * sizeof(float));
         return total > total1024 ? total : total1024;
     }
 
@@ -109,9 +115,13 @@ namespace llaminar2::rocm
 
         int routed_columns = 0;
         int shared_columns = 0;
+        DeviceMoEWeightFormat routed_weight_format = DeviceMoEWeightFormat::NativeQuantised;
         DeviceNativeQuantisedMatrixDesc shared_gate{};
         DeviceNativeQuantisedMatrixDesc shared_up{};
         DeviceNativeQuantisedMatrixDesc shared_down{};
+        grouped_verifier::VerifierMatrixOperand shared_gate_op{};
+        grouped_verifier::VerifierMatrixOperand shared_up_op{};
+        grouped_verifier::VerifierMatrixOperand shared_down_op{};
         ResidentMoEPartitionPolicy routed_gate_policy{};
         ResidentMoEPartitionPolicy routed_down_policy{};
         ResidentMoEPartitionPolicy shared_gate_policy{};
@@ -158,6 +168,9 @@ namespace llaminar2::rocm
     /** @brief Lookup 1024-thread L1I-compact M=2..8 TP=4 (Fr=Fs=160, Q8_0) mapped fast kernel. */
     const void *fastMappedGroupedVerifierHCFFNCompact8TP4Q8Function(bool router_fp16) noexcept;
     const void *fastMappedGroupedVerifierHCFFNCompact8TP4Q6KFunction(bool router_fp16) noexcept;
+
+    /** @brief Lookup 1024-thread BF16/FP16/FP32 + Q8_0 mixed shard for mapped grouped verifier. */
+    const void *fastMappedGroupedVerifierHCFFNShardFloatFunction(bool floating_routed) noexcept;
 
     /** @brief Lookup Shard 0 specializations (core K-quants & Q8_0). */
     const void *fastMappedGroupedVerifierHCFFNShard0Function(

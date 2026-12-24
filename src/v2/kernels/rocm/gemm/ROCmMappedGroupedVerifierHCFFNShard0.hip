@@ -74,14 +74,20 @@ namespace llaminar2::rocm
             throw std::invalid_argument("ROCm mapped grouped verifier HC/FFN requires cold preparation on its exact ROCm device");
 
         const auto &hc = args.hc;
+        const auto isValidMainEncoding = [](grouped_verifier::WeightEncoding enc) noexcept {
+            return enc == grouped_verifier::WeightEncoding::NativeQuantised ||
+                   enc == grouped_verifier::WeightEncoding::FP16 ||
+                   enc == grouped_verifier::WeightEncoding::BF16 ||
+                   enc == grouped_verifier::WeightEncoding::FP32;
+        };
         if (!args.scratch ||
             (hc.has_previous_write && (!hc.prev_write_residual || !hc.prev_write_block || !hc.prev_write_gates)) ||
             !hc.trunk_out || !hc.norm_gain || !hc.normalized_out ||
             !hc.raw_down_out || !hc.read_logits_out || !hc.mixed_out ||
             hc.hidden <= 0 || (hc.hidden & 31) != 0 ||
             hc.low_rank <= 0 || (hc.low_rank & 31) != 0 ||
-            hc.hc_down.encoding != grouped_verifier::WeightEncoding::NativeQuantised ||
-            hc.hc_up.encoding != grouped_verifier::WeightEncoding::NativeQuantised ||
+            !isValidMainEncoding(hc.hc_down.encoding) ||
+            !isValidMainEncoding(hc.hc_up.encoding) ||
             args.row_capacity < 1 || args.row_capacity > grouped_verifier::kMaxRows ||
             !args.runtime || !args.router_weights ||
             !args.router_indices || !args.router_weights_output ||
@@ -93,16 +99,114 @@ namespace llaminar2::rocm
             throw std::invalid_argument("ROCm mapped grouped verifier HC/FFN requires valid aligned M=1..16 operands");
         }
 
-        const std::size_t required_scratch = mappedGroupedVerifierHCFFNScratchBytes(
-            args.row_capacity, hc.hidden, hc.low_rank, args.experts, args.top_k,
-            args.routed_columns, args.shared_columns);
-        if (args.scratch_bytes < required_scratch)
-            throw std::invalid_argument("ROCm mapped grouped verifier HC/FFN scratch bank is undersized");
+        // Mirror legacy NativeQuantised shared descriptors into VerifierMatrixOperand when callers
+        // populate only `shared_{gate,up,down}`.
+        const auto mirrorLegacyShared = [](const DeviceNativeQuantisedMatrixDesc &legacy,
+                                           int n, int k, int kb,
+                                           grouped_verifier::VerifierMatrixOperand &op) {
+            if (op.encoding == grouped_verifier::WeightEncoding::Absent && legacy.valid())
+            {
+                op.encoding = grouped_verifier::WeightEncoding::NativeQuantised;
+                op.quantised = legacy;
+                op.floating_weights = nullptr;
+                op.n = n;
+                op.k = k;
+                op.k_partitions = kb;
+            }
+        };
 
         args.routed_gate_policy = makeGroupedOrderedPolicy(hc.hidden);
         args.routed_down_policy = makeGroupedOrderedPolicy(args.routed_columns);
         args.shared_gate_policy = makeGroupedOrderedPolicy(hc.hidden);
         args.shared_down_policy = makeGroupedOrderedPolicy(args.shared_columns);
+
+        mirrorLegacyShared(args.shared_gate, args.shared_columns, hc.hidden,
+                           static_cast<int>(args.shared_gate_policy.maximum), args.shared_gate_op);
+        mirrorLegacyShared(args.shared_up, args.shared_columns, hc.hidden,
+                           static_cast<int>(args.shared_gate_policy.maximum), args.shared_up_op);
+        mirrorLegacyShared(args.shared_down, hc.hidden, args.shared_columns,
+                           static_cast<int>(args.shared_down_policy.maximum), args.shared_down_op);
+
+        const bool floating_routed = deviceMoEWeightFormatIsFloating(args.routed_weight_format);
+        const bool floating_shared =
+            (args.shared_gate_op.encoding != grouped_verifier::WeightEncoding::Absent &&
+             args.shared_gate_op.encoding != grouped_verifier::WeightEncoding::NativeQuantised) ||
+            (args.shared_up_op.encoding != grouped_verifier::WeightEncoding::Absent &&
+             args.shared_up_op.encoding != grouped_verifier::WeightEncoding::NativeQuantised) ||
+            (args.shared_down_op.encoding != grouped_verifier::WeightEncoding::Absent &&
+             args.shared_down_op.encoding != grouped_verifier::WeightEncoding::NativeQuantised);
+        const bool has_floating_main =
+            floating_routed || floating_shared ||
+            (hc.hc_down.encoding != grouped_verifier::WeightEncoding::NativeQuantised) ||
+            (hc.hc_up.encoding != grouped_verifier::WeightEncoding::NativeQuantised) ||
+            (!hc.two_term_up);
+
+        const std::size_t required_scratch = mappedGroupedVerifierHCFFNScratchBytes(
+            args.row_capacity, hc.hidden, hc.low_rank, args.experts, args.top_k,
+            args.routed_columns, args.shared_columns, floating_routed, floating_shared);
+        if (args.scratch_bytes < required_scratch)
+            throw std::invalid_argument("ROCm mapped grouped verifier HC/FFN scratch bank is undersized");
+
+        const auto &hardware = rocmHardwareMetadata().at(device.ordinal);
+
+        if (has_floating_main)
+        {
+            const auto isQ8OrFloat = [](const grouped_verifier::VerifierMatrixOperand &op) noexcept {
+                return op.encoding != grouped_verifier::WeightEncoding::NativeQuantised ||
+                       op.quantised.codebook_id == 19u;
+            };
+            const bool shared_valid =
+                isValidMainEncoding(args.shared_gate_op.encoding) &&
+                isValidMainEncoding(args.shared_up_op.encoding) &&
+                isValidMainEncoding(args.shared_down_op.encoding) &&
+                (args.shared_gate_op.encoding == args.shared_up_op.encoding);
+            const bool routed_ok =
+                floating_routed ||
+                (args.execution.routed_gate == (std::uint32_t{1} << 19u) &&
+                 args.execution.routed_down == (std::uint32_t{1} << 19u));
+            if (!shared_valid || !routed_ok ||
+                !isQ8OrFloat(hc.hc_down) || !isQ8OrFloat(hc.hc_up) || !isQ8OrFloat(hc.injection) ||
+                !isQ8OrFloat(args.shared_gate_op) || !isQ8OrFloat(args.shared_up_op) ||
+                !isQ8OrFloat(args.shared_down_op))
+            {
+                throw std::invalid_argument(
+                    "ROCm mapped grouped verifier HC/FFN floating shard requires Q8_0 or floating {FP16,BF16,FP32} weights");
+            }
+            const void *fn_float = fastMappedGroupedVerifierHCFFNShardFloatFunction(floating_routed);
+            if (!fn_float)
+                throw std::logic_error("ROCm mapped grouped verifier HC/FFN floating shard unavailable");
+            if (hipSetDevice(device.ordinal) != hipSuccess)
+                throw std::runtime_error("ROCm mapped grouped verifier HC/FFN floating shard hipSetDevice failed");
+            hipFuncAttributes attr{};
+            if (hipFuncGetAttributes(&attr, fn_float) != hipSuccess || attr.localSizeBytes != 0u)
+                throw std::logic_error("ROCm mapped grouped verifier HC/FFN floating shard requires zero-spill kernel");
+            int max_active = 0;
+            if (hipOccupancyMaxActiveBlocksPerMultiprocessor(&max_active, fn_float, 1024, 0) != hipSuccess ||
+                max_active < 1)
+                throw std::logic_error("ROCm mapped grouped verifier HC/FFN floating shard occupancy < 1 CTA/CU");
+            NativeEmbeddingIQTables iq_tables{};
+            (void)rocmNativeEmbeddingIQTableView(device.ordinal, &iq_tables);
+            args.iq_tables = iq_tables;
+            args.dynamic_lds_bytes = 0u;
+            args.dispatch_batch_lanes = nullptr;
+            args.dispatch_batch_lane_count = 0u;
+
+            // Vega20 (gfx906 MI50, 4 SE x 15 CUs) MEC/SPI CWSR 59/60 SE-saturation deadlock guard:
+            // reserve 1 CU/SE (56 = 4 x 14 CTAs) on MI50 when launching 1 WG/CU with cross-CTA barriers.
+            const int usable_cus = rocmSafe1WGPerCUPersistentCUs(
+                rocmHardwareArchMajor(hardware), hardware.native_wave_width, hardware.compute_units);
+            PreparedMappedGroupedVerifierHCFFN out{};
+            out.device = device;
+            out.generation = generation;
+            out.kernel_fn = fn_float;
+            out.grid = static_cast<unsigned>(std::max(1, usable_cus));
+            out.block_threads = 1024u;
+            out.dynamic_bytes = 0u;
+            out.handles_inline_dispatch_batch = false;
+            out.iq_tables = iq_tables;
+            out.is_compat = false;
+            return out;
+        }
 
         const std::uint8_t hc_dn_cb = hc.hc_down.quantised.codebook_id;
         const std::uint8_t hc_up_cb = hc.hc_up.quantised.codebook_id;
@@ -143,8 +247,6 @@ namespace llaminar2::rocm
                 "forward_graph", "rocm_hcffn_compat_codebook_dispatches", 1.0, "prepare",
                 "ROCm:" + std::to_string(device.ordinal), std::move(tags));
         }
-
-        const auto &hardware = rocmHardwareMetadata().at(device.ordinal);
 
         // Fast-path 1024-thread L1I-resident M=1 TP=4 (Fr=Fs=160, Q8_0) mapped megakernel on MI50
         // (56 CTAs = 16 waves/CU, strictly within Vega20's 56-CU CWSR limit, 0B spills, 0-ULP!).

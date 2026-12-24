@@ -2907,7 +2907,8 @@ bool lowerROCmMappedContinuationRegion1Impl(
             if (s->phase() == Phase::Compute &&
                 s->binding()->local_result == LocalResult::RouteSlots &&
                 s->binding()->route_authority == RouteAuthority::OriginalRouter &&
-                s->binding()->format == DeviceMoEWeightFormat::NativeQuantised &&
+                (s->binding()->format == DeviceMoEWeightFormat::NativeQuantised ||
+                 deviceMoEWeightFormatIsFloating(s->binding()->format)) &&
                 rows_ok &&
                 s->binding()->params.router_node == router_name)
             {
@@ -2978,48 +2979,120 @@ bool lowerROCmMappedContinuationRegion1Impl(
         return false;
     }
 
-    // Export shared expert descriptor & resolve routed/shared codebook masks.
-    DeviceMoEExpertDescriptor prepared_shared{};
-    if (!exportDeviceMoEExpertWeightDescriptors(
-            sh.prepared_store->gemmKernel(*sh.prepared_ref_gate),
-            sh.prepared_store->gemmKernel(*sh.prepared_ref_up),
-            sh.prepared_store->gemmKernel(*sh.prepared_ref_down),
-            H, sh.intermediate, prepared_shared))
+    // Export shared expert operands & resolve routed/shared weight formats and codebook masks.
+    bool floating_shared = false;
+    bool shared_gu_same_enc = true;
+    bool shared_all_q8_or_float = true;
+    rocm::ResidentMoEFFNExecutionMasks gv_exec_masks{};
+    if (prefill)
     {
-        return false;
+        prefill_hc_ffn::MatrixOperand shg{}, shu{}, shd{};
+        if (!exportPrefillHCFFNMatrixOperand(
+                sh.prepared_store->gemmKernel(*sh.prepared_ref_gate), sh.intermediate, H, true, shg) ||
+            !exportPrefillHCFFNMatrixOperand(
+                sh.prepared_store->gemmKernel(*sh.prepared_ref_up), sh.intermediate, H, true, shu) ||
+            !exportPrefillHCFFNMatrixOperand(
+                sh.prepared_store->gemmKernel(*sh.prepared_ref_down), H, sh.intermediate, true, shd))
+        {
+            return false;
+        }
+        floating_shared =
+            (shg.encoding != prefill_hc_ffn::WeightEncoding::NativeQuantised) ||
+            (shu.encoding != prefill_hc_ffn::WeightEncoding::NativeQuantised) ||
+            (shd.encoding != prefill_hc_ffn::WeightEncoding::NativeQuantised);
+        const auto isQ8OrFloatPF = [](const prefill_hc_ffn::MatrixOperand &op) noexcept {
+            return op.encoding != prefill_hc_ffn::WeightEncoding::NativeQuantised ||
+                   op.quantised.codebook_id == 19;
+        };
+        shared_all_q8_or_float = isQ8OrFloatPF(shg) && isQ8OrFloatPF(shu) && isQ8OrFloatPF(shd);
+    }
+    else
+    {
+        verifier_hc_ffn::VerifierMatrixOperand shg{}, shu{}, shd{};
+        if (!exportVerifierHCFFNMatrixOperand(
+                sh.prepared_store->gemmKernel(*sh.prepared_ref_gate), sh.intermediate, H, true, false, shg, true) ||
+            !exportVerifierHCFFNMatrixOperand(
+                sh.prepared_store->gemmKernel(*sh.prepared_ref_up), sh.intermediate, H, true, false, shu, true) ||
+            !exportVerifierHCFFNMatrixOperand(
+                sh.prepared_store->gemmKernel(*sh.prepared_ref_down), H, sh.intermediate, true, false, shd, true))
+        {
+            return false;
+        }
+        floating_shared =
+            (shg.encoding != verifier_hc_ffn::WeightEncoding::NativeQuantised) ||
+            (shu.encoding != verifier_hc_ffn::WeightEncoding::NativeQuantised) ||
+            (shd.encoding != verifier_hc_ffn::WeightEncoding::NativeQuantised);
+        shared_gu_same_enc = (shg.encoding == shu.encoding);
+        const auto isQ8OrFloatGV = [](const verifier_hc_ffn::VerifierMatrixOperand &op) noexcept {
+            return op.encoding != verifier_hc_ffn::WeightEncoding::NativeQuantised ||
+                   op.quantised.codebook_id == 19;
+        };
+        shared_all_q8_or_float = isQ8OrFloatGV(shg) && isQ8OrFloatGV(shu) && isQ8OrFloatGV(shd);
+        if (!floating_shared)
+        {
+            gv_exec_masks.shared_gate = nativeQuantisedCodebookMaskBit(shg.quantised.codebook_id) |
+                                        nativeQuantisedCodebookMaskBit(shu.quantised.codebook_id);
+            gv_exec_masks.shared_down = nativeQuantisedCodebookMaskBit(shd.quantised.codebook_id);
+        }
     }
 
+    DeviceMoEWeightFormat routed_weight_format = DeviceMoEWeightFormat::NativeQuantised;
     std::uint64_t routed_gu_mask64 = 0u;
     std::uint64_t routed_dn_mask64 = 0u;
-    rocm::ResidentMoEFFNExecutionMasks gv_exec_masks{};
     DeviceMoEIntermediateShardBinding original_shard{};
     std::uint64_t base_signature = 0u;
     if (intermediate_shard_runtime)
     {
-        const auto gate_env = binding->descriptor_declaration.nativeGateUpEnvelope();
-        const auto down_env = binding->descriptor_declaration.nativeDownEnvelope();
-        routed_gu_mask64 = gate_env.execution_codebook_mask;
-        routed_dn_mask64 = down_env.execution_codebook_mask;
-        gv_exec_masks.routed_gate = gate_env.execution_codebook_mask;
-        gv_exec_masks.routed_down = down_env.execution_codebook_mask;
+        routed_weight_format = binding->format;
+        if (!deviceMoEWeightFormatIsFloating(routed_weight_format))
+        {
+            const auto gate_env = binding->descriptor_declaration.nativeGateUpEnvelope();
+            const auto down_env = binding->descriptor_declaration.nativeDownEnvelope();
+            routed_gu_mask64 = gate_env.execution_codebook_mask;
+            routed_dn_mask64 = down_env.execution_codebook_mask;
+            gv_exec_masks.routed_gate = gate_env.execution_codebook_mask;
+            gv_exec_masks.routed_down = down_env.execution_codebook_mask;
+        }
         original_shard = binding->original;
         base_signature = binding->signature;
     }
     else
     {
         const auto &ep = expert_stage->declaration();
+        bool saw_native = false;
+        bool saw_float = false;
+        DeviceMoEWeightFormat detected_float = DeviceMoEWeightFormat::NativeQuantised;
         auto scanMask = [&](const std::vector<ITensorGemm *> &engines, std::uint64_t &m64, std::uint32_t &m32) -> bool {
             for (auto *eng : engines)
             {
                 if (!eng) continue;
                 DeviceNativeQuantisedMatrixDesc qd{};
-                if (!eng->exportNativeQuantisedMatrixDesc(qd) || !qd.valid() ||
-                    !rocm::grouped_verifier::isSupportedNativeCodebook(qd.codebook_id))
-                    return false;
-                const std::uint32_t bit = nativeQuantisedCodebookMaskBit(qd.codebook_id);
-                if (bit == 0u) return false;
-                m32 |= bit;
-                m64 |= (std::uint64_t{1} << qd.codebook_id);
+                if (eng->exportNativeQuantisedMatrixDesc(qd) && qd.valid())
+                {
+                    if (saw_float || !rocm::grouped_verifier::isSupportedNativeCodebook(qd.codebook_id))
+                        return false;
+                    const std::uint32_t bit = nativeQuantisedCodebookMaskBit(qd.codebook_id);
+                    if (bit == 0u) return false;
+                    saw_native = true;
+                    m32 |= bit;
+                    m64 |= (std::uint64_t{1} << qd.codebook_id);
+                    continue;
+                }
+                ContiguousFloatingPointWeightDescriptor fd{};
+                if (eng->exportContiguousFloatingPointWeights(fd) && fd.valid())
+                {
+                    DeviceMoEWeightFormat fmt = DeviceMoEWeightFormat::NativeQuantised;
+                    if (fd.type == TensorType::FP16) fmt = DeviceMoEWeightFormat::FP16;
+                    else if (fd.type == TensorType::BF16) fmt = DeviceMoEWeightFormat::BF16;
+                    else if (fd.type == TensorType::FP32) fmt = DeviceMoEWeightFormat::FP32;
+                    else return false;
+                    if (saw_native || (saw_float && detected_float != fmt))
+                        return false;
+                    saw_float = true;
+                    detected_float = fmt;
+                    continue;
+                }
+                return false;
             }
             return true;
         };
@@ -3028,7 +3101,15 @@ bool lowerROCmMappedContinuationRegion1Impl(
             !scanMask(ep.prepared_up_gemm, routed_gu_mask64, gu32) ||
             !scanMask(ep.prepared_down_gemm, routed_dn_mask64, dn32))
             return false;
-        if (gu32 == 0u || dn32 == 0u)
+        if (saw_float)
+        {
+            routed_weight_format = detected_float;
+            routed_gu_mask64 = 0u;
+            routed_dn_mask64 = 0u;
+            gu32 = 0u;
+            dn32 = 0u;
+        }
+        else if (gu32 == 0u || dn32 == 0u)
         {
             // Dynamic residency can initialize a participant with zero initially resident experts;
             // advertise the complete codebook mask so the dynamic general entry covers all arrivals.
@@ -3041,27 +3122,12 @@ bool lowerROCmMappedContinuationRegion1Impl(
         gv_exec_masks.routed_down = dn32;
         base_signature = expert_stage->graphCaptureVariantSignature();
     }
-    gv_exec_masks.shared_gate = nativeQuantisedCodebookMaskBit(prepared_shared.gate.codebook_id) |
-                                nativeQuantisedCodebookMaskBit(prepared_shared.up.codebook_id);
-    gv_exec_masks.shared_down = nativeQuantisedCodebookMaskBit(prepared_shared.down.codebook_id);
-    if (!prefill && !rocm::fastMappedGroupedVerifierHCFFNKernelFunction(gv_exec_masks))
-        return false;
+    const bool floating_routed = deviceMoEWeightFormatIsFloating(routed_weight_format);
 
-    // Authenticate HC prefix subgraph.
-    // Grouped verifier and M=1 decode both accept DecodeEquivalentVerifier (which also admits Ordinary M=1),
-    // matching RetainedCUDAMappedGroupedVerifierHCFFNStage.
-    Qwen4ExpFullNativeHCRegion region;
-    try
-    {
-        region = Qwen4ExpHyperconnectionBuilder::describeFullNativeReadRegion(
-            graph, previous_write_node, read_node->name, Qwen4ExpHCInjectionOwnership::DiscoverInRegion,
-            prefill ? Qwen4ExpProjectionArithmetic::Ordinary
-                    : Qwen4ExpProjectionArithmetic::DecodeEquivalentVerifier);
-    }
-    catch (...)
-    {
+    // Authenticate HC prefix subgraph (supports both TwoTermQ8 and explicit floating ResidualDown).
+    VerifierHCFFNRegion region;
+    if (!discoverVerifierHCFFNReadRegion(graph, previous_write_node, read_node->name, region))
         return false;
-    }
 
     const auto *down_node = graph.getNode(region.down);
     const auto *up_node = graph.getNode(region.up);
@@ -3078,10 +3144,23 @@ bool lowerROCmMappedContinuationRegion1Impl(
 
     const auto &dp = down_stage->getParams();
     const auto &up = up_stage->getParams();
+    std::optional<HC::ResidualDown> hc_act_op;
+    if (!region.activation.empty())
+    {
+        const auto *act_node = graph.getNode(region.activation);
+        const auto *act_prim = act_node ? dynamic_cast<const HC *>(act_node->stage.get()) : nullptr;
+        const auto *rd = act_prim ? std::get_if<HC::ResidualDown>(&act_prim->getParams().operation) : nullptr;
+        if (!rd || rd->lowRank != dp.n || rd->input.byteOffset != 0 || rd->output.byteOffset != 0)
+            return false;
+        hc_act_op = *rd;
+    }
+    const bool two_term_up =
+        (up.quantized_operand_precision == QuantizedActivationOperandPrecision::TwoTermQ8 &&
+         up.hc_residual_down.has_value());
+    const bool activation_up = (!up.hc_residual_down.has_value() && hc_act_op.has_value());
     if (norm_prim->getParams().rows.capacity != rows ||
         boundary_prim->getParams().rows.capacity != rows ||
-        up.quantized_operand_precision != QuantizedActivationOperandPrecision::TwoTermQ8 ||
-        !up.hc_residual_down.has_value() ||
+        (!two_term_up && !activation_up) ||
         dp.m != rows || up.m != rows || dp.n <= 0 || (dp.n % 32) != 0 ||
         dp.k != 4 * H || up.n != 4 * H || up.k != dp.n ||
         !dp.C || !dp.c_buffer_id || !up.C || !up.c_buffer_id ||
@@ -3094,26 +3173,53 @@ bool lowerROCmMappedContinuationRegion1Impl(
         prev_write_op->block.byteOffset != 0 || prev_write_op->gateLogits.byteOffset != 0)
         return false;
 
+    bool hc_down_float = false;
+    bool hc_up_float = false;
+    bool hc_q8_or_float = true;
     auto checkHC = [&](PreparedWeightStore *store, const std::optional<PreparedWeightRef> &ref,
-                       int n, int k, bool allow_floating, bool two_term_kb1) -> bool {
+                       int n, int k, bool allow_floating, bool two_term_kb1,
+                       bool *is_float_out = nullptr, bool *is_q8_or_float_out = nullptr) -> bool {
         if (!store || !ref) return false;
         if (prefill)
         {
             prefill_hc_ffn::MatrixOperand tmp{};
-            return exportPrefillHCFFNMatrixOperand(store->gemmKernel(*ref), n, k, allow_floating, tmp);
+            if (!exportPrefillHCFFNMatrixOperand(store->gemmKernel(*ref), n, k, allow_floating, tmp))
+                return false;
+            const bool flt = (tmp.encoding != prefill_hc_ffn::WeightEncoding::NativeQuantised);
+            if (is_float_out) *is_float_out = flt;
+            if (is_q8_or_float_out) *is_q8_or_float_out = flt || (tmp.quantised.codebook_id == 19);
+            return true;
         }
         verifier_hc_ffn::VerifierMatrixOperand tmp{};
-        return exportVerifierHCFFNMatrixOperand(store->gemmKernel(*ref), n, k, allow_floating, two_term_kb1, tmp, false);
-    };
-    if (!checkHC(dp.prepared_store, dp.prepared_ref, dp.n, 4 * H, false, false) ||
-        !checkHC(up.prepared_store, up.prepared_ref, 4 * H, dp.n, false, true))
-        return false;
-    if (prefill)
-    {
-        if (!checkHC(sh.prepared_store, sh.prepared_ref_gate, sh.intermediate, H, false, false) ||
-            !checkHC(sh.prepared_store, sh.prepared_ref_up, sh.intermediate, H, false, false) ||
-            !checkHC(sh.prepared_store, sh.prepared_ref_down, H, sh.intermediate, false, false))
+        if (!exportVerifierHCFFNMatrixOperand(store->gemmKernel(*ref), n, k, allow_floating, two_term_kb1, tmp, false))
             return false;
+        const bool flt = (tmp.encoding != verifier_hc_ffn::WeightEncoding::NativeQuantised);
+        if (is_float_out) *is_float_out = flt;
+        if (is_q8_or_float_out) *is_q8_or_float_out = flt || (tmp.quantised.codebook_id == 19);
+        return true;
+    };
+    bool hc_dn_q8f = true, hc_up_q8f = true;
+    if (!checkHC(dp.prepared_store, dp.prepared_ref, dp.n, 4 * H, true, false, &hc_down_float, &hc_dn_q8f) ||
+        !checkHC(up.prepared_store, up.prepared_ref, 4 * H, dp.n, true, two_term_up, &hc_up_float, &hc_up_q8f))
+        return false;
+    hc_q8_or_float = hc_dn_q8f && hc_up_q8f;
+
+    const bool has_floating_main =
+        floating_routed || floating_shared || hc_down_float || hc_up_float || !two_term_up;
+    if (has_floating_main)
+    {
+        const bool routed_float_shard_ok =
+            floating_routed ||
+            (routed_gu_mask64 == (std::uint64_t{1} << 19) &&
+             routed_dn_mask64 == (std::uint64_t{1} << 19));
+        if (!hc_q8_or_float || !shared_all_q8_or_float || !shared_gu_same_enc || !routed_float_shard_ok)
+            return false;
+        if (!prefill && !rocm::fastMappedGroupedVerifierHCFFNShardFloatFunction(floating_routed))
+            return false;
+    }
+    else if (!prefill && !rocm::fastMappedGroupedVerifierHCFFNKernelFunction(gv_exec_masks))
+    {
+        return false;
     }
 
     std::optional<GEMMStage::Params> inj_params;
@@ -3124,10 +3230,12 @@ bool lowerROCmMappedContinuationRegion1Impl(
         if (inj_stage)
         {
             const auto &ip = inj_stage->getParams();
+            bool inj_q8f = true;
             if (ip.device_id == read_node->device && ip.m == rows && ip.n == 4 && ip.k == 4 * H &&
                 ip.A == norm_op->output.tensor && ip.C && ip.c_buffer_id &&
                 !ip.bias && !ip.bias_tensor && ip.alpha == 1.0f && ip.beta == 0.0f &&
-                checkHC(ip.prepared_store, ip.prepared_ref, 4, 4 * H, true, false))
+                checkHC(ip.prepared_store, ip.prepared_ref, 4, 4 * H, true, false, nullptr, &inj_q8f) &&
+                (!has_floating_main || inj_q8f))
             {
                 inj_params = ip;
             }
@@ -3149,6 +3257,8 @@ bool lowerROCmMappedContinuationRegion1Impl(
     std::vector<std::string> member_names{
         region.previous_write, region.branch_norm, region.down, region.up, region.read,
         router_name, shared_name, compute_name};
+    if (!region.activation.empty())
+        member_names.push_back(region.activation);
     if (!region.injection.empty())
         member_names.push_back(region.injection);
 
@@ -3303,8 +3413,10 @@ bool lowerROCmMappedContinuationRegion1Impl(
                 .branch_norm = *norm_op,
                 .injection = inj_params,
                 .hc_down = dp,
+                .hc_activation = hc_act_op,
                 .hc_up = up,
                 .read = *read_op,
+                .routed_weight_format = routed_weight_format,
                 .ticket_publish = absorbed_ticket,
                 .dispatch_pack_batch = absorbed_dispatch_batch,
                 .terminal_name = compute_name,
@@ -3337,8 +3449,12 @@ bool lowerROCmMappedContinuationRegion1Impl(
                 .branch_norm = *norm_op,
                 .injection = inj_params,
                 .hc_down = dp,
+                .hc_activation = hc_act_op,
                 .hc_up = up,
                 .read = *read_op,
+                .routed_weight_format = routed_weight_format,
+                .has_floating_main = has_floating_main,
+                .floating_shared = floating_shared,
                 .ticket_publish = absorbed_ticket,
                 .dispatch_pack_batch = absorbed_dispatch_batch,
                 .terminal_name = compute_name,

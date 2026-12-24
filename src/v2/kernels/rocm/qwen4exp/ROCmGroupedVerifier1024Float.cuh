@@ -461,7 +461,7 @@ namespace llaminar2::rocm::grouped_verifier
                         if (r_cnt > 3) { const float r3 = waveReduceSum64Float(acc3); if (lane == 0) store_fn(r_base + 3, col, r3); }
                     }
                 }
-                if (r_base + r_step < live)
+                if (can_stage)
                     workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
             }
             return;
@@ -566,8 +566,7 @@ namespace llaminar2::rocm::grouped_verifier
                         store_fn(r_base + 1, col, red1);
                 }
             }
-            if (r_base + r_step < live)
-                workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+            workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
         }
     }
 
@@ -660,8 +659,7 @@ namespace llaminar2::rocm::grouped_verifier
                     if (sc + step < c1)
                         workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
                 }
-                if (r_base + r_step < live_rows)
-                    workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
             }
             return;
         }
@@ -1389,6 +1387,263 @@ namespace llaminar2::rocm::grouped_verifier
                 }
             }
             gridBarrier1024<true>(sc.bar, grid_size, barrier_phase, true);
+        }
+    }
+
+    /**
+     * @brief 0-ULP 1024-thread fused Floating Gate + Up + SwiGLU projection over `[col_begin, col_end)`.
+     *
+     * Matches standalone BF16/FP16/FP32 Gate + Up + `swigluValue` bit-for-bit across M = 1..16
+     * while reading LDS-cached FP32 input activations ONCE for both Gate and Up weights.
+     */
+    template <int MaxRows = 2, typename EmitFn>
+    __device__ __forceinline__ void denseFloatingGateUpSwiGLU1024(
+        const void *gate_weights,
+        const void *up_weights,
+        WeightEncoding encoding,
+        int live_rows,
+        const int *src_row_map, // nullptr => identity `r_base + r`
+        int K_in,
+        const float *input_fp32,
+        int col_begin_in,
+        int col_end_in,
+        float *lds_buf, // >= 15360 floats (61,440 B)
+        EmitFn emit_fn) noexcept
+    {
+        const int tid = static_cast<int>(threadIdx.x);
+        const int K = __builtin_amdgcn_readfirstlane(K_in);
+        const int col_begin = __builtin_amdgcn_readfirstlane(col_begin_in);
+        const int col_end = __builtin_amdgcn_readfirstlane(col_end_in);
+        const int live = __builtin_amdgcn_readfirstlane(live_rows);
+        if (live <= 0 || col_begin >= col_end)
+            return;
+
+        const bool is_fp32 = (__builtin_amdgcn_readfirstlane(static_cast<int>(encoding)) ==
+                              static_cast<int>(WeightEncoding::FP32));
+        const int enc_mode = __builtin_amdgcn_readfirstlane(
+            (encoding == WeightEncoding::FP16) ? 1 : 0);
+        const auto *wg_raw = fast_cb::uniformPtr(static_cast<const std::uint8_t *>(gate_weights));
+        const auto *wu_raw = fast_cb::uniformPtr(static_cast<const std::uint8_t *>(up_weights));
+        const auto *in_base = fast_cb::uniformPtr(input_fp32);
+        const std::uint32_t w_stride_bytes =
+            is_fp32 ? (static_cast<std::uint32_t>(K) << 2u) : (static_cast<std::uint32_t>(K) << 1u);
+
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+        if (__builtin_expect(!is_fp32 && (K & 7) == 0, 1))
+        {
+            const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
+            const int lane = tid & 63;
+            const int k4 = K >> 2;
+            const int k8 = K >> 3;
+            const bool is_fp16 = (enc_mode == 1);
+            const bool can_stage = (K <= kPrefix1024LdsFloats);
+            const int r_step = __builtin_amdgcn_readfirstlane(
+                (can_stage && (2 * K <= kPrefix1024LdsFloats)) ? 2 : 1);
+            auto *lds_act4 = reinterpret_cast<float4 *>(lds_buf);
+            auto dot8 = [&](const uint4 &wu, float4 a0, float4 a1) __attribute__((always_inline)) -> float {
+                if (!is_fp16)
+                {
+                    float s = a0.x * __uint_as_float((wu.x & 0xFFFFu) << 16u);
+                    s = fmaf(a0.y, __uint_as_float(wu.x & 0xFFFF0000u), s);
+                    s = fmaf(a0.z, __uint_as_float((wu.y & 0xFFFFu) << 16u), s);
+                    s = fmaf(a0.w, __uint_as_float(wu.y & 0xFFFF0000u), s);
+                    s = fmaf(a1.x, __uint_as_float((wu.z & 0xFFFFu) << 16u), s);
+                    s = fmaf(a1.y, __uint_as_float(wu.z & 0xFFFF0000u), s);
+                    s = fmaf(a1.z, __uint_as_float((wu.w & 0xFFFFu) << 16u), s);
+                    s = fmaf(a1.w, __uint_as_float(wu.w & 0xFFFF0000u), s);
+                    return s;
+                }
+                const float2 h0 = __half22float2(*reinterpret_cast<const __half2 *>(&wu.x));
+                const float2 h1 = __half22float2(*reinterpret_cast<const __half2 *>(&wu.y));
+                const float2 h2 = __half22float2(*reinterpret_cast<const __half2 *>(&wu.z));
+                const float2 h3 = __half22float2(*reinterpret_cast<const __half2 *>(&wu.w));
+                float s = a0.x * h0.x;
+                s = fmaf(a0.y, h0.y, s); s = fmaf(a0.z, h1.x, s); s = fmaf(a0.w, h1.y, s);
+                s = fmaf(a1.x, h2.x, s); s = fmaf(a1.y, h2.y, s); s = fmaf(a1.z, h3.x, s); s = fmaf(a1.w, h3.y, s);
+                return s;
+            };
+#pragma unroll 1
+            for (int r_base = 0; r_base < live; r_base += r_step)
+            {
+                const int r_cnt = __builtin_amdgcn_readfirstlane(
+                    (live - r_base < r_step) ? (live - r_base) : r_step);
+                const int sr0 = __builtin_amdgcn_readfirstlane(src_row_map ? src_row_map[r_base] : r_base);
+                const int sr1 = (r_cnt > 1)
+                    ? __builtin_amdgcn_readfirstlane(src_row_map ? src_row_map[r_base + 1] : (r_base + 1)) : sr0;
+                if (can_stage)
+                {
+                    const auto *in0 = reinterpret_cast<const float4 *>(in_base + static_cast<std::size_t>(sr0) * static_cast<std::size_t>(K));
+                    for (int i = tid; i < k4; i += kThreads1024)
+                    {
+                        const uint4 u = fast_cb::loadG4<false>(in0 + i);
+                        lds_act4[i] = make_float4(__uint_as_float(u.x), __uint_as_float(u.y), __uint_as_float(u.z), __uint_as_float(u.w));
+                    }
+                    if (r_cnt > 1)
+                    {
+                        const auto *in1 = reinterpret_cast<const float4 *>(in_base + static_cast<std::size_t>(sr1) * static_cast<std::size_t>(K));
+                        for (int i = tid; i < k4; i += kThreads1024)
+                        {
+                            const uint4 u = fast_cb::loadG4<false>(in1 + i);
+                            lds_act4[static_cast<std::size_t>(k4) + i] = make_float4(__uint_as_float(u.x), __uint_as_float(u.y), __uint_as_float(u.z), __uint_as_float(u.w));
+                        }
+                    }
+                    workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                }
+                auto loadAct4 = [&](int r_idx, int sr, int k4_idx) __attribute__((always_inline)) -> float4 {
+                    if (can_stage)
+                        return lds_act4[static_cast<std::size_t>(r_idx) * static_cast<std::size_t>(k4) + static_cast<std::size_t>(k4_idx)];
+                    const uint4 u = fast_cb::loadG4<false>(
+                        in_base + static_cast<std::size_t>(sr) * static_cast<std::size_t>(K) + static_cast<std::size_t>(k4_idx << 2));
+                    return make_float4(__uint_as_float(u.x), __uint_as_float(u.y), __uint_as_float(u.z), __uint_as_float(u.w));
+                };
+#pragma unroll 1
+                for (int col = col_begin + wave; col < col_end; col += 16)
+                {
+                    const std::uint64_t coff = static_cast<std::uint64_t>(static_cast<std::uint32_t>(col)) *
+                                               static_cast<std::uint64_t>(w_stride_bytes);
+                    const auto rg_r = fast_cb::makeSlcBufferRsrc(wg_raw + coff);
+                    const auto ru_r = fast_cb::makeSlcBufferRsrc(wu_raw + coff);
+                    float ag0 = 0.0f, ag1 = 0.0f, au0 = 0.0f, au1 = 0.0f;
+#pragma unroll 1
+                    for (int j = lane; j < k8; j += 64)
+                    {
+                        const uint4 wg = fast_cb::loadBufSlc4(rg_r, static_cast<std::uint32_t>(j) << 4u);
+                        const uint4 wu = fast_cb::loadBufSlc4(ru_r, static_cast<std::uint32_t>(j) << 4u);
+                        const int k4_0 = j << 1;
+                        const float4 a00 = loadAct4(0, sr0, k4_0), a01 = loadAct4(0, sr0, k4_0 + 1);
+                        ag0 += dot8(wg, a00, a01);
+                        au0 += dot8(wu, a00, a01);
+                        if (r_cnt > 1)
+                        {
+                            const float4 a10 = loadAct4(1, sr1, k4_0), a11 = loadAct4(1, sr1, k4_0 + 1);
+                            ag1 += dot8(wg, a10, a11);
+                            au1 += dot8(wu, a10, a11);
+                        }
+                    }
+                    const float rg0 = waveReduceSum64Float(ag0);
+                    const float ru0 = waveReduceSum64Float(au0);
+                    if (lane == 0) emit_fn(r_base, col, rg0, ru0);
+                    if (r_cnt > 1)
+                    {
+                        const float rg1 = waveReduceSum64Float(ag1);
+                        const float ru1 = waveReduceSum64Float(au1);
+                        if (lane == 0) emit_fn(r_base + 1, col, rg1, ru1);
+                    }
+                }
+                if (can_stage)
+                    workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+            }
+            return;
+        }
+#endif
+
+        constexpr int kActCapFloats = kPrefix1024LdsFloats - 1024;
+        float *lds_red_all = lds_buf;
+        float *lds_act = lds_buf + 1024;
+        const bool can_stage_act = (K <= kActCapFloats);
+        const int r_step = __builtin_amdgcn_readfirstlane(
+            (can_stage_act && (2 * K <= kActCapFloats)) ? 2 : 1);
+
+        const int team = tid >> 8;     // 0..3 (4 cols in parallel)
+        const int lane256 = tid & 255; // 0..255
+        float *my_red = lds_red_all + team * 256;
+
+#pragma unroll 1
+        for (int r_base = 0; r_base < live; r_base += r_step)
+        {
+            const int r_cnt = __builtin_amdgcn_readfirstlane(
+                (live - r_base < r_step) ? (live - r_base) : r_step);
+            const int sr0 = __builtin_amdgcn_readfirstlane(src_row_map ? src_row_map[r_base] : r_base);
+            const int sr1 = (r_cnt > 1)
+                ? __builtin_amdgcn_readfirstlane(src_row_map ? src_row_map[r_base + 1] : (r_base + 1))
+                : sr0;
+
+            if (can_stage_act)
+            {
+                const int k4 = K >> 2;
+                const auto *in0 = reinterpret_cast<const float4 *>(
+                    in_base + static_cast<std::size_t>(sr0) * static_cast<std::size_t>(K));
+                auto *dst0 = reinterpret_cast<float4 *>(lds_act);
+                for (int i = tid; i < k4; i += kThreads1024)
+                {
+                    const uint4 u = fast_cb::loadG4<false>(in0 + i);
+                    dst0[i] = make_float4(
+                        __uint_as_float(u.x), __uint_as_float(u.y),
+                        __uint_as_float(u.z), __uint_as_float(u.w));
+                }
+                if (r_cnt > 1)
+                {
+                    const auto *in1 = reinterpret_cast<const float4 *>(
+                        in_base + static_cast<std::size_t>(sr1) * static_cast<std::size_t>(K));
+                    auto *dst1 = reinterpret_cast<float4 *>(lds_act + static_cast<std::size_t>(K));
+                    for (int i = tid; i < k4; i += kThreads1024)
+                    {
+                        const uint4 u = fast_cb::loadG4<false>(in1 + i);
+                        dst1[i] = make_float4(
+                            __uint_as_float(u.x), __uint_as_float(u.y),
+                            __uint_as_float(u.z), __uint_as_float(u.w));
+                    }
+                }
+                workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+            }
+
+            auto loadAct = [&](int r_idx, int sr, int k_idx) __attribute__((always_inline)) -> float {
+                return can_stage_act
+                    ? lds_act[r_idx * K + k_idx]
+                    : __uint_as_float(fast_cb::loadG32<false>(
+                          in_base + static_cast<std::size_t>(sr) * static_cast<std::size_t>(K) +
+                          static_cast<std::size_t>(k_idx)));
+            };
+
+#pragma unroll 1
+            for (int c_base = col_begin; c_base < col_end; c_base += 4)
+            {
+                const int col = c_base + team;
+                const bool cvalid = (col < col_end);
+                float ag0 = 0.0f, ag1 = 0.0f;
+                float au0 = 0.0f, au1 = 0.0f;
+                if (cvalid)
+                {
+                    const std::uint64_t col_off =
+                        static_cast<std::uint64_t>(static_cast<std::uint32_t>(col)) *
+                        static_cast<std::uint64_t>(w_stride_bytes);
+                    const std::uint8_t *pg = wg_raw + col_off;
+                    const std::uint8_t *pu = wu_raw + col_off;
+                    auto loadW = [&](const std::uint8_t *p, int k_idx) __attribute__((always_inline)) -> float {
+                        if (is_fp32)
+                            return __uint_as_float(fast_cb::loadG32<true>(reinterpret_cast<const float *>(p) + k_idx));
+                        return decodeFloat16WeightBits(
+                            fast_cb::loadG16<true>(reinterpret_cast<const std::uint16_t *>(p) + k_idx), enc_mode);
+                    };
+#pragma unroll 1
+                    for (int k = lane256; k < K; k += 256)
+                    {
+                        const float wg = loadW(pg, k);
+                        const float wu = loadW(pu, k);
+                        const float a0 = loadAct(0, sr0, k);
+                        ag0 += a0 * wg;
+                        au0 += a0 * wu;
+                        if (r_cnt > 1)
+                        {
+                            const float a1 = loadAct(1, sr1, k);
+                            ag1 += a1 * wg;
+                            au1 += a1 * wu;
+                        }
+                    }
+                }
+                const float rg0 = reduceFloating256Team(ag0, my_red, lane256);
+                const float ru0 = reduceFloating256Team(au0, my_red, lane256);
+                if (cvalid && lane256 == 0)
+                    emit_fn(r_base, col, rg0, ru0);
+                if (r_cnt > 1)
+                {
+                    const float rg1 = reduceFloating256Team(ag1, my_red, lane256);
+                    const float ru1 = reduceFloating256Team(au1, my_red, lane256);
+                    if (cvalid && lane256 == 0)
+                        emit_fn(r_base + 1, col, rg1, ru1);
+                }
+            }
+            workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
         }
     }
 
