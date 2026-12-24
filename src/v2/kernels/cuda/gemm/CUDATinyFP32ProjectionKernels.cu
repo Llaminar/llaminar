@@ -15,6 +15,7 @@
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
+#include "backends/cuda/CUDAHardwareMetadata.h"
 #include "CUDATinyProjectionSharedKernel.cuh"
 #include "CUDAOriginalFloatingProjectionTile.cuh"
 
@@ -1094,10 +1095,9 @@ namespace
                     if (streams_held_row(k))
                     {
                         // A failed query stays in cudaGetLastError(), which every public bridge checks after this launch.
-                        int device = 0, processors = 0;
-                        if (cudaGetDevice(&device) != cudaSuccess ||
-                            cudaDeviceGetAttribute(&processors, cudaDevAttrMultiProcessorCount, device) != cudaSuccess)
-                            return;
+                        int device = 0;
+                        if (cudaGetDevice(&device) != cudaSuccess) return;
+                        const int processors = ::llaminar2::cudaHardwareMetadata().at(device).sm_count;
                         const int live = (n + TINY_PROJECTION_STREAM_COLUMNS - 1) / TINY_PROJECTION_STREAM_COLUMNS;
                         const int resident = TINY_PROJECTION_STREAM_RESIDENTS * processors;
                         floating_tiny_block_m1_streaming_projection_kernel<WeightDtype, HalfActivation, Rows>
