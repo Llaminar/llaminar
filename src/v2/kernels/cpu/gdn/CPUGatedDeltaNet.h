@@ -413,6 +413,9 @@ namespace llaminar2
         std::vector<float> k_scratch_;        ///< Preprocessed K buffer
         std::vector<float> gate_scratch_;     ///< Gate values
         std::vector<float> beta_sig_scratch_; ///< Sigmoid of beta
+        std::vector<float> prefill_x_scratch_;          ///< Precomputed contracted epoch queries [n_heads, seq_len, d_k]
+        std::vector<float> prefill_coeff_scratch_;      ///< Precomputed epoch coefficients [n_heads, seq_len, 8]
+        std::vector<uint8_t> prefill_subnormal_flags_;  ///< Per-(head, epoch) tiny-decay risk flags
         float *shared_slots_ = nullptr; ///< Arena-owned immutable transaction payload.
         size_t shared_slot_floats_ = 0; ///< Arena-admitted immutable checkpoint/log capacity.
         int shared_rows_ = 0, shared_heads_ = 0, shared_dk_ = 0, shared_dv_ = 0;

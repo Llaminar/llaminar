@@ -13,16 +13,26 @@
 #include "execution/local_execution/graph/ComputeGraph.h"
 #include "execution/local_execution/graph/LocalMegakernelLowering.h"
 #include "kernels/KernelFactory.h"
+#include "kernels/cpu/CPUInvocationWorkspace.h"
+#include "kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.h"
+#include "kernels/cpu/gemm/CPUQ8ResidualCorrection.h"
+#include "kernels/cpu/gemm/FloatingPointGemmKernel.h"
+#include "kernels/cpu/qwen4exp/CPUQwen4ExpSIMD.h"
 #include "kernels/qwen4exp/Qwen4ExpKernels.h"
 #include "loaders/PreparedWeightStore.h"
 #include "models/qwen4exp/Qwen4ExpSequenceParallelHCPolicy.h"
 #include "tensors/Tensors.h"
 #include "tensors/TensorKernels.h"
+#include "utils/CPUFeatures.h"
 #include "utils/DebugEnv.h"
 #include "utils/Logger.h"
+#include "utils/OpenMPUtils.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cctype>
+#include <cmath>
 #include <cstring>
 #include <memory>
 #include <optional>
@@ -30,11 +40,16 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+#include <immintrin.h>
+#endif
 
 namespace llaminar2
 {
     namespace
     {
+        using cpu::native_quantised::CPUNativeQuantisedGemmKernel;
+
         Qwen4ExpSequenceParallelHCMode parseCPUSPHCMode()
         {
             return qfnSequenceParallelHCMode();
@@ -209,12 +224,163 @@ namespace llaminar2
                         dynamic_cast<const TensorBase *>(desc_.inject_params->B),
                         desc_.inject_params->n, desc_.inject_params->k, desc_.inject_params->transpose_B);
                 }
+
+                down_native_ = dynamic_cast<CPUNativeQuantisedGemmKernel *>(down_gemm_);
+                up_native_ = dynamic_cast<CPUNativeQuantisedGemmKernel *>(up_gemm_);
+                inject_native_ = dynamic_cast<CPUNativeQuantisedGemmKernel *>(inject_gemm_);
+                if (desc_.inject_params && !inject_native_)
+                {
+                    const auto *inj_b = dynamic_cast<const TensorBase *>(desc_.inject_params->B);
+                    if (inj_b && inj_b->native_type() == TensorType::FP32 &&
+                        inject_transpose_b_ &&
+                        desc_.inject_params->n == 4 &&
+                        desc_.inject_params->k == 4 * hidden_ &&
+                        desc_.inject_params->alpha == 1.0f &&
+                        desc_.inject_params->beta == 0.0f &&
+                        !desc_.inject_params->bias &&
+                        !desc_.inject_params->bias_tensor &&
+                        gemm::usesFixedTreeSkinnyFP32(desc_.inject_params->n, desc_.inject_params->k, true) &&
+                        inj_b->numel() >= static_cast<size_t>(4) * static_cast<size_t>(4 * hidden_))
+                    {
+                        inject_fp32_w_ = inj_b->data();
+                    }
+                }
+#ifdef HAVE_ONEDNN
+                if (inject_fp32_w_ && desc_.inject_params)
+                {
+                    const auto slice = computeQwen4ExpSPRowSlice(total_rows_, rank_, participants_);
+                    const int rc = slice.row_count;
+                    if (rc >= 65)
+                    {
+                        try
+                        {
+                            using dt = dnnl::memory::data_type;
+                            using tag = dnnl::memory::format_tag;
+                            auto &eng = gemm::onednn_engine();
+                            const int K = 4 * hidden_;
+                            const int N = 4;
+                            const auto wt_md = dnnl::memory::desc({K, N}, dt::f32, tag::ba);
+                            inject_onednn_wt_mem_ =
+                                dnnl::memory(wt_md, eng, const_cast<float *>(inject_fp32_w_));
+                            const int parts = std::min(4, std::max(1, rc / 65));
+                            inject_onednn_parts_.clear();
+                            inject_onednn_parts_.reserve(static_cast<size_t>(parts));
+                            int off = 0;
+                            for (int p = 0; p < parts; ++p)
+                            {
+                                const int rows_p = (rc / parts) + (p < (rc % parts) ? 1 : 0);
+                                CachedOneDNNInjectPart part;
+                                part.row_start = off;
+                                part.rows = rows_p;
+                                part.src_md = dnnl::memory::desc({rows_p, K}, dt::f32, tag::ab);
+                                part.dst_md = dnnl::memory::desc({rows_p, N}, dt::f32, tag::ab);
+                                auto pd = dnnl::matmul::primitive_desc(eng, part.src_md, wt_md, part.dst_md);
+                                part.prim = dnnl::matmul(pd);
+                                part.stream = dnnl::stream(eng);
+                                inject_onednn_parts_.push_back(std::move(part));
+                                off += rows_p;
+                            }
+                            inject_onednn_ready_ = !inject_onednn_parts_.empty();
+                        }
+                        catch (...)
+                        {
+                            inject_onednn_parts_.clear();
+                            inject_onednn_ready_ = false;
+                        }
+                    }
+                }
+#endif
+
+                const auto is_direct_q8_0 = [](const CPUNativeQuantisedGemmKernel *k) noexcept {
+                    if (!k)
+                        return false;
+                    const auto &p = k->packedWeights();
+                    return p.codebook_id == native_quantised_formats::Q8_0.codebook_id &&
+                           !p.is_superblock && !p.is_asymmetric &&
+                           p.usesSignedInt8SingleScale() && p.hasInterleavedData();
+                };
+                const size_t h = static_cast<size_t>(hidden_);
+                const size_t max_slice_floats =
+                    static_cast<size_t>(qwen4ExpSPLocalRowCapacity(total_rows_, participants_)) * h;
+                const size_t peers = static_cast<size_t>(std::max(0, participants_ - 1));
+                const bool rs_parallel = !desc_.ar_tensor || (max_slice_floats * peers >= 32u * 1024u);
+                const bool ag_parallel =
+                    static_cast<size_t>(total_rows_) * h * sizeof(float) >= 128u * 1024u;
+                const bool trunk_ag_parallel = !desc_.allgather_trunk_at_exit ||
+                    (static_cast<size_t>(total_rows_) * 4u * h * sizeof(float) >= 128u * 1024u);
+                can_in_team_collective_ =
+                    tp_ctx_ && tp_ctx_->hasFastInTeamShmemAllgather() &&
+                    rs_parallel && ag_parallel && trunk_ag_parallel &&
+                    !desc_.broadcast_last_row_at_exit;
+
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+                const bool down_ok =
+                    is_direct_q8_0(down_native_) &&
+                    desc_.down_params.k == 4 * hidden_ &&
+                    (desc_.down_params.k % 64) == 0 &&
+                    desc_.down_params.n > 0 &&
+                    (desc_.down_params.n % 64) == 0;
+                bool up_single_ktile = false;
+                if (is_direct_q8_0(up_native_))
+                {
+                    const auto &up_p = up_native_->packedWeights();
+                    const int up_workers = std::max(1, cpu::native_quantised::nativeQuantisedInvocationWorkerCount());
+                    const auto ucfg = cpu::native_quantised::serialTileConfigForPackedMatrix(
+                        up_p, cpu::native_quantised::cpuNativeQuantisedSerialEquivalentPolicyN(up_p.N),
+                        up_p.K, up_workers);
+                    up_single_ktile = !cpu::native_quantised::nativeQuantisedUsesKPartitions(ucfg.k_tiles);
+                }
+                const bool up_ok =
+                    is_direct_q8_0(up_native_) &&
+                    up_single_ktile &&
+                    desc_.up_params.quantized_operand_precision == QuantizedActivationOperandPrecision::TwoTermQ8 &&
+                    desc_.up_params.n == 4 * hidden_ &&
+                    (hidden_ % 64) == 0 &&
+                    (desc_.up_params.k % 32) == 0 &&
+                    desc_.up_params.k == desc_.down_params.n &&
+                    up_native_->packedWeights().numerical_policy == CPUProjectionNumericalPolicy::BackendNative &&
+                    (!desc_.act_op || desc_.up_params.hc_residual_down.has_value());
+                const bool inject_ok =
+                    !desc_.inject_params ||
+                    (inject_fp32_w_ != nullptr) ||
+                    (is_direct_q8_0(inject_native_) &&
+                     desc_.inject_params->k == 4 * hidden_ &&
+                     desc_.inject_params->n > 0 &&
+                     desc_.inject_params->n <= 32);
+                const bool norm_ok =
+                    (hidden_ % 256) == 0 &&
+                    (desc_.fused_write_norm ? desc_.write_norm_op.has_value()
+                                            : desc_.norm_op.has_value()) &&
+                    desc_.read_op.has_value();
+                fused_q8_avx512_eligible_ = down_ok && up_ok && inject_ok && norm_ok;
+#endif
             }
 
             std::string name() const override { return "RetainedCPUPrefillSPHC"; }
             ComputeStageType type() const override { return ComputeStageType::QWEN4EXP_RESIDUAL_READ; }
             bool isCollectiveStage() const override { return true; }
             bool requiresAllreduce() const override { return false; }
+
+            CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override
+            {
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+                if (fused_q8_avx512_eligible_ && can_in_team_collective_ &&
+                    (!inject_fp32_w_ || inject_onednn_ready_) &&
+                    activeISALevel() >= ISALevel::AVX512)
+                {
+                    return CPURetainedTeamMode::CollectiveTeam;
+                }
+#endif
+                return CPURetainedTeamMode::None;
+            }
+
+            void prepareForRetainedTeam(IDeviceContext *ctx) override
+            {
+                (void)ctx;
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+                team_prepared_ = prepareFusedBindings();
+#endif
+            }
 
             StageDumpInfo buildDumpInfoImpl() const override
             {
@@ -230,6 +396,9 @@ namespace llaminar2
             {
                 return backend == ComputeBackendType::CPU;
             }
+
+            bool isFusedQ8AVX512Eligible() const noexcept { return fused_q8_avx512_eligible_; }
+            bool canInTeamCollective() const noexcept { return can_in_team_collective_; }
 
             size_t estimatedFlops() const override { return meta_.estimated_flops; }
             size_t estimatedMemoryBytes() const override { return meta_.estimated_mem_bytes; }
@@ -253,6 +422,78 @@ namespace llaminar2
                 {
                     return false;
                 }
+
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+                if (fused_q8_avx512_eligible_ && activeISALevel() >= ISALevel::AVX512)
+                {
+                    const bool in_team = ::llaminar::v2::inLexicalWorkshare();
+                    if (in_team)
+                    {
+                        if (!team_prepared_)
+                            return false;
+                        return executeFusedQ8AVX512InTeam();
+                    }
+                    if (!prepareFusedBindings())
+                        return false;
+                    if (can_in_team_collective_)
+                    {
+                        std::atomic<bool> ok{true};
+                        OMP_LAYER_PARALLEL({
+                            if (!executeFusedQ8AVX512InTeam())
+                                ok.store(false, std::memory_order_relaxed);
+                        });
+                        if (!ok.load(std::memory_order_acquire))
+                            return false;
+                        if (inject_fp32_w_ && !inject_onednn_ready_ && desc_.inject_params && inject_gemm_ && fused_.row_count > 0)
+                        {
+                            const auto *inj_a = dynamic_cast<const TensorBase *>(desc_.inject_params->A);
+                            auto *inj_c = dynamic_cast<TensorBase *>(desc_.inject_params->C);
+                            if (!inj_a || !inj_c ||
+                                !inject_gemm_->multiply_tensor(
+                                    inj_a, inj_c, fused_.row_count, desc_.inject_params->n, desc_.inject_params->k,
+                                    inject_transpose_b_, 1.0f, 0.0f, nullptr, nullptr, -1, getWorkspace()))
+                            {
+                                LOG_ERROR("[RetainedCPUPrefillSPHCStage] fused post-team FP32 hc_inject GEMM failed");
+                                return false;
+                            }
+                        }
+                        return true;
+                    }
+                    // Non-in-team collective path (e.g. tiny M or broadcast_last_row_at_exit):
+                    // run RS outside, then ONE single OMP_LAYER_PARALLEL for all compute phases,
+                    // then FP32 inject (if needed) + AG/exit outside.
+                    if (desc_.ar_tensor)
+                    {
+                        if (!tp_ctx_->reduceScatterRowSliceFloats(
+                                desc_.ar_tensor->mutable_data(), total_rows_, hidden_))
+                        {
+                            LOG_ERROR("[RetainedCPUPrefillSPHCStage] reduceScatterRowSliceFloats failed");
+                            return false;
+                        }
+                    }
+                    std::atomic<bool> ok{true};
+                    OMP_LAYER_PARALLEL({
+                        if (!executeFusedQ8AVX512ComputeOnlyInTeam())
+                            ok.store(false, std::memory_order_relaxed);
+                    });
+                    if (!ok.load(std::memory_order_acquire))
+                        return false;
+                    if (inject_fp32_w_ && !inject_onednn_ready_ && desc_.inject_params && inject_gemm_ && fused_.row_count > 0)
+                    {
+                        const auto *inj_a = dynamic_cast<const TensorBase *>(desc_.inject_params->A);
+                        auto *inj_c = dynamic_cast<TensorBase *>(desc_.inject_params->C);
+                        if (!inj_a || !inj_c ||
+                            !inject_gemm_->multiply_tensor(
+                                inj_a, inj_c, fused_.row_count, desc_.inject_params->n, desc_.inject_params->k,
+                                inject_transpose_b_, 1.0f, 0.0f, nullptr, nullptr, -1, getWorkspace()))
+                        {
+                            LOG_ERROR("[RetainedCPUPrefillSPHCStage] fused FP32 hc_inject GEMM failed");
+                            return false;
+                        }
+                    }
+                    return executePostComputeCollectives();
+                }
+#endif
 
                 const auto slice = computeQwen4ExpSPRowSlice(total_rows_, rank_, participants_);
                 const int row_start = slice.row_start;
@@ -444,6 +685,515 @@ namespace llaminar2
             }
 
         private:
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+            struct FusedBindings
+            {
+                int row_start = 0;
+                int row_count = 0;
+                int workers = 1;
+                int down_k_tiles = 1;
+                int down_bpt = 1;
+                int inject_k_tiles = 1;
+                int inject_bpt = 1;
+                float *ar_ptr = nullptr;
+                const float *res_in = nullptr;
+                const float *blk_in = nullptr;
+                const float *gl_in = nullptr;
+                float *res_out = nullptr;
+                const float *gain_ptr = nullptr;
+                float *norm_out = nullptr;
+                float *down_out = nullptr;
+                float *act_out = nullptr;
+                float *inject_out = nullptr;
+                float *mixed_all = nullptr;
+                Q8_1Block *q8_norm = nullptr;
+                Q8_1Block *primary_q8 = nullptr;
+                Q8_1Block *residual_q8 = nullptr;
+            };
+
+            bool prepareFusedBindings()
+            {
+                using namespace cpu::native_quantised;
+                FusedBindings b{};
+                const auto slice = computeQwen4ExpSPRowSlice(total_rows_, rank_, participants_);
+                b.row_start = slice.row_start;
+                b.row_count = slice.row_count;
+                const size_t h = static_cast<size_t>(hidden_);
+                const size_t h4 = 4u * h;
+
+                if (desc_.ar_tensor)
+                    b.ar_ptr = desc_.ar_tensor->mutable_data();
+
+                if (desc_.fused_write_norm && desc_.write_norm_op)
+                {
+                    const auto &op = *desc_.write_norm_op;
+                    b.res_in = op.residual.tensor->data() + static_cast<size_t>(b.row_start) * h4;
+                    b.blk_in = op.block.tensor->data() + static_cast<size_t>(b.row_start) * h;
+                    b.gl_in = op.gateLogits.tensor->data() +
+                        (desc_.read_global_write_logits ? static_cast<size_t>(b.row_start) * 4u : 0u);
+                    b.res_out = op.output.tensor->mutable_data() + static_cast<size_t>(b.row_start) * h4;
+                    b.gain_ptr = op.gain.tensor->data();
+                    b.norm_out = op.normalized.tensor->mutable_data();
+                }
+                else
+                {
+                    if (desc_.write_op)
+                    {
+                        const auto &w = *desc_.write_op;
+                        b.res_in = w.residual.tensor->data() + static_cast<size_t>(b.row_start) * h4;
+                        b.blk_in = w.block.tensor->data() + static_cast<size_t>(b.row_start) * h;
+                        b.gl_in = w.gateLogits.tensor->data() +
+                            (desc_.read_global_write_logits ? static_cast<size_t>(b.row_start) * 4u : 0u);
+                        b.res_out = w.output.tensor->mutable_data() + static_cast<size_t>(b.row_start) * h4;
+                    }
+                    const auto &n = *desc_.norm_op;
+                    b.gain_ptr = n.gain.tensor->data();
+                    b.norm_out = n.output.tensor->mutable_data();
+                    if (!b.res_out)
+                        b.res_in = n.input.tensor->data() + static_cast<size_t>(b.row_start) * h4;
+                }
+
+                auto *down_c = dynamic_cast<TensorBase *>(desc_.down_params.C);
+                if (!down_c)
+                    return false;
+                b.down_out = down_c->mutable_data();
+                if (desc_.up_params.hc_residual_down && desc_.up_params.hc_residual_down->activated)
+                    b.act_out = desc_.up_params.hc_residual_down->activated->mutable_data();
+                else
+                    b.act_out = b.down_out;
+
+                if (desc_.inject_params)
+                {
+                    auto *inj_c = dynamic_cast<TensorBase *>(desc_.inject_params->C);
+                    if (!inj_c)
+                        return false;
+                    b.inject_out = inj_c->mutable_data();
+                }
+                b.mixed_all = desc_.read_op->output.tensor->mutable_data();
+                if (!b.norm_out || !b.down_out || !b.act_out || !b.mixed_all)
+                    return false;
+
+                auto *ws = getWorkspace();
+                if (!ws)
+                    return false;
+                const int k_down = desc_.down_params.k;
+                const int k_up = desc_.up_params.k;
+                if (b.row_count > 0)
+                {
+                    auto q8_span = CPUInvocationWorkspace::require<Q8_1Block>(
+                        ws, kCPUProjectionQ8, cpuProjectionQ8Blocks(b.row_count, k_down));
+                    auto res_q8_span = CPUInvocationWorkspace::require<Q8_1Block>(
+                        ws, kCPUProjectionResidualQ8, cpuProjectionQ8Blocks(b.row_count, k_up));
+                    b.q8_norm = q8_span.data();
+                    b.primary_q8 = q8_span.data();
+                    b.residual_q8 = res_q8_span.data();
+                }
+
+                b.workers = std::max(1, nativeQuantisedInvocationWorkerCount());
+                const auto &dp = down_native_->packedWeights();
+                const auto dcfg = serialTileConfigForPackedMatrix(
+                    dp, cpuNativeQuantisedSerialEquivalentPolicyN(dp.N), dp.K, b.workers);
+                b.down_k_tiles = nativeQuantisedUsesKPartitions(dcfg.k_tiles) ? dcfg.k_tiles : 1;
+                b.down_bpt = (dp.blocks_per_row + b.down_k_tiles - 1) / b.down_k_tiles;
+                if (inject_native_)
+                {
+                    const auto &ip = inject_native_->packedWeights();
+                    const auto icfg = serialTileConfigForPackedMatrix(
+                        ip, cpuNativeQuantisedSerialEquivalentPolicyN(ip.N), ip.K, b.workers);
+                    b.inject_k_tiles = nativeQuantisedUsesKPartitions(icfg.k_tiles) ? icfg.k_tiles : 1;
+                    b.inject_bpt = (ip.blocks_per_row + b.inject_k_tiles - 1) / b.inject_k_tiles;
+                }
+                fused_ = b;
+                two_term_failed_.store(false, std::memory_order_relaxed);
+                return true;
+            }
+
+            bool executeFusedQ8AVX512ComputeOnlyInTeam() noexcept
+            {
+                using namespace cpu::native_quantised;
+                const auto &b = fused_;
+                if (b.row_count <= 0)
+                    return true;
+
+                const int rc = b.row_count;
+                const int H = hidden_;
+                const size_t h = static_cast<size_t>(H);
+                const size_t h4 = 4u * h;
+                const int bpr_branch = H / 32;
+                const int bpr_down = 4 * bpr_branch;
+                const auto &down_packed = down_native_->packedWeights();
+                const auto &up_packed = up_native_->packedWeights();
+                const int n_down = down_packed.N;
+                const int down_chunks = n_down / 64;
+                const int k_up = up_packed.K;
+                const int bpr_up = up_packed.blocks_per_row;
+                const float eps = desc_.fused_write_norm ? desc_.write_norm_op->epsilon : desc_.norm_op->epsilon;
+
+                // Phase 2: Fused ResidualWrite + BranchRMSNorm + inline Q8_1 quantization
+                // while each 2048-float branch is hot in private L1d (eliminates 7.18 MB DRAM read).
+                const int total_branches = rc * 4;
+#pragma omp for schedule(static)
+                for (int task = 0; task < total_branches; ++task)
+                {
+                    const int row = task >> 2;
+                    const int br = task & 3;
+                    const size_t base = static_cast<size_t>(task) * h;
+                    float *norm_dst = b.norm_out + base;
+                    const float *gain = b.gain_ptr + static_cast<size_t>(br) * h;
+                    if (b.res_out && b.blk_in && b.gl_in)
+                    {
+                        const float x = b.gl_in[task] * 0.25f;
+                        const float gate = 2.0f * (1.0f / (1.0f + std::exp(-x)));
+                        qwen4exp::cpu_detail::residualWriteAndNormalizeBranch(
+                            H, eps, gate,
+                            b.res_in + base,
+                            b.blk_in + static_cast<size_t>(row) * h,
+                            gain,
+                            b.res_out + base,
+                            norm_dst,
+                            16);
+                    }
+                    else
+                    {
+                        qwen4exp::cpu_detail::normalizeBranch(
+                            H, eps, b.res_in + base, gain, norm_dst, 16);
+                    }
+                    Q8_1Block *q8_dst =
+                        b.q8_norm + static_cast<size_t>(row) * static_cast<size_t>(bpr_down) +
+                        static_cast<size_t>(br) * static_cast<size_t>(bpr_branch);
+                    for (int blk = 0; blk < bpr_branch; blk += 2)
+                    {
+                        quantizeTwoActivationBlocks(
+                            norm_dst + static_cast<size_t>(blk) * 32u,
+                            q8_dst[blk],
+                            q8_dst[blk + 1],
+                            down_packed.numerical_policy);
+                    }
+                }
+                // Implicit barrier publishes q8_norm and norm_out.
+
+                // Phase 3: Fused hc_down + hc_inject (6-row 2z AVX-512 with in-register k_tiles folding).
+                // Eliminates 1.57 MB K-partial DRAM round-trip, reduction barrier, and separate hc_inject launch.
+                const int row_tiles6 = (rc + 5) / 6;
+                const int has_inject = (inject_native_ && b.inject_out) ? 1 : 0;
+                const int total_proj_chunks = down_chunks + has_inject;
+                const int total_down_tasks = total_proj_chunks * row_tiles6;
+#pragma omp for schedule(static)
+                for (int task = 0; task < total_down_tasks; ++task)
+                {
+                    const int chunk_idx = task / row_tiles6;
+                    const int rt = task % row_tiles6;
+                    const int r0 = rt * 6;
+                    const int live = std::min(6, rc - r0);
+                    const Q8_1Block *rq[6];
+                    for (int rr = 0; rr < 6; ++rr)
+                    {
+                        const int r = r0 + std::min(rr, live - 1);
+                        rq[rr] = b.q8_norm + static_cast<size_t>(r) * static_cast<size_t>(bpr_down);
+                    }
+
+                    const bool is_inject = (chunk_idx >= down_chunks);
+                    const auto &packed = is_inject ? inject_native_->packedWeights() : down_packed;
+                    const int phys_chunk = is_inject ? 0 : chunk_idx;
+                    const int cols = is_inject ? packed.N : 64;
+                    const int k_tiles = is_inject ? b.inject_k_tiles : b.down_k_tiles;
+                    const int bpt = is_inject ? b.inject_bpt : b.down_bpt;
+                    const int k_blocks = packed.blocks_per_row;
+                    float *dst_base = is_inject ? b.inject_out : b.down_out;
+                    const int ldc = is_inject ? packed.N : n_down;
+                    const int col_off = is_inject ? 0 : (chunk_idx * 64);
+
+                    alignas(64) float acc[6][64];
+                    alignas(64) float part[6][64];
+                    const int vec_cols = (cols <= 16) ? 16 : (cols <= 32 ? 32 : 64);
+                    for (int kt = 0; kt < k_tiles; ++kt)
+                    {
+                        const int kb_start = (k_tiles <= 1) ? 0 : orderedKTileBegin(kt, bpt, k_blocks);
+                        const int kb_end = (k_tiles <= 1) ? k_blocks : std::min(kb_start + bpt, k_blocks);
+                        float (*dst_tile)[64] = (kt == 0) ? acc : part;
+                        if (kb_start < kb_end)
+                        {
+                            gemm_6row_unsigned_int8_2z_direct(
+                                packed, rq[0], rq[1], rq[2], rq[3], rq[4], rq[5],
+                                dst_tile[0], dst_tile[1], dst_tile[2],
+                                dst_tile[3], dst_tile[4], dst_tile[5],
+                                phys_chunk, kb_start, kb_end, cols);
+                        }
+                        else
+                        {
+                            for (int rr = 0; rr < live; ++rr)
+                                std::memset(dst_tile[rr], 0, static_cast<size_t>(vec_cols) * sizeof(float));
+                        }
+                        if (kt > 0)
+                        {
+                            const bool ordered =
+                                (packed.numerical_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert);
+                            for (int rr = 0; rr < live; ++rr)
+                            {
+                                for (int c = 0; c < vec_cols; c += 16)
+                                {
+                                    const __m512 a_v = _mm512_load_ps(acc[rr] + c);
+                                    const __m512 p_v = _mm512_load_ps(part[rr] + c);
+                                    _mm512_store_ps(acc[rr] + c,
+                                        ordered ? addOrderedAVX512(a_v, p_v) : _mm512_add_ps(a_v, p_v));
+                                }
+                            }
+                        }
+                    }
+                    for (int rr = 0; rr < live; ++rr)
+                    {
+                        std::memcpy(
+                            dst_base + static_cast<size_t>(r0 + rr) * static_cast<size_t>(ldc) + col_off,
+                            acc[rr],
+                            static_cast<size_t>(cols) * sizeof(float));
+                    }
+                }
+                // Implicit barrier publishes down_out & inject_out; q8_norm is now dead and reused below.
+
+                // Phase 4: In-team HC /4 SiLU activation + TwoTermQ8 primary/residual quantization.
+                const bool do_hc_act = desc_.up_params.hc_residual_down.has_value() || desc_.act_op.has_value();
+#pragma omp for schedule(static)
+                for (int row = 0; row < rc; ++row)
+                {
+                    const size_t base = static_cast<size_t>(row) * static_cast<size_t>(k_up);
+                    const float *src_fp32 = b.down_out + base;
+                    if (do_hc_act)
+                    {
+                        qwen4exp::cpu_detail::residualDownChannels(
+                            b.down_out + base, b.act_out + base, 0, k_up, 16);
+                        src_fp32 = b.act_out + base;
+                    }
+                    bool row_failed = false;
+                    for (int blk = 0; blk < bpr_up; ++blk)
+                    {
+                        const size_t off = static_cast<size_t>(row) * static_cast<size_t>(bpr_up) +
+                                           static_cast<size_t>(blk);
+                        if (!quantizeTwoTermQ8BlockChecked(
+                                src_fp32 + static_cast<size_t>(blk) * 32u,
+                                b.primary_q8[off],
+                                b.residual_q8[off],
+                                up_packed.numerical_policy,
+                                true))
+                        {
+                            row_failed = true;
+                        }
+                    }
+                    if (row_failed)
+                        two_term_failed_.store(true, std::memory_order_relaxed);
+                }
+                // Implicit barrier publishes primary_q8, residual_q8, and two_term_failed_.
+                if (two_term_failed_.load(std::memory_order_relaxed))
+                    return false;
+
+                // Phase 5: Fused hc_up (TwoTermQ8) + residualRead in a 3 KiB L1d stack tile,
+                // overlapped concurrently with bit-exact cached oneDNN hc_inject on 1..4 workers
+                // (all sub-chunks >= 65 rows -> 0-ULP identical to run_onednn_fp32_matmul, zero extra OMP fork).
+                const int branch_chunks = H / 64;
+                const int tiles3 = (rc + 2) / 3;
+                const int total_up_tasks = branch_chunks * tiles3;
+                const __m512 vquarter = _mm512_set1_ps(0.25f);
+                const int tid = omp_get_thread_num();
+                const int nt = std::max(1, omp_get_num_threads());
+                const int inject_parts =
+#ifdef HAVE_ONEDNN
+                    (inject_onednn_ready_ && b.inject_out) ? static_cast<int>(inject_onednn_parts_.size()) : 0;
+#else
+                    0;
+#endif
+                const bool concurrent_inject = (inject_parts > 0) && (nt >= inject_parts + 4);
+                const int up_workers = concurrent_inject ? (nt - inject_parts) : nt;
+                const int up_tid = concurrent_inject ? (tid - inject_parts) : tid;
+
+                if (concurrent_inject && tid < inject_parts)
+                {
+#ifdef HAVE_ONEDNN
+                    executeCachedOneDNNInjectPart(tid, b.norm_out, b.inject_out);
+#endif
+                }
+                else
+                {
+                    const int task_begin = (total_up_tasks * up_tid) / up_workers;
+                    const int task_end = (total_up_tasks * (up_tid + 1)) / up_workers;
+                    for (int task = task_begin; task < task_end; ++task)
+                    {
+                        const int c = task / tiles3;
+                        const int row = (task % tiles3) * 3;
+                        const int live = std::min(3, rc - row);
+                        const Q8_1Block *p0 = b.primary_q8 + static_cast<size_t>(row) * static_cast<size_t>(bpr_up);
+                        const Q8_1Block *r0 = b.residual_q8 + static_cast<size_t>(row) * static_cast<size_t>(bpr_up);
+                        alignas(64) float gate[3][4][64];
+                        for (int br = 0; br < 4; ++br)
+                        {
+                            const int phys_chunk = br * branch_chunks + c;
+                            if (live == 3)
+                            {
+                                gemm_6row_unsigned_int8_2z_sum_pairs(
+                                    up_packed,
+                                    p0, r0,
+                                    p0 + bpr_up, r0 + bpr_up,
+                                    p0 + 2 * bpr_up, r0 + 2 * bpr_up,
+                                    gate[0][br], gate[1][br], gate[2][br],
+                                    phys_chunk, 0, bpr_up);
+                            }
+                            else if (live == 2)
+                            {
+                                gemm_4row_non_nibble_2z_chunk<true>(
+                                    up_packed,
+                                    p0, r0,
+                                    p0 + bpr_up, r0 + bpr_up,
+                                    gate[0][br], nullptr, gate[1][br], nullptr,
+                                    phys_chunk, 0, bpr_up, false);
+                            }
+                            else
+                            {
+                                gemm_2row_non_nibble_chunk<true>(
+                                    up_packed, p0, r0,
+                                    gate[0][br], nullptr,
+                                    phys_chunk, 0, bpr_up, false, 64, -1);
+                            }
+                        }
+                        const int col_off = c * 64;
+                        for (int rr = 0; rr < live; ++rr)
+                        {
+                            const size_t nbase = static_cast<size_t>(row + rr) * h4 + static_cast<size_t>(col_off);
+                            float *out_row =
+                                b.mixed_all + static_cast<size_t>(b.row_start + row + rr) * h +
+                                static_cast<size_t>(col_off);
+                            for (int ch = 0; ch < 64; ch += 16)
+                            {
+                                __m512 sum = _mm512_setzero_ps();
+                                for (int br = 0; br < 4; ++br)
+                                {
+                                    sum = _mm512_fmadd_ps(
+                                        qwen4exp::cpu_detail::sigmoid(_mm512_load_ps(gate[rr][br] + ch)),
+                                        _mm512_loadu_ps(b.norm_out + nbase + static_cast<size_t>(br) * h + ch),
+                                        sum);
+                                }
+                                _mm512_storeu_ps(out_row + ch, _mm512_mul_ps(sum, vquarter));
+                            }
+                        }
+                    }
+                }
+#pragma omp barrier
+#ifdef HAVE_ONEDNN
+                if (inject_parts > 0 && !concurrent_inject)
+                {
+                    for (int part = tid; part < inject_parts; part += nt)
+                        executeCachedOneDNNInjectPart(part, b.norm_out, b.inject_out);
+#pragma omp barrier
+                }
+#endif
+                return true;
+            }
+
+            bool executeFusedQ8AVX512InTeam() noexcept
+            {
+                const auto &b = fused_;
+                if (b.ar_ptr)
+                {
+                    if (!tp_ctx_->reduceScatterRowSliceFloats(b.ar_ptr, total_rows_, hidden_))
+                        return false;
+                }
+                if (!executeFusedQ8AVX512ComputeOnlyInTeam())
+                    return false;
+                if (!tp_ctx_->allgatherRowSlicesFloats(b.mixed_all, total_rows_, hidden_))
+                    return false;
+                if (desc_.allgather_trunk_at_exit)
+                {
+                    float *trunk = nullptr;
+                    if (desc_.fused_write_norm && desc_.write_norm_op)
+                        trunk = desc_.write_norm_op->output.tensor->mutable_data();
+                    else if (desc_.write_op)
+                        trunk = desc_.write_op->output.tensor->mutable_data();
+                    if (!trunk || !tp_ctx_->allgatherRowSlicesFloats(trunk, total_rows_, 4 * hidden_))
+                        return false;
+                }
+                return true;
+            }
+
+            bool executePostComputeCollectives()
+            {
+                const size_t h4 = 4u * static_cast<size_t>(hidden_);
+                if (!tp_ctx_->allgatherRowSlicesFloats(fused_.mixed_all, total_rows_, hidden_))
+                {
+                    LOG_ERROR("[RetainedCPUPrefillSPHCStage] allgatherRowSlicesFloats failed");
+                    return false;
+                }
+                if (desc_.allgather_trunk_at_exit)
+                {
+                    float *trunk = nullptr;
+                    if (desc_.fused_write_norm && desc_.write_norm_op)
+                        trunk = desc_.write_norm_op->output.tensor->mutable_data();
+                    else if (desc_.write_op)
+                        trunk = desc_.write_op->output.tensor->mutable_data();
+                    if (!trunk || !tp_ctx_->allgatherRowSlicesFloats(trunk, total_rows_, 4 * hidden_))
+                    {
+                        LOG_ERROR("[RetainedCPUPrefillSPHCStage] terminal trunk allgatherRowSlicesFloats failed");
+                        return false;
+                    }
+                }
+                if (desc_.broadcast_last_row_at_exit && desc_.inject_params)
+                {
+                    const auto last = locateQwen4ExpSPLastRow(total_rows_, participants_);
+                    float *trunk = nullptr;
+                    if (desc_.fused_write_norm && desc_.write_norm_op)
+                        trunk = desc_.write_norm_op->output.tensor->mutable_data();
+                    else if (desc_.write_op)
+                        trunk = desc_.write_op->output.tensor->mutable_data();
+                    auto *wl_tensor = dynamic_cast<TensorBase *>(desc_.inject_params->C);
+                    if (!trunk || !wl_tensor)
+                        return false;
+                    float *wl = wl_tensor->mutable_data();
+                    const size_t last_global = static_cast<size_t>(total_rows_ - 1);
+                    if (rank_ == last.owner_rank && last.local_row != total_rows_ - 1)
+                    {
+                        std::memcpy(
+                            wl + last_global * 4u,
+                            wl + static_cast<size_t>(last.local_row) * 4u,
+                            4u * sizeof(float));
+                    }
+                    if (!tp_ctx_->broadcastFloats(trunk + last_global * h4, h4, last.owner_rank) ||
+                        !tp_ctx_->broadcastFloats(wl + last_global * 4u, 4u, last.owner_rank))
+                    {
+                        LOG_ERROR("[RetainedCPUPrefillSPHCStage] terminal last-row broadcast failed");
+                        return false;
+                    }
+                }
+                return true;
+            }
+#endif
+
+#ifdef HAVE_ONEDNN
+            struct CachedOneDNNInjectPart
+            {
+                int row_start = 0;
+                int rows = 0;
+                dnnl::memory::desc src_md;
+                dnnl::memory::desc dst_md;
+                dnnl::matmul prim;
+                dnnl::stream stream;
+            };
+
+            void executeCachedOneDNNInjectPart(int part_idx, const float *norm_out, float *inject_out) const noexcept
+            {
+                const auto &part = inject_onednn_parts_[static_cast<size_t>(part_idx)];
+                auto &eng = gemm::onednn_engine();
+                const size_t h4 = 4u * static_cast<size_t>(hidden_);
+                dnnl::memory src_mem(
+                    part.src_md, eng,
+                    const_cast<float *>(norm_out + static_cast<size_t>(part.row_start) * h4));
+                dnnl::memory dst_mem(
+                    part.dst_md, eng,
+                    inject_out + static_cast<size_t>(part.row_start) * 4u);
+                part.prim.execute(
+                    const_cast<dnnl::stream &>(part.stream),
+                    {{DNNL_ARG_SRC, src_mem},
+                     {DNNL_ARG_WEIGHTS, inject_onednn_wt_mem_},
+                     {DNNL_ARG_DST, dst_mem}});
+                const_cast<dnnl::stream &>(part.stream).wait();
+            }
+#endif
+
             static ITensorGemm *resolveGemm(const GEMMStage::Params &p)
             {
                 if (!p.prepared_store || !p.prepared_ref.has_value())
@@ -464,9 +1214,25 @@ namespace llaminar2
             ITensorGemm *down_gemm_ = nullptr;
             ITensorGemm *up_gemm_ = nullptr;
             ITensorGemm *inject_gemm_ = nullptr;
+            CPUNativeQuantisedGemmKernel *down_native_ = nullptr;
+            CPUNativeQuantisedGemmKernel *up_native_ = nullptr;
+            CPUNativeQuantisedGemmKernel *inject_native_ = nullptr;
+            const float *inject_fp32_w_ = nullptr;
+            bool inject_onednn_ready_ = false;
+#ifdef HAVE_ONEDNN
+            dnnl::memory inject_onednn_wt_mem_;
+            std::vector<CachedOneDNNInjectPart> inject_onednn_parts_;
+#endif
             bool down_transpose_b_ = false;
             bool up_transpose_b_ = false;
             bool inject_transpose_b_ = false;
+            bool can_in_team_collective_ = false;
+            bool fused_q8_avx512_eligible_ = false;
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+            FusedBindings fused_{};
+            bool team_prepared_ = false;
+            std::atomic<bool> two_term_failed_{false};
+#endif
         };
 
         std::optional<int> parseLayerPrefixIndex(const std::string &name) noexcept
@@ -798,7 +1564,9 @@ namespace llaminar2
             return false;
 
         const auto order = graph.getExecutionOrder();
-        const int start_layer = (cfg.ple_layer >= 0) ? (cfg.ple_layer + 1) : cfg.first_layer;
+        // PLE sits at the start of cfg.ple_layer (before layer{ple}_hc_attn_branch_norm), so
+        // starting SP-HC at cfg.ple_layer safely lowers layer{ple}_attn_norm and layer{ple}_ffn_norm too.
+        const int start_layer = (cfg.ple_layer >= 0) ? cfg.ple_layer : cfg.first_layer;
         if (start_layer >= cfg.last_layer_exclusive)
             return false;
 
@@ -921,6 +1689,8 @@ namespace llaminar2
 
         // Atomically contract each discovered HC site (+ its optional upstream TPAllreduceStage).
         int lowered_count = 0;
+        int fused_q8_count = 0;
+        int collective_team_count = 0;
         for (auto &site : sites)
         {
             std::vector<std::string> members;
@@ -950,6 +1720,10 @@ namespace llaminar2
                 cfg.hidden,
                 std::move(site),
                 std::move(meta));
+            if (replacement->isFusedQ8AVX512Eligible())
+                ++fused_q8_count;
+            if (replacement->cpuRetainedTeamMode() == IComputeStage::CPURetainedTeamMode::CollectiveTeam)
+                ++collective_team_count;
 
             const std::unordered_set<std::string> member_set(members.begin(), members.end());
             const auto addDepIfMissing = [&](const std::string &dst, const std::string &src) {
@@ -995,8 +1769,748 @@ namespace llaminar2
         LOG_INFO("[RetainedCPUPrefillSPHCStage] Lowered " << lowered_count
                  << " CPU Sequence-Parallel HC prefill sites (M=" << cfg.bucket_rows
                  << ", TP=" << cfg.tp_ctx->degree()
+                 << ", fused_q8=" << fused_q8_count
+                 << ", collective_team=" << collective_team_count
                  << ", start_layer=" << start_layer
                  << ", exit=" << (ends_with_output_hc ? "output_hc" : "trimmed_last_row_broadcast") << ")");
         return lowered_count > 0;
+    }
+
+    namespace
+    {
+        struct CPUPrefillPLESiteDesc
+        {
+            GEMMStage::Params key_params;
+            GEMMStage::Params val_params;
+            Qwen4ExpPrimitiveStage::BranchRMSNorm key_norm_op;
+            Qwen4ExpPrimitiveStage::BranchRMSNorm query_norm_op;
+            Qwen4ExpPrimitiveStage::PLEGate gate_op;
+            Qwen4ExpPrimitiveStage::BranchRMSNorm conv_norm_op;
+            Qwen4ExpPrimitiveStage::PLEConv conv_op;
+            bool skip_trunk_allgather = false;
+        };
+
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+        static inline __m128 pleHsum16x4ExactTreeAVX512(
+            __m512 v0, __m512 v1, __m512 v2, __m512 v3) noexcept
+        {
+            const __m256 a0 = _mm256_add_ps(_mm512_castps512_ps256(v0), _mm512_extractf32x8_ps(v0, 1));
+            const __m256 a1 = _mm256_add_ps(_mm512_castps512_ps256(v1), _mm512_extractf32x8_ps(v1, 1));
+            const __m256 a2 = _mm256_add_ps(_mm512_castps512_ps256(v2), _mm512_extractf32x8_ps(v2, 1));
+            const __m256 a3 = _mm256_add_ps(_mm512_castps512_ps256(v3), _mm512_extractf32x8_ps(v3, 1));
+            __m128 b0 = _mm_add_ps(_mm256_castps256_ps128(a0), _mm256_extractf128_ps(a0, 1));
+            __m128 b1 = _mm_add_ps(_mm256_castps256_ps128(a1), _mm256_extractf128_ps(a1, 1));
+            __m128 b2 = _mm_add_ps(_mm256_castps256_ps128(a2), _mm256_extractf128_ps(a2, 1));
+            __m128 b3 = _mm_add_ps(_mm256_castps256_ps128(a3), _mm256_extractf128_ps(a3, 1));
+            _MM_TRANSPOSE4_PS(b0, b1, b2, b3);
+            return _mm_add_ps(_mm_add_ps(b0, b2), _mm_add_ps(b1, b3));
+        }
+
+        // Column-outer 4x4 BF16 GEMM helper: packs 4 BF16 columns ONCE into 32 KiB L2-hot
+        // contiguous FP32 b_panel, then sweeps all m_tiles purely from L3-resident a_packed
+        // (reads 41.9 MB ple_key + ple_value weights from DRAM exactly ONCE instead of 55x).
+        static inline void pleBf16ColBlock4SweepAVX512(
+            const float *a_packed,
+            const uint16_t *weight_bf16_4cols,
+            float *out_base,
+            int out_stride,
+            int col0,
+            int row_count,
+            int m_tiles,
+            int k_steps,
+            size_t k_stride) noexcept
+        {
+            constexpr int kLanes = 256;
+            constexpr int kMaxKSteps = 16;
+            static constexpr int kTreeOrder16[16] = {
+                0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
+            alignas(64) float b_panel[16 * kMaxKSteps * 64];
+            alignas(64) float fold_stack[4][4][4][16];
+
+            for (int step_idx = 0; step_idx < 16; ++step_idx)
+            {
+                const int lo = kTreeOrder16[step_idx] * 16;
+                for (int step = 0; step < k_steps; ++step)
+                {
+                    const size_t off = static_cast<size_t>(lo) + static_cast<size_t>(step) * kLanes;
+                    float *dst = b_panel + (static_cast<size_t>(step_idx) * static_cast<size_t>(k_steps) +
+                                            static_cast<size_t>(step)) * 64u;
+                    for (int c = 0; c < 4; ++c)
+                    {
+                        const __m256i raw = _mm256_loadu_si256(
+                            reinterpret_cast<const __m256i *>(
+                                weight_bf16_4cols + static_cast<size_t>(c) * k_stride + off));
+                        const __m512 w = _mm512_castsi512_ps(
+                            _mm512_slli_epi32(_mm512_cvtepu16_epi32(raw), 16));
+                        _mm512_store_ps(dst + c * 16, w);
+                    }
+                }
+            }
+
+            const size_t a_tile_floats = static_cast<size_t>(16) * static_cast<size_t>(k_steps) * 64u;
+            for (int mt = 0; mt < m_tiles; ++mt)
+            {
+                const int r0 = mt * 4;
+                const int live = std::min(4, row_count - r0);
+                const float *ap = a_packed + static_cast<size_t>(mt) * a_tile_floats;
+
+                for (int step_idx = 0; step_idx < 16; ++step_idx)
+                {
+                    const int fold_levels = __builtin_ctz(~static_cast<unsigned>(step_idx));
+                    const float *ap_s = ap + static_cast<size_t>(step_idx) * static_cast<size_t>(k_steps) * 64u;
+                    const float *bp_s = b_panel + static_cast<size_t>(step_idx) * static_cast<size_t>(k_steps) * 64u;
+                    __m512 acc[4][4];
+#pragma GCC unroll 4
+                    for (int r = 0; r < 4; ++r)
+#pragma GCC unroll 4
+                        for (int c = 0; c < 4; ++c)
+                            acc[r][c] = _mm512_setzero_ps();
+                    for (int step = 0; step < k_steps; ++step)
+                    {
+                        const float *ac = ap_s + static_cast<size_t>(step) * 64u;
+                        const float *bc = bp_s + static_cast<size_t>(step) * 64u;
+                        const __m512 a0 = _mm512_load_ps(ac + 0);
+                        const __m512 a1 = _mm512_load_ps(ac + 16);
+                        const __m512 a2 = _mm512_load_ps(ac + 32);
+                        const __m512 a3 = _mm512_load_ps(ac + 48);
+#pragma GCC unroll 4
+                        for (int c = 0; c < 4; ++c)
+                        {
+                            const __m512 w = _mm512_load_ps(bc + c * 16);
+                            acc[0][c] = _mm512_fmadd_ps(a0, w, acc[0][c]);
+                            acc[1][c] = _mm512_fmadd_ps(a1, w, acc[1][c]);
+                            acc[2][c] = _mm512_fmadd_ps(a2, w, acc[2][c]);
+                            acc[3][c] = _mm512_fmadd_ps(a3, w, acc[3][c]);
+                        }
+                    }
+                    if (fold_levels < 4)
+                    {
+#pragma GCC unroll 4
+                        for (int r = 0; r < 4; ++r)
+#pragma GCC unroll 4
+                            for (int c = 0; c < 4; ++c)
+                            {
+                                __m512 cur = acc[r][c];
+                                for (int lvl = 0; lvl < fold_levels; ++lvl)
+                                    cur = _mm512_add_ps(_mm512_load_ps(fold_stack[lvl][r][c]), cur);
+                                _mm512_store_ps(fold_stack[fold_levels][r][c], cur);
+                            }
+                    }
+                    else
+                    {
+                        for (int r = 0; r < live; ++r)
+                        {
+                            __m512 s[4];
+#pragma GCC unroll 4
+                            for (int c = 0; c < 4; ++c)
+                            {
+                                __m512 cur = acc[r][c];
+                                cur = _mm512_add_ps(_mm512_load_ps(fold_stack[0][r][c]), cur);
+                                cur = _mm512_add_ps(_mm512_load_ps(fold_stack[1][r][c]), cur);
+                                cur = _mm512_add_ps(_mm512_load_ps(fold_stack[2][r][c]), cur);
+                                cur = _mm512_add_ps(_mm512_load_ps(fold_stack[3][r][c]), cur);
+                                s[c] = cur;
+                            }
+                            _mm_storeu_ps(
+                                out_base + static_cast<size_t>(r0 + r) * static_cast<size_t>(out_stride) + col0,
+                                pleHsum16x4ExactTreeAVX512(s[0], s[1], s[2], s[3]));
+                        }
+                    }
+                }
+            }
+        }
+#endif
+
+        class RetainedCPUPrefillSPPLEStage final : public IComputeStage, public IWorkspaceConsumerStage
+        {
+        public:
+            RetainedCPUPrefillSPPLEStage(
+                DeviceId device,
+                ITPContext *tp_ctx,
+                int rank,
+                int participants,
+                int total_rows,
+                int hidden,
+                CPUPrefillPLESiteDesc desc,
+                ContractedCPUSPHCMetadata meta)
+                : IComputeStage(device),
+                  tp_ctx_(tp_ctx),
+                  rank_(rank),
+                  participants_(participants),
+                  total_rows_(total_rows),
+                  hidden_(hidden),
+                  desc_(std::move(desc)),
+                  meta_(std::move(meta))
+            {
+                qwen4exp_kernels_ = llaminar::v2::kernels::KernelFactory::createQwen4Exp(device);
+                key_gemm_ = resolveGemm(desc_.key_params);
+                val_gemm_ = resolveGemm(desc_.val_params);
+                key_transpose_b_ = effectiveTransposeBForFloatingWeight(
+                    dynamic_cast<const TensorBase *>(desc_.key_params.B),
+                    desc_.key_params.n, desc_.key_params.k, desc_.key_params.transpose_B);
+                val_transpose_b_ = effectiveTransposeBForFloatingWeight(
+                    dynamic_cast<const TensorBase *>(desc_.val_params.B),
+                    desc_.val_params.n, desc_.val_params.k, desc_.val_params.transpose_B);
+                const auto *kb = dynamic_cast<const BF16Tensor *>(desc_.key_params.B);
+                const auto *vb = dynamic_cast<const BF16Tensor *>(desc_.val_params.B);
+                if (kb && vb && key_transpose_b_ && val_transpose_b_ &&
+                    hidden_ >= 256 && (hidden_ % 256) == 0 && hidden_ <= 4096)
+                {
+                    key_bf16_ = reinterpret_cast<const uint16_t *>(kb->typed_data());
+                    val_bf16_ = reinterpret_cast<const uint16_t *>(vb->typed_data());
+                }
+                const auto slice = computeQwen4ExpSPRowSlice(total_rows_, rank_, participants_);
+                if (slice.row_start > 0 && slice.row_start < 9)
+                    boundary_prior_.resize(static_cast<size_t>(9) * static_cast<size_t>(4 * hidden_));
+            }
+
+            std::string name() const override { return "RetainedCPUPrefillSPPLE"; }
+            ComputeStageType type() const override { return ComputeStageType::QWEN4EXP_PLE_CONV; }
+            bool isCollectiveStage() const override { return true; }
+            bool requiresAllreduce() const override { return false; }
+
+            StageDumpInfo buildDumpInfoImpl() const override
+            {
+                StageDumpInfo info;
+                info.addScalarInt("retained_cpu_prefill_sp_ple", 1);
+                info.addScalarInt("rank", rank_);
+                info.addScalarInt("participants", participants_);
+                info.addScalarInt("total_rows", total_rows_);
+                return info;
+            }
+
+            bool supportsBackend(ComputeBackendType backend) const override
+            {
+                return backend == ComputeBackendType::CPU;
+            }
+
+            size_t estimatedFlops() const override { return meta_.estimated_flops; }
+            size_t estimatedMemoryBytes() const override { return meta_.estimated_mem_bytes; }
+            StageBufferContract bufferContract() const override { return meta_.contract; }
+            StageBufferRequirements getBufferRequirements() const override { return meta_.buffer_reqs; }
+
+            WorkspaceRequirements getWorkspaceRequirements(int m, int n, int k) const override
+            {
+                (void)m;
+                (void)n;
+                (void)k;
+                return meta_.workspace_reqs;
+            }
+
+            IWorkspaceConsumer *getKernelAsWorkspaceConsumer() override { return nullptr; }
+
+            bool execute(IDeviceContext *ctx) override
+            {
+                if (!ctx || ctx->deviceId() != device() || !tp_ctx_ || !qwen4exp_kernels_ ||
+                    !key_gemm_ || !val_gemm_)
+                {
+                    return false;
+                }
+
+                const auto slice = computeQwen4ExpSPRowSlice(total_rows_, rank_, participants_);
+                const int row_start = slice.row_start;
+                const int row_count = slice.row_count;
+                const size_t h = static_cast<size_t>(hidden_);
+                const size_t h4 = 4u * h;
+
+                const auto *emb_tensor = dynamic_cast<const TensorBase *>(desc_.key_params.A);
+                auto *key_tensor = dynamic_cast<TensorBase *>(desc_.key_params.C);
+                auto *val_tensor = dynamic_cast<TensorBase *>(desc_.val_params.C);
+                if (!emb_tensor || !key_tensor || !val_tensor)
+                    return false;
+
+                float *norm_all = desc_.conv_norm_op.output.tensor->mutable_data();
+                float *gated_all = desc_.gate_op.gated.tensor->mutable_data();
+                float *trunk_all = desc_.conv_op.output.tensor->mutable_data();
+                const float *trunk_in_all = desc_.conv_op.residual.tensor->data();
+                if (!norm_all || !gated_all || !trunk_all || !trunk_in_all)
+                    return false;
+
+                if (row_count > 0)
+                {
+                    bool used_fused_bf16_avx512 = false;
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+                    if (key_bf16_ && val_bf16_ &&
+                        emb_tensor->native_type() == TensorType::FP32 &&
+                        activeISALevel() >= ISALevel::AVX512)
+                    {
+                        const float *const emb_ptr = emb_tensor->data();
+                        const float *const key_gain = desc_.key_norm_op.gain.tensor->data();
+                        const float *const query_in_all = desc_.query_norm_op.input.tensor->data();
+                        const float *const query_gain = desc_.query_norm_op.gain.tensor->data();
+                        const float *const conv_gain = desc_.conv_norm_op.gain.tensor->data();
+                        float *const key_out_ptr = key_tensor->mutable_data();
+                        float *const val_out_ptr = val_tensor->mutable_data();
+                        auto *const q_scratch_tensor = desc_.query_norm_op.output.tensor;
+                        const int H = hidden_;
+                        const int m_tiles = (row_count + 3) / 4;
+                        const size_t a_packed_floats = static_cast<size_t>(m_tiles) * 4u * h;
+                        if (emb_ptr && key_gain && query_in_all && query_gain && conv_gain &&
+                            key_out_ptr && val_out_ptr && q_scratch_tensor &&
+                            q_scratch_tensor->mutable_data() &&
+                            q_scratch_tensor->numel() >= a_packed_floats + 16u)
+                        {
+                            constexpr int kLanes = 256;
+                            constexpr int kMaxStackH = 4096;
+                            static constexpr int kTreeOrder16[16] = {
+                                0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
+                            const int k_steps = H / kLanes;
+                            const size_t a_tile_floats = static_cast<size_t>(16) * static_cast<size_t>(k_steps) * 64u;
+                            const float key_eps = desc_.key_norm_op.epsilon;
+                            const float query_eps = desc_.query_norm_op.epsilon;
+                            const float conv_eps = desc_.conv_norm_op.epsilon;
+                            const float sqrt_h = std::sqrt(static_cast<float>(H));
+                            const int val_blocks4 = H / 4;
+                            const int total_blocks4 = (5 * H) / 4;
+                            const int total_branch_tasks = row_count * 4;
+                            const uintptr_t raw_addr = reinterpret_cast<uintptr_t>(q_scratch_tensor->mutable_data());
+                            float *const a_packed = reinterpret_cast<float *>((raw_addr + 63u) & ~uintptr_t(63u));
+
+                            auto fused_ple_work = [&]()
+                            {
+                                // Phase 1: Pack [row_count, H] embeddings ONCE into arena-owned scratch (1.8 MB L3-resident).
+#pragma omp for schedule(static)
+                                for (int mt = 0; mt < m_tiles; ++mt)
+                                {
+                                    const int r0 = mt * 4;
+                                    const int live = std::min(4, row_count - r0);
+                                    float *ap = a_packed + static_cast<size_t>(mt) * a_tile_floats;
+                                    for (int step_idx = 0; step_idx < 16; ++step_idx)
+                                    {
+                                        const int lo = kTreeOrder16[step_idx] * 16;
+                                        for (int step = 0; step < k_steps; ++step)
+                                        {
+                                            const size_t off =
+                                                static_cast<size_t>(lo) + static_cast<size_t>(step) * kLanes;
+                                            float *dst =
+                                                ap + (static_cast<size_t>(step_idx) * static_cast<size_t>(k_steps) +
+                                                      static_cast<size_t>(step)) * 64u;
+                                            for (int r = 0; r < live; ++r)
+                                            {
+                                                _mm512_store_ps(
+                                                    dst + r * 16,
+                                                    _mm512_loadu_ps(
+                                                        emb_ptr + static_cast<size_t>(row_start + r0 + r) * h + off));
+                                            }
+                                            for (int r = live; r < 4; ++r)
+                                                _mm512_store_ps(dst + r * 16, _mm512_setzero_ps());
+                                        }
+                                    }
+                                }
+
+                                // Phase 2: Column-outer exact 256-lane BF16 GEMM across ple_value + ple_key.
+                                // Streams all 41.9 MB of BF16 weights from DRAM exactly ONCE!
+#pragma omp for schedule(static)
+                                for (int cb = 0; cb < total_blocks4; ++cb)
+                                {
+                                    if (cb < val_blocks4)
+                                    {
+                                        const int col0 = cb * 4;
+                                        pleBf16ColBlock4SweepAVX512(
+                                            a_packed,
+                                            val_bf16_ + static_cast<size_t>(col0) * h,
+                                            val_out_ptr, H, col0, row_count, m_tiles, k_steps, h);
+                                    }
+                                    else
+                                    {
+                                        const int col0 = (cb - val_blocks4) * 4;
+                                        pleBf16ColBlock4SweepAVX512(
+                                            a_packed,
+                                            key_bf16_ + static_cast<size_t>(col0) * h,
+                                            key_out_ptr, 4 * H, col0, row_count, m_tiles, k_steps, h);
+                                    }
+                                }
+
+                                // Phase 3: Fused key_norm + query_norm + pleGate + conv_norm in L1d.
+                                alignas(64) float tile_qnorm[kMaxStackH];
+                                alignas(64) float partial[256];
+#pragma omp for schedule(static)
+                                for (int task = 0; task < total_branch_tasks; ++task)
+                                {
+                                    const int r = task >> 2;
+                                    const int br = task & 3;
+                                    const int rg = row_start + r;
+                                    float *k_row = key_out_ptr + static_cast<size_t>(r) * h4 + static_cast<size_t>(br) * h;
+                                    const float *v_row = val_out_ptr + static_cast<size_t>(r) * h;
+                                    const float *q_src = query_in_all + static_cast<size_t>(rg) * h4 + static_cast<size_t>(br) * h;
+                                    float *gated_dst = gated_all + static_cast<size_t>(rg) * h4 + static_cast<size_t>(br) * h;
+                                    float *norm_dst = norm_all + static_cast<size_t>(rg) * h4 + static_cast<size_t>(br) * h;
+
+                                    qwen4exp::cpu_detail::normalizeBranch(
+                                        H, key_eps, k_row, key_gain + static_cast<size_t>(br) * h, k_row, 16);
+                                    qwen4exp::cpu_detail::normalizeBranch(
+                                        H, query_eps, q_src, query_gain + static_cast<size_t>(br) * h, tile_qnorm, 16);
+
+                                    for (int lane = 0; lane < 256; lane += 16)
+                                        _mm512_store_ps(partial + lane, _mm512_setzero_ps());
+                                    for (int seg = 0; seg < H; seg += 256)
+                                    {
+                                        for (int lane = 0; lane < 256; lane += 16)
+                                        {
+                                            _mm512_store_ps(
+                                                partial + lane,
+                                                _mm512_fmadd_ps(
+                                                    _mm512_loadu_ps(k_row + seg + lane),
+                                                    _mm512_load_ps(tile_qnorm + seg + lane),
+                                                    _mm512_load_ps(partial + lane)));
+                                        }
+                                    }
+                                    for (int stride = 128; stride > 0; stride /= 2)
+                                        for (int lane = 0; lane < stride; ++lane)
+                                            partial[lane] += partial[lane + stride];
+                                    const float similarity = partial[0] / sqrt_h;
+                                    const float sign = similarity > 0.0f ? 1.0f : (similarity < 0.0f ? -1.0f : 0.0f);
+                                    const float gate = 1.0f / (1.0f + std::exp(-(sign * std::sqrt(std::max(std::abs(similarity), 1e-6f)))));
+                                    const __m512 vg = _mm512_set1_ps(gate);
+                                    for (int ch = 0; ch < H; ch += 16)
+                                        _mm512_storeu_ps(gated_dst + ch, _mm512_mul_ps(vg, _mm512_loadu_ps(v_row + ch)));
+
+                                    qwen4exp::cpu_detail::normalizeBranch(
+                                        H, conv_eps, gated_dst, conv_gain + static_cast<size_t>(br) * h, norm_dst, 16);
+                                }
+                            };
+                            OMP_WORKSHARE_REGION(fused_ple_work);
+                            used_fused_bf16_avx512 = true;
+                        }
+                    }
+#endif
+                    if (!used_fused_bf16_avx512)
+                    {
+                        const qwen4exp::RowExtent extent{row_count, nullptr};
+                        if (!key_gemm_->multiply_tensor(
+                                emb_tensor, key_tensor, row_count, desc_.key_params.n, desc_.key_params.k,
+                                key_transpose_b_, 1.0f, 0.0f, nullptr, nullptr, -1, getWorkspace(),
+                                /*activation_row_offset=*/row_start))
+                        {
+                            LOG_ERROR("[RetainedCPUPrefillSPPLEStage] ple_key GEMM failed");
+                            return false;
+                        }
+                        if (!val_gemm_->multiply_tensor(
+                                emb_tensor, val_tensor, row_count, desc_.val_params.n, desc_.val_params.k,
+                                val_transpose_b_, 1.0f, 0.0f, nullptr, nullptr, -1, getWorkspace(),
+                                /*activation_row_offset=*/row_start))
+                        {
+                            LOG_ERROR("[RetainedCPUPrefillSPPLEStage] ple_value GEMM failed");
+                            return false;
+                        }
+
+                        float *key_ptr = desc_.key_norm_op.output.tensor->mutable_data();
+                        const float *key_in = desc_.key_norm_op.input.tensor->data();
+                        qwen4exp_kernels_->branchRMSNorm(
+                            {extent, desc_.key_norm_op.hidden, desc_.key_norm_op.epsilon,
+                             key_in, desc_.key_norm_op.gain.tensor->data(), key_ptr},
+                            nullptr);
+
+                        const float *q_in =
+                            desc_.query_norm_op.input.tensor->data() + static_cast<size_t>(row_start) * h4;
+                        float *q_out = desc_.query_norm_op.output.tensor->mutable_data();
+                        qwen4exp_kernels_->branchRMSNorm(
+                            {extent, desc_.query_norm_op.hidden, desc_.query_norm_op.epsilon,
+                             q_in, desc_.query_norm_op.gain.tensor->data(), q_out},
+                            nullptr);
+
+                        float *gated_slice = gated_all + static_cast<size_t>(row_start) * h4;
+                        qwen4exp_kernels_->pleGate(
+                            {extent, desc_.gate_op.hidden,
+                             desc_.gate_op.normalizedKey.tensor->data(),
+                             desc_.gate_op.normalizedQuery.tensor->data(),
+                             desc_.gate_op.value.tensor->data(),
+                             gated_slice},
+                            nullptr);
+
+                        float *norm_slice = norm_all + static_cast<size_t>(row_start) * h4;
+                        qwen4exp_kernels_->branchRMSNorm(
+                            {extent, desc_.conv_norm_op.hidden, desc_.conv_norm_op.epsilon,
+                             gated_slice, desc_.conv_norm_op.gain.tensor->data(), norm_slice},
+                            nullptr);
+                    }
+                }
+
+                // Publish complete normalized [total_rows, 4*H] for causal 9-tap dilated conv & commit.
+                if (!tp_ctx_->allgatherRowSlicesFloats(norm_all, total_rows_, static_cast<int>(h4)))
+                {
+                    LOG_ERROR("[RetainedCPUPrefillSPPLEStage] normalized allgatherRowSlicesFloats failed");
+                    return false;
+                }
+
+                if (row_count > 0)
+                {
+                    const qwen4exp::RowExtent extent{row_count, nullptr};
+                    const float *prior_ptr = desc_.conv_op.priorHistory.tensor->data();
+                    if (row_start >= 9)
+                    {
+                        prior_ptr = norm_all + static_cast<size_t>(row_start - 9) * h4;
+                    }
+                    else if (row_start > 0)
+                    {
+                        const int keep_prior = 9 - row_start;
+                        std::memcpy(
+                            boundary_prior_.data(),
+                            prior_ptr + static_cast<size_t>(row_start) * h4,
+                            static_cast<size_t>(keep_prior) * h4 * sizeof(float));
+                        std::memcpy(
+                            boundary_prior_.data() + static_cast<size_t>(keep_prior) * h4,
+                            norm_all,
+                            static_cast<size_t>(row_start) * h4 * sizeof(float));
+                        prior_ptr = boundary_prior_.data();
+                    }
+
+                    qwen4exp_kernels_->pleConv(
+                        {extent, desc_.conv_op.channels,
+                         norm_all + static_cast<size_t>(row_start) * h4,
+                         prior_ptr,
+                         desc_.conv_op.weights.tensor->data(),
+                         gated_all + static_cast<size_t>(row_start) * h4,
+                         trunk_in_all + static_cast<size_t>(row_start) * h4,
+                         trunk_all + static_cast<size_t>(row_start) * h4},
+                        nullptr);
+                }
+
+                if (!desc_.skip_trunk_allgather)
+                {
+                    if (!tp_ctx_->allgatherRowSlicesFloats(trunk_all, total_rows_, static_cast<int>(h4)))
+                    {
+                        LOG_ERROR("[RetainedCPUPrefillSPPLEStage] trunk allgatherRowSlicesFloats failed");
+                        return false;
+                    }
+                }
+
+                return true;
+            }
+
+        private:
+            static ITensorGemm *resolveGemm(const GEMMStage::Params &p)
+            {
+                if (!p.prepared_store || !p.prepared_ref.has_value())
+                    return nullptr;
+                return p.output_range.empty()
+                    ? p.prepared_store->gemmKernel(*p.prepared_ref)
+                    : p.prepared_store->slicedGemmKernel(*p.prepared_ref, p.output_range.start, p.output_range.end);
+            }
+
+            ITPContext *tp_ctx_ = nullptr;
+            int rank_ = 0;
+            int participants_ = 1;
+            int total_rows_ = 0;
+            int hidden_ = 0;
+            CPUPrefillPLESiteDesc desc_;
+            ContractedCPUSPHCMetadata meta_;
+            std::unique_ptr<qwen4exp::IQwen4ExpKernels> qwen4exp_kernels_;
+            ITensorGemm *key_gemm_ = nullptr;
+            ITensorGemm *val_gemm_ = nullptr;
+            const uint16_t *key_bf16_ = nullptr;
+            const uint16_t *val_bf16_ = nullptr;
+            bool key_transpose_b_ = false;
+            bool val_transpose_b_ = false;
+            std::vector<float> boundary_prior_;
+        };
+    } // namespace
+
+    bool lowerCPUPrefillSequenceParallelPLE(
+        ComputeGraph &graph,
+        const std::string &ple_prefix,
+        const CPUPrefillSPHCConfig &cfg)
+    {
+        const auto mode = parseCPUSPHCMode();
+        if (mode == Qwen4ExpSequenceParallelHCMode::Off)
+            return false;
+        if (!cfg.device.is_cpu() || !cfg.tp_ctx || cfg.tp_ctx->degree() < 2 ||
+            cfg.participant_index < 0 || cfg.participant_index >= cfg.tp_ctx->degree() ||
+            cfg.batch_size != 1 || cfg.hidden <= 0 || cfg.has_live_rows_scalar ||
+            ple_prefix.empty())
+        {
+            return false;
+        }
+        if (mode == Qwen4ExpSequenceParallelHCMode::Auto && cfg.bucket_rows < 64)
+            return false;
+        if (cfg.bucket_rows < 2)
+            return false;
+
+        using Prim = Qwen4ExpPrimitiveStage;
+        const std::string key_name = ple_prefix + "key";
+        const std::string val_name = ple_prefix + "value";
+        const std::string kn_name = ple_prefix + "key_norm";
+        const std::string qn_name = ple_prefix + "query_norm";
+        const std::string gate_name = ple_prefix + "gate";
+        const std::string cn_name = ple_prefix + "conv_norm";
+        const std::string conv_name = ple_prefix + "convolution";
+
+        const auto *key_node = graph.getNode(key_name);
+        const auto *val_node = graph.getNode(val_name);
+        const auto *kn_node = graph.getNode(kn_name);
+        const auto *qn_node = graph.getNode(qn_name);
+        const auto *gate_node = graph.getNode(gate_name);
+        const auto *cn_node = graph.getNode(cn_name);
+        const auto *conv_node = graph.getNode(conv_name);
+
+        const auto *key_st = key_node ? dynamic_cast<const GEMMStage *>(key_node->stage.get()) : nullptr;
+        const auto *val_st = val_node ? dynamic_cast<const GEMMStage *>(val_node->stage.get()) : nullptr;
+        const auto *kn_st = kn_node ? dynamic_cast<const Prim *>(kn_node->stage.get()) : nullptr;
+        const auto *qn_st = qn_node ? dynamic_cast<const Prim *>(qn_node->stage.get()) : nullptr;
+        const auto *gate_st = gate_node ? dynamic_cast<const Prim *>(gate_node->stage.get()) : nullptr;
+        const auto *cn_st = cn_node ? dynamic_cast<const Prim *>(cn_node->stage.get()) : nullptr;
+        const auto *conv_st = conv_node ? dynamic_cast<const Prim *>(conv_node->stage.get()) : nullptr;
+        if (!key_st || !val_st || !kn_st || !qn_st || !gate_st || !cn_st || !conv_st)
+            return false;
+
+        const auto *kn_op = std::get_if<Prim::BranchRMSNorm>(&kn_st->getParams().operation);
+        const auto *qn_op = std::get_if<Prim::BranchRMSNorm>(&qn_st->getParams().operation);
+        const auto *gate_op = std::get_if<Prim::PLEGate>(&gate_st->getParams().operation);
+        const auto *cn_op = std::get_if<Prim::BranchRMSNorm>(&cn_st->getParams().operation);
+        const auto *conv_op = std::get_if<Prim::PLEConv>(&conv_st->getParams().operation);
+        if (!kn_op || !qn_op || !gate_op || !cn_op || !conv_op)
+            return false;
+
+        const auto &kp = key_st->getParams();
+        const auto &vp = val_st->getParams();
+        const auto validPleGemm = [&](const GEMMStage::Params &p, int expected_n) -> bool {
+            return p.device_id == cfg.device && p.m == cfg.bucket_rows &&
+                   p.n == expected_n && p.k == cfg.hidden &&
+                   !p.needs_allreduce && p.output_range.empty() &&
+                   !p.force_decode_equivalent_verifier_prefill && !p.verifier_row_range &&
+                   !p.request_rows && !p.projection_row_work &&
+                   !p.bias && !p.bias_tensor && p.alpha == 1.0f && p.beta == 0.0f &&
+                   p.prepared_store && p.prepared_ref && p.prepared_store->contains(*p.prepared_ref);
+        };
+        if (!validPleGemm(kp, 4 * cfg.hidden) || !validPleGemm(vp, cfg.hidden) || kp.A != vp.A)
+            return false;
+
+        const auto validRows = [&](const Qwen4ExpStageRows &r) {
+            return r.capacity == cfg.bucket_rows && !r.liveRows.has_value();
+        };
+        if (!validRows(kn_st->getParams().rows) || !validRows(qn_st->getParams().rows) ||
+            !validRows(gate_st->getParams().rows) || !validRows(cn_st->getParams().rows) ||
+            !validRows(conv_st->getParams().rows))
+        {
+            return false;
+        }
+        if (kn_op->hidden != cfg.hidden || qn_op->hidden != cfg.hidden ||
+            gate_op->hidden != cfg.hidden || cn_op->hidden != cfg.hidden ||
+            conv_op->channels != 4 * cfg.hidden ||
+            kn_op->input.tensor != kp.C || kn_op->output.tensor != kp.C ||
+            kn_op->input.byteOffset != 0u || kn_op->output.byteOffset != 0u ||
+            qn_op->input.byteOffset != 0u || qn_op->output.byteOffset != 0u ||
+            gate_op->normalizedKey.tensor != kn_op->output.tensor ||
+            gate_op->normalizedQuery.tensor != qn_op->output.tensor ||
+            gate_op->value.tensor != vp.C ||
+            cn_op->input.tensor != gate_op->gated.tensor ||
+            conv_op->normalized.tensor != cn_op->output.tensor ||
+            conv_op->gated.tensor != gate_op->gated.tensor ||
+            conv_op->normalized.byteOffset != 0u || conv_op->priorHistory.byteOffset != 0u ||
+            conv_op->gated.byteOffset != 0u || conv_op->residual.byteOffset != 0u ||
+            conv_op->output.byteOffset != 0u ||
+            kn_op->single_q8 || qn_op->single_q8 || cn_op->single_q8)
+        {
+            return false;
+        }
+
+        if (graph.directConsumersOf(key_name) != std::vector<std::string>{kn_name} ||
+            graph.directConsumersOf(val_name) != std::vector<std::string>{gate_name} ||
+            graph.directConsumersOf(kn_name) != std::vector<std::string>{gate_name} ||
+            graph.directConsumersOf(qn_name) != std::vector<std::string>{gate_name} ||
+            graph.directConsumersOf(gate_name) != std::vector<std::string>{cn_name})
+        {
+            return false;
+        }
+
+        const std::vector<std::string> members = {
+            key_name, val_name, kn_name, qn_name, gate_name, cn_name, conv_name};
+        ContractedCPUSPHCMetadata meta;
+        meta.absorb(graph, members);
+
+        // Self-verify whether downstream HIDDEN_STATE stays strictly row-sharded into SP-HC:
+        // if layer{ple_layer}_attn_norm is already a RetainedCPUPrefillSPHCStage and no intermediate
+        // node between conv_name and that SP-HC entry touches HIDDEN_STATE, skip the 14.3 MB trunk AG.
+        bool skip_trunk_allgather = false;
+#ifndef ENABLE_PIPELINE_SNAPSHOTS
+        if (cfg.ple_layer >= 0)
+        {
+            const std::string next_hc = "layer" + std::to_string(cfg.ple_layer) + "_attn_norm";
+            const auto *next_node = graph.getNode(next_hc);
+            if (next_node && dynamic_cast<const RetainedCPUPrefillSPHCStage *>(next_node->stage.get()) != nullptr)
+            {
+                const auto order = graph.getExecutionOrder();
+                const auto it_conv = std::find(order.begin(), order.end(), conv_name);
+                const auto it_next = std::find(order.begin(), order.end(), next_hc);
+                if (it_conv != order.end() && it_next != order.end() && it_conv < it_next)
+                {
+                    bool clean_between = true;
+                    for (auto it = it_conv + 1; it != it_next; ++it)
+                    {
+                        const auto *mid = graph.getNode(*it);
+                        if (mid && stageTouchesBuffer(mid->stage.get(), BufferId::HIDDEN_STATE))
+                        {
+                            clean_between = false;
+                            break;
+                        }
+                    }
+                    skip_trunk_allgather = clean_between;
+                }
+            }
+        }
+#endif
+
+        CPUPrefillPLESiteDesc desc{
+            .key_params = kp,
+            .val_params = vp,
+            .key_norm_op = *kn_op,
+            .query_norm_op = *qn_op,
+            .gate_op = *gate_op,
+            .conv_norm_op = *cn_op,
+            .conv_op = *conv_op,
+            .skip_trunk_allgather = skip_trunk_allgather,
+        };
+
+        auto replacement = std::make_unique<RetainedCPUPrefillSPPLEStage>(
+            cfg.device,
+            cfg.tp_ctx,
+            cfg.participant_index,
+            cfg.tp_ctx->degree(),
+            cfg.bucket_rows,
+            cfg.hidden,
+            std::move(desc),
+            std::move(meta));
+
+        const std::unordered_set<std::string> member_set(members.begin(), members.end());
+        const auto addDepIfMissing = [&](const std::string &dst, const std::string &src) {
+            if (dst == src)
+                return;
+            const auto *n = graph.getNode(dst);
+            if (!n)
+                return;
+            if (std::find(n->dependencies.begin(), n->dependencies.end(), src) == n->dependencies.end())
+                graph.addDependency(dst, src);
+        };
+        for (const auto &m : members)
+        {
+            if (m == conv_name)
+                continue;
+            if (const auto *mnode = graph.getNode(m))
+            {
+                for (const auto &dep : mnode->dependencies)
+                {
+                    if (!member_set.count(dep))
+                        addDepIfMissing(conv_name, dep);
+                }
+            }
+            for (const auto &consumer : graph.directConsumersOf(m))
+            {
+                if (!member_set.count(consumer))
+                    addDepIfMissing(consumer, conv_name);
+            }
+        }
+
+        graph.replaceNodeStage(conv_name, std::move(replacement));
+        for (const auto &m : members)
+        {
+            if (m != conv_name)
+                graph.removeNodeAndBypass(m);
+        }
+
+        LOG_INFO("[RetainedCPUPrefillSPPLEStage] Lowered CPU Sequence-Parallel PLE prefill (prefix="
+                 << ple_prefix << ", M=" << cfg.bucket_rows
+                 << ", TP=" << cfg.tp_ctx->degree()
+                 << ", skip_trunk_ag=" << (skip_trunk_allgather ? "true" : "false") << ")");
+        return true;
     }
 } // namespace llaminar2

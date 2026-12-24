@@ -25,6 +25,8 @@
 #include "Qwen4ExpTrunkBinding.h"
 #include "Qwen4ExpRetainedM1HCFFNPolicy.h"
 #include "execution/compute_stages/stages/MoEIntermediateShardPipeline.h"
+#include "execution/compute_stages/stages/MoERoutingStage.h"
+#include "models/qwen4exp/Qwen4ExpSequenceParallelHCPolicy.h"
 #include "execution/compute_stages/ComputeStageFactory.h"
 #include "execution/compute_stages/stages/HiddenStateRowSelectStage.h"
 #include "../../execution/compute_stages/stages/qwen4exp/Qwen4ExpPLEBuilder.h"
@@ -1527,6 +1529,33 @@ void Qwen4ExpGraph::postForwardGraphComposition(
                 .mpi_ctx = mpi_ctx_.get(),
             };
             (void)lowerCPUPrefillSequenceParallelHC(graph, cpu_sp_cfg);
+            if (cpu_sp_cfg.ple_layer >= 0)
+            {
+                (void)lowerCPUPrefillSequenceParallelPLE(
+                    graph, "layer" + std::to_string(cpu_sp_cfg.ple_layer) + "_ple_", cpu_sp_cfg);
+            }
+            if (qfnSequenceParallelHCMode() != Qwen4ExpSequenceParallelHCMode::Off &&
+                input.seq_len >= 64 && !input.sequence_lengths_device)
+            {
+                int sp_routers = 0;
+                for (const auto &node_name : graph.getExecutionOrder())
+                {
+                    auto *node = graph.getNode(node_name);
+                    if (!node || !node->stage || node->device != device)
+                        continue;
+                    if (auto *router = dynamic_cast<MoERoutingStage *>(node->stage.get()))
+                    {
+                        router->enableSequenceParallelCPUPrefill(config_.tp_ctx, config_.tp_device_idx);
+                        ++sp_routers;
+                    }
+                }
+                if (sp_routers > 0)
+                {
+                    LOG_INFO("[Qwen4ExpGraph] Enabled Sequence-Parallel CPU prefill routing on "
+                             << sp_routers << " MoERoutingStage(s) (M=" << input.seq_len
+                             << ", TP=" << config_.tp_ctx->degree() << ")");
+                }
+            }
         }
         return;
     }

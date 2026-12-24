@@ -15,6 +15,8 @@
 
 #include "backends/DeviceId.h"
 
+#include <string>
+
 namespace llaminar2
 {
     class ComputeGraph;
@@ -50,5 +52,18 @@ namespace llaminar2
      */
     bool lowerCPUPrefillSequenceParallelHC(
         ComputeGraph &graph,
+        const CPUPrefillSPHCConfig &cfg);
+
+    /**
+     * @brief Lower multi-row CPU TP QFN prefill PLE projections/norms/gate/conv into Sequence-Parallel PLE.
+     *
+     * Distributes `ple_key`, `ple_value`, `ple_key_norm`, `ple_query_norm`, `ple_gate`,
+     * `ple_conv_norm`, and `ple_convolution` across TP participants (`ceil(M/P)` rows/rank)
+     * with `allgatherRowSlicesFloats` on `normalized` and `trunk`. Preserves 0-ULP bit-identity
+     * across BF16, FP16, FP32, and all NativeQuantised codebooks.
+     */
+    bool lowerCPUPrefillSequenceParallelPLE(
+        ComputeGraph &graph,
+        const std::string &ple_prefix,
         const CPUPrefillSPHCConfig &cfg);
 } // namespace llaminar2
