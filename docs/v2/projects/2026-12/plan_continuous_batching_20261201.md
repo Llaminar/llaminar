@@ -50,8 +50,8 @@ Target for every row: the new system, and the other paths deleted (design
 
 | Evidence | Result |
 |---|---|
-| Complete Unit suite and complete device-free `ProductionTestPreflight` | Pass (1,191 and 2,624 tests) at `cbd9a3889` |
-| Real models: tokens and logit digests of every request equal its run alone, grouped, from cached prefixes in RAM and on disk, and after a suspension | Qwen2.5-0.5B Q4_0 and Q4_K_M, Qwen3.5-4B Q8_0, Qwen3.5-35B-A3B UD-IQ2_XXS (no suspension). Again at `cbd9a3889` |
+| Complete Unit suite and complete device-free `ProductionTestPreflight` | Pass (1,191 and 2,624 tests) at `62ee3d0d4` |
+| Real models: tokens and logit digests of every request equal its run alone, grouped, from cached prefixes in RAM and on disk, and after a suspension | Qwen2.5-0.5B Q4_0 and Q4_K_M, Qwen3.5-4B Q8_0, Qwen3.5-35B-A3B UD-IQ2_XXS (no suspension). Again at `62ee3d0d4` |
 | `fp16`, `q8_1`, `tq4` and `tq`: logits of the pool equal those of the same codec in a ring cache, and a full pool changes nothing | Qwen2.5-0.5B Q4_0; Qwen3.5-4B Q8_0 for `fp16` and `q8_1`. Hybrid models refuse `tq4` and `tq` |
 | FP32 weights: logits of a request do not depend on the requests decoded beside it | Qwen2.5-0.5B, widened from FP16 |
 | With MTP, against MTP off as well | Qwen3.5-0.8B Q8_0 (`fp32`, `q16_1`, `q8_1`); Qwen3.6-35B-A3B UD-IQ2_XXS (`q16_1`). Both also from disk and after a suspension |
@@ -71,10 +71,12 @@ processes that this container cannot provide.
 
 ### Known gaps of case 1
 
-- MTP does not pay for every model on CPU. With Qwen3.5-0.8B a server decodes
-  29 tokens/s instead of 35 with one client and 37 instead of 59 with eight:
-  fewer than half the drafts are right, and a row costs nearly the same in a
-  group as alone. `--no-mtp` turns it off. Larger models are not measured.
+- On this host MTP pays with one client at most. Each verified row costs nearly
+  as much in a group as a decoded one, and rejected rows are lost. Tokens/s
+  with 1, 2, 4 and 8 clients: Qwen3.6-35B-A3B 5.5, 5.8, 6.3 and 6.7, without
+  MTP 5.1, 6.4, 7.6 and 8.2; Qwen3.5-0.8B 28.7, 31.5, 34.1 and 36.9, without MTP
+  35.4, 47.9, 54.7 and 59.2. `--no-mtp` turns it off. The load never changes
+  the draft depth of a request (design §8.2).
 - The predictor of Qwen4exp drafts for one request at a time. Its verifiers
   are grouped.
 - The graph of a serving forward is rebuilt at every step. This takes 0.8 ms,
