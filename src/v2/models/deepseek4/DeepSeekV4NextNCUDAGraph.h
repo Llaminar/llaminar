@@ -44,6 +44,9 @@ public:
     [[nodiscard]] static std::vector<GraphArenaStorageEntry> declareActivations(const DeepSeekV4DrafterManifest &manifest,
         DeviceId device, int proposals);
 
+    /** @brief Quote the scratch of the joint projection of one proposal in the format of its file. */
+    [[nodiscard]] static WorkspaceRequirements quoteJointWorkspace(const DeepSeekV4DrafterManifest &manifest, DeviceId device);
+
     /** @brief Quote the serial scratch of the counted append for one prefill bucket or verifier width. */
     [[nodiscard]] static WorkspaceRequirements quoteContextWorkspace(const DeepSeekV4DrafterManifest &manifest, DeviceId device);
 

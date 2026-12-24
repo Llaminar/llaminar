@@ -118,7 +118,7 @@ std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements> DeepSeekV4DSparkCUDA
     participants.push_back(cuda::floating_gemm_workspace::projectionRequirements(manifest.blockSize(), manifest.block().vocab));
     if (nextn)
     {
-        participants.push_back(cuda::floating_gemm_workspace::projectionRequirements(manifest.block().hc, manifest.hidden()));
+        participants.push_back(NextNCUDAGraph::quoteJointWorkspace(manifest, participant.device));
         participants.push_back(NextNCUDAGraph::quoteContextWorkspace(manifest, participant.device));
     }
     else

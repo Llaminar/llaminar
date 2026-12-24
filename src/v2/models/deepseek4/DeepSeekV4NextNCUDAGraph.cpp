@@ -27,6 +27,8 @@
 #include "kernels/common/PreparedEmbeddingWeights.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4DSparkCommittedSuffix.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4NextNContext.h"
+#include "kernels/cuda/gemm/CUDAFloatingPointGemmWorkspaceContract.h"
+#include "kernels/cuda/gemm/CUDAQuantisedGemmWorkspaceContract.h"
 #include "models/deepseek4/DeepSeekV4CUDACommittedProjection.h"
 #include "tensors/TensorKernels.h"
 #include "transfer/TransferEngine.h"
@@ -324,6 +326,16 @@ private:
     DeviceWorkspaceManager *workspace_ = nullptr;
 };
 
+/**
+ * @brief The kernels mark buffers for prefill or for compact decode, and the workspace family keeps only those that fit the role of a graph. A
+ * proposal is neither: it projects one or four rows in a graph that also has prefill-only stages. So its stages keep every buffer they ask for.
+ */
+WorkspaceRequirements forAnyPhase(WorkspaceRequirements requirements)
+{
+    for (auto &buffer : requirements.buffers) buffer.regime = WorkspaceExecutionRegime::Any;
+    return requirements;
+}
+
 /** @brief Prepared projection with an explicit row count, independent of the parent's phase hints. */
 class ProjectionStage final : public GEMMStage
 {
@@ -332,7 +344,7 @@ public:
     WorkspaceRequirements getWorkspaceRequirements(int, int, int) const override
     {
         const auto &p = getParams();
-        return GEMMStage::getWorkspaceRequirements(p.m, p.n, p.k);
+        return forAnyPhase(GEMMStage::getWorkspaceRequirements(p.m, p.n, p.k));
     }
 private:
     const std::shared_ptr<const DeepSeekV4PreparedDrafter> owner_; ///< Outlives the prepared handle.
@@ -400,6 +412,22 @@ std::vector<GraphArenaStorageEntry> NextNCUDAGraph::declareActivations(const Dee
         entry(B::NEXTN_CONTEXT_NORM, device, window, hidden, T::FP32, R::SCRATCH),
         entry(B::NEXTN_PENDING_RAW, device, window, record / sizeof(std::int32_t), T::INT32, R::SCRATCH)});
     return out;
+}
+
+WorkspaceRequirements NextNCUDAGraph::quoteJointWorkspace(const DeepSeekV4DrafterManifest &m, DeviceId device)
+{
+#ifdef HAVE_CUDA
+    const int rows = m.block().hc, hidden = m.hidden();
+    if (ggufToTensorType(m.global(G::JointProjection).tensor.type) != TensorType::Q8_0)
+        return cuda::floating_gemm_workspace::projectionRequirements(rows, hidden);
+    constexpr auto q8 = kNativeQuantisedQ8ExecutionCodebook;
+    return forAnyPhase(cuda::quantized_gemm_workspace::projectionRequirements(rows, hidden, 2 * hidden,
+        cuda::NativeQuantisedWorkspaceHardware::checked(device.ordinal, cudaHardwareMetadata().at(device.ordinal).sm_count),
+        cuda::quantized_gemm_workspace::NativeCodebooks{q8, q8}, /*allow_concurrent_prefill=*/false));
+#else
+    (void)m; (void)device;
+    throw std::invalid_argument("DeepSeek-V4 NextN CUDA graph needs a CUDA build");
+#endif
 }
 
 WorkspaceRequirements NextNCUDAGraph::quoteContextWorkspace(const DeepSeekV4DrafterManifest &m, DeviceId device)
