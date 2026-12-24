@@ -316,7 +316,12 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
             ASSERT_TRUE(block.instantiate());
             const auto wideA = download(outputA.wide), wideB = download(outputB.wide);
             const auto weight = [](std::uint16_t half) { return double(std::bit_cast<float>(std::uint32_t(half) << 16)); };
-            double worstAttention = 0., worstOutput = 0.;
+            // The kernel rounds the input of a product to two E4M3 values. On random operands of this shape that moves a result by 5e-4 to 8e-4 of the largest one;
+            // the limit is the one of replayFixedPreSum() for a single product. So each product is compared for the input that it really had.
+            constexpr double productLimit = 0.002;
+            double worstAttention = 0., worstLow = 0., worstSum = 0., worstBetween = 0.;
+            // The attention kernel of the drafter that computes whole layers follows the same rule, on the same inputs.
+            DeviceBuffer<float> blockQuery(std::size_t(count) * heads * dim), blockKeys(std::size_t(count) * dim), blockOutput(blockQuery.count);
             for (const int start : {0, 2, 123, 128, 2045, 2})
             {
                 SCOPED_TRACE(start);
@@ -364,6 +369,13 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
                 runCPUDeepSeekV4DSparkBlockAttention({.blockRows = int(count), .heads = heads, .format = fmt, .window = window, .scale = 1.f / std::sqrt(float(dim)),
                     .rope = positiveRope, .positions = at.data(), .query = query.data(), .blockKV = keys.data(), .ring = ringSeed.data(), .sinks = sink.data(),
                     .output = reference.data()}, context);
+                upload(blockQuery, query);
+                upload(blockKeys, keys);
+                runCUDADeepSeekV4DSparkBlockAttention({.blockRows = int(count), .heads = heads, .format = fmt, .window = window, .scale = 1.f / std::sqrt(float(dim)),
+                    .rope = positiveRope, .positions = positions.data, .query = blockQuery.data, .blockKV = blockKeys.data, .ring = ring.data, .sinks = sinks.data,
+                    .output = blockOutput.data}, stream_);
+                CUDA_OK(cudaStreamSynchronize(stream_));
+                const auto standalone = download(blockOutput);
                 /** @return Largest error in units of the largest reference value. */
                 const auto distance = [](std::span<const float> values, const auto &wanted) {
                     double error = 0., largest = 0.;
@@ -379,18 +391,25 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
                 {
                     const auto [attention, low, sum] = results(r);
                     worstAttention = std::max(worstAttention, distance(attention, std::span(reference).subspan(std::size_t(r) * heads * dim, std::size_t(heads) * dim)));
+                    const auto rule = std::span(reference).subspan(std::size_t(r) * heads * dim, std::size_t(heads) * dim);
+                    const auto other = std::span(standalone).subspan(std::size_t(r) * heads * dim, std::size_t(heads) * dim);
+                    worstBetween = std::max(worstBetween, distance(attention, other));
+                    // The CPU rotates by other FP32 angles. The angle of a pair is a multiple of the position, and so is its rounding error.
+                    EXPECT_LT(distance(attention, rule), 2e-6 + std::ldexp(double(at[r]), -22)) << "row " << r;
                     if (r + 1u != count) continue; // The double products of one row take long enough.
                     std::vector<double> rankRow(reduction), full(hidden);
                     for (int n = 0; n < reduction; ++n)
                         for (int k = 0; k < hidden; ++k) rankRow[n] += weight(wideA[std::size_t(n) * hidden + k]) * attention[std::size_t(n / rank) * hidden + k];
                     for (int n = 0; n < hidden; ++n)
-                        for (int k = 0; k < reduction; ++k) full[n] += weight(wideB[std::size_t(n) * reduction + k]) * rankRow[k];
-                    worstOutput = std::max({worstOutput, distance(low, rankRow), distance(sum, full)});
+                        for (int k = 0; k < reduction; ++k) full[n] += weight(wideB[std::size_t(n) * reduction + k]) * low[k];
+                    worstLow = std::max(worstLow, distance(low, rankRow));
+                    worstSum = std::max(worstSum, distance(sum, full));
                 }
-                ASSERT_LT(worstAttention, 1e-4);
-                ASSERT_LT(worstOutput, 1e-4);
             }
-            std::printf("PRE_ROWS_FLOW draft rows=%u attention_error=%.2e output_error=%.2e\n", count, worstAttention, worstOutput);
+            EXPECT_LT(worstBetween, 2e-6) << "both kernels on the card have the same rule and the same angles";
+            EXPECT_LT(worstLow, productLimit);
+            EXPECT_LT(worstSum, productLimit);
+            std::printf("PRE_ROWS_FLOW draft rows=%u attention_error=%.2e low_rank_error=%.2e sum_error=%.2e other_kernel=%.2e\n", count, worstAttention, worstLow, worstSum, worstBetween);
         }
         const auto undoBytes = programs[0].committedAttentionState().bytes(most);
         DeviceBuffer<std::uint8_t> saved(undoBytes), undoTable(backend::VerifierUndoProgram::tableBytes(1));
