@@ -158,10 +158,14 @@ pool.
   for byte (`V2_Integration_CUDAPagedKVFeasibility`); it has not run on a GPU.
   A HIP graph cannot change its launches. There the device plans the step and
   names the retained graph to submit in a ticket (§10.2), and lets that graph work
-  once (`V2_Integration_ROCmPagedKVFeasibility`, not built or run yet). Both use
-  the same rules and kernel bodies. The small pool needs one graph for each of 328
-  combinations of two grid sizes. Serving therefore needs grids that follow from
-  few live numbers, or the catalogue grows with their product.
+  once (`V2_Integration_ROCmPagedKVFeasibility`). Both use the same rules and
+  kernel bodies. The HIP proof passes on a `gfx1151` at `9a6b9af28`, 11 of 11 runs
+  with 1,600 steps each: state equal to the host byte for byte, equal attention
+  bytes for every order of frames, wrong and repeated graphs without effect. The
+  small pool retains one graph for each of 328 combinations of two grid sizes, and
+  a selector. Each takes 2 MiB of GPU memory there, 658 MiB together, and the
+  traffic used 75 of them. Serving therefore needs grids that follow from few live
+  numbers; a catalogue of all products is too large.
 - **5.1** Device-owned pool, tables and grants; paged append and attention for
   every codec; captured serving with output windows; the clarifying sentence
   on the host boundary in `AGENTS.md` and the architecture instruction, and a
@@ -176,10 +180,12 @@ pool.
 
 CUDA code compiles in the container and does not run there. ROCm code compiles
 for `gfx906` and `gfx1100` under the spill guard (`f66333e54`, on a laptop with
-a `gfx1151`). That GPU is not among the shipping targets, so its kernels do not
-load. With the `gfx1100` kernels forced on it the server stops in the fused
-SwiGLU projection of the prefill, on master (`10bb9eda7`) at the same line. No
-server of this branch has run on a GPU yet.
+a `gfx1151`). That GPU is not among the shipping targets. A native build for it
+needs one line in the RCCL patches, which is not in the repository; with it
+`llaminar2` compiles without errors or spills (`042134a88`). A server with
+Qwen2.5-0.5B stops there at startup: its prefill graph has 559 kernels, and the
+budget for 24 layers is 224. No server of this branch has answered a request on a
+GPU yet.
 
 Done when case 3 meets design §15 on both vendors, including all shipping
 architectures under the spill guard.
