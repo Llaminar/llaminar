@@ -70,6 +70,7 @@
 #include "kernels/cuda/qwen4exp/CUDARetainedPrefillQSA.h"
 #endif
 #include "kernels/kvcache/KVCacheWorkspaceContract.h"
+#include "kernels/gdn/GDNPlanarRecurrence.h"
 #include "kernels/rocm/attention/ROCmFlashAttentionLaunchPolicy.h"
 #include "kernels/rocm/gemm/ROCmQuantisedGemmWorkspaceContract.h"
 #ifdef HAVE_ROCM
@@ -3103,13 +3104,31 @@ size_t WorkspaceMemoryEstimator::estimate(
             /*
              * Hybrid GDN layers add one in-place short-convolution scratch
              * row of QKV width and one three-way deinterleave scratch row of
-             * gate width.
+             * gate width. On ROCm the deinterleave buffer also holds the planes
+             * of the chunkwise parallel recurrence when a graph has one request
+             * (GDNRecurrenceStage::deinterleaveScratchFloats).
              */
             const size_t hybrid_row_bytes =
                 (gdn_qkv + 3 * gdn_gate) * sizeof(float);
             hybrid_row_scratch_bytes =
                 checkedMultiply(execution_rows, hybrid_row_bytes,
                                 "hybrid recurrent row scratch");
+            if (geometry.device.is_rocm() && profile.gdn_state_size > 0)
+            {
+                const int rows = std::max(1, geometry.resident_graph_rows);
+                const size_t planes = 3 * gdn_gate;
+                const size_t one_request = checkedAdd(
+                    checkedMultiply(static_cast<size_t>(rows), planes, "recurrent planes of one request"),
+                    gdn::gdnWYPrefillWorkspaceFloats(rows,
+                        checkedWorkspaceDimension(gdn_gate / static_cast<size_t>(profile.gdn_state_size), "recurrent value heads"),
+                        profile.gdn_state_size, profile.gdn_state_size),
+                    "parallel recurrence of one request");
+                const size_t all_requests = checkedMultiply(execution_rows, planes, "recurrent planes of all requests");
+                if (one_request > all_requests)
+                    hybrid_row_scratch_bytes = checkedAdd(hybrid_row_scratch_bytes,
+                        checkedMultiply(one_request - all_requests, sizeof(float), "parallel recurrence bytes"),
+                        "hybrid recurrent row scratch");
+            }
             bytes = checkedAdd(
                 bytes,
                 hybrid_row_scratch_bytes,

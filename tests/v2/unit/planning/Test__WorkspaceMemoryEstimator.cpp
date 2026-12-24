@@ -30,6 +30,7 @@
 #include "config/GDNHeadAssignment.h"
 #include "execution/compute_stages/stages/GDNSpeculativeWorkspaceContract.h"
 #include "execution/compute_stages/stages/GDNRecurrenceStage.h"
+#include "kernels/gdn/GDNPlanarRecurrence.h"
 #include "execution/compute_stages/stages/ShortConv1dStage.h"
 #include "execution/moe/MoEWorkspaceRequirements.h"
 #include "kernels/attention/AttentionWorkspaceContract.h"
@@ -1020,6 +1021,78 @@ TEST(Test__WorkspaceMemoryEstimator,
 }
 
 /**
+ * @brief The plan holds the scratch that a recurrent layer declares for its prefill.
+ *
+ * On ROCm a prompt of one request also needs the planes of the chunkwise parallel
+ * recurrence. The plan left them out, and a Qwen3.5-4B server without MTP needed
+ * 21 MB more workspace than it had admitted.
+ */
+TEST(Test__WorkspaceMemoryEstimator, RecurrentPrefillScratchMatchesItsStage)
+{
+    ModelMemoryProfile profile;
+    profile.architecture = "qwen35";
+    profile.n_layers = 1;
+    profile.d_model = 2560;
+    profile.d_ff = 9216;
+    profile.n_heads = 16;
+    profile.n_kv_heads = 4;
+    profile.head_dim = 256;
+    profile.vocab_size = 248320;
+    profile.max_seq_len = 4096;
+    profile.gdn_conv_kernel_size = 4;
+    profile.gdn_state_size = 128;
+    profile.gdn_inner_size = 4096;
+    profile.gdn_group_count = 16;
+    profile.gdn_time_step_rank = 32;
+    for (const auto &[name, rows] : {std::pair{"blk.0.attn_qkv.weight", 8192}, std::pair{"blk.0.attn_gate.weight", 4096}})
+    {
+        TensorSizeInfo projection;
+        projection.name = name;
+        projection.quant_type = "Q8_0";
+        projection.elements = static_cast<size_t>(rows) * 2560u;
+        projection.K = 2560;
+        projection.layer_index = 0;
+        profile.tensors.push_back(std::move(projection));
+    }
+    TensorSizeInfo marker;
+    marker.name = "blk.0.ssm_out.weight";
+    marker.layer_index = 0;
+    profile.tensors.push_back(std::move(marker));
+    auto without_state = profile; // The planes of the parallel recurrence need the size of its state.
+    without_state.gdn_state_size = 0;
+
+    const auto declared = [](DeviceId device, int rows, int requests) {
+        GDNRecurrenceStage::Params params;
+        params.device_id = device;
+        params.seq_len = rows * requests;
+        params.request_count = requests;
+        params.request_seq_len = rows;
+        params.n_heads = 32;
+        params.n_k_heads = 16;
+        params.d_k = params.d_v = 128;
+        const auto requirements = GDNRecurrenceStage(params).getWorkspaceRequirements(rows * requests);
+        return requirements.find(GDNRecurrenceStage::WS_DEINTERLEAVE_SCRATCH)->size_bytes;
+    };
+    EXPECT_EQ(declared(DeviceId::rocm(0), 512, 1), 63049728u) << "as a server asked for it";
+    for (const auto device : {DeviceId::rocm(0), DeviceId::cuda(0)})
+        for (const int rows : {128, 512, 4096})
+            for (const int requests : {1, 2, 4})
+            {
+                SCOPED_TRACE(device.to_string() + " rows " + std::to_string(rows) + " requests " + std::to_string(requests));
+                auto geometry = graphGeometry(device, 9216, 1);
+                geometry.batch_size = requests;
+                geometry.resident_graph_rows = rows;
+                geometry.local_query_heads = 16;
+                geometry.local_kv_heads = 4;
+                const auto parallel_recurrence = WorkspaceMemoryEstimator::estimate(profile, geometry) -
+                                                 WorkspaceMemoryEstimator::estimate(without_state, geometry);
+                const auto planes = static_cast<size_t>(rows) * requests * 3u * 4096u * sizeof(float);
+                // Prompts run together or one at a time, over the same buffer.
+                EXPECT_EQ(planes + parallel_recurrence, std::max(declared(device, rows, requests), declared(device, rows, 1)));
+            }
+}
+
+/**
  * @brief Every production quantized codebook prices the same prepared ABI.
  *
  * Source codebooks change persistent packed-weight bytes, but ROCm prepares
@@ -1805,9 +1878,13 @@ TEST(Test__WorkspaceMemoryEstimator,
     // retains the original lower/upper admission bounds below.
     constexpr size_t retired_half_router_bank_bytes =
         128ULL * 256ULL * 3072ULL * sizeof(uint16_t);
+    // It also predates the chunkwise parallel recurrence, for which the main
+    // prefill declares its planes (16 local value heads).
+    const std::size_t parallel_recurrence_bytes =
+        gdn::gdnWYPrefillWorkspaceFloats(geometry.resident_graph_rows, 16, 128, 128) * sizeof(float);
     const std::size_t exact_runtime_serial_family_bytes =
         2546278148ULL - removed_unadmitted_summaries - retired_half_router_bank_bytes -
-        retired_wide_n_scatter_bytes;
+        retired_wide_n_scatter_bytes + parallel_recurrence_bytes;
     EXPECT_GE(bytes, exact_runtime_serial_family_bytes)
         << "Preflight must cover the runtime interval plan before expert "
            "weights consume the remaining VRAM.";

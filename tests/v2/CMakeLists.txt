@@ -33823,6 +33823,12 @@ add_v2_test(V2_Integration_CUDAGroupedImmaDirectoryStorageContract
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Workspace;PhysicalMemoryAuthority;MoE;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDAGroupedImmaDirectoryStorageContract)
+add_v2_test(V2_Integration_RecurrentPrefillWorkspaceAdmission
+    COMMAND $<TARGET_FILE:v2_test_workspace_memory_estimator>
+        --gtest_filter=Test__WorkspaceMemoryEstimator.RecurrentPrefillScratchMatchesItsStage
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Planning;GDN;Workspace;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_RecurrentPrefillWorkspaceAdmission)
 add_v2_test(V2_Integration_DeepSeekV4ExactGenericProjectionWorkspace
     COMMAND $<TARGET_FILE:v2_test_workspace_memory_estimator>
         --gtest_filter=Test__WorkspaceMemoryEstimator.NativeDeepSeekV4ExactEmptyGenericProjectionRetainsOtherOwners
