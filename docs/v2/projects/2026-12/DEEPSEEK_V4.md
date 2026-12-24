@@ -606,6 +606,34 @@ responses returned the expected six IDs. Both CPU shards served all 43 layers. S
 demotions, 2,566,914,048 B of migration payload). This is a correctness and movement check, **not**
 a controlled estimate of net savings or a comparison to GPU-only throughput.
 
+### Terminal head of a decode row (2026-12-24)
+
+An event trace (diagnostic image, never timed) shows what lies between two tokens, about 300 µs:
+
+| Span | Time | Remark |
+|---|---:|---|
+| Last layer grid to vocabulary projection | 97 to 104 µs | of which the terminal head ingress 87 µs |
+| Vocabulary projection, 529.5 MB per card | 152 µs | 3.48 TB/s, at its limit |
+| Projection to the next token | 48 to 50 µs | about 14 small kernels |
+
+The ingress ran its four mixers of 16,384 inputs (69 µs) and the hidden row (16 µs) on one block each.
+`83ca6ec3f` spreads the summation chains of a fixed decode row over 32 blocks. Chains and folds keep
+their order, so results do not change. Prefill rows, packed mixers, route cohorts and the DSpark tape
+stay on the general program. It is one kernel as before; the two megakernels per layer are untouched.
+
+Two rounds with four services each, exclusive cards, no compiler running, the second in reversed
+order. The two builds overlap in the first round and not in the second, so all eight are pooled:
+
+| Build | Decode ms/step | Mean |
+|---|---|---:|
+| Before (`0013d60df`) | 4.629, 4.746, 4.739, 4.747 | 4.715 |
+| 32 blocks (`83ca6ec3f`) | 4.581, 4.640, 4.658, 4.652 | 4.633 (−1.75%) |
+
+TTFT is not higher (2,051 to 2,057 ms for six IDs, before 2,054 to 2,064). The head replay now
+covers the width of the model and is bit-identical there. All 330 full-vocabulary rows including
+resets equal the previous build bit for bit, the other decode and verifier replays pass, and
+2 CUDA + 2 CPU (static and dynamic) return the same 56 IDs each.
+
 ### Decode bound with dependencies (2026-12-24)
 
 Useful reads alone need 1.99 ms per step at the sustained memory rate. Do the dependencies inside a
@@ -613,12 +641,12 @@ layer justify more? A model of the 43 layers says: hardly. Each stage waits for 
 one before; weights stream ahead of their use; routed expert weights can be requested only when the
 routes are known. Inputs are primitives measured in isolation on these two cards.
 
-| Assumptions | ms/step | 4.732 ms reaches |
+| Assumptions | ms/step | 4.633 ms reaches |
 |---|---:|---:|
-| Memory alone, 3,166 MB/ms | 1.985 | 42.0% |
-| Dependencies, 0.65 µs per hand-over, 29.8 MB held on the chip | 1.985 | 42.0% |
-| Two grids per layer, 1.02 µs per boundary, nothing held across it | 2.074 | 43.8% |
-| The same with 1.26 µs per hand-over | 2.124 | 44.9% |
+| Memory alone, 3,166 MB/ms | 1.985 | 42.8% |
+| Dependencies, 0.65 µs per hand-over, 29.8 MB held on the chip | 1.985 | 42.8% |
+| Two grids per layer, 1.02 µs per boundary, nothing held across it | 2.074 | 44.8% |
+| The same with 1.26 µs per hand-over | 2.124 | 45.8% |
 
 Arithmetic, address generation, imbalance and activation traffic are free in the model, so real
 programs are slower. It is a bound, not a forecast. The headline keeps the stricter memory bound.
