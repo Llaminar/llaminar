@@ -731,6 +731,8 @@ build before them bit for bit on 330 full-vocabulary rows; the traced one passed
 | The selection counts scores instead of their bits, and all its threads send | event trace only | CSA grid 76.0 / 76.1 µs, before 76.4 / 76.9 |
 | Key blocks instead of value blocks on both SMs of the selecting block's TPC | event trace only | CSA grid 77.3 / 76.8 µs, before 76.4 / 76.9 |
 | Both of these | event trace only | CSA grid 76.2 / 76.4 µs, before 76.4 / 76.9 |
+| Output projections share one copy of the product, run once with zeros in advance | event trace only | HCA grid 57.8 / 58.0 µs, before 53.4 / 53.7; CSA 79.0 / 78.9, before 76.4 / 76.9 |
+| The same, and query panels run once in advance | event trace only | HCA grid 59.3 / 59.3 µs, CSA 79.4 / 78.8 |
 | Output blocks project the entry state in CSA layers, and idle blocks read three probable experts into the L2 | 16 services per build | 4.600 against 4.593 ms, +0.16% (standard error 0.019 ms) |
 
 The rule for the second and third timed trial was fixed before each run: publish only if the pooled
@@ -744,6 +746,12 @@ Inside the CSA grid this form still takes about 10.3 µs. One step, which only t
 takes 4.4 to 4.6 µs there against 1.9 alone. Why is open. The compiler emits practically the same loops
 in both places. Large programs on the other SM of the TPC slow the selection down in a benchmark (6.7 to
 8.3 / 9.0 µs), but in the grid the step stays as slow when all blocks on both SMs wait.
+
+Code that its SM has not run lately is another candidate. In a benchmark with hot data the selection takes
+13.3 instead of 7.2 µs after an L2 sweep and 256 KB of other code on the same SM. The same code run before
+on another SM does not help, a run on the same SM does. In the grid, however, running the output and query products once in advance
+made every pre-attention grid slower: blocks with a side job came late, and in CSA layers the first output product was
+no faster after it.
 
 **Experts of the previous token.** On a 32K prompt a layer chooses 2.28 of its six experts again for the
 next token (7,582 pairs; chance alone would give 0.14). The expert of rank one returns in 53% of the
