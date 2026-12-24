@@ -218,6 +218,18 @@ namespace llaminar2::deepseek4::decode_flow
         }
         /** @return Blocks of the attention that do not own a value partition. */
         DSV4_FLOW_HD unsigned keyBlocks() const noexcept { return attention - kValueBlocks; }
+        /**
+         * @brief Number of block @p b in the attention with a shortlist.
+         * All key blocks with selected rows wait for block zero, which selects them. By its number, a value block shares the SM with it and rehearses its
+         * products in just that time, which made the selection take twice as long. It changes places with the last key block, which has nothing to do then.
+         * @return A permutation of the attention blocks that keeps block zero. Other blocks keep their numbers. See logicalBlock().
+         */
+        DSV4_FLOW_HD unsigned attentionBlock(unsigned b) const noexcept
+        {
+            const unsigned beside = grid / kResidents, idle = keyBlocks() - 1u;
+            if (!shortlist || beside <= idle || beside >= attention) return b;
+            return b == beside ? idle : b == idle ? beside : b;
+        }
         /** @return Number of query panels: those of the index query first, then those of query B. */
         DSV4_FLOW_HD unsigned panels() const noexcept { return kQueryPanels + (shortlist ? kIndexPanels : 0u); }
         /**
@@ -228,6 +240,17 @@ namespace llaminar2::deepseek4::decode_flow
         /** @return First of the output blocks that do a single job beside the critical path. None of them finishes a query head. */
         DSV4_FLOW_HD unsigned firstJob() const noexcept { return attention > early + kRowBlocks ? attention : early + kRowBlocks; }
         static constexpr unsigned kFoldBlocks = 128, kJobs = 5u + kFoldBlocks;
+        /**
+         * Output blocks behind the single jobs. Without a shortlist nothing on the critical path reads the state of the compressors. These blocks project it
+         * after query B, while they would wait for the merged heads. With a shortlist the row blocks do it at once, because the scores need the head weights.
+         */
+        static constexpr unsigned kStateBlocks = kOutputBlocks - kJobs;
+        static_assert(kStateBlocks >= kRowBlocks); // The rings are sized for this many.
+        /**
+         * @return Row block that publishes the results for later kernels. Only meaningful without a shortlist. It is idle from query A on: only long contexts give the
+         * last key blocks a tile. An output block would do this before its share of the low-rank row, and the whole grid would wait for that one block.
+         */
+        DSV4_FLOW_HD unsigned lateBlock() const noexcept { return (keyBlocks() < early + kRowBlocks ? keyBlocks() : early + kRowBlocks) - 1u; }
         /**
          * @return Columns of the output projection for block @p b. The attention blocks are idle while the low-rank row is formed and load a whole panel in that
          * time. The output blocks can only start to load when their share of that row is done, so they get half a panel or nothing.

@@ -65,12 +65,15 @@ namespace
         if (!live || gridDim.x != work.blocks(live, resident)) cuda_detail::invalidDeviceState();
         const auto grid = cooperative_groups::this_grid();
         const unsigned width = work.read.hidden;
-        visitFFNColumns(work.prior, live, width, [&](unsigned i, float value) {
+        const auto publish = [&](unsigned i, float value) {
             if (work.tape.bank)
                 publishDSparkHCTapeColumn(work.prior.write, i / width, static_cast<int>(i % width), value, live, work.tape);
             else cuda_detail::publishHCColumn(work.prior.write, i / width, i % width, value);
-        });
+        };
+        if (work.prior.sum.endpoints) visitDecodeFFNColumns(work.prior, width, publish); // Admission allows this for one fixed row only.
+        else visitFFNColumns(work.prior, live, width, publish);
         grid.sync(); // The selected row may span any subset of the publishing CTAs.
+        retireDecodeFFNSum(work.prior, width);
 
         unsigned rows = live;
         auto read = work.read;
@@ -134,7 +137,7 @@ namespace
         {
             const auto &h = b.read;
             const auto &mixer = work.mix.projections[0];
-            return !b.rows.countOwner() && b.rows.physicalRows() == 1 && !b.tape && !b.prior.cohort.topK && !b.prior.sum.endpoints && h.hc == int(kCopies) && h.gain &&
+            return !b.rows.countOwner() && b.rows.physicalRows() == 1 && !b.tape && !b.prior.cohort.topK && h.hc == int(kCopies) && h.gain &&
                    h.hidden % int(threads) == 0 && h.hidden >= int(kSums * threads) && h.hidden <= int(kMaxQuarter * threads) &&
                    mixer.kind == wave::ResidentProjectionEncoding::F32 && !(reinterpret_cast<std::uintptr_t>(mixer.floating) & 15u);
         }
@@ -156,7 +159,16 @@ namespace
         {
             if (owns)
             {
-                const float value = work.prior.column(column);
+                namespace inlined = ::llaminar2::cuda::inline_rank_sum;
+                const auto &sum = work.prior.sum;
+                float value = work.prior.column(column);
+                unsigned epoch = 0u;
+                inlined::FirstLook look;
+                if (sum.endpoints)
+                {
+                    epoch = inlined::epochOf(sum, column);
+                    look = inlined::firstLook(sum, column);
+                }
                 float x[kCopies], post[kCopies], comb[kCopies][kCopies], y[kCopies];
 #pragma unroll
                 for (unsigned k = 0; k < kCopies; ++k)
@@ -166,6 +178,7 @@ namespace
 #pragma unroll
                     for (unsigned i = 0; i < kCopies; ++i) comb[i][k] = write.comb[kCopies * i + k];
                 }
+                if (sum.endpoints) value = inlined::receive(sum, column, value, epoch, &look); // The other half of the FFN, straight from its kernel.
 #pragma unroll
                 for (unsigned k = 0; k < kCopies; ++k)
                 {
@@ -202,6 +215,7 @@ namespace
             partial[threads * q + kChains * worker + j] = chain;
         }
         grid.sync();
+        retireDecodeFFNSum(work.prior, width); // Every worker has its columns.
         // ---- coefficients, by every worker for itself
         float loaded[kSums];
 #pragma unroll
@@ -291,6 +305,8 @@ HeadIngressProgram HeadIngressProgram::prepare(DeviceId device, const HeadIngres
         h.mixes != b.mixer.output || b.mixer.columns != h.hc || h.output == h.trunk || h.output == h.mixes ||
         h.output == w.block || h.output == b.prior.routed || h.mixes == w.block || h.mixes == b.prior.routed)
         throw std::invalid_argument("DeepSeek-V4 terminal head ingress lost its original FFN, trunk or head row authority");
+    if (b.prior.sum.endpoints && (b.tape || b.selectedLength))
+        throw std::invalid_argument("DeepSeek-V4 terminal head receives a sum only for one fixed decode row");
     HeadWork work{b.rows, b.prior, h, b.selectedLength, {}, {}, {}};
     if (b.tape) work.tape = sealDSparkHCTape(w, *b.tape);
     work.mix.input = h.trunk;

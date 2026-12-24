@@ -85,12 +85,48 @@ TEST(DeepSeekV4DecodeFlow, PreAttentionRangesCoverTheGrid)
             // Side jobs run on output blocks behind the row blocks, and never on a block that finishes a query head.
             EXPECT_GE(s.firstJob(), s.attention);
             EXPECT_GE(s.firstJob(), s.early + Schedule::kRowBlocks);
+            if (!indexHeads)
+            {
+                // Without a shortlist the blocks behind the side jobs project the state, and an idle row block publishes the late results.
+                EXPECT_EQ(s.firstJob() + Schedule::kJobs + Schedule::kStateBlocks, grid);
+                EXPECT_GE(s.lateBlock(), s.early);
+                EXPECT_LT(s.lateBlock(), std::min(s.keyBlocks(), s.early + Schedule::kRowBlocks));
+            }
             EXPECT_GE(s.holder(s.firstJob() + Schedule::kJobs - 1u), 32u);
         }
         EXPECT_TRUE(admitted);
         EXPECT_FALSE(Schedule::of(3u * 114u, indexHeads).admits(32u)) << "114 SMs use the general program";
         EXPECT_TRUE(Schedule::of(3u * 132u, indexHeads).admits(32u));
     }
+}
+
+/** @test The swap for the shortlist is a permutation of the attention blocks, and no value block shares the SM of block zero, which selects the shortlist. */
+TEST(DeepSeekV4DecodeFlow, ValueBlocksStayAwayFromTheShortlistLeader)
+{
+    for (unsigned grid = PreAttentionSchedule::kMinimumGrid; grid <= 3u * 200u; ++grid)
+        for (const unsigned indexHeads : {0u, 32u, 64u})
+        {
+            const auto s = PreAttentionSchedule::of(grid, indexHeads);
+            if (!s.admits(32u)) continue;
+            std::vector<unsigned> seen(grid);
+            for (unsigned b = 0; b < grid; ++b)
+            {
+                const unsigned n = s.attentionBlock(b);
+                ASSERT_LT(n, grid);
+                ++seen[n];
+                EXPECT_EQ(n < s.attention, b < s.attention) << "grid " << grid << " block " << b;
+                if (!indexHeads || b >= s.attention) EXPECT_EQ(n, b);
+            }
+            ASSERT_TRUE(std::all_of(seen.begin(), seen.end(), [](unsigned n) { return n == 1u; })) << "grid " << grid;
+            EXPECT_EQ(s.attentionBlock(0u), 0u);
+            const unsigned sms = grid / kResidents;
+            if (!indexHeads || grid % kResidents || sms <= 8u) continue;
+            for (const unsigned b : {sms, 2u * sms})
+            {
+                const unsigned n = s.attentionBlock(b);
+                EXPECT_TRUE(n < s.keyBlocks() || n >= s.attention) << "grid " << grid << " block " << b << " computes values beside the leader";
+            }
+        }
 }
 
 /** @test Neighbouring shares cover every column once, whatever the numbers, and differ by one column at most. */

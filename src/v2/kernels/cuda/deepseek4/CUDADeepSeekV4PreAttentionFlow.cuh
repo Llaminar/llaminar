@@ -948,8 +948,17 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
             const float inverse = projectHidden(args.read, memory.residual, raw ? exact.rawKV : exact.queryA, raw ? unit - Schedule::kQueryAPanels : unit,
                                                 args.normalized.projections[raw ? 1 : 0].output, panel, [&] { phase.await(Hidden, residual::kWorkers); });
             phase.arrive(raw ? RawState : QueryA);
-            if (const StateMatrices<Selected> matrices{args}; matrices.count())
+            if constexpr (!Selected)
             {
+                if (b == roles.lateBlock())
+                {
+                    __syncthreads(); // The panel is done.
+                    publishLate(args, memory, tag, storage);
+                }
+            }
+            else
+            {
+                const StateMatrices<Selected> matrices{args};
                 __syncthreads();
                 held::planTeams(matrices, teams, unit, Schedule::kRowBlocks);
                 held::preloadTeams<8>(matrices, teams); // The panel is done and nothing short runs in this block: the whole ring travels at once.
@@ -1059,18 +1068,23 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
         // The same numbers, computed again. Kept from the start, they would occupy registers in every section above.
         b = decode_flow::logicalBlock(flow::again(blockIdx.x), flow::again(gridDim.x));
         roles = Schedule::of(flow::again(gridDim.x), indexHeads);
+        if constexpr (Selected) b = roles.attentionBlock(b);
         const sparse::QKWave wave{a.output, after.a.output, queryHeads};
         const unsigned halves = 2u * queryHeads;
         // Work of single output blocks beside the critical path.
+        constexpr unsigned stateBlocks = Selected ? Schedule::kRowBlocks : Schedule::kStateBlocks;
         const auto doBeside = [&](unsigned job) {
             __syncthreads();
             position = positionNow();
-            if (job == Beside::Late) publishLate(args, memory, tag, storage);
+            if (job == Beside::Late)
+            {
+                if constexpr (Selected) publishLate(args, memory, tag, storage); // Otherwise a row block has done it.
+            }
             else if (job >= Beside::FirstFold)
             {
                 if (!Selected && completes(position))
                 {
-                    phase.await(States, Schedule::kRowBlocks);
+                    phase.await(States, stateBlocks);
                     foldShare(state, position, job - Beside::FirstFold, Beside::Jobs - Beside::FirstFold, scratch.seamTile, memory.folded);
                     phase.arrive(Fold);
                 }
@@ -1086,7 +1100,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
                 if (Selected || state.pool.pool)
                 {
                     const bool complete = completes(position);
-                    phase.await(States, Schedule::kRowBlocks);
+                    phase.await(States, stateBlocks);
                     if constexpr (Selected) commitRow<4, 512, CompressedStream::Attention, IndexerStorage::MXFP4>(state, int(position), scratch.compressor);
                     else
                     {
@@ -1123,6 +1137,20 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
             }
             __syncthreads();
         };
+        // ---- state of the compressors in layers without a shortlist
+        const auto projectStates = [&](unsigned unit) {
+            const StateMatrices<Selected> matrices{args};
+            if (!matrices.count()) return;
+            __syncthreads();
+            const float inverse = residual::inverseRMS(args.read, memory.residual.square[threadIdx.x], panel.sum); // The hidden row is long complete.
+            held::planTeams(matrices, teams, unit, Schedule::kStateBlocks);
+            held::preloadTeams<8>(matrices, teams);
+            float2 x[16];
+            held::readTeamInput(memory.residual.collapsed, args.read.gain, inverse, x);
+            held::projectTeams<3>(matrices, [&](unsigned entry, float sum) { matrices(entry & 15u).output[entry >> 16] = sum; }, x, teams,
+                                  [&](unsigned group) { if (group == 2u) phase.arrive(States); });
+            __syncthreads();
+        };
         // ---- low-rank output projection
         const auto projectLowRank = [&] {
             const unsigned t = threadIdx.x, number = b - roles.attention; // sixteen columns each
@@ -1157,13 +1185,16 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
                 // Full tiles of raw keys need no shortlist. The last key blocks, which have no selected tile, finish them while it is being made.
                 const unsigned rawJobs = Selected ? min(unsigned(plan.strip.raw / 16 * plan.strip.groups), kRawBlocks) : 0u;
                 bool raw = b >= keyBlocks - kRawBlocks && b - (keyBlocks - kRawBlocks) < rawJobs;
+                // The leader of the shortlist is the last key block that is free for a tile with selected rows. It takes the last place, which stays
+                // empty unless every other key block has such a tile.
+                const unsigned place = Selected ? (b ? b - 1u : keyBlocks - 1u) : b;
 #pragma unroll 1
                 for (int w = 0; w < waves(); ++w)
                 {
                     const int base = 10 * w;
                     const unsigned tasks = plan.tasks(base);
 #pragma unroll 1
-                    for (unsigned job = raw ? b - (keyBlocks - kRawBlocks) : rawJobs + b; job < tasks;)
+                    for (unsigned job = raw ? b - (keyBlocks - kRawBlocks) : rawJobs + place; job < tasks;)
                     {
                         const unsigned task = plan.task(job, base);
                         const int tile = task / plan.strip.groups;
@@ -1187,7 +1218,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
                             if (live) phase.arrive(Logits);
                             else __syncthreads();
                         }
-                        job = raw ? rawJobs + b : job + keyBlocks;
+                        job = raw ? rawJobs + place : job + keyBlocks;
                         raw = false;
                     }
                     // The next wave overwrites the scores of this one.
@@ -1236,7 +1267,11 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
         else
         {
             const unsigned job = b - roles.firstJob(); // huge for output blocks in front of the first one
-            if (!Selected && inFront(job >= Beside::Jobs)) projectLowRank();
+            if (!Selected && inFront(job >= Beside::Jobs))
+            {
+                if constexpr (!Selected) projectStates(job - Beside::Jobs);
+                projectLowRank();
+            }
             else
             {
                 if (job < Beside::Jobs) doBeside(job);

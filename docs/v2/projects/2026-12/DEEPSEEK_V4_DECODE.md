@@ -1,6 +1,6 @@
 # DeepSeek-V4 ordinary decode on two H100 NVLs — Dec 24
 
-Both [90% targets](DEEPSEEK_V4_ROOFLINE.md) remain open. Decode takes 4.63 ms per step, 42.9% of
+Both [90% targets](DEEPSEEK_V4_ROOFLINE.md) remain open. Decode takes 4.60 ms per step, 43.3% of
 the sustained bound for the bytes it now reads.
 
 ## FP8 projections on tensor cores (Dec 24)
@@ -12,11 +12,12 @@ the sustained bound for the bytes it now reads.
 
 Then, byte-identical: `0013d60df` loads panel rows 16 bytes at a time, 4.888 → 4.732 (−3.20%);
 `83ca6ec3f` spreads the [terminal head](DEEPSEEK_V4.md#terminal-head-of-a-decode-row-2026-12-24) over
-32 blocks, 4.715 → 4.633 (−1.75%). [Rejected trials](DEEPSEEK_V4.md#decode-bound-with-dependencies-2026-12-24).
+32 blocks, 4.715 → 4.633 (−1.75%); `c36ae0bdc` moves work to
+[idle blocks](DEEPSEEK_V4.md#idle-blocks-take-work-off-the-critical-path-2026-12-24), 4.659 → 4.595 (−1.37%).
 
 ## Decode dataflows with exact FP8 projections (Dec 23)
 
-Each layer still runs one pre-sum and one post grid per card. This step changed no arithmetic:
+Each layer still runs one pre-sum and one post grid per card. No arithmetic changed:
 
 - Both grids are dataflows: a block waits for the named results it needs instead of a whole-grid
   barrier, and the grids carry the FFN sum. The decode graphs have 98 to 100 nodes per card.
@@ -26,8 +27,7 @@ Each layer still runs one pre-sum and one post grid per card. This step changed 
   matrix that is not, as it already did for q_b and the shared experts on SM90. Useful reads fall
   from 8.891 to 6.295 GB per card and step.
 - The vocabulary head is split across the two cards by default and streams its one-row projections.
-- `ptxas` 13.0 dropped comparisons in the last step of the shortlist cutoff in one build; the source
-  now keeps them in every context.
+- `ptxas` 13.0 dropped comparisons of the shortlist cutoff in one build; now fixed.
 
 One exclusive round, two services per build, protocol as [below](#exclusive-release-timing):
 

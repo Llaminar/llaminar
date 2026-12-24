@@ -28,7 +28,8 @@ namespace
               tape_(std::move(tape))
         {
             const auto &w = prior_.write;
-            if (prior_.sum) throw std::invalid_argument("DeepSeek-V4 head ingress reads a complete FFN sum");
+            require(!prior_.sum || (rows.physicalRows() == 1 && !rows.countOwner() && !selected_ && !tape_),
+                "DeepSeek-V4 head ingress receives its FFN sum only for one fixed decode row");
             const auto live = mix_.prefill_live_rows;
             require(live.has_value() == (!selected_ && rows.countOwner() != nullptr) &&
                 (!live || live->captureIdentity() == rows.captureIdentity()),
@@ -156,10 +157,11 @@ namespace
             const auto &h = head_;
             const RowExtent extent{rows_.physicalRows(), rows_.countOwner()};
             if (prior_.cohort) cohort_ = prior_.cohort->bind(device());
+            if (prior_.sum) sum_ = prior_.sum->bind(device());
             cuda::HeadIngressBinding binding{
                 .rows = rows_,
                 .prior = {{extent, w.hc, w.hidden, ptr(w.block), ptr(w.post), ptr(w.comb), ptr(w.trunk), ptr(w.output)},
-                    prior_.routed ? ptr(*prior_.routed) : nullptr, {}, cohort_},
+                    prior_.routed ? ptr(*prior_.routed) : nullptr, sum_, cohort_},
                 .mixer = preparedProjection(mix_, *engine_),
                 .read = {.extent = selected_ ? RowExtent{1, nullptr} : extent, .hc = h.hc, .hidden = h.hidden, .head = true,
                     .normEps = h.normEps, .hcEps = h.hcEps, .sinkhornIters = h.sinkhornIters, .trunk = ptr(w.trunk),
@@ -212,6 +214,7 @@ namespace
             if (tape_) { mix(tape_->window); mix(tape_->layers); mix(tape_->ordinal); }
             mix(mix_.m); mix(mix_.k); mix(mix_.n); mix(codesCount_); mix(prior_.routed.has_value());
             prior_.signature(mix, cohort_);
+            mix(prior_.sum.has_value()); mix(reinterpret_cast<std::uintptr_t>(sum_.endpoints));
             mix(static_cast<unsigned>(mix_.B->native_type())); mix(static_cast<unsigned>(mix_.prefill_projection_arithmetic));
             mix(std::bit_cast<std::uint32_t>(head_.normEps)); mix(std::bit_cast<std::uint32_t>(head_.hcEps));
             mix(std::bit_cast<std::uint32_t>(head_.outputEps)); mix(head_.sinkhornIters);
@@ -221,6 +224,7 @@ namespace
         void invalidateKernelDynamicState() override
         {
             cohort_ = {};
+            sum_ = {};
             program_.reset(); codes_.reset(); scales_.reset(); engine_ = nullptr; generation_ = 0; stream_ = nullptr;
             for (auto &r : roots_) r.lease.reset();
         }
@@ -231,7 +235,7 @@ namespace
         {
             require(program_ && stream && stream == stream_ && workspace_ && workspace_->id() == generation_ &&
                 engine_ && engine_ == mix_.prepared_store->gemmKernel(*mix_.prepared_ref), "DeepSeek-V4 stale head ingress");
-            prior_.verify(device(), cohort_, {});
+            prior_.verify(device(), cohort_, sum_);
             for (const auto &r : roots_)
                 TransferEngine::instance().requireCapturedDeviceStorage(*r.lease, *r.tensor, device(), r.tensor->size_bytes());
             if (codesCount_)
@@ -242,6 +246,7 @@ namespace
         const DeviceRowRange rows_;
         const PriorFFN prior_;
         CohortRouteBroadcast cohort_{};
+        PeerPushBinding sum_{}; ///< Resolved with the operands; checked again before every replay.
         Projection mix_;
         const Primitive::HCRead head_;
         const std::int32_t *const selected_;
