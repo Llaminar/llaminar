@@ -558,6 +558,73 @@ namespace
         _mm512_storeu_ps(out, acc0);
         _mm512_storeu_ps(out + 16, acc1);
     }
+
+    /**
+     * @brief Multi-row (`1 <= R <= 8`) AVX-512 VNNI 16-col tile kernel reading `q4_tiles` ONCE
+     *        across all `R` verifier rows with zero-GPR-spill EVEX `{1to16}` broadcasts.
+     *
+     * Produces bit-for-bit identical dot products to `dotQ4ShadowTile16AVX512` for every row.
+     */
+    template <int R>
+    inline void dotQ4ShadowTile16MultiRowAVX512(
+        const std::uint8_t *tile,
+        const std::int32_t *lo_pack,   // [bpr * 4 * 8]
+        const std::int32_t *hi_pack,   // [bpr * 4 * 8]
+        const float *da_pack,          // [bpr * 8]
+        const float *neg8_pack,        // [bpr * 8]
+        int bpr,
+        float out[8][16]) noexcept
+    {
+        static_assert(R >= 1 && R <= 8);
+        const __m512i mask0f = _mm512_set1_epi8(0x0F);
+        __m512 acc[R];
+        for (int r = 0; r < R; ++r)
+            acc[r] = _mm512_setzero_ps();
+
+        for (int kb = 0; kb < bpr; ++kb)
+        {
+            const std::uint8_t *p =
+                tile + static_cast<std::size_t>(kb) * CPULMHeadShadowSlab::kTile16BlockBytes;
+            if (kb + 2 < bpr)
+            {
+                const std::uint8_t *pf =
+                    tile + static_cast<std::size_t>(kb + 2) * CPULMHeadShadowSlab::kTile16BlockBytes;
+                _mm_prefetch(reinterpret_cast<const char *>(pf), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char *>(pf + 128u), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char *>(pf + 256u), _MM_HINT_T0);
+            }
+            __m512i dot[R];
+            for (int r = 0; r < R; ++r)
+                dot[r] = _mm512_setzero_si512();
+            const std::int32_t *lo_kb = lo_pack + static_cast<std::size_t>(kb) * 32u;
+            const std::int32_t *hi_kb = hi_pack + static_cast<std::size_t>(kb) * 32u;
+            for (int j4 = 0; j4 < 4; ++j4)
+            {
+                const __m512i raw = _mm512_loadu_si512(p + static_cast<std::size_t>(j4) * 64u);
+                const __m512i lo = _mm512_and_si512(raw, mask0f);
+                const __m512i hi = _mm512_and_si512(_mm512_srli_epi16(raw, 4), mask0f);
+                const std::int32_t *lo_j = lo_kb + static_cast<std::size_t>(j4) * 8u;
+                const std::int32_t *hi_j = hi_kb + static_cast<std::size_t>(j4) * 8u;
+                for (int r = 0; r < R; ++r)
+                {
+                    dot[r] = _mm512_dpbusd_epi32(dot[r], lo, _mm512_set1_epi32(lo_j[r]));
+                    dot[r] = _mm512_dpbusd_epi32(dot[r], hi, _mm512_set1_epi32(hi_j[r]));
+                }
+            }
+            const __m512 dw = _mm512_cvtph_ps(
+                _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p + 256u)));
+            const float *da_kb = da_pack + static_cast<std::size_t>(kb) * 8u;
+            const float *n8_kb = neg8_pack + static_cast<std::size_t>(kb) * 8u;
+            for (int r = 0; r < R; ++r)
+            {
+                const __m512 inner = _mm512_fmadd_ps(
+                    _mm512_cvtepi32_ps(dot[r]), _mm512_set1_ps(da_kb[r]), _mm512_set1_ps(n8_kb[r]));
+                acc[r] = _mm512_fmadd_ps(dw, inner, acc[r]);
+            }
+        }
+        for (int r = 0; r < R; ++r)
+            _mm512_storeu_ps(out[r], acc[r]);
+    }
 #endif
 
 #if defined(__AVX2__)
@@ -617,6 +684,82 @@ namespace
         _mm256_storeu_ps(out, acc_lo);
         _mm256_storeu_ps(out + 8, acc_hi);
     }
+
+    /** @brief Spill-free 2-row AVX2 16-col tile kernel reading packed 8-row strip activations. */
+    inline void dotQ4ShadowTile16PairAVX2(
+        const std::uint8_t *tile,
+        const std::int32_t *lo_pack,
+        const std::int32_t *hi_pack,
+        const float *da_pack,
+        const float *neg8_pack,
+        int bpr,
+        int r0_in_strip,
+        float out0[16],
+        float out1[16]) noexcept
+    {
+        const __m256i mask0f = _mm256_set1_epi8(0x0F);
+        const __m256i ones16 = _mm256_set1_epi16(1);
+        __m256 acc0_lo = _mm256_setzero_ps(), acc0_hi = _mm256_setzero_ps();
+        __m256 acc1_lo = _mm256_setzero_ps(), acc1_hi = _mm256_setzero_ps();
+        for (int kb = 0; kb < bpr; ++kb)
+        {
+            const std::uint8_t *p =
+                tile + static_cast<std::size_t>(kb) * CPULMHeadShadowSlab::kTile16BlockBytes;
+            __m256i d0_lo = _mm256_setzero_si256(), d0_hi = _mm256_setzero_si256();
+            __m256i d1_lo = _mm256_setzero_si256(), d1_hi = _mm256_setzero_si256();
+            const std::int32_t *lo_kb = lo_pack + static_cast<std::size_t>(kb) * 32u + r0_in_strip;
+            const std::int32_t *hi_kb = hi_pack + static_cast<std::size_t>(kb) * 32u + r0_in_strip;
+            for (int j4 = 0; j4 < 4; ++j4)
+            {
+                const __m256i r0 = _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i *>(p + static_cast<std::size_t>(j4) * 64u));
+                const __m256i r1 = _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i *>(p + static_cast<std::size_t>(j4) * 64u + 32u));
+                const __m256i r0_lo = _mm256_and_si256(r0, mask0f);
+                const __m256i r0_hi = _mm256_and_si256(_mm256_srli_epi16(r0, 4), mask0f);
+                const __m256i r1_lo = _mm256_and_si256(r1, mask0f);
+                const __m256i r1_hi = _mm256_and_si256(_mm256_srli_epi16(r1, 4), mask0f);
+
+                const __m256i a0_lo = _mm256_set1_epi32(lo_kb[j4 * 8]);
+                const __m256i a0_hi = _mm256_set1_epi32(hi_kb[j4 * 8]);
+                d0_lo = _mm256_add_epi32(d0_lo, _mm256_madd_epi16(
+                    _mm256_add_epi16(_mm256_maddubs_epi16(r0_lo, a0_lo), _mm256_maddubs_epi16(r0_hi, a0_hi)), ones16));
+                d0_hi = _mm256_add_epi32(d0_hi, _mm256_madd_epi16(
+                    _mm256_add_epi16(_mm256_maddubs_epi16(r1_lo, a0_lo), _mm256_maddubs_epi16(r1_hi, a0_hi)), ones16));
+
+                const __m256i a1_lo = _mm256_set1_epi32(lo_kb[j4 * 8 + 1]);
+                const __m256i a1_hi = _mm256_set1_epi32(hi_kb[j4 * 8 + 1]);
+                d1_lo = _mm256_add_epi32(d1_lo, _mm256_madd_epi16(
+                    _mm256_add_epi16(_mm256_maddubs_epi16(r0_lo, a1_lo), _mm256_maddubs_epi16(r0_hi, a1_hi)), ones16));
+                d1_hi = _mm256_add_epi32(d1_hi, _mm256_madd_epi16(
+                    _mm256_add_epi16(_mm256_maddubs_epi16(r1_lo, a1_lo), _mm256_maddubs_epi16(r1_hi, a1_hi)), ones16));
+            }
+#if defined(__F16C__)
+            const __m256 dw_lo = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(p + 256u)));
+            const __m256 dw_hi = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(p + 272u)));
+#else
+            const auto *ds = reinterpret_cast<const std::uint16_t *>(p + 256u);
+            const __m256 dw_lo = _mm256_setr_ps(
+                fp16_to_fp32(ds[0]), fp16_to_fp32(ds[1]), fp16_to_fp32(ds[2]), fp16_to_fp32(ds[3]),
+                fp16_to_fp32(ds[4]), fp16_to_fp32(ds[5]), fp16_to_fp32(ds[6]), fp16_to_fp32(ds[7]));
+            const __m256 dw_hi = _mm256_setr_ps(
+                fp16_to_fp32(ds[8]), fp16_to_fp32(ds[9]), fp16_to_fp32(ds[10]), fp16_to_fp32(ds[11]),
+                fp16_to_fp32(ds[12]), fp16_to_fp32(ds[13]), fp16_to_fp32(ds[14]), fp16_to_fp32(ds[15]));
+#endif
+            const float *da_kb = da_pack + static_cast<std::size_t>(kb) * 8u + r0_in_strip;
+            const float *n8_kb = neg8_pack + static_cast<std::size_t>(kb) * 8u + r0_in_strip;
+            const __m256 da0 = _mm256_set1_ps(da_kb[0]), n80 = _mm256_set1_ps(n8_kb[0]);
+            const __m256 da1 = _mm256_set1_ps(da_kb[1]), n81 = _mm256_set1_ps(n8_kb[1]);
+            acc0_lo = _mm256_fmadd_ps(dw_lo, _mm256_fmadd_ps(_mm256_cvtepi32_ps(d0_lo), da0, n80), acc0_lo);
+            acc0_hi = _mm256_fmadd_ps(dw_hi, _mm256_fmadd_ps(_mm256_cvtepi32_ps(d0_hi), da0, n80), acc0_hi);
+            acc1_lo = _mm256_fmadd_ps(dw_lo, _mm256_fmadd_ps(_mm256_cvtepi32_ps(d1_lo), da1, n81), acc1_lo);
+            acc1_hi = _mm256_fmadd_ps(dw_hi, _mm256_fmadd_ps(_mm256_cvtepi32_ps(d1_hi), da1, n81), acc1_hi);
+        }
+        _mm256_storeu_ps(out0, acc0_lo);
+        _mm256_storeu_ps(out0 + 8, acc0_hi);
+        _mm256_storeu_ps(out1, acc1_lo);
+        _mm256_storeu_ps(out1 + 8, acc1_hi);
+    }
 #endif
 
     /** @brief Evaluate one 16-row tile using the active ISA (AVX-512 / AVX2 / NEON / Scalar). */
@@ -658,6 +801,86 @@ namespace
             out[r] = dotQ4ShadowSingleRow(slab, a_lo, a_hi, da, neg8_da_sumqs, r0 + r, isa);
         for (int r = r_end; r < 16; ++r)
             out[r] = 0.0f;
+    }
+
+    /** @brief Evaluate one 16-col tile across a strip of `strip_rows` (`1..8`) verifier rows. */
+    inline void dispatchDotQ4ShadowTile16Strip(
+        const CPULMHeadShadowSlab &slab,
+        int tile_idx,
+        int r_base,
+        int strip_rows,
+        const std::int32_t *lo_pack,
+        const std::int32_t *hi_pack,
+        const float *da_pack,
+        const float *neg8_pack,
+        const std::int8_t *a_lo_all,
+        const std::int8_t *a_hi_all,
+        const float *da_all,
+        const float *neg8_all,
+        int bpr_pad4,
+        ISALevel isa,
+        float out[8][16]) noexcept
+    {
+        const std::uint8_t *tile =
+            slab.q4_tiles.data() + static_cast<std::size_t>(tile_idx) * slab.tile_stride_bytes;
+        const int bpr = slab.blocks_per_row;
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+        if (isa >= ISALevel::AVX512)
+        {
+            switch (strip_rows)
+            {
+            case 8: dotQ4ShadowTile16MultiRowAVX512<8>(tile, lo_pack, hi_pack, da_pack, neg8_pack, bpr, out); return;
+            case 7: dotQ4ShadowTile16MultiRowAVX512<7>(tile, lo_pack, hi_pack, da_pack, neg8_pack, bpr, out); return;
+            case 6: dotQ4ShadowTile16MultiRowAVX512<6>(tile, lo_pack, hi_pack, da_pack, neg8_pack, bpr, out); return;
+            case 5: dotQ4ShadowTile16MultiRowAVX512<5>(tile, lo_pack, hi_pack, da_pack, neg8_pack, bpr, out); return;
+            case 4: dotQ4ShadowTile16MultiRowAVX512<4>(tile, lo_pack, hi_pack, da_pack, neg8_pack, bpr, out); return;
+            case 3: dotQ4ShadowTile16MultiRowAVX512<3>(tile, lo_pack, hi_pack, da_pack, neg8_pack, bpr, out); return;
+            case 2: dotQ4ShadowTile16MultiRowAVX512<2>(tile, lo_pack, hi_pack, da_pack, neg8_pack, bpr, out); return;
+            default: dotQ4ShadowTile16MultiRowAVX512<1>(tile, lo_pack, hi_pack, da_pack, neg8_pack, bpr, out); return;
+            }
+        }
+#endif
+#if defined(__AVX2__)
+        if (isa >= ISALevel::AVX2)
+        {
+            int sr = 0;
+            for (; sr + 2 <= strip_rows; sr += 2)
+            {
+                dotQ4ShadowTile16PairAVX2(
+                    tile, lo_pack, hi_pack, da_pack, neg8_pack, bpr, sr, out[sr], out[sr + 1]);
+            }
+            if (sr < strip_rows)
+            {
+                const int r = r_base + sr;
+                const std::size_t q_off = static_cast<std::size_t>(r) * static_cast<std::size_t>(bpr_pad4);
+                dotQ4ShadowTile16AVX2(
+                    tile,
+                    reinterpret_cast<const std::int32_t *>(a_lo_all + q_off * 16u),
+                    reinterpret_cast<const std::int32_t *>(a_hi_all + q_off * 16u),
+                    da_all + q_off, neg8_all + q_off, bpr, out[sr]);
+            }
+            return;
+        }
+#endif
+        (void)lo_pack;
+        (void)hi_pack;
+        (void)da_pack;
+        (void)neg8_pack;
+        const int col0 = tile_idx * 16;
+        const int c_end = std::min(16, slab.N - col0);
+        for (int sr = 0; sr < strip_rows; ++sr)
+        {
+            const int r = r_base + sr;
+            const std::size_t q_off = static_cast<std::size_t>(r) * static_cast<std::size_t>(bpr_pad4);
+            const std::int8_t *alo = a_lo_all + q_off * 16u;
+            const std::int8_t *ahi = a_hi_all + q_off * 16u;
+            const float *da = da_all + q_off;
+            const float *n8 = neg8_all + q_off;
+            for (int c = 0; c < c_end; ++c)
+                out[sr][c] = dotQ4ShadowSingleRow(slab, alo, ahi, da, n8, col0 + c, isa);
+            for (int c = c_end; c < 16; ++c)
+                out[sr][c] = 0.0f;
+        }
     }
 
     /** @brief Evaluate one full 64-col chunk (or 16-col Q8_0 subchunk) into `out64` matching production 0-ULP order. */
@@ -981,7 +1204,8 @@ float CPULMHeadShadowEngine::dotQ4ShadowRowForTesting(
 bool CPULMHeadShadowEngine::prepare(
     const CPUNativeQuantisedPackedWeights &packed,
     int max_threads,
-    bool allocate_ub_buffer)
+    bool allocate_ub_buffer,
+    int max_rows)
 {
     prepared_ = false;
     slab_ = getOrBuildCPULMHeadShadowSlab(packed);
@@ -989,7 +1213,9 @@ bool CPULMHeadShadowEngine::prepare(
         return false;
 
     const int nt = std::clamp(max_threads, 1, kMaxThreads);
+    const int mr = std::clamp(max_rows, 1, kMaxMultiRows);
     prepared_max_threads_ = nt;
+    prepared_max_rows_ = mr;
     const int bpr = slab_->blocks_per_row;
     const int bpr_pad4 = ((bpr + 3) / 4) * 4;
     act_.bpr = bpr;
@@ -1003,7 +1229,7 @@ bool CPULMHeadShadowEngine::prepare(
     thread_topk_.resize(static_cast<std::size_t>(nt) * kMaxRefineTopK);
     thread_topk_counts_.assign(static_cast<std::size_t>(nt), 0);
 
-    if (allocate_ub_buffer)
+    if (allocate_ub_buffer && mr == 1)
     {
         ub_.resize(static_cast<std::size_t>(slab_->N), 0.0f);
         thread_survivors_.resize(static_cast<std::size_t>(nt));
@@ -1013,6 +1239,40 @@ bool CPULMHeadShadowEngine::prepare(
         survivors_.reserve(1024);
         survivor_unit_starts_.reserve(1025);
         refined_vals_.reserve(1024);
+    }
+
+    if (mr > 1 || allocate_ub_buffer)
+    {
+        if (mr > 1)
+        {
+            const std::size_t mr_sz = static_cast<std::size_t>(mr);
+            const std::size_t strips = static_cast<std::size_t>((mr + kMultiRowStripRows - 1) / kMultiRowStripRows);
+            mr_act_.q8.resize(mr_sz * static_cast<std::size_t>(bpr));
+            mr_act_.a_lo.resize(mr_sz * static_cast<std::size_t>(bpr_pad4) * 16u, 0);
+            mr_act_.a_hi.resize(mr_sz * static_cast<std::size_t>(bpr_pad4) * 16u, 0);
+            mr_act_.da.resize(mr_sz * static_cast<std::size_t>(bpr_pad4), 0.0f);
+            mr_act_.neg8_da_sumqs.resize(mr_sz * static_cast<std::size_t>(bpr_pad4), 0.0f);
+            mr_act_.lo_pack.resize(strips * static_cast<std::size_t>(bpr) * 32u, 0);
+            mr_act_.hi_pack.resize(strips * static_cast<std::size_t>(bpr) * 32u, 0);
+            mr_act_.da_pack.resize(strips * static_cast<std::size_t>(bpr) * 8u, 0.0f);
+            mr_act_.neg8_pack.resize(strips * static_cast<std::size_t>(bpr) * 8u, 0.0f);
+
+            mr_ub_.resize(mr_sz * static_cast<std::size_t>(slab_->N), 0.0f);
+            mr_thread_topk_.resize(static_cast<std::size_t>(nt) * mr_sz * kMaxMultiRowSeeds);
+            mr_thread_topk_counts_.assign(static_cast<std::size_t>(nt) * mr_sz, 0);
+            mr_thread_survivors_.resize(static_cast<std::size_t>(nt) * kMaxMultiRows);
+            for (int t = 0; t < nt; ++t)
+            {
+                for (int r = 0; r < mr; ++r)
+                    mr_thread_survivors_[static_cast<std::size_t>(t * kMaxMultiRows + r)].reserve(64);
+            }
+            for (int r = 0; r < mr; ++r)
+            {
+                mr_survivors_[static_cast<std::size_t>(r)].reserve(512);
+                mr_refined_vals_[static_cast<std::size_t>(r)].reserve(512);
+            }
+            mr_refine_units_.reserve(1024);
+        }
     }
 
     const auto &cache = CPUExecutionGeometry::local().cache;
@@ -1944,6 +2204,639 @@ publish_gathered:
     record_sub("mtp0_lm_4_gather_publish", "main_lm_shadow_4_gather_publish");
 
     // CollectiveTeam invariant: publish all writes and return identical status across all threads.
+#pragma omp barrier
+    return team_ok_.load(std::memory_order_relaxed);
+}
+
+bool CPULMHeadShadowEngine::executeMultiRowExactInTeam(
+    const CPUNativeQuantisedPackedWeights &packed,
+    const CPULMHeadShadowMultiRowRequest &req)
+{
+    if (!prepared_ || !slab_ || !slab_->valid() || !req.hidden || !req.pairs_output ||
+        req.live_rows <= 0 || req.live_rows > prepared_max_rows_ || req.live_rows > kMaxMultiRows)
+    {
+        return false;
+    }
+
+    const int M = req.live_rows;
+    const int N = slab_->N;
+    const int K = slab_->K;
+    const int bpr = act_.bpr;
+    const int bpr_pad4 = act_.bpr_pad4;
+    if (mr_ub_.size() < static_cast<std::size_t>(M) * static_cast<std::size_t>(N))
+        return false;
+
+    const ISALevel isa = req.isa_override.value_or(activeISALevel());
+    const int tid = omp_get_thread_num();
+    const int nt = std::clamp(omp_get_num_threads(), 1, prepared_max_threads_);
+    const int tp_degree = (req.tp_ctx && req.tp_ctx->degree() > 1) ? req.tp_ctx->degree() : 1;
+    if (tp_degree > kMaxTPDegree)
+        return false;
+    const bool use_fast_ag = (tp_degree > 1 && req.tp_ctx && req.tp_ctx->hasFastInTeamShmemAllgather());
+    const float neg_inf = -std::numeric_limits<float>::infinity();
+    const int vocab_limit_global = req.full_vocab > 0 ? req.full_vocab : (req.vocab_offset + N);
+    const int strip_count = (M + kMultiRowStripRows - 1) / kMultiRowStripRows;
+
+    const bool track_sub = (tid == 0 && PerfStatsCollector::isDomainEnabled("mk_sub"));
+    using SteadyClock = std::chrono::steady_clock;
+    auto t_mark = track_sub ? SteadyClock::now() : SteadyClock::time_point{};
+    auto record_sub = [&](const char *name) {
+        if (!track_sub)
+            return;
+        const auto now = SteadyClock::now();
+        const uint64_t ns = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(now - t_mark).count());
+        PerfStatsCollector::recordTimingNs("mk_sub", name, ns, "decode", "cpu");
+        t_mark = now;
+    };
+
+    if (tid == 0)
+        team_ok_.store(true, std::memory_order_relaxed);
+
+    // Phase 1: Parallel per-row activation quantization + zero-false-sharing strip repack.
+#pragma omp for schedule(static)
+    for (int r = 0; r < M; ++r)
+    {
+        const std::size_t q_off = static_cast<std::size_t>(r) * static_cast<std::size_t>(bpr_pad4);
+        packActivationForShadow(
+            req.hidden + static_cast<std::size_t>(r) * static_cast<std::size_t>(K),
+            K,
+            packed.numerical_policy,
+            mr_act_.q8.data() + static_cast<std::size_t>(r) * static_cast<std::size_t>(bpr),
+            mr_act_.a_lo.data() + q_off * 16u,
+            mr_act_.a_hi.data() + q_off * 16u,
+            mr_act_.da.data() + q_off,
+            mr_act_.neg8_da_sumqs.data() + q_off,
+            bpr,
+            bpr_pad4,
+            &mr_act_.anorm[static_cast<std::size_t>(r)]);
+    }
+#pragma omp for schedule(static)
+    for (int kb = 0; kb < bpr; ++kb)
+    {
+        for (int s = 0; s < strip_count; ++s)
+        {
+            const int r_base = s * kMultiRowStripRows;
+            const int strip_rows = std::min(kMultiRowStripRows, M - r_base);
+            std::int32_t *lo_dst =
+                mr_act_.lo_pack.data() +
+                (static_cast<std::size_t>(s) * static_cast<std::size_t>(bpr) + static_cast<std::size_t>(kb)) * 32u;
+            std::int32_t *hi_dst =
+                mr_act_.hi_pack.data() +
+                (static_cast<std::size_t>(s) * static_cast<std::size_t>(bpr) + static_cast<std::size_t>(kb)) * 32u;
+            float *da_dst =
+                mr_act_.da_pack.data() +
+                (static_cast<std::size_t>(s) * static_cast<std::size_t>(bpr) + static_cast<std::size_t>(kb)) * 8u;
+            float *n8_dst =
+                mr_act_.neg8_pack.data() +
+                (static_cast<std::size_t>(s) * static_cast<std::size_t>(bpr) + static_cast<std::size_t>(kb)) * 8u;
+            for (int sr = 0; sr < strip_rows; ++sr)
+            {
+                const int r = r_base + sr;
+                const std::size_t q_off = static_cast<std::size_t>(r) * static_cast<std::size_t>(bpr_pad4);
+                const auto *lo32 = reinterpret_cast<const std::int32_t *>(mr_act_.a_lo.data() + q_off * 16u) + kb * 4;
+                const auto *hi32 = reinterpret_cast<const std::int32_t *>(mr_act_.a_hi.data() + q_off * 16u) + kb * 4;
+                for (int j4 = 0; j4 < 4; ++j4)
+                {
+                    lo_dst[j4 * 8 + sr] = lo32[j4];
+                    hi_dst[j4 * 8 + sr] = hi32[j4];
+                }
+                da_dst[sr] = mr_act_.da[q_off + static_cast<std::size_t>(kb)];
+                n8_dst[sr] = mr_act_.neg8_da_sumqs[q_off + static_cast<std::size_t>(kb)];
+            }
+            for (int sr = strip_rows; sr < kMultiRowStripRows; ++sr)
+            {
+                for (int j4 = 0; j4 < 4; ++j4)
+                {
+                    lo_dst[j4 * 8 + sr] = 0;
+                    hi_dst[j4 * 8 + sr] = 0;
+                }
+                da_dst[sr] = 0.0f;
+                n8_dst[sr] = 0.0f;
+            }
+        }
+    }
+    record_sub("verifier_lm_shadow_1_pack");
+
+    // Phase 2: Single-stream multi-row Q4_0 shadow scan + outward-rounded UB + Top-4 seeds.
+    // Every thread `tid` owns identical disjoint ascending column range `[col_begin, col_end)` in
+    // Phase 2 (write `mr_ub_`) and Phase 4 (read `mr_ub_`), keeping `mr_ub_` 100% L2-resident!
+    const int full_tiles16 = N / 16;
+    const int t_begin = (tid < nt) ? ((tid * full_tiles16) / nt) : full_tiles16;
+    const int t_end = (tid < nt) ? (((tid + 1) * full_tiles16) / nt) : full_tiles16;
+    const int col_begin = t_begin * 16;
+    const int col_end = (tid < nt) ? ((tid + 1 == nt) ? N : (t_end * 16)) : N;
+
+    ScoredRow my_topk[kMaxMultiRows][kMaxMultiRowSeeds];
+    int my_topk_cnt[kMaxMultiRows]{};
+    const std::uint16_t *const rad_base = slab_->radii.data();
+    float *const ub_base = mr_ub_.data();
+    const std::size_t N_sz = static_cast<std::size_t>(N);
+
+    auto push_ub16_strip = [&](int r_base, int strip_rows, int col0, const float scores[8][16]) {
+#if defined(__AVX512F__)
+        if (isa >= ISALevel::AVX512)
+        {
+            const __m512 vzero = _mm512_setzero_ps();
+            const __m512i vexp_mask = _mm512_set1_epi32(0x7f800000);
+            const __m512i vsign_mask = _mm512_set1_epi32(static_cast<int>(0x80000000u));
+            const __m512i vone = _mm512_set1_epi32(1);
+            const __m512i vneg_one = _mm512_set1_epi32(-1);
+            const __m512 rv = _mm512_cvtph_ps(
+                _mm256_loadu_si256(reinterpret_cast<const __m256i *>(rad_base + col0)));
+            for (int sr = 0; sr < strip_rows; ++sr)
+            {
+                const int r = r_base + sr;
+                const __m512 sv = _mm512_load_ps(scores[sr]);
+                __m512 ub = _mm512_add_ps(
+                    sv, _mm512_mul_ps(rv, _mm512_set1_ps(mr_act_.anorm[static_cast<std::size_t>(r)])));
+                ub = _mm512_add_ps(ub, vzero);
+                const __m512i bits = _mm512_castps_si512(ub);
+                const __mmask16 is_finite =
+                    _mm512_cmpneq_epi32_mask(_mm512_and_si512(bits, vexp_mask), vexp_mask);
+                const __mmask16 is_neg = _mm512_test_epi32_mask(bits, vsign_mask);
+                const __m512i delta = _mm512_mask_mov_epi32(vone, is_neg, vneg_one);
+                const __m512i next_bits = _mm512_mask_add_epi32(bits, is_finite, bits, delta);
+                _mm512_storeu_ps(
+                    ub_base + static_cast<std::size_t>(r) * N_sz + col0,
+                    _mm512_castsi512_ps(next_bits));
+                int &cnt = my_topk_cnt[r];
+                if (cnt == kMaxMultiRowSeeds)
+                {
+                    const __m512 vth = _mm512_set1_ps(my_topk[r][kMaxMultiRowSeeds - 1].score);
+                    unsigned mask = static_cast<unsigned>(_mm512_cmp_ps_mask(sv, vth, _CMP_GE_OQ));
+                    while (mask)
+                    {
+                        const int k = std::countr_zero(mask);
+                        mask &= mask - 1u;
+                        insertTopK<false>(my_topk[r], cnt, kMaxMultiRowSeeds, scores[sr][k], col0 + k);
+                    }
+                }
+                else
+                {
+                    for (int k = 0; k < 16; ++k)
+                        insertTopK<false>(my_topk[r], cnt, kMaxMultiRowSeeds, scores[sr][k], col0 + k);
+                }
+            }
+            return;
+        }
+#endif
+#if defined(__AVX2__) && defined(__F16C__)
+        if (isa >= ISALevel::AVX2)
+        {
+            const __m256 vzero = _mm256_setzero_ps();
+            const __m256i vexp_mask = _mm256_set1_epi32(0x7f800000);
+            const __m256i vone = _mm256_set1_epi32(1);
+            const __m256i vneg_one = _mm256_set1_epi32(-1);
+            const __m256i vzero_i = _mm256_setzero_si256();
+            const __m256 rv0 = _mm256_cvtph_ps(
+                _mm_loadu_si128(reinterpret_cast<const __m128i *>(rad_base + col0)));
+            const __m256 rv1 = _mm256_cvtph_ps(
+                _mm_loadu_si128(reinterpret_cast<const __m128i *>(rad_base + col0 + 8)));
+            for (int sr = 0; sr < strip_rows; ++sr)
+            {
+                const int r = r_base + sr;
+                const __m256 vanorm = _mm256_set1_ps(mr_act_.anorm[static_cast<std::size_t>(r)]);
+                auto store_half = [&](int half, __m256 rv) {
+                    const __m256 sv = _mm256_load_ps(scores[sr] + half);
+                    __m256 ub = _mm256_add_ps(sv, _mm256_mul_ps(rv, vanorm));
+                    ub = _mm256_add_ps(ub, vzero);
+                    const __m256i bits = _mm256_castps_si256(ub);
+                    const __m256i is_inf_nan = _mm256_cmpeq_epi32(_mm256_and_si256(bits, vexp_mask), vexp_mask);
+                    const __m256i is_neg = _mm256_cmpgt_epi32(vzero_i, bits);
+                    const __m256i delta = _mm256_blendv_epi8(vone, vneg_one, is_neg);
+                    const __m256i next_bits = _mm256_add_epi32(bits, _mm256_andnot_si256(is_inf_nan, delta));
+                    _mm256_storeu_ps(
+                        ub_base + static_cast<std::size_t>(r) * N_sz + col0 + half,
+                        _mm256_castsi256_ps(next_bits));
+                };
+                store_half(0, rv0);
+                store_half(8, rv1);
+                int &cnt = my_topk_cnt[r];
+                for (int k = 0; k < 16; ++k)
+                    insertTopK<false>(my_topk[r], cnt, kMaxMultiRowSeeds, scores[sr][k], col0 + k);
+            }
+            return;
+        }
+#endif
+        float r_vals[16];
+        for (int k = 0; k < 16; ++k)
+            r_vals[k] = fp16_to_fp32(rad_base[col0 + k]);
+        for (int sr = 0; sr < strip_rows; ++sr)
+        {
+            const int r = r_base + sr;
+            const float anorm = mr_act_.anorm[static_cast<std::size_t>(r)];
+            float *ub_r = ub_base + static_cast<std::size_t>(r) * N_sz + col0;
+            int &cnt = my_topk_cnt[r];
+            for (int k = 0; k < 16; ++k)
+            {
+                ub_r[k] = std::nextafter(scores[sr][k] + r_vals[k] * anorm, std::numeric_limits<float>::infinity());
+                insertTopK<false>(my_topk[r], cnt, kMaxMultiRowSeeds, scores[sr][k], col0 + k);
+            }
+        }
+    };
+
+    if (tid < nt)
+    {
+        for (int t = t_begin; t < t_end; ++t)
+        {
+            const int col0 = t * 16;
+            for (int s = 0; s < strip_count; ++s)
+            {
+                const int r_base = s * kMultiRowStripRows;
+                const int strip_rows = std::min(kMultiRowStripRows, M - r_base);
+                alignas(64) float scores[8][16];
+                dispatchDotQ4ShadowTile16Strip(
+                    *slab_, t, r_base, strip_rows,
+                    mr_act_.lo_pack.data() + static_cast<std::size_t>(s) * static_cast<std::size_t>(bpr) * 32u,
+                    mr_act_.hi_pack.data() + static_cast<std::size_t>(s) * static_cast<std::size_t>(bpr) * 32u,
+                    mr_act_.da_pack.data() + static_cast<std::size_t>(s) * static_cast<std::size_t>(bpr) * 8u,
+                    mr_act_.neg8_pack.data() + static_cast<std::size_t>(s) * static_cast<std::size_t>(bpr) * 8u,
+                    mr_act_.a_lo.data(), mr_act_.a_hi.data(),
+                    mr_act_.da.data(), mr_act_.neg8_da_sumqs.data(),
+                    bpr_pad4, isa, scores);
+                push_ub16_strip(r_base, strip_rows, col0, scores);
+            }
+        }
+        // Tail columns [full_tiles16 * 16, N) owned exclusively by the final active thread.
+        if (tid + 1 == nt)
+        {
+            for (int col = full_tiles16 * 16; col < N; ++col)
+            {
+                const float r_rad = fp16_to_fp32(rad_base[col]);
+                for (int r = 0; r < M; ++r)
+                {
+                    const std::size_t q_off = static_cast<std::size_t>(r) * static_cast<std::size_t>(bpr_pad4);
+                    const float sc = dotQ4ShadowSingleRow(
+                        *slab_,
+                        mr_act_.a_lo.data() + q_off * 16u,
+                        mr_act_.a_hi.data() + q_off * 16u,
+                        mr_act_.da.data() + q_off,
+                        mr_act_.neg8_da_sumqs.data() + q_off,
+                        col, isa);
+                    ub_base[static_cast<std::size_t>(r) * N_sz + col] =
+                        std::nextafter(sc + r_rad * mr_act_.anorm[static_cast<std::size_t>(r)],
+                                       std::numeric_limits<float>::infinity());
+                    insertTopK<false>(my_topk[r], my_topk_cnt[r], kMaxMultiRowSeeds, sc, col);
+                }
+            }
+        }
+        for (int r = 0; r < M; ++r)
+        {
+            const std::size_t slot = static_cast<std::size_t>(tid * prepared_max_rows_ + r);
+            mr_thread_topk_counts_[slot] = my_topk_cnt[r];
+            for (int k = 0; k < my_topk_cnt[r]; ++k)
+                mr_thread_topk_[slot * kMaxMultiRowSeeds + static_cast<std::size_t>(k)] = my_topk[r][k];
+        }
+    }
+#pragma omp barrier
+    record_sub("verifier_lm_shadow_2_q4_scan");
+
+    // Phase 3: Parallel per-row top-4 seed merge + parallel exact seed evaluation + ONE batched M*8B AG.
+#pragma omp for schedule(static)
+    for (int r = 0; r < M; ++r)
+    {
+        ScoredRow best_seeds[kMaxMultiRowSeeds];
+        int seed_cnt = 0;
+        for (int t = 0; t < nt; ++t)
+        {
+            const std::size_t slot = static_cast<std::size_t>(t * prepared_max_rows_ + r);
+            const int tc = mr_thread_topk_counts_[slot];
+            const ScoredRow *src = mr_thread_topk_.data() + slot * kMaxMultiRowSeeds;
+            for (int k = 0; k < tc; ++k)
+                insertTopK<false>(best_seeds, seed_cnt, kMaxMultiRowSeeds, src[k].score, src[k].col);
+        }
+        mr_seed_cnt_[static_cast<std::size_t>(r)] = seed_cnt;
+        for (int k = 0; k < seed_cnt; ++k)
+            mr_seed_cols_[static_cast<std::size_t>(r * kMaxMultiRowSeeds + k)] = best_seeds[k].col;
+    }
+
+    const int total_seed_slots = M * kMaxMultiRowSeeds;
+#pragma omp for schedule(dynamic, 1)
+    for (int idx = 0; idx < total_seed_slots; ++idx)
+    {
+        const int r = idx / kMaxMultiRowSeeds;
+        const int k = idx % kMaxMultiRowSeeds;
+        if (k < mr_seed_cnt_[static_cast<std::size_t>(r)])
+        {
+            mr_seed_vals_[static_cast<std::size_t>(idx)] = evaluateExactNativeCol(
+                packed,
+                mr_act_.q8.data() + static_cast<std::size_t>(r) * static_cast<std::size_t>(bpr),
+                mr_seed_cols_[static_cast<std::size_t>(idx)],
+                prepared_k_tiles_,
+                isa);
+        }
+    }
+
+    if (tid == 0)
+    {
+        for (int r = 0; r < M; ++r)
+        {
+            float tau_local = neg_inf;
+            int best_seed_col = 0;
+            const int scnt = mr_seed_cnt_[static_cast<std::size_t>(r)];
+            for (int k = 0; k < scnt; ++k)
+            {
+                const int idx = r * kMaxMultiRowSeeds + k;
+                const float ev = mr_seed_vals_[static_cast<std::size_t>(idx)];
+                const int scol = mr_seed_cols_[static_cast<std::size_t>(idx)];
+                if (ev > tau_local || (ev == tau_local && scol < best_seed_col))
+                {
+                    tau_local = ev;
+                    best_seed_col = scol;
+                }
+            }
+            mr_seed_send_[static_cast<std::size_t>(r) * 2u] = tau_local;
+            mr_seed_send_[static_cast<std::size_t>(r) * 2u + 1u] =
+                std::bit_cast<float>(static_cast<std::int32_t>(req.vocab_offset + best_seed_col));
+            mr_global_tau_[static_cast<std::size_t>(r)] = tau_local;
+        }
+        if (tp_degree > 1 && !use_fast_ag && req.tp_ctx)
+        {
+            if (req.tp_ctx->allgatherFloats(
+                    mr_seed_send_.data(), mr_seed_recv_.data(), static_cast<std::size_t>(M) * 2u))
+            {
+                for (int r = 0; r < M; ++r)
+                {
+                    float gtau = neg_inf;
+                    for (int p = 0; p < tp_degree; ++p)
+                    {
+                        gtau = std::max(
+                            gtau,
+                            mr_seed_recv_[static_cast<std::size_t>(p * M + r) * 2u]);
+                    }
+                    mr_global_tau_[static_cast<std::size_t>(r)] = gtau;
+                }
+            }
+            else
+            {
+                team_ok_.store(false, std::memory_order_relaxed);
+            }
+        }
+    }
+    if (use_fast_ag)
+    {
+#pragma omp barrier
+        if (!req.tp_ctx->allgatherFloats(
+                mr_seed_send_.data(), mr_seed_recv_.data(), static_cast<std::size_t>(M) * 2u))
+        {
+            team_ok_.store(false, std::memory_order_relaxed);
+        }
+        else if (tid == 0)
+        {
+            for (int r = 0; r < M; ++r)
+            {
+                float gtau = neg_inf;
+                for (int p = 0; p < tp_degree; ++p)
+                {
+                    gtau = std::max(
+                        gtau,
+                        mr_seed_recv_[static_cast<std::size_t>(p * M + r) * 2u]);
+                }
+                mr_global_tau_[static_cast<std::size_t>(r)] = gtau;
+            }
+        }
+    }
+#pragma omp barrier
+    record_sub("verifier_lm_shadow_3_seed_ag");
+    if (!team_ok_.load(std::memory_order_relaxed))
+        return false;
+
+    // Phase 4: L2-hot per-thread SIMD survivor compaction + parallel chunk-deduped exact refinement.
+    if (tid < nt)
+    {
+        for (int r = 0; r < M; ++r)
+        {
+            auto &my_surv = mr_thread_survivors_[static_cast<std::size_t>(tid * kMaxMultiRows + r)];
+            my_surv.clear();
+            const float *ub_row = ub_base + static_cast<std::size_t>(r) * N_sz;
+            const float tau = mr_global_tau_[static_cast<std::size_t>(r)];
+            int col = col_begin;
+#if defined(__AVX512F__)
+            if (isa >= ISALevel::AVX512 && col_end - col >= 16)
+            {
+                const __m512 vtau = _mm512_set1_ps(tau);
+                for (; col + 16 <= col_end; col += 16)
+                {
+                    unsigned mask = static_cast<unsigned>(
+                        _mm512_cmp_ps_mask(_mm512_loadu_ps(ub_row + col), vtau, _CMP_NLT_UQ));
+                    while (mask)
+                    {
+                        const int k = std::countr_zero(mask);
+                        mask &= mask - 1u;
+                        my_surv.push_back(col + k);
+                    }
+                }
+            }
+#endif
+#if defined(__AVX2__)
+            if (isa >= ISALevel::AVX2 && col_end - col >= 8)
+            {
+                const __m256 vtau = _mm256_set1_ps(tau);
+                for (; col + 8 <= col_end; col += 8)
+                {
+                    unsigned mask = static_cast<unsigned>(_mm256_movemask_ps(
+                        _mm256_cmp_ps(_mm256_loadu_ps(ub_row + col), vtau, _CMP_NLT_UQ)));
+                    while (mask)
+                    {
+                        const int k = std::countr_zero(mask);
+                        mask &= mask - 1u;
+                        my_surv.push_back(col + k);
+                    }
+                }
+            }
+#endif
+            for (; col < col_end; ++col)
+            {
+                if (!(ub_row[col] < tau))
+                    my_surv.push_back(col);
+            }
+        }
+    }
+#pragma omp barrier
+
+    const bool q8_subchunk =
+        packed.codebook_id == native_quantised_formats::Q8_0.codebook_id &&
+        !packed.is_superblock && !packed.is_asymmetric &&
+        packed.usesSignedInt8SingleScale() &&
+        isa >= ISALevel::AVX2;
+    const int unit_shift = q8_subchunk ? 4 : 6;
+
+    if (tid == 0)
+    {
+        mr_refine_units_.clear();
+        int total_surv_all = 0;
+        for (int r = 0; r < M; ++r)
+        {
+            int total_r = 0;
+            for (int t = 0; t < nt; ++t)
+                total_r += static_cast<int>(
+                    mr_thread_survivors_[static_cast<std::size_t>(t * kMaxMultiRows + r)].size());
+            total_surv_all += total_r;
+            auto &surv_r = mr_survivors_[static_cast<std::size_t>(r)];
+            auto &vals_r = mr_refined_vals_[static_cast<std::size_t>(r)];
+            surv_r.resize(static_cast<std::size_t>(total_r));
+            vals_r.resize(static_cast<std::size_t>(total_r));
+            int off = 0;
+            for (int t = 0; t < nt; ++t)
+            {
+                const auto &ts = mr_thread_survivors_[static_cast<std::size_t>(t * kMaxMultiRows + r)];
+                if (!ts.empty())
+                {
+                    std::memcpy(surv_r.data() + off, ts.data(), ts.size() * sizeof(std::int32_t));
+                    off += static_cast<int>(ts.size());
+                }
+            }
+            int i = 0;
+            while (i < total_r)
+            {
+                const int s_begin = i;
+                const int first_col = surv_r[static_cast<std::size_t>(i)];
+                const int key = first_col >> unit_shift;
+                ++i;
+                while (i < total_r && (surv_r[static_cast<std::size_t>(i)] >> unit_shift) == key)
+                    ++i;
+                mr_refine_units_.push_back(MultiRowRefineUnit{
+                    .chunk = first_col >> 6,
+                    .sub_z = q8_subchunk ? ((first_col & 63) >> 4) : -1,
+                    .row = r,
+                    .s_begin = s_begin,
+                    .s_end = i,
+                });
+            }
+        }
+        if (track_sub)
+        {
+            PerfStatsCollector::addCounter(
+                "mk_sub", "verifier_lm_exact_survivors", static_cast<double>(total_surv_all), "decode");
+            PerfStatsCollector::addCounter(
+                "mk_sub", "verifier_lm_exact_units", static_cast<double>(mr_refine_units_.size()), "decode");
+        }
+    }
+#pragma omp barrier
+
+    const int num_units = static_cast<int>(mr_refine_units_.size());
+#pragma omp for schedule(dynamic, 1)
+    for (int u = 0; u < num_units; ++u)
+    {
+        const auto &unit = mr_refine_units_[static_cast<std::size_t>(u)];
+        alignas(64) float tmp64[64];
+        evaluateExactNativeChunk(
+            packed,
+            mr_act_.q8.data() + static_cast<std::size_t>(unit.row) * static_cast<std::size_t>(bpr),
+            unit.chunk,
+            unit.sub_z,
+            prepared_k_tiles_,
+            isa,
+            tmp64);
+        const std::int32_t *s_cols = mr_survivors_[static_cast<std::size_t>(unit.row)].data();
+        float *r_vals = mr_refined_vals_[static_cast<std::size_t>(unit.row)].data();
+        for (int i = unit.s_begin; i < unit.s_end; ++i)
+            r_vals[i] = tmp64[s_cols[i] & 63];
+    }
+    record_sub("verifier_lm_shadow_4_exact_refine");
+
+    // Phase 5: Per-row exact argmax + ONE batched M*8B TP winner gather -> req.pairs_output.
+    if (tid == 0)
+    {
+        for (int r = 0; r < M; ++r)
+        {
+            const auto &surv_r = mr_survivors_[static_cast<std::size_t>(r)];
+            const auto &vals_r = mr_refined_vals_[static_cast<std::size_t>(r)];
+            float best_val = neg_inf;
+            std::int32_t best_col = -1;
+            const int sr_cnt = static_cast<int>(surv_r.size());
+            for (int i = 0; i < sr_cnt; ++i)
+            {
+                const float v = vals_r[static_cast<std::size_t>(i)];
+                const std::int32_t c = surv_r[static_cast<std::size_t>(i)];
+                if (best_col < 0 || v > best_val || (v == best_val && c < best_col))
+                {
+                    best_val = v;
+                    best_col = c;
+                }
+            }
+            mr_send_pairs_[static_cast<std::size_t>(r) * 2u] = best_val;
+            mr_send_pairs_[static_cast<std::size_t>(r) * 2u + 1u] = std::bit_cast<float>(
+                best_col >= 0 ? static_cast<std::int32_t>(req.vocab_offset + best_col) : std::int32_t{-1});
+        }
+    }
+
+    if (tp_degree > 1 && req.tp_ctx)
+    {
+        if (use_fast_ag)
+        {
+#pragma omp barrier
+            if (!req.tp_ctx->allgatherFloats(
+                    mr_send_pairs_.data(), mr_recv_pairs_.data(), static_cast<std::size_t>(M) * 2u))
+                team_ok_.store(false, std::memory_order_relaxed);
+        }
+        else if (tid == 0)
+        {
+            if (!req.tp_ctx->allgatherFloats(
+                    mr_send_pairs_.data(), mr_recv_pairs_.data(), static_cast<std::size_t>(M) * 2u))
+                team_ok_.store(false, std::memory_order_relaxed);
+        }
+        if (tid == 0 && team_ok_.load(std::memory_order_relaxed))
+        {
+            for (int r = 0; r < M; ++r)
+            {
+                float best_val = neg_inf;
+                std::int32_t best_gid = -1;
+                for (int p = 0; p < tp_degree; ++p)
+                {
+                    const std::size_t off = static_cast<std::size_t>(p * M + r) * 2u;
+                    const float val = mr_recv_pairs_[off];
+                    const std::int32_t gid = std::bit_cast<std::int32_t>(mr_recv_pairs_[off + 1u]);
+                    if (gid >= 0 && gid < vocab_limit_global &&
+                        (best_gid < 0 || val > best_val || (val == best_val && gid < best_gid)))
+                    {
+                        best_val = val;
+                        best_gid = gid;
+                    }
+                }
+                if (best_gid < 0)
+                {
+                    for (int p = 0; p < tp_degree; ++p)
+                    {
+                        const std::size_t off = static_cast<std::size_t>(p * M + r) * 2u;
+                        const float sv = mr_seed_recv_[off];
+                        const std::int32_t sid = std::bit_cast<std::int32_t>(mr_seed_recv_[off + 1u]);
+                        if (sid >= 0 && sid < vocab_limit_global &&
+                            (best_gid < 0 || sv > best_val || (sv == best_val && sid < best_gid)))
+                        {
+                            best_val = sv;
+                            best_gid = sid;
+                        }
+                    }
+                }
+                req.pairs_output[static_cast<std::size_t>(r) * 2u] = best_val;
+                req.pairs_output[static_cast<std::size_t>(r) * 2u + 1u] = std::bit_cast<float>(best_gid);
+            }
+        }
+    }
+    else if (tid == 0)
+    {
+        for (int r = 0; r < M; ++r)
+        {
+            const float val = mr_send_pairs_[static_cast<std::size_t>(r) * 2u];
+            const std::int32_t gid = std::bit_cast<std::int32_t>(mr_send_pairs_[static_cast<std::size_t>(r) * 2u + 1u]);
+            if (gid >= 0 && gid < vocab_limit_global)
+            {
+                req.pairs_output[static_cast<std::size_t>(r) * 2u] = val;
+                req.pairs_output[static_cast<std::size_t>(r) * 2u + 1u] = std::bit_cast<float>(gid);
+            }
+            else
+            {
+                req.pairs_output[static_cast<std::size_t>(r) * 2u] =
+                    mr_seed_send_[static_cast<std::size_t>(r) * 2u];
+                req.pairs_output[static_cast<std::size_t>(r) * 2u + 1u] =
+                    mr_seed_send_[static_cast<std::size_t>(r) * 2u + 1u];
+            }
+        }
+    }
+    record_sub("verifier_lm_shadow_5_gather");
+
 #pragma omp barrier
     return team_ok_.load(std::memory_order_relaxed);
 }

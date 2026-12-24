@@ -822,12 +822,422 @@ TEST(CPUMTP0SidecarReplay, MainGreedyExactCertifiedSkipDenseWriteAndCompactResul
             ASSERT_TRUE(ok.load());
 
             EXPECT_EQ(mock_tp.callCount(), 2);
+            EXPECT_EQ(mock_tp.lastSendFloats(), 2u);
             EXPECT_EQ(cr.magic, CPULMHeadShadowCompactResult::kValidMagic);
             EXPECT_EQ(cr.producer_tag, CPULMHeadShadowCompactResult::kProducerMain);
             EXPECT_EQ(cr.global_top1_id, peer_gid);
             EXPECT_FLOAT_EQ(cr.global_top1_val, 9999.0f);
             for (int c = 0; c < N; ++c)
                 EXPECT_FLOAT_EQ(sentinel_logits[c], -55.25f);
+        }
+    }
+}
+
+/** @test Multi-row ExactCertified Q4_0 shadow screen 0-ULP parity across ALL 18+ codebooks and M=1..16. */
+TEST(CPUMTP0SidecarReplay, MultiRowExactCertifiedAllCodebooksAndRowsReplay)
+{
+    using namespace cpu::lm_head_shadow;
+    using Kernel = cpu::native_quantised::CPUNativeQuantisedGemmKernel;
+
+    const auto &formats = quantizedMoEVerifierFormats();
+    ASSERT_FALSE(formats.empty());
+    constexpr int K = 256;
+
+    // 1. Sweep ALL supported NativeQuantised codebooks at M=6 (and odd non-16-aligned vocab N=250).
+    for (size_t fi = 0; fi < formats.size(); ++fi)
+    {
+        const auto &fmt = formats[fi];
+        const int N = (fi % 3u == 0u) ? 250 : 256;
+        constexpr int M = 6;
+        SCOPED_TRACE(::testing::Message() << "format=" << fmt.label << " N=" << N << " M=" << M);
+
+        auto weight = fmt.create({static_cast<size_t>(N), static_cast<size_t>(K)}, 9200u + static_cast<uint32_t>(fi));
+        Kernel kernel(weight.get(), 0, -1, CPUProjectionNumericalPolicy::BackendNative);
+        ASSERT_TRUE(kernel.isValid());
+        const auto &packed = kernel.packedWeights();
+
+        const auto hidden = makeDeterministicVector(static_cast<size_t>(M) * K, 503 + static_cast<int>(fi));
+        std::vector<float> oracle_best(M, -std::numeric_limits<float>::infinity());
+        std::vector<int> oracle_idx(M, -1);
+        for (int r = 0; r < M; ++r)
+        {
+            std::vector<float> row_logits(N, 0.0f);
+            runExactNativeFullVocabOracle(
+                packed, hidden.data() + static_cast<size_t>(r) * K, row_logits.data(), 4);
+            for (int c = 0; c < N; ++c)
+            {
+                if (oracle_idx[r] < 0 || row_logits[c] > oracle_best[r])
+                {
+                    oracle_best[r] = row_logits[c];
+                    oracle_idx[r] = c;
+                }
+            }
+        }
+
+        CPULMHeadShadowEngine engine;
+        ASSERT_TRUE(engine.prepare(packed, 4, /*allocate_ub_buffer=*/true, /*max_rows=*/M));
+        std::vector<float> pairs_out(static_cast<size_t>(M) * 2u, 0.0f);
+        CPULMHeadShadowMultiRowRequest req{};
+        req.hidden = hidden.data();
+        req.live_rows = M;
+        req.vocab_offset = 128;
+        req.full_vocab = 128 + N;
+        req.pairs_output = pairs_out.data();
+
+        llaminar::v2::ThreadCountGuard team(4);
+        std::atomic<bool> ok{true};
+        auto fn = [&]() {
+            if (!engine.executeMultiRowExactInTeam(packed, req))
+                ok.store(false, std::memory_order_relaxed);
+        };
+        OMP_LAYER_PARALLEL(fn(););
+        ASSERT_TRUE(ok.load());
+
+        for (int r = 0; r < M; ++r)
+        {
+            const float got_val = pairs_out[static_cast<size_t>(r) * 2u];
+            const std::int32_t got_gid = std::bit_cast<std::int32_t>(pairs_out[static_cast<size_t>(r) * 2u + 1u]);
+            EXPECT_EQ(got_gid, 128 + oracle_idx[r]) << "row=" << r;
+            EXPECT_EQ(std::memcmp(&got_val, &oracle_best[r], sizeof(float)), 0) << "row=" << r;
+        }
+    }
+
+    // 2. Sweep full verifier row grid M in {1, 2, 3, 4, 6, 8, 12, 16} (including 2-strip M > 8)
+    //    plus repeated dynamic live_rows replay on one prepared M=16 engine (Q8_0 & Q6_K/superblock).
+    for (const size_t fi : {size_t{0}, formats.size() - 1u})
+    {
+        const auto &fmt = formats[fi];
+        constexpr int N = 272; // 17 tiles of 16
+        auto weight = fmt.create({static_cast<size_t>(N), static_cast<size_t>(K)}, 9500u + static_cast<uint32_t>(fi));
+        Kernel kernel(weight.get(), 0, -1, CPUProjectionNumericalPolicy::BackendNative);
+        ASSERT_TRUE(kernel.isValid());
+        const auto &packed = kernel.packedWeights();
+
+        CPULMHeadShadowEngine engine;
+        ASSERT_TRUE(engine.prepare(packed, 4, /*allocate_ub_buffer=*/true, /*max_rows=*/16));
+
+        for (const int M : {1, 2, 3, 4, 6, 8, 12, 16, 3, 1})
+        {
+            SCOPED_TRACE(::testing::Message() << "format=" << fmt.label << " live_rows=" << M);
+            const auto hidden = makeDeterministicVector(static_cast<size_t>(M) * K, 701 + M * 13 + static_cast<int>(fi));
+            std::vector<float> oracle_best(M, -std::numeric_limits<float>::infinity());
+            std::vector<int> oracle_idx(M, -1);
+            for (int r = 0; r < M; ++r)
+            {
+                std::vector<float> row_logits(N, 0.0f);
+                runExactNativeFullVocabOracle(
+                    packed, hidden.data() + static_cast<size_t>(r) * K, row_logits.data(), 4);
+                for (int c = 0; c < N; ++c)
+                {
+                    if (oracle_idx[r] < 0 || row_logits[c] > oracle_best[r])
+                    {
+                        oracle_best[r] = row_logits[c];
+                        oracle_idx[r] = c;
+                    }
+                }
+            }
+
+            std::vector<float> pairs_out(static_cast<size_t>(M) * 2u, 0.0f);
+            CPULMHeadShadowMultiRowRequest req{};
+            req.hidden = hidden.data();
+            req.live_rows = M;
+            req.vocab_offset = 0;
+            req.full_vocab = N;
+            req.pairs_output = pairs_out.data();
+
+            llaminar::v2::ThreadCountGuard team(4);
+            std::atomic<bool> ok{true};
+            auto fn = [&]() {
+                if (!engine.executeMultiRowExactInTeam(packed, req))
+                    ok.store(false, std::memory_order_relaxed);
+            };
+            OMP_LAYER_PARALLEL(fn(););
+            ASSERT_TRUE(ok.load());
+
+            for (int r = 0; r < M; ++r)
+            {
+                const float got_val = pairs_out[static_cast<size_t>(r) * 2u];
+                const std::int32_t got_gid = std::bit_cast<std::int32_t>(pairs_out[static_cast<size_t>(r) * 2u + 1u]);
+                EXPECT_EQ(got_gid, oracle_idx[r]) << "row=" << r;
+                EXPECT_EQ(std::memcmp(&got_val, &oracle_best[r], sizeof(float)), 0) << "row=" << r;
+            }
+        }
+    }
+}
+
+/** @test Multi-row ExactCertified TP=2 (mixed local-win & 0-survivor peer-win) + LMHeadStage zero dense write. */
+TEST(CPUMTP0SidecarReplay, MultiRowExactCertifiedTP2AndLMHeadStageZeroDenseWriteReplay)
+{
+    using namespace cpu::lm_head_shadow;
+    using Kernel = cpu::native_quantised::CPUNativeQuantisedGemmKernel;
+
+    const auto &formats = quantizedMoEVerifierFormats();
+    ASSERT_GE(formats.size(), 2u);
+    constexpr int N = 256;
+    constexpr int K = 256;
+    constexpr int M = 10; // Spans both 8-row strips (8 + 2)!
+
+    // 1. TP=2 with mixed rows: even rows won locally by rank 1, odd rows won by peer rank 0
+    //    with huge tau (forcing 0 local survivors on rank 1 for odd rows), plus exact tie-break
+    //    where peer rank 0 has smaller gid and equal value on row 2.
+    for (const bool fast_shmem : {false, true})
+    {
+        for (const size_t fi : {size_t{0}, formats.size() - 1u})
+        {
+            const auto &fmt = formats[fi];
+            SCOPED_TRACE(::testing::Message() << "format=" << fmt.label << " fast_shmem=" << fast_shmem);
+            auto weight = fmt.create({static_cast<size_t>(N), static_cast<size_t>(K)}, 9800u + static_cast<uint32_t>(fi));
+            Kernel kernel(weight.get(), 0, -1, CPUProjectionNumericalPolicy::BackendNative);
+            ASSERT_TRUE(kernel.isValid());
+            const auto &packed = kernel.packedWeights();
+
+            const auto hidden = makeDeterministicVector(static_cast<size_t>(M) * K, 811 + static_cast<int>(fi));
+            std::vector<float> oracle_best(M, -std::numeric_limits<float>::infinity());
+            std::vector<int> oracle_idx(M, -1);
+            for (int r = 0; r < M; ++r)
+            {
+                std::vector<float> row_logits(N, 0.0f);
+                runExactNativeFullVocabOracle(
+                    packed, hidden.data() + static_cast<size_t>(r) * K, row_logits.data(), 4);
+                for (int c = 0; c < N; ++c)
+                {
+                    if (oracle_idx[r] < 0 || row_logits[c] > oracle_best[r])
+                    {
+                        oracle_best[r] = row_logits[c];
+                        oracle_idx[r] = c;
+                    }
+                }
+            }
+
+            MockReplayTPContext mock_tp(/*deg=*/2, /*rank=*/1, fast_shmem);
+            std::vector<float> peer_seed(static_cast<size_t>(M) * 2u, 0.0f);
+            std::vector<float> peer_final(static_cast<size_t>(M) * 2u, 0.0f);
+            for (int r = 0; r < M; ++r)
+            {
+                const std::int32_t peer_gid = 10 + r;
+                if (r == 2)
+                {
+                    // Exact tie with smaller global ID on peer rank 0 -> peer rank 0 MUST win!
+                    peer_seed[static_cast<size_t>(r) * 2u] = oracle_best[r];
+                    peer_seed[static_cast<size_t>(r) * 2u + 1u] = std::bit_cast<float>(peer_gid);
+                    peer_final[static_cast<size_t>(r) * 2u] = oracle_best[r];
+                    peer_final[static_cast<size_t>(r) * 2u + 1u] = std::bit_cast<float>(peer_gid);
+                }
+                else if ((r & 1) != 0)
+                {
+                    // Peer dominates -> 0 local survivors on rank 1!
+                    peer_seed[static_cast<size_t>(r) * 2u] = 9999.0f + static_cast<float>(r);
+                    peer_seed[static_cast<size_t>(r) * 2u + 1u] = std::bit_cast<float>(peer_gid);
+                    peer_final[static_cast<size_t>(r) * 2u] = 9999.0f + static_cast<float>(r);
+                    peer_final[static_cast<size_t>(r) * 2u + 1u] = std::bit_cast<float>(peer_gid);
+                }
+                else
+                {
+                    // Local rank 1 wins cleanly.
+                    peer_seed[static_cast<size_t>(r) * 2u] = -1e6f;
+                    peer_seed[static_cast<size_t>(r) * 2u + 1u] = std::bit_cast<float>(peer_gid);
+                    peer_final[static_cast<size_t>(r) * 2u] = -1e6f;
+                    peer_final[static_cast<size_t>(r) * 2u + 1u] = std::bit_cast<float>(peer_gid);
+                }
+            }
+            mock_tp.setPeerPayloadForCall(0, 0, peer_seed);
+            mock_tp.setPeerPayloadForCall(1, 0, peer_final);
+
+            CPULMHeadShadowEngine engine;
+            ASSERT_TRUE(engine.prepare(packed, 4, /*allocate_ub_buffer=*/true, /*max_rows=*/M));
+            std::vector<float> pairs_out(static_cast<size_t>(M) * 2u, 0.0f);
+            CPULMHeadShadowMultiRowRequest req{};
+            req.hidden = hidden.data();
+            req.live_rows = M;
+            req.vocab_offset = N;
+            req.full_vocab = N * 2;
+            req.tp_ctx = &mock_tp;
+            req.pairs_output = pairs_out.data();
+
+            llaminar::v2::ThreadCountGuard team(4);
+            std::atomic<bool> ok{true};
+            auto fn = [&]() {
+                if (!engine.executeMultiRowExactInTeam(packed, req))
+                    ok.store(false, std::memory_order_relaxed);
+            };
+            OMP_LAYER_PARALLEL(fn(););
+            ASSERT_TRUE(ok.load());
+
+            EXPECT_EQ(mock_tp.callCount(), 2); // 1 batched seed AG + 1 batched winner AG
+            EXPECT_EQ(mock_tp.lastSendFloats(), static_cast<size_t>(M) * 2u);
+            for (int r = 0; r < M; ++r)
+            {
+                const float got_val = pairs_out[static_cast<size_t>(r) * 2u];
+                const std::int32_t got_gid = std::bit_cast<std::int32_t>(pairs_out[static_cast<size_t>(r) * 2u + 1u]);
+                if (r == 2)
+                {
+                    EXPECT_EQ(got_gid, 10 + r) << "tie-break row=" << r;
+                    EXPECT_EQ(std::memcmp(&got_val, &oracle_best[r], sizeof(float)), 0);
+                }
+                else if ((r & 1) != 0)
+                {
+                    EXPECT_EQ(got_gid, 10 + r) << "peer-win row=" << r;
+                    EXPECT_FLOAT_EQ(got_val, 9999.0f + static_cast<float>(r));
+                }
+                else
+                {
+                    EXPECT_EQ(got_gid, N + oracle_idx[r]) << "local-win row=" << r;
+                    EXPECT_EQ(std::memcmp(&got_val, &oracle_best[r], sizeof(float)), 0);
+                }
+            }
+        }
+    }
+
+    // 2. End-to-end LMHeadStage with use_exact_certified_shadow=true:
+    //    proves BOTH retained-team (inLexicalWorkshare) AND standalone execute(), partial live_rows,
+    //    ZERO dense writes into `logits`, stale compact_result invalidation, and 0-ULP match vs full GEMM!
+    {
+        const DeviceId cpu = DeviceId::cpu();
+        constexpr int V = 256;
+        constexpr int H = 256;
+        constexpr int PhysM = 8;
+        constexpr int LiveM = 5;
+        auto weight = formats.back().create({static_cast<size_t>(V), static_cast<size_t>(H)}, 9901u);
+
+        PreparedWeightStore store;
+        test::admitCPUPreparedStoreForTest(store, {weight.get()});
+        auto binding = test::makePreparedWeightTestBinding(
+            weight.get(), cpu, "output.weight", store.modelId());
+        const auto prep_ref = store.prepareGemm(binding);
+
+        auto hidden = std::make_unique<FP32Tensor>(std::vector<size_t>{PhysM, H});
+        const auto h_vec = makeDeterministicVector(static_cast<size_t>(PhysM) * H, 997);
+        std::memcpy(hidden->mutable_data(), h_vec.data(), h_vec.size() * sizeof(float));
+
+        auto logits_full = std::make_unique<FP32Tensor>(std::vector<size_t>{PhysM, V});
+        auto logits_sentinel = std::make_unique<FP32Tensor>(std::vector<size_t>{PhysM, V});
+        auto pairs_retained = std::make_unique<FP32Tensor>(std::vector<size_t>{PhysM, 2});
+        auto pairs_standalone = std::make_unique<FP32Tensor>(std::vector<size_t>{PhysM, 2});
+        for (size_t i = 0; i < logits_sentinel->numel(); ++i)
+            logits_sentinel->mutable_data()[i] = -33.75f;
+
+        std::int32_t live_count_storage = LiveM;
+        const DeviceRowRange partial_range = DeviceRowRange::deviceCounted(PhysM, &live_count_storage);
+
+        LMHeadStage::Params p_full{};
+        p_full.device_id = cpu;
+        p_full.hidden_states = hidden.get();
+        p_full.lm_head_weight = weight.get();
+        p_full.logits = logits_full.get();
+        p_full.seq_len = PhysM;
+        p_full.d_model = H;
+        p_full.vocab_size = V;
+        p_full.compute_all_positions = true;
+        p_full.force_decode_equivalent_verifier_prefill = true;
+        p_full.prepared_ref = prep_ref;
+        p_full.prepared_store = &store;
+        LMHeadStage stage_full(p_full);
+
+        LMHeadStage::Params p_shadow = p_full;
+        p_shadow.logits = logits_sentinel.get();
+        p_shadow.verifier_row_range = partial_range;
+        p_shadow.cpu_verifier_compact_argmax = LMHeadStage::CPUCompactVerifierArgmaxConfig{
+            .pairs_output = pairs_retained.get(),
+            .pairs_output_buffer_id = BufferId::ALL_POSITION_LOGITS,
+            .vocab_offset = 512,
+            .full_vocab = 512 + V,
+            .tp_ctx = nullptr,
+            .use_exact_certified_shadow = true,
+        };
+        LMHeadStage stage_retained(p_shadow);
+
+        LMHeadStage::Params p_standalone = p_shadow;
+        p_standalone.cpu_verifier_compact_argmax->pairs_output = pairs_standalone.get();
+        LMHeadStage stage_standalone(p_standalone);
+
+        if (!llaminar2::hasCPUBackend())
+            llaminar2::initCPUBackend(-1);
+        auto ctx = IDeviceContext::create(cpu);
+        ASSERT_NE(ctx, nullptr);
+
+        ASSERT_EQ(stage_retained.cpuRetainedTeamMode(), IComputeStage::CPURetainedTeamMode::CollectiveTeam);
+
+        DeviceWorkspaceManager workspace(cpu, 1u << 22);
+        WorkspaceRequirements ws_reqs;
+        if (activeISALevel() != ISALevel::Scalar)
+            ws_reqs = stage_full.getWorkspaceRequirements(PhysM, V, H);
+        ws_reqs.buffers.emplace_back(
+            kLMHeadCPUShadowCompactResultBufferName,
+            sizeof(CPULMHeadShadowCompactResult),
+            64,
+            true,
+            WorkspaceExecutionRegime::Any,
+            WorkspaceContentLifetime::SerialGraphFamily);
+        ASSERT_TRUE(workspace.allocate(ws_reqs));
+        stage_retained.bindWorkspace(&workspace);
+        stage_standalone.bindWorkspace(&workspace);
+
+        if (activeISALevel() != ISALevel::Scalar)
+        {
+            stage_full.bindWorkspace(&workspace);
+            ASSERT_TRUE(stage_full.execute(ctx.get()));
+        }
+        else
+        {
+            auto *native_kernel = dynamic_cast<cpu::native_quantised::CPUNativeQuantisedGemmKernel *>(
+                store.gemmKernel(prep_ref));
+            ASSERT_NE(native_kernel, nullptr);
+            for (int r = 0; r < LiveM; ++r)
+            {
+                runExactNativeFullVocabOracle(
+                    native_kernel->packedWeights(),
+                    hidden->data() + static_cast<size_t>(r) * H,
+                    logits_full->mutable_data() + static_cast<size_t>(r) * V,
+                    4);
+            }
+        }
+
+        auto *cr = static_cast<CPULMHeadShadowCompactResult *>(
+            workspace.getBuffer(kLMHeadCPUShadowCompactResultBufferName));
+        ASSERT_NE(cr, nullptr);
+        cr->magic = CPULMHeadShadowCompactResult::kValidMagic;
+        cr->producer_tag = CPULMHeadShadowCompactResult::kProducerMain;
+
+        stage_retained.prepareForRetainedTeam(ctx.get());
+        {
+            llaminar::v2::ThreadCountGuard team(4);
+            std::atomic<bool> ok{true};
+            OMP_LAYER_PARALLEL({
+                if (!stage_retained.execute(ctx.get()))
+                    ok.store(false, std::memory_order_relaxed);
+            });
+            ASSERT_TRUE(ok.load());
+        }
+        EXPECT_EQ(cr->magic, 0u);
+        EXPECT_EQ(cr->producer_tag, 0u);
+
+        ASSERT_TRUE(stage_standalone.execute(ctx.get()));
+
+        // Dense logits buffer must be 100% untouched!
+        for (size_t i = 0; i < logits_sentinel->numel(); ++i)
+            EXPECT_FLOAT_EQ(logits_sentinel->data()[i], -33.75f) << "dense write at idx=" << i;
+
+        for (int r = 0; r < LiveM; ++r)
+        {
+            const float *row = logits_full->data() + static_cast<size_t>(r) * V;
+            float ref_best = -std::numeric_limits<float>::infinity();
+            int ref_idx = -1;
+            for (int c = 0; c < V; ++c)
+            {
+                if (ref_idx < 0 || row[c] > ref_best)
+                {
+                    ref_best = row[c];
+                    ref_idx = c;
+                }
+            }
+            for (const auto *pairs : {pairs_retained.get(), pairs_standalone.get()})
+            {
+                const float got_val = pairs->data()[static_cast<size_t>(r) * 2u];
+                const std::int32_t got_gid = std::bit_cast<std::int32_t>(
+                    pairs->data()[static_cast<size_t>(r) * 2u + 1u]);
+                EXPECT_EQ(got_gid, 512 + ref_idx) << "row=" << r;
+                EXPECT_EQ(std::memcmp(&got_val, &ref_best, sizeof(float)), 0) << "row=" << r;
+            }
         }
     }
 }

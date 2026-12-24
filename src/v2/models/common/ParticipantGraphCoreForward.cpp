@@ -1364,11 +1364,22 @@ namespace llaminar2
         }
         if (use_cpu_verifier_shard_argmax)
         {
+            const bool use_cpu_verifier_exact_shadow =
+                lm_params.bias_tensor == nullptr &&
+                lm_params.serial_equivalent_partition_width == 0 &&
+                lm_params.vocab_size >= kLMHeadShadowMinVocabShard &&
+                lm_params.lm_head_weight != nullptr &&
+                lm_params.prepared_store != nullptr &&
+                lm_params.prepared_ref.has_value() &&
+                native_quantised_formats::forQuantType(
+                    tensorTypeName(lm_params.lm_head_weight->native_type())) != nullptr;
             lm_params.cpu_verifier_compact_argmax = LMHeadStage::CPUCompactVerifierArgmaxConfig{
                 .pairs_output = buffers_.logits,
                 .pairs_output_buffer_id = gatheredLogitsBufferId(lm_layout.compute_all_positions),
                 .vocab_offset = use_column_parallel ? (config_.tp_device_idx * config_.vocab_local) : 0,
+                .full_vocab = config_.vocab_size,
                 .tp_ctx = use_column_parallel ? config_.tp_ctx : nullptr,
+                .use_exact_certified_shadow = use_cpu_verifier_exact_shadow,
             };
             terminal_allgather_fused = use_column_parallel;
         }
@@ -1822,11 +1833,22 @@ namespace llaminar2
             }
             if (use_cpu_verifier_shard_argmax)
             {
+                const bool use_cpu_verifier_exact_shadow =
+                    lm_params.bias_tensor == nullptr &&
+                    lm_params.serial_equivalent_partition_width == 0 &&
+                    lm_params.vocab_size >= kLMHeadShadowMinVocabShard &&
+                    lm_params.lm_head_weight != nullptr &&
+                    lm_params.prepared_store != nullptr &&
+                    lm_params.prepared_ref.has_value() &&
+                    native_quantised_formats::forQuantType(
+                        tensorTypeName(lm_params.lm_head_weight->native_type())) != nullptr;
                 lm_params.cpu_verifier_compact_argmax = LMHeadStage::CPUCompactVerifierArgmaxConfig{
                     .pairs_output = buffers_.logits,
                     .pairs_output_buffer_id = gatheredLogitsBufferId(lm_layout.compute_all_positions),
                     .vocab_offset = use_column_parallel ? (config_.tp_device_idx * config_.vocab_local) : 0,
+                    .full_vocab = config_.vocab_size,
                     .tp_ctx = use_column_parallel ? config_.tp_ctx : nullptr,
+                    .use_exact_certified_shadow = use_cpu_verifier_exact_shadow,
                 };
                 terminal_allgather_fused = use_column_parallel;
             }

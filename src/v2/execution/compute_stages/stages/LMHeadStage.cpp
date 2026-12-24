@@ -62,6 +62,7 @@ namespace llaminar2
         cpu::lm_head_shadow::CPULMHeadShadowEngine shadow_engine;
         cpu::lm_head_shadow::CPUVerifierCompactArgmaxScratch verifier_argmax_scratch;
         bool shadow_ready = false;
+        bool verifier_shadow_ready = false;
         bool multi_row_verifier = false;
         bool ready = false;
     };
@@ -386,6 +387,12 @@ namespace llaminar2
             params_.seq_len == 1 &&
             params_.cpu_shadow_screen.has_value() &&
             params_.cpu_shadow_screen->mode != 0;
+        const bool has_cpu_verifier_shadow =
+            !params_.device_id.is_gpu() &&
+            supported_verifier_rows &&
+            params_.cpu_verifier_compact_argmax.has_value() &&
+            params_.cpu_verifier_compact_argmax->use_exact_certified_shadow &&
+            params_.cpu_verifier_compact_argmax->pairs_output != nullptr;
         if (params_.device_id.is_gpu() ||
             !(params_.seq_len == 1 || supported_verifier_rows) ||
             (params_.seq_len == 1 && !static_single_verifier_row) ||
@@ -395,7 +402,7 @@ namespace llaminar2
             params_.hidden_states->native_type() != TensorType::FP32 ||
             params_.logits->native_type() != TensorType::FP32 ||
             !params_.prepared_store || !params_.prepared_ref.has_value() ||
-            (!bound_workspace_ && !has_cpu_shadow))
+            (!bound_workspace_ && !has_cpu_shadow && !has_cpu_verifier_shadow))
         {
             return CPURetainedTeamMode::None;
         }
@@ -419,6 +426,7 @@ namespace llaminar2
             retained_cpu_state_ = std::make_unique<RetainedCPUSingleRowState>();
         retained_cpu_state_->ready = false;
         retained_cpu_state_->shadow_ready = false;
+        retained_cpu_state_->verifier_shadow_ready = false;
         retained_cpu_state_->multi_row_verifier = false;
         retained_cpu_state_->kernel = nullptr;
         retained_cpu_state_->hidden_base = nullptr;
@@ -505,6 +513,19 @@ namespace llaminar2
         {
             retained_cpu_state_->verifier_pairs_base =
                 dynamic_cast<TensorBase *>(params_.cpu_verifier_compact_argmax->pairs_output);
+            if (params_.cpu_verifier_compact_argmax->use_exact_certified_shadow &&
+                retained_cpu_state_->verifier_pairs_base != nullptr &&
+                params_.seq_len >= 2 &&
+                params_.seq_len <= cpu::lm_head_shadow::CPULMHeadShadowEngine::kMaxMultiRows)
+            {
+                const int max_threads = std::max(1, omp_get_max_threads());
+                if (retained_cpu_state_->shadow_engine.prepare(
+                        native_kernel->packedWeights(), max_threads,
+                        /*allocate_ub_buffer=*/true, /*max_rows=*/params_.seq_len))
+                {
+                    retained_cpu_state_->verifier_shadow_ready = true;
+                }
+            }
         }
         retained_cpu_state_->multi_row_verifier = true;
         retained_cpu_state_->ready = true;
@@ -602,42 +623,62 @@ namespace llaminar2
                 original_rows->countOwner() ? *original_rows->countOwner() : original_rows->countCapacity());
             bool ok = false;
             const char *route_tag = "grouped";
-            if (live_rows >= 2 &&
-                retained_cpu_state_->kernel->multiply_lm_head_verifier_rows_cpu(
-                    retained_cpu_state_->hidden_base, retained_cpu_state_->logits_base,
-                    lm_m, live_rows, params_.vocab_size, params_.d_model, nullptr,
-                    params_.serial_equivalent_partition_width, bound_workspace_))
+            if (retained_cpu_state_->verifier_shadow_ready &&
+                params_.cpu_verifier_compact_argmax.has_value() &&
+                retained_cpu_state_->verifier_pairs_base != nullptr &&
+                live_rows >= 1 && live_rows <= lm_m)
             {
-                ok = true;
-                route_tag = "grouped_cpu_multirow";
+                const auto &vcfg = *params_.cpu_verifier_compact_argmax;
+                cpu::lm_head_shadow::CPULMHeadShadowMultiRowRequest mreq{};
+                mreq.hidden = retained_cpu_state_->hidden_base->data();
+                mreq.live_rows = live_rows;
+                mreq.vocab_offset = vcfg.vocab_offset;
+                mreq.full_vocab = vcfg.full_vocab;
+                mreq.tp_ctx = vcfg.tp_ctx;
+                mreq.pairs_output = retained_cpu_state_->verifier_pairs_base->mutable_data();
+                ok = retained_cpu_state_->shadow_engine.executeMultiRowExactInTeam(
+                    retained_cpu_state_->kernel->packedWeights(), mreq);
+                route_tag = "cpu_exact_shadow_multirow";
             }
             else
             {
-                auto partition_scope = beginOutputPartitionScope(retained_cpu_state_->kernel);
-                auto verifier_rows = retained_cpu_state_->kernel->beginVerifierDecodeEquivalentScope(original_rows);
-                std::vector<ITensorGemm::TensorProjectionDesc> projections = {
-                    {retained_cpu_state_->kernel, retained_cpu_state_->logits_base,
-                     params_.vocab_size, nullptr, "lm_head"}};
-                ok = retained_cpu_state_->kernel->multiply_fused_verifier_rows_decode_equivalent(
-                    retained_cpu_state_->hidden_base,
-                    projections,
-                    lm_m,
-                    params_.d_model,
-                    params_.mpi_ctx,
-                    bound_workspace_);
-            }
-            if (ok && params_.cpu_verifier_compact_argmax.has_value() &&
-                retained_cpu_state_->verifier_pairs_base != nullptr)
-            {
-                const auto &vcfg = *params_.cpu_verifier_compact_argmax;
-                ok = cpu::lm_head_shadow::executeCPUVerifierCompactArgmaxInTeam(
-                    retained_cpu_state_->logits_base->data(),
-                    live_rows,
-                    params_.vocab_size,
-                    vcfg.vocab_offset,
-                    vcfg.tp_ctx,
-                    retained_cpu_state_->verifier_pairs_base->mutable_data(),
-                    retained_cpu_state_->verifier_argmax_scratch);
+                if (live_rows >= 2 &&
+                    retained_cpu_state_->kernel->multiply_lm_head_verifier_rows_cpu(
+                        retained_cpu_state_->hidden_base, retained_cpu_state_->logits_base,
+                        lm_m, live_rows, params_.vocab_size, params_.d_model, nullptr,
+                        params_.serial_equivalent_partition_width, bound_workspace_))
+                {
+                    ok = true;
+                    route_tag = "grouped_cpu_multirow";
+                }
+                else
+                {
+                    auto partition_scope = beginOutputPartitionScope(retained_cpu_state_->kernel);
+                    auto verifier_rows = retained_cpu_state_->kernel->beginVerifierDecodeEquivalentScope(original_rows);
+                    std::vector<ITensorGemm::TensorProjectionDesc> projections = {
+                        {retained_cpu_state_->kernel, retained_cpu_state_->logits_base,
+                         params_.vocab_size, nullptr, "lm_head"}};
+                    ok = retained_cpu_state_->kernel->multiply_fused_verifier_rows_decode_equivalent(
+                        retained_cpu_state_->hidden_base,
+                        projections,
+                        lm_m,
+                        params_.d_model,
+                        params_.mpi_ctx,
+                        bound_workspace_);
+                }
+                if (ok && params_.cpu_verifier_compact_argmax.has_value() &&
+                    retained_cpu_state_->verifier_pairs_base != nullptr)
+                {
+                    const auto &vcfg = *params_.cpu_verifier_compact_argmax;
+                    ok = cpu::lm_head_shadow::executeCPUVerifierCompactArgmaxInTeam(
+                        retained_cpu_state_->logits_base->data(),
+                        live_rows,
+                        params_.vocab_size,
+                        vcfg.vocab_offset,
+                        vcfg.tp_ctx,
+                        retained_cpu_state_->verifier_pairs_base->mutable_data(),
+                        retained_cpu_state_->verifier_argmax_scratch);
+                }
             }
             if (ok && omp_get_thread_num() == 0)
             {
@@ -1269,6 +1310,49 @@ namespace llaminar2
             {
                 cr->magic = 0;
                 cr->producer_tag = 0;
+            }
+        }
+
+        if (!params_.device_id.is_gpu() &&
+            params_.cpu_verifier_compact_argmax.has_value() &&
+            params_.cpu_verifier_compact_argmax->use_exact_certified_shadow &&
+            params_.cpu_verifier_compact_argmax->pairs_output != nullptr &&
+            lm_m >= 2 && lm_m <= cpu::lm_head_shadow::CPULMHeadShadowEngine::kMaxMultiRows)
+        {
+            if (!retained_cpu_state_ || !retained_cpu_state_->verifier_shadow_ready)
+                prepareForRetainedTeam(ctx);
+            if (retained_cpu_state_ && retained_cpu_state_->verifier_shadow_ready &&
+                retained_cpu_state_->kernel && retained_cpu_state_->verifier_pairs_base)
+            {
+                auto original_rows = params_.verifier_row_range.value_or(DeviceRowRange::fullyActive(lm_m));
+                const int live_rows = original_rows.activeRowsFor(
+                    original_rows.countOwner() ? *original_rows.countOwner() : original_rows.countCapacity());
+                const auto &vcfg = *params_.cpu_verifier_compact_argmax;
+                cpu::lm_head_shadow::CPULMHeadShadowMultiRowRequest mreq{};
+                mreq.hidden = hidden_states->data();
+                mreq.live_rows = live_rows;
+                mreq.vocab_offset = vcfg.vocab_offset;
+                mreq.full_vocab = vcfg.full_vocab;
+                mreq.tp_ctx = vcfg.tp_ctx;
+                mreq.pairs_output = retained_cpu_state_->verifier_pairs_base->mutable_data();
+                bool ok = true;
+                OMP_LAYER_PARALLEL({
+                    const bool res = retained_cpu_state_->shadow_engine.executeMultiRowExactInTeam(
+                        retained_cpu_state_->kernel->packedWeights(), mreq);
+                    if (omp_get_thread_num() == 0)
+                        ok = res;
+                });
+                if (ok)
+                {
+                    PerfStatsCollector::addCounter(
+                        "mtp",
+                        "lm_head_grouped_decode_equivalent_verifier_prefill_rows",
+                        static_cast<double>(lm_m),
+                        {},
+                        params_.device_id.to_string(),
+                        {{"route", "cpu_exact_shadow_multirow"}});
+                }
+                return ok;
             }
         }
 

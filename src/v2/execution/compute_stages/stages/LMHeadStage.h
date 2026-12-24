@@ -115,7 +115,9 @@ namespace llaminar2
             ITensor *pairs_output = nullptr;         ///< `[M, 2]` FP32 pairs in `ALL_POSITION_LOGITS` (`(val, bit_cast<float>(gid))`).
             BufferId pairs_output_buffer_id = BufferId::ALL_POSITION_LOGITS;
             int vocab_offset = 0;                    ///< Global vocabulary offset of this shard.
+            int full_vocab = 0;                      ///< Full vocabulary size (0 = `vocab_offset + vocab_size`).
             ITPContext *tp_ctx = nullptr;            ///< TP context for in-team `M * 8 B` `ShmemSpin` gather.
+            bool use_exact_certified_shadow = false; ///< Track 70 multi-row ExactCertified Q4_0 shadow screen (0-ULP, zero dense logits write).
         };
 
         /**

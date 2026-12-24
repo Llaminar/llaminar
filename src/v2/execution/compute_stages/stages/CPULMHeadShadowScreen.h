@@ -147,12 +147,25 @@ namespace llaminar2::cpu::lm_head_shadow
         std::optional<ISALevel> isa_override = std::nullopt; ///< Optional ISA override for parity tests (`nullopt` = `activeISALevel()`).
     };
 
+    /** @brief Per-invocation immutable inputs for `CPULMHeadShadowEngine::executeMultiRowExactInTeam()`. */
+    struct CPULMHeadShadowMultiRowRequest
+    {
+        const float *hidden = nullptr;            ///< `[live_rows, K]` FP32 input hidden rows.
+        int live_rows = 0;                        ///< Active verifier rows (`1 <= live_rows <= 16`).
+        int vocab_offset = 0;                     ///< Global vocabulary offset of this shard.
+        int full_vocab = 0;                       ///< Full vocabulary width (0 = `vocab_offset + N`).
+        ITPContext *tp_ctx = nullptr;             ///< Optional TP context for batched `M * 8 B` `ShmemSpin` gather.
+        float *pairs_output = nullptr;            ///< `[live_rows, 2]` FP32 `(best_val, bit_cast<float>(best_gid))`.
+        std::optional<ISALevel> isa_override = std::nullopt; ///< Optional ISA override for parity tests.
+    };
+
     /**
      * @brief Persistent per-stage CPU shadow-screen executor with zero hot-path allocations.
      *
      * Must be prepared on the master thread via `prepare()` before entering the retained OpenMP team.
-     * `executeInTeam()` must be called collectively by every thread of an active OpenMP team
-     * (or on 1 thread outside a parallel region) and finishes with all outputs published across threads.
+     * `executeInTeam()` and `executeMultiRowExactInTeam()` must be called collectively by every
+     * thread of an active OpenMP team (or on 1 thread outside a parallel region) and finish with
+     * all outputs published across threads.
      */
     class CPULMHeadShadowEngine final
     {
@@ -160,6 +173,11 @@ namespace llaminar2::cpu::lm_head_shadow
         static constexpr int kMaxRefineTopK = 64;
         static constexpr int kMaxThreads = 256;
         static constexpr int kMaxTPDegree = 64;
+        static constexpr int kMaxMultiRows = 16;
+        static constexpr int kMaxMultiRowSeeds = 4;
+        static constexpr int kMultiRowStripRows = 8;
+        static constexpr int kMultiRowMaxStrips =
+            (kMaxMultiRows + kMultiRowStripRows - 1) / kMultiRowStripRows;
 
         struct ScoredRow
         {
@@ -170,7 +188,8 @@ namespace llaminar2::cpu::lm_head_shadow
         /** @brief Cold prepare on master thread: builds/fetches slab and sizes persistent scratch. */
         bool prepare(const native_quantised::CPUNativeQuantisedPackedWeights &packed,
                      int max_threads,
-                     bool allocate_ub_buffer);
+                     bool allocate_ub_buffer,
+                     int max_rows = 1);
 
         /** @brief Invalidate sparse `-inf` initialization markers (called on request session reset). */
         void resetSparseInitState() noexcept
@@ -184,6 +203,17 @@ namespace llaminar2::cpu::lm_head_shadow
         /** @brief Execute CPU shadow-screened M=1 LMHead inside the caller's active OpenMP team. */
         bool executeInTeam(const native_quantised::CPUNativeQuantisedPackedWeights &packed,
                            const CPULMHeadShadowRequest &req);
+
+        /**
+         * @brief Execute multi-row (`1 <= live_rows <= 16`) Track 70 `ExactCertified` Q4_0
+         *        shadow-screened verifier LMHead inside the caller's active OpenMP team.
+         *
+         * Streams the cached Q4_0 shadow slab ONCE across all `live_rows`, writes zero dense
+         * `[M, N]` logits, exchanges two batched `M * 8 B` `ShmemSpin` gathers across TP ranks,
+         * and writes 0-ULP exact winning `(val, bit_cast<float>(gid))` pairs to `req.pairs_output`.
+         */
+        bool executeMultiRowExactInTeam(const native_quantised::CPUNativeQuantisedPackedWeights &packed,
+                                        const CPULMHeadShadowMultiRowRequest &req);
 
         /** @brief Return prepared shadow slab (non-null after successful `prepare()`). */
         [[nodiscard]] const std::shared_ptr<const CPULMHeadShadowSlab> &slab() const noexcept
@@ -246,9 +276,52 @@ namespace llaminar2::cpu::lm_head_shadow
         std::array<std::int32_t, kMaxTPDegree * kMaxRefineTopK> prev_gathered_cols_{};
         int prev_gathered_count_ = 0;
 
+        struct MultiRowPreparedAct
+        {
+            AlignedVector<Q8_1Block> q8;           ///< `[max_rows * bpr]` exact native Q8_1 blocks.
+            AlignedVector<std::int8_t> a_lo;       ///< `[max_rows * bpr_pad4 * 16]`.
+            AlignedVector<std::int8_t> a_hi;       ///< `[max_rows * bpr_pad4 * 16]`.
+            AlignedVector<float> da;               ///< `[max_rows * bpr_pad4]`.
+            AlignedVector<float> neg8_da_sumqs;    ///< `[max_rows * bpr_pad4]`.
+            // Block-major 8-row strip layout `[strip][kb][j4][8]` enabling zero-GPR-spill
+            // EVEX `{1to16}` memory broadcasts in AVX-512 VNNI and spill-free AVX2 pairs.
+            AlignedVector<std::int32_t> lo_pack;   ///< `[max_strips * bpr * 4 * 8]`.
+            AlignedVector<std::int32_t> hi_pack;   ///< `[max_strips * bpr * 4 * 8]`.
+            AlignedVector<float> da_pack;          ///< `[max_strips * bpr * 8]`.
+            AlignedVector<float> neg8_pack;        ///< `[max_strips * bpr * 8]`.
+            std::array<float, kMaxMultiRows> anorm{};
+        };
+
+        struct MultiRowRefineUnit
+        {
+            int chunk = 0;
+            int sub_z = -1;
+            int row = 0;
+            int s_begin = 0;
+            int s_end = 0;
+        };
+
+        MultiRowPreparedAct mr_act_{};
+        AlignedVector<float> mr_ub_;
+        std::vector<ScoredRow> mr_thread_topk_;
+        std::vector<int> mr_thread_topk_counts_;
+        std::array<std::int32_t, kMaxMultiRows * kMaxMultiRowSeeds> mr_seed_cols_{};
+        std::array<float, kMaxMultiRows * kMaxMultiRowSeeds> mr_seed_vals_{};
+        std::array<int, kMaxMultiRows> mr_seed_cnt_{};
+        std::array<float, kMaxMultiRows * 2> mr_seed_send_{};
+        std::array<float, kMaxTPDegree * kMaxMultiRows * 2> mr_seed_recv_{};
+        std::array<float, kMaxMultiRows> mr_global_tau_{};
+        std::vector<std::vector<std::int32_t>> mr_thread_survivors_;
+        std::array<std::vector<std::int32_t>, kMaxMultiRows> mr_survivors_{};
+        std::array<std::vector<float>, kMaxMultiRows> mr_refined_vals_{};
+        std::vector<MultiRowRefineUnit> mr_refine_units_;
+        std::array<float, kMaxMultiRows * 2> mr_send_pairs_{};
+        std::array<float, kMaxTPDegree * kMaxMultiRows * 2> mr_recv_pairs_{};
+
         // Scratch for exact chunk evaluation (k_tiles > 1 fallback in small synthetic shapes).
         std::vector<float> chunk_partials_;
         int prepared_max_threads_ = 0;
+        int prepared_max_rows_ = 1;
         int prepared_k_tiles_ = 1;
         bool prepared_ = false;
         std::atomic<bool> team_ok_{true};
