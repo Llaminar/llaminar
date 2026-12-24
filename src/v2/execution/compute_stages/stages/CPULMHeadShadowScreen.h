@@ -89,18 +89,21 @@ namespace llaminar2::cpu::lm_head_shadow
      * Built once per prepared `CPUNativeQuantisedPackedWeights` across all 18 NativeQuantised
      * codebooks and shared across graphs referencing the same prepared LM-head weight.
      *
-     * Single-stream tile layout (tile `t = col / 16`, lane `r = col % 16`, block `kb in [0, bpr)`):
-     *   Each `(tile, kb)` record occupies `kTile16BlockBytes = 288` contiguous bytes:
-     *   - Bytes `[0..255]`: 4 k-quads (`j4 in 0..3`), each 64 bytes holding 4 packed nibble bytes
-     *     per lane (`lane r` at offset `j4 * 64 + r * 4 + b`, `b in 0..3`):
-     *       low nibble  (`& 0xF`): weight `j4*4 + b`      (`u = q + 8 in [0..15]`)
-     *       high nibble (`>> 4`):  weight `16 + j4*4 + b` (`u = q + 8 in [0..15]`)
-     *   - Bytes `[256..287]`: 16 IEEE-754 FP16 block scales `ds[0..15]` for lanes `r = 0..15`.
+     * Single-stream 64B-aligned paired-block tile layout (tile `t = col / 16`, lane `r = col % 16`):
+     *   Consecutive block pairs `(kb_even = 2*kp, kb_odd = 2*kp + 1)` occupy
+     *   `kTile16BlockPairBytes = 576` contiguous bytes (exactly 9 x 64B cache lines, zero split loads):
+     *   - Bytes `[0..255]`:   `kb_even` nibbles (4 k-quads x 64B, 64B aligned)
+     *   - Bytes `[256..511]`: `kb_odd` nibbles  (4 k-quads x 64B, 64B aligned)
+     *   - Bytes `[512..543]`: `kb_even` 16 x IEEE-754 FP16 block scales (64B aligned)
+     *   - Bytes `[544..575]`: `kb_odd`  16 x IEEE-754 FP16 block scales (same 64B cache line)
+     *   If `blocks_per_row` is odd, a trailing `kTile16BlockBytes = 288`-byte block holds
+     *   `[0..255]` nibbles and `[256..287]` FP16 scales.
      *   - `radii[col]`: outward-rounded IEEE-754 FP16 Cauchy-Schwarz + rounding error radius.
      */
     struct CPULMHeadShadowSlab
     {
-        static constexpr std::size_t kTile16BlockBytes = 288u; ///< 256B nibbles + 32B FP16 scales per (tile16, kb).
+        static constexpr std::size_t kTile16BlockBytes = 288u;     ///< 256B nibbles + 32B FP16 scales per (tile16, kb).
+        static constexpr std::size_t kTile16BlockPairBytes = 576u; ///< 9 x 64B cache lines per (tile16, kb pair).
 
         int N = 0;
         int K = 0;
@@ -301,6 +304,17 @@ namespace llaminar2::cpu::lm_head_shadow
             int s_end = 0;
         };
 
+        struct MultiRowRefineBatch
+        {
+            static constexpr int kMaxBatchRows = 4;
+            int chunk = 0;
+            int sub_z = -1;
+            int count = 0;
+            std::array<int, kMaxBatchRows> rows{};
+            std::array<int, kMaxBatchRows> s_begin{};
+            std::array<int, kMaxBatchRows> s_end{};
+        };
+
         MultiRowPreparedAct mr_act_{};
         AlignedVector<float> mr_ub_;
         std::vector<ScoredRow> mr_thread_topk_;
@@ -315,6 +329,7 @@ namespace llaminar2::cpu::lm_head_shadow
         std::array<std::vector<std::int32_t>, kMaxMultiRows> mr_survivors_{};
         std::array<std::vector<float>, kMaxMultiRows> mr_refined_vals_{};
         std::vector<MultiRowRefineUnit> mr_refine_units_;
+        std::vector<MultiRowRefineBatch> mr_refine_batches_;
         std::array<float, kMaxMultiRows * 2> mr_send_pairs_{};
         std::array<float, kMaxTPDegree * kMaxMultiRows * 2> mr_recv_pairs_{};
 
@@ -324,7 +339,8 @@ namespace llaminar2::cpu::lm_head_shadow
         int prepared_max_rows_ = 1;
         int prepared_k_tiles_ = 1;
         bool prepared_ = false;
-        std::atomic<bool> team_ok_{true};
+        alignas(64) std::atomic<int> next_work_unit_{0};
+        alignas(64) std::atomic<bool> team_ok_{true};
     };
 
     /** @brief Caller-owned persistent zero-allocation scratch for `executeCPUVerifierCompactArgmaxInTeam`. */
