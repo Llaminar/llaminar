@@ -112,7 +112,7 @@ namespace llaminar2::cpu
     {
         struct RetainedBarrierRegistry
         {
-            static constexpr int kMaxSlots = 32;
+            static constexpr int kMaxSlots = 128;
             struct Slot
             {
                 std::atomic<const void *> ctx{nullptr};
@@ -169,6 +169,7 @@ namespace llaminar2::cpu
         }
 
         inline thread_local CPURetainedTeamBarrier *tl_active_retained_barrier = nullptr;
+        inline thread_local const void *tl_active_retained_ctx = nullptr;
         inline thread_local int tl_active_retained_nt = 0;
     } // namespace detail
 
@@ -181,6 +182,7 @@ namespace llaminar2::cpu
     public:
         explicit RetainedTeamBarrierScope(const void *ctx_key) noexcept
             : prev_bar_(detail::tl_active_retained_barrier),
+              prev_ctx_(detail::tl_active_retained_ctx),
               prev_nt_(detail::tl_active_retained_nt)
         {
             if (ctx_key != nullptr &&
@@ -190,19 +192,26 @@ namespace llaminar2::cpu
                 const int nt = omp_get_num_threads();
                 if (nt > 1 && nt <= CPURetainedTeamBarrier::kMaxThreads)
                 {
+                    // Reuse any enclosing team's active barrier (e.g. DeviceGraphExecutor's
+                    // retained-team scope enclosing RetainedCPU*Stage scopes).
+                    if (prev_bar_ != nullptr && prev_nt_ == nt)
+                        return;
                     detail::tl_active_retained_barrier =
                         detail::retainedBarrierRegistry().findOrCreate(ctx_key, nt);
+                    detail::tl_active_retained_ctx = ctx_key;
                     detail::tl_active_retained_nt = nt;
                     return;
                 }
             }
             detail::tl_active_retained_barrier = nullptr;
+            detail::tl_active_retained_ctx = nullptr;
             detail::tl_active_retained_nt = 0;
         }
 
         ~RetainedTeamBarrierScope() noexcept
         {
             detail::tl_active_retained_barrier = prev_bar_;
+            detail::tl_active_retained_ctx = prev_ctx_;
             detail::tl_active_retained_nt = prev_nt_;
         }
 
@@ -211,6 +220,7 @@ namespace llaminar2::cpu
 
     private:
         CPURetainedTeamBarrier *prev_bar_;
+        const void *prev_ctx_;
         int prev_nt_;
     };
 

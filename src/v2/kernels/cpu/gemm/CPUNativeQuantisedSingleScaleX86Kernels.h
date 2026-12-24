@@ -660,6 +660,7 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
                     // ZMM register and avoids 8x redundant FP16->FP32 widens.
                     F base[strips];
                     [[maybe_unused]] F dmin_hoisted[strips <= 2 ? strips : 1]{};
+                    [[maybe_unused]] F dmin4_hoisted[Codebook == 5 && Rows == 1 && strips == 4 && !SingleSubchunk ? 4 : 1]{};
 #pragma GCC unroll 4
                     for (int strip = 0; strip < strips; ++strip)
                     {
@@ -669,6 +670,8 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
                             base[strip] = L::half(sb_word);
                             if constexpr (strips <= 2)
                                 dmin_hoisted[strip] = L::half(sb_word >> 16);
+                            else if constexpr (Rows == 1 && strips == 4 && !SingleSubchunk)
+                                dmin4_hoisted[strip] = L::half(sb_word >> 16);
                         }
                         else
                         {
@@ -679,13 +682,8 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
                     if constexpr (Codebook == 5 && Rows == 1 && strips == 4 && !SingleSubchunk)
                     {
                         // Linear cache-line-streaming Q4_K M=1 AVX-512 superblock traversal:
-                        // hoist all 4 strips' superblock dmin alongside d, broadcast each activation
-                        // word once across all 4 strips, and stream the 4 strips sequentially across
-                        // consecutive 64B cache lines (0-ULP identical).
-                        F dmin4[4];
-#pragma GCC unroll 4
-                        for (int strip = 0; strip < 4; ++strip)
-                            dmin4[strip] = L::half(L::template superblockWords<5>(header, pass + strip * 16) >> 16);
+                        // reuses hoisted (d, dmin) from the single header load above, broadcasts
+                        // each activation word once across all 4 strips, and streams sequentially.
                         const __m512i mask0f = _mm512_set1_epi8(0x0F);
                         for (int k = kb; k < superblock_end; ++k, unit += block_stride)
                         {
@@ -721,7 +719,7 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
                             for (int strip = 0; strip < 4; ++strip)
                             {
                                 const int col = pass + strip * 16;
-                                const coded_metadata::Q4KBaseFactors<F> q4k{base[strip], dmin4[strip]};
+                                const coded_metadata::Q4KBaseFactors<F> q4k{base[strip], dmin4_hoisted[strip]};
                                 const auto factors = coded_metadata::reconstruct<5, Ops>(
                                     q4kCodes<16>(planes, col), q4k);
                                 acc[0][strip] = std::bit_cast<F>(accumulateCorrectedSingleScaleBlockAVX512(
@@ -902,6 +900,253 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
         return nibblePolicy<Codebook, Rows, Tree, CPUProjectionNumericalPolicy::BackendNative, Packed, true>(
             packed, activation, output, chunk, begin, end, accumulate, partitions, blocks_per_partition,
             decode_lut, lut_bias, z_sub);
+    }
+    /**
+     * @brief Materialize an unfolded partition range `[p_start, p_end)` for M=1 AVX-512 Q4_K (5)
+     *        or Q5_K (7) in one superblock-hoisted pass with continuous cross-partition prefetch.
+     *
+     * Eliminates repeated per-partition validation, duplicate superblock header reloads when a
+     * superblock spans multiple partitions (e.g. `bpt = 4` -> 2 partitions per 8-block superblock),
+     * and prefetch breaks at partition boundaries, with 0-ULP bit-identical per-partition outputs.
+     */
+    template <int Codebook, CPUProjectionNumericalPolicy Policy, bool FoldIntoDst = false, typename Packed>
+    LLAMINAR_MULTISCALE_EXACT inline void singleScalePartitionRangeUnfoldedPolicyAVX512(
+        const Packed &packed,
+        const Q8_1Block *activation,
+        float *dst,
+        int chunk,
+        int blocks,
+        int p_start,
+        int p_end,
+        int bpt,
+        const std::uint8_t *next_chunk_data = nullptr,
+        const std::uint8_t *next_chunk_header = nullptr)
+    {
+        static_assert(Codebook == 5 || Codebook == 7);
+        using Layout = SingleScaleLayout<Codebook>;
+        using Ops = SIMD<16>;
+        using I = typename Ops::I;
+        using F = typename Ops::F;
+        using L = coded_metadata::Lanes<Ops>;
+        constexpr auto encoding = Layout::encoding;
+        constexpr std::size_t data_stride = preparedDataStride(encoding, Codebook);
+        constexpr std::size_t block_stride = preparedInterleavedBlockStride(encoding, Layout::affine, Codebook);
+        const auto geometry = preparedBlockGeometry(encoding, Layout::affine, Codebook,
+                                                    static_cast<std::size_t>(packed.blocks_per_row),
+                                                    static_cast<std::size_t>(packed.superblock_phase));
+        const int kb_total_begin = std::min(p_start * bpt, blocks);
+        const int kb_total_end = std::min(p_end * bpt, blocks);
+        requireSuperblockWalk(kb_total_begin, kb_total_end, geometry.blocks_per_row, geometry.phase);
+        const std::uint8_t *const row_base = packed.interleavedBase() + geometry.blockOffset(chunk, 0);
+        const char *const tail_pf = (next_chunk_data != nullptr)
+            ? reinterpret_cast<const char *>(next_chunk_data)
+            : reinterpret_cast<const char *>(row_base + geometry.blockOffset(0, std::max(0, kb_total_end - 1)));
+
+        F sb_d[4]{}, sb_dmin[4]{};
+        int cur_sb_end = -1;
+        const __m512i z15 = _mm512_set1_epi8(15);
+        [[maybe_unused]] const __m512i z16 = _mm512_set1_epi8(16);
+
+        for (int p = p_start; p < p_end; ++p)
+        {
+            const int kb_start = p * bpt;
+            const int kb_end = std::min(kb_start + bpt, blocks);
+            if (kb_start >= kb_end)
+            {
+                if constexpr (FoldIntoDst)
+                {
+                    if (p == p_start)
+                        std::fill_n(dst, 64, 0.0f);
+                }
+                else
+                {
+                    std::fill_n(dst + static_cast<std::size_t>(p - p_start) * 64u, 64, 0.0f);
+                }
+                continue;
+            }
+            F acc[4]{};
+            for (int kb = kb_start; kb < kb_end;)
+            {
+                if (kb >= cur_sb_end)
+                {
+                    cur_sb_end = static_cast<int>(geometry.superblockEnd(kb));
+                    const std::uint8_t *const header = row_base + geometry.headerOffset(0, kb);
+#pragma GCC unroll 4
+                    for (int si = 0; si < 4; ++si)
+                    {
+                        const I word = L::template superblockWords<Codebook>(header, si * 16);
+                        sb_d[si] = L::half(word);
+                        sb_dmin[si] = L::half(word >> 16);
+                    }
+                }
+                const int sub_end = std::min(kb_end, cur_sb_end);
+                const std::uint8_t *unit = row_base + geometry.blockOffset(0, kb);
+                for (; kb < sub_end; ++kb, unit += block_stride)
+                {
+                    const char *const pf = (kb + 1 < kb_total_end)
+                        ? reinterpret_cast<const char *>(row_base + geometry.blockOffset(0, kb + 1))
+                        : tail_pf;
+                    if (kb + 1 == cur_sb_end && cur_sb_end < kb_total_end)
+                    {
+                        const char *const nh = reinterpret_cast<const char *>(row_base + geometry.headerOffset(0, cur_sb_end));
+                        _mm_prefetch(nh, _MM_HINT_T0);
+                        _mm_prefetch(nh + 128, _MM_HINT_T0);
+                    }
+                    else if (kb + 1 == kb_total_end && next_chunk_header != nullptr)
+                    {
+                        const char *const nch = reinterpret_cast<const char *>(next_chunk_header);
+                        _mm_prefetch(nch, _MM_HINT_T0);
+                        _mm_prefetch(nch + 128, _MM_HINT_T0);
+                    }
+                    const Q8_1Block &a = activation[kb];
+                    I dots[4]{};
+                    if constexpr (Codebook == 5)
+                    {
+                        const auto dot_pair = [&]<int G>() {
+                            _mm_prefetch(pf + G * 256 + 0, _MM_HINT_T0);
+                            _mm_prefetch(pf + G * 256 + 128, _MM_HINT_T0);
+                            const I a_lo = activationWord<I>(a, G);
+                            const I a_hi = activationWord<I>(a, G + 4);
+                            const std::uint8_t *const nib_base = unit + G * 256;
+#pragma GCC unroll 4
+                            for (int si = 0; si < 4; ++si)
+                            {
+                                const __m512i raw = _mm512_loadu_si512(nib_base + si * 64);
+                                const __m512i w_lo = _mm512_and_si512(raw, z15);
+                                const __m512i w_hi = _mm512_and_si512(_mm512_srli_epi32(raw, 4), z15);
+                                dots[si] = SIMD<16>::dot(dots[si], std::bit_cast<I>(w_lo), a_lo);
+                                dots[si] = SIMD<16>::dot(dots[si], std::bit_cast<I>(w_hi), a_hi);
+                            }
+                        };
+                        dot_pair.template operator()<0>();
+                        dot_pair.template operator()<1>();
+                        dot_pair.template operator()<2>();
+                        dot_pair.template operator()<3>();
+                        _mm_prefetch(pf + data_stride, _MM_HINT_T0);
+                        const std::uint8_t *const planes = unit + data_stride;
+                        const float scale_a = nativeQuantisedFP16ScaleToFP32(a.d);
+#pragma GCC unroll 4
+                        for (int si = 0; si < 4; ++si)
+                        {
+                            const coded_metadata::Q4KBaseFactors<F> q4k{sb_d[si], sb_dmin[si]};
+                            const auto factors = coded_metadata::reconstruct<5, Ops>(
+                                q4kCodes<16>(planes, si * 16), q4k);
+                            acc[si] = std::bit_cast<F>(accumulateCorrectedSingleScaleBlockAVX512(
+                                std::bit_cast<__m512>(acc[si]), std::bit_cast<__m512i>(dots[si]),
+                                std::bit_cast<__m512>(factors.primary), a.sum_qs,
+                                std::bit_cast<__m512>(factors.secondary), scale_a, Policy));
+                        }
+                    }
+                    else
+                    {
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+                        for (int g = 0; g < 4; ++g)
+                        {
+                            _mm_prefetch(pf + g * 256 + 0, _MM_HINT_T0);
+                            _mm_prefetch(pf + g * 256 + 128, _MM_HINT_T0);
+                            if (g < 2)
+                                _mm_prefetch(pf + 1024 + g * 128, _MM_HINT_T0);
+                            const I a_lo = activationWord<I>(a, g);
+                            const I a_hi = activationWord<I>(a, g + 4);
+                            const std::uint8_t *const nib_base = unit + g * 256;
+                            const std::uint8_t *const f_lo = unit + 1024 + 32 * g;
+                            const std::uint8_t *const f_hi = unit + 1024 + 32 * (g + 4);
+#pragma GCC unroll 4
+                            for (int si = 0; si < 4; ++si)
+                            {
+                                const __m512i raw = _mm512_loadu_si512(nib_base + si * 64);
+                                std::uint64_t m_lo, m_hi;
+                                std::memcpy(&m_lo, f_lo + si * 8, sizeof(m_lo));
+                                std::memcpy(&m_hi, f_hi + si * 8, sizeof(m_hi));
+                                const __m512i lo4 = _mm512_and_si512(raw, z15);
+                                const __m512i w_lo = _mm512_mask_add_epi8(
+                                    lo4, static_cast<__mmask64>(m_lo), lo4, z16);
+                                const __m512i hi4 = _mm512_and_si512(_mm512_srli_epi32(raw, 4), z15);
+                                const __m512i w_hi = _mm512_mask_add_epi8(
+                                    hi4, static_cast<__mmask64>(m_hi), hi4, z16);
+                                dots[si] = SIMD<16>::dot(dots[si], std::bit_cast<I>(w_lo), a_lo);
+                                dots[si] = SIMD<16>::dot(dots[si], std::bit_cast<I>(w_hi), a_hi);
+                            }
+                        }
+                        _mm_prefetch(pf + data_stride, _MM_HINT_T0);
+                        _mm_prefetch(pf + data_stride + 64, _MM_HINT_T0);
+                        const float scale_a = nativeQuantisedFP16ScaleToFP32(a.d);
+#pragma GCC unroll 4
+                        for (int si = 0; si < 4; ++si)
+                        {
+                            const int col = si * 16;
+                            const I code = zeroExtendBytes<16>(unit + data_stride + col) |
+                                           (L::nibbles(unit + data_stride + 64, col) << 8);
+                            const F scale0 = L::staged(sb_d[si] * L::toFloat(code & 63));
+                            const F scale1 = L::staged(-sb_dmin[si] * L::toFloat((code >> 6) & 63));
+                            acc[si] = std::bit_cast<F>(accumulateCorrectedSingleScaleBlockAVX512(
+                                std::bit_cast<__m512>(acc[si]), std::bit_cast<__m512i>(dots[si]),
+                                std::bit_cast<__m512>(scale0), a.sum_qs,
+                                std::bit_cast<__m512>(scale1), scale_a, Policy));
+                        }
+                    }
+                }
+            }
+            if constexpr (FoldIntoDst)
+            {
+                // Fold directly into L1d-hot `dst` once per partition (0 ZMM spills).
+                // Keep `is_first_p` opaque to GCC loop-peeling so GCC emits ONE compact
+                // inner K-loop (~460 insts) instead of cloning it 2x-4x into L1i bloat.
+                int is_first_p = (p == p_start) ? 1 : 0;
+                asm("" : "+r"(is_first_p));
+                if (is_first_p)
+                {
+#pragma GCC unroll 4
+                    for (int si = 0; si < 4; ++si)
+                        _mm512_storeu_ps(dst + si * 16, std::bit_cast<__m512>(acc[si]));
+                }
+                else
+                {
+#pragma GCC unroll 4
+                    for (int si = 0; si < 4; ++si)
+                    {
+                        const __m512 prev = _mm512_loadu_ps(dst + si * 16);
+                        const __m512 cur = std::bit_cast<__m512>(acc[si]);
+                        if constexpr (Policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
+                            _mm512_storeu_ps(dst + si * 16, addOrderedAVX512(prev, cur));
+                        else
+                            _mm512_storeu_ps(dst + si * 16, _mm512_add_ps(prev, cur));
+                    }
+                }
+            }
+            else
+            {
+                float *const out_p = dst + static_cast<std::size_t>(p - p_start) * 64u;
+#pragma GCC unroll 4
+                for (int si = 0; si < 4; ++si)
+                    std::memcpy(out_p + si * 16, &acc[si], sizeof(F));
+            }
+        }
+    }
+
+    template <int Codebook, bool FoldIntoDst = false, typename Packed>
+    inline void singleScalePartitionRangeUnfoldedAVX512(
+        const Packed &packed,
+        const Q8_1Block *activation,
+        float *dst,
+        int chunk,
+        int blocks,
+        int p_start,
+        int p_end,
+        int bpt,
+        const std::uint8_t *next_chunk_data = nullptr,
+        const std::uint8_t *next_chunk_header = nullptr)
+    {
+        if (packed.numerical_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
+            singleScalePartitionRangeUnfoldedPolicyAVX512<Codebook, CPUProjectionNumericalPolicy::GPUAlignedExpert, FoldIntoDst>(
+                packed, activation, dst, chunk, blocks, p_start, p_end, bpt, next_chunk_data, next_chunk_header);
+        else
+            singleScalePartitionRangeUnfoldedPolicyAVX512<Codebook, CPUProjectionNumericalPolicy::BackendNative, FoldIntoDst>(
+                packed, activation, dst, chunk, blocks, p_start, p_end, bpt, next_chunk_data, next_chunk_header);
     }
 #endif
 

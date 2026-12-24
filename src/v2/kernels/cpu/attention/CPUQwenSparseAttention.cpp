@@ -802,26 +802,57 @@ void cpuQwenSparseAttentionWithInvocation(const cpu_sparse::Invocation &invocati
         h=kv_end;
     }
     const bool use_grouped=(max_group_heads>1&&span_count<=static_cast<int>(fixed_spans.size()));
-    const int total_tasks=use_grouped?(live_rows*span_count):invocation.rowHeads();
+    int row_group_size=1;
+#if defined(__AVX512F__)
+    if(use_grouped && invocation.isa()==ISALevel::AVX512 && !invocation.isRotated() && live_rows>=4)
+    {
+        // Group consecutive causal/prefill rows (4 for <=8 heads, 2 for 12 heads) to share
+        // decoded K rows and T=16 L1d V-tiles across rows while keeping >=2 waves for balance.
+        const int max_rgs=(max_group_heads<=8)?4:2;
+        if(max_rgs==4 && ((live_rows+3)/4)*span_count>=2*threads)
+            row_group_size=4;
+        else if(((live_rows+1)/2)*span_count>=threads)
+            row_group_size=2;
+    }
+#endif
+    const int num_row_groups=(row_group_size>1)?((live_rows+row_group_size-1)/row_group_size):live_rows;
+    const int total_tasks=use_grouped?(num_row_groups*span_count):invocation.rowHeads();
     const auto attention=[&]()
     {
-        // Cyclic static(1) distributes causal prefill rows (whose selected-token
-        // counts grow linearly from 1 to prefix+live_rows) evenly across every
-        // worker without dynamic scheduling contention.
-#pragma omp for schedule(static, 1)
-        for(int task=0;task<total_tasks;++task)
+        // Heaviest-first boustrophedon (snake) wave assignment across the active team:
+        // pairs heavy tail causal rows with light prefix rows (<1% triangular load skew
+        // vs cyclic static(1) tail imbalance) with zero dynamic scheduling atomics and
+        // exact bijective ownership over [0, total_tasks).
+        const int nt=std::max(1,omp_get_num_threads());
+        const int tid=omp_get_thread_num();
+        for(int wave=0;wave*nt<total_tasks;++wave)
         {
+            const int rem=total_tasks-wave*nt;
+            const int idx_in_wave=(wave&1)?(nt-1-tid):tid;
+            if(idx_in_wave>=rem)continue;
+            const int task=total_tasks-1-(wave*nt+idx_in_wave);
             if(use_grouped)
             {
-                const int row=task/span_count;
+                const int rg=task/span_count;
                 const auto &span=fixed_spans[static_cast<size_t>(task%span_count)];
-                invocation.executeHeadGroup(row,span.begin,span.count);
+                if(row_group_size>1)
+                {
+                    const int r0=rg*row_group_size;
+                    const int rcnt=std::min(row_group_size,live_rows-r0);
+                    invocation.executeHeadGroupMultiRow(r0,rcnt,span.begin,span.count);
+                }
+                else
+                {
+                    invocation.executeHeadGroup(rg,span.begin,span.count);
+                }
             }
             else
             {
                 invocation.execute(task);
             }
         }
+        // Complete the lexical workshare edge (even when total_tasks == 0).
+        ::llaminar2::cpu::retainedTeamBarrier();
     };
     // The empty loop still participates in the retained team's completion edge.
     OMP_WORKSHARE_REGION(attention);

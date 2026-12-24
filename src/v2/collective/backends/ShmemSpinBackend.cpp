@@ -1036,13 +1036,13 @@ namespace llaminar2
                             std::memcpy(arena_->double_buffer_slot_at(my_rank_, cur_slot), src, total_send_bytes);
                             bool ok = publishNextEpoch();
                             // Overlap local rank's direct copy from L1d-hot src while our epoch
-                            // publication propagates across UPI to peer sockets!
+                            // publication propagates across UPI to peer sockets (skipping the copy
+                            // completely when caller already wrote directly into its recv slice!).
                             if (ok)
                             {
-                                std::memcpy(
-                                    dst + static_cast<size_t>(my_rank_) * total_send_bytes,
-                                    src,
-                                    total_send_bytes);
+                                auto *const my_dst = dst + static_cast<size_t>(my_rank_) * total_send_bytes;
+                                if (my_dst != src)
+                                    std::memcpy(my_dst, src, total_send_bytes);
                                 for (int rank = 0; rank < num_ranks_; ++rank)
                                 {
                                     if (rank == my_rank_)
@@ -1053,9 +1053,19 @@ namespace llaminar2
                                         ok = false;
                                         break;
                                     }
+                                    const auto *peer_src = reinterpret_cast<const char *>(
+                                        arena_->double_buffer_slot_at(rank, cur_slot));
+                                    if (total_send_bytes >= 1024u)
+                                    {
+#if defined(__x86_64__) || defined(__i386__)
+                                        const size_t pf_lim = std::min<size_t>(total_send_bytes, 512u);
+                                        for (size_t off = 0u; off < pf_lim; off += 64u)
+                                            _mm_prefetch(peer_src + off, _MM_HINT_T0);
+#endif
+                                    }
                                     std::memcpy(
                                         dst + static_cast<size_t>(rank) * total_send_bytes,
-                                        arena_->double_buffer_slot_at(rank, cur_slot),
+                                        peer_src,
                                         total_send_bytes);
                                 }
                                 if (ok)
@@ -2434,6 +2444,13 @@ namespace llaminar2
         const size_t vec32_end = count & ~size_t(31);
         for (; i < vec32_end; i += 32)
         {
+            if (i + 144 < vec32_end)
+            {
+                _mm_prefetch(reinterpret_cast<const char *>(a + i + 128), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char *>(a + i + 144), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char *>(b + i + 128), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char *>(b + i + 144), _MM_HINT_T0);
+            }
             __m512 va0 = _mm512_loadu_ps(a + i);
             __m512 vb0 = _mm512_loadu_ps(b + i);
             __m512 va1 = _mm512_loadu_ps(a + i + 16);

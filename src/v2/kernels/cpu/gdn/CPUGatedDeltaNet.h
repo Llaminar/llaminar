@@ -26,6 +26,7 @@
 
 #include <vector>
 #include <array>
+#include <atomic>
 #include "CPUFixedEpochObservations.h"
 #include "utils/PerfStatsCollector.h"
 #include "../../common/CPURequestStateBankView.h"
@@ -221,7 +222,7 @@ namespace llaminar2
          * @param n_heads Local value head count.
          * @param d_k Key/query dimension per head.
          */
-        void prepareMergedDecodeScratch(int n_k_heads, int n_heads, int d_k);
+        void prepareMergedDecodeScratch(int n_k_heads, int n_heads, int d_k, const float *state = nullptr);
 
         /**
          * @brief Execute one-token merged-QKV GDN recurrence inside the caller's active OpenMP team.
@@ -428,6 +429,7 @@ namespace llaminar2
             shared_valid_ = false;
             shared_preserved_initial_bank_ = nullptr;
             shared_preserved_slots_ = nullptr;
+            merged_decode_stripe_exp_valid_ = false;
         }
         /**
          * @brief Authenticate a bound transaction before any recurrence output.
@@ -469,6 +471,29 @@ namespace llaminar2
         std::vector<float> request_state_bank_;
         int request_state_size_ = 0;
         int request_state_capacity_ = 0;
+        static constexpr int kMaxMergedDecodeAtomicHeads = 64;
+        static constexpr int kMaxMergedDecodeStripesPerHead = 8;
+        static constexpr int kMaxMergedDecodeStrip8PerHead = 16;
+        struct alignas(64) AlignedHeadCounter
+        {
+            std::atomic<int> count{0};
+        };
+        std::array<AlignedHeadCounter, kMaxMergedDecodeAtomicHeads> merged_decode_head_done_{};
+        alignas(64) std::atomic<int> merged_decode_flush_cursor_{0};
+        alignas(64) std::int8_t merged_decode_strip8_min_exp_[kMaxMergedDecodeAtomicHeads][kMaxMergedDecodeStrip8PerHead]{};
+        alignas(64) float merged_flush_local_k_[kMaxMergedDecodeAtomicHeads][128]{};
+        alignas(64) float merged_flush_q_contracted_[kMaxMergedDecodeAtomicHeads][128]{};
+        alignas(64) float merged_flush_coeffs_[kMaxMergedDecodeAtomicHeads][8]{};
+        alignas(64) float merged_flush_g_[kMaxMergedDecodeAtomicHeads]{};
+        alignas(64) float merged_flush_beta_[kMaxMergedDecodeAtomicHeads]{};
+        alignas(64) std::uint8_t merged_flush_fp64_mask_[kMaxMergedDecodeAtomicHeads]{};
+        alignas(64) std::uint8_t merged_flush_proj_fp64_mask_[kMaxMergedDecodeAtomicHeads]{};
+        alignas(64) std::uint8_t merged_flush_ctail_fp64_[kMaxMergedDecodeAtomicHeads]{};
+        bool merged_decode_stripe_exp_valid_ = false;
+        const float *merged_decode_last_state_ = nullptr;
+        int merged_decode_last_phase_ = -1;
+        int merged_decode_entry_phase_ = -1;
+        bool merged_decode_entry_exp_valid_ = false;
     };
 
 } // namespace llaminar2

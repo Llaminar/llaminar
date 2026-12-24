@@ -280,6 +280,15 @@ inline void cpuQ8ResidualProjectionWorkshare(const CPUNativeQuantisedPackedWeigh
       task += 4;
       continue;
      }
+     if ((z == 0 || z == 1) && task + 3 <= r_end && chunk * 64 + (z + 3) * 16 <= n)
+     {
+      gemm_2row_q8_three_z_avx512<true>(packed, primary_base, residual_base,
+       destination, nullptr, chunk, z, 0, bpr, false, next_c);
+      if (on_cols_written)
+       on_cols_written(chunk * 64 + z * 16, chunk * 64 + (z + 3) * 16, on_cols_ctx);
+      task += 3;
+      continue;
+     }
      if ((z == 0 || z == 2) && task + 2 <= r_end && chunk * 64 + (z + 2) * 16 <= n)
      {
       gemm_2row_q8_halfchunk_avx512<true>(packed, primary_base, residual_base,
@@ -383,14 +392,14 @@ inline void cpuQ8ResidualProjectionWorkshare(const CPUNativeQuantisedPackedWeigh
   }
   if (!no_barrier)
   {
-#pragma omp barrier
+   ::llaminar2::cpu::retainedTeamBarrier();
   }
   return;
  }
  if (avx512 && live >= 3 && is_q8_0_direct && packed.usesSignedInt8SingleScale())
  {
   const std::int64_t tiles3 = (static_cast<std::int64_t>(live) + 2) / 3;
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
   for (std::int64_t task = 0; task < tiles3 * chunks; ++task)
   {
    const auto row = (task % tiles3) * 3;
@@ -436,10 +445,11 @@ inline void cpuQ8ResidualProjectionWorkshare(const CPUNativeQuantisedPackedWeigh
      std::copy_n(tail0, valid, destination0);
    }
   }
+  ::llaminar2::cpu::retainedTeamBarrier();
   return;
  }
 #endif
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
   for(std::int64_t task=0;task<tiles*chunks;++task) {
    const auto row=task%tiles*2,chunk=task/tiles;
    const int valid=std::min<std::int64_t>(64,n-chunk*64);
@@ -496,6 +506,7 @@ inline void cpuQ8ResidualProjectionWorkshare(const CPUNativeQuantisedPackedWeigh
    }
 #endif
   }
+  ::llaminar2::cpu::retainedTeamBarrier();
 }
 
 /**
@@ -673,13 +684,13 @@ inline void cpuQ8ResidualProjectionBranchSliceWorkshare(
         chunk, z, 0, bpr, false);
    }
   }
-#pragma omp barrier
+  ::llaminar2::cpu::retainedTeamBarrier();
   return;
  }
  if (avx512 && live >= 3 && is_q8_0_direct && packed.usesSignedInt8SingleScale())
  {
   const std::int64_t tiles3 = (static_cast<std::int64_t>(live) + 2) / 3;
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
   for (std::int64_t task = 0; task < tiles3 * local_chunks; ++task)
   {
    const auto row = (task % tiles3) * 3;
@@ -711,11 +722,12 @@ inline void cpuQ8ResidualProjectionBranchSliceWorkshare(
         destination0, nullptr, chunk, 0, bpr, false, 64, -1);
    }
   }
+  ::llaminar2::cpu::retainedTeamBarrier();
   return;
  }
 #endif
  const std::int64_t tiles = (static_cast<std::int64_t>(live) + 1) / 2;
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
  for (std::int64_t task = 0; task < tiles * local_chunks; ++task)
  {
   const auto row = (task % tiles) * 2;
@@ -765,6 +777,7 @@ inline void cpuQ8ResidualProjectionBranchSliceWorkshare(
   }
 #endif
  }
+ ::llaminar2::cpu::retainedTeamBarrier();
 }
 
 /**
@@ -1002,6 +1015,104 @@ inline void cpuQ8ResidualProjectionBranchSliceFusedReadWorkshare(
   consume_full64(lc, gate4);
  }
 }
+/**
+ * @brief Full-4-ZMM-first branch-slice M=1 TwoTermQ8 projection into a compact local gate buffer.
+ *
+ * When `4 * local_chunks_per_branch >= team_nt` (e.g. Qwen4-35B TP=2: 64 chunks on 28 cores),
+ * partitioning flat `(branch, lc)` chunks as `floor(64/nt)` full 64-column 4-ZMM sequential
+ * chunks plus 32-column 2-ZMM halfchunks for the remainder avoids shredding all 64 chunks into
+ * strided 1-ZMM/2-ZMM/3-ZMM reads (cutting peak per-core DRAM traffic by >2x and reducing the
+ * wave tail from 1.50x to 1.09x while keeping 0-ULP bit-exact K-reduction order).
+ */
+inline void cpuQ8ResidualProjectionBranchSliceFull4ZWorkshare(
+ const CPUNativeQuantisedPackedWeights &packed,
+ std::span<const Q8_1Block> primary,
+ std::span<const Q8_1Block> residual,
+ float *local_up_out,
+ int branch_chunks,
+ int chunk_offset,
+ int local_chunks_per_branch,
+ bool already_private) noexcept
+{
+ const int bpr = packed.blocks_per_row;
+ const int team_nt = std::max(1, omp_get_num_threads());
+ const int tid = omp_get_thread_num();
+ constexpr int kMaxLocalBlocks = 64;
+ alignas(64) Q8_1Block local_primary[kMaxLocalBlocks];
+ alignas(64) Q8_1Block local_residual[kMaxLocalBlocks];
+ const Q8_1Block *primary_base = primary.data();
+ const Q8_1Block *residual_base = residual.data();
+ if (!already_private && bpr > 0 && bpr <= kMaxLocalBlocks && team_nt > 1)
+ {
+  const int start = (tid * bpr) / team_nt;
+  for (int step = 0; step < bpr; ++step)
+  {
+   int idx = start + step;
+   if (idx >= bpr) idx -= bpr;
+   local_primary[idx] = primary_base[idx];
+   local_residual[idx] = residual_base[idx];
+  }
+  primary_base = local_primary;
+  residual_base = local_residual;
+ }
+#if !defined(__aarch64__) && defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+ const int total_chunks = 4 * local_chunks_per_branch;
+ const int full_per_thread = total_chunks / team_nt;
+ const int f_begin = tid * full_per_thread;
+ const int f_end = f_begin + full_per_thread;
+ for (int g = f_begin; g < f_end; ++g)
+ {
+  const int b = g / local_chunks_per_branch;
+  const int lc = g % local_chunks_per_branch;
+  const int chunk = b * branch_chunks + chunk_offset + lc;
+  int next_c = -1;
+  if (g + 1 < f_end)
+  {
+   const int nb = (g + 1) / local_chunks_per_branch;
+   const int nlc = (g + 1) % local_chunks_per_branch;
+   next_c = nb * branch_chunks + chunk_offset + nlc;
+  }
+  gemm_2row_non_nibble_chunk<true>(
+      packed, primary_base, residual_base,
+      local_up_out + static_cast<size_t>(g) * 64u, nullptr,
+      chunk, 0, bpr, false, 64, next_c);
+ }
+ const int rem_chunks = total_chunks - full_per_thread * team_nt;
+ if (rem_chunks > 0)
+ {
+  const int tail_chunk_base = full_per_thread * team_nt;
+  const int rem_halves = rem_chunks * 2;
+  const int h_base = rem_halves / team_nt;
+  const int h_rem = rem_halves % team_nt;
+  const int extra_start = team_nt - h_rem;
+  const int h_begin = tid * h_base + std::max(0, tid - extra_start);
+  const int h_end = h_begin + h_base + (tid >= extra_start ? 1 : 0);
+  for (int hi = h_begin; hi < h_end; ++hi)
+  {
+   const int g = tail_chunk_base + (hi >> 1);
+   const int half = hi & 1;
+   const int b = g / local_chunks_per_branch;
+   const int lc = g % local_chunks_per_branch;
+   const int chunk = b * branch_chunks + chunk_offset + lc;
+   int next_c = -1;
+   if (hi + 1 < h_end)
+   {
+    const int ng = tail_chunk_base + ((hi + 1) >> 1);
+    const int nb = ng / local_chunks_per_branch;
+    const int nlc = ng % local_chunks_per_branch;
+    next_c = nb * branch_chunks + chunk_offset + nlc;
+   }
+   gemm_2row_q8_halfchunk_avx512<true>(
+       packed, primary_base, residual_base,
+       local_up_out + static_cast<size_t>(g) * 64u, nullptr,
+       chunk, half, 0, bpr, false, next_c);
+  }
+ }
+#else
+ (void)local_up_out; (void)branch_chunks; (void)chunk_offset; (void)local_chunks_per_branch;
+#endif
+ ::llaminar2::cpu::retainedTeamBarrier();
+}
 /** @brief Already-activated source retains the original publisher. */
 struct ActivatedQ8Publication {};
 /** @brief HC publication additionally authors the existing FP32 activation output. */
@@ -1028,6 +1139,83 @@ struct HCDownQ8Publication { float* activated; };
 [[gnu::always_inline]] inline bool quantizeTwoTermQ8BlockChecked(
  const float* source, Q8_1Block& primary, Q8_1Block& residual,
  CPUProjectionNumericalPolicy policy, bool use_avx512) noexcept {
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+ if (use_avx512 && policy == CPUProjectionNumericalPolicy::BackendNative) {
+  // Single-pass in-register AVX-512 TwoTermQ8 quantization: loads `source[0..31]`
+  // once, checks finiteness, publishes primary Q8_1, computes exact residual in ZMM
+  // registers (with fp-contract barrier matching `quantizeResidualBlock`), and
+  // publishes residual Q8_1 with zero stack roundtrips and zero `activeISALevel()` calls.
+  const __m512 v0 = _mm512_loadu_ps(source);
+  const __m512 v1 = _mm512_loadu_ps(source + 16);
+  const __m512 abs0 = _mm512_abs_ps(v0);
+  const __m512 abs1 = _mm512_abs_ps(v1);
+  const __m512 inf_v = _mm512_set1_ps(std::numeric_limits<float>::infinity());
+  const __mmask16 m0 = _mm512_cmp_ps_mask(abs0, inf_v, _CMP_LT_OQ);
+  const __mmask16 m1 = _mm512_cmp_ps_mask(abs1, inf_v, _CMP_LT_OQ);
+  if (__builtin_expect((m0 & m1) != 0xffffu, 0)) {
+   primary.d = 0x7c00u;
+   return false;
+  }
+  const float max_abs = _mm512_reduce_max_ps(_mm512_max_ps(abs0, abs1));
+  constexpr float kMinScaleThreshold = 1e-10f;
+  if (__builtin_expect(max_abs < kMinScaleThreshold, 0)) {
+   primary.d = 0;
+   primary.sum_qs = 0;
+   std::memset(primary.qs, 0, 32);
+   residual.d = 0;
+   residual.sum_qs = 0;
+   std::memset(residual.qs, 0, 32);
+   return true;
+  }
+  const float d = max_abs / 127.0f;
+  const float id = 1.0f / d;
+  const __m128i v_h = _mm_cvtps_ph(_mm_set_ss(d), _MM_FROUND_TO_NEAREST_INT);
+  const std::uint16_t d_fp16 = static_cast<std::uint16_t>(_mm_cvtsi128_si32(v_h));
+  primary.d = d_fp16;
+  const __m512 vinv = _mm512_set1_ps(id);
+  const __m128i i8_0 = _mm512_cvtsepi32_epi8(_mm512_cvtps_epi32(_mm512_mul_ps(v0, vinv)));
+  const __m128i i8_1 = _mm512_cvtsepi32_epi8(_mm512_cvtps_epi32(_mm512_mul_ps(v1, vinv)));
+  const __m256i i8_all = _mm256_set_m128i(i8_1, i8_0);
+  _mm256_storeu_si256(reinterpret_cast<__m256i*>(primary.qs), i8_all);
+  const __m256i ones_u8 = _mm256_set1_epi8(1);
+  const __m256i ones_i16 = _mm256_set1_epi16(1);
+  const __m256i sum_p_v = _mm256_madd_epi16(_mm256_maddubs_epi16(ones_u8, i8_all), ones_i16);
+  __m128i sp = _mm_add_epi32(_mm256_castsi256_si128(sum_p_v), _mm256_extracti128_si256(sum_p_v, 1));
+  sp = _mm_add_epi32(sp, _mm_shuffle_epi32(sp, _MM_SHUFFLE(1, 0, 3, 2)));
+  sp = _mm_add_epi32(sp, _mm_shuffle_epi32(sp, _MM_SHUFFLE(0, 0, 0, 1)));
+  primary.sum_qs = static_cast<int16_t>(_mm_cvtsi128_si32(sp));
+  if (__builtin_expect((d_fp16 & 0x7c00u) == 0x7c00u, 0))
+   return false;
+
+  const __m512 p_scale = _mm512_set1_ps(_mm_cvtss_f32(_mm_cvtph_ps(v_h)));
+  __m512 dec0 = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(i8_0)), p_scale);
+  __m512 dec1 = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(i8_1)), p_scale);
+  asm volatile("" : "+v"(dec0), "+v"(dec1));
+  const __m512 r0 = _mm512_sub_ps(v0, dec0);
+  const __m512 r1 = _mm512_sub_ps(v1, dec1);
+  const float r_max_abs = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_abs_ps(r0), _mm512_abs_ps(r1)));
+  if (__builtin_expect(r_max_abs < kMinScaleThreshold, 0)) {
+   residual.d = 0;
+   residual.sum_qs = 0;
+   std::memset(residual.qs, 0, 32);
+   return true;
+  }
+  const float rd = r_max_abs / 127.0f;
+  const float rid = 1.0f / rd;
+  residual.d = static_cast<std::uint16_t>(_mm_cvtsi128_si32(_mm_cvtps_ph(_mm_set_ss(rd), _MM_FROUND_TO_NEAREST_INT)));
+  const __m512 rvinv = _mm512_set1_ps(rid);
+  const __m128i ri8_0 = _mm512_cvtsepi32_epi8(_mm512_cvtps_epi32(_mm512_mul_ps(r0, rvinv)));
+  const __m128i ri8_1 = _mm512_cvtsepi32_epi8(_mm512_cvtps_epi32(_mm512_mul_ps(r1, rvinv)));
+  const __m256i ri8_all = _mm256_set_m128i(ri8_1, ri8_0);
+  _mm256_storeu_si256(reinterpret_cast<__m256i*>(residual.qs), ri8_all);
+  const __m256i sum_r_v = _mm256_madd_epi16(_mm256_maddubs_epi16(ones_u8, ri8_all), ones_i16);
+  __m128i sr = _mm_add_epi32(_mm256_castsi256_si128(sum_r_v), _mm256_extracti128_si256(sum_r_v, 1));
+  sr = _mm_add_epi32(sr, _mm_shuffle_epi32(sr, _MM_SHUFFLE(1, 0, 3, 2)));
+  sr = _mm_add_epi32(sr, _mm_shuffle_epi32(sr, _MM_SHUFFLE(0, 0, 0, 1)));
+  residual.sum_qs = static_cast<int16_t>(_mm_cvtsi128_si32(sr));
+  return true;
+ }
+#endif
  bool finite = true;
 #if defined(__AVX512F__)
  if (use_avx512) {
