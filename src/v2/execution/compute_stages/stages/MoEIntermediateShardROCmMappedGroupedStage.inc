@@ -46,8 +46,12 @@ struct ROCmMappedGroupedVerifierHCFFNDeclaration
     Qwen4ExpPrimitiveStage::BranchRMSNorm branch_norm;
     std::optional<GEMMStage::Params> injection;
     GEMMStage::Params hc_down;
+    std::optional<Qwen4ExpPrimitiveStage::ResidualDown> hc_activation;
     GEMMStage::Params hc_up;
     Qwen4ExpPrimitiveStage::ResidualRead read;
+    DeviceMoEWeightFormat routed_weight_format = DeviceMoEWeightFormat::NativeQuantised;
+    bool has_floating_main = false;
+    bool floating_shared = false;
 
     std::optional<MoEOverlayTicketPublishStage::Params> ticket_publish;
     std::optional<ROCmMappedAbsorbedDispatchLanes> dispatch_pack_batch;
@@ -61,10 +65,13 @@ public:
     explicit ROCmMappedRetainedGroupedVerifierHCFFNStage(ROCmMappedGroupedVerifierHCFFNDeclaration decl)
         : IComputeStage(decl.device), decl_(std::move(decl))
     {
+        const bool has_kernel = decl_.has_floating_main
+            ? (rocm::fastMappedGroupedVerifierHCFFNShardFloatFunction(
+                   deviceMoEWeightFormatIsFloating(decl_.routed_weight_format)) != nullptr)
+            : (rocm::fastMappedGroupedVerifierHCFFNKernelFunction(decl_.execution) != nullptr);
         if (!device().is_rocm() || decl_.rows < 1 || decl_.rows > rocm::grouped_verifier::kMaxRows ||
             decl_.hidden <= 0 || decl_.routed_intermediate <= 0 || decl_.top_k <= 0 ||
-            !decl_.runtime || !decl_.route_partials_tensor || !decl_.shared.output ||
-            !rocm::fastMappedGroupedVerifierHCFFNKernelFunction(decl_.execution))
+            !decl_.runtime || !decl_.route_partials_tensor || !decl_.shared.output || !has_kernel)
         {
             throw std::invalid_argument("ROCmMappedRetainedGroupedVerifierHCFFNStage invalid declaration");
         }
@@ -103,6 +110,8 @@ public:
         addOutput(dynamic_cast<TensorBase *>(decl_.hc_down.C), *decl_.hc_down.c_buffer_id, uM * uR);
         if (decl_.hc_up.hc_residual_down)
             addOutput(decl_.hc_up.hc_residual_down->activated, decl_.hc_up.hc_residual_down->buffer, uM * uR);
+        else if (decl_.hc_activation)
+            addOutput(decl_.hc_activation->output.tensor, decl_.hc_activation->output.buffer, uM * uR);
         addOutput(dynamic_cast<TensorBase *>(decl_.hc_up.C), *decl_.hc_up.c_buffer_id, uM * 4u * uH);
         addOutput(decl_.read.output.tensor, decl_.read.output.buffer, uM * uH);
         addOutput(decl_.router.output_indices, decl_.router.output_indices_buffer_id, uM * uK);
@@ -177,7 +186,8 @@ public:
         WorkspaceRequirements req;
         const std::size_t bytes = rocm::mappedGroupedVerifierHCFFNScratchBytes(
             decl_.rows, decl_.hidden, decl_.low_rank, decl_.router.num_experts,
-            decl_.top_k, decl_.routed_intermediate, decl_.shared.intermediate);
+            decl_.top_k, decl_.routed_intermediate, decl_.shared.intermediate,
+            deviceMoEWeightFormatIsFloating(decl_.routed_weight_format), decl_.floating_shared);
         req.buffers.emplace_back(kPrefillHCFFNScratchBank, bytes, 64, true,
             WorkspaceExecutionRegime::Any, WorkspaceContentLifetime::SerialGraphFamily);
         if (decl_.dispatch_pack_batch)
@@ -236,7 +246,8 @@ public:
 
         const std::size_t scratch_bytes = rocm::mappedGroupedVerifierHCFFNScratchBytes(
             decl_.rows, decl_.hidden, decl_.low_rank, decl_.router.num_experts,
-            decl_.top_k, decl_.routed_intermediate, decl_.shared.intermediate);
+            decl_.top_k, decl_.routed_intermediate, decl_.shared.intermediate,
+            deviceMoEWeightFormatIsFloating(decl_.routed_weight_format), decl_.floating_shared);
         scratch_ = workspace_->retainBuffer(kPrefillHCFFNScratchBank, 0, scratch_bytes);
         if (!scratch_ || !scratch_->data())
             throw std::runtime_error("ROCmMappedRetainedGroupedVerifierHCFFNStage failed to retain scratch bank");
@@ -286,16 +297,21 @@ public:
         }
         if (!exportVerifierHCFFNMatrixOperand(
                 decl_.hc_down.prepared_store->gemmKernel(*decl_.hc_down.prepared_ref),
-                decl_.low_rank, 4 * H, false, false, args.hc.hc_down, false))
+                decl_.low_rank, 4 * H, true, false, args.hc.hc_down, false))
             throw std::runtime_error("ROCmMappedRetainedGroupedVerifierHCFFNStage failed to export hc_down");
         args.hc.raw_down_out = static_cast<float *>(decl_.hc_down.C->gpu_data_ptr());
-        args.hc.activated_down_out = decl_.hc_up.hc_residual_down
-            ? static_cast<float *>(decl_.hc_up.hc_residual_down->activated->gpu_data_ptr())
-            : nullptr;
+        args.hc.activated_down_out = decl_.hc_activation
+            ? static_cast<float *>(decl_.hc_activation->output.tensor->gpu_data_ptr())
+            : (decl_.hc_up.hc_residual_down
+                   ? static_cast<float *>(decl_.hc_up.hc_residual_down->activated->gpu_data_ptr())
+                   : nullptr);
+        const bool hc_up_has_two_term = decl_.hc_up.hc_residual_down.has_value();
         if (!exportVerifierHCFFNMatrixOperand(
                 decl_.hc_up.prepared_store->gemmKernel(*decl_.hc_up.prepared_ref),
-                4 * H, decl_.low_rank, false, true, args.hc.hc_up, false))
+                4 * H, decl_.low_rank, true, hc_up_has_two_term, args.hc.hc_up, false))
             throw std::runtime_error("ROCmMappedRetainedGroupedVerifierHCFFNStage failed to export hc_up");
+        args.hc.two_term_up = hc_up_has_two_term &&
+            (args.hc.hc_up.encoding == rocm::grouped_verifier::WeightEncoding::NativeQuantised);
         args.hc.read_logits_out = static_cast<float *>(decl_.hc_up.C->gpu_data_ptr());
         args.hc.mixed_out = static_cast<float *>(decl_.read.output.tensor->gpu_data_ptr());
 
@@ -321,18 +337,34 @@ public:
 
         args.routed_columns = decl_.routed_intermediate;
         args.shared_columns = decl_.shared.intermediate;
-        DeviceMoEExpertDescriptor prepared_shared{};
-        if (!exportDeviceMoEExpertWeightDescriptors(
+        args.routed_weight_format = decl_.routed_weight_format;
+        if (!exportVerifierHCFFNMatrixOperand(
                 decl_.shared.prepared_store->gemmKernel(*decl_.shared.prepared_ref_gate),
+                decl_.shared.intermediate, H, true, false, args.shared_gate_op, true) ||
+            !exportVerifierHCFFNMatrixOperand(
                 decl_.shared.prepared_store->gemmKernel(*decl_.shared.prepared_ref_up),
+                decl_.shared.intermediate, H, true, false, args.shared_up_op, true) ||
+            !exportVerifierHCFFNMatrixOperand(
                 decl_.shared.prepared_store->gemmKernel(*decl_.shared.prepared_ref_down),
-                H, decl_.shared.intermediate, prepared_shared))
+                H, decl_.shared.intermediate, true, false, args.shared_down_op, true))
         {
-            throw std::runtime_error("ROCmMappedRetainedGroupedVerifierHCFFNStage failed to export shared expert descriptors");
+            throw std::runtime_error("ROCmMappedRetainedGroupedVerifierHCFFNStage failed to export shared expert operands");
         }
-        args.shared_gate = prepared_shared.gate;
-        args.shared_up = prepared_shared.up;
-        args.shared_down = prepared_shared.down;
+        if (!decl_.floating_shared)
+        {
+            DeviceMoEExpertDescriptor prepared_shared{};
+            if (!exportDeviceMoEExpertWeightDescriptors(
+                    decl_.shared.prepared_store->gemmKernel(*decl_.shared.prepared_ref_gate),
+                    decl_.shared.prepared_store->gemmKernel(*decl_.shared.prepared_ref_up),
+                    decl_.shared.prepared_store->gemmKernel(*decl_.shared.prepared_ref_down),
+                    H, decl_.shared.intermediate, prepared_shared))
+            {
+                throw std::runtime_error("ROCmMappedRetainedGroupedVerifierHCFFNStage failed to export shared expert descriptors");
+            }
+            args.shared_gate = prepared_shared.gate;
+            args.shared_up = prepared_shared.up;
+            args.shared_down = prepared_shared.down;
+        }
         args.execution = decl_.execution;
         args.route_contributions = static_cast<float *>(decl_.route_partials_tensor->gpu_data_ptr());
         args.shared_output = static_cast<float *>(decl_.shared.output->gpu_data_ptr());
@@ -344,7 +376,8 @@ public:
             if (!aliases.valid())
                 throw std::runtime_error("ROCmMappedRetainedGroupedVerifierHCFFNStage ticket device aliases unavailable");
             const bool allow_ticket_exact_q8 =
-                (decl_.execution.routed_gate != 0u &&
+                (!deviceMoEWeightFormatIsFloating(decl_.routed_weight_format) &&
+                 decl_.execution.routed_gate != 0u &&
                  decl_.execution.routed_down != 0u &&
                  (decl_.ticket_publish->d_model & 31) == 0 &&
                  aliases.logical_row_count != nullptr &&

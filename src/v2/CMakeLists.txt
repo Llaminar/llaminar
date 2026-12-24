@@ -992,6 +992,7 @@ if(HAVE_ROCM)
         kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFNShard2a.hip
         kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFNShard2b.hip
         kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFNShard3.hip
+        kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFNShardFloat.hip
         kernels/rocm/moe/ROCmMappedFollowerMoEShard0.hip
         kernels/rocm/moe/ROCmMappedFollowerMoEShard1.hip
         kernels/rocm/moe/ROCmMappedFollowerMoEGroupedShard0.hip
