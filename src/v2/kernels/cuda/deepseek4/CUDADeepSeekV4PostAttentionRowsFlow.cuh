@@ -8,7 +8,7 @@
  * What the rows share is the memory traffic. The router rows and the shared expert are read from HBM once: their blocks keep them in
  * shared memory and apply them to one row after the other. Stream update, ranking and packing exist once per row and run on separate
  * blocks at the same time. The routed half tiles are a list of (row, route, tile, half) jobs, dealt out to stripes and routers
- * (decode_flow::PostAttentionRowsSchedule). Routed Down runs per row on the stripes, after the shared expert of all rows.
+ * (decode_flow::PostAttentionRowsSchedule). Routed Down runs per row on the stripes. The weights of the next row load while a row is computed.
  *
  * Requires what admitsPostAttentionFlow() requires, for every row. Included after CUDADeepSeekV4PostAttentionFlow.cuh.
  */
@@ -31,16 +31,37 @@ namespace
         {
             Slab slab;
             float sharedOut[Rows::kMaxRows][16]; ///< Shared Down of every row. The routed Down of the first row overwrites the panel that computed them.
-            unsigned job;                        ///< Next half tile of this block: parked here while the expert math needs every register.
+            unsigned job, row;                   ///< Next half tile of this block, then its row: parked here while the expert math needs every register.
         };
         static_assert(sizeof(Scratch) <= decode_flow::kSharedBytes);
-
-        __device__ __forceinline__ unsigned parkedJob(const Scratch &s)
+        /** @brief The activations of one row for routed Down. */
+        struct Activations
+        {
+            unsigned input[kRoutes][32][8];
+            float scale[kRoutes][32];
+        };
+        static_assert(offsetof(Slab::Down, input) == offsetof(Activations, input) && offsetof(Slab::Down, scale) == offsetof(Activations, scale));
+        /** @brief Slab::Down for several rows, where the shared weights were. The activations of even rows lie in `down`, those of odd rows in `odd`. */
+        struct DownRows
+        {
+            Slab::Down down;
+            Activations odd;
+            Pointers routed[Rows::kMaxRows][kRoutes]; ///< Slab::routed and Slab::order of every row.
+            unsigned order[Rows::kMaxRows][2 * kRoutes];
+        };
+        static_assert(sizeof(DownRows) <= sizeof(Slab::panel) + sizeof(Slab::sharedDown));
+        __device__ __forceinline__ DownRows &downRows(Slab &s) { return *reinterpret_cast<DownRows *>(&s.down); }
+        __device__ __forceinline__ Activations &activationsOf(Slab &s, unsigned row)
+        {
+            return row & 1u ? downRows(s).odd : *reinterpret_cast<Activations *>(&s.down);
+        }
+        __device__ __forceinline__ unsigned parkedWord(const unsigned &word)
         {
             unsigned v;
-            asm volatile("ld.shared.u32 %0,[%1];" : "=r"(v) : "r"(static_cast<unsigned>(__cvta_generic_to_shared(&s.job))) : "memory");
+            asm volatile("ld.shared.u32 %0,[%1];" : "=r"(v) : "r"(static_cast<unsigned>(__cvta_generic_to_shared(&word))) : "memory");
             return v;
         }
+        __device__ __forceinline__ unsigned parkedJob(const Scratch &s) { return parkedWord(s.job); }
         __device__ __forceinline__ shared_fp8::DecodeWave waveOf(const PackedDecodePostArguments &a, Bank &memory)
         {
             return {a.read.output, a.sharedFP8.gate.codes, a.sharedFP8.gate.scales, a.sharedFP8.down.codes, a.sharedFP8.down.scales,
@@ -205,41 +226,68 @@ namespace
                     else __syncthreads();
                     if (!t) rs.job = done + Rows::kWorkers;
                     __syncthreads();
+                    if (done < Rows::kWorkers && parked(s, 0) < Rows::kFirstRouter)
+                    {
+                        // Shared Down of every row. Its activations were ready before the first half tile was. At the end it would delay the last stripes.
+                        flow::Phase{banks[0].signals, parked(s, 1)}.await(SharedRow, rows);
+#pragma unroll 1
+                        for (unsigned row = 0; row < rows; ++row)
+                        {
+                            const unsigned stripe = parked(s, 0) - Rows::kFirstStripe;
+                            const auto wave = waveOf(table[row], banks[row]);
+                            const shared_fp8::SharedDownInput live(wave.gate);
+                            projectHeld<1024>(s.panel, live.codes, live.scales, s.sharedDown, wave.downExponents + (stripe * 16u / 128u) * 8u, rs.sharedOut[row]);
+                        }
+                    }
                 }
             }
-            // ---- Down and the sum of the FFN, row after row
+            // ---- routed Down and the sum of the FFN, row after row
             if (parked(s, 0) >= Rows::kFirstStripe && parked(s, 0) < Rows::kFirstRouter)
             {
-                const flow::Phase phase{banks[0].signals, parked(s, 1)};
+                const auto now = [&] { return parkedWord(rs.row); };
+                const auto stripe = [&] { return parked(s, 0) - Rows::kFirstStripe; };
+                const auto hold = [&](unsigned row, unsigned r) {
+                    if (row < rows) holdDownFrom(downRows(s).routed[row][r], stripe(), s.ring[r]);
+                    else held_columns::closeGroup(); // Nothing left to load. The number of groups stays the same.
+                };
                 __syncthreads();
+                if (const unsigned row = t / (4u * kRoutes), word = t % (4u * kRoutes); row < rows)
+                    reinterpret_cast<unsigned *>(downRows(s).routed[row])[word] = flow::collectWord(banks[row].where[word >> 2][2] + (word & 3u), parked(s, 1));
+                if (const unsigned row = t / (2u * kRoutes), word = t % (2u * kRoutes); row < rows)
+                    downRows(s).order[row][word] = flow::collectWord(banks[row].order + word, parked(s, 1)); // Sent long ago.
+                if (!t) rs.row = 0u;
+                __syncthreads();
+                // The weights do not depend on the activations: those of the first row travel while the last half tiles are computed elsewhere.
+#pragma unroll 1
+                for (unsigned r = 0; r < kRoutes; ++r) hold(0u, r);
                 // The sums of the attention outputs use the same communicators. Their retirement, which precedes Coefficients, opens the exchanges of these sums.
-                phase.awaitBoth(SharedRow, rows, Coefficients, rows);
+                flow::Phase{banks[0].signals, parked(s, 1)}.awaitBoth(Gates, kTiles * rows, Coefficients, rows);
+                storeRouted(requestRouted(table[0]), activationsOf(s, 0u));
 #pragma unroll 1
-                for (unsigned row = 0; row < rows; ++row)
+                while (now() < rows)
                 {
-                    const unsigned stripe = parked(s, 0) - Rows::kFirstStripe;
-                    const auto wave = waveOf(table[row], banks[row]);
-                    const shared_fp8::SharedDownInput live(wave.gate);
-                    projectHeld<1024>(s.panel, live.codes, live.scales, s.sharedDown, wave.downExponents + (stripe * 16u / 128u) * 8u, rs.sharedOut[row]);
-                }
-                phase.await(Gates, kTiles * rows);
+                    {
+                        RoutedPart next = requestRouted(table[min(now() + 1u, rows - 1u)]);
 #pragma unroll 1
-                for (unsigned row = 0; row < rows; ++row)
-                {
-                    const unsigned stripe = parked(s, 0) - Rows::kFirstStripe, tag = parked(s, 1);
-                    const auto &a = table[row];
-                    stageRouted(a, s.down);
-                    if (t < 4u * kRoutes) reinterpret_cast<unsigned *>(s.routed)[t] = flow::collectWord(banks[row].where[t >> 2][2] + (t & 3u), tag);
-                    if (t < 2u * kRoutes) s.order[t] = flow::collectWord(banks[row].order + t, tag); // Sent long ago.
-                    __syncthreads();
-#pragma unroll 1
-                    for (unsigned r = 0; r < kRoutes; ++r) holdDown(r, stripe, s);
-                    const float routed = routedDown(s);
-                    const unsigned epoch = pa::openDecodeFFNSum(a.experts.ffnSum, stripe * 16u);
+                        for (unsigned r = 0; r < kRoutes; r += 2u)
+                        {
+                            held_columns::awaitAllBut<kRoutes - 2u>(); // Six matrices are on their way, the oldest two are next.
+                            __syncthreads();
+                            downPartial(activationsOf(s, now()), r, s.ring[r], s.down.part[r]);
+                            downPartial(activationsOf(s, now()), r + 1u, s.ring[r + 1u], s.down.part[r + 1u]);
+                            __syncthreads();
+                            hold(now() + 1u, r);
+                            hold(now() + 1u, r + 1u);
+                            if (!r && now() + 1u < rows) storeRouted(next, activationsOf(s, now() + 1u));
+                        }
+                    }
+                    const float routed = foldRoutes(s.down, downRows(s).order[now()]);
+                    const auto &a = table[now()];
+                    const unsigned epoch = pa::openDecodeFFNSum(a.experts.ffnSum, stripe() * 16u);
                     if (t < 16u)
                     {
-                        const unsigned column = stripe * 16u + t;
-                        const float shared = rs.sharedOut[row][t], combined = a.terminal.shared ? __fadd_rn(shared, routed) : routed;
+                        const unsigned column = stripe() * 16u + t;
+                        const float shared = rs.sharedOut[now()][t], combined = a.terminal.shared ? __fadd_rn(shared, routed) : routed;
                         a.sharedFloating.output[column] = shared;
                         a.terminal.routed[column] = routed;
                         a.terminal.combined[column] = combined;
@@ -247,8 +295,11 @@ namespace
                             cuda_detail::publishHCColumn(a.terminal.trunk, 0u, static_cast<int>(column), combined);
                         if (a.experts.ffnSum.endpoints) ::llaminar2::cuda::inline_rank_sum::send(a.experts.ffnSum, column, combined, epoch);
                     }
-                    __syncthreads(); // The next row refills the ring and the activations.
+                    __syncthreads(); // The next row refills the partials.
+                    if (!t) ++rs.row;
+                    __syncthreads();
                 }
+                held_columns::awaitAllBut<0>();
             }
             // ---- single jobs that nobody waits for at once
             if (parked(s, 0) >= Rows::kFirstSingle)

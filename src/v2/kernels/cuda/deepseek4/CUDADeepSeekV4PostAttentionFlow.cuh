@@ -639,11 +639,10 @@ namespace
         }
 
         // ------------------------------------------------------------------------------------------ stripes
-        /** @brief Copy this stripe's columns of the routed Down matrix @p r into its slot, as one group. */
-        __device__ __forceinline__ void holdDown(unsigned r, unsigned stripe, Slab &s)
+        /** @brief Copy this stripe's columns of one routed Down matrix into a slot, as one group. */
+        __device__ __forceinline__ void holdDownFrom(const Pointers &matrix, unsigned stripe, Slab::Route &to)
         {
-            const Plane w = plane(s.routed[r]);
-            auto &to = s.ring[r];
+            const Plane w = plane(matrix);
 #pragma unroll
             for (unsigned i = 0; i < 2; ++i)
             {
@@ -653,40 +652,61 @@ namespace
             if (threadIdx.x < 32u) held_columns::copy16(to.exponent[threadIdx.x], w.exponent + std::size_t(threadIdx.x) * 4096u + stripe * 16u);
             held_columns::closeGroup();
         }
+        /** @brief Copy this stripe's columns of the routed Down matrix @p r into its slot, as one group. */
+        __device__ __forceinline__ void holdDown(unsigned r, unsigned stripe, Slab &s) { holdDownFrom(s.routed[r], stripe, s.ring[r]); }
         static_assert(kEarlyRoutes <= 4); // one per batch of the half tile, which itself works in the last slot
-        /** @brief Activations of all routes. The rows are complete when the last Up half has arrived. */
-        __device__ __forceinline__ void stageRouted(const PackedDecodePostArguments &a, Slab::Down &s)
+        /** @brief This thread's share of the activations of all routes. */
+        struct RoutedPart { int4 first, second; float scale; };
+        __device__ __forceinline__ RoutedPart requestRouted(const PackedDecodePostArguments &a)
         {
             const unsigned t = threadIdx.x;
             const auto *codes = reinterpret_cast<const int4 *>(a.experts.routed.codes);
-            const int4 first = load16(codes + t), second = load16(codes + (t < 128u ? t + 256u : t));
-            const float scale = a.experts.routed.scales[t < 192u ? t : 0u];
-            stagePacket(first, t & 1u, reinterpret_cast<unsigned (*)[8]>(s.input)[t >> 1]);
-            if (t < 128u) stagePacket(second, t & 1u, reinterpret_cast<unsigned (*)[8]>(s.input)[128u + (t >> 1)]);
-            if (t < 192u) reinterpret_cast<float *>(s.scale)[t] = scale;
+            return {load16(codes + t), load16(codes + (t < 128u ? t + 256u : t)), a.experts.routed.scales[t < 192u ? t : 0u]};
+        }
+        /** @tparam Activations Anything with the input and scale members of Slab::Down. */
+        template <class Activations>
+        __device__ __forceinline__ void storeRouted(const RoutedPart &own, Activations &s)
+        {
+            const unsigned t = threadIdx.x;
+            stagePacket(own.first, t & 1u, reinterpret_cast<unsigned (*)[8]>(s.input)[t >> 1]);
+            if (t < 128u) stagePacket(own.second, t & 1u, reinterpret_cast<unsigned (*)[8]>(s.input)[128u + (t >> 1)]);
+            if (t < 192u) reinterpret_cast<float *>(s.scale)[t] = own.scale;
+        }
+        /** @brief Activations of all routes. The rows are complete when the last Up half has arrived. */
+        __device__ __forceinline__ void stageRouted(const PackedDecodePostArguments &a, Slab::Down &s)
+        {
+            storeRouted(requestRouted(a), s);
             __syncthreads();
+        }
+        __device__ __forceinline__ float foldRoutes(Slab::Down &d, const unsigned (&order)[2 * kRoutes]);
+        /** @brief Partials of one routed Down matrix. @param d Activations of its row. */
+        template <class Activations>
+        __device__ __forceinline__ void downPartial(const Activations &d, unsigned r, const Slab::Route &w, float (&to)[16][16])
+        {
+            const unsigned part = threadIdx.x >> 4, lane = threadIdx.x & 15u, k = 2u * part;
+            const float first = __fadd_rn(0.f, contribution(d.input[r][k], d.scale[r][k], w.payload[k][lane], w.exponent[k][lane]));
+            to[part][lane] = __fadd_rn(first, contribution(d.input[r][k + 1u], d.scale[r][k + 1u], w.payload[k + 1u][lane], w.exponent[k + 1u][lane]));
         }
         /** @brief Routed Down of sixteen columns, ordered folds and the weighted sum in router order. Threads 0..15 get their column. The experts lie in the order they were found. */
         __device__ __forceinline__ float routedDown(Slab &s)
         {
-            auto &d = s.down;
-            const unsigned part = threadIdx.x >> 4, lane = threadIdx.x & 15u, k = 2u * part;
             held_columns::awaitAllBut<0>();
             __syncthreads();
 #pragma unroll 1
-            for (unsigned r = 0; r < kRoutes; ++r)
-            {
-                const auto &w = s.ring[r];
-                const float first = __fadd_rn(0.f, contribution(d.input[r][k], d.scale[r][k], w.payload[k][lane], w.exponent[k][lane]));
-                d.part[r][part][lane] = __fadd_rn(first, contribution(d.input[r][k + 1u], d.scale[r][k + 1u], w.payload[k + 1u][lane], w.exponent[k + 1u][lane]));
-            }
+            for (unsigned r = 0; r < kRoutes; ++r) downPartial(s.down, r, s.ring[r], s.down.part[r]);
             __syncthreads();
+            return foldRoutes(s.down, s.order);
+        }
+        /** @param order Slab::order of the row. Every partial of the row is complete. */
+        __device__ __forceinline__ float foldRoutes(Slab::Down &d, const unsigned (&order)[2 * kRoutes])
+        {
+            const unsigned part = threadIdx.x >> 4, lane = threadIdx.x & 15u;
             if (part < kRoutes)
             {
                 float row = 0.f;
 #pragma unroll
-                for (int p = 0; p < 16; ++p) row = ::moe_accumulate_rn(row, d.part[s.order[2u * part]][p][lane]);
-                d.routes[part][lane] = ::moe_weight_route_rn(__uint_as_float(s.order[2u * part + 1u]), row);
+                for (int p = 0; p < 16; ++p) row = ::moe_accumulate_rn(row, d.part[order[2u * part]][p][lane]);
+                d.routes[part][lane] = ::moe_weight_route_rn(__uint_as_float(order[2u * part + 1u]), row);
             }
             __syncthreads();
             float total = 0.f;
