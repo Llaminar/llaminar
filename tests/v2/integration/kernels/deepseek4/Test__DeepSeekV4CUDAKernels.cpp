@@ -175,7 +175,7 @@ protected:
     void replayHopperPost(bool flow);
 #endif
     enum class HeadReplay { Original, MappedRoot, MappedReceiver, Direct };
-    void replayHeadIngress(HeadReplay transport);
+    void replayHeadIngress(HeadReplay transport, int width = 256);
     enum class PackedPostReplay { Arithmetic, JoinedGrid, PortablePreSum, PublishedVerifier };
 
     /** @brief Replay arithmetic or observe the joined native graph's submitted work. */

@@ -11,12 +11,14 @@ TEST_F(DeepSeekV4CUDAKernels, HeadIngressReplay)
 {
     for (auto role : {HeadReplay::Original, HeadReplay::MappedRoot, HeadReplay::MappedReceiver})
         replayHeadIngress(role);
+    // The width of the model: a fixed decode row takes the form for 32 workers.
+    replayHeadIngress(HeadReplay::Original, 4096);
 }
 
 /** @brief Compare both publication roles to the separate, already-summed
  * reference. Single-device tests seed the other endpoint's epoch explicitly;
  * the peer suite exchanges actual FP32 values over the admitted communicator. */
-void DeepSeekV4CUDAKernels::replayHeadIngress(HeadReplay transport)
+void DeepSeekV4CUDAKernels::replayHeadIngress(HeadReplay transport, int width)
 {
     namespace ll = llaminar2;
     namespace backend = llaminar2::deepseek4::cuda;
@@ -25,7 +27,8 @@ void DeepSeekV4CUDAKernels::replayHeadIngress(HeadReplay transport)
     int ordinal = -1;
     CUDA_OK(cudaGetDevice(&ordinal));
     const auto device = llaminar2::DeviceId::cuda(ordinal);
-    constexpr int width = 256, copies = 4, stride = copies * width, capacity = 7;
+    constexpr int copies = 4, capacity = 7;
+    const int stride = copies * width;
     constexpr float poison = -423.125f;
     DeviceBuffer<int> live(1), length(1);
     DeviceBuffer<float> trunk(capacity * stride), shared(capacity * width), routes(shared.count), combined(shared.count),
@@ -138,6 +141,7 @@ void DeepSeekV4CUDAKernels::replayHeadIngress(HeadReplay transport)
             EXPECT_THROW((void)prepare(bad), std::invalid_argument);
         }
         auto program = prepare(binding);
+        EXPECT_EQ(program.spreadsOneRow(), fixed && width == 4096);
         EXPECT_THROW(program.record(nullptr, 7), std::invalid_argument);
         EXPECT_THROW(program.record(stream_, 8), std::invalid_argument);
         llaminar2::CUDAGraphCapture graph(stream_, ordinal);
@@ -275,9 +279,9 @@ void DeepSeekV4CUDAKernels::replayHeadIngress(HeadReplay transport)
             stage(submitted, std::vector<unsigned>(6, 0u));
             ASSERT_TRUE(witness.launch());
             CUDA_OK(cudaStreamSynchronize(stream_));
-            // H256 requires one CTA per live trunk row, even for a compact head.
+            // One CTA per 256 columns of every live trunk row, even for a compact head.
             // The four-column projection fits one tile for this whole fixture.
-            const auto blocks = static_cast<unsigned>(std::min(resident, rows));
+            const auto blocks = static_cast<unsigned>(std::min(resident, rows * (width / 256)));
             const std::vector<unsigned> shape{blocks, 1, 1, 256, 1, 1};
             EXPECT_EQ(download(submitted), rows ? shape : std::vector<unsigned>(6, 0u));
         }
