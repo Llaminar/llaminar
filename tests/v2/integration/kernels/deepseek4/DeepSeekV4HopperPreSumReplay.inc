@@ -63,7 +63,7 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
     cudaDeviceProp hardware{};
     CUDA_OK(cudaGetDeviceProperties(&hardware, ordinal));
     if (hardware.major != 9 || hardware.minor != 0) GTEST_SKIP() << "Requires the Hopper pre-sum";
-    if (!decode_flow::PreAttentionSchedule::of(decode_flow::kResidents * unsigned(hardware.multiProcessorCount), 64u, 1024u).admits(32u))
+    if (!decode_flow::PreAttentionSchedule::of(decode_flow::kResidents * unsigned(hardware.multiProcessorCount), 64u).admits(32u))
         GTEST_SKIP() << "The dataflow needs more SMs than this device has";
     llaminar2::initializeCUDAHardwareMetadata();
     const auto device = llaminar2::DeviceId::cuda(ordinal);
