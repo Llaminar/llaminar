@@ -144,12 +144,12 @@ namespace llaminar2
      * default directory must never share an extent namespace: one instance
      * owns exactly the directory named by its model artifact identity, codec
      * and KV geometry, and teardown retires only its own typed extents.
-     * With MTP a page also holds the predictor's history. With tensor
-     * parallelism every rank has a directory for its shard.
+     * With MTP a page also holds the predictor's history. Every rank
+     * of several has a directory for its heads and its layers.
      */
     inline std::string packedCPUServingDiskSubdirectory(std::string_view model_identity,
         ActivationPrecision codec, int layers, int kv_heads, int head_dim, int page_tokens, bool mtp = false,
-        int shard = 0, int shards = 1)
+        int rank = 0, int ranks = 1, int first_layer = 0)
     {
         std::string codec_name = activationPrecisionToString(codec);
         for (auto &c : codec_name)
@@ -158,7 +158,8 @@ namespace llaminar2
                codec_name + ".l" + std::to_string(layers) +
                ".h" + std::to_string(kv_heads) + ".d" + std::to_string(head_dim) +
                ".p" + std::to_string(page_tokens) + (mtp ? ".mtp" : "") +
-               (shards > 1 ? ".r" + std::to_string(shard) + "of" + std::to_string(shards) : "");
+               (ranks > 1 ? ".r" + std::to_string(rank) + "of" + std::to_string(ranks) : "") +
+               (first_layer ? ".s" + std::to_string(first_layer) : "");
     }
 
     /**

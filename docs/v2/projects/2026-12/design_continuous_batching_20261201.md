@@ -1083,8 +1083,9 @@ launches submitted, the size of the retained catalogue and every receipt.
 ### 11.1 Ranks that share every request
 
 With tensor parallelism all ranks hold the same tokens, each with its own part of
-the heads. Preparing and committing by messages is then not needed: ranks
-that know the same take the same decision.
+the heads. With pipeline stages they do too, each with its own layers. Preparing
+and committing by messages is then not needed: ranks that know the same take the
+same decision.
 
 - **One session.** The rank that answers HTTP runs it. Each of its operations
   on seats or model goes to all ranks before any of them carries it out, with the
@@ -1102,6 +1103,12 @@ that know the same take the same decision.
   a server of several ranks does not read the files of other servers.
 - **MTP.** The session's rank chooses each draft and sends it to the others,
   which feed it to their part of the predictor.
+- **Pipeline stages.** One stage per rank, or one stage shared by several ranks.
+  The session runs on the rank that has the logits. A forward takes the same rows
+  through all stages in order, and only the activations of live rows go from one
+  stage to the next. One forward is under way at a time, so a stage waits while
+  another one computes. A stage without attention layers has no pages and is
+  refused, as are MTP and the disk tier with stages.
 - What is sent: the arguments of the operation, eight bytes per rank and
   comparison, eight bytes per draft. Logits stay on the ranks that computed them.
 

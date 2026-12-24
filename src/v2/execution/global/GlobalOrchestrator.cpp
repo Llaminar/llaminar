@@ -2510,14 +2510,14 @@ namespace llaminar2
 
     IInferenceRunner *GlobalOrchestrator::servingStage() const
     {
-        return config_.topology.stages.size() == 1 ? const_cast<StageRunnerRegistry &>(stage_runners_).defaultRunner() : nullptr;
+        return rank_plan_.executeStages().size() == 1 ? const_cast<StageRunnerRegistry &>(stage_runners_).defaultRunner() : nullptr;
     }
 
     std::string GlobalOrchestrator::servingRowsUnsupportedReason() const
     {
         const auto *stage = servingStage();
         return stage ? stage->servingRowsUnsupportedReason()
-                     : "continuous batching over several pipeline stages is not implemented yet";
+                     : "continuous batching needs exactly one pipeline stage on every rank";
     }
 
     int GlobalOrchestrator::batch_size() const
@@ -2535,12 +2535,27 @@ namespace llaminar2
     bool GlobalOrchestrator::forwardServingRows(const std::vector<int> &slots, const std::vector<std::vector<int>> &rows)
     {
         auto *stage = servingStage();
-        return stage && stage->forwardServingRows(slots, rows);
+        if (!stage || rows.empty()) return false;
+        // Without padding: one prompt chunk of one request, or one row for each of several.
+        std::size_t live = 0;
+        for (const auto &row : rows) live += row.size();
+        last_seq_len_ = static_cast<int>(live);
+        const auto phase = rows.size() == 1 && live > 1 ? ForwardExecutionPhase::Prefill : ForwardExecutionPhase::Decode;
+        for (const auto &step : rank_plan_.steps)
+            if (step.type == GlobalPPRankPlan::Step::Type::EXECUTE_STAGE)
+            {
+                if (step.stage_action.role == RankStageAction::Role::EXECUTE && !stage->forwardServingRows(slots, rows))
+                    return false;
+            }
+            else if (step.transfer_action.direction != RankTransferAction::Direction::NONE &&
+                     !executeTransfer(step.transfer_action, phase))
+                return false;
+        return true;
     }
 
     const float *GlobalOrchestrator::servingRowLogits(int row) const
     {
-        const auto *stage = servingStage();
+        const auto *stage = is_pipeline_tail_ ? servingStage() : nullptr;
         return stage ? stage->servingRowLogits(row) : nullptr;
     }
 

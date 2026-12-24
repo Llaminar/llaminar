@@ -2089,8 +2089,10 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 const bool pooled_mtp = mtp_verifier_rows > 0;
                 if (!cfg.device.is_cpu() ||
                     format == KVStorageFormat::BF16 ||
-                    cfg.first_layer != 0 ||
-                    last_layer != profile.mainLayerCount() - 1 || cfg.mtp_enabled != pooled_mtp ||
+                    cfg.mtp_enabled != pooled_mtp ||
+                    // A pipeline stage has pages for K and V of its layers. It has no other state yet.
+                    ((cfg.first_layer != 0 || last_layer != profile.mainLayerCount() - 1) &&
+                        (pooled_mtp || profile.servingState() || profile.sparseServingState())) ||
                     (pooled_mtp && (persistent_state.mtp_full_attention_layers != 1 ||
                                     (cfg.total_shards == 1 && mtp_local_kv_heads != profile.n_kv_heads))) ||
                     (persistent_state.main_full_attention_layers <= 0 && !profile.servingState()) ||
@@ -3101,7 +3103,8 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
         else
         {
             int attention_layers = 0;
-            for (int layer = 0; layer < profile.mainLayerCount(); ++layer)
+            const int last_layer = cfg.last_layer >= 0 ? cfg.last_layer : profile.mainLayerCount() - 1;
+            for (int layer = cfg.first_layer; layer <= last_layer; ++layer)
                 attention_layers += PersistentStateMemoryEstimator::isFullAttentionLayer(profile, layer) ? 1 : 0;
             const auto sparse = profile.sparseServingState();
             content = ServingPageContent::attention(attention_layers, with_predictor, packed_kv_heads, profile.head_dim,

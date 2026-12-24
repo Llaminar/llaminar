@@ -35,6 +35,13 @@ namespace llaminar2
 {
     namespace
     {
+        /** @brief Give the runner this rank's serving pool, if there is one. The pool then keeps the prefixes. */
+        void installServingPool(InferenceRunnerConfig &runner, const StageBuildContext &context)
+        {
+            runner.packed_cpu_serving_kv = context.packed_cpu_serving_kv;
+            if (runner.packed_cpu_serving_kv) runner.prefix_cache.enabled = false;
+        }
+
         /** @brief Retain the model's prepared namespace with this stage's layer scope. */
         std::shared_ptr<StageWeightContext> makeStageWeightContext(
             const RankStageAction &action,
@@ -149,6 +156,7 @@ namespace llaminar2
 
         InferenceRunnerConfig runner_cfg = InferenceRunnerConfig::fromRuntime(ctx.runtime);
         runner_cfg.pp_stage_config = pp_cfg;
+        installServingPool(runner_cfg, ctx);
         auto weight_context = makeStageWeightContext(action, pp_cfg, ctx.prepared_weight_store);
         runner_cfg.prepared_weight_store = weight_context->prepared_store;
         for (const auto &binding : ctx.moe_stage_bindings)
@@ -327,8 +335,7 @@ namespace llaminar2
         runner_cfg.pp_stage_config = pp_cfg;
         runner_cfg.tp_ctx = global_tp_ctx.get();
         runner_cfg.tp_device_index = tp_device_index;
-        runner_cfg.packed_cpu_serving_kv = ctx.packed_cpu_serving_kv;
-        if (runner_cfg.packed_cpu_serving_kv) runner_cfg.prefix_cache.enabled = false; // The pool keeps the prefixes.
+        installServingPool(runner_cfg, ctx);
         auto weight_context = makeStageWeightContext(entry_action, pp_cfg, ctx.prepared_weight_store);
         runner_cfg.prepared_weight_store = weight_context->prepared_store;
 

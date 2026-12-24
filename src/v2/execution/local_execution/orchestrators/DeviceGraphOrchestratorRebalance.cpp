@@ -2568,11 +2568,14 @@ namespace llaminar2
             // A hybrid model's pool holds only its attention layers; its
             // recurrent layers own a request-owned state bank instead.
             const bool hybrid = config.hasRecurrentLayers();
-            if (hybrid && config.layer_types.size() != static_cast<std::size_t>(n_layers))
+            // A pipeline stage has the pages and states of its own layers only.
+            const int first_layer = pp_stage_config_ ? pp_stage_config_->first_layer : 0;
+            const bool whole = !pp_stage_config_ || (first_layer == 0 && pp_stage_config_->has_embedding && pp_stage_config_->has_lm_head);
+            if (hybrid && config.layer_types.size() < static_cast<std::size_t>(first_layer + n_layers))
                 throw std::invalid_argument("Packed CPU serving of a hybrid model needs its complete layer map");
+            const auto layers = config.layer_types.begin() + (hybrid ? first_layer : 0);
             const int attention_layers = hybrid
-                ? static_cast<int>(std::count(config.layer_types.begin(), config.layer_types.end(), "full_attention"))
-                : n_layers;
+                ? static_cast<int>(std::count(layers, layers + n_layers, "full_attention")) : n_layers;
             const auto own_state = config.servingState();
             // With tensor parallelism the pages of a participant hold the heads of its shard.
             const int kv_heads = config.qkv_column_parallel ? config.local_n_kv_heads : config.n_kv_heads;
@@ -2586,8 +2589,7 @@ namespace llaminar2
             // shifted history in a second page class owned by the serving
             // seats, and a verifier leaves the recurrent bank unchanged.
             if (!device.is_cpu() || !packed.forward_workspaces ||
-                (pp_stage_config_ && (pp_stage_config_->first_layer != 0 || pp_stage_config_->last_layer != config.n_layers ||
-                    !pp_stage_config_->has_embedding || !pp_stage_config_->has_lm_head)) ||
+                (!whole && (own_state || config.flash_next || retainsMTPGraphCapacity(config.mtp))) ||
                 (hybrid && config.prefix_cache.enabled) ||
                 packed.forward_workspaces->seats != static_cast<std::size_t>(batch_size) ||
                 (attention_layers <= 0 && !own_state) || !same_pages)
@@ -2610,7 +2612,7 @@ namespace llaminar2
             if (hybrid)
             {
                 serving_recurrent_bank_ = std::make_unique<CPUServingRecurrentStateBank>(
-                    participantHybridKVCacheConfig(config, device, 0, n_layers), batch_size, device,
+                    participantHybridKVCacheConfig(config, device, first_layer, n_layers), batch_size, device,
                     *physical_memory_authority_);
                 if (auto pieces = graph_builder_->servingSeatPieces(); !pieces.empty())
                     serving_joined_state_ = std::make_unique<JoinedServingSeatState>(*serving_recurrent_bank_, std::move(pieces));

@@ -593,7 +593,7 @@ namespace llaminar2
         int vocab_size() const override;
         void clear_cache() override;
 
-        // Continuous batching. A topology of one stage has this rank's seats in the runner of that stage.
+        // Continuous batching. This rank's seats are in the runner of its stage.
         std::string servingRowsUnsupportedReason() const override;
         int batch_size() const override; ///< Seats of the pool; without one, one request.
         std::string servingRowError() const override;
@@ -1506,7 +1506,7 @@ namespace llaminar2
         bool publishOriginalRankAdmission(const DeviceGenerationAdmissionRequest &request);
         /** @return Exact local original tail; execution on a follower is a fatal ownership error. */
         IInferenceRunner &generationTail();
-        /** @return The runner that has the serving seats, or null when the model is split into several stages. */
+        /** @return The runner that has the serving seats, or null when this rank does not run exactly one stage. */
         IInferenceRunner *servingStage() const;
         /** @return Read-only original tail authority for capability/state observations. */
         const IInferenceRunner &generationTail() const;

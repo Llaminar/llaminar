@@ -65,7 +65,7 @@ namespace llaminar2
         /// execution. A stage must not invent its own subset of runtime fields.
         RuntimeConfig runtime;
 
-        /// This rank's admitted serving pool; only for a stage that is the whole model.
+        /// This rank's admitted serving pool, for the only stage it runs.
         std::shared_ptr<const struct PagedKVInstancePlan> packed_cpu_serving_kv;
 
         /// One model-owned additive binding namespace, shared by every stage.

@@ -1405,17 +1405,19 @@ namespace llaminar2
         // forward's own last row, the ordinary logits output.
         const bool mtp_seats = pooledServingMTP() && serving_mtp_state_ != nullptr;
         serving_logits_terminal_only_ = mtp_seats && single;
+        // An earlier pipeline stage hands all its rows on and has no logits.
+        const bool has_head = !pp_stage_config_ || pp_stage_config_->has_lm_head;
         if (pooledServingMTP() && !mtp_seats)
             return fail("Pooled MTP serving forward has no bound MTP state");
         if (!graph_builder_ ||
-            (!serving_logits_terminal_only_ &&
+            (has_head && !serving_logits_terminal_only_ &&
              (!setComputeAllPositionLogits(true) ||
               !setComputeRowIndexedAllPositionLogits(true, row_count) ||
               !graph_builder_->setRowIndexedAllPositionLogitRows(terminal_rows))))
         {
             return fail("Serving rows could not select terminal logits rows");
         }
-        request_batched_prefill_logits_row_count_ = serving_logits_terminal_only_ ? 0 : row_count;
+        request_batched_prefill_logits_row_count_ = serving_logits_terminal_only_ || !has_head ? 0 : row_count;
 
         // The compact RoPE input is a projection of each original owner's
         // cursor in query-row order, not a second publication authority.
@@ -1453,7 +1455,7 @@ namespace llaminar2
             if (!ok)
                 serving_row_error_ = "Pooled MTP shifted history append failed (see the preceding error)";
         }
-        serving_logits_rows_ = ok ? row_count : 0;
+        serving_logits_rows_ = ok && has_head ? row_count : 0;
         if (!ok && serving_row_error_.empty())
             serving_row_error_ = "Serving forward failed in the graph executor (see the preceding error)";
         return ok;

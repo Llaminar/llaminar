@@ -446,10 +446,11 @@ By default the server runs one request at a time. `--parallel N` runs N
 requests at the same time with continuous batching. Up to 32 more requests
 wait in arrival order (or are still being delivered); beyond that the server
 answers HTTP 503. N is exact: if the system cannot run N requests at once,
-startup fails instead of serializing. A server on one CPU, and one whose model
-tensor parallelism splits among CPU ranks, uses continuous batching even at
-`--parallel 1`. Every other runner, including GPU and pipeline-parallel
-configurations, runs its requests one after another and rejects larger values. `/stats` names the mode of the server.
+startup fails instead of serializing. A server on one CPU, and one whose model is
+split among CPU ranks by tensor parallelism, pipeline stages or both, uses
+continuous batching even at `--parallel 1`. Every other runner, including GPU
+configurations, runs its requests one after another and rejects larger values.
+`/stats` names the mode of the server.
 
 On a single CPU participant the server keeps the KV cache of all requests in one
 shared paged pool instead of a separate cache per request. This choice follows
@@ -459,11 +460,16 @@ the same image, and an image must fit in one prompt chunk
 (`--prefill-max-bucket-size`). With MTP the pool also holds the predictor's
 history of every request; both are cached, shared and moved together.
 
-With tensor parallelism over CPU ranks every rank has such a pool for its part of
-the attention heads, and a subdirectory of its own on disk. The budgets below are
-per rank, and all ranks use the smallest pool that any of them can hold. Models
-with routed experts, DeepSeek-V4, NemoChonk and `qwen4exp` do not run this way yet:
-their requests run one after another. No server of several ranks takes image prompts.
+With several CPU ranks every rank has such a pool for its part of the attention
+heads or for the layers of its pipeline stage, and a subdirectory of its own on
+disk. The budgets below are per rank, and all ranks use the smallest pool that any
+of them can hold. A step passes through all pipeline stages before the next one
+starts, so stages share out the memory of a model and do not add speed. Pipeline
+stages need a prefix cache without disk storage, one stage per rank, an attention
+layer in each stage, and `--no-mtp` for a model with MTP. Models with routed
+experts, DeepSeek-V4, NemoChonk and `qwen4exp` do not run over ranks this way yet.
+In all these cases requests run one after another. No server of several ranks takes
+image prompts.
 
 The prefix-cache flags size the pool:
 
@@ -1395,7 +1401,7 @@ Models with complete MTP weights use dynamic MTP by default. Add `--no-mtp` to
 measure ordinary decoding and save a separate result for comparison.
 
 `--parallel N` runs the prompt in N requests at the same time and reports their
-tokens together. On one CPU, and on tensor-parallel CPU ranks, this measures the
+tokens together. On one CPU, and on the CPU ranks described above, this measures the
 same continuous batching as the server. Other runners support it with MTP only and
 stop with an error otherwise.
 

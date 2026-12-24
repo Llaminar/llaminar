@@ -1281,13 +1281,13 @@ namespace llaminar2
     {
         if (config_.layer_types.empty())
             return stage_layer;
-        if (stage_layer < 0 || stage_layer >= static_cast<int>(config_.layer_types.size()) ||
-            config_.layer_types[static_cast<std::size_t>(stage_layer)] != "full_attention")
+        // The map names the layers of the whole model; a pipeline stage counts from its first one.
+        const auto first = config_.layer_types.begin() + config_.pp_layer_offset;
+        if (stage_layer < 0 || stage_layer >= config_.layer_types.end() - first || first[stage_layer] != "full_attention")
             throw std::invalid_argument("Pooled KV names layer " + std::to_string(stage_layer) +
                                         ", which is not a full-attention layer of this graph");
         // Same ordering as HybridLayerMap::toKVIndex: attention layers in model order.
-        return static_cast<int>(std::count(config_.layer_types.begin(),
-                                           config_.layer_types.begin() + stage_layer, "full_attention"));
+        return static_cast<int>(std::count(first, first + stage_layer, "full_attention"));
     }
 
     std::optional<std::string> QwenGraphBase::addModelAttentionConsumer(

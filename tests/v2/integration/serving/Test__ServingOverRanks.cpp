@@ -77,19 +77,29 @@ namespace llaminar2::test
                 if (worldRank() == 0) std::filesystem::remove_all(directory_);
             }
 
-            OrchestrationConfig config() const
+            /** @param stages Pipeline stages, each on one rank; one makes all ranks share every layer. */
+            OrchestrationConfig config(int stages = 1) const
             {
                 OrchestrationConfig config;
                 config.model_path = directory_ + "/model.gguf";
                 config.max_seq_len = 512;
-                std::string devices = "cpu:0", ranks = "0";
-                for (int rank = 1; rank < worldSize(); ++rank)
+                for (int stage = 0, first = 0; stage < stages; ++stage)
                 {
-                    devices += ",cpu:0";
-                    ranks += "," + std::to_string(rank);
+                    const auto name = std::to_string(stage);
+                    const int next = GetParam().layers * (stage + 1) / stages;
+                    std::string devices, ranks;
+                    for (int rank = stage; rank < worldSize(); rank += stages)
+                    {
+                        devices += (devices.empty() ? "" : ",") + std::string("cpu:0");
+                        ranks += (ranks.empty() ? "" : ",") + std::to_string(rank);
+                    }
+                    const bool one = ranks.find(',') == std::string::npos;
+                    config.domain_definitions.push_back(DomainDefinition::parse("d" + name + "=" + devices +
+                        (one ? ";scope=rank_local;owner=" + ranks : ";scope=node_local;ranks=" + ranks)));
+                    config.pp_stage_definitions.push_back(PPStageDefinition::parse(
+                        name + "=d" + name + ":" + std::to_string(first) + "-" + std::to_string(next - 1)));
+                    first = next;
                 }
-                config.domain_definitions = {DomainDefinition::parse("all=" + devices + ";scope=node_local;ranks=" + ranks)};
-                config.pp_stage_definitions = {PPStageDefinition::parse("0=all:0-" + std::to_string(GetParam().layers - 1))};
                 config.serve_mode = true;
                 config.deterministic = false;
                 config.batch_size = kSeats;
@@ -266,6 +276,51 @@ namespace llaminar2::test
                 // A session ends and another one opens on the same ranks.
                 if (pool == Pool::Roomy || pool == Pool::TightWithDisk) EXPECT_EQ(together(runner, requests), expected);
             });
+        }
+    }
+
+    /** @test Pipeline stages, each with pages and states for its own layers, answer like the same
+     * stages over a ring cache. With two stages on three ranks one of them is shared by two. A stage
+     * that has only recurrent layers has no pages, and the server says so. */
+    TEST_P(ServingOverRanks, PipelineStagesAnswerLikeThoseInTurn)
+    {
+        const auto requests = conversation();
+        const auto plain = [](OrchestrationConfig config) {
+            config.mtp.enabled = false;
+            config.mtp_activation_policy = MTPActivationPolicy::Disabled;
+            return config;
+        };
+        for (int stages = 2; stages <= worldSize(); ++stages)
+        {
+            SCOPED_TRACE(stages);
+            std::map<std::uint64_t, Answer> expected;
+            auto ring = plain(config(stages));
+            ring.serve_mode = false;
+            ring.batch_size = 1;
+            ring.prefix_cache.enabled = false;
+            serve(ring, [&](IOrchestrationRunner &runner) {
+                ASSERT_NE(runner.servingBatchUnsupportedReason(), "") << "the oracle must not run on the pool";
+                expected = inTurn(runner, requests);
+            });
+            if (GetParam().predictor && stages == 3) // Every third layer has attention, and each stage has two layers.
+            {
+                serve(plain(config(stages)), [&](IOrchestrationRunner &runner) {
+                    EXPECT_EQ(runner.servingBatchUnsupportedReason(),
+                        "continuous batching over 3 ranks does not support a pipeline stage without attention layers yet");
+                });
+                continue;
+            }
+            for (const bool tight : {false, true})
+            {
+                auto pool = plain(config(stages));
+                if (tight) pool.prefix_cache.ram_budget_bytes = tightBudget();
+                serve(pool, [&](IOrchestrationRunner &runner) {
+                    ASSERT_EQ(runner.servingBatchUnsupportedReason(), "");
+                    const auto answers = together(runner, requests);
+                    EXPECT_EQ(answers, expected);
+                    if (!tight) EXPECT_EQ(answers.at(8).cached, 230);
+                });
+            }
         }
     }
 

@@ -121,8 +121,8 @@ namespace llaminar2
             context.model_ctx = model_ctx;
             context.mpi_ctx = mpi_ctx;
             context.runtime = plan.runtime;
-            if (packed_cpu_serving_kv && (topology.stages.size() != 1 || !topology.stages.front().is_global_tp))
-                throw std::invalid_argument("A serving pool needs one tensor-parallel stage with the whole model");
+            if (packed_cpu_serving_kv && rank_plan.executeStages().size() != 1)
+                throw std::invalid_argument("A serving pool belongs to a rank with exactly one stage");
             context.packed_cpu_serving_kv = std::move(packed_cpu_serving_kv);
             const auto weights = model_ctx->concreteWeightManager();
             if (!weights)

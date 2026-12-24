@@ -3082,20 +3082,28 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
 
         {
             const int ranks = mpi_ctx_ ? mpi_ctx_->world_size() : 1;
-            const bool sharded = plan_.usesGlobalTP();
+            const bool stages = config_.pp_stage_definitions.size() > 1;
             // Every rank answers this alike, so all of them ask each other below or none does.
-            const bool whole_domain = sharded && ranks > 1 && plan_.global_tp_domain_size == ranks &&
-                config_.servesRequests() && !config_.moe_routed_expert_plan;
+            const bool over_ranks = ranks > 1 && config_.servesRequests() && !config_.moe_routed_expert_plan &&
+                (requiresNamedDomainGlobalGraph(config_) || (plan_.usesGlobalTP() && plan_.global_tp_domain_size == ranks));
+            const auto attentionLayers = [&profile](int first, int last) {
+                int count = 0;
+                for (int layer = first; layer <= std::min(last, profile.mainLayerCount() - 1); ++layer)
+                    count += PersistentStateMemoryEstimator::isFullAttentionLayer(profile, layer) ? 1 : 0;
+                return count;
+            };
+            // Attention layers of this rank: all of them, or those of its pipeline stage.
+            const int attention_layers = attentionLayers(plan_.first_layer, plan_.last_layer);
+            const bool stage_without_pages = stages && std::any_of(config_.pp_stage_definitions.begin(),
+                config_.pp_stage_definitions.end(), [&](const PPStageDefinition &stage) {
+                    return attentionLayers(stage.first_layer, stage.last_layer) == 0; });
             bool single_cpu = device_configs.size() == 1 && device_configs.front().device.is_cpu() &&
-                (whole_domain || (!sharded && ranks == 1)) && !plan_.usesLocalTP() && !plan_.usesLocalPP() &&
+                (over_ranks || (!plan_.usesGlobalTP() && ranks == 1)) && !plan_.usesLocalTP() && !plan_.usesLocalPP() &&
                 !config_.moe_routed_expert_plan && !retained_prepared_weight_plan_validated_;
-            if (whole_domain) single_cpu = agreeWithAllRanks(*mpi_ctx_, single_cpu);
+            if (over_ranks) single_cpu = agreeWithAllRanks(*mpi_ctx_, single_cpu);
             // Routed experts (MoE) are admitted: on this single participant
             // every expert is resident and placement is fixed instance state.
             // An ExpertOverlay placement plan is excluded by single_cpu above.
-            int attention_layers = 0;
-            for (int layer = 0; layer < profile.mainLayerCount(); ++layer)
-                attention_layers += PersistentStateMemoryEstimator::isFullAttentionLayer(profile, layer) ? 1 : 0;
             const auto kv_storage = resolveKVCacheStoragePrecision(plan_.runtime.kv_cache_precision, true);
             const auto selection = resolvePackedCPUServingRoute({
                 .serving = config_.servesRequests(),
@@ -3105,6 +3113,9 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                     profile.expert_count > 0 ? "routed experts"
                     : profile.servingState() || profile.sparseServingState()
                         ? "state besides K and V"
+                    : stage_without_pages ? "a pipeline stage without attention layers"
+                    : stages && retainsMTPGraphCapacity(plan_.runtime.mtp) ? "MTP with pipeline stages"
+                    : stages && packedCPUServingUsesDisk(plan_.runtime.prefix_cache) ? "a disk tier with pipeline stages (--prefix-cache-storage ram)"
                     : "",
                 .architecture = profile.architecture,
             });
@@ -3145,8 +3156,7 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                     packedCPUServingDiskSubdirectory(*identity, kv_storage,
                         attention_layers, profile.n_kv_heads,
                         profile.head_dim, serving_geometry.page_tokens,
-                        device_configs.front().mtp_enabled, plan_.global_tp_rank_in_domain,
-                        sharded ? plan_.global_tp_domain_size : 1)).string();
+                        device_configs.front().mtp_enabled, plan_.rank, ranks, stages ? plan_.first_layer : 0)).string();
             }
             if (selection.packed())
             {
@@ -3387,7 +3397,7 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
         }
         else
         {
-            plan = planServingPools(profile, device_configs, plan_.usesGlobalTP() ? mpi_ctx_.get() : nullptr);
+            plan = planServingPools(profile, device_configs, mpi_ctx_.get());
             plan_.runtime.resident_graph_rows =
                 device_configs.empty()
                     ? 0

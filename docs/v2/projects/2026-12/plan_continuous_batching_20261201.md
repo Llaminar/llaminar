@@ -25,7 +25,7 @@ both through one interface (`IServingSession`).
 | 1, 2 | `serve` on one CPU participant: every model. Every KV codec, MTP on or off, prefix cache on or off, image prompts | **New** |
 | 3 | `serve` on CUDA or ROCm | Old |
 | 4 | `serve` with more than one participant in a rank (TP, PP), or with an ExpertOverlay plan | Old |
-| 5 | `serve` with more than one MPI rank | One tensor-parallel stage on CPU ranks: **New**, for attention and hybrid models, with MTP and the disk tier. Pipeline stages, routed experts, models with their own state: old. Image prompts: refused, also on the old path |
+| 5 | `serve` with more than one MPI rank | CPU ranks: **New** for attention and hybrid models. Tensor parallelism with MTP and the disk tier, pipeline stages without them. Routed experts, models with their own state, several stages on one rank, a stage without attention layers: old. Image prompts: refused, also on the old path |
 | 6 | `oneshot`, single-shot and interactive chat | One CPU participant, and the ranks of case 5: **New**. Elsewhere `SingleRequestSession` |
 | 7 | `benchmark` | One CPU participant, and the ranks of case 5: **New** (`BenchmarkSession`). Elsewhere the scalar runner calls and the fixed-group batch calls, with ring KV |
 
@@ -50,7 +50,9 @@ Target for every row: the new system, and the other paths deleted (design
 
 | Evidence | Result |
 |---|---|
-| Complete Unit suite and complete device-free `ProductionTestPreflight` | Pass (1,191 and 2,624 tests) at `62ee3d0d4` |
+| Complete Unit suite and complete device-free `ProductionTestPreflight` | Pass (1,192 and 2,626 tests) at `0c742cb23`, on ARM64 |
+| The same on x86 (Ryzen AI Max+ PRO 495, AVX-512 with VNNI, one NUMA node, build without CUDA) at `743c8ac35` | 1,097 of 1,101 and 2,373 of 2,378. Three causes are in tests and code that equal master. The fourth was a test of this PR that expected the last bits of an ARM machine; it passes since `05f6d8030` |
+| Models on x86 at `743c8ac35` | Qwen2.5-0.5B Q4_0: all 37 tests. Generated models: 21 of 22; the other test did not wait for the disk and passes in 10 of 10 runs since `042134a88`. Server E2E: Qwen3-8B 42 of 44 and Qwen3-0.6B 36 of 44, the latter as on ARM64. What fails is the chat template of Qwen3 after a tool call, a defect of master, and sums that the small model gets wrong |
 | Real models: tokens and logit digests of every request equal its run alone, grouped, from cached prefixes in RAM and on disk, and after a suspension | Qwen2.5-0.5B Q4_0 and Q4_K_M, Qwen3.5-4B Q8_0, Qwen3.5-35B-A3B UD-IQ2_XXS (no suspension). Again at `62ee3d0d4` |
 | `fp16`, `q8_1`, `tq4` and `tq`: logits of the pool equal those of the same codec in a ring cache, and a full pool changes nothing | Qwen2.5-0.5B Q4_0; Qwen3.5-4B Q8_0 for `fp16` and `q8_1`. Hybrid models refuse `tq4` and `tq` |
 | FP32 weights: logits of a request do not depend on the requests decoded beside it | Qwen2.5-0.5B, widened from FP16 |
@@ -66,9 +68,9 @@ Target for every row: the new system, and the other paths deleted (design
 | The same at `3d309b416` (grouped rows computed as if alone), against the commit before it | 1.00 to 1.01 times the output rate with one client, 1.09 to 1.23 times with 2 to 16 |
 | MTP with grouped drafts and verifiers, against one forward per request (Qwen3.5-0.8B) | 1.00, 1.10, 1.17 and 1.26 times the output rate with 1, 2, 4 and 8 clients; equal answers |
 
-Not run for case 1, and needed to close it (design §15): x86, native NUMA and
-more than one socket, frozen-history KLD panels, and Release measurements on a
-dedicated host. Ten checks of the preflight label need NUMA hardware or
+Not run for case 1, and needed to close it (design §15): native NUMA and more
+than one socket, AVX2 without AVX-512, frozen-history KLD panels, and Release
+measurements on a dedicated host. Ten checks of the preflight label need NUMA hardware or
 processes that this container cannot provide.
 
 ### Known gaps of case 1
@@ -109,7 +111,7 @@ Rules for every step:
 | 3 | Every CPU codec on the pool | Done, except the fixed arithmetic order below |
 | 4 | Hybrid, MTP and MoE state on the new system (CPU); case 2 | Done |
 | 5 | The pool on CUDA and ROCm | 5.0 written for CUDA, not run on a GPU yet |
-| 6 | More than one participant, rank and host | Done for one tensor-parallel stage on CPU ranks; the rest is open |
+| 6 | More than one participant, rank and host | Done for tensor parallelism and pipeline stages on CPU ranks; the rest is open |
 | 7 | `oneshot`, chat and `benchmark` on the session; response custody | Done where `serve` has a pool; the rest with steps 5 and 6 |
 | 8 | Cutover: §3 emptied, defaults switched | Not started |
 | 9 | Qualification and economy | Not started |
@@ -188,13 +190,20 @@ wherever the engine can split the model at all. That excludes a head count that 
 ranks do not divide, and weights whose blocks they would cut (Q4_K_M of
 Qwen2.5-3B over two ranks).
 
+Done: pipeline stages on CPU ranks, also when several ranks share a stage. The
+engine could not start such a pipeline before. The memory plan left out the
+buffer in which a stage receives its input, and the progress window of weight
+loading waited for ranks that never open it.
+
 Open, in this order:
 
-1. Pipeline stages on CPU ranks.
+1. The disk tier and MTP with pipeline stages. The disk tier needs one slot count
+   for ranks whose stages have pages of different sizes.
 2. Models with their own attention state, and image prompts, over ranks.
 3. Routed experts over ranks. The engine wants a CPU of its own for every rank
    there, so this needs a host with two sockets.
-4. Several participants in one rank, and GPUs, after step 5.
+4. Several forwards under way at once, one per stage, so that stages add speed.
+5. Several participants in one rank, and GPUs, after step 5.
 
 A rank waits for the disk of the slowest one: the session installs a transfer
 when its own rank has finished it, and the others wait for theirs.
