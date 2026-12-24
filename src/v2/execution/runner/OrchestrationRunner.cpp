@@ -54,6 +54,7 @@
 
 #include "OrchestrationRunnerInternal.h"
 #include "planning/ServingPoolAgreement.h"
+#include "execution/global/HostedPipelineActivationStorage.h"
 #include "models/deepseek4/DeepSeekV4DSparkBlockPlan.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
 #include "collective/backends/CollectiveProviderPreload.h"
@@ -1762,26 +1763,27 @@ namespace llaminar2
         requested_routed_weight_authority_identity_ = std::move(identity);
     }
 
-    int OrchestrationRunner::resolveSealedRequestAuthority()
+    GlobalPPTopology OrchestrationRunner::namedDomainTopology() const
+{
+    ModelConfig model;
+    model.n_layers = mainLayerCountExcludingMTP(
+        model_ctx_->concreteLoader(), model_ctx_->architecture(),
+        model_ctx_->totalBlockCount());
+    model.n_heads = model_ctx_->headCount();
+    model.n_kv_heads = model_ctx_->headCountKV();
+    model.hidden_size = model_ctx_->embeddingLength();
+    model.vocab_size = model_ctx_->vocabSize();
+    auto topology = plan_builder_->buildGlobalPPTopology(config_, model, cluster_inventory_);
+    const auto errors = topology.validate();
+    if (!errors.empty())
+        throw std::runtime_error("Invalid admitted named-domain topology: " + errors.front());
+    return topology;
+}
+
+int OrchestrationRunner::resolveSealedRequestAuthority()
 {
     if (requiresNamedDomainGlobalGraph(config_) && plan_builder_)
-    {
-        ModelConfig model;
-        model.n_layers = mainLayerCountExcludingMTP(
-            model_ctx_->concreteLoader(), model_ctx_->architecture(),
-            model_ctx_->totalBlockCount());
-        model.n_heads = model_ctx_->headCount();
-        model.n_kv_heads = model_ctx_->headCountKV();
-        model.hidden_size = model_ctx_->embeddingLength();
-        model.vocab_size = model_ctx_->vocabSize();
-        const auto topology = plan_builder_->buildGlobalPPTopology(
-            config_, model, cluster_inventory_);
-        const auto errors = topology.validate();
-        if (!errors.empty())
-            throw std::runtime_error(
-                "Invalid admitted named-domain topology: " + errors.front());
-        return requestAuthorityRank(topology);
-    }
+        return requestAuthorityRank(namedDomainTopology());
     const auto overlay_execution_plan = resolveOverlayExecutionPlanForRunner(
         config_.moe_routed_expert_plan,
         moe_expert_overlay_mpi_ctx_ ? moe_expert_overlay_mpi_ctx_ : mpi_ctx_);
@@ -3068,6 +3070,15 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
             // Runtime admission: local backend contexts and hardware metadata exist.
             .local_runtime_device_policy = true,
         });
+
+        // A CPU stage receives the rows of the stage before it in a bank that GlobalOrchestrator owns.
+        if (requiresNamedDomainGlobalGraph(config_) && plan_builder_ && !device_configs.empty() &&
+            device_configs.front().device.is_cpu())
+        {
+            const auto topology = namedDomainTopology();
+            if (HostedPipelineActivationStorage::requiresBank(topology, GlobalPPRankPlanBuilder::build(topology, plan_.rank)))
+                device_configs.front().hosted_pipeline_activation_rows = device_configs.front().activation_seq_len;
+        }
 
         {
             const int ranks = mpi_ctx_ ? mpi_ctx_->world_size() : 1;

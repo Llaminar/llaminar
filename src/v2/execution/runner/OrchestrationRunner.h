@@ -2439,6 +2439,8 @@ namespace llaminar2
          *  sealRequestAuthority phase; nullopt = NOT YET SEALED — never a
          *  valid-looking default 0). */
         std::optional<int> sealed_request_authority_rank_;
+        /** @return The validated stages and transfers of a named-domain configuration. */
+        [[nodiscard]] GlobalPPTopology namedDomainTopology() const;
         /** @brief Resolve/seal the request authority before BOM admission. */
         int resolveSealedRequestAuthority();
         /** Sole typed authority for coordinated command admission. */
