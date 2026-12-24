@@ -149,6 +149,7 @@ inline constexpr bool fmlalFpcrProfileAdmitted(std::uint64_t) noexcept { return 
 #include "../CPUInvocationWorkspace.h"
 #include "../primitives/SwiGLUPrimitives.h"
 #include "../primitives/SoftmaxPrimitives_New.h"
+#include "CPUBF16BlockedGemmAVX512.h"
 
 namespace llaminar2
 {
@@ -1448,7 +1449,7 @@ namespace llaminar2
          * binary reduction tree as @ref dot_gpu_aligned_expert_rows_avx512.
          */
         template <TensorType WeightType, bool HalfRNE = false, bool HalfStorage = false>
-        inline void dot_gpu_aligned_expert_4x4_avx512(
+        __attribute__((noinline)) void dot_gpu_aligned_expert_4x4_avx512_general(
             const std::conditional_t<HalfStorage, uint16_t, float> *activations,
             const void *weights,
             std::size_t first_weight_row,
@@ -1552,14 +1553,41 @@ namespace llaminar2
 
             for (int r = 0; r < 4; ++r)
                 for (int c = 0; c < 4; ++c)
-                    reduced[r][c] = reduce_gpu_aligned_expert_partials_avx512(partials[r][c]);
+                {
+                    reduced[r][c] = bf16_avx512::reduce256ExactBinaryTree(
+                        _mm512_load_ps(partials[r][c] +   0), _mm512_load_ps(partials[r][c] +  16),
+                        _mm512_load_ps(partials[r][c] +  32), _mm512_load_ps(partials[r][c] +  48),
+                        _mm512_load_ps(partials[r][c] +  64), _mm512_load_ps(partials[r][c] +  80),
+                        _mm512_load_ps(partials[r][c] +  96), _mm512_load_ps(partials[r][c] + 112),
+                        _mm512_load_ps(partials[r][c] + 128), _mm512_load_ps(partials[r][c] + 144),
+                        _mm512_load_ps(partials[r][c] + 160), _mm512_load_ps(partials[r][c] + 176),
+                        _mm512_load_ps(partials[r][c] + 192), _mm512_load_ps(partials[r][c] + 208),
+                        _mm512_load_ps(partials[r][c] + 224), _mm512_load_ps(partials[r][c] + 240));
+                }
+        }
+
+        template <TensorType WeightType, bool HalfRNE = false, bool HalfStorage = false>
+        inline void dot_gpu_aligned_expert_4x4_avx512(
+            const std::conditional_t<HalfStorage, uint16_t, float> *activations,
+            const void *weights,
+            std::size_t first_weight_row,
+            int k,
+            float reduced[4][4]) noexcept
+        {
+            constexpr int kLanes = floating_expert_numerical_contract::kReductionLanes;
+            if (k == kLanes)
+            {
+                bf16_avx512::dot4x4Exact256K256HoldWAVX512<WeightType, HalfRNE, HalfStorage>(
+                    activations, weights, first_weight_row, reduced);
+                return;
+            }
+            dot_gpu_aligned_expert_4x4_avx512_general<WeightType, HalfRNE, HalfStorage>(
+                activations, weights, first_weight_row, k, reduced);
         }
 
         /**
          * @brief Compute 4 consecutive output columns for M=1 under the exact 256-lane
-         *        GPU-aligned FP32 binary tree on AVX-512 with zero stack-spill partials:
-         *        processes 4 16-lane slices per pass across all K-segments in 16 live ZMMs,
-         *        cutting L1d partial traffic by 16x and eliminating 256-float zero-fill!
+         *        GPU-aligned FP32 binary tree on AVX-512.
          */
         template <TensorType WeightType, bool HalfRNE = false, bool HalfStorage = false>
         inline void dot_gpu_aligned_expert_1x4_avx512(
@@ -1569,75 +1597,8 @@ namespace llaminar2
             int k,
             float reduced[4]) noexcept
         {
-            constexpr int kLanes = floating_expert_numerical_contract::kReductionLanes;
-            constexpr int kVectorLanes = 16;
-            auto load_weight_full = [&](std::size_t idx) noexcept -> __m512 {
-                if constexpr (WeightType == TensorType::FP32)
-                    return _mm512_loadu_ps(static_cast<const float *>(weights) + idx);
-                else if constexpr (WeightType == TensorType::FP16)
-                    return _mm512_cvtph_ps(_mm256_loadu_si256(
-                        reinterpret_cast<const __m256i *>(static_cast<const std::uint16_t *>(weights) + idx)));
-                else
-                    return _mm512_castsi512_ps(_mm512_slli_epi32(
-                        _mm512_cvtepu16_epi32(_mm256_loadu_si256(
-                            reinterpret_cast<const __m256i *>(static_cast<const std::uint16_t *>(weights) + idx))),
-                        16));
-            };
-            const std::size_t stride_k = static_cast<std::size_t>(k);
-            constexpr std::size_t elem_sz = (WeightType == TensorType::FP32) ? 4u : 2u;
-            const auto *wb = static_cast<const char *>(weights);
-            // Single linear 1-pass streaming over all K-segments (zero strided jumps!) while
-            // keeping the 4 KiB partials array L1d-hot and skipping zero-fill on base == 0.
-            alignas(64) float partials[4][kLanes];
-            for (int base = 0; base < k; base += kLanes)
-            {
-                const int next_base = base + kLanes;
-                for (int lane = 0; lane < kLanes; lane += kVectorLanes)
-                {
-                    const int first_k = base + lane;
-                    __m512 a;
-                    if constexpr (HalfStorage)
-                    {
-                        a = _mm512_cvtph_ps(_mm256_loadu_si256(
-                            reinterpret_cast<const __m256i *>(activations + first_k)));
-                    }
-                    else
-                    {
-                        a = _mm512_loadu_ps(activations + first_k);
-                        if constexpr (HalfRNE)
-                            a = _mm512_cvtph_ps(_mm512_cvtps_ph(a, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
-                    }
-                    const std::size_t wk = first_weight_row + static_cast<std::size_t>(first_k);
-                    if (next_base < k && (lane & 63) == 0)
-                    {
-                        const std::size_t pwk = first_weight_row + static_cast<std::size_t>(next_base + lane);
-                        _mm_prefetch(wb + (pwk + 0 * stride_k) * elem_sz, _MM_HINT_T0);
-                        _mm_prefetch(wb + (pwk + 1 * stride_k) * elem_sz, _MM_HINT_T0);
-                        _mm_prefetch(wb + (pwk + 2 * stride_k) * elem_sz, _MM_HINT_T0);
-                        _mm_prefetch(wb + (pwk + 3 * stride_k) * elem_sz, _MM_HINT_T0);
-                    }
-                    if (base == 0)
-                    {
-                        _mm512_store_ps(partials[0] + lane, _mm512_mul_ps(a, load_weight_full(wk + 0 * stride_k)));
-                        _mm512_store_ps(partials[1] + lane, _mm512_mul_ps(a, load_weight_full(wk + 1 * stride_k)));
-                        _mm512_store_ps(partials[2] + lane, _mm512_mul_ps(a, load_weight_full(wk + 2 * stride_k)));
-                        _mm512_store_ps(partials[3] + lane, _mm512_mul_ps(a, load_weight_full(wk + 3 * stride_k)));
-                    }
-                    else
-                    {
-                        _mm512_store_ps(partials[0] + lane,
-                            _mm512_fmadd_ps(a, load_weight_full(wk + 0 * stride_k), _mm512_load_ps(partials[0] + lane)));
-                        _mm512_store_ps(partials[1] + lane,
-                            _mm512_fmadd_ps(a, load_weight_full(wk + 1 * stride_k), _mm512_load_ps(partials[1] + lane)));
-                        _mm512_store_ps(partials[2] + lane,
-                            _mm512_fmadd_ps(a, load_weight_full(wk + 2 * stride_k), _mm512_load_ps(partials[2] + lane)));
-                        _mm512_store_ps(partials[3] + lane,
-                            _mm512_fmadd_ps(a, load_weight_full(wk + 3 * stride_k), _mm512_load_ps(partials[3] + lane)));
-                    }
-                }
-            }
-            for (int c = 0; c < 4; ++c)
-                reduced[c] = reduce_gpu_aligned_expert_partials_avx512(partials[c]);
+            bf16_avx512::dot_gpu_aligned_expert_1x4_avx512_inreg<WeightType, HalfRNE, HalfStorage>(
+                activations, weights, first_weight_row, k, reduced);
         }
 #endif
 
@@ -2481,7 +2442,7 @@ namespace llaminar2
 #if defined(__AVX512F__) && defined(__AVX512BW__)
             if constexpr (ISA == ISALevel::AVX512 && !HalfStorage)
             {
-                constexpr int kMaxStackRoundedK = 4096;
+                constexpr int kMaxStackRoundedK = 8192;
                 constexpr int kLanes = floating_expert_numerical_contract::kReductionLanes;
                 constexpr int kMaxKSteps = kMaxStackRoundedK / kLanes;
                 constexpr int kMTile = 6;
@@ -3180,6 +3141,12 @@ namespace llaminar2
 #if defined(__AVX512F__) && defined(__AVX512BW__)
             if (isa >= ISALevel::AVX512)
             {
+                if (k >= floating_expert_numerical_contract::kReductionLanes &&
+                    (k % floating_expert_numerical_contract::kReductionLanes) == 0)
+                {
+                    return bf16_avx512::dot1x1Exact256LaneSequentialAVX512<WeightType, false, false>(
+                        a_fp32, weights, weight_row, k, false);
+                }
                 dot_gpu_aligned_expert_rows_avx512<WeightType, 1, false, false>(
                     a_fp32, weights, weight_row, k, &out);
                 return out;
@@ -4561,6 +4528,19 @@ namespace llaminar2
                                 alpha,
                                 beta);
                         }
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+                        if (activeISALevel() >= ISALevel::AVX512 && m >= 16 && transpose_B &&
+                            alpha == 1.0f && beta == 0.0f &&
+                            !FloatingOutputPartitionScope::requiresFixedColumns(*this, n) &&
+                            !cpuFloatingProjectionRows(m))
+                        {
+                            const bf16_avx512::BlockedFP16BF16ProjectionDesc desc{
+                                B_fp16->typed_data(), C_data, n, 0, 0};
+                            if (bf16_avx512::run_fp32x16_blocked_bundle_prefill_avx512<TensorType::FP16>(
+                                    A->data() + row_offset, &desc, 1, m, k))
+                                return true;
+                        }
+#endif
                         return run_fp32xfp16_skinny_matmul(
                             A->data() + row_offset,
                             B_fp16->typed_data(),
@@ -4625,6 +4605,19 @@ namespace llaminar2
                                 alpha,
                                 beta);
                         }
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+                        if (activeISALevel() >= ISALevel::AVX512 && m >= 16 && transpose_B &&
+                            alpha == 1.0f && beta == 0.0f &&
+                            !FloatingOutputPartitionScope::requiresFixedColumns(*this, n) &&
+                            !cpuFloatingProjectionRows(m))
+                        {
+                            const bf16_avx512::BlockedFP16BF16ProjectionDesc desc{
+                                B_bf16->typed_data(), C_data, n, 0, 0};
+                            if (bf16_avx512::run_fp32x16_blocked_bundle_prefill_avx512<TensorType::BF16>(
+                                    A->data() + row_offset, &desc, 1, m, k))
+                                return true;
+                        }
+#endif
                         return run_fp32xbf16_skinny_matmul(
                             A->data() + row_offset,
                             B_bf16->typed_data(),
@@ -4799,6 +4792,19 @@ namespace llaminar2
                                 alpha,
                                 beta);
                         }
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+                        if (activeISALevel() >= ISALevel::AVX512 && m >= 16 && transpose_B &&
+                            alpha == 1.0f && beta == 0.0f &&
+                            !FloatingOutputPartitionScope::requiresFixedColumns(*this, n) &&
+                            !cpuFloatingProjectionRows(m))
+                        {
+                            const bf16_avx512::BlockedFP16BF16ProjectionDesc desc{
+                                B_fp16->typed_data(), C_data, n, 0, 0};
+                            if (bf16_avx512::run_fp32x16_blocked_bundle_prefill_avx512<TensorType::FP16>(
+                                    A->data() + row_offset, &desc, 1, m, k))
+                                return true;
+                        }
+#endif
                         return run_fp32xfp16_skinny_matmul(
                             A->data() + row_offset,
                             B_fp16->typed_data(),
@@ -4863,6 +4869,19 @@ namespace llaminar2
                                 alpha,
                                 beta);
                         }
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+                        if (activeISALevel() >= ISALevel::AVX512 && m >= 16 && transpose_B &&
+                            alpha == 1.0f && beta == 0.0f &&
+                            !FloatingOutputPartitionScope::requiresFixedColumns(*this, n) &&
+                            !cpuFloatingProjectionRows(m))
+                        {
+                            const bf16_avx512::BlockedFP16BF16ProjectionDesc desc{
+                                B_bf16->typed_data(), C_data, n, 0, 0};
+                            if (bf16_avx512::run_fp32x16_blocked_bundle_prefill_avx512<TensorType::BF16>(
+                                    A->data() + row_offset, &desc, 1, m, k))
+                                return true;
+                        }
+#endif
                         return run_fp32xbf16_skinny_matmul(
                             A->data() + row_offset,
                             B_bf16->typed_data(),
@@ -4976,11 +4995,29 @@ namespace llaminar2
                      * this pure value independently, so reuse changes cost but
                      * not the published arithmetic program.
                      */
-                    for (std::size_t index = 0; index < input_elements; ++index)
+                    if (m > 1 && input_elements >= 4096u)
                     {
-                        swiglu_scratch[index] =
-                            floating_expert_numerical_contract::swigluValue(
-                                gate_data[index], up_data[index]);
+                        float *const sw_dst = swiglu_scratch.data();
+                        auto sw_work = [=]()
+                        {
+#pragma omp for schedule(static)
+                            for (std::size_t index = 0; index < input_elements; ++index)
+                            {
+                                sw_dst[index] =
+                                    floating_expert_numerical_contract::swigluValue(
+                                        gate_data[index], up_data[index]);
+                            }
+                        };
+                        OMP_WORKSHARE_REGION(sw_work);
+                    }
+                    else
+                    {
+                        for (std::size_t index = 0; index < input_elements; ++index)
+                        {
+                            swiglu_scratch[index] =
+                                floating_expert_numerical_contract::swigluValue(
+                                    gate_data[index], up_data[index]);
+                        }
                     }
                     return runGPUAlignedExpertDownProjection(
                         swiglu_scratch.data(),
@@ -4991,6 +5028,29 @@ namespace llaminar2
                         alpha,
                         beta);
                 }
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+                if ((weight_type_ == TensorType::BF16 || weight_type_ == TensorType::FP16) &&
+                    activeISALevel() >= ISALevel::AVX512 && m >= 16 && n >= 32 &&
+                    alpha == 1.0f && beta == 0.0f && !omp_in_parallel() &&
+                    !FloatingOutputPartitionScope::requiresFixedColumns(*this, n) &&
+                    !cpuFloatingProjectionRows(m))
+                {
+                    if (weight_type_ == TensorType::BF16)
+                    {
+                        const auto *weights = dynamic_cast<const BF16Tensor *>(weight_tensor_);
+                        if (weights && bf16_avx512::run_fp32x16_blocked_swiglu_down_prefill_avx512<TensorType::BF16>(
+                                           gate_data, up_data, weights->typed_data(), out_data, m, n, k))
+                            return true;
+                    }
+                    else
+                    {
+                        const auto *weights = dynamic_cast<const FP16Tensor *>(weight_tensor_);
+                        if (weights && bf16_avx512::run_fp32x16_blocked_swiglu_down_prefill_avx512<TensorType::FP16>(
+                                           gate_data, up_data, weights->typed_data(), out_data, m, n, k))
+                            return true;
+                    }
+                }
+#endif
                 if (m == 1)
                 {
                     primitives::compute_swiglu_serial(
@@ -5423,6 +5483,127 @@ namespace llaminar2
                     recordFusedProjectionCall(m, k, projections.size());
                     return true;
                 }
+
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+                if (mixed_fp32_activation &&
+                    numerical_policy_ == NumericalPolicy::BackendNative &&
+                    activeISALevel() >= ISALevel::AVX512 &&
+                    projections.size() <= 16u &&
+                    !cpuFloatingProjectionRows(m))
+                {
+                    if (m >= 16)
+                    {
+                        std::array<bf16_avx512::BlockedFP16BF16ProjectionDesc, 16> descs{};
+                        bool all_valid = true;
+                        for (size_t index = 0; index < projections.size(); ++index)
+                        {
+                            const auto &projection = projections[index];
+                            const auto *kernel = static_cast<const FloatingPointGemmKernel *>(projection.kernel);
+                            float *output = projection.output->mutable_data();
+                            const uint16_t *wptr = nullptr;
+                            if (weight_type_ == TensorType::BF16)
+                            {
+                                const auto *tw = dynamic_cast<const BF16Tensor *>(kernel->weight_tensor_);
+                                wptr = tw ? tw->typed_data() : nullptr;
+                            }
+                            else
+                            {
+                                const auto *tw = dynamic_cast<const FP16Tensor *>(kernel->weight_tensor_);
+                                wptr = tw ? tw->typed_data() : nullptr;
+                            }
+                            if (!output || !wptr)
+                            {
+                                all_valid = false;
+                                break;
+                            }
+                            descs[index] = {wptr, output, projection.n, 0, 0};
+                        }
+                        if (all_valid)
+                        {
+                            const bool ok = (weight_type_ == TensorType::BF16)
+                                ? bf16_avx512::run_fp32x16_blocked_bundle_prefill_avx512<TensorType::BF16>(
+                                      input->data(), descs.data(), static_cast<int>(projections.size()), m, k)
+                                : bf16_avx512::run_fp32x16_blocked_bundle_prefill_avx512<TensorType::FP16>(
+                                      input->data(), descs.data(), static_cast<int>(projections.size()), m, k);
+                            if (ok)
+                            {
+                                recordFusedProjectionCall(m, k, projections.size());
+                                return true;
+                            }
+                        }
+                    }
+                    else if (m == 1 && projections.size() >= 2u && (k % 256) == 0)
+                    {
+                        struct M1FP16BF16Member
+                        {
+                            const uint16_t *weight = nullptr;
+                            float *output = nullptr;
+                            int n = 0;
+                            int quads = 0;
+                            int prefix_quads = 0;
+                        };
+                        std::array<M1FP16BF16Member, 16> members{};
+                        int total_quads = 0;
+                        bool all_valid = true;
+                        for (size_t index = 0; index < projections.size(); ++index)
+                        {
+                            const auto &projection = projections[index];
+                            const auto *kernel = static_cast<const FloatingPointGemmKernel *>(projection.kernel);
+                            float *output = projection.output->mutable_data();
+                            const uint16_t *wptr = nullptr;
+                            if (weight_type_ == TensorType::BF16)
+                            {
+                                const auto *tw = dynamic_cast<const BF16Tensor *>(kernel->weight_tensor_);
+                                wptr = tw ? tw->typed_data() : nullptr;
+                            }
+                            else
+                            {
+                                const auto *tw = dynamic_cast<const FP16Tensor *>(kernel->weight_tensor_);
+                                wptr = tw ? tw->typed_data() : nullptr;
+                            }
+                            if (!output || !wptr || (projection.n % 4) != 0)
+                            {
+                                all_valid = false;
+                                break;
+                            }
+                            const int q = projection.n / 4;
+                            members[index] = {wptr, output, projection.n, q, total_quads};
+                            total_quads += q;
+                        }
+                        if (all_valid && total_quads > 0)
+                        {
+                            const float *a_ptr = input->data();
+                            const int num_m = static_cast<int>(projections.size());
+                            const M1FP16BF16Member *const m_ptr = members.data();
+                            const bool is_bf16 = (weight_type_ == TensorType::BF16);
+                            auto pooled_m1 = [=]()
+                            {
+#pragma omp for schedule(static)
+                                for (int q = 0; q < total_quads; ++q)
+                                {
+                                    int p = 0;
+                                    while (p + 1 < num_m && q >= m_ptr[p + 1].prefix_quads)
+                                        ++p;
+                                    const auto &mem = m_ptr[p];
+                                    const int col0 = (q - mem.prefix_quads) * 4;
+                                    float out4[4];
+                                    if (is_bf16)
+                                        dot_gpu_aligned_expert_1x4_avx512<TensorType::BF16, false, false>(
+                                            a_ptr, mem.weight, static_cast<std::size_t>(col0) * static_cast<std::size_t>(k), k, out4);
+                                    else
+                                        dot_gpu_aligned_expert_1x4_avx512<TensorType::FP16, false, false>(
+                                            a_ptr, mem.weight, static_cast<std::size_t>(col0) * static_cast<std::size_t>(k), k, out4);
+                                    for (int c = 0; c < 4; ++c)
+                                        mem.output[col0 + c] = completeSkinnyMatmulValue(out4[c], 1.0f, 0.0f, mem.output + col0 + c, nullptr);
+                                }
+                            };
+                            OMP_WORKSHARE_REGION(pooled_m1);
+                            recordFusedProjectionCall(m, k, projections.size());
+                            return true;
+                        }
+                    }
+                }
+#endif
 
                 for (const auto &projection : projections)
                 {
