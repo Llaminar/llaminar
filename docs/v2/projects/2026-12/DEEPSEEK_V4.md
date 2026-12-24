@@ -687,10 +687,37 @@ multi-row verifier replays pass, and 2 CUDA + 2 CPU (static and dynamic) return 
   grids. At most about 0.5 µs per boundary (0.04 ms per step) then stays unexplained. The other 1 to
   2 µs are spent inside the starting grid; the published image has no stamp that splits them.
 
-### Decode trials without a proven gain (2026-12-24)
+### Idle blocks take work off the critical path (2026-12-24)
 
-None of these is in the branch. The three timed ones equal the published build bit for bit on all 330
-full-vocabulary rows; the traced one passed the kernel replays only.
+Layers without a shortlist (20 HCA, 2 window) now place two pieces of work differently:
+
+- *State of the compressors.* The 96 row blocks projected it on the SMs where query B was being
+  computed, which the attention waits for. Now 123 output blocks do it after query B, while they would
+  wait for the merged heads. CSA layers keep their order: their scores need the head weights.
+- *Results for later kernels.* One output block wrote them before its share of the low-rank row. The
+  trace shows it last in all 60 recorded HCA launches per card once the state had moved, about 3 µs
+  behind the others. An idle row block does it now.
+
+Traced on card 0 / card 1, an HCA pre-attention grid takes 53.4 / 53.7 µs instead of 55.1 / 55.5. The
+window layers became 0.3 to 0.7 µs slower.
+
+Eight rounds, 16 services per build, alternating order, exclusive cards. The build (`c36ae0bdc`)
+also contains the first three trials of the next section:
+
+| Build | Decode ms/step | TTFT for 6 / 130 / 256 IDs, ms |
+|---|---:|---|
+| Before (`83ca6ec3f`) | 4.659 (4.563 to 4.724) | 2,055 / 2,628 / 3,262 |
+| Now (`c36ae0bdc`) | 4.595 (4.504 to 4.716), −1.37% | 2,052 / 2,616 / 3,242 |
+
+The difference is 0.064 ms with a standard error of 0.015 ms. The rule fixed before the run asked for more
+than two standard errors. How much each change contributes was not timed separately. Results do not
+change: all 330 full-vocabulary rows including resets equal the previous build bit for bit, the
+kernel and verifier replays pass, and 2 CUDA + 2 CPU (static and dynamic) return the same 56 IDs each.
+
+### Decode trials without a proven gain of their own (2026-12-24)
+
+The first three are in the branch since `c36ae0bdc`, as part of the build above. All three equal the
+build before them bit for bit on 330 full-vocabulary rows; the traced one passed the kernel replays only.
 
 | Trial | Evidence | Result |
 |---|---|---|
@@ -705,7 +732,7 @@ the new form, against 7.3; inside the CSA grid it still takes about 10 µs. Why 
 code nor the value block that shared its SM explains it.
 
 **What runs between two tokens.** A diagnostic image stamps the small kernels after the vocabulary
-projection. Two gaps per card; the image contains the shortlist changes above:
+projection. Two gaps per card; the image contains the first two trials and the value-block change:
 
 | Card 0 / card 1 | µs |
 |---|---:|
