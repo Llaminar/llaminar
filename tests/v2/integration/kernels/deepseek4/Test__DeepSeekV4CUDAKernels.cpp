@@ -54,6 +54,9 @@
 
 #include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
 #include "kernels/deepseek4/DeepSeekV4DecodeLayout.h"
+#include "kernels/deepseek4/DeepSeekV4GridVisits.h"
+#include "kernels/deepseek4/DeepSeekV4SharedFP8Geometry.h"
+#include "kernels/deepseek4/DeepSeekV4SharedFP8WeightEncoding.h"
 
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT) && CUDART_VERSION >= 13000
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillPostAttention.h"
