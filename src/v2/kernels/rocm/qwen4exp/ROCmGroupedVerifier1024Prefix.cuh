@@ -245,6 +245,71 @@ namespace llaminar2::rocm::grouped_verifier
         }
     }
 
+    /** @brief Exact 0-ULP compile-time codebook injection fallback inside a 1024-thread CTA (N = 4, K = 4H). */
+    template <int InjCB>
+    __device__ __forceinline__ void quantisedInjection1024(
+        const VerifierMatrixOperand &op,
+        int live,
+        const std::int8_t *norm_q8,
+        const float2 *norm_meta,
+        float *out,
+        float *lds_red,
+        int tid) noexcept
+    {
+        const int K = __builtin_amdgcn_readfirstlane(op.k);
+        const int N = __builtin_amdgcn_readfirstlane(op.n);
+        const int blocks = K >> 5;
+        const int kb = (op.k_partitions > 0) ? ((op.k_partitions > blocks) ? blocks : op.k_partitions) : 1;
+        const int stride = (blocks + kb - 1) / kb;
+        const int actual_parts = (blocks + stride - 1) / stride;
+        const auto up = fast_cb::hoistUniformPlanes(op.quantised, static_cast<std::uint32_t>(N));
+        NativeEmbeddingIQTables empty_iq{};
+        rocm_q8_residual::NativeDecoder decoder(empty_iq);
+        const int total_tasks = live * N;
+        for (int task = static_cast<int>(blockIdx.x); task < total_tasks; task += static_cast<int>(gridDim.x))
+        {
+            const int row = task / N;
+            const int col = task - row * N;
+            for (int p = tid; p < actual_parts; p += kThreads1024)
+            {
+                float psum = 0.0f;
+                const int b0 = p * stride;
+                const int b1 = (b0 + stride < blocks) ? (b0 + stride) : blocks;
+#pragma unroll 1
+                for (int b = b0; b < b1; ++b)
+                {
+                    const auto raw = fast_cb::prefetchFastBlock<InjCB, false>(
+                        up, static_cast<std::uint32_t>(b), static_cast<std::uint32_t>(col));
+                    const std::size_t lin = static_cast<std::size_t>(b) * up.n + static_cast<std::uint32_t>(col);
+                    std::int32_t wv[8];
+                    float s_lo = 0.0f, s_hi = 0.0f;
+                    fast_cb::decodeFastBlock<InjCB>(
+                        raw, up, lin, decoder, nullptr, nullptr, wv, s_lo, s_hi,
+                        static_cast<std::uint32_t>(b));
+                    const std::size_t qoff = static_cast<std::size_t>(row) * static_cast<std::size_t>(K) +
+                                             static_cast<std::size_t>(b) * 32u;
+                    const std::size_t moff = static_cast<std::size_t>(row) * static_cast<std::size_t>(blocks) +
+                                             static_cast<std::size_t>(b);
+                    psum = fast_cb::accumulateFastBlockSingleRow<InjCB>(
+                        psum, wv, s_lo, s_hi,
+                        fast_cb::loadActInt4(norm_q8 + qoff),
+                        fast_cb::loadActInt4(norm_q8 + qoff + 16u),
+                        norm_meta[moff]);
+                }
+                lds_red[p] = psum;
+            }
+            workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+            if (tid == 0)
+            {
+                float tot = 0.0f;
+                for (int pi = 0; pi < actual_parts; ++pi)
+                    tot = device_fp32_contract::add(tot, lds_red[pi]);
+                out[static_cast<std::size_t>(row) * static_cast<std::size_t>(N) + static_cast<std::size_t>(col)] = tot;
+            }
+            workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+        }
+    }
+
     template <int XorMask>
     __device__ __forceinline__ int swizzleXorInt1024(int v) noexcept
     {
@@ -632,7 +697,8 @@ namespace llaminar2::rocm::grouped_verifier
 #endif
     }
 
-    /** @brief General Q8_0 / FP32 / FP16 / BF16 HC injection fallback (shared by P2 fast & general paths). */
+    /** @brief General quantised / FP32 / FP16 / BF16 HC injection fallback (shared by P2 fast & general paths). */
+    template <int InjCB = 19>
     __device__ __forceinline__ void fallbackInjectionPrefix1024(
         const VerifierHCPrefixArgs &hc,
         const VerifierHCScratch &sc,
@@ -642,8 +708,16 @@ namespace llaminar2::rocm::grouped_verifier
     {
         if (hc.injection.encoding == WeightEncoding::NativeQuantised)
         {
-            q8Injection1024(hc.injection, live, fast_cb::uniformPtr(sc.normQ8()),
-                            fast_cb::uniformPtr(sc.normMeta()), hc.injection_out, lds_buf, tid);
+            if constexpr (InjCB == 19)
+            {
+                q8Injection1024(hc.injection, live, fast_cb::uniformPtr(sc.normQ8()),
+                                fast_cb::uniformPtr(sc.normMeta()), hc.injection_out, lds_buf, tid);
+            }
+            else
+            {
+                quantisedInjection1024<InjCB>(hc.injection, live, fast_cb::uniformPtr(sc.normQ8()),
+                                              fast_cb::uniformPtr(sc.normMeta()), hc.injection_out, lds_buf, tid);
+            }
         }
         else
         {
@@ -2340,7 +2414,7 @@ namespace llaminar2::rocm::grouped_verifier
         if (hc.injection_out != nullptr && hc.injection.n > 0)
         {
             workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
-            fallbackInjectionPrefix1024(hc, sc, live, lds_buf, tid);
+            fallbackInjectionPrefix1024<HcDownCB>(hc, sc, live, lds_buf, tid);
         }
         gridBarrier1024<false, true>(sc.bar, grid_size, barrier_phase, true);
 

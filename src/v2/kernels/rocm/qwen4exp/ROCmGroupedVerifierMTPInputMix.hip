@@ -19,6 +19,10 @@ extern "C" bool rocmNativeEmbeddingIQTableView(int device_ordinal, llaminar2::Na
 
 namespace llaminar2::rocm::grouped_verifier_mtp_input_mix
 {
+namespace detail
+{
+    const void *getMTPInputMixVerifierKernelFloat() noexcept;
+} // namespace detail
 namespace
 {
     using namespace grouped_verifier;
@@ -767,12 +771,17 @@ hipError_t prepareROCmGroupedVerifierMTPInputMix(
     int device_ordinal,
     GroupedVerifierMTPInputMixAdmission &admission) noexcept
 {
+    const bool fc_is_float =
+        (invocation.fc.floating_weights != nullptr) &&
+        (invocation.fc.encoding == WeightEncoding::FP16 ||
+         invocation.fc.encoding == WeightEncoding::BF16 ||
+         invocation.fc.encoding == WeightEncoding::FP32);
     if (device_ordinal < 0 || invocation.row_capacity < 1 || invocation.row_capacity > kMaxRows ||
         invocation.hidden <= 0 || (invocation.hidden % 64) != 0 ||
         !invocation.hidden_in || !invocation.hidden_norm_gamma || !invocation.norm_hidden_out ||
         !invocation.embedding_in || !invocation.embedding_norm_gamma || !invocation.norm_embedding_out ||
         !invocation.projected_out ||
-        invocation.fc.encoding != WeightEncoding::NativeQuantised ||
+        (invocation.fc.encoding != WeightEncoding::NativeQuantised && !fc_is_float) ||
         !invocation.scratch ||
         invocation.scratch_bytes < groupedVerifierMTPInputMixScratchBytes(
             invocation.row_capacity, invocation.hidden))
@@ -803,9 +812,9 @@ hipError_t prepareROCmGroupedVerifierMTPInputMix(
 
     const int fc_cb = invocation.fc.quantised.codebook_id;
     const bool fast_geom = (invocation.hidden == 2560 || invocation.hidden == 2048);
-    const bool fast_cb = fast_geom && (fc_cb == 19 || fc_cb == 8 || fc_cb == 7 || fc_cb == 5);
+    const bool fast_cb = fc_is_float || (fast_geom && (fc_cb == 19 || fc_cb == 8 || fc_cb == 7 || fc_cb == 5));
     const bool try_m1_1024 =
-        (fc_cb == 19) && (invocation.hidden == 2560) && (arch_major == 9) && (warp_size == 64) &&
+        !fc_is_float && (fc_cb == 19) && (invocation.hidden == 2560) && (arch_major == 9) && (warp_size == 64) &&
         (cu_count >= 40) && (invocation.row_capacity == 1) && (invocation.fc.k_partitions == 16);
     const void *fn = nullptr;
     int launch_threads = kThreads;
@@ -826,7 +835,11 @@ hipError_t prepareROCmGroupedVerifierMTPInputMix(
     }
     if (!use_m1_1024)
     {
-        if (fast_cb)
+        if (fc_is_float)
+        {
+            fn = detail::getMTPInputMixVerifierKernelFloat();
+        }
+        else if (fast_cb)
         {
             fn = (fc_cb == 19) ? reinterpret_cast<const void *>(&groupedVerifierMTPInputMix1024Kernel<19>)
                : (fc_cb == 8)  ? reinterpret_cast<const void *>(&groupedVerifierMTPInputMix1024Kernel<8>)

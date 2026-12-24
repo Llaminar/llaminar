@@ -18,6 +18,10 @@ extern "C" bool rocmNativeEmbeddingIQTableView(int device_ordinal, llaminar2::Na
 
 namespace llaminar2::rocm::grouped_verifier_hc_head
 {
+namespace detail
+{
+    const void *getHCHeadVerifierKernelFloat() noexcept;
+} // namespace detail
 namespace
 {
     using namespace grouped_verifier;
@@ -1118,13 +1122,21 @@ hipError_t prepareROCmGroupedVerifierHCHead(
     int device_ordinal,
     GroupedVerifierHCHeadAdmission &admission) noexcept
 {
+    const auto isValidHeadOp = [](const VerifierMatrixOperand &op) noexcept {
+        if (op.encoding == WeightEncoding::NativeQuantised)
+            return true;
+        return op.floating_weights != nullptr &&
+               (op.encoding == WeightEncoding::FP16 ||
+                op.encoding == WeightEncoding::BF16 ||
+                op.encoding == WeightEncoding::FP32);
+    };
     if (device_ordinal < 0 || invocation.row_capacity < 1 || invocation.row_capacity > kMaxRows ||
         invocation.hc.hidden <= 0 || (invocation.hc.hidden % 64) != 0 ||
         invocation.hc.low_rank <= 0 || (invocation.hc.low_rank % 32) != 0 ||
         !invocation.hc.trunk_out || !invocation.hc.norm_gain || !invocation.hc.normalized_out ||
         !invocation.hc.mixed_out ||
-        invocation.hc.hc_down.encoding != WeightEncoding::NativeQuantised ||
-        invocation.hc.hc_up.encoding != WeightEncoding::NativeQuantised ||
+        !isValidHeadOp(invocation.hc.hc_down) ||
+        !isValidHeadOp(invocation.hc.hc_up) ||
         !invocation.scratch ||
         invocation.scratch_bytes < groupedVerifierHCHeadScratchBytes(
             invocation.row_capacity, invocation.hc.hidden, invocation.hc.low_rank))
@@ -1153,11 +1165,14 @@ hipError_t prepareROCmGroupedVerifierHCHead(
         st = hipErrorInvalidDevice;
     }
 
+    const bool has_floating =
+        (invocation.hc.hc_down.encoding != WeightEncoding::NativeQuantised) ||
+        (invocation.hc.hc_up.encoding != WeightEncoding::NativeQuantised);
     const int down_cb = invocation.hc.hc_down.quantised.codebook_id;
     const int up_cb = invocation.hc.hc_up.quantised.codebook_id;
-    const bool fast_q8 = (down_cb == 19) && (up_cb == 19);
-    const bool down_iq4 = (down_cb == 4);
-    const bool up_iq4 = (up_cb == 4);
+    const bool fast_q8 = !has_floating && (down_cb == 19) && (up_cb == 19);
+    const bool down_iq4 = !has_floating && (down_cb == 4);
+    const bool up_iq4 = !has_floating && (up_cb == 4);
     const bool fast_geom_ok =
         (arch_major == 9) && (warp_size == 64) &&
         (invocation.hc.hidden == 2560) && (invocation.hc.low_rank == 320) &&
@@ -1171,20 +1186,31 @@ hipError_t prepareROCmGroupedVerifierHCHead(
         (invocation.two_term_up || invocation.hc.hc_up.k_partitions <= 1 ||
          invocation.hc.hc_up.k_partitions == (invocation.hc.low_rank >> 5));
     const bool fast_iq4 =
-        !fast_q8 && fast_geom_ok &&
+        !has_floating && !fast_q8 && fast_geom_ok &&
         (down_cb == 4 || down_cb == 19) && (up_cb == 4 || up_cb == 19);
     const bool fast_q456 =
-        !fast_q8 && !fast_iq4 &&
+        !has_floating && !fast_q8 && !fast_iq4 &&
         ((down_cb == 7 && up_cb == 7) || (down_cb == 5 && up_cb == 5) ||
          (down_cb == 8 && up_cb == 8) || (down_cb == 19 && up_cb == 8));
-    const bool fast_1024 = fast_q8 || fast_iq4 || fast_q456;
+    const bool fast_1024 = has_floating || fast_q8 || fast_iq4 || fast_q456;
     const bool fast_m1 =
         fast_q8 && fast_geom_ok && (cu_count == 60) && (invocation.row_capacity == 1);
     const bool fast_m1_2048 =
         fast_q8 && fast_geom_2048_ok && (cu_count == 60) && (invocation.row_capacity == 1);
     const void *fn = nullptr;
     int launch_threads = kThreads;
-    if (fast_m1)
+    if (has_floating)
+    {
+        if (invocation.hc.hc_up.encoding != WeightEncoding::NativeQuantised && !invocation.hc.read_logits_out)
+        {
+            if (prev_device >= 0 && prev_device != device_ordinal)
+                (void)hipSetDevice(prev_device);
+            return hipErrorInvalidValue;
+        }
+        fn = detail::getHCHeadVerifierKernelFloat();
+        launch_threads = kThreads1024;
+    }
+    else if (fast_m1)
     {
         fn = invocation.two_term_up
             ? reinterpret_cast<const void *>(&groupedVerifierHCHead1024M1Q8Kernel<true, 2560, 320>)
@@ -1262,9 +1288,9 @@ hipError_t prepareROCmGroupedVerifierHCHead(
     GroupedVerifierHCHeadInvocation bound = invocation;
     bound.hc.injection = {};
     bound.hc.injection_out = nullptr;
-    if (bound.hc.optional_read_logits_omittable && fast_1024 && (bound.hc.low_rank >> 5) <= 10)
+    if (bound.hc.optional_read_logits_omittable && fast_1024 && !has_floating && (bound.hc.low_rank >> 5) <= 10)
         bound.hc.read_logits_out = nullptr;
-    if (!fast_1024)
+    if (!fast_1024 || has_floating)
     {
         if (!rocmNativeEmbeddingIQTableView(device_ordinal, &bound.iq_tables))
             return hipErrorInvalidDevice;

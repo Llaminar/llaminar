@@ -1941,7 +1941,7 @@ bool lowerROCmRetainedPrefillHCFFN(ComputeGraph &graph, const std::string &previ
     if (!router_stage || !shared_stage) return false;
 
     std::shared_ptr<Binding> binding;
-    std::optional<SingleGPULocalMoEFFNMatch> single_gpu;
+    std::optional<ROCmSingleGPULocalMoEFFNMatch> single_gpu;
     std::string compute_name, fold_name, gate_name;
     const SharedExpertGateStage *gate_stage = nullptr;
     for (const auto &name : order)
@@ -1956,7 +1956,8 @@ bool lowerROCmRetainedPrefillHCFFN(ComputeGraph &graph, const std::string &previ
                 s->binding()->params.row_mode == MoEIntermediateShardRowMode::Grouped &&
                 s->binding()->params.phase == MoEOverlayServicePhaseHint::Prefill &&
                 s->binding()->params.rows > 1 &&
-                s->binding()->format == DeviceMoEWeightFormat::NativeQuantised &&
+                (s->binding()->format == DeviceMoEWeightFormat::NativeQuantised ||
+                 deviceMoEWeightFormatIsFloating(s->binding()->format)) &&
                 s->binding()->params.router_node == router_name &&
                 depends(node, router_name))
             {
@@ -1984,8 +1985,8 @@ bool lowerROCmRetainedPrefillHCFFN(ComputeGraph &graph, const std::string &previ
     }
     if (!binding || compute_name.empty() || fold_name.empty() || !gate_stage || gate_name.empty())
     {
-        SingleGPULocalMoEFFNMatch sg{};
-        if (!discoverSingleGPULocalMoEFFN(
+        ROCmSingleGPULocalMoEFFNMatch sg{};
+        if (!discoverROCmSingleGPULocalMoEFFN(
                 graph, order, read_node->device, mixed.tensor, router_name, shared_name,
                 router_stage->declaration(), shared_stage->declaration(),
                 2, std::numeric_limits<int>::max(), sg))
@@ -1995,6 +1996,8 @@ bool lowerROCmRetainedPrefillHCFFN(ComputeGraph &graph, const std::string &previ
         gate_name = sg.gate_name;
         single_gpu = std::move(sg);
     }
+    const DeviceMoEWeightFormat routed_weight_format =
+        binding ? binding->format : single_gpu->routed_weight_format;
 
     const auto &r = router_stage->declaration();
     const auto &sh = shared_stage->declaration();
@@ -2022,16 +2025,9 @@ bool lowerROCmRetainedPrefillHCFFN(ComputeGraph &graph, const std::string &previ
         gt.gate_inp->native_type() != TensorType::FP32)
         return false;
 
-    Qwen4ExpFullNativeHCRegion region;
-    try
-    {
-        region = Qwen4ExpHyperconnectionBuilder::describeFullNativeReadRegion(
-            graph, previous_write_node, read_node->name, Qwen4ExpHCInjectionOwnership::DiscoverInRegion);
-    }
-    catch (...)
-    {
+    VerifierHCFFNRegion region;
+    if (!discoverVerifierHCFFNReadRegion(graph, previous_write_node, read_node->name, region))
         return false;
-    }
 
     const auto *down_node = graph.getNode(region.down);
     const auto *up_node = graph.getNode(region.up);
@@ -2048,10 +2044,28 @@ bool lowerROCmRetainedPrefillHCFFN(ComputeGraph &graph, const std::string &previ
 
     const auto &dp = down_stage->getParams();
     const auto &up = up_stage->getParams();
+    std::optional<HC::ResidualDown> hc_act_op;
+    if (!region.activation.empty())
+    {
+        const auto *act_node = graph.getNode(region.activation);
+        const auto *act_prim = act_node ? dynamic_cast<const HC *>(act_node->stage.get()) : nullptr;
+        const auto *rd = act_prim ? std::get_if<HC::ResidualDown>(&act_prim->getParams().operation) : nullptr;
+        if (!rd || rd->lowRank != dp.n || rd->input.byteOffset != 0 || rd->output.byteOffset != 0)
+            return false;
+        hc_act_op = *rd;
+    }
+
+    const bool two_term_up =
+        (up.quantized_operand_precision == QuantizedActivationOperandPrecision::TwoTermQ8 &&
+         up.hc_residual_down.has_value());
+    const bool activation_up = (!up.hc_residual_down.has_value() && hc_act_op.has_value());
     if (norm_prim->getParams().rows.capacity != M ||
         boundary_prim->getParams().rows.capacity != M ||
-        up.quantized_operand_precision != QuantizedActivationOperandPrecision::TwoTermQ8 ||
-        !up.hc_residual_down.has_value() ||
+        dp.force_decode_equivalent_verifier_prefill || up.force_decode_equivalent_verifier_prefill ||
+        dp.request_rows || up.request_rows ||
+        dp.hc_short_k_read || up.hc_short_k_read ||
+        dp.gated_norm || up.gated_norm ||
+        (!two_term_up && !activation_up) ||
         dp.m != M || up.m != M || dp.n <= 0 || (dp.n % 32) != 0 ||
         dp.k != 4 * H || up.n != 4 * H || up.k != dp.n ||
         !dp.C || !dp.c_buffer_id || !up.C || !up.c_buffer_id ||
@@ -2070,11 +2084,11 @@ bool lowerROCmRetainedPrefillHCFFN(ComputeGraph &graph, const std::string &previ
         prefill_hc_ffn::MatrixOperand tmp{};
         return exportPrefillHCFFNMatrixOperand(store->gemmKernel(*ref), n, k, allow_floating, tmp);
     };
-    if (!checkEngine(dp.prepared_store, dp.prepared_ref, dp.n, 4 * H, false) ||
-        !checkEngine(up.prepared_store, up.prepared_ref, 4 * H, dp.n, false) ||
-        !checkEngine(sh.prepared_store, sh.prepared_ref_gate, sh.intermediate, H, false) ||
-        !checkEngine(sh.prepared_store, sh.prepared_ref_up, sh.intermediate, H, false) ||
-        !checkEngine(sh.prepared_store, sh.prepared_ref_down, H, sh.intermediate, false))
+    if (!checkEngine(dp.prepared_store, dp.prepared_ref, dp.n, 4 * H, true) ||
+        !checkEngine(up.prepared_store, up.prepared_ref, 4 * H, dp.n, true) ||
+        !checkEngine(sh.prepared_store, sh.prepared_ref_gate, sh.intermediate, H, true) ||
+        !checkEngine(sh.prepared_store, sh.prepared_ref_up, sh.intermediate, H, true) ||
+        !checkEngine(sh.prepared_store, sh.prepared_ref_down, H, sh.intermediate, true))
         return false;
 
     std::optional<GEMMStage::Params> inj_params;
@@ -2123,6 +2137,7 @@ bool lowerROCmRetainedPrefillHCFFN(ComputeGraph &graph, const std::string &previ
         .hc_up = up,
         .read = *read_op,
         .terminal_name = gate_name,
+        .routed_weight_format = routed_weight_format,
         .single_gpu_compute = single_gpu ? std::optional<MoEExpertComputeStage::Params>(single_gpu->compute) : std::nullopt,
         .single_gpu_routed_out = single_gpu ? single_gpu->routed_out : nullptr,
         .single_gpu_routed_out_buffer_id = single_gpu ? single_gpu->routed_out_buffer_id : BufferId::MOE_COMBINED_OUTPUT,
@@ -2260,7 +2275,7 @@ bool lowerROCmGroupedVerifierHCFFN(ComputeGraph &graph, const std::string &previ
     // Shape B: GroupedFFNFrontierStage already replaced (compute + fold + shared + gate).
     // Shape A: Separate compute + fold + shared + gate stages (standard for M=8 and general M).
     std::shared_ptr<Binding> binding;
-    std::optional<SingleGPULocalMoEFFNMatch> single_gpu;
+    std::optional<ROCmSingleGPULocalMoEFFNMatch> single_gpu;
     SharedExpertFFNStage::Params shared_params{};
     TensorBase *shared_gate_inp = nullptr;
     TensorBase *combined_output = nullptr;
@@ -2318,7 +2333,8 @@ bool lowerROCmGroupedVerifierHCFFN(ComputeGraph &graph, const std::string &previ
                     s->binding()->local_result == LocalResult::FoldedPartial &&
                     s->binding()->route_authority == RouteAuthority::OriginalRouter &&
                     phase_and_mode_ok &&
-                    s->binding()->format == DeviceMoEWeightFormat::NativeQuantised &&
+                    (s->binding()->format == DeviceMoEWeightFormat::NativeQuantised ||
+                     deviceMoEWeightFormatIsFloating(s->binding()->format)) &&
                     s->binding()->params.router_node == router_name &&
                     depends(node, router_name))
                 {
@@ -2346,8 +2362,8 @@ bool lowerROCmGroupedVerifierHCFFN(ComputeGraph &graph, const std::string &previ
         }
         if (!binding || compute_name.empty() || fold_name.empty() || !gate_stage || gate_name.empty())
         {
-            SingleGPULocalMoEFFNMatch sg{};
-            if (!discoverSingleGPULocalMoEFFN(
+            ROCmSingleGPULocalMoEFFNMatch sg{};
+            if (!discoverROCmSingleGPULocalMoEFFN(
                     graph, order, read_node->device, mixed.tensor, router_name, shared_name,
                     router_stage->declaration(), shared_stage->declaration(),
                     1, rocm::grouped_verifier::kMaxRows, sg))
@@ -2397,8 +2413,12 @@ bool lowerROCmGroupedVerifierHCFFN(ComputeGraph &graph, const std::string &previ
              binding->params.row_mode == MoEIntermediateShardRowMode::Grouped) &&
             binding->params.rows == 1))
         : (M >= 1 && M <= rocm::grouped_verifier::kMaxRows);
+    const DeviceMoEWeightFormat routed_weight_format =
+        binding ? binding->format : single_gpu->routed_weight_format;
+    const bool floating_routed = deviceMoEWeightFormatIsFloating(routed_weight_format);
     if (!valid_phase_and_mode ||
-        (binding && binding->format != DeviceMoEWeightFormat::NativeQuantised) ||
+        (binding && binding->format != DeviceMoEWeightFormat::NativeQuantised &&
+         !deviceMoEWeightFormatIsFloating(binding->format)) ||
         (H % 64) != 0 || (Fr % 32) != 0 || (shared_params.intermediate % 32) != 0 ||
         r.num_experts <= 0 || r.num_experts > kDeviceMoEMaxExperts ||
         r.top_k <= 0 || r.top_k > kDeviceMoEMaxTopK ||
@@ -2417,7 +2437,13 @@ bool lowerROCmGroupedVerifierHCFFN(ComputeGraph &graph, const std::string &previ
     }
 
     int routed_gate_kb = 0, routed_up_kb = 0, routed_down_kb = 0;
-    if (binding)
+    if (floating_routed)
+    {
+        routed_gate_kb = 1;
+        routed_up_kb = 1;
+        routed_down_kb = 1;
+    }
+    else if (binding)
     {
         const auto &routed_sources = binding->descriptor_declaration.sourceFormats();
         routed_gate_kb = resolveRoutedSerialM1Partitions(routed_sources[0].native_quantised.codebook_id, Fr, H);
@@ -2471,10 +2497,24 @@ bool lowerROCmGroupedVerifierHCFFN(ComputeGraph &graph, const std::string &previ
 
     const auto &dp = down_stage->getParams();
     const auto &up = up_stage->getParams();
+    std::optional<HC::ResidualDown> hc_act_op;
+    if (!region.activation.empty())
+    {
+        const auto *act_node = graph.getNode(region.activation);
+        const auto *act_prim = act_node ? dynamic_cast<const HC *>(act_node->stage.get()) : nullptr;
+        const auto *rd = act_prim ? std::get_if<HC::ResidualDown>(&act_prim->getParams().operation) : nullptr;
+        if (!rd || rd->lowRank != dp.n || rd->input.byteOffset != 0 || rd->output.byteOffset != 0)
+            return reject("hc_activation_mismatch");
+        hc_act_op = *rd;
+    }
+
+    const bool two_term_up =
+        (up.quantized_operand_precision == QuantizedActivationOperandPrecision::TwoTermQ8 &&
+         up.hc_residual_down.has_value());
+    const bool activation_up = (!up.hc_residual_down.has_value() && hc_act_op.has_value());
     if (norm_prim->getParams().rows.capacity != M ||
         boundary_prim->getParams().rows.capacity != M ||
-        up.quantized_operand_precision != QuantizedActivationOperandPrecision::TwoTermQ8 ||
-        !up.hc_residual_down.has_value() ||
+        (!two_term_up && !activation_up) ||
         dp.m != M || up.m != M || dp.n <= 0 || (dp.n % 32) != 0 ||
         dp.k != 4 * H || up.n != 4 * H || up.k != dp.n ||
         !dp.C || !dp.c_buffer_id || !up.C || !up.c_buffer_id ||
@@ -2489,18 +2529,26 @@ bool lowerROCmGroupedVerifierHCFFN(ComputeGraph &graph, const std::string &previ
 
     auto checkEngine = [&](PreparedWeightStore *store, const std::optional<PreparedWeightRef> &ref,
                            int n, int k, bool allow_floating, bool two_term_kb1,
-                           bool moe_ordered_partitions = false) -> bool {
+                           bool moe_ordered_partitions = false,
+                           verifier_hc_ffn::VerifierMatrixOperand *out_op = nullptr) -> bool {
         if (!store || !ref) return false;
         verifier_hc_ffn::VerifierMatrixOperand tmp{};
-        return exportVerifierHCFFNMatrixOperand(
+        const bool ok = exportVerifierHCFFNMatrixOperand(
             store->gemmKernel(*ref), n, k, allow_floating, two_term_kb1, tmp, moe_ordered_partitions);
+        if (ok && out_op) *out_op = tmp;
+        return ok;
     };
-    if (!checkEngine(dp.prepared_store, dp.prepared_ref, dp.n, 4 * H, false, false) ||
-        !checkEngine(up.prepared_store, up.prepared_ref, 4 * H, dp.n, false, true) ||
-        !checkEngine(shared_params.prepared_store, shared_params.prepared_ref_gate, shared_params.intermediate, H, false, false, true) ||
-        !checkEngine(shared_params.prepared_store, shared_params.prepared_ref_up, shared_params.intermediate, H, false, false, true) ||
-        !checkEngine(shared_params.prepared_store, shared_params.prepared_ref_down, H, shared_params.intermediate, false, false, true))
+    verifier_hc_ffn::VerifierMatrixOperand shg_chk{}, shu_chk{}, shd_chk{};
+    if (!checkEngine(dp.prepared_store, dp.prepared_ref, dp.n, 4 * H, true, false) ||
+        !checkEngine(up.prepared_store, up.prepared_ref, 4 * H, dp.n, true, two_term_up) ||
+        !checkEngine(shared_params.prepared_store, shared_params.prepared_ref_gate, shared_params.intermediate, H, true, false, true, &shg_chk) ||
+        !checkEngine(shared_params.prepared_store, shared_params.prepared_ref_up, shared_params.intermediate, H, true, false, true, &shu_chk) ||
+        !checkEngine(shared_params.prepared_store, shared_params.prepared_ref_down, H, shared_params.intermediate, true, false, true, &shd_chk))
         return reject("check_engine_failed");
+    const bool floating_shared =
+        (shg_chk.encoding != verifier_hc_ffn::WeightEncoding::NativeQuantised) ||
+        (shu_chk.encoding != verifier_hc_ffn::WeightEncoding::NativeQuantised) ||
+        (shd_chk.encoding != verifier_hc_ffn::WeightEncoding::NativeQuantised);
 
     std::optional<GEMMStage::Params> inj_params;
     if (!region.injection.empty() && region.injection != graph.terminalNode())
@@ -2549,16 +2597,23 @@ bool lowerROCmGroupedVerifierHCFFN(ComputeGraph &graph, const std::string &previ
         .branch_norm = *norm_op,
         .injection = inj_params,
         .hc_down = dp,
+        .hc_activation = std::move(hc_act_op),
         .hc_up = up,
         .read = *read_op,
         .terminal_name = terminal_name,
+        .routed_weight_format = routed_weight_format,
+        .floating_shared = floating_shared,
         .single_gpu_compute = single_gpu ? std::optional<MoEExpertComputeStage::Params>(single_gpu->compute) : std::nullopt,
         .single_gpu_routed_out = single_gpu ? single_gpu->routed_out : nullptr,
         .single_gpu_routed_out_buffer_id = single_gpu ? single_gpu->routed_out_buffer_id : BufferId::MOE_COMBINED_OUTPUT,
     };
 
     std::vector<std::string> member_names{
-        region.previous_write, region.branch_norm, region.down, region.up, region.read};
+        region.previous_write, region.branch_norm, region.down};
+    if (!region.activation.empty())
+        member_names.push_back(region.activation);
+    member_names.push_back(region.up);
+    member_names.push_back(region.read);
     if (!region.injection.empty())
         member_names.push_back(region.injection);
     for (const auto &n : ffn_members)
@@ -2583,8 +2638,8 @@ bool lowerROCmGroupedVerifierHCFFN(ComputeGraph &graph, const std::string &previ
          (routed_down_kb == 1 || routed_down_kb >= 4));
     if (binding && M == 1 && (is_qfn_m1_tp4 || is_qwen4_m1_tp4) &&
         !norm_prim->getParams().rows.liveRows.has_value() && r.active_row_count_device == nullptr &&
-        (r.gate_weights->native_type() == TensorType::FP16 || r.gate_weights->native_type() == TensorType::FP32) &&
-        routed_gate_kb == 16 && routed_up_kb == 16 &&
+        (r.gate_weights->native_type() == TensorType::FP16 || r.gate_weights->native_type() == TensorType::FP32 ||
+         r.gate_weights->native_type() == TensorType::BF16) &&
         rocm::grouped_verifier_qsa::supportsROCm60CUWave64GFX9InlinePeerPush(read_node->device.ordinal))
     {
         auto checkOp = [&](PreparedWeightStore *store, const std::optional<PreparedWeightRef> &ref,
@@ -2593,11 +2648,21 @@ bool lowerROCmGroupedVerifierHCFFN(ComputeGraph &graph, const std::string &previ
             return store && ref && exportVerifierHCFFNMatrixOperand(
                 store->gemmKernel(*ref), n, k, allow_floating, two_term_kb1, out_op, moe_ordered);
         };
+        auto isFloatEnc = [](verifier_hc_ffn::WeightEncoding e) noexcept {
+            return e == verifier_hc_ffn::WeightEncoding::BF16 ||
+                   e == verifier_hc_ffn::WeightEncoding::FP16 ||
+                   e == verifier_hc_ffn::WeightEncoding::FP32;
+        };
+        auto isQ8OrFloat = [&](const verifier_hc_ffn::VerifierMatrixOperand &o) noexcept {
+            return isFloatEnc(o.encoding) ||
+                   (o.encoding == verifier_hc_ffn::WeightEncoding::NativeQuantised &&
+                    o.quantised.codebook_id == 19);
+        };
         verifier_hc_ffn::VerifierMatrixOperand op_hcd{}, op_hcu{}, op_shg{}, op_shu{}, op_shd{}, op_inj{};
         bool inj_ok = !inj_params.has_value();
         if (inj_params && checkOp(inj_params->prepared_store, inj_params->prepared_ref, 4, 4 * H, true, false, false, op_inj))
         {
-            inj_ok = (op_inj.encoding == verifier_hc_ffn::WeightEncoding::FP32) ||
+            inj_ok = isFloatEnc(op_inj.encoding) ||
                      (op_inj.encoding == verifier_hc_ffn::WeightEncoding::NativeQuantised &&
                       op_inj.quantised.codebook_id == 19 && op_inj.k_partitions == 16);
         }
@@ -2613,27 +2678,56 @@ bool lowerROCmGroupedVerifierHCFFN(ComputeGraph &graph, const std::string &previ
             gu_mask |= binding->descriptor_declaration.nativeGateUpEnvelope().execution_codebook_mask;
             dn_mask |= binding->descriptor_declaration.nativeDownEnvelope().execution_codebook_mask;
         }
-        const bool router_fp16 = (r.gate_weights->native_type() == TensorType::FP16);
+        const auto isQ4568 = [](int cb) noexcept {
+            return cb == 5 || cb == 7 || cb == 8 || cb == 19;
+        };
+        const bool ops_exported =
+            inj_ok &&
+            checkOp(dp.prepared_store, dp.prepared_ref, dp.n, 4 * H, true, false, false, op_hcd) &&
+            checkOp(up.prepared_store, up.prepared_ref, 4 * H, dp.n, true, two_term_up, false, op_hcu) &&
+            checkOp(shared_params.prepared_store, shared_params.prepared_ref_gate, shared_params.intermediate, H, true, false, true, op_shg) &&
+            checkOp(shared_params.prepared_store, shared_params.prepared_ref_up, shared_params.intermediate, H, true, false, true, op_shu) &&
+            checkOp(shared_params.prepared_store, shared_params.prepared_ref_down, H, shared_params.intermediate, true, false, true, op_shd);
+        const bool any_float_hcffn =
+            floating_routed || floating_shared ||
+            isFloatEnc(op_hcd.encoding) || isFloatEnc(op_hcu.encoding) ||
+            isFloatEnc(op_shg.encoding) || isFloatEnc(op_shu.encoding) || isFloatEnc(op_shd.encoding);
+        const bool float_shard_pp_ok =
+            is_qwen4_m1_tp4 && ops_exported && any_float_hcffn &&
+            (floating_routed || (gu_mask == (1ull << 19) && dn_mask == (1ull << 19))) &&
+            isQ8OrFloat(op_hcd) && isQ8OrFloat(op_hcu) &&
+            isQ8OrFloat(op_shg) && isQ8OrFloat(op_shu) && isQ8OrFloat(op_shd);
+        const bool qwen4_flex_routed_ok =
+            (gu_mask == (1ull << 16) && dn_mask == (1ull << 15)) ||
+            (gu_mask == (1ull << 17) && dn_mask == (1ull << 15)) ||
+            (gu_mask == (1ull << 15) && (dn_mask == (1ull << 14) || dn_mask == (1ull << 13))) ||
+            (gu_mask == (1ull << 14) && dn_mask == (1ull << 13)) ||
+            (gu_mask == (1ull << 13) && (dn_mask == (1ull << 12) || dn_mask == (1ull << 11))) ||
+            (gu_mask == (1ull << 12) && (dn_mask == (1ull << 11) || dn_mask == (1ull << 24))) ||
+            (gu_mask == (1ull << 11) && (dn_mask == (1ull << 24) || dn_mask == (1ull << 5))) ||
+            (gu_mask == (1ull << 24) && (dn_mask == (1ull << 5) || dn_mask == (1ull << 7))) ||
+            (gu_mask == (1ull << 5) && (dn_mask == (1ull << 5) || dn_mask == (1ull << 7) || dn_mask == (1ull << 8))) ||
+            (gu_mask == (1ull << 7) && (dn_mask == (1ull << 7) || dn_mask == (1ull << 8))) ||
+            (gu_mask == (1ull << 8) && dn_mask == (1ull << 8)) ||
+            (gu_mask == (1ull << 19) && dn_mask == (1ull << 19));
         const bool routed_cb_ok = is_qfn_m1_tp4
             ? (gu_mask == (1ull << 19) && dn_mask == (1ull << 19))
-            : (router_fp16
-                   ? ((gu_mask == (1ull << 5) && (dn_mask == (1ull << 8) || dn_mask == (1ull << 7))) ||
-                      (gu_mask == (1ull << 7) && (dn_mask == (1ull << 8) || dn_mask == (1ull << 7))) ||
-                      (gu_mask == (1ull << 8) && dn_mask == (1ull << 8)) ||
-                      (gu_mask == (1ull << 19) && dn_mask == (1ull << 19)))
-                   : (gu_mask == (1ull << 19) && dn_mask == (1ull << 19)));
+            : qwen4_flex_routed_ok;
         const int min_sh_dn_kp = is_qfn_m1_tp4 ? 5 : 4;
-        if (inj_ok && routed_cb_ok &&
-            checkOp(dp.prepared_store, dp.prepared_ref, dp.n, 4 * H, false, false, false, op_hcd) &&
-            checkOp(up.prepared_store, up.prepared_ref, 4 * H, dp.n, false, true, false, op_hcu) &&
-            checkOp(shared_params.prepared_store, shared_params.prepared_ref_gate, shared_params.intermediate, H, false, false, true, op_shg) &&
-            checkOp(shared_params.prepared_store, shared_params.prepared_ref_up, shared_params.intermediate, H, false, false, true, op_shu) &&
-            checkOp(shared_params.prepared_store, shared_params.prepared_ref_down, H, shared_params.intermediate, false, false, true, op_shd) &&
+        const bool quant_shard_pp_ok =
+            ops_exported && !any_float_hcffn && two_term_up &&
+            (r.gate_weights->native_type() == TensorType::FP16 || r.gate_weights->native_type() == TensorType::FP32) &&
+            routed_gate_kb == 16 && routed_up_kb == 16 && routed_cb_ok &&
             op_hcd.quantised.codebook_id == 19 && op_hcd.k_partitions == 16 &&
-            op_hcu.quantised.codebook_id == 19 && op_hcu.k_partitions == 1 &&
-            op_shg.quantised.codebook_id == 19 && op_shg.k_partitions == 16 &&
-            op_shu.quantised.codebook_id == 19 && op_shu.k_partitions == 16 &&
-            op_shd.quantised.codebook_id == 19 && (op_shd.k_partitions == 1 || op_shd.k_partitions >= min_sh_dn_kp))
+            (is_qfn_m1_tp4 ? op_hcu.quantised.codebook_id == 19 : isQ4568(op_hcu.quantised.codebook_id)) &&
+            op_hcu.k_partitions == 1 &&
+            (is_qfn_m1_tp4 ? op_shg.quantised.codebook_id == 19 : isQ4568(op_shg.quantised.codebook_id)) &&
+            op_shg.k_partitions == 16 &&
+            (is_qfn_m1_tp4 ? op_shu.quantised.codebook_id == 19 : isQ4568(op_shu.quantised.codebook_id)) &&
+            op_shu.k_partitions == 16 &&
+            (is_qfn_m1_tp4 ? op_shd.quantised.codebook_id == 19 : isQ4568(op_shd.quantised.codebook_id)) &&
+            (op_shd.k_partitions == 1 || op_shd.k_partitions >= min_sh_dn_kp);
+        if (float_shard_pp_ok || quant_shard_pp_ok)
         {
             const auto consumers = graph.directConsumersOf(terminal_name);
             if (consumers.size() == 1u && consumers.front() != graph.terminalNode())

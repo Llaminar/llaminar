@@ -290,8 +290,8 @@ hipError_t prepareROCmRetainedPrefillSPHC(
         if (R <= 0 || (R % 32) != 0 ||
             !invocation.hc_norm_gain || !invocation.local_mixed_out || !invocation.scratch)
             return hipErrorInvalidValue;
-        if (!isSupportedQuantised(invocation.hc_down, R, 4 * H) ||
-            !isSupportedQuantised(invocation.hc_up, 4 * H, R) ||
+        if (!isSupportedFlex(invocation.hc_down, R, 4 * H, false) ||
+            !isSupportedFlex(invocation.hc_up, 4 * H, R, false) ||
             !isSupportedFlex(invocation.hc_injection, 4, 4 * H, true))
             return hipErrorInvalidValue;
 
@@ -335,20 +335,60 @@ hipError_t prepareROCmRetainedPrefillSPHC(
              sealed.hc_injection.encoding == WeightEncoding::FP32 ||
              (sealed.hc_injection.encoding == WeightEncoding::NativeQuantised &&
               sealed.hc_injection.quantised.codebook_id == 4));
+        const bool has_floating_hc =
+            (sealed.hc_down.encoding != WeightEncoding::NativeQuantised) ||
+            (sealed.hc_up.encoding != WeightEncoding::NativeQuantised) ||
+            (!sealed.hc_up_two_term);
+        const bool float_hc_ok =
+            has_floating_hc &&
+            (sealed.hc_down.encoding != WeightEncoding::NativeQuantised || sealed.hc_down.quantised.codebook_id == 19) &&
+            (sealed.hc_up.encoding != WeightEncoding::NativeQuantised || sealed.hc_up.quantised.codebook_id == 19) &&
+            inj_q8_ok &&
+            (sealed.hc_normalized_out != nullptr) &&
+            (sealed.hc_up.encoding == WeightEncoding::NativeQuantised || sealed.hc_read_logits_out != nullptr);
+        if (has_floating_hc && !float_hc_ok)
+            return hipErrorInvalidValue;
+
         const bool q8_fast =
+            !has_floating_hc &&
             (H <= 3072) &&
             (sealed.hc_down.quantised.codebook_id == 19) &&
             (sealed.hc_up.quantised.codebook_id == 19) &&
             inj_q8_ok &&
             (!inj_float16 || sealed.hc_normalized_out != nullptr);
+        const auto isQ4568 = [](const MatrixOperand &op) noexcept {
+            if (op.encoding != WeightEncoding::NativeQuantised)
+                return false;
+            const int cb = op.quantised.codebook_id;
+            return cb == 5 || cb == 7 || cb == 8 || cb == 19;
+        };
+        const bool inj_mix_ok =
+            (sealed.hc_injection.encoding == WeightEncoding::Absent ||
+             sealed.hc_injection.encoding == WeightEncoding::FP32 ||
+             sealed.hc_injection.encoding == WeightEncoding::FP16 ||
+             sealed.hc_injection.encoding == WeightEncoding::BF16 ||
+             isQ4568(sealed.hc_injection));
         const bool iq4nl_fast =
+            !has_floating_hc &&
             !qsa_contract && sealed.iq4nl_hc_fast &&
             (H <= 3072) && ((H & 63) == 0) &&
             (sealed.hc_down.quantised.codebook_id == 4) &&
             (sealed.hc_up.quantised.codebook_id == 4) &&
             inj_iq4nl_ok;
+        const bool mix_fast =
+            !has_floating_hc &&
+            (H <= 3072) && ((H & 63) == 0) &&
+            isQ4568(sealed.hc_down) &&
+            isQ4568(sealed.hc_up) &&
+            inj_mix_ok &&
+            (sealed.hc_normalized_out != nullptr) &&
+            (sealed.hc_read_logits_out != nullptr);
 
-        if (q8_fast)
+        if (float_hc_ok)
+        {
+            fn = detail::getSPHCFloatKernelFn(qsa_contract, short_chunk);
+        }
+        else if (q8_fast)
         {
             if (inj_float16)
             {
@@ -370,6 +410,10 @@ hipError_t prepareROCmRetainedPrefillSPHC(
         else if (iq4nl_fast)
         {
             fn = detail::getSPHCIQ4NLKernelFn(short_chunk);
+        }
+        else if (mix_fast)
+        {
+            fn = detail::getSPHCMixKernelFn(qsa_contract, short_chunk);
         }
         else
         {

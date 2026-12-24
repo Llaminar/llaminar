@@ -911,18 +911,27 @@ if(HAVE_ROCM)
         kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardQ5.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardQ65.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardQ4.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardMix.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardFloat.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardGen.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierGDN.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierGDNShardQ8.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierGDNShardQ5.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierGDNShardQ4.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierGDNShardMix.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierGDNShardFloat.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierGDNShardGen.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierQSA.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierQSAShardFast.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierQSAShardMix.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierQSAShardFloat.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierQSAShardGen.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFN.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNM1Qwen4.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNM1SingleQwen4.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNM1Qwen4FlexLow.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNM1Qwen4FlexMidA.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNM1Qwen4FlexMidB.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardQ40.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardQ45a.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardQ45b.hip
@@ -930,14 +939,22 @@ if(HAVE_ROCM)
         kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardIQa.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardIQb.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardIQc.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardFlexIQ12.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardFlexIQ23.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardFlexQ48.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardFloat.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardGen.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierHCHead.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCHeadShardFloat.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierMTPInputMix.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierMTPInputMixShardFloat.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillQSA.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillQSAShardQ8.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillQSAShardQ6.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillQSAShardQ5.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillQSAShardQ4.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillQSAShardMix.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillQSAShardFloat.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillQSAShardGen.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFN.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardQ45a.hip
@@ -953,8 +970,15 @@ if(HAVE_ROCM)
         kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardHomB1.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardHomB2.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardIQ1.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardFlexIQ12.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardFlexIQ23.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardFlexQ4.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardFlexQ58.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardFloat.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardGen.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillSPHC.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillSPHCShardMix.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillSPHCShardFloat.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillSPHCShardGen.hip
         kernels/rocm/qwen4exp/ROCmRetainedQSA.hip
         kernels/rocm/gemm/ROCmFastFullNativeHCFFNShard0.hip

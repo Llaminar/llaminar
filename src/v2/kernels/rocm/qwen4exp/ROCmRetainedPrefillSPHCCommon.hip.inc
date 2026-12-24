@@ -39,6 +39,8 @@ namespace detail
     const void *getSPHCGenKernelFn(bool qsa_contract, bool short_chunk) noexcept;
     const void *getSPHCIQ4NLKernelFn(bool short_chunk) noexcept;
     const void *getSPHCQ8FloatInjKernelFn(bool qsa_contract, bool short_chunk) noexcept;
+    const void *getSPHCFloatKernelFn(bool qsa_contract, bool short_chunk) noexcept;
+    const void *getSPHCMixKernelFn(bool qsa_contract, bool short_chunk) noexcept;
 } // namespace detail
 
 namespace

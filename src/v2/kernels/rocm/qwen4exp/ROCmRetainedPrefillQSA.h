@@ -60,6 +60,8 @@ namespace llaminar2::rocm::retained_prefill_qsa
         Q6Fast,
         Q5Fast,
         Q4Fast,
+        MixQ4568,
+        FloatMix,
         GeneralCompat,
     };
 
@@ -74,13 +76,21 @@ namespace llaminar2::rocm::retained_prefill_qsa
         bool query_fast_ok = true,
         bool inj_fast_ok = true) noexcept
     {
-        if (!inj_fast_ok || !key_fast_ok || !query_fast_ok ||
-            hc_down_cb != 19u || hc_up_cb != 19u || wq_cb != wk_cb || wq_cb != wv_cb)
+        if (!inj_fast_ok || !key_fast_ok || !query_fast_ok)
             return PrefillQSAPreCodebookMode::GeneralCompat;
-        if (wq_cb == 19u) return PrefillQSAPreCodebookMode::Q8Only;
-        if (wq_cb == 8u)  return PrefillQSAPreCodebookMode::Q6Fast;
-        if (wq_cb == 7u)  return PrefillQSAPreCodebookMode::Q5Fast;
-        if (wq_cb == 5u)  return PrefillQSAPreCodebookMode::Q4Fast;
+        if (hc_down_cb == 19u && hc_up_cb == 19u && wq_cb == wk_cb && wq_cb == wv_cb)
+        {
+            if (wq_cb == 19u) return PrefillQSAPreCodebookMode::Q8Only;
+            if (wq_cb == 8u)  return PrefillQSAPreCodebookMode::Q6Fast;
+            if (wq_cb == 7u)  return PrefillQSAPreCodebookMode::Q5Fast;
+            if (wq_cb == 5u)  return PrefillQSAPreCodebookMode::Q4Fast;
+        }
+        const auto isQ4568 = [](std::uint8_t cb) noexcept {
+            return cb == 5u || cb == 7u || cb == 8u || cb == 19u;
+        };
+        if (isQ4568(hc_down_cb) && isQ4568(hc_up_cb) &&
+            isQ4568(wq_cb) && isQ4568(wk_cb) && isQ4568(wv_cb))
+            return PrefillQSAPreCodebookMode::MixQ4568;
         return PrefillQSAPreCodebookMode::GeneralCompat;
     }
 
@@ -101,6 +111,7 @@ namespace llaminar2::rocm::retained_prefill_qsa
         Q6Fast,
         Q5Fast,
         Q4Fast,
+        FloatMix,
         GeneralCompat,
     };
 
@@ -157,7 +168,8 @@ namespace llaminar2::rocm::retained_prefill_qsa
         MatrixOperand hc_down{};                    ///< [R, 4H] NativeQuantised (all 18 codebooks).
         float *raw_down_out = nullptr;              ///< [M, R] FP32 raw down output.
         float *activated_down_out = nullptr;        ///< [M, R] FP32 /4-SiLU down output.
-        MatrixOperand hc_up{};                      ///< [4H, R] NativeQuantised (all 18 codebooks).
+        MatrixOperand hc_up{};                      ///< [4H, R] NativeQuantised (all 18 codebooks) or FP16/BF16/FP32.
+        bool hc_up_two_term = true;                 ///< True for TwoTermQ8 quantised hc_up; false for SingleQ8 / FloatingNative.
         float *read_logits_out = nullptr;           ///< [M, 4H] FP32 HC up logits.
         float *mixed_out = nullptr;                 ///< [M, H] FP32 branch-mixed attention input.
 

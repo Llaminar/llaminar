@@ -22,6 +22,7 @@ namespace llaminar2::rocm::grouped_verifier_qsa
 namespace detail
 {
     const void *getQSAPreVerifierKernelFast(int hcd, int hcu, int qkv) noexcept;
+    const void *getQSAPreVerifierKernelShardMix(int hcd, int hcu, int qkv) noexcept;
     const void *getQSAPostVerifierKernelFast(int wo) noexcept;
     const void *getQSAPreVerifierCompact8KernelFast(int qkv) noexcept;
     const void *getQSAPostVerifierCompact8KernelFast(int wo) noexcept;
@@ -35,6 +36,8 @@ namespace detail
     const void *getDenseFAM1PreVerifierKernelFast() noexcept;
     const void *getDenseFAM1WithInputMixVerifierKernelFast(bool inline_embedding_pp) noexcept;
     const void *getDenseFAM1PostVerifierKernelFast() noexcept;
+    const void *getQSAPreVerifierKernelFloat() noexcept;
+    const void *getQSAPostVerifierKernelFloat() noexcept;
     const void *getQSAPreVerifierKernelGen() noexcept;
     const void *getQSAPostVerifierKernelGen() noexcept;
 } // namespace detail
@@ -43,21 +46,39 @@ namespace
 {
     using namespace grouped_verifier;
 
+    constexpr bool isFloatingWeight(WeightEncoding enc) noexcept
+    {
+        return enc == WeightEncoding::FP16 || enc == WeightEncoding::BF16 || enc == WeightEncoding::FP32;
+    }
+
     const void *selectQSAPreKernel(const GroupedVerifierQSAPreInvocation &inv, bool &needs_iq) noexcept
     {
         needs_iq = false;
-        const bool aux_ok =
-            (inv.hc.injection.encoding != WeightEncoding::NativeQuantised ||
-             inv.hc.injection.quantised.codebook_id == 19) &&
-            (!inv.has_qsa_indexer ||
-             (inv.qsa_key.encoding != WeightEncoding::NativeQuantised &&
-              (!inv.has_query_proj || inv.qsa_query.encoding != WeightEncoding::NativeQuantised))) &&
-            inv.hc.hidden <= 20480;
+        const bool has_floating_main =
+            isFloatingWeight(inv.hc.hc_down.encoding) ||
+            isFloatingWeight(inv.hc.hc_up.encoding) ||
+            (!inv.hc.two_term_up) ||
+            isFloatingWeight(inv.wq.encoding) ||
+            isFloatingWeight(inv.wk.encoding) ||
+            isFloatingWeight(inv.wv.encoding) ||
+            (inv.has_mtp_input_mix && isFloatingWeight(inv.mtp_mix.fc.encoding));
+        if (has_floating_main)
+        {
+            needs_iq = true;
+            return detail::getQSAPreVerifierKernelFloat();
+        }
         const int hcd = inv.hc.hc_down.quantised.codebook_id;
         const int hcu = inv.hc.hc_up.quantised.codebook_id;
         const int q = inv.wq.quantised.codebook_id;
         const int k = inv.wk.quantised.codebook_id;
         const int v = inv.wv.quantised.codebook_id;
+        const bool aux_ok =
+            (inv.hc.injection.encoding != WeightEncoding::NativeQuantised ||
+             inv.hc.injection.quantised.codebook_id == hcd) &&
+            (!inv.has_qsa_indexer ||
+             (inv.qsa_key.encoding != WeightEncoding::NativeQuantised &&
+              (!inv.has_query_proj || inv.qsa_query.encoding != WeightEncoding::NativeQuantised))) &&
+            inv.hc.hidden <= 20480;
         const bool mtp_ok = !inv.has_mtp_input_mix ||
             (!inv.mtp_mix.inline_embedding_peer_push_enabled &&
              inv.mtp_mix.fc.encoding == WeightEncoding::NativeQuantised &&
@@ -65,6 +86,8 @@ namespace
         if (aux_ok && mtp_ok && q == k && k == v)
         {
             if (const void *fn = detail::getQSAPreVerifierKernelFast(hcd, hcu, q))
+                return fn;
+            if (const void *fn = detail::getQSAPreVerifierKernelShardMix(hcd, hcu, q))
                 return fn;
         }
         needs_iq = true;
@@ -74,6 +97,8 @@ namespace
     const void *selectQSAPostKernel(const GroupedVerifierQSAPostInvocation &inv, bool &needs_iq) noexcept
     {
         needs_iq = false;
+        if (isFloatingWeight(inv.wo.encoding))
+            return detail::getQSAPostVerifierKernelFloat();
         if (inv.feature_dim <= 20480)
         {
             if (const void *fn = detail::getQSAPostVerifierKernelFast(inv.wo.quantised.codebook_id))
@@ -189,7 +214,10 @@ hipError_t prepareROCmGroupedVerifierQSAPre(
          !invocation.mtp_mix.norm_hidden_out || !invocation.mtp_mix.embedding_in ||
          !invocation.mtp_mix.embedding_norm_gamma || !invocation.mtp_mix.norm_embedding_out ||
          !invocation.mtp_mix.projected_out ||
-         invocation.mtp_mix.fc.encoding != WeightEncoding::NativeQuantised))
+         (invocation.mtp_mix.fc.encoding != WeightEncoding::NativeQuantised &&
+          invocation.mtp_mix.fc.encoding != WeightEncoding::FP16 &&
+          invocation.mtp_mix.fc.encoding != WeightEncoding::BF16 &&
+          invocation.mtp_mix.fc.encoding != WeightEncoding::FP32)))
     {
         return hipErrorInvalidValue;
     }
@@ -218,15 +246,17 @@ hipError_t prepareROCmGroupedVerifierQSAPre(
     }
 
     bool uses_gen = (fn == detail::getQSAPreVerifierKernelGen());
+    const bool uses_float = (fn == detail::getQSAPreVerifierKernelFloat());
     GroupedVerifierQSAPreInvocation bound = invocation;
-    if (bound.hc.optional_read_logits_omittable && !uses_gen &&
+    if (bound.hc.optional_read_logits_omittable && !uses_gen && !uses_float &&
+        bound.hc.hc_up.encoding == WeightEncoding::NativeQuantised &&
         bound.hc.hc_up.quantised.codebook_id == 19 && (bound.hc.low_rank >> 5) <= 10)
     {
         bound.hc.read_logits_out = nullptr;
     }
 
     const bool dense_fa_m1_geometry_ok =
-        st == hipSuccess && arch_major == 9 && warp_size == 64 && cu_count == 60 &&
+        st == hipSuccess && !uses_float && arch_major == 9 && warp_size == 64 && cu_count == 60 &&
         bound.row_capacity == 1 && !bound.has_qsa_indexer &&
         bound.hc.hidden == 2560 && bound.hc.low_rank == 320 &&
         bound.hc.hc_down.quantised.codebook_id == 19 &&
@@ -249,7 +279,7 @@ hipError_t prepareROCmGroupedVerifierQSAPre(
           bound.local_q_heads == 12 && bound.wq.n == 6144));
 
     bool selected_compact1 = false;
-    if (st == hipSuccess && !uses_gen && arch_major == 9 && warp_size == 64 && cu_count == 60 &&
+    if (st == hipSuccess && !uses_gen && !uses_float && arch_major == 9 && warp_size == 64 && cu_count == 60 &&
         bound.row_capacity >= 9 && bound.row_capacity <= 16 &&
         bound.hc.hidden == 2560 && bound.hc.low_rank == 320 &&
         bound.hc.hc_down.quantised.codebook_id == 19 &&
@@ -268,7 +298,7 @@ hipError_t prepareROCmGroupedVerifierQSAPre(
         if (const void *compact16_fn = detail::getQSAPreVerifierCompact16KernelFast(bound.wq.quantised.codebook_id))
             fn = compact16_fn;
     }
-    else if (st == hipSuccess && !uses_gen && arch_major == 9 && warp_size == 64 && cu_count == 60 &&
+    else if (st == hipSuccess && !uses_gen && !uses_float && arch_major == 9 && warp_size == 64 && cu_count == 60 &&
         bound.row_capacity >= 2 && bound.row_capacity <= 8 &&
         bound.hc.hidden == 2048 && bound.hc.low_rank == 256 &&
         ((bound.local_q_heads == 4 && bound.local_kv_heads == 1 && bound.wq.n == 2048) ||
@@ -296,7 +326,7 @@ hipError_t prepareROCmGroupedVerifierQSAPre(
                 bound.wq.quantised.codebook_id, bound.local_q_heads))
             fn = compact_fn;
     }
-    else if (st == hipSuccess && !uses_gen && arch_major == 9 && warp_size == 64 && cu_count == 60 &&
+    else if (st == hipSuccess && !uses_gen && !uses_float && arch_major == 9 && warp_size == 64 && cu_count == 60 &&
         bound.row_capacity >= 2 && bound.row_capacity <= 8 &&
         bound.hc.hidden == 2560 && bound.hc.low_rank == 320 &&
         bound.hc.hc_down.quantised.codebook_id == 19 &&
@@ -330,7 +360,7 @@ hipError_t prepareROCmGroupedVerifierQSAPre(
             }
         }
     }
-    else if (st == hipSuccess && !uses_gen && arch_major == 9 && warp_size == 64 && cu_count == 60 &&
+    else if (st == hipSuccess && !uses_gen && !uses_float && arch_major == 9 && warp_size == 64 && cu_count == 60 &&
         bound.row_capacity == 1 &&
         ((bound.hc.hidden == 2560 && bound.hc.low_rank == 320 &&
           bound.local_q_heads == 6 && bound.local_kv_heads == 2 && bound.wq.n == 3072) ||
@@ -501,6 +531,7 @@ hipError_t prepareROCmGroupedVerifierQSAPost(
     if (st != hipSuccess) return st;
 
     const bool uses_gen = (fn == detail::getQSAPostVerifierKernelGen());
+    const bool uses_float = (fn == detail::getQSAPostVerifierKernelFloat());
     if (uses_gen)
     {
         llaminar2::kernels::warnGeneralCompatDispatch(
@@ -535,7 +566,7 @@ hipError_t prepareROCmGroupedVerifierQSAPost(
         st = hipErrorInvalidDevice;
     }
 
-    if (st == hipSuccess && !uses_gen && arch_major == 9 && warp_size == 64 && cu_count == 60 &&
+    if (st == hipSuccess && !uses_gen && !uses_float && arch_major == 9 && warp_size == 64 && cu_count == 60 &&
         invocation.row_capacity >= 9 && invocation.row_capacity <= 16 &&
         invocation.hidden == 2560 && invocation.feature_dim == 1536 &&
         invocation.wo.k_partitions == 16)
@@ -543,7 +574,7 @@ hipError_t prepareROCmGroupedVerifierQSAPost(
         if (const void *compact16_fn = detail::getQSAPostVerifierCompact16KernelFast(invocation.wo.quantised.codebook_id))
             fn = compact16_fn;
     }
-    else if (st == hipSuccess && !uses_gen && arch_major == 9 && warp_size == 64 && cu_count == 60 &&
+    else if (st == hipSuccess && !uses_gen && !uses_float && arch_major == 9 && warp_size == 64 && cu_count == 60 &&
         invocation.row_capacity >= 2 && invocation.row_capacity <= 8 &&
         invocation.hidden == 2048 && (invocation.feature_dim == 1024 || invocation.feature_dim == 4096) &&
         invocation.wo.k_partitions == 16)
@@ -552,7 +583,7 @@ hipError_t prepareROCmGroupedVerifierQSAPost(
                 invocation.wo.quantised.codebook_id, invocation.feature_dim))
             fn = compact_fn;
     }
-    else if (st == hipSuccess && !uses_gen && arch_major == 9 && warp_size == 64 && cu_count == 60 &&
+    else if (st == hipSuccess && !uses_gen && !uses_float && arch_major == 9 && warp_size == 64 && cu_count == 60 &&
         invocation.row_capacity >= 2 && invocation.row_capacity <= 8 &&
         invocation.hidden == 2560 && invocation.feature_dim > 0 && invocation.feature_dim <= 2560 &&
         invocation.wo.k_partitions >= 1 && invocation.wo.k_partitions <= 16)
@@ -560,7 +591,7 @@ hipError_t prepareROCmGroupedVerifierQSAPost(
         if (const void *compact_fn = detail::getQSAPostVerifierCompact8KernelFast(invocation.wo.quantised.codebook_id))
             fn = compact_fn;
     }
-    else if (st == hipSuccess && !uses_gen && arch_major == 9 && warp_size == 64 && cu_count == 60 &&
+    else if (st == hipSuccess && !uses_gen && !uses_float && arch_major == 9 && warp_size == 64 && cu_count == 60 &&
              invocation.row_capacity == 1 &&
              ((invocation.hidden == 2560 &&
                (invocation.feature_dim == 6144 || invocation.feature_dim == 3072 || invocation.feature_dim == 1536)) ||
@@ -573,11 +604,12 @@ hipError_t prepareROCmGroupedVerifierQSAPost(
         launch_threads = 1024;
         use_densefa_m1_post = true;
     }
-    else if (st == hipSuccess && !uses_gen && arch_major == 9 && warp_size == 64 && cu_count == 60 &&
+    else if (st == hipSuccess && !uses_gen && !uses_float && arch_major == 9 && warp_size == 64 && cu_count == 60 &&
              invocation.row_capacity == 1 && invocation.hidden == 2560 &&
              invocation.feature_dim == 1536 &&
              invocation.wo.quantised.codebook_id == 8 &&
-             invocation.wo.k_partitions == 16)
+             invocation.wo.k_partitions == 16 &&
+             !invocation.inline_out_peer_push_enabled)
     {
         fn = detail::getQSAPostVerifierCompact1Q6KKernelFast();
     }
@@ -632,7 +664,14 @@ hipError_t prepareROCmGroupedVerifierQSAPost(
         const auto &pp = bound.inline_out_peer_push;
         const std::size_t h_u = static_cast<std::size_t>(bound.hidden);
         const std::size_t min_blocks = (h_u + 1023u) >> 10u;
-        if (!use_densefa_m1_post || fn != detail::getDenseFAM1PostVerifierKernelFast() ||
+        const bool fn_supports_inline_pp =
+            (use_densefa_m1_post && fn == detail::getDenseFAM1PostVerifierKernelFast()) ||
+            (fn == detail::getQSAPostVerifierKernelFloat() && bound.hidden == 2048) ||
+            fn == detail::getQSAPostVerifierKernelFast(19) ||
+            fn == detail::getQSAPostVerifierKernelFast(8) ||
+            fn == detail::getQSAPostVerifierKernelFast(7) ||
+            fn == detail::getQSAPostVerifierKernelFast(5);
+        if (!fn_supports_inline_pp ||
             grid_blocks != static_cast<unsigned>(llaminar2::kROCmMI50Safe1WGPerCUPersistentGrid) ||
             launch_threads != 1024 ||
             bound.row_capacity != 1 || bound.live_rows != nullptr ||

@@ -22,6 +22,7 @@
 #include "execution/compute_stages/stages/GDNProjectionStage.h"
 #include "execution/compute_stages/stages/GDNRecurrenceStage.h"
 #include "execution/compute_stages/stages/GEMMStage.h"
+#include "execution/compute_stages/stages/GatedRMSNormStage.h"
 #include "execution/compute_stages/stages/ShortConv1dStage.h"
 #include "execution/compute_stages/stages/qwen4exp/PrefillSPHCContract.h"
 #include "execution/compute_stages/stages/qwen4exp/Qwen4ExpHyperconnectionBuilder.h"
@@ -148,12 +149,17 @@ namespace
         Qwen4ExpPrimitiveStage::BranchRMSNorm branch_norm;
         std::optional<GEMMStage::Params> injection;
         GEMMStage::Params hc_down;
+        std::optional<Qwen4ExpPrimitiveStage::ResidualDown> hc_activation;
         GEMMStage::Params hc_up;
         Qwen4ExpPrimitiveStage::ResidualRead read;
         GDNProjectionStage::Params gdn_proj;
         ShortConv1dStage::Params conv;
         GDNRecurrenceStage::Params rec;
         GEMMStage::Params out_proj;
+        const ITensor *ssm_norm_gamma = nullptr;
+        float ssm_norm_eps = 1e-6f;
+        bool ssm_norm_subtract_one = false;
+        GatedNormActivation ssm_norm_activation = GatedNormActivation::Sigmoid;
         bool reserve_coresidency = false;
     };
 
@@ -245,6 +251,11 @@ namespace
                     addOutput(decl_.hc_up.hc_residual_down->activated,
                         decl_.hc_up.hc_residual_down->buffer, M * R);
                 }
+                else if (decl_.hc_activation)
+                {
+                    addOutput(decl_.hc_activation->output.tensor,
+                        decl_.hc_activation->output.buffer, M * R);
+                }
                 addOutput(dynamic_cast<TensorBase *>(decl_.hc_up.C), *decl_.hc_up.c_buffer_id, M * 4u * H);
                 addOutput(decl_.read.output.tensor, decl_.read.output.buffer, M * H);
             }
@@ -269,7 +280,7 @@ namespace
             if (decl_.conv.bias) weights_.push_back(const_cast<ITensor *>(decl_.conv.bias));
             weights_.push_back(const_cast<ITensor *>(decl_.rec.A_log));
             weights_.push_back(const_cast<ITensor *>(decl_.rec.dt_bias));
-            weights_.push_back(const_cast<ITensor *>(decl_.out_proj.gated_norm->gamma));
+            weights_.push_back(const_cast<ITensor *>(decl_.ssm_norm_gamma));
         }
 
         ComputeStageType type() const override { return ComputeStageType::GDN_PROJECTION; }
@@ -442,21 +453,32 @@ namespace
                 inv.injection_out = mptr(decl_.injection->C);
             }
 
-            require(exportOperand(eng_down_, decl_.low_rank, 4 * decl_.hidden, false, inv.hc_down),
+            require(exportOperand(eng_down_, decl_.low_rank, 4 * decl_.hidden, true, inv.hc_down),
                 "RetainedROCmPrefillGDN unsupported HC down weight encoding");
-            // HC down raw/activated FP32 buffers are internal to the lowered megakernel (consumed via
-            // two-term Q8 scratch in Phase 3); skip unread FP32 HBM stores during Phase 2b.
-            inv.raw_down_out = nullptr;
-            inv.activated_down_out = nullptr;
-
-            require(exportOperand(eng_up_, 4 * decl_.hidden, decl_.low_rank, false, inv.hc_up),
+            require(exportOperand(eng_up_, 4 * decl_.hidden, decl_.low_rank, true, inv.hc_up),
                 "RetainedROCmPrefillGDN unsupported HC up weight encoding");
+            inv.hc_up_two_term = decl_.hc_up.hc_residual_down.has_value() &&
+                (inv.hc_up.encoding == native::WeightEncoding::NativeQuantised);
+            if (inv.hc_up_two_term)
+            {
+                // HC down raw/activated FP32 buffers are internal to the lowered megakernel (consumed via
+                // two-term Q8 scratch in Phase 3); skip unread FP32 HBM stores during Phase 2b.
+                inv.raw_down_out = nullptr;
+                inv.activated_down_out = nullptr;
+            }
+            else
+            {
+                inv.raw_down_out = mptr(decl_.hc_down.C);
+                inv.activated_down_out = decl_.hc_activation
+                    ? mptr(decl_.hc_activation->output.tensor)
+                    : (decl_.hc_up.hc_residual_down ? mptr(decl_.hc_up.hc_residual_down->activated) : inv.raw_down_out);
+            }
             inv.read_logits_out = mptr(decl_.hc_up.C);
             inv.mixed_out = mptr(decl_.read.output.tensor);
 
-            require(exportOperand(eng_qkv_, decl_.gdn_proj.n_qkv, decl_.hidden, false, inv.w_qkv),
+            require(exportOperand(eng_qkv_, decl_.gdn_proj.n_qkv, decl_.hidden, true, inv.w_qkv),
                 "RetainedROCmPrefillGDN unsupported GDN QKV weight encoding");
-            require(exportOperand(eng_z_, decl_.gdn_proj.n_z, decl_.hidden, false, inv.w_z),
+            require(exportOperand(eng_z_, decl_.gdn_proj.n_z, decl_.hidden, true, inv.w_z),
                 "RetainedROCmPrefillGDN unsupported GDN Z weight encoding");
             require(exportOperand(eng_a_, decl_.gdn_proj.n_a, decl_.hidden, true, inv.w_a),
                 "RetainedROCmPrefillGDN unsupported GDN alpha weight encoding");
@@ -475,20 +497,21 @@ namespace
             inv.dt_bias = fptr(decl_.rec.dt_bias);
             inv.recurrence_state = rec_state_;
             inv.attn_output = mptr(decl_.rec.output);
-            inv.ssm_norm_gamma = fptr(decl_.out_proj.gated_norm->gamma);
-            inv.ssm_norm_eps = decl_.out_proj.gated_norm->parameters.eps;
-            inv.ssm_norm_subtract_one = decl_.out_proj.gated_norm->parameters.subtract_one;
-            inv.ssm_norm_activation = decl_.out_proj.gated_norm->parameters.activation;
+            inv.ssm_norm_gamma = fptr(decl_.ssm_norm_gamma);
+            inv.ssm_norm_eps = decl_.ssm_norm_eps;
+            inv.ssm_norm_subtract_one = decl_.ssm_norm_subtract_one;
+            inv.ssm_norm_activation = decl_.ssm_norm_activation;
             inv.n_k_heads = decl_.rec.n_k_heads;
             inv.n_v_heads = decl_.rec.n_heads;
             inv.global_v_offset = decl_.rec.global_v_head_offset;
             inv.use_qk_l2norm = decl_.rec.use_qk_l2norm;
-            // rec.output (attn_output) is strictly internal to this lowered GDN megakernel region:
-            // fuse WY output + GatedRMSNorm + SingleQ8 in-register and skip 340 MB of unread attn_output HBM traffic.
-            inv.skip_attn_output_store = true;
 
-            require(exportOperand(eng_out_, decl_.hidden, decl_.gdn_proj.n_z, false, inv.ssm_out),
+            require(exportOperand(eng_out_, decl_.hidden, decl_.gdn_proj.n_z, true, inv.ssm_out),
                 "RetainedROCmPrefillGDN unsupported GDN ssm_out weight encoding");
+            // rec.output (attn_output) is strictly internal to this lowered GDN megakernel region:
+            // fuse WY output + GatedRMSNorm + SingleQ8 in-register when ssm_out is NativeQuantised;
+            // retain FP32 attn_output when ssm_out is floating (BF16/FP16/FP32).
+            inv.skip_attn_output_store = (inv.ssm_out.encoding == native::WeightEncoding::NativeQuantised);
             inv.attn_proj_out = mptr(decl_.out_proj.C);
 
             inv.scratch = scratch_->data();
@@ -564,10 +587,16 @@ namespace
                 mix(reinterpret_cast<std::uintptr_t>(inv.conv_state));
                 mix(reinterpret_cast<std::uintptr_t>(inv.recurrence_state));
                 mix(reinterpret_cast<std::uintptr_t>(inv.hc_down.quantised.payload));
+                mix(reinterpret_cast<std::uintptr_t>(inv.hc_down.floating_weights));
                 mix(reinterpret_cast<std::uintptr_t>(inv.hc_up.quantised.payload));
+                mix(reinterpret_cast<std::uintptr_t>(inv.hc_up.floating_weights));
                 mix(reinterpret_cast<std::uintptr_t>(inv.w_qkv.quantised.payload));
+                mix(reinterpret_cast<std::uintptr_t>(inv.w_qkv.floating_weights));
                 mix(reinterpret_cast<std::uintptr_t>(inv.w_z.quantised.payload));
+                mix(reinterpret_cast<std::uintptr_t>(inv.w_z.floating_weights));
                 mix(reinterpret_cast<std::uintptr_t>(inv.ssm_out.quantised.payload));
+                mix(reinterpret_cast<std::uintptr_t>(inv.ssm_out.floating_weights));
+                mix(inv.hc_up_two_term ? 1ull : 0ull);
                 mix(inv.skip_attn_output_store ? 1ull : 0ull);
                 for (const auto &in : inputs_) mix(reinterpret_cast<std::uintptr_t>(in.tensor->gpu_data_ptr()));
                 for (const auto &out : outputs_) mix(reinterpret_cast<std::uintptr_t>(out.tensor->gpu_data_ptr()));
@@ -677,6 +706,125 @@ namespace
         }
         return false;
     }
+    struct PrefillGDNHCReadRegion
+    {
+        std::string previous_write;
+        std::string branch_norm;
+        std::string down;
+        std::string activation;
+        std::string up;
+        std::string read;
+        std::string injection;
+    };
+
+    /** @brief Discover a participant-local prefill HC read region supporting both TwoTermQ8 and FloatingNative read_activation. */
+    bool discoverPrefillGDNHCReadRegion(
+        const ComputeGraph &graph,
+        const std::string &previous_write,
+        const std::string &read_name,
+        PrefillGDNHCReadRegion &out)
+    {
+        using Primitive = Qwen4ExpPrimitiveStage;
+        const auto *read_node = graph.getNode(read_name);
+        const auto *read_prim = read_node ? dynamic_cast<const Primitive *>(read_node->stage.get()) : nullptr;
+        const auto *read_op = read_prim ? std::get_if<Primitive::ResidualRead>(&read_prim->getParams().operation) : nullptr;
+        if (!read_op) return false;
+
+        std::string norm_name, up_name, act_name, down_name, inj_name;
+        const Primitive *norm_prim = nullptr;
+        const GEMMStage *up_stage = nullptr;
+        const Primitive *act_prim = nullptr;
+        const GEMMStage *down_stage = nullptr;
+        for (const auto &dep : read_node->dependencies)
+        {
+            const auto *node = graph.getNode(dep);
+            if (!node) continue;
+            if (const auto *prim = dynamic_cast<const Primitive *>(node->stage.get()))
+            {
+                if (const auto *n = std::get_if<Primitive::BranchRMSNorm>(&prim->getParams().operation);
+                    n && n->output.tensor == read_op->normalized.tensor &&
+                    n->output.buffer == read_op->normalized.buffer)
+                {
+                    if (norm_prim) return false;
+                    norm_prim = prim;
+                    norm_name = dep;
+                }
+            }
+            if (const auto *gemm = dynamic_cast<const GEMMStage *>(node->stage.get());
+                gemm && gemm->getParams().C == read_op->gateLogits.tensor)
+            {
+                if (up_stage) return false;
+                up_stage = gemm;
+                up_name = dep;
+            }
+        }
+        if (!norm_prim || !up_stage) return false;
+        const auto *up_node = graph.getNode(up_name);
+        for (const auto &dep : up_node->dependencies)
+        {
+            const auto *node = graph.getNode(dep);
+            if (!node) continue;
+            if (const auto *gemm = dynamic_cast<const GEMMStage *>(node->stage.get());
+                gemm && gemm->getParams().C == up_stage->getParams().A)
+            {
+                if (down_stage || act_prim) return false;
+                down_stage = gemm;
+                down_name = dep;
+            }
+            else if (const auto *prim = dynamic_cast<const Primitive *>(node->stage.get()))
+            {
+                if (const auto *rd = std::get_if<Primitive::ResidualDown>(&prim->getParams().operation);
+                    rd && rd->output.tensor == up_stage->getParams().A)
+                {
+                    if (down_stage || act_prim) return false;
+                    act_prim = prim;
+                    act_name = dep;
+                }
+            }
+        }
+        if (act_prim)
+        {
+            const auto &rd = std::get<Primitive::ResidualDown>(act_prim->getParams().operation);
+            const auto *act_node = graph.getNode(act_name);
+            for (const auto &dep : act_node->dependencies)
+            {
+                const auto *node = graph.getNode(dep);
+                const auto *gemm = node ? dynamic_cast<const GEMMStage *>(node->stage.get()) : nullptr;
+                if (gemm && gemm->getParams().C == rd.input.tensor)
+                {
+                    if (down_stage) return false;
+                    down_stage = gemm;
+                    down_name = dep;
+                }
+            }
+        }
+        if (!down_stage) return false;
+
+        const auto &dp = down_stage->getParams();
+        const auto &up_p = up_stage->getParams();
+        if (dp.force_decode_equivalent_verifier_prefill || up_p.force_decode_equivalent_verifier_prefill ||
+            dp.request_rows || up_p.request_rows ||
+            dp.hc_short_k_read || up_p.hc_short_k_read ||
+            dp.gated_norm || up_p.gated_norm)
+            return false;
+
+        const auto &norm_op = std::get<Primitive::BranchRMSNorm>(norm_prim->getParams().operation);
+        for (const auto &name : graph.getExecutionOrder())
+        {
+            const auto *node = graph.getNode(name);
+            const auto *gemm = node ? dynamic_cast<const GEMMStage *>(node->stage.get()) : nullptr;
+            if (!gemm || gemm == down_stage || gemm == up_stage) continue;
+            const auto &gp = gemm->getParams();
+            if (gp.A == norm_op.output.tensor && gp.n == 4 && gp.k == 4 * norm_op.hidden &&
+                std::find(node->dependencies.begin(), node->dependencies.end(), norm_name) != node->dependencies.end())
+            {
+                if (!inj_name.empty()) return false;
+                inj_name = name;
+            }
+        }
+        out = {previous_write, norm_name, down_name, act_name, up_name, read_name, inj_name};
+        return true;
+    }
 } // namespace
 
 bool lowerRetainedROCmPrefillGDN(
@@ -722,18 +870,9 @@ bool lowerRetainedROCmPrefillGDN(
     const auto *boundary_prim = boundary ? dynamic_cast<const Primitive *>(boundary->stage.get()) : nullptr;
     const auto *boundary_write = boundary_prim
         ? std::get_if<Primitive::ResidualWrite>(&boundary_prim->getParams().operation) : nullptr;
-    const auto inj_policy = Qwen4ExpHCInjectionOwnership::DiscoverInRegion;
-
-    Qwen4ExpFullNativeHCRegion region;
-    try
-    {
-        region = Qwen4ExpHyperconnectionBuilder::describeFullNativeReadRegion(
-            graph, previousInputBoundary, read_name, inj_policy);
-    }
-    catch (...)
-    {
+    PrefillGDNHCReadRegion region;
+    if (!discoverPrefillGDNHCReadRegion(graph, previousInputBoundary, read_name, region))
         return false;
-    }
 
     const auto *norm_node = graph.getNode(region.branch_norm);
     const auto *down_node = graph.getNode(region.down);
@@ -753,10 +892,23 @@ bool lowerRetainedROCmPrefillGDN(
     const auto &dp = down_stage->getParams();
     const auto &up = up_stage->getParams();
 
-    // Must use TwoTermQ8 HC-up (fused /4-SiLU + 2-term Q8 publication) and match row_capacity
+    std::optional<Primitive::ResidualDown> hc_act_op;
+    if (!region.activation.empty())
+    {
+        const auto *act_node = graph.getNode(region.activation);
+        const auto *act_stage = act_node ? dynamic_cast<const Primitive *>(act_node->stage.get()) : nullptr;
+        const auto *rd = act_stage ? std::get_if<Primitive::ResidualDown>(&act_stage->getParams().operation) : nullptr;
+        if (!rd || rd->lowRank != dp.n || rd->input.byteOffset != 0 || rd->output.byteOffset != 0)
+            return false;
+        hc_act_op = *rd;
+    }
+
+    const bool two_term_up =
+        (up.quantized_operand_precision == QuantizedActivationOperandPrecision::TwoTermQ8 &&
+         up.hc_residual_down.has_value());
+    const bool activation_up = (!up.hc_residual_down.has_value() && hc_act_op.has_value());
     if (norm_stage->getParams().rows.capacity != pp.m ||
-        up.quantized_operand_precision != QuantizedActivationOperandPrecision::TwoTermQ8 ||
-        !up.hc_residual_down.has_value() ||
+        (!two_term_up && !activation_up) ||
         dp.m != pp.m || up.m != pp.m || dp.n <= 0 || (dp.n % 32) != 0 ||
         dp.k != 4 * pp.k || up.n != 4 * pp.k || up.k != dp.n ||
         !dp.C || !dp.c_buffer_id || !up.C || !up.c_buffer_id ||
@@ -817,12 +969,21 @@ bool lowerRetainedROCmPrefillGDN(
         region.injection.clear();
     }
 
-    // Discover closed downstream chain: gdn_proj -> short_conv -> gdn_recurrence -> gdn_out_proj
+    // Discover closed downstream chain: gdn_proj -> short_conv -> gdn_recurrence -> [gated_rmsnorm] -> gdn_out_proj
+    // Note: gdn_proj may also have direct edges to gdn_recurrence (a/b), gated_rmsnorm (z), and gdn_out_proj (z).
     const auto proj_consumers = graph.directConsumersOf(gdnProjectionName);
-    if (proj_consumers.size() != 1) return false;
-    const std::string conv_name = proj_consumers[0];
-    const auto *conv_node = graph.getNode(conv_name);
-    const auto *conv_stage = conv_node ? dynamic_cast<const ShortConv1dStage *>(conv_node->stage.get()) : nullptr;
+    std::string conv_name;
+    const ShortConv1dStage *conv_stage = nullptr;
+    for (const auto &c : proj_consumers)
+    {
+        const auto *node = graph.getNode(c);
+        if (const auto *s = node ? dynamic_cast<const ShortConv1dStage *>(node->stage.get()) : nullptr)
+        {
+            if (conv_stage) return false;
+            conv_stage = s;
+            conv_name = c;
+        }
+    }
     if (!conv_stage) return false;
 
     const auto conv_consumers = graph.directConsumersOf(conv_name);
@@ -834,21 +995,80 @@ bool lowerRetainedROCmPrefillGDN(
 
     const auto rec_consumers = graph.directConsumersOf(rec_name);
     if (rec_consumers.size() != 1) return false;
-    const std::string out_proj_name = rec_consumers[0];
-    const auto *out_node = graph.getNode(out_proj_name);
-    const auto *out_stage = out_node ? dynamic_cast<const GEMMStage *>(out_node->stage.get()) : nullptr;
+    std::string gated_norm_name;
+    const GatedRMSNormStage *gnorm_stage = nullptr;
+    std::string out_proj_name;
+    const ComputeNode *out_node = nullptr;
+    const GEMMStage *out_stage = nullptr;
+    {
+        const auto *first_node = graph.getNode(rec_consumers[0]);
+        if (first_node && dynamic_cast<const GatedRMSNormStage *>(first_node->stage.get()))
+        {
+            gated_norm_name = rec_consumers[0];
+            gnorm_stage = dynamic_cast<const GatedRMSNormStage *>(first_node->stage.get());
+            const auto gn_consumers = graph.directConsumersOf(gated_norm_name);
+            if (gn_consumers.size() != 1) return false;
+            out_proj_name = gn_consumers[0];
+            out_node = graph.getNode(out_proj_name);
+            out_stage = out_node ? dynamic_cast<const GEMMStage *>(out_node->stage.get()) : nullptr;
+        }
+        else
+        {
+            out_proj_name = rec_consumers[0];
+            out_node = first_node;
+            out_stage = out_node ? dynamic_cast<const GEMMStage *>(out_node->stage.get()) : nullptr;
+        }
+    }
     if (!out_stage) return false;
+
+    for (const auto &c : proj_consumers)
+    {
+        if (c != conv_name && c != rec_name && c != gated_norm_name && c != out_proj_name)
+            return false;
+    }
 
     const bool out_deps_closed = std::all_of(
         out_node->dependencies.begin(), out_node->dependencies.end(),
         [&](const std::string &dep) {
-            return dep == gdnProjectionName || dep == conv_name || dep == rec_name;
+            return dep == gdnProjectionName || dep == conv_name || dep == rec_name ||
+                   (!gated_norm_name.empty() && dep == gated_norm_name);
         });
     if (!out_deps_closed) return false;
 
     const auto &cp = conv_stage->getParams();
     const auto &rp = rec_stage->getParams();
     const auto &op = out_stage->getParams();
+    const ITensor *ssm_norm_gamma = nullptr;
+    float ssm_norm_eps = 1e-6f;
+    bool ssm_norm_subtract_one = false;
+    GatedNormActivation ssm_norm_activation = GatedNormActivation::Sigmoid;
+    if (gnorm_stage)
+    {
+        const auto &gp = gnorm_stage->getParams();
+        if (gp.device_id != pp.device_id || gp.seq_len != pp.m || gp.feature_dim != pp.n_z ||
+            gp.norm_dim != 128 || gp.input != rp.output || gp.output != rp.output ||
+            gp.gate != pp.output_z || !gp.gamma || op.gated_norm.has_value())
+        {
+            return false;
+        }
+        ssm_norm_gamma = gp.gamma;
+        ssm_norm_eps = gp.eps;
+        ssm_norm_subtract_one = gp.subtract_one;
+        ssm_norm_activation = gp.gate_activation;
+    }
+    else
+    {
+        if (!op.gated_norm.has_value() || op.gated_norm->gate != pp.output_z ||
+            !op.gated_norm->gamma || op.gated_norm->parameters.norm_dim != 128 ||
+            op.gated_norm->parameters.gamma_period != 128)
+        {
+            return false;
+        }
+        ssm_norm_gamma = op.gated_norm->gamma;
+        ssm_norm_eps = op.gated_norm->parameters.eps;
+        ssm_norm_subtract_one = op.gated_norm->parameters.subtract_one;
+        ssm_norm_activation = op.gated_norm->parameters.activation;
+    }
     if (cp.device_id != pp.device_id || rp.device_id != pp.device_id || op.device_id != pp.device_id ||
         cp.seq_len != pp.m || cp.request_count != 1 || cp.kernel_size != 4 ||
         cp.channels != pp.n_qkv || (pp.n_qkv & 7) != 0 ||
@@ -869,23 +1089,19 @@ bool lowerRetainedROCmPrefillGDN(
         op.m != pp.m || op.n != pp.k || op.k != pp.n_z ||
         op.A != rp.output || !op.B || !op.C || !op.c_buffer_id ||
         op.bias != nullptr || op.bias_tensor != nullptr ||
-        op.alpha != 1.0f || op.beta != 0.0f ||
-        !op.gated_norm.has_value() || op.gated_norm->gate != pp.output_z ||
-        !op.gated_norm->gamma ||
-        op.gated_norm->parameters.norm_dim != 128 ||
-        op.gated_norm->parameters.gamma_period != 128)
+        op.alpha != 1.0f || op.beta != 0.0f)
     {
         return false;
     }
 
-    // Verify all weight matrices are supported (all 18 NativeQuantised codebooks + FP16/BF16/FP32 for alpha/beta)
-    if (!isEngineSupported(dp.prepared_store, dp.prepared_ref, pp.device_id, dp.n, dp.k, false) ||
-        !isEngineSupported(up.prepared_store, up.prepared_ref, pp.device_id, up.n, up.k, false) ||
-        !isEngineSupported(pp.prepared_store, pp.prepared_ref_qkv, pp.device_id, pp.n_qkv, pp.k, false) ||
-        !isEngineSupported(pp.prepared_store, pp.prepared_ref_z, pp.device_id, pp.n_z, pp.k, false) ||
+    // Verify all weight matrices are supported (all 18 NativeQuantised codebooks + BF16/FP16/FP32)
+    if (!isEngineSupported(dp.prepared_store, dp.prepared_ref, pp.device_id, dp.n, dp.k, true) ||
+        !isEngineSupported(up.prepared_store, up.prepared_ref, pp.device_id, up.n, up.k, true) ||
+        !isEngineSupported(pp.prepared_store, pp.prepared_ref_qkv, pp.device_id, pp.n_qkv, pp.k, true) ||
+        !isEngineSupported(pp.prepared_store, pp.prepared_ref_z, pp.device_id, pp.n_z, pp.k, true) ||
         !isEngineSupported(pp.prepared_store, pp.prepared_ref_a, pp.device_id, pp.n_a, pp.k, true) ||
         !isEngineSupported(pp.prepared_store, pp.prepared_ref_b, pp.device_id, pp.n_b, pp.k, true) ||
-        !isEngineSupported(op.prepared_store, op.prepared_ref, pp.device_id, op.n, op.k, false))
+        !isEngineSupported(op.prepared_store, op.prepared_ref, pp.device_id, op.n, op.k, true))
     {
         return false;
     }
@@ -901,12 +1117,17 @@ bool lowerRetainedROCmPrefillGDN(
         .branch_norm = *norm_op,
         .injection = std::move(inj_params),
         .hc_down = dp,
+        .hc_activation = std::move(hc_act_op),
         .hc_up = up,
         .read = *read_op,
         .gdn_proj = pp,
         .conv = cp,
         .rec = rp,
         .out_proj = op,
+        .ssm_norm_gamma = ssm_norm_gamma,
+        .ssm_norm_eps = ssm_norm_eps,
+        .ssm_norm_subtract_one = ssm_norm_subtract_one,
+        .ssm_norm_activation = ssm_norm_activation,
         .reserve_coresidency = reserveCoresidency,
     };
 
@@ -916,12 +1137,14 @@ bool lowerRetainedROCmPrefillGDN(
     if (!region.previous_write.empty()) members.push_back(composer.ref(region.previous_write));
     members.push_back(composer.ref(region.branch_norm));
     members.push_back(composer.ref(region.down));
+    if (!region.activation.empty()) members.push_back(composer.ref(region.activation));
     members.push_back(composer.ref(region.up));
     members.push_back(composer.ref(region.read));
     if (!region.injection.empty()) members.push_back(composer.ref(region.injection));
     members.push_back(composer.ref(gdnProjectionName));
     members.push_back(composer.ref(conv_name));
     members.push_back(composer.ref(rec_name));
+    if (!gated_norm_name.empty()) members.push_back(composer.ref(gated_norm_name));
     const GraphNodeRef replacement_terminal = composer.ref(out_proj_name);
     members.push_back(replacement_terminal);
 
