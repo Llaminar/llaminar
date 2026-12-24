@@ -156,7 +156,12 @@ pool.
   host they hold under random traffic (`V2_Unit_PagedKVFeasibilityRules`). The
   captured CUDA step compiles for `sm_121` and has to equal the host state byte
   for byte (`V2_Integration_CUDAPagedKVFeasibility`); it has not run on a GPU.
-  ROCm is missing. Without conditional nodes it needs the ticket of §10.2.
+  A HIP graph cannot change its launches. There the device plans the step and
+  names the retained graph to submit in a ticket (§10.2), and lets that graph work
+  once (`V2_Integration_ROCmPagedKVFeasibility`, not built or run yet). Both use
+  the same rules and kernel bodies. The small pool needs one graph for each of 328
+  combinations of two grid sizes. Serving therefore needs grids that follow from
+  few live numbers, or the catalogue grows with their product.
 - **5.1** Device-owned pool, tables and grants; paged append and attention for
   every codec; captured serving with output windows; the clarifying sentence
   on the host boundary in `AGENTS.md` and the architecture instruction, and a

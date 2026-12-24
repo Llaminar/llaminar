@@ -2,7 +2,10 @@
  * @file Test__PagedKVFeasibilityRules.cpp
  * @brief The rules that the native page pool proof runs inside a captured graph, on the host.
  */
+#include "../../../integration/backends/PagedKVTicket.h"
 #include "../../../integration/backends/PagedKVTraffic.h"
+
+#include <cstring>
 
 using namespace llaminar2::test::paged_kv;
 
@@ -66,4 +69,43 @@ TEST(PagedKVFeasibilityRules, YoungerRequestsDoNotOvertake)
     EXPECT_EQ(state.held, 1);
     EXPECT_EQ(state.row_count, 0);
     EXPECT_EQ(state.free_count, 1);
+}
+
+/** @test Every step has a retained graph, and only that graph runs, once. */
+TEST(PagedKVFeasibilityRules, TicketsNameOneRetainedGraphOnce)
+{
+    const auto shapes = catalogue();
+    EXPECT_EQ(shapes.size(), 328u);
+    std::set<Shape> used;
+    for (unsigned seed = 1; seed <= 50; ++seed)
+    {
+        SCOPED_TRACE(seed);
+        State state;
+        startPool(state, seed);
+        Traffic traffic(seed);
+        Gate gate{.generation = seed, .step = 0, .open = 0, .accepted = 0, .refused = 0};
+        for (std::uint32_t step = 1; step <= 200; ++step)
+        {
+            Ticket ticket{}, second{};
+            const Ingress commands = traffic.next(state);
+            ASSERT_TRUE(choose(state, commands, gate, ticket));
+            ASSERT_EQ(ticket.generation, seed);
+            ASSERT_EQ(ticket.step, step);
+            ASSERT_TRUE(std::binary_search(shapes.begin(), shapes.end(), ticket.shape));
+            used.insert(ticket.shape);
+            const State planned = state;
+            ASSERT_FALSE(choose(state, commands, gate, second)) << "a planned step has to run first";
+            ASSERT_EQ(second.magic, 0u);
+            enter(state, gate, {ticket.shape.appends, ticket.shape.rows + 1});
+            ASSERT_FALSE(gate.accepted);
+            ASSERT_EQ(std::memcmp(&planned, &state, sizeof(state)), 0);
+            enter(state, gate, ticket.shape);
+            ASSERT_TRUE(gate.accepted);
+            commit(state);
+            enter(state, gate, ticket.shape);
+            ASSERT_FALSE(gate.accepted) << "the same graph again";
+            ASSERT_EQ(gate.refused, step * 3);
+        }
+    }
+    EXPECT_GT(used.size(), shapes.size() / 3);
 }

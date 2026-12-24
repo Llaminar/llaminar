@@ -30566,6 +30566,24 @@ if(HAVE_ROCM)
         MPI_PROCS 1 NO_MODELS TIMEOUT 30)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PipelineVerifierAdmissionStream_ROCm)
 
+    # The same page pool where graphs have fixed grids: the device plans a step
+    # and its ticket names the retained graph that runs it.
+    set_source_files_properties(integration/backends/ROCmPagedKVFeasibility.hip PROPERTIES LANGUAGE HIP)
+    add_executable(v2_integration_rocm_paged_kv_feasibility integration/backends/Test__ROCmPagedKVFeasibility.cpp
+        integration/backends/ROCmPagedKVFeasibility.hip)
+    if(LLAMINAR_SHARED_CORE)
+        target_link_libraries(v2_integration_rocm_paged_kv_feasibility PRIVATE llaminar2_core GTest::gtest GTest::gtest_main)
+    else()
+        target_link_libraries(v2_integration_rocm_paged_kv_feasibility PRIVATE
+            -Wl,--start-group llaminar2_core -Wl,--whole-archive rocm_backend -Wl,--no-whole-archive -Wl,--end-group
+            GTest::gtest GTest::gtest_main)
+    endif()
+    add_v2_test(V2_Integration_ROCmPagedKVFeasibility
+        COMMAND $<TARGET_FILE:v2_integration_rocm_paged_kv_feasibility>
+        LABELS "V2;Integration;ProductionTestPreflight;ROCm;GraphCapture;Serving;PagedKV;Replay;Regression"
+        MPI_PROCS 1 NO_MODELS TIMEOUT 120)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ROCmPagedKVFeasibility)
+
     set_source_files_properties(
         integration/backends/rocm/Test__HIPMultiStreamGraphReplayLifetime.hip
         PROPERTIES LANGUAGE HIP

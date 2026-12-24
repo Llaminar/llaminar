@@ -6,10 +6,8 @@
  * append and attention kernels their live grids. Every block that is launched
  * has work and counts itself, so a grid sized to capacity cannot pass.
  */
-#include "PagedKVFeasibility.h"
+#include "PagedKVStepKernels.inl"
 #include "backends/cuda/CUDADeferredKernelLaunch.h"
-
-#include <cfloat>
 
 using namespace llaminar2::test::paged_kv;
 
@@ -32,54 +30,12 @@ __global__ void beginStep(cudaGraphDeviceNode_t append, cudaGraphDeviceNode_t at
     state->launch_error = static_cast<std::uint32_t>(status);
 }
 
-/** @brief One block writes the new rows of one page; one thread is one coordinate. */
-__global__ void appendRows(State *state, float *frames)
-{
-    const AppendTask task = state->append_tasks[blockIdx.x];
-    const Record &record = state->records[task.record];
-    float *page = frames + static_cast<std::size_t>(record.pages[task.page]) * kFrameFloats;
-    for (int row = task.first; row < task.first + task.rows; ++row)
-    {
-        const int at = (row % kPageRows) * kWidth + threadIdx.x;
-        page[at] = element(record.request, row, threadIdx.x);
-        page[kPageRows * kWidth + at] = element(record.request, row, kWidth + threadIdx.x);
-    }
-    if (!threadIdx.x) atomicAdd(&state->submitted_appends, 1u);
-}
-
-/** @brief One block attends for one new row over all rows up to it, in their logical order. */
+__global__ void appendRows(State *state, float *frames) { appendBlock(*state, frames); }
 __global__ void attendRow(State *state, const float *frames, float *output)
 {
-    __shared__ float products[kWidth], scale, weight;
-    const RowTask task = state->row_tasks[blockIdx.x];
-    const Record &record = state->records[task.record];
-    const float query = element(record.request, task.row, 2 * kWidth + threadIdx.x);
-    float sum = 0.0f, largest = -FLT_MAX, total = 0.0f;
-    for (int row = 0; row <= task.row; ++row)
-    {
-        const float *page = frames + static_cast<std::size_t>(record.pages[row / kPageRows]) * kFrameFloats;
-        const int at = (row % kPageRows) * kWidth + threadIdx.x;
-        products[threadIdx.x] = query * page[at];
-        __syncthreads();
-        if (!threadIdx.x)
-        {
-            float score = 0.0f;
-            for (int i = 0; i < kWidth; ++i) score += products[i];
-            const float next = fmaxf(largest, score);
-            scale = __expf(largest - next);
-            weight = __expf(score - next);
-            total = total * scale + weight;
-            largest = next;
-        }
-        __syncthreads();
-        sum = sum * scale + weight * page[kPageRows * kWidth + at];
-        __syncthreads();
-    }
-    if (!threadIdx.x) { scale = total; atomicAdd(&state->submitted_rows, 1u); }
-    __syncthreads();
-    output[static_cast<std::size_t>(task.output) * kWidth + threadIdx.x] = sum / scale;
+    __shared__ AttendScratch shared;
+    attendBlock(*state, frames, output, shared);
 }
-
 __global__ void endStep(State *state) { commit(*state); }
 }
 #endif
