@@ -148,21 +148,21 @@ __device__ __forceinline__ void publishDown(Fragment &acc,const Panel &p,unsigne
 }
 
 
-/** @brief The cross-backend SwiGLU contract (DeviceSwiGLUNumericalContract.h) for eight values in lockstep.
- * Every value runs exactly the contract's operation sequence; only the instruction interleaving differs. */
+/** @brief The cross-backend SwiGLU contract for eight values in lockstep, with the bits of swigluValue() for every input.
+ * -|gate| is never positive, so expNonPositive() needs no case for that. Adding 1.5 * 2^23 rounded up leaves ceil(t) in the low bits: the
+ * integer and its float without the two conversions, which run at an eighth of the rate of an addition. */
 __device__ __forceinline__ void swigluContract8(float *g,float *u,float limit,float *out)
 {
     using namespace llaminar2::device_fp32_contract;
     constexpr int B=8;
-    float x[B],r[B],poly[B],e[B]; int n[B];
+    constexpr float kInteger=12582912.0f;
+    float x[B],r[B],q[B],poly[B],e[B];
 #pragma unroll
-    for (int j=0;j<B;++j) { llaminar2::device_swiglu_contract::clampOperands(g[j],u[j],limit); x[j]=g[j]>=0.0f?-g[j]:g[j]; }
+    for (int j=0;j<B;++j) { llaminar2::device_swiglu_contract::clampOperands(g[j],u[j],limit); x[j]=__uint_as_float(__float_as_uint(g[j])|0x80000000u); }
 #pragma unroll
-    for (int j=0;j<B;++j) { const float scaled=multiply(x[j],0x1.715476p+0f); n[j]=static_cast<int>(add(scaled,scaled>=0.0f?0.5f:-0.5f)); }
+    for (int j=0;j<B;++j) { const float t=add(multiply(x[j],0x1.715476p+0f),-0.5f); asm("add.rp.f32 %0,%1,%2;" : "=f"(q[j]) : "f"(t),"f"(kInteger)); }
 #pragma unroll
-    for (int j=0;j<B;++j) r[j]=fusedMultiplyAdd(-static_cast<float>(n[j]),0x1.62e400p-1f,x[j]);
-#pragma unroll
-    for (int j=0;j<B;++j) r[j]=fusedMultiplyAdd(-static_cast<float>(n[j]),0x1.7f7d1cp-20f,r[j]);
+    for (int j=0;j<B;++j) { const float n=subtract(kInteger,q[j]); r[j]=fusedMultiplyAdd(n,0x1.62e400p-1f,x[j]); r[j]=fusedMultiplyAdd(n,0x1.7f7d1cp-20f,r[j]); }
 #pragma unroll
     for (int j=0;j<B;++j) poly[j]=fusedMultiplyAdd(0x1.a01a02p-16f,r[j],0x1.a01a02p-13f);
 #pragma unroll
@@ -180,11 +180,7 @@ __device__ __forceinline__ void swigluContract8(float *g,float *u,float limit,fl
 #pragma unroll
     for (int j=0;j<B;++j) poly[j]=fusedMultiplyAdd(poly[j],r[j],1.0f);
 #pragma unroll
-    for (int j=0;j<B;++j)
-    {
-        const float value=multiply(poly[j],floatFromBits(static_cast<std::uint32_t>(n[j]+127)<<23u));
-        e[j]=x[j]!=x[j]?x[j]:(x[j]>=0.0f?1.0f:(x[j]<=-87.0f?0.0f:value));
-    }
+    for (int j=0;j<B;++j) { const float v=multiply(poly[j],floatFromBits((__float_as_uint(q[j])<<23u)+0x3f800000u)); e[j]=x[j]<=-87.0f?0.0f:v; }
     float d[B],rc[B];
 #pragma unroll
     for (int j=0;j<B;++j) { d[j]=add(1.0f,e[j]); rc[j]=0.75f; }
@@ -193,7 +189,7 @@ __device__ __forceinline__ void swigluContract8(float *g,float *u,float limit,fl
     {
         float correction[B];
 #pragma unroll
-        for (int j=0;j<B;++j) correction[j]=add(2.0f,-multiply(d[j],rc[j]));
+        for (int j=0;j<B;++j) correction[j]=subtract(2.0f,multiply(d[j],rc[j]));
 #pragma unroll
         for (int j=0;j<B;++j) rc[j]=multiply(rc[j],correction[j]);
     }
@@ -253,82 +249,64 @@ __device__ __forceinline__ std::uint64_t sourceWord(Bank &bank,unsigned i)
     asm volatile("ld.shared.u64 %0, [%1];" : "=l"(v) : "r"(sharedAddress(&bank.source[i])) : "memory");
     return v;
 }
+/** @brief Request the activations of stage @p a and the packed weights of stage @p b, one transaction per thread, spread over all warps.
+ * A stage outside of the ticket requests nothing. Transactions of one warp run one after another, so a warp that owns many of them would
+ * hold up the join. Both barriers expect one arrival that carries every byte, so a phase cannot complete before all of its transactions
+ * have, whichever thread issues first. */
 template<bool GateUp>
-__device__ __forceinline__ void prefetchPacked(Bank &bank,const Panel &p,int k,int stages)
+__device__ __forceinline__ void requestLoads(Bank &bank,const Panel &p,int a,int b,int stages,unsigned active)
 {
+    constexpr unsigned kWarps=kThreads/32u,kGroups=kThreads/kWG;
     constexpr int stripe=GateUp?kCols/2:kCols;
-    if (k>=stages) return;
-    auto &s=bank.stage[k&1];
+    constexpr unsigned stripes=static_cast<unsigned>(kCols/stripe),bulks=8u*stripes,panels=static_cast<unsigned>(kPanels);
+    const unsigned warp=threadIdx.x/32u,lane=threadIdx.x%32u;
+    const unsigned u=lane*kWarps+(warp%4u)*kGroups+warp/4u; // neighbouring items belong to different warpgroups
+    if (u>=panels+bulks) return;
+    if (u<panels)
     {
-        const unsigned barrier=sharedAddress(&bank.packedArrived[k&1]);
-        // The arrival carries the whole expectation, so the phase cannot complete before every transaction has.
-        if (threadIdx.x==0u)
-            asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(barrier),"r"(4u*kCols*17u) : "memory");
-        constexpr unsigned stripes=static_cast<unsigned>(kCols/stripe), count=8u*stripes;
-        const unsigned warp=threadIdx.x/32u,lane=threadIdx.x%32u,t=lane*12u+warp; // transaction t: warp t%12, lane t/12
-        if (lane<2u && t<count)
-        {
-            const unsigned h=t&3u,half=(t>>2u)%stripes,plane=t/(4u*stripes);
-            const unsigned c=half*static_cast<unsigned>(stripe);
-            const bool second=GateUp&&half;
-            const auto block=std::size_t(4*k+h)*p.n+p.column;
-            if (!plane)
-                asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %3, [%2];"
-                    :: "r"(sharedAddress(&s.packed[h][c])),"l"(sourceWord(bank,second?2u:0u)+16u*block),"r"(barrier),"r"(stripe*16) : "memory");
-            else
-                asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %3, [%2];"
-                    :: "r"(sharedAddress(&s.exponent[h][c])),"l"(sourceWord(bank,second?3u:1u)+block),"r"(barrier),"r"(stripe) : "memory");
-        }
+        if (a>=stages) return;
+        const unsigned barrier=sharedAddress(&bank.arrived[a&1]);
+        if (u==0u) asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(barrier),"r"(active*kRows*kStageK) : "memory");
+        if (u<active)
+            asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4}], [%2];"
+                :: "r"(sharedAddress(bank.stage[a&1].a[u])),"l"(sourceWord(bank,4u)),"r"(barrier),"r"(a*kStageK),"r"(p.groupRow+static_cast<int>(u*kRows)) : "memory");
+        return;
     }
+    if (b>=stages) return;
+    auto &s=bank.stage[b&1];
+    const unsigned barrier=sharedAddress(&bank.packedArrived[b&1]),t=u-panels;
+    if (!t) asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(barrier),"r"(4u*kCols*17u) : "memory");
+    // Plane 0 holds 16 bytes per block and plane 1 holds one: one copy instruction with computed operands serves both.
+    const unsigned h=t&3u,half=(t>>2u)%stripes,plane=t/(4u*stripes),c=half*static_cast<unsigned>(stripe);
+    const auto block=std::size_t(4*b+h)*p.n+p.column;
+    const unsigned to=plane?sharedAddress(&s.exponent[h][c]):sharedAddress(&s.packed[h][c]);
+    const std::uint64_t from=sourceWord(bank,(GateUp?half*2u:0u)+plane)+(plane?block:16u*block);
+    const unsigned bytes=static_cast<unsigned>(stripe)*(plane?1u:16u);
+    asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %3, [%2];" :: "r"(to),"l"(from),"r"(barrier),"r"(bytes) : "memory");
 }
 
-/** @brief One TMA transaction per live M64 panel, all charging one stage barrier. */
-__device__ __forceinline__ void issueActivations(Bank &bank,const Panel &p,int k,int stages,unsigned active)
-{
-    if (k>=stages) return;
-    auto &s=bank.stage[k&1];
-    // One thread, one box per live row panel: [kRows rows][kStageK columns] at (k*kStageK, groupRow+panel*kRows).
-    if (threadIdx.x==0u)
-    {
-        const unsigned barrier=sharedAddress(&bank.arrived[k&1]);
-        asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(barrier),"r"(active*kRows*kStageK) : "memory");
-#pragma unroll
-        for (unsigned panel=0;panel<static_cast<unsigned>(kPanels);++panel)
-            if (panel<active)
-                asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4}], [%2];"
-                    :: "r"(sharedAddress(s.a[panel])),"l"(sourceWord(bank,4u)),"r"(barrier),
-                       "r"(k*kStageK),"r"(p.groupRow+static_cast<int>(panel*kRows)) : "memory");
-    }
-}
-
-/** @brief Expand this stage's packed MXFP4 bytes into the shared E4M3 B tile. */
+/** @brief Expand this stage's packed MXFP4 bytes into the shared E4M3 B tile.
+ * Code 0 maps to 0 under every exponent, so signed zero blocks with an exponent outside of the exact window need no path of their own: they
+ * become signed zeros, which leave an accumulator that starts at +0 unchanged. Any other code under such an exponent traps. */
 __device__ __forceinline__ void decodeStage(Stage &s)
 {
     static_assert(kStageK==128 && sizeof(Element)==1);
-    const unsigned base=sharedAddress(s.b);
+    const unsigned base=sharedAddress(&s);
 #pragma unroll 1
     for (unsigned i=threadIdx.x;i<4u*kCols;i+=kThreads)
     {
-        const unsigned h=i/kCols,c=i%kCols;
-        const unsigned exponent=s.exponent[h][c];
+        // packed and exponent are contiguous over the four block rows; both loads start together.
+        uint4 v; unsigned e;
+        asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x),"=r"(v.y),"=r"(v.z),"=r"(v.w) : "r"(base+i*16u+static_cast<unsigned>(__builtin_offsetof(Stage,packed))) : "memory");
+        asm volatile("ld.shared.u8 %0, [%1];" : "=r"(e) : "r"(base+i+static_cast<unsigned>(__builtin_offsetof(Stage,exponent))) : "memory");
         // SW128: the 16-byte chunk index of a 128-byte row is xored with the row index & 7.
-        const unsigned row=base+c*128u,swizzle=c&7u,q=h*2u;
-        const auto put=[&](unsigned chunk,unsigned v0,unsigned v1,unsigned v2,unsigned v3) {
-            asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};" :: "r"(row+((chunk^swizzle)<<4u)),"r"(v0),"r"(v1),"r"(v2),"r"(v3) : "memory");
-        };
-        if (exponent-kMinExponent>=kExponentSpan)
-        {
-            // Native repack retains any in-range E8M0 exponent on zero
-            // blocks. Only signed zero codes may bypass the exact window.
-            const auto v = s.packed[h][c];
-            if ((v.x | v.y | v.z | v.w) & 0x77777777u) __trap();
-            put(q,0u,0u,0u,0u); put(q+1u,0u,0u,0u,0u);
-            continue;
-        }
-        const ExponentByteTable table(exponent);
-        const auto packed=s.packed[h][c];
-        const auto x=table.unpack8(packed.x),y=table.unpack8(packed.y),z=table.unpack8(packed.z),w=table.unpack8(packed.w);
-        put(q,x.x,y.x,z.x,w.x); put(q+1u,x.y,y.y,z.y,w.y);
+        const unsigned c=i%kCols,row=base+static_cast<unsigned>(__builtin_offsetof(Stage,b))+c*128u,at=((i/kCols)*2u)^(c&7u);
+        const unsigned d=e-kMinExponent;
+        if (d>=kExponentSpan && ((v.x|v.y|v.z|v.w)&0x77777777u)) __trap();
+        const ExponentByteTable table(e);
+        const auto x=table.unpack8(v.x),y=table.unpack8(v.y),z=table.unpack8(v.z),w=table.unpack8(v.w);
+        asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};" :: "r"(row+at*16u),"r"(x.x),"r"(y.x),"r"(z.x),"r"(w.x) : "memory");
+        asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};" :: "r"(row+(at^1u)*16u),"r"(x.y),"r"(y.y),"r"(z.y),"r"(w.y) : "memory");
     }
 }
 
@@ -375,8 +353,7 @@ __device__ __forceinline__ void runStages(Bank &bank,const Panel &p,unsigned act
         asm volatile("fence.proxy.async.shared::cta;" :::"memory");
         __syncthreads();
         if constexpr (Consumer) commitFour(mma,thr,acc,s,panel);
-        issueActivations(bank,p,k+1,stages,active);
-        prefetchPacked<GateUp>(bank,p,k+2,stages);
+        requestLoads<GateUp>(bank,p,k+1,k+2,stages,active);
         asm volatile("cp.async.commit_group;" :::"memory");
     }
     if constexpr (Consumer) retireFour(acc);
@@ -431,14 +408,15 @@ __device__ __forceinline__ void project(Bank &bank,const Panel &p)
         }
         bank.rowScale[threadIdx.x]=scale;
     }
-    if (threadIdx.x==0u) { barrierInit(bank.packedArrived[0],1); barrierInit(bank.packedArrived[1],1); asm volatile("fence.mbarrier_init.release.cluster;" :::"memory"); }
-    __syncthreads();
-    prefetchPacked<GateUp>(bank,p,0,stages);
-    prefetchPacked<GateUp>(bank,p,1,stages);
-    constexpr unsigned kArrivals=1u;
-    if (threadIdx.x==0u) { barrierInit(bank.arrived[0],kArrivals); barrierInit(bank.arrived[1],kArrivals); asm volatile("fence.mbarrier_init.release.cluster;" :::"memory"); }
-    __syncthreads(); // Row tokens.
-    issueActivations(bank,p,0,stages,active);
+    if (threadIdx.x==0u)
+    {
+        barrierInit(bank.packedArrived[0],1u); barrierInit(bank.packedArrived[1],1u);
+        barrierInit(bank.arrived[0],1u); barrierInit(bank.arrived[1],1u);
+        asm volatile("fence.mbarrier_init.release.cluster;" :::"memory");
+    }
+    __syncthreads(); // Barriers, sources and row scales.
+    requestLoads<GateUp>(bank,p,0,0,stages,active);
+    requestLoads<GateUp>(bank,p,stages,1,stages,active);
     asm volatile("cp.async.commit_group;" :::"memory");
     asm volatile("cp.async.wait_group 0;" :::"memory");
     __syncthreads();
