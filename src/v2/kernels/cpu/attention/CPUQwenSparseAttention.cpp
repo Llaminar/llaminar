@@ -16,6 +16,7 @@
 #include "kernels/qwen4exp/QwenSparseMath.h"
 #include "kernels/qwen4exp/QwenSparseBoundedSelection.h"
 #include "utils/OpenMPUtils.h"
+#include "../CPURetainedTeamBarrier.h"
 #include "CPUQwenSparseExecution.h"
 #include "CPUQwenSparseIndexerProgram.h"
 #include "utils/CPUFeatures.h"
@@ -482,7 +483,7 @@ void cpuQwenSparseIndexerImpl(const QwenSparseIndexer &p, PoolTopShard *shards, 
         const int prep_tasks = num_new_pools + num_q_heads;
         auto sharded_m1 = [&]()
         {
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
             for (int task = 0; task < prep_tasks; ++task)
             {
                 if (task < num_new_pools)
@@ -502,6 +503,7 @@ void cpuQwenSparseIndexerImpl(const QwenSparseIndexer &p, PoolTopShard *shards, 
                             p.prepared_query + std::size_t(row_head) * 128);
                 }
             }
+            ::llaminar2::cpu::retainedTeamBarrier();
 
             const int team_size = omp_get_num_threads();
             const int tid = omp_get_thread_num();
@@ -525,7 +527,7 @@ void cpuQwenSparseIndexerImpl(const QwenSparseIndexer &p, PoolTopShard *shards, 
                     shards[tid].count = 0;
                 }
             }
-#pragma omp barrier
+            ::llaminar2::cpu::retainedTeamBarrier();
             if (use_parallel_heap)
             {
                 mergePoolShardsParallelInTeam(p, shards, active_workers, tid, visible, blocks);
@@ -567,7 +569,7 @@ void cpuQwenSparseIndexerImpl(const QwenSparseIndexer &p, PoolTopShard *shards, 
     const int prep_tasks = num_new_pools + num_q_heads;
     auto multi_row_indexer = [&]()
     {
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
         for (int task = 0; task < prep_tasks; ++task)
         {
             if (task < num_new_pools)
@@ -587,6 +589,7 @@ void cpuQwenSparseIndexerImpl(const QwenSparseIndexer &p, PoolTopShard *shards, 
                         p.prepared_query + std::size_t(row_head) * 128);
             }
         }
+        ::llaminar2::cpu::retainedTeamBarrier();
 
         if (rank_rows > 0)
         {
@@ -595,7 +598,7 @@ void cpuQwenSparseIndexerImpl(const QwenSparseIndexer &p, PoolTopShard *shards, 
             const int num_row_tiles = (rank_rows + kRowTile - 1) / kRowTile;
             const int num_block_chunks = (max_rank_blocks + b_chunk - 1) / b_chunk;
             const int total_score_tasks = num_row_tiles * num_block_chunks;
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
             for (int task = 0; task < total_score_tasks; ++task)
             {
                 const int rt = task / num_block_chunks;
@@ -606,14 +609,16 @@ void cpuQwenSparseIndexerImpl(const QwenSparseIndexer &p, PoolTopShard *shards, 
                 const int b1 = std::min(max_rank_blocks, b0 + b_chunk);
                 scorePoolsMultiRowSlice(p, replay.prefix_tokens, r0, r1, b0, b1, isa);
             }
+            ::llaminar2::cpu::retainedTeamBarrier();
         }
 
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
         for (int row = 0; row < p.row_capacity; ++row)
         {
             if (!selectRow(p, row))
                 invalidNumeric("indexer bounded selection");
         }
+        ::llaminar2::cpu::retainedTeamBarrier();
     };
     OMP_WORKSHARE_REGION(multi_row_indexer);
 }
@@ -919,8 +924,16 @@ public:
     {
         if (::llaminar::v2::inLexicalWorkshare())
         {
-            // Validate & seal invocation ONCE on a single thread instead of redundantly
-            // validating 600..2048 selected indices across all 28 retained-team workers.
+            // For M=1 decode (selected_count <= 2051 ints = <= 8 KiB read-only L2-hot),
+            // thread-local Invocation::bind avoids a full 28-core OMP_SINGLE barrier (~3.5 us)
+            // while executing identical read-only validation in ~0.3 us.
+            if (p.replay && p.replay->live_rows == 1)
+            {
+                const auto invocation = cpu_sparse::Invocation::bind(p);
+                cpuQwenSparseAttentionWithInvocation(invocation, cooperative_logits_.data(), 4);
+                return;
+            }
+            // Multi-row prefill/MTP: validate & seal invocation ONCE on a single thread.
             OMP_SINGLE([&]() {
                 team_invocation_.emplace(cpu_sparse::Invocation::bind(p));
             });

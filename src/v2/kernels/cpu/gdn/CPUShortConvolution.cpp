@@ -1638,4 +1638,52 @@ namespace llaminar2
         return true;
     }
 
+    void CPUShortConvolution::executeDecodeRange(
+        const float *input, const float *weight, const float *bias,
+        float *output, float *conv_state,
+        int c_begin, int c_end, int kernel_size,
+        bool apply_silu) noexcept
+    {
+        if (!conv_state || c_begin >= c_end)
+            return;
+        const ISALevel isa = activeISALevel();
+#if defined(__AVX512F__)
+        if (isa >= ISALevel::AVX512)
+        {
+            for (int c_start = c_begin; c_start < c_end; c_start += 16)
+            {
+                const int c_width = std::min(16, c_end - c_start);
+                alignas(64) float sums[16];
+                for (int ci = 0; ci < c_width; ++ci)
+                    sums[ci] = shortconv_decode_sum_and_update_channel(
+                        input, weight, bias, conv_state, c_start + ci, kernel_size);
+                shortconv_store_decode_block(sums, output + c_start, c_width, apply_silu);
+            }
+            return;
+        }
+#endif
+#if defined(__AVX2__)
+        if (isa >= ISALevel::AVX2)
+        {
+            for (int c_start = c_begin; c_start < c_end; c_start += 8)
+            {
+                const int c_width = std::min(8, c_end - c_start);
+                alignas(32) float sums[8];
+                for (int ci = 0; ci < c_width; ++ci)
+                    sums[ci] = shortconv_decode_sum_and_update_channel(
+                        input, weight, bias, conv_state, c_start + ci, kernel_size);
+                shortconv_store_decode_block(sums, output + c_start, c_width, apply_silu);
+            }
+            return;
+        }
+#endif
+        (void)isa;
+        for (int c = c_begin; c < c_end; ++c)
+        {
+            const float sum = shortconv_decode_sum_and_update_channel(
+                input, weight, bias, conv_state, c, kernel_size);
+            output[c] = apply_silu ? (sum / (1.0f + std::exp(-sum))) : sum;
+        }
+    }
+
 } // namespace llaminar2

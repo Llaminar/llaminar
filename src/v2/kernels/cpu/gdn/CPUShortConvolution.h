@@ -111,6 +111,18 @@ namespace llaminar2
             int snapshot_row, int snapshot_stride_floats,
             int state_floats, void *stream = nullptr) override;
 
+        /**
+         * @brief Execute one-token causal short-conv decode + state update on a contiguous channel
+         *        slice `[c_begin, c_end)` directly on the calling thread (zero barrier, zero fork).
+         * @details Preserves 0-ULP bit-exact equivalence with @ref forward for `seq_len == 1` across
+         *          Scalar, AVX2, AVX-512, and ARM64 NEON when `[c_begin, c_end)` is ISA-block-aligned.
+         */
+        static void executeDecodeRange(
+            const float *input, const float *weight, const float *bias,
+            float *output, float *conv_state,
+            int c_begin, int c_end, int kernel_size,
+            bool apply_silu) noexcept;
+
     private:
         bool executePrefillPreservingInPlaceTail(
             const float *input, const float *weight, const float *bias,
