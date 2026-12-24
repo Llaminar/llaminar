@@ -1606,23 +1606,35 @@ namespace llaminar2
                 }
                 // Implicit barrier above publishes pre_x_base, pre_c_base, and pre_f_base.
 
-                // Build an LPT-ordered slice list: subnormal-risk heads split into 8-col slices
-                // (16 tasks/head so up to 16 cores attack one subnormal head in parallel) and run
-                // FIRST; ordinary heads use L1d-optimal 32-col slices (4 tasks/head).
+                // Build an LPT-ordered slice list: subnormal-risk heads run FIRST with adaptive
+                // column width (8-col / 16 tasks when 1 head is subnormal; 16-col / 8 tasks per
+                // head when >=2 heads are subnormal so 2-3 heads finish in ONE wave with 2-ZMM
+                // flushTileSubnormalSafe<2> ILP); ordinary heads stay at L1d-optimal 32-col (16 KiB).
                 struct VSliceTask { int head; int v_begin; int v_end; bool is_first_slice; };
                 std::array<VSliceTask, 512> slice_tasks;
                 int total_tasks = 0;
                 const int normal_cols = ((d_v % 32) == 0) ? 32 : cpu_gdn_epoch::kMaxValueSliceCols;
                 bool use_fine_subnormal_split = false;
 #if defined(__AVX512F__) && defined(__AVX512VL__) && defined(__AVX512DQ__) && defined(__AVX512BW__)
-                use_fine_subnormal_split = (activeISALevel() >= ISALevel::AVX512) && ((d_v % 8) == 0) && (n_heads * (d_v / 8) <= 512);
+                if (activeISALevel() >= ISALevel::AVX512)
+                    use_fine_subnormal_split = ((d_v % 8) == 0) && (n_heads * (d_v / 8) <= 512);
 #endif
                 auto head_has_subnormal = [&](int head) noexcept {
                     const uint8_t *hf = pre_f_base + static_cast<size_t>(head) * max_epochs;
                     for (int e = 0; e < max_epochs; ++e)
-                        if (hf[e] >= 80u) return true;
+                        if (hf[e] >= 80u)
+                            return true;
                     return false;
                 };
+                int subnormal_head_count = 0;
+                if (use_fine_subnormal_split)
+                {
+                    for (int head = 0; head < n_heads; ++head)
+                        if (head_has_subnormal(head))
+                            ++subnormal_head_count;
+                }
+                const int subnormal_cols =
+                    (subnormal_head_count >= 2 && (d_v % 16) == 0) ? 16 : 8;
                 for (int pass = 0; pass < 2; ++pass)
                 {
                     for (int head = 0; head < n_heads; ++head)
@@ -1630,7 +1642,7 @@ namespace llaminar2
                         const bool is_sub = use_fine_subnormal_split && head_has_subnormal(head);
                         if ((pass == 0) != is_sub)
                             continue;
-                        const int cols = is_sub ? 8 : normal_cols;
+                        const int cols = is_sub ? subnormal_cols : normal_cols;
                         const int v_slices = d_v / cols;
                         for (int s = 0; s < v_slices; ++s)
                             slice_tasks[total_tasks++] = {head, s * cols, (s + 1) * cols, s == 0};

@@ -1537,6 +1537,7 @@ void Qwen4ExpGraph::postForwardGraphComposition(
             if (qfnSequenceParallelHCMode() != Qwen4ExpSequenceParallelHCMode::Off &&
                 input.seq_len >= 64 && !input.sequence_lengths_device)
             {
+                auto shared_sp_router_scratch = std::make_shared<MoERoutingStage::SPPrefillRouterScratch>();
                 int sp_routers = 0;
                 for (const auto &node_name : graph.getExecutionOrder())
                 {
@@ -1545,7 +1546,8 @@ void Qwen4ExpGraph::postForwardGraphComposition(
                         continue;
                     if (auto *router = dynamic_cast<MoERoutingStage *>(node->stage.get()))
                     {
-                        router->enableSequenceParallelCPUPrefill(config_.tp_ctx, config_.tp_device_idx);
+                        router->enableSequenceParallelCPUPrefill(
+                            config_.tp_ctx, config_.tp_device_idx, shared_sp_router_scratch);
                         ++sp_routers;
                     }
                 }

@@ -117,18 +117,93 @@ namespace llaminar2
         }
 
         /**
-         * @brief Single-team L1d-resident Sequence-Parallel CPU prefill router.
+         * @brief Zero-call, zero-vzeroupper AVX-512 GPU-aligned Q8_1 quantization of two 32-float blocks.
          *
-         * Fuses all four CPU routing phases into ONE barrier-free OMP_WORKSHARE_REGION:
-         *   1. Single-pass Q8_1 quantization of all `seq_len` hidden rows into `q8_dst`
-         *      (owned rows are quantized right before packing `a_panel`, so each 8 KiB
-         *      hidden row is read from L3/DRAM once and reused hot in L1d).
-         *   2. Zero-heap 4x4 AVX-512 exact 256-lane binary-tree FP16/BF16 gate matmul
-         *      using a 32 KiB stack `a_panel` and 4 KiB L1d `fold_stack` (eliminating
-         *      the 64 KiB fold_stack L1d thrash, 4K/8K aliasing, redundant HalfRNE
-         *      repacking, and tail-row pass).
-         *   3. Immediate L1d-hot `softmax_row_fp32` + `partial_sort` top-k + normalization
-         *      and route packing directly from each tile's 4xN stack logits buffer.
+         * Bit-identical to `cpu::gpu_aligned_expert_q8::quantizeTwoBlocks` on every finite,
+         * subnormal, infinite, and NaN FP32 input: keeps all 64 floats live in ZMM registers,
+         * clamps scales branchlessly via SSE min/max (zero libm PLT calls), converts both scales
+         * to binary16 via one F16C `vcvtps2ph`, and uses the compile-time reciprocal LUT.
+         */
+        [[gnu::always_inline]] inline void quantizeGPUAlignedTwoBlocksAVX512(
+            const float *__restrict__ src,
+            Q8_1Block &first,
+            Q8_1Block &second) noexcept
+        {
+            const __m512 v0 = _mm512_loadu_ps(src +  0);
+            const __m512 v1 = _mm512_loadu_ps(src + 16);
+            const __m512 v2 = _mm512_loadu_ps(src + 32);
+            const __m512 v3 = _mm512_loadu_ps(src + 48);
+
+            const float max0 = _mm512_reduce_max_ps(
+                _mm512_max_ps(_mm512_abs_ps(v0), _mm512_abs_ps(v1)));
+            const float max1 = _mm512_reduce_max_ps(
+                _mm512_max_ps(_mm512_abs_ps(v2), _mm512_abs_ps(v3)));
+
+            uint32_t mb0 = 0, mb1 = 0;
+            std::memcpy(&mb0, &max0, sizeof(mb0));
+            std::memcpy(&mb1, &max1, sizeof(mb1));
+            const float raw0 = ((mb0 & 0x7fffffffu) != 0u)
+                ? (max0 * MoEProjectionNumericalContract::q8_scale_multiplier)
+                : 1.0f;
+            const float raw1 = ((mb1 & 0x7fffffffu) != 0u)
+                ? (max1 * MoEProjectionNumericalContract::q8_scale_multiplier)
+                : 1.0f;
+
+            // x86 vmaxps(a, b) returns b when a is NaN, matching fmaxf(0x1p-24f, raw) identically.
+            const __m128 raw_pair = _mm_set_ps(1.0f, 1.0f, raw1, raw0);
+            const __m128 clamped_pair = _mm_min_ps(
+                _mm_max_ps(raw_pair, _mm_set1_ps(0x1p-24f)),
+                _mm_set1_ps(65504.0f));
+            const uint32_t d_packed = static_cast<uint32_t>(_mm_cvtsi128_si32(
+                _mm_cvtps_ph(clamped_pair, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)));
+            const uint16_t d0 = static_cast<uint16_t>(d_packed & 0xffffu);
+            const uint16_t d1 = static_cast<uint16_t>(d_packed >> 16u);
+
+            const float inv0 = cpu::prepared_half_reciprocal::reciprocal(d0);
+            const float inv1 = cpu::prepared_half_reciprocal::reciprocal(d1);
+
+            const __m512 vmin = _mm512_set1_ps(-127.0f);
+            const __m512 vmax = _mm512_set1_ps(127.0f);
+            const __m512 vinv0 = _mm512_set1_ps(inv0);
+            const __m512 vinv1 = _mm512_set1_ps(inv1);
+
+            const __m512i q0 = _mm512_cvttps_epi32(_mm512_roundscale_ps(
+                _mm512_max_ps(vmin, _mm512_min_ps(vmax, _mm512_mul_ps(v0, vinv0))),
+                _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+            const __m512i q1 = _mm512_cvttps_epi32(_mm512_roundscale_ps(
+                _mm512_max_ps(vmin, _mm512_min_ps(vmax, _mm512_mul_ps(v1, vinv0))),
+                _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+            const __m512i q2 = _mm512_cvttps_epi32(_mm512_roundscale_ps(
+                _mm512_max_ps(vmin, _mm512_min_ps(vmax, _mm512_mul_ps(v2, vinv1))),
+                _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+            const __m512i q3 = _mm512_cvttps_epi32(_mm512_roundscale_ps(
+                _mm512_max_ps(vmin, _mm512_min_ps(vmax, _mm512_mul_ps(v3, vinv1))),
+                _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+
+            first.d = d0;
+            _mm_storeu_si128(reinterpret_cast<__m128i *>(first.qs), _mm512_cvtepi32_epi8(q0));
+            _mm_storeu_si128(reinterpret_cast<__m128i *>(first.qs + 16), _mm512_cvtepi32_epi8(q1));
+            first.sum_qs = static_cast<std::int16_t>(_mm512_reduce_add_epi32(_mm512_add_epi32(q0, q1)));
+
+            second.d = d1;
+            _mm_storeu_si128(reinterpret_cast<__m128i *>(second.qs), _mm512_cvtepi32_epi8(q2));
+            _mm_storeu_si128(reinterpret_cast<__m128i *>(second.qs + 16), _mm512_cvtepi32_epi8(q3));
+            second.sum_qs = static_cast<std::int16_t>(_mm512_reduce_add_epi32(_mm512_add_epi32(q2, q3)));
+        }
+
+        /**
+         * @brief Single-team 2D L2-blocked Sequence-Parallel CPU prefill router.
+         *
+         * Fuses all three CPU routing phases into ONE OMP_WORKSHARE_REGION:
+         *   1. Inlined zero-vzeroupper AVX-512 Q8_1 quantization of all `seq_len` hidden rows
+         *      while packing owned rows into L3-hot `a_packed` in exact 256-lane tree order
+         *      (applying `HalfRNE` once instead of `num_experts/4` times).
+         *   2. 2D cache-line-aligned `(M_groups x N_groups)` L2-blocked 4x4 AVX-512 exact
+         *      256-lane binary-tree FP16/BF16 matmul: keeps each thread's `a_packed` slice
+         *      L2-resident (~256 KiB), unpacks each 4-expert `b_panel` ONCE per M-group
+         *      (8x less gate traffic and 16x less A traffic), and eliminates false sharing
+         *      on `logits_buf` (16-expert / 64-byte aligned column partitions).
+         *   3. Parallel L2-hot `softmax_row_fp32` + `partial_sort` top-k + route packing.
          *
          * Strictly 0-ULP bit-identical to CPUMoEKernel::routePrepared + quantizeRouterQ8Rows.
          */
@@ -137,6 +212,8 @@ namespace llaminar2
             const float *hidden,
             const uint16_t *gate_u16,
             Q8_1Block *q8_dst,
+            float *a_packed_aligned,
+            float *logits_buf,
             float *packed_all,
             float *snapshot_logits_out,
             int seq_len,
@@ -159,7 +236,9 @@ namespace llaminar2
             const size_t k_stride = static_cast<size_t>(d_model);
             const size_t packed_width = static_cast<size_t>(top_k) * 2u;
             const int m_tiles = (row_count + 3) / 4;
+            const int col_blocks = num_experts / 4;
             const int non_owned_rows = seq_len - row_count;
+            const size_t mt_stride_floats = static_cast<size_t>(4 * d_model);
 
             auto quantize_row = [&](int global_row) __attribute__((always_inline))
             {
@@ -167,7 +246,7 @@ namespace llaminar2
                 Q8_1Block *row_q8 = q8_dst + static_cast<size_t>(global_row) * static_cast<size_t>(blocks_per_row);
                 for (int blk = 0; blk < blocks_per_row; blk += 2)
                 {
-                    cpu::gpu_aligned_expert_q8::quantizeTwoBlocks(
+                    quantizeGPUAlignedTwoBlocksAVX512(
                         row_src + static_cast<size_t>(blk) * Q8_1Block::BLOCK_SIZE,
                         row_q8[blk],
                         row_q8[blk + 1]);
@@ -176,7 +255,7 @@ namespace llaminar2
 
             auto team_work = [&]()
             {
-                // Phase 1a (nowait): Quantize rows owned by peer TP ranks into q8_dst.
+                // Phase 1a (nowait): Quantize peer-owned rows into q8_dst.
 #pragma omp for schedule(static) nowait
                 for (int i = 0; i < non_owned_rows; ++i)
                 {
@@ -184,22 +263,16 @@ namespace llaminar2
                     quantize_row(global_row);
                 }
 
-                // Phase 1b + 2 + 3: Per 4-row tile, quantize owned rows -> pack L2-hot a_panel
-                // -> exact 256-lane 4x4 matmul -> L1d-hot softmax + top-k + pack routes.
-                alignas(64) float a_panel[16 * kMaxKSteps * 64];
-                alignas(64) float fold_stack[4][4][4][16];
-                alignas(64) float tile_logits[4][kMaxStackExperts];
-                int expert_order[kMaxStackExperts];
-
+                // Phase 1b: Quantize owned rows and pack once into L3-hot a_packed in exact tree order.
 #pragma omp for schedule(static)
                 for (int mt = 0; mt < m_tiles; ++mt)
                 {
                     const int r0 = mt * 4;
                     const int live = std::min(4, row_count - r0);
-
                     for (int r = 0; r < live; ++r)
                         quantize_row(row_start + r0 + r);
 
+                    float *const ap_mt = a_packed_aligned + static_cast<size_t>(mt) * mt_stride_floats;
                     for (int step_idx = 0; step_idx < 16; ++step_idx)
                     {
                         const int lane_offset = kTreeOrder16[step_idx] * 16;
@@ -208,8 +281,8 @@ namespace llaminar2
                             const size_t off =
                                 static_cast<size_t>(lane_offset) + static_cast<size_t>(step) * kLanes;
                             float *dst =
-                                a_panel + (static_cast<size_t>(step_idx) * static_cast<size_t>(k_steps) +
-                                           static_cast<size_t>(step)) * 64u;
+                                ap_mt + (static_cast<size_t>(step_idx) * static_cast<size_t>(k_steps) +
+                                         static_cast<size_t>(step)) * 64u;
                             for (int r = 0; r < live; ++r)
                             {
                                 __m512 v = _mm512_loadu_ps(
@@ -225,38 +298,85 @@ namespace llaminar2
                                 _mm512_store_ps(dst + r * 16, _mm512_setzero_ps());
                         }
                     }
+                }
+                // Implicit barrier publishes a_packed_aligned.
 
-                    for (int col0 = 0; col0 < num_experts; col0 += 4)
+                // Phase 2: 2D L2-blocked cache-line-aligned 4x4 AVX-512 exact binary-tree GEMM.
+                // Choose (best_mg x best_ng) minimizing L3 traffic while keeping each core's
+                // a_packed tile L2-resident (<= 512 KiB) and 16-expert (64B) aligned in logits_buf.
+                const int tid = omp_get_thread_num();
+                const int nt = std::max(1, omp_get_num_threads());
+                const int n_cl = std::max(1, col_blocks / 4);
+                int best_mg = 1, best_ng = 1;
+                if (m_tiles > 0 && col_blocks > 0)
+                {
+                    double best_score = 1e30;
+                    const double a_bytes = static_cast<double>(m_tiles) * static_cast<double>(mt_stride_floats) * sizeof(float);
+                    const double b_bytes = static_cast<double>(num_experts) * static_cast<double>(d_model) * sizeof(uint16_t);
+                    const int max_ng = std::min(n_cl, std::min(nt, 8));
+                    for (int ng = 1; ng <= max_ng; ++ng)
                     {
-                        const uint16_t *b0 = gate_u16 + static_cast<size_t>(col0 + 0) * k_stride;
-                        const uint16_t *b1 = gate_u16 + static_cast<size_t>(col0 + 1) * k_stride;
-                        const uint16_t *b2 = gate_u16 + static_cast<size_t>(col0 + 2) * k_stride;
-                        const uint16_t *b3 = gate_u16 + static_cast<size_t>(col0 + 3) * k_stride;
-                        const uint16_t *bs[4] = {b0, b1, b2, b3};
+                        const int mg_base = std::max(1, nt / ng);
+                        const int candidates[2] = {std::min(m_tiles, mg_base), std::min(m_tiles, mg_base + 1)};
+                        for (int ci = 0; ci < 2; ++ci)
+                        {
+                            const int mg = candidates[ci];
+                            if (mg < 1)
+                                continue;
+                            const int tasks = mg * ng;
+                            const int max_per_t = (tasks + nt - 1) / nt;
+                            const double imbalance = static_cast<double>(max_per_t) * static_cast<double>(nt) / static_cast<double>(tasks);
+                            const double a_tile_kb = a_bytes / (static_cast<double>(mg) * 1024.0);
+                            const double l3_mb = (static_cast<double>(ng) * a_bytes + static_cast<double>(mg) * b_bytes) / (1024.0 * 1024.0);
+                            const double l2_pen = (a_tile_kb > 512.0) ? (1.0 + (a_tile_kb - 512.0) / 512.0) : 1.0;
+                            const double score = imbalance * (10.0 + l3_mb) * l2_pen;
+                            if (score < best_score)
+                            {
+                                best_score = score;
+                                best_mg = mg;
+                                best_ng = ng;
+                            }
+                        }
+                    }
+                }
+                const int total_tasks = (m_tiles > 0 && col_blocks > 0) ? (best_mg * best_ng) : 0;
+                const int task_begin = (total_tasks * tid) / nt;
+                const int task_end = (total_tasks * (tid + 1)) / nt;
+                alignas(64) float b_panel[16 * kMaxKSteps * 64];
+                alignas(64) float fold_stack[4][4][4][16];
 
+                for (int task = task_begin; task < task_end; ++task)
+                {
+                    const int mg_idx = task / best_ng;
+                    const int ng_idx = task % best_ng;
+                    const int mt_begin = (m_tiles * mg_idx) / best_mg;
+                    const int mt_end = (m_tiles * (mg_idx + 1)) / best_mg;
+                    if (mt_begin >= mt_end)
+                        continue;
+                    const int cb_begin = (ng_idx == 0) ? 0 : ((n_cl * ng_idx) / best_ng) * 4;
+                    const int cb_end = (ng_idx + 1 == best_ng) ? col_blocks : ((n_cl * (ng_idx + 1)) / best_ng) * 4;
+
+                    for (int cb = cb_begin; cb < cb_end; ++cb)
+                    {
+                        const int col0 = cb * 4;
+                        const uint16_t *const bs[4] = {
+                            gate_u16 + static_cast<size_t>(col0 + 0) * k_stride,
+                            gate_u16 + static_cast<size_t>(col0 + 1) * k_stride,
+                            gate_u16 + static_cast<size_t>(col0 + 2) * k_stride,
+                            gate_u16 + static_cast<size_t>(col0 + 3) * k_stride,
+                        };
+
+                        // Unpack 4 expert columns ONCE into 32 KiB L1/L2-hot contiguous FP32 b_panel.
                         for (int step_idx = 0; step_idx < 16; ++step_idx)
                         {
                             const int lane_offset = kTreeOrder16[step_idx] * 16;
-                            const int fold_levels = __builtin_ctz(~static_cast<unsigned>(step_idx));
-                            const float *ap_s =
-                                a_panel + static_cast<size_t>(step_idx) * static_cast<size_t>(k_steps) * 64u;
-
-                            __m512 acc[4][4];
-#pragma GCC unroll 4
-                            for (int r = 0; r < 4; ++r)
-#pragma GCC unroll 4
-                                for (int c = 0; c < 4; ++c)
-                                    acc[r][c] = _mm512_setzero_ps();
-
                             for (int step = 0; step < k_steps; ++step)
                             {
                                 const size_t boff =
                                     static_cast<size_t>(lane_offset) + static_cast<size_t>(step) * kLanes;
-                                const float *ac = ap_s + static_cast<size_t>(step) * 64u;
-                                const __m512 a0 = _mm512_load_ps(ac + 0);
-                                const __m512 a1 = _mm512_load_ps(ac + 16);
-                                const __m512 a2 = _mm512_load_ps(ac + 32);
-                                const __m512 a3 = _mm512_load_ps(ac + 48);
+                                float *dst =
+                                    b_panel + (static_cast<size_t>(step_idx) * static_cast<size_t>(k_steps) +
+                                               static_cast<size_t>(step)) * 64u;
 #pragma GCC unroll 4
                                 for (int c = 0; c < 4; ++c)
                                 {
@@ -264,87 +384,134 @@ namespace llaminar2
                                         reinterpret_cast<const __m256i *>(bs[c] + boff));
                                     __m512 w;
                                     if constexpr (WeightType == TensorType::FP16)
-                                    {
                                         w = _mm512_cvtph_ps(raw);
-                                    }
                                     else
-                                    {
-                                        w = _mm512_castsi512_ps(
-                                            _mm512_slli_epi32(_mm512_cvtepu16_epi32(raw), 16));
-                                    }
-                                    acc[0][c] = _mm512_fmadd_ps(a0, w, acc[0][c]);
-                                    acc[1][c] = _mm512_fmadd_ps(a1, w, acc[1][c]);
-                                    acc[2][c] = _mm512_fmadd_ps(a2, w, acc[2][c]);
-                                    acc[3][c] = _mm512_fmadd_ps(a3, w, acc[3][c]);
+                                        w = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(raw), 16));
+                                    _mm512_store_ps(dst + c * 16, w);
                                 }
                             }
+                        }
 
-                            if (fold_levels < 4)
+                        for (int mt = mt_begin; mt < mt_end; ++mt)
+                        {
+                            const int r0 = mt * 4;
+                            const int live = std::min(4, row_count - r0);
+                            const float *const ap_mt = a_packed_aligned + static_cast<size_t>(mt) * mt_stride_floats;
+
+                            for (int step_idx = 0; step_idx < 16; ++step_idx)
                             {
+                                const int fold_levels = __builtin_ctz(~static_cast<unsigned>(step_idx));
+                                const size_t s_off = static_cast<size_t>(step_idx) * static_cast<size_t>(k_steps) * 64u;
+                                const float *const ap_s = ap_mt + s_off;
+                                const float *const bp_s = b_panel + s_off;
+
+                                __m512 acc[4][4];
 #pragma GCC unroll 4
                                 for (int r = 0; r < 4; ++r)
 #pragma GCC unroll 4
                                     for (int c = 0; c < 4; ++c)
-                                    {
-                                        __m512 cur = acc[r][c];
-                                        for (int lvl = 0; lvl < fold_levels; ++lvl)
-                                            cur = _mm512_add_ps(_mm512_load_ps(fold_stack[lvl][r][c]), cur);
-                                        _mm512_store_ps(fold_stack[fold_levels][r][c], cur);
-                                    }
-                            }
-                            else
-                            {
-                                for (int r = 0; r < live; ++r)
+                                        acc[r][c] = _mm512_setzero_ps();
+
+                                for (int step = 0; step < k_steps; ++step)
                                 {
-                                    __m512 s[4];
+                                    const float *const ac = ap_s + static_cast<size_t>(step) * 64u;
+                                    const float *const bc = bp_s + static_cast<size_t>(step) * 64u;
+                                    const __m512 a0 = _mm512_load_ps(ac +  0);
+                                    const __m512 a1 = _mm512_load_ps(ac + 16);
+                                    const __m512 a2 = _mm512_load_ps(ac + 32);
+                                    const __m512 a3 = _mm512_load_ps(ac + 48);
+                                    const __m512 w0 = _mm512_load_ps(bc +  0);
+                                    acc[0][0] = _mm512_fmadd_ps(a0, w0, acc[0][0]);
+                                    acc[1][0] = _mm512_fmadd_ps(a1, w0, acc[1][0]);
+                                    acc[2][0] = _mm512_fmadd_ps(a2, w0, acc[2][0]);
+                                    acc[3][0] = _mm512_fmadd_ps(a3, w0, acc[3][0]);
+                                    const __m512 w1 = _mm512_load_ps(bc + 16);
+                                    acc[0][1] = _mm512_fmadd_ps(a0, w1, acc[0][1]);
+                                    acc[1][1] = _mm512_fmadd_ps(a1, w1, acc[1][1]);
+                                    acc[2][1] = _mm512_fmadd_ps(a2, w1, acc[2][1]);
+                                    acc[3][1] = _mm512_fmadd_ps(a3, w1, acc[3][1]);
+                                    const __m512 w2 = _mm512_load_ps(bc + 32);
+                                    acc[0][2] = _mm512_fmadd_ps(a0, w2, acc[0][2]);
+                                    acc[1][2] = _mm512_fmadd_ps(a1, w2, acc[1][2]);
+                                    acc[2][2] = _mm512_fmadd_ps(a2, w2, acc[2][2]);
+                                    acc[3][2] = _mm512_fmadd_ps(a3, w2, acc[3][2]);
+                                    const __m512 w3 = _mm512_load_ps(bc + 48);
+                                    acc[0][3] = _mm512_fmadd_ps(a0, w3, acc[0][3]);
+                                    acc[1][3] = _mm512_fmadd_ps(a1, w3, acc[1][3]);
+                                    acc[2][3] = _mm512_fmadd_ps(a2, w3, acc[2][3]);
+                                    acc[3][3] = _mm512_fmadd_ps(a3, w3, acc[3][3]);
+                                }
+
+                                if (fold_levels < 4)
+                                {
 #pragma GCC unroll 4
-                                    for (int c = 0; c < 4; ++c)
+                                    for (int r = 0; r < 4; ++r)
+#pragma GCC unroll 4
+                                        for (int c = 0; c < 4; ++c)
+                                        {
+                                            __m512 cur = acc[r][c];
+                                            for (int lvl = 0; lvl < fold_levels; ++lvl)
+                                                cur = _mm512_add_ps(_mm512_load_ps(fold_stack[lvl][r][c]), cur);
+                                            _mm512_store_ps(fold_stack[fold_levels][r][c], cur);
+                                        }
+                                }
+                                else
+                                {
+                                    for (int r = 0; r < live; ++r)
                                     {
-                                        __m512 cur = acc[r][c];
-                                        cur = _mm512_add_ps(_mm512_load_ps(fold_stack[0][r][c]), cur);
-                                        cur = _mm512_add_ps(_mm512_load_ps(fold_stack[1][r][c]), cur);
-                                        cur = _mm512_add_ps(_mm512_load_ps(fold_stack[2][r][c]), cur);
-                                        cur = _mm512_add_ps(_mm512_load_ps(fold_stack[3][r][c]), cur);
-                                        s[c] = cur;
+                                        __m512 s[4];
+#pragma GCC unroll 4
+                                        for (int c = 0; c < 4; ++c)
+                                        {
+                                            __m512 cur = acc[r][c];
+                                            cur = _mm512_add_ps(_mm512_load_ps(fold_stack[0][r][c]), cur);
+                                            cur = _mm512_add_ps(_mm512_load_ps(fold_stack[1][r][c]), cur);
+                                            cur = _mm512_add_ps(_mm512_load_ps(fold_stack[2][r][c]), cur);
+                                            cur = _mm512_add_ps(_mm512_load_ps(fold_stack[3][r][c]), cur);
+                                            s[c] = cur;
+                                        }
+                                        _mm_storeu_ps(
+                                            logits_buf + static_cast<size_t>(r0 + r) * static_cast<size_t>(num_experts) + col0,
+                                            hsum16x4ExactTreeAVX512(s[0], s[1], s[2], s[3]));
                                     }
-                                    _mm_storeu_ps(
-                                        tile_logits[r] + col0,
-                                        hsum16x4ExactTreeAVX512(s[0], s[1], s[2], s[3]));
                                 }
                             }
                         }
                     }
+                }
+#pragma omp barrier
 
-                    // Immediate L1d-hot softmax, top-k selection, normalization, and route packing.
-                    for (int r = 0; r < live; ++r)
+                // Phase 3: Parallel L2-hot softmax, top-k selection, normalization, and route packing.
+                int expert_order[kMaxStackExperts];
+#pragma omp for schedule(static)
+                for (int r = 0; r < row_count; ++r)
+                {
+                    float *probs = logits_buf + static_cast<size_t>(r) * static_cast<size_t>(num_experts);
+                    primitives::softmax_row_fp32(probs, num_experts);
+                    const int rg = row_start + r;
+                    if (snapshot_logits_out)
                     {
-                        float *probs = tile_logits[r];
-                        primitives::softmax_row_fp32(probs, num_experts);
-                        const int rg = row_start + r0 + r;
-                        if (snapshot_logits_out)
-                        {
-                            std::memcpy(
-                                snapshot_logits_out + static_cast<size_t>(rg) * static_cast<size_t>(num_experts),
-                                probs,
-                                static_cast<size_t>(num_experts) * sizeof(float));
-                        }
-                        for (int e = 0; e < num_experts; ++e)
-                            expert_order[e] = e;
-                        std::partial_sort(
-                            expert_order,
-                            expert_order + top_k,
-                            expert_order + num_experts,
-                            [probs](int left, int right) { return probs[left] > probs[right]; });
-                        float topk_sum = 0.0f;
-                        for (int k = 0; k < top_k; ++k)
-                            topk_sum += probs[expert_order[k]];
-                        float *dst_pack = packed_all + static_cast<size_t>(rg) * packed_width;
-                        for (int k = 0; k < top_k; ++k)
-                        {
-                            dst_pack[static_cast<size_t>(k)] = static_cast<float>(expert_order[k]);
-                            dst_pack[static_cast<size_t>(top_k + k)] =
-                                norm_topk_prob ? (probs[expert_order[k]] / topk_sum) : probs[expert_order[k]];
-                        }
+                        std::memcpy(
+                            snapshot_logits_out + static_cast<size_t>(rg) * static_cast<size_t>(num_experts),
+                            probs,
+                            static_cast<size_t>(num_experts) * sizeof(float));
+                    }
+                    for (int e = 0; e < num_experts; ++e)
+                        expert_order[e] = e;
+                    std::partial_sort(
+                        expert_order,
+                        expert_order + top_k,
+                        expert_order + num_experts,
+                        [probs](int left, int right) { return probs[left] > probs[right]; });
+                    float topk_sum = 0.0f;
+                    for (int k = 0; k < top_k; ++k)
+                        topk_sum += probs[expert_order[k]];
+                    float *dst_pack = packed_all + static_cast<size_t>(rg) * packed_width;
+                    for (int k = 0; k < top_k; ++k)
+                    {
+                        dst_pack[static_cast<size_t>(k)] = static_cast<float>(expert_order[k]);
+                        dst_pack[static_cast<size_t>(top_k + k)] =
+                            norm_topk_prob ? (probs[expert_order[k]] / topk_sum) : probs[expert_order[k]];
                     }
                 }
             };
@@ -393,7 +560,10 @@ namespace llaminar2
         }
     }
 
-    void MoERoutingStage::enableSequenceParallelCPUPrefill(ITPContext *tp_ctx, int rank)
+    void MoERoutingStage::enableSequenceParallelCPUPrefill(
+        ITPContext *tp_ctx,
+        int rank,
+        std::shared_ptr<SPPrefillRouterScratch> shared_scratch)
     {
         if (!params_.device_id.is_cpu() || !tp_ctx || tp_ctx->degree() < 2 ||
             rank < 0 || rank >= tp_ctx->degree() ||
@@ -414,6 +584,16 @@ namespace llaminar2
         sp_prefill_rank_ = rank;
         sp_packed_routes_.resize(
             static_cast<size_t>(params_.seq_len) * static_cast<size_t>(params_.top_k) * 2u);
+        sp_router_scratch_ = shared_scratch ? std::move(shared_scratch)
+                                            : std::make_shared<SPPrefillRouterScratch>();
+        const auto slice = computeQwen4ExpSPRowSlice(params_.seq_len, rank, tp_ctx->degree());
+        const size_t m_tiles = static_cast<size_t>((slice.row_count + 3) / 4);
+        const size_t need_a = m_tiles * 4u * static_cast<size_t>(params_.d_model) + 16u;
+        const size_t need_l = static_cast<size_t>(std::max(1, slice.row_count)) * static_cast<size_t>(params_.num_experts);
+        if (sp_router_scratch_->a_packed.size() < need_a)
+            sp_router_scratch_->a_packed.resize(need_a);
+        if (sp_router_scratch_->logits.size() < need_l)
+            sp_router_scratch_->logits.resize(need_l);
     }
 
     void MoERoutingStage::resetSessionState()
@@ -1622,17 +1802,28 @@ namespace llaminar2
                     cached_routing_.router_logits.clear();
 #endif
                     const auto *gate_u16 = static_cast<const uint16_t *>(gate_data);
+                    if (!sp_router_scratch_)
+                        sp_router_scratch_ = std::make_shared<SPPrefillRouterScratch>();
+                    const size_t need_a = static_cast<size_t>((row_count + 3) / 4) * 4u * static_cast<size_t>(d_model) + 16u;
+                    const size_t need_l = static_cast<size_t>(std::max(1, row_count)) * static_cast<size_t>(num_experts);
+                    if (sp_router_scratch_->a_packed.size() < need_a)
+                        sp_router_scratch_->a_packed.resize(need_a);
+                    if (sp_router_scratch_->logits.size() < need_l)
+                        sp_router_scratch_->logits.resize(need_l);
+                    const uintptr_t raw_a = reinterpret_cast<uintptr_t>(sp_router_scratch_->a_packed.data());
+                    float *const a_packed_aligned = reinterpret_cast<float *>((raw_a + 63u) & ~uintptr_t{63u});
+                    float *const logits_buf = sp_router_scratch_->logits.data();
                     if (gate_type == TensorType::FP16)
                     {
                         runFusedSPRouterAVX512<TensorType::FP16, true>(
-                            hidden, gate_u16, q8_dst, packed_all, snapshot_logits,
+                            hidden, gate_u16, q8_dst, a_packed_aligned, logits_buf, packed_all, snapshot_logits,
                             seq_len, row_start, row_count, d_model, num_experts, top_k,
                             params_.norm_topk_prob);
                     }
                     else
                     {
                         runFusedSPRouterAVX512<TensorType::BF16, false>(
-                            hidden, gate_u16, q8_dst, packed_all, snapshot_logits,
+                            hidden, gate_u16, q8_dst, a_packed_aligned, logits_buf, packed_all, snapshot_logits,
                             seq_len, row_start, row_count, d_model, num_experts, top_k,
                             params_.norm_topk_prob);
                     }

@@ -662,28 +662,22 @@ namespace llaminar2::cpu_gdn_epoch
             return _mm256_mask_mov_ps(f_norm, is_sub, _mm256_castsi256_ps(sub_bits));
         }
 
-        /** @brief Round normal FP64 lanes to exact IEEE-754 RNE FP32 values kept in FP64 (zero traps). */
+        /** @brief Exact IEEE-754 RNE rounding of FP64 lanes to FP32 kept in FP64 (fast normal path, zero traps). */
         inline __m512d roundToFP32AsDouble(__m512d d) noexcept
         {
             const __m512i di = _mm512_castpd_si512(d);
             const __m512i absd = _mm512_and_si512(di, _mm512_set1_epi64(0x7FFFFFFFFFFFFFFFLL));
-            const __mmask8 is_sub = static_cast<__mmask8>(
-                _mm512_cmpneq_epi64_mask(absd, _mm512_setzero_si512()) &
-                _mm512_cmplt_epu64_mask(absd, _mm512_set1_epi64(0x3810000000000000LL)));
+            const __m512i abs_m1 = _mm512_add_epi64(absd, _mm512_set1_epi64(-1));
+            const __mmask8 is_sub = _mm512_cmplt_epu64_mask(abs_m1, _mm512_set1_epi64(0x380FFFFFFFFFFFFFLL));
             if (__builtin_expect(is_sub == 0, 1))
                 return _mm512_cvtps_pd(_mm512_cvtpd_ps(d));
-            if (is_sub == 0xFF)
-            {
-                return _mm512_mul_pd(
-                    _mm512_roundscale_pd(_mm512_mul_pd(d, _mm512_set1_pd(0x1p+149)),
-                                         _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC),
-                    _mm512_set1_pd(0x1p-149));
-            }
-            const __m512d d_norm = _mm512_cvtps_pd(_mm512_cvtpd_ps(_mm512_maskz_mov_pd(static_cast<__mmask8>(~is_sub), d)));
             const __m512d d_sub = _mm512_mul_pd(
-                _mm512_roundscale_pd(_mm512_mul_pd(d, _mm512_set1_pd(0x1p+149)),
+                _mm512_roundscale_pd(_mm512_mul_pd(_mm512_maskz_mov_pd(is_sub, d), _mm512_set1_pd(0x1p+149)),
                                      _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC),
                 _mm512_set1_pd(0x1p-149));
+            if (is_sub == 0xFF)
+                return d_sub;
+            const __m512d d_norm = _mm512_cvtps_pd(_mm512_cvtpd_ps(_mm512_maskz_mov_pd(static_cast<__mmask8>(~is_sub), d)));
             return _mm512_mask_mov_pd(d_norm, is_sub, d_sub);
         }
 
@@ -722,15 +716,15 @@ namespace llaminar2::cpu_gdn_epoch
             return roundToFP32AsDouble(s_rto);
         }
 
-        /** @brief Fast exact IEEE-754 RNE FP32 FMA in FP64 with inline normal/subnormal/mixed paths. */
+        /** @brief Fast exact IEEE-754 RNE FP32 FMA in FP64 (zero-roundscale normal fast path + single-roundscale subnormal path). */
         inline __m512d fmaAsDoubleExact(__m512d da, __m512d db, __m512d dc) noexcept
         {
             const __m512d s = _mm512_fmadd_pd(da, db, dc);
             const __m512i si = _mm512_castpd_si512(s);
-            const __m512i abs_s = _mm512_and_si512(si, _mm512_set1_epi64(0x7FFFFFFFFFFFFFFFLL));
-            const __mmask8 is_sub = static_cast<__mmask8>(
-                _mm512_cmpneq_epi64_mask(abs_s, _mm512_setzero_si512()) &
-                _mm512_cmplt_epu64_mask(abs_s, _mm512_set1_epi64(0x3810000000000000LL)));
+            const __m512i abs_mask = _mm512_set1_epi64(0x7FFFFFFFFFFFFFFFLL);
+            const __m512i abs_s = _mm512_and_si512(si, abs_mask);
+            const __m512i abs_m1 = _mm512_add_epi64(abs_s, _mm512_set1_epi64(-1));
+            const __mmask8 is_sub = _mm512_cmplt_epu64_mask(abs_m1, _mm512_set1_epi64(0x380FFFFFFFFFFFFFLL));
             if (__builtin_expect(is_sub == 0, 1))
             {
                 const __mmask8 tie = _mm512_cmpeq_epi64_mask(
@@ -739,26 +733,22 @@ namespace llaminar2::cpu_gdn_epoch
                     return _mm512_cvtps_pd(_mm512_cvtpd_ps(s));
                 return fmaAsDoubleRTOFallback(da, db, dc);
             }
-            const __m512d sc = _mm512_mul_pd(_mm512_castsi512_pd(abs_s), _mm512_set1_pd(0x1p+149));
-            const __m512d tr = _mm512_roundscale_pd(sc, _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
-            const __mmask8 tie_sub = static_cast<__mmask8>(
-                is_sub & _mm512_cmp_pd_mask(_mm512_sub_pd(sc, tr), _mm512_set1_pd(0.5), _CMP_EQ_OQ));
             const __mmask8 not_sub = static_cast<__mmask8>(~is_sub);
+            const __m512d s_sc = _mm512_mul_pd(_mm512_maskz_mov_pd(is_sub, s), _mm512_set1_pd(0x1p+149));
+            const __m512d r_sc = _mm512_roundscale_pd(s_sc, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+            const __m512i diff_abs = _mm512_and_si512(_mm512_castpd_si512(_mm512_sub_pd(s_sc, r_sc)), abs_mask);
+            const __mmask8 tie_sub = static_cast<__mmask8>(
+                is_sub & _mm512_cmpeq_epi64_mask(diff_abs, _mm512_set1_epi64(0x3FE0000000000000LL)));
             const __mmask8 tie_norm = static_cast<__mmask8>(
                 not_sub & _mm512_cmpeq_epi64_mask(
                     _mm512_and_si512(si, _mm512_set1_epi64(0x1FFFFFFFLL)), _mm512_set1_epi64(0x10000000LL)));
-            if (__builtin_expect((tie_sub | tie_norm) == 0, 1))
-            {
-                const __m512d r_sub = _mm512_mul_pd(
-                    _mm512_roundscale_pd(_mm512_mul_pd(s, _mm512_set1_pd(0x1p+149)),
-                                         _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC),
-                    _mm512_set1_pd(0x1p-149));
-                if (is_sub == 0xFF)
-                    return r_sub;
-                const __m512d r_norm = _mm512_cvtps_pd(_mm512_cvtpd_ps(_mm512_maskz_mov_pd(not_sub, s)));
-                return _mm512_mask_mov_pd(r_norm, is_sub, r_sub);
-            }
-            return fmaAsDoubleRTOFallback(da, db, dc);
+            if (__builtin_expect((tie_norm | tie_sub) != 0, 0))
+                return fmaAsDoubleRTOFallback(da, db, dc);
+            const __m512d r_sub = _mm512_mul_pd(r_sc, _mm512_set1_pd(0x1p-149));
+            if (is_sub == 0xFF)
+                return r_sub;
+            const __m512d r_norm = _mm512_cvtps_pd(_mm512_cvtpd_ps(_mm512_maskz_mov_pd(not_sub, s)));
+            return _mm512_mask_mov_pd(r_norm, is_sub, r_sub);
         }
 
         /** @brief Return minimum unbiased binary exponent among nonzero floats in [src, src+n), or 128 if all zero. */
@@ -882,7 +872,7 @@ namespace llaminar2::cpu_gdn_epoch
         }
 
         template <int Rows>
-        inline void projectPrecomputedSubnormalSafe(
+        __attribute__((noinline)) inline void projectPrecomputedSubnormalSafe(
             int kw,
             int slice_cols,
             const double *d_slice_matrix,
@@ -962,7 +952,7 @@ namespace llaminar2::cpu_gdn_epoch
         }
 
         template <int Vecs64>
-        inline void flushTileSubnormalSafe(
+        __attribute__((noinline)) inline void flushTileSubnormalSafe(
             int kw,
             int slice_cols,
             double *d_slice_matrix,
@@ -1531,6 +1521,8 @@ namespace llaminar2::cpu_gdn_epoch
 #if defined(__AVX512F__)
                     if (activeISALevel() == ISALevel::AVX512)
                     {
+                        for (; vi + 64 <= slice_cols; vi += 64)
+                            flushCompactTile<SIMD512, 4>(kw, slice_cols, slice_matrix, k_rows, v_rows, decays, betas, vi, min_nz32);
                         for (; vi + 32 <= slice_cols; vi += 32)
                             flushCompactTile<SIMD512, 2>(kw, slice_cols, slice_matrix, k_rows, v_rows, decays, betas, vi, min_nz32);
                         for (; vi + 16 <= slice_cols; vi += 16)
