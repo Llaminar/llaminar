@@ -1157,13 +1157,16 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
                 // Full tiles of raw keys need no shortlist. The last key blocks, which have no selected tile, finish them while it is being made.
                 const unsigned rawJobs = Selected ? min(unsigned(plan.strip.raw / 16 * plan.strip.groups), kRawBlocks) : 0u;
                 bool raw = b >= keyBlocks - kRawBlocks && b - (keyBlocks - kRawBlocks) < rawJobs;
+                // The leader of the shortlist is the last key block that is free for a tile with selected rows. It takes the last place, which stays
+                // empty unless every other key block has such a tile.
+                const unsigned place = Selected ? (b ? b - 1u : keyBlocks - 1u) : b;
 #pragma unroll 1
                 for (int w = 0; w < waves(); ++w)
                 {
                     const int base = 10 * w;
                     const unsigned tasks = plan.tasks(base);
 #pragma unroll 1
-                    for (unsigned job = raw ? b - (keyBlocks - kRawBlocks) : rawJobs + b; job < tasks;)
+                    for (unsigned job = raw ? b - (keyBlocks - kRawBlocks) : rawJobs + place; job < tasks;)
                     {
                         const unsigned task = plan.task(job, base);
                         const int tile = task / plan.strip.groups;
@@ -1187,7 +1190,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
                             if (live) phase.arrive(Logits);
                             else __syncthreads();
                         }
-                        job = raw ? rawJobs + b : job + keyBlocks;
+                        job = raw ? rawJobs + place : job + keyBlocks;
                         raw = false;
                     }
                     // The next wave overwrites the scores of this one.
