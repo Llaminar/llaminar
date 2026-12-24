@@ -780,7 +780,6 @@ void DeepSeekV4CUDAKernels::replayHopperPost(bool flow)
             target.down = d[next];
         }
         upload(gate, g); upload(up, u); upload(down, d);
-        upload(router, std::vector<std::uint16_t>(router.count, 0));
         const backend::FloatingDecodeSharedExpertBinding spec{
             {nullptr, f, width}, {nullptr, f, width}, {nullptr, width, f}, llaminar2::DeviceMoEWeightFormat::BF16,
             activation, span(gateScratch).subspan(1, f), span(upScratch).subspan(1, f), span(shared).subspan(1, width), owner};
@@ -832,15 +831,46 @@ void DeepSeekV4CUDAKernels::replayHopperPost(bool flow)
         ASSERT_EQ(params.gridDim.x, flow ? decode_flow::PostAttentionSchedule::kGrid : std::min(258u, unsigned(resident * (hardware.multiProcessorCount - 1))));
         ASSERT_TRUE(graph.instantiate());
         std::vector<float> first;
-        // The middle requests select the same IDs from different banks.
-        // Reuse the captured graph and finish on the original placement.
-        for (int direction : {1, -1, 0, 1})
+        std::uint32_t replays = 0; // launches of this captured graph, counted where they happen
+        // Low and Tie select the same IDs on different placement banks. The
+        // last High restores the original router and must reproduce every byte.
+        enum class Ranking { High, Low, Tie, AllUnderflow, OneSurvivor };
+        for (Ranking mode : {Ranking::High, Ranking::Low, Ranking::Tie, Ranking::AllUnderflow,
+                             Ranking::OneSurvivor, Ranking::High})
         {
-            SCOPED_TRACE(direction);
-            r.active_bank = direction < 0 ? 1u : 0u;
+            const bool masked = mode == Ranking::AllUnderflow || mode == Ranking::OneSurvivor;
+            if (masked && topK != 6) continue;
+            SCOPED_TRACE(static_cast<int>(mode));
+            ++replays;
+            r.active_bank = mode == Ranking::Low || mode == Ranking::OneSurvivor ? 1u : 0u;
             r.banks[r.active_bank].epoch = ++r.active_epoch;
             std::vector<float> scores(experts);
-            for (int e = 0; e < experts; ++e) scores[e] = direction * e * 0.125f;
+            std::vector<std::uint16_t> gateWords(router.count, 0);
+            std::vector<int> expectedIds(topK);
+            if (masked)
+            {
+                // The hidden row is near +1. A single -256 term makes expf
+                // underflow, but bias +2 selects that zero score ahead of
+                // sqrt(log(2)). In round two, finite -1e30 beats log(0).
+                // All six underflow: IDs 6..11 win. With one survivor at
+                // ID 255 the remaining ties go to IDs 0..4, not 250..254.
+                const bool all = mode == Ranking::AllUnderflow;
+                const int start = all ? 0 : experts - topK;
+                for (int i = 0; i < topK; ++i)
+                {
+                    const int e = start + i;
+                    scores[e] = 2.f;
+                    if (all || e != experts - 1) gateWords[e * width] = qat::encodeBF16(-256.f);
+                    expectedIds[i] = all ? topK + i : (i == 0 ? experts - 1 : i - 1);
+                }
+            }
+            else
+            {
+                const int direction = mode == Ranking::High ? 1 : mode == Ranking::Low ? -1 : 0;
+                for (int e = 0; e < experts; ++e) scores[e] = direction * e * 0.125f;
+                for (int i = 0; i < topK; ++i) expectedIds[i] = (direction > 0 ? experts - topK : 0) + i;
+            }
+            upload(router, gateWords);
             upload(bias, scores);
             upload(runtime, initial);
             upload(owners, std::vector<int>(topK, -919));
@@ -861,18 +891,29 @@ void DeepSeekV4CUDAKernels::replayHopperPost(bool flow)
             }
             const auto ledger = download(runtime);
             const auto probabilities = download(weights);
-            const int begin = direction > 0 ? experts - topK : 0;
+            if (masked)
+            {
+                const auto distribution = download(logits);
+                for (int i = 0; i < experts; ++i)
+                {
+                    const float expected = mode == Ranking::AllUnderflow ? (i < topK ? 0.f : 1.f / (experts - topK))
+                                                                          : (i == experts - 1 ? 1.f : 0.f);
+                    ASSERT_EQ(qat::bitsOf(distribution[i]), qat::bitsOf(expected));
+                }
+            }
             std::vector<int> oracleIds(topK);
             for (int i = 0; i < topK; ++i)
             {
-                ASSERT_EQ(selected[i], begin + i);
-                ASSERT_EQ(ledger.front().topk_expert_ids[i], begin + i);
+                ASSERT_EQ(selected[i], expectedIds[i]);
+                ASSERT_EQ(ledger.front().topk_expert_ids[i], expectedIds[i]);
                 ASSERT_EQ(qat::bitsOf(ledger.front().topk_weights[i]), qat::bitsOf(probabilities[i]));
-                oracleIds[i] = (begin + i + int(r.active_bank)) % experts;
+                if (mode == Ranking::OneSurvivor)
+                    ASSERT_EQ(qat::bitsOf(probabilities[i]), qat::bitsOf(i == 0 ? routeScale : 0.f));
+                oracleIds[i] = (expectedIds[i] + int(r.active_bank)) % experts;
             }
             for (int i = 0; i < experts; ++i)
             {
-                const unsigned expected = i >= begin && i < begin + topK;
+                const unsigned expected = std::count(expectedIds.begin(), expectedIds.end(), i);
                 ASSERT_EQ(ledger.front().decode_histogram[i], expected);
                 ASSERT_EQ(ledger.front().decode_local_histogram[i], expected);
             }
@@ -898,13 +939,13 @@ void DeepSeekV4CUDAKernels::replayHopperPost(bool flow)
                 ASSERT_EQ(qat::bitsOf(total[c + 1]), qat::bitsOf(common[c + 1] + sum));
             }
             if (first.empty()) first = output;
-            else if (direction == 1) ASSERT_EQ(std::memcmp(first.data(), output.data(), output.size() * sizeof(float)), 0);
+            else if (mode == Ranking::High) ASSERT_EQ(std::memcmp(first.data(), output.data(), output.size() * sizeof(float)), 0);
         }
         if (flow)
         {
             std::uint32_t launches = 0;
             std::memcpy(&launches, download(bank).data() + offsetof(decode_flow::PostAttentionBank, signals) + offsetof(decode_flow::Signals, launches), 4u);
-            ASSERT_EQ(launches, 4u) << "every launch must close its own number";
+            ASSERT_EQ(launches, replays) << "every launch must close its own number";
         }
     }
 }

@@ -63,6 +63,7 @@ namespace llaminar2::deepseek4::decode_flow
         static constexpr unsigned kMixers = 24;
         Packet partial[kMixers + 1][kThreads]; ///< Chains of every mixer, then those of the RMS of all streams.
         float collapsed[4096];                 ///< Hidden row before its normalization. Every reader normalizes it itself.
+        float square[kThreads];                ///< Chains of the RMS of that row.
     };
     /** @brief Persistent memory of the pre-attention flow. */
     struct PreAttentionBank
@@ -94,8 +95,7 @@ namespace llaminar2::deepseek4::decode_flow
     // ---------------------------------------------------------------------------------------------- weights
     /**
      * @brief A matrix of exact FP8 weights: E4M3 codes [N][K] and the biased exponent of the factor of every block [N/128][K/128].
-     * The checkpoint stores its attention projections like this. A BF16 file repeats every weight with twice the bytes. Products are formed in
-     * FP32 from the exact value, so both sources give the same bits.
+     * The checkpoint stores its attention projections like this. A BF16 file repeats every weight with twice the bytes.
      */
     struct ExactMatrix
     {
@@ -108,14 +108,16 @@ namespace llaminar2::deepseek4::decode_flow
         ExactMatrix queryA, rawKV, queryB, indexQuery, outputA, outputB;
     };
 
+    /** Neighbouring FP8 weights that one block holds while their input row is still being computed: 16 columns with K = 4096, 64 with K = 1024. */
+    inline constexpr unsigned kPanelBytes = 65536;
+
     /** @brief Neighbouring output columns. */
     struct ColumnRange
     {
         unsigned first = 0, count = 0;
     };
     /**
-     * @return Columns of owner @p owner of @p owners. Shares differ by one column at most. Neighbours lie in the same blocks of FP8 weights, so an
-     *         owner applies the factors of a block to its input once instead of once per column.
+     * @return Columns of owner @p owner of @p owners. Shares differ by one column at most.
      */
     DSV4_FLOW_HD ColumnRange ownColumns(unsigned owner, unsigned owners, unsigned columns) noexcept
     {
@@ -124,42 +126,40 @@ namespace llaminar2::deepseek4::decode_flow
     }
 
     /**
-     * @brief What one team of 128 threads projects, one entry per thread.
-     * Weights travel in units of 4 KB: one column of 4096 FP8 weights, or half a column of BF16 weights.
+     * @brief What one team of 128 threads projects of the matrices that exist as BF16 only, one entry per thread.
+     * Weights travel in units of 4 KB, half a column of 4096.
      */
     struct TeamEntry
     {
         static constexpr unsigned kNone = ~0u;
-        static constexpr unsigned kMaxUnits = 28, kMaxColumns = 20, kGroups = 4;
-        unsigned column = kNone; ///< Column number @p at of the team: matrix | first unit << 4 | number in the matrix << 16.
+        static constexpr unsigned kMaxUnits = 36, kMaxColumns = 18, kGroups = 3;
+        unsigned column = kNone; ///< Column number @p at of the team: matrix | number in the matrix << 16. Its units are 2 at and 2 at + 1.
         unsigned unit = kNone;   ///< Unit number @p at of the team: matrix | half << 4 | number in the matrix << 8.
         unsigned end = 0;        ///< Columns of the team up to and including group @p at.
         bool fits = false;       ///< The whole list keeps the limits above.
 
         /**
-         * @param matrices Has count(), columns(m), isExact(m) and group(m). Matrices come in the order in which somebody waits for them. A group is
+         * @param matrices Has count(), columns(m) and group(m). Matrices come in the order in which somebody waits for them. A group is
          *        reported as soon as its last column is done.
          */
         template <class Matrices>
         DSV4_FLOW_HD static TeamEntry of(const Matrices &matrices, unsigned owner, unsigned owners, unsigned at) noexcept
         {
             TeamEntry e;
-            unsigned columns = 0, units = 0;
+            unsigned columns = 0;
 #if defined(__CUDACC__)
 #pragma unroll 1 // It runs while the block waits anyway. Copies would only take room in the first 64 KB of the kernel, see CUDADeepSeekV4PreAttentionFlow.cuh.
 #endif
             for (unsigned m = 0; m < matrices.count(); ++m)
             {
-                const unsigned half = matrices.isExact(m) ? 0u : 1u; // one more bit of the unit number
                 const ColumnRange own = ownColumns(owner, owners, matrices.columns(m));
-                const unsigned c = at - columns, u = at - units; // huge when at lies before this matrix
-                if (c < own.count) e.column = m | (units + (c << half)) << 4 | (own.first + c) << 16;
-                if (u < own.count << half) e.unit = m | (u & half) << 4 | (own.first + (u >> half)) << 8;
+                const unsigned c = at - columns, u = at - 2u * columns; // huge when at lies before this matrix
+                if (c < own.count) e.column = m | (own.first + c) << 16;
+                if (u < 2u * own.count) e.unit = m | (u & 1u) << 4 | (own.first + (u >> 1)) << 8;
                 columns += own.count;
-                units += own.count << half;
                 if (matrices.group(m) <= at) e.end = columns;
             }
-            e.fits = columns <= kMaxColumns && units <= kMaxUnits;
+            e.fits = columns <= kMaxColumns && 2u * columns <= kMaxUnits;
             return e;
         }
     };
@@ -181,56 +181,70 @@ namespace llaminar2::deepseek4::decode_flow
     }
 
     /**
-     * @brief Block ranges of the pre-attention flow: early blocks, row stream, query stream, and one block for results of later kernels.
+     * @brief Block ranges of the pre-attention flow: early blocks, one block for each panel of query A and of the raw row, and the holders of the query panels.
      * When they are done, the first blocks compute the attention and the last kOutputBlocks the low-rank output projection.
      */
     struct PreAttentionSchedule
     {
-        static constexpr unsigned kOutputBlocks = 256; ///< Hold the first weights of the output projection while the attention runs.
+        static constexpr unsigned kOutputBlocks = 256; ///< One panel of the low-rank output projection each.
         static constexpr unsigned kValueBlocks = 64;   ///< One per partition and slice of the values.
         static constexpr unsigned kRawBlocks = 16;     ///< Key blocks that begin with rows which need no shortlist.
         static constexpr unsigned kMinimumGrid = kOutputBlocks + 2u * kValueBlocks;
-        static constexpr unsigned kRowColumns = 8;     ///< Normalized-row columns that one block holds before its input exists.
         static constexpr unsigned kGroups = 4;         ///< Output groups of one participant: half of the model.
+        // Panels: 1024 x 4096, 512 x 4096, 16384 x 1024, 8192 x 1024 and twice 4096 x 4096 FP8 weights.
+        static constexpr unsigned kQueryAPanels = 64, kRawPanels = 32, kQueryPanels = 256, kIndexPanels = 128;
+        static constexpr unsigned kRowBlocks = kQueryAPanels + kRawPanels;
+        static_assert(kQueryPanels * kPanelBytes == 16384u * 1024u && kOutputBlocks * kPanelBytes == 4096u * 4096u);
 
-        unsigned grid = 0, early = 0, row = 0, query = 0, attention = 0;
+        unsigned grid = 0, early = 0, query = 0, attention = 0;
         bool shortlist = false;
 
-        /** @param indexHeads Heads of the shortlist, zero without one. @param queryAColumns Rank of the query bottleneck. */
-        DSV4_FLOW_HD static PreAttentionSchedule of(unsigned grid, unsigned indexHeads, unsigned queryAColumns) noexcept
+        /** @param indexHeads Heads of the shortlist, zero without one. */
+        DSV4_FLOW_HD static PreAttentionSchedule of(unsigned grid, unsigned indexHeads) noexcept
         {
             PreAttentionSchedule s;
             s.grid = grid;
             s.shortlist = indexHeads != 0u;
             s.early = 1u + indexHeads > kResidualWorkers ? 1u + indexHeads : kResidualWorkers; // one index head per block beside block zero
-            s.row = (queryAColumns + kRowColumns - 1u) / kRowColumns; // query A is held completely: no load is left when its input arrives
-            const unsigned others = 1u + s.early + s.row;
-            s.query = grid > others ? grid - others : 0u;
+            s.query = grid > s.early + kRowBlocks ? grid - s.early - kRowBlocks : 0u;
             s.attention = grid > kOutputBlocks ? grid - kOutputBlocks : 0u;
             return s;
         }
         /** @return Whether every job has a block of its own. @param queryHeads Local heads; each one is merged by two key blocks. */
         DSV4_FLOW_HD bool admits(unsigned queryHeads) const noexcept
         {
-            return grid >= kMinimumGrid && query > kValueBlocks / 2u && queryHeads != 0u && 2u * queryHeads < keyBlocks();
+            return grid >= kMinimumGrid && query >= kIndexPanels && queryHeads != 0u && queryHeads <= kIndexPanels && 2u * queryHeads < keyBlocks() &&
+                   firstJob() + kJobs <= grid - queryHeads;
         }
         /** @return Blocks of the attention that do not own a value partition. */
         DSV4_FLOW_HD unsigned keyBlocks() const noexcept { return attention - kValueBlocks; }
+        /** @return Number of query panels: those of the index query first, then those of query B. */
+        DSV4_FLOW_HD unsigned panels() const noexcept { return kQueryPanels + (shortlist ? kIndexPanels : 0u); }
         /**
-         * @return Blocks that hold query columns. The query stream refills its rings. Without a shortlist the early blocks hold one filling each,
-         * except the one that finishes the raw row. With a shortlist they hold index keys instead: half of them update the residual streams
-         * first, and columns that they load only afterwards would keep everybody waiting for the index query.
+         * @return Number of block @p b among the holders of query panels, counted from the end of the grid: output blocks have nothing else to do then, and
+         * without a shortlist the attention blocks get no panel at all. Holder h owns the panels h, h + query, and so on.
          */
-        DSV4_FLOW_HD unsigned holders() const noexcept { return query + (shortlist ? 0u : early - 1u); }
-        /** @return Number of early block @p b among the holders. Without a shortlist block one finishes the raw row and is missing there. */
-        DSV4_FLOW_HD unsigned holder(unsigned b) const noexcept { return query + (b ? b - 1u : 0u); }
+        DSV4_FLOW_HD unsigned holder(unsigned b) const noexcept { return grid - 1u - b; }
+        /** @return First of the output blocks that do a single job beside the critical path. None of them finishes a query head. */
+        DSV4_FLOW_HD unsigned firstJob() const noexcept { return attention > early + kRowBlocks ? attention : early + kRowBlocks; }
+        static constexpr unsigned kFoldBlocks = 128, kJobs = 5u + kFoldBlocks;
+        /**
+         * @return Columns of the output projection for block @p b. The attention blocks are idle while the low-rank row is formed and load a whole panel in that
+         * time. The output blocks can only start to load when their share of that row is done, so they get half a panel or nothing.
+         */
+        DSV4_FLOW_HD ColumnRange outputColumns(unsigned b) const noexcept
+        {
+            constexpr unsigned columns = 4096, whole = 16, half = 8;
+            const unsigned first = b < attention ? whole * b : whole * attention + half * (b - attention);
+            return first < columns ? ColumnRange{first, b < attention ? whole : half} : ColumnRange{columns, 0u};
+        }
     };
 
     /** @return Whether a CUDA device can run the pre-attention flow with and without a shortlist. Layout, loader and admission ask the same question. */
     DSV4_FLOW_HD bool admitsDevice(int major, int minor, int multiprocessors) noexcept
     {
         const unsigned grid = multiprocessors > 0 ? kResidents * static_cast<unsigned>(multiprocessors) : 0u;
-        return major == 9 && minor == 0 && PreAttentionSchedule::of(grid, 0u, 1024u).admits(32u) && PreAttentionSchedule::of(grid, 64u, 1024u).admits(32u);
+        return major == 9 && minor == 0 && PreAttentionSchedule::of(grid, 0u).admits(32u) && PreAttentionSchedule::of(grid, 64u).admits(32u);
     }
 
     /**

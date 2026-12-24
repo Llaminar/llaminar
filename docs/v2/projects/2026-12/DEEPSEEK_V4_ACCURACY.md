@@ -1,6 +1,6 @@
 # DeepSeek-V4 accuracy evidence
 
-See `.agents/llaminar-testing/references/accuracy-panels.md` and [prefill arithmetic](DEEPSEEK_V4_PREFILL.md).
+See `.agents/llaminar-testing/references/accuracy-panels.md`, [prefill arithmetic](DEEPSEEK_V4_PREFILL.md).
 
 ## Status
 
@@ -9,13 +9,15 @@ See `.agents/llaminar-testing/references/accuracy-panels.md` and [prefill arithm
   Each reproduced the control's logits with one CUDA and one hosted CPU participant, including reset.
   This is static assignment, not two CPUs plus two GPUs or dynamic migration.
 - **Dec 21 CUDA TP2:** Peer236 `80f0f899b3f2…` and TC8 `c00ec1f2bbb3…` reproduced all 1,152
-  unstripped answers (`60277c52e14e…`) without regrading. After retirement, an independent recount
-  (`6616719d0336433d`) matched all 7,905 completion IDs and finish reasons, verified every cold 32K
-  prompt echo and reconciled 2,304 chunks and 6,753 ordinary forwards per H100. Authored TP2, 1M,
+  unstripped answers (`60277c52e14e…`) without regrading. A recount
+  (`6616719d0336433d`) matched all 7,905 completion IDs, finish reasons and cold 32K prompt echoes,
+  2,304 chunks and 6,753 ordinary forwards per H100. Authored TP2, 1M,
   no MTP, greedy, thinking off, seed 42, limit 64, EOS stop. Not [#84 logit equality](DEEPSEEK_V4.md).
   Exact: 469 vs vLLM 475/467/477. Paired difference −0.347 pp; one-sided 95% lower bound −1.389 pp
   clears −2 pp (40,000 question resamples, seed 20261218). Non-inferiority only. The Dec 18 control
   failed (460, lower bound −2.141 pp).
+- **Dec 24 tensor-core decode:** same panel, same scores (469), 1,110 of 1,152 texts equal. Little
+  power for decode: [limits](DEEPSEEK_V4.md#decode-projections-on-tensor-cores-2026-12-24).
 - **Static TP2 + two CPU shards:** TC8 matched its prior mixed build, including resets.
 
 ### Archived cross-topology comparison

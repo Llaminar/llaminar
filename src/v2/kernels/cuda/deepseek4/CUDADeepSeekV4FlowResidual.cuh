@@ -28,6 +28,7 @@ namespace llaminar2::deepseek4::cuda::residual
     {
         float weight[kSteps][kMixers][kChains]; ///< This worker's part of all mixer columns.
         float stream[kSteps][kChains];          ///< Updated streams; step = 16 * copy + column / 256.
+        float hidden[16][kChains];              ///< This worker's columns of the collapsed row.
         float fold[5][256];
         float coefficient[8];
     };
@@ -57,6 +58,21 @@ namespace llaminar2::deepseek4::cuda::residual
         float *const to = s.weight[step][column];
 #pragma unroll
         for (unsigned i = 0; i < 12; ++i) held_columns::copy16(to + i * 4u, from + (i >> 1) * 16384u + (i & 1u) * 4u);
+    }
+
+    /**
+     * @brief The same copies, issued by the upper half of the block alone. The lower half has the critical requests of update() and must not wait
+     * behind 3072 copy requests in the queue of its SM. Lanes 2p and 2p + 1 take the two halves of the eight words of step p, so one instruction
+     * asks for sixteen lines instead of thirty-two.
+     */
+    __device__ __forceinline__ void preloadByUpperHalf(const float *weights, unsigned worker, Scratch &s)
+    {
+        static_assert(kSteps * 2u == 128u && kChains == 8u);
+        const unsigned u = threadIdx.x - 128u, step = u >> 1, half = (u & 1u) * 4u;
+        const float *const from = weights + step * 256u + worker * kChains + half;
+        float *const to = s.weight[step][0] + half;
+#pragma unroll
+        for (unsigned c = 0; c < kMixers; ++c) held_columns::copy16(to + c * kChains, from + std::size_t(c) * 16384u);
     }
 
     /** @brief The block that the streams receive next: a finished row, or partials of all ranks when the graph declared their sum inline. */
@@ -110,12 +126,12 @@ namespace llaminar2::deepseek4::cuda::residual
             for (unsigned k = 0; k < 4; ++k) x[k] = a.trunk[k * 4096u + column];
             request = block.request(column);
         }
-        preload(weights, worker, s);
+        else preloadByUpperHalf(weights, worker, s);
         const float *const post = s.fold[0], *const comb = s.fold[0] + 4;
         if (t < 20u) s.fold[0][t] = coefficient;
-        __syncthreads();
         if (t < 128u)
         {
+            asm volatile("bar.sync 1,128;" ::: "memory"); // The coefficients are in shared memory. The upper half is still issuing copies.
             const float value = block.receive(column, request);
             float y[4];
 #pragma unroll
@@ -161,7 +177,7 @@ namespace llaminar2::deepseek4::cuda::residual
     /**
      * @brief Coefficients of the collapse and this worker's columns of the hidden row.
      * The row leaves without its normalization. That takes the RMS of all columns, so the workers would have to exchange their chains once more.
-     * Every reader has the whole row and reduces the chains within its own block instead, which saves a trip through global memory.
+     * Every reader gets the chains together with the row and reduces them within its own block instead, which saves a trip through global memory.
      */
     __device__ __forceinline__ void collapse(const HCReadArgs &a, Packets &packets, unsigned tag, unsigned worker, Scratch &s)
     {
@@ -189,58 +205,37 @@ namespace llaminar2::deepseek4::cuda::residual
             float z = 0.f;
 #pragma unroll
             for (unsigned k = 0; k < 4; ++k) z = fmaf(s.fold[0][k], s.stream[16u * k + q][j], z);
-            packets.collapsed[256u * q + kChains * worker + j] = z;
+            packets.collapsed[256u * q + kChains * worker + j] = s.hidden[q][j] = z;
+        }
+        __syncthreads();
+        if (t < kChains)
+        {
+            float square = 0.f;
+#pragma unroll
+            for (unsigned q = 0; q < 16; ++q) square = fmaf(s.hidden[q][t], s.hidden[q][t], square);
+            packets.square[kChains * worker + t] = square;
         }
     }
 
-    /**
-     * @return Factor that normalizes the hidden row, for every thread of a block that has read all of it.
-     * @param x Columns t + 256 k of the collapsed row: chain t of the program with phases. The tree is the same, too.
-     */
-    __device__ __forceinline__ float inverseRMS(const HCReadArgs &a, const float (&x)[16], float (&scratch)[256])
+    /** @return Factor that normalizes the hidden row, for every thread of a block. @param chain Packets::square of this thread. */
+    __device__ __forceinline__ float inverseRMS(const HCReadArgs &a, float chain, float (&scratch)[256])
     {
-        float partial = 0.f;
-#pragma unroll
-        for (unsigned k = 0; k < 16; ++k) partial = fmaf(x[k], x[k], partial);
-        return cuda_detail::originalRMSInverse(cuda_detail::reduce256(partial, scratch), 4096, a.outputEps);
-    }
-    /**
-     * @brief The same for a team, whose threads read chains 2t and 2t + 1. Both teams of the block hold the whole row.
-     * @param inverse A word that nobody overwrites afterwards: the teams go on without waiting for each other.
-     */
-    __device__ __forceinline__ float inverseRMS(const HCReadArgs &a, const float2 (&x)[16], float (&scratch)[256], float &inverse)
-    {
-        const unsigned t = held_columns::thread();
-        if (t < 128u)
-        {
-            float2 partial = make_float2(0.f, 0.f);
-#pragma unroll
-            for (unsigned k = 0; k < 16; ++k)
-            {
-                partial.x = fmaf(x[k].x, x[k].x, partial.x);
-                partial.y = fmaf(x[k].y, x[k].y, partial.y);
-            }
-            *reinterpret_cast<float2 *>(scratch + 2u * t) = partial;
-        }
-        __syncthreads();
-        if (t < 32u)
-        {
-            const float sum = foldRow(scratch);
-            if (!t) inverse = cuda_detail::originalRMSInverse(sum, 4096, a.outputEps);
-        }
-        __syncthreads();
-        return inverse;
+        return cuda_detail::originalRMSInverse(cuda_detail::reduce256(chain, scratch), 4096, a.outputEps);
     }
     /** @brief Publish the normalized row for later kernels. One block, off the critical path. */
     __device__ __forceinline__ void publishHidden(const HCReadArgs &a, const Packets &packets, float (&scratch)[256])
     {
         const unsigned t = threadIdx.x;
-        float x[16];
+        float x[16], gain[16]; // All loads before the first store: a possible alias would make each of them wait for the last.
 #pragma unroll
-        for (unsigned k = 0; k < 16; ++k) x[k] = packets.collapsed[t + 256u * k];
-        const float inverse = inverseRMS(a, x, scratch);
+        for (unsigned k = 0; k < 16; ++k)
+        {
+            x[k] = packets.collapsed[t + 256u * k];
+            gain[k] = a.gain[t + 256u * k];
+        }
+        const float inverse = inverseRMS(a, packets.square[t], scratch);
 #pragma unroll
-        for (unsigned k = 0; k < 16; ++k) a.output[t + 256u * k] = x[k] * inverse * a.gain[t + 256u * k];
+        for (unsigned k = 0; k < 16; ++k) a.output[t + 256u * k] = x[k] * inverse * gain[k];
     }
 
     /** @brief Publish all mixer results and the coefficients of the next update. One block, off the critical path. */
