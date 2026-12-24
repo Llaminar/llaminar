@@ -30798,6 +30798,23 @@ if(HAVE_CUDA)
         LABELS "V2;Integration;ProductionTestPreflight;CUDA;GraphCapture;Replay;Regression"
         MPI_PROCS 1 NO_MODELS TIMEOUT 30)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDASharedDeferredGridReplay)
+
+    # A captured step that owns its page pool: grants, held requests, registered
+    # readers, storage completions and live grids, over frames in any order.
+    add_executable(v2_integration_cuda_paged_kv_feasibility integration/backends/Test__CUDAPagedKVFeasibility.cpp
+        integration/backends/CUDAPagedKVFeasibility.cu)
+    if(LLAMINAR_SHARED_CORE)
+        target_link_libraries(v2_integration_cuda_paged_kv_feasibility PRIVATE llaminar2_core GTest::gtest GTest::gtest_main)
+    else()
+        target_link_libraries(v2_integration_cuda_paged_kv_feasibility PRIVATE
+            -Wl,--start-group llaminar2_core -Wl,--whole-archive cuda_backend -Wl,--no-whole-archive -Wl,--end-group
+            GTest::gtest GTest::gtest_main)
+    endif()
+    add_v2_test(V2_Integration_CUDAPagedKVFeasibility
+        COMMAND $<TARGET_FILE:v2_integration_cuda_paged_kv_feasibility>
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;GraphCapture;Serving;PagedKV;Replay;Regression"
+        MPI_PROCS 1 NO_MODELS TIMEOUT 120)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDAPagedKVFeasibility)
     add_v2_test(V2_Integration_CUDA_MoEArrivalFirstReplayAfterRequestReset
         COMMAND $<TARGET_FILE:v2_integration_cuda_graph_capture>
             --gtest_filter=Test__CUDAGraphCapture.FirstArrivalReplayAfterRequestResetUsesNewGrid
@@ -49659,6 +49676,14 @@ add_v2_test(V2_Integration_PooledGroupDecode
     COMMAND $<TARGET_FILE:v2_test_pooled_group_decode>
     LABELS "V2;Integration;ProductionTestPreflight;Serving;ContinuousBatching;Pooled;CPU;Attention;Regression;DeviceFree"
     MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+
+# The rules of the native page pool proof, on the host.
+add_executable(v2_test_paged_kv_feasibility_rules unit/execution/serving/Test__PagedKVFeasibilityRules.cpp)
+target_link_libraries(v2_test_paged_kv_feasibility_rules GTest::gtest GTest::gtest_main)
+add_v2_test(V2_Unit_PagedKVFeasibilityRules
+    COMMAND $<TARGET_FILE:v2_test_paged_kv_feasibility_rules>
+    LABELS "V2;Unit;Serving;PagedKV;DeviceFree"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 30)
 
 # Request-owned recurrent state of a hybrid model on the paged KV pool: exact
 # PMA claim of the priced recurrent line, ring-compatible addressing, seat reset.

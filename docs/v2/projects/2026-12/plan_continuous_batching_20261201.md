@@ -106,7 +106,7 @@ Rules for every step:
 | 2 | The pool correct on a real model, case 1 complete | Done but for the runs and gaps named in §1 |
 | 3 | Every CPU codec on the pool | Done, except the fixed arithmetic order below |
 | 4 | Hybrid, MTP and MoE state on the new system (CPU); case 2 | Done |
-| 5 | The pool on CUDA and ROCm | Not started |
+| 5 | The pool on CUDA and ROCm | 5.0 written for CUDA, not run on a GPU yet |
 | 6 | More than one participant, rank and host | Not started |
 | 7 | `oneshot`, chat and `benchmark` on the session; response custody | Done on one CPU participant; the rest with steps 5 and 6 |
 | 8 | Cutover: §3 emptied, defaults switched | Not started |
@@ -147,6 +147,12 @@ pool.
 ### Step 5: the pool on CUDA and ROCm
 
 - **5.0** The feasibility proof of design §10.4 before the layout is final.
+  The rules of a step (grants, held requests, registered readers, storage
+  completions, live work) are written once and run on host and device. On the
+  host they hold under random traffic (`V2_Unit_PagedKVFeasibilityRules`). The
+  captured CUDA step compiles for `sm_121` and has to equal the host state byte
+  for byte (`V2_Integration_CUDAPagedKVFeasibility`); it has not run on a GPU.
+  ROCm is missing. Without conditional nodes it needs the ticket of §10.2.
 - **5.1** Device-owned pool, tables and grants; paged append and attention for
   every codec; captured serving with output windows; the clarifying sentence
   on the host boundary in `AGENTS.md` and the architecture instruction, and a
