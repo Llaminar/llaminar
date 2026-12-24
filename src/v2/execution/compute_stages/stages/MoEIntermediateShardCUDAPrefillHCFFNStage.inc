@@ -121,6 +121,7 @@ struct CUDAPrefillHCFFNDeclaration
     Qwen4ExpPrimitiveStage::BranchRMSNorm branch_norm;
     std::optional<GEMMStage::Params> injection;
     GEMMStage::Params hc_down;
+    std::optional<Qwen4ExpPrimitiveStage::ResidualDown> hc_activation;
     GEMMStage::Params hc_up;
     Qwen4ExpPrimitiveStage::ResidualRead read;
     std::string terminal_name;
@@ -135,6 +136,7 @@ struct CUDAPrefillHCFFNDeclaration
     std::optional<MoEExpertComputeStage::Params> single_gpu_compute;
     TensorBase *single_gpu_routed_out = nullptr;
     BufferId single_gpu_routed_out_buffer_id = BufferId::MOE_COMBINED_OUTPUT;
+    bool single_gpu_routed_floating = false;
 };
 
 class CUDARetainedPrefillHCFFNStage final : public IComputeStage, public IWorkspaceConsumer, public IPrefillHCPrefixStage
@@ -163,6 +165,7 @@ public:
             .branch_norm = decl_.branch_norm,
             .injection = decl_.injection,
             .hc_down = decl_.hc_down,
+            .hc_activation = decl_.hc_activation,
             .hc_up = decl_.hc_up,
             .read = decl_.read,
             .iq4nl_hc_fast = false,
@@ -321,8 +324,9 @@ public:
         for (auto &out : outputs_)
             out.lease = TransferEngine::instance().retainCapturedDeviceStorage(*out.tensor, device(), out.bytes);
 
+        const bool routed_floating = routedHasFloating();
         const std::size_t base_scratch = cuda_prefill_hc_ffn::retainedCUDAPrefillHCFFNScratchBytes(
-            M, H, decl_.low_rank, decl_.router.num_experts, K, Fr, decl_.shared.intermediate);
+            M, H, decl_.low_rank, decl_.router.num_experts, K, Fr, decl_.shared.intermediate, routed_floating);
         const std::size_t scratch_bytes = totalScratchBytes();
         scratch_ = workspace_->retainBuffer(kCUDAPrefillHCFFNScratchBank, 0, scratch_bytes);
         if (!scratch_ || !scratch_->data())
@@ -373,15 +377,17 @@ public:
 
         if (!exportCUDAPrefillHCFFNMatrixOperand(
                 decl_.hc_down.prepared_store->gemmKernel(*decl_.hc_down.prepared_ref),
-                decl_.low_rank, 4 * H, false, inv.hc_down))
+                decl_.low_rank, 4 * H, true, inv.hc_down))
             throw std::runtime_error("CUDARetainedPrefillHCFFN failed to export hc_down operand");
         inv.hc_raw_down_out = static_cast<float *>(decl_.hc_down.C->gpu_data_ptr());
         inv.hc_activated_down_out = static_cast<float *>(
-            decl_.hc_up.hc_residual_down ? decl_.hc_up.hc_residual_down->activated->gpu_data_ptr() : decl_.hc_down.C->gpu_data_ptr());
+            decl_.hc_activation
+                ? decl_.hc_activation->output.tensor->gpu_data_ptr()
+                : (decl_.hc_up.hc_residual_down ? decl_.hc_up.hc_residual_down->activated->gpu_data_ptr() : decl_.hc_down.C->gpu_data_ptr()));
 
         if (!exportCUDAPrefillHCFFNMatrixOperand(
                 decl_.hc_up.prepared_store->gemmKernel(*decl_.hc_up.prepared_ref),
-                4 * H, decl_.low_rank, false, inv.hc_up))
+                4 * H, decl_.low_rank, true, inv.hc_up))
             throw std::runtime_error("CUDARetainedPrefillHCFFN failed to export hc_up operand");
         inv.hc_read_logits_out = static_cast<float *>(decl_.hc_up.C->gpu_data_ptr());
         inv.hc_mixed_out = static_cast<float *>(decl_.read.output.tensor->gpu_data_ptr());
@@ -402,18 +408,18 @@ public:
 
         if (!exportCUDAPrefillHCFFNMatrixOperand(
                 decl_.shared.prepared_store->gemmKernel(*decl_.shared.prepared_ref_gate),
-                decl_.shared.intermediate, H, false, inv.shared_gate) ||
+                decl_.shared.intermediate, H, true, inv.shared_gate) ||
             !exportCUDAPrefillHCFFNMatrixOperand(
                 decl_.shared.prepared_store->gemmKernel(*decl_.shared.prepared_ref_up),
-                decl_.shared.intermediate, H, false, inv.shared_up) ||
+                decl_.shared.intermediate, H, true, inv.shared_up) ||
             !exportCUDAPrefillHCFFNMatrixOperand(
                 decl_.shared.prepared_store->gemmKernel(*decl_.shared.prepared_ref_down),
-                H, decl_.shared.intermediate, false, inv.shared_down))
+                H, decl_.shared.intermediate, true, inv.shared_down))
             throw std::runtime_error("CUDARetainedPrefillHCFFN failed to export shared expert operands");
         inv.shared_output = static_cast<float *>(decl_.shared.output->gpu_data_ptr());
 
         if (decl_.single_gpu_compute)
-            ensureSingleGPULocalMoERuntimeBankPrepared(*decl_.single_gpu_compute, H, Fr, stream);
+            ensureSingleGPULocalMoERuntimeBankPrepared(*decl_.single_gpu_compute, H, Fr, stream, true);
         IMoERuntimeTable *const rt = runtimeTable();
         inv.runtime_layer = rt ? rt->deviceLayerState(layer) : nullptr;
         if (!inv.runtime_layer)
@@ -422,48 +428,63 @@ public:
         std::uint64_t gu_mask = 0u, dn_mask = 0u;
         bool saw_valid_gu = false;
         bool gu_all_coded = true;
+        bool saw_routed_floating = routed_floating;
         const bool overlay_mode = isOverlayMode();
 
         if (decl_.binding)
         {
             const auto &p = decl_.binding->params;
-            for (const auto &desc : decl_.binding->descriptors)
+            if (deviceMoEWeightFormatIsFloating(decl_.binding->format))
             {
-                if (desc.gate.valid())
-                {
-                    saw_valid_gu = true;
-                    gu_mask |= (1ull << desc.gate.codebook_id);
-                    if ((desc.gate.metadata_layout & 0x80u) == 0u) gu_all_coded = false;
-                }
-                if (desc.up.valid())
-                {
-                    saw_valid_gu = true;
-                    gu_mask |= (1ull << desc.up.codebook_id);
-                    if ((desc.up.metadata_layout & 0x80u) == 0u) gu_all_coded = false;
-                }
-                if (desc.down.valid()) dn_mask |= (1ull << desc.down.codebook_id);
+                saw_routed_floating = true;
+                gu_all_coded = false;
             }
-            bool has_cpu_cohort_peer = false;
-            if (p.family && p.family->cohort())
+            else
             {
-                for (const auto &member : p.family->cohort()->participants())
+                for (const auto &desc : decl_.binding->descriptors)
                 {
-                    if (member.address.toLocalDeviceId().is_cpu())
+                    if (deviceMoEWeightFormatIsFloating(desc.weight_format))
                     {
-                        has_cpu_cohort_peer = true;
-                        break;
+                        saw_routed_floating = true;
+                        gu_all_coded = false;
+                        continue;
+                    }
+                    if (desc.gate.valid())
+                    {
+                        saw_valid_gu = true;
+                        gu_mask |= (1ull << desc.gate.codebook_id);
+                        if ((desc.gate.metadata_layout & 0x80u) == 0u) gu_all_coded = false;
+                    }
+                    if (desc.up.valid())
+                    {
+                        saw_valid_gu = true;
+                        gu_mask |= (1ull << desc.up.codebook_id);
+                        if ((desc.up.metadata_layout & 0x80u) == 0u) gu_all_coded = false;
+                    }
+                    if (desc.down.valid()) dn_mask |= (1ull << desc.down.codebook_id);
+                }
+                bool has_cpu_cohort_peer = false;
+                if (p.family && p.family->cohort())
+                {
+                    for (const auto &member : p.family->cohort()->participants())
+                    {
+                        if (member.address.toLocalDeviceId().is_cpu())
+                        {
+                            has_cpu_cohort_peer = true;
+                            break;
+                        }
                     }
                 }
-            }
-            if (gu_mask == 0u || dn_mask == 0u || has_cpu_cohort_peer || overlay_mode)
-            {
-                gu_mask |= decl_.binding->descriptor_declaration.nativeGateUpEnvelope().execution_codebook_mask;
-                dn_mask |= decl_.binding->descriptor_declaration.nativeDownEnvelope().execution_codebook_mask;
-                if (has_cpu_cohort_peer || !saw_valid_gu)
+                if (gu_mask == 0u || dn_mask == 0u || has_cpu_cohort_peer || overlay_mode)
+                {
+                    gu_mask |= decl_.binding->descriptor_declaration.nativeGateUpEnvelope().execution_codebook_mask;
+                    dn_mask |= decl_.binding->descriptor_declaration.nativeDownEnvelope().execution_codebook_mask;
+                    if (has_cpu_cohort_peer || !saw_valid_gu)
+                        gu_all_coded = false;
+                }
+                if (!saw_valid_gu)
                     gu_all_coded = false;
             }
-            if (!saw_valid_gu)
-                gu_all_coded = false;
             inv.route_partials = static_cast<float *>(p.route_partials.tensor->gpu_data_ptr());
             if (!overlay_mode)
             {
@@ -485,9 +506,16 @@ public:
                 DeviceMoEExpertDescriptor desc{};
                 if (!exportDeviceMoEExpertWeightDescriptors(
                         c.prepared_gate_gemm[e], c.prepared_up_gemm[e], c.prepared_down_gemm[e],
-                        H, Fr, desc) ||
-                    desc.weight_format != DeviceMoEWeightFormat::NativeQuantised)
-                    throw std::runtime_error("CUDARetainedPrefillHCFFN SingleGPU requires NativeQuantised experts");
+                        H, Fr, desc))
+                    throw std::runtime_error("CUDARetainedPrefillHCFFN SingleGPU failed to export expert descriptors");
+                if (deviceMoEWeightFormatIsFloating(desc.weight_format))
+                {
+                    saw_routed_floating = true;
+                    gu_all_coded = false;
+                    continue;
+                }
+                if (desc.weight_format != DeviceMoEWeightFormat::NativeQuantised)
+                    throw std::runtime_error("CUDARetainedPrefillHCFFN SingleGPU unsupported expert format");
                 if (desc.gate.valid())
                 {
                     saw_valid_gu = true;
@@ -503,7 +531,7 @@ public:
                 if (desc.down.valid())
                     dn_mask |= (1ull << desc.down.codebook_id);
             }
-            if (!saw_valid_gu)
+            if (!saw_valid_gu && !saw_routed_floating)
             {
                 gu_all_coded = false;
                 gu_mask = (1ull << 19);
@@ -515,8 +543,6 @@ public:
             }
             else
             {
-                const std::size_t base_scratch = cuda_prefill_hc_ffn::retainedCUDAPrefillHCFFNScratchBytes(
-                    M, H, decl_.low_rank, decl_.router.num_experts, K, Fr, decl_.shared.intermediate);
                 const std::size_t aligned_base = (base_scratch + 63u) & ~std::size_t(63u);
                 inv.route_partials = reinterpret_cast<float *>(
                     static_cast<std::uint8_t *>(scratch_->data()) + aligned_base);
@@ -837,6 +863,7 @@ public:
         inv.routed_gate_up_codebook_mask = gu_mask;
         inv.routed_down_codebook_mask = dn_mask;
         inv.routed_gate_up_all_coded = gu_all_coded;
+        inv.routed_has_floating = saw_routed_floating;
 
         inv.scratch = scratch_->data();
         inv.scratch_bytes = base_scratch;
@@ -935,6 +962,13 @@ public:
             mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.scratch));
             mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.live_rows));
             mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.overlay));
+            mix(static_cast<std::uint64_t>(admission_->invocation.routed_has_floating));
+            mix(static_cast<std::uint64_t>(admission_->invocation.hc_down.encoding));
+            mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.hc_down.floating_weights));
+            mix(static_cast<std::uint64_t>(admission_->invocation.hc_up.encoding));
+            mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.hc_up.floating_weights));
+            mix(static_cast<std::uint64_t>(admission_->invocation.shared_gate.encoding));
+            mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.shared_gate.floating_weights));
             mix(workspace_id_);
         }
         return h ? h : 1u;
@@ -995,11 +1029,18 @@ private:
     int layerIndex() const noexcept { return decl_.binding ? decl_.binding->layer : computeDecl().layer_idx; }
     IMoERuntimeTable *runtimeTable() const noexcept { return decl_.binding ? static_cast<IMoERuntimeTable *>(decl_.binding->params.runtime) : computeDecl().moe_runtime_table; }
 
+    bool routedHasFloating() const noexcept
+    {
+        if (decl_.binding)
+            return deviceMoEWeightFormatIsFloating(decl_.binding->format);
+        return decl_.single_gpu_routed_floating;
+    }
+
     std::size_t totalScratchBytes() const noexcept
     {
         const std::size_t base = cuda_prefill_hc_ffn::retainedCUDAPrefillHCFFNScratchBytes(
             rowsCount(), modelColumns(), decl_.low_rank, decl_.router.num_experts,
-            topKCount(), routedIntermediate(), decl_.shared.intermediate);
+            topKCount(), routedIntermediate(), decl_.shared.intermediate, routedHasFloating());
         const std::size_t overlay_tail = isOverlayMode()
             ? (kCUDAPrefillOverlayMaxCtas * cuda_mapped_overlay::kRegion1OverlayCtaScratchStrideBytes + 64u)
             : 0u;
@@ -1083,7 +1124,9 @@ private:
             if (decl_.injection)
                 addOutput(dynamic_cast<TensorBase *>(decl_.injection->C), *decl_.injection->c_buffer_id, uM * 4u);
             addOutput(dynamic_cast<TensorBase *>(decl_.hc_down.C), *decl_.hc_down.c_buffer_id, uM * uR);
-            if (decl_.hc_up.hc_residual_down)
+            if (decl_.hc_activation)
+                addOutput(decl_.hc_activation->output.tensor, decl_.hc_activation->output.buffer, uM * uR);
+            else if (decl_.hc_up.hc_residual_down)
                 addOutput(decl_.hc_up.hc_residual_down->activated, decl_.hc_up.hc_residual_down->buffer, uM * uR);
             addOutput(dynamic_cast<TensorBase *>(decl_.hc_up.C), *decl_.hc_up.c_buffer_id, uM * 4u * uH);
             addOutput(decl_.read.output.tensor, decl_.read.output.buffer, uM * uH);

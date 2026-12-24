@@ -23,26 +23,48 @@ namespace
         int sm_count,
         cuda_verifier_hc_ffn::VerifierProjection &proj)
     {
+        proj = {};
         if (!engine) return false;
         DeviceNativeQuantisedMatrixDesc desc{};
-        if (!engine->exportNativeQuantisedMatrixDesc(desc) ||
-            !desc.valid() || desc.n != n || desc.k != k ||
-            !desc.source_identity_present)
-            return false;
-        const int cb = desc.codebook_id;
-        if (!(cb == 0 || (cb >= 4 && cb <= 17) || cb == 19 || cb == 24 || cb == 25 || cb == 26))
-            return false;
-        int ordered = 0, partitions = 0;
-        if (!cudaNativeQuantisedGemvTuned_queryCanonicalM1Schedule(
-                desc.source_codebook_id, n, k, sm_count, &ordered, &partitions) ||
-            partitions <= 0 || partitions > k / 32 || (!ordered && partitions != 1))
-            return false;
-        proj.weights = desc;
-        proj.output = output;
-        proj.k_partitions = partitions;
-        proj.blocks_per_partition = (k / 32 + partitions - 1) / partitions;
-        proj.ordered_kpar = (ordered != 0);
-        return true;
+        if (engine->exportNativeQuantisedMatrixDesc(desc) &&
+            desc.valid() && desc.n == n && desc.k == k &&
+            desc.source_identity_present)
+        {
+            const int cb = desc.codebook_id;
+            if (cb == 0 || (cb >= 4 && cb <= 17) || cb == 19 || cb == 24 || cb == 25 || cb == 26)
+            {
+                int ordered = 0, partitions = 0;
+                if (!cudaNativeQuantisedGemvTuned_queryCanonicalM1Schedule(
+                        desc.source_codebook_id, n, k, sm_count, &ordered, &partitions) ||
+                    partitions <= 0 || partitions > k / 32 || (!ordered && partitions != 1))
+                    return false;
+                proj.encoding = cuda_verifier_hc_ffn::WeightEncoding::NativeQuantised;
+                proj.weights = desc;
+                proj.output = output;
+                proj.k_partitions = partitions;
+                proj.blocks_per_partition = (k / 32 + partitions - 1) / partitions;
+                proj.ordered_kpar = (ordered != 0);
+                return true;
+            }
+        }
+        ContiguousFloatingPointWeightDescriptor fdesc{};
+        if (engine->exportContiguousFloatingPointWeights(fdesc) &&
+            fdesc.valid() && fdesc.n == n && fdesc.k == k)
+        {
+            if (fdesc.type == TensorType::FP16) proj.encoding = cuda_verifier_hc_ffn::WeightEncoding::FP16;
+            else if (fdesc.type == TensorType::BF16) proj.encoding = cuda_verifier_hc_ffn::WeightEncoding::BF16;
+            else if (fdesc.type == TensorType::FP32) proj.encoding = cuda_verifier_hc_ffn::WeightEncoding::FP32;
+            else return false;
+            proj.floating_weights = fdesc.data;
+            proj.float_n = n;
+            proj.float_k = k;
+            proj.output = output;
+            proj.k_partitions = 1;
+            proj.blocks_per_partition = 1;
+            proj.ordered_kpar = false;
+            return true;
+        }
+        return false;
     }
 
     bool exportCUDAVerifierHCFFNFloatOperand(
@@ -115,7 +137,9 @@ public:
         if (decl_.injection)
             addOutput(dynamic_cast<TensorBase *>(decl_.injection->C), *decl_.injection->c_buffer_id, uM * 4u);
         addOutput(dynamic_cast<TensorBase *>(decl_.hc_down.C), *decl_.hc_down.c_buffer_id, uM * uR);
-        if (decl_.hc_up.hc_residual_down)
+        if (decl_.hc_activation)
+            addOutput(decl_.hc_activation->output.tensor, decl_.hc_activation->output.buffer, uM * uR);
+        else if (decl_.hc_up.hc_residual_down)
             addOutput(decl_.hc_up.hc_residual_down->activated, decl_.hc_up.hc_residual_down->buffer, uM * uR);
         addOutput(dynamic_cast<TensorBase *>(decl_.hc_up.C), *decl_.hc_up.c_buffer_id, uM * 4u * uH);
         addOutput(decl_.read.output.tensor, decl_.read.output.buffer, uM * uH);
@@ -294,12 +318,18 @@ public:
                 decl_.low_rank, 4 * H, hw.sm_count, inv.hc_down))
             throw std::runtime_error("CUDARetainedGroupedVerifierHCFFN failed to bind hc_down operand");
         inv.hc_activated_down_out = static_cast<float *>(
-            decl_.hc_up.hc_residual_down ? decl_.hc_up.hc_residual_down->activated->gpu_data_ptr() : decl_.hc_down.C->gpu_data_ptr());
+            decl_.hc_activation
+                ? decl_.hc_activation->output.tensor->gpu_data_ptr()
+                : (decl_.hc_up.hc_residual_down ? decl_.hc_up.hc_residual_down->activated->gpu_data_ptr() : decl_.hc_down.C->gpu_data_ptr()));
         {
             auto *up_eng = decl_.hc_up.prepared_store->gemmKernel(*decl_.hc_up.prepared_ref);
-            if (!up_eng || !up_eng->exportNativeQuantisedMatrixDesc(inv.hc_up_weights) ||
-                !inv.hc_up_weights.valid() || inv.hc_up_weights.n != 4 * H || inv.hc_up_weights.k != decl_.low_rank)
-                throw std::runtime_error("CUDARetainedGroupedVerifierHCFFN failed to bind hc_up operand");
+            if (!(up_eng && up_eng->exportNativeQuantisedMatrixDesc(inv.hc_up_weights) &&
+                  inv.hc_up_weights.valid() && inv.hc_up_weights.n == 4 * H && inv.hc_up_weights.k == decl_.low_rank))
+            {
+                inv.hc_up_weights = {};
+                if (!exportCUDAVerifierHCFFNFloatOperand(up_eng, 4 * H, decl_.low_rank, inv.hc_up_float))
+                    throw std::runtime_error("CUDARetainedGroupedVerifierHCFFN failed to bind hc_up operand");
+            }
         }
         inv.hc_read_logits_out = static_cast<float *>(decl_.hc_up.C->gpu_data_ptr());
         inv.hc_mixed_out = static_cast<float *>(decl_.read.output.tensor->gpu_data_ptr());
@@ -343,37 +373,50 @@ public:
         inv.shared_output = static_cast<float *>(decl_.shared.output->gpu_data_ptr());
 
         if (decl_.single_gpu_compute)
-            ensureSingleGPULocalMoERuntimeBankPrepared(*decl_.single_gpu_compute, H, Fr, stream);
+            ensureSingleGPULocalMoERuntimeBankPrepared(*decl_.single_gpu_compute, H, Fr, stream, true);
         IMoERuntimeTable *const rt = runtimeTable();
         inv.runtime_layer = rt ? rt->deviceLayerState(layerIndex()) : nullptr;
         if (!inv.runtime_layer)
             throw std::runtime_error("CUDARetainedGroupedVerifierHCFFN missing device runtime layer state");
         std::uint64_t gu_mask = 0u, dn_mask = 0u;
+        bool saw_routed_floating = false;
         if (decl_.binding)
         {
             const auto &p = decl_.binding->params;
-            for (const auto &desc : decl_.binding->descriptors)
+            if (deviceMoEWeightFormatIsFloating(decl_.binding->format))
             {
-                if (desc.gate.valid()) gu_mask |= (1ull << desc.gate.codebook_id);
-                if (desc.up.valid())   gu_mask |= (1ull << desc.up.codebook_id);
-                if (desc.down.valid()) dn_mask |= (1ull << desc.down.codebook_id);
+                saw_routed_floating = true;
             }
-            bool has_cpu_cohort_peer = false;
-            if (p.family && p.family->cohort())
+            else
             {
-                for (const auto &member : p.family->cohort()->participants())
+                for (const auto &desc : decl_.binding->descriptors)
                 {
-                    if (member.address.toLocalDeviceId().is_cpu())
+                    if (deviceMoEWeightFormatIsFloating(desc.weight_format))
                     {
-                        has_cpu_cohort_peer = true;
-                        break;
+                        saw_routed_floating = true;
+                        continue;
+                    }
+                    if (desc.gate.valid()) gu_mask |= (1ull << desc.gate.codebook_id);
+                    if (desc.up.valid())   gu_mask |= (1ull << desc.up.codebook_id);
+                    if (desc.down.valid()) dn_mask |= (1ull << desc.down.codebook_id);
+                }
+                bool has_cpu_cohort_peer = false;
+                if (p.family && p.family->cohort())
+                {
+                    for (const auto &member : p.family->cohort()->participants())
+                    {
+                        if (member.address.toLocalDeviceId().is_cpu())
+                        {
+                            has_cpu_cohort_peer = true;
+                            break;
+                        }
                     }
                 }
-            }
-            if (gu_mask == 0u || dn_mask == 0u || has_cpu_cohort_peer)
-            {
-                gu_mask |= decl_.binding->descriptor_declaration.nativeGateUpEnvelope().execution_codebook_mask;
-                dn_mask |= decl_.binding->descriptor_declaration.nativeDownEnvelope().execution_codebook_mask;
+                if (gu_mask == 0u || dn_mask == 0u || has_cpu_cohort_peer)
+                {
+                    gu_mask |= decl_.binding->descriptor_declaration.nativeGateUpEnvelope().execution_codebook_mask;
+                    dn_mask |= decl_.binding->descriptor_declaration.nativeDownEnvelope().execution_codebook_mask;
+                }
             }
             inv.route_partials = static_cast<float *>(p.route_partials.tensor->gpu_data_ptr());
             inv.routed_out = static_cast<float *>(p.output.tensor->gpu_data_ptr());
@@ -388,15 +431,24 @@ public:
                 DeviceMoEExpertDescriptor desc{};
                 if (!exportDeviceMoEExpertWeightDescriptors(
                         c.prepared_gate_gemm[e], c.prepared_up_gemm[e], c.prepared_down_gemm[e],
-                        H, Fr, desc) ||
-                    desc.weight_format != DeviceMoEWeightFormat::NativeQuantised)
-                    throw std::runtime_error("CUDARetainedGroupedVerifierHCFFN SingleGPU requires NativeQuantised experts");
+                        H, Fr, desc))
+                    throw std::runtime_error("CUDARetainedGroupedVerifierHCFFN SingleGPU failed to export expert descriptors");
+                if (deviceMoEWeightFormatIsFloating(desc.weight_format))
+                {
+                    saw_routed_floating = true;
+                    continue;
+                }
+                if (desc.weight_format != DeviceMoEWeightFormat::NativeQuantised)
+                    throw std::runtime_error("CUDARetainedGroupedVerifierHCFFN SingleGPU unsupported expert format");
                 if (desc.gate.valid()) gu_mask |= (1ull << desc.gate.codebook_id);
                 if (desc.up.valid())   gu_mask |= (1ull << desc.up.codebook_id);
                 if (desc.down.valid()) dn_mask |= (1ull << desc.down.codebook_id);
             }
-            if (gu_mask == 0u) gu_mask = (1ull << 19);
-            if (dn_mask == 0u) dn_mask = (1ull << 19);
+            if (!saw_routed_floating)
+            {
+                if (gu_mask == 0u) gu_mask = (1ull << 19);
+                if (dn_mask == 0u) dn_mask = (1ull << 19);
+            }
             if (c.canonical_route_contributions)
             {
                 inv.route_partials = static_cast<float *>(c.canonical_route_contributions->gpu_data_ptr());
@@ -411,6 +463,7 @@ public:
         }
         inv.routed_gate_up_codebook_mask = gu_mask;
         inv.routed_down_codebook_mask = dn_mask;
+        inv.routed_has_floating = saw_routed_floating;
         inv.routed_gate_up_k_partitions = std::min(CUDAMoEBatchInvariantPolicy::gate_up_k_partitions, H / 32);
         inv.routed_down_k_partitions = std::min(CUDAMoEBatchInvariantPolicy::down_k_partitions, Fr / 32);
 
@@ -475,6 +528,13 @@ public:
             mix(admission_->grid);
             mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.scratch));
             mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.live_rows));
+            mix(static_cast<std::uint64_t>(admission_->invocation.routed_has_floating));
+            mix(static_cast<std::uint64_t>(admission_->invocation.hc_down.encoding));
+            mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.hc_down.floating_weights));
+            mix(static_cast<std::uint64_t>(admission_->invocation.hc_up_float.encoding));
+            mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.hc_up_float.floating_weights));
+            mix(static_cast<std::uint64_t>(admission_->invocation.shared_gate.encoding));
+            mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.shared_gate.floating_weights));
             mix(workspace_id_);
         }
         return h ? h : 1u;

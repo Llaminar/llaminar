@@ -115,9 +115,9 @@ namespace llaminar2::sphc_bridge
                     throw std::runtime_error("RetainedPrefillSPHC failed to export CUDA hc_injection");
                 inv.hc_injection_out = args.hc_injection_out;
             }
-            if (!exportMatrix(args.hc_down_gemm, args.low_rank, 4 * args.hidden, false, inv.hc_down))
+            if (!exportMatrix(args.hc_down_gemm, args.low_rank, 4 * args.hidden, true, inv.hc_down))
                 throw std::runtime_error("RetainedPrefillSPHC failed to export CUDA hc_down");
-            if (!exportMatrix(args.hc_up_gemm, 4 * args.hidden, args.low_rank, false, inv.hc_up))
+            if (!exportMatrix(args.hc_up_gemm, 4 * args.hidden, args.low_rank, true, inv.hc_up))
                 throw std::runtime_error("RetainedPrefillSPHC failed to export CUDA hc_up");
         }
         inv.scratch = args.scratch;

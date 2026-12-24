@@ -12,6 +12,8 @@
 #include "kernels/common/NativeCooperativeKernel.cuh"
 #include "kernels/common/OriginalSingleQ8Block32.cuh"
 #include "kernels/cuda/moe/CUDARetainedHCPrefix.cuh"
+#include "kernels/cuda/qwen4exp/CUDAGroupedVerifierFloat.cuh"
+#include "kernels/cuda/qwen4exp/CUDARetainedPrefillFloat.cuh"
 #include "kernels/qwen4exp/GPUBranchRMSNormBody.cuh"
 #include "kernels/common/GeneralCompatDispatchWarning.h"
 #include "utils/Logger.h"
@@ -542,6 +544,13 @@ namespace
         grid.sync();
 
         // Phase 2: hc_down [R, 4*H] across all live rows.
+        if (DownCb == 0u && inv.hc_down.isFloating())
+        {
+            grouped_verifier::runVerifierFloatProjection(
+                inv.normalized_out, inv.hc_down, inv.hc_down.output, nullptr,
+                live, inv.low_rank, static_cast<int>(bid), static_cast<int>(gdim), sh.norm256);
+        }
+        else
         {
             const auto &wd = inv.hc_down.weights;
             const auto *wd_scales = static_cast<const uint16_t *>(wd.scales);
@@ -606,7 +615,17 @@ namespace
         }
         grid.sync();
 
-        // Phase 3a: /4-SiLU + SingleQ8 or TwoTermQ8.
+        // Phase 3a: /4-SiLU (+ SingleQ8 or TwoTermQ8 when hc_up is quantised).
+        float *act_down = inv.activated_down_out
+            ? inv.activated_down_out
+            : reinterpret_cast<float *>(sb + inv.scratch_off[6]);
+        if (UpCb == 0u && inv.hc_up.isFloating())
+        {
+            retained_prefill::phasePrefillHCDownSiluFloatOnly(
+                live, inv.low_rank, inv.hc_down.output, act_down, nullptr, 1,
+                static_cast<int>(bid), static_cast<int>(gdim));
+        }
+        else
         {
             const unsigned total_blks = static_cast<unsigned>(live) * blocks_r;
             const unsigned g_warp = bid * 8u + warp;
@@ -638,7 +657,14 @@ namespace
         }
         grid.sync();
 
-        // Phase 3b: hc_up [4*H, R] (SingleQ8 or TwoTermQ8).
+        // Phase 3b: hc_up [4*H, R] (Floating, SingleQ8, or TwoTermQ8).
+        if (UpCb == 0u && inv.hc_up.isFloating())
+        {
+            grouped_verifier::runVerifierFloatProjection(
+                act_down, inv.hc_up, inv.hc_up.output, nullptr,
+                live, 4 * inv.hidden, static_cast<int>(bid), static_cast<int>(gdim), sh.norm256);
+        }
+        else
         {
             const auto &wu = inv.hc_up.weights;
             const auto *wu_scales = static_cast<const uint16_t *>(wu.scales);
@@ -755,6 +781,239 @@ namespace
             inv.mixed_out[idx] = mixed * 0.25f;
         }
     }
+
+    /** @brief Roofline 0-ULP M=1..16 Floating / Mixed-{Float, Q8_0} terminal HC Head megakernel. */
+    __global__ __launch_bounds__(kThreads, 2)
+    void cudaGroupedVerifierHCHeadFloatKernel(
+        const __grid_constant__ GroupedVerifierHCHeadInvocation inv)
+    {
+        const int live = inv.live_rows ? *inv.live_rows : inv.row_capacity;
+        if (live <= 0)
+            return;
+        if (live > inv.row_capacity)
+            __trap();
+
+        __shared__ union
+        {
+            float norm256[256];
+            float parts[8][32];
+            struct
+            {
+                float p[8][32];
+                float r[8][32];
+            } dual;
+        } sh;
+
+        auto grid = cooperative_groups::this_grid();
+        const unsigned tid = threadIdx.x;
+        const unsigned warp = tid >> 5;
+        const unsigned lane = tid & 31u;
+        const unsigned bid = blockIdx.x;
+        const unsigned gdim = gridDim.x;
+        const unsigned H = static_cast<unsigned>(inv.hidden);
+        const unsigned R = static_cast<unsigned>(inv.low_rank);
+        const unsigned blocks_4h = (4u * H) >> 5;
+        const unsigned blocks_r = R >> 5;
+
+        auto *sb = static_cast<unsigned char *>(inv.scratch);
+        auto *norm_codes = reinterpret_cast<std::int8_t *>(sb + inv.scratch_off[0]);
+        auto *norm_scales = reinterpret_cast<float *>(sb + inv.scratch_off[1]);
+        auto *down_p_codes = reinterpret_cast<std::int8_t *>(sb + inv.scratch_off[2]);
+        auto *down_p_scales = reinterpret_cast<float *>(sb + inv.scratch_off[3]);
+        auto *down_r_codes = reinterpret_cast<std::int8_t *>(sb + inv.scratch_off[4]);
+        auto *down_r_scales = reinterpret_cast<float *>(sb + inv.scratch_off[5]);
+
+        runWriteNormQ8(inv, live, norm_codes, norm_scales, sh.norm256);
+        grid.sync();
+
+        // Phase 2: hc_down (Floating or Q8_0)
+        if (inv.hc_down.isFloating())
+        {
+            grouped_verifier::runVerifierFloatProjection(
+                inv.normalized_out, inv.hc_down, inv.hc_down.output, nullptr,
+                live, inv.low_rank, static_cast<int>(bid), static_cast<int>(gdim), sh.norm256);
+        }
+        else
+        {
+            const auto &wd = inv.hc_down.weights;
+            const auto *wd_scales = static_cast<const uint16_t *>(wd.scales);
+            const unsigned kb = static_cast<unsigned>(inv.hc_down.k_partitions);
+            const unsigned bps = static_cast<unsigned>(inv.hc_down.blocks_per_partition);
+            const unsigned r_tiles = (R + 31u) >> 5;
+            const unsigned total_tasks = static_cast<unsigned>(live) * r_tiles;
+#pragma unroll 1
+            for (unsigned task = bid; task < total_tasks; task += gdim)
+            {
+                const unsigned row = task / r_tiles;
+                const unsigned col = ((task - row * r_tiles) << 5) | lane;
+                const bool valid = (col < R);
+                const std::int8_t *rc = norm_codes + static_cast<std::size_t>(row) * (4u * H);
+                const float *rs = norm_scales + static_cast<std::size_t>(row) * blocks_4h;
+                float total = 0.0f;
+#pragma unroll 1
+                for (unsigned p_base = 0u; p_base < kb; p_base += 8u)
+                {
+                    const unsigned chunk = min(8u, kb - p_base);
+                    float sum = 0.0f;
+                    if (warp < chunk && valid)
+                    {
+                        const unsigned b0 = (p_base + warp) * bps;
+                        const unsigned b1 = min(blocks_4h, b0 + bps);
+#pragma unroll 1
+                        for (unsigned b = b0; b < b1; ++b)
+                        {
+                            const std::size_t lin = static_cast<std::size_t>(b) * R + col;
+                            const float ws = __half2float(__ushort_as_half(ldGlobalCsU16(wd_scales + lin)));
+                            sum = __fadd_rn(sum, moe::retainedHCQ8Contribution(
+                                wd.payload + lin * 32u, rc + b * 32u, ws, rs[b]));
+                        }
+                    }
+                    if (warp < chunk) sh.parts[warp][lane] = sum;
+                    __syncthreads();
+                    if (warp == 0u && valid)
+                    {
+#pragma unroll 1
+                        for (unsigned dp = 0u; dp < chunk; ++dp)
+                            total = __fadd_rn(total, sh.parts[dp][lane]);
+                    }
+                    __syncthreads();
+                }
+                if (warp == 0u && valid)
+                    inv.hc_down.output[static_cast<std::size_t>(row) * R + col] = total;
+            }
+        }
+        grid.sync();
+
+        // Phase 3a + 3b: /4-SiLU + hc_up (Floating or Q8_0)
+        float *act_down = inv.activated_down_out
+            ? inv.activated_down_out
+            : reinterpret_cast<float *>(sb + inv.scratch_off[6]);
+        if (inv.hc_up.isFloating())
+        {
+            retained_prefill::phasePrefillHCDownSiluFloatOnly(
+                live, inv.low_rank, inv.hc_down.output, act_down, nullptr, 1,
+                static_cast<int>(bid), static_cast<int>(gdim));
+            grid.sync();
+            grouped_verifier::runVerifierFloatProjection(
+                act_down, inv.hc_up, inv.hc_up.output, nullptr,
+                live, 4 * inv.hidden, static_cast<int>(bid), static_cast<int>(gdim), sh.norm256);
+        }
+        else
+        {
+            const unsigned total_blks = static_cast<unsigned>(live) * blocks_r;
+            const unsigned g_warp = bid * 8u + warp;
+            const unsigned total_warps = gdim * 8u;
+#pragma unroll 1
+            for (unsigned b = g_warp; b < total_blks; b += total_warps)
+            {
+                const std::size_t off = static_cast<std::size_t>(b) * 32u + lane;
+                const float scaled = inv.hc_down.output[off] * 0.25f;
+                const float val = scaled * (1.0f / (1.0f + expf(-scaled)));
+                if (!isfinite(val)) __trap();
+                if (inv.activated_down_out != nullptr) inv.activated_down_out[off] = val;
+                if (inv.two_term_up)
+                {
+                    quantizeTwoTermBlock32(
+                        val, down_p_codes + static_cast<std::size_t>(b) * 32u, down_p_scales + b,
+                        down_r_codes + static_cast<std::size_t>(b) * 32u, down_r_scales + b, lane);
+                }
+                else
+                {
+                    original_single_q8::publish(
+                        val, true, down_p_codes + static_cast<std::size_t>(b) * 32u, down_p_scales + b, nullptr, lane);
+                }
+            }
+            grid.sync();
+
+            const auto &wu = inv.hc_up.weights;
+            const auto *wu_scales = static_cast<const uint16_t *>(wu.scales);
+            const unsigned n_up = 4u * H;
+            const unsigned kb = inv.two_term_up ? 1u : static_cast<unsigned>(inv.hc_up.k_partitions);
+            const unsigned bps = inv.two_term_up ? blocks_r : static_cast<unsigned>(inv.hc_up.blocks_per_partition);
+            const unsigned tiles = (n_up + 31u) >> 5;
+            const unsigned total_tasks = static_cast<unsigned>(live) * tiles;
+#pragma unroll 1
+            for (unsigned task = bid; task < total_tasks; task += gdim)
+            {
+                const unsigned row = task / tiles;
+                const unsigned col = ((task - row * tiles) << 5) | lane;
+                const bool valid = (col < n_up);
+                const std::int8_t *pc = down_p_codes + static_cast<std::size_t>(row) * R;
+                const float *ps = down_p_scales + static_cast<std::size_t>(row) * blocks_r;
+                const std::int8_t *rc = down_r_codes + static_cast<std::size_t>(row) * R;
+                const float *rs = down_r_scales + static_cast<std::size_t>(row) * blocks_r;
+                float tp = 0.0f, tr = 0.0f;
+#pragma unroll 1
+                for (unsigned p_base = 0u; p_base < kb; p_base += 8u)
+                {
+                    const unsigned chunk = min(8u, kb - p_base);
+                    float sp = 0.0f, sr = 0.0f;
+                    if (warp < chunk && valid)
+                    {
+                        const unsigned b0 = (p_base + warp) * bps;
+                        const unsigned b1 = min(blocks_r, b0 + bps);
+#pragma unroll 1
+                        for (unsigned b = b0; b < b1; ++b)
+                        {
+                            const std::size_t lin = static_cast<std::size_t>(b) * n_up + col;
+                            const float ws = __half2float(__ushort_as_half(ldGlobalCsU16(wu_scales + lin)));
+                            if (inv.two_term_up)
+                            {
+                                float po = 0.0f, ro = 0.0f;
+                                moe::retainedHCQ8DualContribution(
+                                    wu.payload + lin * 32u, pc + b * 32u, rc + b * 32u, ws, ps[b], rs[b], po, ro);
+                                sp = __fadd_rn(sp, po);
+                                sr = __fadd_rn(sr, ro);
+                            }
+                            else
+                            {
+                                sp = __fadd_rn(sp, moe::retainedHCQ8Contribution(
+                                    wu.payload + lin * 32u, pc + b * 32u, ws, ps[b]));
+                            }
+                        }
+                    }
+                    if (warp < chunk)
+                    {
+                        sh.dual.p[warp][lane] = sp;
+                        if (inv.two_term_up) sh.dual.r[warp][lane] = sr;
+                    }
+                    __syncthreads();
+                    if (warp == 0u && valid)
+                    {
+#pragma unroll 1
+                        for (unsigned dp = 0u; dp < chunk; ++dp)
+                        {
+                            tp = __fadd_rn(tp, sh.dual.p[dp][lane]);
+                            if (inv.two_term_up) tr = __fadd_rn(tr, sh.dual.r[dp][lane]);
+                        }
+                    }
+                    __syncthreads();
+                }
+                if (warp == 0u && valid)
+                    inv.hc_up.output[static_cast<std::size_t>(row) * n_up + col] = inv.two_term_up ? __fadd_rn(tp, tr) : tp;
+            }
+        }
+        grid.sync();
+
+        // Phase 3c: ResidualRead -> mixed_out.
+        const unsigned total_out = static_cast<unsigned>(live) * H;
+        const unsigned grid_threads = gdim * kThreads;
+        for (unsigned idx = bid * kThreads + tid; idx < total_out; idx += grid_threads)
+        {
+            const unsigned row = idx / H;
+            const unsigned ch = idx - row * H;
+            const std::size_t row4 = static_cast<std::size_t>(row) * (4u * H);
+            float mixed = 0.0f;
+#pragma unroll
+            for (unsigned br = 0u; br < 4u; ++br)
+            {
+                const std::size_t off = row4 + static_cast<std::size_t>(br) * H + ch;
+                mixed = qwen4exp::branch_norm_native::appendReadBranch(
+                    mixed, inv.hc_up.output[off], inv.normalized_out[off]);
+            }
+            inv.mixed_out[idx] = mixed * 0.25f;
+        }
+    }
 } // namespace
 
 GroupedVerifierHCHeadAdmission prepareCUDAGroupedVerifierHCHead(
@@ -767,18 +1026,20 @@ GroupedVerifierHCHeadAdmission prepareCUDAGroupedVerifierHCHead(
 
     const std::size_t req_scratch = populateCUDAGroupedVerifierHCHeadScratchOffsets(
         inv.row_capacity, inv.hidden, inv.low_rank, inv.scratch_off);
+    const bool hc_down_ok = inv.hc_down.validFor(inv.low_rank, 4 * inv.hidden) && inv.hc_down.output != nullptr;
+    const bool hc_up_ok = inv.hc_up.output != nullptr &&
+        (inv.hc_up.isFloating()
+            ? inv.hc_up.validFor(4 * inv.hidden, inv.low_rank)
+            : (inv.hc_up.weights.valid() && inv.hc_up.weights.n == 4 * inv.hidden &&
+               inv.hc_up.weights.k == inv.low_rank &&
+               (inv.two_term_up || (inv.hc_up.k_partitions > 0 && inv.hc_up.blocks_per_partition > 0))));
     if (inv.row_capacity <= 0 || inv.row_capacity > kMaxVerifierRows ||
         inv.hidden <= 0 || (inv.hidden % 64) != 0 ||
         inv.low_rank <= 0 || (inv.low_rank % 32) != 0 ||
         !std::isfinite(inv.hc_eps) || inv.hc_eps <= 0.0f ||
         !inv.trunk_out || !inv.norm_gain || !inv.normalized_out || !inv.mixed_out ||
         (inv.has_previous_write && (!inv.prev_write_residual || !inv.prev_write_block || !inv.prev_write_gates)) ||
-        !inv.hc_down.weights.valid() || inv.hc_down.weights.n != inv.low_rank ||
-        inv.hc_down.weights.k != 4 * inv.hidden || !inv.hc_down.output ||
-        inv.hc_down.k_partitions <= 0 || inv.hc_down.blocks_per_partition <= 0 ||
-        !inv.hc_up.weights.valid() || inv.hc_up.weights.n != 4 * inv.hidden ||
-        inv.hc_up.weights.k != inv.low_rank || !inv.hc_up.output ||
-        (!inv.two_term_up && (inv.hc_up.k_partitions <= 0 || inv.hc_up.blocks_per_partition <= 0)) ||
+        !hc_down_ok || !hc_up_ok ||
         !inv.scratch || inv.scratch_bytes < req_scratch)
     {
         throw std::invalid_argument("CUDAGroupedVerifierHCHead received invalid operands or scratch");
@@ -788,9 +1049,10 @@ GroupedVerifierHCHeadAdmission prepareCUDAGroupedVerifierHCHead(
         throw std::runtime_error("CUDAGroupedVerifierHCHead failed to initialize device IQ lookup tables");
 
     const auto &hardware = cudaHardwareMetadata().at(device.ordinal);
+    const bool any_float = inv.hc_down.isFloating() || inv.hc_up.isFloating();
     const std::uint8_t d_cb = inv.hc_down.weights.codebook_id;
     const std::uint8_t u_cb = inv.hc_up.weights.codebook_id;
-    const bool q8_pair = (d_cb == 19u) && (u_cb == 19u);
+    const bool q8_pair = (!any_float) && (d_cb == 19u) && (u_cb == 19u);
     const bool m1_q8_ok = q8_pair && (inv.row_capacity == 1) &&
                           (inv.low_rank == 256 || inv.low_rank == 320) &&
                           (inv.two_term_up || inv.hc_up.k_partitions == 1 ||
@@ -798,7 +1060,17 @@ GroupedVerifierHCHeadAdmission prepareCUDAGroupedVerifierHCHead(
 
     VerifierHCHeadMode mode = VerifierHCHeadMode::GeneralCompat;
     const void *entry = reinterpret_cast<const void *>(&cudaGroupedVerifierHCHeadGeneralKernel<0u, 0u>);
-    if (m1_q8_ok)
+    if (any_float)
+    {
+        const bool d_q8_or_f = inv.hc_down.isFloating() || d_cb == 19u;
+        const bool u_q8_or_f = inv.hc_up.isFloating() || u_cb == 19u;
+        if (d_q8_or_f && u_q8_or_f)
+        {
+            mode = VerifierHCHeadMode::FloatMixed;
+            entry = reinterpret_cast<const void *>(&cudaGroupedVerifierHCHeadFloatKernel);
+        }
+    }
+    else if (m1_q8_ok)
     {
         mode = inv.two_term_up ? VerifierHCHeadMode::M1Q8TwoTermFast : VerifierHCHeadMode::M1Q8SingleFast;
         entry = inv.two_term_up

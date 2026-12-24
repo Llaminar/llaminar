@@ -7,6 +7,7 @@
 #include "kernels/cuda/qwen4exp/CUDARetainedPrefillSPHC.h"
 #include "kernels/cuda/ops/CUDAPeerPushRowShardedInline.cuh"
 #include "kernels/cuda/qwen4exp/CUDARetainedPrefillCommon.cuh"
+#include "kernels/cuda/qwen4exp/CUDARetainedPrefillFloat.cuh"
 #include "kernels/cuda/qwen4exp/CUDARetainedPrefillHCUp.cuh"
 #include "models/qwen4exp/Qwen4ExpSequenceParallelHCPolicy.h"
 
@@ -81,6 +82,8 @@ namespace detail
     template <int kMode>
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
     __global__ __launch_bounds__(256, 1)
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 890)
+    __global__ __launch_bounds__(256, 2)
 #else
     __global__ __launch_bounds__(256, kMode == 2 ? 1 : 2)
 #endif
@@ -207,7 +210,24 @@ namespace detail
                 int hc_dn_sk = 1;
                 if constexpr (kCompat)
                 {
-                    if (inv.iq4nl_hc_fast && inv.hc_down.quantised.codebook_id == 4u)
+                    if (retained_prefill::isFloatingWeightEncoding(inv.hc_down.encoding))
+                    {
+                        const int max_sk = (inv.hidden * 4) / max(1, inv.low_rank);
+                        hc_dn_sk = retained_prefill::runPrefillFloatGemm(
+                            reinterpret_cast<uint8_t *>(&sh.two_term),
+                            inv.hc_normalized_out, inv.hc_down.floating_weights, inv.hc_down.encoding,
+                            inv.hc_raw_down_out, nullptr, inv.hc_read_logits_out, nullptr,
+                            live_rows, inv.low_rank, 4 * inv.hidden, inv.low_rank, 0, max_sk, cta_id, num_ctas);
+                    }
+                    else if (inv.hc_down.quantised.codebook_id == 19u)
+                    {
+                        hc_dn_sk = retained_prefill::persistentHCDownImmaGemm<19, true>(
+                            sh.imma, reinterpret_cast<int8_t *>(sptr(0)), reinterpret_cast<float *>(sptr(1)),
+                            inv.hc_down.quantised, live_rows,
+                            inv.hc_raw_down_out, inv.hc_read_logits_out, inv.hidden * 4, cta_id, num_ctas,
+                            nullptr, reinterpret_cast<uint8_t *>(&sh.two_term), global_live, inv.ref_hc_down_ctas);
+                    }
+                    else if (inv.iq4nl_hc_fast && inv.hc_down.quantised.codebook_id == 4u)
                     {
                         hc_dn_sk = retained_prefill::persistentHCDownImmaGemm<4>(
                             sh.imma, reinterpret_cast<int8_t *>(sptr(0)), reinterpret_cast<float *>(sptr(1)),
@@ -250,27 +270,31 @@ namespace detail
                 auto *down_p_sc    = reinterpret_cast<float *>(sptr(4));
                 auto *down_r_codes = reinterpret_cast<int8_t *>(sptr(5));
                 auto *down_r_sc    = reinterpret_cast<float *>(sptr(6));
-                retained_prefill::phasePrefillHCDownSiluTwoTerm(
-                    live_rows, inv.low_rank, inv.hc_raw_down_out, inv.hc_activated_down_out,
-                    down_p_codes, down_p_sc, down_r_codes, down_r_sc, cta_id, num_ctas,
-                    (s_ctx[3] > 1) ? inv.hc_read_logits_out : nullptr, s_ctx[3]);
-                grid_sync();
-
-                if constexpr (!kCompat)
+                if constexpr (kCompat)
                 {
-                    retained_prefill::persistentFusedHCUpReadQ8<kIQ4NL ? 4u : 19u>(
-                        sh.two_term, down_p_codes, down_p_sc, down_r_codes, down_r_sc,
-                        inv.hc_up.quantised, live_rows, inv.hidden,
-                        inv.trunk_out, inv.hc_norm_gain, reinterpret_cast<const float *>(sptr(2)),
-                        inv.local_mixed_out,
-                        nullptr, nullptr, nullptr,
-                        cta_id, num_ctas);
-                }
-                else
-                {
-                    retained_prefill::dispatchTwoTermImmaGemmAll19(
-                        sh.two_term, down_p_codes, down_p_sc, down_r_codes, down_r_sc,
-                        inv.hc_up.quantised, live_rows, inv.hc_read_logits_out, cta_id, num_ctas);
+                    if (retained_prefill::isFloatingWeightEncoding(inv.hc_up.encoding))
+                    {
+                        retained_prefill::phasePrefillHCDownSiluFloatOnly(
+                            live_rows, inv.low_rank, inv.hc_raw_down_out, inv.hc_activated_down_out,
+                            (s_ctx[3] > 1) ? inv.hc_read_logits_out : nullptr, s_ctx[3], cta_id, num_ctas);
+                        grid_sync();
+                        (void)retained_prefill::runPrefillFloatGemm(
+                            reinterpret_cast<uint8_t *>(&sh.two_term),
+                            inv.hc_activated_down_out, inv.hc_up.floating_weights, inv.hc_up.encoding,
+                            inv.hc_read_logits_out, nullptr, nullptr, nullptr,
+                            live_rows, 4 * inv.hidden, inv.low_rank, 4 * inv.hidden, 0, 1, cta_id, num_ctas);
+                    }
+                    else
+                    {
+                        retained_prefill::phasePrefillHCDownSiluTwoTerm(
+                            live_rows, inv.low_rank, inv.hc_raw_down_out, inv.hc_activated_down_out,
+                            down_p_codes, down_p_sc, down_r_codes, down_r_sc, cta_id, num_ctas,
+                            (s_ctx[3] > 1) ? inv.hc_read_logits_out : nullptr, s_ctx[3]);
+                        grid_sync();
+                        retained_prefill::dispatchTwoTermImmaGemmAll19(
+                            sh.two_term, down_p_codes, down_p_sc, down_r_codes, down_r_sc,
+                            inv.hc_up.quantised, live_rows, inv.hc_read_logits_out, cta_id, num_ctas);
+                    }
                     grid_sync();
                     retained_prefill::phasePrefillHCReadNormQ8(
                         sh.norm_256, live_rows, inv.hidden, inv.hc_normalized_out, inv.hc_read_logits_out, inv.local_mixed_out,
@@ -279,6 +303,21 @@ namespace detail
                         reinterpret_cast<float *>(sptr(8)),
                         reinterpret_cast<int16_t *>(sptr(9)),
                         nullptr, nullptr, cta_id, num_ctas);
+                }
+                else
+                {
+                    retained_prefill::phasePrefillHCDownSiluTwoTerm(
+                        live_rows, inv.low_rank, inv.hc_raw_down_out, inv.hc_activated_down_out,
+                        down_p_codes, down_p_sc, down_r_codes, down_r_sc, cta_id, num_ctas,
+                        (s_ctx[3] > 1) ? inv.hc_read_logits_out : nullptr, s_ctx[3]);
+                    grid_sync();
+                    retained_prefill::persistentFusedHCUpReadQ8<kIQ4NL ? 4u : 19u>(
+                        sh.two_term, down_p_codes, down_p_sc, down_r_codes, down_r_sc,
+                        inv.hc_up.quantised, live_rows, inv.hidden,
+                        inv.trunk_out, inv.hc_norm_gain, reinterpret_cast<const float *>(sptr(2)),
+                        inv.local_mixed_out,
+                        nullptr, nullptr, nullptr,
+                        cta_id, num_ctas);
                 }
             }
         }

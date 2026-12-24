@@ -34,6 +34,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_head
         GeneralQ5Fast,
         GeneralQ4Fast,
         GeneralQ8Q6Fast,
+        FloatMixed,
         GeneralCompat,
     };
 

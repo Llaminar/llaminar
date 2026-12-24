@@ -29,8 +29,10 @@ namespace detail
 {
     const void *lookupPrefillQSAPreShard1Entry(PrefillQSAPreCodebookMode mode, bool skip_hc) noexcept;
     const void *lookupPrefillQSAPreShard2Entry(PrefillQSAPreCodebookMode mode, bool skip_hc) noexcept;
+    const void *lookupPrefillQSAPreShardFloatEntry(bool skip_hc) noexcept;
     const void *lookupPrefillQSAPreShardCompatEntry(bool skip_hc) noexcept;
     const void *lookupPrefillQSAPostShard1Entry(PrefillQSAPostCodebookMode mode) noexcept;
+    const void *lookupPrefillQSAPostShardFloatEntry() noexcept;
     const void *lookupPrefillQSAPostShardCompatEntry() noexcept;
 } // namespace detail
 
@@ -44,6 +46,19 @@ namespace
                op.encoding == WeightEncoding::FP16 ||
                op.encoding == WeightEncoding::BF16 ||
                op.encoding == WeightEncoding::FP32;
+    }
+
+    bool isFloatingWeight(const PrefillMatrixOperand &op) noexcept
+    {
+        return op.encoding == WeightEncoding::FP16 ||
+               op.encoding == WeightEncoding::BF16 ||
+               op.encoding == WeightEncoding::FP32;
+    }
+
+    bool isFloatOrQ8OrAbsent(const PrefillMatrixOperand &op) noexcept
+    {
+        return isFloatingOrAbsent(op) ||
+               (op.encoding == WeightEncoding::NativeQuantised && op.quantised.codebook_id == 19u);
     }
 
     bool validOperand(const PrefillMatrixOperand &op, int n, int k, bool allow_floating) noexcept
@@ -78,11 +93,11 @@ PrefillQSAPreAdmission prepareCUDARetainedPrefillQSAPre(
         !inv.Q || !inv.fa_gate || !inv.K || !inv.V || !inv.qsa_key_out ||
         !inv.d_ring_head || !inv.d_cached_tokens || inv.kv_token_capacity <= 0 ||
         !inv.kv_keys_data || !inv.kv_values_data || !inv.replay_out || !inv.row_params_out ||
-        !validOperand(inv.hc_down, inv.low_rank, 4 * inv.hidden, false) ||
-        !validOperand(inv.hc_up, 4 * inv.hidden, inv.low_rank, false) ||
-        !validOperand(inv.wq, inv.local_q_heads * 512, inv.hidden, false) ||
-        !validOperand(inv.wk, inv.local_kv_heads * 256, inv.hidden, false) ||
-        !validOperand(inv.wv, inv.local_kv_heads * 256, inv.hidden, false) ||
+        !validOperand(inv.hc_down, inv.low_rank, 4 * inv.hidden, true) ||
+        !validOperand(inv.hc_up, 4 * inv.hidden, inv.low_rank, true) ||
+        !validOperand(inv.wq, inv.local_q_heads * 512, inv.hidden, true) ||
+        !validOperand(inv.wk, inv.local_kv_heads * 256, inv.hidden, true) ||
+        !validOperand(inv.wv, inv.local_kv_heads * 256, inv.hidden, true) ||
         !validOperand(inv.qsa_key, 128, inv.hidden, true) ||
         (inv.qsa_query_out && !validOperand(inv.qsa_query, 512, inv.hidden, true)) ||
         !inv.scratch || inv.scratch_bytes < req_scratch)
@@ -115,24 +130,52 @@ PrefillQSAPreAdmission prepareCUDARetainedPrefillQSAPre(
         !cudaNativeEmbeddingIQTableView(device.ordinal, &inv.iq_tables))
         throw std::runtime_error("CUDARetainedPrefillQSAPre failed to initialize device IQ lookup tables");
 
+    const bool has_core_float =
+        isFloatingWeight(inv.hc_down) || isFloatingWeight(inv.hc_up) ||
+        isFloatingWeight(inv.wq) || isFloatingWeight(inv.wk) || isFloatingWeight(inv.wv);
     const std::uint8_t wq_cb = inv.wq.quantised.codebook_id;
-    const bool inj_fast = isFloatingOrAbsent(inv.injection) ||
-        (inv.injection.encoding == WeightEncoding::NativeQuantised && inv.injection.quantised.codebook_id == 19u);
-    const bool key_fast = isFloatingOrAbsent(inv.qsa_key) ||
-        (inv.qsa_key.encoding == WeightEncoding::NativeQuantised &&
-         (inv.qsa_key.quantised.codebook_id == 19u || inv.qsa_key.quantised.codebook_id == wq_cb));
-    const bool query_fast = !inv.qsa_query_out || isFloatingOrAbsent(inv.qsa_query) ||
-        (inv.qsa_query.encoding == WeightEncoding::NativeQuantised &&
-         (inv.qsa_query.quantised.codebook_id == 19u || inv.qsa_query.quantised.codebook_id == wq_cb));
 
-    const PrefillQSAPreCodebookMode mode = selectPrefillQSAPreCodebookMode(
-        inv.hc_down.quantised.codebook_id, inv.hc_up.quantised.codebook_id,
-        wq_cb, inv.wk.quantised.codebook_id, inv.wv.quantised.codebook_id,
-        key_fast, query_fast, inj_fast);
+    PrefillQSAPreCodebookMode mode = PrefillQSAPreCodebookMode::GeneralCompat;
+    const void *entry = nullptr;
+    if (has_core_float)
+    {
+        const bool float_q8_only =
+            isFloatOrQ8OrAbsent(inv.hc_down) && isFloatOrQ8OrAbsent(inv.hc_up) &&
+            isFloatOrQ8OrAbsent(inv.injection) && isFloatOrQ8OrAbsent(inv.wq) &&
+            isFloatOrQ8OrAbsent(inv.wk) && isFloatOrQ8OrAbsent(inv.wv) &&
+            isFloatOrQ8OrAbsent(inv.qsa_key) &&
+            (!inv.qsa_query_out || isFloatOrQ8OrAbsent(inv.qsa_query));
+        if (float_q8_only)
+        {
+            mode = PrefillQSAPreCodebookMode::FloatMixed;
+            entry = detail::lookupPrefillQSAPreShardFloatEntry(inv.skip_hc_prefix);
+        }
+        else
+        {
+            mode = PrefillQSAPreCodebookMode::GeneralCompat;
+            entry = detail::lookupPrefillQSAPreShardCompatEntry(inv.skip_hc_prefix);
+        }
+    }
+    else
+    {
+        const bool inj_fast = isFloatingOrAbsent(inv.injection) ||
+            (inv.injection.encoding == WeightEncoding::NativeQuantised && inv.injection.quantised.codebook_id == 19u);
+        const bool key_fast = isFloatingOrAbsent(inv.qsa_key) ||
+            (inv.qsa_key.encoding == WeightEncoding::NativeQuantised &&
+             (inv.qsa_key.quantised.codebook_id == 19u || inv.qsa_key.quantised.codebook_id == wq_cb));
+        const bool query_fast = !inv.qsa_query_out || isFloatingOrAbsent(inv.qsa_query) ||
+            (inv.qsa_query.encoding == WeightEncoding::NativeQuantised &&
+             (inv.qsa_query.quantised.codebook_id == 19u || inv.qsa_query.quantised.codebook_id == wq_cb));
 
-    const void *entry = detail::lookupPrefillQSAPreShard1Entry(mode, inv.skip_hc_prefix);
-    if (!entry) entry = detail::lookupPrefillQSAPreShard2Entry(mode, inv.skip_hc_prefix);
-    if (!entry) entry = detail::lookupPrefillQSAPreShardCompatEntry(inv.skip_hc_prefix);
+        mode = selectPrefillQSAPreCodebookMode(
+            inv.hc_down.quantised.codebook_id, inv.hc_up.quantised.codebook_id,
+            wq_cb, inv.wk.quantised.codebook_id, inv.wv.quantised.codebook_id,
+            key_fast, query_fast, inj_fast);
+
+        entry = detail::lookupPrefillQSAPreShard1Entry(mode, inv.skip_hc_prefix);
+        if (!entry) entry = detail::lookupPrefillQSAPreShard2Entry(mode, inv.skip_hc_prefix);
+        if (!entry) entry = detail::lookupPrefillQSAPreShardCompatEntry(inv.skip_hc_prefix);
+    }
 
     if (isPrefillQSAPreCompatCodebookMode(mode))
     {
@@ -189,7 +232,7 @@ PrefillQSAPostAdmission prepareCUDARetainedPrefillQSAPost(
     if (inv.row_capacity <= 1 || inv.hidden <= 0 || (inv.hidden % 64) != 0 ||
         inv.feature_dim <= 0 || (inv.feature_dim % 64) != 0 ||
         !inv.attn_in_out || !inv.fa_gate || !inv.wo_out ||
-        !validOperand(inv.wo, inv.hidden, inv.feature_dim, false) ||
+        !validOperand(inv.wo, inv.hidden, inv.feature_dim, true) ||
         !inv.scratch || inv.scratch_bytes < req_scratch)
     {
         throw std::invalid_argument("CUDARetainedPrefillQSAPost received invalid operands or scratch");
@@ -200,9 +243,19 @@ PrefillQSAPostAdmission prepareCUDARetainedPrefillQSAPost(
         throw std::runtime_error("CUDARetainedPrefillQSAPost failed to initialize device IQ lookup tables");
 
     const std::uint8_t wo_cb = inv.wo.quantised.codebook_id;
-    const PrefillQSAPostCodebookMode mode = selectPrefillQSAPostCodebookMode(wo_cb);
-    const void *entry = detail::lookupPrefillQSAPostShard1Entry(mode);
-    if (!entry) entry = detail::lookupPrefillQSAPostShardCompatEntry();
+    PrefillQSAPostCodebookMode mode = PrefillQSAPostCodebookMode::GeneralCompat;
+    const void *entry = nullptr;
+    if (isFloatingWeight(inv.wo))
+    {
+        mode = PrefillQSAPostCodebookMode::FloatMixed;
+        entry = detail::lookupPrefillQSAPostShardFloatEntry();
+    }
+    else
+    {
+        mode = selectPrefillQSAPostCodebookMode(wo_cb);
+        entry = detail::lookupPrefillQSAPostShard1Entry(mode);
+        if (!entry) entry = detail::lookupPrefillQSAPostShardCompatEntry();
+    }
 
     if (isPrefillQSAPostCompatCodebookMode(mode))
     {

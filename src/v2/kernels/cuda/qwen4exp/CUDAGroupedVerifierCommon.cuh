@@ -1451,6 +1451,8 @@ namespace llaminar2::cuda::grouped_verifier
                     {
                         dst_buf = tmp1; dst_slots = slots1; dst_slot = p - slots0;
                     }
+                    if (dst_slot >= dst_slots)
+                        __trap();
                     const int r_lo = static_cast<int>(lane_row);
                     const unsigned out_col = col_base + c_lo;
                     if (r_lo < live_rows)
@@ -1561,6 +1563,8 @@ namespace llaminar2::cuda::grouped_verifier
                 {
                     dst_buf = tmp1; dst_slots = slots1; dst_slot = p - slots0;
                 }
+                if (dst_slot >= dst_slots)
+                    __trap();
                 const int r_lo = static_cast<int>(lane_row);
                 if (r_lo < live_rows)
                 {
@@ -1630,19 +1634,22 @@ namespace llaminar2::cuda::grouped_verifier
             if (half_part == 0u)
             {
                 float *dst_buf = tmp0;
+                unsigned dst_slots = slots0;
                 unsigned dst_slot = p;
                 if (p >= slots0 + slots1 + slots2 && tmp3 != nullptr)
                 {
-                    dst_buf = tmp3; dst_slot = p - (slots0 + slots1 + slots2);
+                    dst_buf = tmp3; dst_slots = slots3; dst_slot = p - (slots0 + slots1 + slots2);
                 }
                 else if (p >= slots0 + slots1 && tmp2 != nullptr)
                 {
-                    dst_buf = tmp2; dst_slot = p - (slots0 + slots1);
+                    dst_buf = tmp2; dst_slots = slots2; dst_slot = p - (slots0 + slots1);
                 }
                 else if (p >= slots0)
                 {
-                    dst_buf = tmp1; dst_slot = p - slots0;
+                    dst_buf = tmp1; dst_slots = slots1; dst_slot = p - slots0;
                 }
+                if (dst_slot >= dst_slots)
+                    __trap();
                 dst_buf[static_cast<std::size_t>(dst_slot) * n + col] = s0;
             }
         }
@@ -1669,7 +1676,9 @@ namespace llaminar2::cuda::grouped_verifier
         int cta_id,
         int num_ctas,
         unsigned slots2 = 0u,
-        const float *__restrict__ tmp2 = nullptr)
+        const float *__restrict__ tmp2 = nullptr,
+        unsigned slots3 = 0u,
+        const float *__restrict__ tmp3 = nullptr)
     {
         const int blocks_per_row = low_rank / 32;
         const int total_blocks = live_rows * blocks_per_row;
@@ -1695,6 +1704,9 @@ namespace llaminar2::cuda::grouped_verifier
         const unsigned n0 = min(kb, slots0);
         const unsigned n1 = (kb > slots0) ? min(kb - slots0, slots1) : 0u;
         const unsigned n2 = (kb > slots0 + slots1) ? min(kb - slots0 - slots1, slots2) : 0u;
+        const unsigned n3 = (kb > slots0 + slots1 + slots2) ? min(kb - slots0 - slots1 - slots2, slots3) : 0u;
+        if (n0 + n1 + n2 + n3 < kb)
+            __trap();
         const std::size_t lr = static_cast<std::size_t>(low_rank);
         for (int blk = g_warp; blk < total_blocks; blk += total_warps)
         {
@@ -1736,6 +1748,12 @@ namespace llaminar2::cuda::grouped_verifier
                 const float *p2 = tmp2 + static_cast<std::size_t>(row) * slots2 * lr + col;
                 for (unsigned s2 = 0u; s2 < n2; ++s2)
                     raw = __fadd_rn(raw, p2[s2 * lr]);
+            }
+            if (n3 > 0u && tmp3 != nullptr)
+            {
+                const float *p3 = tmp3 + static_cast<std::size_t>(row) * slots3 * lr + col;
+                for (unsigned s3 = 0u; s3 < n3; ++s3)
+                    raw = __fadd_rn(raw, p3[s3 * lr]);
             }
             if (activated_down != raw_down)
                 raw_down[off] = raw;
@@ -4156,49 +4174,60 @@ namespace llaminar2::cuda::grouped_verifier
         const unsigned col = col_base + sub * 32u + lane;
         const bool valid_col = col < n;
 
-        if constexpr (!Dual64)
+        if (cnt == 1)
         {
-            if (cnt == 1)
-            {
-                const int src0 = gather_input ? (packed_rows[0] >> 8) : 0;
-                const int8_t *a_row = act_codes + static_cast<std::size_t>(src0) * act_stride_k;
-                const float *sc_row = act_scales + static_cast<std::size_t>(src0) * act_stride_blocks;
+            const int src0 = gather_input ? (packed_rows[0] >> 8) : 0;
+            const int8_t *a_row = act_codes + static_cast<std::size_t>(src0) * act_stride_k;
+            const float *sc_row = act_scales + static_cast<std::size_t>(src0) * act_stride_blocks;
+            constexpr unsigned kPChunk = Dual64 ? 8u : 16u;
+            constexpr unsigned kPWarpStride = Dual64 ? 4u : 8u;
+            const unsigned p_off = Dual64 ? (sub * 8u) : 0u;
+            float acc = 0.0f;
 
 #pragma unroll 1
-                for (unsigned p_base = 0u; p_base < kb; p_base += 16u)
+            for (unsigned p_base = 0u; p_base < kb; p_base += kPChunk)
+            {
+                const unsigned chunk = min(kPChunk, kb - p_base);
+#pragma unroll 1
+                for (unsigned po = dp; po < chunk; po += kPWarpStride)
                 {
-                    const unsigned chunk = min(16u, kb - p_base);
-#pragma unroll 1
-                    for (unsigned po = warp; po < chunk; po += 8u)
+                    float s0 = 0.0f;
+                    if (valid_col)
                     {
-                        float s0 = 0.0f;
-                        if (valid_col)
+                        const unsigned p = p_base + po;
+                        const unsigned blk_begin = p * bps;
+                        const unsigned blk_end = min(blocks, blk_begin + bps);
+#pragma unroll 1
+                        for (unsigned b = blk_begin; b < blk_end; ++b)
                         {
-                            const unsigned p = p_base + po;
-                            const unsigned blk_begin = p * bps;
-                            const unsigned blk_end = min(blocks, blk_begin + bps);
-#pragma unroll 1
-                            for (unsigned b = blk_begin; b < blk_end; ++b)
-                            {
-                                int32_t w_words[8];
-                                DecodedVerifierBlockScale ws;
-                                decodeSingleColBlockWords<CodebookId>(w, b, col, w_words, ws);
-                                s0 = __fadd_rn(s0, evalDirectBlockContribution<CodebookId>(w_words, a_row + b * 32u, __ldg(sc_row + b), ws));
-                            }
+                            int32_t w_words[8];
+                            DecodedVerifierBlockScale ws;
+                            decodeSingleColBlockWords<CodebookId>(w, b, col, w_words, ws);
+                            s0 = __fadd_rn(s0, evalDirectBlockContribution<CodebookId>(w_words, a_row + b * 32u, __ldg(sc_row + b), ws));
                         }
-                        sh.proj.partials_r0[po][lane] = s0;
                     }
-                    __syncthreads();
-                    if (warp == 0u && valid_col)
-                    {
-#pragma unroll 1
-                        for (unsigned d = 0u; d < chunk; ++d)
-                            t_lo = __fadd_rn(t_lo, sh.proj.partials_r0[d][lane]);
-                    }
-                    __syncthreads();
+                    sh.proj.partials_r0[p_off + po][lane] = s0;
                 }
-                return;
+                __syncthreads();
+                if (dp == 0u && valid_col)
+                {
+#pragma unroll 1
+                    for (unsigned d = 0u; d < chunk; ++d)
+                        acc = __fadd_rn(acc, sh.proj.partials_r0[p_off + d][lane]);
+                }
+                __syncthreads();
             }
+            if constexpr (Dual64)
+            {
+                if (dp == 0u && valid_col)
+                    storeVerifierOutputRow(dst_out, dst_stride_n, col, 0, acc,
+                                           scatter_route_partials, packed_rows, top_k);
+            }
+            else
+            {
+                t_lo = acc;
+            }
+            return;
         }
 
         const bool fast_reg8 = RegRows8 && (cnt <= 8);

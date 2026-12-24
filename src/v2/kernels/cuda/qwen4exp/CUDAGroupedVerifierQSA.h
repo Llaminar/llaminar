@@ -31,6 +31,7 @@ namespace llaminar2::cuda::grouped_verifier_qsa
         Q5Fast,
         Q4Fast,
         Q6Fast_HC6,
+        FloatMixed,
         GeneralCompat,
     };
 
@@ -94,6 +95,7 @@ namespace llaminar2::cuda::grouped_verifier_qsa
         VerifierProjection hc_down{};
         float *activated_down_out = nullptr;
         DeviceNativeQuantisedMatrixDesc hc_up_weights{};
+        PrefillMatrixOperand hc_up_float{}; ///< Non-Absent when hc_up is FP16/BF16/FP32.
         float *read_logits_out = nullptr;
         float *mixed_out = nullptr;
 

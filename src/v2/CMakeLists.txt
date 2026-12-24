@@ -502,10 +502,12 @@ if(HAVE_CUDA)
         kernels/cuda/qwen4exp/CUDARetainedPrefillGDNShard1.cu
         kernels/cuda/qwen4exp/CUDARetainedPrefillGDNShard2.cu
         kernels/cuda/qwen4exp/CUDARetainedPrefillGDNShard3.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillGDNShardFloat.cu
         kernels/cuda/qwen4exp/CUDARetainedPrefillGDNShardCompat.cu
         kernels/cuda/qwen4exp/CUDARetainedPrefillQSA.cu
         kernels/cuda/qwen4exp/CUDARetainedPrefillQSAShard1.cu
         kernels/cuda/qwen4exp/CUDARetainedPrefillQSAShard2.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillQSAShardFloat.cu
         kernels/cuda/qwen4exp/CUDARetainedPrefillQSAShardCompat.cu
         kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFN.cu
         kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFNShard1.cu
@@ -513,6 +515,7 @@ if(HAVE_CUDA)
         kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFNShard3.cu
         kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFNShard4.cu
         kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFNShard5.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFNShardFloat.cu
         kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFNShardCompat.cu
         kernels/cuda/qwen4exp/CUDARetainedPrefillSPHC.cu
         kernels/cuda/qwen4exp/CUDARetainedPrefillSPHCShardCompat.cu
@@ -521,10 +524,12 @@ if(HAVE_CUDA)
         kernels/cuda/qwen4exp/CUDAGroupedVerifierGDNShard1.cu
         kernels/cuda/qwen4exp/CUDAGroupedVerifierGDNShard2.cu
         kernels/cuda/qwen4exp/CUDAGroupedVerifierGDNM1.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierGDNShardFloat.cu
         kernels/cuda/qwen4exp/CUDAGroupedVerifierGDNShardCompat.cu
         kernels/cuda/qwen4exp/CUDAGroupedVerifierQSA.cu
         kernels/cuda/qwen4exp/CUDAGroupedVerifierQSAShard1.cu
         kernels/cuda/qwen4exp/CUDAGroupedVerifierQSAShard2.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierQSAShardFloat.cu
         kernels/cuda/qwen4exp/CUDAGroupedVerifierQSAShardCompat.cu
         kernels/cuda/qwen4exp/CUDAGroupedVerifierHCHead.cu
         kernels/cuda/qwen4exp/CUDAGroupedVerifierMTPInputMix.cu
@@ -534,6 +539,7 @@ if(HAVE_CUDA)
         kernels/cuda/qwen4exp/CUDAGroupedVerifierHCFFNShard3.cu
         kernels/cuda/qwen4exp/CUDAGroupedVerifierHCFFNShard4.cu
         kernels/cuda/qwen4exp/CUDAGroupedVerifierHCFFNShard5.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierHCFFNShardFloat.cu
         kernels/cuda/qwen4exp/CUDAGroupedVerifierHCFFNShardCompat.cu
         kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFN.cu
         kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFNShard1.cu
