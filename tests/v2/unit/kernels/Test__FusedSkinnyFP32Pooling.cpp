@@ -255,3 +255,78 @@ TEST(FusedSkinnyFP32Pooling, OverlappingStorageIsRejected)
                                                       static_cast<int>(oversized.size()), M, K),
                  std::invalid_argument);
 }
+
+/**
+ * @test 6x16 blocked prefill FP16/BF16/FP32 exact 256-lane tree replay is byte-identical
+ *       to the scalar exact-tree oracle across M/N/K tails, bias/beta, and enclosing teams.
+ */
+TEST(FusedSkinnyFP32Pooling, Prefill6x16BlockedMatchesScalarExactTreeReplay)
+{
+    const int saved_threads = omp_get_max_threads();
+    struct Case { int m; int n; int k; float alpha; float beta; bool with_bias; bool inside_team; };
+    const std::vector<Case> cases{
+        {8,   32,  512, 1.0f,  0.0f, false, false},
+        {19,  49,  512, 0.75f, 0.5f, true,  false},
+        {37,  256, 2048, 1.0f, 0.0f, false, false},
+        {131, 49,  512, 1.0f,  0.0f, true,  true},
+    };
+    uint32_t seed = 9001u;
+    const int high_t = std::min(16, std::max(1, omp_get_num_procs()));
+    for (const int threads : {1, std::min(4, high_t), high_t})
+    {
+        omp_set_num_threads(threads);
+        for (const auto &c : cases)
+        {
+            SCOPED_TRACE("threads=" + std::to_string(threads) + " m=" + std::to_string(c.m) +
+                         " n=" + std::to_string(c.n) + " k=" + std::to_string(c.k) +
+                         " inside_team=" + std::to_string(c.inside_team));
+            auto a = TestTensorFactory::createFP32Random(
+                {static_cast<size_t>(c.m), static_cast<size_t>(c.k)}, -1.0f, 1.0f, ++seed);
+            auto w_fp16 = TestTensorFactory::createFP16Random(
+                {static_cast<size_t>(c.n), static_cast<size_t>(c.k)}, -0.5f, 0.5f, ++seed);
+            auto w_bf16 = TestTensorFactory::createBF16Random(
+                {static_cast<size_t>(c.n), static_cast<size_t>(c.k)}, -0.5f, 0.5f, ++seed);
+            auto w_fp32 = TestTensorFactory::createFP32Random(
+                {static_cast<size_t>(c.n), static_cast<size_t>(c.k)}, -0.5f, 0.5f, ++seed);
+            std::unique_ptr<FP32Tensor> bias;
+            if (c.with_bias)
+                bias = TestTensorFactory::createFP32Random({static_cast<size_t>(c.n)}, -0.25f, 0.25f, ++seed);
+
+            const size_t out_n = static_cast<size_t>(c.m) * static_cast<size_t>(c.n);
+            std::vector<float> init_out(out_n);
+            for (size_t i = 0; i < out_n; ++i)
+                init_out[i] = 0.0625f * static_cast<float>((i % 23) - 11);
+
+            auto verify_one = [&]<TensorType WT, bool HalfRNE, bool SkinnyEp>(const void *b_ptr, const char *label)
+            {
+                std::vector<float> ref = init_out;
+                std::vector<float> got = init_out;
+                ASSERT_TRUE((gemm::run_gpu_aligned_expert_fp32_matmul_isa<WT, ISALevel::Scalar, HalfRNE, false, SkinnyEp>(
+                    a->data(), b_ptr, ref.data(), c.m, c.n, c.k, c.alpha, c.beta, bias ? bias->data() : nullptr)));
+                if (c.inside_team)
+                {
+                    bool team_ok = false;
+#pragma omp parallel
+                    {
+                        const bool ok = gemm::run_gpu_aligned_expert_fp32_matmul<WT, HalfRNE, false, SkinnyEp>(
+                            a->data(), b_ptr, got.data(), c.m, c.n, c.k, c.alpha, c.beta, bias ? bias->data() : nullptr);
+#pragma omp master
+                        team_ok = ok;
+                    }
+                    ASSERT_TRUE(team_ok);
+                }
+                else
+                {
+                    ASSERT_TRUE((gemm::run_gpu_aligned_expert_fp32_matmul<WT, HalfRNE, false, SkinnyEp>(
+                        a->data(), b_ptr, got.data(), c.m, c.n, c.k, c.alpha, c.beta, bias ? bias->data() : nullptr)));
+                }
+                EXPECT_TRUE(sameBytes(ref.data(), got.data(), out_n)) << label;
+            };
+
+            verify_one.template operator()<TensorType::FP16, true, false>(w_fp16->typed_data(), "FP16_HalfRNE");
+            verify_one.template operator()<TensorType::BF16, false, true>(w_bf16->typed_data(), "BF16_Skinny");
+            verify_one.template operator()<TensorType::FP32, false, false>(w_fp32->data(), "FP32");
+        }
+    }
+    omp_set_num_threads(saved_threads);
+}
