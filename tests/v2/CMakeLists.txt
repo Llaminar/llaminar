@@ -30581,7 +30581,8 @@ if(HAVE_ROCM)
     add_v2_test(V2_Integration_ROCmPagedKVFeasibility
         COMMAND $<TARGET_FILE:v2_integration_rocm_paged_kv_feasibility>
         LABELS "V2;Integration;ProductionTestPreflight;ROCm;GraphCapture;Serving;PagedKV;Replay;Regression"
-        MPI_PROCS 1 NO_MODELS TIMEOUT 120)
+        MPI_PROCS 1 NO_MODELS TIMEOUT 120
+        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=0")
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ROCmPagedKVFeasibility)
 
     set_source_files_properties(
@@ -30846,7 +30847,8 @@ if(HAVE_CUDA)
     add_v2_test(V2_Integration_CUDAPagedKVFeasibility
         COMMAND $<TARGET_FILE:v2_integration_cuda_paged_kv_feasibility>
         LABELS "V2;Integration;ProductionTestPreflight;CUDA;GraphCapture;Serving;PagedKV;Replay;Regression"
-        MPI_PROCS 1 NO_MODELS TIMEOUT 120)
+        MPI_PROCS 1 NO_MODELS TIMEOUT 120
+        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1")
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDAPagedKVFeasibility)
     add_v2_test(V2_Integration_CUDA_MoEArrivalFirstReplayAfterRequestReset
         COMMAND $<TARGET_FILE:v2_integration_cuda_graph_capture>
