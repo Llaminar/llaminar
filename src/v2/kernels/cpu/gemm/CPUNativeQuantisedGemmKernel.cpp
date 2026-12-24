@@ -11,6 +11,7 @@
 #include "CPUNativeQuantisedPackedWeightsSIMD.h"
 #include "CPUNativeQuantisedWeightPacker.h"
 #include "CPUNativeQuantisedGemv.h"
+#include "CPUNativeQuantisedCodebookPanelsAVX512.h"
 #include "CPUQ8ResidualCorrection.h"
 #include "tensors/TensorClasses.h"
 #include "kernels/cpu/primitives/SwiGLUPrimitives.h"
@@ -28,7 +29,13 @@ namespace llaminar2::cpu::native_quantised
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
     namespace
     {
-        bool tryPrefillQ8L1MultiProjectionAVX512(
+        inline bool supportsDensePrefillL1AVX512(const CPUNativeQuantisedPackedWeights &packed) noexcept
+        {
+            return (packed.usesSignedInt8SingleScale() && !packed.is_asymmetric) ||
+                   codebook_panels::supportsCodebookPanelAVX512(packed);
+        }
+
+        bool tryPrefillNativeL1MultiProjectionAVX512(
             const float *A_fp32,
             Q8_1Block *shared_q8,
             int m,
@@ -40,7 +47,7 @@ namespace llaminar2::cpu::native_quantised
             const int *policy_ns,
             int num_projections) noexcept;
 
-        bool tryPrefillQ8L1SwiGLUDownAVX512(
+        bool tryPrefillNativeL1SwiGLUDownAVX512(
             const CPUNativeQuantisedPackedWeights &packed,
             const float *gate_fp32,
             const float *up_fp32,
@@ -50,6 +57,16 @@ namespace llaminar2::cpu::native_quantised
             int k,
             CPUProjectionNumericalPolicy act_policy,
             int policy_n) noexcept;
+
+        template <bool HasHCActivation>
+        bool tryPrefillTwoTermQ8PanelAVX512(
+            const CPUNativeQuantisedPackedWeights &packed,
+            const float *input,
+            float *activated,
+            float *output,
+            DeviceRowRange rows,
+            std::span<Q8_1Block> primary,
+            std::span<Q8_1Block> residual);
     } // namespace
 #endif
 
@@ -238,6 +255,15 @@ namespace llaminar2::cpu::native_quantised
         validateQ8ResidualTensorCapacities(rows.physicalRows(),n,k,input->numel(),output->numel());
         auto primary=CPUInvocationWorkspace::require<Q8_1Block>(workspace,kCPUProjectionQ8,cpuProjectionQ8Blocks(rows.physicalRows(),k));
         auto residual=CPUInvocationWorkspace::require<Q8_1Block>(workspace,kCPUProjectionResidualQ8,cpuProjectionQ8Blocks(rows.physicalRows(),k));
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+        if (activeISALevel() >= ISALevel::AVX512 && !omp_in_parallel() &&
+            codebook_panels::supportsCodebookPanelAVX512(packed_) &&
+            tryPrefillTwoTermQ8PanelAVX512<false>(
+                packed_, input->data(), nullptr, output->mutable_data(), rows, primary, residual))
+        {
+            return;
+        }
+#endif
         cpuQ8ResidualCorrectedProjection(packed_,input->data(),output->mutable_data(),rows,primary,residual);
     }
 
@@ -256,6 +282,15 @@ namespace llaminar2::cpu::native_quantised
         if(activated==output||activated->native_type()!=TensorType::FP32||!activated->isHostValid()||
            activated->numel()<static_cast<std::size_t>(rows.physicalRows())*k)
             throw std::invalid_argument("HC CPU requires its prepared FP32 activation output");
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+        if (activeISALevel() >= ISALevel::AVX512 && !omp_in_parallel() &&
+            codebook_panels::supportsCodebookPanelAVX512(packed_) &&
+            tryPrefillTwoTermQ8PanelAVX512<true>(
+                packed_, input->data(), activated->mutable_data(), output->mutable_data(), rows, primary, residual))
+        {
+            return;
+        }
+#endif
         cpuHCResidualDownQ8Projection(packed_,input->data(),activated->mutable_data(),output->mutable_data(),rows,primary,residual);
     }
 
@@ -349,7 +384,7 @@ namespace llaminar2::cpu::native_quantised
         const auto &tile_override = debugEnv().cpu_vnni;
         if (!work && m >= 16 && alpha == 1.0f && beta == 0.0f &&
             activeISALevel() >= ISALevel::AVX512 &&
-            packed_.usesSignedInt8SingleScale() && !packed_.is_asymmetric &&
+            supportsDensePrefillL1AVX512(packed_) &&
             tile_override.n_block_chunks <= 0 &&
             tile_override.k_tile_blocks <= 0 &&
             tile_override.m_unroll <= 0)
@@ -359,7 +394,7 @@ namespace llaminar2::cpu::native_quantised
             float *const out_ptrs[1] = {C_data};
             const float *const bias_ptrs[1] = {bias_data};
             const int policy_ns[1] = {cpuNativeQuantisedSerialEquivalentPolicyN(n)};
-            if (tryPrefillQ8L1MultiProjectionAVX512(
+            if (tryPrefillNativeL1MultiProjectionAVX512(
                     A_data, activation_storage.data(), m, k, numerical_policy_,
                     packed_ptrs, out_ptrs, bias_ptrs, policy_ns, 1))
             {
@@ -658,14 +693,14 @@ namespace llaminar2::cpu::native_quantised
         const auto &tile_override = debugEnv().cpu_vnni;
         if (m >= 16 && alpha == 1.0f && beta == 0.0f && (k % 16) == 0 &&
             activeISALevel() >= ISALevel::AVX512 &&
-            packed_.usesSignedInt8SingleScale() && !packed_.is_asymmetric &&
+            supportsDensePrefillL1AVX512(packed_) &&
             tile_override.n_block_chunks <= 0 &&
             tile_override.k_tile_blocks <= 0 &&
             tile_override.m_unroll <= 0)
         {
             auto shared_q8 = q8Workspace(workspace, m, k);
             (void)partialWorkspace(workspace, m);
-            if (tryPrefillQ8L1SwiGLUDownAVX512(
+            if (tryPrefillNativeL1SwiGLUDownAVX512(
                     packed_, gate_fp32, up_fp32, shared_q8.data(), output_fp32,
                     m, k, numerical_policy_,
                     cpuNativeQuantisedSerialEquivalentPolicyN(n)))
@@ -961,15 +996,15 @@ namespace llaminar2::cpu::native_quantised
             tile_override.k_tile_blocks <= 0 &&
             tile_override.m_unroll <= 0)
         {
-            bool all_sym_q8 = true;
+            bool all_supported = true;
             std::array<const CPUNativeQuantisedPackedWeights *, kMaxFusedProjections> packed_ptrs{};
             std::array<int, kMaxFusedProjections> policy_ns{};
             for (size_t i = 0; i < projections.size(); ++i)
             {
                 const auto &p = vnni_kernels[i]->packed_;
-                if (!p.usesSignedInt8SingleScale() || p.is_asymmetric)
+                if (!supportsDensePrefillL1AVX512(p))
                 {
-                    all_sym_q8 = false;
+                    all_supported = false;
                     break;
                 }
                 packed_ptrs[i] = &p;
@@ -977,8 +1012,8 @@ namespace llaminar2::cpu::native_quantised
                     ? projections[i].original_output_slice->policyColumns()
                     : cpuNativeQuantisedSerialEquivalentPolicyN(projections[i].n);
             }
-            if (all_sym_q8 &&
-                tryPrefillQ8L1MultiProjectionAVX512(
+            if (all_supported &&
+                tryPrefillNativeL1MultiProjectionAVX512(
                     input_data, shared_q8.data(), m, k, numerical_policy_,
                     packed_ptrs.data(), outputs.data(), biases.data(),
                     policy_ns.data(), static_cast<int>(projections.size())))
@@ -2053,8 +2088,10 @@ namespace llaminar2::cpu::native_quantised
             Q8_1Block &second,
             uint8_t *__restrict__ u8_first,
             uint8_t *__restrict__ u8_second,
-            float &dr_first,
-            float &dr_second,
+            int16_t *__restrict__ low_first,
+            int16_t *__restrict__ low_second,
+            float *__restrict__ dr_first,
+            float *__restrict__ dr_second,
             CPUProjectionNumericalPolicy policy) noexcept
         {
             const __m128i sign8 = _mm_set1_epi8(static_cast<char>(-128));
@@ -2113,14 +2150,29 @@ namespace llaminar2::cpu::native_quantised
                 const __m128i b3 = _mm512_cvtepi32_epi8(q3);
 
                 first.d = d0;
-                first.sum_qs = static_cast<int16_t>(_mm512_reduce_add_epi32(_mm512_add_epi32(q0, q1)));
                 _mm_storeu_si128(reinterpret_cast<__m128i *>(first.qs), b0);
                 _mm_storeu_si128(reinterpret_cast<__m128i *>(first.qs + 16), b1);
 
                 second.d = d1;
-                second.sum_qs = static_cast<int16_t>(_mm512_reduce_add_epi32(_mm512_add_epi32(q2, q3)));
                 _mm_storeu_si128(reinterpret_cast<__m128i *>(second.qs), b2);
                 _mm_storeu_si128(reinterpret_cast<__m128i *>(second.qs + 16), b3);
+
+                if (low_first)
+                {
+                    const int low0 = _mm512_reduce_add_epi32(q0);
+                    const int hi0 = _mm512_reduce_add_epi32(q1);
+                    const int low1 = _mm512_reduce_add_epi32(q2);
+                    const int hi1 = _mm512_reduce_add_epi32(q3);
+                    first.sum_qs = static_cast<int16_t>(low0 + hi0);
+                    second.sum_qs = static_cast<int16_t>(low1 + hi1);
+                    *low_first = static_cast<int16_t>(low0);
+                    *low_second = static_cast<int16_t>(low1);
+                }
+                else
+                {
+                    first.sum_qs = static_cast<int16_t>(_mm512_reduce_add_epi32(_mm512_add_epi32(q0, q1)));
+                    second.sum_qs = static_cast<int16_t>(_mm512_reduce_add_epi32(_mm512_add_epi32(q2, q3)));
+                }
 
                 if (u8_first)
                 {
@@ -2128,13 +2180,21 @@ namespace llaminar2::cpu::native_quantised
                     _mm_storeu_si128(reinterpret_cast<__m128i *>(u8_first + 16), _mm_xor_si128(b1, sign8));
                     _mm_storeu_si128(reinterpret_cast<__m128i *>(u8_second), _mm_xor_si128(b2, sign8));
                     _mm_storeu_si128(reinterpret_cast<__m128i *>(u8_second + 16), _mm_xor_si128(b3, sign8));
+                }
+                if (dr_first)
+                {
                     const __m128 dr_pair = _mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(d_packed)));
-                    dr_first = _mm_cvtss_f32(dr_pair);
-                    dr_second = _mm_cvtss_f32(_mm_shuffle_ps(dr_pair, dr_pair, 1));
+                    *dr_first = _mm_cvtss_f32(dr_pair);
+                    *dr_second = _mm_cvtss_f32(_mm_shuffle_ps(dr_pair, dr_pair, 1));
                 }
                 return;
             }
             simd::quantize_two_blocks_avx512(src, first, second);
+            if (low_first)
+            {
+                *low_first = static_cast<int16_t>(q6k_detail::activationLowHalfSum(first));
+                *low_second = static_cast<int16_t>(q6k_detail::activationLowHalfSum(second));
+            }
             if (u8_first)
             {
                 const __m256i sign8_256 = _mm256_set1_epi8(static_cast<char>(-128));
@@ -2144,8 +2204,11 @@ namespace llaminar2::cpu::native_quantised
                 _mm256_storeu_si256(
                     reinterpret_cast<__m256i *>(u8_second),
                     _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(second.qs)), sign8_256));
-                dr_first = nativeQuantisedFP16ScaleToFP32(first.d);
-                dr_second = nativeQuantisedFP16ScaleToFP32(second.d);
+            }
+            if (dr_first)
+            {
+                *dr_first = nativeQuantisedFP16ScaleToFP32(first.d);
+                *dr_second = nativeQuantisedFP16ScaleToFP32(second.d);
             }
         }
 
@@ -2746,10 +2809,14 @@ namespace llaminar2::cpu::native_quantised
             int prefix_full_chunks = 0;
             int k_tiles = 1;
             int bpt = 1;
+            bool is_sym_q8 = false;
+            bool needs_low_sum = false;
         };
 
-        void runPrefillQ8FullChunkU8BundleInTeam(
+        void runPrefillNativeFullChunkBundleInTeam(
+            const Q8_1Block *shared_q8,
             const uint8_t *a_u8,
+            const int16_t *low_all,
             const float *dr_all,
             int m,
             int k_blocks,
@@ -2782,39 +2849,51 @@ namespace llaminar2::cpu::native_quantised
                 if (cols_in_chunk <= 0)
                     continue;
 
-                const uint8_t *const a_band =
-                    a_u8 + static_cast<size_t>(row_begin) * static_cast<size_t>(k_blocks) * 32u;
-                const float *const dr_band =
-                    dr_all + static_cast<size_t>(row_begin) * static_cast<size_t>(k_blocks);
+                const size_t blk_offset = static_cast<size_t>(row_begin) * static_cast<size_t>(k_blocks);
+                const float *const dr_band = dr_all ? (dr_all + blk_offset) : nullptr;
                 float *const dst_band =
                     meta.output + static_cast<size_t>(row_begin) * static_cast<size_t>(meta.packed->N);
                 const float *const bias_chunk = meta.bias ? (meta.bias + col_start) : nullptr;
-                if (meta.packed->numerical_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
+
+                if (meta.is_sym_q8)
                 {
-                    gemm_q8_avx512_l1_fullchunk_u8_band<CPUProjectionNumericalPolicy::GPUAlignedExpert>(
-                        *meta.packed, a_band, dr_band, band_rows, k_blocks, dst_band,
-                        static_cast<size_t>(meta.packed->N), bias_chunk,
-                        chunk, meta.k_tiles, meta.bpt, cols_in_chunk);
+                    const uint8_t *const a_band = a_u8 + blk_offset * 32u;
+                    if (meta.packed->numerical_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
+                    {
+                        gemm_q8_avx512_l1_fullchunk_u8_band<CPUProjectionNumericalPolicy::GPUAlignedExpert>(
+                            *meta.packed, a_band, dr_band, band_rows, k_blocks, dst_band,
+                            static_cast<size_t>(meta.packed->N), bias_chunk,
+                            chunk, meta.k_tiles, meta.bpt, cols_in_chunk);
+                    }
+                    else
+                    {
+                        gemm_q8_avx512_l1_fullchunk_u8_band<CPUProjectionNumericalPolicy::BackendNative>(
+                            *meta.packed, a_band, dr_band, band_rows, k_blocks, dst_band,
+                            static_cast<size_t>(meta.packed->N), bias_chunk,
+                            chunk, meta.k_tiles, meta.bpt, cols_in_chunk);
+                    }
                 }
                 else
                 {
-                    gemm_q8_avx512_l1_fullchunk_u8_band<CPUProjectionNumericalPolicy::BackendNative>(
-                        *meta.packed, a_band, dr_band, band_rows, k_blocks, dst_band,
+                    const Q8_1Block *const q8_band = shared_q8 + blk_offset;
+                    const int16_t *const low_band = (meta.needs_low_sum && low_all) ? (low_all + blk_offset) : nullptr;
+                    codebook_panels::runCodebookContiguousBandPanelAVX512(
+                        *meta.packed, q8_band, low_band, dr_band, band_rows, k_blocks, dst_band,
                         static_cast<size_t>(meta.packed->N), bias_chunk,
                         chunk, meta.k_tiles, meta.bpt, cols_in_chunk);
                 }
             }
         }
 
-        int choosePrefillQ8FullChunkRowBands(int m, int total_full_chunks, int workers) noexcept
+        int choosePrefillFullChunkRowBands(int m, int total_full_chunks, int workers, bool any_panel) noexcept
         {
             if (workers <= 1 || total_full_chunks <= 0)
                 return 1;
-            const int target_tasks = workers * 4;
+            const int target_tasks = workers * (any_panel ? 2 : 4);
             if (total_full_chunks >= target_tasks)
                 return 1;
             const int desired = (target_tasks + total_full_chunks - 1) / total_full_chunks;
-            const int max_by_rows = std::max(1, m / 24);
+            const int max_by_rows = std::max(1, m / (any_panel ? 36 : 24));
             return std::clamp(desired, 1, max_by_rows);
         }
 
@@ -2887,7 +2966,7 @@ namespace llaminar2::cpu::native_quantised
             return std::clamp(desired, 1, max_by_rows);
         }
 
-        bool tryPrefillQ8L1MultiProjectionAVX512(
+        bool tryPrefillNativeL1MultiProjectionAVX512(
             const float *A_fp32,
             Q8_1Block *shared_q8,
             int m,
@@ -2910,6 +2989,9 @@ namespace llaminar2::cpu::native_quantised
             std::array<PrefillQ8HalfProjMeta, NativeQuantisedFusedRowsPlan::capacity> metas{};
             int total_half_chunks = 0;
             int total_full_chunks = 0;
+            bool any_q8 = false;
+            bool any_panel = false;
+            bool any_low_sum = false;
             for (int p = 0; p < num_projections; ++p)
             {
                 const auto *packed = packed_ptrs[p];
@@ -2918,6 +3000,15 @@ namespace llaminar2::cpu::native_quantised
                 {
                     return false;
                 }
+                const bool is_sym_q8 = packed->usesSignedInt8SingleScale() && !packed->is_asymmetric;
+                const bool is_panel = !is_sym_q8 && codebook_panels::supportsCodebookPanelAVX512(*packed);
+                if (!is_sym_q8 && !is_panel)
+                    return false;
+                const bool needs_low = is_panel && codebook_panels::codebookPanelNeedsLowHalfSumAVX512(*packed);
+                any_q8 = any_q8 || is_sym_q8;
+                any_panel = any_panel || is_panel;
+                any_low_sum = any_low_sum || needs_low;
+
                 const auto serial_cfg = serialTileConfigForPackedMatrix(
                     *packed, policy_ns[p], packed->K, workers);
                 const int k_tiles = nativeQuantisedUsesKPartitions(serial_cfg.k_tiles)
@@ -2935,6 +3026,8 @@ namespace llaminar2::cpu::native_quantised
                     .prefix_full_chunks = total_full_chunks,
                     .k_tiles = k_tiles,
                     .bpt = bpt,
+                    .is_sym_q8 = is_sym_q8,
+                    .needs_low_sum = needs_low,
                 };
                 total_half_chunks += hc;
                 total_full_chunks += fc;
@@ -2942,25 +3035,40 @@ namespace llaminar2::cpu::native_quantised
             if (total_half_chunks <= 0)
                 return false;
 
-            const bool use_u8_fullchunk = !omp_in_parallel();
+            const bool use_fullchunk_team = !omp_in_parallel();
+            if (any_panel && !use_fullchunk_team)
+                return false;
+
             uint8_t *a_u8_ptr = nullptr;
+            int16_t *low_ptr = nullptr;
             float *dr_ptr = nullptr;
-            if (use_u8_fullchunk)
+            if (use_fullchunk_team)
             {
                 thread_local std::vector<uint8_t> a_u8_storage;
+                thread_local std::vector<int16_t> low_storage;
                 thread_local std::vector<float> dr_storage;
                 const size_t total_blocks = static_cast<size_t>(m) * static_cast<size_t>(k_blocks);
-                if (a_u8_storage.size() < total_blocks * 32u + 64u)
-                    a_u8_storage.resize(total_blocks * 32u + 64u);
+                if (any_q8)
+                {
+                    if (a_u8_storage.size() < total_blocks * 32u + 64u)
+                        a_u8_storage.resize(total_blocks * 32u + 64u);
+                    a_u8_ptr = reinterpret_cast<uint8_t *>(
+                        (reinterpret_cast<uintptr_t>(a_u8_storage.data()) + 63u) & ~uintptr_t(63u));
+                }
+                if (any_low_sum)
+                {
+                    if (low_storage.size() < total_blocks + 32u)
+                        low_storage.resize(total_blocks + 32u);
+                    low_ptr = reinterpret_cast<int16_t *>(
+                        (reinterpret_cast<uintptr_t>(low_storage.data()) + 63u) & ~uintptr_t(63u));
+                }
                 if (dr_storage.size() < total_blocks + 16u)
                     dr_storage.resize(total_blocks + 16u);
-                a_u8_ptr = reinterpret_cast<uint8_t *>(
-                    (reinterpret_cast<uintptr_t>(a_u8_storage.data()) + 63u) & ~uintptr_t(63u));
                 dr_ptr = reinterpret_cast<float *>(
                     (reinterpret_cast<uintptr_t>(dr_storage.data()) + 63u) & ~uintptr_t(63u));
             }
 
-            const int full_row_bands = choosePrefillQ8FullChunkRowBands(m, total_full_chunks, workers);
+            const int full_row_bands = choosePrefillFullChunkRowBands(m, total_full_chunks, workers, any_panel);
             const int half_row_bands = choosePrefillQ8RowBands(m, total_half_chunks, workers);
             const PrefillQ8HalfProjMeta *const metas_ptr = metas.data();
             auto run_all = [=]()
@@ -2970,30 +3078,31 @@ namespace llaminar2::cpu::native_quantised
                 for (int row = 0; row < m; ++row)
                 {
                     const float *const src_row = A_fp32 + static_cast<size_t>(row) * static_cast<size_t>(k);
-                    Q8_1Block *const dst_row = shared_q8 + static_cast<size_t>(row) * static_cast<size_t>(k_blocks);
-                    uint8_t *const u8_row = a_u8_ptr
-                        ? (a_u8_ptr + static_cast<size_t>(row) * static_cast<size_t>(k_blocks) * 32u)
-                        : nullptr;
-                    float *const dr_row = dr_ptr
-                        ? (dr_ptr + static_cast<size_t>(row) * static_cast<size_t>(k_blocks))
-                        : nullptr;
+                    const size_t blk_off = static_cast<size_t>(row) * static_cast<size_t>(k_blocks);
+                    Q8_1Block *const dst_row = shared_q8 + blk_off;
+                    uint8_t *const u8_row = a_u8_ptr ? (a_u8_ptr + blk_off * 32u) : nullptr;
+                    int16_t *const low_row = low_ptr ? (low_ptr + blk_off) : nullptr;
+                    float *const dr_row = dr_ptr ? (dr_ptr + blk_off) : nullptr;
                     int kb = 0;
                     for (; (kb + 2) * 32 <= k; kb += 2)
                     {
-                        float dummy0 = 0.0f, dummy1 = 0.0f;
                         quantizeTwoBlocksU8PrefillAVX512(
                             src_row + kb * 32,
                             dst_row[kb],
                             dst_row[kb + 1],
                             u8_row ? (u8_row + static_cast<size_t>(kb) * 32u) : nullptr,
                             u8_row ? (u8_row + static_cast<size_t>(kb + 1) * 32u) : nullptr,
-                            dr_row ? dr_row[kb] : dummy0,
-                            dr_row ? dr_row[kb + 1] : dummy1,
+                            low_row ? (low_row + kb) : nullptr,
+                            low_row ? (low_row + kb + 1) : nullptr,
+                            dr_row ? (dr_row + kb) : nullptr,
+                            dr_row ? (dr_row + kb + 1) : nullptr,
                             act_policy);
                     }
                     for (; kb < k_blocks; ++kb)
                     {
                         quantizeActivationBlock(src_row + kb * 32, dst_row[kb], std::min(32, k - kb * 32), act_policy);
+                        if (low_row)
+                            low_row[kb] = static_cast<int16_t>(q6k_detail::activationLowHalfSum(dst_row[kb]));
                         if (u8_row)
                         {
                             _mm256_storeu_si256(
@@ -3001,15 +3110,16 @@ namespace llaminar2::cpu::native_quantised
                                 _mm256_xor_si256(
                                     _mm256_loadu_si256(reinterpret_cast<const __m256i *>(dst_row[kb].qs)),
                                     sign8_256));
-                            dr_row[kb] = nativeQuantisedFP16ScaleToFP32(dst_row[kb].d);
                         }
+                        if (dr_row)
+                            dr_row[kb] = nativeQuantisedFP16ScaleToFP32(dst_row[kb].d);
                     }
                 }
-                // Implicit barrier publishes shared_q8 / a_u8 / dr across all workers.
-                if (use_u8_fullchunk)
+                // Implicit barrier publishes shared_q8 / a_u8 / low / dr across all workers.
+                if (use_fullchunk_team)
                 {
-                    runPrefillQ8FullChunkU8BundleInTeam(
-                        a_u8_ptr, dr_ptr, m, k_blocks, metas_ptr, num_projections,
+                    runPrefillNativeFullChunkBundleInTeam(
+                        shared_q8, a_u8_ptr, low_ptr, dr_ptr, m, k_blocks, metas_ptr, num_projections,
                         total_full_chunks, full_row_bands);
                 }
                 else
@@ -3023,7 +3133,7 @@ namespace llaminar2::cpu::native_quantised
             return true;
         }
 
-        bool tryPrefillQ8L1SwiGLUDownAVX512(
+        bool tryPrefillNativeL1SwiGLUDownAVX512(
             const CPUNativeQuantisedPackedWeights &packed,
             const float *gate_fp32,
             const float *up_fp32,
@@ -3039,6 +3149,11 @@ namespace llaminar2::cpu::native_quantised
             {
                 return false;
             }
+            const bool is_sym_q8 = packed.usesSignedInt8SingleScale() && !packed.is_asymmetric;
+            const bool is_panel = !is_sym_q8 && codebook_panels::supportsCodebookPanelAVX512(packed);
+            if (!is_sym_q8 && !is_panel)
+                return false;
+            const bool needs_low = is_panel && codebook_panels::codebookPanelNeedsLowHalfSumAVX512(packed);
             const int k_blocks = (k + Q8_1Block::BLOCK_SIZE - 1) / Q8_1Block::BLOCK_SIZE;
             if (packed.blocks_per_row != k_blocks)
                 return false;
@@ -3051,6 +3166,10 @@ namespace llaminar2::cpu::native_quantised
             if (hc <= 0)
                 return false;
 
+            const bool use_fullchunk_team = !omp_in_parallel();
+            if (is_panel && !use_fullchunk_team)
+                return false;
+
             const PrefillQ8HalfProjMeta meta{
                 .packed = &packed,
                 .output = output_fp32,
@@ -3061,25 +3180,38 @@ namespace llaminar2::cpu::native_quantised
                 .prefix_full_chunks = 0,
                 .k_tiles = k_tiles,
                 .bpt = bpt,
+                .is_sym_q8 = is_sym_q8,
+                .needs_low_sum = needs_low,
             };
-            const bool use_u8_fullchunk = !omp_in_parallel();
             uint8_t *a_u8_ptr = nullptr;
+            int16_t *low_ptr = nullptr;
             float *dr_ptr = nullptr;
-            if (use_u8_fullchunk)
+            if (use_fullchunk_team)
             {
                 thread_local std::vector<uint8_t> sw_u8_storage;
+                thread_local std::vector<int16_t> sw_low_storage;
                 thread_local std::vector<float> sw_dr_storage;
                 const size_t total_blocks = static_cast<size_t>(m) * static_cast<size_t>(k_blocks);
-                if (sw_u8_storage.size() < total_blocks * 32u + 64u)
-                    sw_u8_storage.resize(total_blocks * 32u + 64u);
+                if (is_sym_q8)
+                {
+                    if (sw_u8_storage.size() < total_blocks * 32u + 64u)
+                        sw_u8_storage.resize(total_blocks * 32u + 64u);
+                    a_u8_ptr = reinterpret_cast<uint8_t *>(
+                        (reinterpret_cast<uintptr_t>(sw_u8_storage.data()) + 63u) & ~uintptr_t(63u));
+                }
+                if (needs_low)
+                {
+                    if (sw_low_storage.size() < total_blocks + 32u)
+                        sw_low_storage.resize(total_blocks + 32u);
+                    low_ptr = reinterpret_cast<int16_t *>(
+                        (reinterpret_cast<uintptr_t>(sw_low_storage.data()) + 63u) & ~uintptr_t(63u));
+                }
                 if (sw_dr_storage.size() < total_blocks + 16u)
                     sw_dr_storage.resize(total_blocks + 16u);
-                a_u8_ptr = reinterpret_cast<uint8_t *>(
-                    (reinterpret_cast<uintptr_t>(sw_u8_storage.data()) + 63u) & ~uintptr_t(63u));
                 dr_ptr = reinterpret_cast<float *>(
                     (reinterpret_cast<uintptr_t>(sw_dr_storage.data()) + 63u) & ~uintptr_t(63u));
             }
-            const int full_row_bands = choosePrefillQ8FullChunkRowBands(m, fc, workers);
+            const int full_row_bands = choosePrefillFullChunkRowBands(m, fc, workers, is_panel);
             const int half_row_bands = choosePrefillQ8RowBands(m, hc, workers);
             auto run_all = [=, &meta]()
             {
@@ -3089,13 +3221,11 @@ namespace llaminar2::cpu::native_quantised
                 {
                     const float *const g_row = gate_fp32 + static_cast<size_t>(row) * static_cast<size_t>(k);
                     const float *const u_row = up_fp32 + static_cast<size_t>(row) * static_cast<size_t>(k);
-                    Q8_1Block *const dst_row = shared_q8 + static_cast<size_t>(row) * static_cast<size_t>(k_blocks);
-                    uint8_t *const u8_row = a_u8_ptr
-                        ? (a_u8_ptr + static_cast<size_t>(row) * static_cast<size_t>(k_blocks) * 32u)
-                        : nullptr;
-                    float *const dr_row = dr_ptr
-                        ? (dr_ptr + static_cast<size_t>(row) * static_cast<size_t>(k_blocks))
-                        : nullptr;
+                    const size_t blk_off = static_cast<size_t>(row) * static_cast<size_t>(k_blocks);
+                    Q8_1Block *const dst_row = shared_q8 + blk_off;
+                    uint8_t *const u8_row = a_u8_ptr ? (a_u8_ptr + blk_off * 32u) : nullptr;
+                    int16_t *const low_row = low_ptr ? (low_ptr + blk_off) : nullptr;
+                    float *const dr_row = dr_ptr ? (dr_ptr + blk_off) : nullptr;
                     alignas(64) float swiglu_chunk[64];
                     for (int c = 0; c < k; c += 64)
                     {
@@ -3107,15 +3237,16 @@ namespace llaminar2::cpu::native_quantised
                         const int kb = c / 32;
                         if (cols == 64)
                         {
-                            float dummy0 = 0.0f, dummy1 = 0.0f;
                             quantizeTwoBlocksU8PrefillAVX512(
                                 swiglu_chunk,
                                 dst_row[kb],
                                 dst_row[kb + 1],
                                 u8_row ? (u8_row + static_cast<size_t>(kb) * 32u) : nullptr,
                                 u8_row ? (u8_row + static_cast<size_t>(kb + 1) * 32u) : nullptr,
-                                dr_row ? dr_row[kb] : dummy0,
-                                dr_row ? dr_row[kb + 1] : dummy1,
+                                low_row ? (low_row + kb) : nullptr,
+                                low_row ? (low_row + kb + 1) : nullptr,
+                                dr_row ? (dr_row + kb) : nullptr,
+                                dr_row ? (dr_row + kb + 1) : nullptr,
                                 act_policy);
                         }
                         else
@@ -3125,6 +3256,8 @@ namespace llaminar2::cpu::native_quantised
                             {
                                 quantizeActivationBlock(
                                     swiglu_chunk + b * 32, dst_row[kb + b], std::min(32, cols - b * 32), act_policy);
+                                if (low_row)
+                                    low_row[kb + b] = static_cast<int16_t>(q6k_detail::activationLowHalfSum(dst_row[kb + b]));
                                 if (u8_row)
                                 {
                                     _mm256_storeu_si256(
@@ -3132,19 +3265,264 @@ namespace llaminar2::cpu::native_quantised
                                         _mm256_xor_si256(
                                             _mm256_loadu_si256(reinterpret_cast<const __m256i *>(dst_row[kb + b].qs)),
                                             sign8_256));
-                                    dr_row[kb + b] = nativeQuantisedFP16ScaleToFP32(dst_row[kb + b].d);
                                 }
+                                if (dr_row)
+                                    dr_row[kb + b] = nativeQuantisedFP16ScaleToFP32(dst_row[kb + b].d);
                             }
                         }
                     }
                 }
-                // Implicit barrier publishes SwiGLU Q8 / u8 / dr rows across all workers.
-                if (use_u8_fullchunk)
-                    runPrefillQ8FullChunkU8BundleInTeam(a_u8_ptr, dr_ptr, m, k_blocks, &meta, 1, fc, full_row_bands);
+                // Implicit barrier publishes SwiGLU Q8 / u8 / low / dr rows across all workers.
+                if (use_fullchunk_team)
+                {
+                    runPrefillNativeFullChunkBundleInTeam(
+                        shared_q8, a_u8_ptr, low_ptr, dr_ptr, m, k_blocks, &meta, 1, fc, full_row_bands);
+                }
                 else
+                {
                     runPrefillQ8HalfChunkBundleInTeam(shared_q8, m, k_blocks, &meta, 1, hc, half_row_bands);
+                }
             };
             OMP_WORKSHARE_REGION(run_all);
+            return true;
+        }
+
+        /**
+         * @brief 0-ULP AVX-512 paneled prefill for TwoTermQ8 (`multiply_q8_residual_corrected`).
+         *
+         * Unpacks non-Q8 (`Q6_K`, `Q4_K`, `Q5_K`, `IQ*`, etc.) weights 1.0x per 64-col chunk
+         * across all `2 * band_rows` primary+residual rows (instead of `ceil(live/2)` re-unpacks
+         * in `cpuQ8ResidualProjectionWorkshare`), preserving exact 0-ULP bit-identity with
+         * `cpuQ8ResidualCorrectedProjection` / `cpuHCResidualDownQ8Projection` including finiteness
+         * checks, HC residual-down activation, and unpartitioned K-order (`k_tiles=1`).
+         */
+        template <bool HasHCActivation>
+        bool tryPrefillTwoTermQ8PanelAVX512(
+            const CPUNativeQuantisedPackedWeights &packed,
+            const float *input,
+            float *activated,
+            float *output,
+            DeviceRowRange rows,
+            std::span<Q8_1Block> primary,
+            std::span<Q8_1Block> residual)
+        {
+            const int physical = rows.physicalRows();
+            const int n = packed.N;
+            const int k = packed.K;
+            const int bpr = packed.blocks_per_row;
+            validateCPUQ8ResidualSource(packed, physical, n, k);
+            const auto needed = cpuProjectionQ8Blocks(physical, k);
+            if (!input || !output || input == output ||
+                primary.size() < needed || residual.size() < needed ||
+                primary.data() == residual.data())
+            {
+                throw std::invalid_argument(
+                    "Two-term CPU Q8 requires distinct prepared operands and complete admitted primary/residual banks");
+            }
+            const std::array writes{
+                Q8ResidualStorageSpan{output, static_cast<std::size_t>(physical) * static_cast<std::size_t>(n) * sizeof(float), alignof(float)},
+                Q8ResidualStorageSpan{primary.data(), needed * sizeof(Q8_1Block), alignof(Q8_1Block)},
+                Q8ResidualStorageSpan{residual.data(), needed * sizeof(Q8_1Block), alignof(Q8_1Block)}};
+            const std::array reads{
+                Q8ResidualStorageSpan{input, static_cast<std::size_t>(physical) * static_cast<std::size_t>(k) * sizeof(float), alignof(float)},
+                Q8ResidualStorageSpan{packed.interleavedBase(), interleavedWorkspaceSize(packed), 1},
+                Q8ResidualStorageSpan{rows.countOwner(), rows.countOwner() ? sizeof(std::int32_t) : 0, alignof(std::int32_t)},
+                Q8ResidualStorageSpan{&packed, sizeof(packed), alignof(CPUNativeQuantisedPackedWeights)}};
+            validateQ8ResidualStorage(writes, reads);
+            if constexpr (HasHCActivation)
+            {
+                const auto bytes = static_cast<std::size_t>(physical) * static_cast<std::size_t>(k) * sizeof(float);
+                const std::array activationWrites{Q8ResidualStorageSpan{activated, bytes, alignof(float)}};
+                const std::array activationReads{
+                    Q8ResidualStorageSpan{input, activated == input ? 0 : bytes, alignof(float)},
+                    reads[1], reads[2], reads[3], writes[0], writes[1], writes[2]};
+                if (!activated)
+                    throw std::invalid_argument("HC CPU requires its retained activation output");
+                validateQ8ResidualStorage(activationWrites, activationReads);
+            }
+
+            const int live = rows.activeRowsFor(rows.countOwner() ? *rows.countOwner() : rows.countCapacity());
+            if (live < 0)
+                throw std::invalid_argument("Two-term CPU Q8 live count exceeds retained capacity");
+            if (live == 0)
+                return true;
+            if (live < 8 || omp_in_parallel() || !codebook_panels::supportsCodebookPanelAVX512(packed))
+                return false;
+
+            const bool needs_low = codebook_panels::codebookPanelNeedsLowHalfSumAVX512(packed);
+            const int full_chunks = (n + 63) / 64;
+            const int workers = std::max(1, nativeQuantisedInvocationWorkerCount());
+            const int row_bands = choosePrefillFullChunkRowBands(live * 2, full_chunks, workers, /*any_panel=*/true);
+            const int total_tasks = full_chunks * row_bands;
+            const int base_band = live / row_bands;
+            const int rem_band = live % row_bands;
+            const int pub_width = HasHCActivation ? qwen4exp::cpu_detail::vectorWidth() : 1;
+
+            thread_local std::vector<float> tt_dr_storage;
+            thread_local std::vector<int16_t> tt_low_storage;
+            const size_t total_pair_blocks = static_cast<size_t>(live) * 2u * static_cast<size_t>(bpr);
+            if (tt_dr_storage.size() < total_pair_blocks + 16u)
+                tt_dr_storage.resize(total_pair_blocks + 16u);
+            float *const dr_ptr = reinterpret_cast<float *>(
+                (reinterpret_cast<uintptr_t>(tt_dr_storage.data()) + 63u) & ~uintptr_t(63u));
+            int16_t *low_ptr = nullptr;
+            if (needs_low)
+            {
+                if (tt_low_storage.size() < total_pair_blocks + 32u)
+                    tt_low_storage.resize(total_pair_blocks + 32u);
+                low_ptr = reinterpret_cast<int16_t *>(
+                    (reinterpret_cast<uintptr_t>(tt_low_storage.data()) + 63u) & ~uintptr_t(63u));
+            }
+
+            Q8_1Block *const primary_ptr = primary.data();
+            Q8_1Block *const residual_ptr = residual.data();
+            const CPUNativeQuantisedPackedWeights *const packed_ptr = &packed;
+            std::atomic<bool> failed{false};
+
+            auto run_work = [&]()
+            {
+#pragma omp for schedule(static)
+                for (int row = 0; row < live; ++row)
+                {
+                    const size_t base_elem = static_cast<size_t>(row) * static_cast<size_t>(k);
+                    if constexpr (HasHCActivation)
+                    {
+                        qwen4exp::cpu_detail::residualDownChannels(
+                            input + base_elem, activated + base_elem, 0, k, pub_width);
+                    }
+                    const float *const src_row = HasHCActivation ? (activated + base_elem) : (input + base_elem);
+                    const size_t row_blk_off = static_cast<size_t>(row) * static_cast<size_t>(bpr);
+                    const size_t pair_blk_off = static_cast<size_t>(row) * 2u * static_cast<size_t>(bpr);
+                    bool row_failed = false;
+                    for (int block = 0; block < bpr; ++block)
+                    {
+                        Q8_1Block &p_blk = primary_ptr[row_blk_off + static_cast<size_t>(block)];
+                        Q8_1Block &r_blk = residual_ptr[row_blk_off + static_cast<size_t>(block)];
+                        if (!quantizeTwoTermQ8BlockChecked(
+                                src_row + static_cast<size_t>(block) * 32u,
+                                p_blk, r_blk, packed_ptr->numerical_policy, true))
+                        {
+                            row_failed = true;
+                            continue;
+                        }
+                        dr_ptr[pair_blk_off + static_cast<size_t>(block)] =
+                            nativeQuantisedFP16ScaleToFP32(p_blk.d);
+                        dr_ptr[pair_blk_off + static_cast<size_t>(bpr + block)] =
+                            nativeQuantisedFP16ScaleToFP32(r_blk.d);
+                        if (low_ptr)
+                        {
+                            low_ptr[pair_blk_off + static_cast<size_t>(block)] =
+                                static_cast<int16_t>(q6k_detail::activationLowHalfSum(p_blk));
+                            low_ptr[pair_blk_off + static_cast<size_t>(bpr + block)] =
+                                static_cast<int16_t>(q6k_detail::activationLowHalfSum(r_blk));
+                        }
+                    }
+                    if (row_failed)
+                        failed.store(true, std::memory_order_relaxed);
+                }
+                // Implicit barrier publishes primary, residual, dr_ptr, low_ptr, and failed flag.
+
+                if (failed.load(std::memory_order_relaxed))
+                    return;
+
+                thread_local std::vector<const Q8_1Block *> row_ptrs;
+                thread_local std::vector<const float *> scale_ptrs;
+                thread_local std::vector<const int16_t *> low_ptrs;
+                thread_local std::vector<codebook_panels::AlignedPanelChunkRow> out_buf;
+
+#pragma omp for schedule(dynamic, 1)
+                for (int task = 0; task < total_tasks; ++task)
+                {
+                    const int chunk = task / row_bands;
+                    const int band = task % row_bands;
+                    const int row_begin = band * base_band + std::min(band, rem_band);
+                    const int band_rows = base_band + (band < rem_band ? 1 : 0);
+                    if (band_rows <= 0)
+                        continue;
+
+                    const int col_start = chunk * 64;
+                    const int valid = std::min(64, n - col_start);
+                    if (valid <= 0)
+                        continue;
+
+                    const int pair_rows = band_rows * 2;
+                    const size_t pair_sz = static_cast<size_t>(pair_rows);
+                    if (row_ptrs.size() < pair_sz)
+                        row_ptrs.resize(pair_sz);
+                    if (scale_ptrs.size() < pair_sz)
+                        scale_ptrs.resize(pair_sz);
+                    if (low_ptr && low_ptrs.size() < pair_sz)
+                        low_ptrs.resize(pair_sz);
+                    if (out_buf.size() < pair_sz)
+                        out_buf.resize(pair_sz);
+
+                    for (int r = 0; r < band_rows; ++r)
+                    {
+                        const int gr = row_begin + r;
+                        const size_t roff = static_cast<size_t>(gr) * static_cast<size_t>(bpr);
+                        const size_t poff = static_cast<size_t>(gr) * 2u * static_cast<size_t>(bpr);
+                        row_ptrs[static_cast<size_t>(2 * r)] = primary_ptr + roff;
+                        row_ptrs[static_cast<size_t>(2 * r + 1)] = residual_ptr + roff;
+                        scale_ptrs[static_cast<size_t>(2 * r)] = dr_ptr + poff;
+                        scale_ptrs[static_cast<size_t>(2 * r + 1)] = dr_ptr + poff + static_cast<size_t>(bpr);
+                        if (low_ptr)
+                        {
+                            low_ptrs[static_cast<size_t>(2 * r)] = low_ptr + poff;
+                            low_ptrs[static_cast<size_t>(2 * r + 1)] = low_ptr + poff + static_cast<size_t>(bpr);
+                        }
+                    }
+
+                    auto *out_rows = reinterpret_cast<float (*)[codebook_panels::kPanelChunkCols]>(out_buf.data());
+                    // Unpartitioned K (k_tiles=1, bpt=bpr) matches cpuNativeResidualChunk bit-for-bit.
+                    codebook_panels::runCodebookStripChunkPanelAVX512(
+                        *packed_ptr,
+                        row_ptrs.data(),
+                        pair_rows,
+                        out_rows,
+                        chunk,
+                        bpr,
+                        /*k_tiles=*/1,
+                        /*bpt=*/bpr,
+                        low_ptr ? low_ptrs.data() : nullptr,
+                        scale_ptrs.data());
+
+                    const size_t ldc = static_cast<size_t>(n);
+                    if (valid == 64)
+                    {
+                        for (int r = 0; r < band_rows; ++r)
+                        {
+                            float *dst = output + static_cast<size_t>(row_begin + r) * ldc + col_start;
+                            const float *p0 = out_rows[2 * r];
+                            const float *p1 = out_rows[2 * r + 1];
+                            _mm512_storeu_ps(dst + 0,  _mm512_add_ps(_mm512_load_ps(p0 + 0),  _mm512_load_ps(p1 + 0)));
+                            _mm512_storeu_ps(dst + 16, _mm512_add_ps(_mm512_load_ps(p0 + 16), _mm512_load_ps(p1 + 16)));
+                            _mm512_storeu_ps(dst + 32, _mm512_add_ps(_mm512_load_ps(p0 + 32), _mm512_load_ps(p1 + 32)));
+                            _mm512_storeu_ps(dst + 48, _mm512_add_ps(_mm512_load_ps(p0 + 48), _mm512_load_ps(p1 + 48)));
+                        }
+                    }
+                    else
+                    {
+                        for (int r = 0; r < band_rows; ++r)
+                        {
+                            float *dst = output + static_cast<size_t>(row_begin + r) * ldc + col_start;
+                            const float *p0 = out_rows[2 * r];
+                            const float *p1 = out_rows[2 * r + 1];
+                            for (int col = 0; col < valid; col += 8)
+                            {
+                                storeNativeQuantisedLiveAVX2(
+                                    dst, valid, col,
+                                    _mm256_add_ps(_mm256_load_ps(p0 + col), _mm256_load_ps(p1 + col)));
+                            }
+                        }
+                    }
+                }
+            };
+            OMP_WORKSHARE_REGION(run_work);
+            if (failed.load(std::memory_order_relaxed))
+            {
+                throw std::invalid_argument(
+                    "Two-term CPU Q8 activation is nonfinite or its native primary half scale overflows");
+            }
             return true;
         }
 

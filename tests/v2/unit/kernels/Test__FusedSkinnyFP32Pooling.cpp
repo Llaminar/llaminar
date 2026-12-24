@@ -32,6 +32,7 @@
 #include "tensors/TensorKernels.h"
 #include "tensors/Tensors.h"
 #include "utils/OpenMPUtils.h"
+#include "../../utils/CPUProjectionTestWorkspace.h"
 #include "../../utils/TestTensorFactory.h"
 
 using namespace llaminar2;
@@ -326,6 +327,252 @@ TEST(FusedSkinnyFP32Pooling, Prefill6x16BlockedMatchesScalarExactTreeReplay)
             verify_one.template operator()<TensorType::FP16, true, false>(w_fp16->typed_data(), "FP16_HalfRNE");
             verify_one.template operator()<TensorType::BF16, false, true>(w_bf16->typed_data(), "BF16_Skinny");
             verify_one.template operator()<TensorType::FP32, false, false>(w_fp32->data(), "FP32");
+        }
+    }
+    omp_set_num_threads(saved_threads);
+}
+
+/**
+ * @test In-register AVX-512 M=1 1x4 256-lane tree (including K=256 fast path and
+ *       K=2048/8192 cache-line-aligned 4-pass streaming) is 0-ULP byte-identical
+ *       to the scalar 256-lane exact-tree oracle across BF16, FP16, and FP32.
+ */
+TEST(FusedSkinnyFP32Pooling, M1InReg1x4DotMatchesScalarExactTreeReplay)
+{
+    const int saved_threads = omp_get_max_threads();
+    omp_set_num_threads(std::min(8, std::max(1, omp_get_num_procs())));
+    struct Shape { int n; int k; };
+    const std::vector<Shape> shapes{{4, 256}, {17, 256}, {64, 512}, {21, 2048}, {8, 8192}};
+    uint32_t seed = 17777u;
+    for (const auto &s : shapes)
+    {
+        SCOPED_TRACE("n=" + std::to_string(s.n) + " k=" + std::to_string(s.k));
+        auto a = TestTensorFactory::createFP32Random({1u, static_cast<size_t>(s.k)}, -1.0f, 1.0f, ++seed);
+        auto w_bf16 = TestTensorFactory::createBF16Random(
+            {static_cast<size_t>(s.n), static_cast<size_t>(s.k)}, -0.5f, 0.5f, ++seed);
+        auto w_fp16 = TestTensorFactory::createFP16Random(
+            {static_cast<size_t>(s.n), static_cast<size_t>(s.k)}, -0.5f, 0.5f, ++seed);
+        auto w_fp32 = TestTensorFactory::createFP32Random(
+            {static_cast<size_t>(s.n), static_cast<size_t>(s.k)}, -0.5f, 0.5f, ++seed);
+
+        auto check = [&]<TensorType WT, bool HalfRNE, bool SkinnyEp>(const void *b_ptr, const char *label)
+        {
+            std::vector<float> ref(static_cast<size_t>(s.n), 0.0f);
+            std::vector<float> got(static_cast<size_t>(s.n), 0.0f);
+            ASSERT_TRUE((gemm::run_gpu_aligned_expert_fp32_matmul_isa<WT, ISALevel::Scalar, HalfRNE, false, SkinnyEp>(
+                a->data(), b_ptr, ref.data(), 1, s.n, s.k, 1.0f, 0.0f, nullptr)));
+            ASSERT_TRUE((gemm::run_gpu_aligned_expert_fp32_matmul<WT, HalfRNE, false, SkinnyEp>(
+                a->data(), b_ptr, got.data(), 1, s.n, s.k, 1.0f, 0.0f, nullptr)));
+            EXPECT_TRUE(sameBytes(ref.data(), got.data(), static_cast<size_t>(s.n))) << label;
+        };
+        check.template operator()<TensorType::BF16, false, true>(w_bf16->typed_data(), "BF16_Skinny");
+        check.template operator()<TensorType::BF16, false, false>(w_bf16->typed_data(), "BF16_Exact");
+        check.template operator()<TensorType::FP16, true, false>(w_fp16->typed_data(), "FP16_HalfRNE");
+        check.template operator()<TensorType::FP16, false, true>(w_fp16->typed_data(), "FP16_Skinny");
+        check.template operator()<TensorType::FP32, false, false>(w_fp32->data(), "FP32");
+
+        // Also verify dot_gpu_aligned_expert_one_row sequential AVX-512 path matches Scalar 0-ULP.
+        for (int col = 0; col < 4; ++col)
+        {
+            const std::size_t off = static_cast<std::size_t>(col) * static_cast<std::size_t>(s.k);
+            const float ref_b = gemm::dot_gpu_aligned_expert_one_row<TensorType::BF16>(
+                a->data(), w_bf16->typed_data(), off, s.k, ISALevel::Scalar);
+            const float got_b = gemm::dot_gpu_aligned_expert_one_row<TensorType::BF16>(
+                a->data(), w_bf16->typed_data(), off, s.k, activeISALevel());
+            EXPECT_TRUE(sameBytes(&ref_b, &got_b, 1)) << "one_row BF16 k=" << s.k << " col=" << col;
+            const float ref_h = gemm::dot_gpu_aligned_expert_one_row<TensorType::FP16>(
+                a->data(), w_fp16->typed_data(), off, s.k, ISALevel::Scalar);
+            const float got_h = gemm::dot_gpu_aligned_expert_one_row<TensorType::FP16>(
+                a->data(), w_fp16->typed_data(), off, s.k, activeISALevel());
+            EXPECT_TRUE(sameBytes(&ref_h, &got_h, 1)) << "one_row FP16 k=" << s.k << " col=" << col;
+        }
+
+        // Also verify M=2, 3, 4 grouped verifier paths (dot_gpu_aligned_expert_rows_avx512 & 4x4_avx512)
+        // match Scalar 0-ULP bit-for-bit across BF16, FP16, FP16_HalfRNE, and FP32.
+        if (s.k <= 4096)
+        {
+            for (const int m_rows : {2, 3, 4})
+            {
+                auto a_m = TestTensorFactory::createFP32Random(
+                    {static_cast<size_t>(m_rows), static_cast<size_t>(s.k)}, -1.5f, 1.5f, 19900u + static_cast<uint32_t>(s.k + m_rows));
+                auto check_m = [&]<TensorType WT, bool HalfRNE>(const void *b_ptr, const char *label)
+                {
+                    std::vector<float> ref_m(static_cast<size_t>(m_rows) * s.n, 0.0f);
+                    std::vector<float> got_m(static_cast<size_t>(m_rows) * s.n, 0.0f);
+                    ASSERT_TRUE((gemm::run_gpu_aligned_expert_fp32_matmul_isa<WT, ISALevel::Scalar, HalfRNE, false, false>(
+                        a_m->data(), b_ptr, ref_m.data(), m_rows, s.n, s.k, 1.0f, 0.0f, nullptr)));
+                    ASSERT_TRUE((gemm::run_gpu_aligned_expert_fp32_matmul<WT, HalfRNE, false, false>(
+                        a_m->data(), b_ptr, got_m.data(), m_rows, s.n, s.k, 1.0f, 0.0f, nullptr)));
+                    EXPECT_TRUE(sameBytes(ref_m.data(), got_m.data(), ref_m.size()))
+                        << label << " m=" << m_rows << " k=" << s.k;
+                };
+                check_m.template operator()<TensorType::BF16, false>(w_bf16->typed_data(), "M_BF16");
+                check_m.template operator()<TensorType::FP16, true>(w_fp16->typed_data(), "M_FP16_HalfRNE");
+                check_m.template operator()<TensorType::FP32, false>(w_fp32->data(), "M_FP32");
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+                if (m_rows == 4 && activeISALevel() >= ISALevel::AVX512)
+                {
+                    alignas(64) float got44[4][4] = {};
+                    gemm::dot_gpu_aligned_expert_4x4_avx512<TensorType::BF16, false, false>(
+                        a_m->data(), w_bf16->typed_data(), 0u, s.k, got44);
+                    for (int r = 0; r < 4; ++r)
+                    {
+                        for (int c = 0; c < 4; ++c)
+                        {
+                            const float ref_v = gemm::dot_gpu_aligned_expert_one_row<TensorType::BF16>(
+                                a_m->data() + static_cast<size_t>(r) * s.k,
+                                w_bf16->typed_data(), static_cast<size_t>(c) * s.k, s.k, ISALevel::Scalar);
+                            EXPECT_TRUE(sameBytes(&ref_v, &got44[r][c], 1))
+                                << "4x4 BF16 k=" << s.k << " r=" << r << " c=" << c;
+                        }
+                    }
+                }
+#endif
+            }
+        }
+    }
+    omp_set_num_threads(saved_threads);
+}
+
+/**
+ * @test Blocked BF16/FP16 BackendNative prefill (`multiply_tensor`, `multiply_fused_tensor`,
+ *       and `multiply_tensor_with_fused_swiglu`) is thread-count deterministic, fused-vs-direct
+ *       byte-identical, and accurate against an independent FP64 oracle.
+ */
+TEST(FusedSkinnyFP32Pooling, BF16FP16BlockedPrefillDeterminismAndFusedByteIdentity)
+{
+    const int saved_threads = omp_get_max_threads();
+    const int high_t = std::min(16, std::max(1, omp_get_num_procs()));
+    const std::vector<int> thread_counts = {1, std::min(4, high_t), high_t};
+
+    struct Case { int m; int k; std::vector<int> ns; };
+    const std::vector<Case> cases{
+        {16,  256,  {32, 49}},
+        {19,  137,  {53, 96}},
+        {37,  2048, {64, 97, 256}},
+        {43,  256,  {432, 95}},
+        {131, 256,  {256, 33}},
+    };
+
+    uint32_t seed = 23333u;
+    for (const bool is_bf16 : {true, false})
+    {
+        for (const auto &c : cases)
+        {
+            auto input = TestTensorFactory::createFP32Random(
+                {static_cast<size_t>(c.m), static_cast<size_t>(c.k)}, -1.0f, 1.0f, ++seed);
+            auto up_in = TestTensorFactory::createFP32Random(
+                {static_cast<size_t>(c.m), static_cast<size_t>(c.k)}, -1.0f, 1.0f, ++seed);
+
+            std::vector<std::unique_ptr<TensorBase>> weights;
+            std::vector<std::unique_ptr<Engine>> engines;
+            for (int n : c.ns)
+            {
+                if (is_bf16)
+                    weights.push_back(TestTensorFactory::createBF16Random(
+                        {static_cast<size_t>(n), static_cast<size_t>(c.k)}, -0.5f, 0.5f, ++seed));
+                else
+                    weights.push_back(TestTensorFactory::createFP16Random(
+                        {static_cast<size_t>(n), static_cast<size_t>(c.k)}, -0.5f, 0.5f, ++seed));
+                engines.push_back(std::make_unique<Engine>(weights.back().get()));
+            }
+
+            // Compute independent FP64 oracle for member 0 and fused SwiGLU-down.
+            const int n0 = c.ns[0];
+            std::vector<float> oracle0(static_cast<size_t>(c.m) * n0, 0.0f);
+            std::vector<float> oracle_sw(static_cast<size_t>(c.m) * n0, 0.0f);
+            std::vector<float> w0_f32(static_cast<size_t>(n0) * c.k);
+            for (size_t i = 0; i < w0_f32.size(); ++i)
+            {
+                w0_f32[i] = is_bf16
+                    ? simd::bf16_to_fp32(static_cast<const BF16Tensor *>(weights[0].get())->typed_data()[i])
+                    : fp16_to_fp32(static_cast<const FP16Tensor *>(weights[0].get())->typed_data()[i]);
+            }
+            for (int r = 0; r < c.m; ++r)
+            {
+                const float *ar = input->data() + static_cast<size_t>(r) * c.k;
+                const float *ur = up_in->data() + static_cast<size_t>(r) * c.k;
+                std::vector<float> sw(static_cast<size_t>(c.k));
+                primitives::compute_swiglu_serial(ar, ur, sw.data(), c.k);
+                for (int col = 0; col < n0; ++col)
+                {
+                    const float *wr = w0_f32.data() + static_cast<size_t>(col) * c.k;
+                    double acc = 0.0, acc_sw = 0.0;
+                    for (int j = 0; j < c.k; ++j)
+                    {
+                        acc += static_cast<double>(ar[j]) * static_cast<double>(wr[j]);
+                        acc_sw += static_cast<double>(sw[j]) * static_cast<double>(wr[j]);
+                    }
+                    oracle0[static_cast<size_t>(r) * n0 + col] = static_cast<float>(acc);
+                    oracle_sw[static_cast<size_t>(r) * n0 + col] = static_cast<float>(acc_sw);
+                }
+            }
+
+            std::vector<std::vector<float>> ref_t1(c.ns.size());
+            std::vector<float> ref_sw_t1;
+            for (const int threads : thread_counts)
+            {
+                SCOPED_TRACE(std::string(is_bf16 ? "BF16" : "FP16") + " m=" + std::to_string(c.m) +
+                             " k=" + std::to_string(c.k) + " threads=" + std::to_string(threads));
+                omp_set_num_threads(threads);
+
+                std::vector<std::unique_ptr<FP32Tensor>> fused_outs, direct_outs;
+                std::vector<ITensorGemm::TensorProjectionDesc> descs;
+                for (size_t i = 0; i < c.ns.size(); ++i)
+                {
+                    fused_outs.push_back(TestTensorFactory::createFP32Zeros(
+                        {static_cast<size_t>(c.m), static_cast<size_t>(c.ns[i])}));
+                    direct_outs.push_back(TestTensorFactory::createFP32Zeros(
+                        {static_cast<size_t>(c.m), static_cast<size_t>(c.ns[i])}));
+                    descs.emplace_back(engines[i].get(), fused_outs.back().get(), c.ns[i], nullptr, "p");
+                }
+                ASSERT_TRUE(engines[0]->multiply_fused_tensor(input.get(), descs, c.m, c.k));
+
+                for (size_t i = 0; i < c.ns.size(); ++i)
+                {
+                    ASSERT_TRUE(engines[i]->multiply_tensor(
+                        input.get(), direct_outs[i].get(), c.m, c.ns[i], c.k, true, 1.0f, 0.0f, nullptr));
+                    const size_t total = static_cast<size_t>(c.m) * c.ns[i];
+                    ASSERT_TRUE(sameBytes(fused_outs[i]->data(), direct_outs[i]->data(), total))
+                        << "fused != direct for member " << i;
+                    if (threads == 1)
+                    {
+                        ref_t1[i].assign(direct_outs[i]->data(), direct_outs[i]->data() + total);
+                    }
+                    else
+                    {
+                        ASSERT_TRUE(sameBytes(ref_t1[i].data(), direct_outs[i]->data(), total))
+                            << "thread-count nondeterminism for member " << i;
+                    }
+                }
+
+                auto sw_out = TestTensorFactory::createFP32Zeros({static_cast<size_t>(c.m), static_cast<size_t>(n0)});
+                llaminar2::test::CPUProjectionTestWorkspace sw_ws(c.m, c.k);
+                ASSERT_TRUE(engines[0]->multiply_tensor_with_fused_swiglu(
+                    input.get(), up_in.get(), sw_out.get(), c.m, n0, c.k, 1.0f, 0.0f, sw_ws.get()));
+                const size_t sw_total = static_cast<size_t>(c.m) * n0;
+                if (threads == 1)
+                {
+                    ref_sw_t1.assign(sw_out->data(), sw_out->data() + sw_total);
+                    double err0 = 0.0, ref0_sq = 0.0, err_sw = 0.0, ref_sw_sq = 0.0;
+                    for (size_t idx = 0; idx < sw_total; ++idx)
+                    {
+                        const double d0 = static_cast<double>(direct_outs[0]->data()[idx]) - static_cast<double>(oracle0[idx]);
+                        const double ds = static_cast<double>(sw_out->data()[idx]) - static_cast<double>(oracle_sw[idx]);
+                        err0 += d0 * d0;
+                        ref0_sq += static_cast<double>(oracle0[idx]) * static_cast<double>(oracle0[idx]);
+                        err_sw += ds * ds;
+                        ref_sw_sq += static_cast<double>(oracle_sw[idx]) * static_cast<double>(oracle_sw[idx]);
+                    }
+                    EXPECT_LT(std::sqrt(err0 / std::max(ref0_sq, 1e-12)), 1e-4);
+                    EXPECT_LT(std::sqrt(err_sw / std::max(ref_sw_sq, 1e-12)), 1e-4);
+                }
+                else
+                {
+                    ASSERT_TRUE(sameBytes(ref_sw_t1.data(), sw_out->data(), sw_total))
+                        << "thread-count nondeterminism for fused SwiGLU";
+                }
+            }
         }
     }
     omp_set_num_threads(saved_threads);
