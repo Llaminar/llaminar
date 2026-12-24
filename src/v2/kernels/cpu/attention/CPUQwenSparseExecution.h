@@ -797,9 +797,12 @@ private:
         }
 
         // Compact per-head stride keeps the touched logits footprint tiny in L2
-        // (e.g. 57 KiB at M=437 vs 256 KiB at M=2048).
+        // (e.g. 57 KiB at M=437 vs 256 KiB at M=2048). Size the backing buffer to
+        // `kMaxHeadStride` (16-aligned >= QwenSparseSelected=2051 -> 2064) so
+        // `max_count` in 2049..2051 never overflows `logits_buf`!
+        constexpr std::size_t kMaxHeadStride=(static_cast<std::size_t>(QwenSparseSelected)+15u)&~std::size_t{15u};
         const std::size_t stride=(static_cast<std::size_t>(max_count)+15u)&~std::size_t{15u};
-        alignas(64) float logits_buf[R*HeadCount*QwenSparseSelected];
+        alignas(64) float logits_buf[R*HeadCount*kMaxHeadStride];
         auto logitsRow=[&](int r,int h)noexcept -> float*
         {
             return logits_buf+static_cast<std::size_t>(r*HeadCount+h)*stride;

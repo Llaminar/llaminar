@@ -2785,7 +2785,13 @@ namespace
         StageBufferContract bufferContract() const override { return meta_.contract; }
         StageBufferRequirements getBufferRequirements() const override { return meta_.buffer_reqs; }
         WorkspaceRequirements getWorkspaceRequirements(int, int = 0, int = 0) const override { return meta_.workspace_reqs; }
-        void bindWorkspace(DeviceWorkspaceManager *ws) override { workspace_ = ws; team_resolved_valid_ = false; }
+        void bindWorkspace(DeviceWorkspaceManager *ws) override
+        {
+            workspace_ = ws;
+            team_resolved_valid_ = false;
+            if (query_proj_row_work_ && ws)
+                query_proj_row_work_->prepare(ws, nullptr);
+        }
         void unbindWorkspace() override { workspace_ = nullptr; team_resolved_valid_ = false; }
         bool hasWorkspace() const override { return workspace_ != nullptr; }
         DeviceWorkspaceManager *getWorkspace() const override { return workspace_; }
@@ -2884,6 +2890,9 @@ namespace
                 r.prep_first_pos = std::get<QwenSparseAttentionStage::PrepareReplay::ContiguousPositions>(prep.positionIds).first;
             r.prep_row_params = prep.rowParameters
                 ? bindingTypedPtr<attention::AttentionDeviceParams>(*prep.rowParameters) : nullptr;
+
+            if (decl_.query_proj && query_proj_row_work_ && !query_proj_row_work_->prepared())
+                query_proj_row_work_->prepare(workspace_, nullptr);
 
             if (team_resolved_valid_ && r.cached_isa == r.isa)
             {
@@ -3045,7 +3054,9 @@ namespace
 
             auto run_team = [&]() {
                 cpu::RetainedTeamBarrierScope bar_scope(this);
-                // Phase 0: PrepareReplay + optional SnapshotPrior (BEFORE KV append!) + RoPE angles.
+                // Phase 0: PrepareReplay + RoPE angles, then optional SnapshotPrior (BEFORE KV append!),
+                // then evaluate query_proj_row_work_ (which binds to transactionPrior.storage when
+                // snapshotPrior is present, or QFN_QSA_REPLAY directly otherwise).
                 if (omp_get_thread_num() == 0)
                 {
                     int cur = r.cpu_cursor;
@@ -3059,30 +3070,6 @@ namespace
                         {seq, r.prep_live_ptr, r.prep_pos_ptr, r.replay_ptr,
                          r.prep_row_params, decl_.replay_stage.rowCapacity, r.prep_first_pos},
                         nullptr);
-
-                    team_run_query_proj_ = false;
-                    if (query_proj_)
-                    {
-                        if (query_proj_row_work_)
-                        {
-                            query_proj_row_work_->requirePrepared(workspace_, nullptr);
-                            query_proj_row_work_->requirePublishedInputs();
-                            const cpu::native_quantised::CPUProjectionRowGrid grid(
-                                decl_.row_capacity, &query_proj_row_work_->work());
-                            for (int row = 0; row < live; ++row)
-                            {
-                                if (grid.active(row))
-                                {
-                                    team_run_query_proj_ = true;
-                                    break;
-                                }
-                            }
-                        }
-                        else
-                        {
-                            team_run_query_proj_ = true;
-                        }
-                    }
 
                     if (rope_eff_rotary_ > 0 && (rope_eff_rotary_ % 2) == 0 && live > 0)
                     {
@@ -3108,6 +3095,32 @@ namespace
                         {r.snap_replay_ptr, r.snap_accepted_partial, r.snap_out_prior, r.snap_traffic,
                          decl_.snapshot_stage->rowCapacity, decl_.snapshot_stage->tokenCapacity, r.snap_counters},
                         nullptr);
+                }
+                if (omp_get_thread_num() == 0)
+                {
+                    team_run_query_proj_ = false;
+                    if (query_proj_)
+                    {
+                        if (query_proj_row_work_)
+                        {
+                            query_proj_row_work_->requirePrepared(workspace_, nullptr);
+                            query_proj_row_work_->requirePublishedInputs();
+                            const cpu::native_quantised::CPUProjectionRowGrid grid(
+                                decl_.row_capacity, &query_proj_row_work_->work());
+                            for (int row = 0; row < live; ++row)
+                            {
+                                if (grid.active(row))
+                                {
+                                    team_run_query_proj_ = true;
+                                    break;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            team_run_query_proj_ = true;
+                        }
+                    }
                 }
 
                 // Phase 1: HC prefix (+ fused mixed_q8_ quantization when shared SingleQ8).
@@ -3139,9 +3152,9 @@ namespace
                 }
 
                 // Phase 2: Fused multi-row Q, K, V, qsa_key, [qsa_query] sharing ONE mixed_q8_.
-                const bool run_query_proj = team_run_query_proj_;
                 if (ok.load(std::memory_order_relaxed) && live > 0)
                 {
+                    const bool run_query_proj = team_run_query_proj_;
                     std::array<MultiRowNativeDesc, 5> native_descs{};
                     std::array<bool, 5> in_bundle{false, false, false, false, false};
                     int native_count = 0;
