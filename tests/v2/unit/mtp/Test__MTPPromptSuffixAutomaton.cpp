@@ -903,3 +903,256 @@ TEST(MTPPromptSuffixAutomaton, Scale64KBuildQueryLatencyMemoryAndResetReuse)
     bounded.appendCommittedTokens(std::vector<int32_t>{1, 2, 3, 4});
     EXPECT_THROW(bounded.appendCommittedToken(5), std::length_error);
 }
+
+/**
+ * @test Replay regression for `CPUMTPPromptSuffixController`: verifies exact GPU
+ *       contract parity (`min_match_length=3`, `StopBurstAtMiss`, Track 77C
+ *       short-burst decline + windowed `E'/T' > E/T` gate + suppression cooldown,
+ *       `PendingResponse` vs `AlreadyEmitted` frontier cursor, prefix-cache full
+ *       prompt seeding, 0-ULP serial target equivalence, multi-rank wire lockstep,
+ *       and byte-identical request reset replay).
+ */
+TEST(MTPPromptSuffixAutomaton, CPUMTPPromptSuffixControllerReplayAndResetParity)
+{
+    // Build a prompt with a 12-token repeated code stanza + target oracle that copies it.
+    std::vector<int32_t> prompt;
+    for (int i = 0; i < 40; ++i)
+        prompt.push_back(100 + i);
+    // Repeated stanza [500..515] inside prompt followed by prefix [500, 501, 502] at end.
+    for (int i = 0; i < 16; ++i)
+        prompt.push_back(500 + i);
+    for (int i = 0; i < 8; ++i)
+        prompt.push_back(700 + i);
+    prompt.push_back(500);
+    prompt.push_back(501);
+    prompt.push_back(502);
+
+    // Gold continuation copies 503..515, then diverges cleanly into fresh tokens.
+    DeterministicTargetOracle oracle;
+    for (int i = 3; i < 16; ++i)
+        oracle.gold_stream.push_back(500 + i);
+    for (int i = 0; i < 20; ++i)
+        oracle.gold_stream.push_back(900 + i);
+
+    // Serial reference run (no speculation).
+    std::vector<int32_t> serial_out;
+    {
+        std::vector<int32_t> seq = prompt;
+        for (int step = 0; step < 24; ++step)
+        {
+            const int32_t tok = oracle.evaluate(seq, prompt.size()).argmax;
+            serial_out.push_back(tok);
+            seq.push_back(tok);
+        }
+    }
+
+    CPUMTPPromptSuffixController ctrl;
+    std::vector<int32_t> first_replay_out;
+    uint64_t first_suffix_tx = 0u;
+    uint64_t first_suffix_accepted = 0u;
+
+    for (int run = 0; run < 2; ++run)
+    {
+        // Both fresh prefill and prefix-cache-restored prefill seed the complete prompt.
+        ctrl.resetAndSeedPrompt(prompt);
+        EXPECT_EQ(ctrl.committedLength(), prompt.size());
+        EXPECT_EQ(ctrl.stats().gate_state, MTPPromptSuffixGateState::WarmupProbe);
+        EXPECT_EQ(ctrl.stats().suffix_transactions, 0u);
+
+        std::vector<int32_t> seq = prompt;
+        std::vector<int32_t> out;
+        bool first_is_already_emitted = false;
+        int32_t carried_first = -1;
+
+        while (out.size() < serial_out.size())
+        {
+            const int32_t first_tok =
+                (carried_first >= 0)
+                    ? carried_first
+                    : oracle.evaluate(seq, prompt.size()).argmax;
+            carried_first = -1;
+
+            const int remaining = static_cast<int>(serial_out.size() - out.size());
+            const int max_draft = std::min(15, std::max(0, remaining - (first_is_already_emitted ? 0 : 1)));
+            if (max_draft == 0)
+            {
+                if (!first_is_already_emitted)
+                {
+                    out.push_back(first_tok);
+                    seq.push_back(first_tok);
+                    ctrl.appendCommittedToken(first_tok);
+                }
+                break;
+            }
+
+            // Root probes; mirror compact MPI broadcast wire payload to verify lockstep.
+            const int32_t provisional_prefix =
+                first_is_already_emitted ? kMTPPromptSuffixInvalidToken : first_tok;
+            const auto probe = ctrl.probeNextTransaction(
+                max_draft, provisional_prefix, /*V=*/24.0, /*cn=*/1.5);
+            std::array<int32_t, 2 + kCPUMTPPromptSuffixMaxDraftSlots> wire{};
+            wire[0] = probe.use_suffix ? 1 : 0;
+            wire[1] = static_cast<int32_t>(probe.emitted_burst_len);
+            for (uint32_t i = 0u; i < probe.emitted_burst_len; ++i)
+                wire[2u + i] = probe.tokens[i];
+
+            const bool rank1_use_suffix = (wire[0] != 0 && wire[1] > 0);
+            const uint32_t rank1_len = rank1_use_suffix ? static_cast<uint32_t>(wire[1]) : 0u;
+            ASSERT_EQ(rank1_use_suffix, probe.use_suffix);
+            ASSERT_EQ(rank1_len, probe.emitted_burst_len);
+
+            std::vector<int32_t> drafts;
+            if (rank1_use_suffix)
+            {
+                for (uint32_t i = 0u; i < rank1_len; ++i)
+                    drafts.push_back(wire[2u + i]);
+            }
+            else
+            {
+                // Neural fallback proposes 2 synthetic tokens (exact target verifier still guarantees 0-ULP).
+                const int d = std::min(2, max_draft);
+                for (int i = 0; i < d; ++i)
+                    drafts.push_back(1200 + i);
+            }
+
+            // Unmodified target verifier evaluates [first_tok, drafts...].
+            std::vector<int32_t> verify_seq = seq;
+            if (!first_is_already_emitted)
+                verify_seq.push_back(first_tok);
+            uint32_t accepted = 0u;
+            int32_t correction = -1;
+            for (size_t i = 0u; i < drafts.size(); ++i)
+            {
+                const int32_t target = oracle.evaluate(verify_seq, prompt.size()).argmax;
+                if (target == drafts[i])
+                {
+                    ++accepted;
+                    verify_seq.push_back(target);
+                }
+                else
+                {
+                    correction = target;
+                    break;
+                }
+            }
+            const bool all_accepted = (accepted == drafts.size());
+            std::vector<int32_t> newly_emitted;
+            if (!first_is_already_emitted)
+            {
+                newly_emitted.push_back(first_tok);
+                seq.push_back(first_tok);
+            }
+            for (uint32_t i = 0u; i < accepted; ++i)
+            {
+                newly_emitted.push_back(drafts[i]);
+                seq.push_back(drafts[i]);
+            }
+            if (!all_accepted && out.size() + newly_emitted.size() < serial_out.size())
+            {
+                newly_emitted.push_back(correction);
+                seq.push_back(correction);
+                carried_first = correction;
+                first_is_already_emitted = true;
+            }
+            else if (all_accepted)
+            {
+                carried_first = oracle.evaluate(seq, prompt.size()).argmax;
+                first_is_already_emitted = false;
+            }
+
+            for (int32_t t : newly_emitted)
+                out.push_back(t);
+            ctrl.appendCommittedTokens(newly_emitted);
+            ctrl.recordTransactionOutcome(
+                rank1_use_suffix,
+                rank1_len,
+                static_cast<int>(drafts.size()),
+                accepted,
+                static_cast<uint32_t>(newly_emitted.size()),
+                /*V_suffix=*/24.0,
+                /*T_neural=*/24.0 + 4.0 * 1.5);
+        }
+
+        EXPECT_EQ(out, serial_out) << "0-ULP serial parity violated on run=" << run;
+        EXPECT_GE(ctrl.stats().suffix_transactions, 1u);
+        EXPECT_GE(ctrl.stats().total_suffix_accepted, 10u);
+        if (run == 0)
+        {
+            first_replay_out = out;
+            first_suffix_tx = ctrl.stats().suffix_transactions;
+            first_suffix_accepted = ctrl.stats().total_suffix_accepted;
+        }
+        else
+        {
+            EXPECT_EQ(out, first_replay_out);
+            EXPECT_EQ(ctrl.stats().suffix_transactions, first_suffix_tx);
+            EXPECT_EQ(ctrl.stats().total_suffix_accepted, first_suffix_accepted);
+        }
+    }
+
+    // Verify short-burst profitability decline (k=1 vs E_n=3.0) and suppression cooldown on 0% precision.
+    MTPPromptSuffixPolicy unique_policy;
+    unique_policy.min_match_length = 3u;
+    unique_policy.max_distinct_continuations = 1u;
+    CPUMTPPromptSuffixController trap_ctrl(unique_policy);
+    // [10,20,30] uniquely precedes 40, while [10,20,30,40] and [20,30,40] both branch to 51 and 52 (ambiguous -> StopBurstAtMiss at k=1).
+    std::vector<int32_t> trap_prompt = {10, 20, 30, 40, 51, 10, 20, 30, 40, 52, 99, 10, 20, 30};
+    trap_ctrl.resetAndSeedPrompt(trap_prompt);
+    // Matches only 1 token (40) after [10,20,30]: short burst k=1 must be declined vs neural E_n=3.0!
+    const auto short_probe = trap_ctrl.probeNextTransaction(
+        15, /*provisional_prefix=*/-1, /*V=*/24.0, /*cn=*/1.5);
+    EXPECT_FALSE(short_probe.use_suffix);
+    EXPECT_TRUE(short_probe.declined_short_burst);
+    EXPECT_EQ(short_probe.matched_burst_len, 1u);
+    EXPECT_EQ(trap_ctrl.stats().total_short_burst_declines, 1u);
+
+    // 4 consecutive 0%-precision suffix transactions must trip gate suppression and recover after 8 cooldown txs.
+    for (int tx = 0; tx < 4; ++tx)
+        trap_ctrl.recordTransactionOutcome(true, 4u, 4, 0u, 1u, 24.0, 30.0);
+    EXPECT_EQ(trap_ctrl.stats().gate_state, MTPPromptSuffixGateState::Suppressed);
+    const auto suppressed_probe = trap_ctrl.probeNextTransaction(15, -1, 24.0, 1.5);
+    EXPECT_FALSE(suppressed_probe.use_suffix);
+    EXPECT_TRUE(suppressed_probe.gate_suppressed);
+    for (int tx = 0; tx < 8; ++tx)
+        trap_ctrl.recordTransactionOutcome(false, 0u, 3, 2u, 3u, 24.0, 30.0);
+    EXPECT_EQ(trap_ctrl.stats().gate_state, MTPPromptSuffixGateState::WarmupProbe);
+    EXPECT_EQ(trap_ctrl.stats().suppressed_transactions, 8u);
+
+    // Verify CPU exact-row cost callback declines bare 3-gram and short 4-5-token overlaps
+    // against fast neural baselines while accepting >=6-token / >=8-token verbatim spans.
+    auto cpu_exact_row_v_ms = [](uint32_t k, const void *) noexcept -> double {
+        return 34.0 + 4.2 * static_cast<double>(k);
+    };
+    CPUMTPPromptSuffixController exact_ctrl(MTPPromptSuffixPolicy{});
+    std::vector<int32_t> exact_prompt = {10, 20, 30, 40, 50, 60, 70, 80, 90, 100,
+                                         110, 120, 130, 140, 150, 160, 170, 180, 190, 200,
+                                         210, 220, 230, 240, 999, 10, 20, 30};
+    exact_ctrl.resetAndSeedPrompt(exact_prompt);
+    const auto ml3_probe = exact_ctrl.probeNextTransaction(
+        15, /*provisional_prefix=*/-1, /*V=*/34.0, /*cn=*/1.28,
+        /*baseline_neural_tx_ms=*/62.0, cpu_exact_row_v_ms, nullptr);
+    EXPECT_FALSE(ml3_probe.use_suffix);
+    EXPECT_TRUE(ml3_probe.declined_short_burst);
+
+    // Advance to match_len == 5 against a fast neural baseline (E/T = 5.0 / 62ms = 80.6 t/s) -> declined.
+    exact_ctrl.appendCommittedTokens(std::vector<int32_t>{40, 50});
+    exact_ctrl.recordTransactionOutcome(false, 0u, 8, 7u, 8u, 0.0, 62.0);
+    const auto ml5_probe = exact_ctrl.probeNextTransaction(
+        15, /*provisional_prefix=*/-1, /*V=*/34.0, /*cn=*/1.28,
+        /*baseline_neural_tx_ms=*/62.0, cpu_exact_row_v_ms, nullptr);
+    EXPECT_FALSE(ml5_probe.use_suffix);
+    EXPECT_TRUE(ml5_probe.declined_short_burst);
+
+    // Advance to match_len == 8 (long verbatim span) -> fires even after fast neural warmup!
+    exact_ctrl.appendCommittedTokens(std::vector<int32_t>{60, 70, 80});
+    const auto ml8_probe = exact_ctrl.probeNextTransaction(
+        15, /*provisional_prefix=*/-1, /*V=*/34.0, /*cn=*/1.28,
+        /*baseline_neural_tx_ms=*/62.0, cpu_exact_row_v_ms, nullptr);
+    EXPECT_TRUE(ml8_probe.use_suffix);
+    EXPECT_GE(ml8_probe.emitted_burst_len, 12u);
+    exact_ctrl.recordTransactionOutcome(
+        true, ml8_probe.emitted_burst_len, static_cast<int>(ml8_probe.emitted_burst_len),
+        ml8_probe.emitted_burst_len, ml8_probe.emitted_burst_len + 1u,
+        cpu_exact_row_v_ms(ml8_probe.emitted_burst_len, nullptr), 62.0);
+    EXPECT_GT(exact_ctrl.emaSuffixPrecision(), 0.90);
+}

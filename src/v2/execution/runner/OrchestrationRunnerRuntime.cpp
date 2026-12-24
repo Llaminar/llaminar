@@ -1152,6 +1152,7 @@ namespace llaminar2
         prelaunched_mtp_first_sidecar_params_.reset();
         prefill_logits_ready_ = false;
         decode_transaction_planning_position_.reset();
+        cpu_mtp_prompt_suffix_controller_.reset();
     }
 
     /**

@@ -528,6 +528,15 @@ namespace llaminar2
         omp_set_dynamic(0);
     }
 
+    void MPIBootstrapPhase::applyRequestedOpenMPThreads(MPILaunchConfig &launch_config,
+                                                        const OrchestrationConfig &config) noexcept
+    {
+        if (config.n_threads > 0)
+        {
+            launch_config.omp_threads_per_rank = config.n_threads;
+        }
+    }
+
     void MPIBootstrapPhase::configureClusterRankThreads(const OrchestrationConfig &config,
                                                        const NativeOpenMPCorePlaces &places)
     {
@@ -805,6 +814,10 @@ namespace llaminar2
                                                                << " process(es) with " << (launch_config.numa_mapping ? "observed NUMA" : "socket") << " binding");
             }
         }
+
+        // Apply explicit --threads override so both the startup banner and
+        // child OMP_NUM_THREADS reflect the requested thread budget accurately.
+        applyRequestedOpenMPThreads(launch_config, config);
 
         // Handle dry-run
         if (config.mpi_dry_run)
