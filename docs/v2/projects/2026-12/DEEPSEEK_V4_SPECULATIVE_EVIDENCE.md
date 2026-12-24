@@ -119,7 +119,7 @@ Tiny models: `VerifierPreSumReplay`, `DSparkParentReplay`, `DSparkCompactVerifie
 **Two cards with two CPU ranks: failed.** No mixed run with a drafter has passed. In the last one, on tiny models at
 `9eab0de7b`, both target-only controls passed, and both cases with a drafter (DSpark and NextN) ended with a driver fault (Xid 43). From reading the code, the verifier's second grid stopped the device on every route owned by a CPU expert.
 `20fee58bb` lets it skip those routes. A device-free test covers the route rule; `V2_Integration_CUDA_DeepSeekV4MappedVerifierPostReplay`
-covers the kernel, but has not run yet, so neither the cause nor the fix is confirmed on a GPU.
+covers the kernel and passed on one H100 at `cee5ebe92`. The mixed run itself has not been repeated, so the fix is not confirmed there.
 
 **Changed after these runs, never run on a GPU:** `e6a17b881` and `4e1ac6610` give the verifier's BF16 projections in both grids a tile that
 shares each weight read between up to four rows and needs no block join per step. An emulation of the tile on the CPU matches serial

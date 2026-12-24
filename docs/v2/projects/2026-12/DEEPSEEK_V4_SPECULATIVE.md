@@ -20,8 +20,8 @@ The published `UD-Q8_K_XL` GGUF of Vision-Exp contains the target only. Export a
 |---|---|---|
 | One CPU participant | Admitted | Admitted |
 | One CUDA participant | Implemented, not admitted: tiny models pass on one H100 | Implemented, not admitted: tiny models pass on one H100 |
-| One local CUDA tensor-parallel domain | Implemented, not admitted: no output with published weights yet | Implemented, not admitted: published weights generate text, not compared with ordinary decode |
-| That domain with one CPU expert shard per GPU (2 CUDA + 2 CPU) | Implemented, not admitted: never run on a GPU | Implemented, not admitted: never run on a GPU |
+| One local CUDA tensor-parallel domain | Implemented, not admitted: published weights equal ordinary decode, but slower than without a drafter | Implemented, not admitted: published weights equal ordinary decode, but slower than without a drafter |
+| That domain with one CPU expert shard per GPU (2 CUDA + 2 CPU) | Implemented, not admitted: the last tiny run ended with a driver fault, not repeated since its fix | Implemented, not admitted: same |
 | Other ExpertOverlay placements, such as one GPU with CPU experts | Not implemented | Not implemented |
 | ROCm, pipeline parallelism, more than one request | Not implemented | Not implemented |
 

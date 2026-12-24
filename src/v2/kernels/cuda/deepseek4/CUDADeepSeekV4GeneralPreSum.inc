@@ -18,6 +18,7 @@ namespace
         float *scales;
         NativeAttentionDecodeMode mode;
         bool lookahead;
+        PeerPushBinding sum; ///< Declared inline: this kernel pushes the finished partial, because the collective stage launches nothing.
     };
     static_assert(sizeof(GeneralPreSumArguments) + sizeof(ResidentSparseDecode) + 16u < 32764u);
 
@@ -60,6 +61,17 @@ namespace
         publishDecodeWoA(args.lowRank);
         grid.sync(); // Wo-A and raw packing both retire before shared scratch and K32 reuse.
         runIngressProjectionWave<true, IngressProjectionSchedule::TerminalPartial>(args.output, args, bank.projection, grid);
+        if (args.sum.endpoints)
+        {
+            // Any encoding may have written the partial, so push it from the complete row instead of from every projection leaf.
+            // The join also makes the epoch that the ingress retired visible to every sender.
+            namespace inlined = ::llaminar2::cuda::inline_rank_sum;
+            grid.sync();
+            const auto &partial = args.output.projections[0];
+            for (auto column = blockIdx.x * backend::kThreads + threadIdx.x; column < static_cast<unsigned>(partial.columns);
+                 column += gridDim.x * backend::kThreads)
+                inlined::send(args.sum, column, partial.output[column], inlined::epochOf(args.sum, column));
+        }
     }
 
     /** @brief Validate cross-phase aliases beyond each operand's own cold checks.
@@ -116,7 +128,7 @@ namespace
         const unsigned columns = static_cast<unsigned>(w.groups * w.rank);
         work = std::max({ingressLiveBlocks(h, in.packed), (columns + warps - 1u) / warps,
             wave.tiles, (wave.packedBlocks + warps - 1u) / warps});
-        return {h, w, wave, last.codes.data(), last.scales.data(), mode, in.lookahead};
+        return {h, w, wave, last.codes.data(), last.scales.data(), mode, in.lookahead, last.sum};
     }
 }
 }
