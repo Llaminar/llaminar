@@ -121,7 +121,7 @@ TEST(DeepSeekV4TopologyAdmission, AutomaticCUDAPeerQuoteUsesSelectedPhysicalMemb
     for (std::size_t i = 0; i < chosen.size(); ++i)
     {
         EXPECT_EQ(quote[i].device, chosen[i]);
-        EXPECT_EQ(quote[i].device_bytes, layout.inboxBytes() + layout.flagBytes() + layout.endpointBytes());
+        EXPECT_EQ(quote[i].device_bytes, layout.inboxBytes() + layout.flagBytes() + layout.channelTableBytes());
         EXPECT_EQ(quote[i].metadata_units, 1u);
     }
     rank.p2p_cuda[2] = false;
@@ -182,7 +182,8 @@ TEST(DeepSeekV4TopologyAdmission, AutomaticDenseCUDACompetesAndMatchesAuthoredPl
     {
         const auto *gpu = bill.find({0, device});
         ASSERT_NE(gpu, nullptr);
-        EXPECT_EQ(gpu->bytes(PhysicalMemoryOwner::LocalCollective), 4'227'108u);
+        // Inbox, flags and one endpoint table per inline row, and the four further bytes this bill always had. The tables are 6 rows x 2 cards x 16 bytes.
+        EXPECT_EQ(gpu->bytes(PhysicalMemoryOwner::LocalCollective), 4'227'268u);
     }
     auto disabled = memory;
     disabled.cuda_peer_push->at(0) = {RankOrderedPeerPushRequest::Disabled, {}};
