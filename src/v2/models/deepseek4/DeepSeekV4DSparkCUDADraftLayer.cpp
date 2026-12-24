@@ -9,6 +9,7 @@
 #include "execution/compute_stages/stages/deepseek4/DeepSeekV4PrimitiveStage.h"
 #include "interfaces/IWorkspaceConsumer.h"
 #include "kernels/deepseek4/DeepSeekV4RowsFlow.h"
+#include "memory/BufferArena.h"
 #ifdef HAVE_CUDA
 #include "backends/BackendManager.h"
 #include "backends/NativeContextPreparation.h"
@@ -19,7 +20,6 @@
 #include "execution/moe/MoERuntimeTable.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4NativeAttention.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PackedDecodePostAttention.h"
-#include "memory/BufferArena.h"
 #include "tensors/TensorKernels.h"
 #include "transfer/TransferEngine.h"
 #endif
