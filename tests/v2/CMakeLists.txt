@@ -36849,6 +36849,12 @@ if(HAVE_CUDA)
         LABELS "V2;Integration;ProductionTestPreflight;CUDA;BF16;FP16;LMHead;Capture;ByteExact;Regression"
         MPI_PROCS 1 NO_MODELS TIMEOUT 120)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_HeldRowProjection_CUDA)
+    # Two to six verifier or draft rows share one read of the vocabulary matrix; each keeps the bits of the one-column kernel.
+    add_v2_test(V2_Integration_HeldRowsProjection_CUDA
+        COMMAND $<TARGET_FILE:v2_integration_moe_live_rows> --gtest_filter=HeldRowsProjection.CUDA --gtest_brief=1
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;BF16;FP16;LMHead;MTP;Capture;ByteExact;Regression"
+        MPI_PROCS 1 NO_MODELS TIMEOUT 180)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_HeldRowsProjection_CUDA)
 endif()
 
 # First-quantization router rotation keeps the expert publication in original coordinates.

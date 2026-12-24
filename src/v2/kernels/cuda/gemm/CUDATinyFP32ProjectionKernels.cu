@@ -421,6 +421,136 @@ namespace
             stream.template operator()<true>();
     }
 
+    /**
+     * @brief Shape of the held-row schedule for 2 to 6 rows.
+     *
+     * More columns per warp share one read of the held rows, more steps ahead keep more weights in flight, and both cost registers. Each choice compiles
+     * without spills. Isolated on an H100 NVL, 129,280 x 4,096 BF16, 2/3/4/5/6 rows: 310/334/362/418/400 us. The six-column blocks below take
+     * 998/1018/1064/1124/1083 us, because each of them loads every input row again. Measured on Hopper (sm_90) only, and the wide shapes spill in the
+     * code for other architectures: those keep the blocks below.
+     */
+    template <int HeldRows>
+    struct HeldRowsSchedule
+    {
+        static_assert(HeldRows >= 2 && HeldRows <= 6);
+        static constexpr int columns = HeldRows == 2 ? 1 : HeldRows <= 4 ? 2 : HeldRows == 5 ? 4 : 3; ///< Per warp and round.
+        static constexpr int steps = HeldRows == 2 || HeldRows == 6 ? 4 : 2;                          ///< Stride-256 steps requested together.
+        static constexpr int residents = HeldRows == 2 ? 3 : HeldRows <= 4 ? 2 : 1;                   ///< CTAs per processor.
+        static constexpr int roundColumns = columns * TINY_PROJECTION_WARPS;
+        /** @return Whether @p n columns give every resident CTA several rounds and rows of @p k values split into whole batches of steps. */
+        static constexpr bool admits(int n, int k, int processors)
+        {
+            return k > 0 && k <= TINY_PROJECTION_HELD_ROW && k % (steps * TINY_FP32_BLOCK) == 0 && n / (4 * roundColumns) >= residents * processors;
+        }
+        static constexpr int sharedBytes(int k) { return HeldRows * k * static_cast<int>(sizeof(float)); }
+    };
+
+    /**
+     * @brief The one-row streaming schedule for several held input rows (0-ULP against the original kernel for every row).
+     *
+     * A CTA copies all live rows once and then streams weights, column after column, without a new launch. Every weight is read once for all rows.
+     * @tparam HeldRows Physical rows. @param row_range Device-owned live rows. Rows behind them are neither read nor written.
+     */
+    template <int WeightDtype, bool HalfActivation, int HeldRows>
+    __global__ __launch_bounds__(TINY_FP32_BLOCK, HeldRowsSchedule<HeldRows>::residents)
+    void floating_tiny_block_held_rows_projection_kernel(
+        const float *const *d_A_array, const float *const *d_B_array,
+        float *const *d_C_array, int N, int K,
+        const __grid_constant__ llaminar2::FloatingProjectionPrefixRows row_range)
+    {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+        using Schedule = HeldRowsSchedule<HeldRows>;
+        constexpr int kColumns = Schedule::columns, kPairs = 4 * Schedule::steps;
+        extern __shared__ __align__(16) float held[]; // [HeldRows][K]
+        const int batch = static_cast<int>(blockIdx.z);
+        const auto *b = reinterpret_cast<const uint16_t *>(d_B_array[batch]);
+        float *c = d_C_array[batch];
+        const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+        {
+            const float *a = d_A_array[batch];
+            const auto live = row_range.template nativeTile<HeldRows>(0, HeldRows);
+            if (live.empty() || !a || !b || !c) return;
+#pragma unroll 1
+            for (int r = 0; r < HeldRows; ++r)
+                if (live.contains(r))
+#pragma unroll 8
+                    for (int k = threadIdx.x; k < K; k += TINY_FP32_BLOCK)
+                        held[r * K + k] = projection_activation<HalfActivation>(a, static_cast<size_t>(r) * K + k);
+        }
+        __syncthreads();
+
+        const auto stream = [&]<bool Aligned>() {
+            for (int col = (static_cast<int>(blockIdx.x) * TINY_PROJECTION_WARPS + warp) * kColumns; col < N;
+                 col += static_cast<int>(gridDim.x) * Schedule::roundColumns)
+            {
+                float chain[kColumns][HeldRows][4][2] = {};
+#pragma unroll 1
+                for (int base = 0; base < K; base += Schedule::steps * TINY_FP32_BLOCK)
+                {
+                    unsigned pair[kColumns][kPairs];
+#pragma unroll
+                    for (int j = 0; j < kPairs; ++j)
+#pragma unroll
+                        for (int n = 0; n < kColumns; ++n) // Behind the last column a warp reads that column again and does not publish it.
+                            pair[n][j] = load_weight_pair<Aligned>(b + static_cast<size_t>(col + n < N ? col + n : N - 1) * K + 2 * lane + base + 64 * j);
+#pragma unroll
+                    for (int j = 0; j < kPairs; ++j)
+#pragma unroll
+                        for (int r = 0; r < HeldRows; ++r)
+                        {
+                            const float2 x = *reinterpret_cast<const float2 *>(held + r * K + base + 64 * j + 2 * lane);
+#pragma unroll
+                            for (int n = 0; n < kColumns; ++n)
+                            {
+                                chain[n][r][j & 3][0] += x.x * widen_weight_half<WeightDtype, false>(pair[n][j]);
+                                chain[n][r][j & 3][1] += x.y * widen_weight_half<WeightDtype, true>(pair[n][j]);
+                            }
+                        }
+                }
+                const auto live = row_range.template nativeTile<HeldRows>(0, HeldRows);
+#pragma unroll
+                for (int n = 0; n < kColumns; ++n)
+#pragma unroll
+                    for (int r = 0; r < HeldRows; ++r)
+                    {
+                        float low = (chain[n][r][0][0] + chain[n][r][2][0]) + (chain[n][r][1][0] + chain[n][r][3][0]);
+                        float high = (chain[n][r][0][1] + chain[n][r][2][1]) + (chain[n][r][1][1] + chain[n][r][3][1]);
+#pragma unroll
+                        for (int stride = 16; stride > 0; stride >>= 1)
+                        {
+                            low += __shfl_down_sync(0xffffffffu, low, stride);
+                            high += __shfl_down_sync(0xffffffffu, high, stride);
+                        }
+                        if (lane == 0 && col + n < N && live.contains(r)) c[static_cast<size_t>(r) * N + col + n] = low + high;
+                    }
+            }
+        };
+        if (reinterpret_cast<uintptr_t>(b) & 3u)
+            stream.template operator()<false>();
+        else
+            stream.template operator()<true>();
+#else
+        __trap(); // launch_held_rows() admits Hopper only.
+#endif
+    }
+
+    /** @return Whether the held-row schedule was submitted. A failed call stays in cudaGetLastError(), which every public bridge checks after the launch. */
+    template <int WeightDtype, bool HalfActivation, int HeldRows>
+    bool launch_held_rows(const float *const *a, const float *const *b, float *const *c, int n, int k, int batches, cudaStream_t stream,
+                          llaminar2::FloatingProjectionPrefixRows row_range)
+    {
+        using Schedule = HeldRowsSchedule<HeldRows>;
+        int device = 0;
+        if (cudaGetDevice(&device) != cudaSuccess) return true;
+        const auto &hardware = ::llaminar2::cudaHardwareMetadata().at(device);
+        const int processors = hardware.sm_count;
+        if (hardware.sm_major != 9 || hardware.sm_minor != 0 || !Schedule::admits(n, k, processors)) return false;
+        const auto kernel = floating_tiny_block_held_rows_projection_kernel<WeightDtype, HalfActivation, HeldRows>;
+        if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Schedule::sharedBytes(k)) != cudaSuccess) return true;
+        kernel<<<dim3(Schedule::residents * processors, 1, batches), TINY_FP32_BLOCK, Schedule::sharedBytes(k), stream>>>(a, b, c, n, k, row_range);
+        return true;
+    }
+
     /** @brief Exact 256-lane warp-32 reduction tree matching `floating_tiny_block_projection_kernel` (0-ULP). */
     __device__ __forceinline__ float reduce_tiny_block_256_warp(const float *p, int lane)
     {
@@ -1078,6 +1208,15 @@ namespace
     {
         if (m < TINY_PROJECTION_PREFILL_MIN_ROWS)
         {
+            if constexpr (WeightDtype != TINY_PROJECTION_WEIGHT_FP32 && std::is_same_v<Rows, llaminar2::FloatingProjectionPrefixRows>)
+            {
+                // Vocabulary heads of grouped decode rows: few rows, many columns.
+                const auto held = [&]<int HeldRows>() {
+                    return m == HeldRows && launch_held_rows<WeightDtype, HalfActivation, HeldRows>(a, b, c, n, k, batches, stream, row_range);
+                };
+                if (held.template operator()<2>() || held.template operator()<3>() || held.template operator()<4>() ||
+                    held.template operator()<5>() || held.template operator()<6>()) return;
+            }
             if (m > 1 && m <= 16 && n >= 64)
             {
                 constexpr int kCols = std::is_same_v<Rows, llaminar2::FloatingProjectionRows> ? 4 : 6;
