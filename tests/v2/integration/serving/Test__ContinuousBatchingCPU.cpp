@@ -2317,27 +2317,39 @@ namespace llaminar2::test
         using PooledCPUBatchingMTPPrefixQ16 = PooledMTPPrefix<PooledCPUBatchingMTPQ16, true, false>;
         using PooledCPUBatchingMTPDiskQ16 = PooledMTPPrefix<PooledCPUBatchingMTPQ16, true, true>;
 
-        /** @brief The same with routed experts, whose placement no seat carries. */
-        class PooledCPUBatchingMTPMoE : public PooledCPUBatchingMTPPrefixQ16
-        {
-        protected:
-            std::string defaultModel() const override { return "models/Qwen3.6-35B-A3B-UD-IQ2_XXS.gguf"; }
-            const char *modelOverrideVariable() const override { return "LLAMINAR_CB_MOE_MTP_TEST_MODEL"; }
-        };
-
         /** @brief Room for one full context of 256 tokens and little more. */
         class PooledCPUBatchingMTPTightPool : public PooledCPUBatchingMTPQ16
         {
+        protected:
+            virtual std::size_t poolMB() const { return 6; }
             bool prefixCache() const override { return true; }
             void adjust(OrchestrationConfig &config) const override
             {
                 PooledCPUBatchingMTPQ16::adjust(config);
                 config.max_seq_len = 256;
-                config.prefix_cache.ram_budget_bytes = 6ull << 20;
+                config.prefix_cache.ram_budget_bytes = poolMB() << 20;
                 config.prefix_cache.terminal_state = PrefixCacheTerminalStateMode::Off;
                 config.prefix_cache.storage_mode = PrefixCacheStorageMode::Tiered;
                 config.prefix_cache.disk_budget_bytes = 2ull << 30;
             }
+        };
+
+        /** @brief The same with routed experts, whose placement no seat carries. Pages and recurrent state are larger. */
+        template <class Base>
+        class WithRoutedExperts : public Base
+        {
+        protected:
+            std::string defaultModel() const override { return "models/Qwen3.6-35B-A3B-UD-IQ2_XXS.gguf"; }
+            const char *modelOverrideVariable() const override { return "LLAMINAR_CB_MOE_MTP_TEST_MODEL"; }
+        };
+        using PooledCPUBatchingMTPMoE = WithRoutedExperts<PooledCPUBatchingMTPPrefixQ16>;
+        class PooledCPUBatchingMTPMoEDisk : public WithRoutedExperts<PooledCPUBatchingMTPDiskQ16>
+        {
+            std::size_t smallPoolMB() const override { return 320; }
+        };
+        class PooledCPUBatchingMTPMoETightPool : public WithRoutedExperts<PooledCPUBatchingMTPTightPool>
+        {
+            std::size_t poolMB() const override { return 9; }
         };
     } // namespace
 
@@ -2430,11 +2442,17 @@ namespace llaminar2::test
     TEST_F(PooledCPUBatchingMTPMoE, RestoredBoundariesMatchColdRequests) { runRamContract(); }
     /** @test A prefix with both histories moves to disk and back. */
     TEST_F(PooledCPUBatchingMTPDiskQ16, DemotedPrefixReturnsWithItsRecurrentState) { runDiskContract(); }
+    TEST_F(PooledCPUBatchingMTPMoEDisk, DemotedPrefixReturnsWithItsRecurrentState) { runDiskContract(); }
 
     /** @test Both histories of the youngest request move out and come back. Its recurrent
      * state and the hidden state that waits for the next token stay in its seat. All
      * prompts fit, but not all of what the four requests produce. */
     TEST_F(PooledCPUBatchingMTPTightPool, YoungestRequestsMoveOutAndFinishExactly)
+    {
+        checkOvercommittedPeaks({makeRequest(1, 60, 60, 0.0f, 1), makeRequest(2, 60, 60, 0.0f, 2),
+                                    makeRequest(3, 60, 60, 0.0f, 3), makeRequest(4, 60, 60, 0.8f, 4)}, Yields::MovesOut);
+    }
+    TEST_F(PooledCPUBatchingMTPMoETightPool, YoungestRequestsMoveOutAndFinishExactly)
     {
         checkOvercommittedPeaks({makeRequest(1, 60, 60, 0.0f, 1), makeRequest(2, 60, 60, 0.0f, 2),
                                     makeRequest(3, 60, 60, 0.0f, 3), makeRequest(4, 60, 60, 0.8f, 4)}, Yields::MovesOut);
