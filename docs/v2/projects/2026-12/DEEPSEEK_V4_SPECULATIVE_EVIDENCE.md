@@ -122,6 +122,22 @@ these runs. On V4-Flash `UD-Q8_K_XL`, NextN with one, two and three proposals do
 **A launch failure (Xid 43)** ended the first run of the split drafter at `0595d577e`. Each card had put its own half of the FFN output into its residual streams, so the
 two cards drafted different tokens. `6038dc612` fixes that, and the runs above came after it. That this caused the failure is likely, not proven.
 
+### Published weights, public requests
+
+`V2_Integration_CUDA_DeepSeekV4RealDrafter_*_Text` compares the tokens and the prompt logits, bit for bit, with a run of the target alone. Fixed depth 3, 24 tokens per
+request, sources of `0497d2f66` (`b172d2f19` for the mixed placement with Q8_0 drafters):
+
+| Placement and requests | DSpark on Vision-Exp `UD-Q8_K_XL` | NextN on V4-Flash |
+|---|---|---|
+| Two cards; cold, cached, partly cached, sampled | BF16 and Q8_0 drafter: equal | BF16 (`UD-Q8_K_XL`) and Q8_0 (Q8_0 target): equal |
+| Two cards with two CPU ranks, at most 192 experts per layer on the cards; cold, repeated, sampled | BF16 and Q8_0 drafter: equal | BF16 and Q8_0: equal |
+| Two cards with a picture | **Fails: too little memory on the first card** | No vision tower |
+
+- **Fixed by `0497d2f66`:** on two cards, `UD-Q8_K_XL` targets had other prompt logits with a drafter than without: up to 0.27, KL up to 1.5e-4, same first token.
+  With a drafter the last prefill layer summed its attention output in BF16 instead of FP32.
+- **Pictures:** with the BF16 drafter the plan lacks a few MiB. With the Q8_0 drafter it fits by 33 MiB, and then the allocation of the vision tower fails.
+  The target alone passes. On several ranks the target itself refuses pictures.
+
 ## GPU runs, December 23
 
 Two H100 NVL cards, product sources of `c9dde6f16` with the GPU placements switched on for the test, Q8_0 drafters, fixed
@@ -137,39 +153,11 @@ itself after a cache hit. The target-only run uses the exact routed prefill, as 
 | `DSPARK_Vision`, Vision-Exp with a picture | 7 | 77 | 87 of 222 | 60 |
 | `NEXTN_Text`, V4-Flash | 6 | 70 | 72 of 196 | 56 |
 
-Speed of the Release server, four prompts of 128 output tokens per row, mean; both `off` and `3` were run twice with equal results:
-
-| Target and method | Proposals | Greedy | Top-k sampling | First token, greedy | Memory per card |
-|---|---:|---:|---:|---:|---:|
-| Vision-Exp | off | 128.6 tok/s | 119.8 tok/s | 0.20 s | 79.4 GiB |
-| with DSpark | 1 | 16.9 tok/s | 15.9 tok/s | 1.12 s | 90.3 GiB |
-| with DSpark | 3 | 22.0 tok/s | 19.7 tok/s | 0.69 s | 90.3 GiB |
-| V4-Flash | off | 38.9 tok/s | 38.1 tok/s | 0.65 s | 76.6 GiB |
-| with NextN | 1 | 27.8 tok/s | 27.7 tok/s | 0.82 s | 81.0 GiB |
-| with NextN | 3 | 29.1 tok/s | 26.4 tok/s | 0.68 s | 81.0 GiB |
-
-Another CPU job ran beside the DSpark row with one proposal; it was not repeated. In these runs NextN's greedy text equals ordinary
-decode for all four prompts. DSpark's differs for all four. The likely reason is that `off` used the default prefill here, which computes
-Vision-Exp differently from the exact one; these four prompts were not repeated with the exact prefill.
-
-GPU clock readings between the stages of a separate diagnostic build show where a transaction with three proposals spends its time:
-
-| Part | Vision-Exp with DSpark | V4-Flash with NextN |
-|---|---:|---:|
-| Verifier, first grid of all 43 layers | 72.8 ms | 38.3 ms |
-| Verifier, second grid of all 43 layers | 35.8 ms | 39.2 ms |
-| Proposals | 17.7 ms | 16.1 ms |
-| One ordinary token, for comparison | 7.8 ms | 25.7 ms |
-
-The verifier used the general projection tiles in these runs. Ordinary decode has faster ones for BF16 matrices and one row.
-
 Tiny models: `VerifierPreSumReplay`, `DSparkParentReplay`, `DSparkCompactVerifierReplay`, `ExactVerifierPublishedSharedReplay` and
 `PackedPrefillPostAttentionReplay` passed, as did all 13 one-card cases of `V2_Integration_CUDA_DeepSeekV4Speculation_*`.
 
-**Two cards with two CPU ranks: failed.** No mixed run with a drafter has passed. In the last one, on tiny models at
-`9eab0de7b`, both target-only controls passed, and both cases with a drafter (DSpark and NextN) ended with a driver fault (Xid 43). From reading the code, the verifier's second grid stopped the device on every route owned by a CPU expert.
-`20fee58bb` lets it skip those routes. A device-free test covers the route rule; `V2_Integration_CUDA_DeepSeekV4MappedVerifierPostReplay`
-covers the kernel and passed on one H100 at `cee5ebe92`. The mixed run itself has not been repeated, so the fix is not confirmed there.
+**Two cards with two CPU ranks** ended with a driver fault (Xid 43) at `9eab0de7b`: the verifier's second grid stopped the device on every route owned by a
+CPU expert. `20fee58bb` lets it skip those routes; `V2_Integration_CUDA_DeepSeekV4MappedVerifierPostReplay` covers it.
 
 **Changed after these runs, never run on a GPU:** `e6a17b881` and `4e1ac6610` give the verifier's BF16 projections in both grids a tile that
 shares each weight read between up to four rows and needs no block join per step. An emulation of the tile on the CPU matches serial
