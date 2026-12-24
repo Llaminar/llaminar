@@ -15,7 +15,6 @@
 #include "DeepSeekV4PreparedDrafter.h"
 #include "backends/NativeContextPreparation.h"
 #include "execution/compute_stages/stages/GEMMStage.h"
-#include "execution/compute_stages/stages/TPAllreduceStage.h"
 #include "execution/compute_stages/stages/deepseek4/DeepSeekV4PrimitiveStage.h"
 #include "execution/local_execution/graph/ComputeGraph.h"
 #include "memory/BufferArena.h"
@@ -132,23 +131,7 @@ ComputeGraph DSparkCUDADraftGraph::buildGreedy(std::shared_ptr<const DeepSeekV4P
     const int rows = m.blockSize(), hidden = m.hidden();
     const auto trunk = f(B::DSPARK_TRUNK);
     if (halves)
-    {
-        // No layer reads the FFN partial of the last one. It has a sum of its own like the last target layer, and then completes the streams.
-        const auto combined = f(B::DSPARK_COMBINED);
-        TPAllreduceStage::Params sum;
-        sum.device_id = device;
-        sum.tp_ctx = split.communicator;
-        sum.tensor = combined.tensor;
-        sum.count = static_cast<std::size_t>(rows) * hidden;
-        sum.stage_name = "dspark.draft.ffn_sum";
-        sum.precision = "fp32";
-        sum.arithmetic_policy = TPAllreduceArithmeticPolicy::CanonicalRankOrder;
-        sum.tensor_buffer_id = B::DSPARK_COMBINED;
-        sum.sideband_device_index = split.participant;
-        append(sum.stage_name, std::make_unique<TPAllreduceStage>(sum));
-        append("dspark.draft.streams", std::make_unique<Ops>(Ops::Params{.device_id = device, .rows = {rows, std::nullopt},
-            .operation = Ops::HCWrite{g.hc, hidden, combined, f(B::DSPARK_HC_POST), f(B::DSPARK_HC_COMB), trunk, trunk}}));
-    }
+        for (auto &[name, stage] : DSparkCUDADraftLayer::makeCompletion(*owner, arena, split, "dspark.draft")) append(name, std::move(stage));
     // The head uses only HC logits. Give it the exact whole-width view of the
     // first M*HC cells, separate from the per-layer, wider mixer publication.
     const auto mixes = f(B::DSPARK_HEAD_MIX);

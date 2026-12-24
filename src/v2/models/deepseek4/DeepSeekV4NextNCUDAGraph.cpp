@@ -525,7 +525,7 @@ std::unique_ptr<IComputeStage> NextNCUDAGraph::makeContextStage(std::shared_ptr<
 }
 
 ComputeGraph NextNCUDAGraph::buildProposals(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
-    const FrozenModelWeightSet &target, BufferArena &arena, const IKVCache &cache, int proposals)
+    const FrozenModelWeightSet &target, BufferArena &arena, const IKVCache &cache, int proposals, DraftTensorParallel split)
 {
 #ifdef HAVE_CUDA
     require(owner && cache.deviceSequenceCachedTokenCountPtr(), "proposals need their drafter and the device frontier");
@@ -581,6 +581,8 @@ ComputeGraph NextNCUDAGraph::buildProposals(std::shared_ptr<const DeepSeekV4Prep
     const auto format = m.kvFormat();
     const auto positions = [&] { return IntInput(IntBinding(*position, B::DSPARK_POSITIONS)); };
     const auto pendingRing = [&] { return IntBinding(*pending, B::NEXTN_PENDING_RAW); };
+    const bool halves = owner->halves() != nullptr;
+    require(!halves || split.communicator, "a split drafter needs the communicator of its participants");
     for (int step = 0; step < proposals; ++step)
     {
         const auto prefix = "nextn.step" + std::to_string(step);
@@ -604,17 +606,26 @@ ComputeGraph NextNCUDAGraph::buildProposals(std::shared_ptr<const DeepSeekV4Prep
                 recordCUDANextNJoin(join, stream);
             }));
         project(prefix + ".joint_projection", owner->global(G::JointProjection), owner->store(), B::NEXTN_JOINT, B::DSPARK_TRUNK, g.hc);
-        append(prefix + ".qkv", DSparkCUDAQKVWave::makeStage(owner, arena, 0));
-        primitive(prefix + ".attention", Ops::SparseAttention{.heads = g.heads, .format = format, .window = m.window(), .ratio = 0,
-            .topK = 0, .poolRows = 0, .access = CompressedAccess::None, .scale = 1.f / std::sqrt(static_cast<float>(format.headDim)),
-            .rope = m.rope(), .positions = positions(), .query = f(B::DSPARK_QUERY), .chunkKV = f(B::DSPARK_KV), .rawRing = pendingRing(),
-            .pool = std::nullopt, .selected = std::nullopt, .sinks = gain(owner->stage(0, S::AttentionSinks).tensor),
-            .output = f(B::DSPARK_ATTN), .splitDecodePartial = std::nullopt, .tokens = std::nullopt});
-        // After its own attention the row becomes context of the next step only.
-        if (step + 1 < proposals)
-            primitive(prefix + ".key", Ops::RawStore{.format = format, .window = m.window(), .positions = positions(),
-                .kv = f(B::DSPARK_KV), .ring = pendingRing()});
-        append(prefix + ".post", DSparkCUDADraftPost::makeStage(owner, arena, 0));
+        if (halves)
+        {
+            // The first grid stores the key of this row in the private ring, so the next step finds it there.
+            append(prefix + ".layer", DSparkCUDADraftLayer::makeStage(owner, arena, 0, InlineSum::between(*split.communicator, split.participant)));
+            for (auto &[name, stage] : DSparkCUDADraftLayer::makeCompletion(*owner, arena, split, prefix)) append(name, std::move(stage));
+        }
+        else
+        {
+            append(prefix + ".qkv", DSparkCUDAQKVWave::makeStage(owner, arena, 0));
+            primitive(prefix + ".attention", Ops::SparseAttention{.heads = g.heads, .format = format, .window = m.window(), .ratio = 0,
+                .topK = 0, .poolRows = 0, .access = CompressedAccess::None, .scale = 1.f / std::sqrt(static_cast<float>(format.headDim)),
+                .rope = m.rope(), .positions = positions(), .query = f(B::DSPARK_QUERY), .chunkKV = f(B::DSPARK_KV), .rawRing = pendingRing(),
+                .pool = std::nullopt, .selected = std::nullopt, .sinks = gain(owner->stage(0, S::AttentionSinks).tensor),
+                .output = f(B::DSPARK_ATTN), .splitDecodePartial = std::nullopt, .tokens = std::nullopt});
+            // After its own attention the row becomes context of the next step only.
+            if (step + 1 < proposals)
+                primitive(prefix + ".key", Ops::RawStore{.format = format, .window = m.window(), .positions = positions(),
+                    .kv = f(B::DSPARK_KV), .ring = pendingRing()});
+            append(prefix + ".post", DSparkCUDADraftPost::makeStage(owner, arena, 0));
+        }
         primitive(prefix + ".head_mix", Ops::GroupedProjection{1, g.hc, g.hcWidth, DeepSeekV4NativeWeightBinding(*global(G::HCHeadFn)),
             f(B::DSPARK_TRUNK), f(B::DSPARK_HEAD_MIX)});
         primitive(prefix + ".head_norm", Ops::HCRead{.hc = g.hc, .hidden = m.hidden(), .head = true, .normEps = m.normEps(),
@@ -644,7 +655,7 @@ ComputeGraph NextNCUDAGraph::buildProposals(std::shared_ptr<const DeepSeekV4Prep
     graph.setTerminalNode(previous);
     return graph;
 #else
-    (void)owner; (void)target; (void)arena; (void)cache; (void)proposals;
+    (void)owner; (void)target; (void)arena; (void)cache; (void)proposals; (void)split;
     throw std::invalid_argument("DeepSeek-V4 NextN CUDA graph needs a CUDA build");
 #endif
 }

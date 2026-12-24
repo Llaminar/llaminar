@@ -9,6 +9,7 @@
  */
 #pragma once
 
+#include "models/deepseek4/DeepSeekV4DSparkCUDADraftLayer.h"
 #include "execution/local_execution/graph/ComputeGraph.h"
 #include "interfaces/IWorkspaceConsumer.h"
 #include "memory/GraphArenaStorageLayout.h"
@@ -52,7 +53,7 @@ public:
 
     /**
      * @brief Build the append that joins newly committed tokens with the residuals before them.
-     * @param owner Prepared drafter. Its joint and KV projections must be Q8_0 (`--dense q8_0`).
+     * @param owner Prepared drafter. Its joint and KV projections are Q8_0 or BF16.
      * @param target Frozen target weights owning the token embedding.
      * @param arena Materialized paired arena.
      * @param capacity Admitted target rows of the source chunk or transaction.
@@ -65,8 +66,9 @@ public:
     /**
      * @brief Build the captured graph of `proposals` consecutive steps.
      * @param cache Target cache whose device frontier positions the first step.
+     * @param split Required when @p owner has halves: the layer of every step then is one DSparkCUDADraftLayer. Unused otherwise.
      */
     [[nodiscard]] static ComputeGraph buildProposals(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
-        const FrozenModelWeightSet &target, BufferArena &arena, const IKVCache &cache, int proposals);
+        const FrozenModelWeightSet &target, BufferArena &arena, const IKVCache &cache, int proposals, DraftTensorParallel split = {});
 };
 } // namespace llaminar2::deepseek4

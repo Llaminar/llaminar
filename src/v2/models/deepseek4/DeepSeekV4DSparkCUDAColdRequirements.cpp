@@ -63,7 +63,7 @@ std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements> DeepSeekV4DSparkCUDA
     const bool nextn = manifest.method() == DrafterMethod::LearnedNextN;
     std::optional<unsigned> half;
 #ifdef HAVE_CUDA
-    if (const auto &hardware = cudaHardwareMetadata().at(participant.device.ordinal); !nextn && members == 2 && rows == DeepSeekV4VerifierRows::DecodeRows &&
+    if (const auto &hardware = cudaHardwareMetadata().at(participant.device.ordinal); members == 2 && rows == DeepSeekV4VerifierRows::DecodeRows &&
         DSparkCUDADraftLayer::admits(manifest) && decode_flow::admitsDevice(hardware.sm_major, hardware.sm_minor, hardware.sm_count))
         half = static_cast<unsigned>(member);
 #endif

@@ -5,6 +5,8 @@
 #include "DeepSeekV4DrafterManifest.h"
 #include "DeepSeekV4PreparedDrafter.h"
 #include "execution/compute_stages/IComputeStage.h"
+#include "execution/compute_stages/stages/TPAllreduceStage.h"
+#include "execution/compute_stages/stages/deepseek4/DeepSeekV4PrimitiveStage.h"
 #include "interfaces/IWorkspaceConsumer.h"
 #include "kernels/deepseek4/DeepSeekV4RowsFlow.h"
 #ifdef HAVE_CUDA
@@ -91,7 +93,7 @@ public:
     bool isGraphCapturable() const override { return post_.has_value(); }
     bool supportsBackend(ComputeBackendType b) const override { return b == ComputeBackendType::GPU_CUDA; }
     ComputeStageType type() const override { return ComputeStageType::MTP_VERIFIER_PREPARATION; }
-    std::string name() const override { return "dspark_cuda_draft_layer"; }
+    std::string name() const override { return recurrent() ? "nextn_cuda_draft_layer" : "dspark_cuda_draft_layer"; }
 
     bool prepareGraphLaunch(IDeviceContext *ctx, void *stream) override
     {
@@ -122,7 +124,13 @@ public:
         for (const auto role : kRaw) exec.requirePreparedInput(raw(role));
         for (std::size_t i = 0; i < a_.size(); ++i)
             if (i != Positions) exec.requirePreparedOutput(a_[i].get());
-        pre_->record(stream_, generation_);
+        if (recurrent())
+        {
+            exec.requirePreparedOutput(ring_.get());
+            step_->record(stream_, generation_);
+            exec.publish(ring_.get());
+        }
+        else pre_->record(stream_, generation_);
         post_->record(stream_, generation_);
         for (std::size_t i = 0; i < a_.size(); ++i)
             if (i != Positions) exec.publish(a_[i].get());
@@ -131,7 +139,9 @@ public:
 
     StageBufferContract bufferContract() const override
     {
-        auto out = StageBufferContract::build().addInput(B::DSPARK_TRUNK, "FP32").addInput(B::DSPARK_POSITIONS, "INT32").addInput(B::DSPARK_RING, "INT32");
+        auto out = StageBufferContract::build().addInput(B::DSPARK_TRUNK, "FP32").addInput(B::DSPARK_POSITIONS, "INT32");
+        if (recurrent()) out.addInOut(B::NEXTN_PENDING_RAW, "INT32");
+        else out.addInput(B::DSPARK_RING, "INT32");
         if (layer_) // The FFN partial of the previous layer and the coefficients of its update.
             for (auto i : {Post, Comb, Combined}) out.addInput(kRoots[i], "FP32");
         for (std::size_t i = 0; i < a_.size(); ++i)
@@ -159,6 +169,8 @@ protected:
     StageDumpInfo buildDumpInfoImpl() const override { return {}; }
 
 private:
+    /** @return Whether the layer is a NextN step, which decodes one row and stores its key. */
+    bool recurrent() const { return owner_->manifest().method() == DrafterMethod::LearnedNextN; }
     TensorBase *raw(S role) const { return owner_->stage(layer_, role).tensor; }
     const float *gain(S role) const { return static_cast<const float *>(raw(role)->gpu_data_ptr()); }
     /** @return Row @p r of an activation with @p width values per row. */
@@ -271,7 +283,8 @@ private:
             rows.push_back(cuda::NativeAttentionProgram::preparePreSum(device(), first, native, last, generation_, NativeCoResidencyReservation::none(),
                 DecodeAttentionLayout::HopperFlow));
         }
-        pre_.emplace(cuda::NativeAttentionRowsGrid::prepare(device(), rows, generation_, NativeCoResidencyReservation::none(), cuda::PreAttentionRowsKind::DraftBlock));
+        if (recurrent()) step_.emplace(std::move(rows.front()));
+        else pre_.emplace(cuda::NativeAttentionRowsGrid::prepare(device(), rows, generation_, NativeCoResidencyReservation::none(), cuda::PreAttentionRowsKind::DraftBlock));
     }
 
     /** @return The device table of the whole experts of this layer, uploaded once per workspace. */
@@ -352,7 +365,8 @@ private:
     PreparedStorage storage_;
     DeviceWorkspaceManager *workspace_ = nullptr;
     std::vector<std::shared_ptr<const WorkspaceBufferLease>> leases_;
-    std::optional<cuda::NativeAttentionRowsGrid> pre_;
+    std::optional<cuda::NativeAttentionRowsGrid> pre_;  ///< DSpark.
+    std::optional<cuda::NativeAttentionProgram> step_;  ///< NextN.
     std::optional<cuda::PackedDecodePostAttentionRowsProgram> post_;
     void *stream_ = nullptr;
     std::uint64_t generation_ = 0;
@@ -363,7 +377,7 @@ private:
 bool DSparkCUDADraftLayer::admits(const DeepSeekV4DrafterManifest &m)
 {
     const auto &g = m.block();
-    if (!hasDrafterHalves(m) || m.blockSize() < 1 || unsigned(m.blockSize()) > decode_flow::PreAttentionRowsSchedule::kMaxRows || g.heads != 64 || g.hc != 4 ||
+    if (!hasDrafterHalves(m) || m.blockSize() < 1 || (m.method() == DrafterMethod::LearnedNextN && (m.blockSize() != 1 || m.stages() != 1)) || unsigned(m.blockSize()) > decode_flow::PreAttentionRowsSchedule::kMaxRows || g.heads != 64 || g.hc != 4 ||
         g.outputGroups != 8 || g.experts != int(decode_flow::PostAttentionBank::kExperts) || g.selectedExperts != int(decode_flow::PostAttentionBank::kRoutes) ||
         g.expertWidth != 2048 || m.window() != 128) return false;
     for (std::size_t layer = 0; layer < m.stages(); ++layer)
@@ -415,7 +429,7 @@ std::unique_ptr<IComputeStage> DSparkCUDADraftLayer::makeStage(std::shared_ptr<c
     };
     std::array<Root, kRoots.size()> a;
     std::transform(kRoots.begin(), kRoots.end(), a.begin(), root);
-    auto ring = root(B::DSPARK_RING);
+    auto ring = root(owner->manifest().method() == DrafterMethod::LearnedNextN ? B::NEXTN_PENDING_RAW : B::DSPARK_RING);
     for (const auto role : kRaw)
     {
         const auto &w = owner->stage(layer, role);
@@ -427,5 +441,32 @@ std::unique_ptr<IComputeStage> DSparkCUDADraftLayer::makeStage(std::shared_ptr<c
     (void)owner; (void)arena; (void)layer; (void)sum;
     throw std::invalid_argument("DeepSeek-V4 CUDA draft layer needs a CUDA build");
 #endif
+}
+
+std::vector<std::pair<std::string, std::unique_ptr<IComputeStage>>> DSparkCUDADraftLayer::makeCompletion(const DeepSeekV4PreparedDrafter &owner,
+    BufferArena &arena, DraftTensorParallel split, const std::string &prefix)
+{
+    require(split.communicator, "a split drafter needs the communicator of its participants");
+    const auto &m = owner.manifest();
+    const auto device = owner.device();
+    const int rows = m.blockSize(), hc = m.block().hc, hidden = m.hidden();
+    const auto f = [&](B id) { return FloatBinding(*arena.getSharedTensor(id), id); };
+    const auto combined = f(B::DSPARK_COMBINED), trunk = f(B::DSPARK_TRUNK);
+    TPAllreduceStage::Params sum;
+    sum.device_id = device;
+    sum.tp_ctx = split.communicator;
+    sum.tensor = combined.tensor;
+    sum.count = static_cast<std::size_t>(rows) * hidden;
+    sum.stage_name = prefix + ".ffn_sum";
+    sum.precision = "fp32";
+    sum.arithmetic_policy = TPAllreduceArithmeticPolicy::CanonicalRankOrder;
+    sum.tensor_buffer_id = B::DSPARK_COMBINED;
+    sum.sideband_device_index = split.participant;
+    std::vector<std::pair<std::string, std::unique_ptr<IComputeStage>>> out;
+    out.emplace_back(sum.stage_name, std::make_unique<TPAllreduceStage>(sum));
+    using Ops = DeepSeekV4PrimitiveStage;
+    out.emplace_back(prefix + ".streams", std::make_unique<Ops>(Ops::Params{.device_id = device, .rows = {rows, std::nullopt},
+        .operation = Ops::HCWrite{hc, hidden, combined, f(B::DSPARK_HC_POST), f(B::DSPARK_HC_COMB), trunk, trunk}}));
+    return out;
 }
 } // namespace llaminar2::deepseek4

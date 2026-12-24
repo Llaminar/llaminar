@@ -11,6 +11,7 @@
 #include "memory/GraphArenaStorageLayout.h"
 #include <memory>
 #include <vector>
+#include "models/deepseek4/DeepSeekV4DSparkCUDADraftLayer.h"
 
 namespace llaminar2
 {
@@ -20,18 +21,10 @@ class FrozenModelWeightSet;
 class IKVCache;
 }
 
-namespace llaminar2 { class ILocalTPContext; }
 namespace llaminar2::deepseek4
 {
 class DeepSeekV4DrafterManifest;
 class DeepSeekV4PreparedDrafter;
-
-/** @brief The communicator that joins the two halves of a split drafter. */
-struct DraftTensorParallel
-{
-    ILocalTPContext *communicator = nullptr;
-    int participant = 0;
-};
 
 /** @brief Declarative CUDA draft topology and the roots it borrows from its parent. */
 class DSparkCUDADraftGraph final
