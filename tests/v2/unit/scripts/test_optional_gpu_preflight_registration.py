@@ -138,10 +138,11 @@ set(Python3_EXECUTABLE "{sys.executable}")
         source = (SOURCE / 'tests/v2/CMakeLists.txt').read_text()
         prefix = 'V2_Integration_CUDA_DeepSeekV4'
         portable = prefix + 'PortablePreSumReplay'
-        general = (prefix + 'GeneralPreSumReplay', prefix + 'GeneralCompressedPreSumReplay')
+        general = tuple(prefix + replay for replay in
+                        ('GeneralPreSumReplay', 'GeneralCompressedPreSumReplay', 'VerifierPreSumReplay'))
         start = source.index(f'    add_v2_test({portable}\n')
         definitions = source[start:source.index(')', start) + 1]
-        start = source.index('foreach(replay IN ITEMS GeneralPreSumReplay GeneralCompressedPreSumReplay)')
+        start = source.index('foreach(replay IN ITEMS GeneralPreSumReplay GeneralCompressedPreSumReplay VerifierPreSumReplay)')
         definitions += '\n' + source[start:source.index('endforeach()', start) + len('endforeach()')]
         tests = self.configure('Integration', ('v2_test_deepseek4_cuda_kernels',), definitions)
         names = (*general, portable)

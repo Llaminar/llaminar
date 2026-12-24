@@ -3070,7 +3070,8 @@ TEST(Test__DiskPrefixStorageBackend, DeepSeekV4IndexerProductionCaptureSeparates
             std::int32_t count = 0, position = 0;
             const auto rows = DeviceRowRange::deviceCounted(1, &count);
             const Grid grid(DeviceId::cuda(0), rows, &position, true, Grid::WoCut::ProjectionNode, family);
-            constexpr auto published = 0x4453503454500501ull;
+            // Bit 11: this roster selects keys. An exhaustive one can hold the same number of handles.
+            constexpr auto published = 0x4453503454500d01ull;
             const auto actual = grid.captureSignature(Grid::Role::Attention);
             if ((actual != published) != fp8) std::exit(6);
             if ((grid.captureSignature(Grid::Role::Ingress) != (published & ~1ull)) != fp8) std::exit(7);
