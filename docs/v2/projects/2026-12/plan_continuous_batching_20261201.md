@@ -159,8 +159,12 @@ pool.
 - **5.4** Unified memory (design §4.5): observe the physical memory domain and
   omit the RAM tier there.
 
-CUDA code compiles in the container. ROCm code does not, and neither runs
-there.
+CUDA code compiles in the container and does not run there. ROCm code compiles
+for `gfx906` and `gfx1100` under the spill guard (`f66333e54`, on a laptop with
+a `gfx1151`). That GPU is not among the shipping targets, so its kernels do not
+load. With the `gfx1100` kernels forced on it the server stops in the fused
+SwiGLU projection of the prefill, on master (`10bb9eda7`) at the same line. No
+server of this branch has run on a GPU yet.
 
 Done when case 3 meets design §15 on both vendors, including all shipping
 architectures under the spill guard.
