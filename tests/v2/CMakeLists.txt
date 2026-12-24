@@ -3899,6 +3899,13 @@ add_v2_test(V2_Unit_HostMemoryCapacity
     LABELS "V2;Unit;Backend;CPU;NUMA;Memory;Capacity;Preflight"
     MPI_PROCS 1
 )
+# A GPU without a sysfs NUMA entry (WSL2, integrated) belongs to the only node of its host.
+add_v2_test(V2_Integration_PCIDeviceLocality
+    COMMAND $<TARGET_FILE:v2_unit_host_memory_capacity>
+        --gtest_filter=PCIDeviceLocality.*
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Backend;NUMA;Regression"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PCIDeviceLocality)
 # A NUMA-less Linux host (VM or small ARM server) must admit its system memory.
 add_v2_test(V2_Integration_NonNUMAHostMemoryAttribution
     COMMAND $<TARGET_FILE:v2_unit_host_memory_capacity>

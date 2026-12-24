@@ -20,13 +20,13 @@
 #include <string>
 #include "../utils/NUMATopology.h"
 #include <cstring>
-#include <cstdio>
 #include <exception>
 #include <stdexcept>
 #include "ComputeBackend.h"
 #include "GPUEnumeration.h"
 #include "DeviceUUID.h"
 #include "DevicePCIAddress.h"
+#include "PCIDeviceLocality.h"
 #include "rocm/ROCmRuntimeStartup.h"
 #include "rocm/ROCmHardwareMetadata.h"
 #include "../utils/Logger.h"
@@ -265,30 +265,8 @@ namespace llaminar2
             initializeROCmHardwareMetadata();
             const auto &prop = rocmHardwareMetadata().at(device_id);
 
-            // Read from sysfs using PCI location
-            char path[256];
-            snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/numa_node",
-                     prop.pci_address.c_str());
-
-            FILE *f = fopen(path, "r");
-            if (!f)
-            {
-                // Integrated GPUs (e.g. APUs) have no PCIe NUMA node; on a
-                // single-NUMA host the only possible locality is node 0.
-                if (NUMATopology::observedNodeCount() == 1) return 0;
-                return -1;
-            }
-
-            int numa_node = -1;
-            if (fscanf(f, "%d", &numa_node) != 1)
-            {
-                numa_node = -1;
-            }
-            fclose(f);
-
-            if (numa_node < 0 && NUMATopology::observedNodeCount() == 1)
-                return 0;
-            return numa_node;
+            return pciDeviceNUMANode("/sys/bus/pci/devices/" + prop.pci_address + "/numa_node",
+                                     NUMATopology::observedNodeCount());
         }
 
         /** @return Directed driver P2P edges in the supplied ordinal order. */

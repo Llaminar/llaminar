@@ -22,6 +22,7 @@
 #include "GPUEnumeration.h"
 #include "DeviceUUID.h"
 #include "DevicePCIAddress.h"
+#include "PCIDeviceLocality.h"
 #include "../utils/Logger.h"
 
 namespace llaminar2
@@ -143,26 +144,8 @@ namespace llaminar2
         int get_cuda_device_numa_node(int device_id)
         {
             const auto &prop = cudaHardwareMetadata().at(device_id);
-            const std::string path = "/sys/bus/pci/devices/" + prop.pci_address + "/numa_node";
-
-            FILE *f = fopen(path.c_str(), "r");
-            if (!f)
-            {
-                return -1;
-            }
-
-            int numa_node = -1;
-            if (fscanf(f, "%d", &numa_node) != 1)
-            {
-                numa_node = -1;
-            }
-            fclose(f);
-
-            // Integrated GPUs (e.g. GB10) have no PCIe NUMA node; on a
-            // single-NUMA host the only possible locality is node 0.
-            if (numa_node < 0 && NUMATopology::observedNodeCount() == 1)
-                return 0;
-            return numa_node;
+            return pciDeviceNUMANode("/sys/bus/pci/devices/" + prop.pci_address + "/numa_node",
+                                     NUMATopology::observedNodeCount());
         }
 
         /** @return Directed driver P2P edges in the supplied ordinal order. */
