@@ -207,9 +207,16 @@ void DeepSeekV4DSparkCUDAGeneration::prepare(DeviceGraphExecutor &executor, IDev
         children_.push_back(std::move(native));
         return *children_.back();
     };
-    const auto graphMember = [&](ComputeGraph &graph, const char *label) -> const IGPUGraphCapture & {
+    host_ = host;
+    require(!ticketed_ || host_, "a target with CPU experts requires its runner");
+    // A graph with sums of the tensor-parallel domain is recorded by all members together.
+    using Domain = std::function<bool(const std::string &, void *)>;
+    const auto together = [this] {
+        return host_ ? Domain([this](const std::string &edge, void *exact) { return host_->rendezvous(edge, exact); }) : Domain{};
+    };
+    const auto graphMember = [&](ComputeGraph &graph, const char *label, const Domain &domain = {}) -> const IGPUGraphCapture & {
         auto native = worker.createGraphCapture(stream);
-        if (!native || !executor.captureRetainedGraphFragment(graph, &context, native.get(), label))
+        if (!native || !executor.captureRetainedGraphFragment(graph, &context, native.get(), label, domain))
             throw std::runtime_error(std::string("DeepSeek-V4 DSpark CUDA could not capture ") + label);
         return retain(std::move(native));
     };
@@ -227,12 +234,10 @@ void DeepSeekV4DSparkCUDAGeneration::prepare(DeviceGraphExecutor &executor, IDev
     gateMember_ = &kernelMember("dspark gate", [&] {
         runCUDADeepSeekV4DSparkGateDraft(depth, DSparkCUDAControlLayout::draftPredicate(selector), stream);
     });
-    draftMember_ = &graphMember(draft_, "dspark cuda draft");
+    draftMember_ = &graphMember(draft_, "dspark cuda draft", sidecar_->halves() ? together() : Domain{});
     selectMember_ = &kernelMember("dspark width selector", [&] { runCUDADeepSeekV4DSparkSelectDepth(depth, stream); });
 
     // Exact forwards; each sampling law seals its own decision suffix onto them.
-    host_ = host;
-    require(!ticketed_ || host_, "a target with CPU experts requires its runner");
     if (ticketed_)
     {
         // The CPU service cuts each forward, so the runner retains it as a serviced parent instead of a loop child.
@@ -242,12 +247,9 @@ void DeepSeekV4DSparkCUDAGeneration::prepare(DeviceGraphExecutor &executor, IDev
     }
     else for (auto &leaf : targets_)
     {
-        // A sharded forward contains the domain's sums, so all members record it together.
-        std::function<bool(const std::string &, void *)> domain;
-        if (host_) domain = [this](const std::string &edge, void *exact) { return host_->rendezvous(edge, exact); };
         const auto name = "dspark_exact_target_w" + std::to_string(forwards_.size() + 1);
         auto native = worker.createGraphCapture(stream);
-        if (!native || !executor.captureRetainedGraphFragment(leaf, &context, native.get(), name.c_str(), domain))
+        if (!native || !executor.captureRetainedGraphFragment(leaf, &context, native.get(), name.c_str(), together()))
             throw std::runtime_error("DeepSeek-V4 DSpark CUDA could not capture an exact target leaf");
         forwards_.push_back(std::move(native));
     }
