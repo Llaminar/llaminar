@@ -680,9 +680,42 @@ multi-row verifier replays pass, and 2 CUDA + 2 CPU (static and dynamic) return 
 - *Programmatic launch of the decode grids.* An isolated chain of grids saves 0.5 to 0.8 µs per
   boundary. In the server it cost 5.3% (5.142 against 4.885 ms, two services each): the grids
   themselves became 3 to 5 µs longer. A different placement of blocks on SMs may be why; not proven.
-- *Requesting all kernel arguments at once.* The idle time between two grids stayed at 3.2 to
-  3.7 µs in the trace. An isolated chain needs 1.0 to 1.3. Peer stores, cold code, shared memory and
-  the graph's loop or child graphs do not explain the difference. It is open, about 0.2 ms per step.
+- *Requesting all kernel arguments at once.* The trace still shows 3.2 to 3.7 µs from the end of one
+  grid until the next one has read its launch number. In that experimental image, 1.8 to 2.2 µs of
+  it pass before the first instruction. An isolated chain needs 1.0 µs for this part, and 1.5 to
+  1.8 µs once its kernels have the arguments, registers, code size and cold caches of the real
+  grids. At most about 0.5 µs per boundary (0.04 ms per step) then stays unexplained. The other 1 to
+  2 µs are spent inside the starting grid; the published image has no stamp that splits them.
+
+### Decode trials without a proven gain (2026-12-24)
+
+None of these is in the branch. The three timed ones equal the published build bit for bit on all 330
+full-vocabulary rows; the traced one passed the kernel replays only.
+
+| Trial | Evidence | Result |
+|---|---|---|
+| The block that selects the CSA shortlist takes the last key tile | 4 services per build | 4.627 against 4.627 ms, +0.01% |
+| The same, and one pass less over the scores in the selection | 8 services per build | 4.635 against 4.638 ms, −0.07% (standard error 0.024 ms) |
+| Both, no value block beside the selecting one, and the terminal head receives the last FFN sum itself | 16 services per build | 4.640 against 4.652 ms, −0.26% (standard error 0.017 ms) |
+| The selecting block rehearses while it waits | event trace only | CSA grid 79.2 µs instead of 77.6 |
+
+The rule for the last two timed trials was fixed before each run: publish only if the pooled mean is
+lower by more than one standard error. Both missed it. Alone on a card the selection takes 6.2 µs in
+the new form, against 7.3; inside the CSA grid it still takes about 10 µs. Why is open: neither cold
+code nor the value block that shared its SM explains it.
+
+**What runs between two tokens.** A diagnostic image stamps the small kernels after the vocabulary
+projection. Two gaps per card; the image contains the shortlist changes above:
+
+| Card 0 / card 1 | µs |
+|---|---:|
+| Projection done to the first layer grid of the next token | 50 / 51 |
+| Inside the 11 stamped small kernels | 21 / 22 |
+| Between them, including one kernel without a stamp | 29 / 28 |
+| Longest of them, the publication of the sampled token | 4.3 / 4.4 |
+
+More than half of that time passes between the kernels. Merging the arg-max kernels would save an
+estimated 9 µs (0.2%) and touch code shared with speculative decoding, so it was not built.
 
 ### Decode projections on tensor cores (2026-12-24)
 
