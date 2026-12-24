@@ -27,6 +27,10 @@ namespace llaminar2::mtp2
                 return (verify_mode == MTPVerifyMode::Greedy) ? 10 : 11;
             return (verify_mode == MTPVerifyMode::Greedy) ? 12 : 13;
         }
+        // Qwen4-35B-A3B (H=2048) CPU measured exact-row hardware cost ledger & Qwen4 PAV
+        // (emitted via scripts/train_mtp_depth_policy.py --mode factorized-v2 across Q4/Q6/Q8).
+        if (hidden_dim == 2048 && backend == MTPDepthPolicyBackend::CPU)
+            return (verify_mode == MTPVerifyMode::Greedy) ? 14 : 15;
         if (backend == MTPDepthPolicyBackend::ROCm && verify_mode == MTPVerifyMode::Greedy && width_policy == MTPVerifierPhysicalWidthPolicy::ExactLogicalRows && tp_width == 4) return 0;
         if (backend == MTPDepthPolicyBackend::ROCm && verify_mode == MTPVerifyMode::SpeculativeSampling && width_policy == MTPVerifierPhysicalWidthPolicy::ExactLogicalRows && tp_width == 4) return 1;
         if (backend == MTPDepthPolicyBackend::CUDA && verify_mode == MTPVerifyMode::Greedy && width_policy == MTPVerifierPhysicalWidthPolicy::ExactLogicalRows) return 2;
@@ -65,10 +69,17 @@ namespace llaminar2::mtp2
         case 9:
         case 11:
         case 13:
+        case 15:
         {
             uint32_t bin = static_cast<uint32_t>(q * 16.0f);
             if (bin >= 16u) bin = 15u;
             switch (bin) { case 0u: return 0.353261f; case 1u: return 0.353261f; case 2u: return 0.432432f; case 3u: return 0.432432f; case 4u: return 0.432432f; case 5u: return 0.432432f; case 6u: return 0.495649f; case 7u: return 0.495649f; case 8u: return 0.495649f; case 9u: return 0.495649f; case 10u: return 0.495649f; case 11u: return 0.495649f; case 12u: return 0.495649f; case 13u: return 0.602431f; case 14u: return 0.768750f; default: return 0.932736f; }
+        }
+        case 14:
+        {
+            uint32_t bin = static_cast<uint32_t>(q * 16.0f);
+            if (bin >= 16u) bin = 15u;
+            switch (bin) { case 0u: return 0.178125f; case 1u: return 0.178125f; case 2u: return 0.303309f; case 3u: return 0.378049f; case 4u: return 0.378049f; case 5u: return 0.404605f; case 6u: return 0.404605f; case 7u: return 0.404605f; case 8u: return 0.404605f; case 9u: return 0.467949f; case 10u: return 0.467949f; case 11u: return 0.489130f; case 12u: return 0.489130f; case 13u: return 0.655063f; case 14u: return 0.655063f; default: return 0.977047f; }
         }
         default: return confidence_q;
         }
@@ -102,6 +113,10 @@ namespace llaminar2::mtp2
         case 12:
         case 13:
             switch (issued_drafts) { case 0u: return 0.000000f; case 1u: return 0.000000f; case 2u: return 1600.0f; case 3u: return 1800.0f; case 4u: return 1700.0f; case 5u: return 1600.0f; case 6u: return 1000.0f; case 7u: return 5600.0f; case 8u: return 1350.0f; case 9u: return 1350.0f; case 10u: return 1350.0f; case 11u: return 1350.0f; case 12u: return 1350.0f; case 13u: return 1350.0f; case 14u: return 1350.0f; default: return 1e30f; }
+        case 14:
+            switch (issued_drafts) { case 0u: return 0.000000f; case 1u: return 10511.107405f; case 2u: return 10585.020415f; case 3u: return 10075.892587f; case 4u: return 8839.947017f; case 5u: return 7739.155339f; case 6u: return 7433.159535f; case 7u: return 7727.937694f; case 8u: return 7594.552231f; case 9u: return 7892.366895f; case 10u: return 8043.665971f; case 11u: return 7801.554529f; case 12u: return 7228.089465f; case 13u: return 7618.381939f; case 14u: return 7390.628172f; default: return 1e30f; }
+        case 15:
+            switch (issued_drafts) { case 0u: return 0.000000f; case 1u: return 10360.367137f; case 2u: return 10564.819084f; case 3u: return 10163.641444f; case 4u: return 8852.563326f; case 5u: return 7558.019653f; case 6u: return 7303.200423f; case 7u: return 7410.346873f; case 8u: return 7303.917304f; case 9u: return 7508.726883f; case 10u: return 7577.382166f; case 11u: return 7522.221697f; case 12u: return 6900.289148f; case 13u: return 7101.616878f; case 14u: return 6945.127641f; default: return 1e30f; }
         default: return 0.0f;
         }
     }
@@ -128,6 +143,9 @@ namespace llaminar2::mtp2
         case 12:
         case 13:
             switch (depth) { case 0u: return 8150.0f; case 1u: return 15400.0f; case 2u: return 15900.0f; case 3u: return 17500.0f; case 4u: return 19300.0f; case 5u: return 21000.0f; case 6u: return 22600.0f; case 7u: return 23600.0f; case 8u: return 29200.0f; case 9u: return 30550.0f; case 10u: return 31900.0f; case 11u: return 33250.0f; case 12u: return 34600.0f; case 13u: return 35950.0f; case 14u: return 37300.0f; default: return 38650.0f; }
+        case 14:
+        case 15:
+            switch (depth) { case 0u: return 23952.290000f; case 1u: return 39678.180000f; case 2u: return 47190.030000f; case 3u: return 54701.880000f; case 4u: return 62213.730000f; case 5u: return 68714.000000f; case 6u: return 73827.880000f; case 7u: return 78941.760000f; case 8u: return 83797.180000f; case 9u: return 88652.600000f; case 10u: return 93508.020000f; case 11u: return 98363.440000f; case 12u: return 103218.860000f; case 13u: return 107628.200000f; case 14u: return 112037.540000f; default: return 116446.870000f; }
         default: return 0.0f;
         }
     }
@@ -150,6 +168,8 @@ namespace llaminar2::mtp2
         case 11: return 0.000290000f;
         case 12: return 0.000135000f;
         case 13: return 0.000140000f;
+        case 14: return 0.000050622f;
+        case 15: return 0.000050108f;
         default: return 0.000250f;
         }
     }
@@ -172,6 +192,8 @@ namespace llaminar2::mtp2
         case 11: return 0.062500f;
         case 12: return 0.062500f;
         case 13: return 0.062500f;
+        case 14: return 0.062500f;
+        case 15: return 0.062500f;
         default: return 0.0625f;
         }
     }
@@ -194,6 +216,8 @@ namespace llaminar2::mtp2
         case 11: return 3.000000f;
         case 12: return 3.000000f;
         case 13: return 3.000000f;
+        case 14: return 4.000000f;
+        case 15: return 4.000000f;
         default: return 4.0f;
         }
     }
@@ -216,6 +240,8 @@ namespace llaminar2::mtp2
         case 11: return 4;
         case 12: return 3;
         case 13: return 3;
+        case 14: return 2;
+        case 15: return 3;
         default: return 7;
         }
     }
@@ -504,6 +530,46 @@ namespace llaminar2::mtp2
                 .initial_lambda_tok_per_us = 0.000140000f,
                 .ema_eta = 0.062500f,
                 .prior_tokens = 3.000000f,
+                .initial_depth = 3,
+            };
+        case 14:
+            return {
+                .schema_version = kMTPDynamicPolicy2SchemaVersion,
+                .valid = true,
+                .ledger = {
+                    .draft_hop_us = 1282.000000f,
+                    .verifier_m1_us = 23952.290000f,
+                    .verifier_m4_us = 50855.880000f,
+                    .verifier_m8_us = 69967.760000f,
+                    .verifier_m16_us = 97216.870000f,
+                    .has_exact_rows = true,
+                    .r0 = 23952.290000f, .r1 = 39678.180000f, .r2 = 47190.030000f, .r3 = 54701.880000f, .r4 = 62213.730000f, .r5 = 68714.000000f, .r6 = 73827.880000f, .r7 = 78941.760000f, .r8 = 83797.180000f, .r9 = 88652.600000f, .r10 = 93508.020000f, .r11 = 98363.440000f, .r12 = 103218.860000f, .r13 = 107628.200000f, .r14 = 112037.540000f, .r15 = 116446.870000f,
+                },
+                .pav = { .bin_count = 16u, .p0 = 0.178125f, .p1 = 0.178125f, .p2 = 0.303309f, .p3 = 0.378049f, .p4 = 0.378049f, .p5 = 0.404605f, .p6 = 0.404605f, .p7 = 0.404605f, .p8 = 0.404605f, .p9 = 0.467949f, .p10 = 0.467949f, .p11 = 0.489130f, .p12 = 0.489130f, .p13 = 0.655063f, .p14 = 0.655063f, .p15 = 0.977047f },
+                .cuts = { .c0 = 0.000000f, .c1 = 10511.107405f, .c2 = 10585.020415f, .c3 = 10075.892587f, .c4 = 8839.947017f, .c5 = 7739.155339f, .c6 = 7433.159535f, .c7 = 7727.937694f, .c8 = 7594.552231f, .c9 = 7892.366895f, .c10 = 8043.665971f, .c11 = 7801.554529f, .c12 = 7228.089465f, .c13 = 7618.381939f, .c14 = 7390.628172f },
+                .initial_lambda_tok_per_us = 0.000050622f,
+                .ema_eta = 0.062500f,
+                .prior_tokens = 4.000000f,
+                .initial_depth = 2,
+            };
+        case 15:
+            return {
+                .schema_version = kMTPDynamicPolicy2SchemaVersion,
+                .valid = true,
+                .ledger = {
+                    .draft_hop_us = 1282.000000f,
+                    .verifier_m1_us = 23952.290000f,
+                    .verifier_m4_us = 50855.880000f,
+                    .verifier_m8_us = 69967.760000f,
+                    .verifier_m16_us = 97216.870000f,
+                    .has_exact_rows = true,
+                    .r0 = 23952.290000f, .r1 = 39678.180000f, .r2 = 47190.030000f, .r3 = 54701.880000f, .r4 = 62213.730000f, .r5 = 68714.000000f, .r6 = 73827.880000f, .r7 = 78941.760000f, .r8 = 83797.180000f, .r9 = 88652.600000f, .r10 = 93508.020000f, .r11 = 98363.440000f, .r12 = 103218.860000f, .r13 = 107628.200000f, .r14 = 112037.540000f, .r15 = 116446.870000f,
+                },
+                .pav = { .bin_count = 16u, .p0 = 0.353261f, .p1 = 0.353261f, .p2 = 0.432432f, .p3 = 0.432432f, .p4 = 0.432432f, .p5 = 0.432432f, .p6 = 0.495649f, .p7 = 0.495649f, .p8 = 0.495649f, .p9 = 0.495649f, .p10 = 0.495649f, .p11 = 0.495649f, .p12 = 0.495649f, .p13 = 0.602431f, .p14 = 0.768750f, .p15 = 0.932736f },
+                .cuts = { .c0 = 0.000000f, .c1 = 10360.367137f, .c2 = 10564.819084f, .c3 = 10163.641444f, .c4 = 8852.563326f, .c5 = 7558.019653f, .c6 = 7303.200423f, .c7 = 7410.346873f, .c8 = 7303.917304f, .c9 = 7508.726883f, .c10 = 7577.382166f, .c11 = 7522.221697f, .c12 = 6900.289148f, .c13 = 7101.616878f, .c14 = 6945.127641f },
+                .initial_lambda_tok_per_us = 0.000050108f,
+                .ema_eta = 0.062500f,
+                .prior_tokens = 4.000000f,
                 .initial_depth = 3,
             };
         default: return {};

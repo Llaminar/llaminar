@@ -33,6 +33,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -656,6 +657,151 @@ namespace llaminar2
         uint32_t window_active_txs_ = 0u;
         uint64_t window_suffix_hits_ = 0u;
         uint64_t window_suffix_accepted_ = 0u;
+        double window_hybrid_emitted_ = 0.0;
+        double window_hybrid_ms_ = 0.0;
+        double window_baseline_emitted_ = 0.0;
+        double window_baseline_ms_ = 0.0;
+    };
+
+    /**
+     * @brief Maximum burst width supported by `CPUMTPPromptSuffixController`,
+     *        matching `DevicePromptSuffixHeader::kMaxTrackedDraftSlots` (15).
+     */
+    inline constexpr uint32_t kCPUMTPPromptSuffixMaxDraftSlots = 15u;
+
+    /** @brief Outcome of probing the CPU request-owned prompt-suffix controller. */
+    struct CPUMTPPromptSuffixProbeResult
+    {
+        bool use_suffix = false;            ///< True iff neural drafting should be skipped for this burst.
+        bool gate_suppressed = false;       ///< True iff the live `E'/T' > E/T` gate is in cooldown.
+        bool declined_short_burst = false;  ///< True iff a suffix match existed but failed `E'/T' > E/T`.
+        uint32_t matched_burst_len = 0u;    ///< Raw contiguous SAM match length before profitability check.
+        uint32_t emitted_burst_len = 0u;    ///< Valid token count in `tokens[0..emitted_burst_len)`.
+        std::array<int32_t, kCPUMTPPromptSuffixMaxDraftSlots> tokens{};
+    };
+
+    /** @brief Cumulative telemetry for `CPUMTPPromptSuffixController` (GPU-parity counters). */
+    struct CPUMTPPromptSuffixStats
+    {
+        MTPPromptSuffixGateState gate_state = MTPPromptSuffixGateState::WarmupProbe;
+        uint64_t total_transactions = 0u;
+        uint64_t suffix_transactions = 0u;
+        uint64_t neural_transactions = 0u;
+        uint64_t suppressed_transactions = 0u;
+        uint64_t total_probes = 0u;
+        uint64_t total_suffix_hits = 0u;
+        uint64_t total_suffix_accepted = 0u;
+        uint64_t total_short_burst_declines = 0u;
+        uint64_t total_committed_tokens_ingested = 0u;
+    };
+
+    /**
+     * @brief Request-owned CPU prompt-suffix controller with exact GPU
+     *        (`DeviceMTPPromptSuffixMath.h`) admission, bursting, profitability
+     *        gate, and committed-only SAM lifecycle parity.
+     *
+     * Ownership and Lifecycle:
+     * - Owned by `OrchestrationRunner` for CPU single-request MTP execution.
+     * - `reset()` clears logical request history and gate state while retaining
+     *   allocated automaton storage across requests (Maxim 14).
+     * - Indexes ONLY target-committed prompt tokens (including prefix-cache
+     *   restores) and target-committed output tokens. Provisional draft tokens
+     *   never mutate the committed SAM.
+     * - Enforces `min_match_length = 3` (`>= 2`), `StopBurstAtMiss` (zero
+     *   predictor KV repair), and the live Track 77C/D `E'/T' > E/T` gate with
+     *   precision floor `>= 0.35` and `warmup = 4` / `cooldown = 8` transactions.
+     */
+    class CPUMTPPromptSuffixController
+    {
+    public:
+        explicit CPUMTPPromptSuffixController(
+            MTPPromptSuffixPolicy policy = {},
+            MTPPromptSuffixCostProfile costs = {});
+
+        /** @brief Clear request-local SAM history and gate telemetry while keeping capacity. */
+        void reset() noexcept;
+
+        /**
+         * @brief Reset request state and seed the full committed prompt
+         *        (preserving a 512-token decode-headroom window if prompt approaches cap).
+         */
+        void resetAndSeedPrompt(std::span<const int32_t> prompt_tokens);
+
+        /** @brief Append one target-committed output token (fails closed on capacity). */
+        void appendCommittedToken(int32_t token);
+
+        /** @brief Append a span of target-committed output tokens (fails closed on capacity). */
+        void appendCommittedTokens(std::span<const int32_t> tokens);
+
+        /**
+         * @brief Probe up to `max_draft_depth` suffix tokens from the committed frontier.
+         * @param max_draft_depth Maximum draft tokens permitted for this transaction.
+         * @param provisional_prefix_token Unemitted condition token (`>= 0`) for
+         *        `PendingResponse` / all-accepted `ready_token` boundaries, or `-1`
+         *        when the leading condition token is already committed in SAM.
+         * @param verifier_suffix_ms_fn Optional callback `double(uint32_t k_suffix)`
+         *        returning verifier-only time `V(k)` (ms) for a `1+k` row burst.
+         * @param baseline_neural_tx_ms Expected pure-neural transaction time `T_n` (ms)
+         *        at the current adaptive/fixed neural depth (if `<= 0`, derived from
+         *        `costs_` and `ema_neural_depth_`).
+         */
+        [[nodiscard]] CPUMTPPromptSuffixProbeResult probeNextTransaction(
+            int max_draft_depth,
+            int32_t provisional_prefix_token,
+            double verifier_base_ms,
+            double neural_hop_ms,
+            double baseline_neural_tx_ms = 0.0,
+            double (*verifier_suffix_ms_fn)(uint32_t, const void *) = nullptr,
+            const void *verifier_suffix_ctx = nullptr);
+
+        /**
+         * @brief Update the live `E'/T' > E/T` profitability gate and neural/suffix EMAs
+         *        after target verification commits a transaction.
+         */
+        void recordTransactionOutcome(
+            bool ran_suffix,
+            uint32_t suffix_hits,
+            int executed_draft_depth,
+            uint32_t accepted_prefix,
+            uint32_t emitted_tokens,
+            double verifier_suffix_ms,
+            double baseline_neural_tx_ms) noexcept;
+
+        /** @brief Exact Track 77C cross-multiplied profitability check matching GPU. */
+        [[nodiscard]] bool suffixBurstBeatsNeural(
+            uint32_t k_suffix,
+            double verifier_suffix_ms,
+            double baseline_neural_tx_ms,
+            double precision_override = -1.0) const noexcept;
+
+        /** @brief Current committed history length indexed in the SAM. */
+        [[nodiscard]] size_t committedLength() const noexcept { return automaton_.committedLength(); }
+        /** @brief Current rolling EMA of neural draft depth (for exact CPU baseline pricing). */
+        [[nodiscard]] double emaNeuralDepth() const noexcept { return ema_neural_depth_; }
+        /** @brief Current rolling EMA of neural emitted tokens per transaction. */
+        [[nodiscard]] double emaNeuralEmitted() const noexcept { return ema_neural_emitted_; }
+        /** @brief Current rolling EMA of suffix token acceptance precision. */
+        [[nodiscard]] double emaSuffixPrecision() const noexcept { return ema_suffix_precision_; }
+        /** @brief True if the fixed history bound was reached (fails closed to neural). */
+        [[nodiscard]] bool capacitySaturated() const noexcept { return capacity_saturated_; }
+        /** @brief Immutable policy accessor. */
+        [[nodiscard]] const MTPPromptSuffixPolicy &policy() const noexcept { return policy_; }
+        /** @brief Cumulative telemetry snapshot. */
+        [[nodiscard]] const CPUMTPPromptSuffixStats &stats() const noexcept { return stats_; }
+
+    private:
+        MTPPromptSuffixPolicy policy_{};
+        MTPPromptSuffixCostProfile costs_{};
+        MTPPromptSuffixAutomaton automaton_;
+        CPUMTPPromptSuffixStats stats_{};
+        bool capacity_saturated_ = false;
+        uint32_t cooldown_remaining_ = 0u;
+        uint32_t window_active_txs_ = 0u;
+        uint32_t window_suffix_hits_ = 0u;
+        uint32_t window_suffix_accepted_ = 0u;
+        double ema_neural_emitted_ = 3.0;
+        double ema_neural_depth_ = 4.0;
+        double ema_suffix_precision_ = 0.85;
         double window_hybrid_emitted_ = 0.0;
         double window_hybrid_ms_ = 0.0;
         double window_baseline_emitted_ = 0.0;

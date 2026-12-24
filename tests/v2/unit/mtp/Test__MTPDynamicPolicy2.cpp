@@ -783,4 +783,161 @@ namespace llaminar2::test
             }
         }
     }
+
+    /**
+     * @test Qwen4-35B-A3B (`hidden_dim == 2048`) CPU exact-row profiles (14/15),
+     *       legacy QFN/unscoped CPU preservation (8/9), and host/device Regime B
+     *       parity across both per-hop neural stopping and prompt-suffix bypass.
+     */
+    TEST(MTPDynamicPolicy2, Qwen435BCPUHidden2048ExactRowsAndPromptSuffixBypassParity)
+    {
+        // Legacy QFN (hidden_dim == 2560) and unscoped CPU (hidden_dim == 0) stay on case 8/9.
+        for (const int h : {0, 2560})
+        {
+            EXPECT_EQ(selectGeneratedMTPDynamicPolicy2Index(
+                          MTPDepthPolicyBackend::CPU, MTPDepthPolicyModelClass::MoE,
+                          MTPVerifyMode::Greedy, MTPVerifierPhysicalWidthPolicy::BoundedLogicalBucket, 2, 1, h), 8);
+            EXPECT_EQ(selectGeneratedMTPDynamicPolicy2Index(
+                          MTPDepthPolicyBackend::CPU, MTPDepthPolicyModelClass::MoE,
+                          MTPVerifyMode::SpeculativeSampling, MTPVerifierPhysicalWidthPolicy::BoundedLogicalBucket, 2, 1, h), 9);
+        }
+
+        // Qwen4-35B-A3B (hidden_dim == 2048) selects exact-row CPU profiles 14 (Greedy) / 15 (Spec).
+        for (const auto mode : {MTPVerifyMode::Greedy, MTPVerifyMode::SpeculativeSampling})
+        {
+            MTPDepthPolicyScope scope{};
+            scope.verifier_width_policy = MTPVerifierPhysicalWidthPolicy::BoundedLogicalBucket;
+            scope.tp_width = 2;
+            scope.pp_stages = 1;
+            scope.retained_depth = 15;
+            scope.hidden_dim = 2048;
+            scope.main_layers = 40;
+            scope.expert_count = 256;
+            scope.experts_per_token = 8;
+            scope.compute_capability_major = 1;
+            scope.compute_capability_minor = 0;
+            ASSERT_TRUE(scope.valid());
+
+            const int expected_idx = (mode == MTPVerifyMode::Greedy) ? 14 : 15;
+            const int idx = selectGeneratedMTPDynamicPolicy2Index(
+                MTPDepthPolicyBackend::CPU, MTPDepthPolicyModelClass::MoE, mode,
+                scope.verifier_width_policy, scope.tp_width, scope.pp_stages, scope.hidden_dim);
+            EXPECT_EQ(idx, expected_idx);
+
+            const auto entry = resolveGeneratedMTPDynamicPolicy2Entry(
+                MTPDepthPolicyBackend::CPU, MTPDepthPolicyModelClass::MoE, mode, scope);
+            ASSERT_TRUE(entry.valid);
+            ASSERT_TRUE(entry.ledger.has_exact_rows);
+            EXPECT_FLOAT_EQ(entry.ledger.draft_hop_us, 1282.0f);
+            const int expected_init_depth = (mode == MTPVerifyMode::Greedy) ? 2 : 3;
+            EXPECT_EQ(entry.initial_depth, expected_init_depth);
+            EXPECT_EQ(lookupGeneratedMTP2InitialDepth(idx), expected_init_depth);
+            EXPECT_TRUE(entry.pav.monotoneValid());
+            for (uint32_t d = 1u; d <= 15u; ++d)
+            {
+                const float prev = entry.ledger.transactionTimeUs(d - 1u);
+                const float curr = entry.ledger.transactionTimeUs(d);
+                EXPECT_GT(curr, prev) << "d=" << d;
+                EXPECT_FLOAT_EQ(lookupGeneratedMTP2TransactionCostUs(idx, d), curr);
+            }
+            for (uint32_t d = 1u; d < kMaxDraftDepth; ++d)
+            {
+                EXPECT_FLOAT_EQ(lookupGeneratedMTP2Cut(idx, d), entry.cuts.cutAt(d));
+                EXPECT_GT(entry.cuts.cutAt(d), 0.0f);
+            }
+        }
+
+        // Verify host MTPDepthController stays in Regime B (max_depth == 15) and matches
+        // SamplingMath bit-for-bit across interleaved per-hop neural + prompt-suffix bypass txs!
+        MTPDepthPolicyConfig cfg{};
+        cfg.mode = MTPDepthPolicyMode::Dynamic;
+        cfg.backend = MTPDepthPolicyBackend::CPU;
+        cfg.model_class = MTPDepthPolicyModelClass::MoE;
+        cfg.min_depth = 1;
+        cfg.max_depth = 15;
+        cfg.initial_depth = 15;
+        cfg.use_generated_policy = true;
+        cfg.scope = {
+            .verifier_width_policy = MTPVerifierPhysicalWidthPolicy::BoundedLogicalBucket,
+            .tp_width = 2,
+            .pp_stages = 1,
+            .retained_depth = 15,
+            .hidden_dim = 2048,
+            .main_layers = 40,
+            .expert_count = 256,
+            .experts_per_token = 8,
+            .compute_capability_major = 1,
+            .compute_capability_minor = 0,
+        };
+        MTPDepthController host_ctrl(cfg, /*configured_draft_tokens=*/15, MTPVerifyMode::Greedy);
+
+        DeviceGenerationPolicy dev_policy{};
+        dev_policy.mode = DeviceGenerationPolicyMode::Dynamic;
+        dev_policy.minimum_depth = 1;
+        dev_policy.maximum_depth = 15;
+        dev_policy.initial_depth = 15;
+        dev_policy.enable_per_hop_stopping = true;
+        dev_policy.learned = {
+            .enabled = true,
+            .backend = cfg.backend,
+            .model_class = cfg.model_class,
+            .verify_mode = MTPVerifyMode::Greedy,
+            .scope = cfg.scope,
+        };
+        ASSERT_TRUE(dev_policy.valid());
+        std::array<int, kDeviceGenerationControlCount> dev_ctrl{};
+        ASSERT_TRUE(initialize_device_generation_control(
+            256, 256, dev_policy, dev_ctrl.data(),
+            DeviceGenerationLeadingRowDisposition::PendingResponse,
+            DeviceGenerationInitialization{}));
+        EXPECT_EQ(floatToWord(host_ctrl.renewalRateTokPerUs()),
+                  dev_ctrl[kDeviceGenerationControlMtp2LambdaBits]);
+
+        // Tx 0: Low-confidence prose -> stops early at d=1..2.
+        host_ctrl.beginDraftTransaction();
+        int tx0_d = 0;
+        for (int slot = 0; slot < 15; ++slot)
+        {
+            const float q = mtpConfidenceFromLogitMargin(10.2f, 10.0f);
+            const bool hc = host_ctrl.afterDraftHop(slot, q);
+            const bool dc = mtp2_after_draft_hop_device(slot, q, dev_ctrl.data());
+            EXPECT_EQ(hc, dc);
+            tx0_d = slot + 1;
+            if (!hc) break;
+        }
+        EXPECT_LE(tx0_d, 2);
+        {
+            MTPPublicationWitness pub{};
+            ASSERT_TRUE(MTPPublicationWitness::fromEmitted(1u, false, false, false, &pub));
+            dev_ctrl[kDeviceGenerationControlLastTransactionEmittedTokenCount] = 1;
+            ASSERT_TRUE(record_device_generation_depth_observation(0, false, false, dev_ctrl.data(), pub));
+            (void)host_ctrl.recordStep({15, tx0_d, 0, false, false, 1u, pub});
+            EXPECT_EQ(host_ctrl.currentDepth(), 15);
+            EXPECT_EQ(floatToWord(host_ctrl.renewalRateTokPerUs()),
+                      dev_ctrl[kDeviceGenerationControlMtp2LambdaBits]);
+        }
+
+        // Tx 1: Prompt-suffix bypass (beginDraftTransaction called, 0 neural hops -> burst_len = 8).
+        // Host controller MUST remain in Regime B (currentDepth == 15) and update lambda cleanly!
+        host_ctrl.beginDraftTransaction();
+        {
+            MTPPublicationWitness pub{};
+            ASSERT_TRUE(MTPPublicationWitness::fromEmitted(9u, false, false, false, &pub));
+            const auto dec = host_ctrl.recordStep({15, 8, 8, false, false, 9u, pub});
+            EXPECT_EQ(dec.recommended_depth, 8);
+            EXPECT_EQ(host_ctrl.currentDepth(), 15);
+        }
+
+        // Tx 2: High-confidence code -> drafts deep (>= 7) after prompt-suffix bypass!
+        host_ctrl.beginDraftTransaction();
+        int tx2_d = 0;
+        for (int slot = 0; slot < 15; ++slot)
+        {
+            const float q = mtpConfidenceFromLogitMargin(18.0f, 10.0f); // bin 15 -> 0.977
+            const bool hc = host_ctrl.afterDraftHop(slot, q);
+            tx2_d = slot + 1;
+            if (!hc) break;
+        }
+        EXPECT_GE(tx2_d, 7);
+    }
 } // namespace llaminar2::test

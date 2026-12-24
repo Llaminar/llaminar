@@ -730,6 +730,19 @@ namespace llaminar2
                     return setError(error.what());
                 }
             }
+            if (runner_ && !runner_->primaryDeviceId().is_gpu() &&
+                !moe_overlay_inference_transaction_follower_)
+            {
+                // Seed the request-owned CPU prompt-suffix automaton with the
+                // complete committed prompt (covering both fresh prefill and
+                // partial/full prefix-cache restores).
+                cpu_mtp_prompt_suffix_controller_.resetAndSeedPrompt(prompt_tokens);
+                PerfStatsCollector::addCounter(
+                    "mtp",
+                    "prompt_suffix_committed_tokens_ingested",
+                    static_cast<double>(prompt_tokens.size()),
+                    "prefill");
+            }
             if (active_sampling_params_.repetition_penalty != 1.0f &&
                 !moe_overlay_inference_transaction_follower_)
             {
