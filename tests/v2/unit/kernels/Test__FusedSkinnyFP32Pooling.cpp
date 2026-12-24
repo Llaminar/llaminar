@@ -577,3 +577,159 @@ TEST(FusedSkinnyFP32Pooling, BF16FP16BlockedPrefillDeterminismAndFusedByteIdenti
     }
     omp_set_num_threads(saved_threads);
 }
+
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+TEST(FusedSkinnyFP32PoolingTest, FloatingMoEFusedFFNExact0ULPReplay)
+{
+    if (activeISALevel() < ISALevel::AVX512)
+        GTEST_SKIP() << "AVX-512 unavailable on this host";
+
+    const int saved_threads = omp_get_max_threads();
+    for (const bool is_bf16 : {true, false})
+    {
+        for (const int intermediate : {256, 512})
+        {
+            const int d_model = 512;
+            const float clamp_limit = (intermediate == 512) ? 7.0f : 0.0f;
+
+            // Build 20 synthetic experts (forces both Regime 2A expert-parallel >= 2*threads
+            // and Regime 2B tile-parallel < 2*threads across thread counts {1, 4}).
+            constexpr int kNumExperts = 20;
+            constexpr int kSeqLen = 37;
+            auto input = TestTensorFactory::createFP32Zeros({static_cast<size_t>(kSeqLen), static_cast<size_t>(d_model)});
+            for (int i = 0; i < kSeqLen * d_model; ++i)
+                input->mutable_data()[i] = std::sin(static_cast<float>(i) * 0.073f + 0.19f) * 1.3f;
+
+            std::vector<std::unique_ptr<TensorBase>> wg_t, wu_t, wd_t;
+            std::vector<std::unique_ptr<gemm::FloatingPointGemmKernel>> g_eng, u_eng, d_eng;
+            std::vector<const uint16_t *> wg_ptr(kNumExperts), wu_ptr(kNumExperts), wd_ptr(kNumExperts);
+            for (int e = 0; e < kNumExperts; ++e)
+            {
+                auto make_w = [&](int n, int k, int salt) -> std::pair<std::unique_ptr<TensorBase>, const uint16_t *> {
+                    std::vector<float> vals(static_cast<size_t>(n) * k);
+                    for (size_t i = 0; i < vals.size(); ++i)
+                        vals[i] = std::cos(static_cast<float>(i + static_cast<size_t>(e * 97 + salt) * 31u) * 0.041f) * 0.45f;
+                    if (is_bf16)
+                    {
+                        auto t = std::make_unique<BF16Tensor>(std::vector<size_t>{static_cast<size_t>(n), static_cast<size_t>(k)});
+                        t->from_fp32(vals.data(), vals.size());
+                        const uint16_t *p = t->typed_data();
+                        return {std::move(t), p};
+                    }
+                    auto t = std::make_unique<FP16Tensor>(std::vector<size_t>{static_cast<size_t>(n), static_cast<size_t>(k)});
+                    t->from_fp32(vals.data(), vals.size());
+                    const uint16_t *p = t->typed_data();
+                    return {std::move(t), p};
+                };
+                auto [gt, gp] = make_w(intermediate, d_model, 1);
+                auto [ut, up] = make_w(intermediate, d_model, 2);
+                auto [dt, dp] = make_w(d_model, intermediate, 3);
+                g_eng.push_back(std::make_unique<gemm::FloatingPointGemmKernel>(
+                    gt.get(), gemm::FloatingPointGemmKernel::NumericalPolicy::GPUAlignedExpert));
+                u_eng.push_back(std::make_unique<gemm::FloatingPointGemmKernel>(
+                    ut.get(), gemm::FloatingPointGemmKernel::NumericalPolicy::GPUAlignedExpert));
+                d_eng.push_back(std::make_unique<gemm::FloatingPointGemmKernel>(
+                    dt.get(), gemm::FloatingPointGemmKernel::NumericalPolicy::GPUAlignedExpert));
+                wg_ptr[e] = gp; wu_ptr[e] = up; wd_ptr[e] = dp;
+                wg_t.push_back(std::move(gt)); wu_t.push_back(std::move(ut)); wd_t.push_back(std::move(dt));
+            }
+
+            // Reference serial M=1 GPUAlignedExpert oracle for any (expert, token_row).
+            auto oracle_row = [&](int e, int tok_row, float *dst) {
+                auto x = TestTensorFactory::createFP32Zeros({1u, static_cast<size_t>(d_model)});
+                std::memcpy(x->mutable_data(), input->data() + static_cast<size_t>(tok_row) * d_model,
+                            static_cast<size_t>(d_model) * sizeof(float));
+                auto g_out = TestTensorFactory::createFP32Zeros({1u, static_cast<size_t>(intermediate)});
+                auto u_out = TestTensorFactory::createFP32Zeros({1u, static_cast<size_t>(intermediate)});
+                auto sw = TestTensorFactory::createFP32Zeros({1u, static_cast<size_t>(intermediate)});
+                auto d_out = TestTensorFactory::createFP32Zeros({1u, static_cast<size_t>(d_model)});
+                ASSERT_TRUE(g_eng[e]->multiply_tensor(x.get(), g_out.get(), 1, intermediate, d_model, true, 1.0f, 0.0f, nullptr));
+                ASSERT_TRUE(u_eng[e]->multiply_tensor(x.get(), u_out.get(), 1, intermediate, d_model, true, 1.0f, 0.0f, nullptr));
+                gemm::bf16_avx512::applyExactGPUAlignedSwiGLURow(
+                    g_out->data(), u_out->data(), sw->mutable_data(), intermediate, clamp_limit);
+                ASSERT_TRUE(d_eng[e]->multiply_tensor(sw.get(), d_out.get(), 1, d_model, intermediate, true, 1.0f, 0.0f, nullptr));
+                std::memcpy(dst, d_out->data(), static_cast<size_t>(d_model) * sizeof(float));
+            };
+
+            // 1) M=1 one-row fused FFN (8 active experts, threads = 1 & 4)
+            constexpr int kM1Active = 8;
+            std::vector<std::vector<float>> m1_ref(kM1Active, std::vector<float>(static_cast<size_t>(d_model)));
+            for (int i = 0; i < kM1Active; ++i)
+                oracle_row(i, 5, m1_ref[i].data());
+
+            for (const int threads : {1, 4})
+            {
+                omp_set_num_threads(threads);
+                std::vector<std::vector<float>> gbuf(kM1Active, std::vector<float>(static_cast<size_t>(intermediate)));
+                std::vector<std::vector<float>> ubuf(kM1Active, std::vector<float>(static_cast<size_t>(intermediate)));
+                std::vector<std::vector<float>> dbuf(kM1Active, std::vector<float>(static_cast<size_t>(d_model)));
+                std::vector<gemm::bf16_avx512::FloatingMoEOneRowExpertDesc> descs(kM1Active);
+                for (int i = 0; i < kM1Active; ++i)
+                    descs[i] = {wg_ptr[i], wu_ptr[i], wd_ptr[i], gbuf[i].data(), ubuf[i].data(), dbuf[i].data()};
+                const bool ok = is_bf16
+                    ? gemm::bf16_avx512::run_floating_moe_one_row_fused_ffn_avx512<TensorType::BF16>(
+                          input->data() + 5u * static_cast<size_t>(d_model), descs.data(), kM1Active, d_model, intermediate, clamp_limit)
+                    : gemm::bf16_avx512::run_floating_moe_one_row_fused_ffn_avx512<TensorType::FP16>(
+                          input->data() + 5u * static_cast<size_t>(d_model), descs.data(), kM1Active, d_model, intermediate, clamp_limit);
+                ASSERT_TRUE(ok);
+                for (int i = 0; i < kM1Active; ++i)
+                    ASSERT_TRUE(sameBytes(m1_ref[i].data(), dbuf[i].data(), static_cast<size_t>(d_model)))
+                        << "M=1 0-ULP mismatch expert=" << i << " threads=" << threads;
+            }
+
+            // 2) Grouped fused FFN: both Regime 2A (20 experts >= 2*4, covers M_e = 1..7,13,25,48,65 task-split)
+            //    and Regime 2B (6 experts < 2*4, verifier tile-parallel M_e = 1,2,3,4,5,6).
+            const int counts_2a[kNumExperts] = {1, 2, 3, 4, 5, 6, 7, 13, 25, 65, 1, 3, 6, 8, 12, 18, 48, 2, 4, 9};
+            for (const int active_n : {6, kNumExperts})
+            {
+                std::vector<gemm::bf16_avx512::FloatingMoEGroupedExpertDesc> gdescs;
+                std::vector<int> tok_rows;
+                int offset = 0;
+                for (int e = 0; e < active_n; ++e)
+                {
+                    const int cnt = counts_2a[e];
+                    gdescs.push_back({wg_ptr[e], wu_ptr[e], wd_ptr[e], offset, cnt});
+                    for (int r = 0; r < cnt; ++r)
+                        tok_rows.push_back((e * 7 + r * 3) % kSeqLen);
+                    offset += cnt;
+                }
+                const int total_routes = offset;
+                std::vector<float> ref_flat(static_cast<size_t>(total_routes) * d_model);
+                for (int e = 0; e < active_n; ++e)
+                {
+                    for (int r = 0; r < gdescs[e].row_count; ++r)
+                    {
+                        const int pos = gdescs[e].row_begin + r;
+                        oracle_row(e, tok_rows[pos], ref_flat.data() + static_cast<size_t>(pos) * d_model);
+                    }
+                }
+                for (const int threads : {1, 4})
+                {
+                    omp_set_num_threads(threads);
+                    std::vector<float> out_flat(static_cast<size_t>(total_routes) * d_model, -999.0f);
+                    std::vector<float *> dst_ptrs(static_cast<size_t>(total_routes));
+                    // Permute destinations to prove arbitrary canonical scatter works.
+                    for (int i = 0; i < total_routes; ++i)
+                        dst_ptrs[i] = out_flat.data() + static_cast<size_t>(total_routes - 1 - i) * d_model;
+                    const bool ok = is_bf16
+                        ? gemm::bf16_avx512::run_floating_moe_grouped_fused_ffn_avx512<TensorType::BF16>(
+                              input->data(), gdescs.data(), active_n, tok_rows.data(), dst_ptrs.data(),
+                              total_routes, d_model, intermediate, clamp_limit)
+                        : gemm::bf16_avx512::run_floating_moe_grouped_fused_ffn_avx512<TensorType::FP16>(
+                              input->data(), gdescs.data(), active_n, tok_rows.data(), dst_ptrs.data(),
+                              total_routes, d_model, intermediate, clamp_limit);
+                    ASSERT_TRUE(ok);
+                    for (int i = 0; i < total_routes; ++i)
+                    {
+                        ASSERT_TRUE(sameBytes(ref_flat.data() + static_cast<size_t>(i) * d_model,
+                                              dst_ptrs[i], static_cast<size_t>(d_model)))
+                            << "Grouped 0-ULP mismatch active_n=" << active_n << " route=" << i
+                            << " inter=" << intermediate << " bf16=" << is_bf16 << " threads=" << threads;
+                    }
+                }
+            }
+        }
+    }
+    omp_set_num_threads(saved_threads);
+}
+#endif
