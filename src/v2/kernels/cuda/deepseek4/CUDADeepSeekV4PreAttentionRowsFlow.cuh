@@ -547,7 +547,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                     [&](unsigned r, unsigned group) { all.phase(r).arrive(IndexWeights + group); });
             }
         }
-        else if (Selected && b() < roles().early)
+        else if (Selected && b() && b() < roles().early) // Block zero has no head.
         {
             // ---- index heads, then the scores: held keys serve every row
             auto &bank = *reinterpret_cast<ScoreBank *>(storage);
