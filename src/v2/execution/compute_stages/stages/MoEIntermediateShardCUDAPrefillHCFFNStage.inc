@@ -128,6 +128,7 @@ struct CUDAPrefillHCFFNDeclaration
 
     // Optional TieredOverlay Region-1 fields (Apportioned OR TensorSharded RouteSlots):
     std::optional<MoEExpertComputeStage::Params> apportioned_compute;
+    bool apportioned_routed_floating = false;
     std::optional<MoEOverlayTicketPublishStage::Params> ticket_publish;
     std::optional<CUDAMappedAbsorbedDispatchLanes> mapped_dispatch;
     std::optional<MoECanonicalRouteReduceStage::Params> peer_route_publish;
@@ -534,8 +535,18 @@ public:
             if (!saw_valid_gu && !saw_routed_floating)
             {
                 gu_all_coded = false;
-                gu_mask = (1ull << 19);
-                dn_mask = (1ull << 19);
+                if (c.gate_exps &&
+                    (c.gate_exps->native_type() == TensorType::FP16 ||
+                     c.gate_exps->native_type() == TensorType::BF16 ||
+                     c.gate_exps->native_type() == TensorType::FP32))
+                {
+                    saw_routed_floating = true;
+                }
+                else
+                {
+                    gu_mask = (1ull << 19);
+                    dn_mask = (1ull << 19);
+                }
             }
             if (c.canonical_route_contributions)
             {
@@ -560,9 +571,16 @@ public:
                 DeviceMoEExpertDescriptor desc{};
                 if (!exportDeviceMoEExpertWeightDescriptors(
                         c.prepared_gate_gemm[e], c.prepared_up_gemm[e], c.prepared_down_gemm[e],
-                        H, Fr, desc) ||
-                    desc.weight_format != DeviceMoEWeightFormat::NativeQuantised)
-                    throw std::runtime_error("CUDARetainedPrefillHCFFN Apportioned requires NativeQuantised experts");
+                        H, Fr, desc))
+                    throw std::runtime_error("CUDARetainedPrefillHCFFN Apportioned failed to export expert descriptors");
+                if (deviceMoEWeightFormatIsFloating(desc.weight_format))
+                {
+                    saw_routed_floating = true;
+                    gu_all_coded = false;
+                    continue;
+                }
+                if (desc.weight_format != DeviceMoEWeightFormat::NativeQuantised)
+                    throw std::runtime_error("CUDARetainedPrefillHCFFN Apportioned unsupported expert format");
                 if (desc.gate.valid())
                 {
                     saw_valid_gu = true;
@@ -578,11 +596,21 @@ public:
                 if (desc.down.valid())
                     dn_mask |= (1ull << desc.down.codebook_id);
             }
-            if (!saw_valid_gu)
+            if (!saw_valid_gu && !saw_routed_floating)
             {
                 gu_all_coded = false;
-                gu_mask = (1ull << 19);
-                dn_mask = (1ull << 19);
+                if (c.gate_exps &&
+                    (c.gate_exps->native_type() == TensorType::FP16 ||
+                     c.gate_exps->native_type() == TensorType::BF16 ||
+                     c.gate_exps->native_type() == TensorType::FP32))
+                {
+                    saw_routed_floating = true;
+                }
+                else
+                {
+                    gu_mask = (1ull << 19);
+                    dn_mask = (1ull << 19);
+                }
             }
             inv.route_partials = static_cast<float *>(c.canonical_route_contributions->gpu_data_ptr());
         }
@@ -1033,7 +1061,9 @@ private:
     {
         if (decl_.binding)
             return deviceMoEWeightFormatIsFloating(decl_.binding->format);
-        return decl_.single_gpu_routed_floating;
+        if (decl_.single_gpu_compute)
+            return decl_.single_gpu_routed_floating;
+        return decl_.apportioned_routed_floating;
     }
 
     std::size_t totalScratchBytes() const noexcept

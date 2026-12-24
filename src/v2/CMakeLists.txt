@@ -548,6 +548,7 @@ if(HAVE_CUDA)
         kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFNShard4.cu
         kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFNShard5.cu
         kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFNShard6.cu
+        kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFNShardFloat.cu
         kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFNShardCompat.cu
         kernels/cuda/qwen4exp/CUDADiagnosticSnapshotCopy.cu
         kernels/cuda/qwen4exp/CUDAImmutableLookupKernels.cu

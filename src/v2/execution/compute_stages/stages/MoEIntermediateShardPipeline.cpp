@@ -4780,7 +4780,8 @@ bool lowerCUDAMappedOverlayPrefillHCFFNImpl(
             if (s->phase() == Phase::Compute &&
                 s->binding()->local_result == LocalResult::RouteSlots &&
                 s->binding()->route_authority == RouteAuthority::OriginalRouter &&
-                s->binding()->format == DeviceMoEWeightFormat::NativeQuantised &&
+                (s->binding()->format == DeviceMoEWeightFormat::NativeQuantised ||
+                 deviceMoEWeightFormatIsFloating(s->binding()->format)) &&
                 s->binding()->params.row_mode == MoEIntermediateShardRowMode::Grouped &&
                 s->binding()->params.phase == MoEOverlayServicePhaseHint::Prefill &&
                 s->binding()->params.rows > 1 &&
@@ -4839,9 +4840,10 @@ bool lowerCUDAMappedOverlayPrefillHCFFNImpl(
         !sh.prepared_store || !sh.prepared_ref_gate || !sh.prepared_ref_up || !sh.prepared_ref_down)
         return reject("params_mismatch");
 
+    bool apportioned_routed_floating = false;
     if (compute_stage)
     {
-        // Verify all prepared routed experts are NativeQuantised.
+        // Verify all prepared routed experts are NativeQuantised or contiguous floating (FP16/BF16/FP32).
         const auto &c = compute_stage->declaration();
         for (std::size_t e = 0u; e < c.prepared_gate_gemm.size(); ++e)
         {
@@ -4850,8 +4852,14 @@ bool lowerCUDAMappedOverlayPrefillHCFFNImpl(
             DeviceMoEExpertDescriptor desc{};
             if (!exportDeviceMoEExpertWeightDescriptors(
                     c.prepared_gate_gemm[e], c.prepared_up_gemm[e], c.prepared_down_gemm[e],
-                    H, Fr, desc) ||
-                desc.weight_format != DeviceMoEWeightFormat::NativeQuantised)
+                    H, Fr, desc))
+                return reject("unsupported_expert_descriptor");
+            if (deviceMoEWeightFormatIsFloating(desc.weight_format))
+            {
+                apportioned_routed_floating = true;
+                continue;
+            }
+            if (desc.weight_format != DeviceMoEWeightFormat::NativeQuantised)
                 return reject("non_native_quantised_expert");
         }
     }
@@ -5010,10 +5018,26 @@ bool lowerCUDAMappedOverlayPrefillHCFFNImpl(
 
     const auto &dp = down_stage->getParams();
     const auto &up = up_stage->getParams();
+    const bool hc_up_two_term =
+        (up.quantized_operand_precision == QuantizedActivationOperandPrecision::TwoTermQ8) &&
+        up.hc_residual_down.has_value() && region.activation.empty();
+    std::optional<HC::ResidualDown> hc_act_op;
+    if (!hc_up_two_term)
+    {
+        if (region.activation.empty()) return reject("hc_missing_activation");
+        const auto *act_node = graph.getNode(region.activation);
+        const auto *act_prim = act_node ? dynamic_cast<const HC *>(act_node->stage.get()) : nullptr;
+        const auto *act = act_prim ? std::get_if<HC::ResidualDown>(&act_prim->getParams().operation) : nullptr;
+        if (!act || act_prim->getParams().rows.capacity != seq_len || act->lowRank != dp.n ||
+            act->input.byteOffset != 0 || act->output.byteOffset != 0 ||
+            !up.B || (up.B->native_type() != TensorType::FP16 &&
+                      up.B->native_type() != TensorType::BF16 &&
+                      up.B->native_type() != TensorType::FP32))
+            return reject("hc_invalid_floating_activation");
+        hc_act_op = *act;
+    }
     if (norm_prim->getParams().rows.capacity != seq_len ||
         boundary_prim->getParams().rows.capacity != seq_len ||
-        up.quantized_operand_precision != QuantizedActivationOperandPrecision::TwoTermQ8 ||
-        !up.hc_residual_down.has_value() ||
         dp.m != seq_len || up.m != seq_len || dp.n <= 0 || (dp.n % 32) != 0 ||
         dp.k != 4 * H || up.n != 4 * H || up.k != dp.n ||
         !dp.C || !dp.c_buffer_id || !up.C || !up.c_buffer_id ||
@@ -5032,11 +5056,11 @@ bool lowerCUDAMappedOverlayPrefillHCFFNImpl(
         cuda_prefill_hc_ffn::PrefillMatrixOperand tmp{};
         return exportCUDAPrefillHCFFNMatrixOperand(store->gemmKernel(*ref), n, k, allow_floating, tmp);
     };
-    if (!checkEngine(dp.prepared_store, dp.prepared_ref, dp.n, 4 * H, false) ||
-        !checkEngine(up.prepared_store, up.prepared_ref, 4 * H, dp.n, false) ||
-        !checkEngine(sh.prepared_store, sh.prepared_ref_gate, sh.intermediate, H, false) ||
-        !checkEngine(sh.prepared_store, sh.prepared_ref_up, sh.intermediate, H, false) ||
-        !checkEngine(sh.prepared_store, sh.prepared_ref_down, H, sh.intermediate, false))
+    if (!checkEngine(dp.prepared_store, dp.prepared_ref, dp.n, 4 * H, true) ||
+        !checkEngine(up.prepared_store, up.prepared_ref, 4 * H, dp.n, true) ||
+        !checkEngine(sh.prepared_store, sh.prepared_ref_gate, sh.intermediate, H, true) ||
+        !checkEngine(sh.prepared_store, sh.prepared_ref_up, sh.intermediate, H, true) ||
+        !checkEngine(sh.prepared_store, sh.prepared_ref_down, H, sh.intermediate, true))
         return reject("check_engine_failed");
 
     std::optional<GEMMStage::Params> inj_params;
@@ -5082,12 +5106,14 @@ bool lowerCUDAMappedOverlayPrefillHCFFNImpl(
         .branch_norm = *norm_op,
         .injection = inj_params,
         .hc_down = dp,
+        .hc_activation = std::move(hc_act_op),
         .hc_up = up,
         .read = *read_op,
         .terminal_name = terminal_name,
         .apportioned_compute = compute_stage
             ? std::optional<MoEExpertComputeStage::Params>(compute_stage->declaration())
             : std::nullopt,
+        .apportioned_routed_floating = apportioned_routed_floating,
         .ticket_publish = std::move(absorbed_ticket),
         .mapped_dispatch = std::move(absorbed_dispatch),
         .peer_route_publish = peer_publish_stage
@@ -5096,8 +5122,14 @@ bool lowerCUDAMappedOverlayPrefillHCFFNImpl(
     };
 
     std::vector<std::string> member_names{
-        region.previous_write, region.branch_norm, region.down, region.up, region.read,
-        router_name, shared_name, compute_name};
+        region.previous_write, region.branch_norm, region.down};
+    if (!region.activation.empty())
+        member_names.push_back(region.activation);
+    member_names.push_back(region.up);
+    member_names.push_back(region.read);
+    member_names.push_back(router_name);
+    member_names.push_back(shared_name);
+    member_names.push_back(compute_name);
     if (!region.injection.empty())
         member_names.push_back(region.injection);
     if (!ticket_publish_name.empty())

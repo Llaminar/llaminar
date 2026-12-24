@@ -39,6 +39,7 @@ namespace detail
     const void *lookupMappedVerifierHCFFNM1Shard4Entry(PrefillHCFFNCodebookShard shard) noexcept;
     const void *lookupMappedVerifierHCFFNM1Shard5Entry(PrefillHCFFNCodebookShard shard) noexcept;
     const void *lookupMappedVerifierHCFFNM1Shard6Entry(PrefillHCFFNCodebookShard shard) noexcept;
+    const void *lookupMappedVerifierHCFFNShardFloatEntry() noexcept;
     const void *lookupMappedVerifierHCFFNShardCompatEntry() noexcept;
 } // namespace detail
 
@@ -46,10 +47,22 @@ namespace
 {
     constexpr unsigned kThreads = 256u;
 
+    bool isFloatingWeight(const PrefillMatrixOperand &op) noexcept
+    {
+        return op.encoding == WeightEncoding::FP16 ||
+               op.encoding == WeightEncoding::BF16 ||
+               op.encoding == WeightEncoding::FP32;
+    }
+
+    bool isFloatOrQ8Proj(const VerifierProjection &p) noexcept
+    {
+        return p.isFloating() ||
+               (p.encoding == WeightEncoding::NativeQuantised && p.weights.codebook_id == 19u);
+    }
+
     bool validProj(const VerifierProjection &p, int n, int k) noexcept
     {
-        return p.weights.valid() && p.weights.n == n && p.weights.k == k &&
-               p.k_partitions > 0 && p.blocks_per_partition > 0;
+        return p.validFor(n, k);
     }
 } // namespace
 
@@ -66,6 +79,16 @@ MappedGroupedVerifierHCFFNAdmission prepareCUDAMappedGroupedVerifierHCFFN(
         inv.row_capacity, inv.hidden, inv.low_rank, inv.num_experts, inv.top_k,
         inv.routed_intermediate, inv.shared_intermediate, inv.scratch_off);
 
+    const bool hc_up_is_float = isFloatingWeight(inv.hc_up_float) &&
+        inv.hc_up_float.n == 4 * inv.hidden && inv.hc_up_float.k == inv.low_rank &&
+        inv.hc_up_float.floating_weights != nullptr;
+    const bool hc_up_is_quant = !hc_up_is_float &&
+        inv.hc_up_weights.valid() && inv.hc_up_weights.n == 4 * inv.hidden && inv.hc_up_weights.k == inv.low_rank;
+    const bool direct_descs_ok = inv.runtime_layer != nullptr ||
+        (inv.routed_has_floating
+            ? (inv.direct_floating_gate_descs && inv.direct_floating_up_descs && inv.direct_floating_down_descs)
+            : (inv.direct_gate_descs && inv.direct_up_descs && inv.direct_down_descs));
+
     if (inv.row_capacity <= 0 || inv.row_capacity > kMaxVerifierRows ||
         inv.hidden <= 0 || (inv.hidden % 64) != 0 ||
         inv.low_rank <= 0 || (inv.low_rank % 32) != 0 ||
@@ -77,10 +100,10 @@ MappedGroupedVerifierHCFFNAdmission prepareCUDAMappedGroupedVerifierHCFFN(
         !inv.routing_indices_out || !inv.routing_weights_out ||
         !inv.route_partials ||
         !validProj(inv.hc_down, inv.low_rank, 4 * inv.hidden) || !inv.hc_down.output ||
-        !inv.hc_up_weights.valid() || inv.hc_up_weights.n != 4 * inv.hidden || inv.hc_up_weights.k != inv.low_rank ||
+        (!hc_up_is_float && !hc_up_is_quant) ||
         inv.router_weights_alt.encoding == WeightEncoding::Absent ||
-        (!inv.runtime_layer && (!inv.direct_gate_descs || !inv.direct_up_descs || !inv.direct_down_descs)) ||
-        inv.routed_gate_up_k_partitions <= 0 || inv.routed_down_k_partitions <= 0 ||
+        !direct_descs_ok ||
+        (!inv.routed_has_floating && (inv.routed_gate_up_k_partitions <= 0 || inv.routed_down_k_partitions <= 0)) ||
         !std::isfinite(inv.hc_eps) || inv.hc_eps <= 0.0f ||
         (inv.dispatch_lane_count > 0u && !inv.dispatch_lanes) ||
         (inv.has_node_local_publish && !inv.node_local_publish.valid()) ||
@@ -101,6 +124,11 @@ MappedGroupedVerifierHCFFNAdmission prepareCUDAMappedGroupedVerifierHCFFN(
         throw std::runtime_error("CUDAMappedGroupedVerifierHCFFN failed to initialize device IQ lookup tables");
 
     const bool has_shared = (inv.shared_intermediate > 0 && inv.shared_output != nullptr);
+    const bool has_core_float =
+        inv.hc_down.isFloating() || hc_up_is_float || inv.routed_has_floating ||
+        (has_shared &&
+         (inv.shared_gate.isFloating() || inv.shared_up.isFloating() || inv.shared_down.isFloating()));
+
     const int sh_g_cb = has_shared ? int(inv.shared_gate.weights.codebook_id) : 19;
     const int sh_u_cb = has_shared ? int(inv.shared_up.weights.codebook_id) : 19;
     const int sh_d_cb = has_shared ? int(inv.shared_down.weights.codebook_id) : 19;
@@ -109,16 +137,17 @@ MappedGroupedVerifierHCFFNAdmission prepareCUDAMappedGroupedVerifierHCFFN(
     const bool router_quant = (inv.router_weights_alt.encoding == WeightEncoding::NativeQuantised);
     const int router_cb = router_quant ? int(inv.router_weights_alt.quantised.codebook_id) : 19;
 
-    const bool rt_bps1 = (inv.routed_down_k_partitions == (inv.routed_intermediate / 32));
-    const bool sh_bps1_strict = (!has_shared) || (inv.shared_down.k_partitions == (inv.shared_intermediate / 32));
-    const bool sh_bps1 = sh_bps1_strict || (inv.shared_down.weights.codebook_id == 19u);
-    const unsigned hd_kb = static_cast<unsigned>(inv.hc_down.k_partitions);
+    const bool rt_bps1 = (!inv.routed_has_floating) && (inv.routed_down_k_partitions == (inv.routed_intermediate / 32));
+    const bool sh_bps1_strict = (!has_shared) || (!inv.shared_down.isFloating() && inv.shared_down.k_partitions == (inv.shared_intermediate / 32));
+    const bool sh_bps1 = sh_bps1_strict || (!inv.shared_down.isFloating() && inv.shared_down.weights.codebook_id == 19u);
+    const unsigned hd_kb = inv.hc_down.isFloating() ? 0u : static_cast<unsigned>(inv.hc_down.k_partitions);
     const unsigned hd_slots0 = static_cast<unsigned>(inv.hidden * 4) / static_cast<unsigned>(inv.low_rank);
     const unsigned hd_slots1 = (static_cast<unsigned>(inv.top_k) * static_cast<unsigned>(inv.hidden)) / static_cast<unsigned>(inv.low_rank);
-    const bool hc_q8_ok = (inv.hc_down.weights.codebook_id == 19u) && (inv.hc_up_weights.codebook_id == 19u);
+    const bool hc_q8_ok = (!inv.hc_down.isFloating() && inv.hc_down.weights.codebook_id == 19u) &&
+        (!hc_up_is_float && inv.hc_up_weights.codebook_id == 19u);
     const bool hc_iq4_ok =
-        (inv.hc_down.weights.codebook_id == 19u || inv.hc_down.weights.codebook_id == 4u) &&
-        (inv.hc_up_weights.codebook_id == 19u || inv.hc_up_weights.codebook_id == 4u);
+        (!inv.hc_down.isFloating() && (inv.hc_down.weights.codebook_id == 19u || inv.hc_down.weights.codebook_id == 4u)) &&
+        (!hc_up_is_float && (inv.hc_up_weights.codebook_id == 19u || inv.hc_up_weights.codebook_id == 4u));
     const bool hc_allwarp_shape_ok =
         (!inj_quant || inj_cb == 19) && !router_quant && (hd_kb >= 8u) && ((inv.low_rank & 15) == 0) &&
         (hd_kb <= hd_slots0 + hd_slots1) && (hardware.sm_count >= 24);
@@ -127,48 +156,70 @@ MappedGroupedVerifierHCFFNAdmission prepareCUDAMappedGroupedVerifierHCFFN(
         (inv.routed_intermediate <= 1024) && ((inv.routed_intermediate & 31) == 0) &&
         (!has_shared || (inv.shared_intermediate <= 1024 && (inv.shared_intermediate & 31) == 0 &&
                          inv.shared_intermediate * 2 <= inv.hidden));
-    // Whole-expert TieredOverlay (e.g., Fr=640 with down_k_partitions=16 -> bps=2)
-    // dispatches the specialized codebook shard for Phases 1, 2, 3a, and 3c while
-    // Phase 3b selects exact 0-ULP bps-general ordered reduce tiles when !rt_bps1.
     const bool specialized_sched_ok = sh_bps1 && fast_fp32_gu_ok;
 
-    PrefillHCFFNCodebookShard shard = specialized_sched_ok
-        ? selectPrefillHCFFNCodebookShard(
-              int(inv.hc_down.weights.codebook_id), int(inv.hc_up_weights.codebook_id),
-              sh_g_cb, sh_u_cb, sh_d_cb,
-              inv.routed_gate_up_codebook_mask, inv.routed_down_codebook_mask,
-              inj_quant, router_quant, router_cb, inj_cb)
-        : PrefillHCFFNCodebookShard::GeneralCompat;
-    if (shard == PrefillHCFFNCodebookShard::ShardIQ2 && !sh_bps1_strict)
-        shard = PrefillHCFFNCodebookShard::GeneralCompat;
-    if (shard != PrefillHCFFNCodebookShard::GeneralCompat &&
-        shard != PrefillHCFFNCodebookShard::ShardIQd &&
-        !hc_allwarp_ok)
-    {
-        shard = PrefillHCFFNCodebookShard::GeneralCompat;
-    }
-
-    const bool hc_m1_ok = hc_allwarp_shape_ok &&
-        (hc_q8_ok || (shard == PrefillHCFFNCodebookShard::ShardIQd && hc_iq4_ok));
+    PrefillHCFFNCodebookShard shard = PrefillHCFFNCodebookShard::GeneralCompat;
     const void *entry = nullptr;
     bool uses_m1_kernel = false;
-    if (inv.row_capacity == 1 && shard != PrefillHCFFNCodebookShard::GeneralCompat && hc_m1_ok)
+    if (has_core_float)
     {
-        entry = detail::lookupMappedVerifierHCFFNM1Shard1Entry(shard);
-        if (!entry) entry = detail::lookupMappedVerifierHCFFNM1Shard2Entry(shard);
-        if (!entry) entry = detail::lookupMappedVerifierHCFFNM1Shard3Entry(shard);
-        if (!entry) entry = detail::lookupMappedVerifierHCFFNM1Shard4Entry(shard);
-        if (!entry) entry = detail::lookupMappedVerifierHCFFNM1Shard5Entry(shard);
-        if (!entry) entry = detail::lookupMappedVerifierHCFFNM1Shard6Entry(shard);
-        uses_m1_kernel = (entry != nullptr);
+        const std::uint64_t non_q8_mask = ~(std::uint64_t{1} << 19);
+        const bool float_q8_only =
+            isFloatOrQ8Proj(inv.hc_down) &&
+            (hc_up_is_float || inv.hc_up_weights.codebook_id == 19u) &&
+            (!inj_quant || inj_cb == 19) &&
+            (!router_quant) &&
+            (!has_shared ||
+             (isFloatOrQ8Proj(inv.shared_gate) && isFloatOrQ8Proj(inv.shared_up) &&
+              isFloatOrQ8Proj(inv.shared_down))) &&
+            ((inv.routed_gate_up_codebook_mask & non_q8_mask) == 0u) &&
+            ((inv.routed_down_codebook_mask & non_q8_mask) == 0u);
+        if (!float_q8_only)
+        {
+            throw std::invalid_argument(
+                "CUDAMappedGroupedVerifierHCFFN FloatMixed requires all matrices to be floating or Q8_0");
+        }
+        shard = PrefillHCFFNCodebookShard::FloatMixed;
+        entry = detail::lookupMappedVerifierHCFFNShardFloatEntry();
     }
-    if (!entry) entry = detail::lookupMappedVerifierHCFFNShard1Entry(shard);
-    if (!entry) entry = detail::lookupMappedVerifierHCFFNShard2Entry(shard);
-    if (!entry) entry = detail::lookupMappedVerifierHCFFNShard3Entry(shard);
-    if (!entry) entry = detail::lookupMappedVerifierHCFFNShard4Entry(shard);
-    if (!entry) entry = detail::lookupMappedVerifierHCFFNShard5Entry(shard);
-    if (!entry) entry = detail::lookupMappedVerifierHCFFNShard6Entry(shard);
-    if (!entry) entry = detail::lookupMappedVerifierHCFFNShardCompatEntry();
+    else
+    {
+        shard = specialized_sched_ok
+            ? selectPrefillHCFFNCodebookShard(
+                  int(inv.hc_down.weights.codebook_id), int(inv.hc_up_weights.codebook_id),
+                  sh_g_cb, sh_u_cb, sh_d_cb,
+                  inv.routed_gate_up_codebook_mask, inv.routed_down_codebook_mask,
+                  inj_quant, router_quant, router_cb, inj_cb)
+            : PrefillHCFFNCodebookShard::GeneralCompat;
+        if (shard == PrefillHCFFNCodebookShard::ShardIQ2 && !sh_bps1_strict)
+            shard = PrefillHCFFNCodebookShard::GeneralCompat;
+        if (shard != PrefillHCFFNCodebookShard::GeneralCompat &&
+            shard != PrefillHCFFNCodebookShard::ShardIQd &&
+            !hc_allwarp_ok)
+        {
+            shard = PrefillHCFFNCodebookShard::GeneralCompat;
+        }
+
+        const bool hc_m1_ok = hc_allwarp_shape_ok &&
+            (hc_q8_ok || (shard == PrefillHCFFNCodebookShard::ShardIQd && hc_iq4_ok));
+        if (inv.row_capacity == 1 && shard != PrefillHCFFNCodebookShard::GeneralCompat && hc_m1_ok)
+        {
+            entry = detail::lookupMappedVerifierHCFFNM1Shard1Entry(shard);
+            if (!entry) entry = detail::lookupMappedVerifierHCFFNM1Shard2Entry(shard);
+            if (!entry) entry = detail::lookupMappedVerifierHCFFNM1Shard3Entry(shard);
+            if (!entry) entry = detail::lookupMappedVerifierHCFFNM1Shard4Entry(shard);
+            if (!entry) entry = detail::lookupMappedVerifierHCFFNM1Shard5Entry(shard);
+            if (!entry) entry = detail::lookupMappedVerifierHCFFNM1Shard6Entry(shard);
+            uses_m1_kernel = (entry != nullptr);
+        }
+        if (!entry) entry = detail::lookupMappedVerifierHCFFNShard1Entry(shard);
+        if (!entry) entry = detail::lookupMappedVerifierHCFFNShard2Entry(shard);
+        if (!entry) entry = detail::lookupMappedVerifierHCFFNShard3Entry(shard);
+        if (!entry) entry = detail::lookupMappedVerifierHCFFNShard4Entry(shard);
+        if (!entry) entry = detail::lookupMappedVerifierHCFFNShard5Entry(shard);
+        if (!entry) entry = detail::lookupMappedVerifierHCFFNShard6Entry(shard);
+        if (!entry) entry = detail::lookupMappedVerifierHCFFNShardCompatEntry();
+    }
 
     const auto formatCodebookSig = [&]() {
         return "hc=(" + std::to_string(int(inv.hc_down.weights.codebook_id)) + "," +
@@ -203,7 +254,9 @@ MappedGroupedVerifierHCFFNAdmission prepareCUDAMappedGroupedVerifierHCFFN(
     auto admitted = NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>::prepare(
         device, entry, kThreads, 0u, workspace_generation,
         NativeResidentLaunchPolicy::Cooperative, co_residency);
-    if (shard != PrefillHCFFNCodebookShard::GeneralCompat && admitted.maximumGrid() <= 32u)
+    if (shard != PrefillHCFFNCodebookShard::GeneralCompat &&
+        shard != PrefillHCFFNCodebookShard::FloatMixed &&
+        admitted.maximumGrid() <= 32u)
     {
         const auto original_shard = shard;
         const bool original_m1 = uses_m1_kernel;
