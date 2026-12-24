@@ -606,6 +606,84 @@ responses returned the expected six IDs. Both CPU shards served all 43 layers. S
 demotions, 2,566,914,048 B of migration payload). This is a correctness and movement check, **not**
 a controlled estimate of net savings or a comparison to GPU-only throughput.
 
+### Terminal head of a decode row (2026-12-24)
+
+An event trace (diagnostic image, never timed) shows what lies between two tokens, about 300 µs:
+
+| Span | Time | Remark |
+|---|---:|---|
+| Last layer grid to vocabulary projection | 97 to 104 µs | of which the terminal head ingress 87 µs |
+| Vocabulary projection, 529.5 MB per card | 152 µs | 3.48 TB/s, at its limit |
+| Projection to the next token | 48 to 50 µs | about 14 small kernels |
+
+The ingress ran its four mixers of 16,384 inputs (69 µs) and the hidden row (16 µs) on one block each.
+`83ca6ec3f` spreads the summation chains of a fixed decode row over 32 blocks. Chains and folds keep
+their order, so results do not change. Prefill rows, packed mixers, route cohorts and the DSpark tape
+stay on the general program. It is one kernel as before; the two megakernels per layer are untouched.
+
+Two rounds with four services each, exclusive cards, no compiler running, the second in reversed
+order. The two builds overlap in the first round and not in the second, so all eight are pooled:
+
+| Build | Decode ms/step | Mean |
+|---|---|---:|
+| Before (`0013d60df`) | 4.629, 4.746, 4.739, 4.747 | 4.715 |
+| 32 blocks (`83ca6ec3f`) | 4.581, 4.640, 4.658, 4.652 | 4.633 (−1.75%) |
+
+TTFT is not higher (2,051 to 2,057 ms for six IDs, before 2,054 to 2,064). The head replay now
+covers the width of the model and is bit-identical there. All 330 full-vocabulary rows including
+resets equal the previous build bit for bit, the other decode and verifier replays pass, and
+2 CUDA + 2 CPU (static and dynamic) return the same 56 IDs each.
+
+### Decode bound with dependencies (2026-12-24)
+
+Useful reads alone need 1.99 ms per step at the sustained memory rate. Do the dependencies inside a
+layer justify more? A model of the 43 layers says: hardly. Each stage waits for the result of the
+one before; weights stream ahead of their use; routed expert weights can be requested only when the
+routes are known. Inputs are primitives measured in isolation on these two cards.
+
+| Assumptions | ms/step | 4.633 ms reaches |
+|---|---:|---:|
+| Memory alone, 3,166 MB/ms | 1.985 | 42.8% |
+| Dependencies, 0.65 µs per hand-over, 29.8 MB held on the chip | 1.985 | 42.8% |
+| Two grids per layer, 1.02 µs per boundary, nothing held across it | 2.074 | 44.8% |
+| The same with 1.26 µs per hand-over | 2.124 | 45.8% |
+
+Arithmetic, address generation, imbalance and activation traffic are free in the model, so real
+programs are slower. It is a bound, not a forecast. The headline keeps the stricter memory bound.
+**The gap is therefore mostly a property of the program**, not of the dependencies.
+
+**Rows of held panels, `0013d60df`.** Every block of a panel loads the same row of 4,096 FP32 inputs.
+Thread t needs inputs 16t to 16t + 15, and the compiler fetched them one by one, so the 32 threads
+of a warp touched 32 places 64 bytes apart. One isolated product, both cards alike:
+
+| Until | Before, µs | Input encoded once by its producer, µs |
+|---|---:|---:|
+| Row loaded | 3.25 | 0.80 |
+| Encoded as two E4M3 limbs | 3.82 | n/a |
+| Multiplied | 5.42 | 2.29 |
+| Folded | 5.66 | 2.48 |
+
+The right column is an experiment and not in the branch. It showed that loading, not encoding, was
+the cost. The branch keeps the arithmetic and loads aligned rows as 16-byte vectors; other rows
+keep single loads. Round r12, order new, old, old, new, exclusive cards, no compiler running:
+
+| Build | Decode ms/step | TTFT for 6 / 130 / 256 IDs, ms |
+|---|---:|---|
+| 4-byte loads (`d42e1887e`) | 4.897, 4.879 (mean 4.888) | 2,067 / 2,660 / 3,316 and 2,058 / 2,662 / 3,321 |
+| 16-byte loads (`0013d60df`) | 4.723, 4.741 (mean 4.732, −3.20%) | 2,059 / 2,650 / 3,309 and 2,057 / 2,635 / 3,289 |
+
+All 330 full-vocabulary rows including resets equal the previous build bit for bit. The kernel and
+multi-row verifier replays pass, and 2 CUDA + 2 CPU (static and dynamic) return the same 56 IDs each.
+
+**Rejected on the way:**
+
+- *Programmatic launch of the decode grids.* An isolated chain of grids saves 0.5 to 0.8 µs per
+  boundary. In the server it cost 5.3% (5.142 against 4.885 ms, two services each): the grids
+  themselves became 3 to 5 µs longer. A different placement of blocks on SMs may be why; not proven.
+- *Requesting all kernel arguments at once.* The idle time between two grids stayed at 3.2 to
+  3.7 µs in the trace. An isolated chain needs 1.0 to 1.3. Peer stores, cold code, shared memory and
+  the graph's loop or child graphs do not explain the difference. It is open, about 0.2 ms per step.
+
 ### Decode projections on tensor cores (2026-12-24)
 
 `d42e1887e` changes the arithmetic of ordinary decode for the first time since the qualified baseline. The

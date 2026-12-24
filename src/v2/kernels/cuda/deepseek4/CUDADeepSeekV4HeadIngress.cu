@@ -95,6 +95,164 @@ namespace
         }
     }
 
+    /**
+     * @brief The same program for the one row of a decode step, spread over 32 workers.
+     *
+     * Four mixers with 16,384 inputs each are 262 KB of weights, but on the tiles of the general program they are one block that walks through 64
+     * dependent steps. With the read behind it, also one block, that took 85 us per token on an H100. Here worker w owns the eight summation chains
+     * 8w .. 8w + 7 of every 256-chain dot product and the columns that feed them, as in CUDADeepSeekV4FlowResidual.cuh. Each chain still adds its
+     * products in ascending order, and every fold is the 128, 64, ..., 1 tree of the general program, so all results keep their bits.
+     * The hidden row is written last. Until then its memory carries the partial sums from one grid barrier to the next.
+     */
+    namespace head_row
+    {
+        constexpr unsigned kWorkers = 32, kChains = 8, kCopies = 4, kNorm = kCopies, kSums = kCopies + 1u, kMaxQuarter = 16;
+        static_assert(kWorkers * kChains == threads);
+        struct Scratch
+        {
+            alignas(16) float weight[kCopies * kMaxQuarter][kCopies][kChains]; ///< This worker's part of the mixer columns, by step of 256 inputs.
+            float stream[kCopies * kMaxQuarter][kChains];                      ///< Its columns of the updated residual copies.
+            float hidden[kMaxQuarter][kChains];                                ///< Its columns of the hidden row.
+            float fold[kSums][threads];
+            float value[kSums];
+            float coefficient[kCopies];
+        };
+        /** @brief The common 256-leaf tree on a row in shared memory. One warp; the result is valid in lane zero. */
+        __device__ __forceinline__ float foldRow(const float *row)
+        {
+            const unsigned lane = threadIdx.x & 31u;
+            float a[4];
+#pragma unroll
+            for (unsigned p = 0; p < 4; ++p) a[p] = __fadd_rn(row[lane + 32u * p], row[lane + 32u * p + 128u]);
+            float x = __fadd_rn(__fadd_rn(a[0], a[2]), __fadd_rn(a[1], a[3]));
+#pragma unroll
+            for (int d = 16; d; d >>= 1) x = __fadd_rn(x, __shfl_down_sync(0xffffffffu, x, d));
+            return x;
+        }
+        /** @return Whether the memory and the shape of a decode row fit this form. */
+        inline bool admits(const HeadIngressBinding &b, const HeadWork &work)
+        {
+            const auto &h = b.read;
+            const auto &mixer = work.mix.projections[0];
+            return !b.rows.countOwner() && b.rows.physicalRows() == 1 && !b.tape && !b.prior.cohort.topK && !b.prior.sum.endpoints && h.hc == int(kCopies) && h.gain &&
+                   h.hidden % int(threads) == 0 && h.hidden >= int(kSums * threads) && h.hidden <= int(kMaxQuarter * threads) &&
+                   mixer.kind == wave::ResidentProjectionEncoding::F32 && !(reinterpret_cast<std::uintptr_t>(mixer.floating) & 15u);
+        }
+    }
+
+    __global__ __launch_bounds__(threads) void terminalHeadRow(const __grid_constant__ HeadWork work)
+    {
+        using namespace head_row;
+        if (gridDim.x != kWorkers) cuda_detail::invalidDeviceState();
+        const auto grid = cooperative_groups::this_grid();
+        __shared__ Scratch s;
+        const auto &write = work.prior.write;
+        const auto &read = work.read;
+        const unsigned t = threadIdx.x, worker = blockIdx.x, width = read.hidden, quarter = width / threads, steps = kCopies * quarter;
+        const unsigned q = t >> 3, j = t & 7u, column = threads * q + kChains * worker + j; // of threads 0 .. 8 quarter - 1
+        const bool owns = q < quarter;
+        // ---- residual streams, and beside them the weights: 16 bytes per load, all requested before the first store
+        if (t < threads / 2u)
+        {
+            if (owns)
+            {
+                const float value = work.prior.column(column);
+                float x[kCopies], post[kCopies], comb[kCopies][kCopies], y[kCopies];
+#pragma unroll
+                for (unsigned k = 0; k < kCopies; ++k)
+                {
+                    x[k] = write.trunk[k * width + column];
+                    post[k] = write.post[k];
+#pragma unroll
+                    for (unsigned i = 0; i < kCopies; ++i) comb[i][k] = write.comb[kCopies * i + k];
+                }
+#pragma unroll
+                for (unsigned k = 0; k < kCopies; ++k)
+                {
+                    y[k] = post[k] * value;
+#pragma unroll
+                    for (unsigned i = 0; i < kCopies; ++i) y[k] = fmaf(comb[i][k], x[i], y[k]);
+                    s.stream[k * quarter + q][j] = y[k];
+                }
+#pragma unroll
+                for (unsigned k = 0; k < kCopies; ++k) write.output[k * width + column] = y[k];
+            }
+        }
+        else if (const unsigned step = (t - threads / 2u) >> 1; step < steps)
+        {
+            const unsigned half = (t & 1u) * 4u;
+            const float *const from = static_cast<const float *>(work.mix.projections[0].floating) + step * threads + kChains * worker + half;
+            float4 w[kCopies];
+#pragma unroll
+            for (unsigned c = 0; c < kCopies; ++c) w[c] = *reinterpret_cast<const float4 *>(from + std::size_t(c) * kCopies * width);
+#pragma unroll
+            for (unsigned c = 0; c < kCopies; ++c) *reinterpret_cast<float4 *>(s.weight[step][c] + half) = w[c];
+        }
+        __syncthreads();
+        // ---- eight chains of every mixer and of the RMS
+        float *const partial = read.output;
+        if (q < kSums)
+        {
+            float chain = 0.f;
+            for (unsigned step = 0; step < steps; ++step)
+            {
+                const float x = s.stream[step][j];
+                chain = fmaf(x, q < kNorm ? s.weight[step][q][j] : x, chain);
+            }
+            partial[threads * q + kChains * worker + j] = chain;
+        }
+        grid.sync();
+        // ---- coefficients, by every worker for itself
+        float loaded[kSums];
+#pragma unroll
+        for (unsigned n = 0; n < kSums; ++n) loaded[n] = partial[threads * n + t];
+        const float gain = t < threads / 2u && owns ? read.gain[column] : 0.f;
+#pragma unroll
+        for (unsigned n = 0; n < kSums; ++n) s.fold[n][t] = loaded[n];
+        __syncthreads();
+        if ((t >> 5) < kSums)
+        {
+            const float sum = head_row::foldRow(s.fold[t >> 5]);
+            if (!(t & 31u)) s.value[t >> 5] = sum;
+        }
+        __syncthreads();
+        if (t < kCopies)
+        {
+            const float rs = cuda_detail::originalRMSInverse(s.value[kNorm], int(steps * threads), read.normEps);
+            s.coefficient[t] = math::sigmoid(s.value[t] * rs * read.scale[0] + read.base[t]) + read.hcEps;
+            if (!worker) work.mix.projections[0].output[t] = s.value[t];
+        }
+        __syncthreads();
+        // ---- collapse of this worker's columns, and the squares of its eight chains
+        float hidden = 0.f, square = 0.f;
+        if (t < threads / 2u && owns)
+        {
+#pragma unroll
+            for (unsigned k = 0; k < kCopies; ++k) hidden = fmaf(s.coefficient[k], s.stream[k * quarter + q][j], hidden);
+            s.hidden[q][j] = hidden;
+            if (read.mixed) read.mixed[column] = hidden;
+        }
+        __syncthreads();
+        if (t < kChains)
+            for (unsigned n = 0; n < quarter; ++n) square = fmaf(s.hidden[n][t], s.hidden[n][t], square);
+        grid.sync(); // Every worker has read the partial sums.
+        if (t < kChains) partial[kChains * worker + t] = square;
+        grid.sync();
+        s.fold[0][t] = partial[t];
+        __syncthreads();
+        if (t < 32u)
+        {
+            const float sum = head_row::foldRow(s.fold[0]);
+            if (!t) s.value[0] = sum;
+        }
+        grid.sync(); // Every worker has read the squares. Now the row itself.
+        if (t < threads / 2u && owns)
+        {
+            const float inverse = cuda_detail::originalRMSInverse(s.value[0], int(width), read.outputEps);
+            read.output[column] = hidden * inverse * gain;
+        }
+    }
+
 #if CUDART_VERSION >= 13000
     __global__ void selectTerminalHeadIngress(cudaGraphDeviceNode_t handle, const __grid_constant__ HeadWork work,
         unsigned resident)
@@ -110,6 +268,7 @@ struct HeadIngressProgram::Impl
 {
     HeadWork work;
     NativeCooperativeKernelAdmission admission;
+    bool row; ///< terminalHeadRow instead of the general program.
 };
 
 HeadIngressProgram HeadIngressProgram::prepare(DeviceId device, const HeadIngressBinding &b,
@@ -144,10 +303,17 @@ HeadIngressProgram HeadIngressProgram::prepare(DeviceId device, const HeadIngres
             throw std::invalid_argument("DeepSeek-V4 terminal head has no complete K32 workspace");
         work.bank = {b.codes.data(), b.scales.data()};
     }
+    if (head_row::admits(b, work))
+    {
+        auto row = Native::prepare(device, reinterpret_cast<const void *>(terminalHeadRow), threads, 0, generation, NativeResidentLaunchPolicy::Cooperative, reserve);
+        if (row.maximumGrid() >= head_row::kWorkers) return HeadIngressProgram(std::make_shared<const Impl>(Impl{work, row, true}));
+    }
     auto admission = Native::prepare(device, reinterpret_cast<const void *>(terminalHeadIngress), threads, 0,
         generation, NativeResidentLaunchPolicy::Cooperative, reserve);
-    return HeadIngressProgram(std::make_shared<const Impl>(Impl{work, admission}));
+    return HeadIngressProgram(std::make_shared<const Impl>(Impl{work, admission, false}));
 }
+
+bool HeadIngressProgram::spreadsOneRow() const noexcept { return impl_ && impl_->row; }
 
 void HeadIngressProgram::record(void *stream, std::uint64_t generation) const
 {
@@ -158,6 +324,11 @@ void HeadIngressProgram::record(void *stream, std::uint64_t generation) const
     auto work = impl_->work;
     auto resident = impl_->admission.maximumGrid();
     void *args[]{&work, &resident};
+    if (impl_->row)
+    {
+        Native::launch(impl_->admission, args, head_row::kWorkers, stream, generation);
+        return;
+    }
     if (!work.rows.countOwner())
     {
         Native::launch(impl_->admission, args, work.blocks(static_cast<unsigned>(work.rows.physicalRows()), resident), stream, generation);

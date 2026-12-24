@@ -71,12 +71,10 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
         held_panel::hold<2>(m.codes + std::size_t(number) * held_panel::kBytes, held_panel::kRows, s);
         const unsigned exponent = held_panel::factor<4096>(m, column);
         float gain[16], v[16];
-#pragma unroll
-        for (unsigned i = 0; i < 16; ++i) gain[i] = read.gain[16u * t + i];
+        held_panel::loadInputs(read.gain, gain);
         received();
         const float chain = packets.square[t];
-#pragma unroll
-        for (unsigned i = 0; i < 16; ++i) v[i] = packets.collapsed[16u * t + i];
+        held_panel::loadInputs(packets.collapsed, v);
         const float inverse = residual::inverseRMS(read, chain, s.sum);
 #pragma unroll
         for (unsigned i = 0; i < 16; ++i) v[i] = v[i] * inverse * gain[i];
@@ -1133,8 +1131,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
             phase.await(Merged, halves);
             const float *const input = after.a.input + (number >> 6) * 4096u; // the eight heads of this group
             float v[16];
-#pragma unroll
-            for (unsigned i = 0; i < 16; ++i) v[i] = input[16u * t + i];
+            held_panel::loadInputs(input, v);
             const float y = held_panel::project<4096>(v, exponent, held_panel::kRows, panel);
             if (t < 16u) after.a.output[16u * number + t] = y;
         };
@@ -1257,8 +1254,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
             const unsigned exponent = held_panel::factor<4096>(exact.outputB, own.first);
             phase.await(LowRank, G);
             float v[16];
-#pragma unroll
-            for (unsigned i = 0; i < 16; ++i) v[i] = after.a.output[16u * t + i];
+            held_panel::loadInputs(after.a.output, v);
             const unsigned epoch = after.openSum(column); // In the same trip. The block that retires the previous sum has arrived, too.
             const float y = held_panel::project<4096>(v, exponent, rows, panel);
             if (t < own.count) after.publish(column, y, epoch);

@@ -69,6 +69,31 @@ namespace llaminar2::deepseek4::cuda::held_panel
         return m.exponents[(column >> 7) * (Width / 128u) + (t < Width / 16u ? t >> 3 : 0u)];
     }
 
+    /**
+     * @brief Load inputs 16t .. 16t + 15 of thread t from global memory, 16 bytes at a time.
+     * Hundreds of blocks read the same 16 KB row as soon as it exists. With one load per value, as the compiler emits them for a float pointer, that took
+     * 3.3 us of the 5.7 us of a product with K = 4096 (two H100s, isolated). A row without the alignment of its vectors keeps the single loads.
+     */
+    __device__ __forceinline__ void loadInputs(const float *row, float (&v)[16])
+    {
+        const float *const from = row + 16u * thread();
+        if (!(reinterpret_cast<std::uintptr_t>(row) & 15u))
+        {
+#pragma unroll
+            for (unsigned i = 0; i < 4; ++i)
+            {
+                const float4 x = reinterpret_cast<const float4 *>(from)[i];
+                v[4u * i] = x.x;
+                v[4u * i + 1u] = x.y;
+                v[4u * i + 2u] = x.z;
+                v[4u * i + 3u] = x.w;
+            }
+            return;
+        }
+#pragma unroll
+        for (unsigned i = 0; i < 16; ++i) v[i] = from[i];
+    }
+
     /** @brief Round two FP32 values inside +-448 to E4M3. The first one goes to the lower byte. */
     __device__ __forceinline__ unsigned encodePair(float low, float high)
     {

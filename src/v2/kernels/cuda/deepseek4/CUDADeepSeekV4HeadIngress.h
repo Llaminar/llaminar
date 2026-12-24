@@ -36,6 +36,8 @@ namespace llaminar2::deepseek4::cuda
             std::uint64_t generation, NativeCoResidencyReservation reserve);
         /** @brief Submit the grid of the fixed decode or verifier rows, or counted prefill selector and its one work node. */
         void record(void *stream, std::uint64_t generation) const;
+        /** @return Whether a fixed decode row runs on 32 workers instead of the tiles of the general program. Same results. */
+        [[nodiscard]] bool spreadsOneRow() const noexcept;
     private:
         struct Impl;
         explicit HeadIngressProgram(std::shared_ptr<const Impl> impl) : impl_(std::move(impl)) {}

@@ -1,16 +1,18 @@
 # DeepSeek-V4 ordinary decode on two H100 NVLs — Dec 24
 
-Both [90% targets](DEEPSEEK_V4_ROOFLINE.md) remain open. Decode takes 4.96 ms per step, 40.1% of
+Both [90% targets](DEEPSEEK_V4_ROOFLINE.md) remain open. Decode takes 4.63 ms per step, 42.9% of
 the sustained bound for the bytes it now reads.
 
 ## FP8 projections on tensor cores (Dec 24)
 
-`d42e1887e` multiplies q_a, q_b, the index query, Wo-A and Wo-B on tensor cores in the decode flow: a block
-holds a 64 KB panel of codes before the input row exists, and each input is a sum of two E4M3 values.
-**Decode results change; prefill is byte-identical.** One round, two services per build, exclusive
-cards, another session compiling on the host: 5.104 (5.137, 5.072) → 4.964 (5.021, 4.906) ms/step,
-−2.75%. TTFT did not rise. The 1,152-answer panel passed, but it says little about decode:
-[evidence and limits](DEEPSEEK_V4.md#decode-projections-on-tensor-cores-2026-12-24).
+`d42e1887e` multiplies q_a, q_b, the index query, Wo-A and Wo-B on tensor cores: a block holds a
+64 KB panel of codes before the input row exists; each input is a sum of two E4M3 values.
+**Decode results change; prefill is byte-identical.** 5.104 → 4.964 ms/step (−2.75%).
+[Evidence and limits](DEEPSEEK_V4.md#decode-projections-on-tensor-cores-2026-12-24).
+
+Then, byte-identical: `0013d60df` loads panel rows 16 bytes at a time, 4.888 → 4.732 (−3.20%);
+`83ca6ec3f` spreads the [terminal head](DEEPSEEK_V4.md#terminal-head-of-a-decode-row-2026-12-24) over
+32 blocks, 4.715 → 4.633 (−1.75%). [Rejected trials](DEEPSEEK_V4.md#decode-bound-with-dependencies-2026-12-24).
 
 ## Decode dataflows with exact FP8 projections (Dec 23)
 
@@ -52,7 +54,7 @@ accesses, buffers shifted by 4 and 16 bytes; all 193 CUDA objects compile for sm
 Limits: with `--mtp-terminal-head-policy mirrored-full-vocabulary` the 16,384-row prefill graph no
 longer fits beside the planes (largest graph 4,096 rows, logits identical). Not measured: 2K, 64K,
 512-row timing. Movement: [timed, test not passed](DEEPSEEK_V4.md#expert-movement-on-mixed-placement-timed-2026-12-23).
-The step is now 2.75 ms above the 90% limit.
+The step is now 2.42 ms above the 90% limit.
 
 ## Where a step spends its time (Dec 23)
 
