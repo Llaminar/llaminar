@@ -108,18 +108,25 @@ __global__ __launch_bounds__(cuda_detail::kThreads) void packCommittedDSparkKVKe
 struct CountedBF16Work
 {
     static constexpr int kRows = 8, kColumns = 8, kChunk = 512; ///< Rows and columns of a block; reduction elements in shared memory at a time.
-    DSparkCommittedSuffixSource source;
+    DSparkCommittedRows rows;
     const std::uint16_t *weights;
     const float *input;
     float *output;
     int columns, reduction;
 };
 
+__device__ __forceinline__ int liveRows(const DSparkCommittedRows &rows)
+{
+    const int count = *rows.live;
+    if (count < 0 || count > rows.capacity) __trap();
+    return min(count, rows.pitch);
+}
+
 #if CUDART_VERSION >= 13000
 /** @brief Give the projection node one block per eight columns and eight live rows. */
-__global__ void prepareCommittedBF16Kernel(cudaGraphDeviceNode_t work, DSparkCommittedSuffixSource source, unsigned columnTiles)
+__global__ void prepareCommittedBF16Kernel(cudaGraphDeviceNode_t work, DSparkCommittedRows source, unsigned columnTiles)
 {
-    const auto rows = static_cast<unsigned>(liveSuffix(*source.liveRows, source));
+    const auto rows = static_cast<unsigned>(liveRows(source));
     const unsigned blocks = (rows + CountedBF16Work::kRows - 1u) / CountedBF16Work::kRows * columnTiles;
     if (cudaGraphKernelNodeSetEnabled(work, blocks != 0) != cudaSuccess || (blocks && cudaGraphKernelNodeSetGridDim(work, dim3(blocks)) != cudaSuccess)) __trap();
 }
@@ -133,7 +140,7 @@ __global__ __launch_bounds__(cuda_detail::kThreads) void projectCommittedBF16Ker
 {
     using W = CountedBF16Work;
     __shared__ float x[W::kRows][W::kChunk];
-    const int live = liveSuffix(*a.source.liveRows, a.source), tiles = a.columns / W::kColumns;
+    const int live = liveRows(a.rows), tiles = a.columns / W::kColumns;
     const int first = static_cast<int>(blockIdx.x) / tiles * W::kRows, rows = min(W::kRows, live - first);
     const int column = static_cast<int>(blockIdx.x) % tiles * W::kColumns + static_cast<int>(threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (rows <= 0) __trap();
@@ -265,22 +272,23 @@ void recordCUDADeepSeekV4DSparkCommittedSuffixKV(const DSparkCommittedSuffixKVAr
     recordContextPrimitive<false>(a.source, work, kernel, stream);
 }
 
-void recordCUDADeepSeekV4DSparkCommittedBF16(DSparkCommittedSuffixSource source, const DSparkCommittedBF16Projection &p, void *stream)
+void recordCUDADeepSeekV4DSparkCommittedBF16(DSparkCommittedRows rows, const DSparkCommittedBF16Projection &p, void *stream)
 {
     using W = CountedBF16Work;
-    const auto pitch = static_cast<std::size_t>(requireSource(source));
+    if (rows.capacity <= 0 || rows.pitch <= 0) throw std::invalid_argument("DeepSeek-V4 DSpark committed BF16 projection needs bounded rows");
+    const auto pitch = static_cast<std::size_t>(rows.pitch);
     if (p.columns <= 0 || p.columns % W::kColumns || p.reduction <= 0 || p.reduction % W::kChunk ||
         p.weights.size() != static_cast<std::size_t>(p.columns) * p.reduction || p.input.size() != pitch * p.reduction || p.output.size() != pitch * p.columns)
         throw std::invalid_argument("DeepSeek-V4 DSpark committed BF16 projection has another shape or incomplete operands");
     requireDisjoint(interval(p.output.data(), p.output.size_bytes(), alignof(float)),
         {interval(p.weights.data(), p.weights.size_bytes(), alignof(std::uint16_t)), interval(p.input.data(), p.input.size_bytes(), alignof(float)),
-         interval(source.liveRows, sizeof(int), alignof(int))});
+         interval(rows.live, sizeof(int), alignof(int))});
     const auto native = cuda_detail::explicitStream(stream);
 #if CUDART_VERSION >= 13000
-    CountedBF16Work args{source, p.weights.data(), p.input.data(), p.output.data(), p.columns, p.reduction};
+    CountedBF16Work args{rows, p.weights.data(), p.input.data(), p.output.data(), p.columns, p.reduction};
     auto columnTiles = static_cast<unsigned>(p.columns / W::kColumns);
     cudaGraphDeviceNode_t workNode{};
-    void *controlArgs[]{&workNode, &source, &columnTiles};
+    void *controlArgs[]{&workNode, &rows, &columnTiles};
     void *workArgs[]{&args};
     cudaKernelNodeParams control{};
     control.func = reinterpret_cast<void *>(prepareCommittedBF16Kernel);

@@ -360,10 +360,10 @@ TEST(CUDADeepSeekV4DSparkCountedSuffixContract, BF16ProjectionMatchesHostChainsF
         const auto stream = owner.stream;
         DeviceArray<std::uint16_t> weights(matrix.size());
         DeviceArray<float> input(rows.size()), output(expected.size() + 2u * guard);
-        DeviceArray<std::int32_t> live(1), positions(capacity);
+        DeviceArray<std::int32_t> live(1);
         weights.upload(matrix, stream);
         input.upload(rows, stream);
-        const DSparkCommittedSuffixSource source{live.data(), positions.data(), capacity, window, 4096};
+        const DSparkCommittedRows source{live.data(), capacity, window};
         CUDAGraphCapture graph(stream, 0);
         ASSERT_TRUE(graph.beginCapture());
         recordCUDADeepSeekV4DSparkCommittedBF16(source, {{weights.data(), matrix.size()}, {input.data(), rows.size()}, {output.data() + guard, expected.size()}, n, k}, stream);

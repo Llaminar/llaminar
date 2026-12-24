@@ -27,7 +27,7 @@
 #include "kernels/common/PreparedEmbeddingWeights.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4DSparkCommittedSuffix.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4NextNContext.h"
-#include "kernels/cuda/gemm/CUDADSparkCommittedQ8Projection.h"
+#include "models/deepseek4/DeepSeekV4CUDACommittedProjection.h"
 #include "tensors/TensorKernels.h"
 #include "transfer/TransferEngine.h"
 #endif
@@ -72,7 +72,6 @@ std::size_t proposalScratch(int vocab)
 }
 
 #ifdef HAVE_CUDA
-namespace backend = ::llaminar2::cuda;
 using Root = std::shared_ptr<TensorBase>;
 constexpr auto kQuant = GemmWorkspaceBuffers::QUANT_A;
 constexpr auto kScales = GemmWorkspaceBuffers::SCALES_A_BLOCKWISE;
@@ -82,20 +81,21 @@ constexpr char kLatent[] = "nextn.context.kv_rows";
 /** @brief Physical scratch of one counted append; the same quote serves admission and capture. */
 struct ContextFootprint
 {
-    int window, streams, processors;
-    std::size_t quantBytes, scaleBytes, partialBytes, latentBytes;
-    backend::DSparkCommittedQ8Geometry joint, kv;
+    int window, streams;
+    CommittedProjectionScratch scratch; ///< Extents only.
+    std::size_t latentBytes;
+    CommittedProjectionQuote joint, kv;
 
     [[nodiscard]] WorkspaceRequirements requirements() const
     {
         WorkspaceRequirements out;
-        for (const auto &[name, bytes] : {std::pair<const char *, std::size_t>{kQuant, quantBytes}, {kScales, scaleBytes},
-                 {kPartials, partialBytes}, {kLatent, latentBytes}})
+        for (const auto &[name, bytes] : {std::pair<const char *, std::size_t>{kQuant, scratch.quantBytes}, {kScales, scratch.scaleBytes},
+                 {kPartials, scratch.partialBytes}, {kLatent, latentBytes}})
             if (bytes) out.buffers.emplace_back(name, bytes);
         return out;
     }
-    /** @return Device-resized nodes: join, joint pack and contraction, mixer, read, KV pack, contraction and publication, carry. */
-    [[nodiscard]] std::size_t sites() const noexcept { return 8u + joint.contractionSites(); }
+    /** @return Device-resized nodes: join, mixer, read, KV projection and publication, carry, and what the formats of both matrices add. */
+    [[nodiscard]] std::size_t sites() const noexcept { return 6u + joint.packSites() + joint.rowSites() + kv.packSites(); }
 };
 
 /** @brief Derive the append's scratch from source formats and the observed device. */
@@ -105,19 +105,12 @@ ContextFootprint quoteContext(const DeepSeekV4DrafterManifest &m, DeviceId devic
     const auto &hardware = cudaHardwareMetadata().at(device.ordinal);
     require(hardware.sm_major >= 8 && hardware.sm_count > 0, "append requires tensor cores");
     const int window = m.window(), streams = window * m.block().hc, hidden = m.hidden(), dim = m.kvFormat().headDim;
-    const auto quote = [&](const GGUFTensorInfo &source, int n, int k, int rows) {
-        require(ggufToTensorType(source.type) == TensorType::Q8_0,
-            "the joint and KV projections must be Q8_0; export the drafter with --dense q8_0");
-        require(source.dimensions == std::vector<std::size_t>{static_cast<std::size_t>(n), static_cast<std::size_t>(k)},
-            "append projection has another shape");
-        return backend::DSparkCommittedQ8Schedule::quote(n, k, rows, hardware.sm_count);
-    };
-    const auto joint = quote(m.global(G::JointProjection).tensor, hidden, 2 * hidden, streams);
-    const auto kv = quote(m.stage(0, S::KV).tensor, dim, hidden, window);
-    const auto quant = static_cast<std::size_t>(streams) * 2u * hidden;
-    return {window, streams, hardware.sm_count, quant, quant / 32u * sizeof(float),
-        std::max(joint.partialElements, kv.partialElements) * sizeof(float),
-        static_cast<std::size_t>(window) * dim * sizeof(float), joint, kv};
+    ContextFootprint f{window, streams, {}, static_cast<std::size_t>(window) * dim * sizeof(float),
+        CommittedProjectionQuote::of(m.global(G::JointProjection).tensor, hidden, 2 * hidden, streams, hardware.sm_count),
+        CommittedProjectionQuote::of(m.stage(0, S::KV).tensor, dim, hidden, window, hardware.sm_count)};
+    f.scratch.include(f.joint);
+    f.scratch.include(f.kv);
+    return f;
 }
 
 /** @brief The target's embedding in its original representation. */
@@ -281,7 +274,7 @@ private:
     void *stream_ = nullptr;
 };
 
-/** @brief The counted append: a recorded stage that also owns Q8 projections and their serial scratch. */
+/** @brief The counted append: a recorded stage that also owns two projections and their serial scratch. */
 class ContextStage final : public RecordedStage, public IWorkspaceConsumer, public ICUDANativeArrivalCaptureStage
 {
 public:
@@ -289,8 +282,8 @@ public:
     struct Native
     {
         std::shared_ptr<const WorkspaceBufferLease> quant, scales, partials, latent;
-        std::optional<backend::DSparkCommittedQ8Schedule> joint, kv;
-        DeviceNativeQuantisedMatrixDesc jointMatrix{}, kvMatrix{};
+        std::optional<CommittedProjection> joint, kv;
+        CommittedProjectionScratch scratch;
     };
     ContextStage(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, Sealed operands, ContextFootprint footprint,
         std::shared_ptr<Native> native, std::function<void(void *)> record)
@@ -316,18 +309,13 @@ protected:
     {
         if (native_->joint) return;
         require(workspace_ && workspace_->id() && workspace_->isAllocated(), "append has no materialized workspace");
-        native_->quant = workspace_->retainBuffer(kQuant, 0, footprint_.quantBytes);
-        native_->scales = workspace_->retainBuffer(kScales, 0, footprint_.scaleBytes);
+        auto &s = native_->scratch = footprint_.scratch;
+        if (s.quantBytes) s.quant = static_cast<std::int8_t *>((native_->quant = workspace_->retainBuffer(kQuant, 0, s.quantBytes))->data());
+        if (s.scaleBytes) s.scales = static_cast<float *>((native_->scales = workspace_->retainBuffer(kScales, 0, s.scaleBytes))->data());
+        if (s.partialBytes) s.partials = static_cast<float *>((native_->partials = workspace_->retainBuffer(kPartials, 0, s.partialBytes))->data());
         native_->latent = workspace_->retainBuffer(kLatent, 0, footprint_.latentBytes);
-        if (footprint_.partialBytes) native_->partials = workspace_->retainBuffer(kPartials, 0, footprint_.partialBytes);
-        const auto resolve = [&](ITensorGemm &engine, DeviceNativeQuantisedMatrixDesc &matrix, int rows, const auto &quote) {
-            require(engine.inspectPreparedNativeQuantisedMatrixDesc(matrix), "append projection lost its prepared matrix");
-            auto schedule = backend::DSparkCommittedQ8Schedule::resolve(matrix, rows, footprint_.processors);
-            require(schedule.geometry() == quote, "prepared projection disagrees with its cold quote");
-            return schedule;
-        };
-        native_->kv.emplace(resolve(owner_->stageGemm(0, S::KV), native_->kvMatrix, footprint_.window, footprint_.kv));
-        native_->joint.emplace(resolve(owner_->globalGemm(G::JointProjection), native_->jointMatrix, footprint_.streams, footprint_.joint));
+        native_->kv.emplace(CommittedProjection::resolve(footprint_.kv, owner_->stageGemm(0, S::KV)));
+        native_->joint.emplace(CommittedProjection::resolve(footprint_.joint, owner_->globalGemm(G::JointProjection)));
     }
 
 private:
@@ -487,27 +475,16 @@ std::unique_ptr<IComputeStage> NextNCUDAGraph::makeContextStage(std::shared_ptr<
                    contextLimit = m.contextLimit(), width = static_cast<std::size_t>(g.hcWidth), hc = g.hc, ordinal = device.ordinal,
                    jointInput = cells<const float>(*joint), jointOutput = cells<float>(*input), kvInput = cells<const float>(*norm)](void *stream) {
         const auto &n = *scratch;
-        auto *quant = static_cast<std::int8_t *>(n.quant->data());
-        auto *scales = static_cast<float *>(n.scales->data());
-        const auto project = [&](const backend::DSparkCommittedQ8Rows &live, const DeviceNativeQuantisedMatrixDesc &matrix,
-                                 const float *a, float *out) {
-            const auto rowsPhysical = static_cast<std::size_t>(live.physicalRows());
-            backend::recordDSparkCommittedQ8Activation(live, {a, quant, scales, rowsPhysical * matrix.k, footprint.quantBytes,
-                footprint.scaleBytes / sizeof(float), matrix.k}, ordinal, stream);
-            return backend::DSparkCommittedQ8Contraction{matrix, quant, scales, out,
-                n.partials ? static_cast<float *>(n.partials->data()) : nullptr, footprint.quantBytes,
-                footprint.scaleBytes / sizeof(float), rowsPhysical * matrix.n, footprint.partialBytes / sizeof(float)};
-        };
         recordCUDANextNCommittedRows(committed, rows, hc, stream);
         recordCUDANextNJoin(join, stream);
-        const backend::DSparkCommittedQ8Rows streams(rows.counts + 1, footprint.streams, footprint.streams);
-        backend::recordDSparkCommittedQ8Contraction(streams, *n.joint, project(streams, n.jointMatrix, jointInput, jointOutput), ordinal, stream);
+        const CommittedProjectionRows streams{rows.counts + 1, footprint.streams, footprint.streams}, keys{rows.counts, window, window};
+        if (n.joint->quantized()) n.joint->recordPack(streams, jointInput, n.scratch, ordinal, stream);
+        n.joint->recordRows(streams, jointInput, n.scratch, jointOutput, ordinal, stream);
         recordCUDADeepSeekV4NextNContextRead(mixing, read, stream);
-        const backend::DSparkCommittedQ8Rows keys(rows.counts, window, window);
-        const auto tiles = backend::recordDSparkCommittedQ8Tiles(keys, *n.kv,
-            project(keys, n.kvMatrix, kvInput, static_cast<float *>(n.latent->data())), ordinal, stream);
+        if (n.kv->quantized()) n.kv->recordPack(keys, kvInput, n.scratch, ordinal, stream);
+        const auto tiles = n.kv->recordTiles(keys, kvInput, n.scratch, static_cast<float *>(n.latent->data()), ordinal, stream);
         recordCUDADeepSeekV4DSparkCommittedSuffixKV({{rows.counts, rows.positions, window, window, contextLimit}, format, rope, eps, kvGains,
-            {tiles.data, static_cast<std::size_t>(window) * n.kvMatrix.n * tiles.planes}, tiles.planes, records}, stream);
+            {tiles.data, static_cast<std::size_t>(window) * n.kv->columns() * tiles.planes}, tiles.planes, records}, stream);
         // The join above consumed the previous carry; only now may it be replaced.
         recordCUDANextNCarry(liveRows, capacity, join.residuals, carry, width, stream);
         (void)hidden;

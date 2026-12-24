@@ -36,6 +36,14 @@ struct DSparkCommittedSuffixSource
 void recordCUDADeepSeekV4DSparkCommittedFCNorm(DSparkCommittedSuffixSource source, std::span<const float> gain,
     std::span<float> projected, float eps, void *exactStream);
 
+/** @brief Rows of a counted projection. The live suffix has min(count, pitch) rows and begins at row zero. */
+struct DSparkCommittedRows
+{
+    const std::int32_t *live; ///< Device word with the count.
+    int capacity;             ///< Largest valid count.
+    int pitch;                ///< Rows that input and output hold.
+};
+
 /** @brief One BF16 matrix of the committed context, whole and in its original representation. */
 struct DSparkCommittedBF16Projection
 {
@@ -51,7 +59,7 @@ struct DSparkCommittedBF16Projection
  * @details A block computes eight columns for up to eight rows from weights that it loads once. The chains of a row do not depend on the
  * other rows, so a row has the same bits in a prefill chunk and among the accepted rows of a transaction.
  */
-void recordCUDADeepSeekV4DSparkCommittedBF16(DSparkCommittedSuffixSource source, const DSparkCommittedBF16Projection &projection, void *exactStream);
+void recordCUDADeepSeekV4DSparkCommittedBF16(DSparkCommittedRows rows, const DSparkCommittedBF16Projection &projection, void *exactStream);
 
 /** @brief Exact committed output interval and the native arithmetic policy of one draft stage. */
 struct DSparkCommittedSuffixKVArgs

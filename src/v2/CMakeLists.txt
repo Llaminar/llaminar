@@ -2322,6 +2322,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     models/deepseek4/DeepSeekV4DrafterWeightPlan.cpp
     models/deepseek4/DeepSeekV4PreparedDrafter.cpp
     models/deepseek4/DeepSeekV4DSparkCommittedContextGraph.cpp
+    models/deepseek4/DeepSeekV4CUDACommittedProjection.cpp
     models/deepseek4/DeepSeekV4DSparkCUDACommittedContext.cpp
     models/deepseek4/DeepSeekV4DSparkCUDADraftIngress.cpp
     models/deepseek4/DeepSeekV4DSparkCUDABlockAttention.cpp
