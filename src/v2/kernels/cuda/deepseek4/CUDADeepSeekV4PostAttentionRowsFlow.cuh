@@ -24,6 +24,8 @@ namespace
     {
         using namespace post_attention_flow;
         using Rows = decode_flow::PostAttentionRowsSchedule;
+        constexpr unsigned Dealt = EventCount; ///< Counts half tiles behind the first one of every worker. Cleared like the events.
+        static_assert(Dealt < flow::Signals::kEvents);
         static_assert(Rows::kGrid == Schedule::kGrid && Rows::kStripes == kStripes && Rows::kRouters == kRouters && Rows::kPackers == kPackers);
 
         /** @brief Shared memory of one block: the slab of the one-row program, and what must outlive the reuse of its unions. */
@@ -31,7 +33,7 @@ namespace
         {
             Slab slab;
             float sharedOut[Rows::kMaxRows][16]; ///< Shared Down of every row. The routed Down of the first row overwrites the panel that computed them.
-            unsigned job, row;                   ///< Next half tile of this block, then its row: parked here while the expert math needs every register.
+            unsigned job, row;                   ///< Half tile of this block and the number of the next one, then the row of Down: parked here while the expert math needs every register.
         };
         static_assert(sizeof(Scratch) <= decode_flow::kSharedBytes);
         /** @brief The activations of one row for routed Down. */
@@ -193,7 +195,9 @@ namespace
                 }
                 flow::Phase{banks[0].signals, parked(s, 1)}.arrive(SharedGates);
             }
-            // ---- routed Gate/Up: job j is half (j & 1) of tile (j >> 1) % kTiles of row j / kJobsPerRow
+            // ---- routed Gate/Up: job j is half (j & 1) of tile (j >> 1) % kTiles of row j / kJobsPerRow. The first job of a worker is its number, the
+            // others are dealt out in ascending order: stripes have more to do besides than routers. Who computes a tile does not change it, and an Up
+            // half only waits for a Gate half that was dealt out before it.
             if (stripeBlock || routerBlock)
             {
                 if (routerBlock) phase.await(Packed, kPackers * rows);
@@ -207,7 +211,12 @@ namespace
                         stageHidden(requestHidden(table[row]), s.early.expert);
                         learnWhere(banks[row], half >> 6, 1u, half & 1u, parked(s, 1), &s.own);
                     }
-                    const float own = halfTile(plane(s.own), (parkedJob(rs) % Rows::kJobsPerRow >> 1 & 31u) * 32u, s.early.expert, [](unsigned) {});
+                    unsigned next = 0u;
+                    const float own = halfTile(plane(s.own), (parkedJob(rs) % Rows::kJobsPerRow >> 1 & 31u) * 32u, s.early.expert, [&](unsigned batch) {
+                        // Take the next job meanwhile. Its number is there long before the first weights are.
+                        if (!batch && !threadIdx.x) next = atomicAdd(flow::Phase{banks[0].signals, parked(s, 1)}.counter(Dealt), 1u);
+                        if (batch == 1u && !threadIdx.x) rs.row = next;
+                    });
                     const unsigned done = parkedJob(rs), row = done / Rows::kJobsPerRow, half = done % Rows::kJobsPerRow, tag = parked(s, 1);
                     const unsigned tile = half >> 1, which = half & 1u, route = tile >> 5, first = (tile & 31u) * 32u;
                     if (t < 32u)
@@ -224,7 +233,7 @@ namespace
                     }
                     if (which) flow::Phase{banks[0].signals, tag}.arrive(Gates);
                     else __syncthreads();
-                    if (!t) rs.job = done + Rows::kWorkers;
+                    if (!t) rs.job = Rows::kWorkers + rs.row;
                     __syncthreads();
                     if (done < Rows::kWorkers && parked(s, 0) < Rows::kFirstRouter)
                     {

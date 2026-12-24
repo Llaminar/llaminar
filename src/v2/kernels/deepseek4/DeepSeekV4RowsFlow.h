@@ -42,7 +42,7 @@ namespace llaminar2::deepseek4::decode_flow
      *   routers   257 .. 342    hold the router rows and score every row
      *   singles   343 .. 390    per row: ranker, four packers, SwiGLU packer, coefficients, clerk
      *
-     * Stripes and routers are the workers of the routed half tiles: job j belongs to worker j % kWorkers.
+     * Stripes and routers are the workers of the routed half tiles. Worker j begins with job j and takes the others from a counter.
      */
     struct PostAttentionRowsSchedule
     {
