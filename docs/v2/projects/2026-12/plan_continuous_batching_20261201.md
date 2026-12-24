@@ -110,14 +110,14 @@ Rules for every step:
 | 2 | The pool correct on a real model, case 1 complete | Done but for the runs and gaps named in §1 |
 | 3 | Every CPU codec on the pool | Done, except the fixed arithmetic order below |
 | 4 | Hybrid, MTP and MoE state on the new system (CPU); case 2 | Done |
-| 5 | The pool on CUDA and ROCm | 5.0 written for CUDA, not run on a GPU yet |
+| 5 | The pool on CUDA and ROCm | **In work.** 5.0 passes on both vendors; the page layout is next |
 | 6 | More than one participant, rank and host | Done for tensor parallelism and pipeline stages on CPU ranks; the rest is open |
 | 7 | `oneshot`, chat and `benchmark` on the session; response custody | Done where `serve` has a pool; the rest with steps 5 and 6 |
 | 8 | Cutover: §3 emptied, defaults switched | Not started |
 | 9 | Qualification and economy | Not started |
 
-Order: the gaps of case 1 that need no other hardware are next. Steps 5 and 6
-follow and need the hardware named there, then step 8.
+Order: step 5 is next, on CUDA and ROCm. The open parts of step 6 and the gaps
+of case 1 follow, then step 8.
 
 ### Step 3: every CPU codec on the pool
 
@@ -154,8 +154,9 @@ pool.
   The rules of a step (grants, held requests, registered readers, storage
   completions, live work) are written once and run on host and device. On the
   host they hold under random traffic (`V2_Unit_PagedKVFeasibilityRules`). The
-  captured CUDA step compiles for `sm_121` and has to equal the host state byte
-  for byte (`V2_Integration_CUDAPagedKVFeasibility`); it has not run on a GPU.
+  captured CUDA step equals the host state byte for byte
+  (`V2_Integration_CUDAPagedKVFeasibility`): 11 of 11 runs on an RTX 3090
+  (`sm_86`, WSL2) at `9a6b9af28`.
   A HIP graph cannot change its launches. There the device plans the step and
   names the retained graph to submit in a ticket (§10.2), and lets that graph work
   once (`V2_Integration_ROCmPagedKVFeasibility`). Both use the same rules and
