@@ -606,6 +606,55 @@ responses returned the expected six IDs. Both CPU shards served all 43 layers. S
 demotions, 2,566,914,048 B of migration payload). This is a correctness and movement check, **not**
 a controlled estimate of net savings or a comparison to GPU-only throughput.
 
+### Decode projections on tensor cores (2026-12-24)
+
+`d42e1887e` changes the arithmetic of ordinary decode for the first time since the qualified baseline. The
+attention projections q_a, q_b, index query, Wo-A and Wo-B are stored as E4M3 codes with one power of
+two per block. The input row becomes a sum of two E4M3 values per element with one common power of
+two; weights are not rounded. Tensor cores multiply held 64 KB panels and add in FP32 in a fixed order.
+Matrices that exist only as BF16 keep their FP32 chains. Prefill is untouched.
+
+**Speed.** Order new, old, old, new; fresh exclusive services, UD-Q8_K_XL, TP2, 1M positions, MTP off:
+
+| Build | Decode ms/step | TTFT for 6 / 130 / 256 IDs, ms |
+|---|---:|---|
+| Scalar projections | 5.137, 5.072 (mean 5.104) | 2,052 / 2,669 / 3,351 and 2,048 / 2,671 / 3,360 |
+| Tensor cores | 5.021, 4.906 (mean 4.964, −2.75%) | 2,049 / 2,657 / 3,349 and 2,057 / 2,655 / 3,343 |
+
+The cards were exclusive, but another session compiled on the host during the round. `d42e1887e` also
+lets the idle half of each residual worker issue the mixer copies (same results). That part was not
+in this round; in one traced step it saved about 1%.
+
+**Accuracy, frozen 1,152-answer panel** (cold 32K prompts, greedy, one pass, rule fixed before):
+469 correct; the scalar build has 469, the three vLLM passes 475, 467 and 477. Paired difference
+−0.35 points, one-sided 95% lower bound −1.39, limit −2: **not inferior by the agreed rule**. The panel
+ran before the timing round, although the plan had the opposite order.
+
+**The panel can hardly see a decode change.** The median answer has 5 characters, and its first token
+comes from prefill, which did not change. 42 of 1,152 texts differ from the scalar build, and all 42
+are graded wrong in both builds. None of the 87 answers over 30 characters is graded correct.
+
+**Forced decode rows** (160 rows after five prompts of 2K to 64K; rows of one prompt are related, so
+this sample is small) test decode directly:
+
+| Compared | Mean KL | Top-1 equal |
+|---|---:|---:|
+| Scalar and two limbs (published) | 0.0155 | 95.0% |
+| Scalar and eight limbs (projection error 2e-7) | 0.0123 | 95.0% |
+| Eight limbs and two limbs | 0.0152 | 94.4% |
+
+- A nearly exact projection moves the logits almost as far: FP8 and FP4 activation steps, top-6
+  routing and the attention shortlist amplify any change of the last bits. The excess of two limbs is
+  +0.003 (95% interval −0.002 to +0.009).
+- The loss on the given continuation does not rise: 1.531 against 1.550 nats per token, difference
+  −0.019 (95% interval −0.052 to +0.015).
+- Prefill rows and every reset are byte-identical. In the 19-request check, 18 replies are the same
+  tokens as before; one 256-token reply differs from the third token on.
+- The published build gives the same vocabulary rows, bit for bit, as the build that ran the panel.
+  Kernel replays, the multi-row verifier replays and 2 CUDA + 2 CPU (static and dynamic, 56 completion
+  IDs each, equal to before; 172 / 172 pre and post nodes in decode, 1,118 / 1,118 in prefill) pass.
+- Not measured: quality of long generated texts, and any other model file.
+
 ### Expert movement on mixed placement, timed (2026-12-23)
 
 **Dynamic placement saved time in most pairs, but never passed the test set in advance.** Over four

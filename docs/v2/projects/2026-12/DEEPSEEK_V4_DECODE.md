@@ -1,11 +1,20 @@
-# DeepSeek-V4 ordinary decode on two H100 NVLs — Dec 23
+# DeepSeek-V4 ordinary decode on two H100 NVLs — Dec 24
 
-Both [90% targets](DEEPSEEK_V4_ROOFLINE.md) remain open. Decode takes 5.06 ms per step, 39.3% of
+Both [90% targets](DEEPSEEK_V4_ROOFLINE.md) remain open. Decode takes 4.96 ms per step, 40.1% of
 the sustained bound for the bytes it now reads.
+
+## FP8 projections on tensor cores (Dec 24)
+
+`d42e1887e` multiplies q_a, q_b, the index query, Wo-A and Wo-B on tensor cores in the decode flow: a block
+holds a 64 KB panel of codes before the input row exists, and each input is a sum of two E4M3 values.
+**Decode results change; prefill is byte-identical.** One round, two services per build, exclusive
+cards, another session compiling on the host: 5.104 (5.137, 5.072) → 4.964 (5.021, 4.906) ms/step,
+−2.75%. TTFT did not rise. The 1,152-answer panel passed, but it says little about decode:
+[evidence and limits](DEEPSEEK_V4.md#decode-projections-on-tensor-cores-2026-12-24).
 
 ## Decode dataflows with exact FP8 projections (Dec 23)
 
-Each layer still runs one pre-sum and one post grid per card. No arithmetic changed:
+Each layer still runs one pre-sum and one post grid per card. This step changed no arithmetic:
 
 - Both grids are dataflows: a block waits for the named results it needs instead of a whole-grid
   barrier, and the grids carry the FFN sum. The decode graphs have 98 to 100 nodes per card.
@@ -40,18 +49,14 @@ decode and 1,118 / 1,118 in prefill per card; both flows in an emulator that fau
 accesses, buffers shifted by 4 and 16 bytes; all 193 CUDA objects compile for sm_80, 86, 89, 90,
 120 and 121 without spills.
 
-Rejected: the same flows with the projections on tensor cores (each input as two E4M3 limbs).
-−2.9% in one round beside a compile, but decode mean KL 0.0155 and top-1 0.95 against Cache279
-on 160 frozen-history rows; rounding exchanges shortlist entries.
-
 Limits: with `--mtp-terminal-head-policy mirrored-full-vocabulary` the 16,384-row prefill graph no
 longer fits beside the planes (largest graph 4,096 rows, logits identical). Not measured: 2K, 64K,
 512-row timing. Movement: [timed, test not passed](DEEPSEEK_V4.md#expert-movement-on-mixed-placement-timed-2026-12-23).
-The step is 2.85 ms above the 90% limit.
+The step is now 2.75 ms above the 90% limit.
 
 ## Where a step spends its time (Dec 23)
 
-`72141030a` plus a diagnostic trace: thread zero of every block notes the GPU timer at each
+`72141030a` (scalar projections) plus a diagnostic trace: thread zero of every block notes the GPU timer at each
 arrival (+2.5%, never published). Medians per launch:
 
 | Grid | Per step | µs | Results ready, µs after launch |
@@ -71,10 +76,7 @@ The scalar FP8 projections on that chain (q_a, q_b, index query, Wo-A, Wo-B) tak
 
 Peer236 (`f30e1b318`) matched TC8 on [all 1,152 answers](DEEPSEEK_V4_ACCURACY.md). General216
 contracts ingress through Wo-B for [fixed TP](DEEPSEEK_V4.md#dense-tensor-parallel-partition)
-outside the Hopper specialization. Small FP32 peer sums issue both tagged 64-bit loads before
-checking either epoch and add in ascending rank order. The reduced-HC post path overlaps route
-selection, the remaining HC matrix and shared Gate/Up; its regional replay equals TC8 on 23 formats
-× four widths.
+outside the Hopper specialization.
 
 ## Exclusive Release timing
 
@@ -84,9 +86,7 @@ prompts; requests 1, 11 and 18 are uncached, the others restore the whole prompt
 the median two-ID decode time from the median 130-ID time and divide by 128.
 
 **Dec 22, `52804a963`**, four rounds, PerfStats unset: Cache279 (control) 10.754 ms/step
-(10.743–10.777), 26.12% of 2.8085 ms → 9.432 (9.415–9.446), 29.78%. The router block resolves the
-placement epoch once and publishes checked expert descriptors with the routes (alone 9.917); four
-projection loops issue all loads of a step before the first store (alone 10.260). No new arithmetic.
+(10.743–10.777), 26.12% of 2.8085 ms → 9.432 (9.415–9.446), 29.78%.
 
 Earlier: TC8 → Pairs1601 19.78 → 10.64 ms/token; [Dec 21 trials](DEEPSEEK_V4.md#tp2-candidate-comparisons-dec-21).
 
