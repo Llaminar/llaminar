@@ -1839,6 +1839,84 @@ TEST(PlanningCommunicationService, ProjectionOnlyTPSamplesItsActualHostScopes)
     }
 }
 
+/**
+ * @brief Models with host-eligible immutable row tables (e.g. PLE) must sample rank-local
+ *        GPU/host first-touch scopes even under explicit `--only-strategies single` or
+ *        whole-expert TP searches, without expanding into cross-rank host scopes or breaking
+ *        zero-overhead skipping on models without immutable tables.
+ */
+TEST(PlanningCommunicationService, SingleDeviceImmutableRowTableSamplesRankLocalHostScope)
+{
+    const auto cluster = communicationInventory();
+    constexpr std::array precision{PlanningAllreducePrecision::FP32};
+    for (const auto backend : {DeviceType::CUDA, DeviceType::ROCm})
+    {
+        SCOPED_TRACE(int(backend));
+        const AutomaticOrchestrationRequest single({.only_backends = {{backend}},
+            .only_strategies = {{OrchestrationStrategy::SingleDevice}}});
+        const AutomaticOrchestrationRequest tp_apportioned({.only_backends = {{backend}},
+            .only_strategies = {{OrchestrationStrategy::TensorParallel}}});
+
+        // Without immutable tables, single-device and apportioned TP keep hostDevice() empty.
+        const auto single_none = PlanningCommunicationSamplePlan::resolve(
+            cluster, single, 257, 31, precision,
+            RoutedExpertComputePolicy::Apportioned,
+            PlanningLocalTPMeasurementMode::NativeCollective,
+            PlanningHostTableScope::None);
+        EXPECT_TRUE(single_none.native().empty());
+        EXPECT_TRUE(single_none.mpi().empty());
+        EXPECT_TRUE(single_none.hostDevice().empty());
+
+        // With RankLocalImmutableTable, single-device samples ONLY rank-local GPU/host scopes
+        // (zero native multi-GPU collectives, zero MPI packets, zero cross-rank host scopes).
+        const auto single_ple = PlanningCommunicationSamplePlan::resolve(
+            cluster, single, 257, 31, precision,
+            RoutedExpertComputePolicy::Apportioned,
+            PlanningLocalTPMeasurementMode::NativeCollective,
+            PlanningHostTableScope::RankLocalImmutableTable);
+        EXPECT_TRUE(single_ple.native().empty());
+        EXPECT_TRUE(single_ple.mpi().empty());
+        ASSERT_FALSE(single_ple.hostDevice().empty());
+        EXPECT_NE(single_none.serialize(), single_ple.serialize());
+        for (const auto &sample : single_ple.hostDevice())
+        {
+            EXPECT_EQ(sample.device().type, backend);
+            EXPECT_EQ(sample.gpuRank(), sample.hostRank());
+            EXPECT_EQ(sample, PlanningHostDeviceRequest::fromInventory(
+                cluster, {sample.gpuRank(), sample.device()}, {sample.hostRank()}, 257 * 31 * sizeof(float)));
+        }
+
+        // Whole-expert TP with RankLocalImmutableTable also retains rank-local host scopes.
+        const auto tp_ple = PlanningCommunicationSamplePlan::resolve(
+            cluster, tp_apportioned, 257, 31, precision,
+            RoutedExpertComputePolicy::Apportioned,
+            PlanningLocalTPMeasurementMode::NativeCollective,
+            PlanningHostTableScope::RankLocalImmutableTable);
+        ASSERT_EQ(tp_ple.hostDevice().size(), single_ple.hostDevice().size());
+        for (size_t i = 0; i < tp_ple.hostDevice().size(); ++i)
+            EXPECT_EQ(tp_ple.hostDevice()[i], single_ple.hostDevice()[i]);
+
+        // Accepted receipts satisfy PlanningCommunicationCost::hostTransfer for MappedKernel PLE lookup.
+        const auto encoded = nativeReceipts(single_ple, cluster.world_size);
+        const auto observed = PlanningCommunicationService::acceptLocal(single_ple, cluster.world_size, borrow(encoded));
+        const PlanningCommunicationCost cost(cluster, observed.native, {}, observed.host_device);
+        const auto &first = single_ple.hostDevice().front();
+        const auto d2h = cost.hostTransfer(first.gpuRank(), first.device(), first.hostRank(),
+            PlanningHostTransferMechanism::MappedKernel, MappedTransferDirection::DeviceToHost, 64);
+        const auto h2d = cost.hostTransfer(first.gpuRank(), first.device(), first.hostRank(),
+            PlanningHostTransferMechanism::MappedKernel, MappedTransferDirection::HostToDevice, 4096);
+        EXPECT_GT(d2h.seconds, 0.0);
+        EXPECT_GT(h2d.seconds, 0.0);
+
+        // Invalid enum value must fail hard.
+        EXPECT_THROW(PlanningCommunicationSamplePlan::resolve(
+            cluster, single, 257, 31, precision,
+            RoutedExpertComputePolicy::Apportioned,
+            PlanningLocalTPMeasurementMode::NativeCollective,
+            static_cast<PlanningHostTableScope>(255)), std::invalid_argument);
+    }
+}
+
 TEST(PlanningWeightServiceModel, RejectsIncompleteDuplicateAndSubstitutedServiceFamilies)
 {
     PlanningGGUFFixture file;
