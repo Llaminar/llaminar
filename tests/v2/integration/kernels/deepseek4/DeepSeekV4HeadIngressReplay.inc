@@ -13,6 +13,8 @@ TEST_F(DeepSeekV4CUDAKernels, HeadIngressReplay)
         replayHeadIngress(role);
     // The width of the model: a fixed decode row takes the form for 32 workers.
     replayHeadIngress(HeadReplay::Original, 4096);
+    // The other half of the FFN arrives as packets, in the form for 32 workers and in the general program.
+    replayHeadIngress(HeadReplay::InlineSum, 4096);
 }
 
 /** @brief Compare both publication roles to the separate, already-summed
@@ -68,7 +70,8 @@ void DeepSeekV4CUDAKernels::replayHeadIngress(HeadReplay transport, int width)
         }
         return bytes;
     };
-    const bool direct = transport == HeadReplay::Direct, inlineRoute = transport != HeadReplay::Original;
+    const bool direct = transport == HeadReplay::Direct, inlineRoute = transport != HeadReplay::Original && transport != HeadReplay::InlineSum;
+    const bool packets = transport == HeadReplay::InlineSum;
     SCOPED_TRACE(static_cast<int>(transport));
     DeviceBuffer<float> slots(2 * routes.count), weights(2 * capacity), wire(routes.count);
     DeviceBuffer<int> owners(weights.count);
@@ -80,6 +83,19 @@ void DeepSeekV4CUDAKernels::replayHeadIngress(HeadReplay transport, int width)
     for (bool mapped : {false, true})
     {
         if (inlineRoute && !mapped) continue;
+        if (packets && mode != Mode::Decode) continue;
+        // With packets the second pass moves the mixer off its 16-byte boundary, which only the general program accepts.
+        const bool shifted = packets && mapped;
+        DeviceBuffer<float> moved(matrix.count + 1);
+        std::optional<ScriptedPeer> other;
+        if (packets)
+        {
+            std::vector<float> weightsBehind{poison};
+            const auto original = download(matrix);
+            weightsBehind.insert(weightsBehind.end(), original.begin(), original.end());
+            stage(moved, weightsBehind);
+            other.emplace(mapped ? 1 : 0, stream_);
+        }
         SCOPED_TRACE(static_cast<int>(mode));
         SCOPED_TRACE(mapped);
         const bool fixed = mode == Mode::Decode, compact = mode == Mode::Compact;
@@ -89,10 +105,16 @@ void DeepSeekV4CUDAKernels::replayHeadIngress(HeadReplay transport, int width)
             .rows = fixed ? llaminar2::DeviceRowRange::fullyActive(1) : llaminar2::DeviceRowRange::deviceCounted(cap, live.data),
             .prior = {{extent, copies, width, mapped ? shared.data : combined.data, post.data, comb.data, trunk.data,
                 trunk.data}, mapped ? routes.data : nullptr},
-            .mixer = {Projection{Projection::Encoding::FP32, matrix.data, copies, stride}, mixes.data, copies},
+            .mixer = {Projection{Projection::Encoding::FP32, shifted ? moved.data + 1 : matrix.data, copies, stride}, mixes.data, copies},
             .read = {.extent = compact ? RowExtent{1, nullptr} : extent, .hc = copies, .hidden = width, .head = true,
                 .trunk = trunk.data, .mixes = mixes.data, .scale = scale.data, .base = base.data, .gain = gain.data,
                 .output = output.data}, .selectedLength = compact ? length.data : nullptr};
+        if (packets)
+        {
+            binding.prior.write.block = shared.data;
+            binding.prior.routed = nullptr;
+            binding.prior.sum = other->binding();
+        }
         const int root = fixed ? 0 : 1;
         const bool producer = direct ? ordinal == root : transport == HeadReplay::MappedRoot;
         if (inlineRoute)
@@ -141,7 +163,7 @@ void DeepSeekV4CUDAKernels::replayHeadIngress(HeadReplay transport, int width)
             EXPECT_THROW((void)prepare(bad), std::invalid_argument);
         }
         auto program = prepare(binding);
-        EXPECT_EQ(program.spreadsOneRow(), fixed && width == 4096);
+        EXPECT_EQ(program.spreadsOneRow(), fixed && width == 4096 && !shifted);
         EXPECT_THROW(program.record(nullptr, 7), std::invalid_argument);
         EXPECT_THROW(program.record(stream_, 8), std::invalid_argument);
         llaminar2::CUDAGraphCapture graph(stream_, ordinal);
@@ -219,7 +241,9 @@ void DeepSeekV4CUDAKernels::replayHeadIngress(HeadReplay transport, int width)
 #endif
                 epoch += rows != 0;
             }
+            if (packets) other->deliver({contributions.begin(), contributions.begin() + width});
             ASSERT_TRUE(graph.launch());
+            if (packets) ASSERT_TRUE(other->retired());
             const auto actual = snapshot();
             if (inlineRoute)
             {

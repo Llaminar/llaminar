@@ -174,7 +174,7 @@ protected:
     void replayFixedPreSum(DecodeAttentionLayout layout);
     void replayHopperPost(bool flow);
 #endif
-    enum class HeadReplay { Original, MappedRoot, MappedReceiver, Direct };
+    enum class HeadReplay { Original, MappedRoot, MappedReceiver, Direct, InlineSum };
     void replayHeadIngress(HeadReplay transport, int width = 256);
     enum class PackedPostReplay { Arithmetic, JoinedGrid, PortablePreSum, PublishedVerifier };
 
