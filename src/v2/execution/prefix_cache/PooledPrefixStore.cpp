@@ -346,6 +346,7 @@ struct PooledPrefixStore::Job
     enum class Kind { Write, Suspend, Read, Erase, Touch, Look, Drop } kind = Kind::Erase;
     /** @return Whether poll() runs a handler for it. */
     bool transfers() const noexcept { return kind == Kind::Write || kind == Kind::Suspend || kind == Kind::Read; }
+    std::uint64_t number = 0; ///< Of a transfer.
     std::uint32_t entry = 0;
     StoredPrompt prompt; ///< Write: complete. Touch: only the retention fields.
     StoredExtentRef manifest;
@@ -380,7 +381,7 @@ PooledPrefixStore::PooledPrefixStore(Config config)
     : directory_(std::move(config.directory)), producer_(config.producer), layout_(config.layout),
       slot_bytes_((config.page_bytes + kBlock - 1) / kBlock * kBlock), slots_(slotCount(config.quota, config.page_bytes)),
       free_slots_(std::make_shared<std::vector<std::uint32_t>>()), wakeup_(std::move(config.wakeup)),
-      look_interval_(config.look_interval)
+      look_interval_(config.look_interval), ranks_(config.ranks)
 {
     if (directory_.empty()) throw std::invalid_argument("The prefix cache needs a directory for its disk tier");
     if (!slots_)
@@ -388,8 +389,11 @@ PooledPrefixStore::PooledPrefixStore(Config config)
             " bytes cannot hold one KV page of " + std::to_string(config.page_bytes) + " bytes and its index");
     chooseFile();
     adopt();
-    inspectNeighbours();
-    installNeighbours();
+    if (!ranks_)
+    {
+        inspectNeighbours();
+        installNeighbours();
+    }
     // Disk work must progress beside a rank master that is bound to one core.
     const ScopedOpenMPPartitionAffinity worker_affinity;
     worker_ = std::thread([this] { run(); });
@@ -460,6 +464,11 @@ void PooledPrefixStore::chooseFile()
     }
     if (!file_) throw std::invalid_argument("The prefix cache directory " + directory_ + " holds the files of 64 other servers");
     path_ = file_->path;
+    if (ranks_) // Free space decides what the ranks do, so nothing that only one of them knows may take some.
+        for (const auto &path : storeFiles(directory_))
+            if (const PrefixStoreFile file(::open(path.c_str(), O_RDWR | O_CLOEXEC), path);
+                path != path_ && file.fd >= 0 && ::flock(file.fd, LOCK_EX | LOCK_NB) == 0)
+                (void)::unlink(path.c_str());
 }
 
 void PooledPrefixStore::adopt()
@@ -734,7 +743,12 @@ void PooledPrefixStore::submit(std::unique_ptr<Job> job)
 {
     {
         std::lock_guard lock(mutex_);
-        in_flight_ += job->transfers();
+        if (job->transfers())
+        {
+            ++in_flight_;
+            job->number = next_transfer_++;
+            pending_.insert(pending_.end(), job->number);
+        }
         (job->kind == Job::Kind::Read ? reads_ : writes_).push_back(std::move(job));
     }
     changed_.notify_all();
@@ -743,7 +757,7 @@ void PooledPrefixStore::submit(std::unique_ptr<Job> job)
 void PooledPrefixStore::lookAround()
 {
     const auto now = std::chrono::steady_clock::now();
-    if (looking_ || (looked_ != std::chrono::steady_clock::time_point{} && now - looked_ < look_interval_)) return;
+    if (ranks_ || looking_ || (looked_ != std::chrono::steady_clock::time_point{} && now - looked_ < look_interval_)) return;
     looking_ = true;
     looked_ = now;
     auto job = std::make_unique<Job>();
@@ -786,16 +800,50 @@ bool PooledPrefixStore::dropAbandonedFile()
     return true;
 }
 
-std::size_t PooledPrefixStore::poll()
+std::vector<std::uint64_t> PooledPrefixStore::finished() const
 {
-    std::deque<std::unique_ptr<Job>> finished;
+    std::lock_guard lock(mutex_);
+    std::vector<std::uint64_t> transfers;
+    for (const auto &job : finished_) transfers.push_back(job->number);
+    return transfers;
+}
+
+std::size_t PooledPrefixStore::poll(const std::vector<std::uint64_t> &transfers)
+{
+    std::vector<std::unique_ptr<Job>> finished;
     bool looked = false;
     {
-        std::lock_guard lock(mutex_);
-        finished.swap(finished_);
+        std::unique_lock lock(mutex_);
+        for (const auto number : transfers)
+        {
+            if (!pending_.erase(number)) throw std::logic_error("The prefix store has no transfer " + std::to_string(number));
+            auto at = finished_.end();
+            changed_.wait(lock, [&] {
+                at = std::find_if(finished_.begin(), finished_.end(), [&](const auto &job) { return job->number == number; });
+                return at != finished_.end();
+            });
+            finished.push_back(std::move(*at));
+            finished_.erase(at);
+        }
         looked = look_finished_;
     }
     if (looked) installNeighbours();
+    if (ranks_ && !finished.empty())
+    {
+        std::vector<std::uint8_t> failed;
+        for (const auto &job : finished) failed.push_back(!job->outcome.ok());
+        ranks_->worst(failed);
+        for (std::size_t i = 0; i < finished.size(); ++i)
+            if (auto &job = *finished[i]; failed[i] && job.outcome.ok())
+            {
+                job.outcome.error = "the same transfer failed on another rank";
+                if (job.kind != Job::Kind::Write) continue;
+                auto removal = std::make_unique<Job>(); // Here the prompt is visible already.
+                removal->kind = Job::Kind::Erase;
+                removal->entry = job.entry;
+                submit(std::move(removal));
+            }
+    }
     for (auto &job : finished)
     {
         if (job->kind == Job::Kind::Write && !job->outcome.ok()) free_entries_.push_back(job->entry);

@@ -112,6 +112,7 @@ std::optional<PagedKVInstancePlan> planPagedKVInstance(
     };
     const auto max_indexed_frames = (CPUFP32PagedKVTableGeometry::kMaximumDescriptorCapacity - 4) / 2;
     auto largest = std::min(pool_geometry.frames, max_indexed_frames);
+    if (policy.max_frames) largest = std::min(largest, policy.max_frames);
     auto smallest = pool_geometry.max_pages_per_request;
     if (smallest > largest || !price(smallest)) return std::nullopt;
     while (smallest < largest)
@@ -151,6 +152,7 @@ struct PackedCPUServingInputs
     int seats, context;
     const ServingPageContent &content;
     CPUStoragePlacement placement;
+    std::size_t max_frames = 0; ///< Of the main history.
 };
 
 /**
@@ -185,10 +187,12 @@ std::optional<PackedCPUServingRolePlans> planPackedCPUServingRoles(const PackedC
             .request_records = 2 * count + 2,
             .forward_workspaces = PagedKVForwardWorkspacePlan{
                 .seats = count, .max_rows = std::min(in.context, in.geometry.chunk_tokens),
-                .heads = in.content.heads, .dimension = in.content.dimension,
+                .heads = role == PagedKVPageRole::Shifted && in.content.shifted_heads ? in.content.shifted_heads : in.content.heads,
+                .dimension = in.content.dimension,
             },
             .format = in.content.format,
             .role = role,
+            .max_frames = role == PagedKVPageRole::Main ? in.max_frames : 0,
         };
     };
     const auto context_blocks = 1 + static_cast<std::size_t>(in.context - 1) / page_tokens;
@@ -299,13 +303,15 @@ std::optional<PackedCPUServingRolePlans> planPackedCPUServingRoles(const PackedC
 } // namespace
 
 ServingPageContent ServingPageContent::attention(int layers, int shifted_layers, int heads, int dimension,
-    KVStorageFormat format, std::optional<KVPageSection> index)
+    KVStorageFormat format, std::optional<KVPageSection> index, int shifted_heads)
 {
     if (layers <= 0 || shifted_layers < 0)
         throw std::invalid_argument("Serving pages need at least one attention layer");
+    if (!shifted_heads) shifted_heads = heads;
     const auto section = KVNativeStorageLayout::forCPUPages(format, heads, dimension).page().section();
-    ServingPageContent content{.shifted = std::vector(static_cast<std::size_t>(shifted_layers), section),
-        .heads = heads, .dimension = dimension, .format = format};
+    const auto shifted = KVNativeStorageLayout::forCPUPages(format, shifted_heads, dimension).page().section();
+    ServingPageContent content{.shifted = std::vector(static_cast<std::size_t>(shifted_layers), shifted),
+        .heads = heads, .dimension = dimension, .shifted_heads = shifted_heads, .format = format};
     for (int layer = 0; layer < layers; ++layer)
     {
         content.main.push_back(section);
@@ -316,8 +322,8 @@ ServingPageContent ServingPageContent::attention(int layers, int shifted_layers,
 
 std::optional<PackedCPUServingRolePlans> planPackedCPUServing(
     const PhysicalMemoryBOM &mandatory, const PagedKVTierLimits &config, const ServingGeometry &geometry,
-    int seats, int context, const ServingPageContent &content, CPUStoragePlacement placement)
+    int seats, int context, const ServingPageContent &content, CPUStoragePlacement placement, std::size_t max_frames)
 {
-    return planPackedCPUServingRoles({mandatory, config, geometry, seats, context, content, placement});
+    return planPackedCPUServingRoles({mandatory, config, geometry, seats, context, content, placement, max_frames});
 }
 } // namespace llaminar2

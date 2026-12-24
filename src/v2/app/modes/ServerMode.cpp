@@ -895,10 +895,10 @@ namespace llaminar2
             const int batch_capacity = resolved_capacity->residentSlots();
             // A runner with seats runs N requests together. Without them it
             // still serves one request after the other, and N > 1 is refused.
-            const bool seats = !mpi_coordinated && runner->servingBatchCapacity() >= batch_capacity;
+            const bool seats = runner->servingBatchUnsupportedReason().empty() &&
+                runner->servingBatchCapacity() >= batch_capacity;
             const std::string no_seats = seats ? std::string{}
-                : mpi_coordinated ? "multi-rank continuous batching is not implemented yet"
-                : runner->servingBatchCapacity() > 0
+                : runner->servingBatchUnsupportedReason().empty()
                     ? "the runner admitted " + std::to_string(runner->servingBatchCapacity()) + " concurrent requests"
                     : runner->servingBatchUnsupportedReason();
             if (batch_capacity > 1 && !seats)

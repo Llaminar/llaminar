@@ -6,8 +6,10 @@
  * paged pool whose seats are the serving slots. It is a serving-only owner:
  * ordinary single-request execution keeps the ring cache.
  *
- * The route requires HTTP serving on one original CPU participant and a graph
- * that binds serving pages for both append and attention. Routed experts (MoE)
+ * The route requires serving on one original CPU participant per rank and a
+ * graph that binds serving pages for both append and attention. With tensor
+ * parallelism over MPI ranks every rank has a pool for its own shard of the KV,
+ * and all of them make the same decisions (ServingRanks.h). Routed experts (MoE)
  * take the pool on that participant: every expert is resident there and its
  * placement is instance state that no seat, page or prefix carries; an
  * ExpertOverlay placement plan is not a single participant. A
@@ -37,6 +39,7 @@
 #include <cctype>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace llaminar2
 {
@@ -52,8 +55,12 @@ namespace llaminar2
     {
         /** Whether the process serves HTTP requests (continuous batching). */
         bool serving = false;
-        /** Exactly one original, non-retained CPU participant on one rank. */
+        /** One original, non-retained CPU participant on every rank that runs the model. */
         bool single_cpu_participant = false;
+        /** Ranks among which tensor parallelism splits that participant's model. */
+        int ranks = 1;
+        /** With more than one rank: what the ranks cannot do together yet, or empty. */
+        std::string_view unsharded_feature = {};
         /** GGUF architecture whose graph owns KV append and attention. */
         std::string_view architecture;
     };
@@ -75,16 +82,19 @@ namespace llaminar2
      */
     inline PackedCPUServingSelection resolvePackedCPUServingRoute(const PackedCPUServingFacts &facts)
     {
-        const char *ring_reason = nullptr;
+        std::string ring_reason;
         if (!facts.serving)
             ring_reason = "the packed pool belongs to serving sessions; this command drives the runner directly";
         else if (!facts.single_cpu_participant)
             ring_reason = "the packed pool requires one original, non-retained CPU continuation participant";
+        else if (facts.ranks > 1 && !facts.unsharded_feature.empty())
+            ring_reason = "continuous batching over " + std::to_string(facts.ranks) + " ranks does not support " +
+                          std::string(facts.unsharded_feature) + " yet";
         else if (!modelCapabilitiesOf(facts.architecture).packed_cpu_kv)
             return {PackedCPUServingRoute::Ring,
                     "the " + std::string(facts.architecture) + " graph does not bind packed CPU KV pages"};
-        if (ring_reason != nullptr)
-            return {PackedCPUServingRoute::Ring, ring_reason};
+        if (!ring_reason.empty())
+            return {PackedCPUServingRoute::Ring, std::move(ring_reason)};
         return {PackedCPUServingRoute::Packed, {}};
     }
 
@@ -134,10 +144,12 @@ namespace llaminar2
      * default directory must never share an extent namespace: one instance
      * owns exactly the directory named by its model artifact identity, codec
      * and KV geometry, and teardown retires only its own typed extents.
-     * With MTP a page also holds the predictor's history.
+     * With MTP a page also holds the predictor's history. With tensor
+     * parallelism every rank has a directory for its shard.
      */
     inline std::string packedCPUServingDiskSubdirectory(std::string_view model_identity,
-        ActivationPrecision codec, int layers, int kv_heads, int head_dim, int page_tokens, bool mtp = false)
+        ActivationPrecision codec, int layers, int kv_heads, int head_dim, int page_tokens, bool mtp = false,
+        int shard = 0, int shards = 1)
     {
         std::string codec_name = activationPrecisionToString(codec);
         for (auto &c : codec_name)
@@ -145,7 +157,8 @@ namespace llaminar2
         return "pooled-kv." + std::string(model_identity) + "." +
                codec_name + ".l" + std::to_string(layers) +
                ".h" + std::to_string(kv_heads) + ".d" + std::to_string(head_dim) +
-               ".p" + std::to_string(page_tokens) + (mtp ? ".mtp" : "");
+               ".p" + std::to_string(page_tokens) + (mtp ? ".mtp" : "") +
+               (shards > 1 ? ".r" + std::to_string(shard) + "of" + std::to_string(shards) : "");
     }
 
     /**

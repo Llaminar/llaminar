@@ -22809,6 +22809,21 @@ add_v2_test(V2_Integration_ContinuousBatchingCPU
     LABELS "V2;Integration;Serving;ContinuousBatching;CPU"
     FIXTURES_REQUIRED V2_Models)
 
+# Continuous batching over tensor-parallel CPU ranks: the ranks decide alike, and the
+# answers equal those of the same ranks over a ring cache. The test writes its tiny model.
+add_executable(v2_integration_serving_over_ranks
+    integration/serving/Test__ServingOverRanks.cpp
+    integration/mpi_gtest_main.cpp)
+target_include_directories(v2_integration_serving_over_ranks PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(v2_integration_serving_over_ranks llaminar2_core v2_test_utils GTest::gtest MPI::MPI_CXX)
+foreach(_ranks 2 3)
+    add_v2_test(V2_Integration_ServingOverRanks_${_ranks}
+        COMMAND $<TARGET_FILE:v2_integration_serving_over_ranks>
+        LABELS "V2;Integration;ProductionTestPreflight;Serving;ContinuousBatching;Pooled;CPU;DeviceFree;MPI;Regression"
+        MPI_PROCS ${_ranks} NO_MODELS TIMEOUT 600)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ServingOverRanks_${_ranks})
+endforeach()
+
 # Packed CPU serving boundaries require real model weights and native NUMA.
 # Keep these separate from the ordinary CPU integration registration above.
 add_v2_test(V2_Integration_PooledContinuousBatchingE2E

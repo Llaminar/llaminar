@@ -327,6 +327,8 @@ namespace llaminar2
         runner_cfg.pp_stage_config = pp_cfg;
         runner_cfg.tp_ctx = global_tp_ctx.get();
         runner_cfg.tp_device_index = tp_device_index;
+        runner_cfg.packed_cpu_serving_kv = ctx.packed_cpu_serving_kv;
+        if (runner_cfg.packed_cpu_serving_kv) runner_cfg.prefix_cache.enabled = false; // The pool keeps the prefixes.
         auto weight_context = makeStageWeightContext(entry_action, pp_cfg, ctx.prepared_weight_store);
         runner_cfg.prepared_weight_store = weight_context->prepared_store;
 

@@ -195,6 +195,9 @@ public:
     /** @return Whether the frames of a planned step are free. @param error Set when they are not. */
     bool hasRoom(const std::vector<int> &slots, const std::vector<std::vector<int>> &rows, std::string &error) const;
 
+    /** @return A digest of what later decisions depend on: free frames, seats and kept prompts. */
+    std::uint64_t fingerprint() const;
+
     /** @return Requests served at the same time. */
     int slots() const noexcept { return slots_; }
     /** @return The slot's open seat, else null. */

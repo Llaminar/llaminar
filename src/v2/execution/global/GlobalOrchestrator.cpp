@@ -2508,6 +2508,76 @@ namespace llaminar2
         return config_.vocab_size;
     }
 
+    IInferenceRunner *GlobalOrchestrator::servingStage() const
+    {
+        return config_.topology.stages.size() == 1 ? const_cast<StageRunnerRegistry &>(stage_runners_).defaultRunner() : nullptr;
+    }
+
+    std::string GlobalOrchestrator::servingRowsUnsupportedReason() const
+    {
+        const auto *stage = servingStage();
+        return stage ? stage->servingRowsUnsupportedReason()
+                     : "continuous batching over several pipeline stages is not implemented yet";
+    }
+
+    int GlobalOrchestrator::batch_size() const
+    {
+        const auto *stage = servingStage();
+        return stage && stage->servingRowsUnsupportedReason().empty() ? stage->batch_size() : 1;
+    }
+
+    std::string GlobalOrchestrator::servingRowError() const
+    {
+        const auto *stage = servingStage();
+        return stage ? stage->servingRowError() : std::string{};
+    }
+
+    bool GlobalOrchestrator::forwardServingRows(const std::vector<int> &slots, const std::vector<std::vector<int>> &rows)
+    {
+        auto *stage = servingStage();
+        return stage && stage->forwardServingRows(slots, rows);
+    }
+
+    const float *GlobalOrchestrator::servingRowLogits(int row) const
+    {
+        const auto *stage = servingStage();
+        return stage ? stage->servingRowLogits(row) : nullptr;
+    }
+
+    bool GlobalOrchestrator::resetServingRow(int slot)
+    {
+        auto *stage = servingStage();
+        return stage && stage->resetServingRow(slot);
+    }
+
+    void GlobalOrchestrator::setPooledServingGroup(const std::vector<PooledKVBlockForward *> &bindings)
+    {
+        if (auto *stage = servingStage()) stage->setPooledServingGroup(bindings);
+    }
+
+    void GlobalOrchestrator::setPooledServingBinding(PooledKVBlockForward *binding)
+    {
+        if (auto *stage = servingStage()) stage->setPooledServingBinding(binding);
+    }
+
+    bool GlobalOrchestrator::declareServingWorkspace(const std::vector<PooledKVBlockForward *> &seats, PooledKVBlockForward *shifted)
+    {
+        auto *stage = servingStage();
+        return stage && stage->declareServingWorkspace(seats, shifted);
+    }
+
+    IServingSeatState *GlobalOrchestrator::servingSeatState()
+    {
+        auto *stage = servingStage();
+        return stage ? stage->servingSeatState() : nullptr;
+    }
+
+    IServingMTPExecutor *GlobalOrchestrator::servingMTPExecutor()
+    {
+        auto *stage = servingStage();
+        return stage ? stage->servingMTPExecutor() : nullptr;
+    }
+
     void GlobalOrchestrator::clear_cache()
     {
         stage_runners_.clearCacheAll();

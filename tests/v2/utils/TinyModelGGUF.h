@@ -193,6 +193,104 @@ namespace llaminar2::test
 
     inline constexpr int kTinyVocabulary = 30720;
 
+    /** @brief Qwen3: dense attention and FFN layers whose heads and widths divide among one, two, three or six participants. */
+    inline void writeTinyQwen3(const std::string &path)
+    {
+        constexpr int kWidth = 192, kHeads = 12, kKVHeads = 6, kHeadDim = 32, kDense = 576, kLayers = 4;
+        TinyGGUF model("qwen3");
+        model.number("tokenizer.ggml.token_count", std::uint32_t(kTinyVocabulary));
+        for (const auto &[key, value] : std::vector<std::pair<std::string, std::uint32_t>>{
+                 {"block_count", kLayers}, {"context_length", 4096}, {"embedding_length", kWidth}, {"feed_forward_length", kDense},
+                 {"attention.head_count", kHeads}, {"attention.head_count_kv", kKVHeads},
+                 {"attention.key_length", kHeadDim}, {"attention.value_length", kHeadDim}})
+            model.set(key, value);
+        model.set("attention.layer_norm_rms_epsilon", 1e-6f);
+        model.set("rope.freq_base", 1e6f);
+        model.matrix("token_embd.weight", {kTinyVocabulary, kWidth}, std::sqrt(float{kWidth}));
+        model.norm("output_norm.weight", kWidth);
+        model.matrix("output.weight", {kTinyVocabulary, kWidth}, 4.0f);
+        for (int layer = 0; layer < kLayers; ++layer)
+        {
+            const std::string block = "blk." + std::to_string(layer) + ".";
+            model.norm(block + "attn_norm.weight", kWidth);
+            model.matrix(block + "attn_q.weight", {kHeads * kHeadDim, kWidth});
+            model.matrix(block + "attn_k.weight", {kKVHeads * kHeadDim, kWidth});
+            model.matrix(block + "attn_v.weight", {kKVHeads * kHeadDim, kWidth});
+            model.matrix(block + "attn_output.weight", {kWidth, kHeads * kHeadDim});
+            model.norm(block + "attn_q_norm.weight", kHeadDim);
+            model.norm(block + "attn_k_norm.weight", kHeadDim);
+            model.norm(block + "ffn_norm.weight", kWidth);
+            model.matrix(block + "ffn_gate.weight", {kDense, kWidth});
+            model.matrix(block + "ffn_up.weight", {kDense, kWidth});
+            model.matrix(block + "ffn_down.weight", {kWidth, kDense});
+        }
+        model.write(path);
+    }
+
+    /**
+     * @brief Qwen3.5: gated delta nets with an attention layer after every two of them, an MTP
+     * predictor, and the token embedding as its head. Everything divides among one, two, three or
+     * six participants. All layers change their input little, so predictor and model often agree.
+     */
+    inline void writeTinyQwen35(const std::string &path)
+    {
+        constexpr int kWidth = 192, kHeads = 6, kKVHeads = 6, kHeadDim = 64, kDense = 576, kMainLayers = 6;
+        constexpr int kStateHeads = 6, kKey = 64, kValue = 64;
+        constexpr float kChange = 0.1f;
+        const std::vector<bool> recurrent{true, true, false, true, true, false, false};
+        TinyGGUF model("qwen35");
+        model.number("tokenizer.ggml.token_count", std::uint32_t(kTinyVocabulary));
+        for (const auto &[key, value] : std::vector<std::pair<std::string, std::uint32_t>>{
+                 {"block_count", kMainLayers + 1}, {"context_length", 4096}, {"embedding_length", kWidth},
+                 {"feed_forward_length", kDense}, {"attention.head_count", kHeads}, {"attention.head_count_kv", kKVHeads},
+                 {"attention.key_length", kHeadDim}, {"attention.value_length", kHeadDim}, {"nextn_predict_layers", 1},
+                 {"ssm.conv_kernel", 4}, {"ssm.state_size", kKey}, {"ssm.group_count", kStateHeads},
+                 {"ssm.time_step_rank", kStateHeads}, {"ssm.inner_size", kStateHeads * kValue},
+                 {"full_attention_interval", 3}, {"rope.dimension_count", kHeadDim / 4}})
+            model.set(key, value);
+        model.set("attention.layer_norm_rms_epsilon", 1e-6f);
+        model.set("rope.freq_base", 1e7f);
+        model.set("rope.dimension_sections", std::vector<std::int32_t>{3, 3, 2, 0});
+        model.set("attention.recurrent_layers", recurrent);
+        model.matrix("token_embd.weight", {kTinyVocabulary, kWidth}, 4.0f);
+        model.norm("output_norm.weight", kWidth);
+        for (int layer = 0; layer <= kMainLayers; ++layer)
+        {
+            const std::string block = "blk." + std::to_string(layer) + ".";
+            if (layer == kMainLayers)
+            {
+                model.identity(block + "nextn.eh_proj.weight", kWidth, 2 * kWidth);
+                for (const char *name : {"enorm", "hnorm", "shared_head_norm"}) model.norm(block + "nextn." + name + ".weight", kWidth);
+            }
+            model.norm(block + "attn_norm.weight", kWidth);
+            if (recurrent[static_cast<std::size_t>(layer)])
+            {
+                constexpr int kKeys = kStateHeads * kKey, kValues = kStateHeads * kValue;
+                model.matrix(block + "attn_qkv_gate.weight", {2 * kKeys + 2 * kValues, kWidth});
+                model.matrix(block + "ssm_beta_alpha.weight", {2 * kStateHeads, kWidth});
+                model.control(block + "ssm_conv1d.weight", {2 * kKeys + kValues, 4});
+                model.values(block + "ssm_a", {kStateHeads}, -0.5f, 0.1f); // Negative: the state decays.
+                model.values(block + "ssm_dt.bias", {kStateHeads}, 0.0f, 0.5f);
+                model.norm(block + "ssm_norm.weight", kValue);
+                model.matrix(block + "ssm_out.weight", {kWidth, kValues}, kChange);
+            }
+            else
+            {
+                model.matrix(block + "attn_q.weight", {2 * kHeads * kHeadDim, kWidth}); // The query and its gate.
+                model.matrix(block + "attn_k.weight", {kKVHeads * kHeadDim, kWidth});
+                model.matrix(block + "attn_v.weight", {kKVHeads * kHeadDim, kWidth});
+                model.matrix(block + "attn_output.weight", {kWidth, kHeads * kHeadDim}, kChange);
+                model.norm(block + "attn_q_norm.weight", kHeadDim);
+                model.norm(block + "attn_k_norm.weight", kHeadDim);
+            }
+            model.norm(block + "post_attention_norm.weight", kWidth);
+            model.matrix(block + "ffn_gate.weight", {kDense, kWidth});
+            model.matrix(block + "ffn_up.weight", {kDense, kWidth});
+            model.matrix(block + "ffn_down.weight", {kWidth, kDense}, kChange);
+        }
+        model.write(path);
+    }
+
     /**
      * @brief NemoChonk: gated delta product and sparse attention layers in turn, each
      * with a dense FFN, routed experts or no FFN, and a residual of three streams.

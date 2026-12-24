@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <exception>
 #include <set>
 #include <stdexcept>
 #include <utility>
@@ -108,7 +109,7 @@ void PooledPrefixCache::bindTelemetry(std::shared_ptr<PrefixCacheTierTelemetry> 
 }
 
 void PooledPrefixCache::bindDisk(const PooledDiskTier &tier, std::uint64_t producer, std::function<void()> wakeup,
-    std::chrono::milliseconds look_interval)
+    std::chrono::milliseconds look_interval, IPrefixRanks *ranks)
 {
     if (!entries_.empty() || store_) throw std::logic_error("The disk tier binds once, before the first prompt");
     const auto &seat = histories_.seat(0);
@@ -124,16 +125,30 @@ void PooledPrefixCache::bindDisk(const PooledDiskTier &tier, std::uint64_t produ
         const auto seats = recurrent_->seats().layoutIdentity();
         layout.insert(layout.end(), seats.begin(), seats.end());
     }
-    store_ = std::make_unique<PooledPrefixStore>(PooledPrefixStore::Config{
-        .directory = tier.directory,
-        .quota = tier.quota_bytes,
-        .page_bytes = histories_.frameBytes(),
-        .producer = producer,
-        .layout = hashPrefixBytes(layout.data(), layout.size() * sizeof(layout.front())),
-        .wakeup = std::move(wakeup),
-        .look_interval = look_interval,
-    });
+    std::exception_ptr refusal;
+    try
+    {
+        store_ = std::make_unique<PooledPrefixStore>(PooledPrefixStore::Config{
+            .directory = tier.directory,
+            .quota = tier.quota_bytes,
+            .page_bytes = histories_.frameBytes(),
+            .producer = producer,
+            .layout = hashPrefixBytes(layout.data(), layout.size() * sizeof(layout.front())),
+            .wakeup = std::move(wakeup),
+            .look_interval = look_interval,
+            .ranks = ranks,
+        });
+    }
+    catch (...)
+    {
+        refusal = std::current_exception();
+    }
+    std::uint8_t refused = refusal != nullptr;
+    if (ranks) ranks->worst({&refused, 1}); // The others would wait for a rank that stops here.
+    if (refusal) std::rethrow_exception(refusal);
+    if (refused) throw std::invalid_argument("another rank cannot use the disk tier of its prefix cache");
     auto found = store_->takeFound();
+    if (ranks) keepCommon(found, *ranks);
     // Least recently used first: the retention order continues where the earlier server left it.
     const auto excess = found.size() - std::min(found.size(), capacity_);
     for (std::size_t i = 0; i < found.size(); ++i)
@@ -141,6 +156,32 @@ void PooledPrefixCache::bindDisk(const PooledDiskTier &tier, std::uint64_t produ
         else adopt(std::move(found[i]));
     syncShared();
     publishOccupancy();
+}
+
+void PooledPrefixCache::keepCommon(std::vector<PooledPrefixStore::Found> &found, IPrefixRanks &ranks)
+{
+    std::map<std::uint64_t, PooledPrefixStore::Found> own;
+    std::vector<std::uint64_t> keys;
+    for (auto &each : found)
+    {
+        const auto &prompt = store_->prompt(each.entry);
+        std::vector<std::uint64_t> words{hashPrefixBytes(each.tokens.data(), each.tokens.size() * sizeof(each.tokens.front())),
+            prompt.used_seconds, static_cast<std::uint64_t>(prompt.intent.cls), prompt.intent.priority_seconds,
+            prompt.pages.size(), prompt.terminal != nullptr};
+        for (const auto &checkpoint : prompt.checkpoints) words.push_back(static_cast<std::uint64_t>(checkpoint.tokens));
+        const auto key = hashPrefixBytes(words.data(), words.size() * sizeof(words.front()));
+        const auto entry = each.entry;
+        if (own.try_emplace(key, std::move(each)).second) keys.push_back(key);
+        else store_->erase(entry);
+    }
+    found.clear();
+    for (const auto key : ranks.common(keys))
+        if (auto node = own.extract(key)) found.push_back(std::move(node.mapped()));
+    for (const auto &[key, lost] : own) store_->erase(lost.entry);
+    // Prompts can share pages on one rank and not on another, when their files come from different servers.
+    if (ranks.agree(store_->freeSlots())) return;
+    for (const auto &each : found) store_->erase(each.entry);
+    found.clear();
 }
 
 void PooledPrefixCache::adopt(PooledPrefixStore::Found found)
@@ -972,14 +1013,12 @@ void PooledPrefixCache::persist()
         {
             auto *entry = this->entry(key->entry_id);
             if (!entry || entry->onDisk() || entry->saving || entry->unsavable || !save(*entry) || entry->saving) break;
-            wait(); // Another write brings some of its pages.
-            (void)poll();
+            store_->settle(); // Another write brings some of its pages.
+            syncShared();
         }
-    while (busy())
-    {
-        wait();
-        (void)poll();
-    }
+    store_->settle();
+    syncShared();
+    publishOccupancy();
     LOG_INFO("[PooledPrefixCache] " << stored() - before << " of " << entries_.size()
         << " cached prompts were only in RAM and are on disk now");
 }
@@ -1161,10 +1200,10 @@ bool PooledPrefixCache::reserveDisk(std::size_t pages)
     return store_->reserve(pages);
 }
 
-bool PooledPrefixCache::poll()
+bool PooledPrefixCache::poll(const std::vector<std::uint64_t> &transfers)
 {
     if (!store_) return false;
-    const bool finished = store_->poll();
+    const bool finished = store_->poll(transfers);
     syncShared();
     if (!finished) return false;
     publishOccupancy();

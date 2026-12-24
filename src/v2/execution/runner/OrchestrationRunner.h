@@ -31,6 +31,7 @@
 
 #include "execution/serving/ServingSession.h"
 #include "execution/serving/PooledServingSlotOwner.h"
+#include "execution/serving/ServingRanks.h"
 #include "execution/serving/CPUServingMTPState.h"
 #include "../../models/ModelGenerationPolicy.h"
 
@@ -319,6 +320,15 @@ namespace llaminar2
                                std::shared_ptr<PhysicalMemorySuballocationLease> decision_storage,
                                std::function<void()> wakeup) override;
         bool setupPooledServing(int capacity, std::function<void()> wakeup, std::string &error);
+        /** @return Whether the pages of a serving pool are spread over several ranks. */
+        bool servesOverRanks() const noexcept { return mpi_ctx_ && mpi_ctx_->world_size() > 1; }
+        /** @brief Every rank: open its pool, and tell the others whether that worked. */
+        bool openServingRank(int capacity, std::function<void()> wakeup, std::string &error);
+        /** @return The depth policy of MTP rounds on the pool, or empty without MTP. The rows add the executor. */
+        std::optional<ServingMTPBinding> servingMTPBinding() const;
+        /** @brief Begin the session over an opened pool. */
+        bool openServingSession(IServingRowExecutor &rows, int capacity,
+                                std::shared_ptr<PhysicalMemorySuballocationLease> decision_storage);
 
         /**
          * @brief Resolve the serving page and prefill chunk from existing settings.
@@ -543,6 +553,9 @@ namespace llaminar2
             SET_STOP_TOKENS = 8,     ///< Install request stop policy (followed by count + token IDs)
             SET_MTP_REQUEST_POLICY = 9, ///< Select an admitted retained MTP lane
             YIELD_RETAINED_RUNNER = 10, ///< Return from the loop without retiring model state
+            SERVING_OPEN = 11,       ///< Open a pool for continuous batching (followed by its seats)
+            SERVING_OPERATION = 12,  ///< One operation of the session (followed by word count + words)
+            SERVING_CLOSE = 13,      ///< Release that pool
             SHUTDOWN = 99            ///< Exit the worker loop
         };
 
@@ -2378,6 +2391,10 @@ namespace llaminar2
          * of runner_ through serving_rows_adapter_.
          */
         std::unique_ptr<IServingRowExecutor> serving_rows_adapter_;
+        std::uint64_t serving_seconds_ = 0; ///< With several ranks: the time of the operation they carry out.
+        std::unique_ptr<IServingRankLink> serving_link_;
+        std::unique_ptr<ServingRankLeader> serving_leader_;     ///< On the session's rank.
+        std::unique_ptr<ServingRankFollower> serving_follower_; ///< On every other rank.
         std::unique_ptr<IServingSession> serving_session_;
         /// Why this CPU participant keeps a ring cache instead of the paged pool; empty with the pool.
         std::string no_paged_pool_reason_;

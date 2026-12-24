@@ -196,6 +196,20 @@ TEST(PagedKVTierConfig, IneligibleFactsSelectTheRing)
     EXPECT_TRUE(selectsRing(facts));
 }
 
+/** @test Several ranks take the pool for what they can do together, and name what they cannot. */
+TEST(PagedKVTierConfig, RanksTakeThePoolForWhatTheyShare)
+{
+    auto facts = eligibleServing();
+    facts.ranks = 3;
+    EXPECT_TRUE(resolvePackedCPUServingRoute(facts).packed());
+    facts.unsharded_feature = "MTP";
+    const auto refused = resolvePackedCPUServingRoute(facts);
+    EXPECT_FALSE(refused.packed());
+    EXPECT_NE(refused.ring_reason.find("over 3 ranks does not support MTP"), std::string::npos) << refused.ring_reason;
+    facts.ranks = 1;
+    EXPECT_TRUE(resolvePackedCPUServingRoute(facts).packed()) << "one rank can do it";
+}
+
 /** @test The graph of a model decides, and nothing else about the model: recurrent
  * layers, routed experts, MTP and prefix reuse all work on the pool. */
 TEST(PagedKVTierConfig, OnlyGraphsWithPooledAppendAndAttentionAdmitPages)

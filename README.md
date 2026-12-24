@@ -446,10 +446,10 @@ By default the server runs one request at a time. `--parallel N` runs N
 requests at the same time with continuous batching. Up to 32 more requests
 wait in arrival order (or are still being delivered); beyond that the server
 answers HTTP 503. N is exact: if the system cannot run N requests at once,
-startup fails instead of serializing. Supported single-CPU runners use
-continuous batching even at `--parallel 1`. Every other runner, including GPU
-and multi-rank configurations, runs its requests one after another and rejects
-larger values. `/stats` names the mode of the server.
+startup fails instead of serializing. A server on one CPU, and one whose model
+tensor parallelism splits among CPU ranks, uses continuous batching even at
+`--parallel 1`. Every other runner, including GPU and pipeline-parallel
+configurations, runs its requests one after another and rejects larger values. `/stats` names the mode of the server.
 
 On a single CPU participant the server keeps the KV cache of all requests in one
 shared paged pool instead of a separate cache per request. This choice follows
@@ -457,8 +457,15 @@ from the topology and model alone, and holds for every supported model family,
 with MTP and with image prompts. A cached prefix with an image is reused only for
 the same image, and an image must fit in one prompt chunk
 (`--prefill-max-bucket-size`). With MTP the pool also holds the predictor's
-history of every request; both are cached, shared and moved together. The
-prefix-cache flags size that pool:
+history of every request; both are cached, shared and moved together.
+
+With tensor parallelism over CPU ranks every rank has such a pool for its part of
+the attention heads, and a subdirectory of its own on disk. The budgets below are
+per rank, and all ranks use the smallest pool that any of them can hold. Models
+with routed experts, DeepSeek-V4, NemoChonk and `qwen4exp` do not run this way yet:
+their requests run one after another. No server of several ranks takes image prompts.
+
+The prefix-cache flags size the pool:
 
 | Flag | Meaning |
 |---|---|
@@ -1388,9 +1395,9 @@ Models with complete MTP weights use dynamic MTP by default. Add `--no-mtp` to
 measure ordinary decoding and save a separate result for comparison.
 
 `--parallel N` runs the prompt in N requests at the same time and reports their
-tokens together. On a single CPU participant this measures the same continuous
-batching as the server. Other runners support it with MTP only and stop with an
-error otherwise.
+tokens together. On one CPU, and on tensor-parallel CPU ranks, this measures the
+same continuous batching as the server. Other runners support it with MTP only and
+stop with an error otherwise.
 
 ### Read the numbers
 

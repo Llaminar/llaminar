@@ -5,10 +5,13 @@
 
 #include "OrchestrationRunnerInternal.h"
 #include "execution/serving/SingleRequestSession.h"
+#include "planning/ServingPoolAgreement.h"
 #include "models/deepseek4/DeepSeekV4DSparkBlockPlan.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
 #include <chrono>
+#include <numeric>
+#include <set>
 #include "utils/DebugEnv.h"
 #include "utils/Logger.h"
 
@@ -1764,6 +1767,8 @@ namespace llaminar2
          * command broadcast, which would mismatch Barrier against Bcast and
          * deadlock teardown after an otherwise successful request.
          */
+        // A session over all ranks needs them to end. Its owner may live longer than the command loop.
+        if (serving_leader_) endServingBatch();
         LOG_DEBUG("[MPI] Coordinated root rank "
                   << mpi_coordinated_root_rank_
                   << " publishing SHUTDOWN before the collective maintenance drain");
@@ -2283,6 +2288,38 @@ namespace llaminar2
                 break;
             }
 
+            case MPICommand::SERVING_OPEN:
+            {
+                int32_t capacity = 0;
+                mpi_ctx_->broadcast_int32(&capacity, 1, mpi_coordinated_root_rank_);
+                if (std::string error; !openServingRank(capacity, {}, error))
+                    LOG_ERROR("[MPIWorkerLoop] rank " << mpi_ctx_->rank() << " cannot serve: " << error);
+                break;
+            }
+
+            case MPICommand::SERVING_OPERATION:
+            {
+                int32_t count = 0;
+                mpi_ctx_->broadcast_int32(&count, 1, mpi_coordinated_root_rank_);
+                std::vector<int32_t> words(static_cast<std::size_t>(std::max(count, 0)));
+                mpi_ctx_->broadcast_int32(words.data(), words.size(), mpi_coordinated_root_rank_);
+                if (!serving_follower_)
+                    terminateFailedMPIWorkerCommand("SERVING_OPERATION", "this rank has no open serving pool");
+                try
+                {
+                    serving_follower_->run(words);
+                }
+                catch (const std::exception &error)
+                {
+                    terminateFailedMPIWorkerCommand("SERVING_OPERATION", error.what());
+                }
+                break;
+            }
+
+            case MPICommand::SERVING_CLOSE:
+                releasePooledServing();
+                break;
+
             case MPICommand::YIELD_RETAINED_RUNNER:
             {
                 if (!mtpRequestPolicyTransitionIsIdle())
@@ -2364,8 +2401,8 @@ namespace llaminar2
     {
         if (!initialization_lifecycle_.readyForInference() || !runner_)
             return "the runner is not ready for inference";
-        if (mpi_ctx_ && mpi_ctx_->world_size() > 1)
-            return "multi-rank continuous batching is not implemented yet";
+        if (servesOverRanks() && !admitted_packed_serving_kv_)
+            return no_paged_pool_reason_.empty() ? "continuous batching over these ranks is not implemented yet" : no_paged_pool_reason_;
         return no_paged_pool_reason_.empty() ? runner_->servingRowsUnsupportedReason() : no_paged_pool_reason_;
     }
 
@@ -2427,6 +2464,74 @@ namespace llaminar2
             PooledServingSlotOwner &pooled_;
             std::string error_;
             bool refused_before_submission_ = false;
+        };
+
+        /** @brief How the ranks of a session reach each other: worker commands and one gather. */
+        class MPIServingRankLink final : public IServingRankLink
+        {
+        public:
+            /**
+             * @param announce Tells the other ranks that an operation follows.
+             * @param abandon Ends all ranks; does not return.
+             */
+            MPIServingRankLink(const IMPIContext &ranks, int leader, std::function<void()> announce,
+                               std::function<void(const std::string &)> abandon)
+                : ranks_(ranks), leader_(leader), announce_(std::move(announce)), abandon_(std::move(abandon)) {}
+            void publish(std::span<const std::int32_t> operation) override
+            {
+                announce_();
+                auto count = static_cast<std::int32_t>(operation.size());
+                ranks_.broadcast_int32(&count, 1, leader_);
+                words_.assign(operation.begin(), operation.end());
+                ranks_.broadcast_int32(words_.data(), words_.size(), leader_);
+            }
+            bool agree(std::uint64_t value) override
+            {
+                std::vector<std::uint64_t> all(static_cast<std::size_t>(ranks_.world_size()));
+                ranks_.allgather_bytes(&value, all.data(), sizeof(value));
+                return std::all_of(all.begin(), all.end(), [&](auto other) { return other == value; });
+            }
+            void share(std::span<std::int32_t> words) override { ranks_.broadcast_int32(words.data(), words.size(), leader_); }
+            void worst(std::span<std::uint8_t> codes) override
+            {
+                std::vector<std::uint8_t> all(codes.size() * static_cast<std::size_t>(ranks_.world_size()));
+                ranks_.allgather_bytes(codes.data(), all.data(), codes.size());
+                for (std::size_t i = 0; i < all.size(); ++i)
+                    codes[i % codes.size()] = std::max(codes[i % codes.size()], all[i]);
+            }
+            std::vector<std::uint64_t> common(std::span<const std::uint64_t> values) override
+            {
+                const auto ranks = static_cast<std::size_t>(ranks_.world_size());
+                const int own = static_cast<int>(values.size_bytes());
+                std::vector<int> sizes(ranks), starts(ranks);
+                ranks_.allgather_bytes(&own, sizes.data(), sizeof(own));
+                std::exclusive_scan(sizes.begin(), sizes.end(), starts.begin(), 0);
+                std::vector<std::uint64_t> all(static_cast<std::size_t>(starts.back() + sizes.back()) / sizeof(std::uint64_t));
+                ranks_.allgatherv_bytes(values.data(), own, all.data(), sizes.data(), starts.data());
+                std::vector<std::set<std::uint64_t>> known;
+                for (std::size_t rank = 0; rank < ranks; ++rank)
+                {
+                    const auto *first = all.data() + static_cast<std::size_t>(starts[rank]) / sizeof(std::uint64_t);
+                    known.emplace_back(first, first + static_cast<std::size_t>(sizes[rank]) / sizeof(std::uint64_t));
+                }
+                all.resize(static_cast<std::size_t>(sizes.front()) / sizeof(std::uint64_t));
+                std::erase_if(all, [&](auto value) {
+                    return std::any_of(known.begin(), known.end(), [&](const auto &rank) { return !rank.contains(value); });
+                });
+                return all;
+            }
+            [[noreturn]] void abandon(const std::string &reason) override
+            {
+                abandon_(reason);
+                std::abort();
+            }
+
+        private:
+            const IMPIContext &ranks_;
+            const int leader_;
+            std::function<void()> announce_;
+            std::function<void(const std::string &)> abandon_;
+            std::vector<std::int32_t> words_;
         };
 
         /** @brief The session's row-execution seam over the inference runner. */
@@ -2538,6 +2643,17 @@ namespace llaminar2
 
     bool OrchestrationRunner::setupPooledServing(int capacity, std::function<void()> wakeup, std::string &error)
     {
+        // Everything up to the disk tier can fail on one rank alone. The others then stop here too.
+        struct Together
+        {
+            const IMPIContext *ranks;
+            bool all()
+            {
+                const auto *asked = std::exchange(ranks, nullptr);
+                return !asked || agreeWithAllRanks(*asked, true);
+            }
+            ~Together() { if (ranks) (void)agreeWithAllRanks(*ranks, false); }
+        } together{servesOverRanks() ? mpi_ctx_.get() : nullptr};
         const auto &packed = admitted_packed_serving_kv_;
         if (!packed || !runner_ || !packed->forward_workspaces || !physical_memory_authority_)
         {
@@ -2587,7 +2703,9 @@ namespace llaminar2
                 static_cast<std::size_t>(capacity) + packed->idle_prefixes,
                 plan_.runtime.prefix_cache.enabled ? PooledPrefixReuse::Enabled
                                                    : PooledPrefixReuse::Disabled,
-                shifted.get());
+                shifted.get(),
+                servesOverRanks() ? PooledPrefixCache::Clock([this] { return serving_seconds_; })
+                                  : PooledPrefixCache::Clock(PooledPrefixCache::wallSeconds));
             if (mtp_state) slots->bindMTP(*mtp_state);
             const auto &prefix = plan_.runtime.prefix_cache;
             if (prefix.enabled && prefix.terminal_state == PrefixCacheTerminalStateMode::On)
@@ -2605,11 +2723,17 @@ namespace llaminar2
             if (seat_state && prefix.enabled)
                 slots->bindRecurrent(*seat_state, packed->recurrent_checkpoint_images,
                     runner_->primaryDeviceId(), physical_memory_authority_);
+            if (!together.all())
+            {
+                error = "another rank could not open its KV pool (see its error)";
+                return false;
+            }
             if (prefix.enabled)
             {
                 slots->cache().bindTelemetry(pooled_ram_telemetry_, pooled_disk_telemetry_);
                 if (packed->disk)
-                    slots->cache().bindDisk(*packed->disk, prefixProducerIdentity(), std::move(wakeup));
+                    slots->cache().bindDisk(*packed->disk, prefixProducerIdentity(), std::move(wakeup),
+                        std::chrono::seconds(1), serving_link_.get());
             }
             if (mtp_state && !runner_->servingMTPExecutor()->bindServingMTP(slots.get(), mtp_state.get()))
             {
@@ -2637,6 +2761,46 @@ namespace llaminar2
         }
     }
 
+    std::optional<ServingMTPBinding> OrchestrationRunner::servingMTPBinding() const
+    {
+        if (!pooled_mtp_state_) return std::nullopt;
+        // Pooled MTP rounds use the request depth policy of the admitted
+        // continuation (backend and model class bound as for scalar MTP).
+        return ServingMTPBinding{
+            .executor = nullptr,
+            .depth_policy = resolveMTPDepthPolicyConfig(resolveMTPRequestDepthPolicyContext(
+                plan_.runtime.mtp, runner_->primaryDeviceId(), model_ctx_.get())),
+            .configured_draft_tokens = plan_.runtime.mtp.draft_tokens,
+        };
+    }
+
+    bool OrchestrationRunner::openServingRank(int capacity, std::function<void()> wakeup, std::string &error)
+    {
+        runner_->clear_cache();
+        serving_link_ = std::make_unique<MPIServingRankLink>(*mpi_ctx_, mpi_coordinated_root_rank_,
+            [this] { broadcastCommand(MPICommand::SERVING_OPERATION); },
+            [this](const std::string &reason) { terminateFailedMPIWorkerCommand("SERVING_OPERATION", reason); });
+        bool open = setupPooledServing(capacity, std::move(wakeup), error);
+        if (!agreeWithAllRanks(*mpi_ctx_, open))
+        {
+            if (open) error = "another rank could not open its KV pool (see its error)";
+            open = false;
+        }
+        if (!open)
+        {
+            releasePooledServing();
+            return false;
+        }
+        serving_rows_adapter_ = std::make_unique<InferenceRunnerServingRows>(*runner_, *pooled_slots_, servingMTPBinding());
+        const ServingRankState own{.rows = serving_rows_adapter_.get(), .seats = pooled_slots_.get(),
+            .pool = pooled_slots_.get(), .seconds = &serving_seconds_, .vocab = vocabSize()};
+        if (mpi_ctx_->rank() == mpi_coordinated_root_rank_)
+            serving_leader_ = std::make_unique<ServingRankLeader>(own, *serving_link_, PooledPrefixCache::wallSeconds);
+        else
+            serving_follower_ = std::make_unique<ServingRankFollower>(own, *serving_link_);
+        return true;
+    }
+
     bool OrchestrationRunner::beginServingBatch(
         int capacity, std::shared_ptr<PhysicalMemorySuballocationLease> decision_storage,
         std::function<void()> wakeup)
@@ -2658,27 +2822,35 @@ namespace llaminar2
             serving_session_ = std::make_unique<SingleRequestSession>(*this, context, kServingWaitingRequests);
             return true;
         }
+        std::string error;
+        if (servesOverRanks())
+        {
+            if (!mpi_coordinated_mode_ || mpi_ctx_->rank() != mpi_coordinated_root_rank_)
+                return setError("Serving over several ranks starts on the rank that the others follow");
+            broadcastCommand(MPICommand::SERVING_OPEN);
+            int32_t seats = capacity;
+            mpi_ctx_->broadcast_int32(&seats, 1, mpi_coordinated_root_rank_);
+            if (!openServingRank(capacity, std::move(wakeup), error))
+                return setError(error);
+            return openServingSession(*serving_leader_, capacity, std::move(decision_storage));
+        }
         // Every slot starts empty; the scalar request path is retired for the
         // session's lifetime because the slots own all live sequence state.
         runner_->clear_cache();
-        std::string error;
         // The physical owner comes first. The session borrows one adapter
         // that retains the exact owner pointer for the whole serving lifetime.
         if (!setupPooledServing(capacity, std::move(wakeup), error))
             return setError(error);
-        // Pooled MTP rounds use the request depth policy of the admitted
-        // continuation (backend and model class bound as for scalar MTP).
-        std::optional<ServingMTPBinding> mtp_binding;
-        if (pooled_mtp_state_)
-            mtp_binding = ServingMTPBinding{
-                .executor = nullptr,
-                .depth_policy = resolveMTPDepthPolicyConfig(resolveMTPRequestDepthPolicyContext(
-                    plan_.runtime.mtp, runner_->primaryDeviceId(), model_ctx_.get())),
-                .configured_draft_tokens = plan_.runtime.mtp.draft_tokens,
-            };
         serving_rows_adapter_ = std::make_unique<InferenceRunnerServingRows>(
-            *runner_, *pooled_slots_, std::move(mtp_binding));
-        auto session = std::make_unique<ServingSession>(*serving_rows_adapter_, context,
+            *runner_, *pooled_slots_, servingMTPBinding());
+        return openServingSession(*serving_rows_adapter_, capacity, std::move(decision_storage));
+    }
+
+    bool OrchestrationRunner::openServingSession(IServingRowExecutor &rows, int capacity,
+        std::shared_ptr<PhysicalMemorySuballocationLease> decision_storage)
+    {
+        const int context = plan_.runtime.max_seq_len > 0 ? plan_.runtime.max_seq_len : config_.max_seq_len;
+        auto session = std::make_unique<ServingSession>(rows, context,
             vocabSize(), servingGeometry().chunk_tokens);
         session->setTraceRecorder(serving_trace_recorder_);
         // The session queues as many requests as the HTTP layer admits to
@@ -2686,9 +2858,9 @@ namespace llaminar2
         // response buffers are N + that depth). A smaller session queue
         // would refuse requests the HTTP layer has already accepted.
         const int queue_depth = kServingWaitingRequests;
-        if (!session->begin(capacity, supported, error, std::move(decision_storage), queue_depth))
+        std::string error;
+        if (!session->begin(capacity, servingBatchCapacity(), error, std::move(decision_storage), queue_depth))
         {
-            serving_rows_adapter_.reset();
             releasePooledServing();
             return setError(error);
         }
@@ -2741,14 +2913,20 @@ namespace llaminar2
         if (serving_session_)
             serving_session_->end();
         serving_session_.reset();
-        serving_rows_adapter_.reset();
-        if (healthy && pooled_slots_)
+        if (healthy && serving_leader_)
+            serving_leader_->persist();
+        else if (healthy && pooled_slots_)
             pooled_slots_->cache().persist();
         releasePooledServing();
     }
 
     void OrchestrationRunner::releasePooledServing() noexcept
     {
+        if (serving_leader_) broadcastCommand(MPICommand::SERVING_CLOSE);
+        serving_leader_.reset();
+        serving_follower_.reset();
+        serving_link_.reset();
+        serving_rows_adapter_.reset();
         // The runner borrows the seat owner and the MTP state; detach it
         // before either retires. Seats retire before the instances they use.
         if (runner_ && pooled_mtp_state_)

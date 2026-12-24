@@ -25,9 +25,9 @@ both through one interface (`IServingSession`).
 | 1, 2 | `serve` on one CPU participant: every model. Every KV codec, MTP on or off, prefix cache on or off, image prompts | **New** |
 | 3 | `serve` on CUDA or ROCm | Old |
 | 4 | `serve` with more than one participant in a rank (TP, PP), or with an ExpertOverlay plan | Old |
-| 5 | `serve` with more than one MPI rank | Old |
-| 6 | `oneshot`, single-shot and interactive chat | One CPU participant: **New**. Elsewhere `SingleRequestSession` |
-| 7 | `benchmark` | One CPU participant: **New** (`BenchmarkSession`). Elsewhere the scalar runner calls and the fixed-group batch calls, with ring KV |
+| 5 | `serve` with more than one MPI rank | One tensor-parallel stage on CPU ranks: **New**, for attention and hybrid models, with MTP and the disk tier. Pipeline stages, routed experts, models with their own state: old. Image prompts: refused, also on the old path |
+| 6 | `oneshot`, single-shot and interactive chat | One CPU participant, and the ranks of case 5: **New**. Elsewhere `SingleRequestSession` |
+| 7 | `benchmark` | One CPU participant, and the ranks of case 5: **New** (`BenchmarkSession`). Elsewhere the scalar runner calls and the fixed-group batch calls, with ring KV |
 
 Target for every row: the new system, and the other paths deleted (design
 §1.1, §1.2).
@@ -59,7 +59,9 @@ Target for every row: the new system, and the other paths deleted (design
 | Server killed and started again with the same store | Prompts come back from disk with equal answers: Qwen2.5-0.5B, and Qwen3.5-0.8B with MTP |
 | Eight clients on a pool that is too small, with and without the disk tier (Qwen2.5-0.5B) | Two suspensions, equal answers |
 | Server E2E suite, `--parallel 4` | Hybrid (Qwen3.5-4B) and dense (Qwen2.5-3B, one line of its chat template corrected): all 44 checks. With MTP (Qwen3.5-0.8B): 43 of 44; the model answers one of four tool requests in text, also without MTP |
-| Server with two MPI ranks on one CPU node, on the old path: ten requests at once, an abandoned stream, 45 requests at once | Output equals each request alone; the rank keeps serving; 34 answers and 11 times 503 |
+| Two and three CPU ranks on one node, small generated models (Qwen3, Qwen3.5 with MTP): requests together, with shared prefixes, in a pool of little more than one context, with and without the disk tier, after a restart | Tokens equal those of the same ranks over a ring cache, one request at a time and without MTP |
+| Server E2E suite over two CPU ranks, `--parallel 4` | Qwen3.5-4B: all 44 checks. Qwen3.5-0.8B with MTP: 43 of 44, the same one as on one rank |
+| Ranks whose disks have different speeds, lose transfers on one rank only, or find different files at the start | All ranks decide alike and every answer is right (three ranks, random conversations) |
 | Throughput with 1 to 16 clients at `209ba82e1`, against the pool as it was at `e2c1079ed` (llama-benchy, Qwen2.5-0.5B) | 0.98 to 1.02 times the output rate, lower median time to first token at every level |
 | The same at `3d309b416` (grouped rows computed as if alone), against the commit before it | 1.00 to 1.01 times the output rate with one client, 1.09 to 1.23 times with 2 to 16 |
 | MTP with grouped drafts and verifiers, against one forward per request (Qwen3.5-0.8B) | 1.00, 1.10, 1.17 and 1.26 times the output rate with 1, 2, 4 and 8 clients; equal answers |
@@ -107,8 +109,8 @@ Rules for every step:
 | 3 | Every CPU codec on the pool | Done, except the fixed arithmetic order below |
 | 4 | Hybrid, MTP and MoE state on the new system (CPU); case 2 | Done |
 | 5 | The pool on CUDA and ROCm | 5.0 written for CUDA, not run on a GPU yet |
-| 6 | More than one participant, rank and host | Not started |
-| 7 | `oneshot`, chat and `benchmark` on the session; response custody | Done on one CPU participant; the rest with steps 5 and 6 |
+| 6 | More than one participant, rank and host | Done for one tensor-parallel stage on CPU ranks; the rest is open |
+| 7 | `oneshot`, chat and `benchmark` on the session; response custody | Done where `serve` has a pool; the rest with steps 5 and 6 |
 | 8 | Cutover: §3 emptied, defaults switched | Not started |
 | 9 | Qualification and economy | Not started |
 
@@ -180,6 +182,22 @@ architectures under the spill guard.
 Rank-local TP and PP, node-local and global TP, ExpertOverlay tiers, more than
 one rank and host, by design §11. Device-free tests cover counts beyond the
 local hardware; native tests report what they could not run as unqualified.
+
+Done: tensor parallelism over CPU ranks (`ServingRanks.h`, design §11.1). It runs
+wherever the engine can split the model at all. That excludes a head count that the
+ranks do not divide, and weights whose blocks they would cut (Q4_K_M of
+Qwen2.5-3B over two ranks).
+
+Open, in this order:
+
+1. Pipeline stages on CPU ranks.
+2. Models with their own attention state, and image prompts, over ranks.
+3. Routed experts over ranks. The engine wants a CPU of its own for every rank
+   there, so this needs a host with two sockets.
+4. Several participants in one rank, and GPUs, after step 5.
+
+A rank waits for the disk of the slowest one: the session installs a transfer
+when its own rank has finished it, and the others wait for theirs.
 
 ### Step 7: the other front ends and response custody
 

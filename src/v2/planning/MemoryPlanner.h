@@ -25,6 +25,7 @@
 #include "planning/ModelMemoryProfile.h"
 #include "planning/GraphSnapshotMemoryCapacity.h"
 #include "planning/PipelineTransferMemory.h"
+#include "planning/ServingPoolShape.h"
 #include "backends/PeerAccessCoverage.h"
 #include "backends/PhysicalMemoryBacking.h"
 #include "planning/WeightMemoryEstimator.h"
@@ -270,6 +271,8 @@ struct PackedCPUServingRequest
      * the shifted page class and the request-owned MTP state bank.
      */
     int mtp_verifier_rows = 0;
+    /** What the pools of all ranks of this server can have, once each rank has planned its own. */
+    std::optional<ServingPoolShape> agreed;
 };
 
 struct DevicePlanConfig

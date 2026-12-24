@@ -2122,6 +2122,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     planning/PhysicalMemoryAuthority.cpp
     planning/PagedKVPoolGeometry.cpp
     planning/PagedKVInstancePlan.cpp
+    planning/ServingPoolAgreement.cpp
     planning/PagedKVInstance.cpp
     planning/PagedKVInstanceFactory.cpp
     planning/PhysicalPagePool.cpp
@@ -2524,6 +2525,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/runner/ModelContextRetirement.cpp
     execution/runner/ContinuationRequestGroup.cpp
     execution/runner/OrchestrationRunner.cpp
+    execution/serving/ServingRanks.cpp
     execution/serving/ServingSession.cpp
     execution/serving/SingleRequestSession.cpp
     execution/serving/ServingMTPWindow.cpp

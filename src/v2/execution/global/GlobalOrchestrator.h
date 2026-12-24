@@ -592,6 +592,19 @@ namespace llaminar2
         const float *logits() const override;
         int vocab_size() const override;
         void clear_cache() override;
+
+        // Continuous batching. A topology of one stage has this rank's seats in the runner of that stage.
+        std::string servingRowsUnsupportedReason() const override;
+        int batch_size() const override; ///< Seats of the pool; without one, one request.
+        std::string servingRowError() const override;
+        bool forwardServingRows(const std::vector<int> &slots, const std::vector<std::vector<int>> &rows) override;
+        const float *servingRowLogits(int row) const override;
+        bool resetServingRow(int slot) override;
+        void setPooledServingGroup(const std::vector<PooledKVBlockForward *> &bindings) override;
+        void setPooledServingBinding(PooledKVBlockForward *binding) override;
+        bool declareServingWorkspace(const std::vector<PooledKVBlockForward *> &seats, PooledKVBlockForward *shifted) override;
+        IServingSeatState *servingSeatState() override;
+        IServingMTPExecutor *servingMTPExecutor() override;
         /** @copydoc IInferenceRunner::purgePrefixCache */
         bool purgePrefixCache() override;
         /** @copydoc IInferenceRunner::collectPrefixCacheShutdown */
@@ -1493,6 +1506,8 @@ namespace llaminar2
         bool publishOriginalRankAdmission(const DeviceGenerationAdmissionRequest &request);
         /** @return Exact local original tail; execution on a follower is a fatal ownership error. */
         IInferenceRunner &generationTail();
+        /** @return The runner that has the serving seats, or null when the model is split into several stages. */
+        IInferenceRunner *servingStage() const;
         /** @return Read-only original tail authority for capability/state observations. */
         const IInferenceRunner &generationTail() const;
         std::array<uint8_t, 12> rank_tail_capabilities_{}; ///< Source-authenticated static graph capabilities only.

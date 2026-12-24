@@ -53,6 +53,7 @@
 
 
 #include "OrchestrationRunnerInternal.h"
+#include "planning/ServingPoolAgreement.h"
 #include "models/deepseek4/DeepSeekV4DSparkBlockPlan.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
 #include "collective/backends/CollectiveProviderPreload.h"
@@ -3069,10 +3070,15 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
         });
 
         {
-            const bool single_cpu = device_configs.size() == 1 && device_configs.front().device.is_cpu() &&
-                !plan_.usesGlobalTP() && !plan_.usesLocalTP() && !plan_.usesLocalPP() &&
-                !(mpi_ctx_ && mpi_ctx_->world_size() != 1) && !config_.moe_routed_expert_plan &&
-                !retained_prepared_weight_plan_validated_;
+            const int ranks = mpi_ctx_ ? mpi_ctx_->world_size() : 1;
+            const bool sharded = plan_.usesGlobalTP();
+            // Every rank answers this alike, so all of them ask each other below or none does.
+            const bool whole_domain = sharded && ranks > 1 && plan_.global_tp_domain_size == ranks &&
+                config_.servesRequests() && !config_.moe_routed_expert_plan;
+            bool single_cpu = device_configs.size() == 1 && device_configs.front().device.is_cpu() &&
+                (whole_domain || (!sharded && ranks == 1)) && !plan_.usesLocalTP() && !plan_.usesLocalPP() &&
+                !config_.moe_routed_expert_plan && !retained_prepared_weight_plan_validated_;
+            if (whole_domain) single_cpu = agreeWithAllRanks(*mpi_ctx_, single_cpu);
             // Routed experts (MoE) are admitted: on this single participant
             // every expert is resident and placement is fixed instance state.
             // An ExpertOverlay placement plan is excluded by single_cpu above.
@@ -3083,6 +3089,12 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
             const auto selection = resolvePackedCPUServingRoute({
                 .serving = config_.servesRequests(),
                 .single_cpu_participant = single_cpu,
+                .ranks = ranks,
+                .unsharded_feature =
+                    profile.expert_count > 0 ? "routed experts"
+                    : profile.servingState() || profile.sparseServingState()
+                        ? "state besides K and V"
+                    : "",
                 .architecture = profile.architecture,
             });
             if (single_cpu) no_paged_pool_reason_ = selection.ring_reason;
@@ -3122,7 +3134,8 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                     packedCPUServingDiskSubdirectory(*identity, kv_storage,
                         attention_layers, profile.n_kv_heads,
                         profile.head_dim, serving_geometry.page_tokens,
-                        device_configs.front().mtp_enabled)).string();
+                        device_configs.front().mtp_enabled, plan_.global_tp_rank_in_domain,
+                        sharded ? plan_.global_tp_domain_size : 1)).string();
             }
             if (selection.packed())
             {
@@ -3363,7 +3376,7 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
         }
         else
         {
-            plan = MemoryPlanner::plan(profile, device_configs);
+            plan = planServingPools(profile, device_configs, plan_.usesGlobalTP() ? mpi_ctx_.get() : nullptr);
             plan_.runtime.resident_graph_rows =
                 device_configs.empty()
                     ? 0
@@ -3886,7 +3899,7 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                 return setError("Named-domain graph has no topology builder");
             runner_ = buildNamedDomainGlobalGraph(
                 config_, plan_, cluster_inventory_, *plan_builder_, model_ctx_, mpi_ctx_,
-                moe_pipeline_stage_bindings_, &pipeline_stage_local_tp_ctxs_);
+                moe_pipeline_stage_bindings_, &pipeline_stage_local_tp_ctxs_, admitted_packed_serving_kv_);
             // The graph MUST agree with the sealed request authority (one
             // ownership source; divergence is fatal). The public frontend then
             // runs on the same tail that owns logits.

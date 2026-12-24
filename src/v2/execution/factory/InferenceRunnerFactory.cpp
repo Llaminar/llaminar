@@ -124,7 +124,8 @@ namespace llaminar2
         const GraphConfig &graph_config,
         const std::string &architecture)
     {
-        if (config.pp_stage_config)
+        // The only stage of a serving pool is the whole model and has nothing to wait for.
+        if (config.pp_stage_config && !config.packed_cpu_serving_kv)
             return true;
         if (graph_config.ngram_replicated_ple_cohort && graph_config.tp_ctx &&
             graph_config.ngram_replicated_ple_cohort->requiresParentOwnedNativeMaterialization(

@@ -771,6 +771,29 @@ std::string PooledServingSlotOwner::failure(int slot) const
     return suspended ? suspended->error : std::string{};
 }
 
+std::uint64_t PooledServingSlotOwner::fingerprint() const
+{
+    std::uint64_t digest = 14695981039346656037u;
+    const auto add = [&](auto... words) { ((digest = (digest ^ static_cast<std::uint64_t>(words)) * 1099511628211u), ...); };
+    add(pool().unprotectedFrames(), admissions_, suspensions_);
+    for (int slot = 0; slot < slots_; ++slot)
+    {
+        const auto &seat = seats_[static_cast<std::size_t>(slot)];
+        const auto *binding = bindingFor(slot);
+        add(binding ? binding->position() + 1 : 0, seat.age, seat.peak_rows, seat.suspended != nullptr);
+    }
+    for (const auto &[id, entry] : cache_->entries())
+    {
+        add(id, entry.residentPages(), entry.pins, entry.content.tokens.size(), entry.content.terminal != nullptr,
+            entry.content.used_seconds, entry.stored.has_value(), entry.load != nullptr, entry.saving, entry.unsavable);
+        for (const auto &checkpoint : entry.content.checkpoints) add(checkpoint.tokens, checkpoint.image != nullptr, checkpoint.stored);
+    }
+    for (const auto &request : cache_->suspended())
+        add(request->age, request->residentPages(), request->saving, request->returning, request->load != nullptr, request->error.empty());
+    if (const auto *disk = cache_->disk()) add(disk->freeSlots(), disk->reserved());
+    return digest;
+}
+
 PooledSuspensions PooledServingSlotOwner::suspensions() const
 {
     const auto now = std::count_if(seats_.begin(), seats_.end(), [](const Seat &seat) { return seat.suspended != nullptr; });

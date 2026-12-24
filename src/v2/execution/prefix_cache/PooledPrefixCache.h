@@ -83,7 +83,7 @@ struct PrefixMatch
 class PooledPrefixCache final
 {
 public:
-    using Clock = std::uint64_t (*)() noexcept;
+    using Clock = std::function<std::uint64_t()>;
     static std::uint64_t wallSeconds() noexcept;
 
     /** @brief Whether space exists now, after disk work in progress, or not at all. */
@@ -171,10 +171,11 @@ public:
      * @param producer prefixProducerIdentity(); 0 starts with an empty file.
      * @param wakeup Called on another thread when poll() has something to do; may be empty.
      * @param look_interval Shortest time between two looks at the files of other servers.
-     * @throws std::invalid_argument When the directory or the quota cannot be used.
+     * @param ranks The ranks with the other shards of the same prompts, or null without any.
+     * @throws std::invalid_argument When the directory or the quota cannot be used, on any rank.
      */
     void bindDisk(const PooledDiskTier &tier, std::uint64_t producer, std::function<void()> wakeup,
-        std::chrono::milliseconds look_interval = std::chrono::seconds(1));
+        std::chrono::milliseconds look_interval = std::chrono::seconds(1), IPrefixRanks *ranks = nullptr);
 
     // ----- Content of running prompts -----
 
@@ -273,7 +274,11 @@ public:
     bool reserveDisk(std::size_t pages);
 
     /** @brief Install finished disk work. @return Whether there was any. */
-    bool poll();
+    bool poll() { return poll(finished()); }
+    /** @return The numbers of finished transfers, in the order in which they ended. */
+    std::vector<std::uint64_t> finished() const { return store_ ? store_->finished() : std::vector<std::uint64_t>{}; }
+    /** @brief Wait for these transfers and install them in this order. */
+    bool poll(const std::vector<std::uint64_t> &transfers);
     bool ready() const { return store_ && store_->ready(); }
     bool busy() const { return store_ && store_->busy(); }
     /** @brief Block until ready() or until nothing is in flight. */
@@ -322,6 +327,8 @@ private:
     /** @brief See that the pages from @p first on get a copy. @return False when all have one already. */
     bool save(const std::shared_ptr<Suspended> &request, std::size_t first);
     void adopt(PooledPrefixStore::Found found);
+    /** @brief Keep of what the ranks have found only the prompts that all of them have, in one order. */
+    void keepCommon(std::vector<PooledPrefixStore::Found> &found, IPrefixRanks &ranks);
     /** @return Whether pages, logits and states have the sizes this server uses. */
     bool fits(std::size_t tokens, const StoredPrompt &prompt) const;
     /** @return What an entry has on disk, in this server's file when it is there. */

@@ -1080,6 +1080,31 @@ launches submitted, the size of the retained catalogue and every receipt.
   exclusive arenas for it.
 - Nothing assumes two ranks, two sockets or two stages.
 
+### 11.1 Ranks that share every request
+
+With tensor parallelism all ranks hold the same tokens, each with its own part of
+the heads. Preparing and committing by messages is then not needed: ranks
+that know the same take the same decision.
+
+- **One session.** The rank that answers HTTP runs it. Each of its operations
+  on seats or model goes to all ranks before any of them carries it out, with the
+  time at which it happens. Page numbers never cross between ranks.
+- **One shape.** All pools have the same number of pages, cached prompts, kept
+  logits and saved states. Each rank plans its own, and all take the smallest.
+- **Compared before use.** After every operation that decides something the ranks
+  compare one 64-bit digest of the decision and of the pool. The last comparison
+  before a forward follows the plan of that step. A difference, or a rank that
+  fails after an operation was sent, ends all ranks.
+- **Disks.** Only they can tell the ranks different things. The session's rank
+  says which transfers to install, in which order; the others wait for theirs. A
+  transfer that failed on one rank has failed on all. At the start the ranks keep
+  only prompts that all of them have. Each rank has a directory of its own, and
+  a server of several ranks does not read the files of other servers.
+- **MTP.** The session's rank chooses each draft and sends it to the others,
+  which feed it to their part of the predictor.
+- What is sent: the arguments of the operation, eight bytes per rank and
+  comparison, eight bytes per draft. Logits stay on the ranks that computed them.
+
 ## 12. Responses
 
 Response delivery is independent of execution.

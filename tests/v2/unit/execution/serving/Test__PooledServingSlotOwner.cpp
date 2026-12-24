@@ -15,6 +15,7 @@
 #include "execution/prefix_cache/BlockHash.h"
 #include "execution/serving/CPUServingRecurrentStateBank.h"
 #include "execution/serving/PooledServingSlotOwner.h"
+#include "execution/serving/ServingRanks.h"
 #include "execution/serving/ServingSession.h"
 #include "kernels/CPUGDNStateLayout.h"
 #include "planning/PagedKVInstance.h"
@@ -22,13 +23,19 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <barrier>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <random>
@@ -109,6 +116,8 @@ struct Options
     bool zero_start = false;           ///< The predictor also sees a pair of a zero state and the first token.
     std::uint64_t producer = 7;
     PooledPrefixReuse reuse = PooledPrefixReuse::Enabled;
+    PooledPrefixCache::Clock clock = testClock;
+    IPrefixRanks *ranks = nullptr; ///< The ranks this server is one of.
 };
 
 /** @brief A pooled server whose model is a hash of its input. */
@@ -142,7 +151,7 @@ public:
         if (options_.mtp)
             shifted_ = make(options_.frames + pooledShiftedSpareFrames(options_.seats, options_.prompts - options_.seats), 1, PagedKVPageRole::Shifted);
         owner_ = std::make_unique<PooledServingSlotOwner>(*instance_, options_.seats, options_.prompts, options_.reuse,
-            shifted_ ? &*shifted_ : nullptr, testClock);
+            shifted_ ? &*shifted_ : nullptr, options_.clock);
         if (options_.mtp)
         {
             const CPUServingMTPGeometry geometry{.seats = options_.seats, .verifier_rows = 4, .residual_width = kHidden,
@@ -173,7 +182,7 @@ public:
         cache().bindTelemetry(ram_, disk_);
         if (options_.disk_slots)
             cache().bindDisk({options_.directory.empty() ? own_.path : options_.directory, kFileHead + options_.disk_slots * kSlotBytes},
-                options_.producer, {}, std::chrono::milliseconds(0));
+                options_.producer, {}, std::chrono::milliseconds(0), options_.ranks);
         running_.resize(seats);
     }
 
@@ -390,6 +399,16 @@ public:
             else if (owner_->busy() && ++stalls < 100) { owner_->wait(); owner_->poll(); }
             else { ADD_FAILURE() << "the pool never made room for slot " << slot; break; }
         return widths;
+    }
+    /** @brief Run rows that a session has chosen. @return Every token up to the last one. */
+    std::span<const std::int32_t> advance(int slot, const std::vector<int> &tokens)
+    {
+        auto &request = running_[static_cast<std::size_t>(slot)];
+        for (std::size_t i = 0; i < tokens.size(); ++i)
+            if (request.rows + i == request.tokens.size()) request.tokens.push_back(tokens[i]);
+            else EXPECT_EQ(request.tokens[request.rows + i], tokens[i]);
+        forward(slot, static_cast<int>(tokens.size()));
+        return std::span(request.tokens).first(request.rows);
     }
     /** @brief Choose the next token of a request instead of the model. */
     void say(int slot, std::int32_t token) { running_[static_cast<std::size_t>(slot)].tokens.push_back(token); }
@@ -2715,4 +2734,455 @@ TEST(PooledServingSession, PoolThatCannotMoveEndsTheNewestRequest)
     EXPECT_EQ(s.ended.at(2).finish, ServingFinishReason::Error);
     EXPECT_NE(s.ended.at(2).error.find("cannot give any running request its next page"), std::string::npos);
     EXPECT_EQ(s.ended.at(1).finish, ServingFinishReason::Length);
+}
+
+// ===========================================================================
+// One session over several ranks
+// ===========================================================================
+
+namespace
+{
+/** @brief A rank's server behind the interfaces of a session: the model is a hash of its input. */
+class RankServer final : public IServingRowExecutor, public IPooledServingSeats
+{
+public:
+    explicit RankServer(Options options) : server_(with(std::move(options), seconds)) {}
+    std::uint64_t seconds = 0;
+    std::function<bool()> lose_forward; ///< True makes a forward fail after it was submitted.
+    std::vector<std::vector<int>> forwarded; ///< The slots of each forward.
+    int hits = 0, disk_hits = 0;
+
+    Server &server() { return server_; }
+    ServingRankState state()
+    {
+        return {.rows = this, .seats = this, .pool = &server_.owner(), .seconds = &seconds, .vocab = kVocab};
+    }
+
+    PooledAdmission admissionVerdict(int prompt, int peak, std::string &reason) override
+    {
+        return server_.owner().admissionVerdict(prompt, peak, reason);
+    }
+    State open(const PooledSeatRequest &request, PooledServingObservation &seen, std::string &error) override
+    {
+        const auto state = server_.open(request.slot, {request.prompt.begin(), request.prompt.end()}, request.retention,
+            request.peak_rows - static_cast<int>(request.prompt.size()) + 1);
+        seen = server_.seen();
+        error = server_.error();
+        hits += seen.hit;
+        return state;
+    }
+    State resume(int slot, PooledServingObservation &seen, std::string &error) override
+    {
+        const auto state = server_.resume(slot);
+        seen = server_.seen();
+        disk_hits += state == State::Ready && seen.source_tier == "disk";
+        error = server_.error();
+        return state;
+    }
+    std::vector<std::size_t> planStep(const std::vector<int> &slots, const std::vector<std::vector<int>> &rows) override
+    {
+        return server_.owner().planStep(slots, rows);
+    }
+    std::size_t prefillChunk(int slot, std::size_t consumed, std::size_t chunk) const override
+    {
+        return server_.owner().prefillChunk(slot, consumed, chunk);
+    }
+    void publishTerminal(int, std::span<const float>) override {} // The server's own forward has published it.
+    bool retire(int slot, std::string &error) override { return server_.owner().retire(slot, error); }
+    std::string failure(int slot) const override { return server_.owner().failure(slot); }
+    PooledSuspensions suspensions() const override { return server_.owner().suspensions(); }
+    void poll() override { server_.owner().poll(); }
+    bool ready() const override { return server_.owner().ready(); }
+    bool busy() const override { return server_.owner().busy(); }
+    void wait() const override { server_.owner().wait(); }
+
+    IPooledServingSeats &seats() const override { return const_cast<RankServer &>(*this); }
+    const ServingMTPBinding *servingMTP() const override { return nullptr; }
+    bool stagePromptRows(std::shared_ptr<const PromptEmbeddingRows> rows) override { return !rows; }
+    bool forwardServingRows(const std::vector<int> &slots, const std::vector<std::vector<int>> &rows) override
+    {
+        if (lose_forward && lose_forward()) return false;
+        forwarded.push_back(slots);
+        logits_.clear();
+        for (std::size_t r = 0; r < slots.size(); ++r)
+        {
+            const auto history = server_.advance(slots[r], rows[r]);
+            const auto row = Server::logitsOf(history);
+            logits_.insert(logits_.end(), row.begin(), row.end());
+        }
+        return true;
+    }
+    const float *servingRowLogits(int row) const override { return logits_.data() + row * kVocab; }
+    bool resetServingRow(int slot) override
+    {
+        server_.cancel(slot);
+        return true;
+    }
+    bool servingStepRefusedBeforeSubmission() const override { return false; }
+    std::string servingRowError() const override { return "scripted loss"; }
+
+private:
+    static Options with(Options options, std::uint64_t &seconds)
+    {
+        options.clock = [&seconds] { return seconds; };
+        return options;
+    }
+    mutable Server server_;
+    std::vector<float> logits_;
+};
+
+/** @brief Ranks in threads of this process. */
+class RankThreads
+{
+public:
+    explicit RankThreads(std::vector<Options> ranks) : meeting_(static_cast<std::ptrdiff_t>(ranks.size())), values_(ranks.size()), lists_(ranks.size())
+    {
+        servers.resize(ranks.size());
+        std::vector<std::future<void>> opening; // Ranks with a disk tier compare what they find there.
+        for (std::size_t rank = 0; rank < ranks.size(); ++rank)
+        {
+            links_.push_back(std::make_unique<Link>(*this, rank));
+            ranks[rank].ranks = links_.back().get();
+            opening.push_back(std::async(std::launch::async, [this, rank, options = std::move(ranks[rank])] {
+                servers[rank] = std::make_unique<RankServer>(options);
+            }));
+        }
+        for (auto &open : opening) open.get();
+    }
+    /** @brief Run @p session on the first rank while the others follow. @return Why each follower ended early, if it did. */
+    std::vector<std::string> run(const std::function<void(ServingRankLeader &)> &session)
+    {
+        std::vector<std::future<std::string>> followers;
+        for (std::size_t rank = 1; rank < servers.size(); ++rank)
+            followers.push_back(std::async(std::launch::async, [this, rank] { return follow(rank); }));
+        {
+            ServingRankLeader leader(servers.front()->state(), *links_.front(), [this] { return ++now_; });
+            session(leader);
+        }
+        links_.front()->publish({});
+        std::vector<std::string> ended;
+        for (auto &follower : followers) ended.push_back(follower.get());
+        return ended;
+    }
+    std::vector<std::unique_ptr<RankServer>> servers;
+    std::size_t operations() const { return sent_.size(); }
+
+private:
+    struct Link final : IServingRankLink
+    {
+        Link(RankThreads &all, std::size_t rank) : all(all), rank(rank) {}
+        void publish(std::span<const std::int32_t> operation) override
+        {
+            std::lock_guard lock(all.mutex_);
+            all.sent_.emplace_back(operation.begin(), operation.end());
+            all.changed_.notify_all();
+        }
+        bool agree(std::uint64_t value) override
+        {
+            all.values_[rank] = value;
+            all.meeting_.arrive_and_wait();
+            const bool same = std::all_of(all.values_.begin(), all.values_.end(), [&](auto other) { return other == value; });
+            const bool lost = all.lost_;
+            all.meeting_.arrive_and_wait();
+            if (lost) throw std::runtime_error("another rank has ended");
+            return same;
+        }
+        void share(std::span<std::int32_t> words) override
+        {
+            for (auto &word : words)
+            {
+                all.values_[rank] = static_cast<std::uint32_t>(word);
+                all.meeting_.arrive_and_wait();
+                word = static_cast<std::int32_t>(all.values_.front());
+                all.meeting_.arrive_and_wait();
+            }
+        }
+        void worst(std::span<std::uint8_t> codes) override
+        {
+            for (auto &code : codes)
+            {
+                all.values_[rank] = code;
+                all.meeting_.arrive_and_wait();
+                const auto largest = *std::max_element(all.values_.begin(), all.values_.end());
+                all.meeting_.arrive_and_wait();
+                code = static_cast<std::uint8_t>(largest);
+            }
+        }
+        std::vector<std::uint64_t> common(std::span<const std::uint64_t> values) override
+        {
+            all.lists_[rank].assign(values.begin(), values.end());
+            all.meeting_.arrive_and_wait();
+            auto shared = all.lists_.front();
+            for (const auto &list : all.lists_)
+                std::erase_if(shared, [&](auto value) { return std::find(list.begin(), list.end(), value) == list.end(); });
+            all.meeting_.arrive_and_wait();
+            return shared;
+        }
+        [[noreturn]] void abandon(const std::string &reason) override { throw std::runtime_error("all ranks end: " + reason); }
+        RankThreads &all;
+        std::size_t rank;
+    };
+    std::string follow(std::size_t rank)
+    {
+        try
+        {
+            ServingRankFollower follower(servers[rank]->state(), *links_[rank]);
+            for (std::size_t next = 0;; ++next)
+            {
+                std::unique_lock lock(mutex_);
+                changed_.wait(lock, [&] { return sent_.size() > next; });
+                const auto operation = sent_[next];
+                lock.unlock();
+                if (operation.empty()) return {};
+                follower.run(operation);
+            }
+        }
+        catch (const std::exception &error)
+        {
+            lost_ = true;
+            meeting_.arrive_and_drop();
+            return error.what();
+        }
+    }
+    std::atomic<bool> lost_ = false; ///< A follower has ended; the next comparison ends the others.
+    std::barrier<> meeting_;
+    std::vector<std::uint64_t> values_;
+    std::vector<std::vector<std::uint64_t>> lists_;
+    std::vector<std::unique_ptr<Link>> links_;
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    std::deque<std::vector<std::int32_t>> sent_;
+    std::uint64_t now_ = 1000;
+};
+
+/**
+ * @brief Random conversations through one session.
+ *
+ * What a request asks depends only on its number. When it comes, and when one that will be
+ * cancelled ends, also depends on how fast the session is.
+ * @return The tokens of every request that was not cancelled.
+ */
+std::map<std::uint64_t, Tokens> converse(IServingRowExecutor &rows, int seats, unsigned seed, int requests,
+    bool may_fail = false)
+{
+    ServingSession session(rows, 160, kVocab, 16);
+    std::string error;
+    EXPECT_TRUE(session.begin(seats, seats, error, nullptr, 8)) << error;
+    std::mt19937 pace(seed);
+    std::map<std::uint64_t, Tokens> answers;
+    std::set<std::uint64_t> open;
+    const auto cancelled = [](std::uint64_t id) { return id % 9 == 4; };
+    std::uint64_t next = 0;
+    for (int step = 0, idle = 0; next < static_cast<std::uint64_t>(requests) || !session.idle(); ++step)
+    {
+        if (next < static_cast<std::uint64_t>(requests) && open.size() < static_cast<std::size_t>(seats) + 4 && pace() % 2)
+        {
+            std::mt19937 random(1000 * seed + static_cast<unsigned>(++next));
+            const auto pick = [&](int count) { return static_cast<int>(random() % static_cast<unsigned>(count)); };
+            auto tokens = prompt(4 + pick(76), 0, 0);
+            if (pick(2)) for (std::size_t i = 24; i < tokens.size(); ++i) tokens[i] += 100000;
+            if (pick(3) == 0) for (std::size_t i = 45; i < tokens.size(); ++i) tokens[i] += 200000 * (1 + pick(3));
+            ServingBatchRequest request;
+            request.id = next;
+            request.prompt = std::move(tokens);
+            request.max_new_tokens = 1 + pick(60);
+            request.sampling.temperature = pick(2) ? 1.0f : 0.0f;
+            request.sampling.seed = static_cast<unsigned int>(next);
+            open.insert(request.id);
+            EXPECT_NE(session.submit(std::move(request), error), ServingSubmissionOutcome::Refused) << error;
+        }
+        for (const auto id : open)
+            if (cancelled(id) && pace() % 20 == 0) session.cancel(id);
+        bool progress = false;
+        for (const auto &event : session.step())
+        {
+            progress = true;
+            auto &answer = answers[event.id];
+            answer.insert(answer.end(), event.tokens.begin(), event.tokens.end());
+            if (!event.finished()) continue;
+            open.erase(event.id);
+            EXPECT_TRUE(may_fail || event.finish != ServingFinishReason::Error) << event.id << ": " << event.error;
+        }
+        idle = progress ? 0 : idle + 1;
+        if (!progress && !session.hasRunnableWork() && rows.seats().busy()) rows.seats().wait();
+        if (idle > 2000) { ADD_FAILURE() << "the session is stuck at step " << step; break; }
+    }
+    EXPECT_EQ(session.failure(), "");
+    session.end();
+    std::erase_if(answers, [&](const auto &answer) { return cancelled(answer.first); });
+    return answers;
+}
+} // namespace
+
+/** @test Ranks that are told the same operations take the same decisions: seats, reuse,
+ * eviction, kept logits and recurrent states. The answers are those of one rank alone. */
+TEST(PooledServingRanks, EveryRankDecidesAlike)
+{
+    for (const std::size_t ranks : {1u, 2u, 3u, 5u})
+        for (const bool hybrid : {false, true})
+            for (unsigned seed = 1; seed <= 3; ++seed)
+            {
+                SCOPED_TRACE(std::to_string(ranks) + (hybrid ? " ranks, hybrid, seed " : " ranks, seed ") + std::to_string(seed));
+                Options options{.frames = 26, .seats = 4, .prompts = 9, .rows = 5};
+                if (hybrid) options.images = 5;
+                RankServer alone(options);
+                const auto expected = converse(alone, options.seats, seed, 60);
+                RankThreads all(std::vector<Options>(ranks, options));
+                std::map<std::uint64_t, Tokens> answers;
+                const auto ended = all.run([&](ServingRankLeader &leader) { answers = converse(leader, options.seats, seed, 60); });
+                for (const auto &why : ended) EXPECT_EQ(why, "");
+                EXPECT_EQ(answers, expected);
+                EXPECT_GT(alone.hits, 10);
+                for (const auto &rank : all.servers)
+                {
+                    EXPECT_EQ(rank->forwarded, alone.forwarded);
+                    EXPECT_EQ(rank->server().owner().fingerprint(), all.servers.front()->server().owner().fingerprint());
+                    EXPECT_EQ(rank->server().pool().unprotectedFrames() + rank->server().cachedFrames(), options.frames);
+                }
+            }
+}
+
+/** @test With a disk tier the ranks finish transfers at different times, lose some of them on one rank
+ * only, and find different files after a restart. They still decide alike, and every answer is right. */
+TEST(PooledServingRanks, DisksOfDifferentSpeedAndHealthDecideAlike)
+{
+    std::size_t suspensions = 0, disk_hits = 0, kept = 0;
+    for (const bool hybrid : {false, true})
+        for (unsigned seed = 1; seed <= 6; ++seed)
+        {
+            SCOPED_TRACE((hybrid ? "hybrid, seed " : "seed ") + std::to_string(seed));
+            Options options{.frames = 24, .seats = 4, .disk_slots = 120, .prompts = 9, .rows = 5};
+            if (hybrid) options.images = 5;
+            auto cold = options;
+            cold.disk_slots = 0;
+            cold.frames = 200; // Nothing has to yield here.
+            RankServer alone(cold);
+            const auto expected = converse(alone, options.seats, seed, 60);
+            std::vector<TempDir> directories(3);
+            std::vector<Options> ranks(3, options);
+            for (std::size_t rank = 0; rank < ranks.size(); ++rank) ranks[rank].directory = directories[rank].path;
+            for (int run = 0; run < 3; ++run)
+            {
+                SCOPED_TRACE("run " + std::to_string(run));
+                RankThreads all(ranks);
+                if (run) kept += all.servers.front()->server().cache().entries().size();
+                {
+                    std::atomic<unsigned> calls = seed;
+                    const auto slow = [&] { std::this_thread::sleep_for(std::chrono::microseconds(calls.fetch_add(1) * 7919 % 700)); };
+                    // One transfer in some hundred fails, and on one rank only.
+                    const auto fails = [&] { return run == 2 && calls.load() % 211 == 0; };
+                    const ScopedPrefixDiskHooks hooks([&](auto, auto) { slow(); return fails() ? EIO : 0; },
+                        [&](auto) { slow(); return 0; }, {});
+                    std::map<std::uint64_t, Tokens> answers;
+                    const auto ended = all.run([&](ServingRankLeader &leader) {
+                        answers = converse(leader, options.seats, seed, 60, /*may_fail=*/run == 2);
+                        leader.persist();
+                    });
+                    for (const auto &why : ended) EXPECT_EQ(why, "");
+                    if (run < 2) EXPECT_EQ(answers, expected);
+                    else
+                        for (const auto &[id, tokens] : answers)
+                            EXPECT_TRUE(std::equal(tokens.begin(), tokens.end(), expected.at(id).begin())) << id;
+                }
+                for (const auto &rank : all.servers)
+                {
+                    EXPECT_EQ(rank->forwarded, all.servers.front()->forwarded);
+                    EXPECT_EQ(rank->server().owner().fingerprint(), all.servers.front()->server().owner().fingerprint());
+                    EXPECT_FALSE(rank->server().cache().busy());
+                }
+                suspensions += all.servers.front()->suspensions().total;
+                disk_hits += static_cast<std::size_t>(all.servers.front()->disk_hits);
+                if (run == 0 && seed % 2) // The next start finds less on one rank, or nothing at all.
+                {
+                    auto &server = *all.servers[1];
+                    if (seed == 5) std::filesystem::remove(server.server().cache().disk()->path());
+                    else if (const auto &entries = server.server().cache().entries(); !entries.empty() && entries.begin()->second.stored)
+                    {
+                        std::fstream file(server.server().cache().disk()->path(), std::ios::in | std::ios::out | std::ios::binary);
+                        file.seekp(4096 + *entries.begin()->second.stored * 512 + 16);
+                        file.put('x');
+                    }
+                }
+            }
+        }
+    EXPECT_GT(suspensions, 10u);
+    EXPECT_GT(disk_hits, 10u);
+    EXPECT_GT(kept, 10u);
+}
+
+/** @test A directory that one rank cannot use stops all of them at the start. */
+TEST(PooledServingRanks, AnUnusableDirectoryStopsAllRanks)
+{
+    const Options options{.frames = 26, .seats = 2, .disk_slots = 40};
+    auto broken = options;
+    broken.directory = "/dev/null/prefixes";
+    EXPECT_THROW(RankThreads({options, broken, options}), std::invalid_argument);
+}
+
+/** @test A rank that decides differently ends the session on all ranks before any of them computes. */
+TEST(PooledServingRanks, ADifferenceEndsAllRanksBeforeTheForward)
+{
+    const Options options{.frames = 26, .seats = 4, .prompts = 9, .rows = 5};
+    auto smaller = options;
+    smaller.frames = 24;
+    RankThreads all({options, options, smaller});
+    std::string reason;
+    const auto ended = all.run([&](ServingRankLeader &leader) {
+        try { (void)converse(leader, options.seats, 1, 4); }
+        catch (const std::exception &error) { reason = error.what(); }
+    });
+    EXPECT_NE(reason.find("the ranks of this serving session differ"), std::string::npos) << reason;
+    for (const auto &why : ended) EXPECT_NE(why.find("the ranks of this serving session differ"), std::string::npos) << why;
+    for (const auto &rank : all.servers) EXPECT_TRUE(rank->forwarded.empty());
+}
+
+/** @test A forward that one rank loses ends all ranks, whichever rank it is. */
+TEST(PooledServingRanks, ALostForwardEndsAllRanks)
+{
+    for (const std::size_t lost : {0u, 1u})
+    {
+        const Options options{.frames = 26, .seats = 2, .prompts = 9, .rows = 5};
+        RankThreads all({options, options});
+        all.servers[lost]->lose_forward = [&, count = 0]() mutable { return ++count == 3; };
+        std::string reason;
+        const auto ended = all.run([&](ServingRankLeader &leader) {
+            try { (void)converse(leader, options.seats, 1, 1); }
+            catch (const std::exception &error) { reason = error.what(); }
+        });
+        if (lost) EXPECT_NE(ended.front().find("scripted loss"), std::string::npos) << ended.front();
+        else EXPECT_NE(reason.find("all ranks end: forward"), std::string::npos) << reason;
+    }
+}
+
+/** @test An operation that is cut off or has words left over is refused, whatever it is. */
+TEST(PooledServingRanks, MalformedOperationsAreRefused)
+{
+    struct Recorder final : IServingRankLink
+    {
+        void publish(std::span<const std::int32_t> operation) override { sent.try_emplace(operation[0], operation.begin(), operation.end()); }
+        bool agree(std::uint64_t) override { return true; }
+        void worst(std::span<std::uint8_t>) override {}
+        void share(std::span<std::int32_t>) override {}
+        std::vector<std::uint64_t> common(std::span<const std::uint64_t> values) override { return {values.begin(), values.end()}; }
+        [[noreturn]] void abandon(const std::string &reason) override { throw std::runtime_error(reason); }
+        std::map<std::int32_t, std::vector<std::int32_t>> sent; ///< One operation of each kind.
+    } link;
+    const Options options{.frames = 26, .seats = 2};
+    {
+        RankServer server(options);
+        ServingRankLeader leader(server.state(), link, [] { return 5u; });
+        (void)converse(leader, options.seats, 1, 5);
+    }
+    EXPECT_GE(link.sent.size(), 7u);
+    link.sent[0] = {0, 0, 0};
+    for (const auto &[kind, operation] : link.sent)
+    {
+        RankServer server(options);
+        ServingRankFollower follower(server.state(), link);
+        auto longer = operation;
+        longer.push_back(1);
+        EXPECT_THROW(follower.run(longer), std::runtime_error) << kind;
+        for (std::size_t words = 0; words < operation.size(); ++words)
+            EXPECT_THROW(follower.run(std::span(operation).first(words)), std::runtime_error) << kind << " with " << words << " words";
+    }
 }

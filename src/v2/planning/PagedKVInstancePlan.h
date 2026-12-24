@@ -14,6 +14,7 @@
  * bundler refuses an unrepresentable combination.
  */
 #pragma once
+#include "planning/ServingPoolShape.h"
 #include "execution/config/RuntimeConfig.h"
 #include "execution/serving/CPUServingMTPState.h"
 #include "kernels/cpu/attention/CPUFP32PagedKVTable.h"
@@ -61,6 +62,7 @@ struct PagedKVInstancePolicy
     std::optional<PagedKVForwardWorkspacePlan> forward_workspaces; ///< Present for serving, absent for storage-only users.
     KVStorageFormat format = KVStorageFormat::FP32; ///< Native codec of every physical layer in the table.
     PagedKVPageRole role = PagedKVPageRole::Main;   ///< Page class of every history in the instance.
+    std::size_t max_frames = 0; ///< Most frames, however large the budget is; zero sets no such limit.
 };
 
 /** @brief Bundled candidate; both geometries are consistent or none exists. */
@@ -85,6 +87,11 @@ struct PagedKVInstancePlan
     std::optional<CPUServingMTPGeometry> mtp_state;
     /** @brief Terminal rows and recurrent images priced beside the pool for retained prefixes. */
     std::size_t retained_state_bytes = 0;
+
+    ServingPoolShape shape() const noexcept
+    {
+        return {pool_geometry.frames, idle_prefixes, terminal_rows, recurrent_checkpoint_images};
+    }
 };
 
 /**
@@ -110,14 +117,16 @@ struct ServingPageContent
     std::vector<KVPageSection> main;
     std::vector<KVPageSection> shifted; ///< The history of the MTP predictor; empty without MTP.
     int heads = 0, dimension = 0;       ///< Of the sections with K and V; zero when there are none.
+    int shifted_heads = 0;              ///< Those of the predictor: all heads on every rank when it is not sharded.
     KVStorageFormat format = KVStorageFormat::FP32; ///< Their codec.
 
     /**
      * @return K and V of the main attention layers and of the predictor's.
+     * @param shifted_heads Heads of the predictor; zero for as many as the main layers have.
      * @param index What every main attention layer keeps after its K and V, if anything.
      */
     static ServingPageContent attention(int layers, int shifted_layers, int heads, int dimension, KVStorageFormat format,
-        std::optional<KVPageSection> index = std::nullopt);
+        std::optional<KVPageSection> index = std::nullopt, int shifted_heads = 0);
 };
 
 /**
@@ -160,10 +169,11 @@ struct PackedCPUServingRolePlans
  * @param seats Number of admitted serving seats.
  * @param context Maximum context rows per seat.
  * @param content What every page holds.
+ * @param max_frames Most pages of the main history; zero sets no such limit.
  * @return The plans, or empty if the minimum complete layout cannot fit.
  */
 std::optional<PackedCPUServingRolePlans> planPackedCPUServing(
     const PhysicalMemoryBOM &mandatory, const PagedKVTierLimits &config, const ServingGeometry &geometry,
     int seats, int context, const ServingPageContent &content,
-    CPUStoragePlacement placement = CPUStoragePlacement::local());
+    CPUStoragePlacement placement = CPUStoragePlacement::local(), std::size_t max_frames = 0);
 } // namespace llaminar2

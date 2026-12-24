@@ -30,9 +30,15 @@
  * so such a read can end with the prompt gone, which is not an error. A file that
  * a stopped server left behind counts against this server's quota. It is taken
  * over at the next start, or removed when its space is needed.
+ *
+ * Several ranks. The ranks of one server have a file each, and their transfers
+ * have the same numbers. One rank says which transfers have finished. The others
+ * wait for theirs, and a transfer that failed on one rank has failed on all. Such
+ * a server neither reads the files of others nor leaves the ones it finds.
  */
 #pragma once
 
+#include "execution/prefix_cache/IPrefixRanks.h"
 #include "execution/prefix_cache/RetentionOwner.h"
 
 #include <algorithm>
@@ -46,6 +52,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <thread>
@@ -109,6 +116,7 @@ public:
         std::uint64_t layout = 0;     ///< Everything else the bytes depend on.
         std::function<void()> wakeup; ///< Called on the worker thread after each finished write or read.
         std::chrono::milliseconds look_interval{1000}; ///< Shortest time between two looks at other files.
+        IPrefixRanks *ranks = nullptr; ///< The ranks of this server, or null for a server of one.
     };
     /** @brief A prompt that an earlier server left. prompt() has its parts. */
     struct Found
@@ -209,7 +217,13 @@ public:
     bool dropAbandonedFile();
 
     /** @brief Run the handler of every finished transfer. @return How many ran. Never blocks. */
-    std::size_t poll();
+    std::size_t poll() { return poll(finished()); }
+    /** @return The numbers of the finished transfers, in the order in which they ended. */
+    std::vector<std::uint64_t> finished() const;
+    /** @brief Wait for these transfers and run their handlers in this order. */
+    std::size_t poll(const std::vector<std::uint64_t> &transfers);
+    /** @brief Wait for all transfers and run their handlers in the order of their submission. */
+    void settle() { (void)poll({pending_.begin(), pending_.end()}); }
     /** @return Whether poll() has a handler to run. */
     bool ready() const;
     /** @return Whether a transfer was accepted whose handler has not run. */
@@ -287,6 +301,9 @@ private:
     std::chrono::steady_clock::time_point looked_{};
     const std::chrono::milliseconds look_interval_;
     bool looking_ = false;
+    IPrefixRanks *const ranks_;
+    std::uint64_t next_transfer_ = 0;
+    std::set<std::uint64_t> pending_; ///< Transfers whose handler has not run.
     std::vector<Published> published_; ///< Visible prompts by entry; the authority over their slots.
 
     std::vector<FileEntry> table_; ///< Worker thread: the entries as they are on disk.
