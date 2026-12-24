@@ -1072,8 +1072,28 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
             };
             auto ringSeed = makePool(window, false);
             std::array<std::vector<std::uint8_t>, 2> poolSeeds;
+            // A pool of the full context has 150 MB, and every step restores it and compares all of it. The original stays on the card and the
+            // bytes come back into one pinned buffer. Through fresh host memory these copies take most of the test and exceed its time limit
+            // on a busy host.
+            std::array<std::unique_ptr<DeviceBuffer<std::uint8_t>>, 2> poolOriginals;
+            std::size_t largestPool = 0;
             for (int i = 0; i < 2; ++i)
-                if (carries[i]) poolSeeds[i] = makePool(pitch, i == 1);
+                if (carries[i])
+                {
+                    poolSeeds[i] = makePool(pitch, i == 1);
+                    ASSERT_EQ(poolSeeds[i].size(), carries[i]->pool.count);
+                    poolOriginals[i] = std::make_unique<DeviceBuffer<std::uint8_t>>(poolSeeds[i].size());
+                    upload(*poolOriginals[i], poolSeeds[i]);
+                    largestPool = std::max(largestPool, poolSeeds[i].size());
+                }
+            void *pinned = nullptr;
+            if (largestPool) CUDA_OK(cudaMallocHost(&pinned, largestPool));
+            const std::unique_ptr<void, cudaError_t (*)(void *)> pinnedOwner(pinned, cudaFreeHost);
+            const auto downloadPool = [&](const DeviceBuffer<std::uint8_t> &pool) {
+                const auto status = cudaMemcpyAsync(pinned, pool.data, pool.count, cudaMemcpyDeviceToHost, stream_);
+                if (status != cudaSuccess || cudaStreamSynchronize(stream_) != cudaSuccess) throw std::runtime_error("pool download failed");
+                return std::span<const std::uint8_t>(static_cast<const std::uint8_t *>(pinned), pool.count);
+            };
             // Cross the XOR-8 softmax boundary with the current key in
             // either half of a partial tile. Exercise selected tails too,
             // without reloading the full 1M pool for unrelated geometries.
@@ -1141,8 +1161,7 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
                             {
                                 upload(carry->kv, randomVector(carry->kv.count, 1116, 0.125f));
                                 upload(carry->score, randomVector(carry->score.count, 1117, 0.125f));
-                                ASSERT_EQ(poolSeeds[i].size(), carry->pool.count);
-                                upload(carry->pool, poolSeeds[i]);
+                                CUDA_OK(cudaMemcpyAsync(carry->pool.data, poolOriginals[i]->data, carry->pool.count, cudaMemcpyDeviceToDevice, stream_));
                             }
                         upload(scores, std::vector<float>(scores.count, poison));
                         upload(ids, std::vector<int>(ids.count, marker));
@@ -1202,7 +1221,7 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
                         {
                             vector(download(carry->kv));
                             vector(download(carry->score));
-                            auto data = download(carry->pool);
+                            const auto data = downloadPool(carry->pool);
                             const int stride = i ? keyFmt.entryBytes() : fmt.entryBytes();
                             int completed = (pos + 1) % ratio == 0;
                             int k = 16 + (visible - completed) * stride;
