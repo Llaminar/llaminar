@@ -2393,9 +2393,8 @@ namespace llaminar2
                             }
                             else
                             {
-                                float value = alpha * reduced[static_cast<std::size_t>(tile_row)];
-                                value += bias_value;
-                                if (beta != 0.0f) value += beta * C[output_index];
+                                float value = std::fma(alpha, reduced[static_cast<std::size_t>(tile_row)], bias_value);
+                                if (beta != 0.0f) value = std::fma(beta, C[output_index], value);
                                 C[output_index] = value;
                             }
                         }
@@ -2425,9 +2424,9 @@ namespace llaminar2
                                     C[col] = completeSkinnyMatmulValue(out4[c], alpha, beta, C + col, bias ? bias + col : nullptr);
                                 else
                                 {
-                                    float value = alpha * out4[c];
-                                    value += bias ? bias[col] : 0.0f;
-                                    if (beta != 0.0f) value += beta * C[col];
+                                    const float bias_value = bias ? bias[col] : 0.0f;
+                                    float value = std::fma(alpha, out4[c], bias_value);
+                                    if (beta != 0.0f) value = std::fma(beta, C[col], value);
                                     C[col] = value;
                                 }
                             }
@@ -2447,178 +2446,318 @@ namespace llaminar2
             }
 #endif
 
-            // For large M (prefill) and wide N (e.g. BF16 PLE/QSA/UD-Q8_K_XL projections
-            // and 512-expert FP16 routers), use exact 2D 16x16 per-lane_offset L1d-resident
-            // blocking: pack 16 rows of A and 16 cols of B once per 16-lane slice of the
-            // 256-lane tree into L1d stack panels, then compute all 16 4x4 ZMM micro-tiles
-            // purely from L1d into partials[16][16][256]. Zero heap allocation, 16x fewer
-            // weight/activation loads & conversions, 100% bit-identical 256-lane tree!
+            // For large M (prefill) and wide N (e.g. FP16/BF16 routers, BF16 PLE projections,
+            // and QSA key projections), use L1d-resident 6x16 blocking with 6x4 AVX-512
+            // micro-tiles (24 ZMMs, 0 spills), padded lg-outer sequential pre-pack of A
+            // (<=1024-row L3-resident chunks, 0-scatter writes) and hoisted lg-outer sequential
+            // pre-pack of B (16 cols = ~130 KiB L2-hot, +16-float stride pad per lg eliminating
+            // 8 KiB L1d conflict misses):
+            //   - Keeps fold_stack[4][4][25][16] = 25 KiB strictly L1d-pinned (no 4 KiB aliasing).
+            //   - Reuses every B load across 6 rows (1.5x fewer B loads than 4x16) and every
+            //     A load across 4 columns, with explicit unrolled binary-tree fold levels.
+            //   - Balances both wide N (ple_key N=8192 -> m_bands=1, 1.0x DRAM read of B) and
+            //     narrow N (router N=256 -> 2D (nt, mb) grid >= 3*workers, zero barrier tail).
+            //   - Preserves 0-ULP bit-identical 256-lane binary-tree arithmetic.
 #if defined(__AVX512F__) && defined(__AVX512BW__)
             if constexpr (ISA == ISALevel::AVX512 && !HalfStorage)
             {
                 constexpr int kMaxStackRoundedK = 4096;
                 constexpr int kLanes = floating_expert_numerical_contract::kReductionLanes;
                 constexpr int kMaxKSteps = kMaxStackRoundedK / kLanes;
-                constexpr int kMTile = 16;
+                constexpr int kMTile = 6;
                 constexpr int kNTile = 16;
-                if (M >= kMTile && N >= 32 && K <= kMaxStackRoundedK && (K % kLanes) == 0 && !selection)
+                constexpr int kMaxMChunk = 1024;
+                if (M >= 8 && N >= 32 && K <= kMaxStackRoundedK && (K % kLanes) == 0 && !selection)
                 {
-                    const int m_tiles = M / kMTile;
                     const int n_tiles = N / kNTile;
-                    const int total_tiles = m_tiles * n_tiles;
                     const int k_steps = K / kLanes;
                     const std::size_t k_stride = static_cast<std::size_t>(K);
-                    const int full_m = m_tiles * kMTile;
                     const int full_n = n_tiles * kNTile;
-                    auto prefill_2d_work = [&]()
+                    const int workers = std::max(1, omp_in_parallel() ? omp_get_num_threads() : omp_get_max_threads());
+                    static constexpr int kTreeOrder16[16] = {
+                        0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
+
+                    // Pre-pack A into 64B-aligned L3-resident [m_tiles][16 lg][k_steps*6*16 + 16 pad]
+                    // when entering a fresh parallel region; inside an enclosing team, pack
+                    // per-mt a_local[k_steps][6][16] (<= 6 KiB) locally to remain race-free.
+                    const bool use_shared_a_pack = !omp_in_parallel();
+                    thread_local std::vector<float> shared_a_pack;
+
+                    for (int m_chunk0 = 0; m_chunk0 < M; m_chunk0 += kMaxMChunk)
                     {
-#pragma omp for schedule(static)
-                        for (int tile = 0; tile < total_tiles; ++tile)
+                        const int chunk_m = std::min(kMaxMChunk, M - m_chunk0);
+                        const int chunk_m_tiles = (chunk_m + kMTile - 1) / kMTile;
+                        const std::size_t a_lg_stride = static_cast<std::size_t>(k_steps) * kMTile * 16u + 16u;
+                        const std::size_t a_mt_floats = 16u * a_lg_stride;
+                        float *a_pack_base = nullptr;
+                        if (use_shared_a_pack)
                         {
-                            const int mt = tile / n_tiles;
-                            const int nt = tile % n_tiles;
-                            const int row0 = mt * kMTile;
-                            const int col0 = nt * kNTile;
+                            const std::size_t need_a = static_cast<std::size_t>(chunk_m_tiles) * a_mt_floats + 16u;
+                            if (shared_a_pack.size() < need_a)
+                                shared_a_pack.resize(need_a);
+                            a_pack_base = reinterpret_cast<float *>(
+                                (reinterpret_cast<std::uintptr_t>(shared_a_pack.data()) + 63u) & ~std::uintptr_t(63u));
+                        }
 
-                            // Exact 256-lane binary-tree fold using a 4-level 16-lane stack
-                            // (64 KiB total, 16 KiB active level-0 working set vs 256 KiB flat
-                            // partials[16][16][256]) while preserving 0-ULP bit-identical order:
-                            //   step 0,1 -> V[0]+V[8]; step 2,3 -> V[4]+V[12] -> S1[0]; ...
-                            static constexpr int kTreeOrder16[16] = {
-                                0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
-                            alignas(64) float fold_stack[4][kMTile][kNTile][16];
-                            alignas(64) float a_lane[kMTile][kMaxKSteps][16];
-                            alignas(64) float b_lane[kNTile][kMaxKSteps][16];
+                        const int target_tasks = workers * 3;
+                        const int m_bands = (n_tiles >= target_tasks)
+                            ? 1
+                            : std::clamp((target_tasks + n_tiles - 1) / n_tiles, 1, std::max(1, chunk_m_tiles));
+                        const int total_band_tasks = n_tiles * m_bands;
+                        const int base_mt = chunk_m_tiles / m_bands;
+                        const int rem_mt = chunk_m_tiles % m_bands;
 
-                            for (int step_idx = 0; step_idx < 16; ++step_idx)
+                        auto prefill_2d_work = [&]()
+                        {
+                            if (use_shared_a_pack)
                             {
-                                const int lane_offset = kTreeOrder16[step_idx] * 16;
-                                for (int r = 0; r < kMTile; ++r)
+#pragma omp for schedule(static)
+                                for (int mt = 0; mt < chunk_m_tiles; ++mt)
                                 {
-                                    const float *ar = A + static_cast<std::size_t>(row0 + r) * k_stride +
-                                                      static_cast<std::size_t>(lane_offset);
-                                    for (int step = 0; step < k_steps; ++step)
+                                    float *const dst_mt = a_pack_base + static_cast<std::size_t>(mt) * a_mt_floats;
+                                    const int r0 = m_chunk0 + mt * kMTile;
+                                    const float *row_ptrs[kMTile];
+                                    for (int r = 0; r < kMTile; ++r)
+                                        row_ptrs[r] = A + static_cast<std::size_t>(std::min(r0 + r, M - 1)) * k_stride;
+                                    // Loop lg outer for 100% sequential 64-byte stores (zero 16-way L1d scatter).
+                                    for (int lg = 0; lg < 16; ++lg)
                                     {
-                                        __m512 v = _mm512_loadu_ps(ar + static_cast<std::size_t>(step) * kLanes);
-                                        if constexpr (HalfRNE)
-                                        {
-                                            v = _mm512_cvtph_ps(
-                                                _mm512_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
-                                        }
-                                        _mm512_store_ps(a_lane[r][step], v);
-                                    }
-                                }
-                                for (int c = 0; c < kNTile; ++c)
-                                {
-                                    const std::size_t col_base =
-                                        static_cast<std::size_t>(col0 + c) * k_stride +
-                                        static_cast<std::size_t>(lane_offset);
-                                    for (int step = 0; step < k_steps; ++step)
-                                    {
-                                        const std::size_t idx = col_base + static_cast<std::size_t>(step) * kLanes;
-                                        __m512 w;
-                                        if constexpr (WeightType == TensorType::FP32)
-                                        {
-                                            w = _mm512_loadu_ps(static_cast<const float *>(B) + idx);
-                                        }
-                                        else if constexpr (WeightType == TensorType::FP16)
-                                        {
-                                            w = _mm512_cvtph_ps(_mm256_loadu_si256(
-                                                reinterpret_cast<const __m256i *>(
-                                                    static_cast<const std::uint16_t *>(B) + idx)));
-                                        }
-                                        else
-                                        {
-                                            w = _mm512_castsi512_ps(_mm512_slli_epi32(
-                                                _mm512_cvtepu16_epi32(_mm256_loadu_si256(
-                                                    reinterpret_cast<const __m256i *>(
-                                                        static_cast<const std::uint16_t *>(B) + idx))),
-                                                16));
-                                        }
-                                        _mm512_store_ps(b_lane[c][step], w);
-                                    }
-                                }
-
-                                // Trailing-ones count of step_idx equals the exact number of
-                                // binary-tree levels completed by this leaf (0..4).
-                                const int fold_levels = __builtin_ctz(~static_cast<unsigned>(step_idx));
-
-                                // 4x4 grid of 4x4 ZMM micro-tiles purely from L1d (21 ZMMs, zero spills).
-                                for (int br = 0; br < kMTile; br += 4)
-                                {
-                                    for (int bc = 0; bc < kNTile; bc += 4)
-                                    {
-                                        __m512 acc[4][4];
-#pragma GCC unroll 4
-                                        for (int r = 0; r < 4; ++r)
-#pragma GCC unroll 4
-                                            for (int c = 0; c < 4; ++c)
-                                                acc[r][c] = _mm512_setzero_ps();
-
+                                        const std::size_t lane_off = static_cast<std::size_t>(lg) * 16u;
+                                        float *const dst_lg = dst_mt + static_cast<std::size_t>(lg) * a_lg_stride;
                                         for (int step = 0; step < k_steps; ++step)
                                         {
-                                            const __m512 a0 = _mm512_load_ps(a_lane[br + 0][step]);
-                                            const __m512 a1 = _mm512_load_ps(a_lane[br + 1][step]);
-                                            const __m512 a2 = _mm512_load_ps(a_lane[br + 2][step]);
-                                            const __m512 a3 = _mm512_load_ps(a_lane[br + 3][step]);
-#pragma GCC unroll 4
-                                            for (int c = 0; c < 4; ++c)
+                                            const std::size_t k_off = static_cast<std::size_t>(step) * kLanes + lane_off;
+                                            float *const dst_step = dst_lg + static_cast<std::size_t>(step) * (kMTile * 16u);
+                                            for (int r = 0; r < kMTile; ++r)
                                             {
-                                                const __m512 w = _mm512_load_ps(b_lane[bc + c][step]);
-                                                acc[0][c] = _mm512_fmadd_ps(a0, w, acc[0][c]);
-                                                acc[1][c] = _mm512_fmadd_ps(a1, w, acc[1][c]);
-                                                acc[2][c] = _mm512_fmadd_ps(a2, w, acc[2][c]);
-                                                acc[3][c] = _mm512_fmadd_ps(a3, w, acc[3][c]);
+                                                __m512 v = _mm512_loadu_ps(row_ptrs[r] + k_off);
+                                                if constexpr (HalfRNE)
+                                                {
+                                                    v = _mm512_cvtph_ps(
+                                                        _mm512_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+                                                }
+                                                _mm512_store_ps(dst_step + static_cast<std::size_t>(r) * 16u, v);
                                             }
                                         }
-                                        if (fold_levels < 4)
+                                    }
+                                }
+                                // Implicit barrier publishes a_pack_base across all workers.
+                            }
+
+                            thread_local std::vector<float> b_pack_vec;
+                            const std::size_t b_lg_stride = static_cast<std::size_t>(k_steps) * kNTile * 16u + 16u;
+                            const std::size_t need_b = 16u * b_lg_stride + 16u;
+                            if (b_pack_vec.size() < need_b)
+                                b_pack_vec.resize(need_b);
+                            float *const b_pack = reinterpret_cast<float *>(
+                                (reinterpret_cast<std::uintptr_t>(b_pack_vec.data()) + 63u) & ~std::uintptr_t(63u));
+
+                            // 4 fold levels x 4 col-blocks x 25 padded slots (24 live 6x4 vectors + 1 pad) = 25 KiB < 32 KiB L1d.
+                            alignas(64) float fold_stack[4][4][25][16];
+                            alignas(64) float a_local[kMaxKSteps][kMTile][16];
+
+#pragma omp for schedule(static)
+                            for (int task = 0; task < total_band_tasks; ++task)
+                            {
+                                const int nt = task / m_bands;
+                                const int mb = task % m_bands;
+                                const int mt_begin = mb * base_mt + std::min(mb, rem_mt);
+                                const int mt_count = base_mt + (mb < rem_mt ? 1 : 0);
+                                if (mt_count <= 0)
+                                    continue;
+                                const int col0 = nt * kNTile;
+
+                                // Hoisted lg-outer sequential conversion of B[col0..col0+15, 0..K-1] into padded L2-hot b_pack.
+                                for (int lg = 0; lg < 16; ++lg)
+                                {
+                                    const std::size_t lane_off = static_cast<std::size_t>(lg) * 16u;
+                                    float *const dst_lg = b_pack + static_cast<std::size_t>(lg) * b_lg_stride;
+                                    for (int step = 0; step < k_steps; ++step)
+                                    {
+                                        const std::size_t k_off = static_cast<std::size_t>(step) * kLanes + lane_off;
+                                        float *const dst_step = dst_lg + static_cast<std::size_t>(step) * (kNTile * 16u);
+                                        for (int c = 0; c < kNTile; ++c)
                                         {
-#pragma GCC unroll 4
-                                            for (int r = 0; r < 4; ++r)
+                                            const std::size_t idx =
+                                                static_cast<std::size_t>(col0 + c) * k_stride + k_off;
+                                            __m512 w;
+                                            if constexpr (WeightType == TensorType::FP32)
                                             {
-#pragma GCC unroll 4
-                                                for (int c = 0; c < 4; ++c)
-                                                {
-                                                    __m512 cur = acc[r][c];
-                                                    for (int lvl = 0; lvl < fold_levels; ++lvl)
-                                                        cur = _mm512_add_ps(_mm512_load_ps(fold_stack[lvl][br + r][bc + c]), cur);
-                                                    _mm512_store_ps(fold_stack[fold_levels][br + r][bc + c], cur);
-                                                }
+                                                w = _mm512_loadu_ps(static_cast<const float *>(B) + idx);
                                             }
+                                            else if constexpr (WeightType == TensorType::FP16)
+                                            {
+                                                w = _mm512_cvtph_ps(_mm256_loadu_si256(
+                                                    reinterpret_cast<const __m256i *>(
+                                                        static_cast<const std::uint16_t *>(B) + idx)));
+                                            }
+                                            else
+                                            {
+                                                w = _mm512_castsi512_ps(_mm512_slli_epi32(
+                                                    _mm512_cvtepu16_epi32(_mm256_loadu_si256(
+                                                        reinterpret_cast<const __m256i *>(
+                                                            static_cast<const std::uint16_t *>(B) + idx))),
+                                                    16));
+                                            }
+                                            _mm512_store_ps(dst_step + static_cast<std::size_t>(c) * 16u, w);
+                                        }
+                                    }
+                                }
+
+                                for (int mt = mt_begin; mt < mt_begin + mt_count; ++mt)
+                                {
+                                    const int row0 = m_chunk0 + mt * kMTile;
+                                    const int live_r = std::min(kMTile, M - row0);
+                                    const float *const a_mt = use_shared_a_pack
+                                        ? (a_pack_base + static_cast<std::size_t>(mt) * a_mt_floats)
+                                        : nullptr;
+
+                                    for (int step_idx = 0; step_idx < 16; ++step_idx)
+                                    {
+                                        const int lg = kTreeOrder16[step_idx];
+                                        const float *a_lg = nullptr;
+                                        if (use_shared_a_pack)
+                                        {
+                                            a_lg = a_mt + static_cast<std::size_t>(lg) * a_lg_stride;
                                         }
                                         else
                                         {
-                                            // Final leaf (step_idx == 15): fold all 4 levels in registers
-                                            // and publish C[row0+br+r, col0+bc+c] directly (zero 256 KiB pass).
-                                            for (int r = 0; r < 4; ++r)
+                                            const std::size_t lane_off = static_cast<std::size_t>(lg) * 16u;
+                                            for (int r = 0; r < kMTile; ++r)
                                             {
-                                                const std::size_t row_out = static_cast<std::size_t>(row0 + br + r) * N;
+                                                const int src_row = std::min(row0 + r, M - 1);
+                                                const float *const ar =
+                                                    A + static_cast<std::size_t>(src_row) * k_stride + lane_off;
+                                                for (int step = 0; step < k_steps; ++step)
+                                                {
+                                                    __m512 v = _mm512_loadu_ps(ar + static_cast<std::size_t>(step) * kLanes);
+                                                    if constexpr (HalfRNE)
+                                                    {
+                                                        v = _mm512_cvtph_ps(
+                                                            _mm512_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+                                                    }
+                                                    _mm512_store_ps(a_local[step][r], v);
+                                                }
+                                            }
+                                            a_lg = &a_local[0][0][0];
+                                        }
+
+                                        const float *const b_lg = b_pack + static_cast<std::size_t>(lg) * b_lg_stride;
+                                        const int fl = __builtin_ctz(~static_cast<unsigned>(step_idx));
+
+                                        for (int ci = 0; ci < 4; ++ci)
+                                        {
+                                            const int bc = ci * 4;
+                                            __m512 acc[6][4];
+#pragma GCC unroll 6
+                                            for (int r = 0; r < 6; ++r)
+#pragma GCC unroll 4
+                                                for (int c = 0; c < 4; ++c)
+                                                    acc[r][c] = _mm512_setzero_ps();
+
+                                            for (int step = 0; step < k_steps; ++step)
+                                            {
+                                                const float *const a_step = a_lg + static_cast<std::size_t>(step) * (kMTile * 16u);
+                                                const float *const b_step =
+                                                    b_lg + (static_cast<std::size_t>(step) * kNTile + static_cast<std::size_t>(bc)) * 16u;
+                                                const __m512 a0 = _mm512_load_ps(a_step + 0);
+                                                const __m512 a1 = _mm512_load_ps(a_step + 16);
+                                                const __m512 a2 = _mm512_load_ps(a_step + 32);
+                                                const __m512 a3 = _mm512_load_ps(a_step + 48);
+                                                const __m512 a4 = _mm512_load_ps(a_step + 64);
+                                                const __m512 a5 = _mm512_load_ps(a_step + 80);
+#pragma GCC unroll 4
                                                 for (int c = 0; c < 4; ++c)
                                                 {
-                                                    __m512 cur = acc[r][c];
-                                                    cur = _mm512_add_ps(_mm512_load_ps(fold_stack[0][br + r][bc + c]), cur);
-                                                    cur = _mm512_add_ps(_mm512_load_ps(fold_stack[1][br + r][bc + c]), cur);
-                                                    cur = _mm512_add_ps(_mm512_load_ps(fold_stack[2][br + r][bc + c]), cur);
-                                                    cur = _mm512_add_ps(_mm512_load_ps(fold_stack[3][br + r][bc + c]), cur);
-                                                    alignas(64) float tail16[16];
-                                                    _mm512_store_ps(tail16, cur);
-                                                    for (int stride = 8; stride > 0; stride >>= 1)
-                                                        for (int lane = 0; lane < stride; ++lane)
-                                                            tail16[lane] = device_fp32_contract::add(
-                                                                tail16[lane], tail16[lane + stride]);
-                                                    const int cc = col0 + bc + c;
-                                                    const std::size_t out_idx = row_out + static_cast<std::size_t>(cc);
-                                                    if constexpr (HalfRNE || SkinnyEpilogue)
+                                                    const __m512 w = _mm512_load_ps(b_step + static_cast<std::size_t>(c) * 16u);
+                                                    acc[0][c] = _mm512_fmadd_ps(a0, w, acc[0][c]);
+                                                    acc[1][c] = _mm512_fmadd_ps(a1, w, acc[1][c]);
+                                                    acc[2][c] = _mm512_fmadd_ps(a2, w, acc[2][c]);
+                                                    acc[3][c] = _mm512_fmadd_ps(a3, w, acc[3][c]);
+                                                    acc[4][c] = _mm512_fmadd_ps(a4, w, acc[4][c]);
+                                                    acc[5][c] = _mm512_fmadd_ps(a5, w, acc[5][c]);
+                                                }
+                                            }
+
+                                            if (fl == 0)
+                                            {
+#pragma GCC unroll 6
+                                                for (int r = 0; r < 6; ++r)
+#pragma GCC unroll 4
+                                                    for (int c = 0; c < 4; ++c)
+                                                        _mm512_store_ps(fold_stack[0][ci][r * 4 + c], acc[r][c]);
+                                            }
+                                            else if (fl == 1)
+                                            {
+#pragma GCC unroll 6
+                                                for (int r = 0; r < 6; ++r)
+#pragma GCC unroll 4
+                                                    for (int c = 0; c < 4; ++c)
+                                                        _mm512_store_ps(
+                                                            fold_stack[1][ci][r * 4 + c],
+                                                            _mm512_add_ps(_mm512_load_ps(fold_stack[0][ci][r * 4 + c]), acc[r][c]));
+                                            }
+                                            else if (fl == 2)
+                                            {
+#pragma GCC unroll 6
+                                                for (int r = 0; r < 6; ++r)
+#pragma GCC unroll 4
+                                                    for (int c = 0; c < 4; ++c)
                                                     {
-                                                        C[out_idx] = completeSkinnyMatmulValue(
-                                                            tail16[0], alpha, beta, C + out_idx, bias ? bias + cc : nullptr);
+                                                        const int s = r * 4 + c;
+                                                        __m512 t = _mm512_add_ps(_mm512_load_ps(fold_stack[0][ci][s]), acc[r][c]);
+                                                        _mm512_store_ps(
+                                                            fold_stack[2][ci][s],
+                                                            _mm512_add_ps(_mm512_load_ps(fold_stack[1][ci][s]), t));
                                                     }
-                                                    else
+                                            }
+                                            else if (fl == 3)
+                                            {
+#pragma GCC unroll 6
+                                                for (int r = 0; r < 6; ++r)
+#pragma GCC unroll 4
+                                                    for (int c = 0; c < 4; ++c)
                                                     {
-                                                        float value = alpha * tail16[0];
-                                                        value += bias ? bias[cc] : 0.0f;
-                                                        if (beta != 0.0f) value += beta * C[out_idx];
-                                                        C[out_idx] = value;
+                                                        const int s = r * 4 + c;
+                                                        __m512 t = _mm512_add_ps(_mm512_load_ps(fold_stack[0][ci][s]), acc[r][c]);
+                                                        t = _mm512_add_ps(_mm512_load_ps(fold_stack[1][ci][s]), t);
+                                                        _mm512_store_ps(
+                                                            fold_stack[3][ci][s],
+                                                            _mm512_add_ps(_mm512_load_ps(fold_stack[2][ci][s]), t));
+                                                    }
+                                            }
+                                            else
+                                            {
+                                                for (int r = 0; r < live_r; ++r)
+                                                {
+                                                    const std::size_t row_out = static_cast<std::size_t>(row0 + r) * N;
+                                                    for (int c = 0; c < 4; ++c)
+                                                    {
+                                                        const int s = r * 4 + c;
+                                                        __m512 cur = _mm512_add_ps(_mm512_load_ps(fold_stack[0][ci][s]), acc[r][c]);
+                                                        cur = _mm512_add_ps(_mm512_load_ps(fold_stack[1][ci][s]), cur);
+                                                        cur = _mm512_add_ps(_mm512_load_ps(fold_stack[2][ci][s]), cur);
+                                                        cur = _mm512_add_ps(_mm512_load_ps(fold_stack[3][ci][s]), cur);
+                                                        alignas(64) float tail16[16];
+                                                        _mm512_store_ps(tail16, cur);
+                                                        for (int stride = 8; stride > 0; stride >>= 1)
+                                                            for (int lane = 0; lane < stride; ++lane)
+                                                                tail16[lane] = device_fp32_contract::add(
+                                                                    tail16[lane], tail16[lane + stride]);
+                                                        const int cc = col0 + bc + c;
+                                                        const std::size_t out_idx = row_out + static_cast<std::size_t>(cc);
+                                                        if constexpr (HalfRNE || SkinnyEpilogue)
+                                                        {
+                                                            C[out_idx] = completeSkinnyMatmulValue(
+                                                                tail16[0], alpha, beta, C + out_idx, bias ? bias + cc : nullptr);
+                                                        }
+                                                        else
+                                                        {
+                                                            const float bias_value = bias ? bias[cc] : 0.0f;
+                                                            float value = std::fma(alpha, tail16[0], bias_value);
+                                                            if (beta != 0.0f) value = std::fma(beta, C[out_idx], value);
+                                                            C[out_idx] = value;
+                                                        }
                                                     }
                                                 }
                                             }
@@ -2626,28 +2765,23 @@ namespace llaminar2
                                     }
                                 }
                             }
-                        }
+                        };
+                        OMP_WORKSHARE_REGION(prefill_2d_work);
+                    }
 
-                        // Tail rows (M % 16 != 0) across all N columns, and tail columns (N % 16 != 0) across full_m rows.
-                        const int full_rt = full_m / kRowTile;
-                        if (full_rt < row_tiles)
+                    // Tail columns (N % 16 != 0) across all M rows.
+                    if (full_n < N)
+                    {
+                        const int tail_cols = N - full_n;
+                        const int tail_tasks = row_tiles * tail_cols;
+                        auto tail_col_work = [&]()
                         {
-                            const int tail_rt_count = row_tiles - full_rt;
-                            const int tail_tasks = tail_rt_count * N;
-#pragma omp for schedule(static)
-                            for (int t = 0; t < tail_tasks; ++t)
-                                run_tile_col(full_rt + (t / N), t % N);
-                        }
-                        if (full_n < N)
-                        {
-                            const int tail_cols = N - full_n;
-                            const int tail_tasks = full_rt * tail_cols;
 #pragma omp for schedule(static)
                             for (int t = 0; t < tail_tasks; ++t)
                                 run_tile_col(t / tail_cols, full_n + (t % tail_cols));
-                        }
-                    };
-                    OMP_WORKSHARE_REGION(prefill_2d_work);
+                        };
+                        OMP_WORKSHARE_REGION(tail_col_work);
+                    }
                     return true;
                 }
             }
@@ -2692,9 +2826,9 @@ namespace llaminar2
                                     }
                                     else
                                     {
-                                        float value = alpha * reduced4x4[r][c];
-                                        value += bias ? bias[col] : 0.0f;
-                                        if (beta != 0.0f) value += beta * C[output_index];
+                                        const float bias_value = bias ? bias[col] : 0.0f;
+                                        float value = std::fma(alpha, reduced4x4[r][c], bias_value);
+                                        if (beta != 0.0f) value = std::fma(beta, C[output_index], value);
                                         C[output_index] = value;
                                     }
                                 }
@@ -3120,59 +3254,94 @@ namespace llaminar2
 
             try
             {
-                dnnl::memory::dims src_dims = {M, K};
-                dnnl::memory::dims weight_dims = {K, N};
-                dnnl::memory::dims dst_dims = {M, N};
-
-                auto src_md = dnnl::memory::desc(src_dims, dt::f32, tag::ab);
-                auto weight_md = dnnl::memory::desc(weight_dims, dt::f32, transpose_B ? tag::ba : tag::ab);
-                auto dst_md = dnnl::memory::desc(dst_dims, dt::f32, tag::ab);
-
-                // Optional bias descriptor - shape [1, N] for broadcast across rows
-                dnnl::memory::desc bias_md;
-                if (bias)
+                struct CachedFP32MatmulEntry
                 {
-                    dnnl::memory::dims bias_dims = {1, N};
-                    bias_md = dnnl::memory::desc(bias_dims, dt::f32, tag::ab);
+                    int m = 0, n = 0, k = 0;
+                    bool transpose_b = false;
+                    bool has_bias = false;
+                    uint32_t alpha_bits = 0, beta_bits = 0;
+                    bool valid = false;
+                    dnnl::memory::desc src_md;
+                    dnnl::memory::desc weight_md;
+                    dnnl::memory::desc bias_md;
+                    dnnl::memory::desc dst_md;
+                    dnnl::matmul prim;
+                };
+                constexpr int kCacheSlots = 16;
+                static thread_local std::array<CachedFP32MatmulEntry, kCacheSlots> prim_cache{};
+                static thread_local int prim_cache_next = 0;
+
+                uint32_t alpha_bits = 0, beta_bits = 0;
+                std::memcpy(&alpha_bits, &alpha, sizeof(alpha_bits));
+                std::memcpy(&beta_bits, &beta, sizeof(beta_bits));
+                const bool has_bias = (bias != nullptr);
+
+                CachedFP32MatmulEntry *entry = nullptr;
+                for (auto &slot : prim_cache)
+                {
+                    if (slot.valid && slot.m == M && slot.n == N && slot.k == K &&
+                        slot.transpose_b == transpose_B && slot.has_bias == has_bias &&
+                        slot.alpha_bits == alpha_bits && slot.beta_bits == beta_bits)
+                    {
+                        entry = &slot;
+                        break;
+                    }
+                }
+                if (!entry)
+                {
+                    entry = &prim_cache[static_cast<size_t>(prim_cache_next % kCacheSlots)];
+                    prim_cache_next = (prim_cache_next + 1) % kCacheSlots;
+                    dnnl::memory::dims src_dims = {M, K};
+                    dnnl::memory::dims weight_dims = {K, N};
+                    dnnl::memory::dims dst_dims = {M, N};
+
+                    entry->src_md = dnnl::memory::desc(src_dims, dt::f32, tag::ab);
+                    entry->weight_md = dnnl::memory::desc(weight_dims, dt::f32, transpose_B ? tag::ba : tag::ab);
+                    entry->dst_md = dnnl::memory::desc(dst_dims, dt::f32, tag::ab);
+                    if (has_bias)
+                    {
+                        dnnl::memory::dims bias_dims = {1, N};
+                        entry->bias_md = dnnl::memory::desc(bias_dims, dt::f32, tag::ab);
+                    }
+
+                    dnnl::primitive_attr attr;
+                    dnnl::post_ops ops;
+                    if (alpha != 1.0f)
+                        ops.append_eltwise(dnnl::algorithm::eltwise_linear, alpha, 0.0f);
+                    if (beta != 0.0f)
+                        ops.append_sum(beta);
+                    attr.set_post_ops(ops);
+
+                    dnnl::matmul::primitive_desc matmul_pd = has_bias
+                        ? dnnl::matmul::primitive_desc(onednn_engine(), entry->src_md, entry->weight_md, entry->bias_md, entry->dst_md, attr)
+                        : dnnl::matmul::primitive_desc(onednn_engine(), entry->src_md, entry->weight_md, entry->dst_md, attr);
+                    entry->prim = dnnl::matmul(matmul_pd);
+                    entry->m = M;
+                    entry->n = N;
+                    entry->k = K;
+                    entry->transpose_b = transpose_B;
+                    entry->has_bias = has_bias;
+                    entry->alpha_bits = alpha_bits;
+                    entry->beta_bits = beta_bits;
+                    entry->valid = true;
                 }
 
-                dnnl::primitive_attr attr;
-                dnnl::post_ops ops;
-
-                // Use eltwise linear for alpha scaling: f(x) = alpha * x + 0
-                // This is more robust than set_scales_mask for simple scalar multiplication
-                if (alpha != 1.0f)
-                {
-                    ops.append_eltwise(dnnl::algorithm::eltwise_linear, alpha, 0.0f);
-                }
-                if (beta != 0.0f)
-                {
-                    ops.append_sum(beta);
-                }
-                attr.set_post_ops(ops);
-
-                // Create primitive descriptor with or without bias
-                dnnl::matmul::primitive_desc matmul_pd = bias
-                                                             ? dnnl::matmul::primitive_desc(onednn_engine(), src_md, weight_md, bias_md, dst_md, attr)
-                                                             : dnnl::matmul::primitive_desc(onednn_engine(), src_md, weight_md, dst_md, attr);
-
-                dnnl::memory src_mem(src_md, onednn_engine(), const_cast<float *>(A));
-                dnnl::memory weight_mem(weight_md, onednn_engine(), const_cast<float *>(B));
-                dnnl::memory dst_mem(dst_md, onednn_engine(), C);
+                dnnl::memory src_mem(entry->src_md, onednn_engine(), const_cast<float *>(A));
+                dnnl::memory weight_mem(entry->weight_md, onednn_engine(), const_cast<float *>(B));
+                dnnl::memory dst_mem(entry->dst_md, onednn_engine(), C);
 
                 std::unordered_map<int, dnnl::memory> args;
+                args.reserve(has_bias ? 4u : 3u);
                 args.insert({DNNL_ARG_SRC, src_mem});
                 args.insert({DNNL_ARG_WEIGHTS, weight_mem});
                 args.insert({DNNL_ARG_DST, dst_mem});
-
-                // Add bias memory if provided
-                if (bias)
+                if (has_bias)
                 {
-                    dnnl::memory bias_mem(bias_md, onednn_engine(), const_cast<float *>(bias));
+                    dnnl::memory bias_mem(entry->bias_md, onednn_engine(), const_cast<float *>(bias));
                     args.insert({DNNL_ARG_BIAS, bias_mem});
                 }
 
-                dnnl::matmul(matmul_pd).execute(onednn_stream(), args);
+                entry->prim.execute(onednn_stream(), args);
                 onednn_stream().wait();
             }
             catch (const dnnl::error &e)
