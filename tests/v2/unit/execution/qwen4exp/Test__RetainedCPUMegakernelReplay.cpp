@@ -28,9 +28,25 @@
 #include <gtest/gtest.h>
 #include <omp.h>
 
+#include "backends/BackendManager.h"
 #include "collective/NativeCPUCollectiveProgram.h"
+#include "execution/compute_stages/stages/AttentionOutputGateStage.h"
+#include "execution/compute_stages/stages/FusedQKVGEMMStage.h"
+#include "execution/compute_stages/stages/GEMMStage.h"
+#include "execution/compute_stages/stages/KVCacheAppendStage.h"
+#include "execution/compute_stages/stages/QGateSplitStage.h"
 #include "execution/compute_stages/stages/RMSNormStage.h"
+#include "execution/compute_stages/stages/RoPEStage.h"
+#include "execution/compute_stages/stages/qwen4exp/Qwen4ExpHyperconnectionBuilder.h"
+#include "execution/compute_stages/stages/qwen4exp/Qwen4ExpSparseAttentionBuilder.h"
+#include "execution/compute_stages/stages/qwen4exp/RetainedCPUGroupedVerifierStages.h"
 #include "execution/global/GlobalOrchestrator.h"
+#include "execution/local_execution/device/DeviceContext.h"
+#include "execution/local_execution/device/DeviceWorkspaceManager.h"
+#include "execution/local_execution/graph/ComputeGraph.h"
+#include "execution/local_execution/graph/IGraphBuilder.h"
+#include "execution/qwen4exp/Qwen4ExpAuxiliaryState.h"
+#include "kernels/cpu/CPURingKVCache.h"
 #include "kernels/cpu/gdn/CPUFixedEpochGDN.h"
 #include "kernels/cpu/gdn/CPUGatedDeltaNet.h"
 #include "kernels/common/DeviceSwiGLUNumericalContract.h"
@@ -46,13 +62,19 @@
 #include "kernels/cpu/primitives/VectorPrimitives.h"
 #include "kernels/cpu/qwen4exp/CPUHCCompactInject.h"
 #include "kernels/qwen4exp/Qwen4ExpKernels.h"
+#include "kernels/qwen4exp/QwenSparseAttention.h"
+#include "loaders/PreparedWeightStore.h"
 #include "mocks/MockRankOrchestrator.h"
+#include "models/GraphTypes.h"
 #include "models/qwen4exp/Qwen4ExpRetainedGDNPreAttentionPolicy.h"
 #include "tensors/FP16Utils.h"
 #include "tensors/SIMDHelpers.h"
 #include "tensors/TensorClasses.h"
+#include "utils/CPUPreparedStoreTestAdmission.h"
+#include "utils/MPIContext.h"
 #include "utils/NativeQuantisedTestPartialStorage.h"
 #include "utils/OpenMPUtils.h"
+#include "utils/PreparedWeightTestHarness.h"
 #include "utils/QuantizedVerifierFormats.h"
 
 #include <algorithm>
@@ -2758,6 +2780,571 @@ TEST(RetainedCPUMegakernelReplay, ParallelExactSoftmaxRowFP32ZeroUlpReplay)
                                       static_cast<size_t>(n) * sizeof(float)), 0)
                     << "softmax mismatch tid=" << t;
             }
+        }
+    }
+}
+
+/**
+ * @test Qwen4 CPU P0 Regression (`CPUQwenSparseExecution.h`): `executeHeadGroupMultiRowAVX512`
+ *       with `selected_count` in `{2049, 2050, 2051}` (`stride = 2064 > QwenSparseSelected = 2051`,
+ *       context > 2,048 tokens) must NEVER overflow `logits_buf` and must match serial single-row
+ *       `cpuQwenSparseAttention` with 0-ULP bit identity across both `<8, 4>` (Qwen4-35B TP=2) and
+ *       `<12, 2>` (QFN) GQA shapes.
+ */
+TEST(RetainedCPUMegakernelReplay, CPUQwenSparseMultiRowMaxSelected2051ZeroUlpReplay)
+{
+    if (activeISALevel() == ISALevel::Scalar)
+        GTEST_SKIP() << "QSA native CPU attention requires AVX2/AVX-512/NEON";
+    if (!llaminar2::hasCPUBackend())
+        llaminar2::initCPUBackend(-1);
+
+    struct ShapeCase
+    {
+        int query_heads;
+        int kv_heads;
+        int gqa;
+        int live_rows;
+    };
+    // Case 1 triggers executeHeadGroupMultiRowAVX512<8, 4> (threads=1, ((8+3)/4)*1 = 2 >= 2*1).
+    // Case 2 triggers executeHeadGroupMultiRowAVX512<12, 2> (threads=1, ((4+1)/2)*1 = 2 >= 1).
+    const std::array<ShapeCase, 2> cases = {{
+        {8, 1, 8, 8},
+        {12, 1, 12, 4},
+    }};
+
+    constexpr int kPrefix = 2060;
+    constexpr int kHeadDim = qwen4exp::QwenSparseHeadDim;
+    constexpr int kSelStride = qwen4exp::QwenSparseSelected; // 2051
+    constexpr std::size_t kRowBytes = static_cast<std::size_t>(kHeadDim) * sizeof(float);
+
+    for (const auto &sc : cases)
+    {
+        SCOPED_TRACE(::testing::Message()
+                     << "q_heads=" << sc.query_heads << " gqa=" << sc.gqa << " live_rows=" << sc.live_rows);
+        const int total_tokens = kPrefix + sc.live_rows;
+        const std::size_t kv_floats =
+            static_cast<std::size_t>(total_tokens) * static_cast<std::size_t>(sc.kv_heads) * kHeadDim;
+        std::vector<float> k_bank = makeDeterministicFloats(kv_floats, 10100 + sc.query_heads);
+        std::vector<float> v_bank = makeDeterministicFloats(kv_floats, 10200 + sc.query_heads);
+        const std::size_t q_floats =
+            static_cast<std::size_t>(sc.live_rows) * static_cast<std::size_t>(sc.query_heads) * kHeadDim;
+        std::vector<float> query = makeDeterministicFloats(q_floats, 10300 + sc.query_heads);
+
+        std::vector<std::int32_t> selected(static_cast<std::size_t>(sc.live_rows) * kSelStride, -1);
+        std::vector<std::int32_t> counts(static_cast<std::size_t>(sc.live_rows), 0);
+        // Share a common 2048-token prefix across all rows and test counts in {2049, 2050, 2051}
+        // so `stride = (max_count + 15) & ~15 = 2064 > QwenSparseSelected = 2051`!
+        const std::array<int, 4> row_counts = {2049, 2050, 2051, 2051};
+        for (int r = 0; r < sc.live_rows; ++r)
+        {
+            const int cnt = row_counts[static_cast<std::size_t>(r % 4)];
+            counts[static_cast<std::size_t>(r)] = cnt;
+            std::int32_t *dst = selected.data() + static_cast<std::size_t>(r) * kSelStride;
+            for (int i = 0; i < 2048; ++i)
+                dst[i] = i;
+            for (int i = 2048; i < cnt; ++i)
+                dst[i] = kPrefix + r - (cnt - 1 - i);
+        }
+
+        const auto make_bank = [&](const std::vector<float> &buf) {
+            return qwen4exp::QwenSparseNativeBank{
+                .data = buf.data(),
+                .token_stride_bytes = static_cast<std::size_t>(sc.kv_heads) * kRowBytes,
+                .head_stride_bytes = kRowBytes,
+                .codec = TensorType::FP32,
+                .centroids = nullptr,
+                .rotations = {nullptr, nullptr},
+            };
+        };
+        const qwen4exp::QwenSparseKV kv_view{
+            .keys = make_bank(k_bank),
+            .values = make_bank(v_bank),
+            .addressing = qwen4exp::QwenSparseKVAddressing::FixedLogicalView,
+            .logical_view = {.logical_row_origin = 0, .physical_row_capacity = total_tokens},
+        };
+
+        // Serial 1-row-at-a-time oracle (never enters executeHeadGroupMultiRowAVX512).
+        std::vector<float> ref_out(q_floats, -11.0f);
+        {
+            llaminar::v2::ThreadCountGuard single(1);
+            for (int r = 0; r < sc.live_rows; ++r)
+            {
+                const qwen4exp::QwenSparseReplay r1{kPrefix + r, 1, 0};
+                const qwen4exp::QwenSparseAttention p1{
+                    .replay = &r1,
+                    .query = query.data() + static_cast<std::size_t>(r) * sc.query_heads * kHeadDim,
+                    .kv = kv_view,
+                    .selected = selected.data() + static_cast<std::size_t>(r) * kSelStride,
+                    .selected_count = counts.data() + r,
+                    .gate = nullptr,
+                    .output = ref_out.data() + static_cast<std::size_t>(r) * sc.query_heads * kHeadDim,
+                    .gpu_partials = nullptr,
+                    .observations = nullptr,
+                    .row_capacity = 1,
+                    .token_capacity = total_tokens,
+                    .query_heads = sc.query_heads,
+                    .kv_heads = sc.kv_heads,
+                    .query_head_start = 0,
+                    .kv_head_start = 0,
+                    .gqa_group_size = sc.gqa,
+                };
+                qwen4exp::cpuQwenSparseAttention(p1);
+            }
+        }
+
+        // Multi-row production execution on threads={1, 4} (threads=1 triggers multi-row AVX-512!).
+        for (const int threads : {1, 4})
+        {
+            llaminar::v2::ThreadCountGuard team(threads);
+            std::vector<float> got_out(q_floats, -17.0f);
+            const qwen4exp::QwenSparseReplay rm{kPrefix, sc.live_rows, 0};
+            const qwen4exp::QwenSparseAttention pm{
+                .replay = &rm,
+                .query = query.data(),
+                .kv = kv_view,
+                .selected = selected.data(),
+                .selected_count = counts.data(),
+                .gate = nullptr,
+                .output = got_out.data(),
+                .gpu_partials = nullptr,
+                .observations = nullptr,
+                .row_capacity = sc.live_rows,
+                .token_capacity = total_tokens,
+                .query_heads = sc.query_heads,
+                .kv_heads = sc.kv_heads,
+                .query_head_start = 0,
+                .kv_head_start = 0,
+                .gqa_group_size = sc.gqa,
+            };
+            qwen4exp::cpuQwenSparseAttention(pm);
+            EXPECT_EQ(std::memcmp(got_out.data(), ref_out.data(), q_floats * sizeof(float)), 0)
+                << "QSA multi-row selected_count=2049..2051 mismatch threads=" << threads;
+        }
+    }
+}
+
+/**
+ * @test Qwen4 CPU P0 Regression (`RetainedCPUGroupedVerifierQSAStage`): deferred-verifier QSA
+ *       (`query_demand == RankingOnly`, `snapshot_stage != null`, `context > 2,048`) binds
+ *       `query_proj_row_work_` to `transactionPrior.storage` (written by `snapshotPrior`), NOT
+ *       `QFN_QSA_REPLAY`. Verifies:
+ *         1. `query_proj_row_work_` is prepared before execution (even without `bindWorkspace`),
+ *         2. `snapshotPrior` runs BEFORE `query_proj_row_work_` observes `transactionPrior.storage`
+ *            (with `0x5a`-poisoned prior storage before each replay),
+ *         3. Lowered `RetainedCPUGroupedVerifierQSAStage` matches the unlowered reference graph
+ *            byte-for-byte (0-ULP) across both mid-batch 2048 crossing (`prefix=2046, M=4`) and
+ *            all-ranking `selected_count=2049..2051` (`prefix=2052, M=4`).
+ */
+TEST(RetainedCPUMegakernelReplay, CPUGroupedVerifierQSAQueryRowWorkAfterSnapshotPriorReplay)
+{
+    if (activeISALevel() == ISALevel::Scalar)
+        GTEST_SKIP() << "QSA native CPU attention requires AVX2/AVX-512/NEON";
+    if (!llaminar2::hasCPUBackend())
+        llaminar2::initCPUBackend(-1);
+
+    constexpr int kM = 4;
+    constexpr int kH = 64;
+    constexpr int kR = 64;
+    constexpr int kHeads = 2;
+    constexpr int kKvHeads = 1;
+    constexpr int kHeadDim = qwen4exp::QwenSparseHeadDim; // 256
+    constexpr int kTokenCap = 2064;
+    constexpr int kBlockCap = kTokenCap / 4; // 516 > 512
+    constexpr int kPosCap = 4096;
+
+    using Float = Qwen4ExpFloatBinding;
+    using Int = Qwen4ExpIntBinding;
+    using Weight = Qwen4ExpImmutableWeightBinding;
+
+    // Shared deterministic immutable weights (PreparedWeightStore CPU-admitted).
+    FP32Tensor hc_norm_gain{{4 * kH}};
+    FP32Tensor hc_down_w{{kR, 4 * kH}}, hc_up_w{{4 * kH, kR}}, hc_inj_w{{4, 4 * kH}};
+    FP32Tensor wq{{kHeads * 2 * kHeadDim, kH}}, wk{{kKvHeads * kHeadDim, kH}}, wv{{kKvHeads * kHeadDim, kH}};
+    FP32Tensor qsa_q_w{{512, kH}}, qsa_k_w{{128, kH}}, qsa_q_gain{{128}}, qsa_k_gain{{128}};
+    FP32Tensor wo{{kH, kHeads * kHeadDim}};
+    auto fill_t = [](FP32Tensor &t, int seed, float scale = 0.25f) {
+        const auto v = makeDeterministicFloats(t.numel(), seed);
+        for (std::size_t i = 0; i < t.numel(); ++i)
+            t.mutable_data()[i] = v[i] * scale;
+    };
+    fill_t(hc_norm_gain, 11, 1.0f);
+    for (std::size_t i = 0; i < hc_norm_gain.numel(); ++i)
+        hc_norm_gain.mutable_data()[i] = 1.0f + 0.05f * hc_norm_gain.data()[i];
+    fill_t(hc_down_w, 12);
+    fill_t(hc_up_w, 13);
+    fill_t(hc_inj_w, 14);
+    fill_t(wq, 15);
+    fill_t(wk, 16);
+    fill_t(wv, 17);
+    fill_t(qsa_q_w, 18);
+    fill_t(qsa_k_w, 19);
+    fill_t(wo, 20);
+    std::fill_n(qsa_q_gain.mutable_data(), qsa_q_gain.numel(), 1.0f);
+    std::fill_n(qsa_k_gain.mutable_data(), qsa_k_gain.numel(), 1.0f);
+
+    PreparedWeightStore store{ModelContextId{99401}};
+    admitCPUPreparedStoreForTest(
+        store,
+        {&hc_down_w, &hc_up_w, &hc_inj_w, &wq, &wk, &wv, &qsa_q_w, &qsa_k_w, &wo});
+    auto prep = [&](TensorBase &t, const char *name) {
+        auto b = makePreparedWeightTestBinding(&t, DeviceId::cpu(), name, store.modelId());
+        b.prepared = store.prepareGemm(b);
+        return b;
+    };
+    const auto b_down = prep(hc_down_w, "blk.0.hc_down.weight");
+    const auto b_up = prep(hc_up_w, "blk.0.hc_up.weight");
+    const auto b_inj = prep(hc_inj_w, "blk.0.hc_inj.weight");
+    const auto b_wq = prep(wq, "blk.0.attn_q.weight");
+    const auto b_wk = prep(wk, "blk.0.attn_k.weight");
+    const auto b_wv = prep(wv, "blk.0.attn_v.weight");
+    const auto b_qsa_q = prep(qsa_q_w, "blk.0.indexer.q_proj.weight");
+    const auto b_qsa_k = prep(qsa_k_w, "blk.0.indexer.k_proj.weight");
+    const auto b_wo = prep(wo, "blk.0.attn_output.weight");
+
+    // Pre-generate deterministic prefix KV history & pooled keys up to 2052 tokens.
+    const auto prefix_k_vals = makeDeterministicFloats(static_cast<std::size_t>(2052 * kKvHeads * kHeadDim), 501);
+    const auto prefix_v_vals = makeDeterministicFloats(static_cast<std::size_t>(2052 * kKvHeads * kHeadDim), 502);
+    const auto init_pools = makeDeterministicFloats(static_cast<std::size_t>(kBlockCap * 128), 503);
+    const auto init_partial = makeDeterministicFloats(static_cast<std::size_t>(4 * 128), 504);
+    const auto trunk_vals = makeDeterministicFloats(static_cast<std::size_t>(kM * 4 * kH), 505);
+
+    struct Lane
+    {
+        MPIContext mpi{0, 1, MPI_COMM_WORLD};
+        std::shared_ptr<IKVCache> cache;
+        Qwen4ExpAuxiliaryState *aux = nullptr;
+        LayerWeights lw;
+        FP32Tensor trunk{{kM, 4 * kH}}, norm{{kM, 4 * kH}}, down{{kM, kR}}, act{{kM, kR}},
+            read_logits{{kM, 4 * kH}}, mixed{{kM, kH}};
+        FP32Tensor q_raw{{kM, kHeads * 2 * kHeadDim}}, q_split{{kM, kHeads * kHeadDim}},
+            gate_split{{kM, kHeads * kHeadDim}}, k_proj{{kM, kKvHeads * kHeadDim}},
+            v_proj{{kM, kKvHeads * kHeadDim}}, attn_out{{kM, kHeads * kHeadDim}}, wo_out{{kM, kH}};
+        FP32Tensor qsa_q{{kM, 512}}, qsa_raw_k{{kM, 128}}, qsa_ret_k{{kM, 128}},
+            qsa_partial{{4, 128}}, qsa_pools{{kBlockCap, 128}},
+            qsa_prep_q{{kM, 512}}, qsa_scores{{kM, kBlockCap}};
+        INT32Tensor replay{{3}}, prior{{388}}, traffic{{2}}, copied{{2}},
+            selected{{kM, qwen4exp::QwenSparseSelected}}, selected_count{{kM}};
+        ComputeGraph graph;
+    };
+
+    auto build_lane = [&](Lane &ln, int prefix_tokens, bool lower) {
+        ln.cache = createCPURingKVCache(
+            ActivationPrecision::FP32, ln.mpi, 1, 1, kTokenCap, kKvHeads, kHeadDim, DeviceId::cpu());
+        FP32Tensor pk{{static_cast<std::size_t>(prefix_tokens), static_cast<std::size_t>(kKvHeads * kHeadDim)}};
+        FP32Tensor pv{{static_cast<std::size_t>(prefix_tokens), static_cast<std::size_t>(kKvHeads * kHeadDim)}};
+        std::copy_n(prefix_k_vals.data(), pk.numel(), pk.mutable_data());
+        std::copy_n(prefix_v_vals.data(), pv.numel(), pv.mutable_data());
+        ASSERT_TRUE(ln.cache->append(0, 0, &pk, &pv, prefix_tokens));
+
+        std::copy_n(init_pools.data(), ln.qsa_pools.numel(), ln.qsa_pools.mutable_data());
+        std::copy_n(init_partial.data(), ln.qsa_partial.numel(), ln.qsa_partial.mutable_data());
+        std::copy_n(trunk_vals.data(), ln.trunk.numel(), ln.trunk.mutable_data());
+        std::fill_n(ln.wo_out.mutable_data(), ln.wo_out.numel(), -77.0f);
+        // Explicitly poison prior storage with 0x5a so reading query_proj_row_work_ BEFORE
+        // snapshotPrior deterministically throws "Projection work native publication exceeds admitted bounds"!
+        std::memset(ln.prior.raw_mutable_data(), 0x5a, ln.prior.size_bytes());
+        std::memset(ln.traffic.raw_mutable_data(), 0x6b, ln.traffic.size_bytes());
+
+        Qwen4ExpAuxiliaryState::Params aux_p{
+            .cache = *ln.cache, .device = DeviceId::cpu(), .requestCapacity = 1, .eosToken = 42};
+        aux_p.sparseLayers.push_back({
+            0, 0, 0, kTokenCap,
+            Float(ln.qsa_pools, BufferId::QFN_QSA_POOLED_KEYS),
+            Float(ln.qsa_partial, BufferId::QFN_QSA_PARTIAL_KEYS),
+            Qwen4ExpAuxiliaryState::SparseVerifierStorage{
+                kM,
+                Float(ln.qsa_ret_k, BufferId::QFN_QSA_CANDIDATE_RAW_KEYS),
+                Int(ln.copied, BufferId::QFN_QSA_CANDIDATE_COPY_BYTES),
+                {Int(ln.prior, BufferId::QFN_QSA_TRANSACTION_PRIOR)},
+                Int(ln.traffic, BufferId::QFN_QSA_TRANSACTION_PRIOR_TRAFFIC)}});
+        auto aux_uptr = std::make_unique<Qwen4ExpAuxiliaryState>(std::move(aux_p));
+        ln.aux = aux_uptr.get();
+        ln.cache->attachAuxiliaryState(std::move(aux_uptr), nullptr);
+
+        const std::string pfx = "layer0.";
+        // 1. HC read prefix
+        auto hc_read = Qwen4ExpHyperconnectionBuilder::appendRead(
+            ln.graph,
+            Qwen4ExpHyperconnectionContext{
+                .device = DeviceId::cpu(),
+                .mpi = &ln.mpi,
+                .prefix = pfx + "attn_hc_",
+                .rows = {kM, {}},
+                .hidden = kH,
+                .lowRank = kR,
+                .epsilon = 1e-6f,
+                .arithmetic = Qwen4ExpProjectionArithmetic::DecodeEquivalentVerifier},
+            Qwen4ExpHyperconnectionBlockWeights{
+                .read = {Weight(hc_norm_gain),
+                         Qwen4ExpPreparedProjection(b_down, store, DeviceId::cpu()),
+                         Qwen4ExpPreparedProjection(b_up, store, DeviceId::cpu())},
+                .inject = Qwen4ExpPreparedProjection(b_inj, store, DeviceId::cpu())},
+            Qwen4ExpHyperconnectionReadBuffers{
+                .trunk = Float(ln.trunk, BufferId::HIDDEN_STATE),
+                .normalized = Float(ln.norm, BufferId::QFN_HC_NORMALIZED),
+                .down = Float(ln.down, BufferId::QFN_HC_DOWN),
+                .activatedDown = Float(ln.down, BufferId::QFN_HC_DOWN),
+                .readLogits = Float(ln.read_logits, BufferId::QFN_HC_READ_LOGITS),
+                .mixed = Float(ln.mixed, BufferId::NORMALIZED)},
+            {});
+        const std::string mixed_node = hc_read.terminal();
+
+        // 2. QKV + QGateSplit + RoPE + PrepareReplay + SnapshotPrior + KVCacheAppend
+        FusedQKVGEMMStage::Params qkv_p;
+        qkv_p.device_id = DeviceId::cpu();
+        qkv_p.mpi_ctx = &ln.mpi;
+        qkv_p.input = &ln.mixed;
+        qkv_p.m = kM;
+        qkv_p.k = kH;
+        qkv_p.wq = &wq;
+        qkv_p.output_q = &ln.q_raw;
+        qkv_p.n_q = kHeads * 2 * kHeadDim;
+        qkv_p.wk = &wk;
+        qkv_p.output_k = &ln.k_proj;
+        qkv_p.n_k = kKvHeads * kHeadDim;
+        qkv_p.wv = &wv;
+        qkv_p.output_v = &ln.v_proj;
+        qkv_p.n_v = kKvHeads * kHeadDim;
+        qkv_p.input_buffer_id = BufferId::NORMALIZED;
+        qkv_p.output_q_buffer_id = BufferId::Q_PROJ;
+        qkv_p.output_k_buffer_id = BufferId::K_PROJ;
+        qkv_p.output_v_buffer_id = BufferId::V_PROJ;
+        qkv_p.force_decode_equivalent_verifier_prefill = true;
+        qkv_p.prepared_ref_q = b_wq.prepared;
+        qkv_p.prepared_ref_k = b_wk.prepared;
+        qkv_p.prepared_ref_v = b_wv.prepared;
+        qkv_p.prepared_store = &store;
+        ln.graph.addNode(pfx + "qkv_proj", std::make_unique<FusedQKVGEMMStage>(qkv_p), DeviceId::cpu());
+        ln.graph.addDependency(pfx + "qkv_proj", mixed_node);
+
+        QGateSplitStage::Params split_p;
+        split_p.device_id = DeviceId::cpu();
+        split_p.mpi_ctx = &ln.mpi;
+        split_p.input = &ln.q_raw;
+        split_p.output_q = &ln.q_split;
+        split_p.output_gate = &ln.gate_split;
+        split_p.seq_len = kM;
+        split_p.n_heads = kHeads;
+        split_p.head_dim = kHeadDim;
+        split_p.input_buffer_id = BufferId::Q_PROJ;
+        split_p.output_q_buffer_id = BufferId::MTP_Q_PROJ;
+        split_p.output_gate_buffer_id = BufferId::ATTN_OUTPUT_GATE;
+        ln.graph.addNode(pfx + "q_gate_split", std::make_unique<QGateSplitStage>(split_p), DeviceId::cpu());
+        ln.graph.addDependency(pfx + "q_gate_split", pfx + "qkv_proj");
+
+        RoPEStage::Params rope_p;
+        rope_p.device_id = DeviceId::cpu();
+        rope_p.mpi_ctx = &ln.mpi;
+        rope_p.Q = &ln.q_split;
+        rope_p.K = &ln.k_proj;
+        rope_p.n_heads = kHeads;
+        rope_p.n_kv_heads = kKvHeads;
+        rope_p.head_dim = kHeadDim;
+        rope_p.pos_offset = prefix_tokens;
+        rope_p.theta_base = 10000.0f;
+        rope_p.seq_len = kM;
+        rope_p.partial_rotary_factor = 0.25f;
+        rope_p.force_decode_equivalent_verifier_prefill = true;
+        rope_p.q_buffer_id = BufferId::MTP_Q_PROJ;
+        rope_p.k_buffer_id = BufferId::K_PROJ;
+        ln.graph.addNode(pfx + "rope", std::make_unique<RoPEStage>(rope_p), DeviceId::cpu());
+        ln.graph.addDependency(pfx + "rope", pfx + "q_gate_split");
+
+        using QSAStage = QwenSparseAttentionStage;
+        ln.graph.addNode(
+            pfx + "qsa_prepare_replay",
+            std::make_unique<QSAStage>(QSAStage::Params{
+                .device_id = DeviceId::cpu(),
+                .mpi_ctx = &ln.mpi,
+                .rowCapacity = kM,
+                .tokenCapacity = kTokenCap,
+                .replay = Int(ln.replay, BufferId::QFN_QSA_REPLAY),
+                .operation = QSAStage::PrepareReplay{
+                    *ln.cache, 0, 0, std::nullopt,
+                    QSAStage::PrepareReplay::ContiguousPositions{prefix_tokens}, std::nullopt}}),
+            DeviceId::cpu());
+        ln.graph.addDependency(pfx + "qsa_prepare_replay", pfx + "rope");
+
+        auto prior_cap = ln.aux->appendSparseVerifierPrior(
+            ln.graph, pfx, 0, 0, kM,
+            Int(ln.replay, BufferId::QFN_QSA_REPLAY), {pfx + "qsa_prepare_replay"});
+
+        KVCacheAppendStage::Params kva_p;
+        kva_p.device_id = DeviceId::cpu();
+        kva_p.mpi_ctx = &ln.mpi;
+        kva_p.K = &ln.k_proj;
+        kva_p.V = &ln.v_proj;
+        kva_p.kv_cache = ln.cache.get();
+        kva_p.layer_idx = 0;
+        kva_p.seq_idx = 0;
+        kva_p.num_tokens = kM;
+        kva_p.batch_size = 1;
+        kva_p.seq_len = kM;
+        kva_p.append_semantics = KVCacheAppendSemantics::DecodeEquivalentVerifier;
+        ln.graph.addNode(pfx + "kv_append", std::make_unique<KVCacheAppendStage>(kva_p), DeviceId::cpu());
+        ln.graph.addDependency(pfx + "kv_append", pfx + "rope");
+        prior_cap.orderBefore(ln.graph, pfx + "kv_append");
+
+        const auto &pool = ln.aux->sparse(0, 0);
+        AttentionConsumerBinding consumer{
+            FullAttentionLayerIdentity::main(
+                LayerGraphSourceIdentity::main(0, 1, 0, GraphCacheLayerIndex::ModelGlobal),
+                GraphAttentionConsumer::Selected),
+            ln.lw, pfx, DeviceId::cpu(),
+            {ln.mixed, BufferId::NORMALIZED},
+            {ln.q_split, BufferId::MTP_Q_PROJ},
+            {ln.attn_out, BufferId::ATTN_OUTPUT},
+            ln.cache.get(), 0, 0, kM, 1, kHeads, kKvHeads, 0, 0, {},
+            mixed_node, pfx + "rope", pfx + "kv_append"};
+        Qwen4ExpSparseAttentionPolicy pol{
+            .hidden = kH,
+            .tokenCapacity = kTokenCap,
+            .blockCapacity = kBlockCap,
+            .positionCapacity = kPosCap,
+            .rotaryDimension = 64,
+            .epsilon = 1e-6f,
+            .representation = qwen4exp::QwenSparseScalar::FP32,
+            .projectionArithmetic = Qwen4ExpProjectionArithmetic::DecodeEquivalentVerifier,
+            .projectionRows = std::nullopt,
+            .mpi = &ln.mpi,
+            .rotarySource = qwen4exp::QwenSparseRotarySource::AnalyticTheta,
+            .ropeTheta = 10000.0f,
+            .publication = Qwen4ExpSparsePublication::DeferredVerifierAcceptance,
+            .poolSelection = qwen4exp::QwenSparsePoolSelection::Installed,
+            .attentionArithmetic = qwen4exp::QwenSparseAttentionArithmetic::FixedFP32,
+            .executionPhase = ForwardExecutionPhase::Decode,
+            .retainedMtpCandidateRows = kM,
+            .queryExecutionProgram = SparseQueryExecutionProgram::RankingPossible,
+            .prefillQueryProof = std::nullopt,
+            .submissionIntent = ForwardGraphSubmissionIntent::Execute,
+            .gqaGroupSize = kHeads};
+        Qwen4ExpSparseAttentionWeights qsa_w{
+            Qwen4ExpPreparedProjection(b_qsa_q, store, DeviceId::cpu()),
+            Qwen4ExpPreparedProjection(b_qsa_k, store, DeviceId::cpu()),
+            Weight(qsa_q_gain), Weight(qsa_k_gain), std::nullopt, std::nullopt};
+        Qwen4ExpSparseAttentionBuffers qsa_b{
+            .replay = pool.verifier->prior.storage,
+            .query = Float(ln.qsa_q, BufferId::QFN_QSA_QUERY),
+            .rawKey = Float(ln.qsa_raw_k, BufferId::QFN_QSA_RAW_KEY),
+            .priorPartial = Float(ln.qsa_partial, BufferId::QFN_QSA_PARTIAL_KEYS),
+            .pooledKeys = Float(ln.qsa_pools, BufferId::QFN_QSA_POOLED_KEYS),
+            .preparedQuery = Float(ln.qsa_prep_q, BufferId::QFN_QSA_PREPARED_QUERY),
+            .scores = Float(ln.qsa_scores, BufferId::QFN_QSA_SCORES),
+            .selected = Int(ln.selected, BufferId::QFN_QSA_SELECTED),
+            .selectedCount = Int(ln.selected_count, BufferId::QFN_QSA_SELECTED_COUNT),
+            .rowParameters = std::nullopt,
+            .gpuPartials = std::nullopt,
+            .observations = std::nullopt,
+            .replayReady = prior_cap.snapshotProducer(),
+            .rowParametersReady = {},
+            .retained = Qwen4ExpSparseAttentionRetention{
+                pool.verifier->rawKeys,
+                pool.verifier->candidateCopyBytes,
+                RequestRowOrigins::fixedStride(0, kM),
+                pool.verifier->prior,
+                std::nullopt}};
+        const std::string attn_term = Qwen4ExpSparseAttentionBuilder::append(
+            ln.graph, consumer, pol, qsa_w, qsa_b);
+        std::move(prior_cap).retainForPublication(ln.graph, pfx + "qsa_retain_candidates");
+
+        AttentionOutputGateStage::Params gate_p;
+        gate_p.device_id = DeviceId::cpu();
+        gate_p.mpi_ctx = &ln.mpi;
+        gate_p.input = &ln.attn_out;
+        gate_p.gate = &ln.gate_split;
+        gate_p.output = &ln.attn_out;
+        gate_p.seq_len = kM;
+        gate_p.feature_dim = kHeads * kHeadDim;
+        gate_p.input_buffer_id = BufferId::ATTN_OUTPUT;
+        gate_p.gate_buffer_id = BufferId::ATTN_OUTPUT_GATE;
+        gate_p.output_buffer_id = BufferId::ATTN_OUTPUT;
+        ln.graph.addNode(pfx + "attn_output_gate", std::make_unique<AttentionOutputGateStage>(gate_p), DeviceId::cpu());
+        ln.graph.addDependency(pfx + "attn_output_gate", attn_term);
+        ln.graph.addDependency(pfx + "attn_output_gate", pfx + "q_gate_split");
+
+        GEMMStage::Params wo_p;
+        wo_p.device_id = DeviceId::cpu();
+        wo_p.mpi_ctx = &ln.mpi;
+        wo_p.A = &ln.attn_out;
+        wo_p.B = &wo;
+        wo_p.C = &ln.wo_out;
+        wo_p.m = kM;
+        wo_p.n = kH;
+        wo_p.k = kHeads * kHeadDim;
+        wo_p.alpha = 1.0f;
+        wo_p.beta = 0.0f;
+        wo_p.transpose_B = false;
+        wo_p.a_buffer_id = BufferId::ATTN_OUTPUT;
+        wo_p.c_buffer_id = BufferId::ATTN_PROJ;
+        wo_p.force_decode_equivalent_verifier_prefill = true;
+        wo_p.prepared_ref = b_wo.prepared;
+        wo_p.prepared_store = &store;
+        ln.graph.addNode(pfx + "wo_proj", std::make_unique<GEMMStage>(wo_p), DeviceId::cpu());
+        ln.graph.addDependency(pfx + "wo_proj", pfx + "attn_output_gate");
+
+        if (lower)
+        {
+            ASSERT_TRUE(lowerRetainedCPUGroupedVerifierQSA(ln.graph, pfx, "", nullptr));
+            const auto *node = ln.graph.getNode(pfx + "wo_proj");
+            ASSERT_NE(node, nullptr);
+            ASSERT_NE(node->stage, nullptr);
+            EXPECT_EQ(node->stage->name(), "retained_cpu_grouped_verifier_qsa_megakernel");
+        }
+    };
+
+    for (const int prefix_tokens : {2046, 2052})
+    {
+        for (const int threads : {1, 4})
+        {
+            SCOPED_TRACE(::testing::Message() << "prefix_tokens=" << prefix_tokens << " threads=" << threads);
+            llaminar::v2::ThreadCountGuard team(threads);
+            CPUDeviceContext ctx(DeviceId::cpu(), threads);
+
+            Lane ref_lane, low_lane;
+            build_lane(ref_lane, prefix_tokens, false);
+            build_lane(low_lane, prefix_tokens, true);
+
+            // Bind admitted workspace to unlowered reference graph stages (RoPE, GEMM, etc.).
+            DeviceWorkspaceManager ref_ws(DeviceId::cpu(), 1u << 22);
+            WorkspaceRequirements ref_reqs;
+            for (auto *stage : ref_lane.graph.getExecutionStages())
+                if (auto *wc = dynamic_cast<IWorkspaceConsumer *>(stage))
+                    ref_reqs.merge(wc->getWorkspaceRequirements(kM, 0, 0));
+            ASSERT_TRUE(ref_ws.allocate(ref_reqs));
+            for (auto *stage : ref_lane.graph.getExecutionStages())
+            {
+                if (auto *wc = dynamic_cast<IWorkspaceConsumer *>(stage))
+                    wc->bindWorkspace(&ref_ws);
+                if (auto *gemm = dynamic_cast<GEMMStage *>(stage))
+                    ASSERT_TRUE(gemm->prepareGraphLaunch(&ctx, nullptr));
+                ASSERT_TRUE(stage->execute(&ctx));
+            }
+
+            // Exercise BOTH bindWorkspace preparation (prefix_tokens==2052) AND
+            // prepareForRetainedTeam fallback without bindWorkspace (prefix_tokens==2046)
+            // on RetainedCPUGroupedVerifierQSAStage!
+            DeviceWorkspaceManager low_ws(DeviceId::cpu(), 1u << 22);
+            if (prefix_tokens == 2052)
+            {
+                WorkspaceRequirements low_reqs;
+                for (auto *stage : low_lane.graph.getExecutionStages())
+                    if (auto *wc = dynamic_cast<IWorkspaceConsumer *>(stage))
+                        low_reqs.merge(wc->getWorkspaceRequirements(kM, 0, 0));
+                ASSERT_TRUE(low_ws.allocate(low_reqs));
+                for (auto *stage : low_lane.graph.getExecutionStages())
+                    if (auto *wc = dynamic_cast<IWorkspaceConsumer *>(stage))
+                        wc->bindWorkspace(&low_ws);
+            }
+            for (auto *stage : low_lane.graph.getExecutionStages())
+            {
+                ASSERT_TRUE(stage->execute(&ctx));
+            }
+            EXPECT_EQ(std::memcmp(low_lane.wo_out.data(), ref_lane.wo_out.data(),
+                                  low_lane.wo_out.numel() * sizeof(float)), 0);
+            EXPECT_EQ(std::memcmp(low_lane.selected_count.raw_data(), ref_lane.selected_count.raw_data(),
+                                  low_lane.selected_count.size_bytes()), 0);
+            EXPECT_EQ(std::memcmp(low_lane.prior.raw_data(), ref_lane.prior.raw_data(),
+                                  low_lane.prior.size_bytes()), 0);
         }
     }
 }
