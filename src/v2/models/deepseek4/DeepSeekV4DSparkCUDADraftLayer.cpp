@@ -66,7 +66,9 @@ constexpr std::array kRoots{B::DSPARK_TRUNK, B::DSPARK_POSITIONS, B::DSPARK_HC_M
     B::DSPARK_ROUTE_WEIGHTS, B::DSPARK_ROUTED, B::DSPARK_SHARED, B::DSPARK_COMBINED};
 enum Index : std::size_t { Trunk, Positions, Mix, Post, Comb, Normalized, QueryRank, Query, KV, Attention, OutRank, Out, RouteIds, RouteWeights, Routed, Shared, Combined };
 constexpr std::array kRaw{S::HCAttnFn, S::HCAttnScale, S::HCAttnBase, S::AttentionNorm, S::QueryANorm, S::KVNorm, S::AttentionSinks,
-    S::HCFFNFn, S::HCFFNScale, S::HCFFNBase, S::FFNNorm, S::Router, S::RouterBias};
+    S::HCFFNFn, S::HCFFNScale, S::HCFFNBase, S::FFNNorm, S::Router, S::RouterBias, S::AttentionOutputA};
+/** @return Format of a weight that the drafter keeps as a plain tensor. The other matrices are prepared projections. */
+constexpr TensorType rawFormat(S role) { return role == S::Router || role == S::AttentionOutputA ? TensorType::BF16 : TensorType::FP32; }
 
 class DraftLayer final : public IComputeStage, public IWorkspaceConsumer
 {
@@ -191,7 +193,7 @@ private:
         require(backend && backend->memset(banks.data(), 0, banks.size_bytes(), device().ordinal, stream), "could not clear the dataflow banks");
         return banks.data();
     }
-    /** @return A BF16 matrix of the file, @p firstRow rows in. */
+    /** @return A prepared BF16 matrix of the file, @p firstRow rows in. */
     cuda::FloatingDecodeProjection matrix(S role, std::size_t firstRow, int n, int k) const
     {
         const auto *tensor = raw(role);
@@ -263,7 +265,7 @@ private:
             auto wide = matrix(S::AttentionOutputB, 0u, m.hidden(), int(lowWidth));
             const cuda::AttentionOutputPartialBinding last{
                 .lowRank = {kOneRow, int(s.groups), g.outputRank, groupWidth, WeightFormat::BF16,
-                    matrix(S::AttentionOutputA, half * lowWidth, int(lowWidth), groupWidth).weights, attention, at(OutRank, r, lowWidth)},
+                    static_cast<const std::uint16_t *>(raw(S::AttentionOutputA)->gpu_data_ptr()) + half * lowWidth * std::size_t(groupWidth), attention, at(OutRank, r, lowWidth)},
                 .outputWeights = wide, .partial = {at(Out, r, m.hidden()), s.hidden}, .columns = m.hidden(), .codes = {}, .scales = {}, .raw = native.raw,
                 .sum = sum_.channel(r)};
             rows.push_back(cuda::NativeAttentionProgram::preparePreSum(device(), first, native, last, generation_, NativeCoResidencyReservation::none(),
@@ -410,7 +412,7 @@ std::unique_ptr<IComputeStage> DSparkCUDADraftLayer::makeStage(std::shared_ptr<c
     {
         const auto &w = owner->stage(layer, role);
         require(w.tensor && w.immutable && w.tensor->gpu_data_ptr() && w.tensor->current_device() == device &&
-            w.tensor->native_type() == (role == S::Router ? TensorType::BF16 : TensorType::FP32), "missing original immutable weight");
+            w.tensor->native_type() == rawFormat(role), "missing original immutable weight");
     }
     return std::make_unique<DraftLayer>(std::move(owner), layer, std::move(a), std::move(ring), std::move(sum));
 #else
