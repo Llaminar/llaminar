@@ -60,6 +60,21 @@ namespace llaminar2::deepseek4::cuda::residual
         for (unsigned i = 0; i < 12; ++i) held_columns::copy16(to + i * 4u, from + (i >> 1) * 16384u + (i & 1u) * 4u);
     }
 
+    /**
+     * @brief The same copies, issued by the upper half of the block alone. The lower half has the critical requests of update() and must not wait
+     * behind 3072 copy requests in the queue of its SM. Lanes 2p and 2p + 1 take the two halves of the eight words of step p, so one instruction
+     * asks for sixteen lines instead of thirty-two.
+     */
+    __device__ __forceinline__ void preloadByUpperHalf(const float *weights, unsigned worker, Scratch &s)
+    {
+        static_assert(kSteps * 2u == 128u && kChains == 8u);
+        const unsigned u = threadIdx.x - 128u, step = u >> 1, half = (u & 1u) * 4u;
+        const float *const from = weights + step * 256u + worker * kChains + half;
+        float *const to = s.weight[step][0] + half;
+#pragma unroll
+        for (unsigned c = 0; c < kMixers; ++c) held_columns::copy16(to + c * kChains, from + std::size_t(c) * 16384u);
+    }
+
     /** @brief The block that the streams receive next: a finished row, or partials of all ranks when the graph declared their sum inline. */
     struct Arriving
     {
@@ -111,12 +126,12 @@ namespace llaminar2::deepseek4::cuda::residual
             for (unsigned k = 0; k < 4; ++k) x[k] = a.trunk[k * 4096u + column];
             request = block.request(column);
         }
-        preload(weights, worker, s);
+        else preloadByUpperHalf(weights, worker, s);
         const float *const post = s.fold[0], *const comb = s.fold[0] + 4;
         if (t < 20u) s.fold[0][t] = coefficient;
-        __syncthreads();
         if (t < 128u)
         {
+            asm volatile("bar.sync 1,128;" ::: "memory"); // The coefficients are in shared memory. The upper half is still issuing copies.
             const float value = block.receive(column, request);
             float y[4];
 #pragma unroll
