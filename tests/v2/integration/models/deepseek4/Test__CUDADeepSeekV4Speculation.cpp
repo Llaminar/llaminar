@@ -41,6 +41,7 @@
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <map>
@@ -84,13 +85,14 @@ struct Case
     deepseek4::DSparkCUDALaw law = deepseek4::DSparkCUDAGreedyRequest{};
     deepseek4::DSparkVerificationDepthMode depth = deepseek4::DSparkVerificationDepthMode::Fixed;
     int chunkRows = kContext; ///< Widest admitted prefill chunk.
+    bool bf16Target = false;  ///< Target with BF16 dense matrices, so that only the drafter has Q8_0 ones.
 };
 
 /** @return File of one method's Q8_0 drafter. */
 std::string drafterFile(DrafterMethod method) { return std::string(drafterMethodName(method)) + "-q8.gguf"; }
 
 /** @return Authenticated fixture directory, or empty after recording a failure. */
-std::filesystem::path fixture(std::optional<DrafterMethod> method)
+std::filesystem::path fixture(std::optional<DrafterMethod> method, bool bf16Target = false)
 {
     // Always registered: a missing or wrong file is a loud failure, never a skip.
     const char *root = std::getenv("LLAMINAR_DSV4_DRAFTER_FIXTURE_DIRECTORY");
@@ -99,12 +101,19 @@ std::filesystem::path fixture(std::optional<DrafterMethod> method)
         ADD_FAILURE() << "set LLAMINAR_DSV4_DRAFTER_FIXTURE_DIRECTORY to the generated fixture (DEEPSEEK_V4_SPECULATIVE.md)";
         return {};
     }
-    const std::filesystem::path path(root);
+    const auto path = bf16Target ? std::filesystem::path(root) / "bf16" : std::filesystem::path(root);
     // Both drafters propose kSerialChain, so every fitting proposal must be accepted. Their projections are
     // Q8_0 because the counted CUDA context append requires it.
     std::map<std::string, std::string> files{{"target.gguf", "c1505f74a7ce2a67ca7065ae1332393d956af46fbb00874889a999ab9557871b"}};
     if (method == DrafterMethod::DSparkBlock) files["dspark-q8.gguf"] = "e1de33d35e7f6b1ae0039fe1b7843f26db4122a70b08fa29d55ddc58784aab13";
     if (method == DrafterMethod::LearnedNextN) files["nextn-q8.gguf"] = "5405a1f992f8745403f08a74466e49737a6e5b482ceafee624f8f34d3469bd8b";
+    if (bf16Target)
+    {
+        // These drafters were not authored to agree with the target.
+        files = {{"target.gguf", "32764401e389fd1deeafc94ec0c2e4bcff0ba412f63bbc70af9d623977c1ce92"}};
+        if (method == DrafterMethod::DSparkBlock) files["dspark-q8.gguf"] = "abe509aa29ea7b6eab93836700890e984bd5a613325d01eb865d519e593188cc";
+        if (method == DrafterMethod::LearnedNextN) files["nextn-q8.gguf"] = "17e66657796d2401c3530f754c44ab2c1072eabe45185c73c5857e7373f62f9a";
+    }
     for (const auto &[name, digest] : files) EXPECT_EQ(sha256FileHex(path / name).value_or("<unreadable>"), digest) << name;
     return ::testing::Test::HasFailure() ? std::filesystem::path{} : path;
 }
@@ -277,7 +286,7 @@ protected:
     /** @brief Run one case twice across a reset and compare it with serial decode when its output is unique. */
     static void check(const Case &c, bool greedyOutput)
     {
-        const auto path = fixture(c.method);
+        const auto path = fixture(c.method, c.bf16Target);
         ASSERT_FALSE(path.empty());
         std::array<Generation, 2> runs{};
         ASSERT_NO_FATAL_FAILURE(generate(path, &c, runs));
@@ -294,6 +303,12 @@ protected:
         EXPECT_EQ(runs[1].tokens, runs[0].tokens);
         EXPECT_EQ(runs[1].transactions, runs[0].transactions);
         EXPECT_EQ(runs[1].accepted, runs[0].accepted);
+        if (c.bf16Target)
+        {
+            std::printf("BF16_TARGET %s tokens", std::string(drafterMethodName(c.method)).c_str());
+            for (const auto token : runs[0].tokens) std::printf(" %d", token);
+            std::printf("\n");
+        }
         ::testing::Test::RecordProperty("transactions", runs[0].transactions);
         ::testing::Test::RecordProperty("accepted", runs[0].accepted);
     }
@@ -326,6 +341,13 @@ TEST_P(CUDADeepSeekV4Speculation, TopOneLawMatchesSerial)
 /** @test A seeded sampled request repeats after a reset without recapture. */
 TEST_P(CUDADeepSeekV4Speculation, SampledRequestReplays)
 { check({.method = GetParam(), .law = deepseek4::DSparkCUDACompactRequest{4, 0.95f, 0.8f}}, false); }
+
+/**
+ * @test A Q8_0 drafter finds its workspace beside a target that has no Q8_0 matrix.
+ * @details The one-row buffers of the joint NextN projection were once declared for decode only. The draft graph has another role, and the
+ * missing buffer went unnoticed while a Q8_0 matrix of the target declared the same one. The published UD-Q8_K_XL target has none.
+ */
+TEST_P(CUDADeepSeekV4Speculation, Q8DrafterOnBF16TargetReplays) { check({.method = GetParam(), .bf16Target = true}, false); }
 
 INSTANTIATE_TEST_SUITE_P(Method, CUDADeepSeekV4Speculation,
     ::testing::Values(DrafterMethod::DSparkBlock, DrafterMethod::LearnedNextN),

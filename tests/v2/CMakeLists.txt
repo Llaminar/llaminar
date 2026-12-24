@@ -11565,6 +11565,13 @@ if(HAVE_CUDA)
                 REQUIRED_FILES "${_drafter_cuda_dir}/target.gguf" "${_drafter_cuda_dir}/${method}-q8.gguf"
                 MPI_PROCS 1 NO_MPI RESOURCE_LOCK cuda_gpu_0 TIMEOUT 300)
         endforeach()
+        add_v2_test(V2_Integration_CUDA_DeepSeekV4Speculation_${method}_Q8DrafterOnBF16TargetReplays
+            COMMAND $<TARGET_FILE:v2_test_cuda_deepseek4_speculation>
+                --gtest_filter=Method/CUDADeepSeekV4Speculation.Q8DrafterOnBF16TargetReplays/${method}
+            LABELS "V2;Integration;RealModel;FullModel;DeepSeekV4;CUDA;MTP;Lifecycle;Regression"
+            ENVIRONMENT "${_drafter_cuda_env}"
+            REQUIRED_FILES "${_drafter_cuda_dir}/bf16/target.gguf" "${_drafter_cuda_dir}/bf16/${method}-q8.gguf"
+            MPI_PROCS 1 NO_MPI RESOURCE_LOCK cuda_gpu_0 TIMEOUT 300)
     endforeach()
 endif()
 
