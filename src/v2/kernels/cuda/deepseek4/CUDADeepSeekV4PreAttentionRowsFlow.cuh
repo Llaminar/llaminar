@@ -11,9 +11,8 @@
  *   attention      key and value blocks, row after row
  *   output         low-rank projection, then the output projection on every block
  *
- * A product with K = 1024 has room for more than one row, so two rows share it. With K = 4096 one row fills the product. Its inputs are the same for 128
- * columns, so one block rounds them for all holders of these columns (PreAttentionRowInputs). Every holder rounds another row at the same time and then
- * multiplies all of them: a further row costs a holder one product and not the whole chain of waiting, loading, scaling and rounding.
+ * Up to four rows share a product (CUDADeepSeekV4RowsPanel.cuh). With K = 4096 their rounded inputs are the same for 128 columns, so one block rounds them for
+ * all holders of these columns (PreAttentionRowInputs). Every holder rounds another row at the same time and then multiplies all of them.
  *
  * Rows of one forward see each other. A row reads the raw keys of the rows before it from their projections, by the rule that serial decode has
  * for its own raw row, and the ring is written after the last reader of the launch. Compressor state is written by one block in row order.
@@ -25,6 +24,7 @@
  */
 #pragma once
 #include "CUDADeepSeekV4PreAttentionFlow.cuh"
+#include "CUDADeepSeekV4RowsPanel.cuh"
 #include "kernels/deepseek4/DeepSeekV4RowsFlow.h"
 
 namespace llaminar2::deepseek4::cuda
@@ -54,8 +54,8 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
 {
     using namespace pre_attention_flow;
     constexpr unsigned kMaxRows = decode_flow::PreAttentionRowsSchedule::kMaxRows;
-    constexpr unsigned Carry = EventCount, Opened = EventCount + 1u;
-    static_assert(Opened < flow::Signals::kEvents);
+    constexpr unsigned Carry = EventCount, Opened = EventCount + 1u, Normalized = EventCount + 2u;
+    static_assert(Normalized < flow::Signals::kEvents);
 
     /**
      * @brief Numbers that every thread of a block needs again and again, behind the slab of the block. The attention needs every register for
@@ -180,9 +180,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
     __device__ __forceinline__ void publishInputs(float (&v)[16], unsigned exponent, float inverse, RowInputs &to, unsigned block, unsigned tag, Panel &s)
     {
         const float scale = held_panel::round<4096>(v, exponent, s, [&](uint4 first, uint4 second) {
-            uint4 *const own = reinterpret_cast<uint4 *>(to.limbs[block]) + 2u * held::thread();
-            own[0] = first;
-            own[1] = second;
+            rows_panel::storeWide(first, second, to.limbs[block]);
         });
         __syncthreads();
         if (!threadIdx.x)
@@ -213,21 +211,13 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         held_panel::loadInputs(row, v);
         publishInputs(v, exponent, 0.f, to, block, tag, s);
     }
-    /** @brief Request 16 bytes now. The compiler neither moves nor sinks it to its use. */
-    __device__ __forceinline__ uint4 issueLimb(const std::uint8_t *from)
-    {
-        uint4 v;
-        asm volatile("ld.global.v4.u32 {%0,%1,%2,%3},[%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(from));
-        return v;
-    }
     /**
      * @brief Multiply the panel that this block holds with all rows.
-     * The limbs of the next row travel while the current one is multiplied. They wait in registers: shared memory has room for the operands of one product.
-     * @param block The 128 columns of PreAttentionRowInputs to which the panel belongs. @param codeRows Code rows that hold() was asked for.
-     * @param arrived arrived(row, arrival) runs in one thread. @param publish publish(row, y) runs in every thread, see held_panel::fold().
+     * @param block The 128 columns of PreAttentionRowInputs to which the panel belongs.
+     * @param arrived arrived(row, arrival) runs in one thread. @param publish publish(row, column, y): see rows_panel::projectWide().
      */
     template <class Arrived, class Publish>
-    __device__ __forceinline__ void projectRows(const Forward &all, unsigned block, unsigned codeRows, const Arrived &arrived, const Publish &publish, Panel &s)
+    __device__ __forceinline__ void projectRows(const Forward &all, unsigned block, const Arrived &arrived, const Publish &publish, Panel &s)
     {
         static_assert(kMaxRows <= sizeof(s.peak) / sizeof(s.peak[0]));
         if (const unsigned r = threadIdx.x; r < all.rows)
@@ -246,20 +236,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         }
         held::awaitAllBut<0>();
         __syncthreads();
-        const auto limb = [&](unsigned r, unsigned which) { return issueLimb(all.table.inputs[r].limbs[block] + 32u * held::thread() + 16u * which); };
-        uint4 first = limb(0u, 0u), second = limb(0u, 1u);
-#pragma unroll 1
-        for (unsigned r = 0; r < all.rows; ++r)
-        {
-            held_panel::placeLimbs(first, second, s);
-            __syncthreads(); // Codes and limbs are complete.
-            const unsigned next = r + 1u < all.rows ? r + 1u : r; // Not from the number of the last row: the compiler would keep that over the whole kernel.
-            first = limb(next, 0u);
-            second = limb(next, 1u);
-            float c[4];
-            held_panel::multiply(s, codeRows, c);
-            publish(r, held_panel::fold<4096>(c, __uint_as_float(parked(s.peak[r])), s)); // Its barrier ends the use of the limbs.
-        }
+        rows_panel::projectWide(all.rows, [&](unsigned r) { return all.table.inputs[r].limbs[block]; }, [&](unsigned r) { return __uint_as_float(parked(s.peak[r])); }, publish, s);
     }
     /**
      * @brief projectTeams() for several rows: all rows use the held columns before their units are loaded anew.
@@ -325,44 +302,6 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                     for (; issued < 2u * to + TeamScratch::kUnits; ++issued) held::issueUnit(all, s, issued);
                 base += TeamScratch::kRound;
             } while (base < most);
-        }
-    }
-
-    /** Rows that share one product with K = 1024. More would need the place where a row is normalized. */
-    constexpr unsigned kShared = 2;
-    /**
-     * @brief One panel of query B or of the index query for all rows.
-     * @param data data(row): query A of the row, not normalized. @param output output(row): first column of this panel.
-     */
-    template <class Data, class Output>
-    __device__ __forceinline__ void projectQueryRows(const HeadNormRopeArgs &norm, unsigned exponent, unsigned rows, const Data &data, const Output &output, Panel &s)
-    {
-#pragma unroll 1
-        for (unsigned first = 0; first < rows; first += kShared)
-        {
-            const unsigned count = min(kShared, rows - first), t = threadIdx.x;
-            float scale[kShared] = {};
-#pragma unroll 1
-            for (unsigned j = 0; j < count; ++j)
-            {
-                HeadNormRopeArgs a = norm;
-                a.data = data(first + j);
-                normalizeBottleneck(a, s);
-                float v[16];
-#pragma unroll
-                for (unsigned i = 0; i < 16; ++i) v[i] = s.row()[(16u * t + i) & 1023u];
-                const float power = held_panel::stage<1024>(v, exponent, s, j);
-                __syncthreads(); // Everybody has read this row and its peaks.
-                if (j) scale[1] = power;
-                else scale[0] = power;
-            }
-            held::awaitAllBut<0>();
-            __syncthreads(); // Codes and limbs are complete.
-            float c[4];
-            held_panel::multiply(s, held_panel::kRows, c);
-            const float y = held_panel::foldRows(c, scale, s);
-            if (t < 64u * count) output(first + (t >> 6))[t & 63u] = y;
-            __syncthreads();
         }
     }
 
@@ -506,7 +445,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
     /** Jobs of single output blocks, counted from Schedule::firstJob(). The first ones, which others wait for, hold neither residual streams nor query heads. */
     struct Jobs
     {
-        static constexpr unsigned State = 0, IndexState = 1, RawRing = 2, Late = 3, First = 4; ///< From First on: selection of one row each, or shares of the fold.
+        static constexpr unsigned State = 0, IndexState = 1, RawRing = 2, Late = 3, First = Late + kMaxRows; ///< Late: one block per row. From First on: selection of one row each, or shares of the fold.
         static constexpr unsigned kFolds = 128, kEnd = First + kFolds;
         static_assert(kEnd < kOutputBlocks && kMaxRows <= kFolds);
     };
@@ -566,6 +505,16 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
             residual::collapse(readOf(args, own), banks[row].residual, all.tag(row), worker, bank);
             all.phase(row).arrive(Hidden);
         }
+        if (b() - 1u < rows)
+        {
+            // ---- raw rows
+            const unsigned r = b() - 1u;
+            const auto head = fixedHead<512, true, ActivationQuant::FP8NopeBF16Rope>(headOf(args.rawFinish, all[r], all[r].normal[1]));
+            const HeadConstants constants = headConstants(head);
+            all.common().await(RawState, Schedule::kRawPanels);
+            finishHead(head, 0u, constants, scratch.head);
+            all.phase(r).arrive(RawReady);
+        }
         if (b() >= roles().early && b() < roles().early + Schedule::kRowBlocks)
         {
             // ---- query A and the raw rows, then the matrices without an FP8 form
@@ -574,7 +523,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                 const bool raw = unit() >= Schedule::kQueryAPanels;
                 const unsigned number = raw ? unit() - Schedule::kQueryAPanels : unit();
                 const auto &matrix = raw ? exact.rawKV : exact.queryA;
-                held_panel::hold<2>(matrix.codes + std::size_t(number) * held_panel::kBytes, held_panel::kRows, panel);
+                rows_panel::holdWide<2>(matrix.codes + std::size_t(number) * held_panel::kBytes, held_panel::kRows, panel);
                 const unsigned exponent = held_panel::factor<4096>(matrix, 16u * number);
                 const unsigned block = (raw ? RowInputs::kRawKV : RowInputs::kQueryA) + number / RowsSchedule::kHolders;
                 if (const unsigned r = number % RowsSchedule::kHolders; r < rows)
@@ -582,8 +531,8 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                     all.phase(r).await(Hidden, residual::kWorkers);
                     publishHiddenInputs(args.read, banks[r].residual, exponent, table.inputs[r], block, all.tag(r), panel);
                 }
-                projectRows(all, block, held_panel::kRows, [&](unsigned r, const RowInputs::Arrival &from) { frame.inverse[r] = from.inverse; },
-                    [&](unsigned r, float y) { if (threadIdx.x < 16u) all[r].normal[raw ? 1 : 0][16u * number + threadIdx.x] = y; }, panel);
+                projectRows(all, block, [&](unsigned r, const RowInputs::Arrival &from) { frame.inverse[r] = from.inverse; },
+                    [&](unsigned r, unsigned column, float y) { all[r].normal[raw ? 1 : 0][16u * number + column] = y; }, panel);
                 all.common().arrive(raw ? RawState : QueryA); // Joins the block.
             }
             if (const StateMatrices<Selected> matrices{args}; matrices.count())
@@ -596,19 +545,6 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                     [&](unsigned r, float2 (&x)[16]) { held::readTeamInput(banks[r].residual.collapsed, args.read.gain, frame.inverse[r], x); },
                     [&](unsigned r, unsigned entry, float sum) { all[r].normal[matrices.index(entry & 15u)][entry >> 16] = sum; },
                     [&](unsigned r, unsigned group) { all.phase(r).arrive(IndexWeights + group); });
-            }
-        }
-        else if (b() == (Selected ? 0u : 1u))
-        {
-            // ---- raw rows
-#pragma unroll 1
-            for (unsigned r = 0; r < rows; ++r)
-            {
-                const auto head = fixedHead<512, true, ActivationQuant::FP8NopeBF16Rope>(headOf(args.rawFinish, all[r], all[r].normal[1]));
-                const HeadConstants constants = headConstants(head);
-                all.common().await(RawState, Schedule::kRawPanels);
-                finishHead(head, 0u, constants, scratch.head);
-                all.phase(r).arrive(RawReady);
             }
         }
         else if (Selected && b() < roles().early)
@@ -664,10 +600,23 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                 const auto *const codes = matrix.codes + std::size_t(number) * held_panel::kBytes;
                 if (n < roles().query) held_panel::hold<2>(codes, held_panel::kRows, panel);
                 else held_panel::hold<8>(codes, held_panel::kRows, panel);
-                const unsigned exponent = held_panel::factor<1024>(matrix, 64u * number);
-                if (n < roles().query) all.common().await(QueryA, Schedule::kQueryAPanels);
-                projectQueryRows(args.queryBottleneck, exponent, rows, [&](unsigned r) { return all[r].normal[0]; },
-                    [&](unsigned r) { return (index ? all[r].indexQuery : all[r].query) + 64u * number; }, panel);
+                if (n < roles().query)
+                {
+                    all.common().await(QueryA, Schedule::kQueryAPanels);
+                    if (n < rows)
+                    {
+                        // One block normalizes a row for all.
+                        HeadNormRopeArgs a = args.queryBottleneck;
+                        a.data = all[n].normal[0];
+                        normalizeBottleneck(a, panel);
+#pragma unroll
+                        for (unsigned k = 0; k < 4; ++k) table.inputs[n].query[threadIdx.x + 256u * k] = panel.row()[threadIdx.x + 256u * k];
+                        all.common().arrive(Normalized);
+                    }
+                    all.common().await(Normalized, rows);
+                }
+                rows_panel::projectNarrow(rows, [&](unsigned r) { return table.inputs[r].query; }, matrix.exponents + (number >> 1) * 8u,
+                    [&](unsigned r, unsigned column, float y) { (index ? all[r].indexQuery : all[r].query)[64u * number + column] = y; }, panel);
                 all.common().arrive(index ? IndexQuery : QueryB);
             }
         }
@@ -684,22 +633,18 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         // ---- work beside the critical path
         const auto doBeside = [&](unsigned job) {
             __syncthreads();
-            if (job == Jobs::Late)
+            if (job - Jobs::Late < rows)
             {
-#pragma unroll 1
-                for (unsigned r = 0; r < rows; ++r)
-                {
-                    residual::finish(readOf(args, all[r]), banks[r].residual, all.tag(r), all[r].mixes, *reinterpret_cast<float (*)[8][256]>(storage));
-                    // Every partial has arrived, so every worker of this row has received its columns.
-                    if (all[r].priorSum.endpoints) ::llaminar2::cuda::inline_rank_sum::retire(all[r].priorSum, args.priorFFN.write.hidden);
-                    // The readers of the hidden row and of query A normalize them themselves; the declared outputs follow here.
-                    all.phase(r).await(Hidden, residual::kWorkers);
-                    residual::publishHidden(readOf(args, all[r]), banks[r].residual, scratch.head.sum);
-                    all.common().await(QueryB, Schedule::kQueryPanels);
-                    if (Selected) all.common().await(IndexQuery, Schedule::kIndexPanels); // One after the other: nobody waits here, and awaitBoth() needs one more register.
-                    cuda_detail::executeHeadNormRopeTile(headOf(args.queryBottleneck, all[r], all[r].normal[0]), 0, scratch.head);
-                    __syncthreads();
-                }
+                const unsigned r = job - Jobs::Late;
+                residual::finish(readOf(args, all[r]), banks[r].residual, all.tag(r), all[r].mixes, *reinterpret_cast<float (*)[8][256]>(storage));
+                // Every partial has arrived, so every worker of this row has received its columns.
+                if (all[r].priorSum.endpoints) ::llaminar2::cuda::inline_rank_sum::retire(all[r].priorSum, args.priorFFN.write.hidden);
+                // The readers of the hidden row and of query A normalize them themselves; the declared outputs follow here.
+                all.phase(r).await(Hidden, residual::kWorkers);
+                residual::publishHidden(readOf(args, all[r]), banks[r].residual, scratch.head.sum);
+                all.common().await(QueryB, Schedule::kQueryPanels);
+                if (Selected) all.common().await(IndexQuery, Schedule::kIndexPanels); // One after the other: nobody waits here, and awaitBoth() needs one more register.
+                cuda_detail::executeHeadNormRopeTile(headOf(args.queryBottleneck, all[r], all[r].normal[0]), 0, scratch.head);
             }
             else if (job == Jobs::State && compressed)
             {
@@ -881,36 +826,42 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         {
             if (const unsigned job = b() - roles().firstJob(); job < Jobs::kEnd) doBeside(job); // huge for output blocks in front of the first one
             // ---- low-rank output projection: one panel, all rows
-            const unsigned number = b() - roles().attention, block = RowInputs::kOutputA + number / RowsSchedule::kHolders; // sixteen columns each
-            held_panel::hold<2>(exact.outputA.codes + std::size_t(number) * held_panel::kBytes, held_panel::kRows, panel);
-            const unsigned exponent = held_panel::factor<4096>(exact.outputA, 16u * number);
-            if (const unsigned r = number % RowsSchedule::kHolders; r < rows)
+            // Sixteen columns each. The number is computed anew at every use: over the product no register is free for it.
+            const auto number = [&] { return b() - roles().attention; };
+            const auto block = [&] { return RowInputs::kOutputA + number() / RowsSchedule::kHolders; };
+            rows_panel::holdWide<2>(exact.outputA.codes + std::size_t(number()) * held_panel::kBytes, held_panel::kRows, panel);
+            if (number() % RowsSchedule::kHolders < rows)
             {
+                const unsigned exponent = held_panel::factor<4096>(exact.outputA, 16u * number()), r = number() % RowsSchedule::kHolders;
                 all.phase(r).await(Merged, halves);
-                publishStoredInputs(all[r].attention + (number >> 6) * 4096u, exponent, table.inputs[r], block, all.tag(r), panel); // the eight heads of this group
+                publishStoredInputs(all[r].attention + (number() >> 6) * 4096u, exponent, table.inputs[r], block(), all.tag(r), panel); // the eight heads of this group
             }
-            projectRows(all, block, held_panel::kRows, [](unsigned, const RowInputs::Arrival &) {},
-                [&](unsigned r, float y) { if (threadIdx.x < 16u) all[r].low[16u * number + threadIdx.x] = y; }, panel);
+            projectRows(all, block(), [](unsigned, const RowInputs::Arrival &) {},
+                [&](unsigned r, unsigned column, float y) { all[r].low[16u * number() + column] = y; }, panel);
             all.common().arrive(LowRank);
         }
         // ---- output projection
-        if (const auto own = roles().outputColumns(b()); own.count)
+        const auto own = [&] { return roles().outputColumns(b()); }; // Computed anew like the numbers above.
+        if (own().count)
         {
             __syncthreads();
-            const unsigned codeRows = 4u * own.count, column = own.first + min(threadIdx.x, own.count - 1u);
-            const auto *const codes = exact.outputB.codes + std::size_t(own.first) * 4096u;
-            if (b() < roles().attention) held_panel::hold<4>(codes, codeRows, panel);
-            else held_panel::hold<8>(codes, codeRows, panel);
-            const unsigned exponent = held_panel::factor<4096>(exact.outputB, own.first);
-            const unsigned block = RowInputs::kOutputB + own.first / 128u;
-            if (const unsigned r = RowsSchedule::outputProducer(roles(), b()); r < rows)
             {
-                all.common().await(LowRank, kOutputBlocks);
-                publishStoredInputs(all[r].low, exponent, table.inputs[r], block, all.tag(r), panel);
+                const auto *const codes = exact.outputB.codes + std::size_t(own().first) * 4096u;
+                if (b() < roles().attention) rows_panel::holdWide<4>(codes, 64u, panel);
+                else rows_panel::holdWide<8>(codes, 32u, panel);
             }
-            projectRows(all, block, codeRows, [](unsigned, const RowInputs::Arrival &) {}, [&](unsigned r, float y) {
-                if (threadIdx.x < own.count)
+            const auto block = [&] { return RowInputs::kOutputB + own().first / 128u; };
+            if (RowsSchedule::outputProducer(roles(), b()) < rows)
+            {
+                const unsigned exponent = held_panel::factor<4096>(exact.outputB, own().first), r = RowsSchedule::outputProducer(roles(), b());
+                all.common().await(LowRank, kOutputBlocks);
+                publishStoredInputs(all[r].low, exponent, table.inputs[r], block(), all.tag(r), panel);
+            }
+            projectRows(all, block(), [](unsigned, const RowInputs::Arrival &) {}, [&](unsigned r, unsigned number, float y) {
+                const auto mine = own();
+                if (number < mine.count) // Half a panel leaves the other half of the product unused.
                 {
+                    const unsigned column = mine.first + number;
                     const auto &to = all[r].outputSum;
                     all[r].output[column] = y;
                     if (to.endpoints) ::llaminar2::cuda::inline_rank_sum::send(to, column, y, ::llaminar2::cuda::inline_rank_sum::epochOf(to, column));

@@ -101,6 +101,37 @@ namespace llaminar2::deepseek4::cuda::held_panel
         asm("cvt.rn.satfinite.e4m3x2.f32 %0,%2,%1;" : "=h"(codes) : "f"(low), "f"(high));
         return codes;
     }
+    /** @return Exponent of a row whose largest magnitude has these bits. Its power of two is S = 2^(e - 134) for a peak in [2^(e - 127), 2^(e - 126)): quotients
+     *  stay below 256. Rows of tiny values keep a finite reciprocal. */
+    __device__ __forceinline__ unsigned exponentOf(unsigned peak)
+    {
+        if (peak >= 0x7f800000u) __trap();
+        return max(peak >> 23, 8u);
+    }
+    /** @return S. */
+    __device__ __forceinline__ float powerOf(unsigned e) { return __uint_as_float((e - 7u) << 23); }
+    /** @brief The two limbs of sixteen values. @param e exponentOf() their row. */
+    __device__ __forceinline__ void encode(const float (&v)[16], unsigned e, uint4 &first, uint4 &second)
+    {
+        const float down = __uint_as_float((261u - e) << 23);
+        unsigned a[4], b[4];
+#pragma unroll
+        for (unsigned i = 0; i < 4; ++i)
+        {
+            a[i] = b[i] = 0u;
+#pragma unroll
+            for (unsigned j = 0; j < 2; ++j)
+            {
+                const float x = v[4u * i + 2u * j] * down, y = v[4u * i + 2u * j + 1u] * down;
+                const unsigned codes = encodePair(x, y);
+                const float2 back = decodeCodes(codes);
+                a[i] |= codes << 16u * j;
+                b[i] |= encodePair(x - back.x, y - back.y) << 16u * j; // The differences are exact.
+            }
+        }
+        first = make_uint4(a[0], a[1], a[2], a[3]);
+        second = make_uint4(b[0], b[1], b[2], b[3]);
+    }
     /**
      * @brief Round the row to two limbs.
      * @param v Inputs 16t .. 16t + 15 of thread t. Only the first Width / 16 threads have any.
@@ -129,30 +160,14 @@ namespace llaminar2::deepseek4::cuda::held_panel
         __syncthreads();
 #pragma unroll
         for (unsigned w = 0; w < 8; ++w) peak = max(peak, s.peak[w]);
-        if (peak >= 0x7f800000u) __trap();
-        // S = 2^(e - 134) for a peak in [2^(e - 127), 2^(e - 126)): quotients stay below 256. Rows of tiny values keep a finite reciprocal.
-        const unsigned e = max(peak >> 23, 8u);
-        const float up = __uint_as_float((e - 7u) << 23), down = __uint_as_float((261u - e) << 23);
+        const unsigned e = exponentOf(peak);
         if (live)
         {
-            unsigned a[4], b[4];
-#pragma unroll
-            for (unsigned i = 0; i < 4; ++i)
-            {
-                a[i] = b[i] = 0u;
-#pragma unroll
-                for (unsigned j = 0; j < 2; ++j)
-                {
-                    const float x = v[4u * i + 2u * j] * down, y = v[4u * i + 2u * j + 1u] * down;
-                    const unsigned first = encodePair(x, y);
-                    const float2 back = decodeCodes(first);
-                    a[i] |= first << 16u * j;
-                    b[i] |= encodePair(x - back.x, y - back.y) << 16u * j; // The differences are exact.
-                }
-            }
-            store(make_uint4(a[0], a[1], a[2], a[3]), make_uint4(b[0], b[1], b[2], b[3]));
+            uint4 a, b;
+            encode(v, e, a, b);
+            store(a, b);
         }
-        return up;
+        return powerOf(e);
     }
     /** @brief Write the limbs of this thread for the product. @param pair Input rows 2 pair and 2 pair + 1 get the first quarter. */
     __device__ __forceinline__ void placeLimbs(uint4 first, uint4 second, Panel &s, unsigned pair = 0u)

@@ -95,7 +95,8 @@ namespace llaminar2::deepseek4::decode_flow
             float inverse; ///< Factor that normalized the hidden row.
         };
         Arrival arrival[kBlocks];
-        alignas(128) std::uint8_t limbs[kBlocks][kBytes]; ///< 32 bytes per thread: sixteen codes of the first limb, then of the second.
+        alignas(128) std::uint8_t limbs[kBlocks][kBytes]; ///< In the order of rows_panel::storeWide().
+        alignas(128) float query[1024];                   ///< Query A, normalized for the readers of query B.
     };
     /** @brief Memory of one row. An allocation for R rows has R banks and then the inputs of R rows; narrower launches use the same places. */
     inline constexpr std::size_t kPreRowBytes = sizeof(PreAttentionBank) + sizeof(PreAttentionRowInputs);
