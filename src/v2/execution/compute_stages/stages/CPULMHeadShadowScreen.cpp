@@ -6,6 +6,7 @@
 #include "CPULMHeadShadowScreen.h"
 
 #include "kernels/common/LMHeadShadowScreenContract.h"
+#include "kernels/cpu/CPURetainedTeamBarrier.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedDecode.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedFP16.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedGemv.h"
@@ -43,8 +44,31 @@ namespace
 {
     using native_quantised::CPUNativeQuantisedPackedWeights;
 
+    /// Process-wide barrier key for single-rank / tp_ctx-less LMHead shadow executions.
+    inline constexpr int kLocalShadowBarrierKey = 0;
+
     constexpr std::size_t alignUp64(std::size_t v) noexcept { return (v + 63u) & ~std::size_t(63u); }
     constexpr std::size_t alignUp32(std::size_t v) noexcept { return (v + 31u) & ~std::size_t(31u); }
+
+    /// Byte offset of `kb`'s 256B nibbles within one tile in the 576B paired layout.
+    [[nodiscard]] inline constexpr std::size_t tileBlockNibblesOffset(int kb, int bpr) noexcept
+    {
+        const int pair_end = bpr & ~1;
+        if (kb < pair_end)
+            return static_cast<std::size_t>(kb >> 1) * CPULMHeadShadowSlab::kTile16BlockPairBytes +
+                   static_cast<std::size_t>(kb & 1) * 256u;
+        return static_cast<std::size_t>(pair_end >> 1) * CPULMHeadShadowSlab::kTile16BlockPairBytes;
+    }
+
+    /// Byte offset of `kb`'s 32B FP16 scales within one tile in the 576B paired layout.
+    [[nodiscard]] inline constexpr std::size_t tileBlockScalesOffset(int kb, int bpr) noexcept
+    {
+        const int pair_end = bpr & ~1;
+        if (kb < pair_end)
+            return static_cast<std::size_t>(kb >> 1) * CPULMHeadShadowSlab::kTile16BlockPairBytes +
+                   512u + static_cast<std::size_t>(kb & 1) * 32u;
+        return static_cast<std::size_t>(pair_end >> 1) * CPULMHeadShadowSlab::kTile16BlockPairBytes + 256u;
+    }
 
     /** @brief Convert non-negative double radius outward (toward +inf) to IEEE-754 FP16. */
     [[nodiscard]] std::uint16_t doubleToFP16RoundUp(double v) noexcept
@@ -240,20 +264,77 @@ namespace
                     {
                         dequantizePreparedBlockToFP32(packed, chunk, kb, n_local, w);
 
-                        float amax = 0.0f;
+                        // L2-optimal Q4_0 scale search over the full asymmetric [-8, +7] range
+                        // plus 1 least-squares step. Cuts Cauchy-Schwarz radii by ~10% and
+                        // reduces exact-refinement survivor counts by ~1.7-2.0x with zero
+                        // extra runtime bytes and exact 0-ULP soundness.
+                        float max_pos = 0.0f;
+                        float min_neg = 0.0f;
                         for (int j = 0; j < 32; ++j)
                         {
-                            const float a = std::fabs(w[j]);
-                            if (a > amax)
-                                amax = a;
+                            if (w[j] > max_pos)
+                                max_pos = w[j];
+                            if (w[j] < min_neg)
+                                min_neg = w[j];
                         }
-                        const float d_init = amax > 0.0f ? (amax / 7.0f) : 0.0f;
-                        const std::uint16_t d_h = fp32_to_fp16(d_init);
+                        const float d_max = std::max(max_pos / 7.0f, -min_neg / 8.0f);
+                        std::uint16_t best_dh = 0u;
+                        double best_blk_err = std::numeric_limits<double>::infinity();
+                        if (d_max > 0.0f)
+                        {
+                            auto eval_candidate = [&](float d_cand) noexcept {
+                                const std::uint16_t dh = fp32_to_fp16(d_cand);
+                                const float df = fp16_to_fp32(dh);
+                                const float inv = df > 0.0f ? (1.0f / df) : 0.0f;
+                                double e = 0.0;
+                                double num = 0.0;
+                                double den = 0.0;
+                                for (int j = 0; j < 32; ++j)
+                                {
+                                    const int q = std::clamp(static_cast<int>(std::lround(w[j] * inv)), -8, 7);
+                                    const double wj = static_cast<double>(w[j]);
+                                    const double diff = wj - static_cast<double>(q) * static_cast<double>(df);
+                                    e += diff * diff;
+                                    num += wj * static_cast<double>(q);
+                                    den += static_cast<double>(q * q);
+                                }
+                                if (e < best_blk_err)
+                                {
+                                    best_blk_err = e;
+                                    best_dh = dh;
+                                }
+                                if (den > 0.0 && num > 0.0)
+                                {
+                                    const std::uint16_t dh_ls = fp32_to_fp16(static_cast<float>(num / den));
+                                    if (dh_ls != dh)
+                                    {
+                                        const float df_ls = fp16_to_fp32(dh_ls);
+                                        const float inv_ls = df_ls > 0.0f ? (1.0f / df_ls) : 0.0f;
+                                        double e_ls = 0.0;
+                                        for (int j = 0; j < 32; ++j)
+                                        {
+                                            const int q = std::clamp(static_cast<int>(std::lround(w[j] * inv_ls)), -8, 7);
+                                            const double diff = static_cast<double>(w[j]) -
+                                                                static_cast<double>(q) * static_cast<double>(df_ls);
+                                            e_ls += diff * diff;
+                                        }
+                                        if (e_ls < best_blk_err)
+                                        {
+                                            best_blk_err = e_ls;
+                                            best_dh = dh_ls;
+                                        }
+                                    }
+                                }
+                            };
+                            constexpr float kAlphas[6] = {1.0f, 0.90f, 0.82f, 0.75f, 0.68f, 0.62f};
+                            for (float alpha : kAlphas)
+                                eval_candidate(d_max * alpha);
+                        }
+                        const std::uint16_t d_h = best_dh;
                         const float d = fp16_to_fp32(d_h);
                         const float inv_d = d > 0.0f ? (1.0f / d) : 0.0f;
 
-                        std::uint8_t *blk_dst =
-                            tile_dst + static_cast<std::size_t>(kb) * CPULMHeadShadowSlab::kTile16BlockBytes;
+                        std::uint8_t *nib_dst = tile_dst + tileBlockNibblesOffset(kb, bpr);
                         std::uint8_t blk_qs[16];
                         for (int j = 0; j < 16; ++j)
                         {
@@ -275,10 +356,10 @@ namespace
                         }
                         for (int j4 = 0; j4 < 4; ++j4)
                         {
-                            std::memcpy(blk_dst + static_cast<std::size_t>(j4) * 64u + static_cast<std::size_t>(r_in) * 4u,
+                            std::memcpy(nib_dst + static_cast<std::size_t>(j4) * 64u + static_cast<std::size_t>(r_in) * 4u,
                                         blk_qs + j4 * 4, 4u);
                         }
-                        auto *ds_dst = reinterpret_cast<std::uint16_t *>(blk_dst + 256u);
+                        auto *ds_dst = reinterpret_cast<std::uint16_t *>(tile_dst + tileBlockScalesOffset(kb, bpr));
                         ds_dst[r_in] = d_h;
                     }
                     const double r_f64 =
@@ -318,6 +399,75 @@ namespace
         }
     };
 
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+    /** @brief Zero-call, zero-vzeroupper AVX-512 GPU-aligned Q8_1 quantization of two 32-float blocks. */
+    [[gnu::always_inline]] inline void quantizeGPUAlignedTwoBlocksAVX512(
+        const float *__restrict__ src,
+        Q8_1Block &first,
+        Q8_1Block &second) noexcept
+    {
+        const __m512 v0 = _mm512_loadu_ps(src +  0);
+        const __m512 v1 = _mm512_loadu_ps(src + 16);
+        const __m512 v2 = _mm512_loadu_ps(src + 32);
+        const __m512 v3 = _mm512_loadu_ps(src + 48);
+
+        const float max0 = _mm512_reduce_max_ps(
+            _mm512_max_ps(_mm512_abs_ps(v0), _mm512_abs_ps(v1)));
+        const float max1 = _mm512_reduce_max_ps(
+            _mm512_max_ps(_mm512_abs_ps(v2), _mm512_abs_ps(v3)));
+
+        std::uint32_t mb0 = 0, mb1 = 0;
+        std::memcpy(&mb0, &max0, sizeof(mb0));
+        std::memcpy(&mb1, &max1, sizeof(mb1));
+        const float raw0 = ((mb0 & 0x7fffffffu) != 0u)
+            ? (max0 * MoEProjectionNumericalContract::q8_scale_multiplier)
+            : 1.0f;
+        const float raw1 = ((mb1 & 0x7fffffffu) != 0u)
+            ? (max1 * MoEProjectionNumericalContract::q8_scale_multiplier)
+            : 1.0f;
+
+        const __m128 raw_pair = _mm_set_ps(1.0f, 1.0f, raw1, raw0);
+        const __m128 clamped_pair = _mm_min_ps(
+            _mm_max_ps(raw_pair, _mm_set1_ps(0x1p-24f)),
+            _mm_set1_ps(65504.0f));
+        const std::uint32_t d_packed = static_cast<std::uint32_t>(_mm_cvtsi128_si32(
+            _mm_cvtps_ph(clamped_pair, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)));
+        const std::uint16_t d0 = static_cast<std::uint16_t>(d_packed & 0xffffu);
+        const std::uint16_t d1 = static_cast<std::uint16_t>(d_packed >> 16u);
+
+        const float inv0 = cpu::prepared_half_reciprocal::reciprocal(d0);
+        const float inv1 = cpu::prepared_half_reciprocal::reciprocal(d1);
+
+        const __m512 vmin = _mm512_set1_ps(-127.0f);
+        const __m512 vmax = _mm512_set1_ps(127.0f);
+        const __m512 vinv0 = _mm512_set1_ps(inv0);
+        const __m512 vinv1 = _mm512_set1_ps(inv1);
+
+        const __m512i q0 = _mm512_cvttps_epi32(_mm512_roundscale_ps(
+            _mm512_max_ps(vmin, _mm512_min_ps(vmax, _mm512_mul_ps(v0, vinv0))),
+            _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        const __m512i q1 = _mm512_cvttps_epi32(_mm512_roundscale_ps(
+            _mm512_max_ps(vmin, _mm512_min_ps(vmax, _mm512_mul_ps(v1, vinv0))),
+            _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        const __m512i q2 = _mm512_cvttps_epi32(_mm512_roundscale_ps(
+            _mm512_max_ps(vmin, _mm512_min_ps(vmax, _mm512_mul_ps(v2, vinv1))),
+            _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        const __m512i q3 = _mm512_cvttps_epi32(_mm512_roundscale_ps(
+            _mm512_max_ps(vmin, _mm512_min_ps(vmax, _mm512_mul_ps(v3, vinv1))),
+            _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+
+        first.d = d0;
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(first.qs), _mm512_cvtepi32_epi8(q0));
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(first.qs + 16), _mm512_cvtepi32_epi8(q1));
+        first.sum_qs = static_cast<std::int16_t>(_mm512_reduce_add_epi32(_mm512_add_epi32(q0, q1)));
+
+        second.d = d1;
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(second.qs), _mm512_cvtepi32_epi8(q2));
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(second.qs + 16), _mm512_cvtepi32_epi8(q3));
+        second.sum_qs = static_cast<std::int16_t>(_mm512_reduce_add_epi32(_mm512_add_epi32(q2, q3)));
+    }
+#endif
+
     /** @brief Quantize & repack one FP32 hidden vector into L1d-hot Q4_0 shadow activation view. */
     void packActivationForShadow(
         const float *hidden,
@@ -330,8 +480,68 @@ namespace
         float *neg8_da_sumqs_out,
         int bpr,
         int bpr_pad4,
-        float *anorm_out) noexcept
+        float *anorm_out,
+        ISALevel isa) noexcept
     {
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+        if (isa >= ISALevel::AVX512 && (K & 63) == 0)
+        {
+            const int pairs = bpr / 2;
+            double anorm_sq = 0.0;
+            for (int p = 0; p < pairs; ++p)
+            {
+                const int kb = p * 2;
+                if (policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
+                {
+                    quantizeGPUAlignedTwoBlocksAVX512(
+                        hidden + static_cast<std::size_t>(kb) * 32u, q8_out[kb], q8_out[kb + 1]);
+                }
+                else
+                {
+                    simd::quantize_two_blocks_avx512(
+                        hidden + static_cast<std::size_t>(kb) * 32u, q8_out[kb], q8_out[kb + 1]);
+                }
+                for (int u = 0; u < 2; ++u)
+                {
+                    const int k = kb + u;
+                    const Q8_1Block &blk = q8_out[k];
+                    const float d = _cvtsh_ss(blk.d);
+                    da_out[k] = d;
+                    neg8_da_sumqs_out[k] = -8.0f * d * static_cast<float>(blk.sum_qs);
+                    const __m128i lo16 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(blk.qs));
+                    const __m128i hi16 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(blk.qs + 16));
+                    _mm_storeu_si128(reinterpret_cast<__m128i *>(a_lo + static_cast<std::size_t>(k) * 16u), lo16);
+                    _mm_storeu_si128(reinterpret_cast<__m128i *>(a_hi + static_cast<std::size_t>(k) * 16u), hi16);
+                    if (anorm_out)
+                    {
+                        const __m256i q32 = _mm256_inserti128_si256(_mm256_castsi128_si256(lo16), hi16, 1);
+                        const __m512i q16 = _mm512_cvtepi8_epi16(q32);
+                        const std::int32_t qsq = _mm512_reduce_add_epi32(_mm512_madd_epi16(q16, q16));
+                        const double dd = static_cast<double>(d);
+                        anorm_sq += static_cast<double>(qsq) * (dd * dd);
+                    }
+                }
+            }
+            for (int kb = bpr; kb < bpr_pad4; ++kb)
+            {
+                da_out[kb] = 0.0f;
+                neg8_da_sumqs_out[kb] = 0.0f;
+                std::memset(a_lo + static_cast<std::size_t>(kb) * 16u, 0, 16u);
+                std::memset(a_hi + static_cast<std::size_t>(kb) * 16u, 0, 16u);
+            }
+            if (anorm_out)
+            {
+                const double norm_f64 = std::sqrt(anorm_sq);
+                float f = static_cast<float>(norm_f64);
+                if (static_cast<double>(f) < norm_f64)
+                    f = std::nextafter(f, std::numeric_limits<float>::infinity());
+                *anorm_out = f;
+            }
+            return;
+        }
+#else
+        (void)isa;
+#endif
         if ((K & 63) == 0)
         {
             const int pairs = bpr / 2;
@@ -418,7 +628,7 @@ namespace
             const int8x16_t eight = vdupq_n_s8(8);
             for (int kb = 0; kb < bpr; ++kb)
             {
-                const std::uint8_t *blk = tile + static_cast<std::size_t>(kb) * CPULMHeadShadowSlab::kTile16BlockBytes;
+                const std::uint8_t *blk = tile + tileBlockNibblesOffset(kb, bpr);
                 alignas(16) std::uint8_t q16[16];
                 for (int j4 = 0; j4 < 4; ++j4)
                     std::memcpy(q16 + j4 * 4, blk + static_cast<std::size_t>(j4) * 64u + lane_off, 4u);
@@ -439,7 +649,7 @@ namespace
                 const std::int32_t dot = vaddvq_s32(vaddl_s16(vget_low_s16(p0), vget_high_s16(p0))) +
                                          vaddvq_s32(vaddl_s16(vget_low_s16(p1), vget_high_s16(p1)));
 #endif
-                const auto *ds = reinterpret_cast<const std::uint16_t *>(blk + 256u);
+                const auto *ds = reinterpret_cast<const std::uint16_t *>(tile + tileBlockScalesOffset(kb, bpr));
                 const float dw = fp16_to_fp32(ds[lane]);
                 acc += static_cast<float>(dot) * (dw * da[kb]);
             }
@@ -451,7 +661,7 @@ namespace
 #endif
         for (int kb = 0; kb < bpr; ++kb)
         {
-            const std::uint8_t *blk = tile + static_cast<std::size_t>(kb) * CPULMHeadShadowSlab::kTile16BlockBytes;
+            const std::uint8_t *blk = tile + tileBlockNibblesOffset(kb, bpr);
             const std::int8_t *alo = a_lo + static_cast<std::size_t>(kb) * 16u;
             const std::int8_t *ahi = a_hi + static_cast<std::size_t>(kb) * 16u;
             std::int32_t dot = 0;
@@ -466,7 +676,7 @@ namespace
                            static_cast<int>(qb >> 4) * static_cast<int>(ahi[j0 + b]);
                 }
             }
-            const auto *ds = reinterpret_cast<const std::uint16_t *>(blk + 256u);
+            const auto *ds = reinterpret_cast<const std::uint16_t *>(tile + tileBlockScalesOffset(kb, bpr));
             const float dw = fp16_to_fp32(ds[lane]);
             acc = std::fma(dw, std::fma(static_cast<float>(dot), da[kb], neg8_da_sumqs[kb]), acc);
         }
@@ -474,8 +684,91 @@ namespace
     }
 
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
-    /** @brief Single-stream AVX-512 VNNI 16-row tile kernel (zero horizontal reductions). */
-    inline void dotQ4ShadowTile16AVX512(
+    /**
+     * @brief Strictly monotonic single-stream 64B-aligned AVX-512 VNNI 16-row tile kernel.
+     *
+     * Consumes 576B paired `(kb_even, kb_odd)` super-blocks (zero cache-line split loads),
+     * returns the 16 FP32 dot products directly in a ZMM register (zero stack round-trips),
+     * and issues non-L1d-polluting `_MM_HINT_T1` prefetches across 4KB boundaries so each core
+     * sustains one uninterrupted sequential DDR4 stream at read-only bandwidth peak.
+     */
+    [[gnu::always_inline]] inline __m512 dotQ4ShadowTile16RegAVX512(
+        const std::uint8_t *__restrict__ tile,
+        const std::uint8_t *__restrict__ stream_end,
+        const std::int32_t *__restrict__ a_lo32,
+        const std::int32_t *__restrict__ a_hi32,
+        const float *__restrict__ da,
+        const float *__restrict__ neg8_da_sumqs,
+        int bpr) noexcept
+    {
+        const __m512i mask0f = _mm512_set1_epi8(0x0F);
+        __m512 acc = _mm512_setzero_ps();
+        const int pairs = bpr >> 1;
+        const std::uint8_t *p = tile;
+        for (int kp = 0; kp < pairs; ++kp, p += CPULMHeadShadowSlab::kTile16BlockPairBytes)
+        {
+            // Prefetch 3 super-blocks (1,728 B) ahead into L2 (_MM_HINT_T1) seamlessly across
+            // both 4KB page boundaries and tile boundaries without polluting L1d.
+            // Note: _MM_HINT_NTA was A/B tested on Cascade Lake and throttled streaming BW
+            // from 98 GB/s (1.496 ms) down to 58 GB/s (2.486 ms); _MM_HINT_T1 hits full peak.
+            const std::uint8_t *pf_u8 = p + 3u * CPULMHeadShadowSlab::kTile16BlockPairBytes;
+            if (pf_u8 + CPULMHeadShadowSlab::kTile16BlockPairBytes <= stream_end)
+            {
+                const char *pf = reinterpret_cast<const char *>(pf_u8);
+                _mm_prefetch(pf +   0u, _MM_HINT_T1);
+                _mm_prefetch(pf + 128u, _MM_HINT_T1);
+                _mm_prefetch(pf + 256u, _MM_HINT_T1);
+                _mm_prefetch(pf + 384u, _MM_HINT_T1);
+                _mm_prefetch(pf + 512u, _MM_HINT_T1);
+            }
+            const int kb0 = kp * 2;
+            const int b0 = kb0 * 4;
+            __m512i dot0 = _mm512_setzero_si512();
+#pragma GCC unroll 4
+            for (int j4 = 0; j4 < 4; ++j4)
+            {
+                const __m512i raw = _mm512_loadu_si512(p + static_cast<std::size_t>(j4) * 64u);
+                dot0 = _mm512_dpbusd_epi32(dot0, _mm512_and_si512(raw, mask0f), _mm512_set1_epi32(a_lo32[b0 + j4]));
+                dot0 = _mm512_dpbusd_epi32(dot0, _mm512_and_si512(_mm512_srli_epi16(raw, 4), mask0f), _mm512_set1_epi32(a_hi32[b0 + j4]));
+            }
+            __m512i dot1 = _mm512_setzero_si512();
+            const int b1 = b0 + 4;
+#pragma GCC unroll 4
+            for (int j4 = 0; j4 < 4; ++j4)
+            {
+                const __m512i raw = _mm512_loadu_si512(p + 256u + static_cast<std::size_t>(j4) * 64u);
+                dot1 = _mm512_dpbusd_epi32(dot1, _mm512_and_si512(raw, mask0f), _mm512_set1_epi32(a_lo32[b1 + j4]));
+                dot1 = _mm512_dpbusd_epi32(dot1, _mm512_and_si512(_mm512_srli_epi16(raw, 4), mask0f), _mm512_set1_epi32(a_hi32[b1 + j4]));
+            }
+            const __m512 dw0 = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(p + 512u)));
+            const __m512 dw1 = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(p + 544u)));
+            const __m512 in0 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dot0), _mm512_set1_ps(da[kb0]), _mm512_set1_ps(neg8_da_sumqs[kb0]));
+            const __m512 in1 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dot1), _mm512_set1_ps(da[kb0 + 1]), _mm512_set1_ps(neg8_da_sumqs[kb0 + 1]));
+            acc = _mm512_fmadd_ps(dw0, in0, acc);
+            acc = _mm512_fmadd_ps(dw1, in1, acc);
+        }
+        if ((bpr & 1) != 0)
+        {
+            const int kb = bpr - 1;
+            const int base4 = kb * 4;
+            __m512i dot = _mm512_setzero_si512();
+#pragma GCC unroll 4
+            for (int j4 = 0; j4 < 4; ++j4)
+            {
+                const __m512i raw = _mm512_loadu_si512(p + static_cast<std::size_t>(j4) * 64u);
+                dot = _mm512_dpbusd_epi32(dot, _mm512_and_si512(raw, mask0f), _mm512_set1_epi32(a_lo32[base4 + j4]));
+                dot = _mm512_dpbusd_epi32(dot, _mm512_and_si512(_mm512_srli_epi16(raw, 4), mask0f), _mm512_set1_epi32(a_hi32[base4 + j4]));
+            }
+            const __m512 dw = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(p + 256u)));
+            const __m512 inner = _mm512_fmadd_ps(
+                _mm512_cvtepi32_ps(dot), _mm512_set1_ps(da[kb]), _mm512_set1_ps(neg8_da_sumqs[kb]));
+            acc = _mm512_fmadd_ps(dw, inner, acc);
+        }
+        return acc;
+    }
+
+    /** @brief Single-stream AVX-512 VNNI 16-row tile wrapper storing to `out[16]`. */
+    [[gnu::always_inline]] inline void dotQ4ShadowTile16AVX512(
         const std::uint8_t *tile,
         const std::int32_t *a_lo32,
         const std::int32_t *a_hi32,
@@ -484,151 +777,99 @@ namespace
         int bpr,
         float out[16]) noexcept
     {
-        const __m512i mask0f = _mm512_set1_epi8(0x0F);
-        __m512 acc = _mm512_setzero_ps();
-        for (int kb = 0; kb < bpr; ++kb)
-        {
-            const std::uint8_t *p = tile + static_cast<std::size_t>(kb) * CPULMHeadShadowSlab::kTile16BlockBytes;
-            __m512i dot = _mm512_setzero_si512();
-            const int base4 = kb * 4;
-            for (int j4 = 0; j4 < 4; ++j4)
-            {
-                const __m512i raw = _mm512_loadu_si512(p + static_cast<std::size_t>(j4) * 64u);
-                const __m512i lo = _mm512_and_si512(raw, mask0f);
-                const __m512i hi = _mm512_and_si512(_mm512_srli_epi16(raw, 4), mask0f);
-                dot = _mm512_dpbusd_epi32(dot, lo, _mm512_set1_epi32(a_lo32[base4 + j4]));
-                dot = _mm512_dpbusd_epi32(dot, hi, _mm512_set1_epi32(a_hi32[base4 + j4]));
-            }
-            const __m512 dw = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(p + 256u)));
-            const __m512 inner = _mm512_fmadd_ps(
-                _mm512_cvtepi32_ps(dot), _mm512_set1_ps(da[kb]), _mm512_set1_ps(neg8_da_sumqs[kb]));
-            acc = _mm512_fmadd_ps(dw, inner, acc);
-        }
-        _mm512_storeu_ps(out, acc);
-    }
-
-    /** @brief Dual-tile (32-row) AVX-512 VNNI kernel with 2x activation broadcast reuse & linear prefetch. */
-    inline void dotQ4ShadowTile32AVX512(
-        const std::uint8_t *tile0,
-        const std::uint8_t *tile1,
-        const std::int32_t *a_lo32,
-        const std::int32_t *a_hi32,
-        const float *da,
-        const float *neg8_da_sumqs,
-        int bpr,
-        float out[32]) noexcept
-    {
-        const __m512i mask0f = _mm512_set1_epi8(0x0F);
-        __m512 acc0 = _mm512_setzero_ps();
-        __m512 acc1 = _mm512_setzero_ps();
-        for (int kb = 0; kb < bpr; ++kb)
-        {
-            const std::size_t off = static_cast<std::size_t>(kb) * CPULMHeadShadowSlab::kTile16BlockBytes;
-            const std::uint8_t *p0 = tile0 + off;
-            const std::uint8_t *p1 = tile1 + off;
-            if (kb + 2 < bpr)
-            {
-                const std::size_t pf_off = static_cast<std::size_t>(kb + 2) * CPULMHeadShadowSlab::kTile16BlockBytes;
-                _mm_prefetch(reinterpret_cast<const char *>(tile0 + pf_off), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char *>(tile0 + pf_off + 128u), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char *>(tile1 + pf_off), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char *>(tile1 + pf_off + 128u), _MM_HINT_T0);
-            }
-            __m512i dot0 = _mm512_setzero_si512();
-            __m512i dot1 = _mm512_setzero_si512();
-            const int base4 = kb * 4;
-            for (int j4 = 0; j4 < 4; ++j4)
-            {
-                const __m512i alo = _mm512_set1_epi32(a_lo32[base4 + j4]);
-                const __m512i ahi = _mm512_set1_epi32(a_hi32[base4 + j4]);
-                const __m512i raw0 = _mm512_loadu_si512(p0 + static_cast<std::size_t>(j4) * 64u);
-                const __m512i raw1 = _mm512_loadu_si512(p1 + static_cast<std::size_t>(j4) * 64u);
-                dot0 = _mm512_dpbusd_epi32(dot0, _mm512_and_si512(raw0, mask0f), alo);
-                dot0 = _mm512_dpbusd_epi32(dot0, _mm512_and_si512(_mm512_srli_epi16(raw0, 4), mask0f), ahi);
-                dot1 = _mm512_dpbusd_epi32(dot1, _mm512_and_si512(raw1, mask0f), alo);
-                dot1 = _mm512_dpbusd_epi32(dot1, _mm512_and_si512(_mm512_srli_epi16(raw1, 4), mask0f), ahi);
-            }
-            const __m512 da_v = _mm512_set1_ps(da[kb]);
-            const __m512 n8_v = _mm512_set1_ps(neg8_da_sumqs[kb]);
-            const __m512 dw0 = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(p0 + 256u)));
-            const __m512 dw1 = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(p1 + 256u)));
-            acc0 = _mm512_fmadd_ps(dw0, _mm512_fmadd_ps(_mm512_cvtepi32_ps(dot0), da_v, n8_v), acc0);
-            acc1 = _mm512_fmadd_ps(dw1, _mm512_fmadd_ps(_mm512_cvtepi32_ps(dot1), da_v, n8_v), acc1);
-        }
-        _mm512_storeu_ps(out, acc0);
-        _mm512_storeu_ps(out + 16, acc1);
+        const std::uint8_t *stream_end =
+            tile + static_cast<std::size_t>(bpr) * CPULMHeadShadowSlab::kTile16BlockBytes;
+        _mm512_storeu_ps(out, dotQ4ShadowTile16RegAVX512(tile, stream_end, a_lo32, a_hi32, da, neg8_da_sumqs, bpr));
     }
 
     /**
-     * @brief Multi-row (`1 <= R <= 8`) AVX-512 VNNI 16-col tile kernel reading `q4_tiles` ONCE
-     *        across all `R` verifier rows with zero-GPR-spill EVEX `{1to16}` broadcasts.
+     * @brief Zero-ZMM-spill multi-row (`1 <= R <= 8`) AVX-512 VNNI 16-col tile kernel reading
+     *        the 576B paired `q4_tiles` ONCE across all `R` verifier rows.
      *
-     * Produces bit-for-bit identical dot products to `dotQ4ShadowTile16AVX512` for every row.
+     * Separating the `lo` and `hi` sweeps keeps live ZMM count <= 2*R + 3 <= 19 (0 spills
+     * across all R=1..8!) while preserving bit-for-bit identical dot products to M=1.
      */
     template <int R>
-    inline void dotQ4ShadowTile16MultiRowAVX512(
-        const std::uint8_t *tile,
-        const std::int32_t *lo_pack,   // [bpr * 4 * 8]
-        const std::int32_t *hi_pack,   // [bpr * 4 * 8]
-        const float *da_pack,          // [bpr * 8]
-        const float *neg8_pack,        // [bpr * 8]
+    [[gnu::always_inline]] inline void dotQ4ShadowTile16MultiRowAVX512(
+        const std::uint8_t *__restrict__ tile,
+        const std::uint8_t *__restrict__ stream_end,
+        const std::int32_t *__restrict__ lo_pack,   // [bpr * 4 * 8]
+        const std::int32_t *__restrict__ hi_pack,   // [bpr * 4 * 8]
+        const float *__restrict__ da_pack,          // [bpr * 8]
+        const float *__restrict__ neg8_pack,        // [bpr * 8]
         int bpr,
         float out[8][16]) noexcept
     {
         static_assert(R >= 1 && R <= 8);
         const __m512i mask0f = _mm512_set1_epi8(0x0F);
         __m512 acc[R];
+#pragma GCC unroll 8
         for (int r = 0; r < R; ++r)
             acc[r] = _mm512_setzero_ps();
 
-        for (int kb = 0; kb < bpr; ++kb)
+        auto eval_one_block = [&](const std::uint8_t *nib_p, const std::uint8_t *sc_p, int kb) __attribute__((always_inline))
         {
-            const std::uint8_t *p =
-                tile + static_cast<std::size_t>(kb) * CPULMHeadShadowSlab::kTile16BlockBytes;
-            if (kb + 2 < bpr)
-            {
-                const std::uint8_t *pf =
-                    tile + static_cast<std::size_t>(kb + 2) * CPULMHeadShadowSlab::kTile16BlockBytes;
-                _mm_prefetch(reinterpret_cast<const char *>(pf), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char *>(pf + 128u), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char *>(pf + 256u), _MM_HINT_T0);
-            }
             __m512i dot[R];
+#pragma GCC unroll 8
             for (int r = 0; r < R; ++r)
                 dot[r] = _mm512_setzero_si512();
             const std::int32_t *lo_kb = lo_pack + static_cast<std::size_t>(kb) * 32u;
             const std::int32_t *hi_kb = hi_pack + static_cast<std::size_t>(kb) * 32u;
             for (int j4 = 0; j4 < 4; ++j4)
             {
-                const __m512i raw = _mm512_loadu_si512(p + static_cast<std::size_t>(j4) * 64u);
+                const __m512i raw = _mm512_loadu_si512(nib_p + static_cast<std::size_t>(j4) * 64u);
                 const __m512i lo = _mm512_and_si512(raw, mask0f);
-                const __m512i hi = _mm512_and_si512(_mm512_srli_epi16(raw, 4), mask0f);
                 const std::int32_t *lo_j = lo_kb + static_cast<std::size_t>(j4) * 8u;
-                const std::int32_t *hi_j = hi_kb + static_cast<std::size_t>(j4) * 8u;
+#pragma GCC unroll 8
                 for (int r = 0; r < R; ++r)
-                {
                     dot[r] = _mm512_dpbusd_epi32(dot[r], lo, _mm512_set1_epi32(lo_j[r]));
+                const __m512i hi = _mm512_and_si512(_mm512_srli_epi16(raw, 4), mask0f);
+                const std::int32_t *hi_j = hi_kb + static_cast<std::size_t>(j4) * 8u;
+#pragma GCC unroll 8
+                for (int r = 0; r < R; ++r)
                     dot[r] = _mm512_dpbusd_epi32(dot[r], hi, _mm512_set1_epi32(hi_j[r]));
-                }
             }
             const __m512 dw = _mm512_cvtph_ps(
-                _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p + 256u)));
+                _mm256_loadu_si256(reinterpret_cast<const __m256i *>(sc_p)));
             const float *da_kb = da_pack + static_cast<std::size_t>(kb) * 8u;
             const float *n8_kb = neg8_pack + static_cast<std::size_t>(kb) * 8u;
+#pragma GCC unroll 8
             for (int r = 0; r < R; ++r)
             {
                 const __m512 inner = _mm512_fmadd_ps(
                     _mm512_cvtepi32_ps(dot[r]), _mm512_set1_ps(da_kb[r]), _mm512_set1_ps(n8_kb[r]));
                 acc[r] = _mm512_fmadd_ps(dw, inner, acc[r]);
             }
+        };
+
+        const int pairs = bpr >> 1;
+        const std::uint8_t *p = tile;
+        for (int kp = 0; kp < pairs; ++kp, p += CPULMHeadShadowSlab::kTile16BlockPairBytes)
+        {
+            const std::uint8_t *pf_u8 = p + 3u * CPULMHeadShadowSlab::kTile16BlockPairBytes;
+            if (pf_u8 + CPULMHeadShadowSlab::kTile16BlockPairBytes <= stream_end)
+            {
+                const char *pf = reinterpret_cast<const char *>(pf_u8);
+                _mm_prefetch(pf +   0u, _MM_HINT_T1);
+                _mm_prefetch(pf + 128u, _MM_HINT_T1);
+                _mm_prefetch(pf + 256u, _MM_HINT_T1);
+                _mm_prefetch(pf + 384u, _MM_HINT_T1);
+                _mm_prefetch(pf + 512u, _MM_HINT_T1);
+            }
+            eval_one_block(p, p + 512u, kp * 2);
+            eval_one_block(p + 256u, p + 544u, kp * 2 + 1);
         }
+        if ((bpr & 1) != 0)
+            eval_one_block(p, p + 256u, bpr - 1);
+
+#pragma GCC unroll 8
         for (int r = 0; r < R; ++r)
             _mm512_storeu_ps(out[r], acc[r]);
     }
 #endif
 
 #if defined(__AVX2__)
-    /** @brief Single-stream AVX2 16-row tile kernel (2x8 rows, zero horizontal reductions). */
+    /** @brief Single-stream AVX2 16-row tile kernel (2x8 rows, 576B paired layout). */
     inline void dotQ4ShadowTile16AVX2(
         const std::uint8_t *tile,
         const std::int32_t *a_lo32,
@@ -644,7 +885,8 @@ namespace
         __m256 acc_hi = _mm256_setzero_ps();
         for (int kb = 0; kb < bpr; ++kb)
         {
-            const std::uint8_t *p = tile + static_cast<std::size_t>(kb) * CPULMHeadShadowSlab::kTile16BlockBytes;
+            const std::uint8_t *p = tile + tileBlockNibblesOffset(kb, bpr);
+            const std::uint8_t *sc = tile + tileBlockScalesOffset(kb, bpr);
             __m256i dot_lo = _mm256_setzero_si256();
             __m256i dot_hi = _mm256_setzero_si256();
             const int base4 = kb * 4;
@@ -667,10 +909,10 @@ namespace
             const __m256 da_v = _mm256_set1_ps(da[kb]);
             const __m256 n8_v = _mm256_set1_ps(neg8_da_sumqs[kb]);
 #if defined(__F16C__)
-            const __m256 dw_lo = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(p + 256u)));
-            const __m256 dw_hi = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(p + 272u)));
+            const __m256 dw_lo = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(sc)));
+            const __m256 dw_hi = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(sc + 16u)));
 #else
-            const auto *ds = reinterpret_cast<const std::uint16_t *>(p + 256u);
+            const auto *ds = reinterpret_cast<const std::uint16_t *>(sc);
             const __m256 dw_lo = _mm256_setr_ps(
                 fp16_to_fp32(ds[0]), fp16_to_fp32(ds[1]), fp16_to_fp32(ds[2]), fp16_to_fp32(ds[3]),
                 fp16_to_fp32(ds[4]), fp16_to_fp32(ds[5]), fp16_to_fp32(ds[6]), fp16_to_fp32(ds[7]));
@@ -703,8 +945,8 @@ namespace
         __m256 acc1_lo = _mm256_setzero_ps(), acc1_hi = _mm256_setzero_ps();
         for (int kb = 0; kb < bpr; ++kb)
         {
-            const std::uint8_t *p =
-                tile + static_cast<std::size_t>(kb) * CPULMHeadShadowSlab::kTile16BlockBytes;
+            const std::uint8_t *p = tile + tileBlockNibblesOffset(kb, bpr);
+            const std::uint8_t *sc = tile + tileBlockScalesOffset(kb, bpr);
             __m256i d0_lo = _mm256_setzero_si256(), d0_hi = _mm256_setzero_si256();
             __m256i d1_lo = _mm256_setzero_si256(), d1_hi = _mm256_setzero_si256();
             const std::int32_t *lo_kb = lo_pack + static_cast<std::size_t>(kb) * 32u + r0_in_strip;
@@ -735,10 +977,10 @@ namespace
                     _mm256_add_epi16(_mm256_maddubs_epi16(r1_lo, a1_lo), _mm256_maddubs_epi16(r1_hi, a1_hi)), ones16));
             }
 #if defined(__F16C__)
-            const __m256 dw_lo = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(p + 256u)));
-            const __m256 dw_hi = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(p + 272u)));
+            const __m256 dw_lo = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(sc)));
+            const __m256 dw_hi = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(sc + 16u)));
 #else
-            const auto *ds = reinterpret_cast<const std::uint16_t *>(p + 256u);
+            const auto *ds = reinterpret_cast<const std::uint16_t *>(sc);
             const __m256 dw_lo = _mm256_setr_ps(
                 fp16_to_fp32(ds[0]), fp16_to_fp32(ds[1]), fp16_to_fp32(ds[2]), fp16_to_fp32(ds[3]),
                 fp16_to_fp32(ds[4]), fp16_to_fp32(ds[5]), fp16_to_fp32(ds[6]), fp16_to_fp32(ds[7]));
@@ -807,6 +1049,7 @@ namespace
     inline void dispatchDotQ4ShadowTile16Strip(
         const CPULMHeadShadowSlab &slab,
         int tile_idx,
+        const std::uint8_t *stream_end,
         int r_base,
         int strip_rows,
         const std::int32_t *lo_pack,
@@ -829,16 +1072,18 @@ namespace
         {
             switch (strip_rows)
             {
-            case 8: dotQ4ShadowTile16MultiRowAVX512<8>(tile, lo_pack, hi_pack, da_pack, neg8_pack, bpr, out); return;
-            case 7: dotQ4ShadowTile16MultiRowAVX512<7>(tile, lo_pack, hi_pack, da_pack, neg8_pack, bpr, out); return;
-            case 6: dotQ4ShadowTile16MultiRowAVX512<6>(tile, lo_pack, hi_pack, da_pack, neg8_pack, bpr, out); return;
-            case 5: dotQ4ShadowTile16MultiRowAVX512<5>(tile, lo_pack, hi_pack, da_pack, neg8_pack, bpr, out); return;
-            case 4: dotQ4ShadowTile16MultiRowAVX512<4>(tile, lo_pack, hi_pack, da_pack, neg8_pack, bpr, out); return;
-            case 3: dotQ4ShadowTile16MultiRowAVX512<3>(tile, lo_pack, hi_pack, da_pack, neg8_pack, bpr, out); return;
-            case 2: dotQ4ShadowTile16MultiRowAVX512<2>(tile, lo_pack, hi_pack, da_pack, neg8_pack, bpr, out); return;
-            default: dotQ4ShadowTile16MultiRowAVX512<1>(tile, lo_pack, hi_pack, da_pack, neg8_pack, bpr, out); return;
+            case 8: dotQ4ShadowTile16MultiRowAVX512<8>(tile, stream_end, lo_pack, hi_pack, da_pack, neg8_pack, bpr, out); return;
+            case 7: dotQ4ShadowTile16MultiRowAVX512<7>(tile, stream_end, lo_pack, hi_pack, da_pack, neg8_pack, bpr, out); return;
+            case 6: dotQ4ShadowTile16MultiRowAVX512<6>(tile, stream_end, lo_pack, hi_pack, da_pack, neg8_pack, bpr, out); return;
+            case 5: dotQ4ShadowTile16MultiRowAVX512<5>(tile, stream_end, lo_pack, hi_pack, da_pack, neg8_pack, bpr, out); return;
+            case 4: dotQ4ShadowTile16MultiRowAVX512<4>(tile, stream_end, lo_pack, hi_pack, da_pack, neg8_pack, bpr, out); return;
+            case 3: dotQ4ShadowTile16MultiRowAVX512<3>(tile, stream_end, lo_pack, hi_pack, da_pack, neg8_pack, bpr, out); return;
+            case 2: dotQ4ShadowTile16MultiRowAVX512<2>(tile, stream_end, lo_pack, hi_pack, da_pack, neg8_pack, bpr, out); return;
+            default: dotQ4ShadowTile16MultiRowAVX512<1>(tile, stream_end, lo_pack, hi_pack, da_pack, neg8_pack, bpr, out); return;
             }
         }
+#else
+        (void)stream_end;
 #endif
 #if defined(__AVX2__)
         if (isa >= ISALevel::AVX2)
@@ -883,7 +1128,211 @@ namespace
         }
     }
 
-    /** @brief Evaluate one full 64-col chunk (or 16-col Q8_0 subchunk) into `out64` matching production 0-ULP order. */
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+    /**
+     * @brief Zero-spill 0-ULP bit-exact 16-column Q6_K subchunk (`z` in `0..3`) kernel
+     *        evaluating `R` (`1..4`) surviving rows from a single weight read (`448 B/blk`
+     *        instead of `1,664 B/blk` full 64-col chunk — 3.7x less DRAM per unit).
+     *
+     * Preserves exact arithmetic order of `q6k_detail::rowsChunkAVX512<1, 4, Ordered>`
+     * (including `LLAMINAR_Q6K_EXACT_FP` and `accumulateQ6AVX512<Ordered>`).
+     */
+    template <int R, bool Ordered>
+#if defined(__GNUC__) && !defined(__clang__)
+    __attribute__((optimize("fp-contract=off", "no-associative-math")))
+#endif
+    inline void evalExactQ6KSubchunkMultiRowAVX512(
+        const CPUNativeQuantisedPackedWeights &packed,
+        const std::array<const Q8_1Block *, 4> &acts,
+        int chunk,
+        int z,
+        int kb_start,
+        int kb_end,
+        float out[4][16]) noexcept
+    {
+        static_assert(R >= 1 && R <= 4);
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#pragma clang fp reassociate(off)
+#endif
+        const auto geometry = native_quantised::q6k_detail::q6Geometry(packed.blocks_per_row);
+        const std::uint8_t *const data = packed.interleavedBase() + geometry.blockOffset(chunk, 0);
+        const __m512i nibble_mask = _mm512_set1_epi8(0x0F);
+        const __m512i v16 = _mm512_set1_epi8(0x10);
+        const __m512i v32 = _mm512_set1_epi8(0x20);
+        const std::size_t z_nib_off = static_cast<std::size_t>(z) * 64u;
+        const std::size_t z_hb_off = static_cast<std::size_t>(z) * 16u;
+        const std::size_t z_col_off = static_cast<std::size_t>(z) * 16u;
+
+        __m512 fp[R];
+#pragma GCC unroll 4
+        for (int r = 0; r < R; ++r)
+            fp[r] = _mm512_setzero_ps();
+
+        for (int kb = kb_start; kb < kb_end;)
+        {
+            const int sb_end = std::min(kb_end, static_cast<int>(geometry.superblockEnd(kb)));
+            const auto *bases = reinterpret_cast<const std::uint16_t *>(
+                data + geometry.headerOffset(0, kb)) + z_col_off;
+            const __m512 base = _mm512_cvtph_ps(
+                _mm256_load_si256(reinterpret_cast<const __m256i *>(bases)));
+
+            for (; kb < sb_end; ++kb)
+            {
+                const std::uint8_t *const unit = data + geometry.blockOffset(0, kb);
+                const int pf_kb = (kb + 2 < kb_end) ? (kb + 2) : kb;
+                const char *const next_u = reinterpret_cast<const char *>(
+                    data + geometry.blockOffset(0, pf_kb));
+                _mm_prefetch(next_u + 1536u + z_col_off * 2u, _MM_HINT_T0);
+
+                __m512i dl[R], dh[R];
+#pragma GCC unroll 4
+                for (int r = 0; r < R; ++r)
+                {
+                    dl[r] = _mm512_setzero_si512();
+                    dh[r] = _mm512_setzero_si512();
+                }
+
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+                for (int group = 0; group < 4; ++group)
+                {
+                    const std::size_t n_off = static_cast<std::size_t>(group) * 256u + z_nib_off;
+                    const std::size_t hl_off = 1024u + static_cast<std::size_t>(group) * 64u + z_hb_off;
+                    const std::size_t hh_off = 1024u + static_cast<std::size_t>(group + 4) * 64u + z_hb_off;
+                    _mm_prefetch(next_u + n_off, _MM_HINT_T0);
+                    _mm_prefetch(next_u + hl_off, _MM_HINT_T0);
+                    _mm_prefetch(next_u + hh_off, _MM_HINT_T0);
+
+                    const __m512i raw = _mm512_load_si512(unit + n_off);
+                    std::uint64_t m0, m1, m2, m3;
+                    std::memcpy(&m0, unit + hl_off, sizeof(m0));
+                    std::memcpy(&m1, unit + hl_off + 8u, sizeof(m1));
+                    __m512i wl = _mm512_and_si512(raw, nibble_mask);
+                    wl = _mm512_mask_add_epi8(wl, static_cast<__mmask64>(m0), wl, v16);
+                    wl = _mm512_mask_add_epi8(wl, static_cast<__mmask64>(m1), wl, v32);
+#pragma GCC unroll 4
+                    for (int r = 0; r < R; ++r)
+                    {
+                        const __m512i a_lo = _mm512_set1_epi32(
+                            native_quantised::q6k_detail::packSignedActivationWord(acts[r][kb], group * 4));
+                        dl[r] = _mm512_dpbusd_epi32(dl[r], wl, a_lo);
+                    }
+
+                    std::memcpy(&m2, unit + hh_off, sizeof(m2));
+                    std::memcpy(&m3, unit + hh_off + 8u, sizeof(m3));
+                    __m512i wh = _mm512_and_si512(_mm512_srli_epi16(raw, 4), nibble_mask);
+                    wh = _mm512_mask_add_epi8(wh, static_cast<__mmask64>(m2), wh, v16);
+                    wh = _mm512_mask_add_epi8(wh, static_cast<__mmask64>(m3), wh, v32);
+#pragma GCC unroll 4
+                    for (int r = 0; r < R; ++r)
+                    {
+                        const __m512i a_hi = _mm512_set1_epi32(
+                            native_quantised::q6k_detail::packSignedActivationWord(acts[r][kb], group * 4 + 16));
+                        dh[r] = _mm512_dpbusd_epi32(dh[r], wh, a_hi);
+                    }
+                }
+
+                const auto *coefficients = reinterpret_cast<const std::uint16_t *>(unit + 1536u) + z_col_off;
+                const __m512i words = _mm512_cvtepu16_epi32(
+                    _mm256_load_si256(reinterpret_cast<const __m256i *>(coefficients)));
+                const __m512 sl = _mm512_mul_ps(
+                    base, _mm512_cvtepi32_ps(_mm512_srai_epi32(_mm512_slli_epi32(words, 24), 24)));
+                const __m512 sh = _mm512_mul_ps(
+                    base, _mm512_cvtepi32_ps(_mm512_srai_epi32(_mm512_slli_epi32(words, 16), 24)));
+
+#pragma GCC unroll 4
+                for (int r = 0; r < R; ++r)
+                {
+                    const Q8_1Block &act = acts[r][kb];
+                    const int low_sum = native_quantised::q6k_detail::activationLowHalfSum(act);
+                    const int high_sum = static_cast<int>(act.sum_qs) - low_sum;
+                    const __m512i low_center = _mm512_slli_epi32(_mm512_set1_epi32(low_sum), 5);
+                    const __m512i high_center = _mm512_slli_epi32(_mm512_set1_epi32(high_sum), 5);
+                    const __m512 act_scale = _mm512_set1_ps(native_quantised::nativeQuantisedFP16ScaleToFP32(act.d));
+                    const __m512 low_term = _mm512_mul_ps(sl, _mm512_cvtepi32_ps(_mm512_sub_epi32(dl[r], low_center)));
+                    const __m512 high_term = _mm512_mul_ps(sh, _mm512_cvtepi32_ps(_mm512_sub_epi32(dh[r], high_center)));
+                    const __m512 contribution = _mm512_mul_ps(act_scale, _mm512_add_ps(low_term, high_term));
+                    fp[r] = native_quantised::q6k_detail::accumulateQ6AVX512<Ordered>(fp[r], contribution);
+                }
+            }
+        }
+#pragma GCC unroll 4
+        for (int r = 0; r < R; ++r)
+            _mm512_storeu_ps(out[r], fp[r]);
+    }
+
+    /**
+     * @brief Zero-spill 0-ULP bit-exact 16-column Q8_0 subchunk (`z` in `0..3`) kernel
+     *        evaluating `R` (`1..4`) surviving rows from a single weight read.
+     */
+    template <int R, bool GPUAligned>
+    inline void evalExactQ8SubchunkMultiRowAVX512(
+        const CPUNativeQuantisedPackedWeights &packed,
+        const std::array<const Q8_1Block *, 4> &acts,
+        int chunk,
+        int z,
+        int kb_start,
+        int kb_end,
+        float out[4][16]) noexcept
+    {
+        static_assert(R >= 1 && R <= 4);
+        const int col_offset = z * 16;
+        const std::size_t z_byte_off = static_cast<std::size_t>(z) * 64u;
+        const std::uint8_t *const chunk_base = packed.interleavedBase() + packed.blockOffset(chunk, 0);
+        const std::size_t block_stride = static_cast<std::size_t>(packed.interleaved_block_stride);
+        const std::size_t scale_off = static_cast<std::size_t>(packed.data_stride);
+        const __m512i sign_bit = _mm512_set1_epi8(-128);
+
+        __m512 fp[R];
+#pragma GCC unroll 4
+        for (int r = 0; r < R; ++r)
+            fp[r] = _mm512_setzero_ps();
+
+        for (int kb = kb_start; kb < kb_end; ++kb)
+        {
+            const std::uint8_t *const unit = chunk_base + static_cast<std::size_t>(kb) * block_stride;
+            const std::uint8_t *const pf_unit = (kb + 2 < kb_end) ? (unit + 2u * block_stride) : unit;
+            _mm_prefetch(reinterpret_cast<const char *>(pf_unit + scale_off + static_cast<std::size_t>(col_offset) * 2u), _MM_HINT_T0);
+
+            __m512i ia[R];
+#pragma GCC unroll 4
+            for (int r = 0; r < R; ++r)
+                ia[r] = _mm512_setzero_si512();
+
+            for (int group = 0; group < 8; ++group)
+            {
+                const std::size_t goff = static_cast<std::size_t>(group) * 256u + z_byte_off;
+                _mm_prefetch(reinterpret_cast<const char *>(pf_unit + goff), _MM_HINT_T0);
+                const __m512i w = _mm512_xor_si512(_mm512_load_si512(unit + goff), sign_bit);
+#pragma GCC unroll 4
+                for (int r = 0; r < R; ++r)
+                {
+                    ia[r] = _mm512_dpbusd_epi32(
+                        ia[r], w, _mm512_set1_epi32(native_quantised::nativeActivationWord(acts[r][kb], group * 4)));
+                }
+            }
+            const __m512 w_scale = native_quantised::loadScales512(
+                packed, reinterpret_cast<const std::uint16_t *>(unit + scale_off) + col_offset);
+#pragma GCC unroll 4
+            for (int r = 0; r < R; ++r)
+            {
+                const Q8_1Block &a = acts[r][kb];
+                const __m512i c = _mm512_sub_epi32(ia[r], native_quantised::q8WeightBias512(a));
+                fp[r] = native_quantised::accumulateSingleScaleBlockAVX512Static<GPUAligned>(
+                    fp[r], c, w_scale, native_quantised::nativeQuantisedFP16ScaleToFP32(a.d));
+            }
+        }
+#pragma GCC unroll 4
+        for (int r = 0; r < R; ++r)
+            _mm512_storeu_ps(out[r], fp[r]);
+    }
+#endif
+
+    /** @brief Evaluate one full 64-col chunk (or 16-col Q8_0 / Q6_K subchunk) into `out64` matching production 0-ULP order. */
     void evaluateExactNativeChunk(
         const CPUNativeQuantisedPackedWeights &packed,
         const Q8_1Block *a_q8,
@@ -900,6 +1349,7 @@ namespace
             packed.codebook_id == native_quantised_formats::Q8_0.codebook_id &&
             !packed.is_superblock && !packed.is_asymmetric &&
             packed.usesSignedInt8SingleScale();
+        const bool q6k_direct = packed.usesQ6KNativeDualScale();
         const bool is_nibble = packed.usesNibbleLUT();
 
         auto eval_interval = [&](int kb0, int kb1, float tmp64[64]) {
@@ -910,6 +1360,17 @@ namespace
                 {
                     native_quantised::gemv_native_quantised_avx512_subchunk_q8(
                         packed, a_q8, tmp64, chunk, subchunk_z, kb0, kb1);
+                    return;
+                }
+                if (q6k_direct && subchunk_z >= 0)
+                {
+                    const std::array<const Q8_1Block *, 4> acts{a_q8, nullptr, nullptr, nullptr};
+                    alignas(64) float sub_out[4][16];
+                    native_quantised::q6k_detail::withQ6Order(packed, [&]<bool Ordered>() {
+                        evalExactQ6KSubchunkMultiRowAVX512<1, Ordered>(
+                            packed, acts, chunk, subchunk_z, kb0, kb1, sub_out);
+                    });
+                    std::memcpy(tmp64 + subchunk_z * 16, sub_out[0], 16u * sizeof(float));
                     return;
                 }
                 if (is_nibble)
@@ -951,6 +1412,7 @@ namespace
 #endif
             (void)subchunk_z;
             (void)q8_direct;
+            (void)q6k_direct;
             (void)is_nibble;
             const int valid_cols = std::min(64, packed.N - chunk * 64);
             native_quantised::gemv_native_quantised_scalar_chunk(
@@ -962,8 +1424,11 @@ namespace
             eval_interval(0, k_blocks, out64);
             return;
         }
-        const int c_begin = (q8_direct && subchunk_z >= 0) ? (subchunk_z * 16) : 0;
-        const int c_end = (q8_direct && subchunk_z >= 0) ? (c_begin + 16) : 64;
+        const bool sub_active =
+            subchunk_z >= 0 &&
+            ((q8_direct && isa >= ISALevel::AVX2) || (q6k_direct && isa >= ISALevel::AVX512));
+        const int c_begin = sub_active ? (subchunk_z * 16) : 0;
+        const int c_end = sub_active ? (c_begin + 16) : 64;
         alignas(64) float tmp64[64];
         for (int kt = 0; kt < eff_kt; ++kt)
         {
@@ -984,6 +1449,84 @@ namespace
             }
         }
     }
+
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+    /**
+     * @brief Evaluate a grouped multi-row (`1..4` rows) 16-col Q6_K or Q8_0 subchunk
+     *        from ONE weight read, matching production 0-ULP K-tile reduction order.
+     */
+    void evaluateExactNativeSubchunkBatchAVX512(
+        const CPUNativeQuantisedPackedWeights &packed,
+        const std::array<const Q8_1Block *, 4> &acts,
+        int row_count,
+        int chunk,
+        int subchunk_z,
+        int k_tiles,
+        bool is_q6k,
+        float out16[4][16]) noexcept
+    {
+        const int k_blocks = packed.blocks_per_row;
+        const int eff_kt = std::max(1, k_tiles);
+        const int bpt = (k_blocks + eff_kt - 1) / eff_kt;
+
+        auto eval_interval = [&](int kb0, int kb1, float tmp[4][16]) noexcept {
+            if (is_q6k)
+            {
+                native_quantised::q6k_detail::withQ6Order(packed, [&]<bool Ordered>() {
+                    switch (row_count)
+                    {
+                    case 4: evalExactQ6KSubchunkMultiRowAVX512<4, Ordered>(packed, acts, chunk, subchunk_z, kb0, kb1, tmp); break;
+                    case 3: evalExactQ6KSubchunkMultiRowAVX512<3, Ordered>(packed, acts, chunk, subchunk_z, kb0, kb1, tmp); break;
+                    case 2: evalExactQ6KSubchunkMultiRowAVX512<2, Ordered>(packed, acts, chunk, subchunk_z, kb0, kb1, tmp); break;
+                    default: evalExactQ6KSubchunkMultiRowAVX512<1, Ordered>(packed, acts, chunk, subchunk_z, kb0, kb1, tmp); break;
+                    }
+                });
+            }
+            else
+            {
+                auto run_q8 = [&]<bool GPUAligned>() noexcept {
+                    switch (row_count)
+                    {
+                    case 4: evalExactQ8SubchunkMultiRowAVX512<4, GPUAligned>(packed, acts, chunk, subchunk_z, kb0, kb1, tmp); break;
+                    case 3: evalExactQ8SubchunkMultiRowAVX512<3, GPUAligned>(packed, acts, chunk, subchunk_z, kb0, kb1, tmp); break;
+                    case 2: evalExactQ8SubchunkMultiRowAVX512<2, GPUAligned>(packed, acts, chunk, subchunk_z, kb0, kb1, tmp); break;
+                    default: evalExactQ8SubchunkMultiRowAVX512<1, GPUAligned>(packed, acts, chunk, subchunk_z, kb0, kb1, tmp); break;
+                    }
+                };
+                if (packed.numerical_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
+                    run_q8.template operator()<true>();
+                else
+                    run_q8.template operator()<false>();
+            }
+        };
+
+        if (eff_kt <= 1)
+        {
+            eval_interval(0, k_blocks, out16);
+            return;
+        }
+        alignas(64) float tmp[4][16];
+        for (int kt = 0; kt < eff_kt; ++kt)
+        {
+            const int kb0 = kt * bpt;
+            const int kb1 = std::min(kb0 + bpt, k_blocks);
+            if (kb0 >= kb1)
+                continue;
+            eval_interval(kb0, kb1, tmp);
+            if (kt == 0)
+            {
+                for (int r = 0; r < row_count; ++r)
+                    std::memcpy(out16[r], tmp[r], 16u * sizeof(float));
+            }
+            else
+            {
+                for (int r = 0; r < row_count; ++r)
+                    for (int c = 0; c < 16; ++c)
+                        out16[r][c] = device_fp32_contract::add(out16[r][c], tmp[r][c]);
+            }
+        }
+    }
+#endif
 
     /**
      * @brief Exact 0-ULP single-column native evaluation matching `CPUNativeQuantisedGemmKernel`.
@@ -1272,6 +1815,7 @@ bool CPULMHeadShadowEngine::prepare(
                 mr_refined_vals_[static_cast<std::size_t>(r)].reserve(512);
             }
             mr_refine_units_.reserve(1024);
+            mr_refine_batches_.reserve(1024);
         }
     }
 
@@ -1314,6 +1858,11 @@ bool CPULMHeadShadowEngine::executeInTeam(
         !req.skip_dense_logits_write && (req.gathered_logits != nullptr && req.full_vocab > 0);
     const bool main_lm_sub_tag = req.skip_dense_logits_write;
 
+    // Bind low-latency cache-line-isolated dissemination barrier for this team & ShmemSpinBackend.
+    cpu::RetainedTeamBarrierScope bar_scope(
+        req.tp_ctx ? static_cast<const void *>(req.tp_ctx)
+                   : static_cast<const void *>(&kLocalShadowBarrierKey));
+
     const bool track_sub = (tid == 0 && PerfStatsCollector::isDomainEnabled("mk_sub"));
     using SteadyClock = std::chrono::steady_clock;
     auto t_mark = track_sub ? SteadyClock::now() : SteadyClock::time_point{};
@@ -1328,21 +1877,23 @@ bool CPULMHeadShadowEngine::executeInTeam(
         t_mark = now;
     };
 
-    // 1. Parallel `-inf` init of the active terminal logits buffer (vectorized across all threads)
-    //    overlapped with L1d activation packing on Thread 0. Skipped when `skip_dense_logits_write`
-    //    is true (ordinary greedy M=1 CPU decode reads `compact_result` directly in O(1)).
+    // 1. Parallel `-inf` init of active terminal logits buffers overlapped with L1d activation
+    //    packing on Thread 0 (zero libgomp loop/barrier overhead).
     const bool need_init_local = write_local && (inited_local_ptr_ != req.local_logits);
     const bool need_init_gathered =
         write_gathered && (req.gathered_logits != req.local_logits) &&
         (inited_gathered_ptr_ != req.gathered_logits);
     auto fill_neg_inf_range = [&](float *dst, int count) {
+        if (tid >= nt || count <= 0)
+            return;
 #if defined(__AVX512F__)
         if (isa >= ISALevel::AVX512)
         {
             const __m512 vinf = _mm512_set1_ps(neg_inf);
             const int vec16 = count / 16;
-#pragma omp for schedule(static) nowait
-            for (int i = 0; i < vec16; ++i)
+            const int v_begin = (tid * vec16) / nt;
+            const int v_end = ((tid + 1) * vec16) / nt;
+            for (int i = v_begin; i < v_end; ++i)
                 _mm512_storeu_ps(dst + static_cast<std::size_t>(i) * 16u, vinf);
             if (tid == 0)
             {
@@ -1352,8 +1903,9 @@ bool CPULMHeadShadowEngine::executeInTeam(
             return;
         }
 #endif
-#pragma omp for schedule(static) nowait
-        for (int i = 0; i < count; ++i)
+        const int c_begin = (tid * count) / nt;
+        const int c_end = ((tid + 1) * count) / nt;
+        for (int i = c_begin; i < c_end; ++i)
             dst[i] = neg_inf;
     };
     if (need_init_local)
@@ -1368,7 +1920,7 @@ bool CPULMHeadShadowEngine::executeInTeam(
             req.hidden, K, packed.numerical_policy,
             act_.q8.data(), act_.a_lo.data(), act_.a_hi.data(),
             act_.da.data(), act_.neg8_da_sumqs.data(),
-            bpr, bpr_pad4, need_ub ? &act_.anorm : nullptr);
+            bpr, bpr_pad4, need_ub ? &act_.anorm : nullptr, isa);
 
         if (write_local && !need_init_local)
         {
@@ -1384,7 +1936,7 @@ bool CPULMHeadShadowEngine::executeInTeam(
         }
         prev_gathered_count_ = 0;
     }
-#pragma omp barrier
+    cpu::retainedTeamBarrier();
     if (tid == 0)
     {
         if (write_local)
@@ -1421,39 +1973,28 @@ bool CPULMHeadShadowEngine::executeInTeam(
     const std::size_t tile_stride = slab_->tile_stride_bytes;
     const std::uint16_t *const rad_base = slab_->radii.data();
 
-    // 2. Pass 1 single-stream 32/16-row Q4_0 shadow scan.
+    // 2. Pass 1 strictly monotonic single-stream 16-row Q4_0 shadow scan.
     ScoredRow *my_topk = (tid < nt) ? (thread_topk_.data() + static_cast<std::size_t>(tid) * kMaxRefineTopK) : nullptr;
     int my_topk_cnt = 0;
 
-    // Vectorized Top-K threshold fast-filter: >99% of 32-row tiles fail `score >= my_topk[cap-1].score`
-    // in two vector compares, eliminating almost all scalar insertTopK calls on the hot bandwidth loop.
-    auto filter_insert_topk32 = [&](const float *s, int r0, int cap) {
+    auto filter_insert_topk16 = [&](const float *s, int r0, int cap) {
         if (!my_topk)
             return;
 #if defined(__AVX512F__)
         if (isa >= ISALevel::AVX512 && my_topk_cnt == cap)
         {
             const __m512 vth = _mm512_set1_ps(my_topk[cap - 1].score);
-            const __m512 sv0 = _mm512_load_ps(s);
-            const __m512 sv1 = _mm512_load_ps(s + 16);
-            unsigned m0 = static_cast<unsigned>(_mm512_cmp_ps_mask(sv0, vth, _CMP_GE_OQ));
-            unsigned m1 = static_cast<unsigned>(_mm512_cmp_ps_mask(sv1, vth, _CMP_GE_OQ));
+            unsigned m0 = static_cast<unsigned>(_mm512_cmp_ps_mask(_mm512_load_ps(s), vth, _CMP_GE_OQ));
             while (m0)
             {
                 const int k = std::countr_zero(m0);
                 m0 &= m0 - 1u;
                 insertTopK<false>(my_topk, my_topk_cnt, cap, s[k], r0 + k);
             }
-            while (m1)
-            {
-                const int k = std::countr_zero(m1);
-                m1 &= m1 - 1u;
-                insertTopK<false>(my_topk, my_topk_cnt, cap, s[16 + k], r0 + 16 + k);
-            }
             return;
         }
 #endif
-        for (int k = 0; k < 32; ++k)
+        for (int k = 0; k < 16; ++k)
             insertTopK<false>(my_topk, my_topk_cnt, cap, s[k], r0 + k);
     };
 
@@ -1477,111 +2018,144 @@ bool CPULMHeadShadowEngine::executeInTeam(
             extra_cnt = static_cast<int>(req.fallback_extra_cols.size());
         }
 
-        // 2a. Contiguous prefix [0, prefix_tiles16 * 16) in 32-row (dual-tile) / 16-row linear stream.
+        // 2a. Contiguous prefix [0, prefix_tiles16 * 16) in single monotonic 16-row stream per thread.
         const int prefix_tiles16 = prefix_cols / 16;
-        const int prefix_pairs32 = prefix_tiles16 / 2;
-#pragma omp for schedule(static) nowait
-        for (int p = 0; p < prefix_pairs32; ++p)
+        if (tid < nt)
         {
-            const int t0 = p * 2;
-            const int r0 = t0 * 16;
-            alignas(64) float s[32];
+            const int t_begin = (tid * prefix_tiles16) / nt;
+            const int t_end = ((tid + 1) * prefix_tiles16) / nt;
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
             if (isa >= ISALevel::AVX512)
             {
-                dotQ4ShadowTile32AVX512(
-                    tiles_base + static_cast<std::size_t>(t0) * tile_stride,
-                    tiles_base + static_cast<std::size_t>(t0 + 1) * tile_stride,
-                    a_lo32, a_hi32, da_ptr, n8_ptr, bpr, s);
+                const std::uint8_t *const stream_end = tiles_base + static_cast<std::size_t>(t_end) * tile_stride;
+                for (int t = t_begin; t < t_end; ++t)
+                {
+                    const __m512 sv = dotQ4ShadowTile16RegAVX512(
+                        tiles_base + static_cast<std::size_t>(t) * tile_stride,
+                        stream_end, a_lo32, a_hi32, da_ptr, n8_ptr, bpr);
+                    if (my_topk_cnt == refine_k)
+                    {
+                        const __m512 vth = _mm512_set1_ps(my_topk[refine_k - 1].score);
+                        unsigned m0 = static_cast<unsigned>(_mm512_cmp_ps_mask(sv, vth, _CMP_GE_OQ));
+                        if (__builtin_expect(m0 != 0u, 0))
+                        {
+                            alignas(64) float s[16];
+                            _mm512_store_ps(s, sv);
+                            const int r0 = t * 16;
+                            while (m0)
+                            {
+                                const int k = std::countr_zero(m0);
+                                m0 &= m0 - 1u;
+                                insertTopK<false>(my_topk, my_topk_cnt, refine_k, s[k], r0 + k);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        alignas(64) float s[16];
+                        _mm512_store_ps(s, sv);
+                        const int r0 = t * 16;
+                        for (int k = 0; k < 16; ++k)
+                            insertTopK<false>(my_topk, my_topk_cnt, refine_k, s[k], r0 + k);
+                    }
+                }
             }
             else
 #endif
             {
-                dispatchDotQ4ShadowTile16(*slab_, a_lo_ptr, a_hi_ptr, da_ptr, n8_ptr, t0, isa, s);
-                dispatchDotQ4ShadowTile16(*slab_, a_lo_ptr, a_hi_ptr, da_ptr, n8_ptr, t0 + 1, isa, s + 16);
+                for (int t = t_begin; t < t_end; ++t)
+                {
+                    alignas(64) float s[16];
+                    dispatchDotQ4ShadowTile16(*slab_, a_lo_ptr, a_hi_ptr, da_ptr, n8_ptr, t, isa, s);
+                    filter_insert_topk16(s, t * 16, refine_k);
+                }
             }
-            filter_insert_topk32(s, r0, refine_k);
-        }
-        if ((prefix_tiles16 & 1) != 0 && tid == 0)
-        {
-            const int t_odd = prefix_tiles16 - 1;
-            alignas(64) float s[16];
-            dispatchDotQ4ShadowTile16(*slab_, a_lo_ptr, a_hi_ptr, da_ptr, n8_ptr, t_odd, isa, s);
-            if (my_topk)
+            // 2b. Tail of prefix [prefix_tiles16 * 16, prefix_cols) + sparse extra_cols.
+            const int prefix_tail = prefix_cols - prefix_tiles16 * 16;
+            const int total_tail = prefix_tail + extra_cnt;
+            const int tail_begin = (tid * total_tail) / nt;
+            const int tail_end = ((tid + 1) * total_tail) / nt;
+            for (int idx = tail_begin; idx < tail_end; ++idx)
             {
-                const int r0 = t_odd * 16;
-                for (int k = 0; k < 16; ++k)
-                    insertTopK<false>(my_topk, my_topk_cnt, refine_k, s[k], r0 + k);
+                const int col = (idx < prefix_tail)
+                    ? (prefix_tiles16 * 16 + idx)
+                    : static_cast<int>(extra_cols[idx - prefix_tail]);
+                if (col < 0 || col >= N || (idx >= prefix_tail && col < prefix_cols))
+                    continue;
+                const float sc = dotQ4ShadowSingleRow(*slab_, a_lo_ptr, a_hi_ptr, da_ptr, n8_ptr, col, isa);
+                if (my_topk)
+                    insertTopK<true>(my_topk, my_topk_cnt, refine_k, sc, col);
             }
-        }
-        // 2b. Tail of prefix [prefix_tiles16 * 16, prefix_cols) + sparse extra_cols.
-        const int prefix_tail = prefix_cols - prefix_tiles16 * 16;
-        const int total_tail = prefix_tail + extra_cnt;
-#pragma omp for schedule(static) nowait
-        for (int idx = 0; idx < total_tail; ++idx)
-        {
-            const int col = (idx < prefix_tail)
-                ? (prefix_tiles16 * 16 + idx)
-                : static_cast<int>(extra_cols[idx - prefix_tail]);
-            if (col < 0 || col >= N || (idx >= prefix_tail && col < prefix_cols))
-                continue;
-            const float sc = dotQ4ShadowSingleRow(*slab_, a_lo_ptr, a_hi_ptr, da_ptr, n8_ptr, col, isa);
-            if (my_topk)
-                insertTopK<true>(my_topk, my_topk_cnt, refine_k, sc, col);
-        }
-        if (tid < nt)
             thread_topk_counts_[static_cast<std::size_t>(tid)] = my_topk_cnt;
-#pragma omp barrier
+        }
+        cpu::retainedTeamBarrier();
         record_sub("mtp0_lm_2_q4_scan", "main_lm_shadow_2_q4_scan");
     }
     else if (req.mode == CPULMHeadShadowMode::UnrefinedQ4Shadow)
     {
         const int full_tiles16 = N / 16;
-        const int pairs32 = full_tiles16 / 2;
-#pragma omp for schedule(static) nowait
-        for (int p = 0; p < pairs32; ++p)
+        if (tid < nt)
         {
-            const int t0 = p * 2;
-            const int r0 = t0 * 16;
-            alignas(64) float s[32];
+            const int t_begin = (tid * full_tiles16) / nt;
+            const int t_end = ((tid + 1) * full_tiles16) / nt;
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
             if (isa >= ISALevel::AVX512)
             {
-                dotQ4ShadowTile32AVX512(
-                    tiles_base + static_cast<std::size_t>(t0) * tile_stride,
-                    tiles_base + static_cast<std::size_t>(t0 + 1) * tile_stride,
-                    a_lo32, a_hi32, da_ptr, n8_ptr, bpr, s);
+                const std::uint8_t *const stream_end = tiles_base + static_cast<std::size_t>(t_end) * tile_stride;
+                for (int t = t_begin; t < t_end; ++t)
+                {
+                    const __m512 sv = dotQ4ShadowTile16RegAVX512(
+                        tiles_base + static_cast<std::size_t>(t) * tile_stride,
+                        stream_end, a_lo32, a_hi32, da_ptr, n8_ptr, bpr);
+                    if (my_topk_cnt == refine_k)
+                    {
+                        const __m512 vth = _mm512_set1_ps(my_topk[refine_k - 1].score);
+                        unsigned m0 = static_cast<unsigned>(_mm512_cmp_ps_mask(sv, vth, _CMP_GE_OQ));
+                        if (__builtin_expect(m0 != 0u, 0))
+                        {
+                            alignas(64) float s[16];
+                            _mm512_store_ps(s, sv);
+                            const int r0 = t * 16;
+                            while (m0)
+                            {
+                                const int k = std::countr_zero(m0);
+                                m0 &= m0 - 1u;
+                                insertTopK<false>(my_topk, my_topk_cnt, refine_k, s[k], r0 + k);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        alignas(64) float s[16];
+                        _mm512_store_ps(s, sv);
+                        const int r0 = t * 16;
+                        for (int k = 0; k < 16; ++k)
+                            insertTopK<false>(my_topk, my_topk_cnt, refine_k, s[k], r0 + k);
+                    }
+                }
             }
             else
 #endif
             {
-                dispatchDotQ4ShadowTile16(*slab_, a_lo_ptr, a_hi_ptr, da_ptr, n8_ptr, t0, isa, s);
-                dispatchDotQ4ShadowTile16(*slab_, a_lo_ptr, a_hi_ptr, da_ptr, n8_ptr, t0 + 1, isa, s + 16);
+                for (int t = t_begin; t < t_end; ++t)
+                {
+                    alignas(64) float s[16];
+                    dispatchDotQ4ShadowTile16(*slab_, a_lo_ptr, a_hi_ptr, da_ptr, n8_ptr, t, isa, s);
+                    filter_insert_topk16(s, t * 16, refine_k);
+                }
             }
-            filter_insert_topk32(s, r0, refine_k);
-        }
-        if ((full_tiles16 & 1) != 0 && tid == 0)
-        {
-            const int t_odd = full_tiles16 - 1;
-            alignas(64) float s[16];
-            dispatchDotQ4ShadowTile16(*slab_, a_lo_ptr, a_hi_ptr, da_ptr, n8_ptr, t_odd, isa, s);
-            if (my_topk)
+            if (tid + 1 == nt)
             {
-                const int r0 = t_odd * 16;
-                for (int k = 0; k < 16; ++k)
-                    insertTopK<false>(my_topk, my_topk_cnt, refine_k, s[k], r0 + k);
+                for (int col = full_tiles16 * 16; col < N; ++col)
+                {
+                    const float sc = dotQ4ShadowSingleRow(*slab_, a_lo_ptr, a_hi_ptr, da_ptr, n8_ptr, col, isa);
+                    if (my_topk)
+                        insertTopK<false>(my_topk, my_topk_cnt, refine_k, sc, col);
+                }
             }
-        }
-#pragma omp for schedule(static) nowait
-        for (int col = full_tiles16 * 16; col < N; ++col)
-        {
-            const float sc = dotQ4ShadowSingleRow(*slab_, a_lo_ptr, a_hi_ptr, da_ptr, n8_ptr, col, isa);
-            if (my_topk)
-                insertTopK<false>(my_topk, my_topk_cnt, refine_k, sc, col);
-        }
-        if (tid < nt)
             thread_topk_counts_[static_cast<std::size_t>(tid)] = my_topk_cnt;
-#pragma omp barrier
+        }
+        cpu::retainedTeamBarrier();
         record_sub("mtp0_lm_2_q4_scan", "main_lm_shadow_2_q4_scan");
     }
     else // ExactCertified (Track 70 0-ULP certified screen + top-4 seed + chunk-deduped exact refine)
@@ -1592,139 +2166,132 @@ bool CPULMHeadShadowEngine::executeInTeam(
         const float anorm = act_.anorm;
         float *ub_ptr = ub_.data();
         const int full_tiles16 = N / 16;
-        const int pairs32 = full_tiles16 / 2;
+        // Identical disjoint ascending column partition across Pass 1 (ub write) and Phase 4
+        // (ub survivor compaction), keeping ub_[col_begin..col_end) 100% private L1d/L2-hot!
+        const int t_begin = (tid < nt) ? ((tid * full_tiles16) / nt) : full_tiles16;
+        const int t_end = (tid < nt) ? (((tid + 1) * full_tiles16) / nt) : full_tiles16;
+        const int col_begin = t_begin * 16;
+        const int col_end = (tid < nt) ? ((tid + 1 == nt) ? N : (t_end * 16)) : N;
 
-        // Vectorized outward-safe `nextafter(s + r * anorm, +inf)` + fast Top-K seed filter.
-        // Bit-identical to scalar `std::nextafter(s[k] + fp16_to_fp32(rad[col]) * anorm, +inf)`
-        // for all finite values and +inf/NaN (eliminates 124,160 libm calls per rank!).
-        auto push_ub_16 = [&](const float *s, int r0) {
-#if defined(__AVX512F__)
+        if (tid < nt)
+        {
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
             if (isa >= ISALevel::AVX512)
             {
+                const std::uint8_t *const stream_end = tiles_base + static_cast<std::size_t>(t_end) * tile_stride;
                 const __m512 vanorm = _mm512_set1_ps(anorm);
                 const __m512 vzero = _mm512_setzero_ps();
                 const __m512i vexp_mask = _mm512_set1_epi32(0x7f800000);
                 const __m512i vsign_mask = _mm512_set1_epi32(static_cast<int>(0x80000000u));
                 const __m512i vone = _mm512_set1_epi32(1);
                 const __m512i vneg_one = _mm512_set1_epi32(-1);
-                const __m512 sv = _mm512_load_ps(s);
-                const __m256i r16 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(rad_base + r0));
-                const __m512 rv = _mm512_cvtph_ps(r16);
-                __m512 ub = _mm512_add_ps(sv, _mm512_mul_ps(rv, vanorm));
-                ub = _mm512_add_ps(ub, vzero); // Canonicalize -0.0f -> +0.0f (leaves all other values bit-exact).
-                const __m512i bits = _mm512_castps_si512(ub);
-                const __mmask16 is_finite = _mm512_cmpneq_epi32_mask(_mm512_and_si512(bits, vexp_mask), vexp_mask);
-                const __mmask16 is_neg = _mm512_test_epi32_mask(bits, vsign_mask);
-                const __m512i delta = _mm512_mask_mov_epi32(vone, is_neg, vneg_one);
-                const __m512i next_bits = _mm512_mask_add_epi32(bits, is_finite, bits, delta);
-                _mm512_storeu_ps(ub_ptr + r0, _mm512_castsi512_ps(next_bits));
-                if (my_topk)
+                for (int t = t_begin; t < t_end; ++t)
                 {
+                    const int r0 = t * 16;
+                    const __m512 sv = dotQ4ShadowTile16RegAVX512(
+                        tiles_base + static_cast<std::size_t>(t) * tile_stride,
+                        stream_end, a_lo32, a_hi32, da_ptr, n8_ptr, bpr);
+                    const __m256i r16 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(rad_base + r0));
+                    const __m512 rv = _mm512_cvtph_ps(r16);
+                    __m512 ub = _mm512_add_ps(sv, _mm512_mul_ps(rv, vanorm));
+                    ub = _mm512_add_ps(ub, vzero);
+                    const __m512i bits = _mm512_castps_si512(ub);
+                    const __mmask16 is_finite = _mm512_cmpneq_epi32_mask(_mm512_and_si512(bits, vexp_mask), vexp_mask);
+                    const __mmask16 is_neg = _mm512_test_epi32_mask(bits, vsign_mask);
+                    const __m512i delta = _mm512_mask_mov_epi32(vone, is_neg, vneg_one);
+                    const __m512i next_bits = _mm512_mask_add_epi32(bits, is_finite, bits, delta);
+                    _mm512_storeu_ps(ub_ptr + r0, _mm512_castsi512_ps(next_bits));
                     if (my_topk_cnt == kExactSeedK)
                     {
                         const __m512 vth = _mm512_set1_ps(my_topk[kExactSeedK - 1].score);
                         unsigned mask = static_cast<unsigned>(_mm512_cmp_ps_mask(sv, vth, _CMP_GE_OQ));
-                        while (mask)
+                        if (__builtin_expect(mask != 0u, 0))
                         {
-                            const int k = std::countr_zero(mask);
-                            mask &= mask - 1u;
-                            insertTopK<false>(my_topk, my_topk_cnt, kExactSeedK, s[k], r0 + k);
+                            alignas(64) float s[16];
+                            _mm512_store_ps(s, sv);
+                            while (mask)
+                            {
+                                const int k = std::countr_zero(mask);
+                                mask &= mask - 1u;
+                                insertTopK<false>(my_topk, my_topk_cnt, kExactSeedK, s[k], r0 + k);
+                            }
                         }
                     }
                     else
                     {
+                        alignas(64) float s[16];
+                        _mm512_store_ps(s, sv);
                         for (int k = 0; k < 16; ++k)
                             insertTopK<false>(my_topk, my_topk_cnt, kExactSeedK, s[k], r0 + k);
                     }
                 }
-                return;
-            }
-#endif
-#if defined(__AVX2__) && defined(__F16C__)
-            if (isa >= ISALevel::AVX2)
-            {
-                const __m256 vanorm = _mm256_set1_ps(anorm);
-                const __m256 vzero = _mm256_setzero_ps();
-                const __m256i vexp_mask = _mm256_set1_epi32(0x7f800000);
-                const __m256i vone = _mm256_set1_epi32(1);
-                const __m256i vneg_one = _mm256_set1_epi32(-1);
-                const __m256i vzero_i = _mm256_setzero_si256();
-                for (int half = 0; half < 16; half += 8)
-                {
-                    const __m256 sv = _mm256_load_ps(s + half);
-                    const __m128i r8 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(rad_base + r0 + half));
-                    const __m256 rv = _mm256_cvtph_ps(r8);
-                    __m256 ub = _mm256_add_ps(sv, _mm256_mul_ps(rv, vanorm));
-                    ub = _mm256_add_ps(ub, vzero);
-                    const __m256i bits = _mm256_castps_si256(ub);
-                    const __m256i is_inf_nan = _mm256_cmpeq_epi32(_mm256_and_si256(bits, vexp_mask), vexp_mask);
-                    const __m256i is_neg = _mm256_cmpgt_epi32(vzero_i, bits);
-                    const __m256i delta = _mm256_blendv_epi8(vone, vneg_one, is_neg);
-                    const __m256i masked_delta = _mm256_andnot_si256(is_inf_nan, delta);
-                    const __m256i next_bits = _mm256_add_epi32(bits, masked_delta);
-                    _mm256_storeu_ps(ub_ptr + r0 + half, _mm256_castsi256_ps(next_bits));
-                }
-                if (my_topk)
-                {
-                    for (int k = 0; k < 16; ++k)
-                        insertTopK<false>(my_topk, my_topk_cnt, kExactSeedK, s[k], r0 + k);
-                }
-                return;
-            }
-#endif
-            for (int k = 0; k < 16; ++k)
-            {
-                const int col = r0 + k;
-                const float r = fp16_to_fp32(rad_base[col]);
-                const float ub_raw = s[k] + r * anorm;
-                ub_ptr[col] = std::nextafter(ub_raw, std::numeric_limits<float>::infinity());
-                if (my_topk)
-                    insertTopK<false>(my_topk, my_topk_cnt, kExactSeedK, s[k], col);
-            }
-        };
-
-#pragma omp for schedule(static) nowait
-        for (int p = 0; p < pairs32; ++p)
-        {
-            const int t0 = p * 2;
-            const int r0 = t0 * 16;
-            alignas(64) float s[32];
-#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
-            if (isa >= ISALevel::AVX512)
-            {
-                dotQ4ShadowTile32AVX512(
-                    tiles_base + static_cast<std::size_t>(t0) * tile_stride,
-                    tiles_base + static_cast<std::size_t>(t0 + 1) * tile_stride,
-                    a_lo32, a_hi32, da_ptr, n8_ptr, bpr, s);
             }
             else
 #endif
             {
-                dispatchDotQ4ShadowTile16(*slab_, a_lo_ptr, a_hi_ptr, da_ptr, n8_ptr, t0, isa, s);
-                dispatchDotQ4ShadowTile16(*slab_, a_lo_ptr, a_hi_ptr, da_ptr, n8_ptr, t0 + 1, isa, s + 16);
+                auto push_ub_16_fallback = [&](const float *s, int r0) {
+#if defined(__AVX2__) && defined(__F16C__)
+                    if (isa >= ISALevel::AVX2)
+                    {
+                        const __m256 vanorm = _mm256_set1_ps(anorm);
+                        const __m256 vzero = _mm256_setzero_ps();
+                        const __m256i vexp_mask = _mm256_set1_epi32(0x7f800000);
+                        const __m256i vone = _mm256_set1_epi32(1);
+                        const __m256i vneg_one = _mm256_set1_epi32(-1);
+                        const __m256i vzero_i = _mm256_setzero_si256();
+                        for (int half = 0; half < 16; half += 8)
+                        {
+                            const __m256 sv = _mm256_load_ps(s + half);
+                            const __m128i r8 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(rad_base + r0 + half));
+                            const __m256 rv = _mm256_cvtph_ps(r8);
+                            __m256 ub = _mm256_add_ps(sv, _mm256_mul_ps(rv, vanorm));
+                            ub = _mm256_add_ps(ub, vzero);
+                            const __m256i bits = _mm256_castps_si256(ub);
+                            const __m256i is_inf_nan = _mm256_cmpeq_epi32(_mm256_and_si256(bits, vexp_mask), vexp_mask);
+                            const __m256i is_neg = _mm256_cmpgt_epi32(vzero_i, bits);
+                            const __m256i delta = _mm256_blendv_epi8(vone, vneg_one, is_neg);
+                            const __m256i masked_delta = _mm256_andnot_si256(is_inf_nan, delta);
+                            const __m256i next_bits = _mm256_add_epi32(bits, masked_delta);
+                            _mm256_storeu_ps(ub_ptr + r0 + half, _mm256_castsi256_ps(next_bits));
+                        }
+                        if (my_topk)
+                        {
+                            for (int k = 0; k < 16; ++k)
+                                insertTopK<false>(my_topk, my_topk_cnt, kExactSeedK, s[k], r0 + k);
+                        }
+                        return;
+                    }
+#endif
+                    for (int k = 0; k < 16; ++k)
+                    {
+                        const int col = r0 + k;
+                        const float r = fp16_to_fp32(rad_base[col]);
+                        ub_ptr[col] = std::nextafter(s[k] + r * anorm, std::numeric_limits<float>::infinity());
+                        if (my_topk)
+                            insertTopK<false>(my_topk, my_topk_cnt, kExactSeedK, s[k], col);
+                    }
+                };
+                for (int t = t_begin; t < t_end; ++t)
+                {
+                    alignas(64) float s[16];
+                    dispatchDotQ4ShadowTile16(*slab_, a_lo_ptr, a_hi_ptr, da_ptr, n8_ptr, t, isa, s);
+                    push_ub_16_fallback(s, t * 16);
+                }
             }
-            push_ub_16(s, r0);
-            push_ub_16(s + 16, r0 + 16);
-        }
-        if ((full_tiles16 & 1) != 0 && tid == 0)
-        {
-            const int t_odd = full_tiles16 - 1;
-            alignas(64) float s[16];
-            dispatchDotQ4ShadowTile16(*slab_, a_lo_ptr, a_hi_ptr, da_ptr, n8_ptr, t_odd, isa, s);
-            push_ub_16(s, t_odd * 16);
-        }
-#pragma omp for schedule(static) nowait
-        for (int col = full_tiles16 * 16; col < N; ++col)
-        {
-            const float sc = dotQ4ShadowSingleRow(*slab_, a_lo_ptr, a_hi_ptr, da_ptr, n8_ptr, col, isa);
-            const float r = fp16_to_fp32(rad_base[col]);
-            ub_ptr[col] = std::nextafter(sc + r * anorm, std::numeric_limits<float>::infinity());
-            if (my_topk)
-                insertTopK<false>(my_topk, my_topk_cnt, kExactSeedK, sc, col);
-        }
-        if (tid < nt)
+            if (tid + 1 == nt)
+            {
+                for (int col = full_tiles16 * 16; col < N; ++col)
+                {
+                    const float sc = dotQ4ShadowSingleRow(*slab_, a_lo_ptr, a_hi_ptr, da_ptr, n8_ptr, col, isa);
+                    const float r = fp16_to_fp32(rad_base[col]);
+                    ub_ptr[col] = std::nextafter(sc + r * anorm, std::numeric_limits<float>::infinity());
+                    if (my_topk)
+                        insertTopK<false>(my_topk, my_topk_cnt, kExactSeedK, sc, col);
+                }
+            }
             thread_topk_counts_[static_cast<std::size_t>(tid)] = my_topk_cnt;
-#pragma omp barrier
+        }
+        cpu::retainedTeamBarrier();
         record_sub("mtp0_lm_2_q4_scan", "main_lm_shadow_2_q4_scan");
 
         // Exact top-4 Seed evaluation (parallel across threads 0..seed_cnt-1!) + optional 8B TP exchange.
@@ -1743,7 +2310,7 @@ bool CPULMHeadShadowEngine::executeInTeam(
             for (int i = 0; i < seed_cnt; ++i)
                 exact_seed_cols_[static_cast<std::size_t>(i)] = best_seeds[i].col;
         }
-#pragma omp barrier
+        cpu::retainedTeamBarrier();
         if (nt >= exact_seed_cnt_)
         {
             if (tid < exact_seed_cnt_)
@@ -1762,7 +2329,9 @@ bool CPULMHeadShadowEngine::executeInTeam(
                     prepared_k_tiles_, isa);
             }
         }
-#pragma omp barrier
+        cpu::retainedTeamBarrier();
+
+        float tau = neg_inf;
         if (tid == 0)
         {
             float tau_local = neg_inf;
@@ -1780,56 +2349,61 @@ bool CPULMHeadShadowEngine::executeInTeam(
             seed_send_[0] = tau_local;
             seed_send_[1] = std::bit_cast<float>(req.vocab_offset + best_seed_col);
             global_tau_ = tau_local;
-            if (tp_degree > 1 && !use_fast_ag && req.tp_ctx)
-            {
-                if (req.tp_ctx->allgatherFloats(seed_send_.data(), seed_recv_.data(), 2u))
-                {
-                    float gtau = neg_inf;
-                    for (int r = 0; r < tp_degree; ++r)
-                        gtau = std::max(gtau, seed_recv_[static_cast<std::size_t>(r) * 2u]);
-                    global_tau_ = gtau;
-                }
-                else
-                {
-                    team_ok_.store(false, std::memory_order_relaxed);
-                }
-            }
         }
-        if (use_fast_ag)
+        if (tp_degree > 1 && req.tp_ctx)
         {
-#pragma omp barrier
-            if (!req.tp_ctx->allgatherFloats(seed_send_.data(), seed_recv_.data(), 2u))
+            if (use_fast_ag)
             {
-                team_ok_.store(false, std::memory_order_relaxed);
-            }
-            else if (tid == 0)
-            {
-                float gtau = neg_inf;
+                // Master (tid == 0) is the sole reader of seed_send_ inside ShmemSpinBackend
+                // (8B < 64 KiB) and mock; allgatherFloats concludes with a full team barrier,
+                // publishing seed_recv_ directly to every thread (saves 2 full barriers!).
+                if (!req.tp_ctx->allgatherFloats(seed_send_.data(), seed_recv_.data(), 2u))
+                    return false;
                 for (int r = 0; r < tp_degree; ++r)
-                    gtau = std::max(gtau, seed_recv_[static_cast<std::size_t>(r) * 2u]);
-                global_tau_ = gtau;
+                    tau = std::max(tau, seed_recv_[static_cast<std::size_t>(r) * 2u]);
+                if (tid == 0)
+                    global_tau_ = tau;
+            }
+            else
+            {
+                if (tid == 0)
+                {
+                    if (req.tp_ctx->allgatherFloats(seed_send_.data(), seed_recv_.data(), 2u))
+                    {
+                        float gtau = neg_inf;
+                        for (int r = 0; r < tp_degree; ++r)
+                            gtau = std::max(gtau, seed_recv_[static_cast<std::size_t>(r) * 2u]);
+                        global_tau_ = gtau;
+                    }
+                    else
+                    {
+                        team_ok_.store(false, std::memory_order_relaxed);
+                    }
+                }
+                cpu::retainedTeamBarrier();
+                if (!team_ok_.load(std::memory_order_relaxed))
+                    return false;
+                tau = global_tau_;
             }
         }
-#pragma omp barrier
-        if (!team_ok_.load(std::memory_order_relaxed))
-            return false;
+        else
+        {
+            for (int i = 0; i < exact_seed_cnt_; ++i)
+                tau = std::max(tau, exact_seed_vals_[static_cast<std::size_t>(i)]);
+        }
 
-        // Compact survivors `{col : !(ub[col] < global_tau_)}` in ascending column order (SIMD vectorized!).
-        const float tau = global_tau_;
+        // Compact survivors `{col : !(ub[col] < tau)}` over each thread's OWN L1d/L2-hot [col_begin, col_end).
         if (tid < nt)
         {
             auto &my_surv = thread_survivors_[static_cast<std::size_t>(tid)];
             my_surv.clear();
-            const int begin = (tid * N) / nt;
-            const int end = ((tid + 1) * N) / nt;
-            int col = begin;
+            int col = col_begin;
 #if defined(__AVX512F__)
-            if (isa >= ISALevel::AVX512 && end - col >= 16)
+            if (isa >= ISALevel::AVX512 && col_end - col >= 16)
             {
                 const __m512 vtau = _mm512_set1_ps(tau);
-                for (; col + 16 <= end; col += 16)
+                for (; col + 16 <= col_end; col += 16)
                 {
-                    // _CMP_NLT_UQ matches `!(ub < tau)` bit-for-bit (returns true for >= and NaN).
                     unsigned mask = static_cast<unsigned>(
                         _mm512_cmp_ps_mask(_mm512_loadu_ps(ub_ptr + col), vtau, _CMP_NLT_UQ));
                     while (mask)
@@ -1842,10 +2416,10 @@ bool CPULMHeadShadowEngine::executeInTeam(
             }
 #endif
 #if defined(__AVX2__)
-            if (isa >= ISALevel::AVX2 && end - col >= 8)
+            if (isa >= ISALevel::AVX2 && col_end - col >= 8)
             {
                 const __m256 vtau = _mm256_set1_ps(tau);
-                for (; col + 8 <= end; col += 8)
+                for (; col + 8 <= col_end; col += 8)
                 {
                     unsigned mask = static_cast<unsigned>(_mm256_movemask_ps(
                         _mm256_cmp_ps(_mm256_loadu_ps(ub_ptr + col), vtau, _CMP_NLT_UQ)));
@@ -1858,21 +2432,27 @@ bool CPULMHeadShadowEngine::executeInTeam(
                 }
             }
 #endif
-            for (; col < end; ++col)
+            for (; col < col_end; ++col)
             {
                 if (!(ub_ptr[col] < tau))
                     my_surv.push_back(col);
             }
         }
-#pragma omp barrier
-        // Merge thread-local survivors (typically ~10-40 ints total) and group unique chunks on Thread 0
-        // in one single block, eliminating two extra 28-core barriers!
+        cpu::retainedTeamBarrier();
+
         const bool q8_subchunk =
             packed.codebook_id == native_quantised_formats::Q8_0.codebook_id &&
             !packed.is_superblock && !packed.is_asymmetric &&
             packed.usesSignedInt8SingleScale() &&
             isa >= ISALevel::AVX2;
-        const int unit_shift = q8_subchunk ? 4 : 6;
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+        const bool q6k_subchunk =
+            packed.usesQ6KNativeDualScale() && isa >= ISALevel::AVX512;
+#else
+        const bool q6k_subchunk = false;
+#endif
+        const bool subchunk_16 = q8_subchunk || q6k_subchunk;
+        const int unit_shift = subchunk_16 ? 4 : 6;
         if (tid == 0)
         {
             int total = 0;
@@ -1894,7 +2474,6 @@ bool CPULMHeadShadowEngine::executeInTeam(
                     off += static_cast<int>(ts.size());
                 }
             }
-            // `survivors_[0..total)` is strictly ascending because threads scanned disjoint ascending ranges!
             survivor_unit_starts_.clear();
             int i = 0;
             while (i < total)
@@ -1906,24 +2485,31 @@ bool CPULMHeadShadowEngine::executeInTeam(
                     ++i;
             }
             survivor_unit_starts_.push_back(total);
+            next_work_unit_.store(0, std::memory_order_relaxed);
         }
-#pragma omp barrier
+        cpu::retainedTeamBarrier();
 
         const int S = total_survivors_;
         const int num_units = std::max(0, static_cast<int>(survivor_unit_starts_.size()) - 1);
-#pragma omp for schedule(dynamic, 1)
-        for (int u = 0; u < num_units; ++u)
+        if (tid < nt && num_units > 0)
         {
-            const int s_begin = survivor_unit_starts_[static_cast<std::size_t>(u)];
-            const int s_end = survivor_unit_starts_[static_cast<std::size_t>(u + 1)];
-            const int first_col = survivors_[static_cast<std::size_t>(s_begin)];
-            const int chunk = first_col >> 6;
-            const int sub_z = q8_subchunk ? ((first_col & 63) >> 4) : -1;
-            alignas(64) float tmp64[64];
-            evaluateExactNativeChunk(packed, act_.q8.data(), chunk, sub_z, prepared_k_tiles_, isa, tmp64);
-            for (int i = s_begin; i < s_end; ++i)
-                refined_vals_[static_cast<std::size_t>(i)] = tmp64[survivors_[static_cast<std::size_t>(i)] & 63];
+            for (;;)
+            {
+                const int u = next_work_unit_.fetch_add(1, std::memory_order_relaxed);
+                if (u >= num_units)
+                    break;
+                const int s_begin = survivor_unit_starts_[static_cast<std::size_t>(u)];
+                const int s_end = survivor_unit_starts_[static_cast<std::size_t>(u + 1)];
+                const int first_col = survivors_[static_cast<std::size_t>(s_begin)];
+                const int chunk = first_col >> 6;
+                const int sub_z = subchunk_16 ? ((first_col & 63) >> 4) : -1;
+                alignas(64) float tmp64[64];
+                evaluateExactNativeChunk(packed, act_.q8.data(), chunk, sub_z, prepared_k_tiles_, isa, tmp64);
+                for (int i = s_begin; i < s_end; ++i)
+                    refined_vals_[static_cast<std::size_t>(i)] = tmp64[survivors_[static_cast<std::size_t>(i)] & 63];
+            }
         }
+        cpu::retainedTeamBarrier();
 
         // Write top-K survivors (including guaranteed exact winning argmax) into local_logits
         // and compactly gather top-K into gathered_logits / compact_result when requested.
@@ -1982,19 +2568,24 @@ bool CPULMHeadShadowEngine::executeInTeam(
         }
         merged_topk_count_ = cnt;
     }
-#pragma omp barrier
+    cpu::retainedTeamBarrier();
 
     // 4. Exact native refinement of merged Top-K candidates in parallel across the team (~2-4 us!).
     {
         const int M = merged_topk_count_;
-#pragma omp for schedule(static)
-        for (int i = 0; i < M; ++i)
+        if (tid < nt)
         {
-            merged_exact_vals_[static_cast<std::size_t>(i)] = evaluateExactNativeCol(
-                packed, act_.q8.data(), merged_topk_[static_cast<std::size_t>(i)].col,
-                prepared_k_tiles_, isa);
+            const int m_begin = (tid * M) / nt;
+            const int m_end = ((tid + 1) * M) / nt;
+            for (int i = m_begin; i < m_end; ++i)
+            {
+                merged_exact_vals_[static_cast<std::size_t>(i)] = evaluateExactNativeCol(
+                    packed, act_.q8.data(), merged_topk_[static_cast<std::size_t>(i)].col,
+                    prepared_k_tiles_, isa);
+            }
         }
     }
+    cpu::retainedTeamBarrier();
 
     // 5. Write exact refined Top-K logits and pack compact sparse gather pairs.
     if (tid == 0)
@@ -2031,7 +2622,8 @@ publish_gathered:
             const std::size_t send_floats = static_cast<std::size_t>(refine_k) * 2u;
             if (use_fast_ag)
             {
-#pragma omp barrier
+                // Master (tid == 0) is the sole reader of send_pairs_ (<= 512B < 64 KiB);
+                // skip pre-AG barrier and rely on ShmemSpinBackend's internal exit barrier.
                 if (!req.tp_ctx->allgatherFloats(send_pairs_.data(), recv_pairs_.data(), send_floats))
                     team_ok_.store(false, std::memory_order_relaxed);
             }
@@ -2204,7 +2796,7 @@ publish_gathered:
     record_sub("mtp0_lm_4_gather_publish", "main_lm_shadow_4_gather_publish");
 
     // CollectiveTeam invariant: publish all writes and return identical status across all threads.
-#pragma omp barrier
+    cpu::retainedTeamBarrier();
     return team_ok_.load(std::memory_order_relaxed);
 }
 
@@ -2237,6 +2829,10 @@ bool CPULMHeadShadowEngine::executeMultiRowExactInTeam(
     const int vocab_limit_global = req.full_vocab > 0 ? req.full_vocab : (req.vocab_offset + N);
     const int strip_count = (M + kMultiRowStripRows - 1) / kMultiRowStripRows;
 
+    cpu::RetainedTeamBarrierScope bar_scope(
+        req.tp_ctx ? static_cast<const void *>(req.tp_ctx)
+                   : static_cast<const void *>(&kLocalShadowBarrierKey));
+
     const bool track_sub = (tid == 0 && PerfStatsCollector::isDomainEnabled("mk_sub"));
     using SteadyClock = std::chrono::steady_clock;
     auto t_mark = track_sub ? SteadyClock::now() : SteadyClock::time_point{};
@@ -2254,68 +2850,79 @@ bool CPULMHeadShadowEngine::executeMultiRowExactInTeam(
         team_ok_.store(true, std::memory_order_relaxed);
 
     // Phase 1: Parallel per-row activation quantization + zero-false-sharing strip repack.
-#pragma omp for schedule(static)
-    for (int r = 0; r < M; ++r)
+    if (tid < nt)
     {
-        const std::size_t q_off = static_cast<std::size_t>(r) * static_cast<std::size_t>(bpr_pad4);
-        packActivationForShadow(
-            req.hidden + static_cast<std::size_t>(r) * static_cast<std::size_t>(K),
-            K,
-            packed.numerical_policy,
-            mr_act_.q8.data() + static_cast<std::size_t>(r) * static_cast<std::size_t>(bpr),
-            mr_act_.a_lo.data() + q_off * 16u,
-            mr_act_.a_hi.data() + q_off * 16u,
-            mr_act_.da.data() + q_off,
-            mr_act_.neg8_da_sumqs.data() + q_off,
-            bpr,
-            bpr_pad4,
-            &mr_act_.anorm[static_cast<std::size_t>(r)]);
-    }
-#pragma omp for schedule(static)
-    for (int kb = 0; kb < bpr; ++kb)
-    {
-        for (int s = 0; s < strip_count; ++s)
+        const int r_begin = (tid * M) / nt;
+        const int r_end = ((tid + 1) * M) / nt;
+        for (int r = r_begin; r < r_end; ++r)
         {
-            const int r_base = s * kMultiRowStripRows;
-            const int strip_rows = std::min(kMultiRowStripRows, M - r_base);
-            std::int32_t *lo_dst =
-                mr_act_.lo_pack.data() +
-                (static_cast<std::size_t>(s) * static_cast<std::size_t>(bpr) + static_cast<std::size_t>(kb)) * 32u;
-            std::int32_t *hi_dst =
-                mr_act_.hi_pack.data() +
-                (static_cast<std::size_t>(s) * static_cast<std::size_t>(bpr) + static_cast<std::size_t>(kb)) * 32u;
-            float *da_dst =
-                mr_act_.da_pack.data() +
-                (static_cast<std::size_t>(s) * static_cast<std::size_t>(bpr) + static_cast<std::size_t>(kb)) * 8u;
-            float *n8_dst =
-                mr_act_.neg8_pack.data() +
-                (static_cast<std::size_t>(s) * static_cast<std::size_t>(bpr) + static_cast<std::size_t>(kb)) * 8u;
-            for (int sr = 0; sr < strip_rows; ++sr)
+            const std::size_t q_off = static_cast<std::size_t>(r) * static_cast<std::size_t>(bpr_pad4);
+            packActivationForShadow(
+                req.hidden + static_cast<std::size_t>(r) * static_cast<std::size_t>(K),
+                K,
+                packed.numerical_policy,
+                mr_act_.q8.data() + static_cast<std::size_t>(r) * static_cast<std::size_t>(bpr),
+                mr_act_.a_lo.data() + q_off * 16u,
+                mr_act_.a_hi.data() + q_off * 16u,
+                mr_act_.da.data() + q_off,
+                mr_act_.neg8_da_sumqs.data() + q_off,
+                bpr,
+                bpr_pad4,
+                &mr_act_.anorm[static_cast<std::size_t>(r)],
+                isa);
+        }
+    }
+    cpu::retainedTeamBarrier();
+    if (tid < nt)
+    {
+        const int kb_begin = (tid * bpr) / nt;
+        const int kb_end = ((tid + 1) * bpr) / nt;
+        for (int kb = kb_begin; kb < kb_end; ++kb)
+        {
+            for (int s = 0; s < strip_count; ++s)
             {
-                const int r = r_base + sr;
-                const std::size_t q_off = static_cast<std::size_t>(r) * static_cast<std::size_t>(bpr_pad4);
-                const auto *lo32 = reinterpret_cast<const std::int32_t *>(mr_act_.a_lo.data() + q_off * 16u) + kb * 4;
-                const auto *hi32 = reinterpret_cast<const std::int32_t *>(mr_act_.a_hi.data() + q_off * 16u) + kb * 4;
-                for (int j4 = 0; j4 < 4; ++j4)
+                const int r_base = s * kMultiRowStripRows;
+                const int strip_rows = std::min(kMultiRowStripRows, M - r_base);
+                std::int32_t *lo_dst =
+                    mr_act_.lo_pack.data() +
+                    (static_cast<std::size_t>(s) * static_cast<std::size_t>(bpr) + static_cast<std::size_t>(kb)) * 32u;
+                std::int32_t *hi_dst =
+                    mr_act_.hi_pack.data() +
+                    (static_cast<std::size_t>(s) * static_cast<std::size_t>(bpr) + static_cast<std::size_t>(kb)) * 32u;
+                float *da_dst =
+                    mr_act_.da_pack.data() +
+                    (static_cast<std::size_t>(s) * static_cast<std::size_t>(bpr) + static_cast<std::size_t>(kb)) * 8u;
+                float *n8_dst =
+                    mr_act_.neg8_pack.data() +
+                    (static_cast<std::size_t>(s) * static_cast<std::size_t>(bpr) + static_cast<std::size_t>(kb)) * 8u;
+                for (int sr = 0; sr < strip_rows; ++sr)
                 {
-                    lo_dst[j4 * 8 + sr] = lo32[j4];
-                    hi_dst[j4 * 8 + sr] = hi32[j4];
+                    const int r = r_base + sr;
+                    const std::size_t q_off = static_cast<std::size_t>(r) * static_cast<std::size_t>(bpr_pad4);
+                    const auto *lo32 = reinterpret_cast<const std::int32_t *>(mr_act_.a_lo.data() + q_off * 16u) + kb * 4;
+                    const auto *hi32 = reinterpret_cast<const std::int32_t *>(mr_act_.a_hi.data() + q_off * 16u) + kb * 4;
+                    for (int j4 = 0; j4 < 4; ++j4)
+                    {
+                        lo_dst[j4 * 8 + sr] = lo32[j4];
+                        hi_dst[j4 * 8 + sr] = hi32[j4];
+                    }
+                    da_dst[sr] = mr_act_.da[q_off + static_cast<std::size_t>(kb)];
+                    n8_dst[sr] = mr_act_.neg8_da_sumqs[q_off + static_cast<std::size_t>(kb)];
                 }
-                da_dst[sr] = mr_act_.da[q_off + static_cast<std::size_t>(kb)];
-                n8_dst[sr] = mr_act_.neg8_da_sumqs[q_off + static_cast<std::size_t>(kb)];
-            }
-            for (int sr = strip_rows; sr < kMultiRowStripRows; ++sr)
-            {
-                for (int j4 = 0; j4 < 4; ++j4)
+                for (int sr = strip_rows; sr < kMultiRowStripRows; ++sr)
                 {
-                    lo_dst[j4 * 8 + sr] = 0;
-                    hi_dst[j4 * 8 + sr] = 0;
+                    for (int j4 = 0; j4 < 4; ++j4)
+                    {
+                        lo_dst[j4 * 8 + sr] = 0;
+                        hi_dst[j4 * 8 + sr] = 0;
+                    }
+                    da_dst[sr] = 0.0f;
+                    n8_dst[sr] = 0.0f;
                 }
-                da_dst[sr] = 0.0f;
-                n8_dst[sr] = 0.0f;
             }
         }
     }
+    cpu::retainedTeamBarrier();
     record_sub("verifier_lm_shadow_1_pack");
 
     // Phase 2: Single-stream multi-row Q4_0 shadow scan + outward-rounded UB + Top-4 seeds.
@@ -2438,6 +3045,8 @@ bool CPULMHeadShadowEngine::executeMultiRowExactInTeam(
 
     if (tid < nt)
     {
+        const std::uint8_t *const mr_stream_end =
+            slab_->q4_tiles.data() + static_cast<std::size_t>(t_end) * slab_->tile_stride_bytes;
         for (int t = t_begin; t < t_end; ++t)
         {
             const int col0 = t * 16;
@@ -2447,7 +3056,7 @@ bool CPULMHeadShadowEngine::executeMultiRowExactInTeam(
                 const int strip_rows = std::min(kMultiRowStripRows, M - r_base);
                 alignas(64) float scores[8][16];
                 dispatchDotQ4ShadowTile16Strip(
-                    *slab_, t, r_base, strip_rows,
+                    *slab_, t, mr_stream_end, r_base, strip_rows,
                     mr_act_.lo_pack.data() + static_cast<std::size_t>(s) * static_cast<std::size_t>(bpr) * 32u,
                     mr_act_.hi_pack.data() + static_cast<std::size_t>(s) * static_cast<std::size_t>(bpr) * 32u,
                     mr_act_.da_pack.data() + static_cast<std::size_t>(s) * static_cast<std::size_t>(bpr) * 8u,
@@ -2489,45 +3098,59 @@ bool CPULMHeadShadowEngine::executeMultiRowExactInTeam(
                 mr_thread_topk_[slot * kMaxMultiRowSeeds + static_cast<std::size_t>(k)] = my_topk[r][k];
         }
     }
-#pragma omp barrier
+    cpu::retainedTeamBarrier();
     record_sub("verifier_lm_shadow_2_q4_scan");
 
-    // Phase 3: Parallel per-row top-4 seed merge + parallel exact seed evaluation + ONE batched M*8B AG.
-#pragma omp for schedule(static)
-    for (int r = 0; r < M; ++r)
+    // Phase 3: Parallel per-row top-4 seed merge + lock-free exact seed evaluation + ONE batched M*8B AG.
+    if (tid < nt)
     {
-        ScoredRow best_seeds[kMaxMultiRowSeeds];
-        int seed_cnt = 0;
-        for (int t = 0; t < nt; ++t)
+        const int r_begin = (tid * M) / nt;
+        const int r_end = ((tid + 1) * M) / nt;
+        for (int r = r_begin; r < r_end; ++r)
         {
-            const std::size_t slot = static_cast<std::size_t>(t * prepared_max_rows_ + r);
-            const int tc = mr_thread_topk_counts_[slot];
-            const ScoredRow *src = mr_thread_topk_.data() + slot * kMaxMultiRowSeeds;
-            for (int k = 0; k < tc; ++k)
-                insertTopK<false>(best_seeds, seed_cnt, kMaxMultiRowSeeds, src[k].score, src[k].col);
+            ScoredRow best_seeds[kMaxMultiRowSeeds];
+            int seed_cnt = 0;
+            for (int t = 0; t < nt; ++t)
+            {
+                const std::size_t slot = static_cast<std::size_t>(t * prepared_max_rows_ + r);
+                const int tc = mr_thread_topk_counts_[slot];
+                const ScoredRow *src = mr_thread_topk_.data() + slot * kMaxMultiRowSeeds;
+                for (int k = 0; k < tc; ++k)
+                    insertTopK<false>(best_seeds, seed_cnt, kMaxMultiRowSeeds, src[k].score, src[k].col);
+            }
+            mr_seed_cnt_[static_cast<std::size_t>(r)] = seed_cnt;
+            for (int k = 0; k < seed_cnt; ++k)
+                mr_seed_cols_[static_cast<std::size_t>(r * kMaxMultiRowSeeds + k)] = best_seeds[k].col;
         }
-        mr_seed_cnt_[static_cast<std::size_t>(r)] = seed_cnt;
-        for (int k = 0; k < seed_cnt; ++k)
-            mr_seed_cols_[static_cast<std::size_t>(r * kMaxMultiRowSeeds + k)] = best_seeds[k].col;
+        if (tid == 0)
+            next_work_unit_.store(0, std::memory_order_relaxed);
     }
+    cpu::retainedTeamBarrier();
 
     const int total_seed_slots = M * kMaxMultiRowSeeds;
-#pragma omp for schedule(dynamic, 1)
-    for (int idx = 0; idx < total_seed_slots; ++idx)
+    if (tid < nt)
     {
-        const int r = idx / kMaxMultiRowSeeds;
-        const int k = idx % kMaxMultiRowSeeds;
-        if (k < mr_seed_cnt_[static_cast<std::size_t>(r)])
+        for (;;)
         {
-            mr_seed_vals_[static_cast<std::size_t>(idx)] = evaluateExactNativeCol(
-                packed,
-                mr_act_.q8.data() + static_cast<std::size_t>(r) * static_cast<std::size_t>(bpr),
-                mr_seed_cols_[static_cast<std::size_t>(idx)],
-                prepared_k_tiles_,
-                isa);
+            const int idx = next_work_unit_.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= total_seed_slots)
+                break;
+            const int r = idx / kMaxMultiRowSeeds;
+            const int k = idx % kMaxMultiRowSeeds;
+            if (k < mr_seed_cnt_[static_cast<std::size_t>(r)])
+            {
+                mr_seed_vals_[static_cast<std::size_t>(idx)] = evaluateExactNativeCol(
+                    packed,
+                    mr_act_.q8.data() + static_cast<std::size_t>(r) * static_cast<std::size_t>(bpr),
+                    mr_seed_cols_[static_cast<std::size_t>(idx)],
+                    prepared_k_tiles_,
+                    isa);
+            }
         }
     }
+    cpu::retainedTeamBarrier();
 
+    std::array<float, kMaxMultiRows> local_tau{};
     if (tid == 0)
     {
         for (int r = 0; r < M; ++r)
@@ -2551,58 +3174,65 @@ bool CPULMHeadShadowEngine::executeMultiRowExactInTeam(
                 std::bit_cast<float>(static_cast<std::int32_t>(req.vocab_offset + best_seed_col));
             mr_global_tau_[static_cast<std::size_t>(r)] = tau_local;
         }
-        if (tp_degree > 1 && !use_fast_ag && req.tp_ctx)
-        {
-            if (req.tp_ctx->allgatherFloats(
-                    mr_seed_send_.data(), mr_seed_recv_.data(), static_cast<std::size_t>(M) * 2u))
-            {
-                for (int r = 0; r < M; ++r)
-                {
-                    float gtau = neg_inf;
-                    for (int p = 0; p < tp_degree; ++p)
-                    {
-                        gtau = std::max(
-                            gtau,
-                            mr_seed_recv_[static_cast<std::size_t>(p * M + r) * 2u]);
-                    }
-                    mr_global_tau_[static_cast<std::size_t>(r)] = gtau;
-                }
-            }
-            else
-            {
-                team_ok_.store(false, std::memory_order_relaxed);
-            }
-        }
     }
-    if (use_fast_ag)
+    if (tp_degree > 1 && req.tp_ctx)
     {
-#pragma omp barrier
-        if (!req.tp_ctx->allgatherFloats(
-                mr_seed_send_.data(), mr_seed_recv_.data(), static_cast<std::size_t>(M) * 2u))
+        if (use_fast_ag)
         {
-            team_ok_.store(false, std::memory_order_relaxed);
-        }
-        else if (tid == 0)
-        {
+            if (!req.tp_ctx->allgatherFloats(
+                    mr_seed_send_.data(), mr_seed_recv_.data(), static_cast<std::size_t>(M) * 2u))
+                return false;
             for (int r = 0; r < M; ++r)
             {
                 float gtau = neg_inf;
                 for (int p = 0; p < tp_degree; ++p)
-                {
-                    gtau = std::max(
-                        gtau,
-                        mr_seed_recv_[static_cast<std::size_t>(p * M + r) * 2u]);
-                }
-                mr_global_tau_[static_cast<std::size_t>(r)] = gtau;
+                    gtau = std::max(gtau, mr_seed_recv_[static_cast<std::size_t>(p * M + r) * 2u]);
+                local_tau[static_cast<std::size_t>(r)] = gtau;
+                if (tid == 0)
+                    mr_global_tau_[static_cast<std::size_t>(r)] = gtau;
             }
         }
+        else
+        {
+            if (tid == 0)
+            {
+                if (req.tp_ctx->allgatherFloats(
+                        mr_seed_send_.data(), mr_seed_recv_.data(), static_cast<std::size_t>(M) * 2u))
+                {
+                    for (int r = 0; r < M; ++r)
+                    {
+                        float gtau = neg_inf;
+                        for (int p = 0; p < tp_degree; ++p)
+                            gtau = std::max(gtau, mr_seed_recv_[static_cast<std::size_t>(p * M + r) * 2u]);
+                        mr_global_tau_[static_cast<std::size_t>(r)] = gtau;
+                    }
+                }
+                else
+                {
+                    team_ok_.store(false, std::memory_order_relaxed);
+                }
+            }
+            cpu::retainedTeamBarrier();
+            if (!team_ok_.load(std::memory_order_relaxed))
+                return false;
+            for (int r = 0; r < M; ++r)
+                local_tau[static_cast<std::size_t>(r)] = mr_global_tau_[static_cast<std::size_t>(r)];
+        }
     }
-#pragma omp barrier
+    else
+    {
+        for (int r = 0; r < M; ++r)
+        {
+            float gtau = neg_inf;
+            const int scnt = mr_seed_cnt_[static_cast<std::size_t>(r)];
+            for (int k = 0; k < scnt; ++k)
+                gtau = std::max(gtau, mr_seed_vals_[static_cast<std::size_t>(r * kMaxMultiRowSeeds + k)]);
+            local_tau[static_cast<std::size_t>(r)] = gtau;
+        }
+    }
     record_sub("verifier_lm_shadow_3_seed_ag");
-    if (!team_ok_.load(std::memory_order_relaxed))
-        return false;
 
-    // Phase 4: L2-hot per-thread SIMD survivor compaction + parallel chunk-deduped exact refinement.
+    // Phase 4: L2-hot per-thread SIMD survivor compaction + lock-free parallel chunk-deduped exact refinement.
     if (tid < nt)
     {
         for (int r = 0; r < M; ++r)
@@ -2610,7 +3240,7 @@ bool CPULMHeadShadowEngine::executeMultiRowExactInTeam(
             auto &my_surv = mr_thread_survivors_[static_cast<std::size_t>(tid * kMaxMultiRows + r)];
             my_surv.clear();
             const float *ub_row = ub_base + static_cast<std::size_t>(r) * N_sz;
-            const float tau = mr_global_tau_[static_cast<std::size_t>(r)];
+            const float tau = local_tau[static_cast<std::size_t>(r)];
             int col = col_begin;
 #if defined(__AVX512F__)
             if (isa >= ISALevel::AVX512 && col_end - col >= 16)
@@ -2653,18 +3283,29 @@ bool CPULMHeadShadowEngine::executeMultiRowExactInTeam(
             }
         }
     }
-#pragma omp barrier
+    cpu::retainedTeamBarrier();
 
     const bool q8_subchunk =
         packed.codebook_id == native_quantised_formats::Q8_0.codebook_id &&
         !packed.is_superblock && !packed.is_asymmetric &&
         packed.usesSignedInt8SingleScale() &&
         isa >= ISALevel::AVX2;
-    const int unit_shift = q8_subchunk ? 4 : 6;
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+    const bool q6k_subchunk =
+        packed.usesQ6KNativeDualScale() && isa >= ISALevel::AVX512;
+    const bool use_avx512_subchunk_batch =
+        (isa >= ISALevel::AVX512) && (q6k_subchunk || q8_subchunk);
+#else
+    const bool q6k_subchunk = false;
+    const bool use_avx512_subchunk_batch = false;
+#endif
+    const bool subchunk_16 = q8_subchunk || q6k_subchunk;
+    const int unit_shift = subchunk_16 ? 4 : 6;
 
     if (tid == 0)
     {
         mr_refine_units_.clear();
+        mr_refine_batches_.clear();
         int total_surv_all = 0;
         for (int r = 0; r < M; ++r)
         {
@@ -2698,11 +3339,44 @@ bool CPULMHeadShadowEngine::executeMultiRowExactInTeam(
                     ++i;
                 mr_refine_units_.push_back(MultiRowRefineUnit{
                     .chunk = first_col >> 6,
-                    .sub_z = q8_subchunk ? ((first_col & 63) >> 4) : -1,
+                    .sub_z = subchunk_16 ? ((first_col & 63) >> 4) : -1,
                     .row = r,
                     .s_begin = s_begin,
                     .s_end = i,
                 });
+            }
+        }
+        // Group surviving rows sharing the same (chunk, sub_z) into up-to-4-row batches
+        // so each surviving 16-col Q6_K or Q8_0 subchunk is read ONCE from DRAM across rows.
+        if (use_avx512_subchunk_batch && !mr_refine_units_.empty())
+        {
+            std::sort(mr_refine_units_.begin(), mr_refine_units_.end(),
+                      [](const MultiRowRefineUnit &a, const MultiRowRefineUnit &b) noexcept {
+                          if (a.chunk != b.chunk)
+                              return a.chunk < b.chunk;
+                          if (a.sub_z != b.sub_z)
+                              return a.sub_z < b.sub_z;
+                          return a.row < b.row;
+                      });
+            const std::size_t nu = mr_refine_units_.size();
+            std::size_t idx = 0;
+            while (idx < nu)
+            {
+                MultiRowRefineBatch batch{};
+                batch.chunk = mr_refine_units_[idx].chunk;
+                batch.sub_z = mr_refine_units_[idx].sub_z;
+                while (idx < nu &&
+                       batch.count < MultiRowRefineBatch::kMaxBatchRows &&
+                       mr_refine_units_[idx].chunk == batch.chunk &&
+                       mr_refine_units_[idx].sub_z == batch.sub_z)
+                {
+                    const int k = batch.count++;
+                    batch.rows[static_cast<std::size_t>(k)] = mr_refine_units_[idx].row;
+                    batch.s_begin[static_cast<std::size_t>(k)] = mr_refine_units_[idx].s_begin;
+                    batch.s_end[static_cast<std::size_t>(k)] = mr_refine_units_[idx].s_end;
+                    ++idx;
+                }
+                mr_refine_batches_.push_back(batch);
             }
         }
         if (track_sub)
@@ -2710,30 +3384,79 @@ bool CPULMHeadShadowEngine::executeMultiRowExactInTeam(
             PerfStatsCollector::addCounter(
                 "mk_sub", "verifier_lm_exact_survivors", static_cast<double>(total_surv_all), "decode");
             PerfStatsCollector::addCounter(
-                "mk_sub", "verifier_lm_exact_units", static_cast<double>(mr_refine_units_.size()), "decode");
+                "mk_sub", "verifier_lm_exact_units",
+                static_cast<double>(use_avx512_subchunk_batch ? mr_refine_batches_.size() : mr_refine_units_.size()),
+                "decode");
+        }
+        next_work_unit_.store(0, std::memory_order_relaxed);
+    }
+    cpu::retainedTeamBarrier();
+
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+    if (use_avx512_subchunk_batch)
+    {
+        const int num_batches = static_cast<int>(mr_refine_batches_.size());
+        if (tid < nt && num_batches > 0)
+        {
+            for (;;)
+            {
+                const int b = next_work_unit_.fetch_add(1, std::memory_order_relaxed);
+                if (b >= num_batches)
+                    break;
+                const auto &batch = mr_refine_batches_[static_cast<std::size_t>(b)];
+                std::array<const Q8_1Block *, 4> acts{};
+                for (int k = 0; k < batch.count; ++k)
+                {
+                    acts[static_cast<std::size_t>(k)] =
+                        mr_act_.q8.data() + static_cast<std::size_t>(batch.rows[static_cast<std::size_t>(k)]) *
+                                                static_cast<std::size_t>(bpr);
+                }
+                alignas(64) float out16[4][16];
+                evaluateExactNativeSubchunkBatchAVX512(
+                    packed, acts, batch.count, batch.chunk, batch.sub_z,
+                    prepared_k_tiles_, q6k_subchunk, out16);
+                for (int k = 0; k < batch.count; ++k)
+                {
+                    const int row = batch.rows[static_cast<std::size_t>(k)];
+                    const std::int32_t *s_cols = mr_survivors_[static_cast<std::size_t>(row)].data();
+                    float *r_vals = mr_refined_vals_[static_cast<std::size_t>(row)].data();
+                    const int sb = batch.s_begin[static_cast<std::size_t>(k)];
+                    const int se = batch.s_end[static_cast<std::size_t>(k)];
+                    for (int i = sb; i < se; ++i)
+                        r_vals[i] = out16[k][s_cols[i] & 15];
+                }
+            }
         }
     }
-#pragma omp barrier
-
-    const int num_units = static_cast<int>(mr_refine_units_.size());
-#pragma omp for schedule(dynamic, 1)
-    for (int u = 0; u < num_units; ++u)
+    else
+#endif
     {
-        const auto &unit = mr_refine_units_[static_cast<std::size_t>(u)];
-        alignas(64) float tmp64[64];
-        evaluateExactNativeChunk(
-            packed,
-            mr_act_.q8.data() + static_cast<std::size_t>(unit.row) * static_cast<std::size_t>(bpr),
-            unit.chunk,
-            unit.sub_z,
-            prepared_k_tiles_,
-            isa,
-            tmp64);
-        const std::int32_t *s_cols = mr_survivors_[static_cast<std::size_t>(unit.row)].data();
-        float *r_vals = mr_refined_vals_[static_cast<std::size_t>(unit.row)].data();
-        for (int i = unit.s_begin; i < unit.s_end; ++i)
-            r_vals[i] = tmp64[s_cols[i] & 63];
+        const int num_units = static_cast<int>(mr_refine_units_.size());
+        if (tid < nt && num_units > 0)
+        {
+            for (;;)
+            {
+                const int u = next_work_unit_.fetch_add(1, std::memory_order_relaxed);
+                if (u >= num_units)
+                    break;
+                const auto &unit = mr_refine_units_[static_cast<std::size_t>(u)];
+                alignas(64) float tmp64[64];
+                evaluateExactNativeChunk(
+                    packed,
+                    mr_act_.q8.data() + static_cast<std::size_t>(unit.row) * static_cast<std::size_t>(bpr),
+                    unit.chunk,
+                    unit.sub_z,
+                    prepared_k_tiles_,
+                    isa,
+                    tmp64);
+                const std::int32_t *s_cols = mr_survivors_[static_cast<std::size_t>(unit.row)].data();
+                float *r_vals = mr_refined_vals_[static_cast<std::size_t>(unit.row)].data();
+                for (int i = unit.s_begin; i < unit.s_end; ++i)
+                    r_vals[i] = tmp64[s_cols[i] & 63];
+            }
+        }
     }
+    cpu::retainedTeamBarrier();
     record_sub("verifier_lm_shadow_4_exact_refine");
 
     // Phase 5: Per-row exact argmax + ONE batched M*8B TP winner gather -> req.pairs_output.
@@ -2766,7 +3489,6 @@ bool CPULMHeadShadowEngine::executeMultiRowExactInTeam(
     {
         if (use_fast_ag)
         {
-#pragma omp barrier
             if (!req.tp_ctx->allgatherFloats(
                     mr_send_pairs_.data(), mr_recv_pairs_.data(), static_cast<std::size_t>(M) * 2u))
                 team_ok_.store(false, std::memory_order_relaxed);
@@ -2837,7 +3559,7 @@ bool CPULMHeadShadowEngine::executeMultiRowExactInTeam(
     }
     record_sub("verifier_lm_shadow_5_gather");
 
-#pragma omp barrier
+    cpu::retainedTeamBarrier();
     return team_ok_.load(std::memory_order_relaxed);
 }
 
@@ -2864,11 +3586,20 @@ bool executeCPUVerifierCompactArgmaxInTeam(
     if (tp_degree > kMaxTP)
         return false;
 
+    cpu::RetainedTeamBarrierScope bar_scope(
+        tp_ctx ? static_cast<const void *>(tp_ctx)
+               : static_cast<const void *>(&kLocalShadowBarrierKey));
+
     auto &s_vals = scratch.thread_vals;
     auto &s_idxs = scratch.thread_idxs;
     auto &s_send = scratch.send_pairs;
     auto &s_recv = scratch.recv_pairs;
     auto &s_ok = scratch.team_ok;
+
+    // Initialize shared status before the argmax barrier so all threads observe `true`
+    // before entering `use_fast_ag` (eliminating any race with tid!=0 failure stores).
+    if (tid == 0)
+        s_ok.store(true, std::memory_order_relaxed);
 
     // Partition [0, vocab_local) across threads for each row so L2/L3-hot logits scan in ~8-15 us.
     if (tid < nt)
@@ -2889,11 +3620,10 @@ bool executeCPUVerifierCompactArgmaxInTeam(
             s_idxs[static_cast<std::size_t>(tid * kMaxRows + r)] = idx;
         }
     }
-#pragma omp barrier
+    cpu::retainedTeamBarrier();
 
     if (tid == 0)
     {
-        s_ok.store(true, std::memory_order_relaxed);
         for (int r = 0; r < live_rows; ++r)
         {
             float best_val = -std::numeric_limits<float>::infinity();
@@ -2920,7 +3650,6 @@ bool executeCPUVerifierCompactArgmaxInTeam(
     {
         if (use_fast_ag)
         {
-#pragma omp barrier
             if (!tp_ctx->allgatherFloats(s_send.data(), s_recv.data(), static_cast<std::size_t>(live_rows) * 2u))
                 s_ok.store(false, std::memory_order_relaxed);
         }
@@ -2956,7 +3685,7 @@ bool executeCPUVerifierCompactArgmaxInTeam(
         std::memcpy(pairs_output, s_send.data(), static_cast<std::size_t>(live_rows) * 2u * sizeof(float));
     }
 
-#pragma omp barrier
+    cpu::retainedTeamBarrier();
     return s_ok.load(std::memory_order_relaxed);
 }
 

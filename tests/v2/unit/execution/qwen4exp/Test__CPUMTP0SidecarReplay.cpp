@@ -1242,4 +1242,267 @@ TEST(CPUMTP0SidecarReplay, MultiRowExactCertifiedTP2AndLMHeadStageZeroDenseWrite
     }
 }
 
+/**
+ * @brief Verify 576B paired-block slab handles odd blocks_per_row (K=96, bpr=3) and
+ *        CPURetainedTeamBarrier multi-thread ExactCertified + multi-row replay bit-for-bit.
+ */
+TEST(CPUMTP0SidecarReplay, Paired576BLayoutOddBprAndRetainedBarrierReplay)
+{
+    using namespace cpu::lm_head_shadow;
+    using Kernel = cpu::native_quantised::CPUNativeQuantisedGemmKernel;
+    const auto &formats = quantizedMoEVerifierFormats();
+    ASSERT_FALSE(formats.empty());
+
+    constexpr int N = 144; // Non-multiple of 64 (9 tiles16)
+    constexpr int LiveM = 5;
+
+    for (int K : {96, 128}) // Odd bpr=3 (576B pair + 288B tail) and even bpr=4 (AVX-512 GPUAligned two-block pack)
+    {
+        SCOPED_TRACE(::testing::Message() << "K=" << K);
+        auto weight = formats[0].create({static_cast<size_t>(N), static_cast<size_t>(K)}, 9001u + static_cast<uint32_t>(K));
+        Kernel kernel(weight.get(), 0, -1, CPUProjectionNumericalPolicy::GPUAlignedExpert);
+        ASSERT_TRUE(kernel.isValid());
+        const auto &packed = kernel.packedWeights();
+        ASSERT_EQ(packed.blocks_per_row, K / 32);
+
+        auto slab = getOrBuildCPULMHeadShadowSlab(packed);
+        ASSERT_NE(slab, nullptr);
+        ASSERT_TRUE(slab->valid());
+
+        // Verify Scalar vs Active ISA dot parity across every tile boundary on odd/even bpr.
+        const auto h_single = makeDeterministicVector(K, 9101 + K);
+        std::vector<Q8_1Block> q8(static_cast<size_t>(packed.blocks_per_row));
+        cpu::native_quantised::quantize_activations_to_q8_1(
+            h_single.data(), q8.data(), 1, K, packed.blocks_per_row, packed.numerical_policy);
+        for (int row : {0, 1, 15, 16, 63, 64, 127, 143})
+        {
+            const float ref_scalar = CPULMHeadShadowEngine::dotQ4ShadowRowForTesting(*slab, q8.data(), row, ISALevel::Scalar);
+            const float got_active = CPULMHeadShadowEngine::dotQ4ShadowRowForTesting(*slab, q8.data(), row, activeISALevel());
+            EXPECT_NEAR(got_active, ref_scalar, 1e-4f + 1e-4f * std::fabs(ref_scalar)) << "row=" << row;
+        }
+
+        // ExactCertified M=1 with skip_dense_logits_write + fast in-team TP gather + retained barrier.
+        {
+            std::vector<float> oracle_logits(N, 0.0f);
+            runExactNativeFullVocabOracle(packed, h_single.data(), oracle_logits.data(), 4);
+            float oracle_best = -std::numeric_limits<float>::infinity();
+            int oracle_idx = -1;
+            for (int c = 0; c < N; ++c)
+            {
+                if (oracle_idx < 0 || oracle_logits[c] > oracle_best)
+                {
+                    oracle_best = oracle_logits[c];
+                    oracle_idx = c;
+                }
+            }
+
+            CPULMHeadShadowEngine engine;
+            ASSERT_TRUE(engine.prepare(packed, 4, /*allocate_ub_buffer=*/true));
+            MockReplayTPContext mock_tp(/*deg=*/2, /*rank=*/0, /*fast_shmem=*/true);
+            mock_tp.setPeerPayloadForCall(0, 1, {-1e6f, std::bit_cast<float>(std::int32_t{N + 3})});
+            mock_tp.setPeerPayloadForCall(1, 1, {std::bit_cast<float>(std::int32_t{N + 3}), -1e6f});
+            CPULMHeadShadowCompactResult cr{};
+            CPULMHeadShadowRequest req{};
+            req.mode = CPULMHeadShadowMode::ExactCertified;
+            req.hidden = h_single.data();
+            req.vocab_offset = 0;
+            req.full_vocab = N * 2;
+            req.tp_ctx = &mock_tp;
+            req.refine_top_k = 1;
+            req.compact_result = &cr;
+            req.compact_producer_tag = CPULMHeadShadowCompactResult::kProducerMain;
+            req.skip_dense_logits_write = true;
+
+            llaminar::v2::ThreadCountGuard team(4);
+            std::atomic<bool> ok{true};
+            OMP_LAYER_PARALLEL({
+                if (!engine.executeInTeam(packed, req))
+                    ok.store(false, std::memory_order_relaxed);
+            });
+            ASSERT_TRUE(ok.load());
+            EXPECT_EQ(cr.magic, CPULMHeadShadowCompactResult::kValidMagic);
+            EXPECT_EQ(cr.global_top1_id, oracle_idx);
+            EXPECT_EQ(std::memcmp(&cr.global_top1_val, &oracle_best, sizeof(float)), 0);
+        }
+
+        // Multi-row M=5 ExactCertified on odd/even bpr with retained barrier.
+        {
+            const auto h_multi = makeDeterministicVector(LiveM * K, 9201 + K);
+            CPULMHeadShadowEngine engine;
+            ASSERT_TRUE(engine.prepare(packed, 4, /*allocate_ub_buffer=*/true, LiveM));
+            std::vector<float> pairs(static_cast<size_t>(LiveM) * 2u, 0.0f);
+            CPULMHeadShadowMultiRowRequest mreq{};
+            mreq.hidden = h_multi.data();
+            mreq.live_rows = LiveM;
+            mreq.vocab_offset = 100;
+            mreq.full_vocab = 100 + N;
+            mreq.pairs_output = pairs.data();
+
+            llaminar::v2::ThreadCountGuard team(4);
+            std::atomic<bool> ok{true};
+            OMP_LAYER_PARALLEL({
+                if (!engine.executeMultiRowExactInTeam(packed, mreq))
+                    ok.store(false, std::memory_order_relaxed);
+            });
+            ASSERT_TRUE(ok.load());
+            for (int r = 0; r < LiveM; ++r)
+            {
+                std::vector<float> oracle_logits(N, 0.0f);
+                runExactNativeFullVocabOracle(packed, h_multi.data() + static_cast<size_t>(r) * K, oracle_logits.data(), 4);
+                float best = -std::numeric_limits<float>::infinity();
+                int idx = -1;
+                for (int c = 0; c < N; ++c)
+                {
+                    if (idx < 0 || oracle_logits[c] > best)
+                    {
+                        best = oracle_logits[c];
+                        idx = c;
+                    }
+                }
+                const float got_val = pairs[static_cast<size_t>(r) * 2u];
+                const std::int32_t got_gid = std::bit_cast<std::int32_t>(pairs[static_cast<size_t>(r) * 2u + 1u]);
+                EXPECT_EQ(got_gid, 100 + idx) << "row=" << r;
+                EXPECT_EQ(std::memcmp(&got_val, &best, sizeof(float)), 0) << "row=" << r;
+            }
+        }
+    }
+}
+
+/**
+ * @brief Verify 16-col Q6_K & Q8_0 subchunk exact refinement AND multi-row (chunk, sub_z)
+ *        grouped batching (R=1..4) produce 0-ULP bit-identical winners to full native oracle
+ *        under both GPUAlignedExpert and BackendNative policies.
+ */
+TEST(CPUMTP0SidecarReplay, SubchunkQ6KAndQ8MultiRowBatchExact0ULPReplay)
+{
+    using namespace cpu::lm_head_shadow;
+    using Kernel = cpu::native_quantised::CPUNativeQuantisedGemmKernel;
+    const auto &formats = quantizedMoEVerifierFormats();
+    ASSERT_GE(formats.size(), 2u);
+
+    constexpr int N = 256;
+    constexpr int K = 256; // Full Q6_K superblock (8 blocks)
+    constexpr int LiveM = 6;
+
+    // Exercise both Q8_0 (formats.front()) and Q6_K superblock (formats.back()) under both policies.
+    const std::array<size_t, 2> fmt_indices{0u, formats.size() - 1u};
+    const std::array<CPUProjectionNumericalPolicy, 2> policies{
+        CPUProjectionNumericalPolicy::GPUAlignedExpert,
+        CPUProjectionNumericalPolicy::BackendNative,
+    };
+
+    for (size_t fi : fmt_indices)
+    {
+        const auto &fmt = formats[fi];
+        for (CPUProjectionNumericalPolicy pol : policies)
+        {
+            SCOPED_TRACE(::testing::Message() << "format=" << fmt.label << " policy=" << static_cast<int>(pol));
+            auto weight = fmt.create({static_cast<size_t>(N), static_cast<size_t>(K)}, 9501u + static_cast<uint32_t>(fi));
+            Kernel kernel(weight.get(), 0, -1, pol);
+            ASSERT_TRUE(kernel.isValid());
+            const auto &packed = kernel.packedWeights();
+
+            // Build 6 verifier rows where rows {0,1,2,3,4} share nearly identical hidden vectors
+            // so surviving (chunk, sub_z) units overlap across >= 4 rows, explicitly hitting
+            // R=4, R=2, R=1 multi-row subchunk batches!
+            const auto base_h = makeDeterministicVector(K, 9601 + static_cast<int>(fi));
+            std::vector<float> h_multi(static_cast<size_t>(LiveM) * K);
+            for (int r = 0; r < LiveM; ++r)
+            {
+                float *dst = h_multi.data() + static_cast<size_t>(r) * K;
+                if (r < 5)
+                {
+                    for (int k = 0; k < K; ++k)
+                        dst[k] = base_h[static_cast<size_t>(k)] * (1.0f + 0.002f * static_cast<float>(r));
+                }
+                else
+                {
+                    const auto alt = makeDeterministicVector(K, 9701 + static_cast<int>(fi));
+                    std::memcpy(dst, alt.data(), static_cast<size_t>(K) * sizeof(float));
+                }
+            }
+
+            // 1) M=1 ExactCertified using 16-col Q6_K/Q8_0 subchunk exact refine.
+            {
+                CPULMHeadShadowEngine engine_m1;
+                ASSERT_TRUE(engine_m1.prepare(packed, 4, /*allocate_ub_buffer=*/true, /*max_rows=*/1));
+                std::vector<float> oracle_logits(N, 0.0f);
+                runExactNativeFullVocabOracle(packed, h_multi.data(), oracle_logits.data(), 4);
+                float best = -std::numeric_limits<float>::infinity();
+                int idx = -1;
+                for (int c = 0; c < N; ++c)
+                {
+                    if (idx < 0 || oracle_logits[c] > best)
+                    {
+                        best = oracle_logits[c];
+                        idx = c;
+                    }
+                }
+                CPULMHeadShadowCompactResult cr{};
+                CPULMHeadShadowRequest req{};
+                req.mode = CPULMHeadShadowMode::ExactCertified;
+                req.hidden = h_multi.data();
+                req.vocab_offset = 64;
+                req.full_vocab = 64 + N;
+                req.refine_top_k = 1;
+                req.compact_result = &cr;
+                req.compact_producer_tag = CPULMHeadShadowCompactResult::kProducerMain;
+                req.skip_dense_logits_write = true;
+
+                llaminar::v2::ThreadCountGuard team(4);
+                std::atomic<bool> ok{true};
+                OMP_LAYER_PARALLEL({
+                    if (!engine_m1.executeInTeam(packed, req))
+                        ok.store(false, std::memory_order_relaxed);
+                });
+                ASSERT_TRUE(ok.load());
+                EXPECT_EQ(cr.magic, CPULMHeadShadowCompactResult::kValidMagic);
+                EXPECT_EQ(cr.global_top1_id, 64 + idx);
+                EXPECT_EQ(std::memcmp(&cr.global_top1_val, &best, sizeof(float)), 0);
+            }
+
+            // 2) M=6 Multi-row ExactCertified using grouped (chunk, sub_z) multi-row batching.
+            {
+                CPULMHeadShadowEngine engine_mr;
+                ASSERT_TRUE(engine_mr.prepare(packed, 4, /*allocate_ub_buffer=*/true, LiveM));
+                std::vector<float> pairs(static_cast<size_t>(LiveM) * 2u, 0.0f);
+                CPULMHeadShadowMultiRowRequest mreq{};
+                mreq.hidden = h_multi.data();
+                mreq.live_rows = LiveM;
+                mreq.vocab_offset = 128;
+                mreq.full_vocab = 128 + N;
+                mreq.pairs_output = pairs.data();
+
+                llaminar::v2::ThreadCountGuard team(4);
+                std::atomic<bool> ok{true};
+                OMP_LAYER_PARALLEL({
+                    if (!engine_mr.executeMultiRowExactInTeam(packed, mreq))
+                        ok.store(false, std::memory_order_relaxed);
+                });
+                ASSERT_TRUE(ok.load());
+                for (int r = 0; r < LiveM; ++r)
+                {
+                    std::vector<float> oracle_logits(N, 0.0f);
+                    runExactNativeFullVocabOracle(
+                        packed, h_multi.data() + static_cast<size_t>(r) * K, oracle_logits.data(), 4);
+                    float best = -std::numeric_limits<float>::infinity();
+                    int idx = -1;
+                    for (int c = 0; c < N; ++c)
+                    {
+                        if (idx < 0 || oracle_logits[c] > best)
+                        {
+                            best = oracle_logits[c];
+                            idx = c;
+                        }
+                    }
+                    const float got_val = pairs[static_cast<size_t>(r) * 2u];
+                    const std::int32_t got_gid = std::bit_cast<std::int32_t>(pairs[static_cast<size_t>(r) * 2u + 1u]);
+                    EXPECT_EQ(got_gid, 128 + idx) << "row=" << r;
+                    EXPECT_EQ(std::memcmp(&got_val, &best, sizeof(float)), 0) << "row=" << r;
+                }
+            }
+        }
+    }
+}
+
 } // namespace llaminar2::test
