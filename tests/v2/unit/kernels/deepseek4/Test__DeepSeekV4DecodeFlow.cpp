@@ -93,6 +93,35 @@ TEST(DeepSeekV4DecodeFlow, PreAttentionRangesCoverTheGrid)
     }
 }
 
+/** @test The swap for the shortlist is a permutation of the attention blocks, and no value block shares the SM of block zero, which selects the shortlist. */
+TEST(DeepSeekV4DecodeFlow, ValueBlocksStayAwayFromTheShortlistLeader)
+{
+    for (unsigned grid = PreAttentionSchedule::kMinimumGrid; grid <= 3u * 200u; ++grid)
+        for (const unsigned indexHeads : {0u, 32u, 64u})
+        {
+            const auto s = PreAttentionSchedule::of(grid, indexHeads);
+            if (!s.admits(32u)) continue;
+            std::vector<unsigned> seen(grid);
+            for (unsigned b = 0; b < grid; ++b)
+            {
+                const unsigned n = s.attentionBlock(b);
+                ASSERT_LT(n, grid);
+                ++seen[n];
+                EXPECT_EQ(n < s.attention, b < s.attention) << "grid " << grid << " block " << b;
+                if (!indexHeads || b >= s.attention) EXPECT_EQ(n, b);
+            }
+            ASSERT_TRUE(std::all_of(seen.begin(), seen.end(), [](unsigned n) { return n == 1u; })) << "grid " << grid;
+            EXPECT_EQ(s.attentionBlock(0u), 0u);
+            const unsigned sms = grid / kResidents;
+            if (!indexHeads || grid % kResidents || sms <= 8u) continue;
+            for (const unsigned b : {sms, 2u * sms})
+            {
+                const unsigned n = s.attentionBlock(b);
+                EXPECT_TRUE(n < s.keyBlocks() || n >= s.attention) << "grid " << grid << " block " << b << " computes values beside the leader";
+            }
+        }
+}
+
 /** @test Neighbouring shares cover every column once, whatever the numbers, and differ by one column at most. */
 TEST(DeepSeekV4DecodeFlow, OwnersShareColumnsEvenly)
 {

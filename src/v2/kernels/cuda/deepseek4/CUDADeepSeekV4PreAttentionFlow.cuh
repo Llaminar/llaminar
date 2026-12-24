@@ -1059,6 +1059,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
         // The same numbers, computed again. Kept from the start, they would occupy registers in every section above.
         b = decode_flow::logicalBlock(flow::again(blockIdx.x), flow::again(gridDim.x));
         roles = Schedule::of(flow::again(gridDim.x), indexHeads);
+        if constexpr (Selected) b = roles.attentionBlock(b);
         const sparse::QKWave wave{a.output, after.a.output, queryHeads};
         const unsigned halves = 2u * queryHeads;
         // Work of single output blocks beside the critical path.

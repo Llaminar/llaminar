@@ -218,6 +218,18 @@ namespace llaminar2::deepseek4::decode_flow
         }
         /** @return Blocks of the attention that do not own a value partition. */
         DSV4_FLOW_HD unsigned keyBlocks() const noexcept { return attention - kValueBlocks; }
+        /**
+         * @brief Number of block @p b in the attention with a shortlist.
+         * All key blocks with selected rows wait for block zero, which selects them. By its number, a value block shares the SM with it and rehearses its
+         * products in just that time, which made the selection take twice as long. It changes places with the last key block, which has nothing to do then.
+         * @return A permutation of the attention blocks that keeps block zero. Other blocks keep their numbers. See logicalBlock().
+         */
+        DSV4_FLOW_HD unsigned attentionBlock(unsigned b) const noexcept
+        {
+            const unsigned beside = grid / kResidents, idle = keyBlocks() - 1u;
+            if (!shortlist || beside <= idle || beside >= attention) return b;
+            return b == beside ? idle : b == idle ? beside : b;
+        }
         /** @return Number of query panels: those of the index query first, then those of query B. */
         DSV4_FLOW_HD unsigned panels() const noexcept { return kQueryPanels + (shortlist ? kIndexPanels : 0u); }
         /**
