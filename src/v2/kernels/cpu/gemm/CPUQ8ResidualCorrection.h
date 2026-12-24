@@ -19,6 +19,7 @@
  */
 #pragma once
 #include "CPUNativeQuantisedGemv.h"
+#include "../CPURetainedTeamBarrier.h"
 #include "kernels/common/Q8ResidualCorrection.h"
 #include "kernels/cpu/CPUInvocationWorkspace.h"
 #if defined(__aarch64__) && defined(__ARM_NEON)
@@ -204,7 +205,9 @@ __attribute__((noinline))
 #endif
 inline void cpuQ8ResidualProjectionWorkshare(const CPUNativeQuantisedPackedWeights&packed,
  float*output,int live,std::span<const Q8_1Block>primary,std::span<const Q8_1Block>residual,CPUQ8ResidualISA avx512,
- int reserve_last_worker = 0, bool no_barrier = false, bool already_private = false) {
+ int reserve_last_worker = 0, bool no_barrier = false, bool already_private = false,
+ void (*on_cols_written)(int col_begin, int col_end, void *ctx) = nullptr,
+ void *on_cols_ctx = nullptr) {
  const int n=packed.N,bpr=packed.blocks_per_row;
  const std::int64_t tiles=(static_cast<std::int64_t>(live)+1)/2,chunks=(static_cast<std::int64_t>(n)+63)/64;
  // Stage freshly published Q8 banks (<= 256 blocks = 9.2 KiB/bank, covering M=1..4
@@ -267,28 +270,37 @@ inline void cpuQ8ResidualProjectionWorkshare(const CPUNativeQuantisedPackedWeigh
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
     if (avx512)
     {
+     const int next_c = (chunk + 1 < chunks && (chunk + 1) * 4 < r_end) ? (chunk + 1) : -1;
      if (z == 0 && task + 4 <= r_end && chunk * 64 + 64 <= n)
      {
       gemm_2row_non_nibble_chunk<true>(packed, primary_base, residual_base,
-       destination, nullptr, chunk, 0, bpr, false, 64, -1);
+       destination, nullptr, chunk, 0, bpr, false, 64, next_c);
+      if (on_cols_written)
+       on_cols_written(chunk * 64, chunk * 64 + 64, on_cols_ctx);
       task += 4;
       continue;
      }
      if ((z == 0 || z == 2) && task + 2 <= r_end && chunk * 64 + (z + 2) * 16 <= n)
      {
       gemm_2row_q8_halfchunk_avx512<true>(packed, primary_base, residual_base,
-       destination, nullptr, chunk, z / 2, 0, bpr, false);
+       destination, nullptr, chunk, z / 2, 0, bpr, false, next_c);
+      if (on_cols_written)
+       on_cols_written(chunk * 64 + z * 16, chunk * 64 + (z + 2) * 16, on_cols_ctx);
       task += 2;
       continue;
      }
      gemm_2row_q8_subchunk_avx512<true>(packed, primary_base, residual_base,
-      destination, nullptr, chunk, z, 0, bpr, false);
+      destination, nullptr, chunk, z, 0, bpr, false, next_c);
+     if (on_cols_written)
+      on_cols_written(chunk * 64 + z * 16, std::min(n, chunk * 64 + (z + 1) * 16), on_cols_ctx);
      ++task;
      continue;
     }
 #endif
     gemm_2row_q8_subchunk_avx2<true>(packed, primary_base, residual_base,
      destination, nullptr, chunk, z, 0, bpr, false);
+    if (on_cols_written)
+     on_cols_written(chunk * 64 + z * 16, std::min(n, chunk * 64 + (z + 1) * 16), on_cols_ctx);
     ++task;
    }
   };
@@ -312,7 +324,7 @@ inline void cpuQ8ResidualProjectionWorkshare(const CPUNativeQuantisedPackedWeigh
   }
   if (!no_barrier)
   {
-#pragma omp barrier
+   ::llaminar2::cpu::retainedTeamBarrier();
   }
   return;
  }
@@ -436,6 +448,8 @@ inline void cpuQ8ResidualProjectionWorkshare(const CPUNativeQuantisedPackedWeigh
    cpuNativeResidualChunk(packed,primary_base+row*bpr,residual_base+row*bpr,
      second?primary_base+(row+1)*bpr:nullptr,second?residual_base+(row+1)*bpr:nullptr,
      output+row*n+chunk*64,second?output+(row+1)*n+chunk*64:nullptr,chunk,valid,avx512);
+   if (live == 1 && on_cols_written)
+    on_cols_written(static_cast<int>(chunk * 64), static_cast<int>(chunk * 64 + valid), on_cols_ctx);
 #else
    // Preserve the original Q8_0 kernel and its register-store fold exactly.
    // All other canonical encodings retain their own source arithmetic above.
@@ -446,6 +460,8 @@ inline void cpuQ8ResidualProjectionWorkshare(const CPUNativeQuantisedPackedWeigh
     cpuNativeResidualChunk(packed,primary_base+row*bpr,residual_base+row*bpr,
       second?primary_base+(row+1)*bpr:nullptr,second?residual_base+(row+1)*bpr:nullptr,
       output+row*n+chunk*64,second?output+(row+1)*n+chunk*64:nullptr,chunk,valid,avx512);
+    if (live == 1 && on_cols_written)
+     on_cols_written(static_cast<int>(chunk * 64), static_cast<int>(chunk * 64 + valid), on_cols_ctx);
     continue;
    }
    alignas(64) float tail0[64], tail1[64];
@@ -475,6 +491,8 @@ inline void cpuQ8ResidualProjectionWorkshare(const CPUNativeQuantisedPackedWeigh
         destination,nullptr,chunk,0,bpr,false);
     if (valid < 64)
      std::copy_n(destination, valid, output + current * n + chunk * 64);
+    if (live == 1 && on_cols_written)
+     on_cols_written(static_cast<int>(chunk * 64), static_cast<int>(chunk * 64 + valid), on_cols_ctx);
    }
 #endif
   }
@@ -598,7 +616,7 @@ inline void cpuQ8ResidualProjectionBranchSliceWorkshare(
    const std::int64_t t_end = t_begin + t_base + (tid_self < t_rem ? 1 : 0);
    exec_range(t_begin, t_end);
   }
-#pragma omp barrier
+  ::llaminar2::cpu::retainedTeamBarrier();
   return;
  }
 #endif
@@ -746,6 +764,242 @@ inline void cpuQ8ResidualProjectionBranchSliceWorkshare(
      destination, nullptr, chunk, 0, bpr, false);
   }
 #endif
+ }
+}
+
+/**
+ * @brief Fused zero-intermediate-barrier M=1 TwoTermQ8 `hc_up` + `ResidualRead` workshare.
+ *
+ * Computes all 4 branches of each owned 64-col chunk (or 32-col halfchunk on AVX-512 Q8_0)
+ * into a 1 KiB L1d stack buffer and immediately invokes `consume_full64(local_c, gate4)` or
+ * `consume_half32(local_c, half, gate4_64)`, eliminating:
+ *   1. The intermediate 28-core barrier between `hc_up` and `ResidualRead` (-80 barriers/tok),
+ *   2. The 16 KiB `up_out` write + cross-core L2 HitM read roundtrip (-1.28 MB/tok),
+ *   3. 1-ZMM strided subchunks on `rem_chunks` tails (uses balanced 4-ZMM full chunks + 2-ZMM
+ *      halfchunks with `tid == 0` always receiving the lightest slice to trigger `allgatherFloats` first).
+ *
+ * Bitwise 0-ULP identical to `cpuQ8ResidualProjectionBranchSliceWorkshare` + `ResidualRead` across
+ * every NativeQuantised codebook and ISA (AVX-512, AVX2, AArch64 NEON).
+ */
+template <typename ConsumeFull64, typename ConsumeHalf32, typename ConsumeSpan16>
+inline void cpuQ8ResidualProjectionBranchSliceFusedReadWorkshare(
+ const CPUNativeQuantisedPackedWeights &packed,
+ std::span<const Q8_1Block> primary,
+ std::span<const Q8_1Block> residual,
+ CPUQ8ResidualISA avx512,
+ int branch_chunks,
+ int chunk_offset,
+ int local_chunks_per_branch,
+ bool already_private,
+ bool allow_strip16,
+ std::uint64_t *deferred_local_blk32_mask_out,
+ ConsumeFull64 &&consume_full64,
+ ConsumeHalf32 &&consume_half32,
+ ConsumeSpan16 &&consume_span16)
+{
+ if (deferred_local_blk32_mask_out)
+  *deferred_local_blk32_mask_out = 0u;
+ const int bpr = packed.blocks_per_row;
+ constexpr int kMaxLocalBlocks = 256;
+ alignas(64) Q8_1Block local_storage[2 * kMaxLocalBlocks];
+ const Q8_1Block *primary_base = primary.data();
+ const Q8_1Block *residual_base = residual.data();
+ const int team_nt = std::max(1, omp_get_num_threads());
+ const int tid_self = omp_get_thread_num();
+ if (!already_private && bpr > 0 && bpr <= kMaxLocalBlocks && team_nt > 1)
+ {
+  Q8_1Block *local_primary = local_storage;
+  Q8_1Block *local_residual = local_storage + bpr;
+  const int start = (tid_self * bpr) / team_nt;
+  for (int step = 0; step < bpr; ++step)
+  {
+   int idx = start + step;
+   if (idx >= bpr) idx -= bpr;
+   local_primary[idx] = primary_base[idx];
+   local_residual[idx] = residual_base[idx];
+  }
+  primary_base = local_primary;
+  residual_base = local_residual;
+ }
+
+#if !defined(__aarch64__) && defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+ const bool is_q8_0_direct =
+     packed.codebook_id == native_quantised_formats::Q8_0.codebook_id &&
+     !packed.is_superblock && !packed.is_asymmetric &&
+     packed.usesSignedInt8SingleScale();
+ if (avx512 && is_q8_0_direct)
+ {
+  const int total_blks32 = local_chunks_per_branch * 2;
+  // When 32-col granularity leaves a 2.0x wave tail (e.g. 32 blocks on 28 cores: 4 cores get
+  // 64 cols = 69.6 KiB while 24 cores get 32 cols = 34.8 KiB!), partition at 16-col ZMM-strip
+  // granularity (64 strips on 28 cores: 20 cores get 32 cols = 34.8 KiB, 8 cores get 48 cols =
+  // 52.2 KiB using dedicated 3-ZMM + 2-ZMM kernels — cuts peak per-core DRAM traffic by -25%!).
+  // Only the <=4 odd-boundary 32-col blocks are marked in deferred_local_blk32_mask_out and
+  // quantized alongside the caller's existing deferred remote pass (zero extra barrier!).
+  if (allow_strip16 && team_nt > local_chunks_per_branch && total_blks32 <= 64 &&
+      total_blks32 > team_nt && total_blks32 < 2 * team_nt && (total_blks32 % team_nt) != 0)
+  {
+   const int total_strips16 = local_chunks_per_branch * 4;
+   const int s_base = total_strips16 / team_nt;
+   const int s_rem = total_strips16 % team_nt;
+   const int s_extra_start = team_nt - s_rem;
+   const int s_begin = tid_self * s_base + std::max(0, tid_self - s_extra_start);
+   const int s_end = s_begin + s_base + (tid_self >= s_extra_start ? 1 : 0);
+   if (deferred_local_blk32_mask_out)
+   {
+    std::uint64_t mask = 0u;
+    for (int t = 0; t < team_nt; ++t)
+    {
+     const int te = (t + 1) * s_base + std::max(0, (t + 1) - s_extra_start);
+     if (te < total_strips16 && (te & 1))
+      mask |= (std::uint64_t{1} << (te >> 1));
+    }
+    *deferred_local_blk32_mask_out = mask;
+   }
+   alignas(64) float gate4[4][64];
+   for (int s = s_begin; s < s_end;)
+   {
+    const int lc = s >> 2;
+    const int z0 = s & 3;
+    const int avail_in_chunk = std::min(4 - z0, s_end - s);
+    const int next_lc = (s + avail_in_chunk < s_end) ? ((s + avail_in_chunk) >> 2) : -1;
+    const int tail_next_chunk = (next_lc >= 0) ? (chunk_offset + next_lc) : -1;
+    if (avail_in_chunk == 4)
+    {
+     for (int b = 0; b < 4; ++b)
+     {
+      const int chunk = b * branch_chunks + chunk_offset + lc;
+      const int next_c = (b + 1 < 4) ? ((b + 1) * branch_chunks + chunk_offset + lc) : tail_next_chunk;
+      gemm_2row_non_nibble_chunk<true>(
+          packed, primary_base, residual_base, gate4[b], nullptr, chunk, 0, bpr, false, 64, next_c);
+     }
+    }
+    else if (avail_in_chunk == 3)
+    {
+     for (int b = 0; b < 4; ++b)
+     {
+      const int chunk = b * branch_chunks + chunk_offset + lc;
+      const int next_c = (b + 1 < 4) ? ((b + 1) * branch_chunks + chunk_offset + lc) : tail_next_chunk;
+      gemm_2row_q8_three_z_avx512<true>(
+          packed, primary_base, residual_base, gate4[b], nullptr, chunk, z0, 0, bpr, false, next_c);
+     }
+    }
+    else if (avail_in_chunk == 2 && (z0 == 0 || z0 == 2))
+    {
+     for (int b = 0; b < 4; ++b)
+     {
+      const int chunk = b * branch_chunks + chunk_offset + lc;
+      const int next_c = (b + 1 < 4) ? ((b + 1) * branch_chunks + chunk_offset + lc) : tail_next_chunk;
+      gemm_2row_q8_halfchunk_avx512<true>(
+          packed, primary_base, residual_base, gate4[b], nullptr, chunk, z0 >> 1, 0, bpr, false, next_c);
+     }
+    }
+    else
+    {
+     for (int dz = 0; dz < avail_in_chunk; ++dz)
+     {
+      for (int b = 0; b < 4; ++b)
+      {
+       const int chunk = b * branch_chunks + chunk_offset + lc;
+       const int next_c = (b + 1 < 4) ? ((b + 1) * branch_chunks + chunk_offset + lc) : tail_next_chunk;
+       gemm_2row_q8_subchunk_avx512<true>(
+           packed, primary_base, residual_base, gate4[b], nullptr, chunk, z0 + dz, 0, bpr, false, next_c);
+      }
+     }
+    }
+    consume_span16(lc, z0, avail_in_chunk, gate4);
+    s += avail_in_chunk;
+   }
+   // Quantize every complete 32-col block fully contained within [s_begin, s_end) directly from local_dst!
+   const int lb_first = (s_begin + 1) >> 1;
+   const int lb_last = s_end >> 1;
+   if (lb_first < lb_last)
+    consume_span16(-1, lb_first, lb_last - lb_first, gate4);
+   ::llaminar2::cpu::retainedTeamBarrier();
+   return;
+  }
+
+  // Partition 2 * local_chunks_per_branch 32-col blocks across team_nt workers with
+  // remainder blocks on the LAST workers so `tid == 0` always finishes first for allgather,
+  // and adjacent even-aligned pairs coalesce automatically into 4-ZMM full chunks!
+  const int base = total_blks32 / team_nt;
+  const int rem = total_blks32 % team_nt;
+  const int extra_start = team_nt - rem;
+  const int blk_begin = tid_self * base + std::max(0, tid_self - extra_start);
+  const int blk_end = blk_begin + base + (tid_self >= extra_start ? 1 : 0);
+  alignas(64) float gate4[4][64];
+  for (int blk = blk_begin; blk < blk_end;)
+  {
+   const int lc = blk >> 1;
+   const int half = blk & 1;
+   if (half == 0 && blk + 2 <= blk_end)
+   {
+    const int next_blk_lc = (blk + 2 < blk_end) ? ((blk + 2) >> 1) : -1;
+    const int tail_next_chunk = (next_blk_lc >= 0) ? (chunk_offset + next_blk_lc) : -1;
+    for (int b = 0; b < 4; ++b)
+    {
+     const int chunk = b * branch_chunks + chunk_offset + lc;
+     const int next_chunk = (b + 1 < 4) ? ((b + 1) * branch_chunks + chunk_offset + lc) : tail_next_chunk;
+     gemm_2row_non_nibble_chunk<true>(
+         packed, primary_base, residual_base, gate4[b], nullptr, chunk, 0, bpr, false, 64, next_chunk);
+    }
+    consume_full64(lc, gate4);
+    blk += 2;
+   }
+   else
+   {
+    const int next_blk_lc = (blk + 1 < blk_end) ? ((blk + 1) >> 1) : -1;
+    const int tail_next_chunk = (next_blk_lc >= 0) ? (chunk_offset + next_blk_lc) : -1;
+    for (int b = 0; b < 4; ++b)
+    {
+     const int chunk = b * branch_chunks + chunk_offset + lc;
+     const int next_chunk = (b + 1 < 4) ? ((b + 1) * branch_chunks + chunk_offset + lc) : tail_next_chunk;
+     gemm_2row_q8_halfchunk_avx512<true>(
+         packed, primary_base, residual_base, gate4[b], nullptr, chunk, half, 0, bpr, false, next_chunk);
+    }
+    consume_half32(lc, half, gate4);
+    ++blk;
+   }
+  }
+  ::llaminar2::cpu::retainedTeamBarrier();
+  return;
+ }
+#else
+ (void)allow_strip16;
+ (void)consume_half32;
+ (void)consume_span16;
+#endif
+
+#if !defined(__aarch64__)
+ const bool is_q8_0_direct_fallback =
+     packed.codebook_id == native_quantised_formats::Q8_0.codebook_id &&
+     !packed.is_superblock && !packed.is_asymmetric &&
+     packed.usesSignedInt8SingleScale();
+#endif
+#pragma omp for schedule(static)
+ for (int lc = 0; lc < local_chunks_per_branch; ++lc)
+ {
+  alignas(64) float gate4[4][64];
+  for (int b = 0; b < 4; ++b)
+  {
+   const int chunk = b * branch_chunks + chunk_offset + lc;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+   cpuNativeResidualChunk(packed, primary_base, residual_base, nullptr, nullptr,
+    gate4[b], nullptr, chunk, 64, avx512);
+#else
+   if (!is_q8_0_direct_fallback)
+   {
+    cpuNativeResidualChunk(packed, primary_base, residual_base, nullptr, nullptr,
+     gate4[b], nullptr, chunk, 64, avx512);
+   }
+   else
+   {
+    gemm_2row_non_nibble_chunk_avx2<true>(
+        packed, primary_base, residual_base, gate4[b], nullptr, chunk, 0, bpr, false);
+   }
+#endif
+  }
+  consume_full64(lc, gate4);
  }
 }
 /** @brief Already-activated source retains the original publisher. */

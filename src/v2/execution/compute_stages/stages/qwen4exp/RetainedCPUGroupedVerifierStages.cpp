@@ -5125,23 +5125,40 @@ namespace
                     }
                     else
                     {
-                        // Scatter gathered TP slices into contiguous [live, key_n] and [live, val_n].
-                        const int total_slices = live * tp_degree_;
+                        // Scatter gathered TP slices into contiguous [live, key_n] and [live, val_n]
+                        // in 256-float (1 KiB) blocks across all workers (40..80 tasks instead of 2!).
+                        constexpr int kScatterChunk = 256;
+                        const int key_chunks = (local_key_n_ + kScatterChunk - 1) / kScatterChunk;
+                        const int val_chunks = (local_val_n_ + kScatterChunk - 1) / kScatterChunk;
+                        const int chunks_per_slice = key_chunks + val_chunks;
+                        const int total_tasks = live * tp_degree_ * chunks_per_slice;
 #pragma omp for schedule(static)
-                        for (int s = 0; s < total_slices; ++s)
+                        for (int task = 0; task < total_tasks; ++task)
                         {
+                            const int s = task / chunks_per_slice;
+                            const int c = task % chunks_per_slice;
                             const int row = s / tp_degree_;
                             const int rk = s % tp_degree_;
                             const float *src = gathered_kv_buf_.data() +
                                 static_cast<size_t>(rk * live + row) * static_cast<size_t>(local_stride);
-                            std::memcpy(
-                                r.key_dst + static_cast<size_t>(row) * static_cast<size_t>(key_proj_.n) +
-                                    static_cast<size_t>(rk * local_key_n_),
-                                src, static_cast<size_t>(local_key_n_) * sizeof(float));
-                            std::memcpy(
-                                r.val_dst + static_cast<size_t>(row) * static_cast<size_t>(val_proj_.n) +
-                                    static_cast<size_t>(rk * local_val_n_),
-                                src + local_key_n_, static_cast<size_t>(local_val_n_) * sizeof(float));
+                            if (c < key_chunks)
+                            {
+                                const int off = c * kScatterChunk;
+                                const int cnt = std::min(kScatterChunk, local_key_n_ - off);
+                                std::memcpy(
+                                    r.key_dst + static_cast<size_t>(row) * static_cast<size_t>(key_proj_.n) +
+                                        static_cast<size_t>(rk * local_key_n_ + off),
+                                    src + off, static_cast<size_t>(cnt) * sizeof(float));
+                            }
+                            else
+                            {
+                                const int off = (c - key_chunks) * kScatterChunk;
+                                const int cnt = std::min(kScatterChunk, local_val_n_ - off);
+                                std::memcpy(
+                                    r.val_dst + static_cast<size_t>(row) * static_cast<size_t>(val_proj_.n) +
+                                        static_cast<size_t>(rk * local_val_n_ + off),
+                                    src + local_key_n_ + off, static_cast<size_t>(cnt) * sizeof(float));
+                            }
                         }
                     }
                 }

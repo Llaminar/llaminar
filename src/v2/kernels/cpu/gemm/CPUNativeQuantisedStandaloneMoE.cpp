@@ -11,6 +11,7 @@
  */
 #include "CPUNativeQuantisedGemmKernel.h"
 #include "CPUNativeQuantisedGemv.h"
+#include "../CPURetainedTeamBarrier.h"
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
 #include "CPUNativeQuantisedQ5X86Kernels.h"
 #include "CPUNativeQuantisedQ6Kernels.h"
@@ -847,7 +848,7 @@ namespace
         const int bpt = (blocks + partitions - 1) / partitions;
         float *const dst = row.output + chunk * 64 + z_sub * 16;
         alignas(64) float full_tmp[64];
-        if (partitions <= 1)
+        if (partitions <= 1 || partitions == blocks)
         {
             gemv_native_quantised_avx512_subchunk_q8(packed, row.input, full_tmp, chunk, z_sub, 0, blocks);
             std::memcpy(dst, full_tmp + z_sub * 16, 16u * sizeof(float));
@@ -877,7 +878,7 @@ namespace
         const int bpt = (blocks + partitions - 1) / partitions;
         float *const dst = row.output + chunk * 64 + half * 32;
         alignas(64) float full_tmp[64];
-        if (partitions <= 1)
+        if (partitions <= 1 || partitions == blocks)
         {
             gemv_native_quantised_avx512_halfchunk_q8(packed, row.input, full_tmp, chunk, half, 0, blocks);
             std::memcpy(dst, full_tmp + half * 32, 32u * sizeof(float));
@@ -896,6 +897,42 @@ namespace
         }
         _mm512_storeu_ps(dst, acc0);
         _mm512_storeu_ps(dst + 16, acc1);
+    }
+
+    /**
+     * @brief Exact 0-ULP 48-col (3-ZMM) ordered K-partition AVX-512 Q8_0 GEMV span.
+     */
+    inline void runStandaloneQ8ThreeZ48AVX512(
+        const PlanRowEntry &row, int chunk, int z0) noexcept
+    {
+        const auto &packed = *row.weights;
+        const int blocks = row.blocks;
+        const int partitions = row.partitions;
+        const int bpt = (blocks + partitions - 1) / partitions;
+        float *const dst = row.output + chunk * 64 + z0 * 16;
+        alignas(64) float full_tmp[64];
+        if (partitions <= 1 || partitions == blocks)
+        {
+            gemv_native_quantised_avx512_three_z_q8(packed, row.input, full_tmp, chunk, z0, 0, blocks);
+            std::memcpy(dst, full_tmp + z0 * 16, 48u * sizeof(float));
+            return;
+        }
+        __m512 acc0 = _mm512_setzero_ps(), acc1 = _mm512_setzero_ps(), acc2 = _mm512_setzero_ps();
+        for (int p = 0; p < partitions; ++p)
+        {
+            const int kb_start = p * bpt;
+            const int kb_end = std::min(kb_start + bpt, blocks);
+            gemv_native_quantised_avx512_three_z_q8(packed, row.input, full_tmp, chunk, z0, kb_start, kb_end);
+            const __m512 v0 = _mm512_load_ps(full_tmp + z0 * 16);
+            const __m512 v1 = _mm512_load_ps(full_tmp + z0 * 16 + 16);
+            const __m512 v2 = _mm512_load_ps(full_tmp + z0 * 16 + 32);
+            acc0 = (p == 0) ? v0 : addOrderedAVX512(acc0, v0);
+            acc1 = (p == 0) ? v1 : addOrderedAVX512(acc1, v1);
+            acc2 = (p == 0) ? v2 : addOrderedAVX512(acc2, v2);
+        }
+        _mm512_storeu_ps(dst, acc0);
+        _mm512_storeu_ps(dst + 16, acc1);
+        _mm512_storeu_ps(dst + 32, acc2);
     }
 #endif
 
@@ -972,6 +1009,34 @@ namespace
                     std::memcpy(dst, row.output + chunk * 64, 64 * sizeof(float));
                 return;
             }
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+            if (row.isa >= ISALevel::AVX512 && p_start < p_end)
+            {
+                const int kb_begin = p_start * bpt;
+                const int kb_end = std::min(p_end * bpt, row.blocks);
+                if constexpr (Nibble)
+                {
+                    const __m512i lut512 = _mm512_load_si512(reinterpret_cast<const void *>(row.lut.data()));
+                    if (projectCodedNibbleAVX512<1, multi_scale::Reduction::OrderedPartitions>(
+                            *row.weights, std::array{row.input}, std::array{dst}, chunk,
+                            kb_begin, kb_end, lut512, false, p_end - p_start, bpt))
+                        return;
+                }
+                else if (row.weights->codebook_id == 7 && row.weights->usesCompactMultiScale())
+                {
+                    multi_scale::x86::singleScaleRows<7, 16, 1, multi_scale::Reduction::OrderedPartitions>(
+                        *row.weights, std::array{row.input}, std::array{dst}, chunk,
+                        kb_begin, kb_end, false, p_end - p_start, bpt);
+                    return;
+                }
+                else if (p_start == 0 && row.weights->usesSignedInt8SingleScale())
+                {
+                    gemvNonNibbleAVX512OrderedPartitions(
+                        *row.weights, row.input, dst, chunk, kb_end, p_end, bpt);
+                    return;
+                }
+            }
+#endif
             alignas(64) float part_buf[64];
             for (int p = p_start; p < p_end; ++p)
             {
@@ -984,6 +1049,19 @@ namespace
             }
             return;
         }
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+        if constexpr (!Nibble)
+        {
+            if (row.isa >= ISALevel::AVX512 && p_start < p_end &&
+                row.weights->usesSignedInt8SingleScale() &&
+                !row.weights->is_superblock && !row.weights->is_asymmetric)
+            {
+                gemvQ8NativeAVX512PartitionRangeUnfolded(
+                    *row.weights, row.input, dst, chunk, row.blocks, p_start, p_end, bpt);
+                return;
+            }
+        }
+#endif
         for (int p = p_start; p < p_end; ++p)
         {
             float *out = dst + static_cast<size_t>(p - p_start) * 64u;
@@ -1391,6 +1469,12 @@ bool CPUNativeQuantisedGemmKernel::executePreparedStandaloneMoEOneRowInTeam(
                 task += 4;
                 continue;
             }
+            if ((z == 0 || z == 1) && task + 3 <= q_end)
+            {
+                runStandaloneQ8ThreeZ48AVX512(row, chunk, z);
+                task += 3;
+                continue;
+            }
             if ((z == 0 || z == 2) && task + 2 <= q_end)
             {
                 runStandaloneQ8Halfchunk32AVX512(row, chunk, z / 2);
@@ -1445,6 +1529,19 @@ bool CPUNativeQuantisedGemmKernel::executePreparedStandaloneMoEOneRowInTeam(
                 const int chunk = task % down_tiles_per_route;
                 prepare_route(route, chunk == 0);
                 const PlanRow row = get_down_row(route);
+#if defined(__AVX2__) || defined(__AVX512F__)
+                if (task + 1 < d_end)
+                {
+                    const int nroute = (task + 1) / down_tiles_per_route;
+                    const int nchunk = (task + 1) % down_tiles_per_route;
+                    const auto *nw = down_plans[static_cast<size_t>(nroute)].weights;
+                    const char *np = reinterpret_cast<const char *>(nw->interleavedBase() + nw->blockOffset(nchunk, 0));
+                    _mm_prefetch(np, _MM_HINT_T1);
+                    _mm_prefetch(np + 64, _MM_HINT_T1);
+                    _mm_prefetch(np + 128, _MM_HINT_T1);
+                    _mm_prefetch(np + 192, _MM_HINT_T1);
+                }
+#endif
                 row.tile(row, chunk);
             }
             return;
@@ -1495,7 +1592,7 @@ bool CPUNativeQuantisedGemmKernel::executePreparedStandaloneMoEOneRowInTeam(
             run_down_with_route_prep(
                 [](int, bool) noexcept {},
                 get_down_row_direct);
-#pragma omp barrier
+            ::llaminar2::cpu::retainedTeamBarrier();
             return;
         }
         const int route_count_local = static_cast<int>(plan.route_count);
@@ -1588,13 +1685,14 @@ bool CPUNativeQuantisedGemmKernel::executePreparedStandaloneMoEOneRowInTeam(
             {
                 for (int st = g_begin; st < g_end; ++st)
                     run_split_task(st);
-#pragma omp barrier
+                ::llaminar2::cpu::retainedTeamBarrier();
             }
             else
             {
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
                 for (int st = 0; st < gate_tasks; ++st)
                     run_split_task(st);
+                ::llaminar2::cpu::retainedTeamBarrier();
             }
             const bool multi_route_cache = (plan.route_count * blocks_per_route <= 160u && plan.route_count <= 32u);
             alignas(64) Q8_1Block local_q8_all[160];
@@ -1659,7 +1757,7 @@ bool CPUNativeQuantisedGemmKernel::executePreparedStandaloneMoEOneRowInTeam(
                         : local_q8_all;
                     return local_down;
                 });
-#pragma omp barrier
+            ::llaminar2::cpu::retainedTeamBarrier();
             return true;
         }
 
@@ -1791,8 +1889,221 @@ bool CPUNativeQuantisedGemmKernel::executePreparedStandaloneMoEOneRowInTeam(
             execute_coalesced_q8_subchunks(
                 all_q8_gate_rows, tasks_per_route, g_begin, g_end,
                 [](int, bool) noexcept {}, get_gate_row);
-#pragma omp barrier
+            ::llaminar2::cpu::retainedTeamBarrier();
             gate_handled = true;
+        }
+        // Heterogeneous mixed-codebook Split-K=4 + coalesced Q8_0 subchunks (UD-Q4_K_XL / UD-Q6_K_XL):
+        // Routed rows (Q4_K/Q5_K/Q6_K, partitions=16) run full 64-col 4-ZMM k_split=4 tasks (4 partitions
+        // = 16 blocks = 2 full superblocks per task) into immutable splitk_partials, while shared Q8_0
+        // rows (partitions=1) run coalesced 4-ZMM/3-ZMM/2-ZMM/1-ZMM subchunks directly into row.output.
+        // Byte-weighted partitioning across all `gate_tiles * 4` (288) quarter-tasks cuts peak/mean wave
+        // imbalance from 1.34x-1.50x down to ~1.04x with 0-ULP bit-exact ordered reduction!
+        if (!gate_handled && isa >= ISALevel::AVX512 && cur_threads > 1 &&
+            splitk_partials != nullptr && splitk_partials_capacity > 0 &&
+            blocks_per_route <= 64u && gate_tiles < cur_threads * 6 && (gate_tiles % cur_threads) != 0)
+        {
+            int routed_parts = 0;
+            int routed_row_map[2 * StandaloneMoEOneRowPlan::kMaxRoutes];
+            int routed_rows_found = 0;
+            int shared_q8_rows_found = 0;
+            bool hetero_ok = true;
+            for (int r = 0; r < gate_row_count; ++r)
+            {
+                const int p = gate_plans[static_cast<size_t>(r)].partitions;
+                if (p == 1 && gate_row_is_q8[r])
+                {
+                    routed_row_map[r] = -1;
+                    ++shared_q8_rows_found;
+                }
+                else if (p >= 4 && (p % 4) == 0 && (routed_parts == 0 || p == routed_parts))
+                {
+                    routed_parts = p;
+                    routed_row_map[r] = routed_rows_found++;
+                }
+                else
+                {
+                    hetero_ok = false;
+                    break;
+                }
+            }
+            // Also verify Gate and Up of each route agree on routed vs shared mode.
+            for (int rt = 0; hetero_ok && rt < route_count; ++rt)
+            {
+                if ((routed_row_map[2 * rt] < 0) != (routed_row_map[2 * rt + 1] < 0))
+                    hetero_ok = false;
+            }
+            const int h_parts_per_split = routed_parts / 4;
+            const int h_tail_parts = routed_parts - h_parts_per_split;
+            const size_t h_slots_per_tile = static_cast<size_t>(h_tail_parts) + 1u;
+            const size_t h_routed_tiles = static_cast<size_t>(routed_rows_found) * static_cast<size_t>(tasks_per_route);
+            if (hetero_ok && routed_rows_found > 0 && shared_q8_rows_found > 0 &&
+                h_routed_tiles * h_slots_per_tile * columns_per_task <= splitk_partials_capacity)
+            {
+                uint64_t row_quarter_bytes[2 * StandaloneMoEOneRowPlan::kMaxRoutes]{};
+                for (int r = 0; r < gate_row_count; ++r)
+                    row_quarter_bytes[r] = std::max<uint64_t>(1u, gate_row_chunk_bytes[r] / 4u);
+                const int q_per_row = tasks_per_route * 4;
+                int hg_begin = 0, hg_end = 0;
+                if (!compute_byte_weighted_range(row_quarter_bytes, gate_row_count, q_per_row, hg_begin, hg_end))
+                {
+                    const int total_q = gate_tiles * 4;
+                    const int base = total_q / cur_threads;
+                    const int rem = total_q % cur_threads;
+                    hg_begin = cur_tid * base + std::min(cur_tid, rem);
+                    hg_end = hg_begin + base + (cur_tid < rem ? 1 : 0);
+                }
+                for (int st = hg_begin; st < hg_end;)
+                {
+                    const int row_idx = st / q_per_row;
+                    const int rem_s = st % q_per_row;
+                    const int chunk = rem_s / 4;
+                    const int sub = rem_s % 4;
+                    const int rmap = routed_row_map[row_idx];
+                    const PlanRow row = get_gate_row(row_idx);
+                    if (rmap >= 0)
+                    {
+                        if (st + 1 < hg_end)
+                        {
+                            const int nrow = (st + 1) / q_per_row;
+                            const int nrem = (st + 1) % q_per_row;
+                            const int nchk = nrem / 4;
+                            const int nsub = nrem % 4;
+                            const auto *nw = gate_plans[static_cast<size_t>(nrow)].weights;
+                            const int nbpt = (gate_plans[static_cast<size_t>(nrow)].blocks +
+                                              std::max(1, gate_plans[static_cast<size_t>(nrow)].partitions) - 1) /
+                                             std::max(1, gate_plans[static_cast<size_t>(nrow)].partitions);
+                            const int nkb = (routed_row_map[nrow] >= 0) ? (nsub * h_parts_per_split * nbpt) : 0;
+                            const char *np = reinterpret_cast<const char *>(nw->interleavedBase() + nw->blockOffset(nchk, nkb));
+                            _mm_prefetch(np, _MM_HINT_T1);
+                            _mm_prefetch(np + 64, _MM_HINT_T1);
+                            _mm_prefetch(np + 128, _MM_HINT_T1);
+                            _mm_prefetch(np + 192, _MM_HINT_T1);
+                        }
+                        const size_t tile = static_cast<size_t>(rmap) * static_cast<size_t>(tasks_per_route) +
+                                            static_cast<size_t>(chunk);
+                        const int p_start = sub * h_parts_per_split;
+                        const int p_end = p_start + h_parts_per_split;
+                        float *tile_base = splitk_partials + tile * h_slots_per_tile * columns_per_task;
+                        if (sub == 0)
+                        {
+                            row.part_range(row, chunk, 0, h_parts_per_split, tile_base, true);
+                        }
+                        else
+                        {
+                            float *dst = tile_base +
+                                (1u + static_cast<size_t>(p_start - h_parts_per_split)) * columns_per_task;
+                            row.part_range(row, chunk, p_start, p_end, dst, false);
+                        }
+                        ++st;
+                    }
+                    else
+                    {
+                        const int avail = std::min(4 - sub, hg_end - st);
+                        if (sub == 0 && avail == 4)
+                        {
+                            row.tile(row, chunk);
+                            st += 4;
+                        }
+                        else if ((sub == 0 || sub == 1) && avail >= 3)
+                        {
+                            runStandaloneQ8ThreeZ48AVX512(row, chunk, sub);
+                            st += 3;
+                        }
+                        else if ((sub == 0 || sub == 2) && avail >= 2)
+                        {
+                            runStandaloneQ8Halfchunk32AVX512(row, chunk, sub / 2);
+                            st += 2;
+                        }
+                        else
+                        {
+                            runStandaloneQ8Subchunk16AVX512(row, chunk, sub);
+                            ++st;
+                        }
+                    }
+                }
+                ::llaminar2::cpu::retainedTeamBarrier();
+                const bool multi_route_cache = (plan.route_count * blocks_per_route <= 160u && plan.route_count <= 32u);
+                alignas(64) Q8_1Block local_q8_all[160];
+                uint32_t prepared_routes_mask = 0u;
+                int cached_route = -1;
+                run_down_with_route_prep(
+                    [&](int route, bool publish_route) {
+                        const bool already_cached = multi_route_cache
+                            ? ((prepared_routes_mask & (1u << route)) != 0u)
+                            : (cached_route == route);
+                        Q8_1Block *dst_q8 = multi_route_cache
+                            ? (local_q8_all + static_cast<size_t>(route) * blocks_per_route)
+                            : local_q8_all;
+                        const int g_rmap = routed_row_map[2 * route];
+                        if (!already_cached || (publish_route && g_rmap >= 0))
+                        {
+                            const auto down_policy = down_plans[static_cast<size_t>(route)].weights->numerical_policy;
+                            if (g_rmap >= 0)
+                            {
+                                const int u_rmap = routed_row_map[2 * route + 1];
+                                for (int c = 0; c < tasks_per_route; ++c)
+                                {
+                                    const int offset = c * columns_per_task;
+                                    const size_t gate_tile = static_cast<size_t>(g_rmap) * tasks_per_route + static_cast<size_t>(c);
+                                    const size_t up_tile = static_cast<size_t>(u_rmap) * tasks_per_route + static_cast<size_t>(c);
+                                    const float *const g_base =
+                                        splitk_partials + gate_tile * h_slots_per_tile * columns_per_task;
+                                    const float *const u_base =
+                                        splitk_partials + up_tile * h_slots_per_tile * columns_per_task;
+                                    alignas(64) float g_buf[columns_per_task];
+                                    alignas(64) float u_buf[columns_per_task];
+                                    std::memcpy(g_buf, g_base, sizeof(g_buf));
+                                    std::memcpy(u_buf, u_base, sizeof(u_buf));
+                                    for (int p = 0; p < h_tail_parts; ++p)
+                                        addOrdered64Floats(g_buf, g_base + static_cast<size_t>(p + 1) * columns_per_task, isa);
+                                    for (int p = 0; p < h_tail_parts; ++p)
+                                        addOrdered64Floats(u_buf, u_base + static_cast<size_t>(p + 1) * columns_per_task, isa);
+                                    if (publish_route)
+                                    {
+                                        std::memcpy(gate_plans[2 * route].output + offset, g_buf, sizeof(g_buf));
+                                        std::memcpy(gate_plans[2 * route + 1].output + offset, u_buf, sizeof(u_buf));
+                                    }
+                                    alignas(64) float values[columns_per_task];
+                                    computeSwiGLU64(g_buf, u_buf, values, down_policy, plan.swiglu_limit);
+                                    quantize64ValuesToTwoQ8Blocks(values, dst_q8 + c * 2, down_policy, isa);
+                                }
+                            }
+                            else
+                            {
+                                const auto &g_row = gate_plans[static_cast<size_t>(2 * route)];
+                                const auto &u_row = gate_plans[static_cast<size_t>(2 * route + 1)];
+                                for (int c = 0; c < tasks_per_route; ++c)
+                                {
+                                    const int offset = c * columns_per_task;
+                                    alignas(64) float values[columns_per_task];
+                                    computeSwiGLU64(g_row.output + offset, u_row.output + offset, values,
+                                                    down_policy, plan.swiglu_limit);
+                                    quantize64ValuesToTwoQ8Blocks(values, dst_q8 + c * 2, down_policy, isa);
+                                }
+                            }
+                            if (multi_route_cache)
+                                prepared_routes_mask |= (1u << route);
+                            else
+                                cached_route = route;
+                        }
+                        if (publish_route)
+                        {
+                            std::memcpy(
+                                activation.data() + static_cast<size_t>(route) * blocks_per_route,
+                                dst_q8,
+                                blocks_per_route * sizeof(Q8_1Block));
+                        }
+                    },
+                    [&](int route) noexcept {
+                        PlanRow local_down = down_plans[static_cast<size_t>(route)];
+                        local_down.input = multi_route_cache
+                            ? (local_q8_all + static_cast<size_t>(route) * blocks_per_route)
+                            : local_q8_all;
+                        return local_down;
+                    });
+                ::llaminar2::cpu::retainedTeamBarrier();
+                return true;
+            }
         }
 #endif
         if (!gate_handled)
@@ -1808,11 +2119,11 @@ bool CPUNativeQuantisedGemmKernel::executePreparedStandaloneMoEOneRowInTeam(
                     const PlanRow row = get_gate_row(row_idx);
                     row.tile(row, chunk);
                 }
-#pragma omp barrier
+                ::llaminar2::cpu::retainedTeamBarrier();
             }
             else
             {
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
                 for (int task = 0; task < gate_tiles; ++task)
                 {
                     const int chunk = task / gate_row_count;
@@ -1820,6 +2131,7 @@ bool CPUNativeQuantisedGemmKernel::executePreparedStandaloneMoEOneRowInTeam(
                     const PlanRow row = get_gate_row(row_idx);
                     row.tile(row, chunk);
                 }
+                ::llaminar2::cpu::retainedTeamBarrier();
             }
         }
         if (blocks_per_route <= 64u)
@@ -1868,7 +2180,7 @@ bool CPUNativeQuantisedGemmKernel::executePreparedStandaloneMoEOneRowInTeam(
                         : local_q8_all;
                     return local_down;
                 });
-#pragma omp barrier
+            ::llaminar2::cpu::retainedTeamBarrier();
             return true;
         }
 #pragma omp for schedule(static)

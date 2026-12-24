@@ -16,6 +16,7 @@
 #include "../../tensors/Tensors.h"
 #include "../local_execution/graph/ComputeGraph.h"
 #include "../local_execution/graph/GraphCaptureGuard.h"
+#include "../../utils/OpenMPUtils.h"
 #include <algorithm>
 #include <cstring>
 #include <limits>
@@ -88,6 +89,26 @@ public:
             execution.requirePreparedInput(history_.nextTokens.tensor);execution.requirePreparedInput(history_.nextConvolution.tensor);
             execution.requirePreparedOutput(history_.acceptedTokens.tensor);execution.requirePreparedOutput(history_.acceptedConvolution.tensor);
         }
+        if(device().is_cpu()) {
+            const void *src_tok=pointer(history_.nextTokens);
+            void *dst_tok=pointer(history_.acceptedTokens);
+            const auto *src_conv=static_cast<const std::byte *>(pointer(history_.nextConvolution));
+            auto *dst_conv=static_cast<std::byte *>(pointer(history_.acceptedConvolution));
+            const std::size_t conv_bytes=std::size_t(9)*history_.channels*4;
+            constexpr std::size_t kChunkBytes=1024;
+            const std::size_t n_chunks=(conv_bytes+kChunkBytes-1)/kChunkBytes;
+            auto work=[&]() {
+                if(omp_get_thread_num()==0) std::memcpy(dst_tok,src_tok,8);
+#pragma omp for schedule(static)
+                for(std::size_t c=0;c<n_chunks;++c) {
+                    const std::size_t off=c*kChunkBytes;
+                    const std::size_t len=std::min(kChunkBytes,conv_bytes-off);
+                    std::memcpy(dst_conv+off,src_conv+off,len);
+                }
+            };
+            OMP_WORKSHARE_REGION(work);
+            return true;
+        }
         transfer(device(),{pointer(history_.nextTokens),pointer(history_.acceptedTokens),8,1,
             qwen4exp::QwenStateRowSource::Fixed,nullptr,1,nullptr},stream);
         transfer(device(),{pointer(history_.nextConvolution),pointer(history_.acceptedConvolution),std::size_t(9)*history_.channels*4,1,
@@ -96,10 +117,10 @@ public:
     }
     /** @brief Reuse the canonical native copy semantic tag. */
     ComputeStageType type()const override{return ComputeStageType::COPY;}
-    /** @brief CPU PLE next-bank copy is pure serial memcpy; run on master inside a retained decode team. */
+    /** @brief CPU PLE next-bank copy parallelizes the 295 KiB history memcpy across the retained team. */
     CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override
     {
-        return device().is_cpu() ? CPURetainedTeamMode::MasterSingle : CPURetainedTeamMode::None;
+        return device().is_cpu() ? CPURetainedTeamMode::CollectiveTeam : CPURetainedTeamMode::None;
     }
     std::size_t estimatedFlops()const override{return 0;}
     std::size_t estimatedMemoryBytes()const override{return 2*(8+std::size_t(9)*history_.channels*4);}

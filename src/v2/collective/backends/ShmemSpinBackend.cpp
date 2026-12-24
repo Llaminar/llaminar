@@ -21,6 +21,7 @@
 #include "../../utils/DebugEnv.h"
 #include "../../utils/Logger.h"
 #include "../../utils/OpenMPUtils.h"
+#include "../../kernels/cpu/CPURetainedTeamBarrier.h"
 
 #include <algorithm>
 #include <array>
@@ -560,9 +561,9 @@ namespace llaminar2
     bool ShmemSpinBackend::waitForPeerEpoch(int peer_rank, uint64_t target_epoch, const char *phase, size_t count)
     {
         // Fast path: observe ready peer epochs without paying steady_clock::now() or
-        // reading timeout policy when the peer already published (common in tight TP2 decode).
+        // reading timeout policy when peer arrives within ~25 us (common skew in tight TP2 decode).
         const auto &peer_atomic = arena_->epoch_at(peer_rank)->epoch;
-        for (int quick = 0; quick < 64; ++quick)
+        for (int quick = 0; quick < 512; ++quick)
         {
             const uint64_t peer_epoch = peer_atomic.load(std::memory_order_acquire);
             if (__builtin_expect(peer_epoch >= target_epoch, 1))
@@ -1033,22 +1034,39 @@ namespace llaminar2
 #pragma omp master
                         {
                             std::memcpy(arena_->double_buffer_slot_at(my_rank_, cur_slot), src, total_send_bytes);
-                            const bool ok = publish_epoch("entering double-buffered allgather", total_send_bytes);
+                            bool ok = publishNextEpoch();
+                            // Overlap local rank's direct copy from L1d-hot src while our epoch
+                            // publication propagates across UPI to peer sockets!
                             if (ok)
                             {
+                                std::memcpy(
+                                    dst + static_cast<size_t>(my_rank_) * total_send_bytes,
+                                    src,
+                                    total_send_bytes);
                                 for (int rank = 0; rank < num_ranks_; ++rank)
                                 {
+                                    if (rank == my_rank_)
+                                        continue;
+                                    if (!waitForPeerEpoch(
+                                            rank, my_epoch_, "entering double-buffered allgather", total_send_bytes))
+                                    {
+                                        ok = false;
+                                        break;
+                                    }
                                     std::memcpy(
                                         dst + static_cast<size_t>(rank) * total_send_bytes,
                                         arena_->double_buffer_slot_at(rank, cur_slot),
                                         total_send_bytes);
                                 }
-                                next_double_buffer_slot_ = cur_slot ^ 1u;
-                                has_deferred_slot_barrier_ = true;
+                                if (ok)
+                                {
+                                    next_double_buffer_slot_ = cur_slot ^ 1u;
+                                    has_deferred_slot_barrier_ = true;
+                                }
                             }
                             in_team_allgather_ok_.store(ok, std::memory_order_release);
                         }
-#pragma omp barrier
+                        cpu::retainedTeamBarrier();
                         return in_team_allgather_ok_.load(std::memory_order_acquire);
                     }
                     bool protocol_ok = true;

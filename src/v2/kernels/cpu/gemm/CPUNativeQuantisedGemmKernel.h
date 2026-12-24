@@ -500,23 +500,24 @@ namespace llaminar2::cpu::native_quantised
         {
             struct alignas(64) RowEntry
             {
-                const CPUNativeQuantisedPackedWeights *weights = nullptr;
-                const Q8_1Block *input = nullptr;
-                float *output = nullptr;
-                void (*tile)(const RowEntry &, int) = nullptr;
-                void (*part_range)(const RowEntry &, int, int, int, float *, bool) = nullptr;
-                alignas(64) std::array<std::uint8_t, 64> lut{};
+                const CPUNativeQuantisedPackedWeights *weights;
+                const Q8_1Block *input;
+                float *output;
+                void (*tile)(const RowEntry &, int);
+                void (*part_range)(const RowEntry &, int, int, int, float *, bool);
+                int blocks;
+                int partitions;
+                ISALevel isa;
+                alignas(64) std::array<std::uint8_t, 64> lut;
 #if defined(__aarch64__) && defined(__ARM_NEON)
-                CPUNativeNEONMoEChunk::AdmittedView neon_view{}; ///< Admitted native view of @ref weights.
-                multi_scale::NEONByteDot neon_dot = multi_scale::NEONByteDot::ASIMD; ///< Admitted native integer family.
+                CPUNativeNEONMoEChunk::AdmittedView neon_view; ///< Admitted native view of @ref weights.
+                multi_scale::NEONByteDot neon_dot; ///< Admitted native integer family.
 #endif
-                int blocks = 0;
-                int partitions = 0;
-                ISALevel isa = ISALevel::Scalar;
             };
+            struct UninitTag {};
             static constexpr size_t kMaxRoutes = 16;
-            std::array<RowEntry, 2 * kMaxRoutes> gate_plans{};
-            std::array<RowEntry, kMaxRoutes> down_plans{};
+            std::array<RowEntry, 2 * kMaxRoutes> gate_plans;
+            std::array<RowEntry, kMaxRoutes> down_plans;
             size_t route_count = 0;
             int hidden = 0;
             int intermediate = 0;
@@ -526,6 +527,11 @@ namespace llaminar2::cpu::native_quantised
             ISALevel isa = ISALevel::Scalar;
             float swiglu_limit = 0.0f; ///< Positive DeepSeek-V4 SwiGLU operand clamp, or 0 for none.
             bool valid = false;
+
+            StandaloneMoEOneRowPlan() noexcept : gate_plans{}, down_plans{} {}
+            /// @brief Construct without zero-filling unused `gate_plans`/`down_plans` entries;
+            ///        caller must populate `[0..planned_routes-1]` and call @ref finalizeStandaloneMoEOneRowPlan.
+            explicit StandaloneMoEOneRowPlan(UninitTag) noexcept {}
         };
 
         /**

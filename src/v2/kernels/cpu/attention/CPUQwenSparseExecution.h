@@ -14,6 +14,7 @@
  */
 #pragma once
 #include "CPUQwenSparseNativeCodec.h"
+#include "../CPURetainedTeamBarrier.h"
 #include "kernels/cpu/rotation/ActivationRotation.h"
 #include <algorithm>
 #include <array>
@@ -241,20 +242,26 @@ public:
             return;
         }
         bool all_twelve = true;
-        int total_heads = 0;
+        bool all_eight = true;
         for (int g = 0; g < groupCount; ++g)
         {
             if (groups[g].count != 12)
                 all_twelve = false;
-            total_heads += groups[g].count;
+            if (groups[g].count != 8)
+                all_eight = false;
         }
-        if (!all_twelve)
+        if (all_twelve)
         {
-            for (int g = 0; g < groupCount; ++g)
-                executeSingleRowGroupCooperativeInTeam(row, groups[g].begin, groups[g].count, shared_logits);
+            executeSingleRowMultiGroupCooperativeInTeam<12>(row, groups, groupCount, shared_logits);
             return;
         }
-        executeSingleRowMultiGroup12CooperativeInTeam(row, groups, groupCount, shared_logits);
+        if (all_eight)
+        {
+            executeSingleRowMultiGroupCooperativeInTeam<8>(row, groups, groupCount, shared_logits);
+            return;
+        }
+        for (int g = 0; g < groupCount; ++g)
+            executeSingleRowGroupCooperativeInTeam(row, groups[g].begin, groups[g].count, shared_logits);
     }
 
     /**
@@ -592,18 +599,20 @@ private:
     }
 
     /**
-     * @brief Fused 3-barrier cooperative decode across `groupCount` (2..4) full 12-head GQA KV groups.
+     * @brief Fused 3-barrier cooperative decode across `groupCount` (2..4) uniform GQA KV groups
+     *        (`HeadCount == 12` for QFN or `HeadCount == 8` for Qwen4-35B-A3B).
      *
      * Uses 64-byte-padded per-head contiguous logits/probs inside `shared_logits` (capacity >=
      * `4 * 12 * 2064` floats) so Phase 2 normalizes in-place with ZERO false sharing across heads.
      */
-    void executeSingleRowMultiGroup12CooperativeInTeam(
+    template <int HeadCount>
+    void executeSingleRowMultiGroupCooperativeInTeam(
         int row,
         const CooperativeGroupSpan *groups,
         int groupCount,
         float *shared_logits) const noexcept
     {
-        constexpr int HeadCount = 12;
+        static_assert(HeadCount == 8 || HeadCount == 12);
         constexpr std::size_t kMaxHeadStride = (static_cast<std::size_t>(QwenSparseSelected) + 15u) & ~std::size_t{15u};
         constexpr std::size_t kGroupStride = static_cast<std::size_t>(HeadCount) * kMaxHeadStride;
         const auto count = p_.selected_count[row];
@@ -632,7 +641,7 @@ private:
         const int total_k_blocks = groupCount * blocks16;
         withDecoder(keys_, kvHeads[0], [&](const auto &proto_decoder) {
             using DecoderT = std::remove_cvref_t<decltype(proto_decoder)>;
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
             for (int task = 0; task < total_k_blocks; ++task)
             {
                 const int g = task / blocks16;
@@ -680,15 +689,16 @@ private:
 #endif
                     for (int half = 0; half < HeadCount; half += 6)
                     {
+                        const int chunk = std::min(6, HeadCount - half);
                         native::Fragment8 totals[6];
-                        for (int h = 0; h < 6; ++h) totals[h] = native::zero8();
+                        for (int h = 0; h < chunk; ++h) totals[h] = native::zero8();
                         for (int c = 0; c < 256; c += 8)
                         {
                             const auto k = nativeRow.read(c);
-                            for (int h = 0; h < 6; ++h)
+                            for (int h = 0; h < chunk; ++h)
                                 totals[h] = native::fma8(totals[h], native::load8(queries[half + h] + c), k);
                         }
-                        for (int h = 0; h < 6; ++h)
+                        for (int h = 0; h < chunk; ++h)
                         {
                             const float s = native::fold8(totals[h]) * 0.0625f;
                             if (!std::isfinite(s)) native::rejectCodec();
@@ -698,10 +708,11 @@ private:
                 }
             }
         });
+        ::llaminar2::cpu::retainedTeamBarrier();
 
-        // Phase 2: In-place exact softmax across ALL groupCount * 12 heads (64B-disjoint rows, ZERO false sharing).
+        // Phase 2: In-place exact softmax across ALL groupCount * HeadCount heads (64B-disjoint rows, ZERO false sharing).
         const int total_heads = groupCount * HeadCount;
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
         for (int gh = 0; gh < total_heads; ++gh)
         {
             const int g = gh / HeadCount;
@@ -715,20 +726,21 @@ private:
             if (!std::isfinite(denominator) || denominator <= 0.0f) native::rejectCodec();
             for (int i = 0; i < count; ++i) row_logits[i] = row_logits[i] / denominator;
         }
+        ::llaminar2::cpu::retainedTeamBarrier();
 
-        // Phase 3: Parallel V-accumulation across ALL groupCount * 16 strips * 3 4-head slices
+        // Phase 3: Parallel V-accumulation across ALL groupCount * 16 strips * kHeadSlices 4-head slices
         // (AVX-512 reads only 4 contiguous streams directly from g_logits, eliminating Phase 2b transpose & barrier!).
 #if defined(__AVX512F__)
         if (isa_ == ISALevel::AVX512)
         {
-            constexpr int kHeadSlices = 3;
-            constexpr int kSliceHeads = HeadCount / kHeadSlices; // 4
+            constexpr int kHeadSlices = HeadCount / 4; // 3 for 12-head QFN, 2 for 8-head Qwen4-35B
+            constexpr int kSliceHeads = 4;
             const int total_tasks = groupCount * 16 * kHeadSlices;
             withDecoder(values_, kvHeads[0], [&](const auto &proto_decoder) {
                 using DecoderT = std::remove_cvref_t<decltype(proto_decoder)>;
                 if constexpr (!DecoderT::rotatedBasis)
                 {
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
                     for (int task = 0; task < total_tasks; ++task)
                     {
                         const int g = task / (16 * kHeadSlices);
@@ -787,11 +799,12 @@ private:
                     }
                 }
             });
+            ::llaminar2::cpu::retainedTeamBarrier();
         }
         else
 #endif
         {
-            // AVX2/NEON: transpose into probs_t for 6-head L1d locality.
+            // AVX2/NEON: transpose into probs_t for <=6-head L1d locality.
             const int total_t_blocks = groupCount * blocks16;
 #pragma omp for schedule(static)
             for (int task = 0; task < total_t_blocks; ++task)
@@ -804,7 +817,6 @@ private:
                 for (int i = bi; i < bend; ++i)
                 {
                     float *dst = g_probs_t + static_cast<std::size_t>(i) * static_cast<std::size_t>(HeadCount);
-#pragma GCC unroll 12
                     for (int h = 0; h < HeadCount; ++h)
                         dst[h] = g_logits[static_cast<std::size_t>(h) * head_stride + i];
                 }
@@ -828,17 +840,18 @@ private:
 
                         for (int half = 0; half < HeadCount; half += 6)
                         {
+                            const int chunk = std::min(6, HeadCount - half);
                             native::Fragment8 acc[6];
-                            for (int h = 0; h < 6; ++h) acc[h] = native::zero8();
+                            for (int h = 0; h < chunk; ++h) acc[h] = native::zero8();
                             for (int i = 0; i < count; ++i)
                             {
                                 const auto source = decoder.row(detail::physicalRow(selected[i], origin, capacity));
                                 const auto v = source.read(c);
                                 const float *pi = g_probs_t + static_cast<std::size_t>(i) * static_cast<std::size_t>(HeadCount) + half;
-                                for (int h = 0; h < 6; ++h)
+                                for (int h = 0; h < chunk; ++h)
                                     acc[h] = native::fma8(acc[h], native::broadcast8(pi[h]), v);
                             }
-                            for (int h = 0; h < 6; ++h)
+                            for (int h = 0; h < chunk; ++h)
                             {
                                 const int rowHead = row * p_.query_heads + headBegin + half + h;
                                 float *out = outputs[half + h] + c;
@@ -901,7 +914,7 @@ private:
         const int blocks16 = (count + 15) / 16;
         withDecoder(keys_,kvHead,[&](const auto&decoder)
         {
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
             for(int blk=0;blk<blocks16;++blk)
             {
                 const int bi=blk*16;
@@ -980,25 +993,89 @@ private:
                 }
             }
         });
+        ::llaminar2::cpu::retainedTeamBarrier();
 
-        // Phase 2: In-place exact softmax across heads on 64-byte-padded rows (ZERO cross-head false sharing).
+        // Phase 2: Exact softmax across heads on 64-byte-padded rows (ZERO cross-head false sharing).
+        // When HeadCount==8 and count>=192 on >=16 threads, parallelize scalar std::exp across 24
+        // slices (8 heads x 3 slices) writing into disjoint probs_t (ZERO data race vs read-only
+        // row_logits!), then accumulate denominator in exact i=0..count-1 order into row_logits.
         constexpr std::size_t kMaxPaddedSelected=(static_cast<std::size_t>(QwenSparseSelected)+15u)&~std::size_t{15u};
         float*probs_t=shared_logits+12u*kMaxPaddedSelected;
-#pragma omp for schedule(static)
-        for(int h=0;h<HeadCount;++h)
+        const int nt_p2 = std::max(1, omp_get_num_threads());
+        if constexpr (HeadCount == 8)
         {
-            float*row_logits=shared_logits+static_cast<std::size_t>(h)*head_stride;
-            float m=-std::numeric_limits<float>::infinity();
-            for(int i=0;i<count;++i)m=std::max(m,row_logits[i]);
-            float denominator=0.0f;
-            for(int i=0;i<count;++i){row_logits[i]=std::exp(row_logits[i]-m);denominator+=row_logits[i];}
-            if(!std::isfinite(denominator)||denominator<=0.0f)native::rejectCodec();
-            for(int i=0;i<count;++i)row_logits[i]=row_logits[i]/denominator;
+            if (count >= 192 && nt_p2 >= 16)
+            {
+                constexpr int kExpSlices = 3;
+                constexpr int kTotalExpTasks = HeadCount * kExpSlices; // 24
+                const int tid_p2 = omp_get_thread_num();
+                if (tid_p2 < kTotalExpTasks)
+                {
+                    const int h = tid_p2 / kExpSlices;
+                    const int s = tid_p2 % kExpSlices;
+                    const float *row_logits = shared_logits + static_cast<std::size_t>(h) * head_stride;
+                    float m = -std::numeric_limits<float>::infinity();
+                    for (int i = 0; i < count; ++i)
+                        m = std::max(m, row_logits[i]);
+                    const int i_begin = (s * count) / kExpSlices;
+                    const int i_end = ((s + 1) * count) / kExpSlices;
+                    float *exp_dst = probs_t + static_cast<std::size_t>(h) * head_stride;
+                    for (int i = i_begin; i < i_end; ++i)
+                        exp_dst[i] = std::exp(row_logits[i] - m);
+                }
+                ::llaminar2::cpu::retainedTeamBarrier();
+                if (tid_p2 < HeadCount)
+                {
+                    const int h = tid_p2;
+                    const float *exp_src = probs_t + static_cast<std::size_t>(h) * head_stride;
+                    float *row_logits = shared_logits + static_cast<std::size_t>(h) * head_stride;
+                    float denominator = 0.0f;
+                    for (int i = 0; i < count; ++i)
+                        denominator += exp_src[i];
+                    if (!std::isfinite(denominator) || denominator <= 0.0f)
+                        native::rejectCodec();
+                    for (int i = 0; i < count; ++i)
+                        row_logits[i] = exp_src[i] / denominator;
+                }
+                ::llaminar2::cpu::retainedTeamBarrier();
+            }
+            else
+            {
+#pragma omp for schedule(static) nowait
+                for(int h=0;h<HeadCount;++h)
+                {
+                    float*row_logits=shared_logits+static_cast<std::size_t>(h)*head_stride;
+                    float m=-std::numeric_limits<float>::infinity();
+                    for(int i=0;i<count;++i)m=std::max(m,row_logits[i]);
+                    float denominator=0.0f;
+                    for(int i=0;i<count;++i){row_logits[i]=std::exp(row_logits[i]-m);denominator+=row_logits[i];}
+                    if(!std::isfinite(denominator)||denominator<=0.0f)native::rejectCodec();
+                    for(int i=0;i<count;++i)row_logits[i]=row_logits[i]/denominator;
+                }
+                ::llaminar2::cpu::retainedTeamBarrier();
+            }
+        }
+        else
+        {
+#pragma omp for schedule(static) nowait
+            for(int h=0;h<HeadCount;++h)
+            {
+                float*row_logits=shared_logits+static_cast<std::size_t>(h)*head_stride;
+                float m=-std::numeric_limits<float>::infinity();
+                for(int i=0;i<count;++i)m=std::max(m,row_logits[i]);
+                float denominator=0.0f;
+                for(int i=0;i<count;++i){row_logits[i]=std::exp(row_logits[i]-m);denominator+=row_logits[i];}
+                if(!std::isfinite(denominator)||denominator<=0.0f)native::rejectCodec();
+                for(int i=0;i<count;++i)row_logits[i]=row_logits[i]/denominator;
+            }
+            ::llaminar2::cpu::retainedTeamBarrier();
         }
 
         // Phase 3 (AVX-512 HeadCount==12 and HeadCount==8 direct fast paths): read directly
         // from shared_logits, skipping Phase 2b transpose & eliminating 1 full barrier per layer!
-        // HeadCount==8 keeps 16 coordinate strips so every Q16_1 V row is decoded ONCE across all 8 heads.
+        // For HeadCount==8 (Qwen4-35B TP=2, 16 strips x 8 heads = 128 head-strips), partition the
+        // 128 head-strips contiguously across all threads (4-5 head-strips/core vs 8 before = 1.6x
+        // lower critical path) and coalesce same-strip heads so each V-vector is decoded ONCE per strip!
 #if defined(__AVX512F__)
         if constexpr(HeadCount==12 || HeadCount==8)
         {
@@ -1008,8 +1085,73 @@ private:
                 {
                     if constexpr(!std::remove_cvref_t<decltype(decoder)>::rotatedBasis)
                     {
-                        constexpr int kHeadSlices=(HeadCount==12)?3:1;
-                        constexpr int kSliceHeads=HeadCount/kHeadSlices;
+                        if constexpr(HeadCount==8)
+                        {
+                            const int nt = std::max(1, omp_get_num_threads());
+                            const int tid = omp_get_thread_num();
+                            constexpr int kTotalHeadStrips = 16 * 8; // 128
+                            const int base = kTotalHeadStrips / nt;
+                            const int rem = kTotalHeadStrips % nt;
+                            const int t_begin = tid * base + std::min(tid, rem);
+                            const int t_end = t_begin + base + (tid < rem ? 1 : 0);
+                            const __m512i abs_mask = _mm512_set1_epi32(0x7fffffff);
+                            const __m512 flt_max = _mm512_set1_ps(std::numeric_limits<float>::max());
+                            for (int pos = t_begin; pos < t_end; )
+                            {
+                                const int strip = pos >> 3;
+                                const int h0 = pos & 7;
+                                const int h_end = std::min(8, h0 + (t_end - pos));
+                                const int h_cnt = h_end - h0;
+                                const int c = strip * 16;
+                                const float *p_rows[8];
+                                __m512 acc[8];
+                                for (int h = 0; h < h_cnt; ++h)
+                                {
+                                    p_rows[h] = shared_logits + static_cast<std::size_t>(h0 + h) * head_stride;
+                                    acc[h] = _mm512_setzero_ps();
+                                }
+                                for (int i = 0; i < count; ++i)
+                                {
+                                    if (i + 2 < count)
+                                    {
+                                        const auto *pb = decoder.row(detail::physicalRow(selected[i + 2], origin, capacity)).rawBytes();
+                                        _mm_prefetch(reinterpret_cast<const char *>(pb + (c * 2)), _MM_HINT_T0);
+                                    }
+                                    const auto source = decoder.row(detail::physicalRow(selected[i], origin, capacity));
+                                    const __m512 v = source.read16AVX512(c);
+                                    for (int h = 0; h < h_cnt; ++h)
+                                        acc[h] = _mm512_fmadd_ps(_mm512_set1_ps(p_rows[h][i]), v, acc[h]);
+                                }
+                                for (int h = 0; h < h_cnt; ++h)
+                                {
+                                    float *out = outputs[h0 + h] + c;
+                                    _mm512_storeu_ps(out, acc[h]);
+                                    if (__builtin_expect(p_.gate != nullptr, 0))
+                                    {
+                                        const int rowHead = row * p_.query_heads + headBegin + h0 + h;
+                                        for (int lane_i = 0; lane_i < 16; ++lane_i)
+                                        {
+                                            const auto g = p_.gate[std::size_t(rowHead) * 256 + c + lane_i];
+                                            if (!std::isfinite(g)) native::rejectCodec();
+                                            out[lane_i] *= 1.0f / (1.0f + std::exp(-g));
+                                            if (!std::isfinite(out[lane_i])) native::rejectCodec();
+                                        }
+                                    }
+                                    else
+                                    {
+                                        const __m512 mag = _mm512_castsi512_ps(_mm512_and_epi32(_mm512_castps_si512(acc[h]), abs_mask));
+                                        if (__builtin_expect(_mm512_cmp_ps_mask(mag, flt_max, _CMP_LE_OQ) != 0xffffu, 0))
+                                            native::rejectCodec();
+                                    }
+                                }
+                                pos += h_cnt;
+                            }
+                            ::llaminar2::cpu::retainedTeamBarrier();
+                        }
+                        else
+                        {
+                        constexpr int kHeadSlices=3;
+                        constexpr int kSliceHeads=4;
 #pragma omp for schedule(static)
                         for(int task=0;task<16*kHeadSlices;++task)
                         {
@@ -1029,7 +1171,7 @@ private:
                                 }
                                 const auto source=decoder.row(detail::physicalRow(selected[i],origin,capacity));
                                 const __m512 v=source.read16AVX512(c);
-#pragma GCC unroll 8
+#pragma GCC unroll 4
                                 for(int h=0;h<kSliceHeads;++h)
                                     acc[h]=_mm512_fmadd_ps(_mm512_set1_ps(p_rows[h][i]),v,acc[h]);
                             }
@@ -1057,6 +1199,7 @@ private:
                                         native::rejectCodec();
                                 }
                             }
+                        }
                         }
                     }
                 });
