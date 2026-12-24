@@ -933,7 +933,7 @@ namespace
         for (const auto policy : {CPUProjectionNumericalPolicy::BackendNative,
                                   CPUProjectionNumericalPolicy::GPUAlignedExpert})
         {
-            for (const int K : {256, 2048})
+            for (const int K : {256, 2048, 4096})
             {
                 const int M = 55; // Exercises 48-row sub-strip + 7-row tail (6 + 1) and row-band splitting.
                 const int N0 = 97;
