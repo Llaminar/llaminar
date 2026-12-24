@@ -11,7 +11,9 @@
  *   attention      key and value blocks, row after row
  *   output         low-rank projection, then the output projection on every block
  *
- * A product with K = 1024 has room for more than one row, so two rows share it. With K = 4096 one row fills the product.
+ * A product with K = 1024 has room for more than one row, so two rows share it. With K = 4096 one row fills the product. Its inputs are the same for 128
+ * columns, so one block rounds them for all holders of these columns (PreAttentionRowInputs). Every holder rounds another row at the same time and then
+ * multiplies all of them: a further row costs a holder one product and not the whole chain of waiting, loading, scaling and rounding.
  *
  * Rows of one forward see each other. A row reads the raw keys of the rows before it from their projections, by the rule that serial decode has
  * for its own raw row, and the ring is written after the last reader of the launch. Compressor state is written by one block in row order.
@@ -43,6 +45,7 @@ namespace llaminar2::deepseek4::cuda
     struct PreAttentionRowTable
     {
         PreAttentionRow row[decode_flow::PreAttentionRowsSchedule::kMaxRows];
+        decode_flow::PreAttentionRowInputs *inputs; ///< One per row.
     };
 }
 
@@ -64,9 +67,10 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         float inverse[kMaxRows]; ///< Row blocks: factors that normalize the hidden rows.
         unsigned block, start;   ///< Number of this block; position of the first row.
         unsigned row;            ///< Row that the attention works on.
-        unsigned dealt;          ///< Key blocks: tasks of all rows before, modulo the number of key blocks. They go round without a gap between rows.
-        unsigned wave;           ///< Value blocks: wave of ten key tiles per partition.
-        unsigned expected;       ///< Value blocks: scores of this row that must have arrived.
+        unsigned wave, waves;    ///< Wave of ten key tiles per partition, and their number.
+        unsigned dealt;          ///< Number of the next key job, modulo the attention blocks. They go round without a gap between rows.
+        unsigned values;         ///< Number of the first value job, counted alike.
+        unsigned kept;           ///< Value jobs of this block before the current one.
     };
     __device__ __forceinline__ unsigned parked(const unsigned &word)
     {
@@ -74,6 +78,29 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         asm volatile("ld.shared.u32 %0,[%1];" : "=r"(v) : "r"(static_cast<unsigned>(__cvta_generic_to_shared(&word))) : "memory");
         return v;
     }
+
+    /** @brief What a value task carries from wave to wave. A block has at most three of them, so they wait in shared memory. */
+    struct KeptValues
+    {
+        float value[6][256];
+        __device__ __forceinline__ void load(float &m, float &l, float (&o)[4]) const
+        {
+            m = value[0][threadIdx.x];
+            l = value[1][threadIdx.x];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) o[k] = value[2 + k][threadIdx.x];
+        }
+        __device__ __forceinline__ void store(float m, float l, const float (&o)[4])
+        {
+            value[0][threadIdx.x] = m;
+            value[1][threadIdx.x] = l;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) value[2 + k][threadIdx.x] = o[k];
+        }
+    };
+    constexpr unsigned kKept = 3, kKeptAt = sizeof(ValueBank);
+    static_assert(kKeptAt + kKept * sizeof(KeptValues) + 64u <= decode_flow::kSharedBytes); // The last 64 bytes hold the slots of a key tile.
+    static_assert(kMaxRows * kValueBlocks <= kKept * (Schedule::kMinimumGrid - kOutputBlocks));
 
     /** @brief The rows of this launch, their banks and their launch numbers. */
     struct Forward
@@ -85,6 +112,8 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         __device__ __forceinline__ const PreAttentionRow &operator[](unsigned r) const { return table.row[r]; }
         __device__ __forceinline__ unsigned tag(unsigned r) const { return parked(frame.tags[r]); }
         __device__ __forceinline__ flow::Phase phase(unsigned r) const { return {banks[r].signals, tag(r)}; }
+        /** @brief Events that a block reports once for all rows: QueryA, RawState, QueryB, IndexQuery and LowRank. */
+        __device__ __forceinline__ flow::Phase common() const { return phase(0); }
     };
 
     // ---------------------------------------------------------------------------------------------- arguments of one row
@@ -145,8 +174,27 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
     }
 
     // ---------------------------------------------------------------------------------------------- projections
-    /** @brief projectHidden() for one row on the panel that this block holds. @return Factor that normalizes the hidden row. */
-    __device__ __forceinline__ float projectHiddenRow(const HCReadArgs &read, const residual::Packets &packets, unsigned exponent, float *output, Panel &s)
+    using RowInputs = decode_flow::PreAttentionRowInputs;
+    using RowsSchedule = decode_flow::PreAttentionRowsSchedule;
+    /** @brief Round the row in @p v for all holders of the 128 columns @p block and publish it. @param inverse Travels with it. */
+    __device__ __forceinline__ void publishInputs(float (&v)[16], unsigned exponent, float inverse, RowInputs &to, unsigned block, unsigned tag, Panel &s)
+    {
+        const float scale = held_panel::round<4096>(v, exponent, s, [&](uint4 first, uint4 second) {
+            uint4 *const own = reinterpret_cast<uint4 *>(to.limbs[block]) + 2u * held::thread();
+            own[0] = first;
+            own[1] = second;
+        });
+        __syncthreads();
+        if (!threadIdx.x)
+        {
+            to.arrival[block].inverse = inverse;
+            const auto packet = (static_cast<unsigned long long>(tag) << 32) | __float_as_uint(scale);
+            asm volatile("st.release.gpu.u64 [%0],%1;" :: "l"(&to.arrival[block].scale), "l"(packet) : "memory");
+        }
+    }
+    /** @brief Round the normalized hidden row. */
+    __device__ __forceinline__ void publishHiddenInputs(const HCReadArgs &read, const residual::Packets &packets, unsigned exponent, RowInputs &to, unsigned block,
+                                                        unsigned tag, Panel &s)
     {
         const unsigned t = threadIdx.x;
         const float chain = packets.square[t];
@@ -156,16 +204,62 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         const float inverse = residual::inverseRMS(read, chain, s.sum);
 #pragma unroll
         for (unsigned i = 0; i < 16; ++i) v[i] = v[i] * inverse * gain[i];
-        const float y = held_panel::project<4096>(v, exponent, held_panel::kRows, s);
-        if (t < 16u) output[t] = y;
-        return inverse;
+        publishInputs(v, exponent, inverse, to, block, tag, s);
     }
-    /** @brief One stored row of 4096 values on the panel that this block holds. @return See held_panel::fold(). */
-    __device__ __forceinline__ float projectStoredRow(const float *row, unsigned exponent, unsigned codeRows, Panel &s)
+    /** @brief Round one stored row of 4096 values. */
+    __device__ __forceinline__ void publishStoredInputs(const float *row, unsigned exponent, RowInputs &to, unsigned block, unsigned tag, Panel &s)
     {
         float v[16];
         held_panel::loadInputs(row, v);
-        return held_panel::project<4096>(v, exponent, codeRows, s);
+        publishInputs(v, exponent, 0.f, to, block, tag, s);
+    }
+    /** @brief Request 16 bytes now. The compiler neither moves nor sinks it to its use. */
+    __device__ __forceinline__ uint4 issueLimb(const std::uint8_t *from)
+    {
+        uint4 v;
+        asm volatile("ld.global.v4.u32 {%0,%1,%2,%3},[%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(from));
+        return v;
+    }
+    /**
+     * @brief Multiply the panel that this block holds with all rows.
+     * The limbs of the next row travel while the current one is multiplied. They wait in registers: shared memory has room for the operands of one product.
+     * @param block The 128 columns of PreAttentionRowInputs to which the panel belongs. @param codeRows Code rows that hold() was asked for.
+     * @param arrived arrived(row, arrival) runs in one thread. @param publish publish(row, y) runs in every thread, see held_panel::fold().
+     */
+    template <class Arrived, class Publish>
+    __device__ __forceinline__ void projectRows(const Forward &all, unsigned block, unsigned codeRows, const Arrived &arrived, const Publish &publish, Panel &s)
+    {
+        static_assert(kMaxRows <= sizeof(s.peak) / sizeof(s.peak[0]));
+        if (const unsigned r = threadIdx.x; r < all.rows)
+        {
+            const auto &from = all.table.inputs[r].arrival[block];
+            const unsigned tag = all.tag(r);
+            unsigned long long packet;
+            for (unsigned polls = 0;; ++polls)
+            {
+                asm volatile("ld.acquire.gpu.u64 %0,[%1];" : "=l"(packet) : "l"(&from.scale) : "memory");
+                if (static_cast<unsigned>(packet >> 32) == tag) break;
+                if (polls > flow::kPollLimit) __trap();
+            }
+            s.peak[r] = static_cast<unsigned>(packet);
+            arrived(r, from);
+        }
+        held::awaitAllBut<0>();
+        __syncthreads();
+        const auto limb = [&](unsigned r, unsigned which) { return issueLimb(all.table.inputs[r].limbs[block] + 32u * held::thread() + 16u * which); };
+        uint4 first = limb(0u, 0u), second = limb(0u, 1u);
+#pragma unroll 1
+        for (unsigned r = 0; r < all.rows; ++r)
+        {
+            held_panel::placeLimbs(first, second, s);
+            __syncthreads(); // Codes and limbs are complete.
+            const unsigned next = r + 1u < all.rows ? r + 1u : r; // Not from the number of the last row: the compiler would keep that over the whole kernel.
+            first = limb(next, 0u);
+            second = limb(next, 1u);
+            float c[4];
+            held_panel::multiply(s, codeRows, c);
+            publish(r, held_panel::fold<4096>(c, __uint_as_float(parked(s.peak[r])), s)); // Its barrier ends the use of the limbs.
+        }
     }
     /**
      * @brief projectTeams() for several rows: all rows use the held columns before their units are loaded anew.
@@ -482,14 +576,15 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                 const auto &matrix = raw ? exact.rawKV : exact.queryA;
                 held_panel::hold<2>(matrix.codes + std::size_t(number) * held_panel::kBytes, held_panel::kRows, panel);
                 const unsigned exponent = held_panel::factor<4096>(matrix, 16u * number);
-#pragma unroll 1
-                for (unsigned r = 0; r < rows; ++r)
+                const unsigned block = (raw ? RowInputs::kRawKV : RowInputs::kQueryA) + number / RowsSchedule::kHolders;
+                if (const unsigned r = number % RowsSchedule::kHolders; r < rows)
                 {
                     all.phase(r).await(Hidden, residual::kWorkers);
-                    const float inverse = projectHiddenRow(args.read, banks[r].residual, exponent, all[r].normal[raw ? 1 : 0] + 16u * number, panel);
-                    if (!threadIdx.x) frame.inverse[r] = inverse;
-                    all.phase(r).arrive(raw ? RawState : QueryA); // Joins the block.
+                    publishHiddenInputs(args.read, banks[r].residual, exponent, table.inputs[r], block, all.tag(r), panel);
                 }
+                projectRows(all, block, held_panel::kRows, [&](unsigned r, const RowInputs::Arrival &from) { frame.inverse[r] = from.inverse; },
+                    [&](unsigned r, float y) { if (threadIdx.x < 16u) all[r].normal[raw ? 1 : 0][16u * number + threadIdx.x] = y; }, panel);
+                all.common().arrive(raw ? RawState : QueryA); // Joins the block.
             }
             if (const StateMatrices<Selected> matrices{args}; matrices.count())
             {
@@ -511,7 +606,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
             {
                 const auto head = fixedHead<512, true, ActivationQuant::FP8NopeBF16Rope>(headOf(args.rawFinish, all[r], all[r].normal[1]));
                 const HeadConstants constants = headConstants(head);
-                all.phase(r).await(RawState, Schedule::kRawPanels);
+                all.common().await(RawState, Schedule::kRawPanels);
                 finishHead(head, 0u, constants, scratch.head);
                 all.phase(r).arrive(RawReady);
             }
@@ -536,7 +631,8 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
             for (unsigned r = 0; r < rows; ++r)
             {
                 const auto head = headOf(args.indexFinish, all[r], all[r].indexQuery);
-                all.phase(r).awaitBoth(IndexWeights, Schedule::kRowBlocks, IndexQuery, Schedule::kIndexPanels);
+                if (!r) all.common().await(IndexQuery, Schedule::kIndexPanels);
+                all.phase(r).await(IndexWeights, Schedule::kRowBlocks);
                 const IndexRotation rotation(head); // Not before the wait: it would not fit into the registers.
                 if (threadIdx.x < 32u) finishIndexHead(head, b() - 1u, rotation, all[r].partial, visibleKeys(r) != 0u);
                 all.phase(r).arrive(IndexHeads);
@@ -569,14 +665,10 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                 if (n < roles().query) held_panel::hold<2>(codes, held_panel::kRows, panel);
                 else held_panel::hold<8>(codes, held_panel::kRows, panel);
                 const unsigned exponent = held_panel::factor<1024>(matrix, 64u * number);
-                projectQueryRows(args.queryBottleneck, exponent, rows,
-                    [&](unsigned r) {
-                        if (n < roles().query) all.phase(r).await(QueryA, Schedule::kQueryAPanels);
-                        return all[r].normal[0];
-                    },
+                if (n < roles().query) all.common().await(QueryA, Schedule::kQueryAPanels);
+                projectQueryRows(args.queryBottleneck, exponent, rows, [&](unsigned r) { return all[r].normal[0]; },
                     [&](unsigned r) { return (index ? all[r].indexQuery : all[r].query) + 64u * number; }, panel);
-#pragma unroll 1
-                for (unsigned r = 0; r < rows; ++r) all.phase(r).arrive(index ? IndexQuery : QueryB);
+                all.common().arrive(index ? IndexQuery : QueryB);
             }
         }
         if (holder() < heads * rows)
@@ -584,7 +676,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
             const unsigned row = holder() / heads, task = holder() % heads;
             const auto head = fixedHead<512, true, ActivationQuant::None>(headOf(args.queryFinish, all[row], all[row].query));
             const HeadConstants constants = headConstants(head);
-            all.phase(row).await(QueryB, Schedule::kQueryPanels);
+            all.common().await(QueryB, Schedule::kQueryPanels);
             finishHead(head, task, constants, scratch.head);
             splitQueryHead(attentionOf(sparseArgs.attention, all[row]), task, scratch.head);
             all.phase(row).arrive(Heads);
@@ -603,8 +695,8 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                     // The readers of the hidden row and of query A normalize them themselves; the declared outputs follow here.
                     all.phase(r).await(Hidden, residual::kWorkers);
                     residual::publishHidden(readOf(args, all[r]), banks[r].residual, scratch.head.sum);
-                    all.phase(r).await(QueryB, Schedule::kQueryPanels);
-                    if (Selected) all.phase(r).await(IndexQuery, Schedule::kIndexPanels); // One after the other: nobody waits here, and awaitBoth() needs one more register.
+                    all.common().await(QueryB, Schedule::kQueryPanels);
+                    if (Selected) all.common().await(IndexQuery, Schedule::kIndexPanels); // One after the other: nobody waits here, and awaitBoth() needs one more register.
                     cuda_detail::executeHeadNormRopeTile(headOf(args.queryBottleneck, all[r], all[r].normal[0]), 0, scratch.head);
                     __syncthreads();
                 }
@@ -685,7 +777,6 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         };
         if (b() < roles().attention)
         {
-            const auto keyBlocks = [&] { return roles().keyBlocks(); };
             const auto awaitRows = [&](const AttentionPlan &plan, unsigned r, int first, int count) {
                 const int last = first + count - 1, raw = plan.strip.raw;
                 if (first < raw && last >= raw - (Block ? int(rows) : 1 + int(r)))
@@ -705,92 +796,102 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                 if (!threadIdx.x) word = value;
                 __syncthreads();
             };
+            const auto plan = [&] { // Eight numbers, cheaper to compute than to keep.
+                AttentionPlan p(sparseArgs.attention, int(start() + now()), sparseArgs.groups);
+                if constexpr (Block) planBlock(p, start(), rows);
+                return p;
+            };
+            // Jobs are dealt out over all attention blocks in this order: for every wave the key tasks of all rows, then their value tasks; the merges come last.
+            // A job waits for earlier ones only, so blocks that take their jobs in this order never wait for each other in a circle.
+            const auto blocks = [&] { return roles().attention; };
+            const auto wave = [&] { return Selected ? 0 : int(parked(frame.wave)); }; // A layer with a shortlist has one wave.
+            const auto turn = [&](unsigned firstJob) { return (b() + blocks() - firstJob % blocks()) % blocks(); }; // First task of this block, if the row has that many.
+            const auto scored = [&] { // Key tasks of this row up to this wave.
+                const auto p = plan();
+                unsigned n = p.tasks(0);
+#pragma unroll 1
+                for (int w = 1; w <= wave(); ++w) n += p.tasks(10 * w);
+                return n;
+            };
+            if constexpr (!Selected)
+            {
+                put(frame.row, flow::again(rows) - 1u);
+                put(frame.waves, unsigned(plan().waves())); // No row has more than the last one.
+            }
             put(frame.dealt, 0u);
+#pragma unroll 1
+            for (put(frame.wave, 0u); parked(frame.wave) < (Selected ? 1u : parked(frame.waves)); put(frame.wave, parked(frame.wave) + 1u))
+            {
+#pragma unroll 1
+                for (put(frame.row, 0u); now() < rows; put(frame.row, now() + 1u))
+                {
+                    if ((Selected && (plan().position >= sparseArgs.admittedContext || plan().waves() != 1)) || plan().strip.pv > kValueBlocks) cuda_detail::invalidDeviceState();
+                    if (wave() >= plan().waves()) continue;
+                    auto &bank = *reinterpret_cast<cuda_detail::SparsePartitionScratch *>(storage);
+                    int *const slots = reinterpret_cast<int *>(storage + decode_flow::kSharedBytes) - 16;
+                    static_assert(sizeof(bank) <= kKeptAt);
+#pragma unroll 1
+                    for (unsigned job = turn(parked(frame.dealt)); job < plan().tasks(10 * wave()); job += blocks())
+                    {
+                        const unsigned task = plan().task(job, 10 * wave());
+                        const int tile = task / plan().strip.groups;
+                        awaitRows(plan(), now(), tile * 16, 16);
+                        fetchRowSlots<Selected, Block>(plan().strip, Block ? rows : now(), plan().position, tile * 16, 16, banks[now()].shortlist, all.tag(now()), slots);
+                        stageKeys(sparseArgs.attention, all, slots[threadIdx.x & 15u], bank.keys[threadIdx.x >> 5]);
+                        __syncthreads();
+                        if (!wave()) all.phase(now()).await(Heads, heads);
+                        else all.phase(now()).await(Values, unsigned(wave()) * plan().strip.pv); // These scores replace those of the last wave.
+                        multiplyKeys(operands(), plan().strip, task, bank, scores(), job, Results{banks[now()].discarded, true});
+                        all.phase(now()).arrive(Logits);
+                    }
+                    put(frame.dealt, (parked(frame.dealt) + plan().tasks(10 * wave())) % blocks());
+                }
+                if (!wave()) put(frame.values, parked(frame.dealt)); // The same in every wave: a value task stays with its block.
+                put(frame.kept, 0u);
+#pragma unroll 1
+                for (put(frame.row, 0u); now() < rows; put(frame.row, now() + 1u))
+                {
+                    const auto task = [&] { return turn(parked(frame.values) + now() * kValueBlocks); };
+                    if (task() >= plan().strip.pv || wave() >= plan().waves()) continue;
+                    auto &bank = *reinterpret_cast<ValueBank *>(storage);
+                    auto &kept = reinterpret_cast<KeptValues *>(storage + kKeptAt)[parked(frame.kept)];
+                    float m = 0.f, l = 0.f, o[4] = {};
+                    awaitRows(plan(), now(), 0, plan().strip.live);
+                    stageValueRows<Selected, Block>(sparseArgs.attention, all, now(), plan(), task(), 10 * wave(), bank);
+                    all.phase(now()).await(Logits, scored());
+                    if (!Selected && wave()) kept.load(m, l, o);
+                    multiplyValues(operands(), plan(), task(), 10 * wave(), bank, scores(), m, l, o, Results{banks[now()].discarded, true});
+                    if (!Selected && wave() + 1 < plan().waves()) kept.store(m, l, o);
+                    all.phase(now()).arrive(Values);
+                    put(frame.kept, parked(frame.kept) + 1u);
+                }
+            }
 #pragma unroll 1
             for (put(frame.row, 0u); now() < rows; put(frame.row, now() + 1u))
             {
-                const auto plan = [&] { // Eight numbers, cheaper to compute than to keep.
-                    AttentionPlan p(sparseArgs.attention, int(start() + now()), sparseArgs.groups);
-                    if constexpr (Block) planBlock(p, start(), rows);
-                    return p;
-                };
-                if ((Selected && (plan().position >= sparseArgs.admittedContext || plan().waves() != 1)) || plan().strip.pv > kValueBlocks) cuda_detail::invalidDeviceState();
-                if (b() < keyBlocks())
-                {
-                    auto &bank = *reinterpret_cast<cuda_detail::SparsePartitionScratch *>(storage);
-                    int *const slots = reinterpret_cast<int *>(storage + decode_flow::kSharedBytes) - 16;
-                    static_assert(sizeof(bank) + 64 <= decode_flow::kSharedBytes);
-#pragma unroll 1
-                    for (int w = 0; w < (Selected ? 1 : plan().waves()); ++w)
-                    {
-                        const unsigned tasks = plan().tasks(10 * w);
-#pragma unroll 1
-                        for (unsigned job = (b() + keyBlocks() - parked(frame.dealt)) % keyBlocks(); job < tasks; job += keyBlocks())
-                        {
-                            const unsigned task = plan().task(job, 10 * w);
-                            const int tile = task / plan().strip.groups;
-                            awaitRows(plan(), now(), tile * 16, 16);
-                            fetchRowSlots<Selected, Block>(plan().strip, Block ? rows : now(), plan().position, tile * 16, 16, banks[now()].shortlist, all.tag(now()), slots);
-                            stageKeys(sparseArgs.attention, all, slots[threadIdx.x & 15u], bank.keys[threadIdx.x >> 5]);
-                            __syncthreads();
-                            all.phase(now()).await(Heads, heads);
-                            multiplyKeys(operands(), plan().strip, task, bank, scores(), job, Results{banks[now()].discarded, true});
-                            all.phase(now()).arrive(Logits);
-                        }
-                        put(frame.dealt, (parked(frame.dealt) + plan().tasks(10 * w)) % keyBlocks());
-                        if (!Selected && w + 1 < plan().waves()) all.phase(now()).await(Values, unsigned(w + 1) * kValueBlocks); // The next wave overwrites these scores.
-                    }
-                }
-                else
-                {
-                    auto &bank = *reinterpret_cast<ValueBank *>(storage);
-                    const auto task = [&] { return b() - keyBlocks(); };
-                    const auto base = [&] { return Selected ? 0 : 10 * int(parked(frame.wave)); }; // A layer with a shortlist has one wave.
-                    float m = 0.f, l = 0.f, o[4] = {};
-                    put(frame.expected, 0u);
-                    if (!Selected) put(frame.wave, 0u);
-#pragma unroll 1
-                    for (;;)
-                    {
-                        awaitRows(plan(), now(), 0, plan().strip.live);
-                        if (task() < plan().strip.pv) stageValueRows<Selected, Block>(sparseArgs.attention, all, now(), plan(), task(), base(), bank);
-                        put(frame.expected, parked(frame.expected) + plan().tasks(base()));
-                        all.phase(now()).await(Logits, parked(frame.expected));
-                        if (task() < plan().strip.pv) multiplyValues(operands(), plan(), task(), base(), bank, scores(), m, l, o, Results{banks[now()].discarded, true});
-                        all.phase(now()).arrive(Values);
-                        if (Selected || base() + 10 >= plan().strip.per) break;
-                        put(frame.wave, parked(frame.wave) + 1u);
-                    }
-                }
+                const auto half = [&] { return turn(parked(frame.values) + rows * kValueBlocks + now() * halves); };
+                if (half() >= halves) continue;
+                const float2 rotation = outputRotation(operands(), plan().position, half());
+                all.phase(now()).await(Values, unsigned(plan().waves()) * plan().strip.pv);
+                mergeHalf(operands(), plan().chunks, half(), rotation);
+                all.phase(now()).arrive(Merged);
             }
-            if (b() < halves)
-#pragma unroll 1
-                for (unsigned r = 0; r < rows; ++r)
-                {
-                    const SparseAttentionArgs a = attentionOf(sparseArgs.attention, all[r]);
-                    AttentionPlan plan(a, int(start() + r), sparseArgs.groups);
-                    if constexpr (Block) planBlock(plan, start(), rows);
-                    const float2 rotation = outputRotation(a, plan.position, b());
-                    all.phase(r).await(Values, unsigned(Selected ? 1 : plan.waves()) * kValueBlocks);
-                    mergeHalf(a, plan.chunks, b(), rotation);
-                    all.phase(r).arrive(Merged);
-                }
         }
         else
         {
             if (const unsigned job = b() - roles().firstJob(); job < Jobs::kEnd) doBeside(job); // huge for output blocks in front of the first one
             // ---- low-rank output projection: one panel, all rows
-            const unsigned number = b() - roles().attention; // sixteen columns each
+            const unsigned number = b() - roles().attention, block = RowInputs::kOutputA + number / RowsSchedule::kHolders; // sixteen columns each
             held_panel::hold<2>(exact.outputA.codes + std::size_t(number) * held_panel::kBytes, held_panel::kRows, panel);
             const unsigned exponent = held_panel::factor<4096>(exact.outputA, 16u * number);
-#pragma unroll 1
-            for (unsigned r = 0; r < rows; ++r)
+            if (const unsigned r = number % RowsSchedule::kHolders; r < rows)
             {
                 all.phase(r).await(Merged, halves);
-                const float y = projectStoredRow(all[r].attention + (number >> 6) * 4096u, exponent, held_panel::kRows, panel); // the eight heads of this group
-                if (threadIdx.x < 16u) all[r].low[16u * number + threadIdx.x] = y;
-                all.phase(r).arrive(LowRank);
+                publishStoredInputs(all[r].attention + (number >> 6) * 4096u, exponent, table.inputs[r], block, all.tag(r), panel); // the eight heads of this group
             }
+            projectRows(all, block, held_panel::kRows, [](unsigned, const RowInputs::Arrival &) {},
+                [&](unsigned r, float y) { if (threadIdx.x < 16u) all[r].low[16u * number + threadIdx.x] = y; }, panel);
+            all.common().arrive(LowRank);
         }
         // ---- output projection
         if (const auto own = roles().outputColumns(b()); own.count)
@@ -801,19 +902,21 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
             if (b() < roles().attention) held_panel::hold<4>(codes, codeRows, panel);
             else held_panel::hold<8>(codes, codeRows, panel);
             const unsigned exponent = held_panel::factor<4096>(exact.outputB, own.first);
-#pragma unroll 1
-            for (unsigned r = 0; r < rows; ++r)
+            const unsigned block = RowInputs::kOutputB + own.first / 128u;
+            if (const unsigned r = RowsSchedule::outputProducer(roles(), b()); r < rows)
             {
-                all.phase(r).await(LowRank, kOutputBlocks);
-                const float y = projectStoredRow(all[r].low, exponent, codeRows, panel);
+                all.common().await(LowRank, kOutputBlocks);
+                publishStoredInputs(all[r].low, exponent, table.inputs[r], block, all.tag(r), panel);
+            }
+            projectRows(all, block, codeRows, [](unsigned, const RowInputs::Arrival &) {}, [&](unsigned r, float y) {
                 if (threadIdx.x < own.count)
                 {
                     const auto &to = all[r].outputSum;
                     all[r].output[column] = y;
                     if (to.endpoints) ::llaminar2::cuda::inline_rank_sum::send(to, column, y, ::llaminar2::cuda::inline_rank_sum::epochOf(to, column));
                 }
-                __syncthreads();
-            }
+            }, panel);
+            __syncthreads();
         }
         // ---- the ring, behind its last reader: every row is merged before LowRank
         if (!Block && b() == roles().firstJob() + Jobs::RawRing)

@@ -120,7 +120,7 @@ struct NativeAttentionRowsProgram::Impl
 };
 
 NativeAttentionRowsProgram NativeAttentionRowsProgram::prepare(DeviceId device, std::span<const NativeAttentionProgram> rows,
-    std::span<std::byte> saved, std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve)
+    decode_flow::PreAttentionRowInputs *inputs, std::span<std::byte> saved, std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve)
 {
     const auto count = static_cast<unsigned>(rows.size());
     if (!device.is_cuda() || !count || rows.size() > decode_flow::PreAttentionRowsSchedule::kMaxRows)
@@ -143,7 +143,7 @@ NativeAttentionRowsProgram NativeAttentionRowsProgram::prepare(DeviceId device, 
             throw std::invalid_argument("DeepSeek-V4 pre-attention rows: the bank for replaced state is too small, unaligned or the state cannot be copied");
         save.layer.saved = reinterpret_cast<std::uint8_t *>(saved.data());
     }
-    return NativeAttentionRowsProgram(std::make_shared<const Impl>(Impl{NativeAttentionRowsGrid::prepare(device, rows, workspaceGeneration, reserve), count, save, workspaceGeneration}));
+    return NativeAttentionRowsProgram(std::make_shared<const Impl>(Impl{NativeAttentionRowsGrid::prepare(device, rows, inputs, workspaceGeneration, reserve), count, save, workspaceGeneration}));
 }
 
 void NativeAttentionRowsProgram::record(void *stream, std::uint64_t workspaceGeneration) const

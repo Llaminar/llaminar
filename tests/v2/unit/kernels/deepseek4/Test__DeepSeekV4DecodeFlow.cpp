@@ -5,6 +5,7 @@
  * check the division of the grid for every size, not only for the cards of the development host.
  */
 #include "kernels/deepseek4/DeepSeekV4DecodeFlow.h"
+#include "kernels/deepseek4/DeepSeekV4RowsFlow.h"
 #include <algorithm>
 #include <gtest/gtest.h>
 #include <utility>
@@ -252,6 +253,32 @@ TEST(DeepSeekV4DecodeFlow, LaunchTagsSurviveTheWrap)
             finished = finishedAfter(tag);
         }
     }
+}
+
+/** @test Holders of a panel wait for the rounded inputs of every row. A row without a producer would stop the grid, and two producers would write the same bytes. */
+TEST(DeepSeekV4DecodeFlow, EveryRowOfTheOutputProjectionHasOneProducer)
+{
+    using Rows = PreAttentionRowsSchedule;
+    for (unsigned multiprocessors = 1; multiprocessors <= 200u; ++multiprocessors)
+        for (const unsigned indexHeads : {0u, 64u})
+        {
+            const auto s = PreAttentionSchedule::of(kResidents * multiprocessors, indexHeads);
+            if (!s.admits(32u)) continue;
+            std::vector<unsigned> producers(32u * Rows::kMaxRows, 0u);
+            for (unsigned b = 0; b < s.grid; ++b)
+            {
+                const auto own = s.outputColumns(b);
+                if (!own.count) continue;
+                ASSERT_EQ(own.first / 128u, (own.first + own.count - 1u) / 128u) << "a panel has one row of weight factors";
+                if (const unsigned r = Rows::outputProducer(s, b); r < Rows::kMaxRows) ++producers[own.first / 128u * Rows::kMaxRows + r];
+            }
+            EXPECT_TRUE(std::all_of(producers.begin(), producers.end(), [](unsigned n) { return n == 1u; })) << s.grid << " blocks, " << indexHeads << " index heads";
+        }
+    // The other matrices have whole groups of holders.
+    EXPECT_EQ(PreAttentionSchedule::kQueryAPanels, Rows::kHolders * (PreAttentionRowInputs::kRawKV - PreAttentionRowInputs::kQueryA));
+    EXPECT_EQ(PreAttentionSchedule::kRawPanels, Rows::kHolders * (PreAttentionRowInputs::kOutputA - PreAttentionRowInputs::kRawKV));
+    EXPECT_EQ(PreAttentionSchedule::kOutputBlocks, Rows::kHolders * (PreAttentionRowInputs::kOutputB - PreAttentionRowInputs::kOutputA));
+    EXPECT_EQ(PreAttentionRowInputs::kBlocks - PreAttentionRowInputs::kOutputB, 32u);
 }
 
 /** @test Packets are read with 64-bit loads and counters must not share a line: the layout is part of the protocol. */

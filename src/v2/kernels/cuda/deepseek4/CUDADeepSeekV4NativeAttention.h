@@ -145,9 +145,11 @@ namespace llaminar2::deepseek4::cuda
     public:
         /**
          * @param rows Sealed one-row dataflows at consecutive positions, with consecutive banks and buffers of their own.
+         * @param inputs One per row, cleared together with the banks.
          * @throws std::invalid_argument For rows of different layers, shared banks or buffers, or a device without a resident block for every job.
          */
-        [[nodiscard]] static NativeAttentionRowsGrid prepare(DeviceId device, std::span<const NativeAttentionProgram> rows, std::uint64_t workspaceGeneration,
+        [[nodiscard]] static NativeAttentionRowsGrid prepare(DeviceId device, std::span<const NativeAttentionProgram> rows,
+            decode_flow::PreAttentionRowInputs *inputs, std::uint64_t workspaceGeneration,
             NativeCoResidencyReservation reserve = NativeCoResidencyReservation::none(), PreAttentionRowsKind kind = PreAttentionRowsKind::Verifier);
         void record(void *stream, std::uint64_t workspaceGeneration) const;
     private:
@@ -169,12 +171,14 @@ namespace llaminar2::deepseek4::cuda
     public:
         /**
          * @param rows One sealed one-row dataflow per row at consecutive positions, each with the next bank of one array. They share the committed state of one layer.
+         * @param inputs See NativeAttentionRowsGrid::prepare().
          * @param saved Persistent device memory of rows[0].committedAttentionState().bytes(rows.size()), aligned to 16 bytes. Empty: nothing is
          *              kept, and no row may be rejected afterwards.
          * @throws std::invalid_argument For rows of different layers, more rows than the schedule has, or foreign memory.
          */
         [[nodiscard]] static NativeAttentionRowsProgram prepare(DeviceId device, std::span<const NativeAttentionProgram> rows,
-            std::span<std::byte> saved, std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve = NativeCoResidencyReservation::none());
+            decode_flow::PreAttentionRowInputs *inputs, std::span<std::byte> saved, std::uint64_t workspaceGeneration,
+            NativeCoResidencyReservation reserve = NativeCoResidencyReservation::none());
         /** @brief Record the save of the replaced state and the launch of all rows. */
         void record(void *stream, std::uint64_t workspaceGeneration) const;
         [[nodiscard]] unsigned rows() const noexcept;

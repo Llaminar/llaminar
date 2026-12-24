@@ -48,7 +48,7 @@ namespace
             requireRegion(!decodeRows_ || (decodeRows_->replaced && decodeRows_->registry &&
                 decodeRows_->byteOffset + decodeRows_->bytes <= decodeRows_->replaced->size_bytes() &&
                 decodeRows_->bankOffset + decodeRows_->bankBytes <= decodeRows_->replaced->size_bytes() &&
-                decodeRows_->bankBytes >= sizeof(decode_flow::PreAttentionBank) + 256u), "decode rows need their admitted memory for replaced state and the dataflow bank");
+                decodeRows_->bankBytes >= decode_flow::kPreRowBytes + 256u), "decode rows need their admitted memory for replaced state and the dataflow bank");
             // Reads of values that an earlier member writes are internal to the grid.
             GraphArenaDependencyTracker external;
             (void)external.observeStage(contract_);
@@ -216,13 +216,17 @@ namespace
             // One bank per row, because the rows of a launch run at the same time. The layers share them: their launches follow each other on
             // this stream. Cleared whole, like armDecodeFlowBank().
             const auto bankBytesOfRows = static_cast<std::size_t>(s.rows) * sizeof(decode_flow::PreAttentionBank);
-            requireRegion(decodeRows_->bankBytes >= bankBytesOfRows + 256u, "decode rows need one dataflow bank per row");
+            // The inputs begin behind the banks of the widest launch, because launches of different width share the banks.
+            const auto capacity = (decodeRows_->bankBytes - 256u) / decode_flow::kPreRowBytes;
+            requireRegion(capacity >= static_cast<std::size_t>(s.rows), "decode rows need one dataflow bank per row");
             replacedBase_ = decodeRows_->replaced->gpu_data_ptr();
             requireRegion(replacedBase_ != nullptr, "the memory of decode rows is not on the device");
             auto *const bankBytes = static_cast<std::byte *>(replacedBase_) + decodeRows_->bankOffset;
             auto *const flow = reinterpret_cast<decode_flow::PreAttentionBank *>(bankBytes + (256u - reinterpret_cast<std::uintptr_t>(bankBytes) % 256u) % 256u);
             auto *const backend = getBackendFor(device());
-            requireRegion(backend && backend->memset(flow, 0, bankBytesOfRows, device().ordinal, stream), "decode rows could not clear their dataflow banks");
+            auto *const inputs = reinterpret_cast<decode_flow::PreAttentionRowInputs *>(flow + capacity);
+            requireRegion(backend && backend->memset(flow, 0, bankBytesOfRows, device().ordinal, stream) &&
+                backend->memset(inputs, 0, static_cast<std::size_t>(s.rows) * sizeof(*inputs), device().ordinal, stream), "decode rows could not clear their dataflow banks");
             const auto heads = static_cast<std::size_t>(s.heads), dim = static_cast<std::size_t>(s.format.headDim);
             const auto access = s.ratio == 4 ? CompressedAccess::Selected : s.ratio ? CompressedAccess::All : CompressedAccess::None;
             std::vector<cuda::NativeAttentionProgram> rows;
@@ -266,7 +270,7 @@ namespace
                 last.raw = native.raw;
                 rows.push_back(cuda::NativeAttentionProgram::preparePreSum(device(), first, native, last, generation_, reserve, DecodeAttentionLayout::HopperFlow));
             }
-            rows_.emplace(cuda::NativeAttentionRowsProgram::prepare(device(), rows,
+            rows_.emplace(cuda::NativeAttentionRowsProgram::prepare(device(), rows, inputs,
                 std::span<std::byte>{static_cast<std::byte *>(replacedBase_) + decodeRows_->byteOffset, decodeRows_->bytes}, generation_, reserve));
             decodeRows_->registry->report(decodeRows_->layer, rows_->undo());
             if (auto tape = ingress_->priorTape(stream))

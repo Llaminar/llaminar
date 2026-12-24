@@ -115,8 +115,8 @@ public:
             postScratch_ = take(rows * decode_flow::kPostRowScratchBytes, 32u);
             // The banks need 256 bytes of alignment in memory, which the offset of a root does not give: one spare unit lets the stage align.
             postBanks_ = take((rows + 1u) * sizeof(decode_flow::PostAttentionBank), 256u);
-            // The first grid also computes its rows at the same time and needs one bank per row. 256 spare bytes for the same alignment.
-            preBank_ = take(rows * sizeof(decode_flow::PreAttentionBank) + 256u, 256u);
+            // The first grid also computes its rows at the same time: one bank per row, then the rounded inputs. 256 spare bytes for the same alignment.
+            preBank_ = take(rows * decode_flow::kPreRowBytes + 256u, 256u);
             add(root, 1, (end_ + sizeof(std::uint32_t) - 1u) / sizeof(std::uint32_t), BufferTensorType::INT32, BufferRole::INOUT);
         }
         if (std::ranges::any_of(target.layers, [](const auto &layer) { return layer.ratio == 4; }))

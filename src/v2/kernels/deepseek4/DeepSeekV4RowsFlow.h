@@ -65,6 +65,40 @@ namespace llaminar2::deepseek4::decode_flow
     struct PreAttentionRowsSchedule
     {
         static constexpr unsigned kMaxRows = PostAttentionRowsSchedule::kMaxRows;
+        static constexpr unsigned kHolders = 8; ///< Panels of sixteen columns under one row of weight factors. Each of their holders rounds another row.
+        static_assert(kMaxRows <= kHolders);
+
+        /** @return Which row the block with output columns PreAttentionSchedule::outputColumns(b) rounds for all holders under the same factors. kHolders or more: none. */
+        DSV4_ROWS_HD static unsigned outputProducer(const PreAttentionSchedule &s, unsigned b) noexcept
+        {
+            const unsigned first = s.outputColumns(b).first, block = first & ~127u, halves = 16u * s.attention; // Holders of half panels begin at this column.
+            if (b < s.attention) return (first - block) / 16u;
+            const unsigned from = halves > block ? halves : block;
+            return (from - block) / 16u + (first - from) / 8u;
+        }
     };
+
+    /**
+     * @brief The K = 4096 inputs of one row, rounded once for all blocks that multiply them.
+     *
+     * A row meets the weights as two E4M3 limbs times one power of two (CUDADeepSeekV4FlowPanel.cuh). They depend on the row and on the weight factors, which
+     * 128 neighbouring output columns share. One block writes them, and all holders of these columns read 8 KB instead of loading, scaling and rounding 16 KB
+     * each. The arrival carries the launch number, so the memory must be zero before the first launch, like a bank.
+     */
+    struct PreAttentionRowInputs
+    {
+        static constexpr unsigned kQueryA = 0, kRawKV = 8, kOutputA = 12, kOutputB = 44, kBlocks = 76; ///< First block of 128 columns of every matrix.
+        static constexpr unsigned kBytes = 8192;
+        struct alignas(128) Arrival
+        {
+            Packet scale;  ///< Power of two of the products. Published last.
+            float inverse; ///< Factor that normalized the hidden row.
+        };
+        Arrival arrival[kBlocks];
+        alignas(128) std::uint8_t limbs[kBlocks][kBytes]; ///< 32 bytes per thread: sixteen codes of the first limb, then of the second.
+    };
+    /** @brief Memory of one row. An allocation for R rows has R banks and then the inputs of R rows; narrower launches use the same places. */
+    inline constexpr std::size_t kPreRowBytes = sizeof(PreAttentionBank) + sizeof(PreAttentionRowInputs);
+    static_assert(sizeof(PreAttentionBank) % 128u == 0u);
 }
 #undef DSV4_ROWS_HD

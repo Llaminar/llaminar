@@ -140,7 +140,8 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
         }
     };
     DeviceBuffer<std::int32_t> positions(most);
-    DeviceBuffer<std::uint8_t> banks(most * sizeof(Bank));
+    DeviceBuffer<std::uint8_t> banks(most * sizeof(Bank)), inputs(most * sizeof(decode_flow::PreAttentionRowInputs));
+    auto *const rowInputs = reinterpret_cast<decode_flow::PreAttentionRowInputs *>(inputs.data);
     DeviceBuffer<std::uint8_t> ring(window * fmt.entryBytes());
 
     for (const int ratio : {0, 128, 4})
@@ -249,6 +250,7 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
                 llaminar2::NativeCoResidencyReservation::none(), DecodeAttentionLayout::HopperFlow));
         }
         upload(banks, std::vector<std::uint8_t>(banks.count, 0u));
+        upload(inputs, std::vector<std::uint8_t>(inputs.count, 0u));
         std::vector<std::unique_ptr<llaminar2::CUDAGraphCapture>> serial;
         for (unsigned r = 0; r < most; ++r)
         {
@@ -306,7 +308,7 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
             if (ratio) break; // A draft layer has a raw window only.
             SCOPED_TRACE(count);
             CUDA_OK(cudaStreamSynchronize(stream_));
-            const auto draft = backend::NativeAttentionRowsGrid::prepare(device, std::span(programs).first(count), generation,
+            const auto draft = backend::NativeAttentionRowsGrid::prepare(device, std::span(programs).first(count), rowInputs, generation,
                 llaminar2::NativeCoResidencyReservation::none(), backend::PreAttentionRowsKind::DraftBlock);
             llaminar2::CUDAGraphCapture block(stream_, ordinal);
             ASSERT_TRUE(block.beginCapture());
@@ -418,7 +420,7 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
         {
             SCOPED_TRACE(count);
             CUDA_OK(cudaStreamSynchronize(stream_));
-            const auto program = backend::NativeAttentionRowsProgram::prepare(device, std::span(programs).first(count),
+            const auto program = backend::NativeAttentionRowsProgram::prepare(device, std::span(programs).first(count), rowInputs,
                 std::span<std::byte>{reinterpret_cast<std::byte *>(saved.data), saved.count}, generation);
             ASSERT_EQ(program.rows(), count);
             llaminar2::CUDAGraphCapture grouped(stream_, ordinal);

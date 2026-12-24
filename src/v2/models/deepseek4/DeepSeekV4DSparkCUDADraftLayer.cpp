@@ -54,7 +54,7 @@ struct Shape
     [[nodiscard]] std::size_t partial() const { return deepSeekV4SparseAttentionPartialElements(heads, dim); }
 };
 
-constexpr const char *kPreBanks = "dspark_layer_pre_banks", *kPostBanks = "dspark_layer_post_banks", *kPartial = "dspark_layer_partial",
+constexpr const char *kPreBanks = "dspark_layer_pre_banks", *kPreInputs = "dspark_layer_pre_banks_inputs", *kPostBanks = "dspark_layer_post_banks", *kPartial = "dspark_layer_partial",
                      *kPostScratch = "dspark_layer_post_scratch", *kLogits = "dspark_layer_logits";
 std::string argumentsOf(std::size_t layer) { return "dspark_layer_arguments_" + std::to_string(layer); }
 std::string expertsOf(std::size_t layer) { return "dspark_layer_experts_" + std::to_string(layer); }
@@ -284,7 +284,7 @@ private:
                 DecodeAttentionLayout::HopperFlow));
         }
         if (recurrent()) step_.emplace(std::move(rows.front()));
-        else pre_.emplace(cuda::NativeAttentionRowsGrid::prepare(device(), rows, generation_, NativeCoResidencyReservation::none(), cuda::PreAttentionRowsKind::DraftBlock));
+        else pre_.emplace(cuda::NativeAttentionRowsGrid::prepare(device(), rows, clearedBanks<decode_flow::PreAttentionRowInputs>(kPreInputs, s.rows, stream), generation_, NativeCoResidencyReservation::none(), cuda::PreAttentionRowsKind::DraftBlock));
     }
 
     /** @return The device table of this participant's part of the experts of this layer, uploaded once per workspace. */
@@ -402,6 +402,7 @@ WorkspaceRequirements DSparkCUDADraftLayer::quoteWorkspace(const DeepSeekV4Draft
     using L = WorkspaceContentLifetime;
     // Banks carry the number of their last launch, so no other graph may write there. The layers run one after the other and share them.
     add(kPreBanks, s.rows * sizeof(decode_flow::PreAttentionBank), L::SerialGraphFamily);
+    if (m.method() != DrafterMethod::LearnedNextN) add(kPreInputs, s.rows * sizeof(decode_flow::PreAttentionRowInputs), L::SerialGraphFamily);
     add(kPostBanks, s.rows * sizeof(decode_flow::PostAttentionBank), L::SerialGraphFamily);
     add(argumentsOf(layer), cuda::PackedDecodePostAttentionRowsProgram::tableBytes(unsigned(s.rows)), L::SerialGraphFamily);
     add(expertsOf(layer), s.experts * sizeof(DeviceMoEExpertDescriptor), L::SerialGraphFamily);
