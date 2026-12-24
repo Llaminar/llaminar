@@ -50,15 +50,18 @@ Target for every row: the new system, and the other paths deleted (design
 
 | Evidence | Result |
 |---|---|
-| Complete Unit suite and complete device-free `ProductionTestPreflight` | Pass (1,191 and 2,622 tests) on the change that put every server behind one session interface |
-| Real models: tokens and logit digests of every request equal its run alone, grouped, from cached prefixes in RAM and on disk, and after a suspension | Qwen2.5-0.5B Q4_0 and Q4_K_M, Qwen3.5-4B Q8_0, Qwen3.5-35B-A3B UD-IQ2_XXS (no suspension) |
+| Complete Unit suite and complete device-free `ProductionTestPreflight` | Pass (1,191 and 2,624 tests) at `cbd9a3889` |
+| Real models: tokens and logit digests of every request equal its run alone, grouped, from cached prefixes in RAM and on disk, and after a suspension | Qwen2.5-0.5B Q4_0 and Q4_K_M, Qwen3.5-4B Q8_0, Qwen3.5-35B-A3B UD-IQ2_XXS (no suspension). Again at `cbd9a3889` |
 | `fp16`, `q8_1`, `tq4` and `tq`: logits of the pool equal those of the same codec in a ring cache, and a full pool changes nothing | Qwen2.5-0.5B Q4_0; Qwen3.5-4B Q8_0 for `fp16` and `q8_1`. Hybrid models refuse `tq4` and `tq` |
 | FP32 weights: logits of a request do not depend on the requests decoded beside it | Qwen2.5-0.5B, widened from FP16 |
-| With MTP, against MTP off as well | Qwen3.5-0.8B Q8_0 (`fp32`, `q16_1`, `q8_1`); Qwen3.6-35B-A3B UD-IQ2_XXS (no disk tier, no suspension) |
-| Server killed and started again with the same store | Prompts come back from disk |
+| With MTP, against MTP off as well | Qwen3.5-0.8B Q8_0 (`fp32`, `q16_1`, `q8_1`); Qwen3.6-35B-A3B UD-IQ2_XXS (`q16_1`). Both also from disk and after a suspension |
+| Models with their own state, images, `benchmark`: small generated models with the real graph and kernels | Qwen4exp, DeepSeek-V4, NemoChonk: 22 tests |
+| Server killed and started again with the same store | Prompts come back from disk with equal answers: Qwen2.5-0.5B, and Qwen3.5-0.8B with MTP |
+| Eight clients on a pool that is too small, with and without the disk tier (Qwen2.5-0.5B) | Two suspensions, equal answers |
 | Server E2E suite, `--parallel 4` | Hybrid (Qwen3.5-4B) and dense (Qwen2.5-3B, one line of its chat template corrected): all 44 checks. With MTP (Qwen3.5-0.8B): 43 of 44; the model answers one of four tool requests in text, also without MTP |
 | Server with two MPI ranks on one CPU node, on the old path: ten requests at once, an abandoned stream, 45 requests at once | Output equals each request alone; the rank keeps serving; 34 answers and 11 times 503 |
 | Throughput with 1 to 16 clients at `209ba82e1`, against the pool as it was at `e2c1079ed` (llama-benchy, Qwen2.5-0.5B) | 0.98 to 1.02 times the output rate, lower median time to first token at every level |
+| The same at `3d309b416` (grouped rows computed as if alone), against the commit before it | 1.00 to 1.01 times the output rate with one client, 1.09 to 1.23 times with 2 to 16 |
 
 Not run for case 1, and needed to close it (design §15): x86, native NUMA and
 more than one socket, frozen-history KLD panels, and Release measurements on a
@@ -68,7 +71,7 @@ processes that this container cannot provide.
 ### Known gaps of case 1
 
 - An MTP step runs one verifier forward per request, not one grouped forward
-  over the rows of all requests (`AGENTS.md`, maxim 21).
+  over the rows of all requests (design §8.5).
 - The graph of a serving forward is rebuilt at every step.
 - Encoding an image on the host stops the other requests while it runs.
 - For models whose wide projections stay in floating point it is not proved
@@ -89,7 +92,7 @@ Rules for every step:
 |---|---|---|
 | 0 | These documents | Done |
 | 1 | The decided flag surface on case 1 | Done, except two defaults: `--prefix-cache-storage device` waits for step 8, the VRAM budget for step 5 |
-| 2 | The pool correct on a real model, case 1 complete | Done but for the runs named in §1 |
+| 2 | The pool correct on a real model, case 1 complete | Done but for the runs and gaps named in §1 |
 | 3 | Every CPU codec on the pool | Done, except the fixed arithmetic order below |
 | 4 | Hybrid, MTP and MoE state on the new system (CPU); case 2 | Done |
 | 5 | The pool on CUDA and ROCm | Not started |
@@ -98,8 +101,8 @@ Rules for every step:
 | 8 | Cutover: §3 emptied, defaults switched | Not started |
 | 9 | Qualification and economy | Not started |
 
-Order: steps 5 and 6 are next and need the hardware named there. Step 8 follows
-them.
+Order: the gaps of case 1 that need no other hardware are next. Steps 5 and 6
+follow and need the hardware named there, then step 8.
 
 ### Step 3: every CPU codec on the pool
 
@@ -213,14 +216,14 @@ Old system:
 | `SingleRequestSession` | Cases 3–5, and case 6 on their runners | 8 |
 | `prefill`, `decodeStep`, `forceDecodeToken` as a request path | `SingleRequestSession`, and `InferenceRunnerAdapter` (`benchmark` on cases 3–5) | 8 |
 | `prefillBatch`, `decodeStepBatch`, and what sizes them: `MTPRuntimeConfig::max_request_batch` and the fixed-group use of `batch_size` | `InferenceRunnerAdapter` (`benchmark` on cases 3–5), planners, MTP request-batch scheduler | 8 |
-| Ring KV caches: `kernels/cpu/*RingKVCache*`, `kernels/cuda/kvcache/*`, `kernels/rocm/kvcache/*` | Every case but 1 | 4 for CPU serving, 5 for GPU, 8 for the rest |
-| Prefix storage that owns copies: `RamPrefixStorageBackend`, `DeviceHotPrefixStorageBackend`, `DiskPrefixStorageBackend`, `PrefixHostArena`, and copy-per-hit restore | Every case but 1 | 8. The index contract stays (design §7.1). |
+| Ring KV caches: `kernels/cpu/*RingKVCache*`, `kernels/cuda/kvcache/*`, `kernels/rocm/kvcache/*` | Cases 3–5, and cases 6 and 7 on their runners | 5 for GPU, 8 for the rest |
+| Prefix storage that owns copies: `RamPrefixStorageBackend`, `DeviceHotPrefixStorageBackend`, `DiskPrefixStorageBackend`, `PrefixHostArena`, and copy-per-hit restore | Cases 3–5 | 8. The index contract stays (design §7.1). |
 
 Added by this PR as a transition:
 
 | Piece | Still used by | Deleted in |
 |---|---|---|
-| Choosing between pool and ring (`PackedCPUServingSelection.h`) and the branches that follow it in the orchestrators, `QwenGraphBase`, `AttentionComputeStage` and `OrchestrationRunner` | Case 1 against the rest | 8 |
+| Choosing between pool and ring (`PackedCPUServingSelection.h`) and the branches that follow it in the orchestrators, `QwenGraphBase`, `AttentionComputeStage` and `OrchestrationRunner` | One CPU participant against the rest | 8 |
 | Serving virtuals with a base body in `IInferenceRunner` and `IOrchestrationRunner` | Runners that do not serve on the new system | 8 |
 
 Added by this PR and used by no production code:
