@@ -145,4 +145,10 @@ decode_flow::ExactMatrix DrafterHalves::matrix(std::size_t stage, DrafterHalfPla
     const auto *const base = data(stage, which);
     return {base, base + L::plane(which).codes};
 }
+
+std::shared_ptr<const SharedFP8PreparedOwner> DrafterHalves::shared(std::size_t stage) const
+{
+    const auto plane = [&](P which) { return std::span<const unsigned char>{data(stage, which), L::plane(which).bytes()}; };
+    return std::make_shared<const SharedFP8PreparedOwner>(SharedFP8PreparedOwner::bind(plane(P::SharedGateUp), plane(P::SharedDown), pool_));
+}
 } // namespace llaminar2::deepseek4

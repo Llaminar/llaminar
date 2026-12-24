@@ -28,6 +28,9 @@ namespace llaminar2::deepseek4
             return InlineSum(dynamic_cast<ILocalTPContext *>(p.tp_ctx), p.sideband_device_index);
         }
 
+        /** @return The endpoint of participant @p participant for kernels that no TPAllreduceStage stands between. */
+        static InlineSum between(ILocalTPContext &tp, int participant) { return InlineSum(&tp, participant); }
+
         /** @brief Resolve the prepared endpoint. The communicator must already own its inbox storage. */
         [[nodiscard]] PeerPushBinding bind(DeviceId device) const
         {

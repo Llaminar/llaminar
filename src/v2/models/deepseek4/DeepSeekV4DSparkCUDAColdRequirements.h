@@ -47,14 +47,17 @@ public:
      * @param compact Separate immutable draft and target support capacities.
      * @param depth Resolved depth policy; every retained selector is captured with it.
      * @param members Participants of the target's local tensor-parallel domain; 1 for a whole target.
-     * @details The drafter, the target banks and every decision are complete on each member. Only the
-     * verifier's attention heads follow the shard, and all members of the domain hold equal shares.
+     * @param rows Whether the verifier runs its rows as ordinary decode rows.
+     * @param member Index of this participant in that domain.
+     * @details The target banks and every decision are complete on each member. The verifier's attention heads follow the shard, and all
+     * members hold equal shares. Beside decode rows a BF16 DSpark drafter of two members is split, too (DeepSeekV4DSparkCUDADraftLayer.h):
+     * weights().half() tells it, and the draft graph follows the loaded halves. Any other drafter is complete on each member.
      */
     [[nodiscard]] static std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements> declare(ModelLoader &loader,
         const PlanningModelMetadata &target, PhysicalMemoryAllocatorIdentity participant,
         int contextLimit, int targetRows, DSparkCUDACompactEnvelope compact,
         DSparkVerificationDepthMode depth = DSparkVerificationDepthMode::Fixed, int members = 1,
-        DeepSeekV4VerifierRows rows = DeepSeekV4VerifierRows::TentativeBanks);
+        DeepSeekV4VerifierRows rows = DeepSeekV4VerifierRows::TentativeBanks, int member = 0);
 
     /** @return Participants of the target's local tensor-parallel domain; 1 for a whole target. */
     [[nodiscard]] int members() const noexcept { return members_; }

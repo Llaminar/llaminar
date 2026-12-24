@@ -9,6 +9,8 @@
 #include "DeepSeekV4DSparkCUDACommittedContext.h"
 #include "DeepSeekV4DSparkCUDAControl.h"
 #include "DeepSeekV4DSparkCUDADraftGraph.h"
+#include "DeepSeekV4DSparkCUDADraftLayer.h"
+#include "backends/cuda/CUDAHardwareMetadata.h"
 #include "DeepSeekV4DSparkCUDAQKVWave.h"
 #include "DeepSeekV4DSparkCUDADraftPost.h"
 #include "DeepSeekV4DSparkCUDAMarkovStage.h"
@@ -25,6 +27,7 @@
 
 #include <algorithm>
 #include <array>
+#include <optional>
 #include <tuple>
 
 namespace llaminar2
@@ -34,7 +37,7 @@ namespace deepseek4
 std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements> DeepSeekV4DSparkCUDAColdRequirements::declare(
     ModelLoader &loader, const PlanningModelMetadata &target, PhysicalMemoryAllocatorIdentity participant,
     int contextLimit, int targetRows, DSparkCUDACompactEnvelope compact, DSparkVerificationDepthMode depth, int members,
-    DeepSeekV4VerifierRows rows)
+    DeepSeekV4VerifierRows rows, int member)
 {
     target.requireOriginalDrafterPair(loader);
     const DeepSeekV4Config model(loader.getModel());
@@ -58,6 +61,12 @@ std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements> DeepSeekV4DSparkCUDA
                 activations.push_back(entry);
     };
     const bool nextn = manifest.method() == DrafterMethod::LearnedNextN;
+    std::optional<unsigned> half;
+#ifdef HAVE_CUDA
+    if (const auto &hardware = cudaHardwareMetadata().at(participant.device.ordinal); !nextn && members == 2 && rows == DeepSeekV4VerifierRows::DecodeRows &&
+        DSparkCUDADraftLayer::admits(manifest) && decode_flow::admitsDevice(hardware.sm_major, hardware.sm_minor, hardware.sm_count))
+        half = static_cast<unsigned>(member);
+#endif
     // The packed drafter ring is a dedicated root. DSpark also tapes HC means; NextN reads the target's final residual.
     if (!nextn) append(std::array{DeepSeekV4Graph::declareCUDAPrefillHCTape(manifest, participant.device)});
     append(std::array{DSparkCUDACommittedContext::declareRing(manifest, participant.device)});
@@ -112,6 +121,11 @@ std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements> DeepSeekV4DSparkCUDA
     std::vector<WorkspaceRequirements> participants;
     for (std::size_t layer = 0; layer < manifest.stages(); ++layer)
     {
+        if (half)
+        {
+            participants.push_back(DSparkCUDADraftLayer::quoteWorkspace(manifest, layer));
+            continue;
+        }
         participants.push_back(DSparkCUDAQKVWave::quoteWorkspace(manifest, layer));
         participants.push_back(DSparkCUDADraftPost::quoteWorkspace(manifest, layer));
     }
@@ -131,7 +145,7 @@ std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements> DeepSeekV4DSparkCUDA
     if (!workspace.valid())
         throw std::invalid_argument("DeepSeek-V4 DSpark CUDA workspace family: " + workspace.error);
 
-    auto weights = DrafterPairedWeightRequirements::declare(loader, participant.device);
+    auto weights = DrafterPairedWeightRequirements::declare(loader, participant.device, half);
     return std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements>(new DeepSeekV4DSparkCUDAColdRequirements(
         participant, std::move(weights), std::move(activations), activationBytes, std::move(workspace), std::move(verifier), contextLimit, depth, members));
 }
@@ -160,7 +174,7 @@ void DeepSeekV4DSparkCUDAColdRequirements::requireOriginal(const ModelMemoryProf
         !input.owns_embedding || input.ordinary_terminal_projection.hasExplicitRows() ||
         input.batch_size != 1 || input.total_shards != members_ || input.concurrent_workspace_owners != 1 ||
         input.cpu_serial_expert_storage || input.weight_residency.selectsRoutedExperts() != (members_ > 1) ||
-        !originalLifetime ||
+        !originalLifetime || (weights_.half() && static_cast<int>(*weights_.half()) != input.shard_index) ||
         input.mtp_enabled)
         throw std::invalid_argument("DeepSeek-V4 DSpark CUDA cold plan does not match the original continuation or its tensor-parallel share");
 }

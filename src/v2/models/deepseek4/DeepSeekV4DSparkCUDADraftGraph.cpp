@@ -8,12 +8,14 @@
 #include "DeepSeekV4DSparkCUDADraftGraph.h"
 #include "DeepSeekV4DSparkCUDABlockAttention.h"
 #include "DeepSeekV4DSparkCUDADraftIngress.h"
+#include "DeepSeekV4DSparkCUDADraftLayer.h"
 #include "DeepSeekV4DSparkCUDADraftPost.h"
 #include "DeepSeekV4DSparkCUDAMarkovStage.h"
 #include "DeepSeekV4DSparkCUDAQKVWave.h"
 #include "DeepSeekV4PreparedDrafter.h"
 #include "backends/NativeContextPreparation.h"
 #include "execution/compute_stages/stages/GEMMStage.h"
+#include "execution/compute_stages/stages/TPAllreduceStage.h"
 #include "execution/compute_stages/stages/deepseek4/DeepSeekV4PrimitiveStage.h"
 #include "execution/local_execution/graph/ComputeGraph.h"
 #include "memory/BufferArena.h"
@@ -70,7 +72,7 @@ std::vector<GraphArenaStorageEntry> DSparkCUDADraftGraph::declareActivations(
 }
 
 ComputeGraph DSparkCUDADraftGraph::buildGreedy(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
-    const FrozenModelWeightSet &target, BufferArena &arena, const IKVCache &cache)
+    const FrozenModelWeightSet &target, BufferArena &arena, const IKVCache &cache, DraftTensorParallel split)
 {
     verify(owner && owner->device().is_cuda() && arena.isAllocated(), "missing materialized original CUDA pair");
     const auto device = owner->device();
@@ -110,9 +112,16 @@ ComputeGraph DSparkCUDADraftGraph::buildGreedy(std::shared_ptr<const DeepSeekV4P
         previous = name;
     };
     append("dspark.draft.ingress", DSparkCUDADraftIngress::makeStage(owner, target, arena, cache));
+    const bool halves = owner->halves() != nullptr;
+    verify(!halves || split.communicator, "a split drafter needs the communicator of its participants");
     for (std::size_t layer = 0; layer < m.stages(); ++layer)
     {
         const auto prefix = "dspark.draft." + std::to_string(layer);
+        if (halves)
+        {
+            append(prefix, DSparkCUDADraftLayer::makeStage(owner, arena, layer, InlineSum::between(*split.communicator, split.participant)));
+            continue;
+        }
         append(prefix + ".qkv", DSparkCUDAQKVWave::makeStage(owner, arena, layer));
         append(prefix + ".attention", DSparkCUDABlockAttention::makeStage(owner, arena, layer));
         append(prefix + ".post", DSparkCUDADraftPost::makeStage(owner, arena, layer));
@@ -122,6 +131,24 @@ ComputeGraph DSparkCUDADraftGraph::buildGreedy(std::shared_ptr<const DeepSeekV4P
     const auto gain = [&](G role) { return ImmutableWeightBinding(w(role)); };
     const int rows = m.blockSize(), hidden = m.hidden();
     const auto trunk = f(B::DSPARK_TRUNK);
+    if (halves)
+    {
+        // No layer reads the FFN partial of the last one. It has a sum of its own like the last target layer, and then completes the streams.
+        const auto combined = f(B::DSPARK_COMBINED);
+        TPAllreduceStage::Params sum;
+        sum.device_id = device;
+        sum.tp_ctx = split.communicator;
+        sum.tensor = combined.tensor;
+        sum.count = static_cast<std::size_t>(rows) * hidden;
+        sum.stage_name = "dspark.draft.ffn_sum";
+        sum.precision = "fp32";
+        sum.arithmetic_policy = TPAllreduceArithmeticPolicy::CanonicalRankOrder;
+        sum.tensor_buffer_id = B::DSPARK_COMBINED;
+        sum.sideband_device_index = split.participant;
+        append(sum.stage_name, std::make_unique<TPAllreduceStage>(sum));
+        append("dspark.draft.streams", std::make_unique<Ops>(Ops::Params{.device_id = device, .rows = {rows, std::nullopt},
+            .operation = Ops::HCWrite{g.hc, hidden, combined, f(B::DSPARK_HC_POST), f(B::DSPARK_HC_COMB), trunk, trunk}}));
+    }
     // The head uses only HC logits. Give it the exact whole-width view of the
     // first M*HC cells, separate from the per-layer, wider mixer publication.
     const auto mixes = f(B::DSPARK_HEAD_MIX);

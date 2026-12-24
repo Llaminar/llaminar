@@ -8,6 +8,7 @@
 #pragma once
 
 #include "kernels/deepseek4/DeepSeekV4DrafterHalfPlanes.h"
+#include "kernels/deepseek4/DeepSeekV4SharedFP8PreparedPlanes.h"
 #include "loaders/GPUVramPreflight.h"
 
 #include <cstddef>
@@ -53,6 +54,8 @@ public:
     [[nodiscard]] const std::uint8_t *data(std::size_t stage, DrafterHalfPlane which) const;
     /** @return Operand of the pre-attention dataflow. Not for the shared expert. */
     [[nodiscard]] decode_flow::ExactMatrix matrix(std::size_t stage, DrafterHalfPlane which) const;
+    /** @return The shared expert as the post-attention dataflow binds it. It keeps the pool alive. */
+    [[nodiscard]] std::shared_ptr<const SharedFP8PreparedOwner> shared(std::size_t stage) const;
 
 private:
     DrafterHalves(std::shared_ptr<LoadOrchestrator> pool, int device, unsigned half) : pool_(std::move(pool)), device_(device), half_(half) {}

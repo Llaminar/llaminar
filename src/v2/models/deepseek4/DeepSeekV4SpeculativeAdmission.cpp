@@ -36,7 +36,7 @@ void declareSpeculativeMemory(ModelLoader &loader, const PlanningModelMetadata &
                 ? DSparkVerificationDepthMode::ConfidenceCost : DSparkVerificationDepthMode::Fixed, members,
             // In the arithmetic family of the decode dataflow the verifier rows are ordinary decode rows (DeepSeekV4VerifierUndo.h).
             requiresGroupedRoutedPrefillWorkspace(participant.deepseek_v4_resolved_routed_prefill_arithmetic)
-                ? DeepSeekV4VerifierRows::DecodeRows : DeepSeekV4VerifierRows::TentativeBanks);
+                ? DeepSeekV4VerifierRows::DecodeRows : DeepSeekV4VerifierRows::TentativeBanks, participant.shard_index);
     if (members > 1)
     {
         // The drafter reads whole vocabulary tables. The mirrored head is already part of a GPU domain;
