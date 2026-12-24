@@ -12,8 +12,14 @@
 #include "kernels/rocm/moe/ROCmMoEKernel.h"
 #endif
 #include "MoERoutingStage.h"
+#include "../../../collective/ITPContext.h"
 #include "../../../memory/CPURouterQ8StorageLayout.h"
 #include "../../../kernels/cpu/moe/CPUMoEKernel.h"
+#include "../../../kernels/cpu/primitives/GPUAlignedExpertQ8Primitives.h"
+#include "../../../kernels/cpu/primitives/SoftmaxPrimitives_New.h"
+#include "../../../kernels/cpu/primitives/VectorPrimitives.h"
+#include "../../../models/qwen4exp/Qwen4ExpSequenceParallelHCPolicy.h"
+#include "../../../utils/OpenMPUtils.h"
 #include "../../../execution/local_execution/graph/GraphCaptureGuard.h"
 #include "MoEDeviceRebalanceStage.h"
 #include "../../../kernels/KernelFactory.h"
@@ -25,14 +31,20 @@
 #include "../../../tensors/Tensors.h"
 #include "../../../transfer/TransferEngine.h"
 #include "../../../utils/Assertions.h"
+#include "../../../utils/CPUFeatures.h"
 #include "../../../utils/DebugEnv.h"
 #include "../../../utils/Logger.h"
 #include "../../../utils/PerfStatsCollector.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
+#include <numeric>
 #include <sstream>
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+#include <immintrin.h>
+#endif
 
 namespace llaminar2
 {
@@ -85,6 +97,260 @@ namespace llaminar2
             return false;
 #endif
         }
+
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+        /// Exact 16->8->4->2->1 SIMD horizontal binary-tree reduction for 4 columns
+        /// simultaneously (0-ULP bit-identical to device_fp32_contract::add).
+        static inline __m128 hsum16x4ExactTreeAVX512(
+            __m512 v0, __m512 v1, __m512 v2, __m512 v3) noexcept
+        {
+            const __m256 a0 = _mm256_add_ps(_mm512_castps512_ps256(v0), _mm512_extractf32x8_ps(v0, 1));
+            const __m256 a1 = _mm256_add_ps(_mm512_castps512_ps256(v1), _mm512_extractf32x8_ps(v1, 1));
+            const __m256 a2 = _mm256_add_ps(_mm512_castps512_ps256(v2), _mm512_extractf32x8_ps(v2, 1));
+            const __m256 a3 = _mm256_add_ps(_mm512_castps512_ps256(v3), _mm512_extractf32x8_ps(v3, 1));
+            __m128 b0 = _mm_add_ps(_mm256_castps256_ps128(a0), _mm256_extractf128_ps(a0, 1));
+            __m128 b1 = _mm_add_ps(_mm256_castps256_ps128(a1), _mm256_extractf128_ps(a1, 1));
+            __m128 b2 = _mm_add_ps(_mm256_castps256_ps128(a2), _mm256_extractf128_ps(a2, 1));
+            __m128 b3 = _mm_add_ps(_mm256_castps256_ps128(a3), _mm256_extractf128_ps(a3, 1));
+            _MM_TRANSPOSE4_PS(b0, b1, b2, b3);
+            return _mm_add_ps(_mm_add_ps(b0, b2), _mm_add_ps(b1, b3));
+        }
+
+        /**
+         * @brief Single-team L1d-resident Sequence-Parallel CPU prefill router.
+         *
+         * Fuses all four CPU routing phases into ONE barrier-free OMP_WORKSHARE_REGION:
+         *   1. Single-pass Q8_1 quantization of all `seq_len` hidden rows into `q8_dst`
+         *      (owned rows are quantized right before packing `a_panel`, so each 8 KiB
+         *      hidden row is read from L3/DRAM once and reused hot in L1d).
+         *   2. Zero-heap 4x4 AVX-512 exact 256-lane binary-tree FP16/BF16 gate matmul
+         *      using a 32 KiB stack `a_panel` and 4 KiB L1d `fold_stack` (eliminating
+         *      the 64 KiB fold_stack L1d thrash, 4K/8K aliasing, redundant HalfRNE
+         *      repacking, and tail-row pass).
+         *   3. Immediate L1d-hot `softmax_row_fp32` + `partial_sort` top-k + normalization
+         *      and route packing directly from each tile's 4xN stack logits buffer.
+         *
+         * Strictly 0-ULP bit-identical to CPUMoEKernel::routePrepared + quantizeRouterQ8Rows.
+         */
+        template <TensorType WeightType, bool HalfRNE>
+        void runFusedSPRouterAVX512(
+            const float *hidden,
+            const uint16_t *gate_u16,
+            Q8_1Block *q8_dst,
+            float *packed_all,
+            float *snapshot_logits_out,
+            int seq_len,
+            int row_start,
+            int row_count,
+            int d_model,
+            int num_experts,
+            int top_k,
+            bool norm_topk_prob)
+        {
+            static_assert(WeightType == TensorType::FP16 || WeightType == TensorType::BF16);
+            constexpr int kLanes = 256;
+            constexpr int kMaxKSteps = 16;       // d_model <= 4096
+            constexpr int kMaxStackExperts = 512;
+            static constexpr int kTreeOrder16[16] = {
+                0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
+
+            const int k_steps = d_model / kLanes;
+            const int blocks_per_row = d_model / Q8_1Block::BLOCK_SIZE;
+            const size_t k_stride = static_cast<size_t>(d_model);
+            const size_t packed_width = static_cast<size_t>(top_k) * 2u;
+            const int m_tiles = (row_count + 3) / 4;
+            const int non_owned_rows = seq_len - row_count;
+
+            auto quantize_row = [&](int global_row) __attribute__((always_inline))
+            {
+                const float *row_src = hidden + static_cast<size_t>(global_row) * k_stride;
+                Q8_1Block *row_q8 = q8_dst + static_cast<size_t>(global_row) * static_cast<size_t>(blocks_per_row);
+                for (int blk = 0; blk < blocks_per_row; blk += 2)
+                {
+                    cpu::gpu_aligned_expert_q8::quantizeTwoBlocks(
+                        row_src + static_cast<size_t>(blk) * Q8_1Block::BLOCK_SIZE,
+                        row_q8[blk],
+                        row_q8[blk + 1]);
+                }
+            };
+
+            auto team_work = [&]()
+            {
+                // Phase 1a (nowait): Quantize rows owned by peer TP ranks into q8_dst.
+#pragma omp for schedule(static) nowait
+                for (int i = 0; i < non_owned_rows; ++i)
+                {
+                    const int global_row = (i < row_start) ? i : (i + row_count);
+                    quantize_row(global_row);
+                }
+
+                // Phase 1b + 2 + 3: Per 4-row tile, quantize owned rows -> pack L2-hot a_panel
+                // -> exact 256-lane 4x4 matmul -> L1d-hot softmax + top-k + pack routes.
+                alignas(64) float a_panel[16 * kMaxKSteps * 64];
+                alignas(64) float fold_stack[4][4][4][16];
+                alignas(64) float tile_logits[4][kMaxStackExperts];
+                int expert_order[kMaxStackExperts];
+
+#pragma omp for schedule(static)
+                for (int mt = 0; mt < m_tiles; ++mt)
+                {
+                    const int r0 = mt * 4;
+                    const int live = std::min(4, row_count - r0);
+
+                    for (int r = 0; r < live; ++r)
+                        quantize_row(row_start + r0 + r);
+
+                    for (int step_idx = 0; step_idx < 16; ++step_idx)
+                    {
+                        const int lane_offset = kTreeOrder16[step_idx] * 16;
+                        for (int step = 0; step < k_steps; ++step)
+                        {
+                            const size_t off =
+                                static_cast<size_t>(lane_offset) + static_cast<size_t>(step) * kLanes;
+                            float *dst =
+                                a_panel + (static_cast<size_t>(step_idx) * static_cast<size_t>(k_steps) +
+                                           static_cast<size_t>(step)) * 64u;
+                            for (int r = 0; r < live; ++r)
+                            {
+                                __m512 v = _mm512_loadu_ps(
+                                    hidden + static_cast<size_t>(row_start + r0 + r) * k_stride + off);
+                                if constexpr (HalfRNE)
+                                {
+                                    v = _mm512_cvtph_ps(
+                                        _mm512_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+                                }
+                                _mm512_store_ps(dst + r * 16, v);
+                            }
+                            for (int r = live; r < 4; ++r)
+                                _mm512_store_ps(dst + r * 16, _mm512_setzero_ps());
+                        }
+                    }
+
+                    for (int col0 = 0; col0 < num_experts; col0 += 4)
+                    {
+                        const uint16_t *b0 = gate_u16 + static_cast<size_t>(col0 + 0) * k_stride;
+                        const uint16_t *b1 = gate_u16 + static_cast<size_t>(col0 + 1) * k_stride;
+                        const uint16_t *b2 = gate_u16 + static_cast<size_t>(col0 + 2) * k_stride;
+                        const uint16_t *b3 = gate_u16 + static_cast<size_t>(col0 + 3) * k_stride;
+                        const uint16_t *bs[4] = {b0, b1, b2, b3};
+
+                        for (int step_idx = 0; step_idx < 16; ++step_idx)
+                        {
+                            const int lane_offset = kTreeOrder16[step_idx] * 16;
+                            const int fold_levels = __builtin_ctz(~static_cast<unsigned>(step_idx));
+                            const float *ap_s =
+                                a_panel + static_cast<size_t>(step_idx) * static_cast<size_t>(k_steps) * 64u;
+
+                            __m512 acc[4][4];
+#pragma GCC unroll 4
+                            for (int r = 0; r < 4; ++r)
+#pragma GCC unroll 4
+                                for (int c = 0; c < 4; ++c)
+                                    acc[r][c] = _mm512_setzero_ps();
+
+                            for (int step = 0; step < k_steps; ++step)
+                            {
+                                const size_t boff =
+                                    static_cast<size_t>(lane_offset) + static_cast<size_t>(step) * kLanes;
+                                const float *ac = ap_s + static_cast<size_t>(step) * 64u;
+                                const __m512 a0 = _mm512_load_ps(ac + 0);
+                                const __m512 a1 = _mm512_load_ps(ac + 16);
+                                const __m512 a2 = _mm512_load_ps(ac + 32);
+                                const __m512 a3 = _mm512_load_ps(ac + 48);
+#pragma GCC unroll 4
+                                for (int c = 0; c < 4; ++c)
+                                {
+                                    const __m256i raw = _mm256_loadu_si256(
+                                        reinterpret_cast<const __m256i *>(bs[c] + boff));
+                                    __m512 w;
+                                    if constexpr (WeightType == TensorType::FP16)
+                                    {
+                                        w = _mm512_cvtph_ps(raw);
+                                    }
+                                    else
+                                    {
+                                        w = _mm512_castsi512_ps(
+                                            _mm512_slli_epi32(_mm512_cvtepu16_epi32(raw), 16));
+                                    }
+                                    acc[0][c] = _mm512_fmadd_ps(a0, w, acc[0][c]);
+                                    acc[1][c] = _mm512_fmadd_ps(a1, w, acc[1][c]);
+                                    acc[2][c] = _mm512_fmadd_ps(a2, w, acc[2][c]);
+                                    acc[3][c] = _mm512_fmadd_ps(a3, w, acc[3][c]);
+                                }
+                            }
+
+                            if (fold_levels < 4)
+                            {
+#pragma GCC unroll 4
+                                for (int r = 0; r < 4; ++r)
+#pragma GCC unroll 4
+                                    for (int c = 0; c < 4; ++c)
+                                    {
+                                        __m512 cur = acc[r][c];
+                                        for (int lvl = 0; lvl < fold_levels; ++lvl)
+                                            cur = _mm512_add_ps(_mm512_load_ps(fold_stack[lvl][r][c]), cur);
+                                        _mm512_store_ps(fold_stack[fold_levels][r][c], cur);
+                                    }
+                            }
+                            else
+                            {
+                                for (int r = 0; r < live; ++r)
+                                {
+                                    __m512 s[4];
+#pragma GCC unroll 4
+                                    for (int c = 0; c < 4; ++c)
+                                    {
+                                        __m512 cur = acc[r][c];
+                                        cur = _mm512_add_ps(_mm512_load_ps(fold_stack[0][r][c]), cur);
+                                        cur = _mm512_add_ps(_mm512_load_ps(fold_stack[1][r][c]), cur);
+                                        cur = _mm512_add_ps(_mm512_load_ps(fold_stack[2][r][c]), cur);
+                                        cur = _mm512_add_ps(_mm512_load_ps(fold_stack[3][r][c]), cur);
+                                        s[c] = cur;
+                                    }
+                                    _mm_storeu_ps(
+                                        tile_logits[r] + col0,
+                                        hsum16x4ExactTreeAVX512(s[0], s[1], s[2], s[3]));
+                                }
+                            }
+                        }
+                    }
+
+                    // Immediate L1d-hot softmax, top-k selection, normalization, and route packing.
+                    for (int r = 0; r < live; ++r)
+                    {
+                        float *probs = tile_logits[r];
+                        primitives::softmax_row_fp32(probs, num_experts);
+                        const int rg = row_start + r0 + r;
+                        if (snapshot_logits_out)
+                        {
+                            std::memcpy(
+                                snapshot_logits_out + static_cast<size_t>(rg) * static_cast<size_t>(num_experts),
+                                probs,
+                                static_cast<size_t>(num_experts) * sizeof(float));
+                        }
+                        for (int e = 0; e < num_experts; ++e)
+                            expert_order[e] = e;
+                        std::partial_sort(
+                            expert_order,
+                            expert_order + top_k,
+                            expert_order + num_experts,
+                            [probs](int left, int right) { return probs[left] > probs[right]; });
+                        float topk_sum = 0.0f;
+                        for (int k = 0; k < top_k; ++k)
+                            topk_sum += probs[expert_order[k]];
+                        float *dst_pack = packed_all + static_cast<size_t>(rg) * packed_width;
+                        for (int k = 0; k < top_k; ++k)
+                        {
+                            dst_pack[static_cast<size_t>(k)] = static_cast<float>(expert_order[k]);
+                            dst_pack[static_cast<size_t>(top_k + k)] =
+                                norm_topk_prob ? (probs[expert_order[k]] / topk_sum) : probs[expert_order[k]];
+                        }
+                    }
+                }
+            };
+            OMP_WORKSHARE_REGION(team_work);
+        }
+#endif
     } // namespace
 
     MoERoutingStage::MoERoutingStage(Params params)
@@ -125,6 +391,29 @@ namespace llaminar2
             routing_evidence_count_scratch_.resize(
                 static_cast<std::size_t>(params_.num_experts));
         }
+    }
+
+    void MoERoutingStage::enableSequenceParallelCPUPrefill(ITPContext *tp_ctx, int rank)
+    {
+        if (!params_.device_id.is_cpu() || !tp_ctx || tp_ctx->degree() < 2 ||
+            rank < 0 || rank >= tp_ctx->degree() ||
+            params_.seq_len < 64 || params_.d_model <= 0 ||
+            params_.num_experts <= 0 || params_.top_k <= 0 ||
+            params_.active_row_count_device != nullptr ||
+            params_.force_decode_equivalent_verifier_prefill ||
+            params_.scoring_function != MoERouterScoringPolicy::Function::Softmax ||
+            !params_.input || !params_.gate_weights ||
+            params_.input->native_type() != TensorType::FP32)
+        {
+            return;
+        }
+        const TensorType gt = params_.gate_weights->native_type();
+        if (gt != TensorType::FP32 && gt != TensorType::FP16 && gt != TensorType::BF16)
+            return;
+        sp_prefill_tp_ctx_ = tp_ctx;
+        sp_prefill_rank_ = rank;
+        sp_packed_routes_.resize(
+            static_cast<size_t>(params_.seq_len) * static_cast<size_t>(params_.top_k) * 2u);
     }
 
     void MoERoutingStage::resetSessionState()
@@ -1272,20 +1561,259 @@ namespace llaminar2
                     {"layer", std::to_string(params_.layer_idx)}});
         }
 
-        const bool routed = device_active_rows
-                                ? kernel->routeWithTensorsEffectiveSeqLen(
-                                      params_.input, params_.gate_weights,
-                                      seq_len, d_model, num_experts, top_k,
-                                      params_.norm_topk_prob,
-                                      params_.output_indices, params_.output_weights,
-                                      cached_routing_,
-                                      device_active_rows)
-                                : kernel->routeWithTensors(
-                                      params_.input, params_.gate_weights,
-                                      seq_len, d_model, num_experts, top_k,
-                                      params_.norm_topk_prob,
-                                      params_.output_indices, params_.output_weights,
-                                      cached_routing_);
+        bool routed = false;
+        if (sp_prefill_tp_ctx_ && params_.device_id.is_cpu() && !device_active_rows &&
+            params_.scoring_function == MoERouterScoringPolicy::Function::Softmax &&
+            params_.input->native_type() == TensorType::FP32 &&
+            params_.output_indices->native_type() == TensorType::FP32 &&
+            params_.output_weights->native_type() == TensorType::FP32)
+        {
+            const TensorType gate_type = params_.gate_weights->native_type();
+            const auto *half_gate = dynamic_cast<const FP16Tensor *>(params_.gate_weights);
+            const auto *bfloat_gate = dynamic_cast<const BF16Tensor *>(params_.gate_weights);
+            const bool gate_format_ok =
+                gate_type == TensorType::FP32 ||
+                ((gate_type == TensorType::FP16 && half_gate != nullptr) &&
+                 params_.input->cols() == static_cast<size_t>(d_model) &&
+                 params_.gate_weights->cols() == static_cast<size_t>(d_model)) ||
+                ((gate_type == TensorType::BF16 && bfloat_gate != nullptr) &&
+                 params_.input->cols() == static_cast<size_t>(d_model) &&
+                 params_.gate_weights->cols() == static_cast<size_t>(d_model));
+            auto *cpu_kernel = dynamic_cast<CPUMoEKernel *>(kernel);
+            const float *hidden = params_.input->data();
+            const void *gate_data = half_gate ? static_cast<const void *>(half_gate->typed_data())
+                                  : bfloat_gate ? static_cast<const void *>(bfloat_gate->typed_data())
+                                                : static_cast<const void *>(params_.gate_weights->data());
+            float *out_idx = params_.output_indices->mutable_data();
+            float *out_wt = params_.output_weights->mutable_data();
+            const size_t route_count =
+                static_cast<size_t>(seq_len) * static_cast<size_t>(top_k);
+            if (gate_format_ok && cpu_kernel && hidden && gate_data && out_idx && out_wt &&
+                params_.input->numel() >= static_cast<size_t>(seq_len) * static_cast<size_t>(d_model) &&
+                params_.gate_weights->numel() >= static_cast<size_t>(num_experts) * static_cast<size_t>(d_model) &&
+                params_.output_indices->numel() >= route_count &&
+                params_.output_weights->numel() >= route_count)
+            {
+                const auto slice = computeQwen4ExpSPRowSlice(
+                    seq_len, sp_prefill_rank_, sp_prefill_tp_ctx_->degree());
+                const int row_start = slice.row_start;
+                const int row_count = slice.row_count;
+                const size_t packed_width = static_cast<size_t>(top_k) * 2u;
+                if (sp_packed_routes_.size() < static_cast<size_t>(seq_len) * packed_width)
+                    sp_packed_routes_.resize(static_cast<size_t>(seq_len) * packed_width);
+                float *const packed_all = sp_packed_routes_.data();
+
+                bool used_fused_sp_avx512 = false;
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+                Q8_1Block *const q8_dst = cpu_kernel->routerQ8HiddenDestination(seq_len, d_model);
+                if (q8_dst &&
+                    activeISALevel() >= ISALevel::AVX512 &&
+                    (gate_type == TensorType::FP16 || gate_type == TensorType::BF16) &&
+                    d_model >= 256 && (d_model % 256) == 0 && d_model <= 4096 &&
+                    num_experts >= 4 && (num_experts % 4) == 0 && num_experts <= 512 &&
+                    top_k <= num_experts)
+                {
+                    float *snapshot_logits = nullptr;
+#ifdef ENABLE_PIPELINE_SNAPSHOTS
+                    cached_routing_.router_logits.resize(
+                        static_cast<size_t>(seq_len) * static_cast<size_t>(num_experts));
+                    snapshot_logits = cached_routing_.router_logits.data();
+#else
+                    cached_routing_.router_logits.clear();
+#endif
+                    const auto *gate_u16 = static_cast<const uint16_t *>(gate_data);
+                    if (gate_type == TensorType::FP16)
+                    {
+                        runFusedSPRouterAVX512<TensorType::FP16, true>(
+                            hidden, gate_u16, q8_dst, packed_all, snapshot_logits,
+                            seq_len, row_start, row_count, d_model, num_experts, top_k,
+                            params_.norm_topk_prob);
+                    }
+                    else
+                    {
+                        runFusedSPRouterAVX512<TensorType::BF16, false>(
+                            hidden, gate_u16, q8_dst, packed_all, snapshot_logits,
+                            seq_len, row_start, row_count, d_model, num_experts, top_k,
+                            params_.norm_topk_prob);
+                    }
+                    cpu_kernel->markRouterQ8HiddenPublished(hidden, seq_len, d_model);
+                    if (PerfStatsCollector::isDomainEnabled("kernel"))
+                    {
+                        if (gate_type == TensorType::FP16)
+                        {
+                            PerfStatsCollector::addCounter(
+                                "kernel", "cpu_moe_fp16_operand_router_calls", 1.0,
+                                "router", "cpu",
+                                {{"rows", std::to_string(row_count)},
+                                 {"num_experts", std::to_string(num_experts)},
+                                 {"hidden_operand", "half_rne"},
+                                 {"gate_weights", "fp16"},
+                                 {"accumulation", "fp32"},
+                                 {"expert_q8_source", "original_fp32_hidden"},
+                                 {"reduction", "fixed_256_lane_tree"},
+                                 {"schedule", "sp_single_team_l1d_4x4"}});
+                        }
+                        else
+                        {
+                            PerfStatsCollector::addCounter(
+                                "kernel", "cpu_moe_bf16_router_calls", 1.0,
+                                "router", "cpu",
+                                {{"rows", std::to_string(row_count)},
+                                 {"num_experts", std::to_string(num_experts)},
+                                 {"hidden_operand", "fp32"},
+                                 {"gate_weights", "bf16"},
+                                 {"accumulation", "fp32"},
+                                 {"reduction", "fixed_256_lane_tree"},
+                                 {"schedule", "sp_single_team_l1d_4x4"}});
+                        }
+                    }
+                    used_fused_sp_avx512 = true;
+                }
+#endif
+
+                thread_local MoERoutingResult local_routing;
+                if (!used_fused_sp_avx512)
+                {
+                    if (row_count > 0)
+                    {
+                        struct BorrowedFP32SliceTensor final : ITensor
+                        {
+                            const float *ro_ptr = nullptr;
+                            float *rw_ptr = nullptr;
+                            std::vector<size_t> dims;
+                            size_t count = 0;
+
+                            BorrowedFP32SliceTensor(const float *ro, float *rw, size_t r, size_t c)
+                                : ro_ptr(ro), rw_ptr(rw), dims{r, c}, count(r * c) {}
+                            int native_type_id() const override { return static_cast<int>(TensorType::FP32); }
+                            const std::vector<size_t> &shape() const override { return dims; }
+                            size_t numel() const override { return count; }
+                            size_t size_bytes() const override { return count * sizeof(float); }
+                            DeviceId home_device() const override { return DeviceId::cpu(); }
+                            const float *data() const override { return ro_ptr; }
+                            float *mutable_data() override { return rw_ptr; }
+                            const void *raw_data() const override { return ro_ptr; }
+                            void *raw_mutable_data() override { return rw_ptr; }
+                            const void *gpu_data_ptr() const override { return nullptr; }
+                            void *gpu_data_ptr() override { return nullptr; }
+                            void to_fp32(float *dst) const override
+                            {
+                                if (dst && ro_ptr && count > 0)
+                                    std::memcpy(dst, ro_ptr, count * sizeof(float));
+                            }
+                        };
+                        const float *slice_hidden =
+                            hidden + static_cast<size_t>(row_start) * static_cast<size_t>(d_model);
+                        float *slice_idx =
+                            out_idx + static_cast<size_t>(row_start) * static_cast<size_t>(top_k);
+                        float *slice_wt =
+                            out_wt + static_cast<size_t>(row_start) * static_cast<size_t>(top_k);
+                        BorrowedFP32SliceTensor hidden_view(
+                            slice_hidden, nullptr, static_cast<size_t>(row_count), static_cast<size_t>(d_model));
+                        BorrowedFP32SliceTensor idx_view(
+                            slice_idx, slice_idx, static_cast<size_t>(row_count), static_cast<size_t>(top_k));
+                        BorrowedFP32SliceTensor wt_view(
+                            slice_wt, slice_wt, static_cast<size_t>(row_count), static_cast<size_t>(top_k));
+                        if (!cpu_kernel->routeWithTensors(
+                                &hidden_view,
+                                params_.gate_weights,
+                                row_count, d_model, num_experts, top_k,
+                                params_.norm_topk_prob,
+                                &idx_view, &wt_view,
+                                local_routing))
+                        {
+                            LOG_ERROR("[MoERoutingStage] Sequence-Parallel CPU prefill routeWithTensors failed");
+                            return false;
+                        }
+                        for (int rl = 0; rl < row_count; ++rl)
+                        {
+                            const int rg = row_start + rl;
+                            const size_t lbase = static_cast<size_t>(rl) * static_cast<size_t>(top_k);
+                            float *dst_pack = packed_all + static_cast<size_t>(rg) * packed_width;
+                            for (int k = 0; k < top_k; ++k)
+                            {
+                                dst_pack[static_cast<size_t>(k)] =
+                                    static_cast<float>(local_routing.expert_indices[lbase + static_cast<size_t>(k)]);
+                                dst_pack[static_cast<size_t>(top_k + k)] =
+                                    local_routing.expert_weights[lbase + static_cast<size_t>(k)];
+                            }
+                        }
+                    }
+
+                    // Publish complete seq_len-row router Q8_1 hidden bank for downstream tensor-sharded experts.
+                    if (!cpu_kernel->publishTransportedRouterQ8Hidden(hidden, seq_len, d_model))
+                    {
+                        LOG_ERROR("[MoERoutingStage] Sequence-Parallel CPU prefill Q8 hidden publication failed");
+                        return false;
+                    }
+                }
+
+                if (!sp_prefill_tp_ctx_->allgatherRowSlicesFloats(
+                        packed_all, seq_len, static_cast<int>(packed_width)))
+                {
+                    LOG_ERROR("[MoERoutingStage] Sequence-Parallel CPU prefill route allgather failed");
+                    return false;
+                }
+
+                cached_routing_.expert_indices.resize(route_count);
+                cached_routing_.expert_weights.resize(route_count);
+#ifdef ENABLE_PIPELINE_SNAPSHOTS
+                if (!used_fused_sp_avx512)
+                {
+                    cached_routing_.router_logits.resize(
+                        static_cast<size_t>(seq_len) * static_cast<size_t>(num_experts));
+                    if (row_count > 0)
+                    {
+                        std::memcpy(
+                            cached_routing_.router_logits.data() +
+                                static_cast<size_t>(row_start) * static_cast<size_t>(num_experts),
+                            local_routing.router_logits.data(),
+                            static_cast<size_t>(row_count) * static_cast<size_t>(num_experts) * sizeof(float));
+                    }
+                }
+                if (!sp_prefill_tp_ctx_->allgatherRowSlicesFloats(
+                        cached_routing_.router_logits.data(), seq_len, num_experts))
+                {
+                    LOG_ERROR("[MoERoutingStage] Sequence-Parallel CPU prefill snapshot logit allgather failed");
+                    return false;
+                }
+#else
+                cached_routing_.router_logits.clear();
+#endif
+                for (int r = 0; r < seq_len; ++r)
+                {
+                    const float *src_pack = packed_all + static_cast<size_t>(r) * packed_width;
+                    const size_t base = static_cast<size_t>(r) * static_cast<size_t>(top_k);
+                    for (int k = 0; k < top_k; ++k)
+                    {
+                        const float f_idx = src_pack[static_cast<size_t>(k)];
+                        const float wt = src_pack[static_cast<size_t>(top_k + k)];
+                        out_idx[base + static_cast<size_t>(k)] = f_idx;
+                        out_wt[base + static_cast<size_t>(k)] = wt;
+                        cached_routing_.expert_indices[base + static_cast<size_t>(k)] = static_cast<int>(f_idx);
+                        cached_routing_.expert_weights[base + static_cast<size_t>(k)] = wt;
+                    }
+                }
+                routed = true;
+            }
+        }
+        if (!routed)
+        {
+            routed = device_active_rows
+                         ? kernel->routeWithTensorsEffectiveSeqLen(
+                               params_.input, params_.gate_weights,
+                               seq_len, d_model, num_experts, top_k,
+                               params_.norm_topk_prob,
+                               params_.output_indices, params_.output_weights,
+                               cached_routing_,
+                               device_active_rows)
+                         : kernel->routeWithTensors(
+                               params_.input, params_.gate_weights,
+                               seq_len, d_model, num_experts, top_k,
+                               params_.norm_topk_prob,
+                               params_.output_indices, params_.output_weights,
+                               cached_routing_);
+        }
         if (!routed)
         {
             LOG_ERROR("[MoERoutingStage] Routing failed");

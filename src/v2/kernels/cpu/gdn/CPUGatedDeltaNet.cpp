@@ -1364,6 +1364,23 @@ namespace llaminar2
         if (shared_capture && !prepareShared(1,seq_len,n_heads,d_k,d_v)) return false;
         const int prepared_qk_heads = std::min(input.n_k_heads, n_heads);
         ensureScratch(seq_len, prepared_qk_heads, n_heads, d_k);
+        const bool use_v_slice_parallel =
+            !capture_state_snapshots &&
+            seq_len >= 16 &&
+            n_heads <= std::max(1, omp_in_parallel() ? omp_get_num_threads() : omp_get_max_threads()) * 2 &&
+            d_k <= cpu_gdn_epoch::kMaxValueSliceKeyWidth &&
+            d_v >= 128 &&
+            (d_v % 64) == 0;
+        const int prefill_max_epochs = (seq_len + CPUGDNStateLayout::kPeriod - 1) / CPUGDNStateLayout::kPeriod + 1;
+        if (use_v_slice_parallel)
+        {
+            const size_t x_need = static_cast<size_t>(n_heads) * static_cast<size_t>(seq_len) * static_cast<size_t>(d_k);
+            const size_t c_need = static_cast<size_t>(n_heads) * static_cast<size_t>(seq_len) * static_cast<size_t>(CPUGDNStateLayout::kPeriod);
+            const size_t f_need = static_cast<size_t>(n_heads) * static_cast<size_t>(prefill_max_epochs);
+            if (prefill_x_scratch_.size() < x_need) prefill_x_scratch_.resize(x_need);
+            if (prefill_coeff_scratch_.size() < c_need) prefill_coeff_scratch_.resize(c_need);
+            if (prefill_subnormal_flags_.size() < f_need) prefill_subnormal_flags_.resize(f_need);
+        }
 
         PerfStatsCollector::addCounter("kernel", "cpu_gdn_epoch_readout_rows",
             static_cast<double>(seq_len * n_heads), "recurrence", "cpu");
@@ -1504,46 +1521,140 @@ namespace llaminar2
 
             // Each head owns one canonical checkpoint and ordered raw log.
             // Groups share checkpoint actions; only fixed epoch boundaries flush.
-            // When ordinary prefill has fewer local value heads than active workers
-            // (e.g. 16 heads on a 28-core TP2 socket), split each head into 2 independent
-            // 64-column core-private slices (32 tasks across 28 cores) so all workers stay
-            // utilized, full 4-vector AVX-512 projection tiles stay active, and subnormal-heavy
-            // layers split across 2 cores with zero mesh coherency bounce and bit-exact FP32.
-            const bool use_v_slice_parallel =
-                !capture_state_snapshots &&
-                seq_len >= 16 &&
-                n_heads < active_or_requested_workers &&
-                d_k <= cpu_gdn_epoch::kMaxValueSliceKeyWidth &&
-                d_v >= 128 &&
-                (d_v % 64) == 0;
+            // Precompute per-head contracted epoch queries once across all value slices,
+            // then split each head into core-private L1d value slices with zero-trap
+            // FP64-exact subnormal acceleration on AVX-512.
             if (use_v_slice_parallel)
             {
-                // Use 32-column slices (16 KiB in L1d, 64 tasks for 16 heads on 28 cores)
-                // when 64-column slices would leave a heavy second-wave tail (e.g. 32 tasks on 28 cores = 1.75x).
-                const int cols_per_slice =
-                    ((d_v % 32) == 0 && n_heads * (d_v / cpu_gdn_epoch::kMaxValueSliceCols) < active_or_requested_workers * 2)
-                        ? 32
-                        : cpu_gdn_epoch::kMaxValueSliceCols;
-                const int v_slices = d_v / cols_per_slice;
-                const int total_tasks = n_heads * v_slices;
-                auto run_slice = [&](int task) -> CPUFixedEpochObservations
+                const int max_epochs = prefill_max_epochs;
+                float *const pre_x_base = prefill_x_scratch_.data();
+                float *const pre_c_base = prefill_coeff_scratch_.data();
+                uint8_t *const pre_f_base = prefill_subnormal_flags_.data();
+                const int total_epoch_tasks = n_heads * max_epochs;
+
+                // Phase 1b: Precompute contracted queries (x, coefficients) and subnormal risk
+                // ONCE per (head, epoch) across all workers (eliminates 4x redundant contractQueries
+                // across value slices and runs all 8 epoch rows in one SIMD pass).
+#pragma omp for schedule(static)
+                for (int et = 0; et < total_epoch_tasks; ++et)
                 {
-                    const int head = task / v_slices;
-                    const int slice = task % v_slices;
-                    const int v_begin = slice * cols_per_slice;
-                    const int v_end = v_begin + cols_per_slice;
-                    const size_t offset = static_cast<size_t>(head) * layout.headFloats();
+                    const int head = et / max_epochs;
+                    const int e = et % max_epochs;
+                    const float *head_state = state + static_cast<size_t>(head) * layout.headFloats();
+                    const int init_phase = static_cast<int>(head_state[0]);
+                    const int first_epoch_cap = CPUGDNStateLayout::kPeriod - init_phase;
+                    const int epoch_first = (e == 0) ? 0 : (first_epoch_cap + (e - 1) * CPUGDNStateLayout::kPeriod);
+                    if (epoch_first >= seq_len)
+                        continue;
+                    const int epoch_phase = (e == 0) ? init_phase : 0;
+                    const int epoch_len = std::min(seq_len - epoch_first, CPUGDNStateLayout::kPeriod - epoch_phase);
                     const int prepared_offset = (head % prepared_qk_heads) * d_k;
                     const float *prepared_q = q_scratch_.data() + prepared_offset;
                     const float *prepared_k = k_scratch_.data() + prepared_offset;
+                    const float *k_rows[CPUGDNStateLayout::kPeriod];
+                    float decays[CPUGDNStateLayout::kPeriod];
+                    float betas[CPUGDNStateLayout::kPeriod];
+                    for (int p = 0; p < epoch_phase; ++p)
+                    {
+                        const float *rec = layout.record(head_state, p);
+                        k_rows[p] = rec;
+                        decays[p] = rec[d_k + d_v];
+                        betas[p] = rec[d_k + d_v + 1];
+                    }
+                    for (int r = 0; r < epoch_len; ++r)
+                    {
+                        const int row = epoch_first + r;
+                        const int p = epoch_phase + r;
+                        k_rows[p] = prepared_k + static_cast<size_t>(row) * qk_stride;
+                        decays[p] = gate_scratch_[static_cast<size_t>(row) * n_heads + head];
+                        betas[p] = beta_sig_scratch_[static_cast<size_t>(row) * n_heads + head];
+                    }
+                    double prod_d = 1.0;
+                    bool tiny_d = false;
+                    const int total_p = epoch_phase + epoch_len;
+                    for (int p = 0; p < total_p; ++p)
+                    {
+                        const double dp = static_cast<double>(decays[p]);
+                        if (dp > 0.0)
+                        {
+                            prod_d *= dp;
+                            if (dp < 0x1p-30)
+                                tiny_d = true;
+                        }
+                    }
+                    uint8_t decay_drop = 0u;
+                    if (tiny_d || prod_d < 0x1p-200)
+                    {
+                        decay_drop = 255u;
+                    }
+                    else if (prod_d < 1.0)
+                    {
+                        std::uint64_t bits = 0;
+                        std::memcpy(&bits, &prod_d, sizeof(bits));
+                        const int exp2 = static_cast<int>((bits >> 52) & 0x7FFu) - 1023;
+                        const int drop = std::clamp(-exp2 + 1, 0, 254);
+                        decay_drop = static_cast<uint8_t>(drop);
+                    }
+                    const bool query_subnormal_risk = (decay_drop >= 80u);
+                    pre_f_base[static_cast<size_t>(head) * max_epochs + e] = decay_drop;
+                    float *x_dst = pre_x_base + (static_cast<size_t>(head) * seq_len + epoch_first) * d_k;
+                    float *c_dst = pre_c_base + (static_cast<size_t>(head) * seq_len + epoch_first) * CPUGDNStateLayout::kPeriod;
+                    cpu_gdn_epoch::contractEpochQueries(
+                        d_k, k_rows, decays, betas,
+                        prepared_q + static_cast<size_t>(epoch_first) * qk_stride, qk_stride,
+                        epoch_phase, epoch_len, x_dst, c_dst, query_subnormal_risk);
+                }
+                // Implicit barrier above publishes pre_x_base, pre_c_base, and pre_f_base.
+
+                // Build an LPT-ordered slice list: subnormal-risk heads split into 8-col slices
+                // (16 tasks/head so up to 16 cores attack one subnormal head in parallel) and run
+                // FIRST; ordinary heads use L1d-optimal 32-col slices (4 tasks/head).
+                struct VSliceTask { int head; int v_begin; int v_end; bool is_first_slice; };
+                std::array<VSliceTask, 512> slice_tasks;
+                int total_tasks = 0;
+                const int normal_cols = ((d_v % 32) == 0) ? 32 : cpu_gdn_epoch::kMaxValueSliceCols;
+                bool use_fine_subnormal_split = false;
+#if defined(__AVX512F__) && defined(__AVX512VL__) && defined(__AVX512DQ__) && defined(__AVX512BW__)
+                use_fine_subnormal_split = (activeISALevel() >= ISALevel::AVX512) && ((d_v % 8) == 0) && (n_heads * (d_v / 8) <= 512);
+#endif
+                auto head_has_subnormal = [&](int head) noexcept {
+                    const uint8_t *hf = pre_f_base + static_cast<size_t>(head) * max_epochs;
+                    for (int e = 0; e < max_epochs; ++e)
+                        if (hf[e] >= 80u) return true;
+                    return false;
+                };
+                for (int pass = 0; pass < 2; ++pass)
+                {
+                    for (int head = 0; head < n_heads; ++head)
+                    {
+                        const bool is_sub = use_fine_subnormal_split && head_has_subnormal(head);
+                        if ((pass == 0) != is_sub)
+                            continue;
+                        const int cols = is_sub ? 8 : normal_cols;
+                        const int v_slices = d_v / cols;
+                        for (int s = 0; s < v_slices; ++s)
+                            slice_tasks[total_tasks++] = {head, s * cols, (s + 1) * cols, s == 0};
+                    }
+                }
+                auto run_slice = [&](int task) -> CPUFixedEpochObservations
+                {
+                    const auto &st = slice_tasks[task];
+                    const int head = st.head;
+                    const size_t offset = static_cast<size_t>(head) * layout.headFloats();
+                    const int prepared_offset = (head % prepared_qk_heads) * d_k;
+                    const float *prepared_k = k_scratch_.data() + prepared_offset;
                     float *head_state = state + offset;
-                    const auto observed = cpu_gdn_epoch::runValueSlice(
+                    const float *head_x = pre_x_base + static_cast<size_t>(head) * seq_len * d_k;
+                    const float *head_c = pre_c_base + static_cast<size_t>(head) * seq_len * CPUGDNStateLayout::kPeriod;
+                    const uint8_t *head_f = pre_f_base + static_cast<size_t>(head) * max_epochs;
+                    const auto observed = cpu_gdn_epoch::runValueSlicePrecomputed(
                         layout, head_state, head_state,
-                        prepared_q, prepared_k, input.v + head * d_v,
+                        prepared_k, input.v + head * d_v,
                         gate_scratch_.data() + head, beta_sig_scratch_.data() + head,
+                        head_x, head_c, head_f,
                         seq_len, qk_stride, input.v_row_stride, n_heads,
-                        output + head * d_v, v_stride, v_begin, v_end);
-                    return (slice == 0) ? observed : CPUFixedEpochObservations{};
+                        output + head * d_v, v_stride, st.v_begin, st.v_end);
+                    return st.is_first_slice ? observed : CPUFixedEpochObservations{};
                 };
                 if (observe_epoch)
                 {

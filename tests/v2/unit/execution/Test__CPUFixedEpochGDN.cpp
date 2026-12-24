@@ -450,3 +450,102 @@ TEST(CPUFixedEpochGDN, StateExtentRejectsUnknownStorageIdentity)
         }
     }
 }
+
+/** @brief Multi-row prefill value-slice path with FP64-exact subnormal/zero/demote regimes matches scalar oracle bit-for-bit. */
+TEST(CPUFixedEpochGDN, PrefillValueSlicePrecomputedSubnormalAndDecayDropBitExact)
+{
+    constexpr int dk = 128, dv = 128, heads = 4, rows = 48;
+    const llaminar2::CPUGDNStateLayout layout(heads, dk, dv);
+    for (int init_phase : {0, 3, 7})
+    {
+        SCOPED_TRACE(::testing::Message() << "init_phase=" << init_phase);
+        std::vector<float> q(rows * heads * dk), k(rows * heads * dk), v(rows * heads * dv);
+        std::vector<float> alpha(rows * heads), beta_raw(rows * heads);
+        std::vector<float> a_log(heads), dt_bias(heads, 0.0f);
+        // Head 0: normal decays; Head 1: extreme subnormal decay (exp(-133*ln2));
+        // Head 2: gradual underflow into subnormal then normal recovery (promote + demote);
+        // Head 3: exact +/-0.0 mixed with occasional subnormal decay.
+        a_log[0] = -0.25f;
+        a_log[1] = -3.0f;
+        a_log[2] = -1.5f;
+        a_log[3] = -2.0f;
+        for (int t = 0; t < rows; ++t)
+        {
+            for (int h = 0; h < heads; ++h)
+            {
+                if (h == 0) alpha[t * heads + h] = 0.5f + 0.1f * (t % 5);
+                else if (h == 1) alpha[t * heads + h] = 31.0f; // exp(-93) -> FP_SUBNORMAL!
+                else if (h == 2) alpha[t * heads + h] = (t < 24) ? 14.0f : 0.1f; // subnormal -> demote!
+                else alpha[t * heads + h] = (t % 7 == 0) ? 45.0f : 0.2f; // mixed zero + subnormal!
+                beta_raw[t * heads + h] = -1.0f + 0.2f * (t % 9);
+                for (int j = 0; j < dk; ++j)
+                {
+                    float qv = (((t * 17 + j * 13 + h * 7) % 31) - 15) / 32.0f;
+                    float kv = (((t * 11 + j * 19 + h * 5) % 29) - 14) / (64.0f * std::sqrt(static_cast<float>(dk)));
+                    if (h == 3 && ((t + j) % 3 == 0)) qv = ((t + j) % 6 == 0) ? 0.0f : -0.0f;
+                    if (h == 3 && ((t + j) % 5 == 0)) kv = 0.0f;
+                    q[(t * heads + h) * dk + j] = qv;
+                    k[(t * heads + h) * dk + j] = kv;
+                }
+                for (int vi = 0; vi < dv; ++vi)
+                {
+                    float vv = (((t * 7 + vi * 23 + h * 11) % 37) - 18) / 32.0f;
+                    if (h == 3 && ((t + vi) % 4 == 0)) vv = -0.0f;
+                    v[(t * heads + h) * dv + vi] = vv;
+                }
+            }
+        }
+
+        // Advance each head through `init_phase` warmup steps via scalar oracle to build valid initial checkpoint+log.
+        std::vector<float> initial(layout.floats(), 0.0f);
+        std::vector<std::vector<float>> oracle_head_states(heads);
+        for (int h = 0; h < heads; ++h)
+        {
+            std::vector<float> hs(layout.headFloats(), 0.0f);
+            for (int i = 0; i < dk * dv; ++i)
+                hs[1 + i] = (h == 3 && (i % 4 == 0)) ? 0.0f : ((((i * 13 + h * 7) % 31) - 15) / 256.0f);
+            for (int p = 0; p < init_phase; ++p)
+            {
+                std::vector<float> q0(dk), k0(dk), v0(dv);
+                for (int j = 0; j < dk; ++j) { q0[j] = q[h * dk + j]; k0[j] = k[h * dk + j]; }
+                for (int vi = 0; vi < dv; ++vi) v0[vi] = v[h * dv + vi];
+                (void)reference(hs, q0, k0, v0, alpha[h], beta_raw[h], a_log[h], dt_bias[h]);
+            }
+            std::copy(hs.begin(), hs.end(), initial.begin() + static_cast<size_t>(h) * layout.headFloats());
+            oracle_head_states[h] = std::move(hs);
+        }
+
+        // Compute independent scalar oracle across all `rows` for every head.
+        std::vector<float> expected_out(rows * heads * dv, 0.0f);
+        std::vector<float> expected_state(layout.floats(), 0.0f);
+        for (int h = 0; h < heads; ++h)
+        {
+            for (int t = 0; t < rows; ++t)
+            {
+                const float *qt = q.data() + (t * heads + h) * dk;
+                const float *kt = k.data() + (t * heads + h) * dk;
+                const float *vt = v.data() + (t * heads + h) * dv;
+                const auto out = reference(
+                    oracle_head_states[h],
+                    {qt, qt + dk}, {kt, kt + dk}, {vt, vt + dv},
+                    alpha[t * heads + h], beta_raw[t * heads + h], a_log[h], dt_bias[h]);
+                std::copy(out.begin(), out.end(), expected_out.begin() + (t * heads + h) * dv);
+            }
+            std::copy(oracle_head_states[h].begin(), oracle_head_states[h].end(),
+                      expected_state.begin() + static_cast<size_t>(h) * layout.headFloats());
+        }
+
+        // Execute production CPUGatedDeltaNet::chunk_forward (exercises prefill value-slice + decay_drop + 8-col split).
+        llaminar2::CPUGatedDeltaNet kernel;
+        std::vector<float> actual_state = initial;
+        std::vector<float> actual_out(rows * heads * dv, 0.0f);
+        ASSERT_TRUE(kernel.chunk_forward(
+            q.data(), k.data(), v.data(),
+            alpha.data(), beta_raw.data(), a_log.data(), dt_bias.data(),
+            actual_out.data(), actual_state.data(),
+            rows, heads, dk, dv, 64, false));
+
+        EXPECT_EQ(std::memcmp(actual_out.data(), expected_out.data(), expected_out.size() * sizeof(float)), 0);
+        EXPECT_EQ(std::memcmp(actual_state.data(), expected_state.data(), expected_state.size() * sizeof(float)), 0);
+    }
+}
