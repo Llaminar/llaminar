@@ -119,6 +119,7 @@ namespace llaminar2::deepseek4::cuda
         [[nodiscard]] const std::int32_t *decodePosition() const;
     private:
         friend class DenseTPPrefillGridControl;
+        friend class NativeAttentionRowsGrid; ///< Reads the sealed arguments of each row.
         struct Impl;
         struct PreSumCut;
         static NativeAttentionProgram prepareRegion(DeviceId, const NativeAttentionBinding &, std::uint64_t,
@@ -129,28 +130,45 @@ namespace llaminar2::deepseek4::cuda
     };
 
     /**
+     * @brief One launch of the pre-attention dataflow for all rows of a grouped target forward (CUDADeepSeekV4PreAttentionRowsFlow.cuh).
+     * It holds the weights once for all rows. Every result and the committed state are those of one launch per row in the order of the positions.
+     */
+    class NativeAttentionRowsGrid final
+    {
+    public:
+        /**
+         * @param rows Sealed one-row dataflows at consecutive positions, with consecutive banks and buffers of their own.
+         * @throws std::invalid_argument For rows of different layers, shared banks or buffers, or a device without a resident block for every job.
+         */
+        [[nodiscard]] static NativeAttentionRowsGrid prepare(DeviceId device, std::span<const NativeAttentionProgram> rows, std::uint64_t workspaceGeneration,
+            NativeCoResidencyReservation reserve = NativeCoResidencyReservation::none());
+        void record(void *stream, std::uint64_t workspaceGeneration) const;
+    private:
+        struct Impl;
+        explicit NativeAttentionRowsGrid(std::shared_ptr<const Impl> impl) : impl_(std::move(impl)) {}
+        std::shared_ptr<const Impl> impl_;
+    };
+
+    /**
      * @brief The pre-attention grids of the rows of one grouped target forward.
      *
      * A verifier row is an ordinary decode row at the next position: it reads the committed attention state that the rows before it left
-     * and writes its own. Every row is sealed with NativeAttentionProgram::preparePreSum() for DecodeAttentionLayout::HopperFlow, and this
-     * program records the rows in the order of their positions, so each has the bits of serial decode by construction. Before the first row
-     * it keeps what the later rows replace (DeepSeekV4VerifierUndo.h); VerifierUndoProgram writes that back for rejected rows.
-     *
-     * In this form every row is a launch of the one-row dataflow, which leaves no register and no shared memory for a loop over rows.
-     * The grid that holds the weights once for all rows replaces the body of record() without changing this interface.
+     * and writes its own. Every row is sealed with NativeAttentionProgram::preparePreSum() for DecodeAttentionLayout::HopperFlow, and one
+     * launch of NativeAttentionRowsGrid computes all rows with the bits of serial decode. Before it
+     * the program keeps what the later rows replace (DeepSeekV4VerifierUndo.h); VerifierUndoProgram writes that back for rejected rows.
      */
     class NativeAttentionRowsProgram final
     {
     public:
         /**
-         * @param rows One sealed one-row dataflow per row, in the order of their positions. They share the committed state of one layer.
+         * @param rows One sealed one-row dataflow per row at consecutive positions, each with the next bank of one array. They share the committed state of one layer.
          * @param saved Persistent device memory of rows[0].committedAttentionState().bytes(rows.size()), aligned to 16 bytes. Empty: nothing is
          *              kept, and no row may be rejected afterwards.
          * @throws std::invalid_argument For rows of different layers, more rows than the schedule has, or foreign memory.
          */
         [[nodiscard]] static NativeAttentionRowsProgram prepare(DeviceId device, std::span<const NativeAttentionProgram> rows,
-            std::span<std::byte> saved, std::uint64_t workspaceGeneration);
-        /** @brief Record the save of the replaced state and one cooperative launch per row. */
+            std::span<std::byte> saved, std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve = NativeCoResidencyReservation::none());
+        /** @brief Record the save of the replaced state and the launch of all rows. */
         void record(void *stream, std::uint64_t workspaceGeneration) const;
         [[nodiscard]] unsigned rows() const noexcept;
         /** @return The state and the bank of this program, for VerifierUndoProgram. */

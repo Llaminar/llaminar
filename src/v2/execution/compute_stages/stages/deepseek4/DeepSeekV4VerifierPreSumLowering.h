@@ -28,7 +28,7 @@ namespace llaminar2::deepseek4
         std::size_t layer;                              ///< Local layer, the index of its descriptor.
         TensorBase *replaced;                           ///< Arena root that keeps what the rows replace.
         std::size_t byteOffset, bytes;                  ///< The interval of this layer in that root.
-        std::size_t bankOffset, bankBytes;              ///< The bank of the pre-attention dataflow in that root, shared by all layers.
+        std::size_t bankOffset, bankBytes;              ///< The banks of the pre-attention dataflow in that root, one per row, shared by all layers.
         std::shared_ptr<VerifierUndoRegistry> registry; ///< Receives the descriptor of this layer for the restore launch.
         std::optional<InlineSum> attentionSum{};        ///< Present when the rows push their attention partials to the peers.
     };

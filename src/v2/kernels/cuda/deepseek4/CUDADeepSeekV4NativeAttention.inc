@@ -1051,3 +1051,4 @@ void NativeAttentionProgram::record(void *stream, std::uint64_t generation) cons
 #endif
 }
 }
+#include "CUDADeepSeekV4PreAttentionRowsFlow.inc"

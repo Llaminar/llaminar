@@ -67,7 +67,7 @@ namespace llaminar2::deepseek4::decode_flow
         }
     };
 
-    /** @brief The pre-attention dataflow runs its rows in order on the grid of the one-row program, see CUDADeepSeekV4PreAttentionRows.inc. */
+    /** @brief The pre-attention dataflow for several rows uses the grid and the block ranges of PreAttentionSchedule, see CUDADeepSeekV4PreAttentionRowsFlow.cuh. */
     struct PreAttentionRowsSchedule
     {
         static constexpr unsigned kMaxRows = PostAttentionRowsSchedule::kMaxRows;

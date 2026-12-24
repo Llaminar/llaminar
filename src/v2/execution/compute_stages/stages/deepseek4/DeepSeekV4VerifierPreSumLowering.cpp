@@ -213,13 +213,16 @@ namespace
                 "decode rows need exact rows, their position words and the projections of the layer kind");
             const auto of = [](const auto &plane) { return plane ? plane->matrix() : decode_flow::ExactMatrix{}; };
             const decode_flow::PreAttentionWeights weights{of(planes_[0]), of(planes_[1]), of(planes_[2]), of(planes_[3]), of(planes_[4]), of(planes_[5])};
-            // One bank for all rows and layers: their launches follow each other on this stream. Cleared whole, like armDecodeFlowBank().
+            // One bank per row, because the rows of a launch run at the same time. The layers share them: their launches follow each other on
+            // this stream. Cleared whole, like armDecodeFlowBank().
+            const auto bankBytesOfRows = static_cast<std::size_t>(s.rows) * sizeof(decode_flow::PreAttentionBank);
+            requireRegion(decodeRows_->bankBytes >= bankBytesOfRows + 256u, "decode rows need one dataflow bank per row");
             replacedBase_ = decodeRows_->replaced->gpu_data_ptr();
             requireRegion(replacedBase_ != nullptr, "the memory of decode rows is not on the device");
             auto *const bankBytes = static_cast<std::byte *>(replacedBase_) + decodeRows_->bankOffset;
             auto *const flow = reinterpret_cast<decode_flow::PreAttentionBank *>(bankBytes + (256u - reinterpret_cast<std::uintptr_t>(bankBytes) % 256u) % 256u);
             auto *const backend = getBackendFor(device());
-            requireRegion(backend && backend->memset(flow, 0, sizeof(decode_flow::PreAttentionBank), device().ordinal, stream), "decode rows could not clear their dataflow bank");
+            requireRegion(backend && backend->memset(flow, 0, bankBytesOfRows, device().ordinal, stream), "decode rows could not clear their dataflow banks");
             const auto heads = static_cast<std::size_t>(s.heads), dim = static_cast<std::size_t>(s.format.headDim);
             const auto access = s.ratio == 4 ? CompressedAccess::Selected : s.ratio ? CompressedAccess::All : CompressedAccess::None;
             std::vector<cuda::NativeAttentionProgram> rows;
@@ -257,14 +260,14 @@ namespace
                         i.weightScale, s.indexer.pool, at(i.scores, r, slots), at(i.selected, r, static_cast<std::size_t>(i.topK))};
                     native.admittedContext = i.contextLimit;
                 }
-                native.flow = flow;
+                native.flow = flow + r;
                 native.exact = weights;
                 auto last = slice(cut, r);
                 last.raw = native.raw;
                 rows.push_back(cuda::NativeAttentionProgram::preparePreSum(device(), first, native, last, generation_, reserve, DecodeAttentionLayout::HopperFlow));
             }
             rows_.emplace(cuda::NativeAttentionRowsProgram::prepare(device(), rows,
-                std::span<std::byte>{static_cast<std::byte *>(replacedBase_) + decodeRows_->byteOffset, decodeRows_->bytes}, generation_));
+                std::span<std::byte>{static_cast<std::byte *>(replacedBase_) + decodeRows_->byteOffset, decodeRows_->bytes}, generation_, reserve));
             decodeRows_->registry->report(decodeRows_->layer, rows_->undo());
             if (auto tape = ingress_->priorTape(stream))
             {

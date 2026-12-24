@@ -113,13 +113,14 @@ void VerifierUndoProgram::record(void *stream) const
 
 struct NativeAttentionRowsProgram::Impl
 {
-    std::vector<NativeAttentionProgram> sealed; ///< The rows, in the order of their positions.
+    NativeAttentionRowsGrid grid;               ///< All rows in one launch.
+    unsigned rows;
     SaveArguments save;                         ///< Its bank is null when the caller keeps nothing.
     std::uint64_t generation;
 };
 
 NativeAttentionRowsProgram NativeAttentionRowsProgram::prepare(DeviceId device, std::span<const NativeAttentionProgram> rows,
-    std::span<std::byte> saved, std::uint64_t workspaceGeneration)
+    std::span<std::byte> saved, std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve)
 {
     const auto count = static_cast<unsigned>(rows.size());
     if (!device.is_cuda() || !count || rows.size() > decode_flow::PreAttentionRowsSchedule::kMaxRows)
@@ -142,7 +143,7 @@ NativeAttentionRowsProgram NativeAttentionRowsProgram::prepare(DeviceId device, 
             throw std::invalid_argument("DeepSeek-V4 pre-attention rows: the bank for replaced state is too small, unaligned or the state cannot be copied");
         save.layer.saved = reinterpret_cast<std::uint8_t *>(saved.data());
     }
-    return NativeAttentionRowsProgram(std::make_shared<const Impl>(Impl{{rows.begin(), rows.end()}, save, workspaceGeneration}));
+    return NativeAttentionRowsProgram(std::make_shared<const Impl>(Impl{NativeAttentionRowsGrid::prepare(device, rows, workspaceGeneration, reserve), count, save, workspaceGeneration}));
 }
 
 void NativeAttentionRowsProgram::record(void *stream, std::uint64_t workspaceGeneration) const
@@ -155,9 +156,9 @@ void NativeAttentionRowsProgram::record(void *stream, std::uint64_t workspaceGen
         saveVerifierRows<<<1, 256, 0, native>>>(impl_->save);
         if (cudaGetLastError() != cudaSuccess) throw std::runtime_error("DeepSeek-V4 pre-attention rows: the save could not be recorded");
     }
-    for (const auto &row : impl_->sealed) row.record(stream, workspaceGeneration);
+    impl_->grid.record(stream, workspaceGeneration);
 }
 
-unsigned NativeAttentionRowsProgram::rows() const noexcept { return static_cast<unsigned>(impl_->sealed.size()); }
+unsigned NativeAttentionRowsProgram::rows() const noexcept { return impl_->rows; }
 const VerifierUndoLayer &NativeAttentionRowsProgram::undo() const noexcept { return impl_->save.layer; }
 } // namespace llaminar2::deepseek4::cuda
