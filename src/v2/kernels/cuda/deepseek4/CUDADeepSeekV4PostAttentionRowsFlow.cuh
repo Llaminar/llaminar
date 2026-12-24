@@ -71,9 +71,11 @@ namespace
         }
 
         /**
+         * @tparam Experts PlacedExperts for verifier rows, StaticHalves for the rows of a draft block.
          * @param table One argument image per row. @param banks One bank per row; the counters and the launch number of the first serve all.
          * @param rows Rows of this launch, 1 to Rows::kMaxRows.
          */
+        template <class Experts>
         __device__ __forceinline__ void execute(const PackedDecodePostArguments *table, Bank *banks, unsigned rows, Scratch &rs)
         {
             Slab &s = rs.slab;
@@ -86,6 +88,7 @@ namespace
                     a.routes.selection.experts != int(kExperts) || a.routes.selection.topK != int(kRoutes) || a.experts.routed.intermediate != 1024 ||
                     a.experts.width != 4096 || !a.sharedFloating.output || a.experts.shared.output || (reinterpret_cast<std::uintptr_t>(a.routerGate) & 15u))
                     cuda_detail::invalidDeviceState();
+                if (!Experts::kPlaced && (a.routes.selection.hashTable || a.expertHalf > 1u)) cuda_detail::invalidDeviceState();
             }
             const unsigned tag = flow::launchTag(banks[0].signals);
             const flow::Phase phase{banks[0].signals, tag};
@@ -134,10 +137,11 @@ namespace
                     const auto &a = table[row];
                     if (kind == Rows::kRanker)
                     {
-                        if (!a.routes.selection.hashTable) rank(a, banks[row], tag, s);
-                        else rankGeneral(a, banks[row], tag, s);
+                        if (!Experts::kPlaced || !a.routes.selection.hashTable) rank<Experts>(a, banks[row], tag, s);
+                        else if constexpr (Experts::kPlaced) rankGeneral(a, banks[row], tag, s);
                         // All checks of the bank, now that nobody waits for them.
-                        if (!threadIdx.x && reinterpret_cast<unsigned long long>(rank_experts::plan_body::acquire(a.experts.routes).source) != s.bank) __trap();
+                        if constexpr (Experts::kPlaced)
+                            if (!threadIdx.x && reinterpret_cast<unsigned long long>(rank_experts::plan_body::acquire(a.experts.routes).source) != s.bank) __trap();
                         phase.arrive(Ranked);
                     }
                     else if (kind < Rows::kSwiGLU)
@@ -182,7 +186,7 @@ namespace
                         stageHidden(requestHidden(table[row]), s.early.expert);
                         learnWhere(banks[row], half >> 6, 1u, half & 1u, parked(s, 1), &s.own);
                     }
-                    const float own = halfTile(plane(s.own), (parkedJob(rs) % Rows::kJobsPerRow >> 1 & 31u) * 32u, s.early.expert, [](unsigned) {});
+                    const float own = halfTile<Experts::kPitch>(plane(s.own), (parkedJob(rs) % Rows::kJobsPerRow >> 1 & 31u) * 32u, s.early.expert, [](unsigned) {});
                     const unsigned done = parkedJob(rs), row = done / Rows::kJobsPerRow, half = done % Rows::kJobsPerRow, tag = parked(s, 1);
                     const unsigned tile = half >> 1, which = half & 1u, route = tile >> 5, first = (tile & 31u) * 32u;
                     if (t < 32u)
@@ -271,6 +275,7 @@ namespace
                         phase.await(Hidden, residual::kWorkers * rows); // The readers normalize the row themselves; the declared output follows here.
                         residual::publishHidden(a.read, banks[row].residual, s.fold[0]);
                     }
+                    if constexpr (Experts::kPlaced)
                     if (kind == Rows::kClerk)
                     {
                         // Checks and records of the choice, beside the expert math. A failed check traps before this kernel ends, so its output is never used.
@@ -294,7 +299,14 @@ namespace
     {
         visitGrid<GridRegion::Post>(table[0].visit, rows);
         __shared__ post_attention_rows::Scratch scratch;
-        post_attention_rows::execute(table, banks, rows, scratch);
+        post_attention_rows::execute<post_attention_flow::PlacedExperts>(table, banks, rows, scratch);
+    }
+    /** @brief The same for the rows of a DSpark draft block, whose whole experts lie in a static table. */
+    __global__ __launch_bounds__(decode_flow::kThreads, decode_flow::kResidents) void postAttentionDraftRowsFlowKernel(const PackedDecodePostArguments *table,
+        decode_flow::PostAttentionBank *banks, unsigned rows)
+    {
+        __shared__ post_attention_rows::Scratch scratch;
+        post_attention_rows::execute<post_attention_flow::StaticHalves>(table, banks, rows, scratch);
     }
 }
 }

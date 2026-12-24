@@ -431,6 +431,49 @@ TEST_F(DeepSeekV4CUDAKernels, PostAttentionRowsFlowEqualsOneRow)
         moved.up = matrix(i + 3, 1);
         moved.down = matrix(i + 3, 2);
     }
+    // The experts of a draft layer: whole matrices in a fixed table. Half h of expert i is its matrix in bank h above, so a participant that
+    // computes half h must publish the bytes of the grid that finds its experts in bank h.
+    using Expert = llaminar2::DeviceMoEExpertDescriptor;
+    DeviceBuffer<std::uint8_t> wholePayload(payload.count * 2u), wholeExponents(exponents.count * 2u);
+    DeviceBuffer<Expert> wholeExperts(experts);
+    {
+        const auto from = download(payload), scale = download(exponents);
+        std::vector<std::uint8_t> joined(wholePayload.count), factors(wholeExponents.count);
+        std::vector<Expert> named(experts);
+        for (int e = 0; e < matrices; ++e)
+            for (int role = 0; role < 3; ++role)
+            {
+                const std::size_t to = 3u * unsigned(e) + unsigned(role), packets = exponentBytes, run = role == 2 ? packets : std::size_t(f);
+                for (unsigned half = 0; half < 2u; ++half)
+                {
+                    const std::size_t at = 3u * unsigned((e + 3 * int(half)) % matrices) + unsigned(role);
+                    for (std::size_t p = 0; p < packets; p += run) // Down: one run of whole K blocks. Gate and Up: f packets per K block.
+                    {
+                        const std::size_t target = 2u * packets * to + 2u * p + half * run;
+                        std::copy_n(from.begin() + std::ptrdiff_t(at * payloadBytes + 16u * p), 16u * run, joined.begin() + std::ptrdiff_t(16u * target));
+                        std::copy_n(scale.begin() + std::ptrdiff_t(at * exponentBytes + p), run, factors.begin() + std::ptrdiff_t(target));
+                    }
+                }
+            }
+        for (int e = 0; e < experts; ++e)
+        {
+            const auto whole = [&](int role) {
+                auto d = matrix(e, role);
+                const std::size_t to = 3u * unsigned(e % matrices) + unsigned(role);
+                d.payload = wholePayload.data + 2u * payloadBytes * to;
+                d.scales = wholeExponents.data + 2u * exponentBytes * to;
+                (role == 2 ? d.k : d.n) = 2 * f;
+                d.blocks_per_row = static_cast<std::uint32_t>(d.k) / 32u;
+                return d;
+            };
+            named[e] = {.gate = whole(0), .up = whole(1), .down = whole(2), .logical_expert_id = e, .owner_participant = 0, .local_slot = e};
+        }
+        upload(wholePayload, joined);
+        upload(wholeExponents, factors);
+        upload(wholeExperts, named);
+        CUDA_OK(cudaStreamSynchronize(stream_));
+    }
+    DeviceBuffer<std::uint8_t> halfTables(2u * Rows::tableBytes(most));
     constexpr int vocabulary = 97;
     DeviceBuffer<std::int32_t> hashes(vocabulary * topK), token(most);
     {
@@ -491,6 +534,25 @@ TEST_F(DeepSeekV4CUDAKernels, PostAttentionRowsFlowEqualsOneRow)
             ASSERT_TRUE(grouped.endCapture());
             ASSERT_EQ(grouped.computeNodeCount(), 1u);
             ASSERT_TRUE(grouped.instantiate());
+            std::vector<std::unique_ptr<llaminar2::CUDAGraphCapture>> halves;
+            for (unsigned half = 0; half < (hashed ? 0u : 2u); ++half)
+            {
+                auto drafted = bindings;
+                for (auto &b : drafted)
+                {
+                    b.runtime = nullptr;
+                    b.staticExperts = backend::StaticExpertHalves{wholeExperts.data, half};
+                }
+                EXPECT_THROW(Post::prepare(device, drafted[0], generation).record(stream_, generation), std::logic_error);
+                const auto draft = Rows::prepare(device, drafted,
+                    std::span<std::byte>{reinterpret_cast<std::byte *>(halfTables.data) + half * Rows::tableBytes(most), Rows::tableBytes(most)}, stream_, generation);
+                halves.push_back(std::make_unique<llaminar2::CUDAGraphCapture>(stream_, ordinal));
+                ASSERT_TRUE(halves.back()->beginCapture());
+                draft.record(stream_, generation);
+                ASSERT_TRUE(halves.back()->endCapture());
+                ASSERT_EQ(halves.back()->computeNodeCount(), 1u);
+                ASSERT_TRUE(halves.back()->instantiate());
+            }
             for (unsigned launch = 0; launch < 3u; ++launch)
             {
                 SCOPED_TRACE(launch);
@@ -509,8 +571,11 @@ TEST_F(DeepSeekV4CUDAKernels, PostAttentionRowsFlowEqualsOneRow)
                     upload(token, tokens);
                 }
                 std::vector<std::pair<const char *, std::vector<std::uint8_t>>> expected;
-                for (const bool together : {false, true})
+                enum class Run { RowByRow, Together, StaticHalf };
+                for (const Run run : {Run::RowByRow, Run::Together, Run::StaticHalf})
                 {
+                    if (run == Run::StaticHalf && hashed) continue; // A draft layer has no hash routing.
+                    SCOPED_TRACE(int(run));
                     upload(runtime, initial);
                     upload(owners, std::vector<int>(topK, -919));
                     for (auto *b : {&trunk, &mixes, &normalized, &ffnPost, &ffnComb, &gateScratch, &upScratch, &shared, &routed, &combined, &scales, &hiddenScales,
@@ -519,7 +584,8 @@ TEST_F(DeepSeekV4CUDAKernels, PostAttentionRowsFlowEqualsOneRow)
                     for (auto *b : {&codes, &hiddenCodes}) upload(*b, std::vector<std::int8_t>(b->count, -128));
                     seedDecodePost(visits);
                     CUDA_OK(cudaStreamSynchronize(stream_));
-                    if (together) ASSERT_TRUE(grouped.launch());
+                    if (run == Run::Together) ASSERT_TRUE(grouped.launch());
+                    else if (run == Run::StaticHalf) ASSERT_TRUE(halves[r.active_bank]->launch());
                     else
                         for (unsigned row = 0; row < count; ++row)
                         {
@@ -555,7 +621,7 @@ TEST_F(DeepSeekV4CUDAKernels, PostAttentionRowsFlowEqualsOneRow)
                     keep("factors of the experts", scales, topK * f / 32);
                     keep("routed output", routed, width);
                     keep("combined output", combined, width);
-                    if (!together)
+                    if (run == Run::RowByRow)
                     {
                         expected = std::move(words);
                         const auto row = download(combined);

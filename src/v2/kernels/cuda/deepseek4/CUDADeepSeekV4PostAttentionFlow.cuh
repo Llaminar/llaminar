@@ -346,13 +346,31 @@ namespace
             if (ticket && !transient) index = unsigned(issue8(&reinterpret_cast<const ::llaminar2::DeviceMoEOverlayEpochTicket *>(ticket)->selector));
             return reinterpret_cast<unsigned long long>(banks + (index & 1u));
         }
+        /** @brief Experts of a target layer: the placement bank of the request, and matrices that hold the middle columns of this participant only. */
+        struct PlacedExperts
+        {
+            static constexpr bool kPlaced = true;
+            static constexpr unsigned kPitch = 1024; ///< Middle width of the matrices, the distance of neighbouring K blocks in Gate and Up.
+            __device__ __forceinline__ static unsigned long long table(const PackedDecodePostArguments &a) { return bankAddress(reinterpret_cast<const void *>(a.experts.routes.runtime)); }
+        };
+        /**
+         * @brief Experts of a draft layer: a fixed table of whole matrices. Every participant computes one half of the middle width, and the sum of
+         * the participants is the result. A half of Gate and Up begins 1024 packets into every K block. A half of Down is 32 whole K blocks.
+         */
+        struct StaticHalves
+        {
+            static constexpr bool kPlaced = false;
+            static constexpr unsigned kPitch = 2048;
+            __device__ __forceinline__ static unsigned long long table(const PackedDecodePostArguments &a) { return reinterpret_cast<unsigned long long>(a.staticExperts); }
+        };
         /** @brief Addresses of Gate, Up and Down of one expert, checked for this program. */
         struct ExpertPointers { Pointers matrix[3]; };
         /**
          * @brief Look one expert up. Every thread of the choosing block does this for its own expert before the scores exist, and the winners
          * send the addresses with the choice. The blocks that load the weights would otherwise make one more dependent trip to the descriptors.
          */
-        __device__ __forceinline__ ExpertPointers lookUp(unsigned long long bank, unsigned expert)
+        template <class Experts = PlacedExperts>
+        __device__ __forceinline__ ExpertPointers lookUp(unsigned long long bank, unsigned expert, unsigned half = 0u)
         {
             using Matrix = DeviceNativeQuantisedMatrixDesc;
             constexpr unsigned book = offsetof(Matrix, codebook_id), layout = offsetof(Matrix, metadata_layout), shape = offsetof(Matrix, n);
@@ -374,10 +392,11 @@ namespace
             for (unsigned m = 0; m < 3; ++m)
             {
                 const auto *const w = word[m];
-                const unsigned long long size = m == 2u ? 4096ull | 1024ull << 32 : 1024ull | 4096ull << 32; // n, k
+                const unsigned long long size = m == 2u ? 4096ull | (unsigned long long)(Experts::kPitch) << 32 : Experts::kPitch | 4096ull << 32; // n, k
                 // Admission has seen every expert of the layer. A matrix that this program cannot use stops the block that would load it.
                 const bool usable = (unsigned(w[3] >> (book % 8u * 8u)) & 255u) == kMX && !(unsigned(w[4] >> (layout % 8u * 8u)) & 255u) && w[2] == size && !((w[0] | w[1]) & 15u);
-                p.matrix[m] = {usable ? w[0] : 0ull, usable ? w[1] : 0ull};
+                const unsigned long long skipped = Experts::kPlaced ? 0ull : half * (m == 2u ? 32ull * 4096ull : 1024ull); // packets of 16 bytes, one exponent each
+                p.matrix[m] = {usable ? w[0] + 16ull * skipped : 0ull, usable ? w[1] + skipped : 0ull};
             }
             return p;
         }
@@ -406,14 +425,14 @@ namespace
             flow::send(memory.order + 2u * k + 1u, tag, weight);
         }
         /** @brief Rank the experts by their scores and send the choice. Every other policy uses rankGeneral(). */
+        template <class Experts = PlacedExperts>
         __device__ __forceinline__ void rank(const PackedDecodePostArguments &a, Bank &memory, unsigned tag, Slab &s)
         {
             const auto &r = a.routes;
             const float bias = expertBias(r);
-            // The placement bank of this request.
-            if (!threadIdx.x) s.bank = bankAddress(reinterpret_cast<const void *>(a.experts.routes.runtime));
+            if (!threadIdx.x) s.bank = Experts::table(a);
             __syncthreads();
-            const ExpertPointers mine = lookUp(s.bank, threadIdx.x & (kExperts - 1u));
+            const ExpertPointers mine = lookUp<Experts>(s.bank, threadIdx.x & (kExperts - 1u), unsigned(a.expertHalf));
             float x[1];
             flow::collect(x, tag, [&](unsigned) { return memory.logit + threadIdx.x; });
             selectTeam(r, s.team, bias, x[0], [&] {
@@ -589,8 +608,8 @@ namespace
             __syncthreads();
         }
         /** @brief Gate or Up of 32 columns: sixteen ordered partials of eight packets, folded in this block. Lane i of warp 0 gets column i. */
-        /** @param beside Runs before batch 0..3 of the weights is requested. */
-        template <class Beside>
+        /** @param beside Runs before batch 0..3 of the weights is requested. @tparam Pitch Packets between neighbouring K blocks. */
+        template <unsigned Pitch = 1024u, class Beside>
         __device__ __forceinline__ float halfTile(const Plane &w, unsigned first, Slab::Expert &s, const Beside &beside)
         {
             const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
@@ -606,13 +625,13 @@ namespace
                     int4 packed[4];
                     unsigned exponents = 0;
                     {
-                        const unsigned at = (k + from) * 1024u + first + lane;
+                        const unsigned at = (k + from) * Pitch + first + lane;
                         unsigned exponent[4];
 #pragma unroll
                         for (unsigned j = 0; j < 4; ++j)
                         {
-                            packed[j] = load16(w.payload + at + j * 1024u);
-                            exponent[j] = load1(w.exponent + at + j * 1024u);
+                            packed[j] = load16(w.payload + at + j * Pitch);
+                            exponent[j] = load1(w.exponent + at + j * Pitch);
                         }
                         exponents = exponent[0] | exponent[1] << 8 | exponent[2] << 16 | exponent[3] << 24; // one register while the packets are used
                     }

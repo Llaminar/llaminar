@@ -15,6 +15,10 @@ extern "C" const void *llaminarPostAttentionRowsFlowEntry() noexcept
 {
     return reinterpret_cast<const void *>(&postAttentionRowsFlowKernel);
 }
+extern "C" const void *llaminarPostAttentionDraftRowsFlowEntry() noexcept
+{
+    return reinterpret_cast<const void *>(&postAttentionDraftRowsFlowKernel);
+}
 } // namespace llaminar2::deepseek4::cuda
 #else
 #include "CUDADeepSeekV4RowArguments.cuh"
@@ -23,6 +27,7 @@ namespace llaminar2::deepseek4::cuda
 {
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
 extern "C" const void *llaminarPostAttentionRowsFlowEntry() noexcept;
+extern "C" const void *llaminarPostAttentionDraftRowsFlowEntry() noexcept;
 #endif
 static_assert(sizeof(PackedDecodePostArguments) % sizeof(std::uint64_t) == 0 && std::is_trivially_copyable_v<PackedDecodePostArguments>);
 static_assert(sizeof(PackedDecodePostArguments) <= decode_flow::kPostRowArgumentBytes, "raise kPostRowArgumentBytes: memory planning reserves it per verifier row");
@@ -54,11 +59,13 @@ PackedDecodePostAttentionRowsProgram PackedDecodePostAttentionRowsProgram::prepa
     {
         if (!rows[r].flow || rows[r].flow != rows[0].flow + r)
             throw std::invalid_argument("DeepSeek-V4 post-attention rows: every row needs the next bank of one array");
-        if (rows[r].runtime != rows[0].runtime || rows[r].router.gate.data() != rows[0].router.gate.data() || rows[r].ffnRead.gain != rows[0].ffnRead.gain)
+        if (rows[r].staticExperts.has_value() != rows[0].staticExperts.has_value() ||
+            (rows[r].staticExperts && (rows[r].staticExperts->table != rows[0].staticExperts->table || rows[r].staticExperts->half != rows[0].staticExperts->half)) ||
+            rows[r].runtime != rows[0].runtime || rows[r].router.gate.data() != rows[0].router.gate.data() || rows[r].ffnRead.gain != rows[0].ffnRead.gain)
             throw std::invalid_argument("DeepSeek-V4 post-attention rows: the rows belong to different layers");
         sealed.push_back(PackedDecodePostAttentionProgram::prepare(device, rows[r], workspaceGeneration));
     }
-    const auto admitted = Boundary::prepare(device, llaminarPostAttentionRowsFlowEntry(), kThreads, 0u, workspaceGeneration, NativeResidentLaunchPolicy::Cooperative, reserve);
+    const auto admitted = Boundary::prepare(device, rows[0].staticExperts ? llaminarPostAttentionDraftRowsFlowEntry() : llaminarPostAttentionRowsFlowEntry(), kThreads, 0u, workspaceGeneration, NativeResidentLaunchPolicy::Cooperative, reserve);
     if (!S::admits(admitted.maximumGrid(), count))
         throw std::invalid_argument("DeepSeek-V4 post-attention rows: the device does not keep the whole grid resident");
     auto *const images = reinterpret_cast<PackedDecodePostArguments *>(table.data());

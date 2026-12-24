@@ -61,6 +61,16 @@ namespace llaminar2::deepseek4::cuda
     /** @brief Explicit original producer of ordinary decode routing demand, or no histogram write. */
     enum class DecodeDemandPublication : std::uint8_t { None, OriginalDeviceLedger };
 
+    /**
+     * @brief Experts of a draft layer: whole MXFP4 matrices in a fixed device table, of which every participant computes one half of the middle
+     * width. The table is immutable. No placement, epoch or demand belongs to it.
+     */
+    struct StaticExpertHalves
+    {
+        const DeviceMoEExpertDescriptor *table; ///< One descriptor per expert, in device memory.
+        std::uint32_t half;                     ///< 0 or 1.
+    };
+
     /** @brief Complete exact-row post-attention roles, independent of capacity-controlled prefill. */
     struct PackedDecodePostAttentionBinding
     {
@@ -85,6 +95,8 @@ namespace llaminar2::deepseek4::cuda
          *  routed expert of the layer has MXFP4 matrices, see admitsPostAttentionFlow(). */
         decode_flow::PostAttentionBank *flow = nullptr;
         PeerPushBinding ffnSum{}; ///< Declared inline sum of the combined FFN partial; the next ingress receives it.
+        /** Instead of `runtime`, for PackedDecodePostAttentionRowsProgram only. The caller has checked the matrices as for `flow`. */
+        std::optional<StaticExpertHalves> staticExperts{};
     };
 
     /** @brief Cold verification and one native cooperative submission on the original stream. */

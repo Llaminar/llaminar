@@ -25,7 +25,7 @@
 #include <span>
 #include <variant>
 
-namespace llaminar2 { struct DeviceMoELayerRuntime; }
+namespace llaminar2 { struct DeviceMoELayerRuntime; struct DeviceMoEExpertDescriptor; }
 
 namespace llaminar2::deepseek4::cuda
 {
