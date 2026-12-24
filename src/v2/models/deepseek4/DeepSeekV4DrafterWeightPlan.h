@@ -13,6 +13,7 @@
 #include "loaders/WeightPlan.h"
 #include "planning/PhysicalMemoryAuthority.h"
 
+#include <optional>
 #include <utility>
 
 namespace llaminar2::deepseek4
@@ -87,9 +88,11 @@ public:
      * @brief Resolve draft weight ownership and exact staging geometry on one participant.
      * @param target Original loader with the authenticated, active pair.
      * @param device Exact device resolving the complete block.
+     * @param half This participant of two, if its draft runs on the FP8 halves of the decode dataflows (DeepSeekV4DrafterHalfLoad.h).
      * @return Immutable original draft loading requirements and native byte quotes.
      */
-    [[nodiscard]] static DrafterPairedWeightRequirements declare(ModelLoader &target, DeviceId device);
+    [[nodiscard]] static DrafterPairedWeightRequirements declare(ModelLoader &target, DeviceId device,
+        std::optional<unsigned> half = std::nullopt);
 
     /**
      * @brief Contribute paired native weights and one serial setup allowance to the original target plan.
@@ -113,6 +116,8 @@ public:
     const WeightPlan &weightPlan() const noexcept { return weights_; }
     /** @return Concurrent draft-only native roots; exclude borrowed vocabulary tables. */
     std::size_t retainedBytes() const noexcept { return retained_bytes_; }
+    /** @return Participant whose FP8 halves are part of these weights. */
+    std::optional<unsigned> half() const noexcept { return half_; }
     /** @return Serialized host upload/CPU-reader peak, not a physical allocation. */
     std::size_t hostStagingBytes() const noexcept { return host_staging_bytes_; }
     /** @return Serialized on-device upload peak; absent for the CPU participant. */
@@ -121,14 +126,15 @@ public:
 private:
     /** @brief Keep the authenticated original loaders and the projections of this one quote. */
     DrafterPairedWeightRequirements(const DeepSeekV4DrafterManifest &manifest, ModelLoader &draft, WeightPlan weights,
-        std::size_t retained, std::size_t host_staging, std::size_t device_staging)
+        std::size_t retained, std::size_t host_staging, std::size_t device_staging, std::optional<unsigned> half = std::nullopt)
         : manifest_(manifest), draft_(draft), weights_(std::move(weights)), retained_bytes_(retained),
-          host_staging_bytes_(host_staging), device_staging_bytes_(device_staging) {}
+          host_staging_bytes_(host_staging), device_staging_bytes_(device_staging), half_(half) {}
 
     const DeepSeekV4DrafterManifest &manifest_;
     ModelLoader &draft_;
     WeightPlan weights_;
     std::size_t retained_bytes_, host_staging_bytes_, device_staging_bytes_;
+    std::optional<unsigned> half_;
 };
 
 } // namespace llaminar2::deepseek4

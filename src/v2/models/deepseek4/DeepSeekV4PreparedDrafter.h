@@ -10,6 +10,7 @@
 #pragma once
 
 #include "loaders/WeightIdentity.h"
+#include "DeepSeekV4DrafterHalfLoad.h"
 #include "DeepSeekV4DrafterWeightPlan.h"
 #include "kernels/common/DeviceNativeQuantisedMatrixDesc.h"
 #include "loaders/ModelContext.h"
@@ -125,6 +126,8 @@ public:
     PreparedWeightStore &store() const { return *manager_->preparedWeightStore(); }
     /** @return The target's prepared store that owns the borrowed output projection. */
     PreparedWeightStore &targetStore() const noexcept { return *target_store_; }
+    /** @return FP8 halves of this participant, or null when the quote has none. */
+    const std::shared_ptr<const DrafterHalves> &halves() const noexcept { return halves_; }
     /** @return Exact admitted participant; never supplied a second time by a graph caller. */
     DeviceId device() const noexcept { return device_; }
 
@@ -178,5 +181,6 @@ private:
     std::unique_ptr<WeightManager> manager_;
     FrozenModelWeightSet frozen_;
     DeviceId device_;
+    std::shared_ptr<const DrafterHalves> halves_;
 };
 } // namespace llaminar2::deepseek4

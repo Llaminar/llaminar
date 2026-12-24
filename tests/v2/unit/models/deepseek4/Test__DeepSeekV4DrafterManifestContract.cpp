@@ -1023,6 +1023,9 @@ TEST(DeepSeekV4DrafterWeightPlan, ColdPairedBOMCountsRetainedWeightsAndOnlyOneLo
         EXPECT_EQ(planned.retainedBytes(), paired.retainedBytes());
         EXPECT_EQ(planned.hostStagingBytes(), paired.hostStagingBytes());
         EXPECT_EQ(planned.deviceStagingBytes(), paired.deviceStagingBytes());
+        // This tiny pair has other shapes than the published drafters, so nobody may price halves for it.
+        EXPECT_FALSE(paired.half().has_value());
+        EXPECT_THROW((void)DrafterPairedWeightRequirements::declare(main, execution.device, 0u), std::invalid_argument);
 
         PhysicalMemoryPlanBuilder baseline;
         baseline.add(execution, primary, 4096);

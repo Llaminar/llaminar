@@ -2,6 +2,7 @@
  * @brief The packed half of a drafter matrix is the same cut of the packed whole, and weights that FP8 does not hold are refused.
  */
 #include "kernels/deepseek4/DeepSeekV4DrafterHalfPlanes.h"
+#include "models/deepseek4/DeepSeekV4DrafterHalfLoad.h"
 
 #include <gtest/gtest.h>
 #include <bit>
@@ -103,4 +104,33 @@ TEST(DeepSeekV4DrafterHalfPlanes, RefusesWeightsThatFP8DoesNotHold)
     s.kv = s.kv.first(s.kv.size() - 1u);
     EXPECT_THROW(packDrafterHalf(s, 0u, packed), std::invalid_argument);
     EXPECT_THROW(packDrafterHalf(stage.sources(), 0u, std::span{packed}.first(1u)), std::invalid_argument);
+}
+
+TEST(DeepSeekV4DrafterHalfPlanes, QuoteChargesEveryStageAndTheLargestScratch)
+{
+    using namespace llaminar2;
+    std::size_t payload = 0, largest = 0, scratch = 0;
+    for (std::size_t i = 0; i < L::kPlanes; ++i)
+    {
+        const auto which = static_cast<P>(i);
+        payload += L::plane(which).bytes();
+        largest = std::max(largest, L::plane(which).bytes());
+        scratch = std::max(scratch, drafterHalfScratchWords(which) * sizeof(std::uint16_t));
+    }
+    const auto one = quoteDrafterHalves(1u, DeviceId::cuda(0)), three = quoteDrafterHalves(3u, DeviceId::cuda(1));
+    EXPECT_GE(one.retainedBytes, payload);
+    EXPECT_GE(three.retainedBytes, 3u * payload);
+    EXPECT_LE(three.retainedBytes, 3u * payload + 3u * L::kPlanes * 4096u); // Nothing but alignment beside the payload.
+    EXPECT_GE(one.staging.staging_slot_bytes, largest); // An operand is packed into one slot.
+    EXPECT_EQ(one.hostStagingBytes, one.staging.host_staging_bytes + scratch);
+    EXPECT_EQ(three.hostStagingBytes, one.hostStagingBytes); // Stages are packed one after the other.
+}
+
+TEST(DeepSeekV4DrafterHalfPlanes, OneOperandNeedsItsExactScratch)
+{
+    const Stage stage;
+    std::vector<std::uint8_t> output(L::plane(P::OutputB).bytes());
+    std::vector<std::uint16_t> scratch(drafterHalfScratchWords(P::OutputB) - 1u);
+    EXPECT_THROW(packDrafterHalfPlane(stage.sources(), 0u, P::OutputB, output, scratch), std::invalid_argument);
+    EXPECT_EQ(drafterHalfScratchWords(P::QueryB), 0u); // A cut by rows is read in place.
 }

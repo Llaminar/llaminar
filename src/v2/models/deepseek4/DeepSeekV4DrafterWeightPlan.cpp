@@ -6,6 +6,7 @@
  * and PhysicalMemoryAuthority still own preparation, allocation and retirement.
  */
 #include "DeepSeekV4DrafterWeightPlan.h"
+#include "DeepSeekV4DrafterHalfLoad.h"
 
 #include "kernels/common/NativeEmbeddingLayout.h"
 #include "kernels/cpu/gemm/CPUWeightPreparationGeometry.h"
@@ -355,7 +356,8 @@ DrafterCUDAWeightMemory quoteDrafterCUDAWeightMemory(const DeepSeekV4DrafterMani
     return result;
 }
 
-DrafterPairedWeightRequirements DrafterPairedWeightRequirements::declare(ModelLoader &target, DeviceId device)
+DrafterPairedWeightRequirements DrafterPairedWeightRequirements::declare(ModelLoader &target, DeviceId device,
+    std::optional<unsigned> half)
 {
     const auto *manifest = target.drafterManifest();
     if (!manifest || (!device.is_cpu() && !device.is_cuda()))
@@ -365,13 +367,18 @@ DrafterPairedWeightRequirements DrafterPairedWeightRequirements::declare(ModelLo
     // Draft and target coexist and their same-name block roles must never share it.
     const ModelContextId id{reinterpret_cast<std::uintptr_t>(&draft)};
     auto weights = makeDrafterWeightPlan(*manifest, id, device);
+    if (half && (!device.is_cuda() || *half >= DrafterHalfLayout::kParticipants || !hasDrafterHalves(*manifest)))
+        throw std::invalid_argument("DeepSeek-V4 drafter halves need one of two CUDA participants and BF16 matrices of the published shape");
     if (device.is_cpu())
     {
         const auto quote = quoteDrafterCPUWeightMemory(*manifest, draft, id, device);
         return {*manifest, draft, std::move(weights), quote.retainedBytes, quote.stagingPeakBytes, 0};
     }
     const auto quote = quoteDrafterCUDAWeightMemory(*manifest, draft, id, device);
-    return {*manifest, draft, std::move(weights), quote.retainedBytes, quote.hostStagingPeakBytes, quote.packedStaging.staging_bytes};
+    if (!half) return {*manifest, draft, std::move(weights), quote.retainedBytes, quote.hostStagingPeakBytes, quote.packedStaging.staging_bytes};
+    const auto halves = quoteDrafterHalves(manifest->stages(), device); // Loaded before the packed matrices, whose staging is not allocated yet.
+    return {*manifest, draft, std::move(weights), quote.retainedBytes + halves.retainedBytes, std::max(quote.hostStagingPeakBytes, halves.hostStagingBytes),
+        std::max(quote.packedStaging.staging_bytes, halves.staging.staging_bytes), half};
 }
 
 PhysicalMemoryPlanBuilder DrafterPairedWeightRequirements::extendColdPlan(const PhysicalMemoryPlan &target,

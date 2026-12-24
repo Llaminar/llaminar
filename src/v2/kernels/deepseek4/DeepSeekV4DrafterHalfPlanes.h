@@ -88,43 +88,75 @@ struct DrafterHalfSources
     std::span<const std::uint16_t> queryA, kv, queryB, outputA, outputB, sharedGate, sharedUp, sharedDown;
 };
 
+/** @return BF16 words of scratch that packDrafterHalfPlane() needs for one operand. */
+[[nodiscard]] constexpr std::size_t drafterHalfScratchWords(DrafterHalfPlane which)
+{
+    if (which == DrafterHalfPlane::SharedGateUp) return (SharedFP8Geometry::packStagingBytes() + 1u) / 2u;
+    const auto c = DrafterHalfLayout::cut(which, 0u);
+    return c.partWidth == c.width ? 0u : c.cells();
+}
+
 /**
- * @brief Pack all operands of a stage for one participant.
- * @param output DrafterHalfLayout::bytes() bytes, the image of the device allocation. Gaps between the operands are cleared.
+ * @brief Pack one operand of a stage for one participant.
+ * @param output DrafterHalfLayout::plane(which).bytes() bytes: codes, then exponents.
+ * @param scratch drafterHalfScratchWords(which) words.
  * @throws std::invalid_argument For wrong extents, or for a weight that FP8 does not hold exactly.
  */
-inline void packDrafterHalf(const DrafterHalfSources &s, unsigned half, std::span<std::uint8_t> output)
+inline void packDrafterHalfPlane(const DrafterHalfSources &s, unsigned half, DrafterHalfPlane which, std::span<std::uint8_t> output,
+    std::span<std::uint16_t> scratch)
 {
     using P = DrafterHalfPlane;
     using L = DrafterHalfLayout;
+    const auto c = L::cut(which, half);
+    const auto plane = L::plane(which);
+    if (output.size() != plane.bytes() || scratch.size() != drafterHalfScratchWords(which))
+        throw std::invalid_argument("DeepSeek-V4 drafter FP8 halves: wrong output or scratch size");
+    const auto whole = [&](std::span<const std::uint16_t> source) {
+        if (source.size() != std::size_t(c.rows) * c.width) throw std::invalid_argument("DeepSeek-V4 drafter FP8 halves: wrong source size");
+        return source;
+    };
+    const auto rows = [&](std::span<const std::uint16_t> source) { return whole(source).subspan(std::size_t(c.firstRow) * c.width, c.cells()); };
+    if (which == P::SharedGateUp)
+    {
+        const std::span staging(reinterpret_cast<std::uint8_t *>(scratch.data()), SharedFP8Geometry::packStagingBytes());
+        SharedFP8WeightEncoding::packGateUp(rows(s.sharedGate), rows(s.sharedUp), output, staging);
+        return;
+    }
+    const auto source = [&] {
+        switch (which)
+        {
+        case P::QueryA: return s.queryA;
+        case P::KV: return s.kv;
+        case P::QueryB: return s.queryB;
+        case P::OutputA: return s.outputA;
+        case P::OutputB: return s.outputB;
+        case P::SharedDown: return s.sharedDown;
+        default: throw std::invalid_argument("DeepSeek-V4 drafter: unknown FP8 operand");
+        }
+    }();
+    std::span<const std::uint16_t> part;
+    if (c.partWidth == c.width) part = rows(source);
+    else // A cut by columns is no interval of the source.
+    {
+        for (unsigned row = 0; row < c.partRows; ++row)
+            std::copy_n(whole(source).begin() + std::ptrdiff_t(std::size_t(c.firstRow + row) * c.width + c.firstColumn), c.partWidth,
+                scratch.begin() + std::ptrdiff_t(std::size_t(row) * c.partWidth));
+        part = scratch;
+    }
+    SharedFP8WeightEncoding::packLosslessly(part, c.partRows, c.partWidth, output.first(plane.codes), output.last(plane.scales));
+}
+
+/** @brief Pack all operands of a stage into one image of DrafterHalfLayout::bytes() bytes. Gaps between the operands are cleared. */
+inline void packDrafterHalf(const DrafterHalfSources &s, unsigned half, std::span<std::uint8_t> output)
+{
+    using L = DrafterHalfLayout;
     if (output.size() != L::bytes()) throw std::invalid_argument("DeepSeek-V4 drafter FP8 halves: wrong output size");
     std::fill(output.begin(), output.end(), std::uint8_t{0});
-    // A cut by rows is one interval of the source. A cut by columns is gathered first.
-    std::vector<std::uint16_t> gathered;
-    const auto part = [&](std::span<const std::uint16_t> source, P which) -> std::span<const std::uint16_t> {
-        const auto c = L::cut(which, half);
-        if (source.size() != std::size_t(c.rows) * c.width) throw std::invalid_argument("DeepSeek-V4 drafter FP8 halves: wrong source size");
-        if (c.partWidth == c.width) return source.subspan(std::size_t(c.firstRow) * c.width, c.cells());
-        gathered.resize(c.cells());
-        for (unsigned row = 0; row < c.partRows; ++row)
-            std::copy_n(source.begin() + std::ptrdiff_t(std::size_t(c.firstRow + row) * c.width + c.firstColumn), c.partWidth,
-                gathered.begin() + std::ptrdiff_t(std::size_t(row) * c.partWidth));
-        return gathered;
-    };
-    const auto plain = [&](std::span<const std::uint16_t> source, P which) {
-        const auto c = L::cut(which, half);
-        const auto plane = L::plane(which);
-        SharedFP8WeightEncoding::packLosslessly(part(source, which), c.partRows, c.partWidth, output.subspan(L::offset(which), plane.codes),
-            output.subspan(L::offset(which) + plane.codes, plane.scales));
-    };
-    plain(s.queryA, P::QueryA);
-    plain(s.kv, P::KV);
-    plain(s.queryB, P::QueryB);
-    plain(s.outputA, P::OutputA);
-    plain(s.outputB, P::OutputB);
-    plain(s.sharedDown, P::SharedDown);
-    std::vector<std::uint8_t> staging(SharedFP8Geometry::packStagingBytes());
-    SharedFP8WeightEncoding::packGateUp(part(s.sharedGate, P::SharedGateUp), part(s.sharedUp, P::SharedGateUp),
-        output.subspan(L::offset(P::SharedGateUp), L::plane(P::SharedGateUp).bytes()), staging);
+    for (std::size_t i = 0; i < L::kPlanes; ++i)
+    {
+        const auto which = static_cast<DrafterHalfPlane>(i);
+        std::vector<std::uint16_t> scratch(drafterHalfScratchWords(which));
+        packDrafterHalfPlane(s, half, which, output.subspan(L::offset(which), L::plane(which).bytes()), scratch);
+    }
 }
 } // namespace llaminar2::deepseek4

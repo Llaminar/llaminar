@@ -8,6 +8,7 @@
  */
 #include "DeepSeekV4PreparedDrafter.h"
 #include "backends/ExplicitGPUStream.h"
+#include "backends/BackendManager.h"
 #include "backends/IWorkerGPUContext.h"
 #include "backends/NativeContextPreparation.h"
 #include "loaders/ExpertGemmRegistry.h"
@@ -96,6 +97,12 @@ DeepSeekV4PreparedDrafter DeepSeekV4PreparedDrafter::materialize(std::shared_ptr
     auto prepared = DeepSeekV4PreparedDrafter(std::move(target), std::move(targetStore),
         std::move(draft), std::move(frozen), device);
     if (cuda) prepared.publishCUDARawOperands(quote, *cuda);
+    if (quote.half())
+    {
+        auto *backend = getBackendFor(device);
+        if (!backend) throw std::logic_error("DeepSeek-V4 drafter halves have no CUDA backend");
+        prepared.halves_ = DrafterHalves::load(prepared, *quote.half(), *backend, memory); // The matrices still have their host source.
+    }
     if (!prepared.manager_->prepareWeightsForDevice(prepared.frozen_, device, /*include_expert_jobs=*/true))
         throw std::runtime_error("DeepSeek-V4 drafter native paired weight preparation failed");
     return prepared;
