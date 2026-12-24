@@ -75,7 +75,7 @@ DSpark, and between 7% slower and 17% faster for NextN, which has already paid f
 ## GPU runs, December 24
 
 Two H100 NVL cards, TP2, sources of `672586056` with the GPU placements switched on for the test, cards exclusive, CPU shared with other jobs.
-**DSpark returns the text of ordinary decode, but is not faster yet, so the placements stay off.**
+**Both methods return the text of ordinary decode, but neither is faster yet, so the placements stay off.**
 
 Release server, Vision-Exp `UD-Q8_K_XL` with its BF16 drafter, seven prompts in three rounds, up to 1,024 greedy tokens, first round left out of the medians:
 
@@ -89,7 +89,16 @@ Release server, Vision-Exp `UD-Q8_K_XL` with its BF16 drafter, seven prompts in 
 All 21 texts equal those without a drafter. A transaction takes 20.5 ms and yields 3.4 tokens on average. Each card holds 12 GiB more than without a drafter
 (82,985 → 95,025 MiB), because it still keeps whole drafter experts, of which it computes one half.
 
-GPU clock readings in a separate diagnostic build, one prompt of 128 tokens, five proposals:
+The same server, prompts and rounds with V4-Flash `UD-Q8_K_XL` and its own NextN weights. All 63 texts equal those without a drafter:
+
+| NextN proposals | Median, coding | Median, general | Time per transaction | Tokens per transaction | Memory per card |
+|---:|---:|---:|---:|---:|---:|
+| off | 216.4 tok/s | 216.5 tok/s | n/a | n/a | 82,985 MiB |
+| 1 | 172.4 tok/s | 165.5 tok/s | 11.5 ms | 1.9 | 87,471 MiB |
+| 2 | 175.1 tok/s | 160.3 tok/s | 15.7 ms | 2.5 | 87,473 MiB |
+| 3 | 156.5 tok/s | 133.4 tok/s | 19.9 ms | 2.7 | 87,477 MiB |
+
+DSpark: GPU clock readings in a separate diagnostic build, one prompt of 128 tokens, five proposals:
 
 | Part | Drafter whole on each card (Q8_0) | Drafter split over the cards (BF16) |
 |---|---:|---:|
