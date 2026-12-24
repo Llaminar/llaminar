@@ -37,6 +37,7 @@
 #include <cstring>
 #include <filesystem>
 #include <span>
+#include <thread>
 #include <unistd.h>
 #include <algorithm>
 #include <map>
@@ -196,6 +197,7 @@ namespace llaminar2::test
                 EXPECT_TRUE(runner_->beginServingBatch(capacity)) << runner_->lastError();
                 for (int step = 0; step < 400; ++step)
                 {
+                    if (step && step == after_first_write_) giveTheDiskTime();
                     if (auto it = entries.find(step); it != entries.end())
                         for (const auto &request : it->second)
                             EXPECT_TRUE(runner_->submitServingRequest(request));
@@ -232,6 +234,26 @@ namespace llaminar2::test
                 }
                 runner_->endServingBatch();
                 return outcomes;
+            }
+
+            /**
+             * @brief Step the session until the disk tier has a complete prompt.
+             *
+             * Steps do not wait for a disk, and disks differ in speed. A pool with room for
+             * more states writes nothing yet; then this ends after two seconds.
+             */
+            void giveTheDiskTime()
+            {
+                const auto stored = [&] {
+                    const auto sources = runner_->prefixCacheTelemetrySources();
+                    const auto disk = sources.empty() ? nullptr : sources.front().publisher->sources().disk;
+                    return disk && disk->snapshot().entries > 0;
+                };
+                for (int wait = 0; wait < 2000 && !stored(); ++wait)
+                {
+                    EXPECT_TRUE(runner_->stepServingBatch().empty()) << "nothing else runs meanwhile";
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
             }
 
             /** Tokens of @p request generated alone. */
@@ -355,6 +377,7 @@ namespace llaminar2::test
 
             std::unique_ptr<IOrchestrationRunner> runner_;
             std::string store_directory_;
+            int after_first_write_ = 0; ///< Before this step run() gives the disk time; zero never waits.
         };
 
         /** @test R53 §8.3/§8.4 on the REAL model: a pooled serving session
@@ -1712,8 +1735,13 @@ namespace llaminar2::test
                 const auto b = branch(2, a, 0, 150, 0.0f, 2);
                 const auto c = branch(3, a, 0, 100, 0.0f, 3);
                 const auto question = branch(4, a, 147, 170, 0.8f, 4);
-                const auto got = this->run({{0, {a}}, {20, {b}}, {40, {c}}, {60, {question}}}, {}, 4);
-                ASSERT_EQ(got.size(), 4u);
+                // The states of A leave RAM for those of B and C only once they are on disk. Until
+                // then a request goes without saving its own, so the first one just starts the write.
+                const auto first = branch(5, a, 0, 150, 0.0f, 5);
+                this->after_first_write_ = 40;
+                const auto got = this->run({{0, {a}}, {20, {first}}, {40, {b}}, {60, {c}}, {80, {question}}}, {}, 4);
+                this->after_first_write_ = 0;
+                ASSERT_EQ(got.size(), 5u);
                 EXPECT_EQ(got.at(4).pooled_source_tier, "disk");
                 EXPECT_EQ(got.at(4).cached_prompt_tokens, pageEnd());
 
@@ -1723,7 +1751,7 @@ namespace llaminar2::test
                 EXPECT_GE(again.at(4).cached_prompt_tokens, pageEnd());
                 EXPECT_EQ(again.at(4).logit_digests, got.at(4).logit_digests);
 
-                expectCold(got, {a, b, c, question});
+                expectCold(got, {a, first, b, c, question});
             }
         };
 
