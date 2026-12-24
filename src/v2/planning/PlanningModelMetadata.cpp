@@ -57,15 +57,17 @@ namespace llaminar2
             const auto origin = loader.drafterOrigin();
             if (!manifest || !artifact || !origin || loader.predictorManifest() || loader.ggufPredictorDirectory())
                 throw std::invalid_argument("Planning metadata requires a target with its bound drafter");
-            const auto q8 = [](const deepseek4::DrafterWeightSource &source) { return source.tensor.type == GGUFTensorType::Q8_0; };
-            bool q8Context = q8(manifest->global(manifest->method() == DrafterMethod::LearnedNextN
+            const auto fits = [](const deepseek4::DrafterWeightSource &source) {
+                return source.tensor.type == GGUFTensorType::Q8_0 || source.tensor.type == GGUFTensorType::BF16;
+            };
+            bool cudaContext = fits(manifest->global(manifest->method() == DrafterMethod::LearnedNextN
                 ? deepseek4::DrafterGlobalWeight::JointProjection : deepseek4::DrafterGlobalWeight::MainProjection));
             for (std::size_t stage = 0; stage < manifest->stages(); ++stage)
-                q8Context = q8Context && q8(manifest->stage(stage, deepseek4::DrafterStageWeight::KV));
+                cudaContext = cudaContext && fits(manifest->stage(stage, deepseek4::DrafterStageWeight::KV));
             return {manifest->method(), *origin, static_cast<std::uint32_t>(manifest->stages()),
                 static_cast<std::uint32_t>(manifest->blockSize()), static_cast<std::uint32_t>(manifest->proposalLimit()),
                 static_cast<std::uint32_t>(manifest->window()), static_cast<std::uint32_t>(manifest->contextLimit()),
-                q8Context ? 1u : 0u, std::string(*artifact)};
+                cudaContext ? 1u : 0u, std::string(*artifact)};
         }
 
         /** @brief Pair fields use the same explicit little-endian integer wire as the main layer count. */
@@ -88,7 +90,7 @@ namespace llaminar2
         constexpr auto ceiling = static_cast<std::uint32_t>(std::numeric_limits<int>::max());
         return targetContext > 0 && (method == DrafterMethod::DSparkBlock || method == DrafterMethod::LearnedNextN) &&
             (origin == DrafterOrigin::Embedded || origin == DrafterOrigin::External) &&
-            q8Context <= 1 && proposalLimit > 0 && proposalLimit <= ceiling && stages > 0 && stages <= ceiling && blockRows > 0 && window > 0 &&
+            cudaContext <= 1 && proposalLimit > 0 && proposalLimit <= ceiling && stages > 0 && stages <= ceiling && blockRows > 0 && window > 0 &&
             contextLimit <= static_cast<std::uint32_t>(targetContext) && blockRows <= contextLimit && window <= contextLimit &&
             window <= ceiling - blockRows && artifactIdentity.size() == kPairDigestBytes &&
             std::ranges::all_of(artifactIdentity, [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
@@ -259,7 +261,7 @@ namespace llaminar2
             const auto start = kDescriptorHeaderBytes;
             const std::array<std::uint32_t, kPairWords> words{static_cast<std::uint32_t>(pair->method),
                 static_cast<std::uint32_t>(pair->origin), pair->stages, pair->blockRows, pair->proposalLimit,
-                pair->window, pair->contextLimit, pair->q8Context};
+                pair->window, pair->contextLimit, pair->cudaContext};
             for (size_t i = 0; i < words.size(); ++i) writeU32(bytes, start + 4 * i, words[i]);
             std::copy(pair->artifactIdentity.begin(), pair->artifactIdentity.end(), bytes.begin() + start + 4 * kPairWords);
         }

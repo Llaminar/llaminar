@@ -764,8 +764,8 @@ TEST(DeepSeekV4SpeculationPlanning, ResolvesEmbeddedAndExternalDraftersOnce)
             };
             const auto &backends = method == DrafterMethod::DSparkBlock ? capabilities.dspark : capabilities.nextn;
             const auto backend = device.starts_with("cpu") ? DeviceType::CPU : DeviceType::CUDA;
-            // The CUDA context append reads Q8_0 projections; any other drafter is reported, not started.
-            const bool admitted = backends.admits(backend) && (backend == DeviceType::CPU || metadata.drafterPair()->q8Context);
+            // The CUDA context append reads Q8_0 and BF16 projections; any other drafter is reported, not started.
+            const bool admitted = backends.admits(backend) && (backend == DeviceType::CPU || metadata.drafterPair()->cudaContext);
             // The default depth is adaptive, and that needs a measured cost curve on the backend.
             const bool adaptive = admitted && deepseek4::hasSpeculativeTransactionPrice(method, backend);
             const auto automatic = resolve({}).rankPlan().speculation;
@@ -847,7 +847,7 @@ TEST(DeepSeekV4SpeculationPlanning, ResolvesTensorParallelPlacementsOnEveryRank)
         const auto path = pair.pack(method, quantize, {.heads = 8, .groups = 4, .o_rank = 32, .expert_intermediate = 384});
         const auto metadata = readPlanningModelMetadata(path, std::nullopt, PlanningPairPublication::IncludeDrafterCapability);
         ASSERT_TRUE(metadata.drafterPair());
-        ASSERT_TRUE(metadata.drafterPair()->q8Context);
+        ASSERT_TRUE(metadata.drafterPair()->cudaContext);
         for (const int ranks : {1, 2})
         {
             SCOPED_TRACE(std::string(drafterMethodName(method)) + " on " + std::to_string(ranks) + " ranks");
@@ -869,7 +869,7 @@ TEST(DeepSeekV4SpeculationPlanning, ResolvesTensorParallelPlacementsOnEveryRank)
             auto demanded = fixed;
             demanded.push_back("--mtp");
             const auto &backends = method == DrafterMethod::DSparkBlock ? capabilities.dspark : capabilities.nextn;
-            const bool admitted = metadata.drafterPair()->q8Context && backends.cuda && capabilities.drafter_cuda_tensor_parallel &&
+            const bool admitted = metadata.drafterPair()->cudaContext && backends.cuda && capabilities.drafter_cuda_tensor_parallel &&
                 (ranks == 1 || capabilities.drafter_cuda_cpu_experts);
             for (int rank = 0; rank < ranks; ++rank)
             {
@@ -901,8 +901,8 @@ TEST(DeepSeekV4SpeculationPlanning, ExternalDrafterIsRequiredUnlessDisabled)
     const auto cluster = dsparkPlanningInventory(2);
     ExecutionPlanBuilder builder;
     const auto support = modelCapabilitiesOf(kDeepSeekV4Architecture).dspark;
-    // CUDA appends its context from Q8_0 projections only, so another drafter is an error even on an admitted placement.
-    const bool cuda = support.cuda && metadata.drafterPair()->q8Context;
+    // CUDA appends its context from Q8_0 and BF16 projections only, so another drafter is an error even on an admitted placement.
+    const bool cuda = support.cuda && metadata.drafterPair()->cudaContext;
     for (const auto &[device, admitted] : {std::pair{std::string("cpu:0"), support.cpu}, {std::string("cuda:1"), cuda}})
     {
         SCOPED_TRACE(device);

@@ -67,8 +67,7 @@ revision and a digest of sampled embedding and head rows. The exporter and the l
 target, so a drafter from another checkpoint with equal shapes is rejected.
 
 Weights keep their exact values by default (FP4 experts as MXFP4, FP8 matrices as BF16). `--dense q8_0` quantizes
-the FP8 matrices. The CUDA programs require that form, because their device-counted context append exists for Q8_0
-only.
+the FP8 matrices. The CUDA programs take both forms.
 
 ## Tensor parallelism
 
