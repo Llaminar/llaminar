@@ -34419,7 +34419,7 @@ list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_RecurrentOnlyPipel
 
 # Page rules of the GPU pool: the code that the captured controller runs, on host memory against a simple model.
 add_executable(v2_unit_serving_page_rules unit/kernels/common/Test__ServingPageRulesReplay.cpp)
-target_include_directories(v2_unit_serving_page_rules PRIVATE ${CMAKE_SOURCE_DIR}/src/v2)
+target_include_directories(v2_unit_serving_page_rules PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../src/v2)
 target_link_libraries(v2_unit_serving_page_rules PRIVATE GTest::gtest GTest::gtest_main)
 add_v2_test(V2_Unit_ServingPageRules
     COMMAND $<TARGET_FILE:v2_unit_serving_page_rules>
