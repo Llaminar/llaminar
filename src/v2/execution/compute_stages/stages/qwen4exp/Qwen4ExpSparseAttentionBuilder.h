@@ -43,6 +43,7 @@ struct Qwen4ExpSparseAttentionPolicy
     SparseQueryExecutionProgram queryExecutionProgram = SparseQueryExecutionProgram::RankingPossible; ///< Retained admission-selected topology.
     std::optional<SparseQueryPrefillProof> prefillQueryProof; ///< Original admitted prefill extent; not embedded numeric capture identity.
     ForwardGraphSubmissionIntent submissionIntent = ForwardGraphSubmissionIntent::Execute; ///< Reject cold proof on execution before graph mutation.
+    int gqaGroupSize = 12; ///< Global query heads per KV head (12 for QFN, 8 for Qwen4-35B-A3B).
 };
 /** @brief Replicated production GGUF projection identities and immutable indexer gains/planes. */
 struct Qwen4ExpSparseAttentionWeights

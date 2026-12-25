@@ -831,8 +831,10 @@ bool DeviceGraphOrchestrator::materializeOrdinaryDeviceGenerationLoopGraph(
     const bool use_compact_shard_argmax =
         greedy && !law.has_penalties() && !pipeline_tail &&
         state_.device_id.is_gpu() && graph_builder_ &&
-        graph_builder_->config().lm_head_column_parallel &&
-        graph_builder_->config().hasNativeLocalVocabularyGather() &&
+        ((graph_builder_->config().lm_head_column_parallel &&
+          graph_builder_->config().hasNativeLocalVocabularyGather()) ||
+         (!graph_builder_->config().lm_head_column_parallel &&
+          (!graph_builder_->config().tp_ctx || graph_builder_->config().tp_ctx->degree() == 1))) &&
         !graph_builder_->config().mtpUsesMirroredTerminalHeadBinding() &&
         argmax_partial_vals_dev_ != nullptr &&
         argmax_partial_idxs_dev_ != nullptr &&
@@ -932,8 +934,9 @@ bool DeviceGraphOrchestrator::materializeOrdinaryDeviceGenerationLoopGraph(
     params.penalties = law.has_penalties()
         ? static_cast<const MTPGreedyPenaltyPolicy *>(mtp_greedy_penalty_policy_dev_) : nullptr;
     params.compact_shard_argmax_tp_size =
-        (use_compact_shard_argmax && graph_builder_->config().tp_ctx)
-            ? graph_builder_->config().tp_ctx->degree() : 0;
+        use_compact_shard_argmax
+            ? (graph_builder_->config().tp_ctx ? graph_builder_->config().tp_ctx->degree() : 1)
+            : 0;
 
     // Include pipeline_tail so this identity matches PipelineDeviceGeneration's
     // hosted ticketPublisher binding and avoids false cache misses on ROCm PP

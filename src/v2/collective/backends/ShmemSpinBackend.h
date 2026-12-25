@@ -234,6 +234,16 @@ namespace llaminar2
                        CollectiveDataType dtype, int root_rank) override;
 
         /**
+         * @brief Native shared-memory FP32 reduce-scatter over contiguous SP row slices.
+         *
+         * Each rank @c r owns `[slice(r).row_start, slice(r).row_start + slice(r).row_count)`
+         * from @c computeQwen4ExpSPRowSlice(total_rows, r, num_ranks_) and receives the
+         * canonical rank-ordered FP32 sum in its slice while communicating only `(P-1)/P`
+         * of the matrix.
+         */
+        bool reduceScatterRowSliceFloats(float *full_buffer, int total_rows, int row_width);
+
+        /**
          * @brief Gather variable-width FP32 record blocks through shared memory.
          *
          * Each participant publishes its total element count and streams its

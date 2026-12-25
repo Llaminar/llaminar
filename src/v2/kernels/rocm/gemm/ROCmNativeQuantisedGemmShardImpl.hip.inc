@@ -4606,7 +4606,18 @@ static bool launch_native_quantised_gemm(
                              bool full_tiles) -> bool
     {
         if (d_live_rows != nullptr)
+        {
             full_tiles = false;
+            if constexpr (FMT == NATIVE_QUANTISED_GEMM_Q6_K)
+            {
+                if (min_blocks == 2 &&
+                    ((n_tile == 64 && m_tile_cfg == 64) ||
+                     (n_tile == 128 && m_tile_cfg == 32)))
+                {
+                    min_blocks = 1;
+                }
+            }
+        }
         if ((min_blocks != 1 && min_blocks != 2) ||
             (unroll != 0 && unroll != 1 && unroll != 2 && unroll != 4))
         {
@@ -5266,6 +5277,7 @@ static bool launch_native_quantised_gemm(
         if (M >= 32)
         {
             const bool full_tiles =
+                d_live_rows == nullptr &&
                 (M % 32) == 0 &&
                 (N % 128) == 0 &&
                 (K % (BPT * 32)) == 0;

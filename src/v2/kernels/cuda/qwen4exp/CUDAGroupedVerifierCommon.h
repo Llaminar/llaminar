@@ -5,6 +5,7 @@
 #pragma once
 
 #include "kernels/common/DeviceNativeQuantisedMatrixDesc.h"
+#include "kernels/cuda/qwen4exp/CUDARetainedPrefillCommon.h"
 
 #include <cstdint>
 
@@ -33,13 +34,50 @@ namespace llaminar2::cuda::grouped_verifier
     };
     static_assert(sizeof(VerifierTreeMeta) == 68u);
 
-    /** @brief Canonical K-partition schedule inherited from serial M=1 decode. */
+    /** @brief Canonical projection descriptor (NativeQuantised K-partition schedule OR FP16/BF16/FP32). */
     struct VerifierProjection
     {
+        retained_prefill::WeightEncoding encoding = retained_prefill::WeightEncoding::NativeQuantised;
         DeviceNativeQuantisedMatrixDesc weights{};
-        float *output = nullptr;      ///< [row_capacity, N] FP32 output.
-        int k_partitions = 1;         ///< Exact serial M=1 K-partition count.
-        int blocks_per_partition = 1; ///< ceil(blocks_per_row / k_partitions).
-        bool ordered_kpar = false;    ///< True when canonical M=1 uses ascending KPAR fold.
+        const void *floating_weights = nullptr; ///< Row-major [float_n, float_k] FP16/BF16/FP32 weights.
+        int float_n = 0;                        ///< Output columns N when encoding is floating.
+        int float_k = 0;                        ///< Reduction width K when encoding is floating.
+        float *output = nullptr;                ///< [row_capacity, N] FP32 output.
+        int k_partitions = 1;                   ///< Exact serial M=1 K-partition count (NativeQuantised).
+        int blocks_per_partition = 1;           ///< ceil(blocks_per_row / k_partitions) (NativeQuantised).
+        bool ordered_kpar = false;              ///< True when canonical M=1 uses ascending KPAR fold.
+
+#ifdef __CUDACC__
+#define LLAMINAR_GV_HD __host__ __device__
+#else
+#define LLAMINAR_GV_HD
+#endif
+
+        [[nodiscard]] LLAMINAR_GV_HD constexpr bool isFloating() const noexcept
+        {
+            return encoding == retained_prefill::WeightEncoding::FP16 ||
+                   encoding == retained_prefill::WeightEncoding::BF16 ||
+                   encoding == retained_prefill::WeightEncoding::FP32;
+        }
+
+        [[nodiscard]] LLAMINAR_GV_HD constexpr int colCount() const noexcept
+        {
+            return isFloating() ? float_n : weights.n;
+        }
+
+        [[nodiscard]] LLAMINAR_GV_HD constexpr int kCount() const noexcept
+        {
+            return isFloating() ? float_k : weights.k;
+        }
+
+        [[nodiscard]] constexpr bool validFor(int n, int k) const noexcept
+        {
+            if (isFloating())
+                return floating_weights != nullptr && float_n == n && float_k == k;
+            return encoding == retained_prefill::WeightEncoding::NativeQuantised &&
+                   weights.valid() && weights.n == n && weights.k == k &&
+                   k_partitions > 0 && blocks_per_partition > 0;
+        }
+#undef LLAMINAR_GV_HD
     };
 } // namespace llaminar2::cuda::grouped_verifier

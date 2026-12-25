@@ -173,10 +173,10 @@ def _synthetic_proof_bundle(
                 "prefill_tokens": 437,
                 "decode_tokens": 256,
                 "tokens_per_second": {
-                    "prefill": 2400.0 + idx * 700.0,
-                    "decode": 148.0 - idx * 18.0,
+                    "prefill": 2400.0 + idx * 350.0,
+                    "decode": 148.0 - idx * 10.0,
                 },
-                "samples": {"prefill": [2400.0 + idx * 700.0] * 3, "decode": [148.0 - idx * 18.0] * 3},
+                "samples": {"prefill": [2400.0 + idx * 350.0] * 3, "decode": [148.0 - idx * 10.0] * 3},
             },
             "mtp_dynamic_prose": {
                 "mode_id": "mtp_dynamic_prose",
@@ -187,10 +187,10 @@ def _synthetic_proof_bundle(
                 "prefill_tokens": 437,
                 "decode_tokens": 256,
                 "tokens_per_second": {
-                    "prefill": 2350.0 - idx * 420.0,
+                    "prefill": 2350.0 - idx * 180.0,
                     "decode": 201.5 + idx * 8.0,
                 },
-                "samples": {"prefill": [2350.0 - idx * 420.0] * 3, "decode": [201.5 + idx * 8.0] * 3},
+                "samples": {"prefill": [2350.0 - idx * 180.0] * 3, "decode": [201.5 + idx * 8.0] * 3},
                 "mtp_acceptance_rate": 0.35 + idx * 0.03,
             },
             "mtp_dynamic_code": {
@@ -202,10 +202,10 @@ def _synthetic_proof_bundle(
                 "prefill_tokens": 743,
                 "decode_tokens": 256,
                 "tokens_per_second": {
-                    "prefill": 2340.0 - idx * 400.0,
-                    "decode": 220.5 + idx * 60.0,
+                    "prefill": 2340.0 - idx * 170.0,
+                    "decode": 220.5 + idx * 30.0,
                 },
-                "samples": {"prefill": [2340.0 - idx * 400.0] * 3, "decode": [220.5 + idx * 60.0] * 3},
+                "samples": {"prefill": [2340.0 - idx * 170.0] * 3, "decode": [220.5 + idx * 30.0] * 3},
                 "mtp_acceptance_rate": 0.42 + idx * 0.03,
             },
         }
@@ -323,21 +323,31 @@ class RCQFNReleaseContractTests(unittest.TestCase):
                     contract.parse_rc_tag(bad)
 
     def test_parallel_lanes_have_disjoint_hardware_ports_and_valid_coding_cells(self):
-        self.assertEqual(contract.RC_LANE_IDS, ("4xmi50", "8xmi50", "2x3090"))
+        self.assertEqual(
+            contract.RC_LANE_IDS,
+            (
+                "4xmi50", "8xmi50", "2x3090",
+                "qwen4-35b-4xmi50", "qwen4-35b-1xmi50",
+                "qwen4-35b-2x3090", "qwen4-35b-1x3090",
+            ),
+        )
         ports = {lane.port for lane in contract.RC_QFN_LANES}
         backends = {lane.backends for lane in contract.RC_QFN_LANES}
         cpus = {lane.numa_cpus for lane in contract.RC_QFN_LANES}
         groups = contract.rc_execution_groups()
-        self.assertEqual(len(ports), 3)
+        self.assertEqual(len(ports), len(contract.RC_QFN_LANES))
         self.assertEqual(backends, {"ROCm", "CUDA"})
         self.assertEqual(cpus, {"28-55", "0-27"})
         self.assertEqual(
             [(name, tuple(m.lane_id for m in members)) for name, members in groups],
-            [("rocm-numa1", ("4xmi50", "8xmi50")), ("cuda-numa0", ("2x3090",))],
+            [
+                ("rocm-numa1", ("4xmi50", "8xmi50", "qwen4-35b-4xmi50", "qwen4-35b-1xmi50")),
+                ("cuda-numa0", ("2x3090", "qwen4-35b-2x3090", "qwen4-35b-1x3090")),
+            ],
         )
         for lane in contract.RC_QFN_LANES:
             model = Path("/opt/llaminar-models") / lane.model_relpath
-            mtp = Path("/opt/llaminar-models") / lane.mtp_relpath
+            mtp = Path("/opt/llaminar-models") / lane.mtp_relpath if lane.mtp_relpath else None
             cfg = lane.coding_configuration(model)
             cell = CodingCell(
                 image="sha256:" + "a" * 64,
@@ -350,8 +360,12 @@ class RCQFNReleaseContractTests(unittest.TestCase):
                 env=lane.env,
             )
             args = cell.server_arguments(lane.benchmark_context)
-            self.assertIn("--mtp-model", args)
-            self.assertIn("/mtp/" + mtp.name, args)
+            if mtp is not None:
+                self.assertIn("--mtp-model", args)
+                self.assertIn("/mtp/" + mtp.name, args)
+            else:
+                self.assertNotIn("--mtp-model", args)
+                self.assertEqual(lane.kld_workload_schema, "llaminar.qwen4exp-frozen-history.v1")
             self.assertIn(str(lane.port), args)
             if lane.lane_id == "4xmi50":
                 self.assertEqual(cfg["e2e"]["planning"]["strategy"], "tp")
@@ -374,11 +388,17 @@ class RCQFNReleaseContractTests(unittest.TestCase):
                 self.assertIn("--kv-cache-precision", args)
                 self.assertIn("fp16", args)
                 self.assertIn("262144", args)
-            else:
+            elif lane.lane_id == "2x3090":
                 self.assertEqual(cfg["e2e"]["planning"]["strategy"], "tp")
                 self.assertIn("--kv-cache-precision", args)
                 self.assertIn("q8_1", args)
                 self.assertEqual(cell.env_arguments(), [])
+            elif lane.lane_id in ("qwen4-35b-1xmi50", "qwen4-35b-1x3090"):
+                self.assertEqual(cfg["e2e"]["planning"]["strategy"], "single")
+                self.assertEqual(lane.benchmark_context, 65536)
+            else:
+                self.assertEqual(cfg["e2e"]["planning"]["strategy"], "tp")
+                self.assertEqual(lane.benchmark_context, 65536)
 
     def test_execution_group_scheduler_serializes_shared_mi50_lanes_and_parallelizes_cuda(self):
         groups = contract.rc_execution_groups()
@@ -399,7 +419,7 @@ class RCQFNReleaseContractTests(unittest.TestCase):
                         overlap_detected = True
                     active_rocm.add(lane.lane_id)
                     rocm_order.append(f"start:{lane.lane_id}")
-                time.sleep(0.05)
+                time.sleep(0.02)
                 with lock:
                     rocm_order.append(f"end:{lane.lane_id}")
                     active_rocm.remove(lane.lane_id)
@@ -407,9 +427,17 @@ class RCQFNReleaseContractTests(unittest.TestCase):
 
         results, errors = runner.execute_lane_groups(groups, fake_lane_runner)
         self.assertEqual(errors, {})
-        self.assertEqual(set(results), {"4xmi50", "8xmi50", "2x3090"})
+        self.assertEqual(set(results), set(contract.RC_LANE_IDS))
         self.assertFalse(overlap_detected)
-        self.assertEqual(rocm_order, ["start:4xmi50", "end:4xmi50", "start:8xmi50", "end:8xmi50"])
+        self.assertEqual(
+            rocm_order,
+            [
+                "start:4xmi50", "end:4xmi50",
+                "start:8xmi50", "end:8xmi50",
+                "start:qwen4-35b-4xmi50", "end:qwen4-35b-4xmi50",
+                "start:qwen4-35b-1xmi50", "end:qwen4-35b-1xmi50",
+            ],
+        )
 
     def test_image_triad_authenticates_all_three_shipping_isas_and_rejects_mismatches(self):
         rev, tree = "a" * 40, "b" * 40
@@ -499,12 +527,21 @@ class RCQFNReleaseContractTests(unittest.TestCase):
                 "UD-Q4_K_XL",
                 "Q8_0",
                 "UD-IQ1_M",
+                "UD-Q3_K_XL",
                 "kld-4xmi50-rows.csv",
                 "kld-8xmi50-rows.csv",
                 "kld-2x3090-rows.csv",
+                "kld-qwen4-35b-4xmi50-rows.csv",
+                "kld-qwen4-35b-1xmi50-rows.csv",
+                "kld-qwen4-35b-2x3090-rows.csv",
+                "kld-qwen4-35b-1x3090-rows.csv",
                 "opencode-4xmi50.json",
                 "opencode-8xmi50.json",
                 "opencode-2x3090.json",
+                "opencode-qwen4-35b-4xmi50.json",
+                "opencode-qwen4-35b-1xmi50.json",
+                "opencode-qwen4-35b-2x3090.json",
+                "opencode-qwen4-35b-1x3090.json",
             ):
                 self.assertIn(expected, notes)
 
@@ -742,6 +779,8 @@ class RCPromoterAndDocsTests(unittest.TestCase):
             self.assertIn("UD-Q4_K_XL", e2e_md)
             self.assertIn("Q8_0", e2e_md)
             self.assertIn("UD-IQ1_M", e2e_md)
+            self.assertIn("UD-Q3_K_XL", e2e_md)
+            self.assertIn("Qwen4-35B-A3B", e2e_md)
             self.assertIn("assets/benchmarks.svg", bench_md)
             self.assertIn("Decode · MTP Off (tok/s)", bench_md)
             self.assertIn("Decode · Dynamic MTP Prose (tok/s)", bench_md)
@@ -837,6 +876,8 @@ class RCPromoterAndDocsTests(unittest.TestCase):
                 "UD-Q4_K_XL",
                 "Q8_0",
                 "UD-IQ1_M",
+                "UD-Q3_K_XL",
+                "Qwen4-35B-A3B",
             ):
                 self.assertIn(expected, updated)
 
@@ -904,6 +945,93 @@ class RCPromoterAndDocsTests(unittest.TestCase):
             self.assertLess(rep["summary"]["prefill"]["max_kl_nats"], 1e-4)
             self.assertTrue((lane_dir / "kld-2x3090-rows.csv").is_file())
             self.assertTrue((lane_dir / "kld-2x3090-summary.csv").is_file())
+
+    def test_score_kld_inner_supports_qwen4_35b_frozen_observation_and_enforces_reset_proof(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ref_dir, obs_dir, lane_dir = root / "ref", root / "obs", root / "lane"
+            ref_dir.mkdir(); obs_dir.mkdir(); lane_dir.mkdir()
+            vocab = 16
+            ref_logits = np.array([
+                np.linspace(-2.0, 2.0, vocab, dtype=np.float32),
+                np.linspace(2.0, -2.0, vocab, dtype=np.float32),
+            ], dtype="<f4")
+            cand_logits = (ref_logits + np.float32(0.001)).astype("<f4")
+            (ref_dir / "h0.f32").write_bytes(ref_logits.tobytes())
+            cand_path = obs_dir / "h0.f32"
+            cand_path.write_bytes(cand_logits.tobytes())
+            write_json(ref_dir / "reference-candidate.json", {
+                "vocabulary": vocab,
+                "histories": [{"id": "original-nine"}],
+                "reference": {"report_digest": "d" * 64},
+            })
+            write_json(ref_dir / "reference.json", {
+                "cases": [{
+                    "history_id": "original-nine",
+                    "logits_file": "h0.f32",
+                    "rows": [
+                        {"context_group": "short", "phase": "prefill", "decode_offset": None, "consumed_tokens": 9},
+                        {"context_group": "short", "phase": "decode", "decode_offset": 0, "consumed_tokens": 10},
+                    ],
+                }],
+            })
+            obs_doc = {
+                "schema": "llaminar.qwen4exp-frozen-observation.v1",
+                "complete": True,
+                "native_retired": True,
+                "reset_byte_equal": True,
+                "actual_rank_plan": "ROCm TP4",
+                "actual_config": {"model": "Qwen4-35B-A3B"},
+                "cases": [{"history_id": "original-nine", "logits_file": str(cand_path)}],
+                "reset_cases": [{"history_id": "original-nine", "byte_equal": True}],
+            }
+            write_json(obs_dir / "logits.json", obs_doc)
+            rc = runner.main([
+                "score-kld",
+                "--lane", "qwen4-35b-4xmi50",
+                "--runtime-image", "sha256:" + "1" * 64,
+                "--source-revision", "a" * 40,
+                "--ref-dir", str(ref_dir),
+                "--obs-dir", str(obs_dir),
+                "--lane-dir", str(lane_dir),
+            ])
+            self.assertEqual(rc, 0)
+            rep = json.loads((lane_dir / "kld-qwen4-35b-4xmi50.json").read_text())
+            self.assertTrue(rep["passed"])
+            self.assertTrue(rep["proofs"]["reset_byte_equal"])
+            # Reject when per-history reset_cases byte_equal is False.
+            bad_obs = deepcopy(obs_doc)
+            bad_obs["reset_cases"][0]["byte_equal"] = False
+            write_json(obs_dir / "logits.json", bad_obs)
+            with self.assertRaisesRegex(ValueError, "mandatory native proofs"):
+                runner.main([
+                    "score-kld",
+                    "--lane", "qwen4-35b-4xmi50",
+                    "--runtime-image", "sha256:" + "1" * 64,
+                    "--source-revision", "a" * 40,
+                    "--ref-dir", str(ref_dir),
+                    "--obs-dir", str(obs_dir),
+                    "--lane-dir", str(lane_dir),
+                ])
+
+    def test_public_docs_preserves_historical_three_lane_rc_qfn_release_archive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            assets = root / "assets"
+            legacy_specs = tuple(l for l in contract.RC_QFN_LANES if l.lane_id in contract.RC_LEGACY_THREE_LANE_IDS)
+            _synthetic_proof_bundle(assets, rc_tag="2026-12-18.1-rc.1", lane_specs=legacy_specs)
+            write_json(assets / "test-run.json", {"schema": 3, "tag": "2026-12-18.1"})
+            metadata = {
+                "tag_name": "2026-12-18.1",
+                "draft": False,
+                "prerelease": False,
+                "published_at": "2026-12-18T23:30:00Z",
+                "body": "# Llaminar 2026-12-18.1\n\nArchived 3-lane RC QFN release.",
+                "assets": [{"name": name} for name in contract.rc_release_asset_names(contract.RC_LEGACY_THREE_LANE_IDS)],
+            }
+            ev = public_docs.load_evidence("Llaminar/llaminar", metadata, assets)
+            self.assertIsNotNone(ev.rc_qfn)
+            self.assertEqual(ev.rc_qfn["lane_ids"], contract.RC_LEGACY_THREE_LANE_IDS)
 
 
 class QFNQuantDequantizerTests(unittest.TestCase):

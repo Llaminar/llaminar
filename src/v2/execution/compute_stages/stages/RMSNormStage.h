@@ -125,6 +125,7 @@ namespace llaminar2
         const float *retained_gamma_ = nullptr;
         float *retained_out_ = nullptr;
         size_t retained_hidden_dim_ = 0;
+        int retained_seq_len_ = 0;
     };
 
 } // namespace llaminar2

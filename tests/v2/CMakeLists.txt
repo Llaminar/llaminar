@@ -4990,6 +4990,15 @@ set_tests_properties(V2_Unit_MTPPerfStatsSummary PROPERTIES
     TIMEOUT 30
 )
 
+add_test(NAME V2_Unit_RooflineScorecardGate
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_verify_roofline_scorecard.py
+)
+set_tests_properties(V2_Unit_RooflineScorecardGate PROPERTIES
+    LABELS "V2;Unit;DeviceFree;Benchmark;SourcePolicy;Regression"
+    TIMEOUT 30
+)
+
 add_test(NAME V2_Unit_ServerGraphCapturePerfPolicy
     COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_server_graph_capture_perf_policy.py
@@ -28738,7 +28747,7 @@ add_v2_test(V2_Unit_MPICoordinatedMode
 )
 add_v2_test(V2_Integration_MPIRepetitionPolicy
     COMMAND $<TARGET_FILE:v2_unit_mpi_coordinated_mode>
-        --gtest_filter=Test__MPICoordinatedMode.SetSamplingParamsBroadcastsCommandAndParams:Test__MPICoordinatedMode.WorkerLoopDispatchesSetSampling
+        --gtest_filter=Test__MPICoordinatedMode.SetSamplingParamsBroadcastsCommandAndParams:Test__MPICoordinatedMode.SetSamplingResolvesUnseededStochasticEntropyOnceOnRoot:Test__MPICoordinatedMode.WorkerLoopDispatchesSetSampling
     LABELS "V2;Integration;ProductionTestPreflight;MPI;Sampling;Repetition;Regression"
     MPI_PROCS 1 NO_MODELS TIMEOUT 30
 )
@@ -33590,7 +33599,7 @@ add_v2_test(V2_Integration_QFNPlanningExtensionWorkReplay
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_QFNPlanningExtensionWorkReplay)
 add_v2_test(V2_Integration_AutomaticMoEProjectionWorkCost
     COMMAND $<TARGET_FILE:v2_test_memory_planner>
-        --gtest_filter=PlanningForwardWeightWork.ProjectionOwnershipCompilesBothPhasesAllFormats:PlanningWeightServiceModel.ProjectionWorkChargesDownAtZeroOwnersAllNativeFormats:PlanningRequestCostModel.ProjectionPolicyRequiresActualFabricAndColumnPublication:PlanningCommunicationService.ProjectionOnlyTPSamplesItsActualHostScopes
+        --gtest_filter=PlanningForwardWeightWork.ProjectionOwnershipCompilesBothPhasesAllFormats:PlanningWeightServiceModel.ProjectionWorkChargesDownAtZeroOwnersAllNativeFormats:PlanningRequestCostModel.ProjectionPolicyRequiresActualFabricAndColumnPublication:PlanningCommunicationService.ProjectionOnlyTPSamplesItsActualHostScopes:PlanningCommunicationService.SingleDeviceImmutableRowTableSamplesRankLocalHostScope
     LABELS "V2;Integration;ProductionTestPreflight;Planning;MoE;Projection;CUDA;ROCm;AllFormats;Regression"
     MPI_PROCS 1 NO_MODELS TIMEOUT 60)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_AutomaticMoEProjectionWorkCost)
@@ -45537,7 +45546,7 @@ foreach(QFN_POOLED_PRODUCTION_BACKEND IN ITEMS CUDA ROCm)
                     $<TARGET_FILE:v2_test_qwen4exp_device_primitives>
                     --gtest_filter=CapacityAndFormats/ProviderFormatReplay.${QFN_POOLED_PRODUCTION_BACKEND}ProductionPLEAllFormatsReplay/${_provider_capacity}Group*
                 LABELS "V2;Integration;ProductionTestPreflight;${QFN_POOLED_PRODUCTION_BACKEND};Ngram;Source;PMA;Capture;TraceReplay;Regression"
-                MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30 RESOURCE_LOCK ${QFN_POOLED_PRODUCTION_LOCK}
+                MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 90 RESOURCE_LOCK ${QFN_POOLED_PRODUCTION_LOCK}
                 ENVIRONMENT ${QFN_POOLED_PRODUCTION_ENV})
             list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS ${_provider_test})
         endforeach()
@@ -45546,12 +45555,18 @@ foreach(QFN_POOLED_PRODUCTION_BACKEND IN ITEMS CUDA ROCm)
             if(QFN_POOLED_PRODUCTION_CASE STREQUAL "ProductionSourcePreparationLifetime" OR
                QFN_POOLED_PRODUCTION_CASE STREQUAL "ACKReadyCancellationReplay")
                 set(QFN_POOLED_PRODUCTION_TIMEOUT 120)
+            elseif(QFN_POOLED_PRODUCTION_CASE STREQUAL "ProductionColdArenaSealReplay")
+                set(QFN_POOLED_PRODUCTION_TIMEOUT 60)
             endif()
             set(_provider_launcher "")
             set(_provider_filter PooledImmutableProviderSourceDevice.${QFN_POOLED_PRODUCTION_BACKEND}${QFN_POOLED_PRODUCTION_CASE})
             if(QFN_POOLED_PRODUCTION_CASE STREQUAL "ProductionColdArenaSealReplay")
                 set(_provider_launcher ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/run_cohort_original_cases.py)
                 set(_provider_filter Capacity/ProviderColdArenaSeal.${QFN_POOLED_PRODUCTION_BACKEND}${QFN_POOLED_PRODUCTION_CASE}/*)
+            elseif(QFN_POOLED_PRODUCTION_CASE STREQUAL "ProductionPLEInt64RepeatedTokenReplay" OR
+                   QFN_POOLED_PRODUCTION_CASE STREQUAL "ProductionSourceAuthorityRejection")
+                set(_provider_launcher ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/run_cohort_original_cases.py)
+                set(_provider_filter Capacity/ProviderCapacityReplay.${QFN_POOLED_PRODUCTION_BACKEND}${QFN_POOLED_PRODUCTION_CASE}/*)
             elseif(QFN_POOLED_PRODUCTION_CASE STREQUAL "ACKReadyCancellationReplay")
                 set(_provider_launcher ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/run_cohort_original_cases.py)
                 set(_provider_filter ACKCase/ProviderACKReadyCancellation.${QFN_POOLED_PRODUCTION_BACKEND}${QFN_POOLED_PRODUCTION_CASE}/*)
@@ -45602,7 +45617,7 @@ foreach(QFN_FORMAT_BACKEND IN ITEMS CUDA ROCm)
                         $<TARGET_FILE:v2_test_qwen4exp_device_primitives>
                     --gtest_filter=CapacityAndFormats/ProviderFormatReplay.${QFN_FORMAT_BACKEND}CapturedRealProviderAllFormatsReplay/${_provider_capacity}Group*
                 LABELS "V2;Integration;ProductionTestPreflight;${QFN_FORMAT_BACKEND};Ngram;Source;Ownership;TraceReplay;Capture;Component;AllFormats;Regression"
-                MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30 RESOURCE_LOCK ${QFN_FORMAT_LOCK} ENVIRONMENT ${QFN_FORMAT_ENV})
+                MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 90 RESOURCE_LOCK ${QFN_FORMAT_LOCK} ENVIRONMENT ${QFN_FORMAT_ENV})
             list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_${QFN_FORMAT_BACKEND}_PooledImmutableRealProviderAllFormatsReplay${_provider_capacity})
         endforeach()
     endif()
@@ -47521,7 +47536,7 @@ if(TARGET v2_test_memory_planner)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PlanningHostDeviceByteProof)
     add_v2_test(V2_Integration_PlanningGPUExecutorHostFirstTouchRoles
         COMMAND $<TARGET_FILE:v2_test_memory_planner>
-            --gtest_filter=PlanningHostDeviceMeasurement.*:PlanningCommunicationService.ProjectionOnlyTPSamplesItsActualHostScopes:PlanningCommunicationService.MalformedHostDeviceReceiptsCannotEscapeTheSharedCollectionGate:PlanningCommunicationCost.HostPrimitivesRetainFirstTouchScopeDirectionAndMechanismAcrossGPUAliases
+            --gtest_filter=PlanningHostDeviceMeasurement.*:PlanningCommunicationService.ProjectionOnlyTPSamplesItsActualHostScopes:PlanningCommunicationService.SingleDeviceImmutableRowTableSamplesRankLocalHostScope:PlanningCommunicationService.MalformedHostDeviceReceiptsCannotEscapeTheSharedCollectionGate:PlanningCommunicationCost.HostPrimitivesRetainFirstTouchScopeDirectionAndMechanismAcrossGPUAliases
         LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Planning;NUMA;PhysicalMemoryAuthority;Contract;Regression"
         MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
         ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")

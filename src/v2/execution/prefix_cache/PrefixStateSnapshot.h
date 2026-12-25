@@ -332,12 +332,31 @@ namespace llaminar2
      * a meaningful checkpoint by default construction.  Concrete runners must
      * reject a request unless @ref valid returns true.
      */
+    /**
+     * @brief Payload scope requested for a live prefix checkpoint.
+     *
+     * Complete checkpoints archive KV metadata, host auxiliary state, hybrid
+     * recurrent state, and terminal hidden so full live-prefix rollback is
+     * possible. TerminalHiddenOnly checkpoints are restricted to host-owned
+     * grouped verifier lanes whose sidecar proves main-state preservation and
+     * whose accepted-state publisher owns recurrent/KV publication; they capture
+     * only cursor metadata, headroom checks, and the terminal hidden row, and
+     * are structurally rejected by restoreLivePrefixState().
+     */
+    enum class PrefixCheckpointPayloadPolicy : uint8_t
+    {
+        Complete = 0,
+        TerminalHiddenOnly = 1,
+    };
+
     struct PrefixCheckpointCaptureRequest
     {
         int sequence_index = -1;
         int logical_cached_tokens = -1;
         int maximum_main_append_tokens = -1;
         int maximum_shifted_append_tokens = -1;
+        PrefixCheckpointPayloadPolicy payload_policy =
+            PrefixCheckpointPayloadPolicy::Complete;
 
         /**
          * @brief Whether the request names a cursor and explicit append bounds.
@@ -373,6 +392,7 @@ namespace llaminar2
 
         bool valid = false;
         bool logical_checkpoint = false;
+        bool terminal_hidden_only = false;
         PrefixStateProvenance provenance = PrefixStateProvenance::Unknown;
         int cached_tokens = 0;
         MTPShiftedCacheOrigin mtp_shifted_origin=MTPShiftedCacheOrigin::SuccessorPairsOnly; ///< Authenticated cache coordinates retained across restore.
@@ -420,6 +440,7 @@ namespace llaminar2
             using std::swap;
             swap(valid, other.valid);
             swap(logical_checkpoint, other.logical_checkpoint);
+            swap(terminal_hidden_only, other.terminal_hidden_only);
             swap(provenance, other.provenance);
             swap(cached_tokens, other.cached_tokens);
             std::swap(mtp_shifted_origin,other.mtp_shifted_origin);

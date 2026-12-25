@@ -880,6 +880,13 @@ namespace llaminar2
             int already_appended_tokens,
             bool allow_speculative_discard = false,
             int position_offset_override = -1) override;
+        bool commitMTPShiftedRowsFromCheckpointAndPartialForward(
+            const PrefixStateSnapshot &checkpoint,
+            const int32_t *tokens,
+            int token_count,
+            int main_forward_token_count,
+            bool allow_speculative_discard = false,
+            int position_offset_override = -1) override;
         /** @copydetails IInferenceRunner::commitMTPInitialShiftedRowFromDeviceOutcome */
         bool commitMTPInitialShiftedRowFromDeviceOutcome(
             const PrefixStateSnapshot &checkpoint,
@@ -1035,6 +1042,14 @@ namespace llaminar2
             const SamplingParams &params,
             const uint64_t *stochastic_position_seeds = nullptr) override;
         int sampleGreedyFromMTPLogitsOnDevice() override;
+        float lastMTPDraftConfidenceQ() const override
+        {
+            if (const IInferenceRunner *pp_sidecar = finalPPSidecarRunner())
+                return pp_sidecar->lastMTPDraftConfidenceQ();
+            if (device_runners_.size() == 1 && device_runners_[0])
+                return device_runners_[0]->lastMTPDraftConfidenceQ();
+            return 1.0f;
+        }
         bool sampleGreedyFromMTPLogitsToDeviceDraftSlot(
             int draft_sample_slot,
             int32_t *out_token) override;
@@ -1272,6 +1287,7 @@ namespace llaminar2
             DeviceGenerationTerminalResult *out_result) override;
         void setMTPAllPositionVerifierSyncDeferralEnabled(bool enabled) override;
         void setMTPMainDecodeSyncDeferralEnabled(bool enabled) override;
+        void setCPUOrdinaryGreedyShadowArgmaxEnabled(bool enabled) override;
 
         /**
          * @brief GPU-side greedy sampling for decode

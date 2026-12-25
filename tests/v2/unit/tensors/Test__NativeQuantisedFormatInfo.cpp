@@ -614,11 +614,9 @@ TEST(Test__NativeQuantisedFormatInfo, Q2_0ExactDequantAndVnniPackMatchesReferenc
     EXPECT_EQ(nativeQuantisedPreparedCutElements(info), 32u);
     for (const auto &entry : native_quantised_formats::kAllSourceFormats)
     {
-        if (entry.metadata->codebook_id == kNativeQuantisedQ2_0Codebook)
-            EXPECT_EQ(nativeQuantisedPreparedCutElements(*entry.metadata), 32u);
-        else
-            EXPECT_EQ(nativeQuantisedPreparedCutElements(*entry.metadata),
-                      nativeQuantisedSourceBlockElements(*entry.metadata));
+        EXPECT_EQ(nativeQuantisedPreparedCutElements(*entry.metadata), 32u);
+        const size_t source_block = nativeQuantisedSourceBlockElements(*entry.metadata);
+        EXPECT_TRUE(source_block == 32u || source_block == 64u || source_block == 256u);
     }
 
     // Exhaustively check all 256 byte values (all 4^4 2-bit tuples) across both halves of a 64-element block.

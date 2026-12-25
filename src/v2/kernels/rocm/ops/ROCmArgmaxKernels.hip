@@ -1534,7 +1534,7 @@ bool rocmOps_finalize_shard_argmax_publish_mtp_chain_with_control(
     int device_idx,
     void *stream)
 {
-    if (!gathered_pairs || participants < 2 || !out_value || !out_index ||
+    if (!gathered_pairs || participants < 1 || !out_value || !out_index ||
         !chain_condition_token || !chain_position_id ||
         chain_position_increment <= 0 || pair_stride < 2 || !stream)
     {
@@ -1585,7 +1585,7 @@ bool rocmOps_finalize_shard_argmax_rows(
     int device_idx,
     void *stream)
 {
-    if (!gathered_pairs || rows <= 0 || participants < 2 ||
+    if (!gathered_pairs || rows <= 0 || participants < 1 ||
         !out_values || !out_indices || output_stride <= 0 || !stream)
     {
         return false;

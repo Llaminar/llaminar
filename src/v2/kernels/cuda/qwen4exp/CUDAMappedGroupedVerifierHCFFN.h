@@ -27,6 +27,7 @@
 #include "execution/moe/MoEOverlayNativeInvocationABI.h"
 #include "execution/moe/MoEOverlayNodeLocalRouteExchangeABI.h"
 #include "execution/moe/MoERuntimeTable.h"
+#include "kernels/common/DeviceMoEFloatingMatrixDesc.h"
 #include "kernels/common/NativeCooperativeKernel.h"
 #include "kernels/cuda/qwen4exp/CUDAGroupedVerifierCommon.h"
 #include "kernels/cuda/qwen4exp/CUDAMappedOverlayDeviceHelpers.cuh"
@@ -115,6 +116,7 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
         VerifierProjection hc_down{};
         float *hc_activated_down_out = nullptr;
         DeviceNativeQuantisedMatrixDesc hc_up_weights{};
+        PrefillMatrixOperand hc_up_float{};
         float *hc_read_logits_out = nullptr;
         float *hc_mixed_out = nullptr;
 
@@ -131,9 +133,14 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
         const DeviceNativeQuantisedMatrixDesc *direct_gate_descs = nullptr;
         const DeviceNativeQuantisedMatrixDesc *direct_up_descs = nullptr;
         const DeviceNativeQuantisedMatrixDesc *direct_down_descs = nullptr;
+        const DeviceMoEFloatingMatrixDesc *direct_floating_gate_descs = nullptr;
+        const DeviceMoEFloatingMatrixDesc *direct_floating_up_descs = nullptr;
+        const DeviceMoEFloatingMatrixDesc *direct_floating_down_descs = nullptr;
+        DeviceMoEWeightFormat direct_floating_format = DeviceMoEWeightFormat::NativeQuantised;
         const std::uint8_t *direct_local_mask = nullptr;
         std::uint64_t routed_gate_up_codebook_mask = 0;
         std::uint64_t routed_down_codebook_mask = 0;
+        bool routed_has_floating = false;
         int routed_gate_up_k_partitions = 16;
         int routed_down_k_partitions = 1;
 

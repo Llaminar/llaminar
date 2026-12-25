@@ -260,4 +260,21 @@ namespace
             }
         }
     }
+
+    TEST(BPETokenizer, Qwen4PreTokenizerUsesQwen35RegexNFCAndIgnoreMerges)
+    {
+        EXPECT_EQ(parseTextPreTokenizerProfile("qwen4"), TextPreTokenizerProfile::Qwen4);
+        const TextPreTokenizer qwen35(TextPreTokenizerProfile::Qwen35);
+        const TextPreTokenizer qwen4(TextPreTokenizerProfile::Qwen4);
+        const std::string sample = "e\u0301 cafe\u0301 12345    def f():\n";
+        EXPECT_EQ(qwen4.normalize(sample), qwen35.normalize(sample));
+        EXPECT_EQ(qwen4.split(qwen4.normalize(sample)), qwen35.split(qwen35.normalize(sample)));
+
+        auto meta = metadata("qwen35");
+        meta["tokenizer.ggml.pre"] = stringValue("qwen4");
+        const auto tokenizer = BPETokenizer::create(meta);
+        ASSERT_NE(tokenizer, nullptr);
+        const auto ids = tokenizer->encode("e\u0301 cafe\u0301", false, false);
+        EXPECT_EQ(tokenizer->decode(ids, false), "é café");
+    }
 }

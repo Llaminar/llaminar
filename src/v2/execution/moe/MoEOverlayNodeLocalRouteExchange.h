@@ -233,6 +233,14 @@ namespace llaminar2
         densePublicationBinding(DeviceId device) const;
 
         /**
+         * @brief Optional ROCm root-VRAM pointer table (`peer_count` entries) targeting each
+         *        peer's own local PeerCoherent dense payload buffer for direct-P2P PeerPush.
+         * @return Device pointer array on root when ROCm bidirectional P2P PeerPush is active, else nullptr.
+         */
+        [[nodiscard]] float *const *
+        directP2PPeerDensePayloads(DeviceId device) const;
+
+        /**
          * @brief Retain the registered mapped region used by dense publication.
          * @return Shared registration lifetime for captured transfer nodes.
          * @throws std::logic_error before complete materialization.
@@ -329,9 +337,11 @@ namespace llaminar2
         std::shared_ptr<DeviceTransferBuffer> root_staging_;
         std::shared_ptr<DeviceTransferBuffer> direct_p2p_root_mailbox_buf_;
         std::size_t direct_p2p_root_peer_ptrs_offset_ = 0u;
+        std::size_t direct_p2p_root_peer_dense_ptrs_offset_ = 0u;
         std::size_t direct_p2p_root_scratch_offset_ = 0u;
         bool direct_p2p_root_mailbox_initialized_ = false;
         std::vector<std::shared_ptr<DeviceTransferBuffer>> direct_p2p_peer_mailbox_bufs_;
+        std::vector<std::shared_ptr<DeviceTransferBuffer>> direct_p2p_peer_dense_payload_bufs_;
         std::vector<bool> direct_p2p_peer_mailbox_initialized_;
     };
 } // namespace llaminar2

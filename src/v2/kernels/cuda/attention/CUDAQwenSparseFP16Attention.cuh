@@ -581,10 +581,34 @@ void selectedAttentionFP16Tiles(
     const int lane = int(threadIdx.x) % 32;
     if (row < 0 || row >= r.live_rows) return;
 
-    const int group = (p.query_head_start / GroupHeads + int(blockIdx.y)) * GroupHeads;
-    const int head = group + wave - p.query_head_start;
-    const bool owned = head >= 0 && head < p.query_heads;
-    const int kvHead = group / 12 - p.kv_head_start;
+    const int gqa = p.gqa_group_size;
+    int group = 0, groupEnd = 0, kvGroup = 0;
+    if constexpr (GroupHeads == 4)
+    {
+        // GroupHeads=4 divides both 12 and 8; avoid runtime division to keep 0 B spills on sm_80/86/89.
+        group = ((p.query_head_start >> 2) + int(blockIdx.y)) << 2;
+        groupEnd = group + 4;
+        kvGroup = (gqa == 8) ? (group >> 3) : (group / 12);
+    }
+    else if (gqa == 12)
+    {
+        group = (p.query_head_start / GroupHeads + int(blockIdx.y)) * GroupHeads;
+        groupEnd = group + GroupHeads;
+        kvGroup = group / 12;
+    }
+    else
+    {
+        const int sub = (gqa + GroupHeads - 1) / GroupHeads;
+        const int firstSlot = (p.query_head_start / gqa) * sub + (p.query_head_start % gqa) / GroupHeads;
+        const int slot = firstSlot + int(blockIdx.y);
+        kvGroup = slot / sub;
+        group = kvGroup * gqa + (slot % sub) * GroupHeads;
+        groupEnd = min(group + GroupHeads, (kvGroup + 1) * gqa);
+    }
+    const int globalHead = group + wave;
+    const int head = globalHead - p.query_head_start;
+    const bool owned = (globalHead < groupEnd) && (head >= 0) && (head < p.query_heads);
+    const int kvHead = kvGroup - p.kv_head_start;
     const int total = p.selected_count[row];
     require(total > 0 && total <= QwenSparseSelected);
 
@@ -1104,11 +1128,12 @@ void selectedAttentionFP16TilesTC33_8W_WIDE(
     if (row < 0 || row >= r.live_rows)
         return;
 
-    const int firstKvGroup = p.query_head_start / 12;
+    const int gqa = p.gqa_group_size;
+    const int firstKvGroup = p.query_head_start / gqa;
     const int kvGroup = firstKvGroup + int(blockIdx.y);
     const int kvHead = kvGroup - p.kv_head_start;
-    const int grpLo = max(0, kvGroup * 12 - p.query_head_start);
-    const int grpHi = min(p.query_heads, (kvGroup + 1) * 12 - p.query_head_start);
+    const int grpLo = max(0, kvGroup * gqa - p.query_head_start);
+    const int grpHi = min(p.query_heads, (kvGroup + 1) * gqa - p.query_head_start);
     const int gSize = grpHi - grpLo;
     if (gSize <= 0)
         return;
@@ -1505,11 +1530,12 @@ void selectedAttentionFP16PrefillFA2Sparse1RowTC(
     if (p.terminal_row_only)
         return;
 
-    const int firstKvGroup = p.query_head_start / 12;
+    const int gqa = p.gqa_group_size;
+    const int firstKvGroup = p.query_head_start / gqa;
     const int kvGroup = firstKvGroup + int(blockIdx.x);
     const int kvHead = kvGroup - p.kv_head_start;
-    const int grpLo = max(0, kvGroup * 12 - p.query_head_start);
-    const int grpHi = min(p.query_heads, (kvGroup + 1) * 12 - p.query_head_start);
+    const int grpLo = max(0, kvGroup * gqa - p.query_head_start);
+    const int grpHi = min(p.query_heads, (kvGroup + 1) * gqa - p.query_head_start);
     const int gSize = grpHi - grpLo;
 
     const bool enableSplit = SplitTail && (splitK > 1) && (r.prefix_tokens >= 1024);

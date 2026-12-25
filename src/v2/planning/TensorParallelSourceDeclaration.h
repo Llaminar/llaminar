@@ -54,8 +54,7 @@ inline std::optional<OriginalSharedExpertTPGeometry> originalSharedExpertTPGeome
         geometry.columns = static_cast<int>(tensor.K);
         const auto *native = native_quantised_formats::forQuantType(tensor.quant_type);
         if (native)
-            geometry.group = std::max(geometry.group, static_cast<int>(native->is_superblock
-                ? Q4_KBlock::BLOCK_SIZE : Q4_0Block::BLOCK_SIZE));
+            geometry.group = std::max(geometry.group, static_cast<int>(nativeQuantisedPreparedCutElements(*native)));
         else if (tensor.quant_type != "F16" && tensor.quant_type != "FP16" &&
                  tensor.quant_type != "F32" && tensor.quant_type != "FP32" && tensor.quant_type != "BF16")
             throw std::invalid_argument("Original shared expert Down source uses an unsupported native codebook");

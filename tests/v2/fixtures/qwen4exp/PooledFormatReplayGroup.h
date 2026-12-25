@@ -17,9 +17,9 @@ namespace llaminar2::test
     class PooledFormatReplayGroup
     {
     public:
-        // Bound each group to <= 2 formats (<= 8 GiB host-graph reservation at 4 General
-        // slots/format) so 32 GiB CI runners with ~13 GiB available RAM admit every group cleanly.
-        static constexpr unsigned Count = 13; ///< Default group count for provider replay.
+        // Bound each group to 1 supported format (<= 4 GiB host-graph reservation at 4 General
+        // slots/format) so 32 GiB CI runners with ~7 GiB available RAM admit every group cleanly.
+        static constexpr unsigned Count = 25; ///< Default group count for provider replay (25 supported formats).
 
         /** @brief Bind an explicit inventory group, rejecting indices outside the sweep. */
         explicit PooledFormatReplayGroup(unsigned group, unsigned count = Count) : group_(group), count_(count)

@@ -2865,7 +2865,9 @@ namespace llaminar2
             return fail("terminal graph role reached the execution authority");
         }
 
-        if (!cached || cached->admitted_empty)
+        if (!cached ||
+            (cached->admitted_empty &&
+             config_.ownership != MoEOverlayParticipantGraphOwnership::ExpertOnlyRank))
             return fail("Ticket has no admitted expert packet program");
         return RetainedGraphSelection{
             .graph = cached, .phase = phase, .mtp_graph_depth = mtp_graph_depth,
@@ -2993,6 +2995,11 @@ namespace llaminar2
         if (!selection)
             return fail(error ? *error : "Retained graph selection failed");
         auto *cached = selection->graph;
+        if (cached->admitted_empty &&
+            config_.ownership == MoEOverlayParticipantGraphOwnership::ExpertOnlyRank)
+        {
+            return true;
+        }
         const auto phase = selection->phase;
         const int mtp_graph_depth = selection->mtp_graph_depth;
         const char *role_name = selection->role_name;

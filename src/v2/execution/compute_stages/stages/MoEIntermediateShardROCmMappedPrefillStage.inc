@@ -63,8 +63,10 @@ struct ROCmMappedPrefillHCFFNDeclaration
     Qwen4ExpPrimitiveStage::BranchRMSNorm branch_norm;
     std::optional<GEMMStage::Params> injection;
     GEMMStage::Params hc_down;
+    std::optional<Qwen4ExpPrimitiveStage::ResidualDown> hc_activation;
     GEMMStage::Params hc_up;
     Qwen4ExpPrimitiveStage::ResidualRead read;
+    DeviceMoEWeightFormat routed_weight_format = DeviceMoEWeightFormat::NativeQuantised;
 
     std::optional<MoEOverlayTicketPublishStage::Params> ticket_publish;
     std::optional<ROCmMappedAbsorbedDispatchLanes> dispatch_pack_batch;
@@ -483,7 +485,8 @@ public:
         WorkspaceRequirements req;
         const std::size_t bytes = prefill_hc_ffn::retainedROCmPrefillHCFFNScratchBytes(
             decl_.rows, decl_.hidden, decl_.low_rank, decl_.router.num_experts,
-            decl_.top_k, decl_.routed_intermediate, decl_.shared.intermediate);
+            decl_.top_k, decl_.routed_intermediate, decl_.shared.intermediate,
+            deviceMoEWeightFormatIsFloating(decl_.routed_weight_format));
         req.buffers.emplace_back(kPrefillHCFFNScratchBank, bytes, 64, true,
             WorkspaceExecutionRegime::Any, WorkspaceContentLifetime::SerialGraphFamily);
         if (decl_.dispatch_pack_batch)
@@ -540,7 +543,8 @@ public:
 
         const std::size_t scratch_bytes = prefill_hc_ffn::retainedROCmPrefillHCFFNScratchBytes(
             decl_.rows, decl_.hidden, decl_.low_rank, decl_.router.num_experts,
-            decl_.top_k, decl_.routed_intermediate, decl_.shared.intermediate);
+            decl_.top_k, decl_.routed_intermediate, decl_.shared.intermediate,
+            deviceMoEWeightFormatIsFloating(decl_.routed_weight_format));
         scratch_ = workspace_->retainBuffer(kPrefillHCFFNScratchBank, 0, scratch_bytes);
         if (!scratch_ || !scratch_->data())
             throw std::runtime_error("ROCmMappedRetainedPrefillHCFFNStage failed to retain scratch bank");
@@ -595,15 +599,20 @@ public:
         }
         if (!exportPrefillHCFFNMatrixOperand(
                 decl_.hc_down.prepared_store->gemmKernel(*decl_.hc_down.prepared_ref),
-                decl_.low_rank, 4 * H, false, inv.hc_down))
+                decl_.low_rank, 4 * H, true, inv.hc_down))
             throw std::runtime_error("ROCmMappedRetainedPrefillHCFFNStage failed to export hc_down");
         inv.hc_raw_down_out = static_cast<float *>(decl_.hc_down.C->gpu_data_ptr());
         inv.hc_activated_down_out = static_cast<float *>(
-            decl_.hc_up.hc_residual_down ? decl_.hc_up.hc_residual_down->activated->gpu_data_ptr() : decl_.hc_down.C->gpu_data_ptr());
+            decl_.hc_activation
+                ? decl_.hc_activation->output.tensor->gpu_data_ptr()
+                : (decl_.hc_up.hc_residual_down ? decl_.hc_up.hc_residual_down->activated->gpu_data_ptr()
+                                                : decl_.hc_down.C->gpu_data_ptr()));
         if (!exportPrefillHCFFNMatrixOperand(
                 decl_.hc_up.prepared_store->gemmKernel(*decl_.hc_up.prepared_ref),
-                4 * H, decl_.low_rank, false, inv.hc_up))
+                4 * H, decl_.low_rank, true, inv.hc_up))
             throw std::runtime_error("ROCmMappedRetainedPrefillHCFFNStage failed to export hc_up");
+        inv.hc_up_two_term = decl_.hc_up.hc_residual_down.has_value() &&
+            (inv.hc_up.encoding == prefill_hc_ffn::WeightEncoding::NativeQuantised);
         inv.hc_read_logits_out = static_cast<float *>(decl_.hc_up.C->gpu_data_ptr());
         inv.hc_mixed_out = static_cast<float *>(decl_.read.output.tensor->gpu_data_ptr());
 
@@ -621,14 +630,15 @@ public:
 
         if (!exportPrefillHCFFNMatrixOperand(
                 decl_.shared.prepared_store->gemmKernel(*decl_.shared.prepared_ref_gate),
-                decl_.shared.intermediate, H, false, inv.shared_gate) ||
+                decl_.shared.intermediate, H, true, inv.shared_gate) ||
             !exportPrefillHCFFNMatrixOperand(
                 decl_.shared.prepared_store->gemmKernel(*decl_.shared.prepared_ref_up),
-                decl_.shared.intermediate, H, false, inv.shared_up) ||
+                decl_.shared.intermediate, H, true, inv.shared_up) ||
             !exportPrefillHCFFNMatrixOperand(
                 decl_.shared.prepared_store->gemmKernel(*decl_.shared.prepared_ref_down),
-                H, decl_.shared.intermediate, false, inv.shared_down))
+                H, decl_.shared.intermediate, true, inv.shared_down))
             throw std::runtime_error("ROCmMappedRetainedPrefillHCFFNStage failed to export shared expert operands");
+        inv.routed_weight_format = decl_.routed_weight_format;
         inv.shared_gate_inp = nullptr;
         inv.shared_output = static_cast<float *>(decl_.shared.output->gpu_data_ptr());
 
@@ -673,7 +683,8 @@ public:
                 .d_model = decl_.ticket_publish->d_model,
             };
             const bool allow_ticket_exact_q8 =
-                (decl_.routed_gate_up_codebook_mask != 0u &&
+                (!deviceMoEWeightFormatIsFloating(decl_.routed_weight_format) &&
+                 decl_.routed_gate_up_codebook_mask != 0u &&
                  decl_.routed_down_codebook_mask != 0u &&
                  (decl_.ticket_publish->d_model & 31) == 0 &&
                  decl_.ticket_publish->bucket_rows > 1);
@@ -857,7 +868,9 @@ private:
 
     bool detectIq4NlHCFast() const noexcept
     {
-        if (!decl_.hc_down.prepared_store || !decl_.hc_down.prepared_ref ||
+        if (!decl_.hc_up.hc_residual_down ||
+            deviceMoEWeightFormatIsFloating(decl_.routed_weight_format) ||
+            !decl_.hc_down.prepared_store || !decl_.hc_down.prepared_ref ||
             !decl_.hc_up.prepared_store || !decl_.hc_up.prepared_ref ||
             !decl_.shared.prepared_store || !decl_.shared.prepared_ref_gate ||
             !decl_.shared.prepared_ref_up || !decl_.shared.prepared_ref_down)
@@ -945,6 +958,8 @@ private:
             addOutput(dynamic_cast<TensorBase *>(decl_.hc_down.C), *decl_.hc_down.c_buffer_id, uM * uR);
             if (decl_.hc_up.hc_residual_down)
                 addOutput(decl_.hc_up.hc_residual_down->activated, decl_.hc_up.hc_residual_down->buffer, uM * uR);
+            else if (decl_.hc_activation)
+                addOutput(decl_.hc_activation->output.tensor, decl_.hc_activation->output.buffer, uM * uR);
             addOutput(dynamic_cast<TensorBase *>(decl_.hc_up.C), *decl_.hc_up.c_buffer_id, uM * 4u * uH);
             addOutput(decl_.read.output.tensor, decl_.read.output.buffer, uM * uH);
             weights_.push_back(const_cast<TensorBase *>(decl_.branch_norm.gain.tensor));

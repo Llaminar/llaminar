@@ -27,6 +27,7 @@ namespace llaminar2
 
     class FP16Tensor;
     class Q8_1Tensor;
+    class Q16_1Tensor;
     class TQ4Tensor;
     class TQ8Tensor;
     class TensorBase;
@@ -364,6 +365,8 @@ namespace llaminar2
         Params params_;
         std::unique_ptr<Q8_1Tensor> q8_k_scratch_;
         std::unique_ptr<Q8_1Tensor> q8_v_scratch_;
+        std::unique_ptr<Q16_1Tensor> q16_k_scratch_;
+        std::unique_ptr<Q16_1Tensor> q16_v_scratch_;
         std::shared_ptr<TQ4Tensor> tq4_k_scratch_;
         std::shared_ptr<TQ4Tensor> tq4_v_scratch_;
         std::shared_ptr<TQ8Tensor> tq8_k_scratch_; ///< TQ8 K for both public TurboQuant modes.

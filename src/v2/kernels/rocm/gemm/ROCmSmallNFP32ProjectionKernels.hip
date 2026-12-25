@@ -719,7 +719,7 @@ namespace
      * across `gridDim.x <= MaxBlocks * cu_count` CTAs so large weights (e.g. 65.5 MB
      * `blk.1` BF16 PLE) never evict hot activations or KV cache from the 4 MB L2.
      */
-    template <SmallProjectionWeightDtype WeightDtype, int RM, int RN, int MaxBlocks, class Rows>
+    template <SmallProjectionWeightDtype WeightDtype, int RM, int RN, int MaxBlocks, class Rows, int FixedK = 2560>
     __global__ __launch_bounds__(SMALL_N_FP32_BLOCK, MaxBlocks)
     void fp32x16_k2560_regA_slc_kernel(
         llaminar2::FixedFP32x16ProjectionGroup projections,
@@ -728,7 +728,9 @@ namespace
         Rows row_range)
     {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
-        constexpr int K = 2560;
+        constexpr int K = FixedK;
+        constexpr int kChunks = FixedK / 256;
+        static_assert(FixedK > 0 && (FixedK % 256) == 0);
         const int batch = static_cast<int>(blockIdx.z);
         const float *A = projections.input(batch);
         const uint16_t *B = projections.weight(batch);
@@ -752,12 +754,12 @@ namespace
         const unsigned wid = tid >> 6;
         const unsigned lane = tid & 63u;
 
-        float a_reg[RM][10];
+        float a_reg[RM][kChunks];
 #pragma unroll
         for (int r = 0; r < RM; ++r)
         {
 #pragma unroll
-            for (int j = 0; j < 10; ++j)
+            for (int j = 0; j < kChunks; ++j)
                 a_reg[r][j] = active[r] ? A[static_cast<size_t>(r) * K + tid + static_cast<unsigned>(j) * 256u] : 0.0f;
         }
 
@@ -779,12 +781,12 @@ namespace
                 if (c < n_cnt)
                 {
                     const std::uint32_t bb = (static_cast<std::uint32_t>(c) * K + tid) * 2u;
-                    uint16_t w[10];
+                    uint16_t w[kChunks];
 #pragma unroll
-                    for (int j = 0; j < 10; ++j)
+                    for (int j = 0; j < kChunks; ++j)
                         w[j] = __builtin_amdgcn_raw_buffer_load_b16(rsrc, bb + static_cast<std::uint32_t>(j) * 512u, 0, 2);
 #pragma unroll
-                    for (int j = 0; j < 10; ++j)
+                    for (int j = 0; j < kChunks; ++j)
                     {
                         const float bv = decode_fp32x16_weight<WeightDtype>(w[j]);
 #pragma unroll
@@ -837,7 +839,7 @@ namespace
      * @brief Persistent 512-thread (2 CTAs/CU) 1.00x-HBM2 SLC `K == 2560` pipelined
      *        LDS-B projection for `M in [3..4]` (`BF16`/`FP16`, exact 0-ULP, 0B spills).
      */
-    template <SmallProjectionWeightDtype WeightDtype, class Rows>
+    template <SmallProjectionWeightDtype WeightDtype, class Rows, int FixedK = 2560>
     __global__ __launch_bounds__(512, 2)
     void fp32x16_k2560_m4_pipe_slc_kernel(
         llaminar2::FixedFP32x16ProjectionGroup projections,
@@ -846,10 +848,13 @@ namespace
         Rows row_range)
     {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
-        constexpr int K = 2560;
+        constexpr int K = FixedK;
+        constexpr int kChunks = FixedK / 256;
+        constexpr unsigned kQPerCol = static_cast<unsigned>(FixedK / 8);
+        static_assert(FixedK > 0 && (FixedK % 256) == 0);
         constexpr int RN = 4;
         constexpr unsigned kThr = 512u;
-        constexpr unsigned kNLoad = (RN * 320u + kThr - 1u) / kThr; // 3 x b128
+        constexpr unsigned kNLoad = (RN * kQPerCol + kThr - 1u) / kThr;
         const int batch = static_cast<int>(blockIdx.z);
         const float *A = projections.input(batch);
         const uint16_t *B = projections.weight(batch);
@@ -877,22 +882,22 @@ namespace
         const bool act1 = (m0 + 1 < M) && row_range.rowIsActiveUniform(m0 + 1);
         const bool any_sg = act0 || act1;
 
-        float a0[10], a1[10];
+        float a0[kChunks], a1[kChunks];
 #pragma unroll
-        for (int j = 0; j < 10; ++j)
+        for (int j = 0; j < kChunks; ++j)
         {
             const size_t ko = lt + static_cast<unsigned>(j) * 256u;
             a0[j] = act0 ? A[static_cast<size_t>(m0) * K + ko] : 0.0f;
             a1[j] = act1 ? A[static_cast<size_t>(m0 + 1) * K + ko] : 0.0f;
         }
 
-        __shared__ alignas(16) uint16_t s_B[RN * K];   // 20,480 B
-        __shared__ float s_red[2 * 4 * 256];           //  8,192 B (total 28,672 B <= 32 KB/CTA)
+        __shared__ alignas(16) uint16_t s_B[RN * K];
+        __shared__ float s_red[2 * 4 * 256];
         auto *sB4 = reinterpret_cast<uint4 *>(s_B);
         float *my_sred = s_red + sg * 1024u;
 
         auto issue = [&](int nb, Fp32x16SlcU4 out[kNLoad]) __attribute__((always_inline)) {
-            const std::uint32_t tot_q = static_cast<std::uint32_t>((N - nb < RN) ? (N - nb) : RN) * 320u;
+            const std::uint32_t tot_q = static_cast<std::uint32_t>((N - nb < RN) ? (N - nb) : RN) * kQPerCol;
             const auto *bp = reinterpret_cast<const unsigned char *>(B + static_cast<size_t>(nb) * K);
             const auto rsrc = __builtin_amdgcn_make_buffer_rsrc(
                 const_cast<unsigned char *>(bp), 0, tot_q << 4, 0x00020000u);
@@ -910,7 +915,7 @@ namespace
         for (; n0 < N; n0 += n_stride)
         {
             const int n_cnt = (N - n0 < RN) ? (N - n0) : RN;
-            const std::uint32_t tot_q = static_cast<std::uint32_t>(n_cnt) * 320u;
+            const std::uint32_t tot_q = static_cast<std::uint32_t>(n_cnt) * kQPerCol;
 #pragma unroll
             for (unsigned li = 0u; li < kNLoad; ++li)
             {
@@ -933,7 +938,7 @@ namespace
                     {
                         const uint16_t *col_b = s_B + c * K + lt;
 #pragma unroll
-                        for (int j = 0; j < 10; ++j)
+                        for (int j = 0; j < kChunks; ++j)
                         {
                             const float bv = decode_fp32x16_weight<WeightDtype>(col_b[j * 256]);
                             acc[0][c] += a0[j] * bv;
@@ -982,7 +987,7 @@ namespace
      * `2 x 10 KB` `s_B` (`RN=2`, 640 x `b128` SLC preload) plus double-buffered `s_red` (`32 KB`)
      * so every 2-column tile needs strictly ONE `s_waitcnt lgkmcnt(0); s_barrier`.
      */
-    template <SmallProjectionWeightDtype WeightDtype, class Rows>
+    template <SmallProjectionWeightDtype WeightDtype, class Rows, int FixedK = 2560>
     __global__ __launch_bounds__(1024, 1)
     void fp32x16_k2560_m8_1bar_slc_kernel(
         llaminar2::FixedFP32x16ProjectionGroup projections,
@@ -991,7 +996,10 @@ namespace
         Rows row_range)
     {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
-        constexpr int K = 2560;
+        constexpr int K = FixedK;
+        constexpr int kChunks = FixedK / 256;
+        constexpr unsigned kQPerCol = static_cast<unsigned>(FixedK / 8);
+        static_assert(FixedK > 0 && (FixedK % 256) == 0);
         constexpr int RN = 2;
         constexpr int kPipe = (WeightDtype == SMALL_PROJECTION_WEIGHT_BF16) ? 2 : 1;
         const int batch = static_cast<int>(blockIdx.z);
@@ -1020,20 +1028,20 @@ namespace
         const bool act1 = (m0 + 1 < M) && row_range.rowIsActiveUniform(m0 + 1);
         const bool any_sg = act0 || act1;
 
-        float a0[10], a1[10];
+        float a0[kChunks], a1[kChunks];
 #pragma unroll
-        for (int j = 0; j < 10; ++j)
+        for (int j = 0; j < kChunks; ++j)
         {
             const size_t ko = lt + static_cast<unsigned>(j) * 256u;
             a0[j] = act0 ? A[static_cast<size_t>(m0) * K + ko] : 0.0f;
             a1[j] = act1 ? A[static_cast<size_t>(m0 + 1) * K + ko] : 0.0f;
         }
 
-        __shared__ alignas(16) uint16_t s_B[2][RN * K]; // 20,480 B
-        __shared__ float s_red[2][4 * 4 * 256];         // 32,768 B (total 53,248 B <= 64 KB)
+        __shared__ alignas(16) uint16_t s_B[2][RN * K];
+        __shared__ float s_red[2][4 * 4 * 256];
 
         auto issue = [&](int nb) __attribute__((always_inline)) -> Fp32x16SlcU4 {
-            const std::uint32_t tq = static_cast<std::uint32_t>((N - nb < RN) ? (N - nb) : RN) * 320u;
+            const std::uint32_t tq = static_cast<std::uint32_t>((N - nb < RN) ? (N - nb) : RN) * kQPerCol;
             const auto *bp = reinterpret_cast<const unsigned char *>(B + static_cast<size_t>(nb) * K);
             const auto rsrc = __builtin_amdgcn_make_buffer_rsrc(
                 const_cast<unsigned char *>(bp), 0, tq << 4, 0x00020000u);
@@ -1049,7 +1057,7 @@ namespace
                 p1 = issue(n0 + n_stride);
         }
         {
-            const std::uint32_t tq0 = static_cast<std::uint32_t>((N - n0 < RN) ? (N - n0) : RN) * 320u;
+            const std::uint32_t tq0 = static_cast<std::uint32_t>((N - n0 < RN) ? (N - n0) : RN) * kQPerCol;
             if (tid < tq0)
                 reinterpret_cast<uint4 *>(s_B[0])[tid] = make_uint4(p0[0], p0[1], p0[2], p0[3]);
         }
@@ -1077,7 +1085,7 @@ namespace
             {
                 const uint16_t *b0 = curB + lt;
 #pragma unroll
-                for (int j = 0; j < 10; ++j)
+                for (int j = 0; j < kChunks; ++j)
                 {
                     const float bf = decode_fp32x16_weight<WeightDtype>(b0[j * 256]);
                     c00 += a0[j] * bf;
@@ -1089,7 +1097,7 @@ namespace
                 {
                     const uint16_t *b1 = curB + K + lt;
 #pragma unroll
-                    for (int j = 0; j < 10; ++j)
+                    for (int j = 0; j < kChunks; ++j)
                     {
                         const float bf = decode_fp32x16_weight<WeightDtype>(b1[j * 256]);
                         c01 += a0[j] * bf;
@@ -1106,7 +1114,7 @@ namespace
             ms[3u * 256u + lt] = c11;
             if (n_nxt < N)
             {
-                const std::uint32_t tqn = static_cast<std::uint32_t>((N - n_nxt < RN) ? (N - n_nxt) : RN) * 320u;
+                const std::uint32_t tqn = static_cast<std::uint32_t>((N - n_nxt < RN) ? (N - n_nxt) : RN) * kQPerCol;
                 if (tid < tqn)
                     reinterpret_cast<uint4 *>(s_B[bi ^ 1])[tid] = make_uint4(p0[0], p0[1], p0[2], p0[3]);
             }
@@ -1137,7 +1145,7 @@ namespace
      * columns per double-buffered `s_B` preload one column at a time (only 4 live
      * accumulators -> `<= 64` VGPRs, zero register spills) with 2-stage LDS read-ahead.
      */
-    template <SmallProjectionWeightDtype WeightDtype, class Rows>
+    template <SmallProjectionWeightDtype WeightDtype, class Rows, int FixedK = 2560>
     __global__ __launch_bounds__(1024, 1)
     void fp32x16_k2560_m16_1pass_slc_kernel(
         llaminar2::FixedFP32x16ProjectionGroup projections,
@@ -1146,7 +1154,10 @@ namespace
         Rows row_range)
     {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
-        constexpr int K = 2560;
+        constexpr int K = FixedK;
+        constexpr int kChunks = FixedK / 256;
+        constexpr unsigned kQPerCol = static_cast<unsigned>(FixedK / 8);
+        static_assert(FixedK > 0 && (FixedK % 512) == 0);
         constexpr int RN = 2;
         const int batch = static_cast<int>(blockIdx.z);
         const float *A = projections.input(batch);
@@ -1178,9 +1189,9 @@ namespace
         }
         act_mask = __builtin_amdgcn_readfirstlane(act_mask);
 
-        float a0[10], a1[10], a2[10], a3[10];
+        float a0[kChunks], a1[kChunks], a2[kChunks], a3[kChunks];
 #pragma unroll
-        for (int j = 0; j < 10; ++j)
+        for (int j = 0; j < kChunks; ++j)
         {
             const size_t ko = lt + static_cast<unsigned>(j) * 256u;
             a0[j] = (act_mask & 1u) ? A[static_cast<size_t>(m0 + 0) * K + ko] : 0.0f;
@@ -1189,11 +1200,11 @@ namespace
             a3[j] = (act_mask & 8u) ? A[static_cast<size_t>(m0 + 3) * K + ko] : 0.0f;
         }
 
-        __shared__ alignas(16) uint16_t s_B[2][RN * K]; // 20,480 B
-        __shared__ float s_red[2][4 * 4 * 256];         // 32,768 B (total 53,248 B <= 64 KB)
+        __shared__ alignas(16) uint16_t s_B[2][RN * K];
+        __shared__ float s_red[2][4 * 4 * 256];
 
         auto issue = [&](int nb) __attribute__((always_inline)) -> Fp32x16SlcU4 {
-            const std::uint32_t tq = static_cast<std::uint32_t>((N - nb < RN) ? (N - nb) : RN) * 320u;
+            const std::uint32_t tq = static_cast<std::uint32_t>((N - nb < RN) ? (N - nb) : RN) * kQPerCol;
             const auto *bp = reinterpret_cast<const unsigned char *>(B + static_cast<size_t>(nb) * K);
             const auto rsrc = __builtin_amdgcn_make_buffer_rsrc(
                 const_cast<unsigned char *>(bp), 0, tq << 4, 0x00020000u);
@@ -1203,7 +1214,7 @@ namespace
 
         Fp32x16SlcU4 p0 = issue(n0);
         {
-            const std::uint32_t tq0 = static_cast<std::uint32_t>((N - n0 < RN) ? (N - n0) : RN) * 320u;
+            const std::uint32_t tq0 = static_cast<std::uint32_t>((N - n0 < RN) ? (N - n0) : RN) * kQPerCol;
             if (tid < tq0)
                 reinterpret_cast<uint4 *>(s_B[0])[tid] = make_uint4(p0[0], p0[1], p0[2], p0[3]);
         }
@@ -1229,10 +1240,10 @@ namespace
                         uint16_t b0 = bc[0];
                         uint16_t b1 = bc[256];
 #pragma unroll
-                        for (int j = 0; j < 10; j += 2)
+                        for (int j = 0; j < kChunks; j += 2)
                         {
                             const float f0 = bf16_bits_to_float(b0);
-                            if (j + 2 < 10)
+                            if (j + 2 < kChunks)
                                 b0 = bc[(j + 2) * 256];
                             c0 += a0[j] * f0;
                             c1 += a1[j] * f0;
@@ -1240,7 +1251,7 @@ namespace
                             c3 += a3[j] * f0;
                             __asm__ volatile("" : "+v"(c0), "+v"(c1), "+v"(c2), "+v"(c3));
                             const float f1 = bf16_bits_to_float(b1);
-                            if (j + 3 < 10)
+                            if (j + 3 < kChunks)
                                 b1 = bc[(j + 3) * 256];
                             c0 += a0[j + 1] * f1;
                             c1 += a1[j + 1] * f1;
@@ -1253,10 +1264,10 @@ namespace
                     {
                         uint16_t b_cur = bc[0];
 #pragma unroll
-                        for (int j = 0; j < 10; ++j)
+                        for (int j = 0; j < kChunks; ++j)
                         {
                             const float f0 = fp16_bits_to_float(b_cur);
-                            if (j + 1 < 10)
+                            if (j + 1 < kChunks)
                                 b_cur = bc[(j + 1) * 256];
                             c0 += a0[j] * f0;
                             c1 += a1[j] * f0;
@@ -1273,7 +1284,7 @@ namespace
                 ms[3u * 256u + lt] = c3;
                 if (is_last && n_nxt < N)
                 {
-                    const std::uint32_t tqn = static_cast<std::uint32_t>((N - n_nxt < RN) ? (N - n_nxt) : RN) * 320u;
+                    const std::uint32_t tqn = static_cast<std::uint32_t>((N - n_nxt < RN) ? (N - n_nxt) : RN) * kQPerCol;
                     if (tid < tqn)
                         reinterpret_cast<uint4 *>(s_B[bi ^ 1])[tid] = make_uint4(p0[0], p0[1], p0[2], p0[3]);
                 }
@@ -2290,13 +2301,12 @@ extern "C" bool rocmFp32x16_batched_projection(
             // Admission above authenticates the original native encoding once. Each
             // retained graph records its exact specialization; live rows remain device
             // owned and never participate in this immutable source-format selection.
-            const CachedGfx9DeviceProps props = (K == 2560 && M <= 16 && N >= 4)
+            const CachedGfx9DeviceProps props = ((K == 2560 || K == 2048) && M <= 16 && N >= 4)
                 ? query_gfx9_device_props(device_id)
                 : CachedGfx9DeviceProps{};
-            const bool use_gfx9_k2560 = props.valid && props.is_gfx9_wave64 && props.cu_count > 0;
+            const bool use_gfx9_slc = props.valid && props.is_gfx9_wave64 && props.cu_count > 0;
             auto launch_dtype = [&]<SmallProjectionWeightDtype Dtype>() {
-                if (use_gfx9_k2560)
-                {
+                auto launch_slc_k = [&]<int FixedK>() {
                     auto capped_grid_x = [&](int rn, int max_blocks_per_cu) -> unsigned {
                         const int tiles = (N + rn - 1) / rn;
                         const int cap = props.cu_count * max_blocks_per_cu;
@@ -2306,7 +2316,7 @@ extern "C" bool rocmFp32x16_batched_projection(
                     {
                         dim3 g(capped_grid_x(2, 4), 1u, static_cast<unsigned>(batch_count));
                         hipLaunchKernelGGL(
-                            (fp32x16_k2560_regA_slc_kernel<Dtype, 1, 2, 4, Rows>),
+                            (fp32x16_k2560_regA_slc_kernel<Dtype, 1, 2, 4, Rows, FixedK>),
                             g, dim3(256u), 0, hip_stream, projections, M, N, rows);
                         return;
                     }
@@ -2316,14 +2326,14 @@ extern "C" bool rocmFp32x16_batched_projection(
                         {
                             dim3 g(capped_grid_x(4, 4), 1u, static_cast<unsigned>(batch_count));
                             hipLaunchKernelGGL(
-                                (fp32x16_k2560_regA_slc_kernel<Dtype, 2, 4, 4, Rows>),
+                                (fp32x16_k2560_regA_slc_kernel<Dtype, 2, 4, 4, Rows, FixedK>),
                                 g, dim3(256u), 0, hip_stream, projections, M, N, rows);
                         }
                         else
                         {
                             dim3 g(capped_grid_x(2, 4), 1u, static_cast<unsigned>(batch_count));
                             hipLaunchKernelGGL(
-                                (fp32x16_k2560_regA_slc_kernel<Dtype, 2, 2, 4, Rows>),
+                                (fp32x16_k2560_regA_slc_kernel<Dtype, 2, 2, 4, Rows, FixedK>),
                                 g, dim3(256u), 0, hip_stream, projections, M, N, rows);
                         }
                         return;
@@ -2332,7 +2342,7 @@ extern "C" bool rocmFp32x16_batched_projection(
                     {
                         dim3 g(capped_grid_x(4, 2), 1u, static_cast<unsigned>(batch_count));
                         hipLaunchKernelGGL(
-                            (fp32x16_k2560_m4_pipe_slc_kernel<Dtype, Rows>),
+                            (fp32x16_k2560_m4_pipe_slc_kernel<Dtype, Rows, FixedK>),
                             g, dim3(512u), 0, hip_stream, projections, M, N, rows);
                         return;
                     }
@@ -2340,14 +2350,21 @@ extern "C" bool rocmFp32x16_batched_projection(
                     {
                         dim3 g(capped_grid_x(2, 1), 1u, static_cast<unsigned>(batch_count));
                         hipLaunchKernelGGL(
-                            (fp32x16_k2560_m8_1bar_slc_kernel<Dtype, Rows>),
+                            (fp32x16_k2560_m8_1bar_slc_kernel<Dtype, Rows, FixedK>),
                             g, dim3(1024u), 0, hip_stream, projections, M, N, rows);
                         return;
                     }
                     dim3 g(capped_grid_x(2, 1), 1u, static_cast<unsigned>(batch_count));
                     hipLaunchKernelGGL(
-                        (fp32x16_k2560_m16_1pass_slc_kernel<Dtype, Rows>),
+                        (fp32x16_k2560_m16_1pass_slc_kernel<Dtype, Rows, FixedK>),
                         g, dim3(1024u), 0, hip_stream, projections, M, N, rows);
+                };
+                if (use_gfx9_slc)
+                {
+                    if (K == 2560)
+                        launch_slc_k.template operator()<2560>();
+                    else
+                        launch_slc_k.template operator()<2048>();
                     return;
                 }
                 if (M >= 16 && N >= 64)

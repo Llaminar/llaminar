@@ -376,17 +376,20 @@ namespace llaminar2::cpu::native_quantised
     }
 
     /**
-     * @brief Addressing of a resident prepared matrix (superblock-aligned, phase 0).
+     * @brief Addressing of a resident prepared matrix (preserving source superblock phase 0..7).
      * @param blocks_per_row K blocks of every chunk row.
+     * @param phase First logical block's position within its source superblock (`0..7`).
      */
     [[nodiscard]] constexpr CPUNativeQuantisedBlockGeometry preparedBlockGeometry(
-        CPUNativeQuantisedEncoding encoding, bool is_asymmetric, int codebook_id, std::size_t blocks_per_row) noexcept
+        CPUNativeQuantisedEncoding encoding, bool is_asymmetric, int codebook_id,
+        std::size_t blocks_per_row, std::size_t phase = 0) noexcept
     {
+        const std::size_t header = preparedSuperblockHeaderBytes(encoding, codebook_id);
         return CPUNativeQuantisedBlockGeometry{
             .block_stride = preparedInterleavedBlockStride(encoding, is_asymmetric, codebook_id),
-            .header_bytes = preparedSuperblockHeaderBytes(encoding, codebook_id),
+            .header_bytes = header,
             .blocks_per_row = blocks_per_row,
-            .phase = 0,
+            .phase = header ? (phase & 7u) : 0u,
         };
     }
 

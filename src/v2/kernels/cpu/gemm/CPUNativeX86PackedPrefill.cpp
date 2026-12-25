@@ -1253,6 +1253,139 @@ namespace llaminar2::cpu::native_quantised::x86_panel
                     stripe<Lanes, Strip, CB, P>(w, a, c, ldc, 64 * chunk + column, parts, grid, panel, carry);
             }
         }
+        template <int Lanes, int Strip, int CB, Policy P>
+        [[gnu::noinline, gnu::optimize("no-tree-slp-vectorize", "fp-contract=off", "no-associative-math")]]
+        void indexedPooledChunk(const CPUNativeQuantisedWeightView &w, const Q8_1Block *const *row_ptrs,
+                                float (*output)[64], int rows, int parts, int chunk, float *panel)
+        {
+            constexpr int Subs = Strip / Lanes;
+            constexpr auto format = static_cast<Format>(CB);
+            const int blocks = w.blocks_per_row;
+            const int width = (blocks - 1) / parts + 1;
+            const int columns = std::min(64, w.N - 64 * chunk);
+            auto *carry = needsCarry(blocks, parts)
+                              ? panel + std::min(blocks, depth) * blockFloats(format, Strip)
+                              : nullptr;
+
+            for (int column = 0; column < columns; column += Strip)
+            {
+                const int n = 64 * chunk + column;
+                const int live = std::min(Strip, w.N - n);
+                if (foldsInRegisters<Strip, P>(w, n, parts))
+                {
+                    if constexpr (P == Policy::GPUAlignedExpert)
+                    {
+                        const int empty = parts - ((blocks - 1) / width + 1);
+                        const int step = depth / width * width;
+                        const auto runTiles = [&]<int TileRows, bool Single>(PanelFold fold, int begin)
+                        {
+                            for (int row = 0; row < rows;)
+                            {
+                                const int rem = rows - row;
+                                const auto emit = [&]<int Rows>()
+                                {
+                                    std::array<const Q8_1Block *, Rows> in{};
+                                    std::array<float *, Rows> out{};
+                                    for (int r = 0; r < Rows; ++r)
+                                    {
+                                        in[r] = row_ptrs[row + r] + begin;
+                                        out[r] = output[row + r] + column;
+                                    }
+#if defined(__AVX512VNNI__)
+                                    if constexpr (Subs == 4)
+                                        consumeWideOrdered<CB, Rows, P, Single>(panel, fold, in, out);
+                                    else
+#endif
+                                        consumeOrdered<Lanes, CB, Rows, P>(panel, fold, in, out);
+                                };
+                                if constexpr (TileRows >= 4)
+                                {
+                                    if (rem >= 4) { emit.template operator()<4>(); row += 4; continue; }
+                                    if (rem == 3) { emit.template operator()<3>(); row += 3; continue; }
+                                }
+                                if constexpr (TileRows >= 2)
+                                {
+                                    if (rem >= 2) { emit.template operator()<2>(); row += 2; continue; }
+                                }
+                                emit.template operator()<1>();
+                                row += 1;
+                            }
+                        };
+                        for (int begin = 0; begin < blocks;)
+                        {
+                            const int next = begin + std::min(step, blocks - begin);
+                            packPanel<Lanes, Subs, CB>(w, n, begin, next, panel);
+                            const auto fold = std::bit_cast<PanelFold>(
+                                std::array<std::uint64_t, 2>{foldWord(width, next - begin),
+                                                             foldWord(begin == 0, next == blocks ? empty : 0)});
+                            constexpr int tile_rows = rowTile(Strip);
+                            if constexpr (Subs == 4)
+                            {
+                                constexpr bool split = wideOrderedSplitsRows(format);
+                                if (width == 1)
+                                    runTiles.template operator()<tile_rows, true>(fold, begin);
+                                else
+                                    runTiles.template operator()<split ? 1 : tile_rows, false>(fold, begin);
+                            }
+                            else
+                            {
+                                runTiles.template operator()<tile_rows, false>(fold, begin);
+                            }
+                            begin = next;
+                        }
+                        continue;
+                    }
+                }
+
+                constexpr int tile_w = rowTile(Strip);
+                for (int kpart = 0; kpart < parts; ++kpart)
+                {
+                    const int first = static_cast<int>(std::min(std::int64_t(kpart) * width, std::int64_t(blocks)));
+                    const int end = first + std::min(width, blocks - first);
+                    for (int begin = first;;)
+                    {
+                        const int next = std::min(end, begin + depth);
+                        if (next > begin)
+                            packPanel<Lanes, Subs, CB>(w, n, begin, next, panel);
+                        auto update = [&]<int Rows>(int row)
+                        {
+                            std::array<const Q8_1Block *, Rows> in{};
+                            std::array<float *, Rows> out{}, partial{};
+                            for (int r = 0; r < Rows; ++r)
+                            {
+                                in[r] = row_ptrs[row + r] + begin;
+                                out[r] = output[row + r] + column;
+                                if (carry)
+                                    partial[r] = carry + std::size_t(row + r) * Strip;
+                            }
+#if defined(__AVX512VNNI__)
+                            if constexpr (Subs == 4)
+                                consumeWide<CB, Rows, P>(panel, next - begin, in, out, partial, live, begin == first,
+                                                         next == end, kpart != 0);
+                            else
+#endif
+                                consume<Lanes, CB, Rows, P>(panel, next - begin, in, out, partial, live, begin == first,
+                                                            next == end, kpart != 0);
+                        };
+                        for (int row = 0; row < rows;)
+                        {
+                            const int rem = rows - row;
+                            if constexpr (tile_w >= 4)
+                            {
+                                if (rem >= 4) { update.template operator()<4>(row); row += 4; continue; }
+                                if (rem == 3) { update.template operator()<3>(row); row += 3; continue; }
+                            }
+                            if (rem >= 2) { update.template operator()<2>(row); row += 2; continue; }
+                            update.template operator()<1>(row);
+                            row += 1;
+                        }
+                        if (next == end)
+                            break;
+                        begin = next;
+                    }
+                }
+            }
+        }
     } // namespace
 
     void project(const CPUNativeQuantisedWeightView &weights, Format format, const Q8_1Block *activation, float *output,
@@ -1299,6 +1432,21 @@ namespace llaminar2::cpu::native_quantised::x86_panel
                                                   slot); });
 #else
         throw std::invalid_argument("Native x86 pooled prefill cannot select AVX-512 in its AVX2 envelope");
+#endif
+    }
+
+    void projectIndexedStripChunk(const CPUNativeQuantisedWeightView &weights, Format format,
+                                  const Q8_1Block *const *row_ptrs, float (*output)[64], int rows, int partitions,
+                                  int lanes, int chunk, float *slot)
+    {
+        if (lanes == 8)
+            return visitProgram(format, weights.numerical_policy, [&]<int CB, Policy P>()
+                { indexedPooledChunk<8, 8, CB, P>(weights, row_ptrs, output, rows, partitions, chunk, slot); });
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+        return visitProgram(format, weights.numerical_policy, [&]<int CB, Policy P>()
+            { indexedPooledChunk<16, wide_strip, CB, P>(weights, row_ptrs, output, rows, partitions, chunk, slot); });
+#else
+        throw std::invalid_argument("Native x86 indexed strip prefill cannot select AVX-512 in its AVX2 envelope");
 #endif
     }
 } // namespace llaminar2::cpu::native_quantised::x86_panel

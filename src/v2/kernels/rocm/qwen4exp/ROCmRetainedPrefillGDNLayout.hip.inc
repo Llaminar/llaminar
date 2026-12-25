@@ -66,6 +66,8 @@ namespace detail
     const void *getGDNKernelFnQ5(PrefillGDNCodebookMode mode, bool short_chunk, bool skip_hc) noexcept;
     const void *getGDNKernelFnQ65(PrefillGDNCodebookMode mode, bool short_chunk, bool skip_hc) noexcept;
     const void *getGDNKernelFnQ4(PrefillGDNCodebookMode mode, bool short_chunk, bool skip_hc) noexcept;
+    const void *getGDNKernelFnMix(bool short_chunk, bool skip_hc) noexcept;
+    const void *getGDNKernelFnFloat(bool short_chunk, bool skip_hc) noexcept;
     const void *getGDNKernelFnGen(bool short_chunk, bool skip_hc) noexcept;
 } // namespace detail
 

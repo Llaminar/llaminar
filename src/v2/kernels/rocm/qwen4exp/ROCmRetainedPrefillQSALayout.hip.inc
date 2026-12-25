@@ -54,11 +54,14 @@ namespace detail
     const void *getQSAPreKernelFnQ6(bool short_chunk, bool skip_hc) noexcept;
     const void *getQSAPreKernelFnQ5(bool short_chunk, bool skip_hc) noexcept;
     const void *getQSAPreKernelFnQ4(bool short_chunk, bool skip_hc) noexcept;
+    const void *getQSAPreKernelFnMix(bool short_chunk, bool skip_hc) noexcept;
+    const void *getQSAPreKernelFnFloat(bool short_chunk, bool skip_hc) noexcept;
     const void *getQSAPreKernelFnGen(bool short_chunk, bool skip_hc) noexcept;
     const void *getQSAPostKernelFnQ8(bool short_chunk) noexcept;
     const void *getQSAPostKernelFnQ6(bool short_chunk) noexcept;
     const void *getQSAPostKernelFnQ5(bool short_chunk) noexcept;
     const void *getQSAPostKernelFnQ4(bool short_chunk) noexcept;
+    const void *getQSAPostKernelFnFloat(bool short_chunk) noexcept;
     const void *getQSAPostKernelFnGen(bool short_chunk) noexcept;
     const void *getPLEKernelFnQ8(bool short_chunk) noexcept;
     const void *getPLEKernelFnFloat(bool short_chunk) noexcept;

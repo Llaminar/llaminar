@@ -27,6 +27,10 @@ namespace llaminar2::cuda::grouped_verifier_gdn
 namespace detail
 {
     const void *lookupVerifierGDNShard1Entry(VerifierGDNCodebookMode mode) noexcept;
+    const void *lookupVerifierGDNShard2Entry(VerifierGDNCodebookMode mode) noexcept;
+    const void *lookupVerifierGDNM1Q8Entry() noexcept;
+    const void *lookupVerifierGDNM1Q5HC6Entry() noexcept;
+    const void *lookupVerifierGDNShardFloatEntry() noexcept;
     const void *lookupVerifierGDNShardCompatEntry() noexcept;
 } // namespace detail
 
@@ -34,10 +38,22 @@ namespace
 {
     constexpr unsigned kThreads = 256u;
 
+    bool isFloatingWeight(const PrefillMatrixOperand &op) noexcept
+    {
+        return op.encoding == WeightEncoding::FP16 ||
+               op.encoding == WeightEncoding::BF16 ||
+               op.encoding == WeightEncoding::FP32;
+    }
+
     bool validProj(const VerifierProjection &p, int n, int k) noexcept
     {
-        return p.weights.valid() && p.weights.n == n && p.weights.k == k &&
-               p.output != nullptr && p.k_partitions > 0 && p.blocks_per_partition > 0;
+        return p.validFor(n, k) && p.output != nullptr;
+    }
+
+    bool isFloatOrQ8Proj(const VerifierProjection &p) noexcept
+    {
+        return p.isFloating() ||
+               (p.encoding == WeightEncoding::NativeQuantised && p.weights.codebook_id == 19u);
     }
 } // namespace
 
@@ -55,6 +71,18 @@ GroupedVerifierGDNAdmission prepareCUDAGroupedVerifierGDN(
     const std::size_t req_scratch = populateCUDAGroupedVerifierGDNScratchOffsets(
         inv.row_capacity, inv.hidden, inv.low_rank, inv.n_v_heads, inv.scratch_off);
 
+    const bool hc_up_is_float = isFloatingWeight(inv.hc_up_float) &&
+        inv.hc_up_float.n == 4 * inv.hidden && inv.hc_up_float.k == inv.low_rank &&
+        inv.hc_up_float.floating_weights != nullptr;
+    const bool hc_up_is_quant = !hc_up_is_float &&
+        inv.hc_up_weights.valid() && inv.hc_up_weights.n == 4 * inv.hidden && inv.hc_up_weights.k == inv.low_rank;
+    const bool alpha_ok = inv.alpha_weights != nullptr ||
+        (isFloatingWeight(inv.alpha_alt) && inv.alpha_alt.floating_weights != nullptr) ||
+        validProj(inv.alpha_quant, inv.n_v_heads, inv.hidden);
+    const bool beta_ok = inv.beta_weights != nullptr ||
+        (isFloatingWeight(inv.beta_alt) && inv.beta_alt.floating_weights != nullptr) ||
+        validProj(inv.beta_quant, inv.n_v_heads, inv.hidden);
+
     if (inv.row_capacity <= 0 || inv.row_capacity > kMaxVerifierRows ||
         inv.hidden <= 0 || (inv.hidden % 64) != 0 ||
         inv.low_rank <= 0 || (inv.low_rank % 32) != 0 ||
@@ -62,13 +90,12 @@ GroupedVerifierGDNAdmission prepareCUDAGroupedVerifierGDN(
         !inv.trunk_out || !inv.norm_gain || !inv.normalized_out ||
         !inv.read_logits_out || !inv.mixed_out ||
         !validProj(inv.hc_down, inv.low_rank, 4 * inv.hidden) ||
-        !inv.hc_up_weights.valid() || inv.hc_up_weights.n != 4 * inv.hidden || inv.hc_up_weights.k != inv.low_rank ||
+        (!hc_up_is_float && !hc_up_is_quant) ||
         !validProj(inv.qkv, n_qkv, inv.hidden) ||
         !validProj(inv.z, n_z, inv.hidden) ||
         !validProj(inv.ssm_out, inv.hidden, n_z) ||
         !inv.alpha_output || !inv.beta_output ||
-        (!inv.alpha_weights && inv.alpha_alt.encoding == WeightEncoding::Absent) ||
-        (!inv.beta_weights && inv.beta_alt.encoding == WeightEncoding::Absent) ||
+        !alpha_ok || !beta_ok ||
         !inv.conv_weight || !inv.conv_state || !inv.gdn_recurrence_in ||
         !inv.A_log || !inv.dt_bias || !inv.recurrence_state || !inv.attn_output ||
         !inv.ssm_norm_gamma ||
@@ -82,25 +109,138 @@ GroupedVerifierGDNAdmission prepareCUDAGroupedVerifierGDN(
     if (!llaminar2::cudamoe_detail::ensureCudaMoEIQGridTablesInitialized(device.ordinal))
         throw std::runtime_error("CUDAGroupedVerifierGDN failed to initialize device IQ lookup tables");
 
-    const unsigned hd_kb = static_cast<unsigned>(inv.hc_down.k_partitions);
-    const unsigned hd_slots0 = static_cast<unsigned>(inv.hidden * 4) / static_cast<unsigned>(inv.low_rank);
-    const unsigned hd_slots1 = static_cast<unsigned>(inv.qkv.weights.n) / static_cast<unsigned>(inv.low_rank);
-    const bool hc_allwarp_ok =
-        ((inv.hc_injection.encoding != WeightEncoding::NativeQuantised) ||
-         (inv.hc_injection_quant.weights.valid() && inv.hc_injection_quant.weights.codebook_id == 19u)) &&
-        (hd_kb >= 8u) && ((inv.low_rank & 15) == 0) &&
-        (hd_kb <= hd_slots0 + hd_slots1) &&
-        (hardware.sm_count > 18);
+    const bool has_quant_ab = inv.alpha_quant.weights.valid() || inv.beta_quant.weights.valid();
+    const bool has_core_float =
+        inv.hc_down.isFloating() || hc_up_is_float ||
+        inv.qkv.isFloating() || inv.z.isFloating() || inv.ssm_out.isFloating() ||
+        has_quant_ab;
+
     const std::uint8_t qkv_cb = inv.qkv.weights.codebook_id;
     const std::uint8_t z_cb = inv.z.weights.codebook_id;
     const std::uint8_t out_cb = inv.ssm_out.weights.codebook_id;
 
-    VerifierGDNCodebookMode mode = selectVerifierGDNCodebookMode(
-        inv.hc_down.weights.codebook_id, inv.hc_up_weights.codebook_id,
-        qkv_cb, z_cb, out_cb, hc_allwarp_ok);
+    bool gdn_m1_fast = false;
+    VerifierGDNCodebookMode mode = VerifierGDNCodebookMode::GeneralCompat;
+    const void *entry = nullptr;
 
-    const void *entry = detail::lookupVerifierGDNShard1Entry(mode);
+    if (has_core_float)
+    {
+        const bool inj_q8_or_float =
+            (inv.hc_injection.encoding != WeightEncoding::NativeQuantised) ||
+            (inv.hc_injection_quant.weights.valid() && inv.hc_injection_quant.weights.codebook_id == 19u);
+        const bool hc_up_q8_or_float = hc_up_is_float || (inv.hc_up_weights.codebook_id == 19u);
+        const bool alpha_q8_or_float = !inv.alpha_quant.weights.valid() || inv.alpha_quant.weights.codebook_id == 19u;
+        const bool beta_q8_or_float  = !inv.beta_quant.weights.valid()  || inv.beta_quant.weights.codebook_id == 19u;
+        const bool float_q8_only =
+            isFloatOrQ8Proj(inv.hc_down) && hc_up_q8_or_float && inj_q8_or_float &&
+            isFloatOrQ8Proj(inv.qkv) && isFloatOrQ8Proj(inv.z) && isFloatOrQ8Proj(inv.ssm_out) &&
+            alpha_q8_or_float && beta_q8_or_float;
+        if (float_q8_only)
+        {
+            mode = VerifierGDNCodebookMode::FloatMixed;
+            entry = detail::lookupVerifierGDNShardFloatEntry();
+        }
+        else
+        {
+            mode = VerifierGDNCodebookMode::GeneralCompat;
+            entry = detail::lookupVerifierGDNShardCompatEntry();
+        }
+    }
+    else
+    {
+    const unsigned hd_kb = static_cast<unsigned>(inv.hc_down.k_partitions);
+    const unsigned hd_slots0 = static_cast<unsigned>(inv.hidden * 4) / static_cast<unsigned>(inv.low_rank);
+    const unsigned hd_slots1 = static_cast<unsigned>(inv.qkv.weights.n) / static_cast<unsigned>(inv.low_rank);
+    const unsigned hd_slots2 = (inv.z.output != nullptr)
+        ? (static_cast<unsigned>(inv.z.weights.n) / static_cast<unsigned>(inv.low_rank))
+        : 0u;
+    const bool hc_allwarp_ok =
+        ((inv.hc_injection.encoding != WeightEncoding::NativeQuantised) ||
+         (inv.hc_injection_quant.weights.valid() && inv.hc_injection_quant.weights.codebook_id == 19u)) &&
+        (hd_kb >= 8u) && ((inv.low_rank & 15) == 0) &&
+        (hd_kb <= hd_slots0 + hd_slots1 + hd_slots2) &&
+        (hardware.sm_count > 18);
+
+    const bool inj_m1_ok =
+        (inv.hc_injection.encoding == WeightEncoding::NativeQuantised)
+            ? (inv.hc_injection_quant.weights.valid() &&
+               inv.hc_injection_quant.weights.codebook_id == 19u)
+            : ((inv.injection_out == nullptr) ||
+               (inv.hc_injection.encoding == WeightEncoding::FP32) ||
+               (inv.hc_injection.encoding == WeightEncoding::FP16) ||
+               (inv.hc_injection.encoding == WeightEncoding::BF16));
+    const bool ab_m1_ok =
+        (inv.alpha_weights == nullptr) && (inv.beta_weights == nullptr) &&
+        (inv.alpha_alt.encoding == WeightEncoding::FP32 ||
+         inv.alpha_alt.encoding == WeightEncoding::FP16 ||
+         inv.alpha_alt.encoding == WeightEncoding::BF16) &&
+        (inv.beta_alt.encoding == WeightEncoding::FP32 ||
+         inv.beta_alt.encoding == WeightEncoding::FP16 ||
+         inv.beta_alt.encoding == WeightEncoding::BF16);
+    const std::size_t flat_part_cap = (inv.scratch_bytes > inv.scratch_off[9])
+        ? ((inv.scratch_bytes - inv.scratch_off[9]) / sizeof(float))
+        : 0u;
+    const std::size_t down_part_elems = static_cast<std::size_t>(inv.hc_down.k_partitions) * static_cast<std::size_t>(inv.low_rank);
+    const bool gdn_m1_geom_ok =
+        (inv.row_capacity == 1) &&
+        (inv.low_rank == 256 || inv.low_rank == 320) &&
+        (inv.hidden <= 2560) && ((inv.hidden & 15) == 0) &&
+        (n_z <= 4 * inv.hidden) &&
+        ((inv.qkv.weights.n & 15) == 0) && ((inv.z.weights.n & 15) == 0) &&
+        (down_part_elems <= flat_part_cap) &&
+        (inv.qkv.k_partitions <= 80) && (inv.z.k_partitions <= 80) &&
+        (inv.ssm_out.k_partitions <= 128) &&
+        (inv.hc_down.weights.codebook_id == 19u) &&
+        (inv.conv_state_snapshots == nullptr) &&
+        (inv.recurrence_state_snapshots == nullptr) &&
+        (inv.recurrence_compact_deltas == nullptr) &&
+        (inv.tree_meta == nullptr) &&
+        inj_m1_ok && ab_m1_ok;
+    const bool gdn_m1_q8 = gdn_m1_geom_ok &&
+        (inv.hc_up_weights.codebook_id == 19u) &&
+        (qkv_cb == 19u) && (z_cb == 19u) && (out_cb == 19u);
+    const bool gdn_m1_q5_hc6 = gdn_m1_geom_ok &&
+        (inv.hc_up_weights.codebook_id == 8u) &&
+        (qkv_cb == 7u) && (z_cb == 7u) && (out_cb == 7u);
+    gdn_m1_fast = gdn_m1_q8 || gdn_m1_q5_hc6;
+    if (inv.row_capacity == 1 && !gdn_m1_fast &&
+        inv.hc_down.weights.codebook_id == 19u &&
+        ((inv.hc_up_weights.codebook_id == 19u && qkv_cb == 19u && z_cb == 19u && out_cb == 19u) ||
+         (inv.hc_up_weights.codebook_id == 8u && qkv_cb == 7u && z_cb == 7u && out_cb == 7u)))
+    {
+        static std::atomic<bool> logged_m1_skip{false};
+        if (!logged_m1_skip.exchange(true))
+        {
+            LOG_INFO("[CUDAGroupedVerifierGDN] M=1 fast kernel skipped on " + device.toString() +
+                ": flat_cap=" + std::to_string(flat_part_cap) +
+                " down=" + std::to_string(down_part_elems) +
+                " qkv_kb=" + std::to_string(inv.qkv.k_partitions) +
+                " z_kb=" + std::to_string(inv.z.k_partitions) +
+                " out_kb=" + std::to_string(inv.ssm_out.k_partitions) +
+                " inj_ok=" + std::to_string(int(inj_m1_ok)) +
+                " ab_ok=" + std::to_string(int(ab_m1_ok)) +
+                " snaps=" + std::to_string(int(inv.conv_state_snapshots != nullptr)) + "/" +
+                std::to_string(int(inv.recurrence_state_snapshots != nullptr)) + "/" +
+                std::to_string(int(inv.recurrence_compact_deltas != nullptr)));
+        }
+    }
+
+    mode = gdn_m1_q8
+        ? VerifierGDNCodebookMode::Q8Only
+        : (gdn_m1_q5_hc6
+               ? VerifierGDNCodebookMode::Q5_Q5_HC6
+               : selectVerifierGDNCodebookMode(
+                     inv.hc_down.weights.codebook_id, inv.hc_up_weights.codebook_id,
+                     qkv_cb, z_cb, out_cb, hc_allwarp_ok));
+
+    entry = gdn_m1_q8
+        ? detail::lookupVerifierGDNM1Q8Entry()
+        : (gdn_m1_q5_hc6
+               ? detail::lookupVerifierGDNM1Q5HC6Entry()
+               : detail::lookupVerifierGDNShard1Entry(mode));
+    if (!entry) entry = detail::lookupVerifierGDNShard2Entry(mode);
     if (!entry) entry = detail::lookupVerifierGDNShardCompatEntry();
+    }
 
     // 21,056 B CTA SMEM fits 2 CTAs/SM (160 CTAs on 82-SM sm_86 with 2-SM reserve -> exact 1-wave 160-tile ssm_out!).
     const auto co_residency = NativeCoResidencyReservation::reserveProcessors(
@@ -109,7 +249,7 @@ GroupedVerifierGDNAdmission prepareCUDAGroupedVerifierGDN(
         device, entry, kThreads, 0u, workspace_generation,
         NativeResidentLaunchPolicy::Cooperative, co_residency);
     bool occupancy_demoted = false;
-    if (!isVerifierGDNCompatCodebookMode(mode) && admitted.maximumGrid() <= 32u)
+    if (!gdn_m1_fast && !isVerifierGDNCompatCodebookMode(mode) && admitted.maximumGrid() <= 32u)
     {
         occupancy_demoted = true;
         mode = VerifierGDNCodebookMode::GeneralCompat;

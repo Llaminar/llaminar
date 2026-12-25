@@ -22,6 +22,7 @@
  */
 
 #include "CPUGatedDeltaNet.h"
+#include "../CPURetainedTeamBarrier.h"
 #include "CPUFixedEpochGDN.h"
 #include "../../../utils/CPUFeatures.h"
 #include "../../../utils/OpenMPUtils.h"
@@ -135,7 +136,7 @@ namespace llaminar2
     bool CPUGatedDeltaNet::resetGPUState(void *stream)
     {
         (void)stream;
-        shared_valid_=false;
+        invalidateSharedCaptureState();
         request_state_bank_.clear();
         request_state_size_ = 0;
         request_state_capacity_ = 0;
@@ -176,7 +177,7 @@ namespace llaminar2
 
     void CPUGatedDeltaNet::bindVerifierStateCaptureWorkspace(float *workspace, int rows, int state_size)
     {
-        shared_valid_=false;
+        invalidateSharedCaptureState();
         verifier_state_capture_ = workspace;
         verifier_state_capture_rows_ = rows;
         verifier_state_capture_size_ = state_size;
@@ -193,7 +194,7 @@ namespace llaminar2
      */
     void CPUGatedDeltaNet::bindCPUSharedStateCapture(float *slots,size_t slot_floats,int rows)
     {
-        shared_valid_=false;
+        invalidateSharedCaptureState();
         if ((slots && (!slot_floats || rows<=0 || rows>std::numeric_limits<int>::max()-8)) ||
             (!slots && (slot_floats || rows)) || slot_floats>std::numeric_limits<size_t>::max()/sizeof(float))
             throw std::invalid_argument("CPU shared epoch capture requires complete admitted slot binding");
@@ -214,7 +215,7 @@ namespace llaminar2
      */
     bool CPUGatedDeltaNet::prepareShared(int requests,int width,int heads,int dk,int dv)
     {
-        shared_valid_=false;
+        invalidateSharedCaptureState();
         const CPUGDNStateLayout l(heads,dk,dv);
         if (requests<=0 || shared_rows_<=0 || shared_rows_%requests || width>shared_rows_/requests) return false;
         shared_live_width_=width;
@@ -800,7 +801,7 @@ namespace llaminar2
         float *output, float *state,
         int n_heads, int d_k, int d_v, bool use_qk_l2norm)
     {
-        shared_valid_=false;
+        invalidateSharedCaptureState();
         if (!q || !k || !v || !alpha || !beta_raw || !A_log || !dt_bias || !output || !state ||
             n_heads <= 0 || d_k <= 0 || d_v <= 0 || d_k > 512 || d_v > 512)
             return false;
@@ -858,7 +859,12 @@ namespace llaminar2
         };
         OMP_WORKSHARE_REGION(work);
         if (observe_epoch) OMP_SINGLE([&]() { publishEpochCounterObservations(d_k, d_v); });
-        if (capture) shared_valid_=true;
+        if (capture)
+        {
+            shared_valid_ = true;
+            shared_preserved_initial_bank_ = state;
+            shared_preserved_slots_ = shared_slots_;
+        }
         return true;
     }
 
@@ -870,7 +876,7 @@ namespace llaminar2
         int seq_len, int n_heads, int d_k, int d_v,
         int chunk_size, bool use_qk_l2norm)
     {
-        shared_valid_=false;
+        invalidateSharedCaptureState();
         if (n_heads <= 0 || d_k <= 0 || d_v <= 0 || d_k > 512 || d_v > 512)
             return false;
         const int state_floats = CPUGDNStateLayout(n_heads, d_k, d_v).floats();
@@ -920,7 +926,7 @@ namespace llaminar2
         int global_v_head_offset, int chunk_size,
         bool use_qk_l2norm)
     {
-        shared_valid_=false;
+        invalidateSharedCaptureState();
         if (!merged_qkv || seq_len <= 0 || n_k_heads <= 0 ||
             n_heads <= 0 || d_k <= 0 || d_v <= 0)
         {
@@ -1079,7 +1085,7 @@ namespace llaminar2
         int n_heads, int d_k, int d_v, bool use_qk_l2norm,
         const int *host_request_seq_lens)
     {
-        shared_valid_=false;
+        invalidateSharedCaptureState();
         if (!alpha || !beta_raw || !A_log || !dt_bias || !output || !state || !host_request_seq_lens ||
             request_count <= 0 || request_seq_len <= 0 || n_heads <= 0 || d_k <= 0 || d_v <= 0 ||
             d_k > 512 || d_v > 512 || request_seq_len > std::numeric_limits<int>::max()/request_count ||
@@ -1192,7 +1198,12 @@ namespace llaminar2
         OMP_WORKSHARE_REGION(work);
         if (observe_epoch) OMP_SINGLE([&]() { publishEpochCounterObservations(d_k, d_v); });
         if (failed.load(std::memory_order_relaxed)) return false;
-        if (shared_capture) shared_valid_=true;
+        if (shared_capture)
+        {
+            shared_valid_ = true;
+            shared_preserved_initial_bank_ = request_state_bank_.data();
+            shared_preserved_slots_ = shared_slots_;
+        }
         if (!capture) std::memcpy(state,request_state_bank_.data(),static_cast<size_t>(layout.floats())*sizeof(float));
         return true;
     }
@@ -1289,7 +1300,7 @@ namespace llaminar2
         int max_snapshot_rows,
         InputStateDisposition input_state_disposition)
     {
-        shared_valid_=false;
+        invalidateSharedCaptureState();
         if (!input.q || !input.k || !input.v || !input.layout_name ||
             input.q_row_stride <= 0 || input.k_row_stride <= 0 ||
             input.v_row_stride <= 0 || input.n_k_heads <= 0 ||
@@ -1311,7 +1322,7 @@ namespace llaminar2
         const int state_floats = static_cast<int>(state_floats_wide);
         const bool capture_state_snapshots = state_snapshots != nullptr;
         const bool shared_capture = capture_state_snapshots && state_snapshots==shared_slots_;
-        if (shared_capture) shared_valid_=false;
+        if (shared_capture) invalidateSharedCaptureState();
         if (capture_state_snapshots &&
             (snapshot_stride_floats < state_floats ||
              max_snapshot_rows < seq_len))
@@ -1354,6 +1365,23 @@ namespace llaminar2
         if (shared_capture && !prepareShared(1,seq_len,n_heads,d_k,d_v)) return false;
         const int prepared_qk_heads = std::min(input.n_k_heads, n_heads);
         ensureScratch(seq_len, prepared_qk_heads, n_heads, d_k);
+        const bool use_v_slice_parallel =
+            !capture_state_snapshots &&
+            seq_len >= 16 &&
+            n_heads <= std::max(1, omp_in_parallel() ? omp_get_num_threads() : omp_get_max_threads()) * 2 &&
+            d_k <= cpu_gdn_epoch::kMaxValueSliceKeyWidth &&
+            d_v >= 128 &&
+            (d_v % 64) == 0;
+        const int prefill_max_epochs = (seq_len + CPUGDNStateLayout::kPeriod - 1) / CPUGDNStateLayout::kPeriod + 1;
+        if (use_v_slice_parallel)
+        {
+            const size_t x_need = static_cast<size_t>(n_heads) * static_cast<size_t>(seq_len) * static_cast<size_t>(d_k);
+            const size_t c_need = static_cast<size_t>(n_heads) * static_cast<size_t>(seq_len) * static_cast<size_t>(CPUGDNStateLayout::kPeriod);
+            const size_t f_need = static_cast<size_t>(n_heads) * static_cast<size_t>(prefill_max_epochs);
+            if (prefill_x_scratch_.size() < x_need) prefill_x_scratch_.resize(x_need);
+            if (prefill_coeff_scratch_.size() < c_need) prefill_coeff_scratch_.resize(c_need);
+            if (prefill_subnormal_flags_.size() < f_need) prefill_subnormal_flags_.resize(f_need);
+        }
 
         PerfStatsCollector::addCounter("kernel", "cpu_gdn_epoch_readout_rows",
             static_cast<double>(seq_len * n_heads), "recurrence", "cpu");
@@ -1494,41 +1522,152 @@ namespace llaminar2
 
             // Each head owns one canonical checkpoint and ordered raw log.
             // Groups share checkpoint actions; only fixed epoch boundaries flush.
-            // When ordinary prefill has fewer local value heads than active workers
-            // (e.g. 16 heads on a 28-core TP2 socket), split each head into 2 independent
-            // 64-column core-private slices (32 tasks across 28 cores) so all workers stay
-            // utilized, full 4-vector AVX-512 projection tiles stay active, and subnormal-heavy
-            // layers split across 2 cores with zero mesh coherency bounce and bit-exact FP32.
-            const bool use_v_slice_parallel =
-                !capture_state_snapshots &&
-                seq_len >= 16 &&
-                n_heads < active_or_requested_workers &&
-                d_k <= cpu_gdn_epoch::kMaxValueSliceKeyWidth &&
-                d_v >= 128 &&
-                (d_v % 64) == 0;
+            // Precompute per-head contracted epoch queries once across all value slices,
+            // then split each head into core-private L1d value slices with zero-trap
+            // FP64-exact subnormal acceleration on AVX-512.
             if (use_v_slice_parallel)
             {
-                const int cols_per_slice = cpu_gdn_epoch::kMaxValueSliceCols;
-                const int v_slices = d_v / cols_per_slice;
-                const int total_tasks = n_heads * v_slices;
-                auto run_slice = [&](int task) -> CPUFixedEpochObservations
+                const int max_epochs = prefill_max_epochs;
+                float *const pre_x_base = prefill_x_scratch_.data();
+                float *const pre_c_base = prefill_coeff_scratch_.data();
+                uint8_t *const pre_f_base = prefill_subnormal_flags_.data();
+                const int total_epoch_tasks = n_heads * max_epochs;
+
+                // Phase 1b: Precompute contracted queries (x, coefficients) and subnormal risk
+                // ONCE per (head, epoch) across all workers (eliminates 4x redundant contractQueries
+                // across value slices and runs all 8 epoch rows in one SIMD pass).
+#pragma omp for schedule(static)
+                for (int et = 0; et < total_epoch_tasks; ++et)
                 {
-                    const int head = task / v_slices;
-                    const int slice = task % v_slices;
-                    const int v_begin = slice * cols_per_slice;
-                    const int v_end = v_begin + cols_per_slice;
-                    const size_t offset = static_cast<size_t>(head) * layout.headFloats();
+                    const int head = et / max_epochs;
+                    const int e = et % max_epochs;
+                    const float *head_state = state + static_cast<size_t>(head) * layout.headFloats();
+                    const int init_phase = static_cast<int>(head_state[0]);
+                    const int first_epoch_cap = CPUGDNStateLayout::kPeriod - init_phase;
+                    const int epoch_first = (e == 0) ? 0 : (first_epoch_cap + (e - 1) * CPUGDNStateLayout::kPeriod);
+                    if (epoch_first >= seq_len)
+                        continue;
+                    const int epoch_phase = (e == 0) ? init_phase : 0;
+                    const int epoch_len = std::min(seq_len - epoch_first, CPUGDNStateLayout::kPeriod - epoch_phase);
                     const int prepared_offset = (head % prepared_qk_heads) * d_k;
                     const float *prepared_q = q_scratch_.data() + prepared_offset;
                     const float *prepared_k = k_scratch_.data() + prepared_offset;
+                    const float *k_rows[CPUGDNStateLayout::kPeriod];
+                    float decays[CPUGDNStateLayout::kPeriod];
+                    float betas[CPUGDNStateLayout::kPeriod];
+                    for (int p = 0; p < epoch_phase; ++p)
+                    {
+                        const float *rec = layout.record(head_state, p);
+                        k_rows[p] = rec;
+                        decays[p] = rec[d_k + d_v];
+                        betas[p] = rec[d_k + d_v + 1];
+                    }
+                    for (int r = 0; r < epoch_len; ++r)
+                    {
+                        const int row = epoch_first + r;
+                        const int p = epoch_phase + r;
+                        k_rows[p] = prepared_k + static_cast<size_t>(row) * qk_stride;
+                        decays[p] = gate_scratch_[static_cast<size_t>(row) * n_heads + head];
+                        betas[p] = beta_sig_scratch_[static_cast<size_t>(row) * n_heads + head];
+                    }
+                    double prod_d = 1.0;
+                    bool tiny_d = false;
+                    const int total_p = epoch_phase + epoch_len;
+                    for (int p = 0; p < total_p; ++p)
+                    {
+                        const double dp = static_cast<double>(decays[p]);
+                        if (dp > 0.0)
+                        {
+                            prod_d *= dp;
+                            if (dp < 0x1p-30)
+                                tiny_d = true;
+                        }
+                    }
+                    uint8_t decay_drop = 0u;
+                    if (tiny_d || prod_d < 0x1p-200)
+                    {
+                        decay_drop = 255u;
+                    }
+                    else if (prod_d < 1.0)
+                    {
+                        std::uint64_t bits = 0;
+                        std::memcpy(&bits, &prod_d, sizeof(bits));
+                        const int exp2 = static_cast<int>((bits >> 52) & 0x7FFu) - 1023;
+                        const int drop = std::clamp(-exp2 + 1, 0, 254);
+                        decay_drop = static_cast<uint8_t>(drop);
+                    }
+                    const bool query_subnormal_risk = (decay_drop >= 80u);
+                    pre_f_base[static_cast<size_t>(head) * max_epochs + e] = decay_drop;
+                    float *x_dst = pre_x_base + (static_cast<size_t>(head) * seq_len + epoch_first) * d_k;
+                    float *c_dst = pre_c_base + (static_cast<size_t>(head) * seq_len + epoch_first) * CPUGDNStateLayout::kPeriod;
+                    cpu_gdn_epoch::contractEpochQueries(
+                        d_k, k_rows, decays, betas,
+                        prepared_q + static_cast<size_t>(epoch_first) * qk_stride, qk_stride,
+                        epoch_phase, epoch_len, x_dst, c_dst, query_subnormal_risk);
+                }
+                // Implicit barrier above publishes pre_x_base, pre_c_base, and pre_f_base.
+
+                // Build an LPT-ordered slice list: subnormal-risk heads run FIRST with adaptive
+                // column width (8-col / 16 tasks when 1 head is subnormal; 16-col / 8 tasks per
+                // head when >=2 heads are subnormal so 2-3 heads finish in ONE wave with 2-ZMM
+                // flushTileSubnormalSafe<2> ILP); ordinary heads stay at L1d-optimal 32-col (16 KiB).
+                struct VSliceTask { int head; int v_begin; int v_end; bool is_first_slice; };
+                std::array<VSliceTask, 512> slice_tasks;
+                int total_tasks = 0;
+                const int normal_cols = ((d_v % 32) == 0) ? 32 : cpu_gdn_epoch::kMaxValueSliceCols;
+                bool use_fine_subnormal_split = false;
+#if defined(__AVX512F__) && defined(__AVX512VL__) && defined(__AVX512DQ__) && defined(__AVX512BW__)
+                if (activeISALevel() >= ISALevel::AVX512)
+                    use_fine_subnormal_split = ((d_v % 8) == 0) && (n_heads * (d_v / 8) <= 512);
+#endif
+                auto head_has_subnormal = [&](int head) noexcept {
+                    const uint8_t *hf = pre_f_base + static_cast<size_t>(head) * max_epochs;
+                    for (int e = 0; e < max_epochs; ++e)
+                        if (hf[e] >= 80u)
+                            return true;
+                    return false;
+                };
+                int subnormal_head_count = 0;
+                if (use_fine_subnormal_split)
+                {
+                    for (int head = 0; head < n_heads; ++head)
+                        if (head_has_subnormal(head))
+                            ++subnormal_head_count;
+                }
+                const int subnormal_cols =
+                    (subnormal_head_count >= 2 && (d_v % 16) == 0) ? 16 : 8;
+                for (int pass = 0; pass < 2; ++pass)
+                {
+                    for (int head = 0; head < n_heads; ++head)
+                    {
+                        const bool is_sub = use_fine_subnormal_split && head_has_subnormal(head);
+                        if ((pass == 0) != is_sub)
+                            continue;
+                        const int cols = is_sub ? subnormal_cols : normal_cols;
+                        const int v_slices = d_v / cols;
+                        for (int s = 0; s < v_slices; ++s)
+                            slice_tasks[total_tasks++] = {head, s * cols, (s + 1) * cols, s == 0};
+                    }
+                }
+                auto run_slice = [&](int task) -> CPUFixedEpochObservations
+                {
+                    const auto &st = slice_tasks[task];
+                    const int head = st.head;
+                    const size_t offset = static_cast<size_t>(head) * layout.headFloats();
+                    const int prepared_offset = (head % prepared_qk_heads) * d_k;
+                    const float *prepared_k = k_scratch_.data() + prepared_offset;
                     float *head_state = state + offset;
-                    const auto observed = cpu_gdn_epoch::runValueSlice(
+                    const float *head_x = pre_x_base + static_cast<size_t>(head) * seq_len * d_k;
+                    const float *head_c = pre_c_base + static_cast<size_t>(head) * seq_len * CPUGDNStateLayout::kPeriod;
+                    const uint8_t *head_f = pre_f_base + static_cast<size_t>(head) * max_epochs;
+                    const auto observed = cpu_gdn_epoch::runValueSlicePrecomputed(
                         layout, head_state, head_state,
-                        prepared_q, prepared_k, input.v + head * d_v,
+                        prepared_k, input.v + head * d_v,
                         gate_scratch_.data() + head, beta_sig_scratch_.data() + head,
+                        head_x, head_c, head_f,
                         seq_len, qk_stride, input.v_row_stride, n_heads,
-                        output + head * d_v, v_stride, v_begin, v_end);
-                    return (slice == 0) ? observed : CPUFixedEpochObservations{};
+                        output + head * d_v, v_stride, st.v_begin, st.v_end);
+                    return st.is_first_slice ? observed : CPUFixedEpochObservations{};
                 };
                 if (observe_epoch)
                 {
@@ -1580,7 +1719,20 @@ namespace llaminar2
          */
         OMP_WORKSHARE_REGION(do_work);
         if (observe_epoch) OMP_SINGLE([&]() { publishEpochCounterObservations(d_k, d_v); });
-        if (shared_capture) shared_valid_=true;
+        if (shared_capture)
+        {
+            shared_valid_ = true;
+            if (input_state_disposition == InputStateDisposition::PreserveInitialState)
+            {
+                shared_preserved_initial_bank_ = state;
+                shared_preserved_slots_ = shared_slots_;
+            }
+            else
+            {
+                shared_preserved_initial_bank_ = nullptr;
+                shared_preserved_slots_ = nullptr;
+            }
+        }
 
 #if defined(__AVX512F__)
 #undef GDN_PREFETCH_S
@@ -1589,13 +1741,572 @@ namespace llaminar2
         return true;
     }
 
-    void CPUGatedDeltaNet::prepareMergedDecodeScratch(int n_k_heads, int n_heads, int d_k)
+    void CPUGatedDeltaNet::prepareMergedDecodeScratch(
+        int n_k_heads, int n_heads, int d_k, const float *state)
     {
         shared_valid_ = false;
+        shared_preserved_initial_bank_ = nullptr;
+        shared_preserved_slots_ = nullptr;
         const int prepared_qk_heads = std::min(n_k_heads, n_heads);
         if (prepared_qk_heads > 0 && n_heads > 0 && d_k > 0)
             ensureScratch(1, prepared_qk_heads, n_heads, d_k);
+        if (state != nullptr)
+        {
+            const int entry_phase = static_cast<int>(state[0]);
+            merged_decode_entry_phase_ = entry_phase;
+            merged_decode_entry_exp_valid_ =
+                merged_decode_stripe_exp_valid_ &&
+                (state == merged_decode_last_state_) &&
+                (merged_decode_last_phase_ >= 0) &&
+                (entry_phase == ((merged_decode_last_phase_ + 1) % CPUGDNStateLayout::kPeriod));
+        }
+        else
+        {
+            merged_decode_entry_phase_ = -1;
+            merged_decode_entry_exp_valid_ = false;
+        }
+        merged_decode_flush_cursor_.store(0, std::memory_order_relaxed);
     }
+
+#if defined(__AVX512F__) && defined(__AVX512VL__) && defined(__AVX512DQ__) && defined(__AVX512BW__)
+    namespace
+    {
+        /** @brief Magic-number branchless-subnormal IEEE-754 RNE FP64->FP32 kept in FP64 (zero vrndscale, zero calls). */
+        [[gnu::always_inline]] inline __m512d roundToFP32AsDoubleFast(__m512d d) noexcept
+        {
+            const __m512i kAbsMask = _mm512_set1_epi64(0x7FFFFFFFFFFFFFFFLL);
+            const __m512i kSignMask = _mm512_set1_epi64(static_cast<std::int64_t>(0x8000000000000000ULL));
+            const __m512i di = _mm512_castpd_si512(d);
+            const __m512i absd = _mm512_and_si512(di, kAbsMask);
+            const __mmask8 is_sub = _mm512_cmplt_epu64_mask(absd, _mm512_set1_epi64(0x3810000000000000LL));
+            const __mmask8 is_huge = _mm512_cmpge_epu64_mask(absd, _mm512_set1_epi64(0x47EFFFFFE0000000LL));
+            if (__builtin_expect(is_huge != 0, 0))
+            {
+                const __m512d d_norm = _mm512_cvtps_pd(_mm512_cvtpd_ps(_mm512_maskz_mov_pd(static_cast<__mmask8>(~is_sub), d)));
+                if (is_sub == 0)
+                    return d_norm;
+                const __m512d kMagic = _mm512_set1_pd(0x1.8p-97);
+                const __m512d r_sub_raw = _mm512_sub_pd(_mm512_add_pd(_mm512_maskz_mov_pd(is_sub, d), kMagic), kMagic);
+                const __m512d r_sub = _mm512_castsi512_pd(
+                    _mm512_or_si512(_mm512_and_si512(_mm512_castpd_si512(r_sub_raw), kAbsMask),
+                                    _mm512_and_si512(di, kSignMask)));
+                return _mm512_mask_mov_pd(d_norm, is_sub, r_sub);
+            }
+            const __m512i lsb = _mm512_and_si512(_mm512_srli_epi64(di, 29), _mm512_set1_epi64(1));
+            const __m512d r_norm = _mm512_castsi512_pd(
+                _mm512_and_si512(_mm512_add_epi64(_mm512_add_epi64(di, _mm512_set1_epi64(0x0FFFFFFFLL)), lsb),
+                                 _mm512_set1_epi64(~0x1FFFFFFFLL)));
+            if (__builtin_expect(is_sub == 0, 1))
+                return r_norm;
+            const __m512d kMagic = _mm512_set1_pd(0x1.8p-97);
+            const __m512d r_sub_raw = _mm512_sub_pd(_mm512_add_pd(_mm512_maskz_mov_pd(is_sub, d), kMagic), kMagic);
+            const __m512d r_sub = _mm512_castsi512_pd(
+                _mm512_or_si512(_mm512_and_si512(_mm512_castpd_si512(r_sub_raw), kAbsMask),
+                                _mm512_and_si512(di, kSignMask)));
+            return _mm512_mask_mov_pd(r_norm, is_sub, r_sub);
+        }
+
+        /** @brief Magic-number IEEE-754 RNE FP32-exact FMA in FP64 (2c integer-RNE normal, 8c magic-RNE subnormal). */
+        [[gnu::always_inline]] inline __m512d fmaAsDoubleExactFast(__m512d da, __m512d db, __m512d dc) noexcept
+        {
+            const __m512i kAbsMask = _mm512_set1_epi64(0x7FFFFFFFFFFFFFFFLL);
+            const __m512i kSignMask = _mm512_set1_epi64(static_cast<std::int64_t>(0x8000000000000000ULL));
+            const __m512i kHalfBit = _mm512_set1_epi64(0x10000000LL);
+            const __m512d s = _mm512_fmadd_pd(da, db, dc);
+            const __m512i si = _mm512_castpd_si512(s);
+            const __m512i abs_s = _mm512_and_si512(si, kAbsMask);
+            const __mmask8 is_sub = _mm512_cmplt_epu64_mask(abs_s, _mm512_set1_epi64(0x3810000000000000LL));
+            const __mmask8 is_huge = _mm512_cmpge_epu64_mask(abs_s, _mm512_set1_epi64(0x47EFFFFFE0000000LL));
+            if (__builtin_expect((is_sub | is_huge) == 0, 1))
+            {
+                const __mmask8 tie = _mm512_cmpeq_epi64_mask(
+                    _mm512_and_si512(si, _mm512_set1_epi64(0x1FFFFFFFLL)), kHalfBit);
+                if (__builtin_expect(tie != 0, 0))
+                    return cpu_gdn_epoch::subnormal_safe_avx512::fmaAsDoubleRTOFallback(da, db, dc);
+                return _mm512_castsi512_pd(
+                    _mm512_and_si512(_mm512_add_epi64(si, kHalfBit), _mm512_set1_epi64(~0x1FFFFFFFLL)));
+            }
+            if (__builtin_expect(is_huge != 0, 0))
+                return cpu_gdn_epoch::subnormal_safe_avx512::fmaAsDoubleRTOFallback(da, db, dc);
+            const __m512d kMagic = _mm512_set1_pd(0x1.8p-97);
+            const __m512d s_sub = _mm512_maskz_mov_pd(is_sub, s);
+            const __m512d r_sub_raw = _mm512_sub_pd(_mm512_add_pd(s_sub, kMagic), kMagic);
+            const __m512i err_abs = _mm512_and_si512(_mm512_castpd_si512(_mm512_sub_pd(s_sub, r_sub_raw)), kAbsMask);
+            const __mmask8 tie_sub = static_cast<__mmask8>(
+                is_sub & _mm512_cmpeq_epi64_mask(err_abs, _mm512_set1_epi64(0x3690000000000000LL)));
+            const __mmask8 tie_norm = static_cast<__mmask8>(
+                static_cast<__mmask8>(~is_sub) & _mm512_cmpeq_epi64_mask(
+                    _mm512_and_si512(si, _mm512_set1_epi64(0x1FFFFFFFLL)), kHalfBit));
+            if (__builtin_expect((tie_sub | tie_norm) != 0, 0))
+                return cpu_gdn_epoch::subnormal_safe_avx512::fmaAsDoubleRTOFallback(da, db, dc);
+            const __m512d r_sub = _mm512_castsi512_pd(
+                _mm512_or_si512(_mm512_and_si512(_mm512_castpd_si512(r_sub_raw), kAbsMask),
+                                _mm512_and_si512(si, kSignMask)));
+            if (is_sub == 0xFF)
+                return r_sub;
+            const __m512d r_norm = _mm512_castsi512_pd(
+                _mm512_and_si512(_mm512_add_epi64(si, kHalfBit), _mm512_set1_epi64(~0x1FFFFFFFLL)));
+            return _mm512_mask_mov_pd(r_norm, is_sub, r_sub);
+        }
+
+        /**
+         * @brief 1-ZMM (8-col) trap-free Magic-RNE projection + 8-step epoch flush (`~14 us`/strip).
+         *
+         * Keeps `d_local_tile` at 8 KiB (L1d-resident) and lets subnormal heads fan out across
+         * 16 workers in LPT order instead of serializing 2..5 stripes onto 1 thread.
+         */
+        [[gnu::noinline]] int projectAndFlushStrip1x8SubnormalSafeMagicAVX512(
+            int d_k,
+            int d_v,
+            int phase,
+            int fi,
+            float *mat,
+            const float *const *k_rows,
+            const float *const *v_rows,
+            const float *decays,
+            const float *betas,
+            const float *q_contracted,
+            const float *coeffs,
+            float *out_head) noexcept
+        {
+            using cpu_gdn_epoch::subnormal_safe_avx512::cvtFP32ToFP64NoTrap;
+            using cpu_gdn_epoch::subnormal_safe_avx512::cvtFP64ToFP32NoTrap;
+            alignas(64) double d_local_tile[128 * 8];
+            alignas(64) double q_d[128];
+            int qj = 0;
+            for (; qj + 8 <= d_k; qj += 8)
+                _mm512_store_pd(q_d + qj, cvtFP32ToFP64NoTrap(_mm256_loadu_ps(q_contracted + qj)));
+            if (qj < d_k)
+            {
+                alignas(32) float q_tail[8] = {};
+                std::memcpy(q_tail, q_contracted + qj, static_cast<size_t>(d_k - qj) * sizeof(float));
+                alignas(64) double qd_tail[8];
+                _mm512_store_pd(qd_tail, cvtFP32ToFP64NoTrap(_mm256_load_ps(q_tail)));
+                for (int t = 0; qj + t < d_k; ++t)
+                    q_d[qj + t] = qd_tail[t];
+            }
+            alignas(32) float c_pad[8] = {};
+            for (int p = 0; p <= phase; ++p)
+                c_pad[p] = coeffs[p];
+            alignas(64) double c_d[8], dec_d[8], beta_d[8];
+            _mm512_store_pd(c_d, cvtFP32ToFP64NoTrap(_mm256_load_ps(c_pad)));
+            _mm512_store_pd(dec_d, cvtFP32ToFP64NoTrap(_mm256_loadu_ps(decays)));
+            _mm512_store_pd(beta_d, cvtFP32ToFP64NoTrap(_mm256_loadu_ps(betas)));
+            alignas(64) double k_d[CPUGDNStateLayout::kPeriod][128];
+            for (int p = 0; p < CPUGDNStateLayout::kPeriod; ++p)
+            {
+                int kj = 0;
+                for (; kj + 8 <= d_k; kj += 8)
+                    _mm512_store_pd(&k_d[p][kj], cvtFP32ToFP64NoTrap(_mm256_loadu_ps(k_rows[p] + kj)));
+                if (kj < d_k)
+                {
+                    alignas(32) float k_tail[8] = {};
+                    std::memcpy(k_tail, k_rows[p] + kj, static_cast<size_t>(d_k - kj) * sizeof(float));
+                    alignas(64) double kd_tail[8];
+                    _mm512_store_pd(kd_tail, cvtFP32ToFP64NoTrap(_mm256_load_ps(k_tail)));
+                    for (int t = 0; kj + t < d_k; ++t)
+                        k_d[p][kj + t] = kd_tail[t];
+                }
+            }
+
+            __m512d psum = _mm512_setzero_pd();
+            for (int j = 0; j < d_k; ++j)
+            {
+                const float *src_r = mat + static_cast<size_t>(j) * static_cast<size_t>(d_v) + fi;
+                const __m512d s0 = cvtFP32ToFP64NoTrap(_mm256_loadu_ps(src_r));
+                _mm512_store_pd(d_local_tile + static_cast<size_t>(j) * 8u, s0);
+                psum = fmaAsDoubleExactFast(s0, _mm512_set1_pd(q_d[j]), psum);
+            }
+            for (int p = 0; p <= phase; ++p)
+            {
+                const __m512d cv = _mm512_set1_pd(c_d[p]);
+                psum = fmaAsDoubleExactFast(cv, cvtFP32ToFP64NoTrap(_mm256_loadu_ps(v_rows[p] + fi)), psum);
+            }
+            _mm256_storeu_ps(out_head + fi, cvtFP64ToFP32NoTrap(psum));
+
+            const __m512d first_decay = _mm512_set1_pd(dec_d[0]);
+            const __m512d neg_one = _mm512_set1_pd(-1.0);
+            __m512d sums = _mm512_setzero_pd();
+            for (int j = 0; j < d_k; ++j)
+            {
+                double *row = d_local_tile + static_cast<size_t>(j) * 8u;
+                const __m512d d0 = roundToFP32AsDoubleFast(_mm512_mul_pd(_mm512_load_pd(row), first_decay));
+                _mm512_store_pd(row, d0);
+                sums = fmaAsDoubleExactFast(d0, _mm512_set1_pd(k_d[0][j]), sums);
+            }
+            std::uint64_t min_nz64 = 0x7FF0000000000000ULL;
+            for (int p = 0; p < CPUGDNStateLayout::kPeriod; ++p)
+            {
+                const __m512d beta = _mm512_set1_pd(beta_d[p]);
+                const __m512d vp = cvtFP32ToFP64NoTrap(_mm256_loadu_ps(v_rows[p] + fi));
+                sums = roundToFP32AsDoubleFast(_mm512_mul_pd(fmaAsDoubleExactFast(neg_one, sums, vp), beta));
+                if (p + 1 < CPUGDNStateLayout::kPeriod)
+                {
+                    const __m512d next_decay = _mm512_set1_pd(dec_d[p + 1]);
+                    __m512d next = _mm512_setzero_pd();
+                    for (int j = 0; j < d_k; ++j)
+                    {
+                        double *row = d_local_tile + static_cast<size_t>(j) * 8u;
+                        const __m512d u0 = fmaAsDoubleExactFast(_mm512_set1_pd(k_d[p][j]), sums, _mm512_load_pd(row));
+                        const __m512d d0 = roundToFP32AsDoubleFast(_mm512_mul_pd(u0, next_decay));
+                        next = fmaAsDoubleExactFast(d0, _mm512_set1_pd(k_d[p + 1][j]), next);
+                        _mm512_store_pd(row, d0);
+                    }
+                    sums = next;
+                }
+                else
+                {
+                    const __m512i abs_mask = _mm512_set1_epi64(0x7FFFFFFFFFFFFFFFLL);
+                    const __m512i zero_i = _mm512_setzero_si512();
+                    __m512i min_nz = _mm512_set1_epi64(0x7FF0000000000000LL);
+                    for (int j = 0; j < d_k; ++j)
+                    {
+                        const double *row = d_local_tile + static_cast<size_t>(j) * 8u;
+                        float *dst_r = mat + static_cast<size_t>(j) * static_cast<size_t>(d_v) + fi;
+                        const __m512d u0 = fmaAsDoubleExactFast(_mm512_set1_pd(k_d[p][j]), sums, _mm512_load_pd(row));
+                        _mm256_storeu_ps(dst_r, cvtFP64ToFP32NoTrap(u0));
+                        const __m512i a0 = _mm512_and_si512(_mm512_castpd_si512(u0), abs_mask);
+                        min_nz = _mm512_mask_min_epu64(min_nz, _mm512_cmpneq_epi64_mask(a0, zero_i), min_nz, a0);
+                    }
+                    min_nz64 = static_cast<std::uint64_t>(_mm512_reduce_min_epu64(min_nz));
+                }
+            }
+            return cpu_gdn_epoch::subnormal_safe_avx512::minNonzeroExpFromAbs64(min_nz64);
+        }
+
+        /**
+         * @brief Zero-copy 1-pass M=1 trap-free FP64-exact 16-col projection directly from `mat`.
+         *
+         * Eliminates the 16 KiB `d_local_tile` stack copy on the 7/8 non-flush tokens and uses
+         * single-cmp `fmaAsDoubleExactFast` + trap-free `q_d`/`c_d` widening (0-ULP IEEE-754 exact).
+         */
+        [[gnu::noinline]] void projectStripe1x16SubnormalSafeFastAVX512(
+            int d_k,
+            int d_v,
+            int phase,
+            int fi,
+            const float *mat,
+            const float *const *v_rows,
+            const float *q_contracted,
+            const float *coeffs,
+            float *out_head) noexcept
+        {
+            using cpu_gdn_epoch::subnormal_safe_avx512::cvtFP32ToFP64NoTrap;
+            using cpu_gdn_epoch::subnormal_safe_avx512::cvtFP64ToFP32NoTrap;
+            alignas(64) double q_d[128];
+            int qj = 0;
+            for (; qj + 8 <= d_k; qj += 8)
+                _mm512_store_pd(q_d + qj, cvtFP32ToFP64NoTrap(_mm256_loadu_ps(q_contracted + qj)));
+            if (qj < d_k)
+            {
+                alignas(32) float q_tail[8] = {};
+                std::memcpy(q_tail, q_contracted + qj, static_cast<size_t>(d_k - qj) * sizeof(float));
+                alignas(64) double qd_tail[8];
+                _mm512_store_pd(qd_tail, cvtFP32ToFP64NoTrap(_mm256_load_ps(q_tail)));
+                for (int t = 0; qj + t < d_k; ++t)
+                    q_d[qj + t] = qd_tail[t];
+            }
+            alignas(32) float c_pad[8] = {};
+            for (int p = 0; p <= phase; ++p)
+                c_pad[p] = coeffs[p];
+            alignas(64) double c_d[8];
+            _mm512_store_pd(c_d, cvtFP32ToFP64NoTrap(_mm256_load_ps(c_pad)));
+
+            __m512d sum0 = _mm512_setzero_pd();
+            __m512d sum1 = _mm512_setzero_pd();
+            for (int j = 0; j < d_k; ++j)
+            {
+                if (j + 4 < d_k)
+                    _mm_prefetch(reinterpret_cast<const char *>(mat + static_cast<size_t>(j + 4) * static_cast<size_t>(d_v) + fi), _MM_HINT_T0);
+                const float *src_r = mat + static_cast<size_t>(j) * static_cast<size_t>(d_v) + fi;
+                const __m512d s0 = cvtFP32ToFP64NoTrap(_mm256_loadu_ps(src_r));
+                const __m512d s1 = cvtFP32ToFP64NoTrap(_mm256_loadu_ps(src_r + 8));
+                const __m512d xv = _mm512_set1_pd(q_d[j]);
+                sum0 = fmaAsDoubleExactFast(s0, xv, sum0);
+                sum1 = fmaAsDoubleExactFast(s1, xv, sum1);
+            }
+            for (int p = 0; p <= phase; ++p)
+            {
+                const __m512d cv = _mm512_set1_pd(c_d[p]);
+                const float *vp = v_rows[p] + fi;
+                sum0 = fmaAsDoubleExactFast(cv, cvtFP32ToFP64NoTrap(_mm256_loadu_ps(vp)), sum0);
+                sum1 = fmaAsDoubleExactFast(cv, cvtFP32ToFP64NoTrap(_mm256_loadu_ps(vp + 8)), sum1);
+            }
+            _mm256_storeu_ps(out_head + fi, cvtFP64ToFP32NoTrap(sum0));
+            _mm256_storeu_ps(out_head + fi + 8, cvtFP64ToFP32NoTrap(sum1));
+        }
+
+        /**
+         * @brief Fast FP32 16-col matvec + trap-free FP64-exact `coeffs * v_rows` tail (`<= 8` steps).
+         *
+         * Used when `S` and `q_contracted` are normal (`min_q_exp > -127`) and only `coeffs[p]` is
+         * subnormal — avoids running the entire 128-row matvec or 8-pass flush in FP64 (~0.05 us).
+         */
+        [[gnu::noinline]] void projectStripe1x16CTailFP64AVX512(
+            int d_k,
+            int d_v,
+            int phase,
+            int fi,
+            const float *mat,
+            const float *const *v_rows,
+            const float *q_contracted,
+            const float *coeffs,
+            float *out_head) noexcept
+        {
+            using cpu_gdn_epoch::subnormal_safe_avx512::cvtFP32ToFP64NoTrap;
+            using cpu_gdn_epoch::subnormal_safe_avx512::cvtFP64ToFP32NoTrap;
+            __m512 psum = _mm512_setzero_ps();
+            for (int j = 0; j < d_k; ++j)
+            {
+                const float *src_r = mat + static_cast<size_t>(j) * static_cast<size_t>(d_v) + fi;
+                psum = _mm512_fmadd_ps(_mm512_loadu_ps(src_r), _mm512_set1_ps(q_contracted[j]), psum);
+            }
+            alignas(32) float c_pad[8] = {};
+            for (int p = 0; p <= phase; ++p)
+                c_pad[p] = coeffs[p];
+            alignas(64) double c_d[8];
+            _mm512_store_pd(c_d, cvtFP32ToFP64NoTrap(_mm256_load_ps(c_pad)));
+            __m512d s0 = cvtFP32ToFP64NoTrap(_mm512_castps512_ps256(psum));
+            __m512d s1 = cvtFP32ToFP64NoTrap(_mm512_extractf32x8_ps(psum, 1));
+            for (int p = 0; p <= phase; ++p)
+            {
+                const __m512d cv = _mm512_set1_pd(c_d[p]);
+                const float *vp = v_rows[p] + fi;
+                s0 = fmaAsDoubleExactFast(cv, cvtFP32ToFP64NoTrap(_mm256_loadu_ps(vp)), s0);
+                s1 = fmaAsDoubleExactFast(cv, cvtFP32ToFP64NoTrap(_mm256_loadu_ps(vp + 8)), s1);
+            }
+            _mm256_storeu_ps(out_head + fi, cvtFP64ToFP32NoTrap(s0));
+            _mm256_storeu_ps(out_head + fi + 8, cvtFP64ToFP32NoTrap(s1));
+        }
+
+        /**
+         * @brief Prefetched 0-ULP-identical AVX-512 single-row projection over key-major `mat`.
+         *
+         * Matches `cpu_gdn_epoch::projectPrecomputedTile<SIMD512, 1, Vectors>` bit-for-bit while
+         * issuing 128B-pair `j + 4` prefetches so 512B-strided state reads cross every 4 KiB page
+         * boundary cleanly without hardware-streamer drops (~2x faster non-flush GDN streaming).
+         */
+        template <int Vectors>
+        inline void projectPrecomputedTilePrefetchedAVX512(
+            int kw,
+            int slice_cols,
+            const float *slice_matrix,
+            const float *const *v_rows,
+            const float *x,
+            const float *c,
+            int phase,
+            int first,
+            float *output) noexcept
+        {
+            __m512 sums[Vectors];
+#pragma GCC unroll 4
+            for (int z = 0; z < Vectors; ++z)
+                sums[z] = _mm512_setzero_ps();
+            for (int j = 0; j < kw; ++j)
+            {
+                if (j + 4 < kw)
+                {
+                    const char *pf_r = reinterpret_cast<const char *>(
+                        slice_matrix + static_cast<std::size_t>(j + 4) * static_cast<std::size_t>(slice_cols) + first);
+                    _mm_prefetch(pf_r, _MM_HINT_T0);
+                    if constexpr (Vectors >= 4)
+                        _mm_prefetch(pf_r + 128, _MM_HINT_T0);
+                }
+                const float *m_row =
+                    slice_matrix + static_cast<std::size_t>(j) * static_cast<std::size_t>(slice_cols) + first;
+                const __m512 xj = _mm512_set1_ps(x[j]);
+#pragma GCC unroll 4
+                for (int z = 0; z < Vectors; ++z)
+                    sums[z] = _mm512_fmadd_ps(_mm512_loadu_ps(m_row + z * 16), xj, sums[z]);
+            }
+            for (int p = 0; p <= phase; ++p)
+            {
+                const __m512 coeff = _mm512_set1_ps(c[p]);
+                const float *vp = v_rows[p] + first;
+#pragma GCC unroll 4
+                for (int z = 0; z < Vectors; ++z)
+                    sums[z] = _mm512_fmadd_ps(coeff, _mm512_loadu_ps(vp + z * 16), sums[z]);
+            }
+#pragma GCC unroll 4
+            for (int z = 0; z < Vectors; ++z)
+                _mm512_storeu_ps(output + first + z * 16, sums[z]);
+        }
+
+        /**
+         * @brief Fused single-read/single-write AVX-512 clean projection + 8-step epoch flush.
+         *
+         * Collapses `projectPrecomputedTile` + `memcpy(local, mat)` + step-0 decay/proj into ONE
+         * pass over `mat`, and collapses step-7 update + `min_nz32` + `memcpy(mat, local)` into ONE
+         * final store pass (12 -> 8 memory passes, zero `memcpy` calls, 0-ULP bit-exact).
+         */
+        template <int Vectors, bool ProjAlreadyDone>
+        [[gnu::noinline]] std::uint32_t projectAndFlushCleanTileAVX512(
+            int d_k,
+            int d_v,
+            int phase,
+            int fi,
+            float *mat,
+            const float *const *k_rows,
+            const float *const *v_rows,
+            const float *decays,
+            const float *betas,
+            const float *q_contracted,
+            const float *coeffs,
+            float *out_head,
+            bool c_tail_fp64) noexcept
+        {
+            constexpr int kCols = Vectors * 16;
+            alignas(64) float local_tile[128 * kCols];
+
+            const __m512 first_decay = _mm512_set1_ps(decays[0]);
+            __m512 psum[Vectors];
+            __m512 sums[Vectors];
+#pragma GCC unroll 2
+            for (int z = 0; z < Vectors; ++z)
+            {
+                if constexpr (!ProjAlreadyDone)
+                    psum[z] = _mm512_setzero_ps();
+                sums[z] = _mm512_setzero_ps();
+            }
+            for (int j = 0; j < d_k; ++j)
+            {
+                if (j + 4 < d_k)
+                {
+                    const char *pf_r = reinterpret_cast<const char *>(
+                        mat + static_cast<size_t>(j + 4) * static_cast<size_t>(d_v) + fi);
+                    _mm_prefetch(pf_r, _MM_HINT_T0);
+                    if constexpr (Vectors == 2)
+                        _mm_prefetch(pf_r + 64, _MM_HINT_T0);
+                }
+                const float *src_r = mat + static_cast<size_t>(j) * static_cast<size_t>(d_v) + fi;
+                float *dst_r = local_tile + static_cast<size_t>(j) * static_cast<size_t>(kCols);
+                const __m512 k0 = _mm512_set1_ps(k_rows[0][j]);
+                if constexpr (!ProjAlreadyDone)
+                {
+                    const __m512 qv = _mm512_set1_ps(q_contracted[j]);
+#pragma GCC unroll 2
+                    for (int z = 0; z < Vectors; ++z)
+                    {
+                        const __m512 s = _mm512_loadu_ps(src_r + z * 16);
+                        psum[z] = _mm512_fmadd_ps(s, qv, psum[z]);
+                        const __m512 d = _mm512_mul_ps(s, first_decay);
+                        _mm512_store_ps(dst_r + z * 16, d);
+                        sums[z] = _mm512_fmadd_ps(d, k0, sums[z]);
+                    }
+                }
+                else
+                {
+#pragma GCC unroll 2
+                    for (int z = 0; z < Vectors; ++z)
+                    {
+                        const __m512 s = _mm512_loadu_ps(src_r + z * 16);
+                        const __m512 d = _mm512_mul_ps(s, first_decay);
+                        _mm512_store_ps(dst_r + z * 16, d);
+                        sums[z] = _mm512_fmadd_ps(d, k0, sums[z]);
+                    }
+                }
+            }
+            if constexpr (!ProjAlreadyDone)
+            {
+                if (!c_tail_fp64)
+                {
+                    for (int p = 0; p <= phase; ++p)
+                    {
+                        const __m512 cv = _mm512_set1_ps(coeffs[p]);
+                        const float *vp = v_rows[p] + fi;
+#pragma GCC unroll 2
+                        for (int z = 0; z < Vectors; ++z)
+                            psum[z] = _mm512_fmadd_ps(cv, _mm512_loadu_ps(vp + z * 16), psum[z]);
+                    }
+#pragma GCC unroll 2
+                    for (int z = 0; z < Vectors; ++z)
+                        _mm512_storeu_ps(out_head + fi + z * 16, psum[z]);
+                }
+                else
+                {
+                    using cpu_gdn_epoch::subnormal_safe_avx512::cvtFP32ToFP64NoTrap;
+                    using cpu_gdn_epoch::subnormal_safe_avx512::cvtFP64ToFP32NoTrap;
+                    alignas(32) float c_pad[8] = {};
+                    for (int p = 0; p <= phase; ++p)
+                        c_pad[p] = coeffs[p];
+                    alignas(64) double c_d[8];
+                    _mm512_store_pd(c_d, cvtFP32ToFP64NoTrap(_mm256_load_ps(c_pad)));
+                    for (int z = 0; z < Vectors; ++z)
+                    {
+                        __m512d s0 = cvtFP32ToFP64NoTrap(_mm512_castps512_ps256(psum[z]));
+                        __m512d s1 = cvtFP32ToFP64NoTrap(_mm512_extractf32x8_ps(psum[z], 1));
+                        for (int p = 0; p <= phase; ++p)
+                        {
+                            const __m512d cv = _mm512_set1_pd(c_d[p]);
+                            const float *vp = v_rows[p] + fi + z * 16;
+                            s0 = fmaAsDoubleExactFast(cv, cvtFP32ToFP64NoTrap(_mm256_loadu_ps(vp)), s0);
+                            s1 = fmaAsDoubleExactFast(cv, cvtFP32ToFP64NoTrap(_mm256_loadu_ps(vp + 8)), s1);
+                        }
+                        _mm256_storeu_ps(out_head + fi + z * 16, cvtFP64ToFP32NoTrap(s0));
+                        _mm256_storeu_ps(out_head + fi + z * 16 + 8, cvtFP64ToFP32NoTrap(s1));
+                    }
+                }
+            }
+
+            std::uint32_t tile_min32 = 0x7F800000u;
+            for (int p = 0; p < CPUGDNStateLayout::kPeriod; ++p)
+            {
+                const __m512 beta = _mm512_set1_ps(betas[p]);
+                const float *vp = v_rows[p] + fi;
+#pragma GCC unroll 2
+                for (int z = 0; z < Vectors; ++z)
+                    sums[z] = _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(vp + z * 16), sums[z]), beta);
+                if (p + 1 < CPUGDNStateLayout::kPeriod)
+                {
+                    const __m512 next_decay = _mm512_set1_ps(decays[p + 1]);
+                    __m512 next_sums[Vectors];
+#pragma GCC unroll 2
+                    for (int z = 0; z < Vectors; ++z)
+                        next_sums[z] = _mm512_setzero_ps();
+                    for (int j = 0; j < d_k; ++j)
+                    {
+                        const __m512 key = _mm512_set1_ps(k_rows[p][j]);
+                        const __m512 next_key = _mm512_set1_ps(k_rows[p + 1][j]);
+                        float *row = local_tile + static_cast<size_t>(j) * static_cast<size_t>(kCols);
+#pragma GCC unroll 2
+                        for (int z = 0; z < Vectors; ++z)
+                        {
+                            const __m512 updated = _mm512_fmadd_ps(key, sums[z], _mm512_load_ps(row + z * 16));
+                            const __m512 decayed = _mm512_mul_ps(updated, next_decay);
+                            next_sums[z] = _mm512_fmadd_ps(decayed, next_key, next_sums[z]);
+                            _mm512_store_ps(row + z * 16, decayed);
+                        }
+                    }
+#pragma GCC unroll 2
+                    for (int z = 0; z < Vectors; ++z)
+                        sums[z] = next_sums[z];
+                }
+                else
+                {
+                    const __m512i abs_mask = _mm512_set1_epi32(0x7FFFFFFF);
+                    const __m512i zero_i = _mm512_setzero_si512();
+                    __m512i min_nz = _mm512_set1_epi32(0x7F800000);
+                    for (int j = 0; j < d_k; ++j)
+                    {
+                        const __m512 key = _mm512_set1_ps(k_rows[p][j]);
+                        const float *row = local_tile + static_cast<size_t>(j) * static_cast<size_t>(kCols);
+                        float *dst_r = mat + static_cast<size_t>(j) * static_cast<size_t>(d_v) + fi;
+#pragma GCC unroll 2
+                        for (int z = 0; z < Vectors; ++z)
+                        {
+                            const __m512 updated = _mm512_fmadd_ps(key, sums[z], _mm512_load_ps(row + z * 16));
+                            _mm512_storeu_ps(dst_r + z * 16, updated);
+                            const __m512i absv = _mm512_and_si512(_mm512_castps_si512(updated), abs_mask);
+                            min_nz = _mm512_mask_min_epu32(min_nz, _mm512_cmpneq_epi32_mask(absv, zero_i), min_nz, absv);
+                        }
+                    }
+                    tile_min32 = static_cast<std::uint32_t>(_mm512_reduce_min_epu32(min_nz));
+                }
+            }
+            return tile_min32;
+        }
+    } // namespace
+#endif
 
     bool CPUGatedDeltaNet::executeMergedDecodeInTeam(
         const float *merged_qkv, int qkv_stride,
@@ -1603,7 +2314,9 @@ namespace llaminar2
         const float *A_log, const float *dt_bias,
         float *output, float *state,
         int n_k_heads, int n_heads, int d_k, int d_v,
-        int global_v_head_offset, bool use_qk_l2norm)
+        int global_v_head_offset, bool use_qk_l2norm,
+        void (*post_head_fn)(int head, void *user_ctx),
+        void *post_head_ctx)
     {
         const int q_src_dim = n_k_heads * d_k;
         const int k_src_dim = n_k_heads * d_k;
@@ -1627,49 +2340,978 @@ namespace llaminar2
         const float *const k_base = merged_qkv + q_src_dim;
         const float *const v_base = merged_qkv + q_src_dim + k_src_dim;
 
+        // Fuse QK L2-norm / scaling inline per V-head (eliminates the separate `prepared_qk_heads`
+        // OpenMP barrier = -30 full 28-core barriers/tok) while keeping `post_head_fn` (GatedRMSNorm
+        // + out_proj_q8_ quantization) 100% L1d-hot inside the same per-head loop (0-ULP bit-exact!).
+        // When `nt > n_heads` (e.g. 2xCPU TP=2: 16 heads on 28 cores), partition 16-column value
+        // stripes across all `nt` workers directly in-place on key-major `state` with zero extra
+        // global barriers (using per-head completion counters so the last worker finishing a head
+        // publishes its raw record + runs `post_head_fn` immediately before the single exit barrier).
+        const bool stripe_exp_cache_usable =
+            n_heads <= kMaxMergedDecodeAtomicHeads &&
+            (d_v % 16) == 0 && d_v >= 32 &&
+            (d_v / 16) <= kMaxMergedDecodeStripesPerHead &&
+            d_k <= 128;
+        // Read immutable entry metadata latched on Thread 0 by prepareMergedDecodeScratch()
+        // BEFORE the OpenMP team started (zero race with finalizeValueSliceState writing state[0]!).
+        const int latched_phase = merged_decode_entry_phase_;
+        const bool exp_cache_valid = stripe_exp_cache_usable && merged_decode_entry_exp_valid_;
+
         auto do_work = [&]()
         {
-#pragma omp for schedule(static)
-            for (int head = 0; head < prepared_qk_heads; ++head)
+            const int nt = std::max(1, omp_get_num_threads());
+            const int tid = omp_get_thread_num();
+            if (n_heads <= kMaxMergedDecodeAtomicHeads &&
+                (d_v % 16) == 0 && d_v >= 32)
             {
-                const size_t qk_off = static_cast<size_t>(head) * static_cast<size_t>(d_k);
-                float *q_dst = q_scratch_.data() + qk_off;
-                float *k_dst = k_scratch_.data() + qk_off;
+                const int stripes_per_head = d_v / 16;
+                const int total_stripes = n_heads * stripes_per_head;
+                if (total_stripes > n_heads)
+                {
+                    const int s_base = total_stripes / nt;
+                    const int s_rem = total_stripes % nt;
+                    const int s_begin = tid * s_base + std::min(tid, s_rem);
+                    const int s_end = s_begin + s_base + (tid < s_rem ? 1 : 0);
+                    auto compute_decay_drop = [](const float *d_arr, int count) noexcept -> int {
+                        int drop = 0;
+                        for (int p = 0; p < count; ++p)
+                        {
+                            std::uint32_t u = 0;
+                            std::memcpy(&u, &d_arr[p], sizeof(u));
+                            u &= 0x7FFFFFFFu;
+                            if (u == 0u)
+                                continue;
+                            const int exp_field = static_cast<int>((u >> 23) & 0xFFu);
+                            if (exp_field == 0)
+                                return 255;
+                            const int e = exp_field - 127;
+                            if (e < -30)
+                                return 255;
+                            if (e < 0)
+                                drop += -e;
+                        }
+                        return (drop >= 200) ? 255 : drop;
+                    };
+                    auto encode_stripe_exp = [](int exp) noexcept -> std::int8_t {
+                        if (exp >= 127)
+                            return static_cast<std::int8_t>(127);
+                        if (exp <= -127)
+                            return static_cast<std::int8_t>(-127);
+                        return static_cast<std::int8_t>(exp);
+                    };
+                    const ISALevel isa = activeISALevel();
+#if defined(__AVX512F__) && defined(__AVX512VL__) && defined(__AVX512DQ__) && defined(__AVX512BW__)
+                    const bool can_subnormal_avx512 =
+                        (isa == ISALevel::AVX512) &&
+                        (d_k <= cpu_gdn_epoch::kMaxValueSliceKeyWidth);
+#endif
+                    const bool use_lpt_flush =
+#if defined(__AVX512F__) && defined(__AVX512VL__) && defined(__AVX512DQ__) && defined(__AVX512BW__)
+                        can_subnormal_avx512 && exp_cache_valid &&
+                        (latched_phase + 1 == CPUGDNStateLayout::kPeriod) &&
+                        (d_v == 128) && (d_k <= 128) && (n_heads <= kMaxMergedDecodeAtomicHeads);
+#else
+                        false;
+#endif
+#if defined(__AVX512F__) && defined(__AVX512VL__) && defined(__AVX512DQ__) && defined(__AVX512BW__)
+                    if (use_lpt_flush)
+                    {
+                        // Phase 1: precompute all 16 heads' QK-norm + query contraction + fp64 mask
+                        // ONCE in parallel across 16 cores (~2 us) instead of 4x redundantly per pair.
+#pragma omp for schedule(static) nowait
+                        for (int head = 0; head < n_heads; ++head)
+                        {
+                            alignas(64) float local_q[128];
+                            float *const local_k = merged_flush_local_k_[head];
+                            const int qk_head = head % prepared_qk_heads;
+                            int source_head = static_cast<int>(
+                                (static_cast<int64_t>(qk_head) + global_v_head_offset) % n_k_heads);
+                            if (source_head < 0)
+                                source_head += n_k_heads;
+                            const float *q_src = q_base + static_cast<size_t>(source_head) * static_cast<size_t>(d_k);
+                            const float *k_src = k_base + static_cast<size_t>(source_head) * static_cast<size_t>(d_k);
+                            if (use_qk_l2norm)
+                                gdn_preprocess_qk_l2norm(q_src, k_src, local_q, local_k, d_k, scale_val, l2_eps);
+                            else
+                                gdn_preprocess_qk_scale(q_src, k_src, local_q, local_k, d_k, scale_val);
+                            const float x_alpha = alpha[head] + dt_bias[head];
+                            const float sp = (x_alpha > 20.0f) ? x_alpha : std::log1p(std::exp(x_alpha));
+                            const float g_val = std::exp(A_log[head] * sp);
+                            const float beta_val = 1.0f / (1.0f + std::exp(-beta_raw[head]));
+                            merged_flush_g_[head] = g_val;
+                            merged_flush_beta_[head] = beta_val;
+
+                            const float *const initial = state + static_cast<size_t>(head) * layout.headFloats();
+                            const int phase = static_cast<int>(initial[0]);
+                            const float *k_rows[CPUGDNStateLayout::kPeriod];
+                            float decays[CPUGDNStateLayout::kPeriod];
+                            float betas[CPUGDNStateLayout::kPeriod];
+                            for (int p = 0; p < phase; ++p)
+                            {
+                                const float *rec = layout.record(initial, p);
+                                k_rows[p] = rec;
+                                decays[p] = rec[d_k + d_v];
+                                betas[p] = rec[d_k + d_v + 1];
+                            }
+                            k_rows[phase] = local_k;
+                            decays[phase] = g_val;
+                            betas[phase] = beta_val;
+
+                            float *const q_c = merged_flush_q_contracted_[head];
+                            float *const c_out = merged_flush_coeffs_[head];
+                            const int epoch_drop = compute_decay_drop(decays, phase + 1);
+                            const int min_beta_exp =
+                                cpu_gdn_epoch::subnormal_safe_avx512::minNonzeroExpFP32(betas, phase + 1);
+                            bool contracted_fp64 = false;
+                            if (epoch_drop > 0 || min_beta_exp <= -90)
+                            {
+                                const int min_q_in =
+                                    cpu_gdn_epoch::subnormal_safe_avx512::minNonzeroExpFP32(local_q, d_k);
+                                if (epoch_drop >= 255 || min_beta_exp <= -90 ||
+                                    (min_q_in < 128 && (min_q_in - epoch_drop) < -100))
+                                {
+                                    cpu_gdn_epoch::subnormal_safe_avx512::contractEpochQueriesSubnormalSafe(
+                                        d_k, k_rows, decays, betas, local_q, d_k, phase, 1, q_c, c_out);
+                                    contracted_fp64 = true;
+                                }
+                            }
+                            if (!contracted_fp64)
+                            {
+                                std::memcpy(q_c, local_q, static_cast<size_t>(d_k) * sizeof(float));
+                                for (int p = phase; p >= 0; --p)
+                                    c_out[p] = prepareAdjustedGDNReadout(q_c, k_rows[p], decays[p], betas[p], d_k, q_c);
+                            }
+                            const int min_q_exp =
+                                cpu_gdn_epoch::subnormal_safe_avx512::minNonzeroExpFP32(q_c, d_k);
+                            const int min_c_exp =
+                                cpu_gdn_epoch::subnormal_safe_avx512::minNonzeroExpFP32(c_out, phase + 1);
+                            // Separate 8-pass flush subnormal risk (`f_mask`) from 1-pass projection
+                            // risk (`p_mask`) and <=8-step `coeffs * v_rows` tail risk (`c_tail`).
+                            // `min_c_exp` and `min_q_exp` never enter the 8-step flush!
+                            std::uint8_t f_mask = 0u;
+                            std::uint8_t p_mask = 0u;
+                            for (int k_s = 0; k_s < 8; ++k_s)
+                            {
+                                const int se = std::min(
+                                    static_cast<int>(merged_decode_strip8_min_exp_[head][2 * k_s]),
+                                    static_cast<int>(merged_decode_strip8_min_exp_[head][2 * k_s + 1]));
+                                const bool flush_fp64 =
+                                    (epoch_drop >= 255) || (se <= -127) || (min_beta_exp <= -90) ||
+                                    (se < 127 && (se - epoch_drop) < -122);
+                                const bool proj_fp64 =
+                                    (min_q_exp <= -127) || (se <= -127) ||
+                                    (se <= -100 && min_q_exp < 128 && (se + min_q_exp) < -126);
+                                if (flush_fp64)
+                                    f_mask |= static_cast<std::uint8_t>(1u << k_s);
+                                else if (proj_fp64)
+                                    p_mask |= static_cast<std::uint8_t>(1u << k_s);
+                            }
+                            merged_flush_fp64_mask_[head] = f_mask;
+                            merged_flush_proj_fp64_mask_[head] = p_mask;
+                            merged_flush_ctail_fp64_[head] = (min_c_exp <= -127) ? 1u : 0u;
+                        }
+                        cpu::retainedTeamBarrier();
+
+                        // Phase 2: LPT dynamic work-stealing — subnormal 8-col flush strips FIRST
+                        // (~14 us each) so 16+ workers drain them in parallel while clean 32-col
+                        // pairs run single-read/single-write fused AVX-512!
+                        struct FlushTask
+                        {
+                            std::uint8_t head;
+                            std::uint8_t fi;
+                            std::uint8_t width; // 8 (flush_fp64), 16 (clean/proj_fp64), or 32 (clean)
+                            std::uint8_t mode;  // 0=clean, 1=flush_fp64, 2=proj_fp64_only_clean_flush
+                        };
+                        FlushTask tasks[kMaxMergedDecodeAtomicHeads * 16];
+                        int n_tasks = 0;
+                        for (int head = 0; head < n_heads; ++head)
+                        {
+                            const std::uint8_t f_mask = merged_flush_fp64_mask_[head];
+                            if (f_mask == 0u)
+                                continue;
+                            for (int k_s = 0; k_s < 8; ++k_s)
+                            {
+                                if (f_mask & static_cast<std::uint8_t>(1u << k_s))
+                                {
+                                    tasks[n_tasks++] = {static_cast<std::uint8_t>(head), static_cast<std::uint8_t>(k_s * 16), 8u, 1u};
+                                    tasks[n_tasks++] = {static_cast<std::uint8_t>(head), static_cast<std::uint8_t>(k_s * 16 + 8), 8u, 1u};
+                                }
+                            }
+                        }
+                        for (int head = 0; head < n_heads; ++head)
+                        {
+                            const std::uint8_t f_mask = merged_flush_fp64_mask_[head];
+                            const std::uint8_t p_mask = merged_flush_proj_fp64_mask_[head];
+                            const std::uint8_t any_mask = static_cast<std::uint8_t>(f_mask | p_mask);
+                            for (int pair = 0; pair < 4; ++pair)
+                            {
+                                const std::uint8_t b0 = static_cast<std::uint8_t>(1u << (2 * pair));
+                                const std::uint8_t b1 = static_cast<std::uint8_t>(1u << (2 * pair + 1));
+                                if ((any_mask & (b0 | b1)) == 0u)
+                                {
+                                    tasks[n_tasks++] = {static_cast<std::uint8_t>(head), static_cast<std::uint8_t>(pair * 32), 32u, 0u};
+                                }
+                                else
+                                {
+                                    if ((f_mask & b0) == 0u)
+                                        tasks[n_tasks++] = {static_cast<std::uint8_t>(head), static_cast<std::uint8_t>(pair * 32), 16u,
+                                                            static_cast<std::uint8_t>((p_mask & b0) ? 2u : 0u)};
+                                    if ((f_mask & b1) == 0u)
+                                        tasks[n_tasks++] = {static_cast<std::uint8_t>(head), static_cast<std::uint8_t>(pair * 32 + 16), 16u,
+                                                            static_cast<std::uint8_t>((p_mask & b1) ? 2u : 0u)};
+                                }
+                            }
+                        }
+
+                        for (;;)
+                        {
+                            const int idx = merged_decode_flush_cursor_.fetch_add(1, std::memory_order_relaxed);
+                            if (idx >= n_tasks)
+                                break;
+                            const FlushTask t = tasks[idx];
+                            const int head = static_cast<int>(t.head);
+                            const int fi = static_cast<int>(t.fi);
+                            const int w = static_cast<int>(t.width);
+                            float *const initial = state + static_cast<size_t>(head) * layout.headFloats();
+                            float *const mat = initial + 1;
+                            const float *const v_head = v_base + static_cast<size_t>(head) * static_cast<size_t>(d_v);
+                            float *const out_head = output + static_cast<size_t>(head) * static_cast<size_t>(d_v);
+                            const int phase = CPUGDNStateLayout::kPeriod - 1;
+                            const float *k_rows[CPUGDNStateLayout::kPeriod];
+                            const float *v_rows[CPUGDNStateLayout::kPeriod];
+                            float decays[CPUGDNStateLayout::kPeriod];
+                            float betas[CPUGDNStateLayout::kPeriod];
+                            for (int p = 0; p < phase; ++p)
+                            {
+                                const float *rec = layout.record(initial, p);
+                                k_rows[p] = rec;
+                                v_rows[p] = rec + d_k;
+                                decays[p] = rec[d_k + d_v];
+                                betas[p] = rec[d_k + d_v + 1];
+                            }
+                            k_rows[phase] = merged_flush_local_k_[head];
+                            v_rows[phase] = v_head;
+                            decays[phase] = merged_flush_g_[head];
+                            betas[phase] = merged_flush_beta_[head];
+
+                            if (t.mode == 1u)
+                            {
+                                const int next_me = projectAndFlushStrip1x8SubnormalSafeMagicAVX512(
+                                    d_k, d_v, phase, fi, mat, k_rows, v_rows, decays, betas,
+                                    merged_flush_q_contracted_[head], merged_flush_coeffs_[head], out_head);
+                                merged_decode_strip8_min_exp_[head][fi / 8] = encode_stripe_exp(next_me);
+                            }
+                            else
+                            {
+                                const bool proj_fp64_only = (t.mode == 2u);
+                                const bool c_tail_fp64 = (merged_flush_ctail_fp64_[head] != 0u);
+                                std::uint32_t tile_min32 = 0x7F800000u;
+                                if (proj_fp64_only)
+                                {
+                                    projectStripe1x16SubnormalSafeFastAVX512(
+                                        d_k, d_v, phase, fi, mat, v_rows,
+                                        merged_flush_q_contracted_[head], merged_flush_coeffs_[head], out_head);
+                                    tile_min32 = projectAndFlushCleanTileAVX512<1, true>(
+                                        d_k, d_v, phase, fi, mat, k_rows, v_rows, decays, betas,
+                                        merged_flush_q_contracted_[head], merged_flush_coeffs_[head], out_head,
+                                        c_tail_fp64);
+                                }
+                                else if (w == 32)
+                                {
+                                    tile_min32 = projectAndFlushCleanTileAVX512<2, false>(
+                                        d_k, d_v, phase, fi, mat, k_rows, v_rows, decays, betas,
+                                        merged_flush_q_contracted_[head], merged_flush_coeffs_[head], out_head,
+                                        c_tail_fp64);
+                                }
+                                else
+                                {
+                                    tile_min32 = projectAndFlushCleanTileAVX512<1, false>(
+                                        d_k, d_v, phase, fi, mat, k_rows, v_rows, decays, betas,
+                                        merged_flush_q_contracted_[head], merged_flush_coeffs_[head], out_head,
+                                        c_tail_fp64);
+                                }
+                                const std::int8_t enc = encode_stripe_exp(
+                                    cpu_gdn_epoch::subnormal_safe_avx512::minNonzeroExpFromAbs32(tile_min32));
+                                for (int s8 = fi / 8; s8 < (fi + w) / 8; ++s8)
+                                    merged_decode_strip8_min_exp_[head][s8] = enc;
+                            }
+
+                            if (merged_decode_head_done_[static_cast<size_t>(head)].count.fetch_add(
+                                    w, std::memory_order_acq_rel) + w == d_v)
+                            {
+                                merged_decode_head_done_[static_cast<size_t>(head)].count.store(
+                                    0, std::memory_order_relaxed);
+                                cpu_gdn_epoch::finalizeValueSliceState(
+                                    layout, initial, merged_flush_local_k_[head], v_head,
+                                    &merged_flush_g_[head], &merged_flush_beta_[head],
+                                    1, d_k, v_stride, 1);
+                                if (post_head_fn)
+                                    post_head_fn(head, post_head_ctx);
+                            }
+                        }
+                        cpu::retainedTeamBarrier();
+                        if (tid == 0 && stripe_exp_cache_usable && latched_phase >= 0)
+                        {
+                            merged_decode_stripe_exp_valid_ = true;
+                            merged_decode_last_state_ = state;
+                            merged_decode_last_phase_ = latched_phase;
+                        }
+                        return;
+                    }
+#endif
+                    auto run_head_stripes = [&](int head, int stripe_lo, int stripe_hi) {
+                        const int stripes_done_here = stripe_hi - stripe_lo;
+                        const int v_begin = stripe_lo * 16;
+                        const int v_end = stripe_hi * 16;
+
+                        alignas(64) float local_q[512];
+                        alignas(64) float local_k[512];
+                        const int qk_head = head % prepared_qk_heads;
+                        int source_head = static_cast<int>(
+                            (static_cast<int64_t>(qk_head) + global_v_head_offset) % n_k_heads);
+                        if (source_head < 0)
+                            source_head += n_k_heads;
+                        const float *q_src = q_base + static_cast<size_t>(source_head) * static_cast<size_t>(d_k);
+                        const float *k_src = k_base + static_cast<size_t>(source_head) * static_cast<size_t>(d_k);
+                        if (use_qk_l2norm)
+                            gdn_preprocess_qk_l2norm(q_src, k_src, local_q, local_k, d_k, scale_val, l2_eps);
+                        else
+                            gdn_preprocess_qk_scale(q_src, k_src, local_q, local_k, d_k, scale_val);
+
+                        const float x_alpha = alpha[head] + dt_bias[head];
+                        const float sp = (x_alpha > 20.0f) ? x_alpha : std::log1p(std::exp(x_alpha));
+                        const float g_val = std::exp(A_log[head] * sp);
+                        const float beta_val = 1.0f / (1.0f + std::exp(-beta_raw[head]));
+                        const size_t offset = static_cast<size_t>(head) * layout.headFloats();
+                        float *const initial = state + offset;
+                        const float *const v_head = v_base + static_cast<size_t>(head) * static_cast<size_t>(d_v);
+                        float *const out_head = output + static_cast<size_t>(head) * static_cast<size_t>(d_v);
+
+                        const int phase = static_cast<int>(initial[0]);
+                        const bool is_flush = (phase + 1 == CPUGDNStateLayout::kPeriod);
+                        const float *k_rows[CPUGDNStateLayout::kPeriod];
+                        const float *v_rows[CPUGDNStateLayout::kPeriod];
+                        float decays[CPUGDNStateLayout::kPeriod];
+                        float betas[CPUGDNStateLayout::kPeriod];
+                        for (int p = 0; p < phase; ++p)
+                        {
+                            const float *rec = layout.record(initial, p);
+                            k_rows[p] = rec;
+                            v_rows[p] = rec + d_k;
+                            decays[p] = rec[d_k + d_v];
+                            betas[p] = rec[d_k + d_v + 1];
+                        }
+                        k_rows[phase] = local_k;
+                        v_rows[phase] = v_head;
+                        decays[phase] = g_val;
+                        betas[phase] = beta_val;
+
+                        alignas(64) float q_contracted[512];
+                        alignas(64) float coeffs[CPUGDNStateLayout::kPeriod];
+                        const int epoch_drop = compute_decay_drop(decays, phase + 1);
+                        bool contracted_fp64 = false;
+#if defined(__AVX512F__) && defined(__AVX512VL__) && defined(__AVX512DQ__) && defined(__AVX512BW__)
+                        int min_beta_exp = 128;
+                        if (can_subnormal_avx512)
+                        {
+                            min_beta_exp =
+                                cpu_gdn_epoch::subnormal_safe_avx512::minNonzeroExpFP32(betas, phase + 1);
+                            if (epoch_drop > 0 || min_beta_exp <= -90)
+                            {
+                                const int min_q_in =
+                                    cpu_gdn_epoch::subnormal_safe_avx512::minNonzeroExpFP32(local_q, d_k);
+                                if (epoch_drop >= 255 || min_beta_exp <= -90 ||
+                                    (min_q_in < 128 && (min_q_in - epoch_drop) < -100))
+                                {
+                                    cpu_gdn_epoch::subnormal_safe_avx512::contractEpochQueriesSubnormalSafe(
+                                        d_k, k_rows, decays, betas, local_q, d_k, phase, 1,
+                                        q_contracted, coeffs);
+                                    contracted_fp64 = true;
+                                }
+                            }
+                        }
+#endif
+                        if (!contracted_fp64)
+                        {
+                            std::memcpy(q_contracted, local_q, static_cast<size_t>(d_k) * sizeof(float));
+                            for (int p = phase; p >= 0; --p)
+                            {
+                                coeffs[p] = prepareAdjustedGDNReadout(
+                                    q_contracted, k_rows[p], decays[p], betas[p], d_k, q_contracted);
+                            }
+                        }
+
+                        // Per-(head, 16-col stripe) subnormal risk check with zero extra memory
+                        // pass on the 7/8 non-flush tokens (since `initial + 1` is immutable
+                        // between epoch flushes and updated for free from `min_nz32`/`min_nz64`).
+                        bool handled_subnormal_safe = false;
+#if defined(__AVX512F__) && defined(__AVX512VL__) && defined(__AVX512DQ__) && defined(__AVX512BW__)
+                        if (can_subnormal_avx512 && stripe_exp_cache_usable)
+                        {
+                            const int min_q_exp =
+                                cpu_gdn_epoch::subnormal_safe_avx512::minNonzeroExpFP32(q_contracted, d_k);
+                            const int min_c_exp =
+                                cpu_gdn_epoch::subnormal_safe_avx512::minNonzeroExpFP32(coeffs, phase + 1);
+                            const int n_stripes_here = stripe_hi - stripe_lo;
+                            std::int8_t s_exp[kMaxMergedDecodeStripesPerHead];
+                            if (exp_cache_valid)
+                            {
+                                for (int k_s = 0; k_s < n_stripes_here; ++k_s)
+                                {
+                                    const int st = stripe_lo + k_s;
+                                    s_exp[k_s] = std::min(
+                                        merged_decode_strip8_min_exp_[head][2 * st],
+                                        merged_decode_strip8_min_exp_[head][2 * st + 1]);
+                                }
+                            }
+                            else
+                            {
+                                const __m512i abs_mask = _mm512_set1_epi32(0x7FFFFFFF);
+                                const __m512i zero_i = _mm512_setzero_si512();
+                                __m512i min_nz[kMaxMergedDecodeStripesPerHead];
+                                for (int k_s = 0; k_s < n_stripes_here; ++k_s)
+                                    min_nz[k_s] = _mm512_set1_epi32(0x7F800000);
+                                const float *const mat_ro = initial + 1;
+                                for (int j = 0; j < d_k; ++j)
+                                {
+                                    const float *row =
+                                        mat_ro + static_cast<size_t>(j) * static_cast<size_t>(d_v) + v_begin;
+                                    for (int k_s = 0; k_s < n_stripes_here; ++k_s)
+                                    {
+                                        const __m512i absv = _mm512_and_si512(
+                                            _mm512_castps_si512(_mm512_loadu_ps(row + k_s * 16)), abs_mask);
+                                        const __mmask16 nz = _mm512_cmpneq_epi32_mask(absv, zero_i);
+                                        min_nz[k_s] = _mm512_mask_min_epu32(min_nz[k_s], nz, min_nz[k_s], absv);
+                                    }
+                                }
+                                for (int k_s = 0; k_s < n_stripes_here; ++k_s)
+                                {
+                                    const int me = cpu_gdn_epoch::subnormal_safe_avx512::minNonzeroExpFromAbs32(
+                                        static_cast<std::uint32_t>(_mm512_reduce_min_epu32(min_nz[k_s])));
+                                    const std::int8_t enc = encode_stripe_exp(me);
+                                    s_exp[k_s] = enc;
+                                    const int st = stripe_lo + k_s;
+                                    merged_decode_strip8_min_exp_[head][2 * st] = enc;
+                                    merged_decode_strip8_min_exp_[head][2 * st + 1] = enc;
+                                }
+                            }
+                            std::uint8_t stripe_fp64_mask = 0u;
+                            const bool c_tail_fp64 = (min_c_exp <= -127);
+                            for (int k_s = 0; k_s < n_stripes_here; ++k_s)
+                            {
+                                const int se = static_cast<int>(s_exp[k_s]);
+                                const bool p_fp64 =
+                                    (min_q_exp <= -127) ||
+                                    (se <= -127) ||
+                                    (se <= -100 && min_q_exp < 128 && (se + min_q_exp) < -126);
+                                const bool f_fp64 =
+                                    is_flush &&
+                                    ((epoch_drop >= 255) ||
+                                     (se <= -127) ||
+                                     (min_beta_exp <= -90) ||
+                                     (se < 127 && (se - epoch_drop) < -122));
+                                if (p_fp64 || f_fp64)
+                                    stripe_fp64_mask |= static_cast<std::uint8_t>(1u << k_s);
+                            }
+                            if (stripe_fp64_mask != 0u || c_tail_fp64)
+                            {
+                                float *const mat = initial + 1;
+                                for (int k_s = 0; k_s < n_stripes_here; ++k_s)
+                                {
+                                    const int fi = (stripe_lo + k_s) * 16;
+                                    const int st = stripe_lo + k_s;
+                                    if (stripe_fp64_mask & static_cast<std::uint8_t>(1u << k_s))
+                                    {
+                                        if (is_flush)
+                                        {
+                                            const int me0 = projectAndFlushStrip1x8SubnormalSafeMagicAVX512(
+                                                d_k, d_v, phase, fi, mat, k_rows, v_rows, decays, betas,
+                                                q_contracted, coeffs, out_head);
+                                            const int me1 = projectAndFlushStrip1x8SubnormalSafeMagicAVX512(
+                                                d_k, d_v, phase, fi + 8, mat, k_rows, v_rows, decays, betas,
+                                                q_contracted, coeffs, out_head);
+                                            merged_decode_strip8_min_exp_[head][2 * st] = encode_stripe_exp(me0);
+                                            merged_decode_strip8_min_exp_[head][2 * st + 1] = encode_stripe_exp(me1);
+                                        }
+                                        else
+                                        {
+                                            projectStripe1x16SubnormalSafeFastAVX512(
+                                                d_k, d_v, phase, fi, mat,
+                                                v_rows, q_contracted, coeffs, out_head);
+                                        }
+                                    }
+                                    else if (is_flush)
+                                    {
+                                        const std::uint32_t tile_min32 = projectAndFlushCleanTileAVX512<1, false>(
+                                            d_k, d_v, phase, fi, mat, k_rows, v_rows, decays, betas,
+                                            q_contracted, coeffs, out_head, c_tail_fp64);
+                                        const std::int8_t enc = encode_stripe_exp(
+                                            cpu_gdn_epoch::subnormal_safe_avx512::minNonzeroExpFromAbs32(tile_min32));
+                                        merged_decode_strip8_min_exp_[head][2 * st] = enc;
+                                        merged_decode_strip8_min_exp_[head][2 * st + 1] = enc;
+                                    }
+                                    else if (c_tail_fp64)
+                                    {
+                                        projectStripe1x16CTailFP64AVX512(
+                                            d_k, d_v, phase, fi, mat, v_rows, q_contracted, coeffs, out_head);
+                                    }
+                                    else
+                                    {
+                                        projectPrecomputedTilePrefetchedAVX512<1>(
+                                            d_k, d_v, mat, v_rows, q_contracted, coeffs,
+                                            phase, fi, out_head);
+                                    }
+                                }
+                                handled_subnormal_safe = true;
+                            }
+                        }
+#endif
+                        if (!handled_subnormal_safe)
+                        {
+                        // Project disjoint [v_begin, v_end) directly on key-major `initial + 1` (row stride d_v).
+                        int vi = v_begin;
+#if defined(__AVX512F__) && defined(__AVX512VL__) && defined(__AVX512DQ__) && defined(__AVX512BW__)
+                        if (isa == ISALevel::AVX512)
+                        {
+                            for (; vi + 64 <= v_end; vi += 64)
+                                projectPrecomputedTilePrefetchedAVX512<4>(
+                                    d_k, d_v, initial + 1, v_rows, q_contracted, coeffs, phase, vi, out_head);
+                            for (; vi + 32 <= v_end; vi += 32)
+                                projectPrecomputedTilePrefetchedAVX512<2>(
+                                    d_k, d_v, initial + 1, v_rows, q_contracted, coeffs, phase, vi, out_head);
+                            for (; vi + 16 <= v_end; vi += 16)
+                                projectPrecomputedTilePrefetchedAVX512<1>(
+                                    d_k, d_v, initial + 1, v_rows, q_contracted, coeffs, phase, vi, out_head);
+                        }
+#elif defined(__AVX512F__)
+                        if (isa == ISALevel::AVX512)
+                        {
+                            for (; vi + 64 <= v_end; vi += 64)
+                                cpu_gdn_epoch::projectPrecomputedTile<cpu_gdn_epoch::SIMD512, 1, 4>(
+                                    d_k, d_v, initial + 1, v_rows, q_contracted, coeffs, phase, vi, out_head, v_stride);
+                            for (; vi + 32 <= v_end; vi += 32)
+                                cpu_gdn_epoch::projectPrecomputedTile<cpu_gdn_epoch::SIMD512, 1, 2>(
+                                    d_k, d_v, initial + 1, v_rows, q_contracted, coeffs, phase, vi, out_head, v_stride);
+                            for (; vi + 16 <= v_end; vi += 16)
+                                cpu_gdn_epoch::projectPrecomputedTile<cpu_gdn_epoch::SIMD512, 1, 1>(
+                                    d_k, d_v, initial + 1, v_rows, q_contracted, coeffs, phase, vi, out_head, v_stride);
+                        }
+#endif
+#if defined(__AVX2__)
+                        if (isa >= ISALevel::AVX2)
+                        {
+                            for (; vi + 32 <= v_end; vi += 32)
+                                cpu_gdn_epoch::projectPrecomputedTile<cpu_gdn_epoch::SIMD256, 1, 4>(
+                                    d_k, d_v, initial + 1, v_rows, q_contracted, coeffs, phase, vi, out_head, v_stride);
+                            for (; vi + 8 <= v_end; vi += 8)
+                                cpu_gdn_epoch::projectPrecomputedTile<cpu_gdn_epoch::SIMD256, 1, 1>(
+                                    d_k, d_v, initial + 1, v_rows, q_contracted, coeffs, phase, vi, out_head, v_stride);
+                        }
+#endif
+#if LLAMINAR_COMPILED_WITH_NEON
+                        for (; vi + 32 <= v_end; vi += 32)
+                            cpu_gdn_epoch::projectPrecomputedTile<cpu_gdn_epoch::Probe128, 1, 8>(
+                                d_k, d_v, initial + 1, v_rows, q_contracted, coeffs, phase, vi, out_head, v_stride);
+                        for (; vi + 4 <= v_end; vi += 4)
+                            cpu_gdn_epoch::projectPrecomputedTile<cpu_gdn_epoch::Probe128, 1, 1>(
+                                d_k, d_v, initial + 1, v_rows, q_contracted, coeffs, phase, vi, out_head, v_stride);
+#endif
+                        for (; vi < v_end; ++vi)
+                        {
+                            float sum = 0.0f;
+                            for (int j = 0; j < d_k; ++j)
+                                sum = std::fma((initial + 1)[static_cast<size_t>(j) * d_v + vi], q_contracted[j], sum);
+                            for (int p = 0; p <= phase; ++p)
+                                sum = std::fma(coeffs[p], v_rows[p][vi], sum);
+                            out_head[vi] = sum;
+                        }
+
+                        // On epoch boundary (1 of every 8 tokens), flush disjoint [v_begin, v_end) in place.
+                        // Stage each <=32-column tile (`<=16 KiB`) into contiguous L1d scratch so
+                        // key-major `d_v=128` (512B power-of-2 stride!) never triggers 8-way L1d
+                        // set-associativity thrashing across the 8 sequential flush passes!
+                        if (is_flush)
+                        {
+                            float *const mat = initial + 1;
+                            int fi = v_begin;
+                            if (d_k <= 128)
+                            {
+                                alignas(64) float local_tile[128 * 32];
+                                while (fi < v_end)
+                                {
+                                    std::uint32_t tile_min32 = 0x7F800000u;
+                                    const int tile_w = (fi + 32 <= v_end) ? 32 : (v_end - fi);
+                                    for (int j = 0; j < d_k; ++j)
+                                    {
+                                        std::memcpy(
+                                            local_tile + static_cast<size_t>(j) * static_cast<size_t>(tile_w),
+                                            mat + static_cast<size_t>(j) * static_cast<size_t>(d_v) + fi,
+                                            static_cast<size_t>(tile_w) * sizeof(float));
+                                    }
+                                    const float *v_rows_shifted[CPUGDNStateLayout::kPeriod];
+                                    for (int p = 0; p < CPUGDNStateLayout::kPeriod; ++p)
+                                        v_rows_shifted[p] = v_rows[p] + fi;
+                                    int lvi = 0;
+#if defined(__AVX512F__)
+                                    if (isa == ISALevel::AVX512)
+                                    {
+                                        for (; lvi + 32 <= tile_w; lvi += 32)
+                                            cpu_gdn_epoch::flushCompactTile<cpu_gdn_epoch::SIMD512, 2>(
+                                                d_k, tile_w, local_tile, k_rows, v_rows_shifted, decays, betas, lvi, tile_min32);
+                                        for (; lvi + 16 <= tile_w; lvi += 16)
+                                            cpu_gdn_epoch::flushCompactTile<cpu_gdn_epoch::SIMD512, 1>(
+                                                d_k, tile_w, local_tile, k_rows, v_rows_shifted, decays, betas, lvi, tile_min32);
+                                    }
+#endif
+#if defined(__AVX2__)
+                                    if (isa >= ISALevel::AVX2)
+                                    {
+                                        for (; lvi + 32 <= tile_w; lvi += 32)
+                                            cpu_gdn_epoch::flushCompactTile<cpu_gdn_epoch::SIMD256, 4>(
+                                                d_k, tile_w, local_tile, k_rows, v_rows_shifted, decays, betas, lvi, tile_min32);
+                                        for (; lvi + 8 <= tile_w; lvi += 8)
+                                            cpu_gdn_epoch::flushCompactTile<cpu_gdn_epoch::SIMD256, 1>(
+                                                d_k, tile_w, local_tile, k_rows, v_rows_shifted, decays, betas, lvi, tile_min32);
+                                    }
+#endif
+#if LLAMINAR_COMPILED_WITH_NEON
+                                    for (; lvi + 16 <= tile_w; lvi += 16)
+                                        cpu_gdn_epoch::flushCompactTile<cpu_gdn_epoch::Probe128, 4>(
+                                            d_k, tile_w, local_tile, k_rows, v_rows_shifted, decays, betas, lvi, tile_min32);
+                                    for (; lvi + 4 <= tile_w; lvi += 4)
+                                        cpu_gdn_epoch::flushCompactTile<cpu_gdn_epoch::Probe128, 1>(
+                                            d_k, tile_w, local_tile, k_rows, v_rows_shifted, decays, betas, lvi, tile_min32);
+#endif
+                                    for (; lvi < tile_w; ++lvi)
+                                    {
+                                        float proj = 0.0f;
+                                        for (int j = 0; j < d_k; ++j)
+                                        {
+                                            const float decayed = local_tile[static_cast<size_t>(j) * static_cast<size_t>(tile_w) + lvi] * decays[0];
+                                            local_tile[static_cast<size_t>(j) * static_cast<size_t>(tile_w) + lvi] = decayed;
+                                            proj = std::fma(decayed, k_rows[0][j], proj);
+                                        }
+                                        for (int p = 0; p < CPUGDNStateLayout::kPeriod; ++p)
+                                        {
+                                            const float delta = (v_rows_shifted[p][lvi] - proj) * betas[p];
+                                            if (p + 1 < CPUGDNStateLayout::kPeriod)
+                                            {
+                                                float next_proj = 0.0f;
+                                                for (int j = 0; j < d_k; ++j)
+                                                {
+                                                    float *target = local_tile + static_cast<size_t>(j) * static_cast<size_t>(tile_w) + lvi;
+                                                    const float updated = std::fma(k_rows[p][j], delta, *target);
+                                                    const float decayed = updated * decays[p + 1];
+                                                    next_proj = std::fma(decayed, k_rows[p + 1][j], next_proj);
+                                                    *target = decayed;
+                                                }
+                                                proj = next_proj;
+                                            }
+                                            else
+                                            {
+                                                for (int j = 0; j < d_k; ++j)
+                                                {
+                                                    float *target = local_tile + static_cast<size_t>(j) * static_cast<size_t>(tile_w) + lvi;
+                                                    *target = std::fma(k_rows[p][j], delta, *target);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    for (int j = 0; j < d_k; ++j)
+                                    {
+                                        std::memcpy(
+                                            mat + static_cast<size_t>(j) * static_cast<size_t>(d_v) + fi,
+                                            local_tile + static_cast<size_t>(j) * static_cast<size_t>(tile_w),
+                                            static_cast<size_t>(tile_w) * sizeof(float));
+                                    }
+#if defined(__AVX512F__) && defined(__AVX512VL__) && defined(__AVX512DQ__) && defined(__AVX512BW__)
+                                    if (can_subnormal_avx512 && stripe_exp_cache_usable)
+                                    {
+                                        const std::int8_t enc = encode_stripe_exp(
+                                            cpu_gdn_epoch::subnormal_safe_avx512::minNonzeroExpFromAbs32(tile_min32));
+                                        for (int s8 = fi / 8; s8 < (fi + tile_w) / 8; ++s8)
+                                            merged_decode_strip8_min_exp_[head][s8] = enc;
+                                    }
+#endif
+                                    fi += tile_w;
+                                }
+                            }
+                            else
+                            {
+                                std::uint32_t dummy_min = 0x7F800000u;
+#if defined(__AVX512F__)
+                                if (isa == ISALevel::AVX512)
+                                {
+                                    for (; fi + 32 <= v_end; fi += 32)
+                                        cpu_gdn_epoch::flushCompactTile<cpu_gdn_epoch::SIMD512, 2>(
+                                            d_k, d_v, mat, k_rows, v_rows, decays, betas, fi, dummy_min);
+                                    for (; fi + 16 <= v_end; fi += 16)
+                                        cpu_gdn_epoch::flushCompactTile<cpu_gdn_epoch::SIMD512, 1>(
+                                            d_k, d_v, mat, k_rows, v_rows, decays, betas, fi, dummy_min);
+                                }
+#endif
+#if defined(__AVX2__)
+                                if (isa >= ISALevel::AVX2)
+                                {
+                                    for (; fi + 32 <= v_end; fi += 32)
+                                        cpu_gdn_epoch::flushCompactTile<cpu_gdn_epoch::SIMD256, 4>(
+                                            d_k, d_v, mat, k_rows, v_rows, decays, betas, fi, dummy_min);
+                                    for (; fi + 8 <= v_end; fi += 8)
+                                        cpu_gdn_epoch::flushCompactTile<cpu_gdn_epoch::SIMD256, 1>(
+                                            d_k, d_v, mat, k_rows, v_rows, decays, betas, fi, dummy_min);
+                                }
+#endif
+#if LLAMINAR_COMPILED_WITH_NEON
+                                for (; fi + 16 <= v_end; fi += 16)
+                                    cpu_gdn_epoch::flushCompactTile<cpu_gdn_epoch::Probe128, 4>(
+                                        d_k, d_v, mat, k_rows, v_rows, decays, betas, fi, dummy_min);
+                                for (; fi + 4 <= v_end; fi += 4)
+                                    cpu_gdn_epoch::flushCompactTile<cpu_gdn_epoch::Probe128, 1>(
+                                        d_k, d_v, mat, k_rows, v_rows, decays, betas, fi, dummy_min);
+#endif
+                                for (; fi < v_end; ++fi)
+                                {
+                                    float proj = 0.0f;
+                                    for (int j = 0; j < d_k; ++j)
+                                    {
+                                        const float decayed = mat[static_cast<size_t>(j) * d_v + fi] * decays[0];
+                                        mat[static_cast<size_t>(j) * d_v + fi] = decayed;
+                                        proj = std::fma(decayed, k_rows[0][j], proj);
+                                    }
+                                    for (int p = 0; p < CPUGDNStateLayout::kPeriod; ++p)
+                                    {
+                                        const float delta = (v_rows[p][fi] - proj) * betas[p];
+                                        if (p + 1 < CPUGDNStateLayout::kPeriod)
+                                        {
+                                            float next_proj = 0.0f;
+                                            for (int j = 0; j < d_k; ++j)
+                                            {
+                                                float *target = mat + static_cast<size_t>(j) * d_v + fi;
+                                                const float updated = std::fma(k_rows[p][j], delta, *target);
+                                                const float decayed = updated * decays[p + 1];
+                                                next_proj = std::fma(decayed, k_rows[p + 1][j], next_proj);
+                                                *target = decayed;
+                                            }
+                                            proj = next_proj;
+                                        }
+                                        else
+                                        {
+                                            for (int j = 0; j < d_k; ++j)
+                                            {
+                                                float *target = mat + static_cast<size_t>(j) * d_v + fi;
+                                                *target = std::fma(k_rows[p][j], delta, *target);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        } // !handled_subnormal_safe
+
+                        if (stripes_done_here >= stripes_per_head ||
+                            merged_decode_head_done_[static_cast<size_t>(head)].count.fetch_add(
+                                stripes_done_here, std::memory_order_acq_rel) + stripes_done_here == stripes_per_head)
+                        {
+                            if (stripes_done_here < stripes_per_head)
+                                merged_decode_head_done_[static_cast<size_t>(head)].count.store(
+                                    0, std::memory_order_relaxed);
+                            cpu_gdn_epoch::finalizeValueSliceState(
+                                layout, initial, local_k, v_head, &g_val, &beta_val,
+                                1, d_k, v_stride, 1);
+                            if (post_head_fn)
+                                post_head_fn(head, post_head_ctx);
+                        }
+                    };
+                    for (int s = s_begin; s < s_end;)
+                    {
+                        const int head = s / stripes_per_head;
+                        const int head_s_begin = head * stripes_per_head;
+                        const int head_s_end = head_s_begin + stripes_per_head;
+                        const int run_end = std::min(s_end, head_s_end);
+                        run_head_stripes(head, s - head_s_begin, run_end - head_s_begin);
+                        s = run_end;
+                    }
+                    cpu::retainedTeamBarrier();
+                    // Update cache state AFTER the team barrier so no thread can read
+                    // merged_decode_last_phase_ or state[0] concurrently with this write.
+                    if (tid == 0 && stripe_exp_cache_usable && latched_phase >= 0)
+                    {
+                        merged_decode_stripe_exp_valid_ = true;
+                        merged_decode_last_state_ = state;
+                        merged_decode_last_phase_ = latched_phase;
+                    }
+                    return;
+                }
+            }
+#pragma omp for schedule(static) nowait
+            for (int head = 0; head < n_heads; ++head)
+            {
+                alignas(64) float local_q[512];
+                alignas(64) float local_k[512];
+                const int qk_head = head % prepared_qk_heads;
                 int source_head = static_cast<int>(
-                    (static_cast<int64_t>(head) + global_v_head_offset) % n_k_heads);
+                    (static_cast<int64_t>(qk_head) + global_v_head_offset) % n_k_heads);
                 if (source_head < 0)
                     source_head += n_k_heads;
                 const float *q_src = q_base + static_cast<size_t>(source_head) * static_cast<size_t>(d_k);
                 const float *k_src = k_base + static_cast<size_t>(source_head) * static_cast<size_t>(d_k);
                 if (use_qk_l2norm)
-                    gdn_preprocess_qk_l2norm(q_src, k_src, q_dst, k_dst, d_k, scale_val, l2_eps);
+                    gdn_preprocess_qk_l2norm(q_src, k_src, local_q, local_k, d_k, scale_val, l2_eps);
                 else
-                    gdn_preprocess_qk_scale(q_src, k_src, q_dst, k_dst, d_k, scale_val);
-            }
-            // Implicit barrier publishes normalized Q/K before all V-heads read them.
+                    gdn_preprocess_qk_scale(q_src, k_src, local_q, local_k, d_k, scale_val);
 
-#pragma omp for schedule(static)
-            for (int head = 0; head < n_heads; ++head)
-            {
                 const float x = alpha[head] + dt_bias[head];
                 const float sp = (x > 20.0f) ? x : std::log1p(std::exp(x));
                 const float g_val = std::exp(A_log[head] * sp);
                 const float beta_val = 1.0f / (1.0f + std::exp(-beta_raw[head]));
                 const size_t offset = static_cast<size_t>(head) * layout.headFloats();
-                const int prepared_offset = (head % prepared_qk_heads) * d_k;
-                const float *prepared_q = q_scratch_.data() + prepared_offset;
-                const float *prepared_k = k_scratch_.data() + prepared_offset;
                 float *initial = state + offset;
                 (void)cpu_gdn_epoch::run(
                     layout, initial, initial,
-                    prepared_q, prepared_k, v_base + static_cast<size_t>(head) * static_cast<size_t>(d_v),
+                    local_q, local_k, v_base + static_cast<size_t>(head) * static_cast<size_t>(d_v),
                     &g_val, &beta_val,
-                    1, qk_stride, qkv_stride, n_heads,
+                    1, d_k, qkv_stride, n_heads,
                     output + static_cast<size_t>(head) * static_cast<size_t>(d_v), v_stride,
                     nullptr, 0);
+                if (post_head_fn)
+                    post_head_fn(head, post_head_ctx);
             }
+            cpu::retainedTeamBarrier();
         };
         OMP_WORKSHARE_REGION(do_work);
+        return true;
+    }
+
+    bool CPUGatedDeltaNet::prepareMergedVerifierScratch(
+        int live_rows, int n_k_heads, int n_heads, int d_k, int d_v)
+    {
+        invalidateSharedCaptureState();
+        if (live_rows <= 0 || n_k_heads <= 0 || n_heads <= 0 || d_k <= 0 || d_v <= 0)
+            return false;
+        const int prepared_qk_heads = std::min(n_k_heads, n_heads);
+        ensureScratch(live_rows, prepared_qk_heads, n_heads, d_k);
+        if (shared_slots_ != nullptr)
+        {
+            if (!prepareShared(1, live_rows, n_heads, d_k, d_v))
+                return false;
+        }
+        return true;
+    }
+
+    bool CPUGatedDeltaNet::executeMergedVerifierInTeam(
+        const float *merged_qkv, int qkv_stride,
+        const float *alpha, const float *beta_raw,
+        const float *A_log, const float *dt_bias,
+        float *output, float *state,
+        int seq_len, int n_k_heads, int n_heads, int d_k, int d_v,
+        int global_v_head_offset, bool use_qk_l2norm,
+        float *state_snapshots, int snapshot_stride_floats,
+        int max_snapshot_rows,
+        void (*post_head_fn)(int head, void *user_ctx),
+        void *post_head_ctx)
+    {
+        const int q_src_dim = n_k_heads * d_k;
+        const int k_src_dim = n_k_heads * d_k;
+        const int v_dim = n_heads * d_v;
+        if (!merged_qkv || !alpha || !beta_raw || !A_log || !dt_bias || !output || !state ||
+            !state_snapshots || seq_len <= 0 || n_k_heads <= 0 || n_heads <= 0 ||
+            d_k <= 0 || d_v <= 0 || d_k > 512 || d_v > 512 ||
+            qkv_stride < q_src_dim + k_src_dim + v_dim || max_snapshot_rows < seq_len)
+        {
+            return false;
+        }
+        const CPUGDNStateLayout layout(n_heads, d_k, d_v);
+        if (!layout.valid(state))
+            return false;
+        const bool shared_capture = (state_snapshots == shared_slots_);
+        const int prepared_qk_heads = std::min(n_k_heads, n_heads);
+        const int qk_stride = prepared_qk_heads * d_k;
+        const int v_stride = n_heads * d_v;
+        const float scale_val = 1.0f / std::sqrt(static_cast<float>(d_k));
+        constexpr float l2_eps = 1e-6f;
+        const float *const q_base = merged_qkv;
+        const float *const k_base = merged_qkv + q_src_dim;
+        const float *const v_base = merged_qkv + q_src_dim + k_src_dim;
+
+        // Phase 1: Parallel Q/K normalization + gate preprocessing across (row, head).
+        const int qk_tasks = seq_len * prepared_qk_heads;
+#pragma omp for schedule(static) nowait
+        for (int task = 0; task < qk_tasks; ++task)
+        {
+            const int t = task / prepared_qk_heads;
+            const int head = task % prepared_qk_heads;
+            const size_t qk_off = static_cast<size_t>(t) * static_cast<size_t>(qk_stride) +
+                                  static_cast<size_t>(head) * static_cast<size_t>(d_k);
+            float *q_dst = q_scratch_.data() + qk_off;
+            float *k_dst = k_scratch_.data() + qk_off;
+            int source_head = static_cast<int>(
+                (static_cast<int64_t>(head) + global_v_head_offset) % n_k_heads);
+            if (source_head < 0)
+                source_head += n_k_heads;
+            const float *q_src = q_base + static_cast<size_t>(t) * static_cast<size_t>(qkv_stride) +
+                                 static_cast<size_t>(source_head) * static_cast<size_t>(d_k);
+            const float *k_src = k_base + static_cast<size_t>(t) * static_cast<size_t>(qkv_stride) +
+                                 static_cast<size_t>(source_head) * static_cast<size_t>(d_k);
+            if (use_qk_l2norm)
+                gdn_preprocess_qk_l2norm(q_src, k_src, q_dst, k_dst, d_k, scale_val, l2_eps);
+            else
+                gdn_preprocess_qk_scale(q_src, k_src, q_dst, k_dst, d_k, scale_val);
+        }
+        const int gate_tasks = seq_len * n_heads;
+#pragma omp for schedule(static) nowait
+        for (int gi = 0; gi < gate_tasks; ++gi)
+        {
+            const int h = gi % n_heads;
+            const float x = alpha[gi] + dt_bias[h];
+            const float sp = (x > 20.0f) ? x : std::log1p(std::exp(x));
+            gate_scratch_[static_cast<size_t>(gi)] = std::exp(A_log[h] * sp);
+            beta_sig_scratch_[static_cast<size_t>(gi)] = 1.0f / (1.0f + std::exp(-beta_raw[gi]));
+        }
+        cpu::retainedTeamBarrier();
+
+        // Phase 2: Independent per-head shared-checkpoint recurrence + optional fused post_head_fn.
+#pragma omp for schedule(static) nowait
+        for (int head = 0; head < n_heads; ++head)
+        {
+            const size_t offset = static_cast<size_t>(head) * layout.headFloats();
+            const int prepared_offset = (head % prepared_qk_heads) * d_k;
+            const float *prepared_q = q_scratch_.data() + prepared_offset;
+            const float *prepared_k = k_scratch_.data() + prepared_offset;
+            float *initial = state + offset;
+            if (shared_capture)
+            {
+                CPUSharedGDNSnapshots shared(
+                    layout,
+                    shared_slots_ + static_cast<size_t>(head) * CPUSharedGDNSnapshots::headFloats(layout, shared_width_),
+                    shared_width_);
+                (void)cpu_gdn_epoch::runShared(
+                    layout, initial, prepared_q, prepared_k, v_base + static_cast<size_t>(head) * static_cast<size_t>(d_v),
+                    gate_scratch_.data() + head, beta_sig_scratch_.data() + head,
+                    seq_len, qk_stride, qkv_stride, n_heads,
+                    output + static_cast<size_t>(head) * static_cast<size_t>(d_v), v_stride, shared);
+            }
+            else
+            {
+                float *snapshots = state_snapshots + offset;
+                float *working = snapshots + static_cast<size_t>(seq_len - 1) * static_cast<size_t>(snapshot_stride_floats);
+                (void)cpu_gdn_epoch::run(
+                    layout, initial, working, prepared_q, prepared_k,
+                    v_base + static_cast<size_t>(head) * static_cast<size_t>(d_v),
+                    gate_scratch_.data() + head, beta_sig_scratch_.data() + head,
+                    seq_len, qk_stride, qkv_stride, n_heads,
+                    output + static_cast<size_t>(head) * static_cast<size_t>(d_v), v_stride,
+                    snapshots, snapshot_stride_floats);
+            }
+            if (post_head_fn)
+                post_head_fn(head, post_head_ctx);
+        }
+        if (shared_capture && omp_get_thread_num() == 0)
+        {
+            shared_valid_ = true;
+            shared_preserved_initial_bank_ = state;
+            shared_preserved_slots_ = shared_slots_;
+        }
+        cpu::retainedTeamBarrier();
         return true;
     }
 

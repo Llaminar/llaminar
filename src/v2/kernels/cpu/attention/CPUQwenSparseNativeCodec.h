@@ -109,6 +109,8 @@ template<TensorType Encoding>class Decoder final
 public:
     /** @brief Whether this exact admitted codec publishes a rotated coordinate basis. */
     static constexpr bool rotatedBasis=rotated;
+    /** @brief Whether this decoder binds a Q16_1 bank (544 B/row at D=256). */
+    static constexpr bool isQ16_1=(Encoding==TensorType::Q16_1);
     static_assert(Encoding==TensorType::FP32||Encoding==TensorType::FP16||Encoding==TensorType::BF16||
         Encoding==TensorType::Q8_1||Encoding==TensorType::Q16_1||Encoding==TensorType::AQ8||rotated);
     /** @brief Bind specialization/head identity under already checked bank geometry.
@@ -220,19 +222,20 @@ public:
          */
         [[gnu::always_inline]] __m512 read16AVX512(int coordinate)const noexcept
         {
+            if(coordinate<0||coordinate>240||(coordinate&15))rejectCodec();
             if constexpr(Encoding==TensorType::Q16_1)
             {
                 if(owner_.q16_size_>=16)
                 {
-                    if(coordinate<0||coordinate>240||(coordinate&15))rejectCodec();
                     const int block_idx=owner_.q16_shift_>=0?(coordinate>>owner_.q16_shift_):(coordinate/owner_.q16_size_);
                     const int block_off=owner_.q16_shift_>=0?(coordinate&owner_.q16_mask_):(coordinate%owner_.q16_size_);
                     const auto*block=bytes_+std::size_t(block_idx)*owner_.q16_block_bytes_;
                     const float scale=word(block);
-                    if(!std::isfinite(scale))rejectCodec();
+                    if(__builtin_expect(!std::isfinite(scale),0))rejectCodec();
                     const auto*input=reinterpret_cast<const std::int16_t*>(block+8)+block_off;
                     const __m512 widened=_mm512_cvtepi32_ps(_mm512_cvtepi16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(input))));
-                    const __m512 result=_mm512_mul_ps(_mm512_set1_ps(scale),widened);
+                    // Persist independent binary32 rounding before any consumer probability/dot FMA.
+                    const __m512 result=x86_fp32::persistRounded(_mm512_mul_ps(_mm512_set1_ps(scale),widened));
                     // Every int16_t code has magnitude <= 32768; when |scale| <= FLT_MAX / 32768,
                     // every product is mathematically finite without per-slice vector masks.
                     constexpr float kSafeScaleMax=std::numeric_limits<float>::max()*(1.0f/32768.0f);
@@ -244,12 +247,92 @@ public:
                     return result;
                 }
             }
+            else if constexpr(Encoding==TensorType::FP32)
+            {
+                const __m512 result=_mm512_loadu_ps(reinterpret_cast<const float*>(bytes_)+coordinate);
+                const __m512 mag=_mm512_castsi512_ps(_mm512_and_epi32(_mm512_castps_si512(result),_mm512_set1_epi32(0x7fffffff)));
+                if(__builtin_expect(_mm512_cmp_ps_mask(mag,_mm512_set1_ps(std::numeric_limits<float>::max()),_CMP_LE_OQ)!=0xffffu,0))rejectCodec();
+                return result;
+            }
+            else if constexpr(Encoding==TensorType::FP16)
+            {
+                const auto*input=reinterpret_cast<const std::uint16_t*>(bytes_)+coordinate;
+                const __m512 result=_mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(input)));
+                const __m512 mag=_mm512_castsi512_ps(_mm512_and_epi32(_mm512_castps_si512(result),_mm512_set1_epi32(0x7fffffff)));
+                if(__builtin_expect(_mm512_cmp_ps_mask(mag,_mm512_set1_ps(std::numeric_limits<float>::max()),_CMP_LE_OQ)!=0xffffu,0))rejectCodec();
+                return result;
+            }
+            else if constexpr(Encoding==TensorType::BF16)
+            {
+                const auto*input=reinterpret_cast<const std::uint16_t*>(bytes_)+coordinate;
+                const __m512 result=_mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(input))),16));
+                const __m512 mag=_mm512_castsi512_ps(_mm512_and_epi32(_mm512_castps_si512(result),_mm512_set1_epi32(0x7fffffff)));
+                if(__builtin_expect(_mm512_cmp_ps_mask(mag,_mm512_set1_ps(std::numeric_limits<float>::max()),_CMP_LE_OQ)!=0xffffu,0))rejectCodec();
+                return result;
+            }
+            else if constexpr(Encoding==TensorType::Q8_1)
+            {
+                const auto&block=reinterpret_cast<const Q8_1Block*>(bytes_)[coordinate/32];
+                const float scale=qwen4exp::detail::decodeHalf(block.d);
+                if(__builtin_expect(!std::isfinite(scale),0))rejectCodec();
+                const __m512 widened=_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(block.qs+(coordinate&31)))));
+                // |FP16 scale| <= 65504 and |int8| <= 128 => |product| <= 8.39e6, always finite when scale is finite.
+                return x86_fp32::persistRounded(_mm512_mul_ps(_mm512_set1_ps(scale),widened));
+            }
+            else if constexpr(Encoding==TensorType::AQ8)
+            {
+                const float scale=word(bytes_);
+                if(__builtin_expect(!std::isfinite(scale),0))rejectCodec();
+                const __m512 codes=_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(bytes_+4+coordinate))));
+                const __m512 mag=_mm512_castsi512_ps(_mm512_and_epi32(_mm512_castps_si512(codes),_mm512_set1_epi32(0x7fffffff)));
+                const __m512 p0=x86_fp32::persistRounded(_mm512_mul_ps(_mm512_set1_ps(scale),codes));
+                const __m512 p1=x86_fp32::persistRounded(_mm512_mul_ps(p0,mag));
+                const __m512 anchor=_mm512_loadu_ps(owner_.binding_.original().anchor+owner_.head_*256+coordinate);
+                const __m512 result=x86_fp32::persistRounded(_mm512_add_ps(p1,anchor));
+                const __m512 rmag=_mm512_castsi512_ps(_mm512_and_epi32(_mm512_castps_si512(result),_mm512_set1_epi32(0x7fffffff)));
+                if(__builtin_expect(_mm512_cmp_ps_mask(rmag,_mm512_set1_ps(std::numeric_limits<float>::max()),_CMP_LE_OQ)!=0xffffu,0))rejectCodec();
+                return result;
+            }
             const auto lo=read(coordinate),hi=read(coordinate+8);
             return _mm512_insertf32x8(_mm512_castps256_ps512(lo),hi,1);
         }
 #endif
         /** @brief Return the exact physical head byte base for non-mutating prefetch hints. */
         [[gnu::always_inline]] const unsigned char* rawBytes()const noexcept{return bytes_;}
+        /** @brief Issue exact L1 prefetch for a 16-element coordinate slice across every native codec. */
+        [[gnu::always_inline]] void prefetchSlice16(int coordinate)const noexcept
+        {
+#if defined(__AVX512F__) || defined(__AVX2__)
+            if constexpr(Encoding==TensorType::Q16_1)
+            {
+                const int block_idx=owner_.q16_shift_>=0?(coordinate>>owner_.q16_shift_):(coordinate/owner_.q16_size_);
+                const int block_off=owner_.q16_shift_>=0?(coordinate&owner_.q16_mask_):(coordinate%owner_.q16_size_);
+                const auto*block=bytes_+std::size_t(block_idx)*owner_.q16_block_bytes_;
+                _mm_prefetch(reinterpret_cast<const char*>(block),_MM_HINT_T0);
+                const std::size_t payload_off=8u+static_cast<std::size_t>(block_off)*2u;
+                if(payload_off>=64u || payload_off+32u>64u)
+                    _mm_prefetch(reinterpret_cast<const char*>(block+payload_off),_MM_HINT_T0);
+            }
+            else if constexpr(Encoding==TensorType::FP32)
+            {
+                _mm_prefetch(reinterpret_cast<const char*>(bytes_+static_cast<std::size_t>(coordinate)*4u),_MM_HINT_T0);
+            }
+            else if constexpr(Encoding==TensorType::FP16||Encoding==TensorType::BF16)
+            {
+                _mm_prefetch(reinterpret_cast<const char*>(bytes_+static_cast<std::size_t>(coordinate)*2u),_MM_HINT_T0);
+            }
+            else if constexpr(Encoding==TensorType::Q8_1)
+            {
+                _mm_prefetch(reinterpret_cast<const char*>(reinterpret_cast<const Q8_1Block*>(bytes_)+(coordinate/32)),_MM_HINT_T0);
+            }
+            else
+            {
+                _mm_prefetch(reinterpret_cast<const char*>(bytes_+4+coordinate),_MM_HINT_T0);
+            }
+#else
+            (void)coordinate;
+#endif
+        }
     private:
         friend class Decoder;
         /** @brief Seal original per-row metadata, with no payload conversion or shadow.

@@ -27,6 +27,7 @@
 #include "planning/PlanningAdmissionPreparation.h"
 #include "planning/PlanningHostServiceEvidence.h"
 #include "execution/local_execution/engine/PrefillBucketUtils.h"
+#include "execution/mtp/MTPWeightManifest.h"
 #include "loaders/ModelLoader.h"
 #include <algorithm>
 #include <stdexcept>
@@ -84,6 +85,11 @@ namespace llaminar2
         const auto &profile = model.memoryProfile();
         auto parent = topology.rankPlan();
         const bool global = topology.globalPipeline().has_value();
+        const int expected_profile_layers =
+            (loader.architecture() == "qwen4exp" || loader.architecture() == "nemochonk")
+                ? mainLayerCountExcludingMTP(
+                      loader, loader.architecture(), static_cast<int>(loader.blockCount()))
+                : static_cast<int>(loader.blockCount());
         if (topology.pipelineStages().empty() || (!global && topology.pipelineStages().size() < 2) ||
             topology.overlayExecution() || topology.config().moe_routed_expert_plan ||
             (!global && (!parent.usesLocalPP() || inventory.world_size != 1 || parent.rank != 0)) || inventory.world_size <= 0 ||
@@ -91,7 +97,8 @@ namespace llaminar2
             parent.rank < 0 || parent.rank >= inventory.world_size ||
             inventory.ranks[parent.rank].rank != parent.rank ||
             (global && topology.globalPipeline()->world_size != inventory.world_size) || profile.expert_count <= 0 ||
-            profile.architecture != loader.architecture() || profile.n_layers != int(loader.blockCount()) ||
+            profile.architecture != loader.architecture() ||
+            profile.n_layers != expected_profile_layers ||
             policy.prefill.bucket_rows.empty() ||
             std::any_of(policy.prefill.bucket_rows.begin(), policy.prefill.bucket_rows.end(),
                 [](int rows) { return rows <= 0; }))

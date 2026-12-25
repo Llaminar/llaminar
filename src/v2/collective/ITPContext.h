@@ -248,6 +248,53 @@ namespace llaminar2
             return false;
         }
 
+        /**
+         * @brief True when @c allgatherFloats uses an intra-node shared-memory spin-wait
+         *        protocol that is safe to call collectively from every thread of an
+         *        active OpenMP team with sub-microsecond latency.
+         */
+        virtual bool hasFastInTeamShmemAllgather() const noexcept { return false; }
+
+        /**
+         * @brief Reduce-scatter contiguous SP row slices of an FP32 `[total_rows, row_width]` matrix.
+         *
+         * Each participant @c r owns `[slice(r).row_start, slice(r).row_start + slice(r).row_count)`
+         * as partitioned by @c computeQwen4ExpSPRowSlice(total_rows, r, degree()). On return,
+         * @p full_buffer contains the exact rank-ordered FP32 sum in this participant's row slice.
+         */
+        virtual bool reduceScatterRowSliceFloats(float *full_buffer, int total_rows, int row_width)
+        {
+            (void)full_buffer;
+            (void)total_rows;
+            (void)row_width;
+            return false;
+        }
+
+        /**
+         * @brief All-gather contiguous SP row slices of an FP32 `[total_rows, row_width]` matrix in place.
+         *
+         * Each participant contributes its own `[slice(r).row_start, slice(r).row_start + slice(r).row_count)`
+         * rows from @p full_buffer and receives every peer's slice into @p full_buffer.
+         */
+        virtual bool allgatherRowSlicesFloats(float *full_buffer, int total_rows, int row_width)
+        {
+            (void)full_buffer;
+            (void)total_rows;
+            (void)row_width;
+            return false;
+        }
+
+        /**
+         * @brief Broadcast @p count FP32 elements from @p root_rank to all participants.
+         */
+        virtual bool broadcastFloats(float *data, size_t count, int root_rank)
+        {
+            (void)data;
+            (void)count;
+            (void)root_rank;
+            return false;
+        }
+
         // =========================================================================
         // Abort (for failure propagation)
         // =========================================================================

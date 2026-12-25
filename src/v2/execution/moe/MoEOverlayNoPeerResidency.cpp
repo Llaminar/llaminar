@@ -115,16 +115,24 @@ namespace llaminar2
                 owner.shard_cohort->participants().size() != domain->participants.size())
                 throw std::invalid_argument("Stationary tensor-sharded residency requires every original expert cohort");
             const auto &cohort = *owner.shard_cohort;
+            const bool node_local_cpu =
+                domain->scope == ExecutionDomainScope::NODE_LOCAL &&
+                domain->world_ranks.size() == domain->participants.size() &&
+                std::all_of(domain->participants.begin(), domain->participants.end(),
+                    [](const auto &address) { return address.isCPU(); });
             for (size_t index = 0; index < cohort.participants().size(); ++index)
             {
                 const auto &member = cohort.participants()[index];
                 const auto *participant = owners.participantForId(member.participant_id);
                 const auto &geometry = cohort.ownership(index).geometry();
+                const int expected_rank = node_local_cpu
+                    ? domain->world_ranks[index]
+                    : domain->owner_rank;
                 if (!participant || participant->tier_idx != 0 ||
                     participant->domain_participant_index != static_cast<int>(index) ||
                     participant->domain_name != domain->name ||
-                    !participant->world_rank_known || participant->world_rank != domain->owner_rank ||
-                    member.world_rank != domain->owner_rank ||
+                    !participant->world_rank_known || participant->world_rank != expected_rank ||
+                    member.world_rank != expected_rank ||
                     participant->address != member.address || member.address != domain->participants[index] ||
                     geometry.experts != model.num_experts || geometry.model_columns != model.d_model ||
                     geometry.intermediate_columns != model.routed_intermediate_size)

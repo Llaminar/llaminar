@@ -9,11 +9,16 @@
  */
 #include "Qwen4ExpGraph.h"
 #include "Qwen4ExpSidecarManifest.h"
+#include "../../execution/compute_stages/stages/CPULMHeadShadowScreen.h"
 #include "../../execution/compute_stages/stages/MoEIntermediateShardPipeline.h"
 #include "../../execution/compute_stages/stages/NativeVocabularyAllGatherStage.h"
 #include "../../execution/compute_stages/stages/ShardLocalArgmaxStage.h"
 #include "../../execution/moe/MoEIntermediateShardStaticGraphAdmission.h"
 #include "../../execution/compute_stages/stages/qwen4exp/Qwen4ExpHyperconnectionBuilder.h"
+#include "../../execution/compute_stages/stages/qwen4exp/RetainedCPUMegakernelStages.h"
+#include "../../execution/compute_stages/stages/qwen4exp/RetainedCPUMTP0DraftStage.h"
+#include "kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.h"
+#include "Qwen4ExpRetainedGDNPreAttentionPolicy.h"
 #ifdef HAVE_CUDA
 #include "execution/compute_stages/stages/MoEExpertComputeStage.h"
 #include "execution/compute_stages/stages/qwen4exp/RetainedCUDAGroupedVerifierHCHeadStage.h"
@@ -32,6 +37,7 @@
 #include "../../loaders/ModelContext.h"
 #include "../../loaders/IModelLoader.h"
 #include "../../memory/BufferArena.h"
+#include "../../utils/DebugEnv.h"
 #include <limits>
 #include "execution/mtp/MTPForwardConstruction.h"
 #include "execution/mtp/MTPDraftDietConfig.h"
@@ -54,11 +60,12 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
         !prepared_weight_store_ || !retainsMTPGraphCapacity(config_.mtp))
         throw std::invalid_argument("QFN shared predictor requires exact metadata, retained policy, canonical model/prepared authority and admitted arena");
     const auto *manifest = model_ctx_->loader()->predictorManifest();
-    if (!manifest || depth != 0 || !input.device.is_valid() || input.batch_size != 1 ||
+    const bool has_inline_predictor = !manifest && config_.flash_next->predictorLayers() == 1;
+    if ((!manifest && !has_inline_predictor) || depth != 0 || !input.device.is_valid() || input.batch_size != 1 ||
         input.first_sequence_index != 0 || input.seq_len <= 0 || (!input.kv_cache_only && input.seq_len != 1) ||
         !input.terminal_hidden || !input.kv_cache ||
         (input.device.is_gpu() ? !input.position_ids_device : !input.position_ids))
-        throw std::invalid_argument("QFN Dense0 composer requires an explicitly paired source, R1/depth0/cache0, native positions and exact draft or compact shifted-prefill geometry");
+        throw std::invalid_argument("QFN predictor composer requires an authenticated shared or inline source, R1/depth0/cache0, native positions and exact draft or compact shifted-prefill geometry");
 
     const DeviceId device = input.device;
     const auto rows = Qwen4ExpPredictorRows::admit(input.batch_size, input.seq_len, device,
@@ -67,10 +74,18 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
     // adding any graph node; a native GPU count is deliberately never read here.
     rows.requireCompactCPUQuery();
     const auto &frozen = mtpBindingsForPolicy(depth, weights);
-    const auto source = LayerGraphSourceIdentity::qwen4ExpSharedPredictor(
-        static_cast<int>(config_.flash_next->mainLayers()), manifest->predictorMetadata(),
-        frozen.source_layer_index, depth, 0);
-    const auto identity = FullAttentionLayerIdentity::qwen4ExpSharedPredictor(source);
+    const auto source = manifest
+        ? LayerGraphSourceIdentity::qwen4ExpSharedPredictor(
+              static_cast<int>(config_.flash_next->mainLayers()), manifest->predictorMetadata(),
+              frozen.source_layer_index, depth, 0)
+        : LayerGraphSourceIdentity::qwen4ExpInlinePredictor(
+              static_cast<int>(config_.flash_next->mainLayers()),
+              Qwen4ExpPredictorMetadata{config_.flash_next->mainLayers(), Qwen4ExpPredictorAttention::Sparse,
+                  Qwen4ExpPredictorHiddenNorm::PerBranch, Qwen4ExpPredictorSource::Inline},
+              frozen.source_layer_index, depth, 0);
+    const auto identity = manifest
+        ? FullAttentionLayerIdentity::qwen4ExpSharedPredictor(source)
+        : FullAttentionLayerIdentity::qwen4ExpInlinePredictor(source);
     const int participants = config_.tp_config ? config_.tp_config->worldSize() : 1;
     const auto layout = Qwen4ExpPredictorProjectionLayout::fromFrozen(
         resolveMTPShiftedKVHeadLayout(config_.mtp, config_.dense_tp_enabled, participants),
@@ -134,12 +149,23 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
             throw std::logic_error("QFN shifted-prefill native K/V fragment is incomplete");
         const auto terminal = append.terminalNode();
         graph.merge(std::move(append), mixed);
+        if (device.is_cpu() && input.seq_len >= 1 && input.seq_len <= 16 && qfnRetainedCPUMegakernelsEnabled(true))
+        {
+            const bool replicated_kv_weights =
+                layout.policy() == MTPShiftedKVHeadLayout::FullModelPerParticipant ||
+                !config_.dense_tp_enabled || !config_.qkv_column_parallel;
+            (void)lowerRetainedCPUMTP0ShiftedKV(
+                graph, context.prefix, source.prefix(), embedding_ready, terminal, config_.tp_ctx,
+                replicated_kv_weights);
+        }
         sealInferenceTransactionGraph(graph, terminal);
         Qwen4ExpPredictorBuilder::declareNativeCaptureWave(graph, context, invocation, terminal);
 #ifdef HAVE_CUDA
-        if (device.is_cuda() && config_.moe.routed_expert_plan &&
-            (hasStationaryTensorShardTopology(*config_.moe.routed_expert_plan) ||
-             hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan)))
+        if (device.is_cuda() &&
+            ((!config_.tp_ctx || config_.tp_ctx->degree() == 1) ||
+             (config_.moe.routed_expert_plan &&
+              (hasStationaryTensorShardTopology(*config_.moe.routed_expert_plan) ||
+               hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan)))))
             graph.setExecutableMemoryClass(GPUGraphExecutableClass::BoundedFlatHelper);
 #endif
         return graph;
@@ -199,7 +225,7 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
         }
         else
         {
-            const bool use_retained_m1 = qfnRetainedM1HCFFNEnabled(
+            const bool use_retained_m1 = config_.d_model == 2560 && qfnRetainedM1HCFFNEnabled(
                 config_.moe.routed_expert_plan &&
                 config_.moe.routed_expert_plan->usesGFX906MI50Kernels() &&
                 !hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan) &&
@@ -258,6 +284,15 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
 #endif
     const auto head_ready = Qwen4ExpPredictorBuilder::appendHeadRead(graph, *arena_, context,
         frozen, *prepared_weight_store_, ffn_ready);
+    bool lowered_cpu_mtp0_draft = false;
+    if (device.is_cpu() && input.seq_len == 1 && !input.kv_cache_only &&
+        qfnRetainedCPUMegakernelsEnabled(true))
+    {
+        lowered_cpu_mtp0_draft = lowerRetainedCPUMTP0Draft(
+            graph, context.prefix, source.prefix(), embedding_ready, head_ready, config_.tp_ctx);
+    }
+    if (device.is_cpu() && !lowered_cpu_mtp0_draft)
+        (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, ffn_ready);
 #ifdef HAVE_ROCM
     if (device.is_rocm())
     {
@@ -282,10 +317,14 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
     if (collective != MTPTerminalLogitsCollective::None &&
         (!output.gathered_logits || output.gathered_logits != arena_->getTensor(BufferId::MTP_LOGITS_GATHERED)))
         throw std::invalid_argument("QFN predictor terminal gather requires its exact admitted target vocabulary role");
+    const bool single_gpu_compact_argmax =
+        collective == MTPTerminalLogitsCollective::None &&
+        (!config_.tp_ctx || config_.tp_ctx->degree() == 1);
     const bool use_compact_shard_argmax =
         input.compact_shard_argmax &&
         device.is_gpu() &&
-        collective == MTPTerminalLogitsCollective::NativeLocalVocabularyAllGather &&
+        (collective == MTPTerminalLogitsCollective::NativeLocalVocabularyAllGather ||
+         single_gpu_compact_argmax) &&
         input.argmax_partial_values_device &&
         input.argmax_partial_indices_device &&
         input.argmax_partial_capacity >= 1;
@@ -295,12 +334,12 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
     if (use_fused_lm_head_argmax)
     {
         fused_shard_argmax = LMHeadStage::FusedShardLocalArgmax{
-            .pairs_output = output.gathered_logits,
-            .vocab_offset = config_.tp_device_idx * config_.vocab_local,
+            .pairs_output = single_gpu_compact_argmax ? output.logits : output.gathered_logits,
+            .vocab_offset = single_gpu_compact_argmax ? 0 : (config_.tp_device_idx * config_.vocab_local),
             .argmax_partial_values_device = input.argmax_partial_values_device,
             .argmax_partial_indices_device = input.argmax_partial_indices_device,
             .argmax_partial_capacity = input.argmax_partial_capacity,
-            .pairs_output_buffer_id = BufferId::MTP_LOGITS_GATHERED,
+            .pairs_output_buffer_id = single_gpu_compact_argmax ? BufferId::MTP_LOGITS : BufferId::MTP_LOGITS_GATHERED,
             .pack_shard_top2_confidence = device.is_cuda(),
         };
     }
@@ -311,7 +350,7 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
     const bool use_shadow_screen =
         use_fused_lm_head_argmax &&
         !rows.tokens().countOwner() &&
-        config_.tp_ctx && config_.tp_ctx->degree() > 1 &&
+        (single_gpu_compact_argmax || (config_.tp_ctx && config_.tp_ctx->degree() > 1)) &&
         LMHeadStage::isPreparedWeightEligibleForShadowScreen(
             config_.lm_head_shadow_screen_policy,
             prepared_weight_store_,
@@ -326,7 +365,7 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
     bool fuse_rocm_pp_ag = false;
 #ifdef HAVE_ROCM
     PeerPushBinding rocm_pp{};
-    if (use_shadow_screen)
+    if (use_shadow_screen && !single_gpu_compact_argmax)
     {
         const auto *local_tp = dynamic_cast<const ILocalTPContext *>(config_.tp_ctx);
         if (device.is_rocm() &&
@@ -383,6 +422,14 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
             graph, *arena_, context, globals, *prepared_weight_store_, serial_lm_width,
             head_ready, phase_a, config_.lm_head_shadow_screen_policy);
     }
+    else if (use_shadow_screen && single_gpu_compact_argmax)
+    {
+        auto single_phase = *fused_shard_argmax;
+        single_phase.shadow_phase = LMHeadStage::ShadowScreenPhase::SingleStageFull;
+        logits_ready = Qwen4ExpPredictorBuilder::appendVocabulary(
+            graph, *arena_, context, globals, *prepared_weight_store_, serial_lm_width,
+            head_ready, single_phase, config_.lm_head_shadow_screen_policy);
+    }
     else if (use_shadow_screen)
     {
         const int gather_offset_floats = shadow_gather_offset_floats;
@@ -427,9 +474,102 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
     }
     else
     {
+        std::optional<LMHeadStage::CPUShadowScreenConfig> cpu_shadow_cfg;
+        const char *cpu_shadow_env = DebugEnv::envValue("LLAMINAR_CPU_MTP_LM_HEAD_SHADOW");
+        const bool cpu_shadow_enabled = !cpu_shadow_env || !DebugEnv::isFalseyEnvValue(cpu_shadow_env);
+        if (device.is_cpu() && input.seq_len == 1 && !rows.tokens().countOwner() &&
+            globals.headRows() >= kLMHeadShadowMinVocabShard &&
+            globals.head().prepared.has_value() &&
+            prepared_weight_store_ &&
+            prepared_weight_store_->contains(*globals.head().prepared) &&
+            dynamic_cast<cpu::native_quantised::CPUNativeQuantisedGemmKernel *>(
+                prepared_weight_store_->gemmKernel(*globals.head().prepared)) != nullptr &&
+            cpu_shadow_enabled)
+        {
+            using ShadowMode = cpu::lm_head_shadow::CPULMHeadShadowMode;
+            ShadowMode smode = ShadowMode::ShortlistQ4Shadow;
+            int shortlist_size = cpu::lm_head_shadow::kDefaultCPUMTPDraftShortlistSize;
+            if (config_.mtp_draft_diet.has_value())
+            {
+                if (draft_diet.head_mode == MTPDraftHeadMode::ShortlistQ4Shadow)
+                {
+                    smode = ShadowMode::ShortlistQ4Shadow;
+                    shortlist_size = draft_diet.shortlist_size;
+                }
+                else if (draft_diet.head_mode == MTPDraftHeadMode::UnrefinedQ4Shadow)
+                {
+                    smode = ShadowMode::UnrefinedQ4Shadow;
+                }
+                else
+                {
+                    smode = ShadowMode::ExactCertified;
+                }
+            }
+            const int vocab_offset =
+                (collective != MTPTerminalLogitsCollective::None && config_.tp_ctx && config_.tp_ctx->degree() > 1)
+                    ? (config_.tp_device_idx * config_.vocab_local)
+                    : 0;
+            LMHeadStage::CPUShadowScreenConfig cfg{};
+            cfg.mode = static_cast<std::uint8_t>(smode);
+            cfg.vocab_offset = vocab_offset;
+            cfg.full_vocab = config_.vocab_size;
+            cfg.refine_top_k = (smode == ShadowMode::ExactCertified) ? 64 : 8;
+            if (collective != MTPTerminalLogitsCollective::None && output.gathered_logits &&
+                config_.tp_ctx && config_.tp_ctx->degree() > 1)
+            {
+                cfg.gathered_logits = output.gathered_logits;
+                cfg.gathered_logits_buffer_id = BufferId::MTP_LOGITS_GATHERED;
+                cfg.tp_ctx = config_.tp_ctx;
+                terminal_allgather_fused = true;
+            }
+            if (smode == ShadowMode::ShortlistQ4Shadow)
+            {
+                cfg.prefix_cols = computeMTPDraftShardPrefixCols(vocab_offset, globals.headRows(), shortlist_size);
+                // Populate static offline special tokens so even before dynamic prompt shortlist
+                // publication, EOS/BOS/special tokens are guaranteed screened on every rank.
+                std::vector<std::int32_t> special_tokens;
+                if (model_ctx_)
+                {
+                    const auto &gguf = model_ctx_->concreteLoader().getModel();
+                    if (const auto it = gguf.metadata.find("tokenizer.ggml.token_type"); it != gguf.metadata.end())
+                    {
+                        try
+                        {
+                            const auto types = it->second.asInt64Array();
+                            for (size_t id = 0; id < types.size(); ++id)
+                            {
+                                if (types[id] != 1)
+                                    special_tokens.push_back(static_cast<std::int32_t>(id));
+                            }
+                        }
+                        catch (const std::exception &) {}
+                    }
+                    for (const char *key : {"tokenizer.ggml.eos_token_id", "tokenizer.ggml.bos_token_id",
+                                            "tokenizer.ggml.padding_token_id"})
+                    {
+                        if (const auto it = gguf.metadata.find(key); it != gguf.metadata.end())
+                        {
+                            try
+                            {
+                                const uint64_t v = it->second.asUInt64Checked();
+                                if (v < static_cast<uint64_t>(std::numeric_limits<std::int32_t>::max()))
+                                    special_tokens.push_back(static_cast<std::int32_t>(v));
+                            }
+                            catch (const std::exception &) {}
+                        }
+                    }
+                }
+                const auto fallback_plan = buildMTPDraftShardShortlist(
+                    vocab_offset, globals.headRows(), shortlist_size,
+                    special_tokens, {}, kLMHeadDraftShortlistMaxExtraCols);
+                cfg.fallback_extra_cols = fallback_plan.extra_local_cols;
+            }
+            cpu_shadow_cfg = std::move(cfg);
+        }
         logits_ready = Qwen4ExpPredictorBuilder::appendVocabulary(
             graph, *arena_, context, globals, *prepared_weight_store_, serial_lm_width,
-            head_ready, std::move(fused_shard_argmax), config_.lm_head_shadow_screen_policy);
+            head_ready, std::move(fused_shard_argmax), config_.lm_head_shadow_screen_policy,
+            {}, std::move(cpu_shadow_cfg));
     }
     std::string terminal_dep = logits_ready;
     if (use_compact_shard_argmax && !use_fused_lm_head_argmax)
@@ -465,10 +605,12 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
     sealInferenceTransactionGraph(graph, terminal);
     Qwen4ExpPredictorBuilder::declareNativeCaptureWave(graph, context, invocation, terminal);
 #ifdef HAVE_CUDA
-    if (device.is_cuda() && config_.moe.routed_expert_plan &&
-        (hasStationaryTensorShardTopology(*config_.moe.routed_expert_plan) ||
-         hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan) ||
-         lowered_mapped_ffn))
+    if (device.is_cuda() &&
+        ((!config_.tp_ctx || config_.tp_ctx->degree() == 1) ||
+         (config_.moe.routed_expert_plan &&
+          (hasStationaryTensorShardTopology(*config_.moe.routed_expert_plan) ||
+           hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan) ||
+           lowered_mapped_ffn))))
         graph.setExecutableMemoryClass(GPUGraphExecutableClass::BoundedFlatHelper);
 #endif
     return graph;

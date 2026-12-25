@@ -52,7 +52,7 @@ struct NativePackGroupScratch {
  * @param out Final root and immutable kernel geometry.
  */
 inline void initializeNativeWindowOutput(const NativeQuantisedFormatInfo& format,int n,int k,
-    CPUWeightStoragePlacement placement,CPUNativeQuantisedPackedWeights& out) {
+    CPUWeightStoragePlacement placement,CPUNativeQuantisedPackedWeights& out,uint8_t superblock_phase=0) {
     if(n<=0 || k<=0 || n>std::numeric_limits<int>::max()-63 || k>std::numeric_limits<int>::max()-31)
         throw std::invalid_argument("Native weight writer requires representable positive geometry");
     out.releaseSourcePayload();
@@ -61,6 +61,7 @@ inline void initializeNativeWindowOutput(const NativeQuantisedFormatInfo& format
     out.is_asymmetric=format.is_asymmetric;out.is_superblock=format.is_superblock;
     out.encoding=preparedEncodingForSource(format);out.data_stride=preparedDataStride(out.encoding,out.codebook_id);
     out.interleaved_block_stride=preparedInterleavedBlockStride(out.encoding,out.is_asymmetric,out.codebook_id);
+    out.superblock_phase=out.superblockCoded()?uint8_t(superblock_phase&7u):uint8_t{0};
     const auto chunks=size_t(out.N_padded/64),blocks=size_t(out.blocks_per_row);
     const size_t unit_bytes=size_t(out.interleaved_block_stride)+out.superblockHeaderBytes();
     if(blocks && chunks>std::numeric_limits<size_t>::max()/blocks/unit_bytes)
@@ -107,12 +108,15 @@ inline void appendNativeWeightGroups(const IINT8Unpackable& source,const NativeQ
     const int group_blocks=static_cast<int>(nativeQuantisedSourceBlockElements(format)/32u);
     const int cut_blocks=static_cast<int>(nativeQuantisedPreparedCutElements(format)/32u);
     const auto layout=NativePackGroupScratch::checked(format);
-    const int groups=blocks>0?1+(blocks-1)/group_blocks:0;
+    const int sb_begin=blocks>0?(source_kb/group_blocks):0;
+    const int sb_end=blocks>0?((source_kb+blocks-1)/group_blocks):-1;
+    const int groups=blocks>0?(sb_end-sb_begin+1):0;
     if(rows<=0 || blocks<=0 || source_row<0 || source_kb<0 || destination_row<0 || destination_kb<0 ||
         destination_row>out.N || rows>out.N-destination_row || destination_kb>out.blocks_per_row ||
         blocks>out.blocks_per_row-destination_kb || source_k<=0 ||
         source_kb>(source_k+31)/32 || blocks>(source_k+31)/32-source_kb ||
         source_kb%cut_blocks || destination_kb%cut_blocks ||
+        (out.superblockCoded() && (source_kb%group_blocks)!=((destination_kb+int(out.superblock_phase))%group_blocks)) ||
         size_t(rows)>std::numeric_limits<size_t>::max()/size_t(groups)/layout.bytes ||
         scratch.size()<size_t(rows)*groups*layout.bytes ||
         reinterpret_cast<uintptr_t>(scratch.data())%alignof(uint32_t))
@@ -124,9 +128,11 @@ inline void appendNativeWeightGroups(const IINT8Unpackable& source,const NativeQ
     for(int chunk=first_chunk;chunk<=last_chunk;++chunk)for(int group=0;group<groups;++group) {
         const int first=std::max(destination_row,chunk*64);
         const int end=std::min(destination_row+rows,(chunk+1)*64);
-        const int count=std::min(group_blocks,blocks-group*group_blocks);
-        const int input_first=source_kb+group*group_blocks;
-        const int output_first=destination_kb+group*group_blocks;
+        const int group_start=(sb_begin+group)*group_blocks;
+        const int input_first=std::max(source_kb,group_start);
+        const int input_end=std::min(source_kb+blocks,group_start+group_blocks);
+        const int count=input_end-input_first;
+        const int output_first=destination_kb+(input_first-source_kb);
         // A destination unit is first touched exactly when its original row0
         // arrives. Later partial windows preserve already-written sibling rows.
         if(first==chunk*64) {

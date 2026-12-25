@@ -674,13 +674,22 @@ namespace llaminar2
         const int pe_threads = config.omp_threads_per_rank > 0
                                    ? config.omp_threads_per_rank
                                    : std::max(1, topology.cores_per_socket);
+        // OpenMPI PE reservation counts physical cores, not SMT threads. When
+        // multiple ranks share the host and the user requests an SMT thread
+        // count above physical cores/rank, cap PE to the rank's physical share
+        // while keeping OMP_NUM_THREADS at the exact requested thread budget.
+        const int max_pe_per_rank =
+            (num_procs > 1 && topology.physical_cores > 0)
+                ? std::max(1, topology.physical_cores / num_procs)
+                : pe_threads;
+        const int mapped_pe_threads = std::min(pe_threads, max_pe_per_rank);
         const bool use_pe_mapping =
             config.hostfile.empty() &&
             config.bind_to_socket &&
             config.map_by_socket &&
-            pe_threads > 1;
+            mapped_pe_threads > 1;
         const bool pe_fits_socket =
-            pe_threads <= std::max(1, topology.cores_per_socket);
+            mapped_pe_threads <= std::max(1, topology.cores_per_socket);
 
         // Process binding. OpenMPI requires bind-to core when a mapping
         // requests multiple processing elements per rank; bind-to socket with
@@ -712,7 +721,7 @@ namespace llaminar2
             {
                 std::ostringstream mapping;
                 mapping << (pe_fits_socket ? "socket" : "slot")
-                        << ":PE=" << pe_threads;
+                        << ":PE=" << mapped_pe_threads;
                 cmd.push_back(mapping.str());
             }
             else

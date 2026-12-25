@@ -2263,7 +2263,7 @@
     //     SwiGLU + Q8_0 + A_sum (deletes 13.1MB/layer HBM traffic + Phase 7a + 1 barrier!)
     //   - Burst sA staging (1 vmcnt instead of 3) + 2-row interleaved v_dot4!
     // =========================================================================
-    template <bool ShortChunk, int GateUpCB>
+    template <bool ShortChunk, int GateUpCB, int DownCB = 0>
     __device__ __forceinline__ bool phase6bRoutedGateUpFast(
         const PrefillHCFFNInvocation &inv,
         PrefillHCFFNShared &smem,
@@ -2275,7 +2275,7 @@
         // Two-loop DualGU+HalfWave tail wins on large prefill chunks (ShortChunk == false, ~600 tiles, avg 10 rows/tile).
         // On ShortChunk (row_capacity <= 128), skewed real-LLM routing has many hot experts with rows = 5..16, so
         // keeping ShortChunk on 2-deep 2-row HalfWave gives optimal work-stealing with zero hot-expert regressions.
-        constexpr bool kUseTwoLoopDualGU = (!ShortChunk && (GateUpCB == 4 || GateUpCB == 5 || GateUpCB == 8 || GateUpCB == 12 || GateUpCB == 13 || GateUpCB == 14 || GateUpCB == 15 || GateUpCB == 19 || GateUpCB == 24));
+        constexpr bool kUseTwoLoopDualGU = (!ShortChunk && (GateUpCB == 4 || GateUpCB == 5 || GateUpCB == 7 || GateUpCB == 8 || GateUpCB == 12 || GateUpCB == 13 || GateUpCB == 14 || GateUpCB == 15 || GateUpCB == 19 || GateUpCB == 24));
         constexpr bool kUseIq2sLDS = (GateUpCB == 13 || GateUpCB == 14);
         constexpr int kGfx9KB = kUseIq2sLDS ? 4 : 8;
 #else
@@ -3520,11 +3520,7 @@
                                             const auto gpv = makeMoESlcBufferView(wgp);
                                             const auto upv = makeMoESlcBufferView(wup);
                                             gcur.p0 = slcBufLoadU4(gpv, next_off);
-                                            gcur.qh = slcBufLoadU32(gpv, next_off + 16u);
                                             ucur.p0 = slcBufLoadU4(upv, next_off);
-                                            ucur.qh = slcBufLoadU32(upv, next_off + 16u);
-                                            gcur.sc_mn = static_cast<std::uint32_t>(slcBufLoadU16(makeMoESlcBufferView(wgs), next_soff));
-                                            ucur.sc_mn = static_cast<std::uint32_t>(slcBufLoadU16(makeMoESlcBufferView(wus), next_soff));
                                         }
                                         else
                                         {
@@ -3634,6 +3630,17 @@
                                             }
                                         }
                                     });
+                                    if constexpr (GateUpCB == 7)
+                                    {
+                                        // Load next-kb Q5_K qh (same L1D line as prefetched p0) & sc_mn after wg/wu die (-4 VGPRs -> 0B spills!).
+                                        // Use loadSAddrU16Unaligned for 12-bit packed scales (byte offset is odd on 50% of columns).
+                                        const std::uint32_t next_off = (lin << 4u) + (lin << 2u);
+                                        const std::uint32_t next_soff = lin + (lin >> 1u);
+                                        gcur.qh = slcBufLoadU32(makeMoESlcBufferView(wgp), next_off + 16u);
+                                        ucur.qh = slcBufLoadU32(makeMoESlcBufferView(wup), next_off + 16u);
+                                        gcur.sc_mn = static_cast<std::uint32_t>(loadSAddrU16Unaligned(wgs, next_soff));
+                                        ucur.sc_mn = static_cast<std::uint32_t>(loadSAddrU16Unaligned(wus, next_soff));
+                                    }
                                 }
                                 else
                                 {
@@ -4157,7 +4164,7 @@
         if constexpr (ShortChunk && kFusedHalfWave && !kUseIq2sLDS)
         {
             const int tid_s = freshTid();
-            bool local_ok = (bpr == 80) && ((N & 31) == 0);
+            bool local_ok = (bpr == 80 || bpr == 64) && ((N & 31) == 0);
             if (local_ok)
             {
                 const auto *tiles_p = reinterpret_cast<const std::uint32_t *>(sb_const + inv.scratch_off[16]);
@@ -4201,8 +4208,9 @@
                 const int n_chunks = __builtin_amdgcn_readfirstlane(N >> 5);
                 const int total_work = __builtin_amdgcn_readfirstlane(num_tiles * n_chunks);
                 const std::uint32_t uN = __builtin_amdgcn_readfirstlane(static_cast<std::uint32_t>(N));
-                const int k_beg = __builtin_amdgcn_readfirstlane(wave * 20);
-                const int k_end = __builtin_amdgcn_readfirstlane(k_beg + 20);
+                const int k_seg = __builtin_amdgcn_readfirstlane(bpr >> 2);
+                const int k_beg = __builtin_amdgcn_readfirstlane(wave * k_seg);
+                const int k_end = __builtin_amdgcn_readfirstlane(k_beg + k_seg);
                 constexpr bool kCodedZ = kFastIsSBCodedCapable<GateUpCB>;
                 constexpr std::uint8_t kEffLay = kCodedZ ? static_cast<std::uint8_t>(0x80u) : static_cast<std::uint8_t>(0u);
 
@@ -5320,12 +5328,12 @@
             (!kFastIsDualSym<DownCB>) && (!kFastIsSBCodedCapable<DownCB> || DownCB == 7 || DownCB == 5);
         if constexpr (kDualOutCapable)
         {
-            const bool dual_ok = (bpr >= 1 && bpr <= kMoEKB && (N & 511) == 0 && inv.route_partials_internal_fp16 &&
+            const bool wide_bpr = (bpr > kMoEKB && bpr <= 16);
+            const bool dual_ok = (bpr >= 1 && bpr <= 16 && (N & 511) == 0 && inv.route_partials_internal_fp16 &&
                                   ((reinterpret_cast<std::uintptr_t>(inv.route_partials) & 15u) == 0u));
             if (dual_ok)
             {
-                // Multi-pass disjoint-LDS 2Col x TM16 Down (sA & sOutDual non-overlapping -> 0 store barriers,
-                // 2.5x fewer atomicAdd/sA reloads, cross-512-col weight prefetch, Q5_1/Q5_0/IQ4_NL/Q2_0, 0B spills!).
+                // Multi-pass disjoint-LDS 2Col x TM16 Down (bpr<=6) & 1-pass wide-LDS 2Col x TM16 Down (bpr=7..16, Fr=512).
                 if (num_tiles_16 <= 0) return;
                 {
                     constexpr bool kUseQ2Lds = (DownCB == 26);
@@ -5343,9 +5351,9 @@
                     constexpr bool kDnMetaNT = true; // Separate raw.sc_mn & raw.mn_raw -> zero fetch-time vmcnt(0) stall!
                     const int n_512 = __builtin_amdgcn_readfirstlane(N >> 9);
                     // Full-width symmetric 1-WI/tile (all 5x512=2560 cols) on long chunks with >=2 grid waves of tiles.
-                    // Short chunks (e.g. C2=83) keep 1-pass chunks so 512-col tiles fill the 3rd wave evenly.
+                    // Wide bpr (7..16) overlays comp_wide with sOutDual so each WI processes 1 pass (512 cols) cleanly.
                     const int passes_per_wi = __builtin_amdgcn_readfirstlane(
-                        (!ShortChunk && num_tiles_16 >= 360) ? n_512 : 1);
+                        (!wide_bpr && !ShortChunk && num_tiles_16 >= 360) ? n_512 : 1);
                     const int n_col_chunks = __builtin_amdgcn_readfirstlane((n_512 + passes_per_wi - 1) / passes_per_wi);
                     const int total_work = __builtin_amdgcn_readfirstlane(num_tiles_16 * n_col_chunks);
                     const std::uint32_t uN = __builtin_amdgcn_readfirstlane(static_cast<std::uint32_t>(N));
@@ -5405,11 +5413,13 @@
                         const bool dn_coded = kFastIsSBCodedCapable<DownCB> &&
                             (::llaminar2::nativeQuantisedLayoutRepresentation(w_lay) ==
                              ::llaminar2::NativeQuantisedMetadataRepresentation::SuperblockCoded);
-                        const std::uint32_t dn_sb_split = 8u - ::llaminar2::nativeQuantisedLayoutPhase(w_lay);
+                        const std::uint32_t dn_sb_phase = ::llaminar2::nativeQuantisedLayoutPhase(w_lay);
 
-                        // Division-free 2D staging: rows <= 16, bpr <= 6 < 8 -> (r_st << 3) | kb_st covers all <=96 blocks in tid0 < 128!
-                        const int r_st = tid0 >> 3;
-                        const int kb_st = tid0 & 7;
+                        // Division-free 2D staging:
+                        //   bpr <= 6:  (r_st << 3) | kb_st covers <= 96 blocks in tid0 < 128 into comp.
+                        //   bpr 7..16: (r_st << 4) | kb_st covers <= 256 blocks in tid0 < 256 into comp_wide.
+                        const int r_st = wide_bpr ? (tid0 >> 4) : (tid0 >> 3);
+                        const int kb_st = wide_bpr ? (tid0 & 15) : (tid0 & 7);
                         if (r_st < rows && kb_st < bpr)
                         {
                             std::size_t max_slots = static_cast<std::size_t>(inv.row_capacity) * inv.top_k;
@@ -5426,12 +5436,24 @@
                             const auto *act_sums = reinterpret_cast<const std::int32_t *>(b2 + 2u * gu_bytes + q8_bytes + sc_bytes);
                             const std::size_t alin = static_cast<std::size_t>(off + frow + r_st) * static_cast<std::size_t>(bpr) + static_cast<std::size_t>(kb_st);
                             const int4 *ap = reinterpret_cast<const int4 *>(act_q8 + alin * 32u);
-                            smem.moe_dn2.comp.sA[kb_st].a[r_st][0] = ap[0];
-                            smem.moe_dn2.comp.sA[kb_st].a[r_st][1] = ap[1];
-                            smem.moe_dn2.comp.sMeta[kb_st][r_st] = make_float2(
+                            const float2 mt_st = make_float2(
                                 act_scales[alin], kFastIsAsym<DownCB> ? static_cast<float>(act_sums[alin]) : 0.0f);
+                            // comp.sA and comp_wide.sA share offset 0 & MoEDn16SABlock stride!
+                            smem.moe_dn2.comp_wide.sA[kb_st].a[r_st][0] = ap[0];
+                            smem.moe_dn2.comp_wide.sA[kb_st].a[r_st][1] = ap[1];
+                            if (wide_bpr)
+                                smem.moe_dn2.comp_wide.sMeta[kb_st][r_st] = mt_st;
+                            else
+                                smem.moe_dn2.comp.sMeta[kb_st][r_st] = mt_st;
                         }
                         __syncthreads();
+                        const std::uint32_t sMeta_dual_f2_off = __builtin_amdgcn_readfirstlane(wide_bpr
+                            ? static_cast<std::uint32_t>(sizeof(smem.moe_dn2.comp_wide.sA) / (sizeof(float2)))
+                            : static_cast<std::uint32_t>(sizeof(smem.moe_dn2.comp.sA) / (sizeof(float2))));
+                        auto sMetaDualPtr = [&](int kb_i, int r_i) __attribute__((always_inline)) {
+                            return reinterpret_cast<const float2 *>(&smem.moe_dn2) +
+                                   (sMeta_dual_f2_off + static_cast<std::uint32_t>(kb_i * kMoETM + r_i));
+                        };
 
                         // Hoist PerBlock vs SuperblockCoded outside the pass/kb hot loop (identical to runColStream)
                         // with UniformLayout=false (w_lay is already wave-uniform via readfirstlane!) so LLVM constant-folds
@@ -5447,7 +5469,7 @@
                             // Wave-uniform scalar branch avoids duplicating the pass/kb loop (+0 SGPR spills!).
                             const bool cache_l2 = (Coded || DownCB == 6 || DownCB == 4 || DownCB == 19 || DownCB == 26)
                                 && (__builtin_amdgcn_readfirstlane(cnt) > kMoETM);
-                            constexpr bool kHotMetaNT = (!Coded && kFastIsAsym<DownCB>);
+                            constexpr bool kHotMetaNT = (!Coded && (kFastIsAsym<DownCB> || kFastIsDualSym<DownCB>));
                             constexpr bool kColdMetaNT = Coded ? true : kDnMetaNT;
                             FastWeightBlock<DownCB> wcur0{}, wcur1{};
                             // Keep Q5_K Coded scale words as uint16_t across the cache_l2 branch merge so LLVM
@@ -5547,8 +5569,8 @@
                                         int r_lim = rows;
                                         __asm__("" : "+s"(r_lim));
                                         auto runQ8Row = [&](int r_idx, float mx) __attribute__((always_inline)) {
-                                            const int4 a0 = smem.moe_dn2.comp.sA[kb].a[r_idx][0];
-                                            const int4 a1 = smem.moe_dn2.comp.sA[kb].a[r_idx][1];
+                                            const int4 a0 = smem.moe_dn2.comp_wide.sA[kb].a[r_idx][0];
+                                            const int4 a1 = smem.moe_dn2.comp_wide.sA[kb].a[r_idx][1];
                                             int32_t d0 = rocm_integer_contract::signedDot4(a0.x, wa0, 0);
                                             int32_t d1 = rocm_integer_contract::signedDot4(a0.x, wb0, 0);
                                             d0 = rocm_integer_contract::signedDot4(a0.y, wa1, d0); d1 = rocm_integer_contract::signedDot4(a0.y, wb1, d1);
@@ -5565,7 +5587,7 @@
                                             constexpr int r0 = P.value * 2;
                                             if (r_lim > r0)
                                             {
-                                                const float4 mt01 = *reinterpret_cast<const float4 *>(&smem.moe_dn2.comp.sMeta[kb][r0]);
+                                                const float4 mt01 = *reinterpret_cast<const float4 *>(sMetaDualPtr(kb, r0));
                                                 runQ8Row(r0, mt01.x);
                                                 if (r_lim > r0 + 1)
                                                     runQ8Row(r0 + 1, mt01.z);
@@ -5662,9 +5684,10 @@
                                                 sc0_u16 = slcBufLoadU16(sv, off_s0);
                                                 sc1_u16 = slcBufLoadU16(sv, off_s1);
                                             }
-                                            if (!has_nk || static_cast<std::uint32_t>(kb + 1) == dn_sb_split)
+                                            const std::uint32_t nxt_kb_ph = static_cast<std::uint32_t>(kb + 1) + dn_sb_phase;
+                                            if (!has_nk || (nxt_kb_ph & 7u) == 0u)
                                             {
-                                                const std::uint32_t sb_base = has_nk ? uN : 0u;
+                                                const std::uint32_t sb_base = has_nk ? ((nxt_kb_ph >> 3u) * uN) : 0u;
                                                 wcur0.mn_raw = cache_l2 ? loadFastSuperblockWord<DownCB, false>(wm, sb_base + pf_col)
                                                                         : loadFastSuperblockWord<DownCB, true>(wm, sb_base + pf_col);
                                                 wcur1.mn_raw = cache_l2 ? loadFastSuperblockWord<DownCB, false>(wm, sb_base + pf_col + 256u)
@@ -5685,8 +5708,8 @@
                                             return t;
                                         };
                                         auto runOneRow = [&](int r_idx, float mx, float my) __attribute__((always_inline)) {
-                                            const int4 a0 = smem.moe_dn2.comp.sA[kb].a[r_idx][0];
-                                            const int4 a1 = smem.moe_dn2.comp.sA[kb].a[r_idx][1];
+                                            const int4 a0 = smem.moe_dn2.comp_wide.sA[kb].a[r_idx][0];
+                                            const int4 a1 = smem.moe_dn2.comp_wide.sA[kb].a[r_idx][1];
                                             int32_t d0 = rocm_integer_contract::signedDot4(a0.x, wa[0], 0);
                                             int32_t d1 = rocm_integer_contract::signedDot4(a0.x, wb[0], 0);
                                             d0 = rocm_integer_contract::signedDot4(a0.y, wa[1], d0); d1 = rocm_integer_contract::signedDot4(a0.y, wb[1], d1);
@@ -5703,7 +5726,7 @@
                                             constexpr int r0 = P.value * 2;
                                             if (r_lim > r0)
                                             {
-                                                const float4 mt01 = *reinterpret_cast<const float4 *>(&smem.moe_dn2.comp.sMeta[kb][r0]);
+                                                const float4 mt01 = *reinterpret_cast<const float4 *>(sMetaDualPtr(kb, r0));
                                                 runOneRow(r0, mt01.x, mt01.y);
                                                 if (r_lim > r0 + 1)
                                                     runOneRow(r0 + 1, mt01.z, mt01.w);
@@ -5724,7 +5747,7 @@
                                     unpackFastWeightBlock<DownCB, false, Coded, kUseQ2Lds, kDnMetaNT, false, false>(
                                         wcur1, wb, scb, mnb, wm, fixed_lay, colA + 256u, static_cast<std::uint32_t>(kb), uN,
                                         Coded, sb1_cur, q2_lut_p, nullptr, nullptr, 0.0f, 0.0f);
-                                    if constexpr (kFastIsAsym<DownCB>)
+                                    if constexpr (kFastIsAsym<DownCB> || kFastIsDualSym<DownCB>)
                                         __asm__ volatile("" : "+v"(wa[0]), "+v"(wa[1]), "+v"(wa[2]), "+v"(wa[3]),
                                                               "+v"(wa[4]), "+v"(wa[5]), "+v"(wa[6]), "+v"(wa[7]), "+v"(sca), "+v"(mna),
                                                               "+v"(wb[0]), "+v"(wb[1]), "+v"(wb[2]), "+v"(wb[3]),
@@ -5752,9 +5775,10 @@
                                         }
                                         if constexpr (Coded)
                                         {
-                                            if (!has_nk || static_cast<std::uint32_t>(kb + 1) == dn_sb_split)
+                                            const std::uint32_t nxt_kb_ph = static_cast<std::uint32_t>(kb + 1) + dn_sb_phase;
+                                            if (!has_nk || (nxt_kb_ph & 7u) == 0u)
                                             {
-                                                const std::uint32_t sb_base = has_nk ? uN : 0u;
+                                                const std::uint32_t sb_base = has_nk ? ((nxt_kb_ph >> 3u) * uN) : 0u;
                                                 wcur0.mn_raw = cache_l2 ? loadFastSuperblockWord<DownCB, false>(wm, sb_base + pf_col)
                                                                         : loadFastSuperblockWord<DownCB, true>(wm, sb_base + pf_col);
                                                 wcur1.mn_raw = cache_l2 ? loadFastSuperblockWord<DownCB, false>(wm, sb_base + pf_col + 256u)
@@ -5770,8 +5794,8 @@
                                     if constexpr (DownCB == 4 || DownCB == 26 || DownCB == 19)
                                     {
                                         auto runDnRow = [&](int r_idx, float mx) __attribute__((always_inline)) {
-                                            const int4 a0 = smem.moe_dn2.comp.sA[kb].a[r_idx][0];
-                                            const int4 a1 = smem.moe_dn2.comp.sA[kb].a[r_idx][1];
+                                            const int4 a0 = smem.moe_dn2.comp_wide.sA[kb].a[r_idx][0];
+                                            const int4 a1 = smem.moe_dn2.comp_wide.sA[kb].a[r_idx][1];
                                             int32_t d0 = rocm_integer_contract::signedDot4(a0.x, wa[0], 0);
                                             int32_t d1 = rocm_integer_contract::signedDot4(a0.x, wb[0], 0);
                                             d0 = rocm_integer_contract::signedDot4(a0.y, wa[1], d0); d1 = rocm_integer_contract::signedDot4(a0.y, wb[1], d1);
@@ -5800,7 +5824,7 @@
                                             constexpr int r0 = P.value * 2;
                                             if (r_lim > r0)
                                             {
-                                                const float4 mt01 = *reinterpret_cast<const float4 *>(&smem.moe_dn2.comp.sMeta[kb][r0]);
+                                                const float4 mt01 = *reinterpret_cast<const float4 *>(sMetaDualPtr(kb, r0));
                                                 runDnRow(r0, mt01.x);
                                                 if (r_lim > r0 + 1)
                                                     runDnRow(r0 + 1, mt01.z);
@@ -5813,34 +5837,52 @@
                                             constexpr int r = R.value;
                                             if (r_lim > r)
                                             {
-                                                const int4 a0 = smem.moe_dn2.comp.sA[kb].a[r][0];
-                                                const int4 a1 = smem.moe_dn2.comp.sA[kb].a[r][1];
-                                                const float2 mt = smem.moe_dn2.comp.sMeta[kb][r];
+                                                const int4 a0 = smem.moe_dn2.comp_wide.sA[kb].a[r][0];
+                                                const int4 a1 = smem.moe_dn2.comp_wide.sA[kb].a[r][1];
+                                                const float2 mt = *sMetaDualPtr(kb, r);
                                                 int32_t d0 = rocm_integer_contract::signedDot4(a0.x, wa[0], 0);
                                                 int32_t d1 = rocm_integer_contract::signedDot4(a0.x, wb[0], 0);
                                                 d0 = rocm_integer_contract::signedDot4(a0.y, wa[1], d0); d1 = rocm_integer_contract::signedDot4(a0.y, wb[1], d1);
                                                 d0 = rocm_integer_contract::signedDot4(a0.z, wa[2], d0); d1 = rocm_integer_contract::signedDot4(a0.z, wb[2], d1);
                                                 d0 = rocm_integer_contract::signedDot4(a0.w, wa[3], d0); d1 = rocm_integer_contract::signedDot4(a0.w, wb[3], d1);
-                                                d0 = rocm_integer_contract::signedDot4(a1.x, wa[4], d0); d1 = rocm_integer_contract::signedDot4(a1.x, wb[4], d1);
-                                                d0 = rocm_integer_contract::signedDot4(a1.y, wa[5], d0); d1 = rocm_integer_contract::signedDot4(a1.y, wb[5], d1);
-                                                d0 = rocm_integer_contract::signedDot4(a1.z, wa[6], d0); d1 = rocm_integer_contract::signedDot4(a1.z, wb[6], d1);
-                                                d0 = rocm_integer_contract::signedDot4(a1.w, wa[7], d0); d1 = rocm_integer_contract::signedDot4(a1.w, wb[7], d1);
-                                                if constexpr (!kFastIsAsym<DownCB>)
+                                                if constexpr (kFastIsDualSym<DownCB>)
                                                 {
+                                                    int32_t h0 = rocm_integer_contract::signedDot4(a1.x, wa[4], 0);
+                                                    int32_t h1 = rocm_integer_contract::signedDot4(a1.x, wb[4], 0);
+                                                    h0 = rocm_integer_contract::signedDot4(a1.y, wa[5], h0); h1 = rocm_integer_contract::signedDot4(a1.y, wb[5], h1);
+                                                    h0 = rocm_integer_contract::signedDot4(a1.z, wa[6], h0); h1 = rocm_integer_contract::signedDot4(a1.z, wb[6], h1);
+                                                    h0 = rocm_integer_contract::signedDot4(a1.w, wa[7], h0); h1 = rocm_integer_contract::signedDot4(a1.w, wb[7], h1);
                                                     acc0[r] = fmaf(mt.x * sca, static_cast<float>(d0), acc0[r]);
                                                     acc1[r] = fmaf(mt.x * scb, static_cast<float>(d1), acc1[r]);
+                                                    acc0[r] = fmaf(mt.x * mna, static_cast<float>(h0), acc0[r]);
+                                                    acc1[r] = fmaf(mt.x * mnb, static_cast<float>(h1), acc1[r]);
                                                 }
                                                 else
                                                 {
-                                                    acc0[r] = fmaf(mt.x, fmaf(sca, static_cast<float>(d0), mna * mt.y), acc0[r]);
-                                                    acc1[r] = fmaf(mt.x, fmaf(scb, static_cast<float>(d1), mnb * mt.y), acc1[r]);
+                                                    d0 = rocm_integer_contract::signedDot4(a1.x, wa[4], d0); d1 = rocm_integer_contract::signedDot4(a1.x, wb[4], d1);
+                                                    d0 = rocm_integer_contract::signedDot4(a1.y, wa[5], d0); d1 = rocm_integer_contract::signedDot4(a1.y, wb[5], d1);
+                                                    d0 = rocm_integer_contract::signedDot4(a1.z, wa[6], d0); d1 = rocm_integer_contract::signedDot4(a1.z, wb[6], d1);
+                                                    d0 = rocm_integer_contract::signedDot4(a1.w, wa[7], d0); d1 = rocm_integer_contract::signedDot4(a1.w, wb[7], d1);
+                                                    if constexpr (!kFastIsAsym<DownCB>)
+                                                    {
+                                                        acc0[r] = fmaf(mt.x * sca, static_cast<float>(d0), acc0[r]);
+                                                        acc1[r] = fmaf(mt.x * scb, static_cast<float>(d1), acc1[r]);
+                                                    }
+                                                    else
+                                                    {
+                                                        acc0[r] = fmaf(mt.x, fmaf(sca, static_cast<float>(d0), mna * mt.y), acc0[r]);
+                                                        acc1[r] = fmaf(mt.x, fmaf(scb, static_cast<float>(d1), mnb * mt.y), acc1[r]);
+                                                    }
                                                 }
                                             }
                                         });
                                     }
                                 }
 
-                                // Disjoint sOutDual is strictly per-wave -> ZERO __syncthreads() between 512-col passes!
+                                // Disjoint sOutDual is strictly per-wave for bpr<=6 -> ZERO __syncthreads() between 512-col passes!
+                                // Wide bpr (7..16) overlays comp_wide with sOutDual (1 pass/WI) -> 1 __syncthreads() before writing sOutDual.
+                                if (wide_bpr)
+                                    __syncthreads();
                                 using u32x4 = std::uint32_t __attribute__((ext_vector_type(4)));
                                 const int st_tid = freshTid();
                                 const int wv = st_tid >> 6;
@@ -5966,7 +6008,7 @@
                 if (desc.codebook_id != DownCB) __builtin_trap();
 #if defined(__GFX9__)
                 // DualOut handles both PerBlock & SuperblockCoded on all kDualOutCapable codebooks (incl. Q4_K/Q5_K)
-                // for all bpr=1..6; non-DualOut codebooks use runColStream. On wide-block Q6_K/IQ4_XS (always
+                // for all bpr=1..16; non-DualOut codebooks use runColStream. On wide-block Q6_K/IQ4_XS (always
                 // SuperblockCoded in GGUF), instantiating only Coded=true in runColStream keeps SGPR spill lanes <= 128
                 // (2 spill VGPRs -> 0B spills on gfx906); rare PerBlock Q6_K/IQ4_XS uses the general 1Col loop below.
                 constexpr bool kUseRunColStreamPath = (!kDualOutCapable);
@@ -5977,6 +6019,7 @@
                       ::llaminar2::NativeQuantisedMetadataRepresentation::SuperblockCoded));
 #else
                 constexpr bool kUseRunColStreamPath = true;
+                constexpr bool kRcsCodedOnly = false;
                 const bool use_rcs = (bpr >= 1 && bpr <= kMoEKB);
 #endif
                 if (use_rcs)
@@ -5992,7 +6035,6 @@
                     const bool dn_coded = kFastIsSBCodedCapable<DownCB> &&
                         (::llaminar2::nativeQuantisedLayoutRepresentation(w_lay) ==
                          ::llaminar2::NativeQuantisedMetadataRepresentation::SuperblockCoded);
-                    const std::uint32_t dn_sb_split = 8u - ::llaminar2::nativeQuantisedLayoutPhase(w_lay);
                     FastWeightBlock<DownCB> wcur{};
                     std::uint32_t sb_cur = 0u;
                     {
@@ -6031,6 +6073,7 @@
                     // each compile to 100% branch-free saddr global_load ISA with zero 64-bit vaddr fallback!
                     auto runColStream = [&]<bool Coded>() __attribute__((always_inline)) {
                         const std::uint8_t fixed_lay = Coded ? static_cast<std::uint8_t>(w_lay | 0x80u) : static_cast<std::uint8_t>(0u);
+                        const std::uint32_t dn_sb_split = 8u - ::llaminar2::nativeQuantisedLayoutPhase(w_lay);
                         #pragma unroll 1
                         for (int col0 = col_start; col0 < col_end; col0 += kThreads)
                         {
@@ -6287,7 +6330,6 @@
                             }
                         }
                     };
-#if defined(__GFX9__)
                     if constexpr (kRcsCodedOnly)
                     {
                         runColStream.template operator()<true>();
@@ -6303,19 +6345,6 @@
                     {
                         runColStream.template operator()<false>();
                     }
-#else
-                    if constexpr (kFastIsSBCodedCapable<DownCB>)
-                    {
-                        if (dn_coded)
-                            runColStream.template operator()<true>();
-                        else
-                            runColStream.template operator()<false>();
-                    }
-                    else
-                    {
-                        runColStream.template operator()<false>();
-                    }
-#endif
                     __syncthreads();
                     }
                 }

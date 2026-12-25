@@ -123,6 +123,10 @@ namespace llaminar2::rocm::grouped_verifier_qsa
         std::uint64_t *retained_copied_bytes = nullptr;
         qwen4exp::QwenSparseWorkCounterRow retain_work_counters{};
 
+        // Optional fused M=1 ProvenNoRanking indexer (pool block + identity selection in Phase 5)
+        bool has_no_ranking_indexer = false;
+        qwen4exp::QwenSparseIndexer no_ranking_indexer{};
+
         // Workspace scratch & IQ tables
         void *scratch = nullptr;
         std::size_t scratch_bytes = 0;
@@ -140,6 +144,17 @@ namespace llaminar2::rocm::grouped_verifier_qsa
         const float *fa_gate = nullptr; ///< [M, feature_dim]
         VerifierMatrixOperand wo{}; ///< [H, feature_dim]
         float *attn_proj_out = nullptr; ///< [M, H]
+        bool has_fused_attn_reduce = false; ///< Fused M=1 virtual-33 FP16 attention partition reduce in Phase 1.
+        const qwen4exp::QwenSparseAttentionPartial *fused_gpu_partials = nullptr;
+        const std::int32_t *fused_selected_count = nullptr;
+        qwen4exp::QwenSparseAttentionObservation *fused_observations = nullptr;
+        bool has_fused_commit_partial = false; ///< Fused M=1 QSA partial-key commit in Phase 1 (CTA kGrid-1).
+        const qwen4exp::QwenSparseReplay *fused_commit_replay = nullptr;
+        const float *fused_commit_prior_partial = nullptr;
+        const float *fused_commit_raw_keys = nullptr;
+        const std::int32_t *fused_commit_accepted_rows = nullptr;
+        float *fused_commit_partial_keys = nullptr;
+        qwen4exp::QwenSparseWorkCounterRow fused_commit_work_counters{};
         bool inline_out_peer_push_enabled = false; ///< Fused Mode-1 P==4 2560-float PeerPush AR on attn_proj_out (60th-CTA epilogue).
         PeerPushBinding inline_out_peer_push{};
         void *scratch = nullptr;

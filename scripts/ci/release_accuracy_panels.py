@@ -32,11 +32,27 @@ from production_artifacts import digest, validate_manifest, write_json
 
 SCHEMA = 'llaminar.release-accuracy-panel.v1'
 SCOPE = 'blessed_serving_serial_controls'
-# Required model identities, not a second topology or precision matrix.
+# Required RC blessed model identities, not a second topology or precision matrix.
 MODELS = {
     'Qwen3.8-27B-IQ4_XS.gguf': ('qwen38-dense', 'qwen35'),
     'Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf': ('qfn', 'qwen4exp'),
 }
+# Additional frozen-history panel models sharing the canonical FP64 scorer and qwen4exp reference.
+FROZEN_PANEL_MODELS = {
+    'Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf': ('qwen4-35b-a3b', 'qwen4exp'),
+    'Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf': ('qwen4-35b-a3b-iq4xs', 'qwen4exp'),
+    'Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf': ('qwen4-35b-a3b-q3kxl', 'qwen4exp'),
+    'Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf': ('qwen4-35b-a3b-iq3s', 'qwen4exp'),
+    'Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf': ('qwen4-35b-a3b-q5km', 'qwen4exp'),
+    'Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf': ('qwen4-35b-a3b-q5kxl', 'qwen4exp'),
+    'Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf': ('qwen4-35b-a3b-q6kxl', 'qwen4exp'),
+    'Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf': ('qwen4-35b-a3b-q8kxl', 'qwen4exp'),
+    'Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf': ('qwen4-35b-a3b-q80', 'qwen4exp'),
+}
+QWEN4EXP_FROZEN_WORKLOAD_SCHEMA = 'llaminar.qwen4exp-frozen-history.v1'
+QWEN4EXP_FROZEN_REFERENCE_SCHEMA = 'llaminar.qwen4exp-frozen-reference.v1'
+QWEN4EXP_FROZEN_OBSERVATION_SCHEMA = 'llaminar.qwen4exp-frozen-observation.v1'
+QWEN4EXP_FROZEN_SCORE_SCHEMA = 'llaminar.qwen4exp-frozen-score.v1'
 CSV_FIELDS = ['model', 'case', 'history', 'context_group', 'phase', 'decode_offset', 'prompt_tokens', 'logical_position',
               'kl_nats', 'top1_same', 'top5_overlap', 'total_variation', 'maximum_kl']
 
@@ -246,7 +262,7 @@ def references(row: dict, authored: dict, root: Path) -> tuple[Path, dict]:
                 extra = []
                 if row['reference_family'] == 'qwen4exp':
                     from python.reference.generate_qwen4exp_pipeline_snapshots import reference_fields
-                    extra = reference_fields()
+                    extra = reference_fields(model)
                 write_metadata(directory, row['configuration']['model'], model, prompt, tokens,
                                depth, teachers, extra_metadata_lines=extra)
                 unchanged(pins)
@@ -476,8 +492,373 @@ def companion(args) -> int:
     return 0
 
 
+def _load_frozen_prompts(prompts_path: Path, include_boundaries: bool, max_cases: int | None) -> tuple[list[dict], int]:
+    """Load authored frozen-history prompts from qfn_accuracy_prompts.json or release_accuracy_prompts.json."""
+    defn = json.loads(prompts_path.read_text())
+    if defn.get('schema') == 'llaminar.release-accuracy-prompts.v1':
+        base = json.loads((prompts_path.parent / defn['base_panel']).read_text())
+        default_depth = int(base['decode_steps'])
+        cases = [dict(c) for c in base['cases']]
+        if include_boundaries:
+            ctx_text = defn['context_text'] * int(defn['context_repetitions'])
+            for c in defn['context_cases']:
+                cases.append(dict(c, prompt=ctx_text))
+    elif defn.get('schema') == 'llaminar.qfn-accuracy-prompts.v1':
+        default_depth = int(defn['decode_steps'])
+        cases = [dict(c) for c in defn['cases']]
+    else:
+        raise ValueError(f'Unsupported prompts schema in {prompts_path}')
+    if max_cases is not None:
+        cases = cases[:max_cases]
+    return cases, default_depth
+
+
+def collect_frozen(args) -> dict:
+    """Collect independent CPU/FP32 exact-GGUF golden reference logits for a qwen4exp model (e.g., Qwen4-35B-A3B).
+
+    Consumes incremental cached prefill + D teacher-forced decode steps, validates
+    zero NaNs/Infs and complete full-vocabulary FP32 banks, retires the reference
+    model cleanly, and publishes workload.json (llaminar.qwen4exp-frozen-history.v1)
+    and reference/reference.json for native llaminar_model_kld_canary certification.
+    """
+    import numpy as np
+    import torch
+    from model_kld_corpus import identity
+    from python.reference import create_reference_model
+    from python.reference.qwen4exp import Qwen4ExpCache
+
+    torch.set_num_threads(args.threads)
+    torch.set_num_interop_threads(1)
+    model_path = Path(args.model).resolve(strict=True)
+    out_dir = Path(args.output).resolve()
+    ref_dir = out_dir / 'reference'
+    if out_dir.exists() and not args.resume:
+        raise FileExistsError(f'Output directory must be fresh (or pass --resume): {out_dir}')
+    ref_dir.mkdir(parents=True, exist_ok=True)
+
+    model_key = args.model_key or FROZEN_PANEL_MODELS.get(model_path.name, ('qwen4exp', 'qwen4exp'))[0]
+    ref = create_reference_model('qwen4exp', str(model_path), cache_bytes=args.cache_mb * 1024 * 1024)
+    try:
+        vocab = int(ref.vocab_size)
+        raw_cases, default_depth = _load_frozen_prompts(Path(args.prompts), args.include_boundaries, args.max_cases)
+        decode_rows_override = args.decode_rows
+        authored_cases = []
+        seen_prompts = set()
+        for c in raw_cases:
+            ids = list(ref.tokenizer(c['prompt'], add_special_tokens=False)['input_ids'])
+            if 'context_tokens' in c:
+                ids = ids[:int(c['context_tokens'])]
+                if len(ids) != int(c['context_tokens']):
+                    raise ValueError(f"Prompt {c['name']} could not supply {c['context_tokens']} tokens")
+            if not ids:
+                raise ValueError(f"Prompt {c['name']} tokenized to empty sequence")
+            if tuple(ids) in seen_prompts:
+                raise ValueError(f"Duplicate tokenized prompt in frozen panel: {c['name']}")
+            seen_prompts.add(tuple(ids))
+            authored_cases.append({
+                'id': c['name'],
+                'context_group': c['group'],
+                'prompt': c['prompt'],
+                'prompt_ids': [int(t) for t in ids],
+                'decode_rows': int(decode_rows_override if decode_rows_override is not None else c.get('decode_rows', default_depth)),
+            })
+
+        checkpoint_path = ref_dir / 'checkpoint.json'
+        completed = {}
+        if args.resume and checkpoint_path.is_file():
+            ckpt = json.loads(checkpoint_path.read_text())
+            if ckpt.get('model') == str(model_path) and ckpt.get('vocabulary') == vocab:
+                for entry in ckpt.get('cases', []):
+                    bank_file = Path(entry['ref']['logits_file'])
+                    expected_bytes = (1 + entry['workload']['decode_rows']) * vocab * 4
+                    if bank_file.is_file() and bank_file.stat().st_size == expected_bytes:
+                        completed[entry['workload']['id']] = entry
+
+        workload_cases, ref_cases = [], []
+        for idx, case in enumerate(authored_cases):
+            cid = case['id']
+            prompt_ids = case['prompt_ids']
+            decode_rows = case['decode_rows']
+            if cid in completed and completed[cid]['workload']['prompt_ids'] == prompt_ids and completed[cid]['workload']['decode_rows'] == decode_rows:
+                workload_cases.append(completed[cid]['workload'])
+                ref_cases.append(completed[cid]['ref'])
+                print(f'[{model_key}-kld collect] ({idx + 1}/{len(authored_cases)}) {cid}: resumed from checkpoint', flush=True)
+                continue
+
+            print(f'[{model_key}-kld collect] ({idx + 1}/{len(authored_cases)}) {cid}: '
+                  f'prompt={len(prompt_ids)} tok, decode_rows={decode_rows}', flush=True)
+            cache = Qwen4ExpCache()
+            rows_f32 = []
+            teachers = []
+            top5_preview = []
+            with torch.no_grad():
+                out = ref.forward(prompt_ids, capture_stages=[], clear_snapshots=True,
+                                  past_key_values=cache, use_cache=True)
+                cache = out['past_key_values']
+                pf_logits = np.asarray(out['logits'][0, -1], dtype=np.float32)
+                if pf_logits.shape != (vocab,) or not np.isfinite(pf_logits).all():
+                    raise ValueError(f'Nonfinite or malformed prefill reference logits for {cid}')
+                rows_f32.append(pf_logits.copy())
+                next_tok = int(np.argmax(pf_logits))
+                teachers.append(next_tok)
+                top5_ids = np.argsort(-pf_logits)[:5].tolist()
+                top5_preview.append([ref.tokenizer.decode([t]) for t in top5_ids])
+                for step in range(decode_rows):
+                    out = ref.forward([next_tok], capture_stages=[], clear_snapshots=True,
+                                      past_key_values=cache, use_cache=True)
+                    cache = out['past_key_values']
+                    d_logits = np.asarray(out['logits'][0, -1], dtype=np.float32)
+                    if d_logits.shape != (vocab,) or not np.isfinite(d_logits).all():
+                        raise ValueError(f'Nonfinite or malformed decode step {step} reference logits for {cid}')
+                    rows_f32.append(d_logits.copy())
+                    next_tok = int(np.argmax(d_logits))
+                    teachers.append(next_tok)
+
+            bank = np.stack(rows_f32, axis=0).astype('<f4', copy=False)
+            if bank.shape != (1 + decode_rows, vocab):
+                raise ValueError(f'Unexpected reference bank shape for {cid}: {bank.shape}')
+            bank_path = ref_dir / f'{cid}.f32'
+            bank.tofile(bank_path)
+            decoded_cont = ref.tokenizer.decode(teachers)
+            print(f'  -> prefill top5={top5_preview[0]} | greedy_cont={decoded_cont!r}', flush=True)
+
+            wl_entry = {
+                'id': cid,
+                'context_group': case['context_group'],
+                'prompt_ids': prompt_ids,
+                'continuation_ids': teachers,
+                'decode_rows': decode_rows,
+            }
+            ref_entry = {
+                'id': cid,
+                'context_group': case['context_group'],
+                'rows': int(bank.shape[0]),
+                'vocabulary': vocab,
+                'logits_file': str(bank_path),
+                'logits_sha256': sha(bank_path),
+                'prefill_top5_tokens': top5_preview[0],
+                'greedy_continuation_text': decoded_cont,
+            }
+            workload_cases.append(wl_entry)
+            ref_cases.append(ref_entry)
+            completed[cid] = {'workload': wl_entry, 'ref': ref_entry}
+            write_json(checkpoint_path, {
+                'model': str(model_path), 'vocabulary': vocab,
+                'cases': [completed[c['id']] for c in authored_cases if c['id'] in completed],
+            })
+        geometry = {
+            'architecture': 'qwen4exp',
+            'main_layers': int(ref.main_layers),
+            'predictor_layers': int(ref.predictor_layers),
+            'embedding_length': int(ref.width),
+            'residual_width': int(ref.width * ref.branches),
+            'head_count': int(ref.head_count),
+            'kv_head_count': int(ref.kv_head_count),
+            'ssm_group_count': int(ref.ssm_group_count),
+            'ssm_dt_rank': int(ref.ssm_dt_rank),
+            'expert_count': int(ref.expert_count),
+            'expert_used_count': int(ref.expert_used_count),
+            'moe_intermediate_size': int(ref.moe_intermediate_size),
+            'vocab_size': vocab,
+        }
+    finally:
+        ref.close()
+
+    workload_doc = {
+        'schema': QWEN4EXP_FROZEN_WORKLOAD_SCHEMA,
+        'model_key': model_key,
+        'model': str(model_path),
+        'model_identity': identity(model_path),
+        'vocabulary': vocab,
+        'geometry': geometry,
+        'cases': workload_cases,
+    }
+    workload_path = out_dir / 'workload.json'
+    write_json(workload_path, workload_doc)
+    ref_doc = {
+        'schema': QWEN4EXP_FROZEN_REFERENCE_SCHEMA,
+        'model_key': model_key,
+        'model': str(model_path),
+        'model_identity': identity(model_path),
+        'vocabulary': vocab,
+        'geometry': geometry,
+        'threads': args.threads,
+        'execution': 'incremental_cached',
+        'reference_arithmetic': 'cpu_fp32',
+        'reference_owner_retired': True,
+        'complete': True,
+        'workload_sha256': sha(workload_path),
+        'cases': ref_cases,
+    }
+    write_json(ref_dir / 'reference.json', ref_doc)
+    print(f'[{model_key}-kld collect] Done: {len(ref_cases)} histories written to {out_dir}', flush=True)
+    return ref_doc
+
+
+def _load_f32_bank(path: Path, rows: int, vocab: int):
+    """Read and validate one complete FP32 full-vocabulary logit bank."""
+    import numpy as np
+    arr = np.fromfile(path, dtype='<f4')
+    if arr.size != rows * vocab:
+        raise ValueError(f'Logit bank {path} has {arr.size} floats, expected {rows * vocab}')
+    bank = arr.reshape(rows, vocab)
+    if not np.isfinite(bank).all():
+        raise ValueError(f'Nonfinite logits in bank {path}')
+    return bank
+
+
+def score_frozen(args) -> dict:
+    """Score native llaminar_model_kld_canary observation against CPU/FP32 golden reference in FP64.
+
+    Enforces complete row coverage, byte-identical per-history reset replay,
+    separate prefill and decode prompt-balanced aggregation (via summarize()),
+    and explicit mean/per-offset/single-row/tail/top-1/top-5 guards.
+    """
+    workload = json.loads(Path(args.workload).read_text())
+    reference = json.loads(Path(args.reference).read_text())
+    obs = json.loads(Path(args.observation).read_text())
+
+    if workload.get('schema') != QWEN4EXP_FROZEN_WORKLOAD_SCHEMA:
+        raise ValueError(f"Invalid workload schema: {workload.get('schema')}")
+    if reference.get('schema') != QWEN4EXP_FROZEN_REFERENCE_SCHEMA or not reference.get('complete') or not reference.get('reference_owner_retired'):
+        raise ValueError('Reference receipt is invalid, incomplete, or did not retire its owner')
+    if obs.get('schema') != QWEN4EXP_FROZEN_OBSERVATION_SCHEMA:
+        raise ValueError(f"Invalid observation schema: {obs.get('schema')}")
+    if not obs.get('complete') or not obs.get('native_retired') or not obs.get('reset_byte_equal'):
+        raise ValueError('Observation is incomplete, unretired, or failed byte-equal reset replay')
+
+    vocab = int(workload['vocabulary'])
+    if int(reference['vocabulary']) != vocab:
+        raise ValueError('Reference vocabulary mismatch')
+    model_key = workload.get('model_key', 'qwen4-35b-a3b')
+
+    obs_by_id = {c['history_id']: c for c in obs.get('cases', [])}
+    ref_by_id = {c['id']: c for c in reference.get('cases', [])}
+    reset_by_id = {c['history_id']: c for c in obs.get('reset_cases', [])}
+    expected_ids = [c['id'] for c in workload['cases']]
+    if set(obs_by_id) != set(expected_ids) or set(ref_by_id) != set(expected_ids):
+        raise ValueError('Observation or reference is missing/extra frozen histories')
+    if set(reset_by_id) != set(expected_ids) or any(not r.get('byte_equal') for r in reset_by_id.values()):
+        raise ValueError('Missing or non-byte-equal per-history reset replay record')
+
+    scored_rows = []
+    for case in workload['cases']:
+        cid = case['id']
+        decode_rows = int(case['decode_rows'])
+        total_rows = 1 + decode_rows
+        ref_path = Path(ref_by_id[cid]['logits_file'])
+        if 'logits_sha256' in ref_by_id[cid] and sha(ref_path) != ref_by_id[cid]['logits_sha256']:
+            raise ValueError(f'Reference logit bank changed after collection: {cid}')
+        ref_bank = _load_f32_bank(ref_path, total_rows, vocab)
+        cand_bank = _load_f32_bank(Path(obs_by_id[cid]['logits_file']), total_rows, vocab)
+        for row_idx in range(total_rows):
+            is_decode = row_idx > 0
+            offset = row_idx - 1 if is_decode else -1
+            m = full_vocabulary_metrics(ref_bank[row_idx], cand_bank[row_idx], vocabulary=vocab)
+            max_kl = args.decode_max_row_kl if is_decode else args.prefill_max_row_kl
+            scored_rows.append({
+                'model': model_key,
+                'case': args.topology,
+                'history': cid,
+                'context_group': case['context_group'],
+                'phase': 'decode' if is_decode else 'prefill',
+                'decode_offset': offset,
+                'prompt_tokens': len(case['prompt_ids']),
+                'logical_position': len(case['prompt_ids']) - 1 + row_idx,
+                'kl_nats': float(m['kl_nats']),
+                'top1_same': int(bool(m['top1_same'])),
+                'top5_overlap': float(m['top5_overlap']),
+                'total_variation': float(m['total_variation']),
+                'maximum_kl': float(max_kl),
+            })
+
+    summary = summarize(scored_rows)
+    prefill_rows = [r for r in scored_rows if r['phase'] == 'prefill']
+    decode_rows_list = [r for r in scored_rows if r['phase'] == 'decode']
+
+    def _phase_stats(phase_rows: list[dict], mean_limit: float, row_limit: float, tail_threshold: float, max_tail_frac: float, min_top1: float) -> dict:
+        by_hist = defaultdict(list)
+        for r in phase_rows:
+            by_hist[r['history']].append(r)
+        mean_kl = math.fsum(math.fsum(r['kl_nats'] for r in vs) / len(vs) for vs in by_hist.values()) / len(by_hist)
+        mean_tv = math.fsum(math.fsum(r['total_variation'] for r in vs) / len(vs) for vs in by_hist.values()) / len(by_hist)
+        mean_top1 = math.fsum(math.fsum(r['top1_same'] for r in vs) / len(vs) for vs in by_hist.values()) / len(by_hist)
+        mean_top5 = math.fsum(math.fsum(r['top5_overlap'] for r in vs) / len(vs) for vs in by_hist.values()) / len(by_hist)
+        worst_row = max(phase_rows, key=lambda r: r['kl_nats'])
+        tail_count = sum(1 for r in phase_rows if r['kl_nats'] > tail_threshold)
+        tail_fraction = tail_count / len(phase_rows)
+        checks = {
+            'mean_kl_ok': mean_kl < mean_limit,
+            'max_row_kl_ok': worst_row['kl_nats'] <= row_limit,
+            'tail_fraction_ok': tail_fraction <= max_tail_frac,
+            'top1_ok': mean_top1 >= min_top1,
+            'top5_ok': mean_top5 >= args.min_top5,
+        }
+        return {
+            'prompts': len(by_hist),
+            'rows': len(phase_rows),
+            'mean_kl_nats': mean_kl,
+            'mean_total_variation': mean_tv,
+            'mean_top1_same': mean_top1,
+            'mean_top5_overlap': mean_top5,
+            'max_row_kl_nats': worst_row['kl_nats'],
+            'worst_row': {'history': worst_row['history'], 'decode_offset': worst_row['decode_offset'], 'kl_nats': worst_row['kl_nats']},
+            'tail_threshold_nats': tail_threshold,
+            'tail_count': tail_count,
+            'tail_fraction': tail_fraction,
+            'limits': {'mean_kl_nats': mean_limit, 'max_row_kl_nats': row_limit,
+                       'max_tail_fraction': max_tail_frac, 'min_top1': min_top1, 'min_top5': args.min_top5},
+            'checks': checks,
+            'passed': all(checks.values()),
+        }
+
+    prefill_min_top1 = args.min_top1 if args.min_top1 is not None else args.prefill_min_top1
+    decode_min_top1 = args.min_top1 if args.min_top1 is not None else args.decode_min_top1
+    prefill_stats = _phase_stats(prefill_rows, args.prefill_max_mean_kl, args.prefill_max_row_kl,
+                                 args.tail_threshold_kl, args.max_tail_fraction, prefill_min_top1)
+    decode_stats = _phase_stats(decode_rows_list, args.decode_max_mean_kl, args.decode_max_row_kl,
+                                args.tail_threshold_kl, args.max_tail_fraction, decode_min_top1)
+    passed = prefill_stats['passed'] and decode_stats['passed'] and all(s['passed'] for s in summary)
+
+    score_doc = {
+        'schema': QWEN4EXP_FROZEN_SCORE_SCHEMA,
+        'model_key': model_key,
+        'topology': args.topology,
+        'model': workload['model'],
+        'vocabulary': vocab,
+        'histories': len(workload['cases']),
+        'reset_byte_equal': True,
+        'calibrated': False,
+        'passed': passed,
+        'actual_rank_plan': obs.get('actual_rank_plan'),
+        'prefill': prefill_stats,
+        'decode': decode_stats,
+        'summary': summary,
+        'rows': scored_rows,
+    }
+    if args.output:
+        out_path = Path(args.output)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        write_json(out_path, score_doc)
+        write_csv(out_path.with_suffix('.rows.csv'), CSV_FIELDS, scored_rows)
+        write_csv(out_path.with_suffix('.summary.csv'), list(summary[0]) if summary else ['model'], summary)
+
+    print(f"[{model_key} | {args.topology}] histories={len(workload['cases'])} vocab={vocab} "
+          f"reset_byte_equal=True passed={passed}")
+    print(f"  PREFILL: mean_kl={prefill_stats['mean_kl_nats']:.6e} max_row={prefill_stats['max_row_kl_nats']:.6e} "
+          f"top1={prefill_stats['mean_top1_same']*100:.2f}% top5={prefill_stats['mean_top5_overlap']*100:.2f}% "
+          f"tv={prefill_stats['mean_total_variation']:.6e} tail={prefill_stats['tail_fraction']*100:.1f}%")
+    print(f"  DECODE : mean_kl={decode_stats['mean_kl_nats']:.6e} max_row={decode_stats['max_row_kl_nats']:.6e} "
+          f"top1={decode_stats['mean_top1_same']*100:.2f}% top5={decode_stats['mean_top5_overlap']*100:.2f}% "
+          f"tv={decode_stats['mean_total_variation']:.6e} tail={decode_stats['tail_fraction']*100:.1f}%")
+    for s in summary:
+        print(f"    phase={s['phase']:7s} offset={str(s['decode_offset']):4s} group={s['context_group']} "
+              f"mean_kl={s['mean_kl_nats']:.6e} top1={s['mean_top1_same']*100:.2f}% top5={s['mean_top5_overlap']*100:.2f}%")
+    return score_doc
+
+
 def main(argv=None) -> int:
-    """Execute only inside the exact-source full-matrix installed test companion."""
+    """Execute only inside the exact-source full-matrix installed test companion or frozen-panel CLI."""
     parser = argparse.ArgumentParser(description=__doc__)
     operations = parser.add_subparsers(dest='operation', required=True)
     observer = operations.add_parser('run', help='observe in the exact installed full-matrix test companion')
@@ -495,10 +876,47 @@ def main(argv=None) -> int:
     for operation in (observer, controller):
         operation.add_argument('--cpu-isa', choices=('AVX512', 'AVX2'), required=True)
         operation.add_argument('--model-ramdisk-root', type=Path, required=True)
+
+    collector = operations.add_parser('collect-frozen', help='collect CPU/FP32 exact-GGUF golden reference for qwen4exp (Qwen4-35B-A3B)')
+    collector.add_argument('--model', type=Path, required=True)
+    collector.add_argument('--output', type=Path, required=True)
+    collector.add_argument('--prompts', type=Path, default=ROOT / 'scripts/ci/qfn_accuracy_prompts.json')
+    collector.add_argument('--model-key', default=None)
+    collector.add_argument('--include-boundaries', action='store_true')
+    collector.add_argument('--max-cases', type=int, default=None)
+    collector.add_argument('--decode-rows', type=int, default=None)
+    collector.add_argument('--threads', type=int, default=16)
+    collector.add_argument('--cache-mb', type=int, default=1024)
+    collector.add_argument('--resume', action='store_true')
+
+    scorer = operations.add_parser('score-frozen', help='score native llaminar_model_kld_canary observation against qwen4exp golden reference')
+    scorer.add_argument('--workload', type=Path, required=True)
+    scorer.add_argument('--reference', type=Path, required=True)
+    scorer.add_argument('--observation', type=Path, required=True)
+    scorer.add_argument('--topology', required=True)
+    scorer.add_argument('--output', type=Path, default=None)
+    scorer.add_argument('--prefill-max-mean-kl', type=float, default=0.05)
+    scorer.add_argument('--decode-max-mean-kl', type=float, default=0.10)
+    scorer.add_argument('--prefill-max-row-kl', type=float, default=1.0)
+    scorer.add_argument('--decode-max-row-kl', type=float, default=1.2)
+    scorer.add_argument('--tail-threshold-kl', type=float, default=0.25)
+    scorer.add_argument('--max-tail-fraction', type=float, default=0.10)
+    scorer.add_argument('--prefill-min-top1', type=float, default=0.75)
+    scorer.add_argument('--decode-min-top1', type=float, default=0.875)
+    scorer.add_argument('--min-top1', type=float, default=None)
+    scorer.add_argument('--min-top5', type=float, default=0.80)
+
     args = parser.parse_args(argv)
     sys.dont_write_bytecode = True
     os.environ['PYTHONDONTWRITEBYTECODE'] = '1'
-    return companion(args) if args.operation == 'companion' else (0 if run(args)['passed'] else 1)
+    if args.operation == 'companion':
+        return companion(args)
+    if args.operation == 'collect-frozen':
+        collect_frozen(args)
+        return 0
+    if args.operation == 'score-frozen':
+        return 0 if score_frozen(args)['passed'] else 1
+    return 0 if run(args)['passed'] else 1
 
 
 if __name__ == '__main__':

@@ -45,6 +45,7 @@ namespace llaminar2
         Qwen4ExpPrimitiveStage::BranchRMSNorm branch_norm;
         std::optional<GEMMStage::Params> injection;
         GEMMStage::Params hc_down;
+        std::optional<Qwen4ExpPrimitiveStage::ResidualDown> hc_activation;
         GEMMStage::Params hc_up;
         Qwen4ExpPrimitiveStage::ResidualRead read;
         bool iq4nl_hc_fast = false; ///< True for ROCm HCFFN ShardIQd when hc_down/hc_up use IQ4_NL.

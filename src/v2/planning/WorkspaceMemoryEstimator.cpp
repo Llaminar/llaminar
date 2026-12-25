@@ -322,10 +322,16 @@ WorkspaceRequirements exactMoEWorkspaceRequirements(
             const int verifier_rows = std::clamp(
                 geometry.mtp_target_query_rows > 0 ? geometry.mtp_target_query_rows : total_rows,
                 1, cuda::grouped_verifier::kMaxVerifierRows);
+            // Mapped GPU+CPU TieredOverlay prefill megakernels append 256 CTAs x 16 KiB
+            // (+ 64 B alignment) of per-CTA dispatch/route overlay scratch to the same
+            // `qfn_cuda_megakernel_scratch` bank (`kCUDAPrefillOverlayMaxCtas *
+            // kRegion1OverlayCtaScratchStrideBytes + 64u`).
+            constexpr std::size_t kCUDAPrefillOverlayTailBytes = 256u * 16384u + 64u;
             const std::size_t prefill_hc_bytes =
                 cuda::retained_prefill_hc_ffn::retainedCUDAPrefillHCFFNScratchBytes(
                     total_rows, profile.d_model, low_rank,
-                    profile.expert_count, profile.expert_used_count, routed_f, shared_f);
+                    profile.expert_count, profile.expert_used_count, routed_f, shared_f) +
+                kCUDAPrefillOverlayTailBytes;
             const std::size_t verifier_hc_bytes =
                 cuda::grouped_verifier_hc_ffn::groupedVerifierHCFFNScratchBytes(
                     verifier_rows, profile.d_model, low_rank,
@@ -367,9 +373,11 @@ WorkspaceRequirements exactMoEWorkspaceRequirements(
             });
             requirements.buffers.emplace_back(
                 "qfn_cuda_megakernel_scratch", overlaid_megakernel_bytes, 256, true);
-            // M1 RetainedCUDAGDN + RetainedCUDAQSAAttention retain compact ~64 KB banks.
+            // M1 RetainedCUDAGDN + RetainedCUDAQSAAttention + MappedOverlay ReturnFoldGate
+            // retain compact non-overlaid runtime banks (~1.2 MiB when --no-mtp omits the
+            // 4 MiB MTP shared-runtime envelope).
             requirements.buffers.emplace_back(
-                "qfn_cuda_retained_m1_scratch", 256u * 1024u, 256, true);
+                "qfn_cuda_retained_m1_scratch", 2u * 1024u * 1024u, 256, true);
             return requirements;
         }
 #endif

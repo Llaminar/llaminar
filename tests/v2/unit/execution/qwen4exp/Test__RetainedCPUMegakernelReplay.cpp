@@ -28,9 +28,25 @@
 #include <gtest/gtest.h>
 #include <omp.h>
 
+#include "backends/BackendManager.h"
 #include "collective/NativeCPUCollectiveProgram.h"
+#include "execution/compute_stages/stages/AttentionOutputGateStage.h"
+#include "execution/compute_stages/stages/FusedQKVGEMMStage.h"
+#include "execution/compute_stages/stages/GEMMStage.h"
+#include "execution/compute_stages/stages/KVCacheAppendStage.h"
+#include "execution/compute_stages/stages/QGateSplitStage.h"
 #include "execution/compute_stages/stages/RMSNormStage.h"
+#include "execution/compute_stages/stages/RoPEStage.h"
+#include "execution/compute_stages/stages/qwen4exp/Qwen4ExpHyperconnectionBuilder.h"
+#include "execution/compute_stages/stages/qwen4exp/Qwen4ExpSparseAttentionBuilder.h"
+#include "execution/compute_stages/stages/qwen4exp/RetainedCPUGroupedVerifierStages.h"
 #include "execution/global/GlobalOrchestrator.h"
+#include "execution/local_execution/device/DeviceContext.h"
+#include "execution/local_execution/device/DeviceWorkspaceManager.h"
+#include "execution/local_execution/graph/ComputeGraph.h"
+#include "execution/local_execution/graph/IGraphBuilder.h"
+#include "execution/qwen4exp/Qwen4ExpAuxiliaryState.h"
+#include "kernels/cpu/CPURingKVCache.h"
 #include "kernels/cpu/gdn/CPUFixedEpochGDN.h"
 #include "kernels/cpu/gdn/CPUGatedDeltaNet.h"
 #include "kernels/common/DeviceSwiGLUNumericalContract.h"
@@ -43,14 +59,22 @@
 #include "kernels/cpu/moe/CPUMoEKernel.h"
 #include "kernels/cpu/primitives/RMSNormPrimitives.h"
 #include "kernels/cpu/primitives/SwiGLUPrimitives.h"
+#include "kernels/cpu/primitives/VectorPrimitives.h"
+#include "kernels/cpu/qwen4exp/CPUHCCompactInject.h"
 #include "kernels/qwen4exp/Qwen4ExpKernels.h"
+#include "kernels/qwen4exp/QwenSparseAttention.h"
+#include "loaders/PreparedWeightStore.h"
 #include "mocks/MockRankOrchestrator.h"
+#include "models/GraphTypes.h"
 #include "models/qwen4exp/Qwen4ExpRetainedGDNPreAttentionPolicy.h"
 #include "tensors/FP16Utils.h"
 #include "tensors/SIMDHelpers.h"
 #include "tensors/TensorClasses.h"
+#include "utils/CPUPreparedStoreTestAdmission.h"
+#include "utils/MPIContext.h"
 #include "utils/NativeQuantisedTestPartialStorage.h"
 #include "utils/OpenMPUtils.h"
+#include "utils/PreparedWeightTestHarness.h"
 #include "utils/QuantizedVerifierFormats.h"
 
 #include <algorithm>
@@ -1607,16 +1631,18 @@ TEST(RetainedCPUMegakernelReplay, StageRunnerRegistryMTPDelegationContract)
     EXPECT_FALSE(mixed_reg.supportsMTPSpecStatePublicationAll());
 }
 
-/** @test Single-row CPU FP32 RMSNorm opts into RetainedTeam MasterSingle lane while M>1 stays None (ON14). */
+/** @test Small-batch CPU FP32 RMSNorm (M<=16) opts into RetainedTeam MasterSingle lane while M>16 stays None. */
 TEST(RetainedCPUMegakernelReplay, CPURetainedTeamModeStageContract)
 {
     constexpr size_t hidden = 256;
-    const auto vals = makeDeterministicFloats(4u * hidden, 61);
+    const auto vals = makeDeterministicFloats(17u * hidden, 61);
     const auto gamma_vals = makeDeterministicFloats(hidden, 62);
-    auto in1 = makeFP32Tensor(1u, hidden, vals);
+    auto in1 = makeFP32Tensor(1u, hidden, std::vector<float>(vals.begin(), vals.begin() + hidden));
     auto out1 = makeFP32Tensor(1u, hidden, std::vector<float>(hidden, 0.0f));
-    auto in4 = makeFP32Tensor(4u, hidden, vals);
+    auto in4 = makeFP32Tensor(4u, hidden, std::vector<float>(vals.begin(), vals.begin() + 4u * hidden));
     auto out4 = makeFP32Tensor(4u, hidden, std::vector<float>(4u * hidden, 0.0f));
+    auto in17 = makeFP32Tensor(17u, hidden, vals);
+    auto out17 = makeFP32Tensor(17u, hidden, std::vector<float>(17u * hidden, 0.0f));
     auto gamma = makeFP32Tensor(1u, hidden, gamma_vals);
 
     RMSNormStage::Params p_m1;
@@ -1634,27 +1660,38 @@ TEST(RetainedCPUMegakernelReplay, CPURetainedTeamModeStageContract)
     p_m4.output = out4.get();
     p_m4.seq_len = 4;
     RMSNormStage stage_m4(p_m4);
-    EXPECT_EQ(stage_m4.cpuRetainedTeamMode(), IComputeStage::CPURetainedTeamMode::None);
+    EXPECT_EQ(stage_m4.cpuRetainedTeamMode(), IComputeStage::CPURetainedTeamMode::MasterSingle);
 
-    // Prepare & execute inside a single retained OpenMP team and verify exact match to standalone execute().
-    std::vector<float> ref_out(hidden, -99.0f);
+    RMSNormStage::Params p_m17 = p_m1;
+    p_m17.input = in17.get();
+    p_m17.output = out17.get();
+    p_m17.seq_len = 17;
+    RMSNormStage stage_m17(p_m17);
+    EXPECT_EQ(stage_m17.cpuRetainedTeamMode(), IComputeStage::CPURetainedTeamMode::None);
+
+    // Prepare & execute inside a single retained OpenMP team for M=1 and M=4 and verify bit-exact match.
+    std::vector<float> ref_out(4u * hidden, -99.0f);
     std::vector<float> eff_gamma(hidden);
     for (size_t i = 0; i < hidden; ++i) eff_gamma[i] = 1.0f + gamma_vals[i];
-    primitives::rmsnorm_fused_vectorized_row(in1->data(), eff_gamma.data(), ref_out.data(), hidden, 1e-6f);
+    for (size_t r = 0; r < 4u; ++r)
+        primitives::rmsnorm_fused_vectorized_row(
+            in4->data() + r * hidden, eff_gamma.data(), ref_out.data() + r * hidden, hidden, 1e-6f);
 
     llaminar::v2::ThreadCountGuard team(4);
     stage_m1.prepareForRetainedTeam(nullptr);
+    stage_m4.prepareForRetainedTeam(nullptr);
     std::atomic<bool> ok{true};
     auto body = [&]() {
         if (omp_get_thread_num() == 0)
         {
-            if (!stage_m1.execute(nullptr))
+            if (!stage_m1.execute(nullptr) || !stage_m4.execute(nullptr))
                 ok.store(false, std::memory_order_relaxed);
         }
     };
     OMP_LAYER_PARALLEL(body(););
     ASSERT_TRUE(ok.load());
     EXPECT_EQ(std::memcmp(out1->data(), ref_out.data(), hidden * sizeof(float)), 0);
+    EXPECT_EQ(std::memcmp(out4->data(), ref_out.data(), 4u * hidden * sizeof(float)), 0);
 }
 
 /**
@@ -1852,6 +1889,1462 @@ TEST(RetainedCPUMegakernelReplay, TwoTermQ8PrimaryReuseAndSharedFailureEpochBitE
                     &shared_failed_epoch, tag_ok2);
             });
             EXPECT_EQ(std::memcmp(ep_out.data(), ref_qkv_out.data(), n_qkv * sizeof(float)), 0);
+        }
+    }
+}
+
+/**
+ * @test Qwen4 CPU Wave 1-5: 16x16 L1d-blocked BF16/FP16 skinny GEMM and 4x2 FP32 router
+ *       primitives match exact single-row / scalar oracles across shapes and ISAs.
+ */
+TEST(RetainedCPUMegakernelReplay, Qwen4SkinnyBF16FP16AndFourRowRouterReplay)
+{
+    const auto isa = activeISALevel();
+    // 1. 4x2 FP32 router dot primitive matches exact per-row vec_dot across K={256, 2048}.
+    for (const int k : {256, 2048})
+    {
+        const auto a = makeDeterministicFloats(static_cast<size_t>(4 * k), 301 + k);
+        const auto b = makeDeterministicFloats(static_cast<size_t>(2 * k), 401 + k);
+        float out[8] = {};
+        primitives::vec_dot_four_rows_two_weights(
+            b.data(), b.data() + k, a.data(), k, static_cast<size_t>(k), out, 2u);
+        for (int r = 0; r < 4; ++r)
+        {
+            for (int w = 0; w < 2; ++w)
+            {
+                const float ref = primitives::vec_dot(a.data() + r * k, b.data() + w * k, k);
+                EXPECT_NEAR(out[r * 2 + w], ref, 1.0e-4f) << "k=" << k << " r=" << r << " w=" << w;
+            }
+        }
+    }
+
+    // 2. Generalized 16x16 L1d-blocked BF16/FP16 skinny GEMM vs exact dot_gpu_aligned_expert_one_row.
+    for (const int m : {1, 7, 19, 35})
+    {
+        for (const int n : {16, 128})
+        {
+            constexpr int k = 256;
+            const auto a = makeDeterministicFloats(static_cast<size_t>(m * k), 500 + m * 17 + n);
+            const auto wf = makeDeterministicFloats(static_cast<size_t>(n * k), 700 + m * 13 + n);
+            std::vector<uint16_t> w_bf16(wf.size()), w_fp16(wf.size());
+            for (size_t i = 0; i < wf.size(); ++i)
+            {
+                w_bf16[i] = simd::fp32_to_bf16(wf[i]);
+                w_fp16[i] = fp32_to_fp16(wf[i]);
+            }
+            std::vector<float> out_bf16(static_cast<size_t>(m * n), -1.0f);
+            std::vector<float> out_fp16(static_cast<size_t>(m * n), -1.0f);
+            ASSERT_TRUE(gemm::run_fp32xbf16_skinny_matmul(a.data(), w_bf16.data(), out_bf16.data(), m, n, k, true, 1.0f, 0.0f));
+            ASSERT_TRUE(gemm::run_fp32xfp16_skinny_matmul(a.data(), w_fp16.data(), out_fp16.data(), m, n, k, true, 1.0f, 0.0f));
+            for (int r = 0; r < m; ++r)
+            {
+                for (int c = 0; c < n; ++c)
+                {
+                    const float ref_bf = gemm::dot_gpu_aligned_expert_one_row<TensorType::BF16>(
+                        a.data() + static_cast<size_t>(r) * k, w_bf16.data(),
+                        static_cast<size_t>(c) * k, k, isa);
+                    const float ref_fp = gemm::dot_gpu_aligned_expert_one_row<TensorType::FP16>(
+                        a.data() + static_cast<size_t>(r) * k, w_fp16.data(),
+                        static_cast<size_t>(c) * k, k, isa);
+                    EXPECT_NEAR(out_bf16[static_cast<size_t>(r) * n + c], ref_bf, 2.0e-4f)
+                        << "BF16 m=" << m << " n=" << n << " r=" << r << " c=" << c;
+                    EXPECT_NEAR(out_fp16[static_cast<size_t>(r) * n + c], ref_fp, 2.0e-4f)
+                        << "FP16 m=" << m << " n=" << n << " r=" << r << " c=" << c;
+                }
+            }
+        }
+    }
+}
+
+/**
+ * @test Qwen4 CPU Wave 1-5: GroupedMoE indexed strip panels (Q4_K/Q5_K/Q6_K/Q8_0/IQ4_NL) and
+ *       M=1 EP=2 standalone split-K fused-fold + coalesced subchunk Down match exact 0-ULP oracle.
+ */
+TEST(RetainedCPUMegakernelReplay, Qwen4GroupedMoEIndexedPanelAndM1StandaloneSubchunkReplay)
+{
+    using Kernel = cpu::native_quantised::CPUNativeQuantisedGemmKernel;
+    using Desc = Kernel::BatchedPrequantizedProjectionDesc;
+    constexpr int hidden = 256;
+    constexpr int inter = 128;
+    constexpr int h_blocks = hidden / Q8_1Block::BLOCK_SIZE;
+    constexpr int i_blocks = inter / Q8_1Block::BLOCK_SIZE;
+    const auto policy = CPUProjectionNumericalPolicy::GPUAlignedExpert;
+
+    const auto &all_formats = quantizedMoEVerifierFormats();
+    for (size_t fi = 0; fi < all_formats.size(); ++fi)
+    {
+        const auto &fmt = all_formats[fi];
+        if (fmt.tensor_type != TensorType::Q4_K &&
+            fmt.tensor_type != TensorType::Q5_K &&
+            fmt.tensor_type != TensorType::Q6_K &&
+            fmt.tensor_type != TensorType::Q8_0 &&
+            fmt.tensor_type != TensorType::IQ4_NL)
+            continue;
+        SCOPED_TRACE(::testing::Message() << "fmt=" << fmt.label);
+        // Build 5 distinct experts to test E in {1, 3, 4, 5} M=1 EP=2 wave tails AND M=18 prefill strips.
+        constexpr size_t kMaxE = 5;
+        std::vector<std::unique_ptr<TensorBase>> wg, wu, wd;
+        std::vector<std::unique_ptr<Kernel>> kg, ku, kd;
+        for (size_t e = 0; e < kMaxE; ++e)
+        {
+            wg.push_back(fmt.create({static_cast<size_t>(inter), static_cast<size_t>(hidden)}, 9001u + static_cast<uint32_t>(fi * 31u + e * 3u)));
+            wu.push_back(fmt.create({static_cast<size_t>(inter), static_cast<size_t>(hidden)}, 9002u + static_cast<uint32_t>(fi * 31u + e * 3u)));
+            wd.push_back(fmt.create({static_cast<size_t>(hidden), static_cast<size_t>(inter)}, 9003u + static_cast<uint32_t>(fi * 31u + e * 3u)));
+            kg.push_back(std::make_unique<Kernel>(wg.back().get(), 0, -1, policy));
+            ku.push_back(std::make_unique<Kernel>(wu.back().get(), 0, -1, policy));
+            kd.push_back(std::make_unique<Kernel>(wd.back().get(), 0, -1, policy));
+            ASSERT_TRUE(kg.back()->isValid() && ku.back()->isValid() && kd.back()->isValid());
+        }
+
+        // (a) M=1 EP=2 standalone split-K + fused fold/SwiGLU + coalesced Down subchunks across E={1,3,4,5} & P={1,4,28}
+        const auto x_m1 = makeDeterministicFloats(hidden, 611);
+        std::vector<Q8_1Block> x_m1_q8(h_blocks);
+        for (int p = 0; p < h_blocks / 2; ++p)
+            cpu::native_quantised::quantizeTwoActivationBlocks(x_m1.data() + p * 64, x_m1_q8[p * 2], x_m1_q8[p * 2 + 1], policy);
+
+        for (const size_t n_exp : {size_t{1}, size_t{3}, size_t{4}, size_t{5}})
+        {
+            std::vector<float> ref_out(n_exp * hidden, -9.0f);
+            {
+                llaminar::v2::ThreadCountGuard single(1);
+                for (size_t e = 0; e < n_exp; ++e)
+                {
+                    std::vector<float> g_out(inter), u_out(inter), sw(inter);
+                    NativeQuantisedTestPartialStorage pg(kg[e]->packedWeights(), 1);
+                    NativeQuantisedTestPartialStorage pu(ku[e]->packedWeights(), 1);
+                    NativeQuantisedTestPartialStorage pd(kd[e]->packedWeights(), 1);
+                    runGemvOracle(kg[e]->packedWeights(), x_m1_q8.data(), g_out.data(), pg.span(), 1);
+                    runGemvOracle(ku[e]->packedWeights(), x_m1_q8.data(), u_out.data(), pu.span(), 1);
+                    primitives::compute_swiglu_gpu_aligned_expert_serial(g_out.data(), u_out.data(), sw.data(), inter);
+                    std::vector<Q8_1Block> sw_q8(i_blocks);
+                    for (int p = 0; p < i_blocks / 2; ++p)
+                        cpu::native_quantised::quantizeTwoActivationBlocks(sw.data() + p * 64, sw_q8[p * 2], sw_q8[p * 2 + 1], policy);
+                    runGemvOracle(kd[e]->packedWeights(), sw_q8.data(), ref_out.data() + e * hidden, pd.span(), 1);
+                }
+            }
+
+            for (const int threads : {1, 4, 28})
+            {
+                llaminar::v2::ThreadCountGuard team(threads);
+                std::vector<Desc> gu_descs(2 * n_exp);
+                std::vector<Desc> d_descs(n_exp);
+                std::vector<int> row_idx(n_exp, 0);
+                std::vector<float> g_buf(n_exp * inter), u_buf(n_exp * inter);
+                std::vector<Q8_1Block> act_q8(n_exp * i_blocks);
+                std::vector<float> got_out(n_exp * hidden, -7.0f);
+                for (size_t e = 0; e < n_exp; ++e)
+                {
+                    gu_descs[2 * e] = {.kernel = kg[e].get(), .input_q8 = x_m1_q8.data(), .output = g_buf.data() + e * inter, .rows = 1, .n = inter, .ldc = inter};
+                    gu_descs[2 * e + 1] = {.kernel = ku[e].get(), .input_q8 = x_m1_q8.data(), .output = u_buf.data() + e * inter, .rows = 1, .n = inter, .ldc = inter};
+                    d_descs[e] = {.kernel = kd[e].get(), .input_q8 = act_q8.data() + e * i_blocks, .output = got_out.data() + e * hidden, .rows = 1, .n = hidden, .ldc = hidden};
+                }
+                ASSERT_TRUE(Kernel::execute_moe_grouped_fused_ffn(
+                    gu_descs, x_m1_q8.data(), 1, h_blocks, row_idx,
+                    hidden, act_q8.data(), static_cast<int>(n_exp), inter, i_blocks, d_descs));
+                EXPECT_EQ(std::memcmp(got_out.data(), ref_out.data(), n_exp * hidden * sizeof(float)), 0)
+                    << "M=1 EP=2 mismatch n_exp=" << n_exp << " threads=" << threads;
+            }
+        }
+
+        // (b) Prefill indexed strip panel (18 rows on 2 experts -> exercises Q4_K/Q5_K/Q6_K/Q8_0/IQ4_NL panels)
+        constexpr int n_pf_rows = 18;
+        const auto x_pf = makeDeterministicFloats(static_cast<size_t>(n_pf_rows * hidden), 733);
+        std::vector<Q8_1Block> x_pf_q8(static_cast<size_t>(n_pf_rows * h_blocks));
+        for (int r = 0; r < n_pf_rows; ++r)
+            for (int p = 0; p < h_blocks / 2; ++p)
+                cpu::native_quantised::quantizeTwoActivationBlocks(
+                    x_pf.data() + static_cast<size_t>(r) * hidden + p * 64,
+                    x_pf_q8[static_cast<size_t>(r) * h_blocks + p * 2],
+                    x_pf_q8[static_cast<size_t>(r) * h_blocks + p * 2 + 1], policy);
+
+        std::vector<int> pf_idx = {0, 2, 5, 7, 9, 11, 13, 15, 17, 1, 3, 4, 6, 8, 10, 12, 14, 16};
+        std::vector<float> ref_pf(static_cast<size_t>(n_pf_rows * hidden), 0.0f);
+        {
+            llaminar::v2::ThreadCountGuard single(1);
+            for (int r = 0; r < n_pf_rows; ++r)
+            {
+                const size_t e = (r < 9) ? 0u : 1u;
+                const Q8_1Block *in_row = x_pf_q8.data() + static_cast<size_t>(pf_idx[static_cast<size_t>(r)]) * h_blocks;
+                std::vector<float> g_out(inter), u_out(inter), sw(inter);
+                NativeQuantisedTestPartialStorage pg(kg[e]->packedWeights(), 1);
+                NativeQuantisedTestPartialStorage pu(ku[e]->packedWeights(), 1);
+                NativeQuantisedTestPartialStorage pd(kd[e]->packedWeights(), 1);
+                runGemvOracle(kg[e]->packedWeights(), in_row, g_out.data(), pg.span(), 1);
+                runGemvOracle(ku[e]->packedWeights(), in_row, u_out.data(), pu.span(), 1);
+                primitives::compute_swiglu_gpu_aligned_expert_serial(g_out.data(), u_out.data(), sw.data(), inter);
+                std::vector<Q8_1Block> sw_q8(i_blocks);
+                for (int p = 0; p < i_blocks / 2; ++p)
+                    cpu::native_quantised::quantizeTwoActivationBlocks(sw.data() + p * 64, sw_q8[p * 2], sw_q8[p * 2 + 1], policy);
+                runGemvOracle(kd[e]->packedWeights(), sw_q8.data(), ref_pf.data() + static_cast<size_t>(r) * hidden, pd.span(), 1);
+            }
+        }
+        {
+            llaminar::v2::ThreadCountGuard team(8);
+            std::vector<float> g_buf(static_cast<size_t>(n_pf_rows * inter));
+            std::vector<float> u_buf(static_cast<size_t>(n_pf_rows * inter));
+            std::vector<Q8_1Block> act_q8(static_cast<size_t>(n_pf_rows * i_blocks));
+            std::vector<float> got_pf(static_cast<size_t>(n_pf_rows * hidden), -3.0f);
+            std::array<Desc, 4> gu_descs{{
+                {.kernel = kg[0].get(), .input_q8 = x_pf_q8.data(), .output = g_buf.data(), .rows = 9, .n = inter, .ldc = inter, .purpose = cpu::native_quantised::ProjectionRowsPurpose::Prefill},
+                {.kernel = ku[0].get(), .input_q8 = x_pf_q8.data(), .output = u_buf.data(), .rows = 9, .n = inter, .ldc = inter, .purpose = cpu::native_quantised::ProjectionRowsPurpose::Prefill},
+                {.kernel = kg[1].get(), .input_q8 = x_pf_q8.data(), .output = g_buf.data() + 9 * inter, .rows = 9, .n = inter, .ldc = inter, .purpose = cpu::native_quantised::ProjectionRowsPurpose::Prefill},
+                {.kernel = ku[1].get(), .input_q8 = x_pf_q8.data(), .output = u_buf.data() + 9 * inter, .rows = 9, .n = inter, .ldc = inter, .purpose = cpu::native_quantised::ProjectionRowsPurpose::Prefill},
+            }};
+            std::array<Desc, 2> d_descs{{
+                {.kernel = kd[0].get(), .input_q8 = act_q8.data(), .output = got_pf.data(), .rows = 9, .n = hidden, .ldc = hidden, .purpose = cpu::native_quantised::ProjectionRowsPurpose::Prefill},
+                {.kernel = kd[1].get(), .input_q8 = act_q8.data() + 9 * i_blocks, .output = got_pf.data() + 9 * hidden, .rows = 9, .n = hidden, .ldc = hidden, .purpose = cpu::native_quantised::ProjectionRowsPurpose::Prefill},
+            }};
+            ASSERT_TRUE(Kernel::execute_moe_grouped_fused_ffn(
+                gu_descs, x_pf_q8.data(), n_pf_rows, h_blocks, pf_idx,
+                hidden, act_q8.data(), n_pf_rows, inter, i_blocks, d_descs));
+            EXPECT_EQ(std::memcmp(got_pf.data(), ref_pf.data(), static_cast<size_t>(n_pf_rows * hidden) * sizeof(float)), 0)
+                << "Prefill indexed strip panel mismatch";
+        }
+    }
+}
+
+/**
+ * @test Qwen4 CPU Wave 2-5: 6-row direct Q8_0 prefill (including N=260 partial tail & K-par)
+ *       and coalesced halfchunk Q8_0 GEMV/TwoTermQ8 match exact serial oracles bit-for-bit.
+ */
+TEST(RetainedCPUMegakernelReplay, Qwen4CoalescedQ8HalfchunkAndSixRowDirectReplay)
+{
+    using Kernel = cpu::native_quantised::CPUNativeQuantisedGemmKernel;
+    constexpr int k = 1024;
+    constexpr int bpr = k / Q8_1Block::BLOCK_SIZE;
+    constexpr int m = 17;
+
+    for (const int n : {260, 512})
+    {
+        auto w = TestTensorFactory::createQ8_0Random({static_cast<size_t>(n), static_cast<size_t>(k)}, 8100u + static_cast<uint32_t>(n));
+        Kernel gemm(w.get(), 0, -1, CPUProjectionNumericalPolicy::BackendNative);
+        ASSERT_TRUE(gemm.isValid());
+        const auto &packed = gemm.packedWeights();
+
+        const auto x = makeDeterministicFloats(static_cast<size_t>(m * k), 8200 + n);
+        std::vector<Q8_1Block> x_q8(static_cast<size_t>(m * bpr));
+        for (int r = 0; r < m; ++r)
+            for (int p = 0; p < bpr / 2; ++p)
+                cpu::native_quantised::quantizeTwoActivationBlocks(
+                    x.data() + static_cast<size_t>(r) * k + p * 64,
+                    x_q8[static_cast<size_t>(r) * bpr + p * 2],
+                    x_q8[static_cast<size_t>(r) * bpr + p * 2 + 1],
+                    CPUProjectionNumericalPolicy::BackendNative);
+
+        std::vector<float> ref_out(static_cast<size_t>(m * n), -11.0f);
+        {
+            llaminar::v2::ThreadCountGuard single(1);
+            NativeQuantisedTestPartialStorage partials(packed, 1);
+            for (int r = 0; r < m; ++r)
+                runGemvOracle(packed, x_q8.data() + static_cast<size_t>(r) * bpr,
+                              ref_out.data() + static_cast<size_t>(r) * n, partials.span(), 1);
+        }
+
+        for (const int threads : {1, 8})
+        {
+            llaminar::v2::ThreadCountGuard team(threads);
+            std::vector<float> got_out(static_cast<size_t>(m * n), -5.0f);
+            NativeQuantisedTestPartialStorage partials(packed, m);
+            if (activeISALevel() == ISALevel::Scalar)
+            {
+                // Grouped TwoRowPairGrid/KPart verifier routes fail fast on Scalar ISA.
+                EXPECT_THROW(
+                    cpu::native_quantised::gemm_native_quantised_preq(
+                        packed, x_q8.data(), got_out.data(), partials.span(), m, n,
+                        cpu::native_quantised::ISAPath::AUTO,
+                        cpu::native_quantised::VerifierRowsPolicy::Auto,
+                        cpu::native_quantised::PrefillSchedulePolicy::TwoRowPairGrid),
+                    std::runtime_error);
+                continue;
+            }
+            cpu::native_quantised::gemm_native_quantised_preq(
+                packed, x_q8.data(), got_out.data(), partials.span(), m, n);
+            EXPECT_EQ(std::memcmp(got_out.data(), ref_out.data(), static_cast<size_t>(m * n) * sizeof(float)), 0)
+                << "6-row Q8_0 prefill mismatch n=" << n << " threads=" << threads;
+        }
+    }
+}
+
+/**
+ * @test Qwen4 CPU Wave 16-23: Compact skinny-N Q8_0 (N in {1..4}, K in {320, 2048, 8192},
+ *       covering 4-block VNNI groups AND trailing K-blocks) matches exact serial GEMV
+ *       with 0-ULP bit identity under both BackendNative and GPUAlignedExpert.
+ */
+TEST(RetainedCPUMegakernelReplay, CPUCompactQ8SmallNZeroUlpReplay)
+{
+    using Kernel = cpu::native_quantised::CPUNativeQuantisedGemmKernel;
+    using Compact = cpu::qwen4exp::CPUCompactQ8SmallN;
+
+    for (const auto policy : {CPUProjectionNumericalPolicy::BackendNative,
+                              CPUProjectionNumericalPolicy::GPUAlignedExpert})
+    {
+        for (const int k : {320, 2048, 8192})
+        {
+            const int bpr = k / Q8_1Block::BLOCK_SIZE;
+            const auto x = makeDeterministicFloats(static_cast<size_t>(k), 9100 + k + static_cast<int>(policy));
+            std::vector<Q8_1Block> x_q8(static_cast<size_t>(bpr));
+            for (int p = 0; p < bpr / 2; ++p)
+            {
+                cpu::native_quantised::quantizeTwoActivationBlocks(
+                    x.data() + static_cast<size_t>(p * 64),
+                    x_q8[static_cast<size_t>(p * 2)],
+                    x_q8[static_cast<size_t>(p * 2 + 1)],
+                    policy);
+            }
+
+            for (const int n : {1, 2, 3, 4})
+            {
+                SCOPED_TRACE(::testing::Message() << "policy=" << static_cast<int>(policy) << " k=" << k << " n=" << n);
+                auto w = TestTensorFactory::createQ8_0Random(
+                    {static_cast<size_t>(n), static_cast<size_t>(k)},
+                    9200u + static_cast<uint32_t>(k) + static_cast<uint32_t>(n));
+                Kernel gemm(w.get(), 0, -1, policy);
+                ASSERT_TRUE(gemm.isValid());
+                const auto &packed = gemm.packedWeights();
+
+                Compact compact;
+                ASSERT_TRUE(compact.prepare(packed, n));
+                EXPECT_TRUE(compact.matches(packed, n));
+                EXPECT_FALSE(compact.matches(packed, (n % 4) + 1));
+
+                std::vector<float> ref_out(static_cast<size_t>(n), -13.0f);
+                {
+                    llaminar::v2::ThreadCountGuard single(1);
+                    if (policy == CPUProjectionNumericalPolicy::BackendNative &&
+                        activeISALevel() != ISALevel::Scalar)
+                    {
+                        NativeQuantisedTestPartialStorage partials(packed, 1);
+                        runGemvOracle(packed, x_q8.data(), ref_out.data(), partials.span(), 1);
+                    }
+                    else if (policy == CPUProjectionNumericalPolicy::BackendNative)
+                    {
+                        // Under LLAMINAR_ISA_LEVEL=scalar, gemv_native_quantised_scalar_chunk uses
+                        // non-FMA `(dot * a_scale) * b_scale + acc`, whereas CPUCompactQ8SmallN
+                        // follows CPUNativeQuantisedContributionContract (`fma(dot, a_scale*w_scale, acc)`)
+                        // so Scalar, AVX2, and AVX-512 stay bit-identical to one another.
+                        for (int col = 0; col < n; ++col)
+                        {
+                            float acc = 0.0f;
+                            for (int kb = 0; kb < bpr; ++kb)
+                            {
+                                const Q8_1Block &a = x_q8[static_cast<size_t>(kb)];
+                                const float a_scale =
+                                    cpu::native_quantised::nativeQuantisedFP16ScaleToFP32(a.d);
+                                int32_t dot = 0;
+                                for (int group = 0; group < 8; ++group)
+                                {
+                                    const uint8_t *const g =
+                                        packed.interleavedB(0, kb, group, col / 16) +
+                                        static_cast<size_t>(col % 16) * 4u;
+                                    for (int j = 0; j < 4; ++j)
+                                    {
+                                        const int w_s = static_cast<int>(static_cast<int8_t>(g[j]));
+                                        dot += w_s * static_cast<int>(a.qs[group * 4 + j]);
+                                    }
+                                }
+                                const float combined = a_scale * packed.blockScale(0, kb, col);
+                                acc = std::fma(static_cast<float>(dot), combined, acc);
+                            }
+                            ref_out[static_cast<size_t>(col)] = acc;
+                        }
+                    }
+                    else
+                    {
+                        // CPUCompactQ8SmallN is admitted exclusively for single-partition (k_tiles == 1)
+                        // skinny projections; verify exact 0-ULP parity vs single-partition scalar GEMV.
+                        cpu::native_quantised::gemv_native_quantised_scalar_chunk(
+                            packed, x_q8.data(), ref_out.data(), 0, 0, bpr, n);
+                    }
+                }
+
+                std::vector<float> got_active(static_cast<size_t>(n), -7.0f);
+                std::vector<float> got_scalar(static_cast<size_t>(n), -9.0f);
+                compact.execute(x_q8.data(), got_active.data(), activeISALevel());
+                compact.execute(x_q8.data(), got_scalar.data(), ISALevel::Scalar);
+
+                EXPECT_EQ(std::memcmp(got_active.data(), ref_out.data(), static_cast<size_t>(n) * sizeof(float)), 0)
+                    << "CPUCompactQ8SmallN active ISA mismatch";
+                EXPECT_EQ(std::memcmp(got_scalar.data(), ref_out.data(), static_cast<size_t>(n) * sizeof(float)), 0)
+                    << "CPUCompactQ8SmallN scalar ISA mismatch";
+            }
+        }
+    }
+}
+
+/**
+ * @test Qwen4 CPU Wave 16-23: Fused single-pass AVX-512 `quantizeTwoTermQ8BlockChecked`
+ *       matches fallback `quantizeActivationBlock + quantizeResidualBlock` bit-for-bit across
+ *       normal, zero, subnormal, threshold, FP16-overflow, Inf, and NaN inputs under both policies.
+ */
+TEST(RetainedCPUMegakernelReplay, QuantizeTwoTermQ8BlockCheckedFusedAVX512Replay)
+{
+    struct Case
+    {
+        const char *name;
+        std::array<float, 32> vals;
+        bool expect_finite;
+    };
+
+    std::vector<Case> cases;
+    {
+        Case c{"deterministic_normal", {}, true};
+        const auto d = makeDeterministicFloats(32, 9301);
+        std::copy_n(d.data(), 32, c.vals.begin());
+        cases.push_back(c);
+    }
+    {
+        Case c{"all_zero", {}, true};
+        c.vals.fill(0.0f);
+        cases.push_back(c);
+    }
+    {
+        Case c{"below_min_scale_threshold", {}, true};
+        c.vals.fill(1e-12f);
+        c.vals[7] = -5e-11f;
+        cases.push_back(c);
+    }
+    {
+        Case c{"subnormal_inputs", {}, true};
+        c.vals.fill(1.5e-40f);
+        c.vals[19] = -3.0e-41f;
+        cases.push_back(c);
+    }
+    {
+        Case c{"near_exact_quant_zero_residual", {}, true};
+        for (int i = 0; i < 32; ++i)
+            c.vals[static_cast<size_t>(i)] = static_cast<float>(i - 16) * 0.125f;
+        cases.push_back(c);
+    }
+    {
+        Case c{"large_valid_fp16_scale", {}, true};
+        for (int i = 0; i < 32; ++i)
+            c.vals[static_cast<size_t>(i)] = static_cast<float>((i % 7) - 3) * 18000.0f;
+        cases.push_back(c);
+    }
+    {
+        Case c{"fp16_scale_overflow", {}, false};
+        c.vals.fill(1.0f);
+        c.vals[29] = 1.0e7f; // 1e7 / 127 > 65504 -> FP16 Inf
+        cases.push_back(c);
+    }
+    {
+        Case c{"pos_inf", {}, false};
+        c.vals.fill(0.5f);
+        c.vals[3] = std::numeric_limits<float>::infinity();
+        cases.push_back(c);
+    }
+    {
+        Case c{"neg_inf", {}, false};
+        c.vals.fill(0.5f);
+        c.vals[18] = -std::numeric_limits<float>::infinity();
+        cases.push_back(c);
+    }
+    {
+        Case c{"quiet_nan", {}, false};
+        c.vals.fill(0.5f);
+        c.vals[31] = std::numeric_limits<float>::quiet_NaN();
+        cases.push_back(c);
+    }
+
+    const bool can_avx512 = (activeISALevel() >= ISALevel::AVX512);
+    for (const auto policy : {CPUProjectionNumericalPolicy::BackendNative,
+                              CPUProjectionNumericalPolicy::GPUAlignedExpert})
+    {
+        for (const auto &tc : cases)
+        {
+            SCOPED_TRACE(::testing::Message() << "policy=" << static_cast<int>(policy) << " case=" << tc.name);
+            Q8_1Block ref_p{}, ref_r{}, got_p{}, got_r{};
+            std::memset(&ref_p, 0xA5, sizeof(ref_p));
+            std::memset(&ref_r, 0x5A, sizeof(ref_r));
+            std::memset(&got_p, 0x3C, sizeof(got_p));
+            std::memset(&got_r, 0xC3, sizeof(got_r));
+
+            const bool ref_ok = cpu::native_quantised::quantizeTwoTermQ8BlockChecked(
+                tc.vals.data(), ref_p, ref_r, policy, /*use_avx512=*/false);
+            const bool got_ok = cpu::native_quantised::quantizeTwoTermQ8BlockChecked(
+                tc.vals.data(), got_p, got_r, policy, /*use_avx512=*/can_avx512);
+
+            const bool expect_ok = (std::strcmp(tc.name, "fp16_scale_overflow") == 0 &&
+                                    policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
+                                       ? true
+                                       : tc.expect_finite;
+            EXPECT_EQ(ref_ok, expect_ok);
+            EXPECT_EQ(got_ok, ref_ok);
+            if (ref_ok)
+            {
+                EXPECT_EQ(std::memcmp(&got_p, &ref_p, sizeof(Q8_1Block)), 0) << "primary Q8_1 mismatch";
+                EXPECT_EQ(std::memcmp(&got_r, &ref_r, sizeof(Q8_1Block)), 0) << "residual Q8_1 mismatch";
+            }
+            else
+            {
+                EXPECT_EQ(got_p.d & 0x7c00u, 0x7c00u);
+                EXPECT_EQ(ref_p.d & 0x7c00u, 0x7c00u);
+            }
+        }
+    }
+}
+
+/**
+ * @test Qwen4 CPU Wave 19-21: `CPUGatedDeltaNet::executeMergedDecodeInTeam` (clean fused
+ *       `projectAndFlushCleanTileAVX512`, `c_tail_fp64`, Magic-RNE 8-col subnormal flush, and
+ *       2-phase LPT dynamic flush) matches serial `chunkForwardMergedQKV` bit-for-bit across
+ *       16 consecutive decode tokens (2 complete 8-token epoch flushes) + reset replay on
+ *       Qwen4 TP=2 geometry (`n_k_heads=8, n_heads=16, d_k=128, d_v=128`).
+ */
+TEST(RetainedCPUMegakernelReplay, GDNMergedDecodeEpochFlushAndSubnormalMagicRNEReplay)
+{
+    constexpr int n_k_heads = 8;
+    constexpr int n_heads = 16;
+    constexpr int d_k = 128;
+    constexpr int d_v = 128;
+    constexpr int global_v_head_offset = 4;
+    constexpr int qkv_stride = (n_k_heads * 2 + n_heads) * d_k;
+    constexpr int num_tokens = 16;
+
+    const CPUGDNStateLayout layout(n_heads, d_k, d_v);
+    const size_t total_state_floats = static_cast<size_t>(n_heads) * static_cast<size_t>(layout.headFloats());
+    std::vector<float> init_state(total_state_floats, 0.0f);
+
+    for (int h = 0; h < n_heads; ++h)
+    {
+        float *hs = init_state.data() + static_cast<size_t>(h) * static_cast<size_t>(layout.headFloats());
+        const auto seed_mat = makeDeterministicFloats(static_cast<size_t>(d_k * d_v), 9400 + h);
+        for (int i = 0; i < d_k * d_v; ++i)
+        {
+            if (h >= 4 && h < 8)
+            {
+                // Subnormal + tiny matrix entries -> exercises Magic-RNE 8-col flush + 2-phase LPT
+                hs[1 + i] = ((i % 7) == 0) ? 1.5e-40f : (((i % 11) == 0) ? -3.0e-41f : seed_mat[static_cast<size_t>(i)] * 1e-26f);
+            }
+            else if (h >= 12)
+            {
+                // Mixed subnormal + exact half-way FP32 values
+                hs[1 + i] = ((i % 13) == 0) ? 2.5e-42f : (seed_mat[static_cast<size_t>(i)] * 0.05f);
+            }
+            else
+            {
+                // Clean normal regime (h in 0..3 clean flush; h in 8..11 triggers c_tail_fp64 via tiny decay)
+                hs[1 + i] = seed_mat[static_cast<size_t>(i)] * 0.05f;
+            }
+        }
+    }
+
+    std::vector<float> A_log(n_heads, -0.5f);
+    std::vector<float> dt_bias(n_heads, 0.1f);
+    for (int h = 4; h < 8; ++h)
+    {
+        A_log[static_cast<size_t>(h)] = 1.6f; // Strong epoch decay into subnormals
+        dt_bias[static_cast<size_t>(h)] = 0.4f;
+    }
+    for (int h = 8; h < 12; ++h)
+    {
+        A_log[static_cast<size_t>(h)] = 3.2f; // Extreme single-step decay -> c_tail_fp64
+        dt_bias[static_cast<size_t>(h)] = 0.0f;
+    }
+
+    std::vector<std::vector<float>> qkv_steps(num_tokens);
+    std::vector<std::vector<float>> alpha_steps(num_tokens);
+    std::vector<std::vector<float>> beta_steps(num_tokens);
+    for (int t = 0; t < num_tokens; ++t)
+    {
+        qkv_steps[static_cast<size_t>(t)] = makeDeterministicFloats(static_cast<size_t>(qkv_stride), 9500 + t * 3);
+        alpha_steps[static_cast<size_t>(t)] = makeDeterministicFloats(static_cast<size_t>(n_heads), 9501 + t * 3);
+        beta_steps[static_cast<size_t>(t)] = makeDeterministicFloats(static_cast<size_t>(n_heads), 9502 + t * 3);
+        for (int h = 4; h < 8; ++h)
+            alpha_steps[static_cast<size_t>(t)][static_cast<size_t>(h)] = 2.2f + 0.1f * static_cast<float>(t % 4);
+        for (int h = 8; h < 12; ++h)
+            alpha_steps[static_cast<size_t>(t)][static_cast<size_t>(h)] = (t == 2 || t == 10) ? 4.2f : -1.0f;
+        for (int h = 12; h < 16; ++h)
+            beta_steps[static_cast<size_t>(t)][static_cast<size_t>(h)] = (t % 3 == 0) ? -32.0f : 0.3f;
+    }
+
+    // Serial 1-thread reference via chunkForwardMergedQKV(seq_len=1)
+    CPUGatedDeltaNet gdn_ref;
+    std::vector<float> ref_state = init_state;
+    std::vector<std::vector<float>> ref_outs(num_tokens, std::vector<float>(static_cast<size_t>(n_heads * d_v), -19.0f));
+    {
+        llaminar::v2::ThreadCountGuard single(1);
+        for (int t = 0; t < num_tokens; ++t)
+        {
+            ASSERT_TRUE(gdn_ref.chunkForwardMergedQKV(
+                qkv_steps[static_cast<size_t>(t)].data(), qkv_stride,
+                alpha_steps[static_cast<size_t>(t)].data(),
+                beta_steps[static_cast<size_t>(t)].data(),
+                A_log.data(), dt_bias.data(),
+                ref_outs[static_cast<size_t>(t)].data(), ref_state.data(),
+                /*seq_len=*/1, n_k_heads, n_heads, d_k, d_v,
+                global_v_head_offset, /*chunk_size=*/64, /*use_qk_l2norm=*/true));
+        }
+    }
+
+    CPUGatedDeltaNet gdn_team;
+    for (const int threads : {1, 8, 28})
+    {
+        SCOPED_TRACE(::testing::Message() << "threads=" << threads);
+        llaminar::v2::ThreadCountGuard team(threads);
+        // Run twice from init_state to verify stripe-exponent cache invalidation on reset replay!
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            std::vector<float> state = init_state;
+            for (int t = 0; t < num_tokens; ++t)
+            {
+                std::vector<float> out(static_cast<size_t>(n_heads * d_v), -23.0f);
+                std::array<std::atomic<int>, n_heads> head_hits{};
+                for (auto &a : head_hits) a.store(0, std::memory_order_relaxed);
+                auto post_head = [](int h, void *ctx) {
+                    auto *arr = static_cast<std::array<std::atomic<int>, n_heads> *>(ctx);
+                    (*arr)[static_cast<size_t>(h)].fetch_add(1, std::memory_order_relaxed);
+                };
+
+                gdn_team.prepareMergedDecodeScratch(n_k_heads, n_heads, d_k, state.data());
+                std::atomic<bool> ok{true};
+                auto body = [&]() {
+                    if (!gdn_team.executeMergedDecodeInTeam(
+                            qkv_steps[static_cast<size_t>(t)].data(), qkv_stride,
+                            alpha_steps[static_cast<size_t>(t)].data(),
+                            beta_steps[static_cast<size_t>(t)].data(),
+                            A_log.data(), dt_bias.data(),
+                            out.data(), state.data(),
+                            n_k_heads, n_heads, d_k, d_v,
+                            global_v_head_offset, /*use_qk_l2norm=*/true,
+                            post_head, &head_hits))
+                    {
+                        ok.store(false, std::memory_order_relaxed);
+                    }
+                };
+                OMP_LAYER_PARALLEL(body(););
+                ASSERT_TRUE(ok.load());
+                for (int h = 0; h < n_heads; ++h)
+                    EXPECT_EQ(head_hits[static_cast<size_t>(h)].load(), 1) << "pass=" << pass << " t=" << t << " h=" << h;
+                EXPECT_EQ(std::memcmp(out.data(), ref_outs[static_cast<size_t>(t)].data(),
+                                      out.size() * sizeof(float)), 0)
+                    << "GDN merged decode output mismatch pass=" << pass << " t=" << t;
+            }
+            EXPECT_EQ(std::memcmp(state.data(), ref_state.data(), state.size() * sizeof(float)), 0)
+                << "GDN merged decode terminal state mismatch pass=" << pass;
+        }
+    }
+}
+
+/**
+ * @test Qwen4 CPU Wave 22: StandaloneMoE coalesced single-block Down (`K=256 -> blocks=8 == partitions`)
+ *       and Phase-1 Gate+Up `next_chunk_data` prefetch across mixed Q4_K/Q5_K/Q6_K/Q8_0 (9 routes,
+ *       exact Qwen4 TP=2 geometry `hidden=2048, inter=256`) AND pure-Q8_0 9-route geometry match
+ *       the 1-thread serial oracle bit-for-bit across `threads={1, 7, 16, 28}`.
+ */
+TEST(RetainedCPUMegakernelReplay, StandaloneMoECoalescedNextChunkDownAndGateUpReplay)
+{
+    using Kernel = cpu::native_quantised::CPUNativeQuantisedGemmKernel;
+    using Desc = Kernel::BatchedPrequantizedProjectionDesc;
+    using Plan = Kernel::StandaloneMoEOneRowPlan;
+
+    constexpr int hidden = 2048;
+    constexpr int intermediate = 256;
+    constexpr size_t routes = 9;
+    const int hidden_blocks = hidden / Q8_1Block::BLOCK_SIZE;
+    const int inter_blocks = intermediate / Q8_1Block::BLOCK_SIZE;
+
+    const auto x_fp32 = makeDeterministicFloats(static_cast<size_t>(hidden), 9601);
+    std::vector<Q8_1Block> x_q8_gpu(static_cast<size_t>(hidden_blocks));
+    std::vector<Q8_1Block> x_q8_native(static_cast<size_t>(hidden_blocks));
+    cpu::native_quantised::quantize_activations_to_q8_1(
+        x_fp32.data(), x_q8_gpu.data(), 1, hidden, hidden_blocks, CPUProjectionNumericalPolicy::GPUAlignedExpert);
+    cpu::native_quantised::quantize_activations_to_q8_1(
+        x_fp32.data(), x_q8_native.data(), 1, hidden, hidden_blocks, CPUProjectionNumericalPolicy::BackendNative);
+
+    for (const bool pure_q8 : {false, true})
+    {
+        SCOPED_TRACE(::testing::Message() << "pure_q8=" << pure_q8);
+        std::vector<std::unique_ptr<TensorBase>> w_storage;
+        std::vector<std::unique_ptr<Kernel>> kg(routes), ku(routes), kd(routes);
+        std::vector<std::vector<float>> ref_down(routes, std::vector<float>(static_cast<size_t>(hidden), 0.0f));
+
+        auto makeWeight = [&](size_t r, int role, size_t rows, size_t cols) -> TensorBase * {
+            const uint32_t seed = 9700u + (pure_q8 ? 500u : 0u) + static_cast<uint32_t>(r * 10 + role);
+            std::unique_ptr<TensorBase> t;
+            if (pure_q8 || r == 8)
+                t = TestTensorFactory::createQ8_0Random({rows, cols}, seed);
+            else if (r < 2)
+                t = TestTensorFactory::createQ4_KRandom({rows, cols}, seed);
+            else if (r < 4)
+                t = TestTensorFactory::createQ5_KRandom({rows, cols}, seed);
+            else if (r < 6)
+                t = TestTensorFactory::createQ6_KRandom({rows, cols}, seed);
+            else
+                t = TestTensorFactory::createQ8_0Random({rows, cols}, seed);
+            TensorBase *ptr = t.get();
+            w_storage.push_back(std::move(t));
+            return ptr;
+        };
+
+        for (size_t r = 0; r < routes; ++r)
+        {
+            const auto pol = (r == 8 && !pure_q8)
+                ? CPUProjectionNumericalPolicy::BackendNative
+                : CPUProjectionNumericalPolicy::GPUAlignedExpert;
+            const Q8_1Block *in_q8 = (pol == CPUProjectionNumericalPolicy::BackendNative)
+                ? x_q8_native.data() : x_q8_gpu.data();
+            kg[r] = std::make_unique<Kernel>(makeWeight(r, 0, intermediate, hidden), 0, -1, pol);
+            ku[r] = std::make_unique<Kernel>(makeWeight(r, 1, intermediate, hidden), 0, -1, pol);
+            kd[r] = std::make_unique<Kernel>(makeWeight(r, 2, hidden, intermediate), 0, -1, pol);
+            ASSERT_TRUE(kg[r]->isValid() && ku[r]->isValid() && kd[r]->isValid());
+
+            llaminar::v2::ThreadCountGuard single(1);
+            NativeQuantisedTestPartialStorage pg(kg[r]->packedWeights(), 1);
+            NativeQuantisedTestPartialStorage pu(ku[r]->packedWeights(), 1);
+            NativeQuantisedTestPartialStorage pd(kd[r]->packedWeights(), 1);
+            std::vector<float> g_out(intermediate), u_out(intermediate), sw(intermediate);
+            std::vector<Q8_1Block> sw_q8(static_cast<size_t>(inter_blocks));
+            runGemvOracle(kg[r]->packedWeights(), in_q8, g_out.data(), pg.span(), 1);
+            runGemvOracle(ku[r]->packedWeights(), in_q8, u_out.data(), pu.span(), 1);
+            if (pol == CPUProjectionNumericalPolicy::GPUAlignedExpert)
+                primitives::compute_swiglu_gpu_aligned_expert_serial(g_out.data(), u_out.data(), sw.data(), intermediate);
+            else
+                primitives::compute_swiglu(g_out.data(), u_out.data(), sw.data(), intermediate);
+            cpu::native_quantised::quantize_activations_to_q8_1(
+                sw.data(), sw_q8.data(), 1, intermediate, inter_blocks, pol);
+            runGemvOracle(kd[r]->packedWeights(), sw_q8.data(), ref_down[r].data(), pd.span(), 1);
+        }
+
+        for (const int threads : {1, 7, 16, 28})
+        {
+            SCOPED_TRACE(::testing::Message() << "threads=" << threads);
+            llaminar::v2::ThreadCountGuard team(threads);
+            std::vector<float> gate_out(routes * static_cast<size_t>(intermediate), -11.0f);
+            std::vector<float> up_out(routes * static_cast<size_t>(intermediate), -12.0f);
+            std::vector<float> down_out(routes * static_cast<size_t>(hidden), -13.0f);
+            std::vector<Q8_1Block> act_q8(routes * static_cast<size_t>(inter_blocks));
+            std::vector<float> splitk_buf(routes * 2u * static_cast<size_t>(intermediate) * 8u, 0.0f);
+
+            std::vector<Desc> gate_descs(2u * routes), down_descs(routes);
+            for (size_t r = 0; r < routes; ++r)
+            {
+                const Q8_1Block *in_q8 = (r == 8 && !pure_q8) ? x_q8_native.data() : x_q8_gpu.data();
+                gate_descs[2u * r] = {.kernel = kg[r].get(), .input_q8 = in_q8,
+                    .output = gate_out.data() + r * static_cast<size_t>(intermediate),
+                    .rows = 1, .n = intermediate, .ldc = intermediate};
+                gate_descs[2u * r + 1u] = {.kernel = ku[r].get(), .input_q8 = in_q8,
+                    .output = up_out.data() + r * static_cast<size_t>(intermediate),
+                    .rows = 1, .n = intermediate, .ldc = intermediate};
+                down_descs[r] = {.kernel = kd[r].get(),
+                    .input_q8 = act_q8.data() + r * static_cast<size_t>(inter_blocks),
+                    .output = down_out.data() + r * static_cast<size_t>(hidden),
+                    .rows = 1, .n = hidden, .ldc = hidden};
+            }
+
+            Plan plan{};
+            ASSERT_TRUE(Kernel::prepareStandaloneMoEOneRowPlan(
+                plan, gate_descs, down_descs, hidden, intermediate,
+                threads, activeISALevel(), splitk_buf.size()));
+            std::atomic<bool> ok{true};
+            auto body = [&]() {
+                if (!Kernel::executePreparedStandaloneMoEOneRowInTeam(
+                        plan, act_q8, splitk_buf.data(), splitk_buf.size()))
+                    ok.store(false, std::memory_order_relaxed);
+            };
+            OMP_LAYER_PARALLEL(body(););
+            ASSERT_TRUE(ok.load());
+            for (size_t r = 0; r < routes; ++r)
+            {
+                EXPECT_EQ(std::memcmp(down_out.data() + r * static_cast<size_t>(hidden),
+                                      ref_down[r].data(), static_cast<size_t>(hidden) * sizeof(float)), 0)
+                    << "StandaloneMoE mismatch route=" << r << " threads=" << threads;
+            }
+        }
+    }
+}
+
+/**
+ * @test Qwen4 CPU Wave 20-23: Cached `HCDownPrefetchPlan` and adaptive `done_gen`-checked
+ *       `TPAllreduce` idle L2/L3 preloaders validate slice bounds across `nt={1, 4, 8, 28}`
+ *       and exit immediately when `done_gen == target_gen`.
+ */
+TEST(RetainedCPUMegakernelReplay, HCDownPrefetchPlanAndIdlePreloadContract)
+{
+    using Kernel = cpu::native_quantised::CPUNativeQuantisedGemmKernel;
+
+    // Qwen4 TP=2 HC geometry: hc_down (N=256, K=8192), hc_up (N=8192 = 4 branches * 32 chunks, K=256)
+    auto w_down = TestTensorFactory::createQ8_0Random({256u, 8192u}, 9801u);
+    auto w_up = TestTensorFactory::createQ8_0Random({8192u, 256u}, 9802u);
+    Kernel k_down(w_down.get(), 0, -1, CPUProjectionNumericalPolicy::BackendNative);
+    Kernel k_up(w_up.get(), 0, -1, CPUProjectionNumericalPolicy::BackendNative);
+    ASSERT_TRUE(k_down.isValid() && k_up.isValid());
+
+    const auto &down_packed = k_down.packedWeights();
+    const auto &up_packed = k_up.packedWeights();
+
+    // nt=1 must yield an invalid plan (no idle sibling workers exist).
+    const auto plan_1 = cpu::qwen4exp::buildHCDownPrefetchPlan(down_packed, 256, true, 0, 2, 1);
+    EXPECT_FALSE(plan_1.valid);
+
+    for (const bool tp_sharded : {false, true})
+    {
+        for (const int tp_rank : {0, 1})
+        {
+            if (!tp_sharded && tp_rank != 0)
+                continue;
+            const int tp_degree = tp_sharded ? 2 : 1;
+            const int branch_chunks = 32;
+            const int local_chunks_per_branch = tp_sharded ? 16 : 32;
+            const int chunk_offset = tp_rank * local_chunks_per_branch;
+
+            for (const int nt : {4, 8, 28})
+            {
+                const auto plan = cpu::qwen4exp::buildHCDownPrefetchPlan(
+                    down_packed, 256, tp_sharded, tp_rank, tp_degree, nt);
+#if defined(__x86_64__) || defined(__i386__)
+                // `down_policy_n = 256` has 4 chunks, so nt=4 saturates all workers with k_tiles=1
+                // (no K-partitioning needed -> plan.valid == false); nt>=8 uses k_tiles>1.
+                const bool expect_plan_valid = (nt > 4);
+                ASSERT_EQ(plan.valid, expect_plan_valid) << "tp_sharded=" << tp_sharded << " nt=" << nt;
+                if (expect_plan_valid)
+                {
+                    EXPECT_GT(plan.total_down_tasks, 0);
+                    EXPECT_FALSE(plan.sliceForTask(-1).valid);
+                    EXPECT_FALSE(plan.sliceForTask(plan.total_down_tasks).valid);
+                    for (int t = 0; t < plan.total_down_tasks; ++t)
+                    {
+                        const auto s = plan.sliceForTask(t);
+                        EXPECT_TRUE(s.valid);
+                        EXPECT_GE(s.kb_start, 0);
+                        EXPECT_LT(s.kb_start, s.kb_end);
+                        EXPECT_LE(s.kb_end, down_packed.blocks_per_row);
+                        EXPECT_NE(s.base, nullptr);
+                        EXPECT_GT(s.stride, 0u);
+                    }
+                }
+#endif
+                // Immediate early-exit when done_gen == target_gen
+                std::atomic<std::uint64_t> done_gen{42u};
+                for (int tid = 1; tid < nt; ++tid)
+                {
+                    EXPECT_FALSE(cpu::qwen4exp::prefetchIdleWorkerHCDownTasksUntilDone(
+                        plan, tid, nt, done_gen, 42u));
+                    EXPECT_FALSE(cpu::qwen4exp::prefetchIdleWorkerHCUpChunksUntilDone(
+                        plan, up_packed, branch_chunks, chunk_offset, local_chunks_per_branch,
+                        tid, nt, done_gen, 42u));
+                }
+
+                // Full traversal when done_gen != target_gen (exercises L2 worker preload + L3 Thread-0 preload on nt-1..nt-3)
+                std::atomic<std::uint64_t> busy_gen{41u};
+                for (int tid = 1; tid < nt; ++tid)
+                {
+                    const bool d_still = cpu::qwen4exp::prefetchIdleWorkerHCDownTasksUntilDone(
+                        plan, tid, nt, busy_gen, 42u);
+                    const bool u_still = cpu::qwen4exp::prefetchIdleWorkerHCUpChunksUntilDone(
+                        plan, up_packed, branch_chunks, chunk_offset, local_chunks_per_branch,
+                        tid, nt, busy_gen, 42u);
+#if defined(__x86_64__) || defined(__i386__)
+                    EXPECT_TRUE(d_still);
+                    EXPECT_TRUE(u_still);
+#else
+                    EXPECT_FALSE(d_still);
+                    EXPECT_FALSE(u_still);
+#endif
+                }
+            }
+        }
+    }
+}
+
+/**
+ * @test Qwen4 CPU Wave 24: `parallelExactSoftmaxRowFP32InTeam` matches `primitives::softmax_row_fp32`
+ *       with 0-ULP bit identity across `num_experts={64, 256, 300}` and `threads={1, 7, 28}`.
+ */
+TEST(RetainedCPUMegakernelReplay, ParallelExactSoftmaxRowFP32ZeroUlpReplay)
+{
+    for (const int n : {64, 256, 300})
+    {
+        auto logits = makeDeterministicFloats(static_cast<size_t>(n), 9900 + n);
+        logits[0] = 12.5f;
+        logits[static_cast<size_t>(n - 1)] = -40.0f;
+        std::vector<float> ref = logits;
+        primitives::softmax_row_fp32(ref.data(), n);
+
+        for (const int threads : {1, 7, 28})
+        {
+            SCOPED_TRACE(::testing::Message() << "n=" << n << " threads=" << threads);
+            llaminar::v2::ThreadCountGuard team(threads);
+            std::vector<float> exp_buf(static_cast<size_t>(n), -9.0f);
+            std::vector<std::vector<float>> per_tid(static_cast<size_t>(threads), std::vector<float>(static_cast<size_t>(n), -7.0f));
+            auto body = [&]() {
+                const int tid = omp_get_thread_num();
+                const int nt = std::max(1, omp_get_num_threads());
+                cpu::qwen4exp::parallelExactSoftmaxRowFP32InTeam(
+                    logits.data(), exp_buf.data(), per_tid[static_cast<size_t>(tid)].data(), n, tid, nt);
+            };
+            OMP_LAYER_PARALLEL(body(););
+            for (int t = 0; t < threads; ++t)
+            {
+                EXPECT_EQ(std::memcmp(per_tid[static_cast<size_t>(t)].data(), ref.data(),
+                                      static_cast<size_t>(n) * sizeof(float)), 0)
+                    << "softmax mismatch tid=" << t;
+            }
+        }
+    }
+}
+
+/**
+ * @test Qwen4 CPU P0 Regression (`CPUQwenSparseExecution.h`): `executeHeadGroupMultiRowAVX512`
+ *       with `selected_count` in `{2049, 2050, 2051}` (`stride = 2064 > QwenSparseSelected = 2051`,
+ *       context > 2,048 tokens) must NEVER overflow `logits_buf` and must match serial single-row
+ *       `cpuQwenSparseAttention` with 0-ULP bit identity across both `<8, 4>` (Qwen4-35B TP=2) and
+ *       `<12, 2>` (QFN) GQA shapes.
+ */
+TEST(RetainedCPUMegakernelReplay, CPUQwenSparseMultiRowMaxSelected2051ZeroUlpReplay)
+{
+    if (activeISALevel() == ISALevel::Scalar)
+        GTEST_SKIP() << "QSA native CPU attention requires AVX2/AVX-512/NEON";
+    if (!llaminar2::hasCPUBackend())
+        llaminar2::initCPUBackend(-1);
+
+    struct ShapeCase
+    {
+        int query_heads;
+        int kv_heads;
+        int gqa;
+        int live_rows;
+    };
+    // Case 1 triggers executeHeadGroupMultiRowAVX512<8, 4> (threads=1, ((8+3)/4)*1 = 2 >= 2*1).
+    // Case 2 triggers executeHeadGroupMultiRowAVX512<12, 2> (threads=1, ((4+1)/2)*1 = 2 >= 1).
+    const std::array<ShapeCase, 2> cases = {{
+        {8, 1, 8, 8},
+        {12, 1, 12, 4},
+    }};
+
+    constexpr int kPrefix = 2060;
+    constexpr int kHeadDim = qwen4exp::QwenSparseHeadDim;
+    constexpr int kSelStride = qwen4exp::QwenSparseSelected; // 2051
+    constexpr std::size_t kRowBytes = static_cast<std::size_t>(kHeadDim) * sizeof(float);
+
+    for (const auto &sc : cases)
+    {
+        SCOPED_TRACE(::testing::Message()
+                     << "q_heads=" << sc.query_heads << " gqa=" << sc.gqa << " live_rows=" << sc.live_rows);
+        const int total_tokens = kPrefix + sc.live_rows;
+        const std::size_t kv_floats =
+            static_cast<std::size_t>(total_tokens) * static_cast<std::size_t>(sc.kv_heads) * kHeadDim;
+        std::vector<float> k_bank = makeDeterministicFloats(kv_floats, 10100 + sc.query_heads);
+        std::vector<float> v_bank = makeDeterministicFloats(kv_floats, 10200 + sc.query_heads);
+        const std::size_t q_floats =
+            static_cast<std::size_t>(sc.live_rows) * static_cast<std::size_t>(sc.query_heads) * kHeadDim;
+        std::vector<float> query = makeDeterministicFloats(q_floats, 10300 + sc.query_heads);
+
+        std::vector<std::int32_t> selected(static_cast<std::size_t>(sc.live_rows) * kSelStride, -1);
+        std::vector<std::int32_t> counts(static_cast<std::size_t>(sc.live_rows), 0);
+        // Share a common 2048-token prefix across all rows and test counts in {2049, 2050, 2051}
+        // so `stride = (max_count + 15) & ~15 = 2064 > QwenSparseSelected = 2051`!
+        const std::array<int, 4> row_counts = {2049, 2050, 2051, 2051};
+        for (int r = 0; r < sc.live_rows; ++r)
+        {
+            const int cnt = row_counts[static_cast<std::size_t>(r % 4)];
+            counts[static_cast<std::size_t>(r)] = cnt;
+            std::int32_t *dst = selected.data() + static_cast<std::size_t>(r) * kSelStride;
+            for (int i = 0; i < 2048; ++i)
+                dst[i] = i;
+            for (int i = 2048; i < cnt; ++i)
+                dst[i] = kPrefix + r - (cnt - 1 - i);
+        }
+
+        const auto make_bank = [&](const std::vector<float> &buf) {
+            return qwen4exp::QwenSparseNativeBank{
+                .data = buf.data(),
+                .token_stride_bytes = static_cast<std::size_t>(sc.kv_heads) * kRowBytes,
+                .head_stride_bytes = kRowBytes,
+                .codec = TensorType::FP32,
+                .centroids = nullptr,
+                .rotations = {nullptr, nullptr},
+            };
+        };
+        const qwen4exp::QwenSparseKV kv_view{
+            .keys = make_bank(k_bank),
+            .values = make_bank(v_bank),
+            .addressing = qwen4exp::QwenSparseKVAddressing::FixedLogicalView,
+            .logical_view = {.logical_row_origin = 0, .physical_row_capacity = total_tokens},
+        };
+
+        // Serial 1-row-at-a-time oracle (never enters executeHeadGroupMultiRowAVX512).
+        std::vector<float> ref_out(q_floats, -11.0f);
+        {
+            llaminar::v2::ThreadCountGuard single(1);
+            for (int r = 0; r < sc.live_rows; ++r)
+            {
+                const qwen4exp::QwenSparseReplay r1{kPrefix + r, 1, 0};
+                const qwen4exp::QwenSparseAttention p1{
+                    .replay = &r1,
+                    .query = query.data() + static_cast<std::size_t>(r) * sc.query_heads * kHeadDim,
+                    .kv = kv_view,
+                    .selected = selected.data() + static_cast<std::size_t>(r) * kSelStride,
+                    .selected_count = counts.data() + r,
+                    .gate = nullptr,
+                    .output = ref_out.data() + static_cast<std::size_t>(r) * sc.query_heads * kHeadDim,
+                    .gpu_partials = nullptr,
+                    .observations = nullptr,
+                    .row_capacity = 1,
+                    .token_capacity = total_tokens,
+                    .query_heads = sc.query_heads,
+                    .kv_heads = sc.kv_heads,
+                    .query_head_start = 0,
+                    .kv_head_start = 0,
+                    .gqa_group_size = sc.gqa,
+                };
+                qwen4exp::cpuQwenSparseAttention(p1);
+            }
+        }
+
+        // Multi-row production execution on threads={1, 4} (threads=1 triggers multi-row AVX-512!).
+        for (const int threads : {1, 4})
+        {
+            llaminar::v2::ThreadCountGuard team(threads);
+            std::vector<float> got_out(q_floats, -17.0f);
+            const qwen4exp::QwenSparseReplay rm{kPrefix, sc.live_rows, 0};
+            const qwen4exp::QwenSparseAttention pm{
+                .replay = &rm,
+                .query = query.data(),
+                .kv = kv_view,
+                .selected = selected.data(),
+                .selected_count = counts.data(),
+                .gate = nullptr,
+                .output = got_out.data(),
+                .gpu_partials = nullptr,
+                .observations = nullptr,
+                .row_capacity = sc.live_rows,
+                .token_capacity = total_tokens,
+                .query_heads = sc.query_heads,
+                .kv_heads = sc.kv_heads,
+                .query_head_start = 0,
+                .kv_head_start = 0,
+                .gqa_group_size = sc.gqa,
+            };
+            qwen4exp::cpuQwenSparseAttention(pm);
+            EXPECT_EQ(std::memcmp(got_out.data(), ref_out.data(), q_floats * sizeof(float)), 0)
+                << "QSA multi-row selected_count=2049..2051 mismatch threads=" << threads;
+        }
+    }
+}
+
+/**
+ * @test Qwen4 CPU P0 Regression (`RetainedCPUGroupedVerifierQSAStage`): deferred-verifier QSA
+ *       (`query_demand == RankingOnly`, `snapshot_stage != null`, `context > 2,048`) binds
+ *       `query_proj_row_work_` to `transactionPrior.storage` (written by `snapshotPrior`), NOT
+ *       `QFN_QSA_REPLAY`. Verifies:
+ *         1. `query_proj_row_work_` is prepared before execution (even without `bindWorkspace`),
+ *         2. `snapshotPrior` runs BEFORE `query_proj_row_work_` observes `transactionPrior.storage`
+ *            (with `0x5a`-poisoned prior storage before each replay),
+ *         3. Lowered `RetainedCPUGroupedVerifierQSAStage` matches the unlowered reference graph
+ *            byte-for-byte (0-ULP) across both mid-batch 2048 crossing (`prefix=2046, M=4`) and
+ *            all-ranking `selected_count=2049..2051` (`prefix=2052, M=4`).
+ */
+TEST(RetainedCPUMegakernelReplay, CPUGroupedVerifierQSAQueryRowWorkAfterSnapshotPriorReplay)
+{
+    if (activeISALevel() == ISALevel::Scalar)
+        GTEST_SKIP() << "QSA native CPU attention requires AVX2/AVX-512/NEON";
+    if (!llaminar2::hasCPUBackend())
+        llaminar2::initCPUBackend(-1);
+
+    constexpr int kM = 4;
+    constexpr int kH = 64;
+    constexpr int kR = 64;
+    constexpr int kHeads = 2;
+    constexpr int kKvHeads = 1;
+    constexpr int kHeadDim = qwen4exp::QwenSparseHeadDim; // 256
+    constexpr int kTokenCap = 2064;
+    constexpr int kBlockCap = kTokenCap / 4; // 516 > 512
+    constexpr int kPosCap = 4096;
+
+    using Float = Qwen4ExpFloatBinding;
+    using Int = Qwen4ExpIntBinding;
+    using Weight = Qwen4ExpImmutableWeightBinding;
+
+    // Shared deterministic immutable weights (PreparedWeightStore CPU-admitted).
+    FP32Tensor hc_norm_gain{{4 * kH}};
+    FP32Tensor hc_down_w{{kR, 4 * kH}}, hc_up_w{{4 * kH, kR}}, hc_inj_w{{4, 4 * kH}};
+    FP32Tensor wq{{kHeads * 2 * kHeadDim, kH}}, wk{{kKvHeads * kHeadDim, kH}}, wv{{kKvHeads * kHeadDim, kH}};
+    FP32Tensor qsa_q_w{{512, kH}}, qsa_k_w{{128, kH}}, qsa_q_gain{{128}}, qsa_k_gain{{128}};
+    FP32Tensor wo{{kH, kHeads * kHeadDim}};
+    auto fill_t = [](FP32Tensor &t, int seed, float scale = 0.25f) {
+        const auto v = makeDeterministicFloats(t.numel(), seed);
+        for (std::size_t i = 0; i < t.numel(); ++i)
+            t.mutable_data()[i] = v[i] * scale;
+    };
+    fill_t(hc_norm_gain, 11, 1.0f);
+    for (std::size_t i = 0; i < hc_norm_gain.numel(); ++i)
+        hc_norm_gain.mutable_data()[i] = 1.0f + 0.05f * hc_norm_gain.data()[i];
+    fill_t(hc_down_w, 12);
+    fill_t(hc_up_w, 13);
+    fill_t(hc_inj_w, 14);
+    fill_t(wq, 15);
+    fill_t(wk, 16);
+    fill_t(wv, 17);
+    fill_t(qsa_q_w, 18);
+    fill_t(qsa_k_w, 19);
+    fill_t(wo, 20);
+    std::fill_n(qsa_q_gain.mutable_data(), qsa_q_gain.numel(), 1.0f);
+    std::fill_n(qsa_k_gain.mutable_data(), qsa_k_gain.numel(), 1.0f);
+
+    PreparedWeightStore store{ModelContextId{99401}};
+    admitCPUPreparedStoreForTest(
+        store,
+        {&hc_down_w, &hc_up_w, &hc_inj_w, &wq, &wk, &wv, &qsa_q_w, &qsa_k_w, &wo});
+    auto prep = [&](TensorBase &t, const char *name) {
+        auto b = makePreparedWeightTestBinding(&t, DeviceId::cpu(), name, store.modelId());
+        b.prepared = store.prepareGemm(b);
+        return b;
+    };
+    const auto b_down = prep(hc_down_w, "blk.0.hc_down.weight");
+    const auto b_up = prep(hc_up_w, "blk.0.hc_up.weight");
+    const auto b_inj = prep(hc_inj_w, "blk.0.hc_inj.weight");
+    const auto b_wq = prep(wq, "blk.0.attn_q.weight");
+    const auto b_wk = prep(wk, "blk.0.attn_k.weight");
+    const auto b_wv = prep(wv, "blk.0.attn_v.weight");
+    const auto b_qsa_q = prep(qsa_q_w, "blk.0.indexer.q_proj.weight");
+    const auto b_qsa_k = prep(qsa_k_w, "blk.0.indexer.k_proj.weight");
+    const auto b_wo = prep(wo, "blk.0.attn_output.weight");
+
+    // Pre-generate deterministic prefix KV history & pooled keys up to 2052 tokens.
+    const auto prefix_k_vals = makeDeterministicFloats(static_cast<std::size_t>(2052 * kKvHeads * kHeadDim), 501);
+    const auto prefix_v_vals = makeDeterministicFloats(static_cast<std::size_t>(2052 * kKvHeads * kHeadDim), 502);
+    const auto init_pools = makeDeterministicFloats(static_cast<std::size_t>(kBlockCap * 128), 503);
+    const auto init_partial = makeDeterministicFloats(static_cast<std::size_t>(4 * 128), 504);
+    const auto trunk_vals = makeDeterministicFloats(static_cast<std::size_t>(kM * 4 * kH), 505);
+
+    struct Lane
+    {
+        MPIContext mpi{0, 1, MPI_COMM_WORLD};
+        std::shared_ptr<IKVCache> cache;
+        Qwen4ExpAuxiliaryState *aux = nullptr;
+        LayerWeights lw;
+        FP32Tensor trunk{{kM, 4 * kH}}, norm{{kM, 4 * kH}}, down{{kM, kR}}, act{{kM, kR}},
+            read_logits{{kM, 4 * kH}}, mixed{{kM, kH}};
+        FP32Tensor q_raw{{kM, kHeads * 2 * kHeadDim}}, q_split{{kM, kHeads * kHeadDim}},
+            gate_split{{kM, kHeads * kHeadDim}}, k_proj{{kM, kKvHeads * kHeadDim}},
+            v_proj{{kM, kKvHeads * kHeadDim}}, attn_out{{kM, kHeads * kHeadDim}}, wo_out{{kM, kH}};
+        FP32Tensor qsa_q{{kM, 512}}, qsa_raw_k{{kM, 128}}, qsa_ret_k{{kM, 128}},
+            qsa_partial{{4, 128}}, qsa_pools{{kBlockCap, 128}},
+            qsa_prep_q{{kM, 512}}, qsa_scores{{kM, kBlockCap}};
+        INT32Tensor replay{{3}}, prior{{388}}, traffic{{2}}, copied{{2}},
+            selected{{kM, qwen4exp::QwenSparseSelected}}, selected_count{{kM}};
+        ComputeGraph graph;
+    };
+
+    auto build_lane = [&](Lane &ln, int prefix_tokens, bool lower) {
+        ln.cache = createCPURingKVCache(
+            ActivationPrecision::FP32, ln.mpi, 1, 1, kTokenCap, kKvHeads, kHeadDim, DeviceId::cpu());
+        FP32Tensor pk{{static_cast<std::size_t>(prefix_tokens), static_cast<std::size_t>(kKvHeads * kHeadDim)}};
+        FP32Tensor pv{{static_cast<std::size_t>(prefix_tokens), static_cast<std::size_t>(kKvHeads * kHeadDim)}};
+        std::copy_n(prefix_k_vals.data(), pk.numel(), pk.mutable_data());
+        std::copy_n(prefix_v_vals.data(), pv.numel(), pv.mutable_data());
+        ASSERT_TRUE(ln.cache->append(0, 0, &pk, &pv, prefix_tokens));
+
+        std::copy_n(init_pools.data(), ln.qsa_pools.numel(), ln.qsa_pools.mutable_data());
+        std::copy_n(init_partial.data(), ln.qsa_partial.numel(), ln.qsa_partial.mutable_data());
+        std::copy_n(trunk_vals.data(), ln.trunk.numel(), ln.trunk.mutable_data());
+        std::fill_n(ln.wo_out.mutable_data(), ln.wo_out.numel(), -77.0f);
+        // Explicitly poison prior storage with 0x5a so reading query_proj_row_work_ BEFORE
+        // snapshotPrior deterministically throws "Projection work native publication exceeds admitted bounds"!
+        std::memset(ln.prior.raw_mutable_data(), 0x5a, ln.prior.size_bytes());
+        std::memset(ln.traffic.raw_mutable_data(), 0x6b, ln.traffic.size_bytes());
+
+        Qwen4ExpAuxiliaryState::Params aux_p{
+            .cache = *ln.cache, .device = DeviceId::cpu(), .requestCapacity = 1, .eosToken = 42};
+        aux_p.sparseLayers.push_back({
+            0, 0, 0, kTokenCap,
+            Float(ln.qsa_pools, BufferId::QFN_QSA_POOLED_KEYS),
+            Float(ln.qsa_partial, BufferId::QFN_QSA_PARTIAL_KEYS),
+            Qwen4ExpAuxiliaryState::SparseVerifierStorage{
+                kM,
+                Float(ln.qsa_ret_k, BufferId::QFN_QSA_CANDIDATE_RAW_KEYS),
+                Int(ln.copied, BufferId::QFN_QSA_CANDIDATE_COPY_BYTES),
+                {Int(ln.prior, BufferId::QFN_QSA_TRANSACTION_PRIOR)},
+                Int(ln.traffic, BufferId::QFN_QSA_TRANSACTION_PRIOR_TRAFFIC)}});
+        auto aux_uptr = std::make_unique<Qwen4ExpAuxiliaryState>(std::move(aux_p));
+        ln.aux = aux_uptr.get();
+        ln.cache->attachAuxiliaryState(std::move(aux_uptr), nullptr);
+
+        const std::string pfx = "layer0.";
+        // 1. HC read prefix
+        auto hc_read = Qwen4ExpHyperconnectionBuilder::appendRead(
+            ln.graph,
+            Qwen4ExpHyperconnectionContext{
+                .device = DeviceId::cpu(),
+                .mpi = &ln.mpi,
+                .prefix = pfx + "attn_hc_",
+                .rows = {kM, {}},
+                .hidden = kH,
+                .lowRank = kR,
+                .epsilon = 1e-6f,
+                .arithmetic = Qwen4ExpProjectionArithmetic::DecodeEquivalentVerifier},
+            Qwen4ExpHyperconnectionBlockWeights{
+                .read = {Weight(hc_norm_gain),
+                         Qwen4ExpPreparedProjection(b_down, store, DeviceId::cpu()),
+                         Qwen4ExpPreparedProjection(b_up, store, DeviceId::cpu())},
+                .inject = Qwen4ExpPreparedProjection(b_inj, store, DeviceId::cpu())},
+            Qwen4ExpHyperconnectionReadBuffers{
+                .trunk = Float(ln.trunk, BufferId::HIDDEN_STATE),
+                .normalized = Float(ln.norm, BufferId::QFN_HC_NORMALIZED),
+                .down = Float(ln.down, BufferId::QFN_HC_DOWN),
+                .activatedDown = Float(ln.down, BufferId::QFN_HC_DOWN),
+                .readLogits = Float(ln.read_logits, BufferId::QFN_HC_READ_LOGITS),
+                .mixed = Float(ln.mixed, BufferId::NORMALIZED)},
+            {});
+        const std::string mixed_node = hc_read.terminal();
+
+        // 2. QKV + QGateSplit + RoPE + PrepareReplay + SnapshotPrior + KVCacheAppend
+        FusedQKVGEMMStage::Params qkv_p;
+        qkv_p.device_id = DeviceId::cpu();
+        qkv_p.mpi_ctx = &ln.mpi;
+        qkv_p.input = &ln.mixed;
+        qkv_p.m = kM;
+        qkv_p.k = kH;
+        qkv_p.wq = &wq;
+        qkv_p.output_q = &ln.q_raw;
+        qkv_p.n_q = kHeads * 2 * kHeadDim;
+        qkv_p.wk = &wk;
+        qkv_p.output_k = &ln.k_proj;
+        qkv_p.n_k = kKvHeads * kHeadDim;
+        qkv_p.wv = &wv;
+        qkv_p.output_v = &ln.v_proj;
+        qkv_p.n_v = kKvHeads * kHeadDim;
+        qkv_p.input_buffer_id = BufferId::NORMALIZED;
+        qkv_p.output_q_buffer_id = BufferId::Q_PROJ;
+        qkv_p.output_k_buffer_id = BufferId::K_PROJ;
+        qkv_p.output_v_buffer_id = BufferId::V_PROJ;
+        qkv_p.force_decode_equivalent_verifier_prefill = true;
+        qkv_p.prepared_ref_q = b_wq.prepared;
+        qkv_p.prepared_ref_k = b_wk.prepared;
+        qkv_p.prepared_ref_v = b_wv.prepared;
+        qkv_p.prepared_store = &store;
+        ln.graph.addNode(pfx + "qkv_proj", std::make_unique<FusedQKVGEMMStage>(qkv_p), DeviceId::cpu());
+        ln.graph.addDependency(pfx + "qkv_proj", mixed_node);
+
+        QGateSplitStage::Params split_p;
+        split_p.device_id = DeviceId::cpu();
+        split_p.mpi_ctx = &ln.mpi;
+        split_p.input = &ln.q_raw;
+        split_p.output_q = &ln.q_split;
+        split_p.output_gate = &ln.gate_split;
+        split_p.seq_len = kM;
+        split_p.n_heads = kHeads;
+        split_p.head_dim = kHeadDim;
+        split_p.input_buffer_id = BufferId::Q_PROJ;
+        split_p.output_q_buffer_id = BufferId::MTP_Q_PROJ;
+        split_p.output_gate_buffer_id = BufferId::ATTN_OUTPUT_GATE;
+        ln.graph.addNode(pfx + "q_gate_split", std::make_unique<QGateSplitStage>(split_p), DeviceId::cpu());
+        ln.graph.addDependency(pfx + "q_gate_split", pfx + "qkv_proj");
+
+        RoPEStage::Params rope_p;
+        rope_p.device_id = DeviceId::cpu();
+        rope_p.mpi_ctx = &ln.mpi;
+        rope_p.Q = &ln.q_split;
+        rope_p.K = &ln.k_proj;
+        rope_p.n_heads = kHeads;
+        rope_p.n_kv_heads = kKvHeads;
+        rope_p.head_dim = kHeadDim;
+        rope_p.pos_offset = prefix_tokens;
+        rope_p.theta_base = 10000.0f;
+        rope_p.seq_len = kM;
+        rope_p.partial_rotary_factor = 0.25f;
+        rope_p.force_decode_equivalent_verifier_prefill = true;
+        rope_p.q_buffer_id = BufferId::MTP_Q_PROJ;
+        rope_p.k_buffer_id = BufferId::K_PROJ;
+        ln.graph.addNode(pfx + "rope", std::make_unique<RoPEStage>(rope_p), DeviceId::cpu());
+        ln.graph.addDependency(pfx + "rope", pfx + "q_gate_split");
+
+        using QSAStage = QwenSparseAttentionStage;
+        ln.graph.addNode(
+            pfx + "qsa_prepare_replay",
+            std::make_unique<QSAStage>(QSAStage::Params{
+                .device_id = DeviceId::cpu(),
+                .mpi_ctx = &ln.mpi,
+                .rowCapacity = kM,
+                .tokenCapacity = kTokenCap,
+                .replay = Int(ln.replay, BufferId::QFN_QSA_REPLAY),
+                .operation = QSAStage::PrepareReplay{
+                    *ln.cache, 0, 0, std::nullopt,
+                    QSAStage::PrepareReplay::ContiguousPositions{prefix_tokens}, std::nullopt}}),
+            DeviceId::cpu());
+        ln.graph.addDependency(pfx + "qsa_prepare_replay", pfx + "rope");
+
+        auto prior_cap = ln.aux->appendSparseVerifierPrior(
+            ln.graph, pfx, 0, 0, kM,
+            Int(ln.replay, BufferId::QFN_QSA_REPLAY), {pfx + "qsa_prepare_replay"});
+
+        KVCacheAppendStage::Params kva_p;
+        kva_p.device_id = DeviceId::cpu();
+        kva_p.mpi_ctx = &ln.mpi;
+        kva_p.K = &ln.k_proj;
+        kva_p.V = &ln.v_proj;
+        kva_p.kv_cache = ln.cache.get();
+        kva_p.layer_idx = 0;
+        kva_p.seq_idx = 0;
+        kva_p.num_tokens = kM;
+        kva_p.batch_size = 1;
+        kva_p.seq_len = kM;
+        kva_p.append_semantics = KVCacheAppendSemantics::DecodeEquivalentVerifier;
+        ln.graph.addNode(pfx + "kv_append", std::make_unique<KVCacheAppendStage>(kva_p), DeviceId::cpu());
+        ln.graph.addDependency(pfx + "kv_append", pfx + "rope");
+        prior_cap.orderBefore(ln.graph, pfx + "kv_append");
+
+        const auto &pool = ln.aux->sparse(0, 0);
+        AttentionConsumerBinding consumer{
+            FullAttentionLayerIdentity::main(
+                LayerGraphSourceIdentity::main(0, 1, 0, GraphCacheLayerIndex::ModelGlobal),
+                GraphAttentionConsumer::Selected),
+            ln.lw, pfx, DeviceId::cpu(),
+            {ln.mixed, BufferId::NORMALIZED},
+            {ln.q_split, BufferId::MTP_Q_PROJ},
+            {ln.attn_out, BufferId::ATTN_OUTPUT},
+            ln.cache.get(), 0, 0, kM, 1, kHeads, kKvHeads, 0, 0, {},
+            mixed_node, pfx + "rope", pfx + "kv_append"};
+        Qwen4ExpSparseAttentionPolicy pol{
+            .hidden = kH,
+            .tokenCapacity = kTokenCap,
+            .blockCapacity = kBlockCap,
+            .positionCapacity = kPosCap,
+            .rotaryDimension = 64,
+            .epsilon = 1e-6f,
+            .representation = qwen4exp::QwenSparseScalar::FP32,
+            .projectionArithmetic = Qwen4ExpProjectionArithmetic::DecodeEquivalentVerifier,
+            .projectionRows = std::nullopt,
+            .mpi = &ln.mpi,
+            .rotarySource = qwen4exp::QwenSparseRotarySource::AnalyticTheta,
+            .ropeTheta = 10000.0f,
+            .publication = Qwen4ExpSparsePublication::DeferredVerifierAcceptance,
+            .poolSelection = qwen4exp::QwenSparsePoolSelection::Installed,
+            .attentionArithmetic = qwen4exp::QwenSparseAttentionArithmetic::FixedFP32,
+            .executionPhase = ForwardExecutionPhase::Decode,
+            .retainedMtpCandidateRows = kM,
+            .queryExecutionProgram = SparseQueryExecutionProgram::RankingPossible,
+            .prefillQueryProof = std::nullopt,
+            .submissionIntent = ForwardGraphSubmissionIntent::Execute,
+            .gqaGroupSize = kHeads};
+        Qwen4ExpSparseAttentionWeights qsa_w{
+            Qwen4ExpPreparedProjection(b_qsa_q, store, DeviceId::cpu()),
+            Qwen4ExpPreparedProjection(b_qsa_k, store, DeviceId::cpu()),
+            Weight(qsa_q_gain), Weight(qsa_k_gain), std::nullopt, std::nullopt};
+        Qwen4ExpSparseAttentionBuffers qsa_b{
+            .replay = pool.verifier->prior.storage,
+            .query = Float(ln.qsa_q, BufferId::QFN_QSA_QUERY),
+            .rawKey = Float(ln.qsa_raw_k, BufferId::QFN_QSA_RAW_KEY),
+            .priorPartial = Float(ln.qsa_partial, BufferId::QFN_QSA_PARTIAL_KEYS),
+            .pooledKeys = Float(ln.qsa_pools, BufferId::QFN_QSA_POOLED_KEYS),
+            .preparedQuery = Float(ln.qsa_prep_q, BufferId::QFN_QSA_PREPARED_QUERY),
+            .scores = Float(ln.qsa_scores, BufferId::QFN_QSA_SCORES),
+            .selected = Int(ln.selected, BufferId::QFN_QSA_SELECTED),
+            .selectedCount = Int(ln.selected_count, BufferId::QFN_QSA_SELECTED_COUNT),
+            .rowParameters = std::nullopt,
+            .gpuPartials = std::nullopt,
+            .observations = std::nullopt,
+            .replayReady = prior_cap.snapshotProducer(),
+            .rowParametersReady = {},
+            .retained = Qwen4ExpSparseAttentionRetention{
+                pool.verifier->rawKeys,
+                pool.verifier->candidateCopyBytes,
+                RequestRowOrigins::fixedStride(0, kM),
+                pool.verifier->prior,
+                std::nullopt}};
+        const std::string attn_term = Qwen4ExpSparseAttentionBuilder::append(
+            ln.graph, consumer, pol, qsa_w, qsa_b);
+        std::move(prior_cap).retainForPublication(ln.graph, pfx + "qsa_retain_candidates");
+
+        AttentionOutputGateStage::Params gate_p;
+        gate_p.device_id = DeviceId::cpu();
+        gate_p.mpi_ctx = &ln.mpi;
+        gate_p.input = &ln.attn_out;
+        gate_p.gate = &ln.gate_split;
+        gate_p.output = &ln.attn_out;
+        gate_p.seq_len = kM;
+        gate_p.feature_dim = kHeads * kHeadDim;
+        gate_p.input_buffer_id = BufferId::ATTN_OUTPUT;
+        gate_p.gate_buffer_id = BufferId::ATTN_OUTPUT_GATE;
+        gate_p.output_buffer_id = BufferId::ATTN_OUTPUT;
+        ln.graph.addNode(pfx + "attn_output_gate", std::make_unique<AttentionOutputGateStage>(gate_p), DeviceId::cpu());
+        ln.graph.addDependency(pfx + "attn_output_gate", attn_term);
+        ln.graph.addDependency(pfx + "attn_output_gate", pfx + "q_gate_split");
+
+        GEMMStage::Params wo_p;
+        wo_p.device_id = DeviceId::cpu();
+        wo_p.mpi_ctx = &ln.mpi;
+        wo_p.A = &ln.attn_out;
+        wo_p.B = &wo;
+        wo_p.C = &ln.wo_out;
+        wo_p.m = kM;
+        wo_p.n = kH;
+        wo_p.k = kHeads * kHeadDim;
+        wo_p.alpha = 1.0f;
+        wo_p.beta = 0.0f;
+        wo_p.transpose_B = false;
+        wo_p.a_buffer_id = BufferId::ATTN_OUTPUT;
+        wo_p.c_buffer_id = BufferId::ATTN_PROJ;
+        wo_p.force_decode_equivalent_verifier_prefill = true;
+        wo_p.prepared_ref = b_wo.prepared;
+        wo_p.prepared_store = &store;
+        ln.graph.addNode(pfx + "wo_proj", std::make_unique<GEMMStage>(wo_p), DeviceId::cpu());
+        ln.graph.addDependency(pfx + "wo_proj", pfx + "attn_output_gate");
+
+        if (lower)
+        {
+            ASSERT_TRUE(lowerRetainedCPUGroupedVerifierQSA(ln.graph, pfx, "", nullptr));
+            const auto *node = ln.graph.getNode(pfx + "wo_proj");
+            ASSERT_NE(node, nullptr);
+            ASSERT_NE(node->stage, nullptr);
+            EXPECT_EQ(node->stage->name(), "retained_cpu_grouped_verifier_qsa_megakernel");
+        }
+    };
+
+    for (const int prefix_tokens : {2046, 2052})
+    {
+        for (const int threads : {1, 4})
+        {
+            SCOPED_TRACE(::testing::Message() << "prefix_tokens=" << prefix_tokens << " threads=" << threads);
+            llaminar::v2::ThreadCountGuard team(threads);
+            CPUDeviceContext ctx(DeviceId::cpu(), threads);
+
+            Lane ref_lane, low_lane;
+            build_lane(ref_lane, prefix_tokens, false);
+            build_lane(low_lane, prefix_tokens, true);
+
+            // Bind admitted workspace to unlowered reference graph stages (RoPE, GEMM, etc.).
+            DeviceWorkspaceManager ref_ws(DeviceId::cpu(), 1u << 22);
+            WorkspaceRequirements ref_reqs;
+            for (auto *stage : ref_lane.graph.getExecutionStages())
+                if (auto *wc = dynamic_cast<IWorkspaceConsumer *>(stage))
+                    ref_reqs.merge(wc->getWorkspaceRequirements(kM, 0, 0));
+            ASSERT_TRUE(ref_ws.allocate(ref_reqs));
+            for (auto *stage : ref_lane.graph.getExecutionStages())
+            {
+                if (auto *wc = dynamic_cast<IWorkspaceConsumer *>(stage))
+                    wc->bindWorkspace(&ref_ws);
+                if (auto *gemm = dynamic_cast<GEMMStage *>(stage))
+                    ASSERT_TRUE(gemm->prepareGraphLaunch(&ctx, nullptr));
+                ASSERT_TRUE(stage->execute(&ctx));
+            }
+
+            // Exercise BOTH bindWorkspace preparation (prefix_tokens==2052) AND
+            // prepareForRetainedTeam fallback without bindWorkspace (prefix_tokens==2046)
+            // on RetainedCPUGroupedVerifierQSAStage!
+            DeviceWorkspaceManager low_ws(DeviceId::cpu(), 1u << 22);
+            if (prefix_tokens == 2052)
+            {
+                WorkspaceRequirements low_reqs;
+                for (auto *stage : low_lane.graph.getExecutionStages())
+                    if (auto *wc = dynamic_cast<IWorkspaceConsumer *>(stage))
+                        low_reqs.merge(wc->getWorkspaceRequirements(kM, 0, 0));
+                ASSERT_TRUE(low_ws.allocate(low_reqs));
+                for (auto *stage : low_lane.graph.getExecutionStages())
+                    if (auto *wc = dynamic_cast<IWorkspaceConsumer *>(stage))
+                        wc->bindWorkspace(&low_ws);
+            }
+            for (auto *stage : low_lane.graph.getExecutionStages())
+            {
+                ASSERT_TRUE(stage->execute(&ctx));
+            }
+            EXPECT_EQ(std::memcmp(low_lane.wo_out.data(), ref_lane.wo_out.data(),
+                                  low_lane.wo_out.numel() * sizeof(float)), 0);
+            EXPECT_EQ(std::memcmp(low_lane.selected_count.raw_data(), ref_lane.selected_count.raw_data(),
+                                  low_lane.selected_count.size_bytes()), 0);
+            EXPECT_EQ(std::memcmp(low_lane.prior.raw_data(), ref_lane.prior.raw_data(),
+                                  low_lane.prior.size_bytes()), 0);
         }
     }
 }

@@ -38,6 +38,17 @@ struct CPUSharedGDNTransaction {
     int dv; ///< Value width of each checkpoint and raw update.
     const uint64_t *generation_authority; ///< Stage-owned lifetime, independent of kernel rebinding.
     uint64_t generation; ///< Exact stage transaction generation observed at publication.
+    /**
+     * @brief Optional immutable initial bank authenticated by the stage.
+     *
+     * When non-null and equal to a publication plan's live destination, the
+     * stage proves that verifier execution read this bank out-of-place without
+     * mutating it. Epoch-0 candidates (`checkpoint == 0`) whose destination
+     * still encodes the transaction's initial phase can update only the phase
+     * word, delta records `[initial_phase..phase)`, and zero tail instead of
+     * copying back the unchanged 64 KB checkpoint matrix.
+     */
+    const float *immutable_initial_bank = nullptr;
 };
 /**
  * @brief One accepted row borrowed from a completed stage-owned transaction.
@@ -354,6 +365,16 @@ public:
             throw std::out_of_range("CPU shared GDN candidate is not planned");
         const int prefix=static_cast<int>(metadata(0))+row+1;
         return {prefix/8,prefix,prefix%8};
+    }
+    /**
+     * @brief Read the authenticated initial epoch phase recorded at begin().
+     * @return Initial phase in 0..7.
+     * @throws std::out_of_range if the view has no storage or invalid metadata.
+     */
+    int initialPhase() const {
+        if (!base_ || metadata(0)>=8u)
+            throw std::out_of_range("CPU shared GDN initial phase is invalid");
+        return static_cast<int>(metadata(0));
     }
     /**
      * @brief Retain one prepared raw update before a working epoch can flush.

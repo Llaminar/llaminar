@@ -65,7 +65,8 @@ namespace llaminar2
             throw std::invalid_argument("Missing STRING tokenizer.ggml.pre; token boundaries cannot be inferred");
         const auto pre_profile = parseTextPreTokenizerProfile(pre->second.asString());
         pre_tokenizer_ = std::make_unique<TextPreTokenizer>(pre_profile);
-        ignore_merges_ = (pre_profile == TextPreTokenizerProfile::TekkenNum3);
+        ignore_merges_ = (pre_profile == TextPreTokenizerProfile::TekkenNum3 ||
+                          pre_profile == TextPreTokenizerProfile::Qwen4);
 
         // Extract vocabulary tokens
         auto tokens_it = metadata.find("tokenizer.ggml.tokens");

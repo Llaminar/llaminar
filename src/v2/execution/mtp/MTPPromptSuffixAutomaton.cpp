@@ -766,4 +766,336 @@ namespace llaminar2
         }
     }
 
+    CPUMTPPromptSuffixController::CPUMTPPromptSuffixController(
+        MTPPromptSuffixPolicy policy,
+        MTPPromptSuffixCostProfile costs)
+        : policy_(policy),
+          costs_(costs),
+          automaton_(0u, policy.max_history_tokens)
+    {
+        policy_.validate();
+        costs_.validate();
+        reset();
+    }
+
+    void CPUMTPPromptSuffixController::reset() noexcept
+    {
+        automaton_.reset();
+        stats_ = CPUMTPPromptSuffixStats{};
+        stats_.gate_state = MTPPromptSuffixGateState::WarmupProbe;
+        capacity_saturated_ = false;
+        cooldown_remaining_ = 0u;
+        window_active_txs_ = 0u;
+        window_suffix_hits_ = 0u;
+        window_suffix_accepted_ = 0u;
+        ema_neural_emitted_ = 3.0;
+        ema_neural_depth_ = 4.0;
+        ema_suffix_precision_ = 0.85;
+        window_hybrid_emitted_ = 0.0;
+        window_hybrid_ms_ = 0.0;
+        window_baseline_emitted_ = 0.0;
+        window_baseline_ms_ = 0.0;
+    }
+
+    void CPUMTPPromptSuffixController::resetAndSeedPrompt(
+        std::span<const int32_t> prompt_tokens)
+    {
+        reset();
+        const size_t max_tokens = automaton_.maxHistoryTokens();
+        size_t start_idx = 0u;
+        if (max_tokens > 0u)
+        {
+            const size_t max_prompt_ingest =
+                (max_tokens > 512u) ? (max_tokens - 512u) : max_tokens;
+            if (prompt_tokens.size() > max_prompt_ingest)
+                start_idx = prompt_tokens.size() - max_prompt_ingest;
+        }
+        appendCommittedTokens(prompt_tokens.subspan(start_idx));
+    }
+
+    void CPUMTPPromptSuffixController::appendCommittedToken(int32_t token)
+    {
+        if (token < 0 || capacity_saturated_)
+            return;
+        const size_t max_tokens = automaton_.maxHistoryTokens();
+        if (max_tokens > 0u && automaton_.committedLength() >= max_tokens)
+        {
+            capacity_saturated_ = true;
+            return;
+        }
+        automaton_.appendCommittedToken(token);
+        ++stats_.total_committed_tokens_ingested;
+    }
+
+    void CPUMTPPromptSuffixController::appendCommittedTokens(
+        std::span<const int32_t> tokens)
+    {
+        if (tokens.empty() || capacity_saturated_)
+            return;
+        for (int32_t tok : tokens)
+        {
+            if (tok < 0)
+                continue;
+            const size_t max_tokens = automaton_.maxHistoryTokens();
+            if (max_tokens > 0u && automaton_.committedLength() >= max_tokens)
+            {
+                capacity_saturated_ = true;
+                return;
+            }
+            automaton_.appendCommittedToken(tok);
+            ++stats_.total_committed_tokens_ingested;
+        }
+    }
+
+    bool CPUMTPPromptSuffixController::suffixBurstBeatsNeural(
+        uint32_t k_suffix,
+        double verifier_suffix_ms,
+        double baseline_neural_tx_ms,
+        double precision_override) const noexcept
+    {
+        if (k_suffix == 0u || verifier_suffix_ms <= 0.0 || baseline_neural_tx_ms <= 0.0)
+            return false;
+        // Exact geometric prefix-verification expectation: E[tokens] = 1 + sum_{j=1}^k p_s^j.
+        const double raw_p =
+            precision_override >= 0.0 ? precision_override : ema_suffix_precision_;
+        const double p = std::clamp(raw_p, 0.0, 1.0);
+        double expected_accepted = 0.0;
+        double surv = 1.0;
+        for (uint32_t j = 0u; j < k_suffix; ++j)
+        {
+            surv *= p;
+            expected_accepted += surv;
+        }
+        const double E_suffix = 1.0 + expected_accepted;
+        const double T_suffix = verifier_suffix_ms + costs_.suffix_probe_ms;
+        return MTPPromptSuffixEconomics::throughputStrictlyDominates(
+            E_suffix,
+            T_suffix,
+            ema_neural_emitted_,
+            baseline_neural_tx_ms,
+            costs_.min_throughput_gain_ratio);
+    }
+
+    CPUMTPPromptSuffixProbeResult CPUMTPPromptSuffixController::probeNextTransaction(
+        int max_draft_depth,
+        int32_t provisional_prefix_token,
+        double verifier_base_ms,
+        double neural_hop_ms,
+        double baseline_neural_tx_ms,
+        double (*verifier_suffix_ms_fn)(uint32_t, const void *),
+        const void *verifier_suffix_ctx)
+    {
+        CPUMTPPromptSuffixProbeResult out{};
+        if (capacity_saturated_ || max_draft_depth <= 0)
+            return out;
+
+        const bool gate_allows =
+            (stats_.gate_state == MTPPromptSuffixGateState::WarmupProbe ||
+             stats_.gate_state == MTPPromptSuffixGateState::Enabled);
+        if (!gate_allows)
+        {
+            out.gate_suppressed = true;
+            return out;
+        }
+
+        const uint32_t capped_depth = std::min<uint32_t>(
+            static_cast<uint32_t>(max_draft_depth),
+            kCPUMTPPromptSuffixMaxDraftSlots);
+        const uint32_t budget =
+            (policy_.max_suffix_hops_per_transaction > 0u &&
+             policy_.max_suffix_hops_per_transaction < capped_depth)
+                ? policy_.max_suffix_hops_per_transaction
+                : capped_depth;
+
+        ++stats_.total_probes;
+        MTPPromptSuffixCursor cursor = automaton_.beginTransactionCursor();
+        if (provisional_prefix_token >= 0)
+        {
+            automaton_.advanceProvisional(cursor, provisional_prefix_token);
+        }
+
+        uint32_t hits = 0u;
+        uint32_t initial_match_len = 0u;
+        for (uint32_t hop = 0u; hop < budget; ++hop)
+        {
+            const MTPPromptSuffixLookupResult lookup = automaton_.probeCursor(cursor, policy_);
+            if (!lookup.hit || lookup.proposed_token < 0)
+                break; // StopBurstAtMiss: zero predictor KV repair cost.
+            if (hop == 0u)
+                initial_match_len = lookup.matched_length;
+            out.tokens[hits++] = lookup.proposed_token;
+            automaton_.advanceProvisional(cursor, lookup.proposed_token);
+        }
+
+        out.matched_burst_len = hits;
+        if (hits == 0u)
+            return out;
+
+        const double V_base = verifier_base_ms > 0.0 ? verifier_base_ms : costs_.verifier_base_ms;
+        const double c_n = neural_hop_ms > 0.0 ? neural_hop_ms : costs_.neural_hop_ms;
+        const double d_eff = std::clamp(ema_neural_depth_, 1.0, static_cast<double>(capped_depth));
+        const double T_neural =
+            baseline_neural_tx_ms > 0.0 ? baseline_neural_tx_ms : (V_base + d_eff * c_n);
+
+        // On CPU exact-row verification where V(k) increases monotonically with burst
+        // width k (+4-5 ms/row), context-match length strongly predicts verbatim
+        // continuation reliability:
+        //   - initial_match_len <= 3: bare 3-gram boilerplate (~50% precision) -> cap <= 0.50
+        //   - initial_match_len <= 5: short syntax overlaps (~50-72% precision) -> cap <= 0.72
+        //   - initial_match_len >= 8 on first suffix probe (suffix_transactions == 0):
+        //     multi-token verbatim span (~94-100% precision) -> prior >= 0.94 so long
+        //     verbatim copies (including warm prefix-cache restores) are not locked out
+        //     by a fast first neural step.
+        // GPU/flat-bucket calls (verifier_suffix_ms_fn == nullptr) remain bit-identical.
+        const double base_p = std::clamp(ema_suffix_precision_, 0.0, 1.0);
+        double effective_p = base_p;
+        if (verifier_suffix_ms_fn != nullptr)
+        {
+            if (initial_match_len <= 3u)
+                effective_p = std::min(base_p, 0.50);
+            else if (initial_match_len <= 5u)
+                effective_p = std::min(base_p, 0.72);
+            else if (initial_match_len >= 8u && stats_.suffix_transactions == 0u)
+                effective_p = std::max(base_p, 0.94);
+        }
+
+        // On CPU exact-row verification where V(k) increases with burst width k,
+        // select the optimal burst prefix k* in [1..hits] maximizing E[tokens(k)] / (V(k) + c_s).
+        // When V(k) is constant (verifier_suffix_ms_fn == nullptr), k* == hits identically.
+        uint32_t best_k = hits;
+        double best_v_suffix = V_base;
+        if (verifier_suffix_ms_fn != nullptr)
+        {
+            double best_rate = -1.0;
+            double surv = 1.0;
+            double exp_acc = 0.0;
+            for (uint32_t k = 1u; k <= hits; ++k)
+            {
+                surv *= effective_p;
+                exp_acc += surv;
+                const double vk = verifier_suffix_ms_fn(k, verifier_suffix_ctx);
+                if (vk <= 0.0)
+                    continue;
+                const double rate = (1.0 + exp_acc) / (vk + costs_.suffix_probe_ms);
+                if (rate > best_rate)
+                {
+                    best_rate = rate;
+                    best_k = k;
+                    best_v_suffix = vk;
+                }
+            }
+        }
+
+        if (!suffixBurstBeatsNeural(best_k, best_v_suffix, T_neural, effective_p))
+        {
+            ++stats_.total_short_burst_declines;
+            out.declined_short_burst = true;
+            return out;
+        }
+
+        out.use_suffix = true;
+        out.emitted_burst_len = best_k;
+        return out;
+    }
+
+    void CPUMTPPromptSuffixController::recordTransactionOutcome(
+        bool ran_suffix,
+        uint32_t suffix_hits,
+        int executed_draft_depth,
+        uint32_t accepted_prefix,
+        uint32_t emitted_tokens,
+        double verifier_suffix_ms,
+        double baseline_neural_tx_ms) noexcept
+    {
+        ++stats_.total_transactions;
+        const double emitted_d = emitted_tokens > 0u ? static_cast<double>(emitted_tokens) : 1.0;
+
+        if (ran_suffix)
+        {
+            ++stats_.suffix_transactions;
+            const uint32_t suffix_acc = std::min(accepted_prefix, suffix_hits);
+            stats_.total_suffix_hits += suffix_hits;
+            stats_.total_suffix_accepted += suffix_acc;
+
+            if (suffix_hits > 0u)
+            {
+                const double obs_prec =
+                    static_cast<double>(suffix_acc) / static_cast<double>(suffix_hits);
+                // Fast warmup adaptation across the first 3 suffix transactions so
+                // 100%-precision verbatim copies reach k*=15 by tx 2 while 0% misses
+                // drop immediately below the profitability floor.
+                const double alpha = (stats_.suffix_transactions <= 3u) ? 0.50 : 0.25;
+                ema_suffix_precision_ = (1.0 - alpha) * ema_suffix_precision_ + alpha * obs_prec;
+            }
+
+            ++window_active_txs_;
+            window_suffix_hits_ += suffix_hits;
+            window_suffix_accepted_ += suffix_acc;
+            const double V_suffix =
+                verifier_suffix_ms > 0.0 ? verifier_suffix_ms : costs_.verifier_base_ms;
+            const double d = static_cast<double>(std::max(1, executed_draft_depth));
+            const double T_baseline =
+                baseline_neural_tx_ms > 0.0
+                    ? baseline_neural_tx_ms
+                    : (costs_.verifier_base_ms + d * costs_.neural_hop_ms);
+            window_hybrid_emitted_ += emitted_d;
+            window_hybrid_ms_ += (V_suffix + costs_.suffix_probe_ms);
+            window_baseline_emitted_ += ema_neural_emitted_;
+            window_baseline_ms_ += T_baseline;
+
+            if (window_active_txs_ >= costs_.warmup_transactions &&
+                window_suffix_hits_ > 0u)
+            {
+                const double win_prec =
+                    static_cast<double>(window_suffix_accepted_) /
+                    static_cast<double>(window_suffix_hits_);
+                const bool precision_ok = win_prec >= costs_.min_suffix_precision;
+                const bool dominates = MTPPromptSuffixEconomics::throughputStrictlyDominates(
+                    window_hybrid_emitted_,
+                    window_hybrid_ms_,
+                    window_baseline_emitted_,
+                    window_baseline_ms_,
+                    costs_.min_throughput_gain_ratio);
+
+                if (precision_ok && dominates)
+                {
+                    stats_.gate_state = MTPPromptSuffixGateState::Enabled;
+                }
+                else
+                {
+                    stats_.gate_state = MTPPromptSuffixGateState::Suppressed;
+                    cooldown_remaining_ = costs_.cooldown_transactions;
+                }
+                window_active_txs_ = 0u;
+                window_suffix_hits_ = 0u;
+                window_suffix_accepted_ = 0u;
+                window_hybrid_emitted_ = 0.0;
+                window_hybrid_ms_ = 0.0;
+                window_baseline_emitted_ = 0.0;
+                window_baseline_ms_ = 0.0;
+            }
+        }
+        else
+        {
+            ++stats_.neural_transactions;
+            ema_neural_emitted_ = 0.80 * ema_neural_emitted_ + 0.20 * emitted_d;
+            if (executed_draft_depth > 0)
+            {
+                ema_neural_depth_ =
+                    0.80 * ema_neural_depth_ + 0.20 * static_cast<double>(executed_draft_depth);
+            }
+            if (stats_.gate_state == MTPPromptSuffixGateState::Suppressed)
+            {
+                ++stats_.suppressed_transactions;
+                if (cooldown_remaining_ > 0u)
+                    --cooldown_remaining_;
+                if (cooldown_remaining_ == 0u)
+                {
+                    stats_.gate_state = MTPPromptSuffixGateState::WarmupProbe;
+                    ema_suffix_precision_ = 0.85;
+                }
+            }
+        }
+    }
+
 } // namespace llaminar2

@@ -359,6 +359,37 @@ namespace
                 checkpoint.cached_tokens);
         }
 
+        bool commitMTPShiftedRowsFromCheckpointAndPartialForward(
+            const PrefixStateSnapshot &checkpoint,
+            const int32_t *tokens,
+            int token_count,
+            int main_forward_token_count,
+            bool allow_speculative_discard = false,
+            int position_offset_override = -1) override
+        {
+            if (!tokens || token_count <= 0)
+                return false;
+            if (!commitMTPShiftedRowFromCheckpointTerminalHidden(
+                    checkpoint,
+                    tokens[0],
+                    /*already_appended_tokens=*/0,
+                    allow_speculative_discard,
+                    position_offset_override))
+            {
+                return false;
+            }
+            if (token_count <= 1)
+                return true;
+            return commitMTPShiftedRowsFromPartialForward(
+                tokens,
+                token_count,
+                /*already_appended_tokens=*/1,
+                main_forward_token_count,
+                allow_speculative_discard,
+                position_offset_override,
+                /*already_appended_shifted_kv_tokens=*/1);
+        }
+
         bool setComputeAllPositionLogits(bool enabled) override
         {
             if (!mtp_enabled)

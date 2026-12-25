@@ -2456,6 +2456,18 @@ namespace llaminar2
         }
 
         /**
+         * @brief Opt in to Track 70 ExactCertified Q4_0 shadow-screened greedy argmax
+         *        for the next ordinary penalty-free CPU M=1 decode forward.
+         *
+         * Scoped strictly to greedy penalty-free decode steps so KLD, stochastic,
+         * penalized, and raw `logits()` callers always materialize full vocabulary logits.
+         */
+        virtual void setCPUOrdinaryGreedyShadowArgmaxEnabled(bool enabled)
+        {
+            (void)enabled;
+        }
+
+        /**
          * @brief Consume a replicated main-logits publication without sampling it.
          *
          * A replicated LocalTP decode graph produces the same full-vocabulary
@@ -2602,6 +2614,34 @@ namespace llaminar2
             (void)checkpoint;
             (void)token;
             (void)already_appended_tokens;
+            (void)allow_speculative_discard;
+            (void)position_offset_override;
+            return false;
+        }
+
+        /**
+         * @brief Commit row zero from checkpoint terminal hidden plus rows
+         *        1..token_count-1 from the last verifier forward in one batched
+         *        CPU KV-only MTP sidecar call.
+         *
+         * Combines `commitMTPShiftedRowFromCheckpointTerminalHidden` (row 0)
+         * and `commitMTPShiftedRowsFromPartialForward` (rows 1..token_count-1)
+         * into a single multi-row depth-0 KV-only graph invocation so shifted
+         * KV catchup pays one weight read, one OpenMP dispatch, and one TP
+         * collective instead of two separate calls.
+         */
+        virtual bool commitMTPShiftedRowsFromCheckpointAndPartialForward(
+            const PrefixStateSnapshot &checkpoint,
+            const int32_t *tokens,
+            int token_count,
+            int main_forward_token_count,
+            bool allow_speculative_discard = false,
+            int position_offset_override = -1)
+        {
+            (void)checkpoint;
+            (void)tokens;
+            (void)token_count;
+            (void)main_forward_token_count;
             (void)allow_speculative_discard;
             (void)position_offset_override;
             return false;
@@ -2890,6 +2930,17 @@ namespace llaminar2
          * token across all participants.
          */
         virtual int sampleGreedyFromMTPLogitsOnDevice() { return -1; }
+
+        /**
+         * @brief Last shift-invariant logit-margin confidence `q in [0, 1]`
+         *        captured by CPU greedy MTP sampling (`tanh(max(0, z1-z2)/2)`).
+         *
+         * GPU lanes compute per-hop confidence directly on device via
+         * SamplingMath; CPU greedy lanes populate this during
+         * sampleGreedyFromMTPLogitsOnDevice() so Dynamic MTP 2.0 per-hop
+         * stopping observes true per-hop margin confidence across arbitrary TP/PP.
+         */
+        virtual float lastMTPDraftConfidenceQ() const { return 1.0f; }
 
         /**
          * @brief Sample MTP logits greedily and leave the token in a device slot.
@@ -3386,6 +3437,9 @@ namespace llaminar2
          *         hard failure so it does not silently copy logits to host.
          */
         virtual int sampleGreedyOnDevice() { return -1; }
+
+        /** @brief Consume one-shot CPU ExactCertified shadow top-1 token if stamped by main LMHead. */
+        virtual std::optional<int> consumeCPUOrdinaryShadowTop1() { return std::nullopt; }
 
         /**
          * @brief Optional world-rank authority imposed by a global model graph.

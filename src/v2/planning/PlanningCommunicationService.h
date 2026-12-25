@@ -23,6 +23,13 @@
 
 namespace llaminar2
 {
+    /** @brief Whether the model declares immutable row tables that may spill to host RAM. */
+    enum class PlanningHostTableScope : uint8_t
+    {
+        None = 0,
+        RankLocalImmutableTable = 1,
+    };
+
     /** @brief One common observer owns this whole physical native collective. */
     struct PlanningNativeCollectiveSample
     {
@@ -65,12 +72,16 @@ namespace llaminar2
          * @param routed_compute_policy Explicit physical contract or Automatic
          *        request intent whose candidates can choose projection ownership.
          *        A TP label alone does not identify its intermediate fabric.
+         * @param host_table_scope Whether the model declares immutable row tables
+         *        whose host-backed placement requires rank-local GPU/host service
+         *        evidence even under SingleDevice or whole-expert TP searches.
          */
         static PlanningCommunicationSamplePlan resolve(const ClusterInventory &inventory,
             const AutomaticOrchestrationRequest &request, int hidden_width, int prefill_rows,
             std::span<const PlanningAllreducePrecision> precisions,
             RoutedExpertComputePolicy routed_compute_policy = RoutedExpertComputePolicy::Apportioned,
-            PlanningLocalTPMeasurementMode mode = PlanningLocalTPMeasurementMode::NativeCollective);
+            PlanningLocalTPMeasurementMode mode = PlanningLocalTPMeasurementMode::NativeCollective,
+            PlanningHostTableScope host_table_scope = PlanningHostTableScope::None);
         /** @return Typed collective or physical-copy groups and their complete observing process ownership. */
         const std::vector<PlanningNativeCollectiveSample> &native() const noexcept { return native_; }
         /** @return Directed exact host request/reply geometries, with no inferred reverse symmetry. */
@@ -88,6 +99,8 @@ namespace llaminar2
         std::vector<int> rank_nodes_;
         /** Requested physical compute contract, not a sampled transport decision. */
         RoutedExpertComputePolicy routed_compute_policy_ = RoutedExpertComputePolicy::Apportioned;
+        /** Whether rank-local GPU/host first-touch scopes are required for hosted immutable tables. */
+        PlanningHostTableScope host_table_scope_ = PlanningHostTableScope::None;
     };
 
     /** @brief Completed native observation bound to its physical group and reporting rank. */
@@ -148,7 +161,8 @@ namespace llaminar2
             const ClusterInventory &inventory, const AutomaticOrchestrationRequest &request,
             int hidden_width, int prefill_rows, std::span<const PlanningAllreducePrecision> precisions,
             RoutedExpertComputePolicy routed_compute_policy = RoutedExpertComputePolicy::Apportioned,
-            PlanningLocalTPMeasurementMode mode = PlanningLocalTPMeasurementMode::NativeCollective);
+            PlanningLocalTPMeasurementMode mode = PlanningLocalTPMeasurementMode::NativeCollective,
+            PlanningHostTableScope host_table_scope = PlanningHostTableScope::None);
         /** @return Exact measured native groups; no prediction for an unseen subset is implied. */
         const std::vector<PlanningNativeCollectiveService> &native() const noexcept { return native_; }
         /** @return Completed host-MPI exchanges carrying canonical physical locality. */

@@ -36,6 +36,8 @@ namespace llaminar2::cuda::retained_prefill_gdn
         Q5_Q6_Q5,
         Q5_Q6_Q6,
         Q8_Q6_Q8,
+        Q5_Q5_HC6,
+        FloatMixed,
         GeneralCompat,
     };
 
@@ -48,7 +50,15 @@ namespace llaminar2::cuda::retained_prefill_gdn
         std::uint8_t ssm_out_cb,
         bool common_fast_ok = true) noexcept
     {
-        if (!common_fast_ok || hc_down_cb != 19u || hc_up_cb != 19u)
+        if (!common_fast_ok || hc_down_cb != 19u)
+            return PrefillGDNCodebookMode::GeneralCompat;
+        if (hc_up_cb == 8u)
+        {
+            if (qkv_cb == 7u && z_cb == 7u && ssm_out_cb == 7u)
+                return PrefillGDNCodebookMode::Q5_Q5_HC6;
+            return PrefillGDNCodebookMode::GeneralCompat;
+        }
+        if (hc_up_cb != 19u)
             return PrefillGDNCodebookMode::GeneralCompat;
         if (qkv_cb == 7u && z_cb == 8u)
         {

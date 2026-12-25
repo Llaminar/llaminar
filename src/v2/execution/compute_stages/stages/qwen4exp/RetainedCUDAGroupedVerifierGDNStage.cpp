@@ -109,24 +109,45 @@ namespace
         int sm_count,
         native::VerifierProjection &proj)
     {
+        proj = {};
         if (!engine || !output) return false;
         DeviceNativeQuantisedMatrixDesc desc{};
-        if (!engine->exportNativeQuantisedMatrixDesc(desc) ||
-            !desc.valid() || desc.n != n || desc.k != k ||
-            !isSupportedCodebook(desc.codebook_id) ||
-            !desc.source_identity_present)
-            return false;
-        int ordered = 0, partitions = 0;
-        if (!cudaNativeQuantisedGemvTuned_queryCanonicalM1Schedule(
-                desc.source_codebook_id, n, k, sm_count, &ordered, &partitions) ||
-            partitions <= 0 || partitions > k / 32 || (!ordered && partitions != 1))
-            return false;
-        proj.weights = desc;
-        proj.output = output;
-        proj.k_partitions = partitions;
-        proj.blocks_per_partition = (k / 32 + partitions - 1) / partitions;
-        proj.ordered_kpar = (ordered != 0);
-        return true;
+        if (engine->exportNativeQuantisedMatrixDesc(desc) &&
+            desc.valid() && desc.n == n && desc.k == k &&
+            isSupportedCodebook(desc.codebook_id) &&
+            desc.source_identity_present)
+        {
+            int ordered = 0, partitions = 0;
+            if (!cudaNativeQuantisedGemvTuned_queryCanonicalM1Schedule(
+                    desc.source_codebook_id, n, k, sm_count, &ordered, &partitions) ||
+                partitions <= 0 || partitions > k / 32 || (!ordered && partitions != 1))
+                return false;
+            proj.encoding = native::WeightEncoding::NativeQuantised;
+            proj.weights = desc;
+            proj.output = output;
+            proj.k_partitions = partitions;
+            proj.blocks_per_partition = (k / 32 + partitions - 1) / partitions;
+            proj.ordered_kpar = (ordered != 0);
+            return true;
+        }
+        ContiguousFloatingPointWeightDescriptor fdesc{};
+        if (engine->exportContiguousFloatingPointWeights(fdesc) &&
+            fdesc.valid() && fdesc.n == n && fdesc.k == k)
+        {
+            if (fdesc.type == TensorType::FP16) proj.encoding = native::WeightEncoding::FP16;
+            else if (fdesc.type == TensorType::BF16) proj.encoding = native::WeightEncoding::BF16;
+            else if (fdesc.type == TensorType::FP32) proj.encoding = native::WeightEncoding::FP32;
+            else return false;
+            proj.floating_weights = fdesc.data;
+            proj.float_n = n;
+            proj.float_k = k;
+            proj.output = output;
+            proj.k_partitions = 1;
+            proj.blocks_per_partition = 1;
+            proj.ordered_kpar = false;
+            return true;
+        }
+        return false;
     }
 
     bool exportFloatOperand(
@@ -190,6 +211,7 @@ namespace
         Qwen4ExpPrimitiveStage::BranchRMSNorm branch_norm;
         std::optional<GEMMStage::Params> injection;
         GEMMStage::Params hc_down;
+        std::optional<Qwen4ExpPrimitiveStage::ResidualDown> hc_activation;
         GEMMStage::Params hc_up;
         Qwen4ExpPrimitiveStage::ResidualRead read;
         GDNProjectionStage::Params gdn_proj;
@@ -251,7 +273,9 @@ namespace
             if (decl_.injection)
                 addOutput(dynamic_cast<TensorBase *>(decl_.injection->C), *decl_.injection->c_buffer_id, M * 4u);
             addOutput(dynamic_cast<TensorBase *>(decl_.hc_down.C), *decl_.hc_down.c_buffer_id, M * R);
-            if (decl_.hc_up.hc_residual_down)
+            if (decl_.hc_activation)
+                addOutput(decl_.hc_activation->output.tensor, decl_.hc_activation->output.buffer, M * R);
+            else if (decl_.hc_up.hc_residual_down)
                 addOutput(decl_.hc_up.hc_residual_down->activated, decl_.hc_up.hc_residual_down->buffer, M * R);
             addOutput(dynamic_cast<TensorBase *>(decl_.hc_up.C), *decl_.hc_up.c_buffer_id, M * 4u * H);
             addOutput(decl_.read.output.tensor, decl_.read.output.buffer, M * H);
@@ -543,12 +567,18 @@ namespace
 
             require(bindVerifierProjection(eng_down_, mptr(decl_.hc_down.C), decl_.low_rank, 4 * decl_.hidden, hw.sm_count, inv.hc_down),
                 "RetainedCUDAGroupedVerifierGDN unsupported HC down encoding");
-            inv.activated_down_out = decl_.hc_up.hc_residual_down
-                ? mptr(decl_.hc_up.hc_residual_down->activated) : mptr(decl_.hc_down.C);
-            require(eng_up_->exportNativeQuantisedMatrixDesc(inv.hc_up_weights) &&
-                    inv.hc_up_weights.valid() && inv.hc_up_weights.n == 4 * decl_.hidden &&
-                    inv.hc_up_weights.k == decl_.low_rank && isSupportedCodebook(inv.hc_up_weights.codebook_id),
-                "RetainedCUDAGroupedVerifierGDN unsupported HC up encoding");
+            inv.activated_down_out = decl_.hc_activation
+                ? mptr(decl_.hc_activation->output.tensor)
+                : (decl_.hc_up.hc_residual_down
+                       ? mptr(decl_.hc_up.hc_residual_down->activated) : mptr(decl_.hc_down.C));
+            if (!(eng_up_->exportNativeQuantisedMatrixDesc(inv.hc_up_weights) &&
+                  inv.hc_up_weights.valid() && inv.hc_up_weights.n == 4 * decl_.hidden &&
+                  inv.hc_up_weights.k == decl_.low_rank && isSupportedCodebook(inv.hc_up_weights.codebook_id)))
+            {
+                inv.hc_up_weights = {};
+                require(exportFloatOperand(eng_up_, 4 * decl_.hidden, decl_.low_rank, inv.hc_up_float),
+                    "RetainedCUDAGroupedVerifierGDN unsupported HC up encoding");
+            }
             inv.read_logits_out = mptr(decl_.hc_up.C);
             inv.mixed_out = mptr(decl_.read.output.tensor);
 
@@ -564,16 +594,24 @@ namespace
                 if (eng_a_->exportContiguousFloatingPointWeights(fa) && fa.valid() && fa.type == TensorType::FP16 &&
                     eng_a_->floatingActivationOperandPrecision() == FloatingActivationOperandPrecision::FP16RNE)
                     inv.alpha_weights = static_cast<const std::uint16_t *>(fa.data);
-                else
-                    require(exportFloatOperand(eng_a_, decl_.gdn_proj.n_a, decl_.hidden, inv.alpha_alt),
+                else if (!exportFloatOperand(eng_a_, decl_.gdn_proj.n_a, decl_.hidden, inv.alpha_alt))
+                {
+                    inv.alpha_alt.encoding = native::WeightEncoding::NativeQuantised;
+                    require(bindVerifierProjection(eng_a_, inv.alpha_output, decl_.gdn_proj.n_a, decl_.hidden, hw.sm_count, inv.alpha_quant) &&
+                            !inv.alpha_quant.isFloating(),
                         "RetainedCUDAGroupedVerifierGDN unsupported alpha weight encoding");
+                }
 
                 if (eng_b_->exportContiguousFloatingPointWeights(fb) && fb.valid() && fb.type == TensorType::FP16 &&
                     eng_b_->floatingActivationOperandPrecision() == FloatingActivationOperandPrecision::FP16RNE)
                     inv.beta_weights = static_cast<const std::uint16_t *>(fb.data);
-                else
-                    require(exportFloatOperand(eng_b_, decl_.gdn_proj.n_b, decl_.hidden, inv.beta_alt),
+                else if (!exportFloatOperand(eng_b_, decl_.gdn_proj.n_b, decl_.hidden, inv.beta_alt))
+                {
+                    inv.beta_alt.encoding = native::WeightEncoding::NativeQuantised;
+                    require(bindVerifierProjection(eng_b_, inv.beta_output, decl_.gdn_proj.n_b, decl_.hidden, hw.sm_count, inv.beta_quant) &&
+                            !inv.beta_quant.isFloating(),
                         "RetainedCUDAGroupedVerifierGDN unsupported beta weight encoding");
+                }
             }
 
             inv.conv_weight = fptr(decl_.conv.weight);
@@ -664,6 +702,18 @@ namespace
                 mix(reinterpret_cast<std::uintptr_t>(inv.scratch));
                 mix(reinterpret_cast<std::uintptr_t>(inv.conv_state_snapshots));
                 mix(reinterpret_cast<std::uintptr_t>(inv.recurrence_compact_deltas));
+                mix(static_cast<std::uint64_t>(inv.hc_down.encoding));
+                mix(reinterpret_cast<std::uintptr_t>(inv.hc_down.floating_weights));
+                mix(static_cast<std::uint64_t>(inv.hc_up_float.encoding));
+                mix(reinterpret_cast<std::uintptr_t>(inv.hc_up_float.floating_weights));
+                mix(static_cast<std::uint64_t>(inv.qkv.encoding));
+                mix(reinterpret_cast<std::uintptr_t>(inv.qkv.floating_weights));
+                mix(static_cast<std::uint64_t>(inv.z.encoding));
+                mix(reinterpret_cast<std::uintptr_t>(inv.z.floating_weights));
+                mix(static_cast<std::uint64_t>(inv.ssm_out.encoding));
+                mix(reinterpret_cast<std::uintptr_t>(inv.ssm_out.floating_weights));
+                mix(reinterpret_cast<std::uintptr_t>(inv.alpha_quant.weights.payload));
+                mix(reinterpret_cast<std::uintptr_t>(inv.beta_quant.weights.payload));
                 mix(reinterpret_cast<std::uintptr_t>(stream_));
                 mix(workspace_id_);
                 for (const auto &in : inputs_) mix(reinterpret_cast<std::uintptr_t>(in.tensor->gpu_data_ptr()));
@@ -805,9 +855,12 @@ bool lowerRetainedCUDAGroupedVerifierGDN(
     Qwen4ExpFullNativeHCRegion region;
     try
     {
+        const auto hc_arith = pp.force_decode_equivalent_verifier_prefill
+            ? Qwen4ExpProjectionArithmetic::DecodeEquivalentVerifier
+            : Qwen4ExpProjectionArithmetic::Ordinary;
         region = Qwen4ExpHyperconnectionBuilder::describeFullNativeReadRegion(
             graph, previousInputBoundary, read_name, Qwen4ExpHCInjectionOwnership::DiscoverInRegion,
-            Qwen4ExpProjectionArithmetic::DecodeEquivalentVerifier);
+            hc_arith);
     }
     catch (...)
     {
@@ -832,9 +885,26 @@ bool lowerRetainedCUDAGroupedVerifierGDN(
     const auto &dp = down_stage->getParams();
     const auto &up = up_stage->getParams();
 
+    const bool hc_up_two_term =
+        (up.quantized_operand_precision == QuantizedActivationOperandPrecision::TwoTermQ8) &&
+        up.hc_residual_down.has_value() && region.activation.empty();
+    std::optional<Primitive::ResidualDown> hc_act_op;
+    if (!hc_up_two_term)
+    {
+        if (region.activation.empty()) return false;
+        const auto *act_node = graph.getNode(region.activation);
+        const auto *act_stage = act_node ? dynamic_cast<const Primitive *>(act_node->stage.get()) : nullptr;
+        const auto *act = act_stage ? std::get_if<Primitive::ResidualDown>(&act_stage->getParams().operation) : nullptr;
+        if (!act || act_stage->getParams().rows.capacity != pp.m || act->lowRank != dp.n ||
+            act->input.byteOffset != 0 || act->output.byteOffset != 0 ||
+            !up.B || (up.B->native_type() != TensorType::FP16 &&
+                      up.B->native_type() != TensorType::BF16 &&
+                      up.B->native_type() != TensorType::FP32))
+            return false;
+        hc_act_op = *act;
+    }
+
     if (norm_stage->getParams().rows.capacity != pp.m ||
-        up.quantized_operand_precision != QuantizedActivationOperandPrecision::TwoTermQ8 ||
-        !up.hc_residual_down.has_value() ||
         dp.m != pp.m || up.m != pp.m || dp.n <= 0 || (dp.n % 32) != 0 ||
         dp.k != 4 * pp.k || up.n != 4 * pp.k || up.k != dp.n ||
         !dp.C || !dp.c_buffer_id || !up.C || !up.c_buffer_id ||
@@ -988,13 +1058,13 @@ bool lowerRetainedCUDAGroupedVerifierGDN(
         return false;
     }
 
-    if (!isEngineSupported(dp.prepared_store, dp.prepared_ref, pp.device_id, dp.n, dp.k, false) ||
-        !isEngineSupported(up.prepared_store, up.prepared_ref, pp.device_id, up.n, up.k, false) ||
-        !isEngineSupported(pp.prepared_store, pp.prepared_ref_qkv, pp.device_id, pp.n_qkv, pp.k, false) ||
-        !isEngineSupported(pp.prepared_store, pp.prepared_ref_z, pp.device_id, pp.n_z, pp.k, false) ||
+    if (!isEngineSupported(dp.prepared_store, dp.prepared_ref, pp.device_id, dp.n, dp.k, true) ||
+        !isEngineSupported(up.prepared_store, up.prepared_ref, pp.device_id, up.n, up.k, true) ||
+        !isEngineSupported(pp.prepared_store, pp.prepared_ref_qkv, pp.device_id, pp.n_qkv, pp.k, true) ||
+        !isEngineSupported(pp.prepared_store, pp.prepared_ref_z, pp.device_id, pp.n_z, pp.k, true) ||
         !isEngineSupported(pp.prepared_store, pp.prepared_ref_a, pp.device_id, pp.n_a, pp.k, true) ||
         !isEngineSupported(pp.prepared_store, pp.prepared_ref_b, pp.device_id, pp.n_b, pp.k, true) ||
-        !isEngineSupported(op.prepared_store, op.prepared_ref, pp.device_id, op.n, op.k, false))
+        !isEngineSupported(op.prepared_store, op.prepared_ref, pp.device_id, op.n, op.k, true))
     {
         return false;
     }
@@ -1010,6 +1080,7 @@ bool lowerRetainedCUDAGroupedVerifierGDN(
         .branch_norm = *norm_op,
         .injection = std::move(inj_params),
         .hc_down = dp,
+        .hc_activation = std::move(hc_act_op),
         .hc_up = up,
         .read = *read_op,
         .gdn_proj = pp,
@@ -1025,6 +1096,7 @@ bool lowerRetainedCUDAGroupedVerifierGDN(
     if (!region.previous_write.empty()) members.push_back(composer.ref(region.previous_write));
     members.push_back(composer.ref(region.branch_norm));
     members.push_back(composer.ref(region.down));
+    if (!region.activation.empty()) members.push_back(composer.ref(region.activation));
     members.push_back(composer.ref(region.up));
     members.push_back(composer.ref(region.read));
     if (!region.injection.empty()) members.push_back(composer.ref(region.injection));

@@ -3,6 +3,7 @@
  * @brief DeviceGraphOrchestrator method shard (51042..55992).
  */
 #include "DeviceGraphOrchestratorInternal.h"
+#include "execution/compute_stages/stages/CPULMHeadShadowScreen.h"
 #include "execution/mtp/MTPDraftDietConfig.h"
 #include "execution/mtp/MTPDraftShortlistBuilder.h"
 #include "kernels/common/LMHeadShadowScreenContract.h"
@@ -34,6 +35,10 @@ namespace llaminar2
         if (!snapshot.valid || !state_.kv_cache || seq_idx < 0 || seq_idx >= state_.batch_size)
         {
             return fail("invalid snapshot, missing KV cache, or sequence index out of range");
+        }
+        if (snapshot.terminal_hidden_only)
+        {
+            return fail("terminal-hidden-only checkpoint cannot restore full live prefix state");
         }
         if (snapshot.cached_tokens < 0 || snapshot.cached_tokens > state_.kv_cache->max_seq_len())
         {
@@ -886,10 +891,39 @@ namespace llaminar2
                !supportsMTPSpecStatePublication();
     }
 
+    std::optional<int> DeviceGraphOrchestrator::consumeCPUOrdinaryShadowTop1()
+    {
+        if (state_.device_id.is_gpu() || !workspace_allocator_)
+            return std::nullopt;
+        DeviceWorkspaceManager *ws = workspace_allocator_->getDeviceWorkspace(state_.device_id);
+        if (!ws ||
+            !ws->hasBuffer(cpu::lm_head_shadow::kLMHeadCPUShadowCompactResultBufferName) ||
+            ws->getBufferSize(cpu::lm_head_shadow::kLMHeadCPUShadowCompactResultBufferName) <
+                sizeof(cpu::lm_head_shadow::CPULMHeadShadowCompactResult))
+        {
+            return std::nullopt;
+        }
+        auto *cr = static_cast<cpu::lm_head_shadow::CPULMHeadShadowCompactResult *>(
+            ws->getBuffer(cpu::lm_head_shadow::kLMHeadCPUShadowCompactResultBufferName));
+        if (!cr ||
+            cr->magic != cpu::lm_head_shadow::CPULMHeadShadowCompactResult::kValidMagic ||
+            cr->producer_tag != cpu::lm_head_shadow::CPULMHeadShadowCompactResult::kProducerMain ||
+            cr->global_top1_id < 0)
+        {
+            return std::nullopt;
+        }
+        const int token = cr->global_top1_id;
+        cr->magic = 0;
+        cr->producer_tag = 0;
+        return token;
+    }
+
     int DeviceGraphOrchestrator::sampleGreedyOnDevice()
     {
         TensorBase *main_logits = requireCurrentMainLogits(
             DeviceLogitsSource::Main, "sampleGreedyOnDevice");
+        if (auto shadow_token = consumeCPUOrdinaryShadowTop1())
+            return *shadow_token;
 
         // The producer, not the allocated weight/shard geometry, owns the row.
         // CPU GlobalTP forward and prefix restore publish a gathered full row;
@@ -5426,6 +5460,8 @@ namespace llaminar2
             }
         }
         mtp_draft_shortlist_published_session_epoch_.reset();
+        if (!state_.device_id.is_gpu())
+            (void)publishMTPDraftShortlistOnDevice(nullptr, "cpu_prompt_tokens");
     }
 
     int DeviceGraphOrchestrator::computeMTPDraftShortlistMinimumLiveExtra()
@@ -5449,11 +5485,13 @@ namespace llaminar2
         void *producer_stream,
         const char *producer)
     {
-        if (!state_.device_id.is_gpu() || !graph_builder_)
+        if (!graph_builder_)
             return true;
         const auto &cfg = graph_builder_->config();
         const auto diet = resolveEffectiveMTPDraftDiet(cfg.mtp_draft_diet);
-        if (!diet.usesShortlistDraftHead())
+        const bool cpu_default_shortlist =
+            !state_.device_id.is_gpu() && !cfg.mtp_draft_diet.has_value();
+        if (!diet.usesShortlistDraftHead() && !cpu_default_shortlist)
             return true;
 
         DeviceWorkspaceManager *workspace =
@@ -5469,31 +5507,42 @@ namespace llaminar2
             return true;
         }
 
-        IBackend *const backend = getBackendFor(state_.device_id);
         void *dst_buf = workspace->getBuffer(kLMHeadDraftShortlistBufferName);
-        if (!producer_stream || !backend || !dst_buf)
+        if (!dst_buf)
             return false;
 
         ensureMTPDraftShortlistSpecialTokensLoaded();
         const int vocab_offset = cfg.tp_device_idx * cfg.vocab_local;
         const int vocab_local = cfg.vocab_local > 0 ? cfg.vocab_local : cfg.vocab_size;
+        const int shortlist_size = cpu_default_shortlist ? 24576 : diet.shortlist_size;
         const std::span<const int32_t> prompt_span =
-            diet.include_prompt_tokens
+            (cpu_default_shortlist || diet.include_prompt_tokens)
                 ? std::span<const int32_t>(mtp_draft_shortlist_prompt_tokens_)
                 : std::span<const int32_t>{};
         const auto plan = buildMTPDraftShardShortlist(
-            vocab_offset, vocab_local, diet.shortlist_size,
+            vocab_offset, vocab_local, shortlist_size,
             mtp_draft_shortlist_special_tokens_, prompt_span, kLMHeadDraftShortlistMaxExtraCols);
         const auto payload = plan.packDevicePayload();
         const size_t bytes = payload.size() * sizeof(int32_t);
-        if (!backend->hostToDeviceOnStream(
-                dst_buf, payload.data(), bytes,
-                state_.device_id.gpu_ordinal(), producer_stream))
+        if (!state_.device_id.is_gpu())
         {
-            LOG_ERROR("[DeviceGraphOrchestrator] Could not publish Track 77 draft LMHead shortlist"
-                      << " producer=" << (producer ? producer : "unknown")
-                      << " bytes=" << bytes);
-            return false;
+            if (workspace->getBufferSize(kLMHeadDraftShortlistBufferName) < bytes)
+                return false;
+            std::memcpy(dst_buf, payload.data(), bytes);
+        }
+        else
+        {
+            IBackend *const backend = getBackendFor(state_.device_id);
+            if (!producer_stream || !backend ||
+                !backend->hostToDeviceOnStream(
+                    dst_buf, payload.data(), bytes,
+                    state_.device_id.gpu_ordinal(), producer_stream))
+            {
+                LOG_ERROR("[DeviceGraphOrchestrator] Could not publish Track 77 draft LMHead shortlist"
+                          << " producer=" << (producer ? producer : "unknown")
+                          << " bytes=" << bytes);
+                return false;
+            }
         }
 
         mtp_draft_shortlist_published_session_epoch_ = session_epoch_;

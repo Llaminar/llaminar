@@ -15,6 +15,7 @@
 #include "MTPSpecStatePublisher.h"
 
 #include "../compute_stages/IComputeStage.h"
+#include "../compute_stages/stages/qwen4exp/Qwen4ExpPLERetainedStage.h"
 #include "../compute_stages/stages/qwen4exp/RetainedCUDAGroupedVerifierGDNStage.h"
 #include "../compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierGDNStage.h"
 #include "../compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierQSAStage.h"
@@ -23,6 +24,7 @@
 #include "../../utils/PerfStatsCollector.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <limits>
 #include <sstream>
@@ -375,20 +377,29 @@ namespace llaminar2
              */
             std::vector<CPUVerifierStateRestorePlan> restore_plans;
             restore_plans.reserve(state_stages.size());
-            std::vector<CPUVerifierStateRestoreDestination> live_destinations;
-            std::vector<IComputeStage *> native_prefix_stages;
-            std::vector<IComputeStage *> changed_stages;
-            enum class RestoreOperation : uint8_t { Copy, Zero, PhaseWord };
-            struct RestoreCopyChunk
+            struct AddressSpan
             {
-                void *destination = nullptr;
-                const void *source = nullptr;
+                uintptr_t begin = 0;
+                uintptr_t end = 0;
+                bool is_native = false;
+            };
+            std::vector<AddressSpan> live_destinations;
+            live_destinations.reserve(state_stages.size());
+            std::vector<IComputeStage *> ple_parallel_stages;
+            std::vector<IComputeStage *> native_prefix_stages;
+            std::vector<uint8_t> stage_changed(state_stages.size(), 0);
+            bool any_stage_changed = false;
+            enum class RestoreTaskKind : uint8_t { FlatCopy, SharedGDNHead };
+            struct RestoreTask
+            {
+                RestoreTaskKind kind = RestoreTaskKind::FlatCopy;
+                size_t plan_index = 0;
+                int head = 0;
+                size_t offset = 0;
                 size_t bytes = 0;
-                RestoreOperation operation = RestoreOperation::Copy;
-                float phase_word = 0.0f;
             };
             constexpr size_t kRestoreCopyChunkBytes = 128u * 1024u;
-            std::vector<RestoreCopyChunk> restore_chunks;
+            std::vector<RestoreTask> restore_tasks;
             size_t restore_bytes = 0;
             const int restore_row = host_verifier_restore_rows[0];
 
@@ -397,6 +408,10 @@ namespace llaminar2
                     "mtp",
                     "spec_state_cpu_parallel_restore_plan",
                     "decode");
+
+                // Validate stage list and identify active captured stages in exact index order.
+                std::vector<size_t> active_stage_indices;
+                active_stage_indices.reserve(state_stages.size());
                 for (size_t i = 0; i < state_stages.size(); ++i)
                 {
                     IComputeStage *stage = state_stages[i];
@@ -419,157 +434,275 @@ namespace llaminar2
                         }
                         continue;
                     }
+                    active_stage_indices.push_back(i);
+                }
 
-                    const auto first_plan=restore_plans.size();
-                    if(!stage->planCPUVerifierStateRestoreRows(host_verifier_restore_rows,plans.request_count,restore_plans))
+                // Parallelize per-stage planning + compact GDN header validation across
+                // distinct captured stages when the graph has enough stages (amortizes
+                // cross-core L2 cache-line snoops on 480 GDN head headers and 40 PLE stages).
+                bool can_parallel_plan = active_stage_indices.size() >= 8;
+                if (can_parallel_plan)
+                {
+                    std::vector<const IComputeStage *> unique_ptrs;
+                    unique_ptrs.reserve(active_stage_indices.size());
+                    for (size_t idx : active_stage_indices)
+                        unique_ptrs.push_back(state_stages[idx]);
+                    std::sort(unique_ptrs.begin(), unique_ptrs.end());
+                    can_parallel_plan =
+                        std::adjacent_find(unique_ptrs.begin(), unique_ptrs.end()) == unique_ptrs.end();
+                }
+
+                std::vector<std::vector<CPUVerifierStateRestorePlan>> per_stage_plans(
+                    active_stage_indices.size());
+                std::vector<uint8_t> per_stage_plan_ok(active_stage_indices.size(), 1);
+                std::vector<uint8_t> per_stage_prefix_ok(active_stage_indices.size(), 1);
+                auto plan_one_stage = [&](size_t k)
+                {
+                    IComputeStage *stage = state_stages[active_stage_indices[k]];
+                    auto &local_plans = per_stage_plans[k];
+                    local_plans.reserve(2);
+                    try
+                    {
+                        if (!stage->planCPUVerifierStateRestoreRows(
+                                host_verifier_restore_rows, plans.request_count, local_plans))
+                        {
+                            per_stage_plan_ok[k] = 0;
+                            return;
+                        }
+                    }
+                    catch (...)
+                    {
+                        per_stage_plan_ok[k] = 0;
+                        return;
+                    }
+                    for (const auto &restore : local_plans)
+                    {
+                        if (restore.status == CPUVerifierStateRestorePlanStatus::NoOp)
+                            continue;
+                        if (!restore.ready() || !validSharedGDNPrefix(restore))
+                        {
+                            per_stage_prefix_ok[k] = 0;
+                            return;
+                        }
+                    }
+                };
+
+                if (can_parallel_plan)
+                {
+                    auto parallel_plan = [&]()
+                    {
+#pragma omp for schedule(static)
+                        for (std::ptrdiff_t k = 0;
+                             k < static_cast<std::ptrdiff_t>(active_stage_indices.size());
+                             ++k)
+                        {
+                            plan_one_stage(static_cast<size_t>(k));
+                        }
+                    };
+                    OMP_WORKSHARE_REGION(parallel_plan);
+                }
+                else
+                {
+                    for (size_t k = 0; k < active_stage_indices.size(); ++k)
+                        plan_one_stage(k);
+                }
+
+                // Deterministic index-ordered error reporting and destination admission.
+                for (size_t k = 0; k < active_stage_indices.size(); ++k)
+                {
+                    const size_t i = active_stage_indices[k];
+                    IComputeStage *stage = state_stages[i];
+                    if (!per_stage_plan_ok[k])
                     {
                         std::ostringstream msg;
                         msg << "CPU request-owned MTP publication could not plan a native restore for captured stage "
                             << stage->name() << " at index " << i;
-                        return batchPublicationFailure(plans,msg.str());
+                        return batchPublicationFailure(plans, msg.str());
                     }
-                    bool native_commit=false,stage_work=false;
-                    for(std::size_t plan_index=first_plan;plan_index<restore_plans.size();++plan_index)
+                    if (!per_stage_prefix_ok[k])
                     {
-                    const auto &restore=restore_plans[plan_index];
-                    if(restore.status==CPUVerifierStateRestorePlanStatus::NoOp)continue;
-                    if(!restore.ready() || !validSharedGDNPrefix(restore))return batchPublicationFailure(plans,
-                        "CPU request-owned MTP publication returned an invalid immutable restore plan");
+                        return batchPublicationFailure(plans,
+                            "CPU request-owned MTP publication returned an invalid immutable restore plan");
+                    }
 
-                    const auto admit_destination = [&](CPUVerifierStateRestoreDestination span) {
-                        const uintptr_t begin = reinterpret_cast<uintptr_t>(span.data);
-                        if (!span.data || !span.bytes ||
-                            span.bytes > std::numeric_limits<uintptr_t>::max() - begin ||
-                            span.bytes > std::numeric_limits<size_t>::max() - restore_bytes)
-                            return false;
-                        for (const auto &planned : live_destinations)
-                        {
-                            const uintptr_t planned_begin = reinterpret_cast<uintptr_t>(planned.data);
-                            if (begin < planned_begin + planned.bytes && planned_begin < begin + span.bytes)
+                    bool native_commit = false;
+                    bool stage_work = false;
+                    for (auto &restore : per_stage_plans[k])
+                    {
+                        if (restore.status == CPUVerifierStateRestorePlanStatus::NoOp)
+                            continue;
+
+                        const auto admit_destination = [&](CPUVerifierStateRestoreDestination span, bool is_native) {
+                            const uintptr_t begin = reinterpret_cast<uintptr_t>(span.data);
+                            if (!span.data || !span.bytes ||
+                                span.bytes > std::numeric_limits<uintptr_t>::max() - begin ||
+                                span.bytes > std::numeric_limits<size_t>::max() - restore_bytes)
                                 return false;
+                            live_destinations.push_back({begin, begin + span.bytes, is_native});
+                            restore_bytes += span.bytes;
+                            return true;
+                        };
+                        if (restore.kind == CPUVerifierStateRestorePlanKind::NativeAcceptedPrefixCommit)
+                        {
+                            for (const auto &span : restore.native_destinations)
+                                if (!admit_destination(span, /*is_native=*/true))
+                                    return batchPublicationFailure(plans,
+                                        "CPU request-owned MTP publication has invalid or overlapping native-prefix live destinations");
+                            // A Ready native operation is still a publication when its
+                            // exact payload is empty; its own validated live predicate owns that case.
+                            native_commit = stage_work = true;
                         }
-                        live_destinations.push_back(span);
-                        restore_bytes += span.bytes;
-                        return true;
-                    };
-                    if (restore.kind == CPUVerifierStateRestorePlanKind::NativeAcceptedPrefixCommit)
-                    {
-                        for (const auto &span : restore.native_destinations)
-                            if (!admit_destination(span))
+                        else
+                        {
+                            const uintptr_t destination_begin = reinterpret_cast<uintptr_t>(restore.destination);
+                            const uintptr_t source_begin = reinterpret_cast<uintptr_t>(restore.source);
+                            const size_t source_bytes = publicationSourceBytes(restore);
+                            if (source_bytes > std::numeric_limits<uintptr_t>::max() - source_begin ||
+                                restore.bytes > std::numeric_limits<uintptr_t>::max() - destination_begin ||
+                                (destination_begin < source_begin + source_bytes && source_begin < destination_begin + restore.bytes) ||
+                                !admit_destination({restore.destination, restore.bytes}, /*is_native=*/false))
                                 return batchPublicationFailure(plans,
-                                    "CPU request-owned MTP publication has invalid or overlapping native-prefix live destinations");
-                        // A Ready native operation is still a publication when its
-                        // exact payload is empty; its own validated live predicate owns that case.
-                        native_commit=stage_work=true;
+                                    "CPU request-owned MTP publication has invalid or overlapping snapshot live destinations");
+                            stage_work = true;
+                        }
+                        restore_plans.push_back(std::move(restore));
                     }
-                    else
+                    if (native_commit)
                     {
-                        const uintptr_t destination_begin = reinterpret_cast<uintptr_t>(restore.destination);
-                        const uintptr_t source_begin = reinterpret_cast<uintptr_t>(restore.source);
-                        const size_t source_bytes=publicationSourceBytes(restore);
-                        if (source_bytes > std::numeric_limits<uintptr_t>::max() - source_begin ||
-                            restore.bytes > std::numeric_limits<uintptr_t>::max() - destination_begin ||
-                            (destination_begin < source_begin + source_bytes && source_begin < destination_begin + restore.bytes) ||
-                            !admit_destination({restore.destination, restore.bytes}))
-                            return batchPublicationFailure(plans,
-                                "CPU request-owned MTP publication has invalid or overlapping snapshot live destinations");
-                        stage_work=true;
+                        // Qwen4ExpPLERetainedStage::restoreVerifierStateCaptureRow(s)
+                        // executes pure disjoint host memcpy with zero OpenMP calls,
+                        // so all layers can run in parallel inside the copy team.
+                        // Other native stages (e.g. QSA using OMP_SINGLE) remain
+                        // outside the copy team to preserve their worksharing contract.
+                        if (dynamic_cast<Qwen4ExpPLERetainedStage *>(stage) != nullptr)
+                            ple_parallel_stages.push_back(stage);
+                        else
+                            native_prefix_stages.push_back(stage);
                     }
-
+                    if (stage_work)
+                    {
+                        stage_changed[i] = 1;
+                        any_stage_changed = true;
                     }
-                    if(native_commit)native_prefix_stages.push_back(stage);
-                    if(stage_work)changed_stages.push_back(stage);
                 }
 
                 // All inputs remain immutable until the entire transaction is
-                // copied. A live destination may alias neither another live bank
-                // nor another plan's full input span, including compact history.
-                for (const auto &destination : live_destinations)
-                    for (const auto &source_plan : restore_plans)
-                        if (source_plan.status == CPUVerifierStateRestorePlanStatus::Ready &&
-                            CPUSharedGDNSnapshots::buffersOverlap(
-                                destination.data,destination.bytes,
-                                source_plan.source,publicationSourceBytes(source_plan)))
-                            return batchPublicationFailure(plans,
-                                "CPU request-owned MTP publication live destination aliases a retained input span");
-
-                // Every task emits a nonempty disjoint piece of the already
-                // checked canonical byte total, so this exact task count cannot
-                // exceed restore_bytes or overflow its validated size domain.
-                const auto chunks_for=[](size_t bytes) {
-                    return bytes/kRestoreCopyChunkBytes+(bytes%kRestoreCopyChunkBytes!=0);
-                };
-                size_t restore_chunk_count=0;
-                for(const auto &restore : restore_plans)
+                // copied. Reject overlapping live destinations and any live
+                // destination aliasing a retained input span in O((N+M) log(N+M))
+                // before writing a single live byte.
+                std::sort(live_destinations.begin(), live_destinations.end(),
+                          [](const AddressSpan &a, const AddressSpan &b) {
+                              return a.begin < b.begin;
+                          });
+                for (size_t d = 1; d < live_destinations.size(); ++d)
                 {
-                    if (restore.status != CPUVerifierStateRestorePlanStatus::Ready ||
-                        restore.kind == CPUVerifierStateRestorePlanKind::NativeAcceptedPrefixCommit)
-                        continue;
-                    if (!restore.shared_gdn_prefix) {
-                        restore_chunk_count+=chunks_for(restore.bytes);
-                        continue;
-                    }
-                    const auto &accepted=*restore.shared_gdn_prefix;
-                    const auto &t=accepted.transaction;
-                    const CPUGDNStateLayout layout(t.heads,t.dk,t.dv);
-                    const size_t span=CPUSharedGDNSnapshots::headFloats(layout,t.width);
-                    for(int head=0;head<t.heads;++head) {
-                        const auto candidate=CPUSharedGDNSnapshots(layout,
-                            t.slots+static_cast<size_t>(head)*span,t.width).candidate(accepted.row);
-                        restore_chunk_count+=1+chunks_for(static_cast<size_t>(layout.matrixFloats())*sizeof(float))
-                            +chunks_for(static_cast<size_t>(candidate.phase)*layout.recordFloats()*sizeof(float))
-                            +chunks_for(static_cast<size_t>(8-candidate.phase)*layout.recordFloats()*sizeof(float));
+                    if (live_destinations[d].begin < live_destinations[d - 1].end)
+                    {
+                        const bool involves_native =
+                            live_destinations[d].is_native ||
+                            live_destinations[d - 1].is_native;
+                        return batchPublicationFailure(
+                            plans,
+                            involves_native
+                                ? "CPU request-owned MTP publication has invalid or overlapping native-prefix live destinations"
+                                : "CPU request-owned MTP publication has invalid or overlapping snapshot live destinations");
                     }
                 }
-                restore_chunks.reserve(restore_chunk_count);
-                const auto append_chunks = [&](void *destination,const void *source,
-                    size_t bytes,RestoreOperation operation)
+
+                std::vector<AddressSpan> source_spans;
+                source_spans.reserve(restore_plans.size());
+                for (const auto &source_plan : restore_plans)
                 {
-                    auto *target=static_cast<std::byte *>(destination);
-                    const auto *input=static_cast<const std::byte *>(source);
-                    for(size_t offset=0;offset<bytes;offset+=kRestoreCopyChunkBytes)
-                        restore_chunks.push_back({.destination=target+offset,
-                            .source=operation==RestoreOperation::Copy ? input+offset : nullptr,
-                            .bytes=std::min(kRestoreCopyChunkBytes,bytes-offset),
-                            .operation=operation});
+                    if (source_plan.status != CPUVerifierStateRestorePlanStatus::Ready)
+                        continue;
+                    const size_t src_bytes = publicationSourceBytes(source_plan);
+                    if (src_bytes == 0)
+                        continue;
+                    const uintptr_t src_begin = reinterpret_cast<uintptr_t>(source_plan.source);
+                    if (src_bytes > std::numeric_limits<uintptr_t>::max() - src_begin)
+                        return batchPublicationFailure(plans,
+                            "CPU request-owned MTP publication live destination aliases a retained input span");
+                    source_spans.push_back({src_begin, src_begin + src_bytes});
+                }
+                std::sort(source_spans.begin(), source_spans.end(),
+                          [](const AddressSpan &a, const AddressSpan &b) {
+                              return a.begin < b.begin;
+                          });
+                {
+                    size_t di = 0;
+                    size_t si = 0;
+                    while (di < live_destinations.size() && si < source_spans.size())
+                    {
+                        const AddressSpan &dst = live_destinations[di];
+                        const AddressSpan &src = source_spans[si];
+                        if (dst.begin < src.end && src.begin < dst.end)
+                            return batchPublicationFailure(plans,
+                                "CPU request-owned MTP publication live destination aliases a retained input span");
+                        if (dst.end <= src.begin)
+                            ++di;
+                        else
+                            ++si;
+                    }
+                }
+
+                // Every task owns a disjoint canonical destination slice: one
+                // work item per GDN head (so epoch-unchanged skipping and
+                // per-head copies execute in parallel across cores without
+                // per-head planning overhead) and 128 KB chunks for flat copies.
+                const auto chunks_for = [](size_t bytes) {
+                    return bytes / kRestoreCopyChunkBytes + (bytes % kRestoreCopyChunkBytes != 0);
                 };
+                size_t restore_task_count = 0;
                 for (const auto &restore : restore_plans)
                 {
                     if (restore.status != CPUVerifierStateRestorePlanStatus::Ready ||
                         restore.kind == CPUVerifierStateRestorePlanKind::NativeAcceptedPrefixCommit)
                         continue;
-                    if (!restore.shared_gdn_prefix)
-                    {
-                        append_chunks(restore.destination,restore.source,restore.bytes,RestoreOperation::Copy);
+                    if (restore.shared_gdn_prefix)
+                        restore_task_count += static_cast<size_t>(restore.shared_gdn_prefix->transaction.heads);
+                    else
+                        restore_task_count += chunks_for(restore.bytes);
+                }
+                restore_tasks.reserve(restore_task_count);
+                for (size_t plan_index = 0; plan_index < restore_plans.size(); ++plan_index)
+                {
+                    const auto &restore = restore_plans[plan_index];
+                    if (restore.status != CPUVerifierStateRestorePlanStatus::Ready ||
+                        restore.kind == CPUVerifierStateRestorePlanKind::NativeAcceptedPrefixCommit)
                         continue;
-                    }
-                    const auto &accepted=*restore.shared_gdn_prefix;
-                    const auto &t=accepted.transaction;
-                    const CPUGDNStateLayout layout(t.heads,t.dk,t.dv);
-                    const size_t span=CPUSharedGDNSnapshots::headFloats(layout,t.width);
-                    for(int head=0;head<t.heads;++head)
+                    if (restore.shared_gdn_prefix)
                     {
-                        CPUSharedGDNSnapshots snapshot(layout,t.slots+static_cast<size_t>(head)*span,t.width);
-                        const auto candidate=snapshot.candidate(accepted.row);
-                        auto *target=static_cast<float *>(restore.destination)+static_cast<size_t>(head)*layout.headFloats();
-                        restore_chunks.push_back({.destination=target,.source=nullptr,
-                            .bytes=sizeof(float),.operation=RestoreOperation::PhaseWord,
-                            .phase_word=static_cast<float>(candidate.phase)});
-                        append_chunks(target+1,snapshot.checkpoint(candidate.checkpoint),
-                            static_cast<size_t>(layout.matrixFloats())*sizeof(float),RestoreOperation::Copy);
-                        append_chunks(layout.record(target,0),snapshot.record(candidate.prefix-candidate.phase),
-                            static_cast<size_t>(candidate.phase)*layout.recordFloats()*sizeof(float),RestoreOperation::Copy);
-                        append_chunks(layout.record(target,candidate.phase),nullptr,
-                            static_cast<size_t>(CPUGDNStateLayout::kPeriod-candidate.phase)*layout.recordFloats()*sizeof(float),RestoreOperation::Zero);
+                        const int heads = restore.shared_gdn_prefix->transaction.heads;
+                        for (int head = 0; head < heads; ++head)
+                        {
+                            restore_tasks.push_back({
+                                .kind = RestoreTaskKind::SharedGDNHead,
+                                .plan_index = plan_index,
+                                .head = head});
+                        }
+                    }
+                    else
+                    {
+                        for (size_t offset = 0; offset < restore.bytes; offset += kRestoreCopyChunkBytes)
+                        {
+                            restore_tasks.push_back({
+                                .kind = RestoreTaskKind::FlatCopy,
+                                .plan_index = plan_index,
+                                .offset = offset,
+                                .bytes = std::min(kRestoreCopyChunkBytes, restore.bytes - offset)});
+                        }
                     }
                 }
             }
 
-            if(require_captured_stage && any_restore && changed_stages.empty())
+            if(require_captured_stage && any_restore && !any_stage_changed)
                 return batchPublicationFailure(plans,
                     "CPU request-owned MTP publication required a captured stage but planned no state write");
 
-            if(!restore_chunks.empty())
+            size_t epoch_unchanged_heads = 0;
+            size_t total_gdn_heads = 0;
+            std::atomic<bool> ple_commit_ok{true};
+            if (!restore_tasks.empty() || !ple_parallel_stages.empty())
             {
                 PerfStatsCollector::ScopedTimer timer(
                     "mtp",
@@ -577,48 +710,156 @@ namespace llaminar2
                     "decode");
                 auto copy_restore_plans = [&]()
                 {
-#pragma omp for schedule(static)
-                for (std::ptrdiff_t i = 0;
-                     i < static_cast<std::ptrdiff_t>(restore_chunks.size());
-                     ++i)
-                {
-                    const RestoreCopyChunk &restore =
-                        restore_chunks[static_cast<size_t>(i)];
-                        switch(restore.operation)
+#pragma omp for schedule(static) reduction(+:epoch_unchanged_heads, total_gdn_heads) nowait
+                    for (std::ptrdiff_t i = 0;
+                         i < static_cast<std::ptrdiff_t>(restore_tasks.size());
+                         ++i)
+                    {
+                        const RestoreTask &task = restore_tasks[static_cast<size_t>(i)];
+                        const auto &restore = restore_plans[task.plan_index];
+                        if (task.kind == RestoreTaskKind::FlatCopy)
                         {
-                            case RestoreOperation::Copy:
-                                std::memcpy(restore.destination,restore.source,restore.bytes);
-                                break;
-                            case RestoreOperation::Zero:
-                                std::memset(restore.destination,0,restore.bytes);
-                                break;
-                            case RestoreOperation::PhaseWord:
-                                std::memcpy(restore.destination,&restore.phase_word,sizeof(float));
-                                break;
+                            std::memcpy(
+                                static_cast<std::byte *>(restore.destination) + task.offset,
+                                static_cast<const std::byte *>(restore.source) + task.offset,
+                                task.bytes);
+                            continue;
+                        }
+
+                        ++total_gdn_heads;
+                        const auto &accepted = *restore.shared_gdn_prefix;
+                        const auto &t = accepted.transaction;
+                        const CPUGDNStateLayout layout(t.heads, t.dk, t.dv);
+                        const size_t span = CPUSharedGDNSnapshots::headFloats(layout, t.width);
+                        CPUSharedGDNSnapshots snapshot(
+                            layout,
+                            t.slots + static_cast<size_t>(task.head) * span,
+                            t.width);
+                        const auto candidate = snapshot.candidate(accepted.row);
+                        auto *target = static_cast<float *>(restore.destination) +
+                                       static_cast<size_t>(task.head) * layout.headFloats();
+                        const int initial_phase = snapshot.initialPhase();
+
+                        // When the stage authenticated that `restore.destination`
+                        // is the exact immutable initial bank preserved by
+                        // runShared() and this candidate stayed within epoch 0
+                        // (checkpoint == 0), both the 64 KB checkpoint matrix
+                        // and pre-existing records [0..initial_phase) are
+                        // already bit-identical in `target`. We also verify the
+                        // persisted phase word matches `initial_phase` before
+                        // taking the delta-only write.
+                        uint32_t current_phase_bits = 0;
+                        std::memcpy(&current_phase_bits, target, sizeof(current_phase_bits));
+                        const float expected_initial_phase_word = static_cast<float>(initial_phase);
+                        uint32_t expected_phase_bits = 0;
+                        std::memcpy(&expected_phase_bits, &expected_initial_phase_word, sizeof(expected_phase_bits));
+                        const bool skip_unchanged_epoch_prefix =
+                            candidate.checkpoint == 0 &&
+                            t.immutable_initial_bank != nullptr &&
+                            restore.destination == t.immutable_initial_bank &&
+                            current_phase_bits == expected_phase_bits &&
+                            candidate.phase >= initial_phase;
+
+                        const float phase_word = static_cast<float>(candidate.phase);
+                        std::memcpy(target, &phase_word, sizeof(float));
+                        if (skip_unchanged_epoch_prefix)
+                        {
+                            ++epoch_unchanged_heads;
+                            const int delta_records = candidate.phase - initial_phase;
+                            if (delta_records > 0)
+                            {
+                                std::memcpy(
+                                    layout.record(target, initial_phase),
+                                    snapshot.record(initial_phase),
+                                    static_cast<size_t>(delta_records) * layout.recordFloats() * sizeof(float));
+                            }
+                        }
+                        else
+                        {
+                            std::memcpy(
+                                target + 1,
+                                snapshot.checkpoint(candidate.checkpoint),
+                                static_cast<size_t>(layout.matrixFloats()) * sizeof(float));
+                            if (candidate.phase > 0)
+                            {
+                                std::memcpy(
+                                    layout.record(target, 0),
+                                    snapshot.record(candidate.prefix - candidate.phase),
+                                    static_cast<size_t>(candidate.phase) * layout.recordFloats() * sizeof(float));
+                            }
+                        }
+                        const int zero_records = CPUGDNStateLayout::kPeriod - candidate.phase;
+                        if (zero_records > 0)
+                        {
+                            std::memset(
+                                layout.record(target, candidate.phase),
+                                0,
+                                static_cast<size_t>(zero_records) * layout.recordFloats() * sizeof(float));
+                        }
+                    }
+
+#pragma omp for schedule(static)
+                    for (std::ptrdiff_t p = 0;
+                         p < static_cast<std::ptrdiff_t>(ple_parallel_stages.size());
+                         ++p)
+                    {
+                        IComputeStage *stage = ple_parallel_stages[static_cast<size_t>(p)];
+                        try
+                        {
+                            const bool ok =
+                                (plans.request_count == 1
+                                     ? stage->restoreVerifierStateCaptureRow(restore_row, stream)
+                                     : stage->restoreVerifierStateCaptureRows(
+                                           host_verifier_restore_rows, plans.request_count, stream));
+                            if (!ok)
+                                ple_commit_ok.store(false, std::memory_order_relaxed);
+                        }
+                        catch (...)
+                        {
+                            ple_commit_ok.store(false, std::memory_order_relaxed);
                         }
                     }
                 };
                 OMP_WORKSHARE_REGION(copy_restore_plans);
             }
+            if (!ple_commit_ok.load(std::memory_order_relaxed))
+                return batchPublicationFailure(plans,
+                    "CPU request-owned MTP validated native-prefix commit failed");
 
-            /* Native prefix kernels own their worksharing policy. Calling them outside
-             * the copy team avoids entering OMP_SINGLE/collective worksharing from one
-             * worker, while retaining parallel channel copies for the PLE history.
-             * All candidate bounds and all live destinations were admitted above.
+            /* Remaining native prefix kernels (e.g. QSA using OMP_SINGLE) own
+             * their worksharing policy and run outside the copy team.
              */
             for (IComputeStage *stage : native_prefix_stages)
                 if (!(plans.request_count==1 ? stage->restoreVerifierStateCaptureRow(restore_row,stream) :
                     stage->restoreVerifierStateCaptureRows(host_verifier_restore_rows,plans.request_count,stream)))
                     return batchPublicationFailure(plans,
                         "CPU request-owned MTP validated native-prefix commit failed");
+
+            size_t compact_plan_count = 0;
+            size_t compact_plan_bytes = 0;
             for (const auto &restore : restore_plans)
+            {
                 if (restore.shared_gdn_prefix)
                 {
-                    PerfStatsCollector::addCounter("kernel","cpu_gdn_shared_accepted_materializations",1,"publication","cpu");
-                    PerfStatsCollector::addCounter("kernel","cpu_gdn_shared_accepted_materialization_bytes",
-                        static_cast<double>(restore.bytes),"publication","cpu");
-                    PerfStatsCollector::addCounter("mtp","spec_state_cpu_compact_scatter_plans",1,"decode","cpu");
+                    ++compact_plan_count;
+                    compact_plan_bytes += restore.bytes;
                 }
+            }
+            if (compact_plan_count > 0)
+            {
+                PerfStatsCollector::addCounter("kernel","cpu_gdn_shared_accepted_materializations",
+                    static_cast<double>(compact_plan_count),"publication","cpu");
+                PerfStatsCollector::addCounter("kernel","cpu_gdn_shared_accepted_materialization_bytes",
+                    static_cast<double>(compact_plan_bytes),"publication","cpu");
+                PerfStatsCollector::addCounter("mtp","spec_state_cpu_compact_scatter_plans",
+                    static_cast<double>(compact_plan_count),"decode","cpu");
+            }
+            if (epoch_unchanged_heads > 0)
+            {
+                PerfStatsCollector::addCounter("mtp","spec_state_cpu_gdn_epoch_unchanged_head_skips",
+                    static_cast<double>(epoch_unchanged_heads),"decode","cpu",
+                    {{"total_heads", std::to_string(total_gdn_heads)}});
+            }
 
             {
                 PerfStatsCollector::ScopedTimer timer(
@@ -628,7 +869,7 @@ namespace llaminar2
                 for (size_t i = 0; i < state_stages.size(); ++i)
                 {
                     IComputeStage *stage = state_stages[i];
-                    if (std::find(changed_stages.begin(),changed_stages.end(),stage)!=changed_stages.end())
+                    if (stage_changed[i])
                     {
                         ++result.restored_stage_count;
                         stage->clearVerifierStateCaptureBindingAfterPublication();
@@ -645,9 +886,9 @@ namespace llaminar2
                 "decode",
                 device.toString(),
                 {{"restore_spans", std::to_string(restore_plans.size())},
-                 {"restore_chunks", std::to_string(restore_chunks.size())},
+                 {"restore_tasks", std::to_string(restore_tasks.size())},
                  {"copy_chunk_bytes", std::to_string(kRestoreCopyChunkBytes)},
-                 {"native_prefix_commits", std::to_string(native_prefix_stages.size())},
+                 {"native_prefix_commits", std::to_string(native_prefix_stages.size() + ple_parallel_stages.size())},
                  {"publication_policy", "validated_snapshot_and_native_prefix_publication"}});
             return result;
         }

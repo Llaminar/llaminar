@@ -64,4 +64,23 @@ namespace llaminar2::cpu::native_quantised::x86_panel
     void projectPooledChunk(const CPUNativeQuantisedWeightView &weights, Format format, const Q8_1Block *activation,
                             float *output, int rows, int output_stride, int partitions, int lanes, int chunk,
                             float *slot);
+
+    /**
+     * @brief Execute one 64-column chunk of a gathered strip (indexed row pointers) on the calling worker's slot.
+     * @param weights Borrowed admitted resident weights of the expert/projection.
+     * @param format Exact decoder for those weights (formatFor() of their encoding).
+     * @param row_ptrs Array of @p rows pointers to each live row's Q8_1 activation blocks.
+     * @param output Contiguous row-major 64-column strip buffer `[rows][64]` owned by the worker.
+     * @param rows Live strip row count (`rows >= min_pooled_rows`).
+     * @param partitions Exact serial K partition count (`>= 1`).
+     * @param lanes Runtime x86 vector width (`8` AVX2, `16` AVX-512).
+     * @param chunk Physical 64-column chunk owned by this task.
+     * @param slot Worker-private scratch slot of at least `workerFloats(format, pooledStrip(lanes), rows, blocks, partitions)` floats.
+     *
+     * Decodes each K panel once into @p slot and consumes it across all @p rows with
+     * the exact serial M=1 arithmetic (zero activation copy, bit-exact with serial M=1).
+     */
+    void projectIndexedStripChunk(const CPUNativeQuantisedWeightView &weights, Format format,
+                                  const Q8_1Block *const *row_ptrs, float (*output)[64], int rows, int partitions,
+                                  int lanes, int chunk, float *slot);
 } // namespace llaminar2::cpu::native_quantised::x86_panel

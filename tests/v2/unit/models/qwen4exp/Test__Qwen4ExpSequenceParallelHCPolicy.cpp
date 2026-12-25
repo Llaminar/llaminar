@@ -3,9 +3,15 @@
  * @brief Device-free unit tests for QFN Sequence-Parallel HyperConnections geometry and crossover gates.
  */
 #include "models/qwen4exp/Qwen4ExpSequenceParallelHCPolicy.h"
+#include "tensors/Tensors.h"
+#include "utils/CPUFeatures.h"
 
+#include <cstring>
 #include <gtest/gtest.h>
 #include <vector>
+#if defined(HAVE_ONEDNN) && defined(__AVX512F__) && defined(__FMA__)
+#include <immintrin.h>
+#endif
 
 using namespace llaminar2;
 
@@ -148,3 +154,64 @@ TEST(Test__Qwen4ExpSequenceParallelHCPolicy, CalibratedCrossoverGatesROCmAndCUDA
         EXPECT_FALSE(shouldUseQwen4ExpSequenceParallelHC(x));
     }
 }
+
+#if defined(HAVE_ONEDNN) && defined(__AVX512F__) && defined(__FMA__)
+TEST(Test__Qwen4ExpSequenceParallelHCPolicy, FusedHCInjectKBlock1024MatchesFloatingPointGemmBitExact)
+{
+    if (activeISALevel() < ISALevel::AVX512)
+        GTEST_SKIP() << "AVX-512 runtime ISA not active";
+
+    constexpr int H = 2048;
+    constexpr int K = 4 * H;
+    constexpr int N = 4;
+
+    auto weight = std::make_unique<FP32Tensor>(std::vector<size_t>{static_cast<size_t>(N), static_cast<size_t>(K)});
+    float *w_ptr = weight->mutable_data();
+    for (int n = 0; n < N; ++n)
+        for (int k = 0; k < K; ++k)
+            w_ptr[static_cast<size_t>(n) * K + k] = ((((n * 37 + k * 13) % 61) - 30) / 128.0f);
+
+    std::vector<float> w_t(static_cast<size_t>(K) * N);
+    for (int k = 0; k < K; ++k)
+        for (int n = 0; n < N; ++n)
+            w_t[static_cast<size_t>(k) * N + n] = w_ptr[static_cast<size_t>(n) * K + k];
+
+    auto gemm = weight->createGemm();
+    ASSERT_NE(gemm, nullptr);
+
+    for (const int M : {65, 218, 219, 256})
+    {
+        SCOPED_TRACE(::testing::Message() << "M=" << M);
+        auto act = std::make_unique<FP32Tensor>(std::vector<size_t>{static_cast<size_t>(M), static_cast<size_t>(K)});
+        auto ref_out = std::make_unique<FP32Tensor>(std::vector<size_t>{static_cast<size_t>(M), static_cast<size_t>(N)});
+        float *a_ptr = act->mutable_data();
+        for (int m = 0; m < M; ++m)
+            for (int k = 0; k < K; ++k)
+                a_ptr[static_cast<size_t>(m) * K + k] = ((((m * 29 + k * 17) % 53) - 26) / 64.0f);
+
+        ASSERT_TRUE(gemm->multiply_tensor(act.get(), ref_out.get(), M, N, K, true, 1.0f, 0.0f));
+
+        std::vector<float> fused_out(static_cast<size_t>(M) * N, 0.0f);
+        for (int row = 0; row < M; ++row)
+        {
+            __m128 acc = _mm_setzero_ps();
+            for (int br = 0; br < 4; ++br)
+            {
+                const float *n_br = a_ptr + static_cast<size_t>(row) * K + static_cast<size_t>(br) * H;
+                const float *wt0 = w_t.data() + static_cast<size_t>(br) * H * 4u;
+                const float *wt1 = wt0 + 1024u * 4u;
+                __m128 p0 = _mm_setzero_ps(), p1 = _mm_setzero_ps();
+                for (int k = 0; k < 1024; ++k)
+                {
+                    p0 = _mm_fmadd_ps(_mm_broadcast_ss(n_br + k), _mm_loadu_ps(wt0 + static_cast<size_t>(k) * 4u), p0);
+                    p1 = _mm_fmadd_ps(_mm_broadcast_ss(n_br + 1024 + k), _mm_loadu_ps(wt1 + static_cast<size_t>(k) * 4u), p1);
+                }
+                acc = _mm_add_ps(_mm_add_ps(acc, p0), p1);
+            }
+            _mm_storeu_ps(fused_out.data() + static_cast<size_t>(row) * N, acc);
+        }
+
+        EXPECT_EQ(std::memcmp(ref_out->data(), fused_out.data(), fused_out.size() * sizeof(float)), 0);
+    }
+}
+#endif

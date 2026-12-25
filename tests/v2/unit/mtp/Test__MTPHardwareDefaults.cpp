@@ -207,6 +207,15 @@ namespace
                 .is_superblock = false, .present = true}};
     }
 
+    /** @brief Authenticated published Qwen4-35B-A3B planning geometry, without any model payload. */
+    ModelConfig ordinaryQwen435BA3B()
+    {
+        return {.name = "qwen4exp", .n_layers = 40, .n_heads = 16, .n_kv_heads = 2,
+            .hidden_size = 2048, .intermediate_size = 512, .vocab_size = 248320, .head_dim = 256,
+            .terminal_head_source = {.codebook_id = native_quantised_formats::Q6_K.codebook_id,
+                .is_superblock = true, .present = true}};
+    }
+
     /**
      * @brief Build one observed MI50 clique with exact local TP addresses.
      * @param count Synthetic physical participants, including unmeasured negative degrees.
@@ -250,6 +259,55 @@ namespace
         }
         EXPECT_EQ(config.mtp.terminal_head_policy, MTPTerminalHeadPolicy::Automatic);
     }
+}
+
+/** @test Qwen4-35B-A3B (40L/2048/512/16Q/2KV) selects VocabularySharded on equal local GPU TP and rejects mutations. */
+TEST(MTPHardwareDefaults, Qwen435BA3BOrdinaryHeadDefaultsSelectEqualLocalTPAndRejectMutations)
+{
+    const auto model = ordinaryQwen435BA3B();
+    auto [config, cluster] = ordinaryQFNLocalTP(4);
+    expectOrdinaryQFNPolicy(config, model, cluster, MTPTerminalHeadPolicy::VocabularySharded);
+
+    auto mtp_config = config;
+    mtp_config.mtp.enabled = true;
+    expectOrdinaryQFNPolicy(mtp_config, model, cluster, MTPTerminalHeadPolicy::VocabularySharded);
+
+    // Named-domain equal TP=4 on MI50 and 2xRTX3090 also select VocabularySharded.
+    auto named_config = config;
+    named_config.domain_definitions = {domain("terminal", config.tp_devices, {0, 0, 0, 0})};
+    named_config.tp_devices.clear();
+    expectOrdinaryQFNPolicy(named_config, model, cluster, MTPTerminalHeadPolicy::VocabularySharded);
+
+    {
+        OrchestrationConfig cuda_cfg;
+        cuda_cfg.tp_devices = {address(DeviceType::CUDA, 0), address(DeviceType::CUDA, 1)};
+        const auto cuda_cluster = inventory({{card(DeviceType::CUDA, 0), card(DeviceType::CUDA, 1)}});
+        expectOrdinaryQFNPolicy(cuda_cfg, model, cuda_cluster, MTPTerminalHeadPolicy::VocabularySharded);
+    }
+
+    // 1xMI50 stays MirroredFullVocabulary.
+    {
+        const auto [single_cfg, single_cluster] = ordinaryQFNLocalTP(1);
+        expectOrdinaryQFNPolicy(single_cfg, model, single_cluster, MTPTerminalHeadPolicy::MirroredFullVocabulary);
+    }
+
+    // Any single-field geometry mutation or non-native head source rejects VocabularySharded.
+    for (const auto member : {&ModelConfig::n_layers, &ModelConfig::n_heads,
+             &ModelConfig::n_kv_heads, &ModelConfig::hidden_size, &ModelConfig::intermediate_size,
+             &ModelConfig::vocab_size, &ModelConfig::head_dim})
+    {
+        auto mutated = ordinaryQwen435BA3B();
+        ++(mutated.*member);
+        expectOrdinaryQFNPolicy(config, mutated, cluster, MTPTerminalHeadPolicy::MirroredFullVocabulary);
+    }
+
+    auto missing_source = ordinaryQwen435BA3B();
+    missing_source.terminal_head_source.present = false;
+    expectOrdinaryQFNPolicy(config, missing_source, cluster, MTPTerminalHeadPolicy::MirroredFullVocabulary);
+
+    auto batched = config;
+    batched.batch_size = 2;
+    expectOrdinaryQFNPolicy(batched, model, cluster, MTPTerminalHeadPolicy::MirroredFullVocabulary);
 }
 
 /** @test The measured ordinary default follows both actual simple and named-domain ownership. */

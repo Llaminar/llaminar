@@ -66,22 +66,41 @@ namespace
         out = {};
         if (!eng) return false;
         DeviceNativeQuantisedMatrixDesc qdesc{};
-        if (!eng->exportNativeQuantisedMatrixDesc(qdesc) || !qdesc.valid() ||
-            qdesc.n != n || qdesc.k != k || !qdesc.source_identity_present ||
-            !common::isSupportedNativeCodebook(qdesc.codebook_id))
-            return false;
-        int kb = 1;
-        int target_waves = 0;
-        const uint8_t policy_cb = canonicalDeviceVnniCodebookId(qdesc.source_codebook_id);
-        if (!rocmGemv_native_quantised_query_serial_m1_config(policy_cb, n, k, &kb, &target_waves) ||
-            kb <= 0 || kb > k / 32)
-            return false;
-        out.encoding = common::WeightEncoding::NativeQuantised;
-        out.quantised = qdesc;
-        out.n = n;
-        out.k = k;
-        out.k_partitions = kb;
-        return true;
+        if (eng->exportNativeQuantisedMatrixDesc(qdesc) && qdesc.valid() &&
+            qdesc.n == n && qdesc.k == k && qdesc.source_identity_present &&
+            common::isSupportedNativeCodebook(qdesc.codebook_id))
+        {
+            int kb = 1;
+            int target_waves = 0;
+            const uint8_t policy_cb = canonicalDeviceVnniCodebookId(qdesc.source_codebook_id);
+            if (!rocmGemv_native_quantised_query_serial_m1_config(policy_cb, n, k, &kb, &target_waves) ||
+                kb <= 0 || kb > k / 32)
+                return false;
+            out.encoding = common::WeightEncoding::NativeQuantised;
+            out.quantised = qdesc;
+            out.n = n;
+            out.k = k;
+            out.k_partitions = kb;
+            return true;
+        }
+        ContiguousFloatingPointWeightDescriptor fdesc{};
+        if (eng->exportContiguousFloatingPointWeights(fdesc) && fdesc.valid() &&
+            fdesc.n == n && fdesc.k == k)
+        {
+            if (fdesc.type == TensorType::FP16) out.encoding = common::WeightEncoding::FP16;
+            else if (fdesc.type == TensorType::BF16) out.encoding = common::WeightEncoding::BF16;
+            else if (fdesc.type == TensorType::FP32) out.encoding = common::WeightEncoding::FP32;
+            else return false;
+            out.floating_weights = fdesc.data;
+            out.n = n;
+            out.k = k;
+            out.k_partitions = 1;
+            out.fp16_rne_activation =
+                (fdesc.type == TensorType::FP16 &&
+                 eng->floatingActivationOperandPrecision() == FloatingActivationOperandPrecision::FP16RNE);
+            return true;
+        }
+        return false;
     }
 
     using GroupedVerifierMTPInputMixDecl = RetainedROCmGroupedVerifierMTPInputMixDecl;

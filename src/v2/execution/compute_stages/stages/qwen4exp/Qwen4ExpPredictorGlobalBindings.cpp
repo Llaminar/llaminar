@@ -63,18 +63,51 @@ Qwen4ExpPredictorGlobalBindings Qwen4ExpPredictorGlobalBindings::fromFrozen(cons
     }
     else
     {
-        if (!selected.prepared)
-            throw std::invalid_argument("Dense0 target embedding has no admitted native prepared reference");
-        const auto *native = store.embeddingHandle(*selected.prepared);
-        if (!native || native->tensor != embedding->tensor || native->device_id != device || !native->weights ||
-            native->weights->total_vocab != static_cast<size_t>(config.vocab_size) || native->weights->d_model != config.d_model ||
-            native->weights->vocab_size > static_cast<size_t>(std::numeric_limits<int>::max()) ||
-            native->weights->vocab_offset > static_cast<size_t>(std::numeric_limits<int>::max()) ||
-            native->weights->vocab_offset > native->weights->total_vocab ||
-            native->weights->vocab_size > native->weights->total_vocab - native->weights->vocab_offset)
-            throw std::invalid_argument("Dense0 embedding must reuse its exact existing prepared native vocabulary range");
-        rows = static_cast<int>(native->weights->vocab_size);
-        offset = static_cast<int>(native->weights->vocab_offset);
+        if (IINT8Unpackable::fromTensor(embedding->tensor))
+        {
+            if (!selected.prepared)
+                throw std::invalid_argument("Dense0 target embedding has no admitted native prepared reference");
+            const auto *native = store.embeddingHandle(*selected.prepared);
+            if (!native || native->tensor != embedding->tensor || native->device_id != device || !native->weights ||
+                native->weights->total_vocab != static_cast<size_t>(config.vocab_size) || native->weights->d_model != config.d_model ||
+                native->weights->vocab_size > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+                native->weights->vocab_offset > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+                native->weights->vocab_offset > native->weights->total_vocab ||
+                native->weights->vocab_size > native->weights->total_vocab - native->weights->vocab_offset)
+                throw std::invalid_argument("Dense0 embedding must reuse its exact existing prepared native vocabulary range");
+            rows = static_cast<int>(native->weights->vocab_size);
+            offset = static_cast<int>(native->weights->vocab_offset);
+        }
+        else
+        {
+            // Native floating GPU embeddings (FP32/FP16/BF16) are uploaded directly
+            // to device storage without a quantized PreparedEmbeddingHandle (matching
+            // WeightManagerPreloadAndShard and EmbeddingStage::bufferContract).
+            // Authenticate the resident GPU owner and exact vocabulary slice directly.
+            const auto &slice = embedding->slice;
+            const auto &residency = embedding->residency;
+            const bool is_floating =
+                selected.native_type == TensorType::FP32 ||
+                selected.native_type == TensorType::FP16 ||
+                selected.native_type == TensorType::BF16;
+            const bool valid_gpu_floating_prepared = !selected.prepared ||
+                (selected.prepared->kind == PreparedWeightKind::PreparedEmbedding &&
+                 selected.prepared->model_id == selected.identity.model_id &&
+                 selected.prepared->binding_id == selected.binding_id &&
+                 selected.prepared->device == device &&
+                 store.embeddingHandle(*selected.prepared) == nullptr);
+            if (!is_floating || !valid_gpu_floating_prepared || config.vocab_size <= 0 || config.d_model <= 0 ||
+                residency.home_device != device || residency.resident_device != device ||
+                slice.source_rows != static_cast<size_t>(config.vocab_size) ||
+                slice.source_cols != static_cast<size_t>(config.d_model) ||
+                slice.row_count == 0 || slice.row_count > slice.source_rows ||
+                slice.row_start > slice.source_rows - slice.row_count ||
+                slice.col_start != 0 || slice.col_count != slice.source_cols ||
+                slice.expert_start != 0 || slice.expert_count != 0 || !slice.expert_ids.empty())
+                throw std::invalid_argument("Dense0 floating GPU embedding requires its exact resident GPU slice and owner");
+            rows = static_cast<int>(slice.row_count);
+            offset = static_cast<int>(slice.row_start);
+        }
     }
     requireDescriptor(WeightRole::Embedding,selected,target,device,rows,config.d_model);
     if(selection.embedding==Qwen4ExpPredictorGlobalSource::PreparedReplica && (rows!=config.vocab_size || offset!=0))

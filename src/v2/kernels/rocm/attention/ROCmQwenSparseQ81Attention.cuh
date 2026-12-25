@@ -366,10 +366,15 @@ void selectedAttentionQ81Tile8U4Bal8ROCm(QwenSparseAttention p)
     const int tid = int(threadIdx.x);
     if (row >= r.live_rows) return;
 
-    const int aligned_global_start = (p.query_head_start / GroupHeads) * GroupHeads;
-    const int g0 = __builtin_amdgcn_readfirstlane(aligned_global_start + int(blockIdx.y) * GroupHeads);
-    const int g1 = g0 + GroupHeads;
-    const int kv_head = __builtin_amdgcn_readfirstlane(g0 / 12 - p.kv_head_start);
+    const int gqa = __builtin_amdgcn_readfirstlane(p.gqa_group_size);
+    const int sub = __builtin_amdgcn_readfirstlane((gqa + GroupHeads - 1) / GroupHeads);
+    const int first_slot = __builtin_amdgcn_readfirstlane((p.query_head_start / gqa) * sub + (p.query_head_start % gqa) / GroupHeads);
+    const int slot = __builtin_amdgcn_readfirstlane(first_slot + int(blockIdx.y));
+    const int kv_group = __builtin_amdgcn_readfirstlane(slot / sub);
+    const int sub_idx = __builtin_amdgcn_readfirstlane(slot % sub);
+    const int g0 = __builtin_amdgcn_readfirstlane(kv_group * gqa + sub_idx * GroupHeads);
+    const int g1 = __builtin_amdgcn_readfirstlane(min(g0 + GroupHeads, (kv_group + 1) * gqa));
+    const int kv_head = __builtin_amdgcn_readfirstlane(kv_group - p.kv_head_start);
     const int head_begin = __builtin_amdgcn_readfirstlane(max(0, g0 - p.query_head_start));
     const int head_end = __builtin_amdgcn_readfirstlane(min(p.query_heads, g1 - p.query_head_start));
     const int group_heads = __builtin_amdgcn_readfirstlane(head_end - head_begin);
@@ -761,10 +766,16 @@ void selectedAttentionQ81PrefillFA2FD2ROCm(QwenSparseAttention p)
 
     const auto r = replay(p.replay, p.row_capacity, p.token_capacity);
     const int row = __builtin_amdgcn_readfirstlane(int(blockIdx.x));
-    const int aligned_global_start = (p.query_head_start / GroupHeads) * GroupHeads;
-    const int g0 = __builtin_amdgcn_readfirstlane(aligned_global_start + int(blockIdx.y) * GroupHeads);
+    const int gqa = __builtin_amdgcn_readfirstlane(p.gqa_group_size);
+    const int sub = __builtin_amdgcn_readfirstlane((gqa + GroupHeads - 1) / GroupHeads);
+    const int first_slot = __builtin_amdgcn_readfirstlane((p.query_head_start / gqa) * sub + (p.query_head_start % gqa) / GroupHeads);
+    const int slot = __builtin_amdgcn_readfirstlane(first_slot + int(blockIdx.y));
+    const int kv_group = __builtin_amdgcn_readfirstlane(slot / sub);
+    const int sub_idx = __builtin_amdgcn_readfirstlane(slot % sub);
+    const int g0 = __builtin_amdgcn_readfirstlane(kv_group * gqa + sub_idx * GroupHeads);
+    const int g1 = __builtin_amdgcn_readfirstlane(min(g0 + GroupHeads, (kv_group + 1) * gqa));
     const int head_begin = __builtin_amdgcn_readfirstlane(max(0, g0 - p.query_head_start));
-    const int head_end = __builtin_amdgcn_readfirstlane(min(p.query_heads, g0 + GroupHeads - p.query_head_start));
+    const int head_end = __builtin_amdgcn_readfirstlane(min(p.query_heads, g1 - p.query_head_start));
     const int group_heads = __builtin_amdgcn_readfirstlane(head_end - head_begin);
     if (group_heads <= 0) return;
     if (row >= r.live_rows)
@@ -778,7 +789,7 @@ void selectedAttentionQ81PrefillFA2FD2ROCm(QwenSparseAttention p)
         return;
     }
 
-    const int kv_head = __builtin_amdgcn_readfirstlane(g0 / 12 - p.kv_head_start);
+    const int kv_head = __builtin_amdgcn_readfirstlane(kv_group - p.kv_head_start);
 
     const int total = __builtin_amdgcn_readfirstlane(p.selected_count[row]);
     require(total > 0 && total <= QwenSparseSelected);

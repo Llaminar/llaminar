@@ -1671,3 +1671,47 @@ TEST(Test__MTPDepthController, DynamicMTP2WarmStartAndRegimeAHostParity)
         }
     }
 }
+
+TEST(Test__MTPDepthController, FrozenScopeProjectsCompleteSingleStageCPUGeometry)
+{
+    const auto model = scopedModel(); // Qwen4-35B-A3B: d_model=2048, main_layers=40, E=256, k=8
+    ClusterInventory inventory;
+
+    // 2xCPU GlobalTP=2 full-model plan projects hidden_dim=2048 & tp_width=2 cleanly.
+    RankExecutionPlan cpu_tp2;
+    cpu_tp2.rank = 0;
+    cpu_tp2.primary_device = GlobalDeviceAddress::cpu(0);
+    cpu_tp2.global_tp_domain_size = 2;
+    const auto proj2 = projectMTPDepthPolicyScopeGeometry(cpu_tp2, model, 15, inventory);
+    ASSERT_TRUE(proj2.scope.specified());
+    EXPECT_STREQ(proj2.generic_reason, "complete_cpu_geometry");
+    EXPECT_EQ(proj2.scope.tp_width, 2);
+    EXPECT_EQ(proj2.scope.pp_stages, 1);
+    EXPECT_EQ(proj2.scope.hidden_dim, 2048);
+    EXPECT_EQ(proj2.scope.main_layers, 40);
+    EXPECT_EQ(proj2.scope.expert_count, 256);
+    EXPECT_EQ(proj2.scope.experts_per_token, 8);
+    EXPECT_EQ(proj2.scope.compute_capability_major, 1);
+    EXPECT_EQ(proj2.scope.compute_capability_minor, 0);
+
+    // Selecting Dynamic MTP 2.0 on this projected CPU scope resolves to Qwen4 exact-row profile 14.
+    MTPDepthPolicyConfig cfg = dynamicConfig(0, 15);
+    cfg.use_generated_policy = true;
+    cfg.backend = MTPDepthPolicyBackend::CPU;
+    cfg.model_class = MTPDepthPolicyModelClass::MoE;
+    cfg.min_depth = 1;
+    cfg.max_depth = 15;
+    cfg.scope = proj2.scope;
+    MTPDepthController ctrl(cfg, 15, MTPVerifyMode::Greedy);
+    EXPECT_TRUE(ctrl.mtp2Policy().valid);
+    EXPECT_TRUE(ctrl.mtp2Policy().ledger.has_exact_rows);
+    EXPECT_EQ(ctrl.currentDepth(), 2);
+
+    // Partial coverage or remote PP on CPU stays unscoped.
+    auto partial = cpu_tp2;
+    partial.first_layer = 1;
+    EXPECT_FALSE(projectMTPDepthPolicyScopeGeometry(partial, model, 15, inventory).scope.specified());
+    auto remote = cpu_tp2;
+    remote.next_rank = 1;
+    EXPECT_FALSE(projectMTPDepthPolicyScopeGeometry(remote, model, 15, inventory).scope.specified());
+}

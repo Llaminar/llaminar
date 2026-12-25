@@ -501,24 +501,35 @@ if(HAVE_CUDA)
         kernels/cuda/qwen4exp/CUDARetainedPrefillGDN.cu
         kernels/cuda/qwen4exp/CUDARetainedPrefillGDNShard1.cu
         kernels/cuda/qwen4exp/CUDARetainedPrefillGDNShard2.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillGDNShard3.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillGDNShardFloat.cu
         kernels/cuda/qwen4exp/CUDARetainedPrefillGDNShardCompat.cu
         kernels/cuda/qwen4exp/CUDARetainedPrefillQSA.cu
         kernels/cuda/qwen4exp/CUDARetainedPrefillQSAShard1.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillQSAShard2.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillQSAShardFloat.cu
         kernels/cuda/qwen4exp/CUDARetainedPrefillQSAShardCompat.cu
         kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFN.cu
         kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFNShard1.cu
         kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFNShard2.cu
         kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFNShard3.cu
         kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFNShard4.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFNShard5.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFNShardFloat.cu
         kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFNShardCompat.cu
         kernels/cuda/qwen4exp/CUDARetainedPrefillSPHC.cu
         kernels/cuda/qwen4exp/CUDARetainedPrefillSPHCShardCompat.cu
         kernels/cuda/qwen4exp/CUDAMappedOverlayReturnFoldGate.cu
         kernels/cuda/qwen4exp/CUDAGroupedVerifierGDN.cu
         kernels/cuda/qwen4exp/CUDAGroupedVerifierGDNShard1.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierGDNShard2.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierGDNM1.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierGDNShardFloat.cu
         kernels/cuda/qwen4exp/CUDAGroupedVerifierGDNShardCompat.cu
         kernels/cuda/qwen4exp/CUDAGroupedVerifierQSA.cu
         kernels/cuda/qwen4exp/CUDAGroupedVerifierQSAShard1.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierQSAShard2.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierQSAShardFloat.cu
         kernels/cuda/qwen4exp/CUDAGroupedVerifierQSAShardCompat.cu
         kernels/cuda/qwen4exp/CUDAGroupedVerifierHCHead.cu
         kernels/cuda/qwen4exp/CUDAGroupedVerifierMTPInputMix.cu
@@ -527,6 +538,8 @@ if(HAVE_CUDA)
         kernels/cuda/qwen4exp/CUDAGroupedVerifierHCFFNShard2.cu
         kernels/cuda/qwen4exp/CUDAGroupedVerifierHCFFNShard3.cu
         kernels/cuda/qwen4exp/CUDAGroupedVerifierHCFFNShard4.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierHCFFNShard5.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierHCFFNShardFloat.cu
         kernels/cuda/qwen4exp/CUDAGroupedVerifierHCFFNShardCompat.cu
         kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFN.cu
         kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFNShard1.cu
@@ -535,6 +548,7 @@ if(HAVE_CUDA)
         kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFNShard4.cu
         kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFNShard5.cu
         kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFNShard6.cu
+        kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFNShardFloat.cu
         kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFNShardCompat.cu
         kernels/cuda/qwen4exp/CUDADiagnosticSnapshotCopy.cu
         kernels/cuda/qwen4exp/CUDAImmutableLookupKernels.cu
@@ -898,16 +912,27 @@ if(HAVE_ROCM)
         kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardQ5.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardQ65.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardQ4.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardMix.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardFloat.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardGen.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierGDN.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierGDNShardQ8.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierGDNShardQ5.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierGDNShardQ4.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierGDNShardMix.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierGDNShardFloat.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierGDNShardGen.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierQSA.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierQSAShardFast.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierQSAShardMix.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierQSAShardFloat.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierQSAShardGen.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFN.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNM1Qwen4.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNM1SingleQwen4.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNM1Qwen4FlexLow.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNM1Qwen4FlexMidA.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNM1Qwen4FlexMidB.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardQ40.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardQ45a.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardQ45b.hip
@@ -915,14 +940,22 @@ if(HAVE_ROCM)
         kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardIQa.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardIQb.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardIQc.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardFlexIQ12.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardFlexIQ23.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardFlexQ48.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardFloat.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardGen.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierHCHead.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCHeadShardFloat.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierMTPInputMix.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierMTPInputMixShardFloat.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillQSA.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillQSAShardQ8.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillQSAShardQ6.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillQSAShardQ5.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillQSAShardQ4.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillQSAShardMix.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillQSAShardFloat.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillQSAShardGen.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFN.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardQ45a.hip
@@ -938,8 +971,15 @@ if(HAVE_ROCM)
         kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardHomB1.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardHomB2.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardIQ1.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardFlexIQ12.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardFlexIQ23.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardFlexQ4.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardFlexQ58.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardFloat.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardGen.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillSPHC.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillSPHCShardMix.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillSPHCShardFloat.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillSPHCShardGen.hip
         kernels/rocm/qwen4exp/ROCmRetainedQSA.hip
         kernels/rocm/gemm/ROCmFastFullNativeHCFFNShard0.hip
@@ -952,11 +992,14 @@ if(HAVE_ROCM)
         kernels/rocm/gemm/ROCmFastMappedHCFFNPrefix.hip
         kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFNShard0.hip
         kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFN1024.hip
+        kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFN1024Qwen4.hip
         kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFNCompact8.hip
+        kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFNCompact8Qwen4.hip
         kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFNShard1.hip
         kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFNShard2a.hip
         kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFNShard2b.hip
         kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFNShard3.hip
+        kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFNShardFloat.hip
         kernels/rocm/moe/ROCmMappedFollowerMoEShard0.hip
         kernels/rocm/moe/ROCmMappedFollowerMoEShard1.hip
         kernels/rocm/moe/ROCmMappedFollowerMoEGroupedShard0.hip
@@ -1776,6 +1819,10 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierMTPInputMixStage.cpp
     execution/compute_stages/stages/qwen4exp/RetainedROCmPrefillQSAStage.cpp
     execution/compute_stages/stages/qwen4exp/RetainedCPUMegakernelStages.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedCPUMTP0DraftStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedCPUMTP0ShiftedKVMultiRow.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedCPUGroupedVerifierStages.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedCPUPrefillSPHCStage.cpp
     execution/compute_stages/stages/qwen4exp/RetainedCUDAGDNStage.cpp
     execution/compute_stages/stages/qwen4exp/RetainedCUDAQSAAttentionStage.cpp
     execution/compute_stages/stages/qwen4exp/RetainedCUDAPrefillGDNStage.cpp
@@ -1969,6 +2016,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/compute_stages/stages/EmbeddingStage.cpp
     execution/compute_stages/stages/HiddenStateRowSelectStage.cpp
     execution/compute_stages/stages/HiddenStateRowsSelectStage.cpp
+    execution/compute_stages/stages/CPULMHeadShadowScreen.cpp
     execution/compute_stages/stages/LMHeadStage.cpp
     execution/local_execution/graph/DeviceGraphCaptureController.cpp
     execution/local_execution/graph/DeviceGraphCaptureControllerPhases.cpp

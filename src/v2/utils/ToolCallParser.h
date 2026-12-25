@@ -21,6 +21,7 @@
 #pragma once
 
 #include "ToolCallTypes.h"
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -86,12 +87,19 @@ namespace llaminar2
             Kind kind{Kind::Content};
             std::string content;
             ToolCall tool_call;
+            /// Populated when a Content event carries a rejected tool-call block
+            /// verbatim (fail-closed literal text + exact parser/schema error).
+            std::optional<MalformedToolCallDiagnostic> malformed_tool_call;
 
             /** @brief Construct an ordinary-content event. */
             static Event contentEvent(std::string text);
 
             /** @brief Construct a validated tool-call event. */
             static Event toolCallEvent(ToolCall call);
+
+            /** @brief Construct a fail-closed literal event with a structured error. */
+            static Event malformedToolCallEvent(std::string raw_block,
+                                                MalformedToolCallDiagnostic diagnostic);
         };
 
         /**
@@ -139,6 +147,8 @@ namespace llaminar2
         size_t dsml_scan_ = 0;      ///< DSML: first unscanned byte of the buffered tool section.
         bool dsml_emitted_ = false; ///< DSML: whether this section already produced a call.
         std::string dsml_rejected_; ///< DSML: literal text of non-executable invokes, published at flush.
+        std::vector<MalformedToolCallDiagnostic> dsml_rejected_diags_;
+                                    ///< DSML: structured errors for rejected invokes in current section.
     };
 
     /**

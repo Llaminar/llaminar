@@ -219,6 +219,7 @@ namespace
         Qwen4ExpPrimitiveStage::BranchRMSNorm branch_norm;
         std::optional<GEMMStage::Params> injection;
         GEMMStage::Params hc_down;
+        std::optional<Qwen4ExpPrimitiveStage::ResidualDown> hc_activation;
         GEMMStage::Params hc_up;
         Qwen4ExpPrimitiveStage::ResidualRead read;
 
@@ -329,6 +330,8 @@ namespace
                 addOut(dynamic_cast<TensorBase *>(decl_.hc_down.C), *decl_.hc_down.c_buffer_id, 0, uM * uR * sizeof(float));
                 if (decl_.hc_up.hc_residual_down)
                     addOut(decl_.hc_up.hc_residual_down->activated, decl_.hc_up.hc_residual_down->buffer, 0, uM * uR * sizeof(float));
+                else if (decl_.hc_activation)
+                    addOut(decl_.hc_activation->output.tensor, decl_.hc_activation->output.buffer, 0, uM * uR * sizeof(float));
                 addOut(dynamic_cast<TensorBase *>(decl_.hc_up.C), *decl_.hc_up.c_buffer_id, 0, uM * 4u * uH * sizeof(float));
                 addOut(decl_.read.output.tensor, decl_.read.output.buffer, 0, uM * uH * sizeof(float));
             }
@@ -548,14 +551,28 @@ namespace
             }
             inv.normalized_out = static_cast<float *>(decl_.branch_norm.output.tensor->gpu_data_ptr());
 
-            require(exportOperand(decl_.hc_down.prepared_store->gemmKernel(*decl_.hc_down.prepared_ref), R, 4 * H, false, inv.hc_down),
+            require(exportOperand(decl_.hc_down.prepared_store->gemmKernel(*decl_.hc_down.prepared_ref), R, 4 * H, true, inv.hc_down),
                 "RetainedROCmPrefillQSAPre failed to export hc_down operand");
-            // HC down raw/activated FP32 buffers are internal to the lowered megakernel (consumed via
-            // two-term Q8 scratch in Phase 3); skip unread FP32 HBM stores during Phase 2b.
-            inv.raw_down_out = nullptr;
-            inv.activated_down_out = nullptr;
-            require(exportOperand(decl_.hc_up.prepared_store->gemmKernel(*decl_.hc_up.prepared_ref), 4 * H, R, false, inv.hc_up),
+            require(exportOperand(decl_.hc_up.prepared_store->gemmKernel(*decl_.hc_up.prepared_ref), 4 * H, R, true, inv.hc_up),
                 "RetainedROCmPrefillQSAPre failed to export hc_up operand");
+            inv.hc_up_two_term = decl_.hc_up.hc_residual_down.has_value() &&
+                (inv.hc_up.encoding == native::WeightEncoding::NativeQuantised);
+            if (inv.hc_up_two_term)
+            {
+                // HC down raw/activated FP32 buffers are internal to the lowered megakernel (consumed via
+                // two-term Q8 scratch in Phase 3); skip unread FP32 HBM stores during Phase 2b.
+                inv.raw_down_out = nullptr;
+                inv.activated_down_out = nullptr;
+            }
+            else
+            {
+                inv.raw_down_out = static_cast<float *>(decl_.hc_down.C->gpu_data_ptr());
+                inv.activated_down_out = decl_.hc_activation
+                    ? static_cast<float *>(decl_.hc_activation->output.tensor->gpu_data_ptr())
+                    : (decl_.hc_up.hc_residual_down
+                           ? static_cast<float *>(decl_.hc_up.hc_residual_down->activated->gpu_data_ptr())
+                           : inv.raw_down_out);
+            }
             inv.read_logits_out = static_cast<float *>(decl_.hc_up.C->gpu_data_ptr());
             inv.mixed_out = static_cast<float *>(decl_.read.output.tensor->gpu_data_ptr());
 
@@ -563,9 +580,9 @@ namespace
                                      const std::optional<OriginalOutputSlice> &slice) -> ITensorGemm * {
                 return slice ? slice->retainedEngine() : decl_.qkv.prepared_store->gemmKernel(*ref);
             };
-            require(exportOperand(resolveQKVEng(decl_.qkv.prepared_ref_q, decl_.qkv.original_output_slice_q), decl_.qkv.n_q, H, false, inv.wq) &&
-                    exportOperand(resolveQKVEng(decl_.qkv.prepared_ref_k, decl_.qkv.original_output_slice_k), decl_.qkv.n_k, H, false, inv.wk) &&
-                    exportOperand(resolveQKVEng(decl_.qkv.prepared_ref_v, decl_.qkv.original_output_slice_v), decl_.qkv.n_v, H, false, inv.wv),
+            require(exportOperand(resolveQKVEng(decl_.qkv.prepared_ref_q, decl_.qkv.original_output_slice_q), decl_.qkv.n_q, H, true, inv.wq) &&
+                    exportOperand(resolveQKVEng(decl_.qkv.prepared_ref_k, decl_.qkv.original_output_slice_k), decl_.qkv.n_k, H, true, inv.wk) &&
+                    exportOperand(resolveQKVEng(decl_.qkv.prepared_ref_v, decl_.qkv.original_output_slice_v), decl_.qkv.n_v, H, true, inv.wv),
                 "RetainedROCmPrefillQSAPre failed to export QKV operands");
 
             require(exportOperand(decl_.key_proj.prepared_store->gemmKernel(*decl_.key_proj.prepared_ref), 128, H, true, inv.qsa_key),
@@ -867,7 +884,7 @@ namespace
             inv.attn_in_out = static_cast<float *>(outputs_[0].tensor->gpu_data_ptr());
             inv.fa_gate = static_cast<const float *>(inputs_[1].tensor->gpu_data_ptr());
             require(exportOperand(decl_.wo.prepared_store->gemmKernel(*decl_.wo.prepared_ref),
-                                  decl_.hidden, decl_.feature_dim, false, inv.wo),
+                                  decl_.hidden, decl_.feature_dim, true, inv.wo),
                 "RetainedROCmPrefillQSAPost failed to export Wo operand");
             inv.wo_out = static_cast<float *>(outputs_[1].tensor->gpu_data_ptr());
             inv.terminal_row_only = decl_.terminal_row_only;
@@ -1282,6 +1299,124 @@ namespace
         std::uint64_t workspace_id_ = 0;
         std::optional<native::PrefillPLEAdmission> admission_;
     };
+    struct PrefillQSAHCReadRegion
+    {
+        std::string previous_write;
+        std::string branch_norm;
+        std::string down;
+        std::string activation;
+        std::string up;
+        std::string read;
+        std::string injection;
+    };
+
+    bool discoverPrefillQSAHCReadRegion(
+        const ComputeGraph &graph,
+        const std::string &previous_write,
+        const std::string &read_name,
+        PrefillQSAHCReadRegion &out)
+    {
+        using Primitive = Qwen4ExpPrimitiveStage;
+        const auto *read_node = graph.getNode(read_name);
+        const auto *read_prim = read_node ? dynamic_cast<const Primitive *>(read_node->stage.get()) : nullptr;
+        const auto *read_op = read_prim ? std::get_if<Primitive::ResidualRead>(&read_prim->getParams().operation) : nullptr;
+        if (!read_op) return false;
+
+        std::string norm_name, up_name, act_name, down_name, inj_name;
+        const Primitive *norm_prim = nullptr;
+        const GEMMStage *up_stage = nullptr;
+        const Primitive *act_prim = nullptr;
+        const GEMMStage *down_stage = nullptr;
+        for (const auto &dep : read_node->dependencies)
+        {
+            const auto *node = graph.getNode(dep);
+            if (!node) continue;
+            if (const auto *prim = dynamic_cast<const Primitive *>(node->stage.get()))
+            {
+                if (const auto *n = std::get_if<Primitive::BranchRMSNorm>(&prim->getParams().operation);
+                    n && n->output.tensor == read_op->normalized.tensor &&
+                    n->output.buffer == read_op->normalized.buffer)
+                {
+                    if (norm_prim) return false;
+                    norm_prim = prim;
+                    norm_name = dep;
+                }
+            }
+            if (const auto *gemm = dynamic_cast<const GEMMStage *>(node->stage.get());
+                gemm && gemm->getParams().C == read_op->gateLogits.tensor)
+            {
+                if (up_stage) return false;
+                up_stage = gemm;
+                up_name = dep;
+            }
+        }
+        if (!norm_prim || !up_stage) return false;
+        const auto *up_node = graph.getNode(up_name);
+        for (const auto &dep : up_node->dependencies)
+        {
+            const auto *node = graph.getNode(dep);
+            if (!node) continue;
+            if (const auto *gemm = dynamic_cast<const GEMMStage *>(node->stage.get());
+                gemm && gemm->getParams().C == up_stage->getParams().A)
+            {
+                if (down_stage || act_prim) return false;
+                down_stage = gemm;
+                down_name = dep;
+            }
+            else if (const auto *prim = dynamic_cast<const Primitive *>(node->stage.get()))
+            {
+                if (const auto *rd = std::get_if<Primitive::ResidualDown>(&prim->getParams().operation);
+                    rd && rd->output.tensor == up_stage->getParams().A)
+                {
+                    if (down_stage || act_prim) return false;
+                    act_prim = prim;
+                    act_name = dep;
+                }
+            }
+        }
+        if (act_prim)
+        {
+            const auto &rd = std::get<Primitive::ResidualDown>(act_prim->getParams().operation);
+            const auto *act_node = graph.getNode(act_name);
+            for (const auto &dep : act_node->dependencies)
+            {
+                const auto *node = graph.getNode(dep);
+                const auto *gemm = node ? dynamic_cast<const GEMMStage *>(node->stage.get()) : nullptr;
+                if (gemm && gemm->getParams().C == rd.input.tensor)
+                {
+                    if (down_stage) return false;
+                    down_stage = gemm;
+                    down_name = dep;
+                }
+            }
+        }
+        if (!down_stage) return false;
+
+        const auto &dp = down_stage->getParams();
+        const auto &up_p = up_stage->getParams();
+        if (dp.force_decode_equivalent_verifier_prefill || up_p.force_decode_equivalent_verifier_prefill ||
+            dp.request_rows || up_p.request_rows ||
+            dp.hc_short_k_read || up_p.hc_short_k_read ||
+            dp.gated_norm || up_p.gated_norm)
+            return false;
+
+        const auto &norm_op = std::get<Primitive::BranchRMSNorm>(norm_prim->getParams().operation);
+        for (const auto &name : graph.getExecutionOrder())
+        {
+            const auto *node = graph.getNode(name);
+            const auto *gemm = node ? dynamic_cast<const GEMMStage *>(node->stage.get()) : nullptr;
+            if (!gemm || gemm == down_stage || gemm == up_stage) continue;
+            const auto &gp = gemm->getParams();
+            if (gp.A == norm_op.output.tensor && gp.n == 4 && gp.k == 4 * norm_op.hidden &&
+                std::find(node->dependencies.begin(), node->dependencies.end(), norm_name) != node->dependencies.end())
+            {
+                if (!inj_name.empty()) return false;
+                inj_name = name;
+            }
+        }
+        out = {previous_write, norm_name, down_name, act_name, up_name, read_name, inj_name};
+        return true;
+    }
 } // namespace
 
 bool lowerRetainedROCmPrefillQSA(
@@ -1396,13 +1531,9 @@ bool lowerRetainedROCmPrefillQSA(
     }
     if (read_name.empty()) return false;
 
-    Qwen4ExpFullNativeHCRegion region;
-    try
-    {
-        region = Qwen4ExpHyperconnectionBuilder::describeFullNativeReadRegion(
-            graph, previousInputBoundary, read_name, Qwen4ExpHCInjectionOwnership::DiscoverInRegion);
-    }
-    catch (...) { return false; }
+    PrefillQSAHCReadRegion region;
+    if (!discoverPrefillQSAHCReadRegion(graph, previousInputBoundary, read_name, region))
+        return false;
 
     const auto *norm_node = graph.getNode(region.branch_norm);
     const auto *down_node = graph.getNode(region.down);
@@ -1422,22 +1553,36 @@ bool lowerRetainedROCmPrefillQSA(
     const auto &dp = down_stage->getParams();
     const auto &up = up_stage->getParams();
 
+    std::optional<Primitive::ResidualDown> hc_act_op;
+    if (!region.activation.empty())
+    {
+        const auto *act_node = graph.getNode(region.activation);
+        const auto *act_stage = act_node ? dynamic_cast<const Primitive *>(act_node->stage.get()) : nullptr;
+        const auto *rd = act_stage ? std::get_if<Primitive::ResidualDown>(&act_stage->getParams().operation) : nullptr;
+        if (!rd || rd->lowRank != dp.n || rd->input.byteOffset != 0 || rd->output.byteOffset != 0)
+            return false;
+        hc_act_op = *rd;
+    }
+
+    const bool two_term_up =
+        (up.quantized_operand_precision == QuantizedActivationOperandPrecision::TwoTermQ8 &&
+         up.hc_residual_down.has_value());
+    const bool activation_up = (!up.hc_residual_down.has_value() && hc_act_op.has_value());
     if (norm_stage->getParams().rows.capacity != M ||
         dp.quantized_operand_precision != QuantizedActivationOperandPrecision::SingleQ8 ||
-        up.quantized_operand_precision != QuantizedActivationOperandPrecision::TwoTermQ8 ||
-        !up.hc_residual_down.has_value() ||
+        (!two_term_up && !activation_up) ||
         dp.m != M || up.m != M || dp.n <= 0 || (dp.n % 32) != 0 ||
         dp.k != 4 * H || up.n != 4 * H || up.k != dp.n ||
         !dp.C || !dp.c_buffer_id || !up.C || !up.c_buffer_id)
         return false;
 
-    // Validate all weights (ALL 18 codebooks + floating indexer/injection)
+    // Validate all weights (ALL 18 codebooks + BF16/FP16/FP32)
     const DeviceId dev = qkv.device_id;
-    const bool ok_down = isEngineSupported(dp.prepared_store, dp.prepared_ref, std::nullopt, dp.B, dev, dp.n, 4 * H, false);
-    const bool ok_up = isEngineSupported(up.prepared_store, up.prepared_ref, std::nullopt, up.B, dev, 4 * H, dp.n, false);
-    const bool ok_q = isEngineSupported(qkv.prepared_store, qkv.prepared_ref_q, qkv.original_output_slice_q, qkv.wq, dev, qkv.n_q, H, false);
-    const bool ok_k = isEngineSupported(qkv.prepared_store, qkv.prepared_ref_k, qkv.original_output_slice_k, qkv.wk, dev, qkv.n_k, H, false);
-    const bool ok_v = isEngineSupported(qkv.prepared_store, qkv.prepared_ref_v, qkv.original_output_slice_v, qkv.wv, dev, qkv.n_v, H, false);
+    const bool ok_down = isEngineSupported(dp.prepared_store, dp.prepared_ref, std::nullopt, dp.B, dev, dp.n, 4 * H, true);
+    const bool ok_up = isEngineSupported(up.prepared_store, up.prepared_ref, std::nullopt, up.B, dev, 4 * H, dp.n, true);
+    const bool ok_q = isEngineSupported(qkv.prepared_store, qkv.prepared_ref_q, qkv.original_output_slice_q, qkv.wq, dev, qkv.n_q, H, true);
+    const bool ok_k = isEngineSupported(qkv.prepared_store, qkv.prepared_ref_k, qkv.original_output_slice_k, qkv.wk, dev, qkv.n_k, H, true);
+    const bool ok_v = isEngineSupported(qkv.prepared_store, qkv.prepared_ref_v, qkv.original_output_slice_v, qkv.wv, dev, qkv.n_v, H, true);
     const bool ok_key = isEngineSupported(kp.prepared_store, kp.prepared_ref, std::nullopt, kp.B, dev, 128, H, true);
     if (!ok_down || !ok_up || !ok_q || !ok_k || !ok_v || !ok_key)
     {
@@ -1493,8 +1638,13 @@ bool lowerRetainedROCmPrefillQSA(
     }
 
     // Enable K4a Direct-to-FP16 KV staging (36 -> 6 GiB) iff kv_append consumes qkv's local K/V
-    // directly and no external node outside this lowered region consumes K_PROJ/V_PROJ from it.
-    bool direct_fp16_kv_only = (kva.K == qkv.output_k && kva.V == qkv.output_v &&
+    // directly, Wk/Wv are NativeQuantised (floating shard requires FP32 K/V fallback when Overlay B
+    // cannot stage large M), and no external node outside this lowered region consumes K_PROJ/V_PROJ.
+    const bool kv_is_floating =
+        (qkv.wk && (qkv.wk->native_type() == TensorType::BF16 || qkv.wk->native_type() == TensorType::FP16 || qkv.wk->native_type() == TensorType::FP32)) ||
+        (qkv.wv && (qkv.wv->native_type() == TensorType::BF16 || qkv.wv->native_type() == TensorType::FP16 || qkv.wv->native_type() == TensorType::FP32));
+    bool direct_fp16_kv_only = !kv_is_floating &&
+                               (kva.K == qkv.output_k && kva.V == qkv.output_v &&
                                 (!rp.K || rp.K == qkv.output_k));
     if (direct_fp16_kv_only)
     {
@@ -1502,6 +1652,7 @@ bool lowerRetainedROCmPrefillQSA(
         if (!region.previous_write.empty()) member_names.push_back(region.previous_write);
         member_names.push_back(region.branch_norm);
         member_names.push_back(region.down);
+        if (!region.activation.empty()) member_names.push_back(region.activation);
         member_names.push_back(region.up);
         member_names.push_back(region.read);
         if (!region.injection.empty()) member_names.push_back(region.injection);
@@ -1620,7 +1771,7 @@ bool lowerRetainedROCmPrefillQSA(
             wp.quantized_operand_precision == QuantizedActivationOperandPrecision::SingleQ8 &&
             !wp.bias && !wp.bias_tensor && wp.alpha == 1.0f && wp.beta == 0.0f &&
             wp.prepared_store && wp.prepared_ref && wp.C && wp.c_buffer_id &&
-            isEngineSupported(wp.prepared_store, wp.prepared_ref, std::nullopt, wp.B, dev, H, gp.feature_dim, false));
+            isEngineSupported(wp.prepared_store, wp.prepared_ref, std::nullopt, wp.B, dev, H, gp.feature_dim, true));
     }
 
     const std::string attention_name = layerPrefix + "attention";
@@ -1686,6 +1837,7 @@ bool lowerRetainedROCmPrefillQSA(
         .branch_norm = *norm_op,
         .injection = std::move(inj_opt),
         .hc_down = dp,
+        .hc_activation = std::move(hc_act_op),
         .hc_up = up,
         .read = *read_op,
         .qkv = qkv,
@@ -1713,6 +1865,7 @@ bool lowerRetainedROCmPrefillQSA(
         if (!region.previous_write.empty()) members.push_back(composer.ref(region.previous_write));
         members.push_back(composer.ref(region.branch_norm));
         members.push_back(composer.ref(region.down));
+        if (!region.activation.empty()) members.push_back(composer.ref(region.activation));
         members.push_back(composer.ref(region.up));
         members.push_back(composer.ref(region.read));
         if (!region.injection.empty()) members.push_back(composer.ref(region.injection));
@@ -1732,6 +1885,7 @@ bool lowerRetainedROCmPrefillQSA(
                 .members = std::move(members),
                 .terminal = pre_terminal,
                 .replacement = std::make_unique<RetainedROCmPrefillQSAPreStage>(std::move(pre_decl)),
+                .capture_policy = graph.defaultLocalRegionCapturePolicy(),
             });
             if (prepool_qsa_keys && indexer_stage_mut)
                 indexer_stage_mut->enablePrepooledRawKeys();
@@ -1772,6 +1926,7 @@ bool lowerRetainedROCmPrefillQSA(
                 .members = std::move(post_members),
                 .terminal = post_terminal,
                 .replacement = std::make_unique<RetainedROCmPrefillQSAPostStage>(std::move(post_decl)),
+                .capture_policy = graph.defaultLocalRegionCapturePolicy(),
             });
             post_lowered = true;
         }
@@ -1903,6 +2058,7 @@ bool lowerRetainedROCmPrefillPLE(
             .members = std::move(members),
             .terminal = terminal,
             .replacement = std::make_unique<RetainedROCmPrefillPLEStage>(std::move(decl)),
+            .capture_policy = graph.defaultLocalRegionCapturePolicy(),
         });
         return true;
     }

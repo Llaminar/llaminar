@@ -39,16 +39,18 @@ namespace llaminar2::cpu::native_quantised
      * @param value Raw IEEE-754 binary16 bits from a Q8_1 block.
      * @return The exact FP32 expansion of `value`.
      */
-    inline float nativeQuantisedFP16ScaleToFP32(uint16_t value)
+#if defined(__GNUC__) || defined(__clang__)
+    [[gnu::always_inline]]
+#endif
+    inline float nativeQuantisedFP16ScaleToFP32(uint16_t value) noexcept
     {
 #if defined(__F16C__)
-        if ((value & 0x7c00u) != 0x7c00u)
+        if (__builtin_expect((value & 0x7c00u) != 0x7c00u, 1))
             return _cvtsh_ss(value);
-        // Exponent 31 only. Every preprocessor branch must return: falling off
-        // the end is undefined behaviour, and GCC 14 then miscompiles the
-        // whole conversion (max-finite 65504 published as +inf, quieted sNaN
-        // payloads, a non-terminating exhaustive loop).
-        return llaminar2::fp16_to_fp32(value);
+        // Exponent 31 only: fp16_to_fp32()'s exact infinity/NaN expansion inlined
+        // directly so AVX-512/AVX2 tile loops never emit a cold PLT call that
+        // clobbers all caller-saved ZMM/YMM registers.
+        return std::bit_cast<float>(llaminar2::fp16NonFiniteToFP32Bits(value));
 #elif defined(__aarch64__) && defined(__ARM_NEON)
         if ((value & 0x7c00u) != 0x7c00u)
         {

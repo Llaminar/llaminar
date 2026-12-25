@@ -428,7 +428,16 @@ public:
                     throw std::runtime_error("ROCmMappedOverlayReturnFoldGateStage dense broadcast exchange not materialized");
                 inv.fuse_mapped_dense_broadcast = true;
                 inv.dense_pub_fp16 = decl_.dense_pub_fp16 && ((decl_.reduce.d_model & 7) == 0);
-                inv.dense_pub = decl_.reduce.node_local_route_exchange->densePublicationBinding(device());
+                if (decl_.reduce.node_local_route_exchange->allPeersDirectP2P() &&
+                    decl_.reduce.node_local_route_exchange->allPeersDirectP2PFromRoot())
+                {
+                    decl_.reduce.node_local_route_exchange->ensureDirectP2PMailboxInitialized(
+                        device(), stream);
+                }
+                inv.dense_pub = decl_.reduce.node_local_route_exchange->densePublicationBinding(
+                    device());
+                inv.dense_pub_peer_push_payloads =
+                    decl_.reduce.node_local_route_exchange->directP2PPeerDensePayloads(device());
             }
         }
 
@@ -557,12 +566,42 @@ private:
     std::optional<rocm_rfg::MappedOverlayReturnFoldGateAdmission> admission_;
 };
 
-/** @brief One-kernel persistent cooperative ROCm NonRootParticipant peer sparse route publish stage. */
+/** @brief Immutable declaration for ROCm NonRootParticipant mapped dense combined broadcast receiver. */
+struct ROCmMappedOverlayPeerReceiveCombinedDeclaration
+{
+    DeviceId device = DeviceId::invalid();
+    int row_capacity = 0;
+    int d_model = 0;
+    const std::int32_t *live_rows = nullptr;
+    TensorBase *combined_output = nullptr;
+    BufferId combined_output_buffer_id = BufferId::ATTN_PROJ;
+    std::shared_ptr<MoEOverlayNodeLocalRouteExchange> exchange;
+    bool dense_pub_fp16 = false;
+    std::string terminal_name;
+};
+
+/** @brief One-kernel persistent cooperative ROCm NonRootParticipant peer sparse route publish (or fused publish+receive) stage. */
 class ROCmMappedOverlayPeerPublishStage final : public IComputeStage, public IWorkspaceConsumer
 {
 public:
-    ROCmMappedOverlayPeerPublishStage(MoECanonicalRouteReduceStage::Params params, std::string stage_name)
-        : IComputeStage(params.device_id), params_(std::move(params)), name_(std::move(stage_name))
+    ROCmMappedOverlayPeerPublishStage(
+        MoECanonicalRouteReduceStage::Params params,
+        std::string stage_name,
+        bool prefill_peer_fp16 = false,
+        const std::int32_t *live_rows = nullptr,
+        TensorBase *shared_gate_input = nullptr,
+        BufferId shared_gate_input_buffer_id = BufferId::_COUNT,
+        TensorBase *shared_gate_weights = nullptr,
+        std::optional<ROCmMappedOverlayPeerReceiveCombinedDeclaration> fused_receive = std::nullopt)
+        : IComputeStage(params.device_id),
+          params_(std::move(params)),
+          name_(std::move(stage_name)),
+          prefill_peer_fp16_(prefill_peer_fp16),
+          live_rows_(live_rows),
+          shared_gate_input_(shared_gate_input),
+          shared_gate_input_buffer_id_(shared_gate_input_buffer_id),
+          shared_gate_weights_(shared_gate_weights),
+          fused_receive_(std::move(fused_receive))
     {
         if (!device().is_rocm() ||
             params_.reduction_role != MoECanonicalRouteReductionRole::NonRootParticipant ||
@@ -571,6 +610,18 @@ public:
             params_.seq_len <= 0 || params_.top_k <= 0 || params_.d_model <= 0)
         {
             throw std::invalid_argument("ROCmMappedOverlayPeerPublishStage requires ROCm NonRootParticipant with exchange");
+        }
+        if (fused_receive_)
+        {
+            if (fused_receive_->device != device() ||
+                fused_receive_->row_capacity != params_.seq_len ||
+                fused_receive_->d_model != params_.d_model ||
+                !fused_receive_->combined_output || !fused_receive_->exchange)
+            {
+                throw std::invalid_argument("ROCmMappedOverlayPeerPublishStage invalid fused receive declaration");
+            }
+            fused_receive_output_bytes_ = static_cast<std::size_t>(fused_receive_->row_capacity) *
+                                          static_cast<std::size_t>(fused_receive_->d_model) * sizeof(float);
         }
         input_bytes_ = static_cast<std::size_t>(params_.seq_len) *
                        static_cast<std::size_t>(params_.top_k) *
@@ -582,15 +633,19 @@ public:
         }
     }
 
-    ComputeStageType type() const override { return ComputeStageType::MOE_CANONICAL_ROUTE_REDUCE; }
-    std::string name() const override { return name_; }
+    ComputeStageType type() const override
+    {
+        return fused_receive_ ? ComputeStageType::ROOTED_COLLECTIVE
+                              : ComputeStageType::MOE_CANONICAL_ROUTE_REDUCE;
+    }
+    std::string name() const override { return fused_receive_ ? fused_receive_->terminal_name : name_; }
     bool supportsBackend(ComputeBackendType backend) const override { return backend == ComputeBackendType::GPU_ROCM; }
     bool isCollectiveStage() const override { return true; }
     CollectiveGraphCaptureAuthority collectiveGraphCaptureAuthority() const noexcept override
     {
         return CollectiveGraphCaptureAuthority::ParticipantLocalCapturedTransfer;
     }
-    bool isGraphCapturable() const override { return admission_.has_value(); }
+    bool isGraphCapturable() const override { return admission_.has_value() || exchange_admission_.has_value(); }
     bool supportsGraphCaptureAfterLaunchPreparation() const override { return true; }
     bool supportsLazyPrefillGraphCapturePreflight() const override { return true; }
     bool supportsPaddedPrefillGraphCapturePreflight() const override { return true; }
@@ -599,7 +654,10 @@ public:
     {
         return GraphLaunchPreparationPolicy::CaptureOnly;
     }
-    CoherencePolicy coherencePolicy() const override { return CoherencePolicy::NONE; }
+    CoherencePolicy coherencePolicy() const override
+    {
+        return fused_receive_ ? CoherencePolicy::OUTPUT : CoherencePolicy::NONE;
+    }
 
     StageBufferContract bufferContract() const override
     {
@@ -607,6 +665,12 @@ public:
         c.addInput(params_.canonical_route_contributions_buffer_id);
         if (params_.node_local_shared_expert_output != nullptr)
             c.addInput(params_.node_local_shared_expert_output_buffer_id);
+        if (shared_gate_input_ != nullptr && shared_gate_input_buffer_id_ != BufferId::_COUNT)
+            c.addInput(shared_gate_input_buffer_id_);
+        if (shared_gate_weights_ != nullptr)
+            c.addWeight(shared_gate_weights_);
+        if (fused_receive_)
+            c.addOutput(fused_receive_->combined_output_buffer_id);
         return c;
     }
 
@@ -618,6 +682,9 @@ public:
         if (params_.node_local_shared_expert_output != nullptr)
             req.addInput("shared_expert_output",
                          params_.node_local_shared_expert_output->shape(), BufferTensorType::FP32);
+        if (fused_receive_)
+            req.addOutput("combined_output",
+                          fused_receive_->combined_output->shape(), BufferTensorType::FP32);
         return req;
     }
 
@@ -633,13 +700,13 @@ public:
 
     void bindWorkspace(DeviceWorkspaceManager *workspace) override
     {
-        if (admission_ && workspace_ != workspace)
+        if ((admission_ || exchange_admission_) && workspace_ != workspace)
             throw std::logic_error("ROCmMappedOverlayPeerPublishStage workspace changed while captured");
         workspace_ = workspace;
     }
     void unbindWorkspace() override
     {
-        if (admission_)
+        if (admission_ || exchange_admission_)
             throw std::logic_error("ROCmMappedOverlayPeerPublishStage must retire before workspace unbind");
         workspace_ = nullptr;
     }
@@ -653,7 +720,7 @@ public:
             isGraphCaptureActive())
             throw std::logic_error("ROCmMappedOverlayPeerPublishStage requires cold preparation on exact ROCm stream");
 
-        if (admission_)
+        if (admission_ || exchange_admission_)
         {
             validateStorage(stream);
             return true;
@@ -703,12 +770,60 @@ public:
             (params_.node_local_route_ownership == MoENodeLocalRouteOwnership::ContinuationCohort &&
              params_.top_k <= 32 &&
              params_.runtime_route_weights.weights != nullptr);
+        if (fused_receive_)
+        {
+            if (!fused_receive_->exchange->materialized())
+                throw std::runtime_error("ROCmMappedOverlayPeerPublishStage fused receive exchange not materialized");
+            fused_receive_output_lease_ = TransferEngine::instance().retainCapturedDeviceStorage(
+                *fused_receive_->combined_output, device(), fused_receive_output_bytes_);
+            rocm_rfg::MappedOverlayPeerReceiveCombinedInvocation rcv{
+                .physical_rows = static_cast<std::uint32_t>(fused_receive_->row_capacity),
+                .d_model = static_cast<std::uint32_t>(fused_receive_->d_model),
+                .live_rows = fused_receive_->live_rows,
+                .combined_output = static_cast<float *>(fused_receive_->combined_output->gpu_data_ptr()),
+                .dense_pub_fp16 = fused_receive_->dense_pub_fp16 && ((fused_receive_->d_model & 7) == 0),
+                .dense_pub = fused_receive_->exchange->densePublicationBinding(device()),
+                .barrier_state = barrier_base,
+            };
+            auto adm = rocm_rfg::prepareROCmMappedOverlayPeerExchange(
+                device(), pub, rcv, barrier_base, workspace_->id(),
+                shared_ptr, live_rows_, static_cast<std::uint32_t>(params_.seq_len),
+                prefolded_cohort ? params_.runtime_route_weights.weights : nullptr,
+                static_cast<std::uint32_t>(params_.top_k),
+                prefolded_cohort);
+            prepared_stream_ = stream;
+            workspace_id_ = workspace_->id();
+            barrier_slot_.reset();
+            barrier_lease_ = std::move(barrier_lease);
+            exchange_admission_.emplace(std::move(adm));
+            return true;
+        }
+        const float *gate_in_ptr =
+            (shared_gate_input_ != nullptr && shared_gate_weights_ != nullptr &&
+             shared_gate_input_->native_type() == TensorType::FP32 &&
+             shared_gate_weights_->native_type() == TensorType::FP32)
+                ? static_cast<const float *>(shared_gate_input_->gpu_data_ptr())
+                : nullptr;
+        if (gate_in_ptr != nullptr)
+        {
+            const std::size_t gate_in_bytes = static_cast<std::size_t>(params_.seq_len) *
+                                              static_cast<std::size_t>(params_.d_model) * sizeof(float);
+            shared_gate_input_lease_ = TransferEngine::instance().retainCapturedDeviceStorage(
+                *shared_gate_input_, device(), gate_in_bytes);
+        }
+        const float *gate_w_ptr =
+            (gate_in_ptr != nullptr)
+                ? static_cast<const float *>(shared_gate_weights_->gpu_data_ptr())
+                : nullptr;
         auto adm = rocm_rfg::prepareROCmMappedOverlayPeerPublish(
             device(), pub, barrier_base, workspace_->id(),
-            shared_ptr, nullptr, static_cast<std::uint32_t>(params_.seq_len),
+            shared_ptr, live_rows_, static_cast<std::uint32_t>(params_.seq_len),
             prefolded_cohort ? params_.runtime_route_weights.weights : nullptr,
             static_cast<std::uint32_t>(params_.top_k),
-            prefolded_cohort);
+            prefolded_cohort,
+            prefill_peer_fp16_ && prefolded_cohort && (params_.seq_len > 16),
+            gate_in_ptr,
+            gate_w_ptr);
         prepared_stream_ = stream;
         workspace_id_ = workspace_->id();
         barrier_slot_.reset();
@@ -719,20 +834,31 @@ public:
 
     bool execute(IDeviceContext *ctx) override
     {
-        if (!ctx || ctx->deviceId() != device() || !admission_)
+        if (!ctx || ctx->deviceId() != device() || (!admission_ && !exchange_admission_))
             throw std::logic_error("ROCmMappedOverlayPeerPublishStage executed without admission");
         const auto execution = gpuExecution();
         validateStorage(execution.nativeStream());
         execution.requirePreparedInput(params_.canonical_route_contributions);
         if (params_.node_local_shared_expert_output != nullptr)
             execution.requirePreparedInput(params_.node_local_shared_expert_output);
+        if (exchange_admission_)
+        {
+            execution.requirePreparedOutput(fused_receive_->combined_output);
+            rocm_rfg::launchROCmMappedOverlayPeerExchange(*exchange_admission_, execution.nativeStream(), workspace_id_);
+            execution.publish(fused_receive_->combined_output);
+            return true;
+        }
+        if (shared_gate_input_ != nullptr)
+            execution.requirePreparedInput(shared_gate_input_);
+        if (shared_gate_weights_ != nullptr)
+            execution.requirePreparedInput(shared_gate_weights_);
         rocm_rfg::launchROCmMappedOverlayPeerPublish(*admission_, execution.nativeStream(), workspace_id_);
         return true;
     }
 
     std::uint64_t graphCaptureVariantSignature() const override
     {
-        std::uint64_t h = kFNV1a64OffsetBasis ^ 0x5045455250554231ull;
+        std::uint64_t h = kFNV1a64OffsetBasis ^ (fused_receive_ ? 0x5045455245584331ull : 0x5045455250554231ull);
         auto mix = [&](std::uint64_t v) { h = (h ^ v) * kFNV1a64Prime; };
         mix(static_cast<std::uint64_t>(params_.seq_len));
         mix(static_cast<std::uint64_t>(params_.top_k));
@@ -740,8 +866,21 @@ public:
         mix(static_cast<std::uint64_t>(params_.route_participant_id));
         mix(static_cast<std::uint64_t>(params_.node_local_route_precision));
         mix(static_cast<std::uint64_t>(admission_ && admission_->prefolded_cohort_rows));
+        mix(static_cast<std::uint64_t>(admission_ && admission_->prefill_peer_fp16));
+        mix(reinterpret_cast<std::uintptr_t>(live_rows_));
+        mix(reinterpret_cast<std::uintptr_t>(admission_ ? admission_->shared_gate_input : nullptr));
+        mix(reinterpret_cast<std::uintptr_t>(admission_ ? admission_->shared_gate_weights : nullptr));
         mix(params_.node_local_shared_expert_output != nullptr ? 1u : 0u);
-        if (admission_)
+        if (exchange_admission_)
+        {
+            mix(exchange_admission_->grid_blocks);
+            mix(reinterpret_cast<std::uintptr_t>(exchange_admission_->barrier_state));
+            mix(reinterpret_cast<std::uintptr_t>(exchange_admission_->shared_output));
+            mix(reinterpret_cast<std::uintptr_t>(exchange_admission_->receive.combined_output));
+            mix(static_cast<std::uint64_t>(exchange_admission_->receive.dense_pub_fp16));
+            mix(workspace_id_);
+        }
+        else if (admission_)
         {
             mix(admission_->grid_blocks);
             mix(reinterpret_cast<std::uintptr_t>(admission_->barrier_state));
@@ -754,10 +893,13 @@ public:
     void invalidateKernelDynamicState() override
     {
         admission_.reset();
+        exchange_admission_.reset();
         barrier_lease_.reset();
         barrier_slot_.reset();
         input_lease_.reset();
         shared_input_lease_.reset();
+        shared_gate_input_lease_.reset();
+        fused_receive_output_lease_.reset();
         prepared_stream_ = nullptr;
         workspace_id_ = 0;
         setGPUStream(nullptr);
@@ -766,7 +908,7 @@ public:
     StageDumpInfo buildDumpInfoImpl() const override
     {
         StageDumpInfo info;
-        info.addScalarInt("rocm_mapped_peer_publish", 1);
+        info.addScalarInt(fused_receive_ ? "rocm_mapped_peer_exchange" : "rocm_mapped_peer_publish", 1);
         info.addScalarInt("participant", params_.route_participant_id);
         return info;
     }
@@ -774,43 +916,45 @@ public:
 private:
     void validateStorage(void *stream) const
     {
-        if (!admission_ || !workspace_ || workspace_->id() != workspace_id_ ||
+        const void *expected_barrier =
+            exchange_admission_ ? static_cast<const void *>(exchange_admission_->barrier_state)
+                                : (admission_ ? static_cast<const void *>(admission_->barrier_state) : nullptr);
+        if (!expected_barrier || !workspace_ || workspace_->id() != workspace_id_ ||
             prepared_stream_ != stream || !barrier_lease_ ||
-            barrier_lease_->data() != admission_->barrier_state)
+            barrier_lease_->data() != expected_barrier)
             throw std::logic_error("ROCmMappedOverlayPeerPublishStage workspace/stream identity changed");
         TransferEngine::instance().requireCapturedDeviceStorage(
             *input_lease_, *params_.canonical_route_contributions, device(), input_bytes_);
         if (params_.node_local_shared_expert_output != nullptr)
             TransferEngine::instance().requireCapturedDeviceStorage(
                 *shared_input_lease_, *params_.node_local_shared_expert_output, device(), shared_input_bytes_);
+        if (fused_receive_)
+            TransferEngine::instance().requireCapturedDeviceStorage(
+                *fused_receive_output_lease_, *fused_receive_->combined_output, device(), fused_receive_output_bytes_);
     }
 
     MoECanonicalRouteReduceStage::Params params_;
     std::string name_;
+    bool prefill_peer_fp16_ = false;
+    const std::int32_t *live_rows_ = nullptr;
+    TensorBase *shared_gate_input_ = nullptr;
+    BufferId shared_gate_input_buffer_id_ = BufferId::_COUNT;
+    TensorBase *shared_gate_weights_ = nullptr;
+    std::optional<ROCmMappedOverlayPeerReceiveCombinedDeclaration> fused_receive_;
     std::size_t input_bytes_ = 0;
     std::size_t shared_input_bytes_ = 0;
+    std::size_t fused_receive_output_bytes_ = 0;
     DeviceWorkspaceManager *workspace_ = nullptr;
     std::shared_ptr<const CapturedDeviceStorageLease> input_lease_;
     std::shared_ptr<const CapturedDeviceStorageLease> shared_input_lease_;
+    std::shared_ptr<const CapturedDeviceStorageLease> shared_gate_input_lease_;
+    std::shared_ptr<const CapturedDeviceStorageLease> fused_receive_output_lease_;
     std::shared_ptr<PersistentWorkspaceSlotLease> barrier_slot_;
     std::shared_ptr<const WorkspaceBufferLease> barrier_lease_;
     void *prepared_stream_ = nullptr;
     std::uint64_t workspace_id_ = 0;
     std::optional<rocm_rfg::MappedOverlayPeerPublishAdmission> admission_;
-};
-
-/** @brief Immutable declaration for ROCm NonRootParticipant mapped dense combined broadcast receiver. */
-struct ROCmMappedOverlayPeerReceiveCombinedDeclaration
-{
-    DeviceId device = DeviceId::invalid();
-    int row_capacity = 0;
-    int d_model = 0;
-    const std::int32_t *live_rows = nullptr;
-    TensorBase *combined_output = nullptr;
-    BufferId combined_output_buffer_id = BufferId::ATTN_PROJ;
-    std::shared_ptr<MoEOverlayNodeLocalRouteExchange> exchange;
-    bool dense_pub_fp16 = false;
-    std::string terminal_name;
+    std::optional<rocm_rfg::MappedOverlayPeerExchangeAdmission> exchange_admission_;
 };
 
 /** @brief One-kernel ROCm NonRootParticipant receiver replacing `{SharedExpertGate, combined_broadcast}`. */

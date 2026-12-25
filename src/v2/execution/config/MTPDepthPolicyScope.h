@@ -87,7 +87,9 @@ namespace llaminar2
                     model_class == MTPDepthPolicyModelClass::MoE) &&
                    scope.valid() &&
                    (!scope.specified() ||
-                    ((backend == MTPDepthPolicyBackend::CUDA || backend == MTPDepthPolicyBackend::ROCm) &&
+                    ((backend == MTPDepthPolicyBackend::CPU ||
+                      backend == MTPDepthPolicyBackend::CUDA ||
+                      backend == MTPDepthPolicyBackend::ROCm) &&
                      (model_class == MTPDepthPolicyModelClass::Dense || model_class == MTPDepthPolicyModelClass::MoE) &&
                      ((model_class == MTPDepthPolicyModelClass::MoE) == (scope.expert_count > 0)))) &&
                    (verify_mode == MTPVerifyMode::Greedy ||

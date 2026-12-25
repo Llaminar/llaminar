@@ -104,9 +104,10 @@ artifacts/**/*
 /*.py
 /*.cpp
 /*.md
-# But always track README.md
+# But always track root documentation files
 !/README.md
 !/AGENTS.md
+!/CONTRIBUTING.md
 
 # Package managers
 node_modules/

@@ -1642,3 +1642,59 @@ TEST(OriginalRankLocalNativeCohort, RejectsForeignRankNUMAOrdinalUUIDAndIncomple
     EXPECT_THROW((void)test::requireOriginalRankLocalNativeCohort(inventory, 1, 2, 19, host), std::invalid_argument);
     EXPECT_THROW((void)test::requireOriginalRankLocalNativeCohort(inventory, 1, 2, 19, {}), std::invalid_argument);
 }
+
+/** @test Single-GPU CUDA Qwen4Exp enables BoundedMegakernel + BoundedFlatHelper BOM reclamation at 64K. */
+TEST(RankMemoryPlanInputs, SingleGPUCUDAPersistentMegakernelBOMForQwen4Exp)
+{
+    test::Qwen4ExpPlanningGGUFFixture file;
+    PlanningModelSource source(file.path());
+    const auto qfn_profile = source.metadata().memoryProfile();
+
+    Fixture cuda1(DeviceType::CUDA, 1);
+    cuda1.model = qfn_profile;
+    cuda1.model.max_seq_len = 65536;
+    cuda1.plan.last_layer = cuda1.model.n_layers - 1;
+    cuda1.plan.runtime.max_seq_len = 65536;
+    cuda1.plan.runtime.mtp.enabled = true;
+    cuda1.plan.runtime.mtp.graph_capacity_draft_tokens = 15;
+    cuda1.plan.runtime.ngram_table_policy = {ImmutableRowStoragePreference::VRAM};
+
+    const auto configs_cuda1 = buildRankMemoryPlanInputs(cuda1.request());
+    ASSERT_EQ(configs_cuda1.size(), 1u);
+    EXPECT_TRUE(configs_cuda1.front().cuda_qfn_persistent_megakernels);
+
+    // Non-singleton TP=2, ROCm, and non-flash_next must NOT enable the single-GPU CUDA QFN megakernel flag.
+    Fixture cuda2(DeviceType::CUDA, 2);
+    cuda2.model = cuda1.model;
+    cuda2.plan.last_layer = cuda1.plan.last_layer;
+    cuda2.plan.runtime = cuda1.plan.runtime;
+    for (const auto &cfg : buildRankMemoryPlanInputs(cuda2.request()))
+        EXPECT_FALSE(cfg.cuda_qfn_persistent_megakernels);
+
+    Fixture rocm1(DeviceType::ROCm, 1);
+    rocm1.model = cuda1.model;
+    rocm1.plan.last_layer = cuda1.plan.last_layer;
+    rocm1.plan.runtime = cuda1.plan.runtime;
+    EXPECT_FALSE(buildRankMemoryPlanInputs(rocm1.request()).front().cuda_qfn_persistent_megakernels);
+
+    Fixture plain_cuda1(DeviceType::CUDA, 1);
+    EXPECT_FALSE(buildRankMemoryPlanInputs(plain_cuda1.request()).front().cuda_qfn_persistent_megakernels);
+
+    // MemoryPlanner must reclaim >1 GiB of captured-graph BOM when cuda_qfn_persistent_megakernels is set.
+    auto cfg_with_mk = configs_cuda1.front();
+    cfg_with_mk.device_total_bytes = cfg_with_mk.device_free_bytes = 24ull << 30;
+    auto cfg_without_mk = cfg_with_mk;
+    cfg_without_mk.cuda_qfn_persistent_megakernels = false;
+    const auto plan_with_mk = MemoryPlanner::plan(cuda1.model, {cfg_with_mk});
+    const auto plan_without_mk = MemoryPlanner::plan(cuda1.model, {cfg_without_mk});
+    const auto findCuda = [](const MemoryPlan &plan) -> const DeviceMemoryPlan & {
+        const auto it = std::find_if(plan.devices.begin(), plan.devices.end(),
+            [](const DeviceMemoryPlan &d) { return d.device().is_cuda(); });
+        EXPECT_NE(it, plan.devices.end());
+        return *it;
+    };
+    const std::size_t mk_graph_bytes = findCuda(plan_with_mk).captured_graph_bytes();
+    const std::size_t base_graph_bytes = findCuda(plan_without_mk).captured_graph_bytes();
+    EXPECT_LT(mk_graph_bytes, base_graph_bytes);
+    EXPECT_GT(base_graph_bytes - mk_graph_bytes, 1ull << 30);
+}

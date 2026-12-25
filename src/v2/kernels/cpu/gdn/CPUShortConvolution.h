@@ -75,6 +75,21 @@ namespace llaminar2
             int max_snapshot_rows,
             bool apply_silu = true) override;
 
+        /** @brief Pre-size persistent in-place input copy scratch before entering a retained OpenMP team. */
+        void prepareVerifierSnapshotsScratch(int max_rows, int channels);
+
+        /**
+         * @brief Execute grouped verifier short-conv + state snapshots inside an active OpenMP team.
+         * @pre @ref prepareVerifierSnapshotsScratch was called on thread 0 when @p input == @p output.
+         */
+        bool forwardWithStateSnapshotsInTeam(
+            const float *input, const float *weight, const float *bias,
+            float *output, float *conv_state,
+            int seq_len, int channels, int kernel_size,
+            float *state_snapshots, int snapshot_stride_floats,
+            int max_snapshot_rows,
+            bool apply_silu = true);
+
         /**
          * @brief Execute unequal CPU requests in one channel-block workshare.
          *
@@ -95,6 +110,18 @@ namespace llaminar2
             float *state, const float *state_snapshots,
             int snapshot_row, int snapshot_stride_floats,
             int state_floats, void *stream = nullptr) override;
+
+        /**
+         * @brief Execute one-token causal short-conv decode + state update on a contiguous channel
+         *        slice `[c_begin, c_end)` directly on the calling thread (zero barrier, zero fork).
+         * @details Preserves 0-ULP bit-exact equivalence with @ref forward for `seq_len == 1` across
+         *          Scalar, AVX2, AVX-512, and ARM64 NEON when `[c_begin, c_end)` is ISA-block-aligned.
+         */
+        static void executeDecodeRange(
+            const float *input, const float *weight, const float *bias,
+            float *output, float *conv_state,
+            int c_begin, int c_end, int kernel_size,
+            bool apply_silu) noexcept;
 
     private:
         bool executePrefillPreservingInPlaceTail(
@@ -135,6 +162,7 @@ namespace llaminar2
         int request_state_size_ = 0;
         int request_state_capacity_ = 0;
         std::vector<float> request_input_copy_;
+        std::vector<float> verifier_raw_input_copy_;
     };
 
 } // namespace llaminar2

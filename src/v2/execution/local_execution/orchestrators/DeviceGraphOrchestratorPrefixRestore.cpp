@@ -3931,6 +3931,13 @@ namespace llaminar2
         {
             return fail("invalid_scheduler_checkpoint_cursor");
         }
+        const bool terminal_hidden_only_request =
+            request.payload_policy ==
+            PrefixCheckpointPayloadPolicy::TerminalHiddenOnly;
+        if (terminal_hidden_only_request && state_.device_id.is_gpu())
+        {
+            return fail("terminal_hidden_only_checkpoint_requires_cpu_runner");
+        }
         if (!state_.kv_cache || seq_idx >= state_.batch_size)
         {
             return fail("missing_kv_cache_or_sequence_index_out_of_range");
@@ -4041,7 +4048,7 @@ namespace llaminar2
 
             ShiftedCheckpointPlan &plan = shifted_checkpoint_plans[depth];
             plan.cached_tokens = mtp_cached_tokens;
-            if (mtp_cached_tokens > 0)
+            if (!terminal_hidden_only_request && mtp_cached_tokens > 0)
             {
                 plan.hybrid_layout = liveHybridCheckpointLayout(
                     buildDensePrefixPayloadLayout(
@@ -4057,6 +4064,7 @@ namespace llaminar2
 
         snapshot.valid = true;
         snapshot.logical_checkpoint = true;
+        snapshot.terminal_hidden_only = terminal_hidden_only_request;
         snapshot.provenance = PrefixStateProvenance::LogicalCheckpoint;
         snapshot.cached_tokens = cached_tokens;
         snapshot.mtp_shifted_origin=graph_builder_->config().mtpShiftedCacheOrigin();
@@ -4144,7 +4152,7 @@ namespace llaminar2
             queued_async_device_checkpoint_payload = true;
         }
 
-        if (!state_.device_id.is_gpu())
+        if (!state_.device_id.is_gpu() && !terminal_hidden_only_request)
         {
             auto capture_auxiliary = [&](int depth, const IKVCache &cache)
             {
@@ -4160,7 +4168,7 @@ namespace llaminar2
         }
 
         PrefixPayloadLayout main_layout;
-        if (cached_tokens > 0)
+        if (!terminal_hidden_only_request && cached_tokens > 0)
         {
             PerfStatsCollector::ScopedTimer timer("mtp",
                                                   "live_prefix_checkpoint_layout",
@@ -4220,6 +4228,13 @@ namespace llaminar2
             }
         }
 
+        if (terminal_hidden_only_request &&
+            mtp_terminal_hidden_checkpoint_enabled &&
+            live_terminal_hidden_bytes == 0)
+        {
+            return fail("terminal_hidden_only_checkpoint_missing_terminal_hidden");
+        }
+
         if ((main_layout.includes_hybrid_state && main_layout.hybrid_state_bytes > 0) ||
             live_terminal_hidden_bytes > 0)
         {
@@ -4229,9 +4244,11 @@ namespace llaminar2
             handle.key.token_start = 0;
             handle.key.token_count = cached_tokens;
             const bool device_only_checkpoint = state_.device_id.is_gpu();
-            handle.layout = liveHybridCheckpointLayout(
-                main_layout,
-                device_only_checkpoint, *state_.kv_cache);
+            handle.layout = terminal_hidden_only_request
+                                ? PrefixPayloadLayout{}
+                                : liveHybridCheckpointLayout(
+                                      main_layout,
+                                      device_only_checkpoint, *state_.kv_cache);
             if (live_terminal_hidden_bytes > 0)
             {
                 handle.layout.terminal_hidden_bytes = live_terminal_hidden_bytes;

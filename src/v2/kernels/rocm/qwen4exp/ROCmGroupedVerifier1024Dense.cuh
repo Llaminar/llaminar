@@ -335,8 +335,8 @@ namespace llaminar2::rocm::grouped_verifier
                     {
 #pragma unroll 1
                         for (int b = b0; b < b1; ++b)
-                            accumDecoded.template operator()<-1>(
-                                b, fast_cb::prefetchFastBlock<FixedCB, true, -1>(up, static_cast<std::uint32_t>(b), static_cast<std::uint32_t>(col)), {});
+                            accumDecoded.template operator()<0>(
+                                b, fast_cb::prefetchFastBlock<FixedCB, true, 0>(up, static_cast<std::uint32_t>(b), static_cast<std::uint32_t>(col)), {});
                     }
                 }
                 else
@@ -551,17 +551,22 @@ namespace llaminar2::rocm::grouped_verifier
         int live_rows,
         const float *input,
         float *output,
-        float *lds_red) noexcept // >= 8192 floats (32 KB)
+        float *lds_red,
+        int H_in = 2560) noexcept // >= 8192 floats (32 KB)
     {
         const int tid = static_cast<int>(threadIdx.x);
         const int team4 = __builtin_amdgcn_readfirstlane(tid >> 8); // 0..3 (each owns 2 rows -> 8 rows!)
         const int t256 = tid & 255;                                 // 0..255
         const int N = __builtin_amdgcn_readfirstlane(N_in);
+        const int H = __builtin_amdgcn_readfirstlane(H_in);
+        const std::uint32_t h_u = static_cast<std::uint32_t>(H);
+        const std::uint32_t h2_u = h_u << 1u;
+        const int k_steps = __builtin_amdgcn_readfirstlane(H >> 8);
         const auto *w_all = fast_cb::uniformPtr(static_cast<const std::uint16_t *>(floating_weights));
-        const std::uint16_t *wc0 = w_all + static_cast<std::size_t>(col_base) * 2560u + static_cast<std::size_t>(t256);
+        const std::uint16_t *wc0 = w_all + static_cast<std::size_t>(col_base) * static_cast<std::size_t>(h_u) + static_cast<std::size_t>(t256);
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
         const auto w_rsrc = fast_cb::makeSlcBufferRsrc(w_all);
-        const std::uint32_t w_base_b = (static_cast<std::uint32_t>(col_base) * 2560u + static_cast<std::uint32_t>(t256)) * 2u;
+        const std::uint32_t w_base_b = (static_cast<std::uint32_t>(col_base) * h_u + static_cast<std::uint32_t>(t256)) * 2u;
 #endif
         const int slot = tid >> 4; // 0..63 (32 output slots = 4 cols x 8 rows!)
         const int lane = tid & 15; // 0..15
@@ -574,28 +579,28 @@ namespace llaminar2::rocm::grouped_verifier
             const int my_r0 = team4 * 2;
             const bool has_r0 = (my_r0 < r_cnt);
             const bool has_r1 = (my_r0 + 1 < r_cnt);
-            const float *x0_base = input + static_cast<std::size_t>(r_base + (has_r0 ? my_r0 : 0)) * 2560u + static_cast<std::size_t>(t256);
-            const float *x1_base = input + static_cast<std::size_t>(r_base + (has_r1 ? (my_r0 + 1) : 0)) * 2560u + static_cast<std::size_t>(t256);
+            const float *x0_base = input + static_cast<std::size_t>(r_base + (has_r0 ? my_r0 : 0)) * static_cast<std::size_t>(h_u) + static_cast<std::size_t>(t256);
+            const float *x1_base = input + static_cast<std::size_t>(r_base + (has_r1 ? (my_r0 + 1) : 0)) * static_cast<std::size_t>(h_u) + static_cast<std::size_t>(t256);
             float p0_0 = 0.0f, p1_0 = 0.0f, p2_0 = 0.0f, p3_0 = 0.0f;
             float p0_1 = 0.0f, p1_1 = 0.0f, p2_1 = 0.0f, p3_1 = 0.0f;
 
             if (has_r0)
             {
 #pragma unroll 1
-                for (int k_step = 0; k_step < 10; ++k_step)
+                for (int k_step = 0; k_step < k_steps; ++k_step)
                 {
                     const int koff = k_step * 256;
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
                     const std::uint32_t kb_off = w_base_b + static_cast<std::uint32_t>(koff) * 2u;
-                    const float w0 = __uint_as_float(static_cast<std::uint32_t>(fast_cb::loadBufSlc16(w_rsrc, kb_off + 0u * 5120u)) << 16u);
-                    const float w1 = __uint_as_float(static_cast<std::uint32_t>(fast_cb::loadBufSlc16(w_rsrc, kb_off + 1u * 5120u)) << 16u);
-                    const float w2 = __uint_as_float(static_cast<std::uint32_t>(fast_cb::loadBufSlc16(w_rsrc, kb_off + 2u * 5120u)) << 16u);
-                    const float w3 = __uint_as_float(static_cast<std::uint32_t>(fast_cb::loadBufSlc16(w_rsrc, kb_off + 3u * 5120u)) << 16u);
+                    const float w0 = __uint_as_float(static_cast<std::uint32_t>(fast_cb::loadBufSlc16(w_rsrc, kb_off + 0u * h2_u)) << 16u);
+                    const float w1 = __uint_as_float(static_cast<std::uint32_t>(fast_cb::loadBufSlc16(w_rsrc, kb_off + 1u * h2_u)) << 16u);
+                    const float w2 = __uint_as_float(static_cast<std::uint32_t>(fast_cb::loadBufSlc16(w_rsrc, kb_off + 2u * h2_u)) << 16u);
+                    const float w3 = __uint_as_float(static_cast<std::uint32_t>(fast_cb::loadBufSlc16(w_rsrc, kb_off + 3u * h2_u)) << 16u);
 #else
-                    const float w0 = __uint_as_float(static_cast<std::uint32_t>(fast_cb::loadG16<true>(wc0 + 0u * 2560u + koff)) << 16u);
-                    const float w1 = __uint_as_float(static_cast<std::uint32_t>(fast_cb::loadG16<true>(wc0 + 1u * 2560u + koff)) << 16u);
-                    const float w2 = __uint_as_float(static_cast<std::uint32_t>(fast_cb::loadG16<true>(wc0 + 2u * 2560u + koff)) << 16u);
-                    const float w3 = __uint_as_float(static_cast<std::uint32_t>(fast_cb::loadG16<true>(wc0 + 3u * 2560u + koff)) << 16u);
+                    const float w0 = __uint_as_float(static_cast<std::uint32_t>(fast_cb::loadG16<true>(wc0 + 0u * static_cast<std::size_t>(h_u) + koff)) << 16u);
+                    const float w1 = __uint_as_float(static_cast<std::uint32_t>(fast_cb::loadG16<true>(wc0 + 1u * static_cast<std::size_t>(h_u) + koff)) << 16u);
+                    const float w2 = __uint_as_float(static_cast<std::uint32_t>(fast_cb::loadG16<true>(wc0 + 2u * static_cast<std::size_t>(h_u) + koff)) << 16u);
+                    const float w3 = __uint_as_float(static_cast<std::uint32_t>(fast_cb::loadG16<true>(wc0 + 3u * static_cast<std::size_t>(h_u) + koff)) << 16u);
 #endif
                     const float x0 = __uint_as_float(fast_cb::loadG32<false>(x0_base + koff));
                     p0_0 += x0 * w0; p1_0 += x0 * w1; p2_0 += x0 * w2; p3_0 += x0 * w3;
@@ -1206,8 +1211,8 @@ namespace llaminar2::rocm::grouped_verifier
                         const fast_cb::HoistedSuperblock dummy{};
 #pragma unroll 1
                         for (int b = b0; b < b1; ++b)
-                            accumDecoded.template operator()<-1>(
-                                b, fast_cb::prefetchFastBlock<FixedCB, true, -1>(up, static_cast<std::uint32_t>(b), static_cast<std::uint32_t>(col)), dummy);
+                            accumDecoded.template operator()<0>(
+                                b, fast_cb::prefetchFastBlock<FixedCB, true, 0>(up, static_cast<std::uint32_t>(b), static_cast<std::uint32_t>(col)), dummy);
                     }
                 }
                 else
@@ -1385,8 +1390,8 @@ namespace llaminar2::rocm::grouped_verifier
                             const fast_cb::HoistedSuperblock dummy{};
 #pragma unroll 1
                             for (int b = b0; b < b1; ++b)
-                                accumDecoded.template operator()<-1>(
-                                    b, fast_cb::prefetchFastBlock<FixedCB, true, -1>(up, static_cast<std::uint32_t>(b), static_cast<std::uint32_t>(col)), dummy);
+                                accumDecoded.template operator()<0>(
+                                    b, fast_cb::prefetchFastBlock<FixedCB, true, 0>(up, static_cast<std::uint32_t>(b), static_cast<std::uint32_t>(col)), dummy);
                         }
                     }
                     else
@@ -1607,7 +1612,8 @@ namespace llaminar2::rocm::grouped_verifier
             live, lds_q8, lds_meta, lds_fold);
     }
 
-    /** @brief L1I-compact single-pass BF16 4-col projection for QSA indexer (`live <= 8`, `H = 2560`). */
+    /** @brief L1I-compact single-pass BF16 4-col projection for QSA indexer (`live <= 8`, `H in {2560, 2048}`). */
+    template <int H = 2560>
     __device__ __forceinline__ void floatingProj4Cols8RowsBF16Compact8(
         const void *floating_weights,
         int N_in,
@@ -1619,22 +1625,25 @@ namespace llaminar2::rocm::grouped_verifier
         float *retain_output = nullptr,
         int num_cols = 4) noexcept
     {
+        static_assert(H == 2560 || H == 2048, "floatingProj4Cols8RowsBF16Compact8 supports H=2560 or H=2048");
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+        constexpr int kSteps = H / 256;
+        constexpr std::uint32_t kColBytes = static_cast<std::uint32_t>(H) * 2u;
         const int tid = static_cast<int>(threadIdx.x);
         const int team4 = __builtin_amdgcn_readfirstlane(tid >> 8);
         const int t256 = tid & 255;
         const int N = __builtin_amdgcn_readfirstlane(N_in);
         const auto *w_all = fast_cb::uniformPtr(static_cast<const std::uint16_t *>(floating_weights));
         const auto w_rsrc = fast_cb::makeSlcBufferRsrc(w_all);
-        const std::uint32_t w_base_b = (static_cast<std::uint32_t>(col_base) * 2560u + static_cast<std::uint32_t>(t256)) * 2u;
+        const std::uint32_t w_base_b = (static_cast<std::uint32_t>(col_base) * static_cast<std::uint32_t>(H) + static_cast<std::uint32_t>(t256)) * 2u;
         const int slot = tid >> 4;
         const int lane = tid & 15;
         const int my_r0 = team4 * 2;
         const bool has_r0 = (my_r0 < live_rows);
         const bool has_r1 = (my_r0 + 1 < live_rows);
-        const float *x0_base = input + static_cast<std::size_t>(has_r0 ? my_r0 : 0) * 2560u + static_cast<std::size_t>(t256);
+        const float *x0_base = input + static_cast<std::size_t>(has_r0 ? my_r0 : 0) * static_cast<std::size_t>(H) + static_cast<std::size_t>(t256);
         const bool has4 = (num_cols >= 5);
-        const float *x1_base = input + static_cast<std::size_t>(has_r1 ? (my_r0 + 1) : 0) * 2560u + static_cast<std::size_t>(t256);
+        const float *x1_base = input + static_cast<std::size_t>(has_r1 ? (my_r0 + 1) : 0) * static_cast<std::size_t>(H) + static_cast<std::size_t>(t256);
         float p0_0 = 0.0f, p1_0 = 0.0f, p2_0 = 0.0f, p3_0 = 0.0f, p4_0 = 0.0f;
         float p0_1 = 0.0f, p1_1 = 0.0f, p2_1 = 0.0f, p3_1 = 0.0f, p4_1 = 0.0f;
         if (has_r0)
@@ -1646,11 +1655,11 @@ namespace llaminar2::rocm::grouped_verifier
                               float &x0, float &x1) __attribute__((always_inline)) {
                 const int koff = k_step * 256;
                 const std::uint32_t kb_off = w_base_b + static_cast<std::uint32_t>(koff) * 2u;
-                u0 = fast_cb::loadBufL1D16(w_rsrc, kb_off + 0u * 5120u);
-                u1 = fast_cb::loadBufL1D16(w_rsrc, kb_off + 1u * 5120u);
-                u2 = fast_cb::loadBufL1D16(w_rsrc, kb_off + 2u * 5120u);
-                u3 = fast_cb::loadBufL1D16(w_rsrc, kb_off + 3u * 5120u);
-                u4 = has4 ? fast_cb::loadBufL1D16(w_rsrc, kb_off + 4u * 5120u) : 0u;
+                u0 = fast_cb::loadBufL1D16(w_rsrc, kb_off + 0u * kColBytes);
+                u1 = fast_cb::loadBufL1D16(w_rsrc, kb_off + 1u * kColBytes);
+                u2 = fast_cb::loadBufL1D16(w_rsrc, kb_off + 2u * kColBytes);
+                u3 = fast_cb::loadBufL1D16(w_rsrc, kb_off + 3u * kColBytes);
+                u4 = has4 ? fast_cb::loadBufL1D16(w_rsrc, kb_off + 4u * kColBytes) : 0u;
                 x0 = __uint_as_float(fast_cb::loadG32<false>(x0_base + koff));
                 x1 = has_r1 ? __uint_as_float(fast_cb::loadG32<false>(x1_base + koff)) : 0.0f;
             };
@@ -1676,7 +1685,7 @@ namespace llaminar2::rocm::grouped_verifier
             ldStep(0, a0, a1, a2, a3, a4, xa0, xa1);
             ldStep(1, b0, b1, b2, b3, b4, xb0, xb1);
 #pragma unroll 1
-            for (int k_step = 0; k_step < 8; k_step += 2)
+            for (int k_step = 0; k_step < (kSteps - 2); k_step += 2)
             {
                 csStep(a0, a1, a2, a3, a4, xa0, xa1);
                 ldStep(k_step + 2, a0, a1, a2, a3, a4, xa0, xa1);

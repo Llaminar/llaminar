@@ -19,6 +19,7 @@
 #include "../../../tensors/SIMDHelpers.h"
 #include "../../../utils/Logger.h"
 #include "../../../kernels/cpu/CPUKVCache.h"
+#include "../../../kernels/cpu/CPURingKVCache.h"
 #include "../../../kernels/cpu/turboquant/TurboQuantContext.h"
 #include "../../../kernels/cpu/turboquant/TurboQuantQuantizeKV.h"
 #include "../../../kernels/cpu/turboquant/TurboQuantQuantizeTQ8.h"
@@ -379,16 +380,40 @@ namespace llaminar2
                            params_.V->rows() >= size_t(total_tokens)))
                 LLAMINAR_UNREACHABLE("Invalid Q16 cache publication geometry");
 
+            // Fast zero-allocation path: quantize FP32 K and V directly into
+            // CPURingKVCache<Q16_1, Q16_1> ring slots in a single workshare,
+            // avoiding temporary Q16_1Tensor allocations and the second copy.
+            if (requests == 1 &&
+                !params_.kv_rotation &&
+                !params_.V_dequant_out &&
+                params_.K->native_type() == TensorType::FP32 &&
+                params_.V->native_type() == TensorType::FP32 &&
+                dynamic_cast<const CPURingKVCacheQ16_1 *>(params_.kv_cache) != nullptr)
+            {
+                return append_to_cache(params_.seq_idx, params_.K, params_.V, rows);
+            }
+
             /**
-             * Prepare one request operand; owned storage survives until append
-             * completes. Native inputs are already in the cache basis, so they
-             * must not be rotated or quantized a second time. FP32 scratch is
-             * reused between K and V only after encoding the previous operand.
+             * Prepare one request operand; persistent stage scratch survives
+             * across calls without per-chunk heap allocation. Native inputs are
+             * already in the cache basis, so they must not be rotated or
+             * quantized a second time.
              */
             const auto prepare = [&](const ITensor &input, int first_row,
-                                     std::unique_ptr<Q16_1Tensor> &owned)
+                                     std::unique_ptr<Q16_1Tensor> &scratch)
                 -> const Q16_1Tensor *
             {
+                const auto ensure_scratch = [&]() -> Q16_1Tensor *
+                {
+                    const std::vector<size_t> target_shape{size_t(rows), kv_dim};
+                    if (!scratch || scratch->shape() != target_shape ||
+                        scratch->q16_block_size() != block_size)
+                    {
+                        scratch = std::make_unique<Q16_1Tensor>(target_shape, block_size);
+                    }
+                    return scratch.get();
+                };
+
                 if (const auto *native = dynamic_cast<const Q16_1Tensor *>(&input))
                 {
                     if (native->q16_block_size() != block_size)
@@ -397,15 +422,14 @@ namespace llaminar2
                         return native;
                     // A request slice preserves native scale/code bytes. This
                     // avoids dequantize/requantize rounding and rotating twice.
-                    owned = std::make_unique<Q16_1Tensor>(
-                        std::vector<size_t>{size_t(rows), kv_dim}, block_size);
+                    Q16_1Tensor *dst = ensure_scratch();
                     const size_t row_bytes = native->blocks_per_row() *
                                              q16_block_size_bytes(block_size);
-                    std::memcpy(owned->raw_mutable_data(),
+                    std::memcpy(dst->raw_mutable_data(),
                                 static_cast<const uint8_t *>(native->raw_data()) +
                                     size_t(first_row) * row_bytes,
                                 size_t(rows) * row_bytes);
-                    return owned.get();
+                    return dst;
                 }
 
                 const float *data = input.fp32_data();
@@ -421,20 +445,18 @@ namespace llaminar2
                         kv_rotation_scratch_.data(), rows, static_cast<int>(kv_dim));
                     data = kv_rotation_scratch_.data();
                 }
-                owned = std::make_unique<Q16_1Tensor>(
-                    std::vector<size_t>{size_t(rows), kv_dim}, block_size);
-                if (!owned->copyFrom_fp32(data))
+                Q16_1Tensor *dst = ensure_scratch();
+                if (!dst->copyFrom_fp32(data))
                     LLAMINAR_UNREACHABLE("Q16 native block encoding failed");
-                return owned.get();
+                return dst;
             };
 
             for (int request = 0; request < requests; ++request)
             {
                 const auto start = std::chrono::high_resolution_clock::now();
                 const int first_row = request * rows;
-                std::unique_ptr<Q16_1Tensor> key_owned, value_owned;
-                const auto *key = prepare(*params_.K, first_row, key_owned);
-                const auto *value = prepare(*params_.V, first_row, value_owned);
+                const auto *key = prepare(*params_.K, first_row, q16_k_scratch_);
+                const auto *value = prepare(*params_.V, first_row, q16_v_scratch_);
 
                 // Optional decomposed-stage output describes these exact native
                 // values, not the original projection before cache encoding.

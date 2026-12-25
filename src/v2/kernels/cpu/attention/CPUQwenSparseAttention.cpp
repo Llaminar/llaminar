@@ -16,6 +16,7 @@
 #include "kernels/qwen4exp/QwenSparseMath.h"
 #include "kernels/qwen4exp/QwenSparseBoundedSelection.h"
 #include "utils/OpenMPUtils.h"
+#include "../CPURetainedTeamBarrier.h"
 #include "CPUQwenSparseExecution.h"
 #include "CPUQwenSparseIndexerProgram.h"
 #include "utils/CPUFeatures.h"
@@ -482,7 +483,7 @@ void cpuQwenSparseIndexerImpl(const QwenSparseIndexer &p, PoolTopShard *shards, 
         const int prep_tasks = num_new_pools + num_q_heads;
         auto sharded_m1 = [&]()
         {
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
             for (int task = 0; task < prep_tasks; ++task)
             {
                 if (task < num_new_pools)
@@ -502,6 +503,7 @@ void cpuQwenSparseIndexerImpl(const QwenSparseIndexer &p, PoolTopShard *shards, 
                             p.prepared_query + std::size_t(row_head) * 128);
                 }
             }
+            ::llaminar2::cpu::retainedTeamBarrier();
 
             const int team_size = omp_get_num_threads();
             const int tid = omp_get_thread_num();
@@ -525,7 +527,7 @@ void cpuQwenSparseIndexerImpl(const QwenSparseIndexer &p, PoolTopShard *shards, 
                     shards[tid].count = 0;
                 }
             }
-#pragma omp barrier
+            ::llaminar2::cpu::retainedTeamBarrier();
             if (use_parallel_heap)
             {
                 mergePoolShardsParallelInTeam(p, shards, active_workers, tid, visible, blocks);
@@ -567,7 +569,7 @@ void cpuQwenSparseIndexerImpl(const QwenSparseIndexer &p, PoolTopShard *shards, 
     const int prep_tasks = num_new_pools + num_q_heads;
     auto multi_row_indexer = [&]()
     {
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
         for (int task = 0; task < prep_tasks; ++task)
         {
             if (task < num_new_pools)
@@ -587,6 +589,7 @@ void cpuQwenSparseIndexerImpl(const QwenSparseIndexer &p, PoolTopShard *shards, 
                         p.prepared_query + std::size_t(row_head) * 128);
             }
         }
+        ::llaminar2::cpu::retainedTeamBarrier();
 
         if (rank_rows > 0)
         {
@@ -595,7 +598,7 @@ void cpuQwenSparseIndexerImpl(const QwenSparseIndexer &p, PoolTopShard *shards, 
             const int num_row_tiles = (rank_rows + kRowTile - 1) / kRowTile;
             const int num_block_chunks = (max_rank_blocks + b_chunk - 1) / b_chunk;
             const int total_score_tasks = num_row_tiles * num_block_chunks;
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
             for (int task = 0; task < total_score_tasks; ++task)
             {
                 const int rt = task / num_block_chunks;
@@ -606,14 +609,16 @@ void cpuQwenSparseIndexerImpl(const QwenSparseIndexer &p, PoolTopShard *shards, 
                 const int b1 = std::min(max_rank_blocks, b0 + b_chunk);
                 scorePoolsMultiRowSlice(p, replay.prefix_tokens, r0, r1, b0, b1, isa);
             }
+            ::llaminar2::cpu::retainedTeamBarrier();
         }
 
-#pragma omp for schedule(static)
+#pragma omp for schedule(static) nowait
         for (int row = 0; row < p.row_capacity; ++row)
         {
             if (!selectRow(p, row))
                 invalidNumeric("indexer bounded selection");
         }
+        ::llaminar2::cpu::retainedTeamBarrier();
     };
     OMP_WORKSHARE_REGION(multi_row_indexer);
 }
@@ -719,6 +724,7 @@ void cpuQwenSparseAttentionWithInvocation(const cpu_sparse::Invocation &invocati
     const int live_rows=invocation.liveRows();
     const int query_heads=invocation.queryHeads();
     const int head_start=invocation.queryHeadStart();
+    const int gqa=invocation.gqaGroupSize();
     const int threads=std::max(1,omp_in_parallel() ? omp_get_num_threads() : omp_get_max_threads());
 
     // Cooperative single-row decode path: decode each KV row ONCE across the entire KV-head group
@@ -732,7 +738,7 @@ void cpuQwenSparseAttentionWithInvocation(const cpu_sparse::Invocation &invocati
         int group_count=0;
         for(int h=0;h<query_heads;)
         {
-            const int kv_end=std::min(query_heads,(((head_start+h)/12)+1)*12-head_start);
+            const int kv_end=std::min(query_heads,(((head_start+h)/gqa)+1)*gqa-head_start);
             if(group_count<static_cast<int>(groups.size()))
                 groups[static_cast<std::size_t>(group_count)]={h,kv_end-h};
             ++group_count;
@@ -760,14 +766,14 @@ void cpuQwenSparseAttentionWithInvocation(const cpu_sparse::Invocation &invocati
     int max_group_heads=1;
     if(live_rows>0&&query_heads>1)
     {
-        for(int candidate:{12,6,4,3,2})
+        for(int candidate:{12,8,6,4,3,2})
         {
-            if(candidate>max_register_group)continue;
+            if(candidate>max_register_group || candidate>gqa)continue;
             // Count groups per row respecting KV-head boundaries (12 Q heads per KV head).
             int groups_per_row=0;
             for(int h=0;h<query_heads;)
             {
-                const int kv_end=std::min(query_heads,(((head_start+h)/12)+1)*12-head_start);
+                const int kv_end=std::min(query_heads,(((head_start+h)/gqa)+1)*gqa-head_start);
                 const int span=kv_end-h;
                 groups_per_row+=(span+candidate-1)/candidate;
                 h=kv_end;
@@ -786,7 +792,7 @@ void cpuQwenSparseAttentionWithInvocation(const cpu_sparse::Invocation &invocati
     int span_count=0;
     for(int h=0;h<query_heads;)
     {
-        const int kv_end=std::min(query_heads,(((head_start+h)/12)+1)*12-head_start);
+        const int kv_end=std::min(query_heads,(((head_start+h)/gqa)+1)*gqa-head_start);
         for(int pos=h;pos<kv_end;pos+=max_group_heads)
         {
             if(span_count<static_cast<int>(fixed_spans.size()))
@@ -796,26 +802,57 @@ void cpuQwenSparseAttentionWithInvocation(const cpu_sparse::Invocation &invocati
         h=kv_end;
     }
     const bool use_grouped=(max_group_heads>1&&span_count<=static_cast<int>(fixed_spans.size()));
-    const int total_tasks=use_grouped?(live_rows*span_count):invocation.rowHeads();
+    int row_group_size=1;
+#if defined(__AVX512F__)
+    if(use_grouped && invocation.isa()==ISALevel::AVX512 && !invocation.isRotated() && live_rows>=4)
+    {
+        // Group consecutive causal/prefill rows (4 for <=8 heads, 2 for 12 heads) to share
+        // decoded K rows and T=16 L1d V-tiles across rows while keeping >=2 waves for balance.
+        const int max_rgs=(max_group_heads<=8)?4:2;
+        if(max_rgs==4 && ((live_rows+3)/4)*span_count>=2*threads)
+            row_group_size=4;
+        else if(((live_rows+1)/2)*span_count>=threads)
+            row_group_size=2;
+    }
+#endif
+    const int num_row_groups=(row_group_size>1)?((live_rows+row_group_size-1)/row_group_size):live_rows;
+    const int total_tasks=use_grouped?(num_row_groups*span_count):invocation.rowHeads();
     const auto attention=[&]()
     {
-        // Cyclic static(1) distributes causal prefill rows (whose selected-token
-        // counts grow linearly from 1 to prefix+live_rows) evenly across every
-        // worker without dynamic scheduling contention.
-#pragma omp for schedule(static, 1)
-        for(int task=0;task<total_tasks;++task)
+        // Heaviest-first boustrophedon (snake) wave assignment across the active team:
+        // pairs heavy tail causal rows with light prefix rows (<1% triangular load skew
+        // vs cyclic static(1) tail imbalance) with zero dynamic scheduling atomics and
+        // exact bijective ownership over [0, total_tasks).
+        const int nt=std::max(1,omp_get_num_threads());
+        const int tid=omp_get_thread_num();
+        for(int wave=0;wave*nt<total_tasks;++wave)
         {
+            const int rem=total_tasks-wave*nt;
+            const int idx_in_wave=(wave&1)?(nt-1-tid):tid;
+            if(idx_in_wave>=rem)continue;
+            const int task=total_tasks-1-(wave*nt+idx_in_wave);
             if(use_grouped)
             {
-                const int row=task/span_count;
+                const int rg=task/span_count;
                 const auto &span=fixed_spans[static_cast<size_t>(task%span_count)];
-                invocation.executeHeadGroup(row,span.begin,span.count);
+                if(row_group_size>1)
+                {
+                    const int r0=rg*row_group_size;
+                    const int rcnt=std::min(row_group_size,live_rows-r0);
+                    invocation.executeHeadGroupMultiRow(r0,rcnt,span.begin,span.count);
+                }
+                else
+                {
+                    invocation.executeHeadGroup(rg,span.begin,span.count);
+                }
             }
             else
             {
                 invocation.execute(task);
             }
         }
+        // Complete the lexical workshare edge (even when total_tasks == 0).
+        ::llaminar2::cpu::retainedTeamBarrier();
     };
     // The empty loop still participates in the retained team's completion edge.
     OMP_WORKSHARE_REGION(attention);
@@ -918,8 +955,16 @@ public:
     {
         if (::llaminar::v2::inLexicalWorkshare())
         {
-            // Validate & seal invocation ONCE on a single thread instead of redundantly
-            // validating 600..2048 selected indices across all 28 retained-team workers.
+            // For M=1 decode (selected_count <= 2051 ints = <= 8 KiB read-only L2-hot),
+            // thread-local Invocation::bind avoids a full 28-core OMP_SINGLE barrier (~3.5 us)
+            // while executing identical read-only validation in ~0.3 us.
+            if (p.replay && p.replay->live_rows == 1)
+            {
+                const auto invocation = cpu_sparse::Invocation::bind(p);
+                cpuQwenSparseAttentionWithInvocation(invocation, cooperative_logits_.data(), 4);
+                return;
+            }
+            // Multi-row prefill/MTP: validate & seal invocation ONCE on a single thread.
             OMP_SINGLE([&]() {
                 team_invocation_.emplace(cpu_sparse::Invocation::bind(p));
             });

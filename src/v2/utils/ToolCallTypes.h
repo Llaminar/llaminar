@@ -91,15 +91,36 @@ namespace llaminar2
     };
 
     /**
+     * @brief Structured diagnostic for one rejected/malformed model-native tool-call block.
+     *
+     * Produced when the model opened a recognized tool-call block for the
+     * architecture's format, but syntax or schema validation prevented turning
+     * it into an executable ToolCall. Carried alongside the fail-closed literal
+     * content so the HTTP handler can feed an exact error message back to the
+     * model for bounded self-repair without guessing or fabricating arguments.
+     */
+    struct MalformedToolCallDiagnostic
+    {
+        std::string raw_block; ///< Exact rejected tool-call text preserved verbatim
+        std::string tool_name; ///< Parsed tool/function name if known, else empty
+        std::string error;     ///< Actionable parser/schema error description
+    };
+
+    /**
      * @brief Result of parsing model output for tool calls
      */
     struct ToolCallParseResult
     {
-        std::string content;            ///< Non-tool-call text content (may be empty)
+        std::string content;              ///< Non-tool-call text content (may be empty)
         std::vector<ToolCall> tool_calls; ///< Extracted tool calls (may be empty)
+        std::vector<MalformedToolCallDiagnostic> malformed_tool_calls;
+                                          ///< Structured diagnostics for rejected tool blocks
 
         /// Whether any tool calls were found
         bool hasToolCalls() const { return !tool_calls.empty(); }
+
+        /// Whether any recognized tool-call block failed validation
+        bool hasMalformedToolCalls() const { return !malformed_tool_calls.empty(); }
     };
 
 } // namespace llaminar2

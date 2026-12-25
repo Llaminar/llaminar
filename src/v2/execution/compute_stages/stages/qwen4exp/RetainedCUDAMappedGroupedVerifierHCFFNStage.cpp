@@ -88,22 +88,46 @@ namespace
     {
         if (!engine) return false;
         DeviceNativeQuantisedMatrixDesc desc{};
-        if (!engine->exportNativeQuantisedMatrixDesc(desc) ||
-            !desc.valid() || desc.n != n || desc.k != k ||
-            !desc.source_identity_present ||
-            !isSupportedNativeCodebook(desc.codebook_id))
-            return false;
-        int ordered = 0, partitions = 0;
-        if (!cudaNativeQuantisedGemvTuned_queryCanonicalM1Schedule(
-                desc.source_codebook_id, n, k, sm_count, &ordered, &partitions) ||
-            partitions <= 0 || partitions > k / 32 || (!ordered && partitions != 1))
-            return false;
-        proj.weights = desc;
-        proj.output = output;
-        proj.k_partitions = partitions;
-        proj.blocks_per_partition = (k / 32 + partitions - 1) / partitions;
-        proj.ordered_kpar = (ordered != 0);
-        return true;
+        if (engine->exportNativeQuantisedMatrixDesc(desc) &&
+            desc.valid() && desc.n == n && desc.k == k &&
+            desc.source_identity_present &&
+            isSupportedNativeCodebook(desc.codebook_id))
+        {
+            int ordered = 0, partitions = 0;
+            if (!cudaNativeQuantisedGemvTuned_queryCanonicalM1Schedule(
+                    desc.source_codebook_id, n, k, sm_count, &ordered, &partitions) ||
+                partitions <= 0 || partitions > k / 32 || (!ordered && partitions != 1))
+                return false;
+            proj.encoding = mapped_gv::WeightEncoding::NativeQuantised;
+            proj.weights = desc;
+            proj.floating_weights = nullptr;
+            proj.float_n = 0;
+            proj.float_k = 0;
+            proj.output = output;
+            proj.k_partitions = partitions;
+            proj.blocks_per_partition = (k / 32 + partitions - 1) / partitions;
+            proj.ordered_kpar = (ordered != 0);
+            return true;
+        }
+        ContiguousFloatingPointWeightDescriptor fdesc{};
+        if (engine->exportContiguousFloatingPointWeights(fdesc) &&
+            fdesc.valid() && fdesc.n == n && fdesc.k == k)
+        {
+            if (fdesc.type == TensorType::FP16) proj.encoding = mapped_gv::WeightEncoding::FP16;
+            else if (fdesc.type == TensorType::BF16) proj.encoding = mapped_gv::WeightEncoding::BF16;
+            else if (fdesc.type == TensorType::FP32) proj.encoding = mapped_gv::WeightEncoding::FP32;
+            else return false;
+            proj.weights = {};
+            proj.floating_weights = fdesc.data;
+            proj.float_n = n;
+            proj.float_k = k;
+            proj.output = output;
+            proj.k_partitions = 1;
+            proj.blocks_per_partition = 1;
+            proj.ordered_kpar = false;
+            return true;
+        }
+        return false;
     }
 
     bool exportMappedVerifierFloatOperand(
@@ -224,6 +248,7 @@ namespace
 
         std::uint64_t routed_gate_up_codebook_mask = 0u;
         std::uint64_t routed_down_codebook_mask = 0u;
+        bool routed_has_floating = false;
 
         MoEExpertComputeStage::Params compute;
         MoERoutingStage::Params router;
@@ -232,6 +257,7 @@ namespace
         Qwen4ExpPrimitiveStage::BranchRMSNorm branch_norm;
         std::optional<GEMMStage::Params> injection;
         GEMMStage::Params hc_down;
+        std::optional<Qwen4ExpPrimitiveStage::ResidualDown> hc_activation;
         GEMMStage::Params hc_up;
         Qwen4ExpPrimitiveStage::ResidualRead read;
         std::optional<MoEOverlayTicketPublishStage::Params> ticket_publish;
@@ -282,7 +308,9 @@ namespace
             if (decl_.injection)
                 addOutput(dynamic_cast<TensorBase *>(decl_.injection->C), *decl_.injection->c_buffer_id, uM * 4u);
             addOutput(dynamic_cast<TensorBase *>(decl_.hc_down.C), *decl_.hc_down.c_buffer_id, uM * uR);
-            if (decl_.hc_up.hc_residual_down)
+            if (decl_.hc_activation)
+                addOutput(decl_.hc_activation->output.tensor, decl_.hc_activation->output.buffer, uM * uR);
+            else if (decl_.hc_up.hc_residual_down)
                 addOutput(decl_.hc_up.hc_residual_down->activated, decl_.hc_up.hc_residual_down->buffer, uM * uR);
             addOutput(dynamic_cast<TensorBase *>(decl_.hc_up.C), *decl_.hc_up.c_buffer_id, uM * 4u * uH);
             addOutput(decl_.read.output.tensor, decl_.read.output.buffer, uM * uH);
@@ -703,13 +731,27 @@ namespace
                     decl_.low_rank, 4 * decl_.hidden, hw.sm_count, inv.hc_down))
                 throw std::runtime_error("RetainedCUDAMappedGroupedVerifierHCFFN failed to bind hc_down");
             inv.hc_activated_down_out = static_cast<float *>(
-                decl_.hc_up.hc_residual_down ? decl_.hc_up.hc_residual_down->activated->gpu_data_ptr() : decl_.hc_down.C->gpu_data_ptr());
+                decl_.hc_activation ? decl_.hc_activation->output.tensor->gpu_data_ptr()
+                : (decl_.hc_up.hc_residual_down ? decl_.hc_up.hc_residual_down->activated->gpu_data_ptr()
+                                                : decl_.hc_down.C->gpu_data_ptr()));
             {
                 auto *up_eng = decl_.hc_up.prepared_store->gemmKernel(*decl_.hc_up.prepared_ref);
-                if (!up_eng || !up_eng->exportNativeQuantisedMatrixDesc(inv.hc_up_weights) ||
-                    !inv.hc_up_weights.valid() || inv.hc_up_weights.n != 4 * decl_.hidden ||
-                    inv.hc_up_weights.k != decl_.low_rank)
+                if (!up_eng)
+                    throw std::runtime_error("RetainedCUDAMappedGroupedVerifierHCFFN missing hc_up engine");
+                if (exportMappedVerifierFloatOperand(up_eng, 4 * decl_.hidden, decl_.low_rank, inv.hc_up_float))
+                {
+                    inv.hc_up_weights = {};
+                }
+                else if (up_eng->exportNativeQuantisedMatrixDesc(inv.hc_up_weights) &&
+                         inv.hc_up_weights.valid() && inv.hc_up_weights.n == 4 * decl_.hidden &&
+                         inv.hc_up_weights.k == decl_.low_rank)
+                {
+                    inv.hc_up_float = {};
+                }
+                else
+                {
                     throw std::runtime_error("RetainedCUDAMappedGroupedVerifierHCFFN failed to bind hc_up");
+                }
             }
             inv.hc_read_logits_out = static_cast<float *>(decl_.hc_up.C->gpu_data_ptr());
             inv.hc_mixed_out = static_cast<float *>(decl_.read.output.tensor->gpu_data_ptr());
@@ -758,6 +800,7 @@ namespace
                 throw std::runtime_error("RetainedCUDAMappedGroupedVerifierHCFFN missing device runtime layer state");
             inv.routed_gate_up_codebook_mask = decl_.routed_gate_up_codebook_mask;
             inv.routed_down_codebook_mask = decl_.routed_down_codebook_mask;
+            inv.routed_has_floating = decl_.routed_has_floating;
             inv.routed_gate_up_k_partitions = std::min(CUDAMoEBatchInvariantPolicy::gate_up_k_partitions, decl_.hidden / 32);
             inv.routed_down_k_partitions = std::min(CUDAMoEBatchInvariantPolicy::down_k_partitions, decl_.routed_intermediate / 32);
             inv.route_partials = static_cast<float *>(decl_.compute.canonical_route_contributions->gpu_data_ptr());
@@ -769,7 +812,8 @@ namespace
                 if (!aliases.valid())
                     throw std::runtime_error("RetainedCUDAMappedGroupedVerifierHCFFN ticket device aliases unavailable");
                 const bool allow_ticket_exact_q8 =
-                    (inv.routed_gate_up_codebook_mask != 0u &&
+                    (!inv.routed_has_floating &&
+                     inv.routed_gate_up_codebook_mask != 0u &&
                      inv.routed_down_codebook_mask != 0u &&
                      (tp.d_model & 31) == 0);
                 const cuda::mapped_overlay::MappedTicketPublishBinding host_tp{
@@ -879,6 +923,8 @@ namespace
             mix(static_cast<std::uint64_t>(decl_.ticket_publish.has_value()));
             mix(decl_.routed_gate_up_codebook_mask);
             mix(decl_.routed_down_codebook_mask);
+            mix(static_cast<std::uint64_t>(decl_.routed_has_floating));
+            mix(static_cast<std::uint64_t>(decl_.hc_activation.has_value()));
             mix(static_cast<std::uint64_t>(decl_.prev_write.has_value()));
             mix(static_cast<std::uint64_t>(decl_.injection.has_value()));
             mix(static_cast<std::uint64_t>(decl_.shared.has_value()));
@@ -908,6 +954,9 @@ namespace
                 mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.scratch));
                 mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.live_rows));
                 mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.dispatch_lanes));
+                mix(static_cast<std::uint64_t>(admission_->invocation.hc_down.encoding));
+                mix(static_cast<std::uint64_t>(admission_->invocation.hc_up_float.encoding));
+                mix(static_cast<std::uint64_t>(admission_->invocation.shared_gate.encoding));
                 mix(workspace_id_);
             }
             return h ? h : 1u;
@@ -1299,7 +1348,8 @@ bool lowerCUDAMappedGroupedVerifierHCFFN(ComputeGraph &graph, const std::string 
         if (!feeds_compute) continue;
         if (const auto info = inspectMoEIntermediateShardRouteSlotStage(node->stage.get());
             info && info->params &&
-            info->weight_format == DeviceMoEWeightFormat::NativeQuantised &&
+            (info->weight_format == DeviceMoEWeightFormat::NativeQuantised ||
+             deviceMoEWeightFormatIsFloating(info->weight_format)) &&
             info->params->router_node == router_name &&
             info->params->rows >= 1 && info->params->rows <= mapped_gv::kMaxVerifierRows)
         {
@@ -1397,12 +1447,20 @@ bool lowerCUDAMappedGroupedVerifierHCFFN(ComputeGraph &graph, const std::string 
             return reject("shared_params_mismatch");
     }
 
-    // Resolve all prepared routed expert codebooks (complete 19-codebook + Q8_0 coverage).
+    // Resolve all prepared routed expert codebooks (complete 19-codebook + Q8_0 + FP16/BF16/FP32 coverage).
     std::uint64_t gu_mask = 0u, dn_mask = 0u;
+    bool routed_has_floating = false;
     if (shard_info)
     {
-        gu_mask = shard_info->routed_gate_up_codebook_mask;
-        dn_mask = shard_info->routed_down_codebook_mask;
+        if (deviceMoEWeightFormatIsFloating(shard_info->weight_format))
+        {
+            routed_has_floating = true;
+        }
+        else
+        {
+            gu_mask = shard_info->routed_gate_up_codebook_mask;
+            dn_mask = shard_info->routed_down_codebook_mask;
+        }
     }
     else
     {
@@ -1413,8 +1471,14 @@ bool lowerCUDAMappedGroupedVerifierHCFFN(ComputeGraph &graph, const std::string 
             DeviceMoEExpertDescriptor desc{};
             if (!exportDeviceMoEExpertWeightDescriptors(
                     cp.prepared_gate_gemm[e], cp.prepared_up_gemm[e], cp.prepared_down_gemm[e],
-                    H, Fr, desc) ||
-                desc.weight_format != DeviceMoEWeightFormat::NativeQuantised ||
+                    H, Fr, desc))
+                return reject("unsupported_routed_expert_format");
+            if (deviceMoEWeightFormatIsFloating(desc.weight_format))
+            {
+                routed_has_floating = true;
+                continue;
+            }
+            if (desc.weight_format != DeviceMoEWeightFormat::NativeQuantised ||
                 !isSupportedNativeCodebook(desc.gate.codebook_id) ||
                 !isSupportedNativeCodebook(desc.up.codebook_id) ||
                 !isSupportedNativeCodebook(desc.down.codebook_id))
@@ -1424,15 +1488,18 @@ bool lowerCUDAMappedGroupedVerifierHCFFN(ComputeGraph &graph, const std::string 
             dn_mask |= (1ULL << desc.down.codebook_id);
         }
     }
-    if (gu_mask == 0u || dn_mask == 0u)
+    if (!routed_has_floating && (gu_mask == 0u || dn_mask == 0u))
     {
-        // Dynamic movement can initialize a participant with 0 initially resident experts;
-        // dispatch GeneralCompat covering all 19 codebooks cleanly.
-        gu_mask = ~std::uint64_t{0};
-        dn_mask = ~std::uint64_t{0};
+        if (cp.gate_exps &&
+            (cp.gate_exps->native_type() == TensorType::FP16 ||
+             cp.gate_exps->native_type() == TensorType::BF16 ||
+             cp.gate_exps->native_type() == TensorType::FP32))
+        {
+            routed_has_floating = true;
+        }
     }
 
-    // Validate HC region (Write -> BranchRMSNorm -> [Inj] -> HCDown -> HCUp -> HCRead).
+    // Validate HC region (Write -> BranchRMSNorm -> [Inj] -> HCDown -> [ResidualDown] -> HCUp -> HCRead).
     Qwen4ExpFullNativeHCRegion region;
     try
     {
@@ -1463,10 +1530,26 @@ bool lowerCUDAMappedGroupedVerifierHCFFN(ComputeGraph &graph, const std::string 
 
     const auto &dp = down_stage->getParams();
     const auto &up = up_stage->getParams();
+    const bool hc_up_two_term =
+        (up.quantized_operand_precision == QuantizedActivationOperandPrecision::TwoTermQ8) &&
+        up.hc_residual_down.has_value() && region.activation.empty();
+    std::optional<HC::ResidualDown> hc_act_op;
+    if (!hc_up_two_term)
+    {
+        if (region.activation.empty()) return reject("hc_missing_activation");
+        const auto *act_node = graph.getNode(region.activation);
+        const auto *act_prim = act_node ? dynamic_cast<const HC *>(act_node->stage.get()) : nullptr;
+        const auto *act = act_prim ? std::get_if<HC::ResidualDown>(&act_prim->getParams().operation) : nullptr;
+        if (!act || act_prim->getParams().rows.capacity != M || act->lowRank != dp.n ||
+            act->input.byteOffset != 0 || act->output.byteOffset != 0 ||
+            !up.B || (up.B->native_type() != TensorType::FP16 &&
+                      up.B->native_type() != TensorType::BF16 &&
+                      up.B->native_type() != TensorType::FP32))
+            return reject("hc_invalid_floating_activation");
+        hc_act_op = *act;
+    }
     if (norm_prim->getParams().rows.capacity != M ||
         boundary_prim->getParams().rows.capacity != M ||
-        up.quantized_operand_precision != QuantizedActivationOperandPrecision::TwoTermQ8 ||
-        !up.hc_residual_down.has_value() ||
         dp.m != M || up.m != M || dp.n <= 0 || (dp.n % 32) != 0 ||
         dp.k != 4 * H || up.n != 4 * H || up.k != dp.n ||
         !dp.C || !dp.c_buffer_id || !up.C || !up.c_buffer_id ||
@@ -1479,17 +1562,54 @@ bool lowerCUDAMappedGroupedVerifierHCFFN(ComputeGraph &graph, const std::string 
         prev_write_op->block.byteOffset != 0 || prev_write_op->gateLogits.byteOffset != 0)
         return reject("hc_shape_mismatch");
 
-    if (!checkNativeEngineSupported(dp.prepared_store->gemmKernel(*dp.prepared_ref), dp.n, 4 * H, false) ||
-        !checkNativeEngineSupported(up.prepared_store->gemmKernel(*up.prepared_ref), 4 * H, dp.n, false))
+    if (!checkNativeEngineSupported(dp.prepared_store->gemmKernel(*dp.prepared_ref), dp.n, 4 * H, true) ||
+        !checkNativeEngineSupported(up.prepared_store->gemmKernel(*up.prepared_ref), 4 * H, dp.n, true))
         return reject("hc_engine_unsupported");
 
     if (shared_stage)
     {
         const auto &sh = shared_stage->declaration();
-        if (!checkNativeEngineSupported(sh.prepared_store->gemmKernel(*sh.prepared_ref_gate), sh.intermediate, H, false) ||
-            !checkNativeEngineSupported(sh.prepared_store->gemmKernel(*sh.prepared_ref_up), sh.intermediate, H, false) ||
-            !checkNativeEngineSupported(sh.prepared_store->gemmKernel(*sh.prepared_ref_down), H, sh.intermediate, false))
+        if (!checkNativeEngineSupported(sh.prepared_store->gemmKernel(*sh.prepared_ref_gate), sh.intermediate, H, true) ||
+            !checkNativeEngineSupported(sh.prepared_store->gemmKernel(*sh.prepared_ref_up), sh.intermediate, H, true) ||
+            !checkNativeEngineSupported(sh.prepared_store->gemmKernel(*sh.prepared_ref_down), H, sh.intermediate, true))
             return reject("shared_engine_unsupported");
+    }
+
+    auto engineIsFloating = [&](ITensorGemm *eng, int n, int k) -> bool {
+        mapped_gv::PrefillMatrixOperand fop{};
+        return exportMappedVerifierFloatOperand(eng, n, k, fop);
+    };
+    const bool any_hc_or_shared_floating =
+        engineIsFloating(dp.prepared_store->gemmKernel(*dp.prepared_ref), dp.n, 4 * H) ||
+        engineIsFloating(up.prepared_store->gemmKernel(*up.prepared_ref), 4 * H, dp.n) ||
+        (shared_stage &&
+         (engineIsFloating(shared_stage->declaration().prepared_store->gemmKernel(*shared_stage->declaration().prepared_ref_gate),
+                           shared_stage->declaration().intermediate, H) ||
+          engineIsFloating(shared_stage->declaration().prepared_store->gemmKernel(*shared_stage->declaration().prepared_ref_up),
+                           shared_stage->declaration().intermediate, H) ||
+          engineIsFloating(shared_stage->declaration().prepared_store->gemmKernel(*shared_stage->declaration().prepared_ref_down),
+                           H, shared_stage->declaration().intermediate)));
+    if (!routed_has_floating && (gu_mask == 0u || dn_mask == 0u))
+    {
+        if (any_hc_or_shared_floating)
+        {
+            // Dynamic movement with 0 initially resident experts on a FloatMixed layer (UD-Q8_K_XL / BF16):
+            // route through FloatMixed dynamic per-expert dispatch (supports both floating & Q8_0 experts).
+            routed_has_floating = true;
+        }
+        else
+        {
+            // Dynamic movement with 0 initially resident experts on a pure quantized layer:
+            // dispatch GeneralCompat covering all 19 codebooks cleanly.
+            gu_mask = ~std::uint64_t{0};
+            dn_mask = ~std::uint64_t{0};
+        }
+    }
+    if (routed_has_floating || any_hc_or_shared_floating)
+    {
+        const std::uint64_t non_q8_mask = ~(std::uint64_t{1} << 19);
+        if ((gu_mask & non_q8_mask) != 0u || (dn_mask & non_q8_mask) != 0u)
+            return reject("unsupported_exotic_float_non_q8_mapped_mix");
     }
 
     std::optional<GEMMStage::Params> inj_params;
@@ -1632,6 +1752,7 @@ bool lowerCUDAMappedGroupedVerifierHCFFN(ComputeGraph &graph, const std::string 
         .collect_decode_histogram = collect_decode_histogram,
         .routed_gate_up_codebook_mask = gu_mask,
         .routed_down_codebook_mask = dn_mask,
+        .routed_has_floating = routed_has_floating,
         .compute = cp,
         .router = rp,
         .shared = shared_stage ? std::optional<SharedExpertFFNStage::Params>(shared_stage->declaration()) : std::nullopt,
@@ -1639,6 +1760,7 @@ bool lowerCUDAMappedGroupedVerifierHCFFN(ComputeGraph &graph, const std::string 
         .branch_norm = *norm_op,
         .injection = inj_params,
         .hc_down = dp,
+        .hc_activation = std::move(hc_act_op),
         .hc_up = up,
         .read = *read_op,
         .ticket_publish = std::move(absorbed_ticket),
@@ -1648,8 +1770,12 @@ bool lowerCUDAMappedGroupedVerifierHCFFN(ComputeGraph &graph, const std::string 
     };
 
     std::vector<std::string> member_names{
-        region.previous_write, region.branch_norm, region.down, region.up, region.read,
-        router_name, compute_name};
+        region.previous_write, region.branch_norm, region.down};
+    if (!region.activation.empty()) member_names.push_back(region.activation);
+    member_names.push_back(region.up);
+    member_names.push_back(region.read);
+    member_names.push_back(router_name);
+    member_names.push_back(compute_name);
     if (!region.injection.empty()) member_names.push_back(region.injection);
     if (!shared_name.empty()) member_names.push_back(shared_name);
     if (!ticket_publish_name.empty()) member_names.push_back(ticket_publish_name);

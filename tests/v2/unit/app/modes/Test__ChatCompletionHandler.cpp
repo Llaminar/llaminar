@@ -5699,3 +5699,359 @@ TEST(Test__StreamingThinkSplitter, MistralV15OptionalOpenThinkAndDirectContent)
         EXPECT_EQ(content, "[TOOL_CALLS]read[ARGS]{\"path\":\"a\"}");
     }
 }
+
+/**
+ * @test OpenCode Phase 10 regression: Qwen boolean parameter spelled as Python "True"
+ *       decodes cleanly on the first pass (zero retries) in both HTTP and SSE modes.
+ */
+TEST_F(Test__ChatCompletionHandler, QwenBooleanTrueParameterDecodesWithoutRetry)
+{
+    const std::string model_output =
+        "<tool_call>\n<function=edit>\n"
+        "<parameter=filePath>\n/tmp/app.py\n</parameter>\n"
+        "<parameter=replaceAll>\nTrue\n</parameter>\n"
+        "</function>\n</tool_call>";
+
+    for (const bool stream : {false, true})
+    {
+        SCOPED_TRACE(stream ? "SSE" : "HTTP");
+        auto handler = makeHandler();
+        int prefill_calls = 0;
+        ON_CALL(*tokenizer_, encodeChat(_, _, _))
+            .WillByDefault(Return(std::vector<int>{1, 2, 3}));
+        EXPECT_CALL(*runner_, prefill(_))
+            .WillOnce(Invoke([&](const std::vector<int32_t> &) {
+                ++prefill_calls;
+                return true;
+            }));
+        ON_CALL(*tokenizer_, is_stop_token(_)).WillByDefault(Return(false));
+        ON_CALL(*runner_, getToolCallFormat())
+            .WillByDefault(Return(ToolCallFormat::QWEN_3_XML));
+        ON_CALL(*tokenizer_, decode_token(100)).WillByDefault(Return(model_output));
+        EXPECT_CALL(*runner_, decodeStep())
+            .WillOnce(Return(makeToken(100)))
+            .WillOnce(Return(makeToken(0, true)));
+
+        ChatCompletionRequest request;
+        request.messages = {ChatMessage("user", "Replace all occurrences.")};
+        request.max_tokens = 64;
+        request.stream = stream;
+        request.enable_thinking = false;
+        request.tools = json::parse(R"([{"type":"function","function":{
+            "name":"edit",
+            "parameters":{"type":"object",
+                "properties":{"filePath":{"type":"string"},"replaceAll":{"type":"boolean"}},
+                "required":["filePath"]}}}])");
+
+        json calls = json::array();
+        std::string finish;
+        if (!stream)
+        {
+            const auto response = handler->handleRequest(request);
+            ASSERT_TRUE(response.ok);
+            const auto choice = json::parse(response.json_body)["choices"][0];
+            finish = choice["finish_reason"];
+            calls = choice["message"]["tool_calls"];
+        }
+        else
+        {
+            const auto response = handler->handleStreamingRequest(request, [&](const std::string &line) {
+                if (!line.starts_with("data: {")) return true;
+                const auto choice = json::parse(line.substr(6))["choices"][0];
+                if (choice["delta"].contains("tool_calls")) calls = choice["delta"]["tool_calls"];
+                if (!choice["finish_reason"].is_null()) finish = choice["finish_reason"];
+                return true;
+            });
+            ASSERT_TRUE(response.ok);
+        }
+        EXPECT_EQ(prefill_calls, 1);
+        EXPECT_EQ(finish, "tool_calls");
+        ASSERT_EQ(calls.size(), 1u);
+        EXPECT_EQ(calls[0]["function"]["name"], "edit");
+        const auto args = json::parse(calls[0]["function"]["arguments"].get<std::string>());
+        EXPECT_EQ(args["filePath"], "/tmp/app.py");
+        ASSERT_TRUE(args["replaceAll"].is_boolean());
+        EXPECT_TRUE(args["replaceAll"].get<bool>());
+    }
+}
+
+/**
+ * @test Malformed tool calls trigger bounded server-side error feedback and retry
+ *       in both HTTP and SSE modes, without leaking broken XML to SSE clients.
+ */
+TEST_F(Test__ChatCompletionHandler, MalformedToolCallSelfRepairsWithErrorFeedbackInBothModes)
+{
+    const std::string bad_call =
+        "<tool_call>\n<function=search_records>\n"
+        "<parameter=filters>\n{not JSON}\n</parameter>\n"
+        "</function>\n</tool_call>";
+    const std::string good_call =
+        "<tool_call>\n<function=search_records>\n"
+        "<parameter=filters>\n{\"active\":true}\n</parameter>\n"
+        "</function>\n</tool_call>";
+
+    for (const bool stream : {false, true})
+    {
+        SCOPED_TRACE(stream ? "SSE" : "HTTP");
+        auto handler = makeHandler();
+        std::vector<std::vector<ChatMessage>> encoded_conversations;
+        int attempt = 0;
+
+        EXPECT_CALL(*tokenizer_, encodeChat(_, _, _, _))
+            .Times(2)
+            .WillRepeatedly(Invoke([&](const std::vector<ChatMessage> &msgs, bool,
+                                       const std::string &, bool) {
+                encoded_conversations.push_back(msgs);
+                return std::vector<int>(msgs.size() * 4, 1);
+            }));
+        EXPECT_CALL(*runner_, prefill(_))
+            .Times(2)
+            .WillRepeatedly(Invoke([&](const std::vector<int32_t> &) {
+                ++attempt;
+                return true;
+            }));
+        ON_CALL(*tokenizer_, is_stop_token(_)).WillByDefault(Return(false));
+        ON_CALL(*runner_, getToolCallFormat())
+            .WillByDefault(Return(ToolCallFormat::QWEN_3_XML));
+        ON_CALL(*tokenizer_, decode_token(100)).WillByDefault(Return(bad_call));
+        ON_CALL(*tokenizer_, decode_token(200)).WillByDefault(Return(good_call));
+
+        int step_in_attempt = 0;
+        int last_attempt_seen = 0;
+        EXPECT_CALL(*runner_, decodeStep())
+            .Times(4)
+            .WillRepeatedly(Invoke([&]() -> GenerationResult {
+                if (attempt != last_attempt_seen)
+                {
+                    last_attempt_seen = attempt;
+                    step_in_attempt = 0;
+                }
+                if (step_in_attempt++ == 0)
+                    return makeToken(attempt == 1 ? 100 : 200);
+                return makeToken(0, true);
+            }));
+
+        ChatCompletionRequest request;
+        request.messages = {ChatMessage("user", "Find active records.")};
+        request.max_tokens = 64;
+        request.stream = stream;
+        request.enable_thinking = false;
+        request.tools = json::parse(R"([{"type":"function","function":{
+            "name":"search_records",
+            "parameters":{"type":"object",
+                "properties":{"filters":{"type":"object"}},
+                "required":["filters"]}}}])");
+
+        std::string streamed_content;
+        json calls = json::array();
+        std::string finish;
+        if (!stream)
+        {
+            const auto response = handler->handleRequest(request);
+            ASSERT_TRUE(response.ok) << response.json_body;
+            const auto choice = json::parse(response.json_body)["choices"][0];
+            finish = choice["finish_reason"];
+            if (choice["message"].contains("content") && choice["message"]["content"].is_string())
+                streamed_content = choice["message"]["content"];
+            calls = choice["message"]["tool_calls"];
+        }
+        else
+        {
+            const auto response = handler->handleStreamingRequest(request, [&](const std::string &line) {
+                if (!line.starts_with("data: {")) return true;
+                const auto choice = json::parse(line.substr(6))["choices"][0];
+                const auto &delta = choice["delta"];
+                if (delta.contains("content") && delta["content"].is_string())
+                    streamed_content += delta["content"].get<std::string>();
+                if (delta.contains("tool_calls"))
+                    for (const auto &c : delta["tool_calls"])
+                        calls.push_back(c);
+                if (!choice["finish_reason"].is_null())
+                    finish = choice["finish_reason"];
+                return true;
+            });
+            ASSERT_TRUE(response.ok);
+        }
+
+        // Verify corrective feedback was fed to the model on attempt 2.
+        ASSERT_EQ(encoded_conversations.size(), 2u);
+        ASSERT_EQ(encoded_conversations[1].size(), 3u);
+        EXPECT_EQ(encoded_conversations[1][1].role, "assistant");
+        EXPECT_EQ(encoded_conversations[1][1].content, bad_call);
+        EXPECT_EQ(encoded_conversations[1][2].role, "user");
+        EXPECT_NE(encoded_conversations[1][2].content.find("search_records"), std::string::npos);
+        EXPECT_NE(encoded_conversations[1][2].content.find("filters"), std::string::npos);
+
+        // Verify client got the repaired tool call and zero leaked broken XML.
+        EXPECT_EQ(finish, "tool_calls");
+        EXPECT_TRUE(streamed_content.empty());
+        ASSERT_EQ(calls.size(), 1u);
+        EXPECT_EQ(calls[0]["function"]["name"], "search_records");
+        EXPECT_EQ(json::parse(calls[0]["function"]["arguments"].get<std::string>()),
+                  json({{"filters", {{"active", true}}}}));
+
+        // Verify runtime stats remained coherent across the retry.
+        const auto stats = handler->runtimeStats();
+        EXPECT_EQ(stats["requests"]["completed"], 1);
+        EXPECT_EQ(stats["requests"]["failed"], 0);
+    }
+}
+
+/**
+ * @test When the model keeps emitting malformed tool calls past the retry bound,
+ *       both HTTP and SSE fail closed cleanly and return the final literal text.
+ */
+TEST_F(Test__ChatCompletionHandler, MalformedToolCallRetriesExhaustedFailsClosed)
+{
+    const std::string bad_call =
+        "<tool_call>\n<function=search_records>\n"
+        "<parameter=filters>\n{still broken}\n</parameter>\n"
+        "</function>\n</tool_call>";
+    const int expected_attempts = ChatCompletionHandler::kMaxMalformedToolCallRetries + 1;
+
+    for (const bool stream : {false, true})
+    {
+        SCOPED_TRACE(stream ? "SSE" : "HTTP");
+        auto handler = makeHandler();
+        int prefill_calls = 0;
+        int step_parity = 0;
+
+        ON_CALL(*tokenizer_, encodeChat(_, _, _, _))
+            .WillByDefault(Return(std::vector<int>{1, 2, 3}));
+        EXPECT_CALL(*runner_, prefill(_))
+            .Times(expected_attempts)
+            .WillRepeatedly(Invoke([&](const std::vector<int32_t> &) {
+                ++prefill_calls;
+                return true;
+            }));
+        ON_CALL(*tokenizer_, is_stop_token(_)).WillByDefault(Return(false));
+        ON_CALL(*runner_, getToolCallFormat())
+            .WillByDefault(Return(ToolCallFormat::QWEN_3_XML));
+        ON_CALL(*tokenizer_, decode_token(100)).WillByDefault(Return(bad_call));
+        EXPECT_CALL(*runner_, decodeStep())
+            .Times(expected_attempts * 2)
+            .WillRepeatedly(Invoke([&]() -> GenerationResult {
+                return (step_parity++ % 2 == 0) ? makeToken(100) : makeToken(0, true);
+            }));
+
+        ChatCompletionRequest request;
+        request.messages = {ChatMessage("user", "Find active records.")};
+        request.max_tokens = 64;
+        request.stream = stream;
+        request.enable_thinking = false;
+        request.tools = json::parse(R"([{"type":"function","function":{
+            "name":"search_records",
+            "parameters":{"type":"object",
+                "properties":{"filters":{"type":"object"}}}}}])");
+
+        std::string content;
+        bool has_calls = false;
+        std::string finish;
+        if (!stream)
+        {
+            const auto response = handler->handleRequest(request);
+            ASSERT_TRUE(response.ok);
+            const auto choice = json::parse(response.json_body)["choices"][0];
+            finish = choice["finish_reason"];
+            content = choice["message"]["content"];
+            has_calls = choice["message"].contains("tool_calls");
+        }
+        else
+        {
+            const auto response = handler->handleStreamingRequest(request, [&](const std::string &line) {
+                if (!line.starts_with("data: {")) return true;
+                const auto choice = json::parse(line.substr(6))["choices"][0];
+                const auto &delta = choice["delta"];
+                if (delta.contains("content") && delta["content"].is_string())
+                    content += delta["content"].get<std::string>();
+                if (delta.contains("tool_calls"))
+                    has_calls = true;
+                if (!choice["finish_reason"].is_null())
+                    finish = choice["finish_reason"];
+                return true;
+            });
+            ASSERT_TRUE(response.ok);
+        }
+
+        EXPECT_EQ(prefill_calls, expected_attempts);
+        EXPECT_FALSE(has_calls);
+        EXPECT_EQ(finish, "stop");
+        EXPECT_EQ(content, bad_call);
+        EXPECT_EQ(handler->runtimeStats()["requests"]["completed"], 1);
+    }
+}
+
+/**
+ * @test If retry setup fails (e.g. context window full), the handler returns the
+ *       rejected first-attempt output verbatim instead of turning it into an error.
+ */
+TEST_F(Test__ChatCompletionHandler, MalformedToolCallRetrySetupFailureFallsBackVerbatim)
+{
+    const std::string bad_call =
+        "<tool_call>\n<function=search_records>\n"
+        "<parameter=filters>\n{broken}\n</parameter>\n"
+        "</function>\n</tool_call>";
+
+    for (const bool stream : {false, true})
+    {
+        SCOPED_TRACE(stream ? "SSE" : "HTTP");
+        auto handler = makeHandler();
+        int encode_calls = 0;
+        EXPECT_CALL(*tokenizer_, encodeChat(_, _, _, _))
+            .Times(2)
+            .WillRepeatedly(Invoke([&](const std::vector<ChatMessage> &, bool,
+                                       const std::string &, bool) {
+                // Attempt 1 fits; retry prompt exceeds max_seq_len.
+                return (++encode_calls == 1)
+                    ? std::vector<int>{1, 2, 3}
+                    : std::vector<int>(runner_->config().max_seq_len + 10, 1);
+            }));
+        EXPECT_CALL(*runner_, prefill(_)).WillOnce(Return(true));
+        ON_CALL(*tokenizer_, is_stop_token(_)).WillByDefault(Return(false));
+        ON_CALL(*runner_, getToolCallFormat())
+            .WillByDefault(Return(ToolCallFormat::QWEN_3_XML));
+        ON_CALL(*tokenizer_, decode_token(100)).WillByDefault(Return(bad_call));
+        EXPECT_CALL(*runner_, decodeStep())
+            .WillOnce(Return(makeToken(100)))
+            .WillOnce(Return(makeToken(0, true)));
+
+        ChatCompletionRequest request;
+        request.messages = {ChatMessage("user", "Find active records.")};
+        request.max_tokens = 64;
+        request.stream = stream;
+        request.enable_thinking = false;
+        request.tools = json::parse(R"([{"type":"function","function":{
+            "name":"search_records",
+            "parameters":{"type":"object",
+                "properties":{"filters":{"type":"object"}}}}}])");
+
+        std::string content;
+        std::string finish;
+        if (!stream)
+        {
+            const auto response = handler->handleRequest(request);
+            ASSERT_TRUE(response.ok);
+            const auto choice = json::parse(response.json_body)["choices"][0];
+            finish = choice["finish_reason"];
+            content = choice["message"]["content"];
+        }
+        else
+        {
+            const auto response = handler->handleStreamingRequest(request, [&](const std::string &line) {
+                if (!line.starts_with("data: {")) return true;
+                const auto choice = json::parse(line.substr(6))["choices"][0];
+                const auto &delta = choice["delta"];
+                if (delta.contains("content") && delta["content"].is_string())
+                    content += delta["content"].get<std::string>();
+                if (!choice["finish_reason"].is_null())
+                    finish = choice["finish_reason"];
+                return true;
+            });
+            ASSERT_TRUE(response.ok);
+        }
+
+        EXPECT_EQ(finish, "stop");
+        EXPECT_EQ(content, bad_call);
+        EXPECT_EQ(handler->runtimeStats()["requests"]["completed"], 1);
+    }
+}

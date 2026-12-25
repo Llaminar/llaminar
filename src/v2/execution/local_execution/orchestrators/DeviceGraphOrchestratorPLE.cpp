@@ -421,7 +421,7 @@ void DeviceGraphOrchestrator::requireReplicatedPLEGenerationProducer(
         };
         visit(owner.mtp_sidecar_depth0_cache_);visit(owner.mtp_sidecar_depth0_device_token_cache_);
         visit(owner.mtp_sidecar_depth0_chained_cache_);visit(owner.mtp_sidecar_depth0_chained_device_token_cache_);
-        visit(owner.mtp_sidecar_depth0_kv_only_cache_);visit(owner.mtp_sidecar_depth0_kv_only_device_token_cache_);
+        visit(owner.mtp_sidecar_depth0_kv_only_cache_);visit(owner.mtp_sidecar_depth0_kv_only_cpu_prefill_cache_);visit(owner.mtp_sidecar_depth0_kv_only_device_token_cache_);
         for(const auto &cache:owner.mtp_sidecar_depth0_kv_only_batch_caches_)if(cache)visit(*cache);
     };
     if(!a.depth_policy.isOrdinary())
