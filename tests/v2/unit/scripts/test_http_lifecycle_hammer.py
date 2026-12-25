@@ -16,7 +16,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 import unittest
 from unittest.mock import MagicMock, patch
 from types import SimpleNamespace
@@ -77,11 +76,17 @@ def prefix_reply(request, prompt, *, matched=0) -> dict:
 
 
 @contextmanager
-def http_peer(*, status=200, body="", delay=0):
-    """Own a local HTTP peer and every test thread; no external network is used."""
+def http_peer(*, status=200, body="", hold: bool = False):
+    """Own a local HTTP peer and every test thread; no external network is used.
+
+    When ``hold`` is true, the handler flushes ``body`` and waits on a release
+    event instead of racing a wall-clock sleep against curl's deadline.
+    """
+    release = threading.Event()
+
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
-            """Capture one request and optionally stall after partial response publication."""
+            """Capture one request and optionally hold the stream open after partial publication."""
             self.rfile.read(int(self.headers["Content-Length"]))
             self.send_response(status)
             self.send_header("Content-Type", "text/event-stream")
@@ -89,8 +94,8 @@ def http_peer(*, status=200, body="", delay=0):
             try:
                 self.wfile.write(body.encode())
                 self.wfile.flush()
-                if delay:
-                    time.sleep(delay)
+                if hold:
+                    release.wait(timeout=30.0)
             except (BrokenPipeError, ConnectionResetError):
                 pass
 
@@ -104,6 +109,7 @@ def http_peer(*, status=200, body="", delay=0):
     try:
         yield f"http://127.0.0.1:{server.server_port}"
     finally:
+        release.set()
         server.shutdown()
         thread.join()
         server.server_close()
@@ -223,18 +229,18 @@ class HTTPHammerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary, http_peer(status=500, body="native error") as url:
             stem = Path(temporary) / "request"
             stem.with_suffix(".request.json").write_text("{}")
-            result = hammer.send_request(url, stem, 1, 0.05, [])
+            result = hammer.send_request(url, stem, 15.0, 10.0, [])
             self.assertNotEqual(result["return_code"], 0)
             self.assertEqual(result["http_status"], "500")
             self.assertEqual(stem.with_suffix(".response.txt").read_text(), "native error")
 
     def test_partial_sse_deadline_runs_diagnostic_once_and_preserves_bytes(self):
         """The callback is dormant until a wait and never substitutes for the HTTP outcome."""
-        with tempfile.TemporaryDirectory() as temporary, http_peer(body="data: partial\n\n", delay=0.2) as url:
+        with tempfile.TemporaryDirectory() as temporary, http_peer(body="data: partial\n\n", hold=True) as url:
             stem = Path(temporary) / "request"
             stem.with_suffix(".request.json").write_text("{}")
             with patch.object(hammer, "capture_stall", return_value={"return_code": 0}) as capture:
-                result = hammer.send_request(url, stem, 0.12, 0.03, ["explicit-diagnostic"])
+                result = hammer.send_request(url, stem, 1.5, 0.25, ["explicit-diagnostic"])
             self.assertEqual(result["return_code"], 28)
             self.assertEqual(capture.call_count, 1)
             self.assertEqual(stem.with_suffix(".response.txt").read_text(), "data: partial\n\n")
@@ -245,8 +251,9 @@ class HTTPHammerTests(unittest.TestCase):
             stem = Path(temporary) / "request"
             stem.with_suffix(".request.json").write_text("{}")
             with patch.object(hammer, "capture_stall") as capture:
-                result = hammer.send_request(url, stem, 1, 0.2, ["explicit-diagnostic"])
+                result = hammer.send_request(url, stem, 15.0, 10.0, ["explicit-diagnostic"])
             self.assertEqual(result["return_code"], 0)
+            self.assertIsNone(result["diagnostics"])
             capture.assert_not_called()
 
     def test_outer_lifetime_uses_one_owned_group_not_a_certification_deadline(self):
