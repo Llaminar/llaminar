@@ -142,7 +142,7 @@ protected:
         std::barrier<> &ready;
     };
     const PeerReplay *peer_ = nullptr;
-    enum class GroupedReplay { Mixer, JoinedHCA, JoinedWindow, JoinedCSA, JoinedDecoded, TerminalWindow, TerminalHCA,
+    enum class GroupedReplay { Mixer, JoinedHCA, JoinedWindow, TransposedWindow, JoinedCSA, JoinedDecoded, TerminalWindow, TerminalHCA,
         InteriorHCA, InteriorCSA, ExactWindow, ExactHCA, ExactCSA, GeneralWindow, GeneralHCA, GeneralCSA,
         VariableWindow, VariableHCA, VariableCSA, MappedVerifier };
     static constexpr bool usesVariableHeads(GroupedReplay scenario) noexcept

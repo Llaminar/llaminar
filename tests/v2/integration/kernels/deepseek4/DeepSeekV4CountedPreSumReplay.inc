@@ -39,7 +39,8 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay
     const bool hasPool = csa || scenario == GroupedReplay::JoinedHCA || scenario == GroupedReplay::ExactHCA ||
         scenario == GroupedReplay::GeneralHCA || scenario == GroupedReplay::VariableHCA ||
         scenario == GroupedReplay::TerminalHCA || scenario == GroupedReplay::InteriorHCA;
-    const bool transposed = hasPool && !fp32Sum && heads == 32;
+    const bool transposedWindow = scenario == GroupedReplay::TransposedWindow;
+    const bool transposed = (hasPool || transposedWindow) && !fp32Sum && heads == 32;
     const int ratio = csa ? 4 : 128, poolRows = csa ? 768 : 8, wide = csa ? 2 * dim : dim;
     const auto device = ll::DeviceId::cuda(ordinal);
     const auto capacity = static_cast<int>(rows.physicalRows());
@@ -260,7 +261,8 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay
         .sparseImage = transposed ? SparseQueryImage::TransposedBF16 : SparseQueryImage::FloatHeads,
         .joinedIngress = variable ? Contract::HopperVariable : general ? Contract::HopperGeneral : exact ? Contract::Exact :
             terminal ? Contract::GroupedTerminal : Contract::GroupedInterior};
-    if (hasPool) binding.decoded = backend::NativeDecodedKVBinding{decoded.data, decodedLayout};
+    if (hasPool || transposedWindow)
+        binding.decoded = backend::NativeDecodedKVBinding{decoded.data, hasPool ? decodedLayout : PrefillDecodedKVLayout(dim, 0, window, capacity)};
     // The oracle and the joined grid consume the very same archive weights.
     // Keep every IQ owner and physical packet bank live through the last replay.
     backend::AttentionOutputPartialBinding output{
@@ -383,6 +385,7 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay
         terminal ? (hasPool ? Grid::WoCut::JoinedDecoded : Grid::WoCut::JoinedTerminalWindow) :
         hasPool && !transposed ? Grid::WoCut::JoinedInteriorDecoded :
         csa ? Grid::IndexedCohort{64, 8, 2, capacity, poolRows, slab, bool(peer_)}.cut() :
+        transposedWindow ? Grid::WoCut::JoinedTransposedWindow :
         transposed ? Grid::WoCut::FusedTransposed : Grid::WoCut::JoinedWindow,
         family, binding.queryImage);
     ASSERT_TRUE(grid.joinsIngress());
@@ -548,7 +551,7 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay
             if (!pass)
             {
                 ASSERT_TRUE(separate.launch());
-                const auto blocks = transposed ? prefillDecodedKVGrid(prefillDecodedKVWork(first, count, ratio, window), 1, 8, resident)
+                const auto blocks = transposed ? prefillDecodedKVGrid(prefillDecodedKVWork(first, count, hasPool ? ratio : 0, window), 1, 8, resident)
                                         : std::min(resident, count * (heads / kDeepSeekV4SparseAttentionHeadTile));
                 if (!fullReference && blocks) CUDA_OK(cudaLaunchCooperativeKernel(entry, dim3(blocks), dim3(256), params, wo::kFusedWoDynamicShared, stream_));
             }
@@ -690,6 +693,43 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay
                     ASSERT_EQ(std::memcmp(got + r * pitch + pitch / 2, old + r * pitch + pitch / 2, pitch), 0) << r;
                 ASSERT_EQ(std::memcmp(tape.data(), expected.data(), tape.size() * sizeof(float)), 0)
                     << "DSpark tape: kept rows " << (count - skip) << " of " << count;
+            }
+            if (transposedWindow && !first && count == physical)
+            {
+                // Independent host reference in FP64: rows below and beyond a full window, every head. The inverse rotation keeps the
+                // norm of a channel pair, so the rotary half is compared by pair norms.
+                const auto q = download(qB), kv = download(rawKV), sink = download(sinks), got = download(attention);
+                const auto *const codes = reinterpret_cast<const std::uint16_t *>(got.data());
+                const int nope = dim - rope.ropeDim;
+                double error = 0, norm = 0;
+                for (const int r : {0, 1, 63, 64, 126, 127, 128, 129, 200, capacity - 1})
+                    for (int h = 0; h < heads; ++h)
+                    {
+                        const auto *const query = reinterpret_cast<const std::uint16_t *>(q.data() + (std::size_t(r) * heads + h) * dim);
+                        const int from = std::max(0, r - window + 1);
+                        std::vector<double> score;
+                        double peak = sink[h];
+                        for (int k = from; k <= r; ++k)
+                        {
+                            double s = 0;
+                            for (int d = 0; d < dim; ++d) s += double(widen16(query[d])) * kv[std::size_t(k) * dim + d];
+                            score.push_back(s / std::sqrt(double(dim)));
+                            peak = std::max(peak, score.back());
+                        }
+                        double total = std::exp(sink[h] - peak);
+                        for (double s : score) total += std::exp(s - peak);
+                        std::vector<double> want(dim);
+                        for (int k = from; k <= r; ++k)
+                            for (int d = 0; d < dim; ++d) want[d] += std::exp(score[k - from] - peak) / total * kv[std::size_t(k) * dim + d];
+                        const auto *const out = codes + (std::size_t(h / 8) * capacity + r) * stripeK + std::size_t(h % 8) * dim;
+                        const auto add = [&](double x, double y) { error += (x - y) * (x - y); norm += y * y; };
+                        for (int d = 0; d < nope; ++d) add(widen16(out[d]), want[d]);
+                        for (int d = nope; d < dim; d += 2)
+                            add(std::hypot(double(widen16(out[d])), double(widen16(out[d + 1]))), std::hypot(want[d], want[d + 1]));
+                    }
+                ASSERT_GT(norm, 0.0);
+                EXPECT_LT(std::sqrt(error / norm), 0.01) << "window attention against the host reference";
+                RecordProperty(pass ? "joined_window_error" : "standalone_window_error", std::to_string(std::sqrt(error / norm)));
             }
             auto image = snapshot();
             if (!pass)

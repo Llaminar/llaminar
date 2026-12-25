@@ -2997,13 +2997,13 @@ size_t WorkspaceMemoryEstimator::estimate(
         }
         // Dense CUDA TP owns a full-depth layer roster. One required bank
         // has the maximum original compressed pool size across serial layers.
-        if (geometry.total_shards > 1 && (m.csa_layers || m.hca_layers) && deepseek4::cuda::prefillDecodedKVCompiled())
+        if (geometry.total_shards > 1 && deepseek4::cuda::prefillDecodedKVCompiled())
         {
-            const int ratio = m.csa_layers ? 4 : 128;
+            const int ratio = m.csa_layers ? 4 : m.hca_layers ? 128 : 0; // Window layers alone need no pool rows.
             if (!hardware || deepseek4::deepSeekV4CountedHopperFixedKSelected(hardware->sm_major, hardware->sm_minor))
             {
                 const auto context = static_cast<std::size_t>(std::max(1, geometry.max_context_rows));
-                const auto pool = checkedWorkspaceDimension((context + ratio - 1) / ratio, "DeepSeek-V4 decoded KV pool rows");
+                const auto pool = ratio ? checkedWorkspaceDimension((context + ratio - 1) / ratio, "DeepSeek-V4 decoded KV pool rows") : 0;
                 const auto rows = checkedMultiply(geometry.batch_size, geometry.resident_graph_rows, "DeepSeek-V4 decoded KV chunk rows");
                 const deepseek4::PrefillDecodedKVLayout layout(m.head_dim, pool, m.window,
                     checkedWorkspaceDimension(rows, "DeepSeek-V4 decoded KV chunk rows"));

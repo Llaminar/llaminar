@@ -41,6 +41,7 @@ namespace llaminar2::deepseek4::cuda
             JoinedHopperGeneral, ///< Device-linked native projection waves, exact selection and split BF16 Wo.
             JoinedNativeHot, JoinedNativeGeneral, ///< Hopper original Wo, with hot or general ingress respectively.
             JoinedNativeGrouped, ///< Grouped trunk, local E4M3 shortlist and original FP32 attention sum.
+            JoinedTransposedWindow, ///< Grouped interior window attention in the transposed reader over a decoded image without pool rows.
             JoinedHopperVariable, ///< BF16 projection pair, original query/index widths and FP32 residual.
         };
         /** @brief Striping requires a rank-major ID reader on every participant.

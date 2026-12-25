@@ -215,7 +215,8 @@ struct DenseTPPrefillGridControl::Impl
     IndexQueryImage image;
 
     static constexpr bool joinedWindow(WoCut cut) noexcept
-    { return cut == WoCut::JoinedWindow || cut == WoCut::JoinedTerminalWindow || cut == WoCut::JoinedExactWindow; }
+    { return cut == WoCut::JoinedWindow || cut == WoCut::JoinedTerminalWindow || cut == WoCut::JoinedExactWindow ||
+        cut == WoCut::JoinedTransposedWindow; }
 
     /** @return Whether a single cooperative body owns ingress through Wo. */
     static constexpr bool joined(WoCut cut, bool indexed) noexcept
@@ -301,7 +302,8 @@ bool DenseTPPrefillGridControl::exchangesShortlist() const noexcept
 
 SparseQueryImage DenseTPPrefillGridControl::sparseImage() const noexcept
 {
-    return impl_->wo == WoCut::FusedTransposed || impl_->wo == WoCut::JoinedIndexed || impl_->wo == WoCut::JoinedStriped
+    return impl_->wo == WoCut::FusedTransposed || impl_->wo == WoCut::JoinedIndexed || impl_->wo == WoCut::JoinedStriped ||
+            impl_->wo == WoCut::JoinedTransposedWindow
         ? SparseQueryImage::TransposedBF16 : SparseQueryImage::FloatHeads;
 }
 

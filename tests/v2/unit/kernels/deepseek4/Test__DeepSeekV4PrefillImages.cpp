@@ -542,6 +542,17 @@ TEST(DeepSeekV4PrefillImages, GroupedSumFrontiers)
         for (auto role : {Grid::Role::Ingress, Grid::Role::Attention, Grid::Role::Post})
             EXPECT_NE(end.captureSignature(role), middle.captureSignature(role));
     }
+    const Grid window(device, rows, positions.data(), false, Cut::JoinedWindow, grouped), transposed(device, rows, positions.data(), false,
+        Cut::JoinedTransposedWindow, grouped);
+    EXPECT_TRUE(transposed.joinsIngress());
+    EXPECT_EQ(transposed.joinedIngress(), Contract::GroupedInterior);
+    EXPECT_EQ(transposed.sparseImage(), SparseQueryImage::TransposedBF16);
+    for (auto role : {Grid::Role::Ingress, Grid::Role::Attention, Grid::Role::Post})
+        EXPECT_NE(window.captureSignature(role), transposed.captureSignature(role));
+    EXPECT_THROW(Grid(device, rows, positions.data(), true, Cut::JoinedTransposedWindow, grouped, IndexQueryImage::SwizzledE4M3),
+        std::invalid_argument);
+    EXPECT_THROW(Grid(device, rows, positions.data(), false, Cut::JoinedTransposedWindow, CountedRoutedArithmetic::ExactQ8),
+        std::invalid_argument);
     EXPECT_THROW(Grid(device, rows, positions.data(), true, Cut::JoinedTerminalWindow, grouped,
         IndexQueryImage::SwizzledE4M3), std::invalid_argument);
     EXPECT_THROW(Grid(device, rows, positions.data(), true, Cut::JoinedInteriorDecoded, grouped), std::invalid_argument);

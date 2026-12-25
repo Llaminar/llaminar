@@ -210,9 +210,9 @@ namespace
         cooperative_groups::this_grid().sync();
         // A packed residual does not imply a transposed query. Exhaustive
         // terminal and narrow shards consume the original decoded K16 image.
-        static_assert(Image == SparseQueryImage::FloatHeads || (packed && Access == CompressedAccess::All));
-        constexpr auto reader = Access == CompressedAccess::None ? split_output::FusedWoMember::Window :
-            Image == SparseQueryImage::TransposedBF16 ? split_output::FusedWoMember::Transposed : split_output::FusedWoMember::Decoded;
+        static_assert(Image == SparseQueryImage::FloatHeads || packed);
+        constexpr auto reader = Image == SparseQueryImage::TransposedBF16 ? split_output::FusedWoMember::Transposed :
+            Access == CompressedAccess::None ? split_output::FusedWoMember::Window : split_output::FusedWoMember::Decoded;
         split_output::fusedWoPhase<reader, true>(f, out, storage);
     }
 
@@ -276,7 +276,10 @@ const void *prepareJoined(CompressedAccess access, SparseQueryImage image, Count
                 return reinterpret_cast<const void *>(countedUnindexedPreAttention<CompressedAccess::All, grouped>);
 #endif
             throw std::invalid_argument("DeepSeek-V4 joined HCA requires a compiled sparse query reader");
-        case CompressedAccess::None: return reinterpret_cast<const void *>(countedUnindexedPreAttention<CompressedAccess::None, grouped>);
+        case CompressedAccess::None:
+            if (image == SparseQueryImage::TransposedBF16)
+                return reinterpret_cast<const void *>(countedUnindexedPreAttention<CompressedAccess::None, grouped, SparseQueryImage::TransposedBF16>);
+            return reinterpret_cast<const void *>(countedUnindexedPreAttention<CompressedAccess::None, grouped>);
         case CompressedAccess::Selected:
             if (image == SparseQueryImage::TransposedBF16)
                 return reinterpret_cast<const void *>(countedSelectedPreAttention<split_output::FusedWoMember::Transposed, grouped>);

@@ -77,10 +77,10 @@ namespace
     };
 
     std::optional<PrefillDecodedKVLayout> declaredDecodedKV(DeviceId device, cuda::NativeAttentionPhase phase,
-        const Primitive::SparseAttention &sparse, int capacity)
+        const Primitive::SparseAttention &sparse, int capacity, bool transposed)
     {
-        if (!cuda::prefillDecodedKVSelected(device, phase, sparse.ratio)) return {};
-        return PrefillDecodedKVLayout(sparse.format.headDim, sparse.poolRows, sparse.window, capacity);
+        if (!cuda::prefillDecodedKVSelected(device, phase, sparse.ratio, transposed)) return {};
+        return PrefillDecodedKVLayout(sparse.format.headDim, sparse.ratio ? sparse.poolRows : 0, sparse.window, capacity);
     }
 
     /** @brief Geometry-only reservation before a retained row/position publication exists. */
@@ -128,7 +128,8 @@ namespace
             : IComputeStage(rows.device), rows_(rows), visit_(std::move(visit)), attention_(std::get<Primitive::SparseAttention>(attention.getParams().operation)),
               raw_(std::get<Primitive::RawStore>(raw.getParams().operation)),
               indexer_(indexer ? std::optional{std::get<Primitive::IndexerTopK>(indexer->getParams().operation)} : std::nullopt),
-              decoded_(declaredDecodedKV(rows.device, rows.phase, attention_, rows.rows.physicalRows())), fused_(std::move(fused)), ingress_(std::move(ingress))
+              decoded_(declaredDecodedKV(rows.device, rows.phase, attention_, rows.rows.physicalRows(),
+                  rows.denseGrid && rows.denseGrid->sparseImage() == SparseQueryImage::TransposedBF16)), fused_(std::move(fused)), ingress_(std::move(ingress))
         {
             checkAttention(attention_.splitDecodePartial.has_value() == !rows.counted() &&
                 (attention_.access == CompressedAccess::Selected) == indexer_.has_value() &&
@@ -147,7 +148,7 @@ namespace
                     ((rows_.originalPreSum() && !decoded_) ||
                      (decoded_ && attention_.access == CompressedAccess::Selected && indexer_) ||
                      (decoded_ && attention_.access == CompressedAccess::All && !indexer_) ||
-                     (!decoded_ && attention_.ratio == 0 && attention_.access == CompressedAccess::None && !indexer_));
+                     (attention_.ratio == 0 && attention_.access == CompressedAccess::None && !indexer_));
                 checkAttention(fused_ && !rows_.publishesRaw() && (counted || (!rows_.counted() && !decoded_)),
                     "DeepSeek-V4 pre-sum requires a local attention cut and projection-owned raw retirement");
                 contract_ = ingress_->bufferContract();
@@ -169,7 +170,7 @@ namespace
             }
             if (fused_)
             {
-                const bool window = !decoded_ && attention_.ratio == 0 && attention_.access == CompressedAccess::None;
+                const bool window = attention_.ratio == 0 && attention_.access == CompressedAccess::None;
                 const bool compressed = decoded_ &&
                     ((attention_.ratio == 4 && attention_.access == CompressedAccess::Selected) ||
                      (attention_.ratio == 128 && attention_.access == CompressedAccess::All));
@@ -647,7 +648,8 @@ void declareCountedDecodedKVWorkspace(ComputeGraph &graph, DeviceId device, Grap
         "DeepSeek-V4 decoded KV scratch declaration requires its original non-executable sparse operation");
     const auto &p = primitive->getParams();
     const auto &a = std::get<Primitive::SparseAttention>(p.operation);
-    if (const auto layout = declaredDecodedKV(device, cuda::NativeAttentionPhase::CountedTensorParallelPrefill, a, p.rows.capacity))
+    if (const auto layout = declaredDecodedKV(device, cuda::NativeAttentionPhase::CountedTensorParallelPrefill, a, p.rows.capacity,
+            sparseQueryImage(true, true, a.heads, a.format.headDim, a.rope.ropeDim) == SparseQueryImage::TransposedBF16))
     {
         const auto quote = composer.add({.name = sparse.name() + "_decoded_kv_workspace",
             .stage = std::make_unique<DecodedKVWorkspaceDeclaration>(device, *layout), .device = device});

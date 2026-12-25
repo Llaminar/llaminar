@@ -1410,7 +1410,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
             deepseek4::HopperIngressKernel::HotBF16;
         const auto image = deepseek4::indexQueryImage(direct, hot);
         const auto sparse = deepseek4::sparseQueryImage(family == deepseek4::CountedRoutedArithmetic::GroupedBF16,
-            interiorWo && policy.ratio != 0, shard.head_count, hd, layout.kv.ropeDim);
+            interiorWo, shard.head_count, hd, layout.kv.ropeDim);
         // A hot split pair can keep two resident CTAs only for the fixed
         // reader geometry. Other exact shapes retain the same arithmetic in
         // the device-linked projection loop with variable-width heads.
@@ -1446,7 +1446,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
                 return GridControl::IndexedCohort{m.heads(), m.outputGroups(), tpContext->degree(), rows,
                     layout.csaPoolRows, layout.indexerScoreRows, tpContext->hasRankOrderedPeerPush()}.cut();
             }
-            return Cut::FusedTransposed;
+            return policy.ratio ? Cut::FusedTransposed : Cut::JoinedTransposedWindow;
         }();
         prefill_rows->denseGrid = std::make_shared<GridControl>(device, prefill_rows->rows, prefill_rows->positions,
             policy.ratio == 4, cut, family, image);

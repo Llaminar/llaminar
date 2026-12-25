@@ -401,7 +401,8 @@ template<bool Joined = false, class Publication>
 __device__ __forceinline__ void swSparseAttentionBody(const CountedPredecodedSparseArgs &a, Publication publish, unsigned char *aligned, const CUtensorMap &keys)
 {
     constexpr int groups = 1; // One CTA owns all 32 heads of a live row.
-    if (a.heads != sw::kHeads || a.format.headDim != sw::kDim || a.rope.ropeDim != sw::kDim - sw::kNope || a.ratio <= 0 ||
+    if (a.heads != sw::kHeads || a.format.headDim != sw::kDim || a.rope.ropeDim != sw::kDim - sw::kNope || a.ratio < 0 ||
+        (a.ratio == 0) != (a.access == CompressedAccess::None) ||
         a.layout.rowBytes() != 1024u || blockDim.x != sw::kThreads) invalidDeviceState();
     const int live = liveRows(a.extent);
     if (live <= 0 || static_cast<unsigned>(live) > a.layout.chunkCapacity()) invalidDeviceState();
@@ -449,7 +450,7 @@ __device__ __forceinline__ void swSparseAttentionBody(const CountedPredecodedSpa
         const auto span = imageSpanExtent(a.tokens, live, r, a.imageIds);
         const int rawFirst = max(0, pos - max(a.window - 1, span.left));
         const int rawCount = pos + span.right - rawFirst + 1;
-        const int visible = (pos + 1) / a.ratio;
+        const int visible = a.ratio ? (pos + 1) / a.ratio : 0;
         int compCount = 0;
         if (a.access == CompressedAccess::All) compCount = visible;
         else if (a.access == CompressedAccess::Selected) compCount = min(a.topK, visible);

@@ -50,6 +50,12 @@ TEST_F(DeepSeekV4CUDAKernels, CountedWindowReplay)
     replayGroupedPost(GroupedReplay::JoinedWindow);
 }
 
+/** @test Window attention in the transposed reader: the joined grid against the standalone reader byte for byte, both against the host. */
+TEST_F(DeepSeekV4CUDAKernels, CountedTransposedWindowReplay)
+{
+    replayGroupedPost(GroupedReplay::TransposedWindow);
+}
+
 /** @test The grouped terminal keeps the separate projection's FP32 sum. */
 TEST_F(DeepSeekV4CUDAKernels, CountedTerminalWindowReplay)
 {

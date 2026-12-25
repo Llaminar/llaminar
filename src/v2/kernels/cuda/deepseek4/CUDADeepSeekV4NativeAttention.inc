@@ -443,10 +443,10 @@ DecodedSparseQP prefillDecodedKVArithmetic() noexcept
     return backend::kCompiledDecodedSparseQP;
 }
 
-bool prefillDecodedKVSelected(DeviceId device, NativeAttentionPhase phase, int ratio)
+bool prefillDecodedKVSelected(DeviceId device, NativeAttentionPhase phase, int ratio, bool transposed)
 {
     if (!prefillDecodedKVCompiled() || !device.is_cuda() || phase != NativeAttentionPhase::CountedTensorParallelPrefill ||
-        (ratio != 4 && ratio != 128)) return false;
+        (ratio != 4 && ratio != 128 && !(ratio == 0 && transposed))) return false;
     const auto &h = cudaHardwareMetadata().at(device.ordinal);
     return h.sm_major == 9 && h.sm_minor == 0;
 }
@@ -510,14 +510,14 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
         .raw = raw, .generation = generation, .phase = b.phase, .queryImage = b.queryImage, .sparseImage = b.sparseImage,
         .visit = b.visit};
     const bool transposed = b.sparseImage == SparseQueryImage::TransposedBF16;
-    if (b.sparseImage != sparseQueryImage(transposed, b.fusedWo && a.ratio > 0 &&
+    if (b.sparseImage != sparseQueryImage(transposed, b.fusedWo &&
             b.phase == NativeAttentionPhase::CountedTensorParallelPrefill, a.heads, a.format.headDim, a.rope.ropeDim) ||
         (!transposed && a.stripeDegree))
         throw std::invalid_argument("DeepSeek-V4 sparse operand, head geometry and stripe ownership disagree");
     validateIndexQueryImage(b.queryImage, b.indexer.has_value() &&
         b.phase == NativeAttentionPhase::CountedTensorParallelPrefill &&
         b.indexerArithmetic == IndexerArithmetic::HopperDirectQuery);
-    const bool predecode = prefillDecodedKVSelected(device, b.phase, a.ratio);
+    const bool predecode = prefillDecodedKVSelected(device, b.phase, a.ratio, transposed);
     if (b.decoded.has_value() != predecode)
         throw std::invalid_argument("DeepSeek-V4 counted compressed TP sparse requires its original admitted decoded KV workspace");
     const bool fusedWindow = b.fusedWo && !predecode && a.ratio == 0 && a.access == CompressedAccess::None;
@@ -578,8 +578,9 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
             (transposed || decoded) && b.queryImage == IndexQueryImage::SwizzledE4M3 &&
                 b.indexerArithmetic == IndexerArithmetic::HopperDirectQuery);
     const bool nativeWindow = nativeWo && !a.ratio && a.access == CompressedAccess::None;
+    const bool transposedWindow = p.joined && transposed && predecode && !a.ratio && a.access == CompressedAccess::None && !a.pool;
     if ((transposed && (p.joined ? !packedSum : a.access == CompressedAccess::All)) ||
-        (p.joined && !original && !joinedHCA && !joinedCSA && (!(fusedWindow || nativeWindow) || a.pool || !supportedHead)))
+        (p.joined && !original && !joinedHCA && !joinedCSA && !transposedWindow && (!(fusedWindow || nativeWindow) || a.pool || !supportedHead)))
         throw std::invalid_argument("DeepSeek-V4 joined ingress requires matching trunk, query and sparse reader roles");
     if (b.exchange.has_value() != (a.stripeDegree != 0) || b.exchange.has_value() != (a.rankMajor != nullptr) ||
         (b.exchange && !joinedCSA))
@@ -619,7 +620,8 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
                 layout.chunkCapacity() != static_cast<unsigned>(m) || layout.window() != static_cast<unsigned>(a.window) ||
                 layout.rowWords() != ((static_cast<unsigned>(a.format.headDim) + 7u) & ~7u) ||
                 (b.indexer && layout.poolRows() != static_cast<unsigned>(b.indexer->poolRows)) ||
-                (a.ratio == 4 ? a.access != CompressedAccess::Selected : a.access != CompressedAccess::All))
+                (a.ratio == 4 ? a.access != CompressedAccess::Selected :
+                    a.access != (a.ratio ? CompressedAccess::All : CompressedAccess::None)))
                 throw std::invalid_argument("DeepSeek-V4 decoded KV bank lost its compiled stride, pool, or capture capacity");
             const void *entry = reinterpret_cast<const void *>(backend::sparseAttentionKernel<true, backend::CountedPredecodedSparseArgs>);
             auto shared = backend::decodedSparseTilesSharedBytes(a.format.headDim);
