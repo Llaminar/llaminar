@@ -30,6 +30,9 @@ struct SparseWoPublication
     { return stripe + layout.operandWord(row,h,0u); }
     __device__ __forceinline__ void pair(std::uint16_t *head_output,int d,float2 y) const
     { *reinterpret_cast<std::uint32_t *>(head_output+d) = pairRNE(y.x,y.y); }
+    /** @brief Dims [d, d+8), d a multiple of eight. */
+    __device__ __forceinline__ void octet(std::uint16_t *head_output,int d,float4 low,float4 high) const
+    { *reinterpret_cast<uint4 *>(head_output+d) = make_uint4(pairRNE(low.x,low.y),pairRNE(low.z,low.w),pairRNE(high.x,high.y),pairRNE(high.z,high.w)); }
 };
 
 /** @brief Variable-width pre-sums reuse the original packed key layout. The

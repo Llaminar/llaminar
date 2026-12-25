@@ -171,8 +171,13 @@ __device__ __forceinline__ void value(const Scratch &s, unsigned lane, Fragment 
     for (int m = 0; m < Count; ++m) warpgroup_fence_operand(o[m]);
 }
 
-/** @brief normalize, de-rotate and store from the accumulators. Lane (warp, t0, t1) holds heads
- * 2*t0 + (c&1) + 8*(c>>1) and dims 64*(First+m) + 16*warp + t1 + 8*v; the pair partner is lane ^ 4. */
+/** @brief Permutation of the 32-byte output groups of a head inside the retired key tile. */
+__device__ __forceinline__ unsigned outputSwizzle(unsigned head) { return (head >> 1u) & 3u; }
+
+/** @brief Normalize and de-rotate the accumulators, then store eight neighbouring dims at a time. Lane (warp, t0, t1) holds heads
+ * 2*t0 + (c&1) + 8*(c>>1) and dims 64*(First+m) + 16*warp + t1 + 8*v; the pair partner is lane ^ 4. The accumulator layout alone
+ * would only give pairs, and scattered 4-byte global stores took as long as a whole key tile. The caller joined the CTA after the
+ * last value product, so the key tile is free. */
 template<int First, int Count, class Fragment, class Frequency, class Store>
 __device__ __forceinline__ void publishDirect(const Scratch &s, unsigned lane, Fragment (&o)[Count], int position,
     Frequency frequency, Store store)
@@ -190,6 +195,10 @@ __device__ __forceinline__ void publishDirect(const Scratch &s, unsigned lane, F
             sn[v] = -sinf(angle);
         }
     }
+    // Normalized FP32 outputs [head][dim] go to the retired key tile first. A warp stores four heads at a time, 4 KB apart, so the
+    // 32-byte group index is permuted by the head pair: without that all four would meet in the same banks.
+    static_assert(kHeads * kDim * sizeof(float) == kKeyBytes);
+    const unsigned out = shared32(s.keys);
 #pragma unroll
     for (int c = 0; c < 8; ++c)
     {
@@ -200,16 +209,25 @@ __device__ __forceinline__ void publishDirect(const Scratch &s, unsigned lane, F
 #pragma unroll
             for (int v = 0; v < 2; ++v)
             {
-                const float mine = o[m]((c & 1) + 4 * (c >> 1) + 2 * v) / denom;
-                const float other = __shfl_xor_sync(0xffffffffu, mine, 4);
-                if (!(t1 & 1u))
+                float mine = o[m]((c & 1) + 4 * (c >> 1) + 2 * v) / denom;
+                if (64 * (First + m) >= kNope)
                 {
-                    const int d = 64 * (First + m) + 16 * static_cast<int>(warp) + static_cast<int>(t1) + 8 * v;
-                    const float x0 = mine, x1 = other;
-                    if (64 * (First + m) >= kNope) store(head, d, make_float2(x0 * cs[v] - x1 * sn[v], x0 * sn[v] + x1 * cs[v]));
-                    else store(head, d, make_float2(x0, x1));
+                    const float other = __shfl_xor_sync(0xffffffffu, mine, 4);
+                    mine = t1 & 1u ? other * sn[v] + mine * cs[v] : mine * cs[v] - other * sn[v];
                 }
+                const unsigned group = 8u * static_cast<unsigned>(First + m) + 2u * warp + static_cast<unsigned>(v);
+                asm volatile("st.shared.f32 [%0], %1;" :: "r"(out + static_cast<unsigned>(head) * 2048u + ((group ^ outputSwizzle(static_cast<unsigned>(head))) << 5u) + t1 * 4u), "f"(mine) : "memory");
             }
+    }
+    __syncthreads(); // Both warpgroups own disjoint dims of every head.
+#pragma unroll 1
+    for (unsigned i = swTid(); i < kHeads * kDim / 8u; i += kThreads)
+    {
+        const unsigned head = i / 64u, group = i % 64u, from = out + head * 2048u + ((group ^ outputSwizzle(head)) << 5u);
+        float4 x, y;
+        asm volatile("ld.shared.v4.f32 {%0,%1,%2,%3}, [%4];" : "=f"(x.x),"=f"(x.y),"=f"(x.z),"=f"(x.w) : "r"(from) : "memory");
+        asm volatile("ld.shared.v4.f32 {%0,%1,%2,%3}, [%4];" : "=f"(y.x),"=f"(y.y),"=f"(y.z),"=f"(y.w) : "r"(from + 16u) : "memory");
+        store(static_cast<int>(head), static_cast<int>(group * 8u), x, y);
     }
 }
 
@@ -382,10 +400,7 @@ __device__ __forceinline__ void swSparseAttentionBody(const CountedPredecodedSpa
             a.sinks, rawCount, rawCount + compCount, visible, a.scale};
         const auto frequency = [&](int pair) { return math::ropeFrequency(a.rope, pair); };
         if (cuda::pre_attention::thread() < sw::kHeads) state.dst[cuda::pre_attention::thread()] = publish.head(a, r, cuda::pre_attention::thread(), sw::kDim);
-        const auto store = [&](int h, int d, float2 y) {
-            auto *const head = state.dst[h];
-            publish.pair(head, d, y);
-        };
+        const auto store = [&](int h, int d, float4 low, float4 high) { publish.octet(state.dst[h], d, low, high); };
         sw::begin(s, row);
         if (cuda::pre_attention::thread() < sw::kWG) sw::attend<true>(s, cuda::pre_attention::thread(), pos, frequency, store);
         else sw::attend<false>(s, cuda::pre_attention::thread() - sw::kWG, pos, frequency, store);
