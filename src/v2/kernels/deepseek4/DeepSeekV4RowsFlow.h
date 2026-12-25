@@ -77,8 +77,14 @@ namespace llaminar2::deepseek4::decode_flow
             return (from - block) / 16u + (first - from) / 8u;
         }
 
+        /**
+         * @return Row whose raw entry block @p b writes into the ring once all rows are merged; the number of rows or more: none. An entry replaces one that the rows
+         * before it still read. The last blocks of the grid have no output columns if it is large enough, so they do this while the others project the output.
+         */
+        DSV4_ROWS_HD static unsigned ringRow(const PreAttentionSchedule &s, unsigned b) noexcept { return s.grid - 1u - b; }
+
         // Attention. Keys and values go to the workers, merges to the attention blocks: a block can own merges without being a worker.
-        static constexpr unsigned kReservedJobs = 3u + 2u * kMaxRows; ///< Output blocks from PreAttentionSchedule::firstJob() on whose single jobs others wait for.
+        static constexpr unsigned kReservedJobs = 2u + 2u * kMaxRows; ///< Output blocks from PreAttentionSchedule::firstJob() on whose single jobs others wait for.
         static constexpr unsigned kNone = ~0u;
         /**
          * @param scoring Whether a row scores its pool.

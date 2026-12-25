@@ -333,6 +333,16 @@ TEST(DeepSeekV4DecodeFlow, AttentionOfSeveralRowsHasOneOwnerPerTask)
                 EXPECT_TRUE(std::all_of(workers.begin(), workers.end(), [](unsigned n) { return n == 1u; }));
                 EXPECT_TRUE(std::all_of(merges.begin(), merges.end(), [](unsigned n) { return n == 1u; }));
                 EXPECT_EQ(mergesOfBusyBlocks != 0u, states && !scoring);
+                // One block per row writes the raw ring behind its low-rank panel. On the grid of an H100 none of them has output columns to compute.
+                std::vector<unsigned> rings(Rows::kMaxRows, 0u);
+                for (unsigned b = 0; b < grid; ++b)
+                    if (const unsigned row = Rows::ringRow(s, b); row < Rows::kMaxRows)
+                    {
+                        ++rings[row];
+                        EXPECT_GE(b, s.attention);
+                        if (grid >= 396u) EXPECT_EQ(s.outputColumns(b).count, 0u) << "block " << b;
+                    }
+                EXPECT_TRUE(std::all_of(rings.begin(), rings.end(), [](unsigned n) { return n == 1u; }));
             }
         }
     EXPECT_GT(grids, 0u);

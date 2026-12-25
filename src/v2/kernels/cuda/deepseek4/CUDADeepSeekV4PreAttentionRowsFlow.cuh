@@ -534,7 +534,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
     /** Jobs of single output blocks, counted from Schedule::firstJob(). The first ones, which others wait for, hold neither residual streams nor query heads. */
     struct Jobs
     {
-        static constexpr unsigned State = 0, IndexState = 1, RawRing = 2, Late = 3, First = Late + kMaxRows; ///< Late: one block per row. From First on: selection of one row each, or shares of the fold.
+        static constexpr unsigned State = 0, IndexState = 1, Late = 2, First = Late + kMaxRows; ///< Late: one block per row. From First on: selection of one row each, or shares of the fold.
         static constexpr unsigned kFolds = 128, kEnd = First + kFolds;
         static constexpr unsigned kReserved = RowsSchedule::kReservedJobs; ///< The first jobs, which others wait for. Their blocks take no key or value jobs.
         static_assert(kEnd < kOutputBlocks && kMaxRows <= kFolds && kReserved == First + kMaxRows);
@@ -960,6 +960,17 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                 [&](unsigned r, unsigned column, float y) { all[r].low[16u * number() + column] = y; }, panel);
             all.common().arrive(LowRank);
         }
+        // ---- the ring, behind its last reader: every row is merged before LowRank
+        if (!Block && RowsSchedule::ringRow(roles(), b()) < rows)
+        {
+            const unsigned r = RowsSchedule::ringRow(roles(), b());
+            all.common().await(LowRank, kOutputBlocks);
+            RawStoreArgs raw = after.raw;
+            raw.positions = all[r].position;
+            raw.kv = all[r].normal[1];
+            cuda_detail::packRawRingRow(raw, 0, int(start() + r), reinterpret_cast<PreSumOutputScratch *>(storage)->raw);
+            __syncthreads();
+        }
         // ---- output projection
         const auto own = [&] { return roles().outputColumns(b()); }; // Computed anew like the numbers above.
         if (own().count)
@@ -989,17 +1000,6 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
             }, panel);
             __syncthreads();
         }
-        // ---- the ring, behind its last reader: every row is merged before LowRank
-        if (!Block && b() == roles().firstJob() + Jobs::RawRing)
-#pragma unroll 1
-            for (unsigned r = 0; r < rows; ++r)
-            {
-                RawStoreArgs raw = after.raw;
-                raw.positions = all[r].position;
-                raw.kv = all[r].normal[1];
-                cuda_detail::packRawRingRow(raw, 0, int(start() + r), reinterpret_cast<PreSumOutputScratch *>(storage)->raw);
-                __syncthreads();
-            }
         if (!b())
         {
             all.phase(0).await(Opened, parked(frame.grid)); // Every block has read the launch numbers.
