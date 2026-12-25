@@ -48,14 +48,12 @@ weights or clocks: vLLM uses safetensors and measures scheduled request to first
 restored tokens. Native: two 16,384-row chunks, no MTP, profiling or stage timing. Exclusive CPU/GPU
 window, all six orders of three builds, fresh server per sample. Medians:
 
-| Native build | Prefill (s) | TTFT (s) | Six-ID decode (ms) | Restored step (ms) |
-|---|---:|---:|---:|---:|
-| Dec 18 control, 12,288 rows / 64-token blocks | 3.892013 | 4.032716 | 113.476 | 19.856 |
-| Mapped tiers, before Down panel | 2.003475 | 2.143170 | 114.965 | 19.880 |
-| Mapped tiers and Down panel | 2.003509 | 2.143512 | 114.721 | 19.805 |
+| Native build | Prefill (s) | TTFT (s) | Six-ID decode (ms) |
+|---|---:|---:|---:|
+| Dec 18 control, 12,288 rows / 64-token blocks | 3.892013 | 4.032716 | 113.476 |
+| Mapped tiers, before Down panel | 2.003475 | 2.143170 | 114.965 |
+| Mapped tiers and Down panel | 2.003509 | 2.143512 | 114.721 |
 
-Restored step = (median six-ID decode − median two-ID decode) / 4 after full prefix hits. This is
-not a sustained long-generation rate. Cold decode still costs 1.25 ms more than the Dec 18 control.
 Admission is 98,804,104,720 B/card including 897,635,840 B of query planes, leaving 593,297,904 B.
 
 **The timed Release binary reproduced all 1,152 unstripped responses byte-for-byte** at 16,384 rows
@@ -64,13 +62,6 @@ response digest `60277c52e14e…` against the blinded predecessor (12,288 rows, 
 That gate scored 469 exact answers vs vLLM 475/467/477, difference −0.347 percentage points, paired
 one-sided 95% lower bound −1.389 above the −2.0 margin. This establishes non-inferiority within the
 specified margin, not superiority. Neither the speed nor the answer result covers mixed CPU/GPU service.
-
-### Dec 17–18: failed answer gates
-
-At 12,288 rows, the original automatic Hopper TP2 arithmetic (`1bd314fd3ecd…`) took
-3.913 s cold and 4.053 s TTFT. The E4M3 indexer (`640b3ba6f0c0…`) took 3.897 s and
-4.036 s. Both passed 32 CUDA replays; the latter also passed 94 paired checks.
-**Neither passed the blinded answer gates.** Small replays cannot transfer answer quality.
 
 ## Arithmetic
 

@@ -8,10 +8,10 @@ Burst rates below. Earlier PerfStats-enabled trials are [diagnostic only](DEEPSE
 
 | Phase | Useful time | 90% requires | Measured | Fraction |
 |---|---:|---:|---:|---:|
-| Cold 32,768 IDs, two 16,384-row chunks | 433.824 ms | ≤482.027 ms | 2,000.001 ms | 21.69% |
+| Cold 32,768 IDs, two 16,384-row chunks | 433.824 ms | ≤482.027 ms | 1,809.5 ms | 23.97% |
 | Sustained ordinary decode, 128 marginal forwards | 1.754 ms/step | ≤1.949 ms/step | 4.595 ms/step | 38.17% |
 
-Prefill row: Stripe227. Decode row: Dec 24, FP8 reads (2.47777 ms with BF16).
+Prefill: Dec 25, `c9c220acb`. Decode: Dec 24, FP8 reads (2.47777 ms with BF16).
 The first request measures uncached engine prefill including cache harvest, not
 tokenization. The decode slope uses restored 32K prompts. See the [exclusive trial](DEEPSEEK_V4_DECODE.md)
 for order, endpoints, TTFT and replay scope. No profiling during timing.
@@ -187,10 +187,10 @@ same useful work divided by the rates a run of that length can hold, the bounds 
 
 | Phase | Useful time | 90% requires | Fraction |
 |---|---:|---:|---:|
-| Cold prefill, second-1 tensor rates | 564.4 ms | ≤627.1 ms | 28.22% |
+| Cold prefill, second-1 tensor rates | 564.4 ms | ≤627.1 ms | 31.19% |
 | Sustained decode, tail HBM rate | 1.988 ms/step | ≤2.209 ms/step | 43.26% |
 
-Even using these sustained rates the gap is 1,372.9 ms and 2.386 ms/step.
+Even using these sustained rates the gap is 1,182.4 ms and 2.386 ms/step.
 The headline keeps the stricter burst bounds.
 
 ## Cold prefill: tensor engines limit useful work
