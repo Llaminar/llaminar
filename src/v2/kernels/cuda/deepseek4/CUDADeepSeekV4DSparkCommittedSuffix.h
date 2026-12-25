@@ -46,6 +46,9 @@ struct DSparkCommittedRows
     int pitch;                ///< Rows that input and output hold.
 };
 
+/** Rows of one group with equal leading elements: the residual streams of one NextN row behind its embedding. */
+inline constexpr int kDSparkForkedRows = 4;
+
 /** @brief One BF16 matrix of the committed context, whole and in its original representation. */
 struct DSparkCommittedBF16Projection
 {
@@ -53,6 +56,8 @@ struct DSparkCommittedBF16Projection
     std::span<const float> input;           ///< [retained pitch, reduction]; the live suffix begins at row zero.
     std::span<float> output;                ///< [retained pitch, columns]; only live rows are written.
     int columns, reduction;                 ///< Multiples of 8 and of 512.
+    /** Leading input elements that are equal in each group of kDSparkForkedRows rows, counted from row zero. Their sum is computed once per group. Zero for none. */
+    int common = 0;
 };
 
 /** Matrices or draft layers that one launch takes at most. */

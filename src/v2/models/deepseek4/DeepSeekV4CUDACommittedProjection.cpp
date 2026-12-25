@@ -95,7 +95,7 @@ void CommittedProjection::recordPack(CommittedProjectionRows rows, const float *
 void CommittedProjection::recordFloating(CommittedProjectionRows rows, const float *input, float *output, void *stream, CUDACountedLaunches *chain) const
 {
     const auto pitch = static_cast<std::size_t>(rows.pitch);
-    const DSparkCommittedBF16Projection projection{floating_, {input, pitch * quote_.reduction}, {output, pitch * quote_.columns}, quote_.columns, quote_.reduction};
+    const DSparkCommittedBF16Projection projection{floating_, {input, pitch * quote_.reduction}, {output, pitch * quote_.columns}, quote_.columns, quote_.reduction, rows.common};
     recordCUDADeepSeekV4DSparkCommittedBF16({rows.live, rows.capacity, rows.pitch}, std::span{&projection, 1u}, stream, chain);
 }
 

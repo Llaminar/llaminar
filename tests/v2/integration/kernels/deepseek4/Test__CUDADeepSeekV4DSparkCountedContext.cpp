@@ -389,6 +389,56 @@ TEST(CUDADeepSeekV4DSparkCountedSuffixContract, BF16ProjectionMatchesHostChainsF
     }
 }
 
+/** @test Summing the equal leading elements of four rows once leaves the bits of the full projection, also for a group that is not complete. */
+TEST(CUDADeepSeekV4DSparkCountedSuffixContract, CommonElementsForkWithoutChangingBits)
+{
+    using namespace deepseek4;
+    initializeCUDAHardwareMetadata();
+    check(cudaSetDevice(0));
+    constexpr int n = 40, k = 8192, common = 4096, window = 24;
+    std::uint32_t state = 0x7a11c0deu;
+    const auto next = [&] { state ^= state << 13; state ^= state >> 17; state ^= state << 5; return state; };
+    std::vector<std::uint16_t> matrix(std::size_t(n) * k);
+    for (auto &w : matrix) w = static_cast<std::uint16_t>((next() & 0x807fu) | (117u + next() % 5u) << 7);
+    std::vector<float> rows(std::size_t(window) * k);
+    for (auto &v : rows) v = (static_cast<float>(next() % 65536u) - 32768.f) / 23170.f;
+    for (int r = 0; r < window; ++r) std::copy_n(rows.begin() + std::ptrdiff_t(r - r % kDSparkForkedRows) * k, common, rows.begin() + std::ptrdiff_t(r) * k);
+    CapturedAttention owner;
+    const auto stream = owner.stream;
+    DeviceArray<std::uint16_t> weights(matrix.size());
+    DeviceArray<float> input(rows.size()), forked(std::size_t(window) * n), full(std::size_t(window) * n);
+    DeviceArray<std::int32_t> live(1);
+    weights.upload(matrix, stream);
+    input.upload(rows, stream);
+    const DSparkCommittedRows counted{live.data(), window, window};
+    DSparkCommittedBF16Projection projection{{weights.data(), matrix.size()}, {input.data(), rows.size()}, {full.data(), std::size_t(window) * n}, n, k};
+    CUDAGraphCapture graph(stream, 0);
+    ASSERT_TRUE(graph.beginCapture());
+    recordCUDADeepSeekV4DSparkCommittedBF16(counted, projection, stream);
+    projection.output = {forked.data(), std::size_t(window) * n};
+    projection.common = common;
+    recordCUDADeepSeekV4DSparkCommittedBF16(counted, projection, stream);
+    ASSERT_TRUE(graph.endCapture());
+    ASSERT_TRUE(graph.instantiate());
+    const std::vector<float> poison(std::size_t(window) * n, -16384.f);
+    for (const int count : {4, 8, 12, 24, 16, 5, 1, 0})
+    {
+        SCOPED_TRACE(count);
+        live.upload({&count, 1}, stream);
+        forked.upload(poison, stream);
+        full.upload(poison, stream);
+        ASSERT_TRUE(graph.launch());
+        std::vector<float> x(poison.size()), y(poison.size());
+        forked.download(x, stream);
+        full.download(y, stream);
+        check(cudaStreamSynchronize(stream));
+        EXPECT_EQ(std::memcmp(x.data(), y.data(), x.size() * sizeof(float)), 0);
+        EXPECT_EQ(std::memcmp(y.data(), poison.data(), y.size() * sizeof(float)) == 0, count == 0);
+    }
+    projection.common = 1024;
+    EXPECT_THROW(recordCUDADeepSeekV4DSparkCommittedBF16(counted, projection, stream), std::invalid_argument);
+}
+
 /** @test Three draft layers in one projection launch and one publication launch, sized by one control launch, leave the bytes of three launches each, for every kind of live count. */
 TEST(CUDADeepSeekV4DSparkCountedSuffixContract, JoinedLayersMatchSeparateLaunches)
 {

@@ -87,7 +87,7 @@ struct CountedBF16Work
     const float *input;
     const std::uint16_t *weights[kDSparkCommittedFamily];
     float *output[kDSparkCommittedFamily];
-    int matrices, columns, reduction;
+    int matrices, columns, reduction, common;
 };
 
 __device__ __forceinline__ int liveRows(const DSparkCommittedRows &rows)
@@ -119,9 +119,15 @@ __global__ __launch_bounds__(cuda_detail::kThreads, 1) void projectCommittedBF16
     for (int segment = 0; segment < a.reduction; segment += W::kSegment)
     {
         const int count = min(W::kSegment, a.reduction - segment);
+        const bool shared = segment < a.common; // Only the first row of a group has work here. The others continue from its chains.
+        if (a.common && segment == a.common)
+#pragma unroll
+            for (int n = 0; n < W::kWarpColumns; ++n)
+#pragma unroll
+                for (int r = 0; r < W::kRows; ++r) sum[n][r] = sum[n][r - r % kDSparkForkedRows];
         __syncthreads();
 #pragma unroll 1
-        for (int r = 0; r < rows; ++r)
+        for (int r = 0; r < rows; r += shared ? kDSparkForkedRows : 1)
 #pragma unroll 8 // The reads of a row are requested together. One by one, waiting for them took as long as the whole projection.
             for (int k = threadIdx.x; k < count; k += cuda_detail::kThreads)
                 x[r * W::kSegment + k] = a.input[static_cast<std::size_t>(first + r) * a.reduction + segment + k];
@@ -137,7 +143,7 @@ __global__ __launch_bounds__(cuda_detail::kThreads, 1) void projectCommittedBF16
                     w[n][j] = weights[static_cast<std::size_t>(min(column + n, a.columns - 1)) * a.reduction + segment + k + 32 * j + lane];
 #pragma unroll
             for (int r = 0; r < W::kRows; ++r)
-                if (r < rows)
+                if (r < rows && (r % kDSparkForkedRows == 0 || !shared))
 #pragma unroll
                     for (int j = 0; j < kSteps; ++j)
                     {
@@ -282,11 +288,14 @@ void recordCUDADeepSeekV4DSparkCommittedBF16(DSparkCommittedRows rows, std::span
     const auto &p = family.front();
     if (rows.capacity <= 0 || rows.pitch <= 0) throw std::invalid_argument("DeepSeek-V4 DSpark committed BF16 projection needs bounded rows");
     const auto pitch = static_cast<std::size_t>(rows.pitch);
-    CountedBF16Work args{rows, p.input.data(), {}, {}, static_cast<int>(family.size()), p.columns, p.reduction};
+    CountedBF16Work args{rows, p.input.data(), {}, {}, static_cast<int>(family.size()), p.columns, p.reduction, p.common};
+    static_assert(W::kRows % kDSparkForkedRows == 0);
+    if (p.common < 0 || p.common >= p.reduction || p.common % W::kSegment)
+        throw std::invalid_argument("DeepSeek-V4 DSpark committed BF16 projection: the common elements do not end between two segments");
     for (std::size_t m = 0; m < family.size(); ++m)
     {
         const auto &q = family[m];
-        if (q.columns != p.columns || q.reduction != p.reduction || q.input.data() != p.input.data())
+        if (q.columns != p.columns || q.reduction != p.reduction || q.common != p.common || q.input.data() != p.input.data())
             throw std::invalid_argument("DeepSeek-V4 DSpark committed BF16 projection joins only matrices of one shape and input");
         if (q.columns <= 0 || q.reduction <= 0 || q.reduction % W::kChunk || q.weights.size() != static_cast<std::size_t>(q.columns) * q.reduction ||
             q.input.size() != pitch * q.reduction || q.output.size() != pitch * q.columns)

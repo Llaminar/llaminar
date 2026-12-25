@@ -60,6 +60,7 @@ struct CommittedProjectionRows
 {
     const std::int32_t *live;
     int capacity, pitch;
+    int common = 0; ///< See DSparkCommittedBF16Projection::common. Q8_0 matrices ignore it.
 };
 
 /** @brief The loaded matrix behind a quote. It borrows the prepared weight, whose owner must outlive every capture. */

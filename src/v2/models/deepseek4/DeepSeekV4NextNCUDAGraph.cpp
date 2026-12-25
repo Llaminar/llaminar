@@ -669,7 +669,9 @@ std::unique_ptr<IComputeStage> NextNCUDAGraph::makeContextStage(std::shared_ptr<
         CUDACountedLaunches launches;
         auto *const chain = n.joint->quantized() || n.kv->quantized() ? nullptr : &launches;
         recordCUDANextNJoin(join, stream, chain);
-        const CommittedProjectionRows streams{rows.counts + 1, footprint.streams, footprint.streams}, keys{rows.counts, window, window};
+        // The join puts one embedding in front of all residual streams of a row.
+        const CommittedProjectionRows streams{rows.counts + 1, footprint.streams, footprint.streams, hc == kDSparkForkedRows && hidden % 2048 == 0 ? hidden : 0};
+        const CommittedProjectionRows keys{rows.counts, window, window};
         if (n.joint->quantized()) n.joint->recordPack(streams, jointInput, n.scratch, ordinal, stream);
         n.joint->recordRows(streams, jointInput, n.scratch, jointOutput, ordinal, stream, chain);
         recordCUDADeepSeekV4NextNContextRead(mixing, read, stream, chain);
@@ -681,7 +683,6 @@ std::unique_ptr<IComputeStage> NextNCUDAGraph::makeContextStage(std::shared_ptr<
         // The join above consumed the previous carry; only now may it be replaced.
         recordCUDANextNCarry(liveRows, capacity, join.residuals, carry, width, stream, chain);
         if (chain) chain->record(stream);
-        (void)hidden;
     };
     return std::make_unique<ContextStage>(std::move(owner), std::move(sealed), footprint, std::move(scratch), std::move(record));
 #else
