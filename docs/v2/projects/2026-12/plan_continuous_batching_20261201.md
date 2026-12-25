@@ -349,9 +349,9 @@ with the code.
   classes of attention units multiply to about 82 graphs for 16 requests instead of 40;
   that is decided with a number from an AMD machine.
 
-**Complete suites on this host** (one RTX 3090, WSL2, x86 with AVX-512), at the commit that
-adds this line except for the wait of the serving window, which was then rewritten and tested
-again: of the 1,191 Unit tests one failed, the policy that found that wait. The CUDA preflight
+**Complete suites on this host** (one RTX 3090, WSL2, x86 with AVX-512). All 1,191 Unit
+tests pass at `f04f70000`. The CUDA preflight ran on the same code before one change: the
+wait for the result of a serving window was rewritten afterwards, and its tests ran again. The CUDA preflight
 passes 672 of 858 tests; at `9a6b9af28` it was 576 of 843. No test that passed then fails now.
 The other 186:
 
@@ -360,7 +360,8 @@ The other 186:
 | 131 | They need a group of GPUs on one NUMA node; there is one GPU. |
 | 44 | They need a second GPU, by their own check or because they build `CUDA:1`. One of them is skipped because it copies between two GPUs. |
 | 1 | It needs `sm_90`. |
-| 10 | Not explained yet, and the same as at `9a6b9af28`: `GPURamPrefixArena_CUDA`, `MappedTransferProgressEpoch` and `CUDA_MoEOverlayPrefixRestoreArrivalBOM` reach their time limit; `CUDAGraphCapture`, `CUDACountedCanonicalReturnReplay` and three `CanonicalRouteTicketAckRace_CUDA` tests do not see on the host, in time, what a running graph writes; `CUDA_MoEArrivalNativeGraphPool` and `CachedGraphReplayExecution_CUDA` fail in the same check of a native graph pool. |
+| 4 | `CUDACountedCanonicalReturnReplay` and three `CanonicalRouteTicketAckRace_CUDA` tests pass with `CUDA_DEVICE_MAX_CONNECTIONS=32`. They run copies in 32 streams beside a stream that waits for the host. With the default number of hardware queues 2 or 3 of the copies wait behind it; a program without Llaminar shows the same. |
+| 6 | Not explained yet, and the same as at `9a6b9af28`: `GPURamPrefixArena_CUDA`, `MappedTransferProgressEpoch` and `CUDA_MoEOverlayPrefixRestoreArrivalBOM` reach their time limit; one case of `CUDAGraphCapture` finds that two waiting graphs hold up the copies of others; `CUDA_MoEArrivalNativeGraphPool` and `CachedGraphReplayExecution_CUDA` fail in the same check of a native graph pool. They will be compared with master before the work on RAM and disk is pushed. |
 
 The planning tests among them pass since a GPU without a NUMA entry gets the only node of its
 host (`7253ee387`).
