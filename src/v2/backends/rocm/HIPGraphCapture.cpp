@@ -26,6 +26,7 @@
 #include "HIPGraphCapture.h"
 #include "AMDDeviceContext.h"
 #include "../GPUGraphComputeNodeBudget.h"
+#include "../GPUGraphKernelCensus.h"
 #include "../NativeParallelGraphBranch.h"
 #include "../NativeGraphDependencyReduction.h"
 #include "HIPGraphTimelineKernels.h"
@@ -986,6 +987,7 @@ namespace llaminar2
         }
         catch (const GPUGraphComputeNodeBudgetExceededError &)
         {
+            logRejectedGraphKernels(*this, "RejectedGraphKernel", std::string("backend=ROCm boundary=") + operation);
             reset();
             throw;
         }

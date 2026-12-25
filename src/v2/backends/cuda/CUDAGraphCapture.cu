@@ -34,6 +34,7 @@
 #include "CUDABackend.h"
 #include "../BackendManager.h"
 #include "../GPUGraphComputeNodeBudget.h"
+#include "../GPUGraphKernelCensus.h"
 #include "../NativeParallelGraphBranch.h"
 #include "../NativeGraphDependencyReduction.h"
 #include "../../utils/Logger.h"
@@ -2911,6 +2912,7 @@ namespace llaminar2
         }
         catch (const GPUGraphComputeNodeBudgetExceededError &)
         {
+            logRejectedGraphKernels(*this, "RejectedGraphKernel", std::string("backend=CUDA boundary=") + operation);
             if (timeline_recording_ && recording_role_ == RecordingRole::Fragment)
                 timeline_recording_->state = OrderedTimelineRecording::State::Failed;
             reset();
