@@ -266,6 +266,35 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
     // Exercise both dense physical domains and each original floating route
     // family. Floating Gate/Up includes a partial final warp-column stripe.
     const auto packedRuntime = originalRuntime;
+    // The same runtime as participant 0 of a two-way intermediate shard with `columns` local columns. A post that is prepared as
+    // LocalIntermediateShard traps on a runtime without this record. Pointer-free test image: serving binds the authenticated family.
+    const auto firstShardOf = [&](std::vector<DeviceMoELayerRuntime> image, int columns) {
+        struct FragmentRecord
+        {
+            llaminar2::MoEOverlayJointRouteTarget target;
+            std::uint32_t hidden, full, first, columns;
+        };
+        const FragmentRecord fragment{llaminar2::MoEOverlayJointRouteTarget::fromOriginalCohort(experts, 0, 0, 0),
+            unsigned(width), unsigned(2 * columns), 0u, unsigned(columns)};
+        auto &local = image.front();
+        local.intermediate_shard = std::bit_cast<llaminar2::DeviceMoEIntermediateShardBinding>(fragment);
+        local.participant_id = 0;
+        local.participant_count = 2;
+        auto &bank = local.banks[0];
+        for (int e = 0; e < experts; ++e)
+        {
+            bank.resident_participant_mask[e] = 0;
+            bank.overlay_route_participant[e] = fragment.target.cohortTarget();
+            auto &record = bank.experts[e];
+            record.owner_participant = -1;
+            record.projection_set = llaminar2::DeviceMoEProjectionSet::IntermediateShard;
+            using Flags = llaminar2::DeviceMoEExpertFlags;
+            record.flags = llaminar2::toMoEExpertFlags(Flags::Valid | Flags::Resident | Flags::LocalCompute);
+            EXPECT_EQ(llaminar2::selectMoEIntermediateShardRow(local.intermediate_shard, bank, e, 0).disposition,
+                llaminar2::MoEIntermediateShardRowDisposition::Local);
+        }
+        return image;
+    };
     struct RoutedCase
     {
         bool useQ8;

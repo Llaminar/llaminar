@@ -47,6 +47,7 @@ if (portable)
     reduced.terminal = HCWriteArgs{.hidden=width};
     reduced.routed.demand = llaminar2::MoEGroupedPlanDemand::None;
     const auto oraclePost = backend::PackedPrefillPostAttentionProgram::prepare(device, reduced, generation, reserve);
+    upload(runtime, firstShardOf(originalRuntime, floating ? floatIntermediate : intermediate));
     DeviceBuffer<int> visits(llaminar2::sampling_math::kDeviceGenerationControlCount);
     reduced.visit = {visits.data + GridVisit::offset(GridPhase::Prefill), 0, 1};
     const auto after = backend::PackedPrefillPostAttentionProgram::prepare(device, reduced, generation, reserve);

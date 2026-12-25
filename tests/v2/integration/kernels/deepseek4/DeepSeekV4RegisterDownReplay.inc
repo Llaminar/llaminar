@@ -3,34 +3,7 @@
 // identically zero in both encodings, selecting distinct physical owners.
 if (hopper && backend::prefillDecodedKVCompiled() && mxShape && width == 4096 && packed == &nativeFormat)
 {
-    auto fragmentRuntime = originalRuntime;
-    auto &local = fragmentRuntime.front();
-    // Pointer-free replay of the original TP0 half of an F-sharded family.
-    // Serving still binds the authenticated family, never this test record.
-    struct FragmentRecord
-    {
-        llaminar2::MoEOverlayJointRouteTarget target;
-        std::uint32_t hidden, full, first, columns;
-    };
-    const FragmentRecord fragment{llaminar2::MoEOverlayJointRouteTarget::fromOriginalCohort(experts, 0, 0, 0),
-        unsigned(width), unsigned(2 * intermediate), 0u, unsigned(intermediate)};
-    local.intermediate_shard = std::bit_cast<llaminar2::DeviceMoEIntermediateShardBinding>(fragment);
-    local.participant_id = 0;
-    local.participant_count = 2;
-    auto &bank = local.banks[0];
-    for (int e = 0; e < experts; ++e)
-    {
-        bank.resident_participant_mask[e] = 0;
-        bank.overlay_route_participant[e] = fragment.target.cohortTarget();
-        auto &record = bank.experts[e];
-        record.owner_participant = -1;
-        record.projection_set = llaminar2::DeviceMoEProjectionSet::IntermediateShard;
-        using Flags = llaminar2::DeviceMoEExpertFlags;
-        record.flags = llaminar2::toMoEExpertFlags(Flags::Valid | Flags::Resident | Flags::LocalCompute);
-        ASSERT_EQ(llaminar2::selectMoEIntermediateShardRow(local.intermediate_shard, bank, e, 0).disposition,
-            llaminar2::MoEIntermediateShardRowDisposition::Local);
-    }
-    upload(runtime, fragmentRuntime);
+    upload(runtime, firstShardOf(originalRuntime, intermediate));
     upload(residual, randomVector(residual.count, 8282u, 0.21875f));
     upload(demandWriter, std::vector<std::uint32_t>{history::makeHistogramWriterState(0, false)});
     constexpr int sharedWidth = 1024;
