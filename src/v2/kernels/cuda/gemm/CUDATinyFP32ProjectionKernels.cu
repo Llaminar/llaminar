@@ -428,21 +428,35 @@ namespace
      * without spills. Isolated on an H100 NVL, 129,280 x 4,096 BF16, 2/3/4/5/6 rows: 310/334/362/418/400 us. The six-column blocks below take
      * 998/1018/1064/1124/1083 us, because each of them loads every input row again. Measured on Hopper (sm_90) only, and the wide shapes spill in the
      * code for other architectures: those keep the blocks below.
+     * @tparam Joint Four rows of up to 8,192 values, the joint projection of a hyper-connected NextN step. Its few columns give every CTA only one round.
+     * Isolated, 4,096 x 8,192 BF16: 33 us, and 66 to 74 us with the six-column blocks below.
      */
-    template <int HeldRows>
+    template <int HeldRows, bool Joint = false>
     struct HeldRowsSchedule
     {
-        static_assert(HeldRows >= 2 && HeldRows <= 6);
-        static constexpr int columns = HeldRows == 2 ? 1 : HeldRows <= 4 ? 2 : HeldRows == 5 ? 4 : 3; ///< Per warp and round.
-        static constexpr int steps = HeldRows == 2 || HeldRows == 6 ? 4 : 2;                          ///< Stride-256 steps requested together.
-        static constexpr int residents = HeldRows == 2 ? 3 : HeldRows <= 4 ? 2 : 1;                   ///< CTAs per processor.
+        static_assert(HeldRows >= 2 && HeldRows <= 6 && (!Joint || HeldRows == 4));
+        static constexpr int columns = Joint ? 4 : HeldRows == 2 ? 1 : HeldRows <= 4 ? 2 : HeldRows == 5 ? 4 : 3; ///< Per warp and round.
+        static constexpr int steps = HeldRows == 2 || HeldRows == 6 ? 4 : 2;                                      ///< Stride-256 steps requested together.
+        static constexpr int residents = Joint ? 1 : HeldRows == 2 ? 3 : HeldRows <= 4 ? 2 : 1;                   ///< CTAs per processor.
         static constexpr int roundColumns = columns * TINY_PROJECTION_WARPS;
-        /** @return Whether @p n columns give every resident CTA several rounds and rows of @p k values split into whole batches of steps. */
+        /**
+         * @return Whether rows of @p k values split into whole batches of steps and @p n columns keep the resident CTAs busy: several rounds each, or for
+         * the joint projection one round for at least three quarters of the processors.
+         */
         static constexpr bool admits(int n, int k, int processors)
         {
+            if constexpr (Joint)
+                return k > TINY_PROJECTION_HELD_ROW && k <= 2 * TINY_PROJECTION_HELD_ROW && k % (steps * TINY_FP32_BLOCK) == 0 &&
+                    n / roundColumns >= processors * 3 / 4;
             return k > 0 && k <= TINY_PROJECTION_HELD_ROW && k % (steps * TINY_FP32_BLOCK) == 0 && n / (4 * roundColumns) >= residents * processors;
         }
         static constexpr int sharedBytes(int k) { return HeldRows * k * static_cast<int>(sizeof(float)); }
+        /** @return CTAs that have at least one of the @p n columns. */
+        static constexpr int blocks(int n, int processors)
+        {
+            const int rounds = (n + roundColumns - 1) / roundColumns;
+            return rounds < residents * processors ? rounds : residents * processors;
+        }
     };
 
     /**
@@ -451,15 +465,15 @@ namespace
      * A CTA copies all live rows once and then streams weights, column after column, without a new launch. Every weight is read once for all rows.
      * @tparam HeldRows Physical rows. @param row_range Device-owned live rows. Rows behind them are neither read nor written.
      */
-    template <int WeightDtype, bool HalfActivation, int HeldRows>
-    __global__ __launch_bounds__(TINY_FP32_BLOCK, HeldRowsSchedule<HeldRows>::residents)
+    template <int WeightDtype, bool HalfActivation, int HeldRows, bool Joint>
+    __global__ __launch_bounds__(TINY_FP32_BLOCK, HeldRowsSchedule<HeldRows, Joint>::residents)
     void floating_tiny_block_held_rows_projection_kernel(
         const float *const *d_A_array, const float *const *d_B_array,
         float *const *d_C_array, int N, int K,
         const __grid_constant__ llaminar2::FloatingProjectionPrefixRows row_range)
     {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
-        using Schedule = HeldRowsSchedule<HeldRows>;
+        using Schedule = HeldRowsSchedule<HeldRows, Joint>;
         constexpr int kColumns = Schedule::columns, kPairs = 4 * Schedule::steps;
         extern __shared__ __align__(16) float held[]; // [HeldRows][K]
         const int batch = static_cast<int>(blockIdx.z);
@@ -535,19 +549,19 @@ namespace
     }
 
     /** @return Whether the held-row schedule was submitted. A failed call stays in cudaGetLastError(), which every public bridge checks after the launch. */
-    template <int WeightDtype, bool HalfActivation, int HeldRows>
+    template <int WeightDtype, bool HalfActivation, int HeldRows, bool Joint = false>
     bool launch_held_rows(const float *const *a, const float *const *b, float *const *c, int n, int k, int batches, cudaStream_t stream,
                           llaminar2::FloatingProjectionPrefixRows row_range)
     {
-        using Schedule = HeldRowsSchedule<HeldRows>;
+        using Schedule = HeldRowsSchedule<HeldRows, Joint>;
         int device = 0;
         if (cudaGetDevice(&device) != cudaSuccess) return true;
         const auto &hardware = ::llaminar2::cudaHardwareMetadata().at(device);
         const int processors = hardware.sm_count;
         if (hardware.sm_major != 9 || hardware.sm_minor != 0 || !Schedule::admits(n, k, processors)) return false;
-        const auto kernel = floating_tiny_block_held_rows_projection_kernel<WeightDtype, HalfActivation, HeldRows>;
+        const auto kernel = floating_tiny_block_held_rows_projection_kernel<WeightDtype, HalfActivation, HeldRows, Joint>;
         if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Schedule::sharedBytes(k)) != cudaSuccess) return true;
-        kernel<<<dim3(Schedule::residents * processors, 1, batches), TINY_FP32_BLOCK, Schedule::sharedBytes(k), stream>>>(a, b, c, n, k, row_range);
+        kernel<<<dim3(Schedule::blocks(n, processors), 1, batches), TINY_FP32_BLOCK, Schedule::sharedBytes(k), stream>>>(a, b, c, n, k, row_range);
         return true;
     }
 
@@ -1210,10 +1224,11 @@ namespace
         {
             if constexpr (WeightDtype != TINY_PROJECTION_WEIGHT_FP32 && std::is_same_v<Rows, llaminar2::FloatingProjectionPrefixRows>)
             {
-                // Vocabulary heads of grouped decode rows: few rows, many columns.
+                // Vocabulary heads of grouped decode rows: few rows, many columns. Four long rows are the streams of a joint projection.
                 const auto held = [&]<int HeldRows>() {
                     return m == HeldRows && launch_held_rows<WeightDtype, HalfActivation, HeldRows>(a, b, c, n, k, batches, stream, row_range);
                 };
+                if (m == 4 && launch_held_rows<WeightDtype, HalfActivation, 4, true>(a, b, c, n, k, batches, stream, row_range)) return;
                 if (held.template operator()<2>() || held.template operator()<3>() || held.template operator()<4>() ||
                     held.template operator()<5>() || held.template operator()<6>()) return;
             }

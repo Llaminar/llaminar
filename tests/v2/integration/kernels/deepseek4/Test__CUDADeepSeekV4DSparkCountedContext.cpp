@@ -332,7 +332,7 @@ TEST(CUDADeepSeekV4DSparkCountedSuffixContract, BF16ProjectionMatchesHostChainsF
     constexpr int window = 24, capacity = 40, guard = 16;
     constexpr float poison = -16384.f;
     const auto random = [state = 0x9e3779b9u]() mutable { state ^= state << 13; state ^= state >> 17; state ^= state << 5; return state; };
-    for (const auto [n, k] : {std::pair{512, 4096}, std::pair{64, 12288}})
+    for (const auto [n, k] : {std::pair{512, 4096}, std::pair{64, 12288}, std::pair{40, 2560}}) // The last leaves a column tile and a segment partly filled.
     {
         SCOPED_TRACE(::testing::Message() << "N=" << n << " K=" << k);
         auto next = random;
@@ -369,7 +369,7 @@ TEST(CUDADeepSeekV4DSparkCountedSuffixContract, BF16ProjectionMatchesHostChainsF
         recordCUDADeepSeekV4DSparkCommittedBF16(source, {{weights.data(), matrix.size()}, {input.data(), rows.size()}, {output.data() + guard, expected.size()}, n, k}, stream);
         ASSERT_TRUE(graph.endCapture());
         ASSERT_TRUE(graph.instantiate());
-        for (const int count : {6, 0, 1, 8, 9, 24, 40, 5})
+        for (const int count : {6, 0, 1, 12, 13, 24, 40, 5})
         {
             SCOPED_TRACE(count);
             const std::vector<float> before(expected.size() + 2u * guard, poison);

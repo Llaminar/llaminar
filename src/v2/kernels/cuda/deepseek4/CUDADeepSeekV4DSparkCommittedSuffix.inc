@@ -107,7 +107,9 @@ __global__ __launch_bounds__(cuda_detail::kThreads) void packCommittedDSparkKVKe
 /** @brief Work of one counted BF16 projection. */
 struct CountedBF16Work
 {
-    static constexpr int kRows = 8, kColumns = 8, kChunk = 512; ///< Rows and columns of a block; reduction elements in shared memory at a time.
+    static constexpr int kRows = 12, kWarpColumns = 2, kColumns = kWarpColumns * cuda_detail::kThreads / 32; ///< Rows and columns of a block.
+    static constexpr int kChunk = 512, kSegment = 4 * kChunk; ///< Reduction elements requested together, and in shared memory at a time.
+    static constexpr int kSharedBytes = kRows * kSegment * static_cast<int>(sizeof(float));
     DSparkCommittedRows rows;
     const std::uint16_t *weights;
     const float *input;
@@ -123,7 +125,7 @@ __device__ __forceinline__ int liveRows(const DSparkCommittedRows &rows)
 }
 
 #if CUDART_VERSION >= 13000
-/** @brief Give the projection node one block per eight columns and eight live rows. */
+/** @brief Give the projection node one block per column tile and row tile that is live. */
 __global__ void prepareCommittedBF16Kernel(cudaGraphDeviceNode_t work, DSparkCommittedRows source, unsigned columnTiles)
 {
     const auto rows = static_cast<unsigned>(liveRows(source));
@@ -133,46 +135,64 @@ __global__ void prepareCommittedBF16Kernel(cudaGraphDeviceNode_t work, DSparkCom
 #endif
 
 /**
- * @brief Warp w computes column w of the tile. Lane l adds the elements l, l + 32, ... of the reduction in this order, then the lanes are joined
- * pairwise at distances 16, 8, 4, 2, 1.
+ * @brief Warp w computes the columns 2w and 2w + 1 of the tile. Lane l adds the elements l, l + 32, ... of the reduction in this order, then the lanes are
+ * joined pairwise at distances 16, 8, 4, 2, 1.
+ * @details Every block reads its input rows once for all of its columns. With eight columns and a chunk of 512 elements at a time, reading the rows again and
+ * again took most of the time. Isolated on an H100 NVL, 4,096 x 8,192, 4/8/12 rows: 41/59/80 us instead of 76/133/181 us, same bits.
  */
-__global__ __launch_bounds__(cuda_detail::kThreads) void projectCommittedBF16Kernel(const __grid_constant__ CountedBF16Work a)
+__global__ __launch_bounds__(cuda_detail::kThreads, 1) void projectCommittedBF16Kernel(const __grid_constant__ CountedBF16Work a)
 {
     using W = CountedBF16Work;
-    __shared__ float x[W::kRows][W::kChunk];
-    const int live = liveRows(a.rows), tiles = a.columns / W::kColumns;
+    constexpr int kSteps = W::kChunk / 32;
+    extern __shared__ __align__(16) float x[]; // [kRows][kSegment]
+    const int live = liveRows(a.rows), tiles = (a.columns + W::kColumns - 1) / W::kColumns;
     const int first = static_cast<int>(blockIdx.x) / tiles * W::kRows, rows = min(W::kRows, live - first);
-    const int column = static_cast<int>(blockIdx.x) % tiles * W::kColumns + static_cast<int>(threadIdx.x >> 5), lane = threadIdx.x & 31;
+    const int column = static_cast<int>(blockIdx.x) % tiles * W::kColumns + static_cast<int>(threadIdx.x >> 5) * W::kWarpColumns, lane = threadIdx.x & 31;
     if (rows <= 0) __trap();
-    const auto *const weights = a.weights + static_cast<std::size_t>(column) * a.reduction;
-    float sum[W::kRows] = {};
+    float sum[W::kWarpColumns][W::kRows] = {};
 #pragma unroll 1
-    for (int k = 0; k < a.reduction; k += W::kChunk)
+    for (int segment = 0; segment < a.reduction; segment += W::kSegment)
     {
-        // The weights of the chunk are requested before its input is staged. 16 elements per lane, neighbours 32 apart.
-        unsigned short w[W::kChunk / 32];
-#pragma unroll
-        for (int j = 0; j < W::kChunk / 32; ++j) w[j] = weights[k + 32 * j + lane];
-#pragma unroll 1
-        for (int cell = threadIdx.x; cell < rows * W::kChunk; cell += cuda_detail::kThreads)
-            x[cell / W::kChunk][cell % W::kChunk] = a.input[static_cast<std::size_t>(first + cell / W::kChunk) * a.reduction + k + cell % W::kChunk];
+        const int count = min(W::kSegment, a.reduction - segment);
         __syncthreads();
+#pragma unroll 1
+        for (int r = 0; r < rows; ++r)
+#pragma unroll 1
+            for (int k = threadIdx.x; k < count; k += cuda_detail::kThreads)
+                x[r * W::kSegment + k] = a.input[static_cast<std::size_t>(first + r) * a.reduction + segment + k];
+        __syncthreads();
+#pragma unroll 1
+        for (int k = 0; k < count; k += W::kChunk)
+        {
+            unsigned short w[W::kWarpColumns][kSteps];
+#pragma unroll
+            for (int j = 0; j < kSteps; ++j)
+#pragma unroll
+                for (int n = 0; n < W::kWarpColumns; ++n) // Behind the last column a warp reads that column again and does not publish it.
+                    w[n][j] = a.weights[static_cast<std::size_t>(min(column + n, a.columns - 1)) * a.reduction + segment + k + 32 * j + lane];
+#pragma unroll
+            for (int r = 0; r < W::kRows; ++r)
+                if (r < rows)
+#pragma unroll
+                    for (int j = 0; j < kSteps; ++j)
+                    {
+                        const float v = x[r * W::kSegment + k + 32 * j + lane];
+#pragma unroll
+                        for (int n = 0; n < W::kWarpColumns; ++n) sum[n][r] = __fmaf_rn(v, __uint_as_float(static_cast<unsigned>(w[n][j]) << 16), sum[n][r]);
+                    }
+        }
+    }
+#pragma unroll
+    for (int n = 0; n < W::kWarpColumns; ++n)
 #pragma unroll
         for (int r = 0; r < W::kRows; ++r)
             if (r < rows)
+            {
+                float total = sum[n][r];
 #pragma unroll
-                for (int j = 0; j < W::kChunk / 32; ++j) sum[r] = __fmaf_rn(x[r][32 * j + lane], __uint_as_float(static_cast<unsigned>(w[j]) << 16), sum[r]);
-        __syncthreads();
-    }
-#pragma unroll
-    for (int r = 0; r < W::kRows; ++r)
-        if (r < rows)
-        {
-            float total = sum[r];
-#pragma unroll
-            for (int distance = 16; distance; distance >>= 1) total = __fadd_rn(total, __shfl_down_sync(0xffffffffu, total, distance));
-            if (!lane) a.output[static_cast<std::size_t>(first + r) * a.columns + column] = total;
-        }
+                for (int distance = 16; distance; distance >>= 1) total = __fadd_rn(total, __shfl_down_sync(0xffffffffu, total, distance));
+                if (!lane && column + n < a.columns) a.output[static_cast<std::size_t>(first + r) * a.columns + column + n] = total;
+            }
 }
 
 /** @return Exact overflow-checked native address interval for a cold span. */
@@ -277,7 +297,7 @@ void recordCUDADeepSeekV4DSparkCommittedBF16(DSparkCommittedRows rows, const DSp
     using W = CountedBF16Work;
     if (rows.capacity <= 0 || rows.pitch <= 0) throw std::invalid_argument("DeepSeek-V4 DSpark committed BF16 projection needs bounded rows");
     const auto pitch = static_cast<std::size_t>(rows.pitch);
-    if (p.columns <= 0 || p.columns % W::kColumns || p.reduction <= 0 || p.reduction % W::kChunk ||
+    if (p.columns <= 0 || p.reduction <= 0 || p.reduction % W::kChunk ||
         p.weights.size() != static_cast<std::size_t>(p.columns) * p.reduction || p.input.size() != pitch * p.reduction || p.output.size() != pitch * p.columns)
         throw std::invalid_argument("DeepSeek-V4 DSpark committed BF16 projection has another shape or incomplete operands");
     requireDisjoint(interval(p.output.data(), p.output.size_bytes(), alignof(float)),
@@ -286,7 +306,7 @@ void recordCUDADeepSeekV4DSparkCommittedBF16(DSparkCommittedRows rows, const DSp
     const auto native = cuda_detail::explicitStream(stream);
 #if CUDART_VERSION >= 13000
     CountedBF16Work args{rows, p.weights.data(), p.input.data(), p.output.data(), p.columns, p.reduction};
-    auto columnTiles = static_cast<unsigned>(p.columns / W::kColumns);
+    auto columnTiles = static_cast<unsigned>((p.columns + W::kColumns - 1) / W::kColumns);
     cudaGraphDeviceNode_t workNode{};
     void *controlArgs[]{&workNode, &rows, &columnTiles};
     void *workArgs[]{&args};
@@ -299,7 +319,10 @@ void recordCUDADeepSeekV4DSparkCommittedBF16(DSparkCommittedRows rows, const DSp
     work.gridDim = dim3(1); // The controller sets the real nonempty grid before execution.
     work.blockDim = dim3(cuda_detail::kThreads);
     work.kernelParams = workArgs;
-    if (const auto status = appendCUDADeferredKernelLaunch(native, control, std::size(controlArgs), work); status != cudaSuccess)
+    work.sharedMemBytes = W::kSharedBytes;
+    auto status = cudaFuncSetAttribute(projectCommittedBF16Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, W::kSharedBytes);
+    if (status == cudaSuccess) status = appendCUDADeferredKernelLaunch(native, control, std::size(controlArgs), work);
+    if (status != cudaSuccess)
         throw std::runtime_error(std::string("DeepSeek-V4 DSpark committed BF16 projection could not be recorded: ") + cudaGetErrorString(status));
 #else
     (void)native;

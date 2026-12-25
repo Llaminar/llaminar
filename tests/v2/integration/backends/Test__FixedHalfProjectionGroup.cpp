@@ -352,7 +352,7 @@ TEST(HeldRowProjection, CUDA)
 /**
  * @test Two to six rows that share one read of a vocabulary matrix equal the original one-column kernel, row by row and bit for bit.
  *
- * The matrix is wide enough for the held-row schedule on every Hopper device, with a partly filled last round. Other devices keep their kernel and must give the same bits. Weights start on a 4-byte boundary and
+ * The matrix is wide enough for the held-row schedule on every Hopper device, with a partly filled last round. Rows of 8,192 values use it for four rows only. Other devices keep their kernel and must give the same bits. Weights start on a 4-byte boundary and
  * two bytes behind it. One launch has a device-owned live count below its physical rows: the rows behind it must stay untouched.
  */
 TEST(HeldRowsProjection, CUDA)
@@ -368,7 +368,7 @@ TEST(HeldRowsProjection, CUDA)
         constexpr int most = 6, n = 25013;
         const auto bits = [](float v) { return std::bit_cast<uint32_t>(v); };
         for (const int encoding : {0, 1}) // FP16, BF16
-            for (const int k : {1024, 4096})
+            for (const int k : {1024, 4096, 8192})
             {
                 std::vector<uint16_t> words(size_t(n) * k + 2);
                 for (size_t i = 0; i < words.size(); ++i)
@@ -411,6 +411,7 @@ TEST(HeldRowsProjection, CUDA)
                     for (int m = 2; m <= most; ++m)
                         for (const int live : {m, m - 1, 0})
                         {
+                            if (k == 8192 && m != 4) continue;
                             SCOPED_TRACE(::testing::Message() << "encoding=" << encoding << " K=" << k << " shift=" << shift << " rows=" << m << " live=" << live);
                             const auto range = DeviceRowRange::deviceCounted(m, static_cast<const int32_t *>(count->gpu_data_ptr()));
                             requireHalf(backend->hostToDevice(count->gpu_data_ptr(), &live, sizeof(live), device.ordinal, stream) &&
