@@ -27,20 +27,24 @@ public:
         const DeepSeekV4DrafterManifest &manifest, DeviceId device, int supportStride);
     /** @return Original serial scratch, before physical materialization. */
     [[nodiscard]] static WorkspaceRequirements quoteWorkspace(const DeepSeekV4DrafterManifest &manifest);
-    /** @brief Bind the original prepared pair and GPU-resident anchor with no host proposal state. */
+    /**
+     * @brief Bind the original prepared pair and GPU-resident anchor with no host proposal state.
+     * @param proposals Rows to compute, at most the draft block. The recurrence goes forward only, so later rows change nothing in front of them.
+     */
     [[nodiscard]] static std::unique_ptr<IComputeStage> makeGreedy(
-        std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, BufferArena &arena);
+        std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, BufferArena &arena, int proposals);
     /** @return Whether the participants of a split drafter can share the vocabulary: BF16 head and floating bias. Other formats keep whole ones on every card. */
     [[nodiscard]] static bool sharesVocabulary(const DeepSeekV4PreparedDrafter &owner, const ITensorGemm &head);
     /**
      * @brief The vocabulary head and makeGreedy() as one stage in which every participant computes its own columns.
+     * @param proposals Rows to compute, see makeGreedy().
      * @param head Prepared vocabulary matrix of the target. @p owner keeps its store alive.
      * @param sum Endpoint of the communicator that also joins the halves of the draft layers.
      */
     [[nodiscard]] static std::unique_ptr<IComputeStage> makeSharedGreedy(
-        std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, BufferArena &arena, const ITensorGemm &head, const InlineSum &sum);
+        std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, BufferArena &arena, int proposals, const ITensorGemm &head, const InlineSum &sum);
 private:
     struct Shared;
-    [[nodiscard]] static std::unique_ptr<IComputeStage> make(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, BufferArena &arena, const Shared *shared);
+    [[nodiscard]] static std::unique_ptr<IComputeStage> make(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, BufferArena &arena, int proposals, const Shared *shared);
 };
 } // namespace llaminar2::deepseek4

@@ -88,7 +88,7 @@ void DeepSeekV4DSparkCUDAGeneration::build(void *stream, const std::function<voi
     const bool nextn = sidecar_->manifest().method() == DrafterMethod::LearnedNextN;
     const DraftTensorParallel split{dynamic_cast<ILocalTPContext *>(graph_.config().tp_ctx), graph_.config().tp_device_idx};
     draft_ = nextn ? NextNCUDAGraph::buildProposals(sidecar_, *targetWeights_, arena_, cache_, blockRows_, split)
-                   : DSparkCUDADraftGraph::buildGreedy(sidecar_, *targetWeights_, arena_, cache_, split);
+                   : DSparkCUDADraftGraph::buildGreedy(sidecar_, *targetWeights_, arena_, cache_, std::max(1, width_ - 1), split);
     // Exact target family: one retained leaf per verifier width, sharing the original arena.
     // The original target already sealed its paired HC tape; the verifier borrows it.
     verifierBuilder_ = graph_.makeCUDAExactVerifier(arena_, verifier_);

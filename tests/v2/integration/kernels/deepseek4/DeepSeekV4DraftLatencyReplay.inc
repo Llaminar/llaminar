@@ -291,7 +291,7 @@ TEST_F(DeepSeekV4CUDAKernels, DSparkSharedVocabularyReplay)
     {
         DeviceBuffer<float> logits{rows * vocab}, bias{vocab}, conf{rows}, probability{rows};
         DeviceBuffer<int> support{rows}, proposal{rows};
-    } whole, own;
+    } whole, own, fewer;
     const auto states = randomVector(h.count, 401), noise = randomVector(head.count, 402, 0.02f), bias = randomVector(w2.count, 403, 0.02f);
     upload(h, states);
     upload(w1, randomVector(w1.count, 404));
@@ -300,13 +300,13 @@ TEST_F(DeepSeekV4CUDAKernels, DSparkSharedVocabularyReplay)
     std::vector<std::uint16_t> biasWords(w2.count);
     std::ranges::transform(bias, biasWords.begin(), half);
     // Head projection of rows [2, hidden] on the columns [first, first + count), dense, then the program.
-    const auto run = [&](Results &to, int first, int count, const llaminar2::PeerPushBinding &peer) {
+    const auto run = [&](Results &to, int first, int count, const llaminar2::PeerPushBinding &peer, int proposals) {
         for (auto *f : {&to.logits, &to.bias, &to.conf, &to.probability}) upload(*f, std::vector<float>(f->count, poison));
         for (auto *i : {&to.support, &to.proposal}) upload(*i, std::vector<int>(i->count, -5));
         const bool shared = peer.endpoints != nullptr;
         const auto program = CUDADSparkGreedyMarkovProgram::prepare(device, {
             .rows = {vocab, hidden, rank, h.data, embedding.data, to.bias.data, to.logits.data, confInput.data, confWeight.data, WeightFormat::FP32, to.conf.data},
-            .blockRows = rows, .vocab = vocab, .anchor = anchor.data, .inputWeights = w1.data, .biasWeights = Projection{Projection::Encoding::BF16, w2.data, vocab, rank},
+            .blockRows = proposals, .vocab = vocab, .anchor = anchor.data, .inputWeights = w1.data, .biasWeights = Projection{Projection::Encoding::BF16, w2.data, vocab, rank},
             .partialIds = {partialId.data, partials}, .partialValues = {partial.data, partials}, .supportStride = 1, .support = to.support.data,
             .probability = to.probability.data, .proposal = to.proposal.data, .firstColumn = shared ? first : 0, .columns = shared ? count : 0, .peer = peer}, 7u);
         llaminar2::CUDAGraphCapture graph(stream_, ordinal);
@@ -314,7 +314,7 @@ TEST_F(DeepSeekV4CUDAKernels, DSparkSharedVocabularyReplay)
         const float *x[]{h.data}, *w[]{reinterpret_cast<const float *>(head.data + std::size_t(first) * hidden)};
         float *y[]{to.logits.data};
         ASSERT_TRUE(cudaFp32_stage_batched_projection_pointers(a.data, b.data, c.data, x, w, y, 1, ordinal, stream_));
-        ASSERT_TRUE(cudaFp32x16_tiny_batched_projection(a.data, b.data, c.data, rows, count, hidden, 1, 1, ordinal, stream_, nullptr, nullptr));
+        ASSERT_TRUE(cudaFp32x16_tiny_batched_projection(a.data, b.data, c.data, proposals, count, hidden, 1, 1, ordinal, stream_, nullptr, nullptr));
         program.record(stream_, 7u);
         ASSERT_TRUE(graph.endCapture());
         ASSERT_TRUE(graph.instantiate());
@@ -333,9 +333,20 @@ TEST_F(DeepSeekV4CUDAKernels, DSparkSharedVocabularyReplay)
         }
         upload(head, words);
         upload(w2, biased);
-        ASSERT_NO_FATAL_FAILURE(run(whole, 0, vocab, {}));
+        ASSERT_NO_FATAL_FAILURE(run(whole, 0, vocab, {}, rows));
         const auto all = download(whole.logits), allBias = download(whole.bias);
         ASSERT_EQ(download(whole.proposal), std::vector<int>(rows, best.front()));
+        // A drafter whose last rows cannot be verified computes fewer proposals. The first ones keep their bits, and nothing else is written.
+        ASSERT_NO_FATAL_FAILURE(run(fewer, 0, vocab, {}, 1));
+        const auto expectPrefix = [](const auto &shorter, const auto &longer, std::size_t live, auto untouched) {
+            EXPECT_EQ(std::memcmp(shorter.data(), longer.data(), live * sizeof(shorter[0])), 0);
+            EXPECT_TRUE(std::all_of(shorter.begin() + std::ptrdiff_t(live), shorter.end(), [&](auto v) { return v == untouched; }));
+        };
+        expectPrefix(download(fewer.logits), all, vocab, poison);
+        expectPrefix(download(fewer.conf), download(whole.conf), 1, poison);
+        expectPrefix(download(fewer.probability), download(whole.probability), 1, poison);
+        expectPrefix(download(fewer.proposal), download(whole.proposal), 1, -5);
+        expectPrefix(download(fewer.support), download(whole.support), 1, -5);
         for (const int side : {0, 1})
         {
             SCOPED_TRACE(side);
@@ -352,7 +363,7 @@ TEST_F(DeepSeekV4CUDAKernels, DSparkSharedVocabularyReplay)
             }
             peer.deliver(champion[0]);
             peer.deliverNext(champion[1]);
-            ASSERT_NO_FATAL_FAILURE(run(own, first, count, peer.binding()));
+            ASSERT_NO_FATAL_FAILURE(run(own, first, count, peer.binding(), rows));
             const auto got = download(own.logits), gotBias = download(own.bias);
             for (int row = 0; row < rows; ++row)
                 EXPECT_EQ(std::memcmp(got.data() + row * count, all.data() + row * vocab + first, std::size_t(count) * sizeof(float)), 0) << "row " << row;

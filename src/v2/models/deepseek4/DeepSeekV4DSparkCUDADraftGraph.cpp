@@ -71,7 +71,7 @@ std::vector<GraphArenaStorageEntry> DSparkCUDADraftGraph::declareActivations(
 }
 
 ComputeGraph DSparkCUDADraftGraph::buildGreedy(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
-    const FrozenModelWeightSet &target, BufferArena &arena, const IKVCache &cache, DraftTensorParallel split)
+    const FrozenModelWeightSet &target, BufferArena &arena, const IKVCache &cache, const int proposals, DraftTensorParallel split)
 {
     verify(owner && owner->device().is_cuda() && arena.isAllocated(), "missing materialized original CUDA pair");
     const auto device = owner->device();
@@ -147,15 +147,15 @@ ComputeGraph DSparkCUDADraftGraph::buildGreedy(std::shared_ptr<const DeepSeekV4P
             .mixed = f(B::DSPARK_HEAD_RAW), .output = norm, .post = std::nullopt, .comb = std::nullopt}}));
     if (auto *const matrix = store.gemmKernel(*head->prepared); halves && DSparkCUDAMarkovStage::sharesVocabulary(*owner, *matrix))
     {
-        append("dspark.head.markov", DSparkCUDAMarkovStage::makeSharedGreedy(owner, arena, *matrix, InlineSum::between(*split.communicator, split.participant)));
+        append("dspark.head.markov", DSparkCUDAMarkovStage::makeSharedGreedy(owner, arena, proposals, *matrix, InlineSum::between(*split.communicator, split.participant)));
         graph.setTerminalNode(previous);
         return graph;
     }
     append("dspark.head.target_lm", std::make_unique<DraftVocabularyStage>(GEMMStage::Params{
         .device_id = device, .A = norm.tensor, .B = head->tensor, .C = f(B::DSPARK_LOGITS).tensor,
-        .m = rows, .n = g.vocab, .k = hidden, .a_buffer_id = B::DSPARK_NORMALIZED, .c_buffer_id = B::DSPARK_LOGITS,
+        .m = proposals, .n = g.vocab, .k = hidden, .a_buffer_id = B::DSPARK_NORMALIZED, .c_buffer_id = B::DSPARK_LOGITS,
         .prepared_ref = head->prepared, .prepared_store = &store}, owner, head->tensor_owner));
-    append("dspark.head.markov", DSparkCUDAMarkovStage::makeGreedy(owner, arena));
+    append("dspark.head.markov", DSparkCUDAMarkovStage::makeGreedy(owner, arena, proposals));
     graph.setTerminalNode(previous);
     return graph;
 }
