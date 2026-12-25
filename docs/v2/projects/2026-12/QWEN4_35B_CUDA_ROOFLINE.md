@@ -68,3 +68,33 @@ Calibrated from [`QFN_CUDA_SM86_ROOFLINE.md`](QFN_CUDA_SM86_ROOFLINE.md) (`82 SM
 - **`ProductionTestPreflight` CUDA Replay Suites**: `V2_Integration_CUDARetainedPrefillGDNQSAReplay` + `V2_Integration_CUDAGroupedVerifierHCFFNRooflineReplay` (expanded with `ShardQ6`, `ShardQ3X` `sh_bps=2`, `ShardIQ3S` `hc_up=Q6_K` at Qwen4-35B geometry) **`2/2 PASS`** (`0-ULP` `memcmp == 0`).
 - **Planning Unit Tests**: `v2_test_memory_planner` (`RankMemoryPlanInputs.*:Test__MemoryPlanner.CapturedServing*`, including new `SingleGPUCUDAPersistentMegakernelBOMForQwen4Exp`) **`43/43 PASS`**.
 - **Static & TU Policies**: **`48/48` script-based `StaticAnalysis|SourcePolicy` tests PASS** (`NoDefaultStreamInGPUCode`, `TULineLimitPolicy`, `GPUBlockingSynchronizationPolicy`, `GeneralCompatDispatchWarningsPolicy`, `HeaderBloatHygienePolicy`, `NativeStoragePreparationSourcePolicy`); all edited TUs strictly `< 7,000` lines.
+
+## 7. All-23 Unsloth Quant Sweep (`R5a–c`, `46/46` Cells) & 10-Stage OpenCode Signoff
+
+- **Remediation (`7c8259130` + `0cde84485`, `0 B` spills `sm_80;86;89;90`, unmodified `.text` budgets):** Fixed P0 `hd_slots3` OOB write-write race in `CUDAGroupedVerifierQSA` and Phase 1c cross-CTA RAW race (`33/33` 10-reset stress PASS), added `FloatMixed` megakernels (`UD-Q8_K_XL` `2×CUDA` **`5.10×` PF `920 → 4,711 t/s`, `M1=144.4`, `MTP=169.8`, `GC=0`**) + 2-CTA/SM `GeneralCompat` (`2.26–2.78×` PF across `IQ1`/`IQ2`/`Q2_K_XL`/`IQ3_XXS`), unlocked **`1×CUDA` `UD-IQ4_XS` (`29.8 GiB`, `2,767/110.0/139.8`)**, and added `Test__CUDAFloatMixedAndCompatReplay` (`4/4` PASS) + `PredictorGlobalBindings` (`14/14` PASS).
+- **`1×CUDA 24 GB` (`23/23`):** `11/11` ADMIT (`0/64, rst=T`, `UD-IQ1_S` `1,623/95.9` through `UD-Q3_K_XL` `4,943/158.2` & `UD-IQ4_XS` `2,767/110.0`) + `12` clean PMA VRAM rejects (`UD-IQ4_NL`–`BF16`).
+- **`2×CUDA TP=2` (`23/23`):** `22/22` ADMIT (`0/64, rst=T`, `UD-IQ1_S` `2,213/131.8` through `Q8_0` `6,399/194.1` & `UD-Q8_K_XL` `4,711/144.4/169.8`) + `BF16` (`105.1 GiB`) clean PMA reject.
+- **10-Stage OpenCode Stress (`64K`, `protocol=PASS`, `task=PASS`, `78/78` webapp checks, `0` errors):** `2×CUDA TP=2` `Q8_0` (`125` reqs / `147` tools / `863s`, KLD PF `1.991e-2` / DC `1.497e-2`); `1×CUDA 24G` `UD-Q3_K_XL` (`134` reqs / `180` tools / `1,457s`, KLD PF `1.444e-2` / DC `9.419e-3`).
+
+```json roofline-scorecard
+{
+  "model": "Qwen4-35B-A3B",
+  "topology": "2xCUDA TP=2 (RTX 3090)",
+  "denominator_type": "strict_hardware",
+  "punted_blockers": [],
+  "quants": [
+    {
+      "quant": "Q8_0",
+      "prefill": {"off": {"measured_tps": 6564.8, "strict_hardware_roof_tps": 6838.0}},
+      "decode_m1": {"cold": {"measured_tps": 192.6, "strict_hardware_roof_tps": 213.5}},
+      "dynamic_mtp": {
+        "prose": {"measured_tps": 264.0, "ref_m1_tps": 192.6, "parity_diffs": 0},
+        "code": {"measured_tps": 821.8, "ref_m1_tps": 192.7, "parity_diffs": 0}
+      },
+      "scaling_64k": {"prefill_retention_pct": 98.8},
+      "kld": {"passed": true, "reset_byte_equal": true}
+    }
+  ],
+  "opencode": {"protocol": "PASS", "task": "PASS", "phases_passed": 10, "phases_total": 10}
+}
+```

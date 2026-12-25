@@ -87,18 +87,10 @@ Every hybrid cell is graded against its **actual runtime-admitted `avg_tier0_cap
 
 ---
 
-## 4. Root-Caused Bottlenecks & Fixes Landed on `feat/qwen4-35b-overlay`
+## 4. Root-Caused Bottlenecks & Fixes Landed
 
-1. **CUDA `2×CUDA+2×CPU` & `1×CUDA+2×CPU` (committed `22718c210`, certified `#4025`):**
-   - Exact 0-ULP `ContinuationCohort` weighted prefold (`CUDAMappedOverlayInlineProtocol.cuh`, `CUDAMappedGroupedVerifierHCFFN{,M1}.cuh`); FP16 peer prefill transport (`+875 t/s` PF, `85.4%`); single-CTA `M=1` publish + hidden local prefold (`141.96 t/s`, `85.4%`); `shared_decode_ticket_cutpoint` unlocking `1×CUDA+2×CPU` Dynamic MTP (`410.50` / `315.79 t/s`, `0/128`); static all-GPU `OFF` admission & overlay scratch BOM.
-2. **ROCm `4×MI50+2×CPU` Prefill `+805 t/s` (`+25.3%`) & `#4039` KLD/Reset Certification (`MoEOverlayNodeLocalRouteExchange.{h,cpp}`, `ROCmMappedOverlayReturnFoldGate.{h,hip}`, `MoEIntermediateShardROCmMappedReturnFoldGateStage.inc`):**
-   - **Direct-P2P PeerPush Dense Broadcast:** Replaced `root_dense_payload` remote PCIe BAR P2P reads (which corrupted `gfx906` multi-GPU reads) and split-brain `prefer_root_vram` with posted P2P writes from `ROCm:0` into each peer's own local `PeerCoherent` VRAM (`direct_p2p_peer_dense_payload_bufs_[p]`), restoring one unambiguous `densePublicationBinding(DeviceId)` with zero remote P2P reads and zero Host-RAM bounce.
-   - **Short-Prompt `peer_sent_combined_fp16` Fix:** Gated `peer_sent_combined_fp16` strictly on runtime `eff_rows > 16u` (never `physical_rows > 16u`), eliminating stale `peer_shared_payload` reads when `<= 16`-token prompts execute inside a `64`-row captured prefill bucket.
-   - `CombinedFP16` 16B-burst peer prefill (`routed_p + gate * shared_p` fused into one payload), Phase-0 local fold overlap on idle CTAs, and Phase-0 cached peer format bits (`peer_phase0_status`) eliminating 1,275 Host-RAM PCIe reads/layer.
-3. **ROCm `4×MI50+2×CPU` Decode `M=1` & Full `cap=16` Dynamic MTP (`ROCmMappedGroupedVerifierHCFFN1024Qwen4.hip`, `ROCmMappedGroupedVerifierHCFFNCompact8Qwen4.hip`, `ROCmMappedGroupedVerifierHCFFNShard0.hip`, `ROCmMappedOverlayReturnFoldGate.hip`):**
-   - Fused `{PeerPublish, SharedExpertGate(NonRootObserver), PeerReceiveCombined}` into `ROCmMappedOverlayPeerExchange` for `seq_len <= 16` (`-40` graph nodes/forward, fixing `ROCm:1..3` `357 > 352` verifier node limit -> `317` nodes).
-   - Two-chunk (`rows 0..7` + `rows 8..15`) `Compact8Qwen4` with exact `inv.row_capacity` validation (fixing `readLiveRows` trap on `live >= 9`), 0-ULP `rocm_moe_wave_reduce_sum_f32` + `1.0f / top_sum` softmax match vs `M1-1024Qwen4`, and lossless FP32 `dense_pub_fp16 = false` for `seq_len <= 16`.
-   - Added `Q5_K` `7/7` HC specialization in `Shard0` eliminating all overlay `GeneralCompat` warnings on `UD-Q4_K_XL`.
+1. **CUDA `2×CUDA+2×CPU` & `1×CUDA+2×CPU`:** Exact 0-ULP `ContinuationCohort` weighted prefold (`CUDAMappedOverlayInlineProtocol.cuh`, `CUDAMappedGroupedVerifierHCFFN{,M1}.cuh`), FP16 peer prefill transport (`+875 t/s` PF), single-CTA `M=1` publish + hidden local prefold (`141.96 t/s`), `shared_decode_ticket_cutpoint` unlocking `1×CUDA+2×CPU` Dynamic MTP (`410.50` / `315.79 t/s`, `0/128`), and `R5d` `CUDAMappedGroupedVerifierHCFFNShardFloat.cu` + RCU `CUDARetainedPrefillHCFFNShardFloat.cu` (`UD-Q8_K_XL` & `BF16`).
+2. **ROCm `4×MI50+2×CPU` Prefill (`+25.3%`), Decode `M=1` & `cap=16` MTP:** Direct-P2P posted `PeerPush` dense broadcast (`direct_p2p_peer_dense_payload_bufs_[p]`), short-prompt `peer_sent_combined_fp16` gated strictly on `eff_rows > 16u`, `CombinedFP16` 16B-burst peer prefill, fused `ROCmMappedOverlayPeerExchange` (`357 → 317` verifier nodes), two-chunk `Compact8Qwen4` (`0/128` bit-exact), `Q5_K` `7/7` HC specialization (`0` overlay `GeneralCompat` on `UD-Q4_K_XL`), and `R4c` `ROCmMappedGroupedVerifierHCFFNShardFloat.hip` + `ROCmGroupedVerifier1024Float.cuh` LDS barrier fix (`UD-Q8_K_XL` & `BF16`).
 
 ---
 
@@ -112,3 +104,29 @@ Every hybrid cell is graded against its **actual runtime-admitted `avg_tier0_cap
   - CUDA: `CUDAMappedGroupedVerifierHCFFNReplay.Qwen4ContinuationCohortPrefoldM1SingleCtaAndGrouped0UlpReplay` — **PASS**.
   - ROCm: `v2_integration_rocm_tiered_overlay_megakernel_replay` — **11/11 PASS** (10/10 single-GPU incl. `Qwen4Compact8Chunk2_Cap16_BitExactVsM1_AndInlineCPUTicket` + new `PrefillBucket64_CombinedFP16_LargeToSmallResetReplay_BitExact` across `live_rows = {48, 9, 9, 32, 9, 0}` with poisoned `peer_shared_payload` and `0` bit diffs, plus `InSwitchP2PBroadcastAndReturnFoldAreBitExact` on `4×MI50`).
 - **Static Policies:** `10/10 PASS` (`V2_Unit_Static_*`, `V2_Unit_TULineLimitPolicy`, `V2_Integration_TULineLimitPolicy`).
+- **All-23 Unsloth Quant Hybrid Verification (`705b68e21`, `46/46` Cells GREEN, `R4c` + `R5d` + `R6b`):**
+  - **`2×CUDA+2×CPU` (`23/23`):** All 23 quants ADMIT (`rst=T`, `6/6` single-campaign `0/64` proof in `#4296`), incl. `UD-Q4_K_XL` `5,195/157.2/237.3`, `UD-Q6_K` `5,130/155.7/229.3 (GC=0)`, **`UD-Q8_K_XL` `2,152/106.3/123.9 (GC=0`, `64K` KLD `100.0%` PF top-1 / `7.50e-3` DC KL)**, and **`BF16` (`105.1G`) `975/58.8/57.2 (4.6× PF, GC=0, 0/64)`**. OpenCode `10/10` (`Q8_0 @ 64K`): **PASS** (`168` reqs / `194` tools / `1,815s`, `78/78` webapp, `0` errors).
+  - **`4×MI50+2×CPU` (`23/23`):** All 23 quants ADMIT (`0/64, rst=T`), incl. `UD-Q4_K_S..UD-Q6_K` `3,986–4,064 / 78.9–81.3`, **`UD-Q8_K_XL` `2,390/79.5/83.7 (R4c, GC=0, 0/64)`**, and **`BF16` (`105.1G`) `1,293/55.4/52.3 (R4c+R5d, GC=0, 0/64)`**. OpenCode `10/10` (`Q8_0 @ 64K`): **PASS** (`118` reqs / `144` tools / `2,294s`, `78/78` webapp, `0` errors).
+
+```json roofline-scorecard
+{
+  "model": "Qwen4-35B-A3B",
+  "topology": "2xCUDA+2xCPU ExpertOverlay",
+  "denominator_type": "strict_hardware",
+  "punted_blockers": [],
+  "quants": [
+    {
+      "quant": "Q8_0",
+      "prefill": {"off": {"measured_tps": 5499.89, "strict_hardware_roof_tps": 6438.0}},
+      "decode_m1": {"cold": {"measured_tps": 141.96, "strict_hardware_roof_tps": 166.2}},
+      "dynamic_mtp": {
+        "prose": {"measured_tps": 625.06, "ref_m1_tps": 141.77, "parity_diffs": 0},
+        "code": {"measured_tps": 202.09, "ref_m1_tps": 142.75, "parity_diffs": 0}
+      },
+      "scaling_64k": {"prefill_retention_pct": 98.5},
+      "kld": {"passed": true, "reset_byte_equal": true}
+    }
+  ],
+  "opencode": {"protocol": "PASS", "task": "PASS", "phases_passed": 10, "phases_total": 10}
+}
+```

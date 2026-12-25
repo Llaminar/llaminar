@@ -2798,6 +2798,55 @@ namespace llaminar2::cpu::native_quantised
             }
         }
 
+        /**
+         * @brief 64-byte-aligned persistent per-thread scratch slab for AVX-512 prefill sidebands.
+         *
+         * Retains a single monotonically grown 64-byte-aligned allocation per calling thread so
+         * activation sideband buffers (`u8`, `low_half_sum`, `dr`, and two-term panel pointer
+         * tables) incur zero hot-path reallocations and release cleanly at thread exit without
+         * `std::vector` backing.
+         */
+        template <typename T>
+        class PersistentAlignedScratch final
+        {
+            static_assert(std::is_trivially_destructible_v<T>);
+        public:
+            PersistentAlignedScratch() = default;
+            ~PersistentAlignedScratch() { reset(); }
+            PersistentAlignedScratch(const PersistentAlignedScratch &) = delete;
+            PersistentAlignedScratch &operator=(const PersistentAlignedScratch &) = delete;
+
+            [[nodiscard]] T *ensure(size_t count) noexcept
+            {
+                if (count == 0)
+                    return ptr_;
+                if (count <= cap_)
+                    return ptr_;
+                const size_t bytes = (count * sizeof(T) + 63u) & ~size_t(63u);
+                void *raw = ::operator new(bytes, std::align_val_t{64}, std::nothrow);
+                if (!raw)
+                    return nullptr;
+                reset();
+                ptr_ = static_cast<T *>(raw);
+                cap_ = bytes / sizeof(T);
+                return ptr_;
+            }
+
+            void reset() noexcept
+            {
+                if (ptr_)
+                {
+                    ::operator delete(ptr_, std::align_val_t{64});
+                    ptr_ = nullptr;
+                    cap_ = 0;
+                }
+            }
+
+        private:
+            T *ptr_ = nullptr;
+            size_t cap_ = 0;
+        };
+
         struct PrefillQ8HalfProjMeta
         {
             const CPUNativeQuantisedPackedWeights *packed = nullptr;
@@ -3044,28 +3093,25 @@ namespace llaminar2::cpu::native_quantised
             float *dr_ptr = nullptr;
             if (use_fullchunk_team)
             {
-                thread_local std::vector<uint8_t> a_u8_storage;
-                thread_local std::vector<int16_t> low_storage;
-                thread_local std::vector<float> dr_storage;
+                thread_local PersistentAlignedScratch<uint8_t> a_u8_storage;
+                thread_local PersistentAlignedScratch<int16_t> low_storage;
+                thread_local PersistentAlignedScratch<float> dr_storage;
                 const size_t total_blocks = static_cast<size_t>(m) * static_cast<size_t>(k_blocks);
                 if (any_q8)
                 {
-                    if (a_u8_storage.size() < total_blocks * 32u + 64u)
-                        a_u8_storage.resize(total_blocks * 32u + 64u);
-                    a_u8_ptr = reinterpret_cast<uint8_t *>(
-                        (reinterpret_cast<uintptr_t>(a_u8_storage.data()) + 63u) & ~uintptr_t(63u));
+                    a_u8_ptr = a_u8_storage.ensure(total_blocks * 32u);
+                    if (!a_u8_ptr)
+                        return false;
                 }
                 if (any_low_sum)
                 {
-                    if (low_storage.size() < total_blocks + 32u)
-                        low_storage.resize(total_blocks + 32u);
-                    low_ptr = reinterpret_cast<int16_t *>(
-                        (reinterpret_cast<uintptr_t>(low_storage.data()) + 63u) & ~uintptr_t(63u));
+                    low_ptr = low_storage.ensure(total_blocks);
+                    if (!low_ptr)
+                        return false;
                 }
-                if (dr_storage.size() < total_blocks + 16u)
-                    dr_storage.resize(total_blocks + 16u);
-                dr_ptr = reinterpret_cast<float *>(
-                    (reinterpret_cast<uintptr_t>(dr_storage.data()) + 63u) & ~uintptr_t(63u));
+                dr_ptr = dr_storage.ensure(total_blocks);
+                if (!dr_ptr)
+                    return false;
             }
 
             const int full_row_bands = choosePrefillFullChunkRowBands(m, total_full_chunks, workers, any_panel);
@@ -3188,28 +3234,25 @@ namespace llaminar2::cpu::native_quantised
             float *dr_ptr = nullptr;
             if (use_fullchunk_team)
             {
-                thread_local std::vector<uint8_t> sw_u8_storage;
-                thread_local std::vector<int16_t> sw_low_storage;
-                thread_local std::vector<float> sw_dr_storage;
+                thread_local PersistentAlignedScratch<uint8_t> sw_u8_storage;
+                thread_local PersistentAlignedScratch<int16_t> sw_low_storage;
+                thread_local PersistentAlignedScratch<float> sw_dr_storage;
                 const size_t total_blocks = static_cast<size_t>(m) * static_cast<size_t>(k_blocks);
                 if (is_sym_q8)
                 {
-                    if (sw_u8_storage.size() < total_blocks * 32u + 64u)
-                        sw_u8_storage.resize(total_blocks * 32u + 64u);
-                    a_u8_ptr = reinterpret_cast<uint8_t *>(
-                        (reinterpret_cast<uintptr_t>(sw_u8_storage.data()) + 63u) & ~uintptr_t(63u));
+                    a_u8_ptr = sw_u8_storage.ensure(total_blocks * 32u);
+                    if (!a_u8_ptr)
+                        return false;
                 }
                 if (needs_low)
                 {
-                    if (sw_low_storage.size() < total_blocks + 32u)
-                        sw_low_storage.resize(total_blocks + 32u);
-                    low_ptr = reinterpret_cast<int16_t *>(
-                        (reinterpret_cast<uintptr_t>(sw_low_storage.data()) + 63u) & ~uintptr_t(63u));
+                    low_ptr = sw_low_storage.ensure(total_blocks);
+                    if (!low_ptr)
+                        return false;
                 }
-                if (sw_dr_storage.size() < total_blocks + 16u)
-                    sw_dr_storage.resize(total_blocks + 16u);
-                dr_ptr = reinterpret_cast<float *>(
-                    (reinterpret_cast<uintptr_t>(sw_dr_storage.data()) + 63u) & ~uintptr_t(63u));
+                dr_ptr = sw_dr_storage.ensure(total_blocks);
+                if (!dr_ptr)
+                    return false;
             }
             const int full_row_bands = choosePrefillFullChunkRowBands(m, fc, workers, is_panel);
             const int half_row_bands = choosePrefillQ8RowBands(m, hc, workers);
@@ -3358,20 +3401,18 @@ namespace llaminar2::cpu::native_quantised
             const int rem_band = live % row_bands;
             const int pub_width = HasHCActivation ? qwen4exp::cpu_detail::vectorWidth() : 1;
 
-            thread_local std::vector<float> tt_dr_storage;
-            thread_local std::vector<int16_t> tt_low_storage;
+            thread_local PersistentAlignedScratch<float> tt_dr_storage;
+            thread_local PersistentAlignedScratch<int16_t> tt_low_storage;
             const size_t total_pair_blocks = static_cast<size_t>(live) * 2u * static_cast<size_t>(bpr);
-            if (tt_dr_storage.size() < total_pair_blocks + 16u)
-                tt_dr_storage.resize(total_pair_blocks + 16u);
-            float *const dr_ptr = reinterpret_cast<float *>(
-                (reinterpret_cast<uintptr_t>(tt_dr_storage.data()) + 63u) & ~uintptr_t(63u));
+            float *const dr_ptr = tt_dr_storage.ensure(total_pair_blocks);
+            if (!dr_ptr)
+                return false;
             int16_t *low_ptr = nullptr;
             if (needs_low)
             {
-                if (tt_low_storage.size() < total_pair_blocks + 32u)
-                    tt_low_storage.resize(total_pair_blocks + 32u);
-                low_ptr = reinterpret_cast<int16_t *>(
-                    (reinterpret_cast<uintptr_t>(tt_low_storage.data()) + 63u) & ~uintptr_t(63u));
+                low_ptr = tt_low_storage.ensure(total_pair_blocks);
+                if (!low_ptr)
+                    return false;
             }
 
             Q8_1Block *const primary_ptr = primary.data();
@@ -3425,10 +3466,10 @@ namespace llaminar2::cpu::native_quantised
                 if (failed.load(std::memory_order_relaxed))
                     return;
 
-                thread_local std::vector<const Q8_1Block *> row_ptrs;
-                thread_local std::vector<const float *> scale_ptrs;
-                thread_local std::vector<const int16_t *> low_ptrs;
-                thread_local std::vector<codebook_panels::AlignedPanelChunkRow> out_buf;
+                thread_local PersistentAlignedScratch<const Q8_1Block *> row_ptrs_scratch;
+                thread_local PersistentAlignedScratch<const float *> scale_ptrs_scratch;
+                thread_local PersistentAlignedScratch<const int16_t *> low_ptrs_scratch;
+                thread_local PersistentAlignedScratch<codebook_panels::AlignedPanelChunkRow> out_buf_scratch;
 
 #pragma omp for schedule(dynamic, 1)
                 for (int task = 0; task < total_tasks; ++task)
@@ -3447,14 +3488,15 @@ namespace llaminar2::cpu::native_quantised
 
                     const int pair_rows = band_rows * 2;
                     const size_t pair_sz = static_cast<size_t>(pair_rows);
-                    if (row_ptrs.size() < pair_sz)
-                        row_ptrs.resize(pair_sz);
-                    if (scale_ptrs.size() < pair_sz)
-                        scale_ptrs.resize(pair_sz);
-                    if (low_ptr && low_ptrs.size() < pair_sz)
-                        low_ptrs.resize(pair_sz);
-                    if (out_buf.size() < pair_sz)
-                        out_buf.resize(pair_sz);
+                    const Q8_1Block **const row_ptrs = row_ptrs_scratch.ensure(pair_sz);
+                    const float **const scale_ptrs = scale_ptrs_scratch.ensure(pair_sz);
+                    const int16_t **const low_ptrs = low_ptr ? low_ptrs_scratch.ensure(pair_sz) : nullptr;
+                    auto *const out_buf = out_buf_scratch.ensure(pair_sz);
+                    if (!row_ptrs || !scale_ptrs || (low_ptr && !low_ptrs) || !out_buf)
+                    {
+                        failed.store(true, std::memory_order_relaxed);
+                        continue;
+                    }
 
                     for (int r = 0; r < band_rows; ++r)
                     {
@@ -3472,19 +3514,19 @@ namespace llaminar2::cpu::native_quantised
                         }
                     }
 
-                    auto *out_rows = reinterpret_cast<float (*)[codebook_panels::kPanelChunkCols]>(out_buf.data());
+                    auto *out_rows = reinterpret_cast<float (*)[codebook_panels::kPanelChunkCols]>(out_buf);
                     // Unpartitioned K (k_tiles=1, bpt=bpr) matches cpuNativeResidualChunk bit-for-bit.
                     codebook_panels::runCodebookStripChunkPanelAVX512(
                         *packed_ptr,
-                        row_ptrs.data(),
+                        row_ptrs,
                         pair_rows,
                         out_rows,
                         chunk,
                         bpr,
                         /*k_tiles=*/1,
                         /*bpt=*/bpr,
-                        low_ptr ? low_ptrs.data() : nullptr,
-                        scale_ptrs.data());
+                        low_ptr ? low_ptrs : nullptr,
+                        scale_ptrs);
 
                     const size_t ldc = static_cast<size_t>(n);
                     if (valid == 64)

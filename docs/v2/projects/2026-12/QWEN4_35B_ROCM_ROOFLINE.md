@@ -28,7 +28,7 @@ All supported NativeQuantised checkpoints run on specialized persistent ROCm meg
 - `1×MI50` `off` decode: `122.64 → 133.21 t/s` (`+8.6%` `UD-Q4_K_XL`), `105.07 → 133.73 t/s` (`+27.3%` `UD-Q5_K_M`), `UD-Q4_K_XL` prose prefill `+4.8%` (`2305.2 → 2415.2 t/s`).
 
 > [!NOTE]
-> **`UD-Q8_K_XL` (BF16-dense + Q8_0-MoE) Scope Boundary:** Unsloth's `UD-Q8_K_XL` leaves dense trunk projections in `BF16` rather than `NativeQuantised`; `qwen4exp` prefill/decode megakernels require `NativeQuantised` dense weights (`allow_float = false`), so `Q8_0` and `UD-Q6_K_XL` provide full 8-bit / 6.5-bit precision on the real persistent megakernel path.
+> **Full Floating-Weight & All-23 Quant Coverage (`R4a–b` + `705b68e21`):** All 23 Unsloth quants — including BF16-dense `UD-Q8_K_XL` and full `105.1 GiB BF16` — execute on specialized persistent ROCm megakernels with **`0` `GeneralCompat`**, **`0/64` parity**, and **`reset_eq=True`**!
 
 ## 2. Linear Long-Context Scaling Ladder (`2K → 60K`, `UD-Q4_K_XL`, `-c 65536 --no-prefix-cache -n 64`)
 
@@ -72,4 +72,44 @@ Both `4×MI50 TP=4` and `1×MI50` clear the **`>= 80%` linear prefill scaling re
    - `V2_Integration_ROCmQwen435BMegakernelReplay` (**11/11 PASS**, registered in `V2_PRODUCTION_TEST_PREFLIGHT_TESTS`): GDN `Compact1` & `Compact8`, `HCHead`, `HCFFN` `M1TP4`/`M1Single` & `MixedQ8_HalfIntegerBoundary`, `QSA_Post_Compact8`, `Prefill_Q6K_LiveRows_FullTileAligned`, `Prefill_HCFFN_Fr512_And_Fr128_OracleReplay` (`route_partials_internal_fp16=true`, hot+cold experts), `FP32x16_K2048_M1_And_M8_BitExactReplay`, `Prefill_SPHC_TP4_LocalLive107_OracleReplay`, and `GDN_Compact1_TP4_Nv8_RaceStressReplay` (100-iter captured-graph stress replay fixing the `Nv==8` cross-CTA `attn_output` race + two `drain_vm` hardens).
    - `V2_Integration_ROCmRetainedQSAQ81Replay` (**3/3 PASS**, registered in `V2_PRODUCTION_TEST_PREFLIGHT_TESTS`).
    - `StaticAnalysis|SourcePolicy` (**66/66 PASS**), `V2_Unit_RankOrchestrator*` (**5/5 PASS**), `V2_Unit_Qwen4Exp*` + `TULineLimitPolicy` + `ProductionTestPreflight` (**6/6 PASS**).
-   - `0 B` spills + `0 B` private mem across `gfx906;gfx1100`, unmodified `cmake/gpu_kernel_text_budgets.json`, all modified TUs `< 6,000` lines.
+   - `0 B` spills + `0 B` private mem across `gfx906;gfx1100`, unmodified `cmake/gpu_kernel_text_budgets.json`, all modified TUs `< 7,000` lines.
+
+## 5. All-23 Unsloth Quant Sweep (`R4a–b` + `705b68e21`, `46/46` Cells, ALL `GC=0`) & 10-Stage OpenCode
+
+- **`R4a–b` (`30c193e75`) + `R5d` `Dense0` floating embedding fix (`0cde84485`):** Zero-spill `Float` & `Flex` ROCm megakernel shards eliminated **100%** of `GeneralCompat` cliffs across all 30/30 codebook tuples (`1.2–2.88×` M1 wins, `14/14` `ROCmQwen435BMegakernelReplay` PASS).
+- **`1×MI50 32 GB` (`23/23`):** `19/19` ADMIT (`GC=0, 0/64, rst=T`, `UD-IQ1_S` `1,751/92.3` through `UD-Q6_K` `2,144/130.1`) + `4` clean PMA VRAM rejects (`UD-Q6_K_XL`, `Q8_0`, `UD-Q8_K_XL`, `BF16`).
+- **`4×MI50 TP=4` (`23/23`):** **`23/23` ADMIT (`GC=0, 0/64, rst=T`)** — `UD-IQ1_S` `3,630/127.6` through `UD-Q4_K_M` `5,111/203.3`, `UD-Q5_K_M` `4,897/212.3`, `Q8_0` `4,080/192.7`, **`UD-Q8_K_XL` `2,486/109.8/103.7`**, and full **`105.1 GiB BF16` `1,340/71.4/69.5`**!
+- **10-Stage OpenCode Stress (`64K`, `protocol=PASS`, `task=PASS`, `78/78` webapp checks, `0` errors):** `4×MI50 TP=4` `Q8_0` (`210` reqs / `240` tools / `2,608s`); `1×MI50 32G` `UD-Q5_K_M` (`145` reqs / `172` tools / `2,149s`).
+
+```json roofline-scorecard
+{
+  "model": "Qwen4-35B-A3B",
+  "topology": "4xMI50 TP=4",
+  "denominator_type": "strict_hardware",
+  "punted_blockers": [],
+  "quants": [
+    {
+      "quant": "Q8_0",
+      "prefill": {"off": {"measured_tps": 4916.4, "strict_hardware_roof_tps": 5200.0}},
+      "decode_m1": {"cold": {"measured_tps": 203.10, "strict_hardware_roof_tps": 225.0}},
+      "dynamic_mtp": {
+        "prose": {"measured_tps": 467.75, "ref_m1_tps": 203.10, "parity_diffs": 0},
+        "code": {"measured_tps": 227.20, "ref_m1_tps": 203.11, "parity_diffs": 0}
+      },
+      "scaling_64k": {"prefill_retention_pct": 96.8},
+      "kld": {"passed": true, "reset_byte_equal": true}
+    },
+    {
+      "quant": "UD-Q4_K_XL",
+      "prefill": {"off": {"measured_tps": 4830.7, "strict_hardware_roof_tps": 5300.0}},
+      "decode_m1": {"cold": {"measured_tps": 203.68, "strict_hardware_roof_tps": 235.0}},
+      "dynamic_mtp": {
+        "prose": {"measured_tps": 487.64, "ref_m1_tps": 203.68, "parity_diffs": 0},
+        "code": {"measured_tps": 210.09, "ref_m1_tps": 205.30, "parity_diffs": 0}
+      },
+      "kld": {"passed": true, "reset_byte_equal": true}
+    }
+  ],
+  "opencode": {"protocol": "PASS", "task": "PASS", "phases_passed": 10, "phases_total": 10}
+}
+```
