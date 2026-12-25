@@ -71,6 +71,8 @@ public:
     [[nodiscard]] int columns() const noexcept { return quote_.columns; }
     [[nodiscard]] int reduction() const noexcept { return quote_.reduction; }
     [[nodiscard]] bool quantized() const noexcept { return quote_.q8.has_value(); }
+    /** @return The BF16 matrix. Empty for quantized(). */
+    [[nodiscard]] std::span<const std::uint16_t> floating() const noexcept { return floating_; }
     /** @return Whether the prepared weight is still the one that was resolved. */
     [[nodiscard]] bool unchanged() const;
     /** @return Part of a capture identity: weight address and arithmetic. */

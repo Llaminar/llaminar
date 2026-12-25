@@ -26,9 +26,10 @@ struct CountedKVWork
     PackedKVEntryFormat format;
     RopePolicy rope;
     float eps;
-    const float *gain;
-    const float *projected;
-    std::uint8_t *ring;
+    const float *gain[kDSparkCommittedFamily];      ///< One per layer.
+    const float *projected[kDSparkCommittedFamily];
+    std::uint8_t *ring[kDSparkCommittedFamily];
+    int layers;
     int planes;
     std::size_t planePitch;
 };
@@ -43,7 +44,7 @@ __device__ __forceinline__ int liveSuffix(int full, const DSparkCommittedSuffixS
 #if CUDART_VERSION >= 13000
 /** @brief Size one retained work node to the actual live rows; FC also proves original position ordering. */
 template <bool ValidatePositions>
-__global__ void prepareDSparkContextPrimitive(cudaGraphDeviceNode_t work, DSparkCommittedSuffixSource source)
+__global__ void prepareDSparkContextPrimitive(cudaGraphDeviceNode_t work, DSparkCommittedSuffixSource source, unsigned blocksPerRow)
 {
     const int full = *source.liveRows;
     const auto rows = static_cast<unsigned>(liveSuffix(full, source));
@@ -63,7 +64,7 @@ __global__ void prepareDSparkContextPrimitive(cudaGraphDeviceNode_t work, DSpark
         __syncthreads();
     }
     if (threadIdx.x == 0 && (cudaGraphKernelNodeSetEnabled(work, rows != 0) != cudaSuccess ||
-        (rows && cudaGraphKernelNodeSetGridDim(work, dim3(rows)) != cudaSuccess)))
+        (rows && cudaGraphKernelNodeSetGridDim(work, dim3(rows * blocksPerRow)) != cudaSuccess)))
         __trap();
 }
 #endif
@@ -78,8 +79,9 @@ __global__ __launch_bounds__(cuda_detail::kThreads) void packCommittedDSparkKVKe
 {
     const int full = *a.source.liveRows;
     const int rows = liveSuffix(full, a.source);
-    const int row = static_cast<int>(blockIdx.x);
-    if (gridDim.x != static_cast<unsigned>(rows) || row >= rows) __trap();
+    if (rows <= 0 || gridDim.x != static_cast<unsigned>(rows * a.layers)) __trap();
+    const int row = static_cast<int>(blockIdx.x) % rows, layer = static_cast<int>(blockIdx.x) / rows;
+    const float *const projected = a.projected[layer];
     const auto *positions = a.source.targetPositions + full - rows;
     const int first = a.source.targetPositions[0];
     const int position = positions[row];
@@ -92,29 +94,29 @@ __global__ __launch_bounds__(cuda_detail::kThreads) void packCommittedDSparkKVKe
     for (int d = threadIdx.x; d < dim; d += cuda_detail::kThreads)
     {
         if constexpr (FoldPartitions)
-            vec[d] = ::llaminar2::cuda::canonicalKpartSum(a.projected, rowBegin + d, a.planePitch, a.planes);
+            vec[d] = ::llaminar2::cuda::canonicalKpartSum(projected, rowBegin + d, a.planePitch, a.planes);
         else
-            vec[d] = a.projected[rowBegin + d];
+            vec[d] = projected[rowBegin + d];
     }
     __syncthreads();
     const HeadNormRopeArgs projection{.headDim = dim, .normalize = true, .eps = a.eps,
-        .gain = a.gain, .rope = a.rope, .positions = positions};
+        .gain = a.gain[layer], .rope = a.rope, .positions = positions};
     cuda_detail::normalizeAndRotateHead(vec, scratch, projection, row);
-    auto *entry = a.ring + static_cast<std::size_t>(position % a.source.window) * a.format.entryBytes();
+    auto *entry = a.ring[layer] + static_cast<std::size_t>(position % a.source.window) * a.format.entryBytes();
     cuda_detail::packKVShared(a.format, vec, exponents, entry);
 }
 
-/** @brief Work of one counted BF16 projection. */
+/** @brief Work of counted BF16 projections of the same rows. */
 struct CountedBF16Work
 {
     static constexpr int kRows = 12, kWarpColumns = 2, kColumns = kWarpColumns * cuda_detail::kThreads / 32; ///< Rows and columns of a block.
     static constexpr int kChunk = 512, kSegment = 4 * kChunk; ///< Reduction elements requested together, and in shared memory at a time.
     static constexpr int kSharedBytes = kRows * kSegment * static_cast<int>(sizeof(float));
     DSparkCommittedRows rows;
-    const std::uint16_t *weights;
     const float *input;
-    float *output;
-    int columns, reduction;
+    const std::uint16_t *weights[kDSparkCommittedFamily];
+    float *output[kDSparkCommittedFamily];
+    int matrices, columns, reduction;
 };
 
 __device__ __forceinline__ int liveRows(const DSparkCommittedRows &rows)
@@ -125,7 +127,7 @@ __device__ __forceinline__ int liveRows(const DSparkCommittedRows &rows)
 }
 
 #if CUDART_VERSION >= 13000
-/** @brief Give the projection node one block per column tile and row tile that is live. */
+/** @brief Give the projection node one block per column tile of every matrix and row tile that is live. */
 __global__ void prepareCommittedBF16Kernel(cudaGraphDeviceNode_t work, DSparkCommittedRows source, unsigned columnTiles)
 {
     const auto rows = static_cast<unsigned>(liveRows(source));
@@ -146,7 +148,9 @@ __global__ __launch_bounds__(cuda_detail::kThreads, 1) void projectCommittedBF16
     constexpr int kSteps = W::kChunk / 32;
     extern __shared__ __align__(16) float x[]; // [kRows][kSegment]
     const int live = liveRows(a.rows), tiles = (a.columns + W::kColumns - 1) / W::kColumns;
-    const int first = static_cast<int>(blockIdx.x) / tiles * W::kRows, rows = min(W::kRows, live - first);
+    const int matrix = static_cast<int>(blockIdx.x) / tiles % a.matrices;
+    const std::uint16_t *const weights = a.weights[matrix];
+    const int first = static_cast<int>(blockIdx.x) / (tiles * a.matrices) * W::kRows, rows = min(W::kRows, live - first);
     const int column = static_cast<int>(blockIdx.x) % tiles * W::kColumns + static_cast<int>(threadIdx.x >> 5) * W::kWarpColumns, lane = threadIdx.x & 31;
     if (rows <= 0) __trap();
     float sum[W::kWarpColumns][W::kRows] = {};
@@ -169,7 +173,7 @@ __global__ __launch_bounds__(cuda_detail::kThreads, 1) void projectCommittedBF16
             for (int j = 0; j < kSteps; ++j)
 #pragma unroll
                 for (int n = 0; n < W::kWarpColumns; ++n) // Behind the last column a warp reads that column again and does not publish it.
-                    w[n][j] = a.weights[static_cast<std::size_t>(min(column + n, a.columns - 1)) * a.reduction + segment + k + 32 * j + lane];
+                    w[n][j] = weights[static_cast<std::size_t>(min(column + n, a.columns - 1)) * a.reduction + segment + k + 32 * j + lane];
 #pragma unroll
             for (int r = 0; r < W::kRows; ++r)
                 if (r < rows)
@@ -191,7 +195,7 @@ __global__ __launch_bounds__(cuda_detail::kThreads, 1) void projectCommittedBF16
                 float total = sum[n][r];
 #pragma unroll
                 for (int distance = 16; distance; distance >>= 1) total = __fadd_rn(total, __shfl_down_sync(0xffffffffu, total, distance));
-                if (!lane && column + n < a.columns) a.output[static_cast<std::size_t>(first + r) * a.columns + column + n] = total;
+                if (!lane && column + n < a.columns) a.output[matrix][static_cast<std::size_t>(first + r) * a.columns + column + n] = total;
             }
 }
 
@@ -213,6 +217,13 @@ void requireDisjoint(std::pair<std::uintptr_t, std::uintptr_t> write,
             throw std::invalid_argument("DeepSeek-V4 DSpark context output aliases a native source");
 }
 
+/** @return Whether two layers write one record format with one RoPE and norm epsilon. */
+bool sameKVPolicy(const DSparkCommittedSuffixKVArgs &x, const DSparkCommittedSuffixKVArgs &y)
+{
+    return x.format.headDim == y.format.headDim && x.format.ropeDim == y.format.ropeDim && x.eps == y.eps && x.rope.ropeDim == y.rope.ropeDim && x.rope.base == y.rope.base &&
+        x.rope.yarn == y.rope.yarn && x.rope.factor == y.rope.factor && x.rope.rampLow == y.rope.rampLow && x.rope.rampHigh == y.rope.rampHigh;
+}
+
 /** @return Original bounded retained pitch after authenticating the original count/position view. */
 int requireSource(DSparkCommittedSuffixSource source)
 {
@@ -225,12 +236,12 @@ int requireSource(DSparkCommittedSuffixSource source)
 
 /** @brief Record one exact-row primitive through the original deferred-launch capture authority. */
 template <bool ValidatePositions, class Args>
-void recordContextPrimitive(DSparkCommittedSuffixSource source, Args args, void *operation, void *stream)
+void recordContextPrimitive(DSparkCommittedSuffixSource source, Args args, void *operation, void *stream, unsigned blocksPerRow = 1)
 {
     const auto native = cuda_detail::explicitStream(stream);
 #if CUDART_VERSION >= 13000
     cudaGraphDeviceNode_t workNode{};
-    void *controlArgs[]{&workNode, &source};
+    void *controlArgs[]{&workNode, &source, &blocksPerRow};
     void *workArgs[]{&args};
     cudaKernelNodeParams control{};
     control.func = reinterpret_cast<void *>(prepareDSparkContextPrimitive<ValidatePositions>);
@@ -249,6 +260,7 @@ void recordContextPrimitive(DSparkCommittedSuffixSource source, Args args, void 
 #else
     (void)native;
     (void)operation;
+    (void)blocksPerRow;
     throw std::runtime_error("DeepSeek-V4 DSpark counted context requires CUDA 13");
 #endif
 }
@@ -273,40 +285,84 @@ void recordCUDADeepSeekV4DSparkCommittedFCNorm(DSparkCommittedSuffixSource sourc
 
 void recordCUDADeepSeekV4DSparkCommittedSuffixKV(const DSparkCommittedSuffixKVArgs &a, void *stream)
 {
+    recordCUDADeepSeekV4DSparkCommittedSuffixKV(std::span{&a, 1u}, stream);
+}
+
+void recordCUDADeepSeekV4DSparkCommittedSuffixKV(std::span<const DSparkCommittedSuffixKVArgs> layers, void *stream)
+{
+    if (layers.empty() || layers.size() > kDSparkCommittedFamily)
+        throw std::invalid_argument("DeepSeek-V4 DSpark KV epilogue takes one to four draft layers");
+    const auto &a = layers.front();
     const auto pitch = requireSource(a.source);
     if (!a.format.valid() || a.format.headDim > kMaxHeadDim || a.rope.ropeDim != a.format.ropeDim ||
         a.projectionPlanes <= 0 || pitch > INT_MAX / a.format.headDim || !std::isfinite(a.eps) || a.eps <= 0)
         throw std::invalid_argument("DeepSeek-V4 DSpark requires the original KV projection, norm and packed format");
     const auto plane = static_cast<std::size_t>(pitch) * a.format.headDim;
-    if (plane > std::numeric_limits<std::size_t>::max() / sizeof(float) / a.projectionPlanes ||
-        a.gain.size() != static_cast<std::size_t>(a.format.headDim) || a.projected.size() != plane * a.projectionPlanes ||
-        a.ring.size() != static_cast<std::size_t>(a.source.window) * a.format.entryBytes())
-        throw std::invalid_argument("DeepSeek-V4 DSpark KV epilogue received incomplete planes, gain or packed ring");
-    requireDisjoint(interval(a.ring.data(), a.ring.size_bytes(), alignof(std::uint32_t)),
-        {interval(a.projected.data(), a.projected.size_bytes(), alignof(float)), interval(a.gain.data(), a.gain.size_bytes(), alignof(float)),
-         interval(a.source.liveRows, sizeof(int), alignof(int)),
-         interval(a.source.targetPositions, static_cast<std::size_t>(a.source.capacity) * sizeof(int), alignof(int))});
-    const CountedKVWork work{a.source, a.format, a.rope, a.eps, a.gain.data(), a.projected.data(), a.ring.data(), a.projectionPlanes, plane};
+    if (plane > std::numeric_limits<std::size_t>::max() / sizeof(float) / a.projectionPlanes)
+        throw std::invalid_argument("DeepSeek-V4 DSpark KV epilogue planes overflow");
+    CountedKVWork work{a.source, a.format, a.rope, a.eps, {}, {}, {}, static_cast<int>(layers.size()), a.projectionPlanes, plane};
+    for (std::size_t l = 0; l < layers.size(); ++l)
+    {
+        const auto &b = layers[l];
+        if (b.source.liveRows != a.source.liveRows || b.source.targetPositions != a.source.targetPositions || b.source.capacity != a.source.capacity ||
+            b.source.window != a.source.window || b.source.contextLimit != a.source.contextLimit || !sameKVPolicy(b, a) ||
+            b.projectionPlanes != a.projectionPlanes)
+            throw std::invalid_argument("DeepSeek-V4 DSpark KV epilogue joins only layers with one source and one format");
+        if (b.gain.size() != static_cast<std::size_t>(a.format.headDim) || b.projected.size() != plane * a.projectionPlanes ||
+            b.ring.size() != static_cast<std::size_t>(a.source.window) * a.format.entryBytes())
+            throw std::invalid_argument("DeepSeek-V4 DSpark KV epilogue received incomplete planes, gain or packed ring");
+        const auto ring = interval(b.ring.data(), b.ring.size_bytes(), alignof(std::uint32_t));
+        requireDisjoint(ring, {interval(a.source.liveRows, sizeof(int), alignof(int)),
+            interval(a.source.targetPositions, static_cast<std::size_t>(a.source.capacity) * sizeof(int), alignof(int))});
+        for (std::size_t o = 0; o < layers.size(); ++o)
+        {
+            requireDisjoint(ring, {interval(layers[o].projected.data(), layers[o].projected.size_bytes(), alignof(float)),
+                interval(layers[o].gain.data(), layers[o].gain.size_bytes(), alignof(float))});
+            if (o != l) requireDisjoint(ring, {interval(layers[o].ring.data(), layers[o].ring.size_bytes(), alignof(std::uint32_t))});
+        }
+        work.gain[l] = b.gain.data();
+        work.projected[l] = b.projected.data();
+        work.ring[l] = b.ring.data();
+    }
     auto *kernel = a.projectionPlanes == 1 ? reinterpret_cast<void *>(packCommittedDSparkKVKernel<false>) :
         reinterpret_cast<void *>(packCommittedDSparkKVKernel<true>);
-    recordContextPrimitive<false>(a.source, work, kernel, stream);
+    recordContextPrimitive<false>(a.source, work, kernel, stream, static_cast<unsigned>(layers.size()));
 }
 
 void recordCUDADeepSeekV4DSparkCommittedBF16(DSparkCommittedRows rows, const DSparkCommittedBF16Projection &p, void *stream)
 {
+    recordCUDADeepSeekV4DSparkCommittedBF16(rows, std::span{&p, 1u}, stream);
+}
+
+void recordCUDADeepSeekV4DSparkCommittedBF16(DSparkCommittedRows rows, std::span<const DSparkCommittedBF16Projection> family, void *stream)
+{
     using W = CountedBF16Work;
+    if (family.empty() || family.size() > kDSparkCommittedFamily) throw std::invalid_argument("DeepSeek-V4 DSpark committed BF16 projection takes one to four matrices");
+    const auto &p = family.front();
     if (rows.capacity <= 0 || rows.pitch <= 0) throw std::invalid_argument("DeepSeek-V4 DSpark committed BF16 projection needs bounded rows");
     const auto pitch = static_cast<std::size_t>(rows.pitch);
-    if (p.columns <= 0 || p.reduction <= 0 || p.reduction % W::kChunk ||
-        p.weights.size() != static_cast<std::size_t>(p.columns) * p.reduction || p.input.size() != pitch * p.reduction || p.output.size() != pitch * p.columns)
-        throw std::invalid_argument("DeepSeek-V4 DSpark committed BF16 projection has another shape or incomplete operands");
-    requireDisjoint(interval(p.output.data(), p.output.size_bytes(), alignof(float)),
-        {interval(p.weights.data(), p.weights.size_bytes(), alignof(std::uint16_t)), interval(p.input.data(), p.input.size_bytes(), alignof(float)),
-         interval(rows.live, sizeof(int), alignof(int))});
+    CountedBF16Work args{rows, p.input.data(), {}, {}, static_cast<int>(family.size()), p.columns, p.reduction};
+    for (std::size_t m = 0; m < family.size(); ++m)
+    {
+        const auto &q = family[m];
+        if (q.columns != p.columns || q.reduction != p.reduction || q.input.data() != p.input.data())
+            throw std::invalid_argument("DeepSeek-V4 DSpark committed BF16 projection joins only matrices of one shape and input");
+        if (q.columns <= 0 || q.reduction <= 0 || q.reduction % W::kChunk || q.weights.size() != static_cast<std::size_t>(q.columns) * q.reduction ||
+            q.input.size() != pitch * q.reduction || q.output.size() != pitch * q.columns)
+            throw std::invalid_argument("DeepSeek-V4 DSpark committed BF16 projection has another shape or incomplete operands");
+        const auto output = interval(q.output.data(), q.output.size_bytes(), alignof(float));
+        requireDisjoint(output, {interval(q.input.data(), q.input.size_bytes(), alignof(float)), interval(rows.live, sizeof(int), alignof(int))});
+        for (std::size_t o = 0; o < family.size(); ++o)
+        {
+            requireDisjoint(output, {interval(family[o].weights.data(), family[o].weights.size_bytes(), alignof(std::uint16_t))});
+            if (o != m) requireDisjoint(output, {interval(family[o].output.data(), family[o].output.size_bytes(), alignof(float))});
+        }
+        args.weights[m] = q.weights.data();
+        args.output[m] = q.output.data();
+    }
     const auto native = cuda_detail::explicitStream(stream);
 #if CUDART_VERSION >= 13000
-    CountedBF16Work args{rows, p.weights.data(), p.input.data(), p.output.data(), p.columns, p.reduction};
-    auto columnTiles = static_cast<unsigned>((p.columns + W::kColumns - 1) / W::kColumns);
+    auto columnTiles = static_cast<unsigned>((p.columns + W::kColumns - 1) / W::kColumns) * static_cast<unsigned>(family.size());
     cudaGraphDeviceNode_t workNode{};
     void *controlArgs[]{&workNode, &rows, &columnTiles};
     void *workArgs[]{&args};

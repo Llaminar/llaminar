@@ -389,6 +389,96 @@ TEST(CUDADeepSeekV4DSparkCountedSuffixContract, BF16ProjectionMatchesHostChainsF
     }
 }
 
+/** @test Three draft layers in one projection launch and one publication launch leave the bytes of three launches each, for every kind of live count. */
+TEST(CUDADeepSeekV4DSparkCountedSuffixContract, JoinedLayersMatchSeparateLaunches)
+{
+    using namespace deepseek4;
+    initializeCUDAHardwareMetadata();
+    check(cudaSetDevice(0));
+    constexpr int layers = 3, k = 4096, window = 24, capacity = 40, limit = 1000;
+    constexpr PackedKVEntryFormat format{512, 64};
+    constexpr int n = format.headDim;
+    constexpr std::size_t plane = std::size_t(window) * n, ringBytes = std::size_t(window) * format.entryBytes(), weightCells = std::size_t(n) * k;
+    const auto rope = RopePolicy::make(format.ropeDim, 10000.0f, 0, 1.0f, 32.0f, 1.0f);
+    std::uint32_t state = 0x51f15eedu;
+    const auto next = [&] { state ^= state << 13; state ^= state >> 17; state ^= state << 5; return state; };
+    std::vector<std::uint16_t> matrix(layers * weightCells);
+    for (auto &w : matrix) w = static_cast<std::uint16_t>((next() & 0x807fu) | (117u + next() % 5u) << 7);
+    std::vector<float> rows(std::size_t(window) * k), gains(std::size_t(layers) * n);
+    for (auto &v : rows) v = (static_cast<float>(next() % 65536u) - 32768.f) / 23170.f;
+    for (auto &v : gains) v = 0.5f + static_cast<float>(next() % 1024u) / 1024.f;
+    CapturedAttention owner;
+    const auto stream = owner.stream;
+    DeviceArray<std::uint16_t> weights(matrix.size());
+    DeviceArray<float> input(rows.size()), gain(gains.size()), joinedPlanes(layers * plane), alonePlanes(layers * plane);
+    DeviceArray<std::int32_t> live(1), absolute(capacity);
+    DeviceArray<std::uint8_t> joinedRings(layers * ringBytes), aloneRings(layers * ringBytes);
+    weights.upload(matrix, stream);
+    input.upload(rows, stream);
+    gain.upload(gains, stream);
+    const DSparkCommittedRows counted{live.data(), capacity, window};
+    const DSparkCommittedSuffixSource source{live.data(), absolute.data(), capacity, window, limit};
+    const auto family = [&](DeviceArray<float> &planes, DeviceArray<std::uint8_t> &rings) {
+        std::pair<std::vector<DSparkCommittedBF16Projection>, std::vector<DSparkCommittedSuffixKVArgs>> out;
+        for (std::size_t l = 0; l < layers; ++l)
+        {
+            out.first.push_back({{weights.data() + l * weightCells, weightCells}, {input.data(), rows.size()}, {planes.data() + l * plane, plane}, n, k});
+            out.second.push_back({source, format, rope, 1e-6f, {gain.data() + l * n, std::size_t(n)}, {planes.data() + l * plane, plane}, 1, {rings.data() + l * ringBytes, ringBytes}});
+        }
+        return out;
+    };
+    const auto joined = family(joinedPlanes, joinedRings), alone = family(alonePlanes, aloneRings);
+    CUDAGraphCapture one(stream, 0), many(stream, 0);
+    ASSERT_TRUE(one.beginCapture());
+    recordCUDADeepSeekV4DSparkCommittedBF16(counted, joined.first, stream);
+    recordCUDADeepSeekV4DSparkCommittedSuffixKV(joined.second, stream);
+    ASSERT_TRUE(one.endCapture());
+    ASSERT_TRUE(one.instantiate());
+    EXPECT_EQ(one.loweredLiveLaunchSiteCount(), 2u);
+    ASSERT_TRUE(many.beginCapture());
+    for (std::size_t l = 0; l < layers; ++l)
+    {
+        recordCUDADeepSeekV4DSparkCommittedBF16(counted, alone.first[l], stream);
+        recordCUDADeepSeekV4DSparkCommittedSuffixKV(alone.second[l], stream);
+    }
+    ASSERT_TRUE(many.endCapture());
+    ASSERT_TRUE(many.instantiate());
+    EXPECT_EQ(many.loweredLiveLaunchSiteCount(), 2u * layers);
+    const std::vector<float> poison(layers * plane, -16384.f);
+    const std::vector<std::uint8_t> empty(layers * ringBytes, 0x7d);
+    joinedRings.upload(empty, stream); // The rings keep their records from one count to the next, as in a request.
+    aloneRings.upload(empty, stream);
+    int first = 5;
+    for (const int count : {6, 1, 0, 3, 12, 13, 24, 40, 2})
+    {
+        SCOPED_TRACE(count);
+        std::vector<std::int32_t> positions(capacity, -999);
+        for (int i = 0; i < count; ++i) positions[i] = first + i;
+        first += count;
+        live.upload({&count, 1}, stream);
+        absolute.upload(positions, stream);
+        joinedPlanes.upload(poison, stream);
+        alonePlanes.upload(poison, stream);
+        ASSERT_TRUE(one.launch());
+        ASSERT_TRUE(many.launch());
+        std::vector<float> x(poison.size()), y(poison.size());
+        std::vector<std::uint8_t> r(empty.size()), q(empty.size());
+        joinedPlanes.download(x, stream);
+        alonePlanes.download(y, stream);
+        joinedRings.download(r, stream);
+        aloneRings.download(q, stream);
+        check(cudaStreamSynchronize(stream));
+        EXPECT_EQ(std::memcmp(x.data(), y.data(), x.size() * sizeof(float)), 0);
+        EXPECT_EQ(r, q);
+        if (count) EXPECT_NE(r, empty);
+    }
+    auto wrong = joined;
+    wrong.first[1].output = wrong.first[0].output;
+    EXPECT_THROW(recordCUDADeepSeekV4DSparkCommittedBF16(counted, wrong.first, stream), std::invalid_argument);
+    wrong.second[1].ring = wrong.second[0].ring;
+    EXPECT_THROW(recordCUDADeepSeekV4DSparkCommittedSuffixKV(wrong.second, stream), std::invalid_argument);
+}
+
 /** @test The one-plane path accepts native finalized rows without interpreting them as split scratch. */
 TEST(CUDADeepSeekV4DSparkCountedSuffixContract, FinalizedKVPlanePreservesPackedRingAndGuards)
 {

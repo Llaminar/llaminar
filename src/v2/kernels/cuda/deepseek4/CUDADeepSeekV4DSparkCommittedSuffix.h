@@ -53,6 +53,16 @@ struct DSparkCommittedBF16Projection
     int columns, reduction;                 ///< Multiples of 8 and of 512.
 };
 
+/** Matrices or draft layers that one launch takes at most. */
+inline constexpr std::size_t kDSparkCommittedFamily = 4;
+
+/**
+ * @brief Record several projections of the same rows as one launch. Each has the bits of a launch of its own.
+ * @details A KV matrix alone gives work to 32 blocks, a quarter of the processors of a large card.
+ * @throws std::invalid_argument As for one projection, and unless all have one input and one shape.
+ */
+void recordCUDADeepSeekV4DSparkCommittedBF16(DSparkCommittedRows rows, std::span<const DSparkCommittedBF16Projection> family, void *exactStream);
+
 /**
  * @brief Record the projection of exactly the live suffix rows.
  * @throws std::invalid_argument For another shape, wrong extents, aliased operands or a missing stream.
@@ -85,4 +95,10 @@ struct DSparkCommittedSuffixKVArgs
  * its logical frontier. Zero rows submit no compute CTA.
  */
 void recordCUDADeepSeekV4DSparkCommittedSuffixKV(const DSparkCommittedSuffixKVArgs &args, void *exactStream);
+
+/**
+ * @brief The same for several draft layers in one launch, with one block per layer and live row.
+ * @throws std::invalid_argument As for one layer, and unless all share source, format, RoPE, epsilon and plane count, and no ring overlaps another.
+ */
+void recordCUDADeepSeekV4DSparkCommittedSuffixKV(std::span<const DSparkCommittedSuffixKVArgs> layers, void *exactStream);
 } // namespace llaminar2::deepseek4

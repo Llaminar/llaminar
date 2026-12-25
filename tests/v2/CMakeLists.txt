@@ -11276,7 +11276,7 @@ if(HAVE_CUDA)
         MPI_PROCS 1 NO_MPI NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 120)
     add_v2_test(V2_Integration_CUDA_DeepSeekV4DSparkCountedContextPublicationContract
         COMMAND $<TARGET_FILE:v2_test_cuda_deepseek4_dspark_counted_context>
-            --gtest_filter=CUDADeepSeekV4DSparkCountedSuffixContract.FusedContextPublicationMatchesOriginalNormAndRingBytes:CUDADeepSeekV4DSparkCountedSuffixContract.FinalizedKVPlanePreservesPackedRingAndGuards
+            --gtest_filter=CUDADeepSeekV4DSparkCountedSuffixContract.FusedContextPublicationMatchesOriginalNormAndRingBytes:CUDADeepSeekV4DSparkCountedSuffixContract.JoinedLayersMatchSeparateLaunches:CUDADeepSeekV4DSparkCountedSuffixContract.FinalizedKVPlanePreservesPackedRingAndGuards
         LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;MTP;KVCache;ByteExact;Regression"
         ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
         MPI_PROCS 1 NO_MPI NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 120)
