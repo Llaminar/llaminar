@@ -237,6 +237,9 @@ one, of the CPU policy cache, fails on master as well because it compared source
 and 21 with the table of the wrong codebook. At `19660f5e5` the 35B answers JSON and SSE with
 default settings and gives the texts of the baseline.
 
+On ARM64 the complete Unit suite (1,194) and the complete device-free preflight (2,629)
+pass at `20cb93f3e`.
+
 **Kernels over pages** (`src/v2/kernels/cuda/paged`): append, decode in two kernels
 and prefill in one, for `fp32`, `fp16`, `bf16`, both forms of `q8_1`, `tq4` and `tq`.
 They compile without spills or stack for `sm_80`, `86`, `89`, `90` and `120`.
@@ -256,7 +259,26 @@ tensor and context-parallel prefill of the old path is not compared yet. One row
 slower here by 10 to 20 %, at most 0.03 ms per layer; with 14 heads of width 64 it is
 faster from 4,096 keys on. What counts is the comparison of whole requests.
 
-**The captured serving step** (agreed with the Mac session, not built yet). One body
+**First serving from the GPU pool.** Qwen3.5-35B-A3B UD-IQ2_XXS answers from pages, with
+one graph per server: 985 kernels in the largest step with `--parallel 1` and 996 with 4,
+captured in 0.5 s. Two, three and four requests at once give the texts that they give
+alone, and `--parallel 4` gives those of `--parallel 1`. Against the ring, four of five
+greedy answers of 64 tokens are equal and one differs after 200 characters: attention
+sums in another order (decision 53). The KLD against `fp32` is not measured yet. Same
+prompts and build type as the baseline, `--parallel 4`:
+
+| Clients | Tokens/s | Before | Median time to first token | Before |
+|---|---|---|---|---|
+| 1 | 145 | 175 | 0.20 s | 0.13 s |
+| 2 | 182 | 181 | 0.38 s | 0.79 s |
+| 4 | 246 | 181 | 0.72 s | 2.19 s |
+| 8 | 251 | 169 | 2.63 s | 5.37 s |
+
+One client is slower than before. That has to change before the goal is met. On this path
+MTP, images, the RAM and disk tiers, and prefixes of finished prompts are missing;
+servers with `--mtp` and models without serving bodies keep the ring.
+
+**The captured serving step** (agreed with the Mac session). One body
 is captured for each exact number of rows: decode for 1 to N requests, prefill for
 512, 256 and so on down to 1. A prompt chunk of up to 512 rows is one step and runs as
 such pieces, cut by where its computation starts and by its length, never by load. So

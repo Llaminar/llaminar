@@ -3,8 +3,12 @@
  * @brief Choose the compiled kernel for a codec and a head width.
  */
 #include "kernels/cuda/paged/CUDAPagedAttention.h"
+
+#include "backends/cuda/CUDADeferredKernelLaunch.h"
 #include "kernels/cuda/paged/CUDAPagedAttentionKernels.cuh"
 #include "kernels/cuda/paged/CUDAPagedKVAppend.cuh"
+
+#include <stdexcept>
 
 namespace llaminar2::cuda::paged
 {
@@ -40,7 +44,76 @@ cudaError_t appendWork(const Layer &layer, const Work *work, const float *K, con
         appendRows<C, W><<<blocks, W, 0, stream>>>(layer.section, layer.tables, work, K, V, layer.heads.keys, layer.heads.width);
     });
 }
+
+#define PAGED_8(X, n) X(n##0) X(n##1) X(n##2) X(n##3) X(n##4) X(n##5) X(n##6) X(n##7)
+#define PAGED_32(X) PAGED_8(X, 0) PAGED_8(X, 1) PAGED_8(X, 2) PAGED_8(X, 3)
+#define PAGED_PARAMETER(n) cudaGraphDeviceNode_t node##n,
+#define PAGED_NAME(n) node##n,
+
+/** @brief Give every layer one block for each summary of this step. The handles are arguments because the graph fills them in. */
+__global__ void sizeSummaries(PAGED_32(PAGED_PARAMETER) const DecodeWork *work, int groups, int layers)
+{
+    const cudaGraphDeviceNode_t nodes[]{PAGED_32(PAGED_NAME)};
+    const int units = work->parts * groups;
+    for (int i = 0; i < layers; ++i)
+    {
+        cudaError_t status = cudaGraphKernelNodeSetEnabled(nodes[i], units > 0);
+        if (status == cudaSuccess && units > 0) status = cudaGraphKernelNodeSetGridDim(nodes[i], dim3(units));
+        // A launch with an old size would compute other rows than this step has.
+        if (status != cudaSuccess) __trap();
+    }
+}
+#undef PAGED_NAME
+#undef PAGED_PARAMETER
+#undef PAGED_32
+#undef PAGED_8
 } // namespace
+
+LiveSummaries::LiveSummaries(std::size_t layers, int groups, const DecodeWork *work)
+    : group_(std::make_shared<const CUDASharedDeferredKernelGroup>(CUDASharedDeferredKernelGroup{layers})), layers_(layers), groups_(groups), work_(work)
+{
+    if (!layers || layers > kMostLayers || groups <= 0 || !work) throw std::invalid_argument("The live launches of a body need 1 to 32 layers and their work");
+}
+cudaError_t LiveSummaries::record(const CUDACapturedKernelWork &kernel, cudaStream_t stream)
+{
+#if CUDART_VERSION < 13000
+    (void)kernel; (void)stream;
+    return cudaErrorNotSupported;
+#else
+    if (complete()) return cudaErrorInvalidValue;
+    const std::size_t role = recorded_++;
+    if (role) return appendCUDASharedDeferredKernelChain(stream, group_, role, nullptr, 0, {&kernel, 1});
+    cudaGraphDeviceNode_t unbound[kMostLayers]{};
+    int groups = groups_, layers = static_cast<int>(layers_);
+    void *arguments[kMostLayers + 3];
+    for (std::size_t i = 0; i < kMostLayers; ++i) arguments[i] = &unbound[i];
+    arguments[kMostLayers] = &work_;
+    arguments[kMostLayers + 1] = &groups;
+    arguments[kMostLayers + 2] = &layers;
+    cudaKernelNodeParams control{};
+    control.func = reinterpret_cast<void *>(sizeSummaries);
+    control.gridDim = control.blockDim = dim3(1);
+    control.kernelParams = arguments;
+    return appendCUDASharedDeferredKernelChain(stream, group_, 0, &control, kMostLayers + 3, {&kernel, 1});
+#endif
+}
+cudaError_t LiveSummaries::record(const Layer &layer, const float *Q, const SummaryBank &bank, cudaStream_t stream)
+{
+    if (layer.heads.groups() != groups_) return cudaErrorInvalidValue; // The control kernel knows one number for all layers.
+    cudaError_t status = cudaErrorInvalidValue;
+    const auto selected = withKernel(layer, 1, stream, [&]<Codec C, int W>() {
+        Layer l = layer;
+        SummaryBank b = bank;
+        void *arguments[]{&l.section, &l.tables, &l.heads, &work_, &Q, &b, &l.scale};
+        CUDACapturedKernelWork work{};
+        work.params.func = l.heads.group() > 8 ? reinterpret_cast<void *>(summarizeDecode<C, W, true>) : reinterpret_cast<void *>(summarizeDecode<C, W, false>);
+        work.params.gridDim = dim3(1);
+        work.params.blockDim = dim3(kLanes);
+        work.params.kernelParams = arguments;
+        status = record(work, stream);
+    });
+    return selected == cudaSuccess ? status : selected;
+}
 
 bool supported(const Layer &layer)
 {

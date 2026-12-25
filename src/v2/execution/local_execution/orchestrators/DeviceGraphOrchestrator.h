@@ -31,6 +31,7 @@
 #pragma once
 #include "execution/PromptEmbeddingStaging.h"
 #include "execution/mtp/OrdinaryForwardRetention.h"
+#include "execution/serving/ServingBodySource.h"
 #include "execution/serving/ServingMTPExecutor.h"
 #include "execution/mtp/HostedDeviceGenerationFragment.h"
 #include "kernels/common/DeviceMTPPromptSuffixMath.h"
@@ -740,7 +741,8 @@ namespace llaminar2
                                     public IMoEOverlayDeviceInferenceBoundary,
                                     public IMoEOverlayDeviceInitialRuntimePublisher,
                                     public IPrefixRestoreSourceRetirement,
-                                    public IServingMTPExecutor
+                                    public IServingMTPExecutor,
+                                    public IServingBodySource
     {
         // Pipeline composition borrows participant-local recordings and the
         // existing event handoff; it never owns a second sampler/controller.
@@ -752,6 +754,17 @@ namespace llaminar2
     private:
         /** Startup-selected physical cache ownership; never negotiated per forward. */
         std::shared_ptr<const struct PagedKVInstancePlan> packed_cpu_serving_kv_;
+        /** Admitted geometry of a serving session on a GPU; then this runner has neither a ring nor recurrent state of its own. */
+        std::shared_ptr<const struct GPUServingGeometry> gpu_serving_;
+        std::unique_ptr<class GPUServingRecurrentStateBank> gpu_serving_recurrent_bank_;
+        std::shared_ptr<TensorBase> serving_logits_; ///< seats x vocabulary, for bodies of several requests.
+        std::unique_ptr<class IServingWindowDevice> gpu_serving_window_; ///< Holds captures of this runner, see its reset in the destructor.
+        /** @return Where a body leaves its logits, or null with a reason. */
+        TensorBase *servingBodyLogits(int rows, bool piece, int seats, std::string &error);
+        /** @return The input of a body, the same for its declaration and its capture. */
+        ForwardInput servingBodyInput(const ServingBodyRequest &request, ForwardGraphSubmissionIntent intent) const;
+        /** @brief Capture all bodies and build the window. */
+        bool openGPUServingWindow();
         /**
          * Request-owned recurrent state of a hybrid model on the packed route.
          * Present exactly when the packed pool serves a model with GDN layers;
@@ -928,6 +941,8 @@ namespace llaminar2
             std::shared_ptr<PhysicalMemoryAuthority> physical_memory_authority;
             /** Packed CPU serving KV plan admitted by the serving factory. */
             std::shared_ptr<const PagedKVInstancePlan> packed_cpu_serving_kv;
+            /** Geometry of a serving session on a GPU, admitted by the same plan. */
+            std::shared_ptr<const struct GPUServingGeometry> gpu_serving;
             /** Original paired cold BOM; absent unless this factory owns both CPU sources. */
             std::shared_ptr<const deepseek4::DSparkCPUColdExecutionRequirements> dspark_cpu;
             /** Original paired CUDA cold BOM; absent unless this factory owns the CUDA pair. */
@@ -4433,6 +4448,14 @@ namespace llaminar2
          * @return true if forward pass succeeded
          */
         bool forward_batch(const std::vector<std::vector<int>> &token_batches) override;
+
+        /**
+         * @copydoc IServingBodySource::captureServingBody
+         * @details The recurrent state of a hybrid model lies in the bank of all seats.
+         */
+        std::optional<ServingBody> captureServingBody(const ServingBodyRequest &request, std::string &error) override;
+        /** @return The captured window of a serving session, or null. Its seats are the requests that run together. */
+        class IServingWindowDevice *gpuServingWindow() override;
 
         /** @brief Why this runner has no serving seats, or empty: they exist only with the paged CPU pool. */
         std::string servingRowsUnsupportedReason() const override;

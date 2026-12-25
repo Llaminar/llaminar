@@ -30915,6 +30915,35 @@ if(HAVE_CUDA)
         MPI_PROCS 1 NO_MODELS TIMEOUT 180
         ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1")
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDAPagedAttention)
+    # The captured serving window: its loop, its kernels, and complete sessions with a toy model.
+    foreach(_serving_test IN ITEMS
+            "device_cases|CUDADeviceCases|GraphCapture|backends/Test__CUDADeviceCases.cpp|backends/CUDADeviceCaseProof.cu|backends/CUDALiveLaunchProof.cu"
+            "serving_window|CUDAServingWindow|Replay|backends/Test__CUDAServingWindow.cpp|backends/CUDAServingWindowProof.cu"
+            "serving_window_device|CUDAServingWindowDevice|Lifecycle|backends/Test__CUDAServingWindowDevice.cpp|backends/CUDAServingToyModel.cu"
+            "serving_sampler|CUDAServingSampler|Sampling|kernels/cuda/Test__CUDAServingSampler.cpp"
+            "live_summaries|CUDALiveSummaries|GraphCapture|kernels/cuda/Test__CUDALiveSummaries.cpp|kernels/cuda/CUDALiveSummariesProof.cu"
+            "seat_states|CUDASeatStates|GDN|kernels/cuda/Test__CUDASeatStates.cpp"
+            "serving_recurrent_bank|CUDAServingRecurrentStateBank|Lifecycle|kernels/cuda/Test__CUDAServingRecurrentStateBank.cpp")
+        string(REPLACE "|" ";" _serving_test "${_serving_test}")
+        list(POP_FRONT _serving_test _target _name _kind)
+        list(TRANSFORM _serving_test PREPEND "integration/")
+        set(_target v2_integration_cuda_${_target})
+        add_executable(${_target} ${_serving_test})
+        target_include_directories(${_target} PRIVATE integration/backends)
+        if(LLAMINAR_SHARED_CORE)
+            target_link_libraries(${_target} PRIVATE llaminar2_core GTest::gtest GTest::gtest_main)
+        else()
+            target_link_libraries(${_target} PRIVATE
+                -Wl,--start-group llaminar2_core -Wl,--whole-archive cuda_backend -Wl,--no-whole-archive -Wl,--end-group
+                GTest::gtest GTest::gtest_main)
+        endif()
+        add_v2_test(V2_Integration_${_name}
+            COMMAND $<TARGET_FILE:${_target}>
+            LABELS "V2;Integration;ProductionTestPreflight;CUDA;Serving;PagedKV;${_kind};Regression"
+            MPI_PROCS 1 NO_MODELS TIMEOUT 180
+            ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1")
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_${_name})
+    endforeach()
     add_v2_test(V2_Integration_CUDA_MoEArrivalFirstReplayAfterRequestReset
         COMMAND $<TARGET_FILE:v2_integration_cuda_graph_capture>
             --gtest_filter=Test__CUDAGraphCapture.FirstArrivalReplayAfterRequestResetUsesNewGrid
@@ -34456,6 +34485,32 @@ add_v2_test(V2_Integration_ServingPageRulesReplay
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
     ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ServingPageRulesReplay)
+
+# The rules of a GPU serving session on host memory: what the captured window runs, and the host side that drives it.
+foreach(_serving_rule IN ITEMS
+        "serving_step_rules|kernels/common/Test__ServingStepRulesReplay.cpp|ServingStepRules|Replay"
+        "serving_penalty_rules|kernels/common/Test__ServingPenaltyRulesReplay.cpp|ServingPenaltyRules|Replay"
+        "gpu_serving_session|execution/serving/Test__GPUServingSession.cpp|GPUServingSession|Lifecycle"
+        "gpu_serving_pages|execution/serving/Test__GPUServingPages.cpp|GPUServingPages|Geometry"
+        "paged_body_binding|kernels/common/Test__PagedBodyBinding.cpp|PagedBodyBinding|Contract")
+    string(REPLACE "|" ";" _serving_rule "${_serving_rule}")
+    list(GET _serving_rule 0 _target)
+    list(GET _serving_rule 1 _source)
+    list(GET _serving_rule 2 _name)
+    list(GET _serving_rule 3 _kind)
+    add_executable(v2_unit_${_target} unit/${_source})
+    target_link_libraries(v2_unit_${_target} PRIVATE llaminar2_core GTest::gtest GTest::gtest_main)
+    add_v2_test(V2_Unit_${_name}
+        COMMAND $<TARGET_FILE:v2_unit_${_target}>
+        LABELS "V2;Unit;Serving;${_kind};Regression"
+        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
+    add_v2_test(V2_Integration_${_name}${_kind}
+        COMMAND $<TARGET_FILE:v2_unit_${_target}>
+        LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Serving;${_kind};Regression"
+        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_${_name}${_kind})
+endforeach()
 
 # Test: canonical topology-wide CPU/GPU admission and live allocation ledger
 add_executable(v2_test_physical_memory_authority

@@ -1061,9 +1061,33 @@ develop has none for the host boundary.
   then replace a table entry while an older reader still uses the old frame.
 - An index entry also names its recurrent checkpoint and its terminal state.
   Their banks are priced by PMA beside the pool.
-- One controller kernel at the start of a step applies the inputs, plans, grants
-  frames and sets the grids. Its rules are written once and run on the device and
-  in host tests.
+- The rules of a step (who runs, which frames, when a request ends) are written once
+  and run in the control kernels and in host tests.
+
+#### The captured window
+
+- A launch is one window: apply the commands of the host, then up to W steps, then one
+  report. A step decodes one token for every request that may produce one and computes
+  one chunk of the oldest prompt that is not complete.
+- One body of the model is captured for each exact number of rows: decode for 1 to N
+  requests, and pieces of a prompt of 2, 4 and so on rows up to the chunk size. A chunk
+  runs as the largest pieces that fit. Where it is cut depends on where its computation
+  starts and on its length, never on other requests. No body has padded rows.
+- On CUDA the bodies are the cases of one `SWITCH` in a `WHILE`, so the kernel limit
+  counts the largest one. The kernels around a body give it its tokens, positions and
+  attention work, draw with the settings of each request, and commit.
+- A row finds its KV through the table of its request and its recurrent state through a
+  list of seats. Both are device data, so a body does not know its requests.
+- Pages are granted only if afterwards some order exists in which every request that
+  holds pages can finish. Prompts start in the order of their requests.
+- The first output of a prompt is drawn with its last piece. Without a permission the
+  request keeps it and waits; clients ask for output after they know that the prompt is
+  ready. Outputs that a client chooses stand in the token list before the step and
+  replace what is drawn.
+- Between two windows the host admits, permits, forces, cancels and releases, and clears
+  the states of a seat before a new request uses it, all in the order of the same stream.
+  The report has the seats and the new outputs. The host keeps no lengths, pages or
+  sampling state of its own.
 
 #### Live work and grids
 

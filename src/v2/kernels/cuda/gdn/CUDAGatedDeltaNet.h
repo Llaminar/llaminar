@@ -14,6 +14,7 @@
 #pragma once
 
 #include "../../../tensors/TensorKernels.h"
+#include "kernels/common/SeatStateScope.h"
 #include "../../../interfaces/IWorkspaceConsumer.h"
 #include "../../../execution/local_execution/device/WorkspaceDescriptor.h"
 #include "../../../execution/local_execution/graph/GraphCaptureGuard.h"
@@ -1014,6 +1015,31 @@ namespace llaminar2
                 rows, n_k_heads, n_v_heads,
                 head_dim_k, head_dim_v, global_v_head_offset,
                 device_ordinal_, stream_);
+        }
+
+        /** @copydoc ITensorGatedDeltaNet::recurrentStepOfSeats */
+        bool recurrentStepOfSeats(
+            const float *merged_qkv, const float *alpha, const float *beta_raw,
+            const float *A_log, const float *dt_bias, float *output,
+            int requests, int n_k_heads, int n_heads, int d_k, int d_v,
+            int global_v_head_offset, bool use_qk_l2norm) override
+        {
+            if (!SeatStateScope::seats() || !stream_ || requests <= 0 || verifier_state_capture_)
+            {
+                LOG_ERROR("[CUDAGatedDeltaNet] a step by seat needs its seat list, a stream and no verifier");
+                return false;
+            }
+            cudaGDN_gpu_set_device(device_ordinal_);
+            // The list may name any seat, so the whole bank has to be there, whatever n is.
+            if (!ensureRequestStateBank(request_state_bank_capacity_, n_heads * d_k * d_v))
+                return false;
+            return gdn::launchCUDAMergedRecurrence({
+                .rows = DeviceRequestRowRanges::fullyActiveRequests(requests, 1),
+                .key_heads = n_k_heads, .value_heads = n_heads, .key_width = d_k, .value_width = d_v,
+                .global_value_offset = global_v_head_offset, .use_qk_l2norm = use_qk_l2norm,
+                .merged = merged_qkv, .alpha = alpha, .beta_raw = beta_raw, .A_log = A_log, .dt_bias = dt_bias, .output = output,
+                .initial_state = request_state_bank_, .updated_state = request_state_bank_,
+                .recurrence_layout = recurrence_layout_}, stream_);
         }
 
         /** @return Whether a chunk takes the route that splits, prepares and runs in two kernels. */

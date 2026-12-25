@@ -35,6 +35,7 @@
 #include "kernels/common/NativeTileCompletion.h"
 #include "config/CollectiveBackendType.h"
 #include "config/TensorParallelConfig.h"
+#include "execution/config/GPUServingSelection.h"
 #include "execution/config/RuntimeConfig.h"
 #include "execution/mtp/MTPGraphOwnerPlan.h"
 #include "execution/mtp/MTPWeightManifest.h"
@@ -279,6 +280,8 @@ struct DevicePlanConfig
 {
     /** Select packed instead of ring accounting; the result belongs to MemoryPlan. */
     std::optional<PackedCPUServingRequest> packed_cpu_serving_request;
+    /** Serve on one GPU from a paged pool. The runner itself keeps a batch of one; the seats are in the request. */
+    std::optional<GPUServingRequest> gpu_serving_request;
 
     /** Pure original source index; never a physical capacity, quota or live weight authority. */
     std::shared_ptr<const PlanningTensorIndex> source_tensor_index;

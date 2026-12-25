@@ -3175,6 +3175,23 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                 // than a second ring tier. Keep the user's terminal-state policy.
                 participant.prefix_cache = prefix;
             }
+            else if (device_configs.size() == 1 && device_configs.front().device.is_cuda())
+            {
+                auto &participant = device_configs.front();
+                const bool whole = ranks == 1 && !plan_.usesGlobalTP() && !plan_.usesLocalTP() && !plan_.usesLocalPP() && !stages &&
+                    !config_.moe_routed_expert_plan && !retained_prepared_weight_plan_validated_;
+                no_paged_pool_reason_ = gpuServingRefusal({.serving = config_.servesRequests(), .single_cuda = whole,
+                    .mtp = retainsMTPGraphCapacity(plan_.runtime.mtp), .architecture = profile.architecture});
+                if (no_paged_pool_reason_.empty())
+                {
+                    if (std::string geometry_error; !serving_geometry.aligned(&geometry_error))
+                        return setError("Serving on the GPU is refused: " + geometry_error);
+                    participant.gpu_serving_request = GPUServingRequest{std::max(1, plan_.runtime.batch_size), serving_geometry, kGPUServingWindowSteps};
+                    participant.batch_size = 1;
+                }
+                else if (const std::string refusal = ringPrefixCacheStorageRefusal(prefix); !refusal.empty())
+                    return setError(refusal);
+            }
             else if (const std::string refusal = ringPrefixCacheStorageRefusal(prefix); !refusal.empty())
             {
                 return setError(refusal);
@@ -3548,6 +3565,7 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
             return false;
         admitted_packed_serving_kv_ = plan.packedCPUServingKV();
         admitted_packed_serving_shifted_kv_ = plan.packedCPUServingShiftedKV();
+        admitted_gpu_serving_ = plan.gpuServing();
         if (const auto &packed = admitted_packed_serving_kv_; packed && plan_.runtime.prefix_cache.enabled)
         {
             // Retained prefixes share the pool with running requests, so the
@@ -4273,8 +4291,12 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
         // Build config from execution plan via canonical factory
         auto runner_config = InferenceRunnerConfig::fromPlan(plan_);
         runner_config.packed_cpu_serving_kv = admitted_packed_serving_kv_;
-        if (runner_config.packed_cpu_serving_kv)
+        runner_config.gpu_serving = admitted_gpu_serving_;
+        if (runner_config.packed_cpu_serving_kv || runner_config.gpu_serving)
             runner_config.prefix_cache.enabled = false;
+        // The seats belong to the session. A body has as many rows as it needs, but the runner has no requests of its own.
+        if (runner_config.gpu_serving)
+            runner_config.batch_size = 1;
         runner_config.dspark_cpu = dspark_cpu_requirements_;
         runner_config.mtp_draft_diet = config_.mtp_draft_diet;
         runner_config.dspark_cuda = dspark_cuda_requirements_;

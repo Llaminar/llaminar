@@ -20,6 +20,7 @@
 #include "../../execution/moe/MoEIntermediateShardStaticGraphAdmission.h"
 #include "../../execution/moe/MoERoutedExpertPlacementPlan.h"
 #include "../../kernels/IHybridKVCache.h"
+#include "../../kernels/common/PagedBodyRecorder.h"
 #include "../../memory/BufferId.h"
 #include "../../utils/Logger.h"
 
@@ -899,13 +900,16 @@ namespace llaminar2
          * explicit device conversion path because rotating before
          * quantization changes that representation's established arithmetic.
          */
+        // Pages have one rule for each codec, whatever the ring of the same precision does.
+        const auto *body = forward_input_construction_ ? forward_input_construction_->paged_body : nullptr;
         const bool native_floating_cache =
             config_.kv_cache_precision == KVCachePrecision::AUTO ||
             config_.kv_cache_precision == KVCachePrecision::FP16 ||
             config_.kv_cache_precision == KVCachePrecision::FP32;
-        const bool device_transforms_cached_keys =
-            cache_backed && device.is_gpu() && config_.rope_on_read &&
-            !native_floating_cache;
+        const bool device_transforms_cached_keys = body
+            ? paged_attention::isAnchored(body->binding().layers.front().codec)
+            : cache_backed && device.is_gpu() && config_.rope_on_read &&
+                  !native_floating_cache;
         return {
             .prefill_parallel_axis =
                 attention::AttentionPrefillParallelAxis::GeometrySelected,
@@ -1065,6 +1069,16 @@ namespace llaminar2
         const int kv_stage_layer = kvCacheLayerForGraphStage(
             kv_cache, layer_idx, config_.pp_layer_offset, layer_idx_is_cache_local);
 
+        if (auto *body = forward_input_construction_ ? forward_input_construction_->paged_body : nullptr)
+        {
+            requirePagedBody(*body, kv_cache, seq_len, batch_size, request_sequence_lengths_device, device);
+            graph.addNode(prefix + "kv_append", ComputeStageFactory::createPagedBodyAppend({
+                .device_id = device, .body = body, .layer = pooledKVLayer(kv_stage_layer), .K = buffers.K, .V = buffers.V,
+                .k_buffer_id = buffers.idFor(BufferId::K_PROJ), .v_buffer_id = buffers.idFor(BufferId::V_PROJ)}), device);
+            graph.addDependency(prefix + "kv_append", rope_dependency);
+            for (const auto &source : cache_source_dependencies) graph.addDependency(prefix + "kv_append", source);
+            return prefix + "kv_append";
+        }
         auto *pooled = forward_input_construction_
             ? forward_input_construction_->pooled_kv : nullptr;
         const auto *pooled_group = forward_input_construction_
@@ -1273,6 +1287,16 @@ namespace llaminar2
         return static_cast<int>(section);
     }
 
+    void QwenGraphBase::requirePagedBody(const IPagedBodyRecorder &body, const IKVCache *kv_cache, int seq_len, int batch_size,
+        const int32_t *sequence_lengths_device, DeviceId device) const
+    {
+        const auto &b = body.binding();
+        if (!device.is_gpu() || kv_cache || forward_input_construction_->pooled_kv || forward_input_construction_->pooled_kv_group)
+            throw std::invalid_argument("A serving body on a GPU has the page pool as the only owner of its KV");
+        if (sequence_lengths_device || b.rows != seq_len * batch_size || (b.decode ? seq_len : batch_size) != 1)
+            throw std::invalid_argument("A serving body has exact rows: one of each request, or some of one request");
+    }
+
     bool QwenGraphBase::constructsPooledKV() const noexcept
     {
         return forward_input_construction_ &&
@@ -1396,6 +1420,16 @@ namespace llaminar2
             return *terminal;
         if (identity.consumer() == GraphAttentionConsumer::Selected)
             throw std::logic_error("Flash Next full-attention layer requires a native selected-index graph consumer");
+
+        if (auto *body = forward_input_construction_ ? forward_input_construction_->paged_body : nullptr)
+        {
+            // The pages are the only source, for the first row of a request as for any other.
+            graph.addNode(prefix + "attention", ComputeStageFactory::createPagedBodyAttention({
+                .device_id = device, .body = body, .layer = pooledKVLayer(kv_stage_layer), .Q = buffers.Q, .output = buffers.attn_output,
+                .q_buffer_id = buffers.idFor(BufferId::Q_PROJ), .output_buffer_id = buffers.idFor(BufferId::ATTN_OUTPUT)}), device);
+            graph.addDependency(prefix + "attention", kv_append_dependency);
+            return prefix + "attention";
+        }
 
         // --- Determine K/V source for attention ---
         ITensor *K_for_attn = buffers.K;

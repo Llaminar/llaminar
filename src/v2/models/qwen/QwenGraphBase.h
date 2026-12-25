@@ -350,6 +350,9 @@ namespace llaminar2
         int pooledKVLayerFor(const PooledKVBlockForward &member, int stage_layer) const;
         /** @return Whether this graph construction binds a pooled (paged) KV owner. */
         bool constructsPooledKV() const noexcept;
+        /** @throws std::invalid_argument if @p body is not the only KV owner of a GPU graph with its exact rows. */
+        void requirePagedBody(const IPagedBodyRecorder &body, const IKVCache *kv_cache, int seq_len, int batch_size,
+                              const int32_t *sequence_lengths_device, DeviceId device) const;
 
         virtual std::optional<std::string> addModelAttentionConsumer(
             ComputeGraph &graph, const AttentionConsumerBinding &binding);

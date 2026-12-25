@@ -141,4 +141,22 @@ struct PrefillWork
     SERVING_PAGE_RULE Row at(int i) const { return {first.request, first.position + static_cast<std::uint32_t>(i)}; }
 };
 SERVING_PAGE_RULE int prefillTiles(int rows) { return (rows + kTileQueries - 1) / kTileQueries; }
+
+/** @brief Summaries of a decode step: parts of all rows x query heads. */
+struct SummaryBank
+{
+    float *sum;     ///< x width, in the stored basis of the codec.
+    float *highest; ///< Largest score.
+    float *total;   ///< Sum of the weights relative to it; zero for an empty part.
+};
+
+/** @brief One attention layer: where its pages are and how its heads are arranged. */
+struct Layer
+{
+    Codec codec;
+    Section section;
+    CodecTables tables;
+    Heads heads;
+    float scale; ///< Of a score, before the softmax.
+};
 } // namespace llaminar2::paged_attention

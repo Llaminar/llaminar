@@ -1722,6 +1722,14 @@ namespace llaminar2
             condition_word && ((*condition_word != 0u) == NonZero) ? 1u : 0u);
     }
 
+    /** @brief Select the branch of a SWITCH by a device word; a value without a branch runs none. */
+    __global__ void updateDeviceControlledCase(
+        cudaGraphConditionalHandle handle,
+        const uint32_t *condition_word)
+    {
+        cudaGraphSetConditional(handle, *condition_word);
+    }
+
     /**
      * @brief Publish whether a validated transaction selector reaches one threshold.
      *
@@ -1915,11 +1923,12 @@ namespace llaminar2
                 return result;
             }
 
-            if (isSelectorThresholdConditional(fragment.execution))
+            if (isSelectorThresholdConditional(fragment.execution) ||
+                fragment.execution == DeviceControlledLoopFragmentExecution::CaseOfDeviceWord)
             {
                 result.error = cudaErrorInvalidValue;
                 result.operation =
-                    "selector-gated fragment requires selector-aware composer";
+                    "a fragment selected by threshold or case requires a composer that sees its group";
                 return result;
             }
 
@@ -1930,6 +1939,74 @@ namespace llaminar2
                 dependency,
                 fragment,
                 std::span<const CUDAGraphCapture *const>(&single_fragment, 1u));
+        }
+
+        /**
+         * @brief Append alternatives behind one native SWITCH: branch i runs when the device word is i.
+         * @param fragments Consecutive fragments of one device word, with cases 0, 1, 2 and so on. Several
+         *        fragments of one case run in their order.
+         */
+        DeviceControlledFragmentAppendResult appendDeviceControlledCases(
+            CUDAGraphCapture &owner,
+            cudaGraph_t transaction_graph,
+            cudaGraphNode_t dependency,
+            std::span<const DeviceControlledLoopFragment> fragments,
+            std::span<const CUDAGraphCapture *const> cuda_fragments)
+        {
+            DeviceControlledFragmentAppendResult result;
+            const auto step = [&](const char *operation, cudaError_t error) {
+                result.error = error;
+                result.operation = error == cudaSuccess ? nullptr : operation;
+                return error == cudaSuccess;
+            };
+            int last_case = -1;
+            for (const auto &fragment : fragments)
+            {
+                if (fragment.case_index != last_case && fragment.case_index != last_case + 1)
+                    last_case = -1;
+                else
+                    last_case = fragment.case_index;
+                if (last_case < 0)
+                {
+                    step("SWITCH cases must be 0, 1, 2 and so on", cudaErrorInvalidValue);
+                    return result;
+                }
+            }
+            cudaGraphConditionalHandle handle = 0;
+            if (!step("cudaGraphConditionalHandleCreate(SWITCH)",
+                    cudaGraphConditionalHandleCreate(&handle, transaction_graph, 0, 0)))
+                return result;
+            const uint32_t *word = fragments.front().condition_word_device;
+            void *arguments[] = {&handle, &word};
+            cudaKernelNodeParams selector{};
+            selector.func = reinterpret_cast<void *>(updateDeviceControlledCase);
+            selector.gridDim = selector.blockDim = dim3(1, 1, 1);
+            selector.kernelParams = arguments;
+            cudaGraphNode_t selected = nullptr;
+            if (!step("cudaGraphAddKernelNode(SWITCH selector)",
+                    cudaGraphAddKernelNode(&selected, transaction_graph, dependency ? &dependency : nullptr, dependency ? 1 : 0, &selector)))
+                return result;
+            cudaGraphNodeParams branches{};
+            branches.type = cudaGraphNodeTypeConditional;
+            branches.conditional.handle = handle;
+            branches.conditional.type = cudaGraphCondTypeSwitch;
+            branches.conditional.size = static_cast<unsigned int>(last_case + 1);
+            if (!step("cudaGraphAddNode(SWITCH)",
+                    cudaGraphAddNode(&result.tail, transaction_graph, &selected, nullptr, 1, &branches)))
+                return result;
+            CudaConditionalNodeRegistry::instance().registerNode(transaction_graph, result.tail,
+                detail::GPUGraphNodeCategory::ConditionalSwitch, branches.conditional.phGraph_out, branches.conditional.size);
+            cudaGraphNode_t body = nullptr; // The last node of the case so far.
+            for (std::size_t i = 0; i < fragments.size(); ++i)
+            {
+                if (i == 0 || fragments[i].case_index != fragments[i - 1].case_index) body = nullptr;
+                const cudaGraphNode_t before = body;
+                if (!step("SWITCH branch import",
+                        owner.importKernelLaunchTemplate(&body, branches.conditional.phGraph_out[fragments[i].case_index],
+                            before ? &before : nullptr, before ? 1 : 0, *cuda_fragments[i])))
+                    return result;
+            }
+            return result;
         }
 
         /**
@@ -4231,6 +4308,24 @@ namespace llaminar2
         {
             const DeviceControlledLoopFragment &fragment =
                 ordered_body_fragments[fragment_index];
+            if (fragment.execution == DeviceControlledLoopFragmentExecution::CaseOfDeviceWord)
+            {
+                size_t group_end = fragment_index;
+                while (group_end < ordered_body_fragments.size() &&
+                       ordered_body_fragments[group_end].execution == fragment.execution &&
+                       ordered_body_fragments[group_end].condition_word_device == fragment.condition_word_device)
+                    ++group_end;
+                const size_t cases = group_end - fragment_index;
+                const auto appended = appendDeviceControlledCases(*this, loop_body, transaction_tail,
+                    ordered_body_fragments.subspan(fragment_index, cases),
+                    std::span<const CUDAGraphCapture *const>(validated_fragments.data() + fragment_index, cases));
+                if (!appended.succeeded())
+                    return fail(appended.operation, appended.error);
+                transaction_tail = appended.tail;
+                conditional_fragment_count += cases;
+                fragment_index = group_end;
+                continue;
+            }
             if (isDeviceWordConditional(fragment.execution))
             {
                 const size_t group_begin = fragment_index;

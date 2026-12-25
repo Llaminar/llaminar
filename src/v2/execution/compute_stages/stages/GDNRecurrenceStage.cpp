@@ -27,6 +27,7 @@
  */
 
 #include "GDNRecurrenceStage.h"
+#include "kernels/common/SeatStateScope.h"
 #include "kernels/gdn/GDNPlanarRecurrence.h"
 #include "transfer/TransferEngine.h"
 #include "backends/ExplicitGPUStream.h"
@@ -73,7 +74,7 @@ namespace llaminar2
                     std::uint64_t(params_.gpu_retained_workspace->terminalKind()), std::uint64_t{0x52455441494e4544}})
                 identity ^= word + 0x9e3779b97f4a7c15ULL + (identity << 6) + (identity >> 2);
         }
-        return identity;
+        return identity ^ reinterpret_cast<std::uintptr_t>(params_.serving_seats);
     }
 
     std::array<const TensorBase *, 6> GDNRecurrenceStage::retainedTensors() const
@@ -1297,6 +1298,7 @@ namespace llaminar2
         // =====================================================================
         if (device().is_gpu())
         {
+            const SeatStateScope seat_states(params_.serving_seats);
             if(std::holds_alternative<GDNPreparedQKBinding>(params_.qk_contract)&&
                 (params_.seq_len!=1||params_.request_count!=1||
                 (params_.request_seq_len!=0&&params_.request_seq_len!=1)||
@@ -1324,9 +1326,17 @@ namespace llaminar2
             const int nkh = (params_.n_k_heads > 0) ? params_.n_k_heads : params_.n_heads;
             // This is immutable input geometry, not a recovery/capability branch.
             const bool prepared_qk=std::holds_alternative<GDNPreparedQKBinding>(params_.qk_contract);
+            // One token of each request of a serving body, for any number of requests.
+            const bool seat_step = params_.serving_seats && params_.seq_len == params_.request_count;
+            if (params_.serving_seats && (!merged_qkv || prepared_qk || params_.request_seq_lens_device ||
+                                          (!seat_step && params_.request_count != 1)))
+            {
+                LOG_ERROR("[GDNRecurrenceStage] A serving body has merged rows without lengths: one of each request, or some of one");
+                return false;
+            }
             const bool direct_merged_m1 =
-                merged_qkv && params_.seq_len == 1 &&
-                (prepared_qk || nkh != params_.n_heads || params_.global_v_head_offset != 0);
+                merged_qkv && (seat_step || (params_.seq_len == 1 &&
+                (prepared_qk || nkh != params_.n_heads || params_.global_v_head_offset != 0)));
 
             const int prenorm_per_req = params_.request_count > 1 ? params_.request_seq_len : params_.seq_len;
             const bool use_prenorm_merged_prefill =
@@ -1441,7 +1451,11 @@ namespace llaminar2
                     LOG_ERROR("[GDNRecurrenceStage] Merged decode row stride exceeds native indexing");
                     return false;
                 }
-                if(const auto *p=std::get_if<GDNPreparedQKBinding>(&params_.qk_contract))
+                if (seat_step)
+                    ok = params_.kernel->recurrentStepOfSeats(static_cast<const float *>(q_base->gpu_data_ptr()),
+                        d_alpha, d_beta, d_alog, d_dtbias, d_output, params_.request_count, nkh, params_.n_heads,
+                        params_.d_k, params_.d_v, params_.global_v_head_offset, params_.use_qk_l2norm);
+                else if(const auto *p=std::get_if<GDNPreparedQKBinding>(&params_.qk_contract))
                 {
                     auto execution=gpuExecution();execution.requirePreparedInput(p->storage);
                     const auto *bank=dynamic_cast<const TensorBase*>(p->storage);

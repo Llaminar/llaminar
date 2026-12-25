@@ -3,6 +3,9 @@
  * @brief DeviceGraphOrchestrator method shard (60110..65100).
  */
 #include "DeviceGraphOrchestratorInternal.h"
+#include "execution/serving/GPUServingGeometry.h"
+#include "execution/serving/GPUServingRecurrentStateBank.h"
+#include "kernels/common/PagedBodyRecorder.h"
 #include <chrono>
 #include <iomanip>
 #include "utils/DebugEnv.h"
@@ -1337,7 +1340,7 @@ namespace llaminar2
 
     std::string DeviceGraphOrchestrator::servingRowsUnsupportedReason() const
     {
-        if (packed_cpu_serving_kv_) return {};
+        if (packed_cpu_serving_kv_ || gpu_serving_window_) return {};
         if (!state_.device_id.is_cpu())
             return "continuous batching on " + state_.device_id.toString() +
                    " requires GPU retained serving execution, which is not implemented yet";
@@ -3619,6 +3622,21 @@ namespace llaminar2
             return false;
         }
 
+        // A serving session declares exactly the bodies that its window captures. Their recorders are never used, but the
+        // graphs below name them, so they go last.
+        std::vector<std::unique_ptr<IPagedBodyRecorder>> declared_bodies;
+        const auto declared_body = [&](int rows, bool piece) {
+            declared_bodies.push_back(declarePagedBody(gpu_serving_->pages.layers, rows, piece));
+            std::string error;
+            ModelBuffers buffers = state_.toModelBuffers();
+            buffers.logits = servingBodyLogits(rows, piece, static_cast<int>(gpu_serving_->seats), error);
+            if (!buffers.logits) throw std::runtime_error(error);
+            setBuffers(buffers);
+            return servingBodyInput({.rows = rows, .seats = static_cast<int>(gpu_serving_->seats), .piece = piece,
+                .tokens = static_cast<const std::int32_t *>(request_token_ids_dev_), .positions = static_cast<const std::int32_t *>(request_position_ids_dev_),
+                .pages = declared_bodies.back().get(), .stream = publication_stream}, ForwardGraphSubmissionIntent::WorkspaceDeclaration);
+        };
+        if (gpu_serving_) initial_declaration_input = declared_body(1, false);
         auto result = buildForwardGraph(initial_declaration_input);
         if (!result)
         {
@@ -3751,6 +3769,16 @@ namespace llaminar2
                     moe.routed_prefill_config.overlay_segment_rows);
             }
         }
+        if (gpu_serving_)
+        {
+            for (int rows = 2; rows <= static_cast<int>(gpu_serving_->seats); ++rows)
+                if (!append_forward_participant(declared_body(rows, false), WorkspaceGraphParticipantRole::Decode, "forward_workspace_family_serving_requests"))
+                    return false;
+            for (int rows = 2; rows <= static_cast<int>(gpu_serving_->most_chunk_rows); rows *= 2)
+                if (!append_forward_participant(declared_body(rows, true), WorkspaceGraphParticipantRole::Prefill, "forward_workspace_family_serving_piece"))
+                    return false;
+            maximum_prefill_seq_len = 1; // No other graph runs in this process.
+        }
         std::vector<int> maximum_prefill_tokens;
         std::vector<int> maximum_prefill_positions;
         if (maximum_prefill_seq_len > 1)
@@ -3851,7 +3879,7 @@ namespace llaminar2
                 maximum_prefill_seq_len);
         std::vector<int> bucket_tokens;
         std::vector<int> bucket_positions;
-        if (state_.device_id.is_gpu() &&
+        if (state_.device_id.is_gpu() && !gpu_serving_ &&
             debugEnv().execution.gpu_graphs &&
             debugEnv().execution.prefill_graph_buckets &&
             batch_size == 1 &&

@@ -7,6 +7,7 @@
 #include <iomanip>
 #include "utils/DebugEnv.h"
 #include "utils/Logger.h"
+#include "kernels/common/PagedBodyRecorder.h"
 
 namespace llaminar2
 {
@@ -1002,8 +1003,18 @@ namespace llaminar2
             input.execution_role == ForwardExecutionRole::MTPCondition;
         const bool role_requires_decode =
             grouped_mtp_verifier || mtp_condition;
+        // A serving body has exact rows and one complete capture whatever its phase is. A piece of a prompt keeps the
+        // arithmetic of a prompt, but none of the bucket, padding and host replay state of the prefill cache.
         const bool is_decode =
-            input.execution_phase == ForwardExecutionPhase::Decode;
+            input.execution_phase == ForwardExecutionPhase::Decode || input.paged_body;
+        if (input.paged_body &&
+            (!setup_materialization || input.kv_cache || input.sequence_lengths || input.sequence_lengths_device ||
+             input.bucket_seq_len > 0 || !input.token_ids_device || !input.position_ids_device ||
+             input.execution_role != ForwardExecutionRole::MainInference))
+        {
+            LOG_ERROR("[ForwardExecutionEngine] A serving body is captured once, with device rows and the page pool as its only KV");
+            return false;
+        }
         if (live_mtp_request_batch_condition && !mtp_condition)
         {
             LOG_ERROR(
@@ -1270,6 +1281,7 @@ namespace llaminar2
                 .rehydrate_prefix_runtime_on_device =
                     effective_input.rehydrate_prefix_runtime_on_device,
                 .moe_placement_epoch = host.moePlacementEpoch(),
+                .paged_body_capture_identity = effective_input.paged_body ? effective_input.paged_body->captureIdentity() : uint64_t{0},
                 .snapshot_configuration_identity =
                     executor_.snapshotConfigurationEpoch()};
 

@@ -2404,6 +2404,7 @@ namespace llaminar2
         std::shared_ptr<const PagedKVInstancePlan> admitted_packed_serving_kv_; ///< Frozen rank BOM input, never repriced per session.
         /// Frozen MTP-shifted pool geometry beside the main pool; null without pooled MTP.
         std::shared_ptr<const PagedKVInstancePlan> admitted_packed_serving_shifted_kv_;
+        std::shared_ptr<const struct GPUServingGeometry> admitted_gpu_serving_; ///< Session on one GPU; its window belongs to the runner.
         std::unique_ptr<PagedKVInstance> pooled_instance_;
         /// MTP-shifted history instance (page role Shifted); null without pooled MTP.
         std::unique_ptr<PagedKVInstance> pooled_shifted_instance_;

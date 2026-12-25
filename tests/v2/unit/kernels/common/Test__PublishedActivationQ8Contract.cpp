@@ -47,6 +47,7 @@ TEST_F(Test__PublishedActivationQ8Contract, AnyOtherProjectionIsAnError)
     refused([&] { take(source, 2, 32, another_stream); });
     refused([&] { take(source, 2, 32, stream, sums + 1); });
     refused([&] { PublishedActivationQ8::take(source, codes + 32, scales, nullptr, 2, 32, stream); });
+    refused([&] { PublishedActivationQ8::take(source, codes, scales, nullptr, 2, 32, stream, ActivationQ8Format::Expert); });
     refused([&] { PublishedActivationQ8::requireNoneUnread(); });
     refused([&] { PublishedActivationQ8::publish(source, target, stream); });
 }

@@ -16,6 +16,7 @@
 #include "stages/ResidualAddStage.h"
 #include "stages/KVCacheAppendStage.h"
 #include "stages/PooledKVAppendStage.h"
+#include "stages/PagedBodyStages.h"
 #include "stages/KVCacheGatherStage.h"
 #include "stages/TPKVCacheStateAllGatherStage.h"
 #include "stages/AttentionComputeStage.h"
@@ -193,6 +194,11 @@ namespace llaminar2
         /** @brief P2 production caller: one pooled-page decode append (CPU single row). */
         static std::unique_ptr<IComputeStage> createPooledKVAppend(
             const PooledKVAppendStage::Params &params);
+
+        /** @brief One GPU attention layer's append into the pages of a captured serving body. */
+        static std::unique_ptr<IComputeStage> createPagedBodyAppend(const PagedBodyAppendStage::Params &params);
+        /** @brief The attention that reads the layer back from those pages. */
+        static std::unique_ptr<IComputeStage> createPagedBodyAttention(const PagedBodyAttentionStage::Params &params);
 
         /**
          * @brief Create a KV cache gather stage for batched decode

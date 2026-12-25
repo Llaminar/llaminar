@@ -143,7 +143,7 @@ namespace llaminar2
         if (orchestrator.hasPreparedDSparkCPUProgram()) return true;
         // Its state lies in the serving seats, so opening the first session declares its graphs.
         if (graph_config.flash_next && graph_config.paged_serving_state) return true;
-        if (!cpu_expert_family && !graph_config.requiresEagerWorkspaceFamilyManifest())
+        if (!cpu_expert_family && !graph_config.requiresEagerWorkspaceFamilyManifest() && !config.gpu_serving)
             return true;
 
         ScopedWeightLoadDetailTimer timer("graph.build.eager_graph_family_materialization");
@@ -3583,6 +3583,7 @@ namespace llaminar2
                 physicalMemoryAuthorityForModel(model_ctx);
             deps.weight_manager = weight_mgr;
             deps.packed_cpu_serving_kv = config.packed_cpu_serving_kv;
+            deps.gpu_serving = config.gpu_serving;
             deps.dspark_cpu = config.dspark_cpu;
             deps.dspark_cuda = config.dspark_cuda;
             orchestrator = std::make_unique<DeviceGraphOrchestrator>(

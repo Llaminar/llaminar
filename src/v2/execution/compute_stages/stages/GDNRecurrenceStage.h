@@ -128,6 +128,12 @@ namespace llaminar2
              * into a host scalar.
              */
             const int32_t *request_seq_lens_device = nullptr;
+            /**
+             * @brief GPU serving body: seat of each request on the device.
+             *
+             * With it, request r reads and writes the state in seat seats[r] of the bank, and every row is live.
+             */
+            const std::uint32_t *serving_seats = nullptr;
             int n_heads = 0;     ///< Value head count (recurrence operates with this)
             int n_k_heads = 0;   ///< Key head count (for QKV split; 0 = same as n_heads)
             int d_k = 0;         ///< Key head dimension

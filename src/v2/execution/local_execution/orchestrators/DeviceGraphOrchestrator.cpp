@@ -3,6 +3,8 @@
  * @brief DeviceGraphOrchestrator core lifecycle, rendezvous, trace logger, and initialization.
  */
 #include "DeviceGraphOrchestratorInternal.h"
+#include "execution/serving/GPUServingRecurrentStateBank.h"
+#include "execution/serving/GPUServingSession.h"
 #include "memory/DeviceArgmaxArenaGeometry.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUGeneration.h"
@@ -990,6 +992,7 @@ namespace llaminar2
         Dependencies deps,
         MemoryAuthorityMode memory_authority_mode)
         : packed_cpu_serving_kv_(std::move(deps.packed_cpu_serving_kv)),
+          gpu_serving_(std::move(deps.gpu_serving)),
           graph_builder_(std::move(deps.graph_builder)),
           mpi_ctx_(std::move(deps.mpi_ctx)),
           cache_config_(deps.cache_config),
@@ -1117,6 +1120,7 @@ namespace llaminar2
 
     DeviceGraphOrchestrator::~DeviceGraphOrchestrator()
     {
+        gpu_serving_window_.reset(); // Its graph contains captures of this runner.
         retireExecutionTopologyBeforeSharedStorageDetach();
         // A singleton DGO is its own complete parent owner. Shared participants
         // are detached by Rank only AFTER every child has crossed this phase.

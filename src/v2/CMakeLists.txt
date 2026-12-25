@@ -457,6 +457,8 @@ if(HAVE_CUDA)
         kernels/cuda/ops/CUDACastKernels.cu            # FP32↔FP16 cast kernels for mixed-precision allreduce
         kernels/cuda/ops/CUDATPKVStateKernels.cu       # TP-local K/V state deinterleave for phase-split decode caches
         kernels/cuda/paged/CUDAPagedAttention.cu       # Append and attention over the serving page pool, every KV codec
+        kernels/cuda/serving/CUDAServingWindow.cu      # Control kernels of a captured serving window
+        kernels/cuda/serving/CUDAServingSampler.cu     # Sampler with the settings of each request
         # Flash Attention 2 and Flash Decoding are physically sharded by family
         # and native KV type: seven complete, deterministic modules.
         kernels/cuda/attention/CUDAFlashAttentionShard0.cu
@@ -1970,6 +1972,8 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/cache/HybridCacheManager.cpp
     execution/compute_stages/stages/KVCacheAppendStage.cpp
     execution/compute_stages/stages/PooledKVAppendStage.cpp
+    execution/compute_stages/stages/PagedBodyStages.cpp
+    kernels/common/PagedBodyRecorder.cpp
     execution/compute_stages/stages/PooledKVBlockForward.cpp
     execution/compute_stages/stages/KVCacheGatherStage.cpp
     execution/compute_stages/stages/AttentionComputeStage.cpp
@@ -2015,6 +2019,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/local_execution/orchestrators/DeviceGraphOrchestratorOverlay.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorRuntime.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorPLE.cpp
+    execution/local_execution/orchestrators/DeviceGraphOrchestratorServingBodies.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorMovement.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorGeneration.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorServingGraphFamily.cpp
@@ -2531,6 +2536,11 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/serving/SingleRequestSession.cpp
     execution/serving/ServingMTPWindow.cpp
     execution/serving/CPUServingRecurrentStateBank.cpp
+    execution/serving/GPUServingRecurrentStateBank.cpp
+    execution/serving/GPUServingCodecTables.cpp
+    execution/serving/GPUServingGeometry.cpp
+    execution/serving/GPUServingPages.cpp
+    execution/serving/GPUServingSession.cpp
     execution/serving/CPUServingStateBank.cpp
     execution/serving/JoinedServingSeatState.cpp
     execution/serving/CPUServingMTPState.cpp
@@ -2886,6 +2896,8 @@ if(HAVE_CUDA)
         kernels/cuda/gemm/CUDAWeightPacker.cpp
         kernels/cuda/gemm/CUDAQuantisedGemmKernel.cpp
         kernels/cuda/ops/CUDAOpsKernels.cpp           # RMSNorm, SwiGLU, RoPE, Embedding ITensor implementations
+        kernels/cuda/paged/CUDAPagedBodyRecorder.cpp  # Append and attention of one captured serving body
+        execution/serving/CUDAServingWindowDevice.cpp # Memory, capture and launch of a serving window
         kernels/cuda/attention/CUDAFlashAttentionKernelT.cpp  # Flash Attention ITensor implementation
         kernels/cuda/moe/CUDAMoEKernel.cpp            # MoE kernel adapter (lifecycle, IQ tables, router gate cache)
         kernels/cuda/moe/CUDAMoEKernelRouting.cpp     # MoE kernel adapter (routing, rebalance, grouping, descriptors)

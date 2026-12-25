@@ -6,6 +6,7 @@
  * Expert routes with a separate non-FTZ contract do not use this helper.
  */
 #pragma once
+#include "kernels/common/DeviceQ8ActivationNumericalContract.h"
 #include "kernels/common/PublishedActivationQ8.h"
 #include <cuda_runtime.h>
 #include <cstddef>
@@ -47,8 +48,21 @@ namespace llaminar2::cuda::retained_projection
     {
         const int block = column / 32;
         const std::size_t offset = static_cast<std::size_t>(row) * target.columns + column;
-        int32_t sum = quantizeDenseK32Warp(value, target.codes + offset,
-            target.scales + static_cast<std::size_t>(row) * (target.columns / 32) + block, lane);
+        float *scale = target.scales + static_cast<std::size_t>(row) * (target.columns / 32) + block;
+        if (target.format == llaminar2::ActivationQ8Format::Expert)
+        {
+            namespace contract = llaminar2::device_q8_activation_contract;
+            float largest = contract::maximumAbsoluteValue(value, 0.0f);
+#pragma unroll
+            for (int mask = 16; mask > 0; mask >>= 1)
+                largest = contract::maximumAbsoluteValue(largest, __shfl_xor_sync(0xffffffffu, largest, mask));
+            const float block_scale = contract::scale(largest);
+            if (lane == 0u) *scale = block_scale;
+            target.codes[offset + lane] = static_cast<int8_t>(contract::quantize(value, block_scale));
+            return; // No reader of this format has weights with a zero point.
+        }
+        int32_t sum = quantizeDenseK32Warp(value, target.codes + offset, scale, lane);
+        if (!target.sums) return;
 #pragma unroll
         for (int mask = 16; mask > 0; mask >>= 1)
             sum += __shfl_xor_sync(0xffffffffu, sum, mask);

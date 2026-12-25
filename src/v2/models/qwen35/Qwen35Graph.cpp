@@ -19,6 +19,7 @@
 #include "execution/compute_stages/stages/GDNSpeculativeWorkspaceContract.h"
 #include "execution/compute_stages/stages/GDNLiveStateWorkspaceContract.h"
 #include "kernels/gdn/GDNPreparedQK.h"
+#include "kernels/common/PagedBodyRecorder.h"
 #include "../../config/GDNHeadAssignment.h"
 #include "Qwen35Schema.h"
 #include "../qwen4exp/Qwen4ExpProjectionWorkspace.h"
@@ -1252,7 +1253,16 @@ namespace llaminar2
         const std::vector<float *> *serving_row_recurrence = nullptr;
         const std::vector<float *> *serving_row_conv = nullptr;
         // A workspace declaration describes the graph before any seat exists.
-        if (bank && forward_input_construction_->graph_submission_intent !=
+        const std::uint32_t *body_seats = nullptr;
+        if (bank && device.is_gpu())
+        {
+            // A captured body finds the seats of its rows on the device.
+            const auto *body = forward_input_construction_->paged_body;
+            if (!body || sequence_lengths_device || body->binding().rows != total_tokens)
+                throw std::invalid_argument("A recurrent bank on a GPU serves exact rows of a serving body");
+            body_seats = body->binding().seats;
+        }
+        else if (bank && forward_input_construction_->graph_submission_intent !=
                 ForwardGraphSubmissionIntent::WorkspaceDeclaration)
         {
             const auto *seats = forward_input_construction_->gdn_live_seats;
@@ -1586,6 +1596,7 @@ namespace llaminar2
         // Use kernel instance from hybrid cache (lifetime tied to cache)
         conv_params.kernel = gdn_state->conv_kernel.get();
         conv_params.serving_row_states = serving_row_conv;
+        conv_params.serving_seats = body_seats;
 
         conv_params.qk_contract=qk_contract;
         conv_params.input_buffer_id = BufferId::GDN_QKV;
@@ -1666,6 +1677,7 @@ namespace llaminar2
         // Use kernel instance from hybrid cache (lifetime tied to cache)
         rec_params.kernel = gdn_state->rec_kernel.get();
         rec_params.serving_row_states = serving_row_recurrence;
+        rec_params.serving_seats = body_seats;
         rec_params.sequence_state_cache = kv_cache;
 
         graph.addNode(prefix + "gdn_recurrence",

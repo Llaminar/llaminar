@@ -196,7 +196,7 @@ namespace llaminar2
         {
             if (!params_.device_id.is_cuda() || !params_.norm_output || params_.norm_output->native_type() != TensorType::FP32)
                 throw std::invalid_argument("FusedResidualNormStage publishes INT8 rows from FP32 on CUDA only");
-            publishQ8(params_.seq_len, params_.hidden_dim);
+            publishQ8(params_.seq_len, params_.hidden_dim, params_.q8_reader);
         }
     }
 

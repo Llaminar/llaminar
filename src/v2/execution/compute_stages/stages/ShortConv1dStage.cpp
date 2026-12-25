@@ -13,6 +13,7 @@
  */
 
 #include "ShortConv1dStage.h"
+#include "kernels/common/SeatStateScope.h"
 #ifdef HAVE_ROCM
 #include "kernels/rocm/gdn/ROCmShortConvolution.h"
 #endif
@@ -754,6 +755,7 @@ namespace llaminar2
             //   - Arena inputs (GDN_QKV) via prepareForRead
             //   - Model weights (conv1d weight, bias) via contract.weight_tensors
             //   - Output (GDN_QKV) via prepareForWrite + markWritten
+            const SeatStateScope seat_states(params_.serving_seats);
             const float *d_input = static_cast<const float *>(input_base->gpu_data_ptr());
             const float *d_weight = static_cast<const float *>(weight_base->gpu_data_ptr());
             float *d_output = static_cast<float *>(const_cast<TensorBase *>(output_base)->gpu_data_ptr());
@@ -806,7 +808,7 @@ namespace llaminar2
             else if (request_batched)
             {
                 const int state_size = params_.channels * std::max(0, params_.kernel_size - 1);
-                if (!params_.request_seq_lens_device)
+                if (!params_.request_seq_lens_device && !params_.serving_seats)
                 {
                     LOG_ERROR("[ShortConv1dStage] GPU short-conv with dynamic real lengths requires device-owned request lengths");
                     return false;

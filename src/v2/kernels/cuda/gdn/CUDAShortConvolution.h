@@ -14,6 +14,7 @@
 #pragma once
 
 #include "../../../tensors/TensorKernels.h"
+#include "kernels/common/SeatStateScope.h"
 #include "../../../execution/local_execution/graph/GraphCaptureGuard.h"
 #include "../../../utils/Logger.h"
 #include "kernels/gdn/GDNInPlaceShortConv.h"
@@ -594,7 +595,7 @@ namespace llaminar2
             (void)conv_state;
             cudaGDN_gpu_set_device(device_ordinal_);
             const int required_state_size = channels * (kernel_size - 1);
-            if (!stream_ || !device_request_seq_lens ||
+            if (!stream_ || (!device_request_seq_lens && !SeatStateScope::seats()) ||
                 seq_len <= 0 || request_count <= 0 || request_seq_len <= 0 ||
                 seq_len != request_count * request_seq_len ||
                 required_state_size <= 0)

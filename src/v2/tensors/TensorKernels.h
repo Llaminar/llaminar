@@ -4980,6 +4980,24 @@ namespace llaminar2
         }
 
         /**
+         * @brief Advance n requests by one token each, in the bank of all seats, on a GPU.
+         *
+         * The seats are device data: SeatStateScope of the caller names them. All rows are live, so there are no
+         * lengths. The arithmetic of a row does not depend on n.
+         * @return False if this backend has no such kernel or the operands are incomplete; the caller fails.
+         */
+        virtual bool recurrentStepOfSeats(
+            const float *merged_qkv, const float *alpha, const float *beta_raw,
+            const float *A_log, const float *dt_bias, float *output,
+            int requests, int n_k_heads, int n_heads, int d_k, int d_v,
+            int global_v_head_offset, bool use_qk_l2norm)
+        {
+            (void)merged_qkv; (void)alpha; (void)beta_raw; (void)A_log; (void)dt_bias; (void)output;
+            (void)requests; (void)n_k_heads; (void)n_heads; (void)d_k; (void)d_v; (void)global_v_head_offset; (void)use_qk_l2norm;
+            return false;
+        }
+
+        /**
          * @brief Decode-equivalent verifier chunk directly from a merged QKV row layout.
          *
          * Some graph builders store GDN Q/K/V as one tensor row:

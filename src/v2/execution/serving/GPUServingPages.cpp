@@ -1,0 +1,71 @@
+/**
+ * @file GPUServingPages.cpp
+ * @brief Sections and kernel geometry of a page.
+ */
+#include "execution/serving/GPUServingPages.h"
+
+#include <cmath>
+#include <stdexcept>
+#include <string>
+
+namespace llaminar2
+{
+namespace
+{
+using paged_attention::Codec;
+constexpr std::uint64_t kSectionAlignment = 256;
+
+Codec codecOf(const KVNativeStorageLayout &layout)
+{
+    const bool anchored = layout.basis_scope == KVKeyBasisScope::RequestFirstSerialKey;
+    switch (layout.format)
+    {
+    case KVStorageFormat::FP32: return Codec::FP32;
+    case KVStorageFormat::FP16: return Codec::FP16;
+    case KVStorageFormat::BF16: return Codec::BF16;
+    case KVStorageFormat::Q8_1: return anchored ? Codec::AnchoredQ8_1 : Codec::Q8_1;
+    case KVStorageFormat::TQ4: return Codec::AnchoredTQ4;
+    case KVStorageFormat::TQ8: return Codec::AnchoredTQ8;
+    case KVStorageFormat::Q16_1: break;
+    }
+    throw std::invalid_argument(std::string("pages on a GPU have no ") + KVStorageFormatName(layout.format) + " codec");
+}
+} // namespace
+
+GPUServingPages GPUServingPages::of(const GPUServingAttention &a, int page_tokens, DeviceId device)
+{
+    if (!device.is_gpu()) throw std::invalid_argument("these pages belong to a GPU");
+    if (a.layers <= 0 || a.kv_heads <= 0 || a.head_dim <= 0 || a.query_heads <= 0 || a.query_heads % a.kv_heads)
+        throw std::invalid_argument("pages need attention layers whose KV heads each serve the same number of query heads");
+    if (page_tokens <= 0 || page_tokens % 16)
+        throw std::invalid_argument("the page size on a GPU must be a multiple of 16 tokens, it is " + std::to_string(page_tokens));
+    const auto storage = KVNativeStorageLayout::resolve(a.family, a.kv_heads, a.head_dim, a.format, device);
+    const auto page = storage.page();
+    const Codec codec = codecOf(storage);
+    // Blocks of a linear q8_1 row run over all heads, so a head must end with a block to be found alone.
+    if (page.key_bytes % a.kv_heads || page.value_bytes % a.kv_heads || (codec == Codec::Q8_1 && a.head_dim % 32))
+        throw std::invalid_argument("a KV head of " + std::to_string(a.head_dim) + " values does not end with a block of this codec");
+
+    GPUServingPages result;
+    for (int i = 0; i < a.layers; ++i)
+    {
+        const std::uint64_t offset = result.frame_bytes;
+        result.sections.push_back({offset, static_cast<std::uint32_t>(page.basis_bytes), static_cast<std::uint32_t>(page.rowBytes()), 1u});
+        paged_attention::Layer layer{};
+        layer.codec = codec;
+        layer.section.rows_offset = offset + page.basis_bytes;
+        layer.section.basis_bytes = static_cast<std::uint32_t>(page.basis_bytes);
+        layer.section.row_bytes = static_cast<std::uint32_t>(page.rowBytes());
+        layer.section.value_offset = static_cast<std::uint32_t>(page.key_bytes);
+        layer.section.key_head_bytes = static_cast<std::uint32_t>(page.key_bytes / a.kv_heads);
+        layer.section.value_head_bytes = static_cast<std::uint32_t>(page.value_bytes / a.kv_heads);
+        layer.section.page_rows = static_cast<std::uint32_t>(page_tokens);
+        layer.heads = {a.query_heads, a.kv_heads, a.head_dim, a.query_heads / a.kv_heads};
+        layer.scale = 1.0f / std::sqrt(static_cast<float>(a.head_dim));
+        result.layers.push_back(layer);
+        const std::uint64_t bytes = page.section().bytes(page_tokens);
+        result.frame_bytes += (bytes + kSectionAlignment - 1) / kSectionAlignment * kSectionAlignment;
+    }
+    return result;
+}
+} // namespace llaminar2

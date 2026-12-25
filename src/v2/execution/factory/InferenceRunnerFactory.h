@@ -119,6 +119,8 @@ namespace llaminar2
         int activation_seq_len = 0;
         /** Serving-only CPU state, replacing rather than duplicating the ring cache. */
         std::shared_ptr<const struct PagedKVInstancePlan> packed_cpu_serving_kv;
+        /** Serving session on one GPU, with pages instead of a ring cache. */
+        std::shared_ptr<const struct GPUServingGeometry> gpu_serving;
         /** Original admitted paired CPU plan for the concrete single-participant factory. */
         std::shared_ptr<const deepseek4::DSparkCPUColdExecutionRequirements> dspark_cpu;
         /** Original admitted paired CUDA plan for the concrete single-participant factory. */

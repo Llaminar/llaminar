@@ -7,6 +7,7 @@
 #include "CUDAOriginalRouterTopK.cuh"
 #include "CUDAExpertQ8Activation.cuh"
 #include "CUDAOriginalBF16RouterLogits.cuh"
+#include "kernels/common/PublishedActivationQ8.h"
 #include <mma.h>
 
 namespace
@@ -2774,8 +2775,10 @@ bool cudaMoE_internal_quantize_hidden_blockwise(
             if (!llaminar2::router_hadamard_q8::launch(
                     hidden, hidden_q8, hidden_scales, seq_len, d_model, stream, live_rows)) return false;
         }
-        else
+        else if (live_rows || !llaminar2::PublishedActivationQ8::take(hidden, hidden_q8, hidden_scales, nullptr, seq_len, d_model, stream,
+                                 llaminar2::ActivationQ8Format::Expert))
         {
+            // Otherwise the norm in front of the router has written these rows with the same quantizer.
             grouped_hidden_quantize_blockwise_rows_kernel<<<dim3(blocks_per_row, seq_len), 32, 0, cuda_stream>>>(
             hidden, hidden_q8, hidden_scales, seq_len, d_model, live_rows);
         }

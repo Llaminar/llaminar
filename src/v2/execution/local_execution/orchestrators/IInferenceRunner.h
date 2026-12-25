@@ -3196,6 +3196,9 @@ namespace llaminar2
             return "this execution topology has no serving seats";
         }
 
+        /** @return The captured window of a serving session on one GPU, or null when this runner has none. */
+        virtual class IServingWindowDevice *gpuServingWindow() { return nullptr; }
+
         /** @return Why the last forwardServingRows() failed, or empty after success. */
         virtual std::string servingRowError() const { return {}; }
 

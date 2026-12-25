@@ -3,6 +3,8 @@
  * @brief DeviceGraphOrchestrator method shard (13852..17630).
  */
 #include "DeviceGraphOrchestratorInternal.h"
+#include "execution/serving/GPUServingGeometry.h"
+#include "execution/serving/GPUServingRecurrentStateBank.h"
 #include "models/CoreAttentionActivationLayout.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUGeneration.h"
@@ -2620,6 +2622,22 @@ namespace llaminar2
             // Every position keeps its token embedding until a request brings image rows.
             if (const auto bank = graph_builder_->promptEmbeddingBank())
                 std::memset(bank->map->raw_mutable_data(), 0, bank->map->size_bytes());
+        }
+        else if (gpu_serving_)
+        {
+            const int attention_layers = config.hasRecurrentLayers()
+                ? static_cast<int>(std::ranges::count(config.layer_types, "full_attention")) : n_layers;
+            const auto &heads = gpu_serving_->pages.layers.front().heads;
+            if (!device.is_cuda() || batch_size != 1 || pp_stage_config_ || config.prefix_cache.enabled || !physical_memory_authority_ ||
+                gpu_serving_->pages.layers.size() != static_cast<std::size_t>(attention_layers) || gpu_serving_->context != static_cast<std::uint32_t>(max_seq_len) ||
+                heads.queries != config.n_heads || heads.keys != config.n_kv_heads || heads.width != config.head_dim)
+                throw std::invalid_argument("The graph of a serving session on a GPU differs from its admitted geometry: " +
+                    std::to_string(attention_layers) + " attention layers of " + std::to_string(config.n_heads) + "/" + std::to_string(config.n_kv_heads) + " x " +
+                    std::to_string(config.head_dim) + " for " + std::to_string(gpu_serving_->pages.layers.size()) + " page sections of " +
+                    std::to_string(heads.queries) + "/" + std::to_string(heads.keys) + " x " + std::to_string(heads.width));
+            if (config.hasRecurrentLayers())
+                gpu_serving_recurrent_bank_ = std::make_unique<GPUServingRecurrentStateBank>(participantHybridKVCacheConfig(config, device, 0, n_layers),
+                    static_cast<int>(gpu_serving_->seats), device, explicitGPUStreamForOperation("serving_recurrent_state"), physical_memory_authority_);
         }
         else if (!initializeKVCaches(batch_size, max_seq_len, n_layers, device, local_mpi_ctx))
         {

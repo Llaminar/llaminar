@@ -7,6 +7,7 @@
  */
 #include "kernels/common/GatedNormActivation.h"
 #include "kernels/common/PublishedActivationQ8.h"
+#include "kernels/common/RouterQ8Launch.h"
 
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
@@ -73,6 +74,26 @@ protected:
         return v;
     }
 
+    /** @brief The same for the format of routers and experts, whose own quantizer rounds the scale to 16 bits. */
+    void compareExpertFormat(const std::function<bool(float *, const ActivationQ8Target *)> &run)
+    {
+        const std::size_t n = std::size_t(s.rows) * s.columns;
+        Buffer<float> output(n), scales(n / 32), expected_output(n), expected_scales(n / 32);
+        Buffer<std::int8_t> codes(n), expected_codes(n);
+        ASSERT_TRUE(run(expected_output.device, nullptr));
+        ASSERT_TRUE(cudaMoE_publish_original_hidden_q8_rows(expected_output.device, expected_codes.device, expected_scales.device, s.rows, s.columns, 0, stream, nullptr));
+        const ActivationQ8Target target{codes.device, scales.device, nullptr, s.rows, s.columns, ActivationQ8Format::Expert};
+        ASSERT_TRUE(run(output.device, &target));
+        check(cudaStreamSynchronize(stream));
+        EXPECT_TRUE(sameBytes(output, expected_output));
+        EXPECT_TRUE(sameBytes(codes, expected_codes));
+        EXPECT_TRUE(sameBytes(scales, expected_scales));
+        // Nobody reads block sums of the dense format either when the weights have no zero point.
+        ActivationQ8Target dense{codes.device, scales.device, nullptr, s.rows, s.columns};
+        ASSERT_TRUE(run(output.device, &dense));
+        check(cudaStreamSynchronize(stream));
+    }
+
     /** @param run Launches the producer: output, and where to publish or null. */
     void compare(const std::function<bool(float *, const ActivationQ8Target *)> &run)
     {
@@ -124,6 +145,10 @@ TEST_P(Test__PublishedActivationQ8, ResidualNormWritesTheRowsOfTheQuantizer)
             (q8 ? sum_published : sum_alone).device, output, s.rows, s.columns, 1e-6f, 0, stream, q8);
     });
     EXPECT_TRUE(sameBytes(sum_alone, sum_published)) << "the residual stream itself";
+    compareExpertFormat([&](float *output, const ActivationQ8Target *q8) {
+        return cudaOps_fused_residual_rmsnorm_fp32(input.device, residual_input.device, gamma.device,
+            (q8 ? sum_published : sum_alone).device, output, s.rows, s.columns, 1e-6f, 0, stream, q8);
+    });
 }
 
 /** @brief Heads of 128 columns are the only geometry of this producer. */

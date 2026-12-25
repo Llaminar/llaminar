@@ -48,6 +48,7 @@ namespace llaminar2
     class PooledKVBlockForward;
     class CPUServingStateBank;
     class IGDNLiveStateSource;
+    class IPagedBodyRecorder;
     // Forward declarations
     class TensorBase;
     class ICPUKVCache;
@@ -803,8 +804,16 @@ namespace llaminar2
          * owns the bank; the graph borrows it for this construction only.
          */
         IGDNLiveStateSource *gdn_live_state = nullptr;
-        /** @brief Seat in @p gdn_live_state of each request row; set together with it. */
+        /** @brief Seat in @p gdn_live_state of each request row; set together with it on a CPU. */
         const std::vector<int> *gdn_live_seats = nullptr;
+        /**
+         * @brief GPU: the page pool as one captured serving body uses it.
+         *
+         * The graph records its appends and attention through this recorder instead of a ring cache. The rows are
+         * exact, so the input has no lengths: either batch_size requests with one row each, or one request with
+         * seq_len rows. Seats and positions are device data. The runner owns the recorder; it must outlive the graph.
+         */
+        IPagedBodyRecorder *paged_body = nullptr;
 
         // ----- Pipeline Parallelism -----
 

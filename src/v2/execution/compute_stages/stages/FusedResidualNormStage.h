@@ -69,6 +69,7 @@ namespace llaminar2
             /// Also write the output as INT8 blocks for the quantized projection right after this
             /// stage. CUDA prefill only; the FP32 output does not change.
             bool publish_q8 = false;
+            ActivationQ8Reader q8_reader = ActivationQ8Reader::Projection; ///< Who takes the INT8 rows.
 
             /// Active row count; zero derives the count from input rows.
             int seq_len = 0;

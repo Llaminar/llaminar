@@ -397,6 +397,16 @@ namespace llaminar2
         return std::make_unique<PooledKVAppendStage>(params);
     }
 
+    std::unique_ptr<IComputeStage> ComputeStageFactory::createPagedBodyAppend(const PagedBodyAppendStage::Params &params)
+    {
+        return std::make_unique<PagedBodyAppendStage>(params);
+    }
+
+    std::unique_ptr<IComputeStage> ComputeStageFactory::createPagedBodyAttention(const PagedBodyAttentionStage::Params &params)
+    {
+        return std::make_unique<PagedBodyAttentionStage>(params);
+    }
+
     std::unique_ptr<IComputeStage> ComputeStageFactory::createKVCacheGather(
         const KVCacheGatherStage::Params &params)
     {

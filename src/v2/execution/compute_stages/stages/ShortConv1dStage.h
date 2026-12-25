@@ -85,6 +85,12 @@ namespace llaminar2
              * `request_seq_len` and never read the host sequence-length vector.
              */
             const int32_t *request_seq_lens_device = nullptr;
+            /**
+             * @brief GPU serving body: seat of each request on the device.
+             *
+             * With it, request r reads and writes the state in seat seats[r] of the bank, and every row is live.
+             */
+            const std::uint32_t *serving_seats = nullptr;
             int channels = 0;            ///< Number of channels (= QKV dim)
             int kernel_size = 4;         ///< Convolution kernel width
             int layer_idx = -1;          ///< Logical model layer for stable graph workspace naming.
@@ -119,7 +125,7 @@ namespace llaminar2
         /** @return Added immutable activation/program identity; raw retains its original zero. */
         uint64_t graphCaptureVariantSignature() const override
         {
-            const auto identity=gdnQKCaptureIdentity(params_.qk_contract);
+            const auto identity=gdnQKCaptureIdentity(params_.qk_contract)^reinterpret_cast<std::uintptr_t>(params_.serving_seats);
             return params_.verifier_kernel_policy==LocalGPUExpertKernelPolicy::Generic?
                 identity:identity^0x51464e434f4e5601ULL;
         }

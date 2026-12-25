@@ -30,6 +30,7 @@
 #include "../ops/CUDAHelpers.cuh"
 #include "../../../utils/DebugEnv.h"
 #include "kernels/cuda/gemm/CUDADenseK32Activation.cuh"
+#include "kernels/common/SeatStateScope.h"
 #include "kernels/gdn/GDNDeinterleaveRows.h"
 #include "kernels/gdn/GDNInPlaceShortConv.h"
 #include "kernels/gdn/GDNMergedRecurrence.h"
@@ -524,7 +525,8 @@ namespace
         int snapshot_stride_floats,
         int max_snapshot_rows,
         int merged_key_heads = 0, int global_value_offset = 0,
-        CompactCapture compact_capture = {})
+        CompactCapture compact_capture = {},
+        const std::uint32_t *__restrict__ seats = nullptr) // Of each request, or null: request i has state i.
     {
         static_assert(CompactCapture::materialize_terminal || OutOfPlaceState,
             "Retained-only CUDA capture must read its explicit independent initial state");
@@ -553,13 +555,14 @@ namespace
             static_cast<size_t>(d_v);
         const float *state_source =
             OutOfPlaceState ? initial_state : updated_state;
+        const size_t bank = seats ? seats[request] : static_cast<unsigned>(request);
         const float *S_initial =
-            state_source + static_cast<size_t>(request) * request_state_stride +
+            state_source + bank * request_state_stride +
             static_cast<size_t>(h) * D_K * d_v;
         float *S_updated = nullptr;
         if constexpr (CompactCapture::materialize_terminal)
         {
-            S_updated = updated_state + static_cast<size_t>(request) * request_state_stride +
+            S_updated = updated_state + bank * request_state_stride +
                 static_cast<size_t>(h) * D_K * d_v;
         }
 
@@ -881,7 +884,8 @@ namespace
         int effective_row_idx,
         float *__restrict__ state_snapshots,
         int snapshot_stride_floats,
-        int max_snapshot_rows)
+        int max_snapshot_rows,
+        const std::uint32_t *__restrict__ seats)
     {
         cuda_gdn_recurrent_step_body<
             D_K, OutOfPlaceState, CUDAGDNInputLayout::ExpandedPlanar>(
@@ -889,7 +893,7 @@ namespace
             initial_state, updated_state, request_count, request_seq_len,
             n_heads, d_v, use_qk_l2norm, effective_seq_len_ptr,
             effective_row_idx, state_snapshots, snapshot_stride_floats,
-            max_snapshot_rows);
+            max_snapshot_rows, 0, 0, {}, seats);
     }
 
     /**
@@ -919,7 +923,8 @@ namespace
         int effective_row_idx,
         float *__restrict__ state_snapshots,
         int snapshot_stride_floats,
-        int max_snapshot_rows)
+        int max_snapshot_rows,
+        const std::uint32_t *__restrict__ seats)
     {
         cuda_gdn_recurrent_step_body<
             D_K, OutOfPlaceState, CUDAGDNInputLayout::ExpandedPlanar,
@@ -928,7 +933,7 @@ namespace
             initial_state, updated_state, request_count, request_seq_len,
             n_heads, d_v, use_qk_l2norm, effective_seq_len_ptr,
             effective_row_idx, state_snapshots, snapshot_stride_floats,
-            max_snapshot_rows);
+            max_snapshot_rows, 0, 0, {}, seats);
     }
 
     /**
@@ -960,7 +965,8 @@ namespace
         float *__restrict__ state_snapshots,
         int snapshot_stride_floats,
         int max_snapshot_rows,
-        int merged_key_heads, int global_value_offset)
+        int merged_key_heads, int global_value_offset,
+        const std::uint32_t *__restrict__ seats)
     {
         cuda_gdn_recurrent_step_body<
             D_K, OutOfPlaceState, CUDAGDNInputLayout::MergedPostConvolution>(
@@ -968,7 +974,7 @@ namespace
             initial_state, updated_state, request_count, request_seq_len,
             n_heads, d_v, use_qk_l2norm, effective_seq_len_ptr,
             effective_row_idx, state_snapshots, snapshot_stride_floats,
-            max_snapshot_rows, merged_key_heads, global_value_offset);
+            max_snapshot_rows, merged_key_heads, global_value_offset, {}, seats);
     }
 
     /**
@@ -999,7 +1005,8 @@ namespace
         float *__restrict__ state_snapshots,
         int snapshot_stride_floats,
         int max_snapshot_rows,
-        int merged_key_heads, int global_value_offset)
+        int merged_key_heads, int global_value_offset,
+        const std::uint32_t *__restrict__ seats)
     {
         cuda_gdn_recurrent_step_body<
             D_K, OutOfPlaceState, CUDAGDNInputLayout::MergedPostConvolution,
@@ -1008,7 +1015,7 @@ namespace
             initial_state, updated_state, request_count, request_seq_len,
             n_heads, d_v, use_qk_l2norm, effective_seq_len_ptr,
             effective_row_idx, state_snapshots, snapshot_stride_floats,
-            max_snapshot_rows, merged_key_heads, global_value_offset);
+            max_snapshot_rows, merged_key_heads, global_value_offset, {}, seats);
     }
 
     /**
@@ -1061,7 +1068,8 @@ namespace
             initial_state, updated_state,                                      \
             request_count, request_seq_len, n_heads, d_v, use_qk_l2norm,       \
             effective_seq_len_ptr, effective_row_idx, state_snapshots,          \
-            snapshot_stride_floats, max_snapshot_rows)
+            snapshot_stride_floats, max_snapshot_rows,                         \
+            llaminar2::SeatStateScope::seats())
 #define LLAMINAR_LAUNCH_CUDA_GDN_VALUE_RECURRENT(D_K, OUT_OF_PLACE)                  \
     cuda_gdn_value_major_recurrent_step_kernel<D_K, OUT_OF_PLACE>                          \
         <<<grid, kGdnRecurrentThreads, shared_bytes, stream>>>(                 \
@@ -1069,7 +1077,8 @@ namespace
             initial_state, updated_state,                                      \
             request_count, request_seq_len, n_heads, d_v, use_qk_l2norm,       \
             effective_seq_len_ptr, effective_row_idx, state_snapshots,          \
-            snapshot_stride_floats, max_snapshot_rows)
+            snapshot_stride_floats, max_snapshot_rows,                         \
+            llaminar2::SeatStateScope::seats())
 
         if (state_layout == GDNRecurrenceStateLayout::KeyMajorValueContiguous)
         {
@@ -1195,7 +1204,8 @@ namespace
         int snapshot_stride_floats,
         int max_snapshot_rows,
         int request_count, int request_seq_len,
-        int n_heads, int d_v)
+        int n_heads, int d_v,
+        const std::uint32_t *__restrict__ seats)
     {
         static_assert(D_K % kGdnRecurrentRowSplit == 0);
         const int request = blockIdx.z;
@@ -1229,11 +1239,12 @@ namespace
         const int request_row_base = request * request_seq_len;
         const size_t request_state_stride =
             static_cast<size_t>(n_heads) * D_K * d_v;
+        const size_t bank = seats ? seats[request] : static_cast<unsigned>(request);
         const float *S_initial = initial_state +
-                                 static_cast<size_t>(request) * request_state_stride +
+                                 bank * request_state_stride +
                                  static_cast<size_t>(h) * D_K * d_v;
         float *S_updated = updated_state +
-                           static_cast<size_t>(request) * request_state_stride +
+                           bank * request_state_stride +
                            static_cast<size_t>(h) * D_K * d_v;
 
         extern __shared__ float smem[];
@@ -1435,12 +1446,13 @@ namespace
         int snapshot_stride_floats,
         int max_snapshot_rows,
         int request_count, int request_seq_len,
-        int n_heads, int d_v)
+        int n_heads, int d_v,
+        const std::uint32_t *__restrict__ seats)
     {
         cuda_gdn_chunk_forward_body<D_K, GDNRecurrenceStateLayout::KeyMajorValueContiguous> (
             Q, K, V, decay, beta, output, initial_state, updated_state,
             effective_seq_len_ptr, state_snapshots, snapshot_stride_floats,
-            max_snapshot_rows, request_count, request_seq_len, n_heads, d_v);
+            max_snapshot_rows, request_count, request_seq_len, n_heads, d_v, seats);
     }
 
     /**
@@ -1464,12 +1476,13 @@ namespace
         int snapshot_stride_floats,
         int max_snapshot_rows,
         int request_count, int request_seq_len,
-        int n_heads, int d_v)
+        int n_heads, int d_v,
+        const std::uint32_t *__restrict__ seats)
     {
         cuda_gdn_chunk_forward_body<D_K, GDNRecurrenceStateLayout::ValueMajorKeyContiguous> (
             Q, K, V, decay, beta, output, initial_state, updated_state,
             effective_seq_len_ptr, state_snapshots, snapshot_stride_floats,
-            max_snapshot_rows, request_count, request_seq_len, n_heads, d_v);
+            max_snapshot_rows, request_count, request_seq_len, n_heads, d_v, seats);
     }
 
     __global__ void cuda_gdn_prefill_preprocess_kernel(
@@ -1615,8 +1628,15 @@ namespace
         const float *initial_conv_state,
         float *updated_conv_state,
         int channels, int kernel_size,
-        bool apply_silu)
+        bool apply_silu,
+        const std::uint32_t *__restrict__ seats)
     {
+        if (seats)
+        {
+            const size_t at = static_cast<size_t>(seats[0]) * channels * (kernel_size - 1);
+            initial_conv_state += at;
+            updated_conv_state += at;
+        }
         int ch = blockIdx.x * blockDim.x + threadIdx.x;
         if (ch >= channels)
             return;
@@ -1674,8 +1694,15 @@ namespace
         int snapshot_stride_floats,
         int max_snapshot_rows,
         int seq_len, int channels, int kernel_size,
-        bool apply_silu)
+        bool apply_silu,
+        const std::uint32_t *__restrict__ seats)
     {
+        if (seats)
+        {
+            const size_t at = static_cast<size_t>(seats[0]) * channels * (kernel_size - 1);
+            initial_conv_state += at;
+            updated_conv_state += at;
+        }
         const int ch = blockIdx.x * blockDim.x + threadIdx.x;
         const int ks_minus1 = kernel_size - 1;
         if (ch >= channels)
@@ -1751,8 +1778,15 @@ namespace
         int snapshot_stride_floats,
         int max_snapshot_rows,
         int seq_len, int channels, int kernel_size,
-        bool apply_silu)
+        bool apply_silu,
+        const std::uint32_t *__restrict__ seats)
     {
+        if (seats)
+        {
+            const size_t at = static_cast<size_t>(seats[0]) * channels * (kernel_size - 1);
+            initial_conv_state += at;
+            updated_conv_state += at;
+        }
         const int ch = blockIdx.x * blockDim.x + threadIdx.x;
         if (ch >= channels)
             return;
@@ -1876,7 +1910,8 @@ namespace
         int request_seq_len,
         int channels,
         int kernel_size,
-        bool apply_silu)
+        bool apply_silu,
+        const std::uint32_t *__restrict__ seats)
     {
         const int ch = blockIdx.x * blockDim.x + threadIdx.x;
         const int request = blockIdx.y;
@@ -1887,7 +1922,7 @@ namespace
         if (ks_minus1 <= 0)
             return;
 
-        const int raw_real_len = request_seq_lens[request];
+        const int raw_real_len = request_seq_lens ? request_seq_lens[request] : request_seq_len;
         const int real_len =
             raw_real_len < 0 ? 0 :
             (raw_real_len > request_seq_len ? request_seq_len : raw_real_len);
@@ -1896,7 +1931,7 @@ namespace
             static_cast<size_t>(request_seq_len);
         const size_t element_base = row_base * static_cast<size_t>(channels);
         const size_t state_base =
-            static_cast<size_t>(request) *
+            static_cast<size_t>(seats ? seats[request] : static_cast<unsigned>(request)) *
             static_cast<size_t>(channels) *
             static_cast<size_t>(ks_minus1);
         const float *channel_initial_state =
@@ -2978,7 +3013,7 @@ extern "C"
                     snapshot_stride_floats,
                     max_snapshot_rows,
                     request_count, request_seq_len,
-                    n_heads, d_v);
+                    n_heads, d_v, llaminar2::SeatStateScope::seats());
             break;
         case 128:
             cuda_gdn_chunk_forward_kernel<128>
@@ -2990,7 +3025,7 @@ extern "C"
                     snapshot_stride_floats,
                     max_snapshot_rows,
                     request_count, request_seq_len,
-                    n_heads, d_v);
+                    n_heads, d_v, llaminar2::SeatStateScope::seats());
             break;
         default:
             fprintf(
@@ -3014,7 +3049,7 @@ extern "C"
                     snapshot_stride_floats,
                     max_snapshot_rows,
                     request_count, request_seq_len,
-                    n_heads, d_v);
+                    n_heads, d_v, llaminar2::SeatStateScope::seats());
             break;
         case 128:
             cuda_gdn_value_major_chunk_forward_kernel<128>
@@ -3026,7 +3061,7 @@ extern "C"
                     snapshot_stride_floats,
                     max_snapshot_rows,
                     request_count, request_seq_len,
-                    n_heads, d_v);
+                    n_heads, d_v, llaminar2::SeatStateScope::seats());
             break;
         default:
             fprintf(
@@ -3205,7 +3240,7 @@ extern "C"
                     state_snapshots,
                     snapshot_stride_floats,
                     max_snapshot_rows,
-                    seq_len, channels, kernel_size, apply_silu);
+                    seq_len, channels, kernel_size, apply_silu, llaminar2::SeatStateScope::seats());
             };
             if (input == output)
                 submit.template operator()<true>();
@@ -3219,7 +3254,7 @@ extern "C"
             cuda_short_conv1d_decode_kernel<<<blocks, threads, 0, (cudaStream_t)stream>>>(
                 input, weight, bias, output,
                 initial_conv_state, updated_conv_state,
-                channels, kernel_size, apply_silu);
+                channels, kernel_size, apply_silu, llaminar2::SeatStateScope::seats());
         }
         else if (seq_len <= 4)
         {
@@ -3233,7 +3268,7 @@ extern "C"
                     state_snapshots,
                     snapshot_stride_floats,
                     max_snapshot_rows,
-                    seq_len, channels, kernel_size, apply_silu);
+                    seq_len, channels, kernel_size, apply_silu, llaminar2::SeatStateScope::seats());
             };
             if (input == output && llaminar2::gdn::usesInPlaceShortConvHistory(seq_len, kernel_size))
                 submit.template operator()<true>();
@@ -3256,7 +3291,7 @@ extern "C"
                 state_snapshots,
                 snapshot_stride_floats,
                 max_snapshot_rows,
-                seq_len, channels, kernel_size, apply_silu);
+                seq_len, channels, kernel_size, apply_silu, llaminar2::SeatStateScope::seats());
         }
 
         cudaError_t err = cudaGetLastError();
@@ -3301,7 +3336,7 @@ extern "C"
                     state_snapshots,
                     snapshot_stride_floats,
                     max_snapshot_rows,
-                    seq_len, channels, kernel_size, apply_silu);
+                    seq_len, channels, kernel_size, apply_silu, llaminar2::SeatStateScope::seats());
             };
             if (input == output)
                 submit.template operator()<true>();
@@ -3315,7 +3350,7 @@ extern "C"
             cuda_short_conv1d_decode_kernel<<<blocks, threads, 0, (cudaStream_t)stream>>>(
                 input, weight, bias, output,
                 initial_conv_state, updated_conv_state,
-                channels, kernel_size, apply_silu);
+                channels, kernel_size, apply_silu, llaminar2::SeatStateScope::seats());
         }
         else if (seq_len <= 4)
         {
@@ -3329,7 +3364,7 @@ extern "C"
                     state_snapshots,
                     snapshot_stride_floats,
                     max_snapshot_rows,
-                    seq_len, channels, kernel_size, apply_silu);
+                    seq_len, channels, kernel_size, apply_silu, llaminar2::SeatStateScope::seats());
             };
             if (input == output && llaminar2::gdn::usesInPlaceShortConvHistory(seq_len, kernel_size))
                 submit.template operator()<true>();
@@ -3352,7 +3387,7 @@ extern "C"
                 state_snapshots,
                 snapshot_stride_floats,
                 max_snapshot_rows,
-                seq_len, channels, kernel_size, apply_silu);
+                seq_len, channels, kernel_size, apply_silu, llaminar2::SeatStateScope::seats());
         }
 
         cudaError_t err = cudaGetLastError();
@@ -3389,7 +3424,7 @@ extern "C"
         cudaSetDevice(device_idx);
         if (!input || !weight || !output ||
             !initial_request_states || !updated_request_states ||
-            !device_request_seq_lens || !stream ||
+            (!device_request_seq_lens && !llaminar2::SeatStateScope::seats()) || !stream ||
             request_count <= 0 || request_seq_len <= 0 ||
             channels <= 0 || kernel_size <= 1)
         {
@@ -3415,7 +3450,13 @@ extern "C"
                 device_request_seq_lens,
                 state_snapshots, snapshot_stride_floats, max_snapshot_rows,
                 request_count, request_seq_len,
-                channels, kernel_size, apply_silu);
+                channels, kernel_size, apply_silu, llaminar2::SeatStateScope::seats());
+        }
+        else if (llaminar2::SeatStateScope::seats())
+        {
+            fprintf(stderr, "[cudaGDN_short_conv1d_batched] chunks of %d rows for %d requests have no form with state by seat\n",
+                request_seq_len, request_count);
+            return false;
         }
         else
         {
@@ -3592,13 +3633,13 @@ extern "C"
 namespace llaminar2::gdn
 {
     /**
-     * @brief Enqueue ordinary M1 recurrence directly over borrowed merged QKV.
+     * @brief Enqueue one recurrence row per request directly over borrowed merged QKV.
      * @param p Bound physical input, live/speculative state and snapshot envelope.
      * @param stream Exact caller-owned non-default CUDA stream.
      * @return False on invalid immutable admission or native enqueue failure.
      * @details Caller has already selected the CUDA device and resolved native
-     * state authority. This slice admits one ordinary row only; prefill and
-     * grouped/request-batched entrypoints retain their existing implementations.
+     * state authority. Each request has one ordinary row; longer chunks retain
+     * their existing implementations.
      * No allocation, transfer, synchronization or implicit alternate is used.
      */
     bool launchCUDAMergedRecurrence(const MergedRecurrenceInput& p, void* stream)
@@ -3608,7 +3649,7 @@ namespace llaminar2::gdn
             reinterpret_cast<std::uintptr_t>(stream) <= 2 ||
             !p.merged || !p.alpha || !p.beta_raw || !p.A_log || !p.dt_bias ||
             !p.output || !p.initial_state || !p.updated_state ||
-            p.rows.requests() != 1 || p.rows.rowsPerRequest() != 1 ||
+            p.rows.requests() < 1 || p.rows.rowsPerRequest() != 1 ||
             (p.key_width != 64 && p.key_width != 128) ||
             !validMergedRecurrenceStorage(p))
             return false;
@@ -3618,7 +3659,7 @@ namespace llaminar2::gdn
             (p.snapshots && (p.snapshot_stride_floats < state_floats ||
                              p.max_snapshot_rows < 1)))
             return false;
-        const dim3 grid(p.value_heads,
+        const dim3 grid(p.rows.requests() * p.value_heads,
             1 + (p.value_width - 1) / kGdnRecurrentColumnsPerBlock);
         const size_t shared_bytes =
             static_cast<size_t>(2 * p.key_width + 2 * kGdnRecurrentThreads) *
@@ -3629,19 +3670,19 @@ namespace llaminar2::gdn
             <<<grid, kGdnRecurrentThreads, shared_bytes, native_stream>>>(     \
                 p.merged, nullptr, nullptr, p.alpha, p.beta_raw, p.A_log,      \
                 p.dt_bias, p.output, p.initial_state, p.updated_state,         \
-                1, 1, p.value_heads, p.value_width, p.use_qk_l2norm,           \
+                p.rows.requests(), 1, p.value_heads, p.value_width, p.use_qk_l2norm, \
                 p.rows.lengthOwner(), 0, p.snapshots,                        \
                 p.snapshot_stride_floats, p.max_snapshot_rows,               \
-                p.key_heads, p.global_value_offset)
+                p.key_heads, p.global_value_offset, llaminar2::SeatStateScope::seats())
 #define LLAMINAR_LAUNCH_CUDA_GDN_VALUE_MERGED(DK, OUT_OF_PLACE)                    \
         cuda_gdn_value_major_merged_recurrent_step_kernel<DK, OUT_OF_PLACE>              \
             <<<grid, kGdnRecurrentThreads, shared_bytes, native_stream>>>(     \
                 p.merged, nullptr, nullptr, p.alpha, p.beta_raw, p.A_log,      \
                 p.dt_bias, p.output, p.initial_state, p.updated_state,         \
-                1, 1, p.value_heads, p.value_width, p.use_qk_l2norm,           \
+                p.rows.requests(), 1, p.value_heads, p.value_width, p.use_qk_l2norm, \
                 p.rows.lengthOwner(), 0, p.snapshots,                        \
                 p.snapshot_stride_floats, p.max_snapshot_rows,               \
-                p.key_heads, p.global_value_offset)
+                p.key_heads, p.global_value_offset, llaminar2::SeatStateScope::seats())
         if (p.recurrence_layout == GDNRecurrenceStateLayout::KeyMajorValueContiguous)
         {
 

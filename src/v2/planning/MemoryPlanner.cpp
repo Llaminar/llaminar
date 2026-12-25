@@ -21,6 +21,8 @@
 #include "backends/NativeOrderingEventGroup.h"
 #include "loaders/AdaptiveImmutableLookupGeometry.h"
 #include "planning/MemoryPlanner.h"
+#include "execution/serving/GPUServingGeometry.h"
+#include "kernels/common/ServingStepRules.h"
 #include "planning/PlanningNativeContextEvidence.h"
 #include "execution/local_execution/orchestrators/PipelineMaintenanceAdmission.h"
 #include "execution/global/HostedPipelineActivationStorage.h"
@@ -1085,6 +1087,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
     MemoryPlan result;
     result.devices.reserve(device_configs.size());
     int packed_kv_heads = 0, packed_mtp_kv_heads = 0; ///< Heads whose K and V the pages of a packed serving participant hold.
+    std::optional<GPUServingAttention> gpu_serving_attention; ///< What the pages of a serving session on a GPU hold.
     auto &accounted_prefix_archives = shared.prefix_archives;
 
     /*
@@ -1643,7 +1646,12 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 throw std::invalid_argument("Captured prefill program roster has invalid or overflowing native-owner quantity");
             const std::size_t prefill_executable_count = prefill_roster_count *
                 cfg.captured_serving_graphs.sparse_query_program_count;
-            const std::size_t executable_count = checkedAdd(
+            // A serving session captures one body for each number of requests and each size of a prompt piece. The
+            // window holds all of them once more, which is as much as each body has.
+            const std::size_t executable_count = cfg.gpu_serving_request
+                ? 2u * serving_step::bodyCount(static_cast<std::uint32_t>(cfg.gpu_serving_request->seats),
+                      static_cast<std::uint32_t>(cfg.gpu_serving_request->geometry.chunk_tokens))
+                : checkedAdd(
                 prefill_executable_count,
                 cfg.captured_serving_graphs.fixed_executable_count,
                 "captured serving graph executable count");
@@ -2121,6 +2129,22 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 // this same line.
                 if (pooled_mtp) checkpoint_state_bytes = servingMTPState(profile, cfg).physicalBytes();
             }
+            if (const auto &serving = cfg.gpu_serving_request)
+            {
+                if (!cfg.device.is_cuda() || cfg.packed_cpu_serving_request || cfg.batch_size != 1 || cfg.total_shards != 1 || cfg.mtp_enabled ||
+                    serving->seats <= 0 || cfg.first_layer != 0 || last_layer != profile.mainLayerCount() - 1 ||
+                    persistent_state.main_full_attention_layers <= 0 || !modelCapabilitiesOf(profile.architecture).paged_gpu_kv)
+                    throw std::invalid_argument("The serving pool of a GPU differs from the geometry of its participant");
+                // The pages take what is left after every mandatory line, see below. Recurrent state has a fixed size per seat.
+                gpu_serving_attention = {
+                    .family = persistent_state.live_recurrent_state_bytes ? KVCacheFamily::Hybrid : KVCacheFamily::AttentionOnly,
+                    .format = parseKVStorageFormat(cfg.kv_precision), .layers = persistent_state.main_full_attention_layers,
+                    .query_heads = local_query_heads, .kv_heads = local_kv_heads, .head_dim = profile.head_dim};
+                kv_cache_bytes = 0;
+                sequence_metadata_bytes = 0;
+                live_recurrent_state_bytes = checkedMultiply(live_recurrent_state_bytes, static_cast<std::size_t>(serving->seats),
+                    "recurrent state of the serving seats");
+            }
 
             /*
              * Prefix restore owns a second, concurrent GPU memory surface:
@@ -2315,7 +2339,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     }
                 }
             }
-            else if (cfg.packed_cpu_serving_request)
+            else if (cfg.packed_cpu_serving_request || cfg.gpu_serving_request)
             {
                 // The packed owner prices its retained rows, images and pages
                 // together below, after every mandatory line is known.
@@ -2954,8 +2978,12 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 graph_snapshot_bytes)
             .add(PhysicalMemoryOwner::LocalCollective, collective_bytes)
             .add(PhysicalMemoryOwner::ActivationTransportStaging, pipeline_device_bytes)
-            .add(PhysicalMemoryOwner::ActivationArena, checkedAdd(activation_bytes,
-                immutable_lookup_arena_bytes,"mandatory lookup execution arena"))
+            .add(PhysicalMemoryOwner::ActivationArena, checkedAdd(checkedAdd(activation_bytes,
+                immutable_lookup_arena_bytes,"mandatory lookup execution arena"),
+                // The logits of a body for several requests.
+                cfg.gpu_serving_request ? checkedMultiply(checkedMultiply(static_cast<std::size_t>(cfg.gpu_serving_request->seats),
+                    static_cast<std::size_t>(profile.vocab_size), "logits of the serving seats"), sizeof(float), "logits of the serving seats") : 0u,
+                "logits of the serving seats"))
             .add(
                 PhysicalMemoryOwner::ExecutionWorkspace,
                 workspace_bytes,
@@ -3202,6 +3230,35 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 result.packed_cpu_serving_shifted_kv_ = std::make_shared<const PagedKVInstancePlan>(std::move(*shifted));
             }
         }
+        *allocator = DeviceMemoryPlan(complete.build(), allocator->max_seq_len(), allocator->activation_seq_len());
+    }
+
+    if (gpu_serving_attention)
+    {
+        const auto &cfg = device_configs.front();
+        const auto &request = *cfg.gpu_serving_request;
+        const auto allocator = std::ranges::find_if(result.devices, [&](const DeviceMemoryPlan &row) { return row.bom().resource().sameAllocator(cfg.deviceResource()); });
+        if (device_configs.size() != 1 || allocator == result.devices.end()) throw std::logic_error("A GPU serving session needs one device with a mandatory plan");
+        GPUServingGeometry session;
+        session.seats = static_cast<std::uint32_t>(request.seats);
+        session.context = static_cast<std::uint32_t>(allocator->max_seq_len());
+        session.page_rows = static_cast<std::uint32_t>(request.geometry.page_tokens);
+        session.most_chunk_rows = static_cast<std::uint32_t>(request.geometry.chunk_tokens);
+        session.most_steps = static_cast<std::uint32_t>(request.window_steps);
+        session.vocabulary = static_cast<std::uint32_t>(profile.vocab_size);
+        session.pages = GPUServingPages::of(*gpu_serving_attention, request.geometry.page_tokens, cfg.device);
+        // Every seat can fill its context, and prompts that nobody runs may use the budget of the prefix cache on the device.
+        const std::size_t kept = cfg.prefix_cache.enabled ? cfg.prefix_cache.device_budget_bytes / session.pages.frame_bytes : 0;
+        const std::size_t left = allocator->bom().remainingBytes();
+        if (!session.fit(left, std::size_t(session.seats) * session.pagesPerRequest() + kept))
+            throw PhysicalMemoryCapacityExhausted("The GPU has " + std::to_string(left >> 20) + " MiB left for KV pages, but one request with a context of " +
+                std::to_string(session.context) + " tokens needs " + std::to_string((session.pagesPerRequest() * session.pages.frame_bytes) >> 20) +
+                " MiB; use a smaller context (-c)");
+        if (auto reason = session.refusal(); !reason.empty()) throw std::invalid_argument("Serving on the GPU is refused: " + reason);
+        PhysicalMemoryBOMBuilder complete(allocator->bom());
+        complete.add(PhysicalMemoryOwner::KVCache, session.frameBytes());
+        complete.add(PhysicalMemoryOwner::SequenceMetadata, session.controlBytes());
+        result.gpu_serving_ = std::make_shared<const GPUServingGeometry>(std::move(session));
         *allocator = DeviceMemoryPlan(complete.build(), allocator->max_seq_len(), allocator->activation_seq_len());
     }
 

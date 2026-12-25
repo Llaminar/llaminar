@@ -5,6 +5,8 @@
 
 #include "OrchestrationRunnerInternal.h"
 #include "execution/serving/SingleRequestSession.h"
+#include "execution/serving/GPUServingGeometry.h"
+#include "execution/serving/GPUServingSession.h"
 #include "planning/ServingPoolAgreement.h"
 #include "models/deepseek4/DeepSeekV4DSparkBlockPlan.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
@@ -2393,6 +2395,7 @@ namespace llaminar2
     {
         if (!initialization_lifecycle_.readyForInference() || !runner_)
             return 0;
+        if (admitted_gpu_serving_) return static_cast<int>(admitted_gpu_serving_->seats);
         // Without serving rows the graphs still serve one request at a time.
         return servingBatchUnsupportedReason().empty() ? runner_->batch_size() : 1;
     }
@@ -2820,6 +2823,11 @@ namespace llaminar2
         {
             clearCache();
             serving_session_ = std::make_unique<SingleRequestSession>(*this, context, kServingWaitingRequests);
+            return true;
+        }
+        if (auto *window = runner_->gpuServingWindow())
+        {
+            serving_session_ = std::make_unique<GPUServingSession>(*window, kServingWaitingRequests, admitted_gpu_serving_->most_steps);
             return true;
         }
         std::string error;

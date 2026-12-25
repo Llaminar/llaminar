@@ -1710,7 +1710,8 @@ namespace llaminar2
         const WorkspaceGraphParticipantRole workspace_role =
             workspaceParticipantRole(
                 effective_input.execution_role,
-                is_decode);
+                // A piece of a prompt is captured like a decode, but it has the memory of a prompt.
+                is_decode && effective_input.execution_phase == ForwardExecutionPhase::Decode);
         if (!host.ensureDeviceWorkspaceAllocated(
                 graph,
                 effective_input.seq_len,

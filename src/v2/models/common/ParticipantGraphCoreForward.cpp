@@ -881,7 +881,7 @@ namespace llaminar2
             ~ServingGroupDecodeScope() { active = previous; }
         } serving_group_scope(
             config_.serving_group_decode,
-            input.pooled_kv_group && input.pooled_kv_group->size() > 1);
+            (input.pooled_kv_group && input.pooled_kv_group->size() > 1) || (input.paged_body && input.batch_size > 1));
 
         ForwardInput forward_input = input;
         ForwardOutput forward_output;

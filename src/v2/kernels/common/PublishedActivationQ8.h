@@ -20,14 +20,21 @@
 
 namespace llaminar2
 {
+/** @brief How a block of 32 values becomes INT8. The readers differ, and so do the bytes. */
+enum class ActivationQ8Format : std::uint8_t
+{
+    Dense,  ///< Of dense projections: the scale is an FP32 value.
+    Expert, ///< Of routers and routed experts: the scale is rounded to 16 bits (DeviceQ8ActivationNumericalContract.h).
+};
 /** @brief Where the INT8 form of rows x columns activations goes. Passed to kernels by value. */
 struct ActivationQ8Target
 {
     std::int8_t *codes = nullptr;  ///< rows x columns.
     float *scales = nullptr;       ///< rows x columns / 32.
-    std::int32_t *sums = nullptr;  ///< columns / 32 x rows; for weights with a zero point.
+    std::int32_t *sums = nullptr;  ///< columns / 32 x rows; for weights with a zero point. Null writes none.
     int rows = 0;
     int columns = 0;
+    ActivationQ8Format format = ActivationQ8Format::Dense;
 };
 
 class PublishedActivationQ8 final
@@ -49,13 +56,13 @@ public:
      * @throws std::logic_error When rows are published that are not exactly these.
      */
     static bool take(const float *source, const std::int8_t *codes, const float *scales, const std::int32_t *sums,
-                     int rows, int columns, void *stream)
+                     int rows, int columns, void *stream, ActivationQ8Format format = ActivationQ8Format::Dense)
     {
         const auto record = std::exchange(pending_, std::nullopt);
         if (!record) return false;
         const auto &t = record->target;
         if (record->source != source || record->stream != stream || t.codes != codes || t.scales != scales ||
-            t.rows != rows || t.columns != columns || (sums && t.sums != sums))
+            t.rows != rows || t.columns != columns || t.format != format || (sums && t.sums != sums))
             throw std::logic_error("Published INT8 activations do not belong to the projection that follows them");
         return true;
     }
