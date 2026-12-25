@@ -1,6 +1,7 @@
 /** @file CUDADeepSeekV4PrefillIngressHopper.cu
  * @brief Non-RDC hot ingress and shared cold tensor-map/launch admission.
  */
+#include "kernels/cuda/ops/CUDAInlineBankSum.cuh"
 #include "CUDADeepSeekV4PrefillIngressDevice.cuh"
 #include "CUDADeepSeekV4PrefillIngressHopper.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"

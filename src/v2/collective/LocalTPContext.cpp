@@ -3683,6 +3683,12 @@ namespace llaminar2
         return backend_impl_->exportPeerPushBinding(device_index, out_binding);
     }
 
+    bool LocalTPContext::announcePeerBank(int device_index, std::uint16_t *bank)
+    {
+        return supportsPeerPushRowShardedOnStream() && device_index >= 0 && device_index < degree() &&
+               backend_impl_->announcePeerBank(device_index, bank);
+    }
+
     bool LocalTPContext::peerPushReduceScatterRowsOnStream(
         const float *send_buf, float *recv_buf, const std::int32_t *live_rows,
         std::size_t rows, std::size_t columns, bool via_fp16,

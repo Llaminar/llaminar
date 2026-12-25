@@ -3,6 +3,7 @@
  */
 #pragma once
 
+#include "kernels/cuda/ops/CUDAInlineBankSum.cuh"
 #include "CUDADeepSeekV4GroupedBF16PhaseAdapters.cuh"
 #include "CUDADeepSeekV4PrefillHCMixerCompensated.cuh"
 #include "CUDADeepSeekV4PrefillHCWriteMix.cuh"
@@ -113,14 +114,26 @@ __device__ __forceinline__ void publishAttentionHCQuads(const HCWriteArgs &h,uns
 template<bool Interior>
 __device__ __forceinline__ void prefix(const PrefillBF16PostAttentionPrefix &a,unsigned rows,
     Scratch &scratch,cooperative_groups::grid_group grid,std::uint16_t *rounded,
-    scored256::Stage *routerRing,unsigned char *sharedCodes,float *sharedScales)
+    scored256::Stage *routerRing,unsigned char *sharedCodes,float *sharedScales,const PeerPushBankBinding &sum)
 {
+    namespace bank = ::llaminar2::cuda::inline_bank_sum;
     // BF16 residual stream; the terminal layer restores the FP32 trunk its successors read.
     if ((a.hcTrunk == PrefillHCTrunk::BF16) != Interior) cuda_detail::invalidDeviceState();
     if (a.hcTrunk != PrefillHCTrunk::FP32 && !hc_row::admits(a.ffnRead)) cuda_detail::invalidDeviceState();
     if (a.attentionBlock16 && a.hcTrunk == PrefillHCTrunk::FP32) cuda_detail::invalidDeviceState();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
     static_assert(8u * 24u * sizeof(float) <= 4096u * sizeof(std::uint16_t));
+    if (sum.active())
+    {
+        // Complete the attention block in place. Holding the peer's words next to the accumulators of the joint pass below would spill.
+        const auto &h = a.attention.trunk;
+        if (!a.attentionBlock16 || h.hidden != static_cast<int>(hc_row::kHidden)) cuda_detail::invalidDeviceState();
+        if (!threadIdx.x) bank::await(sum.peer);
+        __syncthreads();
+        bank::fold(reinterpret_cast<std::uint16_t *>(const_cast<float *>(h.block)), sum.receive, std::size_t(rows) * hc_row::kHidden);
+        grid.sync();
+        if (!blockIdx.x && !threadIdx.x) bank::retire(sum.peer);
+    }
     if constexpr (Interior)
     {
         // The new streams reach the mixer products without a second read of the trunk.

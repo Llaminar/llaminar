@@ -136,8 +136,17 @@ __device__ __forceinline__ void fusedWoPhase(const FusedWoArguments &a, const De
     asm volatile("fence.proxy.async.global;" ::: "memory");
     grid.sync();
     if (a.output.bf16Sum && (a.output.full.groups != 1u || a.output.full.columns % 128u)) cuda_detail::invalidDeviceState();
-    projectLive(a.output.full,maps.full,ring,ready,rows,
-        a.output.bf16Sum ? reinterpret_cast<std::uint16_t *>(a.output.full.output) : nullptr);
+    if (a.output.bf16Sum)
+    {
+        projectLive<true>(a.output.full,maps.full,ring,ready,rows,reinterpret_cast<std::uint16_t *>(a.output.full.output),&a.output.sum);
+        if (a.output.sum.active())
+        {
+            __threadfence_system(); // Every thread orders its own stores to the peer before the announcement.
+            grid.sync();
+            if (!pre_attention::block() && !pre_attention::thread()) ::llaminar2::cuda::inline_bank_sum::publish(a.output.sum.peer);
+        }
+    }
+    else projectLive(a.output.full,maps.full,ring,ready,rows);
 #elif defined(__CUDA_ARCH__)
     cuda_detail::invalidDeviceState();
 #endif

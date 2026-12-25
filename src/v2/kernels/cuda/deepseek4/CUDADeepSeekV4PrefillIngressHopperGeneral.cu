@@ -5,6 +5,7 @@
  * Keeping this object separate lets the general program call resident
  * device leaves without putting the hot all-BF16 body through device link.
  */
+#include "kernels/cuda/ops/CUDAInlineBankSum.cuh"
 #include "CUDADeepSeekV4PrefillIngressHopperProgram.cuh"
 
 namespace llaminar2::deepseek4::cuda::ingress

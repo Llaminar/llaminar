@@ -285,7 +285,7 @@ __device__ __forceinline__ void executeGroupedBF16Post(
     const auto grid=cooperative_groups::this_grid();
     static_assert(4 * sizeof(scored256::Stage) <= kGroupedBF16PostDynamicBytes);
     grouped_bf16_phases::prefix<Interior>(a.prefix, rows, scratch, grid, rounded,
-        reinterpret_cast<scored256::Stage *>(storage), sharedFP8.codes, sharedFP8.scales);
+        reinterpret_cast<scored256::Stage *>(storage), sharedFP8.codes, sharedFP8.scales, ws.attentionSum);
     {
         // Three row panels share one N256 weight tile. The grid selector relies on this width.
         static_assert(shared_fp8::WideTileScratch::kWidth == 256 && H == 4096);

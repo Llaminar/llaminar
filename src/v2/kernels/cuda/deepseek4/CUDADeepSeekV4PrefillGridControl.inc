@@ -495,6 +495,9 @@ void DenseTPPrefillGridControl::record(Role role, void *stream, std::uint64_t ge
             a.fusedSparseQuery != (sparseImage() == SparseQueryImage::TransposedBF16) ||
             (p.attention->fusedWo && p.attention->fusedWo->arguments.output.bf16Sum) !=
                 p.post->program.args.compute.prefix.attentionBlock16 ||
+            // Producer and consumer of an inline sum name the same receive bank and endpoint; otherwise both leave it to the collective.
+            (p.attention->fusedWo ? p.attention->fusedWo->arguments.output.sum.receive : nullptr) != p.post->program.grouped.attentionSum.receive ||
+            (p.attention->fusedWo && p.attention->fusedWo->arguments.output.sum.peer.endpoints != p.post->program.grouped.attentionSum.peer.endpoints) ||
             a.query.count != (index ? 2u : 1u) || a.stripeDegree || a.stripeRank || a.rawFinish.data != s.chunkKV ||
             !compact || !sameIndexer || (p.attention->fusedWo && p.attention->fusedWo->arguments.resident != admission.maximumGrid()) ||
             (!linked && admission.maximumGrid() > std::uint64_t(a.mix.projections[0].columns) * a.mix.reduction / (4u * admission.threads())) ||

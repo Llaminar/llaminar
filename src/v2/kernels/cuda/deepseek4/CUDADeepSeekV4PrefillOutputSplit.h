@@ -4,6 +4,7 @@
  */
 #pragma once
 
+#include "collective/PeerPushBank.h"
 #include "kernels/common/DeviceRowRange.h"
 #include "kernels/deepseek4/DeepSeekV4Kernels.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillOutputWorkspace.h"
@@ -29,6 +30,7 @@ namespace llaminar2::deepseek4::cuda::split_output
         Matrix stripe, full;
         std::uint16_t *planes;
         bool bf16Sum = false; ///< publish the Wo-b partial as compact BF16 in the leading half of its bank.
+        PeerPushBankBinding sum{}; ///< Active: the tiles also go to the peer, whose next kernel adds them. Requires bf16Sum.
     };
 
     /** @brief Complete local fused output operands from the exact original retained owners. */

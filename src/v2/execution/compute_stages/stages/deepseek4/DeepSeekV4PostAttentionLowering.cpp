@@ -269,7 +269,7 @@ namespace
             : FusedWoProjectionOwner(device), rows_(std::move(rows)), capture_(capture),
               grouped_(std::get<Primitive::GroupedProjection>(cut.grouped->getParams().operation)),
               raw_(cut.raw ? std::optional{std::get<Primitive::RawStore>(cut.raw->getParams().operation)} : std::nullopt),
-              sumSource_(InlineSum::of(cut.sum)),
+              sumSource_(InlineSum::of(cut.sum)), bankSource_(InlineSum::ofBank(cut.sum)),
               output_(cut.sum ? cut.sum->params().tensor : dynamic_cast<TensorBase *>(cut.output->getParams().C)), prepared_(originalPlainPostProjection(cut.output->getParams(), extent()))
         {
             const auto &b = cut.output->getParams();
@@ -461,7 +461,8 @@ namespace
                     using namespace backend::split_output;
                     const Arguments args{p->rows,*binding.raw,
                         {a.input,static_cast<const std::uint16_t *>(a.weight),a.output,unsigned(a.groups),unsigned(a.rank),unsigned(a.groupWidth)},
-                        {a.output,static_cast<const std::uint16_t *>(b->weights),output,1u,unsigned(prepared_.n),unsigned(prepared_.k)},binding.splitPlanes.data(),p->bf16AttentionBlock};
+                        {a.output,static_cast<const std::uint16_t *>(b->weights),output,1u,unsigned(prepared_.n),unsigned(prepared_.k)},binding.splitPlanes.data(),p->bf16AttentionBlock,
+                        bankSource_ ? bankSource_->bindBank(device(), *output_) : PeerPushBankBinding{}};
                     fusedCut_ = std::make_shared<const FusedWoOutputCut>(FusedWoOutputCut{args,layout,stripe});
                 }
                 else if (capture_ == Capture::PreSum)
@@ -538,7 +539,7 @@ namespace
                 h = (h ^ p->bf16Trunk) * 1099511628211ull;
                 h = (h ^ p->bf16AttentionBlock) * 1099511628211ull;
             }
-            if (fusedCut_) h = mixPrefillScratchAddress(h, fusedCut_->stripeActivation);
+            if (fusedCut_) h = mixPrefillScratchAddress(mixPrefillScratchAddress(h, fusedCut_->stripeActivation), fusedCut_->projection.sum.receive);
             if (sumSource_) h = mixPrefillScratchAddress(h, sum_.endpoints);
             return h;
         }
@@ -588,6 +589,7 @@ namespace
             requirePost((program_ || fusedCut_ || preSum_) && stream && stream == recordingStream_ && workspace_ && workspace_->id() == generation_ &&
                 prepared_.store->gemmKernel(*prepared_.ref) == prepared_.engine, "DeepSeek-V4 partial capture identity changed");
             if (sumSource_) sumSource_->verify(device(), sum_);
+            if (bankSource_ && fusedCut_) bankSource_->verify(device(), fusedCut_->projection.sum.peer);
             for (const auto &l : tensorLeases_)
                 TransferEngine::instance().requireCapturedDeviceStorage(*l.lease, *l.source, device(), l.source->size_bytes());
             for (const auto &l : workLeases_)
@@ -597,6 +599,7 @@ namespace
         const Capture capture_;
         const Primitive::GroupedProjection grouped_;
         const std::optional<Primitive::RawStore> raw_;
+        const std::optional<InlineSum> bankSource_; ///< Present when the finished prefill tiles also go to the peer.
         const std::optional<InlineSum> sumSource_; ///< Present when this partial pushes its own columns to the peers.
         PeerPushBinding sum_{};
         TensorBase *const output_;
@@ -650,6 +653,7 @@ namespace
               expert_(cut.routed ? cut.routed->declaration() : MoEExpertComputeStage::Params{}),
               decodeRoutedFormat_((prefill() || groupedVerifier()) ? std::nullopt : std::optional{shard_ ? shard_->weightFormat() : originalPostRoutedFormat(expert_)}),
               shared_(cut.shared ? std::optional{cut.shared->declaration()} : std::nullopt),
+              bankSource_(prefill() ? InlineSum::ofBank(cut.sum) : std::nullopt),
               attentionSum_(prefill() || groupedVerifier() ? std::nullopt : InlineSum::of(cut.sum)),
               ffnSum_(prefill() || groupedVerifier() ? std::nullopt : InlineSum::of(cut.ffnSum)),
               hosted_(cut.service ? std::optional{OriginalHostedPublication{cut.fold->params(), cut.dispatch->params(), cut.acquire->params()}}
@@ -1032,6 +1036,8 @@ namespace
                 h = (h ^ p->bf16Trunk) * 1099511628211ull;
                 h = (h ^ p->terminalTrunk) * 1099511628211ull;
                 h = (h ^ p->bf16AttentionBlock) * 1099511628211ull;
+                h = (h ^ reinterpret_cast<std::uintptr_t>(bankSum_.receive)) * 1099511628211ull;
+                h = (h ^ reinterpret_cast<std::uintptr_t>(bankSum_.peer.endpoints)) * 1099511628211ull;
                 if (p->denseGrid)
                     h = (h ^ p->denseGrid->captureSignature(backend::DenseTPPrefillGridControl::Role::Post)) * 1099511628211ull;
             }
@@ -1235,6 +1241,7 @@ namespace
         {
             if (visit_) (void)visit_->native(device(), prefill() ? GridPhase::Prefill : GridPhase::Decode);
             if (attentionSum_) attentionSum_->verify(device(), boundAttentionSum_);
+            if (bankSource_ && bankSum_.active()) bankSource_->verify(device(), bankSum_.peer);
             if (ffnSum_) ffnSum_->verify(device(), boundFFNSum_);
             requirePost(program_ && stream && stream == recordingStream_ && workspace_ && workspace_->id() == generation_ &&
                 mix_.store->gemmKernel(*mix_.ref) == mix_.engine,
@@ -1270,6 +1277,8 @@ namespace
         const MoEExpertComputeStage::Params expert_;
         const std::optional<DeviceMoEWeightFormat> decodeRoutedFormat_; ///< Original immutable compute format, not a live residency mirror.
         const std::optional<SharedExpertFFNStage::Params> shared_;
+        const std::optional<InlineSum> bankSource_; ///< Present when this prefill kernel adds the peer's attention partial.
+        PeerPushBankBinding bankSum_{};
         const std::optional<InlineSum> attentionSum_, ffnSum_; ///< Present when this kernel transports the adjacent sums.
         PeerPushBinding boundAttentionSum_{}, boundFFNSum_{};
         const std::optional<OriginalHostedPublication> hosted_;
@@ -1491,7 +1500,8 @@ namespace
                     static_cast<const void *>(middle.data()) == workspace_->getBuffer(MoEWorkspaceBuffers::PREFILL_UP) &&
                     disjoint(activation, middle) && disjoint(w.compactDown, middle),
                     "DeepSeek-V4 grouped GateUp/Down require disjoint original Gate and Up intervals");
-                groupedBF16 = backend::GroupedBF16PostBinding{activation, middle};
+                if (bankSource_) bankSum_ = bankSource_->bindBank(device(), *attention_.block.tensor);
+                groupedBF16 = backend::GroupedBF16PostBinding{activation, middle, bankSum_};
             }
             const backend::PackedPrefillPostAttentionBinding binding{
                 .rows = p ? p->rows : DeviceRowRange::fullyActive(e.rows),

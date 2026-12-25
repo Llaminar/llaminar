@@ -2753,6 +2753,21 @@ namespace llaminar2
 #endif
     }
 
+    bool NCCLCoordinator::announcePeerBank(int device_idx, std::uint16_t *bank)
+    {
+#ifdef HAVE_NCCL
+        if (!supportsPeerPushRowShardedSingleDeviceOnStream() || num_devices_ != PeerPushBank::participants ||
+            device_idx < 0 || device_idx >= num_devices_ || !bank)
+            return false;
+        rank_ordered_attachment_->storage.at(1 - device_idx)->acceptBank(device_idx, bank);
+        return true;
+#else
+        (void)device_idx;
+        (void)bank;
+        return false;
+#endif
+    }
+
     bool NCCLCoordinator::exportPeerPushBinding(int device_idx, PeerPushBinding &out_binding) const noexcept
     {
 #ifdef HAVE_NCCL

@@ -490,6 +490,12 @@ namespace llaminar2
             return false;
         }
 
+        /**
+         * @brief Tell every peer where @p device_index receives bulk partial results (PeerPushBank). Cold path, outside any capture.
+         * @return False when this context has no prepared peer push of exactly PeerPushBank::participants members.
+         */
+        virtual bool announcePeerBank(int /*device_index*/, std::uint16_t * /*bank*/) { return false; }
+
         /** @brief Enqueue rank-ordered row-sharded PeerPush ReduceScatter (FP32 or FP32ViaFP16) on one stream. */
         virtual bool peerPushReduceScatterRowsOnStream(
             const float *send_buf, float *recv_buf, const std::int32_t *live_rows,

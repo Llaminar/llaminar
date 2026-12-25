@@ -1624,7 +1624,13 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
             device, layer_idx, true, attentionResult, buffers.idFor(BufferId::ATTN_PROJ), {}, "fp32");
 #ifdef HAVE_CUDA
         if (prefill_rows && prefill_rows->bf16AttentionBlock)
-            bindPackedSum(dynamic_cast<TPAllreduceStage &>(*sum), prefill_rows->rows);
+        {
+            auto &packed = dynamic_cast<TPAllreduceStage &>(*sum);
+            bindPackedSum(packed, prefill_rows->rows);
+            // The first layer keeps its own collective: it proves that the peer has left the preceding chunk before anything reaches its bank.
+            // From then on the FFN sum between two attention sums does.
+            if (layer_idx > core_.config().pp_layer_offset) (void)packed.declareInlineBank();
+        }
 #endif
         GraphComposer tpComposer(graph);
         (void)tpComposer.add({.name = attentionResult, .stage = std::move(sum), .device = device,
