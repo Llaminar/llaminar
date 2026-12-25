@@ -1188,6 +1188,12 @@ extern "C"
         int seq_len, int d_model, int num_experts,
         int device_idx, void *stream);
 
+    bool cudaMoE_route_prefill_topk(
+        const float *hidden, const float *gate_weights, float *logits,
+        float *expert_indices, float *expert_weights,
+        int seq_len, int d_model, int num_experts, int top_k, bool normalize_weights,
+        const int *device_effective_seq_len, int device_idx, void *stream);
+
     bool cudaMoE_softmax_topk(
         float *logits, float *expert_indices, float *expert_weights,
         int seq_len, int num_experts, int top_k, bool normalize_weights,

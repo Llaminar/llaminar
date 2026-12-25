@@ -777,6 +777,21 @@ namespace llaminar2
             PerfStatsCollector::addCounter("cuda_moe", "router_fp16_operands", 1.0, {}, {},
                 {{"m", std::to_string(seq_len)}, {"k", std::to_string(d_model)},
                  {"weight", "fp16"}, {"activation", "fp16_rne"}, {"accumulation", "fp32"}});
+        // The scored router changes the logits between the two steps and keeps its own kernels.
+        const bool scored = !router_scoring_.isSoftmax();
+        if (gate_is_fp32 && seq_len > 1 && !scored)
+        {
+            if (!cudaMoE_route_prefill_topk(hidden, static_cast<const float *>(gate_weights), d_route_logits_,
+                                            output_indices, output_weights, seq_len, d_model, num_experts, top_k,
+                                            normalize_weights, device_effective_seq_len, device_ordinal_, stream))
+                return false;
+            PerfStatsCollector::addCounter(
+                "kernel", "cuda_moe_router_tiled_prefill_calls", 1.0, {}, {},
+                {{"seq_len", std::to_string(seq_len)},
+                 {"d_model", std::to_string(d_model)},
+                 {"num_experts", std::to_string(num_experts)}});
+            return true;
+        }
         const bool route_ok = gate_is_fp32
                                   ? cudaMoE_route_logits(hidden, static_cast<const float *>(gate_weights), d_route_logits_,
                                                          seq_len, d_model, num_experts,
@@ -797,7 +812,6 @@ namespace llaminar2
                  {"d_model", std::to_string(d_model)},
                  {"num_experts", std::to_string(num_experts)}});
         }
-        const bool scored = !router_scoring_.isSoftmax();
         if (scored &&
             !cudaMoE_scored_router_logit_transform(d_route_logits_, seq_len, num_experts, top_k,
                 router_scoring_.selection_bias, router_scoring_.hash_table, router_scoring_.hash_vocab,

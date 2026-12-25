@@ -176,6 +176,12 @@ extern "C" bool cudaMoE_route_logits(
     int device_idx,
     void *stream);
 
+extern "C" bool cudaMoE_route_prefill_topk(
+    const float *hidden, const float *gate_weights, float *logits,
+    float *expert_indices, float *expert_weights,
+    int seq_len, int d_model, int num_experts, int top_k, bool normalize_weights,
+    const int *device_effective_seq_len, int device_idx, void *stream);
+
 extern "C" bool cudaMoE_softmax_topk(
     float *logits,
     float *expert_indices,
@@ -21000,6 +21006,77 @@ TEST_F(
     cudaFree(d_original_expert_ids);
     cudaFree(d_grouped_weights);
     cudaFree(d_active);
+#endif
+}
+
+/**
+ * @brief Routing a chunk in one kernel gives the bytes of logits and top-k in two.
+ *
+ * Equal gate rows make experts tie, so the order of the selection counts as well.
+ * One graph per shape is replayed with full, partial and empty live lengths.
+ */
+TEST_F(Test__CUDAMoEKernel, PrefillRouterEqualsSeparateLogitsAndTopK)
+{
+#ifndef HAVE_CUDA
+    GTEST_SKIP() << "CUDA support not compiled";
+#else
+    if (!hasCudaDevice())
+        GTEST_SKIP() << "No CUDA device available";
+    struct Shape { int rows, width, experts, top_k; bool normalize; };
+    for (const Shape c : {Shape{2, 64, 16, 1, true}, {7, 100, 60, 8, false}, {8, 128, 64, 8, true}, {33, 2048, 256, 8, true},
+                          {512, 2048, 256, 8, true}, {509, 2560, 512, 10, false}, {64, 256, 1000, 8, true}})
+    {
+        SCOPED_TRACE("rows=" + std::to_string(c.rows) + " width=" + std::to_string(c.width) +
+                     " experts=" + std::to_string(c.experts) + " top_k=" + std::to_string(c.top_k));
+        std::mt19937 random(static_cast<unsigned>(c.rows * 31 + c.experts));
+        std::normal_distribution<float> value(0.0f, 0.05f);
+        const size_t inputs = static_cast<size_t>(c.rows) * c.width, gates = static_cast<size_t>(c.experts) * c.width;
+        const size_t logits = static_cast<size_t>(c.rows) * c.experts, routes = static_cast<size_t>(c.rows) * c.top_k;
+        const size_t outputs = logits + 2 * routes;
+        std::vector<float> host(inputs + gates);
+        for (auto &x : host) x = value(random);
+        for (int e = 3; e < c.experts; e += 7) // These experts tie with the one before them.
+            std::copy_n(host.begin() + inputs + static_cast<size_t>(e - 1) * c.width, c.width,
+                        host.begin() + inputs + static_cast<size_t>(e) * c.width);
+        float *device = nullptr;
+        int *live = nullptr;
+        ASSERT_EQ(cudaMalloc(&device, (host.size() + 2 * outputs) * sizeof(float)), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&live, sizeof(int)), cudaSuccess);
+        ASSERT_EQ(cudaMemcpyAsync(device, host.data(), host.size() * sizeof(float), cudaMemcpyHostToDevice, stream_), cudaSuccess);
+        const float *hidden = device, *gate = device + inputs;
+        float *fused = device + host.size(), *separate = fused + outputs;
+        cudaGraph_t graph = nullptr;
+        ASSERT_EQ(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeGlobal), cudaSuccess);
+        ASSERT_TRUE(cudaMoE_route_prefill_topk(hidden, gate, fused, fused + logits, fused + logits + routes,
+            c.rows, c.width, c.experts, c.top_k, c.normalize, live, 0, stream_));
+        ASSERT_EQ(cudaStreamEndCapture(stream_, &graph), cudaSuccess);
+        size_t nodes = 0;
+        ASSERT_EQ(cudaGraphGetNodes(graph, nullptr, &nodes), cudaSuccess);
+        EXPECT_EQ(nodes, 1u);
+        cudaGraphExec_t executable = nullptr;
+        ASSERT_EQ(cudaGraphInstantiate(&executable, graph, 0), cudaSuccess);
+        for (const int rows : {c.rows, c.rows - 1, 1, 0, c.rows})
+        {
+            SCOPED_TRACE("live=" + std::to_string(rows));
+            ASSERT_EQ(cudaMemcpyAsync(live, &rows, sizeof(rows), cudaMemcpyHostToDevice, stream_), cudaSuccess);
+            ASSERT_EQ(cudaMemsetAsync(fused, 0x7e, 2 * outputs * sizeof(float), stream_), cudaSuccess);
+            ASSERT_EQ(cudaGraphLaunch(executable, stream_), cudaSuccess);
+            ASSERT_TRUE(cudaMoE_route_logits(hidden, gate, separate, c.rows, c.width, c.experts, 0, stream_));
+            ASSERT_TRUE(cudaMoE_softmax_topk(separate, separate + logits, separate + logits + routes,
+                c.rows, c.experts, c.top_k, c.normalize, 0, stream_, live, nullptr));
+            std::vector<float> got(outputs), want(outputs);
+            ASSERT_EQ(cudaMemcpyAsync(got.data(), fused, outputs * sizeof(float), cudaMemcpyDeviceToHost, stream_), cudaSuccess);
+            ASSERT_EQ(cudaMemcpyAsync(want.data(), separate, outputs * sizeof(float), cudaMemcpyDeviceToHost, stream_), cudaSuccess);
+            ASSERT_EQ(cudaStreamSynchronize(stream_), cudaSuccess);
+            EXPECT_EQ(std::memcmp(got.data(), want.data(), logits * sizeof(float)), 0) << "probabilities";
+            EXPECT_EQ(std::memcmp(&got[logits], &want[logits], routes * sizeof(float)), 0) << "experts";
+            EXPECT_EQ(std::memcmp(&got[logits + routes], &want[logits + routes], routes * sizeof(float)), 0) << "weights";
+        }
+        EXPECT_EQ(cudaGraphExecDestroy(executable), cudaSuccess);
+        EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+        EXPECT_EQ(cudaFree(live), cudaSuccess);
+        EXPECT_EQ(cudaFree(device), cudaSuccess);
+    }
 #endif
 }
 

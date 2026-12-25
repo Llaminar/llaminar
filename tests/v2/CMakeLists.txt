@@ -14996,7 +14996,7 @@ add_v2_test(V2_Integration_CUDA_MoEActiveExpertCompaction
 )
 add_v2_test(V2_Integration_CUDA_MoERouteGrouping
     COMMAND $<TARGET_FILE:v2_integration_cuda_moe_kernel>
-            --gtest_filter=Test__CUDAMoEKernel.RouteGroupingEqualsASerialPass
+            --gtest_filter=Test__CUDAMoEKernel.RouteGroupingEqualsASerialPass:Test__CUDAMoEKernel.PrefillRouterEqualsSeparateLogitsAndTopK
     LABELS "V2;Integration;ProductionTestPreflight;CUDA;MoE;GraphCapture;ByteExact;Replay;Regression"
     MPI_PROCS 1 NO_MODELS TIMEOUT 60
 )
