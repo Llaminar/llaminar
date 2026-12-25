@@ -501,17 +501,14 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
             }
             // Mean time of a launch with the operands of the last replay. Every launch repeats the same work on the state that it left. The first positions are those
             // of short prompts, where no row scores its pool; the grid orders its work differently there.
-            constexpr unsigned repeats = 200;
             for (const auto &at : {std::vector<std::int32_t>{700, 701, 702, 703, 704, 705}, std::vector<std::int32_t>{32764, 32765, 32766, 32767, 32768, 32769}})
             {
                 upload(positions, at);
                 CUDA_OK(cudaStreamSynchronize(stream_));
                 const auto time = [&](auto &graph) {
-                    const auto begin = std::chrono::steady_clock::now();
-                    for (unsigned i = 0; i < repeats; ++i) ASSERT_TRUE(graph.launch());
-                    CUDA_OK(cudaStreamSynchronize(stream_));
-                    std::printf("PRE_ROWS_FLOW ratio=%d start=%d rows=%u %s mean_us_per_launch=%.1f\n", ratio, at.front(), &graph == &grouped ? count : 1u,
-                                &graph == &grouped ? "grouped" : "one-row", std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - begin).count() / repeats);
+                    const auto [warm, cold] = warmAndColdMicroseconds(stream_, [&] { return graph.launch(); });
+                    std::printf("PRE_ROWS_FLOW ratio=%d start=%d rows=%u %s mean_us_per_launch=%.1f cold=%.1f\n", ratio, at.front(), &graph == &grouped ? count : 1u,
+                                &graph == &grouped ? "grouped" : "one-row", warm, cold);
                 };
                 ASSERT_NO_FATAL_FAILURE(time(grouped));
                 if (count == 1u) ASSERT_NO_FATAL_FAILURE(time(*serial[0]));

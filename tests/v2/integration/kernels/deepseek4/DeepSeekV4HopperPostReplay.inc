@@ -639,13 +639,8 @@ TEST_F(DeepSeekV4CUDAKernels, PostAttentionRowsFlowEqualsOneRow)
                 }
             }
             // Mean time of a launch with the operands of the last replay. Every launch repeats the same work.
-            constexpr unsigned repeats = 200;
-            CUDA_OK(cudaStreamSynchronize(stream_));
-            const auto begin = std::chrono::steady_clock::now();
-            for (unsigned i = 0; i < repeats; ++i) ASSERT_TRUE(grouped.launch());
-            CUDA_OK(cudaStreamSynchronize(stream_));
-            const double micro = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - begin).count() / repeats;
-            std::printf("POST_ROWS_FLOW rows=%u hashed=%d mean_us_per_launch=%.1f\n", count, int(hashed), micro);
+            const auto [warm, cold] = warmAndColdMicroseconds(stream_, [&] { return grouped.launch(); });
+            std::printf("POST_ROWS_FLOW rows=%u hashed=%d mean_us_per_launch=%.1f cold=%.1f\n", count, int(hashed), warm, cold);
         }
     }
 }
