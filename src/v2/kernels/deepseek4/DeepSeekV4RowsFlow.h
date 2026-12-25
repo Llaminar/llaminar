@@ -42,7 +42,8 @@ namespace llaminar2::deepseek4::decode_flow
      *   routers   257 .. 342    hold the router rows and score every row
      *   singles   343 .. 390    per row: ranker, four packers, SwiGLU packer, coefficients, clerk
      *
-     * Stripes and routers are the workers of the routed half tiles. Worker j begins with job j and takes the others from a counter; the last ones go to routers.
+     * Stripes and routers are the workers of the routed half tiles. Worker j begins with job j and takes the others from a counter.
+     * Then they compute routed Down, which a second counter deals out.
      */
     struct PostAttentionRowsSchedule
     {
@@ -56,12 +57,14 @@ namespace llaminar2::deepseek4::decode_flow
         static constexpr unsigned kRanker = 0, kFirstPacker = 1, kSwiGLU = kFirstPacker + kPackers, kCoefficients = kSwiGLU + 1, kClerk = kCoefficients + 1, kKinds = kClerk + 1;
         static constexpr unsigned kJobsPerRow = 2u * kTiles; ///< Gate and Up half of every tile.
         static_assert(kResidualWorkers * kMaxRows <= kStripes && kFirstSingle + kKinds * kMaxRows <= kGrid);
+        static_assert(kWorkers <= kJobsPerRow); // The first half tile of every worker exists with one row already.
         /**
-         * @return Half tiles that every worker may take. The last ones, one per router, are for routers only: stripes go on with the routed Down of the first
-         * rows, and one of them that took a late half tile would delay its columns. With one row there is nothing to go on with.
+         * Routed Down is dealt out as well, sixteen columns of one row at a time and in ascending order of the rows. Its time varies with the memory traffic of all
+         * blocks: with columns of its own for every stripe the grid ended with the slowest one, and routers had nothing to do.
          */
-        DSV4_ROWS_HD static unsigned sharedJobs(unsigned rows) noexcept { return rows * kJobsPerRow - (rows > 1u ? kRouters : 0u); }
-        static_assert(kWorkers <= kJobsPerRow && kRouters % 2u == 0u && kRouters <= kJobsPerRow); // The first job of every worker is a shared one, and no tile is split.
+        static constexpr unsigned kDownJobsPerRow = kStripes;
+        DSV4_ROWS_HD static unsigned downRow(unsigned job) noexcept { return job / kDownJobsPerRow; }
+        DSV4_ROWS_HD static unsigned downColumn(unsigned job) noexcept { return job % kDownJobsPerRow * 16u; }
 
         /** @return Whether a device that keeps @p blocks blocks resident can run @p rows rows. */
         DSV4_ROWS_HD static bool admits(unsigned blocks, unsigned rows) noexcept { return blocks >= kGrid && rows >= 1u && rows <= kMaxRows; }

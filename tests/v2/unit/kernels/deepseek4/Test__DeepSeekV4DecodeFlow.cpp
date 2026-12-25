@@ -348,35 +348,24 @@ TEST(DeepSeekV4DecodeFlow, AttentionOfSeveralRowsHasOneOwnerPerTask)
     EXPECT_GT(grids, 0u);
 }
 
-/** @test The routed half tiles of a grouped forward: the two counters deal out every one once, in ascending order for each worker, and stripes get no late one. */
-TEST(DeepSeekV4DecodeFlow, LateHalfTilesOfSeveralRowsGoToRouters)
+/** @test The jobs of routed Down name every sixteen columns of every row once, and later jobs never belong to an earlier row: a block waits for later half tiles only. */
+TEST(DeepSeekV4DecodeFlow, DownJobsCoverEveryColumnInTheOrderOfTheRows)
 {
     using Rows = PostAttentionRowsSchedule;
     for (unsigned rows = 1; rows <= Rows::kMaxRows; ++rows)
-        for (const unsigned stride : {1u, 5u, 341u}) // Orders in which the workers ask for their next job.
+    {
+        std::vector<unsigned> columns(rows * 4096u, 0u);
+        for (unsigned job = 0, last = 0; job < rows * Rows::kDownJobsPerRow; ++job)
         {
-            SCOPED_TRACE(::testing::Message() << rows << " rows, stride " << stride);
-            const unsigned jobs = rows * Rows::kJobsPerRow, shared = Rows::sharedJobs(rows);
-            ASSERT_GE(shared, Rows::kWorkers);
-            EXPECT_EQ(shared, rows == 1u ? jobs : jobs - Rows::kRouters);
-            EXPECT_GE(shared, (rows - 1u) * Rows::kJobsPerRow); // Only the last row waits for them.
-            std::vector<unsigned> taken(jobs, 0u), last(Rows::kWorkers);
-            for (unsigned w = 0; w < Rows::kWorkers; ++w) ++taken[last[w] = w];
-            unsigned dealt = 0, kept = 0;
-            for (unsigned idle = 0, turn = 0; idle < Rows::kWorkers; ++turn)
-            {
-                const unsigned w = turn * stride % Rows::kWorkers;
-                const bool router = w + Rows::kFirstStripe >= Rows::kFirstRouter;
-                unsigned next = Rows::kWorkers + dealt++;
-                if (next >= shared) next = router ? shared + kept++ : ~0u;
-                if (next >= jobs) { ++idle; continue; }
-                idle = 0;
-                EXPECT_GT(next, last[w]);
-                if (!router) EXPECT_LT(next, shared);
-                ++taken[last[w] = next];
-            }
-            EXPECT_TRUE(std::all_of(taken.begin(), taken.end(), [](unsigned n) { return n == 1u; }));
+            const unsigned row = Rows::downRow(job), first = Rows::downColumn(job);
+            ASSERT_LT(row, rows);
+            ASSERT_LE(first + 16u, 4096u);
+            EXPECT_GE(row, last);
+            last = row;
+            for (unsigned c = 0; c < 16u; ++c) ++columns[row * 4096u + first + c];
         }
+        EXPECT_TRUE(std::all_of(columns.begin(), columns.end(), [](unsigned n) { return n == 1u; })) << rows << " rows";
+    }
 }
 
 /** @test Packets are read with 64-bit loads and counters must not share a line: the layout is part of the protocol. */
