@@ -215,10 +215,15 @@ __device__ __forceinline__ void parkFragment(Fragment &acc,unsigned panel,unsign
             for (int j=0;j<64;++j) { const int i=(j&1)+2*v+4*(j>>1); acc(i)=__fmul_rn(acc(i),unit); }
         }
     }
-    const unsigned mine=sharedAddress(scratch)+4u*(row0*static_cast<unsigned>(kCols)+2u*(lane%4u));
+    // One store instruction covers eight rows. Rows start at the same bank, so the 32-byte column groups of neighbouring rows are moved
+    // apart (group index ^ (row & 3), halves of a group swapped in odd rows). The group index only changes in its two low bits: four addresses per lane, every other offset is an immediate.
+    const unsigned mine=sharedAddress(scratch)+row0*static_cast<unsigned>(kCols)*4u+((8u*(lane%4u))^((row0&1u)<<4u));
+    unsigned group[4];
+#pragma unroll
+    for (unsigned g=0;g<4u;++g) group[g]=mine+((g^(row0&3u))<<5u);
 #pragma unroll
     for (int i=0;i<128;i+=2)
-        asm volatile("st.shared.v2.f32 [%0], {%1,%2};" :: "r"(mine+4u*unsigned(((i>>1)&1)*8*kCols+8*(i>>2))),"f"(acc(i)),"f"(acc(i+1)) : "memory");
+        asm volatile("st.shared.v2.f32 [%0], {%1,%2};" :: "r"(group[(i>>2)&3]+unsigned(((i>>1)&1)*8*kCols*4+(i>>4)*128)),"f"(acc(i)),"f"(acc(i+1)) : "memory");
 }
 
 /** @brief Every warp: one (row, eight gate columns) at a time from the parked tiles to the BF16 middle plane. */
@@ -231,9 +236,13 @@ __device__ __forceinline__ void publishSwiGLU(Bank &bank,const Panel &p,unsigned
         const unsigned panel=v/(kRows*16u),r=(v/16u)%kRows,c=(v%16u)*8u;
         const int row=static_cast<int>(panel*kRows+r);
         if (row>=p.liveRows) continue;
-        const float *const t=reinterpret_cast<const float *>(bank.park[panel])+r*kCols+c;
-        const float4 g0=*reinterpret_cast<const float4 *>(t),g1=*reinterpret_cast<const float4 *>(t+4);
-        const float4 u0=*reinterpret_cast<const float4 *>(t+128),u1=*reinterpret_cast<const float4 *>(t+132);
+        // parkFragment()'s layout: 32-byte group index ^ (row & 3), and the two halves of a group swapped in odd rows.
+        const unsigned at=sharedAddress(bank.park[panel])+r*static_cast<unsigned>(kCols)*4u+(((c>>3u)^(r&3u))<<5u),low=(r&1u)<<4u;
+        float4 g0,g1,u0,u1;
+        asm volatile("ld.shared.v4.f32 {%0,%1,%2,%3}, [%4];" : "=f"(g0.x),"=f"(g0.y),"=f"(g0.z),"=f"(g0.w) : "r"(at+low) : "memory");
+        asm volatile("ld.shared.v4.f32 {%0,%1,%2,%3}, [%4];" : "=f"(g1.x),"=f"(g1.y),"=f"(g1.z),"=f"(g1.w) : "r"(at+(low^16u)) : "memory");
+        asm volatile("ld.shared.v4.f32 {%0,%1,%2,%3}, [%4];" : "=f"(u0.x),"=f"(u0.y),"=f"(u0.z),"=f"(u0.w) : "r"(at+low+512u) : "memory");
+        asm volatile("ld.shared.v4.f32 {%0,%1,%2,%3}, [%4];" : "=f"(u1.x),"=f"(u1.y),"=f"(u1.z),"=f"(u1.w) : "r"(at+(low^16u)+512u) : "memory");
         float g[8]={g0.x,g0.y,g0.z,g0.w,g1.x,g1.y,g1.z,g1.w},u[8]={u0.x,u0.y,u0.z,u0.w,u1.x,u1.y,u1.z,u1.w},out[8];
         swigluContract8(g,u,p.operandLimit,out);
         const auto pack=[](float lo,float hi) { unsigned word; asm("cvt.rn.bf16x2.f32 %0,%1,%2;" : "=r"(word) : "f"(hi),"f"(lo)); return word; };
@@ -249,18 +258,19 @@ __device__ __forceinline__ std::uint64_t sourceWord(Bank &bank,unsigned i)
     asm volatile("ld.shared.u64 %0, [%1];" : "=l"(v) : "r"(sharedAddress(&bank.source[i])) : "memory");
     return v;
 }
-/** @brief Request the activations of stage @p a and the packed weights of stage @p b, one transaction per thread, spread over all warps.
- * A stage outside of the ticket requests nothing. Transactions of one warp run one after another, so a warp that owns many of them would
- * hold up the join. Both barriers expect one arrival that carries every byte, so a phase cannot complete before all of its transactions
- * have, whichever thread issues first. */
+/** @brief Request the activations of stage @p a and the packed weights of stage @p b, one transaction per thread of the last warpgroup.
+ * A stage outside of the ticket requests nothing. The copy engine holds up whoever issues for about a third of a stage, however many warps
+ * share the requests. The last warpgroup expands one word per thread less than the others, so it can wait while they expand.
+ * Both barriers expect one arrival that carries every byte, so a phase cannot complete before all of its transactions have, whichever
+ * thread issues first. */
 template<bool GateUp>
 __device__ __forceinline__ void requestLoads(Bank &bank,const Panel &p,int a,int b,int stages,unsigned active)
 {
-    constexpr unsigned kWarps=kThreads/32u,kGroups=kThreads/kWG;
+    constexpr unsigned kWarps=kWG/32u,kFirst=kThreads-kWG;
+    if (threadIdx.x<kFirst) return;
     constexpr int stripe=GateUp?kCols/2:kCols;
     constexpr unsigned stripes=static_cast<unsigned>(kCols/stripe),bulks=8u*stripes,panels=static_cast<unsigned>(kPanels);
-    const unsigned warp=threadIdx.x/32u,lane=threadIdx.x%32u;
-    const unsigned u=lane*kWarps+(warp%4u)*kGroups+warp/4u; // neighbouring items belong to different warpgroups
+    const unsigned u=(threadIdx.x%32u)*kWarps+(threadIdx.x-kFirst)/32u;
     if (u>=panels+bulks) return;
     if (u<panels)
     {
