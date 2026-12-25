@@ -1227,7 +1227,8 @@ if(HAVE_CUDA)
             integration/kernels/deepseek4/DeepSeekV4InlineBankSumReplay.cu
             integration/kernels/deepseek4/DeepSeekV4PreHCWriteMixReplay.cu
             integration/kernels/deepseek4/DeepSeekV4PrefillRowFinishReplay.cu
-            integration/kernels/deepseek4/DeepSeekV4SelectorKeyImageReplay.cu)
+            integration/kernels/deepseek4/DeepSeekV4SelectorKeyImageReplay.cu
+            integration/kernels/deepseek4/DeepSeekV4StandaloneIngressReplay.cu)
         set_target_properties(v2_test_deepseek4_hopper_replay PROPERTIES
             CUDA_SEPARABLE_COMPILATION OFF CUDA_RESOLVE_DEVICE_SYMBOLS OFF
             CUDA_ARCHITECTURES "90a-real"
@@ -1240,6 +1241,25 @@ if(HAVE_CUDA)
         target_compile_definitions(v2_test_deepseek4_hopper_replay PRIVATE LLAMINAR_CUDA_DSV4_HOPPER_SPLIT=1)
         target_link_libraries(v2_test_deepseek4_hopper_replay PRIVATE CUDA::cudart)
         target_sources(v2_test_deepseek4_cuda_kernels PRIVATE $<TARGET_OBJECTS:v2_test_deepseek4_hopper_replay>)
+        # The general ingress calls the resident leaves: close its device link at 90a, like the production member.
+        add_library(v2_test_deepseek4_hopper_ingress_general STATIC
+            integration/kernels/deepseek4/DeepSeekV4StandaloneIngressGeneralReplay.cu)
+        foreach(shard RANGE 0 7)
+            target_sources(v2_test_deepseek4_hopper_ingress_general PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/../../src/v2/kernels/cuda/gemm/CUDANativeQuantisedResidentLeaf${shard}.cu)
+        endforeach()
+        set_target_properties(v2_test_deepseek4_hopper_ingress_general PROPERTIES
+            CUDA_SEPARABLE_COMPILATION ON CUDA_RESOLVE_DEVICE_SYMBOLS ON
+            CUDA_ARCHITECTURES "90a-real"
+            CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON CUDA_EXTENSIONS ON
+            POSITION_INDEPENDENT_CODE ON)
+        target_include_directories(v2_test_deepseek4_hopper_ingress_general PRIVATE
+            $<TARGET_PROPERTY:cuda_deepseek4_hopper_ingress_general,INCLUDE_DIRECTORIES>)
+        target_compile_options(v2_test_deepseek4_hopper_ingress_general PRIVATE
+            "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>")
+        target_compile_definitions(v2_test_deepseek4_hopper_ingress_general PRIVATE LLAMINAR_CUDA_DSV4_HOPPER_SPLIT=1)
+        target_link_libraries(v2_test_deepseek4_hopper_ingress_general PRIVATE CUDA::cudart)
+        target_link_libraries(v2_test_deepseek4_cuda_kernels PRIVATE v2_test_deepseek4_hopper_ingress_general)
     endif()
     target_compile_definitions(v2_test_deepseek4_cuda_kernels PRIVATE
         LLAMINAR_HEADMIX_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/integration/kernels/deepseek4/data")

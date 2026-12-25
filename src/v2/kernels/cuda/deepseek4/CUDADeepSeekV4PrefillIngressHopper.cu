@@ -144,31 +144,6 @@ HopperIngressMaps bindHopperIngressMaps(const PrefillIngressArgs &a, std::span<s
     return maps;
 }
 
-const void *hopperIngressEntry(const PrefillIngressArgs &args)
-{
-    const auto member = args.member;
-    if (isGraphCaptureActive()) throw std::logic_error("DeepSeek-V4 split ingress needs cold native admission");
-    const auto *entry = [&]() -> const void * {
-        switch (member)
-        {
-        case IngressMember::HopperBF16:
-            if (args.bf16Trunk)
-                return reinterpret_cast<const void *>(countedAttentionIngressHopperKernel<IngressMember::HopperBF16, HopperIngressMaps, true>);
-            return reinterpret_cast<const void *>(countedAttentionIngressHopperKernel<IngressMember::HopperBF16>);
-        case IngressMember::HopperGeneral:
-            return hopperIngressGeneralEntry();
-        case IngressMember::Original: throw std::invalid_argument("DeepSeek-V4 original ingress is not a Hopper split member");
-        }
-        throw std::invalid_argument("DeepSeek-V4 unknown Hopper ingress member");
-    }();
-    cudaFuncAttributes attributes{};
-    check(cudaFuncGetAttributes(&attributes,entry),"DeepSeek-V4 split ingress compiled resources");
-    const auto bytes = member == IngressMember::HopperGeneral ? kHopperGeneralIngressDynamicShared : kHopperIngressDynamicShared;
-    if (attributes.maxDynamicSharedSizeBytes<int(bytes))
-        check(cudaFuncSetAttribute(entry,cudaFuncAttributeMaxDynamicSharedMemorySize,bytes),
-            "DeepSeek-V4 split ingress dynamic shared opt-in");
-    return entry;
-}
 } // namespace llaminar2::deepseek4::cuda::ingress
 
 #include "CUDADeepSeekV4JoinedSparse.cuh"

@@ -39,6 +39,7 @@ namespace llaminar2::deepseek4::cuda
     };
 
     class VerifierPreSumProgram;
+    namespace test { struct PrefillIngressReplayAccess; }
 
     /** @brief Cold-prepared complete pre-attention CUDA prefill program. */
     class PrefillIngressProgram final
@@ -70,11 +71,13 @@ namespace llaminar2::deepseek4::cuda
          */
         [[nodiscard]] static PrefillIngressProgram prepareDraft(DeviceId device, const DecodeIngressBinding &invocation,
             const GroupedProjectionArgs &mixer, std::uint64_t workspaceGeneration);
-        /** @brief Record one cooperative node at the exact fixed or device-selected live extent. */
+        /** @brief Record one cooperative node at the exact fixed or device-selected live extent.
+         * @throws std::logic_error for a Hopper member, whose kernel is part of the pre-sum grid. */
         void record(void *stream, std::uint64_t workspaceGeneration) const;
     private:
         friend class DenseTPPrefillGridControl;
         friend class VerifierPreSumProgram;
+        friend struct test::PrefillIngressReplayAccess; ///< Launches a Hopper member as a separate reference phase.
         struct Impl;
         /** @brief Validate the common operands and admit the selected compiled entry. */
         [[nodiscard]] static PrefillIngressProgram seal(DeviceId device, const PrefillIngressBinding &invocation,

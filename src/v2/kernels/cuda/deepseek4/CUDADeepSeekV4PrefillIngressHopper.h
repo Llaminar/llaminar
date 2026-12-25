@@ -74,9 +74,5 @@ namespace llaminar2::deepseek4::cuda::ingress
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
     /** @brief Bind original immutable operands and the retained PMA plane storage before native capture. */
     HopperIngressMaps bindHopperIngressMaps(const PrefillIngressArgs &a, std::span<std::uint16_t> bank, const QueryFP8Owners &owners);
-    /** @brief The sm_90a handle; common native admission opts it into the exact dynamic shared envelope. */
-    const void *hopperIngressEntry(const PrefillIngressArgs &args);
-    /** @brief Internal host handle from the separately linked sm_90a general image. */
-    const void *hopperIngressGeneralEntry();
 #endif
 }

@@ -8,15 +8,6 @@
 #include "kernels/cuda/ops/CUDAInlineBankSum.cuh"
 #include "CUDADeepSeekV4PrefillIngressHopperProgram.cuh"
 
-namespace llaminar2::deepseek4::cuda::ingress
-{
-const void *hopperIngressGeneralEntry()
-{
-    return reinterpret_cast<const void *>(
-        countedAttentionIngressHopperKernel<IngressMember::HopperGeneral, HopperGeneralIngressOperands>);
-}
-} // namespace llaminar2::deepseek4::cuda::ingress
-
 #if defined(LLAMINAR_CUDA_DSV4_DECODED_SPARSE_RN_BF16)
 #include "CUDADeepSeekV4JoinedSparse.cuh"
 #include <stdexcept>

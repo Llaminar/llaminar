@@ -60,6 +60,7 @@
 
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT) && CUDART_VERSION >= 13000
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillPostAttention.h"
+#include "DeepSeekV4StandaloneIngressReplay.h"
 #include "backends/BackendManager.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4CountedPreAttention.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4FusedWo.h"

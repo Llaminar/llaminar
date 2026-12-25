@@ -1055,12 +1055,5 @@ __device__ __forceinline__ void countedIngressPhase(const PrefillIngressArgs &a,
     commit();
 }
 
-template<IngressMember Member, class Operands = HopperIngressMaps, bool PackedQuery = false>
-__global__ __launch_bounds__(Threads,Member == IngressMember::HopperBF16 ? 2 : 1) void countedAttentionIngressHopperKernel(
-    const __grid_constant__ PrefillIngressArgs a, unsigned resident, const __grid_constant__ Operands operands)
-{
-    extern __shared__ __align__(1024) unsigned char storage[];
-    countedIngressPhase<Member, Operands, PackedQuery>(a, resident, operands, storage);
-}
 } // namespace
 } // namespace llaminar2::deepseek4::cuda::ingress

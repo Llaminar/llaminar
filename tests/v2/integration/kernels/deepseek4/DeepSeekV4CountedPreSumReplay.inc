@@ -421,7 +421,7 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay
             projection = backend::PrefillAttentionPartialProgram::prepare(device, rows, output,
                 PrefillWoPlacement::LocalTensorParallel, generation, reserve);
         ASSERT_TRUE(separate.beginCapture());
-        prior.record(stream_, generation);
+        backend::test::StandaloneIngress::prepare(prior, reserve).record(stream_, generation);
         split.record(stream_, generation);
         if (projection) projection->record(stream_, generation);
         oraclePost.record(stream_, generation);
@@ -432,7 +432,7 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay
     else
     {
         ASSERT_TRUE(separate.beginCapture());
-        ingress.record(stream_, generation);
+        backend::test::StandaloneIngress::prepare(ingress, reserve).record(stream_, generation);
         ASSERT_TRUE(separate.endCapture());
     }
     ASSERT_TRUE(separate.instantiate());

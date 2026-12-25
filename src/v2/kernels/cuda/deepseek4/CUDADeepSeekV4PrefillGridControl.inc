@@ -223,7 +223,7 @@ DenseTPPrefillGridControl::~DenseTPPrefillGridControl() = default;
 
 void DenseTPPrefillGridControl::bind(const PrefillIngressProgram &p, void *stream, std::uint64_t generation)
 {
-    if (!p.impl_ || p.impl_->native.device() != impl_->device || p.impl_->native.generation() != generation ||
+    if (!p.impl_ || p.impl_->device != impl_->device || p.impl_->generation != generation ||
         (impl_->wo == WoCut::JoinedHopperGeneral || impl_->wo == WoCut::JoinedNativeGeneral) !=
             (p.impl_->arguments.member == ingress::IngressMember::HopperGeneral) ||
         (impl_->wo == WoCut::JoinedOriginal && (p.impl_->arguments.member != ingress::IngressMember::Original ||
