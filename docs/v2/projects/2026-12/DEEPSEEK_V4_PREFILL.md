@@ -5,9 +5,9 @@ support: [`DEEPSEEK_V4.md`](DEEPSEEK_V4.md). Numerical evidence: [`DEEPSEEK_V4_A
 
 ## Current target
 
-The [independent cold 32K roofline](DEEPSEEK_V4_ROOFLINE.md) requires **≤482.027 ms**
-at 90%. **Current: 1,756.9 ms, 24.69% of burst and 32.1% of sustained rates** (Dec 25, code
-`a76537cc7`). Both sums of a layer now run inside its two kernels: the producer stores finished rows on
+The [independent cold 32K roofline](DEEPSEEK_V4_ROOFLINE.md) requires **≤470.61 ms**
+at 90%. **Current: 1,756.9 ms, 24.1% of burst and 31.4% of sustained rates** (Dec 25, code
+`4bd4f6949`). Both sums of a layer now run inside its two kernels: the producer stores finished rows on
 both GPUs, the next kernel adds them.
 
 | Exclusive Release, four services each | Before FFN sum | After |
