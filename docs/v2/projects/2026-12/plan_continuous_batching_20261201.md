@@ -223,6 +223,12 @@ A prompt of 2,417 tokens takes 1.24 s to its first token.
 
 With the INT8 rows and default settings the same prompts give the same text, at 177,
 180, 175 and 179 tokens/s for 1, 2, 4 and 8 clients.
+The complete logits have the same bytes as at `517ba2b41`: 52 rows of 248,320 values,
+from four prompts of 256, 448, 700 and 1,500 generated token ids with 12 forced decode
+steps each, with the restricted and with the default buckets. That covers the INT8 rows.
+The code before the fused route grouping never started this model, so that fusion is
+proved by a serial pass over generated routes, and the prefill router by the two old
+kernels on generated input, not by a real model.
 
 **Kernels over pages** (`src/v2/kernels/cuda/paged`): append, decode in two kernels
 and prefill in one, for `fp32`, `fp16`, `bf16`, both forms of `q8_1`, `tq4` and `tq`.
