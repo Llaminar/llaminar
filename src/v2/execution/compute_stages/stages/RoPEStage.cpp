@@ -230,6 +230,19 @@ namespace llaminar2
             position_ids_ptr = nullptr;
         }
 
+        if (const auto &input = params_.attention_input)
+        {
+            ITensorRoPE::AttentionInput operands{.merged = asTensorBasePtr(input->merged, "merged queries and gates"), .gate = asTensorBasePtr(input->gate, "gate"),
+                .q_gamma = asTensorBasePtr(input->q_gamma, "q_gamma"), .k_gamma = asTensorBasePtr(input->k_gamma, "k_gamma"), .eps = input->eps,
+                .rotates_keys = !params_.skip_k};
+            if (params_.position_ids_device && kernel->apply_attention_input(operands, Q_base, asTensorBasePtr(params_.K, "K"), seq_len, params_.n_heads,
+                    params_.n_kv_heads > 0 ? params_.n_kv_heads : params_.n_heads, params_.head_dim, params_.theta_base,
+                    params_.device_id.toKernelDeviceIndex(), rotary_dim))
+                return true;
+            LOG_ERROR("[RoPEStage] The kernel for " << params_.device_id.toString() << " cannot prepare the input of attention at once");
+            return false;
+        }
+
         // CPU paths need explicit position_ids whenever pos_offset != 0.
         // GPU kernels have a contiguous pos_offset/device-param path, and
         // manufacturing a host position_ids array would force an H2D upload.
@@ -864,6 +877,16 @@ namespace llaminar2
          * capture to observe an unprepared input. Describe Q and K independently
          * while retaining the same in-place/separate-output semantics.
          */
+        if (const auto &input = params_.attention_input)
+        {
+            contract.addInput(input->merged_buffer_id.value());
+            contract.addOutput(input->gate_buffer_id.value());
+            contract.addOutput(params_.q_buffer_id.value());
+            contract.addInOut(params_.k_buffer_id.value());
+            contract.addWeight(const_cast<ITensor *>(input->q_gamma));
+            contract.addWeight(const_cast<ITensor *>(input->k_gamma));
+            return contract;
+        }
         if (params_.q_buffer_id)
         {
             if (params_.Q_out && params_.q_out_buffer_id)

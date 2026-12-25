@@ -194,6 +194,67 @@ __global__ void rope_fp32_fused_qk_kernel(
     }
 }
 
+/** Lanes of a block that prepares one attention head. */
+constexpr int kHeadLanes = 256;
+/**
+ * @brief One head of one row on its way to attention: split query and gate, normalize, rotate.
+ *
+ * It replaces the split, the two head norms and the rotation, whose blocks also had one head of one row each. The sums
+ * and products are theirs in the same order (rmsnorm_fp32_kernel with 256 lanes, rope_fp32_fused_qk_kernel), so the bytes are too.
+ */
+__global__ __launch_bounds__(kHeadLanes) void attention_input_fp32_kernel(
+    const float *__restrict__ merged, float *__restrict__ gate, float *__restrict__ Q, float *__restrict__ K,
+    const float *__restrict__ q_gamma, const float *__restrict__ k_gamma, const float *__restrict__ inv_freq, const int *__restrict__ position_ids,
+    int rows, int n_q_heads, int n_kv_heads, int head_dim, int rotary_dim, float epsilon, bool rotates_keys)
+{
+    __shared__ float values[kHeadLanes];
+    __shared__ float warp_sums[32];
+    const int lane = threadIdx.x, unit = blockIdx.x, queries = rows * n_q_heads;
+    const bool query = unit < queries;
+    const int heads = query ? n_q_heads : n_kv_heads, index = query ? unit : unit - queries;
+    const int row = index / heads, head = index % heads;
+    const float *from = query ? merged + static_cast<size_t>(row) * n_q_heads * 2 * head_dim + head * 2 * head_dim : K + static_cast<size_t>(index) * head_dim;
+    float *to = (query ? Q : K) + static_cast<size_t>(index) * head_dim;
+    const float *gamma = query ? q_gamma : k_gamma;
+
+    const float value = lane < head_dim ? from[lane] : 0.0f;
+    if (query && lane < head_dim) gate[static_cast<size_t>(index) * head_dim + lane] = from[head_dim + lane];
+
+    float sum_sq = value * value;
+    for (int offset = 16; offset > 0; offset >>= 1)
+        sum_sq += __shfl_xor_sync(0xFFFFFFFF, sum_sq, offset);
+    if (lane % 32 == 0) warp_sums[lane / 32] = sum_sq;
+    __syncthreads();
+    if (lane < 32)
+    {
+        float val = lane < kHeadLanes / 32 ? warp_sums[lane] : 0.0f;
+        for (int offset = 16; offset > 0; offset >>= 1)
+            val += __shfl_xor_sync(0xFFFFFFFF, val, offset);
+        if (lane == 0) warp_sums[0] = val;
+    }
+    __syncthreads();
+    const float inv_rms = rsqrtf(warp_sums[0] / head_dim + epsilon);
+    if (lane < head_dim) values[lane] = value * inv_rms * gamma[lane];
+    __syncthreads();
+
+    const int half = rotary_dim / 2, position = position_ids[row];
+    if (!(query || rotates_keys) || position < 0)
+    {
+        if (lane < head_dim) to[lane] = values[lane];
+        return;
+    }
+    if (lane < half)
+    {
+        const float angle = position * inv_freq[lane];
+        float sine, cosine;
+        __sincosf(angle, &sine, &cosine);
+        const float x0 = values[lane], x1 = values[lane + half];
+        to[lane] = x0 * cosine - x1 * sine;
+        to[lane + half] = x0 * sine + x1 * cosine;
+    }
+    else if (lane >= rotary_dim && lane < head_dim) to[lane] = values[lane]; // The rest of the head is not rotated.
+}
+
 /**
  * @brief BF16 RoPE kernel with shared memory sin/cos table
  */
@@ -978,6 +1039,20 @@ extern "C"
         }
 
         return ropeLaunchOk("cudaOps_rope_fp32_v3");
+    }
+
+    /** @copydoc CUDARoPEKernelT<ActivationPrecision::FP32>::apply_attention_input */
+    bool cudaOps_attention_input_fp32(const float *merged, float *gate, float *Q, float *K, const float *q_gamma, const float *k_gamma,
+        const float *d_inv_freq, const int *position_ids, int rows, int n_heads, int n_kv_heads, int head_dim, int rotary_dim, float eps, bool rotates_keys,
+        int device_idx, cudaStream_t stream)
+    {
+        if (!merged || !gate || !Q || !K || !q_gamma || !k_gamma || !d_inv_freq || !position_ids || !stream || rows <= 0 || n_heads <= 0 || n_kv_heads <= 0 ||
+            head_dim <= 0 || head_dim > kHeadLanes || rotary_dim <= 0 || rotary_dim > head_dim || rotary_dim % 2)
+            return false;
+        cudaSetDevice(device_idx);
+        attention_input_fp32_kernel<<<rows * (n_heads + n_kv_heads), kHeadLanes, 0, stream>>>(
+            merged, gate, Q, K, q_gamma, k_gamma, d_inv_freq, position_ids, rows, n_heads, n_kv_heads, head_dim, rotary_dim, eps, rotates_keys);
+        return ropeLaunchOk("cudaOps_attention_input_fp32");
     }
 
     /**

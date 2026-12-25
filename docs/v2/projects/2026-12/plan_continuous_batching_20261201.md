@@ -196,8 +196,8 @@ old path; the same is expected on master, not run. For a prefill chunk of 512 ro
 | Qwen2.5-0.5B Q4_0 | 487 | 224 |
 
 The limit stays. The small kernels of the MoE and recurrent layers are fused
-instead (decision 56), which the pool needs as well. Dense models stay open until
-the operator decides about their per-layer limit.
+instead (decision 56), which the pool needs as well. Dense models are out
+of scope on GPUs (decision 76).
 
 Qwen3.5-35B-A3B starts with the default settings since then. Counted at startup:
 1,018 kernels for a chunk of 64 rows, 978 for 128, 878 for 256 to 512, and 996 for a
@@ -205,6 +205,14 @@ decoded token. Two steps led there: bookkeeping of MoE and recurrent layers move
 neighbouring kernels, and norms and gates write the INT8 rows that the next projection
 reads (decision 60). The 64-row graph has 6 kernels to spare and decode 28. That is too
 few for the controller and the append of the pool, so more fusions come first.
+
+Qwen3.6-35B-A3B UD-IQ2_XXS (a file with an MTP layer) starts only on the pool, as of
+decision 75: 1,019 kernels for 4 requests, where one kernel now prepares the queries and
+keys of an attention layer and four did before. The old path has 1,038 without MTP and 1,055
+with it, and 1,026 in both cases with buckets chosen by hand, and starts with none of them. So
+no model with MTP runs on this GPU on the old path, and a CPU run is the reference. Without MTP,
+the pool gives 16 requests in groups of 4 the tokens of their runs alone, also from reused
+prefixes. New prompts run at 174, 242 and 333 tokens/s for 1, 2 and 4 clients.
 
 **Baseline of the old path** on the RTX 3090: Qwen3.5-35B-A3B UD-IQ2_XXS, context
 4,096, Integration build, greedy, 128 tokens per answer, streamed, at `517ba2b41`. That commit started only with
@@ -248,10 +256,11 @@ the known `auto_sse`.
 At `5f157a650` (milestone 4 of the GPU pool) the Unit suite has 1,199 of 1,199 there, and
 all generated and real CPU models, restart and pressure pass. The server E2E suite again
 gives 44, 44 and 43 of 44. The device-free preflight has 2,633 of 2,634: once
-`PooledServingRanks.DisksOfDifferentSpeedAndHealthDecideAlike` met a page pool without a
-free request record, and 10 repeats passed. The search for the reason found that the disk
-reads of cancelled requests could take the records of running ones (decision 74). That this
-caused the one failure is likely, not proved.
+`PooledServingRanks.DisksOfDifferentSpeedAndHealthDecideAlike` failed, and 10 repeats
+passed. The search for the reason found that the disk reads of cancelled requests could
+take the page records of running ones (decision 74). That fault is corrected, but it was
+not the reason: a stress run still fails, less often. There the page table has no free root
+while the disk is busy. Open.
 
 **Kernels over pages** (`src/v2/kernels/cuda/paged`): append, decode in two kernels
 and prefill in one, for `fp32`, `fp16`, `bf16`, both forms of `q8_1`, `tq4` and `tq`.
@@ -357,12 +366,25 @@ does not start with `q8_1` (1,028 kernels).
 
 The new order of sums moves the logits as far as `fp16` does on the ring, and pairs across the
 two paths (2.7 to 3.1e-3) are hardly further apart than pairs inside one (2.5 and 2.7e-3). So
-the layout and the order of sums stay. An independent reference is missing: the model does not
-fit into 16 GB for the CPU path on this host. The Mac session will compute it with "CPU `fp32` of
-this engine"; `v2_serving_logit_panel` writes the rows, and `scripts/ci/serving_logit_panel.py`
-compares them. Its compact format has 1,024 logits of each row and loses 2 % of the KL. The
-PyTorch panel of the design stays open. Dense models and TurboQuant pages are not covered,
-because no dense model starts on this GPU.
+the layout and the order of sums stay.
+
+The same rows against CPU `fp32` of this engine, computed by the Mac session at `120e50424` on
+ARM64 (1,024 logits of each row and the sum of the rest, which loses 2 % of the KL):
+
+| Compared | KL after the prompt | Mean KL in decode | Largest | Top-1 equal | Top-5 overlap |
+|---|---|---|---|---|---|
+| Ring `fp32` | 8.1e-3 | 3.1e-3 | 2.9e-2 | 98.0 % | 94.0 % |
+| Ring `fp16` | 8.1e-3 | 2.8e-3 | 1.9e-2 | 97.4 % | 93.8 % |
+| Pool `fp32` | 7.4e-3 | 3.3e-3 | 4.3e-2 | 99.0 % | 93.9 % |
+| Pool `fp16` | 7.1e-3 | 3.3e-3 | 4.4e-2 | 98.5 % | 92.8 % |
+| Pool `q8_1` | 5.4e-3 | 3.3e-3 | 3.2e-2 | 98.0 % | 94.0 % |
+
+Pool minus ring for each of the 192 decode rows, with a 95 % bootstrap interval: `fp32` +1.6e-4
+(-2.9e-4 to 6.1e-4) and `q8_1` against ring `fp32` +1.6e-4 (-3.4e-4 to 6.9e-4), so no difference
+is found. `fp16`: +5.5e-4 (0.3e-4 to 11.5e-4), which just excludes zero. Rows of one text depend on
+each other, so the true interval is wider, and `fp32` and `fp16` of the ring already differ by
+3.0e-4. Four texts do not settle it; a run with more texts is open. The PyTorch panel of the
+design stays open as well. TurboQuant pages have tested kernels but no model (decision 76).
 
 **The captured serving step** (agreed with the Mac session). One body
 is captured for each exact number of rows: decode for 1 to N requests, prefill for

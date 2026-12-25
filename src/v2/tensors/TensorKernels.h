@@ -3162,6 +3162,29 @@ namespace llaminar2
             return true;
         }
 
+        /** @brief What apply_attention_input() needs besides the operands of a rotation. */
+        struct AttentionInput
+        {
+            const TensorBase *merged = nullptr;  ///< Rows of [query, gate] for each query head.
+            TensorBase *gate = nullptr;
+            const TensorBase *q_gamma = nullptr, *k_gamma = nullptr; ///< Norm of one head.
+            float eps = 0.0f;
+            bool rotates_keys = true;
+        };
+        /**
+         * @brief Split queries and gates, normalize the heads of Q and K, and rotate them, in one kernel.
+         *
+         * The bytes are those of the four separate steps. Positions come from setDynamicDevicePositionIds().
+         * @return False if the kernel does not have this form.
+         */
+        virtual bool apply_attention_input(const AttentionInput &input, TensorBase *Q, TensorBase *K, int rows, int n_heads, int n_kv_heads,
+            int head_dim, float rope_theta, int device_idx, int rotary_dim)
+        {
+            (void)input; (void)Q; (void)K; (void)rows; (void)n_heads; (void)n_kv_heads;
+            (void)head_dim; (void)rope_theta; (void)device_idx; (void)rotary_dim;
+            return false;
+        }
+
         /**
          * @brief Apply RoPE to Q8_1 input, output to FP32 (Hybrid mode)
          *

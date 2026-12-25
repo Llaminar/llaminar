@@ -30929,6 +30929,7 @@ if(HAVE_CUDA)
             "serving_sampler|CUDAServingSampler|Sampling|kernels/cuda/Test__CUDAServingSampler.cpp"
             "live_summaries|CUDALiveSummaries|GraphCapture|kernels/cuda/Test__CUDALiveSummaries.cpp|kernels/cuda/CUDALiveSummariesProof.cu"
             "seat_states|CUDASeatStates|GDN|kernels/cuda/Test__CUDASeatStates.cpp"
+            "attention_input|CUDAAttentionInput|Replay|kernels/cuda/Test__CUDAAttentionInput.cpp"
             "serving_recurrent_bank|CUDAServingRecurrentStateBank|Lifecycle|kernels/cuda/Test__CUDAServingRecurrentStateBank.cpp")
         string(REPLACE "|" ";" _serving_test "${_serving_test}")
         list(POP_FRONT _serving_test _target _name _kind)

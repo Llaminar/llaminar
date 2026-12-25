@@ -2227,6 +2227,10 @@ namespace llaminar2
         auto [local_n_heads, local_n_kv_heads] = predictor
             ? std::pair{predictor->layout().queryHeads(),predictor->layout().kvHeads()}
             : resolveLocalHeadCounts();
+        // A serving body on a GPU splits, normalizes and rotates in one kernel. Its rows have their positions on the device.
+        const bool one_kernel = forward_input_construction_ && forward_input_construction_->paged_body && device.is_cuda() &&
+            position_ids_device && layer.q_norm && layer.k_norm && has_qkv_proj;
+        if (!one_kernel)
         {
             graph.addNode(prefix + "q_gate_split",
                           ComputeStageFactory::createQGateSplit({
@@ -2250,7 +2254,7 @@ namespace llaminar2
         // =================================================================
         // Stage 2.75: Per-head QK RMSNorm
         // =================================================================
-        bool has_qk_norms = addQKNorms(
+        const bool has_qk_norms = !one_kernel && addQKNorms(
             graph, prefix, buffers, layer,
             local_n_heads, local_n_kv_heads, total_tokens, device,
             prefix + "q_gate_split",
@@ -2258,7 +2262,9 @@ namespace llaminar2
         const attention::AttentionExecutionPolicy attention_policy =
             resolveAttentionExecutionPolicy(device, kv_cache != nullptr);
         std::vector<std::string> cache_source_dependencies;
-        if (has_qk_norms)
+        if (one_kernel)
+            cache_source_dependencies.push_back(prefix + "rope");
+        else if (has_qk_norms)
         {
             cache_source_dependencies.push_back(prefix + "q_norm");
             cache_source_dependencies.push_back(prefix + "k_norm");
@@ -2273,12 +2279,42 @@ namespace llaminar2
         // =================================================================
         // Stage 3: RoPE on Q and K
         // =================================================================
-        std::string rope_node = addRoPE(
-            graph, prefix, buffers,
-            local_n_heads, local_n_kv_heads, total_tokens,
-            position_ids, position_ids_device, device, attention_policy);
+        std::string rope_node;
+        if (one_kernel)
+        {
+            rope_node = prefix + "rope";
+            graph.addNode(rope_node,
+                          ComputeStageFactory::createRoPE({
+                              .device_id = device,
+                              .Q = buffers.Q,
+                              .K = buffers.K,
+                              .n_heads = local_n_heads,
+                              .n_kv_heads = local_n_kv_heads,
+                              .head_dim = config_.head_dim,
+                              .theta_base = config_.rope_theta,
+                              .seq_len = total_tokens,
+                              .partial_rotary_factor = config_.partial_rotary_factor,
+                              .position_ids_device = position_ids_device,
+                              .attention_input = RoPEStage::Params::AttentionInput{
+                                  .merged = fa_q_raw, .gate = fa_gate, .q_gamma = layer.q_norm, .k_gamma = layer.k_norm, .eps = config_.rms_norm_eps,
+                                  .merged_buffer_id = buffers.idFor(BufferId::FA_Q_RAW), .gate_buffer_id = buffers.idFor(BufferId::FA_GATE)},
+                              .skip_k = attention_policy.key_cache.transformsOnRead(),
+                              .q_buffer_id = buffers.idFor(BufferId::Q_PROJ),
+                              .k_buffer_id = buffers.idFor(BufferId::K_PROJ),
+                          }),
+                          device);
+            graph.addDependency(rope_node, prefix + "qkv_proj");
+        }
+        else
+            rope_node = addRoPE(
+                graph, prefix, buffers,
+                local_n_heads, local_n_kv_heads, total_tokens,
+                position_ids, position_ids_device, device, attention_policy);
 
-        if (has_qk_norms)
+        // The one kernel depends on the projection alone, see above.
+        if (one_kernel)
+            LOG_TRACE("[Qwen35Graph] The input of attention is one kernel");
+        else if (has_qk_norms)
         {
             graph.addDependency(rope_node, prefix + "q_norm");
             graph.addDependency(rope_node, prefix + "k_norm");
@@ -2324,7 +2360,7 @@ namespace llaminar2
                           }),
                           device);
             graph.addDependency(prefix + "attn_output_gate", attn_node);
-            graph.addDependency(prefix + "attn_output_gate", prefix + "q_gate_split");
+            graph.addDependency(prefix + "attn_output_gate", one_kernel ? rope_node : prefix + "q_gate_split");
         }
 
         // =================================================================
