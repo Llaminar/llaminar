@@ -70,6 +70,7 @@
 #include "execution/prefix_cache/PrefixArchiveIOGeometry.h"
 #include "execution/prefix_cache/PrefixPayloadLayout.h"
 #include "models/deepseek4/DeepSeekV4BufferLayout.h"
+#include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
 #include "execution/moe/MoEIntermediateShardArenaGeometry.h"
 #include "models/deepseek4/DeepSeekV4CUDAArrivalWork.h"
 #include "loaders/DeepSeekV4SharedFP8WeightRole.h"
@@ -842,7 +843,8 @@ ActivationGraphMemoryGeometry continuationActivationGeometry(const ModelMemoryPr
             .attention_arithmetic = cfg.attention_arithmetic,
             .attention_phase_schedule = cfg.attention_phase_schedule,
             .mtp_shifted_kv_head_layout = cfg.mtp_shifted_kv_head_layout,
-            .local_hot_terminal_observation = hasLocalHotTerminalObservation(cfg)};
+            .local_hot_terminal_observation = hasLocalHotTerminalObservation(cfg),
+            .indexer_storage = deepseek4::indexerStorage(cfg.deepseek_v4_resolved_routed_prefill_arithmetic)};
 }
 /** @return Source-owned worker label from the original policy and concurrent topology. */
 DeviceId ngramIOConsumer(const DevicePlanConfig& cfg)
@@ -1385,8 +1387,13 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
         }
         if (cfg.dspark_cuda)
         {
-            if (device_configs.size() != 1)
-                throw std::invalid_argument("DeepSeek-V4 DSpark CUDA requires one original rank-local compute owner");
+            // Every member of the domain owns a complete drafter, so all of them must be priced together.
+            const auto owners = std::count_if(device_configs.begin(), device_configs.end(),
+                [](const auto &other) { return static_cast<bool>(other.dspark_cuda); });
+            const auto continuations = std::count_if(device_configs.begin(), device_configs.end(),
+                [](const auto &other) { return other.execution_role == DeviceExecutionMemoryRole::ContinuationGraph; });
+            if (owners != cfg.dspark_cuda->members() || owners != continuations)
+                throw std::invalid_argument("DeepSeek-V4 DSpark CUDA requires exactly the owners of its original local domain");
             cfg.dspark_cuda->requireOriginal(profile, cfg);
         }
         // CPU source windows have only host backing and were authenticated
@@ -1837,6 +1844,8 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                                             : WeightComponentScope::Intermediate);
 
         auto weight_source_policy = PlanningWeightSourcePolicy::current();
+        weight_source_policy.deepseek_v4_family = cfg.deepseek_v4_resolved_routed_prefill_arithmetic;
+        weight_source_policy.observed_cuda = cfg.observed_cuda;
         weight_source_policy.source_tensor_index = cfg.source_tensor_index
             ? cfg.source_tensor_index : PlanningMemoryQuoteReuse::sourceIndex(profile);
         // Weight estimation
@@ -2244,7 +2253,8 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     // Same authority as the live owner's prefixPayloadCapacityLayout().
                     prefix_capacity_layout.model_state_layers = persistent_state.main_model_owned_layers;
                     prefix_capacity_layout = deepSeekV4PrefixCapacityLayout(prefix_capacity_layout,
-                        deepSeekV4ArchiveGeometry(*profile.deepseek_v4, max_seq));
+                        deepSeekV4ArchiveGeometry(profile.deepseek_v4->withIndexerStorage(
+                            deepseek4::indexerStorage(cfg.deepseek_v4_resolved_routed_prefill_arithmetic)), max_seq));
                 }
                 const size_t prefix_block_bytes = prefix_capacity_layout.totalBytes();
 
@@ -2470,6 +2480,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     .source_tensor_index = cfg.source_tensor_index ? cfg.source_tensor_index : PlanningMemoryQuoteReuse::sourceIndex(profile),
                     .device = cfg.device,
                     .device_compute_units = cfg.device_compute_units,
+                    .observed_cuda = cfg.observed_cuda,
                     .cpu_execution = cfg.cpu_execution,
                     .batch_size = cfg.batch_size,
                     .gate_up_publication = cfg.gate_up_publication,
@@ -2573,6 +2584,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             const WorkspaceMemoryGeometry invocation_geometry{
                     .device = cfg.device,
                     .device_compute_units = cfg.device_compute_units,
+                    .observed_cuda = cfg.observed_cuda,
                     .cpu_execution = cfg.cpu_execution,
                     .batch_size = cfg.batch_size,
                     .gate_up_publication = cfg.gate_up_publication,
@@ -3015,7 +3027,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             host_builder.add(
                 PhysicalMemoryOwner::WeightLoadStaging,
                 checkedAdd(cfg.weight_load_staging.host_bytes,
-                    deepseek4::resolveSharedArithmetic(cfg.device, profile.architecture) ==
+                    weight_source_policy.sharedArithmetic(cfg.device, profile) ==
                         deepseek4::SharedArithmetic::HopperFP8K128V2
                         ? CPUStoragePlacement::local().physicalBytes<std::uint16_t>(
                             deepseek4::SharedFP8Geometry::packSourceAndScratchBytes() / sizeof(std::uint16_t))

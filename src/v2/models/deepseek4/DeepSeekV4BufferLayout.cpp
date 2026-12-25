@@ -9,7 +9,10 @@
  * outermost, then rows, then the row payload (FP32 elements or packed words).
  */
 #include "DeepSeekV4BufferLayout.h"
+#include "models/deepseek4/DeepSeekV4ResidentRoots.h"
 #include "DeepSeekV4Config.h"
+#include "execution/moe/MoEIntermediateShardStaticGraphAdmission.h"
+#include "memory/BufferArena.h"
 #include "DeepSeekV4TensorParallelGeometry.h"
 #include "DeepSeekV4ImagePreprocess.h"
 #include "../GraphTypes.h"
@@ -156,7 +159,8 @@ int deepSeekV4IndexerScoreRows(int rows, int contextTokens)
     return static_cast<int>(std::min<std::size_t>(static_cast<std::size_t>(rows), budget_rows));
 }
 
-DeepSeekV4StateLayout deepSeekV4StateLayout(const DeepSeekV4Config &model, int maxRows, int contextTokens)
+DeepSeekV4StateLayout deepSeekV4StateLayout(const DeepSeekV4Config &model, int maxRows, int contextTokens,
+    deepseek4::IndexerStorage storage)
 {
     if (maxRows <= 0 || contextTokens <= 0)
         throw std::invalid_argument("DeepSeek-V4 state layout requires positive row and context envelopes");
@@ -167,7 +171,7 @@ DeepSeekV4StateLayout deepSeekV4StateLayout(const DeepSeekV4Config &model, int m
     layout.hcaPoolRows = ceilDiv(contextTokens, 128);
     layout.indexerScoreRows = deepSeekV4IndexerScoreRows(maxRows, contextTokens);
     layout.kv = {model.headDim(), model.ropeDim()};
-    layout.indexer = {model.indexerHeadDim()};
+    layout.indexer = {model.indexerHeadDim(), storage};
     if (!layout.kv.valid() || !layout.indexer.valid() || layout.window <= 0)
         throw std::invalid_argument("DeepSeek-V4 packed KV record geometry is not representable");
     return layout;
@@ -232,9 +236,10 @@ deepseek4::DeepSeekV4LayerArchive deepSeekV4LayerArchive(int ratio, int headDim,
     return {ratio, ratio == 0 ? 0 : (ratio == 4 ? 2 * headDim : headDim), ratio == 4 ? 2 * indexerHeadDim : 0};
 }
 
-deepseek4::DeepSeekV4ArchiveGeometry deepSeekV4ArchiveGeometry(const DeepSeekV4Config &model, int contextTokens)
+deepseek4::DeepSeekV4ArchiveGeometry deepSeekV4ArchiveGeometry(const DeepSeekV4Config &model, int contextTokens,
+    deepseek4::IndexerStorage storage)
 {
-    const auto layout = deepSeekV4StateLayout(model, 1, contextTokens);
+    const auto layout = deepSeekV4StateLayout(model, 1, contextTokens, storage);
     deepseek4::DeepSeekV4ArchiveGeometry geometry;
     geometry.window = layout.window;
     geometry.contextTokens = contextTokens;
@@ -327,6 +332,45 @@ std::size_t deepSeekV4PersistentPoolBytes(const DeepSeekV4MemoryGeometry &g, int
     return bytes;
 }
 
+RoutedProjectionWorkspaceOwnership graphProjectionOwnership(const GraphConfig &config)
+{
+    const bool native = config.deepseek_v4 && config.default_device.is_cuda() &&
+        config.moe.routed_compute_policy == RoutedExpertComputePolicy::TensorSharded &&
+        config.tp_ctx && config.tp_ctx->isLocal() && config.tp_ctx->degree() > 1;
+    const auto path = selectGPUIntermediateShardGraphPath(config.moe.routed_expert_plan.get(),
+        config.default_device, native, bool(config.deepseek_v4), retainsMTPGraphCapacity(config.mtp));
+    const auto owner = routedProjectionWorkspaceOwnership(path);
+    if (owner == RoutedProjectionWorkspaceOwnership::NativeDeepSeekV4CUDAIntermediateShard &&
+        (config.attention_state_owner != AttentionStateOwner::ModelBanks || config.isHybridQ16() ||
+         !config.dense_tp_enabled || config.moe.shared_expert_gate))
+        throw std::invalid_argument("DeepSeek-V4 resident roots require the native HC trunk and ungated shared fold");
+    return owner;
+}
+
+void bindDeepSeekV4ResidentRoots(GraphSchema &schema, RoutedProjectionWorkspaceOwnership ownership)
+{
+    if (ownership == RoutedProjectionWorkspaceOwnership::IncludesGenericProjections) return;
+    if (ownership != RoutedProjectionWorkspaceOwnership::NativeDeepSeekV4CUDAIntermediateShard)
+        throw std::invalid_argument("DeepSeek-V4 unknown resident root policy");
+    // Reject a foreign inherited schema before mutation. The canonical route
+    // role is present in the generic F-shard schema but never leaves the
+    // resident post program. Its actual scratch is already in the MoE BOM.
+    const auto count = [&](BufferId id) {
+        return std::ranges::count_if(schema.layer_buffers, [id](const auto &spec) {
+            return BufferArena::bufferNameToId(spec.name) == id;
+        });
+    };
+    for (auto id : residentRetiredRoots)
+        if (count(id) != 1) throw std::invalid_argument("DeepSeek-V4 missing or duplicate inherited arena role");
+    for (auto id : {BufferId::MOE_COMBINED_OUTPUT, BufferId::MOE_SHARED_EXPERT_OUTPUT,
+                    BufferId::MOE_GATE_SCRATCH, BufferId::MOE_UP_SCRATCH})
+        if (count(id) != 1) throw std::invalid_argument("DeepSeek-V4 missing or duplicate resident FFN root");
+    std::erase_if(schema.layer_buffers, [](const auto &spec) {
+        const auto id = BufferArena::bufferNameToId(spec.name);
+        return std::ranges::find(residentRetiredRoots, id) != residentRetiredRoots.end();
+    });
+}
+
 void applyDeepSeekV4BufferLayout(GraphSchema &schema, DeepSeekV4PromptImageLayout images,
     CoreAttentionActivationLayout attention)
 {
@@ -338,21 +382,12 @@ void applyDeepSeekV4BufferLayout(GraphSchema &schema, DeepSeekV4PromptImageLayou
     };
     for (auto &spec : schema.model_buffers) widen(spec);
     for (auto &spec : schema.layer_buffers) widen(spec);
-    // Drop inherited Qwen roots the DeepSeek-V4 graph never binds, so the
-    // device arena (and its admission) holds only live storage:
-    // - gdn_*: no Gated DeltaNet layers;
-    // - fa_q_raw / fa_gate: Qwen gated full attention; the DeepSeek-V4
-    //   attention owns dsv4_q / dsv4_attn instead;
-    // - mtp_*: the MTP sidecar, which DeepSeek-V4 rejects at admission.
-    // Native CUDA requires the two model-specific attention roots rather
-    // than duplicate generic Q and output storage. Other backend schemas
-    // keep their original core validation and declarations.
-    const auto unused = [model_roots](const BufferSpec &spec) {
-        return spec.name.rfind("gdn_", 0) == 0 || spec.name.rfind("mtp_", 0) == 0 || spec.name == "fa_q_raw" ||
-               spec.name == "fa_gate" || (model_roots && (spec.name == "Q" || spec.name == "attn_output"));
-    };
-    for (auto *buffers : {&schema.layer_buffers, &schema.model_buffers})
-        buffers->erase(std::remove_if(buffers->begin(), buffers->end(), unused), buffers->end());
+    // CUDA binds the model-specific query and attention output instead of the
+    // two core layer roots. The standalone schema has no other decoder's roles.
+    if (model_roots)
+        std::erase_if(schema.layer_buffers, [](const BufferSpec &spec) {
+            return spec.name == "Q" || spec.name == "attn_output";
+        });
     for (const auto &entry : declarations)
     {
         if (!includesDeepSeekV4Root(entry.id, images)) continue;

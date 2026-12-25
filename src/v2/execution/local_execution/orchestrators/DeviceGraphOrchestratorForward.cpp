@@ -3,6 +3,7 @@
  * @brief DeviceGraphOrchestrator method shard (17631..22590).
  */
 #include "DeviceGraphOrchestratorInternal.h"
+#include "models/deepseek4/DeepSeekV4MappedWidths.h"
 #include "utils/DebugEnv.h"
 #include "utils/Logger.h"
 
@@ -1449,7 +1450,9 @@ namespace llaminar2
         };
         mix_u64(generation);
         const auto placement = graph_builder_ ? graph_builder_->config().ngram_table_placement : nullptr;
-        const bool require_exact_rows = placement && placement->fixedHeadPipeline();
+        const bool require_exact_rows = (placement && placement->fixedHeadPipeline()) ||
+            (graph_builder_ && graph_builder_->config().deepseek_v4 &&
+             deepseek4::requiresExactMappedWidths(graph_builder_->config().moe.routed_expert_plan.get()));
         mix_u64(static_cast<uint64_t>(bucket_seq_len));
         if (require_exact_rows) mix_u64(1);
         mix_u64(static_cast<uint64_t>(request_input_row_capacity_));
@@ -1663,10 +1666,12 @@ namespace llaminar2
         }
 
         const auto placement = graph_builder_ ? graph_builder_->config().ngram_table_placement : nullptr;
-        const bool exact = placement && placement->fixedHeadPipeline();
+        const bool exact = (placement && placement->fixedHeadPipeline()) ||
+            (graph_builder_ && graph_builder_->config().deepseek_v4 &&
+             deepseek4::requiresExactMappedWidths(graph_builder_->config().moe.routed_expert_plan.get()));
         if (exact && (policy.width_policy != PrefillChunkWidthPolicy::ExactRetained ||
             !serving_graph_family_plan_ || policy.bucket_sizes != serving_graph_family_plan_->prefill_bucket_rows))
-            throw std::invalid_argument("Fixed PLE pipeline requires its original retained exact prefill widths");
+            throw std::invalid_argument("Exact prefill requires its original retained width family");
         transitionToPhase(InferencePhase::PREFILL);
 
         const auto planned_chunks = planPrefillChunkSchedule(policy);

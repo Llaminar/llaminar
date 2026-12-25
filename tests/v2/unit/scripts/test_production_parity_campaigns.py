@@ -1458,7 +1458,7 @@ class ProductionParityCampaignTest(unittest.TestCase):
             (local_name, remote_name), requirements, observed)["selected"])
 
     def test_optional_local_ordinal_zero_requires_exact_isa(self):
-        name = "V2_Integration_CUDA_DeepSeekV4GroupedHCMixerReplay"
+        name = "V2_Integration_CUDA_DeepSeekV4GroupedCompensatedHCMixerReplay"
         labels = frozenset(("CUDA", "HardwareOptional", "Devices1", "LocalHostDevices",
                             "LocalHostOrdinal0", "NativeISA-sm_90"))
         def row(labels, ranks=None):
@@ -1484,6 +1484,40 @@ class ProductionParityCampaignTest(unittest.TestCase):
                         row(labels | {"NUMALocalOrdinal0"})):
             with self.assertRaises(RuntimeError):
                 campaigns.preflight_optional_hardware_requirements((invalid,))
+
+    def test_portable_cuda_excludes_split_capability_before_launch(self):
+        name = "V2_Integration_CUDA_DeepSeekV4PortablePreSumReplay"
+        labels = frozenset(("CUDA", "HardwareOptional", "Devices1", "LocalHostDevices",
+                            "LocalHostOrdinal0", "NativeISAExcept-sm_90"))
+        def row(labels, ranks=None):
+            return campaigns.PreflightRegistration(name, labels, ranks,
+                campaigns.PreflightExecutionLane.EXCLUSIVE, 1)
+        requirements = campaigns.preflight_optional_hardware_requirements((row(labels),))
+        self.assertEqual(requirements[name], {"backend": "cuda", "degree": 1,
+            "locality": "local-host", "excluded_cuda_capability": "sm_90", "ordinal": 0})
+        for zero in (None, "sm_90", "sm_90a", "sm90", "sm_80", "sm_89", "sm_100", "sm_121"):
+            with self.subTest(zero=zero):
+                hardware = {"qfn_source_hardware_schema": 2, "scope": "local-host-all-ranks", "devices": [
+                    {"backend": "cuda", "ordinal": 1, "numa_node": 7, "uuid": "peer", "native_isa": "sm_86"}]}
+                if zero is not None:
+                    hardware["devices"].append({"backend": "cuda", "ordinal": 0,
+                        "numa_node": -1, "uuid": "zero", "native_isa": zero})
+                result = campaigns.preflight_hardware_qualification((name,), requirements, hardware)
+                eligible = zero in ("sm_80", "sm_89", "sm_100", "sm_121")
+                self.assertEqual(result["selected"], [name] if eligible else [])
+                if not eligible:
+                    with self.assertRaises(ValueError):
+                        campaigns.validate_preflight_qualification([name], {**result, "selected": [name], "unqualified": {}})
+        for invalid in (row(labels - {"LocalHostOrdinal0"}), row(labels | {"NativeISA-sm_86"}),
+                        row(labels, 1), row((labels - {"Devices1"}) | {"Devices2"}),
+                        row((labels - {"CUDA"}) | {"ROCm"}),
+                        row((labels - {"NativeISAExcept-sm_90"}) | {"NativeISAExcept-sm_90a"})):
+            with self.assertRaises(RuntimeError):
+                campaigns.preflight_optional_hardware_requirements((invalid,))
+        for target in ("", "garbage", "gfx906", "sm_bad"):
+            hardware["devices"][-1]["native_isa"] = target
+            with self.assertRaises(ValueError):
+                campaigns.preflight_hardware_qualification((name,), requirements, hardware)
 
     def test_original_gpu_bootstrap_address_and_independent_reporters(self):
         """A visible peer cannot supply ordinal zero's identity; independent reporters may share a NUMA node."""

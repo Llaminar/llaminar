@@ -105,8 +105,6 @@ DeepSeekV4PrimitiveStage::DeepSeekV4PrimitiveStage(Params params)
     : IComputeStage(params.device_id), params_(std::move(params))
 {
     require(params_.device_id.is_valid(), "requires an explicit valid participant device");
-    if (params_.device_id.is_rocm())
-        throw std::invalid_argument(deepseek4::kROCmUnimplemented);
     require(params_.rows.capacity > 0, "requires a positive admitted row capacity");
     if (params_.hcWork == Params::HCWork::NativeCounted)
     {
@@ -192,7 +190,7 @@ DeepSeekV4PrimitiveStage::DeepSeekV4PrimitiveStage(Params params)
             const auto w = sz(g.projectionWidth());
             require(g.headDim <= deepseek4::kMaxHeadDim && g.entryBytes() % 4 == 0 &&
                         (g.stream == deepseek4::CompressedStream::Indexer
-                             ? deepseek4::PackedIndexerKeyFormat{g.headDim}.valid()
+                             ? deepseek4::PackedIndexerKeyFormat{g.headDim, g.indexerStorage}.valid()
                              : deepseek4::PackedKVEntryFormat{g.headDim, g.ropeDim}.valid() &&
                                    g.ropeDim == a.rope.ropeDim),
                     "compressor record geometry is not representable");
@@ -203,8 +201,8 @@ DeepSeekV4PrimitiveStage::DeepSeekV4PrimitiveStage(Params params)
             const bool commit = a.carry == CompressorCarry::CommitOriginalDecodeRow;
             const auto carry_alias = commit ? AliasPolicy::ExactOutputAliasAllowed : AliasPolicy::Disjoint;
             if (commit)
-                require(device().is_cuda() && rows == 1u && !params_.rows.liveRows,
-                        "fused carry replacement requires the original fixed CUDA decode row");
+                require((device().is_cuda() || device().is_rocm()) && rows == 1u && !params_.rows.liveRows,
+                        "fused carry replacement requires the original fixed GPU decode row");
             add(a.stateKV, sz(g.stateRows()), w, Access::Input, "state_kv", carry_alias);
             add(a.stateScore, sz(g.stateRows()), w, Access::Input, "state_score", carry_alias);
             if (commit)
@@ -228,8 +226,7 @@ DeepSeekV4PrimitiveStage::DeepSeekV4PrimitiveStage(Params params)
             add(a.query, rows, sz(a.heads) * sz(a.format.headDim), Access::Input, "query");
             add(a.weights, rows, sz(a.heads), Access::Input, "weights");
             add(a.pool, sz(a.poolRows), sz(a.format.entryWords()), Access::Input, "pool");
-            require(a.scores.has_value() || !device().is_gpu(), "GPU indexer selection requires score scratch");
-            if (a.scores) add(*a.scores, sz(a.scoreRows), sz(a.poolRows), Access::Output, "scores");
+            add(a.scores, sz(a.scoreRows), sz(a.poolRows), Access::Output, "scores");
             add(a.selected, rows, sz(a.topK), Access::Output, "selected");
         },
         [&](const SparseAttention &a) {
@@ -407,7 +404,7 @@ bool DeepSeekV4PrimitiveStage::execute(IDeviceContext *context)
         [&](const IndexerTopK &a) {
             kernels_->indexerTopK({rows, a.heads, a.format, a.ratio, a.topK, a.poolRows, a.scoreRows,
                                    intInput(a.positions), f(a.query), f(a.weights), a.weightScale, bytesIn(a.pool),
-                                   a.scores ? out(*a.scores) : nullptr,
+                                   out(a.scores),
                                    pointer<std::int32_t>(a.selected, Access::Output)}, stream);
         },
         [&](const SparseAttention &a) {
@@ -497,7 +494,8 @@ std::size_t DeepSeekV4PrimitiveStage::estimatedMemoryBytes() const
 bool DeepSeekV4PrimitiveStage::supportsBackend(ComputeBackendType backend) const
 {
     return (device().is_cpu() && backend == ComputeBackendType::CPU) ||
-           (device().is_cuda() && backend == ComputeBackendType::GPU_CUDA);
+           (device().is_cuda() && backend == ComputeBackendType::GPU_CUDA) ||
+           (device().is_rocm() && backend == ComputeBackendType::GPU_ROCM);
 }
 
 StageBufferContract DeepSeekV4PrimitiveStage::bufferContract() const
@@ -543,6 +541,7 @@ std::uint64_t DeepSeekV4PrimitiveStage::graphCaptureVariantSignature() const
         mix(static_cast<std::uint64_t>(g.poolRows));
         mix(static_cast<std::uint64_t>(g.stream));
         mix(static_cast<std::uint64_t>(g.ropeDim));
+        mix(static_cast<std::uint64_t>(g.indexerStorage));
     };
 
     mix(0x445356345052494Dull);
@@ -636,13 +635,13 @@ std::uint64_t DeepSeekV4PrimitiveStage::graphCaptureVariantSignature() const
         [&](const IndexerTopK &a) {
             mix(static_cast<std::uint64_t>(a.heads));
             mix(static_cast<std::uint64_t>(a.format.headDim));
+            mix(static_cast<std::uint64_t>(a.format.storage));
             mix(static_cast<std::uint64_t>(a.ratio));
             mix(static_cast<std::uint64_t>(a.topK));
             mix(static_cast<std::uint64_t>(a.poolRows));
             mix(static_cast<std::uint64_t>(a.scoreRows));
             mixFloat(a.weightScale);
             mix(static_cast<std::uint64_t>(a.admittedContext));
-            mix(a.scores.has_value() ? 1u : 0u);
         },
         [&](const SparseAttention &a) {
             mix(static_cast<std::uint64_t>(a.heads));

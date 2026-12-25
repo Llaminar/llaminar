@@ -5,6 +5,7 @@
 #include "DeepSeekV4DSparkCPUCanonicalStorage.h"
 
 #include "DeepSeekV4Config.h"
+#include "DeepSeekV4NextNCPUGraph.h"
 #include "memory/BufferArena.h"
 #include "memory/CPUTensorStorageDeclaration.h"
 #include "tensors/TensorClasses.h"
@@ -40,7 +41,7 @@ std::span<float> floats(BufferArena &arena, B id)
 }
 } // namespace
 
-DSparkCPUCanonicalStorage::DSparkCPUCanonicalStorage(const DeepSeekV4DSparkManifest &manifest,
+DSparkCPUCanonicalStorage::DSparkCPUCanonicalStorage(const DeepSeekV4DrafterManifest &manifest,
     const DeepSeekV4Config &target, DeviceId device, int contextLimit, int maxRows, int proposalSupport, int targetSupport)
     : target_(manifest, target, device, contextLimit, maxRows), device_(device), contextLimit_(contextLimit),
       maxRows_(maxRows), vocab_(target.vocab()), proposalSupport_(proposalSupport), targetSupport_(targetSupport),
@@ -59,10 +60,12 @@ DSparkCPUCanonicalStorage::DSparkCPUCanonicalStorage(const DeepSeekV4DSparkManif
     };
     append(target_.operands());
     append(target_.pending()->entries());
-    append(makeDSparkCPUPairedContextWorkspace(manifest, device));
+    append(makeCPUPairedContextWorkspace(manifest, device));
     append(makeDSparkCPUDraftAttentionWorkspace(manifest, device));
     append(makeDSparkCPUDraftFFNWorkspace(manifest, device));
-    append(makeDSparkCPUProposalWorkspace(manifest, device, proposalSupport_));
+    if (manifest.method() == DrafterMethod::LearnedNextN)
+        append(makeNextNCPUProposalWorkspace(manifest, device, std::max(1, maxRows_ - 1), proposalSupport_));
+    else append(makeDSparkCPUProposalWorkspace(manifest, device, proposalSupport_));
     const auto operand = [&](B id, std::size_t rows, std::size_t columns, BufferTensorType type) -> GraphArenaStorageEntry {
         return {id, {.name = bufferIdName(id), .role = BufferRole::INOUT, .shape = {rows, columns},
                     .tensor_type = type, .device = device_}};

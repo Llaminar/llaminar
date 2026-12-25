@@ -135,6 +135,9 @@ namespace llaminar2
         /// Model-specific weight sharding patterns (from SchemaFactory)
         WeightShardingConfig sharding;
 
+        /// The same cohort that priced the shared-expert planes must materialize them.
+        deepseek4::CountedRoutedArithmetic deepseek_v4_family = deepseek4::kDefaultCountedRoutedArithmetic;
+
         /// Model head/dimension information (for FusedQKV slicing)
         ModelDimensions dimensions;
 

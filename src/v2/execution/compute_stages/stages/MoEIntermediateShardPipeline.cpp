@@ -153,7 +153,9 @@ namespace
     /** @brief Two sequential local phases sharing the original router's kernel/workspace. */
     enum class Phase { Compute, Fold };
     /** @brief Immutable publication owned by the participant-local pipeline. */
-    enum class LocalResult { FoldedPartial, RouteSlots };
+    // ResidentFold is a declaration-only edge. It cannot be prepared or
+    // enqueued as standalone stages; the original local post owner consumes it.
+    enum class LocalResult { FoldedPartial, RouteSlots, ResidentFold };
     /** @brief Distinct original route authorities; cold service cannot enter through a serving flag. */
     enum class RouteAuthority {OriginalRouter,OriginalRouterWithRebalance,PreparedService};
 
@@ -213,16 +215,24 @@ namespace
                 throw std::invalid_argument("Intermediate-shard hidden input requires the production TensorBase interface");
             requireBuffer(params.routing_indices, route_bytes);
             requireBuffer(params.routing_weights, route_bytes);
-            requireBuffer(params.route_partials, h_bytes * params.top_k);
-            if (local_result == LocalResult::FoldedPartial)
+            if (local_result == LocalResult::ResidentFold)
+            {
+                if (!device_id.is_cuda() || params.route_partials.tensor || !params.ungated_shared_fold ||
+                    route_authority != RouteAuthority::OriginalRouter || params.demand != MoEGroupedPlanDemand::None ||
+                    (params.phase == MoEOverlayServicePhaseHint::GroupedVerifier && params.live_rows))
+                    throw std::invalid_argument("Resident route fold requires the ungated native CUDA shard of one request");
+            }
+            else requireBuffer(params.route_partials, h_bytes * params.top_k);
+            if (local_result != LocalResult::RouteSlots)
                 requireBuffer(params.output, h_bytes);
             else if (params.output.tensor || params.down_publication != MoEDownPublicationPolicy::Staged)
                 throw std::invalid_argument("Intermediate-shard route slots require a staged producer and no local fold output");
             const auto tensors = bindings();
-            for (std::size_t i = 0; i < tensors.size() && tensors[i].tensor; ++i)
+            for (std::size_t i = 0; i < tensors.size(); ++i)
                 for (std::size_t j = 0; j < i; ++j)
-                    if (tensors[i].tensor == tensors[j].tensor || tensors[i].id == tensors[j].id ||
-                        (tensors[i].tensor->gpu_data_ptr() && tensors[i].tensor->gpu_data_ptr() == tensors[j].tensor->gpu_data_ptr()))
+                    if (tensors[i].tensor && tensors[j].tensor &&
+                        (tensors[i].tensor == tensors[j].tensor || tensors[i].id == tensors[j].id ||
+                         (tensors[i].tensor->gpu_data_ptr() && tensors[i].tensor->gpu_data_ptr() == tensors[j].tensor->gpu_data_ptr())))
                         throw std::invalid_argument("Intermediate-shard graph requires distinct arena identities and storage");
 
             // Export original prepared descriptors while the caller's exact
@@ -392,12 +402,26 @@ namespace
         /** @brief Borrow the original graph workspace and acquired fragment-bank ABI. */
         ResidentExpertPrefillWorkspace prepareResident(DeviceWorkspaceManager &workspace, void *stream) override
         {
-            if (!device().is_cuda() || route_authority != RouteAuthority::OriginalRouter ||
-                local_result != LocalResult::FoldedPartial || !params.ungated_shared_fold ||
-                params.phase != MoEOverlayServicePhaseHint::Prefill || !params.live_rows ||
-                params.demand != MoEGroupedPlanDemand::None)
+            if (params.phase != MoEOverlayServicePhaseHint::Prefill || !params.live_rows)
                 throw std::invalid_argument("DeepSeek-V4 resident prefill requires the original counted CUDA F-shard source");
-            prepare(&workspace, stream, stageOutputDemand().without(FullNativeHCFFNOutputRole::RouteContributions));
+            return bindResident(workspace, stream);
+        }
+        ResidentExpertPrefillWorkspace prepareResidentVerifier(DeviceWorkspaceManager &workspace, void *stream) override
+        {
+            if (params.phase != MoEOverlayServicePhaseHint::GroupedVerifier || params.live_rows ||
+                params.row_mode != MoEIntermediateShardRowMode::Grouped)
+                throw std::invalid_argument("DeepSeek-V4 resident verifier requires a fixed-width CUDA F-shard source");
+            return bindResident(workspace, stream);
+        }
+        /** @brief Materialize the original fragment descriptors for one resident grouped program. */
+        ResidentExpertPrefillWorkspace bindResident(DeviceWorkspaceManager &workspace, void *stream)
+        {
+            if (!device().is_cuda() || route_authority != RouteAuthority::OriginalRouter ||
+                (local_result == LocalResult::RouteSlots ? !params.route_partials.tensor : !params.ungated_shared_fold) ||
+                params.demand != MoEGroupedPlanDemand::None)
+                throw std::invalid_argument("DeepSeek-V4 resident F shard requires its original router and local fold");
+            prepare(&workspace, stream, local_result == LocalResult::RouteSlots ? stageOutputDemand() :
+                stageOutputDemand().without(FullNativeHCFFNOutputRole::RouteContributions));
             auto *kernel = dynamic_cast<CUDAMoEKernel *>(params.kernel_owner->kernel.get());
             if (!kernel) throw std::logic_error("CUDA resident F-shard lost its original kernel owner");
             kernel->setExpertSwiGLUActivationPolicy(params.swiglu_activation);
@@ -579,6 +603,8 @@ namespace
             {
                 if((i==3&&!demand.contains(FullNativeHCFFNOutputRole::RouteContributions))||
                    (i==4&&!demand.contains(FullNativeHCFFNOutputRole::Routed)))continue;
+                if (!tensors[i].tensor)
+                    throw std::logic_error("Intermediate-shard requested a publication outside its storage contract");
                 addresses[i] = tensors[i].tensor->gpu_data_ptr();
                 if (!addresses[i])
                     throw std::logic_error("Intermediate-shard graph requires materialized arena buffer " +
@@ -656,6 +682,7 @@ namespace
         bool prepareGraphLaunch(IDeviceContext *ctx, void *stream) override
         {
             if (!ctx || ctx->deviceId() != binding_->device() || !stream) return false;
+            requireExecutable();
             binding_->prepare(workspace_, stream, binding_->stageOutputDemand());
             setGPUStream(stream);
             return true;
@@ -665,6 +692,7 @@ namespace
         /** @brief Enqueue real local kernels and publish the exact producer stream. */
         bool execute(IDeviceContext *ctx) override
         {
+            requireExecutable();
             if (!ctx || ctx->deviceId() != binding_->device() || !workspace_) return false;
             if (!binding_->prepared || binding_->prepared->workspace != workspace_ ||
                 binding_->prepared->workspace_id != workspace_->id())
@@ -716,7 +744,8 @@ namespace
             if (phase_ == Phase::Compute && binding_->directRoutedPublish())
                 contract.addOutput(binding_->params.output.id);
             if (ungated_) contract.addInput(ungated_->shared.id).addOutput(ungated_->combined.id);
-            return contract.addOutput(output().id);
+            if (output().tensor) contract.addOutput(output().id);
+            return contract;
         }
         /** @return External tensor shape/type declarations; no storage is allocated here. */
         StageBufferRequirements getBufferRequirements() const override
@@ -725,7 +754,8 @@ namespace
             std::size_t index = 0;
             for (const auto &input : inputs()) requirements.addInput("fragment_input_" + std::to_string(index++),
                 input.tensor->shape(), toBufferTensorType(input.tensor->native_type()));
-            requirements.addOutput("fragment_local_partial", output().tensor->shape(), BufferTensorType::FP32);
+            if (output().tensor)
+                requirements.addOutput("fragment_local_partial", output().tensor->shape(), BufferTensorType::FP32);
             if (ungated_)
             {
                 requirements.addInput("ungated_shared", ungated_->shared.tensor->shape(), BufferTensorType::FP32);
@@ -740,8 +770,11 @@ namespace
         {
             const auto &p = binding_->params;
             const int rows = std::max(m, p.rows), h = binding_->original.modelColumns(), f = binding_->original.localIntermediateColumns();
+            // This stage consumes routes, never the router gate. Only the routing
+            // stage can establish that a prepared FP32 gate needs a Q8 cache.
             return binding_->device().is_cuda()
-                ? MoEWorkspaceBuffers::cudaMoE(rows, h, f, int(binding_->descriptors.size()), p.top_k)
+                ? MoEWorkspaceBuffers::cudaMoE(rows, h, f, int(binding_->descriptors.size()), p.top_k,
+                    MoEWorkspaceBuffers::CUDARouterGateCache::None)
                 : MoEWorkspaceBuffers::rocmMoE(rows, h, f, int(binding_->descriptors.size()), p.top_k,p.gate_up_publication,p.down_publication);
         }
         /** @brief Borrow the executor's admitted workspace. */
@@ -761,15 +794,24 @@ namespace
             info.addScalarInt("intermediate_shard_local_partial", 1);
             info.addScalarInt("first_intermediate_column", binding_->original.firstIntermediateColumn());
             info.addScalarInt("local_intermediate_columns", binding_->original.localIntermediateColumns());
-            info.addOutput(phase_ == Phase::Compute ? "local_route_partials" : "local_routed_partial", output().tensor,
+            if (output().tensor) info.addOutput(phase_ == Phase::Compute ? "local_route_partials" : "local_routed_partial", output().tensor,
                 binding_->params.rows * (phase_ == Phase::Compute ? binding_->params.top_k : 1), binding_->original.modelColumns());
             return info;
         }
     private:
-        /** @return Immutable input list, with no per-execution allocation. */
+        /** @brief A resident internal edge has no external route-slot ABI. */
+        void requireExecutable() const
+        {
+            if (binding_->local_result == LocalResult::ResidentFold)
+                throw std::logic_error("CUDA resident route fold escaped mandatory post-attention lowering");
+        }
+        /** @return Only physical inputs. An internal route edge retains its DAG ordering, not a tensor. */
         std::span<const MoEIntermediateShardTensorBinding> inputs() const
-        { return phase_ == Phase::Compute ? std::span<const MoEIntermediateShardTensorBinding>(compute_inputs_)
-                                         : std::span<const MoEIntermediateShardTensorBinding>(fold_inputs_); }
+        {
+            if (phase_ == Phase::Compute) return compute_inputs_;
+            if (binding_->local_result == LocalResult::ResidentFold) return {};
+            return fold_inputs_;
+        }
         /** @return Sole publication owned by this local phase. */
         MoEIntermediateShardTensorBinding output() const
         { return phase_ == Phase::Compute ? binding_->params.route_partials : binding_->params.output; }
@@ -954,6 +996,16 @@ std::shared_ptr<ICUDAMoEResidentShardSource> originalCUDAUngatedShardSource(cons
     return stage->binding();
 }
 
+std::shared_ptr<ICUDAMoEResidentShardSource> originalCUDAMappedShardSource(const IComputeStage &compute)
+{
+    const auto *stage = dynamic_cast<const Stage *>(&compute);
+    if (!stage || stage->phase() != Phase::Compute || !stage->device().is_cuda() ||
+        stage->binding()->local_result != LocalResult::RouteSlots ||
+        stage->binding()->route_authority != RouteAuthority::OriginalRouter || stage->binding()->params.ungated_shared_fold)
+        return {};
+    return stage->binding();
+}
+
 bool isOriginalCUDAIntermediateShardCompute(const IComputeStage &compute, const ICUDAMoEResidentShardSource &source)
 {
     const auto *stage = dynamic_cast<const Stage *>(&compute);
@@ -962,9 +1014,15 @@ bool isOriginalCUDAIntermediateShardCompute(const IComputeStage &compute, const 
 #endif
 
 MoEIntermediateShardLocalPartial appendMoEIntermediateShardPipeline(ComputeGraph &graph,
-    MoEIntermediateShardPipelineParams params, const MoEOverlayParticipantLayerBank &source)
+    MoEIntermediateShardPipelineParams params, const MoEOverlayParticipantLayerBank &source,
+    RoutedProjectionWorkspaceOwnership ownership)
 {
-    return appendLocalPhases(graph, bindOriginalRouter(graph, std::move(params), source));
+    if (ownership != RoutedProjectionWorkspaceOwnership::IncludesGenericProjections &&
+        ownership != RoutedProjectionWorkspaceOwnership::NativeDeepSeekV4CUDAIntermediateShard)
+        throw std::invalid_argument("Unknown intermediate-shard projection ownership");
+    const auto result = ownership == RoutedProjectionWorkspaceOwnership::NativeDeepSeekV4CUDAIntermediateShard
+        ? LocalResult::ResidentFold : LocalResult::FoldedPartial;
+    return appendLocalPhases(graph, bindOriginalRouter(graph, std::move(params), source, result));
 }
 
 MoEIntermediateShardRouteSlots appendMoEIntermediateShardRouteSlots(
@@ -1202,8 +1260,9 @@ MoEIntermediateShardFFNOutput finalizeMoEIntermediateShardFFN(ComputeGraph &grap
         MoEIntermediateShardTensorBinding{s.output, s.output_buffer_id}, finalization.local_combined};
     for (std::size_t i = 0; i < arenas.size(); ++i)
         for (std::size_t j = 0; j < i; ++j)
-            if (arenas[i].tensor == arenas[j].tensor || arenas[i].id == arenas[j].id ||
-                (arenas[i].tensor->gpu_data_ptr() && arenas[i].tensor->gpu_data_ptr() == arenas[j].tensor->gpu_data_ptr()))
+            if (arenas[i].tensor && arenas[j].tensor &&
+                (arenas[i].tensor == arenas[j].tensor || arenas[i].id == arenas[j].id ||
+                 (arenas[i].tensor->gpu_data_ptr() && arenas[i].tensor->gpu_data_ptr() == arenas[j].tensor->gpu_data_ptr())))
                 throw std::invalid_argument("Final FFN requires distinct original routed, shared and combined arena roles");
 
     if (shared_gate)
@@ -4358,15 +4417,31 @@ bool lowerCUDAIntermediateShardHCFFNImpl(
     return true;
 }
 
+enum class ReturnRegion { DeviceTimeline, TicketCohort };
+
 bool lowerCUDAMappedOverlayReturnFoldGateImpl(
-    ComputeGraph &graph, const std::string &layer_prefix)
+    ComputeGraph &graph, const std::string &layer_prefix, ReturnRegion region = ReturnRegion::DeviceTimeline,
+    const DeviceRowRange &cohort_rows = DeviceRowRange::fullyActive(1))
 {
+    const bool cohort = region == ReturnRegion::TicketCohort;
     auto reject = [&](const char *reason) -> bool {
+        if (cohort)
+            throw std::logic_error(layer_prefix + "mapped cohort return contraction failed: " + reason);
         LOG_DEBUG("[lowerCUDAMappedOverlayReturnFoldGate] reject prefix=" << layer_prefix << " reason=" << reason);
         return false;
     };
-    const auto waveAbsorbable = [](const ComputeNode *n) -> bool {
-        if (!n || n->heterogeneous_ticket_unit_contract)
+    // A ticket cohort needs an envelope that owns its heterogeneous boundary. On the device timeline the
+    // envelope no longer decides: every candidate member is admitted or left outside by its own contracts.
+    if (cohort && !ownsHeterogeneousTicketBoundary(graph.nativeCaptureEnvelope()))
+        return reject("heterogeneous_ticket_envelope");
+    const auto waveAbsorbable = [cohort](const ComputeNode *n) -> bool {
+        if (!n)
+            return false;
+        // The members of a cohort lie behind the host-service boundary that its envelope owns.
+        // Their ticket contracts are part of that boundary and do not exclude them.
+        if (cohort)
+            return true;
+        if (n->heterogeneous_ticket_unit_contract)
             return false;
         if (!n->graph_capture_wave)
             return true;
@@ -4396,6 +4471,7 @@ bool lowerCUDAMappedOverlayReturnFoldGateImpl(
     if (!ordered_node || !ordered_node->device.is_cuda() || !ordered_stage ||
         ordered_stage->params().reduction_role != MoECanonicalRouteReductionRole::RootOwner)
     {
+        if (cohort) return reject("missing_cohort_root");
         const bool can_lower_peer_pub =
             ordered_node && ordered_node->device.is_cuda() && ordered_stage &&
             ordered_stage->params().reduction_role == MoECanonicalRouteReductionRole::NonRootParticipant &&
@@ -4555,7 +4631,15 @@ bool lowerCUDAMappedOverlayReturnFoldGateImpl(
         return reject("missing_ordered_reduce");
     }
 
-    const auto &rr = ordered_stage->params();
+    // Copy before contraction: the old reduction stage is destroyed at replacement.
+    const auto rr = ordered_stage->params();
+    if (cohort && (!rr.node_local_route_exchange || !rr.output || rr.gated_shared_residual ||
+        rr.node_local_route_ownership != MoENodeLocalRouteOwnership::ContinuationCohort ||
+        rr.external_route_source != MoEExternalCanonicalRouteSource::RootCanonicalRouteBank ||
+        rr.node_local_route_precision != MoENodeLocalRoutePayloadPrecision::FP32 ||
+        rr.node_local_sparse_phase != MoENodeLocalSparsePhase::Complete ||
+        !rr.runtime_route_weights.weights || rr.node_local_shared_expert_output))
+        return reject("expected_complete_raw_cohort");
     if (rr.canonical_route_layout != MoECanonicalRoutePublicationLayout::DenseOriginalRouteSlots ||
         !rr.canonical_route_contributions || rr.seq_len <= 0 || rr.top_k <= 0 || rr.d_model <= 0)
         return reject("ordered_reduce_not_root_dense");
@@ -4627,7 +4711,8 @@ bool lowerCUDAMappedOverlayReturnFoldGateImpl(
         }
         else if (const auto *tc = dynamic_cast<const MoEOverlayTicketConsumeStage *>(n->stage.get()))
         {
-            if (tc->params().canonical_route_ticket_storage != nullptr &&
+            // The local CPU ticket ingress of a cohort stays an outside dependency of its transfer launch.
+            if (!cohort && tc->params().canonical_route_ticket_storage != nullptr &&
                 canonical_tickets.size() < cuda_return_fold_gate::kMaxInlineCanonicalTickets &&
                 (!tc->params().output || tc->params().output == rr.canonical_route_contributions))
             {
@@ -4701,6 +4786,14 @@ bool lowerCUDAMappedOverlayReturnFoldGateImpl(
         }
     }
 
+    // The local CPU ticket ingress remains an outside dependency. Only the
+    // remote return materialization and the ordered peer reduction share a
+    // cooperative transfer launch, after the original host-service boundary.
+    if (cohort && (!absorbed_return || absorbed_return->lanes.empty() ||
+        graph.getNode(layer_prefix + "moe_overlay_continuation_routes_stage_sparse") || !canonical_tickets.empty() ||
+        peeked_gate_stage || absorbed_return->model_layer_index != parseLayerIdx(layer_prefix)))
+        return reject("expected_ungated_post_ticket_return");
+
     if (rr.node_local_shared_expert_output != nullptr &&
         (!gate_stage || rr.node_local_shared_expert_output != gate_stage->declaration().shared_output))
         return reject("fused_peer_shared_reduce_requires_matching_shared_gate");
@@ -4748,6 +4841,16 @@ bool lowerCUDAMappedOverlayReturnFoldGateImpl(
     auto route_params = rr;
     route_params.node_local_sparse_phase = MoENodeLocalSparsePhase::Complete;
     route_params.node_local_sparse_shared_state.reset();
+    if (cohort)
+    {
+        // The paired rooted publication, not this transport, owns the factors
+        // and the logical dense edge. Only the original slot bank is writable.
+        // Without a device count every captured row is live: one decode row, or one fixed verifier width.
+        if (cohort_rows.physicalRows() != rr.seq_len) return reject("cohort_row_extent_mismatch");
+        route_params.output = nullptr;
+        route_params.runtime_route_weights = {};
+        route_params.routing_weights = nullptr;
+    }
 
     int layer_idx = -1;
     if (absorbed_return)
@@ -4768,7 +4871,8 @@ bool lowerCUDAMappedOverlayReturnFoldGateImpl(
         .row_capacity = rr.seq_len,
         .top_k = rr.top_k,
         .d_model = rr.d_model,
-        .live_rows = live_rows,
+        .live_rows = cohort ? cohort_rows.countOwner() : live_rows,
+        .slot_publication = cohort,
         .return_lanes = std::move(absorbed_return),
         .canonical_tickets = std::move(canonical_tickets),
         .route_reduce = std::move(route_params),
@@ -5307,6 +5411,17 @@ bool lowerCUDARetainedGroupedVerifierHCFFN(ComputeGraph &graph, const std::strin
     return lowerCUDAIntermediateShardHCFFNImpl(graph, previous_write_node, /*prefill=*/false);
 #else
     (void)graph; (void)previous_write_node; return false;
+#endif
+}
+
+void lowerCUDATicketCohortReturn(ComputeGraph &graph, const std::string &layer_prefix,
+    const DeviceRowRange &rows)
+{
+#ifdef HAVE_CUDA
+    (void)lowerCUDAMappedOverlayReturnFoldGateImpl(graph, layer_prefix, ReturnRegion::TicketCohort, rows);
+#else
+    (void)graph; (void)layer_prefix; (void)rows;
+    throw std::logic_error("CUDA ticket cohort return requires the CUDA backend");
 #endif
 }
 

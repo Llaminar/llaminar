@@ -24,7 +24,7 @@ namespace llaminar2::cuda::moe
     /** @brief Exchange exact completed expert values or preweighted original top-k contributions. */
     enum class ResidentExpertDecodeDownPublication : std::uint8_t
     {
-        UnweightedShared,
+        UnweightedPartial, ///< Raw shared projection or a routed F shard before the cohort fold.
         PreweightedRoute,
         PreweightedTile, ///< CTA-local 32 columns for direct ordered folding; never materialize a route bank.
         PreweightedOrderedGroupedRoute, ///< Preserve ordered split-K even when the ordinary singleton uses a single K32 chain.

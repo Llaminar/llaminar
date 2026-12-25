@@ -19,12 +19,13 @@
 #include "kernels/common/DeviceRowRange.h"
 #include "kernels/common/ExpertSwiGLUActivationPolicy.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
+#include "kernels/deepseek4/DeepSeekV4GridVisits.h"
 #include <memory>
 #include <optional>
 #include <span>
 #include <variant>
 
-namespace llaminar2 { struct DeviceMoELayerRuntime; }
+namespace llaminar2 { struct DeviceMoELayerRuntime; struct DeviceMoEExpertDescriptor; }
 
 namespace llaminar2::deepseek4::cuda
 {
@@ -81,9 +82,6 @@ namespace llaminar2::deepseek4::cuda
         MoEGroupedPlanDemand demand = MoEGroupedPlanDemand::None; ///< Existing device ledger, never a new counter bank.
     };
 
-    /** @brief Private diagnostic views; the prepared-weight store retains both allocations. */
-    using SharedPrefillFP8Planes = ::llaminar2::deepseek4::SharedFP8PreparedPlanes;
-
     /** @brief Original dense ordinary-prefill shared expert, without synthetic grouping or router weights. */
     struct DenseSharedPrefillBinding
     {
@@ -91,11 +89,15 @@ namespace llaminar2::deepseek4::cuda
         ExpertSwiGLUActivationPolicy activation;
         std::span<std::int8_t> codes; ///< Original dense workspace reused across these serialized roles.
         std::span<float> scales;
-        std::shared_ptr<const ::llaminar2::deepseek4::SharedFP8PreparedOwner> diagnosticFP8 = {};
+        std::shared_ptr<const ::llaminar2::deepseek4::SharedFP8PreparedOwner> preparedFP8 = {};
     };
 
     /** @brief The original local GPU ownership, independent of graph transport. */
-    enum class NativePrefillLocalOwnership : std::uint8_t { CompleteReplica, AcquiredRuntimeOwner, LocalIntermediateShard };
+    enum class NativePrefillLocalOwnership : std::uint8_t
+    {
+        CompleteReplica, AcquiredRuntimeOwner, LocalIntermediateShard,
+        MappedIntermediateShard, ///< Raw F partials in original route slots, weighted only by the cohort reducer.
+    };
 
     /** @brief Device-only execution of this local expert region. */
     struct DeviceOnlyPostAttention final
@@ -154,6 +156,7 @@ namespace llaminar2::deepseek4::cuda
         HCWriteArgs trunk; ///< Its block is the in-place collective's published output.
         std::span<std::int8_t> codes; ///< Admitted serially reusable FFN dense bank, unused in decode.
         std::span<float> scales;
+        PeerPushBinding sum{}; ///< Declared inline sum of one decode row: trunk.block still holds the local partial.
     };
 
     /** @brief The original complete output, or a suffix that borrows only the reduced result. */
@@ -168,6 +171,15 @@ namespace llaminar2::deepseek4::cuda
         ExpertSwiGLUActivationPolicy activation;
         std::span<std::int8_t> swigluCodes;
         std::span<float> swigluScales, output;
+    };
+
+    /** @brief The verifier's shared triplet in its original floating storage, evaluated with serial decode arithmetic. */
+    struct FloatingVerifierSharedBinding
+    {
+        DeviceMoEFloatingMatrixDesc gate, up, down;
+        DeviceMoEWeightFormat format;
+        ExpertSwiGLUActivationPolicy activation;
+        std::span<float> middle, output; ///< [rows, F] SwiGLU rows and [rows, D] result.
     };
 
     /** @brief Cold views retained by the named workspace owner for one counted post. */
@@ -189,9 +201,12 @@ namespace llaminar2::deepseek4::cuda
         HCWriteArgs terminal; ///< Complete HC write; for a local F shard only hidden width is present (sum owns the frontier).
         PrefillPostAttentionBoundary boundary;
         std::optional<DSparkHCTape> dsparkTape; ///< Optional original local residual observation, never hosted or sharded.
-        std::optional<GroupedVerifierSharedBinding> verifierShared; ///< Mutually exclusive with ordinary dense shared.
+        std::optional<std::variant<GroupedVerifierSharedBinding, FloatingVerifierSharedBinding>> verifierShared; ///< Mutually exclusive with ordinary dense shared.
         std::optional<GroupedBF16PostBinding> groupedBF16; ///< Required by grouped BF16 only.
         CountedRoutedArithmetic routedArithmetic = kDefaultCountedRoutedArithmetic;
+        bool bf16AttentionBlock = false; ///< the reduced attention block is compact BF16.
+        bool bf16Trunk = false, terminalTrunk = false; ///< forward-wide BF16 trunk; the terminal layer restores FP32.
+        GridVisit visit{}; ///< Diagnostic device cursor for the admitted TP layer.
     };
 
     /** @brief Immutable loaded device-residency and graph capture identity for the packed post phase. */

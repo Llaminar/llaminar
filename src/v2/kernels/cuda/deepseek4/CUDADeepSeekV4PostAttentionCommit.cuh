@@ -12,6 +12,7 @@
 #include "CUDADeepSeekV4DSparkHCTape.cuh"
 #include "CUDADeepSeekV4PrefillRouteFold.cuh"
 #include "kernels/common/DeviceOrderedRouteFold.h"
+#include "kernels/cuda/ops/CUDAInlineRankSum.cuh"
 #include <cooperative_groups.h>
 
 namespace llaminar2::deepseek4::cuda::post_attention
@@ -29,7 +30,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
 
     /** @brief Store original routed and combined FP32 intermediates before publishing their HC column. */
     template<bool CaptureTape = false>
-    __device__ __forceinline__ void commitFoldedFFNColumn(const PreweightedFFNCommit &a,
+    __device__ __forceinline__ float commitFoldedFFNColumn(const PreweightedFFNCommit &a,
         std::size_t row, std::size_t column, std::size_t i, float routed,
         unsigned rows = 0, DSparkHCTapeView tape = {})
     {
@@ -40,6 +41,20 @@ namespace llaminar2::deepseek4::cuda::post_attention
             publishDSparkHCTapeColumn(a.trunk, row, static_cast<int>(column), combined, rows, tape);
         else if (a.trunk.output)
             cuda_detail::publishHCColumn(a.trunk, row, static_cast<int>(column), combined);
+        return combined;
+    }
+
+    /** @return The epoch tag for the 512-column lane of `column`, or zero without an inline sum. */
+    __device__ __forceinline__ unsigned openDecodeFFNSum(const PeerPushBinding &sum, std::size_t column)
+    { return sum.endpoints ? ::llaminar2::cuda::inline_rank_sum::epochOf(sum, static_cast<unsigned>(column)) : 0u; }
+
+    /** @brief Commit one decode column and push it when the graph declared the following FFN sum inline. */
+    __device__ __forceinline__ void commitDecodeFFNColumn(const PreweightedFFNCommit &a, const PeerPushBinding &sum,
+        std::size_t column, float routed, unsigned epoch)
+    {
+        const float combined = commitFoldedFFNColumn(a, 0u, column, column, routed);
+        if (sum.endpoints)
+            ::llaminar2::cuda::inline_rank_sum::send(sum, static_cast<unsigned>(column), combined, epoch);
     }
 
     /**

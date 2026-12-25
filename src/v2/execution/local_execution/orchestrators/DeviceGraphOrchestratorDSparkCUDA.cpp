@@ -25,10 +25,11 @@ void DeviceGraphOrchestrator::prepareDSparkCUDAProgram()
     const auto &cold = dspark_cuda_cold_;
     auto *graph = dynamic_cast<DeepSeekV4Graph *>(graph_builder_.get());
     const auto model = std::dynamic_pointer_cast<ModelContext>(injected_model_ctx_);
-    const auto *frozen = frozenWeightSet();
+    // A tensor-parallel member keeps its vocabulary shard for ordinary decode and a whole copy beside it.
+    const auto *frozen = cold && cold->members() > 1 ? decode_replicated_dense_weight_set_.get() : frozenWeightSet();
     const auto &pma = physical_memory_authority_;
     if (!cold || dspark_cuda_program_ || !graph || !model || !frozen || !preparedWeightStore() || !pma ||
-        !mpi_ctx_ || mpi_ctx_->world_size() != 1 || !state_.isInitialized() || state_.batch_size != 1 ||
+        (cold->members() == 1 && (!mpi_ctx_ || mpi_ctx_->world_size() != 1)) || !state_.isInitialized() || state_.batch_size != 1 ||
         !state_.device_id.is_gpu() || cold->participant() != PhysicalMemoryAllocatorIdentity{pma->worldRank(), state_.device_id} ||
         state_.max_seq_len != cold->contextLimit() ||
         state_.activation_seq_len < cold->verifierWorkspace().geometry().maxRows ||
@@ -37,7 +38,10 @@ void DeviceGraphOrchestrator::prepareDSparkCUDAProgram()
         throw std::invalid_argument("DeepSeek-V4 DSpark CUDA preparation requires the original cold CUDA continuation");
     const auto admitted = pma->admission();
     const auto *plan = admitted ? admitted->plan().find(cold->participant()) : nullptr;
-    if (!plan || plan->bytes(PhysicalMemoryOwner::AdditionalModelWeights) != cold->weights().retainedBytes() ||
+    // A tensor-parallel member also keeps whole vocabulary tables under the same owner.
+    const auto additional = plan ? plan->bytes(PhysicalMemoryOwner::AdditionalModelWeights) : 0;
+    if (!plan || (cold->members() > 1 ? additional <= cold->weights().retainedBytes()
+                                      : additional != cold->weights().retainedBytes()) ||
         plan->bytes(PhysicalMemoryOwner::ExecutionWorkspace) == 0)
         throw std::invalid_argument("DeepSeek-V4 DSpark CUDA factory has no original paired PMA certificate");
     setBuffers(state_.toModelBuffers());
@@ -52,8 +56,8 @@ void DeviceGraphOrchestrator::prepareDSparkCUDAProgram()
         if (!arena_->allocateDeviceStorage(id, state_.device_id))
             throw std::runtime_error(std::string("DeepSeek-V4 DSpark CUDA could not materialize ordinary root ") + bufferIdName(id));
     auto permit = GPUDeviceContextPool::instance().retainExistingPreparedContext(state_.device_id, pma);
-    auto sidecar = std::make_shared<const deepseek4::DeepSeekV4DSparkPreparedSidecar>(
-        deepseek4::DeepSeekV4DSparkPreparedSidecar::materializeCUDA(model, cold->weights(), permit));
+    auto sidecar = std::make_shared<const deepseek4::DeepSeekV4PreparedDrafter>(
+        deepseek4::DeepSeekV4PreparedDrafter::materializeCUDA(model, cold->weights(), permit));
     dspark_cuda_program_ = std::make_unique<deepseek4::DeepSeekV4DSparkCUDAGeneration>(*cold, *graph,
         *state_.kv_cache, *frozen, std::move(sidecar),
         deepseek4::DSparkDraftHeadPolicy{.topK = cold->weights().manifest().block().vocab, .topP = 1.f, .temperature = 1.f}, pma);
@@ -77,22 +81,23 @@ void DeviceGraphOrchestrator::prepareDSparkCUDAProgram()
         }
         // The exact target leaves read the original cache banks before the first
         // request prefill writes them; publish their empty image the same way.
-        for (const auto id : {BufferId::DSV4_RAW_RING, BufferId::DSV4_COMP_POOL, BufferId::DSV4_IDX_POOL,
-                 BufferId::DSV4_COMP_RING_KV, BufferId::DSV4_COMP_RING_SCORE, BufferId::DSV4_IDX_RING_KV,
-                 BufferId::DSV4_IDX_RING_SCORE})
+        std::vector<BufferId> borrowed{BufferId::DSV4_RAW_RING, BufferId::DSV4_COMP_POOL, BufferId::DSV4_IDX_POOL,
+            BufferId::DSV4_COMP_RING_KV, BufferId::DSV4_COMP_RING_SCORE, BufferId::DSV4_IDX_RING_KV,
+            BufferId::DSV4_IDX_RING_SCORE};
+        // Learned NextN has no residual tape of its own: its context stage reads the target's final trunk.
+        if (cold->weights().manifest().method() == DrafterMethod::LearnedNextN) borrowed.push_back(BufferId::HIDDEN_STATE);
+        for (const auto id : borrowed)
         {
             if (!arena_->isRegistered(id)) continue;
             if (!arena_->allocateDeviceStorage(id, state_.device_id))
-                throw std::runtime_error(std::string("DeepSeek-V4 DSpark CUDA could not materialize cache bank ") + bufferIdName(id));
+                throw std::runtime_error(std::string("DeepSeek-V4 DSpark CUDA could not materialize target root ") + bufferIdName(id));
             auto *bank = dynamic_cast<TensorBase *>(arena_->getTensor(id));
-            if (!bank || !bank->gpu_data_ptr()) throw std::logic_error("DeepSeek-V4 DSpark CUDA cache bank lost its storage");
+            if (!bank || !bank->gpu_data_ptr()) throw std::logic_error("DeepSeek-V4 DSpark CUDA target root lost its storage");
             kernels->zeroBank(bank->gpu_data_ptr(), bank->size_bytes(), stream);
             TransferEngine::publishDeviceWrite(bank, state_.device_id, stream);
         }
     }
-    // Members are declared now; the native serving-family materialization seals
-    // the one serial workspace including them, then captures the parent.
-    dspark_cuda_program_->build(stream);
+    // The member graphs are declared with the ordinary serving graphs, after every overlay service is installed.
 }
 
 void DeviceGraphOrchestrator::captureDSparkCUDAProgram()
@@ -105,7 +110,8 @@ void DeviceGraphOrchestrator::captureDSparkCUDAProgram()
     auto *backend = getBackendFor(state_.device_id);
     auto *context = getDeviceContext(state_.device_id);
     if (!backend || !context) throw std::logic_error("DeepSeek-V4 DSpark CUDA has no owning backend or context");
-    dspark_cuda_program_->prepare(executor_, *context, *worker, worker->defaultStream(), *backend);
+    if (dspark_cuda_cold_->members() > 1) dspark_cuda_target_host_ = makeDSparkCUDATargetHost();
+    dspark_cuda_program_->prepare(executor_, *context, *worker, worker->defaultStream(), *backend, dspark_cuda_target_host_.get());
 }
 
 bool DeviceGraphOrchestrator::hasPreparedDSparkCUDAProgram() const noexcept
@@ -128,7 +134,9 @@ deepseek4::DeepSeekV4DSparkCUDAGeneration &DeviceGraphOrchestrator::requireDSpar
 
 void DeviceGraphOrchestrator::admitDSparkCUDARequest(deepseek4::DSparkCUDAGenerationRequest request)
 {
-    requireDSparkCUDAContinuation().admit(std::move(request));
+    auto &program = requireDSparkCUDAContinuation();
+    auto permit = GPUDeviceContextPool::instance().retainExistingPreparedContext(state_.device_id, physical_memory_authority_);
+    program.admit(std::move(request), *permit.worker());
 }
 
 deepseek4::DSparkCUDAWindowResult DeviceGraphOrchestrator::decodeDSparkCUDAWindow(DecodeStepBudget budget)
@@ -136,6 +144,14 @@ deepseek4::DSparkCUDAWindowResult DeviceGraphOrchestrator::decodeDSparkCUDAWindo
     auto &program = requireDSparkCUDAContinuation();
     auto *context = getDeviceContext(state_.device_id);
     if (!context) throw std::logic_error("DeepSeek-V4 DSpark CUDA decode lost the original execution context");
+    // Every target forward acquires the expert placement itself, so the release of the forward before this window
+    // must come first. Without one, for example after a complete prefix hit, there is nothing to join.
+    if (moe_overlay_epoch_execution_binding_ && moe_overlay_epoch_lease_lifecycle_->load() != MoEOverlayEpochLeaseState::Idle)
+    {
+        auto *const worker = getWorkerGPUContext(state_.device_id);
+        if (!worker || !prepareMoEOverlayEpochForInternalParent(worker->defaultStream(), "speculative_window"))
+            throw std::runtime_error("DeepSeek-V4 speculative window could not join the previous expert placement release");
+    }
     const auto result = program.decode(executor_, *context, state_.positions.front(), budget);
     state_.sequence_lengths.front() = state_.positions.front();
     PerfStatsCollector::addCounter("dspark", "native_cuda_publication_windows", 1.0, "decode");
@@ -157,6 +173,8 @@ void DeviceGraphOrchestrator::resetDSparkCUDARequest() noexcept
 void DeviceGraphOrchestrator::retireDSparkCUDAProgram() noexcept
 {
     if (!dspark_cuda_cold_) return;
+    // The retained executables of the target widths borrow the program's graphs.
+    dspark_cuda_target_host_.reset();
     dspark_cuda_program_.reset();
     if (auto *graph = dynamic_cast<DeepSeekV4Graph *>(graph_builder_.get())) graph->retireCPUPairedPrefill();
 }

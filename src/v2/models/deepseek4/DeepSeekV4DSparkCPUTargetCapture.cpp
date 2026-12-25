@@ -39,9 +39,9 @@ class TargetHCTap final : public IComputeStage
 public:
     /** @brief Pin immutable CPU geometry, the exact source extent and tape destination. */
     TargetHCTap(DeviceId device, int sourceRows, int retainedRows, int hc, int hidden, int captures, int ordinal,
-        FloatBinding trunk, FloatBinding capture, std::optional<NativeIntInput> count)
+        FloatBinding trunk, FloatBinding capture, std::optional<NativeIntInput> count, bool wholeResidual)
         : IComputeStage(device), args_{.rows = retainedRows, .hc = hc, .hidden = hidden, .captures = captures, .capture = ordinal,
-            .trunk = nullptr, .output = nullptr}, sourceRows_(sourceRows), count_(count), trunk_(trunk), capture_(capture),
+            .trunk = nullptr, .output = nullptr}, sourceRows_(sourceRows), wholeResidual_(wholeResidual), count_(count), trunk_(trunk), capture_(capture),
           storage_(device, std::array{trunk.tensor, capture.tensor})
     { storage_.seal(); }
 
@@ -58,7 +58,10 @@ public:
         const auto skip = static_cast<std::size_t>(live - args.rows) * args.hc * args.hidden;
         args.trunk = static_cast<const float *>(trunk_.tensor->raw_data()) + skip;
         args.output = static_cast<float *>(capture_.tensor->raw_mutable_data());
-        runCPUDeepSeekV4DSparkHCCapture(args);
+        // NextN continues all residual streams; DSpark reads their mean.
+        if (wholeResidual_)
+            std::copy_n(args.trunk, static_cast<std::size_t>(args.rows) * args.hc * args.hidden, args.output);
+        else runCPUDeepSeekV4DSparkHCCapture(args);
         return true;
     }
     /** @return Participant-local capture/prepare stage category. */
@@ -77,7 +80,7 @@ public:
         const auto mix = [&](std::uint64_t x) { h = (h ^ x) * 1099511628211ULL; };
         mix(storage_.preparedIdentity());
         mix(static_cast<std::uint64_t>(trunk_.buffer)); mix(static_cast<std::uint64_t>(capture_.buffer));
-        mix(args_.rows); mix(args_.hc); mix(args_.hidden); mix(args_.captures); mix(args_.capture); mix(sourceRows_);
+        mix(args_.rows); mix(args_.hc); mix(args_.hidden); mix(args_.captures); mix(args_.capture); mix(sourceRows_); mix(wholeResidual_);
         mix(reinterpret_cast<std::uintptr_t>(count_ ? count_->data : nullptr));
         return h ? h : 1;
     }
@@ -95,6 +98,7 @@ protected:
 private:
     DSparkHCCaptureArgs args_;
     int sourceRows_;
+    bool wholeResidual_; ///< Copy every stream instead of their mean.
     std::optional<NativeIntInput> count_; ///< Borrowed exact original producer, not a second row authority.
     FloatBinding trunk_, capture_;
     PreparedStorage storage_;
@@ -102,7 +106,7 @@ private:
 } // namespace
 
 std::string appendDSparkCPUTargetHCCapture(ComputeGraph &graph, int layer,
-    const DeepSeekV4DSparkManifest &manifest, DeviceId device, int rows, int hc, DSparkCPUCaptureRows retention,
+    const DeepSeekV4DrafterManifest &manifest, DeviceId device, int rows, int hc, DSparkCPUCaptureRows retention,
     FloatBinding trunk, FloatBinding capture, std::optional<NativeIntInput> count)
 {
     const auto layers = manifest.targetLayers();
@@ -117,14 +121,15 @@ std::string appendDSparkCPUTargetHCCapture(ComputeGraph &graph, int layer,
     require(!count || (retention == DSparkCPUCaptureRows::CommittedSuffix && count->owner == device && count->data &&
         count->capacity == 1 && reinterpret_cast<std::uintptr_t>(count->data) % alignof(std::int32_t) == 0),
         "counted capture must borrow exactly the original CPU prefill cell");
-    const int kept = retention == DSparkCPUCaptureRows::CommittedSuffix ? std::min(rows, manifest.window()) : rows;
+    const int kept = retention == DSparkCPUCaptureRows::CommittedSuffix ? std::min(rows, manifest.captureRows()) : rows;
     requireRoot(trunk, device, rows, static_cast<std::size_t>(hc) * hidden);
     requireRoot(capture, device, kept, manifest.captureWidth());
     require(trunk.buffer != capture.buffer && trunk.tensor != capture.tensor && capture.buffer == BufferId::DSPARK_CONTEXT_CAPTURE,
         "HC tape must write only its original disjoint capture root");
     const auto name = "layer" + std::to_string(layer) + "_dspark_cpu_hc_capture";
     graph.addNode(name, std::make_unique<TargetHCTap>(device, rows, kept, hc, hidden, static_cast<int>(layers.size()),
-        static_cast<int>(it - layers.begin()), trunk, capture, count), device);
+        static_cast<int>(it - layers.begin()), trunk, capture, count,
+        manifest.method() == DrafterMethod::LearnedNextN), device);
     graph.addDependency(name, terminal);
     graph.setTerminalNode(name);
     return name;

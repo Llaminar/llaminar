@@ -40,7 +40,8 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
     constexpr int groups = 2, hc = 4, mixWidth = (2 + hc) * hc;
     const int width = mxShape ? mxShape->hidden : routerExperts ? 288 : 256;
     const int intermediate = mxShape ? mxShape->intermediate : scheduleOnly ? 256 : 1024;
-    const int rank = scheduleOnly ? 17 : 129, groupWidth = scheduleOnly ? 256 : 768;
+    const bool portable = mode == PackedPostReplay::PortablePreSum;
+    const int rank = portable ? width / groups : scheduleOnly ? 17 : 129, groupWidth = scheduleOnly ? 256 : 768;
     const int experts = routerExperts ? routerExperts : hashedRoutes ? 4 : 3;
     const int topK = std::min(experts, 2), slots = capacity * topK;
     const auto directoryCapacity = moe::groupedImmaDirectoryEntries(slots, experts);
@@ -55,6 +56,7 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
     cudaDeviceProp hardware{};
     CUDA_OK(cudaGetDeviceProperties(&hardware, ordinal));
     const bool hopper = hardware.major == 9 && hardware.minor == 0;
+    if (portable && hopper) GTEST_SKIP() << "SM90 owns the split arithmetic replays";
     ASSERT_NE(llaminar2::getBackendFor(device), nullptr);
     ASSERT_TRUE(llaminar2::cuda::prepareNativeIQGridTablesCUDA(ordinal));
     const auto span = []<class T>(DeviceBuffer<T> &b) { return std::span<T>{b.data, b.count}; };
@@ -192,6 +194,23 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
     ASSERT_TRUE(preparedGate.kernel->inspectPreparedNativeQuantisedMatrixDesc(g));
     ASSERT_TRUE(preparedUp.kernel->inspectPreparedNativeQuantisedMatrixDesc(u));
     ASSERT_TRUE(preparedDown.kernel->inspectPreparedNativeQuantisedMatrixDesc(d));
+    if (mxShape && mxShape->edgeExponents)
+    {
+        // Every third K128 chunk gets E8M0 bytes outside the wide body's
+        // exact power-of-two fold domain (2^-108, plus +0 columns), so warps
+        // take the canonical fold there and the exact form on adjacent
+        // chunks. The standalone oracle reads the same prepared bytes.
+        for (const auto *m : {&g, &u, &d})
+        {
+            ASSERT_EQ(m->codebook_id, llaminar2::kNativeQuantisedMXFP4Codebook);
+            std::vector<std::uint8_t> plane(std::size_t(m->n) * m->blocks_per_row);
+            CUDA_OK(cudaMemcpy(plane.data(), m->scales, plane.size(), cudaMemcpyDeviceToHost));
+            for (std::uint32_t b = 0; b < m->blocks_per_row; ++b)
+                if ((b / 4u) % 3u == 1u)
+                    for (std::uint32_t c = 0; c < m->n; ++c) plane[std::size_t(b) * m->n + c] = c % 5u ? 20u : 0u;
+            CUDA_OK(cudaMemcpy(const_cast<void *>(m->scales), plane.data(), plane.size(), cudaMemcpyHostToDevice));
+        }
+    }
 
     using llaminar2::moe_runtime_abi::DeviceMoERuntimeHistogramBank;
     namespace history = llaminar2::moe_runtime_abi;
@@ -247,6 +266,35 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
     // Exercise both dense physical domains and each original floating route
     // family. Floating Gate/Up includes a partial final warp-column stripe.
     const auto packedRuntime = originalRuntime;
+    // The same runtime as participant 0 of a two-way intermediate shard with `columns` local columns. A post that is prepared as
+    // LocalIntermediateShard traps on a runtime without this record. Pointer-free test image: serving binds the authenticated family.
+    const auto firstShardOf = [&](std::vector<DeviceMoELayerRuntime> image, int columns) {
+        struct FragmentRecord
+        {
+            llaminar2::MoEOverlayJointRouteTarget target;
+            std::uint32_t hidden, full, first, columns;
+        };
+        const FragmentRecord fragment{llaminar2::MoEOverlayJointRouteTarget::fromOriginalCohort(experts, 0, 0, 0),
+            unsigned(width), unsigned(2 * columns), 0u, unsigned(columns)};
+        auto &local = image.front();
+        local.intermediate_shard = std::bit_cast<llaminar2::DeviceMoEIntermediateShardBinding>(fragment);
+        local.participant_id = 0;
+        local.participant_count = 2;
+        auto &bank = local.banks[0];
+        for (int e = 0; e < experts; ++e)
+        {
+            bank.resident_participant_mask[e] = 0;
+            bank.overlay_route_participant[e] = fragment.target.cohortTarget();
+            auto &record = bank.experts[e];
+            record.owner_participant = -1;
+            record.projection_set = llaminar2::DeviceMoEProjectionSet::IntermediateShard;
+            using Flags = llaminar2::DeviceMoEExpertFlags;
+            record.flags = llaminar2::toMoEExpertFlags(Flags::Valid | Flags::Resident | Flags::LocalCompute);
+            EXPECT_EQ(llaminar2::selectMoEIntermediateShardRow(local.intermediate_shard, bank, e, 0).disposition,
+                llaminar2::MoEIntermediateShardRowDisposition::Local);
+        }
+        return image;
+    };
     struct RoutedCase
     {
         bool useQ8;
@@ -485,6 +533,7 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
         ASSERT_TRUE(suffixGraph.instantiate());
         EXPECT_EQ(suffixGraph.loweredLiveLaunchSiteCount(), 1u);
 
+#include "DeepSeekV4PortablePreSumReplay.inc"
 #include "DeepSeekV4JoinedPrefillGridReplay.inc"
 
         if (mode == PackedPostReplay::JoinedGrid) return;
@@ -527,11 +576,48 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
         };
         ASSERT_NO_FATAL_FAILURE(replayRegisterDown());
 
-        if (!floating && !scheduleOnly)
+        // The published two-card shard has 4096 activations and so sixteen ordered terms in each of 256 partitions.
+        const bool publishedVerifier = mode == PackedPostReplay::PublishedVerifier;
+        if (!floating && (!scheduleOnly || publishedVerifier))
         {
             // Reuse the recorded first trunk/input row without changing its
             // route law or borrowing the ordinary prefill count.
-            const auto captureExact = [&](int widthRows, llaminar2::CUDAGraphCapture &capture) {
+            using SharedFormat = llaminar2::DeviceMoEWeightFormat;
+            // The published Vision-Exp target keeps its shared expert in BF16; the original triplet is never requantised.
+            const auto floatingShared = [&](unsigned seed, std::size_t count) {
+                auto values = randomVector(count, seed, 0.03125f);
+                for (auto &v : values)
+                    // FP16 has a smaller exponent range, so its cases keep only values that all three encodings hold exactly.
+                    v = publishedVerifier && std::fabs(v) < 0x1p-13f ? 0.f : std::bit_cast<float>(std::bit_cast<std::uint32_t>(v) & 0xffff0000u);
+                return values;
+            };
+            const auto fsG = floatingShared(881u, static_cast<std::size_t>(intermediate) * width);
+            const auto fsU = floatingShared(882u, static_cast<std::size_t>(intermediate) * width);
+            const auto fsD = floatingShared(883u, static_cast<std::size_t>(intermediate) * width);
+            DeviceBuffer<float> wideG(fsG.size()), wideU(fsU.size()), wideD(fsD.size());
+            DeviceBuffer<std::uint16_t> halfG(fsG.size()), halfU(fsU.size()), halfD(fsD.size());
+            upload(wideG, fsG);
+            upload(wideU, fsU);
+            upload(wideD, fsD);
+            const auto uploadHalf = [&](DeviceBuffer<std::uint16_t> &half, const std::vector<float> &values, SharedFormat format) {
+                std::vector<std::uint16_t> words(values.size());
+                for (std::size_t i = 0; i < values.size(); ++i)
+                {
+                    const auto bits = std::bit_cast<std::uint32_t>(values[i]), magnitude = bits & 0x7fffffffu;
+                    const auto rebiased = magnitude ? (magnitude - (112u << 23u)) >> 13u : 0u;
+                    words[i] = static_cast<std::uint16_t>(format == SharedFormat::BF16 ? bits >> 16u : ((bits >> 16u) & 0x8000u) | rebiased);
+                }
+                upload(half, words);
+            };
+            // Serial decode's law on the host: 256 ordered K partitions of FMAs, then the 128, 64, ... 1 tree.
+            const auto serialDot = [](const float *x, const float *w, int reduction) {
+                std::array<float, 256> sums{};
+                for (int k = 0; k < reduction; ++k) sums[k % 256] = std::fma(x[k], w[k], sums[k % 256]);
+                for (int stride = 128; stride > 0; stride /= 2)
+                    for (int i = 0; i < stride; ++i) sums[i] += sums[i + stride];
+                return sums[0];
+            };
+            const auto captureExact = [&](int widthRows, llaminar2::CUDAGraphCapture &capture, std::optional<SharedFormat> format) {
                 auto exact = binding;
                 const RowExtent fixed{widthRows, nullptr};
                 exact.rows = llaminar2::DeviceRowRange::fullyActive(widthRows);
@@ -545,6 +631,17 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
                     sharedG, sharedU, sharedD, gateParts, downParts,
                     llaminar2::ExpertSwiGLUActivationPolicy::fromOperandLimit(clamp),
                     span(sharedCodes), span(sharedScales), span(shared)};
+                if (format)
+                {
+                    const auto matrix = [&](auto &wide, auto &half, int n, int k) {
+                        return llaminar2::DeviceMoEFloatingMatrixDesc{*format == SharedFormat::FP32
+                            ? static_cast<const void *>(wide.data) : static_cast<const void *>(half.data), n, k};
+                    };
+                    exact.verifierShared = backend::FloatingVerifierSharedBinding{
+                        matrix(wideG, halfG, intermediate, width), matrix(wideU, halfU, intermediate, width),
+                        matrix(wideD, halfD, width, intermediate), *format,
+                        llaminar2::ExpertSwiGLUActivationPolicy::fromOperandLimit(clamp), span(sharedGate), span(shared)};
+                }
                 exact.shared.reset();
                 exact.dsparkTape = backend::DSparkHCTape{
                     span(hcTape).subspan(1, widthRows * tapeLayers * width), widthRows, tapeLayers, tapeOrdinal};
@@ -555,38 +652,72 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
                 EXPECT_EQ(capture.computeNodeCount(), 1u);
                 ASSERT_TRUE(capture.instantiate());
             };
-            llaminar2::CUDAGraphCapture groupedExact(stream_, ordinal), singletonExact(stream_, ordinal);
-            ASSERT_NO_FATAL_FAILURE(captureExact(3, groupedExact));
-            ASSERT_NO_FATAL_FAILURE(captureExact(1, singletonExact));
-            std::vector<float> first;
-            for (auto *capture : {&groupedExact, &singletonExact, &groupedExact})
+            using Formats = std::vector<std::optional<SharedFormat>>;
+            for (const auto format : publishedVerifier ? Formats{SharedFormat::BF16, SharedFormat::FP16, SharedFormat::FP32}
+                                                       : Formats{std::nullopt, SharedFormat::BF16, SharedFormat::FP32})
             {
-                reset();
-                upload(attention, randomVector(attention.count, 541u, 0.71875f));
-                upload(residual, randomVector(residual.count, 542u, 0.21875f));
-                upload(hcTape, std::vector<float>(hcTape.count, guard));
-                ASSERT_TRUE(capture->launch());
-                const auto actual = download(layerTrunk);
-                auto expectedTape = std::vector<float>(hcTape.count, guard);
-                const int live = capture == &singletonExact ? 1 : 3;
-                for (int row = 0; row < live; ++row)
-                    for (int col = 0; col < width; ++col)
+                SCOPED_TRACE(format ? static_cast<int>(*format) : -1);
+                if (format && *format != SharedFormat::FP32)
+                {
+                    uploadHalf(halfG, fsG, *format);
+                    uploadHalf(halfU, fsU, *format);
+                    uploadHalf(halfD, fsD, *format);
+                }
+                llaminar2::CUDAGraphCapture groupedExact(stream_, ordinal), singletonExact(stream_, ordinal);
+                ASSERT_NO_FATAL_FAILURE(captureExact(3, groupedExact, format));
+                ASSERT_NO_FATAL_FAILURE(captureExact(1, singletonExact, format));
+                std::vector<float> first;
+                for (auto *capture : {&groupedExact, &singletonExact, &groupedExact})
+                {
+                    reset();
+                    upload(attention, randomVector(attention.count, 541u, 0.71875f));
+                    upload(residual, randomVector(residual.count, 542u, 0.21875f));
+                    upload(hcTape, std::vector<float>(hcTape.count, guard));
+                    ASSERT_TRUE(capture->launch());
+                    const auto actual = download(layerTrunk);
+                    auto expectedTape = std::vector<float>(hcTape.count, guard);
+                    const int live = capture == &singletonExact ? 1 : 3;
+                    for (int row = 0; row < live; ++row)
+                        for (int col = 0; col < width; ++col)
+                        {
+                            float mean = actual[row * hc * width + col];
+                            for (int lane = 1; lane < hc; ++lane)
+                                mean += actual[(row * hc + lane) * width + col];
+                            expectedTape[1 + (row * tapeLayers + tapeOrdinal) * width + col] = mean / hc;
+                        }
+                    const auto tape = download(hcTape);
+                    EXPECT_EQ(std::memcmp(tape.data(), expectedTape.data(), tape.size() * sizeof(float)), 0);
+                    const auto cells = static_cast<std::size_t>(capture == &singletonExact ? hc * width : 3 * hc * width);
+                    ASSERT_TRUE(std::isfinite(actual.front()));
+                    EXPECT_NE(actual.front(), guard);
+                    EXPECT_TRUE(std::all_of(actual.begin() + cells, actual.end(), [&](float v) { return v == guard; }));
+                    if (format)
                     {
-                        float mean = actual[row * hc * width + col];
-                        for (int lane = 1; lane < hc; ++lane)
-                            mean += actual[(row * hc + lane) * width + col];
-                        expectedTape[1 + (row * tapeLayers + tapeOrdinal) * width + col] = mean / hc;
+                        const auto input = download(normalized), output = download(shared);
+                        std::vector<float> middle(intermediate);
+                        for (int row = 0; row < live; ++row)
+                        {
+                            const auto *x = input.data() + row * width;
+                            for (int c = 0; c < intermediate; ++c)
+                                middle[c] = llaminar2::device_swiglu_contract::swigluValue(
+                                    serialDot(x, fsG.data() + static_cast<std::size_t>(c) * width, width),
+                                    serialDot(x, fsU.data() + static_cast<std::size_t>(c) * width, width), clamp);
+                            for (int c = 0; c < width; ++c)
+                            {
+                                const float want = 0.f + serialDot(middle.data(), fsD.data() + static_cast<std::size_t>(c) * intermediate, intermediate);
+                                ASSERT_EQ(std::bit_cast<std::uint32_t>(output[row * width + c]), std::bit_cast<std::uint32_t>(want))
+                                    << "floating shared expert differs from serial decode at row " << row << " column " << c;
+                            }
+                        }
+                        EXPECT_TRUE(std::all_of(output.begin() + live * width, output.end(), [&](float v) { return v == guard; }));
                     }
-                const auto tape = download(hcTape);
-                EXPECT_EQ(std::memcmp(tape.data(), expectedTape.data(), tape.size() * sizeof(float)), 0);
-                const auto cells = static_cast<std::size_t>(capture == &singletonExact ? hc * width : 3 * hc * width);
-                ASSERT_TRUE(std::isfinite(actual.front()));
-                EXPECT_NE(actual.front(), guard);
-                EXPECT_TRUE(std::all_of(actual.begin() + cells, actual.end(), [&](float v) { return v == guard; }));
-                if (first.empty()) first = actual;
-                else EXPECT_EQ(std::memcmp(first.data(), actual.data(), cells * sizeof(float)), 0);
+                    if (first.empty()) first = actual;
+                    else EXPECT_EQ(std::memcmp(first.data(), actual.data(), cells * sizeof(float)), 0);
+                }
             }
         }
+
+        if (publishedVerifier) return;
 
         struct RecordedRowPrefix { int active; unsigned seed; std::uint32_t writer; };
         constexpr auto collectDemand = history::makeHistogramWriterState(0, true);
@@ -958,6 +1089,11 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillRoutedChunkReplay)
 }
 
 /** @test A single packed expert binding witnesses the four-role joined TP grid. */
+TEST_F(DeepSeekV4CUDAKernels, PortablePreSumReplay)
+{
+    replayPackedPrefillPost(33, true, 0, std::nullopt, PackedPostReplay::PortablePreSum);
+}
+
 TEST_F(DeepSeekV4CUDAKernels, JoinedPrefillGridReplay)
 {
     replayPackedPrefillPost(33, true, 0, std::nullopt, PackedPostReplay::JoinedGrid);
@@ -974,6 +1110,12 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillRouterTileReplay)
     }
 }
 
+/** @test At the published two-card shape, BF16, FP16 and FP32 shared experts of the exact verifier equal serial arithmetic. */
+TEST_F(DeepSeekV4CUDAKernels, ExactVerifierPublishedSharedReplay)
+{
+    ASSERT_NO_FATAL_FAILURE(replayPackedPrefillPost(67, false, 0, RoutedMXFP4Shape{4096, 1024}, PackedPostReplay::PublishedVerifier));
+}
+
 /** @test Live MXFP4 fixed K32 partitions and adjacent generic tails preserve the original words. */
 TEST_F(DeepSeekV4CUDAKernels, PackedPrefillRoutedMXFP4ShapeReplay)
 {
@@ -981,10 +1123,12 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillRoutedMXFP4ShapeReplay)
     // in the same captured parent. K=1056 has 33 K32 blocks, so an odd
     // partition must use the general projection. N=4128 leaves 32 columns
     // on the register-total path; both compare every live word and guard.
+    // The edge-exponent copy mixes the wide body's exact power-of-two fold
+    // with its canonical fold inside one ticket, on both Gate/Up and Down.
     for (const auto shape : {RoutedMXFP4Shape{4096, 1024}, RoutedMXFP4Shape{4096, 1056},
-                           RoutedMXFP4Shape{4128, 1024}})
+                           RoutedMXFP4Shape{4128, 1024}, RoutedMXFP4Shape{4096, 1024, true}})
     {
-        SCOPED_TRACE(::testing::Message() << shape.hidden << 'x' << shape.intermediate);
+        SCOPED_TRACE(::testing::Message() << shape.hidden << 'x' << shape.intermediate << (shape.edgeExponents ? " edge" : ""));
         // Exercise the paired-shared entry on 33 tickets of one expert,
         // with a one-row final tile. Its dense shared geometry fixes N=4096.
         const int rows = shape.hidden == 4096 && shape.intermediate == 1024 ? 2049 : 67;

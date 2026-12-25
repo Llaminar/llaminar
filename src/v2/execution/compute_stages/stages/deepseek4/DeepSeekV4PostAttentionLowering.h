@@ -8,7 +8,9 @@
  */
 #pragma once
 
+#include "kernels/deepseek4/DeepSeekV4ProjectionFP8Planes.h"
 #include "DeepSeekV4DecodeIngressLowering.h"
+#include "DeepSeekV4GridVisitBinding.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
 #include "execution/compute_stages/IComputeStage.h"
 #include "interfaces/IWorkspaceConsumer.h"
@@ -21,15 +23,14 @@ namespace llaminar2::deepseek4
     {
         GraphNodeRef grouped, projection, attentionWrite, ffnWrite;
         GraphNodeRef projectionSum; ///< Explicit rank-local FP32 sum; never contracted into a compute stage.
-        GraphNodeRef ffnSum; ///< Present only for the distributed local-F cut, where HC write consumes this sum.
-    };
-
-    /** @brief One manifested layer's observation in the original PMA-backed target arena. */
-    struct DSparkPrefillHCTapeBinding
-    {
-        FloatBinding root; ///< Original DSPARK_CONTEXT_CAPTURE root (not a copied trunk).
-        int window, layers, ordinal;
-        std::optional<DeviceRowRange::CaptureIdentity> rows; ///< Counted prefill identity; absent for exact verifier rows.
+        GraphNodeRef ffnSum; ///< Dense TP: local FFN sum or the mapped shared-partial sum.
+        /** @brief Original external reduction edges. None of these collectives enter local compute. */
+        struct Mapped
+        {
+            GraphNodeRef fragments, shared, reduction, combine;
+        };
+        std::optional<Mapped> mapped;
+        std::optional<GridVisitBinding> visit{}; ///< Same terminal witness as the joined attention grid.
     };
 
     /** @brief The dense projection chain in front of existing graph-owned HC and ExpertOverlay FFN. */
@@ -39,6 +40,7 @@ namespace llaminar2::deepseek4
         GraphNodeRef raw; ///< Optional original counted raw store ordered after attention.
     };
 
+    namespace cuda { struct AttentionOutputPartialBinding; }
     namespace cuda::split_output { struct FusedWoOutputCut; }
 
     /** @brief Cold output sub-owner of a contracted sparse+Wo capture.
@@ -48,24 +50,32 @@ namespace llaminar2::deepseek4
     public:
         using IComputeStage::IComputeStage;
         virtual std::shared_ptr<const cuda::split_output::FusedWoOutputCut> fusedCut(void *stream) const = 0;
+        virtual const cuda::AttentionOutputPartialBinding &preSumCut(void *stream) const = 0;
         virtual std::array<TensorBase *, 3> fusedOutputRoots() const noexcept = 0;
+        /** @return FP8 planes of the low-rank and of the output projection. */
+        virtual std::array<std::shared_ptr<const ProjectionFP8PreparedOwner>, 2> exactPlanes() const = 0;
     };
 
     /** @brief Validate original local output/collective refs and retain only their fused cold owner. */
     std::unique_ptr<FusedWoProjectionOwner> makeFusedWoProjectionOwner(ComputeGraph &graph,
         const ExactPrefillIngressRows &rows, const AttentionProjectionFrontier &frontier);
 
-    /** @brief Contract the verifier's original local Wo pair without committing residual or cache state. */
-    void lowerExactVerifierOutput(ComputeGraph &graph, DeviceId device, int width, GraphNodeRef grouped, GraphNodeRef projection);
+    std::unique_ptr<FusedWoProjectionOwner> makePreSumProjection(ComputeGraph &,
+        const ExactDecodeRow &, const AttentionProjectionFrontier &);
 
     /**
-     * @brief Contract the participant's projection producers only, preserving the explicit native sum.
-     * @param graph Original local attention DAG with its collective and downstream HC consumer.
-     * @param rows The exact captured decode row or counted chunk owner.
-     * @param frontier Edges that must preserve local partial → native sum → HC publication.
+     * @brief Persistent memory for a verifier second grid whose rows run as ordinary decode rows (DeepSeekV4VerifierUndo.h).
+     * Intervals of one arena root: argument images of this layer, scratch and banks of the rows (shared by all layers).
      */
-    void lowerAttentionProjectionPartial(ComputeGraph &graph, AttentionIngressRows rows,
-        const AttentionProjectionFrontier &frontier);
+    struct VerifierPostDecodeRows
+    {
+        TensorBase *root;
+        std::size_t argumentsOffset, argumentsBytes, scratchOffset, scratchBytes, banksOffset, banksBytes;
+    };
+
+    /** @brief Take over the output projection pair of one verifier width for its joined first-half grid. */
+    std::unique_ptr<FusedWoProjectionOwner> makePreSumProjection(ComputeGraph &graph, DeviceId device, int width,
+        const GraphNodeRef &grouped, const GraphNodeRef &projection);
 
     /**
      * @brief Fuse a counted whole output projection and raw publication before external FFN service.
@@ -86,9 +96,17 @@ namespace llaminar2::deepseek4
     void declareCountedRoundedPostWorkspace(ComputeGraph &graph, const ForwardInput &input,
         const PostAttentionFrontier &frontiers, CountedRoutedArithmetic routedArithmetic);
 
+    /**
+     * @brief Publish the persistent banks of the decode dataflow kernels before serial graph-family workspace is sealed.
+     * @param graph Non-executable decode graph. One declaration serves all layers, because they share the banks.
+     * @param after Any node of the graph; it only keeps the declaration connected.
+     * @param major,minor Compute capability of the participant. Others than Hopper declare nothing.
+     */
+    void declareDecodeFlowWorkspace(ComputeGraph &graph, const ForwardInput &input, const GraphNodeRef &after, int major, int minor);
+
     /** @brief Bind original local FFN and residual writes after the retained verifier projection. */
     void lowerExactVerifierPostAttention(ComputeGraph &graph, DeviceId device, int width, const PostAttentionFrontier &frontiers,
-        std::optional<DSparkPrefillHCTapeBinding> tape = std::nullopt);
+        std::optional<DSparkPrefillHCTapeBinding> tape = std::nullopt, std::optional<VerifierPostDecodeRows> decodeRows = std::nullopt);
 
     /**
      * @brief Contract the original CUDA output/FFN region with the declared execution boundary.

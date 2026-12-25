@@ -71,7 +71,8 @@ if(HAVE_CUDA)
     endif()
 
     add_executable(v2_integration_cuda_mapped_overlay_prefill_hcffn_replay
-        integration/kernels/cuda/Test__CUDAMappedOverlayPrefillHCFFNReplay.cpp)
+        integration/kernels/cuda/Test__CUDAMappedOverlayPrefillHCFFNReplay.cpp
+        integration/kernels/deepseek4/DeepSeekV4NativeAttentionGridProbe.cu)
     if(TARGET v2_integration_cuda_mapped_overlay_prefill_hcffn_replay)
         target_link_libraries(v2_integration_cuda_mapped_overlay_prefill_hcffn_replay
             PRIVATE llaminar2_core GTest::gtest GTest::gtest_main CUDA::cudart)

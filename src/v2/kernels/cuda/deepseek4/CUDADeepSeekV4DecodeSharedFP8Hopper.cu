@@ -1,5 +1,5 @@
 /** @file CUDADeepSeekV4DecodeSharedFP8Hopper.cu
- * @brief Measurement-only SM90a owner of the retained packed decode body.
+ * @brief SM90a owner of the device-local shared FP8 and routed decode program.
  */
 #define DSV4_CUDA 1
 #define LLAMINAR_DSV4_SHARED_FP8_DECODE_TU
@@ -14,3 +14,4 @@ void require(bool condition, const char *message);
 #include "CUDADeepSeekV4DecodeOutput.inc"
 #include "CUDADeepSeekV4PrefillPostAttentionPrefix.cuh"
 #include "CUDADeepSeekV4PackedDecodePostAttention.inc"
+#include "CUDADeepSeekV4PostAttentionRows.inc"

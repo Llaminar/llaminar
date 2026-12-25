@@ -26,6 +26,7 @@
 
 #pragma once
 #include "config/KVHeadCoverage.h"
+#include "loaders/HyperConnectionControl.h"
 
 #include "../../../backends/DeviceId.h"
 #include "../../StageShardingMode.h"
@@ -562,11 +563,10 @@ namespace llaminar2
             // SSM/GDN per-head scalar parameters (e.g. ssm_a, ssm_dt)
             if (name.find(".ssm_a") != std::string::npos)
                 return true;
-            // NemoChonk Wide-Residual (3-stream HyperConnection) scalar/3x3 control weights
-            if (name == "hc_head_read.weight" ||
-                name.find(".hc_attn_") != std::string::npos ||
-                name.find(".hc_ffn_") != std::string::npos ||
-                name.find(".hc_moe_") != std::string::npos)
+            // Only exact HC controls bypass packing. The replicated mixer matrices
+            // in these same namespaces need their original prepared GEMM bindings.
+            const auto stem = weightOperandStem(name);
+            if (isHyperConnectionControlStem(stem) || isHyperConnectionGainStem(stem))
                 return true;
             // MoE 3D expert weight tensors (gate_exps, up_exps, down_exps)
             if (name.find("_exps.weight") != std::string::npos)

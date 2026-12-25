@@ -40,6 +40,7 @@ namespace llaminar2::deepseek4
         const MoEExpertComputeStage *routed = nullptr;
         std::shared_ptr<ICUDAMoEResidentShardSource> shard;
         const TPAllreduceStage *ffnSum = nullptr;
+        const MoECanonicalRouteReduceStage *mappedReduction = nullptr; ///< Borrowed external consumer of raw slots.
         const SharedExpertFFNStage *shared = nullptr;
         const MoECanonicalRouteReduceStage *fold = nullptr;
         const ResidualAddStage *combine = nullptr;
@@ -53,11 +54,13 @@ namespace llaminar2::deepseek4
      * @param graph Original participant DAG.
      * @param device Exact continuation participant.
      * @param frontiers Original projection, optional local native sum and HC write.
+     * @param payload Physical sum operand declared independently by the original Wo producer.
      * @return Typed graph-owned roles. No collective is contracted here.
      * @throws std::invalid_argument For mismatched operands, placement or dependency edges.
      */
     [[nodiscard]] inline OriginalAttentionProjectionCut originalAttentionProjectionCut(ComputeGraph &graph,
-        DeviceId device, const AttentionProjectionFrontier &frontiers)
+        DeviceId device, const AttentionProjectionFrontier &frontiers,
+        NativeRowPayload payload = NativeRowPayload::Tensor)
     {
         const GraphComposer composer(graph);
         for (const auto *ref : {&frontiers.grouped, &frontiers.projection, &frontiers.attentionWrite})
@@ -76,6 +79,9 @@ namespace llaminar2::deepseek4
         out.output = expected.template operator()<GEMMStage>(frontiers.projection);
         out.attentionWrite = expected.template operator()<Prim>(frontiers.attentionWrite);
         auto producer = frontiers.projection;
+        const bool packed = payload == NativeRowPayload::PackedBF16Sum;
+        if (packed && (!frontiers.sum || !frontiers.raw))
+            throw std::invalid_argument("DeepSeek-V4 packed Wo requires the fused raw publisher and its native sum");
         if (frontiers.sum)
         {
             composer.requireMember(frontiers.sum, "DeepSeek-V4 output sum");
@@ -86,10 +92,13 @@ namespace llaminar2::deepseek4
             if (!p.tp_ctx || !p.tp_ctx->isLocal() || p.tp_ctx->degree() <= 1 ||
                 p.tp_ctx->backend() != CollectiveBackendType::NCCL || p.tensor != b.C || !p.tensor ||
                 b.m <= 0 || b.n <= 0 || p.tensor->native_type() != TensorType::FP32 ||
-                p.count != static_cast<std::size_t>(b.m) * b.n || p.precision != "fp32" ||
+                p.count != static_cast<std::size_t>(b.m) * b.n || p.precision != (packed ? "bf16" : "fp32") ||
+                (p.live_rows ? p.live_rows->payload() != payload : packed) ||
+                (packed && (p.arithmetic_policy != TPAllreduceArithmeticPolicy::NativeCollective ||
+                    !p.live_rows->rows().countOwner() || p.live_rows->elementsPerRow() != static_cast<std::size_t>(b.n))) ||
                 p.tensor_buffer_id != b.c_buffer_id || !p.sidebands.empty() || !p.sideband_workspace_bindings.empty() ||
                 !graph.hasDependency(producer.name(), frontiers.projection.name()))
-                throw std::invalid_argument("DeepSeek-V4 post requires its exact rank-local FP32 output sum");
+                throw std::invalid_argument("DeepSeek-V4 post requires the exact rank-local Wo producer image and output sum");
         }
         if (!std::holds_alternative<Prim::GroupedProjection>(out.grouped->getParams().operation) ||
             !std::holds_alternative<Prim::HCWrite>(out.attentionWrite->getParams().operation) ||
@@ -129,13 +138,13 @@ namespace llaminar2::deepseek4
         OriginalPostAttentionCut out;
         out.terminal = frontiers.ffnWrite;
         out.ffnWrite = ffn;
-        if (verifier)
+        if (verifier && !frontiers.ffnSum)
         {
             composer.requireMember(frontiers.projection, "DeepSeek-V4 verifier output");
             composer.requireMember(frontiers.attentionWrite, "DeepSeek-V4 verifier attention write");
             const auto *attention = graph.getNode(frontiers.attentionWrite.name());
             out.attentionWrite = dynamic_cast<const Prim *>(attention->stage.get());
-            if (frontiers.ffnSum || frontiers.projectionSum || !out.attentionWrite || attention->device != device ||
+            if (frontiers.projectionSum || !out.attentionWrite || attention->device != device ||
                 !std::holds_alternative<Prim::HCWrite>(out.attentionWrite->getParams().operation) ||
                 !graph.hasDependency(frontiers.attentionWrite.name(), frontiers.projection.name()))
                 throw std::invalid_argument("DeepSeek-V4 verifier FFN requires one local projected attention frontier");
@@ -155,10 +164,40 @@ namespace llaminar2::deepseek4
             if (!out.attentionWrite || !std::holds_alternative<Prim::HCWrite>(out.attentionWrite->getParams().operation) ||
                 !out.sum || !out.ffnSum || out.sum == out.ffnSum || out.sum->device() != device || out.ffnSum->device() != device ||
                 attention->device != device || !graph.hasDependency(frontiers.attentionWrite.name(), frontiers.projectionSum.name()) ||
-                !graph.hasDependency(frontiers.ffnWrite.name(), frontiers.ffnSum.name()) || ffn_inputs.size() != 1)
+                (!frontiers.mapped && (!graph.hasDependency(frontiers.ffnWrite.name(), frontiers.ffnSum.name()) || ffn_inputs.size() != 1)))
                 throw std::invalid_argument("DeepSeek-V4 F-shard post requires original ordered attention and FFN sum boundaries");
-            out.terminal = composer.ref(ffn_inputs.front().producer);
-            out.shard = originalCUDAUngatedShardSource(*graph.getNode(out.terminal.name())->stage);
+            if (frontiers.mapped)
+            {
+                // The raw slots and shared partial leave through separate graph
+                // collectives. Neither the CPU ticket nor its return is local math.
+                const auto &m = *frontiers.mapped;
+                for (const auto *ref : {&m.fragments, &m.shared, &m.reduction, &m.combine})
+                    composer.requireMember(*ref, "DeepSeek-V4 mapped FFN");
+                out.terminal = m.fragments;
+                out.shard = originalCUDAMappedShardSource(*graph.getNode(m.fragments.name())->stage);
+                out.mappedReduction = dynamic_cast<const MoECanonicalRouteReduceStage *>(graph.getNode(m.reduction.name())->stage.get());
+                const auto *combine = dynamic_cast<const ResidualAddStage *>(graph.getNode(m.combine.name())->stage.get());
+                if (!out.shard || !out.mappedReduction || !combine || out.mappedReduction->device() != device ||
+                    combine->device() != device || !graph.hasDependency(frontiers.ffnSum.name(), m.shared.name()) ||
+                    !graph.hasDependency(m.combine.name(), frontiers.ffnSum.name()) ||
+                    !graph.hasDependency(frontiers.ffnWrite.name(), m.combine.name()))
+                    throw std::invalid_argument("DeepSeek-V4 mapped FFN lost its external reduction or shared branch");
+                const auto &r = out.mappedReduction->params();
+                const auto &source = out.shard->declaration();
+                const auto &add = combine->declaration();
+                if (!r.node_local_route_exchange || r.node_local_route_ownership != MoENodeLocalRouteOwnership::ContinuationCohort ||
+                    r.canonical_route_layout != MoECanonicalRoutePublicationLayout::DenseOriginalRouteSlots ||
+                    r.canonical_route_contributions != source.route_partials.tensor || !r.canonical_route_contributions ||
+                    r.canonical_route_contributions_buffer_id != source.route_partials.id || r.seq_len != source.rows ||
+                    r.top_k != source.top_k || r.output != add.residual || add.input != out.ffnSum->params().tensor ||
+                    add.output != std::get<Prim::HCWrite>(ffn->getParams().operation).block.tensor)
+                    throw std::invalid_argument("DeepSeek-V4 mapped FFN must reduce the original unweighted cohort slots");
+            }
+            else
+            {
+                out.terminal = composer.ref(ffn_inputs.front().producer);
+                out.shard = originalCUDAUngatedShardSource(*graph.getNode(out.terminal.name())->stage);
+            }
             if (!out.shard)
                 throw std::invalid_argument("DeepSeek-V4 F-shard sum lost its original ungated local source");
         }
@@ -167,6 +206,8 @@ namespace llaminar2::deepseek4
                 {frontiers.grouped, frontiers.projection, frontiers.projectionSum, frontiers.attentionWrite});
         std::unordered_set<std::string> visited{frontiers.attentionWrite.name(), out.terminal.name()};
         std::vector<std::string> wave{out.terminal.name()};
+        if (frontiers.mapped && visited.insert(frontiers.mapped->shared.name()).second)
+            wave.push_back(frontiers.mapped->shared.name());
         for (std::size_t n = 0; n < wave.size(); ++n)
             for (const auto &edge : graph.dependencyEdges(wave[n]))
                 if (visited.insert(edge.producer).second) wave.push_back(edge.producer);
@@ -180,7 +221,7 @@ namespace llaminar2::deepseek4
         }
         const auto &order = graph.getExecutionOrder();
         GraphNodeRef dispatch, acquire, cut;
-        bool shard_compute = false;
+        bool shard_compute = out.mappedReduction != nullptr;
         for (const auto &name : order)
         {
             if (!visited.contains(name)) continue;
@@ -194,7 +235,9 @@ namespace llaminar2::deepseek4
             {
                 if (cut || n->heterogeneous_ticket_unit_contract->disposition != GraphHeterogeneousTicketUnitDisposition::BeforeManualBoundary)
                     throw std::invalid_argument("DeepSeek-V4 native post has incompatible original CPU service cuts");
-                cut = ref;
+                if (out.mappedReduction && ref != out.terminal)
+                    throw std::invalid_argument("DeepSeek-V4 mapped compute may retain only its original terminal cutpoint");
+                if (!out.mappedReduction) cut = ref;
             }
             if (ref == frontiers.grouped || ref == frontiers.projection || ref == frontiers.attentionWrite || ref == out.terminal)
                 continue;

@@ -2758,6 +2758,9 @@ namespace llaminar2
                     *full_candidate->placement_plan;
                 unchanged_plan.placements =
                     previous->placement_plan->placements;
+                // A rejected wave still needs a sealed candidate for the economy
+                // receipt. Reuse the live placement's ownership kind and original
+                // preparation, without applying any rejected participant targets.
                 auto unchanged = build_candidate(std::move(unchanged_plan));
                 return finalize_economy(
                     build_transaction(std::move(unchanged), {}));

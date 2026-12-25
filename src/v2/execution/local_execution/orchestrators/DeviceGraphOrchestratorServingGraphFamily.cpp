@@ -9,6 +9,7 @@
  * identity and the ordered reset before sealing the family for request reuse.
  */
 #include "DeviceGraphOrchestrator.h"
+#include "models/deepseek4/DeepSeekV4MappedWidths.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDAGeneration.h"
 #include "MTPGraphPolicyScopes.h"
 #include "PipelineForwardGraphEdges.h"
@@ -408,9 +409,11 @@ namespace llaminar2
             return false;
         }
         const auto placement = graph_builder_ ? graph_builder_->config().ngram_table_placement : nullptr;
-        if (placement && placement->fixedHeadPipeline() &&
+        const bool mapped = graph_builder_ && graph_builder_->config().deepseek_v4 &&
+            deepseek4::requiresExactMappedWidths(graph_builder_->config().moe.routed_expert_plan.get());
+        if ((mapped || (placement && placement->fixedHeadPipeline())) &&
             normalized_buckets != exactPrefillGraphWidths(normalized_buckets.back()))
-            throw std::invalid_argument("Fixed PLE pipeline serving family omitted a retained exact prefill width");
+            throw std::invalid_argument("Serving family omitted a required exact prefill width");
         if (!serving_graph_family_plan_)
             serving_graph_family_plan_ = plan;
         if (pp_stage_config_.has_value() &&
@@ -841,6 +844,29 @@ namespace llaminar2
                     "forward_graph", "serving_graph_family_materializations", 1.0,
                     "setup", state_.device_id.toString(),
                     {{"role", "device_resident_main_decode"}, {"physical_rows", "1"},
+                     {"submission", "materialized_unlaunched"},
+                     {"capacity_authority", "orchestration_memory_plan"}});
+            }
+            if (!pp_stage_config_ && ordinaryShardArgmaxAvailable())
+            {
+                // Penalty-free greedy requests reduce the vocabulary shard inside the forward. That capture has its own identity. Without
+                // this step the first greedy request would build it and answer more than 100 ms later.
+                ServingGraphMaterializationPhaseTrace phase(
+                    state_.device_id, "device_resident_greedy_forward");
+                std::string error;
+                if (!materializeOrdinaryGenerationForward(
+                        device_resident_logical_sequence_state_storage_.next_condition_tokens_device,
+                        ordinaryForwardRetentionKind(), &error,
+                        OrdinaryForwardPurpose::OutputGeneratingDecode, /*compact_shard_argmax=*/true))
+                {
+                    LOG_ERROR("[DeviceGraphOrchestrator] Serving graph setup could not retain "
+                              "its greedy ordinary forward: " << error);
+                    return false;
+                }
+                PerfStatsCollector::addCounter(
+                    "forward_graph", "serving_graph_family_materializations", 1.0,
+                    "setup", state_.device_id.toString(),
+                    {{"role", "device_resident_greedy_decode"}, {"physical_rows", "1"},
                      {"submission", "materialized_unlaunched"},
                      {"capacity_authority", "orchestration_memory_plan"}});
             }

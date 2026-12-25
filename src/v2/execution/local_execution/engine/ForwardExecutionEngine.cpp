@@ -3,6 +3,7 @@
  * @brief Prefill graph-cache state machine, cache-miss graph execution, and GPU timeline collection.
  */
 #include "ForwardExecutionEngineInternal.h"
+#include "execution/local_execution/graph/GraphReplayEvidence.h"
 #include "backends/GPUGraphComputeNodeBudget.h"
 #include <chrono>
 #include "utils/DebugEnv.h"
@@ -180,9 +181,6 @@ namespace llaminar2
         }
         const GraphNativeCaptureEnvelope native_capture_envelope =
             forward_cache.graph->nativeCaptureEnvelope();
-        const bool uses_device_timeline_transaction =
-            requiresSingleNativeExecutable(native_capture_envelope);
-        bool uses_retained_sparse_parent = false;
         try
         {
             prefill_capture_policy.auxiliary_branch_factory =
@@ -221,7 +219,6 @@ namespace llaminar2
                  * needed between the sparse parent and those consumers.
                  */
                 prefill_capture_policy.defer_final_sync = true;
-                uses_retained_sparse_parent = true;
             }
         }
         catch (const std::exception &ex)
@@ -496,12 +493,9 @@ namespace llaminar2
         if (prefill_heterogeneous_segmentation_admitted)
         {
             /*
-             * A heterogeneous prefill graph is never routed through the
-             * monolithic PrefillGraphCache. Its explicit CPU/cross-device
-             * boundaries are stable members of the replay topology, so the
-             * generic segment cache captures every GPU region and executes each
-             * declared manual boundary in the same order on transaction zero
-             * and every replay. Only exact row geometry is admitted here.
+             * The common cache owns both indivisible device timelines and
+             * explicitly segmented graphs. The admission decision selects the
+             * cache; its sealed policy identifies what actually ran.
              */
             std::string reject_stage_name;
             std::string reject_stage_type;
@@ -610,30 +604,18 @@ namespace llaminar2
                 return false;
             }
 
+            const auto evidence = PrefillReplayEvidence::forPolicy(
+                forward_cache.segment_cache.graph_replay_plan_policy);
             if (materialize_without_launch)
             {
-                PerfStatsCollector::addCounter(
-                    "forward_graph",
-                    "prefill_graph_materialized_without_launch",
-                    1.0,
-                    "setup",
-                    input.device.toString(),
-                    {{"bucket_seq_len", std::to_string(bucket_seq_len)},
-                     {"replay_plan",
-                      uses_device_timeline_transaction
-                          ? "device_timeline_full_graph"
-                          : uses_retained_sparse_parent
-                          ? "retained_sparse_parent"
-                          : "heterogeneous_segments"}});
+                evidence.materialized(input.device, bucket_seq_len);
                 publishPrefillGraphObservation(
                     forward_cache,
                     input,
                     key,
                     PrefillGraphPhase::Ready,
                     "materialized_without_launch",
-                    uses_retained_sparse_parent
-                        ? "retained_sparse_parent"
-                        : "heterogeneous_boundary_segmentation");
+                    evidence.reason);
                 return true;
             }
 
@@ -661,28 +643,15 @@ namespace llaminar2
                 *used_graph_replay = true;
             if (out_producer_stream)
                 *out_producer_stream = stream;
-            PerfStatsCollector::addCounter(
-                "forward_graph",
-                "prefill_heterogeneous_segmented_graph",
-                1.0,
-                "prefill",
-                input.device.toString(),
-                {{"transaction", was_initialized ? "replay" : "capture"},
-                 {"real_seq_len", std::to_string(real_seq_len)},
-                     {"bucket_seq_len", std::to_string(bucket_seq_len)},
-                     {"replay_plan",
-                      uses_retained_sparse_parent
-                          ? "retained_sparse_parent"
-                          : "heterogeneous_segments"}});
+            const char *transaction = was_initialized ? "replay" : "capture";
+            evidence.submitted(input.device, bucket_seq_len, real_seq_len, transaction);
             publishPrefillGraphObservation(
                 forward_cache,
                 input,
                 key,
                 PrefillGraphPhase::Ready,
-                was_initialized ? "replay" : "capture",
-                uses_retained_sparse_parent
-                    ? "retained_sparse_parent"
-                    : "heterogeneous_boundary_segmentation");
+                transaction,
+                evidence.reason);
             return true;
         }
 

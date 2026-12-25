@@ -8,12 +8,15 @@
  * inside the same participant-local cooperative graph work node.
  */
 #pragma once
+#include "kernels/deepseek4/DeepSeekV4IndexQueryImage.h"
 #include "CUDADeepSeekV4PrefillIngressDevice.cuh"
 #include "CUDADeepSeekV4PrefillHCReadWarp.cuh"
 #include "CUDADeepSeekV4PrefillIngressHopper.h"
 #include <cute/atom/mma_traits_sm90_gmma.hpp>
 #include <cute/arch/copy_sm90_tma.hpp>
 #include <cute/tensor.hpp>
+#include <cuda_bf16.h>
+#include <cuda_fp8.h>
 
 namespace llaminar2::deepseek4::cuda::ingress
 {
@@ -85,7 +88,7 @@ struct Ring
     static constexpr unsigned Bytes = Slots * SlotWords * sizeof(Element);
     static_assert((AWords * sizeof(Element)) % 128u == 0u && (SlotWords * sizeof(Element)) % 128u == 0u,
         "Each TMA operand and every slot stride must preserve the swizzled shared base alignment");
-    static_assert(N == kIngressWideTileN ? Bytes == kHopperIngressDynamicShared : Bytes <= kHopperIngressDynamicShared);
+    static_assert(Bytes <= kHopperIngressDynamicShared); // the bank is sized by the fused E4M3 query tile
     using BLayout = decltype(tile_to_shape(Atom{}, Shape<Int<N>,Int<K>>{}));
 
     /** @brief Issue one arriving slot. If a tight BF16 row is not encodable, stage the identical B words. */
@@ -210,12 +213,15 @@ __device__ __forceinline__ void projectFloatingQ(const wave::ResidentProjection 
     __syncthreads();
 }
 
-/** @brief Reuse one activation plane for BF16; general roles read original floats or consume original K32 packets. */
-/** @brief Share one immutable N128 weight panel between two M64 row tiles. */
+/** @brief Share one immutable N128 weight panel between two M64 row tiles.
+ * Normalized projections use K4096. Original paired queries admit every
+ * positive multiple of K128, including a two-stage reduction with no
+ * transaction on barrier 2. Each slot advances only on its own loads.
+ */
 struct PairedQueryRing
 {
     static constexpr unsigned N=128, SlotWords=2*AWords+N*K;
-    static_assert(2*SlotWords*sizeof(Element)<=kHopperIngressDynamicShared);
+    static_assert(3*SlotWords*sizeof(Element)<=kHopperIngressDynamicShared);
     using BLayout=decltype(tile_to_shape(Atom{},Shape<Int<N>,Int<K>>{}));
 
     __device__ __forceinline__ static void issue(const CUtensorMap &a,const CUtensorMap &b,
@@ -232,7 +238,7 @@ struct PairedQueryRing
     __device__ __forceinline__ static void project(const CUtensorMap &a,const CUtensorMap &b,
         float *out,unsigned rows,unsigned cols,unsigned reduction,Element *storage,std::uint64_t *ready)
     {
-        if (rows%(2*M) || cols%N || reduction%(2*K)) cuda_detail::invalidDeviceState();
+        if (cols%N || !reduction || reduction%(2*K)) cuda_detail::invalidDeviceState();
         const unsigned wg=threadIdx.x/128u,nc=cols/N,stages=reduction/K;
         const auto mma=make_tiled_mma(typename WarpGroup<N>::Op{});
         const auto thr=mma.get_slice(threadIdx.x%128u);
@@ -240,22 +246,23 @@ struct PairedQueryRing
         if (threadIdx.x==0)
         {
 #pragma unroll
-            for (unsigned i=0;i<2;++i)
+            for (unsigned i=0;i<3;++i)
                 asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(sharedAddress(ready+i)) : "memory");
             asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
         }
         __syncthreads();
-        for (unsigned tile=blockIdx.x,round=0;tile<(rows/(2*M))*nc;tile+=gridDim.x,++round)
+        for (unsigned tile=blockIdx.x,round=0;tile<ingressUnits(rows,2*M)*nc;tile+=gridDim.x,++round)
         {
             const unsigned row=(tile/nc)*2*M,col=(tile%nc)*N;
             auto c=partition_fragment_C(mma,Shape<Int<M>,Int<N>>{});
             clear(c);
             issue(a,b,storage,ready,row,col,0);
             issue(a,b,storage+SlotWords,ready+1,row,col,K);
+            if (stages>2u) issue(a,b,storage+2*SlotWords,ready+2,row,col,2*K);
             for (unsigned i=0;i<stages;++i)
             {
-                const unsigned slot=i&1u;
-                waitStage(ready+slot,((i/2)+round*(stages/2))&1u);
+                const unsigned slot=i%3u;
+                waitStage(ready+slot,((i/3)+round*((stages+2-slot)/3))&1u);
                 auto *base=storage+slot*SlotWords;
                 auto A=make_tensor(make_smem_ptr(base+wg*AWords),ALayout{});
                 auto B=make_tensor(make_smem_ptr(base+2*AWords),BLayout{});
@@ -265,22 +272,55 @@ struct PairedQueryRing
                 gemm(mma,fa,fb,c);
                 warpgroup_commit_batch(); warpgroup_wait<0>(); warpgroup_fence_operand(c);
                 __syncthreads();
-                if (i+2<stages) issue(a,b,base,ready+slot,row,col,(i+2)*K);
+                if (i+3<stages) issue(a,b,base,ready+slot,row,col,(i+3)*K);
             }
 #pragma unroll
             for (unsigned e=0;e<decltype(size(loc))::value;++e)
-                out[std::size_t(row+wg*M+get<0>(loc(e)))*cols+col+get<1>(loc(e))]=c(e);
+            {
+                const unsigned r=row+wg*M+get<0>(loc(e));
+                // The descriptor supplies zero for any row past its physical end. A partial
+                // last panel is never allowed to publish beyond the actual live prefix.
+                if(r<rows) out[std::size_t(r)*cols+col+get<1>(loc(e))]=c(e);
+            }
         }
         __syncthreads();
         if (threadIdx.x==0)
 #pragma unroll
-            for (unsigned i=0;i<2;++i)
+            for (unsigned i=0;i<3;++i)
                 asm volatile("mbarrier.inval.shared::cta.b64 [%0];" :: "r"(sharedAddress(ready+i)) : "memory");
     }
 };
 
-template<IngressMember Member, bool DirectB = false, unsigned Slots>
-__device__ __forceinline__ void projectWave(const wave::ResidentProjectionWave<Slots> &w,
+/** @brief Execute an original non-BF16 projection from its physical input or
+ * a joined K32 packet bank. Both the ingress and Wo-B cuts borrow grid-constant
+ * bank and IQ descriptors: passing the bank by value spills it to the stack
+ * at the separately linked codebook call. */
+template<class Wave>
+__device__ __forceinline__ void projectNative(const Wave &w, const wave::ResidentProjection &p, unsigned rows,
+    Element *storage, const wave::ResidentDenseK32Bank &bank, const wave::bk::BorrowedResidentBK64IQ &iq)
+{
+    if (p.kind == wave::ResidentProjectionEncoding::Packed)
+    {
+        using Geometry = wave::bk::ResidentBK64Geometry;
+        using Scratch = wave::bk::ResidentBK64Scratch;
+        static_assert(sizeof(Scratch) <= kHopperIngressDynamicShared);
+        auto &scratch = *reinterpret_cast<Scratch *>(storage);
+        const auto cols = wave::bk::residentBK64Tiles(p.columns, Geometry::columns);
+        // Rows × columns fits INT_MAX at admission; so does its tile domain.
+        const auto total = wave::bk::residentBK64Tiles(rows, Geometry::rows) * cols;
+        for (auto task = blockIdx.x; task < total; task += gridDim.x)
+            wave::bk::publishResidentBK64Tile(p.packed, bank, rows, task / cols, task % cols, scratch, iq);
+    }
+    else if (p.kind == wave::ResidentProjectionEncoding::F32)
+        projectFloatingQ<wave::fp::NativeWeight::FP32>(p, w.input, rows, w.reduction, storage);
+    else if (p.kind == wave::ResidentProjectionEncoding::F16)
+        projectFloatingQ<wave::fp::NativeWeight::FP16>(p, w.input, rows, w.reduction, storage);
+    else cuda_detail::invalidDeviceState();
+}
+
+/** @brief Reuse one activation plane for BF16; general roles read original floats or consume original K32 packets. */
+template<IngressMember Member, class Wave>
+__device__ __forceinline__ void projectWave(const Wave &w,
     const CUtensorMap &a, const HopperIngressMaps::Weight *b, unsigned rows,
     Element *storage, std::uint64_t *ready, const wave::ResidentDenseK32Bank &bank,
     cooperative_groups::grid_group grid, const wave::bk::BorrowedResidentBK64IQ &iq,
@@ -294,42 +334,24 @@ __device__ __forceinline__ void projectWave(const wave::ResidentProjectionWave<S
         const auto &p=w.projections[i];
         if constexpr (Member == IngressMember::HopperGeneral)
         {
-            if (p.kind == wave::ResidentProjectionEncoding::Packed)
+            if (p.kind != wave::ResidentProjectionEncoding::BF16)
             {
-                using Geometry = wave::bk::ResidentBK64Geometry;
-                using Scratch = wave::bk::ResidentBK64Scratch;
-                static_assert(sizeof(Scratch) <= kHopperIngressDynamicShared);
-                auto &scratch = *reinterpret_cast<Scratch *>(storage);
-                const auto cols = wave::bk::residentBK64Tiles(p.columns, Geometry::columns);
-                // The admitted wave bounds rows × columns to INT_MAX, so
-                // this strictly smaller tile domain fits unsigned arithmetic.
-                const auto total = wave::bk::residentBK64Tiles(rows, Geometry::rows) * cols;
-                for (auto task = blockIdx.x; task < total; task += gridDim.x)
-                    wave::bk::publishResidentBK64Tile(p.packed, bank, rows, task / cols, task % cols, scratch, iq);
-                continue;
-            }
-            if (p.kind == wave::ResidentProjectionEncoding::F32)
-            {
-                projectFloatingQ<wave::fp::NativeWeight::FP32>(p, w.input, rows, w.reduction, storage);
-                continue;
-            }
-            if (p.kind == wave::ResidentProjectionEncoding::F16)
-            {
-                projectFloatingQ<wave::fp::NativeWeight::FP16>(p, w.input, rows, w.reduction, storage);
+                projectNative(w, p, rows, storage, bank, iq);
                 continue;
             }
         }
-        if constexpr (Member == IngressMember::HopperBF16 && !DirectB)
-            if (paired && b[i].mapped && pairedQueryGeometry(rows,p.columns,w.reduction))
+        if constexpr (Member == IngressMember::HopperBF16)
+            if (b[i].mapped && ((!paired && rows > 512u && w.reduction == 4096u && p.columns % 128u == 0) ||
+                                (paired && pairedQueryGeometry(rows, p.columns, w.reduction))))
             {
-                PairedQueryRing::project(a,paired[i],p.output,rows,p.columns,w.reduction,storage,ready);
+                PairedQueryRing::project(a,paired ? paired[i] : b[i].wide,p.output,rows,p.columns,w.reduction,storage,ready);
                 continue;
             }
-        const auto *tight=(DirectB || !b[i].mapped) ? static_cast<const std::uint16_t *>(p.floating) : nullptr;
+        const auto *tight=(!b || !b[i].mapped) ? static_cast<const std::uint16_t *>(p.floating) : nullptr;
         const auto width=hopperIngressWidth(rows,p.columns);
         // A direct B stripe never reads a B tensor map. Borrow the existing
         // grid-constant A map as the unused reference, not a local fake map.
-        const auto &map=DirectB ? a : (width==hopperIngressWidth(1u,p.columns) ? b[i].narrow : b[i].wide);
+        const auto &map=!b ? a : (width==hopperIngressWidth(1u,p.columns) ? b[i].narrow : b[i].wide);
         switch (width)
         {
         case 16: Ring<16>::project(a,map,tight,p.output,rows,p.columns,w.reduction,storage,ready); break;
@@ -349,27 +371,412 @@ __device__ __forceinline__ void joinSplit(cooperative_groups::grid_group grid)
     grid.sync();
 }
 
-template<IngressMember Member, class Operands = HopperIngressMaps>
-__global__ __launch_bounds__(Threads,1) void countedAttentionIngressHopperKernel(
-    const __grid_constant__ PrefillIngressArgs a, unsigned resident, const __grid_constant__ Operands operands)
+/** @brief the query wave of the hot member with E4M3 operands. The query bottleneck is
+ * quantised once to codes with one power-of-two unit per (row, K128 group); a CTA owns a 64-row x 256-column tile
+ * (both warpgroups share the activation stage), rebases its accumulator between K128 blocks from a per-tile factor
+ * table, and for the main query finishes whole 512-wide heads itself: the first half parks as FP32 in shared
+ * memory, the second passes through the idle ring 32 rows at a time, one warp per row applies the original RMS +
+ * rotary finish and publishes the head. The FP32 query plane and the separate finish pass are gone. */
+namespace query8
 {
-    const auto &maps = [&]() -> const HopperIngressMaps & {
-        if constexpr (Member == IngressMember::HopperGeneral) return operands.maps;
-        else return operands;
-    }();
-    const wave::bk::BorrowedResidentBK64IQ noTables{};
-    const auto &tables = [&]() -> const wave::bk::BorrowedResidentBK64IQ & {
-        if constexpr (Member == IngressMember::HopperGeneral) return operands.iq;
-        else return noTables;
-    }();
+using E8 = float_e4m3_t;
+using Atom8 = SM90::GMMA::Layout_K_SW64_Atom<E8>;
+using A8 = decltype(tile_to_shape(Atom8{}, Shape<Int<M>,Int<K>>{}));
+using B8 = decltype(tile_to_shape(Atom8{}, Shape<_128,Int<K>>{}));
+using Mma8 = SM90::GMMA::MMA_64x128x32_F32E4M3E4M3_SS_TN<>;
+constexpr unsigned kABytes = M*K, kBBytes = 128u*K, kSlotBytes = kABytes+2u*kBBytes, kRingBytes = 2u*kSlotBytes;
+constexpr unsigned kParkBytes = 64u*256u*sizeof(float), kMaxBlocks = 8u, kTableBytes = 64u*2u*kMaxBlocks*sizeof(float);
+static_assert(kRingBytes+kParkBytes+kTableBytes <= kHopperIngressDynamicShared && kRingBytes >= 32u*256u*sizeof(float));
+
+/** @brief One warp per (row, K128 group): codes lead each 2 * reduction byte row, exponent bytes follow at `reduction`. */
+__device__ __forceinline__ void quantizePlane(const float *input, std::uint8_t *bytes, unsigned rows, unsigned live,
+    unsigned reduction)
+{
+    const unsigned groups = reduction/128u, shift = __ffs(groups)-1, lane = threadIdx.x%32u, warps = Threads/32u;
+    for (auto cell = std::size_t(blockIdx.x)*warps+threadIdx.x/32u; cell < std::size_t(live)*groups;
+         cell += std::size_t(gridDim.x)*warps)
+    {
+        const std::size_t r = cell>>shift;
+        const unsigned g = unsigned(cell)&(groups-1u);
+        auto *const row = bytes+r*(2u*std::size_t(reduction));
+        std::uint16_t lo = 0, hi = 0;
+        unsigned byte = 127u;
+        if (r < rows)
+        {
+            const float *const v = input+r*reduction+g*128u+lane;
+            const float v0 = v[0], v1 = v[32], v2 = v[64], v3 = v[96];
+            float peak = fmaxf(fmaxf(1e-10f,fabsf(v0)),fmaxf(fabsf(v1),fmaxf(fabsf(v2),fabsf(v3))));
+#pragma unroll
+            for (int step = 16; step > 0; step >>= 1) peak = fmaxf(peak,__shfl_xor_sync(0xffffffffu,peak,step));
+            byte = ((__float_as_uint(__fdiv_rn(peak,448.f))+0x7fffffu)&0x7f800000u)>>23;
+            const float inverse = __uint_as_float((254u-byte)<<23);
+            asm("cvt.rn.satfinite.e4m3x2.f32 %0,%2,%1;" : "=h"(lo) : "f"(__fmul_rn(v0,inverse)),"f"(__fmul_rn(v1,inverse)));
+            asm("cvt.rn.satfinite.e4m3x2.f32 %0,%2,%1;" : "=h"(hi) : "f"(__fmul_rn(v2,inverse)),"f"(__fmul_rn(v3,inverse)));
+        }
+        auto *const codes = row+g*128u+lane;
+        codes[0] = static_cast<std::uint8_t>(lo); codes[32] = static_cast<std::uint8_t>(lo>>8);
+        codes[64] = static_cast<std::uint8_t>(hi); codes[96] = static_cast<std::uint8_t>(hi>>8);
+        if (!lane) row[reduction+g] = static_cast<std::uint8_t>(byte);
+    }
+}
+
+__device__ __forceinline__ void open(std::uint64_t *ready)
+{
+    if (threadIdx.x == 0)
+    {
+#pragma unroll
+        for (unsigned i = 0; i < 2u; ++i)
+            asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(sharedAddress(ready+i)) : "memory");
+        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    }
+    __syncthreads();
+}
+__device__ __forceinline__ void close(std::uint64_t *ready)
+{
+    __syncthreads();
+    if (threadIdx.x == 0)
+#pragma unroll
+        for (unsigned i = 0; i < 2u; ++i)
+            asm volatile("mbarrier.inval.shared::cta.b64 [%0];" :: "r"(sharedAddress(ready+i)) : "memory");
+}
+
+/**
+ * @brief Accumulate one 64-row x 256-column tile into @p c in real units (element e of a lane's fragment is
+ * row +8 * ((e >> 1) & 1), column +(e & 1) + 8 * (e >> 2) of its warpgroup's N128 panel).
+ */
+template<class Fragment>
+__device__ __forceinline__ void accumulate(const CUtensorMap &codes, const HopperIngressMaps::Weight8 &weight,
+    const std::uint8_t *activation, unsigned reduction, unsigned rows, unsigned row, unsigned col,
+    unsigned char *storage, std::uint64_t *ready, Fragment &c)
+{
+    const unsigned wg = threadIdx.x/128u, lane = threadIdx.x%128u;
+    const auto mma = make_tiled_mma(Mma8{});
+    const auto thr = mma.get_slice(lane);
+    const auto loc = thr.partition_C(make_identity_tensor(Shape<Int<M>,_128>{}));
+    const unsigned stages = reduction/K, blocks = reduction/128u;
+    float *const factors = reinterpret_cast<float *>(storage+kRingBytes+kParkBytes);
+    const auto issue = [&](unsigned slot,unsigned k) {
+        // Opaque read: a predicate carried across the stage loop would cost a register next to the fragment.
+        unsigned issuer;
+        asm volatile("mov.u32 %0, %%tid.x;" : "=r"(issuer));
+        if (issuer) return;
+        auto *const base = storage+slot*kSlotBytes;
+        asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+            :: "r"(sharedAddress(ready+slot)),"r"(kSlotBytes) : "memory");
+        SM90_TMA_LOAD_2D::copy(&codes,ready+slot,0,base,int(k),int(row));
+        SM90_TMA_LOAD_2D::copy(&weight.map,ready+slot,0,base+kABytes,int(k),int(col)); // one N256 box
+    };
+    clear(c);
+    issue(0u,0u);
+    issue(1u,K);
+    // The CTA tabulates the tile's rebasing factors once (tile row x panel x K128 block). The previous tile's last
+    // reader retired before its last join; this table's first reader follows the join that ends stage 0.
+    if (threadIdx.x < 2u*M)
+    {
+        const unsigned panel = threadIdx.x%2u, r = row+threadIdx.x/2u;
+        const std::uint8_t *const ea = activation+std::size_t(r)*(2u*std::size_t(reduction))+reduction;
+        const std::uint8_t *const ew = weight.exponents+std::size_t(col/128u+panel)*blocks;
+        float *const out = factors+threadIdx.x*kMaxBlocks;
+#pragma unroll 1
+        for (unsigned b = 0; b < blocks; ++b)
+        {
+            float factor = 1.f;
+            if (r < rows)
+            {
+                const unsigned following = b+1u < blocks ? unsigned(ea[b+1u])+ew[b+1u] : 254u;
+                factor = __uint_as_float((unsigned(ea[b])+ew[b]-following+127u)<<23);
+            }
+            out[b] = factor;
+        }
+    }
+#pragma unroll 1
+    for (unsigned i = 0; i < stages; ++i)
+    {
+        const unsigned slot = i%2u;
+        waitStage(ready+slot,(i/2u)&1u);
+        auto *const base = reinterpret_cast<E8 *>(storage+slot*kSlotBytes);
+        auto ta = make_tensor(make_smem_ptr(base),A8{});
+        auto tb = make_tensor(make_smem_ptr(base+kABytes+wg*kBBytes),B8{});
+        auto fa = thr.make_fragment_A(thr.partition_A(ta));
+        auto fb = thr.make_fragment_B(thr.partition_B(tb));
+        warpgroup_fence_operand(c); warpgroup_arrive();
+        gemm(mma,fa,fb,c);
+        warpgroup_commit_batch(); warpgroup_wait<0>(); warpgroup_fence_operand(c);
+        if (i&1u)
+        {
+            const float *const f = factors+(unsigned(get<0>(loc(0)))*2u+wg)*kMaxBlocks+i/2u;
+            const float f0 = f[0], f1 = f[16u*kMaxBlocks];
+#pragma unroll
+            for (unsigned e = 0; e < 64u; ++e) c(e) = __fmul_rn(c(e),(e&2u) ? f1 : f0);
+        }
+        __syncthreads();
+        if (i+2u < stages) issue(slot,(i+2u)*K);
+    }
+}
+
+/** @brief The original 512-coordinate RMS + rotary finish of one head from its two parked halves; one warp. */
+__device__ __forceinline__ void finishHead(const HeadNormRopeArgs &a, const float *lower, const float *upper,
+    unsigned task, bool bf16)
+{
+    const unsigned lane = threadIdx.x & 31u;
+    float sums[8]{}, raw[16];
+#pragma unroll
+    for (unsigned p = 0; p < 8; ++p)
+    {
+        raw[p] = lower[lane + 32 * p];
+        raw[p + 8] = upper[lane + 32 * p];
+        sums[p] = fmaf(raw[p], raw[p], 0.f);
+        sums[p] = fmaf(raw[p + 8], raw[p + 8], sums[p]);
+    }
+    const float even = __fadd_rn(__fadd_rn(sums[0], sums[4]), __fadd_rn(sums[2], sums[6]));
+    const float odd = __fadd_rn(__fadd_rn(sums[1], sums[5]), __fadd_rn(sums[3], sums[7]));
+    float total = __fadd_rn(even, odd);
+#pragma unroll
+    for (int shift = 16; shift > 0; shift >>= 1)
+        total = __fadd_rn(total, __shfl_down_sync(0xffffffffu, total, shift));
+    const float inv = cuda_detail::originalRMSInverse(__shfl_sync(0xffffffffu, total, 0), 512, a.eps);
+    const unsigned from = (2 * lane) & 31u;
+    const float ea = __shfl_sync(0xffffffffu, raw[14], from);
+    const float eb = __shfl_sync(0xffffffffu, raw[15], from);
+    const float oa = __shfl_sync(0xffffffffu, raw[14], from + 1);
+    const float ob = __shfl_sync(0xffffffffu, raw[15], from + 1);
+    const float x0 = __fmul_rn(lane < 16 ? ea : eb, inv);
+    const float x1 = __fmul_rn(lane < 16 ? oa : ob, inv);
+    const float angle = static_cast<float>(a.positions[task / static_cast<unsigned>(a.heads)]) *
+        math::ropeFrequency(a.rope, lane);
+    const float c = cosf(angle), s = a.inverse ? -sinf(angle) : sinf(angle);
+    const float y0 = x0 * c - x1 * s, y1 = __fmaf_rn(x0, s, __fmul_rn(x1, c));
+    auto *const vec = a.data + static_cast<std::size_t>(task) * 512u;
+    if (bf16)
+    {
+        auto *const out = reinterpret_cast<std::uint16_t *>(vec);
+#pragma unroll
+        for (unsigned p = 0; p < 14; ++p) out[lane + 32 * p] = qat::encodeBF16(__fmul_rn(raw[p], inv));
+        reinterpret_cast<std::uint32_t *>(out + 448)[lane] = std::uint32_t(qat::encodeBF16(y0)) |
+            (std::uint32_t(qat::encodeBF16(y1)) << 16);
+    }
+    else
+    {
+#pragma unroll
+        for (unsigned p = 0; p < 14; ++p) vec[lane + 32 * p] = __fmul_rn(raw[p], inv);
+        vec[448 + 2 * lane] = y0;
+        vec[449 + 2 * lane] = y1;
+    }
+    __syncwarp();
+}
+
+/** @brief One (64-row tile, head) of the main query: both 256-wide halves, then the per-row finish. */
+__device__ __forceinline__ void head(const PrefillIngressArgs &a, const HopperIngressMaps &maps, unsigned rows,
+    unsigned row, unsigned h, unsigned char *storage, std::uint64_t *ready)
+{
+    const unsigned wg = threadIdx.x/128u, lane = threadIdx.x%128u;
+    const auto mma = make_tiled_mma(Mma8{});
+    const auto thr = mma.get_slice(lane);
+    const auto loc = thr.partition_C(make_identity_tensor(Shape<Int<M>,_128>{}));
+    auto *const lower = reinterpret_cast<float *>(storage+kRingBytes), *const upper = reinterpret_cast<float *>(storage);
+    auto c = partition_fragment_C(mma,Shape<Int<M>,_128>{});
+    const auto *const bytes = reinterpret_cast<const std::uint8_t *>(maps.activation);
+    accumulate(maps.queryCodes,maps.query8[0],bytes,a.query.reduction,rows,row,h*512u,storage,ready,c);
+    {
+        float *const first = lower+unsigned(get<0>(loc(0)))*256u+wg*128u+unsigned(get<1>(loc(0)));
+#pragma unroll
+        for (unsigned e = 0; e < 64u; ++e) first[((e&2u) ? 8u*256u : 0u)+(e&1u)+8u*(e>>2)] = c(e);
+    }
+    accumulate(maps.queryCodes,maps.query8[0],bytes,a.query.reduction,rows,row,h*512u+256u,storage,ready,c);
+    // Every transfer of the tile has been consumed: the ring carries the second half, 32 rows at a time.
+#pragma unroll 1
+    for (unsigned part = 0; part < 2u; ++part)
+    {
+        if ((lane/32u)/2u == part) // a warp of a warpgroup owns sixteen consecutive rows
+        {
+            float *const first = upper+(unsigned(get<0>(loc(0)))-32u*part)*256u+wg*128u+unsigned(get<1>(loc(0)));
+#pragma unroll
+            for (unsigned e = 0; e < 64u; ++e) first[((e&2u) ? 8u*256u : 0u)+(e&1u)+8u*(e>>2)] = c(e);
+        }
+        __syncthreads();
+#pragma unroll 1
+        for (unsigned r = 32u*part+threadIdx.x/32u; r < 32u*part+32u; r += Threads/32u)
+            if (row+r < rows)
+                finishHead(a.queryFinish,lower+r*256u,upper+(r-32u*part)*256u,
+                    (row+r)*static_cast<unsigned>(a.queryFinish.heads)+h,a.fusedSparseQuery);
+        __syncthreads();
+    }
+}
+
+/** @brief One 64-row x 256-column tile of a projection whose FP32 plane is still published (the indexer query). */
+__device__ __forceinline__ void plain(const PrefillIngressArgs &a, const HopperIngressMaps &maps, unsigned which,
+    unsigned rows, unsigned row, unsigned col, unsigned char *storage, std::uint64_t *ready)
+{
+    const unsigned wg = threadIdx.x/128u, lane = threadIdx.x%128u;
+    const auto mma = make_tiled_mma(Mma8{});
+    const auto thr = mma.get_slice(lane);
+    const auto loc = thr.partition_C(make_identity_tensor(Shape<Int<M>,_128>{}));
+    auto c = partition_fragment_C(mma,Shape<Int<M>,_128>{});
+    const auto &p = a.query.projections[which];
+    accumulate(maps.queryCodes,maps.query8[which],reinterpret_cast<const std::uint8_t *>(maps.activation),
+        a.query.reduction,rows,row,col,storage,ready,c);
+    const unsigned r0 = row+unsigned(get<0>(loc(0)));
+    float *const first = p.output+std::size_t(r0)*p.columns+col+wg*128u+unsigned(get<1>(loc(0)));
+#pragma unroll
+    for (unsigned e = 0; e < 64u; ++e)
+        if (r0+((e&2u) ? 8u : 0u) < rows) first[((e&2u) ? 8u*std::size_t(p.columns) : 0u)+(e&1u)+8u*(e>>2)] = c(e);
+}
+
+/** @brief one 64-row x 256-column tile of the index query (two 128-wide heads per row), finished from the
+ * parked FP32 tile. The park's previous readers passed the stage joins of this tile's accumulation. */
+__device__ __forceinline__ void indexTile(const PrefillIngressArgs &a, const HopperIngressMaps &maps,
+    unsigned rows, unsigned row, unsigned col, unsigned char *storage, std::uint64_t *ready)
+{
+    const unsigned wg = threadIdx.x/128u, lane = threadIdx.x%128u;
+    const auto mma = make_tiled_mma(Mma8{});
+    const auto thr = mma.get_slice(lane);
+    const auto loc = thr.partition_C(make_identity_tensor(Shape<Int<M>,_128>{}));
+    auto c = partition_fragment_C(mma,Shape<Int<M>,_128>{});
+    accumulate(maps.queryCodes,maps.query8[1],reinterpret_cast<const std::uint8_t *>(maps.activation),
+        a.query.reduction,rows,row,col,storage,ready,c);
+    float *const park = reinterpret_cast<float *>(storage+kRingBytes);
+    {
+        float *const first = park+unsigned(get<0>(loc(0)))*256u+wg*128u+unsigned(get<1>(loc(0)));
+#pragma unroll
+        for (unsigned e = 0; e < 64u; ++e) first[((e&2u) ? 8u*256u : 0u)+(e&1u)+8u*(e>>2)] = c(e);
+    }
+    __syncthreads();
+#pragma unroll 1
+    for (unsigned t = threadIdx.x/32u; t < 2u*M; t += Threads/32u)
+        if (row+t/2u < rows)
+        {
+            // The producer and admitted scorer agree on the image before capture.
+            // Preserve stageQueryHead rounding, scale reduction, and swizzled code order.
+            const unsigned h = col/128u+t%2u;
+            auto *const slot = reinterpret_cast<std::uint8_t *>(a.indexFinish.data)+std::size_t(row+t/2u)*IndexQuerySlot::strideBytes;
+            counted_index_query::publishHead<128>(a.indexFinish,(row+t/2u)*64u+h,a.indexerArithmetic,
+                park+(t/2u)*256u+(t%2u)*128u,[&](const float *finished) {
+                    const unsigned l = threadIdx.x%32u;
+                    float x[4];
+#pragma unroll
+                    for (unsigned g = 0; g < 4u; ++g) x[g] = __bfloat162float(__float2bfloat16_rn(finished[g]));
+                    float peak = fmaxf(fmaxf(fabsf(x[0]),fabsf(x[1])),fmaxf(fabsf(x[2]),fabsf(x[3])));
+#pragma unroll
+                    for (unsigned d = 16; d; d >>= 1) peak = fmaxf(peak,__shfl_xor_sync(0xffffffffu,peak,d));
+                    const float scale = qat::exp2i(qat::fp8ScaleExponent(peak));
+#pragma unroll
+                    for (unsigned i = 0; i < 4u; ++i)
+                        slot[h*128u+((l+32u*i)^((h&7u)<<4))] = __nv_cvt_float_to_fp8(x[i]/scale,__NV_SATFINITE,__NV_E4M3);
+                    if (!l) reinterpret_cast<float *>(slot+IndexQuerySlot::scaleOffset)[h] = scale;
+                });
+        }
+}
+} // namespace query8
+
+/** @brief Only joined members keep the full cooperative grid across the query publication. */
+enum class IngressRegion { Separate, JoinedUnindexed, JoinedIndexed, VariableUnindexed, VariableIndexed };
+
+/** @brief Finish an original FP32 query projection without retaining standalone
+ * fixed-CTA code. The hot wave preserves its 512/64 rotary reduction; the
+ * general wave always uses the dynamic head finisher, just as in isolation. */
+template<IngressMember Member, IngressRegion Region>
+__device__ __forceinline__ void finishVariableHeads(const PrefillIngressArgs &a, unsigned rows, unsigned char *storage)
+{
+    static_assert(sizeof(counted_index_query::VariableHeadBank) <= kHopperIngressDynamicShared);
+    constexpr auto warps = counted_query::kWarpsPerCTA;
+    for (auto task = blockIdx.x * warps + threadIdx.x / 32u; task < rows * unsigned(a.queryFinish.heads);
+         task += gridDim.x * warps)
+    {
+        if (Member == IngressMember::HopperBF16 && a.queryFinish.headDim == 512 && a.queryFinish.rope.ropeDim == 64)
+            counted_query::publishHead512Rotary64(a.queryFinish, task);
+        else counted_query::publishHead(a.queryFinish, task);
+    }
+    if constexpr (Region == IngressRegion::VariableIndexed)
+        counted_index_query::publishVariable(a.indexFinish, rows * unsigned(a.indexFinish.heads),
+            *reinterpret_cast<counted_index_query::VariableHeadBank *>(storage));
+}
+
+/** @brief Borrow an immutable roster without copying or padding its weights.
+ * The cold general member shares one set of WGMMA, original floating and
+ * K32 leaf bodies across the three projection phases. Its HC K32 lease ends
+ * before the normalized wave can retype the same scratch. */
+struct GeneralWaveView
+{
+    const wave::ResidentProjection *projections;
+    const float *input;
+    unsigned count, reduction;
+    bool packs;
+
+    template<unsigned N>
+    __device__ __forceinline__ explicit GeneralWaveView(const wave::ResidentProjectionWave<N> &w)
+        : projections(w.projections), input(w.input), count(w.count), reduction(w.reduction), packs(w.packs) {}
+};
+
+/** @brief Keep the entire original-format pipeline in one cooperative launch.
+ * Each phase joins its projections before normalizing the next wave. Unlike the
+ * hot member, a native HC weight need not have an FP32 source to round. */
+template<IngressRegion Region, class Mixer>
+__device__ __forceinline__ void generalIngressWaves(const PrefillIngressArgs &a, const HopperGeneralIngressOperands &op,
+    unsigned rows, unsigned live, unsigned char *storage, std::uint64_t *ready, Mixer roundMixer)
+{
+    const auto &maps = op.maps;
+    const auto grid = cooperative_groups::this_grid();
+    auto &head = *reinterpret_cast<cuda_detail::HeadNormRopeTileScratch *>(storage);
+#pragma unroll 1
+    for (unsigned phase = 0; phase < 3; ++phase)
+    {
+        const auto w = phase == 0 ? GeneralWaveView(a.mix) : phase == 1 ? GeneralWaveView(a.normalized) : GeneralWaveView(a.query);
+        if (!phase && a.mix.projections[0].kind == wave::ResidentProjectionEncoding::F32) roundMixer();
+        else
+        {
+            bool rounded = false;
+            for (unsigned i = 0; i < w.count; ++i)
+                rounded |= w.projections[i].kind == wave::ResidentProjectionEncoding::BF16;
+            if (rounded)
+            {
+                producePlane(w.input, maps.activation, rows, live, w.reduction);
+                joinSplit(grid);
+            }
+            const auto *weights = !phase ? nullptr : phase == 1 ? maps.normalized : maps.query;
+            projectWave<IngressMember::HopperGeneral>(w, maps.a[phase], weights, rows, reinterpret_cast<Element *>(storage),
+                ready, phase ? a.bank : op.hcK32, grid, op.iq);
+        }
+        grid.sync();
+        if (!phase)
+        {
+            cuda_detail::publishHCPrefillRows(a.read, rows, *reinterpret_cast<cuda_detail::HCPrefillReadScratch *>(storage));
+            grid.sync();
+        }
+        else if (phase == 1)
+        {
+            finishIngressBottleneckAndRaw(a, rows, head);
+            grid.sync();
+        }
+        else if constexpr (Region == IngressRegion::Separate) finishIngressQueryHeads(a, rows, head);
+        else finishVariableHeads<IngressMember::HopperGeneral, Region>(a, rows, storage);
+    }
+}
+
+/** @brief The counted grouped cohort owns the prepared E4M3 planes. The original
+ * BF16 projection member never reads or requests those extra allocations. */
+template<IngressMember Member, class Operands = HopperIngressMaps, bool PackedQuery = false,
+         IngressRegion Region = IngressRegion::Separate>
+__device__ __forceinline__ void countedIngressPhase(const PrefillIngressArgs &a, unsigned resident,
+    const Operands &operands, unsigned char *storage)
+{
+    // Return references into the grid-constant kernel parameter itself, never
+    // a value captured by a temporary device closure.
+    const auto &maps = [](const Operands &op) -> const HopperIngressMaps & {
+        if constexpr (Member == IngressMember::HopperGeneral) return op.maps;
+        else return op;
+    }(operands);
+    const wave::bk::BorrowedResidentBK64IQ tables{}; // Hot BF16 projections never consume native leaves.
+    constexpr bool variable = Region == IngressRegion::VariableIndexed || Region == IngressRegion::VariableUnindexed;
+    static_assert(!variable || !PackedQuery);
+    static_assert(Member != IngressMember::HopperGeneral || variable || Region == IngressRegion::Separate);
     const unsigned rows=a.rows.activeRows(), live=ingressPad(rows,M);
-    if (!rows || gridDim.x!=prefillIngressGrid<Member == IngressMember::HopperGeneral>(a,rows,resident))
+    if (!rows || gridDim.x!=(Region != IngressRegion::Separate ? resident : prefillIngressGrid<Member == IngressMember::HopperGeneral>(a,rows,resident)))
         cuda_detail::invalidDeviceState();
     static_assert(sizeof(cuda_detail::HCPrefillReadScratch) <= kHopperIngressDynamicShared &&
                   sizeof(hc_warp::Scratch) <= kHopperIngressDynamicShared &&
                   sizeof(cuda_detail::HeadNormRopeTileScratch) <= kHopperIngressDynamicShared &&
                   sizeof(cuda_detail::CompressorIntervalScratch) <= kHopperIngressDynamicShared);
-    extern __shared__ __align__(1024) unsigned char storage[];
+
     __shared__ std::uint64_t ready[4];
     auto *alignedStorage = [&] {
         if constexpr (Member == IngressMember::HopperGeneral)
@@ -385,30 +792,55 @@ __global__ __launch_bounds__(Threads,1) void countedAttentionIngressHopperKernel
     }();
     auto *ring=reinterpret_cast<Element *>(alignedStorage);
     const auto grid=cooperative_groups::this_grid();
-    // Experiment: publish the rounded mixer operand alongside the exact
+    // Publish the rounded mixer operand alongside the exact
     // in-place trunk. The existing pack join orders WGMMA consumption.
-    const bool packPrior = Member == IngressMember::HopperBF16 &&
-        a.priorFFN.output && a.priorFFN.output == a.mix.input &&
-        a.priorFFN.hc == 4 && a.priorFFN.hidden == 4096 && a.mix.reduction == 16384u && live == rows;
-    if (packPrior)
+    // The projected query and the HC trunk are selected by the same graph
+    // cohort. Specialize that lifetime here; neither member carries code
+    // or live temporaries for an image it can never receive.
+    const auto &prior = a.priorFFN.write;
+    const bool packPrior = !PackedQuery && Member == IngressMember::HopperBF16 &&
+        prior.output && prior.output == a.mix.input &&
+        prior.hc == 4 && prior.hidden == 4096 && a.mix.reduction == 16384u && live == rows;
+    if constexpr (PackedQuery)
     {
-        constexpr unsigned Width = 4096, Trunk = 4 * Width;
-        for (auto i = blockIdx.x * Threads + threadIdx.x; i < rows * Width; i += gridDim.x * Threads)
+        // The first layer has no preceding FFN and still reads the FP32 embedding.
+        if (!hc_row::admits(a.read) || a.mix.reduction != 16384u || a.mix.input != a.read.trunk ||
+            (prior.output && prior.output != a.mix.input)) cuda_detail::invalidDeviceState();
+        if (prior.output)
         {
-            const unsigned row = i / Width, col = i % Width;
-            cuda_detail::publishHCColumn(a.priorFFN, row, col, a.priorFFN.block[i], [&](int stream, float y) {
-                maps.activation[static_cast<std::size_t>(row) * Trunk + stream * Width + col] =
-                    static_cast<std::uint16_t>(pairRNE(y, y));
-            });
+            hc_row::writeBF16(prior, rows, true);
+            if (a.priorTape.bank) hc_row::tapeBF16(prior, rows, a.priorTape); // tap layers of a DSpark target only
         }
     }
-    else
-        publishPriorFFN(a,rows,grid);
+    else if (prior.output)
+    {
+        // One collective body, independent of whether the terminal tile also
+        // fills the BF16 plane. Keep packet state out of the WGMMA prologue.
+        const unsigned width = prior.hidden;
+        const auto &tape = a.priorTape;
+        // The tape keeps the last active rows. The padded tile count is no row count: it would move the kept rows to earlier slots.
+        const unsigned kept = tape.retainedRows, skip = rows > kept ? rows - kept : 0u;
+        visitFFNColumns(a.priorFFN, rows, width, [&](unsigned i, float value) {
+            const unsigned row = i / width, col = i % width;
+            DSparkHCLaneMean mean{.retained = tape.bank && row >= skip && row < rows};
+            cuda_detail::publishHCColumn(prior, row, col, value, [&](int stream, float y) {
+                if (packPrior)
+                    maps.activation[static_cast<std::size_t>(row) * 16384u + stream * 4096u + col] =
+                        static_cast<std::uint16_t>(pairRNE(y, y));
+                mean(stream, y);
+            });
+            if (mean.retained)
+                tape.bank[((static_cast<std::size_t>(row) - skip) * tape.layers + tape.ordinal) * width + col] =
+                    __fdiv_rn(mean.value, static_cast<float>(prior.hc));
+        });
+        if (!packPrior) grid.sync();
+    }
     const auto &mix=a.mix.projections[0];
     const auto roundMixer = [&] {
         const auto mixerN=ingressPad(mix.columns,kIngressMixTileN);
         const auto packMixer = [&]<unsigned Reduction> {
-            if (!packPrior) producePlane<Reduction>(a.mix.input,maps.activation,rows,live,a.mix.reduction);
+            if (!packPrior && !(PackedQuery && prior.output))
+                producePlane<Reduction>(a.mix.input,maps.activation,rows,live,a.mix.reduction);
             // Unlike the stored BF16 projection weights below, this HC B
             // operand originates in FP32 and is rounded once for this member.
             producePlane<Reduction>(static_cast<const float *>(mix.floating),maps.mixerWeights,
@@ -417,76 +849,181 @@ __global__ __launch_bounds__(Threads,1) void countedAttentionIngressHopperKernel
         if (a.mix.reduction == 16384u) packMixer.template operator()<16384u>();
         else packMixer.template operator()<0u>();
         joinSplit(grid);
-        Ring<kIngressMixTileN>::project(maps.a[0],maps.mixer,nullptr,mix.output,rows,
-            mix.columns,a.mix.reduction,ring,ready);
+        Ring<kIngressMixTileN>::project(PackedQuery && prior.output ? maps.trunk : maps.a[0],maps.mixer,nullptr,
+            mix.output,rows,mix.columns,a.mix.reduction,ring,ready);
     };
-    if constexpr (Member == IngressMember::HopperBF16) roundMixer();
-    else if (mix.kind == wave::ResidentProjectionEncoding::F32) roundMixer();
-    else
+    auto *compact = reinterpret_cast<cuda_detail::CompressorIntervalScratch *>(alignedStorage);
+    const auto commit = [&] {
+        commitPrefillCompactState<true>(a.compressedAttention, rows, grid, compact);
+        commitPrefillCompactState<true>(a.compressedIndexer, rows, grid, compact);
+    };
+    if constexpr (Member == IngressMember::HopperGeneral)
     {
-        if (mix.kind == wave::ResidentProjectionEncoding::BF16)
-        {
-            producePlane(a.mix.input,maps.activation,rows,live,a.mix.reduction);
-            joinSplit(grid);
-        }
-        // General HC uses the original weight layout. The BF16 member reads
-        // its compact B stripe directly; packed HC owns its exclusive K32 prefix.
-        projectWave<Member, true>(a.mix,maps.a[0],nullptr,rows,ring,ready,operands.hcK32,grid,tables);
+        static_assert(!PackedQuery);
+        generalIngressWaves<Region>(a, operands, rows, live, alignedStorage, ready, roundMixer);
+        commit();
+        return;
     }
+    roundMixer();
     grid.sync();
 
-    if constexpr (Member == IngressMember::HopperBF16)
-        hc_warp::publishRows<true>(a.read, rows, *reinterpret_cast<hc_warp::Scratch *>(alignedStorage));
-    else
-        cuda_detail::publishHCPrefillRows(a.read, rows,
-            *reinterpret_cast<cuda_detail::HCPrefillReadScratch *>(alignedStorage));
-    grid.sync();
-    const auto usesBF16 = [](const auto &w) {
-        for (auto i=0u;i<w.count;++i)
-            if (w.projections[i].kind == wave::ResidentProjectionEncoding::BF16) return true;
-        return false;
+    // the CTA-owned read publishes the normalized wave's BF16 operand with its FP32 output.
+    const auto fusedRead = [&] {
+        return hc_row::admits(a.read) && a.normalized.input == a.read.output &&
+            a.normalized.reduction == hc_row::kHidden && sizeof(hc_row::Image) <= kHopperIngressDynamicShared;
     };
+    if constexpr (Member == IngressMember::HopperBF16)
+    {
+        static_assert(sizeof(hc_row::RowBank<3>) <= kHopperIngressDynamicShared);
+        if (fusedRead() && PackedQuery && prior.output) // warp-owned rows over bulk-delivered images
+            hc_row::publishRowsBF16<3>(a.read, rows, *reinterpret_cast<hc_row::RowBank<3> *>(alignedStorage),
+                maps.activation);
+        else if (fusedRead())
+            hc_row::publishRows<false>(a.read, rows, reinterpret_cast<hc_row::Image *>(alignedStorage),
+                [&](unsigned r, unsigned d, float v) {
+                    maps.activation[static_cast<std::size_t>(r) * hc_row::kHidden + d] = static_cast<std::uint16_t>(pairRNE(v, v));
+                }, PackedQuery ? hc_row::TrunkIO::FP32ToBF16 : hc_row::TrunkIO::FP32);
+        else if constexpr (PackedQuery || (!variable && Region != IngressRegion::Separate)) cuda_detail::invalidDeviceState();
+        else hc_warp::publishRows<true>(a.read, rows, *reinterpret_cast<hc_warp::Scratch *>(alignedStorage));
+    }
+    grid.sync();
     const auto roundNormalizedWave = [&] {
-        producePlane(a.normalized.input,maps.activation,rows,live,a.normalized.reduction);
+        if (fusedRead())
+        {
+            // Only the last matrix tile's padding rows remain unwritten.
+            for (auto i=(std::size_t(blockIdx.x)*Threads+threadIdx.x)*4u, end=std::size_t(live-rows)*hc_row::kHidden;
+                 i<end; i+=std::size_t(gridDim.x)*Threads*4u)
+                *reinterpret_cast<uint2 *>(maps.activation+std::size_t(rows)*hc_row::kHidden+i)=make_uint2(0u,0u);
+        }
+        else producePlane(a.normalized.input,maps.activation,rows,live,a.normalized.reduction);
         joinSplit(grid);
     };
-    if constexpr (Member == IngressMember::HopperBF16) roundNormalizedWave();
-    else if (usesBF16(a.normalized)) roundNormalizedWave();
+    roundNormalizedWave();
+    if constexpr (variable && Member == IngressMember::HopperBF16)
+    {
+        // Both waves borrow the same four tile widths. A single loop also
+        // keeps the paired reader in the text budget alongside native Wo.
+        // Only query maps use a separate paired descriptor; normalized pairs
+        // continue to use their original wide descriptor.
+#pragma unroll 1
+        for (unsigned phase = 1; phase < 3; ++phase)
+        {
+            const auto view = phase == 1 ? GeneralWaveView(a.normalized) : GeneralWaveView(a.query);
+            const auto *weights = phase == 1 ? maps.normalized : maps.query;
+            const auto *paired = phase == 1 ? nullptr : maps.pairedQuery;
+            projectWave<Member>(view, maps.a[phase], weights, rows, ring, ready, a.bank, grid, tables, paired);
+            grid.sync();
+            if (phase == 1)
+            {
+                finishIngressBottleneckAndRaw(a, rows, *reinterpret_cast<cuda_detail::HeadNormRopeTileScratch *>(alignedStorage));
+                grid.sync();
+                producePlane(a.query.input, maps.activation, rows, live, a.query.reduction);
+                joinSplit(grid);
+            }
+        }
+        finishVariableHeads<Member, Region>(a, rows, alignedStorage);
+        commit();
+        return;
+    }
     projectWave<Member>(a.normalized,maps.a[1],maps.normalized,rows,ring,ready,a.bank,grid,tables);
     grid.sync();
 
     auto &head=*reinterpret_cast<cuda_detail::HeadNormRopeTileScratch *>(alignedStorage);
     finishIngressBottleneckAndRaw(a,rows,head);
     grid.sync();
-    // No rounded query-bottleneck image is consumed if the only role is FP32 Q-B.
-    const auto roundQueryWave = [&] {
+    if constexpr (PackedQuery)
+    {
+        static_assert(Member == IngressMember::HopperBF16);
+        // E4M3 query wave; the main heads are finished by their tiles.
+        const auto &main = a.query.projections[0];
+        if (a.query.count > 2u || a.query.reduction % 128u || a.query.reduction / 128u > query8::kMaxBlocks ||
+            (a.query.reduction & (a.query.reduction - 1u)) || (a.query.reduction / K) % 4u ||
+            a.queryOwner != QueryFinishOwner::CountedWarp || a.queryFinish.headDim != 512 ||
+            a.queryFinish.rope.ropeDim != 64 || main.output != a.queryFinish.data ||
+            main.columns != static_cast<unsigned>(a.queryFinish.heads) * 512u) cuda_detail::invalidDeviceState();
+        query8::quantizePlane(a.query.input, reinterpret_cast<std::uint8_t *>(maps.activation), rows, live, a.query.reduction);
+        joinSplit(grid);
+        query8::open(ready);
+        {
+            const unsigned heads = static_cast<unsigned>(a.queryFinish.heads);
+#pragma unroll 1
+            for (unsigned task = blockIdx.x; task < live / M * heads; task += gridDim.x)
+                query8::head(a, maps, rows, task / heads * M, task % heads, alignedStorage, ready);
+        }
+        if constexpr (Region != IngressRegion::JoinedUnindexed) if (a.query.count == 2u)
+        {
+            const unsigned panels = a.query.projections[1].columns / 256u;
+            if (a.indexFinish.heads != 64 || a.indexerArithmetic != IndexerArithmetic::HopperDirectQuery ||
+                a.indexFinish.headDim != 128 || a.query.projections[1].output != a.indexFinish.data ||
+                a.query.projections[1].columns != static_cast<unsigned>(a.indexFinish.heads) * 128u ||
+                a.query.projections[1].columns % 256u) cuda_detail::invalidDeviceState();
+            // TMA supports arbitrary row origins; grouping begins at the first competitive row,
+            // not the beginning of a padded chunk. The replicated suffix ends at the live row.
+            static_assert(M==ShortlistStripe::group);
+            // Only a joined scorer can prove that no external consumer
+            // will read the all-fit prefix of this private query image.
+            const auto stripe = [&] {
+                if constexpr (Region == IngressRegion::JoinedIndexed)
+                {
+                    const unsigned start = a.queryFinish.positions[0];
+                    return a.stripeDegree ? ShortlistStripe::make(a.stripeDegree, a.stripeRank,
+                        a.rows.physicalRows(), start, rows) : ShortlistStripe::localQueries(start, rows);
+                }
+                else return ShortlistStripe{0, 0, 0, 0, 0, rows};
+            }();
+            const unsigned tasks = ingressUnits(stripe.local, M) * panels;
+            for (unsigned task = blockIdx.x; task < tasks; task += gridDim.x) {
+                const unsigned row=task / panels * M;
+                query8::indexTile(a, maps, rows, stripe.query(row), task % panels * 256u, alignedStorage, ready);
+            }
+        }
+        query8::close(ready);
+        grid.sync();
+        // the wave published the finished index heads; a layer without an index projection has none.
+        if (a.query.count != 2u && a.indexFinish.heads) cuda_detail::invalidDeviceState();
+    }
+    else
+    {
         producePlane(a.query.input,maps.activation,rows,live,a.query.reduction);
         joinSplit(grid);
-    };
-    if constexpr (Member == IngressMember::HopperBF16) roundQueryWave();
-    else if (usesBF16(a.query)) roundQueryWave();
-    projectWave<Member>(a.query,maps.a[2],maps.query,rows,ring,ready,a.bank,grid,tables,maps.pairedQuery);
-    grid.sync();
-    if constexpr (Member == IngressMember::HopperBF16)
-    {
-        // This geometry owns exactly sixteen source words per warp lane.
-        if (a.queryOwner == QueryFinishOwner::CountedWarp && a.queryFinish.headDim == 512 &&
-            a.queryFinish.rope.ropeDim == 64)
+        projectWave<Member>(a.query,maps.a[2],maps.query,rows,ring,ready,a.bank,grid,tables,maps.pairedQuery);
+        grid.sync();
+        if constexpr (Member == IngressMember::HopperBF16)
         {
-            constexpr auto warps = counted_query::kWarpsPerCTA;
-            const auto first = blockIdx.x * warps + threadIdx.x / 32u;
-            for (auto task = first; task < rows * static_cast<unsigned>(a.queryFinish.heads);
-                task += gridDim.x * warps)
-                counted_query::publishHead512Rotary64(a.queryFinish, task);
-            counted_index_query::publish(a.indexFinish, rows * static_cast<unsigned>(a.indexFinish.heads));
+            if (a.queryOwner == QueryFinishOwner::CountedWarp && a.queryFinish.headDim == 512 &&
+                a.queryFinish.rope.ropeDim == 64)
+            {
+                constexpr auto warps = counted_query::kWarpsPerCTA;
+                const auto first = blockIdx.x * warps + threadIdx.x / 32u;
+                for (auto task = first; task < rows * static_cast<unsigned>(a.queryFinish.heads);
+                    task += gridDim.x * warps)
+                    counted_query::publishHead512Rotary64(a.queryFinish, task);
+                // The joined K32 reader and this head finisher share one cold
+                // shape contract. Keeping larger unused Hadamard planes live here
+                // would spill into the following cooperative scoring phase.
+                if constexpr (Region == IngressRegion::JoinedIndexed)
+                {
+                    if (a.indexFinish.headDim != 128 || a.indexFinish.heads != 64 || a.indexerArithmetic != IndexerArithmetic::Exact)
+                        cuda_detail::invalidDeviceState();
+                    counted_index_query::publishHeads<128>(a.indexFinish, rows * 64u);
+                }
+                else if constexpr (Region == IngressRegion::Separate)
+                    counted_index_query::publish(a.indexFinish, rows * static_cast<unsigned>(a.indexFinish.heads),
+                        a.indexerArithmetic);
+            }
+            else if constexpr (Region == IngressRegion::Separate) finishIngressQueryHeads(a, rows, head);
+            else cuda_detail::invalidDeviceState();
         }
-        else finishIngressQueryHeads(a, rows, head);
     }
-    else finishIngressQueryHeads(a, rows, head);
-    auto *compact=reinterpret_cast<cuda_detail::CompressorIntervalScratch *>(alignedStorage);
-    commitPrefillCompactState<true>(a.compressedAttention,rows,grid,compact);
-    commitPrefillCompactState<true>(a.compressedIndexer,rows,grid,compact);
+    commit();
 }
 
+template<IngressMember Member, class Operands = HopperIngressMaps, bool PackedQuery = false>
+__global__ __launch_bounds__(Threads,Member == IngressMember::HopperBF16 ? 2 : 1) void countedAttentionIngressHopperKernel(
+    const __grid_constant__ PrefillIngressArgs a, unsigned resident, const __grid_constant__ Operands operands)
+{
+    extern __shared__ __align__(1024) unsigned char storage[];
+    countedIngressPhase<Member, Operands, PackedQuery>(a, resident, operands, storage);
+}
 } // namespace
 } // namespace llaminar2::deepseek4::cuda::ingress

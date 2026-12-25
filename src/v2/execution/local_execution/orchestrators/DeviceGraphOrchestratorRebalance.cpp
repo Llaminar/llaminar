@@ -3,6 +3,7 @@
  * @brief DeviceGraphOrchestrator method shard (13852..17630).
  */
 #include "DeviceGraphOrchestratorInternal.h"
+#include "models/deepseek4/DeepSeekV4MappedWidths.h"
 #include "models/CoreAttentionActivationLayout.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUGeneration.h"
@@ -532,7 +533,9 @@ namespace llaminar2
     std::optional<std::size_t> DeviceGraphOrchestrator::retainedExactPrefillCacheEntries() const
     {
         const auto placement = graph_builder_ ? graph_builder_->config().ngram_table_placement : nullptr;
-        if (!placement || !placement->fixedHeadPipeline() || !serving_graph_family_plan_)
+        const bool mapped = graph_builder_ && graph_builder_->config().deepseek_v4 &&
+            deepseek4::requiresExactMappedWidths(graph_builder_->config().moe.routed_expert_plan.get());
+        if ((!mapped && (!placement || !placement->fixedHeadPipeline())) || !serving_graph_family_plan_)
             return std::nullopt;
         return serving_graph_family_plan_->prefill_bucket_rows.size() + kExpertOverlayPrefillGraphIdentityReserve;
     }
@@ -1651,6 +1654,19 @@ namespace llaminar2
             // The CUDA pair shares the original serial family the same way.
             if (graph_family_policy != WorkspaceGraphFamilyPolicy::SerialDeviceFamilyLargestParticipant)
                 throw std::logic_error("DSpark CUDA workspace must seal before the original serial continuation executes");
+            if (!dspark_cuda_program_->built())
+            {
+                auto *const worker = getWorkerGPUContext(state_.device_id);
+                if (!worker) throw std::logic_error("DSpark CUDA graphs require the original device worker");
+                std::function<void(ComputeGraph &)> enclose;
+                if (dspark_cuda_cold_->members() > 1)
+                    enclose = [this](ComputeGraph &target) {
+                        std::string error;
+                        if (!encloseInMoEOverlayEpochTransaction(target, &error))
+                            throw std::logic_error("DeepSeek-V4 speculative target cannot read its expert placement: " + error);
+                    };
+                dspark_cuda_program_->build(worker->defaultStream(), enclose);
+            }
             hints.serial_family_max_compact_rows = dspark_cuda_program_->retainedRows();
             paired_participants = exact_serial_participants;
             dspark_cuda_program_->appendWorkspaceParticipants(paired_participants);

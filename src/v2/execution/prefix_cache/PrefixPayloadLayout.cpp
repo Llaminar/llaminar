@@ -41,7 +41,7 @@ namespace llaminar2
         return block_bytes;
     }
 
-    PrefixDSparkEndpointLayout::PrefixDSparkEndpointLayout(deepseek4::DeepSeekV4DSparkContextLayout geometry,
+    PrefixDrafterEndpointLayout::PrefixDrafterEndpointLayout(deepseek4::DeepSeekV4DrafterContextLayout geometry,
         int context_capacity, int frontier)
         : geometry_(std::move(geometry)), context_capacity_(context_capacity), frontier_(frontier)
     {
@@ -50,49 +50,49 @@ namespace llaminar2
             throw std::invalid_argument("DSpark prefix endpoint exceeds the original admitted context");
     }
 
-    PrefixDSparkEndpointLayout PrefixDSparkEndpointLayout::atFrontier(int frontier) const
+    PrefixDrafterEndpointLayout PrefixDrafterEndpointLayout::atFrontier(int frontier) const
     {
-        return PrefixDSparkEndpointLayout(geometry_, context_capacity_, frontier);
+        return PrefixDrafterEndpointLayout(geometry_, context_capacity_, frontier);
     }
 
-    std::size_t PrefixDSparkEndpointLayout::bytes() const
+    std::size_t PrefixDrafterEndpointLayout::bytes() const
     {
         return geometry_.endpoint(frontier_).totalBytes;
     }
 
-    bool PrefixDSparkEndpointLayout::compatibleGeometry(const PrefixDSparkEndpointLayout &other) const noexcept
+    bool PrefixDrafterEndpointLayout::compatibleGeometry(const PrefixDrafterEndpointLayout &other) const noexcept
     {
         return geometry_ == other.geometry_ && context_capacity_ == other.context_capacity_;
     }
 
-    size_t PrefixPayloadLayout::dsparkEndpointOffset() const
+    size_t PrefixPayloadLayout::drafterEndpointOffset() const
     {
         const auto blocks = addBytes(main_auxiliary.blockBytes(), mtp_auxiliary.blockBytes());
         return addBytes(addBytes(blocks, main_auxiliary.endpointBytes()), mtp_auxiliary.endpointBytes());
     }
 
-    size_t PrefixPayloadLayout::dsparkEndpointBytes() const
+    size_t PrefixPayloadLayout::drafterEndpointBytes() const
     {
-        if (!dspark_endpoint) return 0;
+        if (!drafter_endpoint) return 0;
         if (main_auxiliary.kind != CacheAuxiliaryStateKind::DeepSeekV4 || mtp_auxiliary.kind ||
             fa_layers != 0 || gdn_layers != 0 || mtp_layers != 0 || includes_mtp_state ||
             !(device.is_cpu() || device.is_cuda()))
             throw std::invalid_argument("DSpark prefix endpoint requires the original DeepSeek-V4 target-only cache structure");
-        return main_auxiliary.includes_endpoint ? dspark_endpoint->bytes() : 0;
+        return main_auxiliary.includes_endpoint ? drafter_endpoint->bytes() : 0;
     }
 
-    void PrefixPayloadLayout::projectDSparkEndpoint(int frontier, bool include_endpoint)
+    void PrefixPayloadLayout::projectDrafterEndpoint(int frontier, bool include_endpoint)
     {
-        if (!dspark_endpoint) return;
+        if (!drafter_endpoint) return;
         if (include_endpoint && frontier <= 0)
             throw std::invalid_argument("Paired prefix endpoint needs a positive original frontier");
-        dspark_endpoint = dspark_endpoint->atFrontier(include_endpoint ? frontier : 0);
+        drafter_endpoint = drafter_endpoint->atFrontier(include_endpoint ? frontier : 0);
         main_auxiliary.includes_endpoint = include_endpoint;
     }
 
     size_t PrefixPayloadLayout::modelAuxiliaryBytes() const
     {
-        return addBytes(dsparkEndpointOffset(), dsparkEndpointBytes());
+        return addBytes(drafterEndpointOffset(), drafterEndpointBytes());
     }
 
     void applyPrefixAuxiliaryLayout(PrefixPayloadLayout &layout, const IKVCache &main_cache,
@@ -126,7 +126,7 @@ namespace llaminar2
         const auto shifted=mtpShiftedBlockRange(first_token,token_count,layout.mtp_origin);
         layout.mtp_auxiliary = mtp_cache ? project(*mtp_cache,
             shifted.first,shifted.count,mtpShiftedPrefixRows(logical_prefix,layout.mtp_origin)) : PrefixAuxiliaryPayloadLayout{};
-        layout.projectDSparkEndpoint(logical_prefix, include_endpoint);
+        layout.projectDrafterEndpoint(logical_prefix, include_endpoint);
         (void)layout.modelAuxiliaryBytes();
     }
 
@@ -270,8 +270,8 @@ namespace llaminar2
 
     bool PrefixPayloadLayout::compatiblePayloadShape(const PrefixPayloadLayout &other) const
     {
-        return dspark_endpoint.has_value() == other.dspark_endpoint.has_value() &&
-               (!dspark_endpoint || dspark_endpoint->compatibleGeometry(*other.dspark_endpoint)) &&
+        return drafter_endpoint.has_value() == other.drafter_endpoint.has_value() &&
+               (!drafter_endpoint || drafter_endpoint->compatibleGeometry(*other.drafter_endpoint)) &&
                main_auxiliary.kind == other.main_auxiliary.kind &&
                mtp_auxiliary.kind == other.mtp_auxiliary.kind && block_size == other.block_size &&
                first_layer_index == other.first_layer_index && total_layers == other.total_layers &&
@@ -458,11 +458,11 @@ namespace llaminar2
         maximum.main_auxiliary = {CacheAuxiliaryStateKind::DeepSeekV4, geometry.maximumBlockBytes(base.block_size),
             geometry.maximumEndpointBytes(), true};
         maximum.mtp_auxiliary = {};
-        if (maximum.dspark_endpoint)
+        if (maximum.drafter_endpoint)
         {
-            if (maximum.dspark_endpoint->contextCapacity() != geometry.contextTokens)
+            if (maximum.drafter_endpoint->contextCapacity() != geometry.contextTokens)
                 throw std::invalid_argument("DSpark prefix capacity does not match the admitted target archive context");
-            maximum.dspark_endpoint = maximum.dspark_endpoint->largest();
+            maximum.drafter_endpoint = maximum.drafter_endpoint->largest();
         }
         (void)maximum.totalBytes();
         return maximum;

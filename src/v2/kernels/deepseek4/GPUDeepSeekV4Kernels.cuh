@@ -33,6 +33,7 @@
 #pragma once
 #include "DeepSeekV4Kernels.h"
 #include "CUDADeepSeekV4RowPrimitives.cuh"
+#include "CUDADeepSeekV4MixerWarps.cuh"
 #include "DeepSeekV4DSparkKernels.h"
 #include "DeepSeekV4Math.h"
 #include "DeepSeekV4PrefillDecodedKV.h"
@@ -235,7 +236,7 @@ static_assert(kDeepSeekV4IndexerScoreThreads == static_cast<int>(kThreads),
               "the indexer score grid helper assumes the shared CTA width");
 
 inline constexpr int kIndexerHeadTile = 16;                       ///< Heads per integer MMA (M).
-inline constexpr int kIndexerQueryPad = 16;                       ///< Bytes past headDim per staged query row.
+#include "DeepSeekV4IndexerIMMADevice.inc"
 inline constexpr int kIndexerDotStride = static_cast<int>(kThreads) + 8; ///< FP32 row stride of the head-tile dots.
 static_assert(kFP4BlockSize == 32, "one FP4 block is one warp-wide query staging step and one m16n8k32 reduction");
 
@@ -245,32 +246,6 @@ inline std::size_t indexerScoreSharedBytes(int heads, int headDim)
     const std::size_t rows = static_cast<std::size_t>((heads + kIndexerHeadTile - 1) / kIndexerHeadTile) * kIndexerHeadTile;
     return rows * static_cast<std::size_t>(headDim + kIndexerQueryPad) +
            rows * static_cast<std::size_t>(headDim / kFP4BlockSize) * sizeof(int);
-}
-
-/**
- * @brief Tensor-core D += A * B for one m16n8k32 signed int8 tile with int32 accumulation.
- * @details CUDA-only (sm_80+) PTX. Fragment ownership (g = lane / 4,
- * t = lane % 4): A rows g and g + 8, bytes 4t..4t + 3 (+ 16); B column g,
- * rows 4t..4t + 3 (+ 16); C rows g and g + 8, columns 2t and 2t + 1.
- */
-__device__ inline void mmaS8(int (&c)[4], const std::uint32_t (&a)[4], std::uint32_t b0, std::uint32_t b1)
-{
-    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
-        "{%0, %1, %2, %3};"
-        : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-}
-
-/**
- * @brief Four packed E2M1 nibbles (element j in bits 4j..4j + 3) as int8 qat::e2m1Twice values.
- * @details A byte permutation looks up the magnitudes {0, 1, 2, 3, 4, 6, 8, 12};
- * a second one spreads the sign bits into byte masks and (m ^ s) - s negates.
- */
-__device__ inline std::uint32_t e2m1TwiceX4(std::uint32_t nibbles)
-{
-    const std::uint32_t magnitude = __byte_perm(0x03020100u, 0x0C080604u, nibbles & 0x7777u);
-    const std::uint32_t sign = __byte_perm(0x0000FF00u, 0u, (nibbles >> 3) & 0x1111u);
-    return __vsub4(magnitude ^ sign, sign);
 }
 
 enum class IndexerBlockPublication { ExponentBasis, Binary32Scale };
@@ -332,13 +307,14 @@ struct alignas(16) IndexerDotScratch { float dots[kIndexerHeadTile][kIndexerDotS
  * 16 heads into its score in ascending head order (qat::indexerAccumulate),
  * so the score keeps the CPU's operation sequence exactly.
  */
-template <class IndexerArgs>
+template <bool Hopper = false, class IndexerArgs>
 __device__ __forceinline__ void scoreVisibleIndexerTile(const IndexerArgs &a, int r, int passRow,
     int visible, int first, int stride, std::uint8_t *indexerShared, IndexerDotScratch &bank,
     int poolStride = 0, int pendingBase = 0)
 {
     const int dim = a.format.headDim;
-    const int blocks = a.format.scaleCount();
+    // A Hopper head has four MMA issues, but only one scale, not four.
+    const int blocks = Hopper ? 4 : a.format.scaleCount();
     const int heads16 = (a.heads + kIndexerHeadTile - 1) / kIndexerHeadTile * kIndexerHeadTile;
     const int qStride = dim + kIndexerQueryPad;
     const int warp = static_cast<int>(threadIdx.x) / 32;
@@ -350,7 +326,13 @@ __device__ __forceinline__ void scoreVisibleIndexerTile(const IndexerArgs &a, in
 
     // Stage the row's query: one warp per (head, FP4 block), one value per lane.
     const float *q = a.query + static_cast<std::size_t>(r) * a.heads * dim;
-    stageIndexerIntegerQuery(q, a.heads, dim, blocks, heads16, qStride, qInt, basis);
+    if constexpr (Hopper)
+    {
+        for (int h = warp; h < 64; h += kWarps)
+            packHopperIndexerHead(q + 128 * h, reinterpret_cast<std::uint8_t *>(qInt + h * qStride),
+                reinterpret_cast<float *>(basis) + h);
+    }
+    else stageIndexerIntegerQuery(q, a.heads, dim, blocks, heads16, qStride, qInt, basis);
     __syncthreads();
 
     const float *w = a.weights + static_cast<std::size_t>(r) * a.heads;
@@ -384,6 +366,29 @@ __device__ __forceinline__ void scoreVisibleIndexerTile(const IndexerArgs &a, in
                                              *reinterpret_cast<const std::uint32_t *>(rowHi + off),
                                              *reinterpret_cast<const std::uint32_t *>(rowLo + off + 16),
                                              *reinterpret_cast<const std::uint32_t *>(rowHi + off + 16)};
+                if constexpr (Hopper)
+                {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+#pragma unroll
+                    for (int n = 0; n < 4; ++n)
+                    {
+                        const int key = tile + warp * 32 + n * 8 + g;
+                        std::uint32_t b0 = 0, b1 = 0;
+                        if (key < visible)
+                        {
+                            const auto *p = reinterpret_cast<const std::uint32_t *>(keyAt(key) + off);
+                            b0 = p[0]; b1 = p[4];
+                        }
+                        asm("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                            "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                            : "+f"(dot[n][0]), "+f"(dot[n][1]), "+f"(dot[n][2]), "+f"(dot[n][3])
+                            : "r"(af[0]), "r"(af[1]), "r"(af[2]), "r"(af[3]), "r"(b0), "r"(b1));
+                    }
+#else
+                    invalidDeviceState();
+#endif
+                    continue;
+                }
                 const int basisLo = basis[(h0 + g) * blocks + blk];
                 const int basisHi = basis[(h0 + g + 8) * blocks + blk];
 #pragma unroll
@@ -417,6 +422,19 @@ __device__ __forceinline__ void scoreVisibleIndexerTile(const IndexerArgs &a, in
             for (int n = 0; n < 4; ++n)
             {
                 const int col = warp * 32 + n * 8 + 2 * t;
+                if constexpr (Hopper)
+                {
+                    // Apply the power-of-two scales once, after the last ordered K32.
+                    const auto *scales = reinterpret_cast<const float *>(basis);
+#pragma unroll
+                    for (int j = 0; j < 2; ++j)
+                    {
+                        const int key = tile + col + j;
+                        const float k = key < visible ? *reinterpret_cast<const float *>(keyAt(key) + scaleOffset) : 0.f;
+                        dot[n][j] *= k * scales[h0 + g];
+                        dot[n][2 + j] *= k * scales[h0 + g + 8];
+                    }
+                }
                 *reinterpret_cast<float2 *>(&dots[g][col]) = make_float2(dot[n][0], dot[n][1]);
                 *reinterpret_cast<float2 *>(&dots[g + 8][col]) = make_float2(dot[n][2], dot[n][3]);
             }
@@ -638,8 +656,25 @@ struct alignas(16) SparsePartitionScratch
 
 /** @brief Checked tentative row and original frontier, resolved by the owning CTA. */
 struct VerifierSparseRow { int row, frontier, activeChunks; };
-inline constexpr int kSparseSplitTailStep = kAttentionSliceDims / 32;
-inline constexpr int kSparseSplitTailWords = (kAttentionSliceDims / 16 - kSparseSplitTailStep) * 4 * kThreads;
+inline constexpr int kSparseStagedWords = (kAttentionSliceDims / 16) * kAttentionSplitTerms * 4 * kThreads;
+
+/**
+ * @brief Whether a verifier thread reads one split query fragment from shared memory instead of a register.
+ * @details On most targets this is the last term of the upper steps. The attention tile of SM80 needs nearly every register
+ * by itself, so there the joined verifier grid stages all fragments. One block fills an SM either way.
+ */
+__host__ __device__ constexpr bool sparseFragmentStaged([[maybe_unused]] int step, [[maybe_unused]] int term)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
+    return true;
+#else
+    return term == kAttentionSplitTerms - 1 && step >= kAttentionSliceDims / 32;
+#endif
+}
+
+/** @return Word of fragment @p i of one step and term in the staged bank of a block. */
+__host__ __device__ constexpr int sparseStagedWord(int step, int term, int i, int thread)
+{ return ((step * kAttentionSplitTerms + term) * 4 + i) * kThreads + thread; }
 
 /** @brief Fixed row and issued split count from the admitted resident decode invocation. */
 struct ResidentSparseDecodeRow
@@ -695,7 +730,13 @@ __device__ __forceinline__ void stageSpreadPackedKeys(const Args &a, int positio
     }
 }
 
-template<bool Compact, bool ResidentSelected = false, bool Spread = false, class Row, class Args>
+/** @brief The joined SM80 program lends one score row to the key gather.
+ * Other programs exchange slot numbers within each warp. Neither schedule
+ * changes the key order, the BF16 splits or the online reduction tree. */
+enum class SparseSlotExchange { Warp, ScoreRow };
+
+template<bool Compact, bool ResidentSelected = false, bool Spread = false,
+    SparseSlotExchange Exchange = SparseSlotExchange::Warp, class Row, class Args>
 __device__ __forceinline__ void publishSparseAttentionPartition(const Args &a, Row row, int group,
     int chunkIndex, SparsePartitionScratch &scratch, std::uint32_t *tail = nullptr,
     const std::uint32_t *staged = nullptr)
@@ -703,6 +744,8 @@ __device__ __forceinline__ void publishSparseAttentionPartition(const Args &a, R
     constexpr bool fixed = std::is_same_v<Row, ResidentSparseDecodeRow>;
     constexpr bool verifier = std::is_same_v<Row, VerifierSparseRow>;
     static_assert(fixed || verifier ? Compact : std::is_same_v<Row, int>);
+    constexpr bool sharedSlots = Exchange == SparseSlotExchange::ScoreRow;
+    static_assert(!sharedSlots || (fixed && !Spread && kAttentionScoreStride >= kAttentionKeyTile));
     int r = 0;
     int start;
     int live;
@@ -767,9 +810,9 @@ __device__ __forceinline__ void publishSparseAttentionPartition(const Args &a, R
             for (int k = 0; k < kAttentionSplitTerms; ++k)
             {
                 if constexpr (verifier)
-                    if (k == kAttentionSplitTerms - 1 && ks >= kSparseSplitTailStep)
+                    if (sparseFragmentStaged(ks, k))
                     {
-                        tail[((ks - kSparseSplitTailStep) * 4 + i) * kThreads + threadIdx.x] = terms[k];
+                        tail[sparseStagedWord(ks, k, i, static_cast<int>(threadIdx.x))] = terms[k];
                         continue;
                     }
                 qf[ks][k][i] = terms[k];
@@ -899,7 +942,15 @@ __device__ __forceinline__ void publishSparseAttentionPartition(const Args &a, R
         }
         // (1) Decode this warp's slice of the 16 keys; absent keys are zero so
         // P V never multiplies a stale value by a zero probability.
-        __syncwarp();
+        if constexpr (sharedSlots)
+        {
+            // The previous tile's softmax join retired all partial readers.
+            // Each warp computed the same signed slot. Publish it once for all
+            // slices, preserving even the INT_MIN/INT_MAX sentinel bit patterns.
+            if (threadIdx.x < kAttentionKeyTile) partial[0][0][lane] = __int_as_float(slot);
+            __syncthreads();
+        }
+        else __syncwarp();
         if (sliceActive)
         {
             if constexpr (Spread)
@@ -982,7 +1033,8 @@ __device__ __forceinline__ void publishSparseAttentionPartition(const Args &a, R
                     const void *keySource;
                     if constexpr (fixed)
                     {
-                        const int keySlot = __shfl_sync(0xffffffffu, slot, jj);
+                        const int keySlot = sharedSlots ? __float_as_int(partial[0][0][jj])
+                                                        : __shfl_sync(0xffffffffu, slot, jj);
                         keyKind = keySlot == INT_MIN ? 0 : keySlot == INT_MAX ? 1 : 2;
                         keySource = keyKind != 2 ? static_cast<const void *>(a.chunkKV) : keySlot < 0
                             ? a.rawRing + static_cast<std::size_t>(~keySlot) * entryBytes
@@ -1018,7 +1070,8 @@ __device__ __forceinline__ void publishSparseAttentionPartition(const Args &a, R
                 }
             }
         }
-        __syncwarp();
+        if constexpr (sharedSlots) __syncthreads(); // Retire the shared slot image before QK writes.
+        else __syncwarp();
         // (2) Partial scores of this warp's slice: S_w[16 heads][16 keys].
         float s[kAttentionKeyTile / 8][4];
 #pragma unroll
@@ -1037,12 +1090,12 @@ __device__ __forceinline__ void publishSparseAttentionPartition(const Args &a, R
                     for (int k = 0; k < kAttentionSplitTerms; ++k)
                     {
                         if constexpr (verifier)
-                            if (k == kAttentionSplitTerms - 1 && ks >= kSparseSplitTailStep)
+                            if (sparseFragmentStaged(ks, k))
                             {
                                 std::uint32_t fragment[4];
 #pragma unroll
                                 for (int i = 0; i < 4; ++i)
-                                    fragment[i] = tail[((ks - kSparseSplitTailStep) * 4 + i) * kThreads + threadIdx.x];
+                                    fragment[i] = tail[sparseStagedWord(ks, k, i, static_cast<int>(threadIdx.x))];
                                 mmaBF16(s[nt], fragment, b0, b1);
                                 continue;
                             }
@@ -1322,6 +1375,12 @@ __global__ __launch_bounds__(kThreads) void groupedProjectionKernel(GroupedProje
     executeGroupedProjectionTile(a, static_cast<int>(blockIdx.x), r0, min(kProjectionRowTile, live - r0), inputTile);
 }
 
+/** @brief A one-group mixer over a few fixed rows: the same bits with one warp per (row, output). */
+__global__ __launch_bounds__(kThreads) void mixerWarpKernel(GroupedProjectionArgs a)
+{
+    publishMixerWarps(a, static_cast<unsigned>(a.extent.rows));
+}
+
 // --------------------------------------------------------------------------- routing
 __global__ __launch_bounds__(kThreads) void routeKernel(SqrtSoftplusRouteArgs a)
 {
@@ -1437,7 +1496,8 @@ public:
                 "headNormRope operands");
         require(a.quant == ActivationQuant::None ||
                     (a.quant == ActivationQuant::FP8NopeBF16Rope ? PackedKVEntryFormat{a.headDim, a.rope.ropeDim}.valid()
-                                                                 : PackedIndexerKeyFormat{a.headDim}.valid()),
+                    : a.quant == ActivationQuant::HadamardE4M3 ? a.headDim == 128
+                    : a.quant == ActivationQuant::HadamardFP4 && PackedIndexerKeyFormat{a.headDim}.valid()),
                 "headNormRope QAT geometry is not representable");
         headNormRopeKernel<<<grid(static_cast<std::size_t>(a.extent.rows) * a.heads, 1), kThreads, 0,
                              explicitStream(stream)>>>(a);
@@ -1456,7 +1516,7 @@ public:
         require(a.positions && a.kv && a.score && a.ape && a.stateKV && a.stateScore && a.gain && a.pool &&
                     g.headDim <= kMaxHeadDim,
                 "compressorPool operands");
-        require(g.stream == CompressedStream::Indexer ? PackedIndexerKeyFormat{g.headDim}.valid()
+        require(g.stream == CompressedStream::Indexer ? PackedIndexerKeyFormat{g.headDim, g.indexerStorage}.valid()
                     : PackedKVEntryFormat{g.headDim, g.ropeDim}.valid() && g.ropeDim == a.rope.ropeDim,
                 "compressorPool record geometry is not representable");
         compressorPoolKernel<<<grid(a.extent.rows, 1), kThreads, 0, explicitStream(stream)>>>(a);
@@ -1473,7 +1533,7 @@ public:
                     stateScore == a.stateScore && stateKV != stateScore && g.headDim > 0 &&
                     g.headDim <= kMaxHeadDim && (g.ratio == 4 || g.ratio == 128),
                 "single-row compressor commit requires the original FP32 carry aliases and position");
-        require(g.stream == CompressedStream::Indexer ? g.ratio == 4 && PackedIndexerKeyFormat{g.headDim}.valid()
+        require(g.stream == CompressedStream::Indexer ? g.ratio == 4 && PackedIndexerKeyFormat{g.headDim, g.indexerStorage}.valid()
                     : PackedKVEntryFormat{g.headDim, g.ropeDim}.valid() && g.ropeDim == a.rope.ropeDim,
                 "single-row compressor commit geometry is not representable");
         compressorCommitSingleRowKernel<<<1u, kThreads, 0, explicitStream(stream)>>>(a, stateKV, stateScore);
@@ -1490,7 +1550,7 @@ public:
     void indexerTopK(const IndexerTopKArgs &a, void *stream) const override
     {
         require(a.positions && a.query && a.weights && a.pool && a.selected && a.scores && a.topK > 0 &&
-                    a.scoreRows > 0 && a.poolRows > 0 && a.format.valid(),
+                    a.scoreRows > 0 && a.poolRows > 0 && a.format.valid() && !a.format.fp8(),
                 "indexerTopK operands (GPU requires bounded score scratch)");
         // The int8 query, its bases and the static head-tile dots share the
         // default (non-opt-in) shared-memory budget.
@@ -1541,6 +1601,13 @@ public:
         require(a.weight && a.input && a.output && (a.format != WeightFormat::Q8_0 || a.groupWidth % 32 == 0),
                 "groupedProjection operands");
         require(a.groups > 0 && a.rank > 0 && a.groupWidth > 0 && a.extent.rows > 0, "groupedProjection geometry");
+        // The tile shares each weight among 16 rows. Fewer rows of one group would leave the whole mixer to a block or two.
+        if (a.groups == 1 && !a.extent.liveRows && a.extent.rows <= kProjectionRowTile)
+        {
+            mixerWarpKernel<<<mixerWarpBlocks(a, static_cast<unsigned>(a.extent.rows)), kThreads, 0, explicitStream(stream)>>>(a);
+            checkLaunch("mixerProjection");
+            return;
+        }
         const dim3 tiles(grid(static_cast<std::size_t>(a.groups) *
                                   ((a.rank + kProjectionOutputsPerCTA - 1) / kProjectionOutputsPerCTA), 1),
                          grid(static_cast<std::size_t>(a.extent.rows), kProjectionRowTile));

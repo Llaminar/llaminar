@@ -35,6 +35,7 @@
  * python/reference/deepseek4.py (QAT on by default).
  */
 #pragma once
+#include "DeepSeekV4ShortlistStripe.cuh"
 
 #include "DeepSeekV4KVFormat.h"
 
@@ -152,7 +153,7 @@ inline constexpr int kMaxHeadDim = 512;
 enum class CompressedStream : std::uint8_t
 {
     Attention, ///< Main KV: FP8 nope + BF16 rope (PackedKVEntryFormat).
-    Indexer,   ///< Indexer keys: Hadamard + MXFP4 (PackedIndexerKeyFormat).
+    Indexer,   ///< Indexer keys: Hadamard + the admitted PackedIndexerKeyFormat.
 };
 
 /**
@@ -175,6 +176,7 @@ struct CompressorGeometry
     int poolRows = 0;       ///< Compressed pool capacity (max context / ratio).
     CompressedStream stream = CompressedStream::Attention; ///< Output record format.
     int ropeDim = 0;        ///< Rope channels of the record (Attention stream).
+    IndexerStorage indexerStorage = IndexerStorage::MXFP4; ///< Immutable for the entire pool lifetime.
     DSV4_HD bool overlap() const noexcept { return ratio == 4; }
     DSV4_HD int projectionWidth() const noexcept { return overlap() ? 2 * headDim : headDim; }
     DSV4_HD int stateRows() const noexcept { return 2 * ratio; }
@@ -182,7 +184,7 @@ struct CompressorGeometry
     DSV4_HD int entryBytes() const noexcept
     {
         return stream == CompressedStream::Attention ? PackedKVEntryFormat{headDim, ropeDim}.entryBytes()
-                                                     : PackedIndexerKeyFormat{headDim}.entryBytes();
+                                                     : PackedIndexerKeyFormat{headDim, indexerStorage}.entryBytes();
     }
 };
 
@@ -250,8 +252,8 @@ struct RawStoreArgs
  * head dot is qat::indexerDot (exact per 32-block). The min(topK, visible)
  * best blocks (score descending, ascending block id on exact ties) are
  * written as a set in ascending block order; remaining slots are -1.
- * GPU backends score at most @c scoreRows rows per pass into @c scores, so
- * scratch is bounded independently of the chunk size.
+ * A pass scores at most @c scoreRows rows into @c scores, so scratch is
+ * bounded independently of the chunk size.
  */
 struct IndexerTopKArgs
 {
@@ -267,9 +269,9 @@ struct IndexerTopKArgs
     const float *weights = nullptr;          ///< [rows, heads] head weights (weights_proj output).
     float weightScale = 1.0f;                ///< Multiplier on @c weights (headDim^-0.5 * heads^-0.5).
     const std::uint8_t *pool = nullptr;      ///< [poolRows, entryBytes] packed indexer keys.
-    float *scores = nullptr;                 ///< [scoreRows, poolRows] GPU scratch; on CPU an optional
-                                             ///< publication (requires scoreRows >= live rows).
-    std::int32_t *selected = nullptr;        ///< [rows, topK] selected block ids or -1.
+    float *scores = nullptr;                 ///< [scoreRows, poolRows] scratch; keeps every visible score of the last pass.
+    std::int32_t *selected = nullptr;        ///< Compact send and local suffix for striped CSA.
+    unsigned stripeDegree = 0, stripeRank = 0; ///< Joined peer exchange only; local selection owns every row.
 };
 
 /** @brief Threads per GPU indexer-score CTA; each thread scores one pool block per sweep. */
@@ -420,7 +422,7 @@ struct SparseAttentionArgs
     const float *chunkKV = nullptr;          ///< [rows, headDim] QAT kv of this chunk.
     const std::uint8_t *rawRing = nullptr;   ///< [window, entryBytes] packed earlier positions.
     const std::uint8_t *pool = nullptr;      ///< [poolRows, entryBytes] packed compressed kv (None: null).
-    const std::int32_t *selected = nullptr;  ///< [rows, topK] for Selected.
+    const std::int32_t *selected = nullptr;  ///< [rows, topK] for Selected. A negative slot holds no block and may stand anywhere.
     const float *sinks = nullptr;            ///< [heads] attention sink logits.
     float *output = nullptr;                 ///< [rows, heads, headDim] de-rotated output.
     /**
@@ -440,6 +442,8 @@ struct SparseAttentionArgs
      */
     const std::int32_t *tokens = nullptr;
     ImageSentinelIds imageIds;
+    unsigned stripeDegree = 0;
+    const std::int32_t *rankMajor = nullptr;
 };
 
 /**
@@ -531,14 +535,14 @@ public:
     /** @brief Pool completed blocks into the compressed pool. */
     virtual void compressorPool(const CompressorPoolArgs &args, void *stream) const = 0;
     /**
-     * @brief Publish a completed CUDA decode interval, then replace its one original carry row.
+     * @brief Publish a completed GPU decode interval, then replace its one original carry row.
      * @param args Original exact-row interval operands, including the read side of both carry aliases.
      * @param stateKV Writable original KV carry.
      * @param stateScore Writable original score carry.
-     * @param stream Explicit original CUDA stream.
+     * @param stream Explicit original GPU stream.
      */
     virtual void compressorCommitSingleRow(const CompressorPoolArgs &, float *, float *, void *) const
-    { throw std::logic_error("Single-row DeepSeek-V4 compressor commit requires CUDA"); }
+    { throw std::logic_error("Single-row DeepSeek-V4 compressor commit requires a GPU backend"); }
     /** @brief Store raw window rows in the ring. */
     virtual void rawStore(const RawStoreArgs &args, void *stream) const = 0;
     /** @brief Indexer scoring and top-k selection. */
@@ -561,7 +565,8 @@ public:
 std::unique_ptr<IDeepSeekV4Kernels> createCPUDeepSeekV4Kernels();
 /** @brief Construct the CUDA bundle outside captured execution. */
 std::unique_ptr<IDeepSeekV4Kernels> createCUDADeepSeekV4Kernels();
-
-/** @brief Diagnostic used whenever a ROCm participant is requested. */
-inline constexpr const char *kROCmUnimplemented = "DeepSeek V4: ROCm unimplemented";
+#ifdef HAVE_ROCM
+/** @brief Construct the HIP bundle outside captured execution. */
+std::unique_ptr<IDeepSeekV4Kernels> createROCmDeepSeekV4Kernels();
+#endif
 } // namespace llaminar2::deepseek4

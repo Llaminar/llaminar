@@ -128,6 +128,28 @@ namespace llaminar2
             int rank,
             OrdinaryTerminalProjectionCapacity terminal_projection = {});
 
+        /**
+         * @brief Name the first reason why a placement cannot run the model's bound drafter.
+         * @param config Explicit placement and serving policy.
+         * @param model Metadata with a drafter pair.
+         * @param world_size Execution ranks of the placement.
+         * @return nullopt if the drafter's method is implemented for the complete request.
+         */
+        [[nodiscard]] static std::optional<std::string> speculationUnsupported(
+            const OrchestrationConfig &config, const PlanningModelMetadata &model, int world_size);
+
+        /** @return Whether the request demands @p model's drafter, so that a placement without it is an error. */
+        [[nodiscard]] static bool speculationRequired(const OrchestrationConfig &config, const PlanningModelMetadata &model);
+
+        /** @brief What became of the model's drafter, for one log line or plan summary. */
+        struct SpeculationNote
+        {
+            bool used;        ///< False if an available drafter was left out without a request to do so.
+            std::string text; ///< Complete sentence without the model prefix.
+        };
+        /** @return The note, or nullopt without a drafter or with `--no-mtp`. */
+        [[nodiscard]] const std::optional<SpeculationNote> &speculationNote() const noexcept { return speculation_note_; }
+
         /** @return Configuration after hardware/authority/MTP normalization. */
         [[nodiscard]] const OrchestrationConfig &config() const noexcept { return config_; }
         /** @return Exact continuation or expert-participant plan for this rank. */
@@ -158,5 +180,6 @@ namespace llaminar2
         MoEExpertOverlayAuthorityPlanDisposition overlay_origin_;
         std::vector<ResolvedMoEPipelineStage> pipeline_stages_;
         std::optional<GlobalPPTopology> global_pipeline_;
+        std::optional<SpeculationNote> speculation_note_;
     };
 }

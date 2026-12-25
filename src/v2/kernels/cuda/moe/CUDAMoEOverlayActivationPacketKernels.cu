@@ -65,6 +65,67 @@ namespace
     constexpr unsigned int kSparseRoutePayloadBlocks = 256u;
 
 #if CUDART_VERSION >= 13000
+    /** @brief Bound the sparse publisher by actual GPU-owned slots. A fully
+     * CPU-routed or empty chunk still owes the begin/end epoch handshake. */
+    __global__ void selectCohortPayload(cudaGraphDeviceNode_t node, llaminar2::MoENodeLocalRoutePublishLaunch launch)
+    {
+        const int rows = *launch.counted_rows;
+        if (rows < 0 || static_cast<unsigned>(rows) > launch.live_route_slots / launch.counted_top_k) __trap();
+        const auto slots = static_cast<unsigned>(rows) * launch.counted_top_k;
+        unsigned blocks = 0;
+        for (std::size_t base = 0; base < slots && blocks < kSparseRoutePayloadBlocks; base += blockDim.x)
+        {
+            const auto slot = base + threadIdx.x;
+            blocks += __syncthreads_count(slot < slots && launch.domain_assignment.participant_ids[slot] >= 0);
+        }
+        if (!threadIdx.x)
+        {
+            if (blocks && cudaGraphKernelNodeSetGridDim(node, dim3(min(blocks, kSparseRoutePayloadBlocks))) != cudaSuccess)
+                __trap();
+            if (cudaGraphKernelNodeSetEnabled(node, blocks != 0u) != cudaSuccess) __trap();
+        }
+    }
+
+    /** @brief Assign CTAs by ordinal among GPU-owned slots, not by original
+     * index modulo grid width. A skewed ledger cannot leave a submitted CTA
+     * empty. Warp zero streams the ledger once per CTA, retaining its cursor
+     * between payloads. Each ballot has at most gridDim.x winners: the grid
+     * is either the complete count or the 256-block cap. Thus a CTA takes at
+     * most one winner per ballot without a separate compacted index buffer. */
+    __global__ void publishCountedCohortPayload(llaminar2::MoENodeLocalRoutePublishLaunch launch)
+    {
+        __shared__ unsigned selected;
+        const unsigned slots = static_cast<unsigned>(*launch.counted_rows) * launch.counted_top_k;
+        std::size_t base = 0;
+        unsigned ordinal = blockIdx.x;
+        llaminar2::moe_node_local_route_device::publishSparseRoutePayload(launch, [&]() {
+            __syncthreads(); // All readers have retired the previous index.
+            if (threadIdx.x < 32u)
+            {
+                unsigned result = launch.live_route_slots;
+                while (base < slots)
+                {
+                    const auto i = base + threadIdx.x;
+                    const unsigned mask = __ballot_sync(0xffffffffu,
+                        i < slots && launch.domain_assignment.participant_ids[i] >= 0);
+                    const unsigned count = __popc(mask);
+                    const bool take = ordinal < count;
+                    if (take)
+                    {
+                        result = static_cast<unsigned>(base) + __fns(mask, 0, ordinal + 1);
+                        ordinal += gridDim.x;
+                    }
+                    ordinal -= count;
+                    base += 32;
+                    if (take) break;
+                }
+                if (!threadIdx.x) selected = result;
+            }
+            __syncthreads();
+            return selected;
+        });
+    }
+
     /**
      * @brief Acquire the original CPU release and select its exact compact work.
      * @param node Final owner-local payload node, which stays disabled for empty and abort.
@@ -662,6 +723,32 @@ extern "C" bool cudaMoEOverlayPublishNodeLocalCanonicalRoutes(
         return false;
     }
     const auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
+    if (launch->counted_rows)
+    {
+#if CUDART_VERSION >= 13000
+        using namespace llaminar2::moe_node_local_route_device;
+        beginRoutePublishKernel<<<1u, 32u, 0u, cuda_stream>>>(*launch);
+        if (!launchAccepted()) return false;
+        auto args = *launch;
+        cudaGraphDeviceNode_t handle{};
+        void *select_args[]{&handle, &args};
+        void *payload_args[]{&args};
+        cudaKernelNodeParams control{}, payload{};
+        control.func = reinterpret_cast<void *>(selectCohortPayload);
+        control.gridDim = dim3(1);
+        control.blockDim = dim3(kThreads);
+        control.kernelParams = select_args;
+        payload.func = reinterpret_cast<void *>(publishCountedCohortPayload);
+        payload.gridDim = dim3(1);
+        payload.blockDim = dim3(kThreads);
+        payload.kernelParams = payload_args;
+        if (llaminar2::appendCUDADeferredKernelLaunch(cuda_stream, control, 2u, payload) != cudaSuccess) return false;
+        finishRoutePublishKernel<<<1u, 32u, 0u, cuda_stream>>>(*launch);
+        return launchAccepted();
+#else
+        return false;
+#endif
+    }
     if (launch->live_route_slots <= 32u)
     {
         llaminar2::moe_node_local_route_device::publishSingleRowSparseRouteKernel

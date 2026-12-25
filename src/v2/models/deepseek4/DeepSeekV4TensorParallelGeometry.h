@@ -2,11 +2,9 @@
  * @file DeepSeekV4TensorParallelGeometry.h
  * @brief Typed, group-aligned dense tensor-parallel partition of the DeepSeek-V4 attention block.
  *
- * This is the geometry layer of the planned DeepSeek-V4 dense TP (see the
- * bring-up plan, "Dense TP admission and design"). It is metadata-only and is
- * consumed by the native source loader and weight BOM. The single-dense-owner
- * contract still rejects multi-participant execution until the graph consumes
- * this partition and publishes its attention collective.
+ * Automatic and authored dense TP bind the same metadata-only partition.
+ * Admission, the native source loader, the weight BOM and the graph consume
+ * these intervals rather than dividing heads independently.
  *
  * Partition (N participants, H query heads, G grouped-output groups):
  *

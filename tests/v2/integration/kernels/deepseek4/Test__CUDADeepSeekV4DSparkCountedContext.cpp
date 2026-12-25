@@ -17,6 +17,7 @@
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -317,6 +318,75 @@ TEST(CUDADeepSeekV4DSparkCountedSuffixContract, PitchedQ8ProjectionsMatchFixedOr
 TEST(CUDADeepSeekV4DSparkCountedSuffixContract, FusedContextPublicationMatchesOriginalNormAndRingBytes)
 {
     verifyCountedSuffix<true>();
+}
+
+/**
+ * @test The counted BF16 projection against its chains computed on the host, for row counts on both sides of a row tile, an empty chunk and a
+ *       chunk larger than the window. Rows behind the live suffix keep their old contents, and a row has the same bits in every row count.
+ */
+TEST(CUDADeepSeekV4DSparkCountedSuffixContract, BF16ProjectionMatchesHostChainsForEveryLiveCount)
+{
+    using namespace deepseek4;
+    initializeCUDAHardwareMetadata();
+    check(cudaSetDevice(0));
+    constexpr int window = 24, capacity = 40, guard = 16;
+    constexpr float poison = -16384.f;
+    const auto random = [state = 0x9e3779b9u]() mutable { state ^= state << 13; state ^= state >> 17; state ^= state << 5; return state; };
+    for (const auto [n, k] : {std::pair{512, 4096}, std::pair{64, 12288}})
+    {
+        SCOPED_TRACE(::testing::Message() << "N=" << n << " K=" << k);
+        auto next = random;
+        std::vector<std::uint16_t> matrix(static_cast<std::size_t>(n) * k);
+        for (auto &w : matrix) w = static_cast<std::uint16_t>((next() & 0x807fu) | (117u + next() % 5u) << 7);
+        std::vector<float> rows(static_cast<std::size_t>(window) * k);
+        for (auto &v : rows) v = (static_cast<float>(next() % 65536u) - 32768.f) / 23170.f;
+        std::vector<float> expected(static_cast<std::size_t>(window) * n);
+        for (int r = 0; r < window; ++r)
+            for (int c = 0; c < n; ++c)
+            {
+                std::array<float, 32> lanes{};
+                for (int i = 0; i < k; ++i)
+                {
+                    float w;
+                    const std::uint32_t bits = std::uint32_t(matrix[static_cast<std::size_t>(c) * k + i]) << 16;
+                    std::memcpy(&w, &bits, sizeof(w));
+                    lanes[i % 32] = std::fma(rows[static_cast<std::size_t>(r) * k + i], w, lanes[i % 32]);
+                }
+                for (int distance = 16; distance; distance >>= 1)
+                    for (int l = 0; l < distance; ++l) lanes[l] += lanes[l + distance];
+                expected[static_cast<std::size_t>(r) * n + c] = lanes[0];
+            }
+        CapturedAttention owner;
+        const auto stream = owner.stream;
+        DeviceArray<std::uint16_t> weights(matrix.size());
+        DeviceArray<float> input(rows.size()), output(expected.size() + 2u * guard);
+        DeviceArray<std::int32_t> live(1);
+        weights.upload(matrix, stream);
+        input.upload(rows, stream);
+        const DSparkCommittedRows source{live.data(), capacity, window};
+        CUDAGraphCapture graph(stream, 0);
+        ASSERT_TRUE(graph.beginCapture());
+        recordCUDADeepSeekV4DSparkCommittedBF16(source, {{weights.data(), matrix.size()}, {input.data(), rows.size()}, {output.data() + guard, expected.size()}, n, k}, stream);
+        ASSERT_TRUE(graph.endCapture());
+        ASSERT_TRUE(graph.instantiate());
+        for (const int count : {6, 0, 1, 8, 9, 24, 40, 5})
+        {
+            SCOPED_TRACE(count);
+            const std::vector<float> before(expected.size() + 2u * guard, poison);
+            output.upload(before, stream);
+            live.upload({&count, 1}, stream);
+            ASSERT_TRUE(graph.launch());
+            std::vector<float> after(before.size());
+            output.download(after, stream);
+            check(cudaStreamSynchronize(stream));
+            auto wanted = before;
+            std::copy_n(expected.begin(), static_cast<std::size_t>(std::min(count, window)) * n, wanted.begin() + guard);
+            const auto [x, y] = std::mismatch(after.begin(), after.end(), wanted.begin());
+            EXPECT_TRUE(x == after.end()) << "cell " << (x - after.begin()) - guard << " is " << *x << ", expected " << *y;
+        }
+        EXPECT_THROW(recordCUDADeepSeekV4DSparkCommittedBF16(source, {{weights.data(), matrix.size()}, {input.data(), rows.size()},
+            {output.data() + guard, expected.size() - 1u}, n, k}, stream), std::invalid_argument);
+    }
 }
 
 /** @test The one-plane path accepts native finalized rows without interpreting them as split scratch. */

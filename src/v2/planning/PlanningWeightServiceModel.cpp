@@ -78,7 +78,7 @@ namespace llaminar2
         {
             if (tensor.layer_index >= layer_limit) continue;
             const auto role = inferWeightRole(tensor.name);
-            const auto kind = planningOrdinaryWeightKind(role);
+            const auto kind = planningOrdinaryWeightKind(role, tensor.name);
             if (isRoutedExpertRole(role))
             {
                 auto &triplet = layers[tensor.layer_index];

@@ -133,6 +133,7 @@ struct CUDAMappedOverlayReturnFoldGateDeclaration
     int top_k = 0;
     int d_model = 0;
     const std::int32_t *live_rows = nullptr;
+    bool slot_publication = false; ///< Publish raw participant sums in place, never a dense output.
     std::optional<CUDAMappedOverlayAbsorbedReturnLanes> return_lanes;
     std::vector<MoEOverlayTicketConsumeStage::Params> canonical_tickets;
     std::optional<MoECanonicalRouteReduceStage::Params> route_reduce;
@@ -142,7 +143,7 @@ struct CUDAMappedOverlayReturnFoldGateDeclaration
     std::string terminal_name;
 };
 
-class CUDAMappedOverlayReturnFoldGateStage final : public IComputeStage
+class CUDAMappedOverlayReturnFoldGateStage final : public IComputeStage, public ICUDANativeArrivalCaptureStage
 {
 public:
     explicit CUDAMappedOverlayReturnFoldGateStage(CUDAMappedOverlayReturnFoldGateDeclaration decl)
@@ -228,6 +229,7 @@ public:
     {
         return GraphLaunchPreparationPolicy::CaptureOnly;
     }
+    std::size_t cudaLiveArrivalSites() const noexcept override { return decl_.slot_publication && decl_.live_rows ? 1u : 0u; }
     bool isCollectiveStage() const override
     {
         return decl_.return_lanes.has_value() || decl_.direct_p2p_broadcast.has_value();
@@ -358,7 +360,7 @@ public:
                             .identity = "cuda_overlay_return_lane_valid",
                         });
                 }
-                if (decl_.route_reduce && decl_.top_k > 0 && lanes.size() <= 63u && !slot_remote_tag_storage_)
+                if (!decl_.slot_publication && decl_.route_reduce && decl_.top_k > 0 && lanes.size() <= 63u && !slot_remote_tag_storage_)
                 {
                     const std::size_t tag_bytes =
                         static_cast<std::size_t>(decl_.row_capacity) * static_cast<std::size_t>(decl_.top_k);
@@ -454,6 +456,8 @@ public:
             if (!validation_status_storage_->requireOutput(stream))
                 throw std::runtime_error("CUDAMappedOverlayReturnFoldGate validation storage not ready");
 
+            if (decl_.slot_publication)
+                inv.cohort_slot_sums = static_cast<float *>(rr.canonical_route_contributions->gpu_data_ptr());
             const bool raw_cohort =
                 (rr.node_local_route_ownership == MoENodeLocalRouteOwnership::ContinuationCohort);
             inv.prefolded_cohort_rows =
@@ -581,6 +585,7 @@ public:
         mix(static_cast<std::uint64_t>(decl_.return_lanes.has_value()));
         if (decl_.return_lanes)
             mix(static_cast<std::uint64_t>(decl_.return_lanes->lanes.size()));
+        mix(decl_.slot_publication);
         mix(static_cast<std::uint64_t>(decl_.canonical_tickets.size()));
         mix(static_cast<std::uint64_t>(decl_.route_reduce.has_value()));
         mix(static_cast<std::uint64_t>(decl_.shared_gate.has_value()));
@@ -596,6 +601,11 @@ public:
         }
         if (prepared_)
         {
+            mix(reinterpret_cast<std::uintptr_t>(inv_.cohort_slot_sums));
+            mix(reinterpret_cast<std::uintptr_t>(inv_.route_consume.domain_assignment.participant_ids));
+            mix(reinterpret_cast<std::uintptr_t>(inv_.route_consume.peers));
+            mix(reinterpret_cast<std::uintptr_t>(inv_.route_consume.validation_status));
+            mix(inv_.route_consume.root_participant); mix(inv_.route_consume.peer_count);
             mix(inv_.return_lane_count);
             mix(reinterpret_cast<std::uintptr_t>(inv_.return_lanes));
             mix(reinterpret_cast<std::uintptr_t>(inv_.slot_remote_tag));

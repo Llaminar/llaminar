@@ -475,6 +475,7 @@ namespace llaminar2
             // Tensor parallel config
             if (config.hasTensorParallelConfig())
             {
+                deepseek_v4_family_.store(config.deepseek_v4_family, std::memory_order_release);
                 tp_config_.store(config.tp_config, std::memory_order_release);
             }
 
@@ -1279,6 +1280,8 @@ namespace llaminar2
         IModelLoader &loader_;                                                      ///< Model loader (GGUF, mock, etc.)
         std::shared_ptr<IMPIContext> mpi_ctx_;                                      ///< MPI context (nullptr = single rank)
         std::shared_ptr<WeightPlacementMap> placement_map_;                         ///< Fine-grained placement decisions
+        /// Sealed alongside the TP assignment before parallel preparation begins.
+        std::atomic<deepseek4::CountedRoutedArithmetic> deepseek_v4_family_{deepseek4::kDefaultCountedRoutedArithmetic};
         std::atomic<std::shared_ptr<const TensorParallelConfig>> tp_config_;       ///< Published immutable TP assignment; readers retain one owner per operation.
         WeightDistributionStrategy strategy_;                                       ///< Distribution strategy
         WeightPrecision weight_precision_;                                          ///< How weights are loaded (NATIVE, CONVERT_TO_FP32, etc.)

@@ -64,16 +64,6 @@ struct DeepSeekV4CUDAVerifierPackRaw
     const float *currentKeys;      ///< [rows, headDim] untouched QAT projection results.
     std::uint8_t *pendingRaw;      ///< [rows, entryBytes] contiguous in verifier-input order.
 };
-
-/**
- * @brief Pack exact grouped QAT values into disjoint CUDA pending records.
- * @param args Sealed format, addresses and exact live rows of this retained child.
- * @param exactStream Owning CUDA stream; no default stream or synchronization.
- * @details Unlike an ordinary raw ring write, no position-based overwrite or
- * suffix selection is legal. Even a row outside the final window can be the
- * earlier state of a later same-transaction query or an accepted short prefix.
- */
-void runCUDADeepSeekV4VerifierPackRaw(const DeepSeekV4CUDAVerifierPackRaw &args, void *exactStream);
 #endif
 
 /**
@@ -108,18 +98,6 @@ struct DeepSeekV4CUDAVerifierSparseAttention
     const std::int32_t *selected; ///< CSA top-k IDs [rows,topK]; only the contiguous live prefix is valid.
     float *output;                ///< Distinct FP32 [rows, heads,D].
     float *partial;               ///< Distinct original serial split layout; inactive slots remain untouched.
-    std::int32_t *splitOffsets;   ///< Distinct transient device schedule [rows + 1]; terminal entry is live split count.
 };
-
-/**
- * @brief Record device-sized sparse verification into an owned native CUDA capture.
- * @param args Original immutable operands, actual verifier width and distinct preallocated outputs.
- * @param exactStream Non-null non-default stream of the owning capture edge.
- * @details A device producer publishes the compact split schedule and sets the
- * work node's actual CTA count before it can launch. The fixed-size original
- * combine follows that node; no host count, eager launch or capacity grid is
- * admitted. Each final graph import owns its own native update handle.
- */
-void runCUDADeepSeekV4VerifierSparseAttention(const DeepSeekV4CUDAVerifierSparseAttention &args, void *exactStream);
 
 } // namespace llaminar2::deepseek4

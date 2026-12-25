@@ -547,23 +547,21 @@ namespace llaminar2::moe_node_local_route_device
     /**
      * @brief Copy only this producer's original route slots into mapped pages.
      *
-     * A bounded block set walks route slots in a grid-stride loop.  This avoids
-     * launching tens of thousands of empty blocks when a participant owns only
-     * a small fraction of the selected experts.  One block owns each visited
-     * slot, all threads stripe the hidden width, and thread zero tags the slot
+     * The backend's block-uniform cursor returns original slot indices or
+     * live_route_slots to end the walk. One block owns each visited slot,
+     * all threads stripe the hidden width, and thread zero tags the slot
      * with the still-unpublished next epoch.
      */
-    static __global__ void publishSparseRoutePayloadKernel(
-        MoENodeLocalRoutePublishLaunch launch)
+    template<class NextSlot>
+    __device__ __forceinline__ void publishSparseRoutePayload(
+        const MoENodeLocalRoutePublishLaunch &launch, NextSlot nextSlot)
     {
         __shared__ std::uint32_t lane_ready;
         __shared__ std::uint64_t next_epoch;
         if (!launch.valid())
             return;
         bool epoch_acquired = false;
-        for (std::uint32_t slot = blockIdx.x;
-             slot < launch.live_route_slots;
-             slot += gridDim.x)
+        for (auto slot = nextSlot(); slot < launch.live_route_slots; slot = nextSlot())
         {
             if (!ownsRouteSlot(launch.ownership, routeParticipantForSlot(launch.domain_assignment, slot),
                                launch.lane.producer_participant))
@@ -642,6 +640,18 @@ namespace llaminar2::moe_node_local_route_device
          * fences are therefore both redundant and catastrophically expensive
          * over PCIe (hundreds of serialized flushes for one publication).
          */
+    }
+
+    /** @brief Original fixed-slot CUDA/HIP publication. Counted cohorts use
+     * an ordinal cursor over the live device-owned assignments instead. */
+    static __global__ void publishSparseRoutePayloadKernel(MoENodeLocalRoutePublishLaunch launch)
+    {
+        std::size_t next = blockIdx.x;
+        publishSparseRoutePayload(launch, [&]() {
+            const auto slot = next;
+            next += gridDim.x;
+            return slot < launch.live_route_slots ? static_cast<std::uint32_t>(slot) : launch.live_route_slots;
+        });
     }
 
     /** @brief Release the complete sparse payload as one monotonic epoch. */

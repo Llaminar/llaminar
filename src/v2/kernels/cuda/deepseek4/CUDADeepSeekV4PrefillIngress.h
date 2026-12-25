@@ -12,6 +12,9 @@
 #include "kernels/common/NativeCooperativeKernel.h"
 
 #include "CUDADeepSeekV4DecodeIngress.h"
+#include "CUDADeepSeekV4CountedHC.h"
+#include "kernels/deepseek4/DeepSeekV4ProjectionFP8Planes.h"
+#include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
 #include "kernels/common/DeviceRowRange.h"
 
@@ -24,11 +27,18 @@ namespace llaminar2::deepseek4::cuda
         DecodeIngressBinding operators; ///< Same physical roles; extent is the original prefill prefix, not M1.
         std::optional<IngressCompactStateBinding> compressedAttention;
         std::optional<IngressCompactStateBinding> compressedIndexer;
-        std::optional<HCWriteArgs> priorFFN; ///< Original reduced FFN publication at this ingress boundary.
+        std::optional<IngressFFN> priorFFN; ///< Original FFN publications at this ingress boundary.
+        std::optional<DSparkHCTape> priorTape; ///< DSpark mean of the completed FP32 trunk.
         /// Original projection family selected by the graph owner from the admitted topology.
         PrefillQueryArithmetic queryArithmetic = PrefillQueryArithmetic::OriginalFP32;
+        IndexerArithmetic indexerArithmetic = IndexerArithmetic::Exact; ///< Shared dense-TP shortlist contract.
+        bool fusedSparseQuery = false; ///< Main query consumer is the fused predecoded sparse owner (BF16 operand).
+        bool bf16Trunk = false; ///< forward-wide BF16 residual trunk.
+        QueryFP8Owners queryWeights{}; ///< Retained by the preparation stage, never passed to device code.
         std::span<std::uint16_t> splitPlanes; ///< Exact retained PMA bank for the Hopper dense TP member.
     };
+
+    class VerifierPreSumProgram;
 
     /** @brief Cold-prepared complete pre-attention CUDA prefill program. */
     class PrefillIngressProgram final
@@ -40,10 +50,12 @@ namespace llaminar2::deepseek4::cuda
          * @param device Original participant.
          * @param invocation Prepared original projections, fixed row extent and disjoint workspace.
          * @param workspaceGeneration Identity of the retained workspace.
-         * @return Cooperative program that produces projections only; bank stages own all cache writes.
+         * @param priorTape Optional DSpark mean of the trunk completed by the invocation's preceding FFN.
+         * @return Cooperative program that completes that FFN and produces projections; bank stages own all cache writes.
          */
         [[nodiscard]] static PrefillIngressProgram prepareExactProjections(DeviceId device,
-            const DecodeIngressBinding &invocation, std::uint64_t workspaceGeneration);
+            const DecodeIngressBinding &invocation, std::uint64_t workspaceGeneration,
+            const std::optional<DSparkHCTape> &priorTape = {});
 
         [[nodiscard]] static PrefillIngressProgram prepare(DeviceId device, const PrefillIngressBinding &invocation,
             std::uint64_t workspaceGeneration,
@@ -62,6 +74,7 @@ namespace llaminar2::deepseek4::cuda
         void record(void *stream, std::uint64_t workspaceGeneration) const;
     private:
         friend class DenseTPPrefillGridControl;
+        friend class VerifierPreSumProgram;
         struct Impl;
         /** @brief Validate the common operands and admit the selected compiled entry. */
         [[nodiscard]] static PrefillIngressProgram seal(DeviceId device, const PrefillIngressBinding &invocation,

@@ -27,13 +27,15 @@
 #include "WeightIdentity.h"
 #include "models/ModelCapabilities.h"
 #include "../models/qwen4exp/Qwen4ExpSidecarManifest.h"
-#include "models/deepseek4/DeepSeekV4DSparkManifest.h"
+#include "models/deepseek4/DeepSeekV4DrafterManifest.h"
 #include "../models/nemochonk/NemoChonkSidecarManifest.h"
 #include "utils/Sha256.h"
 #include "../tensors/Tensors.h"
 #include "../tensors/TensorFactory.h"
 #include "../utils/MPIContext.h"
+#include <algorithm>
 #include <array>
+#include <cctype>
 #include <cerrno>
 #include <cstring>
 #include <iostream>
@@ -1108,25 +1110,79 @@ namespace llaminar2
     // =============================================================================
 
     /** @brief Keeps duplicate block names in their original draft namespace for its entire lifetime. */
-    struct ModelLoader::DSparkSource
+    struct ModelLoader::DrafterSource
     {
+        DrafterOrigin origin;
         std::unique_ptr<ModelLoader> loader;
-        deepseek4::DeepSeekV4DSparkManifest manifest;
+        deepseek4::DeepSeekV4DrafterManifest manifest;
         std::string artifact_identity;
 
         /** @brief Authenticate the exact child directory and seal its ordered source revision at setup. */
-        DSparkSource(const ModelLoader &target, std::unique_ptr<ModelLoader> draft)
-            : loader(std::move(draft)), manifest(target.getModel(), loader->getModel())
+        DrafterSource(const ModelLoader &target, std::unique_ptr<ModelLoader> draft, DrafterOrigin source)
+            : origin(source), loader(std::move(draft)), manifest(target.getModel(), loader->getModel())
         {
+            const auto &record = loader->drafter_record_;
+            if (record && record->method != manifest.method())
+                throw std::invalid_argument("DeepSeek-V4 drafter manifest names method '" +
+                    std::string(drafterMethodName(record->method)) + "', its directory is '" +
+                    std::string(drafterMethodName(manifest.method())) + "'");
+            requireOriginalTarget(target);
             // Prefix identity uses the same source revision convention as the SSD
             // archive namespace. Do not query path revisions on later requests.
             const auto paths = target.artifactPaths();
             std::vector<std::filesystem::path> pair(paths.begin(), paths.end());
-            for (const auto &path : loader->artifactPaths()) pair.emplace_back(path);
+            if (origin == DrafterOrigin::External)
+                for (const auto &path : loader->artifactPaths()) pair.emplace_back(path);
             std::string error;
             const auto identity = sha256FileSetIdentityHex(pair, &error);
-            if (!identity) throw std::invalid_argument("DeepSeek-V4 DSpark source revision is unavailable: " + error);
+            if (!identity) throw std::invalid_argument("DeepSeek-V4 drafter source revision is unavailable: " + error);
             artifact_identity = *identity;
+        }
+
+    private:
+        /**
+         * @brief Reject a drafter trained against another checkpoint of the same shape.
+         * @details Equal geometry proves nothing: V4-Flash and Vision-Exp agree in every
+         * shape and in the tokenizer. The drafter borrows the target's embedding and head,
+         * so sampled rows of these tables identify the checkpoint it belongs to. A target
+         * whose tables are requantized cannot be compared by bits; then both files must
+         * not name different base models.
+         */
+        void requireOriginalTarget(const ModelLoader &target) const
+        {
+            const auto &record = loader->drafter_record_;
+            const std::array names{"token_embd.weight", "output.weight"};
+            const auto observed = target.sampledBF16Rows(names, DrafterArtifactManifest::kDigestRows);
+            const auto foreign = [](const std::string &why) {
+                return std::invalid_argument("DeepSeek-V4 drafter belongs to another target checkpoint: " + why);
+            };
+            if (observed && record)
+            {
+                if (sha256BytesHex(*observed) != record->targetRowsSha256)
+                    throw foreign("its source embedding/head rows differ from this target");
+                return;
+            }
+            // llama.cpp's MTP-only file repeats both tables instead of a digest.
+            if (const auto repeated = observed ? loader->sampledBF16Rows(names, DrafterArtifactManifest::kDigestRows) : std::nullopt)
+            {
+                if (*repeated != *observed) throw foreign("its repeated embedding/head rows differ from this target");
+                return;
+            }
+            const auto name = [](std::string url) {
+                while (!url.empty() && url.back() == '/') url.pop_back();
+                url.erase(0, url.rfind('/') == std::string::npos ? 0 : url.rfind('/') + 1);
+                std::ranges::transform(url, url.begin(), [](unsigned char c) { return std::tolower(c); });
+                return url;
+            };
+            const auto base = target.getModel().metadata.find("general.base_model.0.repo_url");
+            if (record && !record->sourceRepository.empty() && base != target.getModel().metadata.end())
+            {
+                if (name(record->sourceRepository) != name(base->second.asString()))
+                    throw foreign("it was exported from " + record->sourceRepository + ", the target from " + base->second.asString());
+                return;
+            }
+            LOG_WARN("[ModelLoader] The drafter carries no identity that can be compared with this target; only its "
+                     "geometry and token space were checked. Export it with scripts/deepseek4/export_drafter_gguf.py");
         }
     };
 
@@ -1169,14 +1225,14 @@ namespace llaminar2
         bool repack_q4_0)
     {
         std::lock_guard lock(source_mutex_);
-        if (!loaded_ || predictor_loader_ || dspark_source_ || tensor_sources_sealed_.load(std::memory_order_relaxed))
+        if (!loaded_ || predictor_loader_ || drafter_source_ || tensor_sources_sealed_.load(std::memory_order_relaxed))
             throw std::logic_error("Shared predictor binding requires one loaded, unbound, unmaterialized target");
         if (materialization != SharedPredictorMaterialization::Active && materialization != SharedPredictorMaterialization::Inactive)
             throw std::invalid_argument("Unknown shared predictor materialization policy");
-        const bool block_dspark = modelCapabilitiesOf(model_.architecture).predictor_pairing == ModelPredictorPairing::DSparkBlock;
+        const bool target_owned = modelCapabilitiesOf(model_.architecture).predictor_pairing == ModelPredictorPairing::TargetOwnedDrafter;
         auto candidate = std::make_unique<ModelLoader>(factory_);
         // Disabled DSpark authenticates metadata and keeps the file identity, not a payload mapping.
-        candidate->setUseMmap(use_mmap_ && (!block_dspark || materialization == SharedPredictorMaterialization::Active));
+        candidate->setUseMmap(use_mmap_ && (!target_owned || materialization == SharedPredictorMaterialization::Active));
         candidate->setSkipMmapCacheEviction(skip_mmap_cache_eviction_);
         candidate->setPayloadAccessPattern(payload_access_pattern_ == ModelPayloadAccessPattern::DenseCpuResident
             ? ModelPayloadAccessPattern::SparseSelection : payload_access_pattern_);
@@ -1191,16 +1247,16 @@ namespace llaminar2
             predictor_loader_ = std::move(candidate);
             return;
         }
-        if (block_dspark)
+        if (target_owned)
         {
-            // The Q4_0 lever rewrites Qwen's sidecar predictor manifest. A DSpark
-            // draft has no such manifest, so the request would be silently lost.
+            // The Q4_0 lever rewrites Qwen's sidecar predictor manifest. A V4
+            // drafter has no such manifest, so the request would be silently lost.
             if (repack_q4_0)
-                throw std::invalid_argument("Predictor Q4_0 repack does not apply to a DeepSeek-V4 DSpark draft");
+                throw std::invalid_argument("Predictor Q4_0 repack does not apply to a DeepSeek-V4 drafter");
             // V4 target and draft both contain blk.* roles. Never install the draft as a main
             // name-based source: even identical roles must resolve to their own file and context.
             candidate->sealTensorSources();
-            dspark_source_ = std::make_unique<DSparkSource>(*this, std::move(candidate));
+            drafter_source_ = std::make_unique<DrafterSource>(*this, std::move(candidate), DrafterOrigin::External);
         }
         else
         {
@@ -1229,7 +1285,65 @@ namespace llaminar2
         predictor_materialization_ = materialization;
         predictor_repack_q4_0_ = repack_q4_0;
         // Publish the completed pair only after both source ownership and policy are set.
-        if (block_dspark) tensor_sources_sealed_.store(true, std::memory_order_release);
+        if (target_owned) tensor_sources_sealed_.store(true, std::memory_order_release);
+    }
+
+    void ModelLoader::bindEmbeddedDrafter(SharedPredictorMaterialization materialization)
+    {
+        std::lock_guard lock(source_mutex_);
+        if (!loaded_ || !embedsDrafter() || predictor_loader_ || drafter_source_ ||
+            tensor_sources_sealed_.load(std::memory_order_relaxed))
+            throw std::logic_error("Embedded drafter binding requires one loaded, unbound, unmaterialized target that embeds a drafter");
+        auto candidate = std::make_unique<ModelLoader>(factory_);
+        candidate->setUseMmap(use_mmap_ && materialization == SharedPredictorMaterialization::Active);
+        candidate->setSkipMmapCacheEviction(skip_mmap_cache_eviction_);
+        candidate->setPayloadAccessPattern(payload_access_pattern_ == ModelPayloadAccessPattern::DenseCpuResident
+            ? ModelPayloadAccessPattern::SparseSelection : payload_access_pattern_);
+        candidate->directory_view_ = GGUFDirectoryView::EmbeddedDrafter;
+        candidate->loadModel(file_path_);
+        candidate->sealTensorSources();
+        drafter_source_ = std::make_unique<DrafterSource>(*this, std::move(candidate), DrafterOrigin::Embedded);
+        predictor_materialization_ = materialization;
+        tensor_sources_sealed_.store(true, std::memory_order_release);
+    }
+
+    void ModelLoader::bindRequestedDrafter(const std::optional<SharedPredictorGGUFSource> &external,
+        SharedPredictorMaterialization materialization, bool repack_q4_0)
+    {
+        if (external) bindSharedPredictor(*external, materialization, repack_q4_0);
+        else if (embedsDrafter()) bindEmbeddedDrafter(materialization);
+    }
+
+    std::optional<std::string> ModelLoader::sampledBF16Rows(std::span<const char *const> names, std::uint64_t rows) const
+    {
+        std::string bytes;
+        for (const auto *name : names)
+        {
+            const auto *info = model_.findTensor(name);
+            if (!info || info->dimensions.size() != 2 || info->dimensions[0] == 0 ||
+                (info->type != GGUFTensorType::BF16 && info->type != GGUFTensorType::F32))
+                return std::nullopt;
+            const auto count = info->dimensions[0], width = info->dimensions[1];
+            const auto cell = info->type == GGUFTensorType::BF16 ? sizeof(std::uint16_t) : sizeof(std::uint32_t);
+            std::ifstream file(info->split_idx == 0 ? file_path_ : model_.split_paths.at(info->split_idx), std::ios::binary);
+            std::vector<char> row(width * cell);
+            for (std::uint64_t i = 0; i < rows; ++i)
+            {
+                file.seekg(static_cast<std::streamoff>(getDataOffset(info) + info->offset + i * count / rows * row.size()));
+                if (!file.read(row.data(), static_cast<std::streamsize>(row.size())))
+                    throw std::runtime_error(std::string("Cannot read identity rows of ") + name);
+                // BF16 is the upper half of a little-endian F32. A set lower half is
+                // not a rounding difference to ignore: it is another checkpoint's value.
+                if (cell == sizeof(std::uint16_t)) bytes.append(row.begin(), row.end());
+                else
+                    for (std::uint64_t c = 0; c < width; ++c)
+                    {
+                        if (row[4 * c] != 0 || row[4 * c + 1] != 0) return std::string{};
+                        bytes.append({row[4 * c + 2], row[4 * c + 3]});
+                    }
+            }
+        }
+        return bytes;
     }
 
     std::shared_ptr<TensorBase> ModelLoader::maybeRepackQ8ToQ4_0(
@@ -1298,8 +1412,10 @@ namespace llaminar2
         bool repack_q4_0) const
     {
         std::lock_guard lock(source_mutex_);
-        const auto *retained = dspark_source_ ? dspark_source_->loader.get() : predictor_loader_.get();
-        if (bool(retained) != requested.has_value() || (retained && retained->file_path_ != requested->path()))
+        const auto *retained = drafter_source_ ? drafter_source_->loader.get() : predictor_loader_.get();
+        const bool embedded = drafter_source_ && drafter_source_->origin == DrafterOrigin::Embedded;
+        if (embedded ? requested.has_value()
+                     : bool(retained) != requested.has_value() || (retained && retained->file_path_ != requested->path()))
             throw std::invalid_argument("Preloaded ModelContext shared predictor source does not match --mtp-model");
         if (retained && predictor_materialization_ != materialization)
             throw std::invalid_argument("Preloaded ModelContext shared predictor materialization policy does not match active MTP");
@@ -1317,21 +1433,26 @@ namespace llaminar2
         return predictor_manifest_.get();
     }
 
-    const deepseek4::DeepSeekV4DSparkManifest *ModelLoader::dsparkManifest() const noexcept
+    const deepseek4::DeepSeekV4DrafterManifest *ModelLoader::drafterManifest() const noexcept
     {
-        return dspark_source_ ? &dspark_source_->manifest : nullptr;
+        return drafter_source_ ? &drafter_source_->manifest : nullptr;
     }
 
-    std::optional<std::string_view> ModelLoader::dsparkArtifactIdentity() const noexcept
+    std::optional<std::string_view> ModelLoader::drafterArtifactIdentity() const noexcept
     {
-        return dspark_source_ ? std::optional<std::string_view>{dspark_source_->artifact_identity} : std::nullopt;
+        return drafter_source_ ? std::optional<std::string_view>{drafter_source_->artifact_identity} : std::nullopt;
     }
 
-    ModelLoader &ModelLoader::requireActiveDSparkSource()
+    std::optional<DrafterOrigin> ModelLoader::drafterOrigin() const noexcept
     {
-        if (!dspark_source_ || predictor_materialization_ != SharedPredictorMaterialization::Active)
+        return drafter_source_ ? std::optional{drafter_source_->origin} : std::nullopt;
+    }
+
+    ModelLoader &ModelLoader::requireActiveDrafterSource()
+    {
+        if (!drafter_source_ || predictor_materialization_ != SharedPredictorMaterialization::Active)
             throw std::logic_error("DSpark preparation requires an active authenticated draft source");
-        return *dspark_source_->loader;
+        return *drafter_source_->loader;
     }
 
     const NemoChonkSidecarManifest *ModelLoader::nemoChonkPredictorManifest() const noexcept
@@ -1343,7 +1464,9 @@ namespace llaminar2
     {
         auto paths = model_.split_paths;
         if (paths.empty() && !file_path_.empty()) paths.push_back(file_path_);
-        if (const auto *source = dspark_source_ ? dspark_source_->loader.get() : predictor_loader_.get())
+        // An embedded drafter lives in the target's own files.
+        const bool embedded = drafter_source_ && drafter_source_->origin == DrafterOrigin::Embedded;
+        if (const auto *source = drafter_source_ ? drafter_source_->loader.get() : predictor_loader_.get(); source && !embedded)
         {
             const auto predictor_paths = source->artifactPaths();
             paths.insert(paths.end(), predictor_paths.begin(), predictor_paths.end());
@@ -1392,6 +1515,11 @@ namespace llaminar2
             throw std::runtime_error("[ModelLoader] Failed to parse GGUF tensor directory (corrupted): " + file_path);
         }
 
+        // One file may hold a target and its drafter. Select one directory
+        // before any architecture, layer count or tensor role is derived.
+        embeds_drafter_ = declaresEmbeddedDrafter(model_);
+        drafter_record_ = projectDrafterMetadata(model_, directory_view_);
+
         // Extract model hyperparameters from metadata
         extractModelMetadata();
 
@@ -1433,6 +1561,9 @@ namespace llaminar2
                 throw std::runtime_error("[ModelLoader] Failed to load split files for multi-part GGUF: " + file_path);
             }
         }
+        projectDrafterTensors(model_, directory_view_, drafter_record_, embeds_drafter_);
+        if (embedsDrafter() && modelCapabilitiesOf(model_.architecture).predictor_pairing != ModelPredictorPairing::TargetOwnedDrafter)
+            throw std::invalid_argument("[ModelLoader] Architecture '" + model_.architecture + "' does not support an embedded drafter directory");
         normalizeQwen4ExpFusedTensors(model_);
         normalizeNemoChonkGDPTensors(model_);
         model_.rebuildTensorIndex();

@@ -24,6 +24,8 @@
 #include "kernels/common/CountedIndexerOwnership.h"
 #include "kernels/cuda/deepseek4/CountedIndexerScoreLayout.h"
 #include "kernels/common/DeviceSwiGLUNumericalContract.h"
+#include "kernels/cpu/deepseek4/CPUPackedKeys.h"
+#include "kernels/cpu/deepseek4/CPUResidualStreams.h"
 #include "kernels/cpu/gemm/CPUProjectionQ8Publication.h"
 #include "tensors/TensorClasses.h"
 
@@ -33,6 +35,8 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <numeric>
+#include <omp.h>
 #include <random>
 #include <vector>
 
@@ -50,6 +54,25 @@ std::vector<float> randomVector(std::size_t n, unsigned seed, float scale = 1.0f
 }
 
 std::unique_ptr<IDeepSeekV4Kernels> kernels() { return createCPUDeepSeekV4Kernels(); }
+
+/** @brief A product that is rounded before anything is added. The volatile copy keeps the compiler from fusing a reference. */
+float rounded(float x, float y)
+{
+    volatile float product = x * y;
+    return product;
+}
+
+/** @brief Call @p body with every instruction set that this machine can run. */
+template <class Body>
+void forEachISA(Body body)
+{
+    for (const auto isa : {llaminar2::ISALevel::Scalar, llaminar2::ISALevel::AVX2, llaminar2::ISALevel::AVX512})
+        if (isa <= llaminar2::activeISALevel())
+        {
+            SCOPED_TRACE(::testing::Message() << "instruction set " << static_cast<int>(isa));
+            body(isa);
+        }
+}
 
 /** @brief Whole-sequence compressor (DeepSeek Compressor.forward at start_pos 0). */
 std::vector<float> referenceCompress(const std::vector<float> &kv, const std::vector<float> &score,
@@ -209,6 +232,49 @@ TEST(DeepSeekV4CPUKernels, HyperConnectionReadWriteMatchesDefinition)
             }
 }
 
+/** @brief Every element of a stream mix and a stream write has the bits of its own scalar chain, on every instruction set. */
+TEST(DeepSeekV4CPUKernels, ResidualStreamsRunTheScalarChainOfEveryElement)
+{
+    const auto same = [](const std::vector<float> &a, const std::vector<float> &b) {
+        return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+    };
+    for (const int count : {1, 2, 4, 5, cpu_streams::kMaxStreams})
+        for (const int hidden : {1, 7, 8, 16, 23, 31, 4096})
+        {
+            SCOPED_TRACE(::testing::Message() << count << " streams of " << hidden);
+            const auto cells = static_cast<std::size_t>(count) * hidden;
+            auto streams = randomVector(cells, 71), block = randomVector(hidden, 72), post = randomVector(count, 73),
+                 comb = randomVector(static_cast<std::size_t>(count) * count, 74), weights = randomVector(count, 75);
+            // Signed zeros and denormals must survive too: an element of negative zeros only stays negative.
+            for (int j = 0; j < count; ++j) streams[static_cast<std::size_t>(j) * hidden] = std::copysign(0.0f, -comb[j * count]);
+            block[0] = std::copysign(0.0f, -post[0]);
+            for (std::size_t i = hidden; i < cells; i += 11) streams[i] *= 1e-39f;
+            std::vector<float> mixed(hidden), written(cells);
+            for (int d = 0; d < hidden; ++d)
+            {
+                float sum = 0.0f;
+                for (int j = 0; j < count; ++j) sum = sum + rounded(weights[j], streams[static_cast<std::size_t>(j) * hidden + d]);
+                mixed[d] = sum;
+                for (int k = 0; k < count; ++k)
+                {
+                    sum = rounded(post[k], block[d]);
+                    for (int j = 0; j < count; ++j) sum = sum + rounded(comb[j * count + k], streams[static_cast<std::size_t>(j) * hidden + d]);
+                    written[static_cast<std::size_t>(k) * hidden + d] = sum;
+                }
+            }
+            EXPECT_TRUE(std::signbit(written[0])) << "the reference must contain a negative zero";
+            forEachISA([&](llaminar2::ISALevel isa) {
+                std::vector<float> out(hidden, 7.0f), apart(cells, 7.0f), inPlace(streams);
+                cpu_streams::mix(isa, streams.data(), count, hidden, weights.data(), out.data());
+                cpu_streams::write(isa, streams.data(), count, hidden, block.data(), post.data(), comb.data(), apart.data());
+                cpu_streams::write(isa, inPlace.data(), count, hidden, block.data(), post.data(), comb.data(), inPlace.data());
+                EXPECT_TRUE(same(out, mixed));
+                EXPECT_TRUE(same(apart, written));
+                EXPECT_TRUE(same(inPlace, written));
+            });
+        }
+}
+
 TEST(DeepSeekV4CPUKernels, CompressorChunkingMatchesWholeSequence)
 {
     // Blocks straddle chunk boundaries for every chunk size below, including
@@ -260,6 +326,197 @@ TEST(DeepSeekV4CPUKernels, CompressorChunkingMatchesWholeSequence)
         }
 }
 
+/** @brief The record decoder returns the exact value of every FP8 code at every finite scale, and of BF16 payloads. */
+TEST(DeepSeekV4CPUKernels, PackedKeyDecodeCoversEveryCodeAndScale)
+{
+    const PackedKVEntryFormat format{320, 64}; // 256 FP8 channels hold every code once.
+    std::mt19937 bits(81);
+    for (int exponent = 0; exponent < 255; ++exponent)
+    {
+        SCOPED_TRACE(::testing::Message() << "scale byte " << exponent);
+        std::vector<std::uint8_t> entry(format.entryBytes());
+        for (int code = 0; code < 256; ++code) entry[code] = static_cast<std::uint8_t>(code);
+        for (int b = 0; b < format.scaleCount(); ++b) entry[format.scaleOffset() + b] = static_cast<std::uint8_t>(exponent);
+        for (int c = 0; c < format.ropeDim; ++c)
+        {
+            const auto payload = qat::encodeBF16(std::ldexp(static_cast<float>(static_cast<int>(bits() % 512) - 256), static_cast<int>(bits() % 40) - 20));
+            entry[format.ropeOffset() + 2 * c] = static_cast<std::uint8_t>(payload);
+            entry[format.ropeOffset() + 2 * c + 1] = static_cast<std::uint8_t>(payload >> 8);
+        }
+        std::vector<float> expected(format.headDim);
+        for (int c = 0; c < format.headDim; ++c) expected[c] = qat::decodeKVChannel(format, entry.data(), c);
+        forEachISA([&](llaminar2::ISALevel isa) {
+            std::vector<float> decoded(format.headDim, 7.0f);
+            cpu_keys::decode(isa, format, entry.data(), decoded.data());
+            EXPECT_EQ(std::memcmp(decoded.data(), expected.data(), decoded.size() * sizeof(float)), 0);
+        });
+    }
+}
+
+/** @brief Tiles of keys and groups of heads leave every head with the bits of its own one-key loop. */
+TEST(DeepSeekV4CPUKernels, KeyTilesFoldEveryHeadInKeyOrder)
+{
+    constexpr float scale = 0.37f;
+    for (const int dim : {8, 40, 64, 200, kMaxHeadDim})
+        for (const int count : {1, 15, 16, 17, 47})
+            for (const int heads : {1, 2, 3, 7, cpu_keys::kTaskHeads})
+            {
+                SCOPED_TRACE(::testing::Message() << heads << " heads, " << count << " keys of " << dim);
+                const auto query = randomVector(static_cast<std::size_t>(heads) * dim, 91, 0.2f), sinks = randomVector(heads, 92, 3.0f);
+                auto keys = randomVector(static_cast<std::size_t>(count) * dim, 93);
+                for (std::size_t i = 0; i < keys.size(); i += 13) keys[i] *= i % 2 ? 0.0f : 1e-39f;
+                std::vector<float> expected(query.size());
+                for (int h = 0; h < heads; ++h)
+                {
+                    const float *q = query.data() + static_cast<std::size_t>(h) * dim;
+                    float *out = expected.data() + static_cast<std::size_t>(h) * dim;
+                    float maximum = sinks[h], denominator = 1.0f;
+                    for (int k = 0; k < count; ++k)
+                    {
+                        const float *key = keys.data() + static_cast<std::size_t>(k) * dim;
+                        float dot = 0.0f;
+                        for (int c = 0; c < dim; ++c) dot = dot + rounded(q[c], key[c]);
+                        const float logit = rounded(dot, scale), top = std::max(maximum, logit);
+                        const float keep = expf(maximum - top), weight = expf(logit - top);
+                        denominator = std::fma(denominator, keep, weight);
+                        for (int c = 0; c < dim; ++c) out[c] = std::fma(out[c], keep, rounded(weight, key[c]));
+                        maximum = top;
+                    }
+                    for (int c = 0; c < dim; ++c) out[c] = out[c] / denominator;
+                }
+                forEachISA([&](llaminar2::ISALevel isa) {
+                    std::vector<float> output(query.size(), 7.0f);
+                    // Every other key is handed over in the caller's buffer, as a packed one is.
+                    cpu_keys::attend(isa, query.data(), sinks.data(), heads, dim, scale, count, [&](int i, float *buffer) -> const float * {
+                        const float *key = keys.data() + static_cast<std::size_t>(i) * dim;
+                        return i % 2 ? std::copy_n(key, dim, buffer) - dim : key;
+                    }, output.data());
+                    EXPECT_EQ(std::memcmp(output.data(), expected.data(), output.size() * sizeof(float)), 0);
+                });
+            }
+}
+
+/** @brief A tile of index keys gets the score of the packed one-key dot, fused over the heads in ascending order. */
+TEST(DeepSeekV4CPUKernels, IndexTilesScoreLikeThePackedDot)
+{
+    constexpr float weightScale = 0.011f;
+    for (const int dim : {32, 64, 128, 256})
+        for (const int heads : {1, 2, 5, 64})
+        {
+            const PackedIndexerKeyFormat format{dim};
+            const auto weights = randomVector(heads, 95);
+            auto query = randomVector(static_cast<std::size_t>(heads) * dim, 96), values = randomVector(static_cast<std::size_t>(cpu_keys::kTileKeys) * dim, 97);
+            for (int h = 0; h < heads; ++h) qat::apply(ActivationQuant::HadamardFP4, query.data() + static_cast<std::size_t>(h) * dim, dim, 0);
+            std::vector<std::uint8_t> records(static_cast<std::size_t>(cpu_keys::kTileKeys) * format.entryBytes());
+            const std::uint8_t *entries[cpu_keys::kTileKeys];
+            std::vector<float> expected(cpu_keys::kTileKeys);
+            for (int k = 0; k < cpu_keys::kTileKeys; ++k)
+            {
+                auto *record = records.data() + static_cast<std::size_t>(k) * format.entryBytes();
+                qat::packIndexerKey(format, values.data() + static_cast<std::size_t>(k) * dim, record);
+                entries[k] = record;
+                for (int h = 0; h < heads; ++h)
+                    expected[k] = qat::indexerAccumulate(expected[k], qat::indexerDot(format, query.data() + static_cast<std::size_t>(h) * dim, record), weights[h], weightScale);
+            }
+            for (const int count : {1, 7, 8, 9, cpu_keys::kTileKeys})
+                forEachISA([&](llaminar2::ISALevel isa) {
+                    SCOPED_TRACE(::testing::Message() << count << " keys of " << dim << ", " << heads << " heads");
+                    cpu_keys::IndexTile tile;
+                    std::vector<float> scores(cpu_keys::kTileKeys, 7.0f);
+                    cpu_keys::gather(isa, format, entries, count, tile);
+                    cpu_keys::scores(isa, query.data(), weights.data(), heads, weightScale, dim, tile, count, scores.data());
+                    EXPECT_EQ(std::memcmp(scores.data(), expected.data(), count * sizeof(float)), 0);
+                    EXPECT_TRUE(std::all_of(scores.begin() + count, scores.end(), [](float x) { return x == 7.0f; }));
+                });
+        }
+}
+
+/** @brief Selections and scores equal a full sort, however the blocks are split and whoever owns the team. */
+TEST(DeepSeekV4CPUKernels, IndexSelectionDoesNotDependOnItsTasks)
+{
+    constexpr int heads = 3, dim = 128, ratio = 4, topK = 24, poolRows = 700;
+    const PackedIndexerKeyFormat format{dim};
+    // Every key occurs seven times, so ties decide most selections.
+    const auto values = randomVector(100 * dim, 98);
+    std::vector<std::uint8_t> pool(static_cast<std::size_t>(poolRows) * format.entryBytes());
+    for (int b = 0; b < poolRows; ++b)
+        qat::packIndexerKey(format, values.data() + static_cast<std::size_t>(b % 100) * dim, pool.data() + static_cast<std::size_t>(b) * format.entryBytes());
+    const int before = omp_get_max_threads();
+    for (const int rows : {1, 2, 5, 40})
+        for (const int start : {0, topK * ratio - 2, 1000, poolRows * ratio - 1})
+        {
+            SCOPED_TRACE(::testing::Message() << rows << " rows from " << start);
+            auto query = randomVector(static_cast<std::size_t>(rows) * heads * dim, 99);
+            const auto weights = randomVector(static_cast<std::size_t>(rows) * heads, 100);
+            for (int h = 0; h < rows * heads; ++h) qat::apply(ActivationQuant::HadamardFP4, query.data() + static_cast<std::size_t>(h) * dim, dim, 0);
+            std::vector<std::int32_t> positions(rows), expected(static_cast<std::size_t>(rows) * topK, -1);
+            std::iota(positions.begin(), positions.end(), start);
+            std::vector<float> expectedScores(static_cast<std::size_t>(rows) * poolRows, 7.0f);
+            for (int r = 0; r < rows; ++r)
+            {
+                const int visible = std::min((positions[r] + 1) / ratio, poolRows);
+                float *score = expectedScores.data() + static_cast<std::size_t>(r) * poolRows;
+                for (int b = 0; b < visible; ++b)
+                {
+                    score[b] = 0.0f;
+                    for (int h = 0; h < heads; ++h)
+                        score[b] = qat::indexerAccumulate(score[b], qat::indexerDot(format, query.data() + (static_cast<std::size_t>(r) * heads + h) * dim,
+                            pool.data() + static_cast<std::size_t>(b) * format.entryBytes()), weights[r * heads + h], 0.05f);
+                }
+                std::vector<std::int32_t> order(visible);
+                std::iota(order.begin(), order.end(), 0);
+                std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return score[a] > score[b]; });
+                order.resize(std::min(visible, topK));
+                std::sort(order.begin(), order.end());
+                std::copy(order.begin(), order.end(), expected.begin() + static_cast<std::ptrdiff_t>(r) * topK);
+            }
+            for (const int threads : {1, 3, 8})
+                for (const int scoreRows : {1, 3, rows})
+                    for (const bool inside : {false, true})
+                    {
+                        SCOPED_TRACE(::testing::Message() << threads << " threads, " << scoreRows << " rows per pass" << (inside ? ", inside a team" : ""));
+                        omp_set_num_threads(threads);
+                        std::vector<std::int32_t> selected(expected.size(), 77);
+                        std::vector<float> scores(static_cast<std::size_t>(scoreRows) * poolRows, 7.0f);
+                        const auto k = kernels();
+                        IndexerTopKArgs args{};
+                        args.extent = {rows, nullptr};
+                        args.heads = heads; args.format = format; args.ratio = ratio; args.topK = topK;
+                        args.poolRows = poolRows; args.scoreRows = scoreRows; args.weightScale = 0.05f;
+                        args.positions = positions.data(); args.query = query.data(); args.weights = weights.data(); args.pool = pool.data();
+                        args.scores = scores.data(); args.selected = selected.data();
+                        if (inside)
+                        {
+#pragma omp parallel
+                            k->indexerTopK(args, nullptr);
+                        }
+                        else k->indexerTopK(args, nullptr);
+                        EXPECT_EQ(selected, expected);
+                        // The scratch keeps the last pass. Nothing behind the visible blocks of its rows was ever written.
+                        for (int last = (rows - 1) / scoreRows * scoreRows, r = last; r < rows; ++r)
+                            EXPECT_EQ(std::memcmp(scores.data() + static_cast<std::size_t>(r - last) * poolRows,
+                                          expectedScores.data() + static_cast<std::size_t>(r) * poolRows, poolRows * sizeof(float)), 0);
+                    }
+        }
+    omp_set_num_threads(before);
+}
+
+/** @brief Work is split so that the busiest worker has the least to do. */
+TEST(DeepSeekV4CPUKernels, TasksKeepEveryWorkerBusy)
+{
+    const auto headsPerTask = [](int rows, int workers) { return cpu_keys::unitsPerTask(rows, 64, cpu_keys::kTaskHeads, 2, workers); };
+    EXPECT_EQ(headsPerTask(1, 32), 2);   // 32 tasks
+    EXPECT_EQ(headsPerTask(4, 32), 8);   // 32 tasks
+    EXPECT_EQ(headsPerTask(5, 32), 11);  // 30 tasks; ten heads would leave three of 35 for a second round
+    EXPECT_EQ(headsPerTask(512, 32), 16);
+    for (const int workers : {1, 3, 28, 64})
+        for (const int rows : {1, 2, 7, 100})
+        {
+            EXPECT_GE(headsPerTask(rows, workers), 1);
+            EXPECT_LE(headsPerTask(rows, workers), cpu_keys::kTaskHeads);
+        }
+}
+
 TEST(DeepSeekV4CPUKernels, IndexerSelectsBestVisibleBlocksWithStableTies)
 {
     const int heads = 2, dim = 32, poolRows = 6, topK = 3;
@@ -276,9 +533,10 @@ TEST(DeepSeekV4CPUKernels, IndexerSelectsBestVisibleBlocksWithStableTies)
     std::vector<float> weights{1.0f, 0.5f};
     std::vector<std::int32_t> pos{23};                // (23+1)/4 = 6 visible
     std::vector<std::int32_t> selected(topK);
+    std::vector<float> scores(poolRows);
     auto k = kernels();
     IndexerTopKArgs a{{1, nullptr}, heads, format, 4, topK, poolRows, 1, pos.data(), query.data(), weights.data(),
-                      1.0f, pool.data(), nullptr, selected.data()};
+                      1.0f, pool.data(), scores.data(), selected.data()};
     k->indexerTopK(a, nullptr);
     EXPECT_EQ(selected, (std::vector<std::int32_t>{1, 2, 5}));
     pos[0] = 6; // one visible block
@@ -347,6 +605,36 @@ TEST(DeepSeekV4CPUKernels, SparseAttentionChunkingMatchesDecode)
         const auto chunked = run(chunk);
         for (std::size_t i = 0; i < whole.size(); ++i) ASSERT_EQ(whole[i], chunked[i]) << "chunk " << chunk;
     }
+}
+
+/** @test An empty selection slot holds no block, wherever it stands: blocks behind it count, in slot order. */
+TEST(DeepSeekV4CPUKernels, SparseAttentionReadsBlocksBehindEmptySlots)
+{
+    constexpr int heads = 3, dim = 128, window = 4, blocks = 6, topK = 5, position = 4 * blocks;
+    const PackedKVEntryFormat format{dim, 64};
+    const RopePolicy rope = RopePolicy::make(64, 10000.0f, 0, 1.0f, 32.0f, 1.0f);
+    const auto q = randomVector(heads * dim, 60), values = randomVector(blocks * dim, 61), history = randomVector(window * dim, 63);
+    auto kv = randomVector(dim, 62);
+    qat::apply(ActivationQuant::FP8NopeBF16Rope, kv.data(), dim, 64);
+    const auto bytes = static_cast<std::size_t>(format.entryBytes());
+    std::vector<std::uint8_t> pool(blocks * bytes), ring(window * bytes);
+    for (int b = 0; b < blocks; ++b) qat::packKVEntry(format, &values[b * dim], &pool[b * bytes]);
+    for (int p = 0; p < window; ++p) qat::packKVEntry(format, &history[p * dim], &ring[p * bytes]);
+    const std::vector<float> sinks{0.3f, -0.4f, 0.1f};
+    const auto k = kernels();
+    const auto run = [&](const std::vector<std::int32_t> &selected, CompressedAccess access = CompressedAccess::Selected) {
+        const std::int32_t at = position;
+        std::vector<float> out(q.size());
+        k->sparseAttention({{1, nullptr}, heads, format, window, 4, topK, access, 1.0f / std::sqrt(float(dim)), rope,
+                            &at, q.data(), kv.data(), ring.data(), pool.data(), selected.data(), sinks.data(), out.data()}, nullptr);
+        return out;
+    };
+    const auto packed = run({4, 1, 3, -1, -1});
+    EXPECT_NE(packed, run({4, 1, -1, -1, -1})) << "the last block must matter";
+    for (const auto &selected : std::vector<std::vector<std::int32_t>>{{4, 1, -1, 3, -1}, {-1, 4, 1, -1, 3}, {-1, -1, 4, 1, 3}})
+        EXPECT_EQ(run(selected), packed);
+    const std::vector<std::int32_t> none(topK, -1);
+    EXPECT_EQ(run(none), run(none, CompressedAccess::None));
 }
 
 TEST(DeepSeekV4CPUKernels, ImageSpanExtentFollowsGetImageVisible)

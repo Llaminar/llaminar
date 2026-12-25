@@ -408,3 +408,5 @@ void llaminar2::deepseek4::runCUDADSparkDraftInput(const CUDADSparkDraftInput &a
     if (status != cudaSuccess)
         throw std::runtime_error(std::string("DSpark CUDA draft input: ") + cudaGetErrorString(status));
 }
+
+#include "CUDANextNInput.inc"

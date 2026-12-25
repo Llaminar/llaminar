@@ -272,10 +272,10 @@ namespace llaminar2
         DSPARK_VERIFY_PENDING_ATTN_SCORE, ///< Original tentative compressor score rows, with APE after publication.
         DSPARK_VERIFY_PENDING_IDX_KV, ///< Original tentative indexer compressor KV projection rows.
         DSPARK_VERIFY_PENDING_IDX_SCORE, ///< Original tentative indexer compressor score rows, with APE after publication.
-        DSPARK_VERIFY_WORK_OFFSETS, ///< One CUDA row-prefix schedule, reused across ordered indexer/attention phases.
         DSPARK_VERIFY_ATTN_PARTIALS, ///< CUDA serial-order split summaries, reused across layers.
         DSPARK_VERIFY_IDX_SCORES, ///< Indexer selection workspace, bounded to the selection heap on CPU.
         DSPARK_VERIFY_IDX_SELECTED, ///< Original block IDs in exact row order; no durable cache writes.
+        DSPARK_VERIFY_DECODE_ROWS, ///< Persistent memory of verifier rows that run as decode rows: replaced committed state, argument images, banks.
         DSPARK_CONTEXT_CAPTURE, ///< Surviving committed target HC rows.
         DSPARK_CONTEXT_PROJECTED, ///< Main-projection output reused by all draft stages.
         DSPARK_CONTEXT_LATENT, ///< Per-layer KV latent before packed-ring publication.
@@ -319,6 +319,14 @@ namespace llaminar2
         DSPARK_VERIFY_GREEDY_IDS, ///< Target winner IDs and disjoint argmax partials.
         DSPARK_VERIFY_GREEDY_VALUES, ///< Target winner scores and disjoint argmax partials.
         DSPARK_CUDA_CONTROL, ///< CUDA DSpark selector words, native predicates and admitted depth bands.
+        NEXTN_ROW_TOKENS, ///< Successor token of each committed or proposed NextN row.
+        NEXTN_ROW_POSITIONS, ///< Position of each NextN row; -1 before the first token.
+        NEXTN_EMBEDDING, ///< Target embeddings of these tokens.
+        NEXTN_JOINT, ///< Normalized [embedding | residual stream] inputs of the joint projection.
+        NEXTN_CONTEXT_TRUNK, ///< Joint projection output of committed rows.
+        NEXTN_CONTEXT_MIX, ///< HC mixing logits of committed rows.
+        NEXTN_CONTEXT_NORM, ///< Normalized attention input of committed rows.
+        NEXTN_PENDING_RAW, ///< Packed keys of the running proposal steps; never the committed ring.
 
         // NemoChonk (Mistral 5 Nano/Flash) persistent megakernel & auxiliary state buffers.
         NEMOCHONK_EMBEDDING_ROWS,       ///< H-wide vocabulary lookup before 3-stream wide-res expansion.
@@ -707,10 +715,10 @@ namespace llaminar2
         case BufferId::DSPARK_VERIFY_PENDING_ATTN_SCORE: return "DSPARK_VERIFY_PENDING_ATTN_SCORE";
         case BufferId::DSPARK_VERIFY_PENDING_IDX_KV: return "DSPARK_VERIFY_PENDING_IDX_KV";
         case BufferId::DSPARK_VERIFY_PENDING_IDX_SCORE: return "DSPARK_VERIFY_PENDING_IDX_SCORE";
-        case BufferId::DSPARK_VERIFY_WORK_OFFSETS: return "DSPARK_VERIFY_WORK_OFFSETS";
         case BufferId::DSPARK_VERIFY_ATTN_PARTIALS: return "DSPARK_VERIFY_ATTN_PARTIALS";
         case BufferId::DSPARK_VERIFY_IDX_SCORES: return "DSPARK_VERIFY_IDX_SCORES";
         case BufferId::DSPARK_VERIFY_IDX_SELECTED: return "DSPARK_VERIFY_IDX_SELECTED";
+        case BufferId::DSPARK_VERIFY_DECODE_ROWS: return "DSPARK_VERIFY_DECODE_ROWS";
         case BufferId::DSPARK_CONTEXT_CAPTURE: return "DSPARK_CONTEXT_CAPTURE";
         case BufferId::DSPARK_CONTEXT_PROJECTED: return "DSPARK_CONTEXT_PROJECTED";
         case BufferId::DSPARK_CONTEXT_LATENT: return "DSPARK_CONTEXT_LATENT";
@@ -754,6 +762,14 @@ namespace llaminar2
         case BufferId::DSPARK_VERIFY_GREEDY_IDS: return "DSPARK_VERIFY_GREEDY_IDS";
         case BufferId::DSPARK_VERIFY_GREEDY_VALUES: return "DSPARK_VERIFY_GREEDY_VALUES";
         case BufferId::DSPARK_CUDA_CONTROL: return "DSPARK_CUDA_CONTROL";
+        case BufferId::NEXTN_ROW_TOKENS: return "NEXTN_ROW_TOKENS";
+        case BufferId::NEXTN_ROW_POSITIONS: return "NEXTN_ROW_POSITIONS";
+        case BufferId::NEXTN_EMBEDDING: return "NEXTN_EMBEDDING";
+        case BufferId::NEXTN_JOINT: return "NEXTN_JOINT";
+        case BufferId::NEXTN_CONTEXT_TRUNK: return "NEXTN_CONTEXT_TRUNK";
+        case BufferId::NEXTN_CONTEXT_MIX: return "NEXTN_CONTEXT_MIX";
+        case BufferId::NEXTN_CONTEXT_NORM: return "NEXTN_CONTEXT_NORM";
+        case BufferId::NEXTN_PENDING_RAW: return "NEXTN_PENDING_RAW";
         case BufferId::NEMOCHONK_EMBEDDING_ROWS: return "NEMOCHONK_EMBEDDING_ROWS";
         case BufferId::NEMOCHONK_STREAMS: return "NEMOCHONK_STREAMS";
         case BufferId::NEMOCHONK_SHORTCUT: return "NEMOCHONK_SHORTCUT";

@@ -7,6 +7,7 @@ explicit checkpoint and original fixture.
 | File | Purpose |
 |---|---|
 | `make_tiny_checkpoint.py` | Writes a tiny random checkpoint in DeepSeek's original layout (FP8 e4m3 128x128 blocks + UE8M0 scales, MXFP4 routed experts, BF16/F32 small tensors, vision tower + aligner) with the real tokenizer, from the production `config.json`. |
+| `make_drafter_fixtures.sh` | Rebuilds every tiny target and drafter of the speculative decoding tests and checks them byte for byte. |
 | `slice_gguf_layers.py` | Writes a single-file GGUF holding the first N main layers of a (split) DeepSeek-V4 GGUF, keeping every kept tensor byte for byte; used to produce small runnable test models on hosts that cannot admit the full checkpoint. |
 
 ## Real CUDA image-prefix extension regression
@@ -78,17 +79,16 @@ only for `bid < vision_n_layers`.
 ## Tiny DSpark draft and CPU oracle
 
 DSpark weights are part of Vision-Exp's `mtp.0..2` checkpoint namespace.
-Generate the tiny pair from the same directory with llama.cpp revision
-[`15fcfc7357f8de73671d39e7d8c594e1beb3052d`](https://github.com/ggml-org/llama.cpp/tree/15fcfc7357f8de73671d39e7d8c594e1beb3052d).
-This pin accepts the native `*.scale` FP8 layout: the generic FP8 admission
-added in llama.cpp #28898 rejects that spelling before V4 dequantization.
-Do not rename the source tensors or disable that validation to export this fixture.
+`make_tiny_checkpoint.py --dspark` adds them to the tiny checkpoint; `--nextn` adds V4-Flash's learned layer instead.
+Convert the target with llama.cpp revision
+[`15fcfc7357f8de73671d39e7d8c594e1beb3052d`](https://github.com/ggml-org/llama.cpp/tree/15fcfc7357f8de73671d39e7d8c594e1beb3052d)
+(it accepts the native `*.scale` FP8 layout) and pack either drafter with `export_drafter_gguf.py`; see
+[the test fixtures](../../docs/v2/projects/2026-12/DEEPSEEK_V4_SPECULATIVE.md#tiny-fixtures).
 
 ```bash
 python scripts/deepseek4/make_tiny_checkpoint.py --dspark --ref <hf-dir> --out <tiny-hf>
 python <llama.cpp>/convert_hf_to_gguf.py <tiny-hf> --no-nextn --outfile target.gguf
-python <llama.cpp>/convert_hf_to_gguf.py <tiny-hf> --dspark \
-    --target-model-dir <tiny-hf> --outfile draft.gguf
+python scripts/deepseek4/export_drafter_gguf.py --source <tiny-hf> --target target.gguf --external dspark.gguf
 ```
 
 The `--dspark` generator option preserves the text and vision tensor draws.

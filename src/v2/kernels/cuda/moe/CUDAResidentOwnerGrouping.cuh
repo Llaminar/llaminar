@@ -25,7 +25,15 @@ namespace llaminar2
             AcquiredRuntimeOwner,
             AcquiredRuntimeOwnerWithHostedMembers, ///< Original nonlocal experts may have no homogeneous GPU owner.
             LocalIntermediateShard, ///< Original closed family authenticates the participant's source-native F interval.
+            MappedIntermediateShard, ///< Placement bank may instead name the external CPU cohort.
         };
+
+        /** @return Whether this program authenticates Down fragments, not complete experts. */
+        __host__ __device__ constexpr bool residentShard(ResidentWholeExpertOwnership owner)
+        {
+            return owner == ResidentWholeExpertOwnership::LocalIntermediateShard ||
+                   owner == ResidentWholeExpertOwnership::MappedIntermediateShard;
+        }
 
         /** @brief Original route planes, device placement authority and exact physical descriptor writes. */
         struct ResidentOwnerGrouping

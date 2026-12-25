@@ -4,7 +4,7 @@
  */
 
 #include "OrchestrationRunnerInternal.h"
-#include "models/deepseek4/DeepSeekV4DSparkBlockPlan.h"
+#include "models/deepseek4/DeepSeekV4SpeculativePlan.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
 #include <chrono>
@@ -428,7 +428,7 @@ namespace llaminar2
             mtp.depth_policy.mode != MTPDepthPolicyMode::Fixed;
         summary.mtp_request.depth_policy_mode =
             mtpDepthPolicyModeToString(mtp.depth_policy.mode);
-        if (const auto &block = plan_.dspark_block)
+        if (const auto &block = plan_.speculation)
         {
             summary.mtp_request.enabled = true;
             summary.mtp_request.min_depth = summary.mtp_request.max_depth = block->comparisons();
@@ -436,8 +436,13 @@ namespace llaminar2
             summary.mtp_request.stochastic_verify = !active_sampling_params_.is_greedy();
             summary.mtp_request.verify_mode = mtpVerifyModeToString(summary.mtp_request.stochastic_verify
                 ? MTPVerifyMode::SpeculativeSampling : MTPVerifyMode::Greedy);
-            summary.mtp_request.adaptive_depth_enabled = false;
-            summary.mtp_request.depth_policy_mode = mtpDepthPolicyModeToString(MTPDepthPolicyMode::Fixed);
+            summary.mtp_request.method = drafterMethodName(block->method());
+            summary.mtp_request.source = drafterOriginName(block->origin());
+            const bool fixed = block->depthPolicy() == deepseek4::SpeculativeDepthPolicy::Fixed;
+            if (!fixed) summary.mtp_request.min_depth = 0;
+            summary.mtp_request.adaptive_depth_enabled = !fixed;
+            summary.mtp_request.depth_policy_mode =
+                mtpDepthPolicyModeToString(fixed ? MTPDepthPolicyMode::Fixed : MTPDepthPolicyMode::Dynamic);
         }
         summary.mtp_request.depth_policy_updates = mtp_stats_.depth_policy_updates;
         if (device_generation_terminal_ledger_authoritative_)
@@ -522,7 +527,7 @@ namespace llaminar2
          * host state over the device owner.
          */
         const MTPRuntimeConfig mtp = activeMTPRequestConfig();
-        snapshot.mtp_config_enabled = mtp.enabled || static_cast<bool>(plan_.dspark_block);
+        snapshot.mtp_config_enabled = mtp.enabled || static_cast<bool>(plan_.speculation);
         snapshot.mtp_bypassed = mtp_bypassed_;
         snapshot.mtp_bypass_reason = mtp_bypass_reason_;
         snapshot.mtp_draft_steps = mtp_stats_.draft_steps;
@@ -1556,28 +1561,37 @@ namespace llaminar2
 
     bool OrchestrationRunner::hasAdmittedDSparkCPURequest() const noexcept
     {
-        if (!plan_.dspark_block) return false;
+        if (!plan_.speculation) return false;
         const auto *native = dynamic_cast<const DeviceGraphOrchestrator *>(runner_.get());
         return native && primaryDeviceId().is_cpu() && native->hasAdmittedDSparkCPURequest();
     }
 
     void OrchestrationRunner::requireDSparkRequestSampling(const SamplingParams &sampling) const
     {
-        if (!plan_.dspark_block || (!dspark_cpu_requirements_ && !dspark_cuda_requirements_))
+        if (!plan_.speculation || (!dspark_cpu_requirements_ && dspark_cuda_requirements_.empty()))
             throw std::logic_error("DeepSeek-V4 DSpark sampling requires the original admitted pair");
-        const int targetSupport = dspark_cpu_requirements_
-            ? dspark_cpu_requirements_->arena().targetSupport()
-            : std::clamp(sampling.top_k, 1, dspark_cuda_requirements_->weights().manifest().block().vocab);
+        // The CPU target applies the ordinary sampler's complete law.
+        if (dspark_cpu_requirements_)
+        {
+            if (!std::isfinite(sampling.temperature) || sampling.temperature < 0.f || sampling.top_k < 0 ||
+                !(sampling.top_p > 0.f && sampling.top_p <= 1.f) ||
+                (!sampling.is_greedy() && plan_.speculation->verification() != MTPVerifyMode::SpeculativeSampling))
+                throw std::invalid_argument("DeepSeek-V4 speculation: sampling parameters are invalid, or --mtp-verify-mode "
+                    "greedy excludes sampled requests");
+            return;
+        }
+        const int targetSupport = std::min(sampling_math::kMaxTopK, dspark_cuda_requirements_.front()->weights().manifest().block().vocab);
         if (!std::isfinite(sampling.temperature) || sampling.temperature < 0.f ||
             !(sampling.top_p > 0.f && sampling.top_p <= 1.f) || sampling.has_penalties() || sampling.top_k < 0 ||
-            (!sampling.is_greedy() && (plan_.dspark_block->verification() != MTPVerifyMode::SpeculativeSampling ||
+            (!sampling.is_greedy() && (plan_.speculation->verification() != MTPVerifyMode::SpeculativeSampling ||
                 sampling.top_k == 0 || sampling.top_k > targetSupport)))
-            throw std::invalid_argument("DeepSeek-V4 DSpark requires greedy or admitted compact top-k/top-p sampling without penalties");
+            throw std::invalid_argument("DeepSeek-V4 speculation on CUDA supports greedy or top-k (1 to " + std::to_string(targetSupport) +
+                ") / top-p sampling without penalties");
     }
 
     void OrchestrationRunner::setSamplingParams(const SamplingParams &params)
     {
-        if (plan_.dspark_block)
+        if (plan_.speculation)
         {
             if (hasAdmittedDSparkCPURequest())
                 throw std::invalid_argument("DeepSeek-V4 DSpark sampling policy can change only after request retirement");

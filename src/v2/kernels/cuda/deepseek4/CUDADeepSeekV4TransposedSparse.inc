@@ -1,0 +1,393 @@
+/** @file sw_sparse.inc
+ * @brief Transposed sparse attention: one CTA per query row, all 32 local heads, WGMMA in transposed form.
+ *
+ * The gathered BF16 key tile [64 keys][512 dims] is written once per tile in the SW128 layout. Read
+ * K-major it is the A operand of S^T = K Q^T (M = keys, N = heads, K = dims); read MN-major it is the
+ * A operand of O^T = V^T P^T (M = dims, N = heads, K = keys). Both views address identical bytes, so
+ * one gather serves QK and PV and each record is copied once per row instead of once per head group.
+ *
+ * Warpgroup 0 owns the scores, the online softmax and dims [0, 64*kScoreValueTiles); warpgroup 1 owns
+ * the remaining dims. Per 64-key tile the CTA joins three times: keys ready, P ready, keys retired.
+ *
+ * Arithmetic contract (unchanged operands, different association): Q and K/V are BF16, scores and
+ * outputs accumulate in FP32, P is rounded to BF16 for PV while the denominator keeps FP32 p, the
+ * softmax is seeded with the sink (m = sink, l = 1). Reduction trees are fixed.
+ *
+ * Each BF16 query occupies the leading half of its original FP32 head slot.
+ */
+namespace sw
+{
+using namespace cute;
+using E = cute::bfloat16_t;
+inline constexpr int kKeys = 64, kHeads = 32, kDim = 512, kNope = 448, kWG = 128, kThreads = 256;
+inline constexpr int kScoreValueTiles = 4; ///< Dim tiles accumulated by the score warpgroup.
+inline constexpr unsigned kKeyBytes = kKeys * kDim * 2u, kQBlockBytes = kHeads * 128u, kPBytes = kHeads * 128u;
+using KAtom = SM90::GMMA::Layout_K_SW128_Atom<E>;
+using MNAtom = SM90::GMMA::Layout_MN_SW128_Atom<E>;
+using KeysQK = decltype(tile_to_shape(KAtom{}, Shape<_64, _512>{}));
+using KeysPV = decltype(tile_to_shape(MNAtom{}, Shape<_512, _64>{}, Step<_2, _1>{}));
+using HeadTile = decltype(tile_to_shape(KAtom{}, Shape<_32, _64>{})); ///< B[head][64 of K]: one Q block or P.
+using QK = SM90::GMMA::MMA_64x32x16_F32BF16BF16_SS<SM90::GMMA::Major::K, SM90::GMMA::Major::K>;
+using PV = SM90::GMMA::MMA_64x32x16_F32BF16BF16_SS<SM90::GMMA::Major::MN, SM90::GMMA::Major::K>;
+
+/** @brief One query row. Key order is raw window first, then compressed. */
+struct Row
+{
+    const std::uint16_t *query;      ///< [32][512] BF16, 16-byte aligned.
+    const std::uint8_t *raw;         ///< rawCount contiguous decoded records of 1024 B.
+    const std::uint8_t *compressed;  ///< Decoded pool, 1024 B records.
+    const std::int32_t *selected;    ///< [total-rawCount] ids, or null for the identity.
+    const float *sinks;              ///< [32].
+    int rawCount, total, visible;
+    float scale;
+};
+
+/** @brief CTA-shared softmax state: the CTA has a 128-register budget, so nothing row-wide stays in registers. */
+struct State
+{
+    Row row;              ///< Written by thread 0 before the row's first join.
+    float peak[2][32];    ///< Running max per head; tile t reads [t&1] and writes [~t&1].
+    float sum[4][32];     ///< Running denominator per score warp and head.
+    float4 logits[4][128]; ///< Paired heads for two keys per vector.
+    float correction[32]; ///< exp(previous max - new max) of the current tile.
+    std::uint8_t valid[64];
+    std::uint16_t *dst[kHeads];
+};
+
+/** @brief CTA scratch. Every operand base is 1024-byte aligned so the SW128 XOR is base-relative. */
+struct Scratch
+{
+    std::uint8_t *keys;  ///< kKeyBytes.
+    std::uint8_t *qLow;  ///< Q blocks 0..3 (4 * kQBlockBytes).
+    std::uint8_t *qHigh; ///< Q blocks 4..7.
+    std::uint8_t *p;     ///< kPBytes.
+    State *state;
+    __device__ __forceinline__ std::uint8_t *q(int block) const { return block < 4 ? qLow + block * kQBlockBytes : qHigh + (block - 4) * kQBlockBytes; }
+};
+
+__device__ __forceinline__ unsigned shared32(const void *p) { return static_cast<unsigned>(__cvta_generic_to_shared(p)); }
+__device__ __forceinline__ void join(unsigned id) { asm volatile("bar.sync %0, 128;" :: "r"(id) : "memory"); }
+
+/** @brief Copy the row's BF16 queries into the eight K64 blocks; the first gather's wait retires them. */
+__device__ __forceinline__ void stageQuery(const Scratch &s)
+{
+    const auto *const query = reinterpret_cast<const std::uint8_t *>(s.state->row.query);
+#pragma unroll
+    for (unsigned j = 0; j < 8u; ++j)
+    {
+        const unsigned sector = cuda::pre_attention::thread() + 256u * j, h = sector / 64u, c = sector % 64u;
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::
+            "r"(shared32(s.q(static_cast<int>(c / 8u)) + h * 128u + (((c % 8u) ^ (h & 7u)) << 4u))), "l"(query + h * (kDim * sizeof(float)) + c * 16u) : "memory");
+    }
+}
+
+__device__ __forceinline__ unsigned swTid() {
+    unsigned t; asm volatile("mov.u32 %0, %%tid.x;" : "=r"(t)); return t;
+}
+/** @brief Issue one 64-key tile: four threads per key, sixteen 16-byte sectors each. */
+__device__ __forceinline__ void gather(const Scratch &s, int tile)
+{
+    const Row &row = s.state->row;
+    const unsigned gid = swTid(), key = gid / 4u, part = gid % 4u;
+    const int index = tile + static_cast<int>(key);
+    const std::uint8_t *source = nullptr;
+    if (index < row.rawCount) source = row.raw + std::size_t(index) * 1024u;
+    else if (index < row.total)
+    {
+        const int position = index - row.rawCount;
+        const int id = row.selected ? row.selected[position] : position;
+        if (id >= row.visible) invalidDeviceState();
+        if (id >= 0) source = row.compressed + std::size_t(id) * 1024u;
+    }
+    if (part == 0u) s.state->valid[key] = source != nullptr;
+    const unsigned dst = shared32(s.keys) + key * 128u; // 32-bit shared addresses: the CTA has a 128-register budget
+#pragma unroll
+    for (unsigned i = 0; i < 16u; ++i)
+    {
+        const unsigned sector = part + 4u * i, to = (sector / 8u) * 8192u + (((sector % 8u) ^ (key & 7u)) << 4u);
+        // An absent key must be +0: PV multiplies it by a zero probability.
+        if (source) asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst + to), "l"(source + sector * 16u) : "memory");
+        else *reinterpret_cast<uint4 *>(s.keys + key * 128u + to) = make_uint4(0u, 0u, 0u, 0u);
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+}
+
+/** @brief S^T[key][head] over all 512 dims. */
+template<class Fragment>
+__device__ __forceinline__ void score(const Scratch &s, unsigned lane, Fragment &acc)
+{
+    const auto mma = make_tiled_mma(QK{});
+    const auto thr = mma.get_slice(lane);
+    auto a = make_tensor(make_smem_ptr(reinterpret_cast<E *>(s.keys)), KeysQK{});
+    const auto fa = thr.make_fragment_A(thr.partition_A(a));
+    clear(acc);
+    warpgroup_fence_operand(acc);
+    warpgroup_arrive();
+#pragma unroll
+    for (int block = 0; block < 8; ++block)
+    {
+        auto b = make_tensor(make_smem_ptr(reinterpret_cast<E *>(s.q(block))), HeadTile{});
+        const auto fb = thr.make_fragment_B(thr.partition_B(b));
+#pragma unroll
+        for (int k = 0; k < 4; ++k) cute::gemm(mma, fa(_, _, 4 * block + k), fb(_, _, k), acc);
+    }
+    warpgroup_commit_batch();
+    warpgroup_wait<0>();
+    warpgroup_fence_operand(acc);
+}
+
+/** @brief O^T[dim][head] += V^T P^T for Count dim tiles starting at First, after the softmax rescale. */
+template<int First, int Count, class Fragment>
+__device__ __forceinline__ void value(const Scratch &s, unsigned lane, Fragment (&o)[Count])
+{
+    const auto mma = make_tiled_mma(PV{});
+    const auto thr = mma.get_slice(lane);
+    auto a = make_tensor(make_smem_ptr(reinterpret_cast<E *>(s.keys)), KeysPV{});
+    auto b = make_tensor(make_smem_ptr(reinterpret_cast<E *>(s.p)), HeadTile{});
+    const auto fa = thr.make_fragment_A(thr.partition_A(a));
+    const auto fb = thr.make_fragment_B(thr.partition_B(b));
+    const unsigned t0 = lane % 4u;
+#pragma unroll
+    for (int c = 0; c < 8; ++c)
+    {
+        const float f = s.state->correction[2u * t0 + (c & 1) + 8u * (c >> 1)];
+#pragma unroll
+        for (int m = 0; m < Count; ++m)
+        {
+            o[m]((c & 1) + 4 * (c >> 1)) *= f;
+            o[m]((c & 1) + 4 * (c >> 1) + 2) *= f;
+        }
+    }
+#pragma unroll
+    for (int m = 0; m < Count; ++m) warpgroup_fence_operand(o[m]);
+    warpgroup_arrive();
+#pragma unroll
+    for (int m = 0; m < Count; ++m)
+#pragma unroll
+        for (int k = 0; k < 4; ++k) cute::gemm(mma, fa(_, First + m, k), fb(_, _0{}, k), o[m]);
+    warpgroup_commit_batch();
+    warpgroup_wait<0>();
+#pragma unroll
+    for (int m = 0; m < Count; ++m) warpgroup_fence_operand(o[m]);
+}
+
+/** @brief normalize, de-rotate and store from the accumulators. Lane (warp, t0, t1) holds heads
+ * 2*t0 + (c&1) + 8*(c>>1) and dims 64*(First+m) + 16*warp + t1 + 8*v; the pair partner is lane ^ 4. */
+template<int First, int Count, class Fragment, class Frequency, class Store>
+__device__ __forceinline__ void publishDirect(const Scratch &s, unsigned lane, Fragment (&o)[Count], int position,
+    Frequency frequency, Store store)
+{
+    const unsigned warp = lane / 32u, t0 = lane % 4u, t1 = (lane % 32u) / 4u;
+    float cs[2] = {1.0f, 1.0f}, sn[2] = {0.0f, 0.0f};
+    if constexpr (64 * (First + Count - 1) >= kNope)
+    {
+#pragma unroll
+        for (int v = 0; v < 2; ++v)
+        {
+            const int d = 64 * (First + Count - 1) + 16 * static_cast<int>(warp) + static_cast<int>(t1 & ~1u) + 8 * v;
+            const float angle = static_cast<float>(position) * frequency((d - kNope) / 2);
+            cs[v] = cosf(angle);
+            sn[v] = -sinf(angle);
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < 8; ++c)
+    {
+        const int head = static_cast<int>(2u * t0) + (c & 1) + 8 * (c >> 1);
+        const float denom = (s.state->sum[0][head] + s.state->sum[1][head]) + (s.state->sum[2][head] + s.state->sum[3][head]);
+#pragma unroll
+        for (int m = 0; m < Count; ++m)
+#pragma unroll
+            for (int v = 0; v < 2; ++v)
+            {
+                const float mine = o[m]((c & 1) + 4 * (c >> 1) + 2 * v) / denom;
+                const float other = __shfl_xor_sync(0xffffffffu, mine, 4);
+                if (!(t1 & 1u))
+                {
+                    const int d = 64 * (First + m) + 16 * static_cast<int>(warp) + static_cast<int>(t1) + 8 * v;
+                    const float x0 = mine, x1 = other;
+                    if (64 * (First + m) >= kNope) store(head, d, make_float2(x0 * cs[v] - x1 * sn[v], x0 * sn[v] + x1 * cs[v]));
+                    else store(head, d, make_float2(x0, x1));
+                }
+            }
+    }
+}
+
+/** @brief Transpose the score fragment into four-head warp ownership. Each word contains a pair
+ * of heads for keys (k,k+8). The low three vector address bits permute all eight banks both
+ * across the writer's consecutive (k,t0) pairs and across the reader's consecutive k. */
+__device__ __forceinline__ unsigned scoreWord(unsigned k, unsigned t0)
+{
+    return 4u*k + (t0 ^ ((k >> 1u) & 3u));
+}
+
+template<class Fragment>
+__device__ __forceinline__ void shareScores(const Scratch &s, unsigned lane, const Fragment &acc)
+{
+    const unsigned i = scoreWord(lane/4u, lane%4u);
+#pragma unroll
+    for (int j=0;j<4;++j)
+        s.state->logits[j][i] = make_float4(acc(4*j),acc(4*j+1),acc(4*j+2),acc(4*j+3));
+}
+
+__device__ __forceinline__ void localSoftmax(const Scratch &s, unsigned parity)
+{
+    State &st = *s.state;
+    const unsigned sid=swTid(), w=sid/32u, k=sid%32u, t0=w%4u, key=16u*(k/8u)+k%8u;
+    const bool live0=st.valid[key], live1=st.valid[key+8u];
+    const float scale=st.row.scale;
+    const unsigned h0=16u*(w/4u)+2u*t0;
+    float a[4],b[4],peak[4],fold[4];
+#pragma unroll
+    for (int i=0;i<2;++i)
+    {
+        const float4 x=st.logits[2u*(w/4u)+i][scoreWord(k,t0)];
+        a[2*i]=live0 ? x.x*scale : -FLT_MAX;
+        a[2*i+1]=live0 ? x.y*scale : -FLT_MAX;
+        b[2*i]=live1 ? x.z*scale : -FLT_MAX;
+        b[2*i+1]=live1 ? x.w*scale : -FLT_MAX;
+    }
+#pragma unroll
+    for (int c=0;c<4;++c) peak[c]=fmaxf(a[c],b[c]);
+#pragma unroll
+    for (unsigned stride=1;stride<32;stride*=2)
+#pragma unroll
+        for (int c=0;c<4;++c) peak[c]=fmaxf(peak[c],__shfl_xor_sync(0xffffffffu,peak[c],stride));
+#pragma unroll
+    for (int c=0;c<4;++c)
+    {
+        const unsigned head=h0+(c&1)+8*(c>>1);
+        const float before=st.peak[parity][head], next=fmaxf(before,peak[c]);
+        const float p0=live0 ? expf(a[c]-next) : 0.f, p1=live1 ? expf(b[c]-next) : 0.f;
+        auto *const to=s.p+head*128u;
+        *reinterpret_cast<std::uint16_t *>(to+(((key>>3u)^(head&7u))<<4u)+(key&7u)*2u)=qat::encodeBF16(p0);
+        *reinterpret_cast<std::uint16_t *>(to+((((key>>3u)+1u)^(head&7u))<<4u)+(key&7u)*2u)=qat::encodeBF16(p1);
+        fold[c]=p0+p1;
+        peak[c]=expf(before-next);
+        if (k==0u) {st.peak[parity^1u][head]=next;st.correction[head]=peak[c];}
+    }
+#pragma unroll
+    for (unsigned stride=1;stride<8;stride*=2)
+#pragma unroll
+        for (int c=0;c<4;++c) fold[c]+=__shfl_xor_sync(0xffffffffu,fold[c],stride);
+    if (k%8u==0u)
+#pragma unroll
+        for (int c=0;c<4;++c)
+        {
+            const unsigned head=h0+(c&1)+8*(c>>1);
+            st.sum[k/8u][head]=st.sum[k/8u][head]*peak[c]+fold[c];
+        }
+}
+
+/** @brief Whole row for one warpgroup role. Both roles execute the same CTA joins. The caller has
+ * published State::row, seeded peak[0] with the sinks and sum with {1,0,0,0}, and joined the CTA. */
+template<bool Score, class Frequency, class Store>
+__device__ __forceinline__ void attend(const Scratch &s, unsigned lane, int position, Frequency frequency, Store store)
+{
+    constexpr int First = Score ? 0 : kScoreValueTiles, Count = Score ? kScoreValueTiles : 8 - kScoreValueTiles;
+    using OFragment = decltype(make_tensor<float>(Shape<_16>{})); // one 64-dim x 32-head C fragment
+    stageQuery(s); // Before any accumulator is live.
+    OFragment o[Count];
+#pragma unroll
+    for (int m = 0; m < Count; ++m) clear(o[m]);
+#pragma unroll 1
+    for (int tile = 0; tile < s.state->row.total; tile += kKeys)
+    {
+        gather(s, tile);
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+        __syncthreads();
+        if constexpr (Score)
+        {
+            auto acc = partition_fragment_C(make_tiled_mma(QK{}), Shape<_64, _32>{});
+            static_assert(size(acc) == 16);
+            score(s, lane, acc);
+            shareScores(s,swTid()%128u,acc);
+        }
+        __syncthreads();
+        localSoftmax(s, static_cast<unsigned>(tile / kKeys) & 1u);
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+        __syncthreads();
+        value<First, Count>(s, swTid()%128u, o);
+        __syncthreads();
+    }
+    publishDirect<First, Count>(s, swTid()%128u, o, position, frequency, store);
+    __syncthreads();
+}
+
+/** @brief Seed one row's shared state; every thread calls it, then the CTA joins. */
+__device__ __forceinline__ void begin(const Scratch &s, const Row &row)
+{
+    if (cuda::pre_attention::thread() == 0u) s.state->row = row;
+    if (cuda::pre_attention::thread() < 32u) s.state->peak[0][cuda::pre_attention::thread()] = row.sinks[cuda::pre_attention::thread()];
+    if (cuda::pre_attention::thread() < 128u) s.state->sum[cuda::pre_attention::thread() / 32u][cuda::pre_attention::thread() % 32u] = cuda::pre_attention::thread() < 32u ? 1.0f : 0.0f;
+    __syncthreads();
+}
+} // namespace sw
+
+/** @brief Engine binding of the transposed sparse body for the resident counted-TP prefill program. */
+template<bool Joined = false, class Publication>
+__device__ __forceinline__ void swSparseAttentionBody(const CountedPredecodedSparseArgs &a, Publication publish, unsigned char *aligned)
+{
+    constexpr int groups = 1; // One CTA owns all 32 heads of a live row.
+    if (a.heads != sw::kHeads || a.format.headDim != sw::kDim || a.rope.ropeDim != sw::kDim - sw::kNope || a.ratio <= 0 ||
+        a.layout.rowBytes() != 1024u || blockDim.x != sw::kThreads) invalidDeviceState();
+    const int live = liveRows(a.extent);
+    if (live <= 0 || static_cast<unsigned>(live) > a.layout.chunkCapacity()) invalidDeviceState();
+    const int first = contiguousStart(a.positions, live - 1);
+    const auto work = prefillDecodedKVWork(first, live, a.ratio, a.window);
+    if (work.compressed > a.layout.poolRows() || work.total() > a.layout.totalRows() ||
+        cuda::pre_attention::stride() != (Joined ? a.residentGrid : prefillDecodedKVGrid(work, groups, kWarps, a.residentGrid))) invalidDeviceState();
+    decodeSparseOperands(a, first, work);
+    cooperative_groups::this_grid().sync();
+    // A joined launch overlays its retired ingress ring. The standalone sparse grid uses
+    // its original smaller dynamic allocation and owns the trailing planes statically.
+    const sw::Scratch s = [&] {
+        if constexpr (Joined)
+        {
+            constexpr unsigned high = sw::kKeyBytes + 4 * sw::kQBlockBytes;
+            constexpr unsigned prob = high + 4 * sw::kQBlockBytes, state = prob + sw::kPBytes;
+            static_assert(high%1024 == 0 && prob%1024 == 0 && state%alignof(sw::State) == 0);
+            static_assert(state + sizeof(sw::State) <= cuda::pre_attention::kDynamicBytes);
+            return sw::Scratch{aligned, aligned + sw::kKeyBytes, aligned + high, aligned + prob,
+                reinterpret_cast<sw::State *>(aligned + state)};
+        }
+        else
+        {
+            __shared__ __align__(1024) unsigned char qHigh[4 * sw::kQBlockBytes];
+            __shared__ __align__(1024) unsigned char probabilities[sw::kPBytes];
+            __shared__ sw::State state;
+            return sw::Scratch{aligned, aligned + sw::kKeyBytes, qHigh, probabilities, &state};
+        }
+    }();
+    auto &state = *s.state;
+    const int publishedRawFirst = first - static_cast<int>(work.carry);
+    const auto *const image = reinterpret_cast<const std::uint8_t *>(a.decoded);
+    const auto *const publishedRaw = image + std::size_t(work.rawBase()) * 1024u;
+    for (int r = static_cast<int>(cuda::pre_attention::block()); r < live; r += static_cast<int>(cuda::pre_attention::stride()))
+    {
+        const int start = contiguousStart(a.positions, r), pos = start + r;
+        const auto span = imageSpanExtent(a.tokens, live, r, a.imageIds);
+        const int rawFirst = max(0, pos - max(a.window - 1, span.left));
+        const int rawCount = pos + span.right - rawFirst + 1;
+        const int visible = (pos + 1) / a.ratio;
+        int compCount = 0;
+        if (a.access == CompressedAccess::All) compCount = visible;
+        else if (a.access == CompressedAccess::Selected) compCount = min(a.topK, visible);
+        if (rawFirst < publishedRawFirst || rawCount <= 0 || rawFirst + rawCount - 1 >= start + live) invalidDeviceState();
+        const sw::Row row{reinterpret_cast<const std::uint16_t *>(a.query + std::size_t(r) * sw::kHeads * sw::kDim),
+            publishedRaw + std::size_t(rawFirst - publishedRawFirst) * 1024u, image,
+            a.stripeDegree ? ShortlistStripe::make(a.stripeDegree,0u,a.extent.rows,start,live).ids(r,a.selected,a.rankMajor)
+                : a.access == CompressedAccess::Selected ? a.selected + std::size_t(r) * a.topK : nullptr,
+            a.sinks, rawCount, rawCount + compCount, visible, a.scale};
+        const auto frequency = [&](int pair) { return math::ropeFrequency(a.rope, pair); };
+        if (cuda::pre_attention::thread() < sw::kHeads) state.dst[cuda::pre_attention::thread()] = publish.head(a, r, cuda::pre_attention::thread(), sw::kDim);
+        const auto store = [&](int h, int d, float2 y) {
+            auto *const head = state.dst[h];
+            publish.pair(head, d, y);
+        };
+        sw::begin(s, row);
+        if (cuda::pre_attention::thread() < sw::kWG) sw::attend<true>(s, cuda::pre_attention::thread(), pos, frequency, store);
+        else sw::attend<false>(s, cuda::pre_attention::thread() - sw::kWG, pos, frequency, store);
+    }
+}

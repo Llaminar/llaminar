@@ -232,6 +232,17 @@ TEST(CPUJointSerialGeometry, OriginalJointRootPublishesOneMappedBankUnderExactCo
   EXPECT_LE(smaller->physicalBytes(),mapped->physicalBytes());EXPECT_LE(smaller->workspaceBytes(),mapped->workspaceBytes());
  }
 }
+/** @test A drafter's verifier rows widen the admitted roots, and every later projection must name exactly these rows. */
+TEST(CPUJointSerialGeometry, VerifierRowsBelongToTheAdmission) {
+ for(const int decode:{1,2,4,6}) {
+  const CPUSerialExpertStorageEnvelope local(DeviceId::cpu(),3,decode,2560,8,{3},1,8,true,CPUSerialExpertFamilyPolicy::LocalPowerOfTwo,640,512);
+  EXPECT_EQ(local.decodeRows(),decode);
+  EXPECT_EQ(local.admitted()->maximumRows(),size_t(std::max(3,decode)));
+  EXPECT_EQ(local.projectLocal(3,local.decodeRows(),std::nullopt)->physicalBytes(),local.admitted()->physicalBytes());
+  EXPECT_THROW((void)local.projectLocal(3,decode+1,std::nullopt),std::invalid_argument);
+  if(decode>1) EXPECT_THROW((void)local.projectLocal(3,1,std::nullopt),std::invalid_argument);
+ }
+}
 /** @test Colocated contributors use the original local roots and never allocate mapped canonical output. */
 TEST(CPUJointSerialGeometry, JointContributorCannotDuplicateRootMappedPublication) {
  const auto layers=serialActualClasses();

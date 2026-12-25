@@ -11,6 +11,7 @@
 #include "memory/GraphArenaStorageLayout.h"
 #include <memory>
 #include <vector>
+#include "models/deepseek4/DeepSeekV4DSparkCUDADraftLayer.h"
 
 namespace llaminar2
 {
@@ -22,8 +23,8 @@ class IKVCache;
 
 namespace llaminar2::deepseek4
 {
-class DeepSeekV4DSparkManifest;
-class DeepSeekV4DSparkPreparedSidecar;
+class DeepSeekV4DrafterManifest;
+class DeepSeekV4PreparedDrafter;
 
 /** @brief Declarative CUDA draft topology and the roots it borrows from its parent. */
 class DSparkCUDADraftGraph final
@@ -37,7 +38,7 @@ public:
      * @return Original graph storage entries to admit through PMA before recording.
      */
     [[nodiscard]] static std::vector<GraphArenaStorageEntry> declareActivations(
-        const DeepSeekV4DSparkManifest &manifest, DeviceId device, int supportStride);
+        const DeepSeekV4DrafterManifest &manifest, DeviceId device, int supportStride);
 
     /**
      * @brief Build the retained greedy draft topology, without materialization or replay.
@@ -45,9 +46,10 @@ public:
      * @param target Exact original target weight freeze, used by embedding and LM head.
      * @param arena Original materialized activation roots, including controller anchor and committed ring.
      * @param cache Original target cache supplying the device frontier for the proposal block.
+     * @param split Required when @p owner has halves: every layer then is one DSparkCUDADraftLayer. Unused otherwise.
      * @return A graph whose sole terminal is proposal publication.
      */
-    [[nodiscard]] static ComputeGraph buildGreedy(std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner,
-        const FrozenModelWeightSet &target, BufferArena &arena, const IKVCache &cache);
+    [[nodiscard]] static ComputeGraph buildGreedy(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
+        const FrozenModelWeightSet &target, BufferArena &arena, const IKVCache &cache, DraftTensorParallel split = {});
 };
 } // namespace llaminar2::deepseek4

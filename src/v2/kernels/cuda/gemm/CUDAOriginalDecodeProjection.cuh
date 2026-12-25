@@ -71,6 +71,9 @@ namespace llaminar2::cuda::retained_projection
             d.blocksPerPartition = 1u + (w.blocks_per_row - 1u) / d.partitions;
             d.tiles = 1u + (static_cast<unsigned>(columns) - 1u) / 32u;
             d.kind = w.codebook_id == 19u && !w.mins && !w.emins && !w.metadata_layout ? DecodeKind::Q8 : DecodeKind::Native;
+            // The Q8_0 tile loads sixteen weight bytes at once. A GPU traps on any other address.
+            if (d.kind == DecodeKind::Q8 && (reinterpret_cast<std::uintptr_t>(w.payload) % 16u || reinterpret_cast<std::uintptr_t>(w.scales) % 2u))
+                throw std::invalid_argument("Resident CUDA Q8_0 projection requires weights aligned to sixteen bytes");
         }
         else
         {

@@ -12,6 +12,7 @@
  *   - StandaloneMoEOneRowInTeam across all codebooks, intermediate={256,320,640}, mixed policies
  *   - Split-K standalone one-row MoE (two- and four-way gate/up K splits) on both standalone entries
  *   - Grouped fused MoE FFN with 32-column tail chunks and three-row tail strips
+ *   - Grouped fused MoE FFN of wide experts and few rows on both sides of the schedule boundary
  *   - DeepSeek-V4 SwiGLU clamp on standalone (complete and split-K) and grouped MoE megakernels
  *   - GroupedMoE execute_moe_grouped_fused_ffn across all codebooks and shrinking replay
  *   - NativeCPUCollectiveProgram same-node AUTO -> UPI topology flexibility
@@ -73,7 +74,9 @@
 #include "utils/CPUPreparedStoreTestAdmission.h"
 #include "utils/MPIContext.h"
 #include "utils/NativeQuantisedTestPartialStorage.h"
+#include "utils/DebugEnv.h"
 #include "utils/OpenMPUtils.h"
+#include "utils/PerfStatsCollector.h"
 #include "utils/PreparedWeightTestHarness.h"
 #include "utils/QuantizedVerifierFormats.h"
 
@@ -82,9 +85,12 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <numeric>
+#include <optional>
+#include <string>
 #include <vector>
 
 namespace llaminar2::test
@@ -205,6 +211,40 @@ namespace
             block.sum_qs = static_cast<int32_t>(sum_i64);
         }
     }
+
+    /** @brief Collect counters for the lifetime of the object and restore the caller's environment afterwards. */
+    class ScopedPerfStats
+    {
+    public:
+        ScopedPerfStats()
+        {
+            if (const char *value = std::getenv("LLAMINAR_PERF_STATS_SUMMARY")) previous_ = value;
+            setenv("LLAMINAR_PERF_STATS_SUMMARY", "1", 1);
+            mutableDebugEnv().reload();
+            PerfStatsCollector::reset();
+        }
+        ~ScopedPerfStats()
+        {
+            if (previous_) setenv("LLAMINAR_PERF_STATS_SUMMARY", previous_->c_str(), 1);
+            else unsetenv("LLAMINAR_PERF_STATS_SUMMARY");
+            mutableDebugEnv().reload();
+            PerfStatsCollector::reset();
+        }
+        ScopedPerfStats(const ScopedPerfStats &) = delete;
+        ScopedPerfStats &operator=(const ScopedPerfStats &) = delete;
+
+        /** @return The tag's value if exactly one record of @p counter exists. */
+        [[nodiscard]] std::string tag(const std::string &counter, const std::string &name) const
+        {
+            const auto records = PerfStatsCollector::snapshot({counter});
+            if (records.size() != 1u) return std::to_string(records.size()) + " records";
+            const auto found = records.front().tags.find(name);
+            return found == records.front().tags.end() ? "no tag" : found->second;
+        }
+
+    private:
+        std::optional<std::string> previous_;
+    };
 } // namespace
 
 /** @test FP16/BF16/FP32 4x4 AVX-512 prefill, M=1 one-row, and HalfRNE match scalar tree byte-for-byte. */
@@ -638,6 +678,112 @@ TEST(RetainedCPUMegakernelReplay, GroupedMoEFusedFFNAllFormatsReplay)
                 }
             }
         }
+    }
+}
+
+/**
+ * @test Few rows of wide experts give the serial bytes on both sides of the schedule boundary.
+ * @details Three experts of 1,024 columns are 48 fused tasks. One and three workers run them fused, sixteen workers fall below
+ * four tasks each and split Gate from Up. The routes are those of a verifier: some rows share an expert. Then one row per
+ * expert reuses the dirty buffers through the standalone engine. The counter proves which schedule ran.
+ */
+TEST(RetainedCPUMegakernelReplay, GroupedMoEWideExpertsFewRowsReplay)
+{
+    using Kernel = cpu::native_quantised::CPUNativeQuantisedGemmKernel;
+    using Desc = Kernel::BatchedPrequantizedProjectionDesc;
+    using cpu::native_quantised::ProjectionRowsPurpose;
+    constexpr int hidden = 256, intermediate = 1024, uniqueRows = 4, experts = 3;
+    constexpr int hiddenBlocks = hidden / Q8_1Block::BLOCK_SIZE, interBlocks = intermediate / Q8_1Block::BLOCK_SIZE;
+    constexpr auto policy = CPUProjectionNumericalPolicy::GPUAlignedExpert;
+    const std::vector<std::vector<int>> verifier{{0, 1, 2, 3}, {1, 3}, {2}}, decode{{0}, {0}, {0}};
+    const auto base = makeDeterministicFloats(uniqueRows * hidden, 91);
+
+    /** @brief The three prepared matrices of one expert and its serial results. */
+    struct Expert
+    {
+        std::unique_ptr<TensorBase> source[3];
+        std::unique_ptr<Kernel> gate, up, down;
+        std::vector<float> expected;
+    };
+    const auto &formats = quantizedMoEVerifierFormats();
+    for (std::size_t f = 0; f < formats.size(); ++f)
+    {
+        SCOPED_TRACE(formats[f].label);
+        std::vector<Expert> bank(experts);
+        std::vector<Q8_1Block> input;
+        for (int e = 0; e < experts; ++e)
+        {
+            auto &x = bank[e];
+            const auto seed = 1300u + 40u * static_cast<std::uint32_t>(f) + 4u * e;
+            x.source[0] = formats[f].create({intermediate, hidden}, seed);
+            x.source[1] = formats[f].create({intermediate, hidden}, seed + 1);
+            x.source[2] = formats[f].create({hidden, intermediate}, seed + 2);
+            x.gate = std::make_unique<Kernel>(x.source[0].get(), 0, -1, policy);
+            x.up = std::make_unique<Kernel>(x.source[1].get(), 0, -1, policy);
+            x.down = std::make_unique<Kernel>(x.source[2].get(), 0, -1, policy);
+            ASSERT_TRUE(x.gate->isValid() && x.up->isValid() && x.down->isValid());
+            if (e == 0)
+            {
+                auto scaled = base;
+                const float scale = composedMoEVerifierInputMultiplier(*x.source[0], *x.source[1], 1.5f);
+                for (auto &value : scaled) value *= scale;
+                input.resize(uniqueRows * hiddenBlocks);
+                cpu::native_quantised::quantize_activations_to_q8_1(scaled.data(), input.data(), uniqueRows, hidden, hiddenBlocks, policy);
+            }
+            NativeQuantisedTestPartialStorage pg(x.gate->packedWeights(), 1), pu(x.up->packedWeights(), 1), pd(x.down->packedWeights(), 1);
+            std::vector<float> g(intermediate), u(intermediate), a(intermediate);
+            std::vector<Q8_1Block> packed(interBlocks);
+            x.expected.resize(uniqueRows * hidden);
+            for (int r = 0; r < uniqueRows; ++r)
+            {
+                runGemvOracle(x.gate->packedWeights(), input.data() + r * hiddenBlocks, g.data(), pg.span(), 1);
+                runGemvOracle(x.up->packedWeights(), input.data() + r * hiddenBlocks, u.data(), pu.span(), 1);
+                primitives::compute_swiglu_gpu_aligned_expert_serial(g.data(), u.data(), a.data(), intermediate);
+                cpu::native_quantised::quantize_activations_to_q8_1(a.data(), packed.data(), 1, intermediate, interBlocks, policy);
+                runGemvOracle(x.down->packedWeights(), packed.data(), x.expected.data() + r * hidden, pd.span(), 1);
+            }
+        }
+        constexpr int capacity = 7;
+        std::vector<float> gate(capacity * intermediate), up(gate.size()), down(capacity * hidden);
+        std::vector<Q8_1Block> packed(capacity * interBlocks);
+        for (const auto &[threads, schedule] : {std::pair{1, "fused_columns"}, std::pair{3, "fused_columns"}, std::pair{16, "balanced_columns"}})
+            for (const auto *routes : {&verifier, &decode})
+            {
+                SCOPED_TRACE(::testing::Message() << threads << " threads, " << (routes == &verifier ? "verifier" : "decode"));
+                llaminar::v2::ThreadCountGuard team(threads);
+                std::ranges::fill(down, -91.0f);
+                std::vector<int> rows;
+                std::vector<Desc> first, last;
+                for (int e = 0; e < experts; ++e)
+                {
+                    const auto &own = (*routes)[e];
+                    const int begin = static_cast<int>(rows.size()), count = static_cast<int>(own.size());
+                    const auto purpose = routes == &verifier ? ProjectionRowsPurpose::MTPVerifier : ProjectionRowsPurpose::Decode;
+                    first.push_back({.kernel = bank[e].gate.get(), .input_q8 = input.data(), .output = gate.data() + begin * intermediate,
+                        .rows = count, .n = intermediate, .ldc = intermediate, .purpose = purpose});
+                    first.push_back({.kernel = bank[e].up.get(), .input_q8 = input.data(), .output = up.data() + begin * intermediate,
+                        .rows = count, .n = intermediate, .ldc = intermediate, .purpose = purpose});
+                    last.push_back({.kernel = bank[e].down.get(), .input_q8 = packed.data() + begin * interBlocks,
+                        .output = down.data() + begin * hidden, .rows = count, .n = hidden, .ldc = hidden, .purpose = purpose});
+                    rows.insert(rows.end(), own.begin(), own.end());
+                }
+                const auto run = [&] {
+                    return Kernel::execute_moe_grouped_fused_ffn(first, input.data(), uniqueRows, hiddenBlocks, rows, hidden, packed.data(),
+                        static_cast<int>(rows.size()), intermediate, interBlocks, last);
+                };
+                if (f == 0)
+                {
+                    const ScopedPerfStats stats;
+                    ASSERT_TRUE(run());
+                    EXPECT_EQ(stats.tag("kernel.cpu_native_quantised_grouped_moe_fused_ffn_calls", "schedule"),
+                        routes == &decode ? "standalone_rows" : schedule);
+                }
+                else ASSERT_TRUE(run());
+                for (int e = 0, route = 0; e < experts; ++e)
+                    for (const int row : (*routes)[e])
+                        EXPECT_EQ(std::memcmp(down.data() + hidden * route++, bank[e].expected.data() + row * hidden, hidden * sizeof(float)), 0)
+                            << "expert " << e << ", row " << row;
+            }
     }
 }
 

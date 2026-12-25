@@ -47,6 +47,12 @@ namespace llaminar2
         IfDeviceWordZero, ///< Execute only when the bound device word is zero.
         /** Execute when BOTH the bound device word is non-zero AND selector >= minimum_selector. */
         IfDeviceWordNonZeroAndSelectorAtLeast,
+        /**
+         * One branch of a run of consecutive fragments of which at most one executes. Their condition words must be
+         * consecutive in device memory and at most one may be non-zero. CUDA lowers the run into one native SWITCH.
+         * Only the native device-controlled WHILE accepts it.
+         */
+        ExclusiveDeviceWordBranch,
     };
 
     /** @return Whether a fragment reads one exact device-owned scalar. */
@@ -243,6 +249,7 @@ namespace llaminar2
                 break;
             case DeviceControlledLoopFragmentExecution::IfDeviceWordNonZero:
             case DeviceControlledLoopFragmentExecution::IfDeviceWordZero:
+            case DeviceControlledLoopFragmentExecution::ExclusiveDeviceWordBranch:
                 condition_binding_valid = condition_word_device != nullptr &&
                                           minimum_selector < 0;
                 break;
@@ -382,6 +389,8 @@ namespace llaminar2
                 IfDeviceWordNonZeroAndSelectorAtLeast:
                 return next_iteration_admitted && !suffix_active &&
                        selector >= fragment.minimum_selector;
+            case DeviceControlledLoopFragmentExecution::ExclusiveDeviceWordBranch:
+                break; // Needs a native SWITCH. The hosted ticket path rejects such a branch before selecting.
             }
             return false;
         }

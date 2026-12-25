@@ -29,6 +29,7 @@
  */
 
 #pragma once
+#include "ISpeculativeCUDAContinuation.h"
 #include "execution/PromptEmbeddingStaging.h"
 #include "execution/mtp/OrdinaryForwardRetention.h"
 #include "execution/mtp/HostedDeviceGenerationFragment.h"
@@ -119,6 +120,7 @@ namespace llaminar2
         enum class DSparkCPUForcedOutput;
         class DeepSeekV4DSparkCUDAColdRequirements;
         class DeepSeekV4DSparkCUDAGeneration;
+        class ISpeculativeTargetHost;
         struct DSparkCUDAGenerationRequest;
         struct DSparkCUDAWindowResult;
     }
@@ -729,7 +731,8 @@ namespace llaminar2
                                     public ICPUCurrentBatchLLEPPhysicalExecutor,
                                     public IMoEOverlayDeviceInferenceBoundary,
                                     public IMoEOverlayDeviceInitialRuntimePublisher,
-                                    public IPrefixRestoreSourceRetirement
+                                    public IPrefixRestoreSourceRetirement,
+                                    public ISpeculativeCUDAContinuation
     {
         // Pipeline composition borrows participant-local recordings and the
         // existing event handoff; it never owns a second sampler/controller.
@@ -1412,13 +1415,14 @@ namespace llaminar2
         /** @brief Capture the paired parent once the native serving family sealed its serial workspace. */
         void captureDSparkCUDAProgram();
         /** @return Whether the entire paired CUDA program and its original shared workspace are ready. */
-        [[nodiscard]] bool hasPreparedDSparkCUDAProgram() const noexcept;
+        [[nodiscard]] bool hasPreparedDSparkCUDAProgram() const noexcept override;
         /** @return Whether the program borrows the current request's immutable stop and sample policy. */
-        [[nodiscard]] bool hasAdmittedDSparkCUDARequest() const noexcept;
+        [[nodiscard]] bool hasAdmittedDSparkCUDARequest() const noexcept override;
+        [[nodiscard]] int committedDSparkCUDAFrontier() const override { return get_position(); }
         /** @brief Bind the current request after its original prefill has retired. */
-        void admitDSparkCUDARequest(deepseek4::DSparkCUDAGenerationRequest request);
+        void admitDSparkCUDARequest(deepseek4::DSparkCUDAGenerationRequest request) override;
         /** @brief Retire a bounded window on the original CUDA executor and canonical device frontier. */
-        [[nodiscard]] deepseek4::DSparkCUDAWindowResult decodeDSparkCUDAWindow(DecodeStepBudget budget);
+        [[nodiscard]] deepseek4::DSparkCUDAWindowResult decodeDSparkCUDAWindow(DecodeStepBudget budget) override;
 
         /**
          * @brief Prepare CPU MoE expert slabs used only by MTP/nextn sidecars.
@@ -6156,6 +6160,15 @@ namespace llaminar2
             ComputeGraph &graph,
             const ForwardInput &input,
             std::string *error = nullptr);
+        /**
+         * @brief Acquire the published expert placement before a graph's first stage and release it after its last.
+         * @param graph Complete forward that reads the overlay runtime table; it gets the release as its terminal.
+         * @param error Receives the reason of a rejection.
+         * @return False without an epoch binding, or for a graph that already owns such a transaction.
+         * @details The routed-expert kernels trap without an acquired placement. A captured loop repeats both
+         * boundaries with every launch of the graph.
+         */
+        bool encloseInMoEOverlayEpochTransaction(ComputeGraph &graph, std::string *error);
 
         /**
          * @brief Resolve the persistent device-owned MoE controller record.
@@ -9847,6 +9860,10 @@ namespace llaminar2
         std::unique_ptr<deepseek4::DSparkCPUGeneration> dspark_cpu_program_; ///< Retires before the ordinary graph, workspace and arena.
         std::shared_ptr<const deepseek4::DeepSeekV4DSparkCUDAColdRequirements> dspark_cuda_cold_; ///< Quoted by this exact runner's rank plan.
         std::unique_ptr<deepseek4::DeepSeekV4DSparkCUDAGeneration> dspark_cuda_program_; ///< Retires before the ordinary graph, workspace and arena.
+        class DSparkCUDATargetHost;
+        std::shared_ptr<deepseek4::ISpeculativeTargetHost> dspark_cuda_target_host_; ///< Tensor-parallel member only; retires before the program.
+        /** @return Host that records, arms and launches the target forwards of this tensor-parallel member. */
+        [[nodiscard]] std::shared_ptr<deepseek4::ISpeculativeTargetHost> makeDSparkCUDATargetHost();
         /** @brief Reset only paired request data on the original controller timeline. */
         void resetDSparkCUDARequest() noexcept;
         /** @brief Destroy exact paired borrowers before replacing or releasing model storage. */
@@ -12522,6 +12539,14 @@ namespace llaminar2
             const int32_t *condition, OrdinaryForwardRetentionKind retention, std::string *error,
             OrdinaryForwardPurpose purpose = OrdinaryForwardPurpose::OutputGeneratingDecode,
             bool compact_shard_argmax = false);
+
+        /**
+         * @brief Whether penalty-free greedy decode reduces this participant's vocabulary shard to one (value, id) pair in its graph.
+         *
+         * The reduced forward is a different capture than the one that gathers all logits. Startup materializes both, because the first
+         * greedy request would otherwise wait for a graph build. The request-dependent half of the decision stays with the caller.
+         */
+        [[nodiscard]] bool ordinaryShardArgmaxAvailable() const;
 
         /** @brief Authenticate the immutable serving-domain export contract.
          * @return Hosted only for a declared host-serviced ExpertOverlay body.

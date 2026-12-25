@@ -6,8 +6,8 @@
 
 #include "DeepSeekV4DSparkCUDADraftIngress.h"
 #include "DeepSeekV4DSparkCUDACommittedContext.h"
-#include "DeepSeekV4DSparkManifest.h"
-#include "DeepSeekV4DSparkPreparedSidecar.h"
+#include "DeepSeekV4DrafterManifest.h"
+#include "DeepSeekV4PreparedDrafter.h"
 #include "execution/compute_stages/IComputeStage.h"
 #ifdef HAVE_CUDA
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
@@ -39,12 +39,12 @@ class DraftBlockAttention final : public IComputeStage
 {
 public:
     /** @brief Pin the prepared sidecar and the admitted roots before any CUDA recording. */
-    DraftBlockAttention(std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner, std::size_t layer,
+    DraftBlockAttention(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, std::size_t layer,
         std::shared_ptr<TensorBase> query, std::shared_ptr<TensorBase> kv, std::shared_ptr<TensorBase> output,
         std::shared_ptr<TensorBase> positions, std::shared_ptr<TensorBase> ring)
         : IComputeStage(owner->device()), owner_(std::move(owner)), query_(std::move(query)), kv_(std::move(kv)),
           output_(std::move(output)), positions_(std::move(positions)), ring_(std::move(ring)),
-          sink_(*owner_->stage(layer, DSparkStageWeight::AttentionSinks).tensor),
+          sink_(*owner_->stage(layer, DrafterStageWeight::AttentionSinks).tensor),
           ringOffset_(layer * owner_->manifest().contextLayout().stageBytes()),
           scale_(1.f / std::sqrt(static_cast<float>(owner_->manifest().kvFormat().headDim))),
           storage_(device(), roots())
@@ -128,7 +128,7 @@ private:
     std::array<TensorBase *, 6> roots() const
     { return {query_.get(), kv_.get(), output_.get(), positions_.get(), ring_.get(), &sink_}; }
 
-    const std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner_;
+    const std::shared_ptr<const DeepSeekV4PreparedDrafter> owner_;
     const std::shared_ptr<TensorBase> query_, kv_, output_, positions_, ring_;
     TensorBase &sink_;
     const std::size_t ringOffset_;
@@ -139,7 +139,7 @@ private:
 #endif
 } // namespace
 
-std::array<GraphArenaStorageEntry, 3> DSparkCUDABlockAttention::declareActivations(const DeepSeekV4DSparkManifest &m, DeviceId device)
+std::array<GraphArenaStorageEntry, 3> DSparkCUDABlockAttention::declareActivations(const DeepSeekV4DrafterManifest &m, DeviceId device)
 {
     verify(device.is_cuda() && device.is_valid(), "activation declaration requires an admitted CUDA participant");
     const auto rows = static_cast<std::size_t>(m.blockSize());
@@ -151,7 +151,7 @@ std::array<GraphArenaStorageEntry, 3> DSparkCUDABlockAttention::declareActivatio
         root(B::DSPARK_ATTN, m.block().queryWidth)};
 }
 
-std::unique_ptr<IComputeStage> DSparkCUDABlockAttention::makeStage(std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner,
+std::unique_ptr<IComputeStage> DSparkCUDABlockAttention::makeStage(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
     BufferArena &arena, std::size_t layer)
 {
 #ifdef HAVE_CUDA
@@ -161,7 +161,7 @@ std::unique_ptr<IComputeStage> DSparkCUDABlockAttention::makeStage(std::shared_p
     const auto &m = owner->manifest();
     const auto native = owner->target_->nativeContextPreparation();
     verify(native && arena.usesPhysicalMemoryAuthority(*native->memory()), "arena is not owned by the original pair's PMA");
-    const auto &sinks = owner->stage(layer, DSparkStageWeight::AttentionSinks);
+    const auto &sinks = owner->stage(layer, DrafterStageWeight::AttentionSinks);
     verify(sinks.tensor && sinks.immutable && sinks.tensor->current_device() == device && sinks.tensor->gpu_data_ptr(),
         "expected the declared immutable resident sink of this draft layer");
     std::vector<const void *> addresses{sinks.tensor->gpu_data_ptr()};

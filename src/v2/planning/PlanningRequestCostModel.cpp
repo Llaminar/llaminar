@@ -789,7 +789,8 @@ namespace llaminar2
                 std::visit([&](const auto &value) {
                     using Operation = std::decay_t<decltype(value)>;
                     const auto &weight = value.weight;
-                    const int count = planningWeightInvocationRows(weight.role, rows);
+                    const int count = planningWeightInvocationRows(weight.role, rows, weight.source_name);
+                    const bool terminal = planningTerminalWeight(weight.role, weight.layer, weight.source_name);
                     double seconds = 0;
                     if constexpr (std::is_same_v<Operation, PlanningUnclassifiedWeight>)
                         throw std::invalid_argument("Unclassified request work: " + weight.source_name);
@@ -799,7 +800,7 @@ namespace llaminar2
                         const auto &shape = *weight.geometry.matrix();
                         const bool fused_layer_gpu = participant.device.is_gpu() &&
                             weight.layer >= 0 && weight.layer < layers &&
-                            !planningTerminalWeight(weight.role, weight.layer) &&
+                            !terminal &&
                             weight.role != WeightRole::Embedding;
                         if (fused_layer_gpu)
                         {
@@ -840,6 +841,12 @@ namespace llaminar2
                             2.0 * count * shape->columns * share,
                             count * (parameterBytes(weight) / shape->rows * share + sizeof(float) * profile.d_model));
                     }
+                    else if (weight.role == WeightRole::DeepSeekV4HashTable)
+                    {
+                        // Each live token reads its own original top-k integer IDs.
+                        seconds = scalarSeconds(participant.discovery_rank, participant.device, count, 0,
+                            double(count) * profile.expert_used_count * sizeof(std::int32_t));
+                    }
                     else
                     {
                         const double elements = weight.geometry.elements();
@@ -860,7 +867,7 @@ namespace llaminar2
                             parameterBytes(weight) + 2.0 * sizeof(float) * count * coordinates);
                     }
                     if (weight.role == WeightRole::Embedding) cost.entry += seconds;
-                    else if (planningTerminalWeight(weight.role, weight.layer)) cost.terminal += seconds;
+                    else if (terminal) cost.terminal += seconds;
                     else
                     {
                         if (weight.layer < 0 || weight.layer >= layers)

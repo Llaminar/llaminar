@@ -458,4 +458,84 @@ TEST(CUDADeepSeekV4DSparkCompactVerifierReplay, NativeParentSelectionContract)
             width == 1 ? written : 0, width == 2 ? written : 0, width == 3 ? written : 0, executed, executed}));
     }
 }
+
+/**
+ * @test Every iteration of one launch selects its width anew, and an iteration without a width runs no target.
+ * @details The fragments are device copies only. A scripted queue moves up by one cell per iteration, and the executed
+ * width pushes its mark onto a trace, so the trace is the exact order of target forwards.
+ */
+TEST(CUDADeepSeekV4DSparkParentReplay, EveryIterationSelectsItsOwnWidth)
+{
+    check(cudaSetDevice(0));
+    using namespace sampling_math;
+    constexpr std::array script{2, 1, 0, 3, 3, 0, 1};
+    constexpr std::size_t steps = script.size();
+    TestStream stream;
+    DeviceBuffer<std::int32_t, kDeviceGenerationControlCount> control;
+    DeviceBuffer<std::uint32_t, 4> predicates;
+    DeviceBuffer<std::uint32_t, 4 * steps> queue;
+    DeviceBuffer<std::int32_t, steps> complete, trace, beats;
+    DeviceBuffer<std::int32_t, 4> marks, scratch;
+    const auto copy = [&](auto *to, const auto *from, std::size_t cells) {
+        check(cudaMemcpyAsync(to, from, cells * sizeof(*to), cudaMemcpyDeviceToDevice, stream.handle));
+    };
+    const auto push = [&](std::int32_t *cells, const std::int32_t *value) {
+        for (std::size_t i = steps - 1; i > 0; --i) copy(cells + i, cells + i - 1, 1);
+        copy(cells, value, 1);
+    };
+    const auto record = [&](const std::function<void()> &work) {
+        auto leaf = std::make_unique<CUDAGraphCapture>(stream.handle, 0);
+        if (!leaf->beginCapture()) throw std::runtime_error("begin native fixture capture");
+        work();
+        if (!leaf->endCapture()) throw std::runtime_error("end native fixture capture");
+        return leaf;
+    };
+    const auto idle = [&](int cell) {
+        return record([&] { check(cudaMemsetAsync(scratch.data() + cell, 1, sizeof(std::int32_t), stream.handle)); });
+    };
+    auto gate = idle(0), draft = idle(1), context = idle(2), frontier = idle(3);
+    auto choose = record([&] {
+        copy(predicates.data(), queue.data(), 4);
+        for (std::size_t i = 0; i + 1 < steps; ++i) copy(queue.data() + 4 * i, queue.data() + 4 * (i + 1), 4);
+    });
+    auto one = record([&] { push(trace.data(), marks.data() + 1); });
+    auto two = record([&] { push(trace.data(), marks.data() + 2); });
+    auto three = record([&] { push(trace.data(), marks.data() + 3); });
+    auto bank = record([&] { push(beats.data(), marks.data() + 1); });
+    auto response = record([&] {
+        copy(control.data() + kDeviceGenerationControlRequestComplete, complete.data(), 1);
+        for (std::size_t i = 0; i + 1 < steps; ++i) copy(complete.data() + i, complete.data() + i + 1, 1);
+    });
+    const std::array<const IGPUGraphCapture *, 3> children{one.get(), two.get(), three.get()};
+    CUDAGraphCapture parent(stream.handle, 0);
+    deepseek4::buildDSparkCUDAGenerationParent(parent, {*gate, *draft, predicates.data() + 3,
+        *choose, children, {predicates.data(), 3}, *bank, *context, *frontier, *response}, control.data());
+    ASSERT_TRUE(parent.instantiate());
+    marks.upload(std::array<std::int32_t, 4>{0, 1, 2, 3});
+    std::array<std::uint32_t, 4 * steps> words{};
+    std::array<std::int32_t, steps> last{}, order{};
+    std::size_t executed = 0;
+    for (std::size_t i = 0; i < steps; ++i)
+        if (script[i]) words[4 * i + script[i] - 1] = 1u;
+    for (std::size_t i = steps; i-- > 0;)
+        if (script[i]) order[executed++] = script[i];
+    last.back() = 1;
+    for (int launch = 0; launch < 2; ++launch)
+    {
+        SCOPED_TRACE(launch);
+        std::array<std::int32_t, kDeviceGenerationControlCount> state{};
+        state[kDeviceGenerationControlOk] = 1;
+        control.upload(state);
+        predicates.upload(std::array<std::uint32_t, 4>{});
+        queue.upload(words);
+        complete.upload(last);
+        trace.upload(std::array<std::int32_t, steps>{});
+        beats.upload(std::array<std::int32_t, steps>{});
+        ASSERT_TRUE(parent.launch());
+        check(cudaStreamSynchronize(stream.handle));
+        EXPECT_EQ(trace.read(), order) << "target forwards, latest first";
+        const auto counted = beats.read();
+        EXPECT_EQ(std::ranges::count(counted, 1), static_cast<std::ptrdiff_t>(steps)) << "iterations";
+    }
+}
 } // namespace llaminar2::test

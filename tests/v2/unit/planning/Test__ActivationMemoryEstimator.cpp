@@ -14,6 +14,8 @@
 #include "memory/BufferArena.h"
 #include "memory/GraphArenaStorageLayout.h"
 #include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
+#include "models/deepseek4/DeepSeekV4ResidentRoots.h"
+#include "models/deepseek4/DeepSeekV4Schema.h"
 #include "tensors/TensorFactory.h"
 #include "utils/MPIContext.h"
 
@@ -23,7 +25,7 @@
 
 using namespace llaminar2;
 
-/** @test The native arena quote retains route storage but not the generic rank banks. */
+/** @test The native resident fold needs neither route slots nor the inherited generic projections. */
 TEST(Test__ActivationMemoryEstimator, DeepSeekV4NativeRouteArenaUsesOriginalFragmentGeometry)
 {
     ModelMemoryProfile profile;
@@ -67,9 +69,10 @@ TEST(Test__ActivationMemoryEstimator, DeepSeekV4NativeRouteArenaUsesOriginalFrag
                     .K = down ? f : 4096, .layer_index = layer});
             }
         for (const auto &a : tp.assignments())
+        for (const int rows : {1, 257, 4096, 12288, 16384})
         {
-            SCOPED_TRACE(::testing::Message() << routed_f << '/' << a.local_rank);
-            ActivationGraphMemoryGeometry geometry{.resident_graph_rows = 4096,
+            SCOPED_TRACE(::testing::Message() << routed_f << '/' << a.local_rank << '/' << rows);
+            ActivationGraphMemoryGeometry geometry{.resident_graph_rows = rows,
                 .context_tokens = 1048576, .local_d_ff = a.d_ff_count,
                 .local_n_heads = a.head_count, .local_n_kv_heads = a.kv_head_count,
                 .local_vocab = a.vocab_count, .last_layer = 42, .total_shards = 2,
@@ -82,21 +85,63 @@ TEST(Test__ActivationMemoryEstimator, DeepSeekV4NativeRouteArenaUsesOriginalFrag
             const auto native = ActivationMemoryEstimator::declareSchemaStorage(profile, geometry, a.device);
             const auto focused = ActivationMemoryEstimator::deepSeekV4DeviceArenaBytes(profile, geometry, a.device);
             constexpr auto route = BufferId::MOE_CANONICAL_ROUTE_CONTRIBUTIONS;
-            EXPECT_EQ(bytes(generic, route), 536870912u);
-            EXPECT_EQ(bytes(native, route), 402653184u);
-            size_t removed = bytes(generic, route) - bytes(native, route);
+            const auto column = size_t(rows) * sizeof(float);
+            EXPECT_EQ(bytes(generic, route), column * 8 * 4096);
+            size_t removed = 0;
+            const auto present = [&](BufferId id) { return bytes(native, id) != 0; };
+            ASSERT_TRUE(hasExactProjectionRoots(geometry.routed_projection_workspace, present));
+            for (const auto retired : residentRetiredRoots)
+            {
+                ASSERT_GT(bytes(generic, retired), 0u);
+                ASSERT_EQ(bytes(native, retired), 0u);
+                removed += bytes(generic, retired);
+                EXPECT_FALSE(hasExactProjectionRoots(geometry.routed_projection_workspace,
+                    [&](BufferId id) { return present(id) || id == retired; }));
+            }
+            for (const auto required : {BufferId::MOE_GATE_SCRATCH, BufferId::MOE_UP_SCRATCH,
+                                       BufferId::MOE_COMBINED_OUTPUT, BufferId::MOE_SHARED_EXPERT_OUTPUT})
+                EXPECT_FALSE(hasExactProjectionRoots(geometry.routed_projection_workspace,
+                    [&](BufferId id) { return present(id) && id != required; }));
             for (const auto scratch : {BufferId::MOE_GATE_SCRATCH, BufferId::MOE_UP_SCRATCH})
             {
-                EXPECT_GE(bytes(native, scratch), 4096u * 1024u * sizeof(float));
-                EXPECT_LE(bytes(native, scratch), 4096u * (routed_f == 2048 ? 1024u : 1280u) * sizeof(float));
+                EXPECT_GE(bytes(native, scratch), column * 1024u);
+                EXPECT_LE(bytes(native, scratch), column * (routed_f == 2048 ? 1024u : 1280u));
                 removed += bytes(generic, scratch) - bytes(native, scratch);
             }
             EXPECT_EQ(full, focused + removed);
-            if (routed_f == 2048) EXPECT_EQ(removed, 167772160u);
+            // Residual, square mask, gate/up, FFN, canonical routes, and both scratch deltas.
+            if (routed_f == 2048) EXPECT_EQ(removed, column * (16384 + rows + 2048 + 4096 + 32768 + 2048));
             geometry.retained_mtp_candidate_rows = 4;
             EXPECT_THROW((void)ActivationMemoryEstimator::declareSchemaStorage(profile, geometry, a.device), std::invalid_argument);
         }
     }
+}
+
+/** @test Schema binding must be a one-time transaction over complete inherited roles. */
+TEST(Test__ActivationMemoryEstimator, DeepSeekV4ResidentProjectionSchemaRejectsIncompleteDuplicateAndDoubleBind)
+{
+    constexpr auto native = RoutedProjectionWorkspaceOwnership::NativeDeepSeekV4CUDAIntermediateShard;
+    auto schema = DeepSeekV4SchemaFactory().createSchema();
+    const auto count = schema.layer_buffers.size();
+    bindDeepSeekV4ResidentRoots(schema, RoutedProjectionWorkspaceOwnership::IncludesGenericProjections);
+    EXPECT_EQ(count, schema.layer_buffers.size());
+    for (const auto role : {"gate", "residual", "moe_canonical_route_contributions", "moe_up_scratch"})
+    {
+        auto bad = schema;
+        auto it = std::ranges::find_if(bad.layer_buffers, [&](const auto &spec) { return spec.name == role; });
+        ASSERT_NE(it, bad.layer_buffers.end());
+        const auto spec = *it;
+        bad.layer_buffers.erase(it);
+        EXPECT_THROW(bindDeepSeekV4ResidentRoots(bad, native), std::invalid_argument);
+        EXPECT_EQ(count - 1, bad.layer_buffers.size());
+        bad.layer_buffers.push_back(spec);
+        bad.layer_buffers.push_back(spec);
+        EXPECT_THROW(bindDeepSeekV4ResidentRoots(bad, native), std::invalid_argument);
+        EXPECT_EQ(count + 1, bad.layer_buffers.size());
+    }
+    bindDeepSeekV4ResidentRoots(schema, native);
+    EXPECT_EQ(count - residentRetiredRoots.size(), schema.layer_buffers.size());
+    EXPECT_THROW(bindDeepSeekV4ResidentRoots(schema, native), std::invalid_argument);
 }
 
 /** @test CUDA model-bank attention declares only its own required projection roots. */

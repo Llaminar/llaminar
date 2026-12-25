@@ -44,7 +44,7 @@ Llaminar is focused on and certified for the following flagship GGUF model famil
 * **Qwen 3.8 Flash Next (QFN, MoE)** — persistent cooperative prefill and decode megakernels, NativeQuantised support across the full quant spectrum (`UD-IQ1_M` through `Q8_0`), Q8_1 Hadamard KV cache, shared MTP speculative decoding (`--mtp-model`), and multi-GPU TP / ExpertOverlay placement (`4×MI50`, `4×MI50 + 2×CPU`, `8×MI50 PP 4+4`, `2×RTX 3090`, `2×RTX 3090 + 2×CPU`).
 * **NemoChonk Nano 95B-A7B (Mistral 5 MoE)** — persistent cooperative prefill and decode megakernels across ROCm, CUDA, and CPU, Gated Delta Product + NoPE sparse MQA/DSA hybrid attention, wide-residual latent-shortcut MoE, built-in `blk.40` dynamic MTP speculative decoding, 64K linear scaling, and PyTorch/HF KLD + 10-stage OpenCode certification on `4×MI50` and `2×RTX 3090`.
 * **Qwen 3.8 27B (Dense)** — persistent megakernels, dynamic MTP speculative decoding, vocabulary-sharded LM head, and single-GPU, TP, PP, and mixed-vendor CUDA + ROCm serving.
-* **DeepSeek-V4-Flash and Flash-Vision-Exp (MoE)** — CPU and CUDA, single request, image prompts and authored dense TP; see `docs/v2/projects/2026-12/DEEPSEEK_V4.md` for supported placements.
+* **DeepSeek-V4-Flash and Flash-Vision-Exp (MoE)** — CPU and CUDA, single request, image prompts, authored dense TP and speculative decoding on one CPU participant. ROCm is experimental: text on one GPU that holds the whole `UD-Q8_K_XL` model, no other quant. See `docs/v2/projects/2026-12/DEEPSEEK_V4.md` for supported placements.
 
 Earlier GGUF families (Qwen 3.5 / 3.6 dense and MoE, Qwen 3 dense, and Qwen 2.5 dense) remain supported for backward compatibility.
 
@@ -407,8 +407,9 @@ and dynamic MTP also uses vocabulary shards on a local pair of RTX 3090 or
 MI50 cards with the measured two- or fifteen-draft graph envelope and a
 replicated sidecar. Qwen Flash Next's native Q8_0 head also uses vocabulary
 shards on four local MI50s with RCCL, equal full-model tensor-parallel shares,
-batch size one, and MTP disabled with no reserved draft capacity. Other CUDA
-and ROCm configurations keep a mirrored head.
+batch size one, and MTP disabled with no reserved draft capacity. DeepSeek-V4
+uses vocabulary shards on two or more local CUDA cards under the same
+conditions. Other CUDA and ROCm configurations keep a mirrored head.
 For experiments, `--mtp-terminal-head-policy vocabulary-sharded` or
 `--mtp-terminal-head-policy mirrored-full-vocabulary` overrides that choice.
 Similarly, `--mtp-sidecar-dense-policy auto` defaults to `tensor-parallel` on
@@ -1999,30 +2000,24 @@ Without the option, an explicit environment bucket list remains authoritative.
 ExpertOverlay's separate `--moe-overlay-prefill-segment-rows` limit may further
 bound its chunk size; raise both limits to request larger overlay segments.
 
-**DeepSeek-V4 Hopper diagnostics (experimental, accuracy limits exceeded).**
-Leave these process-start switches unset for the default arithmetic, which is
-required for any topology with a CPU participant:
+**DeepSeek-V4 Hopper arithmetic.** No DeepSeek-specific arithmetic switches are
+needed. Before pricing weights and workspace, the planner checks the entire
+local tensor-parallel cohort, source encodings and shard geometry. Eligible
+Hopper shards use grouped BF16 routed prefill, a three-product compensated
+BF16 HC mixer and shared FP8 weights (also used in decode). Both prefill and
+decode round Hadamard indexer queries and keys through BF16 to E4M3 with one
+power-of-two scale per head. The 132-byte keys cost 336 MiB more per card at
+1,048,576 tokens. Other placements, including hosted CPU experts and retained
+verifiers, use the original 68-byte MXFP4 keys.
 
-```sh
-export LLAMINAR_DSV4_FP8_INDEXER=1
-export LLAMINAR_DSV4_DIAGNOSTIC_SHARED_FP8=1
-export LLAMINAR_DSV4_DIAGNOSTIC_ROUTED_PREFILL=grouped-bf16   # default exact-q8
-export LLAMINAR_DSV4_DIAGNOSTIC_HC_MIXER_BF16=1
-```
-
-Run them with `--prefill-max-bucket-size 4096 --moe-overlay-prefill-segment-rows 4096`.
-The mixer requires grouped BF16 and shared FP8; shared FP8 also changes decode.
-`LLAMINAR_DSV4_PREFILL_R4_K64=1` additionally selects K64 sparse attention on a
-fixed 4,096-row geometry (`LLAMINAR_PREFILL_GRAPH_BUCKET_SIZES=4096` and the
-segment option, without the max-bucket option). Arithmetic choices participate
-in graph and prefix identity.
-
-On two H100 NVL with TP2, cold uncached 32K prefill took 4.372 s (median of
-five) with the four switches and about 7.2 s with the default arithmetic; the
-2.033 s target is vLLM's time on the same cards. The four-switch profile fails
-2 of 47 paired TP2 accuracy checks, so it is a diagnostic, not a certified
-mode. Details: `docs/v2/projects/2026-12/DEEPSEEK_V4_PREFILL.md` and
-`DEEPSEEK_V4_ACCURACY.md`.
+Graph capture and prefix identities distinguish the arithmetic families.
+See [prefill measurements](docs/v2/projects/2026-12/DEEPSEEK_V4_PREFILL.md)
+and [accuracy limits](docs/v2/projects/2026-12/DEEPSEEK_V4_ACCURACY.md).
+On two H100 NVLs, median cold 32K engine prefill measured 2.004 s with both
+row limits at 16,384 and 256-token prefix blocks. The 1,152-answer panel met
+the predeclared non-inferiority margin against vLLM. Neither result transfers
+to the [mixed CUDA TP and CPU expert configuration](docs/v2/projects/2026-12/DEEPSEEK_V4.md).
+Both configurations use ordinary decode; DeepSeek-V4 speculation is not admitted on GPUs yet.
 
 Production GPU inference uses retained captured graphs, including compatible
 NCCL/RCCL collectives. Request reset publishes new execution state without

@@ -12,7 +12,6 @@
 #include "execution/local_execution/graph/GraphComposer.h"
 #include "kernels/common/DeviceRowRange.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillIngressPlan.h"
-#include "kernels/deepseek4/DeepSeekV4PrefillSparseRecipe.h"
 
 #include <memory>
 #include <variant>
@@ -30,8 +29,8 @@ namespace llaminar2::deepseek4
         /// Ingress arithmetic selected by the graph owner from the admitted boundary family.
         PrefillQueryArithmetic queryArithmetic = PrefillQueryArithmetic::OriginalFP32;
         CountedRoutedArithmetic routedArithmetic = CountedRoutedArithmetic::ExactQ8;
-        CountedSparseRecipe sparseRecipe = CountedSparseRecipe::Original; ///< Sealed layer recipe, not inferred from available kernels.
-        int modelLayer = -1; ///< Absolute model layer for native binding diagnostics.
+        /// this forward keeps its residual trunk as BF16; the terminal layer's attention write restores FP32.
+        bool bf16Trunk = false, terminalTrunk = false, bf16AttentionBlock = false;
         /** @brief Borrow only the prepared chunk count and original position bank, not a bucket guess. */
         [[nodiscard]] static std::optional<ExactPrefillIngressRows> from(const ForwardInput *forward,
             DeviceId device, const StageRows &stage, const std::int32_t *positions);
@@ -105,8 +104,27 @@ namespace llaminar2::deepseek4
     /** @brief Contract the verifier projections only, leaving pending-bank writers independent. */
     void lowerAttentionIngress(ComputeGraph &graph, ExactVerifierIngressRows rows, DecodeIngressRegion region);
 
-    /** @brief Fold an adjacent completed FFN's original HC publication into the next native ingress. */
-    void lowerPriorFFNIntoIngress(ComputeGraph &graph, const GraphNodeRef &prior, const GraphNodeRef &ingress);
+    /** @brief One manifested layer's observation in the original PMA-backed target arena. */
+    struct DSparkPrefillHCTapeBinding
+    {
+        FloatBinding root; ///< Original DSPARK_CONTEXT_CAPTURE root (not a copied trunk).
+        int window, layers, ordinal;
+        std::optional<DeviceRowRange::CaptureIdentity> rows; ///< Counted prefill identity; absent for exact verifier rows.
+    };
+
+    /** @brief Consume the preceding FFN at the next ingress. For mapped layers
+     * retain both collective dependencies and fold the local FP32 combine into HC.
+     * @param tape Optional DSpark observation of the preceding layer. A sharded layer
+     * has its complete residual only here, after the FFN sum. Its rows must be the ingress rows. */
+    void lowerPriorFFNIntoIngress(ComputeGraph &graph, const GraphNodeRef &prior, const GraphNodeRef &ingress,
+        const GraphNodeRef &mappedCombine, std::optional<DSparkPrefillHCTapeBinding> tape = {});
+
+    /** @brief Contract the last FFN write, optional row selection, head projection and normalized read.
+     * The vocabulary projection consumes the same retained final node and FP32 output.
+     * @param tape Optional DSpark observation of the last layer, with the same rows as the trunk. */
+    void lowerTerminalHeadIngress(ComputeGraph &graph, DeviceId device, DeviceRowRange rows,
+        const GraphNodeRef &prior, const GraphNodeRef &mappedCombine, const GraphNodeRef &normalized,
+        std::optional<DSparkPrefillHCTapeBinding> tape = {});
 
     /** @brief Carry the ingress-owned dense TP grid identity across the explicit output sum. */
     [[nodiscard]] std::shared_ptr<cuda::DenseTPPrefillGridControl> requireDensePrefillLayerGrid(

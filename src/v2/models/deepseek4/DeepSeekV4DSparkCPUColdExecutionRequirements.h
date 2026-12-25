@@ -10,7 +10,7 @@
 
 #include "DeepSeekV4DSparkCPUCanonicalStorage.h"
 #include "DeepSeekV4DSparkCPUWorkspace.h"
-#include "DeepSeekV4DSparkWeightPlan.h"
+#include "DeepSeekV4DrafterWeightPlan.h"
 
 namespace llaminar2
 {
@@ -61,11 +61,11 @@ private:
     [[nodiscard]] PhysicalMemoryPlanBuilder extendColdPlan(const PhysicalMemoryPlan &graphBOM) const;
 
     /** @brief Store declarations authenticated against the original loader and rank-local allocator. */
-    DSparkCPUColdExecutionRequirements(PhysicalMemoryAllocatorIdentity participant, DSparkPairedWeightRequirements weights,
+    DSparkCPUColdExecutionRequirements(PhysicalMemoryAllocatorIdentity participant, DrafterPairedWeightRequirements weights,
         std::shared_ptr<const DSparkCPUWorkspacePlan> workspace, DSparkCPUCanonicalStorage arena);
 
     const PhysicalMemoryAllocatorIdentity participant_;
-    const DSparkPairedWeightRequirements weights_;
+    const DrafterPairedWeightRequirements weights_;
     const std::shared_ptr<const DSparkCPUWorkspacePlan> workspace_;
     const DSparkCPUCanonicalStorage arena_;
 };

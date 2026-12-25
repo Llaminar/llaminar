@@ -275,7 +275,8 @@ void verifyIngress()
                 committed, layerWeights, *store, live, {device, frontier, 1}, {device, frontier, static_cast<std::size_t>(live)},
                 {normalized, lowQId, queryId, keyId, idxQueryId, idxWeightsId, outputId, lowOutId, projectedId}, "norm");
             EXPECT_FALSE(graph.getNode("mix"));
-            EXPECT_FALSE(graph.getNode(deepSeekV4VerifierProjectionPrefix(static_cast<int>(layer)) + "wo_a"));
+            joinDeepSeekV4VerifierFirstHalf(graph, device, live, edges);
+            EXPECT_EQ(graph.getExecutionOrder(), std::vector<std::string>{edges.output}) << "one stage holds the whole first half";
             graph.setTerminalNode(edges.output);
             return graph;
         };
@@ -332,6 +333,8 @@ void verifyIngress()
         ASSERT_TRUE(g && one);
         ASSERT_TRUE(executor.captureRetainedGraphFragment(grouped, ctx.get(), g.get(), "grouped verifier ingress"));
         ASSERT_TRUE(executor.captureRetainedGraphFragment(smaller, ctx.get(), one.get(), "singleton verifier ingress"));
+        EXPECT_EQ(g->computeNodeCount(), 1u);
+        EXPECT_EQ(one->computeNodeCount(), 1u);
         ASSERT_TRUE(g->instantiate() && one->instantiate());
         std::vector<float> first, firstOutput, actualOutput(maxRows * terminalCols);
         for (auto *capture : {g.get(), one.get(), g.get()})

@@ -43,7 +43,7 @@ struct DSparkCPUProposalControl
  * @return Additional arena declarations shared by the explicit positive support law and greedy singleton.
  */
 std::array<GraphArenaStorageEntry, 13> makeDSparkCPUProposalWorkspace(
-    const DeepSeekV4DSparkManifest &manifest, DeviceId device, int supportCapacity);
+    const DeepSeekV4DrafterManifest &manifest, DeviceId device, int supportCapacity);
 
 /** @brief Compose CPU proposal inference without another weight or memory owner. */
 class DSparkCPUProposalGraph final
@@ -58,7 +58,7 @@ public:
      * @param arena Original materialized arena including the existing committed ring.
      * @return Local graph whose terminal joins all proposal, confidence, and support publications.
      */
-    static ComputeGraph build(std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner,
+    static ComputeGraph build(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
         const FrozenModelWeightSet &target, DSparkCPUProposalControl control, DSparkDraftHeadPolicy policy,
         const BufferArena &arena);
 };

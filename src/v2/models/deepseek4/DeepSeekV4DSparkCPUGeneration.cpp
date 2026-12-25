@@ -5,6 +5,7 @@
 #include "DeepSeekV4DSparkCPUGeneration.h"
 
 #include "DeepSeekV4Graph.h"
+#include "DeepSeekV4NextNCPUGraph.h"
 #include "execution/local_execution/device/WorkspaceAllocator.h"
 #include "execution/local_execution/graph/DeviceGraphExecutor.h"
 #include "memory/BufferArena.h"
@@ -46,17 +47,27 @@ std::span<const float> bindPrefillLogits(const BufferArena &arena, DeviceId devi
 }
 
 /** @brief Seal the target's joined prefill before creating its tentative alternatives. */
-DeepSeekV4Graph &sealPrefill(DeepSeekV4Graph &original, const std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> &sidecar)
+DeepSeekV4Graph &sealPrefill(DeepSeekV4Graph &original, const std::shared_ptr<const DeepSeekV4PreparedDrafter> &sidecar)
 {
     original.sealCPUPairedPrefill(sidecar);
     return original;
 }
 
 /** @return Immutable original manifest of the prepared sidecar. */
-const DeepSeekV4DSparkManifest &manifest(const std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> &source)
+const DeepSeekV4DrafterManifest &manifest(const std::shared_ptr<const DeepSeekV4PreparedDrafter> &source)
 {
     require(static_cast<bool>(source), "original prepared sidecar is missing");
     return source->manifest();
+}
+
+/** @return The draft graph of this pair's method under one immutable proposal law. */
+ComputeGraph buildDraft(const std::shared_ptr<const DeepSeekV4PreparedDrafter> &sidecar, const FrozenModelWeightSet &target,
+    DSparkCPUTransactionWords &words, const std::int32_t *anchor, DSparkDraftHeadPolicy policy, const BufferArena &arena)
+{
+    const auto *seed = policy.selection == DSparkDraftSelection::Greedy ? nullptr : &words.seed;
+    return manifest(sidecar).method() == DrafterMethod::LearnedNextN
+        ? buildNextNCPUStepGraph(sidecar, target, {&words.before, anchor, seed, &words.step}, policy, arena)
+        : DSparkCPUProposalGraph::build(sidecar, target, {&words.before, anchor, seed}, policy, arena);
 }
 
 /** @brief Invoke one prepared CPU graph; an execution failure is fatal, not an ordinary decode fallback. */
@@ -67,19 +78,18 @@ void execute(ComputeGraph &graph, DeviceGraphExecutor &executor, IDeviceContext 
 } // namespace
 
 DSparkCPUGeneration::DSparkCPUGeneration(const DSparkCPUCanonicalStorage &storage, DeepSeekV4Graph &original, IKVCache &cache,
-    const FrozenModelWeightSet &targetWeights, std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> sidecar,
+    const FrozenModelWeightSet &targetWeights, std::shared_ptr<const DeepSeekV4PreparedDrafter> sidecar,
     DSparkDraftHeadPolicy authoredDraft, std::shared_ptr<PhysicalMemoryAuthority> memory)
     : arena_(originalArena(original)), contextLimit_(storage.contextLimit()), draftLimit_(manifest(sidecar).contextLimit()),
-      blockRows_(manifest(sidecar).blockSize()), width_(storage.target().pending()->geometry().maxRows), targetSupport_(storage.targetSupport()),
+      blockRows_(manifest(sidecar).method() == DrafterMethod::DSparkBlock ? manifest(sidecar).blockSize()
+          : std::max(1, storage.target().pending()->geometry().maxRows - 1)), width_(storage.target().pending()->geometry().maxRows), targetSupport_(storage.targetSupport()), method_(manifest(sidecar).method()),
       device_(original.config().default_device), prefillLogits_(bindPrefillLogits(arena_, device_, manifest(sidecar).block().vocab)),
       binding_(storage.bind(arena_, std::move(memory))), view_(binding_.operands()),
       target_(sealPrefill(original, sidecar), cache, storage.target()),
       state_(target_, {.owner = device_, .originalFrontier = &view_.transaction.before,
           .executedRows = &view_.transaction.evaluated, .acceptedRows = &view_.transaction.accepted}, sidecar),
-      greedyDraft_(DSparkCPUProposalGraph::build(sidecar, targetWeights,
-          {&view_.transaction.before, view_.response.anchor, nullptr}, DSparkDraftHeadPolicy::greedy(), arena_)),
-      compactDraft_(DSparkCPUProposalGraph::build(sidecar, targetWeights,
-          {&view_.transaction.before, view_.response.anchor, &view_.transaction.seed}, authoredDraft, arena_))
+      greedyDraft_(buildDraft(sidecar, targetWeights, view_.transaction, view_.response.anchor, DSparkDraftHeadPolicy::greedy(), arena_)),
+      compactDraft_(buildDraft(sidecar, targetWeights, view_.transaction, view_.response.anchor, authoredDraft, arena_))
 {
     require(authoredDraft.selection == DSparkDraftSelection::Stochastic && authoredDraft.topK == storage.proposalSupport(),
         "paired native generation needs the exact authored compact draft law alongside greedy");
@@ -99,17 +109,22 @@ void DSparkCPUGeneration::admit(DSparkCPUGenerationRequest request)
 {
     require(!active_ && fresh() && request.comparisons >= 0 && request.comparisons < width_ &&
         request.comparisons <= blockRows_ && request.stops.size() <= static_cast<std::size_t>(INT_MAX) &&
+        (request.depth == DSparkVerificationDepthMode::Fixed ||
+            (request.price.transactionNanoseconds && request.price.entries > request.comparisons)) &&
         std::ranges::all_of(request.stops, [&](int t) { return t >= 0 && t < view_.response.vocab; }),
         "request must retire before admission changes, and use an admitted cap and stop vocabulary");
-    using Law = std::variant<DSparkCPUGreedyTarget, DSparkCPUCompactTarget>;
+    using Law = std::variant<DSparkCPUGreedyTarget, DSparkCPUCompactTarget, DSparkCPUSamplerTarget>;
+    const auto *general = std::get_if<DSparkCPUSamplerRequest>(&request.sampling);
     const auto *compact = std::get_if<DSparkCPUCompactRequest>(&request.sampling);
     require(!compact || compact->topK <= targetSupport_, "requested target law exceeds its admitted compact support");
-    const Law operands = compact ? Law(DSparkCPUCompactTarget{.topK = compact->topK, .topP = compact->topP,
+    const Law operands = general ? Law(DSparkCPUSamplerTarget{.law = general->law, .history = general->history,
+        .seed = &view_.transaction.seed, .draft = view_.draft, .comparisons = view_.comparisons}) : compact ? Law(DSparkCPUCompactTarget{.topK = compact->topK, .topP = compact->topP,
         .temperature = compact->temperature, .seed = &view_.transaction.seed, .draft = view_.draft, .ids = view_.targetIds,
         .mass = view_.targetMass, .scratch = view_.targetScratch, .comparisons = view_.comparisons})
         : Law(DSparkCPUGreedyTarget{view_.targetIds, view_.targetScratch});
     active_.emplace(Active{DSparkCPUTargetSampler(view_.response.vocab, width_, operands),
-        compact ? DSparkDraftSelection::Stochastic : DSparkDraftSelection::Greedy, request.comparisons, request.stops});
+        compact || (general && !general->law.is_greedy()) ? DSparkDraftSelection::Stochastic : DSparkDraftSelection::Greedy, request.comparisons, request.stops,
+        request.depth, request.price});
     view_.transaction.seed = request.seed;
 }
 
@@ -146,6 +161,31 @@ void DSparkCPUGeneration::computeTarget(DeviceGraphExecutor &executor, IDeviceCo
     execute(target_.leaf(view_.transaction.evaluated), executor, context);
 }
 
+DSparkVerificationDepth DSparkCPUGeneration::propose(DeviceGraphExecutor &executor, IDeviceContext &context,
+    DSparkVerificationDepthInput live, int capacity)
+{
+    const auto &request = *active_;
+    auto &draft = request.draft == DSparkDraftSelection::Greedy ? greedyDraft_ : compactDraft_;
+    const auto choose = [&](int available) {
+        live.scheduledCap = available;
+        return chooseDSparkVerificationDepth(request.depth, live, view_.confidence, request.price);
+    };
+    if (method_ == DrafterMethod::DSparkBlock)
+    {
+        execute(draft, executor, context);
+        return choose(capacity);
+    }
+    DSparkVerificationDepth chosen;
+    for (int step = 0; step < capacity; ++step)
+    {
+        view_.transaction.step = step;
+        execute(draft, executor, context);
+        chosen = choose(step + 1);
+        if (chosen.proposals <= step) break; // Invalid, or this proposal does not pay for its row.
+    }
+    return chosen;
+}
+
 void DSparkCPUGeneration::publishFreshStop(int token)
 {
     auto *c = view_.response.control;
@@ -160,6 +200,22 @@ void DSparkCPUGeneration::publishFreshStop(int token)
     c[kDeviceGenerationControlLastTransactionDraftDepth] = 0;
     c[kDeviceGenerationControlLastTransactionEmittedTokenCount] = 1;
     *view_.response.anchor = -1;
+}
+
+bool DSparkCPUGeneration::publishLeading(std::int32_t token)
+{
+    auto *c = view_.response.control;
+    const int first = c[kDeviceGenerationControlResponseTokenCount];
+    const bool stopped = std::ranges::find(active_->stops, token) != active_->stops.end();
+    c[kDeviceGenerationControlOk] = 1;
+    c[kDeviceGenerationControlRequestComplete] = 1;
+    view_.response.response[first] = token;
+    active_->sampler.recordOutputs({&token, 1});
+    c[kDeviceGenerationControlResponseTokenCount] = first + 1;
+    c[kDeviceGenerationControlModelStopped] = stopped ? 1 : 0;
+    c[kDeviceGenerationControlNextLeadingCommittedOutputCount] = stopped ? 0 : 1;
+    *view_.response.anchor = stopped ? -1 : token;
+    return stopped;
 }
 
 DSparkCPUWindowResult DSparkCPUGeneration::decode(DeviceGraphExecutor &executor, IDeviceContext &context,
@@ -180,17 +236,33 @@ DSparkCPUWindowResult DSparkCPUGeneration::decode(DeviceGraphExecutor &executor,
     {
         const int chosen = request.sampler.first(prefillLogits_, frontier);
         require(chosen >= 0 && chosen < view_.response.vocab, "ordinary prefill failed to sample its first condition");
-        *view_.response.anchor = chosen;
-        c[kDeviceGenerationControlOk] = 1;
-        c[kDeviceGenerationControlRemainingTokenCount] = budget.tokens();
+        const bool stopped = publishLeading(chosen);
+        const bool last = budget.boundary() == DecodeStepBudgetBoundary::RequestHardLimit && budget.tokens() == 1;
+        if (last)
+        {
+            // Nothing may follow a request's own limit.
+            *view_.response.anchor = -1;
+            c[kDeviceGenerationControlNextLeadingCommittedOutputCount] = 0;
+        }
+        return {.tokens = {view_.response.response + first, 1}, .committed = 0, .transactions = 0, .attempted = 0, .accepted = 0,
+            .rejectedTransactions = 0, .verifierRows = 0, .lastDepth = 0, .lastEmitted = 0,
+            .paused = !stopped && !last, .stopped = stopped, .contextExhausted = false};
     }
-    else require(resumeDSparkPublicationWindow(view_.response, budget.tokens(), origin), "step cannot follow a terminal or unretired publication");
+    // The smallest window that never cuts a transaction short.
+    if (const int whole = request.comparisons + 1; budget.tokens() > whole) budget = DecodeStepBudget::window(whole);
+    require(resumeDSparkPublicationWindow(view_.response, budget.tokens(), origin), "step cannot follow a terminal or unretired publication");
     const auto snapshot = [&] {
         return std::array{c[kDeviceGenerationControlTransactionCount], c[kDeviceGenerationControlAttemptedDraftTokenCount],
             c[kDeviceGenerationControlAcceptedSpeculativeTokenCount], c[kDeviceGenerationControlRejectedTransactionCount],
             c[kDeviceGenerationControlVerifierTokenCount]};
     };
     const auto originalWork = snapshot();
+    int recorded = first;
+    const auto boundary = budget.boundary() == DecodeStepBudgetBoundary::PublicationWindow
+        ? DSparkBudgetBoundary::PublicationWindow : DSparkBudgetBoundary::Terminal;
+    auto publication = view_.response;
+    publication.boundary = &boundary;
+    publication.transactionOutputs = request.comparisons + 1;
     while (c[kDeviceGenerationControlOk] == 1 && c[kDeviceGenerationControlRequestComplete] == 0)
     {
         const int before = frontier, anchor = *view_.response.anchor;
@@ -198,18 +270,18 @@ DSparkCPUWindowResult DSparkCPUGeneration::decode(DeviceGraphExecutor &executor,
         require(before >= 0 && before < contextLimit_ && anchor >= 0 && anchor < view_.response.vocab && (carried == 0 || carried == 1),
             "invalid original sequence frontier or condition");
         const auto visibility = carried ? DSparkAnchorVisibility::AlreadyEmitted : DSparkAnchorVisibility::PendingOutput;
-        const auto boundary = budget.boundary() == DecodeStepBudgetBoundary::PublicationWindow
-            ? DSparkBudgetBoundary::PublicationWindow : DSparkBudgetBoundary::Terminal;
         auto bounds = DSparkPublicationBounds{anchor, visibility, c[kDeviceGenerationControlRemainingTokenCount],
             contextLimit_ - before, view_.response.vocab, 0, request.stops.data(), static_cast<int>(request.stops.size()), boundary};
         if (dsparkIsStop(bounds, anchor)) { publishFreshStop(anchor); break; }
         const DSparkVerificationDepthInput live{blockRows_, request.comparisons, contextLimit_ - before,
             bounds.remainingOutputs, visibility, false, draftLimit_ - before};
-        const auto depth = chooseDSparkVerificationDepth(DSparkVerificationDepthMode::Fixed, live, nullptr, {});
-        require(depth.valid(), "fixed comparison depth is not admitted for this exact request");
+        const int capacity = dsparkComparisonCapacity(live);
+        require(capacity >= 0, "comparison cap is not admitted for this exact request");
         view_.transaction.before = before;
-        if (depth.proposals > 0)
-            execute(request.draft == DSparkDraftSelection::Greedy ? greedyDraft_ : compactDraft_, executor, context);
+        // The draft runs only if at least one proposal could be used.
+        const auto depth = capacity > 0 ? propose(executor, context, live, capacity)
+            : chooseDSparkVerificationDepth(request.depth, live, nullptr, request.price);
+        if (!depth.valid()) throw std::runtime_error("DeepSeek-V4 drafter published an invalid confidence");
         computeTarget(executor, context, depth, before, anchor);
         bounds.proposals = depth.proposals;
         const int evaluated = view_.transaction.evaluated;
@@ -219,8 +291,11 @@ DSparkCPUWindowResult DSparkCPUGeneration::decode(DeviceGraphExecutor &executor,
         view_.transaction.accepted = decision.prefix().targetRowsToCommit;
         state_.publish(executor, context);
         frontier = before + view_.transaction.accepted;
-        if (!finalizeDSparkResponse(decision, view_.targetInput.tokens, frontier, view_.response))
+        if (!finalizeDSparkResponse(decision, view_.targetInput.tokens, frontier, publication))
             throw std::runtime_error("DeepSeek-V4 DSpark CPU canonical response publication failed");
+        const int emitted = c[kDeviceGenerationControlResponseTokenCount];
+        request.sampler.recordOutputs({view_.response.response + recorded, static_cast<std::size_t>(emitted - recorded)});
+        recorded = emitted;
     }
     const int last = c[kDeviceGenerationControlResponseTokenCount];
     if (c[kDeviceGenerationControlOk] != 1 || c[kDeviceGenerationControlRequestComplete] != 1 || last < first || frontier < initialFrontier)
@@ -258,13 +333,6 @@ DSparkCPUForcedOutput DSparkCPUGeneration::force(DeviceGraphExecutor &executor, 
         ++frontier;
         ++c[kDeviceGenerationControlPublishedStateCommitCount];
     }
-    c[kDeviceGenerationControlOk] = 1;
-    c[kDeviceGenerationControlRequestComplete] = 1;
-    view_.response.response[first] = token;
-    c[kDeviceGenerationControlResponseTokenCount] = first + 1;
-    c[kDeviceGenerationControlModelStopped] = stopped ? 1 : 0;
-    c[kDeviceGenerationControlNextLeadingCommittedOutputCount] = stopped ? 0 : 1;
-    *view_.response.anchor = stopped ? -1 : token;
-    return stopped ? DSparkCPUForcedOutput::Stopped : DSparkCPUForcedOutput::PendingInput;
+    return publishLeading(token) ? DSparkCPUForcedOutput::Stopped : DSparkCPUForcedOutput::PendingInput;
 }
 } // namespace llaminar2::deepseek4

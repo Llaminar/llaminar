@@ -34,7 +34,7 @@
 
 namespace llaminar2
 {
-    namespace deepseek4 { struct SharedFP8PreparedOwner; }
+    namespace deepseek4 { struct SharedFP8PreparedOwner; struct ProjectionFP8PreparedOwner; }
     class ITensorGemm;
     class ITensorFusedGateUpGemm;
     class PhysicalMemoryAuthority;
@@ -159,7 +159,9 @@ namespace llaminar2
             DeviceId device,
             std::shared_ptr<llaminar::v2::kernels::KernelFactory::PreparedGemmHandle> handle,
             std::optional<PhysicalMemoryOwner> memory_owner = std::nullopt,
-            std::shared_ptr<const deepseek4::SharedFP8PreparedOwner> sharedFP8 = {});
+            std::shared_ptr<const deepseek4::SharedFP8PreparedOwner> sharedFP8 = {},
+            std::shared_ptr<const deepseek4::ProjectionFP8PreparedOwner> projectionFP8 = {},
+            std::shared_ptr<const deepseek4::ProjectionFP8PreparedOwner> lowRankFP8 = {});
         /**
          * @brief Attach an existing prepared GEMM to a materialized binding.
          *
@@ -220,6 +222,13 @@ namespace llaminar2
         /** @brief Retain the exact shared-FP8 payload for this immutable prepared reference. */
         [[nodiscard]] std::shared_ptr<const deepseek4::SharedFP8PreparedOwner>
         sharedFP8Lifetime(const PreparedWeightRef &ref) const;
+
+        /** @brief Retain the immutable FP8 plane that holds the same values as this exact BF16 GEMM binding. */
+        [[nodiscard]] std::shared_ptr<const deepseek4::ProjectionFP8PreparedOwner>
+        projectionFP8Lifetime(const PreparedWeightRef &ref) const;
+        /** @brief The same for the low-rank matrix in front of this output projection. */
+        [[nodiscard]] std::shared_ptr<const deepseek4::ProjectionFP8PreparedOwner>
+        lowRankFP8Lifetime(const PreparedWeightRef &ref) const;
 
         /**
          * @brief Retain the exact prepared handle allocation while borrowing its GEMM.
@@ -525,6 +534,8 @@ namespace llaminar2
             std::shared_ptr<llaminar::v2::kernels::KernelFactory::PreparedGemmHandle> owned_handle;
             std::optional<PhysicalMemoryOwner> memory_owner; ///< Explicit allocator owner retained for derived physical slices.
             std::shared_ptr<const deepseek4::SharedFP8PreparedOwner> sharedFP8 = {};
+            std::shared_ptr<const deepseek4::ProjectionFP8PreparedOwner> projectionFP8 = {};
+            std::shared_ptr<const deepseek4::ProjectionFP8PreparedOwner> lowRankFP8 = {}; ///< Only behind Wo-B: the raw matrix Wo-A has no entry of its own.
 
             /// Resolve the active handle (owned or legacy).
             const llaminar::v2::kernels::KernelFactory::PreparedGemmHandle *activeHandle() const

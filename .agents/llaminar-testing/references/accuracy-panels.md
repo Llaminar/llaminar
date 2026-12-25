@@ -151,7 +151,9 @@ no release acceptance.
   beyond the extent a dated provenance record proves on a real checkpoint.
 - `llaminar_model_kld_canary --workload DESCRIPTOR --output FRESH_DIR -- ENGINE_ARGS`
   observes the same descriptor natively: exact model file, one local rank, MTP
-  off, prefix cache disabled, byte-equal reset replay. A rejected request does
+  off, prefix cache disabled, byte-equal reset replay. A saved `--config` may
+  select `[0]` explicitly when its discovery world is exactly one process. A
+  one-rank subset of a larger world is not equivalent. A rejected request does
   not create the directory or replace an existing receipt.
 - `scripts/ci/deepseek4_frozen_panel.py score` scores one topology. Inputs are
   the authored history descriptor, the CPU/FP32 exact-GGUF reference receipt

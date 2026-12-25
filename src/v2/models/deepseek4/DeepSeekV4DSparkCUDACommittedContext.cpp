@@ -2,15 +2,16 @@
  * @file DeepSeekV4DSparkCUDACommittedContext.cpp
  * @brief Bind original counted CUDA FC/KV and compact draft-ring publication to admitted owners.
  *
- * FC packs the surviving tape suffix once. All KV matrices share the normalized
- * FC input and its packed A; each contraction is joined into the original
+ * FC and KV matrices are Q8_0 or BF16 as in the file. Q8_0 packs the surviving
+ * tape suffix once, and all KV matrices share the normalized FC rows; each contraction is joined into the original
  * packed ring before its partial workspace is reused. No stage changes the
  * target's sequence frontier, and no host code observes the live extent.
  */
 #include "DeepSeekV4DSparkCUDACommittedContext.h"
 
-#include "DeepSeekV4DSparkContextLayout.h"
-#include "DeepSeekV4DSparkManifest.h"
+#include "DeepSeekV4CUDACommittedProjection.h"
+#include "DeepSeekV4DrafterContextLayout.h"
+#include "DeepSeekV4DrafterManifest.h"
 #ifdef HAVE_CUDA
 #include "backends/cuda/CUDAHardwareMetadata.h"
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
@@ -21,7 +22,6 @@
 #include "interfaces/IWorkspaceConsumer.h"
 #include "tensors/TensorKernels.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4DSparkCommittedSuffix.h"
-#include "kernels/cuda/gemm/CUDADSparkCommittedQ8Projection.h"
 #include "memory/BufferArena.h"
 #include "transfer/TransferEngine.h"
 #endif
@@ -40,15 +40,14 @@ void require(bool valid, const char *why)
 }
 
 /** @brief Canonical allocation and archive geometry for the sidecar's packed rings. */
-DeepSeekV4DSparkContextLayout ringLayout(const DeepSeekV4DSparkManifest &m)
+DeepSeekV4DrafterContextLayout ringLayout(const DeepSeekV4DrafterManifest &m)
 {
     return m.contextLayout();
 }
 
 #ifdef HAVE_CUDA
-namespace backend = ::llaminar2::cuda;
-using G = DSparkGlobalWeight;
-using S = DSparkStageWeight;
+using G = DrafterGlobalWeight;
+using S = DrafterStageWeight;
 using B = BufferId;
 constexpr auto kQuant = GemmWorkspaceBuffers::QUANT_A;
 constexpr auto kScales = GemmWorkspaceBuffers::SCALES_A_BLOCKWISE;
@@ -59,23 +58,24 @@ constexpr char kKV[] = "dspark.context.kv_rows";
 /** @brief Immutable cold geometry shared by planner and native stage. */
 struct Footprint
 {
-    int pitch, processors;
-    std::size_t quantBytes, scaleBytes, partialBytes, fcBytes, kvBytes, sites;
-    std::vector<backend::DSparkCommittedQ8Geometry> contractions;
+    int pitch;
+    CommittedProjectionScratch scratch; ///< Extents only.
+    std::size_t fcBytes, kvBytes, sites;
+    std::vector<CommittedProjectionQuote> projections; ///< FC, then one KV matrix per stage.
 
-    /** @return Standard serial Q8 scratch plus disjoint transient FC/KV rows. */
+    /** @return Standard serial scratch plus disjoint transient FC/KV rows. */
     WorkspaceRequirements requirements() const
     {
         WorkspaceRequirements out;
-        for (const auto &[name, extent] : {std::pair<const char *,std::size_t>{kQuant, quantBytes},
-                 {kScales, scaleBytes}, {kPartials, partialBytes}, {kFC, fcBytes}, {kKV, kvBytes}})
+        for (const auto &[name, extent] : {std::pair<const char *,std::size_t>{kQuant, scratch.quantBytes},
+                 {kScales, scratch.scaleBytes}, {kPartials, scratch.partialBytes}, {kFC, fcBytes}, {kKV, kvBytes}})
             if (extent) out.buffers.emplace_back(name, extent);
         return out;
     }
 };
 
 /** @brief Validate original formats and calculate actual maximum simultaneously live planes. */
-Footprint quote(const DeepSeekV4DSparkManifest &m, DeviceId device, int bucketRows)
+Footprint quote(const DeepSeekV4DrafterManifest &m, DeviceId device, int bucketRows)
 {
     require(device.is_cuda() && device.is_valid() && bucketRows > 0 && bucketRows <= m.contextLimit(),
         "requires its exact original CUDA bucket and participant");
@@ -86,22 +86,17 @@ Footprint quote(const DeepSeekV4DSparkManifest &m, DeviceId device, int bucketRo
     require(m.captureWidth() > 0 && m.hidden() > 0 && dim > 0 &&
         static_cast<std::size_t>(pitch) <= max / sizeof(float) /
             static_cast<std::size_t>(std::max({m.captureWidth(), m.hidden(), dim})), "projection footprint overflow");
-    const auto packed = static_cast<std::size_t>(pitch) * std::max(m.captureWidth(), m.hidden());
-    Footprint f{pitch, hardware.sm_count, packed, packed / 32u * sizeof(float), 0,
-        static_cast<std::size_t>(pitch) * m.hidden() * sizeof(float), static_cast<std::size_t>(pitch) * dim * sizeof(float), 3u, {}};
-    const auto add = [&](const GGUFTensorInfo &source, int n, int k, bool fc) {
-        require(ggufToTensorType(source.type) == TensorType::Q8_0 && source.dimensions.size() == 2 &&
-            source.dimensions[0] == static_cast<std::size_t>(n) && source.dimensions[1] == static_cast<std::size_t>(k),
-            "counted context needs the exact original native Q8_0 projection; no conversion is admitted");
-        const auto schedule = backend::DSparkCommittedQ8Schedule::quote(n, k, pitch, hardware.sm_count);
-        require(schedule.partialElements <= max / sizeof(float), "ordered plane workspace overflow");
-        f.partialBytes = std::max(f.partialBytes, schedule.partialElements * sizeof(float));
-        f.sites += fc ? schedule.contractionSites() : 2u; // KV contracts, then folds/norms/packs in one work node.
-        f.contractions.push_back(schedule);
+    Footprint f{pitch, {}, static_cast<std::size_t>(pitch) * m.hidden() * sizeof(float), static_cast<std::size_t>(pitch) * dim * sizeof(float), 0u, {}};
+    const auto add = [&](const GGUFTensorInfo &source, int n, int k) {
+        f.projections.push_back(CommittedProjectionQuote::of(source, n, k, pitch, hardware.sm_count));
+        f.scratch.include(f.projections.back());
     };
-    add(m.global(G::MainProjection).tensor, m.hidden(), m.captureWidth(), true);
-    for (std::size_t layer = 0; layer < m.stages(); ++layer)
-        add(m.stage(layer, S::KV).tensor, dim, m.hidden(), false);
+    add(m.global(G::MainProjection).tensor, m.hidden(), m.captureWidth());
+    for (std::size_t layer = 0; layer < m.stages(); ++layer) add(m.stage(layer, S::KV).tensor, dim, m.hidden());
+    const auto &fc = f.projections.front();
+    f.sites = fc.packSites() + fc.rowSites() + 1u; // The last one normalizes.
+    const bool sharedPack = std::any_of(f.projections.begin() + 1, f.projections.end(), [](const auto &q) { return q.packSites() != 0; });
+    f.sites += (sharedPack ? 1u : 0u) + 2u * m.stages(); // A KV matrix is projected, then folded, normalized and packed in one node.
     return f;
 }
 
@@ -113,12 +108,10 @@ struct Operands
     std::size_t countWord;
 };
 
-/** @brief One original immutable GEMM encoding and its bound FP32 gain. */
+/** @brief One matrix and the FP32 gain of the norm behind it. */
 struct Projection
 {
-    ITensorGemm *engine;
-    DeviceNativeQuantisedMatrixDesc matrix;
-    backend::DSparkCommittedQ8Schedule schedule;
+    CommittedProjection matrix;
     TensorBase *gain;
 };
 
@@ -127,7 +120,7 @@ class CountedContext final : public IComputeStage, public IWorkspaceConsumer, pu
 {
 public:
     /** @brief Pin matching cold quote, prepared weight encodings and original device roles. */
-    CountedContext(std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner, Operands operands, int bucketRows)
+    CountedContext(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, Operands operands, int bucketRows)
         : IComputeStage(owner->device()), owner_(std::move(owner)), operands_(operands), bucket_(bucketRows),
           footprint_(quote(owner_->manifest(), device(), bucket_)), layout_(ringLayout(owner_->manifest())),
           projections_(resolveProjections()), storage_(device(), roots()) {}
@@ -154,11 +147,12 @@ public:
             workspace_ && workspace_->id() && workspace_->isAllocated(), "capture lacks its original CUDA workspace and stream");
         if (stream_) { requireSeal(stream); return true; }
         storage_.seal();
-        a_ = workspace_->retainBuffer(kQuant, 0, footprint_.quantBytes);
-        scales_ = workspace_->retainBuffer(kScales, 0, footprint_.scaleBytes);
+        const auto &s = footprint_.scratch;
+        if (s.quantBytes) a_ = workspace_->retainBuffer(kQuant, 0, s.quantBytes);
+        if (s.scaleBytes) scales_ = workspace_->retainBuffer(kScales, 0, s.scaleBytes);
         fc_ = workspace_->retainBuffer(kFC, 0, footprint_.fcBytes);
         kv_ = workspace_->retainBuffer(kKV, 0, footprint_.kvBytes);
-        if (footprint_.partialBytes) partials_ = workspace_->retainBuffer(kPartials, 0, footprint_.partialBytes);
+        if (s.partialBytes) partials_ = workspace_->retainBuffer(kPartials, 0, s.partialBytes);
         generation_ = workspace_->id();
         stream_ = stream;
         requireSeal(stream);
@@ -176,38 +170,34 @@ public:
         exec.requirePreparedOutput(operands_.ring);
         const auto &m = owner_->manifest();
         const auto *count = static_cast<const std::int32_t *>(operands_.count->gpu_data_ptr()) + operands_.countWord;
-        const backend::DSparkCommittedQ8Rows rows(count, bucket_, footprint_.pitch);
+        const CommittedProjectionRows rows{count, bucket_, footprint_.pitch};
         const DSparkCommittedSuffixSource source{count, static_cast<const std::int32_t *>(operands_.positions->gpu_data_ptr()),
             bucket_, m.window(), m.contextLimit()};
-        auto *quant = static_cast<std::int8_t *>(a_->data());
-        auto *scales = static_cast<float *>(scales_->data());
+        auto scratch = footprint_.scratch;
+        if (a_) scratch.quant = static_cast<std::int8_t *>(a_->data());
+        if (scales_) scratch.scales = static_cast<float *>(scales_->data());
+        if (partials_) scratch.partials = static_cast<float *>(partials_->data());
         auto *projected = static_cast<float *>(fc_->data());
         auto *latent = static_cast<float *>(kv_->data());
+        const int ordinal = device().ordinal;
         const auto cells = [&](int width) { return static_cast<std::size_t>(footprint_.pitch) * width; };
-        const auto pack = [&](const float *values, int k) {
-            backend::recordDSparkCommittedQ8Activation(rows, {values, quant, scales, cells(k), footprint_.quantBytes,
-                footprint_.scaleBytes / sizeof(float), k}, device().ordinal, stream);
-        };
-        const auto contraction = [&](const Projection &p, float *output) {
-            return backend::DSparkCommittedQ8Contraction{p.matrix, quant, scales, output,
-                partials_ ? static_cast<float *>(partials_->data()) : nullptr, footprint_.quantBytes,
-                footprint_.scaleBytes / sizeof(float), cells(p.matrix.n), footprint_.partialBytes / sizeof(float)};
-        };
         const auto gain = [](const Projection &p) {
-            return std::span<const float>{static_cast<const float *>(p.gain->gpu_data_ptr()), static_cast<std::size_t>(p.matrix.n)};
+            return std::span<const float>{static_cast<const float *>(p.gain->gpu_data_ptr()), static_cast<std::size_t>(p.matrix.columns())};
         };
         const auto &fc = projections_.front();
-        pack(static_cast<const float *>(operands_.capture->gpu_data_ptr()), fc.matrix.k);
-        backend::recordDSparkCommittedQ8Contraction(rows, fc.schedule, contraction(fc, projected), device().ordinal, stream);
-        recordCUDADeepSeekV4DSparkCommittedFCNorm(source, gain(fc), {projected, cells(fc.matrix.n)}, m.normEps(), stream);
-        pack(projected, m.hidden());
+        const auto *tape = static_cast<const float *>(operands_.capture->gpu_data_ptr());
+        if (fc.matrix.quantized()) fc.matrix.recordPack(rows, tape, scratch, ordinal, stream);
+        fc.matrix.recordRows(rows, tape, scratch, projected, ordinal, stream);
+        recordCUDADeepSeekV4DSparkCommittedFCNorm(source, gain(fc), {projected, cells(fc.matrix.columns())}, m.normEps(), stream);
+        const auto packed = std::find_if(projections_.begin() + 1, projections_.end(), [](const Projection &p) { return p.matrix.quantized(); });
+        if (packed != projections_.end()) packed->matrix.recordPack(rows, projected, scratch, ordinal, stream);
         auto *ring = static_cast<std::uint8_t *>(operands_.ring->gpu_data_ptr());
         for (std::size_t l = 0; l < m.stages(); ++l)
         {
             const auto &p = projections_[l + 1u];
-            const auto tiles = backend::recordDSparkCommittedQ8Tiles(rows, p.schedule, contraction(p, latent), device().ordinal, stream);
+            const auto tiles = p.matrix.recordTiles(rows, projected, scratch, latent, ordinal, stream);
             recordCUDADeepSeekV4DSparkCommittedSuffixKV({source, m.kvFormat(), m.rope(), m.normEps(), gain(p),
-                {tiles.data, cells(p.matrix.n) * tiles.planes}, tiles.planes, {ring + l * layout_.stageBytes(), layout_.stageBytes()}}, stream);
+                {tiles.data, cells(p.matrix.columns()) * tiles.planes}, tiles.planes, {ring + l * layout_.stageBytes(), layout_.stageBytes()}}, stream);
         }
         exec.publish(operands_.ring);
         return true;
@@ -250,7 +240,7 @@ public:
         mix(bucket_); mix(footprint_.pitch); mix(footprint_.sites); mix(operands_.countWord);
         mix(static_cast<std::uint64_t>(operands_.countId)); mix(static_cast<std::uint64_t>(operands_.positionsId));
         for (auto *root : roots()) mix(reinterpret_cast<std::uintptr_t>(root));
-        for (const auto &p : projections_) { mix(reinterpret_cast<std::uintptr_t>(p.engine)); mix(p.schedule.partitions()); }
+        for (const auto &p : projections_) mix(p.matrix.signature());
         return h ? h : 1;
     }
 protected:
@@ -272,14 +262,11 @@ private:
         std::vector<Projection> out;
         out.reserve(1u + m.stages());
         const auto add = [&](const WeightBinding &w, ITensorGemm &kernel, const WeightBinding &g, int n, int k) {
-            DeviceNativeQuantisedMatrixDesc matrix{};
-            require(w.tensor && w.tensor->native_type() == TensorType::Q8_0 && w.prepared && w.prepared->device == device() &&
-                kernel.inspectPreparedNativeQuantisedMatrixDesc(matrix) && matrix.n == n && matrix.k == k &&
-                g.tensor && g.tensor->native_type() == TensorType::FP32 && g.tensor->size_bytes() == static_cast<std::size_t>(n) * sizeof(float),
-                "loaded FC/KV lost its original native weight or immutable gain");
-            const auto schedule = backend::DSparkCommittedQ8Schedule::resolve(matrix, footprint_.pitch, footprint_.processors);
-            require(schedule.geometry() == footprint_.contractions.at(out.size()), "loaded native schedule disagrees with cold quote");
-            out.push_back({&kernel, matrix, schedule, g.tensor});
+            require(w.tensor && w.prepared && w.prepared->device == device() && g.tensor && g.tensor->native_type() == TensorType::FP32 &&
+                g.tensor->size_bytes() == static_cast<std::size_t>(n) * sizeof(float), "loaded FC/KV lost its original native weight or immutable gain");
+            const auto &quoted = footprint_.projections.at(out.size());
+            require(quoted.columns == n && quoted.reduction == k, "loaded FC/KV disagrees with its cold quote");
+            out.push_back({CommittedProjection::resolve(quoted, kernel), g.tensor});
         };
         add(owner_->global(G::MainProjection), owner_->globalGemm(G::MainProjection), owner_->global(G::MainNorm), m.hidden(), m.captureWidth());
         for (std::size_t l = 0; l < m.stages(); ++l)
@@ -293,19 +280,14 @@ private:
         for (const auto &[name, lease] : {std::pair{kQuant, a_}, {kScales, scales_}, {kFC, fc_}, {kKV, kv_}, {kPartials, partials_}})
             if (lease) require(lease->data() == workspace_->getBuffer(name), "serial workspace address changed after capture seal");
         storage_.validate();
-        for (const auto &p : projections_)
-        {
-            DeviceNativeQuantisedMatrixDesc current{};
-            require(p.engine->inspectPreparedNativeQuantisedMatrixDesc(current) && p.schedule.matches(current),
-                "original prepared matrix changed after capture seal");
-        }
+        for (const auto &p : projections_) require(p.matrix.unchanged(), "original prepared matrix changed after capture seal");
     }
 
-    const std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner_;
+    const std::shared_ptr<const DeepSeekV4PreparedDrafter> owner_;
     const Operands operands_;
     const int bucket_;
     const Footprint footprint_;
-    const DeepSeekV4DSparkContextLayout layout_;
+    const DeepSeekV4DrafterContextLayout layout_;
     const std::vector<Projection> projections_;
     PreparedStorage storage_;
     DeviceWorkspaceManager *workspace_ = nullptr;
@@ -316,7 +298,7 @@ private:
 #endif
 } // namespace
 
-GraphArenaStorageEntry DSparkCUDACommittedContext::declareRing(const DeepSeekV4DSparkManifest &m, DeviceId device)
+GraphArenaStorageEntry DSparkCUDACommittedContext::declareRing(const DeepSeekV4DrafterManifest &m, DeviceId device)
 {
     const auto bytes = ringLayout(m).ringBytes();
     require(device.is_cuda() && device.is_valid() && bytes % sizeof(std::int32_t) == 0, "invalid CUDA ring extent");
@@ -325,7 +307,7 @@ GraphArenaStorageEntry DSparkCUDACommittedContext::declareRing(const DeepSeekV4D
         .tensor_type = BufferTensorType::INT32, .device = device}};
 }
 
-WorkspaceRequirements DSparkCUDACommittedContext::quoteWorkspace(const DeepSeekV4DSparkManifest &m, DeviceId device, int bucketRows)
+WorkspaceRequirements DSparkCUDACommittedContext::quoteWorkspace(const DeepSeekV4DrafterManifest &m, DeviceId device, int bucketRows)
 {
 #ifdef HAVE_CUDA
     return quote(m, device, bucketRows).requirements();
@@ -336,19 +318,19 @@ WorkspaceRequirements DSparkCUDACommittedContext::quoteWorkspace(const DeepSeekV
 }
 
 std::unique_ptr<IComputeStage> DSparkCUDACommittedContext::makeStage(
-    std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner, BufferArena &arena, int bucketRows)
+    std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, BufferArena &arena, int bucketRows)
 {
     return bindStage(std::move(owner), arena, bucketRows, Source::CountedPrefill);
 }
 
 std::unique_ptr<IComputeStage> DSparkCUDACommittedContext::makeAcceptedStage(
-    std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner, BufferArena &arena, int maxRows)
+    std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, BufferArena &arena, int maxRows)
 {
     return bindStage(std::move(owner), arena, maxRows, Source::AcceptedVerifier);
 }
 
 std::unique_ptr<IComputeStage> DSparkCUDACommittedContext::bindStage(
-    std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner, BufferArena &arena, int bucketRows, Source source)
+    std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, BufferArena &arena, int bucketRows, Source source)
 {
 #ifdef HAVE_CUDA
     require(owner && arena.isAllocated(), "context requires its materialized paired arena and sidecar");
@@ -356,8 +338,10 @@ std::unique_ptr<IComputeStage> DSparkCUDACommittedContext::bindStage(
     const auto &m = owner->manifest();
     const auto root = [&](B id, TensorType type, std::size_t bytes) {
         auto *t = dynamic_cast<TensorBase *>(arena.getTensor(id));
-        require(t && t->native_type() == type && t->transferStorageOwner() == t && !t->is_view() &&
-            t->current_device() == device && t->gpu_data_ptr() && t->size_bytes() >= bytes, "invalid original canonical arena role");
+        const char *problem = !t ? "is not registered" : t->native_type() != type ? "has another element type"
+            : t->transferStorageOwner() != t || t->is_view() ? "borrows its storage" : !t->gpu_data_ptr() ? "has no device storage"
+            : t->current_device() != device ? "is not current on this device" : t->size_bytes() < bytes ? "is too small" : nullptr;
+        if (problem) throw std::invalid_argument(std::string("DeepSeek-V4 CUDA committed context: ") + bufferIdName(id) + " " + problem);
         return t;
     };
     const auto ring = declareRing(m, device);

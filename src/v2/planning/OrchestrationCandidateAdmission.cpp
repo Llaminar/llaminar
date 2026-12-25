@@ -20,11 +20,14 @@
 #include "execution/mpi_orchestration/ExecutionPlanBuilder.h"
 #include "execution/local_execution/engine/PrefillBucketUtils.h"
 #include "loaders/ModelLoader.h"
+#include "models/deepseek4/DeepSeekV4SpeculativeAdmission.h"
 #include "utils/DebugEnv.h"
 #include "utils/PrefillGraphBucketDefaults.h"
 #include <algorithm>
 #include <iterator>
 #include <stdexcept>
+#include <tuple>
+#include <utility>
 
 namespace llaminar2
 {
@@ -137,6 +140,22 @@ namespace llaminar2
         AutomaticOrchestrationCandidate candidate, const PlanningModelSource &source,
         const OrchestrationCandidateMemoryPolicy &policy, PlanningAdmissionPreparation *preparation)
     {
+        // The resolver replaces the recurrent MTP projection by its speculative plan.
+        // A saved placement must resolve to that plan again, so it keeps the request.
+        const auto authored = std::pair{candidate.config.mtp, candidate.config.mtp_activation_policy};
+        std::optional<ResolvedRankOrchestration::SpeculationNote> note;
+        auto admitted = admitResolved(std::move(candidate), source, policy, preparation, note);
+        if (source.metadata().drafterPair())
+            std::tie(admitted.candidate_.config.mtp, admitted.candidate_.config.mtp_activation_policy) = authored;
+        admitted.speculation_note_ = std::move(note);
+        return admitted;
+    }
+
+    AdmittedOrchestrationCandidate AdmittedOrchestrationCandidate::admitResolved(
+        AutomaticOrchestrationCandidate candidate, const PlanningModelSource &source,
+        const OrchestrationCandidateMemoryPolicy &policy, PlanningAdmissionPreparation *preparation,
+        std::optional<ResolvedRankOrchestration::SpeculationNote> &note)
+    {
         if (candidate.config.model_path != source.path() || candidate.config.shared_predictor != source.predictorSource())
             throw std::invalid_argument("Candidate model path does not name the retained planning source");
         if (!std::holds_alternative<ApplyOrchestrationRequest>(resolveOrchestrationIntent(candidate.config)))
@@ -150,12 +169,15 @@ namespace llaminar2
         std::optional<PlanningAdmissionPreparation> local_preparation;
         if (!preparation) { local_preparation.emplace(loader,model,policy.weight_load); preparation=&*local_preparation; }
         preparation->requireOriginal(loader,model,policy.weight_load);
-        resolveMTPStartupPolicy(candidate.config, profile);
+        if (!model.drafterPair())
+        {
+            resolveMTPStartupPolicy(candidate.config, profile);
+            // Direct callers of candidate admission must obey the same learned-
+            // predictor contract as automatic startup, before publishing a BOM.
+            if (retainsMTPGraphCapacity(candidate.config.mtp))
+                preparation->requireMTP();
+        }
         resolveModelCollectiveStartupPolicy(candidate.config, profile);
-        // Direct callers of candidate admission must obey the same learned-
-        // predictor contract as automatic startup, before publishing a BOM.
-        if (retainsMTPGraphCapacity(candidate.config.mtp))
-            preparation->requireMTP();
         const auto &inventory = candidate.membership.inventory();
         const auto &weight_load = preparation->weightLoadGeometry();
 
@@ -173,6 +195,7 @@ namespace llaminar2
         // normalized configuration rather than the unbound proposal or a second
         // frontend reconstruction of continuation and expert-only roles.
         candidate.config = compiled.front().config();
+        note = compiled.front().speculationNote();
         const auto &config = candidate.config;
         if (!compiled.front().pipelineStages().empty())
         {
@@ -213,6 +236,22 @@ namespace llaminar2
             return {std::move(candidate), std::move(ranks), std::move(devices),
                 std::move(certificate), nullptr, std::move(pipeline)};
         }
+        // Match the original standalone LocalTP owner before either dense or
+        // overlay capacity solving. Never charge expert-only domains as TP, or
+        // interpret an execution rank as its pre-selection discovery rank.
+        if (policy.cuda_peer_push)
+            for (auto &rank : ranks)
+            {
+                if (!rank.usesLocalTP() || (rank.local_tp_backend != CollectiveBackendType::NCCL &&
+                                            rank.local_tp_backend != CollectiveBackendType::AUTO))
+                    continue;
+                std::vector<DeviceId> devices;
+                for (const auto &member : rank.local_tp_devices) devices.push_back(member.toLocalDeviceId());
+                if (!std::all_of(devices.begin(), devices.end(), [](DeviceId d) { return d.is_cuda(); })) continue;
+                const int original = candidate.membership.discoveryRanks().at(rank.rank);
+                rank.runtime.rank_ordered_resources = policy.cuda_peer_push->at(original).project(
+                    inventory.ranks.at(rank.rank), devices);
+            }
         const bool overlay = compiled.front().overlayExecution().has_value();
         if (std::any_of(compiled.begin(), compiled.end(), [&](const auto &rank) {
                 return rank.overlayExecution().has_value() != overlay;
@@ -232,6 +271,11 @@ namespace llaminar2
                     .captured_prefill_buckets = policy.prefill_bucket_rows,
                     .max_gpu_memory_bytes = config.memoryLimitBytes(DeviceType::CUDA),
                     .max_cpu_memory_bytes = config.memoryLimitBytes(DeviceType::CPU)});
+                if (rank.speculation)
+                {
+                    if (local.size() != 1) throw std::logic_error("DeepSeek-V4 speculation requires one participant");
+                    deepseek4::declareSpeculativeMemory(source.drafterLoader(), model, *rank.speculation, config.top_k, local.front());
+                }
                 const auto found=policy.native_context_budgets.find(candidate.membership.discoveryRanks().at(rank.rank));
                 for(auto& cfg:local)if(cfg.device.is_gpu()){
                     const auto* keys=found==policy.native_context_budgets.end()?nullptr:&found->second;
@@ -294,11 +338,13 @@ namespace llaminar2
             throw std::logic_error("Automatic GPU overlay admission requires production captured generation");
         const auto &runtime = ranks.front().runtime;
         const auto &mtp = runtime.mtp;
-        const int decode_rows = retainsMTPGraphCapacity(mtp) ? std::max(1, resolveMTPRetainedTargetQueryRows(mtp)) : 1;
+        const int decode_rows = retainsMTPGraphCapacity(mtp) ? std::max(1, resolveMTPRetainedTargetQueryRows(mtp))
+            : ranks.front().speculative_target_rows;
         const auto family = resolveMoEOverlayInferenceGraphFamilyIdentity(loader, loader.architecture(), loader.blockCount(),
             retainsMTPGraphCapacity(mtp) ? MoEOverlayMTPGraphFamilyPolicy::RetainModelSidecars : MoEOverlayMTPGraphFamilyPolicy::MainOnly,
             1, std::max(decode_rows, std::max(1, runtime.moe_routed_prefill.overlay_segment_rows)),
-            decode_rows, std::max(1, runtime.batch_size), resolveMTPRetainedDraftCapacity(mtp));
+            decode_rows, std::max(1, runtime.batch_size),
+            retainsMTPGraphCapacity(mtp) ? resolveMTPRetainedDraftCapacity(mtp) : decode_rows - 1);
         const auto &manifest = preparation->manifest(0,family.routedLayerCapacity(),family.routedLayerCapacity());
         const auto capacity_policy = resolveMoEOverlayCapacityAdmissionPolicy(
             overlay_plan, config, inventory.world_size, family.routedLayerCapacity(), profile.expert_count);
@@ -346,6 +392,11 @@ namespace llaminar2
                     inputs.local_capacity.native_ordering_events=policy.native_ordering_events;
                     inputs.local_capacity.retained_host_services = projectPlanningHostServiceBudget(
                         policy.retained_host_services, candidate.membership, ranks[index].rank);
+                    if (ranks[index].speculation)
+                        inputs.local_capacity.declare_speculation = [&](DevicePlanConfig &member, int members) {
+                            deepseek4::declareSpeculativeMemory(source.drafterLoader(), model, *ranks[index].speculation,
+                                config.top_k, member, members);
+                        };
                     local.push_back(MoEOverlayLocalCapacityPlanner::plan(inputs.local_capacity));
                     segments.push_back(inputs.prefill_segment_rows);
                     budgets.insert(budgets.end(), local.back().physical_budgets.begin(), local.back().physical_budgets.end());

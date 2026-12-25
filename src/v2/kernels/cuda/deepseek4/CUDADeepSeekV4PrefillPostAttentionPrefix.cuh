@@ -8,6 +8,7 @@
  */
 #pragma once
 
+#include "CUDADeepSeekV4VerifierRowTile.cuh"
 #include "CUDADeepSeekV4PrefillOutputTiles.cuh"
 #include "CUDADeepSeekV4PrefillHCReadWarp.cuh"
 #include "CUDADeepSeekV4PrefillInlineDense.cuh"
@@ -20,6 +21,8 @@ namespace llaminar2::deepseek4::cuda::post_attention
 {
     /** @brief Whether the participant owns the projection here or consumes a prior FP32 collective. */
     enum class AttentionHCProducer : std::uint8_t { LocalProjection, Reduced };
+    /** @brief stored form of the residual trunk around this owner's attention write. */
+    enum class PrefillHCTrunk : std::uint8_t { FP32, BF16, BF16ToFP32 };
 
     /** @brief The original weights and observations upstream of expert placement. */
     struct PrefillBF16PostAttentionPrefix
@@ -30,7 +33,8 @@ namespace llaminar2::deepseek4::cuda::post_attention
         // field, enclosing packet and following `resident` argument keep
         // their exact offsets for the original verifier and decode work.
         CountedPostArithmetic arithmetic = CountedPostArithmetic::Original;
-        PrefillHCMixerArithmetic mixerArithmetic = PrefillHCMixerArithmetic::OrderedFP32;
+        PrefillHCTrunk hcTrunk = PrefillHCTrunk::FP32;
+        bool attentionBlock16 = false; ///< the reduced attention block is compact BF16.
         wave::ResidentDenseK32Bank mixBank;
         wave::ResidentProjectionWave<1u> ffnMix;
         HCReadArgs ffnRead;
@@ -47,6 +51,8 @@ namespace llaminar2::deepseek4::cuda::post_attention
     // per-CTA work; there is no request-dependent arithmetic selector.
     inline constexpr unsigned kRouterRows = 8, kRouterExperts = 8;
     static_assert(cuda_detail::kThreads == prefill_router::kThreads);
+    // The FFN HC mixer's position-major tile owns one original chain per thread.
+    static_assert(cuda_detail::kThreads == wave::position_major::kChains);
 
     /** @brief Exclusive CTA scratch. Every physical view is live only until the next grid join. */
     template<int ExpertCapacity, int TopKCapacity> union PrefillBF16PostAttentionScratch
@@ -87,22 +93,47 @@ namespace llaminar2::deepseek4::cuda::post_attention
      * @pre The FFN trunk is the output attention HC wrote. The FFN read's
      *      bank is the original hidden operand of the BF16 router. Its mix wave
      *      reuses the already admitted K32 bank (not additional storage).
+     * @tparam MixerDelivery Position-major FFN HC mixer pass rows and lookahead fixed by the
+     *         composing owner's register budget; operand delivery only.
      */
     template<tiles::ResidentBK64TileDomain Domain, AttentionHCProducer Producer, bool RoundInThisMember, bool PairedShared,
-        int ExpertCapacity, int TopKCapacity>
+        int ExpertCapacity, int TopKCapacity, wave::position_major::Delivery MixerDelivery = wave::position_major::Delivery{},
+        bool ExactRows = false>
     __device__ __forceinline__ void publishPrefillBF16PostAttentionPrefix(const PrefillBF16PostAttentionPrefix &a,
         unsigned rows, PrefillBF16PostAttentionScratch<ExpertCapacity, TopKCapacity> &scratch,
         cooperative_groups::grid_group grid, inline_dense::Scratch *dense, std::uint16_t *plane)
     {
+        if (a.hcTrunk != PrefillHCTrunk::FP32) cuda_detail::invalidDeviceState(); // only the grouped BF16 owner
         if constexpr (Producer == AttentionHCProducer::LocalProjection)
             publishPrefillAttentionOutput<Domain>(a.attention, rows, scratch.attention, grid);
         else
             publishResidentAttentionHC(a.attention.trunk, rows, grid);
+        // The FFN HC mixer (hc*hidden = 16384 by 24 for the released model) keeps
+        // its ordered FP32 cell arithmetic; the position-major form only removes
+        // the shared staging and per-step joins of its K loop. Every owner of this
+        // prefix is a 256-thread CTA, so the full-block phase spans the 256 chains.
+        constexpr auto mixerForm = wave::ResidentFloatingTileForm::PositionMajor;
+        const auto mix = [&] {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
-        wave::publishResidentProjectionWave<Domain, PairedShared>(a.ffnMix, a.mixBank, rows, scratch.projection, grid);
+            wave::publishResidentProjectionWave<Domain, PairedShared, mixerForm, MixerDelivery>(a.ffnMix, a.mixBank, rows,
+                scratch.projection, grid);
 #else
-        wave::publishResidentProjectionWave<Domain>(a.ffnMix, a.mixBank, rows, scratch.projection, grid);
+            wave::publishResidentProjectionWave<Domain, false, mixerForm, MixerDelivery>(a.ffnMix, a.mixBank, rows,
+                scratch.projection, grid);
 #endif
+        };
+        if constexpr (ExactRows)
+        {
+            // The mixer is one matrix. A verifier's few rows share one read of each BF16 column.
+            const auto &p = a.ffnMix.projections[0];
+            if (p.kind == wave::ResidentProjectionEncoding::BF16 && verifier_rows::fits(a.ffnMix.input, p.floating, a.ffnMix.reduction))
+            {
+                verifier_rows::publish(a.ffnMix, rows);
+                grid.sync();
+            }
+            else mix();
+        }
+        else mix();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
         hc_warp::publishRows<PairedShared>(a.ffnRead, rows, scratch.ffnReadWarp);
 #else

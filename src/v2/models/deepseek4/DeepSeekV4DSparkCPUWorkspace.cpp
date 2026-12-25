@@ -8,7 +8,7 @@
  */
 #include "DeepSeekV4DSparkCPUWorkspace.h"
 
-#include "DeepSeekV4DSparkManifest.h"
+#include "DeepSeekV4DrafterManifest.h"
 #include "kernels/cpu/CPUInvocationWorkspace.h"
 #include "kernels/cpu/gemm/CPUProjectionWorkspaceContract.h"
 #include "loaders/ModelLoader.h"
@@ -26,21 +26,21 @@ namespace llaminar2::deepseek4
 std::shared_ptr<const DSparkCPUWorkspacePlan> DSparkCPUWorkspacePlan::declare(ModelLoader &loader,
     std::shared_ptr<const PlanningTensorIndex> target, int width, DeviceId device, int context)
 {
-    const auto *manifest = loader.dsparkManifest();
+    const auto *manifest = loader.drafterManifest();
     if (!manifest || !target || !device.is_cpu() || !device.is_valid() ||
-        loader.predictorMaterialization() != SharedPredictorMaterialization::Active || !loader.dsparkArtifactIdentity())
-        throw std::invalid_argument("DeepSeek-V4 DSpark CPU workspace requires its original active paired source and allocator");
+        loader.predictorMaterialization() != SharedPredictorMaterialization::Active || !loader.drafterArtifactIdentity())
+        throw std::invalid_argument("DeepSeek-V4 drafter CPU workspace requires its original active paired source and allocator");
     const auto &m = *manifest;
     const auto &profile = target->profile();
     if (profile.architecture != "deepseek4" || profile.mtp_layer_count != 0 || !profile.deepseek_v4 ||
         profile.d_model != m.hidden() || profile.vocab_size != m.block().vocab ||
-        width <= 0 || width - 1 > m.blockSize() || width > m.window() || context < width || context > m.contextLimit() ||
+        width <= 0 || width - 1 > m.proposalLimit() || width > m.window() || context < width || context > m.contextLimit() ||
         profile.serialize() != ModelMemoryProfile::fromGGUF(loader.getModel()).serialize())
         throw std::invalid_argument("DeepSeek-V4 DSpark CPU workspace differs from its original target/draft graph geometry");
 
-    auto &draft = loader.requireActiveDSparkSource();
-    const auto projection = [&](const DSparkWeightSource &source, bool routed) -> Projection {
-        auto &owner = source.file == DSparkFile::Draft ? draft : loader;
+    auto &draft = loader.requireActiveDrafterSource();
+    const auto projection = [&](const DrafterWeightSource &source, bool routed) -> Projection {
+        auto &owner = source.file == DrafterFile::Draft ? draft : loader;
         const auto &name = source.tensor.name;
         const auto *selected = owner.getModel().findTensor(name);
         if (!selected || selected->type != source.tensor.type || selected->dimensions != source.tensor.dimensions)
@@ -56,14 +56,17 @@ std::shared_ptr<const DSparkCPUWorkspacePlan> DSparkCPUWorkspacePlan::declare(Mo
         return {original.original_type, static_cast<int>(dims[1]), static_cast<int>(dims[0]),
             routed ? CPUProjectionNumericalPolicy::GPUAlignedExpert : CPUProjectionNumericalPolicy::BackendNative};
     };
-    using G = DSparkGlobalWeight;
-    using S = DSparkStageWeight;
+    using G = DrafterGlobalWeight;
+    using S = DrafterStageWeight;
     const int block = m.blockSize();
     const auto &g = m.block();
-    std::vector context_projections{projection(m.global(G::MainProjection), false)};
-    std::vector<Invocation> draft_projections{
-        {projection(m.global(G::TargetOutput), false), block, 0},
-        {projection(m.global(G::MarkovOutput), false), 1, 0}};
+    const bool nextn = m.method() == DrafterMethod::LearnedNextN;
+    auto input = projection(m.global(nextn ? G::JointProjection : G::MainProjection), false);
+    if (nextn) input.rows_per_row = g.hc;
+    std::vector context_projections{input};
+    std::vector<Invocation> draft_projections{{projection(m.global(G::TargetOutput), false), block, 0}};
+    if (nextn) draft_projections.push_back({input, 1, 0});
+    else draft_projections.push_back({projection(m.global(G::MarkovOutput), false), 1, 0});
     // Native HC, grouped wo_a, embedding, norm and confidence primitives use
     // their arena views directly. Only these actual prepared GEMM sites own
     // named invocation buffers. The same KV weight also serves the context FC/KV suffix.
@@ -104,7 +107,7 @@ WorkspaceRequirements DSparkCPUWorkspacePlan::projectionRequirements(const Proje
     int rows, int workers, CPUExecutionGeometry execution)
 {
     return CPUProjectionWorkspaceContract::sourceNative(projection.format,
-        {.rows = rows, .n = projection.n, .k = projection.k, .workers = workers,
+        {.rows = rows * projection.rows_per_row, .n = projection.n, .k = projection.k, .workers = workers,
          .execution = execution, .numerical_policy = projection.arithmetic});
 }
 

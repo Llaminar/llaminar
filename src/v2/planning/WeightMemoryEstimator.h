@@ -9,9 +9,12 @@
 #pragma once
 #include "memory/CPUStorageRoot.h"
 #include "backends/DeviceId.h"
+#include "planning/ObservedCUDAArchitecture.h"
 #include "config/TensorParallelConfig.h"
 #include "config/GDNProjectionArithmeticPolicy.h"
 #include "config/MoERouterArithmeticPolicy.h"
+#include "config/DeepSeekV4RoutedPrefillArithmetic.h"
+#include "kernels/deepseek4/DeepSeekV4SharedArithmetic.h"
 #include <cstddef>
 #include <memory>
 #include <optional>
@@ -32,6 +35,12 @@ namespace llaminar2
         std::shared_ptr<const PlanningTensorIndex> source_tensor_index;
         GDNProjectionArithmetic gdn_projection_arithmetic;
         MoERouterArithmetic moe_router_arithmetic;
+        deepseek4::CountedRoutedArithmetic deepseek_v4_family = deepseek4::kDefaultCountedRoutedArithmetic;
+        std::optional<ObservedCUDAArchitecture> observed_cuda;
+        /** @return The same shared encoding for physical weight storage and cold staging. */
+        deepseek4::SharedArithmetic sharedArithmetic(DeviceId device, const ModelMemoryProfile &profile) const;
+        /** @return Whether the loader adds the FP8 planes that only the decode dataflow reads. An observation without the number of SMs counts as yes. */
+        bool loadsDecodePlanes(DeviceId device, const ModelMemoryProfile &profile) const;
         /** @return Current original arithmetic selectors, captured once per quote boundary. */
         static PlanningWeightSourcePolicy current();
         bool operator==(const PlanningWeightSourcePolicy &) const = default;

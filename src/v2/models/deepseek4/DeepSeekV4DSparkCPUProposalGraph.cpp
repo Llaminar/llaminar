@@ -26,9 +26,9 @@ namespace llaminar2::deepseek4
 namespace
 {
 using B = BufferId;
-using G = DSparkGlobalWeight;
+using G = DrafterGlobalWeight;
 using Ops = DeepSeekV4PrimitiveStage;
-using Sidecar = DeepSeekV4DSparkPreparedSidecar;
+using Sidecar = DeepSeekV4PreparedDrafter;
 
 /** @brief Report a broken proposal contract without selecting another execution law. */
 void require(bool valid, const char *why)
@@ -37,7 +37,7 @@ void require(bool valid, const char *why)
 }
 
 /** @brief Authenticate the same immutable law for cold workspace and graph lowering. */
-void checkPolicy(const DeepSeekV4DSparkManifest &m, DSparkDraftHeadPolicy p)
+void checkPolicy(const DeepSeekV4DrafterManifest &m, DSparkDraftHeadPolicy p)
 {
     require(p.topK > 0 && p.topK <= m.block().vocab && p.topK <= sampling_math::kMaxTopK &&
         (p.selection == DSparkDraftSelection::Greedy ? p.topK == 1 && p.topP == 1.f && p.temperature == 0.f :
@@ -226,7 +226,7 @@ private:
 } // namespace
 
 std::array<GraphArenaStorageEntry, 13> makeDSparkCPUProposalWorkspace(
-    const DeepSeekV4DSparkManifest &m, DeviceId device, int supportCapacity)
+    const DeepSeekV4DrafterManifest &m, DeviceId device, int supportCapacity)
 {
     require(device.is_cpu() && device.is_valid(), "workspace requires its original CPU participant");
     require(supportCapacity > 0 && supportCapacity <= m.block().vocab && supportCapacity <= sampling_math::kMaxTopK,

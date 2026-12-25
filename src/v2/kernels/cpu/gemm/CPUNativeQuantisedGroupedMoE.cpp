@@ -52,6 +52,58 @@ namespace
     constexpr int kStripMaxRows = 64;
     constexpr int kChunkCols = 64;
 
+    /** @brief How the grouped expert FFN shares its work among the team. Every schedule gives the same bits. */
+    enum class GroupedExpertSchedule : std::uint8_t
+    {
+        HotColumns,      ///< Prefill with hot experts: these split by columns over all rows, cold ones run whole.
+        StandaloneRows,  ///< One row per expert: the split-K plan of the standalone one-row engine.
+        WholeExperts,    ///< One task runs Gate, Up, SwiGLU and Down of one expert strip.
+        BalancedColumns, ///< Gate and Up are separate column tasks, for few or small experts.
+        FusedColumns,    ///< One task runs Gate, Up and SwiGLU of 64 columns. Down follows.
+    };
+
+    /** @return Stable name for counters. */
+    constexpr const char *groupedExpertScheduleName(GroupedExpertSchedule schedule) noexcept
+    {
+        switch (schedule)
+        {
+        case GroupedExpertSchedule::HotColumns: return "hot_columns";
+        case GroupedExpertSchedule::StandaloneRows: return "standalone_rows";
+        case GroupedExpertSchedule::WholeExperts: return "whole_experts";
+        case GroupedExpertSchedule::BalancedColumns: return "balanced_columns";
+        case GroupedExpertSchedule::FusedColumns: return "fused_columns";
+        }
+        return "invalid";
+    }
+
+    /**
+     * @brief Choose the schedule that keeps the team busy with the fewest hand-overs between cores.
+     * @param strips Whole-expert tasks, at most kStripMaxRows routes each.
+     * @param experts Active experts.
+     * @param routes Route rows of all experts.
+     * @param largest Rows of the largest expert.
+     * @param intermediate Output columns of Gate and Up.
+     * @param workers Team width.
+     * @param oneRowEach Every expert has exactly one row and the standalone engine admits the shape.
+     * @details Hot prefill experts are recognized before this choice. Whole experts need at least five waves of tasks. With 60
+     * to 90 experts on 28 cores (two or three waves) they leave up to a quarter of the cores idle in the last wave, while
+     * column tasks still balance.
+     *
+     * Balanced columns get enough tasks out of few small experts, but they hand every Gate and Up value to another core.
+     * Wide experts fill the team with fused columns alone, from four tasks per worker on.
+     */
+    constexpr GroupedExpertSchedule chooseGroupedExpertSchedule(std::size_t strips, std::size_t experts, int routes,
+        int largest, int intermediate, int workers, bool oneRowEach) noexcept
+    {
+        if (strips >= static_cast<std::size_t>(std::max(2, workers * 5))) return GroupedExpertSchedule::WholeExperts;
+        if (oneRowEach) return GroupedExpertSchedule::StandaloneRows;
+        constexpr int wideExpert = 1024;
+        const auto fusedTasks = experts * static_cast<std::size_t>((intermediate + kChunkCols - 1) / kChunkCols);
+        const bool filled = intermediate >= wideExpert && fusedTasks >= 4u * static_cast<std::size_t>(workers);
+        return routes <= 64 && largest <= 32 && experts <= 56 && intermediate <= 4096 && !filled
+            ? GroupedExpertSchedule::BalancedColumns : GroupedExpertSchedule::FusedColumns;
+    }
+
     /** @return Whether the runtime ISA executes the native AArch64 tiles (not the explicit scalar reference). */
     [[maybe_unused]] constexpr bool nativeNEONISA(ISALevel isa) noexcept
     {
@@ -2874,21 +2926,25 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
     const bool use_hybrid_zipf_prefill =
         all_prefill_purpose && workers > 1 && route_rows > 64 && hot_expert_count > 0;
 
-    // Require >= 5 waves of whole-expert tasks before switching to coarse
-    // single-pass whole-expert scheduling; at ~60-90 CPU-tier experts on 28
-    // cores (2-3 waves), whole-expert scheduling leaves up to 25% of cores idle
-    // in the final wave plus Zipf tail stragglers, whereas chunked Phase1+Phase2
-    // yields 385+ / 1,540+ LPT-balanced tasks with zero extra DRAM weight reads.
-    const bool use_single_pass_expert_fused =
-        !use_hybrid_zipf_prefill &&
-        (total_strip_tasks >= static_cast<size_t>(std::max(2, workers * 5)));
+    const bool one_row_per_expert = route_rows == static_cast<int>(num_experts) &&
+        num_experts <= StandaloneMoEOneRowPlan::kMaxRoutes &&
+        (hidden_width % 64) == 0 && (intermediate % 64) == 0 &&
+        activation_blocks_per_row == intermediate / static_cast<int>(Q8_1Block::BLOCK_SIZE) &&
+        supportsStandaloneMoEOneRowInTeam(hidden_width, intermediate, num_experts);
+    int largest_expert_rows = 0;
+    for (const auto &d : down_descriptors)
+        largest_expert_rows = std::max(largest_expert_rows, d.rows);
+    const auto schedule = use_hybrid_zipf_prefill
+        ? GroupedExpertSchedule::HotColumns
+        : chooseGroupedExpertSchedule(total_strip_tasks, num_experts, route_rows, largest_expert_rows,
+              intermediate, workers, one_row_per_expert);
 
     std::array<TileConfigCacheEntry, 16> tile_cache{};
     size_t tile_cache_count = 0;
-    const int whole_expert_rows = use_single_pass_expert_fused
+    const int whole_expert_rows = schedule == GroupedExpertSchedule::WholeExperts
         ? wholeExpertStripRows(down_descriptors, workers, isa) : 0;
 
-    if (use_hybrid_zipf_prefill)
+    if (schedule == GroupedExpertSchedule::HotColumns)
     {
         // Fast path for single-expert contiguous Q8_0 prefill (e.g. SharedExpertFFN: M=437,
         // intermediate=256, hidden=2048): 32-col half-chunks achieve exact 2.0-wave Gate/Up
@@ -3793,7 +3849,7 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
         OMP_WORKSHARE_REGION(run_hybrid_team);
         }
     }
-    else if (use_single_pass_expert_fused)
+    else if (schedule == GroupedExpertSchedule::WholeExperts)
     {
         single_pass_tasks.clear();
         bool any_q6k_gu = false;
@@ -4034,11 +4090,7 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
         };
         OMP_WORKSHARE_REGION(run_single_pass);
     }
-    else if (route_rows == static_cast<int>(num_experts) &&
-             num_experts <= StandaloneMoEOneRowPlan::kMaxRoutes &&
-             (hidden_width % 64) == 0 && (intermediate % 64) == 0 &&
-             activation_blocks_per_row == intermediate / static_cast<int>(Q8_1Block::BLOCK_SIZE) &&
-             supportsStandaloneMoEOneRowInTeam(hidden_width, intermediate, num_experts))
+    else if (schedule == GroupedExpertSchedule::StandaloneRows)
     {
         // M=1 EP-apportioned decode (1 row per active local expert, e.g. 2xCPU TP=2/EP=2):
         // reuse the split-K wave-balanced single-team standalone MoE engine so 1..8 local
@@ -4103,9 +4155,7 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
         if (!ok)
             return false;
     }
-    else if (route_rows <= 64 && num_experts <= 56 && intermediate <= 4096 &&
-             std::all_of(down_descriptors.begin(), down_descriptors.end(),
-                         [](const auto &d) { return d.rows <= 32; }))
+    else if (schedule == GroupedExpertSchedule::BalancedColumns)
     {
         // Balanced low-M decode/verifier path (e.g. M=2..16 MTP verifier with
         // <= 56 active experts and <= 16 rows/expert on 28 physical cores):
@@ -4457,6 +4507,8 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
     {
         phase1_tasks.clear();
         phase2_tasks.clear();
+        // Down takes five chunks per task, or fewer if that would leave less than four tasks per worker.
+        const int down_group = std::clamp(static_cast<int>(num_experts) * down_n_chunks / (4 * workers), 1, 5);
 
         bool any_q6k_gu = false;
         bool any_q6k_down = false;
@@ -4498,8 +4550,8 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                 const int strip_rows = std::min(kStripMaxRows, rows - strip_begin);
                 for (int c = 0; c < gate_n_chunks; ++c)
                     phase1_tasks.push_back({static_cast<int>(e), c, strip_begin, strip_rows});
-                for (int c = 0; c < down_n_chunks; c += 5)
-                    phase2_tasks.push_back({static_cast<int>(e), c, std::min(5, down_n_chunks - c), strip_begin, strip_rows});
+                for (int c = 0; c < down_n_chunks; c += down_group)
+                    phase2_tasks.push_back({static_cast<int>(e), c, std::min(down_group, down_n_chunks - c), strip_begin, strip_rows});
             }
             row_cursor += rows;
         }
@@ -4731,6 +4783,7 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
              {"intermediate", std::to_string(intermediate)},
              {"isa", isaLevelName(isa)},
              {"whole_expert_strip_rows", std::to_string(whole_expert_rows)},
+             {"schedule", groupedExpertScheduleName(schedule)},
              {"team_lifetime", "single_omp_fused_moe_ffn"}});
         PerfStatsCollector::addCounter(
             "kernel",

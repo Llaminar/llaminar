@@ -483,13 +483,15 @@ void replay(const TracePair& trace, int ordinal, unsigned resident_blocks, Retai
     }
     else
     {
-        ASSERT_EQ(kernels.size(), 1u);
-        EXPECT_EQ(kernels.front().grid_x, 1u);
-        EXPECT_EQ(kernels.front().block_x, 32u);
+        // The predicate and, one level deeper, the body of its conditional node.
+        ASSERT_EQ(kernels.size(), 2u);
+        const bool ordered = kernels[0].nesting_depth < kernels[1].nesting_depth;
+        const auto &predicate = kernels[ordered ? 0 : 1], &body = kernels[ordered ? 1 : 0];
+        EXPECT_LT(predicate.nesting_depth, body.nesting_depth);
+        EXPECT_EQ(predicate.grid_x, 1u);
+        EXPECT_EQ(predicate.block_x, 32u);
         EXPECT_EQ(capture.nodeCount(), 2u);
     }
-    // CUDA's public kernel-node queries stop at the conditional node. Its
-    // driver DOT inventory includes the body and its actual submitted extent.
     const NativeGraphDump dump;
     requireCUDA(cudaGraphDebugDotPrint(capture.graph(), dump.path, cudaGraphDebugDotFlagsKernelNodeParams));
     std::ifstream file(dump.path);

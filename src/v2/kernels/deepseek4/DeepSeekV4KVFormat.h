@@ -37,6 +37,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <stdexcept>
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
 #define DSV4_KV_HD __host__ __device__ inline
@@ -83,28 +84,37 @@ struct PackedKVEntryFormat
     }
 };
 
-/** @brief Byte layout of one packed MXFP4 indexer key. */
+/** @brief One physical key representation per admitted pool, including prefix snapshots. */
+enum class IndexerStorage : std::uint8_t { MXFP4, HopperE4M3 };
+
+/** @brief MXFP4 with per-block exponent bytes, or 128 E4M3 bytes and one FP32 scale. */
 struct PackedIndexerKeyFormat
 {
     int headDim = 0; ///< Key width (128 in the release model); a power of two, multiple of 32.
 
-    /** @brief Byte offset of the E8M0 scales (after the nibbles). */
-    DSV4_KV_HD constexpr int scaleOffset() const { return headDim / 2; }
-    /** @brief Scale bytes. */
-    DSV4_KV_HD constexpr int scaleCount() const { return headDim / kFP4BlockSize; }
-    /** @brief Record size, padded to 4 bytes (68 for the release geometry). */
-    DSV4_KV_HD constexpr int entryBytes() const { return roundUpTo(scaleOffset() + scaleCount(), 4); }
+    IndexerStorage storage = IndexerStorage::MXFP4;
+    DSV4_KV_HD constexpr bool fp8() const { return storage == IndexerStorage::HopperE4M3; }
+    /** @brief Offset of the scale payload, always word aligned. */
+    DSV4_KV_HD constexpr int scaleOffset() const { return fp8() ? headDim : headDim / 2; }
+    /** @brief One FP32 scale per FP8 head or one E8M0 scale per MXFP4 block. */
+    DSV4_KV_HD constexpr int scaleCount() const { return fp8() ? 1 : headDim / kFP4BlockSize; }
+    /** @brief Record size, padded to 4 bytes for arena and prefix transfers. */
+    DSV4_KV_HD constexpr int entryBytes() const { return roundUpTo(scaleOffset() + (fp8() ? 4 : scaleCount()), 4); }
     /** @brief Record size in INT32 arena words. */
     DSV4_KV_HD constexpr int entryWords() const { return entryBytes() / 4; }
     /** @brief Whether the geometry is representable (Hadamard requires a power of two). */
     DSV4_KV_HD constexpr bool valid() const
     {
-        return headDim >= kFP4BlockSize && headDim % kFP4BlockSize == 0 && (headDim & (headDim - 1)) == 0;
+        if (fp8()) return headDim == 128;
+        return storage == IndexerStorage::MXFP4 && headDim >= kFP4BlockSize &&
+               headDim % kFP4BlockSize == 0 && (headDim & (headDim - 1)) == 0;
     }
 };
 
 static_assert(PackedKVEntryFormat{512, 64}.entryBytes() == 584, "release fp8_ds_mla record is 584 bytes");
 static_assert(PackedIndexerKeyFormat{128}.entryBytes() == 68, "release MXFP4 indexer key is 68 bytes");
+inline constexpr PackedIndexerKeyFormat kHopperIndexerFormat{128, IndexerStorage::HopperE4M3};
+static_assert(kHopperIndexerFormat.entryBytes() == 132);
 
 /** @brief Activation-quantization post-operation of a DeepSeek-V4 head vector. */
 enum class ActivationQuant : std::uint8_t
@@ -112,6 +122,7 @@ enum class ActivationQuant : std::uint8_t
     None,            ///< Leave FP32 values unchanged.
     FP8NopeBF16Rope, ///< act_quant(nope, 64, ue8m0) + BF16 rope channels (window kv, main compressor).
     HadamardFP4,     ///< rotate_activation + fp4_act_quant(32) (indexer q and indexer compressor).
+    HadamardE4M3,    ///< Hopper Q stays FP32 after rotation until its scorer rounds it to BF16 then E4M3.
 };
 
 namespace qat
@@ -119,17 +130,25 @@ namespace qat
 /** @brief Reinterpret FP32 bits. */
 DSV4_KV_HD std::uint32_t bitsOf(float value)
 {
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+    return __builtin_bit_cast(std::uint32_t, value);
+#else
     std::uint32_t bits;
     memcpy(&bits, &value, sizeof(bits));
     return bits;
+#endif
 }
 
 /** @brief Reinterpret bits as FP32. */
 DSV4_KV_HD float floatOf(std::uint32_t bits)
 {
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+    return __builtin_bit_cast(float, bits);
+#else
     float value;
     memcpy(&value, &bits, sizeof(value));
     return value;
+#endif
 }
 
 /**
@@ -338,6 +357,8 @@ DSV4_KV_HD void apply(ActivationQuant quant, float *values, int headDim, int rop
         for (int b = 0; b < nope; b += kFP8BlockSize) fakeQuantFP8Block(values + b, kFP8BlockSize);
         for (int c = nope; c < headDim; ++c) values[c] = decodeBF16(encodeBF16(values[c]));
     }
+    else if (quant == ActivationQuant::HadamardE4M3)
+        hadamard(values, headDim);
     else if (quant == ActivationQuant::HadamardFP4)
     {
         hadamard(values, headDim);
@@ -378,6 +399,18 @@ DSV4_KV_HD float decodeKVChannel(const PackedKVEntryFormat &format, const std::u
 /** @brief Quantize and pack one already-rotated FP32 indexer key (exact for QAT inputs). */
 DSV4_KV_HD void packIndexerKey(const PackedIndexerKeyFormat &format, const float *values, std::uint8_t *entry)
 {
+    if (format.fp8())
+    {
+        float peak = 0.f;
+        for (int c = 0; c < format.headDim; ++c)
+            peak = fmaxf(peak, fabsf(decodeBF16(encodeBF16(values[c]))));
+        const int exponent = fp8ScaleExponent(peak);
+        for (int c = 0; c < format.headDim; ++c)
+            entry[c] = encodeE4M3(mulRn(decodeBF16(encodeBF16(values[c])), exp2i(-exponent)));
+        const auto scale = bitsOf(exp2i(exponent));
+        for (int b = 0; b < 4; ++b) entry[format.scaleOffset() + b] = static_cast<std::uint8_t>(scale >> (8 * b));
+        return;
+    }
     for (int b = 0; b < format.scaleCount(); ++b)
     {
         const float *block = values + b * kFP4BlockSize;
@@ -394,6 +427,12 @@ DSV4_KV_HD void packIndexerKey(const PackedIndexerKeyFormat &format, const float
 /** @brief Exact FP32 value of channel @p c of a packed indexer key. */
 DSV4_KV_HD float decodeIndexerChannel(const PackedIndexerKeyFormat &format, const std::uint8_t *entry, int c)
 {
+    if (format.fp8())
+    {
+        std::uint32_t scale = 0;
+        for (int b = 0; b < 4; ++b) scale |= std::uint32_t{entry[format.scaleOffset() + b]} << (8 * b);
+        return mulRn(decodeE4M3(entry[c]), floatOf(scale));
+    }
     const std::uint8_t pair = entry[c / 2];
     const std::uint8_t nibble = static_cast<std::uint8_t>((c & 1) ? (pair >> 4) : (pair & 0xFu));
     return mulRn(decodeE2M1(nibble), exp2i(static_cast<int>(entry[format.scaleOffset() + c / kFP4BlockSize]) - 127));
@@ -409,6 +448,14 @@ DSV4_KV_HD float decodeIndexerChannel(const PackedIndexerKeyFormat &format, cons
  */
 DSV4_KV_HD float indexerDot(const PackedIndexerKeyFormat &format, const float *query, const std::uint8_t *entry)
 {
+    if (format.fp8())
+    {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+        __builtin_trap();
+#else
+        throw std::invalid_argument("E4M3 keys require the Hopper tensor-core score owner");
+#endif
+    }
     float dot = 0.0f;
     for (int b = 0; b < format.scaleCount(); ++b)
     {

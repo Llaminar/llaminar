@@ -73,6 +73,7 @@ private:
         TensorType format;
         int n, k;
         CPUProjectionNumericalPolicy arithmetic;
+        int rows_per_row = 1; ///< Matrix rows per logical row; NextN projects every residual stream.
     };
     /** @brief Actual draft invocation geometry before the canonical named requirements are merged. */
     struct Invocation

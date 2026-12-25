@@ -75,7 +75,13 @@ runtime skips in selected tests fail the gate. Never infer GPU counts from
 MPI width or test names. CMake `GPU_DEVICES`, or `CUDA_DEVICES` and
 `ROCM_DEVICES`, declare local physical counts. Original NUMA, native ISA and
 peer requirements retain their stricter canonical labels; unknown PCI NUMA
-location cannot establish those contracts. The maximum-context allocation
+location cannot establish those contracts. For a single-device, non-MPI CUDA
+fixture bound to visible ordinal zero, pair `LocalHostOrdinal0` with exactly one
+ISA rule: `NativeISA-sm_90` requires the exact native ISA; `NativeISAExcept-sm_90`
+excludes capability 9.0 (including architecture-specific suffixes) for a portable
+program that production never selects there. Missing ordinal zero is unqualified;
+missing or malformed capability on a present device is an error. An eligible peer
+cannot stand in for ordinal zero. The maximum-context allocation
 receipt records independent production BOMs for dense/MoE and MTP off/on.
 Shared-runner qualification uses sampled free VRAM on ordinal zero. Dedicated
 preflight qualifies against total VRAM and requires the selected physical

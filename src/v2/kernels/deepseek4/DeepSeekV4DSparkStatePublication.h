@@ -57,6 +57,9 @@ struct DSparkResponsePublication
     std::int32_t *response;       ///< Request-local response token storage (not a verifier output row).
     std::int32_t *anchor;         ///< Sole live next condition on the original timeline.
     int responseCapacity, vocab;
+    /// Bound only by a generation loop: a publication window ends once it cannot hold another whole transaction.
+    const DSparkBudgetBoundary *boundary = nullptr;
+    int transactionOutputs = 0; ///< Most outputs of one transaction: its anchor and every proposal.
 };
 
 /** @brief Which producer can publish the first resumable response condition. */
@@ -123,6 +126,11 @@ enum class DSparkWindowOrigin : std::uint8_t { NativeTransactions, MayStartWithA
  * @param output Existing canonical control row, response buffer and anchor word.
  * @return True after exactly one valid append or state-only advance. On failure
  * the canonical request is failed without changing response bytes/anchor/counters.
+ *
+ * A publication window only says when the caller wants to see tokens. If it cut
+ * a transaction short, the next draws would belong to other positions and a
+ * seeded request would answer differently when it is streamed. The window
+ * therefore ends early instead; only the request's own limit cuts a transaction.
  *
  * This function has no knowledge of the common autoregressive learner. DSpark
  * depth uses its checkpoint confidence and measured cost; only actual work and
@@ -197,9 +205,13 @@ enum class DSparkWindowOrigin : std::uint8_t { NativeTransactions, MayStartWithA
     c[kDeviceGenerationControlLastTransactionDraftDepth] = width - 1;
     c[kDeviceGenerationControlLastTransactionEmittedTokenCount] = p.emitted;
     for (const auto &count : increments) c[count.index] += count.delta;
+    // An already emitted anchor leaves one more output for proposals.
+    const bool full = !terminal && !paused && output.boundary && *output.boundary == DSparkBudgetBoundary::PublicationWindow &&
+        remaining - p.emitted + (carried ? 1 : 0) < output.transactionOutputs;
+    if (full) c[kDeviceGenerationControlRemainingTokenCount] = 0;
     // The parent retires at either boundary. Only a pause retains an anchor
     // with an exhausted output budget; a real terminal invalidates it.
-    c[kDeviceGenerationControlRequestComplete] = terminal || paused ? 1 : 0;
+    c[kDeviceGenerationControlRequestComplete] = terminal || paused || full ? 1 : 0;
     return true;
 }
 

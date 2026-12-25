@@ -28,6 +28,8 @@
 #include "InferenceRunnerFactory.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
+#include "models/deepseek4/DeepSeekV4MappedShardDomain.h"
+#include "models/deepseek4/DeepSeekV4Config.h"
 #include "GraphWeightBindingPreparation.h"
 #include "GraphExpertSourceAdmission.h"
 #include "ImmutableRowTableParticipantRole.h"
@@ -1781,6 +1783,7 @@ namespace llaminar2
         if (include_tp_config)
         {
             wm_config.tp_config = graph_config.tp_config;
+            wm_config.deepseek_v4_family = graph_config.deepseek_v4_routed_prefill_arithmetic;
         }
         wm_config.routed_expert_assignment = {
             .owner_order = graph_config.moe.owner_order,
@@ -2743,6 +2746,20 @@ namespace llaminar2
     /** @brief Existing cold owner either reuses prepared slicing or declares it before first materialization. */
     enum class TPAssignmentConstruction { RetainedWeightOwner, InitialDeclarationBeforeMaterialization };
 
+    /** @brief Classify the original main-model owner, not the number of routed services.
+     * A mapped CPU tier supplies only F-shard fragments. It cannot change which
+     * rank owns the full CUDA layer interval or the prepared head assignment.
+     */
+    [[nodiscard]] static TensorParallelMainPlacement mainTPPlacement(
+        const GraphConfig &graph, const MoERoutedExpertPlacementPlan *plan)
+    {
+        if (!plan || plan->domains.size() == 1) return TensorParallelMainPlacement::FullMainRankLocal;
+        if (graph.deepseek_v4 && graph.pp_layer_offset == 0 && graph.n_layers == graph.deepseek_v4->layers() &&
+            deepseek4::MappedShardDomain::bind(*plan))
+            return TensorParallelMainPlacement::FullMainRankLocal;
+        return TensorParallelMainPlacement::OtherDeclared;
+    }
+
     /**
      * @brief Apply LOCAL TP head/FFN/vocab assignment based on device weights
      *
@@ -3130,6 +3147,28 @@ namespace llaminar2
     // Factory Function
     // =========================================================================
 
+    /**
+     * @brief Reject a CUDA drafter whose declaration does not describe this exact continuation.
+     * @param worldSize Execution ranks. Beside a tensor-parallel target, other ranks may only serve its experts.
+     * @throws std::invalid_argument For another device, domain, model or execution shape.
+     */
+    static void requireDSparkCUDAContinuation(const InferenceRunnerConfig &config, const ModelContext &model,
+        DeviceId device, int worldSize)
+    {
+        const auto &paired = config.dspark_cuda;
+        if (!paired) return;
+        const auto &loader = model.concreteLoader();
+        // One whole continuation, or one equal member of a local tensor-parallel domain.
+        const bool sharded = paired->members() > 1;
+        if (!device.is_gpu() || paired->participant().device != device || worldSize < 1 || (worldSize != 1 && !sharded) ||
+            config.batch_size != 1 || config.pp_stage_config || static_cast<bool>(config.tp_ctx) != sharded ||
+            (sharded && (!config.tp_ctx->isLocal() || config.tp_ctx->degree() != paired->members())) ||
+            static_cast<bool>(config.moe_routed_expert_plan) != sharded || config.moe_rebalance.mode != MoERebalanceRuntimeMode::Off ||
+            retainsMTPGraphCapacity(config.mtp) || loader.drafterManifest() != &paired->weights().manifest() ||
+            loader.predictorMaterialization() != SharedPredictorMaterialization::Active)
+            throw std::invalid_argument("DeepSeek-V4 DSpark CUDA factory requires the original single continuation and active pair");
+    }
+
     std::unique_ptr<IInferenceRunner> createInferenceRunner(
         std::shared_ptr<ModelContext> model_ctx,
         std::shared_ptr<IMPIContext> mpi_ctx,
@@ -3161,20 +3200,11 @@ namespace llaminar2
             if (!device.is_cpu() || paired->participant().device != device || !mpi_ctx || mpi_ctx->world_size() != 1 ||
                 config.batch_size != 1 || config.pp_stage_config || config.tp_ctx ||
                 config.moe_routed_expert_plan || config.moe_rebalance.mode != MoERebalanceRuntimeMode::Off ||
-                retainsMTPGraphCapacity(config.mtp) || loader.dsparkManifest() != &paired->weights().manifest() ||
+                retainsMTPGraphCapacity(config.mtp) || loader.drafterManifest() != &paired->weights().manifest() ||
                 loader.predictorMaterialization() != SharedPredictorMaterialization::Active)
                 throw std::invalid_argument("DeepSeek-V4 DSpark CPU factory requires the original single continuation and active pair");
         }
-        if (const auto &paired = config.dspark_cuda)
-        {
-            const auto &loader = model_ctx->concreteLoader();
-            if (!device.is_gpu() || paired->participant().device != device || !mpi_ctx || mpi_ctx->world_size() != 1 ||
-                config.batch_size != 1 || config.pp_stage_config || config.tp_ctx ||
-                config.moe_routed_expert_plan || config.moe_rebalance.mode != MoERebalanceRuntimeMode::Off ||
-                retainsMTPGraphCapacity(config.mtp) || loader.dsparkManifest() != &paired->weights().manifest() ||
-                loader.predictorMaterialization() != SharedPredictorMaterialization::Active)
-                throw std::invalid_argument("DeepSeek-V4 DSpark CUDA factory requires the original single continuation and active pair");
-        }
+        requireDSparkCUDAContinuation(config, *model_ctx, device, mpi_ctx ? mpi_ctx->world_size() : 0);
         if (config.pp_stage_config)
             config.pp_stage_config->requireValidForModel(*model_ctx);
 
@@ -3497,8 +3527,7 @@ namespace llaminar2
         }
         else if (!applyTPAssignment(graph_config, local_tp_ctx, tp_device_idx,
                                     tp_config, mpi_ctx, weights_sharded,
-                                    !config.moe_routed_expert_plan || config.moe_routed_expert_plan->domains.size()==1
-                                        ?TensorParallelMainPlacement::FullMainRankLocal:TensorParallelMainPlacement::OtherDeclared,
+                                    mainTPPlacement(graph_config, config.moe_routed_expert_plan.get()),
                                     *model_ctx))
         {
             return nullptr;
@@ -4164,15 +4193,19 @@ namespace llaminar2
              needs_replicated_mtp_sidecar) &&
             graph_config.tp_config)
         {
+            // A DeepSeek-V4 drafter reads the target's whole vocabulary tables on every member.
+            const bool drafter_tables = static_cast<bool>(config.dspark_cuda);
+            if (drafter_tables && !needs_mirrored_mtp_head && !graph_config.dense_tp_decode_replicated)
+                throw std::invalid_argument("DeepSeek-V4 speculation requires the mirrored full-vocabulary head on every member");
             const bool replicated_terminal_lm_head_only =
                 needs_mirrored_mtp_head &&
                 !graph_config.dense_tp_decode_replicated &&
                 !graph_config.dense_tp_decode_mirrored_embedding &&
-                !needs_replicated_mtp_sidecar;
+                !needs_replicated_mtp_sidecar && !drafter_tables;
             const bool replicated_terminal_bindings_only =
                 needs_mirrored_mtp_head &&
                 !graph_config.dense_tp_decode_replicated &&
-                graph_config.dense_tp_decode_mirrored_embedding &&
+                (graph_config.dense_tp_decode_mirrored_embedding || drafter_tables) &&
                 !needs_replicated_mtp_sidecar;
             const FactoryPPStageConfig *decode_pp_config =
                 config.pp_stage_config.has_value()
@@ -4200,7 +4233,7 @@ namespace llaminar2
                         mtpRoutedExpertWeightAuthority(graph_config),
                     .include_replicated_embedding =
                         graph_config.dense_tp_decode_replicated ||
-                        graph_config.dense_tp_decode_mirrored_embedding,
+                        graph_config.dense_tp_decode_mirrored_embedding || drafter_tables,
                     .include_replicated_terminal_head =
                         graph_config.dense_tp_decode_replicated ||
                         needs_mirrored_mtp_head,
@@ -4284,6 +4317,14 @@ namespace llaminar2
         {
             LOG_ERROR("[InferenceRunner] model_ctx is null");
             return nullptr;
+        }
+        if (config.dspark_cuda)
+        {
+            // RankOrchestrator builds every tensor-parallel member here; a whole continuation uses createInferenceRunner().
+            const auto concrete = std::dynamic_pointer_cast<ModelContext>(model_ctx);
+            if (!concrete || config.dspark_cuda->members() < 2)
+                throw std::invalid_argument("DeepSeek-V4 DSpark CUDA member requires its concrete model and tensor-parallel domain");
+            requireDSparkCUDAContinuation(config, *concrete, device, 1);
         }
 
         if (test_overrides.test_graph_allocation_admission &&
@@ -4461,8 +4502,7 @@ namespace llaminar2
         {
             if (!applyLocalTPAssignment(graph_config, local_tp_ctx, tp_device_idx,prepared_assignment.get(),
                     TPAssignmentConstruction::InitialDeclarationBeforeMaterialization,
-                    !config.moe_routed_expert_plan || config.moe_routed_expert_plan->domains.size()==1
-                        ?TensorParallelMainPlacement::FullMainRankLocal:TensorParallelMainPlacement::OtherDeclared,
+                    mainTPPlacement(graph_config, config.moe_routed_expert_plan.get()),
                     *model_ctx))
             {
                 return nullptr;
@@ -4544,6 +4584,7 @@ namespace llaminar2
         }
         if (config.pp_stage_config.has_value())
             deps.pp_stage_config = config.pp_stage_config.value();
+        deps.dspark_cuda = config.dspark_cuda;
         if (auto concrete_model_ctx = std::dynamic_pointer_cast<ModelContext>(model_ctx))
             deps.weight_manager = concrete_model_ctx->concreteWeightManager();
         // topology and collective_ctx left as nullptr for single-rank testing
@@ -4963,15 +5004,19 @@ namespace llaminar2
                          needs_replicated_mtp_sidecar) &&
                         graph_config.tp_config)
                     {
+                        // A DeepSeek-V4 drafter reads the target's whole vocabulary tables on every member.
+                        const bool drafter_tables = static_cast<bool>(config.dspark_cuda);
+                        if (drafter_tables && !needs_mirrored_mtp_head && !graph_config.dense_tp_decode_replicated)
+                            throw std::invalid_argument("DeepSeek-V4 speculation requires the mirrored full-vocabulary head on every member");
                         const bool replicated_terminal_lm_head_only =
                             needs_mirrored_mtp_head &&
                             !graph_config.dense_tp_decode_replicated &&
                             !graph_config.dense_tp_decode_mirrored_embedding &&
-                            !needs_replicated_mtp_sidecar;
+                            !needs_replicated_mtp_sidecar && !drafter_tables;
                         const bool replicated_terminal_bindings_only =
                             needs_mirrored_mtp_head &&
                             !graph_config.dense_tp_decode_replicated &&
-                            graph_config.dense_tp_decode_mirrored_embedding &&
+                            (graph_config.dense_tp_decode_mirrored_embedding || drafter_tables) &&
                             !needs_replicated_mtp_sidecar;
                         const FactoryPPStageConfig *decode_pp_config =
                             config.pp_stage_config.has_value()
@@ -4999,7 +5044,7 @@ namespace llaminar2
                                     mtpRoutedExpertWeightAuthority(graph_config),
                                 .include_replicated_embedding =
                                     graph_config.dense_tp_decode_replicated ||
-                                    graph_config.dense_tp_decode_mirrored_embedding,
+                                    graph_config.dense_tp_decode_mirrored_embedding || drafter_tables,
                                 .include_replicated_terminal_head =
                                     graph_config.dense_tp_decode_replicated ||
                                     needs_mirrored_mtp_head,
@@ -5141,6 +5186,7 @@ namespace llaminar2
 
         prepareParticipantImmutableRowTable(model_ctx, graph_config);
 
+        if (config.dspark_cuda) orchestrator->prepareDSparkCUDAProgram();
         if (!materializeIndependentFactoryGraphFamily(
                 *orchestrator, config, graph_config, architecture))
             return nullptr;

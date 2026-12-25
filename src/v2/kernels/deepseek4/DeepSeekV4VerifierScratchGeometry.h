@@ -1,6 +1,6 @@
 /**
  * @file DeepSeekV4VerifierScratchGeometry.h
- * @brief Admission-time exact per-row scratch quotes shared by verifier launchers and workspace.
+ * @brief Admission-time exact per-row scratch quotes shared by the verifier grid and its workspace.
  *
  * These quotes size the reusable storage of one participant, not the live grid.
  */
@@ -39,12 +39,12 @@ inline constexpr int kDeepSeekV4VerifierSparseHeadTile = 16;
 }
 
 /**
- * @brief Quote FP32 slots for the original radix selector's per-row scratch.
+ * @brief Quote FP32 slots for the index scores of every admitted row, on either backend.
  * @param rows Exact admitted verifier width.
  * @param contextLimit Original admitted context.
  * @return Number of floats to contribute to the participant workspace BOM.
  */
-[[nodiscard]] inline std::size_t quoteCUDADeepSeekV4VerifierIndexerScoreFloats(int rows, int contextLimit)
+[[nodiscard]] inline std::size_t quoteDeepSeekV4VerifierIndexerScoreFloats(int rows, int contextLimit)
 {
     if (rows <= 0 || rows > contextLimit)
         throw std::invalid_argument("DeepSeek-V4 verifier indexer original rows and context");

@@ -28,6 +28,7 @@ namespace llaminar2::deepseek4::cuda::split_output
         RawStoreArgs raw;
         Matrix stripe, full;
         std::uint16_t *planes;
+        bool bf16Sum = false; ///< publish the Wo-b partial as compact BF16 in the leading half of its bank.
     };
 
     /** @brief Complete local fused output operands from the exact original retained owners. */
@@ -57,13 +58,8 @@ namespace llaminar2::deepseek4::cuda::split_output
     inline constexpr unsigned kCountedWoSharedAlignment = 1024;
     inline constexpr unsigned kCountedWoDynamicShared = kDynamicShared + kCountedWoSharedAlignment - 1;
 
-    [[nodiscard]] inline constexpr unsigned roundTiles(unsigned x, unsigned tile)
-    {
-        return x / tile + (x % tile != 0u);
-    }
-
-    /** @return Two 2D compact swizzled maps per role; the caller must first
-     * verify their workspace and weight ownership. Never called in capture. */
+    /** @return A 3D [K,row,group] activation map and 2D weight maps per role.
+     * The caller authenticates all backing before binding, outside capture. */
     [[nodiscard]] Descriptors bindDescriptors(const Arguments &a);
 
     /** @brief Bind Wo-a to the already-published fused attention plane;

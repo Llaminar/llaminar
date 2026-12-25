@@ -11,6 +11,7 @@
 #include "kernels/deepseek4/DeepSeekV4DSparkVerification.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkVerifierRandom.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUTargetSampler.h"
+#include "models/deepseek4/DeepSeekV4SpeculativePrice.h"
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -19,6 +20,8 @@
 #include <array>
 #include <limits>
 #include <utility>
+#include <random>
+#include <cmath>
 #include <vector>
 
 namespace llaminar2::test
@@ -280,7 +283,7 @@ TEST(DeepSeekV4DSparkVerificationReplay, AcceptedPrefixAndSeededBonusShareOneDec
     const auto full = Json::parse(dsv4::kDSparkVerificationReplay);
     const auto &tape = full.at("generation_decision");
     ASSERT_EQ(tape.at("schema"), "llaminar.deepseek4.dspark.generation_decision.v2");
-    int pausedBonuses = 0, pausedCorrections = 0;
+    int pausedBonuses = 0, pausedCorrections = 0, earlyPauses = 0;
     for (const auto &entry : tape.at("cases"))
     {
         SCOPED_TRACE(entry.at("name").get<std::string>());
@@ -337,6 +340,26 @@ TEST(DeepSeekV4DSparkVerificationReplay, AcceptedPrefixAndSeededBonusShareOneDec
             DeepSeekV4DSparkResponseReplayLedger paused(t, t.remaining + t.carried + 2);
             ASSERT_TRUE(finalizeDSparkResponse(window, input.tokens, t.frontier + accepted, paused.view(t.vocab)));
             paused.check(t, wantWindow);
+            // A window that cannot hold another whole transaction pauses in the same state; a hard limit never does.
+            const int unspent = t.remaining - wantWindow.at("output").get<std::vector<std::int32_t>>().size();
+            const int fits = unspent + (window.next() == DSparkNextCondition::CarriedCorrection ? 1 : 0);
+            if (!window.paused() && window.next() != DSparkNextCondition::Terminal)
+                for (const auto boundary : {DSparkBudgetBoundary::PublicationWindow, DSparkBudgetBoundary::Terminal})
+                    for (const int outputs : {fits, fits + 1})
+                    {
+                        const bool ends = boundary == DSparkBudgetBoundary::PublicationWindow && outputs > fits;
+                        DeepSeekV4DSparkResponseReplayLedger early(t, t.remaining + t.carried + 2);
+                        auto view = early.view(t.vocab);
+                        view.boundary = &boundary;
+                        view.transactionOutputs = outputs;
+                        ASSERT_TRUE(finalizeDSparkResponse(window, input.tokens, t.frontier + accepted, view));
+                        EXPECT_EQ(early.response, paused.response);
+                        EXPECT_EQ(early.anchor, paused.anchor);
+                        EXPECT_EQ(early.control[sampling_math::kDeviceGenerationControlRequestComplete], ends);
+                        EXPECT_EQ(early.control[sampling_math::kDeviceGenerationControlRemainingTokenCount], ends ? 0 : unspent);
+                        EXPECT_EQ(resumeDSparkPublicationWindow(view, 1), ends);
+                        earlyPauses += ends;
+                    }
             auto original = paused;
             EXPECT_FALSE(resumeDSparkPublicationWindow(paused.view(t.vocab), 3));
             EXPECT_EQ(paused.control, original.control);
@@ -390,6 +413,7 @@ TEST(DeepSeekV4DSparkVerificationReplay, AcceptedPrefixAndSeededBonusShareOneDec
     }
     EXPECT_GT(pausedBonuses, 0);
     EXPECT_GT(pausedCorrections, 0);
+    EXPECT_GT(earlyPauses, 0);
 }
 
 /** @test Independent survival/cost decisions, inclusive intervals, and budget tails. */
@@ -464,5 +488,77 @@ TEST(DeepSeekV4DSparkDepthSelectionReplay, PricedConfidenceAndExactTargetWidth)
     auto gap = bands;
     ++gap.at(1).firstBatch;
     EXPECT_EQ(dsparkScheduledDepth(gap.data(), static_cast<int>(gap.size()), 1, width), -1);
+}
+
+/**
+ * @test Whether proposal j is verified never depends on a later confidence.
+ * @details Confidence j + 1 is computed from the value of proposal j. If it could
+ * decide that proposal j is tested, sampled output would no longer follow the target law.
+ */
+TEST(DeepSeekV4DSparkDepthSelectionReplay, LaterConfidenceCannotDecideWhetherAProposalIsTested)
+{
+    constexpr int width = 6;
+    std::mt19937 random(23);
+    std::uniform_real_distribution<float> logit(-4.f, 6.f);
+    std::uniform_int_distribution<int> cost(1, 60);
+    int shorterThanGlobalOptimum = 0;
+    for (int trial = 0; trial < 4000; ++trial)
+    {
+        std::array<std::uint64_t, width + 1> prices{100};
+        for (int k = 1; k <= width; ++k) prices[k] = prices[k - 1] + cost(random);
+        std::array<float, width> confidence;
+        for (auto &c : confidence) c = logit(random);
+        const DSparkVerificationDepthInput live{width, width, 64, 64, DSparkAnchorVisibility::PendingOutput, false, 64};
+        const auto choose = [&](const auto &values) {
+            const auto depth = chooseDSparkVerificationDepth(DSparkVerificationDepthMode::ConfidenceCost, live, values.data(),
+                {prices.data(), width + 1});
+            EXPECT_TRUE(depth.valid());
+            return depth.proposals;
+        };
+        const int chosen = choose(confidence);
+        for (int j = 0; j < width; ++j)
+        {
+            auto changed = confidence;
+            for (int later = j + 1; later < width; ++later) changed[later] = logit(random);
+            EXPECT_EQ(choose(changed) > j, chosen > j) << "trial " << trial << " proposal " << j;
+        }
+        // The rejected alternative, a maximum over the block, really differs on these inputs.
+        double survival = 1, progress = 1, best = 1.0 / prices[0];
+        int optimum = 0;
+        for (int k = 1; k <= width; ++k)
+        {
+            progress += survival *= 1 / (1 + std::exp(-static_cast<double>(confidence[k - 1])));
+            if (progress / prices[k] > best) { best = progress / prices[k]; optimum = k; }
+        }
+        shorterThanGlobalOptimum += chosen < optimum;
+    }
+    EXPECT_GT(shorterThanGlobalOptimum, 0);
+}
+
+/**
+ * @test The measured CPU prices are usable at every depth, for both drafters.
+ * @details Costs grow with every proposal, so a hopeless draft is not verified and a certain one uses the whole width. A
+ * backend without a measurement has no price instead of borrowing the CPU's.
+ */
+TEST(DeepSeekV4DSparkDepthSelectionReplay, MeasuredCPUPricesCoverEveryDepth)
+{
+    for (const auto method : {DrafterMethod::DSparkBlock, DrafterMethod::LearnedNextN})
+    {
+        const auto price = speculativeTransactionPrice(method, DeviceType::CPU);
+        ASSERT_EQ(price.entries, kMaxPricedProposals + 1);
+        for (int k = 0; k < kMaxPricedProposals; ++k)
+            EXPECT_LT(price.transactionNanoseconds[k], price.transactionNanoseconds[k + 1]) << "proposal " << k + 1;
+        std::array<float, kMaxPricedProposals> confidence;
+        const DSparkVerificationDepthInput live{kMaxPricedProposals, kMaxPricedProposals, 64, 64, DSparkAnchorVisibility::PendingOutput, false, 64};
+        for (const auto [logit, depth] : {std::pair{-20.f, 0}, std::pair{20.f, kMaxPricedProposals}})
+        {
+            confidence.fill(logit);
+            const auto chosen = chooseDSparkVerificationDepth(DSparkVerificationDepthMode::ConfidenceCost, live, confidence.data(), price);
+            EXPECT_TRUE(chosen.valid());
+            EXPECT_EQ(chosen.proposals, depth);
+        }
+        EXPECT_FALSE(hasSpeculativeTransactionPrice(method, DeviceType::CUDA));
+        EXPECT_THROW((void)speculativeTransactionPrice(method, DeviceType::CUDA), std::invalid_argument);
+    }
 }
 } // namespace llaminar2::test

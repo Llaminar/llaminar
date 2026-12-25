@@ -733,7 +733,9 @@ namespace llaminar2
     {
         if (!lock.owns_lock() || lock.mutex() != &host_allgather_mutex_)
             throw std::logic_error("LocalTP abort publication requires its owning HOST gather lock");
-        const bool was_set = abort_requested_.exchange(true, std::memory_order_acq_rel);
+        abort_requested_.store(true, std::memory_order_release);
+        // A failed rendezvous only sets the request. Its owner still has to publish the native abort once.
+        const bool was_set = abort_published_.exchange(true, std::memory_order_acq_rel);
         // Publish and wake under the exact predicate mutex, then consume the
         // lock before tracing/logging or waking unrelated rendezvous owners.
         host_allgather_cv_.notify_all();
@@ -1132,6 +1134,18 @@ namespace llaminar2
         CollectiveDataType dtype = tensorDTypeToCollective(tensor);
         const std::string effective_precision =
             precision.empty() ? debugEnv().allreduce_precision : precision;
+        // The producer has already populated the leading half of this FP32
+        // capacity bank. Preserve its compact stride through the normal native
+        // rendezvous; there is no cast, temporary buffer or conversion launch.
+        if (live_rows && live_rows->payload() == NativeRowPayload::PackedBF16Sum)
+        {
+            if (dtype != CollectiveDataType::FLOAT32 || precision != "bf16" || element_offset ||
+                backend_ != CollectiveBackendType::NCCL || !live_rows->rows().countOwner() ||
+                live_rows->elementsPerRow() != tensor->cols() || effective_count != live_rows->bankElements() ||
+                publication == AllreducePublication::EnclosingRequestBanks)
+                throw std::invalid_argument("Packed BF16 sum lost its original native CUDA prefix");
+            dtype = CollectiveDataType::BFLOAT16;
+        }
         const bool grouped_explicit_streams =
             backend_ == CollectiveBackendType::NCCL ||
             backend_ == CollectiveBackendType::RCCL ||
@@ -2545,6 +2559,8 @@ namespace llaminar2
         if (!producer_stream)
             throw std::invalid_argument("LocalTPContext::allreduceWithSidebandsOnStream requires a non-null GPU stream");
 
+        if (live_rows && live_rows->payload() == NativeRowPayload::PackedBF16Sum && !sidebands.empty())
+            throw std::invalid_argument("Packed BF16 sum cannot publish a sideband bundle");
         if (sidebands.empty())
             return enqueueAllreduceOnStream(tensor, stage_name, count, producer_stream,
                 precision, AllreducePublication::ExactProducer, live_rows);
@@ -4548,6 +4564,7 @@ namespace llaminar2
                 (live_rows &&
                  (grouped_onstream_allreduce_rows_.front().rows().capacity() != live_rows->rows().capacity() ||
                   grouped_onstream_allreduce_rows_.front().elementsPerRow() != live_rows->elementsPerRow() ||
+                  grouped_onstream_allreduce_rows_.front().payload() != live_rows->payload() ||
                   (grouped_onstream_allreduce_rows_.front().rows().countOwner() != nullptr) !=
                       (live_rows->rows().countOwner() != nullptr))))
             {

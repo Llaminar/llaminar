@@ -1,7 +1,10 @@
 # DeepSeek-V4 on CPU: findings and open proposals
 
-CPU-only results for DeepSeek-V4 and the proposals they support. None of the proposals is implemented. CPU
-optimization is deferred until the GPU-only lane approaches vLLM; designs elsewhere keep CPU compatibility.
+CPU-only results for DeepSeek-V4 and the proposals they support. Implemented: the
+[dense and grouped products](#dense-products-implemented-without-packed-weights) and the
+[attention and index scores](#attention-and-index-scores-implemented-in-tiles), and a better schedule for the
+[experts of a few rows](#routed-experts-of-a-few-rows). The other proposals are not, and further CPU optimization is deferred
+until the GPU-only lane approaches vLLM; designs elsewhere keep CPU compatibility.
 
 ## Test model and conditions
 
@@ -23,6 +26,9 @@ on top-1 (KL 9e-7 to 5.5e-3 nats; the disagreeing row has a 0.015 logit referenc
 exist for this model.
 
 ## Where the time goes
+
+All times in this section predate the kernels below. They speed up the LM head, the dense GEMMs, the shared expert, `wo_a`,
+sparse attention and the indexer, which were most of both phases.
 
 | | Short prompt (882 tokens) | Long prompt (6,467 tokens) |
 |---|---|---|
@@ -73,66 +79,84 @@ shows a gain; (C) an explicit typed host page policy. All keep the exact-node `M
 `PhysicalMemoryAuthority` ledger unchanged. Unmeasured: hosts with plentiful free huge pages, GPU and mixed
 lanes, `MADV_NOHUGEPAGE` versus no hint.
 
-## Proposal: packed BF16 dense kernel
+## Dense products: implemented without packed weights
 
-Test-only benchmark `tests/v2/performance/kernels/cpu/gemm/Perf__DSV4DenseSkinnyByteExactCandidates.cpp`
-(`v2_perf_dsv4_dense_skinny_candidates`). A k-major 16-column BF16 layout with AVX-512 FMA lanes ("C3") keeps
-one ascending-K chain per output and the same epilogue, and is byte-equal to production on finite data
-(census ≥ 99% finite non-zero; an all-overflow set is kept as a labelled negative control):
+`src/v2/kernels/cpu/gemm/CPUSerialColumnDot.h` computes sixteen outputs at a time on AVX-512 and eight on AVX2. Every
+vector lane runs the ascending-K chain of one output, so no bit changes, and one weight read serves up to four activation
+rows. The row-major GGUF weights are transposed in registers: no matrix is stored twice and nothing is packed at load. It
+serves every product of FP32 activations with BF16 or FP16 weights (dense projections, LM head, floating shared experts)
+and the grouped `wo_a` projection in FP32, BF16 and Q8_0.
 
-| Shape | M | 32 threads: production → packed |
-|---|---:|---|
-| q_b (32768 × 1024) | 6,467 | 6,710 → 409 ms (16.4×) |
-| wo_b (4096 × 8192) | 6,467 | 6,971 → 395 ms (17.7×) |
-| q_b / wo_b | 882 | 15.0× / 15.6× |
-| LM head (129280 × 4096) | 1 | 40.3 → 5.0 ms (8.0×; the M=1 q_b/wo_b ratios are cache-hot) |
+`Perf__DSV4DenseSkinnyByteExactCandidates.cpp` with the previous and the present header, 32 cores of one socket, AVX-512,
+exclusive host lock, best of five, December 23. C3 is the packed layout of the earlier proposal:
 
-More scalar chains (4×4) or 16-row gathers gain 0.85–1.32× at prefill and are not candidates. Packing costs
-3 ms per 64 MiB matrix and 14 ms for the head at load; replace mode is memory-neutral (2.17 GiB on the test
-model, 9.79 GiB on the 43-layer model; coexistence would double it). Every prefill call with ≥ 4 rows and
-every decode head call pays it back.
+| Product (N × K) | Rows | Before | Now | C3 |
+|---|---:|---:|---:|---:|
+| q_b, 32768 × 1024 | 1 | 2.2–2.8 ms | 0.18 ms | 0.16–0.17 ms |
+| wo_b, 4096 × 8192 | 1 | 2.0–2.1 ms | 0.16–0.19 ms | 0.15–0.16 ms |
+| LM head, 129280 × 4096 | 1 | 32.0–32.2 ms | 4.1–4.5 ms | 4.5–5.0 ms |
+| q_b | 882 | 928 ms | 60 ms | 55–66 ms |
+| wo_b | 882 | 927 ms | 63 ms | 53–55 ms |
 
-Binding audit (source only): on the CPU-only lane the per-layer q_a, q_b, kv, wo_b, compressor and indexer
-projections, the head and the shared expert have no original-layout reader besides their own kernel, so the
-packed layout can replace the original per binding. The head is also read, through the same kernel, by the
-DSpark CPU proposal graph. Routed experts are native-quantized and out of scope; DSpark draft bindings, the
-Qwen family and the Qwen4Exp retained megakernel are not migrated (the retained megakernel shares only the
-K-chain body). Proposed column tail: groups padded to 16 with zero-filled slots and masked stores, no
-per-call allocation. The pack is a per-element scatter at the single store preparation boundary, covering
-both preparation entries. The smallest slice is one binding (`attn_q_b`) on the ordinary `GEMMStage` path
-with MTP off.
+A packed copy would gain nothing at decode and at most 15% at prefill, for 9.79 GiB of moved weights and a new typed
+binding, so that proposal is withdrawn.
 
-Open owner decisions: the typed representation of a packed binding (a distinct owner with no
-`binding.tensor`, or a layout-tagged tensor type; an `[N][K]` BF16 tensor holding packed bytes is rejected);
-whether export of a packed binding fails hard; packed head and grouped verifier rows while MTP/DSpark is on
-(their byte gates never ran); placement as a standalone leaf versus the megakernels' dense body. CPU
-floating TP row slices have no factory path, so the slice is TP=1 only. NaN payload equality is outside the
-byte contract. AVX2 and NEON forms are unmeasured. A follow-up test-only milestone (M11) was not delivered:
-its process aborted on heap corruption of unknown origin, so it produced no evidence.
+Evidence that the bits are unchanged: the complete logits of a V4-Flash Q8_0 and a Vision-Exp Q8_K_XL slice (six layers,
+three frozen histories, original and after a reset) equal the previous build's. `V2_Integration_CPUSerialColumnDotReplay`
+compares every format, partial tile and instruction set with the scalar chain. The chain's rounding is part of the contract:
+the 16-bit products use a fused step, `wo_a` rounds each product before adding it. Unmeasured: AVX2 speed. NEON still runs
+the scalar chain.
 
-## Proposal: indexer top-k at decode
+## Attention and index scores: implemented in tiles
 
-Test-only benchmark `tests/v2/performance/kernels/cpu/deepseek4/Perf__DSV4IndexerTopKByteExactCandidates.cpp`
-(`v2_perf_dsv4_indexer_topk_candidates`), synthetic QAT data, scores and selected IDs memcmp-equal to
-production. Production: 1.4 ms at 221 visible blocks, 8.7 ms at 1,617, 139 ms at 32,768, 1.13 s at 262,144
-(one row, one working thread).
+`src/v2/kernels/cpu/deepseek4/CPUPackedKeys.h` decodes sixteen packed keys and turns them into channel order. Every vector
+lane runs the ascending-channel chain of one key, and one decoded tile serves several heads. Softmax still folds one key
+after the other; only its value sums use vectors. Index scores work the same way on the FP4 keys. So no bit changes, whatever
+the instruction set, the tiles or the number of threads. Every reader uses it: ordinary rows, verifier rows and both drafters.
 
-| Candidate | Decode, 32 threads | Prefill |
-|---|---|---|
-| T1: share the pool-block loop over the team when rows < threads | 12.3–14.5× (3.6–6.8× at 8 threads, none at 1) | 0.91× |
-| T2: decode each key once per call | 0.89–0.99× | 1.10–1.18× |
-| T3: 16 heads per AVX-512 register, per-lane FMA order kept | 2.6–3.2× | 2.6–2.9× |
+One decode row used one worker for its index scores while the others waited. Its blocks are shared among them now. The
+scores live in the admitted `DSV4_IDX_SCORES` scratch, which the CPU did not bind before, and a prompt chunk is scored in
+passes of that scratch's rows.
 
-T1 at one-row decode is planned (GO, conditional): one scoring body shared by both paths; inside one
-`OMP_WORKSHARE_REGION`, an `omp for` writes `scored[b] = {score, b}` and an `omp single` sorts and republishes
-(total order: score descending, block ascending), with no added fork. An in-team harness proved byte
-equality at team widths 1, 3, 7 and 32 including top-k boundaries and ties. Blocker: the pair buffer
-(visible × 8 B, 2 MiB at 1M context) needs an owner outside the call — a new declared arena scratch or
-`DSV4_IDX_SCORES` on the CPU; a per-call vector is incorrect inside a retained team and is a hot-path
-allocation. The CPU graph passes `scores == nullptr`. Planned regression:
-`V2_Integration_DeepSeekV4CPUIndexerOneRow`; acceptance is a matched engine comparison of the indexer stage and
-whole decode. Estimated effect from leaf ratios: indexer top-k from 18.7% to about 1.4% of decode at 6.5K
-context.
+Release build, published geometry (64 heads of 512 channels, window 128, index of 64 × 128) with synthetic keys, 32 cores of
+one Xeon Gold 6530, AVX-512, exclusive host lock, best of 15, December 23:
+
+| Work of one layer | Rows | Context | Before | Now |
+|---|---:|---:|---:|---:|
+| Index scores and selection | 1 | 884 | 1.4 ms | 19 µs |
+| Index scores and selection | 1 | 6,468 | 10 ms | 50 µs |
+| Index scores and selection | 1 | 131,072 | 142 ms | 481 µs |
+| The same, verifier | 4 | 6,468 | 11 ms | 133 µs |
+| Attention, window | 1 | 6,468 | 247 µs | 55 µs |
+| Attention, window and pool | 1 | 6,468 | 342 µs | 64 µs |
+| Attention, window and 512 blocks | 1 | 6,468 | 1.2 ms | 247 µs |
+| Attention, window and 512 blocks | 4 | 6,468 | 4.7 ms | 504 µs |
+
+Evidence that the bits are unchanged: the outputs of 242 kernel cases (122 MB) equal the previous build's. So do the complete
+logits of a V4-Flash Q8_0 and a Vision-Exp Q8_K_XL slice (six layers) for six histories of 15 to 3,900 tokens, original and
+after a reset; beyond 2,048 tokens the index has to choose. `V2_Unit_DeepSeekV4CPUKernels` compares every instruction set
+with the loop over one key: all FP8 codes at all scales, partial tiles, groups of heads, ties, passes, thread counts and calls
+inside a team. Unmeasured: AVX2 speed. NEON runs the scalar chain.
+
+## Routed experts of a few rows
+
+A verifier evaluates two to six rows, which activate about 11 to 27 experts. The schedule for few rows splits Gate from Up to
+get enough tasks out of small experts, and hands all their values to other cores. Experts of at least 1,024 columns now run
+Gate, Up and SwiGLU as one task whenever that gives every worker four tasks. Smaller experts keep the split, and ordinary
+one-row decode has its own kernel (`CPUNativeQuantisedStandaloneMoE.cpp`).
+
+Median time of the stage per layer inside running servers (Release, six-layer slices with MXFP4 experts, 32 cores), with the
+two schedules alternating from call to call, about 560 calls each, December 23:
+
+| Rows | Active experts | Before | Now |
+|---:|---:|---:|---:|
+| 2 | 11 | 768 µs | 739 µs |
+| 3 | 15 | 1,244 µs | 1,072 µs |
+| 4 | 20 | 1,627 µs | 1,385 µs |
+| 5 (DSpark's draft block) | 21 | 2,043 µs | 1,413 µs |
+
+Six rows used the fused tasks already. `V2_Integration_RetainedCPUMegakernelReplay_*` compares every weight format with the
+serial projections on both sides of the boundary.
 
 ## Other byte-exact candidates
 

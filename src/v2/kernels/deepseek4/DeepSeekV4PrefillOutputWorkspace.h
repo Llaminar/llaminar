@@ -30,7 +30,9 @@ namespace llaminar2::deepseek4
         if (stripe > std::numeric_limits<std::uint64_t>::max() / groups)
             throw std::overflow_error("DeepSeek-V4 split output group width overflows");
         const auto width = std::max(stripe * groups, round(fullK));
-        const auto rows = round(capacity);
+        // K64 remains padded. Each group has its own TMA row bound, so no
+        // physical M64 suffix is required, including for one-row captures.
+        const auto rows = capacity;
         constexpr auto bytesPerCell = sizeof(std::uint16_t);
         if (width > std::numeric_limits<std::size_t>::max() / rows / bytesPerCell)
             throw std::overflow_error("DeepSeek-V4 split output capacity overflows");

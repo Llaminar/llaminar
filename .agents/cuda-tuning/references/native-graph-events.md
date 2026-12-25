@@ -443,7 +443,7 @@ launch resources during setup without inserting timing-event brackets:
 ```bash
 env -u LD_PRELOAD -u LLAMINAR_PROFILING \
   LLAMINAR_GPU_GRAPH_KERNEL_INVENTORY=1 \
-  LLAMINAR_PERF_STATS_FILTER=gpu_graph_inventory,forward_graph \
+  LLAMINAR_PERF_STATS_FILTER=gpu_graph_inventory,gpu_graph_execution,forward_graph,mtp \
   LLAMINAR_PERF_STATS_GPU_STAGE_TIMING=0 \
   LLAMINAR_GPU_STAGE_TIMING=0 LLAMINAR_GPU_STAGE_TIMING_DETAIL=0 \
   LLAMINAR_PERF_STATS_JSON=/tmp/cuda-inventory-rank{rank}.json \
@@ -464,11 +464,54 @@ jq '[.records[] |
 
 Keep the exact sampling settings and saved topology of the original diagnostic.
 The native occupancy query reports a resource ceiling, not achieved occupancy.
-Inventory publication covers registered transaction/fragment callsites; it does
-not currently promise every ordinary prefill parent. A missing family is not
-proof of absent execution. Use the native parent observer for that structure,
-and the compiled object for its resource evidence. None of these counts should
-be relabeled as executed launch counts.
+The common graph cache keys prefill definitions by `…/seq:<bucket>/batch:<batch>/epoch:<placement>/…`.
+Use `forward_graph.prefill_graph_phase` for ordered submitted chunks (`capture_phase=replay`
+or `capture`), not the timing-only `prefill_graph_launch`. Reconcile the setup `replay_plan`
+with `prefill_device_timeline_graph`, `prefill_retained_sparse_parent_graph` or
+`prefill_heterogeneous_segmented_graph`. Sharing a cache class does not imply host segmentation.
+`PrefillGraphCache` emits `prefill:<bucket>/…` fragments once per successful
+materialization, after arrival-site validation. The fragment distinguishes the
+real-token key, participant, layer range, placement epoch, topology and domain.
+It describes the retained definition, not the live grid selected on replay.
+`ordinary_native_parent` covers the composed ordinary conditional executable,
+including its sampled and guarded bodies. Do not add a separately inventoried
+forward template to that parent. For the compute-node budget, inspect
+`fragment_peak_compute_nodes.sequence_maximum_words[0]` on each device and
+fragment: the peak accounts for exclusive IF branches and separate WHILE
+scopes. `fragment_native_nodes` counts roots and `fragment_kernel_nodes` counts
+all nested definitions. Neither substitutes for the peak. Other parents require
+their own publication point. A missing family is not proof of absent execution.
+Never report these counts as executed launches.
+
+For ordinary DeepSeek-V4 dense CUDA TP, the inventory switch also binds the
+controller's model-specific observation words to the two layer grids. This is a
+**diagnostic run**, not a timing sample. Inspect `gpu_graph_execution` separately:
+
+```bash
+jq '[.records[] | select(.domain == "gpu_graph_execution" and
+      .tags.authority == "dsv4_cooperative_grid") |
+     {device,phase,name,terminal_windows:.count,observed:.value,
+      layers:.tags.local_layers,offset:.tags.layer_offset}]' /tmp/cuda-inventory-rank0.json
+```
+
+Each participant checks the ordered layer/region and live row count in block zero
+of each cooperative work kernel, not in the selector. Request reset clears both
+phases; initial admission keeps prefill; continuation starts fresh counters. The
+ordinary terminal validates decode sweeps against published commits before
+reporting either phase. The benchmark resets this domain after warmup, unlike
+`gpu_graph_inventory`. Use `.value`, not `.count`, for totals. Require both
+phases on each original CUDA participant, `pre_sum_grids == post_grids ==
+forwards × local_layers`, and at least one block per issued grid. Reconcile
+prefill `live_rows` and `forwards` with independently known uncached input and
+nonempty chunks. A full prefix hit can legitimately have zero prefill visits.
+Decode `live_rows` counts M1 state commits, not the initial prefill sample.
+
+These counters cannot rule out an **additional** uninstrumented launch. Review
+every retained kernel definition, including conditional bodies and transport
+helpers, against the compiled entry names and the original graph boundaries.
+Reject missing participants, unresolved names and unclassified work. Check
+actual grid extents against independent selector witnesses in CUDA replay tests;
+aggregate block counts alone do not prove each launch used its live geometry.
 
 Inspect the actual compiled object, not an isolated recompilation with different
 flags. `cuobjdump` needs no profiler attachment or GPU execution:

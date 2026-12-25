@@ -207,8 +207,8 @@ TEST(CPUJointAuthoritativeTargetContract, PreparedTargetsRejectOverlappingPhysic
     EXPECT_EQ(authority.snapshot(), snapshot);
 }
 
-/** @test The SAME production host authority accepts original complete-target prices and proposes typed swaps. */
-TEST(CPUJointAuthoritativeTargetContract, DynamicUsesOrdinaryAuthorityAndTypedDemandWithoutOffPermission)
+/** Replay the same recorded demand and prices on either side of the migration payoff threshold. */
+static void replayJointPayoffThreshold(std::uint64_t minimum_net_benefit_ns)
 {
     using namespace llaminar2;
     using namespace llaminar2::test;
@@ -250,13 +250,34 @@ TEST(CPUJointAuthoritativeTargetContract, DynamicUsesOrdinaryAuthorityAndTypedDe
     config.migration_cost_profile = movement;
     config.migration_economy_policy = MoEOverlayMigrationEconomyPolicy{
         .historical_window_weight = 0, .current_window_weight = 1,
-        .payoff_horizon_tokens = 1000, .minimum_net_benefit_ns = 0, .minimum_residency_generations = 0};
+        .payoff_horizon_tokens = 1000, .minimum_net_benefit_ns = minimum_net_benefit_ns, .minimum_residency_generations = 0};
     config.economy_layer_catalog = catalog;
     config.shadow_slots_per_endpoint_layer = 1;
     config.max_concurrent_cycles = 1;
     MoEOverlayResidencyAuthority authority(config);
     EXPECT_TRUE(authority.migrationEnabled());
     EXPECT_TRUE(authority.hasEconomyCertification());
+    if (minimum_net_benefit_ns != 0)
+    {
+        const auto live = authority.snapshot();
+        RecordingTransport transport(&authority);
+        for (const auto generation : {17u, 18u})
+        {
+            const auto observed = observedLayerBatches({{{ExpertHistogramSource::DecodeToken, {1, 2}}}}, 4, 2, generation);
+            const auto rejected = authority.proposeFromFrozenHistogramWindow(observed);
+            ASSERT_TRUE(rejected.valid());
+            ASSERT_TRUE(rejected.empty());
+            EXPECT_GT(rejected.economy.payoff_rejected_cycles, 0u);
+            ASSERT_NE(rejected.candidate, nullptr);
+            EXPECT_EQ(rejected.candidate->epoch, live->epoch + 1);
+            EXPECT_EQ(rejected.candidate->originalProjectionPreparation(), original.preparation);
+            EXPECT_EQ(rejected.candidate->placementOwnerMap().owners(), live->placementOwnerMap().owners());
+            EXPECT_EQ(authority.beginApply(rejected, transport).status, MoEOverlayResidencyApplyStatus::DynamicNoMovement);
+            EXPECT_EQ(authority.snapshot(), live);
+            EXPECT_TRUE(transport.calls.empty());
+        }
+        return;
+    }
     const auto window = observedLayerBatches({{{ExpertHistogramSource::DecodeToken, {1, 2}}}}, 4, 2, 17);
     const auto proposal = authority.proposeFromFrozenHistogramWindow(window);
     ASSERT_TRUE(proposal.valid());
@@ -284,6 +305,18 @@ TEST(CPUJointAuthoritativeTargetContract, DynamicUsesOrdinaryAuthorityAndTypedDe
     forbidden_off.histogram = &forbidden_off_histogram;
     forbidden_off.maintenance_mode = MoERebalanceRuntimeMode::Off;
     EXPECT_THROW((void)MoEOverlayResidencyAuthority(forbidden_off), std::invalid_argument);
+}
+
+/** @test The ordinary authority proposes a profitable typed swap, never an off-policy migration. */
+TEST(CPUJointAuthoritativeTargetContract, DynamicUsesOrdinaryAuthorityAndTypedDemandWithoutOffPermission)
+{
+    replayJointPayoffThreshold(0);
+}
+
+/** @test An uneconomical swap must retain the cohort even across consecutive rejected windows. */
+TEST(CPUJointAuthoritativeTargetContract, RejectedPayoffRetainsOriginalShardsWithoutPublication)
+{
+    replayJointPayoffThreshold(1'000'000);
 }
 
 /** @test Movement telemetry counts only live original intersections and actual backends. */

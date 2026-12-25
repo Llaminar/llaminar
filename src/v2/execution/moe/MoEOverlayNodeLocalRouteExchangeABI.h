@@ -252,14 +252,22 @@ namespace llaminar2
         MoENodeLocalRouteOwnership ownership = MoENodeLocalRouteOwnership::ExclusiveParticipant;
         MoENodeLocalRoutePayloadPrecision payload_precision = MoENodeLocalRoutePayloadPrecision::FP32;
 
-        /** @return Whether the fixed-capacity producer launch is complete. */
+        /** Counted CUDA cohort publications use live_route_slots as the checked
+         * upper bound only. No assignment outside the current prefix is valid. */
+        const std::int32_t *counted_rows = nullptr;
+        std::uint32_t counted_top_k = 0u;
+
+        /** @return Whether the fixed or device-counted producer launch is complete. */
         [[nodiscard]] LLAMINAR_MOE_NODE_LOCAL_ROUTE_HD constexpr bool
         valid() const noexcept
         {
             return lane.valid() && canonical_route_contributions != nullptr &&
                    domain_assignment.validFor(live_route_slots) &&
                    validMoENodeLocalRouteOwnership(ownership) &&
-                   live_route_slots <= lane.route_capacity;
+                   live_route_slots <= lane.route_capacity &&
+                   (counted_rows ? counted_top_k && live_route_slots % counted_top_k == 0u &&
+                       ownership == MoENodeLocalRouteOwnership::ContinuationCohort &&
+                       payload_precision == MoENodeLocalRoutePayloadPrecision::FP32 : counted_top_k == 0u);
         }
     };
 
@@ -291,13 +299,35 @@ namespace llaminar2
         const float *gated_shared_residual = nullptr; ///< Optional pre-gated shared expert row added after routed fold.
         MoENodeLocalRoutePayloadPrecision payload_precision = MoENodeLocalRoutePayloadPrecision::FP32;
 
-        /** @return Whether the root launch has a complete immutable geometry. */
+        /** @return Whether the root owns an ordered FP32 reduction to the original
+         * slots only. Router weights and dense output belong to the next grid. */
+        [[nodiscard]] LLAMINAR_MOE_NODE_LOCAL_ROUTE_HD constexpr bool
+        validCohortSum(const float *slots) const noexcept
+        {
+            return slots == root_canonical_route_contributions && !dense_output && !gated_shared_residual &&
+                ownership == MoENodeLocalRouteOwnership::ContinuationCohort &&
+                payload_precision == MoENodeLocalRoutePayloadPrecision::FP32 &&
+                !cohort_route_weights && !cohort_route_capacity && validSources();
+        }
+
+        /** @return Whether a complete dense fold can read each required factor. */
         [[nodiscard]] LLAMINAR_MOE_NODE_LOCAL_ROUTE_HD constexpr bool
         valid() const noexcept
         {
+            if (!dense_output || !validSources()) return false;
+            const auto slots = static_cast<std::uint64_t>(physical_rows) * top_k;
+            return ownership == MoENodeLocalRouteOwnership::ContinuationCohort
+                ? cohort_route_weights && slots <= cohort_route_capacity
+                : !cohort_route_weights && cohort_route_capacity == 0u;
+        }
+
+    private:
+        /** @return Whether the peer acquire and source ledger cover this entire bucket. */
+        [[nodiscard]] LLAMINAR_MOE_NODE_LOCAL_ROUTE_HD constexpr bool
+        validSources() const noexcept
+        {
             if (peers == nullptr || peer_count == 0u ||
                 root_canonical_route_contributions == nullptr ||
-                dense_output == nullptr ||
                 validation_status == nullptr ||
                 external_route_source ==
                     MoEExternalCanonicalRouteSource::Unspecified ||
@@ -312,10 +342,7 @@ namespace llaminar2
             const std::uint64_t slots =
                 static_cast<std::uint64_t>(physical_rows) *
                 static_cast<std::uint64_t>(top_k);
-            const bool joint = ownership == MoENodeLocalRouteOwnership::ContinuationCohort;
             return slots <= static_cast<std::uint64_t>(UINT32_MAX) &&
-                   (joint ? cohort_route_weights && slots <= cohort_route_capacity
-                          : !cohort_route_weights && cohort_route_capacity == 0u) &&
                    domain_assignment.validFor(
                        static_cast<std::uint32_t>(slots));
         }

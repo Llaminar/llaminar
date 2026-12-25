@@ -3,6 +3,7 @@
  * @brief ROCmMoEKernel compiled partition policy, grouped_ffn format program, lifecycle, and workspace binding.
  */
 #include "ROCmMoEKernelInternal.h"
+#include "ROCmMoEScoredRouter.h"
 #include "utils/DebugEnv.h"
 #include "utils/Logger.h"
 
@@ -2031,6 +2032,14 @@ namespace llaminar2
             LOG_ERROR("[ROCmMoEKernel::routeCore] final FP32 route outputs are required");
             return false;
         }
+        // Scored selection rewrites raw floating logits. The Q8 router has no
+        // scored contract, so an explicit request for both is an error.
+        const auto scored = rocm::scoredRouting(router_scoring_);
+        if (scored.enabled && gate_type == TensorType::FP32 && debugEnv().rocm.moe_router_q8)
+        {
+            LOG_ERROR("[ROCmMoEKernel::routeCore] scored (sqrt-softplus) routing does not implement the Q8 router");
+            return false;
+        }
         const size_t logits_count = static_cast<size_t>(seq_len) * num_experts;
         if (!ensureRouteBufferCapacity(logits_count))
             return false;
@@ -2062,7 +2071,8 @@ namespace llaminar2
                 .logits_partials = d_route_logits_partials_,
                 .logits_partials_floats = route_logits_partials_capacity_,
                 .selected = owned->selected,
-                .selected_bytes = owned->selected_bytes};
+                .selected_bytes = owned->selected_bytes,
+                .scored = scored};
             return rocm::routeOwnedRows(launch, getStream());
         };
         const bool decode_single_token = (seq_len == 1);
@@ -2173,7 +2183,7 @@ namespace llaminar2
                     if (route_logits_partials_capacity_ < needed_partials)
                         (void)ensureRouteLogitsPartialsCapacity(needed_partials);
                 }
-                if (!owned && seq_len >= 16 && (d_model % 256) == 0 && num_experts == 512 &&
+                if (!owned && !scored.enabled && seq_len >= 16 && (d_model % 256) == 0 && num_experts == 512 &&
                     d_route_logits_partials_ &&
                     route_logits_partials_capacity_ >= static_cast<size_t>(seq_len) * static_cast<size_t>(num_experts) * 8u)
                 {
@@ -2242,6 +2252,11 @@ namespace llaminar2
             }
         }
 
+        if (!owned && scored.enabled &&
+            !rocm::transformScoredRouterLogits(d_route_logits_, seq_len, num_experts, top_k, scored,
+                                               device_effective_seq_len, nullptr, getStream()))
+            return false;
+
         // The row-owned top-k kernel mirrors serial decode and independently
         // handles every padded graph row from the device effective-length scalar.
         if (!owned && !hipMoE_softmax_topk_decode_equivalent_rows(
@@ -2251,13 +2266,17 @@ namespace llaminar2
                 seq_len,
                 num_experts,
                 top_k,
-                normalize_weights,
+                normalize_weights || scored.enabled,
                 device_ordinal_,
                 getStream(),
                 device_effective_seq_len))
         {
             return false;
         }
+        if (!owned && scored.enabled &&
+            !rocm::scaleScoredRouteWeights(output_weights, seq_len, top_k, scored.route_scale,
+                                           device_effective_seq_len, getStream()))
+            return false;
 
         if (!decode_single_token)
         {
@@ -3797,6 +3816,14 @@ namespace llaminar2
         const bool gate_is_fp32 = (gate_type == TensorType::FP32);
         invalidateRouterQ8HiddenPublication();
         const bool q8_router_requested = gate_is_fp32 && rocm_env.moe_router_q8;
+        const auto scored = rocm::scoredRouting(router_scoring_);
+        if (scored.enabled && (q8_router_requested || paired_router_descriptors_ ||
+                               (gate_is_fp32 && rocm_env.moe_router_kpart_decode)))
+        {
+            LOG_ERROR("[ROCmMoEKernel::decodeRouteSelect] scored routing needs separate raw floating logits, "
+                      "not the Q8, K-part or paired-descriptor router");
+            return false;
+        }
         // M1 restored-prefix verification uses runtime routing but a grouped
         // shared consumer. Floating router math must still publish that
         // consumer's original-basis Q8 rows on this exact captured stream.
@@ -3906,6 +3933,14 @@ namespace llaminar2
                 "ROCmMoEKernel::decodeRouteSelect"))
         {
             return false;
+        }
+
+        if (scored.enabled)
+        {
+            if (!rocm::transformScoredRouterLogits(d_route_logits_, 1, num_experts, top_k, scored,
+                                                   nullptr, nullptr, getStream()))
+                return false;
+            normalize_weights = true;
         }
 
         if (paired_router_descriptors_)
@@ -4018,6 +4053,11 @@ namespace llaminar2
             return false;
         }
 
+        // Every publisher above writes the same runtime routes; the scale follows either selection.
+        if (scored.enabled &&
+            !rocm::scaleScoredRuntimeRoutes(runtime_layer, legacy_weights, top_k, scored.route_scale, getStream()))
+            return false;
+
         if (write_legacy_outputs)
         {
             const DeviceId device = DeviceId::rocm(device_ordinal_);
@@ -4060,6 +4100,11 @@ namespace llaminar2
             !validateDeviceMoERebalanceConfig(rebalance_config))
         {
             LOG_ERROR("[ROCmMoEKernel::decodeRouteSelectWithReadyRebalanceApply] invalid runtime or rebalance binding");
+            return false;
+        }
+        if (!router_scoring_.isSoftmax())
+        {
+            LOG_ERROR("[ROCmMoEKernel::decodeRouteSelectWithReadyRebalanceApply] scored routing is not implemented here");
             return false;
         }
         if (d_model <= 0 || num_experts <= 0 || top_k <= 0 || top_k > num_experts)

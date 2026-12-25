@@ -3,7 +3,8 @@
  * @brief Select, archive and join original model and paired prefix state.
  */
 #include "DeviceGraphOrchestratorInternal.h"
-#include "models/deepseek4/DeepSeekV4DSparkCPUPrefixArchive.h"
+#include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
+#include "models/deepseek4/DeepSeekV4DSparkEndpointArchive.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
 #include <filesystem>
 #include "utils/Logger.h"
@@ -389,15 +390,17 @@ namespace llaminar2
 
         applyPrefixAuxiliaryLayout(prefix_layout_,*state_.kv_cache,
             state_.mtp_kv_caches.empty()?nullptr:state_.mtp_kv_caches[0].get(),0,0,block_size,block_size,true);
-        if (dspark_cpu_cold_)
+        if (dspark_cpu_cold_ || dspark_cuda_cold_)
         {
             // Prefix capacity and live archive I/O share the same packed draft
             // geometry as the sealed execution roots, not another cache bank.
-            if (!arena_ || !hasPreparedDSparkCPUProgram())
+            // The CUDA parent is captured after this admission; its materialized roots are all the archive needs.
+            if (!arena_ || !(dspark_cpu_cold_ ? hasPreparedDSparkCPUProgram() : dspark_cuda_program_ != nullptr))
                 throw std::logic_error("DSpark prefix admission lost its original paired program");
-            prefix_layout_.dspark_endpoint.emplace(dspark_cpu_cold_->weights().manifest().contextLayout(),
+            const auto &manifest = dspark_cpu_cold_ ? dspark_cpu_cold_->weights().manifest() : dspark_cuda_cold_->weights().manifest();
+            prefix_layout_.drafter_endpoint.emplace(manifest.contextLayout(),
                 state_.kv_cache->max_seq_len());
-            (void)deepseek4::DeepSeekV4DSparkCPUPrefixArchive(*arena_, prefix_layout_);
+            (void)deepseek4::DeepSeekV4DSparkEndpointArchive::fromArena(*arena_, prefix_layout_);
         }
 
         if (!prefix_layout_.hasRestorableMainState())
@@ -588,7 +591,7 @@ namespace llaminar2
         applyPrefixAuxiliaryLayout(live_layout,*state_.kv_cache,
             state_.mtp_kv_caches.empty()?nullptr:state_.mtp_kv_caches[0].get(),0,0,
             live_layout.block_size,live_layout.block_size,true);
-        live_layout.dspark_endpoint = prefix_layout_.dspark_endpoint;
+        live_layout.drafter_endpoint = prefix_layout_.drafter_endpoint;
 
         if (samePrefixPayloadShape(live_layout, prefix_layout_))
         {
@@ -835,8 +838,8 @@ namespace llaminar2
         {
             return (prefix_layout_.includes_hybrid_state && !block.has_hybrid_state) ||
                    (prefix_layout_.model_state_layers > 0 && !block.layout.main_auxiliary.includes_endpoint) ||
-                   !deepseek4::hasDSparkPrefixEndpoint(prefix_layout_, block,
-                       block.layout.dspark_endpoint ? block.layout.dspark_endpoint->frontier() : 0);
+                   !deepseek4::hasDrafterPrefixEndpoint(prefix_layout_, block,
+                       block.layout.drafter_endpoint ? block.layout.drafter_endpoint->frontier() : 0);
         };
         while (!result.blocks.empty() && lacks_restore_endpoint(result.blocks.back()))
         {
@@ -913,11 +916,11 @@ namespace llaminar2
         // Coordination has chosen the one restore endpoint. Historical blocks
         // now need only sequence rows; acquire no other recurrent snapshots.
         std::vector<PrefixBlockHandle> restore_blocks = hit.materializeRestoreBlocks();
-        std::optional<deepseek4::DeepSeekV4DSparkCPUPrefixArchive> draft_archive;
-        if (prefix_layout_.dspark_endpoint)
+        std::optional<deepseek4::DeepSeekV4DSparkEndpointArchive> draft_archive;
+        if (prefix_layout_.drafter_endpoint)
         {
             if (!arena_ || restore_blocks.empty()) return fail("paired DSpark restore lost its original ring or endpoint");
-            draft_archive.emplace(*arena_, prefix_layout_);
+            draft_archive.emplace(deepseek4::DeepSeekV4DSparkEndpointArchive::fromArena(*arena_, prefix_layout_));
             draft_archive->requireRecord(restore_blocks.back(), hit.cached_tokens);
         }
 
@@ -1346,7 +1349,7 @@ namespace llaminar2
 
         // The accepted target and draft bytes join before the only visible
         // frontier advances. Earlier block reads do not touch the draft ring.
-        if (draft_archive) draft_archive->importRecord(restore_blocks.back(), hit.cached_tokens);
+        if (draft_archive) draft_archive->importRecord(restore_blocks.back(), hit.cached_tokens, state_.device_id.is_gpu() ? stream : nullptr);
 
         // Model-state layers have no attention block or recurrent image that
         // advances the cache frontier; publish the authenticated restored
@@ -1578,7 +1581,7 @@ namespace llaminar2
 
         PrefixBlockHandle terminal = hit.payload_plan
             ? hit.payload_plan->terminal(hit.blocks.back().key) : hit.blocks.back();
-        if (!deepseek4::hasDSparkPrefixEndpoint(prefix_layout_, terminal, hit.cached_tokens)) return false;
+        if (!deepseek4::hasDrafterPrefixEndpoint(prefix_layout_, terminal, hit.cached_tokens)) return false;
         if (state_.device_id.is_gpu() &&
             prefix_cache_ &&
             terminal.tier != PrefixStorageTier::DeviceHot)
@@ -1993,11 +1996,11 @@ namespace llaminar2
             LOG_ERROR("[DeviceGraphOrchestrator] Prefix harvest could not refresh its live payload layout");
             return false;
         }
-        std::optional<deepseek4::DeepSeekV4DSparkCPUPrefixArchive> draft_archive;
-        if (prefix_layout_.dspark_endpoint)
+        std::optional<deepseek4::DeepSeekV4DSparkEndpointArchive> draft_archive;
+        if (prefix_layout_.drafter_endpoint)
         {
             if (!arena_) throw std::logic_error("DSpark prefix harvest lost its original draft ring");
-            draft_archive.emplace(*arena_, prefix_layout_);
+            draft_archive.emplace(deepseek4::DeepSeekV4DSparkEndpointArchive::fromArena(*arena_, prefix_layout_));
         }
 
         // Completed restore reads no longer need their source aliases. Poll
@@ -2200,9 +2203,12 @@ namespace llaminar2
             }
 
             PrefixBlockHandle device_hot_handle;
+            // earlier blocks of this harvest would be evicted by its own later blocks (LRU).
             const bool prepare_device_hot =
                 prefix_cache_->deviceHotCapacityEligible(
-                    total_block_bytes);
+                    total_block_bytes) &&
+                (!prefix_device_hot_backend_ ||
+                 static_cast<std::size_t>(complete_blocks - block) <= prefix_device_hot_backend_->slotCount());
             const PrefixDeviceHotLeaseResult hot_lease =
                 prepare_device_hot
                     ? prefix_cache_->prepareDeviceHotCopy(
@@ -2422,7 +2428,12 @@ namespace llaminar2
                 exportHarvestMainAuxiliaryState(*state_.kv_cache, handle,
                     device_hot_handle.valid() ? &device_hot_handle : nullptr, stream);
                 if (draft_archive && terminal_block)
-                    draft_archive->exportRecord(handle, key.token_start + key.token_count);
+                {
+                    const int frontier = key.token_start + key.token_count;
+                    void *const timeline = state_.device_id.is_gpu() ? stream : nullptr;
+                    draft_archive->exportRecord(handle, frontier, timeline);
+                    if (device_hot_handle.valid()) draft_archive->exportRecord(device_hot_handle, frontier, timeline);
+                }
                 if(block_layout.includes_mtp_state && !state_.mtp_kv_caches.empty()) {
                     exportPrefixAuxiliaryState(*state_.mtp_kv_caches[0],0,PrefixAuxiliaryLane::ShiftedMTP,handle,stream);
                     if(device_hot_handle.valid())

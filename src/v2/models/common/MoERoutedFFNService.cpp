@@ -216,7 +216,10 @@ namespace llaminar2
         {
             if (!core_.modelContext() || !core_.config().tp_ctx || !core_.config().tp_ctx->isLocal())
                 throw std::invalid_argument("GPU F-shard arena requires its original source and native TP declaration");
-            const auto profile = ModelMemoryProfile::fromLoader(core_.modelContext()->concreteLoader());
+            const auto &loader = core_.modelContext()->concreteLoader();
+            // A target-owned drafter keeps its experts whole and declares its own memory; only the target's are sharded here.
+            const auto profile = loader.drafterManifest() ? ModelMemoryProfile::fromGGUF(loader.getModel())
+                                                          : ModelMemoryProfile::fromLoader(loader);
             const auto assignment = core_.config().tp_config ? std::optional{core_.config().tp_config->forRank(core_.config().tp_device_idx)}
                                                      : std::optional<DeviceShardingAssignment>{};
             const int last = core_.config().pp_layer_offset + core_.config().n_layers - 1;
@@ -1494,7 +1497,9 @@ namespace llaminar2
                 {memory->worldRank(),device},participant,core_.config().default_device);
             if(cpu_canonical_route_gpu_consumer && *cpu_canonical_route_gpu_consumer!=core_.config().default_device)
                 throw std::invalid_argument("CPU canonical publication consumer differs from its admitted controller");
-            arena_config.cpu_storage_layout=admission.envelope->projectLocal(prefill_rows,verifier_rows,
+            // A target-owned drafter has no recurrent MTP policy here; the admission alone names its verifier rows.
+            arena_config.cpu_storage_layout=admission.envelope->projectLocal(prefill_rows,
+                retainsMTPGraphCapacity(core_.config().mtp)?verifier_rows:admission.envelope->decodeRows(),
                 cpu_canonical_route_gpu_consumer);
             if(required_row_capacity>arena_config.cpu_storage_layout->maximumRows())
                 throw std::invalid_argument("CPU local expert requested rows outside its admitted storage declaration");
@@ -2011,6 +2016,9 @@ namespace llaminar2
         (void)bind_overlay_epoch;
         return nullptr;
 #else
+        if (placement_runtime_owner_)
+            return placement_runtime_owner_->moeRuntimeTableForDevice(device, identity, prefill_token_capacity,
+                num_layers_override, histogram_producer_role, bind_overlay_epoch);
         // Device-routed grouped MoE (decode + grouped prefill) is supported on any
         // GPU backend: MoERuntimeTable mirrors its placement banks through the
         // generic IBackend abstraction (see MoERuntimeTable.cpp mirrorBackend),
@@ -2312,6 +2320,14 @@ namespace llaminar2
         return moeOverlayEpochArenaConfig(device).memory_authority;
     }
 
+    void MoERoutedFFNService::borrowPlacementRuntime(MoERoutedFFNService &owner)
+    {
+        if (&owner == this || owner.placement_runtime_owner_ || placement_runtime_owner_ || !moe_runtime_tables_.empty() ||
+            !moe_overlay_epoch_arenas_.empty())
+            throw std::logic_error("A routed FFN service can borrow placement state only once and before it owns any");
+        placement_runtime_owner_ = &owner;
+    }
+
     DeviceMoEOverlayEpochExecutionBinding
     MoERoutedFFNService::deviceMoEOverlayEpochExecutionBinding(DeviceId device)
     {
@@ -2319,6 +2335,8 @@ namespace llaminar2
         (void)device;
         return {};
 #else
+        if (placement_runtime_owner_)
+            return placement_runtime_owner_->deviceMoEOverlayEpochExecutionBinding(device);
         const auto runtime_plan = routedForwardRecipe(core_.config().default_device).runtime;
         const auto &source_plan = runtime_plan
                                       ? runtime_plan->sourcePlanPtr()
@@ -2750,14 +2768,17 @@ namespace llaminar2
         local.hidden = {buffers.normalized, buffers.idFor(BufferId::NORMALIZED)};
         local.routing_indices = {indices, buffers.idFor(BufferId::MOE_EXPERT_INDICES)};
         local.routing_weights = {weights, buffers.idFor(BufferId::MOE_EXPERT_WEIGHTS)};
-        local.route_partials = {buffers.get(buffers.idFor(BufferId::MOE_CANONICAL_ROUTE_CONTRIBUTIONS)),
-            buffers.idFor(BufferId::MOE_CANONICAL_ROUTE_CONTRIBUTIONS)};
+        const auto projection = policy_.projection_ownership ? policy_.projection_ownership()
+            : RoutedProjectionWorkspaceOwnership::IncludesGenericProjections;
+        if (projection == RoutedProjectionWorkspaceOwnership::IncludesGenericProjections)
+            local.route_partials = {buffers.get(buffers.idFor(BufferId::MOE_CANONICAL_ROUTE_CONTRIBUTIONS)),
+                buffers.idFor(BufferId::MOE_CANONICAL_ROUTE_CONTRIBUTIONS)};
         local.output = {buffers.get(buffers.idFor(BufferId::MOE_COMBINED_OUTPUT)), buffers.idFor(BufferId::MOE_COMBINED_OUTPUT)};
         if (policy_.allow_ungated_shared_expert && !core_.config().moe.shared_expert_gate)
             local.ungated_shared_fold = MoEIntermediateShardUngatedSharedFold{
                 {buffers.get(buffers.idFor(BufferId::MOE_SHARED_EXPERT_OUTPUT)), buffers.idFor(BufferId::MOE_SHARED_EXPERT_OUTPUT)},
                 {buffers.attn_proj, buffers.idFor(BufferId::ATTN_PROJ)}};
-        const auto routed = appendMoEIntermediateShardPipeline(graph, local, source);
+        const auto routed = appendMoEIntermediateShardPipeline(graph, local, source, projection);
         // Descriptor export has finished. No executable graph retains this
         // initial reader: the invocation acquires the device epoch itself.
         initial = {};
@@ -2827,16 +2848,24 @@ namespace llaminar2
         if (shared.force_grouped_verifier_prefill_for_decode||original_m1_hidden_q8)
         {
             DeviceMoEExpertDescriptor descriptor;
-            if (!shared.prepared_ref_gate || !shared.prepared_ref_up || !shared.prepared_ref_down ||
-                !exportDeviceMoEExpertWeightDescriptors(core_.preparedWeightStore()->gemmKernel(*shared.prepared_ref_gate),
-                    core_.preparedWeightStore()->gemmKernel(*shared.prepared_ref_up), core_.preparedWeightStore()->gemmKernel(*shared.prepared_ref_down),
-                    core_.config().d_model, shared.intermediate, descriptor))
-                throw std::invalid_argument("GPU F-shard model FFN has no supported original shared prepared descriptor");
-            if(original_m1_hidden_q8&&deviceMoEWeightFormatIsFloating(descriptor.weight_format))
-                throw std::invalid_argument("QFN hidden Q8 reuse has no floating shared projection quantizer to remove");
-            if (!deviceMoEWeightFormatIsFloating(descriptor.weight_format) &&
-                !shared.required_router_q8_publication->requireConsumerRows(rows, core_.config().d_model))
-                throw std::invalid_argument("GPU F-shard model FFN original shared/router Q8 publication geometry disagrees");
+            const auto *const store = core_.preparedWeightStore();
+            const bool refs = shared.prepared_ref_gate && shared.prepared_ref_up && shared.prepared_ref_down;
+            // A cohort that serves the shared expert from its FP8 planes holds no other prepared form of it. Its floating
+            // arithmetic consumes no Q8 hidden rows, so nothing of the router's publication applies.
+            const bool exactPlanes = refs && !original_m1_hidden_q8 && store->sharedFP8Lifetime(*shared.prepared_ref_gate) &&
+                store->sharedFP8Lifetime(*shared.prepared_ref_up) && store->sharedFP8Lifetime(*shared.prepared_ref_down);
+            if (!exactPlanes)
+            {
+                if (!refs || !exportDeviceMoEExpertWeightDescriptors(store->gemmKernel(*shared.prepared_ref_gate),
+                        store->gemmKernel(*shared.prepared_ref_up), store->gemmKernel(*shared.prepared_ref_down),
+                        core_.config().d_model, shared.intermediate, descriptor))
+                    throw std::invalid_argument("GPU F-shard model FFN has no supported original shared prepared descriptor");
+                if(original_m1_hidden_q8&&deviceMoEWeightFormatIsFloating(descriptor.weight_format))
+                    throw std::invalid_argument("QFN hidden Q8 reuse has no floating shared projection quantizer to remove");
+                if (!deviceMoEWeightFormatIsFloating(descriptor.weight_format) &&
+                    !shared.required_router_q8_publication->requireConsumerRows(rows, core_.config().d_model))
+                    throw std::invalid_argument("GPU F-shard model FFN original shared/router Q8 publication geometry disagrees");
+            }
         }
         const auto shared_node = prefix + "shared_expert_ffn";
         graph.addNode(shared_node, ComputeStageFactory::createSharedExpertFFN(shared), device);

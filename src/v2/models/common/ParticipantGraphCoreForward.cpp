@@ -1218,6 +1218,8 @@ namespace llaminar2
         const bool use_column_parallel = useColumnParallelLMHeadForGraph(buffers_.logits_local);
         TensorBase *lm_head_output = use_column_parallel ? buffers_.logits_local : buffers_.logits;
         const int lm_head_vocab_size = use_column_parallel ? config_.vocab_local : config_.vocab_size;
+        LOG_DEBUG("[ParticipantGraphCore] LM head in buildFullForwardGraph: use_column_parallel="
+                  << use_column_parallel << " lm_head_vocab_size=" << lm_head_vocab_size);
 
         const LMHeadInputLayout lm_layout =
             terminal_layer_trimmed

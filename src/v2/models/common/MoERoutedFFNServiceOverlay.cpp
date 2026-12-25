@@ -7,6 +7,7 @@
  */
 
 #include "MoERoutedFFNServiceInternal.h"
+#include "execution/compute_stages/stages/CohortRoutePublication.h"
 #include "../../execution/compute_stages/stages/qwen4exp/Qwen4ExpPredictorResidualBinding.h"
 #include "execution/moe/MoEOverlayHostedDispatchArena.h"
 #include "utils/DebugEnv.h"
@@ -48,6 +49,10 @@ namespace llaminar2
         const auto &overlay_plan = ctx.overlay_plan;
         const RoutedExpertLayerPlacement *const overlay_placement = ctx.overlay_placement;
         const bool mapped_intermediate_shards = ctx.mapped_intermediate_shards;
+        // A contracted mapped post publishes both the original route planes
+        // and the unweighted CUDA fragments. Packet transfers consume the grid;
+        // they must never become prerequisites of its internal shared math.
+        const bool mapped_post = mapped_intermediate_shards && device.is_cuda() && policy_.on_mapped_post_producer;
         const auto mapped_shard_phase = ctx.mapped_shard_phase;
         const bool mapped_shard_grouped = ctx.mapped_shard_grouped;
         const bool mapped_cuda_retained_m1 = ctx.mapped_cuda_retained_m1;
@@ -239,7 +244,7 @@ namespace llaminar2
                         prefix + "moe_overlay_inbound_capture";
                     // The CUDA program retires this original local wave.
                     // Its participant uses only the typed ticket-unit cutpoints.
-                    if (!mapped_cuda_retained_m1)
+                    if (!mapped_cuda_retained_m1 && !mapped_post)
                         graph.setGraphCaptureWaveContract(
                             prefix + "moe_routing",
                             GraphCaptureWaveContract{
@@ -334,6 +339,8 @@ namespace llaminar2
                             buffers.idFor(BufferId::MOE_CANONICAL_ROUTE_CONTRIBUTIONS)};
                         const auto slots = appendMoEIntermediateShardRouteSlots(graph, local, source);
                         captured_local_expert_compute_node = slots.producer;
+                        if (mapped_post)
+                            policy_.on_mapped_post_producer(layer_idx, MappedPostProducer::LocalFragments, slots.producer);
                     }
                     else
                     {
@@ -459,7 +466,7 @@ namespace llaminar2
                             captured_local_expert_compute_node,
                             prefix + "moe_routing");
                     }
-                    if (!mapped_cuda_retained_m1)
+                    if (!mapped_cuda_retained_m1 && !mapped_post)
                         graph.setGraphCaptureWaveContract(
                             captured_local_expert_compute_node,
                             GraphCaptureWaveContract{
@@ -696,7 +703,7 @@ namespace llaminar2
                              * must never wait for host parsing: it consumes the
                              * already-published device bytes directly.
                              */
-                            if (mapped_cuda_retained_m1)
+                            if (mapped_cuda_retained_m1 || mapped_post)
                             {
                                 if (dispatch_ticket_publish_name.empty())
                                     throw std::logic_error("GPU mapped retained QFN requires the original device ticket publisher");
@@ -740,7 +747,7 @@ namespace llaminar2
                             }
                         }
                     }
-                    if (ordinary_prefill_graph && has_shared_expert_branch &&
+                    if (!mapped_post && ordinary_prefill_graph && has_shared_expert_branch &&
                         planned_shared_device == device &&
                         requiresHeterogeneousTicketSegmentation(graph.nativeCaptureEnvelope()) &&
                         !dispatch_ticket_publish_name.empty() &&
@@ -989,7 +996,7 @@ namespace llaminar2
                                 "Qwen35 MoE captured overlay continuation has no workload-correct final device route-weight publication");
                         }
                     }
-                    else if (!mapped_cuda_retained_m1 && mapped_activation_topology &&
+                    else if (!mapped_cuda_retained_m1 && !mapped_post && mapped_activation_topology &&
                              !sparse_graph_contract
                                   .ownsDispatchAuthority())
                     {
@@ -3377,7 +3384,7 @@ namespace llaminar2
                             "Qwen35 MoE mapped activation parent produced no dispatch stage");
                     }
                     const auto &cpu_packet = mapped_activation_dispatch_nodes.back();
-                    if (mapped_cuda_retained_m1)
+                    if (mapped_cuda_retained_m1 || mapped_post)
                     {
                         // Keep complete retirement at the ticket unit boundary.
                         // Native capture consumes the earlier router export for this packet.
@@ -3386,12 +3393,12 @@ namespace llaminar2
                     }
                     else
                         graph.addDependency(captured_local_expert_compute_node, cpu_packet);
-                    if ((mapped_decode_shared_overlap ||
+                    if (!mapped_post && (mapped_decode_shared_overlap ||
                          (total_tokens > 1 && !shared_prefill_cpu_input_fork &&
                           requiresHeterogeneousTicketSegmentation(graph.nativeCaptureEnvelope()))) &&
                         planned_shared_device == device)
                         shared_decode_cpu_packet = cpu_packet;
-                    if (total_tokens > 1 && planned_shared_device == device &&
+                    if (!mapped_post && total_tokens > 1 && planned_shared_device == device &&
                         !requiresHeterogeneousTicketSegmentation(graph.nativeCaptureEnvelope()))
                         shared_prefill_mapped_dispatch = cpu_packet;
 
@@ -4047,6 +4054,8 @@ namespace llaminar2
                     const std::string ordered_reduce_name =
                         prefix +
                         "moe_overlay_continuation_routes_ordered_reduce";
+                    if (mapped_post)
+                        policy_.on_mapped_post_producer(layer_idx, MappedPostProducer::OrderedReturn, ordered_reduce_name);
                     std::string early_stage_sparse_name;
                     if (!has_cpu_ticket_boundary &&
                         use_mapped_sparse_routes &&
@@ -4165,7 +4174,7 @@ namespace llaminar2
                         std::move(ordered_reduce_capture_wave));
                     if (has_cpu_ticket_boundary)
                     {
-                        if ((mapped_decode_shared_overlap ||
+                        if (!mapped_post && (mapped_decode_shared_overlap ||
                              (total_tokens > 1 && !shared_prefill_cpu_input_fork)) &&
                             planned_shared_device == device)
                             shared_decode_ticket_cutpoint = captured_continuation_terminal;
@@ -4351,11 +4360,32 @@ namespace llaminar2
                         }
                         const std::string publication_name =
                             broadcast_params.stage_name;
-                        graph.addNode(
-                            publication_name,
-                            ComputeStageFactory::createTPLocalRootedCollective(
-                                broadcast_params),
-                            device);
+                        if (mapped_post)
+                        {
+                            // The shared SUM must precede the in-grid broadcast. Its
+                            // predecessor is the same ticket/peer join, never the
+                            // logical dense edge which the next ingress consumes.
+                            if (!local_tp_ctx || publication_dependency != ordered_reduce_name || !use_mapped_sparse_routes ||
+                                broadcast_params.precision != "fp32" || !broadcast_params.tensor_buffer_id)
+                                throw std::invalid_argument("Inline cohort publication requires an ordered sparse FP32 return");
+                            const bool root = reduce_params.reduction_role == MoECanonicalRouteReductionRole::RootOwner;
+                            CohortRouteSource source{
+                                .tp = local_tp_ctx, .participant = broadcast_params.participant_device_index,
+                                .root = continuation_root_tp_index,
+                                .channel = local_tp_ctx->hasRankOrderedPeerPush() ? CohortRouteChannel::PeerPush
+                                                                                 : CohortRouteChannel::MappedBank,
+                                .exchange = route_exchange,
+                                .rows = total_tokens, .width = reduce_params.d_model, .topK = effective_top_k,
+                                .slots = root ? canonical_route_contributions : nullptr,
+                                .slotBuffer = reduce_params.canonical_route_contributions_buffer_id,
+                                .owners = root ? reduce_params.domain_route_assignment : MoEDomainRouteAssignmentLedger{},
+                                .weights = root ? reduce_params.runtime_route_weights : MoERuntimeRouteWeightBinding{}};
+                            graph.addNode(publication_name, std::make_unique<CohortRoutePublication>(device,
+                                std::move(source), moe_output, *broadcast_params.tensor_buffer_id), device);
+                        }
+                        else
+                            graph.addNode(publication_name,
+                                ComputeStageFactory::createTPLocalRootedCollective(broadcast_params), device);
                         graph.addDependency(
                             publication_name,
                             publication_dependency);
@@ -4447,6 +4477,8 @@ namespace llaminar2
                     const std::string ordered_reduce_name =
                         prefix +
                         "moe_overlay_continuation_routes_ordered_reduce";
+                    if (mapped_post)
+                        policy_.on_mapped_post_producer(layer_idx, MappedPostProducer::OrderedReturn, ordered_reduce_name);
                     graph.addNode(
                         ordered_reduce_name,
                         ComputeStageFactory::createMoECanonicalRouteReduce(
@@ -4686,6 +4718,7 @@ namespace llaminar2
         TensorBase *const shared_output = ctx.shared_output;
         bool &moe_combined_output_ready = ctx.moe_combined_output_ready;
         std::string &shared_ffn_last = ctx.shared_ffn_last;
+        const bool mapped_post = ctx.mapped_intermediate_shards && device.is_cuda() && policy_.on_mapped_post_producer;
         auto &shared_prefill_cpu_input_fork = ctx.shared_prefill_cpu_input_fork;
         auto &shared_prefill_mapped_dispatch = ctx.shared_prefill_mapped_dispatch;
         auto &shared_decode_cpu_packet = ctx.shared_decode_cpu_packet;
@@ -4753,6 +4786,11 @@ namespace llaminar2
 
             SharedExpertFFNStage::Params shared_params;
             shared_params.device_id = shared_device;
+            if (mapped_post)
+            {
+                shared_params.output_role = SharedExpertOutputRole::ParticipantLocalPartial;
+                shared_params.phase = ctx.mapped_shard_phase;
+            }
             shared_params.swiglu_activation = policy_.shared_swiglu_activation
                 ? policy_.shared_swiglu_activation(layer_idx) : ExpertSwiGLUActivationPolicy{};
             shared_params.input = buffers.normalized;
@@ -4931,7 +4969,7 @@ namespace llaminar2
                  shared_params.force_decode_equivalent_verifier_prefill ||
                  canonical_publication_lowering.usesRankBanks());
             bool shared_ffn_serialized_after_ffn_terminal = false;
-            if (main_verifier_rows && !mapped_cuda_retained_m1 &&
+            if (main_verifier_rows && !mapped_cuda_retained_m1 && !mapped_post &&
                 !shared_verifier_owns_branch_local_math &&
                 !ffn_terminal.empty())
             {
@@ -4951,6 +4989,8 @@ namespace llaminar2
                     shared_decode_cpu_packet, shared_decode_ticket_cutpoint);
             }
             shared_ffn_last = prefix + "shared_expert_ffn";
+            if (mapped_post)
+                policy_.on_mapped_post_producer(layer_idx, MappedPostProducer::SharedPartial, shared_ffn_last);
 
             if (projection_arena_)
             {
@@ -5407,9 +5447,11 @@ namespace llaminar2
                          * shared-expert GEMM from running while routed work is
                          * in flight.
                          */
-                        graph.addDependency(ar_name, ffn_terminal);
+                        graph.addDependency(ar_name, mapped_post ? captured_overlay_routed_unit_terminal : ffn_terminal);
                     }
                     shared_ffn_last = ar_name;
+                    if (mapped_post && policy_.on_ffn_sum_node)
+                        policy_.on_ffn_sum_node(layer_idx, ar_name);
                     if (shared_device == device)
                     {
                         maybeAddGraphRebalancePayloadStageAfterSideband(
@@ -5604,6 +5646,8 @@ namespace llaminar2
                 graph.addDependency(prefix + "moe_combine", ffn_terminal);
                 graph.addDependency(prefix + "moe_combine", shared_ffn_last);
                 ffn_terminal = prefix + "moe_combine";
+                if (mapped_post)
+                    policy_.on_mapped_post_producer(layer_idx, MappedPostProducer::Combine, ffn_terminal);
             }
             else
             {

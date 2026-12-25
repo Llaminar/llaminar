@@ -1,16 +1,14 @@
 /**
  * @file Test__CUDADeepSeekV4VerifierBankPublicationReplay.cpp
- * @brief Replay original native FP8/BF16 pending bytes and accepted raw, CSA/HCA and carry records.
+ * @brief Replay the publication of accepted raw, CSA/HCA and carry records.
  *
  * The diagnostic fixtures own uploads and readbacks outside graph definitions.
  * The production launch owns scheduling on device; a failed guard, changed
  * receipt, or copy to a rejected or inactive interval fails the replay.
  */
-#include "DeepSeekV4DSparkBlockAttentionReplay.generated.h"
 #include "DeepSeekV4SpeculativeBankPublicationReplay.generated.h"
 #include "backends/cuda/CUDAGraphCapture.h"
 #include "kernels/deepseek4/DeepSeekV4SpeculativeBankPublish.h"
-#include "kernels/deepseek4/DeepSeekV4VerifierSparseAttention.h"
 #include <cuda_runtime_api.h>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -82,88 +80,6 @@ struct CapturedAttention
 };
 
 } // namespace
-
-/** @test Exact pending row packing on recorded QAT inputs against the ordinary serial raw writer. */
-TEST(CUDADeepSeekV4VerifierPackRawReplay, LiveRowsAndWrappedSerialBytes)
-{
-    using namespace deepseek4;
-    int count = 0;
-    check(cudaGetDeviceCount(&count));
-    ASSERT_GT(count, 0);
-    check(cudaSetDevice(0));
-    const auto trace = nlohmann::json::parse(dsv4::kDSparkBlockAttentionReplay);
-    ASSERT_EQ(trace.at("schema"), "llaminar.deepseek4.dspark.block_attention.v1");
-    const int dim = trace.at("dim"), rope = trace.at("rope"), rows = trace.at("rows"), window = trace.at("window");
-    const PackedKVEntryFormat format{dim, rope};
-    ASSERT_TRUE(format.valid() && rows > 1 && rows <= window);
-    const auto entry = static_cast<std::size_t>(format.entryBytes());
-    DeviceArray<float> nativeInput(static_cast<std::size_t>(rows) * dim);
-    DeviceArray<std::int32_t> nativePositions(rows);
-    DeviceArray<std::uint8_t> pending((rows + 2) * entry), serial(window * entry);
-    const auto ordinary = createCUDADeepSeekV4Kernels();
-    ASSERT_NE(ordinary, nullptr);
-    std::vector<std::uint8_t> guarded((rows + 2) * entry, 0xa5), result(guarded.size());
-    const std::vector<std::uint8_t> emptyRing(window * entry, 0x79);
-    std::vector<std::uint8_t> serialRing(emptyRing.size());
-    for (const int width : {rows, 1})
-    {
-        SCOPED_TRACE(width);
-        CapturedAttention retained;
-        DeepSeekV4CUDAVerifierPackRaw pack{.rows = width, .format = format, .currentKeys = nativeInput.data(),
-            .pendingRaw = pending.data() + entry};
-        EXPECT_THROW(runCUDADeepSeekV4VerifierPackRaw(pack, nullptr), std::invalid_argument);
-        auto aliased = pack;
-        aliased.pendingRaw = reinterpret_cast<std::uint8_t *>(nativeInput.data());
-        EXPECT_THROW(runCUDADeepSeekV4VerifierPackRaw(aliased, retained.stream), std::invalid_argument);
-        check(cudaStreamBeginCapture(retained.stream, cudaStreamCaptureModeThreadLocal));
-        runCUDADeepSeekV4VerifierPackRaw(pack, retained.stream);
-        check(cudaStreamEndCapture(retained.stream, &retained.graph));
-        std::size_t nodes = 0;
-        check(cudaGraphGetNodes(retained.graph, nullptr, &nodes));
-        ASSERT_EQ(nodes, 1u);
-        cudaGraphNode_t node = nullptr;
-        check(cudaGraphGetNodes(retained.graph, &node, &nodes));
-        cudaKernelNodeParams launch{};
-        check(cudaGraphKernelNodeGetParams(node, &launch));
-        EXPECT_EQ(launch.gridDim.x, static_cast<unsigned>(width));
-        EXPECT_EQ(launch.gridDim.y, 1u);
-        check(cudaGraphInstantiate(&retained.exec, retained.graph, 0));
-        for (const int replay : {3, 0, 1, 3})
-        {
-            SCOPED_TRACE(replay);
-            const auto &scenario = trace.at("cases").at(replay);
-            const auto input = scenario.at("temporary").get<std::vector<float>>();
-            ASSERT_EQ(input.size(), static_cast<std::size_t>(rows) * dim);
-            // Start immediately before a wrap independent of the draft token
-            // schedule. Ordinary serial writes scatter to modulo slots; pending
-            // writes retain the original input order at the protected address.
-            std::vector<std::int32_t> positions(rows);
-            for (int r = 0; r < rows; ++r) positions[r] = (2 + replay) * window - 1 + r;
-            nativeInput.upload(input, retained.stream); nativePositions.upload(positions, retained.stream);
-            pending.upload(guarded, retained.stream); serial.upload(emptyRing, retained.stream);
-            check(cudaGraphLaunch(retained.exec, retained.stream));
-            for (int r = 0; r < width; ++r)
-                ordinary->rawStore({.extent = {.rows = 1}, .format = format, .window = window,
-                    .positions = nativePositions.data() + r, .kv = nativeInput.data() + static_cast<std::size_t>(r) * dim,
-                    .ring = serial.data()}, retained.stream);
-            pending.download(result, retained.stream); serial.download(serialRing, retained.stream);
-            std::vector<float> after(input.size());
-            nativeInput.download(after, retained.stream);
-            check(cudaStreamSynchronize(retained.stream));
-            EXPECT_EQ(input, after);
-            auto expected = guarded;
-            auto expectedRing = emptyRing;
-            for (int r = 0; r < width; ++r)
-            {
-                auto *row = expected.data() + (1 + r) * entry;
-                qat::packKVEntry(format, input.data() + static_cast<std::size_t>(r) * dim, row);
-                std::copy_n(row, entry, expectedRing.data() + (positions[r] % window) * entry);
-            }
-            EXPECT_EQ(result, expected);
-            EXPECT_EQ(serialRing, expectedRing);
-        }
-    }
-}
 
 /** @test One retained publisher submits exact accepted tiles over mixed native banks. */
 TEST(CUDADeepSeekV4SpeculativeBankPublicationReplay, NativeLiveGridAndLiteralAcceptedBytes)

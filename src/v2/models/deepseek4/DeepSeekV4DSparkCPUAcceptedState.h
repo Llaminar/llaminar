@@ -19,16 +19,16 @@ struct WorkspaceGraphParticipant;
 
 namespace llaminar2::deepseek4
 {
-class DeepSeekV4DSparkPreparedSidecar;
+class DeepSeekV4PreparedDrafter;
 
 /**
- * @brief Declare the existing committed tape/FC/KV roots and one packed draft ring.
+ * @brief Declare the committed capture, projection scratch and packed ring of either drafter method.
  * @param manifest Active paired source defining all live state geometry.
  * @param device Exact CPU participant.
  * @return Physical arena declarations, not an allocation or admission decision.
  */
-[[nodiscard]] std::array<GraphArenaStorageEntry, 4> makeDSparkCPUPairedContextWorkspace(
-    const DeepSeekV4DSparkManifest &manifest, DeviceId device);
+[[nodiscard]] std::vector<GraphArenaStorageEntry> makeCPUPairedContextWorkspace(
+    const DeepSeekV4DrafterManifest &manifest, DeviceId device);
 
 /** @brief Prebuilt exact accepted-state fragments sharing the original continuation owners. */
 class DSparkCPUAcceptedState final
@@ -41,7 +41,7 @@ public:
      * @param sidecar Sole prepared draft owner of the same original pair and participant.
      */
     DSparkCPUAcceptedState(const DSparkCPUExactTargetFamily &target, DeepSeekV4VerifierBankReceipt receipt,
-        std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> sidecar);
+        std::shared_ptr<const DeepSeekV4PreparedDrafter> sidecar);
     DSparkCPUAcceptedState(const DSparkCPUAcceptedState &) = delete;
     DSparkCPUAcceptedState &operator=(const DSparkCPUAcceptedState &) = delete;
 

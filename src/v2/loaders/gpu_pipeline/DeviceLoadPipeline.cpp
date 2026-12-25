@@ -12,6 +12,7 @@
  */
 
 #include "tensors/MXFP4Format.h"
+#include "tensors/MXFP4E4M3Operand.h"
 #include "loaders/gpu_pipeline/DeviceLoadPipeline.h"
 #include "loaders/gpu_pipeline/WeightVRAMPool.h"
 #include "loaders/gpu_pipeline/PinnedRingBuffer.h"
@@ -177,6 +178,7 @@ namespace llaminar2
                     source_identities[source_index] == source_identities[previous_index] &&
                     source.bounded_source == previous.bounded_source &&
                     source.format == previous.format &&
+                    source.mxfp4_operand == previous.mxfp4_operand &&
                     source.N == previous.N &&
                     source.K == previous.K && source.columns == previous.columns &&
                     source.is_asymmetric == previous.is_asymmetric &&
@@ -636,10 +638,16 @@ namespace llaminar2
                                 // [2, 252] fails the load instead of being decoded on device.
                                 // All-zero blocks (ggml writes e = 0) publish the zero marker.
                                 const auto *bytes = static_cast<const uint8_t *>(result.payload);
-                                const size_t rejected = mxfp4::firstInadmissibleNativeE8M0Block(bytes, job.raw_bytes);
+                                // The exact E4M3 range is a strict subset of the native
+                                // one. Screen the source once, not once per consumer.
+                                const bool e4m3 = job.mxfp4_operand == MXFP4Operand::ExactE4M3;
+                                const auto rejected = e4m3 ? mxfp4::E4M3Operand::firstRejected(bytes, job.raw_bytes)
+                                    : mxfp4::firstInadmissibleNativeE8M0Block(bytes, job.raw_bytes);
                                 if (rejected + mxfp4::kSourceBlockBytes <= job.raw_bytes)
                                     result.error = "MXFP4 block exponent " + std::to_string(bytes[rejected]) +
-                                                   " in '" + job.name + "' is outside the native E8M0 range [2, 252]";
+                                        " in '" + job.name + "' is outside the " + (e4m3
+                                            ? "exact E4M3 operand range [117, 128]"
+                                            : "native E8M0 range [2, 252]");
                             }
                         }
                         result.read_ms =

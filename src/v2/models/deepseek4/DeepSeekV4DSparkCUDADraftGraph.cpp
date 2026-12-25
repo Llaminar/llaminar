@@ -8,10 +8,11 @@
 #include "DeepSeekV4DSparkCUDADraftGraph.h"
 #include "DeepSeekV4DSparkCUDABlockAttention.h"
 #include "DeepSeekV4DSparkCUDADraftIngress.h"
+#include "DeepSeekV4DSparkCUDADraftLayer.h"
 #include "DeepSeekV4DSparkCUDADraftPost.h"
 #include "DeepSeekV4DSparkCUDAMarkovStage.h"
 #include "DeepSeekV4DSparkCUDAQKVWave.h"
-#include "DeepSeekV4DSparkPreparedSidecar.h"
+#include "DeepSeekV4PreparedDrafter.h"
 #include "backends/NativeContextPreparation.h"
 #include "execution/compute_stages/stages/GEMMStage.h"
 #include "execution/compute_stages/stages/deepseek4/DeepSeekV4PrimitiveStage.h"
@@ -26,7 +27,7 @@ namespace llaminar2::deepseek4
 namespace
 {
 using B = BufferId;
-using G = DSparkGlobalWeight;
+using G = DrafterGlobalWeight;
 using Ops = DeepSeekV4PrimitiveStage;
 
 /** @brief Reject foreign operands before creating any retained stage. */
@@ -40,7 +41,7 @@ class DraftVocabularyStage final : public GEMMStage
 {
 public:
     /** @brief Pin the prepared sidecar and the target tensor owning the bound vocabulary reference. */
-    DraftVocabularyStage(Params p, std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner,
+    DraftVocabularyStage(Params p, std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
         std::shared_ptr<TensorBase> originalHead)
         : GEMMStage(std::move(p)), owner_(std::move(owner)), head_(std::move(originalHead)) {}
     /** @return Scratch for the exact physical draft bound, regardless of parent phase hints. */
@@ -50,13 +51,13 @@ public:
         return GEMMStage::getWorkspaceRequirements(p.m, p.n, p.k);
     }
 private:
-    const std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner_;
+    const std::shared_ptr<const DeepSeekV4PreparedDrafter> owner_;
     const std::shared_ptr<TensorBase> head_;
 };
 } // namespace
 
 std::vector<GraphArenaStorageEntry> DSparkCUDADraftGraph::declareActivations(
-    const DeepSeekV4DSparkManifest &m, DeviceId device, int supportStride)
+    const DeepSeekV4DrafterManifest &m, DeviceId device, int supportStride)
 {
     verify(device.is_valid() && device.is_cuda(), "requires an admitted CUDA participant");
     std::vector<GraphArenaStorageEntry> entries;
@@ -69,8 +70,8 @@ std::vector<GraphArenaStorageEntry> DSparkCUDADraftGraph::declareActivations(
     return entries;
 }
 
-ComputeGraph DSparkCUDADraftGraph::buildGreedy(std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner,
-    const FrozenModelWeightSet &target, BufferArena &arena, const IKVCache &cache)
+ComputeGraph DSparkCUDADraftGraph::buildGreedy(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
+    const FrozenModelWeightSet &target, BufferArena &arena, const IKVCache &cache, DraftTensorParallel split)
 {
     verify(owner && owner->device().is_cuda() && arena.isAllocated(), "missing materialized original CUDA pair");
     const auto device = owner->device();
@@ -92,7 +93,9 @@ ComputeGraph DSparkCUDADraftGraph::buildGreedy(std::shared_ptr<const DeepSeekV4D
     target.validateForGraph();
     const auto &source = m.global(G::TargetOutput).tensor;
     const auto *head = target.optionalLayerForDevice(-1, source.name, device);
-    verify(target.physicalMemoryOwner() == PhysicalMemoryOwner::PrimaryModelWeights &&
+    // A tensor-parallel member lends its additional whole copy; the shape check below refuses a shard.
+    verify((target.physicalMemoryOwner() == PhysicalMemoryOwner::PrimaryModelWeights ||
+            target.physicalMemoryOwner() == PhysicalMemoryOwner::AdditionalModelWeights) &&
         target.strategy().model_id == store.modelId() && head && head->tensor && head->tensor_owner &&
         head->tensor == head->tensor_owner.get() && head->immutable && head->identity.model_id == store.modelId() &&
         head->identity.role == WeightRole::LMHead && head->tensor->shape() == source.dimensions &&
@@ -108,9 +111,16 @@ ComputeGraph DSparkCUDADraftGraph::buildGreedy(std::shared_ptr<const DeepSeekV4D
         previous = name;
     };
     append("dspark.draft.ingress", DSparkCUDADraftIngress::makeStage(owner, target, arena, cache));
+    const bool halves = owner->halves() != nullptr;
+    verify(!halves || split.communicator, "a split drafter needs the communicator of its participants");
     for (std::size_t layer = 0; layer < m.stages(); ++layer)
     {
         const auto prefix = "dspark.draft." + std::to_string(layer);
+        if (halves)
+        {
+            append(prefix, DSparkCUDADraftLayer::makeStage(owner, arena, layer, InlineSum::between(*split.communicator, split.participant)));
+            continue;
+        }
         append(prefix + ".qkv", DSparkCUDAQKVWave::makeStage(owner, arena, layer));
         append(prefix + ".attention", DSparkCUDABlockAttention::makeStage(owner, arena, layer));
         append(prefix + ".post", DSparkCUDADraftPost::makeStage(owner, arena, layer));
@@ -120,6 +130,8 @@ ComputeGraph DSparkCUDADraftGraph::buildGreedy(std::shared_ptr<const DeepSeekV4D
     const auto gain = [&](G role) { return ImmutableWeightBinding(w(role)); };
     const int rows = m.blockSize(), hidden = m.hidden();
     const auto trunk = f(B::DSPARK_TRUNK);
+    if (halves)
+        for (auto &[name, stage] : DSparkCUDADraftLayer::makeCompletion(*owner, arena, split, "dspark.draft")) append(name, std::move(stage));
     // The head uses only HC logits. Give it the exact whole-width view of the
     // first M*HC cells, separate from the per-layer, wider mixer publication.
     const auto mixes = f(B::DSPARK_HEAD_MIX);

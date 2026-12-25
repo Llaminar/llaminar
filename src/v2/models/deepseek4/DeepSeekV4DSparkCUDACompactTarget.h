@@ -7,6 +7,7 @@
 #include "backends/IBackend.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkCompactVerifier.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkGenerationDecision.h"
+#include "memory/BufferArena.h"
 #include <cmath>
 #include <stdexcept>
 
@@ -57,5 +58,62 @@ inline void recordDSparkCUDACompactTargetDecision(IBackend &backend, DeviceId de
             draft, decision.targetInputTokens + 1, comparisons}, {seed, decision.frontier}, stream.get());
     runCUDADeepSeekV4DSparkDecide(decision, {comparisons},
         {view.ids, view.mass, seed, policy.topK, policy.topK, decision.width}, stream.get());
+}
+
+/** @brief Seed and comparison views that are not dedicated arena roots. */
+struct DSparkCUDACompactRequestView
+{
+    const std::uint64_t *seed;         ///< Resident request seed, published at admission.
+    DSparkVerificationRow *comparisons; ///< One row per possible comparison; null for an anchor-only family.
+};
+
+/**
+ * @brief Bind the compact target scratch of the original arena.
+ * @param arena Materialized verifier arena.
+ * @param device Exact CUDA participant.
+ * @param logits Producer rows: the verifier's, or the ordinary prefill's terminal row.
+ */
+[[nodiscard]] inline DSparkCUDACompactTargetView dsparkCUDACompactTargetView(const BufferArena &arena, DeviceId device,
+    const float *logits)
+{
+    using B = BufferId;
+    const auto root = [&](B id) {
+        arena.requireAccountedGPUActivationRoot(id, device);
+        return arena.getDevicePtr(id, device);
+    };
+    if (arena.getCols(B::STOCHASTIC_TARGET_TOKEN_IDS) < static_cast<std::size_t>(sampling_math::kMaxTopK) ||
+        arena.getCols(B::STOCHASTIC_TOPK_PARTIAL_VALS) != arena.getCols(B::STOCHASTIC_TOPK_PARTIAL_IDXS))
+        throw std::invalid_argument("DeepSeek-V4 compact target arena does not cover the sampler support");
+    return {logits, static_cast<std::int32_t *>(root(B::STOCHASTIC_TARGET_TOKEN_IDS)),
+        static_cast<float *>(root(B::STOCHASTIC_TARGET_PROBS)), static_cast<std::int32_t *>(root(B::STOCHASTIC_TOPK_PARTIAL_IDXS)),
+        static_cast<float *>(root(B::STOCHASTIC_TOPK_PARTIAL_VALS)), static_cast<int>(arena.getCols(B::STOCHASTIC_TOPK_PARTIAL_VALS))};
+}
+
+/** @brief Bind one exact-width compact decision to the original arena; see the greedy counterpart. */
+inline void recordDSparkCUDAArenaCompactTargetDecision(IBackend &backend, DeviceId device, const BufferArena &arena,
+    DSparkCUDACompactTargetPolicy policy, DSparkCUDACompactRequestView request, DSparkCUDAGenerationDecisionArgs decision,
+    ExplicitGPUStream stream)
+{
+    using B = BufferId;
+    const auto rows = arena.getRows(B::ALL_POSITION_LOGITS);
+    if (!device.is_cuda() || decision.width <= 0 || rows < static_cast<std::size_t>(decision.width) ||
+        arena.getCols(B::ALL_POSITION_LOGITS) != static_cast<std::size_t>(decision.vocab) ||
+        arena.getRows(B::STOCHASTIC_TARGET_TOKEN_IDS) < rows || decision.targetInputTokens || decision.receipt ||
+        decision.publicationCounts)
+        throw std::invalid_argument("DeepSeek-V4 compact verifier arena does not cover the exact target shape");
+    const auto root = [&](B id) {
+        arena.requireAccountedGPUActivationRoot(id, device);
+        return arena.getDevicePtr(id, device);
+    };
+    decision.targetInputTokens = static_cast<const std::int32_t *>(root(B::MTP_VERIFIER_INPUT_TOKENS));
+    decision.receipt = static_cast<DSparkGenerationDecision *>(root(B::DSPARK_VERIFY_DECISION_RECEIPT));
+    decision.publicationCounts = static_cast<std::int32_t *>(root(B::DSPARK_VERIFY_ACCEPTED_COUNTS));
+    // Both CUDA drafters propose their argmax, so q is a point mass in support slot zero.
+    const DSparkCompactTable draft{.ids = static_cast<const std::int32_t *>(root(B::DSPARK_SUPPORT)),
+        .probability = static_cast<const float *>(root(B::DSPARK_PROBABILITY)), .width = 1,
+        .rowStride = static_cast<int>(arena.getCols(B::DSPARK_SUPPORT))};
+    recordDSparkCUDACompactTargetDecision(backend, device,
+        dsparkCUDACompactTargetView(arena, device, static_cast<const float *>(root(B::ALL_POSITION_LOGITS))),
+        policy, draft, request.seed, request.comparisons, decision, stream);
 }
 } // namespace llaminar2::deepseek4

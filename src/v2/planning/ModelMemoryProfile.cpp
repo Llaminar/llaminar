@@ -643,8 +643,8 @@ namespace llaminar2
     {
         // A dormant DSpark pair contributes no predictor bytes or execution
         // geometry. Never price an active pair as ordinary target-only work.
-        if (loader.dsparkManifest() && loader.predictorMaterialization() == SharedPredictorMaterialization::Active)
-            throw std::invalid_argument("DeepSeek V4: active DSpark requires paired memory planning; speculative decoding is unimplemented");
+        if (loader.drafterManifest() && loader.predictorMaterialization() == SharedPredictorMaterialization::Active)
+            throw std::invalid_argument("DeepSeek V4: an active drafter requires paired memory planning");
         if (const auto *predictor = loader.ggufPredictorDirectory())
         {
             if (!loader.predictorManifest() && !loader.nemoChonkPredictorManifest())

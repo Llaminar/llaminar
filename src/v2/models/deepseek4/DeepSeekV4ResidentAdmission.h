@@ -9,6 +9,7 @@
  */
 #pragma once
 
+#include "DeepSeekV4MappedShardDomain.h"
 #include "execution/config/RuntimeConfig.h"
 #include "execution/local_execution/graph/IGraphBuilder.h"
 #include "execution/moe/MoEExpertOwnerMap.h"
@@ -99,6 +100,18 @@ namespace llaminar2::deepseek4
             // unresolved/device-resident authority is never a hosted composite.
             const bool hosted_authority =
                 plan.authority_execution == MoEOverlayAuthorityExecutionKind::HostResident;
+            // Mapped F shards have their own rank-batch packet, placement epoch
+            // and canonical return. Never quote a second colocated directory.
+            if (hosted_authority)
+                if (const auto mapped = MappedShardDomain::bind(plan))
+                {
+                    if (rank < 0 || rank >= world_size || mapped->continuation.owner_rank < 0 ||
+                        mapped->continuation.owner_rank >= world_size || transfer != MoEExpertTransferMode::SparseTokenRows ||
+                        std::any_of(mapped->service.world_ranks.begin(), mapped->service.world_ranks.end(),
+                            [&](int owner) { return owner >= world_size; }))
+                        throw std::invalid_argument("DeepSeek-V4 mapped shards require the original sparse ticket communicator");
+                    return std::nullopt;
+                }
             if (world_size != 1 || rank != 0 || transfer != MoEExpertTransferMode::SparseTokenRows)
             {
                 if (hosted_authority && world_size != 1 && planHostsCPUExpertMembers(plan))

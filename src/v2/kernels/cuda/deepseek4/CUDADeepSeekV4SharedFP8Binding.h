@@ -24,7 +24,7 @@ inline Wave bindWave(WeightPlaneView gateUp, WeightPlaneView down, BoundActivati
     requireWeightPlane(down, G::weightPlane(G::hidden, G::intermediate));
     bank = bindRetiredActivationBank(bank.codes, bank.scales, capacity);
     return {bindTileMaps(bank.codes.data(), gateUp.codes.data(), capacity, 2 * G::intermediate, G::hidden),
-        bindTileMaps(bank.codes.data(), down.codes.data(), capacity, G::hidden, G::intermediate),
+        bindTileMaps(gate, down.codes.data(), capacity, G::hidden, G::intermediate),
         gateUp.scales.data(), down.scales.data(), bank.codes.data(), bank.scales.data(),
         input, gate, up, output, limit, capacity};
 }

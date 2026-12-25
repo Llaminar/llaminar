@@ -57,6 +57,7 @@ struct WorkspaceMemoryGeometry
      * This is execution parallelism, not the host's SMT thread count.
      */
     int device_compute_units = 0;
+    std::optional<ObservedCUDAArchitecture> observed_cuda; ///< Original member used for DeepSeek-V4 scratch selection.
     CPUExecutionGeometry cpu_execution; ///< Exact participant cache/ISA observation for CPU admission.
     int batch_size = 1; ///< Ordinary/prefill graph batch, independent of verifier request capacity.
     MoEGateUpPublicationPolicy gate_up_publication=MoEGateUpPublicationPolicy::Staged; ///< Same explicit ordinary-M1 publication policy as the declared native local stage.

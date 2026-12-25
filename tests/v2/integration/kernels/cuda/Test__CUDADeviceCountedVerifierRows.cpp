@@ -451,13 +451,14 @@ TEST(CUDAQFNVocabularyVerifier, OrderedSinglePartitionPublicationReplay)
                 return node.name.find("publishQFNVocabularyVerifierPredicate") != std::string::npos;
             });
             EXPECT_EQ(predicate != nodes.end(), conditional);
-            EXPECT_EQ(publication != nodes.end(), !counted);
+            // The inventory lists the bodies of conditional nodes too: the counted publication is the body of its predicate.
+            EXPECT_EQ(publication != nodes.end(), !counted || conditional);
             EXPECT_EQ(std::any_of(nodes.begin(), nodes.end(), [](const auto &node) {
                 return node.name.find("nativeQuantisedGemv_reduce_small_m") != std::string::npos;
             }), counted && !conditional);
             if (!counted || conditional)
             {
-                EXPECT_EQ(nodes.size(), 2u);
+                EXPECT_EQ(nodes.size(), conditional ? 3u : 2u);
                 const auto projection = counted ? predicate : publication;
                 ASSERT_NE(projection, nodes.end());
                 EXPECT_EQ(projection->grid_x, counted ? 1u : N / 32u);

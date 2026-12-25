@@ -13032,9 +13032,14 @@ TEST_F(Test__RankOrchestrator, PipelineDomainTailEnablesCompactShardArgmaxContra
     ASSERT_NE(end, std::string::npos);
     const std::string expr = source.substr(pos, end - pos);
     EXPECT_NE(expr.find("greedy && !law.has_penalties()"), std::string::npos);
-    EXPECT_NE(expr.find("lm_head_column_parallel"), std::string::npos);
-    EXPECT_NE(expr.find("hasNativeLocalVocabularyGather()"), std::string::npos);
-    EXPECT_EQ(expr.find("!pipeline_domain_tail"), std::string::npos)
+    EXPECT_NE(expr.find("ordinaryShardArgmaxAvailable()"), std::string::npos);
+    const auto available = source.find("bool DeviceGraphOrchestrator::ordinaryShardArgmaxAvailable() const");
+    ASSERT_NE(available, std::string::npos);
+    const std::string body = source.substr(available, source.find("\n}", available) - available);
+    EXPECT_NE(body.find("lm_head_column_parallel"), std::string::npos);
+    EXPECT_NE(body.find("hasNativeLocalVocabularyGather()"), std::string::npos);
+    EXPECT_NE(body.find("!graph_builder_->config().mtpUsesMirroredTerminalHeadBinding()"), std::string::npos);
+    EXPECT_EQ((expr + body).find("!pipeline_domain_tail"), std::string::npos)
         << "PipelineDomainTail must permit compact 8B shard argmax on greedy penalty-free TP decode";
 }
 

@@ -2886,6 +2886,41 @@ namespace llaminar2
         return true;
     }
 
+    bool MoEOverlayInferenceTransactionCoordinator::awaitHostedGraphCompletion(
+        std::uint64_t transaction_id, std::string *error)
+    {
+        std::unique_lock lock(mutex_);
+        if (error) error->clear();
+        const bool retired = graph_group_completion_cv_.wait_for(lock,
+            std::chrono::milliseconds(collective_timeout_policy::kDefaultCollectiveTimeoutMs), [&] {
+                return state_ != MoEOverlayInferenceProtocolState::Active || !execution_sequence_.graphInFlight() ||
+                    last_hosted_sequence_transition_id_ >= transaction_id;
+            });
+        if (!retired) return failLocked("ExpertOverlay participant did not finish its graph before the collective timeout", error);
+        if (state_ == MoEOverlayInferenceProtocolState::Active) return true;
+        if (error) *error = failure_.empty() ? "ExpertOverlay command is no longer active" : failure_;
+        return false;
+    }
+
+    bool MoEOverlayInferenceTransactionCoordinator::beginHostedWindowGraphSequence(
+        HostedGraphSequenceTransition transition, std::string *error)
+    {
+        if (transition.kind() == HostedGraphSequenceTransition::Kind::SpeculativeMTP)
+            return beginHostedContinuationGraphSequence(transition, error);
+        std::lock_guard lock(mutex_);
+        if (error) error->clear();
+        if (transition != HostedGraphSequenceTransition::ordinaryDecode() ||
+            last_hosted_sequence_transition_id_ != 0 || last_hosted_sequence_committed_output_tokens_ != 0)
+            return failLocked("ExpertOverlay window admission requires one fresh nonterminal decision", error);
+        if (last_hosted_sequence_transition_)
+            return transition == *last_hosted_sequence_transition_ ||
+                failLocked("ExpertOverlay symmetric window admission decisions diverged", error);
+        if (execution_sequence_.active() || transaction_count_ != 0 || !beginGraphSequenceLocked(/*draft_depth=*/0, error))
+            return failLocked("ExpertOverlay window admission cannot retire or replace an existing sequence", error);
+        last_hosted_sequence_transition_ = transition;
+        return true;
+    }
+
     bool MoEOverlayInferenceTransactionCoordinator::
         advanceHostedGraphSequence(
             std::uint64_t transaction_id,

@@ -975,10 +975,13 @@ int runFrozenHistoryObserver(const json &workload, const std::filesystem::path &
     auto config = OrchestrationConfigParser{}.parseArgs(engineArgc, engineArgv);
     const bool allow_multi_rank = (expected_arch == "qwen4exp");
     const auto model = std::filesystem::path(workload.at("model").get<std::string>());
+    // A saved one-process plan explicitly selects its entire discovery world.
+    // Keep that selection intact for RuntimeInit; never admit a singleton slice
+    // of a larger world or infer the missing discovery extent from the slice.
+    const bool local_membership = !config.execution_rank_selection ||
+        (config.mpi_procs == 1 && *config.execution_rank_selection == ExecutionRankSelection::all(1));
     if (!std::filesystem::equivalent(model, config.model_path) || config.mpi_procs < 0 ||
-        (!allow_multi_rank && config.mpi_procs > 1) ||
-        !config.hostfile.empty() || config.execution_rank_selection || retainsMTPGraphCapacity(config.mtp) ||
-        config.prefix_cache.enabled)
+        (!allow_multi_rank && config.mpi_procs > 1) || !config.hostfile.empty() || !local_membership || retainsMTPGraphCapacity(config.mtp) || config.prefix_cache.enabled)
         throw std::invalid_argument("DeepSeek-V4 panel requires its exact source, one local rank, MTP off and prefix disabled");
     const auto &histories = workload.at("cases");
     if (!histories.is_array() || histories.size() < 3 || histories.size() > 32)

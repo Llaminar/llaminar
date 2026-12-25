@@ -14,10 +14,10 @@
 #include <span>
 #include <vector>
 
-namespace llaminar2 { class BufferArena; class DeepSeekV4Config; class DeepSeekV4Graph; class IKVCache; }
+namespace llaminar2 { class TensorBase; class BufferArena; class DeepSeekV4Config; class DeepSeekV4Graph; class IKVCache; }
 namespace llaminar2::deepseek4
 {
-class DeepSeekV4DSparkManifest;
+class DeepSeekV4DrafterManifest;
 
 /** @brief Exact additional roots of the prepared CPU verifier, excluding shared target and tape roots. */
 class DSparkCPUExactTargetStorage final
@@ -31,7 +31,7 @@ public:
      * @param contextLimit Admitted target request horizon, not the GGUF maximum.
      * @param maxRows Retained verifier rows including the anchor.
      */
-    DSparkCPUExactTargetStorage(const DeepSeekV4DSparkManifest &manifest, const DeepSeekV4Config &target,
+    DSparkCPUExactTargetStorage(const DeepSeekV4DrafterManifest &manifest, const DeepSeekV4Config &target,
         DeviceId device, int contextLimit, int maxRows);
 
     /** @return Additional physical roots the PMA admits by the ordinary CPU arena declaration law. */
@@ -76,8 +76,9 @@ public:
 private:
     friend class DSparkCPUAcceptedState; ///< Accepted publication may borrow only these exact original bindings.
     IKVCache &cache_;
-    std::shared_ptr<const DeepSeekV4DSparkManifest> manifest_;
+    std::shared_ptr<const DeepSeekV4DrafterManifest> manifest_;
     std::unique_ptr<DeepSeekV4Graph> verifier_;
+    TensorBase *embedding_ = nullptr; ///< Target token embedding, borrowed by a NextN context append.
     std::vector<ComputeGraph> leaves_;
 };
 } // namespace llaminar2::deepseek4

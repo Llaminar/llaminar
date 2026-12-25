@@ -11,6 +11,7 @@
 #include "execution/compute_stages/StageValueBindings.h"
 #include "execution/local_execution/graph/PreparedStorageSeal.h"
 #include "kernels/deepseek4/DeepSeekV4VerifierCompressor.h"
+#include "kernels/deepseek4/DeepSeekV4VerifierDecodeRows.h"
 #include "kernels/deepseek4/DeepSeekV4VerifierIndexer.h"
 #include "kernels/deepseek4/DeepSeekV4VerifierSparseAttention.h"
 
@@ -63,7 +64,6 @@ public:
         std::optional<PackedPool> pool;
         IntBinding selected;
         FloatBinding scores; ///< CPU heap or original CUDA score plane.
-        std::optional<IntBinding> offsets; ///< CUDA live score prefix.
     };
     /** @brief Compute original-order sparse attention over the read-only causal view. */
     struct Attend
@@ -80,9 +80,44 @@ public:
         std::optional<IntBinding> selected; ///< CSA only.
         FloatBinding output;
         std::optional<FloatBinding> partial; ///< CUDA original serial split layout.
-        std::optional<IntBinding> offsets; ///< CUDA live split prefix.
     };
-    using Operation = std::variant<PackRaw, Compress, Select, Attend>;
+    /**
+     * @brief All attention state of a layer whose rows run as ordinary decode rows (DeepSeekV4VerifierDecodeRows.h). CUDA only.
+     *
+     * The committed ring, pools and carries are written by the rows themselves. No tentative record exists.
+     */
+    struct DecodeRows
+    {
+        struct Carry
+        {
+            CompressorGeometry geometry;
+            RopePolicy rope;
+            float epsilon;
+            FloatBinding projectedKV, projectedScore;
+            ImmutableWeightBinding ape, gain;
+            FloatBinding committedKV, committedScore;
+            IntBinding committedPool;
+        };
+        struct Index
+        {
+            int heads, topK;
+            PackedIndexerKeyFormat format;
+            float weightScale;
+            FloatBinding query, weights, scores;
+            IntBinding selected;
+        };
+        int heads, ratio;
+        PackedKVEntryFormat format;
+        float scale;
+        RopePolicy rope;
+        FloatBinding query, currentKeys;
+        ImmutableWeightBinding sinks;
+        IntBinding ring;
+        std::optional<Carry> attention, indexer;
+        std::optional<Index> index;
+        FloatBinding output, partial;
+    };
+    using Operation = std::variant<PackRaw, Compress, Select, Attend, DecodeRows>;
 
     /**
      * @brief Authenticate all cold views and seal original addresses before executing a leaf.
@@ -93,7 +128,27 @@ public:
      */
     DeepSeekV4VerifierBankStage(DeviceId participant, const BufferArena &arena, Frame frame, Operation operation);
 
-    /** @brief Evaluate exactly the selected grouped operation without changing committed state. */
+#ifdef HAVE_CUDA
+    /** @brief Operands of one CUDA verifier kernel. */
+    using NativeOperation = std::variant<DeepSeekV4CUDAVerifierPackRaw, DeepSeekV4CUDAVerifierCompressor,
+        DeepSeekV4CUDAVerifierIndexer, DeepSeekV4CUDAVerifierSparseAttention, DeepSeekV4CUDAVerifierDecodeRows>;
+    /** @return A new cold owner of the same declaration, for the grid that absorbs this stage. */
+    [[nodiscard]] std::unique_ptr<DeepSeekV4VerifierBankStage> forPreSum() const;
+    /** @return Sealed native operands. Valid after prepareGraphLaunch. */
+    [[nodiscard]] NativeOperation nativeOperation() const;
+    /** @brief Check every root that @p region reads from outside or writes through this member. */
+    void requireOperands(const StageGPUExecution &execution, const StageBufferContract &region) const;
+    /** @brief Publish the tentative roots that this member wrote. */
+    void publishOutputs(const StageGPUExecution &execution) const;
+    /** @brief Fail if a sealed address changed. */
+    void validateStorage() const { storage_->validate(); }
+#endif
+    /** @return Whether this stage has the operation @p Role. */
+    template <class Role> [[nodiscard]] bool holds() const noexcept { return std::holds_alternative<Role>(operation_); }
+    /** @return Exact rows of this leaf. */
+    [[nodiscard]] int rows() const noexcept { return frame_.rows; }
+
+    /** @brief Evaluate the grouped operation on the CPU without changing committed state. On CUDA the layer's joined grid does it. */
     bool execute(IDeviceContext *context) override;
     /** @brief Seal physical storage on the exact native recording stream. */
     bool prepareGraphLaunch(IDeviceContext *context, void *stream) override;
@@ -144,6 +199,8 @@ private:
     void declare(const BufferArena &, const Select &);
     /** @brief Declare source-owned sparse operands and a disjoint output. */
     void declare(const BufferArena &, const Attend &);
+    /** @brief Declare the committed state of the layer as written by its rows, and their activations. */
+    void declare(const BufferArena &, const DecodeRows &);
     /** @return Exact native address of an already authenticated interval. */
     template<class T, TensorType Type> T *address(ArenaBinding<Type>) const;
     /** @return Native FP32 address of the original immutable operand. */
@@ -160,13 +217,20 @@ private:
     void run(const Select &) const;
     /** @brief Execute exact causal sparse work in the original serial arithmetic order. */
     void run(const Attend &) const;
+    /** @brief Never on the CPU: its verifier keeps tentative banks. */
+    void run(const DecodeRows &) const;
 
 #ifdef HAVE_CUDA
-    /** @brief Record only the selected typed operation, never publish the frontier. */
-    void recordCUDA(const PackRaw &, void *) const;
-    void recordCUDA(const Compress &, void *) const;
-    void recordCUDA(const Select &, void *) const;
-    void recordCUDA(const Attend &, void *) const;
+    struct ColdCopy {};
+    DeepSeekV4VerifierBankStage(const DeepSeekV4VerifierBankStage &cold, ColdCopy)
+        : IComputeStage(cold.device()), frame_(cold.frame_), operation_(cold.operation_), ports_(cold.ports_),
+          weights_(cold.weights_), storage_(cold.storage_) {}
+    /** @brief Bind the typed operation to its sealed addresses. */
+    NativeOperation native(const PackRaw &) const;
+    NativeOperation native(const Compress &) const;
+    NativeOperation native(const Select &) const;
+    NativeOperation native(const Attend &) const;
+    NativeOperation native(const DecodeRows &) const;
 #endif
     /** @brief Authenticate materialized bank addresses and exclude frontier aliasing before recording. */
     void sealStorage();

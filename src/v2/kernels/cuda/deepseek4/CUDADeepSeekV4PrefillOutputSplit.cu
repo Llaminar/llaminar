@@ -8,6 +8,7 @@
  * the explicit participant sum/HC remains outside this stage. No runtime
  * state changes the registered kernel or the bound split bank.
  */
+#include "CUDADeepSeekV4CountedPreAttention.h"
 #include "CUDADeepSeekV4PrefillOutputSplit.h"
 #include "CUDADeepSeekV4RawRingPack.cuh"
 #include "kernels/deepseek4/CUDADeepSeekV4RowPrimitives.cuh"
@@ -29,6 +30,7 @@
 namespace llaminar2::deepseek4::cuda_detail
 {
 #include "kernels/deepseek4/DeepSeekV4SparseAttentionDevice.inc"
+#include "CUDADeepSeekV4TransposedSparse.inc"
 }
 #undef DSV4_SHFL_XOR
 #undef DSV4_BACKEND_NAMESPACE
@@ -55,7 +57,7 @@ __global__ __launch_bounds__(Threads,2) void countedWoSplitKernel(
     const __grid_constant__ Arguments a,unsigned resident,const __grid_constant__ Descriptors maps)
 {
     const unsigned rows=a.rows.activeRows();
-    const unsigned cap=padded(a.rows.physicalRows(),M);
+    const unsigned cap=a.rows.physicalRows();
     const auto stripe=ceilUnits(rows,M)*a.stripe.groups*ceilUnits(a.stripe.columns,N);
     const auto full=ceilUnits(rows,M)*ceilUnits(a.full.columns,N);
     const auto raw=a.raw.ring?min(rows,static_cast<unsigned>(a.raw.window)):0u;
@@ -88,7 +90,7 @@ __global__ __launch_bounds__(Threads,2) void countedWoSplitKernel(
         // its TMA reads through the async proxy after the grid rendezvous.
         asm volatile("fence.proxy.async.global;" ::: "memory");
         grid.sync();
-        projectLive(matrix,role==0 ? maps.stripe : maps.full,reinterpret_cast<Element *>(aligned),ready,rows,cap);
+        projectLive(matrix,role==0 ? maps.stripe : maps.full,reinterpret_cast<Element *>(aligned),ready,rows);
         grid.sync();
     }
 }
@@ -123,12 +125,27 @@ Descriptors bindFusedDescriptors(const Arguments &a, const std::uint16_t *stripe
         if (status!=CUDA_SUCCESS)
             throw std::invalid_argument("DeepSeek-V4 split output TMA descriptor encoding failed: "+std::to_string(status));
     };
-    const unsigned cap=padded(a.rows.physicalRows(),M);
+    const unsigned cap=a.rows.physicalRows();
     const auto bind=[&](Maps &maps,Matrix m,const std::uint16_t *activation)
     {
         require(m.input && m.output && m.weights && m.groups && m.columns && m.reduction,
             "DeepSeek-V4 split output has incomplete original projection operands");
-        set(maps.a,activation,padded(m.reduction,K),std::uint64_t(m.groups)*cap,M);
+        // A flattened [group*row,K] descriptor would read the next group
+        // for M64 tails. Keep group as its own coordinate: the last partial
+        // tile gets TMA zero-fill without any extra activation rows.
+        const cuuint64_t width = padded(m.reduction,K);
+        const cuuint64_t pitch = width * sizeof(std::uint16_t);
+        require(activation && reinterpret_cast<std::uintptr_t>(activation)%16u == 0u && cap && width &&
+            width <= std::numeric_limits<std::int32_t>::max() && pitch <= ((1ull << 40) - 1u) / cap &&
+            m.groups <= std::numeric_limits<std::int32_t>::max(),
+            "DeepSeek-V4 split output requires an aligned, bounded group-major activation");
+        const cuuint64_t dims[]{width,cap,m.groups}, strides[]{pitch,pitch*cap};
+        const cuuint32_t box[]{K,M,1u}, elements[]{1u,1u,1u};
+        const auto status=encode(&maps.a,CU_TENSOR_MAP_DATA_TYPE_UINT16,3,const_cast<std::uint16_t *>(activation),
+            dims,strides,box,elements,CU_TENSOR_MAP_INTERLEAVE_NONE,CU_TENSOR_MAP_SWIZZLE_128B,
+            CU_TENSOR_MAP_L2_PROMOTION_L2_128B,CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+        if (status!=CUDA_SUCCESS)
+            throw std::invalid_argument("DeepSeek-V4 group-major activation TMA descriptor encoding failed: "+std::to_string(status));
         maps.mappedWeight=m.reduction%8u==0u && reinterpret_cast<std::uintptr_t>(m.weights)%16u==0u;
         if (maps.mappedWeight)
             set(maps.b,m.weights,m.reduction,std::uint64_t(m.groups)*m.columns,N);

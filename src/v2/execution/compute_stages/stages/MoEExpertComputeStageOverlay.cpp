@@ -2711,10 +2711,11 @@ namespace llaminar2
                 .lane = node_local_producer_binding_,
                 .canonical_route_contributions = route_contributions,
                 .domain_assignment = domain_assignment,
-                .live_route_slots =
-                    static_cast<std::uint32_t>(live_route_slots),
+                .live_route_slots = static_cast<std::uint32_t>(live_route_slots),
                 .ownership = params_.node_local_route_ownership,
                 .payload_precision = params_.node_local_route_precision,
+                .counted_rows = cohort_rows_,
+                .counted_top_k = cohort_rows_ ? static_cast<unsigned>(params_.top_k) : 0u,
             };
             if (!kernel->publishNodeLocalCanonicalRoutes(
                     launch, publication))
@@ -2747,12 +2748,31 @@ namespace llaminar2
         return true;
     }
 
+    void MoECanonicalRouteReduceStage::bindCohortPublicationRows(const DeviceRowRange &rows)
+    {
+        if (cohort_rows_ || !rows.countOwner() || rows.physicalRows() != params_.seq_len ||
+            !device().is_cuda() || !params_.node_local_route_exchange ||
+            params_.node_local_route_ownership != MoENodeLocalRouteOwnership::ContinuationCohort ||
+            params_.node_local_route_precision != MoENodeLocalRoutePayloadPrecision::FP32 ||
+            params_.reduction_role != MoECanonicalRouteReductionRole::NonRootParticipant)
+            throw std::invalid_argument("Counted cohort publication needs the original CUDA peer and bucket");
+        cohort_rows_ = rows.countOwner();
+    }
+
     uint64_t MoECanonicalRouteReduceStage::graphCaptureVariantSignature() const
     {
-        return static_cast<uint64_t>(params_.node_local_route_ownership) |
+        const auto policy = static_cast<uint64_t>(params_.node_local_route_ownership) |
                (params_.gated_shared_residual ? (uint64_t{1} << 8) : 0u) |
                (static_cast<uint64_t>(params_.node_local_sparse_phase) << 16) |
                (static_cast<uint64_t>(params_.node_local_route_precision) << 24);
+        if (!cohort_rows_) return policy;
+        auto h = policy;
+        const auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+        mix(reinterpret_cast<std::uintptr_t>(cohort_rows_));
+        mix(reinterpret_cast<std::uintptr_t>(params_.domain_route_assignment.participant_ids));
+        mix(reinterpret_cast<std::uintptr_t>(params_.node_local_route_exchange.get()));
+        mix(params_.seq_len); mix(params_.top_k); mix(params_.d_model); mix(params_.route_participant_id);
+        return h;
     }
 
     size_t MoECanonicalRouteReduceStage::estimatedFlops() const

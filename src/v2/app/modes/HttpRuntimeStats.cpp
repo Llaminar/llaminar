@@ -50,6 +50,7 @@ namespace llaminar2
             const bool measured = m.enabled && !m.bypassed;
             return {{"enabled", m.enabled}, {"bypassed", m.bypassed}, {"bypass_reason", m.bypass_reason},
                 {"verify_mode", m.verify_mode}, {"depth_policy", m.depth_policy_mode},
+                {"method", m.method}, {"source", m.source},
                 {"depth", m.current_depth}, {"min_depth", m.min_depth}, {"max_depth", m.max_depth},
                 {"depth_updates", m.depth_policy_updates}, {"draft_tokens", m.draft_steps},
                 {"accepted_tokens", m.accepted_tokens}, {"rejected_tokens", m.rejected_tokens},

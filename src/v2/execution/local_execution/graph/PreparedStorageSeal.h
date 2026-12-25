@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace llaminar2
@@ -36,10 +37,13 @@ public:
         if (!device.is_valid() || tensors.empty())
             throw std::invalid_argument("PreparedStorage seal needs explicit participant/root declarations");
         roots_.reserve(tensors.size());
-        for (auto *t : tensors)
+        for (auto *const &t : tensors)
         {
             if (!t || t->transferStorageOwner() != t || !t->size_bytes())
-                throw std::invalid_argument("PreparedStorage seal requires canonical nonempty arena roots");
+                throw std::invalid_argument("PreparedStorage seal requires canonical nonempty arena roots; root " +
+                    std::to_string(&t - &tensors.front()) + " of " + std::to_string(tensors.size()) +
+                    (!t ? std::string(" is absent") : " '" + t->debugName() + "'" +
+                        (t->size_bytes() ? " borrows its storage" : " is empty")));
             if (std::none_of(roots_.begin(), roots_.end(), [&](const Root &r) { return r.tensor == t; }))
                 roots_.push_back({t, t->size_bytes(), t->native_type(), nullptr});
         }

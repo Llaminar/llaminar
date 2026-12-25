@@ -19,6 +19,7 @@
 #include "utils/DebugEnv.h"
 #include "models/deepseek4/DeepSeekV4CUDAArrivalWork.h"
 #include "models/deepseek4/DeepSeekV4ResidentAdmission.h"
+#include "models/deepseek4/DeepSeekV4MappedWidths.h"
 #include "models/qwen/LayerGraphIdentity.h"
 #include "config/BackendSelector.h"
 #include "execution/local_execution/engine/PrefillBucketUtils.h"
@@ -36,6 +37,12 @@
 
 namespace llaminar2
 {
+int MoEOverlayActivationBatchInventory::targetOwnedVerifierWidths(
+    const MoEOverlayInferenceGraphFamilyIdentity& family, const MTPRuntimeConfig& mtp)
+{
+    return retainsMTPGraphCapacity(mtp) || family.max_decode_rows <= 1 ? 0 : family.max_decode_rows;
+}
+
 std::shared_ptr<const MoEOverlayActivationBatchInventory> MoEOverlayActivationBatchInventory::declare(
     const MoEOverlayInferenceGraphFamilyIdentity& family, std::span<const int> prefill_rows,
     int segment_rows, int batch, const MTPRuntimeConfig& mtp,
@@ -93,6 +100,10 @@ std::shared_ptr<const MoEOverlayActivationBatchInventory> MoEOverlayActivationBa
             add(SourceKind::VerifierStochastic, 0, program, rows, rows, main_layers);
         }
     }
+    // A target-owned drafter has no recurrent MTP policy; its rows are the family's decode rows. Every width keeps one target
+    // graph for greedy and sampled requests alike, because the choice of tokens is recorded behind it.
+    for (int rows = 1; rows <= targetOwnedVerifierWidths(family, mtp); ++rows)
+        add(SourceKind::VerifierGreedy, 0, SparseQueryExecutionProgram::RankingPossible, flatten(rows), flatten(rows), main_layers);
     // The canonical continuation cache owns Full/Chained host/device sources
     // at depth zero. Other learned manifests may own follower programs, but
     // do not imply extra continuation cache owners. KVOnly exits before FFN.
@@ -321,7 +332,7 @@ CapturedCUDAArrivalOwnerInventory cudaContinuationArrivalOwners(
                 throw std::invalid_argument("DeepSeek-V4 dense TP native handles require the complete original layer roster");
             if (source.kind == Source::Decode)
             {
-                const auto sites = deepseek4::denseTPCUDAArrivalSites(Phase::FixedDecodePosition, model.layers, model.csa_layers, false, false);
+                const auto sites = deepseek4::denseTPCUDAArrivalSites(Phase::FixedDecodePosition, model.layers, model.csa_layers, false);
                 result.add({CUDAArrivalOwnerRole::SerialDecode, request.model_graph_topology_variant_count, sites});
                 result.add({CUDAArrivalOwnerRole::ResidentOrdinaryForward, request.model_graph_topology_variant_count, sites});
                 result.add({CUDAArrivalOwnerRole::GenerationParent, request.model_graph_topology_variant_count, sites});
@@ -329,7 +340,9 @@ CapturedCUDAArrivalOwnerInventory cudaContinuationArrivalOwners(
             }
             // The retained full-depth prefill family can own both entry and
             // terminal publication (including terminal-request graph shapes).
-            const auto sites = deepseek4::denseTPCUDAArrivalSites(Phase::CountedPrefill, model.layers, model.csa_layers, true, true);
+            const auto slots = deepseek4::MappedShardDomain::bind(plan)
+                ? deepseek4::CUDARouteTransfer::MappedCohort : deepseek4::CUDARouteTransfer::DeviceOnly;
+            const auto sites = deepseek4::denseTPCUDAArrivalSites(Phase::CountedPrefill, model.layers, model.csa_layers, true, slots);
             if (sites > std::numeric_limits<std::size_t>::max() - count)
                 throw std::overflow_error("DeepSeek-V4 total prefill arrival sites overflow size_t");
             count += sites;
@@ -532,14 +545,16 @@ MoEOverlayMemoryPlanInputs buildMoEOverlayMemoryPlanInputs(
         throw std::invalid_argument("ExpertOverlay device capacity policy differs from its retained routed graph interval");
 
     const int decode_rows = retainsMTPGraphCapacity(mtp)
-        ? std::max(1, resolveMTPRetainedTargetQueryRows(mtp)) : 1;
+        ? std::max(1, resolveMTPRetainedTargetQueryRows(mtp)) : plan.speculative_target_rows;
     if (family.max_decode_rows != decode_rows ||
         family.max_request_count != plan.runtime.batch_size ||
-        family.max_mtp_draft_depth != resolveMTPRetainedDraftCapacity(mtp))
+        family.max_mtp_draft_depth != (retainsMTPGraphCapacity(mtp) ? resolveMTPRetainedDraftCapacity(mtp) : decode_rows - 1))
         throw std::invalid_argument("ExpertOverlay memory graph family differs from retained MTP/request capacity");
     if (request.prefill.bucket_rows.empty())
         throw std::invalid_argument("ExpertOverlay memory inputs require an explicit prefill graph bucket inventory");
-    if (!request.prefill.exact_fixed_pipeline_widths &&
+    const bool exact_widths = request.prefill.exact_fixed_pipeline_widths ||
+        (request.model.deepseek_v4 && deepseek4::requiresExactMappedWidths(overlay));
+    if (!exact_widths &&
         request.prefill.maximum_cached_buckets <= static_cast<int>(kExpertOverlayPrefillGraphIdentityReserve))
         throw std::invalid_argument("ExpertOverlay prefill graph cache cannot retain its runtime identities and one bucket");
 
@@ -547,11 +562,11 @@ MoEOverlayMemoryPlanInputs buildMoEOverlayMemoryPlanInputs(
         resident_prefill_rows, plan.runtime.moe_routed_prefill.overlay_segment_rows);
     const std::vector<int> configured_buckets(
         request.prefill.bucket_rows.begin(), request.prefill.bucket_rows.end());
-    const auto retained_buckets = request.prefill.exact_fixed_pipeline_widths
+    const auto retained_buckets = exact_widths
         ? exactPrefillGraphWidths(segment_rows)
         : retainedRawPrefillGraphBucketLadder(configured_buckets, segment_rows, request.prefill.minimum_sequence_rows,
             static_cast<std::size_t>(request.prefill.maximum_cached_buckets) - kExpertOverlayPrefillGraphIdentityReserve);
-    if (request.prefill.exact_fixed_pipeline_widths)
+    if (exact_widths)
         (void)exactPrefillGraphCacheEntries(segment_rows, request.prefill.maximum_cached_buckets_explicit
             ? std::optional{request.prefill.maximum_cached_buckets} : std::nullopt);
     if (retained_buckets.empty())
@@ -609,7 +624,8 @@ MoEOverlayMemoryPlanInputs buildMoEOverlayMemoryPlanInputs(
             (std::numeric_limits<std::size_t>::max() - serving.fixed_executable_count) / query_programs)
         throw std::overflow_error("Overlay retained prefill program quantity overflows");
     const auto graph_identities = (prefill_identities + kExpertOverlayPrefillGraphIdentityReserve) * query_programs +
-        serving.fixed_executable_count;
+        serving.fixed_executable_count +
+        static_cast<std::size_t>(MoEOverlayActivationBatchInventory::targetOwnedVerifierWidths(family, mtp));
     const auto batch_inventory = MoEOverlayActivationBatchInventory::declare(
         family, retained_buckets, segment_rows, plan.runtime.batch_size, mtp,
         verifier_family, query_programs,
@@ -750,7 +766,6 @@ MoEOverlayMemoryPlanInputs buildMoEOverlayMemoryPlanInputs(
             .max_gpu_memory_bytes = config.memoryLimitBytes(DeviceType::CUDA),
             .max_cpu_memory_bytes = config.memoryLimitBytes(DeviceType::CPU),
             .resident_graph_rows = resolveRetainedGraphRowCapacity(resident_prefill_rows, mtp),
-            .requested_routed_prefill_arithmetic = deepseek4::startupCountedRoutedArithmetic(),
             .activation_channel_row_capacity = std::max(decode_rows, segment_rows),
             .activation_graph_family_count = family_count,
             .activation_prefill_graph_rows = retained_buckets,

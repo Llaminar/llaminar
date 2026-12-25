@@ -24,11 +24,11 @@
 #include "models/deepseek4/DeepSeekV4DSparkCPUWorkspace.h"
 #include "models/deepseek4/DeepSeekV4OutputSplitPlan.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillPostWorkspace.h"
-#include "kernels/deepseek4/DeepSeekV4PrefillSparseRecipe.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillIngressWorkspace.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillScratchRegions.h"
 #ifdef HAVE_CUDA
 #include "backends/cuda/CUDAHardwareMetadata.h"
+#include "execution/compute_stages/stages/deepseek4/DeepSeekV4DecodeFlowWorkspace.h"
 #include "execution/compute_stages/stages/deepseek4/DeepSeekV4PrefillDecodedKVWorkspace.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4NativeAttention.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
@@ -2860,30 +2860,38 @@ size_t WorkspaceMemoryEstimator::estimate(
     // below; the region-aware total overlays them on the existing MoE gate
     // anchor (rule 15, proven disjoint [write,last-read] intervals, one stream).
     WorkspaceRequirements dsv4_launch_scratch;
-    if (profile.deepseek_v4 && profile.deepseek_v4->csa_layers && geometry.device.is_cuda() &&
-        geometry.total_shards > 1 && geometry.resident_graph_rows > 0)
+    const bool denseCUDA = profile.deepseek_v4 && geometry.device.is_cuda() &&
+        geometry.total_shards > 1 && geometry.resident_graph_rows > 0;
+    // The automatic planner runs on discovery root. A selected rank's CUDA
+    // ordinal must never index the root's process-local hardware publication.
+    auto hardware = geometry.observed_cuda;
+    if (denseCUDA && hardware) hardware->require(geometry.device);
+    if (denseCUDA && !hardware && geometry.runtime_device_policy_available &&
+        (profile.deepseek_v4->csa_layers || deepseek4::kDeepSeekV4HopperSplitCompiled))
     {
-        const auto *hardware = geometry.runtime_device_policy_available
-            ? &cudaHardwareMetadata().at(geometry.device.ordinal) : nullptr;
+        const auto &local = cudaHardwareMetadata().at(geometry.device.ordinal);
+        hardware = ObservedCUDAArchitecture{geometry.device, local.sm_major, local.sm_minor, local.sm_count};
+    }
+    if (denseCUDA && profile.deepseek_v4->csa_layers)
+    {
         // Both scorer modes use the same persistent layout; only CTA-local scratch differs.
-        (void)deepseek4::resolveCountedIndexerArithmetic(true, deepseek4::kDeepSeekV4HopperSplitCompiled,
-            hardware != nullptr, hardware ? hardware->sm_major : 0, hardware ? hardware->sm_minor : 0);
+        (void)deepseek4::resolveCountedIndexerArithmetic(
+            deepseek4::prefillIndexerArithmetic(geometry.deepseek_v4_resolved_routed_prefill_arithmetic),
+            true, deepseek4::kDeepSeekV4HopperSplitCompiled,
+            hardware.has_value(), hardware ? hardware->sm_major : 0, hardware ? hardware->sm_minor : 0);
     }
     const auto dsv4AliasedPlane = [](WorkspaceDescriptor descriptor) {
         descriptor.alias_with = deepseek4::prefillLaunchScratchAliases();
         return descriptor;
     };
-    if (deepseek4::kDeepSeekV4HopperSplitCompiled && profile.deepseek_v4 && geometry.device.is_cuda() &&
-        geometry.total_shards > 1 && geometry.resident_graph_rows > 0 && geometry.first_layer <= geometry.last_layer)
+    if (deepseek4::kDeepSeekV4HopperSplitCompiled && denseCUDA && geometry.first_layer <= geometry.last_layer)
     {
         // Without runtime hardware facts, quote for possible Hopper TP.
         // Whole-projection Wo and builds without the objects have no bank.
         const auto outputMember = [&] {
-            if (!geometry.runtime_device_policy_available)
-                return deepseek4::DeepSeekV4PrefillMember::CountedHopperSplitOutput;
-            const auto &h = cudaHardwareMetadata().at(geometry.device.ordinal);
+            if (!hardware) return deepseek4::DeepSeekV4PrefillMember::CountedHopperSplitOutput;
             return deepseek4::deepSeekV4OutputArithmetic(true, deepseek4::PrefillWoPlacement::LocalTensorParallel,
-                h.sm_major, h.sm_minor);
+                hardware->sm_major, hardware->sm_minor);
         }();
         if (outputMember == deepseek4::DeepSeekV4PrefillMember::CountedHopperSplitOutput)
         {
@@ -2918,12 +2926,6 @@ size_t WorkspaceMemoryEstimator::estimate(
                 const auto w=layerWeights(layer);
                 const bool splitWo=deepseek4::usesOutputSplitBank(sourceType(w.output_a), sourceType(w.output_b), outputMember);
                 hasSplitWo |= splitWo;
-                if (m.csa_layers && deepseek4::countedSparseRecipe(deepseek4::requestedCountedSparseRecipe(),
-                    splitWo,4)==deepseek4::CountedSparseRecipe::HopperR4K64 &&
-                    !deepseek4::r4K64Geometry(checkedWorkspaceDimension(rows,"DeepSeek-V4 R4 K64 rows"),
-                        local.head_count,m.head_dim,m.rope_dim,m.window,m.index_topk,local.group_count,
-                        checkedWorkspaceDimension(groupWidth,"DeepSeek-V4 R4 K64 group")))
-                    throw std::invalid_argument("DeepSeek-V4 R4 K64 quote requires the original M4096/32x512/Hopper stripe geometry");
             }
             if (hasSplitWo) dsv4_launch_scratch.buffers.push_back(dsv4AliasedPlane({deepseek4::kPrefillOutputSplitBank, split,
                 deepseek4::kSplitOutputAlignment, true}));
@@ -2955,11 +2957,9 @@ size_t WorkspaceMemoryEstimator::estimate(
                 }
             }
             const auto denseIngress = [&] {
-                if (!geometry.runtime_device_policy_available) return true;
-                const auto &h = cudaHardwareMetadata().at(geometry.device.ordinal);
-                return deepseek4::deepSeekV4SplitIngressSelected(
+                return !hardware || deepseek4::deepSeekV4SplitIngressSelected(
                     deepseek4::deepSeekV4QueryPrefillPolicy(deepseek4::PostAttentionBoundary::LocalIntermediateShard),
-                    h.sm_major, h.sm_minor);
+                    hardware->sm_major, hardware->sm_minor);
             }();
             if (denseIngress)
             {
@@ -2987,13 +2987,18 @@ size_t WorkspaceMemoryEstimator::estimate(
             }
         }
         const auto &m = *profile.deepseek_v4;
+        if (!hardware || deepseek4::reservesDecodeFlowBanks(hardware->sm_major, hardware->sm_minor))
+        {
+            // Persistent banks of the two decode dataflow kernels, one each for all layers. Which layers use them depends on shard, SM count and
+            // codebooks. Both are charged for every Hopper participant; together they take less than 256 KB.
+            for (auto &bank : deepseek4::decodeFlowBanks()) dsv4_launch_scratch.buffers.push_back(std::move(bank));
+        }
         // Dense CUDA TP owns a full-depth layer roster. One required bank
         // has the maximum original compressed pool size across serial layers.
         if (geometry.total_shards > 1 && (m.csa_layers || m.hca_layers) && deepseek4::cuda::prefillDecodedKVCompiled())
         {
             const int ratio = m.csa_layers ? 4 : 128;
-            if (!geometry.runtime_device_policy_available || deepseek4::cuda::prefillDecodedKVSelected(geometry.device,
-                    deepseek4::cuda::NativeAttentionPhase::CountedTensorParallelPrefill, ratio))
+            if (!hardware || deepseek4::deepSeekV4CountedHopperFixedKSelected(hardware->sm_major, hardware->sm_minor))
             {
                 const auto context = static_cast<std::size_t>(std::max(1, geometry.max_context_rows));
                 const auto pool = checkedWorkspaceDimension((context + ratio - 1) / ratio, "DeepSeek-V4 decoded KV pool rows");

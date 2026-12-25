@@ -263,12 +263,15 @@ namespace llaminar2
         for(const auto &name:region)
         {
             const auto *node=getNode(name);
-            require(node && node->stage && node->device==sink->device &&
-                node->stage->device()==node->device && !node->stage->requiresCollectiveRuntimeCapture() &&
-                (!node->stage->isParticipantLocalCapturedTransfer() ||
-                 (wave_local && replacement->isParticipantLocalCapturedTransfer())) &&
-                !node->stage->isManualGraphBoundary(),
-                "Local region fusion cannot absorb missing stages, foreign participants or collectives");
+            const char *const refusal = !node || !node->stage ? "missing stage"
+                : node->device!=sink->device || node->stage->device()!=node->device ? "stage of a foreign participant"
+                : node->stage->requiresCollectiveRuntimeCapture() ? "collective"
+                : node->stage->isParticipantLocalCapturedTransfer() &&
+                    !(wave_local && replacement->isParticipantLocalCapturedTransfer()) ? "captured transfer"
+                : node->stage->isManualGraphBoundary() ? "manual graph boundary" : nullptr;
+            if(refusal)
+                throw std::invalid_argument("Local region fusion of '"+sink->name+"' cannot absorb "+refusal+" '"+name+"'"+
+                    (node && node->stage ? " ("+node->stage->name()+")" : std::string{}));
             const auto &wave=node->graph_capture_wave;
             const auto &unit=node->heterogeneous_ticket_unit_contract;
             const bool retained_cutpoint=ticket_local && unit &&
@@ -727,6 +730,19 @@ namespace llaminar2
         if (order.size() != source.size())
             throw std::logic_error("Concurrent ticket order dropped an original graph stage");
         return order;
+    }
+
+    ComputeGraph &ComputeGraph::advanceTerminal(
+        const std::string &current_terminal, const std::string &replacement_terminal)
+    {
+        if (requiresHeterogeneousTicketSegmentation(native_capture_envelope_))
+            return moveHeterogeneousTicketTransactionTerminal(current_terminal, replacement_terminal);
+        // Without an explicit terminal, terminalNode() is the first leaf: appending the replacement has already changed it.
+        if (!terminal_node_.empty() && terminal_node_ != current_terminal)
+            throw std::logic_error("Terminal move from '" + current_terminal + "' does not name the graph's current terminal '" +
+                terminal_node_ + "'");
+        setTerminalNode(replacement_terminal);
+        return *this;
     }
 
     ComputeGraph &ComputeGraph::moveHeterogeneousTicketTransactionTerminal(

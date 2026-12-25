@@ -35,6 +35,7 @@
 #include "MoEOverlayActivationBatchResources.h"
 #include "transfer/TransferEngine.h"
 #include "models/deepseek4/DeepSeekV4ResidentAdmission.h"
+#include "models/deepseek4/DeepSeekV4MappedWidths.h"
 #include "MoEOverlayPhysicalLaneDemand.h"
 #include "ExpertTierGpuPeerTransferLane.h"
 #include "DeviceMoEOverlayEpochArena.h"
@@ -142,13 +143,9 @@ namespace llaminar2
             return PhysicalMemoryAuthority::admissionCapacity(inventory_available, limit);
         }
 
-        /** @brief Return the rank's admitted CPU workers or the GPU's physical SM/CU count. */
-        [[nodiscard]] int inventoryComputeUnits(
-            const RankInventory &inventory,
-            DeviceId device)
+        /** @brief Bind compute width and architecture to the same original inventory entry. */
+        const DeviceInfo &inventoryGPU(const RankInventory &inventory, DeviceId device)
         {
-            if (device.is_cpu())
-                return inventory.cpuWorkerThreads();
             const auto found = std::find_if(
                 inventory.gpus.begin(), inventory.gpus.end(),
                 [&](const auto &gpu)
@@ -162,7 +159,13 @@ namespace llaminar2
                     "ExpertOverlay inventory has no compute geometry for " +
                     device.toString());
             }
-            return found->compute_units;
+            return *found;
+        }
+
+        /** @brief Return the rank's admitted CPU workers or the GPU's physical SM/CU count. */
+        [[nodiscard]] int inventoryComputeUnits(const RankInventory &inventory, DeviceId device)
+        {
+            return device.is_cpu() ? inventory.cpuWorkerThreads() : inventoryGPU(inventory, device).compute_units;
         }
 
         [[nodiscard]] bool containsDevice(
@@ -744,17 +747,21 @@ namespace llaminar2
                     };
                     config.ordinary_weight_load_geometry = load_geometry;
                 }
-                config.device_compute_units =
-                    inventoryComputeUnits(inventory, device);
-                if (device.is_cpu()) config.cpu_execution = inventory.cpu_execution;
-                /*
-                 * Overlay capacity is resolved only after each rank has created
-                 * its production backend contexts.  Local CUDA admission can
-                 * therefore ask the kernel's dispatch authority for the exact
-                 * NativeQuantised scratch envelope instead of relying on the older
-                 * device-free graph-family floor.  Remote ranks perform the same
-                 * calculation against their own local devices.
-                 */
+                if (device.is_cpu())
+                {
+                    config.device_compute_units = inventory.cpuWorkerThreads();
+                    config.cpu_execution = inventory.cpu_execution;
+                }
+                else
+                {
+                    const auto &gpu = inventoryGPU(inventory, device);
+                    config.device_compute_units = gpu.compute_units;
+                    if (profile.deepseek_v4 && device.is_cuda() && total_shards > 1)
+                        config.observed_cuda = ObservedCUDAArchitecture{device,
+                            gpu.compute_capability_major, gpu.compute_capability_minor, gpu.compute_units};
+                }
+                // Overlay pricing needs exact dispatch geometry, including for a
+                // remote original rank whose architecture is supplied above.
                 config.runtime_device_policy_available = device.is_gpu();
                 if (device.is_gpu())
                 {
@@ -888,16 +895,26 @@ namespace llaminar2
                     std::max(1, config.activation_seq_len),
                     rank_plan.runtime.moe_routed_prefill
                         .overlay_segment_rows);
+                // Without a recurrent MTP policy a wider target forward can only come from a target-owned drafter.
+                const int routed_decode_rows =
+                    config.mtp_enabled ? config.mtp_target_query_rows : rank_plan.speculative_target_rows;
                 config.serial_routed_expert_compact_rows = std::max(
                     overlay_segment_rows,
-                    config.mtp_enabled
-                        ? config.mtp_target_query_rows
-                        : 1);
+                    routed_decode_rows);
                 if(device.is_cpu() && config.serial_routed_expert_participant_count>0)
                 {
                     const auto &capture=debugEnv().execution;
-                    if(capture.prefill_graph_max_cached_buckets<=int(kExpertOverlayPrefillGraphIdentityReserve))
+                    const bool exact = profile.deepseek_v4 && deepseek4::requiresExactMappedWidths(&overlay_plan);
+                    if(!exact && capture.prefill_graph_max_cached_buckets<=int(kExpertOverlayPrefillGraphIdentityReserve))
                         throw std::invalid_argument("CPU serial admission has no retained prefill identity budget");
+                    // Project the CUDA exchange's actual width inventory, not
+                    // the padded default ladder. Restriction to a smaller common
+                    // capacity retains every power of two and that exact maximum.
+                    const auto inventory = exact ? exactPrefillGraphWidths(overlay_segment_rows) : capture.prefill_graph_bucket_sizes;
+                    const auto limit = exact ? exactPrefillGraphCacheEntries(overlay_segment_rows,
+                        capture.prefill_graph_max_cached_buckets_explicit
+                            ? std::optional{capture.prefill_graph_max_cached_buckets} : std::nullopt)
+                        : static_cast<std::size_t>(capture.prefill_graph_max_cached_buckets);
                     auto admission=std::make_shared<CPUSerialExpertStorageAdmission>();
                     admission->allocator={rank_plan.rank,device};
                     for(const auto &endpoint:bound)
@@ -916,15 +933,15 @@ namespace llaminar2
                            admission->participant_ids.front()!=cpu_joint->cohort->participants()[*cpu_joint->member].participant_id)
                             throw std::invalid_argument("CPU joint fixed roots require their sole original local participant");
                         joint_routes.emplace(cpu_joint->cohort,*cpu_joint->member,
-                            static_cast<size_t>(std::max(overlay_segment_rows,config.mtp_enabled?config.mtp_target_query_rows:1)),profile.expert_used_count);
+                            static_cast<size_t>(std::max(overlay_segment_rows,routed_decode_rows)),profile.expert_used_count);
                     }
                     const bool canonical_routes=!joint_routes || joint_routes->isRoot();
                     const int local_intermediate=joint_routes?joint_routes->intermediate():profile.expert_feed_forward_length;
                     admission->envelope=std::make_shared<const CPUSerialExpertStorageEnvelope>(device,
-                        overlay_segment_rows,config.mtp_enabled?config.mtp_target_query_rows:1,
-                        profile.d_model,profile.expert_used_count,capture.prefill_graph_bucket_sizes,
-                        capture.prefill_graph_min_seq,
-                        size_t(capture.prefill_graph_max_cached_buckets)-kExpertOverlayPrefillGraphIdentityReserve,
+                        overlay_segment_rows,routed_decode_rows,
+                        profile.d_model,profile.expert_used_count,inventory,
+                        exact ? 1 : capture.prefill_graph_min_seq,
+                        limit-kExpertOverlayPrefillGraphIdentityReserve,
                         canonical_routes,
                         continuation_shards.empty()?CPUSerialExpertFamilyPolicy::PublishedSchedule:
                             CPUSerialExpertFamilyPolicy::LocalPowerOfTwo,
@@ -1217,55 +1234,99 @@ namespace llaminar2
                 }
                 if(config.associated_host_memory)config.associated_host_memory=source->originalResource(DeviceId::cpu());
             }
-            // Resolve the opt-in once for the whole continuation cohort. Invalid
-            // placements must not silently execute a different arithmetic policy.
-            if (deepseek4::requiresGroupedRoutedPrefillWorkspace(input.requested_routed_prefill_arithmetic))
+            // Select one family for the entire cohort before pricing prepared weights
+            // and arena planes. CPU experts, other source encodings and different
+            // shard widths have their own original-weight execution contract.
+            if (profile.deepseek_v4 && rank_plan.usesLocalTP() && !rank_plan.usesLocalPP() &&
+                !retainsMTPGraphCapacity(rank_plan.runtime.mtp) &&
+                deepseek4::groupedRoutedModelGeometry(*profile.deepseek_v4) &&
+                // The local BOM alone cannot exclude a CPU expert on another rank.
+                std::all_of(overlay_plan.domains.begin(), overlay_plan.domains.end(), [](const auto &domain) {
+                    return std::all_of(domain.participants.begin(), domain.participants.end(),
+                        [](const auto &member) { return member.device_type == DeviceType::CUDA; });
+                }) &&
+                std::all_of(configs.begin(), configs.end(), [](const auto &cfg) { return cfg.device.is_cuda(); }) &&
+                std::all_of(rank_plan.local_tp_devices.begin(), rank_plan.local_tp_devices.end(),
+                    [](const auto &participant) { return participant.toLocalDeviceId().is_cuda(); }))
             {
-                if (!profile.deepseek_v4 || !rank_plan.usesLocalTP() || rank_plan.usesLocalPP() ||
-                    !std::all_of(rank_plan.local_tp_devices.begin(), rank_plan.local_tp_devices.end(),
-                        [](const auto &participant) { return participant.toLocalDeviceId().is_cuda(); }))
-                    throw std::invalid_argument("Grouped routed prefill requires a homogeneous local Hopper TP cohort");
-                const auto &m = *profile.deepseek_v4;
+                constexpr auto grouped = deepseek4::CountedRoutedArithmetic::GroupedBF16;
                 const auto nativeShard = [](const DevicePlanConfig &config) {
                     return config.routed_projection_workspace ==
                         RoutedProjectionWorkspaceOwnership::NativeDeepSeekV4CUDAIntermediateShard;
                 };
                 const auto sourceEncodings = [&] {
+                    unsigned compressed = 0, indexed = 0;
                     for (int layer = 0; layer < profile.mainLayerCount(); ++layer)
+                    {
+                        const auto prefix = "blk." + std::to_string(layer) + ".";
+                        const auto find = [&](std::string_view suffix) {
+                            const auto name = prefix + std::string(suffix);
+                            return std::find_if(profile.tensors.begin(), profile.tensors.end(),
+                                [&](const auto &tensor) { return tensor.name == name; });
+                        };
                         for (const auto &[suffix, encoding] : deepseek4::groupedRoutedOriginalEncodings)
                         {
-                            const auto name = "blk." + std::to_string(layer) + "." + std::string(suffix);
-                            if (std::none_of(profile.tensors.begin(), profile.tensors.end(), [&](const auto &tensor) {
-                                    return tensor.name == name && tensor.quant_type == encoding;
-                                })) return false;
+                            const auto t = find(suffix);
+                            if (t == profile.tensors.end() || t->quant_type != encoding) return false;
                         }
-                    return true;
+                        // The planner has aggregate layer counts, not a layer policy.
+                        // Require whole role sets in the same layer and count them once.
+                        const auto complete = [&](const auto &roles, unsigned &count) {
+                            unsigned found = 0;
+                            for (const auto suffix : roles)
+                            {
+                                const auto t = find(suffix);
+                                if (t == profile.tensors.end()) continue;
+                                if (t->quant_type != "BF16") return false;
+                                ++found;
+                            }
+                            if (found) ++count;
+                            return !found || found == roles.size();
+                        };
+                        const auto prior = compressed;
+                        const auto priorIndex = indexed;
+                        if (!complete(deepseek4::groupedCompressorSources, compressed) ||
+                            !complete(deepseek4::groupedIndexerSources, indexed) ||
+                            (indexed != priorIndex && compressed == prior)) return false;
+                    }
+                    const auto &geometry = *profile.deepseek_v4;
+                    return indexed == geometry.csa_layers && compressed == geometry.csa_layers + geometry.hca_layers;
                 };
                 const auto supportsGrouped = [&](const DevicePlanConfig &cfg) {
-                    const auto observed = std::find_if(inventory.gpus.begin(), inventory.gpus.end(), [&](const auto &gpu) {
-                        return gpu.type == cfg.device.type && gpu.local_device_id == cfg.device.ordinal;
-                    });
-                    if (observed == inventory.gpus.end())
-                        throw std::logic_error("Grouped routed admission lost its original CUDA inventory member");
+                    const auto &observed = cfg.observed_cuda.value();
+                    observed.require(cfg.device);
                     return deepseek4::hasGroupedRoutedPost(deepseek4::deepSeekV4CountedRoutedPost({.cuda = true,
-                        .sm_major = observed->compute_capability_major, .sm_minor = observed->compute_capability_minor,
+                        .sm_major = observed.sm_major, .sm_minor = observed.sm_minor,
                         .boundary = deepseek4::PostAttentionBoundary::LocalIntermediateShard,
-                        .routed_arithmetic = input.requested_routed_prefill_arithmetic}));
+                        .routed_arithmetic = grouped}));
                 };
-                const bool admitted = m.hidden == 4096 && m.experts == 256 && m.experts_used == 6 &&
-                    static_cast<std::size_t>(std::count_if(configs.begin(), configs.end(), nativeShard)) ==
-                        rank_plan.local_tp_devices.size() && sourceEncodings() &&
+                const auto nativeCount = static_cast<std::size_t>(std::count_if(configs.begin(), configs.end(), nativeShard));
+                // A speculative service uses the same family: its verifier rows are then ordinary decode rows (DeepSeekV4VerifierUndo.h),
+                // which read the E4M3 index keys of grouped prefill. One arithmetic serves prefill, verification and serial decode.
+                const bool admitted = nativeCount == rank_plan.local_tp_devices.size() && sourceEncodings() &&
                     std::all_of(configs.begin(), configs.end(), [&](const auto &cfg) {
-                        return !nativeShard(cfg) || (supportsGrouped(cfg) && MoEIntermediateShardArenaGeometry::resolve(profile,
+                        if (!nativeShard(cfg)) return true;
+                        if (!supportsGrouped(cfg)) return false;
+                        const auto shard = MoEIntermediateShardArenaGeometry::resolve(profile,
                             cfg.total_shards, cfg.shard_index, cfg.tensor_parallel_assignment, cfg.first_layer,
                             cfg.last_layer < 0 ? profile.mainLayerCount() - 1 : std::min(cfg.last_layer, profile.mainLayerCount() - 1),
-                            cfg.gpu_expert_intermediate_tiling, cfg.mtp_shifted_kv_head_layout).routedIntermediate() == 1024);
+                            cfg.gpu_expert_intermediate_tiling, cfg.mtp_shifted_kv_head_layout);
+                        return shard.routedIntermediate() == 1024 && shard.sharedIntermediate() == 1024;
                     });
-                if (!admitted)
-                    throw std::invalid_argument("Grouped routed prefill requires the compiled Hopper MXFP4 4096x1024 intermediate shard");
+                if (admitted)
+                    for (auto &cfg : configs)
+                        if (nativeShard(cfg)) cfg.deepseek_v4_resolved_routed_prefill_arithmetic = grouped;
+            }
+            if (rank_plan.speculation)
+            {
+                const auto owner = [](const DevicePlanConfig &cfg) {
+                    return cfg.device.is_cuda() && cfg.execution_role == DeviceExecutionMemoryRole::ContinuationGraph;
+                };
+                const auto members = std::count_if(configs.begin(), configs.end(), owner);
+                if (!input.declare_speculation || members != static_cast<std::ptrdiff_t>(rank_plan.local_tp_devices.size()))
+                    throw std::invalid_argument("DeepSeek-V4 speculation requires every member of the local CUDA tensor-parallel domain");
                 for (auto &cfg : configs)
-                    if (nativeShard(cfg))
-                        cfg.deepseek_v4_resolved_routed_prefill_arithmetic = input.requested_routed_prefill_arithmetic;
+                    if (owner(cfg)) input.declare_speculation(cfg, static_cast<int>(members));
             }
             return {.device_inputs = std::move(configs), .resource_devices = std::move(resource_devices),
                 .endpoint_devices = std::move(endpoint_devices), .activation_channel_plan = std::move(activation_channel_plan),

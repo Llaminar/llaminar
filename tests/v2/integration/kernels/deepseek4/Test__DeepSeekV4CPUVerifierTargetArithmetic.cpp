@@ -255,7 +255,7 @@ void checkIndexer(int frontier, int rows, int topK)
         qat::packIndexerKey(format, key.data(), records.data() + b * entryBytes);
     }
     const auto original = records;
-    std::vector<float> q(rows * kHeads * dim), weights(rows * kHeads), scores(rows * topK + 2, 8182.0f);
+    std::vector<float> q(rows * kHeads * dim), weights(rows * kHeads), scores(rows * (kContext / ratio) + 2, 8182.0f);
     std::vector<std::int32_t> ids(rows * topK + 2, -17), serial(rows * topK, -29);
     fill(q, 17681u); fill(weights, 62031u);
     // Force exact ties on a late row, including when both pending and original
@@ -264,15 +264,16 @@ void checkIndexer(int frontier, int rows, int topK)
     const DeepSeekV4CPUVerifierIndexer group{.frame = DeepSeekV4VerifierFrame::fromFrontier(frontier, rows, kContext, kWindow),
         .heads = kHeads, .format = format, .topK = topK, .weightScale = 0.07f, .queries = q, .weights = weights,
         .pool = {std::span(records).first(first * entryBytes), std::span(records).subspan(first * entryBytes, (end - first) * entryBytes)},
-        .topScores = std::span(scores).subspan(1, rows * topK), .selected = std::span(ids).subspan(1, rows * topK)};
+        .scores = std::span(scores).subspan(1, rows * (kContext / ratio)), .selected = std::span(ids).subspan(1, rows * topK)};
     const auto kernels = createCPUDeepSeekV4Kernels();
     for (int r = 0; r < rows; ++r)
     {
         const std::int32_t position = frontier + r;
+        std::vector<float> scratch(std::max(end, 1));
         kernels->indexerTopK({.extent = {.rows = 1}, .heads = kHeads, .format = format, .ratio = ratio,
-            .topK = topK, .poolRows = end, .positions = &position, .query = q.data() + r * kHeads * dim,
+            .topK = topK, .poolRows = end, .scoreRows = 1, .positions = &position, .query = q.data() + r * kHeads * dim,
             .weights = weights.data() + r * kHeads, .weightScale = 0.07f, .pool = records.data(),
-            .selected = serial.data() + r * topK}, nullptr);
+            .scores = scratch.data(), .selected = serial.data() + r * topK}, nullptr);
     }
     runCPUDeepSeekV4VerifierIndexer(group);
     EXPECT_TRUE(std::ranges::equal(serial, group.selected));
@@ -319,6 +320,7 @@ TEST(DeepSeekV4CPUVerifierIndexer, StableVisibleTopKMatchesSerial)
     checkIndexer(3, 5, 5);
     checkIndexer(17, 7, 1);
     checkIndexer(39, 13, 3);
+    checkIndexer(20, 6, 9); // Every row selects all of its blocks.
     checkIndexer(245, 9, 7);
 }
 
