@@ -195,9 +195,12 @@ public:
         };
         const auto &fc = projections_.front();
         const auto *tape = static_cast<const float *>(operands_.capture->gpu_data_ptr());
+        // Without a Q8_0 matrix everything below is one chain with one control launch.
+        CUDACountedLaunches launches;
+        auto *const chain = !fc.matrix.quantized() && joinsLayers(footprint_.projections) ? &launches : nullptr;
         if (fc.matrix.quantized()) fc.matrix.recordPack(rows, tape, scratch, ordinal, stream);
-        fc.matrix.recordRows(rows, tape, scratch, projected, ordinal, stream);
-        recordCUDADeepSeekV4DSparkCommittedFCNorm(source, gain(fc), {projected, cells(fc.matrix.columns())}, m.normEps(), stream);
+        fc.matrix.recordRows(rows, tape, scratch, projected, ordinal, stream, chain);
+        recordCUDADeepSeekV4DSparkCommittedFCNorm(source, gain(fc), {projected, cells(fc.matrix.columns())}, m.normEps(), stream, chain);
         const auto packed = std::find_if(projections_.begin() + 1, projections_.end(), [](const Projection &p) { return p.matrix.quantized(); });
         if (packed != projections_.end()) packed->matrix.recordPack(rows, projected, scratch, ordinal, stream);
         auto *ring = static_cast<std::uint8_t *>(operands_.ring->gpu_data_ptr());
@@ -212,8 +215,9 @@ public:
                 matrices.push_back({p.matrix.floating(), {projected, cells(p.matrix.reduction())}, plane, p.matrix.columns(), p.matrix.reduction()});
                 layers.push_back({source, m.kvFormat(), m.rope(), m.normEps(), gain(p), plane, 1, {ring + l * layout_.stageBytes(), layout_.stageBytes()}});
             }
-            recordCUDADeepSeekV4DSparkCommittedBF16({count, bucket_, footprint_.pitch}, matrices, stream);
-            recordCUDADeepSeekV4DSparkCommittedSuffixKV(layers, stream);
+            recordCUDADeepSeekV4DSparkCommittedBF16({count, bucket_, footprint_.pitch}, matrices, stream, chain);
+            recordCUDADeepSeekV4DSparkCommittedSuffixKV(layers, stream, chain);
+            if (chain) chain->record(stream);
         }
         else for (std::size_t l = 0; l < m.stages(); ++l)
         {

@@ -19,6 +19,7 @@
 #include <span>
 
 namespace llaminar2 { class ITensorGemm; }
+namespace llaminar2::deepseek4 { class CUDACountedLaunches; }
 namespace llaminar2::deepseek4
 {
 /** @brief Shape, format and scratch of one matrix, known before any weight is loaded. */
@@ -80,15 +81,15 @@ public:
 
     /** @brief Record the activation pack. Matrices with the same input share one. Only for quantized(). */
     void recordPack(CommittedProjectionRows rows, const float *input, const CommittedProjectionScratch &scratch, int ordinal, void *stream) const;
-    /** @brief Record the product as finished FP32 rows at the pitch of the quote. */
-    void recordRows(CommittedProjectionRows rows, const float *input, const CommittedProjectionScratch &scratch, float *output, int ordinal, void *stream) const;
+    /** @brief Record the product as finished FP32 rows at the pitch of the quote. @param chain Takes the launch of a BF16 matrix; a Q8_0 matrix refuses one. */
+    void recordRows(CommittedProjectionRows rows, const float *input, const CommittedProjectionScratch &scratch, float *output, int ordinal, void *stream, CUDACountedLaunches *chain = nullptr) const;
     /** @brief The same for a consumer that folds ordered partial planes itself. @return Finished rows or planes. */
     [[nodiscard]] ::llaminar2::cuda::DSparkCommittedQ8TileOutput recordTiles(CommittedProjectionRows rows, const float *input,
-        const CommittedProjectionScratch &scratch, float *output, int ordinal, void *stream) const;
+        const CommittedProjectionScratch &scratch, float *output, int ordinal, void *stream, CUDACountedLaunches *chain = nullptr) const;
 
 private:
     CommittedProjection(const CommittedProjectionQuote &quote, ITensorGemm &engine) : quote_(quote), engine_(&engine) {}
-    void recordFloating(CommittedProjectionRows rows, const float *input, float *output, void *stream) const;
+    void recordFloating(CommittedProjectionRows rows, const float *input, float *output, void *stream, CUDACountedLaunches *chain) const;
 
     CommittedProjectionQuote quote_;
     ITensorGemm *engine_;

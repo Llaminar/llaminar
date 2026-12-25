@@ -3,7 +3,6 @@
  * @brief Lower actual device-counted FC and packed-KV suffix publication into the original CUDA primitive family.
  */
 #include "CUDADeepSeekV4DSparkCommittedSuffix.h"
-#include "backends/cuda/CUDADeferredKernelLaunch.h"
 #include "kernels/cuda/gemm/CUDACanonicalKPartitionFold.cuh"
 #include <algorithm>
 #include <climits>
@@ -40,34 +39,6 @@ __device__ __forceinline__ int liveSuffix(int full, const DSparkCommittedSuffixS
     if (full < 0 || full > source.capacity || full > source.contextLimit) __trap();
     return min(full, source.window);
 }
-
-#if CUDART_VERSION >= 13000
-/** @brief Size one retained work node to the actual live rows; FC also proves original position ordering. */
-template <bool ValidatePositions>
-__global__ void prepareDSparkContextPrimitive(cudaGraphDeviceNode_t work, DSparkCommittedSuffixSource source, unsigned blocksPerRow)
-{
-    const int full = *source.liveRows;
-    const auto rows = static_cast<unsigned>(liveSuffix(full, source));
-    if constexpr (ValidatePositions)
-    {
-        if (rows != 0)
-        {
-            const int first = source.targetPositions[0];
-            if (first < 0 || first > source.contextLimit - full) __trap();
-            const int begin = full - static_cast<int>(rows);
-            for (unsigned r = threadIdx.x; r < rows; r += blockDim.x)
-            {
-                const int offset = begin + static_cast<int>(r);
-                if (source.targetPositions[offset] != first + offset) __trap();
-            }
-        }
-        __syncthreads();
-    }
-    if (threadIdx.x == 0 && (cudaGraphKernelNodeSetEnabled(work, rows != 0) != cudaSuccess ||
-        (rows && cudaGraphKernelNodeSetGridDim(work, dim3(rows * blocksPerRow)) != cudaSuccess)))
-        __trap();
-}
-#endif
 
 /**
  * @brief Publish one exact packed KV row through the original normalization, RoPE and byte codec.
@@ -125,16 +96,6 @@ __device__ __forceinline__ int liveRows(const DSparkCommittedRows &rows)
     if (count < 0 || count > rows.capacity) __trap();
     return min(count, rows.pitch);
 }
-
-#if CUDART_VERSION >= 13000
-/** @brief Give the projection node one block per column tile of every matrix and row tile that is live. */
-__global__ void prepareCommittedBF16Kernel(cudaGraphDeviceNode_t work, DSparkCommittedRows source, unsigned columnTiles)
-{
-    const auto rows = static_cast<unsigned>(liveRows(source));
-    const unsigned blocks = (rows + CountedBF16Work::kRows - 1u) / CountedBF16Work::kRows * columnTiles;
-    if (cudaGraphKernelNodeSetEnabled(work, blocks != 0) != cudaSuccess || (blocks && cudaGraphKernelNodeSetGridDim(work, dim3(blocks)) != cudaSuccess)) __trap();
-}
-#endif
 
 /**
  * @brief Warp w computes the columns 2w and 2w + 1 of the tile. Lane l adds the elements l, l + 32, ... of the reduction in this order, then the lanes are
@@ -234,40 +195,20 @@ int requireSource(DSparkCommittedSuffixSource source)
     return std::min(source.capacity, source.window);
 }
 
-/** @brief Record one exact-row primitive through the original deferred-launch capture authority. */
-template <bool ValidatePositions, class Args>
-void recordContextPrimitive(DSparkCommittedSuffixSource source, Args args, void *operation, void *stream, unsigned blocksPerRow = 1)
+/** @brief Add a kernel with @p blocksPerRow blocks per live row to @p chain, or record it alone. */
+template <class Args>
+void recordContextPrimitive(DSparkCommittedSuffixSource source, const Args &args, void *operation, void *stream, CUDACountedLaunches *chain, unsigned blocksPerRow = 1)
 {
     const auto native = cuda_detail::explicitStream(stream);
-#if CUDART_VERSION >= 13000
-    cudaGraphDeviceNode_t workNode{};
-    void *controlArgs[]{&workNode, &source, &blocksPerRow};
-    void *workArgs[]{&args};
-    cudaKernelNodeParams control{};
-    control.func = reinterpret_cast<void *>(prepareDSparkContextPrimitive<ValidatePositions>);
-    control.gridDim = dim3(1);
-    control.blockDim = dim3(ValidatePositions ? cuda_detail::kThreads : 1);
-    control.kernelParams = controlArgs;
-    cudaKernelNodeParams work{};
-    work.func = operation;
-    work.gridDim = dim3(1); // The controller sets the real nonempty grid before execution.
-    work.blockDim = dim3(cuda_detail::kThreads);
-    work.kernelParams = workArgs;
-    const auto status = appendCUDADeferredKernelLaunch(native, control, std::size(controlArgs), work);
-    if (status != cudaSuccess)
-        throw std::runtime_error(std::string("DeepSeek-V4 DSpark context requires owned CUDA live-launch recording: ") +
-            cudaGetErrorString(status));
-#else
-    (void)native;
-    (void)operation;
-    (void)blocksPerRow;
-    throw std::runtime_error("DeepSeek-V4 DSpark counted context requires CUDA 13");
-#endif
+    CUDACountedLaunches alone;
+    (chain ? *chain : alone).add(operation, {.count = source.liveRows, .capacity = std::min(source.capacity, source.contextLimit), .kept = source.window, .tiles = blocksPerRow},
+        cuda_detail::kThreads, 0u, args);
+    if (!chain) alone.record(native);
 }
 } // namespace
 
 void recordCUDADeepSeekV4DSparkCommittedFCNorm(DSparkCommittedSuffixSource source, std::span<const float> gain,
-    std::span<float> projected, float eps, void *stream)
+    std::span<float> projected, float eps, void *stream, CUDACountedLaunches *chain)
 {
     const auto pitch = requireSource(source);
     if (gain.empty() || gain.size() > static_cast<std::size_t>(INT_MAX / pitch) ||
@@ -280,7 +221,7 @@ void recordCUDADeepSeekV4DSparkCommittedFCNorm(DSparkCommittedSuffixSource sourc
     // grid—not this physical pitch—decides which rows execute.
     const HeadNormRopeArgs norm{.extent = {pitch, nullptr}, .heads = 1, .headDim = static_cast<int>(gain.size()),
         .normalize = true, .eps = eps, .gain = gain.data(), .rope = RopePolicy{.ropeDim = 0}, .data = projected.data()};
-    recordContextPrimitive<true>(source, norm, reinterpret_cast<void *>(cuda_detail::headNormRopeKernel), stream);
+    recordContextPrimitive(source, norm, reinterpret_cast<void *>(cuda_detail::headNormRopeKernel), stream, chain); // packCommittedDSparkKVKernel() proves the positions.
 }
 
 void recordCUDADeepSeekV4DSparkCommittedSuffixKV(const DSparkCommittedSuffixKVArgs &a, void *stream)
@@ -288,7 +229,7 @@ void recordCUDADeepSeekV4DSparkCommittedSuffixKV(const DSparkCommittedSuffixKVAr
     recordCUDADeepSeekV4DSparkCommittedSuffixKV(std::span{&a, 1u}, stream);
 }
 
-void recordCUDADeepSeekV4DSparkCommittedSuffixKV(std::span<const DSparkCommittedSuffixKVArgs> layers, void *stream)
+void recordCUDADeepSeekV4DSparkCommittedSuffixKV(std::span<const DSparkCommittedSuffixKVArgs> layers, void *stream, CUDACountedLaunches *chain)
 {
     if (layers.empty() || layers.size() > kDSparkCommittedFamily)
         throw std::invalid_argument("DeepSeek-V4 DSpark KV epilogue takes one to four draft layers");
@@ -326,7 +267,7 @@ void recordCUDADeepSeekV4DSparkCommittedSuffixKV(std::span<const DSparkCommitted
     }
     auto *kernel = a.projectionPlanes == 1 ? reinterpret_cast<void *>(packCommittedDSparkKVKernel<false>) :
         reinterpret_cast<void *>(packCommittedDSparkKVKernel<true>);
-    recordContextPrimitive<false>(a.source, work, kernel, stream, static_cast<unsigned>(layers.size()));
+    recordContextPrimitive(a.source, work, kernel, stream, chain, static_cast<unsigned>(layers.size()));
 }
 
 void recordCUDADeepSeekV4DSparkCommittedBF16(DSparkCommittedRows rows, const DSparkCommittedBF16Projection &p, void *stream)
@@ -334,7 +275,7 @@ void recordCUDADeepSeekV4DSparkCommittedBF16(DSparkCommittedRows rows, const DSp
     recordCUDADeepSeekV4DSparkCommittedBF16(rows, std::span{&p, 1u}, stream);
 }
 
-void recordCUDADeepSeekV4DSparkCommittedBF16(DSparkCommittedRows rows, std::span<const DSparkCommittedBF16Projection> family, void *stream)
+void recordCUDADeepSeekV4DSparkCommittedBF16(DSparkCommittedRows rows, std::span<const DSparkCommittedBF16Projection> family, void *stream, CUDACountedLaunches *chain)
 {
     using W = CountedBF16Work;
     if (family.empty() || family.size() > kDSparkCommittedFamily) throw std::invalid_argument("DeepSeek-V4 DSpark committed BF16 projection takes one to four matrices");
@@ -361,28 +302,12 @@ void recordCUDADeepSeekV4DSparkCommittedBF16(DSparkCommittedRows rows, std::span
         args.output[m] = q.output.data();
     }
     const auto native = cuda_detail::explicitStream(stream);
-#if CUDART_VERSION >= 13000
-    auto columnTiles = static_cast<unsigned>((p.columns + W::kColumns - 1) / W::kColumns) * static_cast<unsigned>(family.size());
-    cudaGraphDeviceNode_t workNode{};
-    void *controlArgs[]{&workNode, &rows, &columnTiles};
-    void *workArgs[]{&args};
-    cudaKernelNodeParams control{};
-    control.func = reinterpret_cast<void *>(prepareCommittedBF16Kernel);
-    control.gridDim = control.blockDim = dim3(1);
-    control.kernelParams = controlArgs;
-    cudaKernelNodeParams work{};
-    work.func = reinterpret_cast<void *>(projectCommittedBF16Kernel);
-    work.gridDim = dim3(1); // The controller sets the real nonempty grid before execution.
-    work.blockDim = dim3(cuda_detail::kThreads);
-    work.kernelParams = workArgs;
-    work.sharedMemBytes = W::kSharedBytes;
-    auto status = cudaFuncSetAttribute(projectCommittedBF16Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, W::kSharedBytes);
-    if (status == cudaSuccess) status = appendCUDADeferredKernelLaunch(native, control, std::size(controlArgs), work);
-    if (status != cudaSuccess)
-        throw std::runtime_error(std::string("DeepSeek-V4 DSpark committed BF16 projection could not be recorded: ") + cudaGetErrorString(status));
-#else
-    (void)native;
-    throw std::runtime_error("DeepSeek-V4 DSpark counted context requires CUDA 13");
-#endif
+    if (cudaFuncSetAttribute(projectCommittedBF16Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, W::kSharedBytes) != cudaSuccess)
+        throw std::runtime_error("DeepSeek-V4 DSpark committed BF16 projection cannot have its shared memory");
+    CUDACountedLaunches alone;
+    (chain ? *chain : alone).add(reinterpret_cast<const void *>(projectCommittedBF16Kernel), {.count = rows.live, .capacity = rows.capacity, .kept = rows.pitch,
+        .tasksPerBlock = static_cast<unsigned>(W::kRows), .tiles = static_cast<unsigned>((p.columns + W::kColumns - 1) / W::kColumns) * static_cast<unsigned>(family.size())},
+        cuda_detail::kThreads, static_cast<std::size_t>(W::kSharedBytes), args);
+    if (!chain) alone.record(native);
 }
 } // namespace llaminar2::deepseek4

@@ -665,17 +665,22 @@ std::unique_ptr<IComputeStage> NextNCUDAGraph::makeContextStage(std::shared_ptr<
                    jointInput = cells<const float>(*joint), jointOutput = cells<float>(*input), kvInput = cells<const float>(*norm)](void *stream) {
         const auto &n = *scratch;
         recordCUDANextNCommittedRows(committed, rows, hc, stream);
-        recordCUDANextNJoin(join, stream);
+        // Without a Q8_0 matrix everything below is one chain with one control launch: all its counts are final now.
+        CUDACountedLaunches launches;
+        auto *const chain = n.joint->quantized() || n.kv->quantized() ? nullptr : &launches;
+        recordCUDANextNJoin(join, stream, chain);
         const CommittedProjectionRows streams{rows.counts + 1, footprint.streams, footprint.streams}, keys{rows.counts, window, window};
         if (n.joint->quantized()) n.joint->recordPack(streams, jointInput, n.scratch, ordinal, stream);
-        n.joint->recordRows(streams, jointInput, n.scratch, jointOutput, ordinal, stream);
-        recordCUDADeepSeekV4NextNContextRead(mixing, read, stream);
+        n.joint->recordRows(streams, jointInput, n.scratch, jointOutput, ordinal, stream, chain);
+        recordCUDADeepSeekV4NextNContextRead(mixing, read, stream, chain);
         if (n.kv->quantized()) n.kv->recordPack(keys, kvInput, n.scratch, ordinal, stream);
-        const auto tiles = n.kv->recordTiles(keys, kvInput, n.scratch, static_cast<float *>(n.latent->data()), ordinal, stream);
-        recordCUDADeepSeekV4DSparkCommittedSuffixKV({{rows.counts, rows.positions, window, window, contextLimit}, format, rope, eps, kvGains,
-            {tiles.data, static_cast<std::size_t>(window) * n.kv->columns() * tiles.planes}, tiles.planes, records}, stream);
+        const auto tiles = n.kv->recordTiles(keys, kvInput, n.scratch, static_cast<float *>(n.latent->data()), ordinal, stream, chain);
+        const DSparkCommittedSuffixKVArgs publication{{rows.counts, rows.positions, window, window, contextLimit}, format, rope, eps, kvGains,
+            {tiles.data, static_cast<std::size_t>(window) * n.kv->columns() * tiles.planes}, tiles.planes, records};
+        recordCUDADeepSeekV4DSparkCommittedSuffixKV(std::span{&publication, 1u}, stream, chain);
         // The join above consumed the previous carry; only now may it be replaced.
-        recordCUDANextNCarry(liveRows, capacity, join.residuals, carry, width, stream);
+        recordCUDANextNCarry(liveRows, capacity, join.residuals, carry, width, stream, chain);
+        if (chain) chain->record(stream);
         (void)hidden;
     };
     return std::make_unique<ContextStage>(std::move(owner), std::move(sealed), footprint, std::move(scratch), std::move(record));

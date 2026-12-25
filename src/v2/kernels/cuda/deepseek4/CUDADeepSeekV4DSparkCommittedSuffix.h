@@ -7,6 +7,7 @@
  */
 #pragma once
 
+#include "CUDADeepSeekV4CountedLaunches.h"
 #include "kernels/deepseek4/DeepSeekV4Kernels.h"
 
 #include <cstdint>
@@ -31,10 +32,11 @@ struct DSparkCommittedSuffixSource
  * @param projected Exact packed-FC arena span; normalization is in place.
  * @param eps Original learned context norm epsilon.
  * @param exactStream Non-null original capturing stream after the FC producer.
+ * @param chain Takes the counted launches instead of the stream. Its owner records them together, in order.
  * @throws std::invalid_argument For foreign, aliased or inconsistent operands.
  */
 void recordCUDADeepSeekV4DSparkCommittedFCNorm(DSparkCommittedSuffixSource source, std::span<const float> gain,
-    std::span<float> projected, float eps, void *exactStream);
+    std::span<float> projected, float eps, void *exactStream, CUDACountedLaunches *chain = nullptr);
 
 /** @brief Rows of a counted projection. The live suffix has min(count, pitch) rows and begins at row zero. */
 struct DSparkCommittedRows
@@ -58,10 +60,12 @@ inline constexpr std::size_t kDSparkCommittedFamily = 4;
 
 /**
  * @brief Record several projections of the same rows as one launch. Each has the bits of a launch of its own.
+ * @param chain Takes the counted launches instead of the stream. Its owner records them together, in order.
  * @details A KV matrix alone gives work to 32 blocks, a quarter of the processors of a large card.
  * @throws std::invalid_argument As for one projection, and unless all have one input and one shape.
  */
-void recordCUDADeepSeekV4DSparkCommittedBF16(DSparkCommittedRows rows, std::span<const DSparkCommittedBF16Projection> family, void *exactStream);
+void recordCUDADeepSeekV4DSparkCommittedBF16(DSparkCommittedRows rows, std::span<const DSparkCommittedBF16Projection> family, void *exactStream,
+    CUDACountedLaunches *chain = nullptr);
 
 /**
  * @brief Record the projection of exactly the live suffix rows.
@@ -100,5 +104,5 @@ void recordCUDADeepSeekV4DSparkCommittedSuffixKV(const DSparkCommittedSuffixKVAr
  * @brief The same for several draft layers in one launch, with one block per layer and live row.
  * @throws std::invalid_argument As for one layer, and unless all share source, format, RoPE, epsilon and plane count, and no ring overlaps another.
  */
-void recordCUDADeepSeekV4DSparkCommittedSuffixKV(std::span<const DSparkCommittedSuffixKVArgs> layers, void *exactStream);
+void recordCUDADeepSeekV4DSparkCommittedSuffixKV(std::span<const DSparkCommittedSuffixKVArgs> layers, void *exactStream, CUDACountedLaunches *chain = nullptr);
 } // namespace llaminar2::deepseek4

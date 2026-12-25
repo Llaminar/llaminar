@@ -389,7 +389,7 @@ TEST(CUDADeepSeekV4DSparkCountedSuffixContract, BF16ProjectionMatchesHostChainsF
     }
 }
 
-/** @test Three draft layers in one projection launch and one publication launch leave the bytes of three launches each, for every kind of live count. */
+/** @test Three draft layers in one projection launch and one publication launch, sized by one control launch, leave the bytes of three launches each, for every kind of live count. */
 TEST(CUDADeepSeekV4DSparkCountedSuffixContract, JoinedLayersMatchSeparateLaunches)
 {
     using namespace deepseek4;
@@ -430,8 +430,12 @@ TEST(CUDADeepSeekV4DSparkCountedSuffixContract, JoinedLayersMatchSeparateLaunche
     const auto joined = family(joinedPlanes, joinedRings), alone = family(alonePlanes, aloneRings);
     CUDAGraphCapture one(stream, 0), many(stream, 0);
     ASSERT_TRUE(one.beginCapture());
-    recordCUDADeepSeekV4DSparkCommittedBF16(counted, joined.first, stream);
-    recordCUDADeepSeekV4DSparkCommittedSuffixKV(joined.second, stream);
+    CUDACountedLaunches chain;
+    recordCUDADeepSeekV4DSparkCommittedBF16(counted, joined.first, stream, &chain);
+    recordCUDADeepSeekV4DSparkCommittedSuffixKV(joined.second, stream, &chain);
+    EXPECT_EQ(chain.size(), 2u); // Nothing is on the stream before the owner of the chain records it.
+    chain.record(stream);
+    EXPECT_THROW(chain.record(stream), std::invalid_argument);
     ASSERT_TRUE(one.endCapture());
     ASSERT_TRUE(one.instantiate());
     EXPECT_EQ(one.loweredLiveLaunchSiteCount(), 2u);

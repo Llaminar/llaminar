@@ -92,30 +92,32 @@ void CommittedProjection::recordPack(CommittedProjectionRows rows, const float *
         {input, s.quant, s.scales, static_cast<std::size_t>(rows.pitch) * quote_.reduction, s.quantBytes, s.scaleBytes / sizeof(float), quote_.reduction}, ordinal, stream);
 }
 
-void CommittedProjection::recordFloating(CommittedProjectionRows rows, const float *input, float *output, void *stream) const
+void CommittedProjection::recordFloating(CommittedProjectionRows rows, const float *input, float *output, void *stream, CUDACountedLaunches *chain) const
 {
     const auto pitch = static_cast<std::size_t>(rows.pitch);
-    recordCUDADeepSeekV4DSparkCommittedBF16({rows.live, rows.capacity, rows.pitch},
-        {floating_, {input, pitch * quote_.reduction}, {output, pitch * quote_.columns}, quote_.columns, quote_.reduction}, stream);
+    const DSparkCommittedBF16Projection projection{floating_, {input, pitch * quote_.reduction}, {output, pitch * quote_.columns}, quote_.columns, quote_.reduction};
+    recordCUDADeepSeekV4DSparkCommittedBF16({rows.live, rows.capacity, rows.pitch}, std::span{&projection, 1u}, stream, chain);
 }
 
-void CommittedProjection::recordRows(CommittedProjectionRows rows, const float *input, const CommittedProjectionScratch &s, float *output, int ordinal, void *stream) const
+void CommittedProjection::recordRows(CommittedProjectionRows rows, const float *input, const CommittedProjectionScratch &s, float *output, int ordinal, void *stream, CUDACountedLaunches *chain) const
 {
     require(rows.pitch == quote_.pitch, "the rows have another pitch than the quote");
-    if (!schedule_) return recordFloating(rows, input, output, stream);
+    if (!schedule_) return recordFloating(rows, input, output, stream, chain);
+    require(!chain, "a Q8_0 contraction sizes its own launches");
     backend::recordDSparkCommittedQ8Contraction(backend::DSparkCommittedQ8Rows(rows.live, rows.capacity, rows.pitch), *schedule_,
         contraction(matrix_, s, output, rows.pitch), ordinal, stream);
 }
 
 backend::DSparkCommittedQ8TileOutput CommittedProjection::recordTiles(CommittedProjectionRows rows, const float *input, const CommittedProjectionScratch &s,
-    float *output, int ordinal, void *stream) const
+    float *output, int ordinal, void *stream, CUDACountedLaunches *chain) const
 {
     require(rows.pitch == quote_.pitch, "the rows have another pitch than the quote");
     if (!schedule_)
     {
-        recordFloating(rows, input, output, stream);
+        recordFloating(rows, input, output, stream, chain);
         return {output, 1};
     }
+    require(!chain, "a Q8_0 contraction sizes its own launches");
     return backend::recordDSparkCommittedQ8Tiles(backend::DSparkCommittedQ8Rows(rows.live, rows.capacity, rows.pitch), *schedule_,
         contraction(matrix_, s, output, rows.pitch), ordinal, stream);
 }
