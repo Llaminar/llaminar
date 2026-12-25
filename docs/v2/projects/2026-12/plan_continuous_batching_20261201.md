@@ -200,13 +200,15 @@ instead (decision 56), which the pool needs as well. Dense models stay open unti
 the operator decides about their per-layer limit.
 
 Qwen3.5-35B-A3B has 997 kernels for 256 to 512 rows since then and 996 for a decoded
-token, and starts. Its graph for 128 rows still has 1,097, because the tuned
-multiplications for so few rows add a reduction each. The old path therefore needs
-`LLAMINAR_PREFILL_GRAPH_BUCKET_SIZES=256,384,448,512` here. The pool has one prefill
-graph with live grids and no graph for 128 rows.
+token. **It does not start with the default settings yet.** The default buckets are 64,
+128, 256, 384, 448 and 512 rows, and two of them are too large: 64 rows need 1,137
+kernels and 128 rows 1,097, because the tuned multiplications for so few rows add 140
+and 100 reductions. With `LLAMINAR_PREFILL_GRAPH_BUCKET_SIZES=256,384,448,512` it
+starts. That is a diagnostic setting, not a supported solution. The 27 kernels left
+are also too few for the controller and the append of the pool.
 
 **Baseline of the old path** on the RTX 3090: Qwen3.5-35B-A3B UD-IQ2_XXS, context
-4,096, Integration build, greedy, 128 tokens per answer, streamed. JSON and SSE
+4,096, Integration build, greedy, 128 tokens per answer, streamed, with the restricted buckets above. JSON and SSE
 requests are answered, three greedy answers are equal, and four requests at once
 equal their runs alone.
 
