@@ -2108,6 +2108,19 @@ namespace llaminar2::test
         EXPECT_EQ(run({{0, {a}}, {40, {again}}}).at(3).cached_prompt_tokens, 0) << "a benchmark reuses nothing";
     }
 
+    /** @test A runner ends an open session before its device retires, also when the owner of the session lives longer. */
+    TEST_F(BenchmarkOnPool, ShutdownEndsTheOpenSession)
+    {
+        const auto a = makeRequest(1, 80, 12, 0.0f, 1);
+        const std::vector<int> prompt(a.prompt.begin(), a.prompt.end());
+        InferenceRunnerAdapter adapter(runner_.get());
+        ASSERT_TRUE(adapter.forward(prompt.data(), static_cast<int>(prompt.size())));
+        ASSERT_FALSE(runner_->servingBatchIdle());
+        runner_->shutdown();
+        EXPECT_TRUE(runner_->servingBatchIdle());
+        EXPECT_FALSE(runner_->submitServingRequest(a));
+    }
+
     /** @test Restored prefixes bring pages and fixed-size state back together. */
     TYPED_TEST(PooledCPUBatchingOwnStatePrefix, RestoredBoundariesMatchColdRequests) { this->runRamContract(); }
     TYPED_TEST(PooledCPUBatchingOwnStateDisk, DemotedPrefixReturnsWithItsFixedState) { this->runDiskContract(); }

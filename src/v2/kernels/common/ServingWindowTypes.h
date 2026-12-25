@@ -39,6 +39,16 @@ struct RepeatBinding
     std::uint32_t *matches;                       ///< seats x 2 x context: match lengths after this output and after the last one.
     std::uint32_t *penalties;                     ///< seats x vocabulary, the bits of a float; the sampler subtracts it.
 };
+/** @brief One recurrent state of a layer: a place for each seat, and its place in an image of all layers. */
+struct StateSpan { std::uint8_t *bank; std::uint64_t bytes, offset; };
+/** @brief Recurrent state of the seats and the bank of saved images. Without spans the model has none. */
+struct StateBinding
+{
+    const StateSpan *spans;
+    std::uint32_t span_count;
+    std::uint8_t *images;                         ///< One for each checkpoint slot.
+    std::uint64_t image_bytes;                    ///< A multiple of 4.
+};
 struct WindowBinding
 {
     serving_step::State *state;
@@ -50,6 +60,7 @@ struct WindowBinding
     const CopiedSection *sections;
     std::uint32_t section_count;
     RepeatBinding repeats;
+    StateBinding states;
 };
 
 /** @brief What a captured body of the model reads. One set is enough: only one body runs at a time. */
@@ -78,6 +89,13 @@ struct ReportBinding
     WindowReport *report;
     std::int32_t *outputs;        ///< seats x most_outputs.
     std::uint32_t most_outputs;   ///< One more than the steps of the longest window: a permission can release a first output.
+};
+/** @brief Diagnostic: the logits behind the latest outputs of each seat. */
+struct LogitRecord
+{
+    float *values;                ///< seats x places x vocabulary; output i of a request is at place i modulo places.
+    std::uint32_t places;         ///< As many as a report can have outputs of one seat.
+    std::uint32_t vocabulary;
 };
 /** @brief Settings of one request, fixed at admission. */
 struct SeatSampling

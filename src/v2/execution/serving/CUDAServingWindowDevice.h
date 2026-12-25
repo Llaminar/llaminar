@@ -42,6 +42,8 @@ public:
 
     int seats() const override;
     int context() const override;
+    bool reusesPrefixes() const override;
+    int pageTokens() const override;
     std::string refuses(const ServingBatchRequest &request) const override;
     bool prepareSeat(int seat, const ServingBatchRequest &request, std::string &error) override;
     bool writeTokens(int seat, std::uint32_t first, std::span<const std::int32_t> tokens, std::string &error) override;
@@ -49,7 +51,7 @@ public:
 
     /** @return Kernels of the captured window as the limit counts them: with its largest body. */
     std::size_t kernels() const;
-    /** @return Frames that nobody holds, read after the last window. For tests and statistics. */
+    /** @return Frames that no request holds, read after the last window. For tests and statistics. */
     std::uint32_t freeFrames() const;
 
 private:

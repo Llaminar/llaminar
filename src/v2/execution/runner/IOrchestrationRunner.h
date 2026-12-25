@@ -847,6 +847,12 @@ namespace llaminar2
 
         /** @brief Why servingBatchCapacity() is zero; empty when serving is supported. */
         virtual std::string servingBatchUnsupportedReason() const { return "unsupported runner"; }
+        /**
+         * @brief Diagnostic: let requests ask for the logits behind their outputs. Call it before initialize().
+         *
+         * On a GPU they never leave the device otherwise, and keeping them needs memory and a kernel in the graph.
+         */
+        virtual void recordServingLogits() {}
 
         /** @brief True when no request is resident or queued. */
         virtual bool servingBatchIdle() const { return true; }

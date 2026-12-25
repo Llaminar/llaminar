@@ -28,6 +28,10 @@ void requireConfig(const HybridKVCacheConfig &config, int seats)
 }
 } // namespace
 
+std::size_t GPUServingRecurrentStateBank::spanCount(const HybridKVCacheConfig &config)
+{
+    return static_cast<std::size_t>(config.countGDNLayers()) * (config.gdnStateGeometry().local_conv_state_floats > 0 ? 2u : 1u);
+}
 std::size_t GPUServingRecurrentStateBank::physicalBytes(const HybridKVCacheConfig &config, int seats)
 {
     requireConfig(config, seats);

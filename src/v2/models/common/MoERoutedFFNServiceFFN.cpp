@@ -77,9 +77,9 @@ namespace llaminar2
          * ordinary decode while endpoint paths publish grouped-verifier
          * evidence.
          */
-        // One decode row of each of several requests on a GPU. Every row must have the bytes of a decode of its request
-        // alone, which the kernels for grouped verifier rows give and those for a prompt do not.
-        const bool gpu_serving_rows = device.is_gpu() && core_.config().serving_group_decode && !mtp_sidecar_context;
+        // One decode row of each of several requests on a GPU, or a short piece of a prompt. Every row must have the bytes of
+        // a decode of its request alone, which the kernels for grouped verifier rows give and those for a long prompt do not.
+        const bool gpu_serving_rows = device.is_gpu() && core_.config().servingDecodeRows() && !mtp_sidecar_context;
         const bool grouped_main_rows = gpu_serving_rows ||
             (core_.config().grouped_mtp_verifier && core_.config().compute_all_position_logits && !mtp_sidecar_context);
         const MoEOverlayServicePhaseHint routed_service_phase =

@@ -15,9 +15,11 @@
 #include "utils/Sampler.h"
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -55,6 +57,8 @@ namespace llaminar2
          *        prove batch composition never changes a request's arithmetic.
          */
         bool record_logit_digests = false;
+        /** @brief Diagnostic: report the complete logits as well (ServingBatchEvent::logits). */
+        bool record_logits = false;
         /** @brief §8.4 standard retention fields (typed strings as parsed by
          * the HTTP frontend; the flow's resolver is the single typed path).
          * Empty = absent. The serving session forwards them verbatim to the
@@ -123,6 +127,16 @@ namespace llaminar2
         /// FNV-1a digests of the logits bytes of each decision in this step
         /// (only with ServingBatchRequest::record_logit_digests).
         std::vector<std::uint64_t> logit_digests;
+        std::vector<float> logits; ///< The same decisions one after another (only with ServingBatchRequest::record_logits).
+        /** @brief Record the logits of one decision as its request asks for. */
+        void recordLogits(const ServingBatchRequest &request, std::span<const float> values)
+        {
+            if (request.record_logits) logits.insert(logits.end(), values.begin(), values.end());
+            if (!request.record_logit_digests) return;
+            std::uint64_t digest = 1469598103934665603ull;
+            for (const auto byte : std::as_bytes(values)) digest = (digest ^ std::to_integer<std::uint64_t>(byte)) * 1099511628211ull;
+            logit_digests.push_back(digest);
+        }
         int completion_tokens = 0;    ///< Total committed output tokens so far.
         std::optional<ServingMTPReport> mtp; ///< With the finish of a request, when the server runs MTP.
         /// With the finish of a request that had the whole runner: the runner's own report.

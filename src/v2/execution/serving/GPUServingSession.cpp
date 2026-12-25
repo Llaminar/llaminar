@@ -105,6 +105,14 @@ ServingBatchEvent GPUServingSession::eventOf(const Request &r) const
     event.prompt_ready_at = r.prompt_ready_at;
     event.prompt_tokens = static_cast<int>(r.request.prompt.size());
     event.completion_tokens = r.seat < 0 ? 0 : static_cast<int>(r.known.outputs());
+    event.prefix_cache_enabled = device_.reusesPrefixes();
+    if (const int cached = static_cast<int>(r.known.cached_tokens))
+    {
+        event.cached_prompt_tokens = cached;
+        event.prefix_matched_blocks = cached / device_.pageTokens();
+        event.pooled_hit = true;
+        event.pooled_source_tier = "device";
+    }
     return event;
 }
 
@@ -248,6 +256,9 @@ std::vector<ServingBatchEvent> GPUServingSession::step()
             if (changed)
             {
                 events.push_back(eventOf(r));
+                if (!result.logits.empty() && !outputs.empty())
+                    for (std::size_t i = 0, size = result.logits[r.seat].size() / outputs.size(); i < outputs.size() && size; ++i)
+                        events.back().recordLogits(r.request, std::span(result.logits[r.seat]).subspan(i * size, size));
                 events.back().tokens = std::move(outputs);
                 events.back().finish = reasonOf(seat.finish);
             }

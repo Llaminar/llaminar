@@ -8,6 +8,7 @@
 #include "CUDAExpertQ8Activation.cuh"
 #include "CUDAOriginalBF16RouterLogits.cuh"
 #include "kernels/common/PublishedActivationQ8.h"
+#include "backends/cuda/CUDAHardwareMetadata.h"
 #include <mma.h>
 
 namespace
@@ -1099,9 +1100,6 @@ namespace
         return active_blocks > 0;
     }
 
-    /** Tokens and experts of one tile of the fused router. */
-    constexpr int kFusedRouterRows = 8;
-    constexpr int kFusedRouterExperts = 64;
 
     /** @return Live rows of a prefill chunk. Zero is an ordinary empty replay, not a batch of one. */
     __device__ __forceinline__ int live_router_rows(int seq_len, const int *live_rows)
@@ -1111,18 +1109,27 @@ namespace
         return raw < 0 ? 0 : (raw > seq_len ? seq_len : raw);
     }
 
+    /** @brief Four operands from column @p k on. Rows of another alignment or width load one by one; columns behind the end are zero. */
+    __device__ __forceinline__ float4 router_operands(const float *row, int k, int width, bool vectors)
+    {
+        if (vectors) return *reinterpret_cast<const float4 *>(row + k);
+        return make_float4(k < width ? row[k] : 0.0f, k + 1 < width ? row[k + 1] : 0.0f,
+                           k + 2 < width ? row[k + 2] : 0.0f, k + 3 < width ? row[k + 3] : 0.0f);
+    }
+
     /**
      * @brief Route a prefill chunk: logits, probabilities and top-k of whole tokens in one kernel.
      *
-     * A block owns kFusedRouterRows tokens. It computes their logits for all experts,
-     * tile after tile, and then selects the routes of each token. The next step
-     * needs only the tokens of this block, so no second kernel has to wait for all
-     * of them. Both steps run the bodies of the separate kernels.
+     * A block owns Rows tokens. It computes their logits for all experts and then
+     * selects the routes of each token. The next step needs only the tokens of this
+     * block, so no second kernel has to wait for all of them. Logits have the bytes of
+     * the separate kernels, and the selection runs their body.
      *
      * The routed experts read the same hidden rows as INT8. The block that owns a
      * token writes them as well, so the experts do not have to quantize them.
      * @param hidden_codes,hidden_scales Destination of those rows, or null.
      */
+    template <int Rows>
     __global__ __launch_bounds__(kThreads) void route_prefill_topk_kernel(
         const float *__restrict__ hidden,
         const float *__restrict__ gate_weights,
@@ -1136,25 +1143,55 @@ namespace
         float *__restrict__ hidden_scales)
     {
         using llaminar2::cuda::moe::OriginalRouterTopKScratch;
-        // The two steps never overlap, so they share the same shared memory.
-        union Scratch
-        {
-            RouteLogitsTiles<kFusedRouterRows, kFusedRouterExperts, 16> tiles;
-            OriginalRouterTopKScratch<kMaxExperts, kMaxTopK, kThreads> selection;
-        };
-        __shared__ Scratch scratch;
+        __shared__ OriginalRouterTopKScratch<kMaxExperts, kMaxTopK, kThreads> scratch;
 
-        const int first = blockIdx.x * kFusedRouterRows;
+        const int first = blockIdx.x * Rows;
         const int live = live_router_rows(seq_len, effective_seq_len_ptr);
-        if (first < live)
-            for (int expert = 0; expert < num_experts; expert += kFusedRouterExperts)
+        const int rows = live - first < Rows ? live - first : Rows;
+        if (rows > 0)
+        {
+            // A lane owns one expert at a time and all tokens of the block. All lanes read the same hidden values, so
+            // these come from the L1 cache. Operands of kStep * 4 columns are in flight together.
+            constexpr int kStep = 16 / Rows;
+            const bool vectors = d_model % (4 * kStep) == 0 && !(reinterpret_cast<uintptr_t>(hidden) & 15u) &&
+                                 !(reinterpret_cast<uintptr_t>(gate_weights) & 15u);
+            for (int expert = threadIdx.x; expert < num_experts; expert += kThreads)
             {
-                route_logits_tile<kFusedRouterRows, kFusedRouterExperts, 16, 1, 2>(
-                    hidden, gate_weights, logits, live, d_model, num_experts, first, expert, scratch.tiles);
-                __syncthreads(); // The tiles are reused, and the selection reads the logits.
+                const float *gate = gate_weights + static_cast<std::size_t>(expert) * d_model;
+                float sum[Rows];
+#pragma unroll
+                for (int row = 0; row < Rows; ++row) sum[row] = 0.0f;
+                for (int k = 0; k < d_model; k += 4 * kStep)
+                {
+                    float4 g[kStep], h[Rows][kStep];
+#pragma unroll
+                    for (int step = 0; step < kStep; ++step) g[step] = router_operands(gate, k + 4 * step, d_model, vectors);
+#pragma unroll
+                    for (int row = 0; row < Rows; ++row)
+#pragma unroll
+                        for (int step = 0; step < kStep; ++step)
+                            h[row][step] = router_operands(hidden + static_cast<std::size_t>(first + (row < rows ? row : 0)) * d_model,
+                                                           k + 4 * step, d_model, vectors);
+#pragma unroll
+                    for (int step = 0; step < kStep; ++step)
+#pragma unroll
+                        for (int row = 0; row < Rows; ++row)
+                        {
+                            // Columns in ascending order, as in the kernels that only compute logits.
+                            sum[row] += h[row][step].x * g[step].x;
+                            sum[row] += h[row][step].y * g[step].y;
+                            sum[row] += h[row][step].z * g[step].z;
+                            sum[row] += h[row][step].w * g[step].w;
+                        }
+                }
+#pragma unroll
+                for (int row = 0; row < Rows; ++row)
+                    if (row < rows) logits[static_cast<std::size_t>(first + row) * num_experts + expert] = sum[row];
             }
+            __syncthreads(); // The selection reads the logits of all lanes.
+        }
 
-        const int last = first + kFusedRouterRows < seq_len ? first + kFusedRouterRows : seq_len;
+        const int last = first + Rows < seq_len ? first + Rows : seq_len;
         for (int token = first; token < last; ++token)
         {
             const auto out = static_cast<std::size_t>(token) * top_k;
@@ -1162,7 +1199,7 @@ namespace
             {
                 llaminar2::cuda::moe::publishOriginalRouterTopKRow<kMaxExperts, kMaxTopK, kThreads, true>(
                     logits + static_cast<std::size_t>(token) * num_experts, num_experts, top_k, normalize_weights,
-                    scratch.selection, [&](int k, int expert, float probability) {
+                    scratch, [&](int k, int expert, float probability) {
                         expert_indices[out + k] = static_cast<float>(expert);
                         expert_weights[out + k] = probability;
                     });
@@ -3088,10 +3125,17 @@ bool cudaMoE_internal_quantize_hidden_blockwise(
                 seq_len, d_model, num_experts, top_k);
             return false;
         }
-        route_prefill_topk_kernel<<<(seq_len + kFusedRouterRows - 1) / kFusedRouterRows, kThreads, 0,
-                                    static_cast<cudaStream_t>(stream)>>>(
-            hidden, gate_weights, logits, expert_indices, expert_weights, seq_len, d_model, num_experts, top_k,
-            normalize_weights, device_effective_seq_len, hidden_codes, hidden_scales);
+        const auto launch = [&](auto kernel, int rows) {
+            kernel<<<(seq_len + rows - 1) / rows, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+                hidden, gate_weights, logits, expert_indices, expert_weights, seq_len, d_model, num_experts, top_k,
+                normalize_weights, device_effective_seq_len, hidden_codes, hidden_scales);
+        };
+        // The tokens of a block run one after another: take no more than it needs to give every processor a block.
+        // With more than four, the lanes spend longer on loads than they save.
+        const int processors = llaminar2::cudaHardwareMetadata().at(device_idx).sm_count;
+        if (seq_len <= processors) launch(route_prefill_topk_kernel<1>, 1);
+        else if (seq_len <= 2 * processors) launch(route_prefill_topk_kernel<2>, 2);
+        else launch(route_prefill_topk_kernel<4>, 4);
         return finishLaunch("cudaMoE_route_prefill_topk");
     }
 

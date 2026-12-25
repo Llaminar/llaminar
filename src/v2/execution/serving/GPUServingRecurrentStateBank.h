@@ -53,6 +53,12 @@ public:
     int seats() const noexcept { return seats_; }
     /** @return Bytes of the state of one seat, all layers without gaps. */
     std::size_t seatBytes() const noexcept { return seat_bytes_; }
+    /** @brief One state of a layer, with a place for every seat. */
+    struct Span { float *bank; std::size_t bytes; };
+    /** @return All states in the order of an image. */
+    const std::vector<Span> &spans() const noexcept { return spans_; }
+    /** @return Spans that a bank for this configuration has. */
+    static std::size_t spanCount(const HybridKVCacheConfig &config);
     /** @brief Give a seat the state of a request without tokens. @return False for a wrong seat or stream. */
     [[nodiscard]] bool resetSeat(int seat, void *stream);
     /** @brief Copy a seat to @p image on the device. @param bytes Must be seatBytes(). */
@@ -63,8 +69,6 @@ public:
     std::vector<std::uint64_t> layoutIdentity() const;
 
 private:
-    /** @brief One state of a layer in every seat. */
-    struct Span { float *bank; std::size_t bytes; };
     /** @brief Call @p run with the address in the seat, the offset in an image and the bytes of each span. */
     template <class Run> bool eachSpan(int seat, void *stream, Run &&run) const;
 

@@ -35,6 +35,8 @@ public:
 
     int seats() const override { return static_cast<int>(seats_.size()); }
     int context() const override { return kContext; }
+    bool reusesPrefixes() const override { return false; }
+    int pageTokens() const override { return kPageRows; }
     std::string refuses(const ServingBatchRequest &r) const override { return r.prompt_rows ? "no images here" : ""; }
     bool prepareSeat(int seat, const ServingBatchRequest &r, std::string &error) override
     {

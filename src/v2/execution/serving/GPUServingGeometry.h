@@ -20,19 +20,27 @@ struct GPUServingGeometry
     std::uint32_t most_chunk_rows = 0;  ///< Rows of a prompt chunk, a power of two.
     std::uint32_t most_steps = 0;       ///< Of a window.
     std::uint32_t vocabulary = 0;
+    bool reuses_prefixes = false;       ///< Pages of finished prompts stay until the pool needs them.
     GPUServingPages pages;              ///< What a frame holds.
+    std::size_t state_bytes = 0;        ///< Recurrent state of one seat; zero for a model without it.
+    std::uint32_t state_spans = 0;      ///< Places it is spread over.
+    bool records_logits = false;        ///< Diagnostic: keep the logits of each output until the report.
+    std::uint32_t checkpoints = 0;      ///< Saved recurrent states. Such a model reuses a prefix only where one was saved.
 
     /** @return Why no session can have this geometry, or empty. */
     [[nodiscard]] std::string refusal() const;
     /** @return Bytes of the frames, and of all other memory of the session on the device. */
     [[nodiscard]] std::size_t frameBytes() const;
     [[nodiscard]] std::size_t controlBytes() const;
+    [[nodiscard]] std::size_t checkpointBytes() const { return checkpoints * state_bytes; }
     /**
      * @brief Set @c frames to the pages that fit into @p bytes together with everything else of the session.
      * @param most_frames More are of no use.
      * @return False if not even one request with a full context fits.
      */
     [[nodiscard]] bool fit(std::size_t bytes, std::size_t most_frames);
+    /** @return Chains of the prefix index: a power of two, about one for each page; zero without reuse. */
+    [[nodiscard]] std::uint32_t buckets() const;
     /** @return Pages of a request with a full context. */
     [[nodiscard]] std::uint32_t pagesPerRequest() const { return page_rows ? (context + page_rows - 1u) / page_rows : 0u; }
 

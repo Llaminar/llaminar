@@ -162,7 +162,7 @@ TEST_P(Test__CUDASeatStatesMerged, RecurrenceOverMergedRows)
     merged.write(normal(merged.count)); alpha.write(normal(alpha.count)); beta.write(normal(beta.count)); a_log.write(normal(kHeads, 0.2f)); bias.write(normal(kHeads, 0.2f));
     for (const auto layout : {GDNRecurrenceStateLayout::KeyMajorValueContiguous, GDNRecurrenceStateLayout::ValueMajorKeyContiguous})
         compare([&](int requests, std::size_t first, float *output, float *states) {
-            return gdn::launchCUDAMergedRecurrence({.rows = DeviceRequestRowRanges::fullyActiveRequests(requests, 1), .key_heads = kHeads, .value_heads = kHeads,
+            return gdn::launchCUDAMergedRecurrence({.rows = DeviceRequestRowRanges::fullyActiveRequests(requests, s.rows), .key_heads = kHeads, .value_heads = kHeads,
                 .key_width = kKey, .value_width = kValue, .global_value_offset = 0, .use_qk_l2norm = true, .merged = merged.device + first * kWidth,
                 .alpha = alpha.device + first * kHeads, .beta_raw = beta.device + first * kHeads, .A_log = a_log.device, .dt_bias = bias.device, .output = output,
                 .initial_state = states, .updated_state = states, .snapshots = nullptr, .snapshot_stride_floats = 0, .max_snapshot_rows = 0,
@@ -170,8 +170,32 @@ TEST_P(Test__CUDASeatStatesMerged, RecurrenceOverMergedRows)
         }, std::size_t(kHeads) * kValue, std::size_t(kHeads) * kKey * kValue);
 }
 
+/** @brief A few tokens at once give the outputs and the state of the same tokens one after another. */
+TEST_P(Test__CUDASeatStatesMerged, RowsOfAPieceAreThoseOfSingleTokens)
+{
+    const std::size_t value = std::size_t(kHeads) * kValue, state = value * kKey;
+    Floats merged(std::size_t(rows) * kWidth), alpha(std::size_t(rows) * kHeads), beta(alpha.count), a_log(kHeads), bias(kHeads);
+    merged.write(normal(merged.count)); alpha.write(normal(alpha.count)); beta.write(normal(beta.count)); a_log.write(normal(kHeads, 0.2f)); bias.write(normal(kHeads, 0.2f));
+    const auto start = normal(state);
+    Floats together(rows * value), single(rows * value), a(state), b(state);
+    a.write(start); b.write(start);
+    const auto run = [&](std::size_t first, int count, float *output, float *states) {
+        return gdn::launchCUDAMergedRecurrence({.rows = DeviceRequestRowRanges::fullyActiveRequests(1, count), .key_heads = kHeads, .value_heads = kHeads,
+            .key_width = kKey, .value_width = kValue, .global_value_offset = 0, .use_qk_l2norm = true, .merged = merged.device + first * kWidth,
+            .alpha = alpha.device + first * kHeads, .beta_raw = beta.device + first * kHeads, .A_log = a_log.device, .dt_bias = bias.device,
+            .output = output + first * value, .initial_state = states, .updated_state = states, .snapshots = nullptr, .snapshot_stride_floats = 0,
+            .max_snapshot_rows = 0, .recurrence_layout = GDNRecurrenceStateLayout::KeyMajorValueContiguous}, stream);
+    };
+    ASSERT_TRUE(run(0, s.rows, together.device, a.device));
+    for (int row = 0; row < s.rows; ++row) ASSERT_TRUE(run(row, 1, single.device, b.device));
+    check(cudaStreamSynchronize(stream));
+    EXPECT_TRUE(same(together.read(0, s.rows * value), single.read(0, s.rows * value)));
+    EXPECT_TRUE(same(a.read(0, state), b.read(0, state)));
+}
+
 const std::vector<Shape> kDecode{{1, 1}, {2, 1}, {3, 1}, {5, 1}, {7, 1}}, kPieces{{1, 2}, {1, 4}, {1, 8}, {1, 16}, {1, 64}, {1, 512}};
 INSTANTIATE_TEST_SUITE_P(Tokens, Test__CUDASeatStates, testing::ValuesIn(kDecode), nameOf);
 INSTANTIATE_TEST_SUITE_P(Chunks, Test__CUDASeatStates, testing::ValuesIn(kPieces), nameOf);
 INSTANTIATE_TEST_SUITE_P(Tokens, Test__CUDASeatStatesMerged, testing::ValuesIn(kDecode), nameOf);
+INSTANTIATE_TEST_SUITE_P(Pieces, Test__CUDASeatStatesMerged, testing::Values(Shape{1, 2}, Shape{1, 4}, Shape{1, 8}, Shape{1, 16}, Shape{3, 4}), nameOf);
 } // namespace

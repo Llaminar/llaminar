@@ -23,11 +23,11 @@ both through one interface (`IServingSession`).
 | # | Case | Path today |
 |---|---|---|
 | 1, 2 | `serve` on one CPU participant: every model. Every KV codec, MTP on or off, prefix cache on or off, image prompts | **New** |
-| 3 | `serve` on CUDA or ROCm | Old |
+| 3 | `serve` on CUDA or ROCm | One CUDA GPU with the whole model, Qwen3.5-MoE without MTP: **New**, without images and without RAM and disk below the GPU. Otherwise old. Dense Qwen2, Qwen3 and Qwen3.5 have the code for the pool, but start on neither path while the kernel limit per layer stands: decode has 462 kernels for Qwen2.5-0.5B (224 allowed) and 558 for Qwen3.5-4B (288 allowed) |
 | 4 | `serve` with more than one participant in a rank (TP, PP), or with an ExpertOverlay plan | Old |
 | 5 | `serve` with more than one MPI rank | CPU ranks: **New** for attention and hybrid models. Tensor parallelism with MTP and the disk tier, pipeline stages without them. Routed experts, models with their own state, several stages on one rank, a stage without attention layers: old. Image prompts: refused, also on the old path |
-| 6 | `oneshot`, single-shot and interactive chat | One CPU participant, and the ranks of case 5: **New**. Elsewhere `SingleRequestSession` |
-| 7 | `benchmark` | One CPU participant, and the ranks of case 5: **New** (`BenchmarkSession`). Elsewhere the scalar runner calls and the fixed-group batch calls, with ring KV |
+| 6 | `oneshot`, single-shot and interactive chat | One CPU participant, the GPU of case 3, and the ranks of case 5: **New**. Elsewhere `SingleRequestSession` |
+| 7 | `benchmark` | One CPU participant, the GPU of case 3, and the ranks of case 5: **New** (`BenchmarkSession`). Elsewhere the scalar runner calls and the fixed-group batch calls, with ring KV |
 
 Target for every row: the new system, and the other paths deleted (design
 §1.1, §1.2).
@@ -110,7 +110,7 @@ Rules for every step:
 | 2 | The pool correct on a real model, case 1 complete | Done but for the runs and gaps named in §1 |
 | 3 | Every CPU codec on the pool | Done, except the fixed arithmetic order below |
 | 4 | Hybrid, MTP and MoE state on the new system (CPU); case 2 | Done |
-| 5 | The pool on CUDA and ROCm | **In work.** 5.0 passes on both vendors and the page layout is final; the kernels are next |
+| 5 | The pool on CUDA and ROCm | **In work.** One CUDA GPU serves several requests from the pool. Next: RAM and disk below it, then MTP and the remaining models. ROCm has the page layout and its proof |
 | 6 | More than one participant, rank and host | Done for tensor parallelism and pipeline stages on CPU ranks; the rest is open |
 | 7 | `oneshot`, chat and `benchmark` on the session; response custody | Done where `serve` has a pool; the rest with steps 5 and 6 |
 | 8 | Cutover: §3 emptied, defaults switched | Not started |
@@ -212,17 +212,21 @@ few for the controller and the append of the pool, so more fusions come first.
 requests are answered, three greedy answers are equal, and four requests at once
 equal their runs alone.
 
-| Clients | Tokens/s | Median time to first token |
-|---|---|---|
-| 1 | 175 | 0.13 s |
-| 2 | 181 | 0.79 s |
-| 4 | 181 | 2.19 s |
-| 8 | 169 | 5.37 s |
+Speed, measured again on the same day with prompts that begin with a unique text, so that
+no prefix is cached (the server reports none). The first table here was wrong: 46 of its 59
+requests were answered from prefixes that an earlier server had left on disk. "Repeated"
+sends the same prompts a second time; the ring then has them in its cache.
 
-A prompt of 2,417 tokens takes 1.24 s to its first token.
+| Clients | Tokens/s, new prompts | Median time to first token | Tokens/s, repeated |
+|---|---|---|---|
+| 1 | 163 | 0.15 s | 176 |
+| 2 | 167 | 0.85 s | 180 |
+| 4 | 168 | 2.36 s | 183 |
+| 8 | 169 | 5.38 s | 183 |
 
-With the INT8 rows and default settings the same prompts give the same text, at 177,
-180, 175 and 179 tokens/s for 1, 2, 4 and 8 clients.
+These are means of two rounds with the INT8 rows and default settings, the fastest state of
+the old path. `517ba2b41` itself with its buckets gives 160 tokens/s for 1 and 2 clients,
+and 0.17 s to the first token. With the INT8 rows the same prompts give the same text.
 The complete logits have the same bytes as at `517ba2b41`: 52 rows of 248,320 values,
 from four prompts of 256, 448, 700 and 1,500 generated token ids with 12 forced decode
 steps each, with the restricted and with the default buckets. That covers the INT8 rows.
@@ -238,7 +242,9 @@ and 21 with the table of the wrong codebook. At `19660f5e5` the 35B answers JSON
 default settings and gives the texts of the baseline.
 
 On ARM64 the complete Unit suite (1,194) and the complete device-free preflight (2,629)
-pass at `20cb93f3e`.
+pass at `20cb93f3e`. So do all 129 runs of real and generated CPU models, restart and
+pressure included. The server E2E suite gives 44, 44 and 43 of 44 checks, the last with
+the known `auto_sse`.
 
 **Kernels over pages** (`src/v2/kernels/cuda/paged`): append, decode in two kernels
 and prefill in one, for `fp32`, `fp16`, `bf16`, both forms of `q8_1`, `tq4` and `tq`.
@@ -261,22 +267,64 @@ faster from 4,096 keys on. What counts is the comparison of whole requests.
 
 **First serving from the GPU pool.** Qwen3.5-35B-A3B UD-IQ2_XXS answers from pages, with
 one graph per server: 985 kernels in the largest step with `--parallel 1` and 996 with 4,
-captured in 0.5 s. Two, three and four requests at once give the texts that they give
-alone, and `--parallel 4` gives those of `--parallel 1`. Against the ring, four of five
+captured in 0.5 s. Sixteen requests with prompts of 30 to 1,428 tokens, greedy and
+sampled, half of them with a common start, give the same texts alone, repeated from a reused
+prefix, with 2, 4 and 8 at once, and with 8 at once after a restart with nothing cached.
+Against the ring, four of five
 greedy answers of 64 tokens are equal and one differs after 200 characters: attention
-sums in another order (decision 53). The KLD against `fp32` is not measured yet. Same
-prompts and build type as the baseline, `--parallel 4`:
+sums in another order (decision 53). The KLD against `fp32` is not measured yet. The same
+prompts and rounds as the baseline above, in turn with it, `--parallel 8`:
 
-| Clients | Tokens/s | Before | Median time to first token | Before |
-|---|---|---|---|---|
-| 1 | 145 | 175 | 0.20 s | 0.13 s |
-| 2 | 182 | 181 | 0.38 s | 0.79 s |
-| 4 | 246 | 181 | 0.72 s | 2.19 s |
-| 8 | 251 | 169 | 2.63 s | 5.37 s |
+| Clients | Tokens/s, new prompts | Ring | Median time to first token | Ring | Tokens/s, repeated | Ring |
+|---|---|---|---|---|---|---|
+| 1 | 164 | 163 | 0.10 s | 0.15 s | 165 | 176 |
+| 2 | 239 | 167 | 0.16 s | 0.85 s | 241 | 180 |
+| 4 | 304 | 168 | 0.34 s | 2.36 s | 335 | 183 |
+| 8 | 417 | 169 | 0.59 s | 5.38 s | 415 | 183 |
 
-One client is slower than before. That has to change before the goal is met. On this path
-MTP, images, the RAM and disk tiers, and prefixes of finished prompts are missing;
-servers with `--mtp` and models without serving bodies keep the ring.
+Time for a new prompt and one token, after this comparison, with one client. The router of a
+prompt piece computed eight tokens one after another in each block and took 0.55 ms per
+layer for any number of rows; it now takes 0.11 ms up to 82 rows and 0.29 ms for 512, with
+the same bytes. The ring had cached 64 and 192 tokens of its last two prompts:
+
+| Prompt tokens | Pool | Ring |
+|---|---|---|
+| 12 | 22 ms | 56 ms |
+| 41 | 62 ms | 65 ms |
+| 101 | 101 ms | 130 ms |
+| 231 | 126 ms | 158 ms |
+| 461 | 134 ms | 191 ms |
+
+What a client sees, streamed, greedy, FP16 KV, no prompt reused, two runs of each server; for
+the ring the better one, with an empty disk cache. Median and worst time to the first text:
+
+| Clients | Prompt tokens | Pool | Ring |
+|---|---|---|---|
+| 1 | 23 | 59, 62 ms | 78, 79 ms |
+| 1 | 83 | 103, 103 ms | 169, 176 ms |
+| 1 | 255 | 237, 242 ms | 287, 292 ms |
+| 1 | 511 | 331, 356 ms | 403, 409 ms |
+| 8 | about 25 to 550 | 1.21, 1.40 s | 6.74, 7.36 s |
+
+With 8 clients and these mixed prompts one request of 128 tokens runs at 42 tokens/s from
+start to end, the slowest at 38; on the ring 17 and 16. The first text on the pool comes with
+the first window of 8 steps; how long that window should be is still to be measured.
+
+State of the conditions from the review:
+
+- Grid updates in a `SWITCH` inside a `WHILE`: proved (`CUDADeviceCases`, `CUDALiveSummaries`).
+- Bodies for 2 to 8 requests give the bytes of the body for one: all logits of a generated
+  Qwen3.5-MoE with the real graph (`ContinuousBatchingCUDA`), and the texts of the 35B model.
+- Each request alone equals the request in company: the same tests, and 16 requests on the 35B
+  model, new, reused, and after a restart.
+- A prompt is cut by the request only: replay tests of the step rules.
+- The memory of the session and an estimate for its graphs are part of the plan that is admitted
+  before the server is ready. The estimate is not compared with the driver yet.
+- Startup: 0.85 s to capture all bodies for 8 requests and chunks of 512.
+
+One client with a repeated short prompt is still slower: these prompts are shorter than a
+page, and only full pages are reused so far. On this path MTP, images, and the RAM and disk
+tiers are missing; servers with `--mtp` and models without serving bodies keep the ring.
 
 **The captured serving step** (agreed with the Mac session). One body
 is captured for each exact number of rows: decode for 1 to N requests, prefill for
@@ -301,12 +349,25 @@ with the code.
   classes of attention units multiply to about 82 graphs for 16 requests instead of 40;
   that is decided with a number from an AMD machine.
 
-**CUDA preflight on this host** (one RTX 3090, WSL2) at `9a6b9af28`: 576 of 843 pass.
-Of the others, 144 found no group of GPUs on one NUMA node, 65 failed in a test helper
-that counted unused RAM only, 41 say that they need two GPUs, one needs `sm_90`, one
-found the NUMA node of the GPU unknown, and one refused a device that is absent. 14
-are not explained, 8 of them in code this PR changes. The helper and the NUMA
-node are fixed since; the affected tests have not run again yet.
+**Complete suites on this host** (one RTX 3090, WSL2, x86 with AVX-512), at the commit that
+adds this line except for the wait of the serving window, which was then rewritten and tested
+again: of the 1,191 Unit tests one failed, the policy that found that wait. The CUDA preflight
+passes 672 of 858 tests; at `9a6b9af28` it was 576 of 843. No test that passed then fails now.
+The other 186:
+
+| Tests | Reason |
+|---|---|
+| 131 | They need a group of GPUs on one NUMA node; there is one GPU. |
+| 44 | They need a second GPU, by their own check or because they build `CUDA:1`. One of them is skipped because it copies between two GPUs. |
+| 1 | It needs `sm_90`. |
+| 10 | Not explained yet, and the same as at `9a6b9af28`: `GPURamPrefixArena_CUDA`, `MappedTransferProgressEpoch` and `CUDA_MoEOverlayPrefixRestoreArrivalBOM` reach their time limit; `CUDAGraphCapture`, `CUDACountedCanonicalReturnReplay` and three `CanonicalRouteTicketAckRace_CUDA` tests do not see on the host, in time, what a running graph writes; `CUDA_MoEArrivalNativeGraphPool` and `CachedGraphReplayExecution_CUDA` fail in the same check of a native graph pool. |
+
+The planning tests among them pass since a GPU without a NUMA entry gets the only node of its
+host (`7253ee387`).
+
+A test fault on `gfx1151`, low priority: `V2_Integration_ROCm_MoELiveArrivalGridStride`
+computes the slots of one resident wave from the thread limit and gets 167, but the kernel
+has 8 blocks per compute unit there, 320 in all. It should ask for the real occupancy.
 
 ROCm code compiles
 for `gfx906` and `gfx1100` under the spill guard (`f66333e54`, on a laptop with
@@ -316,6 +377,15 @@ needs one line in the RCCL patches, which is not in the repository; with it
 Qwen2.5-0.5B stops there at startup: its prefill graph has 559 kernels, and the
 budget for 24 layers is 224. No server of this branch has answered a request on an
 AMD GPU yet.
+
+At `20cb93f3e` the same laptop compiles `llaminar2` and the native GEMM test for `gfx1151`
+without spills; the shipping architectures were not built there. The Q6_K fix
+`0e8713910` passes `V2_Integration_ROCm_Q6KPrefillLiveRows` on it. Qwen3.5-35B-A3B gets past
+that stage and stops at the hard limit: one prefill graph has 1,457 kernels, 1,024 are allowed.
+760 of them are 19 kernels of the MoE part that run once per layer. The Mac session estimates
+from the names that the fusions CUDA has by now save about 450: routes into one kernel (200),
+its bookkeeping (80), router (80), and INT8 rows written by norms and gates (90). That
+would leave 1,007, for a prompt bucket that is not known.
 
 Done when case 3 meets design §15 on both vendors, including all shipping
 architectures under the spill guard.

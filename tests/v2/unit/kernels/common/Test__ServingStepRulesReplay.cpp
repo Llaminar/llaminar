@@ -5,6 +5,7 @@
  * The next token of the toy model is a hash of all tokens in the pages of a request. A wrong page, position,
  * order or commit therefore changes the output. Every request must give the tokens that it gives alone.
  */
+#include "execution/serving/PooledRecurrentCheckpoints.h"
 #include "kernels/common/ServingStepRules.h"
 
 #include <gtest/gtest.h>
@@ -43,6 +44,7 @@ public:
             seats, kContext, kMostRows};
     }
     State state{};
+    bool recurrent = false; ///< The model has state besides its pages.
     std::optional<std::uint32_t> start(std::uint64_t id, const Request &r, std::uint32_t permitted)
     {
         for (std::uint32_t seat = 0; seat < state.seat_count; ++seat)
@@ -76,6 +78,7 @@ public:
                 for (std::uint32_t i = 0; i < window.step.copies; ++i)
                     for (std::uint32_t r = 0; r < window.step.copy[i].rows; ++r) row(window.step.copy[i].to, r) = row(window.step.copy[i].from, r);
             if (!window.rows) break;
+            if (opens && window.step.restore) recurrent_[window.step.prompt.seat] = saved_.at(window.step.restore - 1);
             worked = true;
             EXPECT_LT(window.body, bodyCount(state.seat_count, state.most_chunk_rows));
             std::vector<std::int32_t> sampled;
@@ -87,6 +90,7 @@ public:
                 sampled.push_back(forward({window.seat[0], window.position[0], window.rows}));
             }
             after(state, window, sampled.data());
+            if (!window.in_step && window.step.save) saved_[window.step.save - 1] = recurrent_[window.step.prompt.seat];
         }
         step = window.step;
         return worked;
@@ -104,7 +108,11 @@ private:
     {
         for (std::uint32_t p = c.position; p < c.position + c.rows; ++p)
             row(entryOf(state.pages, c.seat, p / kPageRows).index(), p % kPageRows) = tokenAt(state, c.seat, p);
-        std::uint32_t hash = 17;
+        // Recurrent state sees each token once, in order; its place is the seat.
+        std::uint32_t &state_of = recurrent_[c.seat];
+        if (!c.position) state_of = 5;
+        for (std::uint32_t p = c.position; p < c.position + c.rows; ++p) state_of = state_of * 33 + static_cast<std::uint32_t>(tokenAt(state, c.seat, p));
+        std::uint32_t hash = recurrent ? state_of : 17;
         for (std::uint32_t p = 0; p < c.position + c.rows; ++p)
             hash = hash * 31 + static_cast<std::uint32_t>(row(entryOf(state.pages, c.seat, p / kPageRows).index(), p % kPageRows));
         return static_cast<std::int32_t>(hash % 97);
@@ -116,11 +124,13 @@ private:
     std::vector<PageEntry> table_;
     std::vector<std::int32_t> bytes_;
     std::uint32_t order_ = 0;
+    std::map<std::uint32_t, std::uint32_t> recurrent_, saved_; ///< By seat, and by checkpoint slot.
 };
 
-Result alone(const Request &request)
+Result alone(const Request &request, bool recurrent = false)
 {
     ToySession session(1, kContext / kPageRows);
+    session.recurrent = recurrent;
     session.start(1, request, ~0u);
     while (session.run()) {}
     return session.result(0);
@@ -325,5 +335,198 @@ TEST(Test__ServingStepRulesReplay, AFullContextEndsWithItsLength)
     while (session.run()) {}
     EXPECT_EQ(session.state.seats[0].finish, Finish::Length);
     EXPECT_EQ(session.state.seats[0].outputs(), 3u) << "two outputs are fed again, the third needs no row";
+}
+
+/** @brief A session whose requests can start with pages of others. */
+class ReusingSession : public ToySession
+{
+public:
+    /** @param slots Checkpoints of recurrent state; zero for a model without it. */
+    ReusingSession(std::uint32_t seats, std::uint32_t frames, std::uint32_t slots = 0)
+        : ToySession(seats, frames, 7), kept_(frames), known_(frames * kPageRows), buckets_(16), slots_(slots), keys_(seats * kContext / kPageRows)
+    {
+        recurrent = slots != 0;
+        state.prefixes = {kept_.data(), known_.data(), buckets_.data(), 16u, 0u, 0u, slots_.data(), slots, recurrent};
+        state.page_keys = keys_.data();
+    }
+    std::optional<std::uint32_t> admitWith(std::uint64_t id, const Request &r, std::uint64_t domain, std::uint64_t hash_mask = ~0ull)
+    {
+        const auto seat = start(id, r, ~0u);
+        if (!seat) return seat;
+        state.seats[*seat].domain = domain;
+        std::uint64_t key = domain;
+        for (std::uint32_t page = 0; (page + 1) * kPageRows <= r.prompt.size(); ++page)
+            keys_[*seat * kContext / kPageRows + page] = (key = pageKey(key, &r.prompt[page * kPageRows], kPageRows)) & hash_mask;
+        return seat;
+    }
+    /** @brief Count everything again and compare it with the counters. */
+    void expectConsistent()
+    {
+        std::vector<std::uint32_t> holders(state.pages.frame_count);
+        for (std::uint32_t seat = 0; seat < state.seat_count; ++seat)
+            for (std::uint32_t page = 0; page < pagesFor(state.pages, state.pages.rows[seat]); ++page) ++holders[entryOf(state.pages, seat, page).index()];
+        std::uint32_t kept = 0, idle = 0, free = 0;
+        std::vector<std::uint32_t> children(state.pages.frame_count);
+        for (std::uint32_t frame = 0; frame < state.pages.frame_count; ++frame)
+        {
+            const auto &f = state.pages.frames[frame];
+            ASSERT_EQ(f.assigned ? f.holders : 0u, holders[frame] + f.kept) << "holders of frame " << frame;
+            kept += f.kept;
+            idle += f.kept && f.holders == 1u;
+            free += !f.assigned;
+            if (f.kept && kept_[frame].parent)
+            {
+                const std::uint32_t parent = kept_[frame].parent - 1u;
+                ++children[parent];
+                ASSERT_TRUE(state.pages.frames[parent].kept);
+                ASSERT_GE(state.pages.frames[parent].holders, f.holders) << "who holds a kept page holds the pages before it";
+            }
+        }
+        for (std::uint32_t frame = 0; frame < state.pages.frame_count; ++frame) ASSERT_EQ(kept_[frame].children, children[frame]);
+        for (std::uint32_t slot = 0; slot < slots_.size(); ++slot)
+            if (slots_[slot]) { ASSERT_EQ(kept_[slots_[slot] - 1].checkpoint, slot + 1); ASSERT_TRUE(state.pages.frames[slots_[slot] - 1].kept); }
+        ASSERT_EQ(state.prefixes.kept, kept);
+        ASSERT_EQ(state.pages.idle, idle);
+        ASSERT_EQ(state.pages.free_count, free);
+        ASSERT_EQ(state.pages.refused, 0u);
+    }
+
+private:
+    std::vector<KeptPage> kept_;
+    std::vector<std::int32_t> known_;
+    std::vector<std::uint32_t> buckets_, slots_;
+    std::vector<std::uint64_t> keys_;
+};
+
+TEST(Test__ServingStepRulesReplay, ReusedPrefixesGiveTheTokensOfAColdPrompt)
+{
+    // A mask of 3 makes nearly all keys collide. With slots the model has recurrent state.
+    for (const auto &[mask, slots] : {std::pair{~0ull, 0u}, {3ull, 0u}, {~0ull, 6u}, {~0ull, 1u}})
+    {
+        std::mt19937 random(31);
+        std::vector<std::vector<std::int32_t>> common(5);
+        for (auto &c : common) for (int i = 0; i < 100; ++i) c.push_back(random() % 97);
+        for (int i = 0; i < 40; ++i) common[1][i] = common[0][i]; // Two trees with one root.
+        ReusingSession session(4, 24, slots);
+        std::map<std::uint64_t, Request> all;
+        std::map<std::uint32_t, std::uint64_t> running;
+        std::uint64_t id = 0, cached = 0, prompts = 0;
+        for (int turn = 0; turn < 4000; ++turn)
+        {
+            if (random() % 3 == 0)
+            {
+                Request r;
+                const auto &c = common[random() % common.size()];
+                r.prompt.assign(c.begin(), c.begin() + 1 + random() % c.size());
+                for (int n = random() % 20; n; --n) r.prompt.push_back(random() % 97);
+                r.max_output = 1 + random() % 30;
+                if (const auto seat = session.admitWith(id + 1, r, 9, mask)) { all[++id] = r; running[*seat] = id; }
+            }
+            session.run(1 + random() % 3);
+            ASSERT_NO_FATAL_FAILURE(session.expectConsistent()) << "turn " << turn;
+            for (auto it = running.begin(); it != running.end();)
+            {
+                if (session.state.seats[it->first].phase != Phase::Finished) { ++it; continue; }
+                const auto result = session.result(it->first);
+                ASSERT_EQ(result, alone(all[it->second], slots != 0)) << "request " << it->second << " with " << slots << " slots";
+                cached += session.state.seats[it->first].cached_tokens;
+                prompts += all[it->second].prompt.size();
+                ASSERT_TRUE(release(session.state, it->first, it->second));
+                it = running.erase(it);
+            }
+        }
+        EXPECT_GT(id, 300u);
+        // Random cuts of common texts seldom end at the same page, which recurrent state needs.
+        EXPECT_GT(cached * (slots ? 40 : 4), prompts) << cached << " of " << prompts << " prompt tokens came from the index";
+    }
+}
+
+TEST(Test__ServingStepRulesReplay, OnlyTheSameTokensInTheSameDomainShareAPage)
+{
+    ReusingSession session(1, 20);
+    auto cachedOf = [&, id = std::uint64_t{0}](std::vector<std::int32_t> prompt, std::uint64_t domain, std::uint64_t mask = ~0ull) mutable {
+        EXPECT_TRUE(session.admitWith(++id, {prompt, 1, {}}, domain, mask));
+        while (session.run()) {}
+        const auto cached = session.state.seats[0].cached_tokens;
+        EXPECT_TRUE(release(session.state, 0, id));
+        session.expectConsistent();
+        return cached;
+    };
+    std::vector<std::int32_t> prompt(50, 3);
+    EXPECT_EQ(cachedOf(prompt, 1), 0u);
+    EXPECT_EQ(cachedOf(prompt, 1), 48u) << "three full pages";
+    EXPECT_EQ(cachedOf(prompt, 2), 0u) << "another trust domain";
+    prompt[20] = 4;
+    EXPECT_EQ(cachedOf(prompt, 1), 16u) << "the second page differs";
+    prompt.resize(48);
+    EXPECT_EQ(cachedOf(prompt, 1), 32u) << "one token has to be computed for the first output";
+    // Equal keys for everything: the tokens decide.
+    std::vector<std::int32_t> other(50, 5);
+    EXPECT_EQ(cachedOf(other, 7, 0), 0u);
+    other[0] = 6;
+    EXPECT_EQ(cachedOf(other, 7, 0), 0u);
+}
+
+TEST(Test__ServingStepRulesReplay, RecurrentStateIsReusedOnlyWhereItWasSaved)
+{
+    ReusingSession session(1, 40, 2);
+    std::uint64_t id = 0;
+    const auto play = [&](std::vector<std::int32_t> prompt) {
+        const Request r{prompt, 5, {}};
+        EXPECT_TRUE(session.admitWith(++id, r, 1));
+        while (session.run()) {}
+        EXPECT_EQ(session.result(0), alone(r, true));
+        const auto cached = session.state.seats[0].cached_tokens;
+        EXPECT_TRUE(release(session.state, 0, id));
+        session.expectConsistent();
+        return cached;
+    };
+    std::vector<std::int32_t> prompt(70, 3), shorter(prompt.begin(), prompt.begin() + 50), longer = prompt;
+    longer.resize(100, 8);
+    EXPECT_EQ(play(prompt), 0u);
+    EXPECT_EQ(play(prompt), 64u);
+    EXPECT_EQ(play(shorter), 0u) << "its pages are there, but the state was saved after 64 tokens only";
+    EXPECT_EQ(play(shorter), 48u);
+    EXPECT_EQ(play(longer), 64u) << "a longer prompt starts at the last saved state";
+    EXPECT_EQ(play(shorter), 0u) << "two slots: the state used longest ago is gone, its pages are not enough";
+}
+
+TEST(Test__ServingStepRulesReplay, StatesAreSavedWhereTheCPUPoolSavesThem)
+{
+    for (const int page : {16, 48, 64, 256})
+        for (const int prompt : {1, 16, 17, 100, 4096, 4097, 5000, 8192, 8193, 40000, 65537})
+        {
+            State s{};
+            Seat seat{};
+            seat.prompt_tokens = prompt;
+            s.seats = &seat;
+            s.pages.page_rows = page;
+            s.prefixes.buckets = 1;
+            s.prefixes.needs_checkpoint = true;
+            std::vector<int> got;
+            for (std::uint32_t at = 0; (at = nextCheckpoint(s, 0, at));) got.push_back(static_cast<int>(at));
+            EXPECT_EQ(got, (llaminar2::PooledCheckpointPolicy{.page_tokens = page}.boundaries(prompt, 0))) << "page " << page << ", prompt " << prompt;
+        }
+}
+
+TEST(Test__ServingStepRulesReplay, PressureTakesTheOldestPrefixFromItsEnd)
+{
+    ReusingSession session(1, 12);
+    std::uint64_t id = 0;
+    const auto play = [&](std::int32_t token, std::uint32_t length) {
+        EXPECT_TRUE(session.admitWith(++id, {std::vector<std::int32_t>(length, token), 1, {}}, 1));
+        while (session.run()) {}
+        const auto cached = session.state.seats[0].cached_tokens;
+        EXPECT_TRUE(release(session.state, 0, id));
+        session.expectConsistent();
+        return cached;
+    };
+    play(1, 81); // Five full pages each.
+    play(2, 81);
+    EXPECT_EQ(session.state.pages.idle, 10u);
+    EXPECT_EQ(play(1, 81), 80u);
+    play(3, 81); // Needs six pages, two are free: four of the second prompt go.
+    EXPECT_EQ(play(1, 81), 80u) << "this one was used later";
+    EXPECT_EQ(play(2, 81), 16u) << "only its first page is left";
 }
 } // namespace

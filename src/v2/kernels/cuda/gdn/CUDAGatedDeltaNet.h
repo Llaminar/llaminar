@@ -1021,10 +1021,10 @@ namespace llaminar2
         bool recurrentStepOfSeats(
             const float *merged_qkv, const float *alpha, const float *beta_raw,
             const float *A_log, const float *dt_bias, float *output,
-            int requests, int n_k_heads, int n_heads, int d_k, int d_v,
+            int requests, int rows_per_request, int n_k_heads, int n_heads, int d_k, int d_v,
             int global_v_head_offset, bool use_qk_l2norm) override
         {
-            if (!SeatStateScope::seats() || !stream_ || requests <= 0 || verifier_state_capture_)
+            if (!SeatStateScope::seats() || !stream_ || requests <= 0 || rows_per_request <= 0 || verifier_state_capture_)
             {
                 LOG_ERROR("[CUDAGatedDeltaNet] a step by seat needs its seat list, a stream and no verifier");
                 return false;
@@ -1034,7 +1034,7 @@ namespace llaminar2
             if (!ensureRequestStateBank(request_state_bank_capacity_, n_heads * d_k * d_v))
                 return false;
             return gdn::launchCUDAMergedRecurrence({
-                .rows = DeviceRequestRowRanges::fullyActiveRequests(requests, 1),
+                .rows = DeviceRequestRowRanges::fullyActiveRequests(requests, rows_per_request),
                 .key_heads = n_k_heads, .value_heads = n_heads, .key_width = d_k, .value_width = d_v,
                 .global_value_offset = global_v_head_offset, .use_qk_l2norm = use_qk_l2norm,
                 .merged = merged_qkv, .alpha = alpha, .beta_raw = beta_raw, .A_log = A_log, .dt_bias = dt_bias, .output = output,

@@ -156,16 +156,8 @@ namespace llaminar2
     ServingFinishReason ServingSession::decideRow(Row &row, const float *logits, ServingBatchEvent &event,
                                                   std::optional<int32_t> law_token)
     {
-        if (row.request.record_logit_digests)
-        {
-            // Byte-exact identity of the decision's inputs: any change of
-            // arithmetic by batch composition changes the digest.
-            std::uint64_t digest = 1469598103934665603ull;
-            const auto *bytes = reinterpret_cast<const unsigned char *>(logits);
-            for (std::size_t i = 0; i < static_cast<std::size_t>(vocab_) * sizeof(float); ++i)
-                digest = (digest ^ bytes[i]) * 1099511628211ull;
-            event.logit_digests.push_back(digest);
-        }
+        // Any change of arithmetic by batch composition changes the digest.
+        event.recordLogits(row.request, {logits, static_cast<std::size_t>(vocab_)});
         int32_t token = 0;
         bool sampled = false;
         if (!row.forced.empty())

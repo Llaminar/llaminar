@@ -57,7 +57,7 @@ struct FrameRecord
     std::uint32_t holders;  ///< Requests and kept prefixes that refer to the frame.
     std::uint32_t readers;  ///< Registered readers that outlive a step.
     std::uint32_t assigned; ///< The frame is not on the free list.
-    std::uint32_t reserved;
+    std::uint32_t kept;     ///< The prefix index is one of the holders.
 };
 
 /** @brief Device addresses and sizes of one page class. All arrays exist before capture. */
@@ -71,6 +71,8 @@ struct PagePool
     std::uint32_t free_count;
     std::uint32_t refused;      ///< Stale or malformed operations; none of them changed anything else.
     std::uint64_t next_serial;
+    std::uint32_t idle;         ///< Frames that only the prefix index holds. They can be freed at any time.
+    std::uint32_t reserved;
 };
 
 /** @brief A copy that has to run before the writer appends. */
@@ -97,9 +99,17 @@ SERVING_PAGE_RULE std::uint32_t assignFrame(PagePool &p)
     p.frames[frame] = {++p.next_serial, 1u, 0u, 1u, 0u};
     return frame;
 }
+SERVING_PAGE_RULE void addHolder(PagePool &p, std::uint32_t frame)
+{
+    FrameRecord &f = p.frames[frame];
+    if (f.kept && f.holders == 1u) --p.idle;
+    ++f.holders;
+}
 SERVING_PAGE_RULE void dropHolder(PagePool &p, std::uint32_t frame)
 {
-    --p.frames[frame].holders;
+    FrameRecord &f = p.frames[frame];
+    --f.holders;
+    if (f.kept && f.holders == 1u) ++p.idle;
     freeIfUnused(p, frame);
 }
 SERVING_PAGE_RULE FrameName nameOf(const PagePool &p, std::uint32_t frame) { return {p.frames[frame].serial, frame, 0u}; }
@@ -177,7 +187,7 @@ SERVING_PAGE_RULE bool attachPrefix(PagePool &p, std::uint32_t request, const Pa
     for (std::uint32_t page = 0; page < count; ++page)
     {
         entryOf(p, request, page) = pages[page];
-        ++p.frames[pages[page].index()].holders;
+        addHolder(p, pages[page].index());
     }
     p.rows[request] = rows;
     return true;

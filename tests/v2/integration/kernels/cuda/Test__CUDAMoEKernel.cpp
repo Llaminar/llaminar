@@ -21027,6 +21027,7 @@ TEST_F(Test__CUDAMoEKernel, PrefillRouterEqualsSeparateLogitsAndTopK)
         GTEST_SKIP() << "No CUDA device available";
     struct Shape { int rows, width, experts, top_k; bool normalize; };
     for (const Shape c : {Shape{2, 64, 16, 1, true}, {7, 100, 60, 8, false}, {8, 128, 64, 8, true}, {33, 2048, 256, 8, true},
+                          {149, 2048, 256, 8, true}, {161, 96, 300, 4, false}, {300, 2048, 256, 8, true},
                           {512, 2048, 256, 8, true}, {509, 2560, 512, 10, false}, {64, 256, 1000, 8, true}})
     {
         SCOPED_TRACE("rows=" + std::to_string(c.rows) + " width=" + std::to_string(c.width) +

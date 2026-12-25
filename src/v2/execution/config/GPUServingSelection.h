@@ -43,11 +43,15 @@ inline std::string gpuServingRefusal(const GPUServingFacts &facts)
  */
 inline constexpr int kGPUServingWindowSteps = 8;
 
+/** Recurrent states that a GPU keeps at most. Saving one looks at all of them to find the one used longest ago. */
+inline constexpr std::size_t kMostGPUServingCheckpoints = 64;
+
 /** @brief What the planner needs to size a pool on a GPU. */
 struct GPUServingRequest
 {
     int seats = 0;                    ///< Requests that run together.
     ServingGeometry geometry{};       ///< Page and prompt chunk.
     int window_steps = 0;             ///< Steps of one launch.
+    bool records_logits = false;      ///< Diagnostic: requests may ask for the logits behind their outputs.
 };
 } // namespace llaminar2

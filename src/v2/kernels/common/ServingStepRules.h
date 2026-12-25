@@ -16,7 +16,7 @@
  */
 #pragma once
 
-#include "kernels/common/ServingPageRules.h"
+#include "kernels/common/ServingPrefixRules.h"
 
 #include <cstdint>
 
@@ -45,6 +45,10 @@ struct Seat
     std::int32_t drawn;           ///< Phase::Ready: the first output.
     std::uint32_t counts_outputs; ///< Whether a penalty needs the number of each output token. Fixed at admission.
     std::uint32_t finds_repeats;  ///< Whether DRY looks at the outputs. Fixed at admission.
+    std::uint64_t domain;         ///< Requests share a prefix only inside one domain. Fixed at admission.
+    std::uint32_t cached_tokens;  ///< Tokens of the prompt that came from the prefix index.
+    std::uint32_t kept_entry;     ///< Index entry of the last page of the prompt that is kept, see kept_pages.
+    std::uint32_t kept_pages;     ///< Pages of the prompt that are in the index.
 
     SERVING_PAGE_RULE std::uint32_t outputs() const { return tokens - prompt_tokens; }
     SERVING_PAGE_RULE bool mayProduce() const { return outputs() < permitted || tokens < forced_until; }
@@ -65,6 +69,7 @@ struct Step
     std::uint32_t copies;                   ///< Page copies that run before any append.
     serving_pages::PageCopy copy[kMaxSeats + 1];
     std::uint32_t held;                     ///< Requests that had work but no free pages.
+    std::uint32_t restore, save;            ///< Checkpoint slot + 1 to copy to the prompt's seat before its first piece, and from it after the last.
     SERVING_PAGE_RULE bool works() const { return decode_rows || prompt.rows; }
 };
 
@@ -76,6 +81,8 @@ struct State
     std::uint32_t seat_count, context, most_chunk_rows;
     std::int32_t *penalty_history;          ///< seats x vocabulary, as sampling_math::TokenPenaltyHistory.
     std::uint32_t vocabulary;
+    serving_pages::PrefixIndex prefixes;    ///< Without buckets nothing is reused.
+    const std::uint64_t *page_keys;         ///< seats x pages of a request: the chained key of each full page of its prompt.
 };
 
 /** @return Places of a request in the token list. The last output of a full context is never fed, but it needs a place. */
@@ -121,7 +128,7 @@ SERVING_PAGE_RULE std::uint32_t releaseOf(State &s, std::uint32_t seat)
         const auto entry = serving_pages::entryOf(s.pages, seat, page);
         if (!entry.readable()) continue;
         const auto &frame = s.pages.frames[entry.index()];
-        frames += frame.holders == 1u && !frame.readers;
+        frames += frame.holders == 1u + frame.kept && !frame.readers; // A kept page can be freed when only the index holds it.
     }
     return frames;
 }
@@ -134,8 +141,9 @@ SERVING_PAGE_RULE std::uint32_t releaseOf(State &s, std::uint32_t seat)
  */
 SERVING_PAGE_RULE bool completes(State &s, std::uint32_t seat, std::uint32_t frames)
 {
-    if (frames > s.pages.free_count) return false;
-    std::uint32_t available = s.pages.free_count - frames, all = 0u, open = 0u;
+    const std::uint32_t usable = s.pages.free_count + s.pages.idle;
+    if (frames > usable) return false;
+    std::uint32_t available = usable - frames, all = 0u, open = 0u;
     std::uint32_t growth[kMaxSeats], release[kMaxSeats];
     const auto holds = [&](std::uint32_t i) {
         return s.seats[i].runs() && (i == seat || s.pages.rows[i]);
@@ -219,7 +227,8 @@ SERVING_PAGE_RULE bool takePages(State &s, Step &step, std::uint32_t seat, std::
 {
     const auto need = serving_pages::appendNeed(s.pages, seat, rows);
     serving_pages::PageCopy copy;
-    if ((need.frames && !completes(s, seat, need.frames)) || !serving_pages::grantAppend(s.pages, seat, rows, copy))
+    if ((need.frames && (!completes(s, seat, need.frames) || !serving_pages::reclaim(s.pages, s.prefixes, need.frames))) ||
+        !serving_pages::grantAppend(s.pages, seat, rows, copy))
     {
         ++step.held;
         return false;
@@ -228,10 +237,92 @@ SERVING_PAGE_RULE bool takePages(State &s, Step &step, std::uint32_t seat, std::
     return true;
 }
 
+SERVING_PAGE_RULE std::uint64_t pageKeyOf(const State &s, std::uint32_t seat, std::uint32_t page)
+{
+    return s.page_keys[static_cast<std::uint64_t>(seat) * s.pages.pages_per_request + page];
+}
+/**
+ * @brief Start a prompt with the longest usable prefix in the index. At least one token is left to compute: it gives the first output.
+ * @return Slot + 1 of the recurrent state to start with, or zero.
+ */
+SERVING_PAGE_RULE std::uint32_t attachPrefix(State &s, std::uint32_t seat)
+{
+    Seat &to = s.seats[seat];
+    if (!s.prefixes.buckets) return 0u;
+    ++s.prefixes.clock;
+    const auto pageAfter = [&](std::uint32_t entry, std::uint32_t page) {
+        return serving_pages::findPage(s.pages, s.prefixes, to.domain, entry, pageKeyOf(s, seat, page), &tokenAt(s, seat, page * s.pages.page_rows));
+    };
+    // First see how far the prefix is usable, then take it.
+    std::uint32_t usable = 0u, checkpoint = 0u, entry = serving_pages::kNoEntry;
+    for (std::uint32_t page = 0; (page + 1u) * s.pages.page_rows < to.prompt_tokens && (entry = pageAfter(entry, page)); ++page)
+    {
+        if (s.prefixes.needs_checkpoint && !s.prefixes.page[entry - 1u].checkpoint) continue;
+        usable = page + 1u;
+        checkpoint = s.prefixes.page[entry - 1u].checkpoint;
+    }
+    while (to.kept_pages < usable && (entry = pageAfter(to.kept_entry, to.kept_pages)) && serving_pages::attachPage(s.pages, s.prefixes, seat, entry))
+    {
+        to.kept_entry = entry;
+        to.cached_tokens = ++to.kept_pages * s.pages.page_rows;
+    }
+    if (checkpoint) s.prefixes.page[to.kept_entry - 1u].restored = s.prefixes.clock;
+    return checkpoint;
+}
+/** First boundary inside a long prompt at which recurrent state is saved; the others follow at doubling distance. */
+inline constexpr std::uint32_t kFirstFrontier = 4096;
+/**
+ * @return The first place after @p done rows at which the state of a prompt is saved, or zero.
+ *
+ * The last full page is where the next turn of a conversation starts. The frontiers serve prompts that share a long
+ * beginning and then differ. They are the boundaries of the CPU pool (PooledCheckpointPolicy).
+ */
+SERVING_PAGE_RULE std::uint32_t nextCheckpoint(const State &s, std::uint32_t seat, std::uint32_t done)
+{
+    if (!s.prefixes.buckets || !s.prefixes.needs_checkpoint) return 0u;
+    const std::uint32_t page = s.pages.page_rows, tail = (s.seats[seat].prompt_tokens - 1u) / page * page;
+    for (std::uint32_t frontier = (kFirstFrontier + page - 1u) / page * page; frontier < tail; frontier *= 2u)
+        if (frontier > done) return frontier;
+    return tail > done ? tail : 0u;
+}
+/** @brief Undo attachPrefix() for a request that has to wait. The index may have more or less when it is asked again. */
+SERVING_PAGE_RULE void detachPrefix(State &s, std::uint32_t seat)
+{
+    serving_pages::truncate(s.pages, seat, 0u);
+    s.seats[seat].cached_tokens = s.seats[seat].kept_entry = s.seats[seat].kept_pages = 0u;
+}
+/**
+ * @brief Put the full pages of a prompt into the index as soon as they are computed.
+ *
+ * If an equal page is there already, the request goes on with that one and gives its own back. So a request always
+ * holds every page before one of its kept pages.
+ */
+SERVING_PAGE_RULE void keepPrefix(State &s, std::uint32_t seat)
+{
+    Seat &to = s.seats[seat];
+    if (!s.prefixes.buckets) return;
+    const std::uint32_t rows = s.pages.rows[seat] < to.prompt_tokens ? s.pages.rows[seat] : to.prompt_tokens;
+    for (std::uint32_t page = to.kept_pages; (page + 1u) * s.pages.page_rows <= rows; ++page)
+    {
+        auto &place = serving_pages::entryOf(s.pages, seat, page);
+        const std::uint32_t own = place.index();
+        const std::uint32_t entry = serving_pages::keepPage(s.pages, s.prefixes, to.domain, to.kept_entry, pageKeyOf(s, seat, page), &tokenAt(s, seat, page * s.pages.page_rows), own);
+        if (!entry) return;
+        if (entry != own + 1u)
+        {
+            serving_pages::addHolder(s.pages, entry - 1u);
+            place = serving_pages::PageEntry::make(serving_pages::PagePlace::Resident, entry - 1u);
+            serving_pages::dropHolder(s.pages, own);
+        }
+        to.kept_entry = entry;
+        ++to.kept_pages;
+    }
+}
+
 /** @brief Choose the work of a step and take its pages. */
 SERVING_PAGE_RULE void plan(State &s, Step &step)
 {
-    step.decode_rows = step.copies = step.held = step.prompt_ends = 0u;
+    step.decode_rows = step.copies = step.held = step.prompt_ends = step.restore = step.save = 0u;
     step.prompt = {0u, 0u, 0u};
     InOrder running;
     for (std::uint32_t seat; (seat = running.next(s, Phase::Decode)) != s.seat_count;)
@@ -243,11 +334,20 @@ SERVING_PAGE_RULE void plan(State &s, Step &step)
     InOrder prompts;
     for (std::uint32_t seat; (seat = prompts.next(s, Phase::Prompt)) != s.seat_count;)
     {
+        const bool starts = !s.pages.rows[seat];
+        const std::uint32_t restore = starts ? attachPrefix(s, seat) : 0u;
         const std::uint32_t done = s.pages.rows[seat], left = s.seats[seat].prompt_tokens - done;
-        const std::uint32_t rows = left < s.most_chunk_rows ? left : s.most_chunk_rows;
+        // A chunk ends where the state is saved.
+        const std::uint32_t save = nextCheckpoint(s, seat, done), room = save ? save - done : left;
+        const std::uint32_t rows = room < s.most_chunk_rows ? room : s.most_chunk_rows;
         // Without pages it waits, and nobody passes it: requests start in their order.
-        if (!takePages(s, step, seat, rows)) return;
+        if (!takePages(s, step, seat, rows))
+        {
+            if (starts) detachPrefix(s, seat);
+            return;
+        }
         step.prompt = {seat, done, rows};
+        step.restore = restore;
         step.prompt_ends = rows == left;
         return;
     }
@@ -306,11 +406,20 @@ SERVING_PAGE_RULE bool force(State &s, std::uint32_t seat, std::uint64_t id, std
  * @param decoded One token for each decode row.
  * @param first_output The token after the prompt, if prompt_ends.
  */
-SERVING_PAGE_RULE void commit(State &s, const Step &step, const std::int32_t *decoded, std::int32_t first_output)
+SERVING_PAGE_RULE void commit(State &s, Step &step, const std::int32_t *decoded, std::int32_t first_output)
 {
     for (std::uint32_t i = 0; i < step.decode_rows; ++i)
         serving_pages::commitAppend(s.pages, step.decode_seat[i], 1u, step.copy[i]);
-    if (step.prompt.rows) serving_pages::commitAppend(s.pages, step.prompt.seat, step.prompt.rows, step.copy[step.decode_rows]);
+    if (step.prompt.rows)
+    {
+        serving_pages::commitAppend(s.pages, step.prompt.seat, step.prompt.rows, step.copy[step.decode_rows]);
+        const std::uint32_t seat = step.prompt.seat;
+        keepPrefix(s, seat);
+        const Seat &to = s.seats[seat];
+        const std::uint32_t rows = s.pages.rows[seat];
+        if (nextCheckpoint(s, seat, rows - 1u) == rows && to.kept_pages * s.pages.page_rows == rows)
+            step.save = serving_pages::takeCheckpoint(s.prefixes, to.kept_entry);
+    }
     for (std::uint32_t i = 0; i < step.decode_rows; ++i) addOutput(s, step.decode_seat[i], decoded[i]);
     if (step.prompt_ends) addOutput(s, step.prompt.seat, first_output);
 }

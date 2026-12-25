@@ -651,7 +651,7 @@ namespace llaminar2
     {
         // The rows of one prompt, or one row of each of several serving requests. The rows of an MTP verifier have a
         // device count, which the producers do not read.
-        const bool complete_rows = config_.serving_group_decode || (batch_size == 1 && !config_.usesMTPGroupedDecodeEquivalentRows());
+        const bool complete_rows = config_.servingDecodeRows() || (batch_size == 1 && !config_.usesMTPGroupedDecodeEquivalentRows());
         return device.is_cuda() && rows > 1 && complete_rows && width > 0 && width % 32 == 0 && !config_.usesResidualTrunk() &&
                activation && activation->native_type() == TensorType::FP32 && next_weights &&
                native_quantised_formats::forQuantType(tensorTypeName(next_weights->native_type())) != nullptr;

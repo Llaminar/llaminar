@@ -26,6 +26,7 @@ struct ServingWindowResult
 {
     std::vector<serving_step::Seat> seats;           ///< Every seat after the window.
     std::vector<std::vector<std::int32_t>> outputs;  ///< Of each seat, the outputs that this window added.
+    std::vector<std::vector<float>> logits;          ///< Of each seat, those behind its outputs one after another; empty unless recorded.
     std::uint32_t late = 0;                          ///< Commands that no longer fitted their seat.
 };
 
@@ -36,6 +37,9 @@ public:
     virtual ~IServingWindowDevice() = default;
     virtual int seats() const = 0;
     virtual int context() const = 0;
+    /** @return Whether a prompt can start with pages of earlier ones, and the tokens of a page. */
+    virtual bool reusesPrefixes() const = 0;
+    virtual int pageTokens() const = 0;
     /** @return Why this server cannot run the request, or empty. Asked before the request is accepted. */
     virtual std::string refuses(const ServingBatchRequest &request) const = 0;
     /** @brief Put prompt, sampling settings and empty states into a seat, ordered before the next window. */

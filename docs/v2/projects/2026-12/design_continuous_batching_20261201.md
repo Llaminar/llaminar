@@ -1073,6 +1073,7 @@ develop has none for the host boundary.
   requests, and pieces of a prompt of 2, 4 and so on rows up to the chunk size. A chunk
   runs as the largest pieces that fit. Where it is cut depends on where its computation
   starts and on its length, never on other requests. No body has padded rows.
+  Pieces of at most 16 rows run on the kernels for several decode rows.
 - On CUDA the bodies are the cases of one `SWITCH` in a `WHILE`, so the kernel limit
   counts the largest one. The kernels around a body give it its tokens, positions and
   attention work, draw with the settings of each request, and commit.
@@ -1084,10 +1085,43 @@ develop has none for the host boundary.
   request keeps it and waits; clients ask for output after they know that the prompt is
   ready. Outputs that a client chooses stand in the token list before the step and
   replace what is drawn.
+- When a prompt is complete, its full pages stay in the prefix index. The index has one
+  entry per frame: the tokens, the trust domain and the page before it, which a lookup
+  compares; hashes only find candidates. Kept pages count as free. When a request needs
+  one, the prefix used longest ago gives up its last page first.
+- A model with recurrent state can start a prompt only where a complete state was saved:
+  after the last full page, and at 4,096 rows and its doublings, as in the CPU pool. The
+  slots for these states take at most a quarter of the memory left for pages, and at most 64
+  exist. The window copies a state into a slot and back.
 - Between two windows the host admits, permits, forces, cancels and releases, and clears
   the states of a seat before a new request uses it, all in the order of the same stream.
   The report has the seats and the new outputs. The host keeps no lengths, pages or
   sampling state of its own.
+
+#### Lower tiers
+
+Not built yet; the plan says when it is.
+
+- RAM and disk under a GPU are the prefix cache of the CPU pool (§7): the same index,
+  ranking, TTL, prompt ends, disk store and suspended requests. Its frames hold GPU pages.
+  A page has the same rows in both; only the places of its sections in a frame differ.
+- Pages go down between two windows. When a prompt is complete, or a request must yield, a
+  kernel gathers its pages through its table into bounded staging memory, and the copy to
+  RAM runs beside the next window. The host names a request and a range of rows, never
+  frames. Because a finished prompt is copied at once, the device can drop an idle page
+  without asking.
+- Pages come back as one more body of the window. The host stages the rows that the device
+  lacks, and the device plans them like a chunk of the prompt: it grants the pages and
+  commits the rows, but copies them, and the recurrent state behind them, instead of
+  computing them. A prefix longer than the staging memory takes several windows.
+- What the device has already is asked at admission, with one small answer. The host keeps no
+  list of it.
+- The device chooses who yields: the youngest request, when an older one needs a page and
+  neither a free nor an idle one is left. A suspended request keeps its seat with its tokens,
+  settings and penalties. Its pages and its recurrent state leave, and it returns by the
+  rule of §9.3.
+- A repeated prompt starts with its stored logits, so its first token needs no body of the
+  model.
 
 #### Live work and grids
 

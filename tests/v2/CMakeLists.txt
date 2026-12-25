@@ -30944,6 +30944,20 @@ if(HAVE_CUDA)
             ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1")
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_${_name})
     endforeach()
+    # The same through the runner, with the graph of a generated Qwen3.5-MoE.
+    add_executable(v2_integration_continuous_batching_cuda
+        integration/serving/Test__ContinuousBatchingCUDA.cpp
+        integration/mpi_gtest_main.cpp)
+    target_include_directories(v2_integration_continuous_batching_cuda PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(v2_integration_continuous_batching_cuda llaminar2_core v2_test_utils GTest::gtest MPI::MPI_CXX)
+    foreach(_case IN ITEMS RequestsTogetherEqualTheirRunAlone AShortPieceEqualsSingleDecodes AReusedPrefixEqualsAColdRun ABenchmarkReusesNothingAndMayOutliveTheRunner)
+        add_v2_test(V2_Integration_ContinuousBatchingCUDA_${_case}
+            COMMAND $<TARGET_FILE:v2_integration_continuous_batching_cuda> --gtest_filter=*.${_case}
+            LABELS "V2;Integration;ProductionTestPreflight;Serving;ContinuousBatching;PagedKV;CUDA;MoE;Lifecycle;Regression"
+            MPI_PROCS 1 NO_MODELS TIMEOUT 180
+            ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1")
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ContinuousBatchingCUDA_${_case})
+    endforeach()
     add_v2_test(V2_Integration_CUDA_MoEArrivalFirstReplayAfterRequestReset
         COMMAND $<TARGET_FILE:v2_integration_cuda_graph_capture>
             --gtest_filter=Test__CUDAGraphCapture.FirstArrivalReplayAfterRequestResetUsesNewGrid

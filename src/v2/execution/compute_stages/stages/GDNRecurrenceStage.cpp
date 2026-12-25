@@ -1326,8 +1326,9 @@ namespace llaminar2
             const int nkh = (params_.n_k_heads > 0) ? params_.n_k_heads : params_.n_heads;
             // This is immutable input geometry, not a recovery/capability branch.
             const bool prepared_qk=std::holds_alternative<GDNPreparedQKBinding>(params_.qk_contract);
-            // One token of each request of a serving body, for any number of requests.
-            const bool seat_step = params_.serving_seats && params_.seq_len == params_.request_count;
+            // One token of each request of a serving body, or a few of one: the scalar recurrence straight from the merged rows.
+            const bool seat_step = params_.serving_seats && (params_.seq_len == params_.request_count ||
+                (params_.request_count == 1 && params_.seq_len <= kServingDecodeRows));
             if (params_.serving_seats && (!merged_qkv || prepared_qk || params_.request_seq_lens_device ||
                                           (!seat_step && params_.request_count != 1)))
             {
@@ -1453,7 +1454,7 @@ namespace llaminar2
                 }
                 if (seat_step)
                     ok = params_.kernel->recurrentStepOfSeats(static_cast<const float *>(q_base->gpu_data_ptr()),
-                        d_alpha, d_beta, d_alog, d_dtbias, d_output, params_.request_count, nkh, params_.n_heads,
+                        d_alpha, d_beta, d_alog, d_dtbias, d_output, params_.request_count, params_.seq_len / params_.request_count, nkh, params_.n_heads,
                         params_.d_k, params_.d_v, params_.global_v_head_offset, params_.use_qk_l2norm);
                 else if(const auto *p=std::get_if<GDNPreparedQKBinding>(&params_.qk_contract))
                 {

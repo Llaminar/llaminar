@@ -448,9 +448,12 @@ wait in arrival order (or are still being delivered); beyond that the server
 answers HTTP 503. N is exact: if the system cannot run N requests at once,
 startup fails instead of serializing. A server on one CPU, and one whose model is
 split among CPU ranks by tensor parallelism, pipeline stages or both, uses
-continuous batching even at `--parallel 1`. Every other runner, including GPU
-configurations, runs its requests one after another and rejects larger values.
-`/stats` names the mode of the server.
+continuous batching even at `--parallel 1`. So does a server on one CUDA GPU that holds
+the whole model, for Qwen3.5-MoE without MTP. Every other runner, including ROCm and
+several GPUs, runs its requests one after another and rejects larger values. `/stats`
+names the mode of the server. Dense Qwen2, Qwen3 and Qwen3.5 models do not start on one
+CUDA GPU at present: their graphs have more kernels per layer than the engine allows, and
+startup says so.
 
 On a single CPU participant the server keeps the KV cache of all requests in one
 shared paged pool instead of a separate cache per request. This choice follows
@@ -459,6 +462,15 @@ with MTP and with image prompts. A cached prefix with an image is reused only fo
 the same image, and an image must fit in one prompt chunk
 (`--prefill-max-bucket-size`). With MTP the pool also holds the predictor's
 history of every request; both are cached, shared and moved together.
+
+On one CUDA GPU the pool lies in GPU memory, and requests are planned, computed and sampled
+on the device. New requests join, and tokens are delivered, after every window of 8 steps.
+Cached prefixes stay in GPU memory until running requests need it; copies in RAM and on
+disk do not exist on this path yet, so a restarted server starts without them. For a
+hybrid model a prefix is reused up to the last full page of an earlier prompt, or up to
+4096 tokens and their doublings. `--prefix-cache-block-size` must be a multiple of 16
+there. Image prompts are refused, and a request can have 16 stop tokens and 32 DRY
+sequence breakers.
 
 With several CPU ranks every rank has such a pool for its part of the attention
 heads or for the layers of its pipeline stage, and a subdirectory of its own on

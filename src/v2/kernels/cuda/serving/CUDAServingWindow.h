@@ -16,12 +16,16 @@ namespace llaminar2::cuda::serving
 {
 using serving_window::BodyInput;
 using serving_window::CopiedSection;
+using serving_window::LogitRecord;
 using serving_window::RepeatBinding;
 using serving_window::ReportBinding;
+using serving_window::StateSpan;
 using serving_window::WindowBinding;
 using serving_window::WindowOrder;
 using serving_window::WindowReport;
 
+/** @brief Diagnostic: keep the logits of the rows that decide an output. Runs behind the sampler of a body with @p rows outputs. */
+cudaError_t recordLogitRecord(const WindowBinding &binding, const LogitRecord &record, const float *logits, const std::uint32_t *fed, int rows, cudaStream_t stream);
 /** @brief Apply the commands and open the window. Runs once, before the loop. */
 cudaError_t recordOpenWindow(const WindowBinding &binding, cudaStream_t stream);
 /** @brief Plan or continue a step, name its body, and copy the shared pages that the step will write. */

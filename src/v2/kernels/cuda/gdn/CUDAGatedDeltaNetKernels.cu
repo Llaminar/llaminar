@@ -3633,13 +3633,13 @@ extern "C"
 namespace llaminar2::gdn
 {
     /**
-     * @brief Enqueue one recurrence row per request directly over borrowed merged QKV.
+     * @brief Enqueue the same few recurrence rows of each request directly over borrowed merged QKV.
      * @param p Bound physical input, live/speculative state and snapshot envelope.
      * @param stream Exact caller-owned non-default CUDA stream.
      * @return False on invalid immutable admission or native enqueue failure.
      * @details Caller has already selected the CUDA device and resolved native
-     * state authority. Each request has one ordinary row; longer chunks retain
-     * their existing implementations.
+     * state authority. The rows of a request run one after another in each block, so this is for a few of
+     * them; longer chunks retain their existing implementations.
      * No allocation, transfer, synchronization or implicit alternate is used.
      */
     bool launchCUDAMergedRecurrence(const MergedRecurrenceInput& p, void* stream)
@@ -3649,7 +3649,7 @@ namespace llaminar2::gdn
             reinterpret_cast<std::uintptr_t>(stream) <= 2 ||
             !p.merged || !p.alpha || !p.beta_raw || !p.A_log || !p.dt_bias ||
             !p.output || !p.initial_state || !p.updated_state ||
-            p.rows.requests() < 1 || p.rows.rowsPerRequest() != 1 ||
+            p.rows.requests() < 1 || p.rows.rowsPerRequest() < 1 ||
             (p.key_width != 64 && p.key_width != 128) ||
             !validMergedRecurrenceStorage(p))
             return false;
@@ -3670,7 +3670,7 @@ namespace llaminar2::gdn
             <<<grid, kGdnRecurrentThreads, shared_bytes, native_stream>>>(     \
                 p.merged, nullptr, nullptr, p.alpha, p.beta_raw, p.A_log,      \
                 p.dt_bias, p.output, p.initial_state, p.updated_state,         \
-                p.rows.requests(), 1, p.value_heads, p.value_width, p.use_qk_l2norm, \
+                p.rows.requests(), p.rows.rowsPerRequest(), p.value_heads, p.value_width, p.use_qk_l2norm, \
                 p.rows.lengthOwner(), 0, p.snapshots,                        \
                 p.snapshot_stride_floats, p.max_snapshot_rows,               \
                 p.key_heads, p.global_value_offset, llaminar2::SeatStateScope::seats())
@@ -3679,7 +3679,7 @@ namespace llaminar2::gdn
             <<<grid, kGdnRecurrentThreads, shared_bytes, native_stream>>>(     \
                 p.merged, nullptr, nullptr, p.alpha, p.beta_raw, p.A_log,      \
                 p.dt_bias, p.output, p.initial_state, p.updated_state,         \
-                p.rows.requests(), 1, p.value_heads, p.value_width, p.use_qk_l2norm, \
+                p.rows.requests(), p.rows.rowsPerRequest(), p.value_heads, p.value_width, p.use_qk_l2norm, \
                 p.rows.lengthOwner(), 0, p.snapshots,                        \
                 p.snapshot_stride_floats, p.max_snapshot_rows,               \
                 p.key_heads, p.global_value_offset, llaminar2::SeatStateScope::seats())

@@ -1088,6 +1088,8 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
     result.devices.reserve(device_configs.size());
     int packed_kv_heads = 0, packed_mtp_kv_heads = 0; ///< Heads whose K and V the pages of a packed serving participant hold.
     std::optional<GPUServingAttention> gpu_serving_attention; ///< What the pages of a serving session on a GPU hold.
+    std::size_t gpu_seat_state_bytes = 0;                     ///< Recurrent state of one of its seats, in one image.
+    int gpu_seat_state_layers = 0;
     auto &accounted_prefix_archives = shared.prefix_archives;
 
     /*
@@ -2142,6 +2144,8 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     .query_heads = local_query_heads, .kv_heads = local_kv_heads, .head_dim = profile.head_dim};
                 kv_cache_bytes = 0;
                 sequence_metadata_bytes = 0;
+                gpu_seat_state_layers = persistent_state.main_gdn_layers;
+                gpu_seat_state_bytes = gpu_seat_state_layers ? persistent_state.prefix_hybrid_device_state_bytes : 0u;
                 live_recurrent_state_bytes = checkedMultiply(live_recurrent_state_bytes, static_cast<std::size_t>(serving->seats),
                     "recurrent state of the serving seats");
             }
@@ -3246,11 +3250,19 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
         session.most_chunk_rows = static_cast<std::uint32_t>(request.geometry.chunk_tokens);
         session.most_steps = static_cast<std::uint32_t>(request.window_steps);
         session.vocabulary = static_cast<std::uint32_t>(profile.vocab_size);
+        session.records_logits = request.records_logits;
+        session.reuses_prefixes = cfg.prefix_cache.enabled;
+        session.state_bytes = gpu_seat_state_bytes;
+        session.state_spans = static_cast<std::uint32_t>(gpu_seat_state_layers) * (profile.gdn_conv_kernel_size > 1 ? 2u : 1u);
         session.pages = GPUServingPages::of(*gpu_serving_attention, request.geometry.page_tokens, cfg.device);
         // Every seat can fill its context, and prompts that nobody runs may use the budget of the prefix cache on the device.
         const std::size_t kept = cfg.prefix_cache.enabled ? cfg.prefix_cache.device_budget_bytes / session.pages.frame_bytes : 0;
         const std::size_t left = allocator->bom().remainingBytes();
-        if (!session.fit(left, std::size_t(session.seats) * session.pagesPerRequest() + kept))
+        // Recurrent state can only be reused where it was saved. Saved states take at most a quarter of what is left for pages.
+        if (session.reuses_prefixes && session.state_bytes)
+            session.checkpoints = static_cast<std::uint32_t>(std::min<std::size_t>(left / 4 / session.state_bytes, kMostGPUServingCheckpoints));
+        const std::size_t images = (session.checkpointBytes() + 255u) / 256u * 256u;
+        if (!session.fit(left - images, std::size_t(session.seats) * session.pagesPerRequest() + kept))
             throw PhysicalMemoryCapacityExhausted("The GPU has " + std::to_string(left >> 20) + " MiB left for KV pages, but one request with a context of " +
                 std::to_string(session.context) + " tokens needs " + std::to_string((session.pagesPerRequest() * session.pages.frame_bytes) >> 20) +
                 " MiB; use a smaller context (-c)");
@@ -3258,6 +3270,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
         PhysicalMemoryBOMBuilder complete(allocator->bom());
         complete.add(PhysicalMemoryOwner::KVCache, session.frameBytes());
         complete.add(PhysicalMemoryOwner::SequenceMetadata, session.controlBytes());
+        if (images) complete.add(PhysicalMemoryOwner::RecurrentCheckpointState, images);
         result.gpu_serving_ = std::make_shared<const GPUServingGeometry>(std::move(session));
         *allocator = DeviceMemoryPlan(complete.build(), allocator->max_seq_len(), allocator->activation_seq_len());
     }

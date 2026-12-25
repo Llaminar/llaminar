@@ -581,6 +581,17 @@ namespace llaminar2
         bool serving_group_decode = false;
 
         /**
+         * @brief Runtime-only: the graph is a short piece of one prompt, at most kServingDecodeRows rows.
+         *
+         * It runs on the kernels for several decode rows. Those of a long prompt have fixed costs that a few rows
+         * never earn back, and with these a row has the bytes of a decode. Only its last row projects logits.
+         */
+        bool serving_prompt_piece = false;
+
+        /** @return Whether each row of this serving graph is computed like a decoded one. */
+        bool servingDecodeRows() const noexcept { return serving_group_decode || serving_prompt_piece; }
+
+        /**
          * @brief Whether small-M stages must use grouped serial-row-equivalent math.
          *
          * Speculative verifier rows, the live grouped condition forward and a
@@ -597,7 +608,7 @@ namespace llaminar2
              * that an enabled lease will later capture; the runtime still
              * consults `mtp.enabled` before launching either transaction.
              */
-            return serving_group_decode ||
+            return servingDecodeRows() ||
                    (retainsMTPGraphCapacity(mtp) &&
                     (compute_all_position_logits ||
                      live_mtp_request_batch_condition));

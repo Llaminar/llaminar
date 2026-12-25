@@ -8,6 +8,7 @@
 #include "kernels/common/ServingWindowTypes.h"
 
 #include <algorithm>
+#include <bit>
 
 namespace llaminar2
 {
@@ -41,6 +42,9 @@ std::vector<GPUServingGeometry::Array> GPUServingGeometry::arrays() const
         {"tokens", seats * serving_step::tokenStride(g.context) * sizeof(std::int32_t)},
         {"records", g.frames * sizeof(rules::FrameRecord)}, {"free", g.frames * sizeof(std::uint32_t)},
         {"table", seats * g.pagesPerRequest() * sizeof(rules::PageEntry)}, {"rows", seats * sizeof(std::uint32_t)},
+        {"kept", g.buckets() ? g.frames * sizeof(rules::KeptPage) : 0u}, {"kept_tokens", g.buckets() ? std::size_t(g.frames) * g.page_rows * sizeof(std::int32_t) : 0u},
+        {"buckets", g.buckets() * sizeof(std::uint32_t)}, {"page_keys", g.buckets() ? seats * g.pagesPerRequest() * sizeof(std::uint64_t) : 0u},
+        {"checkpoint_entries", g.checkpoints * sizeof(std::uint32_t)}, {"state_spans", g.state_spans * sizeof(StateSpan)},
         {"sections", g.pages.sections.size() * sizeof(CopiedSection)},
         {"body_tokens", rows * sizeof(std::int32_t)}, {"body_positions", rows * sizeof(std::int32_t)}, {"fed", seats * sizeof(std::uint32_t)},
         {"decode", sizeof(paged_attention::DecodeWork)}, {"piece", sizeof(paged_attention::PrefillWork)},
@@ -51,10 +55,16 @@ std::vector<GPUServingGeometry::Array> GPUServingGeometry::arrays() const
         {"mass", seats * shards * sizeof(float)},
         {"history", seats * vocabulary * sizeof(std::int32_t)}, {"penalties", seats * vocabulary * sizeof(std::uint32_t)},
         {"dry", seats * sizeof(serving_penalty::DrySettings)}, {"matches", seats * 2 * context * sizeof(std::uint32_t)},
+        {"recorded_logits", g.records_logits ? seats * (g.most_steps + 1u) * vocabulary * sizeof(float) : 0u},
         {"rope_low", codec.rope_low * sizeof(float)}, {"rope_high", codec.rope_high * sizeof(float)},
         {"rotation", codec.rotation * sizeof(float)}, {"codes", codec.codes * sizeof(float)},
         {"known", seats * sizeof(ReportBinding::Known)}, {"report", sizeof(WindowReport) + seats * (g.most_steps + 1u) * sizeof(std::int32_t)},
     };
+}
+
+std::uint32_t GPUServingGeometry::buckets() const
+{
+    return reuses_prefixes && frames && (!state_bytes || checkpoints) ? std::bit_ceil(frames) : 0u;
 }
 
 std::string GPUServingGeometry::refusal() const
@@ -65,6 +75,7 @@ std::string GPUServingGeometry::refusal() const
     if (!most_chunk_rows || (most_chunk_rows & (most_chunk_rows - 1u))) return "the largest prompt chunk must be a power of two";
     if (frames < pagesPerRequest()) return "the pool holds " + std::to_string(frames) + " pages, but one full request needs " + std::to_string(pagesPerRequest());
     if (frames > rules::PageEntry::kIndexMask) return "the pool has more pages than an entry can name";
+    if (state_bytes % 4u || (state_bytes != 0u) != (state_spans != 0u)) return "the recurrent state of a seat has no usable size";
     if (!most_steps || !vocabulary || !pages.frame_bytes || pages.sections.empty()) return "the window, the vocabulary and the pages of a session cannot be empty";
     return {};
 }

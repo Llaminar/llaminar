@@ -12,6 +12,12 @@
 
 namespace llaminar2
 {
+/**
+ * Rows up to which a piece of a prompt is computed by the kernels for several decode rows. The tests that compare those
+ * kernels with single decodes cover this many.
+ */
+inline constexpr int kServingDecodeRows = 16;
+
 class SeatStateScope final
 {
 public:
