@@ -428,12 +428,12 @@ namespace llaminar2
 
             const auto owner=params_.routed_pipeline_kernel_owner;
             if(owner&&owner->router_q8_publication&&owner->router_q8_publication->requiredOriginalM1Source()) {
-                // This candidate certifies the prepared FP16 router; its Q8
-                // publication reads original FP32 hidden values independently.
-                // Other router precision/basis modes retain their own controls.
+                // Both router formats publish the original FP32 hidden values as
+                // Q8 with the quantizer of the experts, whatever their own basis is.
                 if(launch_plan.kind!=MoERouteLaunchKind::RuntimeDecode||params_.seq_len!=1||params_.active_row_count_device||
-                   !params_.gate_weights||params_.gate_weights->native_type()!=TensorType::FP16)
-                    throw std::invalid_argument("Original M1 hidden Q8 requires the fully-active prepared FP16 runtime router");
+                   !params_.gate_weights||(params_.gate_weights->native_type()!=TensorType::FP16&&
+                                           params_.gate_weights->native_type()!=TensorType::FP32))
+                    throw std::invalid_argument("Original M1 hidden Q8 requires a fully-active runtime router with an FP16 or FP32 gate");
                 if(!kernel->prepareOriginalM1HiddenQ8Publication(params_.input,DeviceRowRange::fullyActive(1)))
                     throw std::logic_error("Original M1 hidden Q8 router preparation failed");
             }

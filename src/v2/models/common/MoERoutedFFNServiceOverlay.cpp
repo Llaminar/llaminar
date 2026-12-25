@@ -14,6 +14,24 @@
 
 namespace llaminar2
 {
+    namespace
+    {
+        /** @return Whether the prepared shared expert has quantized weights, whose input is INT8. */
+        template <class Core>
+        bool sharedExpertReadsQ8(const Core &core, const LayerWeightBindings &weights, DeviceId device, int intermediate)
+        {
+            const auto gate = core.preparedRefForGraphWeight(weights.shared_expert_gate, device);
+            const auto up = core.preparedRefForGraphWeight(weights.shared_expert_up, device);
+            const auto down = core.preparedRefForGraphWeight(weights.shared_expert_down, device);
+            const auto store = core.preparedWeightStore();
+            DeviceMoEExpertDescriptor descriptor;
+            return store && gate && up && down &&
+                   exportDeviceMoEExpertWeightDescriptors(store->gemmKernel(*gate), store->gemmKernel(*up),
+                       store->gemmKernel(*down), core.config().d_model, intermediate, descriptor) &&
+                   !deviceMoEWeightFormatIsFloating(descriptor.weight_format);
+        }
+    }
+
     void MoERoutedFFNService::buildFFNExpertOverlayBranch(FFNBuildContext &ctx)
     {
         using SharedPrefillCPUInputFork = FFNBuildContext::SharedPrefillCPUInputFork;
@@ -4803,9 +4821,30 @@ namespace llaminar2
                  debugEnv().gemm.cuda_moe_reuse_router_q8_hidden) ||
                 (shared_device.is_rocm() &&
                  debugEnv().rocm.moe_reuse_router_q8_hidden);
+            /*
+             * In ordinary one-row decode on one CUDA device the router has
+             * already written the row that the shared expert reads as Q8. Both
+             * take it from there, so no kernel quantizes the row a second time.
+             */
+            const bool shared_decode_reads_router_q8 =
+                shared_router_q8_reuse_enabled && shared_device.is_cuda() && shared_device == device &&
+                !shared_gpu_table_verifier_prefill && !mtp_sidecar_context && !overlay_runtime_plan &&
+                batch_size == 1 && total_tokens == 1 && !shared_params.active_row_count_device &&
+                ctx.routed_service_phase == MoEOverlayServicePhaseHint::Decode &&
+                layer.moe_gate && (layer.moe_gate->native_type() == TensorType::FP32 ||
+                                   layer.moe_gate->native_type() == TensorType::FP16) &&
+                sharedExpertReadsQ8(core_, layer_bindings, shared_device, shared_intermediate);
+            if (shared_decode_reads_router_q8 &&
+                !routed_pipeline_kernel_owner->router_q8_publication->requireOriginalM1Consumer(
+                    buffers.normalized, core_.config().d_model))
+            {
+                throw std::invalid_argument("shared expert decode conflicts with its router Q8 publication");
+            }
+            if (shared_decode_reads_router_q8)
+                shared_params.phase = MoEOverlayServicePhaseHint::Decode;
             const bool shared_requires_router_q8_publication =
-                shared_gpu_table_verifier_prefill &&
-                shared_router_q8_reuse_enabled;
+                (shared_gpu_table_verifier_prefill &&
+                 shared_router_q8_reuse_enabled) || shared_decode_reads_router_q8;
             if (shared_requires_router_q8_publication)
             {
                 shared_params.required_router_q8_publication =

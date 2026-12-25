@@ -199,6 +199,26 @@ The limit stays. The small kernels of the MoE and recurrent layers are fused
 instead (decision 56), which the pool needs as well. Dense models stay open until
 the operator decides about their per-layer limit.
 
+Qwen3.5-35B-A3B has 997 kernels for 256 to 512 rows since then and 996 for a decoded
+token, and starts. Its graph for 128 rows still has 1,097, because the tuned
+multiplications for so few rows add a reduction each. The old path therefore needs
+`LLAMINAR_PREFILL_GRAPH_BUCKET_SIZES=256,384,448,512` here. The pool has one prefill
+graph with live grids and no graph for 128 rows.
+
+**Baseline of the old path** on the RTX 3090: Qwen3.5-35B-A3B UD-IQ2_XXS, context
+4,096, Integration build, greedy, 128 tokens per answer, streamed. JSON and SSE
+requests are answered, three greedy answers are equal, and four requests at once
+equal their runs alone.
+
+| Clients | Tokens/s | Median time to first token |
+|---|---|---|
+| 1 | 175 | 0.13 s |
+| 2 | 181 | 0.79 s |
+| 4 | 181 | 2.19 s |
+| 8 | 169 | 5.37 s |
+
+A prompt of 2,417 tokens takes 1.24 s to its first token.
+
 **CUDA preflight on this host** (one RTX 3090, WSL2) at `9a6b9af28`: 576 of 843 pass.
 Of the others, 144 found no group of GPUs on one NUMA node, 65 failed in a test helper
 that counted unused RAM only, 41 say that they need two GPUs, one needs `sm_90`, one
@@ -206,14 +226,14 @@ found the NUMA node of the GPU unknown, and one refused a device that is absent.
 are not explained, 8 of them in code this PR changes. The helper and the NUMA
 node are fixed since; the affected tests have not run again yet.
 
-CUDA code compiles in the container and does not run there. ROCm code compiles
+ROCm code compiles
 for `gfx906` and `gfx1100` under the spill guard (`f66333e54`, on a laptop with
 a `gfx1151`). That GPU is not among the shipping targets. A native build for it
 needs one line in the RCCL patches, which is not in the repository; with it
 `llaminar2` compiles without errors or spills (`042134a88`). A server with
 Qwen2.5-0.5B stops there at startup: its prefill graph has 559 kernels, and the
-budget for 24 layers is 224. No server of this branch has answered a request on a
-GPU yet.
+budget for 24 layers is 224. No server of this branch has answered a request on an
+AMD GPU yet.
 
 Done when case 3 meets design §15 on both vendors, including all shipping
 architectures under the spill guard.
