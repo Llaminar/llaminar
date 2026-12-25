@@ -1444,6 +1444,8 @@ namespace llaminar2
             bool recorded_during_capture,
             RouterQ8Basis router_basis) noexcept;
 
+        /** @return Whether quantized expert tables of this kernel can read the routed rows as INT8. */
+        bool routesFeedQuantizedExperts(int d_model) const noexcept;
         /**
          * @brief Return whether the following expert stage may consume the publication.
          *

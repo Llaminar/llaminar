@@ -184,6 +184,28 @@ pool.
 - **5.4** Unified memory (design §4.5): observe the physical memory domain and
   omit the RAM tier there.
 
+**What starts on one CUDA GPU.** Every recorded graph may hold at most 1,024
+kernels, and a model that is not declared as fragmented at most 32 plus 8 per
+layer. At `48e95cfdd` no published model that fits one RTX 3090 passed that on the
+old path; the same is expected on master, not run. For a prefill chunk of 512 rows:
+
+| Model | Kernels | Limit |
+|---|---|---|
+| Qwen3.5-35B-A3B UD-IQ2_XXS | 1,407 | 1,024 |
+| Qwen3.5-4B Q8_0 | 679 | 288 |
+| Qwen2.5-0.5B Q4_0 | 487 | 224 |
+
+The limit stays. The small kernels of the MoE and recurrent layers are fused
+instead (decision 56), which the pool needs as well. Dense models stay open until
+the operator decides about their per-layer limit.
+
+**CUDA preflight on this host** (one RTX 3090, WSL2) at `9a6b9af28`: 576 of 843 pass.
+Of the others, 144 found no group of GPUs on one NUMA node, 65 failed in a test helper
+that counted unused RAM only, 41 say that they need two GPUs, one needs `sm_90`, one
+found the NUMA node of the GPU unknown, and one refused a device that is absent. 14
+are not explained, 8 of them in code this PR changes. The helper and the NUMA
+node are fixed since; the affected tests have not run again yet.
+
 CUDA code compiles in the container and does not run there. ROCm code compiles
 for `gfx906` and `gfx1100` under the spill guard (`f66333e54`, on a laptop with
 a `gfx1151`). That GPU is not among the shipping targets. A native build for it

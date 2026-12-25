@@ -1910,6 +1910,16 @@ namespace llaminar2
         return true;
     }
 
+    bool CUDAMoEKernel::routesFeedQuantizedExperts(int d_model) const noexcept
+    {
+        return debugEnv().gemm.cuda_moe_reuse_router_q8_hidden && d_model % 32 == 0 &&
+               router_q8_publication_access_ == MoERouterQ8PublicationAccess::ProducerAndConsumer &&
+               std::any_of(grouped_gateup_desc_tables_.begin(), grouped_gateup_desc_tables_.end(), [&](const auto &table) {
+                   return table.valid && table.d_model == d_model &&
+                          table.weight_format == DeviceMoEWeightFormat::NativeQuantised;
+               });
+    }
+
     void CUDAMoEKernel::invalidateRouterQ8HiddenPublication() noexcept
     {
         if (router_q8_publication_access_ ==

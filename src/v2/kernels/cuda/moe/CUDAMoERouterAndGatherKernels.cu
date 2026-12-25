@@ -5,6 +5,7 @@
 #include "CUDAMoEDecodeRouterBody.cuh"
 #include "CUDAScoredRouterRow.cuh"
 #include "CUDAOriginalRouterTopK.cuh"
+#include "CUDAExpertQ8Activation.cuh"
 #include "CUDAOriginalBF16RouterLogits.cuh"
 #include <mma.h>
 
@@ -1116,6 +1117,10 @@ namespace
      * tile after tile, and then selects the routes of each token. The next step
      * needs only the tokens of this block, so no second kernel has to wait for all
      * of them. Both steps run the bodies of the separate kernels.
+     *
+     * The routed experts read the same hidden rows as INT8. The block that owns a
+     * token writes them as well, so the experts do not have to quantize them.
+     * @param hidden_codes,hidden_scales Destination of those rows, or null.
      */
     __global__ __launch_bounds__(kThreads) void route_prefill_topk_kernel(
         const float *__restrict__ hidden,
@@ -1125,7 +1130,9 @@ namespace
         float *__restrict__ expert_weights,
         int seq_len, int d_model, int num_experts, int top_k,
         bool normalize_weights,
-        const int *__restrict__ effective_seq_len_ptr)
+        const int *__restrict__ effective_seq_len_ptr,
+        std::int8_t *__restrict__ hidden_codes,
+        float *__restrict__ hidden_scales)
     {
         using llaminar2::cuda::moe::OriginalRouterTopKScratch;
         // The two steps never overlap, so they share the same shared memory.
@@ -1158,6 +1165,17 @@ namespace
                         expert_indices[out + k] = static_cast<float>(expert);
                         expert_weights[out + k] = probability;
                     });
+                if (hidden_codes)
+                {
+                    const int lane = threadIdx.x % 32, blocks = d_model / 32;
+                    for (int block = threadIdx.x / 32; block < blocks; block += kThreads / 32)
+                    {
+                        const auto packet = static_cast<std::size_t>(token) * blocks + block;
+                        llaminar2::cuda::moe::publishExpertK32(
+                            hidden[static_cast<std::size_t>(token) * d_model + block * 32 + lane],
+                            hidden_codes + packet * 32u, hidden_scales + packet, lane);
+                    }
+                }
                 continue;
             }
             if (threadIdx.x < static_cast<unsigned>(top_k))
@@ -3049,14 +3067,17 @@ bool cudaMoE_internal_quantize_hidden_blockwise(
      * @brief Route a prefill chunk of an FP32 gate in one kernel.
      * @param logits Scratch [seq_len, num_experts]; holds the probabilities afterwards.
      * @param device_effective_seq_len Optional device count of live rows; the others get no routes.
+     * @param hidden_codes,hidden_scales Where the live hidden rows go as INT8 for the experts; null for neither.
      * @return False for invalid arguments or a failed launch.
      */
     bool cudaMoE_route_prefill_topk(const float *hidden, const float *gate_weights, float *logits,
                                     float *expert_indices, float *expert_weights,
                                     int seq_len, int d_model, int num_experts, int top_k, bool normalize_weights,
-                                    const int *device_effective_seq_len, int device_idx, void *stream)
+                                    const int *device_effective_seq_len, int8_t *hidden_codes, float *hidden_scales,
+                                    int device_idx, void *stream)
     {
         if (!hidden || !gate_weights || !logits || !expert_indices || !expert_weights || !stream || seq_len <= 1 ||
+            !hidden_codes != !hidden_scales || (hidden_codes && d_model % 32) ||
             d_model <= 0 || num_experts <= 0 || num_experts > kMaxExperts || top_k <= 0 || top_k > kMaxTopK ||
             top_k > num_experts || cudaSetDevice(device_idx) != cudaSuccess)
         {
@@ -3067,7 +3088,7 @@ bool cudaMoE_internal_quantize_hidden_blockwise(
         route_prefill_topk_kernel<<<(seq_len + kFusedRouterRows - 1) / kFusedRouterRows, kThreads, 0,
                                     static_cast<cudaStream_t>(stream)>>>(
             hidden, gate_weights, logits, expert_indices, expert_weights, seq_len, d_model, num_experts, top_k,
-            normalize_weights, device_effective_seq_len);
+            normalize_weights, device_effective_seq_len, hidden_codes, hidden_scales);
         return finishLaunch("cudaMoE_route_prefill_topk");
     }
 

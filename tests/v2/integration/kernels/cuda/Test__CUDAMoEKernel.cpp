@@ -180,7 +180,10 @@ extern "C" bool cudaMoE_route_prefill_topk(
     const float *hidden, const float *gate_weights, float *logits,
     float *expert_indices, float *expert_weights,
     int seq_len, int d_model, int num_experts, int top_k, bool normalize_weights,
-    const int *device_effective_seq_len, int device_idx, void *stream);
+    const int *device_effective_seq_len, int8_t *hidden_codes, float *hidden_scales,
+    int device_idx, void *stream);
+extern "C" bool cudaMoE_publish_original_hidden_q8_rows(const float *source, int8_t *codes, float *scales,
+    int rows, int width, int device_idx, void *stream, const int *live_rows);
 
 extern "C" bool cudaMoE_softmax_topk(
     float *logits,
@@ -21044,11 +21047,18 @@ TEST_F(Test__CUDAMoEKernel, PrefillRouterEqualsSeparateLogitsAndTopK)
         ASSERT_EQ(cudaMalloc(&live, sizeof(int)), cudaSuccess);
         ASSERT_EQ(cudaMemcpyAsync(device, host.data(), host.size() * sizeof(float), cudaMemcpyHostToDevice, stream_), cudaSuccess);
         const float *hidden = device, *gate = device + inputs;
+        // The experts read the same rows as INT8: codes, then one scale per 32 values.
+        const bool quantized = c.width % 32 == 0;
+        const size_t packets = quantized ? inputs / 32 : 0, published = packets * 36;
+        int8_t *codes = nullptr;
+        ASSERT_EQ(cudaMalloc(&codes, 2 * published + 4), cudaSuccess);
+        float *scales = reinterpret_cast<float *>(codes + packets * 32);
         float *fused = device + host.size(), *separate = fused + outputs;
         cudaGraph_t graph = nullptr;
         ASSERT_EQ(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeGlobal), cudaSuccess);
         ASSERT_TRUE(cudaMoE_route_prefill_topk(hidden, gate, fused, fused + logits, fused + logits + routes,
-            c.rows, c.width, c.experts, c.top_k, c.normalize, live, 0, stream_));
+            c.rows, c.width, c.experts, c.top_k, c.normalize, live,
+            quantized ? codes : nullptr, quantized ? scales : nullptr, 0, stream_));
         ASSERT_EQ(cudaStreamEndCapture(stream_, &graph), cudaSuccess);
         size_t nodes = 0;
         ASSERT_EQ(cudaGraphGetNodes(graph, nullptr, &nodes), cudaSuccess);
@@ -21069,11 +21079,24 @@ TEST_F(Test__CUDAMoEKernel, PrefillRouterEqualsSeparateLogitsAndTopK)
             ASSERT_EQ(cudaMemcpyAsync(want.data(), separate, outputs * sizeof(float), cudaMemcpyDeviceToHost, stream_), cudaSuccess);
             ASSERT_EQ(cudaStreamSynchronize(stream_), cudaSuccess);
             EXPECT_EQ(std::memcmp(got.data(), want.data(), logits * sizeof(float)), 0) << "probabilities";
+            if (quantized && rows > 0)
+            {
+                int8_t *reference = codes + published;
+                ASSERT_TRUE(cudaMoE_publish_original_hidden_q8_rows(hidden, reference,
+                    reinterpret_cast<float *>(reference + packets * 32), c.rows, c.width, 0, stream_, live));
+                std::vector<int8_t> both(2 * published);
+                ASSERT_EQ(cudaMemcpyAsync(both.data(), codes, both.size(), cudaMemcpyDeviceToHost, stream_), cudaSuccess);
+                ASSERT_EQ(cudaStreamSynchronize(stream_), cudaSuccess);
+                const size_t live_packets = static_cast<size_t>(rows) * c.width / 32;
+                EXPECT_EQ(std::memcmp(both.data(), &both[published], live_packets * 32), 0) << "hidden codes";
+                EXPECT_EQ(std::memcmp(&both[packets * 32], &both[published + packets * 32], live_packets * 4), 0) << "hidden scales";
+            }
             EXPECT_EQ(std::memcmp(&got[logits], &want[logits], routes * sizeof(float)), 0) << "experts";
             EXPECT_EQ(std::memcmp(&got[logits + routes], &want[logits + routes], routes * sizeof(float)), 0) << "weights";
         }
         EXPECT_EQ(cudaGraphExecDestroy(executable), cudaSuccess);
         EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+        EXPECT_EQ(cudaFree(codes), cudaSuccess);
         EXPECT_EQ(cudaFree(live), cudaSuccess);
         EXPECT_EQ(cudaFree(device), cudaSuccess);
     }

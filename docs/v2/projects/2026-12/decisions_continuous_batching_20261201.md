@@ -71,5 +71,6 @@ the last commit that has them.
 | 53 | 2026-12-25 | GPU attention is defined per 256 keys with a left fold, for decode and prefill alike. Until now the number of parts in decode depended on the GPU and on the largest grid, and blocks without work returned early. The last bits change once against the old path; it is judged by KLD against `fp32` and by throughput, as in line 38. | Implementer, reviewed by the Mac session | §10.2, §6.3 |
 | 54 | 2026-12-25 | Prefill units contain a head and store nothing. A first version stored one summary per row and part of 256 keys, which takes 8 GiB for one chunk of 512 rows at a context of 256K. | Mac session, in review | §10.2 |
 | 55 | 2026-12-25 | HIP picks a retained graph by two classes, live rows and attention units, and blocks loop over the remaining work. Classes are not made finer before a measurement asks for it. | Implementer, reviewed by the Mac session | §10.2 |
+| 56 | 2026-12-25 | A graph that exceeds the kernel limit is made smaller, not exempted. Bookkeeping kernels of MoE and recurrent layers become part of the kernel before or after them, with the same bytes; replay tests compare each with what it replaced. | Implementer; the operator had ruled out an exemption without his consent | §10.2; plan step 5 |
 
 Points that are still open, if any, are in the design, §17.

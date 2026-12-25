@@ -781,10 +781,21 @@ namespace llaminar2
         const bool scored = !router_scoring_.isSoftmax();
         if (gate_is_fp32 && seq_len > 1 && !scored)
         {
+            // Quantized experts of this kernel read the same rows as INT8. The router writes them
+            // unless a required publication already did.
+            const bool publishes_hidden = routesFeedQuantizedExperts(d_model) &&
+                routerQ8HiddenReuseBlockReason(hidden, seq_len, d_model) != nullptr;
+            if (publishes_hidden && !ensureGroupedGateUpDecodeCapacity(top_k, d_model, seq_len))
+                return false;
             if (!cudaMoE_route_prefill_topk(hidden, static_cast<const float *>(gate_weights), d_route_logits_,
                                             output_indices, output_weights, seq_len, d_model, num_experts, top_k,
-                                            normalize_weights, device_effective_seq_len, device_ordinal_, stream))
+                                            normalize_weights, device_effective_seq_len,
+                                            publishes_hidden ? d_decode_hidden_int8_ : nullptr,
+                                            publishes_hidden ? d_decode_hidden_scales_ : nullptr,
+                                            device_ordinal_, stream))
                 return false;
+            if (publishes_hidden)
+                publishRouterQ8Hidden(hidden, seq_len, isCudaMoEDecodeCaptureActive(stream), RouterQ8Basis::Original);
             PerfStatsCollector::addCounter(
                 "kernel", "cuda_moe_router_tiled_prefill_calls", 1.0, {}, {},
                 {{"seq_len", std::to_string(seq_len)},
