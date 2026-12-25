@@ -30,7 +30,7 @@ struct CUDADraftHeadPlane
     const std::uint16_t *scales = nullptr;      ///< [groups, width / 128, 8 pairs of columns, 4 blocks, 2].
     int first = 0, columns = 0, width = 0;
 
-    [[nodiscard]] static constexpr bool admits(int width) noexcept { return width > 0 && width <= kMaxWidth && width % 512 == 0; }
+    [[nodiscard]] static constexpr bool admits(int width) noexcept { return width > 0 && width <= kMaxWidth && width % 256 == 0; }
     [[nodiscard]] static constexpr int groups(int columns) noexcept { return (columns + kGroup - 1) / kGroup; }
     [[nodiscard]] static constexpr std::size_t bytes(int columns, int width) noexcept
     {

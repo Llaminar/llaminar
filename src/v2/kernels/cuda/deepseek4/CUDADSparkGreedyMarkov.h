@@ -8,6 +8,7 @@
  */
 #pragma once
 
+#include "CUDADeepSeekV4DraftHead.h"
 #include "backends/DeviceId.h"
 #include "collective/PeerPushReduction.h"
 #include "kernels/common/NativeEmbeddingLayout.h"
@@ -69,6 +70,11 @@ namespace llaminar2::deepseek4
          */
         int firstColumn = 0, columns = 0;
         PeerPushBinding peer; ///< Communicator of the shared vocabulary.
+        /**
+         * Optional eight-bit copy of the own columns of W2. Every block then holds its columns in shared memory for all rows, see admitsHeldBias(). The bias is
+         * that of the copy: a draft may be approximate, the target verifies it.
+         */
+        CUDADraftHeadPlane bias;
     };
 
     /** @brief Sealed native execution of the single-owner greedy Markov recurrence. */
@@ -78,6 +84,14 @@ namespace llaminar2::deepseek4
         /** @brief Admit original read/write identities, K partition tree and loaded cooperative grid. */
         [[nodiscard]] static CUDADSparkGreedyMarkovProgram prepare(DeviceId device,
             const CUDADSparkGreedyMarkovBinding &binding, std::uint64_t workspaceGeneration);
+        /** @return Whether a grid of @p blocks can hold @p columns bias columns of width @p rank. */
+        [[nodiscard]] static constexpr bool admitsHeldBias(int columns, int rank, unsigned blocks) noexcept
+        {
+            return rank == kHeldBiasRank && columns > 0 && blocks > 1u && static_cast<unsigned>(CUDADraftHeadPlane::groups(columns)) <= (blocks - 1u) * kHeldBiasGroups;
+        }
+        static constexpr int kHeldBiasRank = 256;
+        static constexpr unsigned kResidentBlocks = 3; ///< Blocks per processor of the resident grid.
+        static constexpr unsigned kHeldBiasGroups = 11; ///< Groups of 16 columns per block. Block zero has none: it finds the winner of each row.
         /** @brief Record one exact nonempty native grid on the original timeline. */
         void record(void *stream, std::uint64_t workspaceGeneration) const;
 

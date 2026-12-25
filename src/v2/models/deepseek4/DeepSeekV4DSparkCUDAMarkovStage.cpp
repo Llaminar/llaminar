@@ -49,9 +49,22 @@ constexpr auto kScale = GemmWorkspaceBuffers::SCALES_A_BLOCKWISE;
 constexpr char kValues[] = "dspark_markov_partial_values";
 constexpr char kIds[] = "dspark_markov_partial_ids";
 constexpr char kHeadPlane[] = "dspark_shared_head_eight_bit_columns";
+constexpr char kBiasPlane[] = "dspark_shared_bias_eight_bit_columns";
 
 /** @return First column of participant @p rank of a shared vocabulary. */
 constexpr int firstColumnOf(int vocab, int rank, int participants) noexcept { return static_cast<int>(static_cast<std::int64_t>(vocab) * rank / participants); }
+/** @return Columns of the largest own share of the vocabulary. */
+constexpr int mostColumns(int vocab, int participants) noexcept
+{
+    int most = 0;
+    for (int rank = 0; rank < participants; ++rank) most = std::max(most, firstColumnOf(vocab, rank + 1, participants) - firstColumnOf(vocab, rank, participants));
+    return most;
+}
+/** @return Whether the files allow an eight-bit copy of the bias columns. Other shapes and formats read their original weights in every row. */
+bool copiesBias(const DeepSeekV4DrafterManifest &m)
+{
+    return m.markovRank() == CUDADSparkGreedyMarkovProgram::kHeldBiasRank && ggufToTensorType(m.global(G::MarkovOutput).tensor.type) == TensorType::BF16;
+}
 /** @return Bytes of the eight-bit copy of the largest own share of the head, or none when the files of this pair do not allow a shared vocabulary. */
 std::size_t headPlaneBytes(const DeepSeekV4DrafterManifest &m, int participants)
 {
@@ -59,9 +72,7 @@ std::size_t headPlaneBytes(const DeepSeekV4DrafterManifest &m, int participants)
     if (participants < 2 || ggufToTensorType(m.global(G::TargetOutput).tensor.type) != TensorType::BF16 ||
         ggufToTensorType(m.global(G::MarkovOutput).tensor.type) == TensorType::Q8_0 || !CUDADraftHeadPlane::admits(m.hidden()) || m.blockSize() > CUDADraftHeadPlane::kMaxRows)
         return 0;
-    int most = 0;
-    for (int rank = 0; rank < participants; ++rank) most = std::max(most, firstColumnOf(vocab, rank + 1, participants) - firstColumnOf(vocab, rank, participants));
-    return CUDADraftHeadPlane::bytes(most, m.hidden());
+    return CUDADraftHeadPlane::bytes(mostColumns(vocab, participants), m.hidden());
 }
 
 /** @brief What the stage needs to compute its own columns of the vocabulary head. */
@@ -72,6 +83,7 @@ struct SharedHead
     InlineSum sum;
     ContiguousFloatingPointWeightDescriptor weights{};
     PeerPushBinding peer{};
+    CUDADraftHeadPlane bias{};  ///< Eight-bit copy of the own bias columns, where the device can hold them.
     CUDADraftHeadPlane plane{}; ///< Eight-bit copy of the own columns. A draft may be approximate: the target verifies it with the exact head.
 };
 
@@ -253,6 +265,11 @@ bool MarkovStage::prepareGraphLaunch(IDeviceContext *ctx, void *stream)
         const int first = firstColumnOf(vocab, half, members), columns = firstColumnOf(vocab, half + 1, members) - first;
         head_->plane = CUDADraftHeadPlane::encode(static_cast<const std::uint16_t *>(head_->weights.data), first, columns, m.hidden(),
             bank<std::byte>(kHeadPlane, CUDADraftHeadPlane::bytes(columns, m.hidden())), stream);
+        const auto blocks = static_cast<unsigned>(cudaHardwareMetadata().at(device().ordinal).sm_count) * CUDADSparkGreedyMarkovProgram::kResidentBlocks;
+        if (const auto *w = std::get_if<::llaminar2::cuda::FloatingDecodeProjection>(&weights);
+            copiesBias(m) && w && w->encoding == ::llaminar2::cuda::FloatingDecodeProjection::Encoding::BF16 && CUDADSparkGreedyMarkovProgram::admitsHeldBias(columns, rank, blocks))
+            head_->bias = CUDADraftHeadPlane::encode(static_cast<const std::uint16_t *>(w->weights), first, columns, rank,
+                bank<std::byte>(kBiasPlane, CUDADraftHeadPlane::bytes(columns, rank)), stream);
     }
     generation_ = workspace_->id();
     program_.emplace(CUDADSparkGreedyMarkovProgram::prepare(device(), {
@@ -265,7 +282,7 @@ bool MarkovStage::prepareGraphLaunch(IDeviceContext *ctx, void *stream)
         .partialValues = bank<float>(kValues, partials_), .supportStride = stride_,
         .support = static_cast<std::int32_t *>(pointer(7)), .probability = f(9),
         .proposal = static_cast<std::int32_t *>(pointer(8)), .firstColumn = head_ ? head_->plane.first : 0, .columns = head_ ? head_->plane.columns : 0,
-        .peer = head_ ? head_->peer : PeerPushBinding{}}, generation_));
+        .peer = head_ ? head_->peer : PeerPushBinding{}, .bias = head_ ? head_->bias : CUDADraftHeadPlane{}}, generation_));
     stream_ = stream;
     return true;
 }
@@ -296,8 +313,14 @@ WorkspaceRequirements DSparkCUDAMarkovStage::quoteWorkspace(const DeepSeekV4Draf
     const auto partials = dsparkMarkovPartials(m.block().vocab);
     out.buffers.emplace_back(kValues, partials * sizeof(float));
     out.buffers.emplace_back(kIds, partials * sizeof(std::int32_t));
+    const auto keep = [&](const char *name, std::size_t bytes) {
+        out.buffers.emplace_back(name, bytes, 256u, true, WorkspaceExecutionRegime::Any, WorkspaceContentLifetime::SerialGraphFamily);
+    };
     if (const auto bytes = headPlaneBytes(m, participants))
-        out.buffers.emplace_back(kHeadPlane, bytes, 256u, true, WorkspaceExecutionRegime::Any, WorkspaceContentLifetime::SerialGraphFamily);
+    {
+        keep(kHeadPlane, bytes);
+        if (copiesBias(m)) keep(kBiasPlane, CUDADraftHeadPlane::bytes(mostColumns(m.block().vocab, participants), m.markovRank()));
+    }
     if (ggufToTensorType(m.global(G::MarkovOutput).tensor.type) == TensorType::Q8_0)
     {
         const auto rank = m.markovRank();

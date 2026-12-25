@@ -364,13 +364,18 @@ TEST_F(DeepSeekV4CUDAKernels, DSparkSharedVocabularyReplay)
     } whole, own, fewer;
     const auto states = randomVector(h.count, 401), noise = randomVector(head.count, 402, 0.02f), bias = randomVector(w2.count, 403, 0.02f);
     upload(h, states);
-    upload(w1, randomVector(w1.count, 404));
+    const auto inputWeights = randomVector(w1.count, 404);
+    upload(w1, inputWeights);
     upload(confWeight, randomVector(confWeight.count, 405));
     upload(anchor, std::vector<int>{1234});
     std::vector<std::uint16_t> biasWords(w2.count);
     std::ranges::transform(bias, biasWords.begin(), half);
     // Head projection of rows [2, hidden] on the columns [first, first + count), dense, then the program.
+    DeviceBuffer<std::uint8_t> biasBytes(llaminar2::deepseek4::CUDADraftHeadPlane::bytes(vocab, rank));
+    bool held = false; // Whether the blocks hold an eight-bit copy of the bias columns, or read the BF16 matrix in every row.
     const auto run = [&](Results &to, int first, int count, const llaminar2::PeerPushBinding &peer, int proposals) {
+        const auto bias = held ? llaminar2::deepseek4::CUDADraftHeadPlane::encode(w2.data, first, count, rank, {reinterpret_cast<std::byte *>(biasBytes.data), biasBytes.count}, stream_)
+                               : llaminar2::deepseek4::CUDADraftHeadPlane{};
         for (auto *f : {&to.logits, &to.bias, &to.conf, &to.probability}) upload(*f, std::vector<float>(f->count, poison));
         for (auto *i : {&to.support, &to.proposal}) upload(*i, std::vector<int>(i->count, -5));
         const bool shared = peer.endpoints != nullptr;
@@ -378,7 +383,7 @@ TEST_F(DeepSeekV4CUDAKernels, DSparkSharedVocabularyReplay)
             .rows = {vocab, hidden, rank, h.data, embedding.data, to.bias.data, to.logits.data, confInput.data, confWeight.data, WeightFormat::FP32, to.conf.data},
             .blockRows = proposals, .vocab = vocab, .anchor = anchor.data, .inputWeights = w1.data, .biasWeights = Projection{Projection::Encoding::BF16, w2.data, vocab, rank},
             .partialIds = {partialId.data, partials}, .partialValues = {partial.data, partials}, .supportStride = 1, .support = to.support.data,
-            .probability = to.probability.data, .proposal = to.proposal.data, .firstColumn = shared ? first : 0, .columns = shared ? count : 0, .peer = peer}, 7u);
+            .probability = to.probability.data, .proposal = to.proposal.data, .firstColumn = shared ? first : 0, .columns = shared ? count : 0, .peer = peer, .bias = bias}, 7u);
         const auto plane = llaminar2::deepseek4::CUDADraftHeadPlane::encode(head.data, first, count, hidden, {reinterpret_cast<std::byte *>(planeBytes.data), planeBytes.count}, stream_);
         llaminar2::CUDAGraphCapture graph(stream_, ordinal);
         ASSERT_TRUE(graph.beginCapture());
@@ -388,9 +393,12 @@ TEST_F(DeepSeekV4CUDAKernels, DSparkSharedVocabularyReplay)
         ASSERT_TRUE(graph.instantiate());
         ASSERT_TRUE(graph.launch());
     };
+    for (const bool copy : {false, true})
     for (const auto &best : {std::vector<int>{100}, std::vector<int>{8000}, std::vector<int>{middle - 1, middle}})
     {
         SCOPED_TRACE(best.front());
+        SCOPED_TRACE(copy ? "held bias" : "bias read in every row");
+        held = copy;
         std::vector<std::uint16_t> words(head.count);
         std::ranges::transform(noise, words.begin(), half);
         auto biased = biasWords;
@@ -409,6 +417,12 @@ TEST_F(DeepSeekV4CUDAKernels, DSparkSharedVocabularyReplay)
         int wrong = 0;
         for (int i = 0; i < vocab; ++i) wrong += qat::bitsOf(all[(rows - 1) * vocab + i]) != qat::bitsOf(last[i] + allBias[i]);
         EXPECT_EQ(wrong, 0);
+        if (held) // The last row follows the first winner.
+        {
+            const auto from = inputWeights.begin() + std::ptrdiff_t(best.front()) * rank;
+            const auto expected = draftHeadOracle(biased, vocab, rank, {from, from + rank});
+            EXPECT_EQ(std::memcmp(allBias.data(), expected.data(), std::size_t(vocab) * sizeof(float)), 0);
+        }
         // A drafter whose last rows cannot be verified computes fewer proposals. The first ones keep their bits, and nothing else is written.
         ASSERT_NO_FATAL_FAILURE(run(fewer, 0, vocab, {}, 1));
         const auto expectPrefix = [](const auto &shorter, const auto &longer, std::size_t live, auto untouched) {
