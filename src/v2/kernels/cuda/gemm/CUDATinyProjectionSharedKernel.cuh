@@ -5,8 +5,8 @@
  * A CTA stages eight native weight rows and a small tile of FP32 activation
  * rows. Eight column-owning warps reuse those operands without changing any
  * multiply-add, partial accumulator, or reduction edge from serial projection.
- * The kernel owns only CTA-local storage: model weights, graph pointer arrays,
- * activations and outputs remain in their existing persistent allocations.
+ * The kernel owns only CTA-local storage: model weights, activations and
+ * outputs remain in their existing persistent allocations.
  * This header defines physical candidates, not their dispatch/economy policy.
  */
 #pragma once
@@ -21,6 +21,20 @@
 
 namespace llaminar2::cuda::detail
 {
+/**
+ * @brief Device addresses of the matrices of up to eight projections, passed by value.
+ *
+ * The addresses are fixed when a graph is recorded, so they travel in the launch
+ * arguments. A table in device memory would need a kernel of its own to fill it.
+ */
+struct TinyProjectionPointers
+{
+    static constexpr int kMaxBatch = 8;
+    const float *A[kMaxBatch]; ///< Activations [M,K].
+    const float *B[kMaxBatch]; ///< Weights [N,K] in their native type.
+    float *C[kMaxBatch];       ///< Disjoint FP32 outputs [M,N].
+};
+
 /**
  * @brief Expand a persistent native floating weight without changing its bits.
  * @tparam Weight Native FP32, FP16 or BF16 storage type.
@@ -93,22 +107,18 @@ __device__ __forceinline__ auto resolveTinyProjectionRows(
  * @tparam RowsPerCTA Compiled physical row tile: 2, 4 or 8.
  * @tparam Activation Physical FP32 or FP16 activation element, widened before arithmetic.
  * @tparam Rows Compact prefix/request or original interval argument selected at recording.
- * @param activations Device pointer array of FP32 activation matrices [M,K].
- * @param weights Device pointer array using the existing floating-projection ABI;
- *                each address owns a native Weight matrix [N,K].
- * @param outputs Device pointer array of disjoint FP32 output matrices [M,N].
+ * @param operands Device addresses of each projection; weights are native Weight matrices.
  * @param m Positive activation row count.
  * @param n Positive projection column count.
  * @param k Positive reduction width, including unaligned tails.
  * @pre Launch exactly 256 threads on an explicit non-null stream, with grid
- *      (ceil(N/8),ceil(M/RowsPerCTA),batch_count). Pointer arrays and matrices
+ *      (ceil(N/8),ceil(M/RowsPerCTA),batch_count). The matrices
  *      must be prepared, admitted, and alive for the complete captured replay.
  */
 template<class Weight, int RowsPerCTA, class Activation = float,
          class Rows = FloatingProjectionPrefixRows>
 __global__ __launch_bounds__(256, 2) void sharedTinyProjectionKernel(
-    const float *const *activations, const float *const *weights,
-    float *const *outputs, int m, int n, int k, const __grid_constant__ Rows row_range)
+    const __grid_constant__ TinyProjectionPointers operands, int m, int n, int k, const __grid_constant__ Rows row_range)
 {
     static_assert(RowsPerCTA == 2 || RowsPerCTA == 4 || RowsPerCTA == 8);
     constexpr int warp_width = 32;
@@ -129,9 +139,9 @@ __global__ __launch_bounds__(256, 2) void sharedTinyProjectionKernel(
     const auto authored = resolveTinyProjectionRows<RowsPerCTA>(row_range, first_row, m);
     if (authored.empty()) return;
     const int first_column = static_cast<int>(blockIdx.x) * columns_per_cta;
-    const Activation *a = reinterpret_cast<const Activation *>(activations[blockIdx.z]);
-    const Weight *b = reinterpret_cast<const Weight *>(weights[blockIdx.z]);
-    float *c = outputs[blockIdx.z];
+    const Activation *a = reinterpret_cast<const Activation *>(operands.A[blockIdx.z]);
+    const Weight *b = reinterpret_cast<const Weight *>(operands.B[blockIdx.z]);
+    float *c = operands.C[blockIdx.z];
     float partials[RowsPerCTA][parts_per_lane] = {};
 
     // The public width is a positive signed int. An unsigned induction value

@@ -2835,7 +2835,8 @@ namespace llaminar2
     }
 
     bool CUDAMoEKernel::groupRoutedSlots(const float *indices, const float *weights, const uint8_t *expert_mask,
-                                         int seq_len, int num_experts, int top_k, void *stream)
+                                         int seq_len, int num_experts, int top_k, void *stream,
+                                         const MoEGroupingPackedDirectory *tiles)
     {
         runtime_gate_plan_.reset();
         return cudaMoEGroupRoutes(device_route_grouping::Binding<float>{
@@ -2844,7 +2845,9 @@ namespace llaminar2
                 .active_experts = d_group_active_expert_ids_,
                 .grouped_tokens = d_group_token_indices_, .grouped_weights = d_group_weights_,
                 .grouped_of_slot = d_group_original_to_grouped_, .valid_expert_of_slot = d_group_original_expert_ids_,
-                .slots = seq_len * top_k, .experts = num_experts, .top_k = top_k},
+                .slots = seq_len * top_k, .experts = num_experts, .top_k = top_k,
+                .tiles = tiles ? tiles->words() : nullptr,
+                .tile_capacity = tiles ? static_cast<int>(tiles->capacityWords()) : 0},
             device_ordinal_, stream);
     }
 

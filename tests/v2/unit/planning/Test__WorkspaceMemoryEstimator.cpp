@@ -1387,14 +1387,13 @@ TEST(Test__WorkspaceMemoryEstimator, CUDAFloatingExpertsIncludeNestedBLASPointer
             base.merge(MoEWorkspaceBuffers::cudaMoE(rows * profile.expert_used_count, profile.d_model,
                 profile.expert_feed_forward_length, profile.expert_count, 1));
             const size_t expected = base.total_bytes_with_alignment() +
-                floating_gemm_abi::kBlasMatmulWorkspaceBytes + 6 * 256;
+                floating_gemm_abi::kBlasMatmulWorkspaceBytes + 3 * 256;
             EXPECT_EQ(WorkspaceMemoryEstimator::estimateRoutedExpertParticipant(profile, geometry), expected)
                 << format << " rows=" << rows;
             const auto contract = cuda::floating_gemm_workspace::projectionRequirements(rows, 512);
-            EXPECT_EQ(contract.buffers.size(), 7u); // Six pointer arrays plus library scratch; no blanket redirect.
+            EXPECT_EQ(contract.buffers.size(), 4u); // Three library pointer arrays plus library scratch; no blanket redirect.
             EXPECT_EQ(contract.find(GemmWorkspaceBuffers::CUDA_FP32_MAPPED_REDIRECT), nullptr);
             EXPECT_NE(contract.find(cuda::floating_gemm_workspace::kBatchedSameAAArray), nullptr);
-            EXPECT_NE(contract.find(GemmWorkspaceBuffers::CUDA_FP32_BATCH_A_PTRS), nullptr);
         }
     }
 

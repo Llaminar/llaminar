@@ -26,8 +26,6 @@
 #include <utility>
 #include <vector>
 
-extern "C" bool cudaFp32_stage_batched_projection_pointers(const float **, const float **,
-    float **, const float *const *, const float *const *, float *const *, int, int, void *);
 extern "C" bool rocmFp32_stage_batched_projection_pointers(const float **, const float **,
     float **, const float *const *, const float *const *, float *const *, int, int, void *);
 
@@ -67,9 +65,7 @@ bool enqueueHalfOracle(DeviceId device, const FixedHalfProjectionGroup &group,
         float *output = outputs[p];
         bool ok = false;
 #ifdef HAVE_CUDA
-        if (device.is_cuda()) ok = cudaFp32_stage_batched_projection_pointers(a,b,c,
-            &input,&weight,&output,1,device.ordinal,stream) &&
-            cudaFp16_tiny_batched_projection(a,b,c,m,group.columns(p),k,1,device.ordinal,stream,rows);
+        if (device.is_cuda()) ok = cudaFp16_tiny_batched_projection(&input,&weight,&output,m,group.columns(p),k,1,device.ordinal,stream,rows);
 #endif
 #ifdef HAVE_ROCM
         if (device.is_rocm()) ok = rocmFp32_stage_batched_projection_pointers(a,b,c,

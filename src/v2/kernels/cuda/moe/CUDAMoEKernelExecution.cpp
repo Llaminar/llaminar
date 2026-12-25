@@ -508,6 +508,21 @@ namespace llaminar2
         return true;
     }
 
+    MoEGroupingPackedDirectory CUDAMoEKernel::groupingTileDirectory(int seq_len, int num_experts, int top_k, void *stream) const
+    {
+        return MoEGroupingPackedDirectory::denseTiles(d_group_counts_, d_group_offsets_, d_group_active_expert_ids_,
+            d_prefill_imma_directory_, static_cast<size_t>(prefill_imma_directory_entries_cap_),
+            seq_len, top_k, num_experts, deviceId(), workspace_, ExplicitGPUStream(stream));
+    }
+
+    bool CUDAMoEKernel::groupingPublishedTiles(int seq_len, int num_experts, int top_k, void *stream) const
+    {
+        const auto directory = grouped_prefill_grouping_.borrowDirectory();
+        if (!directory.present()) return false;
+        (void)directory.requireMatching(groupingTileDirectory(seq_len, num_experts, top_k, stream));
+        return true;
+    }
+
     bool CUDAMoEKernel::prepareExpertGroupsAsync(ITensor *routing_indices, ITensor *routing_weights,
                                                  int seq_len, int num_experts, int top_k)
     {
@@ -567,8 +582,16 @@ namespace llaminar2
             return true;
         }
 
+        // Where the projections read a tile directory, the grouping writes it: it has every count.
+        std::optional<MoEGroupingPackedDirectory> tiles;
+        if (workspace_ && workspace_->hasBuffer(MoEWorkspaceBuffers::CUDA_PREFILL_WORK_DIRECTORY))
+        {
+            if (!ensureGroupedImmaDirectoryCapacity(total_slots, num_experts))
+                return false;
+            tiles = groupingTileDirectory(seq_len, num_experts, top_k, stream);
+        }
         if (!groupRoutedSlots(d_float_indices, d_float_weights, /*expert_mask=*/nullptr,
-                              seq_len, num_experts, top_k, stream))
+                              seq_len, num_experts, top_k, stream, tiles ? &*tiles : nullptr))
             return false;
 
         group_active_expert_slots_ = std::min(total_slots, num_experts);
@@ -585,7 +608,7 @@ namespace llaminar2
              {"top_k", std::to_string(top_k)},
              {"num_experts", std::to_string(num_experts)},
              {"total_slots", std::to_string(total_slots)}});
-        std::move(grouping_publication).publish();
+        std::move(grouping_publication).publish(tiles);
         return true;
     }
 
@@ -1342,6 +1365,7 @@ if (seq_len <= 0 || d_model <= 0 || intermediate <= 0 || num_experts <= 0 || top
                     prefill_policy.imma_down_columns,
                     prefill_policy.imma_gateup_schedule,
                     prefill_policy.imma_down_tile_rows,
+                    use_grouped_imma && groupingPublishedTiles(seq_len, num_experts, top_k, producer_stream),
                     device_ordinal_,
                     producer_stream, execution, CUDAMoERuntimeGateContract{}, swiglu_limit_);
             },
@@ -1882,6 +1906,7 @@ if (seq_len <= 0 || d_model <= 0 || intermediate <= 0 || num_experts <= 0 || top
                     prefill_policy.imma_down_columns,
                     prefill_policy.imma_gateup_schedule,
                     prefill_policy.imma_down_tile_rows,
+                    use_grouped_imma && groupingPublishedTiles(seq_len, num_experts, top_k, producer_stream),
                     device_ordinal_,
                     producer_stream, execution, gate_contract, swiglu_limit_);
             },

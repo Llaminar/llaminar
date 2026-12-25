@@ -138,4 +138,24 @@ bool launchROCmPlanarRecurrence(const PlanarRecurrenceInput& inputs,void* stream
  * @return Whether cold admission and native enqueue succeeded; never converts layout.
  */
 bool launchCUDAPlanarRecurrence(const PlanarRecurrenceInput& inputs,void* stream);
+/**
+ * @brief The merged projection of a prefill chunk whose Q, K and V are not split yet.
+ *
+ * The kernel that prepares Q and K reads each head from here and also copies V.
+ * Splitting then takes no kernel of its own, and the arithmetic is the same.
+ */
+struct MergedPrefillSource
+{
+    const float *merged = nullptr; ///< Null when the planar rows are already split.
+    float *value = nullptr;        ///< Where V goes; the same memory as PlanarRecurrenceInput::value.
+    int key_heads = 0;             ///< Heads of Q and K in a merged row.
+    int value_width = 0;
+    int value_offset = 0;          ///< First global value head of this participant.
+};
+/**
+ * @brief Split, prepare and run a prefill chunk of more than eight rows per request.
+ * @param inputs Scratch for the split rows, gates, state and output, as for the planar launch.
+ * @return False before any launch for invalid geometry, storage or stream.
+ */
+bool launchCUDAMergedPrefill(const PlanarRecurrenceInput &inputs, const MergedPrefillSource &source, void *stream);
 }

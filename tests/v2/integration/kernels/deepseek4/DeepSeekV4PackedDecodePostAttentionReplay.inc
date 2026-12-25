@@ -65,8 +65,6 @@ void DeepSeekV4CUDAKernels::replayPackedDecodePost(const char *packedFormat, int
     DeviceBuffer<DeviceMoELayerRuntime> runtime(1);
     DeviceBuffer<float> gatePartials(intermediate * gateParts * topK), upPartials(intermediate * gateParts * topK),
         downPartials(width * downParts * topK);
-    DeviceBuffer<const float *> aRefs(1), bRefs(1);
-    DeviceBuffer<float *> cRefs(1);
 
     if (allFloatingRoles)
         upload(lowWeight, randomVector(lowWeight.count, 3218u, 0.07f));
@@ -311,9 +309,7 @@ void DeepSeekV4CUDAKernels::replayPackedDecodePost(const char *packedFormat, int
         const auto project = [&](const float *a, const float *b, float *c, int n, int k) {
             const float *av[]{a}, *bv[]{b};
             float *cv[]{c};
-            ASSERT_TRUE(cudaFp32_stage_batched_projection_pointers(aRefs.data, bRefs.data, cRefs.data,
-                av, bv, cv, 1, ordinal, stream_));
-            ASSERT_TRUE(cudaFp32_tiny_batched_projection(aRefs.data, bRefs.data, cRefs.data, 1, n, k, 1, ordinal, stream_));
+            ASSERT_TRUE(cudaFp32_tiny_batched_projection(av, bv, cv, 1, n, k, 1, ordinal, stream_));
         };
         const auto expertReplay = [&](int count, int inventory, int offset, const int *selected, const float *routeWeights,
             std::int8_t *codes, float *scales, float *values) {

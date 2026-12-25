@@ -1016,6 +1016,60 @@ namespace llaminar2
                 device_ordinal_, stream_);
         }
 
+        /** @return Whether a chunk takes the route that splits, prepares and runs in two kernels. */
+        bool supportsPreNormMergedPrefill(
+            int requests, int per_request, int heads, int d_k, int d_v, bool use_qk_l2norm) const noexcept override
+        {
+            // Up to eight rows, and verifiers that keep every state, run the scalar recurrence on split rows.
+            return use_qk_l2norm && !verifier_state_capture_ && requests > 0 && per_request > 8 &&
+                   heads > 0 && d_v > 0 && (d_k == 64 || d_k == 128);
+        }
+
+        bool forwardPreNormMergedPrefill(
+            const float *d_merged_qkv,
+            const float *alpha, const float *beta_raw,
+            const float *A_log, const float *dt_bias,
+            float *output,
+            DeviceRequestRowRanges rows, int n_k_heads, int n_v_heads,
+            int d_k, int d_v, int global_v_head_offset) override
+        {
+            if (!stream_ || !d_merged_qkv ||
+                !supportsPreNormMergedPrefill(rows.requests(), rows.rowsPerRequest(), n_v_heads, d_k, d_v, true) ||
+                gdnDeinterleaveElementsPerRequest(rows, n_k_heads, n_v_heads, d_k, d_v) <= 0)
+                return false;
+            cudaGDN_gpu_set_device(device_ordinal_);
+            const size_t heads = static_cast<size_t>(rows.physicalRows()) * n_v_heads;
+            const size_t needed = heads * (2 * static_cast<size_t>(d_k) + d_v);
+            if (!bound_deinterleave_scratch_ || needed > bound_deinterleave_scratch_size_)
+            {
+                LOG_ERROR("[CUDAGatedDeltaNet] merged prefill needs " << needed << " floats of split rows, has "
+                          << (bound_deinterleave_scratch_ ? bound_deinterleave_scratch_size_ : 0));
+                return false;
+            }
+            float *q = bound_deinterleave_scratch_, *k = q + heads * d_k, *v = k + heads * d_k;
+            const int state_floats = n_v_heads * d_k * d_v;
+            const float *initial_state = nullptr;
+            float *updated_state = nullptr;
+            if (rows.requests() > 1)
+            {
+                if (!ensureRequestStateBank(rows.requests(), state_floats))
+                    return false;
+                initial_state = updated_state = request_state_bank_;
+            }
+            else
+            {
+                initial_state = requireState(state_floats, "CUDAGatedDeltaNet::forwardPreNormMergedPrefill");
+                updated_state = initial_state ? resolveVerifierStateDestination(state_floats, stream_) : nullptr;
+                if (!updated_state)
+                    return false;
+            }
+            return gdn::launchCUDAMergedPrefill(
+                {rows, n_v_heads, d_k, d_v, /*normalize_qk=*/true, q, k, v, alpha, beta_raw, A_log, dt_bias, output,
+                 initial_state, updated_state, nullptr, 0, 0, recurrence_layout_},
+                {.merged = d_merged_qkv, .value = v, .key_heads = n_k_heads, .value_width = d_v,
+                 .value_offset = global_v_head_offset}, stream_);
+        }
+
         // =====================================================================
         // IWorkspaceConsumer Interface
         // =====================================================================

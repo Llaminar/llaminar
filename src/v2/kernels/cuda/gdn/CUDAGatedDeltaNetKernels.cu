@@ -1472,6 +1472,7 @@ namespace
     }
 
     __global__ void cuda_gdn_prefill_preprocess_kernel(
+        const llaminar2::gdn::MergedPrefillSource source,
         float *__restrict__ Q,
         float *__restrict__ K,
         float *__restrict__ alpha,
@@ -1512,6 +1513,22 @@ namespace
 
         float *q_head = Q + row * qk_stride + h * d_k;
         float *k_head = K + row * qk_stride + h * d_k;
+        const float *q_source = q_head, *k_source = k_head;
+        if (source.merged)
+        {
+            const int key_width = source.key_heads * d_k;
+            const float *merged = source.merged +
+                static_cast<size_t>(row) * (2 * key_width + n_heads * source.value_width);
+            int source_head = (h + source.value_offset) % source.key_heads;
+            if (source_head < 0)
+                source_head += source.key_heads;
+            q_source = merged + source_head * d_k;
+            k_source = q_source + key_width;
+            const float *v_source = merged + 2 * key_width + h * source.value_width;
+            float *v_head = source.value + (static_cast<size_t>(row) * n_heads + h) * source.value_width;
+            for (int i = tid; i < source.value_width; i += block_size)
+                v_head[i] = v_source[i];
+        }
 
         // Decode uses one fixed warp to reduce D_K. Long prefill must use that
         // same tree so preprocessing does not introduce a batch-size-dependent
@@ -1526,7 +1543,7 @@ namespace
                 float q_sum = 0.0f;
                 for (int i = lane_id; i < d_k; i += 32)
                 {
-                    const float qv = q_head[i];
+                    const float qv = q_source[i];
                     q_sum += qv * qv;
                 }
                 for (int offset = 16; offset > 0; offset >>= 1)
@@ -1539,7 +1556,7 @@ namespace
             const float q_inv =
                 scale / sqrtf(norm_sum + 1e-6f);
             for (int i = tid; i < d_k; i += block_size)
-                q_head[i] *= q_inv;
+                q_head[i] = q_source[i] * q_inv;
             __syncthreads();
 
             if (tid < 32)
@@ -1547,7 +1564,7 @@ namespace
                 float k_sum = 0.0f;
                 for (int i = lane_id; i < d_k; i += 32)
                 {
-                    const float kv = k_head[i];
+                    const float kv = k_source[i];
                     k_sum += kv * kv;
                 }
                 for (int offset = 16; offset > 0; offset >>= 1)
@@ -1560,12 +1577,16 @@ namespace
             const float k_inv =
                 1.0f / sqrtf(norm_sum + 1e-6f);
             for (int i = tid; i < d_k; i += block_size)
-                k_head[i] *= k_inv;
+                k_head[i] = k_source[i] * k_inv;
         }
         else
         {
             for (int i = tid; i < d_k; i += block_size)
-                q_head[i] *= scale;
+            {
+                q_head[i] = q_source[i] * scale;
+                if (source.merged)
+                    k_head[i] = k_source[i];
+            }
         }
 
         if (tid == 0)
@@ -2835,7 +2856,8 @@ extern "C"
         int max_snapshot_rows,
         const int *device_effective_seq_len,
         void *stream,
-        GDNRecurrenceStateLayout state_layout = GDNRecurrenceStateLayout::KeyMajorValueContiguous)
+        GDNRecurrenceStateLayout state_layout = GDNRecurrenceStateLayout::KeyMajorValueContiguous,
+        const llaminar2::gdn::MergedPrefillSource &source = {})
     {
         if (!llaminar2::validGDNRecurrenceStateLayout(state_layout)) return false;
         if (!Q || !K || !V || !alpha || !beta_raw || !A_log || !dt_bias ||
@@ -2862,7 +2884,10 @@ extern "C"
          * schedule. Ordinary long prefill has no complete capture matrix and
          * retains the throughput-oriented row-split implementation below.
          */
-        if (request_seq_len <= 8 || complete_verifier_capture)
+        const bool scalar_recurrence = request_seq_len <= 8 || complete_verifier_capture;
+        if (source.merged && (scalar_recurrence || !source.value || source.key_heads <= 0 || source.value_width != d_v))
+            return false; // The scalar recurrence reads split rows only.
+        if (scalar_recurrence)
         {
             if (llaminar2::debugEnv().runtime_debug.cuda_gdn_pointer_trace)
             {
@@ -2909,7 +2934,7 @@ extern "C"
 
         const int preprocess_blocks = seq_len * n_heads;
         cuda_gdn_prefill_preprocess_kernel<<<preprocess_blocks, 64, 0, (cudaStream_t)stream>>>(
-            const_cast<float *>(Q), const_cast<float *>(K),
+            source, const_cast<float *>(Q), const_cast<float *>(K),
             const_cast<float *>(alpha), const_cast<float *>(beta_raw),
             A_log, dt_bias,
             device_effective_seq_len,
@@ -3691,6 +3716,19 @@ namespace llaminar2::gdn
             p.heads, p.key_width, p.value_width, p.normalize_qk,
             p.snapshots, p.snapshot_stride_floats, p.max_snapshot_rows,
             p.rows.lengthOwner(), stream, p.recurrence_layout);
+    }
+
+    bool launchCUDAMergedPrefill(const PlanarRecurrenceInput &p, const MergedPrefillSource &source, void *stream)
+    {
+        if (reinterpret_cast<std::uintptr_t>(stream) <= 2 || !source.merged ||
+            !validPlanarRecurrenceStorage(p) || !validCUDAPlanarPreprocessStorage(p)) return false;
+        return cuda_gdn_chunk_forward_batched_route(
+            p.query, p.key, p.value, p.alpha, p.beta_raw, p.A_log, p.dt_bias,
+            p.output, p.initial_state, p.updated_state,
+            p.rows.physicalRows(), p.rows.requests(), p.rows.rowsPerRequest(),
+            p.heads, p.key_width, p.value_width, p.normalize_qk,
+            p.snapshots, p.snapshot_stride_floats, p.max_snapshot_rows,
+            p.rows.lengthOwner(), stream, p.recurrence_layout, source);
     }
 
 }

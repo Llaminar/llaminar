@@ -15416,6 +15416,12 @@ add_v2_test(V2_Integration_CUDAShortConvPrefillReplay
     LABELS "V2;Integration;ProductionTestPreflight;CUDA;GatedDeltaNet;Prefill;GraphCapture;ByteExact;Replay;Regression"
     MPI_PROCS 1 NO_MODELS TIMEOUT 120 RESOURCE_LOCK cuda_gpu_0
     ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1")
+add_v2_test(V2_Integration_CUDAGDNMergedPrefillReplay
+    COMMAND $<TARGET_FILE:v2_integration_cuda_gdn_padded_real_length>
+        --gtest_filter=Test__CUDAGDNPaddedRealLength.MergedPrefillSplitsInItsPreparationByteExact
+    LABELS "V2;Integration;ProductionTestPreflight;CUDA;GatedDeltaNet;Prefill;GraphCapture;ByteExact;Replay;Regression"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 120 RESOURCE_LOCK cuda_gpu_0
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1")
 # Both immutable persistent formats use the existing production CUDA fixture.
 add_v2_test(V2_Integration_CUDAGDNValueMajorAllRows
     COMMAND $<TARGET_FILE:v2_integration_cuda_gdn_padded_real_length>

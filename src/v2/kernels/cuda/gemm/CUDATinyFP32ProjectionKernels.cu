@@ -42,13 +42,8 @@ namespace
     constexpr int TINY_PROJECTION_SHARED_MIN_COLUMNS = 32;
     constexpr int TINY_PROJECTION_SHARED_MIN_K = 256;
 
-    /** @brief By-value capture payload referencing already admitted persistent matrices. */
-    struct Fp32BatchedProjectionPointers
-    {
-        const float *A[TINY_FP32_MAX_BATCH];
-        const float *B[TINY_FP32_MAX_BATCH];
-        float *C[TINY_FP32_MAX_BATCH];
-    };
+    using Fp32BatchedProjectionPointers = llaminar2::cuda::detail::TinyProjectionPointers;
+    static_assert(TINY_FP32_MAX_BATCH == Fp32BatchedProjectionPointers::kMaxBatch);
 
     /** @brief Native weight encodings accepted by the projection launch bridges. */
     enum TinyProjectionWeightDtype
@@ -193,9 +188,7 @@ namespace
      * the register-tiled prefill schedule becomes economical with more rows.
      * @tparam WeightDtype Native FP32, FP16 or BF16 weight encoding.
      * @tparam HalfActivation Select actual half A without changing arithmetic ownership.
-     * @param d_A_array Device array of persistent FP32 activation matrices [M,K].
-     * @param d_B_array Device array of persistent native weight matrices [N,K].
-     * @param d_C_array Device array of disjoint FP32 output matrices [M,N].
+     * @param operands Device addresses of activations [M,K], native weights [N,K] and disjoint outputs [M,N].
      * @param M Number of activation rows.
      * @param N Number of output columns.
      * @param K Reduction width; each original thread visits stride-256 positions.
@@ -203,14 +196,13 @@ namespace
     template <int WeightDtype, bool HalfActivation = false, class Rows = llaminar2::FloatingProjectionPrefixRows>
     __global__ __launch_bounds__(TINY_FP32_BLOCK)
     void floating_tiny_block_projection_kernel(
-        const float *const *d_A_array, const float *const *d_B_array,
-        float *const *d_C_array, int M, int N, int K,
+        const __grid_constant__ Fp32BatchedProjectionPointers operands, int M, int N, int K,
         const __grid_constant__ Rows row_range)
     {
         const int n = blockIdx.x, m = blockIdx.y, batch = blockIdx.z;
         if (!row_range.rowIsActiveUniform(m) || n >= N) return;
-        const float *a = d_A_array[batch], *b = d_B_array[batch];
-        float *c = d_C_array[batch];
+        const float *a = operands.A[batch], *b = operands.B[batch];
+        float *c = operands.C[batch];
         if (!a || !b || !c) return;
         __shared__ float parts[TINY_FP32_BLOCK];
         const float result = floating_tile::originalBlockDot(K,
@@ -229,16 +221,15 @@ namespace
     template <int WeightDtype, bool HalfActivation = false, class Rows = llaminar2::FloatingProjectionPrefixRows>
     __global__ __launch_bounds__(TINY_FP32_BLOCK)
     void floating_tiny_block_m1_4col_projection_kernel(
-        const float *const *d_A_array, const float *const *d_B_array,
-        float *const *d_C_array, int N, int K,
+        const __grid_constant__ Fp32BatchedProjectionPointers operands, int N, int K,
         const __grid_constant__ Rows row_range)
     {
         if (!row_range.rowIsActiveUniform(0)) return;
         const int n_base = static_cast<int>(blockIdx.x) * 4;
         const int batch = static_cast<int>(blockIdx.z);
         if (n_base >= N) return;
-        const float *a = d_A_array[batch], *b = d_B_array[batch];
-        float *c = d_C_array[batch];
+        const float *a = operands.A[batch], *b = operands.B[batch];
+        float *c = operands.C[batch];
         if (!a || !b || !c) return;
 
         float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
@@ -477,8 +468,7 @@ namespace
     __global__ __launch_bounds__(TINY_FP32_BLOCK, MaxRows == 8 ? 3 : 2)
 #endif
     void floating_tiny_block_multirow_projection_kernel(
-        const float *const *d_A_array, const float *const *d_B_array,
-        float *const *d_C_array, int M, int N, int K,
+        const __grid_constant__ Fp32BatchedProjectionPointers operands, int M, int N, int K,
         const __grid_constant__ Rows row_range)
     {
         static_assert(MaxRows == 8 || MaxRows == 16);
@@ -505,9 +495,9 @@ namespace
         }
         if (active_mask == 0u) return;
 
-        const float *__restrict__ a = d_A_array[batch];
-        const float *__restrict__ b = d_B_array[batch];
-        float *__restrict__ c = d_C_array[batch];
+        const float *__restrict__ a = operands.A[batch];
+        const float *__restrict__ b = operands.B[batch];
+        float *__restrict__ c = operands.C[batch];
         if (!a || !b || !c) return;
 
         __shared__ float parts[8][TINY_FP32_BLOCK];
@@ -821,35 +811,6 @@ namespace
     }
 
     /**
-     * @brief Stage host-known projection pointers into workspace-owned device arrays.
-     *
-     * CUDA graph capture cannot safely depend on ad-hoc host-to-device copies or
-     * hidden allocations.  The caller passes stable graph/workspace buffers, and
-     * this tiny kernel writes the pointer arrays on the same explicit stream that
-     * will run the projection kernel.
-     * @param ptrs By-value bundle of already allocated device addresses.
-     * @param d_A_array Destination device activation-pointer array.
-     * @param d_B_array Destination device weight-pointer array.
-     * @param d_C_array Destination device output-pointer array.
-     * @param batch_count Number of valid entries in the bundle.
-     */
-    __global__ void fp32_stage_batched_projection_pointers_kernel(
-        const Fp32BatchedProjectionPointers ptrs,
-        const float **__restrict__ d_A_array,
-        const float **__restrict__ d_B_array,
-        float **__restrict__ d_C_array,
-        int batch_count)
-    {
-        const int batch = static_cast<int>(threadIdx.x);
-        if (batch >= batch_count)
-            return;
-
-        d_A_array[batch] = ptrs.A[batch];
-        d_B_array[batch] = ptrs.B[batch];
-        d_C_array[batch] = ptrs.C[batch];
-    }
-
-    /**
      * @brief Project one output per warp with the fixed 256-part arithmetic tree.
      *
      * Lane L carries the old threads L, L+32, ..., L+224 in eight independent
@@ -861,9 +822,7 @@ namespace
      * block barriers. Tail columns return as complete warps before shuffles.
      *
      * @tparam WeightDtype FP32, FP16 or BF16 persistent weight encoding.
-     * @param d_A_array Device array of FP32 activation matrices [M,K].
-     * @param d_B_array Device array of weight matrices [N,K].
-     * @param d_C_array Device array of FP32 output matrices [M,N].
+     * @param operands Device addresses of activations [M,K], native weights [N,K] and disjoint outputs [M,N].
      * @param M Number of independent activation rows.
      * @param N Number of output columns per projection.
      * @param K Reduction width; positive unaligned tails are supported.
@@ -871,9 +830,7 @@ namespace
     template <int WeightDtype, bool HalfActivation = false, class Rows = llaminar2::FloatingProjectionPrefixRows>
     __global__ __launch_bounds__(TINY_FP32_BLOCK)
         void floating_tiny_warp_projection_kernel(
-            const float *const *__restrict__ d_A_array,
-            const float *const *__restrict__ d_B_array,
-            float *const *__restrict__ d_C_array,
+            const __grid_constant__ Fp32BatchedProjectionPointers operands,
             int M,
             int N,
             int K,
@@ -889,9 +846,9 @@ namespace
         if (!row_range.rowIsActiveUniform(m) || n >= N)
             return;
 
-        const float *A = d_A_array[batch];
-        const float *B = d_B_array[batch];
-        float *C = d_C_array[batch];
+        const float *A = operands.A[batch];
+        const float *B = operands.B[batch];
+        float *C = operands.C[batch];
         if (!A || !B || !C)
             return;
 
@@ -937,9 +894,7 @@ namespace
      * its compiled conversion/load schedule favors four rows over eight.
      * @tparam WeightDtype Native weight encoding.
      * @tparam HalfActivation Select actual half A; default retains FP32 A.
-     * @param a Device activation-pointer array.
-     * @param b Device weight-pointer array.
-     * @param c Device output-pointer array with disjoint matrix destinations.
+     * @param operands Device addresses of the matrices, one set per projection.
      * @param m Activation rows.
      * @param n Output columns.
      * @param k Reduction width.
@@ -947,8 +902,7 @@ namespace
      * @param stream Exact non-null stream validated by the public launch bridge.
      */
     template <int WeightDtype, bool HalfActivation = false, class Rows = llaminar2::FloatingProjectionPrefixRows>
-    void launch_tiny_projection(const float *const *a, const float *const *b,
-                                float *const *c, int m, int n, int k,
+    void launch_tiny_projection(const Fp32BatchedProjectionPointers &operands, int m, int n, int k,
                                 int batches, cudaStream_t stream,
                                 Rows row_range)
     {
@@ -960,21 +914,21 @@ namespace
                 const int grid_cols = (n + kCols - 1) / kCols;
                 if (m <= 8)
                     floating_tiny_block_multirow_projection_kernel<WeightDtype, HalfActivation, 8, Rows, kCols>
-                        <<<dim3(grid_cols, 1, batches), TINY_FP32_BLOCK, 0, stream>>>(a, b, c, m, n, k, row_range);
+                        <<<dim3(grid_cols, 1, batches), TINY_FP32_BLOCK, 0, stream>>>(operands, m, n, k, row_range);
                 else
                     floating_tiny_block_multirow_projection_kernel<WeightDtype, HalfActivation, 16, Rows, kCols>
-                        <<<dim3(grid_cols, 1, batches), TINY_FP32_BLOCK, 0, stream>>>(a, b, c, m, n, k, row_range);
+                        <<<dim3(grid_cols, 1, batches), TINY_FP32_BLOCK, 0, stream>>>(operands, m, n, k, row_range);
             }
             else if (m == 1 && n >= 256)
             {
                 const int grid_cols = (n + 3) / 4;
                 floating_tiny_block_m1_4col_projection_kernel<WeightDtype, HalfActivation, Rows>
-                    <<<dim3(grid_cols, 1, batches), TINY_FP32_BLOCK, 0, stream>>>(a, b, c, n, k, row_range);
+                    <<<dim3(grid_cols, 1, batches), TINY_FP32_BLOCK, 0, stream>>>(operands, n, k, row_range);
             }
             else
             {
                 floating_tiny_block_projection_kernel<WeightDtype, HalfActivation, Rows>
-                    <<<dim3(n, m, batches), TINY_FP32_BLOCK, 0, stream>>>(a, b, c, m, n, k, row_range);
+                    <<<dim3(n, m, batches), TINY_FP32_BLOCK, 0, stream>>>(operands, m, n, k, row_range);
             }
         }
         else if (m >= TINY_PROJECTION_SHARED_MIN_ROWS &&
@@ -987,12 +941,12 @@ namespace
             constexpr int rows = WeightDtype == TINY_PROJECTION_WEIGHT_FP16 ? 4 : 8;
             llaminar2::cuda::detail::sharedTinyProjectionKernel<Weight, rows, std::conditional_t<HalfActivation, __half, float>, Rows>
                 <<<dim3((n-1)/TINY_PROJECTION_WARPS+1, (m-1)/rows+1, batches),
-                   TINY_FP32_BLOCK, 0, stream>>>(a, b, c, m, n, k, row_range);
+                   TINY_FP32_BLOCK, 0, stream>>>(operands, m, n, k, row_range);
         }
         else
             floating_tiny_warp_projection_kernel<WeightDtype, HalfActivation, Rows>
                 <<<dim3((n + TINY_PROJECTION_WARPS - 1) / TINY_PROJECTION_WARPS, m, batches),
-                   TINY_FP32_BLOCK, 0, stream>>>(a, b, c, m, n, k, row_range);
+                   TINY_FP32_BLOCK, 0, stream>>>(operands, m, n, k, row_range);
     }
 
     /**
@@ -1112,105 +1066,41 @@ namespace
 } // namespace
 
 /**
- * @brief Publish stable projection pointers through a capturable explicit-stream kernel.
- * @param d_A_array Persistent device storage for activation pointers.
- * @param d_B_array Persistent device storage for weight pointers.
- * @param d_C_array Persistent device storage for output pointers.
- * @param h_A_ptrs Host-known activation addresses embedded by value in the launch.
- * @param h_B_ptrs Host-known weight addresses embedded by value in the launch.
- * @param h_C_ptrs Host-known output addresses embedded by value in the launch.
- * @param batch_count Number of valid entries, from one through eight.
- * @param device_id Owning CUDA device.
- * @param stream Exact non-null CUDA stream.
- * @return False with a diagnostic on invalid input or CUDA submission failure.
+ * @brief Copy the matrix addresses of a launch into its arguments.
+ * @param a,b,c Host arrays with @p count device addresses each.
+ * @return Whether the count fits and no address is missing.
  */
-extern "C" bool cudaFp32_stage_batched_projection_pointers(
-    const float **d_A_array,
-    const float **d_B_array,
-    float **d_C_array,
-    const float *const *h_A_ptrs,
-    const float *const *h_B_ptrs,
-    float *const *h_C_ptrs,
-    int batch_count,
-    int device_id,
-    void *stream)
+static bool projectionOperands(const float *const *a, const float *const *b, float *const *c, int count,
+                               Fp32BatchedProjectionPointers &operands)
 {
-    if (!d_A_array || !d_B_array || !d_C_array ||
-        !h_A_ptrs || !h_B_ptrs || !h_C_ptrs ||
-        batch_count <= 0 || batch_count > TINY_FP32_MAX_BATCH ||
-        !stream)
+    if (!a || !b || !c || count <= 0 || count > TINY_FP32_MAX_BATCH) return false;
+    for (int i = 0; i < count; ++i)
     {
-        std::fprintf(
-            stderr,
-            "[cudaFp32_stage_batched_projection_pointers] invalid arguments: batch=%d stream=%p\n",
-            batch_count,
-            stream);
-        return false;
-    }
-
-    Fp32BatchedProjectionPointers ptrs{};
-    for (int i = 0; i < batch_count; ++i)
-    {
-        if (!h_A_ptrs[i] || !h_B_ptrs[i] || !h_C_ptrs[i])
-        {
-            std::fprintf(
-                stderr,
-                "[cudaFp32_stage_batched_projection_pointers] null pointer in batch %d\n",
-                i);
-            return false;
-        }
-        ptrs.A[i] = h_A_ptrs[i];
-        ptrs.B[i] = h_B_ptrs[i];
-        ptrs.C[i] = h_C_ptrs[i];
-    }
-
-    cudaError_t err = cudaSetDevice(device_id);
-    if (err != cudaSuccess)
-    {
-        std::fprintf(
-            stderr,
-            "[cudaFp32_stage_batched_projection_pointers] cudaSetDevice failed: %s\n",
-            cudaGetErrorString(err));
-        return false;
-    }
-
-    auto cuda_stream = static_cast<cudaStream_t>(stream);
-    fp32_stage_batched_projection_pointers_kernel<<<1, TINY_FP32_MAX_BATCH, 0, cuda_stream>>>(
-        ptrs,
-        d_A_array,
-        d_B_array,
-        d_C_array,
-        batch_count);
-
-    err = cudaGetLastError();
-    if (err != cudaSuccess)
-    {
-        std::fprintf(
-            stderr,
-            "[cudaFp32_stage_batched_projection_pointers] launch failed: %s\n",
-            cudaGetErrorString(err));
-        return false;
+        if (!a[i] || !b[i] || !c[i]) return false;
+        operands.A[i] = a[i];
+        operands.B[i] = b[i];
+        operands.C[i] = c[i];
     }
     return true;
 }
 
 /**
  * @brief Enqueue fixed-order FP32 projections without allocation or synchronization.
- * @param d_A_array Device pointers to FP32 activation matrices [M,K].
- * @param d_B_array Device pointers to FP32 weight matrices [N,K].
- * @param d_C_array Device pointers to disjoint FP32 destinations [M,N].
+ * @param h_A Host array of device addresses of FP32 activation matrices [M,K].
+ * @param h_B Host array of device addresses of FP32 weight matrices [N,K].
+ * @param h_C Host array of device addresses of disjoint FP32 destinations [M,N].
  * @param M Positive activation-row count.
  * @param N Positive output-column count.
  * @param K Positive reduction width.
  * @param batch_count Projection count in [1,8].
  * @param device_id Owning device.
- * @param stream Exact non-null CUDA stream ordering pointer publication and execution.
+ * @param stream Exact non-null CUDA stream ordering the inputs and the execution.
  * @return False with a diagnostic on invalid input or CUDA submission failure.
  */
 extern "C" bool cudaFp32_tiny_batched_projection(
-    const float *const *d_A_array,
-    const float *const *d_B_array,
-    float *const *d_C_array,
+    const float *const *h_A,
+    const float *const *h_B,
+    float *const *h_C,
     int M,
     int N,
     int K,
@@ -1225,11 +1115,11 @@ extern "C" bool cudaFp32_tiny_batched_projection(
         (request_rows && request_rows->physicalRows()!=M))return false;
     return llaminar2::FloatingProjectionRows::dispatchNative(M,row_range,request_rows, [&](auto rows) {
         using Rows = decltype(rows);
-        if (!d_A_array || !d_B_array || !d_C_array ||
+        Fp32BatchedProjectionPointers operands{};
+        if (!projectionOperands(h_A, h_B, h_C, batch_count, operands) ||
             M <= 0 ||
             N <= 0 ||
             K <= 0 ||
-            batch_count <= 0 || batch_count > TINY_FP32_MAX_BATCH ||
             !stream)
         {
             std::fprintf(
@@ -1254,7 +1144,7 @@ extern "C" bool cudaFp32_tiny_batched_projection(
         }
 
         launch_tiny_projection<TINY_PROJECTION_WEIGHT_FP32, false, Rows>(
-            d_A_array, d_B_array, d_C_array, M, N, K, batch_count, static_cast<cudaStream_t>(stream), rows);
+            operands, M, N, K, batch_count, static_cast<cudaStream_t>(stream), rows);
 
         err = cudaGetLastError();
         if (err != cudaSuccess)
@@ -1271,22 +1161,22 @@ extern "C" bool cudaFp32_tiny_batched_projection(
 
 /**
  * @brief Enqueue native FP16/BF16-weight projections with unchanged FP32 arithmetic.
- * @param d_A_array Device pointers to FP32 activation matrices [M,K].
- * @param d_B_array Device pointers to native 16-bit weight matrices [N,K].
- * @param d_C_array Device pointers to disjoint FP32 destinations [M,N].
+ * @param h_A Host array of device addresses of FP32 activation matrices [M,K].
+ * @param h_B Host array of device addresses of native 16-bit weight matrices [N,K].
+ * @param h_C Host array of device addresses of disjoint FP32 destinations [M,N].
  * @param M Positive activation-row count.
  * @param N Positive output-column count.
  * @param K Positive reduction width.
  * @param batch_count Projection count in [1,8].
  * @param weight_dtype Existing bridge encoding: zero for FP16, one for BF16.
  * @param device_id Owning device.
- * @param stream Exact non-null CUDA stream ordering pointer publication and execution.
+ * @param stream Exact non-null CUDA stream ordering the inputs and the execution.
  * @return False with a diagnostic on invalid input or CUDA submission failure.
  */
 extern "C" bool cudaFp32x16_tiny_batched_projection(
-    const float *const *d_A_array,
-    const float *const *d_B_array,
-    float *const *d_C_array,
+    const float *const *h_A,
+    const float *const *h_B,
+    float *const *h_C,
     int M,
     int N,
     int K,
@@ -1302,11 +1192,11 @@ extern "C" bool cudaFp32x16_tiny_batched_projection(
         (request_rows && request_rows->physicalRows()!=M))return false;
     return llaminar2::FloatingProjectionRows::dispatchNative(M,row_range,request_rows, [&](auto rows) {
         using Rows = decltype(rows);
-        if (!d_A_array || !d_B_array || !d_C_array ||
+        Fp32BatchedProjectionPointers operands{};
+        if (!projectionOperands(h_A, h_B, h_C, batch_count, operands) ||
             M <= 0 ||
             N <= 0 ||
             K <= 0 ||
-            batch_count <= 0 || batch_count > TINY_FP32_MAX_BATCH ||
             (weight_dtype != TINY_PROJECTION_WEIGHT_FP16 &&
              weight_dtype != TINY_PROJECTION_WEIGHT_BF16) ||
             !stream)
@@ -1335,10 +1225,10 @@ extern "C" bool cudaFp32x16_tiny_batched_projection(
 
         if (weight_dtype == TINY_PROJECTION_WEIGHT_BF16)
             launch_tiny_projection<TINY_PROJECTION_WEIGHT_BF16, false, Rows>(
-                d_A_array, d_B_array, d_C_array, M, N, K, batch_count, static_cast<cudaStream_t>(stream), rows);
+                operands, M, N, K, batch_count, static_cast<cudaStream_t>(stream), rows);
         else
             launch_tiny_projection<TINY_PROJECTION_WEIGHT_FP16, false, Rows>(
-                d_A_array, d_B_array, d_C_array, M, N, K, batch_count, static_cast<cudaStream_t>(stream), rows);
+                operands, M, N, K, batch_count, static_cast<cudaStream_t>(stream), rows);
 
         err = cudaGetLastError();
         if (err != cudaSuccess)
@@ -1355,9 +1245,9 @@ extern "C" bool cudaFp32x16_tiny_batched_projection(
 
 /**
  * @brief Project actual half A/B with the existing fixed 256-part FP32 tree.
- * @param d_A_array Persistent pointer array containing physical half matrices [M,K].
- * @param d_B_array Persistent pointer array containing physical half matrices [N,K].
- * @param d_C_array Disjoint FP32 outputs [M,N].
+ * @param h_A Host array of device addresses of physical half matrices [M,K].
+ * @param h_B Host array of device addresses of physical half matrices [N,K].
+ * @param h_C Host array of device addresses of disjoint FP32 outputs [M,N].
  * @param M Physical row capacity. @param N Output width. @param K Reduction width.
  * @param batch_count Independent projections, at most eight.
  * @param device_id Owning CUDA ordinal. @param stream Exact non-null stream.
@@ -1365,18 +1255,18 @@ extern "C" bool cudaFp32x16_tiny_batched_projection(
  * @return True when validation and submission succeeded; no allocation or transfer.
  */
 extern "C" bool cudaFp16_tiny_batched_projection(
-    const float *const *d_A_array, const float *const *d_B_array, float *const *d_C_array,
+    const float *const *h_A, const float *const *h_B, float *const *h_C,
     int M, int N, int K, int batch_count, int device_id, void *stream,
     const llaminar2::DeviceRowRange *row_range)
 {
-    if (!stream || !d_A_array || !d_B_array || !d_C_array || M <= 0 || N <= 0 || K <= 0 ||
-        batch_count <= 0 || batch_count > TINY_FP32_MAX_BATCH ||
+    Fp32BatchedProjectionPointers operands{};
+    if (!stream || !projectionOperands(h_A, h_B, h_C, batch_count, operands) || M <= 0 || N <= 0 || K <= 0 ||
         (row_range && row_range->physicalRows() != M)) return false;
     return llaminar2::FloatingProjectionRows::dispatchNative(M,row_range,nullptr, [&](auto rows) {
         using Rows = decltype(rows);
         if (cudaSetDevice(device_id) != cudaSuccess) return false;
         launch_tiny_projection<TINY_PROJECTION_WEIGHT_FP16, true, Rows>(
-            d_A_array, d_B_array, d_C_array, M, N, K, batch_count, static_cast<cudaStream_t>(stream), rows);
+            operands, M, N, K, batch_count, static_cast<cudaStream_t>(stream), rows);
         return cudaGetLastError() == cudaSuccess;
     });
 }

@@ -21026,7 +21026,8 @@ TEST_F(Test__CUDAMoEKernel, RouteGroupingEqualsASerialPass)
         const int listed = std::min(slots, experts), stride = std::max(slots, experts) + 2;
         SCOPED_TRACE("rows=" + std::to_string(shape.rows) + " top_k=" + std::to_string(shape.top_k) +
                      " experts=" + std::to_string(experts));
-        enum Bank { Ids, Weights, Mask, Counts, Offsets, Active, Tokens, Grouped, OfSlot, Valid, Banks };
+        enum Bank { Ids, Weights, Mask, Counts, Offsets, Active, Tokens, Grouped, OfSlot, Valid, Tiles, Banks };
+        const int tile_capacity = static_cast<int>(llaminar2::moe_grouped_directory::denseTileCapacity(slots, experts));
         std::uint32_t *device = nullptr;
         ASSERT_EQ(cudaMalloc(&device, static_cast<size_t>(Banks) * stride * sizeof(std::uint32_t)), cudaSuccess);
         const auto at = [&](int bank) { return device + bank * stride + 1; };
@@ -21040,7 +21041,7 @@ TEST_F(Test__CUDAMoEKernel, RouteGroupingEqualsASerialPass)
                 .active_experts = reinterpret_cast<int *>(at(Active)), .grouped_tokens = reinterpret_cast<int *>(at(Tokens)),
                 .grouped_weights = reinterpret_cast<float *>(at(Grouped)), .grouped_of_slot = reinterpret_cast<int *>(at(OfSlot)),
                 .valid_expert_of_slot = reinterpret_cast<int *>(at(Valid)),
-                .slots = slots, .experts = experts, .top_k = shape.top_k};
+                .slots = slots, .experts = experts, .top_k = shape.top_k, .tiles = at(Tiles), .tile_capacity = tile_capacity};
             auto capture = llaminar2::GPUDeviceContextPool::instance().getContext(llaminar2::DeviceId::cuda(0)).createGraphCapture(stream_);
             ASSERT_TRUE(capture->beginCapture());
             ASSERT_TRUE(llaminar2::cudaMoEGroupRoutes(binding, 0, stream_));
@@ -21081,7 +21082,8 @@ TEST_F(Test__CUDAMoEKernel, RouteGroupingEqualsASerialPass)
                 for (int e = 0; e < experts; ++e) want(Counts, e) = 0;
                 for (int i = 0; i < listed; ++i) want(Active, i) = ~0u;
                 for (int i = 0; i < slots; ++i) want(Tokens, i) = want(Grouped, i) = 0, want(OfSlot, i) = want(Valid, i) = ~0u;
-                int next = 0, active = 0;
+                for (int i = 0; i < tile_capacity; ++i) want(Tiles, i) = ~0u;
+                int next = 0, active = 0, tile = 0;
                 for (int e = 0; e < experts; ++e)
                 {
                     want(Offsets, e) = static_cast<std::uint32_t>(next);
@@ -21095,6 +21097,11 @@ TEST_F(Test__CUDAMoEKernel, RouteGroupingEqualsASerialPass)
                         want(Valid, slot) = static_cast<std::uint32_t>(e);
                     }
                     if (want(Counts, e)) want(Active, active++) = static_cast<std::uint32_t>(e);
+                    for (std::uint32_t row = 0; row < want(Counts, e); row += 16)
+                    {
+                        ASSERT_LT(tile, tile_capacity);
+                        want(Tiles, tile++) = row << 10 | static_cast<std::uint32_t>(e);
+                    }
                 }
                 std::vector<std::uint32_t> actual(input.size());
                 ASSERT_EQ(cudaMemcpyAsync(device, input.data(), input.size() * 4, cudaMemcpyHostToDevice, stream_), cudaSuccess);

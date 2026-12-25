@@ -10,6 +10,8 @@
  */
 #pragma once
 
+#include "kernels/common/MoEGroupedDirectory.h"
+
 #include <cstdint>
 #if defined(__CUDACC__) || defined(__HIPCC__)
 #include "kernels/common/DeviceIntegerBlockScan.h"
@@ -34,6 +36,8 @@ namespace llaminar2::device_route_grouping
         int *grouped_of_slot;              ///< Where a slot went, or -1.
         int *valid_expert_of_slot;         ///< The expert of a slot after range and mask, or -1.
         int slots, experts, top_k;
+        std::uint32_t *tiles = nullptr;    ///< Optional dense tile directory of the same routes.
+        int tile_capacity = 0;             ///< Entries of @c tiles; the ones without work are marked unused.
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
         /** @return The expert that takes this slot, or -1. */
@@ -73,13 +77,16 @@ namespace llaminar2::device_route_grouping
         }
         __syncthreads();
 
-        int routes = 0, active = 0;
+        namespace directory = moe_grouped_directory;
+        int routes = 0, active = 0, tiles = 0;
         for (int first = 0; first < b.experts; first += Threads)
         {
             const int e = first + lane;
             const int count = e < b.experts ? s.counts[e] : 0;
             const auto before = device_integer_scan::exclusive(count, s.scan);
             const auto rank = device_integer_scan::exclusive(count > 0 ? 1 : 0, s.scan);
+            const int own_tiles = b.tiles ? (count + directory::kDenseTileRows - 1) / directory::kDenseTileRows : 0;
+            const auto tile = device_integer_scan::exclusive(own_tiles, s.scan);
             if (e < b.experts)
             {
                 b.expert_counts[e] = count;
@@ -88,12 +95,20 @@ namespace llaminar2::device_route_grouping
             }
             routes += before.total;
             active += rank.total;
+            for (int i = 0; i < own_tiles; ++i)
+                if (tiles + tile.exclusive + i < b.tile_capacity)
+                    b.tiles[tiles + tile.exclusive + i] =
+                        (static_cast<std::uint32_t>(i * directory::kDenseTileRows) << directory::kExpertBits) | static_cast<std::uint32_t>(e);
+            tiles += tile.total;
         }
         __syncthreads();
 
         const int listed = b.slots < b.experts ? b.slots : b.experts;
         for (int i = lane; i < listed; i += Threads)
             if (i >= active) b.active_experts[i] = -1;
+        if (b.tiles)
+            for (int i = lane; i < b.tile_capacity; i += Threads)
+                if (i >= tiles) b.tiles[i] = directory::kUnusedEntry;
         for (int slot = lane; slot < b.slots; slot += Threads)
             if (slot >= routes)
             {

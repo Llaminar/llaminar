@@ -1914,6 +1914,7 @@ extern "C"
         llaminar2::cuda::moe::GroupedImmaGateUpSchedule
             imma_gateup_schedule,
         int imma_down_tile_rows,
+        bool directory_published,
         int device_idx,
         void *stream,
         const llaminar2::MoEPrefillProjectionExecution &execution,

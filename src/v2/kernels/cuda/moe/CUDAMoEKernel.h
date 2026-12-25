@@ -1315,9 +1315,18 @@ namespace llaminar2
         /**
          * @brief Sort the routes of a chunk by expert into the bound grouping buffers.
          * @param expert_mask Experts of this participant, or null for all.
+         * @param tiles Directory to fill with the tiles of these routes, or null.
          */
         bool groupRoutedSlots(const float *indices, const float *weights, const uint8_t *expert_mask,
-                              int seq_len, int num_experts, int top_k, void *stream);
+                              int seq_len, int num_experts, int top_k, void *stream,
+                              const MoEGroupingPackedDirectory *tiles = nullptr);
+        /** @return The tile directory of the bound grouping buffers, checked for this geometry. */
+        MoEGroupingPackedDirectory groupingTileDirectory(int seq_len, int num_experts, int top_k, void *stream) const;
+        /**
+         * @return Whether the current grouping also wrote its tile directory.
+         * @throws std::logic_error When it wrote one for other buffers or another geometry.
+         */
+        bool groupingPublishedTiles(int seq_len, int num_experts, int top_k, void *stream) const;
         bool groupTokensByExpertDeviceMapped(
             const int *d_routing_indices,
             const float *d_routing_weights,
