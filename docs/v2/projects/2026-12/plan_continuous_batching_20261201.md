@@ -219,6 +219,25 @@ equal their runs alone.
 
 A prompt of 2,417 tokens takes 1.24 s to its first token.
 
+**Kernels over pages** (`src/v2/kernels/cuda/paged`): append, decode in two kernels
+and prefill in one, for `fp32`, `fp16`, `bf16`, both forms of `q8_1`, `tq4` and `tq`.
+They compile without spills or stack for `sm_80`, `86`, `89`, `90` and `120`.
+`V2_Integration_CUDAPagedAttention` compares them with a host reference over the same
+page bytes, and decode with prefill, company, frame order and grid byte for byte. No
+graph uses them yet. Milliseconds for one layer on the RTX 3090, `fp16`, 16 query
+heads, 2 KV heads, width 256 (Qwen3.5-35B-A3B):
+
+| Keys | 512 rows, pages | 512 rows, old | 1 row, pages | 1 row, old |
+|---|---|---|---|---|
+| 4,096 | 1.91 | 3.20 | 0.032 | 0.029 |
+| 16,384 | 6.6 | 11.6 | 0.063 | 0.055 |
+| 65,536 | 26.9 | 47.1 | 0.206 | 0.175 |
+
+"Old" is the direct FA2 and Flash Decoding entry with its best number of splits. The
+tensor and context-parallel prefill of the old path is not compared yet. One row is
+slower here by 10 to 20 %, at most 0.03 ms per layer; with 14 heads of width 64 it is
+faster from 4,096 keys on. What counts is the comparison of whole requests.
+
 **CUDA preflight on this host** (one RTX 3090, WSL2) at `9a6b9af28`: 576 of 843 pass.
 Of the others, 144 found no group of GPUs on one NUMA node, 65 failed in a test helper
 that counted unused RAM only, 41 say that they need two GPUs, one needs `sm_90`, one
