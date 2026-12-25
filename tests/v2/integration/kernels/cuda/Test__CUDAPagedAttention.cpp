@@ -59,7 +59,10 @@ std::string nameOf(const testing::TestParamInfo<Case> &i)
 class Test__CUDAPagedAttention : public testing::TestWithParam<Case>
 {
 protected:
-    static constexpr int kRequests = 4, kContext = 1152, kPageRows = 64, kPages = kContext / kPageRows, kPairs = 16;
+    static constexpr int kPageRows = 64, kPairs = 16;
+    const int kRequests, kContext, kPages;
+    explicit Test__CUDAPagedAttention(int requests = 4, int context = 1152)
+        : kRequests(requests), kContext(context), kPages(context / kPageRows) {}
     Case c = GetParam();
     int dims = c.width * c.keys, queries = c.keys * c.per_key;
     cudaStream_t stream{};
@@ -97,7 +100,7 @@ protected:
         table = std::make_unique<Memory<PageEntry>>(frames);
         layer.section = {pool->device, table->device, 2 * section, section + layout.basis_bytes, static_cast<std::uint32_t>(layout.basis_bytes),
             static_cast<std::uint32_t>(layout.rowBytes()), static_cast<std::uint32_t>(layout.key_bytes),
-            static_cast<std::uint32_t>(layout.key_bytes / c.keys), static_cast<std::uint32_t>(layout.value_bytes / c.keys), kPages, kPageRows};
+            static_cast<std::uint32_t>(layout.key_bytes / c.keys), static_cast<std::uint32_t>(layout.value_bytes / c.keys), static_cast<std::uint32_t>(kPages), kPageRows};
         placePages(1);
         if (isAnchored(c.codec)) makeTables();
         ASSERT_TRUE(supported(layer));
@@ -385,7 +388,7 @@ TEST_P(Test__CUDAPagedAttention, AppendGivesTheSameBytesInAnyChunks)
         Memory<DecodeWork> work(1);
         work.host[0].rows = kRequests;
         std::vector<Row> rows;
-        for (std::uint32_t r = 0; r < kRequests; ++r) rows.push_back(work.host[0].row[r] = {kRequests - 1 - r, p});
+        for (int r = 0; r < kRequests; ++r) rows.push_back(work.host[0].row[r] = {static_cast<std::uint32_t>(kRequests - 1 - r), p});
         planDecodeWork(work.host[0]);
         work.up();
         Memory<float> k(rows.size() * dims), v(rows.size() * dims);
@@ -397,6 +400,68 @@ TEST_P(Test__CUDAPagedAttention, AppendGivesTheSameBytesInAnyChunks)
     }
     for (int r = 0; r < kRequests; ++r) appendChunk(r, 130, kContext - 130);
     EXPECT_EQ(std::memcmp(whole.data(), pool->down().data(), whole.size()), 0);
+}
+
+/**
+ * @brief Histories at every length where the size of a part changes.
+ *
+ * Request 1 has the tokens of request 0. It shares the pages before the change and has its own after it, as after a prefix hit.
+ */
+class Test__CUDAPagedParts : public Test__CUDAPagedAttention
+{
+protected:
+    static constexpr std::uint32_t kChanges[]{2048, 4096, 8192, 16384};
+    Test__CUDAPagedParts() : Test__CUDAPagedAttention(2, 16640) {}
+    void SetUp() override
+    {
+        Test__CUDAPagedAttention::SetUp();
+        for (auto *m : {K.get(), V.get(), Q.get()})
+        {
+            std::copy_n(m->host.begin(), m->host.size() / 2, m->host.begin() + m->host.size() / 2);
+            m->up();
+        }
+        for (int p = 0; p < kContext; p += 512) appendChunk(0, p, std::min(512, kContext - p));
+    }
+};
+TEST_P(Test__CUDAPagedParts, EveryChangeOfThePartSizeGivesTheSameBytesOnAllPaths)
+{
+    const std::size_t vector = std::size_t(queries) * c.width;
+    const auto own_table = table->host;
+    for (const std::uint32_t change : kChanges)
+    {
+        SCOPED_TRACE("first row with larger parts: " + std::to_string(change));
+        ASSERT_EQ(partKeys(change), 2 * partKeys(change - 1));
+        // Request 1 shares whole pages up to the change and computes the rest itself.
+        table->host = own_table;
+        std::copy_n(own_table.begin(), change / kPageRows, table->host.begin() + kPages);
+        table->up();
+        appendChunk(1, change, 128);
+
+        // One tile has rows with both sizes; another chunk starts exactly at the change.
+        const auto across = prefill({0, change - 20}, 40), from = prefill({0, change}, 17);
+        std::vector<float> alone;
+        for (std::uint32_t row = change - 20; row < change + 20; ++row)
+        {
+            const auto one = decode({{0, row}});
+            alone.insert(alone.end(), one.begin(), one.end());
+        }
+        EXPECT_EQ(std::memcmp(across.data(), alone.data(), alone.size() * sizeof(float)), 0) << "inside a tile";
+        EXPECT_EQ(std::memcmp(from.data(), &alone[20 * vector], 17 * vector * sizeof(float)), 0) << "at a chunk boundary";
+        const auto shared = prefill({1, change}, 17);
+        EXPECT_EQ(std::memcmp(shared.data(), from.data(), shared.size() * sizeof(float)), 0) << "after a reused prefix";
+        const auto group = decode({{1, change + 1}, {0, change - 1}, {0, 3}, {1, change}, {0, change}});
+        const auto same = [&](int row_in_group, std::uint32_t row) {
+            return std::memcmp(&group[row_in_group * vector], &alone[(row - (change - 20)) * vector], vector * sizeof(float)) == 0;
+        };
+        EXPECT_TRUE(same(0, change + 1) && same(1, change - 1) && same(3, change) && same(4, change)) << "in a group";
+    }
+}
+TEST_P(Test__CUDAPagedParts, LongHistoriesMatchTheReference)
+{
+    const auto bytes = pool->down();
+    for (const std::uint32_t row : {2048u, 16383u, 16384u})
+        EXPECT_LE(difference(decode({{0, row}}).data(), reference(bytes, {0, row}).data(), std::size_t(queries) * c.width),
+            c.codec == Codec::FP32 ? 2e-4 : 2e-2) << "row " << row;
 }
 
 /** @brief The page bytes of a row are those of the ring cache that these pages replace. */
@@ -465,5 +530,12 @@ std::vector<Case> anchoredCases()
     return all;
 }
 INSTANTIATE_TEST_SUITE_P(Codecs, Test__CUDAPagedAttention, testing::ValuesIn(cases()), nameOf);
+std::vector<Case> partCases()
+{
+    std::vector<Case> all;
+    for (int codec = 0; codec < 7; ++codec) all.push_back({static_cast<Codec>(codec), 128, 1, codec % 2 ? 3 : 12});
+    return all;
+}
+INSTANTIATE_TEST_SUITE_P(Codecs, Test__CUDAPagedParts, testing::ValuesIn(partCases()), nameOf);
 INSTANTIATE_TEST_SUITE_P(Codecs, Test__CUDAPagedAnchoredAppend, testing::ValuesIn(anchoredCases()), nameOf);
 } // namespace
