@@ -74,7 +74,6 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         unsigned dealt;          ///< Number of the next key job, modulo the attention blocks. They go round without a gap between rows.
         unsigned values;         ///< Number of the first value job, counted alike.
         unsigned kept;           ///< Value jobs of this block before the current one.
-        unsigned spare;          ///< Whether this block has no key or value job in the first wave and rehearses the value products instead.
     };
     __device__ __forceinline__ unsigned parked(const unsigned &word)
     {
@@ -881,10 +880,6 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                     put(frame.row, flow::again(rows) - 1u);
                     put(frame.waves, unsigned(plan().waves())); // No row has more than the last one.
                 }
-                // The first value products of a block took 6 to 10 us, its second ones 3 to 4: the code comes from memory. Blocks without a job run them once
-                // beforehand and discard the results. That fetches the code for the other blocks of their SM, and nobody waits for it.
-                put(frame.row, flow::again(rows) - 1u); // No row has more jobs than the last one.
-                put(frame.spare, worker() >= rows * (plan().tasks(0) + kValueBlocks));
                 put(frame.dealt, 0u);
 #pragma unroll 1
                 for (put(frame.wave, 0u); parked(frame.wave) < (Selected ? 1u : parked(frame.waves)); put(frame.wave, parked(frame.wave) + 1u))
@@ -918,22 +913,18 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
 #pragma unroll 1
                     for (put(frame.row, 0u); now() < rows; put(frame.row, now() + 1u))
                     {
-                        const auto rehearsal = [&] { return parked(frame.spare) && !wave() && !now(); };
-                        const auto task = [&] { return rehearsal() ? 0u : turn(parked(frame.values) + now() * kValueBlocks); };
+                        const auto task = [&] { return turn(parked(frame.values) + now() * kValueBlocks); };
                         if (task() >= plan().strip.pv || wave() >= plan().waves()) continue;
                         auto &bank = *reinterpret_cast<ValueBank *>(storage);
                         auto &kept = reinterpret_cast<KeptValues *>(storage + kKeptAt)[parked(frame.kept)];
                         float m = 0.f, l = 0.f, o[4] = {};
-                        if (!rehearsal())
-                        {
-                            awaitRows(plan(), now(), 0, plan().strip.live);
-                            stageValueRows<Selected, Block>(sparseArgs.attention, all, now(), plan(), task(), 10 * wave(), bank);
-                            all.phase(now()).await(Logits, scored());
-                        }
+                        awaitRows(plan(), now(), 0, plan().strip.live);
+                        stageValueRows<Selected, Block>(sparseArgs.attention, all, now(), plan(), task(), 10 * wave(), bank);
+                        all.phase(now()).await(Logits, scored());
                         if (!Selected && wave()) kept.load(m, l, o);
-                        multiplyValues(operands(), plan(), task(), 10 * wave(), bank, scores(), m, l, o, Results{banks[now()].discarded, !rehearsal()});
+                        multiplyValues(operands(), plan(), task(), 10 * wave(), bank, scores(), m, l, o, Results{banks[now()].discarded, true});
                         if (!Selected && wave() + 1 < plan().waves()) kept.store(m, l, o);
-                        if (!rehearsal()) all.phase(now()).arrive(Values);
+                        all.phase(now()).arrive(Values);
                         put(frame.kept, parked(frame.kept) + 1u);
                     }
                 }
