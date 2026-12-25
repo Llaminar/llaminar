@@ -390,6 +390,13 @@ private:
      */
     std::optional<PooledPagesImport> beginImport(std::shared_ptr<const PooledPages> head, PooledRows rows);
     std::size_t imports_ = 0; ///< Those under way.
+    /**
+     * @brief Writes of suspended requests under way.
+     *
+     * Such a request can go on or be cancelled before its write ends, and then start the next one. Each write holds a
+     * root of the page table, so their number is limited like that of the reads.
+     */
+    std::size_t suspended_writes_ = 0;
     std::map<std::uint64_t, Entry> entries_;
     std::uint64_t shared_revision_ = 0;
     std::unique_ptr<PooledPrefixStore> store_; ///< Destroyed first: its transfers hold rows, images and pages.

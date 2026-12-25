@@ -258,9 +258,10 @@ all generated and real CPU models, restart and pressure pass. The server E2E sui
 gives 44, 44 and 43 of 44. The device-free preflight has 2,633 of 2,634: once
 `PooledServingRanks.DisksOfDifferentSpeedAndHealthDecideAlike` failed, and 10 repeats
 passed. The search for the reason found that the disk reads of cancelled requests could
-take the page records of running ones (decision 74). That fault is corrected, but it was
-not the reason: a stress run still fails, less often. There the page table has no free root
-while the disk is busy. Open.
+take the page records of running ones (decision 74). That fault was real, but not the
+reason. The reason was the same fault with the writes of suspended requests, which took the
+roots of the page table (decision 77): a stress run failed after about 300 cases before that
+correction, and passes 3,000 of 3,000 after it.
 
 **Kernels over pages** (`src/v2/kernels/cuda/paged`): append, decode in two kernels
 and prefill in one, for `fp32`, `fp16`, `bf16`, both forms of `q8_1`, `tq4` and `tq`.

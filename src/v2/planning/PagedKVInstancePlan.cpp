@@ -179,10 +179,11 @@ std::optional<PackedCPUServingRolePlans> planPackedCPUServingRoles(const PackedC
     const auto policy_for = [&](PagedKVPageRole role, std::size_t idle) {
         return PagedKVInstancePolicy{
             .page_tokens = page_tokens,
-            // Current, preparing and retired-reader roots per seat, plus one
-            // retention transition and one reader-qualified replacement root.
-            // Every idle prompt keeps one immutable root of its own.
-            .bank_count = 3 * count + 2 + idle,
+            // The current and the next root of every seat, and two while the cache changes
+            // one. Transfers that a request has left behind hold theirs until the disk is
+            // done: PooledPrefixCache allows one more read, and one more write, than there
+            // are seats. Every idle prompt keeps one immutable root of its own.
+            .bank_count = 4 * count + 4 + idle,
             .readers_per_bank = 4,
             // The last page and the next pages of every seat, one copy for the cache, and
             // the reads of PooledPrefixCache::beginImport(): one more than there are seats.

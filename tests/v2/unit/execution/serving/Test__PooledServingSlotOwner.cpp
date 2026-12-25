@@ -128,7 +128,7 @@ public:
     {
         const auto cpu = DeviceId::cpu();
         const auto seats = static_cast<std::size_t>(options_.seats);
-        const PagedKVInstancePolicy policy{kPage, 3 * seats + 2 + options_.prompts, 4, 3 * seats + 2,
+        const PagedKVInstancePolicy policy{kPage, 4 * seats + 4 + options_.prompts, 4, 3 * seats + 2,
             PagedKVForwardWorkspacePlan{seats, 64, 1, kDim}};
         const auto make = [&](std::size_t frames, int layers, PagedKVPageRole role) {
             auto role_policy = policy;
@@ -1215,6 +1215,78 @@ TEST(PooledServingSlotOwner, AReadThatCannotBeginTakesNoPlace)
     server.cancel(0);
     EXPECT_EQ(settled(1, State::Waiting, 50), State::Ready) << server.error();
     server.cancel(1);
+}
+
+/** @test A suspended request that is cancelled leaves its write behind, and its seat is free at once.
+ * However many such writes a slow disk would collect, a running request can still publish its pages. */
+TEST(PooledServingSlotOwner, WritesOfCancelledRequestsTakeNoPlaceFromRunningOnes)
+{
+    Server server({.frames = 40, .seats = 2, .disk_slots = 200, .prompts = 4});
+    ASSERT_EQ(server.open(0, prompt(8, 1), "", 9), State::Ready);
+    (void)server.prefill(0);
+    DiskGate gate;
+    const ScopedPrefixDiskHooks hooks([&](auto, auto) { return gate.pass(); }, {}, {});
+    const std::shared_ptr<void> opened(nullptr, [&](void *) { gate.open(); }); // Also after a failed check.
+    for (int i = 0; i < 16; ++i)
+    {
+        ASSERT_EQ(server.open(1, prompt(9, 10 + i), "", 8), State::Ready) << server.error();
+        (void)server.prefill(1);
+        // The older request asks for one page more than there is, but does not run yet.
+        const auto rows = static_cast<int>(server.pool().unprotectedFrames() + 1) * kPage;
+        EXPECT_TRUE(server.owner().planStep({0}, {std::vector<int>(static_cast<std::size_t>(rows), 1)}).empty());
+        EXPECT_TRUE(server.owner().suspended(1));
+        if (!i) gate.reached();
+        server.cancel(1);
+    }
+    ASSERT_TRUE(server.owner().busy());
+    EXPECT_TRUE(server.step(0, 1)) << server.resources();
+    gate.open();
+    while (server.owner().busy())
+    {
+        server.owner().wait();
+        server.owner().poll();
+    }
+    EXPECT_EQ(server.operations(true, PrefixTierEvent::Write), 0u) << "nobody is left who could use them";
+    server.expectSeat(0);
+    server.retire(0);
+    EXPECT_EQ(server.pool().unprotectedFrames() + server.cachedFrames(), 40u);
+}
+
+/** @test The same when the request returns before its write has ended, and has to leave again. */
+TEST(PooledServingSlotOwner, WritesOfReturnedRequestsTakeNoPlaceFromRunningOnes)
+{
+    Server server({.frames = 40, .seats = 2, .disk_slots = 200, .prompts = 4});
+    ASSERT_EQ(server.open(0, prompt(8, 1), "", 9), State::Ready);
+    (void)server.prefill(0);
+    ASSERT_EQ(server.open(1, prompt(9, 2), "", 200), State::Ready);
+    (void)server.prefill(1);
+    DiskGate gate;
+    const ScopedPrefixDiskHooks hooks([&](auto, auto) { return gate.pass(); }, {}, {});
+    const std::shared_ptr<void> opened(nullptr, [&](void *) { gate.open(); }); // Also after a failed check.
+    for (int i = 0; i < 16; ++i)
+    {
+        const auto rows = static_cast<int>(server.pool().unprotectedFrames() + 1) * kPage;
+        EXPECT_TRUE(server.owner().planStep({0}, {std::vector<int>(static_cast<std::size_t>(rows), 1)}).empty());
+        EXPECT_TRUE(server.owner().suspended(1));
+        if (!i) gate.reached();
+        // Nobody asks for the room any more, so it returns with the pages that it still has.
+        ASSERT_TRUE(server.step(1, 1)) << i << ": " << server.resources();
+    }
+    ASSERT_TRUE(server.owner().busy());
+    EXPECT_TRUE(server.step(0, 1)) << server.resources();
+    gate.open();
+    while (server.owner().busy())
+    {
+        server.owner().wait();
+        server.owner().poll();
+    }
+    server.grow(1, 20);
+    for (const int slot : {0, 1})
+    {
+        server.expectSeat(slot);
+        server.retire(slot);
+    }
+    EXPECT_EQ(server.pool().unprotectedFrames() + server.cachedFrames(), 40u);
 }
 
 /** @test A damaged part of any kind fails the request that needed it, with the

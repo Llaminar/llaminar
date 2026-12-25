@@ -1085,6 +1085,7 @@ bool PooledPrefixCache::save(const std::shared_ptr<Suspended> &request, std::siz
             waiting = true; // That write brings a copy for this request too.
             continue;
         }
+        if (suspended_writes_ > histories_.seats()) return true; // One of them ends first.
         const auto size = histories_.pageBytes(page, request->rows);
         auto extent = store_->allocate(size, /*reserved=*/true);
         if (!extent) throw std::logic_error("A suspended request has no reserved disk space");
@@ -1096,8 +1097,10 @@ bool PooledPrefixCache::save(const std::shared_ptr<Suspended> &request, std::siz
     std::vector<StoredExtentRef> extents;
     for (const auto &write : writes) extents.push_back(write.extent);
     request->saving = pages.size();
+    ++suspended_writes_;
     store_->write(std::move(writes), [this, held = std::weak_ptr(request), ram = request->ram, pages = std::move(pages),
                                          extents = std::move(extents), bytes, whole](const PooledPrefixStore::Outcome &outcome) {
+        --suspended_writes_;
         const auto request = held.lock();
         if (!request) return; // It has continued or ended meanwhile.
         request->saving = 0;
