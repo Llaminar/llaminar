@@ -456,6 +456,7 @@ if(HAVE_CUDA)
         kernels/cuda/ops/CUDAPromptSuffixKernels.cu    # Device-resident H-14 prompt-suffix automaton & profitability gate
         kernels/cuda/ops/CUDACastKernels.cu            # FP32↔FP16 cast kernels for mixed-precision allreduce
         kernels/cuda/ops/CUDATPKVStateKernels.cu       # TP-local K/V state deinterleave for phase-split decode caches
+        kernels/cuda/paged/CUDAPagedAttention.cu       # Append and attention over the serving page pool, every KV codec
         # Flash Attention 2 and Flash Decoding are physically sharded by family
         # and native KV type: seven complete, deterministic modules.
         kernels/cuda/attention/CUDAFlashAttentionShard0.cu

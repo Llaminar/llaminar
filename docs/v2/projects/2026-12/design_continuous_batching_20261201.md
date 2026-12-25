@@ -1067,12 +1067,17 @@ develop has none for the host boundary.
 
 #### Live work and grids
 
-- Attention arithmetic is defined per 256 keys of history: one summary for each
-  part, in key order, then a left fold in the same order. It depends only on the
-  row and its own history, not on the grid, the batch or the hardware.
+- Attention arithmetic is defined per part of a history: one summary for each
+  part, in key order, then a left fold in the same order. A part has 32 keys in a
+  short history and doubles with it, up to 512, so that a row has at most 64 parts
+  until 32K tokens. The size depends only on the position of the row, and the
+  result not on the grid, the batch or the hardware.
+- Q8_1 and TurboQuant pages hold rotated vectors. Attention rotates its queries
+  and its finished sums, never the history.
+- A GPU page is a whole number of 16-row tiles. Another page size is refused.
 - Work is cut into units that are never empty. For a few rows (decode) a unit is
-  a head group, a row and one part of 256 keys. Its summaries are stored and
-  folded by a second kernel; their bank is priced for N rows at the full context.
+  a head group, a row and one part. Its summaries are stored and folded by a
+  second kernel; their bank is priced for N rows at the full context.
   For more rows than that (prefill) a unit is a head and a tile of 16 rows. One
   block walks the whole history of its unit and stores nothing. Both give the same
   bytes, so the crossover changes only speed.

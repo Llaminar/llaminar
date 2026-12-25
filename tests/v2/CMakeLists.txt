@@ -30883,6 +30883,22 @@ if(HAVE_CUDA)
         MPI_PROCS 1 NO_MODELS TIMEOUT 120
         ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1")
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDAPagedKVFeasibility)
+    # Append and attention over the serving page pool: every KV codec against a host
+    # reference over the same page bytes, and decode, prefill, company and frame order byte for byte.
+    add_executable(v2_integration_cuda_paged_attention integration/kernels/cuda/Test__CUDAPagedAttention.cpp)
+    if(LLAMINAR_SHARED_CORE)
+        target_link_libraries(v2_integration_cuda_paged_attention PRIVATE llaminar2_core GTest::gtest GTest::gtest_main)
+    else()
+        target_link_libraries(v2_integration_cuda_paged_attention PRIVATE
+            -Wl,--start-group llaminar2_core -Wl,--whole-archive cuda_backend -Wl,--no-whole-archive -Wl,--end-group
+            GTest::gtest GTest::gtest_main)
+    endif()
+    add_v2_test(V2_Integration_CUDAPagedAttention
+        COMMAND $<TARGET_FILE:v2_integration_cuda_paged_attention>
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;Serving;PagedKV;Attention;Regression"
+        MPI_PROCS 1 NO_MODELS TIMEOUT 180
+        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1")
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDAPagedAttention)
     add_v2_test(V2_Integration_CUDA_MoEArrivalFirstReplayAfterRequestReset
         COMMAND $<TARGET_FILE:v2_integration_cuda_graph_capture>
             --gtest_filter=Test__CUDAGraphCapture.FirstArrivalReplayAfterRequestResetUsesNewGrid
