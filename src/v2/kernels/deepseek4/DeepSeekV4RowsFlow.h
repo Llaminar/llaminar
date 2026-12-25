@@ -82,20 +82,39 @@ namespace llaminar2::deepseek4::decode_flow
         static constexpr unsigned kNone = ~0u;
         /**
          * @param scoring Whether a row scores its pool.
-         * @return Blocks that project the states of the compressors. The row blocks always do. The early blocks have the index heads and the scores of a shortlist to
-         * compute; if no row is scored, nobody waits for those, and they project states first.
+         * @return Early blocks that hold a panel of query B first. A shortlist takes so many early blocks that the others would need a second turn for the last
+         * panels, and every query head waits for query B. The early blocks are free for it unless they have scores to compute. They are the last early blocks,
+         * because the first ones finish the raw rows.
          */
-        DSV4_ROWS_HD static ColumnRange stateBlocks(const PreAttentionSchedule &s, bool scoring) noexcept
+        DSV4_ROWS_HD static unsigned extraHolders(const PreAttentionSchedule &s, bool scoring) noexcept
         {
-            const unsigned first = scoring ? s.early : 1u;
-            return {first, s.early + PreAttentionSchedule::kRowBlocks - first};
+            constexpr unsigned panels = PreAttentionSchedule::kQueryPanels, busy = 1u + kMaxRows;
+            if (!s.shortlist || scoring || s.query >= panels || s.early <= busy) return 0u;
+            return panels - s.query < s.early - busy ? panels - s.query : s.early - busy;
+        }
+        /** @return Holders of query panels. Holder h has the panels h, h + holders, and so on. */
+        DSV4_ROWS_HD static unsigned panelHolders(const PreAttentionSchedule &s, bool scoring) noexcept { return s.query + extraHolders(s, scoring); }
+        /** @return Number of block @p b among panelHolders(), or kNone. */
+        DSV4_ROWS_HD static unsigned panelHolder(const PreAttentionSchedule &s, bool scoring, unsigned b) noexcept
+        {
+            const unsigned extra = extraHolders(s, scoring);
+            if (b >= s.early + PreAttentionSchedule::kRowBlocks) return s.holder(b);
+            return b < s.early && b + extra >= s.early ? s.query + (b + extra - s.early) : kNone;
+        }
+        /**
+         * @return Number of blocks that project the states of the compressors. The row blocks always do. The early blocks have the index heads and the scores of a
+         * shortlist to compute; if no row is scored, nobody waits for those, and all of them but extraHolders() project states first.
+         */
+        DSV4_ROWS_HD static unsigned stateBlocks(const PreAttentionSchedule &s, bool scoring) noexcept
+        {
+            return PreAttentionSchedule::kRowBlocks + (scoring ? 0u : s.early - 1u - extraHolders(s, scoring));
         }
         /** @return Number of block @p b among stateBlocks(), or kNone. The row blocks come first: they have the inputs at once. */
         DSV4_ROWS_HD static unsigned stateUnit(const PreAttentionSchedule &s, bool scoring, unsigned b) noexcept
         {
             constexpr unsigned rowBlocks = PreAttentionSchedule::kRowBlocks;
             if (b - s.early < rowBlocks) return b - s.early; // Huge for blocks in front of the range.
-            return !scoring && b && b < s.early ? rowBlocks + b - 1u : kNone;
+            return !scoring && b && b + extraHolders(s, scoring) < s.early ? rowBlocks + b - 1u : kNone;
         }
         /**
          * @param states Whether the layer has compressors.
@@ -104,7 +123,7 @@ namespace llaminar2::deepseek4::decode_flow
          */
         DSV4_ROWS_HD static ColumnRange busyBlocks(const PreAttentionSchedule &s, bool states, bool scoring) noexcept
         {
-            return states && !scoring ? stateBlocks(s, false) : ColumnRange{s.early, 0u};
+            return states && !scoring ? ColumnRange{1u, s.early + PreAttentionSchedule::kRowBlocks - 1u} : ColumnRange{s.early, 0u};
         }
         /** @return Number of block @p b among workers(), or kNone. */
         DSV4_ROWS_HD static unsigned worker(const PreAttentionSchedule &s, ColumnRange busy, unsigned b) noexcept

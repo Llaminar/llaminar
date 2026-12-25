@@ -302,14 +302,20 @@ TEST(DeepSeekV4DecodeFlow, AttentionOfSeveralRowsHasOneOwnerPerTask)
                 if (indexHeads ? !states : scoring) continue; // A shortlist has states, and only a shortlist is scored.
                 SCOPED_TRACE(::testing::Message() << grid << " blocks, " << indexHeads << " index heads, states " << states << ", scoring " << scoring);
                 const auto busy = Rows::busyBlocks(s, states, scoring);
-                const auto projecting = Rows::stateBlocks(s, scoring);
-                std::vector<unsigned> workers(Rows::workers(s, busy), 0u), units(projecting.count, 0u), merges(halves * Rows::kMaxRows, 0u);
+                const unsigned holders = Rows::panelHolders(s, scoring);
+                std::vector<unsigned> workers(Rows::workers(s, busy), 0u), units(Rows::stateBlocks(s, scoring), 0u), panels(holders, 0u), merges(halves * Rows::kMaxRows, 0u);
                 unsigned mergesOfBusyBlocks = 0u;
                 for (unsigned b = 0; b < grid; ++b)
                 {
                     const bool takesNone = b - busy.first < busy.count || b - s.firstJob() < Rows::kReservedJobs;
                     const unsigned n = Rows::worker(s, busy, b), unit = Rows::stateUnit(s, scoring, b);
-                    ASSERT_EQ(unit != Rows::kNone, b - projecting.first < projecting.count) << "block " << b;
+                    if (const unsigned h = Rows::panelHolder(s, scoring, b); h != Rows::kNone)
+                    {
+                        ASSERT_LT(h, panels.size()) << "block " << b;
+                        ++panels[h];
+                        // Nobody has two of these jobs, and nobody who finishes a raw row holds a panel.
+                        ASSERT_TRUE(unit == Rows::kNone && (b == 0u || b > Rows::kMaxRows)) << "block " << b;
+                    }
                     if (unit != Rows::kNone)
                     {
                         ASSERT_LT(unit, units.size()) << "block " << b;
@@ -329,6 +335,8 @@ TEST(DeepSeekV4DecodeFlow, AttentionOfSeveralRowsHasOneOwnerPerTask)
                             mergesOfBusyBlocks += b - busy.first < busy.count;
                         }
                 }
+                EXPECT_TRUE(std::all_of(panels.begin(), panels.end(), [](unsigned n) { return n == 1u; }));
+                if (!scoring && grid >= 396u) EXPECT_GE(holders, PreAttentionSchedule::kQueryPanels) << "query B needs a second turn";
                 EXPECT_TRUE(std::all_of(units.begin(), units.end(), [](unsigned n) { return n == 1u; }));
                 EXPECT_TRUE(std::all_of(workers.begin(), workers.end(), [](unsigned n) { return n == 1u; }));
                 EXPECT_TRUE(std::all_of(merges.begin(), merges.end(), [](unsigned n) { return n == 1u; }));
