@@ -4575,7 +4575,8 @@ TEST(ROCmRetainedPrefillCodebookReplay, Qwen4_35B_GDN_ShardGen_M1_vs_1024_M2_Zer
             {"Q4_35B_TP4_Q8Q6_Q8",        "Q8_0", "Q6_K", "Q8_0", 4,  8,  0,  0, true,  1024u},
             {"Q4_35B_1xGPU_Q8_FP32AB",    "Q8_0", "Q8_0", "Q8_0", 16, 32, 0,  0, true,  1024u},
             {"Q4_35B_1xGPU_Q8_FP16AB",    "Q8_0", "Q8_0", "Q8_0", 16, 32, 0,  1, false, 1024u},
-            {"Q4_35B_TP4_Q4Q6_Gen_FP32",  "Q4_K", "Q6_K", "Q4_K", 4,  8,  0,  0, false, 256u},
+            {"Q4_35B_TP4_Q4Q6_Mix_FP32",  "Q4_K", "Q6_K", "Q4_K", 4,  8,  0,  0, false, 1024u},
+            {"Q4_35B_TP4_Q3Q6_Gen_FP32",  "Q3_K", "Q6_K", "Q3_K", 4,  8,  0,  0, false, 256u},
         };
 
         constexpr int H = 2048;

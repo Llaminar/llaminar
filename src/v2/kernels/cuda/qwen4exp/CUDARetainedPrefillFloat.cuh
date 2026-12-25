@@ -174,19 +174,23 @@ namespace llaminar2::cuda::retained_prefill
             const int tiles_mn = tiles_m * tiles_n;
             const int k_blocks = ra.K >> 5;
             int sk = 1;
+            int kb_per_split = k_blocks;
             if (ra.epilogue == static_cast<std::uint8_t>(FloatGemmEpilogue::DirectStore) &&
                 ra.split_buf != nullptr && ra.max_sk > 1 && tiles_mn * 2 <= ra.num_ctas)
             {
                 const int want_sk = ra.num_ctas / max(1, tiles_mn);
                 sk = min(want_sk, min(ra.max_sk, max(1, k_blocks / 4)));
                 if (sk < 1) sk = 1;
+                kb_per_split = (k_blocks + sk - 1) / sk;
+                // Exact active split count so no trailing split_buf slice is ever left unwritten on replay.
+                sk = (k_blocks + kb_per_split - 1) / kb_per_split;
             }
             ra.tiles_n = tiles_n;
             ra.tiles_mn = tiles_mn;
             ra.k_blocks = k_blocks;
             ra.sk = sk;
             ra.total_work = tiles_mn * sk;
-            ra.kb_per_split = (k_blocks + sk - 1) / sk;
+            ra.kb_per_split = kb_per_split;
         }
         __syncthreads();
 
