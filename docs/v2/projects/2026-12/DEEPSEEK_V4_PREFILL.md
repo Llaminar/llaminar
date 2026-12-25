@@ -16,11 +16,11 @@ both GPUs, the next kernel adds them.
 | TTFT | 1,817.5 ms | 1,782.3 ms |
 | Decode per token | 4.609 ms | 4.581 ms |
 
-The attention sum before it: 1,808.3 to 1,786.3 ms. Bits are unchanged: 19 of 19 replies are equal;
+Attention sum before: 1,808.3 to 1,786.3 ms. Bits are equal (19 of 19 replies);
 `InlineBankSumReplay` checks two GPUs against a host sum. Both sums share the unused half of the FP32
 bank; a producer waits until the peer has read the preceding one. The first attention sum, the last FFN
-sum and topologies other than two CUDA participants with direct peer push keep the collective. Not yet
-run on mixed CPU/GPU.
+sum and topologies other than two CUDA participants with direct peer push keep the collective.
+So does mixed CPU/GPU; its 12 replies equal the last accepted run.
 
 Before that, the window-only layers moved to the transposed tensor-core reader. Its bits differ: one
 pass of the frozen 1,152-answer panel scored 469 (earlier baseline 469; vLLM 475/467/477), difference
@@ -81,7 +81,7 @@ capability 9.0 devices. Non-Hopper devices keep the original FP32 members. An in
 admission; there is no runtime switch between forms.
 
 Historical Dec 18 Hopper TP2 fields (counted main prefill, local intermediate shard). **Do not infer
-current physical operand widths from these names.** See the resident arithmetic changes below.
+current operand widths from these names**; see the resident changes below.
 
 | Prefix key field | Member | Arithmetic |
 |---|---|---|
