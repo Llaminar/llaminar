@@ -775,6 +775,7 @@ __device__ __forceinline__ void countedIngressPhase(const PrefillIngressArgs &a,
     static_assert(sizeof(cuda_detail::HCPrefillReadScratch) <= kHopperIngressDynamicShared &&
                   sizeof(hc_warp::Scratch) <= kHopperIngressDynamicShared &&
                   sizeof(cuda_detail::HeadNormRopeTileScratch) <= kHopperIngressDynamicShared &&
+                  sizeof(warp_rows::IntervalBank) <= kHopperIngressDynamicShared &&
                   sizeof(cuda_detail::CompressorIntervalScratch) <= kHopperIngressDynamicShared);
 
     __shared__ std::uint64_t ready[4];
@@ -854,6 +855,12 @@ __device__ __forceinline__ void countedIngressPhase(const PrefillIngressArgs &a,
     };
     auto *compact = reinterpret_cast<cuda_detail::CompressorIntervalScratch *>(alignedStorage);
     const auto commit = [&] {
+        if constexpr (PackedQuery)
+        {
+            commitPrefillCompactRows<512>(a.compressedAttention, rows, grid, alignedStorage);
+            commitPrefillCompactRows<128>(a.compressedIndexer, rows, grid, alignedStorage);
+            return;
+        }
         commitPrefillCompactState<true>(a.compressedAttention, rows, grid, compact);
         commitPrefillCompactState<true>(a.compressedIndexer, rows, grid, compact);
     };
@@ -929,7 +936,11 @@ __device__ __forceinline__ void countedIngressPhase(const PrefillIngressArgs &a,
     grid.sync();
 
     auto &head=*reinterpret_cast<cuda_detail::HeadNormRopeTileScratch *>(alignedStorage);
-    finishIngressBottleneckAndRaw(a,rows,head);
+    if constexpr (PackedQuery)
+    {
+        if (!finishBottleneckAndRawRows(a.bottleneck, a.rawFinish, rows)) finishIngressBottleneckAndRaw(a,rows,head);
+    }
+    else finishIngressBottleneckAndRaw(a,rows,head);
     grid.sync();
     if constexpr (PackedQuery)
     {
