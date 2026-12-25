@@ -414,7 +414,8 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
             std::printf("PRE_ROWS_FLOW draft rows=%u attention_error=%.2e low_rank_error=%.2e sum_error=%.2e other_kernel=%.2e\n", count, worstAttention, worstLow, worstSum, worstBetween);
         }
         const auto undoBytes = programs[0].committedAttentionState().bytes(most);
-        DeviceBuffer<std::uint8_t> saved(undoBytes), undoTable(backend::VerifierUndoProgram::tableBytes(1));
+        DeviceBuffer<std::uint8_t> saved(undoBytes), savedTwin(undoBytes), undoTable(backend::VerifierUndoProgram::tableBytes(2));
+        for (auto *bank : {&saved, &savedTwin}) upload(*bank, std::vector<std::uint8_t>(bank->count)); // Their padding is never written.
         DeviceBuffer<std::int32_t> counts(2); // Rows of the forward, rows that stay.
         for (const unsigned count : {1u, 3u, most})
         {
@@ -423,8 +424,20 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
             const auto program = backend::NativeAttentionRowsProgram::prepare(device, std::span(programs).first(count), rowInputs,
                 std::span<std::byte>{reinterpret_cast<std::byte *>(saved.data), saved.count}, generation);
             ASSERT_EQ(program.rows(), count);
-            llaminar2::CUDAGraphCapture grouped(stream_, ordinal);
+            // The first layer of a forward saves for all layers. Here there is one, and a second descriptor of the same layer with its own bank.
+            auto *const table = reinterpret_cast<VerifierUndoLayer *>(undoTable.data);
+            auto twin = program.undo();
+            twin.saved = savedTwin.data;
+            backend::storeVerifierUndoLayer(program.undo(), table, stream_);
+            backend::storeVerifierUndoLayer(twin, table + 1, stream_);
+            const auto save = backend::VerifierSaveProgram::prepare(device, table, 2, positions.data, count);
+            llaminar2::CUDAGraphCapture grouped(stream_, ordinal), alone(stream_, ordinal);
+            ASSERT_TRUE(alone.beginCapture());
+            program.record(stream_, generation);
+            ASSERT_TRUE(alone.endCapture());
+            ASSERT_TRUE(alone.instantiate());
             ASSERT_TRUE(grouped.beginCapture());
+            save.record(stream_);
             program.record(stream_, generation);
             ASSERT_TRUE(grouped.endCapture());
             ASSERT_TRUE(grouped.instantiate());
@@ -478,7 +491,7 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
             {
                 // Rejected rows: after the restore the committed state is the one that serial decode of the kept rows leaves.
                 const auto restore = backend::VerifierUndoProgram::prepare(device, std::span(&program.undo(), 1), most, counts.data, counts.data + 1,
-                    std::span<std::byte>{reinterpret_cast<std::byte *>(undoTable.data), undoTable.count}, stream_);
+                    std::span<const std::byte>{reinterpret_cast<const std::byte *>(undoTable.data), undoTable.count});
                 for (const int start : {2, 123, 2045, 32764})
                     for (unsigned keep = 0; keep <= count; ++keep)
                     {
@@ -497,6 +510,9 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
                         ASSERT_EQ(actual.size(), expected.size());
                         const auto [x, y] = std::mismatch(actual.begin(), actual.end(), expected.begin());
                         ASSERT_TRUE(x == actual.end()) << "the restored state differs from serial decode of the kept rows first in byte " << (x - actual.begin());
+                        const auto first = download(saved), second = download(savedTwin);
+                        const auto used = program.undo().bytes(count);
+                        ASSERT_TRUE(std::equal(first.begin(), first.begin() + std::ptrdiff_t(used), second.begin())) << "the save treats two layers differently";
                     }
             }
             // Mean time of a launch with the operands of the last replay. Every launch repeats the same work on the state that it left. The first positions are those
@@ -507,10 +523,10 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
                 CUDA_OK(cudaStreamSynchronize(stream_));
                 const auto time = [&](auto &graph) {
                     const auto [warm, cold] = warmAndColdMicroseconds(stream_, [&] { return graph.launch(); });
-                    std::printf("PRE_ROWS_FLOW ratio=%d start=%d rows=%u %s mean_us_per_launch=%.1f cold=%.1f\n", ratio, at.front(), &graph == &grouped ? count : 1u,
-                                &graph == &grouped ? "grouped" : "one-row", warm, cold);
+                    std::printf("PRE_ROWS_FLOW ratio=%d start=%d rows=%u %s mean_us_per_launch=%.1f cold=%.1f\n", ratio, at.front(), &graph == &alone ? count : 1u,
+                                &graph == &alone ? "grouped" : "one-row", warm, cold);
                 };
-                ASSERT_NO_FATAL_FAILURE(time(grouped));
+                ASSERT_NO_FATAL_FAILURE(time(alone));
                 if (count == 1u) ASSERT_NO_FATAL_FAILURE(time(*serial[0]));
             }
         }

@@ -16,18 +16,13 @@ namespace llaminar2::deepseek4::cuda
 {
 namespace
 {
-    /** @brief Where the rows of one forward stand, for the save. */
-    struct SaveArguments
+    /** @brief One block per layer and row keeps what that row will replace. A descriptor that nobody stored stops the device. */
+    __global__ void saveVerifierRows(const VerifierUndoLayer *layers, const std::int32_t *positions, unsigned rows)
     {
-        VerifierUndoLayer layer;
-        const std::int32_t *positions[decode_flow::PreAttentionRowsSchedule::kMaxRows];
-        unsigned rows;
-    };
-    /** @brief One block keeps what the rows will replace. It runs before the first row of the forward. */
-    __global__ void saveVerifierRows(SaveArguments a)
-    {
-#pragma unroll 1
-        for (unsigned row = 0; row < a.rows; ++row) verifier_undo::save(a.layer, row, unsigned(*a.positions[row]));
+        const unsigned row = blockIdx.x % rows;
+        const VerifierUndoLayer u = layers[blockIdx.x / rows];
+        if (!u.saved || !u.valid(rows)) __trap();
+        verifier_undo::save(u, row, unsigned(positions[row]));
     }
 
     /** @brief Block b restores layer b. Counts outside their ranges stop the device: the transaction would publish a wrong state. */
@@ -78,6 +73,37 @@ void recordVerifierRowsTape(const float *streams, int rows, int hc, int hidden, 
     if (cudaGetLastError() != cudaSuccess) throw std::runtime_error("DeepSeek-V4 verifier rows tape could not be recorded");
 }
 
+void storeVerifierUndoLayer(const VerifierUndoLayer &layer, VerifierUndoLayer *to, void *stream)
+{
+    if (!layer.saved || !to || reinterpret_cast<std::uintptr_t>(to) % 8u || !stream)
+        throw std::invalid_argument("DeepSeek-V4 verifier undo: a descriptor without a bank, a place or a stream");
+    row_arguments::store(layer, to, stream);
+}
+
+struct VerifierSaveProgram::Impl
+{
+    const VerifierUndoLayer *table;
+    const std::int32_t *positions;
+    unsigned layers, rows;
+};
+
+VerifierSaveProgram VerifierSaveProgram::prepare(DeviceId device, const VerifierUndoLayer *table, std::size_t layers, const std::int32_t *positions, unsigned rows)
+{
+    if (!device.is_cuda() || !table || reinterpret_cast<std::uintptr_t>(table) % 8u || !layers || !positions || !rows ||
+        rows > decode_flow::PreAttentionRowsSchedule::kMaxRows)
+        throw std::invalid_argument("DeepSeek-V4 verifier save: no descriptors, no position words or a wrong number of rows");
+    return VerifierSaveProgram(std::make_shared<const Impl>(Impl{table, positions, static_cast<unsigned>(layers), rows}));
+}
+
+void VerifierSaveProgram::record(void *stream) const
+{
+    const auto native = static_cast<cudaStream_t>(stream);
+    if (!native || native == cudaStreamLegacy || native == cudaStreamPerThread)
+        throw std::invalid_argument("DeepSeek-V4 verifier save requires the stream of its forward");
+    saveVerifierRows<<<impl_->layers * impl_->rows, 256, 0, native>>>(impl_->table, impl_->positions, impl_->rows);
+    if (cudaGetLastError() != cudaSuccess) throw std::runtime_error("DeepSeek-V4 verifier save could not be recorded");
+}
+
 struct VerifierUndoProgram::Impl
 {
     const VerifierUndoLayer *table;
@@ -86,19 +112,16 @@ struct VerifierUndoProgram::Impl
 };
 
 VerifierUndoProgram VerifierUndoProgram::prepare(DeviceId device, std::span<const VerifierUndoLayer> layers, unsigned maximumRows,
-    const std::int32_t *executedRows, const std::int32_t *committedRows, std::span<std::byte> table, void *stream)
+    const std::int32_t *executedRows, const std::int32_t *committedRows, std::span<const std::byte> table)
 {
     const unsigned rows = maximumRows;
-    if (!device.is_cuda() || layers.empty() || !rows || !executedRows || !committedRows || !stream || table.size() < tableBytes(layers.size()) ||
+    if (!device.is_cuda() || layers.empty() || !rows || !executedRows || !committedRows || table.size() < tableBytes(layers.size()) ||
         reinterpret_cast<std::uintptr_t>(table.data()) % 8u)
-        throw std::invalid_argument("DeepSeek-V4 verifier undo: no layer, no rows, no count word, no stream or no room for the descriptors");
-    auto *const images = reinterpret_cast<VerifierUndoLayer *>(table.data());
+        throw std::invalid_argument("DeepSeek-V4 verifier undo: no layer, no rows, no count word or no descriptors");
+    const auto *const images = reinterpret_cast<const VerifierUndoLayer *>(table.data());
     for (std::size_t i = 0; i < layers.size(); ++i)
-    {
         if (!layers[i].valid(rows) || !layers[i].saved || reinterpret_cast<std::uintptr_t>(layers[i].saved) % 16u)
             throw std::invalid_argument("DeepSeek-V4 verifier undo: layer " + std::to_string(i) + " has no usable state or bank");
-        row_arguments::store(layers[i], images + i, stream);
-    }
     return VerifierUndoProgram(std::make_shared<const Impl>(Impl{images, static_cast<unsigned>(layers.size()), rows, executedRows, committedRows}));
 }
 
@@ -115,7 +138,7 @@ struct NativeAttentionRowsProgram::Impl
 {
     NativeAttentionRowsGrid grid;               ///< All rows in one launch.
     unsigned rows;
-    SaveArguments save;                         ///< Its bank is null when the caller keeps nothing.
+    VerifierUndoLayer undo;                     ///< Its bank is null when the caller keeps nothing.
     std::uint64_t generation;
 };
 
@@ -125,25 +148,26 @@ NativeAttentionRowsProgram NativeAttentionRowsProgram::prepare(DeviceId device, 
     const auto count = static_cast<unsigned>(rows.size());
     if (!device.is_cuda() || !count || rows.size() > decode_flow::PreAttentionRowsSchedule::kMaxRows)
         throw std::invalid_argument("DeepSeek-V4 pre-attention rows: no rows or more rows than the schedule has");
-    SaveArguments save{.layer = rows[0].committedAttentionState(), .positions = {}, .rows = count};
+    auto undo = rows[0].committedAttentionState();
+    std::array<const std::int32_t *, decode_flow::PreAttentionRowsSchedule::kMaxRows> positions{};
     for (unsigned r = 0; r < count; ++r)
     {
         const auto state = rows[r].committedAttentionState();
-        if (rows[r].decodeMode() != NativeAttentionDecodeMode::Flow || state.ring != save.layer.ring || state.attentionKV != save.layer.attentionKV ||
-            state.indexerKV != save.layer.indexerKV || !rows[r].decodePosition())
+        if (rows[r].decodeMode() != NativeAttentionDecodeMode::Flow || state.ring != undo.ring || state.attentionKV != undo.attentionKV ||
+            state.indexerKV != undo.indexerKV || !rows[r].decodePosition())
             throw std::invalid_argument("DeepSeek-V4 pre-attention rows: every row must be a sealed one-row dataflow on the committed state of one layer");
-        save.positions[r] = rows[r].decodePosition();
+        positions[r] = rows[r].decodePosition();
         for (unsigned earlier = 0; earlier < r; ++earlier)
-            if (save.positions[earlier] == save.positions[r])
+            if (positions[earlier] == positions[r])
                 throw std::invalid_argument("DeepSeek-V4 pre-attention rows: two rows name the same position word");
     }
     if (!saved.empty())
     {
-        if (!save.layer.valid(count) || saved.size() < save.layer.bytes(count) || reinterpret_cast<std::uintptr_t>(saved.data()) % 16u)
+        if (!undo.valid(count) || saved.size() < undo.bytes(count) || reinterpret_cast<std::uintptr_t>(saved.data()) % 16u)
             throw std::invalid_argument("DeepSeek-V4 pre-attention rows: the bank for replaced state is too small, unaligned or the state cannot be copied");
-        save.layer.saved = reinterpret_cast<std::uint8_t *>(saved.data());
+        undo.saved = reinterpret_cast<std::uint8_t *>(saved.data());
     }
-    return NativeAttentionRowsProgram(std::make_shared<const Impl>(Impl{NativeAttentionRowsGrid::prepare(device, rows, inputs, workspaceGeneration, reserve), count, save, workspaceGeneration}));
+    return NativeAttentionRowsProgram(std::make_shared<const Impl>(Impl{NativeAttentionRowsGrid::prepare(device, rows, inputs, workspaceGeneration, reserve), count, undo, workspaceGeneration}));
 }
 
 void NativeAttentionRowsProgram::record(void *stream, std::uint64_t workspaceGeneration) const
@@ -151,14 +175,9 @@ void NativeAttentionRowsProgram::record(void *stream, std::uint64_t workspaceGen
     const auto native = static_cast<cudaStream_t>(stream);
     if (workspaceGeneration != impl_->generation || !native || native == cudaStreamLegacy || native == cudaStreamPerThread)
         throw std::invalid_argument("DeepSeek-V4 pre-attention rows require their original stream and storage generation");
-    if (impl_->save.layer.saved)
-    {
-        saveVerifierRows<<<1, 256, 0, native>>>(impl_->save);
-        if (cudaGetLastError() != cudaSuccess) throw std::runtime_error("DeepSeek-V4 pre-attention rows: the save could not be recorded");
-    }
     impl_->grid.record(stream, workspaceGeneration);
 }
 
 unsigned NativeAttentionRowsProgram::rows() const noexcept { return impl_->rows; }
-const VerifierUndoLayer &NativeAttentionRowsProgram::undo() const noexcept { return impl_->save.layer; }
+const VerifierUndoLayer &NativeAttentionRowsProgram::undo() const noexcept { return impl_->undo; }
 } // namespace llaminar2::deepseek4::cuda

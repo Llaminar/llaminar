@@ -1,5 +1,6 @@
 /** @file CUDADeepSeekV4VerifierUndo.h
- * @brief One launch that writes back, in every layer, the committed attention state that rejected verifier rows replaced.
+ * @brief Two launches per verifier forward, each for all layers: the first keeps the committed attention state that the rows replace, the last writes back what
+ *        rejected rows replaced.
  */
 #pragma once
 #include "backends/DeviceId.h"
@@ -12,10 +13,36 @@
 
 namespace llaminar2::deepseek4::cuda
 {
+    /** @brief Enqueue the copy of the descriptor of one layer to its place in the table that the save and the restore read. Cold. */
+    void storeVerifierUndoLayer(const VerifierUndoLayer &layer, VerifierUndoLayer *to, void *stream);
+
+    /**
+     * @brief Keep what the rows of one verifier forward will replace, in all layers of a participant.
+     *
+     * It runs before the first grid of the forward. Nothing before a layer's own first grid writes the committed state of that layer, so one launch can do it for
+     * all of them. One block per layer and row; a launch in front of every layer cost more than its copies.
+     */
+    class VerifierSaveProgram final
+    {
+    public:
+        /**
+         * @param table Device array of @p layers descriptors. storeVerifierUndoLayer() fills it before the first launch.
+         * @param positions Device words with the positions of the rows, one after the other. Read when the launch runs.
+         * @param rows Exact rows of this forward.
+         */
+        [[nodiscard]] static VerifierSaveProgram prepare(DeviceId device, const VerifierUndoLayer *table, std::size_t layers, const std::int32_t *positions, unsigned rows);
+        /** @brief Record the launch on the stream of the forward. Its grid is layers times rows. */
+        void record(void *stream) const;
+    private:
+        struct Impl;
+        explicit VerifierSaveProgram(std::shared_ptr<const Impl> impl) : impl_(std::move(impl)) {}
+        std::shared_ptr<const Impl> impl_;
+    };
+
     /**
      * @brief Restore of the rejected rows of one verifier forward, for all layers of a participant.
      *
-     * The verifier grids save what their rows replace (NativeAttentionRowsProgram). This program reads how many input rows the forward had
+     * VerifierSaveProgram kept what the rows replaced. This program reads how many input rows the forward had
      * and how many the transaction commits, and restores the others. One block per layer; no host value takes part.
      */
     class VerifierUndoProgram final
@@ -24,15 +51,15 @@ namespace llaminar2::deepseek4::cuda
         /** @return Bytes of device memory for the descriptors of @p layers layers. */
         [[nodiscard]] static std::size_t tableBytes(std::size_t layers) noexcept { return layers * sizeof(VerifierUndoLayer); }
         /**
-         * @param layers The descriptors that the verifier grids saved with, in any order.
+         * @param layers The descriptors of the verifier grids in the order of the table.
          * @param maximumRows Most input rows of a forward. The banks hold that many rows.
          * @param executedRows Device word with the input rows of the forward that ran, 1 .. maximumRows. Read when the launch runs.
          * @param committedRows Device word with the input rows that stay, 0 .. *executedRows. Read when the launch runs.
-         * @param table Persistent device memory of tableBytes(layers.size()), aligned to 8 bytes. Written on @p stream here.
+         * @param table Persistent device memory of tableBytes(layers.size()), aligned to 8 bytes, filled by storeVerifierUndoLayer().
          * @throws std::invalid_argument For a descriptor that valid() refuses, no layer, no word or foreign memory.
          */
         [[nodiscard]] static VerifierUndoProgram prepare(DeviceId device, std::span<const VerifierUndoLayer> layers, unsigned maximumRows,
-            const std::int32_t *executedRows, const std::int32_t *committedRows, std::span<std::byte> table, void *stream);
+            const std::int32_t *executedRows, const std::int32_t *committedRows, std::span<const std::byte> table);
         /** @brief Record the launch on the stream of the forward. Its grid is the number of layers. */
         void record(void *stream) const;
     private:
