@@ -279,6 +279,34 @@ __device__ __forceinline__ void shareScores(const Scratch &s, unsigned lane, con
         s.state->logits[j][i] = make_float4(acc(4*j),acc(4*j+1),acc(4*j+2),acc(4*j+3));
 }
 
+/** @brief Maximum over the warp for four values per lane, known to every lane afterwards. The lanes split the four values by halving
+ * (strides 1 and 2), finish one value each (strides 4, 8, 16) and hand the results back: 9 shuffles instead of 20. */
+__device__ __forceinline__ void allMax(float (&x)[4], unsigned k)
+{
+    const bool odd=k&1u, high=k&2u;
+    // stride 1: even lanes keep values 0 and 2, odd lanes 1 and 3
+    float p=fmaxf(odd ? x[1] : x[0],__shfl_xor_sync(0xffffffffu,odd ? x[0] : x[1],1));
+    float q=fmaxf(odd ? x[3] : x[2],__shfl_xor_sync(0xffffffffu,odd ? x[2] : x[3],1));
+    // stride 2: lanes with bit 1 clear keep the lower one
+    float m=fmaxf(high ? q : p,__shfl_xor_sync(0xffffffffu,high ? p : q,2)); // lane k holds value k%4
+#pragma unroll
+    for (unsigned stride=4;stride<32;stride*=2) m=fmaxf(m,__shfl_xor_sync(0xffffffffu,m,stride));
+    const float other=__shfl_xor_sync(0xffffffffu,m,2);
+    p=high ? other : m; q=high ? m : other; // values (k&1) and (k&1)+2
+    const float p1=__shfl_xor_sync(0xffffffffu,p,1), q1=__shfl_xor_sync(0xffffffffu,q,1);
+    x[0]=odd ? p1 : p; x[1]=odd ? p : p1; x[2]=odd ? q1 : q; x[3]=odd ? q : q1;
+}
+
+/** @brief Sum of value k%4 over the eight lanes of k/8, as ((0+1)+(2+3))+((4+5)+(6+7)). */
+__device__ __forceinline__ float foldEight(const float (&x)[4], unsigned k)
+{
+    const bool odd=k&1u, high=k&2u;
+    const float p=(odd ? x[1] : x[0])+__shfl_xor_sync(0xffffffffu,odd ? x[0] : x[1],1);
+    const float q=(odd ? x[3] : x[2])+__shfl_xor_sync(0xffffffffu,odd ? x[2] : x[3],1);
+    const float m=(high ? q : p)+__shfl_xor_sync(0xffffffffu,high ? p : q,2);
+    return m+__shfl_xor_sync(0xffffffffu,m,4);
+}
+
 __device__ __forceinline__ void localSoftmax(const Scratch &s, unsigned parity)
 {
     State &st = *s.state;
@@ -298,10 +326,7 @@ __device__ __forceinline__ void localSoftmax(const Scratch &s, unsigned parity)
     }
 #pragma unroll
     for (int c=0;c<4;++c) peak[c]=fmaxf(a[c],b[c]);
-#pragma unroll
-    for (unsigned stride=1;stride<32;stride*=2)
-#pragma unroll
-        for (int c=0;c<4;++c) peak[c]=fmaxf(peak[c],__shfl_xor_sync(0xffffffffu,peak[c],stride));
+    allMax(peak,k);
 #pragma unroll
     for (int c=0;c<4;++c)
     {
@@ -315,17 +340,12 @@ __device__ __forceinline__ void localSoftmax(const Scratch &s, unsigned parity)
         peak[c]=expf(before-next);
         if (k==0u) {st.peak[parity^1u][head]=next;st.correction[head]=peak[c];}
     }
-#pragma unroll
-    for (unsigned stride=1;stride<8;stride*=2)
-#pragma unroll
-        for (int c=0;c<4;++c) fold[c]+=__shfl_xor_sync(0xffffffffu,fold[c],stride);
-    if (k%8u==0u)
-#pragma unroll
-        for (int c=0;c<4;++c)
-        {
-            const unsigned head=h0+(c&1)+8*(c>>1);
-            st.sum[k/8u][head]=st.sum[k/8u][head]*peak[c]+fold[c];
-        }
+    const float total=foldEight(fold,k);
+    if (k%8u<4u)
+    {
+        const unsigned c=k%4u, head=h0+(c&1u)+8u*(c>>1u);
+        st.sum[k/8u][head]=st.sum[k/8u][head]*(c&2u ? (c&1u ? peak[3] : peak[2]) : (c&1u ? peak[1] : peak[0]))+total;
+    }
 }
 
 /** @brief Whole row for one warpgroup role. Both roles execute the same CTA joins. The caller has
