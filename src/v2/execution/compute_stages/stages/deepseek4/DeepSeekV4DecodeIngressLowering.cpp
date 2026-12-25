@@ -341,7 +341,7 @@ namespace
         /** @brief Preserve the original prepared images and prior FFN graph edge, not any live binding. */
         std::unique_ptr<PreSumIngressOwner> forPreSum(const ExactPrefillIngressRows &rows) const
         {
-            require(!workspace_ && !program_ && !cut_ && denseGridFor(rows) == rows.denseGrid && rows.denseGrid->joinsIngress(),
+            require(!workspace_ && !program_ && !cut_ && denseGridFor(rows) == rows.denseGrid,
                 "DeepSeek-V4 counted pre-sum must own the complete original cold ingress");
             auto next = std::make_unique<RetainedAttentionIngress>(device(), rows_, decl_);
             next->role_ = Role::PreSum;
@@ -596,9 +596,9 @@ namespace
                 PerfStatsCollector::addCounter("deepseek4", "counted_hopper_split_ingress_nodes", 1.,
                     "graph_setup", device().toString(), {{"capacity_rows", std::to_string(extent().rows)},
                         {"split_bytes", std::to_string(splitBankBytes())}});
-            if (const auto *p = prefill(); p && p->denseGrid)
-                p->denseGrid->record(cuda::DenseTPPrefillGridControl::Role::Ingress, exec.nativeStream(), workspace_id_);
-            else std::visit([&](const auto &program) { program.record(exec.nativeStream(), workspace_id_); }, *program_);
+            const auto *p = prefill();
+            require(!p || !p->denseGrid, "DeepSeek-V4 counted TP ingress is recorded by its pre-sum");
+            std::visit([&](const auto &program) { program.record(exec.nativeStream(), workspace_id_); }, *program_);
             publishOutputs(exec);
             return true;
         }

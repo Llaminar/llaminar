@@ -17,7 +17,6 @@ namespace llaminar2::deepseek4::cuda
 {
     class PrefillIngressProgram;
     class NativeAttentionProgram;
-    class PrefillAttentionPartialProgram;
     class PackedPrefillPostAttentionProgram;
 
     /** @brief The last layer of a prefill whose head reads one row: everything behind its attention keeps only that row.
@@ -42,7 +41,8 @@ namespace llaminar2::deepseek4::cuda
         using TerminalRow = PrefillTerminalRow;
         enum class WoCut : std::uint8_t
         {
-            ProjectionNode, FusedSparse, FusedTransposed, JoinedWindow, JoinedIndexed, JoinedStriped,
+            JoinedTransposed, ///< Exhaustive R128 attention in the transposed reader, interior packed BF16 partial.
+            JoinedWindow, JoinedIndexed, JoinedStriped,
             JoinedDecoded, ///< FP32 query heads, original K16 recurrence and FP32 partial before the terminal sum.
             JoinedExactWindow, ///< FP32 residual trunk with the original BF16 projection wave.
             JoinedExactDecoded, ///< Same trunk with exhaustive or exact MXFP4-selected K16 attention.
@@ -81,18 +81,11 @@ namespace llaminar2::deepseek4::cuda
         };
         /** @return True only for an explicit equal-prefix collective in the pre-sum grid. */
         [[nodiscard]] bool exchangesShortlist() const noexcept;
-        /** @return Whether the entire local counted prefix and projection share one work handle. */
-        [[nodiscard]] bool joinsIngress() const noexcept;
-        /** @return The residual and sum contract, absent for separate launch owners. */
-        [[nodiscard]] std::optional<pre_attention::Ingress> joinedIngress() const noexcept;
+        /** @return The residual and sum contract of the pre-sum grid. */
+        [[nodiscard]] pre_attention::Ingress joinedIngress() const noexcept;
         /** @return True when the local Wo-A edge retains the original FP32 attention tensor. */
         [[nodiscard]] bool usesOriginalWo() const noexcept
-        {
-            const auto joined = joinedIngress();
-            return joined && pre_attention::originalWo(*joined);
-        }
-        /** @return Whether sparse readers retire inside the original local Wo producer. */
-        [[nodiscard]] bool fusesProjection() const noexcept;
+        { return pre_attention::originalWo(joinedIngress()); }
         /** @return Whether everything behind this layer's attention keeps only the terminal row. */
         [[nodiscard]] bool keepsTerminalRow() const noexcept;
         /** @return The rows of the attention sum and of every stage behind it: the chunk, or its terminal row alone. */
@@ -100,7 +93,7 @@ namespace llaminar2::deepseek4::cuda
         /** @return Main query storage selected by the admitted sparse contraction. */
         [[nodiscard]] SparseQueryImage sparseImage() const noexcept;
         DenseTPPrefillGridControl(DeviceId device, DeviceRowRange rows, const std::int32_t *positions, bool selected,
-            WoCut wo = WoCut::ProjectionNode, CountedRoutedArithmetic family = kDefaultCountedRoutedArithmetic,
+            WoCut wo, CountedRoutedArithmetic family = kDefaultCountedRoutedArithmetic,
             IndexQueryImage image = IndexQueryImage::FloatHeads, TerminalRow terminal = {});
         /** @return Immutable ABI between the original ingress and the scorer. */
         [[nodiscard]] IndexQueryImage queryImage() const noexcept;
@@ -112,10 +105,10 @@ namespace llaminar2::deepseek4::cuda
 
         void bind(const PrefillIngressProgram &, void *stream, std::uint64_t generation);
         void bind(const NativeAttentionProgram &, void *stream, std::uint64_t generation);
-        void bind(const PrefillAttentionPartialProgram &, void *stream, std::uint64_t generation);
         void bind(const PackedPrefillPostAttentionProgram &, void *stream, std::uint64_t generation);
 
-        enum class Role { Ingress, Attention, Projection, Post };
+        /** @brief Ingress only binds its operands; the grid of Attention runs both. */
+        enum class Role { Ingress, Attention, Post };
         /** @brief Withdraw one sealed image after the executable retires, before releasing the stage's leases. */
         void retire(Role) noexcept;
         /** @return Stable native topology and role, without hashing mutable bindings or live state. */
@@ -123,6 +116,8 @@ namespace llaminar2::deepseek4::cuda
         void record(Role, void *stream, std::uint64_t generation) const;
 
     private:
+        /** @brief One pre-sum and one post grid per layer. */
+        static constexpr unsigned kWorkNodes = 2u;
         struct Impl;
         std::unique_ptr<Impl> impl_;
     };

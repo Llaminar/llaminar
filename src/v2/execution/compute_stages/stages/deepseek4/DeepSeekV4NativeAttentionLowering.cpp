@@ -145,7 +145,7 @@ namespace
             GraphArenaDependencyTracker external;
             if (ingress_)
             {
-                const bool counted = rows_.counted() && rows_.denseGrid && rows_.denseGrid->joinsIngress() &&
+                const bool counted = rows_.counted() && rows_.denseGrid &&
                     ((rows_.originalPreSum() && !decoded_) ||
                      (decoded_ && attention_.access == CompressedAccess::Selected && indexer_) ||
                      (decoded_ && attention_.access == CompressedAccess::All && !indexer_) ||
@@ -171,12 +171,7 @@ namespace
             }
             if (fused_)
             {
-                const bool window = attention_.ratio == 0 && attention_.access == CompressedAccess::None;
-                const bool compressed = decoded_ &&
-                    ((attention_.ratio == 4 && attention_.access == CompressedAccess::Selected) ||
-                     (attention_.ratio == 128 && attention_.access == CompressedAccess::All));
-                checkAttention(ingress_ || ((window || compressed) && rows_.denseGrid && !rows_.publishesRaw()),
-                    "DeepSeek-V4 fused Wo requires counted window or decoded compressed attention and exclusive raw retirement");
+                checkAttention(ingress_ != nullptr, "DeepSeek-V4 fused Wo belongs to the pre-sum that owns its ingress");
                 appendResidentAttentionStage(contract_, external, fused_->bufferContract());
                 flops_ += fused_->estimatedFlops();
             }
@@ -746,16 +741,12 @@ GraphNodeRef lowerNativeAttention(ComputeGraph &graph, const AttentionIngressRow
         checkAttention(input.tensor == output.tensor && input.buffer == output.buffer && input.byteOffset == output.byteOffset &&
             !output.byteOffset,
             "DeepSeek-V4 fused Wo must overlay the sole original sparse activation view");
-        checkAttention(static_cast<bool>(ingress) == rows.denseGrid->joinsIngress(),
-            "DeepSeek-V4 counted attention lost its declared ingress boundary");
-        if (ingress)
-        {
-            checkAttention(graph.hasDependency(region.sparse.name(), ingress.name()) &&
-                (!region.indexer || graph.hasDependency(region.indexer->name(), ingress.name())),
-                "DeepSeek-V4 joined attention requires its original main and index query producers");
-            first = makePreSumIngress(graph, *counted, ingress);
-            members.insert(members.begin(), ingress);
-        }
+        checkAttention(static_cast<bool>(ingress), "DeepSeek-V4 counted attention lost its declared ingress boundary");
+        checkAttention(graph.hasDependency(region.sparse.name(), ingress.name()) &&
+            (!region.indexer || graph.hasDependency(region.indexer->name(), ingress.name())),
+            "DeepSeek-V4 joined attention requires its original main and index query producers");
+        first = makePreSumIngress(graph, *counted, ingress);
+        members.insert(members.begin(), ingress);
         fused = makeFusedWoProjectionOwner(graph, *counted, *fusedWo);
         members.insert(members.end(), {region.raw, fusedWo->grouped, fusedWo->projection});
     }

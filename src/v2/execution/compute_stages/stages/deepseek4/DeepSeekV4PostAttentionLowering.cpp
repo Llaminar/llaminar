@@ -1792,7 +1792,7 @@ std::unique_ptr<FusedWoProjectionOwner> makeFusedWoProjectionOwner(ComputeGraph 
 {
     const auto cut = originalAttentionProjectionCut(graph, rows.device, frontier,
         rows.bf16AttentionBlock ? NativeRowPayload::PackedBF16Sum : NativeRowPayload::Tensor);
-    requirePost(cut.sum && cut.raw && rows.denseGrid && rows.denseGrid->joinsIngress(),
+    requirePost(cut.sum && cut.raw && rows.denseGrid,
         "DeepSeek-V4 fused Wo requires the joined pre-sum, rank-local partial and raw-ring roles");
     const bool original = rows.denseGrid->usesOriginalWo();
     return std::make_unique<RetainedOutputProjection>(rows.device, AttentionIngressRows{rows}, cut,

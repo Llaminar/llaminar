@@ -180,7 +180,7 @@ protected:
 #endif
     enum class HeadReplay { Original, MappedRoot, MappedReceiver, Direct, InlineSum };
     void replayHeadIngress(HeadReplay transport, int width = 256);
-    enum class PackedPostReplay { Arithmetic, JoinedGrid, PortablePreSum, PublishedVerifier };
+    enum class PackedPostReplay { Arithmetic, PortablePreSum, PublishedVerifier };
 
     /** @brief Replay arithmetic or observe the joined native graph's submitted work. */
     void replayPackedPrefillPost(int capacity, bool replayChunkExtents, int routerExperts = 0,

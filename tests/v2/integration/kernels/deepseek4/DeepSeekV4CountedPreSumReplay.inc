@@ -387,19 +387,17 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay
         hasPool && !transposed ? Grid::WoCut::JoinedInteriorDecoded :
         csa ? Grid::IndexedCohort{64, 8, 2, capacity, poolRows, slab, bool(peer_)}.cut() :
         transposedWindow ? Grid::WoCut::JoinedTransposedWindow :
-        transposed ? Grid::WoCut::FusedTransposed : Grid::WoCut::JoinedWindow,
+        transposed ? Grid::WoCut::JoinedTransposed : Grid::WoCut::JoinedWindow,
         family, binding.queryImage);
-    ASSERT_TRUE(grid.joinsIngress());
     ASSERT_EQ(grid.exchangesShortlist(), bool(peer_));
     using Role = Grid::Role;
     grid.bind(post, stream_, generation);
     grid.bind(ingress, stream_, generation);
     grid.bind(native, stream_, generation);
-    EXPECT_THROW(grid.record(Role::Ingress, stream_, generation), std::invalid_argument);
+    EXPECT_THROW(grid.record(Role::Ingress, stream_, generation), std::logic_error);
     EXPECT_THROW(grid.record(Role::Attention, stream_, generation + 1), std::invalid_argument);
     EXPECT_THROW(native.record(stream_, generation), std::logic_error);
     ll::CUDAGraphCapture joined(stream_, ordinal), separate(stream_, ordinal);
-    std::optional<Grid> oracle;
     const bool fullReference = csa || fp32Sum || (hasPool && !transposed);
     if (fullReference)
     {
@@ -409,32 +407,24 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay
         original.originalWo = nullptr;
         if (fp32Sum) original.fusedWo.reset();
         const auto split = backend::NativeAttentionProgram::prepare(device, original, generation, reserve);
-        oracle.emplace(device, rows, positions.data, csa,
-            fp32Sum ? Grid::WoCut::ProjectionNode : transposed ? Grid::WoCut::FusedTransposed : Grid::WoCut::FusedSparse,
-            family, binding.queryImage);
-        if (fp32Sum)
-        {
-            // Standalone projection reads each original FP32 intermediate.
-            const auto projection = backend::PrefillAttentionPartialProgram::prepare(device, rows, output,
-                PrefillWoPlacement::LocalTensorParallel, generation, reserve);
-            oracle->bind(projection, stream_, generation);
-        }
-        oracle->bind(oraclePost, stream_, generation);
+        auto prior = ingress;
         if (exact)
         {
             auto splitSource = source;
             splitSource.priorFFN->write.block = priorSum.data;
             splitSource.priorFFN->routed = nullptr;
-            const auto prior = backend::PrefillIngressProgram::prepare(device, splitSource, generation, reserve);
-            oracle->bind(prior, stream_, generation);
+            prior = backend::PrefillIngressProgram::prepare(device, splitSource, generation, reserve);
         }
-        else oracle->bind(ingress, stream_, generation);
-        oracle->bind(split, stream_, generation);
+        // Standalone projection reads each original FP32 intermediate.
+        std::optional<backend::PrefillAttentionPartialProgram> projection;
+        if (fp32Sum)
+            projection = backend::PrefillAttentionPartialProgram::prepare(device, rows, output,
+                PrefillWoPlacement::LocalTensorParallel, generation, reserve);
         ASSERT_TRUE(separate.beginCapture());
-        oracle->record(Role::Ingress, stream_, generation);
-        oracle->record(Role::Attention, stream_, generation);
-        if (fp32Sum) oracle->record(Role::Projection, stream_, generation);
-        oracle->record(Role::Post, stream_, generation);
+        prior.record(stream_, generation);
+        split.record(stream_, generation);
+        if (projection) projection->record(stream_, generation);
+        oraclePost.record(stream_, generation);
         ASSERT_TRUE(separate.endCapture());
         // Recording only retains definitions. No executable owns update bindings yet.
         EXPECT_EQ(separate.loweredLiveLaunchSiteCount(), 0u);

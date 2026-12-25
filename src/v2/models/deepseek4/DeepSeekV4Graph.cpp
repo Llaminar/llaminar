@@ -1486,7 +1486,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
                 return GridControl::IndexedCohort{m.heads(), m.outputGroups(), tpContext->degree(), rows,
                     layout.csaPoolRows, layout.indexerScoreRows, tpContext->hasRankOrderedPeerPush()}.cut();
             }
-            return policy.ratio ? Cut::FusedTransposed : Cut::JoinedTransposedWindow;
+            return policy.ratio ? Cut::JoinedTransposed : Cut::JoinedTransposedWindow;
         }();
         GridControl::TerminalRow kept;
         if ((cut == GridControl::WoCut::JoinedDecoded || cut == GridControl::WoCut::JoinedTerminalWindow) && headReadsOneRow(layer_idx, device))
@@ -1502,8 +1502,6 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
         prefill_rows->denseGrid = std::make_shared<GridControl>(device, prefill_rows->rows, prefill_rows->positions,
             policy.ratio == 4, cut, family, image, kept);
     }
-    if (countedTP && !prefill_rows->denseGrid->joinsIngress())
-        throw std::logic_error("DeepSeek-V4 counted TP requires one pre-sum and one post grid");
     // The trunk policy is cohort-wide. The attention partial is an independent
     // edge: the terminal decoded projection retains its FP32 collective.
     if (prefill_rows)
