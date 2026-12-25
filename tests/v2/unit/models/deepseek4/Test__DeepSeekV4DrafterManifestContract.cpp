@@ -915,6 +915,9 @@ TEST(DeepSeekV4SpeculationPlanning, ResolvesTensorParallelPlacementsOnEveryRank)
             {
                 EXPECT_EQ(automatic->depthPolicy(), deepseek4::SpeculativeDepthPolicy::ConfidenceCost);
                 EXPECT_EQ(automatic->costCurve(), deepseek4::SpeculativeCostCurve::SplitOnCUDAPair);
+                const int limit = static_cast<int>(shared.drafterPair()->proposalLimit);
+                EXPECT_EQ(automatic->comparisons(), std::min({method == DrafterMethod::DSparkBlock ? limit : std::min(limit, 2),
+                    static_cast<int>(shared.drafterPair()->window) - 1}));
                 EXPECT_TRUE(resolveWith(shared, hopper, 0, wanted).rankPlan().speculation);
             }
             for (const auto &[model, inventory] : {std::pair{&metadata, &hopper}, std::pair{&shared, &unequal}})

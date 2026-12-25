@@ -50,14 +50,14 @@ enum class SpeculativeCostCurve : std::uint8_t
         2953, 3204, 3455, 3706, 3957, 4208, 4459, 4710};
     // Two H100 NVL, UD-Q8_K_XL targets with BF16 drafters, microseconds: stage times of the captured graphs at fixed depths (Integration build with
     // stage clock, one prompt). Verifier passes of one to six rows take 5.75, 6.45, 7.39, 8.56, 10.01 and 11.05 ms; the one-row pass was seen twice.
-    // Every entry adds the whole draft up to the default cap, publication and gaps: 1.35 ms for a DSpark block of five, 1.66 ms for three NextN
-    // steps. Entries above five continue with the mean step of the measured passes.
+    // Every entry adds the whole draft up to the automatic cap, publication and gaps: 1.35 ms for a DSpark block of five, 1.23 ms for two NextN
+    // steps of 0.43 ms each. Entries above five continue with the mean step of the measured passes.
     static constexpr std::array<std::uint64_t, kMaxPricedProposals + 1> cudaPairBlock{
         7100, 7800, 8740, 9910, 11360, 12400, 13460, 14520,
         15580, 16640, 17700, 18760, 19820, 20880, 21940, 23000};
     static constexpr std::array<std::uint64_t, kMaxPricedProposals + 1> cudaPairNextN{
-        7410, 8110, 9050, 10220, 11670, 12710, 13770, 14830,
-        15890, 16950, 18010, 19070, 20130, 21190, 22250, 23310};
+        6980, 7680, 8620, 9790, 11240, 12280, 13340, 14400,
+        15460, 16520, 17580, 18640, 19700, 20760, 21820, 22880};
     if (!hasSpeculativeTransactionPrice(method, curve))
         throw std::invalid_argument("DeepSeek-V4 speculation: adaptive depth has no measured price on this placement; use --mtp-depth-policy fixed");
     const bool block = method == DrafterMethod::DSparkBlock;

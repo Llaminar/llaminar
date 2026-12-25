@@ -610,8 +610,11 @@ namespace llaminar2
         const bool fixed = authored.depth_policy.mode == MTPDepthPolicyMode::Fixed;
         const int limit = static_cast<int>(pair.proposalLimit);
         // DSpark computes its whole block at once. Each NextN proposal costs a
-        // forward of its own, so its automatic cap stays at a few steps.
-        const int automatic = std::min({pair.method == DrafterMethod::DSparkBlock ? limit : std::min(limit, 3),
+        // forward of its own, whether or not it is verified later, so its automatic cap stays at a few steps. On two
+        // Hopper cards the third step costs more than it gains: after two accepted proposals only about 40 percent of the third are.
+        const auto costs = speculativeCostCurve(config, pair, deepseek4::speculativePlacement(config, worldSize), leader);
+        const int steps = costs == deepseek4::SpeculativeCostCurve::SplitOnCUDAPair ? 2 : 3;
+        const int automatic = std::min({pair.method == DrafterMethod::DSparkBlock ? limit : std::min(limit, steps),
             static_cast<int>(pair.window) - 1, config.max_seq_len - 1});
         const int proposals = fixed ? authored.draft_tokens
             : authored.depth_policy.max_depth > 0 ? authored.depth_policy.max_depth
@@ -621,7 +624,7 @@ namespace llaminar2
             .blockRows = static_cast<int>(pair.blockRows), .window = static_cast<int>(pair.window), .proposals = proposals,
             .retained = std::max(proposals, authored.graph_capacity_draft_tokens),
             .depth = fixed ? deepseek4::SpeculativeDepthPolicy::Fixed : deepseek4::SpeculativeDepthPolicy::ConfidenceCost,
-            .costs = speculativeCostCurve(config, pair, deepseek4::speculativePlacement(config, worldSize), leader),
+            .costs = costs,
             .verification = authored.verify_mode});
         // Clear only the recurrent-layer capacity projection. The plan remains
         // active in the rank, and all weight, cache and factory quotes use it.
