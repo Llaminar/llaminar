@@ -662,7 +662,8 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
             if (const auto &f = b.fusedWo)
                 p.fusedWo.emplace(Impl::FusedWo{
                     {a,{.decoded=d},f->projection,f->stripeLayout,f->stripeActivation,p.rows.decodedResident},
-                    split_output::bindFusedDescriptors(f->projection,f->stripeActivation)});
+                    split_output::bindFusedDescriptors(f->projection,f->stripeActivation,
+                        transposed ? d.operandImage : nullptr,layout.totalRows())});
 #endif
         }
         else
@@ -688,7 +689,7 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
                 throw std::invalid_argument("DeepSeek-V4 joined window fell below its required loaded residency");
             p.rows.windowResident = p.countedSparse->maximumGrid();
             p.fusedWo.emplace(Impl::FusedWo{{a,{.window={}},out,f.stripeLayout,f.stripeActivation,p.rows.windowResident},
-                split_output::bindFusedDescriptors(out,f.stripeActivation)});
+                split_output::bindFusedDescriptors(out,f.stripeActivation,nullptr,0u)});
 #else
             throw std::invalid_argument("DeepSeek-V4 fused window Wo is absent from the compiled member");
 #endif

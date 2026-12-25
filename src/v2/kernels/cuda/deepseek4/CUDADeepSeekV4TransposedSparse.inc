@@ -40,6 +40,8 @@ struct Row
     const float *sinks;              ///< [32].
     int rawCount, total, visible;
     float scale;
+    const void *map;                 ///< Descriptors::decodedKeys.
+    int rawIndex;                    ///< Record index of raw in the decoded image.
 };
 
 /** @brief CTA-shared softmax state: the CTA has a 128-register budget, so nothing row-wide stays in registers. */
@@ -52,6 +54,8 @@ struct State
     float correction[32]; ///< exp(previous max - new max) of the current tile.
     std::uint8_t valid[64];
     std::uint16_t *dst[kHeads];
+    std::uint64_t arrived; ///< Completes one phase per tile that comes in boxes.
+    unsigned phase;
 };
 
 /** @brief CTA scratch. Every operand base is 1024-byte aligned so the SW128 XOR is base-relative. */
@@ -84,6 +88,31 @@ __device__ __forceinline__ void stageQuery(const Scratch &s)
 __device__ __forceinline__ unsigned swTid() {
     unsigned t; asm volatile("mov.u32 %0, %%tid.x;" : "=r"(t)); return t;
 }
+/** @brief Records of a tile that are 64 neighbours in the image: whole tiles of the raw window or of an exhaustive compressed range.
+ * @return The first record index, or -1 when the tile has to be gathered. */
+__device__ __forceinline__ int neighbours(const Row &row, int tile)
+{
+    if (tile + kKeys <= row.rawCount) return row.rawIndex + tile;
+    if (!row.selected && tile >= row.rawCount && tile + kKeys <= row.total) return tile - row.rawCount;
+    return -1;
+}
+
+/** @brief Fetch such a tile as eight boxes of 64 keys by 64 dims, which arrive in the SW128 layout. */
+__device__ __forceinline__ void fetchBoxes(const Scratch &s, int first)
+{
+    asm volatile("cp.async.commit_group;" ::: "memory"); // The query copies of a new row: gather() is not there to close their group.
+    const unsigned t = swTid(), barrier = shared32(&s.state->arrived);
+    if (t % 4u == 0u) s.state->valid[t / 4u] = 1u;
+    if (t == 0u) asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(barrier), "r"(kKeyBytes) : "memory");
+    if (t % 32u == 0u)
+        asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4}], [%2];"
+            :: "r"(shared32(s.keys) + (t / 32u) * 8192u), "l"(s.state->row.map), "r"(barrier), "r"(static_cast<int>(t / 32u) * 64), "r"(first) : "memory");
+    const unsigned parity = s.state->phase & 1u;
+    unsigned done = 0u;
+    do asm volatile("{ .reg .pred p; mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2; selp.u32 %0, 1, 0, p; }" : "=r"(done) : "r"(barrier), "r"(parity) : "memory");
+    while (!done);
+}
+
 /** @brief Issue one 64-key tile: four threads per key, sixteen 16-byte sectors each. */
 __device__ __forceinline__ void gather(const Scratch &s, int tile)
 {
@@ -229,6 +258,8 @@ __device__ __forceinline__ void publishDirect(const Scratch &s, unsigned lane, F
         asm volatile("ld.shared.v4.f32 {%0,%1,%2,%3}, [%4];" : "=f"(y.x),"=f"(y.y),"=f"(y.z),"=f"(y.w) : "r"(from + 16u) : "memory");
         store(static_cast<int>(head), static_cast<int>(group * 8u), x, y);
     }
+    // The next row's boxes overwrite these words through the async proxy: order the plain stores and loads before them.
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
 }
 
 /** @brief Transpose the score fragment into four-head warp ownership. Each word contains a pair
@@ -311,10 +342,12 @@ __device__ __forceinline__ void attend(const Scratch &s, unsigned lane, int posi
 #pragma unroll 1
     for (int tile = 0; tile < s.state->row.total; tile += kKeys)
     {
-        gather(s, tile);
+        const int boxes = neighbours(s.state->row, tile);
+        if (boxes >= 0) fetchBoxes(s, boxes); else gather(s, tile);
         asm volatile("cp.async.wait_group 0;" ::: "memory");
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
         __syncthreads();
+        if (boxes >= 0 && swTid() == 0u) ++s.state->phase; // Every thread has read its parity before the join.
         if constexpr (Score)
         {
             auto acc = partition_fragment_C(make_tiled_mma(QK{}), Shape<_64, _32>{});
@@ -345,7 +378,7 @@ __device__ __forceinline__ void begin(const Scratch &s, const Row &row)
 
 /** @brief Engine binding of the transposed sparse body for the resident counted-TP prefill program. */
 template<bool Joined = false, class Publication>
-__device__ __forceinline__ void swSparseAttentionBody(const CountedPredecodedSparseArgs &a, Publication publish, unsigned char *aligned)
+__device__ __forceinline__ void swSparseAttentionBody(const CountedPredecodedSparseArgs &a, Publication publish, unsigned char *aligned, const CUtensorMap &keys)
 {
     constexpr int groups = 1; // One CTA owns all 32 heads of a live row.
     if (a.heads != sw::kHeads || a.format.headDim != sw::kDim || a.rope.ropeDim != sw::kDim - sw::kNope || a.ratio <= 0 ||
@@ -357,6 +390,7 @@ __device__ __forceinline__ void swSparseAttentionBody(const CountedPredecodedSpa
     if (work.compressed > a.layout.poolRows() || work.total() > a.layout.totalRows() ||
         cuda::pre_attention::stride() != (Joined ? a.residentGrid : prefillDecodedKVGrid(work, groups, kWarps, a.residentGrid))) invalidDeviceState();
     decodeSparseOperands(a, first, work);
+    asm volatile("fence.proxy.async.global;" ::: "memory"); // Boxes read the image through the async proxy.
     cooperative_groups::this_grid().sync();
     // A joined launch overlays its retired ingress ring. The standalone sparse grid uses
     // its original smaller dynamic allocation and owns the trailing planes statically.
@@ -379,6 +413,13 @@ __device__ __forceinline__ void swSparseAttentionBody(const CountedPredecodedSpa
         }
     }();
     auto &state = *s.state;
+    if (cuda::pre_attention::thread() == 0u)
+    {
+        state.phase = 0u;
+        asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(sw::shared32(&state.arrived)) : "memory");
+        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    }
+    __syncthreads();
     const int publishedRawFirst = first - static_cast<int>(work.carry);
     const auto *const image = reinterpret_cast<const std::uint8_t *>(a.decoded);
     const auto *const publishedRaw = image + std::size_t(work.rawBase()) * 1024u;
@@ -397,7 +438,7 @@ __device__ __forceinline__ void swSparseAttentionBody(const CountedPredecodedSpa
             publishedRaw + std::size_t(rawFirst - publishedRawFirst) * 1024u, image,
             a.stripeDegree ? ShortlistStripe::make(a.stripeDegree,0u,a.extent.rows,start,live).ids(r,a.selected,a.rankMajor)
                 : a.access == CompressedAccess::Selected ? a.selected + std::size_t(r) * a.topK : nullptr,
-            a.sinks, rawCount, rawCount + compCount, visible, a.scale};
+            a.sinks, rawCount, rawCount + compCount, visible, a.scale, &keys, static_cast<int>(work.rawBase()) + rawFirst - publishedRawFirst};
         const auto frequency = [&](int pair) { return math::ropeFrequency(a.rope, pair); };
         if (cuda::pre_attention::thread() < sw::kHeads) state.dst[cuda::pre_attention::thread()] = publish.head(a, r, cuda::pre_attention::thread(), sw::kDim);
         const auto store = [&](int h, int d, float4 low, float4 high) { publish.octet(state.dst[h], d, low, high); };
@@ -405,4 +446,6 @@ __device__ __forceinline__ void swSparseAttentionBody(const CountedPredecodedSpa
         if (cuda::pre_attention::thread() < sw::kWG) sw::attend<true>(s, cuda::pre_attention::thread(), pos, frequency, store);
         else sw::attend<false>(s, cuda::pre_attention::thread() - sw::kWG, pos, frequency, store);
     }
+    __syncthreads();
+    if (cuda::pre_attention::thread() == 0u) asm volatile("mbarrier.inval.shared::cta.b64 [%0];" :: "r"(sw::shared32(&state.arrived)) : "memory");
 }

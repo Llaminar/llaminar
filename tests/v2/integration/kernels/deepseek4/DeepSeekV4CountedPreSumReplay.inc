@@ -475,7 +475,8 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay
     using Scratch = wo::FusedWoArguments::SparseScratch;
     wo::FusedWoArguments args{binding.attention, transposed ? Scratch{.decoded = *binding.decoded} : Scratch{.window = {}}, cut->projection,
         cut->stripeLayout, cut->stripeActivation, resident};
-    auto maps = wo::bindFusedDescriptors(cut->projection, cut->stripeActivation);
+    auto maps = wo::bindFusedDescriptors(cut->projection, cut->stripeActivation,
+        transposed ? binding.decoded->operandImage : nullptr, transposed ? binding.decoded->layout.totalRows() : 0u);
     void *params[]{&args, &maps};
     const auto snapshot = [&] {
         std::vector<std::uint8_t> out;

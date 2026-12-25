@@ -105,7 +105,8 @@ void check(cudaError_t status,const char *op)
 }
 } // namespace
 
-Descriptors bindFusedDescriptors(const Arguments &a, const std::uint16_t *stripeActivation)
+Descriptors bindFusedDescriptors(const Arguments &a, const std::uint16_t *stripeActivation,
+    const std::uint16_t *decodedKeys, unsigned records)
 {
     if (isGraphCaptureActive()) throw std::logic_error("DeepSeek-V4 split output cannot encode a TMA map during capture");
     void *entry=nullptr;
@@ -156,12 +157,13 @@ Descriptors bindFusedDescriptors(const Arguments &a, const std::uint16_t *stripe
     };
     Descriptors result{};
     bind(result.stripe,a.stripe,stripeActivation); bind(result.full,a.full,a.planes);
+    if (decodedKeys) set(result.decodedKeys,decodedKeys,512u,records,M);
     return result;
 }
 
 Descriptors bindDescriptors(const Arguments &a)
 {
-    return bindFusedDescriptors(a,a.planes);
+    return bindFusedDescriptors(a,a.planes,nullptr,0u);
 }
 
 const void *prepareEntry()

@@ -84,7 +84,7 @@ __device__ __forceinline__ void fusedWoPhase(const FusedWoArguments &a, const De
     {
         const cuda_detail::CountedPredecodedSparseArgs sparse{a.sparse,a.scratch.decoded.operandImage,a.scratch.decoded.layout,resident};
         if constexpr (Member == FusedWoMember::Transposed)
-            cuda_detail::swSparseAttentionBody<Joined>(sparse, publication, aligned);
+            cuda_detail::swSparseAttentionBody<Joined>(sparse, publication, aligned, maps.decodedKeys);
         else
             cuda_detail::sparseAttentionBody<true, cuda_detail::CountedPredecodedSparseArgs, SparseWoPublication,
                 false, Joined, false, false, LiveProjectionGrid ? cuda_detail::JoinedHeadLayout::Original :

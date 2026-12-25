@@ -47,7 +47,11 @@ namespace llaminar2::deepseek4::cuda::split_output
         bool pairedWeightBound; ///< N128 descriptor encoded before capture for an admitted fused projection.
         bool mappedWeight; ///< Tight BF16 strides that cannot encode a TMA map use the same MMA via scalar staging.
     };
-    struct Descriptors { Maps stripe, full; };
+    struct Descriptors
+    {
+        Maps stripe, full;
+        CUtensorMap decodedKeys; ///< [records][512] BF16 image in SW128 boxes of 64 keys by 64 dims; only the transposed reader has one.
+    };
 
     // One A tile and one B tile per arriving slot. Raw retirement uses
     // this same bank before the ring is initialized.
@@ -63,8 +67,11 @@ namespace llaminar2::deepseek4::cuda::split_output
     [[nodiscard]] Descriptors bindDescriptors(const Arguments &a);
 
     /** @brief Bind Wo-a to the already-published fused attention plane;
-     * Wo-b still uses the original serial split bank after sparse retirement. */
-    [[nodiscard]] Descriptors bindFusedDescriptors(const Arguments &a, const std::uint16_t *stripeActivation);
+     * Wo-b still uses the original serial split bank after sparse retirement.
+     * @param decodedKeys Operand image of the transposed sparse reader, or null for every other member.
+     * @param records Physical 1,024-byte records of that image. */
+    [[nodiscard]] Descriptors bindFusedDescriptors(const Arguments &a, const std::uint16_t *stripeActivation,
+        const std::uint16_t *decodedKeys, unsigned records);
 
     /** @return Exact sm_90a entry with opt-in dynamic shared enabled. */
     [[nodiscard]] const void *prepareEntry();
