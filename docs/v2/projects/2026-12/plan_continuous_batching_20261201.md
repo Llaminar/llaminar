@@ -383,7 +383,16 @@ Pool minus ring for each of the 192 decode rows, with a 95 % bootstrap interval:
 (-2.9e-4 to 6.1e-4) and `q8_1` against ring `fp32` +1.6e-4 (-3.4e-4 to 6.9e-4), so no difference
 is found. `fp16`: +5.5e-4 (0.3e-4 to 11.5e-4), which just excludes zero. Rows of one text depend on
 each other, so the true interval is wider, and `fp32` and `fp16` of the ring already differ by
-3.0e-4. Four texts do not settle it; a run with more texts is open. The PyTorch panel of the
+3.0e-4. Four texts do not settle it.
+
+The run that settles it was fixed on 2026-12-25, before any of its results existed: 16 other
+texts (`qwen35moe_35b_16_texts.json`: code, documentation, tables, prose in four languages; 325 to
+3,800 tokens) with 48 rows each. The one comparison that decides is pool `fp16` against ring
+`fp16` in the decode rows, with CPU `fp32` as the reference. The unit is the text: its mean KL,
+pool minus ring, with a bootstrap over the texts. The pool passes if the upper end of the 95 %
+interval is below 20 % of the mean of ring `fp16`; otherwise it is "not settled", and the order of
+sums is examined again. Ring `fp16` runs twice, to show whether the path itself is exact. All
+other comparisons are additional. The PyTorch panel of the
 design stays open as well. TurboQuant pages have tested kernels but no model (decision 76).
 
 **The captured serving step** (agreed with the Mac session). One body

@@ -2,9 +2,13 @@
 """Compare the logits that v2_serving_logit_panel wrote.
 
 usage: serving_logit_panel.py <vocabulary> <reference directory> <directory>...
+       serving_logit_panel.py <vocabulary> <reference directory> --compare <candidate directory> <control directory>
 
 The reference may be complete (.f32) or compact (.top); the others are complete. The score is KL(reference || other) in
-FP64. With a compact reference the tokens outside its 1,024 largest count as one, which can only lower the result.
+FP64. --compare decides whether a candidate is further from the reference than its control. Rows of one text depend on each
+other, so the unit is the text: the mean KL of its decode rows, candidate minus control, with a bootstrap over the texts. The
+candidate passes if the upper end of the 95 % interval is below 20 % of the control's mean. Otherwise it is not settled.
+With a compact reference the tokens outside its 1,024 largest count as one, which can only lower the result.
 """
 import pathlib
 import sys
@@ -51,11 +55,26 @@ def score(reference, other, vocabulary):
     return kl, best[:, 0] == mine[:, 0], overlap
 
 
+def compare(files, candidate, control, vocabulary):
+    means = np.array([[score(file, pathlib.Path(name) / (file.stem + ".f32"), vocabulary)[0][1:].mean() for name in (candidate, control)] for file in files])
+    difference = means[:, 0] - means[:, 1]
+    for file, (a, b) in zip(files, means):
+        print(f"{file.stem:20} candidate {a:.3e}  control {b:.3e}  difference {a - b:+.2e}")
+    draws = np.random.default_rng(1).choice(difference, (100000, len(difference))).mean(axis=1)
+    low, high = np.percentile(draws, [2.5, 97.5])
+    limit = 0.2 * means[:, 1].mean()
+    print(f"candidate {means[:, 0].mean():.3e}, control {means[:, 1].mean():.3e}, difference {difference.mean():+.2e}, 95 % interval {low:+.2e} to {high:+.2e} over {len(files)} texts; "
+          f"limit {limit:+.2e}: {'passed' if high < limit else 'not settled'}")
+
+
 def main():
     vocabulary, reference = int(sys.argv[1]), pathlib.Path(sys.argv[2])
     files = sorted(p for p in reference.iterdir() if p.suffix in (".f32", ".top"))
     if not files:
         raise SystemExit(f"{reference} has no logits")
+    if sys.argv[3] == "--compare":
+        candidate, control = sys.argv[4:]
+        return compare(files, candidate, control, vocabulary)
     for name in sys.argv[3:]:
         prompt, decode, first, five = [], [], [], []
         for file in files:
