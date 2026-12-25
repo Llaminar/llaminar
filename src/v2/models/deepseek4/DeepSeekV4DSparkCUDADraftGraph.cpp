@@ -131,20 +131,23 @@ ComputeGraph DSparkCUDADraftGraph::buildGreedy(std::shared_ptr<const DeepSeekV4P
     const int rows = m.blockSize(), hidden = m.hidden();
     const auto trunk = f(B::DSPARK_TRUNK);
     if (halves)
-        for (auto &[name, stage] : DSparkCUDADraftLayer::makeCompletion(*owner, arena, split, "dspark.draft")) append(name, std::move(stage));
-    // The head uses only HC logits. Give it the exact whole-width view of the
-    // first M*HC cells, separate from the per-layer, wider mixer publication.
-    const auto mixes = f(B::DSPARK_HEAD_MIX);
-    append("dspark.head.mix", std::make_unique<Ops>(Ops::Params{
-        .device_id = device, .rows = {rows, std::nullopt},
-        .operation = Ops::GroupedProjection{1, g.hc, g.hcWidth, DeepSeekV4NativeWeightBinding(w(G::HCHeadFn)), trunk, mixes}}));
+        for (auto &[name, stage] : DSparkCUDADraftLayer::makeCompletion(owner, arena, split, "dspark.draft")) append(name, std::move(stage));
     const auto norm = f(B::DSPARK_NORMALIZED);
-    append("dspark.head.norm", std::make_unique<Ops>(Ops::Params{
-        .device_id = device, .rows = {rows, std::nullopt},
-        .operation = Ops::HCRead{.hc = g.hc, .hidden = hidden, .head = true, .normEps = m.normEps(), .hcEps = g.hcEps,
-            .outputEps = m.normEps(), .sinkhornIters = g.sinkhornIterations, .trunk = trunk, .mixes = mixes,
-            .scale = gain(G::HCHeadScale), .base = gain(G::HCHeadBase), .gain = gain(G::OutputNorm),
-            .mixed = f(B::DSPARK_HEAD_RAW), .output = norm, .post = std::nullopt, .comb = std::nullopt}}));
+    if (!halves) // makeCompletion() has the head read of a split drafter.
+    {
+        // The head uses only HC logits. Give it the exact whole-width view of the
+        // first M*HC cells, separate from the per-layer, wider mixer publication.
+        const auto mixes = f(B::DSPARK_HEAD_MIX);
+        append("dspark.head.mix", std::make_unique<Ops>(Ops::Params{
+            .device_id = device, .rows = {rows, std::nullopt},
+            .operation = Ops::GroupedProjection{1, g.hc, g.hcWidth, DeepSeekV4NativeWeightBinding(w(G::HCHeadFn)), trunk, mixes}}));
+        append("dspark.head.norm", std::make_unique<Ops>(Ops::Params{
+            .device_id = device, .rows = {rows, std::nullopt},
+            .operation = Ops::HCRead{.hc = g.hc, .hidden = hidden, .head = true, .normEps = m.normEps(), .hcEps = g.hcEps,
+                .outputEps = m.normEps(), .sinkhornIters = g.sinkhornIterations, .trunk = trunk, .mixes = mixes,
+                .scale = gain(G::HCHeadScale), .base = gain(G::HCHeadBase), .gain = gain(G::OutputNorm),
+                .mixed = f(B::DSPARK_HEAD_RAW), .output = norm, .post = std::nullopt, .comb = std::nullopt}}));
+    }
     if (auto *const matrix = store.gemmKernel(*head->prepared); halves && DSparkCUDAMarkovStage::sharesVocabulary(*owner, *matrix))
     {
         append("dspark.head.markov", DSparkCUDAMarkovStage::makeSharedGreedy(owner, arena, proposals, *matrix, InlineSum::between(*split.communicator, split.participant)));

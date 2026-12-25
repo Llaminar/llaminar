@@ -799,7 +799,7 @@ ComputeGraph NextNCUDAGraph::buildProposals(std::shared_ptr<const DeepSeekV4Prep
         {
             // The first grid stores the key of this row in the private ring, so the next step finds it there.
             append(prefix + ".layer", DSparkCUDADraftLayer::makeStage(owner, arena, 0, InlineSum::between(*split.communicator, split.participant)));
-            for (auto &[name, stage] : DSparkCUDADraftLayer::makeCompletion(*owner, arena, split, prefix)) append(name, std::move(stage));
+            for (auto &[name, stage] : DSparkCUDADraftLayer::makeCompletion(owner, arena, split, prefix)) append(name, std::move(stage));
         }
         else
         {
@@ -814,14 +814,14 @@ ComputeGraph NextNCUDAGraph::buildProposals(std::shared_ptr<const DeepSeekV4Prep
                 primitive(prefix + ".key", Ops::RawStore{.format = format, .window = m.window(), .positions = positions(),
                     .kv = f(B::DSPARK_KV), .ring = pendingRing()});
             append(prefix + ".post", DSparkCUDADraftPost::makeStage(owner, arena, 0));
+            primitive(prefix + ".head_mix", Ops::GroupedProjection{1, g.hc, g.hcWidth, DeepSeekV4NativeWeightBinding(*global(G::HCHeadFn)),
+                f(B::DSPARK_TRUNK), f(B::DSPARK_HEAD_MIX)});
+            primitive(prefix + ".head_norm", Ops::HCRead{.hc = g.hc, .hidden = m.hidden(), .head = true, .normEps = m.normEps(),
+                .hcEps = g.hcEps, .outputEps = m.normEps(), .sinkhornIters = g.sinkhornIterations, .trunk = f(B::DSPARK_TRUNK),
+                .mixes = f(B::DSPARK_HEAD_MIX), .scale = gain(global(G::HCHeadScale)), .base = gain(global(G::HCHeadBase)),
+                .gain = gain(global(G::OutputNorm)), .mixed = f(B::DSPARK_HEAD_RAW), .output = f(B::DSPARK_NORMALIZED),
+                .post = std::nullopt, .comb = std::nullopt});
         }
-        primitive(prefix + ".head_mix", Ops::GroupedProjection{1, g.hc, g.hcWidth, DeepSeekV4NativeWeightBinding(*global(G::HCHeadFn)),
-            f(B::DSPARK_TRUNK), f(B::DSPARK_HEAD_MIX)});
-        primitive(prefix + ".head_norm", Ops::HCRead{.hc = g.hc, .hidden = m.hidden(), .head = true, .normEps = m.normEps(),
-            .hcEps = g.hcEps, .outputEps = m.normEps(), .sinkhornIters = g.sinkhornIterations, .trunk = f(B::DSPARK_TRUNK),
-            .mixes = f(B::DSPARK_HEAD_MIX), .scale = gain(global(G::HCHeadScale)), .base = gain(global(G::HCHeadBase)),
-            .gain = gain(global(G::OutputNorm)), .mixed = f(B::DSPARK_HEAD_RAW), .output = f(B::DSPARK_NORMALIZED),
-            .post = std::nullopt, .comb = std::nullopt});
         auto *const ids = cells<std::int32_t>(*topIds);
         auto *const values = cells<float>(*topValues);
         const CUDANextNProposal proposal{.step = step, .vocab = g.vocab, .supportStride = 1, .logits = cells<const float>(*logits),

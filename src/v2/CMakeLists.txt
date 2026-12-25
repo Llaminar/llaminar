@@ -489,6 +489,7 @@ if(HAVE_CUDA)
         kernels/cuda/deepseek4/CUDADeepSeekV4Kernels.cu # DeepSeek-V4 HC, compressor, indexer, sparse attention, routing
         kernels/cuda/deepseek4/CUDADeepSeekV4HeadIngress.cu # Last TP FFN publication through normalized head input
         kernels/cuda/deepseek4/CUDADSparkGreedyMarkov.cu # retained original W1/W2 proposal and confidence
+        kernels/cuda/deepseek4/CUDADeepSeekV4DraftExit.cu # Streams, head mix and head norm of a split drafter in one launch
         kernels/cuda/deepseek4/CUDADeepSeekV4DraftHead.cu # Eight-bit copy of the vocabulary head for drafts
         kernels/cuda/deepseek4/CUDANextNStepEntry.cu # Token, normalized rows and joint projection of a NextN step in one launch
         kernels/cuda/deepseek4/CUDANextNSplitProposal.cu # NextN vocabulary head shared by the cards of a split drafter

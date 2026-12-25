@@ -223,6 +223,70 @@ std::vector<float> draftHeadOracle(const std::vector<std::uint16_t> &weights, in
 }
 
 /**
+ * @test The draft exit updates the streams bit for bit as the separate stream write, and gives the raw and normalized head rows of the separate mix and head read within
+ * rounding. A row has the same bits with fewer rows behind it, and rows that are not live stay untouched.
+ */
+TEST_F(DeepSeekV4CUDAKernels, DraftExitReplay)
+{
+    using llaminar2::deepseek4::CUDADraftExit;
+    constexpr int rows = 5, hc = CUDADraftExit::kStreams, hidden = CUDADraftExit::kHidden;
+    constexpr float eps = 1e-6f, poison = -77.25f;
+    const std::size_t cells = std::size_t(rows) * hidden;
+    const auto streams = randomVector(cells * hc, 601, 2.f);
+    DeviceBuffer<float> block(cells), post(rows * hc), comb(rows * hc * hc), mixer(std::size_t(hc) * hc * hidden), scale(1), base(hc), gain(hidden);
+    upload(block, randomVector(block.count, 602, 3.f));
+    upload(post, randomVector(post.count, 603));
+    upload(comb, randomVector(comb.count, 604, 0.3f));
+    upload(mixer, randomVector(mixer.count, 605, 0.02f));
+    upload(scale, std::vector<float>{0.7f});
+    upload(base, randomVector(hc, 606));
+    upload(gain, randomVector(hidden, 607));
+    DeviceBuffer<float> oldTrunk(cells * hc), oldMix(rows * hc), oldRaw(cells), oldNormalized(cells);
+    upload(oldTrunk, streams);
+    const RowExtent extent{rows, nullptr};
+    gpu_->hcWrite({.extent = extent, .hc = hc, .hidden = hidden, .block = block.data, .post = post.data, .comb = comb.data, .trunk = oldTrunk.data, .output = oldTrunk.data}, stream_);
+    gpu_->groupedProjection({.extent = extent, .groups = 1, .rank = hc, .groupWidth = hc * hidden, .format = WeightFormat::FP32, .weight = mixer.data, .input = oldTrunk.data,
+        .output = oldMix.data}, stream_);
+    gpu_->hcRead({.extent = extent, .hc = hc, .hidden = hidden, .head = true, .normEps = eps, .hcEps = eps, .trunk = oldTrunk.data, .mixes = oldMix.data, .scale = scale.data,
+        .base = base.data, .gain = gain.data, .outputEps = eps, .mixed = oldRaw.data, .output = oldNormalized.data}, stream_);
+    const auto wantedTrunk = download(oldTrunk), wantedRaw = download(oldRaw), wantedNormalized = download(oldNormalized);
+    int ordinal = -1;
+    CUDA_OK(cudaGetDevice(&ordinal));
+    DeviceBuffer<float> trunk(cells * hc), raw(cells), normalized(cells);
+    std::vector<float> allRaw, allNormalized;
+    for (const int live : {rows, 1, 3})
+    {
+        SCOPED_TRACE(live);
+        upload(trunk, streams);
+        for (auto *b : {&raw, &normalized}) upload(*b, std::vector<float>(cells, poison));
+        llaminar2::CUDAGraphCapture graph(stream_, ordinal);
+        ASSERT_TRUE(graph.beginCapture());
+        llaminar2::deepseek4::recordCUDADraftExit({.rows = live, .block = block.data, .post = post.data, .comb = comb.data, .trunk = trunk.data, .mixer = mixer.data, .scale = scale.data,
+            .base = base.data, .gain = gain.data, .normEps = eps, .hcEps = eps, .outputEps = eps, .raw = raw.data, .normalized = normalized.data}, stream_);
+        ASSERT_TRUE(graph.endCapture());
+        ASSERT_EQ(graph.computeNodeCount(), 1u);
+        ASSERT_TRUE(graph.instantiate());
+        ASSERT_TRUE(graph.launch());
+        const auto gotTrunk = download(trunk), gotRaw = download(raw), gotNormalized = download(normalized);
+        const std::size_t done = std::size_t(live) * hidden;
+        EXPECT_EQ(std::memcmp(gotTrunk.data(), wantedTrunk.data(), done * hc * sizeof(float)), 0);
+        EXPECT_EQ(std::memcmp(gotTrunk.data() + done * hc, streams.data() + done * hc, (cells - done) * hc * sizeof(float)), 0);
+        const auto close = [&](const std::vector<float> &got, const std::vector<float> &wanted) {
+            float largest = 0.f, apart = 0.f;
+            for (std::size_t i = 0; i < done; ++i) largest = std::max(largest, std::abs(wanted[i])), apart = std::max(apart, std::abs(got[i] - wanted[i]));
+            EXPECT_GT(largest, 0.1f);
+            EXPECT_LE(apart, 4e-6f * largest);
+            EXPECT_TRUE(std::all_of(got.begin() + std::ptrdiff_t(done), got.end(), [](float v) { return v == poison; }));
+        };
+        close(gotRaw, wantedRaw);
+        close(gotNormalized, wantedNormalized);
+        if (live == rows) allRaw = gotRaw, allNormalized = gotNormalized;
+        EXPECT_EQ(std::memcmp(gotRaw.data(), allRaw.data(), done * sizeof(float)), 0);
+        EXPECT_EQ(std::memcmp(gotNormalized.data(), allNormalized.data(), done * sizeof(float)), 0);
+    }
+}
+
+/**
  * @test The step entry gives the trunk that a CPU computes from the same token, residuals and joint matrix, bit for bit, and the row list of the separate publisher.
  *
  * Step zero takes the anchor and the carried residual, step one the first proposal and the trunk of step zero, which it overwrites.

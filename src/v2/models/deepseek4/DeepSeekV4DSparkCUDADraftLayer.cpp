@@ -18,6 +18,7 @@
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
 #include "execution/local_execution/graph/PreparedStorageSeal.h"
 #include "execution/moe/MoERuntimeTable.h"
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4DraftExit.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4NativeAttention.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PackedDecodePostAttention.h"
 #include "tensors/TensorKernels.h"
@@ -371,6 +372,98 @@ private:
     void *stream_ = nullptr;
     std::uint64_t generation_ = 0;
 };
+
+/** @brief Stream update, head mix and head norm behind the last sum of a split drafter, see CUDADeepSeekV4DraftExit.h. */
+class DraftExitStage final : public IComputeStage
+{
+    using G = DrafterGlobalWeight;
+    static constexpr std::array kIn{B::DSPARK_COMBINED, B::DSPARK_HC_POST, B::DSPARK_HC_COMB};
+    static constexpr std::array kOut{B::DSPARK_TRUNK, B::DSPARK_HEAD_RAW, B::DSPARK_NORMALIZED}; ///< The trunk is also read.
+    static constexpr std::array kWeights{G::HCHeadFn, G::HCHeadScale, G::HCHeadBase, G::OutputNorm};
+    using Roots = std::array<TensorBase *, kIn.size() + kOut.size() + kWeights.size()>;
+
+public:
+    DraftExitStage(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, BufferArena &arena)
+        : IComputeStage(owner->device()), owner_(std::move(owner)), activations_(bindActivations(arena)), storage_(device(), roots()) {}
+
+    GraphLaunchPreparationPolicy graphLaunchPreparationPolicy() const override { return GraphLaunchPreparationPolicy::CaptureOnly; }
+    bool supportsGraphCaptureAfterLaunchPreparation() const override { return true; }
+    bool isGraphCapturable() const override { return stream_ != nullptr; }
+    bool supportsBackend(ComputeBackendType b) const override { return b == ComputeBackendType::GPU_CUDA; }
+    ComputeStageType type() const override { return ComputeStageType::MTP_VERIFIER_PREPARATION; }
+    std::string name() const override { return "deepseek4_cuda_draft_exit"; }
+    bool prepareGraphLaunch(IDeviceContext *ctx, void *stream) override
+    {
+        require(ctx && ctx->deviceId() == device() && reinterpret_cast<std::uintptr_t>(stream) > 2u && !isGraphCaptureActive() && (!stream_ || stream_ == stream),
+            "exit lost its original CUDA lane");
+        storage_.seal();
+        stream_ = stream;
+        return true;
+    }
+    bool execute(IDeviceContext *ctx) override
+    {
+        require(ctx && ctx->deviceId() == device() && stream_ && isGraphCaptureActive(), "exit requires retained CUDA recording");
+        const auto exec = gpuExecution();
+        require(exec.nativeStream() == stream_, "exit lost its original CUDA lane");
+        storage_.validate();
+        const auto all = roots();
+        const auto values = [&](std::size_t i) { return static_cast<float *>(all[i]->gpu_data_ptr()); };
+        for (std::size_t i = 0; i <= kIn.size(); ++i) exec.requirePreparedInput(all[i]);
+        for (std::size_t i = kIn.size() + kOut.size(); i < all.size(); ++i) exec.requirePreparedInput(all[i]);
+        for (std::size_t i = kIn.size(); i < kIn.size() + kOut.size(); ++i) exec.requirePreparedOutput(all[i]);
+        const auto &m = owner_->manifest();
+        recordCUDADraftExit({.rows = m.blockSize(), .block = values(0), .post = values(1), .comb = values(2), .trunk = values(3), .mixer = values(6), .scale = values(7),
+            .base = values(8), .gain = values(9), .normEps = m.normEps(), .hcEps = m.block().hcEps, .outputEps = m.normEps(), .raw = values(4), .normalized = values(5)}, stream_);
+        for (std::size_t i = kIn.size(); i < kIn.size() + kOut.size(); ++i) exec.publish(all[i]);
+        return true;
+    }
+    StageBufferContract bufferContract() const override
+    {
+        auto out = StageBufferContract::build().addInOut(kOut[0], "FP32").addOutput(kOut[1], "FP32").addOutput(kOut[2], "FP32");
+        for (const auto id : kIn) out.addInput(id, "FP32");
+        for (const auto role : kWeights) out.addWeight(owner_->global(role).tensor);
+        return out;
+    }
+    std::uint64_t graphCaptureVariantSignature() const override
+    {
+        storage_.validateIfSealed();
+        std::uint64_t h = 1469598103934665603ULL;
+        const auto mix = [&](std::uint64_t v) { h = (h ^ v) * 1099511628211ULL; };
+        mix(reinterpret_cast<std::uintptr_t>(owner_.get()));
+        for (auto *t : roots()) { mix(reinterpret_cast<std::uintptr_t>(t)); mix(reinterpret_cast<std::uintptr_t>(t->gpu_data_ptr())); }
+        return h ? h : 1;
+    }
+
+protected:
+    StageDumpInfo buildDumpInfoImpl() const override { return {}; }
+
+private:
+    std::array<Root, kIn.size() + kOut.size()> bindActivations(BufferArena &arena) const
+    {
+        const auto &m = owner_->manifest();
+        const auto rows = static_cast<std::size_t>(m.blockSize()), hidden = static_cast<std::size_t>(m.hidden()), hc = static_cast<std::size_t>(m.block().hc);
+        const std::array<std::size_t, kIn.size() + kOut.size()> cells{rows * hidden, rows * hc, rows * hc * hc, rows * hc * hidden, rows * hidden, rows * hidden};
+        std::array<Root, kIn.size() + kOut.size()> out;
+        for (std::size_t i = 0; i < out.size(); ++i)
+        {
+            out[i] = arena.getSharedTensor(i < kIn.size() ? kIn[i] : kOut[i - kIn.size()]);
+            require(out[i] && !out[i]->is_view() && out[i]->gpu_data_ptr() && out[i]->current_device() == device() && out[i]->native_type() == TensorType::FP32 &&
+                out[i]->size_bytes() >= cells[i] * sizeof(float), "exit is missing an activation root");
+        }
+        return out;
+    }
+    Roots roots() const
+    {
+        Roots all{};
+        auto to = std::transform(activations_.begin(), activations_.end(), all.begin(), [](const Root &r) { return r.get(); });
+        std::transform(kWeights.begin(), kWeights.end(), to, [&](G role) { return owner_->global(role).tensor; });
+        return all;
+    }
+    const std::shared_ptr<const DeepSeekV4PreparedDrafter> owner_;
+    const std::array<Root, kIn.size() + kOut.size()> activations_;
+    PreparedStorage storage_;
+    void *stream_ = nullptr;
+};
 #endif
 } // namespace
 
@@ -443,13 +536,14 @@ std::unique_ptr<IComputeStage> DSparkCUDADraftLayer::makeStage(std::shared_ptr<c
 #endif
 }
 
-std::vector<std::pair<std::string, std::unique_ptr<IComputeStage>>> DSparkCUDADraftLayer::makeCompletion(const DeepSeekV4PreparedDrafter &owner,
+std::vector<std::pair<std::string, std::unique_ptr<IComputeStage>>> DSparkCUDADraftLayer::makeCompletion(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
     BufferArena &arena, DraftTensorParallel split, const std::string &prefix)
 {
-    require(split.communicator, "a split drafter needs the communicator of its participants");
-    const auto &m = owner.manifest();
-    const auto device = owner.device();
-    const int rows = m.blockSize(), hc = m.block().hc, hidden = m.hidden();
+    require(owner && split.communicator, "a split drafter needs the communicator of its participants");
+    const auto &m = owner->manifest();
+    const auto &g = m.block();
+    const auto device = owner->device();
+    const int rows = m.blockSize(), hc = g.hc, hidden = m.hidden();
     const auto f = [&](B id) { return FloatBinding(*arena.getSharedTensor(id), id); };
     const auto combined = f(B::DSPARK_COMBINED), trunk = f(B::DSPARK_TRUNK);
     TPAllreduceStage::Params sum;
@@ -464,9 +558,24 @@ std::vector<std::pair<std::string, std::unique_ptr<IComputeStage>>> DSparkCUDADr
     sum.sideband_device_index = split.participant;
     std::vector<std::pair<std::string, std::unique_ptr<IComputeStage>>> out;
     out.emplace_back(sum.stage_name, std::make_unique<TPAllreduceStage>(sum));
+#ifdef HAVE_CUDA
+    if (CUDADraftExit::admits(hidden, hc) && owner->global(DrafterGlobalWeight::HCHeadFn).tensor->native_type() == TensorType::FP32)
+    {
+        out.emplace_back(prefix + ".exit", std::make_unique<DraftExitStage>(std::move(owner), arena));
+        return out;
+    }
+#endif
     using Ops = DeepSeekV4PrimitiveStage;
-    out.emplace_back(prefix + ".streams", std::make_unique<Ops>(Ops::Params{.device_id = device, .rows = {rows, std::nullopt},
-        .operation = Ops::HCWrite{hc, hidden, combined, f(B::DSPARK_HC_POST), f(B::DSPARK_HC_COMB), trunk, trunk}}));
+    using G = DrafterGlobalWeight;
+    const auto w = [&](G role) { return ImmutableWeightBinding(*owner->global(role).tensor); };
+    const auto primitive = [&](const char *name, Ops::Operation op) {
+        out.emplace_back(prefix + name, std::make_unique<Ops>(Ops::Params{.device_id = device, .rows = {rows, std::nullopt}, .operation = std::move(op)}));
+    };
+    primitive(".streams", Ops::HCWrite{hc, hidden, combined, f(B::DSPARK_HC_POST), f(B::DSPARK_HC_COMB), trunk, trunk});
+    primitive(".head_mix", Ops::GroupedProjection{1, hc, g.hcWidth, DeepSeekV4NativeWeightBinding(*owner->global(G::HCHeadFn).tensor), trunk, f(B::DSPARK_HEAD_MIX)});
+    primitive(".head_norm", Ops::HCRead{.hc = hc, .hidden = hidden, .head = true, .normEps = m.normEps(), .hcEps = g.hcEps, .outputEps = m.normEps(),
+        .sinkhornIters = g.sinkhornIterations, .trunk = trunk, .mixes = f(B::DSPARK_HEAD_MIX), .scale = w(G::HCHeadScale), .base = w(G::HCHeadBase),
+        .gain = w(G::OutputNorm), .mixed = f(B::DSPARK_HEAD_RAW), .output = f(B::DSPARK_NORMALIZED), .post = std::nullopt, .comb = std::nullopt});
     return out;
 }
 } // namespace llaminar2::deepseek4
