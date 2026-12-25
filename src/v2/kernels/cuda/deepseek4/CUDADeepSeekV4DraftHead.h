@@ -18,7 +18,8 @@ namespace llaminar2::deepseek4
 /** @brief The columns [first, first + columns) of the head. Storage belongs to the caller. */
 struct CUDADraftHeadPlane
 {
-    static constexpr int kBlock = 32, kMaxWidth = 4096;
+    static constexpr int kBlock = 32, kMaxWidth = 4096, kMaxRows = 8; ///< Rows of one record().
+    static constexpr int kResidents = 2; ///< Blocks per processor of record().
     static constexpr float kScaleUnit = 1024.f; ///< Keeps the scales of ordinary weights in the normal range of FP16.
     const std::int8_t *codes = nullptr;         ///< [columns, width], aligned to 16 bytes.
     const std::uint16_t *scales = nullptr;      ///< [columns, width / 32].
@@ -36,5 +37,12 @@ struct CUDADraftHeadPlane
      * @throws std::invalid_argument For a shape that admits() refuses or foreign storage. @throws std::runtime_error When the launch fails.
      */
     [[nodiscard]] static CUDADraftHeadPlane encode(const std::uint16_t *weights, int first, int columns, int width, std::span<std::byte> storage, void *stream);
+    /**
+     * @brief Record one launch that projects @p rows rows at once; the matrix is read once for all of them.
+     * @param hidden [rows, width]. @param logits [rows, columns], dense: only the own columns.
+     * @param processors Streaming multiprocessors of the device.
+     * @throws std::invalid_argument For incomplete operands. @throws std::runtime_error When the launch is refused.
+     */
+    void record(const float *hidden, int rows, float *logits, int processors, void *stream) const;
 };
 } // namespace llaminar2::deepseek4

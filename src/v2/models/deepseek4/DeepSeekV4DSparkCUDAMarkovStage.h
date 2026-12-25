@@ -25,8 +25,11 @@ public:
     /** @brief Declare HC/head, rolling numerical operands and exact strided proposal roots. */
     [[nodiscard]] static std::array<GraphArenaStorageEntry, 10> declareActivations(
         const DeepSeekV4DrafterManifest &manifest, DeviceId device, int supportStride);
-    /** @return Original serial scratch, before physical materialization. */
-    [[nodiscard]] static WorkspaceRequirements quoteWorkspace(const DeepSeekV4DrafterManifest &manifest);
+    /**
+     * @param participants Cards that share the drafter, or 1.
+     * @return Original serial scratch, before physical materialization. With a shared vocabulary it includes the eight-bit copy of the own head columns.
+     */
+    [[nodiscard]] static WorkspaceRequirements quoteWorkspace(const DeepSeekV4DrafterManifest &manifest, int participants);
     /**
      * @brief Bind the original prepared pair and GPU-resident anchor with no host proposal state.
      * @param proposals Rows to compute, at most the draft block. The recurrence goes forward only, so later rows change nothing in front of them.

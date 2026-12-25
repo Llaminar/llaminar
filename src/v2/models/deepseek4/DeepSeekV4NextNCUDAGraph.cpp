@@ -679,7 +679,7 @@ ComputeGraph NextNCUDAGraph::buildProposals(std::shared_ptr<const DeepSeekV4Prep
     // Every other head format keeps the whole projection on each card.
     const bool splitHead = halves && headKernel && headKernel->exportContiguousFloatingPointWeights(headWeights) && headWeights.valid() &&
         headWeights.type == TensorType::BF16 && headWeights.n == g.vocab && headWeights.k == m.hidden() &&
-        CUDANextNSplitProposalProgram::admits(headWeights.n, headWeights.k, split.communicator->degree());
+        !quoteSplitHeadWorkspace(m, split.communicator->degree()).buffers.empty();
     for (int step = 0; step < proposals; ++step)
     {
         const auto prefix = "nextn.step" + std::to_string(step);

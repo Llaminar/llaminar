@@ -1,5 +1,5 @@
 /** @file CUDADeepSeekV4DraftHead.cu
- * @brief Cold encoder of CUDADraftHeadPlane.
+ * @brief Cold encoder of CUDADraftHeadPlane, and the projection of the rows of a draft block.
  */
 #include "CUDADeepSeekV4DraftHead.cuh"
 #include <cuda_runtime.h>
@@ -31,6 +31,38 @@ namespace
             }
         }
     }
+
+    /** @brief A block holds all rounded rows, a warp one column. The next column travels during the products of this one. */
+    __global__ __launch_bounds__(256, CUDADraftHeadPlane::kResidents) void projectDraftHeadKernel(const CUDADraftHeadPlane plane, const float *hidden, int rows, float *logits)
+    {
+        __shared__ draft_head::Row held[CUDADraftHeadPlane::kMaxRows];
+#pragma unroll 1
+        for (int row = 0; row < rows; ++row) draft_head::round(hidden + static_cast<std::size_t>(row) * plane.width, plane.width, held[row]);
+        const int step = static_cast<int>(gridDim.x) * 8;
+        int column = static_cast<int>(blockIdx.x) * 8 + static_cast<int>(threadIdx.x >> 5);
+        draft_head::Column arriving;
+        draft_head::request(plane, column, arriving);
+#pragma unroll 1
+        for (; column < plane.columns; column += step)
+        {
+            const draft_head::Column now = arriving;
+            draft_head::request(plane, column + step, arriving);
+#pragma unroll 1
+            for (int row = 0; row < rows; ++row)
+            {
+                const float value = draft_head::project(held[row], now, plane.width);
+                if (!(threadIdx.x & 31u)) logits[static_cast<std::size_t>(row) * plane.columns + column] = value;
+            }
+        }
+    }
+}
+
+void CUDADraftHeadPlane::record(const float *hidden, int rows, float *logits, int processors, void *stream) const
+{
+    if (!codes || !scales || !admits(width) || columns <= 0 || !hidden || !logits || rows <= 0 || rows > kMaxRows || processors <= 0 || reinterpret_cast<std::uintptr_t>(stream) <= 2u)
+        throw std::invalid_argument("DeepSeek-V4 draft head: incomplete operands for the projection");
+    projectDraftHeadKernel<<<std::min((columns + 7) / 8, processors * kResidents), 256, 0, static_cast<cudaStream_t>(stream)>>>(*this, hidden, rows, logits);
+    if (cudaGetLastError() != cudaSuccess) throw std::runtime_error("DeepSeek-V4 draft head: the projection was not launched");
 }
 
 CUDADraftHeadPlane CUDADraftHeadPlane::encode(const std::uint16_t *weights, int first, int columns, int width, std::span<std::byte> storage, void *stream)

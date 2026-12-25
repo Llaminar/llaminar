@@ -357,8 +357,9 @@ TEST_F(DeepSeekV4CUDAKernels, DSparkSharedVocabularyReplay)
     DeviceBuffer<float> w1(vocab * rank), h(rows * hidden), confWeight(hidden + rank), embedding(rank), confInput(hidden + rank), partial(partials);
     DeviceBuffer<std::uint16_t> w2(vocab * rank), head(std::size_t(vocab) * hidden);
     DeviceBuffer<int> anchor(1), partialId(partials);
-    DeviceBuffer<const float *> a(1), b(1);
-    DeviceBuffer<float *> c(1);
+    DeviceBuffer<std::uint8_t> planeBytes(llaminar2::deepseek4::CUDADraftHeadPlane::bytes(vocab, hidden));
+    int processors = 0;
+    CUDA_OK(cudaDeviceGetAttribute(&processors, cudaDevAttrMultiProcessorCount, ordinal));
     struct Results
     {
         DeviceBuffer<float> logits{rows * vocab}, bias{vocab}, conf{rows}, probability{rows};
@@ -381,12 +382,10 @@ TEST_F(DeepSeekV4CUDAKernels, DSparkSharedVocabularyReplay)
             .blockRows = proposals, .vocab = vocab, .anchor = anchor.data, .inputWeights = w1.data, .biasWeights = Projection{Projection::Encoding::BF16, w2.data, vocab, rank},
             .partialIds = {partialId.data, partials}, .partialValues = {partial.data, partials}, .supportStride = 1, .support = to.support.data,
             .probability = to.probability.data, .proposal = to.proposal.data, .firstColumn = shared ? first : 0, .columns = shared ? count : 0, .peer = peer}, 7u);
+        const auto plane = llaminar2::deepseek4::CUDADraftHeadPlane::encode(head.data, first, count, hidden, {reinterpret_cast<std::byte *>(planeBytes.data), planeBytes.count}, stream_);
         llaminar2::CUDAGraphCapture graph(stream_, ordinal);
         ASSERT_TRUE(graph.beginCapture());
-        const float *x[]{h.data}, *w[]{reinterpret_cast<const float *>(head.data + std::size_t(first) * hidden)};
-        float *y[]{to.logits.data};
-        ASSERT_TRUE(cudaFp32_stage_batched_projection_pointers(a.data, b.data, c.data, x, w, y, 1, ordinal, stream_));
-        ASSERT_TRUE(cudaFp32x16_tiny_batched_projection(a.data, b.data, c.data, proposals, count, hidden, 1, 1, ordinal, stream_, nullptr, nullptr));
+        plane.record(h.data, proposals, to.logits.data, processors, stream_);
         program.record(stream_, 7u);
         ASSERT_TRUE(graph.endCapture());
         ASSERT_TRUE(graph.instantiate());
@@ -408,6 +407,11 @@ TEST_F(DeepSeekV4CUDAKernels, DSparkSharedVocabularyReplay)
         ASSERT_NO_FATAL_FAILURE(run(whole, 0, vocab, {}, rows));
         const auto all = download(whole.logits), allBias = download(whole.bias);
         ASSERT_EQ(download(whole.proposal), std::vector<int>(rows, best.front()));
+        // The rolling bias is that of the last row. The logits under it are those of the eight-bit head, as the CPU computes them.
+        const auto last = draftHeadOracle(words, vocab, hidden, {states.begin() + (rows - 1) * hidden, states.end()});
+        int wrong = 0;
+        for (int i = 0; i < vocab; ++i) wrong += qat::bitsOf(all[(rows - 1) * vocab + i]) != qat::bitsOf(last[i] + allBias[i]);
+        EXPECT_EQ(wrong, 0);
         // A drafter whose last rows cannot be verified computes fewer proposals. The first ones keep their bits, and nothing else is written.
         ASSERT_NO_FATAL_FAILURE(run(fewer, 0, vocab, {}, 1));
         const auto expectPrefix = [](const auto &shorter, const auto &longer, std::size_t live, auto untouched) {

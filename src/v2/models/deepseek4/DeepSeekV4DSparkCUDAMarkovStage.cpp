@@ -9,6 +9,7 @@
 #include "DeepSeekV4PreparedDrafter.h"
 #include "execution/compute_stages/IComputeStage.h"
 #include "execution/compute_stages/stages/deepseek4/DeepSeekV4InlineSum.h"
+#include <algorithm>
 #include <stdexcept>
 #ifdef HAVE_CUDA
 #include "backends/NativeContextPreparation.h"
@@ -19,7 +20,9 @@
 #include "interfaces/IWorkspaceConsumer.h"
 #include "kernels/common/FloatingPointVerifierLaunch.h"
 #include "kernels/common/PreparedEmbeddingWeights.h"
+#include "backends/cuda/CUDAHardwareMetadata.h"
 #include "kernels/cuda/deepseek4/CUDADSparkGreedyMarkov.h"
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4DraftHead.h"
 #include "memory/BufferArena.h"
 #include "tensors/TensorKernels.h"
 #include "transfer/TransferEngine.h"
@@ -45,7 +48,21 @@ constexpr auto kCode = GemmWorkspaceBuffers::QUANT_A;
 constexpr auto kScale = GemmWorkspaceBuffers::SCALES_A_BLOCKWISE;
 constexpr char kValues[] = "dspark_markov_partial_values";
 constexpr char kIds[] = "dspark_markov_partial_ids";
-constexpr char kPointers[] = "dspark_head_pointers"; ///< Operand addresses of the shared head projection.
+constexpr char kHeadPlane[] = "dspark_shared_head_eight_bit_columns";
+
+/** @return First column of participant @p rank of a shared vocabulary. */
+constexpr int firstColumnOf(int vocab, int rank, int participants) noexcept { return static_cast<int>(static_cast<std::int64_t>(vocab) * rank / participants); }
+/** @return Bytes of the eight-bit copy of the largest own share of the head, or none when the files of this pair do not allow a shared vocabulary. */
+std::size_t headPlaneBytes(const DeepSeekV4DrafterManifest &m, int participants)
+{
+    const int vocab = m.block().vocab;
+    if (participants < 2 || ggufToTensorType(m.global(G::TargetOutput).tensor.type) != TensorType::BF16 ||
+        ggufToTensorType(m.global(G::MarkovOutput).tensor.type) == TensorType::Q8_0 || !CUDADraftHeadPlane::admits(m.hidden()) || m.blockSize() > CUDADraftHeadPlane::kMaxRows)
+        return 0;
+    int most = 0;
+    for (int rank = 0; rank < participants; ++rank) most = std::max(most, firstColumnOf(vocab, rank + 1, participants) - firstColumnOf(vocab, rank, participants));
+    return CUDADraftHeadPlane::bytes(most, m.hidden());
+}
 
 /** @brief What the stage needs to compute its own columns of the vocabulary head. */
 struct SharedHead
@@ -55,8 +72,7 @@ struct SharedHead
     InlineSum sum;
     ContiguousFloatingPointWeightDescriptor weights{};
     PeerPushBinding peer{};
-    int first = 0, columns = 0;
-    std::span<void *> pointers{};
+    CUDADraftHeadPlane plane{}; ///< Eight-bit copy of the own columns. A draft may be approximate: the target verifies it with the exact head.
 };
 
 /** @brief Exact-stream greedy graph stage borrowing original immutable sidecar weights. */
@@ -73,7 +89,7 @@ public:
     /** @return Bounded serial argmax partitions and optional native K32 pack. */
     WorkspaceRequirements getWorkspaceRequirements(int, int, int) const override
     {
-        return DSparkCUDAMarkovStage::quoteWorkspace(owner_->manifest());
+        return DSparkCUDAMarkovStage::quoteWorkspace(owner_->manifest(), head_ ? head_->sum.participants() : 1);
     }
     /** @brief Reject replacement of the sealed serial workspace. */
     void bindWorkspace(DeviceWorkspaceManager *workspace) override
@@ -162,20 +178,11 @@ private:
         verify(head_->matrix.exportContiguousFloatingPointWeights(now) && now.data == head_->weights.data, "lost its prepared vocabulary head");
         head_->sum.verify(device(), head_->peer);
     }
-    /** @brief The whole head's projection of the own columns, into dense rows. Its arithmetic does not depend on the number of columns. */
+    /** @brief Project all rows on the own columns, densely, from their eight-bit copy. */
     void recordHead() const
     {
-        const auto &h = *head_;
-        const auto &m = owner_->manifest();
-        const float *const inputs[]{static_cast<const float *>(h.input->gpu_data_ptr())};
-        const float *const weights[]{reinterpret_cast<const float *>(static_cast<const std::uint16_t *>(h.weights.data) + static_cast<std::size_t>(h.first) * m.hidden())};
-        float *const outputs[]{static_cast<float *>(roots_[2]->gpu_data_ptr())};
-        void *const bank = h.pointers.data();
-        const float **const a = static_cast<const float **>(bank), **const b = a + 1;
-        float **const c = static_cast<float **>(bank) + 2;
-        verify(cudaFp32_stage_batched_projection_pointers(a, b, c, inputs, weights, outputs, 1, device().ordinal, stream_) &&
-            cudaFp32x16_tiny_batched_projection(a, b, c, proposals_, h.columns, m.hidden(), 1, 1, device().ordinal, stream_, nullptr, nullptr),
-            "could not record the shared vocabulary head");
+        head_->plane.record(static_cast<const float *>(head_->input->gpu_data_ptr()), proposals_, static_cast<float *>(roots_[2]->gpu_data_ptr()),
+            cudaHardwareMetadata().at(device().ordinal).sm_count, stream_);
     }
     /** @return Typed scratch retained until the stage retires. */
     template<class T> std::span<T> bank(const char *id, std::size_t n)
@@ -243,9 +250,9 @@ bool MarkovStage::prepareGraphLaunch(IDeviceContext *ctx, void *stream)
             head_->weights.n == vocab && head_->weights.k == m.hidden(), "lost the original vocabulary head");
         head_->peer = head_->sum.bind(device());
         const int members = head_->peer.layout.participants, half = head_->peer.rank;
-        head_->first = static_cast<int>(static_cast<std::int64_t>(vocab) * half / members);
-        head_->columns = static_cast<int>(static_cast<std::int64_t>(vocab) * (half + 1) / members) - head_->first;
-        head_->pointers = bank<void *>(kPointers, 3);
+        const int first = firstColumnOf(vocab, half, members), columns = firstColumnOf(vocab, half + 1, members) - first;
+        head_->plane = CUDADraftHeadPlane::encode(static_cast<const std::uint16_t *>(head_->weights.data), first, columns, m.hidden(),
+            bank<std::byte>(kHeadPlane, CUDADraftHeadPlane::bytes(columns, m.hidden())), stream);
     }
     generation_ = workspace_->id();
     program_.emplace(CUDADSparkGreedyMarkovProgram::prepare(device(), {
@@ -257,7 +264,7 @@ bool MarkovStage::prepareGraphLaunch(IDeviceContext *ctx, void *stream)
         .codes = codes, .scales = scales, .partialIds = bank<std::int32_t>(kIds, partials_),
         .partialValues = bank<float>(kValues, partials_), .supportStride = stride_,
         .support = static_cast<std::int32_t *>(pointer(7)), .probability = f(9),
-        .proposal = static_cast<std::int32_t *>(pointer(8)), .firstColumn = head_ ? head_->first : 0, .columns = head_ ? head_->columns : 0,
+        .proposal = static_cast<std::int32_t *>(pointer(8)), .firstColumn = head_ ? head_->plane.first : 0, .columns = head_ ? head_->plane.columns : 0,
         .peer = head_ ? head_->peer : PeerPushBinding{}}, generation_));
     stream_ = stream;
     return true;
@@ -282,14 +289,15 @@ std::array<GraphArenaStorageEntry, 10> DSparkCUDAMarkovStage::declareActivations
         root(B::DSPARK_PROBABILITY, rows, stride)};
 }
 
-WorkspaceRequirements DSparkCUDAMarkovStage::quoteWorkspace(const DeepSeekV4DrafterManifest &m)
+WorkspaceRequirements DSparkCUDAMarkovStage::quoteWorkspace(const DeepSeekV4DrafterManifest &m, int participants)
 {
 #ifdef HAVE_CUDA
     WorkspaceRequirements out;
     const auto partials = dsparkMarkovPartials(m.block().vocab);
     out.buffers.emplace_back(kValues, partials * sizeof(float));
     out.buffers.emplace_back(kIds, partials * sizeof(std::int32_t));
-    out.buffers.emplace_back(kPointers, 3 * sizeof(void *));
+    if (const auto bytes = headPlaneBytes(m, participants))
+        out.buffers.emplace_back(kHeadPlane, bytes, 256u, true, WorkspaceExecutionRegime::Any, WorkspaceContentLifetime::SerialGraphFamily);
     if (ggufToTensorType(m.global(G::MarkovOutput).tensor.type) == TensorType::Q8_0)
     {
         const auto rank = m.markovRank();
@@ -299,7 +307,7 @@ WorkspaceRequirements DSparkCUDAMarkovStage::quoteWorkspace(const DeepSeekV4Draf
     }
     return out;
 #else
-    (void)m;
+    (void)m; (void)participants;
     throw std::invalid_argument("DeepSeek-V4 Markov requires native CUDA");
 #endif
 }
@@ -312,10 +320,15 @@ struct DSparkCUDAMarkovStage::Shared
 
 bool DSparkCUDAMarkovStage::sharesVocabulary(const DeepSeekV4PreparedDrafter &owner, const ITensorGemm &head)
 {
+#ifdef HAVE_CUDA
     const auto &m = owner.manifest();
     ContiguousFloatingPointWeightDescriptor d{};
-    return owner.halves() && owner.global(G::MarkovOutput).tensor->native_type() != TensorType::Q8_0 && head.exportContiguousFloatingPointWeights(d) && d.valid() &&
-           d.type == TensorType::BF16 && d.n == m.block().vocab && d.k == m.hidden();
+    return owner.halves() && headPlaneBytes(m, 2) && owner.global(G::MarkovOutput).tensor->native_type() != TensorType::Q8_0 &&
+           head.exportContiguousFloatingPointWeights(d) && d.valid() && d.type == TensorType::BF16 && d.n == m.block().vocab && d.k == m.hidden();
+#else
+    (void)owner; (void)head;
+    return false;
+#endif
 }
 
 std::unique_ptr<IComputeStage> DSparkCUDAMarkovStage::makeGreedy(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, BufferArena &arena, const int proposals)
