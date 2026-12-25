@@ -22834,6 +22834,12 @@ add_v2_test(V2_Integration_ContinuousBatchingCPU
     LABELS "V2;Integration;Serving;ContinuousBatching;CPU"
     FIXTURES_REQUIRED V2_Models)
 
+# Writes the logits of a serving session for fixed token sequences, on any backend. Not a test: it needs a real model,
+# and scripts/ci/serving_logit_panel.py compares two of its runs.
+add_executable(v2_serving_logit_panel EXCLUDE_FROM_ALL integration/serving/ServingLogitPanel.cpp)
+target_include_directories(v2_serving_logit_panel PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(v2_serving_logit_panel llaminar2_core v2_test_utils MPI::MPI_CXX)
+
 # Continuous batching over tensor-parallel CPU ranks: the ranks decide alike, and the
 # answers equal those of the same ranks over a ring cache. The test writes its tiny model.
 add_executable(v2_integration_serving_over_ranks
