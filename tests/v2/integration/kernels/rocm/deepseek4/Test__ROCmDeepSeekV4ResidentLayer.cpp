@@ -397,7 +397,8 @@ TEST_P(ROCmDeepSeekV4ResidentLayer, PostChunkEqualsSingleRowsAndHostModel)
     hostRuntime->expert_count = experts;
     hostRuntime->top_k = topK;
     Device<std::uint8_t> runtime(sizeof(Runtime), stream_);
-    hipOk(hipMemcpy(runtime.data(), hostRuntime.get(), sizeof(Runtime), hipMemcpyHostToDevice));
+    hipOk(hipMemcpyAsync(runtime.data(), hostRuntime.get(), sizeof(Runtime), hipMemcpyHostToDevice, stream_));
+    hipOk(hipStreamSynchronize(stream_));
     Device<float> scale(hScale, stream_), base(hBase, stream_), gain(hGain, stream_), bias(hBias, stream_);
 
     struct Bank
