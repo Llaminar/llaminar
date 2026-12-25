@@ -192,6 +192,14 @@ namespace llaminar2
          */
         static void configureRequestedCPUThreads(const OrchestrationConfig &config);
 
+        /**
+         * @brief Propagate an explicit `--threads <N>` override into a pre-MPI launch config.
+         * @param launch_config Launch configuration consumed by startup summary and `selfLaunchMPI`.
+         * @param config Parsed CLI/YAML configuration (`n_threads > 0` overrides auto defaults).
+         */
+        static void applyRequestedOpenMPThreads(MPILaunchConfig &launch_config,
+                                                const OrchestrationConfig &config) noexcept;
+
         /** @brief Print the already initialized device inventory for diagnostics. */
         static void listDevices();
 

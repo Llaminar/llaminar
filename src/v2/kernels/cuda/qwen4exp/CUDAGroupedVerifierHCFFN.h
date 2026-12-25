@@ -54,6 +54,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
         VerifierProjection hc_down{};
         float *hc_activated_down_out = nullptr;
         DeviceNativeQuantisedMatrixDesc hc_up_weights{};
+        PrefillMatrixOperand hc_up_float{}; ///< Non-Absent when hc_up is FP16/BF16/FP32.
         float *hc_read_logits_out = nullptr;
         float *hc_mixed_out = nullptr;
         const float *ffn_norm_gain = nullptr;
@@ -73,9 +74,14 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
         const DeviceNativeQuantisedMatrixDesc *direct_gate_descs = nullptr;
         const DeviceNativeQuantisedMatrixDesc *direct_up_descs = nullptr;
         const DeviceNativeQuantisedMatrixDesc *direct_down_descs = nullptr;
+        const DeviceMoEFloatingMatrixDesc *direct_floating_gate_descs = nullptr;
+        const DeviceMoEFloatingMatrixDesc *direct_floating_up_descs = nullptr;
+        const DeviceMoEFloatingMatrixDesc *direct_floating_down_descs = nullptr;
+        DeviceMoEWeightFormat direct_floating_format = DeviceMoEWeightFormat::NativeQuantised;
         const std::uint8_t *direct_local_mask = nullptr;
         std::uint64_t routed_gate_up_codebook_mask = 0;
         std::uint64_t routed_down_codebook_mask = 0;
+        bool routed_has_floating = false;
         int routed_gate_up_k_partitions = 16;
         int routed_down_k_partitions = 1;
 

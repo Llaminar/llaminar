@@ -233,4 +233,46 @@ namespace llaminar2::test
         model.findTensor("per_layer_token_embd.weight")->dimensions = {160, 320001536};
         EXPECT_THROW((void)Qwen4ExpConfig(model), std::invalid_argument);
     }
+
+    /** @test Qwen4-35B-A3B authenticates H=2048, 40+1 inline MTP, 256x512 MoE, 16Q/2KV, and PLE=128. */
+    TEST(Qwen4ExpConfig, AuthenticatesQwen4_35B_A3BGeometryAndRejectsCrossProfileMismatch)
+    {
+        const Qwen4ExpConfig config(qwen4_35bMetadataFixture(true));
+        EXPECT_EQ(config.activations().compute, 2048u);
+        EXPECT_EQ(config.activations().trunk, 8192u);
+        EXPECT_EQ(config.activations().terminal_head, 2048u);
+        EXPECT_EQ(config.hyperConnections().branches, 4u);
+        EXPECT_EQ(config.hyperConnections().gate_rank, 256u);
+        EXPECT_EQ(config.contextLength(), 1048576u);
+        EXPECT_EQ(config.mainLayers(), 40u);
+        EXPECT_EQ(config.predictorLayers(), 1u);
+        EXPECT_EQ(config.mixers().size(), 41u);
+        EXPECT_EQ(config.mixers()[0], Qwen4ExpMixer::GatedDeltaNet);
+        EXPECT_EQ(config.mixers()[3], Qwen4ExpMixer::SparseAttention);
+        EXPECT_EQ(config.mixers()[39], Qwen4ExpMixer::SparseAttention);
+        EXPECT_EQ(config.mixers()[40], Qwen4ExpMixer::SparseAttention);
+        EXPECT_EQ(config.deltaNet().key_heads, 16u);
+        EXPECT_EQ(config.deltaNet().value_heads, 32u);
+        EXPECT_EQ(config.deltaNet().value_width, 4096u);
+        EXPECT_EQ(config.sparseAttention().query_heads, 16u);
+        EXPECT_EQ(config.sparseAttention().kv_heads, 2u);
+        EXPECT_EQ(config.experts().count, 256u);
+        EXPECT_EQ(config.experts().selected, 8u);
+        EXPECT_EQ(config.experts().intermediate, 512u);
+        EXPECT_EQ(config.experts().shared_intermediate, 512u);
+        EXPECT_EQ(config.ngrams().decoder_layer, 1u);
+        EXPECT_EQ(config.ngrams().heads, 16u);
+        EXPECT_EQ(config.ngrams().row_elements, 128u);
+        EXPECT_EQ(config.ngrams().row_bytes, 72u);
+
+        const Qwen4ExpConfig no_mtp(qwen4_35bMetadataFixture(false));
+        EXPECT_EQ(no_mtp.mainLayers(), 40u);
+        EXPECT_EQ(no_mtp.predictorLayers(), 0u);
+        EXPECT_EQ(no_mtp.mixers().size(), 40u);
+
+        // Reject cross-profile mixing (e.g. QFN expert_count=512 on H=2048 model).
+        auto bad = qwen4_35bMetadataFixture(true);
+        bad.metadata["qwen4exp.expert_count"] = qwen4Scalar(GGUFValueType::UINT32, uint32_t{512});
+        EXPECT_THROW((void)Qwen4ExpConfig(bad), std::invalid_argument);
+    }
 }

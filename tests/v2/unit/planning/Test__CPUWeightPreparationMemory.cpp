@@ -75,7 +75,8 @@ TEST(CPUWeightPreparationMemory, RejectsInvalidSourceBeforeAllocation)
         EXPECT_THROW(CPUWeightPreparationMemory::sourceNative("F32", n, k), std::invalid_argument);
     EXPECT_THROW(CPUWeightPreparationMemory::sourceNative("unknown", 256, 256), std::invalid_argument);
     EXPECT_THROW(CPUWeightPreparationMemory::sourceNative("Q4_0", 256, 31), std::invalid_argument);
-    EXPECT_THROW(CPUWeightPreparationMemory::sourceNative("Q6_K", 256, 32), std::invalid_argument);
+    EXPECT_NO_THROW((void)CPUWeightPreparationMemory::sourceNative("Q6_K", 256, 32));
+    EXPECT_THROW(CPUWeightPreparationMemory::sourceNative("Q6_K", 256, 48), std::invalid_argument);
 }
 
 namespace {

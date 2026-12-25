@@ -2878,7 +2878,7 @@ namespace llaminar2
         const bool has_retained_m1_sources = core_.config().flash_next &&
             (mtp ? core_.config().flash_next->hasRetainedM1HCFFNPredictorSources(layer_idx)
                  : core_.config().flash_next->hasRetainedM1HCFFNSources(layer_idx));
-        if(core_.config().flash_next && !grouped && phase==MoEOverlayServicePhaseHint::Decode &&
+        if(core_.config().flash_next && core_.config().d_model == 2560 && !grouped && phase==MoEOverlayServicePhaseHint::Decode &&
             ((!mtp && core_.config().qfn_resident_ffn_candidate) || qfnRetainedM1HCFFNEnabled(
                 core_.config().moe.routed_expert_plan && core_.config().moe.routed_expert_plan->usesGFX906MI50Kernels() &&
                 !hasMappedGPUCPUIntermediateShardTopology(*core_.config().moe.routed_expert_plan) &&

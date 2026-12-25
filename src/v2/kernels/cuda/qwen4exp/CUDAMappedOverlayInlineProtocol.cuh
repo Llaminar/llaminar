@@ -2054,7 +2054,8 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn::protocol
         const NodeLocalPublishSharedState *grid_state,
         std::uint32_t live_route_slots,
         const float *shared_src,
-        std::uint32_t live_rows) noexcept
+        std::uint32_t live_rows,
+        const float *cohort_route_weights = nullptr) noexcept
     {
         if (grid_state->lane_ready == 0u) return;
         const auto &launch = *launch_ptr;
@@ -2067,12 +2068,147 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn::protocol
         bool wrote_peer = false;
         const std::uint32_t top_k_u =
             (live_rows > 0u && (slots % live_rows) == 0u) ? (slots / live_rows) : 0u;
+        const bool prefold_cohort =
+            (launch.ownership == MoENodeLocalRouteOwnership::ContinuationCohort) &&
+            (cohort_route_weights != nullptr) &&
+            (top_k_u >= 1u) && (top_k_u <= 32u) &&
+            (live_rows > 0u);
         const bool can_prefold_rows =
+            !prefold_cohort &&
             launch.payload_precision == MoENodeLocalRoutePayloadPrecision::FixedPoint32Adaptive16 &&
             launch.ownership != MoENodeLocalRouteOwnership::ContinuationCohort &&
             top_k_u >= 1u && top_k_u <= 32u;
 
-        if (can_prefold_rows)
+        if (prefold_cohort)
+        {
+            // ContinuationCohort per-row weighted pre-fold matching
+            // `CUDAMappedOverlayReturnFoldGate::phasePeerRoutePublishPayload`:
+            // accumulate all GPU-cohort-owned route slots for each live row in strict
+            // ascending `0..top_k-1` `device_fp32_contract` order and emit ONE `[1, width_u]`
+            // FP32 row per live token into `lane.route_payload[row * width_u]`, stamping
+            // `lane.slot_epochs[row] = next_epoch` (0-ULP + `top_k`x less PCIe P2P traffic!).
+            __shared__ std::uint8_t s_row_owned[32];
+            __shared__ float s_row_weights[32];
+            const bool vec4_ok =
+                ((width_u & 3u) == 0u) &&
+                (((reinterpret_cast<std::uintptr_t>(launch.canonical_route_contributions) |
+                   reinterpret_cast<std::uintptr_t>(launch.lane.route_payload)) &
+                  15u) == 0u);
+            const std::uint32_t vecs = width_u >> 2u;
+            wrote_peer = true;
+            if (live_rows <= 16u && vec4_ok && num_ctas >= live_rows)
+            {
+                const std::uint32_t ctas_per_row = num_ctas / live_rows;
+                const std::uint32_t row = cta_id / ctas_per_row;
+                const std::uint32_t sub = cta_id - row * ctas_per_row;
+                if (row < live_rows)
+                {
+                    const std::uint32_t vecs_per_sub = (vecs + ctas_per_row - 1u) / ctas_per_row;
+                    const std::uint32_t vc_begin = sub * vecs_per_sub;
+                    const std::uint32_t vc_end =
+                        (vc_begin + vecs_per_sub < vecs) ? (vc_begin + vecs_per_sub) : vecs;
+                    if (threadIdx.x < top_k_u)
+                    {
+                        const std::uint32_t slot = row * top_k_u + threadIdx.x;
+                        const std::int32_t part = launch.domain_assignment.participant_ids[slot];
+                        s_row_owned[threadIdx.x] = (part >= 0) ? 1u : 0u;
+                        s_row_weights[threadIdx.x] = cohort_route_weights[slot];
+                    }
+                    __syncthreads();
+                    auto *__restrict__ dst4 = reinterpret_cast<float4 *>(
+                        launch.lane.route_payload + static_cast<std::size_t>(row) * width_u);
+#pragma unroll 1
+                    for (std::uint32_t vc = vc_begin + threadIdx.x; vc < vc_end; vc += blockDim.x)
+                    {
+                        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+#pragma unroll 1
+                        for (std::uint32_t r = 0u; r < top_k_u; ++r)
+                        {
+                            if (s_row_owned[r] == 0u)
+                                continue;
+                            const float w = s_row_weights[r];
+                            const auto *__restrict__ src4 = reinterpret_cast<const float4 *>(
+                                launch.canonical_route_contributions +
+                                static_cast<std::size_t>(row * top_k_u + r) * width_u);
+                            const float4 v = src4[vc];
+                            s0 = device_fp32_contract::add(s0, device_fp32_contract::multiply(v.x, w));
+                            s1 = device_fp32_contract::add(s1, device_fp32_contract::multiply(v.y, w));
+                            s2 = device_fp32_contract::add(s2, device_fp32_contract::multiply(v.z, w));
+                            s3 = device_fp32_contract::add(s3, device_fp32_contract::multiply(v.w, w));
+                        }
+                        dst4[vc] = make_float4(s0, s1, s2, s3);
+                    }
+                    if (sub == 0u && threadIdx.x == 0u)
+                        launch.lane.slot_epochs[row] = next_epoch;
+                    __syncthreads();
+                }
+            }
+            else
+            {
+#pragma unroll 1
+                for (std::uint32_t row = cta_id; row < live_rows; row += num_ctas)
+                {
+                    if (threadIdx.x < top_k_u)
+                    {
+                        const std::uint32_t slot = row * top_k_u + threadIdx.x;
+                        const std::int32_t part = launch.domain_assignment.participant_ids[slot];
+                        s_row_owned[threadIdx.x] = (part >= 0) ? 1u : 0u;
+                        s_row_weights[threadIdx.x] = cohort_route_weights[slot];
+                    }
+                    __syncthreads();
+                    float *__restrict__ dst_row =
+                        launch.lane.route_payload + static_cast<std::size_t>(row) * width_u;
+                    if (vec4_ok)
+                    {
+                        auto *__restrict__ dst4 = reinterpret_cast<float4 *>(dst_row);
+#pragma unroll 1
+                        for (std::uint32_t vc = threadIdx.x; vc < vecs; vc += blockDim.x)
+                        {
+                            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+#pragma unroll 1
+                            for (std::uint32_t r = 0u; r < top_k_u; ++r)
+                            {
+                                if (s_row_owned[r] == 0u)
+                                    continue;
+                                const float w = s_row_weights[r];
+                                const auto *__restrict__ src4 = reinterpret_cast<const float4 *>(
+                                    launch.canonical_route_contributions +
+                                    static_cast<std::size_t>(row * top_k_u + r) * width_u);
+                                const float4 v = src4[vc];
+                                s0 = device_fp32_contract::add(s0, device_fp32_contract::multiply(v.x, w));
+                                s1 = device_fp32_contract::add(s1, device_fp32_contract::multiply(v.y, w));
+                                s2 = device_fp32_contract::add(s2, device_fp32_contract::multiply(v.z, w));
+                                s3 = device_fp32_contract::add(s3, device_fp32_contract::multiply(v.w, w));
+                            }
+                            dst4[vc] = make_float4(s0, s1, s2, s3);
+                        }
+                    }
+                    else
+                    {
+#pragma unroll 1
+                        for (std::uint32_t c = threadIdx.x; c < width_u; c += blockDim.x)
+                        {
+                            float acc = 0.0f;
+#pragma unroll 1
+                            for (std::uint32_t r = 0u; r < top_k_u; ++r)
+                            {
+                                if (s_row_owned[r] == 0u)
+                                    continue;
+                                const float v = launch.canonical_route_contributions[
+                                    static_cast<std::size_t>(row * top_k_u + r) * width_u + c];
+                                acc = device_fp32_contract::add(
+                                    acc, device_fp32_contract::multiply(v, s_row_weights[r]));
+                            }
+                            dst_row[c] = acc;
+                        }
+                    }
+                    __syncthreads();
+                    if (threadIdx.x == 0u)
+                        launch.lane.slot_epochs[row] = next_epoch;
+                }
+            }
+        }
+        else if (can_prefold_rows)
         {
             constexpr float kScale = 4096.0f;
             constexpr float kClamp = 16000.0f;
@@ -2220,19 +2356,52 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn::protocol
                 wrote_peer = true;
             }
         }
-        if (shared_src != nullptr && launch.lane.shared_payload != nullptr)
+        if (shared_src != nullptr && launch.lane.shared_payload != nullptr && live_rows > 0u)
         {
-#pragma unroll 1
-            for (std::uint32_t row = cta_id; row < live_rows; row += num_ctas)
+            const bool sh_vec4_ok =
+                ((width_u & 3u) == 0u) &&
+                (((reinterpret_cast<std::uintptr_t>(shared_src) |
+                   reinterpret_cast<std::uintptr_t>(launch.lane.shared_payload)) &
+                  15u) == 0u);
+            if (live_rows <= 16u && sh_vec4_ok && num_ctas >= live_rows)
             {
-                const std::size_t base = static_cast<std::size_t>(row) * width_u;
-                copyHiddenRowCoalesced(shared_src + base, launch.lane.shared_payload + base, width_u);
-                wrote_peer = true;
+                const std::uint32_t ctas_per_row = num_ctas / live_rows;
+                const std::uint32_t row = cta_id / ctas_per_row;
+                const std::uint32_t sub = cta_id - row * ctas_per_row;
+                if (row < live_rows)
+                {
+                    wrote_peer = true;
+                    const std::uint32_t vecs = width_u >> 2u;
+                    const std::uint32_t vecs_per_sub = (vecs + ctas_per_row - 1u) / ctas_per_row;
+                    const std::uint32_t vc_begin = sub * vecs_per_sub;
+                    const std::uint32_t vc_end =
+                        (vc_begin + vecs_per_sub < vecs) ? (vc_begin + vecs_per_sub) : vecs;
+                    const std::size_t base = static_cast<std::size_t>(row) * width_u;
+                    const auto *__restrict__ s4 = reinterpret_cast<const float4 *>(shared_src + base);
+                    auto *__restrict__ d4 = reinterpret_cast<float4 *>(launch.lane.shared_payload + base);
+#pragma unroll 1
+                    for (std::uint32_t vc = vc_begin + threadIdx.x; vc < vc_end; vc += blockDim.x)
+                        d4[vc] = s4[vc];
+                }
+            }
+            else
+            {
+#pragma unroll 1
+                for (std::uint32_t row = cta_id; row < live_rows; row += num_ctas)
+                {
+                    const std::size_t base = static_cast<std::size_t>(row) * width_u;
+                    copyHiddenRowCoalesced(shared_src + base, launch.lane.shared_payload + base, width_u);
+                    wrote_peer = true;
+                }
             }
             __syncthreads();
         }
-        if (wrote_peer && threadIdx.x == 0u)
-            __threadfence_system();
+        if (wrote_peer)
+        {
+            __syncthreads();
+            if (threadIdx.x == 0u)
+                __threadfence_system();
+        }
     }
 
     static __device__ __noinline__ void phaseMappedNodeLocalFinish(
@@ -2242,6 +2411,234 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn::protocol
         if (threadIdx.x != 0u || grid_state->lane_ready == 0u) return;
         __threadfence_system();
         stSysRel64(&launch_ptr->lane.control->produced_epoch, grid_state->next_epoch);
+    }
+
+    /**
+     * @brief Single-CTA M=1 fused NodeLocalRoutePublish Payload + Finish (CTA 0 only).
+     *
+     * Eliminates 239 redundant SM `__threadfence_system()` stalls, the second full-grid
+     * cooperative `grid.sync()`, and fragmented multi-SM PCIe stores when publishing a
+     * single decode token (`live_rows == 1`). CTA 0's 256 threads issue contiguous coalesced
+     * `float4` bursts (`2` iters/thread for `H=2048`), write `slot_epochs`, perform ONE
+     * `__threadfence_system()`, and release `produced_epoch` with 0-ULP arithmetic identity.
+     */
+    static __device__ __noinline__ void phaseMappedNodeLocalPublishM1SingleCta(
+        const MoENodeLocalRoutePublishLaunch *launch_ptr,
+        const NodeLocalPublishSharedState *grid_state,
+        std::uint32_t live_route_slots,
+        const float *shared_src,
+        const float *cohort_route_weights) noexcept
+    {
+        if (grid_state->lane_ready == 0u)
+            return;
+
+        const auto &launch = *launch_ptr;
+        const std::uint64_t next_epoch = grid_state->next_epoch;
+        const std::uint32_t width_u = static_cast<std::uint32_t>(launch.lane.d_model);
+        const std::uint32_t slots =
+            live_route_slots < launch.live_route_slots ? live_route_slots : launch.live_route_slots;
+        const std::uint32_t top_k_u = slots;
+        const bool prefold_cohort =
+            (launch.ownership == MoENodeLocalRouteOwnership::ContinuationCohort) &&
+            (cohort_route_weights != nullptr) &&
+            (top_k_u >= 1u) && (top_k_u <= 32u);
+        const bool can_prefold_rows =
+            !prefold_cohort &&
+            launch.payload_precision == MoENodeLocalRoutePayloadPrecision::FixedPoint32Adaptive16 &&
+            launch.ownership != MoENodeLocalRouteOwnership::ContinuationCohort &&
+            top_k_u >= 1u && top_k_u <= 32u;
+
+        if (prefold_cohort)
+        {
+            __shared__ std::uint8_t s_row_owned[32];
+            __shared__ float s_row_weights[32];
+            if (threadIdx.x < top_k_u)
+            {
+                const std::int32_t part = launch.domain_assignment.participant_ids[threadIdx.x];
+                s_row_owned[threadIdx.x] = (part >= 0) ? 1u : 0u;
+                s_row_weights[threadIdx.x] = cohort_route_weights[threadIdx.x];
+            }
+            __syncthreads();
+
+            const bool vec4_ok =
+                ((width_u & 3u) == 0u) &&
+                (((reinterpret_cast<std::uintptr_t>(launch.canonical_route_contributions) |
+                   reinterpret_cast<std::uintptr_t>(launch.lane.route_payload)) &
+                  15u) == 0u);
+            if (vec4_ok)
+            {
+                const std::uint32_t vecs = width_u >> 2u;
+                auto *__restrict__ dst4 = reinterpret_cast<float4 *>(launch.lane.route_payload);
+#pragma unroll 1
+                for (std::uint32_t vc = threadIdx.x; vc < vecs; vc += blockDim.x)
+                {
+                    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+#pragma unroll 1
+                    for (std::uint32_t r = 0u; r < top_k_u; ++r)
+                    {
+                        if (s_row_owned[r] == 0u)
+                            continue;
+                        const float w = s_row_weights[r];
+                        const auto *__restrict__ src4 = reinterpret_cast<const float4 *>(
+                            launch.canonical_route_contributions +
+                            static_cast<std::size_t>(r) * width_u);
+                        const float4 v = src4[vc];
+                        s0 = device_fp32_contract::add(s0, device_fp32_contract::multiply(v.x, w));
+                        s1 = device_fp32_contract::add(s1, device_fp32_contract::multiply(v.y, w));
+                        s2 = device_fp32_contract::add(s2, device_fp32_contract::multiply(v.z, w));
+                        s3 = device_fp32_contract::add(s3, device_fp32_contract::multiply(v.w, w));
+                    }
+                    dst4[vc] = make_float4(s0, s1, s2, s3);
+                }
+            }
+            else
+            {
+#pragma unroll 1
+                for (std::uint32_t c = threadIdx.x; c < width_u; c += blockDim.x)
+                {
+                    float acc = 0.0f;
+#pragma unroll 1
+                    for (std::uint32_t r = 0u; r < top_k_u; ++r)
+                    {
+                        if (s_row_owned[r] == 0u)
+                            continue;
+                        const float v = launch.canonical_route_contributions[
+                            static_cast<std::size_t>(r) * width_u + c];
+                        acc = device_fp32_contract::add(
+                            acc, device_fp32_contract::multiply(v, s_row_weights[r]));
+                    }
+                    launch.lane.route_payload[c] = acc;
+                }
+            }
+            if (threadIdx.x == 0u)
+                launch.lane.slot_epochs[0] = next_epoch;
+            if (shared_src != nullptr && launch.lane.shared_payload != nullptr)
+            {
+                const bool sh_vec4_ok =
+                    ((width_u & 3u) == 0u) &&
+                    (((reinterpret_cast<std::uintptr_t>(shared_src) |
+                       reinterpret_cast<std::uintptr_t>(launch.lane.shared_payload)) &
+                      15u) == 0u);
+                if (sh_vec4_ok)
+                {
+                    const std::uint32_t vecs = width_u >> 2u;
+                    const auto *__restrict__ s4 = reinterpret_cast<const float4 *>(shared_src);
+                    auto *__restrict__ d4 = reinterpret_cast<float4 *>(launch.lane.shared_payload);
+#pragma unroll 1
+                    for (std::uint32_t vc = threadIdx.x; vc < vecs; vc += blockDim.x)
+                        d4[vc] = s4[vc];
+                }
+                else
+                {
+#pragma unroll 1
+                    for (std::uint32_t c = threadIdx.x; c < width_u; c += blockDim.x)
+                        launch.lane.shared_payload[c] = shared_src[c];
+                }
+            }
+            __syncthreads();
+            if (threadIdx.x == 0u)
+            {
+                __threadfence_system();
+                stSysRel64(&launch.lane.control->produced_epoch, next_epoch);
+            }
+            return;
+        }
+
+        if (can_prefold_rows)
+        {
+            constexpr float kScale = 4096.0f;
+            constexpr float kClamp = 16000.0f;
+            auto q32 = [](float v) -> std::int32_t {
+                return __float2int_rn(fmaxf(-kClamp, fminf(kClamp, v)) * kScale);
+            };
+            std::uint32_t owned_mask = 0u;
+#pragma unroll 1
+            for (std::uint32_t r = 0u; r < top_k_u; ++r)
+            {
+                if (launch.domain_assignment.participant_ids[r] == launch.lane.producer_participant)
+                    owned_mask |= (std::uint32_t{1} << r);
+            }
+            if (owned_mask != 0u)
+            {
+                const std::uint32_t first_r =
+                    static_cast<std::uint32_t>(__ffs(static_cast<int>(owned_mask)) - 1);
+                float *dst = launch.lane.route_payload + static_cast<std::size_t>(first_r) * width_u;
+                auto *dst_i32 = reinterpret_cast<std::int32_t *>(dst);
+#pragma unroll 1
+                for (std::uint32_t c = threadIdx.x; c < width_u; c += blockDim.x)
+                {
+                    std::int32_t acc = 0;
+                    std::uint32_t rem = owned_mask;
+#pragma unroll 1
+                    while (rem != 0u)
+                    {
+                        const std::uint32_t r =
+                            static_cast<std::uint32_t>(__ffs(static_cast<int>(rem)) - 1);
+                        rem &= (rem - 1u);
+                        acc += q32(launch.canonical_route_contributions[
+                            static_cast<std::size_t>(r) * width_u + c]);
+                    }
+                    dst_i32[c] = acc;
+                }
+                if (threadIdx.x < top_k_u && ((owned_mask & (std::uint32_t{1} << threadIdx.x)) != 0u))
+                {
+                    const std::uint64_t ew = (threadIdx.x == first_r)
+                        ? (next_epoch | kMoENodeLocalSlotEpochWideBit)
+                        : (next_epoch | kMoENodeLocalSlotEpochFoldedZeroBit);
+                    launch.lane.slot_epochs[threadIdx.x] = ew;
+                }
+            }
+        }
+        else
+        {
+#pragma unroll 1
+            for (std::uint32_t slot = 0u; slot < slots; ++slot)
+            {
+                const std::int32_t assigned = launch.domain_assignment.participant_ids[slot];
+                const bool owned =
+                    launch.ownership == MoENodeLocalRouteOwnership::ContinuationCohort
+                        ? (assigned >= 0)
+                        : (assigned == launch.lane.producer_participant);
+                if (!owned)
+                    continue;
+                const std::size_t base = static_cast<std::size_t>(slot) * width_u;
+                const float *src = launch.canonical_route_contributions + base;
+                float *dst = launch.lane.route_payload + base;
+                std::uint64_t slot_epoch_word = next_epoch;
+                if (launch.payload_precision == MoENodeLocalRoutePayloadPrecision::FixedPoint32Adaptive16)
+                {
+                    constexpr float kScale = 4096.0f;
+                    constexpr float kClamp = 16000.0f;
+                    auto *dst_i32 = reinterpret_cast<std::int32_t *>(dst);
+#pragma unroll 1
+                    for (std::uint32_t c = threadIdx.x; c < width_u; c += blockDim.x)
+                        dst_i32[c] = __float2int_rn(fmaxf(-kClamp, fminf(kClamp, src[c])) * kScale);
+                    slot_epoch_word |= kMoENodeLocalSlotEpochWideBit;
+                }
+                else
+                {
+#pragma unroll 1
+                    for (std::uint32_t c = threadIdx.x; c < width_u; c += blockDim.x)
+                        dst[c] = src[c];
+                }
+                if (threadIdx.x == 0u)
+                    launch.lane.slot_epochs[slot] = slot_epoch_word;
+            }
+        }
+
+        if (shared_src != nullptr && launch.lane.shared_payload != nullptr)
+        {
+#pragma unroll 1
+            for (std::uint32_t c = threadIdx.x; c < width_u; c += blockDim.x)
+                launch.lane.shared_payload[c] = shared_src[c];
+        }
+
+        __syncthreads();
+        if (threadIdx.x == 0u)
+        {
+            __threadfence_system();
+            stSysRel64(&launch.lane.control->produced_epoch, next_epoch);
+        }
     }
 
     // -------------------------------------------------------------------------

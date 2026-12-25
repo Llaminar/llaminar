@@ -1621,6 +1621,27 @@ namespace llaminar2
         // GPU joint source declarations have their own original native local
         // context. They must never enter the CPU domain/barrier owner.
         if (!MoEExpertOwnerMap::usesCPUJointFragments(plan)) return true;
+        // When static placement (`--moe-residency-maintenance off`) admits 100% of
+        // routed experts onto GPU tiers, every CPU TensorSharded tier has frozen
+        // all-zero `resolved_live_experts_per_layer` and is already excluded by
+        // `MoEOverlayHostServiceContract::admittedExpertParticipants`.
+        const bool any_admitted_cpu_joint_tier = std::any_of(
+            plan.routed_tiers.begin(), plan.routed_tiers.end(),
+            [&](const auto &tier) {
+                const auto domain = std::find_if(plan.domains.begin(), plan.domains.end(),
+                    [&](const auto &candidate) { return candidate.name == tier.domain; });
+                if (domain == plan.domains.end() ||
+                    domain->routed_compute_policy != RoutedExpertComputePolicy::TensorSharded ||
+                    domain->participants.size() <= 1 ||
+                    !std::all_of(domain->participants.begin(), domain->participants.end(),
+                        [](const auto &p) { return p.isCPU(); }))
+                    return false;
+                return tier.resolved_live_experts_per_layer.empty() ||
+                    std::any_of(tier.resolved_live_experts_per_layer.begin(),
+                        tier.resolved_live_experts_per_layer.end(),
+                        [](int count) { return count > 0; });
+            });
+        if (!any_admitted_cpu_joint_tier) return true;
         if(plan.authority_execution!=MoEOverlayAuthorityExecutionKind::HostResident)
             return setError("CPU expert domain requires its original declared host residency authority");
         const auto world=moe_expert_overlay_mpi_ctx_?moe_expert_overlay_mpi_ctx_:mpi_ctx_;

@@ -40,6 +40,7 @@
 #include "../mpi_orchestration/DeviceInventory.h"
 #include "../prefix_cache/PrefixCacheStats.h"
 #include "../mtp/MTPDepthController.h"
+#include "../mtp/MTPPromptSuffixAutomaton.h"
 #include "../local_execution/orchestrators/RankOrchestrator.h"
 #include "../moe/MoEOverlayDeviceControllerGraphService.h"
 #include "../../planning/MemoryPlanner.h"
@@ -2384,6 +2385,15 @@ namespace llaminar2
         MTPDepthPolicyScope mtp_depth_policy_scope_geometry_;
         const char *mtp_depth_policy_scope_generic_reason_ = "model_free";
         std::unique_ptr<MTPDepthController> mtp_depth_controller_;
+        /**
+         * @brief Request-owned CPU prompt-suffix automaton & live `E'/T' > E/T`
+         *        profitability gate matching GPU `DeviceMTPPromptSuffixMath.h`.
+         *
+         * Reset & seeded on every single-request CPU prefill (including prefix
+         * cache restores), updated only with target-committed tokens, and
+         * retained across requests to avoid allocation churn (Maxim 14).
+         */
+        CPUMTPPromptSuffixController cpu_mtp_prompt_suffix_controller_;
         PrefillChunkStats prefill_chunk_stats_;
         PrefixCacheRequestSummary prefix_request_summary_;
         bool mtp_bypassed_{false};

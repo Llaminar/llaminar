@@ -1885,7 +1885,12 @@ namespace llaminar2::rocm::mapped_follower_moe_prefill
             if (wi >= total_work) break;
 
             int ti = 0, cc = 0;
-            if (__builtin_expect(n_chunks == 10, 1))
+            if (__builtin_expect(n_chunks == 8, 1))
+            {
+                ti = __builtin_amdgcn_readfirstlane(wi >> 3);
+                cc = __builtin_amdgcn_readfirstlane(wi & 7);
+            }
+            else if (__builtin_expect(n_chunks == 10, 1))
             {
                 ti = __builtin_amdgcn_readfirstlane(static_cast<int>(static_cast<std::uint32_t>(wi) / 10u));
                 cc = __builtin_amdgcn_readfirstlane(wi - ti * 10);

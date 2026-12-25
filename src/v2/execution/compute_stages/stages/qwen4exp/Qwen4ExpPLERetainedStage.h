@@ -39,6 +39,10 @@ public:
  explicit Qwen4ExpPLERetainedStage(Params params);
  /** @brief Submit only declared prepared operands on the executor's exact stream. */
  bool execute(IDeviceContext *context) override;
+ CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override
+ {
+  return device().is_gpu() ? CPURetainedTeamMode::None : CPURetainedTeamMode::MasterSingle;
+ }
  /** @brief Return the distinct snapshot or retained-publication semantic tag. */
  ComputeStageType type() const override;
  /** @brief No arithmetic is performed: every payload bit is copied exactly. */

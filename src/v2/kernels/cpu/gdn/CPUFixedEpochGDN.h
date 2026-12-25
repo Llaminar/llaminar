@@ -29,8 +29,10 @@
 #include "CPUFixedEpochObservations.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <stdexcept>
+#include <type_traits>
 #if defined(__AVX2__) || defined(__AVX512F__)
 #include <immintrin.h>
 #endif
@@ -622,6 +624,1002 @@ namespace llaminar2::cpu_gdn_epoch
     /** @brief Maximum recordFloats for the compact slice layout (kw + 64 + 2 <= 194). */
     inline constexpr int kMaxValueSliceRecordFloats = kMaxValueSliceKeyWidth + kMaxValueSliceCols + 2;
 
+#if defined(__AVX512F__) && defined(__AVX512VL__) && defined(__AVX512DQ__) && defined(__AVX512BW__)
+    namespace subnormal_safe_avx512
+    {
+        /** @brief Exact FP32->FP64 widening for 8 lanes with zero x86 FP32 subnormal assists. */
+        inline __m512d cvtFP32ToFP64NoTrap(__m256 x) noexcept
+        {
+            const __m256i xi = _mm256_castps_si256(x);
+            const __m256i absi = _mm256_and_si256(xi, _mm256_set1_epi32(0x7FFFFFFF));
+            const __mmask8 is_sub = static_cast<__mmask8>(
+                _mm256_cmplt_epu32_mask(absi, _mm256_set1_epi32(0x00800000)) &
+                _mm256_cmpneq_epi32_mask(absi, _mm256_setzero_si256()));
+            if (__builtin_expect(is_sub == 0, 1))
+                return _mm512_cvtps_pd(x);
+            const __m512d d_norm = _mm512_cvtps_pd(_mm256_maskz_mov_ps(static_cast<__mmask8>(~is_sub), x));
+            const __m512d d_mag = _mm512_mul_pd(_mm512_cvtepi32_pd(absi), _mm512_set1_pd(0x1p-149));
+            const __mmask8 is_neg = _mm256_cmplt_epi32_mask(xi, _mm256_setzero_si256());
+            return _mm512_mask_mov_pd(d_norm, is_sub, _mm512_mask_xor_pd(d_mag, is_neg, d_mag, _mm512_set1_pd(-0.0)));
+        }
+
+        /** @brief Exact IEEE-754 RNE FP64->FP32 narrowing for 8 lanes with zero subnormal assists. */
+        inline __m256 cvtFP64ToFP32NoTrap(__m512d d) noexcept
+        {
+            const __m512i di = _mm512_castpd_si512(d);
+            const __m512i absd = _mm512_and_si512(di, _mm512_set1_epi64(0x7FFFFFFFFFFFFFFFLL));
+            const __mmask8 is_sub = static_cast<__mmask8>(
+                _mm512_cmpneq_epi64_mask(absd, _mm512_setzero_si512()) &
+                _mm512_cmplt_epu64_mask(absd, _mm512_set1_epi64(0x3810000000000000LL)));
+            if (__builtin_expect(is_sub == 0, 1))
+                return _mm512_cvtpd_ps(d);
+            const __m256 f_norm = _mm512_cvtpd_ps(_mm512_maskz_mov_pd(static_cast<__mmask8>(~is_sub), d));
+            const __m512d d_scaled = _mm512_mul_pd(_mm512_castsi512_pd(absd), _mm512_set1_pd(0x1p+149));
+            const __m256i mant = _mm512_cvt_roundpd_epi32(d_scaled, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+            const __mmask8 is_neg = _mm512_cmplt_epi64_mask(di, _mm512_setzero_si512());
+            const __m256i sub_bits = _mm256_mask_or_epi32(
+                mant, is_neg, mant, _mm256_set1_epi32(static_cast<int>(0x80000000u)));
+            return _mm256_mask_mov_ps(f_norm, is_sub, _mm256_castsi256_ps(sub_bits));
+        }
+
+        /** @brief Exact IEEE-754 RNE rounding of FP64 lanes to FP32 kept in FP64 (fast normal path, zero traps). */
+        inline __m512d roundToFP32AsDouble(__m512d d) noexcept
+        {
+            const __m512i di = _mm512_castpd_si512(d);
+            const __m512i absd = _mm512_and_si512(di, _mm512_set1_epi64(0x7FFFFFFFFFFFFFFFLL));
+            const __m512i abs_m1 = _mm512_add_epi64(absd, _mm512_set1_epi64(-1));
+            const __mmask8 is_sub = _mm512_cmplt_epu64_mask(abs_m1, _mm512_set1_epi64(0x380FFFFFFFFFFFFFLL));
+            if (__builtin_expect(is_sub == 0, 1))
+                return _mm512_cvtps_pd(_mm512_cvtpd_ps(d));
+            const __m512d d_sub = _mm512_mul_pd(
+                _mm512_roundscale_pd(_mm512_mul_pd(_mm512_maskz_mov_pd(is_sub, d), _mm512_set1_pd(0x1p+149)),
+                                     _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC),
+                _mm512_set1_pd(0x1p-149));
+            if (is_sub == 0xFF)
+                return d_sub;
+            const __m512d d_norm = _mm512_cvtps_pd(_mm512_cvtpd_ps(_mm512_maskz_mov_pd(static_cast<__mmask8>(~is_sub), d)));
+            return _mm512_mask_mov_pd(d_norm, is_sub, d_sub);
+        }
+
+        /** @brief Boldo-Melquiond Round-To-Odd exact FP32 FMA via Knuth TwoSum (zero double rounding). */
+#if defined(__GNUC__) && !defined(__clang__)
+        __attribute__((noinline, optimize("fp-contract=off", "no-associative-math")))
+#else
+        __attribute__((noinline))
+#endif
+        inline __m512d fmaAsDoubleRTOFallback(__m512d da, __m512d db, __m512d dc) noexcept
+        {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#pragma clang fp reassociate(off)
+#endif
+            const __m512d p = _mm512_mul_pd(da, db);
+            const __m512d s = _mm512_add_pd(p, dc);
+            const __m512d v = _mm512_sub_pd(s, p);
+            const __m512d e = _mm512_add_pd(_mm512_sub_pd(p, _mm512_sub_pd(s, v)), _mm512_sub_pd(dc, v));
+            const __m512i si = _mm512_castpd_si512(s);
+            const __m512i ei = _mm512_castpd_si512(e);
+            const __m512i abs_s = _mm512_and_si512(si, _mm512_set1_epi64(0x7FFFFFFFFFFFFFFFLL));
+            const __m512i abs_e = _mm512_and_si512(ei, _mm512_set1_epi64(0x7FFFFFFFFFFFFFFFLL));
+            const __mmask8 finite_s = _mm512_cmplt_epu64_mask(abs_s, _mm512_set1_epi64(0x7FF0000000000000LL));
+            const __mmask8 nz_e = _mm512_cmpneq_epi64_mask(abs_e, _mm512_setzero_si512());
+            const __mmask8 even_s = _mm512_cmpeq_epi64_mask(
+                _mm512_and_si512(si, _mm512_set1_epi64(1)), _mm512_setzero_si512());
+            const __mmask8 adj = static_cast<__mmask8>(finite_s & nz_e & even_s);
+            __m512d s_rto = s;
+            if (adj != 0)
+            {
+                const __mmask8 opp_sign = _mm512_cmplt_epi64_mask(_mm512_xor_si512(si, ei), _mm512_setzero_si512());
+                const __m512i delta = _mm512_mask_mov_epi64(_mm512_set1_epi64(1), opp_sign, _mm512_set1_epi64(-1));
+                s_rto = _mm512_castsi512_pd(_mm512_mask_add_epi64(si, adj, si, delta));
+            }
+            return roundToFP32AsDouble(s_rto);
+        }
+
+        /** @brief Fast exact IEEE-754 RNE FP32 FMA in FP64 (zero-roundscale normal fast path + single-roundscale subnormal path). */
+        inline __m512d fmaAsDoubleExact(__m512d da, __m512d db, __m512d dc) noexcept
+        {
+            const __m512d s = _mm512_fmadd_pd(da, db, dc);
+            const __m512i si = _mm512_castpd_si512(s);
+            const __m512i abs_mask = _mm512_set1_epi64(0x7FFFFFFFFFFFFFFFLL);
+            const __m512i abs_s = _mm512_and_si512(si, abs_mask);
+            const __m512i abs_m1 = _mm512_add_epi64(abs_s, _mm512_set1_epi64(-1));
+            const __mmask8 is_sub = _mm512_cmplt_epu64_mask(abs_m1, _mm512_set1_epi64(0x380FFFFFFFFFFFFFLL));
+            if (__builtin_expect(is_sub == 0, 1))
+            {
+                const __mmask8 tie = _mm512_cmpeq_epi64_mask(
+                    _mm512_and_si512(si, _mm512_set1_epi64(0x1FFFFFFFLL)), _mm512_set1_epi64(0x10000000LL));
+                if (__builtin_expect(tie == 0, 1))
+                    return _mm512_cvtps_pd(_mm512_cvtpd_ps(s));
+                return fmaAsDoubleRTOFallback(da, db, dc);
+            }
+            const __mmask8 not_sub = static_cast<__mmask8>(~is_sub);
+            const __m512d s_sc = _mm512_mul_pd(_mm512_maskz_mov_pd(is_sub, s), _mm512_set1_pd(0x1p+149));
+            const __m512d r_sc = _mm512_roundscale_pd(s_sc, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+            const __m512i diff_abs = _mm512_and_si512(_mm512_castpd_si512(_mm512_sub_pd(s_sc, r_sc)), abs_mask);
+            const __mmask8 tie_sub = static_cast<__mmask8>(
+                is_sub & _mm512_cmpeq_epi64_mask(diff_abs, _mm512_set1_epi64(0x3FE0000000000000LL)));
+            const __mmask8 tie_norm = static_cast<__mmask8>(
+                not_sub & _mm512_cmpeq_epi64_mask(
+                    _mm512_and_si512(si, _mm512_set1_epi64(0x1FFFFFFFLL)), _mm512_set1_epi64(0x10000000LL)));
+            if (__builtin_expect((tie_norm | tie_sub) != 0, 0))
+                return fmaAsDoubleRTOFallback(da, db, dc);
+            const __m512d r_sub = _mm512_mul_pd(r_sc, _mm512_set1_pd(0x1p-149));
+            if (is_sub == 0xFF)
+                return r_sub;
+            const __m512d r_norm = _mm512_cvtps_pd(_mm512_cvtpd_ps(_mm512_maskz_mov_pd(not_sub, s)));
+            return _mm512_mask_mov_pd(r_norm, is_sub, r_sub);
+        }
+
+        /** @brief Return minimum unbiased binary exponent among nonzero floats in [src, src+n), or 128 if all zero. */
+        inline int minNonzeroExpFP32(const float *src, int n) noexcept
+        {
+            const __m512i abs_mask = _mm512_set1_epi32(0x7FFFFFFF);
+            const __m512i zero_i = _mm512_setzero_si512();
+            __m512i min_nz = _mm512_set1_epi32(0x7F800000);
+            int i = 0;
+            for (; i + 16 <= n; i += 16)
+            {
+                const __m512i absv = _mm512_and_si512(
+                    _mm512_castps_si512(_mm512_loadu_ps(src + i)), abs_mask);
+                const __mmask16 nz = _mm512_cmpneq_epi32_mask(absv, zero_i);
+                min_nz = _mm512_mask_min_epu32(min_nz, nz, min_nz, absv);
+            }
+            std::uint32_t m = static_cast<std::uint32_t>(_mm512_reduce_min_epu32(min_nz));
+            for (; i < n; ++i)
+            {
+                std::uint32_t u = 0;
+                std::memcpy(&u, src + i, sizeof(u));
+                u &= 0x7FFFFFFFu;
+                if (u != 0u && u < m)
+                    m = u;
+            }
+            if (m >= 0x7F800000u)
+                return 128;
+            const int exp_field = static_cast<int>((m >> 23) & 0xFFu);
+            return (exp_field == 0) ? -149 : (exp_field - 127);
+        }
+
+        inline int minNonzeroExpFromAbs32(std::uint32_t m) noexcept
+        {
+            if (m >= 0x7F800000u)
+                return 128;
+            const int exp_field = static_cast<int>((m >> 23) & 0xFFu);
+            return (exp_field == 0) ? -149 : (exp_field - 127);
+        }
+
+        inline int minNonzeroExpFromAbs64(std::uint64_t m) noexcept
+        {
+            if (m >= 0x7FF0000000000000ULL)
+                return 128;
+            const int exp_field = static_cast<int>((m >> 52) & 0x7FFu);
+            return exp_field - 1023;
+        }
+
+        inline void promoteSliceToFP64(const float *src, double *dst, int n) noexcept
+        {
+            for (int i = 0; i < n; i += 8)
+                _mm512_store_pd(dst + i, cvtFP32ToFP64NoTrap(_mm256_loadu_ps(src + i)));
+        }
+
+        inline void demoteSliceToFP32(const double *src, float *dst, int n) noexcept
+        {
+            for (int i = 0; i < n; i += 8)
+                _mm256_storeu_ps(dst + i, cvtFP64ToFP32NoTrap(_mm512_load_pd(src + i)));
+        }
+
+        /** @brief Contract all 1..8 queries of one epoch in FP64 with zero subnormal assists. */
+        inline void contractEpochQueriesSubnormalSafe(
+            int kw,
+            const float *const *k_rows,
+            const float *decays,
+            const float *betas,
+            const float *q_base,
+            int q_stride,
+            int init_phase,
+            int count,
+            float *x_out,
+            float *coeff_out) noexcept
+        {
+            alignas(64) double transposed[kMaxValueSliceKeyWidth * 8];
+            for (int j = 0; j < kw; ++j)
+            {
+                alignas(32) float q8[8] = {};
+                for (int r = 0; r < count; ++r)
+                    q8[r] = q_base[static_cast<std::size_t>(r) * q_stride + j];
+                _mm512_store_pd(transposed + j * 8, cvtFP32ToFP64NoTrap(_mm256_load_ps(q8)));
+            }
+            const __m512d neg_zero = _mm512_set1_pd(-0.0);
+            for (int p = init_phase + count - 1; p >= 0; --p)
+            {
+                const float *kp = k_rows[p];
+                __m512d dot = _mm512_setzero_pd();
+                for (int j = 0; j < kw; ++j)
+                {
+                    const __m512d kv = _mm512_set1_pd(static_cast<double>(kp[j]));
+                    dot = fmaAsDoubleExact(kv, _mm512_load_pd(transposed + j * 8), dot);
+                }
+                const __m512d eta = roundToFP32AsDouble(
+                    _mm512_mul_pd(dot, _mm512_set1_pd(static_cast<double>(betas[p]))));
+                alignas(32) float eta_f[8];
+                _mm256_store_ps(eta_f, cvtFP64ToFP32NoTrap(eta));
+                for (int r = 0; r < count; ++r)
+                    if (p <= init_phase + r)
+                        coeff_out[r * CPUGDNStateLayout::kPeriod + p] = eta_f[r];
+
+                const __m512d neg_eta = _mm512_xor_pd(eta, neg_zero);
+                const __m512d dec = _mm512_set1_pd(static_cast<double>(decays[p]));
+                __mmask8 active = 0;
+                for (int r = 0; r < count; ++r)
+                    if (p <= init_phase + r)
+                        active |= static_cast<__mmask8>(1u << r);
+                for (int j = 0; j < kw; ++j)
+                {
+                    const __m512d orig = _mm512_load_pd(transposed + j * 8);
+                    const __m512d kv = _mm512_set1_pd(static_cast<double>(kp[j]));
+                    const __m512d inner = fmaAsDoubleExact(neg_eta, kv, orig);
+                    const __m512d adj = roundToFP32AsDouble(_mm512_mul_pd(dec, inner));
+                    _mm512_store_pd(transposed + j * 8, _mm512_mask_mov_pd(orig, active, adj));
+                }
+            }
+            for (int j = 0; j < kw; ++j)
+            {
+                alignas(32) float x8[8];
+                _mm256_store_ps(x8, cvtFP64ToFP32NoTrap(_mm512_load_pd(transposed + j * 8)));
+                for (int r = 0; r < count; ++r)
+                    x_out[r * kw + j] = x8[r];
+            }
+        }
+
+        template <int Rows>
+        __attribute__((noinline)) inline void projectPrecomputedSubnormalSafe(
+            int kw,
+            int slice_cols,
+            const double *d_slice_matrix,
+            const float *const *v_rows,
+            const float *x,
+            const float *c,
+            int phase,
+            float *output,
+            int output_stride) noexcept
+        {
+            static_assert(Rows >= 1 && Rows <= 8);
+            int col = 0;
+            if constexpr (Rows <= 4)
+            {
+                for (; col + 16 <= slice_cols; col += 16)
+                {
+                    __m512d sums[Rows][2];
+#pragma GCC unroll 4
+                    for (int r = 0; r < Rows; ++r)
+                    {
+                        sums[r][0] = _mm512_setzero_pd();
+                        sums[r][1] = _mm512_setzero_pd();
+                    }
+                    for (int j = 0; j < kw; ++j)
+                    {
+                        const double *row_ptr = d_slice_matrix + static_cast<std::size_t>(j) * slice_cols + col;
+                        const __m512d s0 = _mm512_load_pd(row_ptr);
+                        const __m512d s1 = _mm512_load_pd(row_ptr + 8);
+#pragma GCC unroll 4
+                        for (int r = 0; r < Rows; ++r)
+                        {
+                            const __m512d xv = _mm512_set1_pd(static_cast<double>(x[r * kw + j]));
+                            sums[r][0] = fmaAsDoubleExact(s0, xv, sums[r][0]);
+                            sums[r][1] = fmaAsDoubleExact(s1, xv, sums[r][1]);
+                        }
+                    }
+#pragma GCC unroll 4
+                    for (int r = 0; r < Rows; ++r)
+                    {
+                        for (int p = 0; p <= phase + r; ++p)
+                        {
+                            const __m512d cv = _mm512_set1_pd(static_cast<double>(c[r * CPUGDNStateLayout::kPeriod + p]));
+                            const float *vp = v_rows[p] + col;
+                            sums[r][0] = fmaAsDoubleExact(cv, cvtFP32ToFP64NoTrap(_mm256_loadu_ps(vp)), sums[r][0]);
+                            sums[r][1] = fmaAsDoubleExact(cv, cvtFP32ToFP64NoTrap(_mm256_loadu_ps(vp + 8)), sums[r][1]);
+                        }
+                        float *dst = output + static_cast<std::size_t>(r) * output_stride + col;
+                        _mm256_storeu_ps(dst, cvtFP64ToFP32NoTrap(sums[r][0]));
+                        _mm256_storeu_ps(dst + 8, cvtFP64ToFP32NoTrap(sums[r][1]));
+                    }
+                }
+            }
+            for (; col + 8 <= slice_cols; col += 8)
+            {
+                __m512d sums[Rows];
+#pragma GCC unroll 8
+                for (int r = 0; r < Rows; ++r)
+                    sums[r] = _mm512_setzero_pd();
+                for (int j = 0; j < kw; ++j)
+                {
+                    const __m512d s0 = _mm512_load_pd(d_slice_matrix + static_cast<std::size_t>(j) * slice_cols + col);
+#pragma GCC unroll 8
+                    for (int r = 0; r < Rows; ++r)
+                        sums[r] = fmaAsDoubleExact(s0, _mm512_set1_pd(static_cast<double>(x[r * kw + j])), sums[r]);
+                }
+#pragma GCC unroll 8
+                for (int r = 0; r < Rows; ++r)
+                {
+                    for (int p = 0; p <= phase + r; ++p)
+                    {
+                        const __m512d cv = _mm512_set1_pd(static_cast<double>(c[r * CPUGDNStateLayout::kPeriod + p]));
+                        sums[r] = fmaAsDoubleExact(cv, cvtFP32ToFP64NoTrap(_mm256_loadu_ps(v_rows[p] + col)), sums[r]);
+                    }
+                    _mm256_storeu_ps(output + static_cast<std::size_t>(r) * output_stride + col, cvtFP64ToFP32NoTrap(sums[r]));
+                }
+            }
+        }
+
+        template <int Vecs64>
+        __attribute__((noinline)) inline void flushTileSubnormalSafe(
+            int kw,
+            int slice_cols,
+            double *d_slice_matrix,
+            const float *const *k_rows,
+            const float *const *v_rows,
+            const float *decays,
+            const float *betas,
+            std::uint64_t &min_nonzero_abs64_out) noexcept
+        {
+            const __m512d first_decay = _mm512_set1_pd(static_cast<double>(decays[0]));
+            const __m512d neg_one = _mm512_set1_pd(-1.0);
+            __m512d sums[Vecs64];
+#pragma GCC unroll 4
+            for (int z = 0; z < Vecs64; ++z)
+                sums[z] = _mm512_setzero_pd();
+            for (int j = 0; j < kw; ++j)
+            {
+                const __m512d key = _mm512_set1_pd(static_cast<double>(k_rows[0][j]));
+                double *row = d_slice_matrix + static_cast<std::size_t>(j) * slice_cols;
+#pragma GCC unroll 4
+                for (int z = 0; z < Vecs64; ++z)
+                {
+                    const __m512d decayed = roundToFP32AsDouble(_mm512_mul_pd(_mm512_load_pd(row + z * 8), first_decay));
+                    _mm512_store_pd(row + z * 8, decayed);
+                    sums[z] = fmaAsDoubleExact(decayed, key, sums[z]);
+                }
+            }
+            for (int p = 0; p < CPUGDNStateLayout::kPeriod; ++p)
+            {
+                const __m512d beta = _mm512_set1_pd(static_cast<double>(betas[p]));
+#pragma GCC unroll 4
+                for (int z = 0; z < Vecs64; ++z)
+                {
+                    const __m512d vp = cvtFP32ToFP64NoTrap(_mm256_loadu_ps(v_rows[p] + z * 8));
+                    const __m512d diff = fmaAsDoubleExact(neg_one, sums[z], vp);
+                    sums[z] = roundToFP32AsDouble(_mm512_mul_pd(diff, beta));
+                }
+                if (p + 1 < CPUGDNStateLayout::kPeriod)
+                {
+                    const __m512d next_decay = _mm512_set1_pd(static_cast<double>(decays[p + 1]));
+                    __m512d next_sums[Vecs64];
+#pragma GCC unroll 4
+                    for (int z = 0; z < Vecs64; ++z)
+                        next_sums[z] = _mm512_setzero_pd();
+                    for (int j = 0; j < kw; ++j)
+                    {
+                        const __m512d key = _mm512_set1_pd(static_cast<double>(k_rows[p][j]));
+                        const __m512d next_key = _mm512_set1_pd(static_cast<double>(k_rows[p + 1][j]));
+                        double *row = d_slice_matrix + static_cast<std::size_t>(j) * slice_cols;
+#pragma GCC unroll 4
+                        for (int z = 0; z < Vecs64; ++z)
+                        {
+                            const __m512d updated = fmaAsDoubleExact(key, sums[z], _mm512_load_pd(row + z * 8));
+                            const __m512d decayed = roundToFP32AsDouble(_mm512_mul_pd(updated, next_decay));
+                            next_sums[z] = fmaAsDoubleExact(decayed, next_key, next_sums[z]);
+                            _mm512_store_pd(row + z * 8, decayed);
+                        }
+                    }
+#pragma GCC unroll 4
+                    for (int z = 0; z < Vecs64; ++z)
+                        sums[z] = next_sums[z];
+                }
+                else
+                {
+                    const __m512i abs_mask = _mm512_set1_epi64(0x7FFFFFFFFFFFFFFFLL);
+                    const __m512i zero_i = _mm512_setzero_si512();
+                    __m512i min_nz = _mm512_set1_epi64(0x7FF0000000000000LL);
+                    for (int j = 0; j < kw; ++j)
+                    {
+                        const __m512d key = _mm512_set1_pd(static_cast<double>(k_rows[p][j]));
+                        double *row = d_slice_matrix + static_cast<std::size_t>(j) * slice_cols;
+#pragma GCC unroll 4
+                        for (int z = 0; z < Vecs64; ++z)
+                        {
+                            const __m512d updated = fmaAsDoubleExact(key, sums[z], _mm512_load_pd(row + z * 8));
+                            _mm512_store_pd(row + z * 8, updated);
+                            const __m512i absv = _mm512_and_si512(_mm512_castpd_si512(updated), abs_mask);
+                            const __mmask8 nz = _mm512_cmpneq_epi64_mask(absv, zero_i);
+                            min_nz = _mm512_mask_min_epu64(min_nz, nz, min_nz, absv);
+                        }
+                    }
+                    min_nonzero_abs64_out = static_cast<std::uint64_t>(_mm512_reduce_min_epu64(min_nz));
+                }
+            }
+        }
+    } // namespace subnormal_safe_avx512
+#endif
+
+    /**
+     * @brief Contract all 1..8 queries of one epoch once per head (shared by all value slices).
+     *
+     * Runs all 8 queries in parallel in one AVX2 `__m256` vector (or trap-free AVX-512 FP64-RTO
+     * `__m512d` when `subnormal_risk` is set) with bit-identical backward history order.
+     */
+    inline void contractEpochQueries(
+        int kw,
+        const float *const *k_rows,
+        const float *decays,
+        const float *betas,
+        const float *q_base,
+        int q_stride,
+        int init_phase,
+        int count,
+        float *x_out,
+        float *coeff_out,
+        bool subnormal_risk) noexcept
+    {
+#if defined(__AVX512F__) && defined(__AVX512VL__) && defined(__AVX512DQ__) && defined(__AVX512BW__)
+        if (subnormal_risk && activeISALevel() >= ISALevel::AVX512 && kw <= kMaxValueSliceKeyWidth)
+        {
+            subnormal_safe_avx512::contractEpochQueriesSubnormalSafe(
+                kw, k_rows, decays, betas, q_base, q_stride, init_phase, count, x_out, coeff_out);
+            return;
+        }
+#else
+        (void)subnormal_risk;
+#endif
+#if defined(__AVX2__)
+        if (count > 1 && activeISALevel() >= ISALevel::AVX2 && kw <= kMaxValueSliceKeyWidth)
+        {
+            alignas(32) float transposed[kMaxValueSliceKeyWidth * 8];
+            for (int j = 0; j < kw; ++j)
+            {
+                for (int r = 0; r < 8; ++r)
+                    transposed[j * 8 + r] = (r < count) ? q_base[static_cast<std::size_t>(r) * q_stride + j] : 0.0f;
+            }
+            const __m256 neg_zero = _mm256_set1_ps(-0.0f);
+            for (int p = init_phase + count - 1; p >= 0; --p)
+            {
+                const float *kp = k_rows[p];
+                __m256 dot = _mm256_setzero_ps();
+                for (int j = 0; j < kw; ++j)
+                    dot = _mm256_fmadd_ps(_mm256_set1_ps(kp[j]), _mm256_load_ps(transposed + j * 8), dot);
+                const __m256 eta = _mm256_mul_ps(dot, _mm256_set1_ps(betas[p]));
+                alignas(32) float lanes[8];
+                _mm256_store_ps(lanes, eta);
+                for (int r = 0; r < count; ++r)
+                    if (p <= init_phase + r)
+                        coeff_out[r * CPUGDNStateLayout::kPeriod + p] = lanes[r];
+                const __m256 neg_eta = _mm256_xor_ps(eta, neg_zero);
+                const __m256 dec = _mm256_set1_ps(decays[p]);
+                const __m256 active = _mm256_castsi256_ps(_mm256_setr_epi32(
+                    (0 < count && p <= init_phase + 0) ? -1 : 0,
+                    (1 < count && p <= init_phase + 1) ? -1 : 0,
+                    (2 < count && p <= init_phase + 2) ? -1 : 0,
+                    (3 < count && p <= init_phase + 3) ? -1 : 0,
+                    (4 < count && p <= init_phase + 4) ? -1 : 0,
+                    (5 < count && p <= init_phase + 5) ? -1 : 0,
+                    (6 < count && p <= init_phase + 6) ? -1 : 0,
+                    (7 < count && p <= init_phase + 7) ? -1 : 0));
+                for (int j = 0; j < kw; ++j)
+                {
+                    const __m256 orig = _mm256_load_ps(transposed + j * 8);
+                    const __m256 adj = _mm256_mul_ps(dec, _mm256_fmadd_ps(neg_eta, _mm256_set1_ps(kp[j]), orig));
+                    _mm256_store_ps(transposed + j * 8, _mm256_blendv_ps(orig, adj, active));
+                }
+            }
+            for (int j = 0; j < kw; ++j)
+                for (int r = 0; r < count; ++r)
+                    x_out[r * kw + j] = transposed[j * 8 + r];
+            return;
+        }
+#endif
+        for (int r = 0; r < count; ++r)
+        {
+            float *query = x_out + static_cast<std::size_t>(r) * kw;
+            std::memcpy(query, q_base + static_cast<std::size_t>(r) * q_stride,
+                        static_cast<std::size_t>(kw) * sizeof(float));
+            for (int p = init_phase + r; p >= 0; --p)
+            {
+                coeff_out[r * CPUGDNStateLayout::kPeriod + p] =
+                    prepareAdjustedGDNReadout(query, k_rows[p], decays[p], betas[p], kw, query);
+            }
+        }
+    }
+
+    /** @brief Project 1..4 precomputed queries directly over a compact L1d checkpoint slice. */
+    template <class SIMD, int Rows, int Vectors>
+    inline void projectPrecomputedTile(
+        int kw,
+        int slice_cols,
+        const float *slice_matrix,
+        const float *const *v_rows,
+        const float *x,
+        const float *c,
+        int phase,
+        int first,
+        float *output,
+        int output_stride) noexcept
+    {
+        typename SIMD::Value sums[Rows][Vectors];
+#pragma GCC unroll 4
+        for (int r = 0; r < Rows; ++r)
+#pragma GCC unroll 8
+            for (int z = 0; z < Vectors; ++z)
+                sums[r][z] = SIMD::zero();
+        for (int j = 0; j < kw; ++j)
+        {
+            const float *m_row = slice_matrix + static_cast<std::size_t>(j) * slice_cols + first;
+#pragma GCC unroll 8
+            for (int z = 0; z < Vectors; ++z)
+            {
+                const auto s = SIMD::load(m_row + z * SIMD::width);
+#pragma GCC unroll 4
+                for (int r = 0; r < Rows; ++r)
+                    sums[r][z] = SIMD::fma(s, SIMD::broadcast(x[r * kw + j]), sums[r][z]);
+            }
+        }
+#pragma GCC unroll 4
+        for (int r = 0; r < Rows; ++r)
+        {
+            for (int p = 0; p <= phase + r; ++p)
+            {
+                const auto coeff = SIMD::broadcast(c[r * CPUGDNStateLayout::kPeriod + p]);
+                const float *vp = v_rows[p] + first;
+#pragma GCC unroll 8
+                for (int z = 0; z < Vectors; ++z)
+                    sums[r][z] = SIMD::fma(coeff, SIMD::load(vp + z * SIMD::width), sums[r][z]);
+            }
+#pragma GCC unroll 8
+            for (int z = 0; z < Vectors; ++z)
+                SIMD::store(output + static_cast<std::size_t>(r) * output_stride + first + z * SIMD::width, sums[r][z]);
+        }
+    }
+
+    template <int Rows>
+    inline void projectPrecomputedSlice(
+        int kw,
+        int slice_cols,
+        const float *slice_matrix,
+        const float *const *v_rows,
+        const float *x,
+        const float *c,
+        int phase,
+        float *output,
+        int output_stride) noexcept
+    {
+        int vi = 0;
+#if defined(__AVX512F__)
+        if (activeISALevel() == ISALevel::AVX512)
+        {
+            constexpr int v512 = Rows <= 2 ? 4 : 2;
+            for (; vi + v512 * 16 <= slice_cols; vi += v512 * 16)
+                projectPrecomputedTile<SIMD512, Rows, v512>(kw, slice_cols, slice_matrix, v_rows, x, c, phase, vi, output, output_stride);
+            for (; vi + 32 <= slice_cols; vi += 32)
+                projectPrecomputedTile<SIMD512, Rows, 2>(kw, slice_cols, slice_matrix, v_rows, x, c, phase, vi, output, output_stride);
+            for (; vi + 16 <= slice_cols; vi += 16)
+                projectPrecomputedTile<SIMD512, Rows, 1>(kw, slice_cols, slice_matrix, v_rows, x, c, phase, vi, output, output_stride);
+        }
+#endif
+#if defined(__AVX2__)
+        if (activeISALevel() >= ISALevel::AVX2)
+        {
+            constexpr int v256 = Rows <= 2 ? 4 : 2;
+            for (; vi + v256 * 8 <= slice_cols; vi += v256 * 8)
+                projectPrecomputedTile<SIMD256, Rows, v256>(kw, slice_cols, slice_matrix, v_rows, x, c, phase, vi, output, output_stride);
+            for (; vi + 8 <= slice_cols; vi += 8)
+                projectPrecomputedTile<SIMD256, Rows, 1>(kw, slice_cols, slice_matrix, v_rows, x, c, phase, vi, output, output_stride);
+        }
+#endif
+#if LLAMINAR_COMPILED_WITH_NEON
+        constexpr int nz = Rows <= 2 ? 8 : 4;
+        for (; vi + nz * 4 <= slice_cols; vi += nz * 4)
+            projectPrecomputedTile<Probe128, Rows, nz>(kw, slice_cols, slice_matrix, v_rows, x, c, phase, vi, output, output_stride);
+        for (; vi + 4 <= slice_cols; vi += 4)
+            projectPrecomputedTile<Probe128, Rows, 1>(kw, slice_cols, slice_matrix, v_rows, x, c, phase, vi, output, output_stride);
+#endif
+        for (; vi < slice_cols; ++vi)
+        {
+            for (int r = 0; r < Rows; ++r)
+            {
+                float sum = 0.0f;
+                for (int j = 0; j < kw; ++j)
+                    sum = std::fma(slice_matrix[static_cast<std::size_t>(j) * slice_cols + vi], x[r * kw + j], sum);
+                for (int p = 0; p <= phase + r; ++p)
+                    sum = std::fma(c[r * CPUGDNStateLayout::kPeriod + p], v_rows[p][vi], sum);
+                output[static_cast<std::size_t>(r) * output_stride + vi] = sum;
+            }
+        }
+    }
+
+    /** @brief Flush an L1d-resident checkpoint slice reading k/v directly (zero record copies) + track min nonzero magnitude. */
+    template <class SIMD, int Vectors>
+    inline void flushCompactTile(
+        int kw,
+        int slice_cols,
+        float *slice_matrix,
+        const float *const *k_rows,
+        const float *const *v_rows,
+        const float *decays,
+        const float *betas,
+        int first,
+        std::uint32_t &min_nonzero_abs32_out) noexcept
+    {
+        const auto first_decay = SIMD::broadcast(decays[0]);
+        typename SIMD::Value sums[Vectors];
+#pragma GCC unroll 4
+        for (int z = 0; z < Vectors; ++z)
+            sums[z] = SIMD::zero();
+        for (int j = 0; j < kw; ++j)
+        {
+            const auto key = SIMD::broadcast(k_rows[0][j]);
+            float *row = slice_matrix + static_cast<std::size_t>(j) * slice_cols + first;
+#pragma GCC unroll 4
+            for (int z = 0; z < Vectors; ++z)
+            {
+                const auto decayed = SIMD::mul(SIMD::load(row + z * SIMD::width), first_decay);
+                SIMD::store(row + z * SIMD::width, decayed);
+                sums[z] = SIMD::fma(decayed, key, sums[z]);
+            }
+        }
+        for (int p = 0; p < CPUGDNStateLayout::kPeriod; ++p)
+        {
+            const auto beta = SIMD::broadcast(betas[p]);
+            const float *vp = v_rows[p] + first;
+#pragma GCC unroll 4
+            for (int z = 0; z < Vectors; ++z)
+                sums[z] = SIMD::mul(SIMD::sub(SIMD::load(vp + z * SIMD::width), sums[z]), beta);
+            if (p + 1 < CPUGDNStateLayout::kPeriod)
+            {
+                const auto next_decay = SIMD::broadcast(decays[p + 1]);
+                typename SIMD::Value next_sums[Vectors];
+#pragma GCC unroll 4
+                for (int z = 0; z < Vectors; ++z)
+                    next_sums[z] = SIMD::zero();
+                for (int j = 0; j < kw; ++j)
+                {
+                    const auto key = SIMD::broadcast(k_rows[p][j]);
+                    const auto next_key = SIMD::broadcast(k_rows[p + 1][j]);
+                    float *row = slice_matrix + static_cast<std::size_t>(j) * slice_cols + first;
+#pragma GCC unroll 4
+                    for (int z = 0; z < Vectors; ++z)
+                    {
+                        float *target = row + z * SIMD::width;
+                        const auto updated = SIMD::fma(key, sums[z], SIMD::load(target));
+                        const auto decayed = SIMD::mul(updated, next_decay);
+                        next_sums[z] = SIMD::fma(decayed, next_key, next_sums[z]);
+                        SIMD::store(target, decayed);
+                    }
+                }
+#pragma GCC unroll 4
+                for (int z = 0; z < Vectors; ++z)
+                    sums[z] = next_sums[z];
+            }
+            else
+            {
+#if defined(__AVX512F__) && defined(__AVX512VL__) && defined(__AVX512DQ__) && defined(__AVX512BW__)
+                if constexpr (std::is_same_v<SIMD, SIMD512>)
+                {
+                    const __m512i abs_mask = _mm512_set1_epi32(0x7FFFFFFF);
+                    const __m512i zero_i = _mm512_setzero_si512();
+                    __m512i min_nz = _mm512_set1_epi32(0x7F800000);
+                    for (int j = 0; j < kw; ++j)
+                    {
+                        const auto key = SIMD::broadcast(k_rows[p][j]);
+                        float *row = slice_matrix + static_cast<std::size_t>(j) * slice_cols + first;
+#pragma GCC unroll 4
+                        for (int z = 0; z < Vectors; ++z)
+                        {
+                            float *target = row + z * SIMD::width;
+                            const __m512 updated = SIMD::fma(key, sums[z], SIMD::load(target));
+                            SIMD::store(target, updated);
+                            const __m512i absv = _mm512_and_si512(_mm512_castps_si512(updated), abs_mask);
+                            const __mmask16 nz = _mm512_cmpneq_epi32_mask(absv, zero_i);
+                            min_nz = _mm512_mask_min_epu32(min_nz, nz, min_nz, absv);
+                        }
+                    }
+                    const std::uint32_t tile_min = static_cast<std::uint32_t>(_mm512_reduce_min_epu32(min_nz));
+                    if (tile_min < min_nonzero_abs32_out)
+                        min_nonzero_abs32_out = tile_min;
+                    continue;
+                }
+#endif
+                (void)min_nonzero_abs32_out;
+                for (int j = 0; j < kw; ++j)
+                {
+                    const auto key = SIMD::broadcast(k_rows[p][j]);
+                    float *row = slice_matrix + static_cast<std::size_t>(j) * slice_cols + first;
+#pragma GCC unroll 4
+                    for (int z = 0; z < Vectors; ++z)
+                    {
+                        float *target = row + z * SIMD::width;
+                        SIMD::store(target, SIMD::fma(key, sums[z], SIMD::load(target)));
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * @brief Advance one independent value slice `[v_begin, v_end)` using precomputed head queries
+     *        and zero-trap FP64-exact subnormal acceleration on AVX-512.
+     */
+    inline CPUFixedEpochObservations runValueSlicePrecomputed(
+        const CPUGDNStateLayout &layout,
+        const float *initial,
+        float *working,
+        const float *k,
+        const float *v,
+        const float *decay,
+        const float *beta,
+        const float *precomputed_x,
+        const float *precomputed_coeff,
+        const std::uint8_t *epoch_subnormal_flags,
+        int rows,
+        int qk_stride,
+        int v_stride,
+        int gate_stride,
+        float *output,
+        int output_stride,
+        int v_begin,
+        int v_end) noexcept
+    {
+        const int kw = layout.keyWidth();
+        const int vw = layout.valueWidth();
+        const int slice_cols = v_end - v_begin;
+        const int init_phase = static_cast<int>(initial[0]);
+
+        alignas(64) float slice_matrix[kMaxValueSliceKeyWidth * kMaxValueSliceCols];
+        const float *src_mat = initial + 1;
+        for (int j = 0; j < kw; ++j)
+        {
+            std::memcpy(slice_matrix + static_cast<std::size_t>(j) * slice_cols,
+                        src_mat + static_cast<std::size_t>(j) * vw + v_begin,
+                        static_cast<std::size_t>(slice_cols) * sizeof(float));
+        }
+
+#if defined(__AVX512F__) && defined(__AVX512VL__) && defined(__AVX512DQ__) && defined(__AVX512BW__)
+        const bool can_subnormal_avx512 =
+            (activeISALevel() >= ISALevel::AVX512) &&
+            (slice_cols == 8 || slice_cols == 16 || slice_cols == 32 || slice_cols == 64);
+        alignas(64) double d_slice_matrix[kMaxValueSliceKeyWidth * kMaxValueSliceCols];
+        bool in_fp64 = false;
+        int min_state_exp = can_subnormal_avx512
+                                ? subnormal_safe_avx512::minNonzeroExpFP32(slice_matrix, kw * slice_cols)
+                                : 128;
+        if (can_subnormal_avx512 && min_state_exp < -122)
+        {
+            subnormal_safe_avx512::promoteSliceToFP64(slice_matrix, d_slice_matrix, kw * slice_cols);
+            in_fp64 = true;
+        }
+#endif
+
+        int projection_groups = 0, grouped_rows = 0, checkpoint_flushes = 0;
+        int phase = init_phase;
+        int epoch_idx = 0;
+        for (int epoch_first = 0; epoch_first < rows; ++epoch_idx)
+        {
+            const int epoch_len = std::min(rows - epoch_first, CPUGDNStateLayout::kPeriod - phase);
+            const float *k_rows[CPUGDNStateLayout::kPeriod];
+            const float *v_rows[CPUGDNStateLayout::kPeriod];
+            float decays[CPUGDNStateLayout::kPeriod];
+            float betas[CPUGDNStateLayout::kPeriod];
+            for (int p = 0; p < phase; ++p)
+            {
+                const float *rec = layout.record(initial, p);
+                k_rows[p] = rec;
+                v_rows[p] = rec + kw + v_begin;
+                decays[p] = rec[kw + vw];
+                betas[p] = rec[kw + vw + 1];
+            }
+            for (int r = 0; r < epoch_len; ++r)
+            {
+                const int row = epoch_first + r;
+                const int p = phase + r;
+                k_rows[p] = k + static_cast<std::size_t>(row) * qk_stride;
+                v_rows[p] = v + static_cast<std::size_t>(row) * v_stride + v_begin;
+                decays[p] = decay[row * gate_stride];
+                betas[p] = beta[row * gate_stride];
+            }
+
+#if defined(__AVX512F__) && defined(__AVX512VL__) && defined(__AVX512DQ__) && defined(__AVX512BW__)
+            // epoch_subnormal_flags[e] encodes the exact binary exponent drop of epoch decays:
+            //   0..254 = ceil(-log2(prod_nonzero_decays)), 255 = unconditional tiny decay (< 2^-30 or prod < 2^-200).
+            const int epoch_drop = (can_subnormal_avx512 && epoch_subnormal_flags)
+                                       ? static_cast<int>(epoch_subnormal_flags[epoch_idx])
+                                       : 0;
+            const bool epoch_needs_fp64 =
+                can_subnormal_avx512 &&
+                (epoch_drop >= 255 || (min_state_exp < 128 && (min_state_exp - epoch_drop) < -122));
+            if (!in_fp64 && epoch_needs_fp64)
+            {
+                subnormal_safe_avx512::promoteSliceToFP64(slice_matrix, d_slice_matrix, kw * slice_cols);
+                in_fp64 = true;
+            }
+#endif
+
+            int local_phase = phase;
+            for (int off = 0; off < epoch_len;)
+            {
+#if defined(__AVX512F__) && defined(__AVX512VL__) && defined(__AVX512DQ__) && defined(__AVX512BW__)
+                const int max_group = (in_fp64 && slice_cols == 8) ? 8 : 4;
+#else
+                const int max_group = 4;
+#endif
+                const int count = std::min(max_group, epoch_len - off);
+                const int row0 = epoch_first + off;
+                const float *x_ptr = precomputed_x + static_cast<std::size_t>(row0) * kw;
+                const float *c_ptr = precomputed_coeff + static_cast<std::size_t>(row0) * CPUGDNStateLayout::kPeriod;
+                float *out_ptr = output + static_cast<std::size_t>(row0) * output_stride + v_begin;
+#if defined(__AVX512F__) && defined(__AVX512VL__) && defined(__AVX512DQ__) && defined(__AVX512BW__)
+                if (in_fp64)
+                {
+                    switch (count)
+                    {
+                        case 1: subnormal_safe_avx512::projectPrecomputedSubnormalSafe<1>(kw, slice_cols, d_slice_matrix, v_rows, x_ptr, c_ptr, local_phase, out_ptr, output_stride); break;
+                        case 2: subnormal_safe_avx512::projectPrecomputedSubnormalSafe<2>(kw, slice_cols, d_slice_matrix, v_rows, x_ptr, c_ptr, local_phase, out_ptr, output_stride); break;
+                        case 3: subnormal_safe_avx512::projectPrecomputedSubnormalSafe<3>(kw, slice_cols, d_slice_matrix, v_rows, x_ptr, c_ptr, local_phase, out_ptr, output_stride); break;
+                        case 4: subnormal_safe_avx512::projectPrecomputedSubnormalSafe<4>(kw, slice_cols, d_slice_matrix, v_rows, x_ptr, c_ptr, local_phase, out_ptr, output_stride); break;
+                        case 5: subnormal_safe_avx512::projectPrecomputedSubnormalSafe<5>(kw, slice_cols, d_slice_matrix, v_rows, x_ptr, c_ptr, local_phase, out_ptr, output_stride); break;
+                        case 6: subnormal_safe_avx512::projectPrecomputedSubnormalSafe<6>(kw, slice_cols, d_slice_matrix, v_rows, x_ptr, c_ptr, local_phase, out_ptr, output_stride); break;
+                        case 7: subnormal_safe_avx512::projectPrecomputedSubnormalSafe<7>(kw, slice_cols, d_slice_matrix, v_rows, x_ptr, c_ptr, local_phase, out_ptr, output_stride); break;
+                        case 8: subnormal_safe_avx512::projectPrecomputedSubnormalSafe<8>(kw, slice_cols, d_slice_matrix, v_rows, x_ptr, c_ptr, local_phase, out_ptr, output_stride); break;
+                    }
+                }
+                else
+#endif
+                {
+                    switch (count)
+                    {
+                        case 1: projectPrecomputedSlice<1>(kw, slice_cols, slice_matrix, v_rows, x_ptr, c_ptr, local_phase, out_ptr, output_stride); break;
+                        case 2: projectPrecomputedSlice<2>(kw, slice_cols, slice_matrix, v_rows, x_ptr, c_ptr, local_phase, out_ptr, output_stride); break;
+                        case 3: projectPrecomputedSlice<3>(kw, slice_cols, slice_matrix, v_rows, x_ptr, c_ptr, local_phase, out_ptr, output_stride); break;
+                        case 4: projectPrecomputedSlice<4>(kw, slice_cols, slice_matrix, v_rows, x_ptr, c_ptr, local_phase, out_ptr, output_stride); break;
+                    }
+                }
+                ++projection_groups;
+                if (count > 1)
+                    grouped_rows += count;
+                local_phase += count;
+                off += count;
+            }
+
+            if (phase + epoch_len == CPUGDNStateLayout::kPeriod)
+            {
+#if defined(__AVX512F__) && defined(__AVX512VL__) && defined(__AVX512DQ__) && defined(__AVX512BW__)
+                if (in_fp64)
+                {
+                    std::uint64_t min_nz64 = 0x7FF0000000000000ULL;
+                    if (slice_cols == 32)
+                        subnormal_safe_avx512::flushTileSubnormalSafe<4>(kw, slice_cols, d_slice_matrix, k_rows, v_rows, decays, betas, min_nz64);
+                    else if (slice_cols == 64)
+                        subnormal_safe_avx512::flushTileSubnormalSafe<8>(kw, slice_cols, d_slice_matrix, k_rows, v_rows, decays, betas, min_nz64);
+                    else if (slice_cols == 16)
+                        subnormal_safe_avx512::flushTileSubnormalSafe<2>(kw, slice_cols, d_slice_matrix, k_rows, v_rows, decays, betas, min_nz64);
+                    else
+                        subnormal_safe_avx512::flushTileSubnormalSafe<1>(kw, slice_cols, d_slice_matrix, k_rows, v_rows, decays, betas, min_nz64);
+                    min_state_exp = subnormal_safe_avx512::minNonzeroExpFromAbs64(min_nz64);
+                    const int next_drop = (epoch_first + epoch_len < rows && epoch_subnormal_flags)
+                                              ? static_cast<int>(epoch_subnormal_flags[epoch_idx + 1])
+                                              : 0;
+                    const bool next_safe = (next_drop < 255) &&
+                                           (min_state_exp >= -118) &&
+                                           (min_state_exp >= 128 || (min_state_exp - next_drop) >= -122);
+                    if (next_safe)
+                    {
+                        subnormal_safe_avx512::demoteSliceToFP32(d_slice_matrix, slice_matrix, kw * slice_cols);
+                        in_fp64 = false;
+                    }
+                }
+                else
+#endif
+                {
+                    std::uint32_t min_nz32 = 0x7F800000u;
+                    int vi = 0;
+#if defined(__AVX512F__)
+                    if (activeISALevel() == ISALevel::AVX512)
+                    {
+                        for (; vi + 64 <= slice_cols; vi += 64)
+                            flushCompactTile<SIMD512, 4>(kw, slice_cols, slice_matrix, k_rows, v_rows, decays, betas, vi, min_nz32);
+                        for (; vi + 32 <= slice_cols; vi += 32)
+                            flushCompactTile<SIMD512, 2>(kw, slice_cols, slice_matrix, k_rows, v_rows, decays, betas, vi, min_nz32);
+                        for (; vi + 16 <= slice_cols; vi += 16)
+                            flushCompactTile<SIMD512, 1>(kw, slice_cols, slice_matrix, k_rows, v_rows, decays, betas, vi, min_nz32);
+                    }
+#endif
+#if defined(__AVX2__)
+                    if (activeISALevel() >= ISALevel::AVX2)
+                    {
+                        for (; vi + 32 <= slice_cols; vi += 32)
+                            flushCompactTile<SIMD256, 4>(kw, slice_cols, slice_matrix, k_rows, v_rows, decays, betas, vi, min_nz32);
+                        for (; vi + 8 <= slice_cols; vi += 8)
+                            flushCompactTile<SIMD256, 1>(kw, slice_cols, slice_matrix, k_rows, v_rows, decays, betas, vi, min_nz32);
+                    }
+#endif
+#if LLAMINAR_COMPILED_WITH_NEON
+                    for (; vi + 16 <= slice_cols; vi += 16)
+                        flushCompactTile<Probe128, 4>(kw, slice_cols, slice_matrix, k_rows, v_rows, decays, betas, vi, min_nz32);
+                    for (; vi + 4 <= slice_cols; vi += 4)
+                        flushCompactTile<Probe128, 1>(kw, slice_cols, slice_matrix, k_rows, v_rows, decays, betas, vi, min_nz32);
+#endif
+                    for (; vi < slice_cols; ++vi)
+                    {
+                        float projection = 0.0f;
+                        for (int j = 0; j < kw; ++j)
+                        {
+                            const float decayed = slice_matrix[static_cast<std::size_t>(j) * slice_cols + vi] * decays[0];
+                            slice_matrix[static_cast<std::size_t>(j) * slice_cols + vi] = decayed;
+                            projection = std::fma(decayed, k_rows[0][j], projection);
+                        }
+                        for (int p = 0; p < CPUGDNStateLayout::kPeriod; ++p)
+                        {
+                            const float delta = (v_rows[p][vi] - projection) * betas[p];
+                            if (p + 1 < CPUGDNStateLayout::kPeriod)
+                            {
+                                float next_proj = 0.0f;
+                                for (int j = 0; j < kw; ++j)
+                                {
+                                    float *target = slice_matrix + static_cast<std::size_t>(j) * slice_cols + vi;
+                                    const float updated = std::fma(k_rows[p][j], delta, *target);
+                                    const float decayed = updated * decays[p + 1];
+                                    next_proj = std::fma(decayed, k_rows[p + 1][j], next_proj);
+                                    *target = decayed;
+                                }
+                                projection = next_proj;
+                            }
+                            else
+                            {
+                                for (int j = 0; j < kw; ++j)
+                                {
+                                    float *target = slice_matrix + static_cast<std::size_t>(j) * slice_cols + vi;
+                                    *target = std::fma(k_rows[p][j], delta, *target);
+                                }
+                            }
+                        }
+                    }
+#if defined(__AVX512F__) && defined(__AVX512VL__) && defined(__AVX512DQ__) && defined(__AVX512BW__)
+                    if (can_subnormal_avx512)
+                    {
+                        min_state_exp = subnormal_safe_avx512::minNonzeroExpFromAbs32(min_nz32);
+                        if (min_state_exp < -122)
+                        {
+                            subnormal_safe_avx512::promoteSliceToFP64(slice_matrix, d_slice_matrix, kw * slice_cols);
+                            in_fp64 = true;
+                        }
+                    }
+#endif
+                }
+                phase = 0;
+                ++checkpoint_flushes;
+            }
+            else
+            {
+                phase += epoch_len;
+            }
+            epoch_first += epoch_len;
+        }
+
+#if defined(__AVX512F__) && defined(__AVX512VL__) && defined(__AVX512DQ__) && defined(__AVX512BW__)
+        if (in_fp64)
+            subnormal_safe_avx512::demoteSliceToFP32(d_slice_matrix, slice_matrix, kw * slice_cols);
+#endif
+
+        float *dst_mat = working + 1;
+        for (int j = 0; j < kw; ++j)
+        {
+            std::memcpy(dst_mat + static_cast<std::size_t>(j) * vw + v_begin,
+                        slice_matrix + static_cast<std::size_t>(j) * slice_cols,
+                        static_cast<std::size_t>(slice_cols) * sizeof(float));
+        }
+
+        return {.heads = 1u,
+                .projection_groups = static_cast<std::uint64_t>(projection_groups),
+                .grouped_rows = static_cast<std::uint64_t>(grouped_rows),
+                .checkpoint_flushes = static_cast<std::uint64_t>(checkpoint_flushes)};
+    }
+
     /**
      * @brief Advance one independent value slice `[v_begin, v_end)` in core-private storage.
      *
@@ -699,7 +1697,9 @@ namespace llaminar2::cpu_gdn_epoch
             {
                 // slice_matrix is already contiguous 16 KiB in L1d — flush in place with zero copy.
 #if defined(__AVX512F__)
-                if (activeISALevel() == ISALevel::AVX512 && slice_cols == 32)
+                if (activeISALevel() == ISALevel::AVX512 && slice_cols == 16)
+                    flushTile<SIMD512, 1>(slice_layout, slice_matrix, local_records, 0, slice_matrix);
+                else if (activeISALevel() == ISALevel::AVX512 && slice_cols == 32)
                     flushTile<SIMD512, 2>(slice_layout, slice_matrix, local_records, 0, slice_matrix);
                 else
 #endif

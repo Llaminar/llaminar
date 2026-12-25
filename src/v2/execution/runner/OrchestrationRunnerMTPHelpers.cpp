@@ -3297,6 +3297,28 @@ namespace llaminar2
                     sequence_error;
                 return result;
             }
+            struct ScopedCPUOrdinaryGreedyShadowArgmax
+            {
+                IInferenceRunner *runner = nullptr;
+                bool armed = false;
+                ScopedCPUOrdinaryGreedyShadowArgmax(IInferenceRunner *r, bool enable)
+                    : runner(r), armed(r != nullptr && enable)
+                {
+                    if (armed)
+                        runner->setCPUOrdinaryGreedyShadowArgmaxEnabled(true);
+                }
+                ~ScopedCPUOrdinaryGreedyShadowArgmax()
+                {
+                    if (armed && runner)
+                        runner->setCPUOrdinaryGreedyShadowArgmaxEnabled(false);
+                }
+            };
+            const bool use_cpu_ordinary_greedy_shadow =
+                !runner_->primaryDeviceId().is_gpu() &&
+                active_sampling_params_.is_greedy() &&
+                !active_sampling_params_.has_penalties();
+            ScopedCPUOrdinaryGreedyShadowArgmax cpu_ordinary_shadow_scope(
+                runner_.get(), use_cpu_ordinary_greedy_shadow);
             if (!runner_->forward(&last_token_, 1))
             {
                 runner_->setMTPMainDecodeSyncDeferralEnabled(false);
@@ -3617,6 +3639,15 @@ namespace llaminar2
 
         // Record token for presence/frequency penalty tracking
         sampler_.record_token(token);
+        if (runner_ && !runner_->primaryDeviceId().is_gpu() && token >= 0)
+        {
+            cpu_mtp_prompt_suffix_controller_.appendCommittedToken(token);
+            PerfStatsCollector::addCounter(
+                "mtp",
+                "prompt_suffix_committed_tokens_ingested",
+                1.0,
+                "decode");
+        }
 
         LOG_TRACE("[decodeStep] sampled token=" << token << " stop_tokens_size=" << stop_tokens_.size());
 
@@ -4339,6 +4370,15 @@ namespace llaminar2
         prelaunched_mtp_first_sidecar_params_.reset();
 
         sampler_.record_token(token);
+        if (runner_ && !runner_->primaryDeviceId().is_gpu() && token >= 0)
+        {
+            cpu_mtp_prompt_suffix_controller_.appendCommittedToken(token);
+            PerfStatsCollector::addCounter(
+                "mtp",
+                "prompt_suffix_committed_tokens_ingested",
+                1.0,
+                "decode");
+        }
         last_token_ = token;
         result.tokens.push_back(token);
         result.is_complete = token_is_stop;

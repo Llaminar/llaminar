@@ -320,6 +320,23 @@ namespace llaminar2::cpu::native_quantised
          */
         void executeSingleRowInTeam(const RetainedSingleRowBinding &binding) const;
 
+        /**
+         * @brief Multi-row (M >= 3) decode-equivalent AVX-512 LM-head projection reusing
+         *        each weight chunk across up to 8 Q6_K / 6 Q8_0 / 4 general rows with
+         *        exact 0-ULP serial increasing-K arithmetic.
+         * @return True if handled; false if the caller should use the general verifier path.
+         */
+        bool multiply_lm_head_verifier_rows_cpu(
+            const TensorBase *input,
+            TensorBase *output,
+            int physical_m,
+            int live_rows,
+            int n,
+            int k,
+            const TensorBase *bias,
+            int serial_partition_n,
+            DeviceWorkspaceManager *workspace) const;
+
         // -------------------------------------------------------------------
         // Fused SwiGLU + GEMM: output = W @ (silu(gate) * up)
         // -------------------------------------------------------------------
@@ -483,23 +500,24 @@ namespace llaminar2::cpu::native_quantised
         {
             struct alignas(64) RowEntry
             {
-                const CPUNativeQuantisedPackedWeights *weights = nullptr;
-                const Q8_1Block *input = nullptr;
-                float *output = nullptr;
-                void (*tile)(const RowEntry &, int) = nullptr;
-                void (*part_range)(const RowEntry &, int, int, int, float *, bool) = nullptr;
-                alignas(64) std::array<std::uint8_t, 64> lut{};
+                const CPUNativeQuantisedPackedWeights *weights;
+                const Q8_1Block *input;
+                float *output;
+                void (*tile)(const RowEntry &, int);
+                void (*part_range)(const RowEntry &, int, int, int, float *, bool);
+                int blocks;
+                int partitions;
+                ISALevel isa;
+                alignas(64) std::array<std::uint8_t, 64> lut;
 #if defined(__aarch64__) && defined(__ARM_NEON)
-                CPUNativeNEONMoEChunk::AdmittedView neon_view{}; ///< Admitted native view of @ref weights.
-                multi_scale::NEONByteDot neon_dot = multi_scale::NEONByteDot::ASIMD; ///< Admitted native integer family.
+                CPUNativeNEONMoEChunk::AdmittedView neon_view; ///< Admitted native view of @ref weights.
+                multi_scale::NEONByteDot neon_dot; ///< Admitted native integer family.
 #endif
-                int blocks = 0;
-                int partitions = 0;
-                ISALevel isa = ISALevel::Scalar;
             };
+            struct UninitTag {};
             static constexpr size_t kMaxRoutes = 16;
-            std::array<RowEntry, 2 * kMaxRoutes> gate_plans{};
-            std::array<RowEntry, kMaxRoutes> down_plans{};
+            std::array<RowEntry, 2 * kMaxRoutes> gate_plans;
+            std::array<RowEntry, kMaxRoutes> down_plans;
             size_t route_count = 0;
             int hidden = 0;
             int intermediate = 0;
@@ -509,6 +527,11 @@ namespace llaminar2::cpu::native_quantised
             ISALevel isa = ISALevel::Scalar;
             float swiglu_limit = 0.0f; ///< Positive DeepSeek-V4 SwiGLU operand clamp, or 0 for none.
             bool valid = false;
+
+            StandaloneMoEOneRowPlan() noexcept : gate_plans{}, down_plans{} {}
+            /// @brief Construct without zero-filling unused `gate_plans`/`down_plans` entries;
+            ///        caller must populate `[0..planned_routes-1]` and call @ref finalizeStandaloneMoEOneRowPlan.
+            explicit StandaloneMoEOneRowPlan(UninitTag) noexcept {}
         };
 
         /**
@@ -687,6 +710,105 @@ namespace llaminar2::cpu::native_quantised
             std::span<const BatchedPrequantizedProjectionDesc> down_descriptors,
             std::optional<GroupedDownRouteOrder> down_route_order = std::nullopt,
             float swiglu_limit = 0.0f);
+
+        /**
+         * @brief Pre-allocated zero-malloc scratch for in-team grouped verifier MoE execution.
+         *
+         * Owned by a retained CPU grouped verifier FFN stage, sized once on the owner
+         * thread via @ref reserve, populated on thread 0 via @ref prepare_moe_grouped_verifier_plan,
+         * and consumed collectively by every worker in @ref execute_moe_grouped_verifier_in_team
+         * without creating nested OpenMP teams or per-step heap allocations.
+         */
+        struct GroupedVerifierMoEScratch
+        {
+            struct PreparedMetadata;
+            std::vector<float> gate_scratch;
+            std::vector<float> up_scratch;
+            std::vector<int> expert_begins;
+            std::vector<int> expert_order;
+            std::unique_ptr<PreparedMetadata> metadata;
+            size_t prepared_experts = 0;
+            int prepared_route_rows = 0;
+            int prepared_hidden_width = 0;
+            int prepared_intermediate = 0;
+            int prepared_gate_n_chunks = 0;
+            int prepared_down_n_chunks = 0;
+            int prepared_workers = 1;
+            ISALevel prepared_isa = ISALevel::Scalar;
+            CPUProjectionNumericalPolicy prepared_swiglu_policy = CPUProjectionNumericalPolicy::BackendNative;
+            bool prepared_use_fused_phase1 = false;
+            bool prepared_valid = false;
+
+            GroupedVerifierMoEScratch();
+            ~GroupedVerifierMoEScratch();
+            GroupedVerifierMoEScratch(GroupedVerifierMoEScratch &&) noexcept;
+            GroupedVerifierMoEScratch &operator=(GroupedVerifierMoEScratch &&) noexcept;
+
+            void reserve(size_t max_experts, size_t max_route_rows, size_t intermediate);
+        };
+
+        /**
+         * @brief Prepare active-expert tile metadata on Thread 0 inside a single-owner block.
+         * @pre @p scratch was pre-sized via @ref GroupedVerifierMoEScratch::reserve for at least
+         *      `down_descriptors.size()` experts, `route_rows` routes, and `intermediate` columns.
+         * @return `true` when every active expert conforms to the eager pre-quantized contract.
+         */
+        static bool prepare_moe_grouped_verifier_plan(
+            GroupedVerifierMoEScratch &scratch,
+            std::span<const BatchedPrequantizedProjectionDesc> gate_up_descriptors,
+            std::span<const BatchedPrequantizedProjectionDesc> down_descriptors,
+            int hidden_width,
+            int route_rows,
+            int intermediate,
+            int workers,
+            ISALevel isa);
+
+        /**
+         * @brief Execute grouped MoE FFN (Gate+Up -> SwiGLU -> Q8_1 -> Down) collectively
+         *        inside the caller's already-active OpenMP team with zero nested forks.
+         * @pre @ref prepare_moe_grouped_verifier_plan succeeded on Thread 0 and was published
+         *      by an enclosing OpenMP barrier before all workers enter this function.
+         */
+        static bool execute_moe_grouped_verifier_in_team(
+            const GroupedVerifierMoEScratch &scratch,
+            const Q8_1Block *unique_router_q8,
+            int router_q8_blocks_per_row,
+            std::span<const int> router_row_indices,
+            Q8_1Block *activation_q8,
+            int activation_blocks_per_row,
+            std::span<const BatchedPrequantizedProjectionDesc> down_descriptors,
+            float swiglu_limit = 0.0f);
+
+        /**
+         * @brief Project `live_rows` (1..16) of one 64-col NativeQuantised chunk over full K
+         *        with exact serial-M1 ascending K-partition reduction across all 18 codebooks
+         *        and AVX-512 / AVX2 / ARM64 NEON / Scalar ISAs.
+         */
+        static void project_multi_row_chunk_ordered(
+            const CPUNativeQuantisedPackedWeights &packed,
+            const Q8_1Block *const *row_ptrs,
+            int live_rows,
+            float (*out_buf)[64],
+            int chunk,
+            int cols,
+            int k_tiles,
+            int bpt,
+            ISALevel isa) noexcept;
+
+        /**
+         * @brief Project `live_rows` (1..16) of one 64-col NativeQuantised chunk over a single
+         *        contiguous K-block range `[kb_start, kb_end)` (for K-partitioned HC down).
+         */
+        static void project_multi_row_chunk_krange(
+            const CPUNativeQuantisedPackedWeights &packed,
+            const Q8_1Block *const *row_ptrs,
+            int live_rows,
+            float (*out_buf)[64],
+            int chunk,
+            int cols,
+            int kb_start,
+            int kb_end,
+            ISALevel isa) noexcept;
 
         /**
          * @brief Project router-published Q8_1 rows without requantizing hidden state.

@@ -389,6 +389,65 @@ class ReleaseAccuracyTests(unittest.TestCase):
             with patch.object(evidence,'panel',side_effect=authored), self.assertRaises(ValueError):
                 evidence.validate_panel(root,pair,manifest,original,'AVX2','/src/models')
 
+    def test_qwen4exp_frozen_scorer_enforces_reset_tail_and_separate_phase_guards(self):
+        """Frozen qwen4exp scorer enforces byte-equal reset, FP64 KL, top-1/top-5 and tail guards."""
+        import numpy as np
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            vocab = 8
+            ref_dir = root / 'reference'; ref_dir.mkdir()
+            obs_dir = root / 'obs'; obs_dir.mkdir()
+            gold = np.array([[5., 1., 0., -1., -2., -3., -4., -5.],
+                             [1., 5., 0., -1., -2., -3., -4., -5.],
+                             [0., 1., 5., -1., -2., -3., -4., -5.]], dtype='<f4')
+            ref_cases, wl_cases, obs_cases, reset_cases = [], [], [], []
+            for cid in ('h1', 'h2', 'h3'):
+                rpath = ref_dir / f'{cid}.f32'; gold.tofile(rpath)
+                opath = obs_dir / f'{cid}.f32'; gold.tofile(opath)
+                wl_cases.append(dict(id=cid, context_group='short', prompt_ids=[1, 2],
+                                     continuation_ids=[0, 1, 2], decode_rows=2))
+                ref_cases.append(dict(id=cid, context_group='short', rows=3, vocabulary=vocab,
+                                      logits_file=str(rpath), logits_sha256=panels.sha(rpath)))
+                obs_cases.append(dict(history_id=cid, logits_file=str(opath)))
+                reset_cases.append(dict(history_id=cid, byte_equal=True))
+            wl = dict(schema=panels.QWEN4EXP_FROZEN_WORKLOAD_SCHEMA, model_key='qwen4-35b-a3b',
+                      model='/tmp/fake.gguf', vocabulary=vocab, cases=wl_cases)
+            ref = dict(schema=panels.QWEN4EXP_FROZEN_REFERENCE_SCHEMA, model_key='qwen4-35b-a3b',
+                       model='/tmp/fake.gguf', vocabulary=vocab, complete=True,
+                       reference_owner_retired=True, cases=ref_cases)
+            obs = dict(schema=panels.QWEN4EXP_FROZEN_OBSERVATION_SCHEMA, complete=True,
+                       native_retired=True, reset_byte_equal=True, cases=obs_cases,
+                       reset_cases=reset_cases)
+            wl_p, ref_p, obs_p = root / 'wl.json', root / 'ref.json', root / 'obs.json'
+            write_json(wl_p, wl); write_json(ref_p, ref); write_json(obs_p, obs)
+            args = SimpleNamespace(workload=wl_p, reference=ref_p, observation=obs_p,
+                                   topology='cpu-synthetic', output=root / 'score.json',
+                                   prefill_max_mean_kl=0.05, decode_max_mean_kl=0.05,
+                                   prefill_max_row_kl=0.25, decode_max_row_kl=0.25,
+                                   tail_threshold_kl=0.05, max_tail_fraction=0.10,
+                                   min_top1=0.80, min_top5=0.90)
+            score = panels.score_frozen(args)
+            self.assertTrue(score['passed'])
+            self.assertEqual(score['prefill']['mean_kl_nats'], 0.0)
+            self.assertEqual(score['decode']['mean_kl_nats'], 0.0)
+            self.assertEqual(score['prefill']['mean_top1_same'], 1.0)
+            self.assertEqual(score['decode']['mean_top5_overlap'], 1.0)
+            self.assertTrue((root / 'score.rows.csv').is_file())
+            self.assertTrue((root / 'score.summary.csv').is_file())
+            # Reject non-byte-equal reset replay
+            bad_obs = deepcopy(obs)
+            bad_obs['reset_cases'][1]['byte_equal'] = False
+            write_json(obs_p, bad_obs)
+            with self.assertRaisesRegex(ValueError, 'reset replay'):
+                panels.score_frozen(args)
+            # Fail guard when a single decode row diverges sharply
+            write_json(obs_p, obs)
+            diverged = gold.copy(); diverged[1] = diverged[1][::-1]
+            diverged.tofile(obs_dir / 'h1.f32')
+            failed = panels.score_frozen(args)
+            self.assertFalse(failed['passed'])
+            self.assertFalse(failed['decode']['checks']['max_row_kl_ok'])
+
 
 if __name__=='__main__':
     unittest.main()

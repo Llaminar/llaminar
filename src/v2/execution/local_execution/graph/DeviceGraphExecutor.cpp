@@ -21,6 +21,8 @@
 #include "../../../snapshots/SnapshotSemanticObservation.h"
 #include "utils/OpenMPUtils.h"
 #include "utils/OpenMPTeamForkEvidence.h"
+#include "kernels/cpu/CPURetainedTeamBarrier.h"
+#include "../../compute_stages/stages/qwen4exp/RetainedCPUPrefetchHook.h"
 #include "DeviceGraphExecutor.h"
 #include "../../compute_stages/IGraphOutputDemand.h"
 #include "RetainedHostServiceProgram.h"
@@ -3231,6 +3233,15 @@ namespace llaminar2
                 }
                 if (has_collective_team && run_end - i >= 2u)
                 {
+                    const size_t run_len = run_end - i;
+                    std::array<const ICPURetainedIdlePrefetch *, 512> stack_preloads{};
+                    std::vector<const ICPURetainedIdlePrefetch *> heap_preloads;
+                    const ICPURetainedIdlePrefetch **preload_targets = stack_preloads.data();
+                    if (run_len > stack_preloads.size())
+                    {
+                        heap_preloads.assign(run_len, nullptr);
+                        preload_targets = heap_preloads.data();
+                    }
                     for (size_t k = i; k < run_end; ++k)
                     {
                         auto *run_node = schedule[k].node;
@@ -3244,10 +3255,21 @@ namespace llaminar2
                             return false;
                         }
                         run_node->stage->prepareForRetainedTeam(ctx);
+                        if (k + 1u < run_end &&
+                            run_node->stage->cpuRetainedTeamMode() == IComputeStage::CPURetainedTeamMode::MasterSingle)
+                        {
+                            preload_targets[k - i] = dynamic_cast<const ICPURetainedIdlePrefetch *>(
+                                schedule[k + 1u].node->stage.get());
+                        }
                     }
                     std::atomic<bool> run_ok{true};
                     std::atomic<size_t> failed_idx{run_end};
+                    alignas(64) std::atomic<std::uint64_t> master_done_gen{0};
                     OMP_LAYER_PARALLEL({
+                        cpu::RetainedTeamBarrierScope bar_scope(this);
+                        const int tid = omp_get_thread_num();
+                        const int nt = std::max(1, omp_get_num_threads());
+                        std::uint64_t master_step_gen = 0;
                         for (size_t k = i; k < run_end; ++k)
                         {
                             if (!run_ok.load(std::memory_order_relaxed))
@@ -3255,19 +3277,38 @@ namespace llaminar2
                             auto *st = schedule[k].node->stage.get();
                             if (st->cpuRetainedTeamMode() == IComputeStage::CPURetainedTeamMode::CollectiveTeam)
                             {
-                                // Every CollectiveTeam stage ends on an implicit OpenMP barrier
+                                // Every CollectiveTeam stage ends on a full team barrier
                                 // that publishes both its output writes and identical status across
                                 // all workers, so no redundant second barrier is needed here.
                                 if (!st->execute(ctx))
                                 {
                                     failed_idx.store(k, std::memory_order_relaxed);
                                     run_ok.store(false, std::memory_order_relaxed);
-                                    _Pragma("omp barrier")
+                                    cpu::retainedTeamBarrier();
                                 }
                             }
                             else
                             {
-                                if (omp_get_thread_num() == 0)
+                                const ICPURetainedIdlePrefetch *preload = preload_targets[k - i];
+                                if (preload != nullptr && nt > 1)
+                                {
+                                    ++master_step_gen;
+                                    if (tid == 0)
+                                    {
+                                        if (!st->execute(ctx))
+                                        {
+                                            failed_idx.store(k, std::memory_order_relaxed);
+                                            run_ok.store(false, std::memory_order_relaxed);
+                                        }
+                                        master_done_gen.store(master_step_gen, std::memory_order_release);
+                                    }
+                                    else
+                                    {
+                                        preload->prefetchIdleDuringPredecessor(
+                                            tid, nt, master_done_gen, master_step_gen);
+                                    }
+                                }
+                                else if (tid == 0)
                                 {
                                     if (!st->execute(ctx))
                                     {
@@ -3275,7 +3316,7 @@ namespace llaminar2
                                         run_ok.store(false, std::memory_order_relaxed);
                                     }
                                 }
-                                _Pragma("omp barrier")
+                                cpu::retainedTeamBarrier();
                             }
                         }
                     });

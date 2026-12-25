@@ -23,7 +23,7 @@ namespace llaminar2
      *        Hugging Face Sequence of three isolated Split regexes applied in
      *        turn to every piece of the previous split, with no normalizer.
      */
-    enum class TextPreTokenizerProfile { GPT2, Qwen2, Qwen35, Llama3, DeepSeekV4, TekkenNum3 };
+    enum class TextPreTokenizerProfile { GPT2, Qwen2, Qwen35, Qwen4, Llama3, DeepSeekV4, TekkenNum3 };
 
     /**
      * @brief Resolve an exact tokenizer.ggml.pre value without guessing a model family.

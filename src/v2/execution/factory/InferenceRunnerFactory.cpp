@@ -2528,6 +2528,49 @@ namespace llaminar2
             }
             const auto& original = graph_config.moe.expert_overlay_cpu_joint_context;
             const auto& parent = graph_config.moe.overlay_mpi_ctx;
+            const auto& authority = graph_config.moe.expert_overlay_residency_authority;
+            const auto& residency = graph_config.moe.expert_overlay_participant_residency;
+            const auto& plan = graph_config.moe.routed_expert_plan;
+            const auto snapshot = authority ? authority->snapshot() : nullptr;
+
+            // Single-stage homogeneous stationary CPU TP (PP=1, NODE_LOCAL CPU
+            // cohort): authenticates against the frozen JointFragments residency
+            // and global TP context directly without requiring a PP stage program.
+            const bool stationary_cpu_single_stage =
+                device.is_cpu() && !config.pp_stage_config &&
+                plan && hasStationaryTensorShardTopology(*plan) &&
+                authority && authority->stationaryTensorShardResidency();
+            if (stationary_cpu_single_stage)
+            {
+                const auto *gtp = dynamic_cast<const IGlobalTPContext *>(graph_config.tp_ctx);
+                const auto &domain = plan->domains.front();
+                const int degree = gtp
+                    ? gtp->degree()
+                    : (graph_config.tp_config ? graph_config.tp_config->worldSize() : 0);
+                const int index = gtp
+                    ? gtp->myIndex()
+                    : (graph_config.tp_config ? graph_config.local_rank : -1);
+                if (!snapshot || !snapshot->valid() || !residency || !parent ||
+                    snapshot->ownershipKind() != MoEOverlayResidencyOwnershipKind::JointFragments ||
+                    snapshot->originalProjectionPreparation() != residency->projectionPreparation() ||
+                    &snapshot->originalOwnerMap() != &residency->initialOwnerMap() ||
+                    snapshot->firstModelLayer() != graph_config.pp_layer_offset ||
+                    degree != static_cast<int>(domain.participants.size()) ||
+                    domain.world_ranks.size() != domain.participants.size() ||
+                    index < 0 || static_cast<std::size_t>(index) >= domain.world_ranks.size() ||
+                    domain.world_ranks[static_cast<std::size_t>(index)] != parent->rank())
+                {
+                    LOG_ERROR("[InferenceRunner] Stationary CPU tensor-sharded graph lost its prepared fragment or rank authority"
+                              << " (degree=" << degree << " index=" << index
+                              << " participants=" << domain.participants.size()
+                              << " rank=" << (parent ? parent->rank() : -1) << ").");
+                    return false;
+                }
+                graph_config.moe.owner_participant_index = index;
+                graph_config.moe.owner_participant_count = degree;
+                return true;
+            }
+
             const auto* native = dynamic_cast<const GlobalTPContext*>(original.get());
             if (!device.is_cpu() || !config.pp_stage_config ||
                 config.pp_stage_config->generation_domain != DeviceGenerationExecutionDomain::HostedBoundary ||
@@ -2538,9 +2581,6 @@ namespace llaminar2
                 return false;
             }
 
-            const auto& authority = graph_config.moe.expert_overlay_residency_authority;
-            const auto& residency = graph_config.moe.expert_overlay_participant_residency;
-            const auto snapshot = authority ? authority->snapshot() : nullptr;
             const int index = original->myIndex();
             const auto& ranks = original->worldRanks();
             if (!snapshot || !snapshot->valid() || !residency ||

@@ -31,6 +31,7 @@ namespace llaminar2::cuda::retained_prefill
         const float *res_scales;
         const uint8_t *w_payload;
         const uint16_t *w_scales;
+        const void *w_mins;
         const float *trunk_out;
         const float *norm_gain;
         const float *inv_rms_buf;
@@ -48,6 +49,7 @@ namespace llaminar2::cuda::retained_prefill
         int t_end;
         int bm;
         uint32_t flags; ///< bit0=use64, bit1=sc_al16, bit2=stream_tr, bit3=use128
+        uint32_t w_meta_layout;
     };
 
     /** @brief Separate mutable 2-slot SMEM handshake so `FusedHCUpArgs` stays 100% read-only (0 per-blk int-div!). */
@@ -66,7 +68,7 @@ namespace llaminar2::cuda::retained_prefill
     template <uint8_t CB = 19u>
     static __device__ __forceinline__ void persistentFusedHCUpReadQ8Body(PrefillTwoTermImmaShared &sh)
     {
-        static_assert(CB == 19u || CB == 4u, "persistentFusedHCUpReadQ8Body supports Q8_0 (19) and IQ4_NL (4)");
+        static_assert(CB == 19u || CB == 4u || CB == 8u, "persistentFusedHCUpReadQ8Body supports Q8_0 (19), Q6_K (8), and IQ4_NL (4)");
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         using namespace ::llaminar2::cuda::prefill;
         constexpr std::size_t kCtrlOff = 21504u + 192u;
@@ -84,13 +86,16 @@ namespace llaminar2::cuda::retained_prefill
                 : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(const_cast<const void *>(reinterpret_cast<const volatile void *>(&p))))));
             return reinterpret_cast<T *>(v);
         };
-        auto *s_b  = reinterpret_cast<int32_t  (*)[128][8]>(raw);            // 8,192 B (XOR swizzled 16B)
-        auto *s_ap = reinterpret_cast<int32_t  (*)[64][8]>(raw + 8192u);     // 4,096 B (XOR swizzled 16B)
-        auto *s_ar = reinterpret_cast<int32_t  (*)[64][8]>(raw + 12288u);    // 4,096 B
-        auto *s_sp = reinterpret_cast<float    (*)[64]>(raw + 16384u);       //   512 B
-        auto *s_sr = reinterpret_cast<float    (*)[64]>(raw + 16896u);       //   512 B
-        auto *s_sb = reinterpret_cast<uint16_t (*)[128]>(raw + 17408u);      //   512 B
-        auto *s_rl = reinterpret_cast<float    (*)[32][32]>(raw);            // 16,384 B epilogue overlay
+        auto *s_b     = reinterpret_cast<int32_t  (*)[128][8]>(raw);            // 8,192 B (XOR swizzled 16B)
+        auto *s_ap    = reinterpret_cast<int32_t  (*)[64][8]>(raw + 8192u);     // 4,096 B (XOR swizzled 16B)
+        auto *s_ar    = reinterpret_cast<int32_t  (*)[64][8]>(raw + 12288u);    // 4,096 B
+        auto *s_sp    = reinterpret_cast<float    (*)[64]>(raw + 16384u);       //   512 B
+        auto *s_sr    = reinterpret_cast<float    (*)[64]>(raw + 16896u);       //   512 B
+        auto *s_sb    = reinterpret_cast<uint16_t (*)[128]>(raw + 17408u);      //   512 B (CB=19/4)
+        auto *s_sb_lo = reinterpret_cast<float    (*)[128]>(raw + 17408u);      // 1,024 B (CB=8 dual-scale lo)
+        auto *s_sb_hi = reinterpret_cast<float    (*)[128]>(raw + 18432u);      // 1,024 B (CB=8 dual-scale hi)
+        auto *s_rl    = reinterpret_cast<float    (*)[32][32]>(raw);            // 16,384 B epilogue overlay
+        (void)s_sb; (void)s_sb_lo; (void)s_sb_hi;
 
 #pragma unroll 1
         for (;;)
@@ -120,6 +125,49 @@ namespace llaminar2::cuda::retained_prefill
                         const int c2  = l_tid & 31;
                         s_sb[stg][l_tid] = __ldg(
                             rdPtr(va.w_scales) + static_cast<std::size_t>(blk) * N + br2 * hidden + cb + c2);
+                    }
+                }
+                else if constexpr (CB == 8u)
+                {
+                    // Q6_K (CB=8, 24B/blk): threads 0..127 decode 128 columns into XOR-swizzled s_b (disjoint from issue_a on 128..255!)
+                    if (l_tid < 128)
+                    {
+                        using namespace ::llaminar2::cuda_native_quantised;
+                        using namespace ::llaminar2::native_quantised_scale;
+                        const int cf = l_tid;
+                        const int br = cf >> 5;
+                        const int c  = cf & 31;
+                        const int gc = br * hidden + cb + c;
+                        const std::size_t elem = static_cast<std::size_t>(blk) * N + gc;
+                        const uint2 *p2 = reinterpret_cast<const uint2 *>(rdPtr(va.w_payload) + elem * 24u);
+                        const uint2 q0 = __ldg(p2 + 0u);
+                        const uint2 q1 = __ldg(p2 + 1u);
+                        const uint2 qh = __ldg(p2 + 2u);
+                        const int sw0 = (cf & 1) * 4;
+                        const int sw1 = sw0 ^ 4;
+                        *reinterpret_cast<uint4 *>(&s_b[stg][cf][sw0]) = make_uint4(
+                            q6k_decode_4_signed(q0.x & 0x0F0F0F0Fu, (qh.x >> 0) & 0xFFu),
+                            q6k_decode_4_signed(q0.y & 0x0F0F0F0Fu, (qh.x >> 8) & 0xFFu),
+                            q6k_decode_4_signed(q1.x & 0x0F0F0F0Fu, (qh.x >> 16) & 0xFFu),
+                            q6k_decode_4_signed(q1.y & 0x0F0F0F0Fu, (qh.x >> 24) & 0xFFu));
+                        *reinterpret_cast<uint4 *>(&s_b[stg][cf][sw1]) = make_uint4(
+                            q6k_decode_4_signed((q0.x >> 4) & 0x0F0F0F0Fu, (qh.y >> 0) & 0xFFu),
+                            q6k_decode_4_signed((q0.y >> 4) & 0x0F0F0F0Fu, (qh.y >> 8) & 0xFFu),
+                            q6k_decode_4_signed((q1.x >> 4) & 0x0F0F0F0Fu, (qh.y >> 16) & 0xFFu),
+                            q6k_decode_4_signed((q1.y >> 4) & 0x0F0F0F0Fu, (qh.y >> 24) & 0xFFu));
+
+                        DeviceNativeQuantisedMatrixDesc wd{};
+                        wd.scales = rdPtr(va.w_scales);
+                        wd.mins = rdPtr(va.w_mins);
+                        wd.n = N;
+                        wd.blocks_per_row = static_cast<uint32_t>(va.blocks);
+                        wd.codebook_id = 8u;
+                        wd.metadata_layout = static_cast<uint8_t>(va.w_meta_layout);
+                        const auto mp = metadataPlanes(wd);
+                        const auto meta = loadBlockMetadata<8>(mp, blockMajorAddress(mp, blk, gc, N));
+                        const auto ds = native_quantised_dual_scales_rn<8>(meta.primary, meta.secondary);
+                        s_sb_lo[stg][cf] = ds.low;
+                        s_sb_hi[stg][cf] = ds.high;
                     }
                 }
                 else
@@ -246,6 +294,57 @@ namespace llaminar2::cuda::retained_prefill
                     const int swz_a = ((row_ld0 & 1) ^ (lane >> 4)) * 4;
                     const int r0 = wm * 16 + (lane >> 2);
                     const int r1 = r0 + 8;
+
+                    if constexpr (CB == 8u)
+                    {
+                        {
+                            uint32_t ap[4];
+                            asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];"
+                                : "=r"(ap[0]), "=r"(ap[1]), "=r"(ap[2]), "=r"(ap[3])
+                                : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(&s_ap[astg][ro + row_ld0][swz_a]))));
+                            const float sp0 = s_sp[astg][ro + r0], sp1 = s_sp[astg][ro + r1];
+#pragma unroll
+                            for (int nf = 0; nf < 4; ++nf)
+                            {
+                                const int sc_c = br_w * 32 + nf * 8 + c0;
+                                const float2 wlo = *reinterpret_cast<const float2 *>(&s_sb_lo[cur][sc_c]);
+                                const float2 whi = *reinterpret_cast<const float2 *>(&s_sb_hi[cur][sc_c]);
+                                int32_t dpl[4] = {0, 0, 0, 0}, dph[4] = {0, 0, 0, 0};
+                                asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3},{%4,%5},{%6},{%0,%1,%2,%3};"
+                                    : "+r"(dpl[0]), "+r"(dpl[1]), "+r"(dpl[2]), "+r"(dpl[3]) : "r"(ap[0]), "r"(ap[1]), "r"(bf_all[nf][0]));
+                                asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3},{%4,%5},{%6},{%0,%1,%2,%3};"
+                                    : "+r"(dph[0]), "+r"(dph[1]), "+r"(dph[2]), "+r"(dph[3]) : "r"(ap[2]), "r"(ap[3]), "r"(bf_all[nf][1]));
+                                sm[nf][0] = __fadd_rn(sm[nf][0], device_native_quantised_contract::dualScaleBlock(dpl[0], dph[0], wlo.x, whi.x, sp0));
+                                sm[nf][1] = __fadd_rn(sm[nf][1], device_native_quantised_contract::dualScaleBlock(dpl[1], dph[1], wlo.y, whi.y, sp0));
+                                sm[nf][2] = __fadd_rn(sm[nf][2], device_native_quantised_contract::dualScaleBlock(dpl[2], dph[2], wlo.x, whi.x, sp1));
+                                sm[nf][3] = __fadd_rn(sm[nf][3], device_native_quantised_contract::dualScaleBlock(dpl[3], dph[3], wlo.y, whi.y, sp1));
+                            }
+                        }
+                        {
+                            uint32_t ar[4];
+                            asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];"
+                                : "=r"(ar[0]), "=r"(ar[1]), "=r"(ar[2]), "=r"(ar[3])
+                                : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(&s_ar[astg][ro + row_ld0][swz_a]))));
+                            const float sr0 = s_sr[astg][ro + r0], sr1 = s_sr[astg][ro + r1];
+#pragma unroll
+                            for (int nf = 0; nf < 4; ++nf)
+                            {
+                                const int sc_c = br_w * 32 + nf * 8 + c0;
+                                const float2 wlo = *reinterpret_cast<const float2 *>(&s_sb_lo[cur][sc_c]);
+                                const float2 whi = *reinterpret_cast<const float2 *>(&s_sb_hi[cur][sc_c]);
+                                int32_t drl[4] = {0, 0, 0, 0}, drh[4] = {0, 0, 0, 0};
+                                asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3},{%4,%5},{%6},{%0,%1,%2,%3};"
+                                    : "+r"(drl[0]), "+r"(drl[1]), "+r"(drl[2]), "+r"(drl[3]) : "r"(ar[0]), "r"(ar[1]), "r"(bf_all[nf][0]));
+                                asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3},{%4,%5},{%6},{%0,%1,%2,%3};"
+                                    : "+r"(drh[0]), "+r"(drh[1]), "+r"(drh[2]), "+r"(drh[3]) : "r"(ar[2]), "r"(ar[3]), "r"(bf_all[nf][1]));
+                                sm_r[nf][0] = __fadd_rn(sm_r[nf][0], device_native_quantised_contract::dualScaleBlock(drl[0], drh[0], wlo.x, whi.x, sr0));
+                                sm_r[nf][1] = __fadd_rn(sm_r[nf][1], device_native_quantised_contract::dualScaleBlock(drl[1], drh[1], wlo.y, whi.y, sr0));
+                                sm_r[nf][2] = __fadd_rn(sm_r[nf][2], device_native_quantised_contract::dualScaleBlock(drl[2], drh[2], wlo.x, whi.x, sr1));
+                                sm_r[nf][3] = __fadd_rn(sm_r[nf][3], device_native_quantised_contract::dualScaleBlock(drl[3], drh[3], wlo.y, whi.y, sr1));
+                            }
+                        }
+                        return;
+                    }
 
                     uint32_t ap[4], ar[4];
                     asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];"
@@ -374,7 +473,7 @@ namespace llaminar2::cuda::retained_prefill
                     const int c0s = cc ^ ((r0 & 3) * 8);
                     const int c1s = cc ^ ((r1 & 3) * 8);
                     float v0, v1, v2, v3;
-                    if constexpr (CB == 4u)
+                    if constexpr (CB == 4u || CB == 8u)
                     {
                         v0 = device_fp32_contract::add((mc_s == 0) ? sum0[nf][0] : sum1[nf][0], (mc_s == 0) ? sum2[nf][0] : sum3[nf][0]);
                         v1 = device_fp32_contract::add((mc_s == 0) ? sum0[nf][1] : sum1[nf][1], (mc_s == 0) ? sum2[nf][1] : sum3[nf][1]);
@@ -519,7 +618,7 @@ namespace llaminar2::cuda::retained_prefill
         int cta_id,
         int num_ctas)
     {
-        static_assert(CB == 19u || CB == 4u, "persistentFusedHCUpReadQ8 supports Q8_0 (19) and IQ4_NL (4)");
+        static_assert(CB == 19u || CB == 4u || CB == 8u, "persistentFusedHCUpReadQ8 supports Q8_0 (19), Q6_K (8), and IQ4_NL (4)");
         if (M <= 0 || hidden <= 0 || w.blocks_per_row == 0u || w.n <= 0 || num_ctas <= 0)
             return;
         if (localTid() == 0)
@@ -540,6 +639,7 @@ namespace llaminar2::cuda::retained_prefill
             a.res_scales = res_scales;
             a.w_payload = w.payload;
             a.w_scales = wsc;
+            a.w_mins = w.mins;
             a.trunk_out = trunk_out;
             a.norm_gain = norm_gain;
             a.inv_rms_buf = inv_rms_buf;
@@ -557,6 +657,7 @@ namespace llaminar2::cuda::retained_prefill
             a.t_end = ((cta_id + 1) * total) / num_ctas;
             a.bm = bm;
             a.flags = (use64 ? 1u : 0u) | (sc_al ? 2u : 0u) | ((M > 128) ? 4u : 0u) | (use128 ? 8u : 0u);
+            a.w_meta_layout = static_cast<uint32_t>(w.metadata_layout);
             auto &cm = *reinterpret_cast<FusedHCUpCtrl *>(reinterpret_cast<uint8_t *>(&sh) + 21504u + 192u);
             const int tn0 = t_beg / tm_all;
             cm.tile_a = t_beg;

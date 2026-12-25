@@ -3095,6 +3095,194 @@ namespace llaminar2
         return all_success;
     }
 
+    bool RankOrchestrator::commitMTPShiftedRowsFromCheckpointAndPartialForward(
+        const PrefixStateSnapshot &checkpoint,
+        const int32_t *tokens,
+        int token_count,
+        int main_forward_token_count,
+        bool allow_speculative_discard,
+        int position_offset_override)
+    {
+        PerfStatsCollector::ScopedTimer total_timer(
+            "mtp",
+            "rank_mtp_shifted_checkpoint_and_partial_commit_total",
+            "decode",
+            "rank",
+            {{"participants", std::to_string(device_runners_.size())},
+             {"rows", std::to_string(token_count)}});
+        if (!checkpoint.valid || !tokens || token_count <= 0)
+            return false;
+
+        if (IInferenceRunner *pp_sidecar = finalPPSidecarRunner())
+        {
+            const PrefixStateSnapshot *tail_checkpoint = &checkpoint;
+            if (!checkpoint.participant_snapshots.empty())
+                tail_checkpoint = &checkpoint.participant_snapshots.back();
+            return pp_sidecar->commitMTPShiftedRowsFromCheckpointAndPartialForward(
+                *tail_checkpoint,
+                tokens,
+                token_count,
+                main_forward_token_count,
+                allow_speculative_discard,
+                position_offset_override);
+        }
+        if (device_runners_.empty())
+            return false;
+
+        const bool aggregate_checkpoint =
+            !checkpoint.participant_snapshots.empty();
+        const bool shared_logical_checkpoint =
+            !aggregate_checkpoint && checkpoint.logical_checkpoint;
+        if (aggregate_checkpoint &&
+            checkpoint.participant_snapshots.size() != device_runners_.size())
+        {
+            LOG_ERROR("RankOrchestrator::commitMTPShiftedRowsFromCheckpointAndPartialForward: participant snapshot count mismatch: snapshots="
+                      << checkpoint.participant_snapshots.size()
+                      << " runners=" << device_runners_.size());
+            return false;
+        }
+        auto child_checkpoint = [&](size_t i) -> const PrefixStateSnapshot *
+        {
+            if (aggregate_checkpoint)
+                return &checkpoint.participant_snapshots[i];
+            if (device_runners_.size() == 1 || shared_logical_checkpoint)
+                return &checkpoint;
+            return nullptr;
+        };
+
+        if (device_runners_.size() == 1)
+        {
+            const PrefixStateSnapshot *child = child_checkpoint(0);
+            return child &&
+                   device_runners_[0] &&
+                   device_runners_[0]->commitMTPShiftedRowsFromCheckpointAndPartialForward(
+                       *child,
+                       tokens,
+                       token_count,
+                       main_forward_token_count,
+                       allow_speculative_discard,
+                       position_offset_override);
+        }
+
+        if (!tp_worker_pool_)
+        {
+            tp_worker_pool_ = makeParticipantWorkerPool(device_runners_);
+            if (tp_ctx_)
+            {
+                tp_worker_pool_->setFailureCallback([this]()
+                                                    {
+                    LOG_WARN("[TPWorkerPool] checkpoint-and-partial shifted-row commit failure detected - aborting collective backend");
+                    tp_ctx_->requestAbort(); });
+            }
+        }
+
+        auto kernel_phase = KernelProfiler::getCurrentPhase();
+        auto rocm_phase = ROCmKernelProfiler::getCurrentPhase();
+        auto cuda_phase = CUDAKernelProfiler::getCurrentPhase();
+        auto kv_phase = KVCacheProfiler::getCurrentPhase();
+        auto executor_phase = GraphExecutorStats::currentPhase();
+
+        {
+            PerfStatsCollector::ScopedTimer dispatch_timer(
+                "mtp",
+                "rank_mtp_shifted_checkpoint_and_partial_commit_dispatch",
+                "decode",
+                "rank",
+                {{"participants", std::to_string(device_runners_.size())}});
+            tp_worker_pool_->dispatch(
+                [this, &child_checkpoint, tokens, token_count, main_forward_token_count,
+                 allow_speculative_discard, position_offset_override,
+                 kernel_phase, rocm_phase, cuda_phase, kv_phase,
+                 executor_phase](size_t i) -> bool
+                {
+                    KernelProfiler::setCurrentPhase(kernel_phase);
+                    ROCmKernelProfiler::setCurrentPhase(rocm_phase);
+                    CUDAKernelProfiler::setCurrentPhase(cuda_phase);
+                    KVCacheProfiler::setCurrentPhase(kv_phase);
+                    GraphExecutorStats::setCurrentPhase(executor_phase);
+
+                    if (i >= device_runners_.size() || !device_runners_[i])
+                        return false;
+                    const PrefixStateSnapshot *child = child_checkpoint(i);
+                    if (!child)
+                        return false;
+
+                    auto device_id = device_runners_[i]->primaryDeviceId();
+                    ROCmKernelProfiler::setCurrentDevice(device_id.ordinal);
+                    CUDAKernelProfiler::setCurrentDevice(device_id.ordinal);
+
+                    return device_runners_[i]->commitMTPShiftedRowsFromCheckpointAndPartialForward(
+                        *child,
+                        tokens,
+                        token_count,
+                        main_forward_token_count,
+                        allow_speculative_discard,
+                        position_offset_override);
+                });
+        }
+
+        std::vector<TPWorkerPool::WorkerResult> results;
+        const int collect_timeout_ms = effectiveTPWorkerJoinTimeoutMs();
+        {
+            PerfStatsCollector::ScopedTimer collect_timer(
+                "mtp",
+                "rank_mtp_shifted_checkpoint_and_partial_commit_collect",
+                "decode",
+                "rank",
+                {{"participants", std::to_string(device_runners_.size())}});
+            results = tp_worker_pool_->collectAll(collect_timeout_ms);
+        }
+
+        bool all_success = true;
+        bool worker_timeout = false;
+        std::exception_ptr first_exception = nullptr;
+        size_t first_exception_device = 0;
+        for (auto &r : results)
+        {
+            if (!r.completed)
+            {
+                LOG_ERROR("RankOrchestrator::commitMTPShiftedRowsFromCheckpointAndPartialForward: Device "
+                          << r.worker_index << " did not complete (stuck)");
+                worker_timeout = true;
+                all_success = false;
+                if (tp_ctx_)
+                    tp_ctx_->requestAbort();
+                continue;
+            }
+            if (r.exception)
+            {
+                all_success = false;
+                if (!first_exception)
+                {
+                    first_exception = r.exception;
+                    first_exception_device = r.worker_index;
+                }
+                continue;
+            }
+            if (!r.success)
+            {
+                LOG_ERROR("RankOrchestrator::commitMTPShiftedRowsFromCheckpointAndPartialForward: Device "
+                          << r.worker_index << " shifted-row commit failed");
+                all_success = false;
+            }
+        }
+        if (worker_timeout && collect_timeout_ms > 0)
+        {
+            abortAfterTPWorkerTimeout(
+                "commitMTPShiftedRowsFromCheckpointAndPartialForward",
+                collect_timeout_ms,
+                tp_worker_pool_->completedCount(),
+                tp_worker_pool_->numWorkers());
+        }
+        if (first_exception)
+        {
+            LOG_ERROR("RankOrchestrator::commitMTPShiftedRowsFromCheckpointAndPartialForward: Re-throwing primary exception from device "
+                      << first_exception_device);
+            std::rethrow_exception(first_exception);
+        }
+        return all_success;
+    }
+
     bool RankOrchestrator::commitMTPInitialShiftedRowFromDeviceOutcome(
         const PrefixStateSnapshot &checkpoint,
         const DeviceSpeculativeOutcomeHandle &outcome,

@@ -110,7 +110,7 @@ public:
     /** @return No raw storage layout is represented by source coordinates. */
     TensorLayout layout() const override { return TensorLayout::UNKNOWN; }
     /** @brief Reject mutable source reinterpretation. */
-    void setLayout(TensorLayout) override { reject(); }
+    void setLayout(TensorLayout) override { reject("setLayout"); }
     /** @return Zero physical payload; only the existing load ring receives source bytes. */
     size_t size_bytes() const override { return 0; }
     /** @return No whole-source host pointer exists. */
@@ -126,13 +126,13 @@ public:
     /** @return No mutable GPU source buffer exists. */
     void *gpu_data_ptr() override { return nullptr; }
     /** @brief Reject raw upload outside the admitted load ring. */
-    bool ensureOnDevice(DeviceId, void * = nullptr) override { reject(); }
+    bool ensureOnDevice(DeviceId, void * = nullptr) override { reject("ensureOnDevice"); }
     /** @brief Reject unbounded host reconstruction. */
-    bool ensureOnHost(void * = nullptr) override { reject(); }
+    bool ensureOnHost(void * = nullptr) override { reject("ensureOnHost"); }
     /** @brief Reject moving nonexistent raw storage through an ordinary tensor transfer. */
-    TensorBase *transferStorageOwner() override { reject(); }
+    TensorBase *transferStorageOwner() override { reject("transferStorageOwner"); }
     /** @brief Reject moving nonexistent raw storage through an ordinary tensor transfer. */
-    const TensorBase *transferStorageOwner() const override { reject(); }
+    const TensorBase *transferStorageOwner() const override { reject("transferStorageOwner_const"); }
     /** @return No raw source is retained by this logical identity. */
     bool is_raw_data_released() const override { return true; }
     /** @brief No payload exists to retire; the prepared pool has its own lifetime. */
@@ -140,13 +140,13 @@ public:
     /** @brief No host copy exists to retire. */
     void release_host_weight_data() override {}
     /** @brief Reject eager source reconstruction. */
-    const float *data() const override { reject(); }
+    const float *data() const override { reject("data"); }
     /** @brief Reject mutable source reconstruction. */
-    float *mutable_data() override { reject(); }
+    float *mutable_data() override { reject("mutable_data"); }
     /** @brief Reject replacement of immutable source coordinates. */
-    bool copyFrom(const TensorBase *) override { reject(); }
+    bool copyFrom(const TensorBase *) override { reject("copyFrom"); }
     /** @brief Prepared kernels must come from the original GPU pool. */
-    std::unique_ptr<ITensorGemm> createGemm() override { reject(); }
+    std::unique_ptr<ITensorGemm> createGemm() override { reject("createGemm"); }
     /** @brief Project exactly one original expert identity without materializing its bytes. */
     std::shared_ptr<TensorBase> create_view(const std::vector<size_t> &shape, size_t elements = 0) override
     {
@@ -160,19 +160,19 @@ public:
             elements / matrix_elements * first.range.nativeBytes(), columns_));
     }
     /** @brief All conversions must consume bounded source windows instead. */
-    void to_fp32(float *) const override { reject(); }
+    void to_fp32(float *) const override { reject("to_fp32"); }
     /** @brief Reject unbounded conversion. */
-    void to_fp16(uint16_t *) const override { reject(); }
+    void to_fp16(uint16_t *) const override { reject("to_fp16"); }
     /** @brief Reject unbounded conversion. */
-    void to_bf16(uint16_t *) const override { reject(); }
+    void to_bf16(uint16_t *) const override { reject("to_bf16"); }
     /** @brief Reject requantization of original native source weights. */
-    void to_int8_blocked(int8_t *, float *, size_t = 32) const override { reject(); }
+    void to_int8_blocked(int8_t *, float *, size_t = 32) const override { reject("to_int8_blocked"); }
     /** @brief Reject whole-source per-channel conversion. */
-    bool to_int8_perchannel(int8_t *, float *, float * = nullptr) const override { reject(); }
+    bool to_int8_perchannel(int8_t *, float *, float * = nullptr) const override { reject("to_int8_perchannel"); }
     /** @brief Reject implicit row reconstruction outside the admitted loader. */
-    void to_fp32_row(size_t, float *) const override { reject(); }
+    void to_fp32_row(size_t, float *) const override { reject("to_fp32_row"); }
     /** @brief Reject implicit span reconstruction outside the admitted loader. */
-    void to_fp32_span(size_t, size_t, float *) const override { reject(); }
+    void to_fp32_span(size_t, size_t, float *) const override { reject("to_fp32_span"); }
 protected:
     /** @return No physical tensor buffer. */
     size_t byte_size() const override { return 0; }
@@ -249,7 +249,7 @@ private:
         std::optional<NativeQuantisedRepackColumns> columns = {})
         : reader_(std::move(reader)), shape_(std::move(shape)), device_(device), offset_(offset), columns_(std::move(columns)) {}
     /** @brief Prevent hidden whole-source reconstruction through ordinary Tensor APIs. */
-    [[noreturn]] static void reject() { throw std::logic_error("GPU expert source has coordinates only; use the bounded weight-load ring"); }
+    [[noreturn]] static void reject(const char *op) { throw std::logic_error(std::string("GPU expert source has coordinates only (") + op + "); use the bounded weight-load ring"); }
     std::shared_ptr<const Reader> reader_;
     const std::vector<size_t> shape_;
     const DeviceId device_;

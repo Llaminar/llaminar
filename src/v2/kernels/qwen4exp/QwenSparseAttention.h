@@ -349,6 +349,7 @@ struct QwenSparseAttention
     int kv_heads = 2; ///< Participant-local native KV heads.
     int query_head_start = 0; ///< First global Q head in this participant's contiguous shard.
     int kv_head_start = 0; ///< First global KV head stored in the native banks.
+    int gqa_group_size = 12; ///< Global Q heads per KV head (12 for QFN 24Q/2KV, 8 for Qwen4-35B-A3B 16Q/2KV).
     QwenSparseAttentionArithmetic arithmetic = kDefaultQwenSparseAttentionArithmetic; ///< Sealed arithmetic, independent of row/context geometry.
     const ActivationRotation *kv_rotation = nullptr; ///< Optional CPU Q16_1 randomized Hadamard rotation matching KVCacheAppendStage.
     /**
@@ -359,6 +360,28 @@ struct QwenSparseAttention
      */
     bool terminal_row_only = false;
 };
+
+/** @brief Number of fixed-size GroupHeads CTA slots needed per GQA KV group without straddling a KV boundary. */
+inline constexpr int qsaKvSubgroupCount(int gqa_group_size, int group_heads) noexcept
+{
+    return (gqa_group_size + group_heads - 1) / group_heads;
+}
+/** @brief First CTA head-slot index for a participant starting at @p query_head_start. */
+inline constexpr int qsaFirstHeadSlot(int query_head_start, int gqa_group_size, int group_heads) noexcept
+{
+    const int sub = qsaKvSubgroupCount(gqa_group_size, group_heads);
+    return (query_head_start / gqa_group_size) * sub + (query_head_start % gqa_group_size) / group_heads;
+}
+/** @brief Exact CTA grid.y count for GroupHeads-tiled kernels across any GQA group size and TP shard. */
+inline constexpr int qsaHeadSlotGridY(int query_head_start, int query_heads, int gqa_group_size, int group_heads) noexcept
+{
+    if (query_heads <= 0) return 0;
+    const int sub = qsaKvSubgroupCount(gqa_group_size, group_heads);
+    const int first = (query_head_start / gqa_group_size) * sub + (query_head_start % gqa_group_size) / group_heads;
+    const int last_head = query_head_start + query_heads - 1;
+    const int last = (last_head / gqa_group_size) * sub + (last_head % gqa_group_size) / group_heads;
+    return last - first + 1;
+}
 
 /** @brief Immutable captured preparation programs, selected only by admitted row capacity. */
 enum class QwenSparsePreparationProgram : std::uint8_t

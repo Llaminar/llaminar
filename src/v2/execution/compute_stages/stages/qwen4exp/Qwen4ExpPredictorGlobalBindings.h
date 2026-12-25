@@ -79,11 +79,24 @@ public:
     {
         const auto &id=selected.identity;const auto &main=target.identity;
         const bool embedding=role==WeightRole::Embedding;
+        const bool floating_embedding = embedding &&
+            (selected.native_type == TensorType::FP32 ||
+             selected.native_type == TensorType::FP16 ||
+             selected.native_type == TensorType::BF16);
         // A CPU embedding owns either its original native source or its committed
         // CPUResidentTensor owner (never a GPU PreparedEmbedding handle or packed GEMM).
         const bool native_cpu_embedding = embedding && device.is_cpu() &&
             (!selected.prepared ||
              (selected.prepared->kind == PreparedWeightKind::CPUResidentTensor &&
+              selected.prepared->model_id == id.model_id &&
+              selected.prepared->binding_id == selected.binding_id &&
+              selected.prepared->device == device));
+        // Native floating (FP32/FP16/BF16) GPU embeddings execute directly from
+        // their resident GPU TensorBase storage without a PreparedEmbeddingHandle
+        // (matching WeightManagerPreloadAndShard and EmbeddingStage::bufferContract).
+        const bool native_gpu_floating_embedding = floating_embedding && device.is_gpu() &&
+            (!selected.prepared ||
+             (selected.prepared->kind == PreparedWeightKind::PreparedEmbedding &&
               selected.prepared->model_id == id.model_id &&
               selected.prepared->binding_id == selected.binding_id &&
               selected.prepared->device == device));
@@ -98,7 +111,7 @@ public:
             main.layer!=-1 || main.role!=role || id.layer!=-1 || id.role!=role ||
             main.canonical_name!=(embedding?"token_embd.weight":"output.weight") || id.canonical_name!=main.canonical_name ||
             !main.model_id.value || !main.logical_id || id.model_id!=main.model_id || id.logical_id!=main.logical_id ||
-            !selected.binding_id || (!native_cpu_embedding && !prepared_identity_valid) ||
+            !selected.binding_id || (!native_cpu_embedding && !native_gpu_floating_embedding && !prepared_identity_valid) ||
             selected.native_type!=target.native_type || selected.shape.size()!=2 ||
             selected.shape[0]!=static_cast<size_t>(rows) || selected.shape[1]!=static_cast<size_t>(hidden))
             throw std::invalid_argument("Dense0 globals must preserve exact target source/native/prepared vocabulary identity");

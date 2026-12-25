@@ -137,3 +137,51 @@ TEST(PredictorGlobalBindingsNativeCPU, DraftStillRequiresItsOriginalPreparedTerm
     EXPECT_EQ(f.store.size(), 0);
     EXPECT_FALSE(f.embedding.prepared.has_value());
 }
+
+TEST(PredictorGlobalBindingsNativeCPU, NativeFloatingGPUEmbeddingAdmitsExactSliceWithoutPreparedHandle)
+{
+    for (const auto device : {DeviceId::cuda(0), DeviceId(DeviceType::ROCm, 0)})
+    {
+        GraphConfig config;
+        config.vocab_size = 8;
+        config.d_model = 32;
+        WeightBinding embedding;
+        embedding.binding_id = 91;
+        embedding.identity = {{7}, 31, 40, "token_embd.weight", WeightRole::Embedding};
+        embedding.slice = {.source_rows=8, .source_cols=32, .row_count=8, .col_count=32};
+        embedding.residency.home_device = device;
+        embedding.residency.resident_device = device;
+        embedding.residency.host_policy = WeightHostPolicy::RequiredUntilGraphMaterialized;
+        embedding.tensor_owner = std::make_shared<BF16Tensor>(
+            std::vector<size_t>{8, 32}, std::vector<uint16_t>(8 * 32, 0));
+        embedding.tensor = embedding.tensor_owner.get();
+        embedding.immutable = true;
+        // WeightManager assigns expected_prepared_kind=PreparedEmbedding on GPU embeddings even
+        // when floating tables bypass PreparedWeightStore::prepareEmbedding.
+        embedding.prepared = PreparedWeightRef{{7}, 91, PreparedWeightKind::PreparedEmbedding, device};
+
+        ModelWeightBindings primary, replicated;
+        primary.embedding_table = &embedding;
+        PreparedWeightStore store{ModelContextId{7}};
+
+        const auto admitted = Qwen4ExpPredictorGlobalBindings::fromFrozen(
+            config, primary, replicated, store, device, Qwen4ExpPredictorInvocation::ShiftedPrefill);
+        EXPECT_EQ(&admitted.embedding(), &embedding);
+        EXPECT_EQ(admitted.embeddingOffset(), 0);
+        EXPECT_EQ(admitted.embeddingRows(), 8);
+        EXPECT_EQ(admitted.vocabulary(), 8);
+        EXPECT_FALSE(admitted.reconstructEmbedding());
+        EXPECT_EQ(store.size(), 0);
+
+        // Wrong device or corrupted vocabulary slice must still be rejected.
+        embedding.residency.resident_device = DeviceId::cpu();
+        EXPECT_THROW((void)Qwen4ExpPredictorGlobalBindings::fromFrozen(
+            config, primary, replicated, store, device, Qwen4ExpPredictorInvocation::ShiftedPrefill),
+            std::invalid_argument);
+        embedding.residency.resident_device = device;
+        embedding.slice.row_count = 7;
+        EXPECT_THROW((void)Qwen4ExpPredictorGlobalBindings::fromFrozen(
+            config, primary, replicated, store, device, Qwen4ExpPredictorInvocation::ShiftedPrefill),
+            std::invalid_argument);
+    }
+}

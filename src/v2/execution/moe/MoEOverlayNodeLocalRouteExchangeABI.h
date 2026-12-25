@@ -59,8 +59,23 @@ namespace llaminar2
      */
     inline constexpr std::uint64_t kMoENodeLocalSlotEpochWideBit = (std::uint64_t{1} << 63u);
     inline constexpr std::uint64_t kMoENodeLocalSlotEpochFoldedZeroBit = (std::uint64_t{1} << 62u);
+    /**
+     * @brief Bit 61: ContinuationCohort prefill (`M > 16`) peer row (`route_payload` and, when
+     *        present, `shared_payload`) is packed as contiguous `FP16` (`2 B/elem`, 2x less PCIe
+     *        traffic) matching FP16 TP allreduce/broadcast transport. Decode/MTP (`M <= 16`) and
+     *        `--tp-allreduce-precision fp32` never set this bit and stay strictly FP32 (`0-ULP`).
+     */
+    inline constexpr std::uint64_t kMoENodeLocalSlotEpochFP16Bit = (std::uint64_t{1} << 61u);
+    /**
+     * @brief Bit 60: ContinuationCohort prefill (`M > 16`) peer row in `route_payload` already
+     *        fuses `routed_p + gate(row) * shared_p` in contiguous FP16 (`2 B/elem`, 4x less PCIe
+     *        traffic vs FP32 separate payloads), eliminating `shared_payload` writes/reads on
+     *        peers and root. Never set for decode/MTP (`M <= 16`) or `--tp-allreduce-precision fp32`.
+     */
+    inline constexpr std::uint64_t kMoENodeLocalSlotEpochCombinedFP16Bit = (std::uint64_t{1} << 60u);
     inline constexpr std::uint64_t kMoENodeLocalSlotEpochFlagsMask =
-        kMoENodeLocalSlotEpochWideBit | kMoENodeLocalSlotEpochFoldedZeroBit;
+        kMoENodeLocalSlotEpochWideBit | kMoENodeLocalSlotEpochFoldedZeroBit |
+        kMoENodeLocalSlotEpochFP16Bit | kMoENodeLocalSlotEpochCombinedFP16Bit;
 
     /** Device-visible semantic state of one producer-to-root lane. */
     enum class MoENodeLocalRouteExchangeState : std::uint32_t

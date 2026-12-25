@@ -107,8 +107,11 @@ TEST(CPUJointSerialGeometry, IncompleteForeignAndDifferentSerialGeometryRejectBe
  EXPECT_THROW((void)CPUJointExpertRouteStorageLayout::checkedSerialCohort(layers,{512,2560,640},serialMembers(2)),std::invalid_argument);
  layers=serialActualClasses();layers[1]=serialSourceLayer(1,"Q4_K","Q8_0",512);
  EXPECT_THROW((void)CPUJointExpertRouteStorageLayout::checkedSerialCohort(layers,{512,2560,640},serialMembers(2)),std::invalid_argument);
- const std::array mixed{serialSourceLayer(0,"Q4_K","Q5_1",768),serialSourceLayer(1,"Q4_K","Q4_K",768)};
- EXPECT_THROW((void)CPUJointExpertRouteStorageLayout::checkedSerialCohort(mixed,{512,2560,768},serialMembers(2)),std::invalid_argument);
+ const MoEOverlayLayerWeightManifest fp32_down{.layer_idx=0,.projections={{{ExpertTierWeightProjection::Gate,512,2560,serialSourceFormat("Q4_K")},
+  {ExpertTierWeightProjection::Up,512,2560,serialSourceFormat("Q4_K")},
+  {ExpertTierWeightProjection::Down,2560,512,ExpertWeightFormat::floating(TensorType::FP32)}}}};
+ const std::array mixed{fp32_down,serialSourceLayer(1,"Q4_K","Q4_K",512)};
+ EXPECT_THROW((void)CPUJointExpertRouteStorageLayout::checkedSerialCohort(mixed,{512,2560,512},serialMembers(3)),std::invalid_argument);
  auto members=serialMembers(4);members[3].address=GlobalDeviceAddress::cpu(0);
  EXPECT_THROW((void)CPUJointExpertRouteStorageLayout::checkedSerialCohort(serialActualClasses(),{512,2560,640},members),std::invalid_argument);
 }

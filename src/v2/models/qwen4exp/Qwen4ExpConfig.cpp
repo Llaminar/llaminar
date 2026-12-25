@@ -97,43 +97,50 @@ namespace llaminar2
         if (model.architecture != "qwen4exp")
             reject("general.architecture", "requires qwen4exp, got " + model.architecture);
 
-        activations_.compute = dimension(model, "embedding_length", published::ComputeWidth);
-        hc_.branches = dimension(model, "hyper_connection.count", published::Branches);
-        hc_.gate_rank = dimension(model, "hyper_connection.low_rank", published::GateRank);
+        const uint32_t raw_compute = unsignedValue(model, "qwen4exp.embedding_length");
+        const auto *spec = published::findByComputeWidth(raw_compute);
+        if (!spec)
+            reject("qwen4exp.embedding_length",
+                   "published qwen4exp geometry requires 2048 or 2560, got " + std::to_string(raw_compute));
+
+        activations_.compute = raw_compute;
+        hc_.branches = dimension(model, "hyper_connection.count", spec->branches);
+        hc_.gate_rank = dimension(model, "hyper_connection.low_rank", spec->gate_rank);
         // Only HC branches widen the residual. Attention, experts and LM head
         // retain compute width even at the predictor and pipeline boundaries.
         activations_.trunk = activations_.compute * hc_.branches;
         activations_.terminal_head = activations_.compute;
-        context_length_ = dimension(model, "context_length", 262144);
+        context_length_ = dimension(model, "context_length", spec->context_length);
         const uint32_t total_layers = unsignedValue(model, "qwen4exp.block_count");
         predictor_layers_ = model.hasMetadata("qwen4exp.nextn_predict_layers")
             ? unsignedValue(model, "qwen4exp.nextn_predict_layers") : 0;
-        if (predictor_layers_ > 1 || total_layers != published::MainLayers + predictor_layers_)
-            reject("qwen4exp.block_count", "requires 48 main blocks and zero or one exported nextn block");
+        if (predictor_layers_ > 1 || total_layers != spec->main_layers + predictor_layers_)
+            reject("qwen4exp.block_count", "requires " + std::to_string(spec->main_layers) +
+                   " main blocks and zero or one exported nextn block");
         main_layers_ = total_layers - predictor_layers_;
-        const uint32_t attention_interval = dimension(model, "full_attention_interval", published::AttentionInterval);
+        const uint32_t attention_interval = dimension(model, "full_attention_interval", spec->attention_interval);
 
         gdn_ = {
-            .key_heads = dimension(model, "ssm.group_count", 16),
-            .value_heads = dimension(model, "ssm.time_step_rank", 48),
-            .head_dimension = dimension(model, "ssm.state_size", 128),
-            .value_width = dimension(model, "ssm.inner_size", 6144),
-            .convolution_kernel = dimension(model, "ssm.conv_kernel", 4)};
-        qsa_.query_heads = dimension(model, "attention.head_count", published::QueryHeads);
-        qsa_.kv_heads = dimension(model, "attention.head_count_kv", published::KVHeads);
-        qsa_.head_dimension = dimension(model, "attention.key_length", published::HeadDimension);
+            .key_heads = dimension(model, "ssm.group_count", spec->ssm_key_heads),
+            .value_heads = dimension(model, "ssm.time_step_rank", spec->ssm_value_heads),
+            .head_dimension = dimension(model, "ssm.state_size", spec->ssm_head_dim),
+            .value_width = dimension(model, "ssm.inner_size", spec->ssm_value_width),
+            .convolution_kernel = dimension(model, "ssm.conv_kernel", spec->ssm_conv_kernel)};
+        qsa_.query_heads = dimension(model, "attention.head_count", spec->query_heads);
+        qsa_.kv_heads = dimension(model, "attention.head_count_kv", spec->kv_heads);
+        qsa_.head_dimension = dimension(model, "attention.key_length", spec->head_dim);
         dimension(model, "attention.value_length", qsa_.head_dimension);
-        qsa_.rotary_dimension = dimension(model, "rope.dimension_count", 64);
-        qsa_.indexer_query_heads = dimension(model, "attention.indexer.head_count", published::IndexerQueryHeads);
-        qsa_.indexer_dimension = dimension(model, "attention.indexer.key_length", published::IndexerDimension);
+        qsa_.rotary_dimension = dimension(model, "rope.dimension_count", spec->rotary_dim);
+        qsa_.indexer_query_heads = dimension(model, "attention.indexer.head_count", spec->indexer_query_heads);
+        qsa_.indexer_dimension = dimension(model, "attention.indexer.key_length", spec->indexer_dim);
         // The converter splits indexer Q/K: K has exactly one head, proved by
         // the actual projection shape below (there is no GGUF KV-head key).
-        qsa_.indexer_key_heads = published::IndexerKeyHeads;
-        qsa_.selected_token_budget = dimension(model, "attention.indexer.top_k", published::SelectedTokenBudget);
+        qsa_.indexer_key_heads = spec->indexer_key_heads;
+        qsa_.selected_token_budget = dimension(model, "attention.indexer.top_k", spec->selected_token_budget);
         const auto ratios = integers(model, "attention.compress_ratios");
         if (ratios.size() != total_layers)
             reject("qwen4exp.attention.compress_ratios", "requires one entry per main/predictor block");
-        qsa_.compression_ratio = published::CompressionRatio;
+        qsa_.compression_ratio = spec->compression_ratio;
         qsa_.selected_complete_blocks = qsa_.selected_token_budget / qsa_.compression_ratio;
         qsa_.maximum_selected_tokens = qsa_.selected_token_budget + qsa_.compression_ratio - 1;
         const auto recurrent = model.metadata.find("qwen4exp.attention.recurrent_layers");
@@ -172,20 +179,20 @@ namespace llaminar2
             }
         }
         experts_ = {
-            .count = dimension(model, "expert_count", 512),
-            .selected = dimension(model, "expert_used_count", 10),
-            .intermediate = dimension(model, "expert_feed_forward_length", 640),
-            .shared_intermediate = dimension(model, "expert_shared_feed_forward_length", 640)};
+            .count = dimension(model, "expert_count", spec->expert_count),
+            .selected = dimension(model, "expert_used_count", spec->expert_used_count),
+            .intermediate = dimension(model, "expert_feed_forward_length", spec->expert_intermediate),
+            .shared_intermediate = dimension(model, "expert_shared_feed_forward_length", spec->expert_shared_intermediate)};
 
         const auto layers = integers(model, "ple.layers");
-        if (layers != std::vector<uint64_t>{published::PLELayer})
+        if (layers != std::vector<uint64_t>{spec->ple_layer})
             reject("qwen4exp.ple.layers", "requires zero-based decoder layer 1");
         ple_.decoder_layer = static_cast<uint32_t>(layers.front());
-        ple_.maximum_order = dimension(model, "ple.ngram_size", published::NgramOrder);
-        ple_.heads_per_order = dimension(model, "ple.heads_per_ngram", published::HeadsPerOrder);
+        ple_.maximum_order = dimension(model, "ple.ngram_size", spec->ngram_order);
+        ple_.heads_per_order = dimension(model, "ple.heads_per_ngram", spec->heads_per_order);
         ple_.heads = (ple_.maximum_order - 1) * ple_.heads_per_order;
-        ple_.row_elements = dimension(model, "embedding_length_per_layer_input", published::RowElements);
-        ple_.convolution_kernel = dimension(model, "ple.conv_kernel", published::PLEKernel);
+        ple_.row_elements = dimension(model, "embedding_length_per_layer_input", spec->ple_row_elements);
+        ple_.convolution_kernel = dimension(model, "ple.conv_kernel", spec->ple_kernel);
         // Qwen4 PLE dilates by maximum ngram order; this is operator semantics,
         // not a configurable GGUF field or GDN's kernel-minus-one history.
         ple_.convolution_dilation = ple_.maximum_order;
@@ -204,7 +211,8 @@ namespace llaminar2
         const auto *table = model.findTensor("per_layer_token_embd.weight");
         if (!table || table->dimensions.size() != 2 || table->dimensions[1] != ple_.row_elements ||
             table->dimensions[0] == 0)
-            reject("per_layer_token_embd.weight", "requires canonical [rows,160] table directory entry");
+            reject("per_layer_token_embd.weight", "requires canonical [rows," +
+                   std::to_string(ple_.row_elements) + "] table directory entry");
         uint64_t previous_end = 0;
         for (uint32_t head = 0; head < ple_.heads; ++head)
         {
@@ -216,19 +224,20 @@ namespace llaminar2
             previous_end = offset + count;
         }
         // Use the source tensor's true format; a Q4_K filename says nothing
-        // about the 160-element rows (the published exports use IQ4_NL).
+        // about the PLE rows (published exports use IQ4_NL, Q5_1, Q8_0, BF16, etc.).
         (void)ggufToTensorType(table->type);
         const size_t block = table->isQuantized() ? table->getBlockSize() : 1;
         const size_t bytes = table->getTypeSize();
         if (block == 0 || bytes == 0 || ple_.row_elements % block != 0)
-            reject(table->name, "source format cannot represent independently addressable 160-element rows");
+            reject(table->name, "source format cannot represent independently addressable " +
+                   std::to_string(ple_.row_elements) + "-element rows");
         ple_.row_bytes = ple_.row_elements / block * bytes;
         if (table->dimensions[0] > std::numeric_limits<uint64_t>::max() / ple_.row_bytes ||
             table->size_bytes != table->dimensions[0] * ple_.row_bytes)
             reject(table->name, "source extent disagrees with native row block geometry");
         ple_.table = *table;
 
-        vocabulary_size_ = 248320;
+        vocabulary_size_ = spec->vocab_size;
         tensor(model, "token_embd.weight", {vocabulary_size_, activations_.compute});
         tensor(model, "output.weight", {vocabulary_size_, activations_.terminal_head});
         if (model.hasMetadata("qwen4exp.vocab_size"))

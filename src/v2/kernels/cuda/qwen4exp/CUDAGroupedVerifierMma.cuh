@@ -423,8 +423,9 @@ namespace llaminar2::cuda::grouped_verifier
             {
                 const uint32_t idx = ((pkt.indices[g >> 2] >> (8 * (g & 3))) & 0xffu) |
                                      (((pkt.high_indices >> g) & 1u) << 8);
+                const uint32_t gval = smem_iq2_lut ? smem_iq2_lut[idx] : __ldg(d_iq3s_grid + idx);
                 w_words[g] = static_cast<int32_t>(
-                    verifier_iq3_apply_signs(__ldg(d_iq3s_grid + idx), (pkt.signs >> (4 * g)) & 0xfu));
+                    verifier_iq3_apply_signs(gval, (pkt.signs >> (4 * g)) & 0xfu));
             }
         }
         else if constexpr (CodebookId == 12)
@@ -1232,7 +1233,7 @@ namespace llaminar2::cuda::grouped_verifier
                                 {
                                     code = (aux_cur >> 8) & 0xffu;
                                 }
-                                const uint32_t sb_blk = b >> 3;
+                                const uint32_t sb_blk = (b + meta_planes.superblock_phase) >> 3;
                                 if (sb_blk != cached_sb_blk)
                                 {
                                     cached_sb_blk = sb_blk;
@@ -1896,7 +1897,7 @@ namespace llaminar2::cuda::grouped_verifier
                                     const uint32_t low = v_cur.y & 0x7f7f7f7fu;
                                     uint32_t pp = low ^ (low >> 4); pp ^= (pp >> 2); pp ^= (pp >> 1);
                                     q_w1 = low | ((pp & 0x01010101u) << 7);
-                                    const uint32_t sb_blk = b >> 3;
+                                    const uint32_t sb_blk = (b + meta_planes.superblock_phase) >> 3;
                                     if (sb_blk != cached_sb_blk)
                                     {
                                         cached_sb_blk = sb_blk;
@@ -4185,7 +4186,9 @@ namespace llaminar2::cuda::grouped_verifier
         int cta_id,
         int num_ctas,
         float *__restrict__ tmp2 = nullptr,
-        unsigned hd_slots2 = 0u)
+        unsigned hd_slots2 = 0u,
+        float *__restrict__ tmp3 = nullptr,
+        unsigned hd_slots3 = 0u)
     {
         const unsigned hd_kb = static_cast<unsigned>(hc_down.k_partitions);
         const bool use_hd16 = (!Compat) && (live_rows >= 2) &&
@@ -4216,7 +4219,7 @@ namespace llaminar2::cuda::grouped_verifier
                 hc_down, live_rows, norm_codes, norm_scales,
                 hd_slots0, tmp0, tmp1, hd_slots1,
                 cta_id, hd_ctas, tmp2, hd_slots2,
-                Compat ? nullptr : &sh);
+                Compat ? nullptr : &sh, tmp3, hd_slots3);
         }
 
         const bool run_inj = overlap_inj

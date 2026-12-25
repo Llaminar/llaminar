@@ -275,6 +275,39 @@ namespace llaminar2::cpu::native_quantised
     }
 
     /**
+     * @brief Compile-time-specialized variant of @ref accumulateSingleScaleBlockAVX512.
+     *
+     * Hoists the GPU-aligned vs BackendNative branch out of inner K-block loops so
+     * BackendNative paths avoid per-block inline-asm scheduling barriers while staying
+     * bit-identical to @ref accumulateSingleScaleBlockAVX512.
+     */
+    template <bool GPUAligned>
+#if defined(__GNUC__) || defined(__clang__)
+    [[gnu::always_inline]]
+#endif
+    inline __m512 accumulateSingleScaleBlockAVX512Static(
+        __m512 accumulator,
+        __m512i dot,
+        __m512 weight_scale,
+        float activation_scale) noexcept
+    {
+        if constexpr (GPUAligned)
+        {
+            return accumulateSingleScaleBlockAVX512(
+                accumulator, dot, weight_scale, activation_scale,
+                CPUProjectionNumericalPolicy::GPUAlignedExpert);
+        }
+        else
+        {
+            const __m512 activation = _mm512_set1_ps(activation_scale);
+            const __m512 dot_fp32 = _mm512_cvtepi32_ps(dot);
+            const __m512 combined_scale =
+                _mm512_mul_ps(activation, weight_scale);
+            return _mm512_fmadd_ps(dot_fp32, combined_scale, accumulator);
+        }
+    }
+
+    /**
      * @brief Append one asymmetric 32-value block to sixteen AVX-512 lanes.
      * @param accumulator Running FP32 output lanes.
      * @param dot Exact signed INT32 dot products.

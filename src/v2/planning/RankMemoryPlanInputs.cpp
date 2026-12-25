@@ -722,10 +722,18 @@ namespace llaminar2
         else
         {
             DeviceId device = DeviceAddressAdapter::toDeviceId(request.plan.primary_device);
-            device_configs.push_back(makeConfigForDevice(
+            auto cfg = makeConfigForDevice(
                 device,
                 request.plan.weight_shard.shard_index,
-                request.plan.weight_shard.total_shards));
+                request.plan.weight_shard.total_shards);
+            if (device.is_cuda() && profile.flash_next.has_value() &&
+                cfg.total_shards == 1 && !request.plan.usesLocalTP() &&
+                !request.plan.usesLocalPP() && !request.plan.usesGlobalTP() &&
+                !request.plan.usesPipelineParallel())
+            {
+                cfg.cuda_qfn_persistent_megakernels = true;
+            }
+            device_configs.push_back(std::move(cfg));
         }
 
         if (request.captured_prefill_buckets)

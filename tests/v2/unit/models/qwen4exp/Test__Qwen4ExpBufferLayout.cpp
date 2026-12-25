@@ -645,4 +645,51 @@ TEST(Qwen4ExpBufferLayout, PublishedFlashNextRejectsForeignPreparedWidths)
             std::invalid_argument);
     }
 }
+
+/** @test Qwen4-35B-A3B resolves exact H=2048/trunk=8192/rank=256/10-QSA/PLE-128 arena geometry. */
+TEST(Qwen4ExpBufferLayout, Qwen4_35B_A3BResolvesExactArenaAndMemoryProfileGeometry)
+{
+    const auto directory = qwen4_35bMetadataFixture(true);
+    const auto profile = ModelMemoryProfile::fromGGUF(directory);
+    EXPECT_EQ(profile.d_model, 2048);
+    EXPECT_EQ(profile.n_layers, 40);
+    EXPECT_EQ(profile.mainLayerCount(), 40);
+    EXPECT_EQ(profile.totalLayerCount(), 41);
+    EXPECT_EQ(profile.mtp_layer_count, 1);
+    ASSERT_TRUE(profile.flash_next);
+    EXPECT_EQ(profile.flash_next->residual_width, 8192u);
+    EXPECT_EQ(profile.flash_next->residual_gate_rank, 256u);
+    EXPECT_EQ(profile.flash_next->ple_row_elements, 128u);
+    EXPECT_EQ(profile.flash_next->ple_table_row_bytes, 72u);
+    ASSERT_TRUE(profile.flash_next_predictor);
+    EXPECT_EQ(profile.flash_next_predictor->source_layer, 40u);
+    EXPECT_EQ(profile.flash_next_predictor->source, Qwen4ExpPredictorSource::Inline);
+    const auto wire = profile.serialize();
+    const auto roundtrip = ModelMemoryProfile::deserialize(wire.data(), wire.size());
+    EXPECT_EQ(roundtrip.d_model, 2048);
+    EXPECT_EQ(roundtrip.n_layers, 40);
+    EXPECT_EQ(roundtrip.flash_next, profile.flash_next);
+    EXPECT_EQ(roundtrip.flash_next_predictor, profile.flash_next_predictor);
+
+    for (const auto device : {DeviceId::cpu(), DeviceId::cuda(0), DeviceId::rocm(0)})
+    {
+        GraphConfig config;
+        config.default_device = device;
+        config.max_seq_len = 4096;
+        config.max_activation_rows = 512;
+        config.max_request_count = 1;
+        Qwen4ExpGraphConfigBuilder::populateFromDirectory(directory, config);
+        config.local_n_heads = config.n_heads;
+        admitQwen4ExpTestTable(config);
+        GraphResolverConfig resolver;
+        resolver.seq_len = 512;
+        resolver.d_model = 2048;
+        resolver.local_n_heads = 16;
+        applyQwen4ExpBufferGeometry(resolver, config);
+        EXPECT_EQ(resolver.custom_formulas.at("qfn_trunk"), 8192u);
+        EXPECT_EQ(resolver.custom_formulas.at("qfn_hc_rank"), 256u);
+        EXPECT_EQ(resolver.custom_formulas.at("qfn_qsa_layers"), 10u);
+        EXPECT_EQ(resolver.custom_formulas.at("qfn_native_words"), 288u); // 16 * 72 / 4
+    }
+}
 } // namespace llaminar2::test

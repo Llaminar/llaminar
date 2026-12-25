@@ -198,7 +198,20 @@ TEST(ROCmRetainedPrefillCodebookDispatch, IsolatesUnseenCustomMixInExplicitCompa
     EXPECT_TRUE(isPrefillHCFFNCompatShard(
         selectPrefillHCFFNCodebookShard(19, 19, 19, 19, 19, bit64(19), bit64(19), /*hc_injection_quantised=*/true)));
     EXPECT_TRUE(isPrefillHCFFNCompatShard(
-        selectPrefillHCFFNCodebookShard(19, 19, 19, 19, 19, bit64(19), bit64(19), /*hc_injection_quantised=*/true, false, 19, /*hc_injection_cb=*/8)));
+        selectPrefillHCFFNCodebookShard(19, 19, 19, 19, 19, bit64(19), bit64(19), /*hc_injection_quantised=*/true, false, 19, /*hc_injection_cb=*/12)));
+    // Flex Q4_K/Q5_K/Q6_K/Q8_0 HC/Shared + asymmetric routed pairs resolve cleanly without GeneralCompat
+    EXPECT_EQ(
+        selectPrefillHCFFNCodebookShard(19, 19, 19, 19, 19, bit64(19), bit64(19), /*hc_injection_quantised=*/true, false, 19, /*hc_injection_cb=*/8),
+        PrefillHCFFNCodebookShard::ShardFlexQ58);
+    EXPECT_EQ(
+        selectPrefillHCFFNCodebookShard(19, 5, 5, 5, 5, bit64(16), bit64(15)),
+        PrefillHCFFNCodebookShard::ShardFlexIQ12);
+    EXPECT_EQ(
+        selectPrefillHCFFNCodebookShard(19, 8, 8, 8, 8, bit64(11), bit64(24)),
+        PrefillHCFFNCodebookShard::ShardFlexIQ23);
+    EXPECT_EQ(
+        selectPrefillHCFFNCodebookShard(19, 5, 7, 7, 7, bit64(24), bit64(5)),
+        PrefillHCFFNCodebookShard::ShardFlexQ4);
     // Specialized inline Q8_0 (19) and IQ4_NL (4) HC injection dispatch without GeneralCompat
     EXPECT_EQ(
         selectPrefillHCFFNCodebookShard(19, 19, 19, 19, 19, bit64(19), bit64(19), /*hc_injection_quantised=*/true, false, 19, /*hc_injection_cb=*/19),
@@ -209,14 +222,18 @@ TEST(ROCmRetainedPrefillCodebookDispatch, IsolatesUnseenCustomMixInExplicitCompa
     EXPECT_TRUE(isPrefillHCFFNCompatShard(
         selectPrefillHCFFNCodebookShard(19, 19, 19, 19, 19, bit64(19), bit64(19), false, /*router_quantised=*/true, /*router_cb=*/8)));
 
-    // GDN unseen combinations resolve cleanly to GeneralCompat
+    // GDN mixed {Q4_K, Q5_K, Q6_K, Q8_0} resolves to MixQ4568; unseen combinations resolve to GeneralCompat
+    EXPECT_EQ(selectPrefillGDNCodebookMode(19, 5, 5, 5, 8), PrefillGDNCodebookMode::MixQ4568);
+    EXPECT_EQ(selectPrefillGDNCodebookMode(19, 19, 8, 7, 19), PrefillGDNCodebookMode::MixQ4568);
     EXPECT_TRUE(isPrefillGDNCompatCodebookMode(selectPrefillGDNCodebookMode(19, 19, 4, 4, 19)));
-    EXPECT_TRUE(isPrefillGDNCompatCodebookMode(selectPrefillGDNCodebookMode(19, 19, 8, 7, 19)));
+    EXPECT_TRUE(isPrefillGDNCompatCodebookMode(selectPrefillGDNCodebookMode(19, 19, 12, 12, 19)));
     EXPECT_TRUE(isPrefillGDNCompatCodebookMode(selectPrefillGDNCodebookMode(19, 19, 19, 19, 19, /*common_fast_ok=*/false)));
 
-    // QSA unseen combinations resolve cleanly to GeneralCompat
+    // QSA mixed {Q4_K, Q5_K, Q6_K, Q8_0} resolves to MixQ4568; unseen combinations resolve to GeneralCompat
+    EXPECT_EQ(selectPrefillQSAPreCodebookMode(19, 5, 7, 7, 7), PrefillQSAPreCodebookMode::MixQ4568);
+    EXPECT_EQ(selectPrefillQSAPreCodebookMode(19, 19, 8, 19, 19), PrefillQSAPreCodebookMode::MixQ4568);
     EXPECT_TRUE(isPrefillQSAPreCompatCodebookMode(selectPrefillQSAPreCodebookMode(19, 19, 12, 12, 12)));
-    EXPECT_TRUE(isPrefillQSAPreCompatCodebookMode(selectPrefillQSAPreCodebookMode(19, 19, 8, 19, 19)));
+    EXPECT_TRUE(isPrefillQSAPreCompatCodebookMode(selectPrefillQSAPreCodebookMode(19, 19, 4, 19, 19)));
     EXPECT_TRUE(isPrefillQSAPreCompatCodebookMode(
         selectPrefillQSAPreCodebookMode(19, 19, 19, 19, 19, /*key_fast_ok=*/true, /*query_fast_ok=*/true, /*inj_fast_ok=*/false)));
     EXPECT_TRUE(isPrefillQSAPostCompatCodebookMode(selectPrefillQSAPostCodebookMode(4)));

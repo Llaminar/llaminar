@@ -286,7 +286,7 @@ def release_navigation(prefix: str) -> list[dict[str, str]]:
 
 
 def load_rc_qfn_evidence(repository: str, metadata: dict, assets: Path) -> PublishedEvidence:
-    """Authenticate an archived Xeon QFN RC-promoted release (current 3-lane or legacy 2-lane)."""
+    """Authenticate an archived Xeon RC-promoted release (current 7-lane or legacy 3/2-lane)."""
     certificate = read_json(assets / "rc-certificate.json")
     source = read_json(assets / "release-source.json")
     triad = read_json(assets / "images.json")

@@ -1218,10 +1218,12 @@ namespace llaminar2
         stage_params.shard_argmax_participants =
             (!apply_penalties && !retain_first_transaction_draft_diagnostics &&
              row == 0 && shouldUseCompactMTPDraftShardArgmax())
-                ? graph_builder_->config().tp_ctx->degree()
+                ? (graph_builder_->config().tp_ctx
+                       ? graph_builder_->config().tp_ctx->degree()
+                       : 1)
                 : 0;
         stage_params.shard_argmax_pair_stride =
-            (stage_params.shard_argmax_participants >= 2 && state_.device_id.is_cuda()) ? 4 : 2;
+            (stage_params.shard_argmax_participants >= 1 && state_.device_id.is_cuda()) ? 4 : 2;
         if (row == 0 && device_generation_storage_.validFor(1) &&
             device_generation_storage_.control_device != nullptr)
         {

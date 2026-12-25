@@ -206,14 +206,16 @@ namespace
         return exportVerifierOperand(eng, n, policy_n, k, allow_floating, slice, tmp, two_term_kb1);
     }
 
-    bool tryExtractInlineROCmPeerPushP4Small2560(
+    bool tryExtractInlineROCmPeerPushP4Small(
         const TPAllreduceStage *ar,
         DeviceId dev,
         const TensorBase *expected_tensor,
+        std::size_t expected_elems,
         PeerPushBinding &out_binding)
     {
         if (!ar || !dev.is_rocm() || !expected_tensor ||
-            expected_tensor->native_type() != TensorType::FP32)
+            expected_tensor->native_type() != TensorType::FP32 ||
+            (expected_elems != 2560u && expected_elems != 2048u))
             return false;
         const auto &p = ar->params();
         if (p.device_id != dev || p.tensor != expected_tensor)
@@ -222,7 +224,7 @@ namespace
             p.live_rows.has_value() || p.request_rows.has_value())
             return false;
         const std::size_t effective = (p.count > 0u) ? p.count : expected_tensor->numel();
-        if (effective != 2560u)
+        if (effective != expected_elems)
             return false;
         const std::string requested =
             p.precision.empty() ? debugEnv().allreduce_precision : p.precision;
@@ -243,11 +245,12 @@ namespace
         }
         if (tp_idx < 0 || tp_idx >= 4)
             return false;
+        const std::size_t min_blocks = (expected_elems + 1023u) >> 10u;
         PeerPushBinding pp{};
         if (!local_tp->exportPeerPushBinding(tp_idx, pp) ||
             pp.endpoints == nullptr || pp.abort == nullptr ||
-            pp.layout.participants != 4 || pp.layout.blocks < 3u ||
-            pp.layout.bank_elements < 2560u || pp.rank != tp_idx)
+            pp.layout.participants != 4 || pp.layout.blocks < min_blocks ||
+            pp.layout.bank_elements < expected_elems || pp.rank != tp_idx)
             return false;
         out_binding = pp;
         return true;
@@ -273,6 +276,7 @@ namespace
         std::string previous_write;
         std::string branch_norm;
         std::string down;
+        std::string activation;
         std::string up;
         std::string read;
         std::string injection;
@@ -290,9 +294,10 @@ namespace
         const auto *read_op = read_prim ? std::get_if<Primitive::ResidualRead>(&read_prim->getParams().operation) : nullptr;
         if (!read_op) return false;
 
-        std::string norm_name, up_name, down_name, inj_name;
+        std::string norm_name, up_name, act_name, down_name, inj_name;
         const Primitive *norm_prim = nullptr;
         const GEMMStage *up_stage = nullptr;
+        const Primitive *act_prim = nullptr;
         const GEMMStage *down_stage = nullptr;
         for (const auto &dep : read_node->dependencies)
         {
@@ -322,12 +327,39 @@ namespace
         for (const auto &dep : up_node->dependencies)
         {
             const auto *node = graph.getNode(dep);
-            const auto *gemm = node ? dynamic_cast<const GEMMStage *>(node->stage.get()) : nullptr;
-            if (gemm && gemm->getParams().C == up_stage->getParams().A)
+            if (!node) continue;
+            if (const auto *gemm = dynamic_cast<const GEMMStage *>(node->stage.get());
+                gemm && gemm->getParams().C == up_stage->getParams().A)
             {
-                if (down_stage) return false;
+                if (down_stage || act_prim) return false;
                 down_stage = gemm;
                 down_name = dep;
+            }
+            else if (const auto *prim = dynamic_cast<const Primitive *>(node->stage.get()))
+            {
+                if (const auto *rd = std::get_if<Primitive::ResidualDown>(&prim->getParams().operation);
+                    rd && rd->output.tensor == up_stage->getParams().A)
+                {
+                    if (down_stage || act_prim) return false;
+                    act_prim = prim;
+                    act_name = dep;
+                }
+            }
+        }
+        if (act_prim)
+        {
+            const auto &rd = std::get<Primitive::ResidualDown>(act_prim->getParams().operation);
+            const auto *act_node = graph.getNode(act_name);
+            for (const auto &dep : act_node->dependencies)
+            {
+                const auto *node = graph.getNode(dep);
+                const auto *gemm = node ? dynamic_cast<const GEMMStage *>(node->stage.get()) : nullptr;
+                if (gemm && gemm->getParams().C == rd.input.tensor)
+                {
+                    if (down_stage) return false;
+                    down_stage = gemm;
+                    down_name = dep;
+                }
             }
         }
         if (!down_stage) return false;
@@ -346,7 +378,7 @@ namespace
                 inj_name = name;
             }
         }
-        out = {previous_write, norm_name, down_name, up_name, read_name, inj_name};
+        out = {previous_write, norm_name, down_name, act_name, up_name, read_name, inj_name};
         return true;
     }
 
@@ -365,6 +397,7 @@ namespace
         Qwen4ExpPrimitiveStage::BranchRMSNorm branch_norm;
         std::optional<GEMMStage::Params> injection;
         GEMMStage::Params hc_down;
+        std::optional<Qwen4ExpPrimitiveStage::ResidualDown> hc_activation;
         GEMMStage::Params hc_up;
         Qwen4ExpPrimitiveStage::ResidualRead read;
         FusedQKVGEMMStage::Params qkv;
@@ -380,6 +413,7 @@ namespace
         std::optional<KVCacheAppendStage::Params> kv_append;
         std::optional<GEMMStage::Params> key_proj;
         std::optional<GEMMStage::Params> query_proj;
+        std::optional<QwenSparseAttentionStage::Params> no_ranking_indexer;
     };
 
     class RetainedROCmGroupedVerifierQSAPreStage final
@@ -450,6 +484,12 @@ namespace
                 addOut(decl_.hc_up.hc_residual_down->activated,
                     decl_.hc_up.hc_residual_down->buffer, 0, m * R * sizeof(float));
             }
+            else if (decl_.hc_activation && decl_.hc_activation->output.tensor &&
+                     decl_.hc_activation->output.tensor != decl_.hc_down.C)
+            {
+                addOut(decl_.hc_activation->output.tensor,
+                    decl_.hc_activation->output.buffer, 0, m * R * sizeof(float));
+            }
             addOut(dynamic_cast<TensorBase *>(decl_.hc_up.C), *decl_.hc_up.c_buffer_id, 0, m * 4u * H * sizeof(float));
             addOut(decl_.read.output.tensor, decl_.read.output.buffer, 0, m * H * sizeof(float));
 
@@ -497,6 +537,29 @@ namespace
                         {decl_.replay_stage->replay.buffer, BufferAccess::READ, "INT32", false},
                         {ret.retainedRawKey.buffer, BufferAccess::READ, "FP32", false}}};
                     pub_outputs_[0] = {ret.priorPartial.buffer, BufferAccess::WRITE, "FP32", false};
+                }
+                if (decl_.no_ranking_indexer)
+                {
+                    const auto &idx = std::get<QwenSparseAttentionStage::Indexer>(decl_.no_ranking_indexer->operation);
+                    addIn(idx.priorPartial.tensor, idx.priorPartial.buffer,
+                        idx.priorPartial.byteOffset, 4u * 128u * sizeof(float));
+                    const std::size_t pool_bytes = static_cast<std::size_t>(idx.blockCapacity) * 128u * sizeof(float);
+                    addIn(idx.pooledKeys.tensor, idx.pooledKeys.buffer, idx.pooledKeys.byteOffset, pool_bytes);
+                    addOut(idx.pooledKeys.tensor, idx.pooledKeys.buffer, idx.pooledKeys.byteOffset, pool_bytes);
+                    if (idx.pooledKeysQ8)
+                    {
+                        const std::size_t q8_bytes =
+                            static_cast<std::size_t>(idx.blockCapacity) * sizeof(qwen4exp::QwenSparsePoolQ8Record);
+                        addIn(idx.pooledKeysQ8->tensor, idx.pooledKeysQ8->buffer, idx.pooledKeysQ8->byteOffset, q8_bytes);
+                        addOut(idx.pooledKeysQ8->tensor, idx.pooledKeysQ8->buffer, idx.pooledKeysQ8->byteOffset, q8_bytes);
+                    }
+                    addOut(idx.selected.tensor, idx.selected.buffer, idx.selected.byteOffset,
+                        static_cast<std::size_t>(qwen4exp::QwenSparseSelected) * sizeof(std::int32_t));
+                    addOut(idx.selectedCount.tensor, idx.selectedCount.buffer, idx.selectedCount.byteOffset,
+                        sizeof(std::int32_t));
+                    weights_.push_back(const_cast<TensorBase *>(idx.keyNorm.tensor));
+                    if (idx.cosine) weights_.push_back(const_cast<TensorBase *>(idx.cosine->tensor));
+                    if (idx.sine) weights_.push_back(const_cast<TensorBase *>(idx.sine->tensor));
                 }
             }
 
@@ -665,8 +728,35 @@ namespace
         StageBufferContract bufferContract() const override
         {
             StageBufferContract c;
-            for (const auto &in : inputs_) c.addInput(in.id);
-            for (const auto &out : outputs_) c.addOutput(out.id);
+            auto hasOut = [&](BufferId id) {
+                return std::any_of(outputs_.begin(), outputs_.end(),
+                    [&](const auto &o) { return o.id == id; });
+            };
+            auto hasIn = [&](BufferId id) {
+                return std::any_of(inputs_.begin(), inputs_.end(),
+                    [&](const auto &in) { return in.id == id; });
+            };
+            auto added = [&](const auto &views, BufferId id) {
+                return std::any_of(views.begin(), views.end(),
+                    [&](const auto &v) { return v.id == id; });
+            };
+            for (const auto &in : inputs_)
+            {
+                if (hasOut(in.id))
+                {
+                    if (!added(c.inouts, in.id))
+                        c.addPreallocatedInOut(in.id);
+                }
+                else if (!added(c.inputs, in.id))
+                {
+                    c.addInput(in.id);
+                }
+            }
+            for (const auto &out : outputs_)
+            {
+                if (!hasIn(out.id) && !added(c.outputs, out.id))
+                    c.addOutput(out.id);
+            }
             if (decl_.hc_rows.liveRows)
             {
                 if (const auto *a = std::get_if<Qwen4ExpIntBinding>(&decl_.hc_rows.liveRows->value))
@@ -818,7 +908,7 @@ namespace
                 inv.mtp_mix.concat_out = mix.concat_out ? static_cast<float *>(mix.concat_out->gpu_data_ptr()) : nullptr;
                 inv.mtp_mix.projected_out = static_cast<float *>(mix.projected_out->gpu_data_ptr());
                 auto *efc = resolveEngineFromParams(mix.fc_store, mix.fc_ref, std::nullopt, mix.fc_weight, device());
-                require(exportVerifierOperand(efc, decl_.hidden, decl_.hidden, 2 * decl_.hidden, false, std::nullopt, inv.mtp_mix.fc),
+                require(exportVerifierOperand(efc, decl_.hidden, decl_.hidden, 2 * decl_.hidden, true, std::nullopt, inv.mtp_mix.fc),
                     "RetainedROCmGroupedVerifierQSAPre unsupported MTP InputMix fc operand");
                 inv.hc.has_previous_write = false;
                 inv.hc.trunk_out = inv.mtp_mix.projected_out;
@@ -850,16 +940,21 @@ namespace
             {
                 auto *eng_d = resolveEngineFromParams(decl_.hc_down.prepared_store, decl_.hc_down.prepared_ref, std::nullopt, decl_.hc_down.B, device());
                 auto *eng_u = resolveEngineFromParams(decl_.hc_up.prepared_store, decl_.hc_up.prepared_ref, std::nullopt, decl_.hc_up.B, device());
-                require(exportVerifierOperand(eng_d, decl_.low_rank, decl_.low_rank, 4 * decl_.hidden, false, std::nullopt, inv.hc.hc_down),
+                const bool two_term_up = decl_.hc_up.hc_residual_down.has_value();
+                require(exportVerifierOperand(eng_d, decl_.low_rank, decl_.low_rank, 4 * decl_.hidden, true, std::nullopt, inv.hc.hc_down),
                     "RetainedROCmGroupedVerifierQSAPre unsupported hc_down");
-                require(exportVerifierOperand(eng_u, 4 * decl_.hidden, 4 * decl_.hidden, decl_.low_rank, false, std::nullopt, inv.hc.hc_up, true),
+                require(exportVerifierOperand(eng_u, 4 * decl_.hidden, 4 * decl_.hidden, decl_.low_rank, true, std::nullopt, inv.hc.hc_up, two_term_up),
                     "RetainedROCmGroupedVerifierQSAPre unsupported hc_up");
+                inv.hc.two_term_up = two_term_up &&
+                    (inv.hc.hc_up.encoding == common::WeightEncoding::NativeQuantised);
             }
             inv.hc.raw_down_out = static_cast<float *>(dynamic_cast<TensorBase *>(decl_.hc_down.C)->gpu_data_ptr());
             inv.hc.activated_down_out = output_demand_.contains(FullNativeHCFFNOutputRole::HCActivated)
-                ? ((decl_.hc_up.hc_residual_down && decl_.hc_up.hc_residual_down->activated)
-                       ? static_cast<float *>(decl_.hc_up.hc_residual_down->activated->gpu_data_ptr())
-                       : inv.hc.raw_down_out)
+                ? (decl_.hc_activation
+                       ? static_cast<float *>(decl_.hc_activation->output.tensor->gpu_data_ptr())
+                       : ((decl_.hc_up.hc_residual_down && decl_.hc_up.hc_residual_down->activated)
+                              ? static_cast<float *>(decl_.hc_up.hc_residual_down->activated->gpu_data_ptr())
+                              : inv.hc.raw_down_out))
                 : nullptr;
             inv.hc.read_logits_out = static_cast<float *>(dynamic_cast<TensorBase *>(decl_.hc_up.C)->gpu_data_ptr());
             inv.hc.optional_read_logits_omittable = !output_demand_.contains(FullNativeHCFFNOutputRole::HCUp);
@@ -871,11 +966,11 @@ namespace
                 auto *ek = resolveEngineFromParams(qkv.prepared_store, qkv.prepared_ref_k, qkv.original_output_slice_k, qkv.wk, device());
                 auto *ev = resolveEngineFromParams(qkv.prepared_store, qkv.prepared_ref_v, qkv.original_output_slice_v, qkv.wv, device());
                 require(exportVerifierOperand(eq, qkv.n_q, qkv.original_output_slice_q ? qkv.original_output_slice_q->policyColumns() : qkv.n_q,
-                            decl_.hidden, false, qkv.original_output_slice_q, inv.wq) &&
+                            decl_.hidden, true, qkv.original_output_slice_q, inv.wq) &&
                         exportVerifierOperand(ek, qkv.n_k, qkv.original_output_slice_k ? qkv.original_output_slice_k->policyColumns() : qkv.n_k,
-                            decl_.hidden, false, qkv.original_output_slice_k, inv.wk) &&
+                            decl_.hidden, true, qkv.original_output_slice_k, inv.wk) &&
                         exportVerifierOperand(ev, qkv.n_v, qkv.original_output_slice_v ? qkv.original_output_slice_v->policyColumns() : qkv.n_v,
-                            decl_.hidden, false, qkv.original_output_slice_v, inv.wv),
+                            decl_.hidden, true, qkv.original_output_slice_v, inv.wv),
                     "RetainedROCmGroupedVerifierQSAPre unsupported QKV operands");
             }
 
@@ -919,12 +1014,17 @@ namespace
                         kv_view.keys.token_stride_bytes == kv_view.values.token_stride_bytes &&
                         kv_view.keys.head_stride_bytes == kv_view.values.head_stride_bytes,
                     "RetainedROCmGroupedVerifierQSAPre requires native FP16 or Q8_1 KV cache banks");
-                const auto *ring_head = kva.kv_cache->mutableDeviceRingHeadPtr(kva.layer_idx, kva.seq_idx);
-                const auto *cached_tokens = kva.kv_cache->mutableDeviceCachedTokenCountPtr(kva.layer_idx, kva.seq_idx);
+                int *ring_head = kva.kv_cache->mutableDeviceRingHeadPtr(kva.layer_idx, kva.seq_idx);
+                int *cached_tokens = kva.kv_cache->mutableDeviceCachedTokenCountPtr(kva.layer_idx, kva.seq_idx);
                 require(ring_head && cached_tokens, "RetainedROCmGroupedVerifierQSAPre missing KV ring cursors");
 
                 inv.d_cached_tokens = cached_tokens;
                 inv.d_ring_head = ring_head;
+                if (kva.append_semantics == KVCacheAppendSemantics::Standard)
+                {
+                    inv.d_cached_tokens_mut = cached_tokens;
+                    inv.d_ring_head_mut = ring_head;
+                }
                 if (const auto *pos_in = std::get_if<Qwen4ExpIntInput>(&prep.positionIds))
                 {
                     inv.position_ids_device = resolveLiveRowsPtr(*pos_in, static_cast<const std::int32_t *>(decl_.rope.position_ids_device), device());
@@ -984,6 +1084,45 @@ namespace
                     inv.retained_raw_key_out = static_cast<float *>(ptrAt(ret.retainedRawKey));
                     inv.retained_copied_bytes = static_cast<std::uint64_t *>(ptrAt(ret.copiedBytes));
                     inv.retain_work_counters = ret.terminalCounters ? ret.terminalCounters->native() : qwen4exp::QwenSparseWorkCounterRow{};
+                }
+                if (decl_.no_ranking_indexer)
+                {
+                    const auto &idx = std::get<QwenSparseAttentionStage::Indexer>(decl_.no_ranking_indexer->operation);
+                    inv.has_no_ranking_indexer = true;
+                    inv.no_ranking_indexer = qwen4exp::QwenSparseIndexer{
+                        .replay = inv.replay_out,
+                        .query = nullptr,
+                        .raw_keys = static_cast<const float *>(ptrAt(idx.rawKey)),
+                        .partial_keys = static_cast<const float *>(ptrAt(idx.priorPartial)),
+                        .pooled_keys = static_cast<float *>(ptrAt(idx.pooledKeys)),
+                        .query_norm = nullptr,
+                        .key_norm = weightPtr(idx.keyNorm.tensor),
+                        .cosine = idx.cosine ? weightPtr(idx.cosine->tensor) : nullptr,
+                        .sine = idx.sine ? weightPtr(idx.sine->tensor) : nullptr,
+                        .prepared_query = nullptr,
+                        .scores = nullptr,
+                        .selected = static_cast<std::int32_t *>(ptrAt(idx.selected)),
+                        .selected_count = static_cast<std::int32_t *>(ptrAt(idx.selectedCount)),
+                        .row_capacity = decl_.no_ranking_indexer->rowCapacity,
+                        .token_capacity = decl_.no_ranking_indexer->tokenCapacity,
+                        .block_capacity = idx.blockCapacity,
+                        .position_capacity = idx.positionCapacity,
+                        .rotary_dim = idx.rotaryDim,
+                        .norm_epsilon = idx.epsilon,
+                        .representation = idx.representation,
+                        .rotary_source = idx.rotarySource,
+                        .rope_theta = idx.ropeTheta,
+                        .inverse_frequencies = (idx.rotarySource == qwen4exp::QwenSparseRotarySource::AnalyticTheta)
+                            ? qwen4exp::makeQwenSparsePowerFrequencies(idx.ropeTheta, idx.rotaryDim)
+                            : qwen4exp::QwenSparsePowerFrequencies{},
+                        .transaction_prior = nullptr,
+                        .pool_selection = idx.poolSelection,
+                        .selection_observations = nullptr,
+                        .query_demand = idx.queryDemand,
+                        .pooled_keys_q8 = idx.pooledKeysQ8
+                            ? static_cast<qwen4exp::QwenSparsePoolQ8Record *>(ptrAt(*idx.pooledKeysQ8))
+                            : nullptr,
+                        .query_q8_meta = nullptr};
                 }
             }
             else if (decl_.kv_append)
@@ -1099,6 +1238,7 @@ namespace
             mix(static_cast<uint64_t>(decl_.query_proj.has_value()));
             mix(static_cast<uint64_t>(decl_.snapshot_prior_stage.has_value()));
             mix(static_cast<uint64_t>(decl_.retain_candidates_stage.has_value()));
+            mix(static_cast<uint64_t>(decl_.no_ranking_indexer.has_value()));
             mix(static_cast<uint64_t>(output_demand_.bits()));
             if (admission_)
             {
@@ -1138,6 +1278,9 @@ namespace
             if (decl_.hc_up.hc_residual_down && decl_.hc_up.hc_residual_down->activated)
                 info.addOutput("hc_activated_down", decl_.hc_up.hc_residual_down->activated,
                                static_cast<std::size_t>(decl_.row_capacity), static_cast<std::size_t>(decl_.low_rank));
+            else if (decl_.hc_activation && decl_.hc_activation->output.tensor)
+                info.addOutput("hc_activated_down", decl_.hc_activation->output.tensor,
+                               static_cast<std::size_t>(decl_.row_capacity), static_cast<std::size_t>(decl_.low_rank));
             if (auto *up_t = dynamic_cast<TensorBase *>(decl_.hc_up.C))
                 info.addOutput("hc_read_logits", up_t,
                                static_cast<std::size_t>(decl_.row_capacity), static_cast<std::size_t>(4 * decl_.hidden));
@@ -1170,6 +1313,9 @@ namespace
             if (decl_.hc_up.hc_residual_down && decl_.hc_up.hc_residual_down->activated)
                 addCand(FullNativeHCFFNOutputRole::HCActivated, decl_.hc_up.hc_residual_down->activated,
                         decl_.hc_up.hc_residual_down->buffer);
+            else if (decl_.hc_activation && decl_.hc_activation->output.tensor)
+                addCand(FullNativeHCFFNOutputRole::HCActivated, decl_.hc_activation->output.tensor,
+                        decl_.hc_activation->output.buffer);
             if (decl_.hc_up.c_buffer_id)
                 addCand(FullNativeHCFFNOutputRole::HCUp, dynamic_cast<const TensorBase *>(decl_.hc_up.C), *decl_.hc_up.c_buffer_id);
             auto obs = FullNativeHCFFNOutputDemand::none();
@@ -1247,6 +1393,8 @@ namespace
         int feature_dim = 0;
         std::optional<Qwen4ExpIntInput> live_rows_input;
         const std::int32_t *live_rows_fallback = nullptr;
+        std::optional<QwenSparseAttentionStage::Params> attn_stage;
+        std::optional<QwenSparseAttentionStage::CommitPartial> commit_partial;
         AttentionOutputGateStage::Params gate;
         GEMMStage::Params wo;
         std::optional<PeerPushBinding> inline_out_peer_push;
@@ -1266,9 +1414,69 @@ namespace
                 "RetainedROCmGroupedVerifierQSAPost tensors missing");
             attn_bytes_ = m * static_cast<std::size_t>(decl_.feature_dim) * sizeof(float);
             out_bytes_ = m * static_cast<std::size_t>(decl_.hidden) * sizeof(float);
+
+            auto addExtraIn = [&](TensorBase *t, BufferId id, std::size_t off, std::size_t bytes) {
+                require(t != nullptr, "RetainedROCmGroupedVerifierQSAPost extra input missing");
+                for (const auto &p : extra_inputs_)
+                    if (p.tensor == t && p.id == id && p.off == off)
+                        return;
+                extra_inputs_.push_back({t, id, off, bytes, {}});
+            };
+            auto addExtraOut = [&](TensorBase *t, BufferId id, std::size_t off, std::size_t bytes) {
+                require(t != nullptr, "RetainedROCmGroupedVerifierQSAPost extra output missing");
+                for (const auto &p : extra_outputs_)
+                    if (p.tensor == t && p.id == id && p.off == off)
+                        return;
+                extra_outputs_.push_back({t, id, off, bytes, {}});
+            };
+            if (decl_.attn_stage)
+            {
+                const auto &sel = std::get<QwenSparseAttentionStage::SelectedAttention>(decl_.attn_stage->operation);
+                require(decl_.row_capacity == 1 && sel.rowParameters && sel.gpuPartials && !sel.gate &&
+                        sel.arithmetic == qwen4exp::QwenSparseAttentionArithmetic::TileFP16WithFP32Totals33,
+                    "RetainedROCmGroupedVerifierQSAPost fused attention requires M=1 TileFP16WithFP32Totals33");
+                if (sel.native.keyPolicy.transformsOnRead() &&
+                    sel.keyRotarySource == qwen4exp::QwenSparseRotarySource::CanonicalEngineTheta)
+                    key_neg_log_theta_ = -std::log(sel.native.keyPolicy.rope_theta);
+                addExtraIn(decl_.attn_stage->replay.tensor, decl_.attn_stage->replay.buffer,
+                    decl_.attn_stage->replay.byteOffset, sizeof(qwen4exp::QwenSparseReplay));
+                addExtraIn(sel.query.tensor, sel.query.buffer, sel.query.byteOffset,
+                    static_cast<std::size_t>(sel.queryHeads) * kHeadDim * sizeof(float));
+                addExtraIn(sel.selected.tensor, sel.selected.buffer, sel.selected.byteOffset,
+                    static_cast<std::size_t>(qwen4exp::QwenSparseSelected) * sizeof(std::int32_t));
+                addExtraIn(sel.selectedCount.tensor, sel.selectedCount.buffer, sel.selectedCount.byteOffset,
+                    sizeof(std::int32_t));
+                addExtraIn(sel.rowParameters->tensor, sel.rowParameters->buffer, sel.rowParameters->byteOffset,
+                    sizeof(attention::AttentionDeviceParams));
+                const std::size_t parts = static_cast<std::size_t>(
+                    qwen4exp::qwenSparseAttentionPartialCount(sel.arithmetic));
+                addExtraOut(sel.gpuPartials->tensor, sel.gpuPartials->buffer, sel.gpuPartials->byteOffset,
+                    static_cast<std::size_t>(sel.queryHeads) * parts * sizeof(qwen4exp::QwenSparseAttentionPartial));
+                if (sel.observations)
+                {
+                    addExtraOut(sel.observations->tensor, sel.observations->buffer, sel.observations->byteOffset,
+                        static_cast<std::size_t>(sel.queryHeads) * sizeof(qwen4exp::QwenSparseAttentionObservation));
+                }
+                if (sel.keyCosine) extra_weights_.push_back(const_cast<TensorBase *>(sel.keyCosine->tensor));
+                if (sel.keySine) extra_weights_.push_back(const_cast<TensorBase *>(sel.keySine->tensor));
+                if (decl_.commit_partial)
+                {
+                    const auto &cp = *decl_.commit_partial;
+                    addExtraIn(cp.priorPartial.tensor, cp.priorPartial.buffer, cp.priorPartial.byteOffset,
+                        4u * 128u * sizeof(float));
+                    addExtraIn(cp.rawKey.tensor, cp.rawKey.buffer, cp.rawKey.byteOffset, 128u * sizeof(float));
+                    if (const auto *b = std::get_if<Qwen4ExpIntBinding>(&cp.acceptedRows.value))
+                        addExtraIn(b->tensor, b->buffer, b->byteOffset, sizeof(std::int32_t));
+                    addExtraOut(cp.outputPartial.tensor, cp.outputPartial.buffer, cp.outputPartial.byteOffset,
+                        4u * 128u * sizeof(float));
+                }
+            }
         }
 
-        ComputeStageType type() const override { return ComputeStageType::GEMM; }
+        ComputeStageType type() const override
+        {
+            return decl_.attn_stage ? ComputeStageType::QWEN4EXP_QSA_ATTENTION : ComputeStageType::GEMM;
+        }
         std::string name() const override { return "RetainedROCmGroupedVerifierQSAPostStage"; }
         bool isCollectiveStage() const override { return decl_.inline_out_peer_push.has_value(); }
         bool requiresAllreduce() const override { return isCollectiveStage(); }
@@ -1287,18 +1495,58 @@ namespace
         }
         CoherencePolicy coherencePolicy() const override { return CoherencePolicy::OUTPUT; }
 
+        bool transitionGraphCaptureActivity(IDeviceContext *context, void *stream,
+                                            GraphCaptureActivityTransition transition) override
+        {
+            if (!context || context->deviceId() != device() || !stream)
+                return false;
+            if (decl_.attn_stage && transition == GraphCaptureActivityTransition::Completed)
+                publishAttentionProgram("gpu_graph_inventory", "qsa_attention_program_captures", "capture_setup");
+            return true;
+        }
+
         StageBufferContract bufferContract() const override
         {
             StageBufferContract c;
-            c.addInput(*decl_.gate.input_buffer_id);
-            c.addInput(*decl_.gate.gate_buffer_id);
-            c.addOutput(*decl_.gate.output_buffer_id);
-            c.addOutput(*decl_.wo.c_buffer_id);
+            std::vector<BufferId> ins;
+            std::vector<BufferId> outs;
+            if (!decl_.attn_stage)
+                ins.push_back(*decl_.gate.input_buffer_id);
+            ins.push_back(*decl_.gate.gate_buffer_id);
+            outs.push_back(*decl_.gate.output_buffer_id);
+            outs.push_back(*decl_.wo.c_buffer_id);
+            for (const auto &p : extra_inputs_) ins.push_back(p.id);
+            for (const auto &p : extra_outputs_) outs.push_back(p.id);
             if (decl_.live_rows_input)
             {
                 if (const auto *a = std::get_if<Qwen4ExpIntBinding>(&decl_.live_rows_input->value))
-                    c.addInput(a->buffer);
+                    ins.push_back(a->buffer);
             }
+            auto hasId = [](const std::vector<BufferId> &v, BufferId id) {
+                return std::find(v.begin(), v.end(), id) != v.end();
+            };
+            auto added = [](const auto &views, BufferId id) {
+                return std::any_of(views.begin(), views.end(), [&](const auto &v) { return v.id == id; });
+            };
+            for (const BufferId id : ins)
+            {
+                if (hasId(outs, id))
+                {
+                    if (!added(c.inouts, id))
+                        c.addPreallocatedInOut(id);
+                }
+                else if (!added(c.inputs, id))
+                {
+                    c.addInput(id);
+                }
+            }
+            for (const BufferId id : outs)
+            {
+                if (!hasId(ins, id) && !added(c.outputs, id))
+                    c.addOutput(id);
+            }
+            for (auto *w : extra_weights_)
+                c.addWeight(w);
             if (decl_.wo.prepared_store && decl_.wo.prepared_ref)
                 c.addPreparedWeight(const_cast<ITensor *>(decl_.wo.B), decl_.wo.prepared_store, *decl_.wo.prepared_ref);
             return c;
@@ -1356,6 +1604,10 @@ namespace
             attn_lease_ = TransferEngine::instance().retainCapturedDeviceStorage(*attn_tensor_, device(), attn_bytes_);
             gate_lease_ = TransferEngine::instance().retainCapturedDeviceStorage(*gate_tensor_, device(), attn_bytes_);
             out_lease_ = TransferEngine::instance().retainCapturedDeviceStorage(*out_tensor_, device(), out_bytes_);
+            for (auto &in : extra_inputs_)
+                in.lease = TransferEngine::instance().retainCapturedDeviceStorage(*in.tensor, device(), in.off + in.bytes);
+            for (auto &out : extra_outputs_)
+                out.lease = TransferEngine::instance().retainCapturedDeviceStorage(*out.tensor, device(), out.off + out.bytes);
 
             const std::size_t scratch_bytes = native::groupedVerifierQSAPostScratchBytes(
                 decl_.row_capacity, decl_.feature_dim);
@@ -1364,6 +1616,9 @@ namespace
             TransferEngine::instance().initializeWorkspaceMetadata(
                 *scratch_, std::vector<std::byte>(common::kBarrierBytes, std::byte{0}), stream);
 
+            auto ptrAt = [](const auto &binding) -> void * {
+                return static_cast<std::byte *>(binding.tensor->gpu_data_ptr()) + binding.byteOffset;
+            };
             auto *eng_wo = resolveEngineFromParams(decl_.wo.prepared_store, decl_.wo.prepared_ref, std::nullopt, decl_.wo.B, device());
             native::GroupedVerifierQSAPostInvocation inv{};
             inv.row_capacity = decl_.row_capacity;
@@ -1372,9 +1627,66 @@ namespace
             inv.feature_dim = decl_.feature_dim;
             inv.attn_in_out = static_cast<float *>(attn_tensor_->gpu_data_ptr());
             inv.fa_gate = static_cast<const float *>(gate_tensor_->gpu_data_ptr());
-            require(exportVerifierOperand(eng_wo, decl_.hidden, decl_.hidden, decl_.feature_dim, false, std::nullopt, inv.wo),
+            require(exportVerifierOperand(eng_wo, decl_.hidden, decl_.hidden, decl_.feature_dim, true, std::nullopt, inv.wo),
                 "RetainedROCmGroupedVerifierQSAPost unsupported Wo operand");
             inv.attn_proj_out = static_cast<float *>(out_tensor_->gpu_data_ptr());
+            if (decl_.attn_stage)
+            {
+                const auto &sel = std::get<QwenSparseAttentionStage::SelectedAttention>(decl_.attn_stage->operation);
+                const auto *replay_ptr = static_cast<const qwen4exp::QwenSparseReplay *>(ptrAt(decl_.attn_stage->replay));
+                const auto *row_params_ptr = static_cast<const attention::AttentionDeviceParams *>(ptrAt(*sel.rowParameters));
+                auto kv = sel.native.cache.acquireSparseAttentionNativeView(
+                    sel.native.layer, sel.native.sequence, row_params_ptr, sel.native.keyPolicy, stream);
+                kv.key_rotary_source = sel.keyRotarySource;
+                kv.key_rotary_dim = sel.keyRotaryDim;
+                kv.key_negative_log_theta = key_neg_log_theta_;
+                if (sel.keyCosine)
+                {
+                    kv.key_cosine = static_cast<const float *>(sel.keyCosine->tensor->gpu_data_ptr());
+                    kv.key_sine = static_cast<const float *>(sel.keySine->tensor->gpu_data_ptr());
+                    kv.key_position_capacity = sel.keyPositionCapacity;
+                }
+                fused_attention_tiles_.emplace(qwen4exp::QwenSparseAttention{
+                    .replay = replay_ptr,
+                    .query = static_cast<const float *>(ptrAt(sel.query)),
+                    .kv = kv,
+                    .selected = static_cast<const std::int32_t *>(ptrAt(sel.selected)),
+                    .selected_count = static_cast<const std::int32_t *>(ptrAt(sel.selectedCount)),
+                    .gate = nullptr,
+                    .output = static_cast<float *>(ptrAt(sel.output)),
+                    .gpu_partials = static_cast<qwen4exp::QwenSparseAttentionPartial *>(ptrAt(*sel.gpuPartials)),
+                    .observations = sel.observations
+                        ? static_cast<qwen4exp::QwenSparseAttentionObservation *>(ptrAt(*sel.observations))
+                        : nullptr,
+                    .row_capacity = 1,
+                    .token_capacity = decl_.attn_stage->tokenCapacity,
+                    .query_heads = sel.queryHeads,
+                    .kv_heads = sel.kvHeads,
+                    .query_head_start = sel.queryHeadStart,
+                    .kv_head_start = sel.kvHeadStart,
+                    .gqa_group_size = sel.gqaGroupSize,
+                    .arithmetic = sel.arithmetic});
+                inv.has_fused_attn_reduce = true;
+                inv.fused_gpu_partials = fused_attention_tiles_->gpu_partials;
+                inv.fused_selected_count = fused_attention_tiles_->selected_count;
+                inv.fused_observations = fused_attention_tiles_->observations;
+                if (decl_.commit_partial)
+                {
+                    const auto &cp = *decl_.commit_partial;
+                    const std::int32_t *accepted_ptr = nullptr;
+                    if (const auto *b = std::get_if<Qwen4ExpIntBinding>(&cp.acceptedRows.value))
+                        accepted_ptr = static_cast<const std::int32_t *>(ptrAt(*b));
+                    else
+                        accepted_ptr = std::get<Qwen4ExpNativeIntInput>(cp.acceptedRows.value).data;
+                    inv.has_fused_commit_partial = true;
+                    inv.fused_commit_replay = replay_ptr;
+                    inv.fused_commit_prior_partial = static_cast<const float *>(ptrAt(cp.priorPartial));
+                    inv.fused_commit_raw_keys = static_cast<const float *>(ptrAt(cp.rawKey));
+                    inv.fused_commit_accepted_rows = accepted_ptr;
+                    inv.fused_commit_partial_keys = static_cast<float *>(ptrAt(cp.outputPartial));
+                    inv.fused_commit_work_counters = qwen4exp::QwenSparseWorkCounterRow{};
+                }
+            }
             if (decl_.inline_out_peer_push)
             {
                 inv.inline_out_peer_push_enabled = true;
@@ -1390,6 +1702,8 @@ namespace
             admission_ = admitted;
             stream_ = stream;
             validateStorage(stream);
+            if (decl_.attn_stage)
+                publishAttentionProgram("qsa", "attention_arithmetic_policy", "setup");
             return true;
         }
 
@@ -1399,24 +1713,31 @@ namespace
             auto execution = gpuExecution();
             validateStorage(execution.nativeStream());
 
-            const hipError_t st = native::launchROCmGroupedVerifierQSAPost(
-                *admission_, static_cast<hipStream_t>(execution.nativeStream()));
+            auto *hip_stream = static_cast<hipStream_t>(execution.nativeStream());
+            if (fused_attention_tiles_)
+                qwen4exp::rocmQwenSparseFP16TilesOnly(*fused_attention_tiles_, hip_stream);
+            const hipError_t st = native::launchROCmGroupedVerifierQSAPost(*admission_, hip_stream);
             if (st != hipSuccess)
                 throw std::runtime_error("RetainedROCmGroupedVerifierQSAPost launch failed: " +
                                          std::string(hipGetErrorString(st)));
 
             execution.publish(attn_tensor_);
             execution.publish(out_tensor_);
+            for (const auto &out : extra_outputs_)
+                execution.publish(out.tensor);
             return true;
         }
 
         void invalidateKernelDynamicState() override
         {
             admission_.reset();
+            fused_attention_tiles_.reset();
             scratch_.reset();
             attn_lease_.reset();
             gate_lease_.reset();
             out_lease_.reset();
+            for (auto &in : extra_inputs_) in.lease.reset();
+            for (auto &out : extra_outputs_) out.lease.reset();
             stream_ = nullptr;
             workspace_id_ = 0;
         }
@@ -1428,6 +1749,8 @@ namespace
             mix(static_cast<uint64_t>(decl_.row_capacity));
             mix(static_cast<uint64_t>(decl_.hidden));
             mix(static_cast<uint64_t>(decl_.feature_dim));
+            mix(static_cast<uint64_t>(decl_.attn_stage.has_value()));
+            mix(static_cast<uint64_t>(decl_.commit_partial.has_value()));
             mixPeerPushBinding(mix, decl_.inline_out_peer_push);
             if (admission_)
             {
@@ -1440,6 +1763,15 @@ namespace
                 mix(reinterpret_cast<std::uintptr_t>(attn_tensor_->gpu_data_ptr()));
                 mix(reinterpret_cast<std::uintptr_t>(gate_tensor_->gpu_data_ptr()));
                 mix(reinterpret_cast<std::uintptr_t>(out_tensor_->gpu_data_ptr()));
+                for (const auto &in : extra_inputs_) mix(reinterpret_cast<std::uintptr_t>(in.tensor->gpu_data_ptr()));
+                for (const auto &out : extra_outputs_) mix(reinterpret_cast<std::uintptr_t>(out.tensor->gpu_data_ptr()));
+                if (fused_attention_tiles_)
+                {
+                    mix(reinterpret_cast<std::uintptr_t>(fused_attention_tiles_->kv.keys.data));
+                    mix(reinterpret_cast<std::uintptr_t>(fused_attention_tiles_->kv.values.data));
+                    mix(fused_attention_tiles_->kv.keys.token_stride_bytes);
+                    mix(fused_attention_tiles_->kv.values.token_stride_bytes);
+                }
             }
             return sig;
         }
@@ -1455,6 +1787,33 @@ namespace
         }
 
     private:
+        struct Port
+        {
+            TensorBase *tensor = nullptr;
+            BufferId id{};
+            std::size_t off = 0;
+            std::size_t bytes = 0;
+            std::shared_ptr<const CapturedDeviceStorageLease> lease;
+        };
+
+        void publishAttentionProgram(const char *domain, const char *name, const char *phase) const
+        {
+            if (!decl_.attn_stage || !PerfStatsCollector::isDomainEnabled(domain))
+                return;
+            const auto &sel = std::get<QwenSparseAttentionStage::SelectedAttention>(decl_.attn_stage->operation);
+            PerfStatsCollector::addCounter(domain, name, 1.0, phase, device().to_string(),
+                {{"policy", std::string(qwen4exp::qwenSparseAttentionArithmeticName(sel.arithmetic))},
+                 {"rows", "1"},
+                 {"query_heads", std::to_string(sel.queryHeads)},
+                 {"kv_heads", std::to_string(sel.kvHeads)},
+                 {"query_head_start", std::to_string(sel.queryHeadStart)},
+                 {"kv_head_start", std::to_string(sel.kvHeadStart)},
+                 {"phase", "decode"},
+                 {"program", std::string(qwen4exp::qwenSparseAttentionArithmeticName(sel.arithmetic))},
+                 {"parts", std::to_string(qwen4exp::qwenSparseAttentionPartialCount(sel.arithmetic))},
+                 {"capture_signature", std::to_string(graphCaptureVariantSignature())}});
+        }
+
         void validateStorage(void *stream) const
         {
             require(admission_ && stream == stream_ && workspace_ &&
@@ -1464,6 +1823,10 @@ namespace
             TransferEngine::instance().requireCapturedDeviceStorage(*attn_lease_, *attn_tensor_, device(), attn_bytes_);
             TransferEngine::instance().requireCapturedDeviceStorage(*gate_lease_, *gate_tensor_, device(), attn_bytes_);
             TransferEngine::instance().requireCapturedDeviceStorage(*out_lease_, *out_tensor_, device(), out_bytes_);
+            for (const auto &in : extra_inputs_)
+                TransferEngine::instance().requireCapturedDeviceStorage(*in.lease, *in.tensor, device(), in.off + in.bytes);
+            for (const auto &out : extra_outputs_)
+                TransferEngine::instance().requireCapturedDeviceStorage(*out.lease, *out.tensor, device(), out.off + out.bytes);
         }
 
         GroupedVerifierQSAPostDecl decl_;
@@ -1472,9 +1835,14 @@ namespace
         TensorBase *out_tensor_ = nullptr;
         std::size_t attn_bytes_ = 0;
         std::size_t out_bytes_ = 0;
+        float key_neg_log_theta_ = 0.0f;
         std::shared_ptr<const CapturedDeviceStorageLease> attn_lease_;
         std::shared_ptr<const CapturedDeviceStorageLease> gate_lease_;
         std::shared_ptr<const CapturedDeviceStorageLease> out_lease_;
+        std::vector<Port> extra_inputs_;
+        std::vector<Port> extra_outputs_;
+        std::vector<ITensor *> extra_weights_;
+        std::optional<qwen4exp::QwenSparseAttention> fused_attention_tiles_;
         DeviceWorkspaceManager *workspace_ = nullptr;
         std::uint64_t workspace_id_ = 0;
         void *stream_ = nullptr;
@@ -1541,7 +1909,7 @@ bool lowerRetainedROCmGroupedVerifierQSA(
 
     const int M = qkv.m;
     const int H = qkv.k;
-    if (!qkv.device_id.is_rocm() || M < 2 || M > common::kMaxRows || H <= 0 || (H % 64) != 0 ||
+    if (!qkv.device_id.is_rocm() || M < 1 || M > common::kMaxRows || H <= 0 || (H % 64) != 0 ||
         qkv.projection_set != AttentionProjectionSet::QueryKeyValue ||
         qkv.bias_q || qkv.bias_k || qkv.bias_v ||
         !qkv.prepared_store || !qkv.prepared_ref_q || !qkv.prepared_ref_k || !qkv.prepared_ref_v ||
@@ -1558,7 +1926,8 @@ bool lowerRetainedROCmGroupedVerifierQSA(
           (kva.kv_cache->k_precision() == ActivationPrecision::Q8_1 &&
            kva.kv_cache->v_precision() == ActivationPrecision::Q8_1)) ||
         kva.num_tokens != M || kva.batch_size != 1 ||
-        kva.append_semantics != KVCacheAppendSemantics::DecodeEquivalentVerifier ||
+        (kva.append_semantics != KVCacheAppendSemantics::Standard &&
+         kva.append_semantics != KVCacheAppendSemantics::DecodeEquivalentVerifier) ||
         qkv.n_k != kva.kv_cache->local_n_kv_heads() * kHeadDim ||
         qkv.n_v != kva.kv_cache->local_n_kv_heads() * kHeadDim ||
         !kva.kv_cache->mutableDeviceRingHeadPtr(kva.layer_idx, kva.seq_idx) ||
@@ -1619,9 +1988,23 @@ bool lowerRetainedROCmGroupedVerifierQSA(
     const auto &dp = down_stage->getParams();
     const auto &up = up_stage->getParams();
 
+    std::optional<Primitive::ResidualDown> hc_act_op;
+    if (!region.activation.empty())
+    {
+        const auto *act_node = graph.getNode(region.activation);
+        const auto *act_stage = act_node ? dynamic_cast<const Primitive *>(act_node->stage.get()) : nullptr;
+        const auto *rd = act_stage ? std::get_if<Primitive::ResidualDown>(&act_stage->getParams().operation) : nullptr;
+        if (!rd || rd->lowRank != dp.n || rd->input.byteOffset != 0 || rd->output.byteOffset != 0)
+            return false;
+        hc_act_op = *rd;
+    }
+
+    const bool two_term_up =
+        (up.quantized_operand_precision == QuantizedActivationOperandPrecision::TwoTermQ8 &&
+         up.hc_residual_down.has_value());
+    const bool activation_up = (!up.hc_residual_down.has_value() && hc_act_op.has_value());
     if (norm_stage->getParams().rows.capacity != M ||
-        up.quantized_operand_precision != QuantizedActivationOperandPrecision::TwoTermQ8 ||
-        !up.hc_residual_down.has_value() ||
+        (!two_term_up && !activation_up) ||
         dp.m != M || up.m != M || dp.n <= 0 || (dp.n % 32) != 0 ||
         dp.k != 4 * H || up.n != 4 * H || up.k != dp.n ||
         !dp.C || !dp.c_buffer_id || !up.C || !up.c_buffer_id)
@@ -1630,11 +2013,11 @@ bool lowerRetainedROCmGroupedVerifierQSA(
     }
 
     const DeviceId dev = qkv.device_id;
-    if (!isSupportedEngine(dp.prepared_store, dp.prepared_ref, std::nullopt, dp.B, dev, dp.n, 4 * H, false) ||
-        !isSupportedEngine(up.prepared_store, up.prepared_ref, std::nullopt, up.B, dev, 4 * H, dp.n, false, true) ||
-        !isSupportedEngine(qkv.prepared_store, qkv.prepared_ref_q, qkv.original_output_slice_q, qkv.wq, dev, qkv.n_q, H, false) ||
-        !isSupportedEngine(qkv.prepared_store, qkv.prepared_ref_k, qkv.original_output_slice_k, qkv.wk, dev, qkv.n_k, H, false) ||
-        !isSupportedEngine(qkv.prepared_store, qkv.prepared_ref_v, qkv.original_output_slice_v, qkv.wv, dev, qkv.n_v, H, false) ||
+    if (!isSupportedEngine(dp.prepared_store, dp.prepared_ref, std::nullopt, dp.B, dev, dp.n, 4 * H, true) ||
+        !isSupportedEngine(up.prepared_store, up.prepared_ref, std::nullopt, up.B, dev, 4 * H, dp.n, true, two_term_up) ||
+        !isSupportedEngine(qkv.prepared_store, qkv.prepared_ref_q, qkv.original_output_slice_q, qkv.wq, dev, qkv.n_q, H, true) ||
+        !isSupportedEngine(qkv.prepared_store, qkv.prepared_ref_k, qkv.original_output_slice_k, qkv.wk, dev, qkv.n_k, H, true) ||
+        !isSupportedEngine(qkv.prepared_store, qkv.prepared_ref_v, qkv.original_output_slice_v, qkv.wv, dev, qkv.n_v, H, true) ||
         !isSupportedEngine(kp.prepared_store, kp.prepared_ref, std::nullopt, kp.B, dev, 128, H, true))
     {
         return false;
@@ -1689,6 +2072,69 @@ bool lowerRetainedROCmGroupedVerifierQSA(
     const auto post_live_rows_input = norm_stage->getParams().rows.liveRows;
     const std::int32_t *post_live_rows_fallback = kva.request_sequence_lengths_device;
 
+    // Optional M=1 ProvenNoRanking indexer fusion into groupedVerifierQSAPreCompact1Kernel Phase 5.
+    const std::string indexer_name = layerPrefix + "qsa_indexer";
+    std::optional<QwenSparseAttentionStage::Params> absorbed_indexer;
+    if (M == 1 && !query_stage && !snapshot_stage && !retain_stage &&
+        native::supportsROCm60CUWave64GFX9InlinePeerPush(dev.ordinal))
+    {
+        const int local_kv_heads = kva.kv_cache->local_n_kv_heads();
+        const bool compact1_geom =
+            ((H == 2560 && dp.n == 320 && sp.n_heads == 6 && local_kv_heads == 2 && qkv.n_q == 3072) ||
+             (H == 2048 && dp.n == 256 &&
+              ((sp.n_heads == 4 && local_kv_heads == 1 && qkv.n_q == 2048) ||
+               (sp.n_heads == 16 && local_kv_heads == 2 && qkv.n_q == 8192))));
+        if (compact1_geom)
+        {
+            common::VerifierMatrixOperand d_op{}, u_op{}, q_op{}, k_op{}, v_op{}, key_op{}, inj_op{};
+            const bool ops_ok =
+                exportVerifierOperand(resolveEngineFromParams(dp.prepared_store, dp.prepared_ref, std::nullopt, dp.B, dev),
+                    dp.n, dp.n, 4 * H, false, std::nullopt, d_op) &&
+                exportVerifierOperand(resolveEngineFromParams(up.prepared_store, up.prepared_ref, std::nullopt, up.B, dev),
+                    4 * H, 4 * H, dp.n, false, std::nullopt, u_op, true) &&
+                exportVerifierOperand(resolveEngineFromParams(qkv.prepared_store, qkv.prepared_ref_q, qkv.original_output_slice_q, qkv.wq, dev),
+                    qkv.n_q, qkv.original_output_slice_q ? qkv.original_output_slice_q->policyColumns() : qkv.n_q, H, false, qkv.original_output_slice_q, q_op) &&
+                exportVerifierOperand(resolveEngineFromParams(qkv.prepared_store, qkv.prepared_ref_k, qkv.original_output_slice_k, qkv.wk, dev),
+                    qkv.n_k, qkv.original_output_slice_k ? qkv.original_output_slice_k->policyColumns() : qkv.n_k, H, false, qkv.original_output_slice_k, k_op) &&
+                exportVerifierOperand(resolveEngineFromParams(qkv.prepared_store, qkv.prepared_ref_v, qkv.original_output_slice_v, qkv.wv, dev),
+                    qkv.n_v, qkv.original_output_slice_v ? qkv.original_output_slice_v->policyColumns() : qkv.n_v, H, false, qkv.original_output_slice_v, v_op) &&
+                exportVerifierOperand(resolveEngineFromParams(kp.prepared_store, kp.prepared_ref, std::nullopt, kp.B, dev),
+                    128, 128, H, true, std::nullopt, key_op) &&
+                (!inj_opt || exportVerifierOperand(resolveEngineFromParams(inj_opt->prepared_store, inj_opt->prepared_ref, std::nullopt, inj_opt->B, dev),
+                    4, 4, 4 * H, true, std::nullopt, inj_op));
+            const bool cb_ok = ops_ok &&
+                d_op.encoding == common::WeightEncoding::NativeQuantised && d_op.quantised.codebook_id == 19 && d_op.k_partitions == 16 &&
+                u_op.encoding == common::WeightEncoding::NativeQuantised && u_op.quantised.codebook_id == 19 && u_op.k_partitions == 1 &&
+                q_op.encoding == common::WeightEncoding::NativeQuantised &&
+                (q_op.quantised.codebook_id == 19 || q_op.quantised.codebook_id == 8) &&
+                k_op.encoding == common::WeightEncoding::NativeQuantised && k_op.quantised.codebook_id == q_op.quantised.codebook_id &&
+                v_op.encoding == common::WeightEncoding::NativeQuantised && v_op.quantised.codebook_id == q_op.quantised.codebook_id &&
+                q_op.k_partitions == 16 && k_op.k_partitions == 16 && v_op.k_partitions == 16 &&
+                key_op.encoding == common::WeightEncoding::BF16 &&
+                (!inj_opt || inj_op.encoding == common::WeightEncoding::FP32);
+            if (cb_ok)
+            {
+                if (const auto *idx_node = graph.getNode(indexer_name))
+                {
+                    if (const auto *idx_stage = dynamic_cast<const QwenSparseAttentionStage *>(idx_node->stage.get()))
+                    {
+                        const auto &ip = idx_stage->getParams();
+                        if (const auto *idx_op = std::get_if<QwenSparseAttentionStage::Indexer>(&ip.operation);
+                            idx_op && ip.rowCapacity == 1 &&
+                            idx_op->queryDemand == qwen4exp::QwenSparseQueryDemand::ProvenNoRanking &&
+                            !idx_op->transactionPrior && idx_op->rotaryDim == 64 &&
+                            ip.replay.tensor == rprep.replay.tensor &&
+                            ip.replay.byteOffset == rprep.replay.byteOffset &&
+                            idx_op->rawKey.tensor == kp.C && idx_op->rawKey.byteOffset == 0)
+                        {
+                            absorbed_indexer.emplace(ip);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     GroupedVerifierQSAPreDecl pre_decl{
         .device = dev,
         .terminal_name = kv_append_name,
@@ -1701,6 +2147,7 @@ bool lowerRetainedROCmGroupedVerifierQSA(
         .branch_norm = *norm_op,
         .injection = std::move(inj_opt),
         .hc_down = dp,
+        .hc_activation = std::move(hc_act_op),
         .hc_up = up,
         .read = *read_op,
         .qkv = qkv,
@@ -1714,6 +2161,7 @@ bool lowerRetainedROCmGroupedVerifierQSA(
         .kv_append = kva,
         .key_proj = kp,
         .query_proj = query_stage ? std::optional{query_stage->getParams()} : std::nullopt,
+        .no_ranking_indexer = absorbed_indexer,
     };
 
     bool pre_lowered = false;
@@ -1723,6 +2171,7 @@ bool lowerRetainedROCmGroupedVerifierQSA(
         if (!region.previous_write.empty()) members.push_back(composer.ref(region.previous_write));
         members.push_back(composer.ref(region.branch_norm));
         members.push_back(composer.ref(region.down));
+        if (!region.activation.empty()) members.push_back(composer.ref(region.activation));
         members.push_back(composer.ref(region.up));
         members.push_back(composer.ref(region.read));
         if (!region.injection.empty()) members.push_back(composer.ref(region.injection));
@@ -1736,6 +2185,7 @@ bool lowerRetainedROCmGroupedVerifierQSA(
         members.push_back(composer.ref(key_proj_name));
         if (query_stage) members.push_back(composer.ref(query_proj_name));
         if (retain_stage) members.push_back(composer.ref(retain_name));
+        if (absorbed_indexer) members.push_back(composer.ref(indexer_name));
         GraphNodeRef pre_terminal = composer.ref(kv_append_name);
         members.push_back(pre_terminal);
         try
@@ -1770,8 +2220,98 @@ bool lowerRetainedROCmGroupedVerifierQSA(
             wp.quantized_operand_precision == QuantizedActivationOperandPrecision::SingleQ8 &&
             !wp.bias && !wp.bias_tensor && wp.alpha == 1.0f && wp.beta == 0.0f &&
             wp.prepared_store && wp.prepared_ref && wp.C && wp.c_buffer_id &&
-            isSupportedEngine(wp.prepared_store, wp.prepared_ref, std::nullopt, wp.B, dev, H, gp.feature_dim, false))
+            isSupportedEngine(wp.prepared_store, wp.prepared_ref, std::nullopt, wp.B, dev, H, gp.feature_dim, true))
         {
+            const bool densefa_m1_post_geom =
+                M == 1 &&
+                ((H == 2560 && (gp.feature_dim == 6144 || gp.feature_dim == 3072 || gp.feature_dim == 1536)) ||
+                 (H == 2048 && (gp.feature_dim == 4096 || gp.feature_dim == 2048 || gp.feature_dim == 1024))) &&
+                native::supportsROCm60CUWave64GFX9InlinePeerPush(dev.ordinal);
+            bool densefa_m1_post_q8_ok = false;
+            bool post_inline_pp_wo_ok = false;
+            if (densefa_m1_post_geom)
+            {
+                common::VerifierMatrixOperand wo_op{};
+                if (exportVerifierOperand(
+                        resolveEngineFromParams(wp.prepared_store, wp.prepared_ref, std::nullopt, wp.B, dev),
+                        H, H, gp.feature_dim, true, std::nullopt, wo_op))
+                {
+                    if (wo_op.encoding == common::WeightEncoding::NativeQuantised)
+                    {
+                        const int wcb = wo_op.quantised.codebook_id;
+                        densefa_m1_post_q8_ok = (wcb == 19 && wo_op.k_partitions == 16);
+                        post_inline_pp_wo_ok = (wcb == 19 || wcb == 8 || wcb == 7 || wcb == 5);
+                    }
+                    else
+                    {
+                        post_inline_pp_wo_ok =
+                            (H == 2048) &&
+                            (wo_op.encoding == common::WeightEncoding::BF16 ||
+                             wo_op.encoding == common::WeightEncoding::FP16 ||
+                             wo_op.encoding == common::WeightEncoding::FP32);
+                    }
+                }
+            }
+            std::optional<QwenSparseAttentionStage::Params> absorbed_attn;
+            std::optional<QwenSparseAttentionStage::CommitPartial> absorbed_commit;
+            const std::string attn_name = layerPrefix + "attention";
+            const std::string commit_name = layerPrefix + "qsa_commit_partial";
+            if (densefa_m1_post_q8_ok)
+            {
+                const auto *attn_node = graph.getNode(attn_name);
+                const auto *attn_stage = attn_node ? dynamic_cast<const QwenSparseAttentionStage *>(attn_node->stage.get()) : nullptr;
+                if (attn_stage)
+                {
+                    const auto &ap = attn_stage->getParams();
+                    const auto *sel = std::get_if<QwenSparseAttentionStage::SelectedAttention>(&ap.operation);
+                    if (sel && ap.rowCapacity == 1 &&
+                        sel->arithmetic == qwen4exp::QwenSparseAttentionArithmetic::TileFP16WithFP32Totals33 &&
+                        sel->native.cache.k_precision() == ActivationPrecision::FP16 &&
+                        sel->native.cache.v_precision() == ActivationPrecision::FP16 &&
+                        sel->rowParameters && sel->gpuPartials && !sel->gate.has_value() &&
+                        sel->queryHeads * kHeadDim == gp.feature_dim &&
+                        sel->output.tensor == gp.input && sel->output.byteOffset == 0)
+                    {
+                        absorbed_attn.emplace(ap);
+                        const auto *commit_node = graph.getNode(commit_name);
+                        const auto *commit_stage = commit_node
+                            ? dynamic_cast<const QwenSparseAttentionStage *>(commit_node->stage.get())
+                            : nullptr;
+                        if (commit_stage)
+                        {
+                            const auto &cp_params = commit_stage->getParams();
+                            if (const auto *cp = std::get_if<QwenSparseAttentionStage::CommitPartial>(&cp_params.operation);
+                                cp &&
+                                cp_params.replay.tensor == ap.replay.tensor &&
+                                cp_params.replay.byteOffset == ap.replay.byteOffset)
+                            {
+                                absorbed_commit.emplace(*cp);
+                            }
+                        }
+                    }
+                }
+            }
+            std::optional<PeerPushBinding> inline_wo_pp;
+            std::string inline_wo_ar_name;
+            if (post_inline_pp_wo_ok && !post_live_rows_input.has_value() && post_live_rows_fallback == nullptr)
+            {
+                const auto consumers = graph.directConsumersOf(wo_name);
+                if (consumers.size() == 1u && consumers.front() != graph.terminalNode())
+                {
+                    const auto *ar_node = graph.getNode(consumers.front());
+                    const auto *ar = ar_node ? dynamic_cast<const TPAllreduceStage *>(ar_node->stage.get()) : nullptr;
+                    PeerPushBinding pp{};
+                    if (ar_node && ar_node->dependencies.size() == 1u &&
+                        ar_node->dependencies.front() == wo_name &&
+                        tryExtractInlineROCmPeerPushP4Small(
+                            ar, dev, dynamic_cast<const TensorBase *>(wp.C),
+                            static_cast<std::size_t>(H), pp))
+                    {
+                        inline_wo_pp = pp;
+                        inline_wo_ar_name = consumers.front();
+                    }
+                }
+            }
             GroupedVerifierQSAPostDecl post_decl{
                 .device = dev,
                 .terminal_name = wo_name,
@@ -1780,18 +2320,33 @@ bool lowerRetainedROCmGroupedVerifierQSA(
                 .feature_dim = gp.feature_dim,
                 .live_rows_input = post_live_rows_input,
                 .live_rows_fallback = post_live_rows_fallback,
+                .attn_stage = absorbed_attn,
+                .commit_partial = absorbed_commit,
                 .gate = gp,
                 .wo = wp,
+                .inline_out_peer_push = std::nullopt,
             };
             try
             {
                 GraphComposer composer(graph);
+                std::vector<GraphNodeRef> post_members;
+                if (absorbed_attn) post_members.push_back(composer.ref(attn_name));
+                if (absorbed_commit) post_members.push_back(composer.ref(commit_name));
+                post_members.push_back(composer.ref(gate_name));
                 GraphNodeRef post_terminal = composer.ref(wo_name);
+                post_members.push_back(post_terminal);
+                auto post_stage = std::make_unique<RetainedROCmGroupedVerifierQSAPostStage>(std::move(post_decl));
+                auto *post_stage_raw = post_stage.get();
                 (void)lowerLocalMegakernelRegion(graph, LocalMegakernelRegionSpec{
-                    .members = {composer.ref(gate_name), post_terminal},
+                    .members = std::move(post_members),
                     .terminal = post_terminal,
-                    .replacement = std::make_unique<RetainedROCmGroupedVerifierQSAPostStage>(std::move(post_decl)),
+                    .replacement = std::move(post_stage),
                 });
+                if (inline_wo_pp && !inline_wo_ar_name.empty())
+                {
+                    post_stage_raw->attachInlineOutPeerPush(*inline_wo_pp);
+                    graph.removeNodeAndBypass(inline_wo_ar_name);
+                }
             }
             catch (const std::exception &e)
             {
@@ -1890,9 +2445,23 @@ bool lowerRetainedROCmGroupedVerifierDenseFA(
     const auto &dp = down_stage->getParams();
     const auto &up = up_stage->getParams();
 
+    std::optional<Primitive::ResidualDown> hc_act_op;
+    if (!region.activation.empty())
+    {
+        const auto *act_node = graph.getNode(region.activation);
+        const auto *act_stage = act_node ? dynamic_cast<const Primitive *>(act_node->stage.get()) : nullptr;
+        const auto *rd = act_stage ? std::get_if<Primitive::ResidualDown>(&act_stage->getParams().operation) : nullptr;
+        if (!rd || rd->lowRank != dp.n || rd->input.byteOffset != 0 || rd->output.byteOffset != 0)
+            return false;
+        hc_act_op = *rd;
+    }
+
+    const bool two_term_up =
+        (up.quantized_operand_precision == QuantizedActivationOperandPrecision::TwoTermQ8 &&
+         up.hc_residual_down.has_value());
+    const bool activation_up = (!up.hc_residual_down.has_value() && hc_act_op.has_value());
     if (norm_stage->getParams().rows.capacity != M ||
-        up.quantized_operand_precision != QuantizedActivationOperandPrecision::TwoTermQ8 ||
-        !up.hc_residual_down.has_value() ||
+        (!two_term_up && !activation_up) ||
         dp.m != M || up.m != M || dp.n <= 0 || (dp.n % 32) != 0 ||
         dp.k != 4 * H || up.n != 4 * H || up.k != dp.n ||
         !dp.C || !dp.c_buffer_id || !up.C || !up.c_buffer_id)
@@ -1901,11 +2470,11 @@ bool lowerRetainedROCmGroupedVerifierDenseFA(
     }
 
     const DeviceId dev = qkv.device_id;
-    if (!isSupportedEngine(dp.prepared_store, dp.prepared_ref, std::nullopt, dp.B, dev, dp.n, 4 * H, false) ||
-        !isSupportedEngine(up.prepared_store, up.prepared_ref, std::nullopt, up.B, dev, 4 * H, dp.n, false, true) ||
-        !isSupportedEngine(qkv.prepared_store, qkv.prepared_ref_q, qkv.original_output_slice_q, qkv.wq, dev, qkv.n_q, H, false) ||
-        !isSupportedEngine(qkv.prepared_store, qkv.prepared_ref_k, qkv.original_output_slice_k, qkv.wk, dev, qkv.n_k, H, false) ||
-        !isSupportedEngine(qkv.prepared_store, qkv.prepared_ref_v, qkv.original_output_slice_v, qkv.wv, dev, qkv.n_v, H, false))
+    if (!isSupportedEngine(dp.prepared_store, dp.prepared_ref, std::nullopt, dp.B, dev, dp.n, 4 * H, true) ||
+        !isSupportedEngine(up.prepared_store, up.prepared_ref, std::nullopt, up.B, dev, 4 * H, dp.n, true, two_term_up) ||
+        !isSupportedEngine(qkv.prepared_store, qkv.prepared_ref_q, qkv.original_output_slice_q, qkv.wq, dev, qkv.n_q, H, true) ||
+        !isSupportedEngine(qkv.prepared_store, qkv.prepared_ref_k, qkv.original_output_slice_k, qkv.wk, dev, qkv.n_k, H, true) ||
+        !isSupportedEngine(qkv.prepared_store, qkv.prepared_ref_v, qkv.original_output_slice_v, qkv.wv, dev, qkv.n_v, H, true))
     {
         return false;
     }
@@ -2027,7 +2596,7 @@ bool lowerRetainedROCmGroupedVerifierDenseFA(
                     mix->projected_out == norm_op->input.tensor &&
                     mix->projected_out_id == norm_op->input.buffer &&
                     norm_op->input.byteOffset == 0 &&
-                    isSupportedEngine(mix->fc_store, mix->fc_ref, std::nullopt, mix->fc_weight, dev, H, 2 * H, false))
+                    isSupportedEngine(mix->fc_store, mix->fc_ref, std::nullopt, mix->fc_weight, dev, H, 2 * H, true))
                 {
                     if (!live_rows_fallback)
                         live_rows_fallback = mix->live_rows_fallback;
@@ -2090,7 +2659,7 @@ bool lowerRetainedROCmGroupedVerifierDenseFA(
                     const auto *ar = dep_node ? dynamic_cast<const TPAllreduceStage *>(dep_node->stage.get()) : nullptr;
                     PeerPushBinding pp{};
                     if (dep != graph.terminalNode() &&
-                        tryExtractInlineROCmPeerPushP4Small2560(ar, dev, mtp_mix_opt->embedding_in, pp))
+                        tryExtractInlineROCmPeerPushP4Small(ar, dev, mtp_mix_opt->embedding_in, 2560u, pp))
                     {
                         const auto consumers = graph.directConsumersOf(dep);
                         if (consumers.size() == 1u && consumers.front() == mtp_mix_node_name)
@@ -2120,6 +2689,7 @@ bool lowerRetainedROCmGroupedVerifierDenseFA(
         .branch_norm = *norm_op,
         .injection = std::move(inj_opt),
         .hc_down = dp,
+        .hc_activation = std::move(hc_act_op),
         .hc_up = up,
         .read = *read_op,
         .qkv = qkv,
@@ -2145,6 +2715,7 @@ bool lowerRetainedROCmGroupedVerifierDenseFA(
         if (!region.previous_write.empty()) members.push_back(composer.ref(region.previous_write));
         members.push_back(composer.ref(region.branch_norm));
         members.push_back(composer.ref(region.down));
+        if (!region.activation.empty()) members.push_back(composer.ref(region.activation));
         members.push_back(composer.ref(region.up));
         members.push_back(composer.ref(region.read));
         if (!region.injection.empty()) members.push_back(composer.ref(region.injection));
@@ -2194,21 +2765,37 @@ bool lowerRetainedROCmGroupedVerifierDenseFA(
             wp.quantized_operand_precision == QuantizedActivationOperandPrecision::SingleQ8 &&
             !wp.bias && !wp.bias_tensor && wp.alpha == 1.0f && wp.beta == 0.0f &&
             wp.prepared_store && wp.prepared_ref && wp.C && wp.c_buffer_id &&
-            isSupportedEngine(wp.prepared_store, wp.prepared_ref, std::nullopt, wp.B, dev, H, gp.feature_dim, false))
+            isSupportedEngine(wp.prepared_store, wp.prepared_ref, std::nullopt, wp.B, dev, H, gp.feature_dim, true))
         {
             std::optional<PeerPushBinding> inline_wo_pp;
             std::string inline_wo_ar_name;
-            if (M == 1 && H == 2560 &&
-                (gp.feature_dim == 6144 || gp.feature_dim == 3072 || gp.feature_dim == 1536) &&
+            if (M == 1 &&
+                ((H == 2560 && (gp.feature_dim == 6144 || gp.feature_dim == 3072 || gp.feature_dim == 1536)) ||
+                 (H == 2048 && (gp.feature_dim == 4096 || gp.feature_dim == 2048 || gp.feature_dim == 1024))) &&
                 !post_live_rows_input.has_value() && live_rows_fallback == nullptr &&
                 native::supportsROCm60CUWave64GFX9InlinePeerPush(dev.ordinal))
             {
                 common::VerifierMatrixOperand wo_op{};
+                bool wo_pp_ok = false;
                 if (exportVerifierOperand(
                         resolveEngineFromParams(wp.prepared_store, wp.prepared_ref, std::nullopt, wp.B, dev),
-                        H, H, gp.feature_dim, false, std::nullopt, wo_op) &&
-                    wo_op.encoding == common::WeightEncoding::NativeQuantised &&
-                    wo_op.quantised.codebook_id == 19 && wo_op.k_partitions == 16)
+                        H, H, gp.feature_dim, true, std::nullopt, wo_op))
+                {
+                    if (wo_op.encoding == common::WeightEncoding::NativeQuantised)
+                    {
+                        const int wcb = wo_op.quantised.codebook_id;
+                        wo_pp_ok = (wcb == 19 || wcb == 8 || wcb == 7 || wcb == 5);
+                    }
+                    else
+                    {
+                        wo_pp_ok =
+                            (H == 2048) &&
+                            (wo_op.encoding == common::WeightEncoding::BF16 ||
+                             wo_op.encoding == common::WeightEncoding::FP16 ||
+                             wo_op.encoding == common::WeightEncoding::FP32);
+                    }
+                }
+                if (wo_pp_ok)
                 {
                     const auto consumers = graph.directConsumersOf(wo_name);
                     if (consumers.size() == 1u && consumers.front() != graph.terminalNode())
@@ -2218,8 +2805,9 @@ bool lowerRetainedROCmGroupedVerifierDenseFA(
                         PeerPushBinding pp{};
                         if (ar_node && ar_node->dependencies.size() == 1u &&
                             ar_node->dependencies.front() == wo_name &&
-                            tryExtractInlineROCmPeerPushP4Small2560(
-                                ar, dev, dynamic_cast<const TensorBase *>(wp.C), pp))
+                            tryExtractInlineROCmPeerPushP4Small(
+                                ar, dev, dynamic_cast<const TensorBase *>(wp.C),
+                                static_cast<std::size_t>(H), pp))
                         {
                             inline_wo_pp = pp;
                             inline_wo_ar_name = consumers.front();

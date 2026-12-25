@@ -288,3 +288,198 @@ def test_kquant_selected_expert511_uses_original_native_superblocks(tensor_type,
         weight.tensor('blk.0.ffn_gate_exps.weight')
     with pytest.raises(IndexError):
         weight.slice('blk.0.ffn_gate_exps.weight', 512)
+
+
+def test_validate_qwen4exp_main_metadata_accepts_qwen4_35b_a3b_and_rejects_mismatch():
+    from python.reference.qwen4exp import validate_qwen4exp_main_metadata
+    meta = {
+        'general.architecture': 'qwen4exp',
+        'qwen4exp.block_count': 41,
+        'qwen4exp.nextn_predict_layers': 1,
+        'qwen4exp.embedding_length': 2048,
+        'qwen4exp.hyper_connection.count': 4,
+        'qwen4exp.hyper_connection.low_rank': 256,
+        'qwen4exp.attention.head_count': 16,
+        'qwen4exp.attention.head_count_kv': 2,
+        'qwen4exp.attention.key_length': 256,
+        'qwen4exp.rope.dimension_count': 64,
+        'qwen4exp.ssm.group_count': 16,
+        'qwen4exp.ssm.time_step_rank': 32,
+        'qwen4exp.ssm.state_size': 128,
+        'qwen4exp.ssm.conv_kernel': 4,
+        'qwen4exp.expert_count': 256,
+        'qwen4exp.expert_used_count': 8,
+        'qwen4exp.attention.indexer.head_count': 4,
+        'qwen4exp.attention.indexer.key_length': 128,
+        'qwen4exp.attention.indexer.top_k': 2048,
+        'qwen4exp.ple.ngram_size': 3,
+        'qwen4exp.ple.heads_per_ngram': 8,
+        'qwen4exp.ple.conv_kernel': 4,
+        'qwen4exp.embedding_length_per_layer_input': 128,
+        'qwen4exp.ple.eos_token_id': 248044,
+        'qwen4exp.ple.layers': [1],
+        'qwen4exp.attention.compress_ratios': [4 if (i + 1) % 4 == 0 or i >= 40 else 0 for i in range(41)],
+        'qwen4exp.attention.recurrent_layers': [not ((i + 1) % 4 == 0 or i >= 40) for i in range(41)],
+    }
+    assert validate_qwen4exp_main_metadata(meta) == (41, 1)
+    bad = dict(meta, **{'qwen4exp.expert_count': 512})
+    with pytest.raises(ValueError, match='expert_count'):
+        validate_qwen4exp_main_metadata(bad)
+    bad_rec = dict(meta, **{'qwen4exp.attention.recurrent_layers': [True] * 41})
+    with pytest.raises(ValueError, match='recurrent layer map'):
+        validate_qwen4exp_main_metadata(bad_rec)
+
+
+def test_qwen4_35b_fused_hc_and_gdn_match_unfused_equations_bit_for_bit():
+    from torch.nn import functional as F
+    torch.manual_seed(37)
+    # 1. Fused hc_attn_down_inject [low_rank + hc, hc * width] vs separate down + inject
+    m_fused = Qwen4ExpReferenceModel('qwen4exp', 'unused')
+    m_split = Qwen4ExpReferenceModel('qwen4exp', 'unused')
+    for m in (m_fused, m_split):
+        m.epsilon = 1e-6
+        m.capture_stages = None
+        m.width = 2048
+        m.branches = 4
+        m.hc_low_rank = 256
+        m.ssm_group_count = 16
+        m.ssm_dt_rank = 32
+        m.ssm_state_size = 128
+    trunk = torch.randn(1, 2, 8192)
+    hc_norm = torch.rand(8192) + 0.5
+    hc_down = torch.randn(256, 8192) * 0.02
+    hc_inject = torch.randn(4, 8192) * 0.02
+    hc_up = torch.randn(8192, 256) * 0.02
+    hc_down_inject = torch.cat((hc_down, hc_inject), dim=0)
+    block_out = torch.randn(1, 2, 2048)
+
+    t_split = {
+        'blk.0.hc_attn_norm.weight': hc_norm,
+        'blk.0.hc_attn_down.weight': hc_down,
+        'blk.0.hc_attn_inject.weight': hc_inject,
+        'blk.0.hc_attn_up.weight': hc_up,
+    }
+    t_fused = {
+        'blk.0.hc_attn_norm.weight': hc_norm,
+        'blk.0.hc_attn_down_inject.weight': hc_down_inject,
+        'blk.0.hc_attn_up.weight': hc_up,
+    }
+    m_split.weights = SimpleNamespace(directory=t_split, tensor=lambda n: t_split[n], linear=lambda x, n: F.linear(x, t_split[n]))
+    m_fused.weights = SimpleNamespace(directory=t_fused, tensor=lambda n: t_fused[n], linear=lambda x, n: F.linear(x, t_fused[n]))
+    r_s, n_s, inj_s = m_split._gr_read(trunk, 'blk.0.', 'hc_attn', 0)
+    r_f, n_f, inj_f = m_fused._gr_read(trunk, 'blk.0.', 'hc_attn', 0)
+    assert inj_s is None and inj_f is not None
+    torch.testing.assert_close(r_f, r_s, rtol=1e-5, atol=1e-6)
+    out_s = m_split._gr_write(trunk, n_s, block_out, 'blk.0.', 'hc_attn', inj_s)
+    out_f = m_fused._gr_write(trunk, n_f, block_out, 'blk.0.', 'hc_attn', inj_f)
+    torch.testing.assert_close(out_f, out_s, rtol=1e-5, atol=1e-6)
+
+    # 2. Fused attn_qkv_gate [8192 + 4096, 2048] and ssm_beta_alpha [32 + 32, 2048] (beta first!)
+    x = torch.randn(1, 3, 2048) * 0.1
+    w_qkv = torch.randn(8192, 2048) * 0.02
+    w_gate = torch.randn(4096, 2048) * 0.02
+    w_beta = torch.randn(32, 2048) * 0.02
+    w_alpha = torch.randn(32, 2048) * 0.02
+    w_conv = torch.randn(8192, 4) * 0.05
+    w_a = -torch.rand(32)
+    w_dt = torch.randn(32)
+    w_snorm = torch.rand(128) + 0.5
+    w_out = torch.randn(2048, 4096) * 0.02
+    common = {
+        'blk.0.ssm_conv1d.weight': w_conv, 'blk.0.ssm_a': w_a,
+        'blk.0.ssm_dt.bias': w_dt, 'blk.0.ssm_norm.weight': w_snorm,
+        'blk.0.ssm_out.weight': w_out,
+    }
+    g_split = dict(common, **{
+        'blk.0.attn_qkv.weight': w_qkv, 'blk.0.attn_gate.weight': w_gate,
+        'blk.0.ssm_beta.weight': w_beta, 'blk.0.ssm_alpha.weight': w_alpha,
+    })
+    g_fused = dict(common, **{
+        'blk.0.attn_qkv_gate.weight': torch.cat((w_qkv, w_gate), dim=0),
+        'blk.0.ssm_beta_alpha.weight': torch.cat((w_beta, w_alpha), dim=0),
+    })
+    m_split.weights = SimpleNamespace(directory=g_split, tensor=lambda n: g_split[n], linear=lambda inp, n: F.linear(inp, g_split[n]))
+    m_fused.weights = SimpleNamespace(directory=g_fused, tensor=lambda n: g_fused[n], linear=lambda inp, n: F.linear(inp, g_fused[n]))
+    c_s, c_f = {}, {}
+    y_s = m_split._gdn(x, 'blk.0.', c_s, 0)
+    y_f = m_fused._gdn(x, 'blk.0.', c_f, 0)
+    torch.testing.assert_close(y_f, y_s, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(c_f['gdn_state'], c_s['gdn_state'], rtol=1e-5, atol=1e-6)
+
+
+def test_qwen4_35b_qsa_16q_2kv_and_ple_2048_match_dense_equations():
+    from torch.nn import functional as F
+    torch.manual_seed(41)
+    model = Qwen4ExpReferenceModel('qwen4exp', 'unused')
+    model.epsilon, model.rope_base = 1e-6, 1e7
+    model.capture_stages = None
+    model.width, model.branches = 2048, 4
+    model.head_count, model.kv_head_count, model.head_dim = 16, 2, 256
+    model.ratios = tuple(4 if (i + 1) % 4 == 0 else 0 for i in range(40))
+    length = 6
+    values = torch.randn(1, length, 5)
+    sizes = {'indexer.q_proj': 512, 'indexer.k_proj': 128,
+             'attn_q': 16 * 512, 'attn_k': 2 * 256, 'attn_v': 2 * 256}
+    matrices = {name: torch.randn(size, 5) * 0.1 for name, size in sizes.items()}
+    out_weight = torch.randn(5, 16 * 256) * 0.01
+    model._linear = lambda inp, prefix, name: F.linear(inp, out_weight if name == 'attn_output' else matrices[name])
+    model._norm = lambda inp, name, group=None: rms_gain(inp, torch.ones(inp.shape[-1]), 1e-6)
+    whole = model._qsa(values, '', {}, 3, 0)
+    positions = torch.arange(length)[None]
+    q, gate = F.linear(values, matrices['attn_q']).reshape(1, length, 16, 512).split(256, -1)
+    q = model._rope(model._norm(q, ''), positions)
+    k = model._rope(model._norm(F.linear(values, matrices['attn_k']).reshape(1, length, 2, 256), ''), positions)
+    v = F.linear(values, matrices['attn_v']).reshape(1, length, 2, 256)
+    k, v = k.repeat_interleave(8, 2), v.repeat_interleave(8, 2)
+    logits = torch.einsum('bqhd,bkhd->bhqk', q, k) / 16
+    logits = logits.masked_fill(~torch.ones(length, length, dtype=torch.bool).tril(), -torch.inf)
+    context = torch.einsum('bhqk,bkhd->bqhd', logits.softmax(-1), v)
+    expected = F.linear((context * gate.sigmoid()).flatten(-2), out_weight)
+    torch.testing.assert_close(whole, expected, rtol=1e-5, atol=1e-6)
+
+
+def test_q3_k_dequantize_matches_ggml_scalar_formula_bit_for_bit():
+    rng = np.random.default_rng(1234)
+    n_blocks = 3
+    raw_blocks = bytearray()
+    expected = []
+    for _ in range(n_blocks):
+        hmask = rng.integers(0, 256, size=32, dtype=np.uint8)
+        qs = rng.integers(0, 256, size=64, dtype=np.uint8)
+        sc = rng.integers(0, 256, size=12, dtype=np.uint8)
+        d = np.float16(rng.uniform(-2.0, 2.0))
+        d_f32 = float(np.float32(d))
+        raw_blocks.extend(hmask.tobytes())
+        raw_blocks.extend(qs.tobytes())
+        raw_blocks.extend(sc.tobytes())
+        raw_blocks.extend(struct.pack('<e', float(d)))
+
+        aux = list(struct.unpack('<III', sc.tobytes())) + [0]
+        kmask1, kmask2 = 0x03030303, 0x0F0F0F0F
+        tmp = aux[2]
+        aux[2] = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4)
+        aux[3] = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4)
+        aux[0] = (aux[0] & kmask2) | (((tmp >> 0) & kmask1) << 4)
+        aux[1] = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4)
+        scales = struct.unpack('<16b', struct.pack('<4I', *aux))
+        m = 1
+        is_idx = 0
+        for chunk in range(2):
+            q = qs[chunk * 32:(chunk + 1) * 32]
+            shift = 0
+            for _ in range(4):
+                dl = np.float32(d_f32 * (scales[is_idx] - 32))
+                is_idx += 1
+                for l in range(16):
+                    qval = ((int(q[l]) >> shift) & 3) - (0 if (int(hmask[l]) & m) else 4)
+                    expected.append(np.float32(dl * np.float32(qval)))
+                dl = np.float32(d_f32 * (scales[is_idx] - 32))
+                is_idx += 1
+                for l in range(16):
+                    qval = ((int(q[l + 16]) >> shift) & 3) - (0 if (int(hmask[l + 16]) & m) else 4)
+                    expected.append(np.float32(dl * np.float32(qval)))
+                shift += 2
+                m <<= 1
+    actual = dequantize(bytes(raw_blocks), T.Q3_K, (n_blocks, 256))
+    np.testing.assert_array_equal(actual.reshape(-1), np.array(expected, dtype=np.float32))
+    assert get_quantization_info(T.Q3_K)['block_bytes'] == 110

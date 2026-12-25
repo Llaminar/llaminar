@@ -16,6 +16,8 @@
 #include "backends/BackendManager.h"
 #include "execution/mtp/MTPSpecStatePublisher.h"
 #include "execution/mtp/MTPSpecTransactionDriver.h"
+#include "execution/prefix_cache/PrefixStateSnapshot.h"
+#include "kernels/cpu/gdn/CPUGatedDeltaNet.h"
 
 #include <algorithm>
 #include <array>
@@ -2464,4 +2466,295 @@ TEST(Test__MTPSpecStateContract, DeviceMetadataOwnerSpanParticipatesInCaptureIde
         shifted.accepted_restore_rows_device = std::span(owner).subspan(1);
         EXPECT_FALSE(stage.hasSameCaptureIdentity(shifted));
     }
+}
+
+/**
+ * @test Epoch-unchanged CPU GDN publication matches CPUSharedGDNSnapshots::materialize()
+ *       bitwise across every initial phase 0..7, full/partial/zero-accept rows,
+ *       epoch-crossing boundaries, non-zero tail bytes, mismatched phase words,
+ *       unauthenticated destinations, and double-publication idempotency.
+ */
+TEST(Test__MTPSpecStateContract, CPUSharedGDNEpochUnchangedPublicationMatchesMaterializeBitwise)
+{
+    const CPUGDNStateLayout layout(4, 16, 24);
+    const int heads = 4;
+    const int dk = 16;
+    const int dv = 24;
+    const int rows = 3;
+    const size_t head_span = CPUSharedGDNSnapshots::headFloats(layout, rows);
+    const size_t live_bytes = static_cast<size_t>(layout.floats()) * sizeof(float);
+
+    for (int initial_phase = 0; initial_phase < CPUGDNStateLayout::kPeriod; ++initial_phase)
+    {
+        for (int selected = 0; selected < rows; ++selected)
+        {
+            SCOPED_TRACE("initial_phase=" + std::to_string(initial_phase) +
+                         " selected=" + std::to_string(selected));
+
+            // Construct a canonical initial bank with distinct per-head matrix
+            // values, pre-existing records [0..initial_phase), and non-zero
+            // sentinel garbage in inactive tail records [initial_phase..7] so
+            // tail zeroing is explicitly proven.
+            std::vector<float> initial_bank(layout.floats(), 0.0f);
+            for (int h = 0; h < heads; ++h)
+            {
+                float *head_ptr = initial_bank.data() + static_cast<size_t>(h) * layout.headFloats();
+                head_ptr[0] = static_cast<float>(initial_phase);
+                for (int m = 0; m < layout.matrixFloats(); ++m)
+                {
+                    head_ptr[1 + m] = 0.01f * static_cast<float>((h + 1) * 97 + m);
+                }
+                for (int r = 0; r < CPUGDNStateLayout::kPeriod; ++r)
+                {
+                    float *rec = layout.record(head_ptr, r);
+                    for (int e = 0; e < layout.recordFloats(); ++e)
+                    {
+                        rec[e] = (r < initial_phase)
+                                     ? (0.125f * static_cast<float>(h * 13 + r * 7 + e))
+                                     : -999.5f; // Dirty inactive tail sentinel
+                    }
+                }
+            }
+
+            // Build immutable compact shared snapshots across all heads.
+            std::vector<float> slots(static_cast<size_t>(heads) * head_span, -777.0f);
+            for (int h = 0; h < heads; ++h)
+            {
+                CPUSharedGDNSnapshots view(
+                    layout,
+                    slots.data() + static_cast<size_t>(h) * head_span,
+                    rows);
+                const float *head_init = initial_bank.data() + static_cast<size_t>(h) * layout.headFloats();
+                view.begin(head_init, rows);
+                for (int row = 0; row < rows; ++row)
+                {
+                    std::vector<float> raw(layout.recordFloats());
+                    for (int e = 0; e < layout.recordFloats(); ++e)
+                        raw[static_cast<size_t>(e)] = 0.05f * static_cast<float>(h * 31 + row * 19 + e + 1);
+                    view.append(row, raw.data());
+                    const auto cand = view.candidate(row);
+                    if (cand.phase == 0)
+                    {
+                        // Simulate epoch boundary flush writing a distinct checkpoint matrix.
+                        std::vector<float> flushed(layout.headFloats(), 0.0f);
+                        for (int m = 0; m < layout.matrixFloats(); ++m)
+                            flushed[1 + m] = 100.0f + 0.01f * static_cast<float>(h * 53 + cand.checkpoint * 17 + m);
+                        view.crossed(row, flushed.data());
+                    }
+                }
+                view.complete();
+            }
+
+            // Reference: canonical CPUSharedGDNSnapshots::materialize().
+            std::vector<float> expected(layout.floats(), -1.0f);
+            for (int h = 0; h < heads; ++h)
+            {
+                CPUSharedGDNSnapshots(layout, slots.data() + static_cast<size_t>(h) * head_span, rows)
+                    .materialize(selected, expected.data() + static_cast<size_t>(h) * layout.headFloats());
+            }
+
+            uint64_t generation = 42;
+            const int accepted[1] = {selected};
+            auto step_plan = participantPlan(0, selected + 1);
+            step_plan.draft_count = rows;
+            step_plan.target_rows = rows + 1;
+            const auto batch = planBatch({step_plan});
+
+            // Case 1: Authenticated immutable_initial_bank == live destination.
+            // Both epoch-unchanged (checkpoint == 0) and epoch-crossed (checkpoint > 0)
+            // must produce 0-ULP bitwise identity with materialize().
+            {
+                FakePlannedCPUVerifierStateStage stage(live_bytes, 7);
+                std::vector<float> live_buf = initial_bank;
+                stage.destination_override = live_buf.data();
+                stage.compact_transaction = CPUSharedGDNTransaction{
+                    .slots = slots.data(),
+                    .slot_floats = slots.size(),
+                    .width = rows,
+                    .requests = 1,
+                    .live_width = rows,
+                    .heads = heads,
+                    .dk = dk,
+                    .dv = dv,
+                    .generation_authority = &generation,
+                    .generation = generation,
+                    .immutable_initial_bank = live_buf.data()};
+                const auto result = publishAcceptedMTPSpecStateFromVerifierRows(
+                    batch, accepted, {&stage}, DeviceId::cpu(), nullptr, true);
+                ASSERT_TRUE(result.ok) << result.error;
+                EXPECT_EQ(std::memcmp(live_buf.data(), expected.data(), live_bytes), 0);
+
+                // Double-publication idempotency: live_buf now holds candidate.phase != initial_phase
+                // (when checkpoint == 0), so re-publishing must still produce bitwise-identical output.
+                const auto replay = publishAcceptedMTPSpecStateFromVerifierRows(
+                    batch, accepted, {&stage}, DeviceId::cpu(), nullptr, true);
+                ASSERT_TRUE(replay.ok) << replay.error;
+                EXPECT_EQ(std::memcmp(live_buf.data(), expected.data(), live_bytes), 0);
+            }
+
+            // Case 2: Unauthenticated destination (immutable_initial_bank == nullptr)
+            // starting from uninitialized garbage must still copy full matrix cleanly.
+            {
+                FakePlannedCPUVerifierStateStage stage(live_bytes, 13);
+                std::vector<float> garbage_buf(layout.floats(), -12345.0f);
+                stage.destination_override = garbage_buf.data();
+                stage.compact_transaction = CPUSharedGDNTransaction{
+                    .slots = slots.data(),
+                    .slot_floats = slots.size(),
+                    .width = rows,
+                    .requests = 1,
+                    .live_width = rows,
+                    .heads = heads,
+                    .dk = dk,
+                    .dv = dv,
+                    .generation_authority = &generation,
+                    .generation = generation,
+                    .immutable_initial_bank = nullptr};
+                const auto result = publishAcceptedMTPSpecStateFromVerifierRows(
+                    batch, accepted, {&stage}, DeviceId::cpu(), nullptr, true);
+                ASSERT_TRUE(result.ok) << result.error;
+                EXPECT_EQ(std::memcmp(garbage_buf.data(), expected.data(), live_bytes), 0);
+            }
+
+            // Case 3: Prove epoch-0 matrix copy is genuinely skipped when
+            // authenticated (checkpoint == 0): poison slots checkpoint(0) ONLY
+            // and verify live matrix stays bit-identical to initial_bank!
+            const int prefix = initial_phase + selected + 1;
+            if (prefix / CPUGDNStateLayout::kPeriod == 0)
+            {
+                std::vector<float> poisoned_slots = slots;
+                for (int h = 0; h < heads; ++h)
+                {
+                    CPUSharedGDNSnapshots view(
+                        layout,
+                        poisoned_slots.data() + static_cast<size_t>(h) * head_span,
+                        rows);
+                    std::fill_n(view.checkpoint(0), layout.matrixFloats(), -88888.0f);
+                }
+                FakePlannedCPUVerifierStateStage stage(live_bytes, 19);
+                std::vector<float> live_buf = initial_bank;
+                stage.destination_override = live_buf.data();
+                stage.compact_transaction = CPUSharedGDNTransaction{
+                    .slots = poisoned_slots.data(),
+                    .slot_floats = poisoned_slots.size(),
+                    .width = rows,
+                    .requests = 1,
+                    .live_width = rows,
+                    .heads = heads,
+                    .dk = dk,
+                    .dv = dv,
+                    .generation_authority = &generation,
+                    .generation = generation,
+                    .immutable_initial_bank = live_buf.data()};
+                const auto result = publishAcceptedMTPSpecStateFromVerifierRows(
+                    batch, accepted, {&stage}, DeviceId::cpu(), nullptr, true);
+                ASSERT_TRUE(result.ok) << result.error;
+                EXPECT_EQ(std::memcmp(live_buf.data(), expected.data(), live_bytes), 0);
+            }
+        }
+    }
+}
+
+/**
+ * @test CPUGatedDeltaNet authenticates sharedPreservedInitialBank only on
+ *       initial-state-preserving shared verifier captures, and clears it on
+ *       PublishTerminalState or rebind.
+ */
+TEST(Test__MTPSpecStateContract, CPUGatedDeltaNetPreservedInitialBankAuthentication)
+{
+    CPUGatedDeltaNet kernel;
+    const CPUGDNStateLayout layout(2, 8, 8);
+    constexpr int rows = 3;
+    const size_t slot_floats = static_cast<size_t>(2) * CPUSharedGDNSnapshots::headFloats(layout, rows);
+    std::vector<float> slots(slot_floats, 0.0f);
+    std::vector<float> state(layout.floats(), 0.0f);
+    std::vector<float> qkv(static_cast<size_t>(rows) * (2 * 8 + 2 * 8 + 2 * 8), 0.1f);
+    std::vector<float> alpha(static_cast<size_t>(rows) * 2, 0.05f);
+    std::vector<float> beta(static_cast<size_t>(rows) * 2, 0.1f);
+    std::vector<float> alog(2, -0.5f);
+    std::vector<float> dt_bias(2, 0.0f);
+    std::vector<float> out(static_cast<size_t>(rows) * 2 * 8, 0.0f);
+
+    kernel.bindCPUSharedStateCapture(slots.data(), slots.size(), rows);
+    EXPECT_EQ(kernel.sharedPreservedInitialBank(slots.data()), nullptr);
+
+    // 1. executeMergedVerifierInTeam preserves `state` untouched -> authenticated!
+    ASSERT_TRUE(kernel.prepareMergedVerifierScratch(rows, 2, 2, 8, 8));
+    ASSERT_TRUE(kernel.executeMergedVerifierInTeam(
+        qkv.data(), 2 * 8 + 2 * 8 + 2 * 8,
+        alpha.data(), beta.data(), alog.data(), dt_bias.data(),
+        out.data(), state.data(),
+        rows, 2, 2, 8, 8, 0, true,
+        slots.data(), layout.floats(), rows));
+    EXPECT_EQ(kernel.sharedPreservedInitialBank(slots.data()), state.data());
+    EXPECT_EQ(kernel.sharedPreservedInitialBank(slots.data() + 1), nullptr);
+
+    // 2. chunkForwardMergedQKVWithStateSnapshots preserves initial state -> authenticated!
+    ASSERT_TRUE(kernel.chunkForwardMergedQKVWithStateSnapshots(
+        qkv.data(), 2 * 8 + 2 * 8 + 2 * 8,
+        alpha.data(), beta.data(), alog.data(), dt_bias.data(),
+        out.data(), state.data(),
+        rows, 2, 2, 8, 8, 0, 8, true,
+        slots.data(), layout.floats(), rows));
+    EXPECT_EQ(kernel.sharedPreservedInitialBank(slots.data()), state.data());
+
+    // 3. chunkForwardWithStateSnapshots uses PublishTerminalState -> NOT authenticated!
+    std::vector<float> q_sep(static_cast<size_t>(rows) * 2 * 8, 0.1f);
+    std::vector<float> k_sep(static_cast<size_t>(rows) * 2 * 8, 0.1f);
+    std::vector<float> v_sep(static_cast<size_t>(rows) * 2 * 8, 0.1f);
+    ASSERT_TRUE(kernel.chunkForwardWithStateSnapshots(
+        q_sep.data(), k_sep.data(), v_sep.data(),
+        alpha.data(), beta.data(), alog.data(), dt_bias.data(),
+        out.data(), state.data(),
+        rows, 2, 8, 8, 8, true,
+        slots.data(), layout.floats(), rows));
+    EXPECT_EQ(kernel.sharedPreservedInitialBank(slots.data()), nullptr);
+
+    // 4. Rebinding or resetting clears authentication.
+    std::fill(state.begin(), state.end(), 0.0f);
+    ASSERT_TRUE(kernel.prepareMergedVerifierScratch(rows, 2, 2, 8, 8));
+    ASSERT_TRUE(kernel.executeMergedVerifierInTeam(
+        qkv.data(), 2 * 8 + 2 * 8 + 2 * 8,
+        alpha.data(), beta.data(), alog.data(), dt_bias.data(),
+        out.data(), state.data(),
+        rows, 2, 2, 8, 8, 0, true,
+        slots.data(), layout.floats(), rows));
+    EXPECT_EQ(kernel.sharedPreservedInitialBank(slots.data()), state.data());
+    kernel.bindCPUSharedStateCapture(nullptr, 0, 0);
+    EXPECT_EQ(kernel.sharedPreservedInitialBank(slots.data()), nullptr);
+}
+
+/**
+ * @test PrefixCheckpointCaptureRequest payload policy defaults to Complete and
+ *       PrefixStateSnapshot preserves terminal_hidden_only through copy, swap,
+ *       and equality comparisons.
+ */
+TEST(Test__MTPSpecStateContract, TerminalHiddenOnlyCheckpointPolicyMetadataAndSwap)
+{
+    PrefixCheckpointCaptureRequest req;
+    EXPECT_EQ(req.payload_policy, PrefixCheckpointPayloadPolicy::Complete);
+    EXPECT_FALSE(req.valid());
+    req.sequence_index = 0;
+    req.logical_cached_tokens = 12;
+    req.maximum_main_append_tokens = 2;
+    req.maximum_shifted_append_tokens = 2;
+    req.payload_policy = PrefixCheckpointPayloadPolicy::TerminalHiddenOnly;
+    EXPECT_TRUE(req.valid());
+
+    PrefixStateSnapshot a;
+    a.valid = true;
+    a.logical_checkpoint = true;
+    a.terminal_hidden_only = true;
+    a.cached_tokens = 12;
+
+    PrefixStateSnapshot b;
+    b.valid = true;
+    b.logical_checkpoint = true;
+    b.terminal_hidden_only = false;
+    b.cached_tokens = 12;
+    EXPECT_NE(a, b);
+
+    a.swap(b);
+    EXPECT_FALSE(a.terminal_hidden_only);
+    EXPECT_TRUE(b.terminal_hidden_only);
 }

@@ -26,6 +26,7 @@
 
 #include <vector>
 #include <array>
+#include <atomic>
 #include "CPUFixedEpochObservations.h"
 #include "utils/PerfStatsCollector.h"
 #include "../../common/CPURequestStateBankView.h"
@@ -75,6 +76,18 @@ namespace llaminar2
          * independently owned stage transactions retain their own generation authority.
          */
         void bindCPUSharedStateCapture(float *slots,size_t slot_floats,int rows) override;
+        /**
+         * @brief Return the exact initial recurrence bank preserved untouched by
+         *        the most recent shared verifier capture on @p slots, or nullptr
+         *        if the initial bank was mutated (e.g., PublishTerminalState) or
+         *        another capture/execution invalidated it.
+         */
+        const float *sharedPreservedInitialBank(const float *slots) const noexcept
+        {
+            return (shared_valid_ && slots && shared_preserved_slots_ == slots)
+                       ? shared_preserved_initial_bank_
+                       : nullptr;
+        }
 
         bool restoreVerifierStateCaptureRow(float *dst_state, int row, void *stream) override;
 
@@ -209,7 +222,7 @@ namespace llaminar2
          * @param n_heads Local value head count.
          * @param d_k Key/query dimension per head.
          */
-        void prepareMergedDecodeScratch(int n_k_heads, int n_heads, int d_k);
+        void prepareMergedDecodeScratch(int n_k_heads, int n_heads, int d_k, const float *state = nullptr);
 
         /**
          * @brief Execute one-token merged-QKV GDN recurrence inside the caller's active OpenMP team.
@@ -223,7 +236,32 @@ namespace llaminar2
             const float *A_log, const float *dt_bias,
             float *output, float *state,
             int n_k_heads, int n_heads, int d_k, int d_v,
-            int global_v_head_offset, bool use_qk_l2norm);
+            int global_v_head_offset, bool use_qk_l2norm,
+            void (*post_head_fn)(int head, void *user_ctx) = nullptr,
+            void *post_head_ctx = nullptr);
+
+        /**
+         * @brief Pre-size multi-row grouped verifier scratch and shared-epoch metadata on thread 0.
+         */
+        bool prepareMergedVerifierScratch(int live_rows, int n_k_heads, int n_heads, int d_k, int d_v);
+
+        /**
+         * @brief Execute multi-row merged-QKV grouped verifier recurrence inside an active OpenMP team.
+         * @pre @ref prepareMergedVerifierScratch succeeded on thread 0 before the team started.
+         * @details Preserves exact bitwise arithmetic of @ref chunkForwardMergedQKVWithStateSnapshots
+         *          with zero extra OpenMP forks and optional fused per-head post-processing.
+         */
+        bool executeMergedVerifierInTeam(
+            const float *merged_qkv, int qkv_stride,
+            const float *alpha, const float *beta_raw,
+            const float *A_log, const float *dt_bias,
+            float *output, float *state,
+            int seq_len, int n_k_heads, int n_heads, int d_k, int d_v,
+            int global_v_head_offset, bool use_qk_l2norm,
+            float *state_snapshots, int snapshot_stride_floats,
+            int max_snapshot_rows,
+            void (*post_head_fn)(int head, void *user_ctx) = nullptr,
+            void *post_head_ctx = nullptr);
 
     private:
         /** @brief Same-kernel per-call telemetry, reset/reduced/published by its existing team. */
@@ -376,11 +414,23 @@ namespace llaminar2
         std::vector<float> k_scratch_;        ///< Preprocessed K buffer
         std::vector<float> gate_scratch_;     ///< Gate values
         std::vector<float> beta_sig_scratch_; ///< Sigmoid of beta
+        std::vector<float> prefill_x_scratch_;          ///< Precomputed contracted epoch queries [n_heads, seq_len, d_k]
+        std::vector<float> prefill_coeff_scratch_;      ///< Precomputed epoch coefficients [n_heads, seq_len, 8]
+        std::vector<uint8_t> prefill_subnormal_flags_;  ///< Per-(head, epoch) tiny-decay risk flags
         float *shared_slots_ = nullptr; ///< Arena-owned immutable transaction payload.
         size_t shared_slot_floats_ = 0; ///< Arena-admitted immutable checkpoint/log capacity.
         int shared_rows_ = 0, shared_heads_ = 0, shared_dk_ = 0, shared_dv_ = 0;
         int shared_width_ = 0, shared_requests_ = 0, shared_live_width_ = 0; ///< Published transaction identity.
         bool shared_valid_ = false;
+        const float *shared_preserved_initial_bank_ = nullptr; ///< Immutable initial bank preserved by runShared().
+        const float *shared_preserved_slots_ = nullptr; ///< Exact shared slot pointer matching shared_preserved_initial_bank_.
+        void invalidateSharedCaptureState() noexcept
+        {
+            shared_valid_ = false;
+            shared_preserved_initial_bank_ = nullptr;
+            shared_preserved_slots_ = nullptr;
+            merged_decode_stripe_exp_valid_ = false;
+        }
         /**
          * @brief Authenticate a bound transaction before any recurrence output.
          * @param requests Fixed number of request partitions in this call.
@@ -421,6 +471,29 @@ namespace llaminar2
         std::vector<float> request_state_bank_;
         int request_state_size_ = 0;
         int request_state_capacity_ = 0;
+        static constexpr int kMaxMergedDecodeAtomicHeads = 64;
+        static constexpr int kMaxMergedDecodeStripesPerHead = 8;
+        static constexpr int kMaxMergedDecodeStrip8PerHead = 16;
+        struct alignas(64) AlignedHeadCounter
+        {
+            std::atomic<int> count{0};
+        };
+        std::array<AlignedHeadCounter, kMaxMergedDecodeAtomicHeads> merged_decode_head_done_{};
+        alignas(64) std::atomic<int> merged_decode_flush_cursor_{0};
+        alignas(64) std::int8_t merged_decode_strip8_min_exp_[kMaxMergedDecodeAtomicHeads][kMaxMergedDecodeStrip8PerHead]{};
+        alignas(64) float merged_flush_local_k_[kMaxMergedDecodeAtomicHeads][128]{};
+        alignas(64) float merged_flush_q_contracted_[kMaxMergedDecodeAtomicHeads][128]{};
+        alignas(64) float merged_flush_coeffs_[kMaxMergedDecodeAtomicHeads][8]{};
+        alignas(64) float merged_flush_g_[kMaxMergedDecodeAtomicHeads]{};
+        alignas(64) float merged_flush_beta_[kMaxMergedDecodeAtomicHeads]{};
+        alignas(64) std::uint8_t merged_flush_fp64_mask_[kMaxMergedDecodeAtomicHeads]{};
+        alignas(64) std::uint8_t merged_flush_proj_fp64_mask_[kMaxMergedDecodeAtomicHeads]{};
+        alignas(64) std::uint8_t merged_flush_ctail_fp64_[kMaxMergedDecodeAtomicHeads]{};
+        bool merged_decode_stripe_exp_valid_ = false;
+        const float *merged_decode_last_state_ = nullptr;
+        int merged_decode_last_phase_ = -1;
+        int merged_decode_entry_phase_ = -1;
+        bool merged_decode_entry_exp_valid_ = false;
     };
 
 } // namespace llaminar2

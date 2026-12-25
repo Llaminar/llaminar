@@ -119,7 +119,8 @@ public:
         PreparedWeightStore &store,int serial_partition_width,const std::string &head_ready,
         std::optional<LMHeadStage::FusedShardLocalArgmax> fused_shard_local_argmax = std::nullopt,
         LMHeadShadowScreenPolicy lm_head_shadow_screen_policy = LMHeadShadowScreenPolicy::Standard1Pass,
-        const std::string &stage_name_override = {});
+        const std::string &stage_name_override = {},
+        std::optional<LMHeadStage::CPUShadowScreenConfig> cpu_shadow_screen = std::nullopt);
     /**
      * @brief Append per-branch hidden norm, embedding norm, branch concat and native original FC.
      * @param graph Participant-local graph already containing the canonical embedding producer.

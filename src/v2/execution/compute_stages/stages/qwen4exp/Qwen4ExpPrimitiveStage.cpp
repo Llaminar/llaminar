@@ -390,11 +390,16 @@ qwen4exp::AcceptedPrefix Qwen4ExpPrimitiveStage::acceptedPrefix(const Qwen4ExpSt
 
 IComputeStage::CPURetainedTeamMode Qwen4ExpPrimitiveStage::cpuRetainedTeamMode() const noexcept
 {
-    if (!device().is_cpu() || params_.rows.capacity != 1 || params_.rows.liveRows.has_value())
+    if (!device().is_cpu() || params_.rows.capacity < 1 || params_.rows.liveRows.has_value())
         return CPURetainedTeamMode::None;
     if (const auto *norm = std::get_if<BranchRMSNorm>(&params_.operation))
     {
         if (norm->single_q8)
+            return CPURetainedTeamMode::None;
+    }
+    if (const auto *wn = std::get_if<ResidualWriteBranchRMSNorm>(&params_.operation))
+    {
+        if (wn->single_q8 || wn->write_projection)
             return CPURetainedTeamMode::None;
     }
     return CPURetainedTeamMode::CollectiveTeam;

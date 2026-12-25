@@ -800,6 +800,48 @@ namespace
         EXPECT_FLOAT_EQ(data.float_data[6], 1.1f);
     }
 
+    /**
+     * @test Regression for 2xCPU OpenCode stochastic server crash:
+     *       unseeded stochastic requests (`temperature > 0`, `seed == 0`) must
+     *       resolve a fresh non-zero float-exact seed ONCE on root and
+     *       broadcast that exact seed to all worker ranks so rank 0 and rank 1
+     *       never independently seed `Sampler(0)` from `std::random_device` and
+     *       desynchronize MTP draft depths (`MoERankBatchDispatchStage` key mismatch).
+     */
+    TEST_F(Test__MPICoordinatedMode, SetSamplingResolvesUnseededStochasticEntropyOnceOnRoot)
+    {
+        auto [runner, mock, mpi] = createRunner(0, 2);
+        runner->setMPICoordinatedMode(true);
+
+        SamplingParams stochastic_unseeded;
+        stochastic_unseeded.temperature = 0.7f;
+        stochastic_unseeded.top_p = 0.95f;
+        stochastic_unseeded.top_k = 20;
+        stochastic_unseeded.seed = 0;
+
+        runner->setSamplingParams(stochastic_unseeded);
+
+        ASSERT_EQ(mpi->broadcastCount(), 2u);
+        const auto &data = mpi->broadcasts()[1];
+        EXPECT_EQ(data.type, RecordingMPIContext::BroadcastRecord::Type::FLOAT);
+        ASSERT_EQ(data.float_data.size(), 7u);
+        const uint64_t broadcast_seed = static_cast<uint64_t>(data.float_data[3]);
+        EXPECT_GT(broadcast_seed, 0u);
+        EXPECT_LE(broadcast_seed, 0x800000u);
+        // Root must install the exact same resolved non-zero seed it broadcast.
+        EXPECT_EQ(runner->getSamplingParams().seed, broadcast_seed);
+        EXPECT_FLOAT_EQ(static_cast<float>(broadcast_seed), data.float_data[3]);
+
+        // Greedy unseeded requests remain seed=0 unchanged.
+        SamplingParams greedy_unseeded;
+        greedy_unseeded.temperature = 0.0f;
+        greedy_unseeded.seed = 0;
+        runner->setSamplingParams(greedy_unseeded);
+        ASSERT_EQ(mpi->broadcastCount(), 4u);
+        EXPECT_FLOAT_EQ(mpi->broadcasts()[3].float_data[3], 0.0f);
+        EXPECT_EQ(runner->getSamplingParams().seed, 0u);
+    }
+
     // =========================================================================
     // setStopTokens() Coordination Tests
     // =========================================================================

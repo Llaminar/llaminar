@@ -344,5 +344,248 @@ TEST(ROCmGroupedVerifierCodebookDispatch, PredictorQ40DispatchesM1Q4Compact8And1
     }
 }
 
+TEST(ROCmGroupedVerifierCodebookDispatch, CoversQwen435BA3BQuantsM1TP4InlinePeerPushAndPredictorWithoutCompat)
+{
+    using namespace grouped_verifier_hc_ffn;
+    constexpr int kQ4K = 5;
+    constexpr int kQ5K = 7;
+    constexpr int kQ6K = 8;
+    constexpr int kQ8_0 = 19;
+
+    auto makeQwen4Inv = [](int row_capacity, int hc_cb, int sh_gu_cb, int sh_dn_cb,
+                           std::uint64_t gu_mask, std::uint64_t dn_mask,
+                           int width, WeightEncoding router_enc) noexcept {
+        auto inv = makeVerifierHCFFNInv(row_capacity, hc_cb, sh_gu_cb, sh_dn_cb, gu_mask, dn_mask);
+        inv.hc.hidden = 2048;
+        inv.hc.low_rank = 256;
+        inv.num_experts = 256;
+        inv.top_k = 8;
+        inv.routed_intermediate = width;
+        inv.shared_intermediate = width;
+        inv.router_weights.encoding = router_enc;
+        inv.router_weights.n = 256;
+        inv.router_weights.k = 2048;
+        const int dn_kp = (width == 128) ? 4 : 16;
+        inv.routed_down_k_partitions = dn_kp;
+        inv.shared_down.k_partitions = dn_kp;
+        return inv;
+    };
+
+    // 1. 4xMI50 TP=4 M=1 trunk & predictor mixes dispatch to dedicated inline-PeerPush Qwen4 M1 megakernels.
+    struct M1Case
+    {
+        const char *label;
+        int r_gu;
+        int r_dn;
+        WeightEncoding router_enc;
+    };
+    const std::array<M1Case, 7> kM1Cases{{
+        {"UD-Q4_K_XL_trunk", kQ4K, kQ6K, WeightEncoding::FP16},
+        {"UD-Q5_K_M_trunk", kQ5K, kQ6K, WeightEncoding::FP16},
+        {"UD-Q6_K_XL_trunk", kQ6K, kQ6K, WeightEncoding::FP16},
+        {"Q8_0_fp16_router", kQ8_0, kQ8_0, WeightEncoding::FP16},
+        {"Q8_0_fp32_router", kQ8_0, kQ8_0, WeightEncoding::FP32},
+        {"Q4K_Q5K_mix", kQ4K, kQ5K, WeightEncoding::FP16},
+        {"Q5K_Q5K_mix", kQ5K, kQ5K, WeightEncoding::FP16},
+    }};
+    for (const auto &c : kM1Cases)
+    {
+        bool iq = false, compat = true;
+        const auto inv = makeQwen4Inv(1, kQ8_0, kQ8_0, kQ8_0, bit64(c.r_gu), bit64(c.r_dn), 128, c.router_enc);
+        const void *fn = resolveROCmGroupedVerifierHCFFNKernel(inv, 9, 64, 60, iq, compat);
+        ASSERT_NE(fn, nullptr) << c.label;
+        EXPECT_FALSE(compat) << c.label;
+        EXPECT_FALSE(iq) << c.label;
+        EXPECT_TRUE(isROCmHCFFNM1TP4InlinePeerPushKernel(fn)) << c.label;
+    }
+
+    // 2. 1xMI50 (Fr=Fs=512) M=1 trunk mixes dispatch to dedicated single-GPU Qwen4 M1 megakernel
+    //    (non-compat, non-PeerPush, distinct from TP=4 M=1 and Compact8/1024).
+    const void *fn_single_ref = nullptr;
+    for (const auto &c : kM1Cases)
+    {
+        bool iq = false, compat = true;
+        const auto inv_single = makeQwen4Inv(1, kQ8_0, kQ8_0, kQ8_0, bit64(c.r_gu), bit64(c.r_dn), 512, c.router_enc);
+        const void *fn_single = resolveROCmGroupedVerifierHCFFNKernel(inv_single, 9, 64, 60, iq, compat);
+        ASSERT_NE(fn_single, nullptr) << "1xMI50 " << c.label;
+        EXPECT_FALSE(compat) << "1xMI50 " << c.label;
+        EXPECT_FALSE(iq) << "1xMI50 " << c.label;
+        EXPECT_FALSE(isROCmHCFFNM1TP4InlinePeerPushKernel(fn_single)) << "1xMI50 " << c.label;
+
+        bool iq_tp4 = false, compat_tp4 = true;
+        const auto inv_tp4 = makeQwen4Inv(1, kQ8_0, kQ8_0, kQ8_0, bit64(c.r_gu), bit64(c.r_dn), 128, c.router_enc);
+        const void *fn_tp4 = resolveROCmGroupedVerifierHCFFNKernel(inv_tp4, 9, 64, 60, iq_tp4, compat_tp4);
+        EXPECT_NE(fn_single, fn_tp4) << "1xMI50 M=1 must be distinct from TP=4 M=1 for " << c.label;
+
+        bool iq_c8 = false, compat_c8 = true;
+        const auto inv_c8 = makeQwen4Inv(8, kQ8_0, kQ8_0, kQ8_0, bit64(c.r_gu), bit64(c.r_dn), 512, c.router_enc);
+        const void *fn_c8 = resolveROCmGroupedVerifierHCFFNKernel(inv_c8, 9, 64, 60, iq_c8, compat_c8);
+        EXPECT_NE(fn_single, fn_c8) << "1xMI50 M=1 must be distinct from Compact8 for " << c.label;
+        if (fn_single_ref == nullptr)
+            fn_single_ref = fn_single;
+    }
+
+    // 3. Predictor blk.40 homogeneous mixes (UD-Q4_K_XL Q5_K, UD-Q5_K_M Q6_K, Q8_0) stay off ShardGen across M=1,8 and TP=4/1.
+    for (const int cb : std::array<int, 3>{kQ5K, kQ6K, kQ8_0})
+    {
+        for (const int cap : std::array<int, 2>{1, 8})
+        {
+            for (const int width : std::array<int, 2>{128, 512})
+            {
+                bool iq = false, compat = true;
+                const auto inv = makeQwen4Inv(cap, cb, cb, cb, bit64(cb), bit64(cb), width, WeightEncoding::FP16);
+                const void *fn = resolveROCmGroupedVerifierHCFFNKernel(inv, 9, 64, 60, iq, compat);
+                ASSERT_NE(fn, nullptr) << "cb=" << cb << " cap=" << cap << " width=" << width;
+                EXPECT_FALSE(compat) << "cb=" << cb << " cap=" << cap << " width=" << width;
+            }
+        }
+    }
+
+    // 4. Qwen4-35B-A3B ALL 20 quantized asymmetric routed pairs + mixed {Q4_K, Q5_K, Q6_K, Q8_0}
+    //    HC_Up & Shared & blk.40 quantised injection stay off ShardGen across M=1 (TP=4 inline PeerPush + 1xMI50)
+    //    and grouped M=8, and BF16 floating mixes route cleanly to ShardFloat (non-compat).
+    {
+        constexpr std::array<std::pair<int, int>, 20> kAll20Pairs{{
+            {16, 15}, {17, 15}, {15, 14}, {15, 13}, {14, 13},
+            {13, 12}, {13, 11}, {12, 11}, {12, 24}, {11, 24},
+            {11, 5},  {24, 5},  {24, 7},  {5, 5},   {5, 7},
+            {5, 8},   {7, 7},   {7, 8},   {8, 8},   {19, 19},
+        }};
+        for (const auto &[r_gu, r_dn] : kAll20Pairs)
+        {
+            for (const int hcu_cb : std::array<int, 4>{kQ4K, kQ5K, kQ6K, kQ8_0})
+            {
+                const int sh_cb = (hcu_cb == kQ4K) ? kQ5K : hcu_cb;
+                // M=1 TP=4 inline PeerPush
+                {
+                    auto inv = makeQwen4Inv(1, kQ8_0, sh_cb, sh_cb, bit64(r_gu), bit64(r_dn), 128, WeightEncoding::FP16);
+                    inv.hc.hc_up.quantised.codebook_id = static_cast<std::uint8_t>(hcu_cb);
+                    bool iq = false, compat = true;
+                    const void *fn = resolveROCmGroupedVerifierHCFFNKernel(inv, 9, 64, 60, iq, compat);
+                    ASSERT_NE(fn, nullptr) << "M1 TP4 r_gu=" << r_gu << " r_dn=" << r_dn << " hcu=" << hcu_cb;
+                    EXPECT_FALSE(compat) << "M1 TP4 r_gu=" << r_gu << " r_dn=" << r_dn << " hcu=" << hcu_cb;
+                    EXPECT_TRUE(isROCmHCFFNM1TP4InlinePeerPushKernel(fn))
+                        << "M1 TP4 inline PeerPush r_gu=" << r_gu << " r_dn=" << r_dn << " hcu=" << hcu_cb;
+                }
+                // M=1 1xMI50 (Fr=512)
+                {
+                    auto inv = makeQwen4Inv(1, kQ8_0, sh_cb, sh_cb, bit64(r_gu), bit64(r_dn), 512, WeightEncoding::FP16);
+                    inv.hc.hc_up.quantised.codebook_id = static_cast<std::uint8_t>(hcu_cb);
+                    bool iq = false, compat = true;
+                    const void *fn = resolveROCmGroupedVerifierHCFFNKernel(inv, 9, 64, 60, iq, compat);
+                    ASSERT_NE(fn, nullptr) << "M1 1x r_gu=" << r_gu << " r_dn=" << r_dn << " hcu=" << hcu_cb;
+                    EXPECT_FALSE(compat) << "M1 1x r_gu=" << r_gu << " r_dn=" << r_dn << " hcu=" << hcu_cb;
+                    EXPECT_FALSE(isROCmHCFFNM1TP4InlinePeerPushKernel(fn));
+                }
+                // Grouped M=8
+                {
+                    auto inv = makeQwen4Inv(8, kQ8_0, sh_cb, sh_cb, bit64(r_gu), bit64(r_dn), 128, WeightEncoding::FP16);
+                    inv.hc.hc_up.quantised.codebook_id = static_cast<std::uint8_t>(hcu_cb);
+                    bool iq = false, compat = true;
+                    const void *fn = resolveROCmGroupedVerifierHCFFNKernel(inv, 9, 64, 60, iq, compat);
+                    ASSERT_NE(fn, nullptr) << "M8 r_gu=" << r_gu << " r_dn=" << r_dn << " hcu=" << hcu_cb;
+                    EXPECT_FALSE(compat) << "M8 r_gu=" << r_gu << " r_dn=" << r_dn << " hcu=" << hcu_cb;
+                }
+            }
+        }
+        // blk.40 quantised non-Q8 injection (Q4_K / Q5_K / Q6_K) stays off ShardGen
+        for (const int cb : std::array<int, 3>{kQ4K, kQ5K, kQ6K})
+        {
+            auto inv = makeQwen4Inv(8, cb, cb, cb, bit64(cb), bit64(cb), 128, WeightEncoding::FP16);
+            inv.hc.injection.encoding = WeightEncoding::NativeQuantised;
+            inv.hc.injection.quantised.codebook_id = static_cast<std::uint8_t>(cb);
+            bool iq = false, compat = true;
+            const void *fn = resolveROCmGroupedVerifierHCFFNKernel(inv, 9, 64, 60, iq, compat);
+            ASSERT_NE(fn, nullptr) << "blk.40 quant inj cb=" << cb;
+            EXPECT_FALSE(compat) << "blk.40 quant inj cb=" << cb;
+        }
+        // BF16 floating routed + HC/Shared routes cleanly to ShardFloat (non-compat)
+        {
+            auto inv = makeQwen4Inv(8, kQ8_0, kQ8_0, kQ8_0, 0u, 0u, 128, WeightEncoding::FP16);
+            inv.hc.hc_up.encoding = WeightEncoding::BF16;
+            inv.hc.two_term_up = false;
+            inv.shared_gate.encoding = WeightEncoding::BF16;
+            inv.shared_up.encoding = WeightEncoding::BF16;
+            inv.shared_down.encoding = WeightEncoding::BF16;
+            inv.routed_weight_format = DeviceMoEWeightFormat::BF16;
+            bool iq = false, compat = true;
+            const void *fn = resolveROCmGroupedVerifierHCFFNKernel(inv, 9, 64, 60, iq, compat);
+            ASSERT_NE(fn, nullptr);
+            EXPECT_FALSE(compat);
+        }
+    }
+
+    // 5. Qwen4-35B-A3B QSA Pre & Post (H=2048, R=256) stay off ShardGen across TP=4 (LocalQ=4, LocalKV=1)
+    //    and 1xMI50 (LocalQ=16, LocalKV=2), both M=1 Compact1 and grouped M=8, including mixed hc_up and blk.40 inj.
+    using namespace grouped_verifier_qsa;
+    for (const std::pair<int, int> &heads : std::array<std::pair<int, int>, 2>{{{4, 1}, {16, 2}}})
+    {
+        const int local_q = heads.first;
+        const int local_kv = heads.second;
+        for (const std::uint8_t cb : std::array<std::uint8_t, 4>{19u, 8u, 7u, 5u})
+        {
+            for (const int cap : std::array<int, 2>{1, 8})
+            {
+                GroupedVerifierQSAPreInvocation pre{};
+                pre.row_capacity = cap;
+                pre.hc.hidden = 2048;
+                pre.hc.low_rank = 256;
+                pre.hc.hc_down.quantised.codebook_id = cb;
+                pre.hc.hc_up.quantised.codebook_id = cb;
+                pre.hc.injection.encoding = WeightEncoding::NativeQuantised;
+                pre.hc.injection.quantised.codebook_id = cb;
+                pre.has_qsa_indexer = true;
+                pre.qsa_key.encoding = WeightEncoding::BF16;
+                pre.has_query_proj = true;
+                pre.qsa_query.encoding = WeightEncoding::BF16;
+                pre.wq.quantised.codebook_id = cb;
+                pre.wk.quantised.codebook_id = cb;
+                pre.wv.quantised.codebook_id = cb;
+                pre.local_q_heads = local_q;
+                pre.local_kv_heads = local_kv;
+
+                bool iq = false, compat = true;
+                const void *fn_pre = resolveROCmGroupedVerifierQSAPreKernel(pre, iq, compat);
+                EXPECT_NE(fn_pre, nullptr) << "Qwen4 QSA Pre lq=" << local_q << " lkv=" << local_kv << " cb=" << int(cb) << " cap=" << cap;
+                EXPECT_FALSE(compat) << "Qwen4 QSA Pre fell into ShardGen lq=" << local_q << " lkv=" << local_kv << " cb=" << int(cb) << " cap=" << cap;
+
+                GroupedVerifierQSAPostInvocation post{};
+                post.row_capacity = cap;
+                post.hidden = 2048;
+                post.feature_dim = local_q * 256;
+                post.wo.quantised.codebook_id = cb;
+                bool iq_post = false, compat_post = true;
+                const void *fn_post = resolveROCmGroupedVerifierQSAPostKernel(post, iq_post, compat_post);
+                EXPECT_NE(fn_post, nullptr) << "Qwen4 QSA Post fd=" << post.feature_dim << " cb=" << int(cb) << " cap=" << cap;
+                EXPECT_FALSE(compat_post) << "Qwen4 QSA Post fell into ShardGen fd=" << post.feature_dim << " cb=" << int(cb) << " cap=" << cap;
+            }
+        }
+        // Mixed (hcd=Q8_0, hcu=Q4_K/Q6_K, qkv=Q5_K/Q6_K/Q8_0) QSA Pre mixes
+        for (const auto &[hcu_cb, qkv_cb] : std::array<std::pair<std::uint8_t, std::uint8_t>, 5>{
+                 {{5u, 7u}, {5u, 8u}, {5u, 5u}, {5u, 19u}, {8u, 7u}}})
+        {
+            GroupedVerifierQSAPreInvocation pre{};
+            pre.row_capacity = 8;
+            pre.hc.hidden = 2048;
+            pre.hc.low_rank = 256;
+            pre.hc.hc_down.quantised.codebook_id = 19u;
+            pre.hc.hc_up.quantised.codebook_id = hcu_cb;
+            pre.hc.injection.encoding = WeightEncoding::NativeQuantised;
+            pre.hc.injection.quantised.codebook_id = 19u;
+            pre.has_qsa_indexer = true;
+            pre.qsa_key.encoding = WeightEncoding::BF16;
+            pre.wq.quantised.codebook_id = qkv_cb;
+            pre.wk.quantised.codebook_id = qkv_cb;
+            pre.wv.quantised.codebook_id = qkv_cb;
+            pre.local_q_heads = local_q;
+            pre.local_kv_heads = local_kv;
+            bool iq = false, compat = true;
+            const void *fn_pre = resolveROCmGroupedVerifierQSAPreKernel(pre, iq, compat);
+            EXPECT_NE(fn_pre, nullptr) << "Mixed QSA Pre hcu=" << int(hcu_cb) << " qkv=" << int(qkv_cb);
+            EXPECT_FALSE(compat) << "Mixed QSA Pre fell into ShardGen hcu=" << int(hcu_cb) << " qkv=" << int(qkv_cb);
+        }
+    }
+}
+
 } // namespace
 } // namespace llaminar2::rocm

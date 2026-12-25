@@ -478,6 +478,18 @@ namespace llaminar2
         }
 
         pending_mtp_spec_verifier_input_plan_ = plan;
+        if (!state_.device_id.is_gpu())
+        {
+            mtp_verifier_outcome_graph_mode_ = plan.cpu_greedy_compact_shard_argmax
+                ? MTPVerifierOutcomeGraphMode::Greedy
+                : MTPVerifierOutcomeGraphMode::Disabled;
+            greedy_verifier_outcome_graph_transaction_ = {};
+            if (plan.cpu_greedy_compact_shard_argmax)
+            {
+                greedy_verifier_outcome_graph_transaction_.state =
+                    GreedyVerifierOutcomeGraphState::Armed;
+            }
+        }
         pending_mtp_verifier_device_token_plan_.reset();
         pending_mtp_verifier_device_token_batch_plan_.reset();
         mtp_publication_base_cache_snapshot_ready_ = false;
@@ -492,6 +504,11 @@ namespace llaminar2
     void DeviceGraphOrchestrator::clearMTPSpecVerifierInputPlan()
     {
         pending_mtp_spec_verifier_input_plan_.reset();
+        if (!state_.device_id.is_gpu())
+        {
+            mtp_verifier_outcome_graph_mode_ = MTPVerifierOutcomeGraphMode::Disabled;
+            greedy_verifier_outcome_graph_transaction_ = {};
+        }
         pending_mtp_verifier_device_token_plan_.reset();
         pending_mtp_verifier_device_token_batch_plan_.reset();
         /*
@@ -4726,6 +4743,212 @@ namespace llaminar2
                   : "persistent_workspace"},
              {"rows", std::to_string(expected_rows)}});
 
+        return true;
+    }
+
+    bool DeviceGraphOrchestrator::commitMTPShiftedRowsFromCheckpointAndPartialForward(
+        const PrefixStateSnapshot &checkpoint,
+        const int32_t *tokens,
+        int token_count,
+        int main_forward_token_count,
+        bool allow_speculative_discard,
+        int position_offset_override)
+    {
+        if (!graph_builder_ || !graph_builder_->config().mtp.enabled)
+            return true;
+        if (state_.device_id.is_gpu())
+        {
+            LOG_ERROR("[DeviceGraphOrchestrator] Batched checkpoint+partial MTP shifted-row commit is CPU-only");
+            return false;
+        }
+        if (!checkpoint.valid || checkpoint.cached_tokens <= 0)
+        {
+            LOG_ERROR("[DeviceGraphOrchestrator] Batched checkpoint+partial MTP shifted-row commit requires a valid non-empty checkpoint");
+            return false;
+        }
+        if (checkpoint.mtp_shifted_origin != graph_builder_->config().mtpShiftedCacheOrigin())
+        {
+            LOG_ERROR("[DeviceGraphOrchestrator] Batched checkpoint+partial MTP shifted-row commit shifted-origin mismatch");
+            return false;
+        }
+        if (!tokens || token_count <= 0)
+        {
+            LOG_ERROR("[DeviceGraphOrchestrator] Batched checkpoint+partial MTP shifted-row commit requires accepted tokens");
+            return false;
+        }
+        if (token_count > mtp_sidecar_condition_token_slot_width_)
+        {
+            LOG_ERROR("[DeviceGraphOrchestrator] Batched checkpoint+partial MTP shifted-row commit exceeds graph capacity: rows="
+                      << token_count << " capacity=" << mtp_sidecar_condition_token_slot_width_);
+            return false;
+        }
+        const int partial_rows = token_count - 1;
+        if (partial_rows > 0 &&
+            (main_forward_token_count < partial_rows || !state_.hidden))
+        {
+            LOG_ERROR("[DeviceGraphOrchestrator] Batched checkpoint+partial MTP shifted-row commit requires "
+                      << partial_rows << " verifier hidden rows (main_forward_token_count="
+                      << main_forward_token_count << ")");
+            return false;
+        }
+
+        const int position_offset =
+            position_offset_override >= 0
+                ? position_offset_override
+                : checkpoint.cached_tokens;
+        if (position_offset != checkpoint.cached_tokens || position_offset < 0)
+        {
+            LOG_ERROR("[DeviceGraphOrchestrator] Batched checkpoint+partial MTP shifted-row commit anchor mismatch: checkpoint_cached="
+                      << checkpoint.cached_tokens << " position_offset=" << position_offset);
+            return false;
+        }
+
+        IKVCache *cache = state_.mtp_kv_caches.empty() ? nullptr : state_.mtp_kv_caches[0].get();
+        if (!cache)
+        {
+            LOG_ERROR("[DeviceGraphOrchestrator] Batched checkpoint+partial MTP shifted-row commit requires an initialized MTP KV cache");
+            return false;
+        }
+
+        const PrefixBlockHandle *terminal_handle = nullptr;
+        if (checkpoint.logical_checkpoint)
+        {
+            if (checkpoint.blocks.size() > 1)
+            {
+                LOG_ERROR("[DeviceGraphOrchestrator] Logical checkpoint has multiple payload blocks");
+                return false;
+            }
+            if (!checkpoint.blocks.empty())
+                terminal_handle = &checkpoint.blocks.front();
+        }
+        else if (!checkpoint.blocks.empty())
+        {
+            terminal_handle = &checkpoint.blocks.back();
+        }
+        const int width = graph_builder_->config().residualWidth();
+        const ResidualRowGeometry residual_rows(width);
+        if (!terminal_handle ||
+            !terminal_handle->layout.includes_terminal_hidden ||
+            !terminal_handle->has_terminal_hidden ||
+            !terminal_handle->terminal_hidden ||
+            terminal_handle->layout.terminal_hidden_bytes != residual_rows.rowBytes())
+        {
+            LOG_ERROR("[DeviceGraphOrchestrator] Batched checkpoint+partial MTP shifted-row commit missing valid host terminal hidden payload");
+            return false;
+        }
+
+        const int expected_cached_tokens =
+            mtpShiftedAppendBoundaryRows(position_offset, 0, cache->stateOwnership().shifted_origin);
+        const bool may_discard_speculative_rows =
+            allow_speculative_discard || mtp_max_draft_depth_ > 1;
+        if (!prepareShiftedMTPKVCommitBoundary(
+                *cache,
+                /*depth=*/0,
+                /*request_index=*/0,
+                expected_cached_tokens,
+                may_discard_speculative_rows,
+                /*stream=*/nullptr,
+                /*transaction=*/nullptr,
+                "shifted_rows_checkpoint_and_partial_forward_commit"))
+        {
+            return false;
+        }
+
+        PerfStatsCollector::ScopedTimer timer(
+            "mtp",
+            "shifted_rows_checkpoint_and_partial_commit",
+            perfPhaseName(),
+            state_.device_id.toString(),
+            {{"rows", std::to_string(token_count)}});
+
+        if (!ensureMTPTerminalHiddenBuffer(token_count))
+            return false;
+        state_.mtp_terminal_hidden_publication.invalidate();
+        if (!beginMTPTerminalHiddenMailboxWrite(
+                /*stream=*/nullptr,
+                "mtp_shifted_checkpoint_and_partial_commit"))
+        {
+            return false;
+        }
+
+        residual_rows.validate(state_.prefix_terminal_hidden->shape());
+        void *dst_raw = state_.prefix_terminal_hidden->raw_mutable_data();
+        if (!dst_raw)
+        {
+            LOG_ERROR("[DeviceGraphOrchestrator] Missing CPU destination pointer for batched checkpoint+partial commit");
+            return false;
+        }
+        const size_t row_bytes = residual_rows.rowBytes();
+        std::memcpy(dst_raw, terminal_handle->terminal_hidden, row_bytes);
+        if (partial_rows > 0)
+        {
+            residual_rows.validate(state_.hidden->shape());
+            if (state_.hidden->rows() < static_cast<size_t>(main_forward_token_count))
+            {
+                LOG_ERROR("[DeviceGraphOrchestrator] Verifier hidden tensor too small for batched checkpoint+partial commit");
+                return false;
+            }
+            const void *src_raw = state_.hidden->raw_data();
+            if (!src_raw)
+            {
+                LOG_ERROR("[DeviceGraphOrchestrator] Missing CPU source hidden pointer for batched checkpoint+partial commit");
+                return false;
+            }
+            std::memcpy(
+                static_cast<std::byte *>(dst_raw) + row_bytes,
+                src_raw,
+                static_cast<size_t>(partial_rows) * row_bytes);
+        }
+        TransferEngine::publishHostWrite(state_.prefix_terminal_hidden.get());
+        if (arena_ && arena_->isRegistered(BufferId::PREFIX_TERMINAL_HIDDEN))
+        {
+            arena_->markWrittenFlagsOnly(BufferId::PREFIX_TERMINAL_HIDDEN, DeviceId::cpu());
+        }
+        state_.mtp_terminal_hidden_publication.publishCheckpointRestore();
+        if (!publishMTPTerminalHiddenMailboxReady(
+                /*stream=*/nullptr,
+                "mtp_shifted_checkpoint_and_partial_commit"))
+        {
+            return false;
+        }
+
+        if (!executeMTPDepth0Batched(
+                tokens,
+                token_count,
+                state_.prefix_terminal_hidden.get(),
+                position_offset,
+                kMTPDecodeCatchupContext,
+                /*kv_cache_only=*/true,
+                BufferId::PREFIX_TERMINAL_HIDDEN,
+                /*defer_final_sync=*/false))
+        {
+            return false;
+        }
+
+        if (main_forward_token_count > 0 &&
+            !refreshMTPTerminalHiddenState(
+                main_forward_token_count,
+                1,
+                /*stream=*/nullptr))
+        {
+            LOG_ERROR("[DeviceGraphOrchestrator] Failed to restore terminal hidden after batched checkpoint+partial MTP shifted-row commit");
+            return false;
+        }
+
+        PerfStatsCollector::addCounter(
+            "mtp",
+            "shifted_rows_committed",
+            static_cast<double>(token_count),
+            perfPhaseName(),
+            state_.device_id.toString());
+        PerfStatsCollector::addCounter(
+            "mtp",
+            "shifted_row_catchup_sidecar_batches",
+            1.0,
+            perfPhaseName(),
+            state_.device_id.toString(),
+            {{"rows", std::to_string(token_count)},
+             {"source", "checkpoint_and_partial_forward"}});
         return true;
     }
 } // namespace llaminar2

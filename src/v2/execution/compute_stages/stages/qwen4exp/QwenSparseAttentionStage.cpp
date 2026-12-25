@@ -198,9 +198,11 @@ QwenSparseAttentionStage::QwenSparseAttentionStage(Params params)
                     a.kvRotation->total_dim()==qwen4exp::QwenSparseHeadDim &&
                     a.kvRotation->block_dim()==qwen4exp::QwenSparseHeadDim,
                     "QSA kvRotation requires CPU Q16_1 native K/V banks with exact 256-dim rotation");
-            require(a.queryHeads > 0 && a.kvHeads > 0 && a.queryHeadStart >= 0 && a.kvHeadStart >= 0 &&
-                a.queryHeadStart+a.queryHeads <= 24 && a.kvHeadStart+a.kvHeads <= 2 &&
-                a.queryHeadStart/12 >= a.kvHeadStart && (a.queryHeadStart+a.queryHeads-1)/12 < a.kvHeadStart+a.kvHeads,
+            require(a.gqaGroupSize > 0 && a.gqaGroupSize <= 12 &&
+                a.queryHeads > 0 && a.kvHeads > 0 && a.queryHeadStart >= 0 && a.kvHeadStart >= 0 &&
+                a.queryHeadStart+a.queryHeads <= a.gqaGroupSize * 2 && a.kvHeadStart+a.kvHeads <= 2 &&
+                a.queryHeadStart/a.gqaGroupSize >= a.kvHeadStart &&
+                (a.queryHeadStart+a.queryHeads-1)/a.gqaGroupSize < a.kvHeadStart+a.kvHeads,
                 "QSA selected stage violates participant-local GQA ownership");
             require(a.native.layer >= 0 && a.native.sequence >= 0,"QSA selected cache identity is invalid");
             require(device().is_gpu() == a.rowParameters.has_value() && device().is_gpu() == a.gpuPartials.has_value(),
@@ -445,7 +447,7 @@ bool QwenSparseAttentionStage::execute(IDeviceContext *context)
                 .gpu_partials=a.gpuPartials ? pointer<qwen4exp::QwenSparseAttentionPartial>(*a.gpuPartials,Access::Output) : nullptr,
                 .observations=a.observations ? pointer<qwen4exp::QwenSparseAttentionObservation>(*a.observations,Access::Output) : nullptr,
                 .row_capacity=params_.rowCapacity,.token_capacity=params_.tokenCapacity,.query_heads=a.queryHeads,.kv_heads=a.kvHeads,
-                .query_head_start=a.queryHeadStart,.kv_head_start=a.kvHeadStart,.arithmetic=a.arithmetic,.kv_rotation=a.kvRotation,
+                .query_head_start=a.queryHeadStart,.kv_head_start=a.kvHeadStart,.gqa_group_size=a.gqaGroupSize,.arithmetic=a.arithmetic,.kv_rotation=a.kvRotation,
                 .terminal_row_only=a.terminalRowOnly},stream);
             if (device().is_cpu())
                 publishAttentionProgram("qsa", "attention_program_executions", "execute");
@@ -655,7 +657,7 @@ uint64_t QwenSparseAttentionStage::graphCaptureVariantSignature() const
         mix(static_cast<uint64_t>(attention->native.cache.k_precision()));
         mix(static_cast<uint64_t>(attention->native.cache.v_precision()));
         mix(attention->queryHeads);mix(attention->kvHeads);
-        mix(attention->queryHeadStart);mix(attention->kvHeadStart);
+        mix(attention->queryHeadStart);mix(attention->kvHeadStart);mix(attention->gqaGroupSize);
         mix(attention->keyPositionCapacity);mix(attention->keyRotaryDim);
         mix(static_cast<uint64_t>(attention->keyRotarySource));
         mix(reinterpret_cast<std::uintptr_t>(attention->kvRotation));

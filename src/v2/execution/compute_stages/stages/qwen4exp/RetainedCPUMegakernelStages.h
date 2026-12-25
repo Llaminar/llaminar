@@ -26,35 +26,42 @@
 namespace llaminar2
 {
     class ComputeGraph;
+    class ITPContext;
 
     /**
      * @brief Contract a participant-local CPU GDN attention block into one single-OMP megakernel.
      * @param graph Cold participant-local ComputeGraph.
      * @param gdnProjectionName Original GDN projection node name (e.g. "layer0_gdn_proj").
      * @param previousInputBoundary Preceding layer terminal node name, or empty at graph entry.
+     * @param tpCtx Optional node-local TP context for sharding replicated HC projections across ranks.
      */
     void lowerRetainedCPUGDN(ComputeGraph &graph,
                              const std::string &gdnProjectionName,
-                             const std::string &previousInputBoundary);
+                             const std::string &previousInputBoundary,
+                             ITPContext *tpCtx = nullptr);
 
     /**
      * @brief Contract a participant-local CPU QSA attention block into one single-OMP megakernel.
      * @param graph Cold participant-local ComputeGraph.
      * @param layerPrefix Exact layer node prefix (e.g. "layer3_").
      * @param previousInputBoundary Preceding layer terminal node name, or empty at graph entry.
+     * @param tpCtx Optional node-local TP context for sharding replicated HC projections across ranks.
      */
     void lowerRetainedCPUQSAAttention(ComputeGraph &graph,
                                       const std::string &layerPrefix,
-                                      const std::string &previousInputBoundary);
+                                      const std::string &previousInputBoundary,
+                                      ITPContext *tpCtx = nullptr);
 
     /**
      * @brief Contract a participant-local CPU FFN/MoE block into one single-OMP megakernel.
      * @param graph Cold participant-local ComputeGraph.
      * @param layerPrefix Exact layer node prefix (e.g. "layer0_").
      * @param previousAttentionBoundary Attention terminal node name feeding the FFN HC prefix.
+     * @param tpCtx Optional node-local TP context for sharding replicated HC/router projections across ranks.
      */
     void lowerRetainedCPUFFN(ComputeGraph &graph,
                              const std::string &layerPrefix,
-                             const std::string &previousAttentionBoundary);
+                             const std::string &previousAttentionBoundary,
+                             ITPContext *tpCtx = nullptr);
 
 } // namespace llaminar2

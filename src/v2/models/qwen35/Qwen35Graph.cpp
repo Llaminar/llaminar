@@ -1622,7 +1622,13 @@ namespace llaminar2
         graph.addDependency(prefix + "gdn_recurrence", short_conv_ready);
 
         std::string gdn_state_ready_node = prefix + "gdn_recurrence";
-        if (gdn_live_state_handoff_candidate)
+        // For Qwen4Exp (`config_.flash_next != nullptr`), place `gdn_live_state_allgather`
+        // immediately after `local_projection_ready` (before `gdn_wo_allreduce`) so the
+        // participant-local `gdn_proj -> short_conv -> gdn_recurrence -> [gated_norm] -> gdn_out_proj`
+        // chain stays closed for persistent prefill GDN megakernel lowering on both ROCm and CUDA.
+        const bool defer_gdn_live_state_allgather =
+            gdn_live_state_handoff_candidate && (config_.flash_next != nullptr);
+        if (gdn_live_state_handoff_candidate && !defer_gdn_live_state_allgather)
         {
             GDNLiveStateAllGatherStage::Params state_gather_params;
             state_gather_params.device_id = device;
@@ -1773,10 +1779,29 @@ namespace llaminar2
                 config_.d_model,
                 device,
                 sequence_lengths_device);
+        std::string pre_allreduce_ready = local_projection_ready;
+        if (defer_gdn_live_state_allgather)
+        {
+            GDNLiveStateAllGatherStage::Params state_gather_params;
+            state_gather_params.device_id = device;
+            state_gather_params.tp_ctx = static_cast<ILocalTPContext *>(config_.tp_ctx);
+            state_gather_params.conv_kernel = gdn_state->conv_kernel.get();
+            state_gather_params.recurrence_kernel = gdn_state->rec_kernel.get();
+            state_gather_params.layer_idx = layer_idx;
+            state_gather_params.tp_device_idx = config_.tp_device_idx;
+            state_gather_params.geometry = linked_state_geometry;
+            state_gather_params.stage_name = prefix + "gdn_live_state_allgather";
+
+            graph.addNode(prefix + "gdn_live_state_allgather",
+                          ComputeStageFactory::createGDNLiveStateAllGather(state_gather_params),
+                          device);
+            graph.addDependency(prefix + "gdn_live_state_allgather", local_projection_ready);
+            pre_allreduce_ready = prefix + "gdn_live_state_allgather";
+        }
         std::string terminal_node = addWoAllreduce(
             graph, prefix, buffers, gdn_layer->ssm_out, layer_bindings.ssm_out,
             total_tokens, layer_idx, device,
-            local_projection_ready,
+            pre_allreduce_ready,
             "gdn_wo_allreduce");
         terminal_node =
             maybeAddGDNDiagnosticCheckpoint(
@@ -1836,7 +1861,7 @@ namespace llaminar2
         const int layer_idx=identity.source().sourceLayer();
         if (seq_len<=0 || batch_size<=0 || batch_size>std::numeric_limits<int>::max()/seq_len)
             throw std::invalid_argument("KV-only graph requires positive representable query rows");
-        if ((identity.source().sourcePolicy()==GraphLayerSourcePolicy::Qwen4ExpSharedPredictor)!=(predictor!=nullptr))
+        if (isQwen4ExpPredictorPolicy(identity.source().sourcePolicy())!=(predictor!=nullptr))
             throw std::invalid_argument("Shared QFN KV-only identity requires explicit frozen HC/count construction");
         if (predictor) {
             predictor->requireInvocation(Qwen4ExpPredictorInvocation::ShiftedPrefill);
@@ -2010,7 +2035,7 @@ namespace llaminar2
             throw std::invalid_argument("QFN query-local KV graph declaration and physical assignment disagree");
         if (seq_len <= 0 || batch_size <= 0 || batch_size > std::numeric_limits<int>::max() / seq_len)
             throw std::invalid_argument("FA graph requires positive representable query geometry");
-        if ((identity.source().sourcePolicy() == GraphLayerSourcePolicy::Qwen4ExpSharedPredictor) != (predictor != nullptr))
+        if (isQwen4ExpPredictorPolicy(identity.source().sourcePolicy()) != (predictor != nullptr))
             throw std::invalid_argument("Shared QFN FA identity requires its explicit frozen residual construction");
         if (predictor) {
             predictor->requireInvocation(Qwen4ExpPredictorInvocation::Draft);
@@ -2107,6 +2132,36 @@ namespace llaminar2
                         slice->physicalColumns()!=assignment.kv_head_count*config_.head_dim ||
                         slice->reductionColumns()!=k)
                         throw std::invalid_argument("query-local KV arithmetic source differs from canonical original assignment");
+            }
+            else if(config_.tp_config && retainsMTPGraphCapacity(config_.mtp) &&
+                config_.flash_next && !predictor && device.is_gpu() &&
+                layer_idx>=0 && layer_idx<int(config_.flash_next->mainLayers()) &&
+                config_.flash_next->mixers().at(std::size_t(layer_idx))==Qwen4ExpMixer::SparseAttention &&
+                prepared_weight_store_)
+            {
+                const auto &assignment=config_.tp_config->forRank(config_.local_rank);
+                const auto *nk=IINT8Unpackable::fromTensor(layer.wk);
+                const auto *nv=IINT8Unpackable::fromTensor(layer.wv);
+                if(assignment.kv_head_count<config_.n_kv_heads &&
+                    nk && nk->vnniFormatInfo() && nv && nv->vnniFormatInfo())
+                {
+                    const auto kr=preparedRefForGraphWeight(wk_binding,device);
+                    const auto vr=preparedRefForGraphWeight(wv_binding,device);
+                    if(kr && vr)
+                    {
+                        const auto sk=prepared_weight_store_->originalOutputSlice(*kr,*layer.wk);
+                        const auto sv=prepared_weight_store_->originalOutputSlice(*vr,*layer.wv);
+                        if(sk.policyColumns()==config_.n_kv_heads*config_.head_dim &&
+                           sv.policyColumns()==config_.n_kv_heads*config_.head_dim &&
+                           sk.physicalColumns()==assignment.kv_head_count*config_.head_dim &&
+                           sv.physicalColumns()==assignment.kv_head_count*config_.head_dim &&
+                           sk.reductionColumns()==k && sv.reductionColumns()==k)
+                        {
+                            original_k=sk;
+                            original_v=sv;
+                        }
+                    }
+                }
             }
             // Q GEMM writes to fa_q_raw (oversized: n_heads * head_dim * 2)
             graph.addNode(prefix + "qkv_proj",

@@ -217,7 +217,8 @@ ResidualBlockRead QwenGraphBase::addBranchBlockRead(
                 forward_input_construction_->execution_role,
                 forward_input_construction_->seq_len,
                 forward_input_construction_->batch_size);
-        if(device.is_rocm()&&!rocm_retained_ffn&&!rocm_mapped_retained_ffn&&
+        const bool rocm_grouped_verifier_m1 = device.is_rocm() && (config_.d_model != 2560);
+        if(device.is_rocm()&&!rocm_grouped_verifier_m1&&!rocm_retained_ffn&&!rocm_mapped_retained_ffn&&
            !rocm_retained_gdn_pre_attention&&!rocm_retained_qsa_pre_attention&&
            context.hidden%32==0&&context.lowRank>=64&&context.lowRank<=512&&context.lowRank%32==0&&
            isOriginalSignedQ8Projection(prepared_read.down)&&
@@ -362,7 +363,15 @@ std::string QwenGraphBase::addBranchHeadRead(ComputeGraph &graph, TensorBase *hi
         if(config_.qfn_hc_down_lookahead_candidate)
             context.downProducerProgram=HCDownProducerProgram::TwoK32Lookahead;
     }
-    if(device.is_gpu()&&rows==1&&forward_input_construction_&&
+#ifdef HAVE_ROCM
+    const bool rocm_fuses_hc_head = device.is_rocm() && rows == 1 && forward_input_construction_ &&
+        forward_input_construction_->execution_phase == ForwardExecutionPhase::Decode &&
+        (forward_input_construction_->execution_role == ForwardExecutionRole::MainInference ||
+         forward_input_construction_->execution_role == ForwardExecutionRole::MTPCondition);
+#else
+    const bool rocm_fuses_hc_head = false;
+#endif
+    if(device.is_gpu()&&!rocm_fuses_hc_head&&rows==1&&forward_input_construction_&&
        forward_input_construction_->execution_phase==ForwardExecutionPhase::Decode&&
        (forward_input_construction_->execution_role==ForwardExecutionRole::MainInference||
         forward_input_construction_->execution_role==ForwardExecutionRole::MTPCondition)&&
@@ -387,7 +396,12 @@ std::string QwenGraphBase::addBranchHeadRead(ComputeGraph &graph, TensorBase *hi
                     normalized_out, BufferId::NORMALIZED),
         dependency.empty() ? std::vector<std::string>{} : std::vector<std::string>{dependency});
 #ifdef HAVE_ROCM
-    if (device.is_rocm() && config_.usesMTPGroupedDecodeEquivalentRows() &&
+    if (device.is_rocm() &&
+        (config_.usesMTPGroupedDecodeEquivalentRows() ||
+         (rows == 1 && forward_input_construction_ &&
+          forward_input_construction_->execution_phase == ForwardExecutionPhase::Decode &&
+          (forward_input_construction_->execution_role == ForwardExecutionRole::MainInference ||
+           forward_input_construction_->execution_role == ForwardExecutionRole::MTPCondition))) &&
         lowerRetainedROCmGroupedVerifierHCHead(graph, "hc_head_", "final_norm", dependency))
     {
         return terminal;

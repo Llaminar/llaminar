@@ -2048,8 +2048,9 @@ namespace
 #if defined(__GFX9__)
         if constexpr (SkipNormStore)
         {
-            if (H == 2560 && live_rows >= 2)
+            if ((H == 2560 || H == 2048) && live_rows >= 2)
             {
+                const bool has_k4 = __builtin_amdgcn_readfirstlane(H == 2560 ? 1 : 0) != 0;
                 const unsigned half = static_cast<unsigned>(__builtin_amdgcn_readfirstlane(static_cast<int>(lane >> 7)));
                 const unsigned l128 = lane & 127u;
                 const int row_pairs = __builtin_amdgcn_readfirstlane((live_rows + 1) >> 1);
@@ -2085,6 +2086,7 @@ namespace
                             #pragma unroll
                             for (unsigned k = 0u; k < 5u; ++k)
                             {
+                                if (k == 4u && !has_k4) continue;
                                 const unsigned idx = k * 128u + l128;
                                 if constexpr (kUseNtRes)
                                 {
@@ -2102,9 +2104,10 @@ namespace
                             #pragma unroll
                             for (unsigned k = 0u; k < 5u; ++k)
                             {
+                                if (k == 4u && !has_k4) continue;
                                 const unsigned idx = k * 128u + l128;
                                 float4 bv_new{};
-                                if (k + 2u < 5u) bv_new = blk0[(k + 2u) * 128u + l128];
+                                if (k + 2u < 4u || (k + 2u == 4u && has_k4)) bv_new = blk0[(k + 2u) * 128u + l128];
                                 float4 v0 = c[k];
                                 v0 = make_float4(
                                     qwen4exp::branch_norm_native::residualValue(v0.x, g0, bv0.x),
@@ -2132,6 +2135,7 @@ namespace
                             #pragma unroll
                             for (unsigned k = 0u; k < 5u; ++k)
                             {
+                                if (k == 4u && !has_k4) continue;
                                 const unsigned idx = k * 128u + l128;
                                 float4 v0;
                                 if constexpr (kUseNtRes)
@@ -2214,6 +2218,7 @@ namespace
                         #pragma unroll
                         for (unsigned k = 0u; k < 5u; ++k)
                         {
+                            if (k == 4u && !has_k4) continue;
                             const unsigned idx = k * 128u + el128;
                             const float4 q0 = c[k];
                             const float4 n0 = make_float4(
@@ -2221,7 +2226,7 @@ namespace
                                 qwen4exp::branch_norm_native::normalizedElement(q0.y, ir, g_cur.y),
                                 qwen4exp::branch_norm_native::normalizedElement(q0.z, ir, g_cur.z),
                                 qwen4exp::branch_norm_native::normalizedElement(q0.w, ir, g_cur.w));
-                            if (k + 1u < 5u) g_cur = gain4[(k + 1u) * 128u + el128];
+                            if (k + 1u < 4u || (k + 1u == 4u && has_k4)) g_cur = gain4[(k + 1u) * 128u + el128];
                             float4 w0{}, w1{};
                             if (do_inj_fp32)
                             {
@@ -4221,8 +4226,8 @@ namespace
         const float *__restrict__ QKT_in,
         const float *__restrict__ G_meta)
     {
-        constexpr int C = kWyChunk, DK = 128, DV = 128, BV = 16;
         const int nv = __builtin_amdgcn_readfirstlane(inv.n_v_heads);
+        constexpr int C = kWyChunk, DK = 128, DV = 128, BV = 16;
         const int nk = __builtin_amdgcn_readfirstlane(inv.n_k_heads);
         const int qk_stride = __builtin_amdgcn_readfirstlane(nk * DK);
         const int v_stride = __builtin_amdgcn_readfirstlane(nv * DV);

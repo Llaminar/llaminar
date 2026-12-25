@@ -20,7 +20,7 @@ namespace llaminar2
         const int layer_idx = identity.sourceLayer();
         if (seq_len <= 0 || batch_size <= 0 || batch_size > std::numeric_limits<int>::max() / seq_len)
             throw std::invalid_argument("FFN graph requires positive representable query geometry");
-        if ((identity.sourcePolicy() == GraphLayerSourcePolicy::Qwen4ExpSharedPredictor) != (predictor != nullptr))
+        if (isQwen4ExpPredictorPolicy(identity.sourcePolicy()) != (predictor != nullptr))
             throw std::invalid_argument("Shared QFN FFN identity requires its explicit frozen residual construction");
         if (predictor) {
             predictor->requireInvocation(Qwen4ExpPredictorInvocation::Draft);
@@ -173,6 +173,7 @@ namespace llaminar2
                 *overlay_plan, *routedForwardRecipe(device).owners, *core_.config().moe.overlay_mpi_ctx)
                 .hasHostBoundary();
         const bool cuda_apportioned_retained_m1 = core_.config().flash_next &&
+            core_.config().d_model == 2560 &&
             device.is_cuda() && !mapped_intermediate_shards && use_expert_overlay &&
             overlay_has_host_boundary &&
             overlay_plan && hasCUDAMappedRetainedM1OverlayTopology(*overlay_plan) &&
@@ -188,6 +189,10 @@ namespace llaminar2
         const bool mapped_cuda_retained_m1 = cuda_apportioned_retained_m1;
         const bool mapped_decode_shared_overlap = [&] {
             if (!core_.config().flash_next || !mapped_intermediate_shards || mapped_shard_grouped || mapped_cuda_retained_m1)
+                return false;
+            // Qwen4-35B-A3B CUDA decode/MTP fuses shared_expert_ffn directly inside
+            // RetainedCUDAMappedGroupedVerifierHCFFNStage, so no separate overlap ordering is needed.
+            if (device.is_cuda() && core_.config().d_model != 2560)
                 return false;
             // Both measured native backends use the same graph ordering at
             // the existing heterogeneous ticket boundary.

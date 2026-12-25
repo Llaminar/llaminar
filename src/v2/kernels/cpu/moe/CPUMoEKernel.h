@@ -249,6 +249,17 @@ namespace llaminar2
             int d_model);
 
         /**
+         * @brief Borrow the pre-bound canonical router Q8_1 destination for parallel in-team publication.
+         * @return Destination span base if bound storage fits `(rows, d_model)`, else nullptr.
+         */
+        Q8_1Block *routerQ8HiddenDestination(int rows, int d_model) noexcept;
+
+        /**
+         * @brief Commit metadata after an in-team workshare finished writing @ref routerQ8HiddenDestination.
+         */
+        void markRouterQ8HiddenPublished(const float *source, int rows, int d_model) noexcept;
+
+        /**
          * @brief Invocation borrow authenticated by original compact routing maps.
          *
          * Construction consumes the retired expert-to-local permutation as

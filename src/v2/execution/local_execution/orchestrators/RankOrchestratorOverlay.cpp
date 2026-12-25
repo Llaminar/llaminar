@@ -575,6 +575,20 @@ namespace llaminar2
         }
     }
 
+    void RankOrchestrator::setCPUOrdinaryGreedyShadowArgmaxEnabled(bool enabled)
+    {
+        for (auto &runner : device_runners_)
+        {
+            if (runner)
+                runner->setCPUOrdinaryGreedyShadowArgmaxEnabled(enabled);
+        }
+        for (auto &runner : pp_stage_runners_)
+        {
+            if (runner)
+                runner->setCPUOrdinaryGreedyShadowArgmaxEnabled(enabled);
+        }
+    }
+
     void RankOrchestrator::applyLogitsGatherSkipFlags()
     {
         if (logits_gatherer_)
@@ -2473,6 +2487,7 @@ namespace llaminar2
         bool have_common_provenance = false;
         bool same_provenance = true;
         bool all_logical = true;
+        bool any_terminal_hidden_only = false;
         int common_tokens = 0;
         PrefixStateProvenance common_provenance = PrefixStateProvenance::Unknown;
 
@@ -2519,6 +2534,8 @@ namespace llaminar2
                 }
 
                 all_logical = all_logical && child.logical_checkpoint;
+                any_terminal_hidden_only =
+                    any_terminal_hidden_only || child.terminal_hidden_only;
                 if (!have_common_provenance)
                 {
                     common_provenance = child.provenance;
@@ -2552,6 +2569,7 @@ namespace llaminar2
 
         aggregate.valid = true;
         aggregate.logical_checkpoint = all_logical;
+        aggregate.terminal_hidden_only = any_terminal_hidden_only;
         aggregate.cached_tokens = common_tokens;
         aggregate.provenance = same_provenance
                                    ? common_provenance
@@ -2566,7 +2584,7 @@ namespace llaminar2
 
     bool RankOrchestrator::restoreLivePrefixState(const PrefixStateSnapshot &snapshot, int seq_idx)
     {
-        if (!snapshot.valid || snapshot.participant_snapshots.empty())
+        if (!snapshot.valid || snapshot.terminal_hidden_only || snapshot.participant_snapshots.empty())
             return false;
 
         // Validate the complete rollback origin before restoring child0.

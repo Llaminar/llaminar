@@ -162,7 +162,7 @@ def generate_frozen_history(args, *, tokenizer, model_factory):
         if model is not None:
             model.close()
     write_metadata(args.output,args.model,model,history['prompt'],token_ids,args.decode_steps,teachers,
-        extra_metadata_lines=reference_fields()+[
+        extra_metadata_lines=reference_fields(model)+[
             'qwen4exp_frozen_corpus_digest: '+metadata_digest(manifest),
             'qwen4exp_frozen_source_digest: '+metadata_digest(source),
             'qwen4exp_frozen_history_id: '+history['id'],
@@ -170,14 +170,16 @@ def generate_frozen_history(args, *, tokenizer, model_factory):
     return count, token_ids, teachers
 
 
-def reference_fields():
+def reference_fields(model=None):
     """Retain the original main-reference schema and pinned equation identities."""
+    width = int(getattr(model, 'width', 2560)) if model is not None else 2560
+    branches = int(getattr(model, 'branches', 4)) if model is not None else 4
     return ['qwen4exp_reference_schema: 1',
             f'qwen4exp_checkpoint_revision: {CHECKPOINT_REVISION}',
             f'qwen4exp_transformers_revision: {TRANSFORMERS_REVISION}',
             f'qwen4exp_converter_revision: {CONVERTER_REVISION}',
             'qwen4exp_integer_checkpoint_dtype: int64', 'qwen4exp_gdn_output_gate: sigmoid',
-            'qwen4exp_residual_width: 10240', 'qwen4exp_terminal_head_width: 2560']
+            f'qwen4exp_residual_width: {width * branches}', f'qwen4exp_terminal_head_width: {width}']
 
 
 def main(argv=None):
@@ -225,7 +227,7 @@ def main(argv=None):
         if model is not None:
             _, token_ids, decode_tokens = run_prefill_and_decode(model, args.prompt, args.decode_steps, args.output)
             write_metadata(args.output, args.model, model, args.prompt, token_ids,
-                           args.decode_steps, decode_tokens, extra_metadata_lines=reference_fields())
+                           args.decode_steps, decode_tokens, extra_metadata_lines=reference_fields(model))
         if sidecar is not None:
             if model is not None:
                 trajectory = load_main_trajectory(args.output, args.model, args.prompt, token_ids, args.decode_steps)

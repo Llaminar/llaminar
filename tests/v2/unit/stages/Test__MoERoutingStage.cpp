@@ -13,7 +13,9 @@
 
 #include <gtest/gtest.h>
 #include "backends/BackendManager.h"
+#include "collective/ITPContext.h"
 #include "execution/compute_stages/stages/MoERoutingStage.h"
+#include "models/qwen4exp/Qwen4ExpSequenceParallelHCPolicy.h"
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
 #include "execution/moe/MoEWorkspaceRequirements.h"
 #include "kernels/cpu/moe/CPUMoEKernel.h"
@@ -32,6 +34,7 @@
 #include <limits>
 #include <numeric>
 #include <algorithm>
+#include <unordered_map>
 #include <vector>
 
 #ifdef HAVE_CUDA
@@ -1416,4 +1419,224 @@ TEST_F(MoERoutingStageTest, CPUStandaloneRouterDeclarationClaimsOnlyPublicationA
         EXPECT_TRUE(stage.hasWorkspace());
     }
     stage.unbindWorkspace();
+}
+
+/** @brief Sequence-Parallel single-team AVX-512 FP16/BF16 router matches serial oracle bit-for-bit (routes + Q8 hidden). */
+TEST_F(MoERoutingStageTest, SequenceParallelCPUPrefillSingleTeamMatchesSerialOracle)
+{
+    struct MockTwoRankSPContext final : ITPContext
+    {
+        std::unordered_map<int, std::vector<float>> shared_bufs;
+        int active_rank = 0;
+        bool publish_full = false;
+        TPScope scope() const override { return TPScope::NODE_LOCAL; }
+        int degree() const override { return 2; }
+        int myIndex() const override { return active_rank; }
+        CollectiveBackendType backend() const override { return CollectiveBackendType::HOST; }
+        bool allreduce(TensorBase *) override { return true; }
+        bool broadcast(TensorBase *, int) override { return true; }
+        bool allgather(const TensorBase *, TensorBase *) override { return true; }
+        bool allgatherRowSlicesFloats(float *data, int total_rows, int row_width) override
+        {
+            const size_t total = static_cast<size_t>(total_rows) * static_cast<size_t>(row_width);
+            auto &buf = shared_bufs[row_width];
+            if (buf.size() != total)
+                buf.assign(total, 0.0f);
+            const auto slice = computeQwen4ExpSPRowSlice(total_rows, active_rank, 2);
+            if (slice.row_count > 0)
+            {
+                std::memcpy(
+                    buf.data() + static_cast<size_t>(slice.row_start) * static_cast<size_t>(row_width),
+                    data + static_cast<size_t>(slice.row_start) * static_cast<size_t>(row_width),
+                    static_cast<size_t>(slice.row_count) * static_cast<size_t>(row_width) * sizeof(float));
+            }
+            if (publish_full)
+                std::memcpy(data, buf.data(), total * sizeof(float));
+            return true;
+        }
+    };
+
+    constexpr int rows = 67; // non-multiple of 4 & >= 64 SP admission threshold
+    constexpr int d = 256;
+    constexpr int experts = 16;
+    constexpr int topk = 4;
+
+    auto input = TestTensorFactory::createFP32Random({rows, d}, -0.75f, 0.75f, 41201);
+    auto gate_fp16 = TestTensorFactory::createFP16Random({experts, d}, -0.25f, 0.25f, 41202);
+    auto gate_bf16 = TestTensorFactory::createBF16Random({experts, d}, -0.25f, 0.25f, 41203);
+
+    TensorBase *gates[2] = {gate_fp16.get(), gate_bf16.get()};
+    for (int gi = 0; gi < 2; ++gi)
+    {
+        SCOPED_TRACE(gi == 0 ? "FP16_HalfRNE" : "BF16");
+        auto ref_idx = TestTensorFactory::createFP32({rows, topk});
+        auto ref_wt = TestTensorFactory::createFP32({rows, topk});
+        auto sp_idx = TestTensorFactory::createFP32({rows, topk});
+        auto sp_wt = TestTensorFactory::createFP32({rows, topk});
+
+        MoERoutingStage::Params ref_p;
+        ref_p.device_id = DeviceId::cpu();
+        ref_p.seq_len = rows;
+        ref_p.d_model = d;
+        ref_p.num_experts = experts;
+        ref_p.top_k = topk;
+        ref_p.norm_topk_prob = true;
+        ref_p.input = input.get();
+        ref_p.gate_weights = gates[gi];
+        ref_p.output_indices = ref_idx.get();
+        ref_p.output_weights = ref_wt.get();
+        MoERoutingStage ref_stage(ref_p);
+        CPUProjectionTestWorkspace ref_ws(ref_stage.getWorkspaceRequirements(rows));
+        ref_stage.bindWorkspace(ref_ws.get());
+        ASSERT_TRUE(ref_stage.execute(cpu_ctx_.get()));
+
+        MockTwoRankSPContext tp_ctx;
+        MoERoutingStage::Params sp_p0 = ref_p;
+        sp_p0.output_indices = sp_idx.get();
+        sp_p0.output_weights = sp_wt.get();
+        MoERoutingStage sp_r0(sp_p0);
+        MoERoutingStage sp_r1(sp_p0);
+        sp_r0.enableSequenceParallelCPUPrefill(&tp_ctx, 0);
+        sp_r1.enableSequenceParallelCPUPrefill(&tp_ctx, 1);
+        CPUProjectionTestWorkspace sp_ws0(sp_r0.getWorkspaceRequirements(rows));
+        CPUProjectionTestWorkspace sp_ws1(sp_r1.getWorkspaceRequirements(rows));
+        sp_r0.bindWorkspace(sp_ws0.get());
+        sp_r1.bindWorkspace(sp_ws1.get());
+
+        // Execute rank 0 (writes slice 0 into shared_buf) then rank 1 (writes slice 1 & publishes full).
+        tp_ctx.active_rank = 0;
+        tp_ctx.publish_full = false;
+        ASSERT_TRUE(sp_r0.execute(cpu_ctx_.get()));
+        tp_ctx.active_rank = 1;
+        tp_ctx.publish_full = true;
+        ASSERT_TRUE(sp_r1.execute(cpu_ctx_.get()));
+
+        const size_t route_bytes = static_cast<size_t>(rows) * static_cast<size_t>(topk) * sizeof(float);
+        EXPECT_EQ(std::memcmp(ref_idx->data(), sp_idx->data(), route_bytes), 0);
+        EXPECT_EQ(std::memcmp(ref_wt->data(), sp_wt->data(), route_bytes), 0);
+
+        // Verify published router Q8_1 hidden bytes are 100% bit-identical on both ranks!
+        const auto ref_q8 = ref_ws.get()->cpuRouterQ8Storage();
+        const auto sp_q8_0 = sp_ws0.get()->cpuRouterQ8Storage();
+        const auto sp_q8_1 = sp_ws1.get()->cpuRouterQ8Storage();
+        ASSERT_TRUE(ref_q8 && sp_q8_0 && sp_q8_1);
+        const size_t q8_bytes = static_cast<size_t>(rows) * static_cast<size_t>(d / 32) * sizeof(Q8_1Block);
+        EXPECT_EQ(std::memcmp(ref_q8->data(), sp_q8_0->data(), q8_bytes), 0);
+        EXPECT_EQ(std::memcmp(ref_q8->data(), sp_q8_1->data(), q8_bytes), 0);
+    }
+}
+
+/** @brief Shared SPPrefillRouterScratch across odd/256-expert geometries and repeated replays matches oracle bit-for-bit. */
+TEST_F(MoERoutingStageTest, SequenceParallelCPUPrefillSharedScratchOddGeometriesAndReplay)
+{
+    struct MockTwoRankSPContext final : ITPContext
+    {
+        std::unordered_map<int, std::vector<float>> shared_bufs;
+        int active_rank = 0;
+        bool publish_full = false;
+        TPScope scope() const override { return TPScope::NODE_LOCAL; }
+        int degree() const override { return 2; }
+        int myIndex() const override { return active_rank; }
+        CollectiveBackendType backend() const override { return CollectiveBackendType::HOST; }
+        bool allreduce(TensorBase *) override { return true; }
+        bool broadcast(TensorBase *, int) override { return true; }
+        bool allgather(const TensorBase *, TensorBase *) override { return true; }
+        bool allgatherRowSlicesFloats(float *data, int total_rows, int row_width) override
+        {
+            const size_t total = static_cast<size_t>(total_rows) * static_cast<size_t>(row_width);
+            auto &buf = shared_bufs[row_width];
+            if (buf.size() != total)
+                buf.assign(total, 0.0f);
+            const auto slice = computeQwen4ExpSPRowSlice(total_rows, active_rank, 2);
+            if (slice.row_count > 0)
+            {
+                std::memcpy(
+                    buf.data() + static_cast<size_t>(slice.row_start) * static_cast<size_t>(row_width),
+                    data + static_cast<size_t>(slice.row_start) * static_cast<size_t>(row_width),
+                    static_cast<size_t>(slice.row_count) * static_cast<size_t>(row_width) * sizeof(float));
+            }
+            if (publish_full)
+                std::memcpy(data, buf.data(), total * sizeof(float));
+            return true;
+        }
+    };
+
+    constexpr int d = 256;
+    constexpr int experts = 256; // 64 column blocks (exercises strips=7 coalescing at production expert width)
+    constexpr int topk = 8;
+
+    auto gate_fp16 = TestTensorFactory::createFP16Random({experts, d}, -0.25f, 0.25f, 42101);
+    auto gate_bf16 = TestTensorFactory::createBF16Random({experts, d}, -0.25f, 0.25f, 42102);
+    auto shared_scratch_r0 = std::make_shared<MoERoutingStage::SPPrefillRouterScratch>();
+    auto shared_scratch_r1 = std::make_shared<MoERoutingStage::SPPrefillRouterScratch>();
+
+    for (const int rows : {65, 131, 219})
+    {
+        auto input = TestTensorFactory::createFP32Random({rows, d}, -0.75f, 0.75f, 42200 + rows);
+        TensorBase *gates[2] = {gate_fp16.get(), gate_bf16.get()};
+        for (int gi = 0; gi < 2; ++gi)
+        {
+            SCOPED_TRACE(::testing::Message() << "rows=" << rows << " type=" << (gi == 0 ? "FP16" : "BF16"));
+            auto ref_idx = TestTensorFactory::createFP32({rows, topk});
+            auto ref_wt = TestTensorFactory::createFP32({rows, topk});
+            auto sp_idx = TestTensorFactory::createFP32({rows, topk});
+            auto sp_wt = TestTensorFactory::createFP32({rows, topk});
+
+            MoERoutingStage::Params ref_p;
+            ref_p.device_id = DeviceId::cpu();
+            ref_p.seq_len = rows;
+            ref_p.d_model = d;
+            ref_p.num_experts = experts;
+            ref_p.top_k = topk;
+            ref_p.norm_topk_prob = true;
+            ref_p.input = input.get();
+            ref_p.gate_weights = gates[gi];
+            ref_p.output_indices = ref_idx.get();
+            ref_p.output_weights = ref_wt.get();
+            MoERoutingStage ref_stage(ref_p);
+            CPUProjectionTestWorkspace ref_ws(ref_stage.getWorkspaceRequirements(rows));
+            ref_stage.bindWorkspace(ref_ws.get());
+            ASSERT_TRUE(ref_stage.execute(cpu_ctx_.get()));
+
+            MockTwoRankSPContext tp_ctx;
+            MoERoutingStage::Params sp_p = ref_p;
+            sp_p.output_indices = sp_idx.get();
+            sp_p.output_weights = sp_wt.get();
+            MoERoutingStage sp_r0(sp_p);
+            MoERoutingStage sp_r1(sp_p);
+            sp_r0.enableSequenceParallelCPUPrefill(&tp_ctx, 0, shared_scratch_r0);
+            sp_r1.enableSequenceParallelCPUPrefill(&tp_ctx, 1, shared_scratch_r1);
+            // Shared scratch must never introduce extra arena workspace descriptors.
+            EXPECT_TRUE(sp_r0.getWorkspaceRequirements(rows).buffers.empty());
+            EXPECT_TRUE(sp_r1.getWorkspaceRequirements(rows).buffers.empty());
+
+            CPUProjectionTestWorkspace sp_ws0(sp_r0.getWorkspaceRequirements(rows));
+            CPUProjectionTestWorkspace sp_ws1(sp_r1.getWorkspaceRequirements(rows));
+            sp_r0.bindWorkspace(sp_ws0.get());
+            sp_r1.bindWorkspace(sp_ws1.get());
+
+            const size_t route_bytes = static_cast<size_t>(rows) * static_cast<size_t>(topk) * sizeof(float);
+            const size_t q8_bytes = static_cast<size_t>(rows) * static_cast<size_t>(d / 32) * sizeof(Q8_1Block);
+            for (int replay = 0; replay < 2; ++replay)
+            {
+                tp_ctx.shared_bufs.clear();
+                tp_ctx.active_rank = 0;
+                tp_ctx.publish_full = false;
+                ASSERT_TRUE(sp_r0.execute(cpu_ctx_.get()));
+                tp_ctx.active_rank = 1;
+                tp_ctx.publish_full = true;
+                ASSERT_TRUE(sp_r1.execute(cpu_ctx_.get()));
+
+                EXPECT_EQ(std::memcmp(ref_idx->data(), sp_idx->data(), route_bytes), 0);
+                EXPECT_EQ(std::memcmp(ref_wt->data(), sp_wt->data(), route_bytes), 0);
+                EXPECT_EQ(std::memcmp(ref_ws.get()->cpuRouterQ8Storage()->data(),
+                                      sp_ws0.get()->cpuRouterQ8Storage()->data(), q8_bytes), 0);
+                EXPECT_EQ(std::memcmp(ref_ws.get()->cpuRouterQ8Storage()->data(),
+                                      sp_ws1.get()->cpuRouterQ8Storage()->data(), q8_bytes), 0);
+
+                sp_r0.resetSessionStatePreservingCapturedReplay();
+                sp_r1.resetSessionStatePreservingCapturedReplay();
+            }
+        }
+    }
 }

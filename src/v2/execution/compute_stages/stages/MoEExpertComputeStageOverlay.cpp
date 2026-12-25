@@ -3,6 +3,8 @@
  * @brief MoEExpertComputeStage workspace binding, sparse overlay invocation, and auxiliary stage execution.
  */
 #include "MoEExpertComputeStageInternal.h"
+#include "../../../kernels/cpu/gemm/CPUProjectionQ8Publication.h"
+#include <numeric>
 #ifdef HAVE_ROCM
 #include "kernels/rocm/gemm/ROCmQuantisedGemmKernel.h"
 #include <chrono>
@@ -885,6 +887,99 @@ namespace llaminar2
             return false;
         }
 #endif
+
+        // CPU ordinary prefill: fuse Gate+Up -> SwiGLU -> Q8_1 -> Down into one
+        // single-OMP NativeQuantised grouped MoE FFN transaction (num_experts=1)
+        // to eliminate intermediate FP32 Gate/Up/SwiGLU DRAM round-trips and
+        // saturate all physical cores across narrow shared-expert intermediate dims.
+        if (!params_.device_id.is_gpu() && seq_len >= 16)
+        {
+            auto *native_gate = dynamic_cast<cpu::native_quantised::CPUNativeQuantisedGemmKernel *>(cached_gate_gemm_);
+            auto *native_up = dynamic_cast<cpu::native_quantised::CPUNativeQuantisedGemmKernel *>(cached_up_gemm_);
+            auto *native_down = dynamic_cast<cpu::native_quantised::CPUNativeQuantisedGemmKernel *>(cached_down_gemm_);
+            const auto *gate_pw = native_gate ? native_gate->exportCPUNativeQuantisedPackedWeights() : nullptr;
+            const auto *up_pw = native_up ? native_up->exportCPUNativeQuantisedPackedWeights() : nullptr;
+            const auto *down_pw = native_down ? native_down->exportCPUNativeQuantisedPackedWeights() : nullptr;
+            if (gate_pw && up_pw && down_pw &&
+                gate_pw->numerical_policy == up_pw->numerical_policy &&
+                gate_pw->numerical_policy == down_pw->numerical_policy)
+            {
+                const float *input_data = params_.input->data();
+                float *output_data = params_.output->mutable_data();
+                if (input_data && output_data)
+                {
+                    const int in_blocks = (d_model + static_cast<int>(Q8_1Block::BLOCK_SIZE) - 1) /
+                                          static_cast<int>(Q8_1Block::BLOCK_SIZE);
+                    const int inter_blocks = (intermediate + static_cast<int>(Q8_1Block::BLOCK_SIZE) - 1) /
+                                             static_cast<int>(Q8_1Block::BLOCK_SIZE);
+                    thread_local std::vector<Q8_1Block> shared_in_q8;
+                    thread_local std::vector<Q8_1Block> shared_act_q8;
+                    thread_local std::vector<int> shared_row_indices;
+                    const size_t need_in = static_cast<size_t>(seq_len) * static_cast<size_t>(in_blocks);
+                    const size_t need_act = static_cast<size_t>(seq_len) * static_cast<size_t>(inter_blocks);
+                    if (shared_in_q8.size() < need_in)
+                        shared_in_q8.resize(need_in);
+                    if (shared_act_q8.size() < need_act)
+                        shared_act_q8.resize(need_act);
+                    if (shared_row_indices.size() < static_cast<size_t>(seq_len))
+                    {
+                        const size_t prev = shared_row_indices.size();
+                        shared_row_indices.resize(static_cast<size_t>(seq_len));
+                        std::iota(shared_row_indices.begin() + static_cast<std::ptrdiff_t>(prev),
+                                  shared_row_indices.end(), static_cast<int>(prev));
+                    }
+
+                    cpu::native_quantised::quantize_activations_to_q8_1(
+                        input_data, shared_in_q8.data(), seq_len, d_model, in_blocks, gate_pw->numerical_policy);
+
+                    using BatchedDesc = cpu::native_quantised::CPUNativeQuantisedGemmKernel::BatchedPrequantizedProjectionDesc;
+                    const std::array<BatchedDesc, 2> gu_descs = {
+                        BatchedDesc{
+                            .kernel = native_gate,
+                            .input_q8 = shared_in_q8.data(),
+                            .output = scratch_gate_->mutable_data(),
+                            .rows = seq_len,
+                            .n = intermediate,
+                            .ldc = intermediate,
+                            .purpose = cpu::native_quantised::ProjectionRowsPurpose::Prefill},
+                        BatchedDesc{
+                            .kernel = native_up,
+                            .input_q8 = shared_in_q8.data(),
+                            .output = scratch_up_->mutable_data(),
+                            .rows = seq_len,
+                            .n = intermediate,
+                            .ldc = intermediate,
+                            .purpose = cpu::native_quantised::ProjectionRowsPurpose::Prefill}};
+                    const std::array<BatchedDesc, 1> down_descs = {
+                        BatchedDesc{
+                            .kernel = native_down,
+                            .input_q8 = shared_act_q8.data(),
+                            .output = output_data,
+                            .rows = seq_len,
+                            .n = d_model,
+                            .ldc = d_model,
+                            .purpose = cpu::native_quantised::ProjectionRowsPurpose::Prefill}};
+
+                    if (cpu::native_quantised::CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
+                            gu_descs,
+                            shared_in_q8.data(),
+                            seq_len,
+                            in_blocks,
+                            std::span<const int>(shared_row_indices.data(), static_cast<size_t>(seq_len)),
+                            d_model,
+                            shared_act_q8.data(),
+                            seq_len,
+                            intermediate,
+                            inter_blocks,
+                            down_descs,
+                            std::nullopt,
+                            params_.swiglu_activation.operandLimit()))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
 
         // Gate+Up projections via fused multi-projection (quantizes input once)
         std::vector<ITensorGemm::TensorProjectionDesc> projections = {

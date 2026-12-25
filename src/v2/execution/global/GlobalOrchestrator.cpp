@@ -22,6 +22,7 @@
  */
 
 #include "GlobalOrchestrator.h"
+#include "execution/mtp/MTPDynamicPolicy2.h"
 #include "OriginalPipelineStageDomain.h"
 #include "HostedPipelineActivationStorage.h"
 #include "../local_execution/orchestrators/PipelineDeviceGeneration.h"
@@ -776,6 +777,46 @@ namespace llaminar2
                participant_index == checkpoint.participant_snapshots.size();
     }
 
+    bool StageRunnerRegistry::commitMTPShiftedRowsFromCheckpointAndPartialForwardAll(
+        const PrefixStateSnapshot &checkpoint,
+        const int32_t *tokens,
+        int token_count,
+        int main_forward_token_count,
+        bool allow_speculative_discard,
+        int position_offset_override)
+    {
+        if (!checkpoint.valid || checkpoint.participant_snapshots.empty())
+            return false;
+
+        size_t participant_index = 0;
+        bool saw_runner = false;
+        bool ok = true;
+        auto commit_runner = [&](IInferenceRunner &runner)
+        {
+            saw_runner = true;
+            if (participant_index >= checkpoint.participant_snapshots.size())
+            {
+                ok = false;
+                return;
+            }
+            ok = runner.commitMTPShiftedRowsFromCheckpointAndPartialForward(
+                     checkpoint.participant_snapshots[participant_index++],
+                     tokens,
+                     token_count,
+                     main_forward_token_count,
+                     allow_speculative_discard,
+                     position_offset_override) &&
+                 ok;
+        };
+
+        for (auto &entry : entries_)
+        {
+            commit_runner(*entry.runner);
+        }
+        return saw_runner && ok &&
+               participant_index == checkpoint.participant_snapshots.size();
+    }
+
     bool StageRunnerRegistry::setComputeAllPositionLogitsAll(bool enabled)
     {
         bool saw_runner = false;
@@ -1305,6 +1346,7 @@ namespace llaminar2
         bool have_common_provenance = false;
         bool same_provenance = true;
         bool all_logical = true;
+        bool any_terminal_hidden_only = false;
         int common_tokens = 0;
         PrefixStateProvenance common_provenance = PrefixStateProvenance::Unknown;
 
@@ -1327,6 +1369,8 @@ namespace llaminar2
             }
 
             all_logical = all_logical && child.logical_checkpoint;
+            any_terminal_hidden_only =
+                any_terminal_hidden_only || child.terminal_hidden_only;
             if (!have_common_provenance)
             {
                 common_provenance = child.provenance;
@@ -1352,6 +1396,7 @@ namespace llaminar2
 
         aggregate.valid = true;
         aggregate.logical_checkpoint = all_logical;
+        aggregate.terminal_hidden_only = any_terminal_hidden_only;
         aggregate.cached_tokens = common_tokens;
         aggregate.provenance = same_provenance
                                    ? common_provenance
@@ -1380,7 +1425,7 @@ namespace llaminar2
 
     bool StageRunnerRegistry::restoreLivePrefixStateAll(const PrefixStateSnapshot &snapshot, int seq_idx)
     {
-        if (!snapshot.valid || snapshot.participant_snapshots.empty())
+        if (!snapshot.valid || snapshot.terminal_hidden_only || snapshot.participant_snapshots.empty())
             return false;
 
         size_t participant_index = 0;
@@ -2680,6 +2725,25 @@ namespace llaminar2
             position_offset_override);
     }
 
+    bool GlobalOrchestrator::commitMTPShiftedRowsFromCheckpointAndPartialForward(
+        const PrefixStateSnapshot &checkpoint,
+        const int32_t *tokens,
+        int token_count,
+        int main_forward_token_count,
+        bool allow_speculative_discard,
+        int position_offset_override)
+    {
+        if (!mtpDecodeUnsupportedReason().empty())
+            return false;
+        return stage_runners_.commitMTPShiftedRowsFromCheckpointAndPartialForwardAll(
+            checkpoint,
+            tokens,
+            token_count,
+            main_forward_token_count,
+            allow_speculative_discard,
+            position_offset_override);
+    }
+
     bool GlobalOrchestrator::ensureMTPCheckpointTerminalHidden()
     {
         if (!mtpDecodeUnsupportedReason().empty())
@@ -2938,23 +3002,41 @@ namespace llaminar2
     {
         if (requiresOriginalRankGPUTransport()) return generationTail().sampleGreedyFromMTPLogitsOnDevice();
         int32_t token = -1;
+        float conf_q = 1.0f;
 
         if (is_pipeline_tail_)
         {
             IInferenceRunner *runner = stage_runners_.pipelineTailRunner();
             token = runner ? runner->sampleGreedyFromMTPLogitsOnDevice() : -1;
-            if (token < 0 && runner && !runner->hasMTPLogitsLocal())
+            if (token >= 0 && runner)
             {
-                token = greedyArgmaxToken(runner ? runner->mtpLogits() : nullptr,
-                                          config_.vocab_size);
+                conf_q = runner->lastMTPDraftConfidenceQ();
+            }
+            else if (token < 0 && runner && !runner->hasMTPLogitsLocal())
+            {
+                const float *logits = runner->mtpLogits();
+                token = greedyArgmaxToken(logits, config_.vocab_size);
+                if (logits && config_.vocab_size >= 2 && token >= 0)
+                {
+                    float top1 = -std::numeric_limits<float>::infinity();
+                    float top2 = -std::numeric_limits<float>::infinity();
+                    for (int v = 0; v < config_.vocab_size; ++v)
+                    {
+                        const float z = logits[v];
+                        if (z > top1) { top2 = top1; top1 = z; }
+                        else if (z > top2) { top2 = z; }
+                    }
+                    conf_q = mtp2::mtpConfidenceFromLogitMargin(top1, top2);
+                }
             }
         }
 
+        int32_t payload[2] = {token, mtp2::floatToWord(conf_q)};
         if (config_.mpi_ctx)
         {
             try
             {
-                config_.mpi_ctx->broadcast_int32(&token, 1, tail_rank_);
+                config_.mpi_ctx->broadcast_int32(payload, 2, tail_rank_);
             }
             catch (const std::exception &e)
             {
@@ -2963,7 +3045,8 @@ namespace llaminar2
                 return -1;
             }
         }
-        return token;
+        last_mtp_draft_confidence_q_ = mtp2::wordToFloat(payload[1]);
+        return payload[0];
     }
 
     int GlobalOrchestrator::sampleGreedyFromAllPositionLogitsOnDevice(int row)
@@ -4196,6 +4279,13 @@ namespace llaminar2
         else
             stage_runners_.setMTPMainDecodeSyncDeferralAll(enabled);
     }
+    void GlobalOrchestrator::setCPUOrdinaryGreedyShadowArgmaxEnabled(bool enabled)
+    {
+        if(requiresOriginalRankGPUTransport())
+            generationTail().setCPUOrdinaryGreedyShadowArgmaxEnabled(enabled);
+        else
+            stage_runners_.setCPUOrdinaryGreedyShadowArgmaxAll(enabled);
+    }
     void StageRunnerRegistry::setMTPAllPositionVerifierSyncDeferralAll(bool enabled)
     {
         // Hosted CPU ranks enter the same forward command even when their
@@ -4207,6 +4297,11 @@ namespace llaminar2
     {
         for(auto& entry:entries_)
             entry.runner->setMTPMainDecodeSyncDeferralEnabled(enabled);
+    }
+    void StageRunnerRegistry::setCPUOrdinaryGreedyShadowArgmaxAll(bool enabled)
+    {
+        for(auto& entry:entries_)
+            entry.runner->setCPUOrdinaryGreedyShadowArgmaxEnabled(enabled);
     }
     bool GlobalOrchestrator::commitMTPInitialShiftedRowFromDeviceOutcome(const PrefixStateSnapshot &checkpoint,
             const DeviceSpeculativeOutcomeHandle &outcome,

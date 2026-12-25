@@ -2635,7 +2635,7 @@ __device__ __forceinline__ void gemv_native_q6k_wide_slab_body(
 }
 
 template<bool Coded, bool HasWork>
-__global__ __launch_bounds__(576, 1) void gemv_native_q6k_wide_slab_kernel_t(
+__global__ __launch_bounds__(576, 2) void gemv_native_q6k_wide_slab_kernel_t(
     const int8_t* __restrict__ A, const uint8_t* __restrict__ payload,
     const ::llaminar2::rocm_native_metadata::MetadataPlanes meta,
     float* __restrict__ output, const float* __restrict__ row_scale,
@@ -2648,7 +2648,7 @@ __global__ __launch_bounds__(576, 1) void gemv_native_q6k_wide_slab_kernel_t(
 }
 
 template<bool Coded, bool HasWork>
-__global__ __launch_bounds__(576, 1) void gemv_native_q6k_wide_slab_argmax_kernel_t(
+__global__ __launch_bounds__(576, 2) void gemv_native_q6k_wide_slab_argmax_kernel_t(
     const int8_t* __restrict__ A, const uint8_t* __restrict__ payload,
     const ::llaminar2::rocm_native_metadata::MetadataPlanes meta,
     const float* __restrict__ row_scale, const float* __restrict__ block_scales,
@@ -2663,7 +2663,7 @@ __global__ __launch_bounds__(576, 1) void gemv_native_q6k_wide_slab_argmax_kerne
 }
 
 template<bool Coded, bool HasWork>
-__global__ __launch_bounds__(576, 1) void gemv_native_q6k_wide_slab_argmax_from_fp32_kernel_t(
+__global__ __launch_bounds__(576, 2) void gemv_native_q6k_wide_slab_argmax_from_fp32_kernel_t(
     const float* __restrict__ d_input_fp32, int8_t* __restrict__ A_mut, float* __restrict__ block_scales_mut,
     const uint8_t* __restrict__ payload, const ::llaminar2::rocm_native_metadata::MetadataPlanes meta,
     int N, int K, int partitions, int vocab_offset,
@@ -2697,12 +2697,16 @@ inline BalancedWideSlabGrid pickBalancedWideSlabGrid(
     static constexpr Cand kQ8Cands[] = {
         {3, 4}, {1, 12}, {2, 6}, {1, 11}, {1, 14}, {1, 13}, {1, 10}, {1, 9}, {1, 16}, {2, 8}, {1, 8}
     };
-    static constexpr Cand kQ6Cands[] = {
+    static constexpr Cand kQ6SmallCands[] = {
+        {2, 9}, {1, 9}, {3, 4}, {2, 6}, {1, 8}, {2, 5}, {1, 7}, {1, 6}, {3, 6}, {1, 4}
+    };
+    static constexpr Cand kQ6LargeCands[] = {
         {1, 9}, {2, 9}, {3, 4}, {2, 6}, {1, 8}, {2, 5}, {1, 7}, {1, 6}, {3, 6}, {1, 4}
     };
-    const Cand* cands = is_q6k_64x1 ? kQ6Cands : kQ8Cands;
+    const bool q6_small = is_q6k_64x1 && (total_tiles <= cu_count * 18);
+    const Cand* cands = is_q6k_64x1 ? (q6_small ? kQ6SmallCands : kQ6LargeCands) : kQ8Cands;
     const int count = is_q6k_64x1
-        ? static_cast<int>(sizeof(kQ6Cands) / sizeof(kQ6Cands[0]))
+        ? static_cast<int>(sizeof(kQ6SmallCands) / sizeof(kQ6SmallCands[0]))
         : static_cast<int>(sizeof(kQ8Cands) / sizeof(kQ8Cands[0]));
 
     BalancedWideSlabGrid best{};
@@ -4513,19 +4517,6 @@ static int launchWideSlabArgmaxImpl(
 
     const int kb = rocmGemv_queryCanonicalWideSlabKB(
         codebook_id, arithmetic_policy_codebook_id, N, K);
-    const auto &rocm_env = llaminar2::debugEnv().rocm;
-    const int api_kb_override =
-        g_native_quantised_kb_override.load(std::memory_order_relaxed);
-    const int api_waves_override =
-        g_native_quantised_target_waves_override.load(std::memory_order_relaxed);
-    const bool has_explicit_tuning =
-        ((api_kb_override > 0) ? api_kb_override : rocm_env.native_quantised_gemv_kb) > 0 ||
-        ((api_waves_override > 0) ? api_waves_override : rocm_env.native_quantised_gemv_target_waves) > 0;
-    const NativeQuantisedDecodeGeneratedRuntimeConfig generated_cfg =
-        resolveNativeQuantisedSerialM1RuntimeConfigForPolicy(
-            arithmetic_policy_codebook_id, N, K);
-    if (!has_explicit_tuning && !generated_cfg.has_generated)
-        return 0;
 
     if (kb < 1 || kb > 16 || (kb >= 2 && (K >> 5) < kb))
         return 0;

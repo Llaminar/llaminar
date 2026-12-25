@@ -40,6 +40,7 @@ show the certified and tested configurations.
 
 Llaminar is focused on and certified for the following flagship GGUF model families:
 
+* **Qwen 4 35B-A3B (MoE)** — `qwen4exp` architecture (`40` trunk layers + inline `blk.40` MTP layer, 256 experts top-8, GDN + QSA + PLE) with persistent cooperative prefill and decode megakernels across CUDA, ROCm, and CPU, full NativeQuantised + floating (`UD-IQ1_S` through full `BF16`) coverage across all 23 Unsloth GGUF quants, Q8_1 Hadamard KV cache, inline dynamic MTP speculative decoding, and single-GPU, multi-GPU TP/PP, hybrid CPU/GPU ExpertOverlay, or `2×CPU` TP=2 placement.
 * **Qwen 3.8 Flash Next (QFN, MoE)** — persistent cooperative prefill and decode megakernels, NativeQuantised support across the full quant spectrum (`UD-IQ1_M` through `Q8_0`), Q8_1 Hadamard KV cache, shared MTP speculative decoding (`--mtp-model`), and multi-GPU TP / ExpertOverlay placement (`4×MI50`, `4×MI50 + 2×CPU`, `8×MI50 PP 4+4`, `2×RTX 3090`, `2×RTX 3090 + 2×CPU`).
 * **NemoChonk Nano 95B-A7B (Mistral 5 MoE)** — persistent cooperative prefill and decode megakernels across ROCm, CUDA, and CPU, Gated Delta Product + NoPE sparse MQA/DSA hybrid attention, wide-residual latent-shortcut MoE, built-in `blk.40` dynamic MTP speculative decoding, 64K linear scaling, and PyTorch/HF KLD + 10-stage OpenCode certification on `4×MI50` and `2×RTX 3090`.
 * **Qwen 3.8 27B (Dense)** — persistent megakernels, dynamic MTP speculative decoding, vocabulary-sharded LM head, and single-GPU, TP, PP, and mixed-vendor CUDA + ROCm serving.
@@ -544,10 +545,10 @@ and tiers yourself, omit those filters because the placement is already given.
 ### Tested auto recipes
 
 Choose your model, then expand the hardware configuration you want to try.
-The flagship recipes below cover **Qwen 3.8 Flash Next (QFN)** and **Qwen 3.8
-27B Dense** across our certified and tested GPU topologies. Each local command
-starts one server using the image and Docker options you set up in
-[Quickstart](#quickstart).
+The flagship recipes below cover **Qwen 4 35B-A3B (MoE)**, **Qwen 3.8 Flash
+Next (QFN)**, and **Qwen 3.8 27B Dense** across our certified and tested GPU,
+hybrid GPU+CPU, and CPU topologies. Each local command starts one server using
+the image and Docker options you set up in [Quickstart](#quickstart).
 
 Before running a recipe, download its named GGUF into `MODEL_DIR` and select
 the matching NVIDIA, AMD, mixed-GPU, or CPU-only `DEVICE_ARGS` setup. Model
@@ -560,6 +561,95 @@ The commands ask auto to use a particular device count and strategy. The
 planner still chooses the individual devices, how layers or experts are
 distributed, and how much memory each group can use. For unrestricted selection,
 use the shorter [Quickstart command](#3-serve-and-send-a-request).
+
+#### Qwen 4 35B-A3B (MoE)
+
+Qwen 4 35B-A3B (`qwen4exp`, 40 trunk layers + inline `blk.40` MTP predictor,
+256 experts top-8, GDN + QSA + PLE) runs persistent cooperative prefill and
+decode megakernels across ROCm, CUDA, and CPU with full-vocabulary PyTorch/HF
+KLD certification, `2K → 64K` linear scaling, 10-phase OpenCode stress, and
+all-23 Unsloth quant (`UD-IQ1_S` through full `BF16`) verification across
+seven blessed topologies (see roofline dashboards under
+`docs/v2/projects/2026-12/QWEN4_35B_*.md`).
+
+<details>
+<summary>4 ROCm GPUs (4xMI50) · Q8_0 · 64K context + inline Dynamic MTP</summary>
+
+```bash
+docker run --rm "${COMMON_RUN[@]}" "${DEVICE_ARGS[@]}" "$LLAMINAR_IMAGE" serve \
+  -m /models/Qwen4-35B-A3B-GGUF/Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf \
+  --context-length 65536 --only-backends rocm --only-strategies tp \
+  --auto-device-counts rocm=4 --ngram-storage ram
+```
+
+</details>
+
+<details>
+<summary>1 ROCm GPU (1xMI50 32 GB) · UD-Q5_K_M · 64K context + inline Dynamic MTP</summary>
+
+```bash
+docker run --rm "${COMMON_RUN[@]}" "${DEVICE_ARGS[@]}" "$LLAMINAR_IMAGE" serve \
+  -m /models/Qwen4-35B-A3B-GGUF/UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf \
+  --context-length 65536 --only-backends rocm --only-strategies single \
+  --auto-device-counts rocm=1 --ngram-storage ram
+```
+
+</details>
+
+<details>
+<summary>2 CUDA GPUs (2xRTX 3090) · Q8_0 · 64K context + inline Dynamic MTP</summary>
+
+```bash
+docker run --rm "${COMMON_RUN[@]}" "${DEVICE_ARGS[@]}" "$LLAMINAR_IMAGE" serve \
+  -m /models/Qwen4-35B-A3B-GGUF/Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf \
+  --context-length 65536 --only-backends cuda --only-strategies tp \
+  --auto-device-counts cuda=2 --ngram-storage ram
+```
+
+</details>
+
+<details>
+<summary>1 CUDA GPU (1xRTX 3090 24 GB) · UD-Q3_K_XL · 64K context + inline Dynamic MTP</summary>
+
+```bash
+docker run --rm "${COMMON_RUN[@]}" "${DEVICE_ARGS[@]}" "$LLAMINAR_IMAGE" serve \
+  -m /models/Qwen4-35B-A3B-GGUF/UD-Q3_K_XL/Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf \
+  --context-length 65536 --only-backends cuda --only-strategies single \
+  --auto-device-counts cuda=1 --ngram-storage ram
+```
+
+</details>
+
+<details>
+<summary>Hybrid 4xMI50 + 2xCPU or 2xRTX 3090 + 2xCPU · Q8_0 · 64K ExpertOverlay</summary>
+
+```bash
+# 4xMI50 + 2xCPU ExpertOverlay
+docker run --rm "${COMMON_RUN[@]}" "${DEVICE_ARGS[@]}" "$LLAMINAR_IMAGE" serve \
+  -m /models/Qwen4-35B-A3B-GGUF/Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf \
+  --context-length 65536 --only-backends rocm,cpu --only-strategies expert-overlay \
+  --auto-device-counts rocm=4,cpu=2 --ngram-storage ram
+
+# 2xRTX 3090 + 2xCPU ExpertOverlay
+docker run --rm "${COMMON_RUN[@]}" "${DEVICE_ARGS[@]}" "$LLAMINAR_IMAGE" serve \
+  -m /models/Qwen4-35B-A3B-GGUF/Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf \
+  --context-length 65536 --only-backends cuda,cpu --only-strategies expert-overlay \
+  --auto-device-counts cuda=2,cpu=2 --ngram-storage ram
+```
+
+</details>
+
+<details>
+<summary>2 CPU sockets (2xCPU TP=2) · Q8_0 · 64K context + inline Dynamic MTP</summary>
+
+```bash
+docker run --rm "${COMMON_RUN[@]}" "$LLAMINAR_IMAGE" serve \
+  -m /models/Qwen4-35B-A3B-GGUF/Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf \
+  --context-length 65536 --only-backends cpu --only-strategies tp \
+  --auto-device-counts cpu=2 --ngram-storage ram
+```
+
+</details>
 
 #### Qwen 3.8 Flash Next (QFN, MoE)
 

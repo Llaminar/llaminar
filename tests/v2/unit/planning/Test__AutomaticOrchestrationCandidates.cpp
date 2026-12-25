@@ -894,8 +894,10 @@ TEST(AutomaticOrchestrationCandidates, StaticAutomaticCPUPipelineSelectsOriginal
     config.automatic_planning.pipeline_stage_widths = std::vector<int>{2, 1};
     config.automatic_planning.device_counts = {{DeviceType::CPU, 2}, {DeviceType::ROCm, 1}};
     const test::PlanningGGUFFixture native_weights(true, false, GGUFTensorType::Q8_0, 256);
-    const test::PlanningGGUFFixture indivisible_weights(true, false, GGUFTensorType::Q4_K, 256);
+    const test::PlanningGGUFFixture superblock_k32_weights(true, false, GGUFTensorType::Q4_K, 256);
+    const test::PlanningGGUFFixture indivisible_weights(true, false, GGUFTensorType::Q8_0, 32);
     const PlanningModelSource native(native_weights.path());
+    const PlanningModelSource superblock_k32(superblock_k32_weights.path());
     const PlanningModelSource indivisible(indivisible_weights.path());
     using Compute = RoutedExpertComputePolicy;
     using Maintenance = MoERebalanceRuntimeMode;
@@ -932,6 +934,7 @@ TEST(AutomaticOrchestrationCandidates, StaticAutomaticCPUPipelineSelectsOriginal
         EXPECT_GT(seen, 0u);
     };
     check(native, Compute::Automatic, Maintenance::Off, Compute::TensorSharded);
+    check(superblock_k32, Compute::Automatic, Maintenance::Off, Compute::TensorSharded);
     check(native, Compute::Apportioned, Maintenance::Off, Compute::Apportioned);
     check(native, Compute::Automatic, Maintenance::Dynamic, Compute::Apportioned);
     check(indivisible, Compute::Automatic, Maintenance::Off, Compute::Apportioned);
@@ -1445,21 +1448,29 @@ TEST(AutomaticOrchestrationCandidates, MultiTierOverlayChecksOriginalDownNativeB
     const PlanningModelMetadata q8(profile, source.mainLayerCount());
     EXPECT_TRUE(supportsOriginalRoutedIntermediateShardDegree(q8, 4, true));
 
-    // One layer with 256-value source blocks bounds the whole retained graph family.
+    // Prepared 32-element K cuts allow 256-value superblock codebooks (IQ4_XS)
+    // to shard cleanly at K=512 across degree=4 (128 cols/rank, phase=0/4),
+    // while widths not divisible by degree * 32 still fail closed.
     profile.tensors[down_indices.back()].quant_type = "IQ4_XS";
     const PlanningModelMetadata mixed(profile, source.mainLayerCount());
     for (const bool gpu : {false, true})
     {
         EXPECT_TRUE(supportsOriginalRoutedIntermediateShardDegree(mixed, 2, gpu));
-        EXPECT_FALSE(supportsOriginalRoutedIntermediateShardDegree(mixed, 4, gpu));
+        EXPECT_TRUE(supportsOriginalRoutedIntermediateShardDegree(mixed, 4, gpu));
     }
+    auto indivisible_profile = profile;
+    for (const auto i : down_indices)
+        indivisible_profile.tensors[i].K = 288;
+    const PlanningModelMetadata indivisible_mixed(indivisible_profile, source.mainLayerCount());
+    for (const bool gpu : {false, true})
+        EXPECT_FALSE(supportsOriginalRoutedIntermediateShardDegree(indivisible_mixed, 4, gpu));
     auto inventory = hosts(1);
     cards(inventory, 0, DeviceType::ROCm, 4);
     auto config = request({DeviceType::ROCm}, {OrchestrationStrategy::TensorParallel});
     config.automatic_planning.device_counts = {{DeviceType::ROCm, 4}};
     config.routed_expert_compute_policy = RoutedExpertComputePolicy::Automatic;
     int emitted = 0;
-    EXPECT_THROW(visitAutomaticOrchestrationCandidates(config, mixed, inventory,
+    EXPECT_THROW(visitAutomaticOrchestrationCandidates(config, indivisible_mixed, inventory,
         [&](const auto &) { ++emitted; }), std::invalid_argument);
     EXPECT_EQ(emitted, 0);
 }
@@ -1481,7 +1492,7 @@ TEST(AutomaticOrchestrationCandidates, OriginalSharedExpertTPKeepsNativeBlocksAc
     const auto geometry = originalSharedExpertTPGeometry(profile, config_with_mtp.mtp);
     ASSERT_TRUE(geometry);
     EXPECT_EQ(geometry->columns, 512);
-    EXPECT_EQ(geometry->group, 256);
+    EXPECT_EQ(geometry->group, 32);
     for (const auto backend : {DeviceType::CUDA, DeviceType::ROCm})
     {
         const std::vector devices{DeviceId(backend, 7), DeviceId(backend, 3)};
@@ -1490,11 +1501,13 @@ TEST(AutomaticOrchestrationCandidates, OriginalSharedExpertTPKeepsNativeBlocksAc
         const auto plan = bindOriginalSharedExpertTP(profile, config_with_mtp.mtp, original);
         for (int participant = 0; participant < 2; ++participant)
         {
+            const auto expected_start = participant == 0 ? 0 : 320;
+            const auto expected_count = participant == 0 ? 320 : 192;
             const auto &interval = plan.forRank(participant);
             EXPECT_EQ(interval.device, devices[participant]);
             EXPECT_EQ(interval.head_count, original.forRank(participant).head_count);
-            EXPECT_EQ(interval.d_ff_start, participant * 256);
-            EXPECT_EQ(interval.d_ff_count, 256);
+            EXPECT_EQ(interval.d_ff_start, expected_start);
+            EXPECT_EQ(interval.d_ff_count, expected_count);
             for (int layer = 0; layer < profile.totalLayerCount(); ++layer)
                 EXPECT_NO_THROW(MoEIntermediateShardArenaGeometry::resolve(profile, 2, participant,
                     interval, layer, layer));
@@ -1508,18 +1521,36 @@ TEST(AutomaticOrchestrationCandidates, OriginalSharedExpertTPKeepsNativeBlocksAc
                     continue;
                 const auto local = priced.resolve(tensor);
                 ASSERT_TRUE(local.matrix());
-                EXPECT_EQ(down ? local.matrix()->columns : local.matrix()->rows, 256u);
+                EXPECT_EQ(down ? local.matrix()->columns : local.matrix()->rows,
+                          static_cast<std::size_t>(expected_count));
                 EXPECT_EQ(down ? local.matrix()->rows : local.matrix()->columns, profile.d_model);
                 ++priced_shared_roles;
             }
             EXPECT_EQ(priced_shared_roles, profile.totalLayerCount() * 3);
         }
 
+        // Width 96 has only 3 x 32-element prepared cuts, so 4 GPUs cannot form
+        // positive shards and fail closed.
+        auto narrow_profile = source.memoryProfile();
+        for (auto &tensor : narrow_profile.tensors)
+        {
+            const auto role = inferWeightRole(tensor.name);
+            if (role == WeightRole::SharedExpertDown)
+            {
+                tensor.K = 96;
+                tensor.elements = 96u * narrow_profile.d_model;
+            }
+            else if (role == WeightRole::SharedExpertGate || role == WeightRole::SharedExpertUp)
+            {
+                tensor.elements = 96u * narrow_profile.d_model;
+            }
+        }
+        const PlanningModelMetadata narrow_source(narrow_profile, source.mainLayerCount());
         auto inventory = hosts(1);
         cards(inventory, 0, backend, 4);
         auto config = request({backend}, {OrchestrationStrategy::TensorParallel});
         config.automatic_planning.device_counts = {{backend, 4}};
-        EXPECT_THROW(visitAutomaticOrchestrationCandidates(config, source, inventory,
+        EXPECT_THROW(visitAutomaticOrchestrationCandidates(config, narrow_source, inventory,
             [&](auto) { ADD_FAILURE() << "Published an indivisible shared Down partition"; }), std::invalid_argument);
     }
 }
@@ -1592,8 +1623,8 @@ TEST(AutomaticOrchestrationCandidates, OriginalSharedExpertTPUsesOnlyMaterialize
     EXPECT_EQ(off_geometry->group, 32);
     EXPECT_EQ(active_source_off->group, off_geometry->group);
     EXPECT_TRUE(off_geometry->supportsDegree(4));
-    EXPECT_EQ(on_geometry->group, 256);
-    EXPECT_FALSE(on_geometry->supportsDegree(4));
+    EXPECT_EQ(on_geometry->group, 32);
+    EXPECT_TRUE(on_geometry->supportsDegree(4));
     EXPECT_FALSE(originalSharedExpertTPGeometry(inactive, on.mtp));
 
     for (const auto backend : {DeviceType::CUDA, DeviceType::ROCm})
@@ -1609,7 +1640,9 @@ TEST(AutomaticOrchestrationCandidates, OriginalSharedExpertTPUsesOnlyMaterialize
         EXPECT_EQ(retained.forRank(1).device, devices.back());
         EXPECT_EQ(retained.forRank(1).dFFEnd(), width);
         EXPECT_EQ(retained.assignments(), serial.assignments());
-        EXPECT_THROW((void)bindOriginalSharedExpertTP(active, on.mtp, original), std::invalid_argument);
+        const auto mixed_q6k = bindOriginalSharedExpertTP(active, on.mtp, original);
+        EXPECT_EQ(mixed_q6k.assignments(), serial.assignments());
+        EXPECT_THROW((void)bindOriginalSharedExpertTP(inactive, on.mtp, original), std::invalid_argument);
     }
 }
 

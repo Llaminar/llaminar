@@ -2376,6 +2376,10 @@ namespace llaminar2
         bool flushPendingMTPWork() override;
         void setMTPAllPositionVerifierSyncDeferralEnabled(bool enabled) override;
         void setMTPMainDecodeSyncDeferralEnabled(bool enabled) override;
+        void setCPUOrdinaryGreedyShadowArgmaxEnabled(bool enabled) override
+        {
+            cpu_ordinary_greedy_shadow_argmax_enabled_ = enabled;
+        }
         bool consumeUnusedReplicatedMainLogitsPublication() override;
         bool supportsMTPSpecStatePublication() const override;
         bool supportsDeviceResidentMTPSpecStatePublication() const override;
@@ -2431,6 +2435,13 @@ namespace llaminar2
             int already_appended_tokens,
             bool allow_speculative_discard = false,
             int position_offset_override = -1) override;
+        bool commitMTPShiftedRowsFromCheckpointAndPartialForward(
+            const PrefixStateSnapshot &checkpoint,
+            const int32_t *tokens,
+            int token_count,
+            int main_forward_token_count,
+            bool allow_speculative_discard = false,
+            int position_offset_override = -1) override;
         /**
          * @brief Append the initial shifted row from a device outcome/checkpoint.
          * @copydetails IInferenceRunner::commitMTPInitialShiftedRowFromDeviceOutcome
@@ -2477,6 +2488,7 @@ namespace llaminar2
         std::string mtpDecodeUnsupportedReason() const override;
         bool supportsMTPTokenCoordination() const override;
         int sampleGreedyFromMTPLogitsOnDevice() override;
+        float lastMTPDraftConfidenceQ() const override { return last_mtp_draft_confidence_q_; }
         bool sampleGreedyFromMTPLogitsToDeviceDraftSlot(
             int draft_sample_slot,
             int32_t *out_token) override;
@@ -2953,6 +2965,7 @@ namespace llaminar2
          * @throws std::logic_error if no current scalar main row is published.
          */
         int sampleGreedyOnDevice() override;
+        std::optional<int> consumeCPUOrdinaryShadowTop1() override;
         int sampleOnDevice(const SamplingParams &params) override;
         int sampleOnDeviceAtLogicalPosition(
             const SamplingParams &params,
@@ -3893,6 +3906,7 @@ namespace llaminar2
                 mtp_sidecar_depth0_chained_cache_.resetSessionStatePreservingGraphReplay();
                 mtp_sidecar_depth0_chained_device_token_cache_.resetSessionStatePreservingGraphReplay();
                 mtp_sidecar_depth0_kv_only_cache_.resetSessionStatePreservingGraphReplay();
+                mtp_sidecar_depth0_kv_only_cpu_prefill_cache_.resetSessionStatePreservingGraphReplay();
                 mtp_sidecar_depth0_kv_only_device_token_cache_.resetSessionStatePreservingGraphReplay();
             }
             else
@@ -3902,6 +3916,7 @@ namespace llaminar2
                 mtp_sidecar_depth0_chained_cache_.resetSessionState();
                 mtp_sidecar_depth0_chained_device_token_cache_.resetSessionState();
                 mtp_sidecar_depth0_kv_only_cache_.resetSessionState();
+                mtp_sidecar_depth0_kv_only_cpu_prefill_cache_.resetSessionState();
                 mtp_sidecar_depth0_kv_only_device_token_cache_.resetSessionState();
             }
             for (auto &cache : mtp_sidecar_depth0_kv_only_batch_caches_)
@@ -4010,6 +4025,7 @@ namespace llaminar2
             last_pos_offset_ = -1;
             defer_next_mtp_main_decode_sync_ = false;
             defer_all_position_verifier_sync_ = false;
+            cpu_ordinary_greedy_shadow_argmax_enabled_ = false;
             clearAllPendingLogitsStreams(reset_reason);
             clearCurrentMainLogitsPublication(reset_reason);
             std::fill(stochastic_target_distribution_streams_.begin(),
@@ -7618,6 +7634,7 @@ namespace llaminar2
         MTPSidecarGraphCache mtp_sidecar_depth0_chained_cache_;
         MTPSidecarGraphCache mtp_sidecar_depth0_chained_device_token_cache_;
         MTPSidecarGraphCache mtp_sidecar_depth0_kv_only_cache_;
+        MTPSidecarGraphCache mtp_sidecar_depth0_kv_only_cpu_prefill_cache_;
         MTPSidecarGraphCache mtp_sidecar_depth0_kv_only_device_token_cache_;
         /**
          * @brief Shape-specific KV-only graph caches, allocated before inference.
@@ -8100,6 +8117,7 @@ namespace llaminar2
         std::vector<std::shared_ptr<GpuExpertTransferStagingPool>> gpu_direct_transfer_staging_pools_;
         bool defer_next_mtp_main_decode_sync_ = false;
         bool defer_all_position_verifier_sync_ = false;
+        bool cpu_ordinary_greedy_shadow_argmax_enabled_ = false;
 
         struct MTPTerminalHiddenRowSelectGraphCache
         {
@@ -9923,6 +9941,7 @@ namespace llaminar2
         void *argmax_partial_vals_dev_ = nullptr; ///< FP32 [1, argmax_partial_capacity_]
         void *argmax_partial_idxs_dev_ = nullptr; ///< INT32 [1, argmax_partial_capacity_]
         int argmax_partial_capacity_ = 0;         ///< Entries in the partial scratch (0 = unavailable)
+        float last_mtp_draft_confidence_q_ = 1.0f; ///< Last CPU greedy MTP top-2 margin confidence `q in [0, 1]`
 
         int stochastic_target_row_capacity_ = 0;
         int stochastic_draft_row_capacity_ = 0;

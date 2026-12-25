@@ -83,7 +83,8 @@ namespace llaminar2::rocm::retained_prefill_sp_hc
         MatrixOperand hc_down{};                    ///< [R, 4H] NativeQuantised (all 19 codebooks).
         float *hc_raw_down_out = nullptr;           ///< Optional [local_cap, R] scratch.
         float *hc_activated_down_out = nullptr;     ///< Optional [local_cap, R] scratch.
-        MatrixOperand hc_up{};                      ///< [4H, R] NativeQuantised (all 19 codebooks).
+        MatrixOperand hc_up{};                      ///< [4H, R] NativeQuantised (all 19 codebooks) or FP16/BF16/FP32.
+        bool hc_up_two_term = true;                 ///< True for TwoTermQ8 quantised hc_up; false for SingleQ8 / FloatingNative.
         float *hc_read_logits_out = nullptr;        ///< Optional [local_cap, 4H] compat logits scratch.
         float *local_mixed_out = nullptr;           ///< [local_cap, H] FP32 output for PeerPushAllGatherRowsFP32.
 

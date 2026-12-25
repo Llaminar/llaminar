@@ -40,6 +40,95 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
         constexpr unsigned kBlockThreads = 256u;
         constexpr std::uint32_t kMaxCachedPeers = 32u;
 
+        /**
+         * @brief Publish FP16x8 dense combined vector either via ROCm direct-P2P PeerPush
+         *        (posted writes into each peer's own local PeerCoherent VRAM) or mapped host payload.
+         */
+        __device__ __forceinline__ void storeDensePubFP16x8(
+            const MappedOverlayReturnFoldGateInvocation &inv,
+            std::size_t row_half2_offset,
+            std::size_t v8,
+            uint4 packed) noexcept
+        {
+            if (inv.dense_pub_peer_push_payloads != nullptr)
+            {
+#pragma unroll 1
+                for (std::uint32_t p = 0u; p < inv.dense_pub.peer_count; ++p)
+                {
+                    reinterpret_cast<uint4 *>(
+                        reinterpret_cast<__half2 *>(inv.dense_pub_peer_push_payloads[p]) +
+                        row_half2_offset)[v8] = packed;
+                }
+            }
+            else
+            {
+                reinterpret_cast<uint4 *>(
+                    reinterpret_cast<__half2 *>(inv.dense_pub.payload) + row_half2_offset)[v8] = packed;
+            }
+        }
+
+        __device__ __forceinline__ void storeDensePubFP16x4(
+            const MappedOverlayReturnFoldGateInvocation &inv,
+            std::size_t row_half2_offset,
+            std::size_t vc,
+            uint2 packed) noexcept
+        {
+            if (inv.dense_pub_peer_push_payloads != nullptr)
+            {
+#pragma unroll 1
+                for (std::uint32_t p = 0u; p < inv.dense_pub.peer_count; ++p)
+                {
+                    reinterpret_cast<uint2 *>(
+                        reinterpret_cast<__half2 *>(inv.dense_pub_peer_push_payloads[p]) +
+                        row_half2_offset)[vc] = packed;
+                }
+            }
+            else
+            {
+                reinterpret_cast<uint2 *>(
+                    reinterpret_cast<__half2 *>(inv.dense_pub.payload) + row_half2_offset)[vc] = packed;
+            }
+        }
+
+        __device__ __forceinline__ void storeDensePubFP32x4(
+            const MappedOverlayReturnFoldGateInvocation &inv,
+            std::size_t row_out_base,
+            std::size_t vc,
+            float4 val) noexcept
+        {
+            if (inv.dense_pub_peer_push_payloads != nullptr)
+            {
+#pragma unroll 1
+                for (std::uint32_t p = 0u; p < inv.dense_pub.peer_count; ++p)
+                {
+                    reinterpret_cast<float4 *>(
+                        inv.dense_pub_peer_push_payloads[p] + row_out_base)[vc] = val;
+                }
+            }
+            else
+            {
+                reinterpret_cast<float4 *>(inv.dense_pub.payload + row_out_base)[vc] = val;
+            }
+        }
+
+        __device__ __forceinline__ void storeDensePubFP32Scalar(
+            const MappedOverlayReturnFoldGateInvocation &inv,
+            std::size_t row_out_base,
+            std::size_t col,
+            float val) noexcept
+        {
+            if (inv.dense_pub_peer_push_payloads != nullptr)
+            {
+#pragma unroll 1
+                for (std::uint32_t p = 0u; p < inv.dense_pub.peer_count; ++p)
+                    inv.dense_pub_peer_push_payloads[p][row_out_base + col] = val;
+            }
+            else
+            {
+                inv.dense_pub.payload[row_out_base + col] = val;
+            }
+        }
+
         /** @brief One-kernel Stage-0 batch rearm across all remote mapped lanes. */
         __global__ __launch_bounds__(64) void rocmMappedOverlayBeginOriginalInvocationBatchKernel(
             const MoEOverlayOriginalNativeBeginLaunch *launches,
@@ -415,7 +504,9 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
         }
 
         /** @brief One-kernel cooperative NonRootParticipant peer sparse route (+ optional shared partial) publish. */
-        __global__ __launch_bounds__(kBlockThreads) void rocmMappedOverlayPeerPublishKernel(
+        /** @brief Shared device body for cooperative NonRootParticipant peer sparse/prefolded publish. */
+        template <bool kAllowPrefillFP16>
+        __device__ __forceinline__ void peerPublishBody(
             MoENodeLocalRoutePublishLaunch launch,
             const float *shared_output,
             const std::int32_t *live_rows,
@@ -423,6 +514,9 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
             const float *cohort_route_weights,
             std::uint32_t top_k,
             bool prefolded_cohort_rows,
+            bool prefill_peer_fp16,
+            const float *shared_gate_input,
+            const float *shared_gate_weights,
             std::uint32_t *barrier_state)
         {
             __shared__ std::uint32_t s_lane_ok;
@@ -430,6 +524,7 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
             __shared__ std::uint64_t s_snap_words[sizeof(MoENodeLocalRouteLaneControl) / sizeof(std::uint64_t)];
             __shared__ std::uint8_t s_row_owned[32];
             __shared__ float s_row_weights[32];
+            __shared__ float s_gate_warp_sums[16];
 
             // Phase 0 (CTA 0): Wait until previous epoch consumed, validate control.
             if (blockIdx.x == 0u)
@@ -491,6 +586,7 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
             if (launch.valid())
             {
                 bool epoch_acquired = false;
+                bool peer_sent_combined_fp16 = false;
                 if (prefolded_cohort_rows &&
                     launch.ownership == MoENodeLocalRouteOwnership::ContinuationCohort &&
                     cohort_route_weights != nullptr && top_k > 0u && top_k <= 32u && physical_rows > 0u)
@@ -571,6 +667,17 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                                 }
                             }
                             else
+                            {
+                            const bool use_peer_fp16 = kAllowPrefillFP16 && prefill_peer_fp16 && (eff_rows > 16u) && vec4_ok;
+                            const bool use_combined_fp16 =
+                                kAllowPrefillFP16 && use_peer_fp16 && ((width & 7u) == 0u) &&
+                                (shared_output != nullptr) &&
+                                (shared_gate_input != nullptr) &&
+                                (shared_gate_weights != nullptr) &&
+                                (((reinterpret_cast<std::uintptr_t>(shared_output) |
+                                   reinterpret_cast<std::uintptr_t>(launch.lane.route_payload)) &
+                                  (sizeof(float4) - 1u)) == 0u);
+                            peer_sent_combined_fp16 = use_combined_fp16;
                             for (std::uint32_t row = blockIdx.x; row < eff_rows; row += gridDim.x)
                             {
                                 if (threadIdx.x < top_k)
@@ -583,7 +690,109 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                                 __syncthreads();
                                 float *__restrict__ dst_row =
                                     launch.lane.route_payload + static_cast<std::size_t>(row) * width;
-                                if (vec4_ok)
+                                if constexpr (kAllowPrefillFP16)
+                                {
+                                if (use_combined_fp16)
+                                {
+                                    const std::size_t row_base = static_cast<std::size_t>(row) * width;
+                                    const float gate = rocm::moe_shared_gate::gateValue256(
+                                        shared_gate_input + row_base,
+                                        shared_gate_weights,
+                                        static_cast<int>(width),
+                                        s_gate_warp_sums);
+                                    const auto *__restrict__ sh4 =
+                                        reinterpret_cast<const float4 *>(shared_output + row_base);
+                                    auto *__restrict__ dst_u4 = reinterpret_cast<uint4 *>(
+                                        reinterpret_cast<__half2 *>(launch.lane.route_payload) +
+                                        static_cast<std::size_t>(row) * (width >> 1u));
+                                    const std::size_t vecs8 = width >> 3u;
+                                    for (std::size_t v8 = threadIdx.x; v8 < vecs8; v8 += blockDim.x)
+                                    {
+                                        const std::size_t vc0 = v8 << 1u;
+                                        const std::size_t vc1 = vc0 + 1u;
+                                        const float4 s0 = sh4[vc0];
+                                        const float4 s1 = sh4[vc1];
+                                        float4 acc0 = make_float4(
+                                            device_fp32_contract::multiply(gate, s0.x),
+                                            device_fp32_contract::multiply(gate, s0.y),
+                                            device_fp32_contract::multiply(gate, s0.z),
+                                            device_fp32_contract::multiply(gate, s0.w));
+                                        float4 acc1 = make_float4(
+                                            device_fp32_contract::multiply(gate, s1.x),
+                                            device_fp32_contract::multiply(gate, s1.y),
+                                            device_fp32_contract::multiply(gate, s1.z),
+                                            device_fp32_contract::multiply(gate, s1.w));
+#pragma unroll 1
+                                        for (std::uint32_t r = 0u; r < top_k; ++r)
+                                        {
+                                            if (s_row_owned[r] == 0u)
+                                                continue;
+                                            const float w = s_row_weights[r];
+                                            const auto *__restrict__ src4 = reinterpret_cast<const float4 *>(
+                                                launch.canonical_route_contributions +
+                                                static_cast<std::size_t>(row * top_k + r) * width);
+                                            const float4 v0 = src4[vc0];
+                                            const float4 v1 = src4[vc1];
+                                            acc0.x = device_fp32_contract::add(acc0.x, device_fp32_contract::multiply(v0.x, w));
+                                            acc0.y = device_fp32_contract::add(acc0.y, device_fp32_contract::multiply(v0.y, w));
+                                            acc0.z = device_fp32_contract::add(acc0.z, device_fp32_contract::multiply(v0.z, w));
+                                            acc0.w = device_fp32_contract::add(acc0.w, device_fp32_contract::multiply(v0.w, w));
+                                            acc1.x = device_fp32_contract::add(acc1.x, device_fp32_contract::multiply(v1.x, w));
+                                            acc1.y = device_fp32_contract::add(acc1.y, device_fp32_contract::multiply(v1.y, w));
+                                            acc1.z = device_fp32_contract::add(acc1.z, device_fp32_contract::multiply(v1.z, w));
+                                            acc1.w = device_fp32_contract::add(acc1.w, device_fp32_contract::multiply(v1.w, w));
+                                        }
+                                        __half2 h[4] = {
+                                            __float22half2_rn(make_float2(acc0.x, acc0.y)),
+                                            __float22half2_rn(make_float2(acc0.z, acc0.w)),
+                                            __float22half2_rn(make_float2(acc1.x, acc1.y)),
+                                            __float22half2_rn(make_float2(acc1.z, acc1.w)),
+                                        };
+                                        uint4 packed{};
+                                        __builtin_memcpy(&packed, h, sizeof(packed));
+                                        dst_u4[v8] = packed;
+                                    }
+                                    if (threadIdx.x == 0u)
+                                    {
+                                        launch.lane.slot_epochs[row] =
+                                            s_next_epoch | kMoENodeLocalSlotEpochFP16Bit |
+                                            kMoENodeLocalSlotEpochCombinedFP16Bit;
+                                    }
+                                }
+                                else if (use_peer_fp16)
+                                {
+                                    auto *__restrict__ dst_u2 = reinterpret_cast<uint2 *>(
+                                        reinterpret_cast<__half2 *>(launch.lane.route_payload) +
+                                        static_cast<std::size_t>(row) * (width >> 1u));
+                                    for (std::size_t vc = threadIdx.x; vc < vecs; vc += blockDim.x)
+                                    {
+                                        float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll 1
+                                        for (std::uint32_t r = 0u; r < top_k; ++r)
+                                        {
+                                            if (s_row_owned[r] == 0u)
+                                                continue;
+                                            const float w = s_row_weights[r];
+                                            const auto *__restrict__ src4 = reinterpret_cast<const float4 *>(
+                                                launch.canonical_route_contributions +
+                                                static_cast<std::size_t>(row * top_k + r) * width);
+                                            const float4 v = src4[vc];
+                                            acc.x = device_fp32_contract::add(acc.x, device_fp32_contract::multiply(v.x, w));
+                                            acc.y = device_fp32_contract::add(acc.y, device_fp32_contract::multiply(v.y, w));
+                                            acc.z = device_fp32_contract::add(acc.z, device_fp32_contract::multiply(v.z, w));
+                                            acc.w = device_fp32_contract::add(acc.w, device_fp32_contract::multiply(v.w, w));
+                                        }
+                                        const __half2 h0 = __float22half2_rn(make_float2(acc.x, acc.y));
+                                        const __half2 h1 = __float22half2_rn(make_float2(acc.z, acc.w));
+                                        __half2 pair[2] = {h0, h1};
+                                        uint2 packed{};
+                                        __builtin_memcpy(&packed, pair, sizeof(packed));
+                                        dst_u2[vc] = packed;
+                                    }
+                                    if (threadIdx.x == 0u)
+                                        launch.lane.slot_epochs[row] = s_next_epoch | kMoENodeLocalSlotEpochFP16Bit;
+                                }
+                                else if (vec4_ok)
                                 {
                                     auto *__restrict__ dst4 = reinterpret_cast<float4 *>(dst_row);
                                     for (std::size_t vc = threadIdx.x; vc < vecs; vc += blockDim.x)
@@ -606,6 +815,8 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                                         }
                                         dst4[vc] = acc;
                                     }
+                                    if (threadIdx.x == 0u)
+                                        launch.lane.slot_epochs[row] = s_next_epoch;
                                 }
                                 else
                                 {
@@ -624,10 +835,58 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                                         }
                                         dst_row[c] = acc;
                                     }
+                                    if (threadIdx.x == 0u)
+                                        launch.lane.slot_epochs[row] = s_next_epoch;
                                 }
-                                if (threadIdx.x == 0u)
-                                    launch.lane.slot_epochs[row] = s_next_epoch;
+                                }
+                                else if (vec4_ok)
+                                {
+                                    auto *__restrict__ dst4 = reinterpret_cast<float4 *>(dst_row);
+                                    for (std::size_t vc = threadIdx.x; vc < vecs; vc += blockDim.x)
+                                    {
+                                        float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll 1
+                                        for (std::uint32_t r = 0u; r < top_k; ++r)
+                                        {
+                                            if (s_row_owned[r] == 0u)
+                                                continue;
+                                            const float w = s_row_weights[r];
+                                            const auto *__restrict__ src4 = reinterpret_cast<const float4 *>(
+                                                launch.canonical_route_contributions +
+                                                static_cast<std::size_t>(row * top_k + r) * width);
+                                            const float4 v = src4[vc];
+                                            acc.x = device_fp32_contract::add(acc.x, device_fp32_contract::multiply(v.x, w));
+                                            acc.y = device_fp32_contract::add(acc.y, device_fp32_contract::multiply(v.y, w));
+                                            acc.z = device_fp32_contract::add(acc.z, device_fp32_contract::multiply(v.z, w));
+                                            acc.w = device_fp32_contract::add(acc.w, device_fp32_contract::multiply(v.w, w));
+                                        }
+                                        dst4[vc] = acc;
+                                    }
+                                    if (threadIdx.x == 0u)
+                                        launch.lane.slot_epochs[row] = s_next_epoch;
+                                }
+                                else
+                                {
+                                    for (std::size_t c = threadIdx.x; c < width; c += blockDim.x)
+                                    {
+                                        float acc = 0.0f;
+#pragma unroll 1
+                                        for (std::uint32_t r = 0u; r < top_k; ++r)
+                                        {
+                                            if (s_row_owned[r] == 0u)
+                                                continue;
+                                            const float v = launch.canonical_route_contributions[
+                                                static_cast<std::size_t>(row * top_k + r) * width + c];
+                                            acc = device_fp32_contract::add(
+                                                acc, device_fp32_contract::multiply(v, s_row_weights[r]));
+                                        }
+                                        dst_row[c] = acc;
+                                    }
+                                    if (threadIdx.x == 0u)
+                                        launch.lane.slot_epochs[row] = s_next_epoch;
+                                }
                                 __syncthreads();
+                            }
                             }
                         }
                     }
@@ -691,7 +950,10 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                 }
 
                 // Optional fused peer shared-expert partial publish into root-coherent shared_payload.
-                if (shared_output != nullptr && launch.lane.shared_payload != nullptr && physical_rows > 0u)
+                // Skipped ONLY when `use_combined_fp16` actually ran on `eff_rows > 16` above and
+                // fused `routed_p + gate * shared_p` into `route_payload`!
+                if (!peer_sent_combined_fp16 &&
+                    shared_output != nullptr && launch.lane.shared_payload != nullptr && physical_rows > 0u)
                 {
                     std::uint32_t eff_rows = physical_rows;
                     if (live_rows != nullptr)
@@ -704,15 +966,42 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                                               : static_cast<std::uint32_t>(raw_live));
                     }
                     const std::size_t width = static_cast<std::size_t>(launch.lane.d_model);
+                    const bool sh_aligned16 =
+                        ((width & 3u) == 0u) &&
+                        (((reinterpret_cast<std::uintptr_t>(launch.lane.shared_payload) |
+                           reinterpret_cast<std::uintptr_t>(shared_output)) &
+                          (sizeof(float4) - 1u)) == 0u);
+                    const bool use_sh_fp16 =
+                        kAllowPrefillFP16 && prefill_peer_fp16 && prefolded_cohort_rows && (eff_rows > 16u) &&
+                        (launch.ownership == MoENodeLocalRouteOwnership::ContinuationCohort) &&
+                        (cohort_route_weights != nullptr) && (top_k > 0u) && (top_k <= 32u) &&
+                        sh_aligned16;
                     for (std::uint32_t row = blockIdx.x; row < eff_rows; row += gridDim.x)
                     {
                         const std::size_t base = static_cast<std::size_t>(row) * width;
                         const float *__restrict__ src = shared_output + base;
+                        if (use_sh_fp16)
+                        {
+                            const std::size_t vecs = width >> 2u;
+                            const auto *__restrict__ src4 = reinterpret_cast<const float4 *>(src);
+                            auto *__restrict__ dst_u2 = reinterpret_cast<uint2 *>(
+                                reinterpret_cast<__half2 *>(launch.lane.shared_payload) +
+                                static_cast<std::size_t>(row) * (width >> 1u));
+                            for (std::size_t v = threadIdx.x; v < vecs; v += blockDim.x)
+                            {
+                                const float4 fv = src4[v];
+                                const __half2 h0 = __float22half2_rn(make_float2(fv.x, fv.y));
+                                const __half2 h1 = __float22half2_rn(make_float2(fv.z, fv.w));
+                                __half2 pair[2] = {h0, h1};
+                                uint2 packed{};
+                                __builtin_memcpy(&packed, pair, sizeof(packed));
+                                dst_u2[v] = packed;
+                            }
+                            continue;
+                        }
                         float *__restrict__ dst = launch.lane.shared_payload + base;
                         std::size_t copied = 0u;
-                        if ((width & 3u) == 0u &&
-                            (((reinterpret_cast<std::uintptr_t>(dst) |
-                               reinterpret_cast<std::uintptr_t>(src)) & (sizeof(float4) - 1u)) == 0u))
+                        if (sh_aligned16)
                         {
                             const std::size_t vecs = width >> 2u;
                             auto *__restrict__ dst4 = reinterpret_cast<float4 *>(dst);
@@ -743,8 +1032,28 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
             }
         }
 
-        /** @brief One-kernel cooperative NonRootParticipant receiver for fused mapped dense combined broadcast. */
-        __global__ __launch_bounds__(kBlockThreads) void rocmMappedOverlayPeerReceiveCombinedKernel(
+        __global__ __launch_bounds__(kBlockThreads) void rocmMappedOverlayPeerPublishKernel(
+            MoENodeLocalRoutePublishLaunch launch,
+            const float *shared_output,
+            const std::int32_t *live_rows,
+            std::uint32_t physical_rows,
+            const float *cohort_route_weights,
+            std::uint32_t top_k,
+            bool prefolded_cohort_rows,
+            bool prefill_peer_fp16,
+            const float *shared_gate_input,
+            const float *shared_gate_weights,
+            std::uint32_t *barrier_state)
+        {
+            peerPublishBody<true>(
+                launch, shared_output, live_rows, physical_rows, cohort_route_weights, top_k,
+                prefolded_cohort_rows, prefill_peer_fp16, shared_gate_input, shared_gate_weights,
+                barrier_state);
+        }
+
+        /** @brief Shared device body for cooperative NonRootParticipant mapped dense combined broadcast receiver. */
+        template <std::uint32_t kBar0, std::uint32_t kBar1>
+        __device__ __forceinline__ void peerReceiveCombinedBody(
             MappedOverlayPeerReceiveCombinedInvocation inv)
         {
             __shared__ std::uint64_t s_produced;
@@ -788,7 +1097,7 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
             }
 
             if (gridDim.x > 1u)
-                dev::cooperativeGridSync<0u>(inv.barrier_state);
+                dev::cooperativeGridSync<kBar0>(inv.barrier_state);
             else
                 __syncthreads();
 
@@ -863,7 +1172,7 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
             }
 
             if (gridDim.x > 1u)
-                dev::cooperativeGridSync<1u>(inv.barrier_state);
+                dev::cooperativeGridSync<kBar1>(inv.barrier_state);
             else
                 __syncthreads();
 
@@ -872,6 +1181,38 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                 __threadfence_system();
                 nl::storeSystemRelease64(&inv.dense_pub.local_peer->consumed_epoch, s_produced);
             }
+        }
+
+        /** @brief One-kernel cooperative NonRootParticipant receiver for fused mapped dense combined broadcast. */
+        __global__ __launch_bounds__(kBlockThreads) void rocmMappedOverlayPeerReceiveCombinedKernel(
+            MappedOverlayPeerReceiveCombinedInvocation inv)
+        {
+            peerReceiveCombinedBody<0u, 1u>(inv);
+        }
+
+        /**
+         * @brief Fused 1-kernel cooperative NonRootParticipant peer publish + dense combined receive (M <= 16).
+         *
+         * Collapses `{PeerPublish, SharedExpertGate(NonRootObserver), PeerReceiveCombined}` into ONE
+         * cooperative launch per layer on decode/verifier graphs, eliminating 40 graph nodes and 40
+         * cooperative gwsInit dispatches per forward pass on ROCm:1..3.
+         */
+        __global__ __launch_bounds__(kBlockThreads) void rocmMappedOverlayPeerExchangeKernel(
+            MoENodeLocalRoutePublishLaunch launch,
+            const float *shared_output,
+            const std::int32_t *live_rows,
+            std::uint32_t physical_rows,
+            const float *cohort_route_weights,
+            std::uint32_t top_k,
+            bool prefolded_cohort_rows,
+            MappedOverlayPeerReceiveCombinedInvocation receive,
+            std::uint32_t *barrier_state)
+        {
+            peerPublishBody<false>(
+                launch, shared_output, live_rows, physical_rows, cohort_route_weights, top_k,
+                prefolded_cohort_rows, false, nullptr, nullptr, barrier_state);
+            receive.barrier_state = barrier_state;
+            peerReceiveCombinedBody<2u, 3u>(receive);
         }
 
         /** @brief Phase-exclusive LDS union for Region-2 ReturnFoldGate megakernel. */
@@ -909,6 +1250,8 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                 const void *route_ptr[32];
                 std::int32_t tk_compact_for_orig[32];
                 std::uint32_t wide_mask;
+                std::uint32_t peer_fp16_mask;
+                std::uint32_t peer_combined_fp16_mask;
                 float gate_warp_sums[16];
             } fold;
         };
@@ -975,6 +1318,15 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                 inv.fuse_shared_expert_gate &&
                 (inv.physical_rows <= 16u) &&
                 (gate_cta < gridDim.x);
+            const bool phase0_prefold_local =
+                has_any_phase0 &&
+                inv.prefolded_cohort_rows &&
+                (inv.ownership == MoENodeLocalRouteOwnership::ContinuationCohort) &&
+                (inv.physical_rows > 16u) &&
+                (inv.top_k <= 32u) &&
+                ((width & 3u) == 0u) &&
+                (gate_cta < gridDim.x) &&
+                inv.fuse_shared_expert_gate;
             auto *precomputed_gates = reinterpret_cast<float *>(inv.barrier_state + 64u);
             auto *peer_phase0_status = inv.barrier_state + 80u;
             // Disjoint Phase-0 metadata scratch (words 112..127 inside kBarrierStateBytes=512B):
@@ -1157,12 +1509,30 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                             }
                         }
                         const std::uint64_t expected = smem.peer.cached_expected[0];
+                        if (threadIdx.x == 0u)
+                        {
+                            smem.peer.snap_words[0] = (eff_rows > 0u) ? 1u : 0u; // all_fp16
+                            smem.peer.snap_words[1] = (eff_rows > 0u) ? 1u : 0u; // all_comb_fp16
+                        }
+                        __syncthreads();
                         for (std::uint32_t row = threadIdx.x; row < eff_rows; row += blockDim.x)
                         {
-                            const std::uint64_t observed =
-                                pkt::loadPeerPublished(lane.slot_epochs + row) & ~kMoENodeLocalSlotEpochFlagsMask;
+                            const std::uint64_t raw_ep = pkt::loadPeerPublished(lane.slot_epochs + row);
+                            const std::uint64_t observed = raw_ep & ~kMoENodeLocalSlotEpochFlagsMask;
                             if (observed != expected)
                                 atomicCAS(&smem.peer.flag, 0u, 2u);
+                            if ((raw_ep & kMoENodeLocalSlotEpochFP16Bit) == 0u)
+                                smem.peer.snap_words[0] = 0u;
+                            if ((raw_ep & kMoENodeLocalSlotEpochCombinedFP16Bit) == 0u)
+                                smem.peer.snap_words[1] = 0u;
+                        }
+                        __syncthreads();
+                        if (threadIdx.x == 0u && smem.peer.flag == 0u)
+                        {
+                            std::uint32_t flags = 0u;
+                            if (smem.peer.snap_words[0] != 0u) flags |= 0x100u;
+                            if (smem.peer.snap_words[1] != 0u) flags |= 0x200u;
+                            smem.peer.flag |= flags;
                         }
                         __syncthreads();
                     }
@@ -1260,6 +1630,65 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                         __syncthreads();
                     }
                 }
+                else if (phase0_prefold_local && blockIdx.x >= gate_cta)
+                {
+                    // Overlap Root's entire local kind==1 route fold (33.5 MB HBM2) on the
+                    // idle CTAs [gate_cta..gridDim.x-1] concurrently with peer PCIe waits!
+                    int eff_pf = static_cast<int>(inv.physical_rows);
+                    if (inv.live_rows != nullptr)
+                    {
+                        const int raw_live = *inv.live_rows;
+                        eff_pf = raw_live < 0 ? 0
+                                              : (raw_live > static_cast<int>(inv.physical_rows)
+                                                     ? static_cast<int>(inv.physical_rows)
+                                                     : raw_live);
+                    }
+                    const std::uint32_t pf_ctas = gridDim.x - gate_cta;
+                    const std::size_t vecs = width >> 2u;
+                    for (std::uint32_t row = blockIdx.x - gate_cta;
+                         static_cast<int>(row) < eff_pf;
+                         row += pf_ctas)
+                    {
+                        if (threadIdx.x < inv.top_k)
+                        {
+                            const std::uint32_t slot = row * inv.top_k + threadIdx.x;
+                            const bool is_loc = (nl::routeParticipantForSlot(inv.domain_assignment, slot) >= 0);
+                            smem.fold.route_kind[threadIdx.x] = is_loc ? 1u : 0u;
+                            std::uint32_t wbits = 0u;
+                            const float rw = is_loc ? inv.cohort_route_weights[slot] : 0.0f;
+                            __builtin_memcpy(&wbits, &rw, sizeof(wbits));
+                            smem.fold.route_ptr[threadIdx.x] =
+                                reinterpret_cast<const void *>(static_cast<std::uintptr_t>(wbits));
+                        }
+                        __syncthreads();
+                        auto *__restrict__ out4 = reinterpret_cast<float4 *>(
+                            inv.routed_output + static_cast<std::size_t>(row) * width);
+                        for (std::size_t vc = threadIdx.x; vc < vecs; vc += blockDim.x)
+                        {
+                            float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll 1
+                            for (std::uint32_t r = 0u; r < inv.top_k; ++r)
+                            {
+                                if (smem.fold.route_kind[r] == 0u)
+                                    continue;
+                                const std::uint32_t wbits = static_cast<std::uint32_t>(
+                                    reinterpret_cast<std::uintptr_t>(smem.fold.route_ptr[r]));
+                                float w = 0.0f;
+                                __builtin_memcpy(&w, &wbits, sizeof(w));
+                                const auto *__restrict__ slot4 = reinterpret_cast<const float4 *>(
+                                    inv.canonical_route_contributions +
+                                    static_cast<std::size_t>(row * inv.top_k + r) * width);
+                                const float4 v = slot4[vc];
+                                sum.x = device_fp32_contract::add(sum.x, device_fp32_contract::multiply(v.x, w));
+                                sum.y = device_fp32_contract::add(sum.y, device_fp32_contract::multiply(v.y, w));
+                                sum.z = device_fp32_contract::add(sum.z, device_fp32_contract::multiply(v.z, w));
+                                sum.w = device_fp32_contract::add(sum.w, device_fp32_contract::multiply(v.w, w));
+                            }
+                            out4[vc] = sum;
+                        }
+                        __syncthreads();
+                    }
+                }
 
                 dev::cooperativeGridSync<0u>(inv.barrier_state);
             }
@@ -1299,7 +1728,7 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                 std::int32_t st = static_cast<std::int32_t>(nl::raw(MoENodeLocalRouteExchangeCode::Success));
                 for (std::uint32_t p = 0u; p < inv.peer_count; ++p)
                 {
-                    const std::uint32_t ps = peer_phase0_status[p];
+                    const std::uint32_t ps = peer_phase0_status[p] & 0xFFu;
                     if (ps == 1u)
                     {
                         st = static_cast<std::int32_t>(nl::raw(MoENodeLocalRouteExchangeCode::PeerAborted));
@@ -1629,7 +2058,7 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                         std::int32_t st = static_cast<std::int32_t>(nl::raw(MoENodeLocalRouteExchangeCode::Success));
                         for (std::uint32_t p = 0u; p < inv.peer_count; ++p)
                         {
-                            const std::uint32_t ps = peer_phase0_status[p];
+                            const std::uint32_t ps = peer_phase0_status[p] & 0xFFu;
                             if (ps == 1u)
                             {
                                 st = static_cast<std::int32_t>(nl::raw(MoENodeLocalRouteExchangeCode::PeerAborted));
@@ -1652,7 +2081,7 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                         std::uint32_t ok = 1u;
                         for (std::uint32_t p = 0u; p < inv.peer_count; ++p)
                         {
-                            if (peer_phase0_status[p] != 0u)
+                            if ((peer_phase0_status[p] & 0xFFu) != 0u)
                             {
                                 ok = 0u;
                                 break;
@@ -2045,12 +2474,12 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                                     loadPeerPair(1u, pr1, ps1);
                                     loadPeerPair(2u, pr2, ps2);
                                 }
-                                float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                                float4 sum = phase0_prefold_local ? out4[vc] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #pragma unroll 1
                                 for (std::uint32_t r = 0u; r < inv.top_k; ++r)
                                 {
                                     const std::uint8_t kind = smem.fold.route_kind[r];
-                                    if (kind == 0u)
+                                    if (kind == 0u || (phase0_prefold_local && kind == 1u))
                                         continue;
                                     auto *slot4 = reinterpret_cast<float4 *>(
                                         inv.canonical_route_contributions +
@@ -2218,9 +2647,8 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                                     __half2 pair[2] = {h0, h1};
                                     uint2 packed{};
                                     __builtin_memcpy(&packed, pair, sizeof(packed));
-                                    reinterpret_cast<uint2 *>(
-                                        reinterpret_cast<__half2 *>(dense_base) +
-                                        static_cast<std::size_t>(row) * (width >> 1u))[vc] = packed;
+                                    storeDensePubFP16x4(
+                                        inv, static_cast<std::size_t>(row) * (width >> 1u), vc, packed);
                                     const float2 u0 = __half22float2(h0);
                                     const float2 u1 = __half22float2(h1);
                                     cb4[vc] = make_float4(u0.x, u0.y, u1.x, u1.y);
@@ -2229,7 +2657,7 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                                 {
                                     cb4[vc] = comb;
                                     if (dn4 != nullptr)
-                                        dn4[vc] = comb;
+                                        storeDensePubFP32x4(inv, row_out_base, vc, comb);
                                 }
                             }
                         }
@@ -2248,12 +2676,12 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                         {
                             for (std::size_t vc = vc_begin + threadIdx.x; vc < vc_end; vc += blockDim.x)
                             {
-                                float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                                float4 sum = phase0_prefold_local ? out4[vc] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #pragma unroll 1
                                 for (std::uint32_t r = 0u; r < inv.top_k; ++r)
                                 {
                                     const std::uint8_t kind = smem.fold.route_kind[r];
-                                    if (kind == 0u)
+                                    if (kind == 0u || (phase0_prefold_local && kind == 1u))
                                         continue;
                                     auto *slot4 = reinterpret_cast<float4 *>(
                                         inv.canonical_route_contributions +
@@ -2309,11 +2737,30 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                                 {
                                     const auto &peer =
                                         (p < kMaxCachedPeers) ? cached_peers[p] : inv.peers[p];
-                                    const auto *p4 = reinterpret_cast<const float4 *>(
-                                        peer.route_payload + row_out_base);
-                                    const float4 pv = (peer.mapped_route_payload == peer.route_payload)
-                                                          ? pkt::loadPeerPublishedFloat4(p4 + vc)
-                                                          : p4[vc];
+                                    float4 pv{};
+                                    if (p < 32u && ((smem.fold.peer_fp16_mask >> p) & 1u) != 0u)
+                                    {
+                                        const auto *src_u64 = reinterpret_cast<const std::uint64_t *>(
+                                            reinterpret_cast<const __half2 *>(peer.route_payload) +
+                                            static_cast<std::size_t>(row) * (width >> 1u));
+                                        const std::uint64_t raw64 = pkt::loadPeerPublished(src_u64 + vc);
+                                        __half2 h0{}, h1{};
+                                        const std::uint32_t lo32 = static_cast<std::uint32_t>(raw64 & 0xFFFFFFFFull);
+                                        const std::uint32_t hi32 = static_cast<std::uint32_t>(raw64 >> 32u);
+                                        __builtin_memcpy(&h0, &lo32, sizeof(h0));
+                                        __builtin_memcpy(&h1, &hi32, sizeof(h1));
+                                        const float2 a = __half22float2(h0);
+                                        const float2 b = __half22float2(h1);
+                                        pv = make_float4(a.x, a.y, b.x, b.y);
+                                    }
+                                    else
+                                    {
+                                        const auto *p4 = reinterpret_cast<const float4 *>(
+                                            peer.route_payload + row_out_base);
+                                        pv = (peer.mapped_route_payload == peer.route_payload)
+                                                 ? pkt::loadPeerPublishedFloat4(p4 + vc)
+                                                 : p4[vc];
+                                    }
                                     sum.x = device_fp32_contract::add(sum.x, pv.x);
                                     sum.y = device_fp32_contract::add(sum.y, pv.y);
                                     sum.z = device_fp32_contract::add(sum.z, pv.z);
@@ -2503,9 +2950,8 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                                     __half2 pair[2] = {h0, h1};
                                     uint2 packed{};
                                     __builtin_memcpy(&packed, pair, sizeof(packed));
-                                    reinterpret_cast<uint2 *>(
-                                        reinterpret_cast<__half2 *>(dense_base) +
-                                        static_cast<std::size_t>(row) * (width >> 1u))[vc] = packed;
+                                    storeDensePubFP16x4(
+                                        inv, static_cast<std::size_t>(row) * (width >> 1u), vc, packed);
                                     const float2 u0 = __half22float2(h0);
                                     const float2 u1 = __half22float2(h1);
                                     cb4[vc] = make_float4(u0.x, u0.y, u1.x, u1.y);
@@ -2514,7 +2960,7 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                                 {
                                     cb4[vc] = comb;
                                     if (dn4 != nullptr)
-                                        dn4[vc] = comb;
+                                        storeDensePubFP32x4(inv, row_out_base, vc, comb);
                                 }
                             }
                         }
@@ -2725,6 +3171,38 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                                 reinterpret_cast<const void *>(static_cast<std::uintptr_t>(wbits));
                             smem.fold.tk_compact_for_orig[threadIdx.x] = -1;
                         }
+                        if (threadIdx.x == 0u)
+                        {
+                            std::uint32_t fp16_m = 0u;
+                            std::uint32_t comb_m = 0u;
+                            if (parallel_peers_prefolded_staged)
+                            {
+                                // Read Phase-0-cached peer format bits from local HBM2 instead of
+                                // re-reading peer.slot_epochs[row] over PCIe on every row!
+                                for (std::uint32_t p = 0u; p < inv.peer_count && p < 32u; ++p)
+                                {
+                                    const std::uint32_t flags = peer_phase0_status[p];
+                                    if ((flags & 0x100u) != 0u)
+                                        fp16_m |= (std::uint32_t{1} << p);
+                                    if ((flags & 0x200u) != 0u)
+                                        comb_m |= (std::uint32_t{1} << p);
+                                }
+                            }
+                            else
+                            {
+                                for (std::uint32_t p = 0u; p < inv.peer_count && p < 32u; ++p)
+                                {
+                                    const auto &peer = (p < kMaxCachedPeers) ? cached_peers[p] : inv.peers[p];
+                                    const std::uint64_t ep = pkt::loadPeerPublished(peer.slot_epochs + row);
+                                    if ((ep & kMoENodeLocalSlotEpochFP16Bit) != 0u)
+                                        fp16_m |= (std::uint32_t{1} << p);
+                                    if ((ep & kMoENodeLocalSlotEpochCombinedFP16Bit) != 0u)
+                                        comb_m |= (std::uint32_t{1} << p);
+                                }
+                            }
+                            smem.fold.peer_fp16_mask = fp16_m;
+                            smem.fold.peer_combined_fp16_mask = comb_m;
+                        }
                         __syncthreads();
                         if (fast_direct_tk0_fold && threadIdx.x == 0u)
                         {
@@ -2780,6 +3258,184 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                                                    : nullptr;
                             auto *dn4 = dense_dst != nullptr ? reinterpret_cast<float4 *>(dense_dst) : nullptr;
                             const bool fast3_peers = (inv.peer_count == 3u) && inv.fuse_peer_shared_reduce;
+                            const std::uint32_t peer_fp16_mask = smem.fold.peer_fp16_mask;
+                            const std::uint32_t peer_combined_fp16_mask = smem.fold.peer_combined_fp16_mask;
+                            auto add4 = [](float4 a, float4 b) __attribute__((always_inline)) {
+                                return make_float4(
+                                    device_fp32_contract::add(a.x, b.x),
+                                    device_fp32_contract::add(a.y, b.y),
+                                    device_fp32_contract::add(a.z, b.z),
+                                    device_fp32_contract::add(a.w, b.w));
+                            };
+                            if (fast3_peers && (peer_combined_fp16_mask == 7u) && ((width & 7u) == 0u))
+                            {
+                                // Ultra-fast 16B-burst CombinedFP16 path:
+                                //   - Peers already fused `routed_p + gate * shared_p` into `route_payload`!
+                                //   - Root already prefolded local `kind==1` routes into `out4` in Phase 0!
+                                //   - Issues ONLY 3 x 16B PCIe loads (8 FP16s/thread -> 1 pass for H=2048!)
+                                //     and ZERO `shared_payload` reads!
+                                const std::size_t vecs8 = width >> 3u;
+                                const auto *p0_f4 = reinterpret_cast<const float4 *>(
+                                    reinterpret_cast<const __half2 *>(cached_peers[0].route_payload) +
+                                    static_cast<std::size_t>(row) * (width >> 1u));
+                                const auto *p1_f4 = reinterpret_cast<const float4 *>(
+                                    reinterpret_cast<const __half2 *>(cached_peers[1].route_payload) +
+                                    static_cast<std::size_t>(row) * (width >> 1u));
+                                const auto *p2_f4 = reinterpret_cast<const float4 *>(
+                                    reinterpret_cast<const __half2 *>(cached_peers[2].route_payload) +
+                                    static_cast<std::size_t>(row) * (width >> 1u));
+                                auto *dn_u4 = (dn4 != nullptr && inv.dense_pub_fp16)
+                                                  ? reinterpret_cast<uint4 *>(
+                                                        reinterpret_cast<__half2 *>(dense_base) +
+                                                        static_cast<std::size_t>(row) * (width >> 1u))
+                                                  : nullptr;
+                                auto unpackFP16x8 = [](float4 raw, float4 &lo, float4 &hi) __attribute__((always_inline)) {
+                                    __half2 h[4];
+                                    __builtin_memcpy(h, &raw, sizeof(h));
+                                    const float2 f0 = __half22float2(h[0]);
+                                    const float2 f1 = __half22float2(h[1]);
+                                    const float2 f2 = __half22float2(h[2]);
+                                    const float2 f3 = __half22float2(h[3]);
+                                    lo = make_float4(f0.x, f0.y, f1.x, f1.y);
+                                    hi = make_float4(f2.x, f2.y, f3.x, f3.y);
+                                };
+                                for (std::size_t v8 = threadIdx.x; v8 < vecs8; v8 += blockDim.x)
+                                {
+                                    const std::size_t vc0 = v8 << 1u;
+                                    const std::size_t vc1 = vc0 + 1u;
+                                    const float4 raw0 = pkt::loadPeerPublishedFloat4(p0_f4 + v8);
+                                    const float4 raw1 = pkt::loadPeerPublishedFloat4(p1_f4 + v8);
+                                    const float4 raw2 = pkt::loadPeerPublishedFloat4(p2_f4 + v8);
+                                    const float4 rs0 = sh4[vc0];
+                                    const float4 rs1 = sh4[vc1];
+                                    float4 sum0 = phase0_prefold_local ? out4[vc0] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                                    float4 sum1 = phase0_prefold_local ? out4[vc1] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll 1
+                                    for (std::uint32_t r = 0u; r < inv.top_k; ++r)
+                                    {
+                                        const std::uint8_t kind = smem.fold.route_kind[r];
+                                        if (kind == 0u || (phase0_prefold_local && kind == 1u))
+                                            continue;
+                                        auto *slot4 = reinterpret_cast<float4 *>(
+                                            inv.canonical_route_contributions +
+                                            static_cast<std::size_t>(row * inv.top_k + r) * width);
+                                        float4 v0{}, v1{};
+                                        if (kind == 2u && fast_direct_tk0_fold)
+                                        {
+                                            const std::int32_t comp = smem.fold.tk_compact_for_orig[r];
+                                            if (comp == kMoEOverlayCanonicalTicketZeroSlot)
+                                            {
+                                                v0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                                                v1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                                                slot4[vc0] = v0;
+                                                slot4[vc1] = v1;
+                                            }
+                                            else if (comp >= 0 &&
+                                                     static_cast<std::size_t>(comp) < inv.canonical_tickets[0].route_capacity)
+                                            {
+                                                const auto *tk_src4 = reinterpret_cast<const float4 *>(
+                                                    inv.canonical_tickets[0].compact_preweighted_contributions_fp32 +
+                                                    static_cast<std::size_t>(comp) * width);
+                                                v0 = pkt::loadPeerPublishedFloat4(tk_src4 + vc0);
+                                                v1 = pkt::loadPeerPublishedFloat4(tk_src4 + vc1);
+                                                slot4[vc0] = v0;
+                                                slot4[vc1] = v1;
+                                            }
+                                            else
+                                            {
+                                                v0 = slot4[vc0];
+                                                v1 = slot4[vc1];
+                                            }
+                                        }
+                                        else
+                                        {
+                                            v0 = slot4[vc0];
+                                            v1 = slot4[vc1];
+                                        }
+                                        if (kind == 1u)
+                                        {
+                                            const std::uint32_t wbits = static_cast<std::uint32_t>(
+                                                reinterpret_cast<std::uintptr_t>(smem.fold.route_ptr[r]));
+                                            float w = 0.0f;
+                                            __builtin_memcpy(&w, &wbits, sizeof(w));
+                                            sum0.x = device_fp32_contract::add(sum0.x, device_fp32_contract::multiply(v0.x, w));
+                                            sum0.y = device_fp32_contract::add(sum0.y, device_fp32_contract::multiply(v0.y, w));
+                                            sum0.z = device_fp32_contract::add(sum0.z, device_fp32_contract::multiply(v0.z, w));
+                                            sum0.w = device_fp32_contract::add(sum0.w, device_fp32_contract::multiply(v0.w, w));
+                                            sum1.x = device_fp32_contract::add(sum1.x, device_fp32_contract::multiply(v1.x, w));
+                                            sum1.y = device_fp32_contract::add(sum1.y, device_fp32_contract::multiply(v1.y, w));
+                                            sum1.z = device_fp32_contract::add(sum1.z, device_fp32_contract::multiply(v1.z, w));
+                                            sum1.w = device_fp32_contract::add(sum1.w, device_fp32_contract::multiply(v1.w, w));
+                                        }
+                                        else
+                                        {
+                                            sum0 = add4(sum0, v0);
+                                            sum1 = add4(sum1, v1);
+                                        }
+                                    }
+                                    float4 p0a{}, p0b{}, p1a{}, p1b{}, p2a{}, p2b{};
+                                    unpackFP16x8(raw0, p0a, p0b);
+                                    unpackFP16x8(raw1, p1a, p1b);
+                                    unpackFP16x8(raw2, p2a, p2b);
+                                    const float4 g0 = make_float4(
+                                        device_fp32_contract::multiply(gate, rs0.x),
+                                        device_fp32_contract::multiply(gate, rs0.y),
+                                        device_fp32_contract::multiply(gate, rs0.z),
+                                        device_fp32_contract::multiply(gate, rs0.w));
+                                    const float4 g1 = make_float4(
+                                        device_fp32_contract::multiply(gate, rs1.x),
+                                        device_fp32_contract::multiply(gate, rs1.y),
+                                        device_fp32_contract::multiply(gate, rs1.z),
+                                        device_fp32_contract::multiply(gate, rs1.w));
+                                    float4 comb0 = add4(add4(sum0, g0), add4(add4(p0a, p1a), p2a));
+                                    float4 comb1 = add4(add4(sum1, g1), add4(add4(p0b, p1b), p2b));
+                                    if (dn_u4 != nullptr)
+                                    {
+                                        __half2 h[4] = {
+                                            __float22half2_rn(make_float2(comb0.x, comb0.y)),
+                                            __float22half2_rn(make_float2(comb0.z, comb0.w)),
+                                            __float22half2_rn(make_float2(comb1.x, comb1.y)),
+                                            __float22half2_rn(make_float2(comb1.z, comb1.w)),
+                                        };
+                                        uint4 packed{};
+                                        __builtin_memcpy(&packed, h, sizeof(packed));
+                                        storeDensePubFP16x8(
+                                            inv, static_cast<std::size_t>(row) * (width >> 1u), v8, packed);
+                                        const float2 u0 = __half22float2(h[0]);
+                                        const float2 u1 = __half22float2(h[1]);
+                                        const float2 u2 = __half22float2(h[2]);
+                                        const float2 u3 = __half22float2(h[3]);
+                                        cb4[vc0] = make_float4(u0.x, u0.y, u1.x, u1.y);
+                                        cb4[vc1] = make_float4(u2.x, u2.y, u3.x, u3.y);
+                                    }
+                                    else
+                                    {
+                                        cb4[vc0] = comb0;
+                                        cb4[vc1] = comb1;
+                                        if (dn4 != nullptr)
+                                        {
+                                            storeDensePubFP32x4(inv, row_out_base, vc0, comb0);
+                                            storeDensePubFP32x4(inv, row_out_base, vc1, comb1);
+                                        }
+                                    }
+                                }
+                            }
+                            else
+                            {
+                            auto loadPeerFP16Float4 = [row, width](const float *base, std::size_t vc_idx) __attribute__((always_inline)) -> float4 {
+                                const auto *src_u64 = reinterpret_cast<const std::uint64_t *>(
+                                    reinterpret_cast<const __half2 *>(base) +
+                                    static_cast<std::size_t>(row) * (width >> 1u));
+                                const std::uint64_t raw64 = pkt::loadPeerPublished(src_u64 + vc_idx);
+                                __half2 h0{}, h1{};
+                                const std::uint32_t lo32 = static_cast<std::uint32_t>(raw64 & 0xFFFFFFFFull);
+                                const std::uint32_t hi32 = static_cast<std::uint32_t>(raw64 >> 32u);
+                                __builtin_memcpy(&h0, &lo32, sizeof(h0));
+                                __builtin_memcpy(&h1, &hi32, sizeof(h1));
+                                const float2 a = __half22float2(h0);
+                                const float2 b = __half22float2(h1);
+                                return make_float4(a.x, a.y, b.x, b.y);
+                            };
                             for (std::size_t vc = threadIdx.x; vc < vecs; vc += blockDim.x)
                             {
                                 const float4 root_s = sh4[vc];
@@ -2789,27 +3445,35 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                                 {
                                     auto loadPeerPair = [&](std::uint32_t pi, float4 &pr, float4 &ps) __attribute__((always_inline)) {
                                         const auto &peer = cached_peers[pi];
-                                        const auto *rp4 = reinterpret_cast<const float4 *>(peer.route_payload + row_out_base);
-                                        pr = (peer.mapped_route_payload == peer.route_payload)
-                                                 ? pkt::loadPeerPublishedFloat4(rp4 + vc)
-                                                 : rp4[vc];
                                         const float *sp_src =
                                             (peer.mapped_shared_payload == peer.shared_payload)
                                                 ? peer.shared_payload
                                                 : peer.mapped_shared_payload;
-                                        ps = pkt::loadPeerPublishedFloat4(
-                                            reinterpret_cast<const float4 *>(sp_src + row_out_base) + vc);
+                                        if (((peer_fp16_mask >> pi) & 1u) != 0u)
+                                        {
+                                            pr = loadPeerFP16Float4(peer.route_payload, vc);
+                                            ps = loadPeerFP16Float4(sp_src, vc);
+                                        }
+                                        else
+                                        {
+                                            const auto *rp4 = reinterpret_cast<const float4 *>(peer.route_payload + row_out_base);
+                                            pr = (peer.mapped_route_payload == peer.route_payload)
+                                                     ? pkt::loadPeerPublishedFloat4(rp4 + vc)
+                                                     : rp4[vc];
+                                            ps = pkt::loadPeerPublishedFloat4(
+                                                reinterpret_cast<const float4 *>(sp_src + row_out_base) + vc);
+                                        }
                                     };
                                     loadPeerPair(0u, pr0, ps0);
                                     loadPeerPair(1u, pr1, ps1);
                                     loadPeerPair(2u, pr2, ps2);
                                 }
-                                float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                                float4 sum = phase0_prefold_local ? out4[vc] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #pragma unroll 1
                                 for (std::uint32_t r = 0u; r < inv.top_k; ++r)
                                 {
                                     const std::uint8_t kind = smem.fold.route_kind[r];
-                                    if (kind == 0u)
+                                    if (kind == 0u || (phase0_prefold_local && kind == 1u))
                                         continue;
                                     auto *slot4 = reinterpret_cast<float4 *>(
                                         inv.canonical_route_contributions +
@@ -2899,11 +3563,19 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                                     {
                                         const auto &peer =
                                             (p < kMaxCachedPeers) ? cached_peers[p] : inv.peers[p];
-                                        const auto *p4 = reinterpret_cast<const float4 *>(
-                                            peer.route_payload + row_out_base);
-                                        const float4 pv = (peer.mapped_route_payload == peer.route_payload)
-                                                              ? pkt::loadPeerPublishedFloat4(p4 + vc)
-                                                              : p4[vc];
+                                        float4 pv{};
+                                        if (p < 32u && ((peer_fp16_mask >> p) & 1u) != 0u)
+                                        {
+                                            pv = loadPeerFP16Float4(peer.route_payload, vc);
+                                        }
+                                        else
+                                        {
+                                            const auto *p4 = reinterpret_cast<const float4 *>(
+                                                peer.route_payload + row_out_base);
+                                            pv = (peer.mapped_route_payload == peer.route_payload)
+                                                     ? pkt::loadPeerPublishedFloat4(p4 + vc)
+                                                     : p4[vc];
+                                        }
                                         sum = add4(sum, pv);
                                     }
                                     if (inv.fuse_peer_shared_reduce)
@@ -2926,8 +3598,11 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                                                 (peer.mapped_shared_payload == peer.shared_payload)
                                                     ? peer.shared_payload
                                                     : peer.mapped_shared_payload;
-                                            const float4 ps = pkt::loadPeerPublishedFloat4(
-                                                reinterpret_cast<const float4 *>(p_src + row_out_base) + vc);
+                                            const float4 ps =
+                                                (p < 32u && ((peer_fp16_mask >> p) & 1u) != 0u)
+                                                    ? loadPeerFP16Float4(p_src, vc)
+                                                    : pkt::loadPeerPublishedFloat4(
+                                                          reinterpret_cast<const float4 *>(p_src + row_out_base) + vc);
                                             reduced_s = added_any ? add4(reduced_s, ps) : ps;
                                             added_any = true;
                                         }
@@ -2950,9 +3625,8 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                                     __half2 pair[2] = {h0, h1};
                                     uint2 packed{};
                                     __builtin_memcpy(&packed, pair, sizeof(packed));
-                                    reinterpret_cast<uint2 *>(
-                                        reinterpret_cast<__half2 *>(dense_base) +
-                                        static_cast<std::size_t>(row) * (width >> 1u))[vc] = packed;
+                                    storeDensePubFP16x4(
+                                        inv, static_cast<std::size_t>(row) * (width >> 1u), vc, packed);
                                     const float2 u0 = __half22float2(h0);
                                     const float2 u1 = __half22float2(h1);
                                     cb4[vc] = make_float4(u0.x, u0.y, u1.x, u1.y);
@@ -2961,8 +3635,9 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                                 {
                                     cb4[vc] = comb;
                                     if (dn4 != nullptr)
-                                        dn4[vc] = comb;
+                                        storeDensePubFP32x4(inv, row_out_base, vc, comb);
                                 }
+                            }
                             }
                         }
                         else if ((width & 3u) == 0u)
@@ -2971,12 +3646,12 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                             auto *out4 = reinterpret_cast<float4 *>(inv.routed_output + row_out_base);
                             for (std::size_t vc = threadIdx.x; vc < vecs; vc += blockDim.x)
                             {
-                                float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                                float4 sum = phase0_prefold_local ? out4[vc] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #pragma unroll 1
                                 for (std::uint32_t r = 0u; r < inv.top_k; ++r)
                                 {
                                     const std::uint8_t kind = smem.fold.route_kind[r];
-                                    if (kind == 0u)
+                                    if (kind == 0u || (phase0_prefold_local && kind == 1u))
                                         continue;
                                     auto *slot4 = reinterpret_cast<float4 *>(
                                         inv.canonical_route_contributions +
@@ -3032,11 +3707,30 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                                 {
                                     const auto &peer =
                                         (p < kMaxCachedPeers) ? cached_peers[p] : inv.peers[p];
-                                    const auto *p4 = reinterpret_cast<const float4 *>(
-                                        peer.route_payload + row_out_base);
-                                    const float4 pv = (peer.mapped_route_payload == peer.route_payload)
-                                                          ? pkt::loadPeerPublishedFloat4(p4 + vc)
-                                                          : p4[vc];
+                                    float4 pv{};
+                                    if (p < 32u && ((smem.fold.peer_fp16_mask >> p) & 1u) != 0u)
+                                    {
+                                        const auto *src_u64 = reinterpret_cast<const std::uint64_t *>(
+                                            reinterpret_cast<const __half2 *>(peer.route_payload) +
+                                            static_cast<std::size_t>(row) * (width >> 1u));
+                                        const std::uint64_t raw64 = pkt::loadPeerPublished(src_u64 + vc);
+                                        __half2 h0{}, h1{};
+                                        const std::uint32_t lo32 = static_cast<std::uint32_t>(raw64 & 0xFFFFFFFFull);
+                                        const std::uint32_t hi32 = static_cast<std::uint32_t>(raw64 >> 32u);
+                                        __builtin_memcpy(&h0, &lo32, sizeof(h0));
+                                        __builtin_memcpy(&h1, &hi32, sizeof(h1));
+                                        const float2 a = __half22float2(h0);
+                                        const float2 b = __half22float2(h1);
+                                        pv = make_float4(a.x, a.y, b.x, b.y);
+                                    }
+                                    else
+                                    {
+                                        const auto *p4 = reinterpret_cast<const float4 *>(
+                                            peer.route_payload + row_out_base);
+                                        pv = (peer.mapped_route_payload == peer.route_payload)
+                                                 ? pkt::loadPeerPublishedFloat4(p4 + vc)
+                                                 : p4[vc];
+                                    }
                                     sum.x = device_fp32_contract::add(sum.x, pv.x);
                                     sum.y = device_fp32_contract::add(sum.y, pv.y);
                                     sum.z = device_fp32_contract::add(sum.z, pv.z);
@@ -3252,9 +3946,8 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                                         __half2 pair[2] = {h0, h1};
                                         uint2 packed{};
                                         __builtin_memcpy(&packed, pair, sizeof(packed));
-                                        reinterpret_cast<uint2 *>(
-                                            reinterpret_cast<__half2 *>(dense_base) +
-                                            static_cast<std::size_t>(row) * (width >> 1u))[i] = packed;
+                                        storeDensePubFP16x4(
+                                            inv, static_cast<std::size_t>(row) * (width >> 1u), i, packed);
                                         const float2 u0 = __half22float2(h0);
                                         const float2 u1 = __half22float2(h1);
                                         cb4[i] = make_float4(u0.x, u0.y, u1.x, u1.y);
@@ -3263,7 +3956,7 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                                     {
                                         cb4[i] = comb;
                                         if (dn4 != nullptr)
-                                            dn4[i] = comb;
+                                            storeDensePubFP32x4(inv, row_out_base, i, comb);
                                     }
                                 }
                             }
@@ -3302,7 +3995,7 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                                     inv.shared_output[elem] = gated;
                                     inv.combined_output[elem] = comb;
                                     if (dense_dst != nullptr)
-                                        dense_dst[col] = comb;
+                                        storeDensePubFP32Scalar(inv, row_out_base, col, comb);
                                 }
                             }
                         }
@@ -3335,9 +4028,8 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                                     __half2 pair[2] = {h0, h1};
                                     uint2 packed{};
                                     __builtin_memcpy(&packed, pair, sizeof(packed));
-                                    reinterpret_cast<uint2 *>(
-                                        reinterpret_cast<__half2 *>(dense_base) +
-                                        static_cast<std::size_t>(row) * (width >> 1u))[i] = packed;
+                                    storeDensePubFP16x4(
+                                        inv, static_cast<std::size_t>(row) * (width >> 1u), i, packed);
                                     const float2 u0 = __half22float2(h0);
                                     const float2 u1 = __half22float2(h1);
                                     cb4[i] = make_float4(u0.x, u0.y, u1.x, u1.y);
@@ -3346,7 +4038,7 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                                 {
                                     cb4[i] = comb;
                                     if (dn4 != nullptr)
-                                        dn4[i] = comb;
+                                        storeDensePubFP32x4(inv, row_out_base, i, comb);
                                 }
                             }
                         }
@@ -3361,7 +4053,7 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                                 inv.shared_output[row_out_base + col] = gated;
                                 inv.combined_output[row_out_base + col] = comb;
                                 if (dense_dst != nullptr)
-                                    dense_dst[col] = comb;
+                                    storeDensePubFP32Scalar(inv, row_out_base, col, comb);
                             }
                         }
                     }
@@ -4012,7 +4704,7 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                     __half2 pair[2] = {h0, h1};
                     uint2 packed{};
                     __builtin_memcpy(&packed, pair, sizeof(packed));
-                    reinterpret_cast<uint2 *>(reinterpret_cast<__half2 *>(dense_base))[vc] = packed;
+                    storeDensePubFP16x4(inv, 0u, vc, packed);
                     const float2 u0 = __half22float2(h0);
                     const float2 u1 = __half22float2(h1);
                     cb4[vc] = make_float4(u0.x, u0.y, u1.x, u1.y);
@@ -4021,7 +4713,7 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
                 {
                     cb4[vc] = comb;
                     if (dn4 != nullptr)
-                        dn4[vc] = comb;
+                        storeDensePubFP32x4(inv, 0u, vc, comb);
                 }
             }
 
@@ -4250,7 +4942,10 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
         std::uint32_t physical_rows,
         const float *cohort_route_weights,
         std::uint32_t top_k,
-        bool prefolded_cohort_rows)
+        bool prefolded_cohort_rows,
+        bool prefill_peer_fp16,
+        const float *shared_gate_input,
+        const float *shared_gate_weights)
     {
         if (!device.is_rocm() || workspace_generation == 0u || isGraphCaptureActive() ||
             !launch.valid() || !barrier_state ||
@@ -4276,11 +4971,14 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
             .generation = workspace_generation,
             .launch = launch,
             .shared_output = shared_output,
+            .shared_gate_input = shared_gate_input,
+            .shared_gate_weights = shared_gate_weights,
             .live_rows = live_rows,
             .physical_rows = physical_rows,
             .cohort_route_weights = cohort_route_weights,
             .top_k = top_k,
             .prefolded_cohort_rows = prefolded_cohort_rows,
+            .prefill_peer_fp16 = prefill_peer_fp16,
             .barrier_state = barrier_state,
             .grid_blocks = grid,
             .block_threads = kBlockThreads,
@@ -4307,8 +5005,11 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
         const float *cw = admission.cohort_route_weights;
         std::uint32_t tk = admission.top_k;
         bool pf = admission.prefolded_cohort_rows;
+        bool pfp16 = admission.prefill_peer_fp16;
+        const float *sgi = admission.shared_gate_input;
+        const float *sgw = admission.shared_gate_weights;
         std::uint32_t *b = admission.barrier_state;
-        void *args[] = {&l, &sh, &lr, &pr, &cw, &tk, &pf, &b};
+        void *args[] = {&l, &sh, &lr, &pr, &cw, &tk, &pf, &pfp16, &sgi, &sgw, &b};
         const hipError_t st = hipLaunchCooperativeKernel(
             reinterpret_cast<const void *>(rocmMappedOverlayPeerPublishKernel),
             dim3(admission.grid_blocks),
@@ -4386,6 +5087,99 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
         {
             throw std::runtime_error(
                 "ROCmMappedOverlayPeerReceiveCombined launch failed: " + std::string(hipGetErrorString(st)));
+        }
+    }
+
+    MappedOverlayPeerExchangeAdmission prepareROCmMappedOverlayPeerExchange(
+        DeviceId device,
+        const MoENodeLocalRoutePublishLaunch &launch,
+        const MappedOverlayPeerReceiveCombinedInvocation &receive,
+        std::uint32_t *barrier_state,
+        std::uint64_t workspace_generation,
+        const float *shared_output,
+        const std::int32_t *live_rows,
+        std::uint32_t physical_rows,
+        const float *cohort_route_weights,
+        std::uint32_t top_k,
+        bool prefolded_cohort_rows)
+    {
+        if (!device.is_rocm() || workspace_generation == 0u || isGraphCaptureActive() ||
+            !launch.valid() || !barrier_state ||
+            receive.physical_rows == 0u || receive.d_model == 0u ||
+            !receive.combined_output || !receive.dense_pub.control ||
+            !receive.dense_pub.local_peer || !receive.dense_pub.payload ||
+            receive.dense_pub.element_capacity <
+                static_cast<std::uint64_t>(receive.physical_rows) *
+                    static_cast<std::uint64_t>(receive.d_model) ||
+            (shared_output != nullptr && (physical_rows == 0u || !launch.lane.shared_payload)) ||
+            (prefolded_cohort_rows &&
+             (launch.ownership != MoENodeLocalRouteOwnership::ContinuationCohort ||
+              !cohort_route_weights || top_k == 0u || top_k > 32u || physical_rows == 0u)))
+        {
+            throw std::invalid_argument("ROCmMappedOverlayPeerExchange invalid contract");
+        }
+        const void *fn = reinterpret_cast<const void *>(rocmMappedOverlayPeerExchangeKernel);
+        checkKernelZeroSpills(device.ordinal, fn, "ROCmMappedOverlayPeerExchange");
+        const unsigned desired = std::max({
+            1u,
+            prefolded_cohort_rows
+                ? (physical_rows <= 16u ? std::max(physical_rows, 16u) : std::min(256u, physical_rows))
+                : std::min(256u, launch.live_route_slots),
+            shared_output != nullptr ? std::min(256u, physical_rows) : 1u,
+            std::min(256u, receive.physical_rows),
+        });
+        const unsigned grid = resolveCooperativeGrid(device.ordinal, fn, desired);
+        return MappedOverlayPeerExchangeAdmission{
+            .device = device,
+            .generation = workspace_generation,
+            .launch = launch,
+            .shared_output = shared_output,
+            .live_rows = live_rows,
+            .physical_rows = physical_rows,
+            .cohort_route_weights = cohort_route_weights,
+            .top_k = top_k,
+            .prefolded_cohort_rows = prefolded_cohort_rows,
+            .receive = receive,
+            .barrier_state = barrier_state,
+            .grid_blocks = grid,
+            .block_threads = kBlockThreads,
+        };
+    }
+
+    void launchROCmMappedOverlayPeerExchange(
+        const MappedOverlayPeerExchangeAdmission &admission,
+        void *stream,
+        std::uint64_t workspace_generation)
+    {
+        if (!admission.device.is_rocm() || admission.grid_blocks == 0u ||
+            admission.generation != workspace_generation ||
+            reinterpret_cast<std::uintptr_t>(stream) <= 2u)
+        {
+            throw std::invalid_argument("ROCmMappedOverlayPeerExchange invalid launch context");
+        }
+        if (hipSetDevice(admission.device.ordinal) != hipSuccess)
+            throw std::runtime_error("ROCmMappedOverlayPeerExchange hipSetDevice failed");
+        MoENodeLocalRoutePublishLaunch l = admission.launch;
+        const float *sh = admission.shared_output;
+        const std::int32_t *lr = admission.live_rows;
+        std::uint32_t pr = admission.physical_rows;
+        const float *cw = admission.cohort_route_weights;
+        std::uint32_t tk = admission.top_k;
+        bool pf = admission.prefolded_cohort_rows;
+        MappedOverlayPeerReceiveCombinedInvocation rcv = admission.receive;
+        std::uint32_t *b = admission.barrier_state;
+        void *args[] = {&l, &sh, &lr, &pr, &cw, &tk, &pf, &rcv, &b};
+        const hipError_t st = hipLaunchCooperativeKernel(
+            reinterpret_cast<const void *>(rocmMappedOverlayPeerExchangeKernel),
+            dim3(admission.grid_blocks),
+            dim3(admission.block_threads),
+            args,
+            0u,
+            reinterpret_cast<hipStream_t>(stream));
+        if (st != hipSuccess)
+        {
+            throw std::runtime_error(
+                "ROCmMappedOverlayPeerExchange launch failed: " + std::string(hipGetErrorString(st)));
         }
     }
 

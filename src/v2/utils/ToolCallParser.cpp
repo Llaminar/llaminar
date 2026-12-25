@@ -114,9 +114,15 @@ namespace llaminar2
             {
                 // Unclosed tag — treat rest as content
                 LOG_WARN("[ToolCallParser] Unclosed <tool_call> tag at position " << tag_start);
-                content_parts += text.substr(tag_start);
+                const std::string raw_block = text.substr(tag_start);
+                result.malformed_tool_calls.push_back(MalformedToolCallDiagnostic{
+                    raw_block, "", "unclosed <tool_call> block (missing '</tool_call>')"});
+                content_parts += raw_block;
                 break;
             }
+
+            const std::string raw_block =
+                text.substr(tag_start, tag_end + close_tag.size() - tag_start);
 
             // Extract JSON between tags
             std::string json_str = text.substr(json_start, tag_end - json_start);
@@ -133,13 +139,19 @@ namespace llaminar2
                 // Lossless parse; an inexact number makes the block literal content.
                 json tc_json = parseJsonExact<json>(json_str);
                 if (tc_json.is_discarded())
-                    throw std::invalid_argument("not exactly representable JSON");
+                    throw std::invalid_argument("not valid or exactly representable JSON");
+                if (!tc_json.is_object())
+                    throw std::invalid_argument("tool call payload must be a JSON object");
 
                 ToolCall tc;
                 tc.id = generateToolCallId();
 
                 if (tc_json.contains("name"))
+                {
+                    if (!tc_json["name"].is_string())
+                        throw std::invalid_argument("tool call 'name' field must be a string");
                     tc.name = tc_json["name"].get<std::string>();
+                }
 
                 // Arguments can be a string or object
                 if (tc_json.contains("arguments"))
@@ -157,13 +169,18 @@ namespace llaminar2
                 else
                 {
                     LOG_WARN("[ToolCallParser] Tool call JSON missing 'name' field");
+                    result.malformed_tool_calls.push_back(MalformedToolCallDiagnostic{
+                        raw_block, "", "tool call JSON is missing required non-empty 'name' field"});
+                    content_parts += raw_block;
                 }
             }
             catch (const std::exception &e)
             {
                 LOG_WARN("[ToolCallParser] Failed to parse tool call JSON: " << e.what());
+                result.malformed_tool_calls.push_back(MalformedToolCallDiagnostic{
+                    raw_block, "", std::string("invalid JSON in <tool_call> block: ") + e.what()});
                 // Treat the whole block as content
-                content_parts += text.substr(tag_start, tag_end + close_tag.size() - tag_start);
+                content_parts += raw_block;
             }
 
             pos = tag_end + close_tag.size();
@@ -206,6 +223,133 @@ namespace llaminar2
         return true;
     }
 
+    /** @brief Whether a JSON Schema node explicitly admits @p type_name. */
+    static bool schemaAdmitsType(const json &schema, std::string_view type_name)
+    {
+        if (!schema.is_object())
+            return false;
+        if (const auto it = schema.find("type"); it != schema.end())
+        {
+            if (it->is_string())
+                return it->get_ref<const std::string &>() == type_name;
+            if (it->is_array())
+            {
+                for (const auto &entry : *it)
+                    if (entry.is_string() && entry.get_ref<const std::string &>() == type_name)
+                        return true;
+            }
+        }
+        for (const char *combinator : {"anyOf", "oneOf"})
+        {
+            if (const auto it = schema.find(combinator); it != schema.end() && it->is_array())
+            {
+                for (const auto &branch : *it)
+                    if (schemaAdmitsType(branch, type_name))
+                        return true;
+            }
+        }
+        return false;
+    }
+
+    /** @brief Whether a JSON Schema node declares any explicit type constraint. */
+    static bool schemaHasExplicitType(const json &schema)
+    {
+        if (!schema.is_object())
+            return false;
+        if (schema.contains("type"))
+            return true;
+        for (const char *combinator : {"anyOf", "oneOf"})
+        {
+            if (const auto it = schema.find(combinator); it != schema.end() && it->is_array())
+            {
+                for (const auto &branch : *it)
+                    if (schemaHasExplicitType(branch))
+                        return true;
+            }
+        }
+        return false;
+    }
+
+    /** @brief Human-readable type summary for parser diagnostics. */
+    static std::string describeSchemaType(const json &schema)
+    {
+        std::vector<std::string> types;
+        auto append_unique = [&](const std::string &t) {
+            if (std::find(types.begin(), types.end(), t) == types.end())
+                types.push_back(t);
+        };
+        for (const char *candidate : {"boolean", "integer", "number", "string", "object", "array", "null"})
+        {
+            if (schemaAdmitsType(schema, candidate))
+                append_unique(candidate);
+        }
+        if (types.empty())
+            return "JSON value";
+        std::string joined;
+        for (size_t i = 0; i < types.size(); ++i)
+        {
+            if (i > 0)
+                joined += " | ";
+            joined += types[i];
+        }
+        return joined;
+    }
+
+    /** @brief Check whether a parsed JSON value satisfies an explicit JSON Schema type. */
+    static bool jsonMatchesSchemaType(const json &value, const json &schema)
+    {
+        if (!schemaHasExplicitType(schema))
+            return true;
+        if (value.is_boolean())
+            return schemaAdmitsType(schema, "boolean");
+        if (value.is_null())
+            return schemaAdmitsType(schema, "null");
+        if (value.is_number_integer() || value.is_number_unsigned())
+            return schemaAdmitsType(schema, "integer") || schemaAdmitsType(schema, "number");
+        if (value.is_number_float())
+            return schemaAdmitsType(schema, "number");
+        if (value.is_object())
+            return schemaAdmitsType(schema, "object");
+        if (value.is_array())
+            return schemaAdmitsType(schema, "array");
+        if (value.is_string())
+            return schemaAdmitsType(schema, "string");
+        return false;
+    }
+
+    /** @brief Decode unambiguous Python/YAML scalar spellings for strictly typed non-string schemas. */
+    static std::optional<json> coerceScalarBySchema(std::string_view trimmed,
+                                                    const json &schema)
+    {
+        if (schemaAdmitsType(schema, "string"))
+            return std::nullopt;
+        if (schemaAdmitsType(schema, "boolean"))
+        {
+            if (trimmed == "true" || trimmed == "True" || trimmed == "TRUE")
+                return json(true);
+            if (trimmed == "false" || trimmed == "False" || trimmed == "FALSE")
+                return json(false);
+        }
+        if (schemaAdmitsType(schema, "null"))
+        {
+            if (trimmed == "null" || trimmed == "None" || trimmed == "NONE")
+                return json(nullptr);
+        }
+        if (schemaAdmitsType(schema, "integer") || schemaAdmitsType(schema, "number"))
+        {
+            json reparsed = parseJsonExact<json>(trimmed);
+            if (!reparsed.is_discarded())
+            {
+                if (schemaAdmitsType(schema, "integer") &&
+                    (reparsed.is_number_integer() || reparsed.is_number_unsigned()))
+                    return reparsed;
+                if (schemaAdmitsType(schema, "number") && reparsed.is_number())
+                    return reparsed;
+            }
+        }
+        return std::nullopt;
+    }
+
     /**
      * @brief Decode a native parameter body into one JSON argument value.
      *
@@ -213,13 +357,19 @@ namespace llaminar2
      * those two bytes are syntax; indentation and additional newlines belong
      * to file contents and edit search strings. JSON-looking string values
      * must stay strings, including quotes, numbers, booleans and JSON documents.
-     * Non-string parameters are JSON values according to their declared schema.
+     * Non-string parameters are JSON values according to their declared schema;
+     * unambiguous scalar spellings (such as Python True/False/None or quoted
+     * numeric/boolean literals when string is not admitted) are normalized
+     * strictly under the schema, while malformed payloads fail closed with an
+     * actionable diagnostic.
      * @param body Raw parameter bytes between the native delimiters.
      * @param schema Declared property schema from the admitted function.
+     * @param error_out Populated with a human-readable diagnostic on failure.
      * @return Decoded value, or no value when a typed JSON body is malformed.
      */
     static std::optional<json> decodeQwenParameterValue(std::string_view body,
-                                                     const json &schema)
+                                                        const json &schema,
+                                                        std::string &error_out)
     {
         if (body.starts_with("\r\n"))
             body.remove_prefix(2);
@@ -234,9 +384,77 @@ namespace llaminar2
             return std::string(body);
 
         json parsed = parseJsonExact<json>(body);
-        if (parsed.is_discarded())
+        if (!parsed.is_discarded())
+        {
+            if (jsonMatchesSchemaType(parsed, schema))
+                return parsed;
+            if (parsed.is_string())
+            {
+                const std::string inner = trimAsciiWhitespace(parsed.get_ref<const std::string &>());
+                if (auto coerced = coerceScalarBySchema(inner, schema))
+                    return coerced;
+            }
+            error_out = "value does not match declared schema type '" +
+                        describeSchemaType(schema) + "'";
             return std::nullopt;
-        return parsed;
+        }
+
+        const std::string trimmed = trimAsciiWhitespace(body);
+        if (auto coerced = coerceScalarBySchema(trimmed, schema))
+            return coerced;
+
+        error_out = "expected valid JSON " + describeSchemaType(schema) +
+                    " (use lowercase true/false/null and double-quoted strings)";
+        return std::nullopt;
+    }
+
+    /** @brief Format up to @p limit names from a JSON tools/properties list for diagnostics. */
+    static std::string summarizeToolNames(const json &tools, size_t limit = 12)
+    {
+        if (!tools.is_array())
+            return {};
+        std::string out;
+        size_t count = 0;
+        for (const auto &tool : tools)
+        {
+            if (!tool.is_object() || !tool.contains("function") || !tool["function"].is_object())
+                continue;
+            const auto name_it = tool["function"].find("name");
+            if (name_it == tool["function"].end() || !name_it->is_string())
+                continue;
+            if (count == limit)
+            {
+                out += ", ...";
+                break;
+            }
+            if (count > 0)
+                out += ", ";
+            out += name_it->get_ref<const std::string &>();
+            ++count;
+        }
+        return out;
+    }
+
+    /** @brief Format declared property names for diagnostics. */
+    static std::string summarizePropertyNames(const json &properties, size_t limit = 16)
+    {
+        if (!properties.is_object())
+            return {};
+        std::string out;
+        size_t count = 0;
+        for (const auto &[key, _] : properties.items())
+        {
+            if (count == limit)
+            {
+                out += ", ...";
+                break;
+            }
+            if (count > 0)
+                out += ", ";
+            out += key;
+            ++count;
+        }
+        return out;
     }
 
     /** @return An admitted function's parameter schema, without guessing unknown tools. */
@@ -334,33 +552,58 @@ namespace llaminar2
 
     /**
      * @brief Parse the payload of one complete Qwen @c <tool_call> block.
-     * @return A call only when every delimiter and identifier is valid.
+     * @param payload Bytes between @c <tool_call> and @c </tool_call>.
+     * @param tools Admitted OpenAI function definitions.
+     * @param tool_name_out Best-effort function name when known (for diagnostics).
+     * @param error_out Actionable diagnostic when parsing fails.
+     * @return A call only when every delimiter, identifier, type, and required key is valid.
      */
     static std::optional<ToolCall> parseQwen3XmlPayload(std::string_view payload,
-                                                     const json &tools)
+                                                        const json &tools,
+                                                        std::string &tool_name_out,
+                                                        std::string &error_out)
     {
         static constexpr std::string_view function_open = "<function=";
         static constexpr std::string_view function_close = "</function>";
         static constexpr std::string_view parameter_open = "<parameter=";
         static constexpr std::string_view parameter_close = "</parameter>";
 
+        tool_name_out.clear();
+        error_out.clear();
+
         const std::string body = trimAsciiWhitespace(payload);
         if (body.compare(0, function_open.size(), function_open) != 0)
+        {
+            error_out = "expected '<function=name>' inside <tool_call>";
             return std::nullopt;
+        }
 
         const size_t function_name_end = body.find('>', function_open.size());
         if (function_name_end == std::string::npos)
+        {
+            error_out = "missing '>' after '<function='";
             return std::nullopt;
+        }
         const std::string function_name = trimAsciiWhitespace(
             std::string_view(body).substr(
                 function_open.size(),
                 function_name_end - function_open.size()));
         if (!isQwenToolName(function_name))
+        {
+            error_out = "invalid function name '" + function_name + "'";
             return std::nullopt;
+        }
+        tool_name_out = function_name;
 
         const json *parameters = qwenFunctionParameters(tools, function_name);
         if (!parameters)
+        {
+            const std::string allowed = summarizeToolNames(tools);
+            error_out = "unknown tool '" + function_name + "'" +
+                        (allowed.empty() ? " (not in the declared tools list)"
+                                         : " (allowed tools: " + allowed + ")");
             return std::nullopt;
+        }
 
         const size_t function_close_pos = body.rfind(function_close);
         if (function_close_pos == std::string::npos ||
@@ -369,6 +612,7 @@ namespace llaminar2
                                      function_close_pos + function_close.size()))
                  .empty())
         {
+            error_out = "missing or misplaced '</function>' closing tag";
             return std::nullopt;
         }
 
@@ -384,40 +628,68 @@ namespace llaminar2
             if (cursor == function_close_pos)
                 break;
             if (body.compare(cursor, parameter_open.size(), parameter_open) != 0)
+            {
+                error_out = "expected '<parameter=name>' inside <function=" + function_name + ">";
                 return std::nullopt;
+            }
 
             const size_t parameter_name_begin = cursor + parameter_open.size();
             const size_t parameter_name_end = body.find('>', parameter_name_begin);
             if (parameter_name_end == std::string::npos ||
                 parameter_name_end >= function_close_pos)
             {
+                error_out = "missing '>' after '<parameter='";
                 return std::nullopt;
             }
             const std::string parameter_name = trimAsciiWhitespace(
                 std::string_view(body).substr(
                     parameter_name_begin,
                     parameter_name_end - parameter_name_begin));
-            if (!isQwenToolName(parameter_name) || arguments.contains(parameter_name))
+            if (!isQwenToolName(parameter_name))
+            {
+                error_out = "invalid parameter name '" + parameter_name + "'";
                 return std::nullopt;
+            }
+            if (arguments.contains(parameter_name))
+            {
+                error_out = "duplicate parameter '" + parameter_name + "' for tool '" + function_name + "'";
+                return std::nullopt;
+            }
 
             const auto properties = parameters->find("properties");
             if (properties == parameters->end() || !properties->is_object() ||
                 !properties->contains(parameter_name) || !(*properties)[parameter_name].is_object())
+            {
+                const std::string allowed =
+                    (properties != parameters->end() && properties->is_object())
+                        ? summarizePropertyNames(*properties)
+                        : std::string{};
+                error_out = "unknown parameter '" + parameter_name + "' for tool '" + function_name + "'" +
+                            (allowed.empty() ? "" : " (allowed parameters: " + allowed + ")");
                 return std::nullopt;
+            }
             const size_t value_begin = parameter_name_end + 1;
             const size_t parameter_close_pos = qwenParameterEnd(
                 body, value_begin, function_close_pos, *properties);
             if (parameter_close_pos == std::string::npos ||
                 parameter_close_pos > function_close_pos)
             {
+                error_out = "missing closing '</parameter>' tag for parameter '" + parameter_name + "'";
                 return std::nullopt;
             }
+            std::string decode_error;
             auto value = decodeQwenParameterValue(
                 std::string_view(body).substr(
                     value_begin,
-                    parameter_close_pos - value_begin), (*properties)[parameter_name]);
+                    parameter_close_pos - value_begin),
+                (*properties)[parameter_name],
+                decode_error);
             if (!value)
+            {
+                error_out = "invalid value for parameter '" + parameter_name + "' of tool '" +
+                            function_name + "': " + decode_error;
                 return std::nullopt;
+            }
             arguments[parameter_name] = std::move(*value);
             cursor = parameter_close_pos + parameter_close.size();
         }
@@ -428,10 +700,31 @@ namespace llaminar2
         if (const auto required = parameters->find("required"); required != parameters->end())
         {
             if (!required->is_array())
+            {
+                error_out = "tool '" + function_name + "' schema has invalid 'required' field";
                 return std::nullopt;
-            for (const auto& name : *required)
-                if (!name.is_string() || !arguments.contains(name.get_ref<const std::string&>()))
+            }
+            std::string missing;
+            for (const auto &name : *required)
+            {
+                if (!name.is_string())
+                {
+                    error_out = "tool '" + function_name + "' schema has non-string required key";
                     return std::nullopt;
+                }
+                const auto &key = name.get_ref<const std::string &>();
+                if (!arguments.contains(key))
+                {
+                    if (!missing.empty())
+                        missing += ", ";
+                    missing += key;
+                }
+            }
+            if (!missing.empty())
+            {
+                error_out = "missing required parameter(s) for tool '" + function_name + "': " + missing;
+                return std::nullopt;
+            }
         }
 
         ToolCall call;
@@ -465,12 +758,18 @@ namespace llaminar2
             {
                 LOG_WARN("[ToolCallParser] Unclosed Qwen <tool_call> tag at position "
                          << block_begin);
-                result.content += text.substr(block_begin);
+                const std::string raw_block = text.substr(block_begin);
+                result.malformed_tool_calls.push_back(MalformedToolCallDiagnostic{
+                    raw_block, "", "unclosed <tool_call> block (missing '</function></tool_call>')"});
+                result.content += raw_block;
                 break;
             }
 
+            std::string tool_name;
+            std::string parse_error;
             auto call = parseQwen3XmlPayload(
-                std::string_view(text).substr(payload_begin, block_end - payload_begin), tools);
+                std::string_view(text).substr(payload_begin, block_end - payload_begin),
+                tools, tool_name, parse_error);
             if (call)
             {
                 result.tool_calls.push_back(std::move(*call));
@@ -478,10 +777,13 @@ namespace llaminar2
             else
             {
                 LOG_WARN("[ToolCallParser] Malformed Qwen native tool-call block at position "
-                         << block_begin);
-                result.content += text.substr(
+                         << block_begin << ": " << parse_error);
+                const std::string raw_block = text.substr(
                     block_begin,
                     block_end + close_tag.size() - block_begin);
+                result.malformed_tool_calls.push_back(MalformedToolCallDiagnostic{
+                    raw_block, std::move(tool_name), std::move(parse_error)});
+                result.content += raw_block;
             }
             cursor = block_end + close_tag.size();
         }
@@ -691,6 +993,7 @@ namespace llaminar2
             dsml_scan_ = 0;
             dsml_emitted_ = false;
             dsml_rejected_.clear();
+            dsml_rejected_diags_.clear();
         }
 
         // Tool section: buffer_ retains the whole section so a call-less section
@@ -719,9 +1022,25 @@ namespace llaminar2
                     // otherwise only rejected invokes and an incomplete tail.
                     std::string literal = !dsml_emitted_ ? buffer_
                         : dsml_rejected_ + (invoke != std::string::npos ? buffer_.substr(invoke) : std::string{});
-                    if (!literal.empty()) events.push_back(Event::contentEvent(std::move(literal)));
+                    if (!literal.empty())
+                    {
+                        MalformedToolCallDiagnostic diag;
+                        diag.raw_block = literal;
+                        if (!dsml_rejected_diags_.empty())
+                        {
+                            diag.tool_name = dsml_rejected_diags_.front().tool_name;
+                            diag.error = dsml_rejected_diags_.front().error;
+                        }
+                        else
+                        {
+                            diag.error = "incomplete or malformed DSML tool-call section";
+                        }
+                        events.push_back(Event::malformedToolCallEvent(
+                            std::move(literal), std::move(diag)));
+                    }
                     buffer_.clear();
                     dsml_rejected_.clear();
+                    dsml_rejected_diags_.clear();
                     phase_ = Phase::Content;
                 }
                 return events;
@@ -732,7 +1051,13 @@ namespace llaminar2
                 // Fail closed: an invoke whose typed value cannot be kept
                 // exactly is never executed. Its literal text is published once,
                 // when the section outcome is known (flush below).
-                dsml_rejected_ += buffer_.substr(invoke, args_end + end_size - invoke);
+                const std::string raw_invoke = buffer_.substr(invoke, args_end + end_size - invoke);
+                const std::string invoke_name = buffer_.substr(
+                    invoke + kDsmlInvokePrefix.size(), name_end - invoke - kDsmlInvokePrefix.size());
+                dsml_rejected_ += raw_invoke;
+                dsml_rejected_diags_.push_back(MalformedToolCallDiagnostic{
+                    raw_invoke, invoke_name,
+                    "parameter value contains an integer outside exact 64-bit JSON range"});
                 dsml_scan_ = args_end + end_size;
                 continue;
             }
@@ -756,7 +1081,11 @@ namespace llaminar2
                 if (event.kind == StreamingToolCallSplitter::Event::Kind::ToolCall)
                     result.tool_calls.push_back(std::move(event.tool_call));
                 else
+                {
+                    if (event.malformed_tool_call)
+                        result.malformed_tool_calls.push_back(std::move(*event.malformed_tool_call));
                     result.content += event.content;
+                }
         };
         fold(splitter.process(text));
         fold(splitter.flush());
@@ -816,7 +1145,9 @@ namespace llaminar2
             if (next_open != std::string::npos && (args_pos == std::string::npos || next_open < args_pos))
             {
                 // Malformed block without [ARGS] before a subsequent [TOOL_CALLS]; fail closed.
-                events.push_back(Event::contentEvent(buffer_.substr(0, next_open)));
+                std::string raw = buffer_.substr(0, next_open);
+                events.push_back(Event::malformedToolCallEvent(
+                    raw, MalformedToolCallDiagnostic{raw, "", "missing '[ARGS]' marker in [TOOL_CALLS] block"}));
                 buffer_.erase(0, next_open);
                 continue;
             }
@@ -824,8 +1155,10 @@ namespace llaminar2
             {
                 if (terminal)
                 {
-                    events.push_back(Event::contentEvent(std::move(buffer_)));
+                    std::string raw = std::move(buffer_);
                     buffer_.clear();
+                    events.push_back(Event::malformedToolCallEvent(
+                        raw, MalformedToolCallDiagnostic{raw, "", "incomplete [TOOL_CALLS] block (missing '[ARGS]')"}));
                     phase_ = Phase::Content;
                 }
                 break;
@@ -837,8 +1170,10 @@ namespace llaminar2
             {
                 if (terminal)
                 {
-                    events.push_back(Event::contentEvent(std::move(buffer_)));
+                    std::string raw = std::move(buffer_);
                     buffer_.clear();
+                    events.push_back(Event::malformedToolCallEvent(
+                        raw, MalformedToolCallDiagnostic{raw, "", "incomplete [TOOL_CALLS] block (missing JSON object after '[ARGS]')"}));
                     phase_ = Phase::Content;
                 }
                 break;
@@ -849,7 +1184,9 @@ namespace llaminar2
                 const size_t cut = (next_open != std::string::npos) ? next_open : (terminal ? buffer_.size() : std::string::npos);
                 if (cut == std::string::npos)
                     break;
-                events.push_back(Event::contentEvent(buffer_.substr(0, cut)));
+                std::string raw = buffer_.substr(0, cut);
+                events.push_back(Event::malformedToolCallEvent(
+                    raw, MalformedToolCallDiagnostic{raw, "", "arguments after '[ARGS]' must be a JSON object starting with '{'"}));
                 buffer_.erase(0, cut);
                 phase_ = Phase::Content;
                 continue;
@@ -895,8 +1232,10 @@ namespace llaminar2
                 if (terminal)
                 {
                     // Truncated JSON arguments: fail closed as literal content.
-                    events.push_back(Event::contentEvent(std::move(buffer_)));
+                    std::string raw = std::move(buffer_);
                     buffer_.clear();
+                    events.push_back(Event::malformedToolCallEvent(
+                        raw, MalformedToolCallDiagnostic{raw, "", "unterminated JSON arguments object in [TOOL_CALLS] block"}));
                     phase_ = Phase::Content;
                 }
                 break;
@@ -929,7 +1268,12 @@ namespace llaminar2
             else
             {
                 // Fail closed: invalid JSON or empty name stays literal content.
-                events.push_back(Event::contentEvent(buffer_.substr(0, json_end + 1)));
+                std::string raw = buffer_.substr(0, json_end + 1);
+                std::string reason = name.empty()
+                    ? "missing function name in [TOOL_CALLS] block"
+                    : "invalid JSON arguments object after '[ARGS]' (use lowercase true/false/null and double-quoted strings)";
+                events.push_back(Event::malformedToolCallEvent(
+                    raw, MalformedToolCallDiagnostic{raw, std::move(name), std::move(reason)}));
             }
             buffer_.erase(0, json_end + 1);
             phase_ = Phase::Content;
@@ -947,7 +1291,11 @@ namespace llaminar2
                 if (event.kind == StreamingToolCallSplitter::Event::Kind::ToolCall)
                     result.tool_calls.push_back(std::move(event.tool_call));
                 else
+                {
+                    if (event.malformed_tool_call)
+                        result.malformed_tool_calls.push_back(std::move(*event.malformed_tool_call));
                     result.content += event.content;
+                }
         };
         fold(splitter.process(text));
         fold(splitter.flush());
@@ -1127,6 +1475,18 @@ namespace llaminar2
         return event;
     }
 
+    StreamingToolCallSplitter::Event
+    StreamingToolCallSplitter::Event::malformedToolCallEvent(
+        std::string raw_block,
+        MalformedToolCallDiagnostic diagnostic)
+    {
+        Event event;
+        event.kind = Kind::Content;
+        event.content = std::move(raw_block);
+        event.malformed_tool_call = std::move(diagnostic);
+        return event;
+    }
+
     StreamingToolCallSplitter::StreamingToolCallSplitter(ToolCallFormat format, json tools)
         : format_(format), tools_(std::move(tools))
     {
@@ -1224,8 +1584,13 @@ namespace llaminar2
                     // An incomplete block is literal model output. Executing
                     // a prefix would manufacture arguments the model never
                     // completed.
-                    events.push_back(Event::contentEvent(std::move(buffer_)));
+                    std::string raw = std::move(buffer_);
                     buffer_.clear();
+                    events.push_back(Event::malformedToolCallEvent(
+                        raw,
+                        MalformedToolCallDiagnostic{
+                            raw, "",
+                            "unclosed tool-call block (missing '" + close_marker_ + "')"}));
                     phase_ = Phase::Content;
                 }
                 break;
@@ -1244,7 +1609,18 @@ namespace llaminar2
                 // Preserve malformed syntax byte-for-byte. The strict parser
                 // may trim human-facing content, but a failed protocol block
                 // must remain an exact inert response.
-                events.push_back(Event::contentEvent(block));
+                MalformedToolCallDiagnostic diag;
+                if (parsed.hasMalformedToolCalls())
+                {
+                    diag = std::move(parsed.malformed_tool_calls.front());
+                    diag.raw_block = block;
+                }
+                else
+                {
+                    diag.raw_block = block;
+                    diag.error = "malformed tool-call block";
+                }
+                events.push_back(Event::malformedToolCallEvent(block, std::move(diag)));
             }
             buffer_.erase(0, block_size);
             phase_ = Phase::Content;

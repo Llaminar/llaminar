@@ -23,6 +23,45 @@ namespace llaminar2::test::parity::qwen4exp
         "/opt/llaminar-models/Qwen3.8-Flash-Next-GGUF/MTP/"
         "mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf";
 
+    /** Qwen4-35B-A3B first split owns exact metadata (40 trunk + 1 inline MTP block). */
+    inline constexpr const char *kQwen4_35B_A3B_MainModelPath =
+        "/opt/llaminar-models/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/"
+        "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf";
+
+    /**
+     * @brief Declare one Qwen4-35B-A3B main-model numerical cell through the canonical expander.
+     * @param topology Explicit participant, expert ownership and collective policy.
+     * @param reference_directory CPU/FP32 pack generated from this exact split set.
+     * @return Definition with 40 trunk layers, 16Q/2KV attention heads, and hybrid recurrent restore.
+     */
+    inline ModelParityDefinition qwen4_35B_A3BMainParityDefinition(
+        ModelParityTopologyDefinition topology, std::string reference_directory)
+    {
+        ModelParityDefinition definition;
+        definition.model = {
+            .test_id = "Qwen4_35B_A3B_UDQ4KXL",
+            .model_path = kQwen4_35B_A3B_MainModelPath,
+            .reference_directory = std::move(reference_directory),
+            .prompt = "The quick brown fox jumps over the lazy dog",
+            .decode_steps = 2,
+            .max_seq_len = 4096,
+            .transformer_layers = 40,
+            .attention_heads = 16,
+            .kv_heads = 2,
+            .maximum_mtp_draft_depth = 0,
+            .prefix_state = ModelParityPrefixState::HybridRecurrent,
+        };
+        definition.topology = std::move(topology);
+        definition.precisions.activation = {ActivationPrecision::FP32};
+        definition.precisions.kv_cache = {KVCachePrecision::FP16};
+        definition.features.mtp = ModelParityAxisProfile::Disabled;
+        definition.features.ngram_storage = {
+            ImmutableRowTablePolicy{.storage = ImmutableRowStoragePreference::RAM},
+            ImmutableRowTablePolicy{.storage = ImmutableRowStoragePreference::MemoryMapped},
+        };
+        return definition;
+    }
+
     /**
      * @brief Declare one main-model numerical cell through the canonical expander.
      * @param topology Explicit participant, expert ownership and collective policy.

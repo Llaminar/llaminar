@@ -282,9 +282,13 @@ void validateQwenSparseAttention(const QwenSparseAttention &p)
     (void)qwenSparseAttentionArithmeticName(p.arithmetic);
     if (!p.replay || !p.query || !p.selected || !p.selected_count || !p.output || p.row_capacity <= 0 || p.token_capacity <= 0)
         throw std::invalid_argument("Qwen sparse attention: invalid native cache or selected-index binding");
-    if (p.query_heads <= 0 || p.query_heads > 24 || p.kv_heads <= 0 || p.kv_heads > 2 || p.query_head_start < 0 || p.kv_head_start < 0 ||
-        p.query_head_start > 24 - p.query_heads || p.kv_head_start > 2 - p.kv_heads ||
-        p.query_head_start / 12 < p.kv_head_start || (p.query_head_start + p.query_heads - 1) / 12 >= p.kv_head_start + p.kv_heads)
+    if (p.gqa_group_size <= 0 || p.gqa_group_size > 12)
+        throw std::invalid_argument("Qwen sparse attention: invalid GQA group size");
+    const int max_query_heads = p.gqa_group_size * 2;
+    if (p.query_heads <= 0 || p.query_heads > max_query_heads || p.kv_heads <= 0 || p.kv_heads > 2 || p.query_head_start < 0 || p.kv_head_start < 0 ||
+        p.query_head_start > max_query_heads - p.query_heads || p.kv_head_start > 2 - p.kv_heads ||
+        p.query_head_start / p.gqa_group_size < p.kv_head_start ||
+        (p.query_head_start + p.query_heads - 1) / p.gqa_group_size >= p.kv_head_start + p.kv_heads)
         throw std::invalid_argument("Qwen sparse attention: invalid participant-local GQA ownership");
     if (p.row_capacity > std::numeric_limits<int>::max() / p.query_heads)
         throw std::invalid_argument("Qwen sparse attention: original row/head grid overflows native coordinates");

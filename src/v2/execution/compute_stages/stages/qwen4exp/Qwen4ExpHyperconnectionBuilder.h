@@ -142,6 +142,7 @@ enum class Qwen4ExpHCInjectionOwnership { DiscoverInRegion, KeepOriginalStage };
 struct Qwen4ExpFullNativeHCRegion {
     Qwen4ExpHyperconnectionContext context; ///< Original immutable arithmetic/row declaration.
     std::string previous_write,branch_norm,down,up,read,injection; ///< Exact existing nodes, no graph search.
+    std::string activation; ///< Optional standalone ResidualDown activation node between down and up (floating/SingleQ8 up).
 };
 /**
  * @brief Retain the original HC binding authority without admitting a standalone kernel.

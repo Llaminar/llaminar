@@ -68,11 +68,14 @@ namespace llaminar2::cuda::retained_prefill
             const int tiles_mn = tiles_m * tiles_n;
             const int k_blocks = K >> 5;
             int sk = 1;
+            int kb_per_split = k_blocks;
             if (split_buf != nullptr && max_sk > 1 && tiles_mn * 2 <= num_ctas)
             {
                 const int want_sk = num_ctas / max(1, tiles_mn);
                 sk = min(want_sk, min(max_sk, max(1, k_blocks / 4)));
                 if (sk < 1) sk = 1;
+                kb_per_split = (k_blocks + sk - 1) / sk;
+                sk = (k_blocks + kb_per_split - 1) / kb_per_split;
             }
             ra.x = x;
             ra.w16 = w16;
@@ -86,7 +89,7 @@ namespace llaminar2::cuda::retained_prefill
             ra.k_blocks = k_blocks;
             ra.sk = sk;
             ra.total_work = tiles_mn * sk;
-            ra.kb_per_split = (k_blocks + sk - 1) / sk;
+            ra.kb_per_split = kb_per_split;
             ra.cta_id = cta_id;
             ra.num_ctas = num_ctas;
             ra.is_bf16 = is_bf16 ? 1 : 0;
@@ -313,11 +316,14 @@ namespace llaminar2::cuda::retained_prefill
             const int tiles_mn = tiles_m * tiles_n;
             const int k_iters = K >> 4;
             int sk = 1;
+            int kb_per_split = k_iters;
             if (split_buf != nullptr && max_sk > 1 && tiles_mn * 2 <= num_ctas)
             {
                 const int want_sk = num_ctas / max(1, tiles_mn);
                 sk = min(want_sk, min(max_sk, min(8, max(1, k_iters / 16))));
                 if (sk < 1) sk = 1;
+                kb_per_split = (k_iters + sk - 1) / sk;
+                sk = (k_iters + kb_per_split - 1) / kb_per_split;
             }
             ra.x = x;
             ra.w16 = reinterpret_cast<const uint16_t *>(w32);
@@ -331,7 +337,7 @@ namespace llaminar2::cuda::retained_prefill
             ra.k_blocks = k_iters;
             ra.sk = sk;
             ra.total_work = tiles_mn * sk;
-            ra.kb_per_split = (k_iters + sk - 1) / sk;
+            ra.kb_per_split = kb_per_split;
             ra.cta_id = cta_id;
             ra.num_ctas = num_ctas;
             ra.is_bf16 = 0;

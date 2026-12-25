@@ -97,7 +97,7 @@
         "reason": "M1 ordinary decode HC+MoE suffix shards must stay compact with zero local/stack memory (measured sm_86 max 184.25 KB, 0 B private)."
       },
       {
-        "pattern": "CUDARetainedPrefillQSAShard1.cu",
+        "pattern": "CUDARetainedPrefillQSAShard[1-2].cu",
         "max_text_bytes": 245760,
         "forbid_private_memory": true,
         "reason": "Specialized sm_86 Q8_0 IMMA persistent prefill QSA megakernel shard (measured sm_86 max 205.38 KB, 0 B private)."
@@ -109,31 +109,31 @@
         "reason": "Specialized sm_86 Q8_0 IMMA persistent prefill Sequence-Parallel HC megakernel shard (0 B private)."
       },
       {
-        "pattern": "CUDAGroupedVerifierQSAShard1.cu",
+        "pattern": "CUDAGroupedVerifierQSAShard[1-2].cu",
         "max_text_bytes": 360448,
         "forbid_private_memory": true,
         "reason": "Specialized sm_86 persistent grouped-verifier QSA shard (measured sm_86 max 329.25 KB, 0 B private)."
       },
       {
-        "pattern": "CUDAGroupedVerifierGDNShard1.cu",
+        "pattern": "CUDAGroupedVerifierGDNShard[1-2].cu",
         "max_text_bytes": 409600,
         "forbid_private_memory": true,
         "reason": "Specialized sm_86 persistent grouped-verifier GDN shard (measured sm_86 max 366.12 KB, 0 B private)."
       },
       {
-        "pattern": "CUDARetainedPrefillGDNShard[1-2].cu",
+        "pattern": "CUDARetainedPrefillGDNShard[1-3].cu",
         "max_text_bytes": 425984,
         "forbid_private_memory": true,
         "reason": "Specialized sm_86 Q8_0 IMMA persistent prefill GDN shards (measured sm_86 max 392.62 KB, 0 B private)."
       },
       {
-        "pattern": "CUDAGroupedVerifierHCFFNShard[1-4].cu",
+        "pattern": "CUDAGroupedVerifierHCFFNShard[1-5].cu",
         "max_text_bytes": 491520,
         "forbid_private_memory": true,
         "reason": "Specialized sm_86 persistent grouped-verifier HC+Router+Shared+MoE megakernel shards (measured sm_86 max 459.00 KB, 0 B private)."
       },
       {
-        "pattern": "CUDARetainedPrefillHCFFNShard[1-4].cu",
+        "pattern": "CUDARetainedPrefillHCFFNShard[1-5].cu",
         "max_text_bytes": 638976,
         "forbid_private_memory": true,
         "reason": "Specialized sm_86 persistent prefill HC+Router+Shared+MoE megakernel shards (128-bit SASS; Wave 3 ratcheted from 640 KB to 624 KB, measured sm_86 max 597.00 KB, 0 B private)."

@@ -21,6 +21,7 @@
 #include "execution/moe/MoEGroupedIntermediateExchangeABI.h"
 #include "collective/DeviceCountedAllGather.h"
 #include "interfaces/IMPIContext.h"
+#include "loaders/WeightIdentity.h"
 #include "tensors/NativeQuantisedFormatInfo.h"
 #include "utils/Logger.h"
 #include <algorithm>
@@ -495,10 +496,18 @@ namespace llaminar2
         // This is a bounded FP32 link-service basis, not a precision override
         // for inference. The final evidence labels volume proxies explicitly.
         constexpr std::array precisions{PlanningAllreducePrecision::FP32};
+        const auto &profile = context.metadata().memoryProfile();
+        const bool has_immutable_row_table = std::any_of(
+            profile.tensors.begin(), profile.tensors.end(),
+            [](const auto &t) { return inferWeightRole(t.name) == WeightRole::ImmutableRowTable; });
+        const auto host_table_scope = has_immutable_row_table
+            ? PlanningHostTableScope::RankLocalImmutableTable
+            : PlanningHostTableScope::None;
         auto communication = PlanningCommunicationService::collect(context.mpi(), context.inventory(), *request,
-            context.metadata().memoryProfile().d_model, 64, precisions,
+            profile.d_model, 64, precisions,
             context.request().routed_expert_compute_policy,
-            PlanningLocalTPMeasurementMode::NativeCollective);
+            PlanningLocalTPMeasurementMode::NativeCollective,
+            host_table_scope);
         completed_phase("communication");
         if (!context.isRoot()) return std::nullopt;
         auto service = std::make_shared<const PlanningRequestCostModel>(context.metadata(), context.inventory(),

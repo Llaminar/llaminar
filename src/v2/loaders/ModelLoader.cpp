@@ -656,6 +656,19 @@ namespace llaminar2
                        suffix == "ssm_beta_alpha.weight";
             };
 
+            // Canonicalize 2D [1, hidden] shared-expert input gates (GGUF [hidden, 1],
+            // e.g. blk.40.ffn_gate_inp_shexp.weight in UD-Q8_K_XL) to canonical 1D [hidden].
+            for (auto &t : model.tensors)
+            {
+                std::string_view prefix, suffix;
+                if (parseBlockPrefixAndSuffix(t.name, prefix, suffix) &&
+                    suffix == "ffn_gate_inp_shexp.weight" &&
+                    t.dimensions.size() == 2u && t.dimensions[0] == 1u && t.dimensions[1] > 1u)
+                {
+                    t.dimensions = {t.dimensions[1]};
+                }
+            }
+
             bool has_any_fused = false;
             for (const auto &t : model.tensors)
             {
@@ -980,8 +993,10 @@ namespace llaminar2
             }
         }
 
-        bool isNemoChonkFP32ControlTensor(const std::string &name)
+        bool isNemoChonkFP32ControlTensor(const std::string &architecture, const std::string &name)
         {
+            if (architecture != "nemochonk")
+                return false;
             return name == "hc_head_read.weight" ||
                    name.find(".hc_attn_") != std::string::npos ||
                    name.find(".hc_ffn_") != std::string::npos ||
@@ -1958,7 +1973,7 @@ namespace llaminar2
             break;
 
         case GGUFTensorType::F16:
-            if (isNemoChonkFP32ControlTensor(tensor_name))
+            if (isNemoChonkFP32ControlTensor(model_.architecture, tensor_name))
             {
                 AlignedVector<float> f32(fp16_storage.size());
                 for (size_t i = 0; i < fp16_storage.size(); ++i)
@@ -1987,7 +2002,7 @@ namespace llaminar2
         }
 
         case GGUFTensorType::BF16:
-            if (isNemoChonkFP32ControlTensor(tensor_name))
+            if (isNemoChonkFP32ControlTensor(model_.architecture, tensor_name))
             {
                 AlignedVector<float> f32(bf16_storage.size());
                 for (size_t i = 0; i < bf16_storage.size(); ++i)
@@ -2466,7 +2481,7 @@ namespace llaminar2
         {
             std::vector<uint16_t> fp16_data(raw.size() / 2);
             std::memcpy(fp16_data.data(), raw.data(), raw.size());
-            if (isNemoChonkFP32ControlTensor(tensor_name))
+            if (isNemoChonkFP32ControlTensor(model_.architecture, tensor_name))
             {
                 AlignedVector<float> f32(fp16_data.size());
                 for (size_t i = 0; i < fp16_data.size(); ++i)
@@ -2490,7 +2505,7 @@ namespace llaminar2
         {
             std::vector<uint16_t> bf16_data(raw.size() / 2);
             std::memcpy(bf16_data.data(), raw.data(), raw.size());
-            if (isNemoChonkFP32ControlTensor(tensor_name))
+            if (isNemoChonkFP32ControlTensor(model_.architecture, tensor_name))
             {
                 AlignedVector<float> f32(bf16_data.size());
                 for (size_t i = 0; i < bf16_data.size(); ++i)
@@ -3676,7 +3691,7 @@ namespace llaminar2
         {
             std::vector<uint16_t> fp16_data(raw.size() / 2);
             std::memcpy(fp16_data.data(), raw.data(), raw.size());
-            if (isNemoChonkFP32ControlTensor(tensor_name))
+            if (isNemoChonkFP32ControlTensor(model_.architecture, tensor_name))
             {
                 AlignedVector<float> f32(fp16_data.size());
                 for (size_t i = 0; i < fp16_data.size(); ++i)
@@ -3700,7 +3715,7 @@ namespace llaminar2
         {
             std::vector<uint16_t> bf16_data(raw.size() / 2);
             std::memcpy(bf16_data.data(), raw.data(), raw.size());
-            if (isNemoChonkFP32ControlTensor(tensor_name))
+            if (isNemoChonkFP32ControlTensor(model_.architecture, tensor_name))
             {
                 AlignedVector<float> f32(bf16_data.size());
                 for (size_t i = 0; i < bf16_data.size(); ++i)

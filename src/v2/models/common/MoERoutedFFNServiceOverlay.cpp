@@ -4526,6 +4526,12 @@ namespace llaminar2
                                     prefix +
                                     "moe_overlay_pre_cpu_ticket_unit",
                             });
+                        if ((mapped_decode_shared_overlap ||
+                             (total_tokens > 1 && !shared_prefill_cpu_input_fork)) &&
+                            planned_shared_device == device)
+                        {
+                            shared_decode_ticket_cutpoint = captured_local_expert_terminal;
+                        }
 
                         if (!rank_local_ticket_return_terminal.empty())
                         {

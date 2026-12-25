@@ -977,6 +977,41 @@ namespace llaminar2
         return true;
     }
 
+    Q8_1Block *CPUMoEKernel::routerQ8HiddenDestination(
+        int rows,
+        int d_model) noexcept
+    {
+        if (rows < 1 || d_model <= 0 || !router_q8_hidden_)
+            return nullptr;
+        const int blocks_per_row =
+            (d_model + Q8_1Block::BLOCK_SIZE - 1) / Q8_1Block::BLOCK_SIZE;
+        const size_t required_blocks =
+            static_cast<size_t>(rows) * static_cast<size_t>(blocks_per_row);
+        if (required_blocks > router_q8_hidden_->size())
+            return nullptr;
+        return router_q8_hidden_->data();
+    }
+
+    void CPUMoEKernel::markRouterQ8HiddenPublished(
+        const float *source,
+        int rows,
+        int d_model) noexcept
+    {
+        router_q8_hidden_source_ = source;
+        router_q8_hidden_rows_ = rows;
+        router_q8_hidden_d_model_ = d_model;
+        router_q8_hidden_valid_ = (source != nullptr && rows >= 1 && d_model > 0);
+        if (router_q8_hidden_valid_ && PerfStatsCollector::isDomainEnabled("kernel"))
+            PerfStatsCollector::addCounter(
+                "kernel",
+                "cpu_moe_router_q8_hidden_publication_calls",
+                1.0,
+                "moe",
+                "cpu",
+                {{"rows", std::to_string(rows)},
+                 {"d_model", std::to_string(d_model)}});
+    }
+
     std::optional<CPUMoEKernel::RouterQ8ExpertMajorSchedule>
     CPUMoEKernel::RouterQ8ExpertMajorSchedule::fromOriginalRoutes(
         std::span<const int> source_rows,
@@ -1327,35 +1362,97 @@ namespace llaminar2
         {
             if (gate_type == TensorType::FP32)
             {
-#pragma omp for collapse(2) schedule(static)
-            for (int tile = 0; tile < row_tiles; ++tile)
-            {
-                for (int expert = 0; expert < num_experts; ++expert)
+                const float *const gate_fp32 = static_cast<const float *>(gate_weights);
+                // For prefill/grouped M >= 8, block experts into L2-resident 8-expert groups
+                // as the outer workshare loop and evaluate 4 rows x 2 experts (16 ZMM chains)
+                // so weights stay in private L2 across all rows instead of streaming from L3/DRAM.
+                constexpr int kExpertBlock = 8;
+                const int expert_blocks = (num_experts + kExpertBlock - 1) / kExpertBlock;
+                const int active_workers = std::max(1, omp_get_num_threads());
+                if (seq_len >= 4 && expert_blocks >= active_workers)
                 {
-                    const int first_row = tile * 4;
-                    const float *weights = static_cast<const float *>(gate_weights) +
-                        static_cast<size_t>(expert) * d_model;
-                    if (seq_len - first_row >= 4)
+#pragma omp for schedule(static)
+                    for (int eb = 0; eb < expert_blocks; ++eb)
                     {
-                        primitives::vec_dot_four_rows(
-                            weights,
-                            hidden + static_cast<size_t>(first_row) * d_model,
-                            d_model, static_cast<size_t>(d_model),
-                            result.router_logits.data() +
-                                static_cast<size_t>(first_row) * num_experts + expert,
-                            static_cast<size_t>(num_experts));
-                    }
-                    else
-                    {
-                        for (int row = first_row; row < seq_len; ++row)
-                            result.router_logits[
-                                static_cast<size_t>(row) * num_experts + expert] =
-                                primitives::vec_dot(weights,
-                                    hidden + static_cast<size_t>(row) * d_model,
-                                    d_model);
+                        const int e_begin = eb * kExpertBlock;
+                        const int e_end = std::min(e_begin + kExpertBlock, num_experts);
+                        for (int tile = 0; tile < row_tiles; ++tile)
+                        {
+                            const int first_row = tile * 4;
+                            const bool full4 = (seq_len - first_row >= 4);
+                            int expert = e_begin;
+                            if (full4)
+                            {
+                                for (; expert + 2 <= e_end; expert += 2)
+                                {
+                                    primitives::vec_dot_four_rows_two_weights(
+                                        gate_fp32 + static_cast<size_t>(expert) * d_model,
+                                        gate_fp32 + static_cast<size_t>(expert + 1) * d_model,
+                                        hidden + static_cast<size_t>(first_row) * d_model,
+                                        d_model, static_cast<size_t>(d_model),
+                                        result.router_logits.data() +
+                                            static_cast<size_t>(first_row) * num_experts + expert,
+                                        static_cast<size_t>(num_experts));
+                                }
+                                for (; expert < e_end; ++expert)
+                                {
+                                    primitives::vec_dot_four_rows(
+                                        gate_fp32 + static_cast<size_t>(expert) * d_model,
+                                        hidden + static_cast<size_t>(first_row) * d_model,
+                                        d_model, static_cast<size_t>(d_model),
+                                        result.router_logits.data() +
+                                            static_cast<size_t>(first_row) * num_experts + expert,
+                                        static_cast<size_t>(num_experts));
+                                }
+                            }
+                            else
+                            {
+                                for (; expert < e_end; ++expert)
+                                {
+                                    const float *weights = gate_fp32 + static_cast<size_t>(expert) * d_model;
+                                    for (int row = first_row; row < seq_len; ++row)
+                                        result.router_logits[
+                                            static_cast<size_t>(row) * num_experts + expert] =
+                                            primitives::vec_dot(weights,
+                                                hidden + static_cast<size_t>(row) * d_model,
+                                                d_model);
+                                }
+                            }
+                        }
                     }
                 }
-            }
+                else
+                {
+#pragma omp for collapse(2) schedule(static)
+                    for (int tile = 0; tile < row_tiles; ++tile)
+                    {
+                        for (int expert = 0; expert < num_experts; ++expert)
+                        {
+                            const int first_row = tile * 4;
+                            const float *weights = gate_fp32 +
+                                static_cast<size_t>(expert) * d_model;
+                            if (seq_len - first_row >= 4)
+                            {
+                                primitives::vec_dot_four_rows(
+                                    weights,
+                                    hidden + static_cast<size_t>(first_row) * d_model,
+                                    d_model, static_cast<size_t>(d_model),
+                                    result.router_logits.data() +
+                                        static_cast<size_t>(first_row) * num_experts + expert,
+                                    static_cast<size_t>(num_experts));
+                            }
+                            else
+                            {
+                                for (int row = first_row; row < seq_len; ++row)
+                                    result.router_logits[
+                                        static_cast<size_t>(row) * num_experts + expert] =
+                                        primitives::vec_dot(weights,
+                                            hidden + static_cast<size_t>(row) * d_model,
+                                            d_model);
+                            }
+                        }
+                    }
+                }
             }
 
 #pragma omp for schedule(static)
@@ -1570,45 +1667,57 @@ namespace llaminar2
         }
     }
 
-    void CPUMoEKernel::sharedExpertGate(
-        const float *input,
-        const float *gate_inp,
-        float *shared_output,
-        int seq_len, int d_model)
-    {
-        // Fast serial path for decode (seq_len=1): OMP fork/join overhead
-        // dominates for a single dot product + sigmoid + scale.
-        if (seq_len <= 2)
-        {
-            for (int t = 0; t < seq_len; ++t)
-            {
-                const float *x = input + t * d_model;
-                float dot = primitives::vec_dot(gate_inp, x, d_model);
-                float gate = 1.0f / (1.0f + std::exp(-dot));
-                float *out = shared_output + t * d_model;
-                primitives::vec_scale(out, gate, d_model);
-            }
-            return;
-        }
-
-        auto do_work = [=]()
-        {
-#pragma omp for schedule(static)
-            for (int t = 0; t < seq_len; ++t)
-            {
-                const float *x = input + t * d_model;
-                float dot = primitives::vec_dot(gate_inp, x, d_model);
-                float gate = 1.0f / (1.0f + std::exp(-dot));
-
-                float *out = shared_output + t * d_model;
-                primitives::vec_scale(out, gate, d_model);
-            }
-        };
-        OMP_WORKSHARE_REGION(do_work);
-    }
-
     namespace
     {
+        inline void applySharedExpertGateScaleRow(
+            float *shared_row,
+            float gate,
+            int d_model,
+            ISALevel isa) noexcept
+        {
+            int j = 0;
+#if defined(__AVX512F__)
+            if (isa >= ISALevel::AVX512)
+            {
+                const __m512 vgate = _mm512_set1_ps(gate);
+                for (; j + 64 <= d_model; j += 64)
+                {
+                    if (j + 192 <= d_model)
+                    {
+                        __builtin_prefetch(shared_row + j + 128, 1, 3);
+                        __builtin_prefetch(shared_row + j + 144, 1, 3);
+                        __builtin_prefetch(shared_row + j + 160, 1, 3);
+                        __builtin_prefetch(shared_row + j + 176, 1, 3);
+                    }
+                    _mm512_storeu_ps(shared_row + j, _mm512_mul_ps(vgate, _mm512_loadu_ps(shared_row + j)));
+                    _mm512_storeu_ps(shared_row + j + 16, _mm512_mul_ps(vgate, _mm512_loadu_ps(shared_row + j + 16)));
+                    _mm512_storeu_ps(shared_row + j + 32, _mm512_mul_ps(vgate, _mm512_loadu_ps(shared_row + j + 32)));
+                    _mm512_storeu_ps(shared_row + j + 48, _mm512_mul_ps(vgate, _mm512_loadu_ps(shared_row + j + 48)));
+                }
+                for (; j + 16 <= d_model; j += 16)
+                    _mm512_storeu_ps(shared_row + j, _mm512_mul_ps(vgate, _mm512_loadu_ps(shared_row + j)));
+            }
+#endif
+#if defined(__AVX2__)
+            if (isa >= ISALevel::AVX2)
+            {
+                const __m256 vgate = _mm256_set1_ps(gate);
+                for (; j + 32 <= d_model; j += 32)
+                {
+                    _mm256_storeu_ps(shared_row + j, _mm256_mul_ps(vgate, _mm256_loadu_ps(shared_row + j)));
+                    _mm256_storeu_ps(shared_row + j + 8, _mm256_mul_ps(vgate, _mm256_loadu_ps(shared_row + j + 8)));
+                    _mm256_storeu_ps(shared_row + j + 16, _mm256_mul_ps(vgate, _mm256_loadu_ps(shared_row + j + 16)));
+                    _mm256_storeu_ps(shared_row + j + 24, _mm256_mul_ps(vgate, _mm256_loadu_ps(shared_row + j + 24)));
+                }
+                for (; j + 8 <= d_model; j += 8)
+                    _mm256_storeu_ps(shared_row + j, _mm256_mul_ps(vgate, _mm256_loadu_ps(shared_row + j)));
+            }
+#endif
+            (void)isa;
+            for (; j < d_model; ++j)
+                shared_row[j] *= gate;
+        }
+
         inline void applySharedExpertGateAddRow(
             float *shared_row,
             const float *residual_row,
@@ -1622,10 +1731,40 @@ namespace llaminar2
             if (isa >= ISALevel::AVX512)
             {
                 const __m512 vgate = _mm512_set1_ps(gate);
-                for (; j + 16 <= d_model; j += 16)
+                for (; j + 64 <= d_model; j += 64)
                 {
+                    if (j + 192 <= d_model)
+                    {
+                        // Write-intent PREFETCHW on in-place shared_row and DRAM-cold combined_row
+                        // avoids Shared->Modified upgrades and overlaps RFO latency across 4 cache lines.
+                        __builtin_prefetch(shared_row + j + 128, 1, 3);
+                        __builtin_prefetch(combined_row + j + 128, 1, 3);
+                        __builtin_prefetch(residual_row + j + 128, 0, 3);
+                        __builtin_prefetch(shared_row + j + 160, 1, 3);
+                        __builtin_prefetch(combined_row + j + 160, 1, 3);
+                        __builtin_prefetch(residual_row + j + 160, 0, 3);
+                    }
                     // Keep multiply and add separate to match the IEEE-754
                     // two-rounding contract of IMoEKernel::sharedExpertGateAddFromTensors.
+                    const __m512 g0 = _mm512_mul_ps(vgate, _mm512_loadu_ps(shared_row + j));
+                    const __m512 g1 = _mm512_mul_ps(vgate, _mm512_loadu_ps(shared_row + j + 16));
+                    const __m512 g2 = _mm512_mul_ps(vgate, _mm512_loadu_ps(shared_row + j + 32));
+                    const __m512 g3 = _mm512_mul_ps(vgate, _mm512_loadu_ps(shared_row + j + 48));
+                    const __m512 r0 = _mm512_loadu_ps(residual_row + j);
+                    const __m512 r1 = _mm512_loadu_ps(residual_row + j + 16);
+                    const __m512 r2 = _mm512_loadu_ps(residual_row + j + 32);
+                    const __m512 r3 = _mm512_loadu_ps(residual_row + j + 48);
+                    _mm512_storeu_ps(shared_row + j, g0);
+                    _mm512_storeu_ps(shared_row + j + 16, g1);
+                    _mm512_storeu_ps(shared_row + j + 32, g2);
+                    _mm512_storeu_ps(shared_row + j + 48, g3);
+                    _mm512_storeu_ps(combined_row + j, _mm512_add_ps(r0, g0));
+                    _mm512_storeu_ps(combined_row + j + 16, _mm512_add_ps(r1, g1));
+                    _mm512_storeu_ps(combined_row + j + 32, _mm512_add_ps(r2, g2));
+                    _mm512_storeu_ps(combined_row + j + 48, _mm512_add_ps(r3, g3));
+                }
+                for (; j + 16 <= d_model; j += 16)
+                {
                     const __m512 gated = _mm512_mul_ps(vgate, _mm512_loadu_ps(shared_row + j));
                     _mm512_storeu_ps(shared_row + j, gated);
                     _mm512_storeu_ps(combined_row + j,
@@ -1637,6 +1776,25 @@ namespace llaminar2
             if (isa >= ISALevel::AVX2)
             {
                 const __m256 vgate = _mm256_set1_ps(gate);
+                for (; j + 32 <= d_model; j += 32)
+                {
+                    const __m256 g0 = _mm256_mul_ps(vgate, _mm256_loadu_ps(shared_row + j));
+                    const __m256 g1 = _mm256_mul_ps(vgate, _mm256_loadu_ps(shared_row + j + 8));
+                    const __m256 g2 = _mm256_mul_ps(vgate, _mm256_loadu_ps(shared_row + j + 16));
+                    const __m256 g3 = _mm256_mul_ps(vgate, _mm256_loadu_ps(shared_row + j + 24));
+                    const __m256 r0 = _mm256_loadu_ps(residual_row + j);
+                    const __m256 r1 = _mm256_loadu_ps(residual_row + j + 8);
+                    const __m256 r2 = _mm256_loadu_ps(residual_row + j + 16);
+                    const __m256 r3 = _mm256_loadu_ps(residual_row + j + 24);
+                    _mm256_storeu_ps(shared_row + j, g0);
+                    _mm256_storeu_ps(shared_row + j + 8, g1);
+                    _mm256_storeu_ps(shared_row + j + 16, g2);
+                    _mm256_storeu_ps(shared_row + j + 24, g3);
+                    _mm256_storeu_ps(combined_row + j, _mm256_add_ps(r0, g0));
+                    _mm256_storeu_ps(combined_row + j + 8, _mm256_add_ps(r1, g1));
+                    _mm256_storeu_ps(combined_row + j + 16, _mm256_add_ps(r2, g2));
+                    _mm256_storeu_ps(combined_row + j + 24, _mm256_add_ps(r3, g3));
+                }
                 for (; j + 8 <= d_model; j += 8)
                 {
                     const __m256 gated = _mm256_mul_ps(vgate, _mm256_loadu_ps(shared_row + j));
@@ -1656,6 +1814,42 @@ namespace llaminar2
         }
     } // namespace
 
+    void CPUMoEKernel::sharedExpertGate(
+        const float *input,
+        const float *gate_inp,
+        float *shared_output,
+        int seq_len, int d_model)
+    {
+        const ISALevel isa = activeISALevel();
+        const size_t stride = static_cast<size_t>(d_model);
+
+        auto run_row = [=](int t) noexcept
+        {
+            const size_t row_offset = static_cast<size_t>(t) * stride;
+            const float dot = primitives::vec_dot(gate_inp, input + row_offset, d_model);
+            const float gate = 1.0f / (1.0f + std::exp(-dot));
+            applySharedExpertGateScaleRow(shared_output + row_offset, gate, d_model, isa);
+        };
+
+        if (!omp_in_parallel() && seq_len <= 2)
+        {
+            for (int t = 0; t < seq_len; ++t)
+                run_row(t);
+            return;
+        }
+
+        // Process one row per step per thread: gate_inp (8 KB) stays L1d-resident while
+        // keeping concurrent DRAM input streams at 1/core (28 << 96 DDR4 banks on 28-core
+        // Cascade Lake), avoiding the 4-row 112-stream DRAM bank thrashing seen at t=28.
+        auto do_work = [=]()
+        {
+#pragma omp for schedule(static)
+            for (int t = 0; t < seq_len; ++t)
+                run_row(t);
+        };
+        OMP_WORKSHARE_REGION(do_work);
+    }
+
     void CPUMoEKernel::sharedExpertGateAddFromTensors(
         ITensor *input, ITensor *gate_inp, ITensor *shared_output,
         ITensor *routed_residual, ITensor *combined_output,
@@ -1667,10 +1861,11 @@ namespace llaminar2
         const float *residual_data = routed_residual->data();
         float *combined_data = combined_output->mutable_data();
         const ISALevel isa = activeISALevel();
+        const size_t stride = static_cast<size_t>(d_model);
 
         auto run_row = [=](int t) noexcept
         {
-            const size_t row_offset = static_cast<size_t>(t) * static_cast<size_t>(d_model);
+            const size_t row_offset = static_cast<size_t>(t) * stride;
             const float dot = primitives::vec_dot(gate_data, input_data + row_offset, d_model);
             const float gate = 1.0f / (1.0f + std::exp(-dot));
             applySharedExpertGateAddRow(
@@ -1682,13 +1877,15 @@ namespace llaminar2
                 isa);
         };
 
-        if (seq_len <= 2)
+        if (!omp_in_parallel() && seq_len <= 2)
         {
             for (int t = 0; t < seq_len; ++t)
                 run_row(t);
             return;
         }
 
+        // Single-row streaming keeps gate_data (8 KB) hot in L1d and holds active DRAM
+        // read streams well below socket DDR4 bank capacity at high core counts (t=28).
         auto do_work = [=]()
         {
 #pragma omp for schedule(static)

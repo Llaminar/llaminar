@@ -21,12 +21,14 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <vector>
 
 namespace llaminar2
 {
 
     // Forward declarations
     class ITensorGemm;
+    class ITPContext;
     class FP32Tensor;
     class PreparedWeightStore;
     class TensorBase;
@@ -91,6 +93,33 @@ namespace llaminar2
             bool pack_shard_top2_confidence = false;
         };
 
+        /** @brief Optional CPU M=1 Q4_0 shadow-screened + shortlisted LMHead contract (Track 70/77 CPU symmetry). */
+        struct CPUShadowScreenConfig
+        {
+            std::uint8_t mode = 0; ///< Matches `cpu::lm_head_shadow::CPULMHeadShadowMode` (1=Shortlist, 2=Unrefined, 3=Exact).
+            ITensor *gathered_logits = nullptr;      ///< Optional `[1, full_vocab]` gathered logits (`MTP_LOGITS_GATHERED`).
+            BufferId gathered_logits_buffer_id = BufferId::MTP_LOGITS_GATHERED;
+            int vocab_offset = 0;                    ///< Global vocabulary offset of this shard.
+            int full_vocab = 0;                      ///< Full vocabulary size when `gathered_logits != nullptr`.
+            int prefix_cols = 0;                     ///< Contiguous `[0, prefix_cols)` local cols for `ShortlistQ4Shadow`.
+            int refine_top_k = 64;                   ///< Exact native refinement width (<= 64).
+            ITPContext *tp_ctx = nullptr;            ///< Optional TP context for in-team compact gather.
+            std::vector<std::int32_t> fallback_extra_cols; ///< Static offline special local cols when dynamic buf empty.
+            bool skip_dense_logits_write = false;    ///< Skip dense `-inf` init/writes when sampling directly from compact_result.
+            std::uint32_t compact_producer_tag = 2u; ///< Matches `CPULMHeadShadowCompactResult::kProducerMain` (1) / `kProducerMTP0` (2).
+        };
+
+        /** @brief Optional CPU multi-row greedy verifier compact shard-argmax contract (`M = 1..16`). */
+        struct CPUCompactVerifierArgmaxConfig
+        {
+            ITensor *pairs_output = nullptr;         ///< `[M, 2]` FP32 pairs in `ALL_POSITION_LOGITS` (`(val, bit_cast<float>(gid))`).
+            BufferId pairs_output_buffer_id = BufferId::ALL_POSITION_LOGITS;
+            int vocab_offset = 0;                    ///< Global vocabulary offset of this shard.
+            int full_vocab = 0;                      ///< Full vocabulary size (0 = `vocab_offset + vocab_size`).
+            ITPContext *tp_ctx = nullptr;            ///< TP context for in-team `M * 8 B` `ShmemSpin` gather.
+            bool use_exact_certified_shadow = false; ///< Track 70 multi-row ExactCertified Q4_0 shadow screen (0-ULP, zero dense logits write).
+        };
+
         /**
          * @brief Query whether a prepared LM-head weight is eligible for Track 70 shadow screening.
          *
@@ -152,6 +181,12 @@ namespace llaminar2
             /// Optional single-row compact shard-local argmax fusion contract.
             std::optional<FusedShardLocalArgmax> fused_shard_local_argmax;
 
+            /// Optional CPU M=1 shadow-screened + shortlisted LMHead contract (with fused compact gather).
+            std::optional<CPUShadowScreenConfig> cpu_shadow_screen;
+
+            /// Optional CPU multi-row greedy verifier compact shard-argmax contract (fuses lm_head_allgather).
+            std::optional<CPUCompactVerifierArgmaxConfig> cpu_verifier_compact_argmax;
+
             /// PMA-sealed Track 70 shadow-screen admission policy (aligned across preflight & capture).
             LMHeadShadowScreenPolicy lm_head_shadow_screen_policy = LMHeadShadowScreenPolicy::Standard1Pass;
 
@@ -182,14 +217,29 @@ namespace llaminar2
         void prepareForRetainedTeam(IDeviceContext *ctx) override;
         bool validatePreparedWeights(std::string *error) const override;
         ComputeStageType type() const override { return ComputeStageType::LM_HEAD; }
-#ifdef HAVE_ROCM
         bool isCollectiveStage() const override
         {
-            return params_.fused_shard_local_argmax.has_value() &&
-                   params_.fused_shard_local_argmax->rocm_fused_peer_push_allgather;
+#ifdef HAVE_ROCM
+            if (params_.fused_shard_local_argmax.has_value() &&
+                params_.fused_shard_local_argmax->rocm_fused_peer_push_allgather)
+                return true;
+#endif
+            if (!params_.device_id.is_gpu())
+            {
+                if (params_.cpu_shadow_screen.has_value() &&
+                    params_.cpu_shadow_screen->gathered_logits != nullptr &&
+                    params_.cpu_shadow_screen->tp_ctx != nullptr)
+                    return true;
+                if (params_.cpu_verifier_compact_argmax.has_value() &&
+                    params_.cpu_verifier_compact_argmax->tp_ctx != nullptr)
+                    return true;
+            }
+            return false;
         }
         bool requiresAllreduce() const override { return isCollectiveStage(); }
-#endif
+        void resetSessionState() override;
+        void resetSessionStatePreservingCapturedReplay() override;
+        void resetSessionStatePreservingLazyInitialization() override;
         size_t estimatedFlops() const override;
         size_t estimatedMemoryBytes() const override;
         bool supportsBackend(ComputeBackendType backend) const override;

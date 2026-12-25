@@ -295,6 +295,7 @@ namespace llaminar2
         float mtp2_ema_t_ = 16000.0f;
         float mtp2_lambda_ = 0.00025f;
         int mtp2_issued_drafts_ = 0;
+        bool mtp2_transaction_per_hop_active_ = false;
     };
 
 } // namespace llaminar2
