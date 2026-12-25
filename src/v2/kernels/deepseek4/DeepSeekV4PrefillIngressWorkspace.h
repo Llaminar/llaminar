@@ -69,7 +69,7 @@ namespace llaminar2::deepseek4
      * PMA-owned split bank and reject any geometry that cannot fit. */
     struct PrefillIngressK32Overlay
     {
-        std::size_t codesOffset, scaleOffset, codeElements;
+        std::size_t codesOffset, scaleOffset;
     };
 
     /** @brief Pack HC only when the wide BF16 trunk/mixer are not live.
@@ -86,7 +86,7 @@ namespace llaminar2::deepseek4
         const auto aperture = layout.activationWords * sizeof(std::uint16_t);
         if (scaleOffset > aperture || codes / 32u * sizeof(float) > aperture - scaleOffset)
             throw std::invalid_argument("DeepSeek-V4 packed HC K32 overlay does not fit the admitted activation bank");
-        return {0u, static_cast<std::size_t>(scaleOffset), static_cast<std::size_t>(codes)};
+        return {0u, static_cast<std::size_t>(scaleOffset)};
     }
 
     inline PrefillIngressK32Overlay prefillIngressK32Overlay(const PrefillIngressSplitLayout &layout,
@@ -102,6 +102,6 @@ namespace llaminar2::deepseek4
         if (codes > std::numeric_limits<int>::max() || scaleOffset > layout.bytes() ||
             codes / 32u * sizeof(float) > layout.bytes() - scaleOffset)
             throw std::invalid_argument("DeepSeek-V4 packed Q K32 overlay does not fit the admitted BF16 split bank");
-        return {static_cast<std::size_t>(codeOffset), static_cast<std::size_t>(scaleOffset), static_cast<std::size_t>(codes)};
+        return {static_cast<std::size_t>(codeOffset), static_cast<std::size_t>(scaleOffset)};
     }
 }

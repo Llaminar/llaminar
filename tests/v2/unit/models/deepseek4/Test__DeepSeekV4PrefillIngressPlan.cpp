@@ -164,11 +164,12 @@ TEST(DeepSeekV4PrefillIngressPlan, PackedTrunkAndRetiredTrunkSuffixDoNotGrowSpli
         EXPECT_EQ(plan.split.bytes(),bank.bytes());
         const auto hc=*plan.hcK32, later=*plan.laterK32;
         EXPECT_EQ(hc.codesOffset,0u);
-        EXPECT_EQ(hc.codeElements,std::size_t(rows)*trunk);
+        // One FP32 scale per 32 codes; the later waves pack at most the normalized width.
+        const auto scaleBytes=[&](unsigned width) { return std::size_t(rows)*width/8u; };
         EXPECT_EQ(hc.scaleOffset%kIngressSplitAlignment,0u);
-        EXPECT_LE(hc.scaleOffset+hc.codeElements/8u,bank.activationWords*2u);
+        EXPECT_LE(hc.scaleOffset+scaleBytes(trunk),bank.activationWords*2u);
         EXPECT_GE(later.codesOffset,std::size_t(ingressPad(rows,kIngressTileRows))*normalized*2u);
-        EXPECT_LE(later.scaleOffset+later.codeElements/8u,bank.bytes());
+        EXPECT_LE(later.scaleOffset+scaleBytes(normalized),bank.bytes());
     }
     const auto bank = prefillIngressSplitLayout(4096,normalized,normalized,bottleneck,mix);
     EXPECT_THROW((void)prefillIngressHCK32Overlay(bank,4096,trunk),std::invalid_argument);

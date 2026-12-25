@@ -127,51 +127,6 @@ struct SharedFP8WeightEncoding {
                         : std::ldexp(1.f + float(code % 8) / 8.f, int(code / 8) - 7);
     }
 
-    /** @brief Veto replacement of the BF16 owner unless every source bit is recoverable. */
-    [[nodiscard]] static bool matchesBF16(std::span<const std::uint16_t> source,
-        std::span<const std::uint8_t> codes, std::span<const std::uint8_t> scales,
-        unsigned rows, unsigned width)
-    {
-        const auto cells = std::size_t(rows) * width;
-        if (!rows || !width || rows % block || width % block || source.size() != cells ||
-            codes.size() != cells || scales.size() != cells / (block * block))
-            throw std::invalid_argument("DeepSeek-V4 shared FP8 round-trip geometry");
-        for (unsigned r = 0; r < rows; ++r)
-            for (unsigned k = 0; k < width; ++k)
-            {
-                const auto i = std::size_t(r) * width + k;
-                const auto scale = scales[std::size_t(r / block) * (width / block) + k / block];
-                if (std::bit_cast<std::uint32_t>(decode(codes[i], scale)) != (std::uint32_t(source[i]) << 16))
-                    return false;
-            }
-        return true;
-    }
-
-    /** @brief Prepare independently aligned pool payloads without a temporary full triplet. */
-    static void packPayloads(std::span<const std::uint16_t> gate,
-        std::span<const std::uint16_t> up, std::span<const std::uint16_t> down,
-        std::span<std::uint8_t> gateUpOutput, std::span<std::uint8_t> downOutput,
-        std::span<std::uint8_t> staging)
-    {
-        using G = SharedFP8Geometry;
-        constexpr auto paired = G::pairedGateUpPlane();
-        constexpr auto downPlane = G::weightPlane(G::hidden, G::intermediate);
-        if (gateUpOutput.size() != paired.bytes() || downOutput.size() != downPlane.bytes() ||
-            staging.size() != G::packStagingBytes())
-            throw std::invalid_argument("DeepSeek-V4 shared FP8 payload preparation extent");
-        const auto disjoint = [](auto a, auto b) {
-            const auto x = reinterpret_cast<std::uintptr_t>(a.data()), y = reinterpret_cast<std::uintptr_t>(b.data());
-            return x <= y ? y - x >= a.size_bytes() : x - y >= b.size_bytes();
-        };
-        if (!disjoint(gateUpOutput, downOutput) || !disjoint(gateUpOutput, staging) || !disjoint(downOutput, staging))
-            throw std::invalid_argument("DeepSeek-V4 shared FP8 payload preparation overlaps");
-        for (const auto source : {gate, up, down})
-            if (!disjoint(source, gateUpOutput) || !disjoint(source, downOutput) || !disjoint(source, staging))
-                throw std::invalid_argument("DeepSeek-V4 shared FP8 preparation overlaps an immutable BF16 source");
-        packGateUp(gate, up, gateUpOutput, staging);
-        packDown(down, downOutput);
-    }
-
     /** @brief Pack directly into the complete Gate/Up upload slot. */
     static void packGateUp(std::span<const std::uint16_t> gate, std::span<const std::uint16_t> up,
         std::span<std::uint8_t> gateUpOutput, std::span<std::uint8_t> staging)
@@ -199,18 +154,6 @@ struct SharedFP8WeightEncoding {
             throw std::invalid_argument("DeepSeek-V4 shared FP8 Down slot extent");
         packLosslessly(down, G::hidden, G::intermediate, downOutput.first(downPlane.codes),
             downOutput.last(downPlane.scales));
-    }
-
-    /** @brief Fill an admitted triplet using caller-owned cold staging for Gate and Up. */
-    static void packTriplet(std::span<const std::uint16_t> gate,
-        std::span<const std::uint16_t> up, std::span<const std::uint16_t> down,
-        std::span<std::uint8_t> output, std::span<std::uint8_t> staging)
-    {
-        using G = SharedFP8Geometry;
-        constexpr auto split = G::pairedGateUpPlane().bytes();
-        if (output.size() != G::packedTripletBytes())
-            throw std::invalid_argument("DeepSeek-V4 shared FP8 triplet preparation extent");
-        packPayloads(gate, up, down, output.first(split), output.subspan(split), staging);
     }
 
     /** @brief Recover a finite packed value for a cold losslessness check. */
