@@ -157,7 +157,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
             throw std::invalid_argument("DeepSeek-V4 original post cannot borrow a rounded BF16 plane");
         const auto entry = [&]<bool FloatingRoutes>() -> const void * {
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
-            if (a16) return groupedBF16SharedFP8PostEntry();
+            if (a16) return groupedBF16SharedFP8PostEntry(prefix.hcTrunk);
 #endif
             if constexpr (kDeepSeekV4HopperSplitCompiled)
                 if (prefix.arithmetic == kCountedPostInlineArithmetic)

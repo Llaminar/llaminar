@@ -375,7 +375,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
         CountedRoutedArithmetic arithmetic, std::optional<shared_fp8::Wave> fp8);
 
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
-    [[nodiscard]] const void *groupedBF16SharedFP8PostEntry();
+    [[nodiscard]] const void *groupedBF16SharedFP8PostEntry(PrefillHCTrunk trunk);
 #endif
 
     /** @brief Import the selector and one native cooperative compute definition into the exact parent stream. */

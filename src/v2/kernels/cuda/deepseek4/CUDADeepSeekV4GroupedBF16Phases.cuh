@@ -5,6 +5,7 @@
 
 #include "CUDADeepSeekV4GroupedBF16PhaseAdapters.cuh"
 #include "CUDADeepSeekV4PrefillHCMixerCompensated.cuh"
+#include "CUDADeepSeekV4PrefillHCWriteMix.cuh"
 
 namespace llaminar2::deepseek4::cuda::post_attention::grouped_bf16_phases
 {
@@ -107,22 +108,34 @@ __device__ __forceinline__ void publishAttentionHCQuads(const HCWriteArgs &h,uns
     }
 }
 
-/** @brief Publish the compensated mixer before the router reuses its rounded rows. */
+/** @brief Publish the attention HC, the compensated mixer and the FFN read before the router reuses its rounded rows.
+ * @tparam Interior The trunk is and stays BF16. Otherwise it is FP32, or leaves this owner as FP32 behind the last layer. */
+template<bool Interior>
 __device__ __forceinline__ void prefix(const PrefillBF16PostAttentionPrefix &a,unsigned rows,
     Scratch &scratch,cooperative_groups::grid_group grid,std::uint16_t *rounded,
     scored256::Stage *routerRing,unsigned char *sharedCodes,float *sharedScales)
 {
     // BF16 residual stream; the terminal layer restores the FP32 trunk its successors read.
+    if ((a.hcTrunk == PrefillHCTrunk::BF16) != Interior) cuda_detail::invalidDeviceState();
     if (a.hcTrunk != PrefillHCTrunk::FP32 && !hc_row::admits(a.ffnRead)) cuda_detail::invalidDeviceState();
     if (a.attentionBlock16 && a.hcTrunk == PrefillHCTrunk::FP32) cuda_detail::invalidDeviceState();
-    if (a.hcTrunk == PrefillHCTrunk::BF16) hc_row::writeBF16(a.attention.trunk,rows,a.attentionBlock16);
-    else if (a.hcTrunk == PrefillHCTrunk::BF16ToFP32)
-        hc_row::writeWiden(a.attention.trunk,rows,*reinterpret_cast<hc_row::Image *>(routerRing),a.attentionBlock16);
-    else publishAttentionHCQuads(a.attention.trunk,rows);
-    grid.sync();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
     static_assert(8u * 24u * sizeof(float) <= 4096u * sizeof(std::uint16_t));
-    mixer_compensated::project(a.ffnMix, rows, reinterpret_cast<float *>(rounded), grid, a.hcTrunk == PrefillHCTrunk::BF16);
+    if constexpr (Interior)
+    {
+        // The new streams reach the mixer products without a second read of the trunk.
+        static_assert(sizeof(hc_write_mix::Bank) <= kGroupedBF16PostDynamicBytes);
+        hc_write_mix::project(a.attention.trunk, a.attentionBlock16, a.ffnMix, rows, reinterpret_cast<float *>(rounded),
+            *reinterpret_cast<hc_write_mix::Bank *>(routerRing), grid);
+    }
+    else
+    {
+        if (a.hcTrunk == PrefillHCTrunk::BF16ToFP32)
+            hc_row::writeWiden(a.attention.trunk,rows,*reinterpret_cast<hc_row::Image *>(routerRing),a.attentionBlock16);
+        else publishAttentionHCQuads(a.attention.trunk,rows);
+        grid.sync();
+        mixer_compensated::project(a.ffnMix, rows, reinterpret_cast<float *>(rounded), grid);
+    }
 #else
     cuda_detail::invalidDeviceState();
 #endif
@@ -133,20 +146,21 @@ __device__ __forceinline__ void prefix(const PrefillBF16PostAttentionPrefix &a,u
     if (hc_row::admits(a.ffnRead) && prefillPostRoundedStride(hc_row::kHidden) == hc_row::kHidden)
     {
         static_assert(sizeof(hc_row::RowBank<6>) <= kGroupedBF16PostDynamicBytes);
-        if (a.hcTrunk == PrefillHCTrunk::BF16) // warp-owned rows over bulk-delivered images
+        if constexpr (Interior) // warp-owned rows over bulk-delivered images
             hc_row::publishRowsBF16<6>(a.ffnRead, rows, *reinterpret_cast<hc_row::RowBank<6> *>(routerRing),
                 rounded, sharedCodes, sharedScales);
         else
             hc_row::publishRows<false, 3>(a.ffnRead, rows, reinterpret_cast<hc_row::Image *>(routerRing),
                 [&](unsigned r, unsigned d, float v) {
                     rounded[static_cast<std::size_t>(r) * hc_row::kHidden + d] = static_cast<std::uint16_t>(masked_dense::pairRN(v, v));
-                }, a.hcTrunk == PrefillHCTrunk::BF16 ? hc_row::TrunkIO::BF16 : hc_row::TrunkIO::FP32, sharedCodes, sharedScales);
+                }, hc_row::TrunkIO::FP32, sharedCodes, sharedScales);
         // TMA reads complete M64 tiles: the last tile's dead rows receive zero codes (as the retired pack did).
         const std::size_t tail = (std::size_t((rows + 63u) / 64u * 64u) - rows) * hc_row::kHidden;
         for (auto i = (std::size_t(blockIdx.x) * blockDim.x + threadIdx.x) * 16u; i < tail; i += std::size_t(gridDim.x) * blockDim.x * 16u)
             *reinterpret_cast<uint4 *>(sharedCodes + std::size_t(rows) * hc_row::kHidden + i) = make_uint4(0u, 0u, 0u, 0u);
         asm volatile("fence.proxy.async.global;" ::: "memory");
     }
+    else if constexpr (Interior) cuda_detail::invalidDeviceState();
     else if (Logical::participates()) hc_warp::publishRows<true>(a.ffnRead,rows,scratch.hc);
     grid.sync();
     const auto experts=static_cast<unsigned>(a.routes.selection.experts);
