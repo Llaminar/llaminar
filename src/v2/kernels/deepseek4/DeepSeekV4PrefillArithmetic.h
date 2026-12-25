@@ -433,7 +433,7 @@ namespace llaminar2::deepseek4
                 // its archived states are incompatible even at identical bucket sizes.
                 // Up to v2 layers without compressed keys summed their window in the scalar FP32 reader.
                 values.push_back("counted-hopper-tp-q-e4m3-k128-sparse-bf16-hc-bf16-mxfp4-e4m3-down-bf16-"
-                                 "ordered-f32-fused-wo-interior-ffn-native-bf16-sum-terminal-fp32-window-transposed-v3");
+                                 "ordered-f32-fused-wo-interior-ffn-native-bf16-sum-terminal-fp32-window-transposed-v4");
                 break;
             case CountedRoutedPost::HopperInlineExactQ8:
                 values.push_back("counted-hopper-tp-exact-q8-k32-routed-v1");

@@ -120,7 +120,7 @@ exact-Q8 routed arithmetic and ordered mixer. There is no independent tuning ove
 ### Resident arithmetic changes
 
 The grouped family versions `deepseek4_prefill_routed_arithmetic` as a unit. The ordered roster now
-emits `counted-hopper-tp-q-e4m3-k128-sparse-bf16-hc-bf16-mxfp4-e4m3-down-bf16-ordered-f32-fused-wo-interior-ffn-native-bf16-sum-terminal-fp32-window-transposed-v3`
+emits `counted-hopper-tp-q-e4m3-k128-sparse-bf16-hc-bf16-mxfp4-e4m3-down-bf16-ordered-f32-fused-wo-interior-ffn-native-bf16-sum-terminal-fp32-window-transposed-v4`
 for the grouped member. Exact-only rosters still omit that field. The loader retains original BF16 decode
 weights and separately charges K128-scaled E4M3 main and index query planes. Normalized BF16
 projections reuse a weight panel across two 64-row groups. Interior residuals, FFN sums and

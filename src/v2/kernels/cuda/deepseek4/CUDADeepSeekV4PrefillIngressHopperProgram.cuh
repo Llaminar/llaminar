@@ -190,6 +190,8 @@ struct Ring
     }
 };
 
+#include "CUDADeepSeekV4PrefillIngressHCWriteMix.cuh"
+
 /** @brief Publish the original fixed-tree floating Q tile in the existing CTA ring. */
 template<wave::fp::NativeWeight Format>
 __device__ __forceinline__ void projectFloatingQ(const wave::ResidentProjection &p, const float *input,
@@ -820,8 +822,18 @@ __device__ __forceinline__ void countedIngressPhase(const PrefillIngressArgs &a,
                 if (!threadIdx.x) ::llaminar2::cuda::inline_bank_sum::await(sum.peer);
                 __syncthreads();
             }
-            hc_row::writeBF16(prior, rows, true, sum.receive);
-            if (a.priorTape.bank) hc_row::tapeBF16(prior, rows, a.priorTape); // tap layers of a DSpark target only
+            const auto &mix = a.mix.projections[0];
+            if (a.mix.count != 1 || mix.columns != int(hc_write_mix::kN) || mix.kind != wave::ResidentProjectionEncoding::F32)
+                cuda_detail::invalidDeviceState();
+            producePlane<16384u>(static_cast<const float *>(mix.floating), maps.mixerWeights, hc_write_mix::kN,
+                ingressPad(hc_write_mix::kN, kIngressMixTileN), 16384u);
+            joinSplit(grid);
+            hc_write_mix::project(prior, sum.receive, maps.mixer, mix.output, rows, storage, ready);
+            if (a.priorTape.bank) // tap layers of a DSpark target only
+            {
+                grid.sync(); // The tape reads words that other threads stored.
+                hc_row::tapeBF16(prior, rows, a.priorTape);
+            }
         }
     }
     else if (prior.output)
@@ -851,7 +863,7 @@ __device__ __forceinline__ void countedIngressPhase(const PrefillIngressArgs &a,
     const auto roundMixer = [&] {
         const auto mixerN=ingressPad(mix.columns,kIngressMixTileN);
         const auto packMixer = [&]<unsigned Reduction> {
-            if (!packPrior && !(PackedQuery && prior.output))
+            if (!packPrior)
                 producePlane<Reduction>(a.mix.input,maps.activation,rows,live,a.mix.reduction);
             // Unlike the stored BF16 projection weights below, this HC B
             // operand originates in FP32 and is rounded once for this member.
@@ -861,7 +873,7 @@ __device__ __forceinline__ void countedIngressPhase(const PrefillIngressArgs &a,
         if (a.mix.reduction == 16384u) packMixer.template operator()<16384u>();
         else packMixer.template operator()<0u>();
         joinSplit(grid);
-        Ring<kIngressMixTileN>::project(PackedQuery && prior.output ? maps.trunk : maps.a[0],maps.mixer,nullptr,
+        Ring<kIngressMixTileN>::project(maps.a[0],maps.mixer,nullptr,
             mix.output,rows,mix.columns,a.mix.reduction,ring,ready);
     };
     auto *compact = reinterpret_cast<cuda_detail::CompressorIntervalScratch *>(alignedStorage);
@@ -882,7 +894,7 @@ __device__ __forceinline__ void countedIngressPhase(const PrefillIngressArgs &a,
         commit();
         return;
     }
-    roundMixer();
+    if (!(PackedQuery && prior.output)) roundMixer(); // Otherwise the joint pass above has mixed.
     grid.sync();
     if constexpr (PackedQuery) // The joins above end the last read of the receive bank.
         if (a.priorFFN.bankSum.active() && !blockIdx.x && !threadIdx.x) ::llaminar2::cuda::inline_bank_sum::retire(a.priorFFN.bankSum.peer);

@@ -62,20 +62,13 @@ HopperIngressMaps bindHopperIngressMaps(const PrefillIngressArgs &a, std::span<s
         set(maps.a[i],maps.activation,ingressPad(k,K),cap,M);
     }
     if (hot && a.bf16Trunk)
-    {
         require(a.mix.input && a.mix.reduction==16384u && reinterpret_cast<std::uintptr_t>(a.mix.input)%16u==0u,
             "DeepSeek-V4 BF16 trunk requires the released HC geometry");
-        // Rows keep the FP32 pitch; rows past the physical extent are zero-filled by the descriptor.
-        const cuuint64_t dims[]{16384u,static_cast<cuuint64_t>(a.rows.physicalRows())}, strides[]{16384u*sizeof(float)};
-        const cuuint32_t box[]{K,M}, elements[]{1,1};
-        const auto status=encode(&maps.trunk,CU_TENSOR_MAP_DATA_TYPE_UINT16,2,const_cast<void *>(static_cast<const void *>(a.mix.input)),
-            dims,strides,box,elements,CU_TENSOR_MAP_INTERLEAVE_NONE,CU_TENSOR_MAP_SWIZZLE_128B,CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
-            CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
-        if (status!=CUDA_SUCCESS) throw std::invalid_argument("DeepSeek-V4 BF16 trunk has no TMA descriptor: "+std::to_string(status));
-    }
     if (mix.kind==Encoding::F32)
         set(maps.mixer,maps.mixerWeights,ingressPad(a.mix.reduction,K),
-            ingressPad(mix.columns,kIngressMixTileN),kIngressMixTileN);
+            ingressPad(mix.columns,kIngressMixTileN),
+            // The joint HC pass takes all columns at once.
+            hot && a.bf16Trunk && a.priorFFN.write.output ? unsigned(mix.columns) : kIngressMixTileN);
     const auto waveMaps=[&](auto &dst,const auto &w,bool norm)
     {
         for (unsigned i=0;i<w.count;++i)

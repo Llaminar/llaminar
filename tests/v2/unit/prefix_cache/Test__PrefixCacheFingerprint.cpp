@@ -1542,7 +1542,7 @@ TEST(Test__PrefixCacheFingerprint, DeepSeekV4PrefillRoutedArithmeticIdentity)
     const auto ampere = cudaFact(8, 6, DSV4Boundary::LocalIntermediateShard, DSV4Row::CountedMainPrefill);
     const std::array tp{hopper, hopper}, exactTP{exact, exact}, mixed{hopper, ampere}, reverse{ampere, hopper};
     constexpr std::string_view active = "counted-hopper-tp-q-e4m3-k128-sparse-bf16-hc-bf16-mxfp4-e4m3-down-bf16-"
-                                        "ordered-f32-fused-wo-interior-ffn-native-bf16-sum-terminal-fp32-window-transposed-v3";
+                                        "ordered-f32-fused-wo-interior-ffn-native-bf16-sum-terminal-fp32-window-transposed-v4";
     constexpr std::string_view original = "original-routed-prefill-v1";
     constexpr std::string_view fieldName = "deepseek4_prefill_routed_arithmetic";
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
@@ -1597,7 +1597,7 @@ TEST(Test__PrefixCacheFingerprint, DeepSeekV4PrefillRoutedArithmeticGraphSideEmi
     grouped.routed_arithmetic = CountedRoutedArithmetic::GroupedBF16;
     const std::array tp{grouped, grouped};
     constexpr std::string_view active = "counted-hopper-tp-q-e4m3-k128-sparse-bf16-hc-bf16-mxfp4-e4m3-down-bf16-"
-                                        "ordered-f32-fused-wo-interior-ffn-native-bf16-sum-terminal-fp32-window-transposed-v3";
+                                        "ordered-f32-fused-wo-interior-ffn-native-bf16-sum-terminal-fp32-window-transposed-v4";
     constexpr std::string_view fieldName = "deepseek4_prefill_routed_arithmetic";
     std::vector<PrefixFingerprintField> fields;
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)

@@ -27,7 +27,6 @@ namespace llaminar2::deepseek4::cuda::ingress
             bool mapped = false;
         } normalized[7], query[2];
         CUtensorMap pairedQuery[2]{}; ///< N128 weight panel shared by two adjacent row tiles.
-        CUtensorMap trunk{}; ///< BF16 trunk rows at their FP32 row pitch, the mixer's A operand.
         // E4M3 twins of the query wave. queryCodes reads the leading code bytes of the bottleneck rows in
         // the activation bank (row pitch 2 * reduction bytes, exponents at byte `reduction`); query8 the prefill side
         // copies of the weights with one biased exponent byte per 128 x 128 block.
