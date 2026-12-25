@@ -49,6 +49,8 @@ public:
     [[nodiscard]] static WorkspaceRequirements quoteJointWorkspace(const DeepSeekV4DrafterManifest &manifest, DeviceId device);
     /** @brief Quote the eight-bit copy of the largest own share of the vocabulary head. Empty when the participants do not split a BF16 head. */
     [[nodiscard]] static WorkspaceRequirements quoteSplitHeadWorkspace(const DeepSeekV4DrafterManifest &manifest, int participants);
+    /** @brief Quote the eight-bit copy of the joint matrix and the exchange of its rows. Empty when the step entry does not admit the drafter. */
+    [[nodiscard]] static WorkspaceRequirements quoteStepEntryWorkspace(const DeepSeekV4DrafterManifest &manifest, int participants);
     /** @brief Quote the serial scratch of the counted append for one prefill bucket or verifier width. */
     [[nodiscard]] static WorkspaceRequirements quoteContextWorkspace(const DeepSeekV4DrafterManifest &manifest, DeviceId device);
 

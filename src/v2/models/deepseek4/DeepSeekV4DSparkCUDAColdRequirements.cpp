@@ -135,6 +135,7 @@ std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements> DeepSeekV4DSparkCUDA
         participants.push_back(NextNCUDAGraph::quoteJointWorkspace(manifest, participant.device));
         participants.push_back(NextNCUDAGraph::quoteContextWorkspace(manifest, participant.device));
         if (half) participants.push_back(NextNCUDAGraph::quoteSplitHeadWorkspace(manifest, members));
+        if (half) participants.push_back(NextNCUDAGraph::quoteStepEntryWorkspace(manifest, members));
     }
     else
     {

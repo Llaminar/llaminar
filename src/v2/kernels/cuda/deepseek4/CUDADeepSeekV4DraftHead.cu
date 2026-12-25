@@ -55,7 +55,7 @@ void CUDADraftHeadPlane::record(const float *hidden, int rows, float *logits, in
 
 CUDADraftHeadPlane CUDADraftHeadPlane::encode(const std::uint16_t *weights, int first, int columns, int width, std::span<std::byte> storage, void *stream)
 {
-    if (!weights || first < 0 || columns <= 0 || !admits(width) || storage.size() < bytes(columns, width) ||
+    if (!weights || first < 0 || columns <= 0 || !encodes(width) || storage.size() < bytes(columns, width) ||
         reinterpret_cast<std::uintptr_t>(storage.data()) % 16u || reinterpret_cast<std::uintptr_t>(stream) <= 2u)
         throw std::invalid_argument("DeepSeek-V4 draft head: incomplete operands for the eight-bit copy");
     auto *const codes = reinterpret_cast<std::int8_t *>(storage.data());

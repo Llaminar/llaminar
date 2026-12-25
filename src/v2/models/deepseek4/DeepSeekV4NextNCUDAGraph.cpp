@@ -28,6 +28,7 @@
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4DSparkCommittedSuffix.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4NextNContext.h"
 #include "kernels/cuda/deepseek4/CUDANextNSplitProposal.h"
+#include "kernels/cuda/deepseek4/CUDANextNStepEntry.h"
 #include "kernels/cuda/gemm/CUDAFloatingPointGemmWorkspaceContract.h"
 #include "kernels/cuda/gemm/CUDAQuantisedGemmWorkspaceContract.h"
 #include "models/deepseek4/DeepSeekV4CUDACommittedProjection.h"
@@ -83,6 +84,7 @@ constexpr auto kScales = GemmWorkspaceBuffers::SCALES_A_BLOCKWISE;
 constexpr auto kPartials = GemmWorkspaceBuffers::CUDA_NATIVE_QUANTISED_PREFILL_CANONICAL_KPART_PARTIALS;
 constexpr char kLatent[] = "nextn.context.kv_rows";
 constexpr char kHeadPlane[] = "nextn.split_head.eight_bit_columns";
+constexpr char kJointPlane[] = "nextn.step_entry.eight_bit_joint", kJointExchange[] = "nextn.step_entry.rounded_rows";
 
 /** @brief Physical scratch of one counted append; the same quote serves admission and capture. */
 struct ContextFootprint
@@ -259,9 +261,9 @@ public:
     }
 
 protected:
-    /** @brief Extra cold sealing of a derived stage. */
     /** @return The stream of this capture, known before prepare() runs. */
     void *stream() const { return stream_; }
+    /** @brief Extra cold sealing of a derived stage. */
     virtual void prepare() {}
     StageDumpInfo buildDumpInfoImpl() const override { return {}; }
     const std::shared_ptr<const DeepSeekV4PreparedDrafter> owner_;
@@ -384,15 +386,79 @@ CUDANextNRows rowViews(const TensorBase &words, std::int32_t *positions, int win
 #endif
 } // namespace
 
+/** @brief A recorded stage with eight-bit copies of its matrices in the workspace. All steps share them; every step writes them before the capture, always with the same bytes. */
+class CopiedWeightStage : public RecordedStage, public IWorkspaceConsumer
+{
+public:
+    using RecordedStage::RecordedStage;
+    void bindWorkspace(DeviceWorkspaceManager *workspace) override
+    {
+        require(leases_.empty() || workspace_ == workspace, "eight-bit stage cannot replace its captured workspace");
+        require(!workspace || workspace->device() == device(), "eight-bit stage workspace belongs to another device");
+        workspace_ = workspace;
+    }
+    DeviceWorkspaceManager *getWorkspace() const override { return workspace_; }
+    bool hasWorkspace() const override { return workspace_ != nullptr; }
+
+protected:
+    /** @return One quoted buffer, kept until the stage retires. */
+    std::span<std::byte> retain(const char *name, std::size_t bytes)
+    {
+        require(workspace_ && workspace_->id() && workspace_->isAllocated(), "eight-bit stage has no materialized workspace");
+        leases_.push_back(workspace_->retainBuffer(name, 0, bytes));
+        return {static_cast<std::byte *>(leases_.back()->data()), bytes};
+    }
+
+private:
+    DeviceWorkspaceManager *workspace_ = nullptr;
+    std::vector<std::shared_ptr<const WorkspaceBufferLease>> leases_;
+};
+
+/** @brief Token, normalized rows and joint projection of one step of a split drafter, see CUDANextNStepEntry.h. */
+class StepEntryStage final : public CopiedWeightStage
+{
+    using Native = std::optional<CUDANextNStepEntryProgram>;
+
+public:
+    /** @param joint Prepared joint matrix. @p owner keeps its store alive. */
+    StepEntryStage(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, Sealed operands, const ITensorGemm &joint, const void *weights, CUDANextNStepEntryBinding binding, int participants)
+        : StepEntryStage(std::move(owner), std::move(operands), joint, weights, binding, participants, std::make_shared<Native>()) {}
+    std::uint64_t graphCaptureVariantSignature() const override
+    {
+        return ((RecordedStage::graphCaptureVariantSignature() ^ reinterpret_cast<std::uintptr_t>(binding_.joint.codes)) * 1099511628211ULL) | 1u;
+    }
+    WorkspaceRequirements getWorkspaceRequirements(int, int, int) const override { return NextNCUDAGraph::quoteStepEntryWorkspace(owner_->manifest(), participants_); }
+
+protected:
+    void prepare() override
+    {
+        ContiguousFloatingPointWeightDescriptor now{};
+        require(joint_.exportContiguousFloatingPointWeights(now) && now.data == weights_, "step entry lost its prepared matrix");
+        if (*native_) return;
+        binding_.joint = CUDADraftHeadPlane::encode(static_cast<const std::uint16_t *>(weights_), 0, now.n, now.k, retain(kJointPlane, CUDADraftHeadPlane::bytes(now.n, now.k)), stream());
+        binding_.exchange = retain(kJointExchange, CUDANextNStepEntryProgram::exchangeBytes());
+        native_->emplace(CUDANextNStepEntryProgram::prepare(device(), binding_, kGeneration));
+    }
+
+private:
+    static constexpr std::uint64_t kGeneration = 1; ///< The operands never move: PreparedStorageSeal checks their addresses.
+    StepEntryStage(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, Sealed operands, const ITensorGemm &joint, const void *weights, CUDANextNStepEntryBinding binding, int participants,
+        std::shared_ptr<Native> native)
+        : CopiedWeightStage(std::move(owner), "nextn_cuda_step_entry", std::move(operands), [native](void *stream) { (*native)->record(stream, kGeneration); }),
+          joint_(joint), weights_(weights), binding_(binding), participants_(participants), native_(std::move(native)) {}
+    const ITensorGemm &joint_;
+    const void *const weights_; ///< The BF16 matrix that the copy was made from.
+    CUDANextNStepEntryBinding binding_;
+    const int participants_;
+    const std::shared_ptr<Native> native_;
+};
+
 /**
- * @brief Head and proposal of one step of a split drafter. Every participant projects its own token ranges, see CUDANextNSplitProposal.h.
- * The eight-bit copy of these ranges is workspace shared by all steps. Every step writes it before the capture, always with the same bytes.
- */
-class SplitProposalStage final : public RecordedStage, public IWorkspaceConsumer
+ * @brief Head and proposal of one step of a split drafter. Every participant projects its own token ranges, see CUDANextNSplitProposal.h. */
+class SplitProposalStage final : public CopiedWeightStage
 {
     struct Native
     {
-        std::shared_ptr<const WorkspaceBufferLease> plane;
         std::optional<CUDANextNSplitProposalProgram> program;
     };
 
@@ -412,14 +478,6 @@ public:
     {
         return NextNCUDAGraph::quoteSplitHeadWorkspace(owner_->manifest(), sum_.participants());
     }
-    void bindWorkspace(DeviceWorkspaceManager *workspace) override
-    {
-        require(!native_->program || workspace_ == workspace, "split head cannot replace its captured workspace");
-        require(!workspace || workspace->device() == device(), "split head workspace belongs to another device");
-        workspace_ = workspace;
-    }
-    DeviceWorkspaceManager *getWorkspace() const override { return workspace_; }
-    bool hasWorkspace() const override { return workspace_ != nullptr; }
 
 protected:
     void prepare() override
@@ -427,13 +485,10 @@ protected:
         ContiguousFloatingPointWeightDescriptor now{};
         require(head_.exportContiguousFloatingPointWeights(now) && now.data == weights_, "split head lost its prepared matrix");
         if (native_->program) return sum_.verify(device(), binding_.peer);
-        require(workspace_ && workspace_->id() && workspace_->isAllocated(), "split head has no materialized workspace");
         binding_.peer = sum_.bind(device());
         const auto [first, columns] = CUDANextNSplitProposalProgram::ownColumns(now.n, binding_.peer.rank, binding_.peer.layout.participants);
-        const auto bytes = CUDADraftHeadPlane::bytes(columns, now.k);
-        native_->plane = workspace_->retainBuffer(kHeadPlane, 0, bytes);
         binding_.head = CUDADraftHeadPlane::encode(static_cast<const std::uint16_t *>(weights_), first, columns, now.k,
-            {static_cast<std::byte *>(native_->plane->data()), bytes}, stream());
+            retain(kHeadPlane, CUDADraftHeadPlane::bytes(columns, now.k)), stream());
         native_->program.emplace(CUDANextNSplitProposalProgram::prepare(device(), binding_, kGeneration));
     }
 
@@ -441,12 +496,11 @@ private:
     static constexpr std::uint64_t kGeneration = 1; ///< The operands never move: PreparedStorageSeal checks their addresses.
     SplitProposalStage(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, Sealed operands, const ITensorGemm &head, const void *weights, CUDANextNSplitProposalBinding binding,
         InlineSum sum, std::shared_ptr<Native> native)
-        : RecordedStage(std::move(owner), "nextn_cuda_split_proposal", std::move(operands), [native](void *stream) { native->program->record(stream, kGeneration); }),
+        : CopiedWeightStage(std::move(owner), "nextn_cuda_split_proposal", std::move(operands), [native](void *stream) { native->program->record(stream, kGeneration); }),
           head_(head), weights_(weights), binding_(binding), sum_(std::move(sum)), native_(std::move(native)) {}
     const ITensorGemm &head_;
     const void *const weights_; ///< The BF16 matrix that the copy was made from.
     CUDANextNSplitProposalBinding binding_;
-    DeviceWorkspaceManager *workspace_ = nullptr;
     const InlineSum sum_;
     const std::shared_ptr<Native> native_;
 };
@@ -513,6 +567,24 @@ WorkspaceRequirements NextNCUDAGraph::quoteSplitHeadWorkspace(const DeepSeekV4Dr
     int most = 0;
     for (int rank = 0; rank < participants; ++rank) most = std::max(most, CUDANextNSplitProposalProgram::ownColumns(vocab, rank, participants).second);
     out.buffers.emplace_back(kHeadPlane, CUDADraftHeadPlane::bytes(most, width), 256u, true, WorkspaceExecutionRegime::Any, WorkspaceContentLifetime::SerialGraphFamily);
+#else
+    (void)m; (void)participants;
+#endif
+    return out;
+}
+
+WorkspaceRequirements NextNCUDAGraph::quoteStepEntryWorkspace(const DeepSeekV4DrafterManifest &m, int participants)
+{
+    WorkspaceRequirements out;
+#ifdef HAVE_CUDA
+    if (participants < 2 || ggufToTensorType(m.global(G::JointProjection).tensor.type) != TensorType::BF16 ||
+        !CUDANextNStepEntryProgram::admits(m.hidden(), m.block().hc, ggufToTensorType(m.global(G::TargetEmbedding).tensor.type)))
+        return out;
+    const auto keep = [&](const char *name, std::size_t bytes) {
+        out.buffers.emplace_back(name, bytes, 256u, true, WorkspaceExecutionRegime::Any, WorkspaceContentLifetime::SerialGraphFamily);
+    };
+    keep(kJointPlane, CUDADraftHeadPlane::bytes(m.hidden(), 2 * m.hidden()));
+    keep(kJointExchange, CUDANextNStepEntryProgram::exchangeBytes());
 #else
     (void)m; (void)participants;
 #endif
@@ -680,29 +752,49 @@ ComputeGraph NextNCUDAGraph::buildProposals(std::shared_ptr<const DeepSeekV4Prep
     const bool splitHead = halves && headKernel && headKernel->exportContiguousFloatingPointWeights(headWeights) && headWeights.valid() &&
         headWeights.type == TensorType::BF16 && headWeights.n == g.vocab && headWeights.k == m.hidden() &&
         !quoteSplitHeadWorkspace(m, split.communicator->degree()).buffers.empty();
+    const auto &jointBinding = owner->global(G::JointProjection);
+    require(jointBinding.prepared.has_value(), "joint projection has no prepared matrix");
+    ContiguousFloatingPointWeightDescriptor jointWeights{};
+    auto *const jointKernel = owner->store().gemmKernel(*jointBinding.prepared);
+    const bool stepEntry = halves && !embedding.packed && jointKernel && jointKernel->exportContiguousFloatingPointWeights(jointWeights) && jointWeights.valid() &&
+        jointWeights.type == TensorType::BF16 && jointWeights.n == m.hidden() && jointWeights.k == 2 * m.hidden() &&
+        !quoteStepEntryWorkspace(m, split.communicator->degree()).buffers.empty();
     for (int step = 0; step < proposals; ++step)
     {
         const auto prefix = "nextn.step" + std::to_string(step);
-        Sealed input{.inputs = {anchor, ring}, .outputs = {words, position, joint}, .weights = joinGains,
+        Sealed input{.inputs = {anchor, ring}, .outputs = {words, position, stepEntry ? trunk : joint}, .weights = joinGains,
             .contract = StageBufferContract::build().addInput(B::MTP_CONDITION_TOKEN, "INT32").addInput(B::DSPARK_RING, "INT32")
-                .addOutput(B::NEXTN_ROW_TOKENS, "INT32").addOutput(B::DSPARK_POSITIONS, "INT32").addOutput(B::NEXTN_JOINT, "FP32"),
+                .addOutput(B::NEXTN_ROW_TOKENS, "INT32").addOutput(B::DSPARK_POSITIONS, "INT32"),
             .identity = source};
+        if (!stepEntry) input.contract.addOutput(B::NEXTN_JOINT, "FP32");
+        else if (step) input.contract.addInOut(B::DSPARK_TRUNK, "FP32");
+        else input.contract.addOutput(B::DSPARK_TRUNK, "FP32");
         input.identity.push_back(static_cast<std::uint64_t>(step));
         if (!embedding.packed) input.weights.push_back(embedding.tensor);
         if (step)
         {
             input.inputs.insert(input.inputs.end(), {chosen, trunk});
-            input.contract.addInput(B::DSPARK_PROPOSALS, "INT32").addInput(B::DSPARK_TRUNK, "FP32");
+            input.contract.addInput(B::DSPARK_PROPOSALS, "INT32");
+            if (!stepEntry) input.contract.addInput(B::DSPARK_TRUNK, "FP32");
         }
         const CUDANextNStepSource row{.frontier = cache.deviceSequenceCachedTokenCountPtr(), .anchor = cells<const std::int32_t>(*anchor),
             .proposals = cells<const std::int32_t>(*chosen), .step = step, .contextLimit = m.contextLimit(), .vocab = g.vocab};
         const auto join = joinOperands(*owner, embedding, rows, 1, false, carry, cells<const float>(*trunk), cells<float>(*joint));
-        append(prefix + ".input", std::make_unique<RecordedStage>(owner, "nextn_cuda_step_input", std::move(input),
-            [row, rows, join](void *stream) {
-                recordCUDANextNStepRow(row, rows, join.hc, stream);
-                recordCUDANextNJoin(join, stream);
-            }));
-        project(prefix + ".joint_projection", owner->global(G::JointProjection), owner->store(), B::NEXTN_JOINT, B::DSPARK_TRUNK, g.hc);
+        if (stepEntry)
+        {
+            input.identity.push_back(reinterpret_cast<std::uintptr_t>(jointWeights.data));
+            append(prefix + ".entry", std::make_unique<StepEntryStage>(owner, std::move(input), *jointKernel, jointWeights.data,
+                CUDANextNStepEntryBinding{.source = row, .join = join, .joint = {}, .exchange = {}, .output = cells<float>(*trunk)}, split.communicator->degree()));
+        }
+        else
+        {
+            append(prefix + ".input", std::make_unique<RecordedStage>(owner, "nextn_cuda_step_input", std::move(input),
+                [row, rows, join](void *stream) {
+                    recordCUDANextNStepRow(row, rows, join.hc, stream);
+                    recordCUDANextNJoin(join, stream);
+                }));
+            project(prefix + ".joint_projection", jointBinding, owner->store(), B::NEXTN_JOINT, B::DSPARK_TRUNK, g.hc);
+        }
         if (halves)
         {
             // The first grid stores the key of this row in the private ring, so the next step finds it there.

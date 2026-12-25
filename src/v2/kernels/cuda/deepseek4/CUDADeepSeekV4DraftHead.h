@@ -31,6 +31,8 @@ struct CUDADraftHeadPlane
     int first = 0, columns = 0, width = 0;
 
     [[nodiscard]] static constexpr bool admits(int width) noexcept { return width > 0 && width <= kMaxWidth && width % 256 == 0; }
+    /** @return Whether encode() accepts the width. A matrix wider than a held row is projected in two halves, see CUDANextNStepEntry.h. */
+    [[nodiscard]] static constexpr bool encodes(int width) noexcept { return width > 0 && width <= 2 * kMaxWidth && width % 256 == 0; }
     [[nodiscard]] static constexpr int groups(int columns) noexcept { return (columns + kGroup - 1) / kGroup; }
     [[nodiscard]] static constexpr std::size_t bytes(int columns, int width) noexcept
     {
@@ -40,7 +42,7 @@ struct CUDADraftHeadPlane
      * @brief Encode columns of a BF16 matrix on @p stream. Cold: never inside a captured graph.
      * @param weights [vocab, width] BF16 matrix on the device of the current context.
      * @param storage bytes(columns, width) bytes on that device, aligned to 16. Written completely.
-     * @throws std::invalid_argument For a shape that admits() refuses or foreign storage. @throws std::runtime_error When the launch fails.
+     * @throws std::invalid_argument For a width that encodes() refuses or foreign storage. @throws std::runtime_error When the launch fails.
      */
     [[nodiscard]] static CUDADraftHeadPlane encode(const std::uint16_t *weights, int first, int columns, int width, std::span<std::byte> storage, void *stream);
     /**

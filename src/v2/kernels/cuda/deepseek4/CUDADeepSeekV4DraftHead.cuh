@@ -83,6 +83,29 @@ namespace
     __device__ __forceinline__ float halfOf(unsigned bits) { return __half2float(__ushort_as_half(static_cast<unsigned short>(bits))); }
 
     /**
+     * @brief One step of the chains: the products of the kAhead blocks of @p now with the held blocks from @p first on.
+     * Lane 4 g + t has the columns g (sum 0 and 1) and g + 8 (2 and 3) with the rows 2 t and 2 t + 1.
+     */
+    __device__ __forceinline__ void accumulate(const Chunk &now, const Rows &rows, int first, float (&sum)[4])
+    {
+#pragma unroll
+        for (int b = 0; b < kAhead; ++b)
+        {
+            const uint4 a = now.codes[b];
+            const uint2 x = rows.codes[first + b][threadIdx.x & 31];
+            int dot[4];
+            asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%10,%10,%10};"
+                         : "=r"(dot[0]), "=r"(dot[1]), "=r"(dot[2]), "=r"(dot[3]) : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(x.x), "r"(x.y), "r"(0));
+            const uint4 four = now.scales[b >> 2];
+            const unsigned pair = (b & 3) == 0 ? four.x : (b & 3) == 1 ? four.y : (b & 3) == 2 ? four.z : four.w;
+            const float w[2] = {halfOf(pair & 0xffffu), halfOf(pair >> 16)};
+            const float2 scale = *reinterpret_cast<const float2 *>(&rows.scales[first + b][2 * (threadIdx.x & 3)]);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) sum[i] = fmaf(static_cast<float>(dot[i]), (i & 1 ? scale.y : scale.x) * w[i >> 1], sum[i]);
+        }
+    }
+
+    /**
      * @brief Project the held rows on all columns of the plane. A warp takes every n-th group of 16 columns; the next blocks travel during the products of these.
      * @param emit Called as emit(column, row, value) by one lane for every logit, also for rows that nobody rounded: their values mean nothing.
      */
@@ -103,21 +126,7 @@ namespace
                 const Chunk now = arriving;
                 const bool last = first + kAhead == blocks;
                 request(plane, last ? group + step : group, last ? 0 : first + kAhead, arriving);
-#pragma unroll
-                for (int b = 0; b < kAhead; ++b)
-                {
-                    const uint4 a = now.codes[b];
-                    const uint2 x = rows.codes[first + b][lane];
-                    int dot[4];
-                    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%10,%10,%10};"
-                                 : "=r"(dot[0]), "=r"(dot[1]), "=r"(dot[2]), "=r"(dot[3]) : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(x.x), "r"(x.y), "r"(0));
-                    const uint4 four = now.scales[b >> 2];
-                    const unsigned pair = (b & 3) == 0 ? four.x : (b & 3) == 1 ? four.y : (b & 3) == 2 ? four.z : four.w;
-                    const float w[2] = {halfOf(pair & 0xffffu), halfOf(pair >> 16)};
-                    const float2 scale = *reinterpret_cast<const float2 *>(&rows.scales[first + b][2 * t]);
-#pragma unroll
-                    for (int i = 0; i < 4; ++i) sum[i] = fmaf(static_cast<float>(dot[i]), (i & 1 ? scale.y : scale.x) * w[i >> 1], sum[i]);
-                }
+                accumulate(now, rows, first, sum);
             }
 #pragma unroll
             for (int i = 0; i < 4; ++i)

@@ -67,6 +67,7 @@
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4FusedWo.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillGridControl.h"
 #include "kernels/cuda/deepseek4/CUDANextNSplitProposal.h"
+#include "kernels/cuda/deepseek4/CUDANextNStepEntry.h"
 #include "loaders/DeepSeekV4ProjectionFP8Source.h"
 #include "collective/LocalTPContext.h"
 #include "collective/RankOrderedPeerPushOptIn.h"

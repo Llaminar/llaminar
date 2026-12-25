@@ -173,9 +173,9 @@ TEST_F(DeepSeekV4CUDAKernels, DSparkGreedyMarkovHeldRankReplay)
 
 /**
  * @return The logits that CUDADraftHeadPlane defines for one row, computed on the CPU with the same roundings: an exact integer dot per block of 32 values and one
- * fused chain over the blocks.
+ * fused chain over the blocks. With @p chains > 1 every chain takes an equal part of the blocks, and neighbours are added pairwise.
  */
-std::vector<float> draftHeadOracle(const std::vector<std::uint16_t> &weights, int columns, int width, const std::vector<float> &input)
+std::vector<float> draftHeadOracle(const std::vector<std::uint16_t> &weights, int columns, int width, const std::vector<float> &input, int chains = 1)
 {
     constexpr int block = 32;
     const int blocks = width / block;
@@ -207,16 +207,114 @@ std::vector<float> draftHeadOracle(const std::vector<std::uint16_t> &weights, in
             scale[b] = wanted > 0.f ? std::ldexp(std::ceil(mantissa * 2048.f) / 2048.f, exponent) : 0.f;
             roundRow(&values[b * block], scale[b] / 1024.f, &codes[b * block]);
         }
-        float sum = 0.f;
+        std::vector<float> sum(chains);
         for (int b = 0; b < blocks; ++b)
         {
             int dot = 0;
             for (int k = 0; k < block; ++k) dot += int(codes[b * block + k]) * int(row[b * block + k]);
-            sum = std::fma(static_cast<float>(dot), rowScale[b] * scale[b], sum);
+            float &chain = sum[b / (blocks / chains)];
+            chain = std::fma(static_cast<float>(dot), rowScale[b] * scale[b], chain);
         }
-        out[column] = sum;
+        for (; sum.size() > 1; sum.resize(sum.size() / 2))
+            for (std::size_t i = 0; i < sum.size() / 2; ++i) sum[i] = sum[2 * i] + sum[2 * i + 1];
+        out[column] = sum[0];
     }
     return out;
+}
+
+/**
+ * @test The step entry gives the trunk that a CPU computes from the same token, residuals and joint matrix, bit for bit, and the row list of the separate publisher.
+ *
+ * Step zero takes the anchor and the carried residual, step one the first proposal and the trunk of step zero, which it overwrites.
+ */
+TEST_F(DeepSeekV4CUDAKernels, NextNStepEntryReplay)
+{
+    using Program = llaminar2::deepseek4::CUDANextNStepEntryProgram;
+    using Plane = llaminar2::deepseek4::CUDADraftHeadPlane;
+    constexpr int hidden = 4096, hc = Program::kStreams, vocab = 512, frontier = 50;
+    constexpr float eps = 1e-6f;
+    int ordinal = -1;
+    CUDA_OK(cudaGetDevice(&ordinal));
+    const auto device = llaminar2::DeviceId::cuda(ordinal);
+    ASSERT_NE(llaminar2::getBackendFor(device), nullptr); // Admits the physical metadata that prepare() reads.
+    const auto half = [](float v) { return static_cast<std::uint16_t>(qat::bitsOf(v) >> 16); };
+    const auto words = [&](std::size_t n, unsigned seed, float scale) {
+        std::vector<std::uint16_t> out(n);
+        std::ranges::transform(randomVector(n, seed, scale), out.begin(), half);
+        return out;
+    };
+    const auto table = words(std::size_t(vocab) * hidden, 501, 1.f), matrix = words(std::size_t(hidden) * 2 * hidden, 502, 0.02f);
+    const auto carried = randomVector(std::size_t(hc) * hidden, 503, 3.f), embeddingGain = randomVector(hidden, 504), hiddenGain = randomVector(hidden, 505);
+    DeviceBuffer<std::uint16_t> embeddings(table.size()), joint(matrix.size());
+    DeviceBuffer<float> carry(carried.size()), gainE(hidden), gainH(hidden), trunk(carried.size());
+    DeviceBuffer<int> position(1), anchor(1), proposals(2), counts(2), tokens(1), positions(1), residuals(1);
+    DeviceBuffer<std::uint8_t> planeBytes(Plane::bytes(hidden, 2 * hidden)), exchange(Program::exchangeBytes());
+    upload(embeddings, table);
+    upload(joint, matrix);
+    upload(carry, carried);
+    upload(gainE, embeddingGain);
+    upload(gainH, hiddenGain);
+    upload(position, std::vector<int>{frontier});
+    upload(anchor, std::vector<int>{77});
+    upload(proposals, std::vector<int>{vocab - 1, -1});
+    upload(trunk, std::vector<float>(trunk.count, -77.25f));
+    const auto plane = Plane::encode(joint.data, 0, hidden, 2 * hidden, {reinterpret_cast<std::byte *>(planeBytes.data), planeBytes.count}, stream_);
+    // Normalized and scaled as the kernel does it: 256 chains of 16 values, pairs of lanes, then the eight warps in order.
+    const auto normalized = [&](const float *x, const std::vector<float> &gain) {
+        float all = 0.f;
+        for (int warp = 0; warp < 8; ++warp)
+        {
+            std::array<float, 32> lane{};
+            for (int l = 0; l < 32; ++l)
+                for (int i = 0; i < hidden / 256; ++i) lane[l] = std::fma(x[i * 256 + warp * 32 + l], x[i * 256 + warp * 32 + l], lane[l]);
+            for (int stride = 16; stride > 0; stride >>= 1)
+                for (int l = 0; l < stride; ++l) lane[l] += lane[l + stride];
+            all += lane[0];
+        }
+        const float inverse = 1.f / std::sqrt(all / float(hidden) + eps);
+        std::vector<float> out(hidden);
+        for (int d = 0; d < hidden; ++d) out[d] = x[d] * inverse * gain[d];
+        return out;
+    };
+    auto before = carried;
+    for (const int step : {0, 1})
+    {
+        SCOPED_TRACE(step);
+        const int token = step ? vocab - 1 : 77;
+        const auto program = Program::prepare(device, {.source = {.frontier = position.data, .anchor = anchor.data, .proposals = proposals.data, .step = step, .contextLimit = 1000, .vocab = vocab},
+            .join = {.rows = {counts.data, tokens.data, positions.data, residuals.data}, .capacity = 1, .hidden = hidden, .hc = hc, .vocab = vocab, .normEps = eps,
+                .embeddingSource = embeddings.data, .sourceType = llaminar2::TensorType::BF16, .packedLayout = {}, .tables = {}, .leading = carry.data, .residuals = trunk.data,
+                .embeddingGain = gainE.data, .hiddenGain = gainH.data},
+            .joint = plane, .exchange = {reinterpret_cast<std::byte *>(exchange.data), exchange.count}, .output = trunk.data}, 7u);
+        llaminar2::CUDAGraphCapture graph(stream_, ordinal);
+        ASSERT_TRUE(graph.beginCapture());
+        program.record(stream_, 7u);
+        ASSERT_TRUE(graph.endCapture());
+        ASSERT_EQ(graph.computeNodeCount(), 1u);
+        ASSERT_TRUE(graph.instantiate());
+        ASSERT_TRUE(graph.launch());
+        const auto got = download(trunk);
+        std::vector<float> values(hidden);
+        for (int d = 0; d < hidden; ++d) values[d] = std::bit_cast<float>(static_cast<std::uint32_t>(table[std::size_t(token) * hidden + d]) << 16);
+        const auto embedded = normalized(values.data(), embeddingGain);
+        for (int stream = 0; stream < hc; ++stream)
+        {
+            auto input = embedded;
+            const auto residual = normalized(before.data() + std::ptrdiff_t(stream) * hidden, hiddenGain);
+            input.insert(input.end(), residual.begin(), residual.end());
+            const auto expected = draftHeadOracle(matrix, hidden, 2 * hidden, input, 8);
+            int wrong = 0;
+            float apart = 0.f;
+            for (int d = 0; d < hidden; ++d)
+                if (const float value = got[std::size_t(stream) * hidden + d]; qat::bitsOf(value) != qat::bitsOf(expected[d])) ++wrong, apart = std::max(apart, std::abs(value - expected[d]));
+            EXPECT_EQ(wrong, 0) << "stream " << stream << ", at most " << apart << " apart";
+        }
+        EXPECT_EQ(download(tokens), std::vector<int>{token});
+        EXPECT_EQ(download(positions), std::vector<int>{frontier - 1 + step});
+        EXPECT_EQ(download(residuals), std::vector<int>{step ? 0 : -1});
+        EXPECT_EQ(download(counts), (std::vector<int>{1, hc}));
+        before = got;
+    }
 }
 
 /**
