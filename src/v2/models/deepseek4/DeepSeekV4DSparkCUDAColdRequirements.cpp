@@ -84,7 +84,7 @@ std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements> DeepSeekV4DSparkCUDA
     // ordinary graph storage, not additional DSpark roots.
     constexpr std::array ordinaryScratch{BufferId::MOE_EXPERT_INDICES, BufferId::MOE_EXPERT_WEIGHTS,
         BufferId::MOE_COMBINED_OUTPUT, BufferId::MOE_SHARED_EXPERT_OUTPUT};
-    auto verifierRoots = DeepSeekV4Graph::declareCUDAExactVerifierActivations(model, verifier, heads);
+    auto verifierRoots = DeepSeekV4Graph::declareCUDAExactVerifierActivations(model, verifier, heads, members);
     std::erase_if(verifierRoots, [&](const GraphArenaStorageEntry &entry) {
         return std::ranges::find(ordinaryScratch, entry.id) != ordinaryScratch.end();
     });

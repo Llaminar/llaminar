@@ -252,6 +252,12 @@ namespace llaminar2
 
         /// Enable column-parallel LM head projection (weights sharded by vocab)
         bool lm_head_column_parallel = false;
+        /**
+         * @brief A grouped verifier projects its own vocabulary shard and gathers the rest, although its other dense weights are whole.
+         *
+         * Set by the model that builds the verifier, together with a local logits bank. Requires the native local gather.
+         */
+        bool verifier_head_column_parallel = false;
 
         // =================================================================
         // Attention TP Parameters (Phase 3: Column-Parallel QKV)
