@@ -47,7 +47,8 @@ public:
 
     /** @brief Quote the scratch of the joint projection of one proposal in the format of its file. */
     [[nodiscard]] static WorkspaceRequirements quoteJointWorkspace(const DeepSeekV4DrafterManifest &manifest, DeviceId device);
-
+    /** @brief Quote the eight-bit copy of the largest own share of the vocabulary head. Empty when the participants do not split a BF16 head. */
+    [[nodiscard]] static WorkspaceRequirements quoteSplitHeadWorkspace(const DeepSeekV4DrafterManifest &manifest, int participants);
     /** @brief Quote the serial scratch of the counted append for one prefill bucket or verifier width. */
     [[nodiscard]] static WorkspaceRequirements quoteContextWorkspace(const DeepSeekV4DrafterManifest &manifest, DeviceId device);
 

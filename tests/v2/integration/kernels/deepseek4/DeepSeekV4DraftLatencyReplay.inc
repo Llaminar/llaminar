@@ -172,7 +172,58 @@ TEST_F(DeepSeekV4CUDAKernels, DSparkGreedyMarkovHeldRankReplay)
 }
 
 /**
- * @test Each half of the split NextN head gives the logits, winner, masses and confidence of the whole head, bit for bit.
+ * @return The logits that CUDADraftHeadPlane defines for one row, computed on the CPU with the same roundings, chains and folds: 32 lanes with one half block of
+ * every packet of 512 values each, exact integer dots, then a tree over the lanes.
+ */
+std::vector<float> draftHeadOracle(const std::vector<std::uint16_t> &weights, int columns, int width, const std::vector<float> &input)
+{
+    constexpr int block = 32;
+    const int blocks = width / block;
+    const auto roundRow = [&](const float *x, float unit, std::int8_t *to) {
+        for (int k = 0; k < block; ++k) to[k] = static_cast<std::int8_t>(unit > 0.f ? std::nearbyint(x[k] / unit) : 0.f);
+    };
+    const auto top = [&](const float *x) {
+        float m = 0.f;
+        for (int k = 0; k < block; ++k) m = std::max(m, std::abs(x[k]));
+        return m;
+    };
+    std::vector<std::int8_t> row(width), codes(width);
+    std::vector<float> rowScale(blocks), scale(blocks), values(width), out(columns);
+    for (int b = 0; b < blocks; ++b)
+    {
+        const float unit = top(&input[b * block]) / 127.f;
+        roundRow(&input[b * block], unit, &row[b * block]);
+        rowScale[b] = unit / 1024.f;
+    }
+    for (int column = 0; column < columns; ++column)
+    {
+        for (int k = 0; k < width; ++k) values[k] = std::bit_cast<float>(static_cast<std::uint32_t>(weights[std::size_t(column) * width + k]) << 16);
+        for (int b = 0; b < blocks; ++b)
+        {
+            const float wanted = top(&values[b * block]) / 127.f * 1024.f;
+            // The next binary16 number that is not smaller; the test uses normal numbers only.
+            int exponent = 0;
+            const float mantissa = std::frexp(wanted, &exponent);
+            scale[b] = wanted > 0.f ? std::ldexp(std::ceil(mantissa * 2048.f) / 2048.f, exponent) : 0.f;
+            roundRow(&values[b * block], scale[b] / 1024.f, &codes[b * block]);
+        }
+        std::array<float, 32> lane{};
+        for (int l = 0; l < 32; ++l)
+            for (int q = 0; q < width / 512; ++q)
+            {
+                int dot = 0;
+                for (int k = 0; k < 16; ++k) dot += int(codes[q * 512 + l * 16 + k]) * int(row[q * 512 + l * 16 + k]);
+                lane[l] = std::fma(static_cast<float>(dot), rowScale[q * 16 + l / 2] * scale[q * 16 + l / 2], lane[l]);
+            }
+        for (int stride = 16; stride > 0; stride >>= 1)
+            for (int l = 0; l < stride; ++l) lane[l] += lane[l + stride];
+        out[column] = lane[0];
+    }
+    return out;
+}
+
+/**
+ * @test Each half of the split NextN head gives the logits of the eight-bit copy bit for bit as the CPU computes them, and the winner, masses and confidence of the whole row.
  *
  * The other card is scripted: its best token and its masses come from the whole head. The best token lies in either half, or in both with equal logits,
  * where the lower identifier wins. Token ranges of the other card must stay untouched.
@@ -191,6 +242,7 @@ TEST_F(DeepSeekV4CUDAKernels, NextNSplitProposalReplay)
         confidence(2), wholeConfidence(2), blockValues(Program::kMaxBlocks);
     DeviceBuffer<std::uint16_t> matrix(std::size_t(vocab) * width);
     DeviceBuffer<int> winner(1), wholeWinner(1), support(2), wholeSupport(2), proposals(2), wholeProposals(2), blockIds(Program::kMaxBlocks);
+    DeviceBuffer<std::uint8_t> planeBytes(llaminar2::deepseek4::CUDADraftHeadPlane::bytes(vocab, width));
     DeviceBuffer<const float *> a(1), b(1);
     DeviceBuffer<float *> c(1);
     const auto input = randomVector(width, 301), noise = randomVector(matrix.count, 302, 0.02f);
@@ -208,7 +260,18 @@ TEST_F(DeepSeekV4CUDAKernels, NextNSplitProposalReplay)
         float *y[]{whole.data};
         ASSERT_TRUE(cudaFp32_stage_batched_projection_pointers(a.data, b.data, c.data, x, w, y, 1, ordinal, stream_));
         ASSERT_TRUE(cudaFp32x16_tiny_batched_projection(a.data, b.data, c.data, 1, vocab, width, 1, 1, ordinal, stream_, nullptr, nullptr));
-        const auto all = download(whole);
+        const auto exact = download(whole);
+        const auto all = draftHeadOracle(words, vocab, width, input);
+        float largest = 0.f, worst = 0.f;
+        for (int i = 0; i < vocab; ++i)
+        {
+            largest = std::max(largest, std::abs(exact[i]));
+            worst = std::max(worst, std::abs(exact[i] - all[i]));
+        }
+        std::printf("NEXTN_DRAFT_HEAD largest=%.3f worst_error=%.5f\n", largest, worst);
+        EXPECT_LT(worst, 0.01f * largest);
+        EXPECT_EQ(std::max_element(exact.begin(), exact.end()) - exact.begin(), std::max_element(all.begin(), all.end()) - all.begin());
+        upload(whole, all);
         const auto bestOf = [&](int from, int to) { return static_cast<int>(std::max_element(all.begin() + from, all.begin() + to) - all.begin()); };
         const int token = bestOf(0, vocab);
         ASSERT_EQ(token, best.front());
@@ -235,9 +298,14 @@ TEST_F(DeepSeekV4CUDAKernels, NextNSplitProposalReplay)
             peer.deliverNext(rest);
             for (auto *f : {&logits, &top, &partials, &probability, &confidence}) upload(*f, std::vector<float>(f->count, poison));
             for (auto *i : {&winner, &support, &proposals}) upload(*i, std::vector<int>(i->count, -5));
+            const auto [ownFirst, ownCount] = Program::ownColumns(vocab, rank, 2);
+            ASSERT_EQ(ownFirst, first);
+            ASSERT_EQ(ownFirst + ownCount, end);
+            const auto plane = llaminar2::deepseek4::CUDADraftHeadPlane::encode(matrix.data, ownFirst, ownCount, width,
+                {reinterpret_cast<std::byte *>(planeBytes.data), planeBytes.count}, stream_);
             const auto program = Program::prepare(device, {.proposal = {.step = step, .vocab = vocab, .supportStride = 1, .logits = logits.data, .winner = winner.data,
                     .winnerLogit = top.data, .partials = partials.data, .support = support.data, .proposals = proposals.data, .probability = probability.data,
-                    .confidence = confidence.data}, .hidden = hidden.data, .weights = matrix.data, .width = width, .logits = logits.data, .winner = winner.data,
+                    .confidence = confidence.data}, .hidden = hidden.data, .head = plane, .logits = logits.data, .winner = winner.data,
                 .winnerLogit = top.data, .blockValues = blockValues.data, .blockIds = blockIds.data, .peer = peer.binding()}, 7u);
             llaminar2::CUDAGraphCapture graph(stream_, ordinal);
             ASSERT_TRUE(graph.beginCapture());

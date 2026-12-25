@@ -82,6 +82,7 @@ constexpr auto kQuant = GemmWorkspaceBuffers::QUANT_A;
 constexpr auto kScales = GemmWorkspaceBuffers::SCALES_A_BLOCKWISE;
 constexpr auto kPartials = GemmWorkspaceBuffers::CUDA_NATIVE_QUANTISED_PREFILL_CANONICAL_KPART_PARTIALS;
 constexpr char kLatent[] = "nextn.context.kv_rows";
+constexpr char kHeadPlane[] = "nextn.split_head.eight_bit_columns";
 
 /** @brief Physical scratch of one counted append; the same quote serves admission and capture. */
 struct ContextFootprint
@@ -217,8 +218,8 @@ public:
         require(ctx && ctx->deviceId() == device() && reinterpret_cast<std::uintptr_t>(stream) > 2u && !isGraphCaptureActive() &&
             (!stream_ || stream_ == stream), "capture lost its stream or participant");
         storage_.seal();
-        prepare();
         stream_ = stream;
+        prepare();
         return true;
     }
     bool execute(IDeviceContext *ctx) override
@@ -259,6 +260,8 @@ public:
 
 protected:
     /** @brief Extra cold sealing of a derived stage. */
+    /** @return The stream of this capture, known before prepare() runs. */
+    void *stream() const { return stream_; }
     virtual void prepare() {}
     StageDumpInfo buildDumpInfoImpl() const override { return {}; }
     const std::shared_ptr<const DeepSeekV4PreparedDrafter> owner_;
@@ -381,43 +384,69 @@ CUDANextNRows rowViews(const TensorBase &words, std::int32_t *positions, int win
 #endif
 } // namespace
 
-/** @brief Head and proposal of one step of a split drafter. Every participant projects its own token ranges, see CUDANextNSplitProposal.h. */
-class SplitProposalStage final : public RecordedStage
+/**
+ * @brief Head and proposal of one step of a split drafter. Every participant projects its own token ranges, see CUDANextNSplitProposal.h.
+ * The eight-bit copy of these ranges is workspace shared by all steps. Every step writes it before the capture, always with the same bytes.
+ */
+class SplitProposalStage final : public RecordedStage, public IWorkspaceConsumer
 {
     struct Native
     {
+        std::shared_ptr<const WorkspaceBufferLease> plane;
         std::optional<CUDANextNSplitProposalProgram> program;
     };
 
 public:
     /** @param head Prepared vocabulary matrix of the target. @p owner keeps its store alive. */
-    SplitProposalStage(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, Sealed operands, const ITensorGemm &head, CUDANextNSplitProposalBinding binding,
+    SplitProposalStage(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, Sealed operands, const ITensorGemm &head, const void *weights, CUDANextNSplitProposalBinding binding,
         InlineSum sum)
-        : SplitProposalStage(std::move(owner), std::move(operands), head, binding, std::move(sum), std::make_shared<Native>()) {}
+        : SplitProposalStage(std::move(owner), std::move(operands), head, weights, binding, std::move(sum), std::make_shared<Native>()) {}
 
     std::uint64_t graphCaptureVariantSignature() const override
     {
-        return (RecordedStage::graphCaptureVariantSignature() ^ reinterpret_cast<std::uintptr_t>(binding_.peer.endpoints)) * 1099511628211ULL | 1u;
+        auto h = RecordedStage::graphCaptureVariantSignature();
+        for (const auto address : {reinterpret_cast<std::uintptr_t>(binding_.peer.endpoints), reinterpret_cast<std::uintptr_t>(binding_.head.codes)}) h = (h ^ address) * 1099511628211ULL;
+        return h | 1u;
     }
+    WorkspaceRequirements getWorkspaceRequirements(int, int, int) const override
+    {
+        return NextNCUDAGraph::quoteSplitHeadWorkspace(owner_->manifest(), sum_.participants());
+    }
+    void bindWorkspace(DeviceWorkspaceManager *workspace) override
+    {
+        require(!native_->program || workspace_ == workspace, "split head cannot replace its captured workspace");
+        require(!workspace || workspace->device() == device(), "split head workspace belongs to another device");
+        workspace_ = workspace;
+    }
+    DeviceWorkspaceManager *getWorkspace() const override { return workspace_; }
+    bool hasWorkspace() const override { return workspace_ != nullptr; }
 
 protected:
     void prepare() override
     {
         ContiguousFloatingPointWeightDescriptor now{};
-        require(head_.exportContiguousFloatingPointWeights(now) && now.data == binding_.weights, "split head lost its prepared matrix");
+        require(head_.exportContiguousFloatingPointWeights(now) && now.data == weights_, "split head lost its prepared matrix");
         if (native_->program) return sum_.verify(device(), binding_.peer);
+        require(workspace_ && workspace_->id() && workspace_->isAllocated(), "split head has no materialized workspace");
         binding_.peer = sum_.bind(device());
+        const auto [first, columns] = CUDANextNSplitProposalProgram::ownColumns(now.n, binding_.peer.rank, binding_.peer.layout.participants);
+        const auto bytes = CUDADraftHeadPlane::bytes(columns, now.k);
+        native_->plane = workspace_->retainBuffer(kHeadPlane, 0, bytes);
+        binding_.head = CUDADraftHeadPlane::encode(static_cast<const std::uint16_t *>(weights_), first, columns, now.k,
+            {static_cast<std::byte *>(native_->plane->data()), bytes}, stream());
         native_->program.emplace(CUDANextNSplitProposalProgram::prepare(device(), binding_, kGeneration));
     }
 
 private:
     static constexpr std::uint64_t kGeneration = 1; ///< The operands never move: PreparedStorageSeal checks their addresses.
-    SplitProposalStage(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, Sealed operands, const ITensorGemm &head, CUDANextNSplitProposalBinding binding,
+    SplitProposalStage(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, Sealed operands, const ITensorGemm &head, const void *weights, CUDANextNSplitProposalBinding binding,
         InlineSum sum, std::shared_ptr<Native> native)
         : RecordedStage(std::move(owner), "nextn_cuda_split_proposal", std::move(operands), [native](void *stream) { native->program->record(stream, kGeneration); }),
-          head_(head), binding_(binding), sum_(std::move(sum)), native_(std::move(native)) {}
+          head_(head), weights_(weights), binding_(binding), sum_(std::move(sum)), native_(std::move(native)) {}
     const ITensorGemm &head_;
+    const void *const weights_; ///< The BF16 matrix that the copy was made from.
     CUDANextNSplitProposalBinding binding_;
+    DeviceWorkspaceManager *workspace_ = nullptr;
     const InlineSum sum_;
     const std::shared_ptr<Native> native_;
 };
@@ -472,6 +501,22 @@ WorkspaceRequirements NextNCUDAGraph::quoteJointWorkspace(const DeepSeekV4Drafte
     (void)m; (void)device;
     throw std::invalid_argument("DeepSeek-V4 NextN CUDA graph needs a CUDA build");
 #endif
+}
+
+WorkspaceRequirements NextNCUDAGraph::quoteSplitHeadWorkspace(const DeepSeekV4DrafterManifest &m, int participants)
+{
+    WorkspaceRequirements out;
+#ifdef HAVE_CUDA
+    const int vocab = m.block().vocab, width = m.hidden();
+    if (participants < 2 || ggufToTensorType(m.global(G::TargetOutput).tensor.type) != TensorType::BF16 || !CUDANextNSplitProposalProgram::admits(vocab, width, participants))
+        return out;
+    int most = 0;
+    for (int rank = 0; rank < participants; ++rank) most = std::max(most, CUDANextNSplitProposalProgram::ownColumns(vocab, rank, participants).second);
+    out.buffers.emplace_back(kHeadPlane, CUDADraftHeadPlane::bytes(most, width), 256u, true, WorkspaceExecutionRegime::Any, WorkspaceContentLifetime::SerialGraphFamily);
+#else
+    (void)m; (void)participants;
+#endif
+    return out;
 }
 
 WorkspaceRequirements NextNCUDAGraph::quoteContextWorkspace(const DeepSeekV4DrafterManifest &m, DeviceId device)
@@ -699,8 +744,7 @@ ComputeGraph NextNCUDAGraph::buildProposals(std::shared_ptr<const DeepSeekV4Prep
                         .addOutput(B::DSPARK_TOPK_IDS, "INT32").addOutput(B::DSPARK_TOPK_VALS, "FP32").addInOut(B::DSPARK_SUPPORT, "INT32")
                         .addInOut(B::DSPARK_PROPOSALS, "INT32").addInOut(B::DSPARK_PROBABILITY, "FP32").addInOut(B::DSPARK_CONFIDENCE, "FP32"),
                     .identity = {static_cast<std::uint64_t>(step), reinterpret_cast<std::uintptr_t>(headWeights.data)}}, *headKernel,
-                CUDANextNSplitProposalBinding{.proposal = proposal, .hidden = cells<const float>(*normalized),
-                    .weights = static_cast<const std::uint16_t *>(headWeights.data), .width = headWeights.k, .logits = cells<float>(*logits), .winner = ids,
+                headWeights.data, CUDANextNSplitProposalBinding{.proposal = proposal, .hidden = cells<const float>(*normalized), .head = {}, .logits = cells<float>(*logits), .winner = ids,
                     .winnerLogit = values, .blockValues = values + 2 + proposal.partialCount(), .blockIds = ids + 2, .peer = {}},
                 InlineSum::between(*split.communicator, split.participant)));
             continue;
