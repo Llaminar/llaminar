@@ -422,7 +422,7 @@ struct SparseAttentionArgs
     const float *chunkKV = nullptr;          ///< [rows, headDim] QAT kv of this chunk.
     const std::uint8_t *rawRing = nullptr;   ///< [window, entryBytes] packed earlier positions.
     const std::uint8_t *pool = nullptr;      ///< [poolRows, entryBytes] packed compressed kv (None: null).
-    const std::int32_t *selected = nullptr;  ///< [rows, topK] for Selected.
+    const std::int32_t *selected = nullptr;  ///< [rows, topK] for Selected. A negative slot holds no block and may stand anywhere.
     const float *sinks = nullptr;            ///< [heads] attention sink logits.
     float *output = nullptr;                 ///< [rows, heads, headDim] de-rotated output.
     /**

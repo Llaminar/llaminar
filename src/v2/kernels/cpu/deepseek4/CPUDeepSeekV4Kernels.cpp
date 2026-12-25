@@ -29,6 +29,7 @@
 #include <cstddef>
 #include <cstring>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -100,6 +101,33 @@ int workerCount()
 {
     rotateTail(output, dim, rope, position, true);
 }
+
+/**
+ * @brief The pool blocks that one row selected, in slot order.
+ * @details A negative slot holds no block and may stand anywhere in the row. The indexers leave them only at the end, so the
+ * ids are read in place; only a row with a block behind an empty slot gets a packed copy.
+ */
+class SelectedBlocks
+{
+public:
+    SelectedBlocks() = default;
+    SelectedBlocks(const std::int32_t *slots, int topK) : slots_(slots)
+    {
+        const auto *const end = slots + topK;
+        const auto *const empty = std::find_if(slots, end, [](std::int32_t id) { return id < 0; });
+        count_ = static_cast<int>(empty - slots);
+        if (std::all_of(empty, end, [](std::int32_t id) { return id < 0; })) return;
+        std::copy_if(slots, end, std::back_inserter(packed_), [](std::int32_t id) { return id >= 0; });
+        count_ = static_cast<int>(packed_.size());
+    }
+    int count() const { return count_; }
+    std::int32_t operator[](int i) const { return packed_.empty() ? slots_[i] : packed_[static_cast<std::size_t>(i)]; }
+
+private:
+    const std::int32_t *slots_ = nullptr;
+    int count_ = 0;
+    std::vector<std::int32_t> packed_;
+};
 
 /**
  * @brief Attend with every head of @p rows rows, several heads of one row per task.
@@ -515,13 +543,14 @@ public:
             // directions); span keys are in this chunk (spans never straddle).
             const auto span = imageSpanExtent(a.tokens, rows, row, a.imageIds);
             const int first = std::max(0, position - std::max(a.window - 1, span.left)), raw = position + span.right + 1 - first;
-            const std::int32_t *chosen = a.access == CompressedAccess::Selected ? a.selected + static_cast<std::size_t>(row) * a.topK : nullptr;
-            const int pooled = chosen ? static_cast<int>(std::find(chosen, chosen + a.topK, -1) - chosen)
+            const bool select = a.access == CompressedAccess::Selected;
+            const auto chosen = select ? SelectedBlocks(a.selected + static_cast<std::size_t>(row) * a.topK, a.topK) : SelectedBlocks();
+            const int pooled = select ? chosen.count()
                 : a.access == CompressedAccess::All ? (position + 1) / a.ratio : 0;
-            return std::pair{raw + pooled, [&a, isa, dim, entryBytes, start, first, raw, chosen](int i, float *buffer) -> const float * {
+            return std::pair{raw + pooled, [&a, isa, dim, entryBytes, start, first, raw, select, chosen](int i, float *buffer) -> const float * {
                 if (i < raw && first + i >= start) return a.chunkKV + static_cast<std::size_t>(first + i - start) * dim;
                 const auto *entry = i < raw ? a.rawRing + static_cast<std::size_t>((first + i) % a.window) * entryBytes
-                                            : a.pool + static_cast<std::size_t>(chosen ? chosen[i - raw] : i - raw) * entryBytes;
+                                            : a.pool + static_cast<std::size_t>(select ? chosen[i - raw] : i - raw) * entryBytes;
                 cpu_keys::decode(isa, a.format, entry, buffer);
                 return buffer;
             }};

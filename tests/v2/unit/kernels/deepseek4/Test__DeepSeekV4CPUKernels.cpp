@@ -607,6 +607,36 @@ TEST(DeepSeekV4CPUKernels, SparseAttentionChunkingMatchesDecode)
     }
 }
 
+/** @test An empty selection slot holds no block, wherever it stands: blocks behind it count, in slot order. */
+TEST(DeepSeekV4CPUKernels, SparseAttentionReadsBlocksBehindEmptySlots)
+{
+    constexpr int heads = 3, dim = 128, window = 4, blocks = 6, topK = 5, position = 4 * blocks;
+    const PackedKVEntryFormat format{dim, 64};
+    const RopePolicy rope = RopePolicy::make(64, 10000.0f, 0, 1.0f, 32.0f, 1.0f);
+    const auto q = randomVector(heads * dim, 60), values = randomVector(blocks * dim, 61), history = randomVector(window * dim, 63);
+    auto kv = randomVector(dim, 62);
+    qat::apply(ActivationQuant::FP8NopeBF16Rope, kv.data(), dim, 64);
+    const auto bytes = static_cast<std::size_t>(format.entryBytes());
+    std::vector<std::uint8_t> pool(blocks * bytes), ring(window * bytes);
+    for (int b = 0; b < blocks; ++b) qat::packKVEntry(format, &values[b * dim], &pool[b * bytes]);
+    for (int p = 0; p < window; ++p) qat::packKVEntry(format, &history[p * dim], &ring[p * bytes]);
+    const std::vector<float> sinks{0.3f, -0.4f, 0.1f};
+    const auto k = kernels();
+    const auto run = [&](const std::vector<std::int32_t> &selected, CompressedAccess access = CompressedAccess::Selected) {
+        const std::int32_t at = position;
+        std::vector<float> out(q.size());
+        k->sparseAttention({{1, nullptr}, heads, format, window, 4, topK, access, 1.0f / std::sqrt(float(dim)), rope,
+                            &at, q.data(), kv.data(), ring.data(), pool.data(), selected.data(), sinks.data(), out.data()}, nullptr);
+        return out;
+    };
+    const auto packed = run({4, 1, 3, -1, -1});
+    EXPECT_NE(packed, run({4, 1, -1, -1, -1})) << "the last block must matter";
+    for (const auto &selected : std::vector<std::vector<std::int32_t>>{{4, 1, -1, 3, -1}, {-1, 4, 1, -1, 3}, {-1, -1, 4, 1, 3}})
+        EXPECT_EQ(run(selected), packed);
+    const std::vector<std::int32_t> none(topK, -1);
+    EXPECT_EQ(run(none), run(none, CompressedAccess::None));
+}
+
 TEST(DeepSeekV4CPUKernels, ImageSpanExtentFollowsGetImageVisible)
 {
     // vLLM ids: base + {START 0, PAD 1, IMAGE 2, NEWLINE 3, END 4}.
