@@ -6,27 +6,28 @@ support: [`DEEPSEEK_V4.md`](DEEPSEEK_V4.md). Numerical evidence: [`DEEPSEEK_V4_A
 ## Current target
 
 The [independent cold 32K roofline](DEEPSEEK_V4_ROOFLINE.md) requires **≤482.027 ms**
-at 90%. **Current: 1,809.5 ms, 23.97% of burst and 31.19% of sustained rates** (Dec 25, core
-`e5e17b96fe20`, code `c9c220acb`; mean of two exclusive services, 1,806.4 / 1,812.6 ms).
-Stripe227 took 2,000.0 ms. The last step moved the two window-only layers from the scalar
-FP32 reader to the transposed tensor-core reader:
+at 90%. **Current: 1,786.3 ms, 24.29% of burst and 31.6% of sustained rates** (Dec 25, core
+`e651133a4068`, code `30ceb4d49`). The last step moved the attention sum into the two kernels: Wo-b
+stores each finished tile on both GPUs and the post kernel adds the halves.
 
-| Exclusive Release, two services each | Before | After |
+| Exclusive Release, two rounds, four services each | Before | After |
 |---|---:|---:|
-| Engine prefill | 1,835.9 ms | 1,809.5 ms |
-| TTFT | 1,864.8 ms | 1,839.0 ms |
-| Ordinary decode per token | 4.608 ms | 4.607 ms |
+| Engine prefill | 1,808.3 ms (1,802.1–1,815.0) | 1,786.3 ms (1,783.8–1,788.2) |
+| TTFT | 1,835.2 ms | 1,813.9 ms |
+| Ordinary decode per token | 4.597 ms | 4.592 ms |
 
-The sums associate differently, so output bits change. One pass of the frozen 1,152-answer
-panel scored 469 (earlier baseline 469; vLLM 475/467/477): difference −0.347 points, one-sided
-95% lower bound −1.360 above the −2.0 margin; 919 texts equal the baseline's. Not superiority,
-and not a test of mixed CPU/GPU service. The prefix identity advanced to v3 after that run;
-it changes keys only. `CountedTransposedWindowReplay` checks the reader against an FP64 host
-reference (relative error 0.0019, limit 0.01).
+Bits are unchanged: 19 of 19 replies are equal; `InlineBankSumReplay` compares two GPUs with a host sum
+at seven row counts. No memory is added. The first layer, FFN sums and every topology other than two
+CUDA participants with direct peer push keep the collective. Not yet run on mixed CPU/GPU.
 
-Largest phases of the pre-attention grid before this step, one instrumented run, ms per prefill:
-sparse attention 279, Wo 217, query and index heads 143, normalized projections 112, HC write,
-mixer and read 110, shortlist scoring 84.
+The step before moved the window-only layers to the transposed tensor-core reader. Its bits differ: one
+pass of the frozen 1,152-answer panel scored 469 (earlier baseline 469; vLLM 475/467/477), difference
+−0.347 points, one-sided 95% lower bound −1.360 above the −2.0 margin. Not superiority. The prefix
+identity became v3 afterwards.
+
+Previous build, one instrumented run, ms: sparse attention 251, Wo 217, query and
+index heads 142, normalized projections 111, HC 110, shortlist 83, post kernels 700–715, pauses between
+kernels 127–148.
 
 ## Historical vLLM comparison
 
