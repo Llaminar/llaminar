@@ -2,7 +2,7 @@
  * @file DeepSeekV4DraftLatencyReplay.inc
  * @brief The draft mixer with one warp per output, and the Markov bias with its operands held, against host arithmetic.
  *
- * Included after DeepSeekV4DSparkGreedyMarkovReplay.inc in Test__DeepSeekV4CUDAKernels.cpp.
+ * Included after DeepSeekV4DSparkGreedyMarkovReplay.inc in Test__DeepSeekV4CUDAKernels.cpp. Also the split vocabulary head of NextN.
  */
 
 /**
@@ -167,6 +167,101 @@ TEST_F(DeepSeekV4CUDAKernels, DSparkGreedyMarkovHeldRankReplay)
             const auto gotLogits = download(logits), gotBias = download(bias);
             EXPECT_EQ(std::memcmp(gotLogits.data(), expected.data(), expected.size() * sizeof(float)), 0);
             EXPECT_EQ(std::memcmp(gotBias.data(), lastBias.data(), lastBias.size() * sizeof(float)), 0);
+        }
+    }
+}
+
+/**
+ * @test Each half of the split NextN head gives the logits, winner, masses and confidence of the whole head, bit for bit.
+ *
+ * The other card is scripted: its best token and its masses come from the whole head. The best token lies in either half, or in both with equal logits,
+ * where the lower identifier wins. Token ranges of the other card must stay untouched.
+ */
+TEST_F(DeepSeekV4CUDAKernels, NextNSplitProposalReplay)
+{
+    using Program = CUDANextNSplitProposalProgram;
+    constexpr int vocab = 10001, width = 4096, step = 1, ranges = CUDANextNProposal{.vocab = vocab}.partialCount(), columns = CUDANextNProposal::kColumnsPerPartial;
+    static_assert(ranges == 5 && Program::firstRange(ranges, 1, 2) == 2);
+    constexpr float poison = -77.25f;
+    int ordinal = -1;
+    CUDA_OK(cudaGetDevice(&ordinal));
+    const auto device = llaminar2::DeviceId::cuda(ordinal);
+    ASSERT_NE(llaminar2::getBackendFor(device), nullptr); // Admits the physical metadata that prepare() reads.
+    DeviceBuffer<float> hidden(width), logits(vocab), whole(vocab), top(1), wholeTop(1), partials(ranges), wholePartials(ranges), probability(2), wholeProbability(2),
+        confidence(2), wholeConfidence(2), blockValues(Program::kMaxBlocks);
+    DeviceBuffer<std::uint16_t> matrix(std::size_t(vocab) * width);
+    DeviceBuffer<int> winner(1), wholeWinner(1), support(2), wholeSupport(2), proposals(2), wholeProposals(2), blockIds(Program::kMaxBlocks);
+    DeviceBuffer<const float *> a(1), b(1);
+    DeviceBuffer<float *> c(1);
+    const auto input = randomVector(width, 301), noise = randomVector(matrix.count, 302, 0.02f);
+    upload(hidden, input);
+    const auto half = [](float v) { return static_cast<std::uint16_t>(qat::bitsOf(v) >> 16); };
+    for (const auto &best : {std::vector<int>{100}, std::vector<int>{9000}, std::vector<int>{vocab - 1}, std::vector<int>{4095, 4096}})
+    {
+        SCOPED_TRACE(best.front());
+        std::vector<std::uint16_t> words(matrix.count);
+        for (std::size_t i = 0; i < words.size(); ++i) words[i] = half(noise[i]);
+        for (const int column : best)
+            for (int k = 0; k < width; ++k) words[std::size_t(column) * width + k] = half(0.003f * input[k]);
+        upload(matrix, words);
+        const float *x[]{hidden.data}, *w[]{reinterpret_cast<const float *>(matrix.data)};
+        float *y[]{whole.data};
+        ASSERT_TRUE(cudaFp32_stage_batched_projection_pointers(a.data, b.data, c.data, x, w, y, 1, ordinal, stream_));
+        ASSERT_TRUE(cudaFp32x16_tiny_batched_projection(a.data, b.data, c.data, 1, vocab, width, 1, 1, ordinal, stream_, nullptr, nullptr));
+        const auto all = download(whole);
+        const auto bestOf = [&](int from, int to) { return static_cast<int>(std::max_element(all.begin() + from, all.begin() + to) - all.begin()); };
+        const int token = bestOf(0, vocab);
+        ASSERT_EQ(token, best.front());
+        upload(wholeWinner, std::vector<int>{token});
+        upload(wholeTop, std::vector<float>{all[token]});
+        for (auto *f : {&wholeProbability, &wholeConfidence}) upload(*f, std::vector<float>(2, poison));
+        for (auto *i : {&wholeSupport, &wholeProposals}) upload(*i, std::vector<int>(2, -5));
+        recordCUDANextNProposal({.step = step, .vocab = vocab, .supportStride = 1, .logits = whole.data, .winner = wholeWinner.data, .winnerLogit = wholeTop.data,
+            .partials = wholePartials.data, .support = wholeSupport.data, .proposals = wholeProposals.data, .probability = wholeProbability.data,
+            .confidence = wholeConfidence.data}, stream_);
+        const auto masses = download(wholePartials);
+        for (const int rank : {0, 1})
+        {
+            SCOPED_TRACE(rank);
+            const auto limit = [&](int r) { return std::min(vocab, Program::firstRange(ranges, r, 2) * columns); };
+            const int first = limit(rank), end = limit(rank + 1), other = bestOf(limit(1 - rank), limit(2 - rank));
+            ScriptedPeer peer(rank, stream_);
+            std::vector<float> champion(ScriptedPeer::columns), rest(ScriptedPeer::columns);
+            champion[2 * (1 - rank)] = all[other];
+            champion[2 * (1 - rank) + 1] = static_cast<float>(other);
+            for (int r = 0; r < ranges; ++r)
+                if (r * columns < first || r * columns >= end) rest[r] = masses[r];
+            peer.deliver(champion);
+            peer.deliverNext(rest);
+            for (auto *f : {&logits, &top, &partials, &probability, &confidence}) upload(*f, std::vector<float>(f->count, poison));
+            for (auto *i : {&winner, &support, &proposals}) upload(*i, std::vector<int>(i->count, -5));
+            const auto program = Program::prepare(device, {.proposal = {.step = step, .vocab = vocab, .supportStride = 1, .logits = logits.data, .winner = winner.data,
+                    .winnerLogit = top.data, .partials = partials.data, .support = support.data, .proposals = proposals.data, .probability = probability.data,
+                    .confidence = confidence.data}, .hidden = hidden.data, .weights = matrix.data, .width = width, .logits = logits.data, .winner = winner.data,
+                .winnerLogit = top.data, .blockValues = blockValues.data, .blockIds = blockIds.data, .peer = peer.binding()}, 7u);
+            llaminar2::CUDAGraphCapture graph(stream_, ordinal);
+            ASSERT_TRUE(graph.beginCapture());
+            program.record(stream_, 7u);
+            ASSERT_TRUE(graph.endCapture());
+            ASSERT_EQ(graph.computeNodeCount(), 1u);
+            ASSERT_TRUE(graph.instantiate());
+            ASSERT_TRUE(graph.launch());
+            const auto got = download(logits);
+            EXPECT_EQ(std::memcmp(got.data() + first, all.data() + first, std::size_t(end - first) * sizeof(float)), 0);
+            for (int i = 0; i < vocab; ++i)
+                if (i < first || i >= end) ASSERT_EQ(got[i], poison) << i;
+            EXPECT_EQ(download(winner), download(wholeWinner));
+            EXPECT_EQ(download(support), download(wholeSupport));
+            EXPECT_EQ(download(proposals), download(wholeProposals));
+            const auto equal = [&](const DeviceBuffer<float> &left, const DeviceBuffer<float> &right) {
+                const auto l = download(left), r = download(right);
+                return std::memcmp(l.data(), r.data(), l.size() * sizeof(float)) == 0;
+            };
+            EXPECT_TRUE(equal(top, wholeTop));
+            EXPECT_TRUE(equal(partials, wholePartials));
+            EXPECT_TRUE(equal(probability, wholeProbability));
+            EXPECT_TRUE(equal(confidence, wholeConfidence));
+            EXPECT_TRUE(peer.closedFirstLane(2));
         }
     }
 }

@@ -27,6 +27,7 @@
 #include "kernels/common/PreparedEmbeddingWeights.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4DSparkCommittedSuffix.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4NextNContext.h"
+#include "kernels/cuda/deepseek4/CUDANextNSplitProposal.h"
 #include "kernels/cuda/gemm/CUDAFloatingPointGemmWorkspaceContract.h"
 #include "kernels/cuda/gemm/CUDAQuantisedGemmWorkspaceContract.h"
 #include "models/deepseek4/DeepSeekV4CUDACommittedProjection.h"
@@ -67,10 +68,12 @@ struct RowWords
     [[nodiscard]] std::size_t words() const noexcept { return 2u * static_cast<std::size_t>(window) + 2u; }
 };
 
-/** @return Float words of one proposal: winner, one argmax partial, then the ordered partial masses. */
+/** Best token of every block of the split head, behind the other words of a proposal. */
+constexpr std::size_t kSplitHeadBlocks = 1024;
+/** @return Float words of one proposal: winner, one argmax partial, the ordered partial masses, then the blocks of the split head. */
 std::size_t proposalScratch(int vocab)
 {
-    return 2u + static_cast<std::size_t>(CUDANextNProposal{.vocab = vocab}.partialCount());
+    return 2u + static_cast<std::size_t>(CUDANextNProposal{.vocab = vocab}.partialCount()) + kSplitHeadBlocks;
 }
 
 #ifdef HAVE_CUDA
@@ -378,6 +381,42 @@ CUDANextNRows rowViews(const TensorBase &words, std::int32_t *positions, int win
 #endif
 } // namespace
 
+/** @brief Head and proposal of one step of a split drafter. Every participant projects its own token ranges, see CUDANextNSplitProposal.h. */
+class SplitProposalStage final : public RecordedStage
+{
+    struct Native
+    {
+        std::optional<CUDANextNSplitProposalProgram> program;
+    };
+
+public:
+    SplitProposalStage(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, Sealed operands, CUDANextNSplitProposalBinding binding, InlineSum sum)
+        : SplitProposalStage(std::move(owner), std::move(operands), binding, std::move(sum), std::make_shared<Native>()) {}
+
+    std::uint64_t graphCaptureVariantSignature() const override
+    {
+        return (RecordedStage::graphCaptureVariantSignature() ^ reinterpret_cast<std::uintptr_t>(binding_.peer.endpoints)) * 1099511628211ULL | 1u;
+    }
+
+protected:
+    void prepare() override
+    {
+        if (native_->program) return sum_.verify(device(), binding_.peer);
+        binding_.peer = sum_.bind(device());
+        native_->program.emplace(CUDANextNSplitProposalProgram::prepare(device(), binding_, kGeneration));
+    }
+
+private:
+    static constexpr std::uint64_t kGeneration = 1; ///< The operands never move: PreparedStorageSeal checks their addresses.
+    SplitProposalStage(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, Sealed operands, CUDANextNSplitProposalBinding binding, InlineSum sum,
+        std::shared_ptr<Native> native)
+        : RecordedStage(std::move(owner), "nextn_cuda_split_proposal", std::move(operands), [native](void *stream) { native->program->record(stream, kGeneration); }),
+          binding_(binding), sum_(std::move(sum)), native_(std::move(native)) {}
+    CUDANextNSplitProposalBinding binding_;
+    const InlineSum sum_;
+    const std::shared_ptr<Native> native_;
+};
+
 std::vector<GraphArenaStorageEntry> NextNCUDAGraph::declareActivations(const DeepSeekV4DrafterManifest &m, DeviceId device, int proposals)
 {
     require(device.is_cuda() && device.is_valid() && m.method() == DrafterMethod::LearnedNextN && proposals > 0 &&
@@ -398,7 +437,7 @@ std::vector<GraphArenaStorageEntry> NextNCUDAGraph::declareActivations(const Dee
         entry(B::DSPARK_HEAD_MIX, device, 1, g.hc, T::FP32, R::SCRATCH),
         entry(B::DSPARK_HEAD_RAW, device, 1, hidden, T::FP32, R::SCRATCH),
         entry(B::DSPARK_LOGITS, device, 1, vocab, T::FP32, R::SCRATCH),
-        entry(B::DSPARK_TOPK_IDS, device, 1, 2, T::INT32, R::SCRATCH),
+        entry(B::DSPARK_TOPK_IDS, device, 1, 2 + kSplitHeadBlocks, T::INT32, R::SCRATCH),
         entry(B::DSPARK_TOPK_VALS, device, 1, proposalScratch(g.vocab), T::FP32, R::SCRATCH),
         entry(B::DSPARK_CONFIDENCE, device, steps, 1, T::FP32, R::OUTPUT),
         entry(B::DSPARK_SUPPORT, device, steps, 1, T::INT32, R::OUTPUT),
@@ -583,6 +622,14 @@ ComputeGraph NextNCUDAGraph::buildProposals(std::shared_ptr<const DeepSeekV4Prep
     const auto pendingRing = [&] { return IntBinding(*pending, B::NEXTN_PENDING_RAW); };
     const bool halves = owner->halves() != nullptr;
     require(!halves || split.communicator, "a split drafter needs the communicator of its participants");
+    static_assert(kSplitHeadBlocks == CUDANextNSplitProposalProgram::kMaxBlocks);
+    ContiguousFloatingPointWeightDescriptor headWeights{};
+    require(head.prepared.has_value(), "target head has no prepared matrix");
+    auto *const headKernel = owner->targetStore().gemmKernel(*head.prepared);
+    // Every other head format keeps the whole projection on each card.
+    const bool splitHead = halves && headKernel && headKernel->exportContiguousFloatingPointWeights(headWeights) && headWeights.valid() &&
+        headWeights.type == TensorType::BF16 && headWeights.n == g.vocab && headWeights.k == m.hidden() &&
+        CUDANextNSplitProposalProgram::admits(headWeights.n, headWeights.k, split.communicator->degree());
     for (int step = 0; step < proposals; ++step)
     {
         const auto prefix = "nextn.step" + std::to_string(step);
@@ -633,12 +680,27 @@ ComputeGraph NextNCUDAGraph::buildProposals(std::shared_ptr<const DeepSeekV4Prep
             .mixes = f(B::DSPARK_HEAD_MIX), .scale = gain(global(G::HCHeadScale)), .base = gain(global(G::HCHeadBase)),
             .gain = gain(global(G::OutputNorm)), .mixed = f(B::DSPARK_HEAD_RAW), .output = f(B::DSPARK_NORMALIZED),
             .post = std::nullopt, .comb = std::nullopt});
-        project(prefix + ".target_lm", head, owner->targetStore(), B::DSPARK_NORMALIZED, B::DSPARK_LOGITS, 1);
         auto *const ids = cells<std::int32_t>(*topIds);
         auto *const values = cells<float>(*topValues);
         const CUDANextNProposal proposal{.step = step, .vocab = g.vocab, .supportStride = 1, .logits = cells<const float>(*logits),
             .winner = ids, .winnerLogit = values, .partials = values + 2, .support = cells<std::int32_t>(*support),
             .proposals = cells<std::int32_t>(*chosen), .probability = cells<float>(*mass), .confidence = cells<float>(*confidence)};
+        if (splitHead)
+        {
+            const auto normalized = roots.f(B::DSPARK_NORMALIZED);
+            append(prefix + ".publish", std::make_unique<SplitProposalStage>(owner,
+                Sealed{.inputs = {normalized}, .outputs = {logits, topIds, topValues, support, chosen, mass, confidence}, .weights = {head.tensor},
+                    .contract = StageBufferContract::build().addInput(B::DSPARK_NORMALIZED, "FP32").addOutput(B::DSPARK_LOGITS, "FP32")
+                        .addOutput(B::DSPARK_TOPK_IDS, "INT32").addOutput(B::DSPARK_TOPK_VALS, "FP32").addInOut(B::DSPARK_SUPPORT, "INT32")
+                        .addInOut(B::DSPARK_PROPOSALS, "INT32").addInOut(B::DSPARK_PROBABILITY, "FP32").addInOut(B::DSPARK_CONFIDENCE, "FP32"),
+                    .identity = {static_cast<std::uint64_t>(step), reinterpret_cast<std::uintptr_t>(headWeights.data)}},
+                CUDANextNSplitProposalBinding{.proposal = proposal, .hidden = cells<const float>(*normalized),
+                    .weights = static_cast<const std::uint16_t *>(headWeights.data), .width = headWeights.k, .logits = cells<float>(*logits), .winner = ids,
+                    .winnerLogit = values, .blockValues = values + 2 + proposal.partialCount(), .blockIds = ids + 2, .peer = {}},
+                InlineSum::between(*split.communicator, split.participant)));
+            continue;
+        }
+        project(prefix + ".target_lm", head, owner->targetStore(), B::DSPARK_NORMALIZED, B::DSPARK_LOGITS, 1);
         append(prefix + ".publish", std::make_unique<RecordedStage>(owner, "nextn_cuda_proposal",
             Sealed{.inputs = {logits}, .outputs = {topIds, topValues, support, chosen, mass, confidence}, .weights = {},
                 .contract = StageBufferContract::build().addInput(B::DSPARK_LOGITS, "FP32").addOutput(B::DSPARK_TOPK_IDS, "INT32")
