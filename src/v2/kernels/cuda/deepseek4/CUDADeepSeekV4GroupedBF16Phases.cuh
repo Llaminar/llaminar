@@ -181,7 +181,7 @@ __device__ __forceinline__ void prefix(const PrefillBF16PostAttentionPrefix &a,u
     if (!(hc_row::admits(a.ffnRead) && prefillPostRoundedStride(hc_row::kHidden) == hc_row::kHidden))
         masked_dense::publishRounded(a.ffnRead.output,rounded,hidden,rows,grid);
     if (hidden == 4096u && experts == 256u && a.routes.selection.topK == 6 &&
-        !a.routes.selection.hashTable && a.routes.selection.bias &&
+        (a.routes.selection.hashTable || a.routes.selection.bias) &&
         !(reinterpret_cast<std::uintptr_t>(a.routerGate) & 15u))
     {
         // The first eight warps issue the same ascending K16 chain as the
