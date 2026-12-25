@@ -21,6 +21,7 @@
 #include "planning/DeepSeekV4DenseTPAdmission.h"
 #include "planning/WeightShardGeometry.h"
 #include "models/deepseek4/DeepSeekV4SpeculativePlan.h"
+#include "kernels/deepseek4/DeepSeekV4DecodeFlow.h"
 #include "models/ModelCapabilities.h"
 #include "execution/mpi_orchestration/IExecutionPlanBuilder.h"
 #include "execution/mpi_orchestration/ExecutionPlanBuilder.h"
@@ -506,10 +507,32 @@ namespace llaminar2
              pair->origin == DrafterOrigin::External);
     }
 
+    /**
+     * @return The cost curve that was measured for this placement, or None.
+     * @details On CUDA that is one pair of Hopper cards whose drafter layers exist as halves, the condition under which the graph splits them. Any
+     * other CUDA placement has different ratios between draft and verification, and a wrong curve could make automatic depth slower than no drafter.
+     */
+    static deepseek4::SpeculativeCostCurve speculativeCostCurve(const OrchestrationConfig &config, const DrafterPlanningPair &pair,
+        deepseek4::SpeculativePlacement placement, const RankInventory &leader)
+    {
+        using Curve = deepseek4::SpeculativeCostCurve;
+        if (placement == deepseek4::SpeculativePlacement::WholeDevice)
+            return config.device_for_this_rank->device_type == DeviceType::CPU ? Curve::CPU : Curve::None;
+        if (placement != deepseek4::SpeculativePlacement::LocalCUDATensorParallel || !pair.cudaHalves) return Curve::None;
+        const auto &cards = config.moe_routed_expert_plan->domains.front().participants;
+        const auto measured = [&](const auto &card) {
+            const auto found = std::ranges::find_if(leader.gpus, [&](const DeviceInfo &gpu) {
+                return gpu.type == DeviceType::CUDA && gpu.local_device_id == card.device_ordinal; });
+            return found != leader.gpus.end() && deepseek4::decode_flow::admitsDevice(
+                found->compute_capability_major, found->compute_capability_minor, found->compute_units);
+        };
+        return cards.size() == 2 && std::ranges::all_of(cards, measured) ? Curve::SplitOnCUDAPair : Curve::None;
+    }
+
     // The reasons are the same for a required and an automatic request; only
     // their effect differs.
     std::optional<std::string> ResolvedRankOrchestration::speculationUnsupported(
-        const OrchestrationConfig &config, const PlanningModelMetadata &model, int worldSize)
+        const OrchestrationConfig &config, const PlanningModelMetadata &model, int worldSize, const RankInventory &leader)
     {
         if (!model.drafterPair()) throw std::logic_error("Speculation support was asked of a model without a drafter");
         const auto &pair = *model.drafterPair();
@@ -540,8 +563,9 @@ namespace llaminar2
         if (!dsparkSidecarDenseReplicated(config.mtp.sidecar_dense_policy)) return "its drafter is not tensor parallel";
         if (config.mtp.depth_policy.mode != MTPDepthPolicyMode::Fixed && config.mtp.depth_policy.mode != MTPDepthPolicyMode::Dynamic)
             return "its depth policy is fixed or dynamic";
-        if (config.mtp.depth_policy.mode == MTPDepthPolicyMode::Dynamic && !deepseek4::hasSpeculativeTransactionPrice(pair.method, backend))
-            return "adaptive depth has no measured cost on this backend; add --mtp-depth-policy fixed";
+        if (config.mtp.depth_policy.mode == MTPDepthPolicyMode::Dynamic && !deepseek4::hasSpeculativeTransactionPrice(
+                pair.method, speculativeCostCurve(config, pair, placement, leader)))
+            return "adaptive depth has no measured cost on this placement; add --mtp-depth-policy fixed";
         return std::nullopt;
     }
 
@@ -550,6 +574,7 @@ namespace llaminar2
      * @param config Rank configuration; the recurrent MTP projection is cleared because the plan replaces it.
      * @param model Metadata with the authenticated descriptor of the one drafter source.
      * @param worldSize Execution ranks of the placement.
+     * @param leader Observed devices of the rank that owns the dense layers.
      * @param note Receives what became of the drafter; the caller decides whether to print it.
      * @return The plan, or nullptr when speculation is off.
      * @throws std::invalid_argument If speculation is required (`--mtp`, `--mtp-model` or
@@ -558,7 +583,7 @@ namespace llaminar2
      * Elsewhere the target runs as if no drafter were packed, and the note says why.
      */
     static std::shared_ptr<const deepseek4::SpeculativePlan> resolveSpeculation(
-        OrchestrationConfig &config, const PlanningModelMetadata &model, int worldSize,
+        OrchestrationConfig &config, const PlanningModelMetadata &model, int worldSize, const RankInventory &leader,
         std::optional<ResolvedRankOrchestration::SpeculationNote> &note)
     {
         const auto &pair = *model.drafterPair();
@@ -571,7 +596,7 @@ namespace llaminar2
             config.mtp = {};
             return nullptr;
         }
-        if (const auto reason = ResolvedRankOrchestration::speculationUnsupported(config, model, worldSize))
+        if (const auto reason = ResolvedRankOrchestration::speculationUnsupported(config, model, worldSize, leader))
         {
             if (ResolvedRankOrchestration::speculationRequired(config, model)) throw std::invalid_argument("DeepSeek V4: cannot use the " + drafter + ": " + *reason);
             note = {false, "running without speculation. The " + drafter + " is not used: " + *reason +
@@ -596,6 +621,7 @@ namespace llaminar2
             .blockRows = static_cast<int>(pair.blockRows), .window = static_cast<int>(pair.window), .proposals = proposals,
             .retained = std::max(proposals, authored.graph_capacity_draft_tokens),
             .depth = fixed ? deepseek4::SpeculativeDepthPolicy::Fixed : deepseek4::SpeculativeDepthPolicy::ConfidenceCost,
+            .costs = speculativeCostCurve(config, pair, deepseek4::speculativePlacement(config, worldSize), leader),
             .verification = authored.verify_mode});
         // Clear only the recurrent-layer capacity projection. The plan remains
         // active in the rank, and all weight, cache and factory quotes use it.
@@ -623,7 +649,7 @@ namespace llaminar2
         std::shared_ptr<const deepseek4::SpeculativePlan> speculation;
         std::optional<SpeculationNote> speculation_note;
         if (model.drafterPair())
-            speculation = resolveSpeculation(config, model, inventory.world_size, speculation_note);
+            speculation = resolveSpeculation(config, model, inventory.world_size, inventory.ranks.front(), speculation_note);
         else
             resolveMTPStartupPolicy(config, model.memoryProfile());
         resolveModelCollectiveStartupPolicy(config, model.memoryProfile());

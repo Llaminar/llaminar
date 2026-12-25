@@ -721,7 +721,7 @@ namespace llaminar2
                         if (block->depthPolicy() == deepseek4::SpeculativeDepthPolicy::ConfidenceCost)
                         {
                             request.depth = deepseek4::DSparkVerificationDepthMode::ConfidenceCost;
-                            request.price = deepseek4::speculativeTransactionPrice(block->method(), DeviceType::CPU);
+                            request.price = deepseek4::speculativeTransactionPrice(block->method(), block->costCurve());
                         }
                         const bool compact = !sampling.has_penalties() && sampling.top_k > 0 &&
                             sampling.top_k <= dspark_cpu_requirements_->arena().targetSupport();
@@ -738,7 +738,7 @@ namespace llaminar2
                             .seed = sampling.is_greedy() ? 0 : resolveRequestBatchedStochasticSeed(sampling, 0),
                             .stops = stop_tokens_};
                         if (block->depthPolicy() == deepseek4::SpeculativeDepthPolicy::ConfidenceCost)
-                            request.price = deepseek4::speculativeTransactionPrice(block->method(), DeviceType::CUDA);
+                            request.price = deepseek4::speculativeTransactionPrice(block->method(), block->costCurve());
                         if (!sampling.is_greedy()) request.sampling = deepseek4::DSparkCUDACompactRequest{
                             sampling.top_k, sampling.top_p, sampling.temperature};
                         dynamic_cast<ISpeculativeCUDAContinuation &>(*runner_).admitDSparkCUDARequest(request);

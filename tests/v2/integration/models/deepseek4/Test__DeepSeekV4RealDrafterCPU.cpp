@@ -211,8 +211,7 @@ void verifyPublicSpeculation(bool vision)
         else args.push_back("--no-prefix-cache");
         if (vision) args.insert(args.end(), {"--mmproj", mmproj});
         if (!active) args.push_back("--no-mtp");
-        else if (topology.gpu && !deepseek4::hasSpeculativeTransactionPrice(
-                     method == "dspark" ? DrafterMethod::DSparkBlock : DrafterMethod::LearnedNextN, DeviceType::CUDA))
+        else if (topology.gpu) // The same depth on every CUDA placement, whether or not automatic depth has a cost curve there.
             args.insert(args.end(), {"--mtp-depth-policy", "fixed", "--mtp-draft-tokens", std::to_string(kFixedDepth)});
         std::vector<char *> argv;
         for (auto &arg : args) argv.push_back(arg.data());
