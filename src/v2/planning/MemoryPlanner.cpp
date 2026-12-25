@@ -1106,7 +1106,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 throw std::invalid_argument("Planning native birth requires original host and no duplicate live source");
             if(shared.planning_native_contexts.emplace(cfg.world_rank,cfg.device.type,cfg.device.ordinal).second){
                 const std::array keys{*cfg.planning_native_context_birth};
-                const std::array resources{PhysicalMemoryResource{cfg.world_rank,cfg.device,cfg.device_total_bytes,cfg.device_free_bytes}};
+                const std::array resources{cfg.deviceResource()};
                 native_context_bom=planningNativeContextBOM(keys,*cfg.associated_host_memory,resources);
             }
         }
@@ -3670,7 +3670,7 @@ std::optional<ImmutableRowTablePlacementInput> MemoryPlanner::immutableRowTableP
                 if (fixed_pipeline && fixed_pipeline != cfg.ngram_fixed_head_pipeline)
                     throw std::invalid_argument("Fixed PLE execution mixed original pipeline declarations");
                 fixed_pipeline = cfg.ngram_fixed_head_pipeline;
-                fixed_resources.push_back({cfg.world_rank, cfg.device, cfg.device_total_bytes, cfg.device_free_bytes});
+                fixed_resources.push_back(cfg.deviceResource());
             }
     if (fixed_pipeline)
         input = input.withFixedHeadPipeline(std::move(fixed_pipeline), fixed_resources);
