@@ -122,7 +122,8 @@ __device__ __forceinline__ void fusedWoPhase(const FusedWoArguments &a, const De
         const auto &s=a.output.stripe; const auto &f=a.output.full;
         return f.input==s.output && f.groups==1u && f.reduction==s.groups*s.columns && f.reduction%K==0u && s.columns%128u==0u;
     };
-    projectLive(a.output.stripe,maps.stripe,ring,ready,rows,direct() ? a.output.planes : nullptr);
+    projectLive(a.output.stripe,maps.stripe,ring,ready,rows,direct() ? a.output.planes : nullptr,nullptr,
+        prefillTailFirst(rows,a.sparse.tailTile));
     grid.sync();
     if (direct())
     {
@@ -135,7 +136,7 @@ __device__ __forceinline__ void fusedWoPhase(const FusedWoArguments &a, const De
     else producePlane(a.output.full,a.output.planes,rows,cap);
     asm volatile("fence.proxy.async.global;" ::: "memory");
     grid.sync();
-    if (a.output.bf16Sum && (a.output.full.groups != 1u || a.output.full.columns % 128u)) cuda_detail::invalidDeviceState();
+    if (a.output.bf16Sum && (a.sparse.tailTile || a.output.full.groups != 1u || a.output.full.columns % 128u)) cuda_detail::invalidDeviceState();
     if (a.output.bf16Sum)
     {
         if (a.output.sum.active())
@@ -151,7 +152,7 @@ __device__ __forceinline__ void fusedWoPhase(const FusedWoArguments &a, const De
             if (!pre_attention::block() && !pre_attention::thread()) ::llaminar2::cuda::inline_bank_sum::publish(a.output.sum.peer);
         }
     }
-    else projectLive(a.output.full,maps.full,ring,ready,rows);
+    else projectLive(a.output.full,maps.full,ring,ready,rows,nullptr,nullptr,prefillTailFirst(rows,a.sparse.tailTile));
 #elif defined(__CUDA_ARCH__)
     cuda_detail::invalidDeviceState();
 #endif

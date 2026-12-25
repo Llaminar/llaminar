@@ -42,6 +42,7 @@ namespace llaminar2::deepseek4::cuda::ingress
         QueryFinishOwner queryOwner = QueryFinishOwner::FixedCTA;
         IndexerArithmetic indexerArithmetic = IndexerArithmetic::Exact;
         unsigned stripeDegree=0, stripeRank=0;
+        unsigned tailTile=0; ///< Queries only for the last rows from a multiple of this; 0 = every row. Keys and state keep all rows.
         bool fusedSparseQuery = false; ///< Publish the main query as BF16 for the fused sparse owner.
         bool bf16Trunk = false; ///< forward-wide BF16 residual trunk.
         wave::ResidentDenseK32Bank bank;

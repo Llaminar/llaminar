@@ -20,6 +20,16 @@ namespace llaminar2::deepseek4::cuda
     class PrefillAttentionPartialProgram;
     class PackedPrefillPostAttentionProgram;
 
+    /** @brief The last layer of a prefill whose head reads one row: everything behind its attention keeps only that row.
+     * The layer's controller publishes the count before it sizes the post grid; the pre-sum grid moves the row to position zero. */
+    struct PrefillTerminalRow
+    {
+        static constexpr unsigned kTile = 128; ///< Rows of the widest matrix tile, so that every tile keeps its full-chunk arithmetic.
+        std::int32_t *state = nullptr;         ///< {live rows behind the attention (0 or 1), token of that row}
+        const std::int32_t *tokens = nullptr;  ///< [rows] tokens of the chunk
+        explicit operator bool() const noexcept { return state != nullptr; }
+    };
+
     /**
      * @brief Cold program roster, populated before recording starts.
      * @details The original chunk publication supplies one stable count and position bank.
@@ -29,6 +39,7 @@ namespace llaminar2::deepseek4::cuda
     class DenseTPPrefillGridControl final
     {
     public:
+        using TerminalRow = PrefillTerminalRow;
         enum class WoCut : std::uint8_t
         {
             ProjectionNode, FusedSparse, FusedTransposed, JoinedWindow, JoinedIndexed, JoinedStriped,
@@ -82,11 +93,15 @@ namespace llaminar2::deepseek4::cuda
         }
         /** @return Whether sparse readers retire inside the original local Wo producer. */
         [[nodiscard]] bool fusesProjection() const noexcept;
+        /** @return Whether everything behind this layer's attention keeps only the terminal row. */
+        [[nodiscard]] bool keepsTerminalRow() const noexcept;
+        /** @return The rows of the attention sum and of every stage behind it: the chunk, or its terminal row alone. */
+        [[nodiscard]] DeviceRowRange rowsBehindAttention() const;
         /** @return Main query storage selected by the admitted sparse contraction. */
         [[nodiscard]] SparseQueryImage sparseImage() const noexcept;
         DenseTPPrefillGridControl(DeviceId device, DeviceRowRange rows, const std::int32_t *positions, bool selected,
             WoCut wo = WoCut::ProjectionNode, CountedRoutedArithmetic family = kDefaultCountedRoutedArithmetic,
-            IndexQueryImage image = IndexQueryImage::FloatHeads);
+            IndexQueryImage image = IndexQueryImage::FloatHeads, TerminalRow terminal = {});
         /** @return Immutable ABI between the original ingress and the scorer. */
         [[nodiscard]] IndexQueryImage queryImage() const noexcept;
         /** @return The single query arithmetic shared by ingress and attention. */

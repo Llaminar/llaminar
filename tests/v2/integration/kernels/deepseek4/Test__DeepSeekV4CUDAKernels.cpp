@@ -170,7 +170,8 @@ protected:
     void replayCountedPreSum(GroupedReplay scenario, WoReplay woMode, DeviceBuffer<float> &postTrunk,
         const llaminar2::deepseek4::cuda::PackedPrefillPostAttentionProgram &post,
         const llaminar2::deepseek4::cuda::PackedPrefillPostAttentionProgram &oraclePost, DeviceBuffer<int> &visits,
-        llaminar2::DeviceRowRange rows, DeviceBuffer<int> &live, int ordinal, std::uint64_t generation, bool priorTape = false);
+        llaminar2::DeviceRowRange rows, DeviceBuffer<int> &live, int ordinal, std::uint64_t generation, bool priorTape = false,
+        const llaminar2::deepseek4::cuda::PackedPrefillPostAttentionProgram *keptPost = nullptr, DeviceBuffer<int> *keptRow = nullptr);
 #endif
 #if CUDART_VERSION >= 13000
     /** @brief Same 1M history, compact carries and reference graphs for both fixed-row grids. */

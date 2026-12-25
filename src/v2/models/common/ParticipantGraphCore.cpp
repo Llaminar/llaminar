@@ -645,6 +645,13 @@ namespace llaminar2
         return prefill_collective_rows_;
     }
 
+    void ParticipantGraphCore::narrowPrefillCollectiveRows(const std::int32_t *count)
+    {
+        if (!count || !prefill_collective_rows_)
+            throw std::logic_error("Narrowed prefill rows require a materialized chunk and a device count");
+        prefill_collective_rows_ = DeviceRowRange::deviceCounted(prefill_collective_rows_->capacity(), count);
+    }
+
     ParticipantGraphCore::MirroredMTPHeadScope::MirroredMTPHeadScope(
         ParticipantGraphCore &owner,
         bool active)

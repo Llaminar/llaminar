@@ -115,10 +115,11 @@ __device__ __forceinline__ void accumulate(WarpMma mma,WarpSlice thr,Element *ba
 /** @brief Consume only live rows and publish just the original FP32 values.
  * Each TMA stage is used by both warp groups before its next write.
  * @tparam Parked A finished BF16 tile waits in the empty ring for 16-byte stores to @p plane and, with an active @p sum, to the peer.
- * Pairs stored directly would cross the link as single words. */
+ * Pairs stored directly would cross the link as single words.
+ * @param first First row, a multiple of 2 * M. Earlier rows are neither read nor written. */
 template<bool Paired = false, bool Parked = false>
 __device__ __forceinline__ void project(const Matrix a,const Maps &maps,Element *storage,std::uint64_t *ready,
-    unsigned rows,std::uint16_t *plane=nullptr,const PeerPushBankBinding *sum=nullptr)
+    unsigned rows,std::uint16_t *plane=nullptr,const PeerPushBankBinding *sum=nullptr,unsigned first=0u)
 {
     const unsigned wg = pre_attention::thread()/128u, lane = pre_attention::thread()%128u;
     const auto mma = make_tiled_mma(Mma{});
@@ -127,7 +128,7 @@ __device__ __forceinline__ void project(const Matrix a,const Maps &maps,Element 
     constexpr unsigned Rows = Paired ? 2*M : M, Cols = Paired ? N/2 : N;
     constexpr unsigned Words = Paired ? 2*AWords+BWords/2 : SlotWords;
     static_assert(Slots * Words * sizeof(Element) <= kDynamicShared);
-    const unsigned nc = ceilUnits(a.columns,Cols), mr = ceilUnits(rows,Rows), reduce = ceilUnits(a.reduction,K);
+    const unsigned nc = ceilUnits(a.columns,Cols), mr = ceilUnits(rows-first,Rows), reduce = ceilUnits(a.reduction,K);
     // Each CTA owns the parity from one tile to the next independent of the
     // device-resident launch width (including partial and one-CTA work grids).
     if (pre_attention::thread()==0)
@@ -140,7 +141,7 @@ __device__ __forceinline__ void project(const Matrix a,const Maps &maps,Element 
     __syncthreads();
     for (unsigned tile=pre_attention::block(), round=0; tile<nc*mr*a.groups; tile+=pre_attention::stride(),++round)
     {
-        const unsigned group = tile/(mr*nc), row = tile/nc%mr*Rows, col = tile%nc*Cols;
+        const unsigned group = tile/(mr*nc), row = first+tile/nc%mr*Rows, col = tile%nc*Cols;
         auto c = partition_fragment_C(mma,Shape<Int<M>,_128>{});
         // Keep the FP32 fragment across all ascending K64 stages.
         clear(c);
@@ -217,10 +218,10 @@ __device__ __forceinline__ void project(const Matrix a,const Maps &maps,Element 
  * the tile count: doubling M and halving N preserves complete-grid work. */
 template<bool Parked = false>
 __device__ __forceinline__ void projectLive(Matrix a, const Maps &maps, Element *storage,
-    std::uint64_t *ready, unsigned rows, std::uint16_t *plane=nullptr, const PeerPushBankBinding *sum=nullptr)
+    std::uint64_t *ready, unsigned rows, std::uint16_t *plane=nullptr, const PeerPushBankBinding *sum=nullptr, unsigned first=0u)
 {
     if (maps.pairedWeightBound && rows%(2*M)==0)
-        project<true,Parked>(a,maps,storage,ready,rows,plane,sum);
+        project<true,Parked>(a,maps,storage,ready,rows,plane,sum,first);
     else
-        project<false,Parked>(a,maps,storage,ready,rows,plane,sum);
+        project<false,Parked>(a,maps,storage,ready,rows,plane,sum,first);
 }

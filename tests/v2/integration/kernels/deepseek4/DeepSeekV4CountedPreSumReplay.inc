@@ -10,7 +10,8 @@
 void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay woMode, DeviceBuffer<float> &postTrunk,
     const llaminar2::deepseek4::cuda::PackedPrefillPostAttentionProgram &post,
     const llaminar2::deepseek4::cuda::PackedPrefillPostAttentionProgram &oraclePost, DeviceBuffer<int> &visits,
-    llaminar2::DeviceRowRange rows, DeviceBuffer<int> &live, int ordinal, std::uint64_t generation, bool priorTape)
+    llaminar2::DeviceRowRange rows, DeviceBuffer<int> &live, int ordinal, std::uint64_t generation, bool priorTape,
+    const llaminar2::deepseek4::cuda::PackedPrefillPostAttentionProgram *keptPost, DeviceBuffer<int> *keptRow)
 {
     namespace ll = llaminar2;
     namespace backend = ll::deepseek4::cuda;
@@ -745,6 +746,88 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay
             }
             else ASSERT_TRUE(reference.at(index) == image) << "Wo partial, raw ring, compressor or HC state changed";
             ++index;
+            first += count;
+        }
+    }
+    if (keptPost)
+    {
+        // The same layer when the head reads one row: every key, pool and carry word as before, and row n - 1 of everything that the
+        // post grid reads at position zero, bit for bit. Both launches start from the same state.
+        DeviceBuffer<int> tokens(capacity);
+        std::vector<int> tokenIDs(capacity);
+        for (int r = 0; r < capacity; ++r) tokenIDs[r] = capacity - 1 - r; // Inside the hash vocabulary, different in every row.
+        stage(tokens, tokenIDs);
+        const Grid::TerminalRow row{keptRow->data, tokens.data};
+        EXPECT_THROW(Grid(device, rows, positions.data, csa, csa ? Grid::WoCut::JoinedIndexed : Grid::WoCut::JoinedWindow,
+            family, binding.queryImage, row), std::invalid_argument);
+        Grid kept(device, rows, positions.data, csa, hasPool ? Grid::WoCut::JoinedDecoded : Grid::WoCut::JoinedTerminalWindow,
+            family, binding.queryImage, row);
+        ASSERT_TRUE(kept.keepsTerminalRow() && !grid.keepsTerminalRow());
+        EXPECT_EQ(grid.rowsBehindAttention().captureIdentity(), rows.captureIdentity());
+        EXPECT_EQ(kept.rowsBehindAttention().countOwner(), keptRow->data);
+        EXPECT_EQ(kept.rowsBehindAttention().physicalRows(), rows.physicalRows());
+        EXPECT_NE(kept.captureSignature(Role::Attention), grid.captureSignature(Role::Attention));
+        EXPECT_THROW(kept.bind(post, stream_, generation), std::invalid_argument); // It counts the whole chunk.
+        kept.bind(*keptPost, stream_, generation);
+        kept.bind(ingress, stream_, generation);
+        kept.bind(native, stream_, generation);
+        ll::CUDAGraphCapture shortened(stream_, ordinal);
+        ASSERT_TRUE(shortened.beginCapture());
+        kept.record(Role::Attention, stream_, generation);
+        kept.record(Role::Post, stream_, generation);
+        ASSERT_TRUE(shortened.endCapture());
+        ASSERT_TRUE(shortened.instantiate());
+        EXPECT_EQ(shortened.loweredLiveLaunchSiteCount(), 2u);
+        const auto state = [&] {
+            return std::tuple{download(ring), download(pool), download(carry), download(carryScores),
+                download(ixPool), download(ixCarry), download(ixCarryScores)};
+        };
+        const auto restore = [&](const auto &saved) {
+            stage(ring, std::get<0>(saved)); stage(pool, std::get<1>(saved)); stage(carry, std::get<2>(saved));
+            stage(carryScores, std::get<3>(saved)); stage(ixPool, std::get<4>(saved)); stage(ixCarry, std::get<5>(saved));
+            stage(ixCarryScores, std::get<6>(saved));
+        };
+        // The post grid's own input is independent of this layer and updated in place: its terminal FP32 result is no BF16 input.
+        const auto fresh = [&] {
+            stage(trunk, trunkInput);
+            stage(visits, std::vector<int>(visits.count));
+            CUDA_OK(cudaMemsetAsync(postTrunk.data, 0, postTrunk.count * sizeof(float), stream_));
+        };
+        for (auto *b : {&ring, &pool, &ixPool}) if (b->count) stage(*b, std::vector<std::uint8_t>(b->count));
+        for (auto *b : {&carry, &carryScores, &ixCarry, &ixCarryScores}) if (b->count) stage(*b, std::vector<float>(b->count));
+        unsigned first = csa ? 4u * (top - 1) : 0u;
+        for (const unsigned count : {256u, 1u, 2u, 129u, 128u, 0u, 127u, 64u, 65u, 256u})
+        {
+            SCOPED_TRACE(::testing::Message() << "terminal row: first=" << first << " count=" << count);
+            std::vector<int> pos(capacity, -1);
+            std::iota(pos.begin(), pos.begin() + count, int(first));
+            stage(positions, pos);
+            stage(live, std::vector<int>{int(count)});
+            const auto before = state();
+            ASSERT_NO_FATAL_FAILURE(fresh());
+            ASSERT_TRUE(joined.launch());
+            CUDA_OK(cudaStreamSynchronize(stream_));
+            const auto after = state();
+            const std::tuple full{download(partial), download(trunk), download(factors), download(comb)};
+            restore(before);
+            ASSERT_NO_FATAL_FAILURE(fresh());
+            for (auto *b : {&partial, &factors, &comb}) stage(*b, std::vector<float>(b->count, -43.f));
+            stage(*keptRow, std::vector<int>{-1, -1});
+            ASSERT_TRUE(shortened.launch());
+            CUDA_OK(cudaStreamSynchronize(stream_));
+            observedGrids(visits, GridPhase::Prefill, int(count));
+            ASSERT_TRUE(state() == after) << "raw ring, pools or carried compressor state";
+            const auto published = download(*keptRow);
+            ASSERT_EQ(published[0], count ? 1 : 0);
+            ASSERT_EQ(published[1], count ? tokenIDs[count - 1] : 0);
+            if (!count) continue;
+            const auto same = [&](const auto &got, const auto &want, std::size_t width) {
+                return std::memcmp(got.data(), want.data() + (count - 1) * width, width * sizeof(float)) == 0;
+            };
+            EXPECT_TRUE(same(download(partial), std::get<0>(full), hidden)) << "attention partial";
+            EXPECT_TRUE(same(download(trunk), std::get<1>(full), copies * hidden)) << "residual trunk";
+            EXPECT_TRUE(same(download(factors), std::get<2>(full), copies)) << "write factors";
+            EXPECT_TRUE(same(download(comb), std::get<3>(full), copies * copies)) << "combination";
             first += count;
         }
     }

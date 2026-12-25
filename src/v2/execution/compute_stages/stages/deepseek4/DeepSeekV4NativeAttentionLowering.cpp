@@ -124,8 +124,9 @@ namespace
         /** @brief Copy original operation declarations and preserve their external arena read/write semantics. */
         RetainedNativeAttention(AttentionAuthority rows, const Primitive &attention, const Primitive &raw,
             const Primitive *indexer, std::unique_ptr<FusedWoProjectionOwner> fused = {},
-            std::unique_ptr<PreSumIngressOwner> ingress = {}, std::optional<GridVisitBinding> visit = {})
-            : IComputeStage(rows.device), rows_(rows), visit_(std::move(visit)), attention_(std::get<Primitive::SparseAttention>(attention.getParams().operation)),
+            std::unique_ptr<PreSumIngressOwner> ingress = {}, std::optional<GridVisitBinding> visit = {},
+            TensorBase *terminalRow = nullptr)
+            : IComputeStage(rows.device), rows_(rows), visit_(std::move(visit)), terminalRow_(terminalRow), attention_(std::get<Primitive::SparseAttention>(attention.getParams().operation)),
               raw_(std::get<Primitive::RawStore>(raw.getParams().operation)),
               indexer_(indexer ? std::optional{std::get<Primitive::IndexerTopK>(indexer->getParams().operation)} : std::nullopt),
               decoded_(declaredDecodedKV(rows.device, rows.phase, attention_, rows.rows.physicalRows(),
@@ -179,6 +180,9 @@ namespace
                 appendResidentAttentionStage(contract_, external, fused_->bufferContract());
                 flops_ += fused_->estimatedFlops();
             }
+            checkAttention((terminalRow_ != nullptr) == (rows_.denseGrid && rows_.denseGrid->keepsTerminalRow()),
+                "DeepSeek-V4 attention and its dense grid disagree on the terminal row");
+            if (terminalRow_) contract_.addOutput(BufferId::DSV4_TERMINAL_ROW, "INT32");
             if (visit_)
             {
                 checkAttention(ingress_ && fused_, "DeepSeek-V4 grid observation requires joined pre-sum");
@@ -376,6 +380,7 @@ namespace
                 exec.requirePreparedInput(visit_->owner());
                 exec.requirePreparedOutput(visit_->owner());
             }
+            if (terminalRow_) exec.requirePreparedOutput(terminalRow_);
             exec.requirePreparedInput(attention_.rawRing.tensor);
             if (ingress_) ingress_->requireInputs(exec);
             else
@@ -403,6 +408,7 @@ namespace
             if (rows_.denseGrid) rows_.denseGrid->record(cuda::DenseTPPrefillGridControl::Role::Attention, exec.nativeStream(), generation_);
             else program_->record(exec.nativeStream(), generation_);
             if (visit_) exec.publish(visit_->owner());
+            if (terminalRow_) exec.publish(terminalRow_);
             if (ingress_) ingress_->publishOutputs(exec);
             if (indexer_)
             {
@@ -428,6 +434,7 @@ namespace
             const auto fp = [&](float f) { mix(std::bit_cast<std::uint32_t>(f)); };
             const auto &a = attention_;
             if (visit_) mix(visit_->captureIdentity());
+            if (terminalRow_) pointer(terminalRow_->gpu_data_ptr());
             pointer(rows_.positions); pointer(rows_.rows.countOwner()); mix(rows_.rows.physicalRows()); mix(static_cast<unsigned>(rows_.phase));
             // Retained-plan matching reads this before launch preparation and after
             // dynamic-state retirement. Never hash program_ or its presence here.
@@ -585,6 +592,7 @@ namespace
 
         const AttentionAuthority rows_;
         const std::optional<GridVisitBinding> visit_;
+        TensorBase *const terminalRow_;
         std::vector<GlobalDeviceAddress> members_;
         std::optional<PeerPushBinding> boundPeer_;
         const Primitive::SparseAttention attention_;
@@ -751,7 +759,7 @@ GraphNodeRef lowerNativeAttention(ComputeGraph &graph, const AttentionIngressRow
         fused = makeFusedWoProjectionOwner(graph, *counted, *fusedWo);
         members.insert(members.end(), {region.raw, fusedWo->grouped, fusedWo->projection});
     }
-    auto replacement = std::make_unique<RetainedNativeAttention>(rows, sparse, raw, indexer, std::move(fused), std::move(first), region.visit);
+    auto replacement = std::make_unique<RetainedNativeAttention>(rows, sparse, raw, indexer, std::move(fused), std::move(first), region.visit, region.terminalRow);
     if (members.size() == 1u)
     {
         graph.replaceColdLocalStage(region.sparse.name(), std::move(replacement));

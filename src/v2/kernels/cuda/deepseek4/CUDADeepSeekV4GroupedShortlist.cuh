@@ -31,7 +31,7 @@ namespace
         static_assert(sizeof(Bank) <= kDynamicBytes);
         constexpr bool local = std::is_same_v<Exchange, std::nullptr_t>;
         const auto rows = static_cast<unsigned>(cuda_detail::liveRows(args.extent));
-        if (!rows || args.positions[0] < 0 || args.topK != 512 || args.ratio != 4 || (local && args.stripeDegree))
+        if (!rows || args.positions[0] < 0 || args.topK != 512 || args.ratio != 4 || ((local || args.tailTile) && args.stripeDegree))
             cuda_detail::invalidDeviceState();
         const unsigned start = args.positions[0];
         const auto pass = CountedIndexerPass::forChunk(start, rows, 4, args.topK, args.poolRows, args.scoreRows);
@@ -49,7 +49,7 @@ namespace
             if (pass.pitch) indexer_fp8::publishKeyImage(args, visible, keys); // no pitch: every key is selected, none is scored
             grid.sync();
         }
-        for (unsigned base = 0; base < total;)
+        for (unsigned base = prefillTailFirst(rows, args.tailTile); base < total;)
         {
             const unsigned count = min(batch, total - base);
             const auto span = OrderedVisibleTileSpan::atOrAfter(start + (striped ? stripe.query(base) : base), count, ShortlistStripe::threshold);

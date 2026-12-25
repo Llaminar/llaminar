@@ -971,7 +971,7 @@ __device__ __forceinline__ void countedIngressPhase(const PrefillIngressArgs &a,
         {
             const unsigned heads = static_cast<unsigned>(a.queryFinish.heads);
 #pragma unroll 1
-            for (unsigned task = blockIdx.x; task < live / M * heads; task += gridDim.x)
+            for (unsigned task = prefillTailFirst(rows, a.tailTile) / M * heads + blockIdx.x; task < live / M * heads; task += gridDim.x)
                 query8::head(a, maps, rows, task / heads * M, task % heads, alignedStorage, ready);
         }
         if constexpr (Region != IngressRegion::JoinedUnindexed) if (a.query.count == 2u)
@@ -992,7 +992,7 @@ __device__ __forceinline__ void countedIngressPhase(const PrefillIngressArgs &a,
                 {
                     const unsigned start = a.queryFinish.positions[0];
                     return a.stripeDegree ? ShortlistStripe::make(a.stripeDegree, a.stripeRank,
-                        a.rows.physicalRows(), start, rows) : ShortlistStripe::localQueries(start, rows);
+                        a.rows.physicalRows(), start, rows) : ShortlistStripe::localQueries(start, rows, prefillTailFirst(rows, a.tailTile));
                 }
                 else return ShortlistStripe{0, 0, 0, 0, 0, rows};
             }();

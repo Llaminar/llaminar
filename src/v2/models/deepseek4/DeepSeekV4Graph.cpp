@@ -89,6 +89,19 @@
 
 namespace llaminar2
 {
+#ifdef HAVE_CUDA
+namespace
+{
+/** @return The chunk's own rows, also where the stages behind the last attention already count fewer. */
+std::optional<deepseek4::ExactPrefillIngressRows> chunkRows(const ForwardInput &input, DeviceId device, const std::int32_t *positions)
+{
+    if (!input.device_prefill_chunk) return std::nullopt;
+    return deepseek4::ExactPrefillIngressRows::from(&input, device,
+        {input.seq_len, NativeIntInput{device, input.device_prefill_chunk->chunk_real_rows_device, 1}}, positions);
+}
+}
+#endif
+
 MoERoutedModelPolicy DeepSeekV4Graph::makeMoEPolicy()
 {
     MoERoutedModelPolicy policy;
@@ -105,6 +118,9 @@ MoERoutedModelPolicy DeepSeekV4Graph::makeMoEPolicy()
     policy.configure_router = [this](MoERoutingStage::Params &route, int layer_idx, const LayerWeights &layer) {
         deepseek4::bindRouterDeclaration(route, *core_.config().deepseek_v4, layer_idx, layer,
             core_.modelForwardInput(), !deepseek4::graphAdmitsPromptImages(core_.config()));
+        const auto recorded = layer_frontiers_.find(layer_idx);
+        if (recorded != layer_frontiers_.end() && recorded->second.terminal_row && route.scoring_token_ids)
+            route.scoring_token_ids = recorded->second.terminalCount() + 1; // The token moves with its row.
     };
     policy.routed_swiglu_activation = [this](int layer_idx) {
         return core_.config().deepseek_v4->layer(layer_idx).routedSwiGLU;
@@ -218,8 +234,10 @@ ParticipantForwardHooks DeepSeekV4Graph::makeForwardHooks()
             }
             const auto stageRows = core_.modelExtensionRows(input.seq_len, device);
             const auto *positions = static_cast<const std::int32_t *>(input.position_ids_device);
-            const auto prefill = deepseek4::ExactPrefillIngressRows::from(&input, device, stageRows, positions);
+            auto prefill = chunkRows(input, device, positions);
             const auto decode = deepseek4::ExactDecodeRow::from(&input, device, stageRows, positions);
+            if (prefill && it != layer_frontiers_.end() && it->second.terminal_row)
+                prefill->rows = DeviceRowRange::deviceCounted(prefill->rows.physicalRows(), it->second.terminalCount());
             if ((!prefill && !decode) || it == layer_frontiers_.end())
                 throw std::invalid_argument("DeepSeek-V4 terminal head lost its original dense TP layer");
             const auto &combine = it->second.combine_node;
@@ -1162,6 +1180,27 @@ deepseek4::ImageSentinelIds DeepSeekV4Graph::imageSentinelIds() const
     return {deepseek4::kImageSentinelBase, deepseek4::kImageSentinelCount};
 }
 
+bool DeepSeekV4Graph::headReadsOneRow(int layer, DeviceId device) const
+{
+#ifdef HAVE_CUDA
+    const auto &cfg = core_.config();
+    const auto *input = core_.activeForwardInputConstruction();
+    // A pipeline stage hands all rows on, a drafter reads the tape or the terminal trunk, and CPU experts have their own row ticket.
+    if (!input || !device.is_cuda() || !core_.arena() || cfg.pp_layer_offset || cfg.n_layers != cfg.deepseek_v4->layers() ||
+        layer + 1 != cfg.n_layers || !hasDenseAttentionTP() || cfg.compute_all_position_logits || cfg.grouped_mtp_verifier ||
+        cfg.live_mtp_request_batch_condition || retainsMTPGraphCapacity(cfg.mtp) || capturesCUDATape() ||
+        cuda_prefill_publication_ == CUDAPrefillPublication::JoinedContext ||
+        (cfg.moe.routed_expert_plan && deepseek4::MappedShardDomain::bind(*cfg.moe.routed_expert_plan).has_value()))
+        return false;
+    return input->device_prefill_chunk && input->execution_phase == ForwardExecutionPhase::Prefill && input->batch_size == 1 &&
+        input->execution_role == ForwardExecutionRole::MainInference && input->seq_len > 1 && input->bucket_seq_len == input->seq_len &&
+        executableForwardSubmissionIntent(input->graph_submission_intent);
+#else
+    (void)layer; (void)device;
+    return false;
+#endif
+}
+
 std::optional<IntInput> DeepSeekV4Graph::imageTokens(int rows, DeviceId device) const
 {
     if (!deepseek4::graphAdmitsPromptImages(core_.config())) return std::nullopt;
@@ -1348,6 +1387,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     const auto q_rope = prim(prefix + "q_norm_rope", Stage::HeadNormRope{shard.head_count, hd, true, eps, std::nullopt,
         policy.rope, false, deepseek4::ActivationQuant::None, positions, f32(BufferId::DSV4_Q)}, {q_b});
     auto &frontiers = layer_frontiers_[layer_idx];
+    frontiers.terminal_row = nullptr;
     frontiers.q_norm_rope_node = q_rope;
 
     // ---------------------------------------------------------------- raw kv (QAT FP8 nope + BF16 rope)
@@ -1448,8 +1488,19 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
             }
             return policy.ratio ? Cut::FusedTransposed : Cut::JoinedTransposedWindow;
         }();
+        GridControl::TerminalRow kept;
+        if ((cut == GridControl::WoCut::JoinedDecoded || cut == GridControl::WoCut::JoinedTerminalWindow) && headReadsOneRow(layer_idx, device))
+        {
+            constexpr auto id = BufferId::DSV4_TERMINAL_ROW;
+            auto *root = dynamic_cast<TensorBase *>(core_.arena()->getTensor(id));
+            if (!root || root->native_type() != TensorType::INT32 || root->numel() != 2u ||
+                !core_.arena()->allocateDeviceStorage(id, device) || !root->gpu_data_ptr())
+                throw std::invalid_argument("DeepSeek-V4 terminal row requires its admitted arena root");
+            frontiers.terminal_row = root;
+            kept = {static_cast<std::int32_t *>(root->gpu_data_ptr()), core_.modelForwardInput().device_prefill_chunk->chunk_token_ids_device};
+        }
         prefill_rows->denseGrid = std::make_shared<GridControl>(device, prefill_rows->rows, prefill_rows->positions,
-            policy.ratio == 4, cut, family, image);
+            policy.ratio == 4, cut, family, image, kept);
     }
     if (countedTP && !prefill_rows->denseGrid->joinsIngress())
         throw std::logic_error("DeepSeek-V4 counted TP requires one pre-sum and one post grid");
@@ -1616,6 +1667,8 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     // layer (ordered after this terminal) must not overwrite it earlier.
     for (const auto &writer : bank_writers) graph.addDependency(wo_b, writer);
 
+    // This layer's controller publishes the smaller count before its first grid; all stages from the sum to the head borrow it.
+    if (frontiers.terminal_row) core_.narrowPrefillCollectiveRows(frontiers.terminalCount());
     auto attentionResult = wo_b;
     if (tp)
     {
@@ -1648,7 +1701,9 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     frontiers.wo_a_node = wo_a;
     frontiers.wo_b_node = wo_b;
     frontiers.projection_sum_node = tp ? attentionResult : std::string{};
-    const auto terminal = addDeepSeekV4BlockWrite(core_, graph, std::move(read), buffers, attentionResult);
+    const auto terminal = addDeepSeekV4BlockWrite(core_, graph, frontiers.terminal_row
+        ? DeepSeekV4BlockRead(read.terminal(), read.prefix(), device, core_.modelExtensionRows(rows, device)) : std::move(read),
+        buffers, attentionResult);
 #ifdef HAVE_CUDA
     // Workspace-family construction precedes the device row publication.
     // Quote the dedicated stage's bank here without inventing a live owner
@@ -1906,12 +1961,13 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
         }
         const auto rows = core_.modelExtensionRows(input.seq_len, layer.device);
         const auto *const positions = static_cast<const std::int32_t *>(input.position_ids_device);
-        auto prefill = deepseek4::ExactPrefillIngressRows::from(&input, layer.device, rows, positions);
+        auto prefill = chunkRows(input, layer.device, positions);
         const auto decode = deepseek4::ExactDecodeRow::from(&input, layer.device, rows, positions);
         if (!prefill && !decode)
             throw std::invalid_argument("DeepSeek-V4 dense TP post-attention requires its original exact row owner");
         frontiers.visit = deepseek4::GridVisitBinding::admit(cfg, *core_.arena(), layer.device, layer.layer,
             prefill ? deepseek4::GridPhase::Prefill : deepseek4::GridPhase::Decode);
+        if (frontiers.visit && recorded.terminal_row) frontiers.visit->keepTerminalRow();
         if (prefill)
         {
             prefill->routedArithmetic = countedRoutedArithmetic();
@@ -1971,7 +2027,7 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
                 peer.emplace(Region::PeerStripe{static_cast<ILocalTPContext *>(cfg.tp_ctx), static_cast<int>(cfg.local_rank)});
             recorded.attention_node = deepseek4::lowerNativeAttention(graph, deepseek4::AttentionIngressRows{*prefill},
                 {index, composer.ref(recorded.attention_node), raw,
-                    Region::RawPublication::WithinOutputProjection, peer, {}, frontiers.visit},
+                    Region::RawPublication::WithinOutputProjection, peer, {}, frontiers.visit, recorded.terminal_row},
                 &output, composer.ref(recorded.q_norm_rope_node)).name();
         }
         if (decode)
@@ -2006,6 +2062,8 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
             recorded.attention_node = deepseek4::lowerNativeAttention(graph, deepseek4::AttentionIngressRows{*decode},
                 region, &output, composer.ref(recorded.q_norm_rope_node)).name();
         }
+        if (prefill && recorded.terminal_row)
+            prefill->rows = DeviceRowRange::deviceCounted(prefill->rows.physicalRows(), recorded.terminalCount());
         deepseek4::lowerPackedPostAttention(graph, prefill ? deepseek4::AttentionIngressRows{*prefill}
                                                          : deepseek4::AttentionIngressRows{*decode},
             frontiers, deepseek4::PostAttentionBoundary::LocalIntermediateShard);
@@ -2082,6 +2140,8 @@ ComputeGraph DeepSeekV4Graph::buildFFNGraph(const LayerWeights &layer, Activatio
     const bool capturesLayer = capture && std::ranges::binary_search((*capture)->targetLayers(), layer_idx);
     if (capturesLayer && (batch_size != 1 || device != core_.config().default_device))
         throw std::invalid_argument("DeepSeek-V4 CPU HC tape requires its original single participant");
+    const auto recorded = layer_frontiers_.find(layer_idx);
+    if (recorded != layer_frontiers_.end() && recorded->second.terminal_row) sequence_lengths_device = recorded->second.terminalCount();
     auto graph = moe_.buildFFNGraph(layer, buffers, layer_idx, seq_len, batch_size, device,
         device_state_publication_stream, sequence_lengths_device, absolute_position_ids_device);
     if (!capturesLayer) return graph;

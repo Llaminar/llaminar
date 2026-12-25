@@ -184,6 +184,27 @@ namespace llaminar2::deepseek4::cuda::pre_attention
 {
 namespace
 {
+    /** @brief Move the last live row of everything the post grid reads to position zero: the attention partial, the residual trunk
+     * and the mixer's write coefficients. Runs after the last reader of the whole chunk; keys and compact state are not touched. */
+    __device__ __forceinline__ void keepTerminalRow(const ingress::PrefillIngressArgs &a, const split_output::FusedWoArguments &f)
+    {
+        if (!a.tailTile) return;
+        cooperative_groups::this_grid().sync();
+        const unsigned last = a.rows.activeRows() - 1u;
+        if (!last) return;
+        const auto move = [&](float *bank, unsigned width) {
+#pragma unroll 1
+            for (unsigned i = (block() * 256u + thread()) * 4u; i < width; i += stride() * 256u * 4u)
+                *reinterpret_cast<float4 *>(bank + i) = *reinterpret_cast<const float4 *>(bank + std::size_t(last) * width + i);
+        };
+        const unsigned hc = static_cast<unsigned>(a.read.hc);
+        if (hc != 4u || f.output.full.columns % 4u || a.read.hidden % 4) cuda_detail::invalidDeviceState();
+        move(f.output.full.output, f.output.full.columns);
+        move(const_cast<float *>(a.read.trunk), hc * static_cast<unsigned>(a.read.hidden));
+        move(a.read.post, hc);
+        move(a.read.comb, hc * hc);
+    }
+
     /** @brief Publish the original window or HCA query image and any compact keys
      * before sparse decoding borrows the ingress slab. All map operands remain references
      * to grid-constant storage for the whole TMA lifetime.
@@ -215,6 +236,7 @@ namespace
         constexpr auto reader = Image == SparseQueryImage::TransposedBF16 ? split_output::FusedWoMember::Transposed :
             Access == CompressedAccess::None ? split_output::FusedWoMember::Window : split_output::FusedWoMember::Decoded;
         split_output::fusedWoPhase<reader, true>(f, out, storage);
+        keepTerminalRow(a, f);
     }
 
     /** @brief After the last score read, the retired index query image becomes
@@ -244,6 +266,7 @@ namespace
         if constexpr (packed) scorePasses(index, storage, storage, exchange, maps.selector);
         else exact_index::publish(index, storage);
         split_output::fusedWoPhase<Member, true>(f, out, storage);
+        keepTerminalRow(a, f);
     }
 
 }

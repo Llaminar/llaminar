@@ -285,7 +285,8 @@ namespace
             if (prefill() && !sum)
                 requirePost(!prefill()->denseGrid && raw_, "DeepSeek-V4 whole output requires locally counted raw publication");
             else if (const auto *p = prefill())
-                requirePost(raw_ && sum->live_rows && sum->live_rows->rows().captureIdentity() == p->rows.captureIdentity() &&
+                requirePost(raw_ && sum->live_rows && sum->live_rows->rows().captureIdentity() ==
+                        (p->denseGrid ? p->denseGrid->rowsBehindAttention() : p->rows).captureIdentity() &&
                     sum->live_rows->elementsPerRow() == static_cast<std::size_t>(b.n) &&
                     sum->live_rows->payload() == (capture_ == Capture::Fused && p->bf16AttentionBlock
                         ? NativeRowPayload::PackedBF16Sum : NativeRowPayload::Tensor),

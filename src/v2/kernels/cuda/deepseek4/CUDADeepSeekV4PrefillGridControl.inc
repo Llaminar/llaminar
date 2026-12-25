@@ -86,12 +86,20 @@ namespace
      * grid at that plane's unpadded float4 work. Empty chunks submit neither compute node.
      */
     __global__ void selectJoinedPrefillLayer(cudaGraphDeviceNode_t pre, cudaGraphDeviceNode_t postNode,
-        DeviceRowRange extent, const std::int32_t *positions, unsigned preResident, unsigned postResident)
+        DeviceRowRange extent, const std::int32_t *positions, unsigned preResident, unsigned postResident,
+        DenseTPPrefillGridControl::TerminalRow terminal)
     {
         const unsigned rows = extent.activeRows();
         if (rows) (void)checkedStart(positions, rows);
         setAttentionWork(pre, rows ? preResident : 0u);
-        setAttentionWork(postNode, groupedPostLiveBlocks(rows, postResident));
+        unsigned behind = rows;
+        if (terminal.state)
+        {
+            behind = rows ? 1u : 0u;
+            terminal.state[0] = static_cast<std::int32_t>(behind);
+            terminal.state[1] = rows ? terminal.tokens[rows - 1u] : 0;
+        }
+        setAttentionWork(postNode, groupedPostLiveBlocks(behind, postResident));
     }
 
     /** @brief FP32-trunk shards retain the exact 256-lane post work function.
@@ -202,6 +210,7 @@ struct DenseTPPrefillGridControl::Impl
     DeviceId device;
     DeviceRowRange::CaptureIdentity rows;
     const std::int32_t *positions;
+    TerminalRow terminal{};
     bool selected;
     WoCut wo;
     std::shared_ptr<const CUDASharedDeferredKernelGroup> group;
@@ -255,7 +264,7 @@ struct DenseTPPrefillGridControl::Impl
 };
 
 DenseTPPrefillGridControl::DenseTPPrefillGridControl(DeviceId device, DeviceRowRange rows,
-    const std::int32_t *positions, bool selected, WoCut wo, CountedRoutedArithmetic family, IndexQueryImage image)
+    const std::int32_t *positions, bool selected, WoCut wo, CountedRoutedArithmetic family, IndexQueryImage image, TerminalRow terminal)
     : impl_(std::make_unique<Impl>(Impl{.device = device, .rows = rows.captureIdentity(), .positions = positions,
           .selected = selected, .wo = wo, .group = std::make_shared<const CUDASharedDeferredKernelGroup>(
               CUDASharedDeferredKernelGroup{Impl::joined(wo, selected) ? 2u : 3u + static_cast<unsigned>(selected) + static_cast<unsigned>(wo == WoCut::ProjectionNode)})}))
@@ -263,6 +272,9 @@ DenseTPPrefillGridControl::DenseTPPrefillGridControl(DeviceId device, DeviceRowR
     if (!device.is_cuda() || !rows.countOwner() || !positions)
         throw std::invalid_argument("DeepSeek-V4 dense prefill grid roster requires its original CUDA chunk publication");
     impl_->family = family;
+    impl_->terminal = terminal;
+    if (terminal && (!terminal.tokens || (wo != WoCut::JoinedDecoded && wo != WoCut::JoinedTerminalWindow)))
+        throw std::invalid_argument("DeepSeek-V4 terminal row requires the last layer's FP32 partial and the chunk tokens");
     const bool exact = wo == WoCut::JoinedExactWindow || wo == WoCut::JoinedExactDecoded ||
         wo == WoCut::JoinedOriginal || wo == WoCut::JoinedHopperGeneral || wo == WoCut::JoinedHopperVariable ||
         wo == WoCut::JoinedNativeHot || wo == WoCut::JoinedNativeGeneral;
@@ -299,6 +311,11 @@ bool DenseTPPrefillGridControl::fusesProjection() const noexcept
 
 bool DenseTPPrefillGridControl::exchangesShortlist() const noexcept
 { return impl_->wo == WoCut::JoinedStriped; }
+
+bool DenseTPPrefillGridControl::keepsTerminalRow() const noexcept { return static_cast<bool>(impl_->terminal); }
+
+DeviceRowRange DenseTPPrefillGridControl::rowsBehindAttention() const
+{ return DeviceRowRange::deviceCounted(impl_->rows.physical_rows, impl_->terminal ? impl_->terminal.state : impl_->rows.count); }
 
 SparseQueryImage DenseTPPrefillGridControl::sparseImage() const noexcept
 {
@@ -378,6 +395,15 @@ void DenseTPPrefillGridControl::bind(const PackedPrefillPostAttentionProgram &p,
     const bool mapped = a.ownership.ownership == ::llaminar2::cuda::moe::ResidentWholeExpertOwnership::MappedIntermediateShard;
     if (mapped != (a.scatter.canonical != nullptr) || (mapped && (a.commit.combined || a.commit.routed)))
         throw std::invalid_argument("DeepSeek-V4 grid roster has a conflicting mapped route-slot publisher");
+    if (impl_->terminal)
+    {
+        // The post grid has its own count, but the same capacity as the chunk.
+        const auto behind = p.impl_->program.args.rows;
+        if (behind.countOwner() != impl_->terminal.state || behind.captureIdentity() != rowsBehindAttention().captureIdentity())
+            throw std::invalid_argument("DeepSeek-V4 terminal post grid lost its row count");
+        impl_->attach(impl_->post, p.impl_, DeviceRowRange::deviceCounted(impl_->rows.physical_rows, impl_->rows.count), stream, generation);
+        return;
+    }
     impl_->attach(impl_->post, p.impl_, p.impl_->program.args.rows, stream, generation);
 }
 
@@ -407,7 +433,7 @@ std::uint64_t DenseTPPrefillGridControl::captureSignature(Role role) const noexc
     // Bits [0,3) identify the role, [3,8) the projection cut and [8,11) the handle count.
     static_assert(static_cast<unsigned>(Role::Post) < 8u);
     static_assert(static_cast<unsigned>(WoCut::JoinedHopperVariable) < 32u);
-    const auto signature = 0x4453503454500000ull | (static_cast<unsigned>(impl_->selected) << 11u) |
+    const auto signature = 0x4453503454500000ull | (static_cast<unsigned>(keepsTerminalRow()) << 12u) | (static_cast<unsigned>(impl_->selected) << 11u) |
         (impl_->group->roles << 8u) |
         (static_cast<unsigned>(impl_->wo) << 3u) | static_cast<unsigned>(role);
     // Direct Q changes both ends of this graph edge.
@@ -546,8 +572,9 @@ void DenseTPPrefillGridControl::record(Role role, void *stream, std::uint64_t ge
         {
             auto extent = a.rows;
             auto positions = p.positions;
+            auto terminal = p.terminal;
             void *selectArgs[]{&handles[0], &handles[1], exact ? static_cast<void *>(&postArgs) : static_cast<void *>(&extent),
-                &positions, &preBlocks, &postBlocks};
+                &positions, &preBlocks, &postBlocks, &terminal};
             const auto selector = exact ? reinterpret_cast<void *>(selectJoinedExactPrefillLayer)
                                         : reinterpret_cast<void *>(selectJoinedPrefillLayer);
             const cudaKernelNodeParams control{.func = selector,
@@ -558,6 +585,7 @@ void DenseTPPrefillGridControl::record(Role role, void *stream, std::uint64_t ge
             // overwrite the cold ingress image or record a separate score leaf.
             args.stripeDegree = score.stripeDegree;
             args.stripeRank = score.stripeRank;
+            args.tailTile = score.tailTile = output.arguments.sparse.tailTile = terminal ? TerminalRow::kTile : 0u;
             auto exchange = p.attention->exchange.value_or(PeerPushPrefixBinding{});
             void *plain[]{&args, &maps, &output.arguments, &output.maps};
             void *indexed[]{&args, &maps, &output.arguments, &output.maps, &score, &exchange};
