@@ -42,7 +42,7 @@ namespace llaminar2::deepseek4::decode_flow
      *   routers   257 .. 342    hold the router rows and score every row
      *   singles   343 .. 390    per row: ranker, four packers, SwiGLU packer, coefficients, clerk
      *
-     * Stripes and routers are the workers of the routed half tiles. Worker j begins with job j and takes the others from a counter, stripeJobs() in all for a stripe.
+     * Stripes and routers are the workers of the routed half tiles. Worker j begins with job j and takes the others from a counter; the last ones go to routers.
      */
     struct PostAttentionRowsSchedule
     {
@@ -57,11 +57,11 @@ namespace llaminar2::deepseek4::decode_flow
         static constexpr unsigned kJobsPerRow = 2u * kTiles; ///< Gate and Up half of every tile.
         static_assert(kResidualWorkers * kMaxRows <= kStripes && kFirstSingle + kKinds * kMaxRows <= kGrid);
         /**
-         * @return Half tiles that a stripe computes, its first one included. Routers take what is left, about one and a half per row. A stripe goes on with the routed
-         * Down of the first rows, and the grid ends with the slowest stripe: one that took a further half tile would finish long after the others.
+         * @return Half tiles that every worker may take. The last ones, one per router, are for routers only: stripes go on with the routed Down of the first
+         * rows, and one of them that took a late half tile would delay its columns. With one row there is nothing to go on with.
          */
-        DSV4_ROWS_HD static unsigned stripeJobs(unsigned rows) noexcept { return rows; }
-        static_assert(kWorkers <= kJobsPerRow && kStripes < kJobsPerRow); // The first jobs exist with one row already, and routers always have some left.
+        DSV4_ROWS_HD static unsigned sharedJobs(unsigned rows) noexcept { return rows * kJobsPerRow - (rows > 1u ? kRouters : 0u); }
+        static_assert(kWorkers <= kJobsPerRow && kRouters % 2u == 0u && kRouters <= kJobsPerRow); // The first job of every worker is a shared one, and no tile is split.
 
         /** @return Whether a device that keeps @p blocks blocks resident can run @p rows rows. */
         DSV4_ROWS_HD static bool admits(unsigned blocks, unsigned rows) noexcept { return blocks >= kGrid && rows >= 1u && rows <= kMaxRows; }

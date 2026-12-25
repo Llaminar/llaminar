@@ -25,7 +25,8 @@ namespace
         using namespace post_attention_flow;
         using Rows = decode_flow::PostAttentionRowsSchedule;
         constexpr unsigned Dealt = EventCount; ///< Counts half tiles behind the first one of every worker. Cleared like the events.
-        constexpr unsigned RowGates = Dealt + 1u; ///< One event per row, in place of Gates: Up half tiles of that row.
+        constexpr unsigned Kept = Dealt + 1u;  ///< Counts the half tiles that only routers take.
+        constexpr unsigned RowGates = Kept + 1u; ///< One event per row, in place of Gates: Up half tiles of that row.
         static_assert(RowGates + Rows::kMaxRows <= flow::Signals::kEvents);
         static_assert(Rows::kGrid == Schedule::kGrid && Rows::kStripes == kStripes && Rows::kRouters == kRouters && Rows::kPackers == kPackers);
 
@@ -35,7 +36,6 @@ namespace
             Slab slab;
             float sharedOut[Rows::kMaxRows][16]; ///< Shared Down of every row. The routed Down of the first row overwrites the panel that computed them.
             unsigned job, row;                   ///< Half tile of this block and the number of the next one, then the row of Down: parked here while the expert math needs every register.
-            unsigned taken;                      ///< Half tiles that this block has taken from the counter.
             unsigned side;                       ///< Which half of matrix and HalfTileRing::row belongs to `job`. The other one is the next job's.
             Pointers matrix[2];
         };
@@ -244,7 +244,7 @@ const auto request = [&](unsigned row) {
                 flow::Phase{banks[0].signals, parked(s, 1)}.arrive(SharedGates);
             }
             // ---- routed Gate/Up: job j is half (j & 1) of tile (j >> 1) % kTiles of row j / kJobsPerRow. The first job of a worker is its number, the
-            // others are dealt out in ascending order: a stripe takes stripeJobs(rows) of them, routers all others. Who computes a tile does not change it, and an Up
+            // others are dealt out in ascending order: stripes have more to do besides than routers, which also get the last ones for themselves. Who computes a tile does not change it, and an Up
             // half only waits for a Gate half that was dealt out before it.
             if (stripeBlock || routerBlock)
             {
@@ -266,7 +266,7 @@ const auto request = [&](unsigned row) {
                     else held_columns::closeGroup(); // Nothing left to load. The number of groups stays the same.
                 };
                 __syncthreads();
-                if (!t) rs.side = rs.taken = 0u;
+                if (!t) rs.side = 0u;
                 __syncthreads();
                 prepare(0u);
                 request(0u, 0u);
@@ -282,10 +282,9 @@ const auto request = [&](unsigned row) {
                             unsigned next = 0u;
                             if (!batch && !threadIdx.x) // Its number is there before the batch is computed.
                             {
-                                next = parkedWord(rs.taken) + 1u;
-                                rs.taken = next;
-                                next = parked(s, 0) >= Rows::kFirstRouter || next < Rows::stripeJobs(rows)
-                                           ? Rows::kWorkers + atomicAdd(flow::Phase{banks[0].signals, parked(s, 1)}.counter(Dealt), 1u) : ~0u;
+                                const flow::Phase from{banks[0].signals, parked(s, 1)};
+                                next = Rows::kWorkers + atomicAdd(from.counter(Dealt), 1u);
+                                if (next >= Rows::sharedJobs(rows)) next = parked(s, 0) >= Rows::kFirstRouter ? Rows::sharedJobs(rows) + atomicAdd(from.counter(Kept), 1u) : ~0u;
                             }
                             held_columns::awaitAllBut<1>();
                             __syncthreads(); // The exponents were copied by other threads.

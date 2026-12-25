@@ -348,31 +348,34 @@ TEST(DeepSeekV4DecodeFlow, AttentionOfSeveralRowsHasOneOwnerPerTask)
     EXPECT_GT(grids, 0u);
 }
 
-/** @test The routed half tiles of a grouped forward: the counter deals out every one once, in ascending order for each worker, and no stripe gets more than its share. */
-TEST(DeepSeekV4DecodeFlow, RoutersTakeTheHalfTilesThatStripesLeave)
+/** @test The routed half tiles of a grouped forward: the two counters deal out every one once, in ascending order for each worker, and stripes get no late one. */
+TEST(DeepSeekV4DecodeFlow, LateHalfTilesOfSeveralRowsGoToRouters)
 {
     using Rows = PostAttentionRowsSchedule;
     for (unsigned rows = 1; rows <= Rows::kMaxRows; ++rows)
         for (const unsigned stride : {1u, 5u, 341u}) // Orders in which the workers ask for their next job.
         {
             SCOPED_TRACE(::testing::Message() << rows << " rows, stride " << stride);
-            const unsigned jobs = rows * Rows::kJobsPerRow;
-            std::vector<unsigned> taken(jobs, 0u), last(Rows::kWorkers), share(Rows::kWorkers, 1u);
+            const unsigned jobs = rows * Rows::kJobsPerRow, shared = Rows::sharedJobs(rows);
+            ASSERT_GE(shared, Rows::kWorkers);
+            EXPECT_EQ(shared, rows == 1u ? jobs : jobs - Rows::kRouters);
+            EXPECT_GE(shared, (rows - 1u) * Rows::kJobsPerRow); // Only the last row waits for them.
+            std::vector<unsigned> taken(jobs, 0u), last(Rows::kWorkers);
             for (unsigned w = 0; w < Rows::kWorkers; ++w) ++taken[last[w] = w];
-            unsigned dealt = 0;
-            for (unsigned idle = 0, turn = 0; idle < Rows::kWorkers; ++turn, ++idle)
+            unsigned dealt = 0, kept = 0;
+            for (unsigned idle = 0, turn = 0; idle < Rows::kWorkers; ++turn)
             {
                 const unsigned w = turn * stride % Rows::kWorkers;
-                if (w + Rows::kFirstStripe < Rows::kFirstRouter && share[w] >= Rows::stripeJobs(rows)) continue;
-                const unsigned next = Rows::kWorkers + dealt++;
-                if (next >= jobs) continue;
+                const bool router = w + Rows::kFirstStripe >= Rows::kFirstRouter;
+                unsigned next = Rows::kWorkers + dealt++;
+                if (next >= shared) next = router ? shared + kept++ : ~0u;
+                if (next >= jobs) { ++idle; continue; }
                 idle = 0;
                 EXPECT_GT(next, last[w]);
-                ++share[w];
+                if (!router) EXPECT_LT(next, shared);
                 ++taken[last[w] = next];
             }
             EXPECT_TRUE(std::all_of(taken.begin(), taken.end(), [](unsigned n) { return n == 1u; }));
-            for (unsigned w = 0; w < Rows::kStripes; ++w) EXPECT_LE(share[w], Rows::stripeJobs(rows));
         }
 }
 
