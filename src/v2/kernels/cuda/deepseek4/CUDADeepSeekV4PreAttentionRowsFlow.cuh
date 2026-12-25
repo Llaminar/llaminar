@@ -66,6 +66,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         unsigned tags[kMaxRows]; ///< Launch number of every bank.
         float inverse[kMaxRows]; ///< Row blocks: factors that normalize the hidden rows.
         unsigned block, start;   ///< Number of this block; position of the first row.
+        unsigned scoring;        ///< Whether any row scores its pool.
         unsigned row;            ///< Row that the attention works on.
         unsigned wave, waves;    ///< Wave of ten key tiles per partition, and their number.
         unsigned dealt;          ///< Number of the next key job, modulo the attention blocks. They go round without a gap between rows.
@@ -441,6 +442,28 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         }
     }
 
+    /**
+     * @brief StateMatrices in the order of this forward. If no row scores its pool, nobody waits for the weights and the state of the shortlist, but the attention
+     * waits for a new entry: its state comes first then. The order changes neither the columns of a block nor their arithmetic.
+     */
+    template <bool Selected> struct RowStateMatrices
+    {
+        StateMatrices<Selected> all;
+        bool scoring;
+        __device__ __forceinline__ bool entriesFirst() const { return Selected && !scoring; }
+        __device__ __forceinline__ unsigned index(unsigned m) const { return entriesFirst() ? m + 2u : all.index(m); }
+        __device__ __forceinline__ unsigned count() const { return all.count(); }
+        __device__ __forceinline__ unsigned columns(unsigned m) const { return unsigned(all.args.normalized.projections[index(m)].columns); }
+        __device__ __forceinline__ unsigned group(unsigned m) const { return entriesFirst() ? 0x22100u >> 4u * m & 15u : all.group(m); }
+        /** @return Event of a finished group. */
+        __device__ __forceinline__ unsigned event(unsigned group) const { return entriesFirst() ? (group ? IndexWeights + group - 1u : unsigned(States)) : IndexWeights + group; }
+        __device__ __forceinline__ held::Matrix operator()(unsigned m) const
+        {
+            const auto &p = all.args.normalized.projections[index(m)];
+            return {static_cast<const std::uint8_t *>(p.floatingWeights), p.output};
+        }
+    };
+
     // ---------------------------------------------------------------------------------------------- the kernel
     /** Jobs of single output blocks, counted from Schedule::firstJob(). The first ones, which others wait for, hold neither residual streams nor query heads. */
     struct Jobs
@@ -449,6 +472,8 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         static constexpr unsigned kFolds = 128, kEnd = First + kFolds;
         static constexpr unsigned kReserved = First + kMaxRows; ///< The first jobs, which others wait for. Their blocks take no key or value jobs.
         static_assert(kEnd < kOutputBlocks && kMaxRows <= kFolds);
+        // Layers without a shortlist keep their value tasks over several waves.
+        static_assert(kMaxRows * kValueBlocks <= kKept * (Schedule::kMinimumGrid - kReserved - Schedule::kRowBlocks));
     };
 
     /** @tparam Selected Whether the layer reads a shortlist of its compressed pool. @tparam Block Rows of a draft block instead of verifier rows. */
@@ -490,6 +515,9 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         const auto visibleKeys = [&](unsigned r) {
             return start() + r >= sparseArgs.shortlist.firstCompetitivePosition ? min((start() + r + 1u) / 4u, static_cast<unsigned>(indexer.poolRows)) : 0u;
         };
+        if (!threadIdx.x) frame.scoring = Selected && visibleKeys(rows - 1u) != 0u; // The last row sees most keys.
+        __syncthreads();
+        const auto scoring = [&] { return Selected && parked(frame.scoring) != 0u; };
         const auto busyScorers = [&](unsigned visible) { return min(roles().early - 1u, (visible + kKeysPerTask - 1u) / kKeysPerTask); };
 
         // ---- residual streams, 32 blocks per row
@@ -536,7 +564,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                     [&](unsigned r, unsigned column, float y) { all[r].normal[raw ? 1 : 0][16u * number + column] = y; }, panel);
                 all.common().arrive(raw ? RawState : QueryA); // Joins the block.
             }
-            if (const StateMatrices<Selected> matrices{args}; matrices.count())
+            if (const RowStateMatrices<Selected> matrices{{args}, scoring()}; matrices.count())
             {
                 __syncthreads();
                 held::planTeams(matrices, teams, unit(), Schedule::kRowBlocks);
@@ -545,7 +573,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                 projectTeamsRows<3>(matrices, teams, rows,
                     [&](unsigned r, float2 (&x)[16]) { held::readTeamInput(banks[r].residual.collapsed, args.read.gain, frame.inverse[r], x); },
                     [&](unsigned r, unsigned entry, float sum) { all[r].normal[matrices.index(entry & 15u)][entry >> 16] = sum; },
-                    [&](unsigned r, unsigned group) { all.phase(r).arrive(IndexWeights + group); });
+                    [&](unsigned r, unsigned group) { all.phase(r).arrive(matrices.event(group)); });
             }
         }
         else if (Selected && b() && b() < roles().early) // Block zero has no head.
@@ -591,12 +619,12 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         }
         if (holder() < roles().panels())
         {
-            // ---- query B, and the index query in front of it
+            // ---- query B and the index query. The scores need the index query first; without them only query B is on the critical path.
 #pragma unroll 1
             for (unsigned n = holder(); n < roles().panels(); n += roles().query)
             {
-                const bool index = Selected && n < Schedule::kIndexPanels;
-                const unsigned number = Selected && !index ? n - Schedule::kIndexPanels : n;
+                const bool front = Selected && scoring(), index = front ? n < Schedule::kIndexPanels : n >= Schedule::kQueryPanels;
+                const unsigned number = front ? (index ? n : n - Schedule::kIndexPanels) : (index ? n - Schedule::kQueryPanels : n);
                 const auto &matrix = index ? exact.indexQuery : exact.queryB;
                 const auto *const codes = matrix.codes + std::size_t(number) * held_panel::kBytes;
                 if (n < roles().query) held_panel::hold<2>(codes, held_panel::kRows, panel);
@@ -725,9 +753,16 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         // three waves of value jobs for six rows. No single job waits for keys or values, and the output panel is not needed before the rows are merged.
         if (b() >= roles().attention)
             if (const unsigned job = b() - roles().firstJob(); job < Jobs::kEnd) doBeside(job); // huge for output blocks in front of the first one
+        // The row blocks project the states of the compressors for a long time, and every row would wait for their keys. They take no such jobs either, nor do the
+        // blocks of the index heads if nobody waits for those: then the weights that they need come late.
+        const auto busy = [&] {
+            const unsigned first = Selected && !scoring() ? 1u : roles().early;
+            return decode_flow::ColumnRange{first, compressed ? roles().early + Schedule::kRowBlocks - first : 0u};
+        };
         const auto worker = [&] { // Number among the blocks that compute keys and values, or all ones.
             const unsigned first = roles().firstJob();
-            return b() < first ? b() : b() < first + Jobs::kReserved ? ~0u : b() - Jobs::kReserved;
+            if (b() - busy().first < busy().count || b() - first < Jobs::kReserved) return ~0u; // Differences are huge for blocks in front of the range.
+            return b() - (b() < busy().first ? 0u : busy().count) - (b() < first ? 0u : Jobs::kReserved);
         };
         if (worker() != ~0u)
         {
@@ -757,7 +792,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
             };
             // Jobs are dealt out over all attention blocks in this order: for every wave the key tasks of all rows, then their value tasks; the merges come last.
             // A job waits for earlier ones only, so blocks that take their jobs in this order never wait for each other in a circle.
-            const auto blocks = [] { return flow::again(gridDim.x) - Jobs::kReserved; };
+            const auto blocks = [&] { return flow::again(gridDim.x) - Jobs::kReserved - busy().count; };
             const auto wave = [&] { return Selected ? 0 : int(parked(frame.wave)); }; // A layer with a shortlist has one wave.
             const auto turn = [&](unsigned firstJob) { return (worker() + blocks() - firstJob % blocks()) % blocks(); }; // First task of this block, if the row has that many.
             const auto scored = [&] { // Key tasks of this row up to this wave.
