@@ -76,6 +76,33 @@ namespace llaminar2::deepseek4::decode_flow
             const unsigned from = halves > block ? halves : block;
             return (from - block) / 16u + (first - from) / 8u;
         }
+
+        // Attention. Keys and values go to the workers, merges to the attention blocks: a block can own merges without being a worker.
+        static constexpr unsigned kReservedJobs = 3u + 2u * kMaxRows; ///< Output blocks from PreAttentionSchedule::firstJob() on whose single jobs others wait for.
+        static constexpr unsigned kNone = ~0u;
+        /**
+         * @param states Whether the layer has compressors. @param scoring Whether a row scores its pool.
+         * @return Blocks that take no key and value tasks because they project the states of the compressors for a long time. Without scoring nobody waits for the
+         * index heads, and the weights that they need come late, so their blocks are left out, too.
+         */
+        DSV4_ROWS_HD static ColumnRange busyBlocks(const PreAttentionSchedule &s, bool states, bool scoring) noexcept
+        {
+            const unsigned first = s.shortlist && !scoring ? 1u : s.early;
+            return {first, states ? s.early + PreAttentionSchedule::kRowBlocks - first : 0u};
+        }
+        /** @return Number of block @p b among workers(), or kNone. */
+        DSV4_ROWS_HD static unsigned worker(const PreAttentionSchedule &s, ColumnRange busy, unsigned b) noexcept
+        {
+            const unsigned first = s.firstJob();
+            if (b - busy.first < busy.count || b - first < kReservedJobs) return kNone; // Differences are huge for blocks in front of the range.
+            return b - (b < busy.first ? 0u : busy.count) - (b < first ? 0u : kReservedJobs);
+        }
+        DSV4_ROWS_HD static unsigned workers(const PreAttentionSchedule &s, ColumnRange busy) noexcept { return s.grid - kReservedJobs - busy.count; }
+        /** @return Half head of @p row that attention block @p b merges; there is none from @p halves on. The rows follow each other without a gap. */
+        DSV4_ROWS_HD static unsigned mergeTask(const PreAttentionSchedule &s, unsigned b, unsigned row, unsigned halves) noexcept
+        {
+            return (b + s.attention - row * halves % s.attention) % s.attention;
+        }
     };
 
     /**

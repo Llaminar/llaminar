@@ -281,6 +281,55 @@ TEST(DeepSeekV4DecodeFlow, EveryRowOfTheOutputProjectionHasOneProducer)
     EXPECT_EQ(PreAttentionRowInputs::kBlocks - PreAttentionRowInputs::kOutputB, 32u);
 }
 
+/**
+ * @test The grid for several rows leaves no key, value or merge task without a block, whichever blocks are busy with the compressor states.
+ *
+ * Busy blocks are no workers, but they still own merges. A kernel that skipped both waited for these merges until it trapped.
+ */
+TEST(DeepSeekV4DecodeFlow, AttentionOfSeveralRowsHasOneOwnerPerTask)
+{
+    using Rows = PreAttentionRowsSchedule;
+    constexpr unsigned halves = 64u;
+    unsigned grids = 0u;
+    for (unsigned grid = PreAttentionSchedule::kMinimumGrid; grid <= 3u * 200u; ++grid)
+        for (const unsigned indexHeads : {0u, 64u})
+        {
+            const auto s = PreAttentionSchedule::of(grid, indexHeads);
+            if (!s.admits(halves / 2u)) continue;
+            ++grids;
+            for (const auto &[states, scoring] : {std::pair{false, false}, std::pair{true, false}, std::pair{true, true}})
+            {
+                if (indexHeads ? !states : scoring) continue; // A shortlist has states, and only a shortlist is scored.
+                SCOPED_TRACE(::testing::Message() << grid << " blocks, " << indexHeads << " index heads, states " << states << ", scoring " << scoring);
+                const auto busy = Rows::busyBlocks(s, states, scoring);
+                std::vector<unsigned> workers(Rows::workers(s, busy), 0u), merges(halves * Rows::kMaxRows, 0u);
+                unsigned mergesOfBusyBlocks = 0u;
+                for (unsigned b = 0; b < grid; ++b)
+                {
+                    const bool takesNone = b - busy.first < busy.count || b - s.firstJob() < Rows::kReservedJobs;
+                    const unsigned n = Rows::worker(s, busy, b);
+                    ASSERT_EQ(n == Rows::kNone, takesNone) << "block " << b;
+                    if (!takesNone)
+                    {
+                        ASSERT_LT(n, workers.size()) << "block " << b;
+                        ++workers[n];
+                    }
+                    if (b >= s.attention) continue;
+                    for (unsigned row = 0; row < Rows::kMaxRows; ++row)
+                        if (const unsigned task = Rows::mergeTask(s, b, row, halves); task < halves)
+                        {
+                            ++merges[row * halves + task];
+                            mergesOfBusyBlocks += b - busy.first < busy.count;
+                        }
+                }
+                EXPECT_TRUE(std::all_of(workers.begin(), workers.end(), [](unsigned n) { return n == 1u; }));
+                EXPECT_TRUE(std::all_of(merges.begin(), merges.end(), [](unsigned n) { return n == 1u; }));
+                EXPECT_EQ(mergesOfBusyBlocks != 0u, states);
+            }
+        }
+    EXPECT_GT(grids, 0u);
+}
+
 /** @test Packets are read with 64-bit loads and counters must not share a line: the layout is part of the protocol. */
 TEST(DeepSeekV4DecodeFlow, PersistentBanksKeepTheirAlignment)
 {

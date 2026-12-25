@@ -470,8 +470,8 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
     {
         static constexpr unsigned State = 0, IndexState = 1, RawRing = 2, Late = 3, First = Late + kMaxRows; ///< Late: one block per row. From First on: selection of one row each, or shares of the fold.
         static constexpr unsigned kFolds = 128, kEnd = First + kFolds;
-        static constexpr unsigned kReserved = First + kMaxRows; ///< The first jobs, which others wait for. Their blocks take no key or value jobs.
-        static_assert(kEnd < kOutputBlocks && kMaxRows <= kFolds);
+        static constexpr unsigned kReserved = RowsSchedule::kReservedJobs; ///< The first jobs, which others wait for. Their blocks take no key or value jobs.
+        static_assert(kEnd < kOutputBlocks && kMaxRows <= kFolds && kReserved == First + kMaxRows);
         // Layers without a shortlist keep their value tasks over several waves.
         static_assert(kMaxRows * kValueBlocks <= kKept * (Schedule::kMinimumGrid - kReserved - Schedule::kRowBlocks));
     };
@@ -753,18 +753,8 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         // three waves of value jobs for six rows. No single job waits for keys or values, and the output panel is not needed before the rows are merged.
         if (b() >= roles().attention)
             if (const unsigned job = b() - roles().firstJob(); job < Jobs::kEnd) doBeside(job); // huge for output blocks in front of the first one
-        // The row blocks project the states of the compressors for a long time, and every row would wait for their keys. They take no such jobs either, nor do the
-        // blocks of the index heads if nobody waits for those: then the weights that they need come late.
-        const auto busy = [&] {
-            const unsigned first = Selected && !scoring() ? 1u : roles().early;
-            return decode_flow::ColumnRange{first, compressed ? roles().early + Schedule::kRowBlocks - first : 0u};
-        };
-        const auto worker = [&] { // Number among the blocks that compute keys and values, or all ones.
-            const unsigned first = roles().firstJob();
-            if (b() - busy().first < busy().count || b() - first < Jobs::kReserved) return ~0u; // Differences are huge for blocks in front of the range.
-            return b() - (b() < busy().first ? 0u : busy().count) - (b() < first ? 0u : Jobs::kReserved);
-        };
-        if (worker() != ~0u)
+        const auto busy = [&] { return RowsSchedule::busyBlocks(roles(), compressed, scoring()); };
+        const auto worker = [&] { return RowsSchedule::worker(roles(), busy(), b()); };
         {
             const auto awaitRows = [&](const AttentionPlan &plan, unsigned r, int first, int count) {
                 const int last = first + count - 1, raw = plan.strip.raw;
@@ -792,7 +782,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
             };
             // Jobs are dealt out over all attention blocks in this order: for every wave the key tasks of all rows, then their value tasks; the merges come last.
             // A job waits for earlier ones only, so blocks that take their jobs in this order never wait for each other in a circle.
-            const auto blocks = [&] { return flow::again(gridDim.x) - Jobs::kReserved - busy().count; };
+            const auto blocks = [&] { return RowsSchedule::workers(roles(), busy()); };
             const auto wave = [&] { return Selected ? 0 : int(parked(frame.wave)); }; // A layer with a shortlist has one wave.
             const auto turn = [&](unsigned firstJob) { return (worker() + blocks() - firstJob % blocks()) % blocks(); }; // First task of this block, if the row has that many.
             const auto scored = [&] { // Key tasks of this row up to this wave.
@@ -802,65 +792,68 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                 for (int w = 1; w <= wave(); ++w) n += p.tasks(10 * w);
                 return n;
             };
-            if constexpr (!Selected)
+            if (worker() != RowsSchedule::kNone)
             {
-                put(frame.row, flow::again(rows) - 1u);
-                put(frame.waves, unsigned(plan().waves())); // No row has more than the last one.
-            }
-            put(frame.dealt, 0u);
-#pragma unroll 1
-            for (put(frame.wave, 0u); parked(frame.wave) < (Selected ? 1u : parked(frame.waves)); put(frame.wave, parked(frame.wave) + 1u))
-            {
-#pragma unroll 1
-                for (put(frame.row, 0u); now() < rows; put(frame.row, now() + 1u))
+                if constexpr (!Selected)
                 {
-                    if ((Selected && (plan().position >= sparseArgs.admittedContext || plan().waves() != 1)) || plan().strip.pv > kValueBlocks) cuda_detail::invalidDeviceState();
-                    if (wave() >= plan().waves()) continue;
-                    auto &bank = *reinterpret_cast<cuda_detail::SparsePartitionScratch *>(storage);
-                    int *const slots = reinterpret_cast<int *>(storage + decode_flow::kSharedBytes) - 16;
-                    static_assert(sizeof(bank) <= kKeptAt);
+                    put(frame.row, flow::again(rows) - 1u);
+                    put(frame.waves, unsigned(plan().waves())); // No row has more than the last one.
+                }
+                put(frame.dealt, 0u);
 #pragma unroll 1
-                    for (unsigned job = turn(parked(frame.dealt)); job < plan().tasks(10 * wave()); job += blocks())
+                for (put(frame.wave, 0u); parked(frame.wave) < (Selected ? 1u : parked(frame.waves)); put(frame.wave, parked(frame.wave) + 1u))
+                {
+#pragma unroll 1
+                    for (put(frame.row, 0u); now() < rows; put(frame.row, now() + 1u))
                     {
-                        const unsigned task = plan().task(job, 10 * wave());
-                        const int tile = task / plan().strip.groups;
-                        awaitRows(plan(), now(), tile * 16, 16);
-                        fetchRowSlots<Selected, Block>(plan().strip, Block ? rows : now(), plan().position, tile * 16, 16, banks[now()].shortlist, all.tag(now()), slots);
-                        stageKeys(sparseArgs.attention, all, slots[threadIdx.x & 15u], bank.keys[threadIdx.x >> 5]);
-                        __syncthreads();
-                        if (!wave()) all.phase(now()).await(Heads, heads);
-                        else all.phase(now()).await(Values, unsigned(wave()) * plan().strip.pv); // These scores replace those of the last wave.
-                        multiplyKeys(operands(), plan().strip, task, bank, scores(), job, Results{banks[now()].discarded, true});
-                        all.phase(now()).arrive(Logits);
-                    }
-                    put(frame.dealt, (parked(frame.dealt) + plan().tasks(10 * wave())) % blocks());
-                }
-                if (!wave()) put(frame.values, parked(frame.dealt)); // The same in every wave: a value task stays with its block.
-                put(frame.kept, 0u);
+                        if ((Selected && (plan().position >= sparseArgs.admittedContext || plan().waves() != 1)) || plan().strip.pv > kValueBlocks) cuda_detail::invalidDeviceState();
+                        if (wave() >= plan().waves()) continue;
+                        auto &bank = *reinterpret_cast<cuda_detail::SparsePartitionScratch *>(storage);
+                        int *const slots = reinterpret_cast<int *>(storage + decode_flow::kSharedBytes) - 16;
+                        static_assert(sizeof(bank) <= kKeptAt);
 #pragma unroll 1
-                for (put(frame.row, 0u); now() < rows; put(frame.row, now() + 1u))
-                {
-                    const auto task = [&] { return turn(parked(frame.values) + now() * kValueBlocks); };
-                    if (task() >= plan().strip.pv || wave() >= plan().waves()) continue;
-                    auto &bank = *reinterpret_cast<ValueBank *>(storage);
-                    auto &kept = reinterpret_cast<KeptValues *>(storage + kKeptAt)[parked(frame.kept)];
-                    float m = 0.f, l = 0.f, o[4] = {};
-                    awaitRows(plan(), now(), 0, plan().strip.live);
-                    stageValueRows<Selected, Block>(sparseArgs.attention, all, now(), plan(), task(), 10 * wave(), bank);
-                    all.phase(now()).await(Logits, scored());
-                    if (!Selected && wave()) kept.load(m, l, o);
-                    multiplyValues(operands(), plan(), task(), 10 * wave(), bank, scores(), m, l, o, Results{banks[now()].discarded, true});
-                    if (!Selected && wave() + 1 < plan().waves()) kept.store(m, l, o);
-                    all.phase(now()).arrive(Values);
-                    put(frame.kept, parked(frame.kept) + 1u);
+                        for (unsigned job = turn(parked(frame.dealt)); job < plan().tasks(10 * wave()); job += blocks())
+                        {
+                            const unsigned task = plan().task(job, 10 * wave());
+                            const int tile = task / plan().strip.groups;
+                            awaitRows(plan(), now(), tile * 16, 16);
+                            fetchRowSlots<Selected, Block>(plan().strip, Block ? rows : now(), plan().position, tile * 16, 16, banks[now()].shortlist, all.tag(now()), slots);
+                            stageKeys(sparseArgs.attention, all, slots[threadIdx.x & 15u], bank.keys[threadIdx.x >> 5]);
+                            __syncthreads();
+                            if (!wave()) all.phase(now()).await(Heads, heads);
+                            else all.phase(now()).await(Values, unsigned(wave()) * plan().strip.pv); // These scores replace those of the last wave.
+                            multiplyKeys(operands(), plan().strip, task, bank, scores(), job, Results{banks[now()].discarded, true});
+                            all.phase(now()).arrive(Logits);
+                        }
+                        put(frame.dealt, (parked(frame.dealt) + plan().tasks(10 * wave())) % blocks());
+                    }
+                    if (!wave()) put(frame.values, parked(frame.dealt)); // The same in every wave: a value task stays with its block.
+                    put(frame.kept, 0u);
+#pragma unroll 1
+                    for (put(frame.row, 0u); now() < rows; put(frame.row, now() + 1u))
+                    {
+                        const auto task = [&] { return turn(parked(frame.values) + now() * kValueBlocks); };
+                        if (task() >= plan().strip.pv || wave() >= plan().waves()) continue;
+                        auto &bank = *reinterpret_cast<ValueBank *>(storage);
+                        auto &kept = reinterpret_cast<KeptValues *>(storage + kKeptAt)[parked(frame.kept)];
+                        float m = 0.f, l = 0.f, o[4] = {};
+                        awaitRows(plan(), now(), 0, plan().strip.live);
+                        stageValueRows<Selected, Block>(sparseArgs.attention, all, now(), plan(), task(), 10 * wave(), bank);
+                        all.phase(now()).await(Logits, scored());
+                        if (!Selected && wave()) kept.load(m, l, o);
+                        multiplyValues(operands(), plan(), task(), 10 * wave(), bank, scores(), m, l, o, Results{banks[now()].discarded, true});
+                        if (!Selected && wave() + 1 < plan().waves()) kept.store(m, l, o);
+                        all.phase(now()).arrive(Values);
+                        put(frame.kept, parked(frame.kept) + 1u);
+                    }
                 }
             }
-            // The output blocks load their panels now, so only the attention blocks merge.
+            // The output blocks load their panels now, so only the attention blocks merge: all of them, also those that took no keys and values.
             if (b() < roles().attention)
 #pragma unroll 1
             for (put(frame.row, 0u); now() < rows; put(frame.row, now() + 1u))
             {
-                const auto half = [&] { return (b() + roles().attention - now() * halves % roles().attention) % roles().attention; };
+                const auto half = [&] { return RowsSchedule::mergeTask(roles(), b(), now(), halves); };
                 if (half() >= halves) continue;
                 const float2 rotation = outputRotation(operands(), plan().position, half());
                 all.phase(now()).await(Values, unsigned(plan().waves()) * plan().strip.pv);
