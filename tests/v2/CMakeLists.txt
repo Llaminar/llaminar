@@ -34417,6 +34417,21 @@ add_v2_test(V2_Integration_RecurrentOnlyPipelinePrefixAdmission
     MPI_PROCS 1 NO_MODELS TIMEOUT 60)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_RecurrentOnlyPipelinePrefixAdmission)
 
+# Page rules of the GPU pool: the code that the captured controller runs, on host memory against a simple model.
+add_executable(v2_unit_serving_page_rules unit/kernels/common/Test__ServingPageRulesReplay.cpp)
+target_include_directories(v2_unit_serving_page_rules PRIVATE ${CMAKE_SOURCE_DIR}/src/v2)
+target_link_libraries(v2_unit_serving_page_rules PRIVATE GTest::gtest GTest::gtest_main)
+add_v2_test(V2_Unit_ServingPageRules
+    COMMAND $<TARGET_FILE:v2_unit_serving_page_rules>
+    LABELS "V2;Unit;Kernels;Serving;PagedKV;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
+add_v2_test(V2_Integration_ServingPageRulesReplay
+    COMMAND $<TARGET_FILE:v2_unit_serving_page_rules>
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Serving;PagedKV;Replay;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ServingPageRulesReplay)
+
 # Test: canonical topology-wide CPU/GPU admission and live allocation ledger
 add_executable(v2_test_physical_memory_authority
     unit/planning/Test__PhysicalMemoryAuthority.cpp
