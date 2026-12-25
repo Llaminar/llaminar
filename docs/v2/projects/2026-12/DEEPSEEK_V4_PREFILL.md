@@ -8,7 +8,7 @@ support: [`DEEPSEEK_V4.md`](DEEPSEEK_V4.md). Numerical evidence: [`DEEPSEEK_V4_A
 The [independent cold 32K roofline](DEEPSEEK_V4_ROOFLINE.md) requires **≤482.027 ms**
 at 90%. **Current: 1,786.3 ms, 24.29% of burst and 31.6% of sustained rates** (Dec 25, core
 `e651133a4068`, code `30ceb4d49`). The last step moved the attention sum into the two kernels: Wo-b
-stores each finished tile on both GPUs and the post kernel adds the halves.
+stores each finished tile on both GPUs; the post kernel adds them.
 
 | Exclusive Release, two rounds, four services each | Before | After |
 |---|---:|---:|
