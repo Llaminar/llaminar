@@ -1,6 +1,6 @@
 /**
  * @file CUDADeepSeekV4DraftHead.cuh
- * @brief Device side of CUDADraftHeadPlane: round a row and project it. A block of 256 threads, eight warps, one column per warp.
+ * @brief Device side of CUDADraftHeadPlane: round up to eight rows and project them. A block of 256 threads; a warp has 16 columns at a time.
  */
 #pragma once
 #include "CUDADeepSeekV4DraftHead.h"
@@ -10,11 +10,12 @@ namespace llaminar2::deepseek4::draft_head
 {
 namespace
 {
-    /** @brief One rounded row in shared memory. */
-    struct Row
+    constexpr int kBlocks = CUDADraftHeadPlane::kMaxWidth / CUDADraftHeadPlane::kBlock, kAhead = 8; ///< Blocks of a full row; blocks that travel together.
+    /** @brief The rounded rows in shared memory, in the order of the second tensor-core operand: lane 4 n + t has the bytes 4 t.. and 16 + 4 t.. of row n. */
+    struct Rows
     {
-        uint4 codes[CUDADraftHeadPlane::kMaxWidth / 16];
-        float scales[CUDADraftHeadPlane::kMaxWidth / CUDADraftHeadPlane::kBlock]; ///< Include 1 / kScaleUnit.
+        uint2 codes[kBlocks][32];
+        float scales[kBlocks][CUDADraftHeadPlane::kMaxRows]; ///< Include 1 / kScaleUnit.
     };
     constexpr float kPerScaleUnit = 1.f / CUDADraftHeadPlane::kScaleUnit; ///< Exact: the unit is a power of two.
     /**
@@ -31,63 +32,97 @@ namespace
         scale = finite ? __fdiv_rn(top, 127.f) : NAN;
         return top > 0.f && finite ? static_cast<int>(rintf(__fdiv_rn(x, scale))) : 0;
     }
-    /** @brief Round @p values into @p row. Every thread of the block calls it; the row is complete behind the barrier at its end. */
-    __device__ __forceinline__ void round(const float *values, int width, Row &row)
+    /** @brief Round @p values into row @p n. Every thread of the block calls it; the row is complete behind the barrier at its end. */
+    __device__ __forceinline__ void round(const float *values, int width, int n, Rows &rows)
     {
-        const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-#pragma unroll 1
-        for (int block = warp; block < width / CUDADraftHeadPlane::kBlock; block += 8)
+        constexpr int kOwn = kBlocks / 8;
+        const int warp = threadIdx.x >> 5, k = threadIdx.x & 31, blocks = width / CUDADraftHeadPlane::kBlock;
+        float x[kOwn]; // All values leave together. One after the other they cost a memory trip each, 10 us per row.
+#pragma unroll
+        for (int i = 0; i < kOwn; ++i)
         {
+            const int block = warp + 8 * i;
+            asm volatile("ld.global.f32 %0,[%1];" : "=f"(x[i]) : "l"(values + (block < blocks ? block : 0) * CUDADraftHeadPlane::kBlock + k));
+        }
+#pragma unroll
+        for (int i = 0; i < kOwn; ++i)
+        {
+            const int block = warp + 8 * i;
+            if (block >= blocks) break;
             float scale;
-            reinterpret_cast<std::int8_t *>(row.codes)[block * CUDADraftHeadPlane::kBlock + lane] = static_cast<std::int8_t>(roundBlock(values[block * CUDADraftHeadPlane::kBlock + lane], scale));
-            if (!lane) row.scales[block] = scale * kPerScaleUnit;
+            const int code = roundBlock(x[i], scale);
+            reinterpret_cast<std::int8_t *>(&rows.codes[block][4 * n + (k & 15) / 4])[(k & 3) + (k >> 4) * 4] = static_cast<std::int8_t>(code);
+            if (!k) rows.scales[block][n] = scale * kPerScaleUnit;
         }
         __syncthreads();
     }
 
-    /** @brief One column on its way: 16 codes per lane and packet of 512, and the pair of scales that holds this lane's. */
-    struct Column
+    /** @brief What one lane needs of kAhead blocks of a group of columns. */
+    struct Chunk
     {
-        uint4 codes[8];
-        unsigned scales[8];
+        uint4 codes[kAhead], scales[kAhead / 4];
     };
-    __device__ __forceinline__ void request(const CUDADraftHeadPlane &plane, int column, Column &to)
+    __device__ __forceinline__ uint4 issue(const void *from)
     {
-        if (column >= plane.columns) return;
-        const int lane = threadIdx.x & 31;
-        const std::int8_t *const codes = plane.codes + static_cast<std::size_t>(column) * plane.width + 16 * lane;
-        const auto *const scales = reinterpret_cast<const unsigned *>(plane.scales + static_cast<std::size_t>(column) * (plane.width / CUDADraftHeadPlane::kBlock)) + (lane >> 2);
-#pragma unroll
-        for (int q = 0; q < 8; ++q)
-            if (q * 512 < plane.width)
-            {
-                uint4 v;
-                asm volatile("ld.global.v4.u32 {%0,%1,%2,%3},[%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(codes + 512 * q)); // Issue now, not at the first use.
-                to.codes[q] = v;
-                asm volatile("ld.global.u32 %0,[%1];" : "=r"(to.scales[q]) : "l"(scales + 8 * q)); // 16 blocks, two per word.
-            }
+        uint4 v;
+        asm volatile("ld.global.v4.u32 {%0,%1,%2,%3},[%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(from)); // Issue now, not at the first use.
+        return v;
     }
-    /** @return The logit of one arrived column, valid in lane zero: exact integer dots of half blocks, FP32 chain over the packets, then a tree over the lanes. */
-    __device__ __forceinline__ float project(const Row &row, const Column &column, int width)
+    __device__ __forceinline__ void request(const CUDADraftHeadPlane &plane, int group, int block, Chunk &to)
     {
+        if (group * CUDADraftHeadPlane::kGroup >= plane.columns) return;
         const int lane = threadIdx.x & 31;
-        float sum = 0.f;
+        const std::size_t blocks = static_cast<std::size_t>(group) * (plane.width / CUDADraftHeadPlane::kBlock) + block;
+        const auto *const codes = plane.codes + blocks * 512 + 16 * lane;
+        const auto *const scales = reinterpret_cast<const std::uint8_t *>(plane.scales) + blocks * 32 + 16 * (lane >> 2);
 #pragma unroll
-        for (int q = 0; q < 8; ++q)
-            if (q * 512 < width)
+        for (int b = 0; b < kAhead; ++b) to.codes[b] = issue(codes + 512 * b);
+#pragma unroll
+        for (int q = 0; q < kAhead / 4; ++q) to.scales[q] = issue(scales + 128 * q);
+    }
+    __device__ __forceinline__ float halfOf(unsigned bits) { return __half2float(__ushort_as_half(static_cast<unsigned short>(bits))); }
+
+    /**
+     * @brief Project the held rows on all columns of the plane. A warp takes every n-th group of 16 columns; the next blocks travel during the products of these.
+     * @param emit Called as emit(column, row, value) by one lane for every logit, also for rows that nobody rounded: their values mean nothing.
+     */
+    template <class Emit>
+    __device__ __forceinline__ void project(const CUDADraftHeadPlane &plane, const Rows &rows, Emit &&emit)
+    {
+        const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3, blocks = plane.width / CUDADraftHeadPlane::kBlock, step = static_cast<int>(gridDim.x) * 8;
+        Chunk arriving;
+        int group = static_cast<int>(blockIdx.x) * 8 + static_cast<int>(threadIdx.x >> 5);
+        request(plane, group, 0, arriving);
+#pragma unroll 1
+        for (; group * CUDADraftHeadPlane::kGroup < plane.columns; group += step)
+        {
+            float sum[4] = {};
+#pragma unroll 1
+            for (int first = 0; first < blocks; first += kAhead)
             {
-                const uint4 x = row.codes[q * 32 + lane], w = column.codes[q];
-                int dot = __dp4a(static_cast<int>(w.x), static_cast<int>(x.x), 0);
-                dot = __dp4a(static_cast<int>(w.y), static_cast<int>(x.y), dot);
-                dot = __dp4a(static_cast<int>(w.z), static_cast<int>(x.z), dot);
-                dot = __dp4a(static_cast<int>(w.w), static_cast<int>(x.w), dot);
-                const unsigned pair = column.scales[q];
-                const float scale = __half2float(__ushort_as_half(static_cast<unsigned short>(lane & 2 ? pair >> 16 : pair & 0xffffu)));
-                sum = fmaf(static_cast<float>(dot), row.scales[q * 16 + (lane >> 1)] * scale, sum);
+                const Chunk now = arriving;
+                const bool last = first + kAhead == blocks;
+                request(plane, last ? group + step : group, last ? 0 : first + kAhead, arriving);
+#pragma unroll
+                for (int b = 0; b < kAhead; ++b)
+                {
+                    const uint4 a = now.codes[b];
+                    const uint2 x = rows.codes[first + b][lane];
+                    int dot[4];
+                    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%10,%10,%10};"
+                                 : "=r"(dot[0]), "=r"(dot[1]), "=r"(dot[2]), "=r"(dot[3]) : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(x.x), "r"(x.y), "r"(0));
+                    const uint4 four = now.scales[b >> 2];
+                    const unsigned pair = (b & 3) == 0 ? four.x : (b & 3) == 1 ? four.y : (b & 3) == 2 ? four.z : four.w;
+                    const float w[2] = {halfOf(pair & 0xffffu), halfOf(pair >> 16)};
+                    const float2 scale = *reinterpret_cast<const float2 *>(&rows.scales[first + b][2 * t]);
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) sum[i] = fmaf(static_cast<float>(dot[i]), (i & 1 ? scale.y : scale.x) * w[i >> 1], sum[i]);
+                }
             }
 #pragma unroll
-        for (int stride = 16; stride > 0; stride >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, stride);
-        return sum;
+            for (int i = 0; i < 4; ++i)
+                if (const int column = group * CUDADraftHeadPlane::kGroup + g + 8 * (i >> 1); column < plane.columns) emit(column, 2 * t + (i & 1), sum[i]);
+        }
     }
 }
 } // namespace llaminar2::deepseek4::draft_head

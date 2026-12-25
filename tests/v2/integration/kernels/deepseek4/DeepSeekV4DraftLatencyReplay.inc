@@ -172,8 +172,8 @@ TEST_F(DeepSeekV4CUDAKernels, DSparkGreedyMarkovHeldRankReplay)
 }
 
 /**
- * @return The logits that CUDADraftHeadPlane defines for one row, computed on the CPU with the same roundings, chains and folds: 32 lanes with one half block of
- * every packet of 512 values each, exact integer dots, then a tree over the lanes.
+ * @return The logits that CUDADraftHeadPlane defines for one row, computed on the CPU with the same roundings: an exact integer dot per block of 32 values and one
+ * fused chain over the blocks.
  */
 std::vector<float> draftHeadOracle(const std::vector<std::uint16_t> &weights, int columns, int width, const std::vector<float> &input)
 {
@@ -207,17 +207,14 @@ std::vector<float> draftHeadOracle(const std::vector<std::uint16_t> &weights, in
             scale[b] = wanted > 0.f ? std::ldexp(std::ceil(mantissa * 2048.f) / 2048.f, exponent) : 0.f;
             roundRow(&values[b * block], scale[b] / 1024.f, &codes[b * block]);
         }
-        std::array<float, 32> lane{};
-        for (int l = 0; l < 32; ++l)
-            for (int q = 0; q < width / 512; ++q)
-            {
-                int dot = 0;
-                for (int k = 0; k < 16; ++k) dot += int(codes[q * 512 + l * 16 + k]) * int(row[q * 512 + l * 16 + k]);
-                lane[l] = std::fma(static_cast<float>(dot), rowScale[q * 16 + l / 2] * scale[q * 16 + l / 2], lane[l]);
-            }
-        for (int stride = 16; stride > 0; stride >>= 1)
-            for (int l = 0; l < stride; ++l) lane[l] += lane[l + stride];
-        out[column] = lane[0];
+        float sum = 0.f;
+        for (int b = 0; b < blocks; ++b)
+        {
+            int dot = 0;
+            for (int k = 0; k < block; ++k) dot += int(codes[b * block + k]) * int(row[b * block + k]);
+            sum = std::fma(static_cast<float>(dot), rowScale[b] * scale[b], sum);
+        }
+        out[column] = sum;
     }
     return out;
 }

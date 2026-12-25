@@ -31,31 +31,22 @@ namespace
     };
     struct Scratch
     {
-        draft_head::Row row;
+        draft_head::Rows rows;
         float slots[kThreads];
         float warpValues[kWarps];
         int warpIds[kWarps];
     };
 
     /** @brief Logits of the own columns. @return The best column of this thread: lowest identifier among equal logits. */
-    __device__ __forceinline__ CudaArgmaxPair projectOwn(const CUDANextNSplitProposalBinding &b, Scratch &s)
+    __device__ __forceinline__ CudaArgmaxPair projectOwn(const CUDANextNSplitProposalBinding &b, const Scratch &s)
     {
         CudaArgmaxPair best{-FLT_MAX, INT_MAX};
-        const int step = static_cast<int>(gridDim.x) * int(kWarps);
-        int column = static_cast<int>(blockIdx.x) * int(kWarps) + static_cast<int>(threadIdx.x >> 5);
-        draft_head::Column arriving;
-        draft_head::request(b.head, column, arriving);
-#pragma unroll 1
-        for (; column < b.head.columns; column += step)
-        {
-            const draft_head::Column now = arriving;
-            draft_head::request(b.head, column + step, arriving); // The next column travels during the products of this one.
-            const float value = draft_head::project(s.row, now, b.head.width);
-            if (threadIdx.x & 31u) continue;
+        draft_head::project(b.head, s.rows, [&](int column, int row, float value) {
+            if (row) return; // One row is held.
             const int token = b.head.first + column;
             b.logits[token] = value;
             if (argmax_better(value, token, best.value, best.index)) best = {value, token};
-        }
+        });
         return best;
     }
 
@@ -67,7 +58,7 @@ namespace
         const auto &p = b.proposal;
         const unsigned t = threadIdx.x;
         constexpr int columns = CUDANextNProposal::kColumnsPerPartial;
-        draft_head::round(b.hidden, b.head.width, s.row);
+        draft_head::round(b.hidden, b.head.width, 0, s.rows);
         const auto own = cuda_argmax_block_reduce(projectOwn(b, s), s.warpValues, s.warpIds);
         if (!t)
         {
@@ -155,7 +146,7 @@ CUDANextNSplitProposalProgram CUDANextNSplitProposalProgram::prepare(DeviceId de
     const auto native = Boundary::prepare(device, reinterpret_cast<const void *>(nextNSplitProposalKernel), kThreads, 0u, generation);
     const auto [first, columns] = ownColumns(p.vocab, b.peer.rank, members);
     if (b.head.first != first || b.head.columns != columns) throw std::invalid_argument("DeepSeek-V4 split NextN proposal has the head columns of another participant");
-    const auto rounds = (static_cast<std::size_t>(columns) + kWarps - 1u) / kWarps;
+    const auto rounds = (static_cast<std::size_t>(CUDADraftHeadPlane::groups(columns)) + kWarps - 1u) / kWarps;
     const auto blocks = static_cast<unsigned>(std::min({kMaxBlocks, static_cast<std::size_t>(native.maximumGrid()), rounds}));
     if (!blocks) throw std::invalid_argument("DeepSeek-V4 split NextN proposal has no resident grid");
     return CUDANextNSplitProposalProgram(std::make_shared<const Impl>(Impl{args, native, blocks}));
