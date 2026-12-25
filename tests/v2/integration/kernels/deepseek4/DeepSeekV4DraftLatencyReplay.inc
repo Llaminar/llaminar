@@ -315,7 +315,11 @@ TEST_F(DeepSeekV4CUDAKernels, NextNSplitProposalReplay)
             ASSERT_TRUE(graph.instantiate());
             ASSERT_TRUE(graph.launch());
             const auto got = download(logits);
-            EXPECT_EQ(std::memcmp(got.data() + first, all.data() + first, std::size_t(end - first) * sizeof(float)), 0);
+            int wrong = 0;
+            float apart = 0.f;
+            for (int i = first; i < end; ++i)
+                if (qat::bitsOf(got[i]) != qat::bitsOf(all[i])) ++wrong, apart = std::max(apart, std::abs(got[i] - all[i]));
+            EXPECT_EQ(wrong, 0) << "of " << end - first << " logits, at most " << apart << " apart";
             for (int i = 0; i < vocab; ++i)
                 if (i < first || i >= end) ASSERT_EQ(got[i], poison) << i;
             EXPECT_EQ(download(winner), download(wholeWinner));

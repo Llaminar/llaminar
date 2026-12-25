@@ -24,9 +24,9 @@ namespace
                 // Codes belong to the rounded scale: the largest value may then need more than 127 of them.
                 (void)draft_head::roundBlock(__uint_as_float(bits << 16), scale);
                 const __half stored = __float2half_ru(scale * CUDADraftHeadPlane::kScaleUnit);
-                const float unit = __half2float(stored) / CUDADraftHeadPlane::kScaleUnit;
+                const float unit = __half2float(stored) * draft_head::kPerScaleUnit;
                 const float x = __uint_as_float(bits << 16);
-                codes[at] = static_cast<std::int8_t>(unit > 0.f ? rintf(x / unit) : 0.f);
+                codes[at] = static_cast<std::int8_t>(unit > 0.f ? rintf(__fdiv_rn(x, unit)) : 0.f);
                 if (!lane) scales[static_cast<std::size_t>(column) * perColumn + block] = __half_as_ushort(stored);
             }
         }

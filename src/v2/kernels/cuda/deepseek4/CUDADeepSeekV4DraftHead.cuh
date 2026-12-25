@@ -16,7 +16,11 @@ namespace
         uint4 codes[CUDADraftHeadPlane::kMaxWidth / 16];
         float scales[CUDADraftHeadPlane::kMaxWidth / CUDADraftHeadPlane::kBlock]; ///< Include 1 / kScaleUnit.
     };
-    /** @brief Round 32 values of one warp, one per lane. A value that is not finite makes the scale NaN, and the proposal traps on its logits. */
+    constexpr float kPerScaleUnit = 1.f / CUDADraftHeadPlane::kScaleUnit; ///< Exact: the unit is a power of two.
+    /**
+     * @brief Round 32 values of one warp, one per lane. The divisions round correctly although the build asks for approximate ones: the codes are a definition.
+     * A value that is not finite makes the scale NaN, and the proposal traps on its logits.
+     */
     __device__ __forceinline__ int roundBlock(float x, float &scale)
     {
         float top = fabsf(x);
@@ -24,8 +28,8 @@ namespace
 #pragma unroll
         for (int stride = 16; stride > 0; stride >>= 1) top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, stride));
         finite = __all_sync(0xffffffffu, finite);
-        scale = finite ? top / 127.f : NAN;
-        return top > 0.f && finite ? static_cast<int>(rintf(x / scale)) : 0;
+        scale = finite ? __fdiv_rn(top, 127.f) : NAN;
+        return top > 0.f && finite ? static_cast<int>(rintf(__fdiv_rn(x, scale))) : 0;
     }
     /** @brief Round @p values into @p row. Every thread of the block calls it; the row is complete behind the barrier at its end. */
     __device__ __forceinline__ void round(const float *values, int width, Row &row)
@@ -36,7 +40,7 @@ namespace
         {
             float scale;
             reinterpret_cast<std::int8_t *>(row.codes)[block * CUDADraftHeadPlane::kBlock + lane] = static_cast<std::int8_t>(roundBlock(values[block * CUDADraftHeadPlane::kBlock + lane], scale));
-            if (!lane) row.scales[block] = scale / CUDADraftHeadPlane::kScaleUnit;
+            if (!lane) row.scales[block] = scale * kPerScaleUnit;
         }
         __syncthreads();
     }
