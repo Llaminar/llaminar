@@ -6,11 +6,27 @@ support: [`DEEPSEEK_V4.md`](DEEPSEEK_V4.md). Numerical evidence: [`DEEPSEEK_V4_A
 ## Current target
 
 The [independent cold 32K roofline](DEEPSEEK_V4_ROOFLINE.md) requires **≤482.027 ms**
-at 90%. Join188 (HCA only) reached 21.72% in 1,997.342 ms. Window191 added the
-window layers. Stripe227 passed 43 focused CUDA replays on the H100 pair
-(`4a96a16b9c8e1c56`), including two-party CSA, staged Wo and mapped return.
-Exclusive Release: Window191 → Stripe227, 1,994.120 → 2,000.001 ms. All four
-pairs regressed. Stripe227 reached 21.69% of burst, 28.22% of sustained rates.
+at 90%. **Current: 1,809.5 ms, 23.97% of burst and 31.19% of sustained rates** (Dec 25, core
+`e5e17b96fe20`, code `c9c220acb`; mean of two exclusive services, 1,806.4 / 1,812.6 ms).
+Stripe227 took 2,000.0 ms. The last step moved the two window-only layers from the scalar
+FP32 reader to the transposed tensor-core reader:
+
+| Exclusive Release, two services each | Before | After |
+|---|---:|---:|
+| Engine prefill | 1,835.9 ms | 1,809.5 ms |
+| TTFT | 1,864.8 ms | 1,839.0 ms |
+| Ordinary decode per token | 4.608 ms | 4.607 ms |
+
+The sums associate differently, so output bits change. One pass of the frozen 1,152-answer
+panel scored 469 (earlier baseline 469; vLLM 475/467/477): difference −0.347 points, one-sided
+95% lower bound −1.360 above the −2.0 margin; 919 texts equal the baseline's. Not superiority,
+and not a test of mixed CPU/GPU service. The prefix identity advanced to v3 after that run;
+it changes keys only. `CountedTransposedWindowReplay` checks the reader against an FP64 host
+reference (relative error 0.0019, limit 0.01).
+
+Largest phases of the pre-attention grid before this step, one instrumented run, ms per prefill:
+sparse attention 279, Wo 217, query and index heads 143, normalized projections 112, HC write,
+mixer and read 110, shortlist scoring 84.
 
 ## Historical vLLM comparison
 
@@ -55,12 +71,6 @@ At 12,288 rows, the original automatic Hopper TP2 arithmetic (`1bd314fd3ecd…`)
 3.913 s cold and 4.053 s TTFT. The E4M3 indexer (`640b3ba6f0c0…`) took 3.897 s and
 4.036 s. Both passed 32 CUDA replays; the latter also passed 94 paired checks.
 **Neither passed the blinded answer gates.** Small replays cannot transfer answer quality.
-
-### Earlier controls
-
-At 4,096 rows `b136fe90f` took 7.20–7.25 s. `c39fafd07` and `0fecf3e1e` reached 4.372 and 4.343 s
-but failed the numerical gate. At 12,288 rows `df0162638480…` reached 3.913 s with compensated HC;
-47/47 short TP2 checks passed but blinded answers failed (27/72 vs 31/72).
 
 ## Arithmetic
 
@@ -140,9 +150,9 @@ The default cap stays 512 (`src/v2/utils/PrefillGraphBucketDefaults.h`).
 Hopper dense TP joins the prior FFN write, ingress, attention, raw KV retirement
 and both Wo stages before the sum. Empty chunks submit no compute.
 
-- Grouped: windows retain K16/term order. Interior split Wo uses transposed BF16
-  queries at 32 heads for HCA and CSA. Other compressed layers read FP32 heads
-  and decoded K16. Wo retires Q before head reuse.
+- Grouped: interior split Wo uses transposed BF16 queries at 32 heads in window,
+  HCA and CSA layers. Other compressed layers read FP32 heads and decoded K16;
+  other windows retain K16/term order. Wo retires Q before head reuse.
 - Exact: FP32 residual and sum. The fixed split BF16 reader uses two CTAs per
   SM, transposed integer MMA and an ordered FP32 head fold. Wo maps bound each
   group to physical rows, not an M64-rounded allocation.
