@@ -816,6 +816,7 @@ namespace llaminar2
          * @param replacement_terminal Existing node that completes after it.
          * @return This graph.
          * @details In a heterogeneous ticket graph the terminal also owns the transaction contract, which moves with it.
+         * An ordinary graph may still have its implicit terminal (the first leaf); the replacement then becomes the explicit one.
          */
         ComputeGraph &advanceTerminal(const std::string &current_terminal, const std::string &replacement_terminal);
 

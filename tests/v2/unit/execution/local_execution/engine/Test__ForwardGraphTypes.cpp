@@ -5407,6 +5407,27 @@ TEST(Test__ForwardGraphTypes, AppendedTerminalKeepsTheTransactionContractLast)
     }
 }
 
+/** @test A stage graph that never named its terminal (a pipeline head with a host tail) accepts an appended placement release. */
+TEST(Test__ForwardGraphTypes, AppendedTerminalReplacesAnImplicitLeaf)
+{
+    ComputeGraph graph;
+    const auto add = [&](const char *name) {
+        addFakeSegmentStage(graph, name, true, false, ComputeStageType::COPY, false, false, false, nullptr, DeviceId::cuda(0));
+    };
+    add("hidden");
+    const auto prior = graph.terminalNode();
+    ASSERT_EQ(prior, "hidden");
+    // The caller appends its boundaries before it moves the terminal, exactly as the placement decorator does.
+    add("acquire");
+    add("release");
+    graph.addDependency("hidden", "acquire");
+    graph.addDependency("release", "hidden");
+    ASSERT_NE(graph.terminalNode(), prior);
+    EXPECT_NO_THROW(graph.advanceTerminal(prior, "release"));
+    EXPECT_EQ(graph.terminalNode(), "release");
+    EXPECT_THROW(graph.advanceTerminal(prior, "acquire"), std::logic_error);
+}
+
 /** @test A runtime sum is recorded directly only when its whole domain records together; a host boundary never is. */
 TEST(Test__ForwardGraphTypes, DirectRecordingAdmitsRuntimeCollectivesOnlyWithADomain)
 {

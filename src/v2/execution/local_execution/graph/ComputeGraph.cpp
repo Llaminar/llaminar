@@ -737,8 +737,10 @@ namespace llaminar2
     {
         if (requiresHeterogeneousTicketSegmentation(native_capture_envelope_))
             return moveHeterogeneousTicketTransactionTerminal(current_terminal, replacement_terminal);
-        if (terminalNode() != current_terminal)
-            throw std::logic_error("Terminal move does not name the graph's current terminal");
+        // Without an explicit terminal, terminalNode() is the first leaf: appending the replacement has already changed it.
+        if (!terminal_node_.empty() && terminal_node_ != current_terminal)
+            throw std::logic_error("Terminal move from '" + current_terminal + "' does not name the graph's current terminal '" +
+                terminal_node_ + "'");
         setTerminalNode(replacement_terminal);
         return *this;
     }
