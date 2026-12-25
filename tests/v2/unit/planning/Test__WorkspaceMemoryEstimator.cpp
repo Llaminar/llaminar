@@ -2144,12 +2144,12 @@ TEST(Test__WorkspaceMemoryEstimator,
     const size_t quantized_bytes =
         WorkspaceMemoryEstimator::estimate(quantized, geometry);
 
-    // Wrapper and nested cuBLAS adapter retain separate captured triplets.
+    // Only the cuBLAS adapter retains a captured pointer triplet; the wrapper passes its operands on.
     // Device-owned projection outputs need no host-mapped redirect.
-    constexpr size_t kSixAlignedPointerArrays = 6ULL * 256ULL;
+    constexpr size_t kAlignedPointerArrays = 3ULL * 256ULL;
     EXPECT_EQ(
         floating_bytes - quantized_bytes,
-        kSixAlignedPointerArrays + floating_gemm_abi::kBlasMatmulWorkspaceBytes);
+        kAlignedPointerArrays + floating_gemm_abi::kBlasMatmulWorkspaceBytes);
 }
 
 TEST(Test__WorkspaceMemoryEstimator, PreparedEmbeddingPathDoesNotReserveEmbeddingTableTemp)

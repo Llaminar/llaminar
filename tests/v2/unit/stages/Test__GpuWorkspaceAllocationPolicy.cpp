@@ -4085,8 +4085,10 @@ TEST(Test__GpuWorkspaceAllocationPolicy, MTPVerifierGDNStateSnapshotsUseDecodeEq
                   "max_snapshot_rows>=seq_len"),
               std::string::npos);
     EXPECT_NE(cuda_batched_compact.find(
-                  "if(request_seq_len<=8||complete_verifier_capture)"),
+                  "constboolscalar_recurrence=request_seq_len<=8||complete_verifier_capture;"),
               std::string::npos);
+    expectNeedleBefore(cuda_batched_compact, "if(scalar_recurrence){", "returnlaunch_cuda_gdn_recurrent_step(",
+                       "The scalar recurrence must be the one that this condition selects.");
     EXPECT_NE(cuda_batched_compact.find(
                   "device_effective_seq_len,0,state_snapshots,"
                   "snapshot_stride_floats,max_snapshot_rows,"

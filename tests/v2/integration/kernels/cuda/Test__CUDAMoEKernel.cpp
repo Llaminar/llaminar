@@ -21054,23 +21054,20 @@ TEST_F(Test__CUDAMoEKernel, PrefillRouterEqualsSeparateLogitsAndTopK)
         ASSERT_EQ(cudaMalloc(&codes, 2 * published + 4), cudaSuccess);
         float *scales = reinterpret_cast<float *>(codes + packets * 32);
         float *fused = device + host.size(), *separate = fused + outputs;
-        cudaGraph_t graph = nullptr;
-        ASSERT_EQ(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeGlobal), cudaSuccess);
+        ScopedCudaTestGraph graph(stream_, "prefill router");
         ASSERT_TRUE(cudaMoE_route_prefill_topk(hidden, gate, fused, fused + logits, fused + logits + routes,
             c.rows, c.width, c.experts, c.top_k, c.normalize, live,
             quantized ? codes : nullptr, quantized ? scales : nullptr, 0, stream_));
-        ASSERT_EQ(cudaStreamEndCapture(stream_, &graph), cudaSuccess);
+        ASSERT_TRUE(graph.finishAndInstantiate());
         size_t nodes = 0;
-        ASSERT_EQ(cudaGraphGetNodes(graph, nullptr, &nodes), cudaSuccess);
+        ASSERT_EQ(cudaGraphGetNodes(graph.nativeGraphForInspection(), nullptr, &nodes), cudaSuccess);
         EXPECT_EQ(nodes, 1u);
-        cudaGraphExec_t executable = nullptr;
-        ASSERT_EQ(cudaGraphInstantiate(&executable, graph, 0), cudaSuccess);
         for (const int rows : {c.rows, c.rows - 1, 1, 0, c.rows})
         {
             SCOPED_TRACE("live=" + std::to_string(rows));
             ASSERT_EQ(cudaMemcpyAsync(live, &rows, sizeof(rows), cudaMemcpyHostToDevice, stream_), cudaSuccess);
             ASSERT_EQ(cudaMemsetAsync(fused, 0x7e, 2 * outputs * sizeof(float), stream_), cudaSuccess);
-            ASSERT_EQ(cudaGraphLaunch(executable, stream_), cudaSuccess);
+            ASSERT_TRUE(graph.launch());
             ASSERT_TRUE(cudaMoE_route_logits(hidden, gate, separate, c.rows, c.width, c.experts, 0, stream_));
             ASSERT_TRUE(cudaMoE_softmax_topk(separate, separate + logits, separate + logits + routes,
                 c.rows, c.experts, c.top_k, c.normalize, 0, stream_, live, nullptr));
@@ -21094,8 +21091,6 @@ TEST_F(Test__CUDAMoEKernel, PrefillRouterEqualsSeparateLogitsAndTopK)
             EXPECT_EQ(std::memcmp(&got[logits], &want[logits], routes * sizeof(float)), 0) << "experts";
             EXPECT_EQ(std::memcmp(&got[logits + routes], &want[logits + routes], routes * sizeof(float)), 0) << "weights";
         }
-        EXPECT_EQ(cudaGraphExecDestroy(executable), cudaSuccess);
-        EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
         EXPECT_EQ(cudaFree(codes), cudaSuccess);
         EXPECT_EQ(cudaFree(live), cudaSuccess);
         EXPECT_EQ(cudaFree(device), cudaSuccess);
