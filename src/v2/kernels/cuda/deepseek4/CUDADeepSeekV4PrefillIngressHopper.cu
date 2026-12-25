@@ -102,7 +102,7 @@ HopperIngressMaps bindHopperIngressMaps(const PrefillIngressArgs &a, std::span<s
         require(hot && a.query.count>=1u && a.query.count<=2u && a.query.reduction == 1024u &&
                 a.queryFinish.headDim == 512 && a.queryFinish.rope.ropeDim == 64 &&
                 a.queryOwner == QueryFinishOwner::CountedWarp &&
-                (a.query.count == 1u || (a.indexFinish.heads == 64 && a.indexFinish.headDim == 128 &&
+                (a.query.count == 1u || (a.indexFinish.heads == 64 && a.indexFinish.headDim == 128 && a.indexFinish.rope.ropeDim == 64 &&
                     a.indexerArithmetic == IndexerArithmetic::HopperDirectQuery)),
             "DeepSeek-V4 FP8 query wave requires the released bottleneck geometry");
         const auto set8=[&](CUtensorMap &target,const void *base,std::uint64_t pitch,std::uint64_t height,unsigned boxRows)
