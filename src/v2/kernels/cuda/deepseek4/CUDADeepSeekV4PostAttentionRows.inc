@@ -7,6 +7,19 @@
  */
 #include "kernels/deepseek4/DeepSeekV4RowsFlow.h"
 
+namespace llaminar2::deepseek4::cuda
+{
+/**
+ * @brief Arguments of every row, passed by value. Rows behind the live ones are not read.
+ * @details From global memory every block would first wait for the pointers that say what it has to load: 1.7 us per layer, 2.7 us with a cold L2 (H100 NVL).
+ */
+struct PackedDecodePostRowTable
+{
+    PackedDecodePostArguments row[decode_flow::PostAttentionRowsSchedule::kMaxRows];
+};
+static_assert(sizeof(PackedDecodePostRowTable) + sizeof(void *) + sizeof(std::uint64_t) <= 32764u, "a kernel takes at most 32,764 bytes of arguments");
+} // namespace llaminar2::deepseek4::cuda
+
 #if defined(LLAMINAR_DSV4_SHARED_FP8_DECODE_TU)
 #include "CUDADeepSeekV4PostAttentionRowsFlow.cuh"
 namespace llaminar2::deepseek4::cuda
@@ -35,7 +48,7 @@ static_assert(sizeof(PackedDecodePostArguments) <= decode_flow::kPostRowArgument
 struct PackedDecodePostAttentionRowsProgram::Impl
 {
     NativeCooperativeKernelAdmission admitted;
-    const PackedDecodePostArguments *table;        ///< First argument of the entry: one image per row, in device memory.
+    PackedDecodePostRowTable table;                ///< First argument of the entry: one image per row.
     decode_flow::PostAttentionBank *banks;         ///< Second argument: one bank per row.
     unsigned rows;                                 ///< Third argument.
     std::vector<PackedDecodePostAttentionProgram> sealed; ///< Keep the prepared weights of every row alive.
@@ -70,7 +83,9 @@ PackedDecodePostAttentionRowsProgram PackedDecodePostAttentionRowsProgram::prepa
         throw std::invalid_argument("DeepSeek-V4 post-attention rows: the device does not keep the whole grid resident");
     auto *const images = reinterpret_cast<PackedDecodePostArguments *>(table.data());
     for (unsigned r = 0; r < count; ++r) row_arguments::store(sealed[r].impl_->args, images + r, stream);
-    return PackedDecodePostAttentionRowsProgram(std::make_shared<Impl>(Impl{admitted, images, rows[0].flow, count, std::move(sealed)}));
+    PackedDecodePostRowTable byValue{};
+    for (unsigned r = 0; r < count; ++r) byValue.row[r] = sealed[r].impl_->args;
+    return PackedDecodePostAttentionRowsProgram(std::make_shared<Impl>(Impl{admitted, byValue, rows[0].flow, count, std::move(sealed)}));
 #else
     (void)device, (void)rows, (void)table, (void)stream, (void)workspaceGeneration, (void)reserve;
     throw std::invalid_argument("DeepSeek-V4 post-attention rows: the Hopper entry was not built");
@@ -79,7 +94,7 @@ PackedDecodePostAttentionRowsProgram PackedDecodePostAttentionRowsProgram::prepa
 
 void PackedDecodePostAttentionRowsProgram::record(void *stream, std::uint64_t workspaceGeneration) const
 {
-    auto *table = impl_->table;
+    auto table = impl_->table;
     auto *banks = impl_->banks;
     auto rows = impl_->rows;
     void *params[] = {&table, &banks, &rows};

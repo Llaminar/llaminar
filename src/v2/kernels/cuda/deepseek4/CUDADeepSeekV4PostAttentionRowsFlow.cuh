@@ -471,19 +471,19 @@ const auto request = [&](unsigned row) {
     }
 
     /** @brief postAttentionFlowKernel() for the rows of one grouped target forward, three blocks per SM. */
-    __global__ __launch_bounds__(decode_flow::kThreads, decode_flow::kResidents) void postAttentionRowsFlowKernel(const PackedDecodePostArguments *table,
+    __global__ __launch_bounds__(decode_flow::kThreads, decode_flow::kResidents) void postAttentionRowsFlowKernel(const __grid_constant__ PackedDecodePostRowTable table,
         decode_flow::PostAttentionBank *banks, unsigned rows)
     {
-        visitGrid<GridRegion::Post>(table[0].visit, rows);
+        visitGrid<GridRegion::Post>(table.row[0].visit, rows);
         __shared__ post_attention_rows::Scratch scratch;
-        post_attention_rows::execute<post_attention_flow::PlacedExperts>(table, banks, rows, scratch);
+        post_attention_rows::execute<post_attention_flow::PlacedExperts>(table.row, banks, rows, scratch);
     }
     /** @brief The same for the rows of a DSpark draft block, whose whole experts lie in a static table. */
-    __global__ __launch_bounds__(decode_flow::kThreads, decode_flow::kResidents) void postAttentionDraftRowsFlowKernel(const PackedDecodePostArguments *table,
+    __global__ __launch_bounds__(decode_flow::kThreads, decode_flow::kResidents) void postAttentionDraftRowsFlowKernel(const __grid_constant__ PackedDecodePostRowTable table,
         decode_flow::PostAttentionBank *banks, unsigned rows)
     {
         __shared__ post_attention_rows::Scratch scratch;
-        post_attention_rows::execute<post_attention_flow::StaticExpertTable>(table, banks, rows, scratch);
+        post_attention_rows::execute<post_attention_flow::StaticExpertTable>(table.row, banks, rows, scratch);
     }
 }
 }
