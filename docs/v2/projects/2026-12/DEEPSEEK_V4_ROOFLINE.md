@@ -79,52 +79,42 @@ a breakdown of the current build. The traces do not distinguish bandwidth from s
 
 ## Where cold prefill time goes
 
-Diagnostics of one cold 32,768-ID service of Shards1381, never timing results. Production
-captured stage events on participant 0 gave 1,983.7 ms: post megakernel 824.9, fused sparse
-attention and Wo 484.1, ingress 408.9, striped shortlist 80.7, TP sums 135.0, the terminal
-layer's separate attention and Wo 39.0, rest 11.1. A private rebuild of the four counted
-kernels then stored `%globaltimer` in block zero after every cooperative join: both cards,
-unchanged linked resources, exact completion, prefill 1,992 ms. Useful ms is the matrix
-service below on the slower card.
+Diagnostic trace of the code of `4bd4f6949` (built before its rebase onto master), never a
+timing result: a private rebuild stores the GPU
+clock in every block after each cooperative join (about 1% slower). Mean of the 256 traced
+launches with 16,384 rows, scaled to the 86 of one cold 32K prefill. Useful ms is the
+matrix service [below](#cold-prefill-tensor-engines-limit-useful-work) on the slower card.
 
 | Phase, both chunks, 43 layers | CUDA:0 ms | CUDA:1 ms | Useful ms |
 |---|---:|---:|---:|
-| Post: routed Gate/Up tiles | 312.8 | 309.1 | 92.0 |
-| Post: routed Down tiles | 185.2 | 183.1 | 46.0 |
-| Post: shared Gate/Up and Down | 96.4 | 96.2 | 23.0 |
-| Post: HC write, mixer, read | 130.3 | 129.3 | 1.4 |
-| Post: router, top-k | 34.0 | 33.7 | 3.5 |
-| Post: grouping, fan-out, requantize, ordered fold | 69.2 | 68.8 | – |
-| Sparse attention body, 40 layers; window body, 2 layers | 241.0; 35.2 | 237.9; 36.1 | 50.1 |
-| Wo-A and Wo-B | 215.0 | 216.6 | 119.5 |
-| Ingress: HC mixer, read | 92.7 | 92.2 | 1.4 |
-| Ingress: normalized projections | 107.0 | 107.9 | 47.8 |
-| Ingress: norms, RoPE, raw, compressed commit | 64.0 | 63.3 | – |
-| Ingress: E4M3 Q-B and index query | 144.1 | 143.0 | 34.2 |
-| Striped shortlist score and select | 89.4 | 88.0 | 14.9 |
-| Between kernels: two sums, selectors, terminal attention | 164.8 | 175.6 | 91.2 wire |
-| **Span** | **1,981.1** | **1,980.9** | **433.8** |
+| Pre: HC write, mixer, read | 121.3 | 122.6 | 1.4 |
+| Pre: normalized projections | 110.5 | 111.5 | 47.5 |
+| Pre: raw heads, compressor, key decode | 21.8 | 21.7 | – |
+| Pre: query and index heads | 145.7 | 144.9 | 33.3 |
+| Pre: shortlist | 86.0 | 86.2 | 14.2 |
+| Pre: sparse attention | 258.0 | 257.0 | 48.4 |
+| Pre: raw ring, Wo-a, Wo-b | 226.1 | 226.4 | 116.7 |
+| Post: half of the sum, HC, router, top-k | 162.9 | 163.0 | 4.8 |
+| Post: shared expert | 71.6 | 71.6 | 22.5 |
+| Post: grouping, requantize | 33.6 | 33.5 | – |
+| Post: routed Gate/Up | 264.0 | 263.3 | 89.9 |
+| Post: routed Down | 161.4 | 160.5 | 44.9 |
+| Post: route fold and commit | 50.9 | 51.3 | – |
+| **Both kernels** | **1,713.8** | **1,713.5** | **423.6** |
 
-- No tensor phase is near the calibrated rate: Wo 56%, normalized projections 45%, routed
-  and shared expert tiles 24–29%, Q-B 24%, sparse QK/PV 18%, shortlist 17%.
-- Phases with little or no matrix credit take about 420 ms and the time between kernels
-  165 ms. With every product at the calibrated rate this prefill would still need about
-  1,015 ms (43%). HC stream passes alone take 2.5 ms per layer-chunk; streaming their
-  bytes once needs about 1.2 ms.
-- A routed layer-chunk has a median 658 groups of ≤192 rows (1,669 live M64 panels; 1,536
-  if perfectly packed; largest expert up to 11,730 rows). A K128 stage of three panels
-  takes 2.6 µs: 0.44 waiting on a barrier, 0.83 decoding MXFP4, 1.07 in the chained
-  WGMMAs, 0.25 joining. The post megakernel is one 384-thread CTA per SM at 168 registers,
-  because each lane holds a 64x256 accumulator. Decode, rebasing, SwiGLU, HC passes,
-  fan-out and fold all run on those twelve warps per SM.
-- Outliers: the window layers' attention body costs 8.8 ms per chunk against 1.7–2.3 ms
-  on a ratio-128 layer. In this trace terminal attention and split Wo ran separately
-  (about 22 ms); the shortlist was a third compute kernel on 21 layers.
-- Rejected: a third TMA slot for shared tiles and for routed activations and packed
-  weights (≤2%); decode woven between the chained WGMMAs (spills twice).
-- Kept: the shared Down epilogue wrote 49,152 separate FP32 words per tile, filling half
-  of each 32-byte sector per instruction. Publishing each (even, odd) column pair as one
-  aligned `float2` cut that phase from 58.4 to 27.3 ms with identical values.
+- Between the kernels and at the chunk change about 12 ms remain (165 ms before both sums
+  moved into the kernels).
+- No tensor phase is near the calibrated rate: Wo 52%, normalized projections 43%, routed
+  Gate/Up 34%, shared expert 31%, Down 28%, query and index 23%, sparse attention 19%,
+  shortlist 16%.
+- Phases with little or no matrix credit take about 384 ms. If every matrix product ran at
+  the calibrated rate and nothing else changed, prefill would need about 820 ms
+  (52%). The 90% target therefore also needs these phases to overlap tensor work
+  or disappear; faster tiles alone cannot reach it.
+- Waiting for the slowest block: 4.6% of Gate/Up, 2.6% of Down, 3.2% of sparse attention.
+- A routed layer-chunk has a median of 655 groups of ≤192 rows.
+- The trace still computes all rows of layer 42; the bound counts only the one that the
+  head reads.
 
 ## Same-input vLLM comparison, not a roofline calibration
 
