@@ -382,6 +382,14 @@ private:
     std::vector<std::size_t> free_terminal_rows_;
     std::unique_ptr<PooledRecurrentCheckpointBank> recurrent_;
     std::vector<std::weak_ptr<Suspended>> suspended_; ///< Each belongs only to the seat of its request.
+    /**
+     * @brief Memory for pages that are read from disk, or nothing while too many such reads are under way.
+     *
+     * A cancelled request leaves its read behind and frees its seat, so the seats do not bound them. Each one holds a
+     * record of the page pool, and the requests that run need theirs.
+     */
+    std::optional<PooledPagesImport> beginImport(std::shared_ptr<const PooledPages> head, PooledRows rows);
+    std::size_t imports_ = 0; ///< Those under way.
     std::map<std::uint64_t, Entry> entries_;
     std::uint64_t shared_revision_ = 0;
     std::unique_ptr<PooledPrefixStore> store_; ///< Destroyed first: its transfers hold rows, images and pages.

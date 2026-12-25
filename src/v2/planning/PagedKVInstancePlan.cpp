@@ -184,7 +184,9 @@ std::optional<PackedCPUServingRolePlans> planPackedCPUServingRoles(const PackedC
             // Every idle prompt keeps one immutable root of its own.
             .bank_count = 3 * count + 2 + idle,
             .readers_per_bank = 4,
-            .request_records = 2 * count + 2,
+            // The last page and the next pages of every seat, one copy for the cache, and
+            // the reads of PooledPrefixCache::beginImport(): one more than there are seats.
+            .request_records = 3 * count + 2,
             .forward_workspaces = PagedKVForwardWorkspacePlan{
                 .seats = count, .max_rows = std::min(in.context, in.geometry.chunk_tokens),
                 .heads = role == PagedKVPageRole::Shifted && in.content.shifted_heads ? in.content.shifted_heads : in.content.heads,

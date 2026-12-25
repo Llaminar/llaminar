@@ -245,7 +245,13 @@ On ARM64 the complete Unit suite (1,194) and the complete device-free preflight 
 pass at `20cb93f3e`. So do all 129 runs of real and generated CPU models, restart and
 pressure included. The server E2E suite gives 44, 44 and 43 of 44 checks, the last with
 the known `auto_sse`.
-The complete gate for milestone 4 of the GPU pool (`5f157a650`) is running there.
+At `5f157a650` (milestone 4 of the GPU pool) the Unit suite has 1,199 of 1,199 there, and
+all generated and real CPU models, restart and pressure pass. The server E2E suite again
+gives 44, 44 and 43 of 44. The device-free preflight has 2,633 of 2,634: once
+`PooledServingRanks.DisksOfDifferentSpeedAndHealthDecideAlike` met a page pool without a
+free request record, and 10 repeats passed. The search for the reason found that the disk
+reads of cancelled requests could take the records of running ones (decision 74). That this
+caused the one failure is likely, not proved.
 
 **Kernels over pages** (`src/v2/kernels/cuda/paged`): append, decode in two kernels
 and prefill in one, for `fp32`, `fp16`, `bf16`, both forms of `q8_1`, `tq4` and `tq`.

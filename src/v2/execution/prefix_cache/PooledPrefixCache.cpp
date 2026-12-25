@@ -923,6 +923,14 @@ std::size_t PooledPrefixCache::missingPages(const Entry &entry, PrefixMatch matc
     return pages - std::min(pages, entry.residentPages());
 }
 
+std::optional<PooledPagesImport> PooledPrefixCache::beginImport(std::shared_ptr<const PooledPages> head, PooledRows rows)
+{
+    if (imports_ > histories_.seats()) return std::nullopt; // One of them ends first.
+    auto pages = histories_.import(std::move(head), rows);
+    imports_ += pages.has_value();
+    return pages;
+}
+
 std::shared_ptr<PooledPrefixCache::Load> PooledPrefixCache::load(Entry &entry, PrefixMatch match)
 {
     if (entry.load) return entry.load;
@@ -941,11 +949,16 @@ std::shared_ptr<PooledPrefixCache::Load> PooledPrefixCache::load(Entry &entry, P
         incoming->bytes += extent->bytes;
         reads.push_back({extent, std::move(target)});
     };
+    // Without room for all parts nothing is read, and the pages do not count as under way.
+    const auto abandon = [&]() -> std::shared_ptr<Load> {
+        if (incoming->pages) --imports_;
+        return {};
+    };
     if (missingPages(entry, match))
     {
         const auto rows = static_cast<int>(pagesFor(match.rows) * page_tokens_);
         const auto all = histories_.promptRows(static_cast<int>(entry.content.tokens.size()));
-        incoming->pages = histories_.import(entry.ram, rows < all.main ? histories_.prefixRows(rows) : all);
+        incoming->pages = beginImport(entry.ram, rows < all.main ? histories_.prefixRows(rows) : all);
         if (!incoming->pages) return {};
         for (auto page = incoming->pages->firstPage(); page < incoming->pages->endPage(); ++page)
             read(stored(entry).pages[page], incoming->pages->pageTarget(page));
@@ -953,14 +966,14 @@ std::shared_ptr<PooledPrefixCache::Load> PooledPrefixCache::load(Entry &entry, P
     if (match.end && !entry.content.terminal)
     {
         incoming->terminal = takeTerminalRow();
-        if (!incoming->terminal) return {};
+        if (!incoming->terminal) return abandon();
         read(stored(entry).terminal, {std::as_writable_bytes(std::span(terminal_rows_.data() + *incoming->terminal * terminalFloats(), terminalFloats()))});
     }
     if (recurrent_ && match.rows)
         if (const auto at = checkpointAt(entry.content.checkpoints, static_cast<int>(match.rows)); !at->image)
         {
             incoming->checkpoint = {at->tokens, recurrent_->allocate(), true};
-            if (!incoming->checkpoint.image) return {};
+            if (!incoming->checkpoint.image) return abandon();
             read(storedState(entry, at->tokens), {recurrent_->target(incoming->checkpoint.image)});
         }
     auto load = std::make_shared<Load>();
@@ -968,6 +981,7 @@ std::shared_ptr<PooledPrefixCache::Load> PooledPrefixCache::load(Entry &entry, P
     const auto from = entry.stored ? nullptr : entry.shared;
     store_->read(std::move(reads), from, [this, id = entry.id, incoming, load, from](const PooledPrefixStore::Outcome &outcome) {
         load->finished = true;
+        if (incoming->pages) --imports_;
         auto &entry = *this->entry(id); // It cannot leave while it is being read.
         entry.load.reset();
         if (!outcome.ok())
@@ -1113,7 +1127,7 @@ bool PooledPrefixCache::load(const std::shared_ptr<Suspended> &request)
         request->load = std::move(load);
         return true;
     }
-    auto incoming = histories_.import(request->ram, request->rows);
+    auto incoming = beginImport(request->ram, request->rows);
     if (!incoming) return false;
     const auto pages = std::make_shared<PooledPagesImport>(std::move(*incoming));
     std::vector<PooledPrefixStore::Read> reads;
@@ -1126,6 +1140,7 @@ bool PooledPrefixCache::load(const std::shared_ptr<Suspended> &request)
     request->load = load;
     store_->read(std::move(reads), nullptr, [this, held = std::weak_ptr(request), pages, load, bytes](const PooledPrefixStore::Outcome &outcome) {
         load->finished = true;
+        --imports_;
         const auto request = held.lock();
         if (!request) return; // It has ended meanwhile.
         if (!outcome.ok())

@@ -128,7 +128,7 @@ public:
     {
         const auto cpu = DeviceId::cpu();
         const auto seats = static_cast<std::size_t>(options_.seats);
-        const PagedKVInstancePolicy policy{kPage, 3 * seats + 2 + options_.prompts, 4, 2 * seats + 2,
+        const PagedKVInstancePolicy policy{kPage, 3 * seats + 2 + options_.prompts, 4, 3 * seats + 2,
             PagedKVForwardWorkspacePlan{seats, 64, 1, kDim}};
         const auto make = [&](std::size_t frames, int layers, PagedKVPageRole role) {
             auto role_policy = policy;
@@ -1161,6 +1161,60 @@ TEST(PooledServingSlotOwner, CancelWhileWaitingLosesNothing)
     EXPECT_EQ(server.run(base).source_tier, "ram");
     server.moveToDisk();
     EXPECT_EQ(server.pool().unprotectedFrames(), 16u);
+}
+
+/** @test A cancelled request leaves its read behind, and its seat is free at once. However many
+ * such reads wait for a slow disk, the requests that run now still get their pages. */
+TEST(PooledServingSlotOwner, ReadsOfCancelledRequestsTakeNoPlaceFromRunningOnes)
+{
+    Server server({.frames = 64, .seats = 2, .disk_slots = 200});
+    constexpr int kReads = 12;
+    for (int i = 0; i < kReads; ++i) (void)server.run(prompt(16, 10 + i));
+    server.moveToDisk();
+    DiskGate gate;
+    const ScopedPrefixDiskHooks hooks({}, [&](auto) { return gate.pass(); }, {});
+    for (int i = 0; i < kReads; ++i)
+    {
+        ASSERT_NE(server.open(0, prompt(16, 10 + i)), State::Refused) << server.error();
+        if (!i) gate.reached();
+        server.cancel(0);
+    }
+    ASSERT_TRUE(server.owner().busy());
+    EXPECT_FALSE(server.run(prompt(40, 2), "", 5, /*slot=*/1).hit);
+    gate.open();
+    while (server.owner().busy())
+    {
+        server.owner().wait();
+        server.owner().poll();
+    }
+    EXPECT_EQ(server.operations(true, PrefixTierEvent::Read), 3u) << "one more than there are seats";
+    EXPECT_EQ(server.run(prompt(16, 10)).source_tier, "ram") << "a finished read stays useful";
+    EXPECT_EQ(server.run(prompt(16, 10 + kReads - 1)).source_tier, "disk") << "a read that had to wait lost nothing";
+}
+
+/** @test A read that finds no room for the logits of its prompt has not begun. However often it is tried, a later one still can. */
+TEST(PooledServingSlotOwner, AReadThatCannotBeginTakesNoPlace)
+{
+    Server server({.frames = 64, .seats = 2, .disk_slots = 200, .rows = 1});
+    for (const int which : {1, 2})
+    {
+        (void)server.run(prompt(16, which));
+        server.moveToDisk(); // Before the next prompt takes the only row.
+    }
+    const auto settled = [&](int slot, State state, int tries) {
+        for (; state == State::Waiting && tries; --tries)
+        {
+            server.owner().wait();
+            server.owner().poll();
+            state = server.resume(slot);
+        }
+        return state;
+    };
+    ASSERT_EQ(settled(0, server.open(0, prompt(16, 1)), 50), State::Ready) << server.error();
+    ASSERT_EQ(settled(1, server.open(1, prompt(16, 2)), 20), State::Waiting) << "the other request holds the only row for logits";
+    server.cancel(0);
+    EXPECT_EQ(settled(1, State::Waiting, 50), State::Ready) << server.error();
+    server.cancel(1);
 }
 
 /** @test A damaged part of any kind fails the request that needed it, with the
