@@ -55,6 +55,7 @@ struct alignas(1024) Bank
     std::uint64_t arrived[kRoutedStages]; ///< one transaction barrier per stage slot.
     std::uint64_t source[5]; ///< First packed/exponent, second packed/exponent, activation map.
     std::uint64_t packedArrived[kRoutedStages]; ///< packed weights and exponents of a stage slot.
+    Panel panel; ///< This ticket's description. The stage loop reads it from here, so that no thread carries it beside its accumulator.
 };
 static_assert(sizeof(Bank)>=kRoutedStages*sizeof(Stage) && sizeof(Bank)<=200704);
 
@@ -102,11 +103,11 @@ struct ExponentByteTable
 inline constexpr float kWeightUnit = mxfp4::E4M3Operand::weightUnit; // 2^(kMinExponent-122)
 static_assert(kMinExponent==117u);
 
-/** @brief Scale each Down fragment, then apply its route weight before BF16 rounding.
+/** @brief Scale each Down fragment, apply its route weight, round to BF16 and park the pairs as [kRows][32 groups of 16 bytes].
  * CLayout_64x256 maps value i of lane l to row 16*(l/32)+(l%32)/4+8*((i>>1)&1),
  * column 2*(l%4)+(i&1)+8*(i>>2). Each lane owns adjacent column pairs. */
 template<class Fragment>
-__device__ __forceinline__ void publishDown(Fragment &acc,const Panel &p,unsigned panel,
+__device__ __forceinline__ void parkDown(Fragment &acc,const Panel &p,unsigned panel,
     unsigned lane,void *scratch)
 {
     {
@@ -131,15 +132,15 @@ __device__ __forceinline__ void publishDown(Fragment &acc,const Panel &p,unsigne
             if (row<p.liveRows)
             {
                 const float w=p.weights[p.groupRow+row];
-                const std::size_t at=std::size_t(p.groupRow+row)*p.n+p.column+2u*(lane%4u);
+                // Eight rows of one store instruction start at the same bank: 16-byte group ^ (row & 7) moves them apart.
+                const unsigned r=static_cast<unsigned>(row)-panel*kRows,at=sharedAddress(scratch)+r*512u+((r&7u)<<4u)+4u*(lane%4u);
 #pragma unroll
                 for (int j=0;j<32;++j)
                 {
                     const int i=4*j+2*v; // 0..127
                     {
                         unsigned word; asm("cvt.rn.bf16x2.f32 %0,%1,%2;" : "=r"(word) : "f"(__fmul_rn(w,acc(i+1))),"f"(__fmul_rn(w,acc(i))));
-                        // RN BF16 compact rows [slot][n] in the first half of the same FP32-sized bank.
-                        *reinterpret_cast<unsigned *>(reinterpret_cast<std::uint16_t *>(p.output)+at+static_cast<unsigned>((i>>6)*128+8*((i&63)>>2)))=word;
+                        asm volatile("st.shared.u32 [%0], %1;" :: "r"(at^(static_cast<unsigned>(j)<<4u)),"r"(word) : "memory"); // columns 8j + 2 (lane % 4)
                     }
                 }
             }
@@ -343,6 +344,22 @@ __device__ __forceinline__ void retireFour(Fragment &acc)
     warpgroup_fence_operand(acc);
 }
 
+/** @brief Every warp: one parked Down row at a time to the compact BF16 rows [slot][n], 16 bytes per lane, 512 adjacent bytes per warp. */
+__device__ __forceinline__ void publishDownRows(Bank &bank,const Panel &p,unsigned active)
+{
+    const unsigned lane=threadIdx.x%32u;
+#pragma unroll 1
+    for (unsigned row=threadIdx.x/32u;row<active*kRows;row+=kThreads/32u)
+    {
+        if (static_cast<int>(row)>=p.liveRows) break;
+        const unsigned r=row%kRows;
+        uint4 v;
+        asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x),"=r"(v.y),"=r"(v.z),"=r"(v.w)
+            : "r"(sharedAddress(bank.park[row/kRows])+r*512u+((lane^(r&7u))<<4u)) : "memory");
+        *reinterpret_cast<uint4 *>(reinterpret_cast<std::uint16_t *>(p.output)+std::size_t(p.groupRow+static_cast<int>(row))*p.n+p.column+8u*lane)=v;
+    }
+}
+
 template<bool GateUp,bool Consumer>
 __device__ __forceinline__ void runStages(Bank &bank,const Panel &p,unsigned active,unsigned panel,unsigned lane,int stages)
 {
@@ -375,9 +392,16 @@ __device__ __forceinline__ void runStages(Bank &bank,const Panel &p,unsigned act
         // Park, join, then every warp evaluates the contract eight outputs at a time.
         if constexpr (Consumer) parkFragment(acc,panel,lane,bank.park[panel]);
         __syncthreads();
-        publishSwiGLU(bank,p,active);
+        const Panel ticket=p;
+        publishSwiGLU(bank,ticket,active);
     }
-    else if constexpr (Consumer) publishDown(acc,p,panel,lane,bank.park[panel]);
+    else
+    {
+        if constexpr (Consumer) parkDown(acc,p,panel,lane,bank.park[panel]);
+        __syncthreads();
+        const Panel ticket=p;
+        publishDownRows(bank,ticket,active);
+    }
     __syncthreads();
 }
 
@@ -401,6 +425,7 @@ __device__ __forceinline__ void project(Bank &bank,const Panel &p)
     if (threadIdx.x==0u && (p.liveRows<=0 || p.liveRows>kPanels*kRows || p.k<=0 || p.k%kStageK)) __trap();
     if (threadIdx.x==0u)
     {
+        bank.panel=p;
         bank.source[0]=reinterpret_cast<std::uint64_t>(p.first.packed);
         bank.source[1]=reinterpret_cast<std::uint64_t>(p.first.exponent);
         bank.source[2]=reinterpret_cast<std::uint64_t>(p.second.packed);
@@ -431,8 +456,8 @@ __device__ __forceinline__ void project(Bank &bank,const Panel &p)
     asm volatile("cp.async.wait_group 0;" :::"memory");
     __syncthreads();
     // Role-specialised loops: WGMMA must not sit on a divergent path (ptxas C7518 would serialise every batch).
-    if (consumer) runStages<GateUp,true>(bank,p,active,panel,lane,stages);
-    else runStages<GateUp,false>(bank,p,active,panel,lane,stages);
+    if (consumer) runStages<GateUp,true>(bank,bank.panel,active,panel,lane,stages);
+    else runStages<GateUp,false>(bank,bank.panel,active,panel,lane,stages);
     if (threadIdx.x==0u) { barrierInvalidate(bank.arrived[0]); barrierInvalidate(bank.arrived[1]); }
     __syncthreads();
     if (threadIdx.x==0u) { barrierInvalidate(bank.packedArrived[0]); barrierInvalidate(bank.packedArrived[1]); }
