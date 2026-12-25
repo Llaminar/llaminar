@@ -138,7 +138,7 @@ __global__ void prepareCommittedBF16Kernel(cudaGraphDeviceNode_t work, DSparkCom
  * @brief Warp w computes the columns 2w and 2w + 1 of the tile. Lane l adds the elements l, l + 32, ... of the reduction in this order, then the lanes are
  * joined pairwise at distances 16, 8, 4, 2, 1.
  * @details Every block reads its input rows once for all of its columns. With eight columns and a chunk of 512 elements at a time, reading the rows again and
- * again took most of the time. Isolated on an H100 NVL, 4,096 x 8,192, 4/8/12 rows: 41/59/80 us instead of 76/133/181 us, same bits.
+ * again took most of the time. Isolated on an H100 NVL with a cold L2, 4,096 x 8,192, 4/8/12 rows: 50/65/84 us instead of 87/144/192 us, same bits.
  */
 __global__ __launch_bounds__(cuda_detail::kThreads, 1) void projectCommittedBF16Kernel(const __grid_constant__ CountedBF16Work a)
 {
@@ -157,7 +157,7 @@ __global__ __launch_bounds__(cuda_detail::kThreads, 1) void projectCommittedBF16
         __syncthreads();
 #pragma unroll 1
         for (int r = 0; r < rows; ++r)
-#pragma unroll 1
+#pragma unroll 8 // The reads of a row are requested together. One by one, waiting for them took as long as the whole projection.
             for (int k = threadIdx.x; k < count; k += cuda_detail::kThreads)
                 x[r * W::kSegment + k] = a.input[static_cast<std::size_t>(first + r) * a.reduction + segment + k];
         __syncthreads();
