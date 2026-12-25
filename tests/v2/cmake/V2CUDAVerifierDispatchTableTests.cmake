@@ -153,7 +153,7 @@ if(HAVE_CUDA)
         add_v2_test(V2_Integration_CUDAFloatMixedAndCompatReplay
             COMMAND $<TARGET_FILE:v2_integration_cuda_float_mixed_and_compat_replay>
             LABELS "V2;Integration;ProductionTestPreflight;CUDA;GraphCapture;QSA;MoE;NativeQuantised;MTP;GroupedVerifierRows;Prefill;Replay;Regression;Devices1"
-            MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 180
+            MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 120
             ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1;LLAMINAR_PERF_STATS_SUMMARY=1")
         if(TEST V2_Integration_CUDAFloatMixedAndCompatReplay)
             list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDAFloatMixedAndCompatReplay)
