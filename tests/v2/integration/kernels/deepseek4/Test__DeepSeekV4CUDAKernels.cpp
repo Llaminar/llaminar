@@ -1014,6 +1014,7 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeCompressorCommitReplay)
 #include "DeepSeekV4DraftLatencyReplay.inc"
 #include "DeepSeekV4HCWriteMixReplay.inc"
 #include "DeepSeekV4HashRouterReplay.inc"
+#include "DeepSeekV4PreHCWriteMixReplay.inc"
 #include "DeepSeekV4PrefillRowFinishReplay.inc"
 #include "DeepSeekV4SelectorKeyImageReplay.inc"
 #include "DeepSeekV4PackedDecodePostAttentionReplay.inc"
