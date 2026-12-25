@@ -7,6 +7,7 @@
  */
 #pragma once
 #include "backends/BackendManager.h"
+#include "backends/HostMemoryCapacity.h"
 #include "backends/NativeContextPreparation.h"
 #include "transfer/TransferEngine.h"
 #include <algorithm>
@@ -15,7 +16,6 @@
 #include <span>
 #include <stdexcept>
 #include <vector>
-#include <unistd.h>
 namespace llaminar2::test {
 struct PreparedNativeLookupFixtureReplayAccess;
 /** @brief Lexical original source session; all payload/native owners must die before retirement. */
@@ -41,9 +41,10 @@ public:
             try{(void)GPUDeviceContextPool::instance().retainExistingContextProvenance(device);existing=true;}catch(const std::logic_error&){}
             if(existing)throw std::logic_error("Lookup fixture cannot adopt an already-created native worker");
         }
-        const auto pages=::sysconf(_SC_PHYS_PAGES),available=::sysconf(_SC_AVPHYS_PAGES),page=::sysconf(_SC_PAGESIZE);
-        if(pages<=0 || available<=0 || page<=0)throw std::runtime_error("Lookup fixture original CPU observation is unavailable");
-        std::vector<PhysicalMemoryResource> observations{{original_rank,DeviceId::cpu(),std::size_t(pages)*std::size_t(page),std::size_t(available)*std::size_t(page)}};
+        // The capacity that production admits: free pages alone miss the file cache that the kernel gives back.
+        const auto host=observeSystemMemoryCapacity();
+        if(!host.valid())throw std::runtime_error("Lookup fixture original CPU observation is unavailable");
+        std::vector<PhysicalMemoryResource> observations{{original_rank,DeviceId::cpu(),host.total_bytes,host.admission_available_bytes}};
         for(const auto device:devices){
             auto* backend=getBackendFor(device);
             if(!backend || backend->deviceCount()<=device.ordinal)throw std::runtime_error("Lookup fixture selected native participant is unavailable");

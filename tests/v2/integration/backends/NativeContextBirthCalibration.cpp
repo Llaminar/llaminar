@@ -9,6 +9,7 @@
  */
 #include "backends/NativeContextPreparation.h"
 #include "backends/BackendManager.h"
+#include "backends/HostMemoryCapacity.h"
 #include "backends/GPUDeviceProcessLifetime.h"
 #include "backends/IWorkerGPUContext.h"
 #include "transfer/TransferEngine.h"
@@ -154,8 +155,8 @@ void validatePrefix(const std::vector<Observation>& observed,std::size_t failure
 /** @brief Raw/direct family follows original destruction and TransferEngine physical reset. */
 int run(const Options& options){
     Receipt receipt(options);if(!options.lookupProgram.empty())receipt.identity({{"lookup_program_family",NativeAuxiliaryResourceCatalog::resourceSourceIdentity()},{"lookup_receipt_role","raw_existing_ordering_program_no_certificate"}});const auto originalDefaults=pthreadDefaults();receipt.identity({{"pthread_defaults",originalDefaults}});receipt.checkpoint("before_backend_lookup");
-    const auto pages=::sysconf(_SC_PHYS_PAGES),available=::sysconf(_SC_AVPHYS_PAGES),page=::sysconf(_SC_PAGESIZE);require(pages>0 && available>0 && page>0,"Original host capacity observation unavailable");
-    const std::array resources{PhysicalMemoryResource{0,DeviceId::cpu(),static_cast<std::size_t>(pages)*page,static_cast<std::size_t>(available)*page}};
+    const auto host=observeSystemMemoryCapacity();require(host.valid(),"Original host capacity observation unavailable");
+    const std::array resources{PhysicalMemoryResource{0,DeviceId::cpu(),host.total_bytes,host.admission_available_bytes}};
     auto source=NativeContextBirthDiagnosticAccess::source(resources);
     auto* backend=getBackendFor(options.device);require(backend,"Selected original backend unavailable");receipt.identity(startupIdentity(options.device));receipt.checkpoint("startup_metadata_complete");
     bool existingPoolWorker=false;
