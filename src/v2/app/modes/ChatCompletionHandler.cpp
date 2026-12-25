@@ -1360,6 +1360,10 @@ namespace llaminar2
             effective.dry_penalty_last_n = model_defaults.dry_penalty_last_n;
         if (!set_.dry_sequence_breakers)
             effective.dry_sequence_breakers = model_defaults.dry_sequence_breakers;
+        effective.dry_breaker_tokens.clear();
+        if (effective.dry_multiplier != 0.0f)
+            for (const auto &breaker : effective.dry_sequence_breakers)
+                effective.dry_breaker_tokens.push_back(tokenizer_.encode(breaker, /*add_bos=*/false, /*add_eos=*/false));
 
         LOG_DEBUG("[ChatCompletion] Sampling params (user-set fields marked *): "
                   << "temp=" << effective.temperature << (set_.temperature ? "* " : " ")

@@ -116,6 +116,8 @@ namespace llaminar2
         int dry_allowed_length = 2;     ///< Repeats up to this length are ignored
         int dry_penalty_last_n = -1;    ///< Token window to scan (-1 = full context, 0 = disabled)
         std::vector<std::string> dry_sequence_breakers = {"\n", ":", "\"", "*"}; ///< Reset repeat detection
+        /** Tokens of each breaker in reading order. Whoever has the tokenizer fills them in; samplers read only these. */
+        std::vector<std::vector<int>> dry_breaker_tokens;
 
         /** @return Complete immutable request sampling law, including every penalty parameter. */
         bool operator==(const SamplingParams &) const = default;
@@ -376,6 +378,10 @@ namespace llaminar2
         size_t dry_history_capacity_ = 0;     ///< Max tokens to keep (dry_penalty_last_n)
         std::unordered_multimap<int, std::vector<int>> dry_breakers_; ///< Head token → tail sequences
         bool dry_breakers_initialized_ = false;
+        std::vector<std::vector<int>> dry_breaker_tokens_; ///< The sequences of the last request, already in dry_breakers_.
+
+        /** @brief Search for these token sequences from now on. */
+        void installDryBreakers(const std::vector<std::vector<int>> &sequences);
 
         /**
          * @brief Apply DRY penalty to a penalty map
