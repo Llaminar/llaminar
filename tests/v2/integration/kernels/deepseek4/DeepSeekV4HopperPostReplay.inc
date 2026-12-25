@@ -320,6 +320,7 @@ TEST_F(DeepSeekV4CUDAKernels, PostAttentionFlowEqualsPhases)
  *
  * Dense random operands as above, on one card with complete streams. Rows differ in their streams, attention outputs, stream coefficients and
  * input tokens, so they choose different experts. The row counts cover one row, a partial set of stream blocks and the widest forward.
+ * The experts share 32 matrices, so rows use about as many matrices together as on real text (21 of 36 at six rows), and some rows name one matrix twice.
  * The test ends with the mean time of a launch per row count. That number is a diagnostic of this build, not a Release timing.
  */
 TEST_F(DeepSeekV4CUDAKernels, PostAttentionRowsFlowEqualsOneRow)
@@ -332,7 +333,7 @@ TEST_F(DeepSeekV4CUDAKernels, PostAttentionRowsFlowEqualsOneRow)
     using Desc = llaminar2::DeviceNativeQuantisedMatrixDesc;
     using Runtime = llaminar2::DeviceMoELayerRuntime;
     using Bank = decode_flow::PostAttentionBank;
-    constexpr int width = G::hidden, f = G::intermediate, hc = 4, mix = hc * (2 + hc), experts = 256, topK = 6, matrices = 8;
+    constexpr int width = G::hidden, f = G::intermediate, hc = 4, mix = hc * (2 + hc), experts = 256, topK = 6, matrices = 32;
     constexpr unsigned most = decode_flow::PostAttentionRowsSchedule::kMaxRows;
     constexpr float limit = 10.f, poison = -1799.125f;
     constexpr std::uint64_t generation = 112;
