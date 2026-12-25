@@ -9,7 +9,7 @@
 
 /**
  * @test Scores and selections: chunks without a competitive row, across the first one, with one row, off a 64-key tile and up to the last
- * pool row, several score passes, a striped participant, and a second run over the used bank.
+ * pool row, several score passes, and a second run over the used bank. CountedPeerCSAReplay covers striped participants, which need a peer.
  */
 TEST_F(DeepSeekV4CUDAKernels, SelectorKeyImageReplay)
 {
@@ -33,10 +33,10 @@ TEST_F(DeepSeekV4CUDAKernels, SelectorKeyImageReplay)
     upload(dQuery, query);
     upload(dPool, pool);
     upload(dWeights, weights);
-    struct Case { int start, rows, degree, rank; };
-    for (const auto &c : {Case{0, 600, 0, 0}, Case{1800, 700, 0, 0}, Case{2051, 1, 0, 0}, Case{3001, 333, 0, 0}, Case{5705, 699, 0, 0}, Case{2500, 700, 2, 1}})
+    struct Case { int start, rows; };
+    for (const auto &c : {Case{0, 600}, Case{1800, 700}, Case{2051, 1}, Case{3001, 333}, Case{5705, 699}, Case{2500, 700}})
     {
-        SCOPED_TRACE(testing::Message() << "start " << c.start << " rows " << c.rows << " stripes " << c.degree);
+        SCOPED_TRACE(testing::Message() << "start " << c.start << " rows " << c.rows);
         std::vector<std::int32_t> position(capacity);
         std::iota(position.begin(), position.end(), c.start);
         upload(positions, position);
