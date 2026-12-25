@@ -390,8 +390,10 @@ class SplitProposalStage final : public RecordedStage
     };
 
 public:
-    SplitProposalStage(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, Sealed operands, CUDANextNSplitProposalBinding binding, InlineSum sum)
-        : SplitProposalStage(std::move(owner), std::move(operands), binding, std::move(sum), std::make_shared<Native>()) {}
+    /** @param head Prepared vocabulary matrix of the target. @p owner keeps its store alive. */
+    SplitProposalStage(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, Sealed operands, const ITensorGemm &head, CUDANextNSplitProposalBinding binding,
+        InlineSum sum)
+        : SplitProposalStage(std::move(owner), std::move(operands), head, binding, std::move(sum), std::make_shared<Native>()) {}
 
     std::uint64_t graphCaptureVariantSignature() const override
     {
@@ -401,6 +403,8 @@ public:
 protected:
     void prepare() override
     {
+        ContiguousFloatingPointWeightDescriptor now{};
+        require(head_.exportContiguousFloatingPointWeights(now) && now.data == binding_.weights, "split head lost its prepared matrix");
         if (native_->program) return sum_.verify(device(), binding_.peer);
         binding_.peer = sum_.bind(device());
         native_->program.emplace(CUDANextNSplitProposalProgram::prepare(device(), binding_, kGeneration));
@@ -408,10 +412,11 @@ protected:
 
 private:
     static constexpr std::uint64_t kGeneration = 1; ///< The operands never move: PreparedStorageSeal checks their addresses.
-    SplitProposalStage(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, Sealed operands, CUDANextNSplitProposalBinding binding, InlineSum sum,
-        std::shared_ptr<Native> native)
+    SplitProposalStage(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, Sealed operands, const ITensorGemm &head, CUDANextNSplitProposalBinding binding,
+        InlineSum sum, std::shared_ptr<Native> native)
         : RecordedStage(std::move(owner), "nextn_cuda_split_proposal", std::move(operands), [native](void *stream) { native->program->record(stream, kGeneration); }),
-          binding_(binding), sum_(std::move(sum)), native_(std::move(native)) {}
+          head_(head), binding_(binding), sum_(std::move(sum)), native_(std::move(native)) {}
+    const ITensorGemm &head_;
     CUDANextNSplitProposalBinding binding_;
     const InlineSum sum_;
     const std::shared_ptr<Native> native_;
@@ -689,11 +694,11 @@ ComputeGraph NextNCUDAGraph::buildProposals(std::shared_ptr<const DeepSeekV4Prep
         {
             const auto normalized = roots.f(B::DSPARK_NORMALIZED);
             append(prefix + ".publish", std::make_unique<SplitProposalStage>(owner,
-                Sealed{.inputs = {normalized}, .outputs = {logits, topIds, topValues, support, chosen, mass, confidence}, .weights = {head.tensor},
+                Sealed{.inputs = {normalized}, .outputs = {logits, topIds, topValues, support, chosen, mass, confidence}, .weights = {}, // The prepared matrix owns the device bytes; the raw head has none.
                     .contract = StageBufferContract::build().addInput(B::DSPARK_NORMALIZED, "FP32").addOutput(B::DSPARK_LOGITS, "FP32")
                         .addOutput(B::DSPARK_TOPK_IDS, "INT32").addOutput(B::DSPARK_TOPK_VALS, "FP32").addInOut(B::DSPARK_SUPPORT, "INT32")
                         .addInOut(B::DSPARK_PROPOSALS, "INT32").addInOut(B::DSPARK_PROBABILITY, "FP32").addInOut(B::DSPARK_CONFIDENCE, "FP32"),
-                    .identity = {static_cast<std::uint64_t>(step), reinterpret_cast<std::uintptr_t>(headWeights.data)}},
+                    .identity = {static_cast<std::uint64_t>(step), reinterpret_cast<std::uintptr_t>(headWeights.data)}}, *headKernel,
                 CUDANextNSplitProposalBinding{.proposal = proposal, .hidden = cells<const float>(*normalized),
                     .weights = static_cast<const std::uint16_t *>(headWeights.data), .width = headWeights.k, .logits = cells<float>(*logits), .winner = ids,
                     .winnerLogit = values, .blockValues = values + 2 + proposal.partialCount(), .blockIds = ids + 2, .peer = {}},
