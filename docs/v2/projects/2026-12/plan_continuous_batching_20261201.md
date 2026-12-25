@@ -249,6 +249,29 @@ tensor and context-parallel prefill of the old path is not compared yet. One row
 slower here by 10 to 20 %, at most 0.03 ms per layer; with 14 heads of width 64 it is
 faster from 4,096 keys on. What counts is the comparison of whole requests.
 
+**The captured serving step** (agreed with the Mac session, not built yet). One body
+is captured for each exact number of rows: decode for 1 to N requests, prefill for
+512, 256 and so on down to 1. A prompt chunk of up to 512 rows is one step and runs as
+such pieces, cut by where its computation starts and by its length, never by load. So
+no body has padded rows, and launches that depend on rows fit by construction. Only
+grids that depend on history or on routing are set on the device. Design §10.2 changes
+with the code.
+
+- Measured with empty kernels on the RTX 3090: a parent with 22 bodies of 1,000 kernels
+  takes 0.08 s to instantiate and 150 MiB, one with 40 bodies 280 MiB, and the time per
+  kernel does not grow. A controller outside a `SWITCH` inside a `WHILE` sets the grids
+  in the bodies correctly while they rise, fall and reach zero.
+- Required of every decode body: the logits, KV and recurrent state of the same
+  request alone. Where a cold prompt and a prefix hit are cut differently, equality is
+  tested, and the exceptions are written down.
+- Controller, append, sampling and the largest body stay within 1,024 kernels together.
+- To measure before it is final: time to the first token for 23, 83, 255 and 511 rows
+  against the old path. If it is worse, more piece sizes come first.
+- The bodies are priced by PMA before the server is ready.
+- Open: an MTP verifier needs a body for requests times width. For HIP, exact rows and
+  classes of attention units multiply to about 82 graphs for 16 requests instead of 40;
+  that is decided with a number from an AMD machine.
+
 **CUDA preflight on this host** (one RTX 3090, WSL2) at `9a6b9af28`: 576 of 843 pass.
 Of the others, 144 found no group of GPUs on one NUMA node, 65 failed in a test helper
 that counted unused RAM only, 41 say that they need two GPUs, one needs `sm_90`, one
