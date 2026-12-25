@@ -1,33 +1,36 @@
 # DeepSeek-V4 CUDA prefill
 
-Current state of DeepSeek-V4 prefill on CUDA, mainly the two-H100 NVL dense TP2 lane. Model and topology
+DeepSeek-V4 prefill on CUDA, mainly dense TP2 on two H100 NVLs. Model and topology
 support: [`DEEPSEEK_V4.md`](DEEPSEEK_V4.md). Numerical evidence: [`DEEPSEEK_V4_ACCURACY.md`](DEEPSEEK_V4_ACCURACY.md).
 
 ## Current target
 
 The [independent cold 32K roofline](DEEPSEEK_V4_ROOFLINE.md) requires **≤470.61 ms**
-at 90%. **Current: 1,756.9 ms, 24.1% of burst and 31.4% of sustained rates** (Dec 25, code
-`4bd4f6949`). Both sums of a layer now run inside its two kernels: the producer stores finished rows on
-both GPUs, the next kernel adds them.
+at 90%. **Current: 1,682.6 ms, 25.2% of burst and 32.7% of sustained rates** (Dec 25, code
+`7fdcbd571`).
 
-| Exclusive Release, four services each | Before FFN sum | After |
+| Exclusive Release, four services each | Before | Terminal row, hash router |
 |---|---:|---:|
-| Engine prefill | 1,789.8 ms (1,783.7–1,801.4) | 1,756.9 ms (1,751.8–1,761.5) |
-| TTFT | 1,817.5 ms | 1,782.3 ms |
-| Decode per token | 4.609 ms | 4.581 ms |
+| Engine prefill | 1,751.9 ms (1,751.0–1,753.0) | 1,682.6 ms (1,678.8–1,689.8) |
+| TTFT | 1,779.4 ms | 1,716.1 ms |
+| Decode per token | 4.598 ms | 4.563 ms |
 
-Attention sum before: 1,808.3 to 1,786.3 ms. Bits are equal (19 of 19 replies);
-`InlineBankSumReplay` checks two GPUs against a host sum. Both sums share the unused half of the FP32
-bank; a producer waits until the peer has read the preceding one. The first attention sum, the last FFN
+- **Terminal row** (−65 ms alone): the head reads one row of the last layer. Query, shortlist,
+  sparse attention and Wo run on the last 128-row tile, sums and post on one row. Drafters, pipeline
+  stages and CPU experts keep all rows. `CountedPreSumReplay`: equal bits.
+- **Hash router** (−10 ms): the three hash layers use the 256-expert router.
+
+19 of 19 replies equal; 43 pre and 43 post grids per forward.
+
+Both sums of a layer run inside its kernels (1,808.3 → 1,756.9 ms): the producer stores finished rows on
+both GPUs, the next kernel adds them (`InlineBankSumReplay`). They share the unused half of the FP32
+bank; a producer waits until the peer has read the last one. The first attention sum, the last FFN
 sum and topologies other than two CUDA participants with direct peer push keep the collective.
-So does mixed CPU/GPU; its 12 replies equal the last accepted run.
+So does mixed CPU/GPU (12 of 12 replies equal).
 
 Before that, the window-only layers moved to the transposed tensor-core reader. Its bits differ: one
 pass of the frozen 1,152-answer panel scored 469 (earlier baseline 469; vLLM 475/467/477), difference
 −0.347 points, one-sided 95% lower bound −1.360 above the −2.0 margin. Not superiority.
-
-Phases before both sums, one instrumented run, ms: sparse attention 251, Wo 217, query and index heads
-142, normalized projections 111, HC 110, shortlist 83, post 700–715, pauses 127–148.
 
 ## Historical vLLM comparison
 
@@ -52,7 +55,6 @@ window, all six orders of three builds, fresh server per sample. Medians:
 | Native build | Prefill (s) | TTFT (s) | Six-ID decode (ms) |
 |---|---:|---:|---:|
 | Dec 18 control, 12,288 rows / 64-token blocks | 3.892013 | 4.032716 | 113.476 |
-| Mapped tiers, before Down panel | 2.003475 | 2.143170 | 114.965 |
 | Mapped tiers and Down panel | 2.003509 | 2.143512 | 114.721 |
 
 Admission is 98,804,104,720 B/card including 897,635,840 B of query planes, leaving 593,297,904 B.
@@ -134,7 +136,7 @@ byte-equivalent to the Dec 18 arithmetic.
 ## Chunk size
 
 Set `--prefill-max-bucket-size` and `--moe-overlay-prefill-segment-rows` together. Check both
-admitted values in `/stats`; a request is not proof of actual geometry. Wider chunks cost VRAM.
+admitted values in `/stats`; a request is not proof of actual geometry.
 The default cap stays 512 (`src/v2/utils/PrefillGraphBucketDefaults.h`).
 
 ## Kernel architecture and limits

@@ -8,10 +8,10 @@ Burst rates below. Earlier PerfStats-enabled trials are [diagnostic only](DEEPSE
 
 | Phase | Useful time | 90% requires | Measured | Fraction |
 |---|---:|---:|---:|---:|
-| Cold 32,768 IDs, two 16,384-row chunks | 423.55 ms | ≤470.61 ms | 1,756.9 ms | 24.11% |
+| Cold 32,768 IDs, two 16,384-row chunks | 423.55 ms | ≤470.61 ms | 1,682.6 ms | 25.17% |
 | Sustained ordinary decode, 128 marginal forwards | 1.754 ms/step | ≤1.949 ms/step | 4.595 ms/step | 38.17% |
 
-Prefill: Dec 25, `4bd4f6949`. Decode: Dec 24, FP8 reads (2.47777 ms with BF16).
+Prefill: Dec 25, `7fdcbd571`. Decode: Dec 24, FP8 reads (2.47777 ms with BF16).
 The first request measures uncached engine prefill including cache harvest, not
 tokenization. The decode slope uses restored 32K prompts. See the [exclusive trial](DEEPSEEK_V4_DECODE.md)
 for order, endpoints, TTFT and replay scope. No profiling during timing.
@@ -113,8 +113,11 @@ matrix service [below](#cold-prefill-tensor-engines-limit-useful-work) on the sl
   or disappear; faster tiles alone cannot reach it.
 - Waiting for the slowest block: 4.6% of Gate/Up, 2.6% of Down, 3.2% of sparse attention.
 - A routed layer-chunk has a median of 655 groups of ≤192 rows.
-- The trace still computes all rows of layer 42; the bound counts only the one that the
-  head reads.
+- The trace still computes all rows of layer 42. The current build does not (−65 ms);
+  the bound counts only the one that the head reads.
+- Model from this table, not a measurement: hiding every phase without matrix credit behind
+  the matrix phases gives 1,323 ms at today's tile rates. For the sustained target the matrix
+  phases must also average 69% of burst (now 32%, best phase 52%), for the burst target 90%.
 
 ## Same-input vLLM comparison, not a roofline calibration
 
@@ -176,10 +179,10 @@ same useful work divided by the rates a run of that length can hold, the bounds 
 
 | Phase | Useful time | 90% requires | Fraction |
 |---|---:|---:|---:|
-| Cold prefill, second-1 tensor rates | 551.0 ms | ≤612.2 ms | 31.36% |
+| Cold prefill, second-1 tensor rates | 551.0 ms | ≤612.2 ms | 32.75% |
 | Sustained decode, tail HBM rate | 1.988 ms/step | ≤2.209 ms/step | 43.26% |
 
-Even using these sustained rates the gap is 1,144.7 ms and 2.386 ms/step.
+Even using these sustained rates the gap is 1,070.4 ms and 2.386 ms/step.
 The headline keeps the stricter burst bounds.
 
 ## Cold prefill: tensor engines limit useful work
@@ -192,7 +195,7 @@ logits on each of the first three hash layers, 256 otherwise. Count three produc
 expert with local width 1,024, one shared and six routed. Do not count extra rounding
 terms, padded rows, re-reads or inactive routes. The head reads one row, so in layer 42
 query, selection, sparse attention, Wo and post do not count for the others (before:
-433.824 ms). The build still computes them.
+433.824 ms). Since `7fdcbd571` the build does not compute them either.
 
 - At zero-based position `p`, QK and PV together cost `4 × 32 × 512` FLOPs per visible
   key. Count `min(p+1, 128)` raw keys, plus `floor((p+1)/128)` exhaustive keys or
