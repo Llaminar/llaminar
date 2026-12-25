@@ -100,7 +100,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
     };
     constexpr unsigned kKept = 3, kKeptAt = sizeof(ValueBank);
     static_assert(kKeptAt + kKept * sizeof(KeptValues) + 64u <= decode_flow::kSharedBytes); // The last 64 bytes hold the slots of a key tile.
-    static_assert(kMaxRows * kValueBlocks <= kKept * (Schedule::kMinimumGrid - kOutputBlocks));
+    static_assert(kMaxRows * kValueBlocks <= kKept * (Schedule::kMinimumGrid - kOutputBlocks)); // More blocks than that share them.
 
     /** @brief The rows of this launch, their banks and their launch numbers. */
     struct Forward
@@ -447,6 +447,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
     {
         static constexpr unsigned State = 0, IndexState = 1, RawRing = 2, Late = 3, First = Late + kMaxRows; ///< Late: one block per row. From First on: selection of one row each, or shares of the fold.
         static constexpr unsigned kFolds = 128, kEnd = First + kFolds;
+        static constexpr unsigned kReserved = First + kMaxRows; ///< The first jobs, which others wait for. Their blocks take no key or value jobs.
         static_assert(kEnd < kOutputBlocks && kMaxRows <= kFolds);
     };
 
@@ -720,7 +721,15 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
             }
             __syncthreads();
         };
-        if (b() < roles().attention)
+        // Output blocks do their single job first. Then all but the reserved ones compute keys and values together with the attention blocks: alone, those needed
+        // three waves of value jobs for six rows. No single job waits for keys or values, and the output panel is not needed before the rows are merged.
+        if (b() >= roles().attention)
+            if (const unsigned job = b() - roles().firstJob(); job < Jobs::kEnd) doBeside(job); // huge for output blocks in front of the first one
+        const auto worker = [&] { // Number among the blocks that compute keys and values, or all ones.
+            const unsigned first = roles().firstJob();
+            return b() < first ? b() : b() < first + Jobs::kReserved ? ~0u : b() - Jobs::kReserved;
+        };
+        if (worker() != ~0u)
         {
             const auto awaitRows = [&](const AttentionPlan &plan, unsigned r, int first, int count) {
                 const int last = first + count - 1, raw = plan.strip.raw;
@@ -748,9 +757,9 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
             };
             // Jobs are dealt out over all attention blocks in this order: for every wave the key tasks of all rows, then their value tasks; the merges come last.
             // A job waits for earlier ones only, so blocks that take their jobs in this order never wait for each other in a circle.
-            const auto blocks = [&] { return roles().attention; };
+            const auto blocks = [] { return flow::again(gridDim.x) - Jobs::kReserved; };
             const auto wave = [&] { return Selected ? 0 : int(parked(frame.wave)); }; // A layer with a shortlist has one wave.
-            const auto turn = [&](unsigned firstJob) { return (b() + blocks() - firstJob % blocks()) % blocks(); }; // First task of this block, if the row has that many.
+            const auto turn = [&](unsigned firstJob) { return (worker() + blocks() - firstJob % blocks()) % blocks(); }; // First task of this block, if the row has that many.
             const auto scored = [&] { // Key tasks of this row up to this wave.
                 const auto p = plan();
                 unsigned n = p.tasks(0);
@@ -811,10 +820,12 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                     put(frame.kept, parked(frame.kept) + 1u);
                 }
             }
+            // The output blocks load their panels now, so only the attention blocks merge.
+            if (b() < roles().attention)
 #pragma unroll 1
             for (put(frame.row, 0u); now() < rows; put(frame.row, now() + 1u))
             {
-                const auto half = [&] { return turn(parked(frame.values) + rows * kValueBlocks + now() * halves); };
+                const auto half = [&] { return (b() + roles().attention - now() * halves % roles().attention) % roles().attention; };
                 if (half() >= halves) continue;
                 const float2 rotation = outputRotation(operands(), plan().position, half());
                 all.phase(now()).await(Values, unsigned(plan().waves()) * plan().strip.pv);
@@ -822,9 +833,9 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                 all.phase(now()).arrive(Merged);
             }
         }
-        else
+        if (b() >= roles().attention)
         {
-            if (const unsigned job = b() - roles().firstJob(); job < Jobs::kEnd) doBeside(job); // huge for output blocks in front of the first one
+            __syncthreads();
             // ---- low-rank output projection: one panel, all rows
             // Sixteen columns each. The number is computed anew at every use: over the product no register is free for it.
             const auto number = [&] { return b() - roles().attention; };
