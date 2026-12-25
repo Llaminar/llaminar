@@ -1011,6 +1011,13 @@ and the HIP ticket as exceptions.
 - Cancellation is the one exchange the rule does not name. It sends nothing
   back to the host and reads no device state.
 - All exchanges happen between captured steps, never during one.
+- The prefix index lives on the device. Three things that a lookup needs exist
+  only on the host: which blocks of a prompt the disk store holds, the wall
+  clock for TTLs, and the trust domain and image identity of a request. The
+  admission carries them. The host owns that catalogue, so it is no copy of
+  device state.
+- The admission also carries the prompt with the chained hash of each page. The
+  device compares the tokens as well; a hash alone never shares a page.
 
 One clarifying sentence goes into `AGENTS.md` and the architecture instruction
 together with the GPU serving code: a result is per output window, and
@@ -1036,6 +1043,52 @@ develop has none for the host boundary.
   counts exists.
 - No allocation, transfer to or from the host, stream or device
   synchronisation, or rebinding happens during captured execution.
+
+#### Pages and tables on a GPU
+
+- A frame has the bytes of §5.1 unchanged, so tiers copy them as they are. A
+  section table gives each section its offset, lead bytes, row bytes and tokens
+  per row. Sections start at multiples of 256 bytes. Rows inside a section are
+  not padded, and some are not multiples of 16 bytes, so no kernel may assume
+  that they are.
+- Each page class has one table, with one 32-bit entry per request and page.
+  All layers use it. An entry says where the page is (absent, resident, in
+  transfer, RAM, disk) and names it there. Zeroed memory means absent, so an
+  entry that was never written cannot be read as frame 0.
+- A frame record holds the 64-bit serial, the number of holders and the number
+  of registered readers. A reader that outlives a step, and every storage
+  command, names frame and serial and never a table position. Copy on write can
+  then replace a table entry while an older reader still uses the old frame.
+- An index entry also names its recurrent checkpoint and its terminal state.
+  Their banks are priced by PMA beside the pool.
+- One controller kernel at the start of a step applies the inputs, plans, grants
+  frames and sets the grids. Its rules are written once and run on the device and
+  in host tests.
+
+#### Live work and grids
+
+- Attention arithmetic is defined per 256 keys of history: one summary for each
+  part, in key order, then a left fold in the same order. It depends only on the
+  row and its own history, not on the grid, the batch or the hardware.
+- Work is cut into units that are never empty. For a few rows (decode) a unit is
+  a head group, a row and one part of 256 keys. Its summaries are stored and
+  folded by a second kernel; their bank is priced for N rows at the full context.
+  For more rows than that (prefill) a unit is a head and a tile of 16 rows. One
+  block walks the whole history of its unit and stores nothing. Both give the same
+  bytes, so the crossover changes only speed.
+- For routed experts a unit is up to k routes of one expert. The number of
+  distinct experts is known only after routing, but n rows with `top_k` routes
+  make at least ceil(n × top_k / k) units.
+- A grid is never larger than the number of units. Blocks take units until none
+  are left.
+- CUDA sets every grid on the device inside the graph. HIP retains one graph per
+  pair of classes: the live rows, and the attention units. Each class is the
+  largest that is not above the live number. For decode, rows are 1, 2, 4, 8
+  or 16; for prefill, and for units everywhere, 1, 4, 16, 64 or 256. This
+  needs at most 40 graphs for up to 16 parallel requests with a context of 256K,
+  without MTP.
+- A HIP ticket names one token step. An output window is a permission for up to W
+  steps, not one graph.
 
 ### 10.3 Kernels and movement
 

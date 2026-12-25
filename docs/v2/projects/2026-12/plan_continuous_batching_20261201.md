@@ -110,7 +110,7 @@ Rules for every step:
 | 2 | The pool correct on a real model, case 1 complete | Done but for the runs and gaps named in §1 |
 | 3 | Every CPU codec on the pool | Done, except the fixed arithmetic order below |
 | 4 | Hybrid, MTP and MoE state on the new system (CPU); case 2 | Done |
-| 5 | The pool on CUDA and ROCm | **In work.** 5.0 passes on both vendors; the page layout is next |
+| 5 | The pool on CUDA and ROCm | **In work.** 5.0 passes on both vendors and the page layout is final; the kernels are next |
 | 6 | More than one participant, rank and host | Done for tensor parallelism and pipeline stages on CPU ranks; the rest is open |
 | 7 | `oneshot`, chat and `benchmark` on the session; response custody | Done where `serve` has a pool; the rest with steps 5 and 6 |
 | 8 | Cutover: §3 emptied, defaults switched | Not started |
@@ -167,6 +167,11 @@ pool.
   a selector. Each takes 2 MiB of GPU memory there, 658 MiB together, and the
   traffic used 75 of them. Serving therefore needs grids that follow from few live
   numbers; a catalogue of all products is too large.
+- **Layout.** Final, by design §10.2 (decisions 51 to 55). To be measured with the
+  kernels: 63, 64, 255 and 256 units with the grids that HIP would use; prefill
+  chunks of 17, 64 and 512 rows at a long context against the old path; the bank
+  of stored summaries together with the crossover. HIP kernels for GEMM and FFN
+  have to loop over rows; which of them do so already is not checked yet.
 - **5.1** Device-owned pool, tables and grants; paged append and attention for
   every codec; captured serving with output windows; the clarifying sentence
   on the host boundary in `AGENTS.md` and the architecture instruction, and a
