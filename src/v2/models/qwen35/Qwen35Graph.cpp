@@ -1406,7 +1406,9 @@ namespace llaminar2
         // =====================================================================
         // GDN layers don't check HybridQ16 (always use fused when not first layer)
         auto residual_read = addPreAttentionNorm(graph, prefix, buffers, gdn_layer->attn_norm,
-                            total_tokens, layer_idx, device, /*check_hybrid_q16=*/false);
+                            total_tokens, layer_idx, device, /*check_hybrid_q16=*/false, GraphLayerWorkload::MainDecoder,
+                            prefillPublishesQ8(device, total_tokens, batch_size, config_.d_model, buffers.normalized,
+                                gdn_layer->attn_qkv) ? gdn_layer->attn_qkv : nullptr);
         const std::string gdn_attention_norm_ready =
             maybeAddGDNDiagnosticCheckpoint(
                 graph,
@@ -1770,6 +1772,8 @@ namespace llaminar2
         gnorm_params.input_buffer_id = BufferId::ATTN_OUTPUT;
         gnorm_params.gate_buffer_id = BufferId::GDN_Z;
         gnorm_params.output_buffer_id = BufferId::ATTN_OUTPUT;
+        gnorm_params.publish_q8 = d_v % 32 == 0 &&
+            prefillPublishesQ8(device, total_tokens, batch_size, value_dim, buffers.attn_output, gdn_layer->ssm_out);
 
         // Select one complete program from immutable geometry/operand policy.
         // Grouped/count-owned/floating/other backends retain their original
@@ -2107,7 +2111,10 @@ namespace llaminar2
             ? std::optional<ResidualBlockRead>{addBranchBlockRead(
                 graph, prefix, buffers, layer_idx, total_tokens, device, ResidualBlock::Attention, predictor)}
             : addPreAttentionNorm(graph, prefix, buffers, layer.attn_norm, total_tokens, layer_idx, device,
-                /*check_hybrid_q16=*/true, identity.source().workload());
+                /*check_hybrid_q16=*/true, identity.source().workload(),
+                layer.wk && layer.wv && identity.source().workload() == GraphLayerWorkload::MainDecoder &&
+                    prefillPublishesQ8(device, total_tokens, batch_size, config_.d_model, buffers.normalized, layer.wq)
+                    ? layer.wq : nullptr);
 
         // =================================================================
         // Stage 2: Q/K/V projections — Q outputs to fa_q_raw (2× width)
@@ -2296,6 +2303,9 @@ namespace llaminar2
                               // Retained decode/GDN capacity can exceed this
                               // graph's actual participant-local FA width.
                               .feature_dim = local_n_heads * config_.head_dim,
+                              .publish_q8 = !predictor && identity.source().workload() == GraphLayerWorkload::MainDecoder &&
+                                  prefillPublishesQ8(device, total_tokens, batch_size, local_n_heads * config_.head_dim,
+                                      buffers.attn_output, layer.wo),
                               .input_buffer_id = buffers.idFor(BufferId::ATTN_OUTPUT),
                               .gate_buffer_id = buffers.idFor(BufferId::FA_GATE),
                               .output_buffer_id = buffers.idFor(BufferId::ATTN_OUTPUT),

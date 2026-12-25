@@ -29,6 +29,7 @@
 #include "../../common/GatedNormActivation.h"
 #include "../ops/CUDAHelpers.cuh"
 #include "../../../utils/DebugEnv.h"
+#include "kernels/cuda/gemm/CUDADenseK32Activation.cuh"
 #include "kernels/gdn/GDNDeinterleaveRows.h"
 #include "kernels/gdn/GDNInPlaceShortConv.h"
 #include "kernels/gdn/GDNMergedRecurrence.h"
@@ -2126,6 +2127,7 @@ namespace
      * later coalesced elements after the fixed reduction; arithmetic is unchanged
      * and no runtime-indexed local array imposes a hidden maximum group width.
      */
+    template <bool PublishQ8>
     __global__ void cuda_gated_rmsnorm_kernel(
         const float *__restrict__ input,
         const float *__restrict__ gate,
@@ -2138,7 +2140,8 @@ namespace
         int gamma_period, // gamma cycling period
         float eps,
         bool subtract_one,
-        llaminar2::GatedNormActivation gate_activation)
+        llaminar2::GatedNormActivation gate_activation,
+        llaminar2::ActivationQ8Target q8) // INT8 form of output for the next projection
     {
         int work_idx = blockIdx.x;
         if (work_idx >= total_work)
@@ -2209,7 +2212,11 @@ namespace
                     gate_act = 1.0f / (1.0f + expf(-gate_val));
                 else
                     gate_act = gate_val;
-                output[offset + j] = normalized * gamma_eff * gate_act;
+                const float value = normalized * gamma_eff * gate_act;
+                output[offset + j] = value;
+                if constexpr (PublishQ8)
+                    llaminar2::cuda::retained_projection::publishDenseK32Warp(
+                        q8, value, t, g * norm_dim + j - lane_id, static_cast<unsigned>(lane_id));
             }
         }
     }
@@ -2220,17 +2227,26 @@ namespace
     // output[i] = sigmoid(gate[i]) * input[i]
     // =========================================================================
 
+    template <bool PublishQ8>
     __global__ void cuda_attention_output_gate_kernel(
         const float *__restrict__ input,
         const float *__restrict__ gate,
         float *__restrict__ output,
-        int size)
+        int size,
+        llaminar2::ActivationQ8Target q8) // INT8 form of output for the next projection
     {
         int idx = blockIdx.x * blockDim.x + threadIdx.x;
         if (idx < size)
         {
             float sig = 1.0f / (1.0f + expf(-gate[idx]));
-            output[idx] = sig * input[idx];
+            const float value = sig * input[idx];
+            output[idx] = value;
+            if constexpr (PublishQ8)
+            {
+                const int lane = threadIdx.x & 31, first = idx - lane;
+                llaminar2::cuda::retained_projection::publishDenseK32Warp(
+                    q8, value, first / q8.columns, first % q8.columns, static_cast<unsigned>(lane));
+            }
         }
     }
 
@@ -3447,10 +3463,12 @@ extern "C"
         float *output,
         int seq_len, int d_model, int norm_dim, int gamma_period,
         float eps, bool subtract_one, llaminar2::GatedNormActivation gate_activation,
-        int device_idx, void *stream)
+        int device_idx, void *stream, const llaminar2::ActivationQ8Target *q8)
     {
         if (!stream || !llaminar2::validGatedNormActivation(gate_activation))
             return false; // Exact-stream and immutable-policy contracts are mandatory.
+        if (q8 && (q8->rows != seq_len || q8->columns != d_model || norm_dim % 32 || d_model % norm_dim))
+            return false;
 
         cudaSetDevice(device_idx);
 
@@ -3459,10 +3477,16 @@ extern "C"
         int threads = (norm_dim <= 128) ? 128 : 256;
         int blocks = total_work;
 
-        cuda_gated_rmsnorm_kernel<<<blocks, threads, 0, (cudaStream_t)stream>>>(
-            input, gate, gamma, output,
-            total_work, n_groups, norm_dim, d_model, gamma_period,
-            eps, subtract_one, gate_activation);
+        if (q8)
+            cuda_gated_rmsnorm_kernel<true><<<blocks, threads, 0, (cudaStream_t)stream>>>(
+                input, gate, gamma, output,
+                total_work, n_groups, norm_dim, d_model, gamma_period,
+                eps, subtract_one, gate_activation, *q8);
+        else
+            cuda_gated_rmsnorm_kernel<false><<<blocks, threads, 0, (cudaStream_t)stream>>>(
+                input, gate, gamma, output,
+                total_work, n_groups, norm_dim, d_model, gamma_period,
+                eps, subtract_one, gate_activation, {});
 
         cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess)
@@ -3476,15 +3500,21 @@ extern "C"
     bool cudaGDN_attention_output_gate(
         const float *input, const float *gate, float *output,
         int size,
-        int device_idx, void *stream)
+        int device_idx, void *stream, const llaminar2::ActivationQ8Target *q8)
     {
+        if (q8 && (q8->columns % 32 || q8->rows * q8->columns != size))
+            return false;
         cudaSetDevice(device_idx);
 
         int threads = 256;
         int blocks = (size + threads - 1) / threads;
 
-        cuda_attention_output_gate_kernel<<<blocks, threads, 0, (cudaStream_t)stream>>>(
-            input, gate, output, size);
+        if (q8)
+            cuda_attention_output_gate_kernel<true><<<blocks, threads, 0, (cudaStream_t)stream>>>(
+                input, gate, output, size, *q8);
+        else
+            cuda_attention_output_gate_kernel<false><<<blocks, threads, 0, (cudaStream_t)stream>>>(
+                input, gate, output, size, {});
 
         cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess)

@@ -2616,6 +2616,11 @@ namespace llaminar2
             fused_params.input_buffer_id = buffers.idFor(BufferId::ATTN_PROJ);
             fused_params.residual_buffer_id = buffers.idFor(BufferId::HIDDEN_STATE);
             fused_params.norm_output_buffer_id = buffers.idFor(BufferId::NORMALIZED);
+            // The shared expert reads these rows next. The router and the routed experts have their own copy.
+            fused_params.publish_q8 = !mtp_sidecar_context && !predictor && !overlay_runtime_plan && layer.shared_expert_up &&
+                layer.shared_expert_down &&
+                core_.prefillPublishesQ8(device, total_tokens, batch_size, core_.config().d_model, buffers.normalized,
+                    layer.shared_expert_gate);
 
             graph.addNode(prefix + "ffn_norm",
                           ComputeStageFactory::createFusedResidualNorm(fused_params),

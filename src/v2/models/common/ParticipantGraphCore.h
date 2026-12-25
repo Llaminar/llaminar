@@ -554,6 +554,14 @@ namespace llaminar2
         std::optional<DeviceRowRange> projectionVerifierRows(
             DeviceId device, int seq_len, int batch_size, const int32_t *lengths) const;
         std::optional<DeviceRowRange> prefillCollectiveRows(DeviceId device, int rows) const;
+        /**
+         * @brief Whether the stage that produces @p activation also writes it as INT8 for the next projection.
+         *
+         * True for a prefill chunk of one request on CUDA whose next projection has quantized weights and
+         * reads whole 32-value blocks. That projection then needs no kernel of its own to quantize.
+         */
+        bool prefillPublishesQ8(DeviceId device, int rows, int batch_size, int width,
+                                const TensorBase *activation, const TensorBase *next_weights) const;
 
         bool hasLayerWeightSource() const;
         bool hasDecodeReplicatedDenseWeightSource() const;

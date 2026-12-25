@@ -25,6 +25,7 @@
 
 #pragma once
 
+#include "../ActivationQ8ProducerStage.h"
 #include "../IComputeStage.h"
 #include "../StageParamsBase.h"
 #include "../../../memory/BufferId.h"
@@ -42,7 +43,7 @@ namespace llaminar2
      * requires all tensors to be resident on the selected device and requires a
      * non-null stream assigned by the graph executor through setGPUStream().
      */
-    class FusedResidualNormStage : public IComputeStage
+    class FusedResidualNormStage : public IComputeStage, public ActivationQ8ProducerStage
     {
     public:
         /** @brief Immutable tensor bindings and active-shape policy for one stage. */
@@ -64,6 +65,10 @@ namespace llaminar2
 
             /// Numerical stability epsilon added to the row mean square.
             float eps = 1e-6f;
+
+            /// Also write the output as INT8 blocks for the quantized projection right after this
+            /// stage. CUDA prefill only; the FP32 output does not change.
+            bool publish_q8 = false;
 
             /// Active row count; zero derives the count from input rows.
             int seq_len = 0;
@@ -114,6 +119,9 @@ namespace llaminar2
 
         /** @return Arena coherence contract for input, residual, output, and gamma. */
         StageBufferContract bufferContract() const override;
+
+        /** @return Whether the recorded kernel also writes INT8 rows. */
+        uint64_t graphCaptureVariantSignature() const override { return publishes() ? 0x5138524f57530001ull : 0u; }
 
     private:
         Params params_;

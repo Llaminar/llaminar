@@ -36,7 +36,7 @@ extern "C"
         const float *input, const float *residual, const float *gamma,
         float *residual_output, float *norm_output,
         int rows, int cols, float eps,
-        int device_idx, void *stream);
+        int device_idx, void *stream, const llaminar2::ActivationQ8Target *q8);
 
     bool cudaOps_fused_residual_rmsnorm_bf16(
         const uint16_t *input, const uint16_t *residual, const float *gamma,
@@ -192,6 +192,12 @@ namespace llaminar2
     FusedResidualNormStage::FusedResidualNormStage(Params params)
         : IComputeStage(params.device_id), params_(std::move(params))
     {
+        if (params_.publish_q8)
+        {
+            if (!params_.device_id.is_cuda() || !params_.norm_output || params_.norm_output->native_type() != TensorType::FP32)
+                throw std::invalid_argument("FusedResidualNormStage publishes INT8 rows from FP32 on CUDA only");
+            publishQ8(params_.seq_len, params_.hidden_dim);
+        }
     }
 
     bool FusedResidualNormStage::execute(IDeviceContext *ctx)
@@ -261,13 +267,18 @@ namespace llaminar2
                 switch (activation_type)
                 {
                 case TensorType::FP32:
+                {
+                    const ActivationQ8Target q8 = q8Target();
                     ok = cudaOps_fused_residual_rmsnorm_fp32(
                         static_cast<const float *>(d_input),
                         static_cast<const float *>(d_residual), d_gamma,
                         static_cast<float *>(d_residual_out),
                         static_cast<float *>(d_norm_out),
-                        seq_len, hidden_dim, params_.eps, device_index, stream);
+                        seq_len, hidden_dim, params_.eps, device_index, stream, publishes() ? &q8 : nullptr);
+                    if (ok && publishes())
+                        PublishedActivationQ8::publish(static_cast<const float *>(d_norm_out), q8, stream);
                     break;
+                }
                 case TensorType::BF16:
                     ok = cudaOps_fused_residual_rmsnorm_bf16(
                         static_cast<const uint16_t *>(d_input),

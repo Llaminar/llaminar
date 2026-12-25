@@ -39,6 +39,7 @@
 #include "execution/compute_stages/stages/GatedRMSNormStage.h"
 #include "execution/compute_stages/stages/qwen4exp/ImmutableLookupStage.h"
 #include "execution/qwen4exp/ImmutableLookupExecutionBoundary.h"
+#include "kernels/common/PublishedActivationQ8.h"
 #include "kernels/common/SamplingMath.h"
 #include "execution/mtp/DeviceGenerationGraphProgram.h"
 #include "execution/local_execution/device/DeviceContext.h"
@@ -66,7 +67,7 @@ using namespace llaminar2::qwen4exp;
 #ifdef HAVE_CUDA
 /** @brief Production native gate kernel used only as the serial-row diagnostic oracle. */
 extern "C" bool cudaGDN_gated_rmsnorm(const float *,const float *,const float *,float *,int,int,int,int,
-    float,bool,GatedNormActivation,int,void *);
+    float,bool,GatedNormActivation,int,void *,const ActivationQ8Target *);
 /** @brief Frozen staged CUDA branch RMSNorm and optional K32 quantization. */
 extern "C" bool testOriginalCUDABranchNorm(BranchRMSNormSingleQ8Args, void*);
 #endif
@@ -488,7 +489,7 @@ void proveSigmoidGDN(DeviceId device)
 #ifdef HAVE_CUDA
                     if(device.is_cuda())ok=cudaGDN_gated_rmsnorm(static_cast<const float *>(input.gpu_data_ptr())+offset,
                         static_cast<const float *>(gate.gpu_data_ptr())+offset,static_cast<const float *>(gamma.gpu_data_ptr()),
-                        serial+offset,1,channels,headWidth,headWidth,1e-6f,false,GatedNormActivation::Sigmoid,device.ordinal,storage.stream);
+                        serial+offset,1,channels,headWidth,headWidth,1e-6f,false,GatedNormActivation::Sigmoid,device.ordinal,storage.stream,nullptr);
 #endif
 #ifdef HAVE_ROCM
                     if(device.is_rocm())ok=rocmGDN_gated_rmsnorm(static_cast<const float *>(input.gpu_data_ptr())+offset,

@@ -763,7 +763,8 @@ namespace llaminar2
         int layer_idx,
         DeviceId device,
         bool check_hybrid_q16,
-        GraphLayerWorkload workload)
+        GraphLayerWorkload workload,
+        const TensorBase *q8_reader)
     {
         if (workload != GraphLayerWorkload::MainDecoder && workload != GraphLayerWorkload::MTPDepth)
             throw std::invalid_argument("Pre-attention norm requires an explicit main or MTP workload");
@@ -795,6 +796,7 @@ namespace llaminar2
             fused_params.gamma = norm_gamma;
             fused_params.norm_output = buffers.normalized;
             fused_params.eps = config_.rms_norm_eps;
+            fused_params.publish_q8 = q8_reader != nullptr;
             fused_params.seq_len = total_tokens;
             fused_params.hidden_dim = config_.d_model;
             fused_params.input_buffer_id = buffers.idFor(BufferId::ATTN_PROJ);

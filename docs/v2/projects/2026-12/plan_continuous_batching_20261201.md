@@ -199,16 +199,16 @@ The limit stays. The small kernels of the MoE and recurrent layers are fused
 instead (decision 56), which the pool needs as well. Dense models stay open until
 the operator decides about their per-layer limit.
 
-Qwen3.5-35B-A3B has 997 kernels for 256 to 512 rows since then and 996 for a decoded
-token. **It does not start with the default settings yet.** The default buckets are 64,
-128, 256, 384, 448 and 512 rows, and two of them are too large: 64 rows need 1,137
-kernels and 128 rows 1,097, because the tuned multiplications for so few rows add 140
-and 100 reductions. With `LLAMINAR_PREFILL_GRAPH_BUCKET_SIZES=256,384,448,512` it
-starts. That is a diagnostic setting, not a supported solution. The 27 kernels left
-are also too few for the controller and the append of the pool.
+Qwen3.5-35B-A3B starts with the default settings since then. Counted at startup:
+1,018 kernels for a chunk of 64 rows, 978 for 128, 878 for 256 to 512, and 996 for a
+decoded token. Two steps led there: bookkeeping of MoE and recurrent layers moved into
+neighbouring kernels, and norms and gates write the INT8 rows that the next projection
+reads (decision 60). The 64-row graph has 6 kernels to spare and decode 28. That is too
+few for the controller and the append of the pool, so more fusions come first.
 
 **Baseline of the old path** on the RTX 3090: Qwen3.5-35B-A3B UD-IQ2_XXS, context
-4,096, Integration build, greedy, 128 tokens per answer, streamed, with the restricted buckets above. JSON and SSE
+4,096, Integration build, greedy, 128 tokens per answer, streamed, at `517ba2b41`. That commit started only with
+`LLAMINAR_PREFILL_GRAPH_BUCKET_SIZES=256,384,448,512`. JSON and SSE
 requests are answered, three greedy answers are equal, and four requests at once
 equal their runs alone.
 
@@ -220,6 +220,9 @@ equal their runs alone.
 | 8 | 169 | 5.37 s |
 
 A prompt of 2,417 tokens takes 1.24 s to its first token.
+
+With the INT8 rows and default settings the same prompts give the same text, at 177,
+180, 175 and 179 tokens/s for 1, 2, 4 and 8 clients.
 
 **Kernels over pages** (`src/v2/kernels/cuda/paged`): append, decode in two kernels
 and prefill in one, for `fp32`, `fp16`, `bf16`, both forms of `q8_1`, `tq4` and `tq`.

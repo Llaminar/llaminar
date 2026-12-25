@@ -11,6 +11,7 @@
 #include "../../kernels/IHybridKVCache.h"
 #include "../../loaders/PreparedWeightStore.h"
 #include "../../memory/BufferId.h"
+#include "../../tensors/NativeQuantisedFormatInfo.h"
 #include "../../tensors/Tensors.h"
 #include "../../utils/Logger.h"
 #include "../../utils/MPIContext.h"
@@ -643,6 +644,16 @@ namespace llaminar2
         if (prefill_collective_rows_->capacity() != rows)
             throw std::logic_error("Native prefill collective changed its materializer-owned row capacity");
         return prefill_collective_rows_;
+    }
+
+    bool ParticipantGraphCore::prefillPublishesQ8(DeviceId device, int rows, int batch_size, int width,
+                                                  const TensorBase *activation, const TensorBase *next_weights) const
+    {
+        // A grouped MTP verifier quantizes inside its own kernels.
+        return device.is_cuda() && rows > 1 && batch_size == 1 && width > 0 && width % 32 == 0 &&
+               !config_.usesMTPGroupedDecodeEquivalentRows() && !config_.usesResidualTrunk() &&
+               activation && activation->native_type() == TensorType::FP32 && next_weights &&
+               native_quantised_formats::forQuantType(tensorTypeName(next_weights->native_type())) != nullptr;
     }
 
     ParticipantGraphCore::MirroredMTPHeadScope::MirroredMTPHeadScope(

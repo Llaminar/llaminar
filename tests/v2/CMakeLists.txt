@@ -30883,6 +30883,22 @@ if(HAVE_CUDA)
         MPI_PROCS 1 NO_MODELS TIMEOUT 120
         ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1")
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDAPagedKVFeasibility)
+    # Norms and gates that write INT8 rows for the projection after them, against the separate quantizer.
+    add_executable(v2_integration_cuda_published_activation_q8 integration/kernels/cuda/Test__PublishedActivationQ8.cpp)
+    if(LLAMINAR_SHARED_CORE)
+        target_link_libraries(v2_integration_cuda_published_activation_q8 PRIVATE llaminar2_core GTest::gtest GTest::gtest_main)
+    else()
+        target_link_libraries(v2_integration_cuda_published_activation_q8 PRIVATE
+            -Wl,--start-group llaminar2_core -Wl,--whole-archive cuda_backend -Wl,--no-whole-archive -Wl,--end-group
+            GTest::gtest GTest::gtest_main)
+    endif()
+    add_v2_test(V2_Integration_CUDAPublishedActivationQ8Replay
+        COMMAND $<TARGET_FILE:v2_integration_cuda_published_activation_q8>
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;GraphCapture;Gemm;Replay;Regression"
+        MPI_PROCS 1 NO_MODELS TIMEOUT 60
+        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1")
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDAPublishedActivationQ8Replay)
+
     # Append and attention over the serving page pool: every KV codec against a host
     # reference over the same page bytes, and decode, prefill, company and frame order byte for byte.
     add_executable(v2_integration_cuda_paged_attention integration/kernels/cuda/Test__CUDAPagedAttention.cpp)
@@ -34416,6 +34432,15 @@ add_v2_test(V2_Integration_RecurrentOnlyPipelinePrefixAdmission
     LABELS "V2;Integration;ProductionTestPreflight;Planning;PP;PrefixCache;CPU;CUDA;ROCm;MemoryBudget;Regression"
     MPI_PROCS 1 NO_MODELS TIMEOUT 60)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_RecurrentOnlyPipelinePrefixAdmission)
+
+# INT8 rows that a producer writes for the next projection: read once, by that projection only.
+add_executable(v2_unit_published_activation_q8 unit/kernels/common/Test__PublishedActivationQ8Contract.cpp)
+target_include_directories(v2_unit_published_activation_q8 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../src/v2)
+target_link_libraries(v2_unit_published_activation_q8 PRIVATE GTest::gtest GTest::gtest_main)
+add_v2_test(V2_Unit_PublishedActivationQ8Contract
+    COMMAND $<TARGET_FILE:v2_unit_published_activation_q8>
+    LABELS "V2;Unit;Kernels;Gemm;Contract;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
 
 # Page rules of the GPU pool: the code that the captured controller runs, on host memory against a simple model.
 add_executable(v2_unit_serving_page_rules unit/kernels/common/Test__ServingPageRulesReplay.cpp)

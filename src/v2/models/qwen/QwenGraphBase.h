@@ -238,7 +238,8 @@ namespace llaminar2
             int layer_idx,
             DeviceId device,
             bool check_hybrid_q16 = true,
-            GraphLayerWorkload workload = GraphLayerWorkload::MainDecoder);
+            GraphLayerWorkload workload = GraphLayerWorkload::MainDecoder,
+            const TensorBase *q8_reader = nullptr); ///< Weights of the next projection, if it can take INT8 rows.
 
         enum class ResidualBlock { Attention, FeedForward };
 
