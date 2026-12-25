@@ -1834,9 +1834,8 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
                 for (const auto id : {BufferId::DSV4_RAW_RING, BufferId::DSV4_COMP_RING_KV, BufferId::DSV4_COMP_RING_SCORE, BufferId::DSV4_IDX_RING_KV,
                          BufferId::DSV4_IDX_RING_SCORE})
                     if (auto *const tensor = dynamic_cast<TensorBase *>(core_.arena()->getTensor(id))) firstRows->savedRoots.emplace_back(id, tensor);
-            const auto arguments = workspace.postArguments(local), scratch = workspace.postScratch(), banks = workspace.postBanks();
-            secondRows = deepseek4::VerifierPostDecodeRows{root, arguments.byteOffset, arguments.bytes, scratch.byteOffset, scratch.bytes,
-                banks.byteOffset, banks.bytes};
+            const auto scratch = workspace.postScratch(), banks = workspace.postBanks();
+            secondRows = deepseek4::VerifierPostDecodeRows{root, scratch.byteOffset, scratch.bytes, banks.byteOffset, banks.bytes};
         }
         if (firstRows && !layer_frontiers_.at(layer.layer).local_fragments_node.size())
         {

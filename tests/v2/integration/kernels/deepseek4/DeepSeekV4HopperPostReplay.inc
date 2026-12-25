@@ -401,7 +401,6 @@ TEST_F(DeepSeekV4CUDAKernels, PostAttentionRowsFlowEqualsOneRow)
     DeviceBuffer<int> owners(topK), visits(llaminar2::sampling_math::kDeviceGenerationControlCount);
     DeviceBuffer<Runtime> runtime(1);
     DeviceBuffer<std::uint8_t> single(sizeof(Bank)), banks(most * sizeof(Bank));
-    DeviceBuffer<std::uint8_t> table(Rows::tableBytes(most));
     upload(mixer, randomVector(mixer.count, 9103, 0.01f));
     upload(mixScale, std::vector<float>{0.7f, 1.3f, 0.9f});
     upload(base, randomVector(mix, 9104, 0.5f));
@@ -445,7 +444,6 @@ TEST_F(DeepSeekV4CUDAKernels, PostAttentionRowsFlowEqualsOneRow)
         upload(staticExperts, named);
         CUDA_OK(cudaStreamSynchronize(stream_));
     }
-    DeviceBuffer<std::uint8_t> halfTables(2u * Rows::tableBytes(most));
     constexpr int vocabulary = 97;
     DeviceBuffer<std::int32_t> hashes(vocabulary * topK), token(most);
     {
@@ -498,7 +496,7 @@ TEST_F(DeepSeekV4CUDAKernels, PostAttentionRowsFlowEqualsOneRow)
             for (unsigned row = 0; row < count; ++row) bindings.push_back(bind(row, reinterpret_cast<Bank *>(banks.data) + row));
             upload(banks, std::vector<std::uint8_t>(banks.count, 0u));
             CUDA_OK(cudaStreamSynchronize(stream_));
-            const auto program = Rows::prepare(device, bindings, std::span<std::byte>{reinterpret_cast<std::byte *>(table.data), table.count}, stream_, generation);
+            const auto program = Rows::prepare(device, bindings, generation);
             ASSERT_EQ(program.rows(), count);
             llaminar2::CUDAGraphCapture grouped(stream_, ordinal);
             ASSERT_TRUE(grouped.beginCapture());
@@ -522,12 +520,10 @@ TEST_F(DeepSeekV4CUDAKernels, PostAttentionRowsFlowEqualsOneRow)
                     auto early = drafted;
                     static llaminar2::PeerPushEndpoint nobody[1];
                     early[0].ffnSum.endpoints = nobody;
-                    EXPECT_THROW(Rows::prepare(device, early, std::span<std::byte>{reinterpret_cast<std::byte *>(halfTables.data) + half * Rows::tableBytes(most),
-                        Rows::tableBytes(most)}, stream_, generation), std::invalid_argument);
+                    EXPECT_THROW(Rows::prepare(device, early, generation), std::invalid_argument);
                 }
                 EXPECT_THROW(Post::prepare(device, drafted[0], generation).record(stream_, generation), std::logic_error);
-                const auto draft = Rows::prepare(device, drafted,
-                    std::span<std::byte>{reinterpret_cast<std::byte *>(halfTables.data) + half * Rows::tableBytes(most), Rows::tableBytes(most)}, stream_, generation);
+                const auto draft = Rows::prepare(device, drafted, generation);
                 halves.push_back(std::make_unique<llaminar2::CUDAGraphCapture>(stream_, ordinal));
                 ASSERT_TRUE(halves.back()->beginCapture());
                 draft.record(stream_, generation);

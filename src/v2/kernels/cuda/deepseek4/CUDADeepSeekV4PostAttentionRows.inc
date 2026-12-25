@@ -34,7 +34,6 @@ extern "C" const void *llaminarPostAttentionDraftRowsFlowEntry() noexcept
 }
 } // namespace llaminar2::deepseek4::cuda
 #else
-#include "CUDADeepSeekV4RowArguments.cuh"
 #include <vector>
 namespace llaminar2::deepseek4::cuda
 {
@@ -42,8 +41,7 @@ namespace llaminar2::deepseek4::cuda
 extern "C" const void *llaminarPostAttentionRowsFlowEntry() noexcept;
 extern "C" const void *llaminarPostAttentionDraftRowsFlowEntry() noexcept;
 #endif
-static_assert(sizeof(PackedDecodePostArguments) % sizeof(std::uint64_t) == 0 && std::is_trivially_copyable_v<PackedDecodePostArguments>);
-static_assert(sizeof(PackedDecodePostArguments) <= decode_flow::kPostRowArgumentBytes, "raise kPostRowArgumentBytes: memory planning reserves it per verifier row");
+static_assert(std::is_trivially_copyable_v<PackedDecodePostRowTable>);
 
 struct PackedDecodePostAttentionRowsProgram::Impl
 {
@@ -54,18 +52,14 @@ struct PackedDecodePostAttentionRowsProgram::Impl
     std::vector<PackedDecodePostAttentionProgram> sealed; ///< Keep the prepared weights of every row alive.
 };
 
-std::size_t PackedDecodePostAttentionRowsProgram::tableBytes(unsigned rows) noexcept { return std::size_t(rows) * sizeof(PackedDecodePostArguments); }
-
 PackedDecodePostAttentionRowsProgram PackedDecodePostAttentionRowsProgram::prepare(DeviceId device,
-    std::span<const PackedDecodePostAttentionBinding> rows, std::span<std::byte> table, void *stream, std::uint64_t workspaceGeneration,
-    NativeCoResidencyReservation reserve)
+    std::span<const PackedDecodePostAttentionBinding> rows, std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve)
 {
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
     using S = decode_flow::PostAttentionRowsSchedule;
     using Boundary = NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>;
     const auto count = static_cast<unsigned>(rows.size());
-    if (!count || rows.size() > S::kMaxRows || !stream || table.size() < tableBytes(count) || reinterpret_cast<std::uintptr_t>(table.data()) % 16u)
-        throw std::invalid_argument("DeepSeek-V4 post-attention rows: no rows, too many rows, no stream or no room for the argument images");
+    if (!count || rows.size() > S::kMaxRows) throw std::invalid_argument("DeepSeek-V4 post-attention rows: no rows or too many rows");
     std::vector<PackedDecodePostAttentionProgram> sealed;
     sealed.reserve(count);
     for (unsigned r = 0; r < count; ++r)
@@ -81,13 +75,11 @@ PackedDecodePostAttentionRowsProgram PackedDecodePostAttentionRowsProgram::prepa
     const auto admitted = Boundary::prepare(device, rows[0].staticExperts ? llaminarPostAttentionDraftRowsFlowEntry() : llaminarPostAttentionRowsFlowEntry(), kThreads, 0u, workspaceGeneration, NativeResidentLaunchPolicy::Cooperative, reserve);
     if (!S::admits(admitted.maximumGrid(), count))
         throw std::invalid_argument("DeepSeek-V4 post-attention rows: the device does not keep the whole grid resident");
-    auto *const images = reinterpret_cast<PackedDecodePostArguments *>(table.data());
-    for (unsigned r = 0; r < count; ++r) row_arguments::store(sealed[r].impl_->args, images + r, stream);
-    PackedDecodePostRowTable byValue{};
-    for (unsigned r = 0; r < count; ++r) byValue.row[r] = sealed[r].impl_->args;
-    return PackedDecodePostAttentionRowsProgram(std::make_shared<Impl>(Impl{admitted, byValue, rows[0].flow, count, std::move(sealed)}));
+    PackedDecodePostRowTable table{};
+    for (unsigned r = 0; r < count; ++r) table.row[r] = sealed[r].impl_->args;
+    return PackedDecodePostAttentionRowsProgram(std::make_shared<Impl>(Impl{admitted, table, rows[0].flow, count, std::move(sealed)}));
 #else
-    (void)device, (void)rows, (void)table, (void)stream, (void)workspaceGeneration, (void)reserve;
+    (void)device, (void)rows, (void)workspaceGeneration, (void)reserve;
     throw std::invalid_argument("DeepSeek-V4 post-attention rows: the Hopper entry was not built");
 #endif
 }

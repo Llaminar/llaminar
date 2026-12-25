@@ -135,16 +135,13 @@ namespace llaminar2::deepseek4::cuda
     class PackedDecodePostAttentionRowsProgram final
     {
     public:
-        /** @return Bytes of device memory that hold the argument images of @p rows rows. */
-        [[nodiscard]] static std::size_t tableBytes(unsigned rows) noexcept;
         /**
          * @param rows One binding per row. Each names its own bank in `flow`, and the banks follow each other in memory. Rows share weights and
          *             policies and differ in their operands, results and inline sums.
-         * @param table Persistent device memory of tableBytes(rows.size()), aligned to 16 bytes. The images are stored on @p stream here.
          * @throws std::invalid_argument For a row that the one-row dataflow refuses, for more rows than the schedule has, or for foreign memory.
          */
         [[nodiscard]] static PackedDecodePostAttentionRowsProgram prepare(DeviceId device,
-            std::span<const PackedDecodePostAttentionBinding> rows, std::span<std::byte> table, void *stream,
+            std::span<const PackedDecodePostAttentionBinding> rows,
             std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve = NativeCoResidencyReservation::none());
         /** @brief Record exactly one native cooperative compute definition for all rows. */
         void record(void *stream, std::uint64_t workspaceGeneration) const;

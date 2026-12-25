@@ -45,7 +45,7 @@ class DSparkCUDADraftLayer final
 public:
     /** @return Whether the matrices and the geometry of @p manifest fit the grids. The device is judged by decode_flow::admitsDevice(). */
     [[nodiscard]] static bool admits(const DeepSeekV4DrafterManifest &manifest);
-    /** @brief Quote banks, row scratch, argument images and the expert table of one layer. */
+    /** @brief Quote banks, row scratch and the expert table of one layer. */
     [[nodiscard]] static WorkspaceRequirements quoteWorkspace(const DeepSeekV4DrafterManifest &manifest, std::size_t layer);
     /**
      * @param sum Endpoint of the communicator that joins both participants.

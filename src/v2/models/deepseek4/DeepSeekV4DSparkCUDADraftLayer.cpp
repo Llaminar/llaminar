@@ -56,7 +56,6 @@ struct Shape
 
 constexpr const char *kPreBanks = "dspark_layer_pre_banks", *kPreInputs = "dspark_layer_pre_banks_inputs", *kPostBanks = "dspark_layer_post_banks", *kPartial = "dspark_layer_partial",
                      *kPostScratch = "dspark_layer_post_scratch", *kLogits = "dspark_layer_logits";
-std::string argumentsOf(std::size_t layer) { return "dspark_layer_arguments_" + std::to_string(layer); }
 std::string expertsOf(std::size_t layer) { return "dspark_layer_experts_" + std::to_string(layer); }
 
 #ifdef HAVE_CUDA
@@ -354,8 +353,7 @@ private:
                 .boundary = cuda::DeviceOnlyPostAttention{cuda::NativePrefillLocalOwnership::CompleteReplica}, .flow = banks + r,
                 .ffnSum = layer_ + 1u < m.stages() ? sum_.channel(r) : PeerPushBinding{}, .staticExperts = experts});
         }
-        post_.emplace(cuda::PackedDecodePostAttentionRowsProgram::prepare(device(), rows,
-            bank<std::byte>(argumentsOf(layer_), cuda::PackedDecodePostAttentionRowsProgram::tableBytes(unsigned(s.rows))), stream, generation_));
+        post_.emplace(cuda::PackedDecodePostAttentionRowsProgram::prepare(device(), rows, generation_));
     }
 
     const std::shared_ptr<const DeepSeekV4PreparedDrafter> owner_;
@@ -404,7 +402,6 @@ WorkspaceRequirements DSparkCUDADraftLayer::quoteWorkspace(const DeepSeekV4Draft
     add(kPreBanks, s.rows * sizeof(decode_flow::PreAttentionBank), L::SerialGraphFamily);
     if (m.method() != DrafterMethod::LearnedNextN) add(kPreInputs, s.rows * sizeof(decode_flow::PreAttentionRowInputs), L::SerialGraphFamily);
     add(kPostBanks, s.rows * sizeof(decode_flow::PostAttentionBank), L::SerialGraphFamily);
-    add(argumentsOf(layer), cuda::PackedDecodePostAttentionRowsProgram::tableBytes(unsigned(s.rows)), L::SerialGraphFamily);
     add(expertsOf(layer), s.experts * sizeof(DeviceMoEExpertDescriptor), L::SerialGraphFamily);
     add(kPartial, s.rows * s.partial() * sizeof(float), L::ParticipantExecution);
     add(kPostScratch, s.rows * decode_flow::kPostRowScratchBytes, L::ParticipantExecution);

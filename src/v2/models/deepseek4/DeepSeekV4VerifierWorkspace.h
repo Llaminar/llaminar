@@ -93,8 +93,8 @@ public:
         {
             if (!geometry.device.is_cuda()) throw std::invalid_argument("DeepSeek-V4 verifier rows run as decode rows on CUDA only");
             // Verifier rows that run as decode rows (DeepSeekV4VerifierUndo.h) keep their persistent memory in one root: the descriptors of all
-            // layers; per layer what its rows replace in the committed bank and the argument images of its second grid; one bank of the
-            // post-attention dataflow per row and the scratch of each row, shared by all layers. About 4 MB for 43 layers and six rows.
+            // layers; per layer what its rows replace in the committed bank; one bank of the post-attention dataflow per row and the scratch
+            // of each row, shared by all layers. About 4 MB for 43 layers and six rows.
             constexpr auto root = BufferId::DSPARK_VERIFY_DECODE_ROWS;
             auto take = [&, at = std::size_t{0}](std::size_t bytes, std::size_t alignment) mutable {
                 at = (at + alignment - 1u) / alignment * alignment;
@@ -105,12 +105,10 @@ public:
             };
             descriptors_ = take(target.layers.size() * sizeof(VerifierUndoLayer), 16u);
             replaced_.reserve(target.layers.size());
-            postArguments_.reserve(target.layers.size());
             for (const auto &layer : target.layers)
             {
                 replaced_.push_back(take(rows * verifierUndoStride(static_cast<std::uint32_t>(target.kvEntryBytes),
                     static_cast<std::uint32_t>(layer.compressorWidth), static_cast<std::uint32_t>(layer.indexerWidth)), 16u));
-                postArguments_.push_back(take(rows * decode_flow::kPostRowArgumentBytes, 16u));
             }
             postScratch_ = take(rows * decode_flow::kPostRowScratchBytes, 32u);
             // The banks need 256 bytes of alignment in memory, which the offset of a root does not give: one spare unit lets the stage align.
@@ -147,8 +145,6 @@ public:
         if (replaced_.empty()) throw std::logic_error("DeepSeek-V4 verifier workspace keeps no replaced state on this device");
         return descriptors_;
     }
-    /** @return The argument images of the second grid of layer @p layer, kPostRowArgumentBytes per row. */
-    [[nodiscard]] DeepSeekV4ReplacedStateView postArguments(std::size_t layer) const { return postArguments_.at(layer); }
     /** @return Scratch of the second grid, kPostRowScratchBytes per row; and its banks, with one spare bank for alignment. */
     [[nodiscard]] DeepSeekV4ReplacedStateView postScratch() const noexcept { return postScratch_; }
     [[nodiscard]] DeepSeekV4ReplacedStateView postBanks() const noexcept { return postBanks_; }
@@ -175,7 +171,7 @@ private:
         BufferId::DSPARK_VERIFY_PENDING_IDX_SCORE};
     DeepSeekV4VerifierWorkspaceGeometry geometry_;
     DeepSeekV4SpeculativeBankLayout pending_;
-    std::vector<DeepSeekV4ReplacedStateView> replaced_, postArguments_;
+    std::vector<DeepSeekV4ReplacedStateView> replaced_;
     DeepSeekV4ReplacedStateView descriptors_{}, postScratch_{}, postBanks_{}, preBank_{};
     std::size_t end_ = 0;
     std::vector<GraphArenaStorageEntry> entries_;
