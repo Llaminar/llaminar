@@ -2190,7 +2190,7 @@ namespace llaminar2::gemm::bf16_avx512
      * Eliminates `600+` per-layer OpenMP forks, per-expert `gatherTokenBatch`, duplicate `A` packing,
      * SwiGLU DRAM round-trips, and post-down `std::copy_n` scatters while preserving exact 0-ULP
      * 256-lane CPU/CUDA/ROCm `GPUAlignedExpert` arithmetic bit-for-bit across all regimes:
-     *  - Task-split expert-parallel (prefill: `num_active_experts >= 2 * workers && avg_rows >= 3`):
+     *  - Task-split per-expert (prefill: `num_active_experts >= 2 * workers && avg_rows >= 3`):
      *    Splits heavy experts (`row_count > 48`) into balanced `<= 48`-row tasks sharing hot weights in
      *    shared L3 cache, LPT-sorts descending by task row count (`0` tail imbalance!), and runs each
      *    task end-to-end in ONE pass (`1.0x` DRAM W, `6x4` zero-spill gate+up, L1d SwiGLU, 4-row
@@ -2222,10 +2222,10 @@ namespace llaminar2::gemm::bf16_avx512
             return false;
 
         const int workers = std::max(1, omp_in_parallel() ? omp_get_num_threads() : omp_get_max_threads());
-        const bool expert_parallel =
+        const bool split_by_expert =
             (num_active_experts >= workers * 2) && (local_route_rows >= num_active_experts * 3);
 
-        if (expert_parallel)
+        if (split_by_expert)
         {
             constexpr int kMaxTaskRows = 48; // <= 8 tiles of 6 rows -> 1.0x DRAM W & <= 400 KiB L2 a_pack!
             struct ExpertTask

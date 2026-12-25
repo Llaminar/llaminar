@@ -287,7 +287,8 @@ namespace
                                ActivationPrecision kv_prec,
                                bool lower,
                                ITPContext *tp_ctx = nullptr,
-                               bool replicated_kv_weights = true)
+                               bool replicated_kv_weights = true,
+                               int workspace_threads = 4)
             : w(weights), M(rows), arena(cpuArenaFixtureConfig())
         {
             const DeviceId cpu = DeviceId::cpu();
@@ -620,14 +621,19 @@ namespace
                 }
             }
 
-            // Allocate and bind workspace across all stages.
+            // Allocate and bind workspace across all stages using the exact worker count
+            // exercised by run() (2-core CI hosts otherwise size under 2 threads before
+            // ThreadCountGuard(4) requests k_tiles > 1 projection partials on AVX2).
             workspace = std::make_unique<DeviceWorkspaceManager>(cpu, 16u * 1024u * 1024u);
             WorkspaceRequirements total_reqs;
-            for (const auto &node_name : graph.getExecutionOrder())
             {
-                auto *node = graph.getNode(node_name);
-                if (auto *ws_c = dynamic_cast<IWorkspaceConsumer *>(node->stage.get()))
-                    total_reqs.merge(ws_c->getWorkspaceRequirements(M, 0, 0));
+                llaminar::v2::ThreadCountGuard ws_team(workspace_threads);
+                for (const auto &node_name : graph.getExecutionOrder())
+                {
+                    auto *node = graph.getNode(node_name);
+                    if (auto *ws_c = dynamic_cast<IWorkspaceConsumer *>(node->stage.get()))
+                        total_reqs.merge(ws_c->getWorkspaceRequirements(M, 0, 0));
+                }
             }
             EXPECT_TRUE(workspace->allocate(total_reqs));
             for (const auto &node_name : graph.getExecutionOrder())
@@ -910,14 +916,14 @@ TEST(CPUMTP0ShiftedKVMultiRowReplay, TwoRankTPShardedAndNonReplicatedKVCacheBitE
                 std::unique_ptr<ShiftedKVGraphInstance> oracle;
                 if (have_unfused_mr)
                 {
-                    oracle = std::make_unique<ShiftedKVGraphInstance>(weights_r0, M, tp_kv_prec, /*lower=*/false);
+                    oracle = std::make_unique<ShiftedKVGraphInstance>(weights_r0, M, tp_kv_prec, /*lower=*/false, nullptr, true, /*workspace_threads=*/2);
                     ASSERT_TRUE(oracle->run(ctx.get(), toks, hidden, 7, nullptr, /*threads=*/2));
                 }
 
                 TwoRankSharedExchange ex;
                 TwoRankShmemTPContext tp0(0, ex), tp1(1, ex);
-                ShiftedKVGraphInstance g0(weights_r0, M, tp_kv_prec, /*lower=*/true, &tp0, /*replicated=*/true);
-                ShiftedKVGraphInstance g1(weights_r0, M, tp_kv_prec, /*lower=*/true, &tp1, /*replicated=*/true);
+                ShiftedKVGraphInstance g0(weights_r0, M, tp_kv_prec, /*lower=*/true, &tp0, /*replicated=*/true, /*workspace_threads=*/2);
+                ShiftedKVGraphInstance g1(weights_r0, M, tp_kv_prec, /*lower=*/true, &tp1, /*replicated=*/true, /*workspace_threads=*/2);
 
                 bool ok0 = false, ok1 = false;
                 std::thread t0([&]() { ok0 = g0.run(ctx.get(), toks, hidden, 7, nullptr, /*threads=*/2); });
@@ -944,8 +950,8 @@ TEST(CPUMTP0ShiftedKVMultiRowReplay, TwoRankTPShardedAndNonReplicatedKVCacheBitE
                     }
                 }
                 // Verify 0-ULP identity between batched M-row TP=2 and M serial M=1 TP=2 calls on ALL ISAs!
-                ShiftedKVGraphInstance s0(weights_r0, 1, tp_kv_prec, /*lower=*/true, &tp0, /*replicated=*/true);
-                ShiftedKVGraphInstance s1(weights_r0, 1, tp_kv_prec, /*lower=*/true, &tp1, /*replicated=*/true);
+                ShiftedKVGraphInstance s0(weights_r0, 1, tp_kv_prec, /*lower=*/true, &tp0, /*replicated=*/true, /*workspace_threads=*/2);
+                ShiftedKVGraphInstance s1(weights_r0, 1, tp_kv_prec, /*lower=*/true, &tp1, /*replicated=*/true, /*workspace_threads=*/2);
                 for (int r = 0; r < M; ++r)
                 {
                     const std::vector<int32_t> t1v = {toks[static_cast<size_t>(r)]};
@@ -974,16 +980,16 @@ TEST(CPUMTP0ShiftedKVMultiRowReplay, TwoRankTPShardedAndNonReplicatedKVCacheBitE
                 std::unique_ptr<ShiftedKVGraphInstance> oracle0, oracle1;
                 if (have_unfused_mr)
                 {
-                    oracle0 = std::make_unique<ShiftedKVGraphInstance>(weights_r0, M, tp_kv_prec, /*lower=*/false);
-                    oracle1 = std::make_unique<ShiftedKVGraphInstance>(weights_r1_diff_kv, M, tp_kv_prec, /*lower=*/false);
+                    oracle0 = std::make_unique<ShiftedKVGraphInstance>(weights_r0, M, tp_kv_prec, /*lower=*/false, nullptr, true, /*workspace_threads=*/2);
+                    oracle1 = std::make_unique<ShiftedKVGraphInstance>(weights_r1_diff_kv, M, tp_kv_prec, /*lower=*/false, nullptr, true, /*workspace_threads=*/2);
                     ASSERT_TRUE(oracle0->run(ctx.get(), toks, hidden, 7, nullptr, /*threads=*/2));
                     ASSERT_TRUE(oracle1->run(ctx.get(), toks, hidden, 7, nullptr, /*threads=*/2));
                 }
 
                 TwoRankSharedExchange ex;
                 TwoRankShmemTPContext tp0(0, ex), tp1(1, ex);
-                ShiftedKVGraphInstance g0(weights_r0, M, tp_kv_prec, /*lower=*/true, &tp0, /*replicated=*/false);
-                ShiftedKVGraphInstance g1(weights_r1_diff_kv, M, tp_kv_prec, /*lower=*/true, &tp1, /*replicated=*/false);
+                ShiftedKVGraphInstance g0(weights_r0, M, tp_kv_prec, /*lower=*/true, &tp0, /*replicated=*/false, /*workspace_threads=*/2);
+                ShiftedKVGraphInstance g1(weights_r1_diff_kv, M, tp_kv_prec, /*lower=*/true, &tp1, /*replicated=*/false, /*workspace_threads=*/2);
 
                 bool ok0 = false, ok1 = false;
                 std::thread t0([&]() { ok0 = g0.run(ctx.get(), toks, hidden, 7, nullptr, /*threads=*/2); });
