@@ -123,6 +123,9 @@ TEST_F(DeepSeekV4CUDAKernels, CountedPeerCSAReplay)
  *
  * One captured graph per card serves every row count. The receive bank moves once without a new capture. In turn one card starts late, so the
  * other one has to wait in the consumer. Rows beyond the live prefix stay untouched on both sides of the link.
+ *
+ * Every graph holds two different sums that share the bank, as the attention and FFN sums of a layer do. One card reads its first bank 20 ms
+ * late: without the retirement check of the producer the peer's second partial would replace the first one unread.
  */
 TEST_F(DeepSeekV4CUDAKernels, InlineBankSumReplay)
 {
@@ -141,7 +144,7 @@ TEST_F(DeepSeekV4CUDAKernels, InlineBankSumReplay)
     ASSERT_NO_FATAL_FAILURE(preparePeerPair(tp, authority));
     constexpr int cap = 512, columns = 512, reduction = 320;
     constexpr std::size_t cells = std::size_t(cap) * columns;
-    std::array<std::vector<std::vector<std::uint16_t>>, degree> partial;
+    std::array<std::array<std::vector<std::vector<std::uint16_t>>, 2>, degree> partial; // [card][sum][row count]
     std::barrier ready(degree);
     const auto worker = [&](int p) {
         CUDA_OK(cudaSetDevice(p));
@@ -168,36 +171,47 @@ TEST_F(DeepSeekV4CUDAKernels, InlineBankSumReplay)
                     throw std::runtime_error("bank readback failed");
                 return v;
             };
-            DeviceBuffer<std::uint16_t> planes(std::size_t(cap) * reduction), weights(std::size_t(columns) * reduction), alternate(cells);
+            DeviceBuffer<std::uint16_t> planes(std::size_t(cap) * reduction), nextPlanes(planes.count), weights(std::size_t(columns) * reduction),
+                alternate(cells), first(cells);
             DeviceBuffer<float> bank(cells); // FP32 capacity: the packed sum fills the leading half.
             DeviceBuffer<int> live(1);
             put(planes, values(planes.count));
+            put(nextPlanes, values(planes.count));
             put(weights, values(weights.count));
             auto *const own = reinterpret_cast<std::uint16_t *>(bank.data);
             const split::Matrix matrix{bank.data, weights.data, bank.data, 1u, unsigned(columns), unsigned(reduction)};
             split::Arguments local{.rows = DeviceRowRange::deviceCounted(cap, live.data), .raw = {}, .stripe = matrix, .full = matrix,
                 .planes = planes.data, .bf16Sum = true};
-            const auto maps = split::bindFusedDescriptors(local, planes.data, nullptr, 0u);
+            // The descriptors read the plane that the arguments name.
+            auto nextLocal = local;
+            nextLocal.planes = nextPlanes.data;
+            const std::array maps{split::bindFusedDescriptors(local, planes.data, nullptr, 0u),
+                split::bindFusedDescriptors(nextLocal, nextPlanes.data, nullptr, 0u)};
             auto joined = local;
             ASSERT_TRUE(tp->exportPeerPushBinding(p, joined.sum.peer));
             const std::array<std::uint16_t *, 2> receive{own + cells, alternate.data};
             EXPECT_FALSE(tp->announcePeerBank(degree, receive[0]));
             EXPECT_FALSE(tp->announcePeerBank(p, nullptr));
             const std::array<int, 7> counts{cap, 1, 129, 64, 256, 127, cap};
-            for (const int count : counts)
-            {
-                put(bank, std::vector<std::uint16_t>(2 * cells, untouched));
-                put(live, std::vector<int>{count});
-                CUDA_OK(test::runInlineBankProducer(local, maps, live.data, stream));
-                partial[p].push_back(get(own));
-            }
+            for (int sum = 0; sum < 2; ++sum)
+                for (const int count : counts)
+                {
+                    put(bank, std::vector<std::uint16_t>(2 * cells, untouched));
+                    put(live, std::vector<int>{count});
+                    CUDA_OK(test::runInlineBankProducer(local, maps[sum], live.data, stream));
+                    partial[p][sum].push_back(get(own));
+                }
             ready.arrive_and_wait();
             for (int home = 0; home < 2; ++home)
             {
                 joined.sum.receive = receive[home];
                 CUDAGraphCapture graph(stream, p);
                 ASSERT_TRUE(graph.beginCapture());
-                CUDA_OK(test::runInlineBankProducer(joined, maps, live.data, stream));
+                CUDA_OK(test::runInlineBankProducer(joined, maps[0], live.data, stream));
+                if (home == p) CUDA_OK(test::runInlineBankDelay(20000u, stream));
+                CUDA_OK(test::runInlineBankConsumer(own, joined.sum, columns, live.data, stream));
+                CUDA_OK(cudaMemcpyAsync(first.data, own, cells * sizeof(std::uint16_t), cudaMemcpyDeviceToDevice, stream));
+                CUDA_OK(test::runInlineBankProducer(joined, maps[1], live.data, stream));
                 CUDA_OK(test::runInlineBankConsumer(own, joined.sum, columns, live.data, stream));
                 ASSERT_TRUE(graph.endCapture());
                 ASSERT_TRUE(graph.instantiate());
@@ -213,22 +227,27 @@ TEST_F(DeepSeekV4CUDAKernels, InlineBankSumReplay)
                     if (int(i % 2) == p) std::this_thread::sleep_for(std::chrono::milliseconds(30));
                     ASSERT_TRUE(graph.launch());
                     CUDA_OK(cudaStreamSynchronize(stream));
-                    const auto sum = get(own), received = get(receive[home]), idle = get(receive[1 - home]);
-                    const auto &mine = partial[p][i], &theirs = partial[1 - p][i];
+                    const auto received = get(receive[home]), idle = get(receive[1 - home]);
+                    const std::array sums{get(first.data), get(own)};
                     const std::size_t end = std::size_t(counts[i]) * columns;
                     std::size_t wrong = 0, sent = 0, beyond = 0;
                     for (std::size_t c = 0; c < cells; ++c)
                     {
-                        const auto bits = std::bit_cast<std::uint32_t>(widen16(mine[c]) + widen16(theirs[c]));
-                        const auto expected = static_cast<std::uint16_t>((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
-                        if (c < end) { wrong += sum[c] != expected; sent += received[c] != theirs[c]; }
-                        else beyond += (sum[c] != untouched) + (received[c] != untouched);
+                        for (int k = 0; k < 2; ++k)
+                        {
+                            const auto bits = std::bit_cast<std::uint32_t>(widen16(partial[p][k][i][c]) + widen16(partial[1 - p][k][i][c]));
+                            const auto expected = static_cast<std::uint16_t>((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+                            if (c < end) wrong += sums[k][c] != expected;
+                            else beyond += sums[k][c] != untouched;
+                        }
+                        if (c < end) sent += received[c] != partial[1 - p][1][i][c]; // The second sum came last.
+                        else beyond += received[c] != untouched;
                         beyond += idle[c] != untouched;
                     }
                     EXPECT_EQ(wrong, 0u);
                     EXPECT_EQ(sent, 0u);
                     EXPECT_EQ(beyond, 0u);
-                    ready.arrive_and_wait(); // Stands for the FFN sum: both cards have read their banks.
+                    ready.arrive_and_wait(); // The host resets the banks for the next row count.
                 }
             }
         }

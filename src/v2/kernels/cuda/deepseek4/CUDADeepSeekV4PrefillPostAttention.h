@@ -188,6 +188,7 @@ namespace llaminar2::deepseek4::cuda
     {
         std::span<std::uint16_t> activation, middle;
         PeerPushBankBinding attentionSum{}; ///< Active: this kernel adds the peer's partial result to the attention block first.
+        PeerPushBankBinding ffnSum{}; ///< Active: this kernel stores its packed FFN partial on the peer as well.
     };
 
     struct PackedPrefillPostAttentionBinding

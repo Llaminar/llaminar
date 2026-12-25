@@ -241,6 +241,9 @@ namespace llaminar2::deepseek4::cuda::post_attention
                 // carve the FP8 planes out of the admitted routed banks and bind their TMA descriptors.
                 GroupedBF16PostViews v{grouped->activation.data(), grouped->middle.data()};
                 v.attentionSum = grouped->attentionSum;
+                v.ffnSum = grouped->ffnSum;
+                if (v.ffnSum.active() && prefix.hcTrunk != PrefillHCTrunk::BF16)
+                    throw std::invalid_argument("DeepSeek-V4 inline FFN sum requires the packed interior result");
                 const std::size_t slots = grouped->activation.size() / 4096u;
                 if (!slots || grouped->activation.size() % 4096u || grouped->middle.size() != slots * 1024u ||
                     reinterpret_cast<std::uintptr_t>(v.activation) % 16u || reinterpret_cast<std::uintptr_t>(v.middle) % 16u)

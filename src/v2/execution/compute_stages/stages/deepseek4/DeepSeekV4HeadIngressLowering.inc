@@ -235,7 +235,7 @@ namespace
         {
             require(program_ && stream && stream == stream_ && workspace_ && workspace_->id() == generation_ &&
                 engine_ && engine_ == mix_.prepared_store->gemmKernel(*mix_.prepared_ref), "DeepSeek-V4 stale head ingress");
-            prior_.verify(device(), cohort_, sum_);
+            prior_.verify(device(), cohort_, sum_, PeerPushBankBinding{}); // The sum behind the last layer never uses a bank.
             for (const auto &r : roots_)
                 TransferEngine::instance().requireCapturedDeviceStorage(*r.lease, *r.tensor, device(), r.tensor->size_bytes());
             if (codesCount_)

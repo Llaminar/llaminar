@@ -1,9 +1,9 @@
 /** @file CUDAInlineBankSum.cuh
  * @brief Device protocol of PeerPushBank: address lookup, publication, wait and retirement.
  *
- * Order within one exchange. Producer: tile stores, system fence of every thread, grid join, publish(). Consumer: await() in every CTA before
- * its first read, grid join after the last read, retire(). The producer cannot overwrite a bank that is still being read: between two
- * exchanges it needs another sum of both participants, which the consumer joins only after its reads.
+ * Order within one exchange. Producer: awaitRetired() in every CTA, stores, system fence of every thread, grid join, publish(). Consumer:
+ * await() in every CTA before its first read, grid join after the last read, retire(). awaitRetired() keeps a producer from overwriting a bank
+ * whose preceding contents the peer still reads.
  */
 #pragma once
 #include "CUDAPeerPushBulk.cuh"
@@ -30,6 +30,13 @@ namespace llaminar2::cuda::inline_bank_sum
     /** @return The epoch of the open exchange. retire() closes it. */
     __device__ __forceinline__ std::uint64_t openEpoch(const PeerPushBinding &b)
     { return wire::nextEpoch(__ldcv(b.endpoints[b.rank].flags + PeerPushBank::line(b.layout, b.rank))); }
+
+    /** @brief One thread of every CTA waits until the peer has retired every exchange that this participant has retired. Traps on abort. */
+    __device__ __forceinline__ void awaitRetired(const PeerPushBinding &b)
+    {
+        const auto own = __ldcv(b.endpoints[b.rank].flags + PeerPushBank::line(b.layout, b.rank));
+        if (wire::pollAcquireFlagEpoch(b.endpoints[1 - b.rank].flags + PeerPushBank::line(b.layout, 1 - b.rank), own, b.abort)) __trap();
+    }
 
     /** @brief One thread of the grid announces the complete bank. */
     __device__ __forceinline__ void publish(const PeerPushBinding &b)
@@ -73,5 +80,5 @@ namespace llaminar2::cuda::inline_bank_sum
 
     /** @brief One thread of the grid closes the exchange after every reader has finished. */
     __device__ __forceinline__ void retire(const PeerPushBinding &b)
-    { __stwt(b.endpoints[b.rank].flags + PeerPushBank::line(b.layout, b.rank), openEpoch(b)); }
+    { wire::storeReleaseSysU64(b.endpoints[b.rank].flags + PeerPushBank::line(b.layout, b.rank), openEpoch(b)); } // Read by the peer.
 }

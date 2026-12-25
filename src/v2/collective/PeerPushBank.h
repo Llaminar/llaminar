@@ -7,6 +7,9 @@
  * No storage is added. The receive bank is the unused trailing half of an FP32 capacity bank whose packed BF16 sum fills only the leading half.
  * Its address travels in a spare word of the sender's first progress line: the line belongs to one writer and carries one epoch otherwise.
  * The exchange takes one epoch of progress lane zero, so it may follow or precede any other form of the peer push.
+ *
+ * Consecutive sums share the one receive bank. Before its first store a producer reads the progress word of the peer in the peer's own storage
+ * and waits until the peer has retired the preceding exchange. That retirement depends only on data that has already been sent.
  */
 #pragma once
 #include "collective/PeerPushReduction.h"

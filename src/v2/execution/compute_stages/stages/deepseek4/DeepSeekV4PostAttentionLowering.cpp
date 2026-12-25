@@ -654,6 +654,7 @@ namespace
               decodeRoutedFormat_((prefill() || groupedVerifier()) ? std::nullopt : std::optional{shard_ ? shard_->weightFormat() : originalPostRoutedFormat(expert_)}),
               shared_(cut.shared ? std::optional{cut.shared->declaration()} : std::nullopt),
               bankSource_(prefill() ? InlineSum::ofBank(cut.sum) : std::nullopt),
+              ffnBankSource_(prefill() ? InlineSum::ofBank(cut.ffnSum) : std::nullopt),
               attentionSum_(prefill() || groupedVerifier() ? std::nullopt : InlineSum::of(cut.sum)),
               ffnSum_(prefill() || groupedVerifier() ? std::nullopt : InlineSum::of(cut.ffnSum)),
               hosted_(cut.service ? std::optional{OriginalHostedPublication{cut.fold->params(), cut.dispatch->params(), cut.acquire->params()}}
@@ -1038,6 +1039,8 @@ namespace
                 h = (h ^ p->bf16AttentionBlock) * 1099511628211ull;
                 h = (h ^ reinterpret_cast<std::uintptr_t>(bankSum_.receive)) * 1099511628211ull;
                 h = (h ^ reinterpret_cast<std::uintptr_t>(bankSum_.peer.endpoints)) * 1099511628211ull;
+                h = (h ^ reinterpret_cast<std::uintptr_t>(ffnBankSum_.receive)) * 1099511628211ull;
+                h = (h ^ reinterpret_cast<std::uintptr_t>(ffnBankSum_.peer.endpoints)) * 1099511628211ull;
                 if (p->denseGrid)
                     h = (h ^ p->denseGrid->captureSignature(backend::DenseTPPrefillGridControl::Role::Post)) * 1099511628211ull;
             }
@@ -1242,6 +1245,7 @@ namespace
             if (visit_) (void)visit_->native(device(), prefill() ? GridPhase::Prefill : GridPhase::Decode);
             if (attentionSum_) attentionSum_->verify(device(), boundAttentionSum_);
             if (bankSource_ && bankSum_.active()) bankSource_->verify(device(), bankSum_.peer);
+            if (ffnBankSource_ && ffnBankSum_.active()) ffnBankSource_->verify(device(), ffnBankSum_.peer);
             if (ffnSum_) ffnSum_->verify(device(), boundFFNSum_);
             requirePost(program_ && stream && stream == recordingStream_ && workspace_ && workspace_->id() == generation_ &&
                 mix_.store->gemmKernel(*mix_.ref) == mix_.engine,
@@ -1278,7 +1282,8 @@ namespace
         const std::optional<DeviceMoEWeightFormat> decodeRoutedFormat_; ///< Original immutable compute format, not a live residency mirror.
         const std::optional<SharedExpertFFNStage::Params> shared_;
         const std::optional<InlineSum> bankSource_; ///< Present when this prefill kernel adds the peer's attention partial.
-        PeerPushBankBinding bankSum_{};
+        const std::optional<InlineSum> ffnBankSource_; ///< Present when its packed FFN partial also goes to the peer.
+        PeerPushBankBinding bankSum_{}, ffnBankSum_{};
         const std::optional<InlineSum> attentionSum_, ffnSum_; ///< Present when this kernel transports the adjacent sums.
         PeerPushBinding boundAttentionSum_{}, boundFFNSum_{};
         const std::optional<OriginalHostedPublication> hosted_;
@@ -1501,7 +1506,8 @@ namespace
                     disjoint(activation, middle) && disjoint(w.compactDown, middle),
                     "DeepSeek-V4 grouped GateUp/Down require disjoint original Gate and Up intervals");
                 if (bankSource_) bankSum_ = bankSource_->bindBank(device(), *attention_.block.tensor);
-                groupedBF16 = backend::GroupedBF16PostBinding{activation, middle, bankSum_};
+                if (ffnBankSource_) ffnBankSum_ = ffnBankSource_->bindBank(device(), *terminal_.block.tensor);
+                groupedBF16 = backend::GroupedBF16PostBinding{activation, middle, bankSum_, ffnBankSum_};
             }
             const backend::PackedPrefillPostAttentionBinding binding{
                 .rows = p ? p->rows : DeviceRowRange::fullyActive(e.rows),

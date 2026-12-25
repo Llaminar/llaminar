@@ -324,7 +324,7 @@ __device__ __forceinline__ void executeGroupedBF16Post(
     if (a.commit.topK!=Top || a.commit.trunk.hidden!=H) __trap();
     commitGrouped(a.commit, a.scatter.originalToGrouped,
         reinterpret_cast<const std::uint16_t *>(a.scatter.compactOutput), rows, grid,
-        Interior);
+        Interior, ws.ffnSum);
 }
 
 /** @brief The grouped post owner. Interior layers and the terminal layer differ in every access to the HC trunk: separate programs

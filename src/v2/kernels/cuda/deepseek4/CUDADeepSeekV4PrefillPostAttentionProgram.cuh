@@ -202,6 +202,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
         std::uint8_t *grouped8 = nullptr; ///< E4M3 GateUp rows, upper half of the activation bank.
         float *scaleUp = nullptr;         ///< one scale per grouped GateUp row, just below grouped8.
         PeerPushBankBinding attentionSum{}; ///< Active: the attention block is this participant's partial result, the peer's waits in its bank.
+        PeerPushBankBinding ffnSum{}; ///< Active: the packed FFN result also goes to the peer.
         CUtensorMap mapUp{}, mapDown{};   ///< [64 rows][64 bytes] SW64 boxes over grouped8 and the in-place middle codes.
     };
 

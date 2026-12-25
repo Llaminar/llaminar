@@ -13,4 +13,6 @@ namespace llaminar2::test
 /** @brief Consumer: wait for the peer, add its partial result in place and close the exchange. */
 [[nodiscard]] cudaError_t runInlineBankConsumer(std::uint16_t *own, const PeerPushBankBinding &sum, unsigned columns, const int *live,
     cudaStream_t stream);
+/** @brief Hold the stream inside a captured graph for @p microseconds: a card that reads its bank late. */
+[[nodiscard]] cudaError_t runInlineBankDelay(unsigned microseconds, cudaStream_t stream);
 }

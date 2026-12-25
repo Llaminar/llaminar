@@ -1627,8 +1627,8 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
         {
             auto &packed = dynamic_cast<TPAllreduceStage &>(*sum);
             bindPackedSum(packed, prefill_rows->rows);
-            // The first layer keeps its own collective: it proves that the peer has left the preceding chunk before anything reaches its bank.
-            // From then on the FFN sum between two attention sums does.
+            // The first layer keeps its own collective: the FP32 sum that ends the preceding chunk occupies the receive bank as well, and this
+            // collective proves that the peer has read it.
             if (layer_idx > core_.config().pp_layer_offset) (void)packed.declareInlineBank();
         }
 #endif
@@ -1927,7 +1927,13 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
                 };
                 const auto &attentionRows = sumStage(recorded.projection_sum_node)->params().live_rows;
                 prefill->bf16AttentionBlock = attentionRows && attentionRows->payload() == NativeRowPayload::PackedBF16Sum;
-                if (!prefill->terminalTrunk) bindPackedSum(*sumStage(recorded.ffn_sum_node), prefill->rows);
+                if (!prefill->terminalTrunk)
+                {
+                    // The next layer's pre-attention kernel adds both halves. The FP32 sum behind the last layer fills the whole bank.
+                    auto &packed = *sumStage(recorded.ffn_sum_node);
+                    bindPackedSum(packed, prefill->rows);
+                    (void)packed.declareInlineBank();
+                }
             }
             prefill->denseGrid = deepseek4::requireDensePrefillLayerGrid(graph, composer.ref(recorded.q_norm_rope_node), *prefill);
         }

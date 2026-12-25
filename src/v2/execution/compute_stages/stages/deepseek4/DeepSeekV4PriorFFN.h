@@ -28,6 +28,7 @@ namespace llaminar2::deepseek4
         std::optional<FloatBinding> routed;
         std::optional<CohortRouteSource> cohort{};
         std::optional<InlineSum> sum{}; ///< Declared inline: write.block still holds this participant's partial.
+        std::optional<InlineSum> bankSum{}; ///< Packed prefill form of the same declaration.
 
         /** @brief Include only the declared single-consumer collective. Its
          * ticket reduction and the shared SUM stay outside the contraction. */
@@ -43,8 +44,10 @@ namespace llaminar2::deepseek4
         }
 
         /** @brief A captured binding cannot switch transports, ranks or borrowed inboxes. */
-        void verify(DeviceId device, const CohortRouteBroadcast &bound, const PeerPushBinding &boundSum) const
+        void verify(DeviceId device, const CohortRouteBroadcast &bound, const PeerPushBinding &boundSum,
+            const PeerPushBankBinding &boundBank) const
         {
+            if (bankSum) bankSum->verify(device, boundBank.peer);
             if (sum) sum->verify(device, boundSum);
             if (!cohort) return;
             const auto now = cohort->bind(device);
@@ -98,8 +101,8 @@ namespace llaminar2::deepseek4
                 const auto *producer = graph.getNode(node->dependencies.front());
                 if (!producer || dynamic_cast<const ResidualAddStage *>(producer->stage.get()))
                     throw std::invalid_argument("DeepSeek-V4 prior FFN cannot omit its mapped combine");
-                return {*hc, std::nullopt, std::nullopt,
-                    InlineSum::of(dynamic_cast<const TPAllreduceStage *>(producer->stage.get()))};
+                const auto *sum = dynamic_cast<const TPAllreduceStage *>(producer->stage.get());
+                return {*hc, std::nullopt, std::nullopt, InlineSum::of(sum), InlineSum::ofBank(sum)};
             }
 
             composer.requireMember(mappedCombine, "DeepSeek-V4 prior mapped combine");

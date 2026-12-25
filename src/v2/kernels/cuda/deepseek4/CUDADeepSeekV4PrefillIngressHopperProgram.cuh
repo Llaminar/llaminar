@@ -813,7 +813,14 @@ __device__ __forceinline__ void countedIngressPhase(const PrefillIngressArgs &a,
             (prior.output && prior.output != a.mix.input)) cuda_detail::invalidDeviceState();
         if (prior.output)
         {
-            hc_row::writeBF16(prior, rows, true);
+            // The FFN block is complete, or it is this participant's partial and the peer's half waits in the receive bank.
+            const auto &sum = a.priorFFN.bankSum;
+            if (sum.active())
+            {
+                if (!threadIdx.x) ::llaminar2::cuda::inline_bank_sum::await(sum.peer);
+                __syncthreads();
+            }
+            hc_row::writeBF16(prior, rows, true, sum.receive);
             if (a.priorTape.bank) hc_row::tapeBF16(prior, rows, a.priorTape); // tap layers of a DSpark target only
         }
     }
@@ -877,6 +884,8 @@ __device__ __forceinline__ void countedIngressPhase(const PrefillIngressArgs &a,
     }
     roundMixer();
     grid.sync();
+    if constexpr (PackedQuery) // The joins above end the last read of the receive bank.
+        if (a.priorFFN.bankSum.active() && !blockIdx.x && !threadIdx.x) ::llaminar2::cuda::inline_bank_sum::retire(a.priorFFN.bankSum.peer);
 
     // the CTA-owned read publishes the normalized wave's BF16 operand with its FP32 output.
     const auto fusedRead = [&] {

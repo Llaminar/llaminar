@@ -138,6 +138,11 @@ __device__ __forceinline__ void fusedWoPhase(const FusedWoArguments &a, const De
     if (a.output.bf16Sum && (a.output.full.groups != 1u || a.output.full.columns % 128u)) cuda_detail::invalidDeviceState();
     if (a.output.bf16Sum)
     {
+        if (a.output.sum.active())
+        {
+            if (!pre_attention::thread()) ::llaminar2::cuda::inline_bank_sum::awaitRetired(a.output.sum.peer);
+            __syncthreads();
+        }
         projectLive<true>(a.output.full,maps.full,ring,ready,rows,reinterpret_cast<std::uint16_t *>(a.output.full.output),&a.output.sum);
         if (a.output.sum.active())
         {
