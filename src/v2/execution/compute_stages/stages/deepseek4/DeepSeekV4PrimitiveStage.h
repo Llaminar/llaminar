@@ -140,7 +140,7 @@ public:
         IntInput positions;
         FloatBinding query, weights;
         IntBinding pool;                    ///< Packed [poolRows, entryWords].
-        std::optional<FloatBinding> scores; ///< [scoreRows, poolRows] bounded scratch; required on GPU.
+        FloatBinding scores; ///< [scoreRows, poolRows] bounded scratch.
         IntBinding selected;                ///< [M, topK].
         int admittedContext = 0;                  ///< Exact context bound, not rounded pool capacity.
     };
@@ -237,8 +237,7 @@ public:
 
     /**
      * @brief Validate and seal one operation and construct its backend bundle.
-     * @throws std::invalid_argument On type, geometry, capacity, alignment or alias violations,
-     *         and with "DeepSeek V4: ROCm unimplemented" for ROCm participants.
+     * @throws std::invalid_argument On type, geometry, capacity, alignment or alias violations.
      */
     explicit DeepSeekV4PrimitiveStage(Params params);
     /** @brief Submit the selected arithmetic on already-prepared storage. */

@@ -11,6 +11,7 @@
 #include "execution/compute_stages/stages/deepseek4/DeepSeekV4PrimitiveStage.h"
 #include "execution/local_execution/graph/ComputeGraph.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkKernels.h"
+#include "kernels/deepseek4/DeepSeekV4NextNKernels.h"
 #include "memory/BufferArena.h"
 #include "tensors/Tensors.h"
 
@@ -23,7 +24,7 @@ namespace llaminar2::deepseek4
 namespace
 {
 using B = BufferId;
-using S = DSparkStageWeight;
+using S = DrafterStageWeight;
 using Ops = DeepSeekV4PrimitiveStage;
 
 /** @brief Report a broken draft graph binding before lowering any other operation. */
@@ -46,15 +47,18 @@ class DraftBlockAttentionStage final : public IComputeStage
 {
 public:
     /** @brief Bind fixed work over one layer's read-only committed ring segment. */
-    DraftBlockAttentionStage(std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner,
-        std::size_t layer, const BufferArena &arena)
+    DraftBlockAttentionStage(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
+        std::size_t layer, const BufferArena &arena, const std::int32_t *step)
         : IComputeStage(owner->device()), owner_(std::move(owner)),
           q_(root(arena, B::DSPARK_QUERY, device())), kv_(root(arena, B::DSPARK_KV, device())),
           positions_(root(arena, B::DSPARK_POSITIONS, device())), ring_(root(arena, B::DSPARK_RING, device())),
           out_(root(arena, B::DSPARK_ATTN, device())), decoded_(root(arena, B::DSPARK_CPU_DECODED_CONTEXT, device())),
           sinks_(*owner_->stage(layer, S::AttentionSinks).tensor), ringOffset_(layer * owner_->manifest().contextLayout().stageBytes()),
-          scale_(1.f / std::sqrt(static_cast<float>(owner_->manifest().kvFormat().headDim)))
+          scale_(1.f / std::sqrt(static_cast<float>(owner_->manifest().kvFormat().headDim))), step_(step),
+          pending_(step ? &root(arena, B::NEXTN_PENDING_RAW, device()) : nullptr)
     {
+        require((owner_->manifest().method() == DrafterMethod::LearnedNextN) == (step_ != nullptr),
+                "only a NextN draft row is ordered by a proposal step");
         require(sinks_.native_type() == TensorType::FP32 && sinks_.raw_data() &&
                 sinks_.size_bytes() == sizeof(float) * owner_->manifest().block().heads,
                 "sink weight must be the exact manifested FP32 row");
@@ -66,6 +70,18 @@ public:
         if (!ensureContext(ctx, "DraftBlockAttentionStage")) return false;
         const auto &m = owner_->manifest();
         const auto format = m.kvFormat();
+        if (step_)
+        {
+            require((*step_ + 1) * static_cast<std::size_t>(format.entryBytes()) <= pending_->size_bytes(), "proposal step exceeds its bank");
+            runCPUDeepSeekV4NextNAttention({.heads = m.block().heads, .window = m.window(), .format = format, .scale = scale_,
+                .rope = m.rope(), .position = *static_cast<const std::int32_t *>(positions_.raw_data()), .step = *step_,
+                .query = static_cast<const float *>(q_.raw_data()), .key = static_cast<const float *>(kv_.raw_data()),
+                .ring = static_cast<const std::uint8_t *>(ring_.raw_data()) + ringOffset_,
+                .pending = static_cast<std::uint8_t *>(pending_->raw_mutable_data()),
+                .sinks = static_cast<const float *>(sinks_.raw_data()), .output = static_cast<float *>(out_.raw_mutable_data())},
+                {static_cast<float *>(decoded_.raw_mutable_data()), decoded_.size_bytes() / sizeof(float)});
+            return true;
+        }
         runCPUDeepSeekV4DSparkBlockAttention({.blockRows = m.blockSize(), .heads = m.block().heads,
             .format = format, .window = m.window(), .scale = scale_,
             .rope = m.rope(), .positions = static_cast<const std::int32_t *>(positions_.raw_data()),
@@ -90,6 +106,7 @@ public:
             .addInput(B::DSPARK_POSITIONS, "INT32").addInput(B::DSPARK_RING, "INT32");
         result.addWeight(&sinks_);
         result.addOutput(B::DSPARK_ATTN, "FP32").addOutput(B::DSPARK_CPU_DECODED_CONTEXT, "FP32");
+        if (pending_) result.addPreallocatedInOut(B::NEXTN_PENDING_RAW, "INT32");
         return result;
     }
 
@@ -104,16 +121,18 @@ protected:
     }
 
 private:
-    std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner_; ///< Pins all weight handles for the local graph.
+    std::shared_ptr<const DeepSeekV4PreparedDrafter> owner_; ///< Pins all weight handles for the local graph.
     TensorBase &q_, &kv_, &positions_, &ring_, &out_, &decoded_;
     TensorBase &sinks_;
     std::size_t ringOffset_; ///< Byte offset into the same committed root, never a second ring.
     float scale_; ///< Original head-width normalization.
+    const std::int32_t *step_; ///< NextN proposal index, absent for a DSpark block.
+    TensorBase *pending_; ///< NextN proposal records.
 };
 } // namespace
 
 std::array<GraphArenaStorageEntry, 13> makeDSparkCPUDraftAttentionWorkspace(
-    const DeepSeekV4DSparkManifest &m, DeviceId device)
+    const DeepSeekV4DrafterManifest &m, DeviceId device)
 {
     require(device.is_cpu() && device.is_valid(), "workspace requires its original CPU participant");
     const auto &g = m.block();
@@ -135,8 +154,8 @@ std::array<GraphArenaStorageEntry, 13> makeDSparkCPUDraftAttentionWorkspace(
 }
 
 std::string DSparkCPUDraftAttentionGraph::append(ComputeGraph &graph, const std::string &predecessor,
-    const std::string &prefix, std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner,
-    std::size_t layer, const BufferArena &arena)
+    const std::string &prefix, std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
+    std::size_t layer, const BufferArena &arena, const std::int32_t *step)
 {
     require(owner && owner->device().is_cpu() && arena.isAllocated() && !prefix.empty() && graph.getNode(predecessor),
             "missing prepared sidecar, materialized arena or original predecessor");
@@ -199,7 +218,7 @@ std::string DSparkCPUDraftAttentionGraph::append(ComputeGraph &graph, const std:
     const auto kvProjected = projection(".kv", S::KV, normalized, kv, hidden, hd, norm);
     const auto kvRope = primitive(".kv_norm_rope", Ops::HeadNormRope{1, hd, true, m.normEps(), gain(S::KVNorm), m.rope(),
         false, ActivationQuant::FP8NopeBF16Rope, positions, kv}, {kvProjected});
-    const auto attention = add(".block_attention", std::make_unique<DraftBlockAttentionStage>(owner, layer, arena), {q, kvRope});
+    const auto attention = add(".block_attention", std::make_unique<DraftBlockAttentionStage>(owner, layer, arena, step), {q, kvRope});
     const auto oa = primitive(".wo_a", Ops::GroupedProjection{g.outputGroups, g.outputRank, g.queryWidth / g.outputGroups,
         native(S::AttentionOutputA), attended, outputRank}, {attention});
     const auto ob = projection(".wo_b", S::AttentionOutputB, outputRank, output, g.outputWidth, hidden, oa);

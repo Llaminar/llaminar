@@ -32,19 +32,20 @@ namespace llaminar2
 
     /** @brief Semantic work family, shared by operand compilation and representative sampling. */
     enum class PlanningOrdinaryWeightKind { Projection, Router, Embedding, NonProjection, ExternalLookup, Unclassified };
-    /** @return The one main-forward classification of a semantic role; unknown roles stay explicit. */
-    PlanningOrdinaryWeightKind planningOrdinaryWeightKind(WeightRole role) noexcept;
+    /** @return Work family for the original role and exact model-owned operand. Unknowns stay explicit. */
+    PlanningOrdinaryWeightKind planningOrdinaryWeightKind(WeightRole role, std::string_view source = {}) noexcept;
 
     /** @return Whether the operand belongs only to the final PP stage; HC remains replicated within that stage. */
-    bool planningTerminalWeight(WeightRole role, int layer) noexcept;
+    bool planningTerminalWeight(WeightRole role, int layer, std::string_view source = {}) noexcept;
     /**
      * @brief Retain actual live projection rows independently from terminal stage placement.
      * @param role Original semantic source role, not a source format or residency count.
      * @param rows Positive live main-forward token rows.
-     * @return One compact ordinary norm/head row, or all live rows for other work including terminal HC.
+     * @param source Exact operand for the DeepSeek-V4 terminal mixer after row selection.
+     * @return One compact norm/head or selected mixer row; QFN terminal HC still consumes all rows.
      * @throws std::invalid_argument for nonpositive live rows.
      */
-    int planningWeightInvocationRows(WeightRole role, int rows);
+    int planningWeightInvocationRows(WeightRole role, int rows, std::string_view source = {});
 
     /** @brief A source operand and its canonical prepared scalar representation. */
     struct PlanningWeightOperand

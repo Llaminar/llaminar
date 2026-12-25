@@ -882,6 +882,37 @@ namespace
                 checkpoint_position);
         }
 
+        bool commitMTPShiftedRowsFromCheckpointAndPartialForward(
+            const PrefixStateSnapshot &checkpoint,
+            const int32_t *tokens,
+            int token_count,
+            int main_forward_token_count,
+            bool allow_speculative_discard = false,
+            int position_offset_override = -1) override
+        {
+            if (!tokens || token_count <= 0)
+                return false;
+            if (!commitMTPShiftedRowFromCheckpointTerminalHidden(
+                    checkpoint,
+                    tokens[0],
+                    /*already_appended_tokens=*/0,
+                    allow_speculative_discard,
+                    position_offset_override))
+            {
+                return false;
+            }
+            if (token_count <= 1)
+                return true;
+            return commitMTPShiftedRowsFromPartialForward(
+                tokens,
+                token_count,
+                /*already_appended_tokens=*/1,
+                main_forward_token_count,
+                allow_speculative_discard,
+                position_offset_override,
+                /*already_appended_shifted_kv_tokens=*/1);
+        }
+
         /** @copydoc IInferenceRunner::commitMTPShiftedRowFromDeviceTargetSample */
         bool commitMTPShiftedRowFromDeviceTargetSample(
             int target_sample_slot,
@@ -12546,14 +12577,14 @@ namespace
                                      PerfStatRecord::Kind::Counter,
                                      "all_position_initial_shifted_reused_sidecar_rows"),
                       nullptr);
-            const PerfStatRecord *initial_commit =
+            const PerfStatRecord *batched_commit =
                 findPerfRecordWithTags(
                     records,
                     PerfStatRecord::Kind::Counter,
-                    "all_position_initial_shifted_commits",
-                    {{"source", "verifier_base_checkpoint_terminal_hidden"}});
-            ASSERT_NE(initial_commit, nullptr);
-            EXPECT_DOUBLE_EQ(initial_commit->value, 1.0);
+                    "all_position_batched_shifted_commits",
+                    {{"source", "checkpoint_and_partial_forward"}});
+            ASSERT_NE(batched_commit, nullptr);
+            EXPECT_DOUBLE_EQ(batched_commit->value, 3.0);
         }
         std::filesystem::remove(export_path);
         PerfStatsCollector::reset();

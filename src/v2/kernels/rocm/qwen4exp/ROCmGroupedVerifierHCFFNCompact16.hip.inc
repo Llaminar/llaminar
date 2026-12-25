@@ -1400,7 +1400,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
 #pragma unroll
                 for (int r = 0; r < kP6ShRMax; ++r) rows_sh[r] = r0 + r;
                 directDownProj256Fast<ShDnCB, false, kP6ShRMax>(
-                    inv.shared_down.quantised, col, kH, kFs, rc, rows_sh, shared_q8, shared_meta,
+                    inv.shared_down.quantised, inv.shared_down.k_partitions, col, kH, kFs, rc, rows_sh, shared_q8, shared_meta,
                     lw, 64, my_wave_lds, decoder,
                     [&](int r, int c, float raw) __attribute__((always_inline)) {
                         const float val = rocm_native_quantised_accumulate_rn(
@@ -1509,7 +1509,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                     else
                     {
                         directDownProj256Fast<RoutedDnCB, true, kP6RtRMax>(
-                            ed.down, ht0 * 64 + lw, kH, kFr, rc, slots_k, routed_q8, routed_meta,
+                            ed.down, inv.routed_down_k_partitions, ht0 * 64 + lw, kH, kFr, rc, slots_k, routed_q8, routed_meta,
                             lw, 64, my_wave_lds, decoder, store_cb, lds_q2_lut);
                     }
                 }
@@ -1548,7 +1548,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                                 rocm_native_quantised_weight_route_rn(wt, raw);
                         };
                         directDownProj256Fast<RoutedDnCB, true, kP6RtRMax>(
-                            ed.down, ht0 * 64 + lw, kH, kFr, rc, slots_k, routed_q8, routed_meta,
+                            ed.down, inv.routed_down_k_partitions, ht0 * 64 + lw, kH, kFr, rc, slots_k, routed_q8, routed_meta,
                             lw, 64, my_wave_lds, decoder, store_cb, lds_q2_lut);
                     }
                 }

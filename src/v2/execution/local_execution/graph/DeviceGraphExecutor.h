@@ -1228,13 +1228,29 @@ namespace llaminar2
          * @param ctx Exact GPU device context selected by topology planning.
          * @param capture Pristine capture owner bound to a non-null stream.
          * @param context Stable diagnostic identity for this retained fragment.
+         * @param domain Rendezvous of all members of a local tensor-parallel domain, called with a boundary name and the
+         *        capture stream directly before and after native recording. Only with it may the graph contain runtime
+         *        collectives: every member then records the same collectives in the same order. Empty for one participant.
          * @return true only when a non-empty native child graph was recorded.
          */
         bool captureRetainedGraphFragment(
             ComputeGraph &graph,
             IDeviceContext *ctx,
             IGPUGraphCapture *capture,
-            const char *context = nullptr);
+            const char *context = nullptr,
+            const std::function<bool(const std::string &, void *)> &domain = {});
+
+        /**
+         * @brief Whether one stage may be recorded into a directly captured graph.
+         * @param stage Stage of the graph.
+         * @param domain_rendezvous Whether all members of its collective domain enter and leave the recording together.
+         * @return False for a manual host boundary, and for a runtime collective without that rendezvous.
+         */
+        [[nodiscard]] static bool admitsDirectRecording(const IComputeStage &stage, bool domain_rendezvous) noexcept
+        {
+            return !stage.isManualGraphBoundary() &&
+                (!stage.isCollectiveStage() || stage.isParticipantLocalCapturedTransfer() || domain_rendezvous);
+        }
 
         /**
          * @brief Record immutable setup addresses on the exact original worker.
@@ -2840,6 +2856,7 @@ namespace llaminar2
          * @param purpose Typed execution/publication lifecycle.
          * @param context Stable cold-recording diagnostic label.
          * @param setup_worker Exact original worker, required only for SetupOnly.
+         * @param domain Optional tensor-parallel rendezvous around the native recording.
          * @return True after a nonempty native definition was recorded.
          */
         bool recordGraphCaptureBody(
@@ -2848,7 +2865,8 @@ namespace llaminar2
             IGPUGraphCapture *capture,
             GraphCaptureRecordPurpose purpose,
             const char *context,
-            IWorkerGPUContext *setup_worker = nullptr);
+            IWorkerGPUContext *setup_worker = nullptr,
+            const std::function<bool(const std::string &, void *)> &domain = {});
 
         /**
          * @brief Submit one retained parent while an independent CPU service runs.

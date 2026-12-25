@@ -11,6 +11,7 @@
  */
 
 #include <gtest/gtest.h>
+#include "execution/compute_stages/stages/TPAllreduceStage.h"
 #include "execution/local_execution/orchestrators/MoEMaintenanceObservationContext.h"
 #include "execution/mtp/HostedDeviceGenerationFragment.h"
 #include "fixtures/execution/RetainedHostServiceFixture.h"
@@ -5371,6 +5372,75 @@ TEST(Test__GraphSegmentCache, HeterogeneousBoundaryPolicyAdmitsNamedSparseBounda
     EXPECT_EQ(cache.segments[1].stage_names, std::vector<std::string>({"sparse_dispatch"}));
     EXPECT_TRUE(cache.segments[2].capturable);
     EXPECT_EQ(cache.segments[2].stage_names, std::vector<std::string>({"after"}));
+}
+
+/** @test Work appended after a model's terminal keeps the ticket contract at the end of the graph, in both kinds of graph. */
+TEST(Test__ForwardGraphTypes, AppendedTerminalKeepsTheTransactionContractLast)
+{
+    for (const bool ticketed : {false, true})
+    {
+        SCOPED_TRACE(ticketed);
+        ComputeGraph graph;
+        const auto add = [&](const char *name) {
+            addFakeSegmentStage(graph, name, true, false, ComputeStageType::COPY, false, false, false, nullptr, DeviceId::cuda(0));
+        };
+        add("logits");
+        graph.setTerminalNode("logits");
+        if (ticketed)
+        {
+            graph.setHeterogeneousTicketUnitContract("logits", GraphHeterogeneousTicketUnitContract{
+                .identity = "transaction", .disposition = GraphHeterogeneousTicketUnitDisposition::TransactionTerminal});
+            graph.setNativeCaptureEnvelope(GraphNativeCaptureEnvelope::HeterogeneousTicketAuthorityTransaction);
+        }
+        // Drafter context after the logits, then the placement release after the context.
+        add("drafter_context");
+        graph.addDependency("drafter_context", "logits");
+        graph.advanceTerminal("logits", "drafter_context");
+        add("release");
+        graph.addDependency("release", "drafter_context");
+        graph.advanceTerminal("drafter_context", "release");
+        EXPECT_EQ(graph.terminalNode(), "release");
+        for (const char *name : {"logits", "drafter_context"})
+            EXPECT_FALSE(graph.getNode(name)->heterogeneous_ticket_unit_contract.has_value()) << name;
+        EXPECT_EQ(graph.getNode("release")->heterogeneous_ticket_unit_contract.has_value(), ticketed);
+        EXPECT_THROW(graph.advanceTerminal("logits", "drafter_context"), std::logic_error);
+    }
+}
+
+/** @test A stage graph that never named its terminal (a pipeline head with a host tail) accepts an appended placement release. */
+TEST(Test__ForwardGraphTypes, AppendedTerminalReplacesAnImplicitLeaf)
+{
+    ComputeGraph graph;
+    const auto add = [&](const char *name) {
+        addFakeSegmentStage(graph, name, true, false, ComputeStageType::COPY, false, false, false, nullptr, DeviceId::cuda(0));
+    };
+    add("hidden");
+    const auto prior = graph.terminalNode();
+    ASSERT_EQ(prior, "hidden");
+    // The caller appends its boundaries before it moves the terminal, exactly as the placement decorator does.
+    add("acquire");
+    add("release");
+    graph.addDependency("hidden", "acquire");
+    graph.addDependency("release", "hidden");
+    ASSERT_NE(graph.terminalNode(), prior);
+    EXPECT_NO_THROW(graph.advanceTerminal(prior, "release"));
+    EXPECT_EQ(graph.terminalNode(), "release");
+    EXPECT_THROW(graph.advanceTerminal(prior, "acquire"), std::logic_error);
+}
+
+/** @test A runtime sum is recorded directly only when its whole domain records together; a host boundary never is. */
+TEST(Test__ForwardGraphTypes, DirectRecordingAdmitsRuntimeCollectivesOnlyWithADomain)
+{
+    TPAllreduceStage::Params params;
+    params.device_id = DeviceId::cuda(0);
+    const TPAllreduceStage sum(params);
+    ASSERT_TRUE(sum.isCollectiveStage());
+    ASSERT_FALSE(sum.isParticipantLocalCapturedTransfer());
+    EXPECT_FALSE(DeviceGraphExecutor::admitsDirectRecording(sum, false));
+    EXPECT_TRUE(DeviceGraphExecutor::admitsDirectRecording(sum, true));
+    ComputeGraph graph;
+    addFakeSegmentStage(graph, "local", true, false, ComputeStageType::COPY, false, false, false, nullptr, DeviceId::cuda(0));
+    EXPECT_TRUE(DeviceGraphExecutor::admitsDirectRecording(*graph.getNode("local")->stage, false));
 }
 
 /**

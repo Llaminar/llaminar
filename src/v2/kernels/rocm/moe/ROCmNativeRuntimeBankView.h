@@ -59,7 +59,8 @@ struct DeviceMoEPlacementBankView
     int32_t overlay_route_participant[kDeviceMoEMaxExperts];
     uint32_t epoch;
     uint32_t expert_count;
-    uint32_t reserved[2];
+    uint32_t multi_resident_expert_count;
+    uint32_t transient_placement_observed;
 };
 
 static_assert(

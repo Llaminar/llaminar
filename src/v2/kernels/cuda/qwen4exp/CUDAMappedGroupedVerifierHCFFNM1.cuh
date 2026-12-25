@@ -2619,28 +2619,27 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
         }
 
         // ---------------------------------------------------------------------
-        // Phase 3c (Peer CUDA:1 only): Inline NodeLocalRoutePublish Payload + Finish
+        // Phase 3c (Peer CUDA:1 only): Single-CTA Inline NodeLocalRoutePublish Payload + Finish
         // ---------------------------------------------------------------------
         if (inv.has_node_local_publish)
         {
             auto *nl_state = reinterpret_cast<protocol::NodeLocalPublishSharedState *>(
                 static_cast<unsigned char *>(inv.scratch) + inv.scratch_off[18]);
             grid.sync();
-            if (static_cast<int>(gridDim.x) <= 4)
-            {
-                if (detail::gv::readCtaIdFresh() == 0)
-                    protocol::phaseMappedNodeLocalBegin(&inv.node_local_publish, nl_state);
-                grid.sync();
-            }
-            protocol::phaseMappedNodeLocalPayload(
-                &inv.node_local_publish,
-                nl_state,
-                static_cast<std::uint32_t>(inv.top_k),
-                inv.node_local_publish_shared ? inv.shared_output : nullptr,
-                1u);
-            grid.sync();
             if (detail::gv::readCtaIdFresh() == 0)
-                protocol::phaseMappedNodeLocalFinish(&inv.node_local_publish, nl_state);
+            {
+                if (static_cast<int>(gridDim.x) <= 4)
+                {
+                    protocol::phaseMappedNodeLocalBegin(&inv.node_local_publish, nl_state);
+                    __syncthreads();
+                }
+                protocol::phaseMappedNodeLocalPublishM1SingleCta(
+                    &inv.node_local_publish,
+                    nl_state,
+                    static_cast<std::uint32_t>(inv.top_k),
+                    inv.node_local_publish_shared ? inv.shared_output : nullptr,
+                    inv.routing_weights_out);
+            }
         }
     }
 } // namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn

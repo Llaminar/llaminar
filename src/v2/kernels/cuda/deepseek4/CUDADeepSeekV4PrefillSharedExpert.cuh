@@ -10,8 +10,10 @@
 #pragma once
 
 #include "CUDADeepSeekV4GroupedPostExperts.cuh"
+#include "CUDADeepSeekV4VerifierRowTile.cuh"
 #include "kernels/common/DeviceSwiGLUNumericalContract.h"
 #include "kernels/cuda/gemm/CUDAResidentProjectionWave.cuh"
+#include "kernels/cuda/moe/CUDAOriginalFloatingExpertDot.cuh"
 
 namespace llaminar2::deepseek4::cuda::post_attention
 {
@@ -26,17 +28,115 @@ namespace llaminar2::deepseek4::cuda::post_attention
         float operandLimit;                     ///< Model-authored FP32 gate ceiling and symmetric up limit.
     };
 
-    /** @brief Original shared-expert preparation and its physically disjoint FP32 publication. */
+    /**
+     * @brief Original shared-expert preparation and its physically disjoint FP32 publication.
+     *
+     * Every resident post kernel receives this block in its arguments, so a floating triplet reuses the packed fields.
+     */
     struct NativeSharedVerifier
     {
-        DeviceNativeQuantisedMatrixDesc gate, up, down;
-        int gateParts, downParts;
-        float operandLimit;
-        std::int8_t *codes;
-        float *scales;
-        float *output;
+        union { DeviceNativeQuantisedMatrixDesc gate{}; DeviceMoEFloatingMatrixDesc floatingGate; };
+        union { DeviceNativeQuantisedMatrixDesc up{}; DeviceMoEFloatingMatrixDesc floatingUp; };
+        union { DeviceNativeQuantisedMatrixDesc down{}; DeviceMoEFloatingMatrixDesc floatingDown; };
+        int gateParts = 0, downParts = 0;
+        float operandLimit = 0.f;
+        DeviceMoEWeightFormat format = DeviceMoEWeightFormat::NativeQuantised; ///< Selects the live member of each union.
+        std::int8_t *codes = nullptr;                                          ///< Packed K32 SwiGLU codes; unused when floating.
+        union { float *scales = nullptr; float *middle; };                     ///< Packed K32 scales, or [rows, F] FP32 SwiGLU rows.
+        float *output = nullptr;
         MoEGroupedSourceRows sourceRows = MoEGroupedSourceRows::contiguous(1);
+
+        /** @return Whether this verifier reads original FP32 activations instead of K32 packets. */
+        __host__ __device__ bool floating() const { return format != DeviceMoEWeightFormat::NativeQuantised; }
+        __host__ __device__ int intermediate() const { return floating() ? floatingUp.n : up.n; }
+        __host__ __device__ int width() const { return floating() ? floatingDown.n : down.n; }
     };
+    static_assert(sizeof(NativeSharedVerifier) == 3u * sizeof(DeviceNativeQuantisedMatrixDesc) + 4u * sizeof(int) +
+        3u * sizeof(void *) + sizeof(MoEGroupedSourceRows), "the floating triplet must not grow the resident post arguments");
+
+    /**
+     * @brief Run the serial decode's original floating shared expert on every exact verifier row.
+     *
+     * One warp owns one (row, column): the same 256 ordered K partitions, FMA order and reduction tree as serial
+     * decode, so a row's bytes do not depend on how many rows are verified together.
+     */
+    template<DeviceMoEWeightFormat Format, bool RowTiles>
+    __device__ __forceinline__ void publishFloatingVerifierShared(const NativeSharedVerifier &a,
+        const float *hidden, unsigned rows, cooperative_groups::grid_group grid)
+    {
+        namespace warp = device_moe_floating_warp;
+        using expert::original_floating::projectWarp;
+        const auto first = blockIdx.x * warp::columns_per_block + threadIdx.x / warp::width;
+        const auto stride = gridDim.x * warp::columns_per_block;
+        const bool owner = threadIdx.x % warp::width == 0u;
+        const auto f = static_cast<unsigned>(a.floatingUp.n), width = static_cast<unsigned>(a.floatingDown.n);
+        if constexpr (RowTiles && Format == DeviceMoEWeightFormat::BF16)
+            if (verifier_rows::fits(hidden, a.floatingGate.data, width) && verifier_rows::fits(hidden, a.floatingUp.data, width) &&
+                verifier_rows::fits(a.middle, a.floatingDown.data, f))
+            {
+                // The same dots, but up to four rows share one read of each weight column.
+                constexpr auto kRows = verifier_rows::kRows;
+                const auto passes = (rows + kRows - 1u) / kRows;
+                const auto column = [](const DeviceMoEFloatingMatrixDesc &m, unsigned c, unsigned k) {
+                    return static_cast<const std::uint16_t *>(m.data) + static_cast<std::size_t>(c) * k;
+                };
+                for (auto work = first; work < f * passes; work += stride)
+                {
+                    const unsigned c = work / passes, row = work % passes * kRows, live = min(rows - row, kRows);
+                    const auto *const x = hidden + static_cast<std::size_t>(row) * width;
+                    float gate[kRows];
+                    verifier_rows::projectColumn(x, column(a.floatingGate, c, width), width, live, [&](unsigned r, float v) { gate[r] = v; });
+                    verifier_rows::projectColumn(x, column(a.floatingUp, c, width), width, live, [&](unsigned r, float v) {
+                        a.middle[static_cast<std::size_t>(row + r) * f + c] = device_swiglu_contract::swigluValue(gate[r], v, a.operandLimit);
+                    });
+                }
+                grid.sync();
+                for (auto work = first; work < width * passes; work += stride)
+                {
+                    const unsigned c = work / passes, row = work % passes * kRows, live = min(rows - row, kRows);
+                    verifier_rows::projectColumn(a.middle + static_cast<std::size_t>(row) * f, column(a.floatingDown, c, f), f, live,
+                        [&](unsigned r, float v) {
+                            a.output[static_cast<std::size_t>(row + r) * width + c] = device_fp32_contract::add(0.0f, device_fp32_contract::multiply(1.0f, v));
+                        });
+                }
+                grid.sync();
+                return;
+            }
+        for (auto work = first; work < rows * f; work += stride)
+        {
+            const auto *const row = hidden + static_cast<std::size_t>(work / f) * width;
+            const auto v = projectWarp<true>(a.floatingGate, a.floatingUp, static_cast<int>(work % f), Format,
+                [&](int k) { return row[k]; });
+            if (owner) a.middle[work] = device_swiglu_contract::swigluValue(v.first, v.second, a.operandLimit);
+        }
+        grid.sync();
+        for (auto work = first; work < rows * width; work += stride)
+        {
+            const auto *const row = a.middle + static_cast<std::size_t>(work / width) * f;
+            const auto v = projectWarp<false>(a.floatingDown, {}, static_cast<int>(work % width), Format,
+                [&](int k) { return row[k]; });
+            // The serial floating call folds one route of weight 1 from zero.
+            if (owner) a.output[work] = device_fp32_contract::add(0.0f, device_fp32_contract::multiply(1.0f, v.first));
+        }
+        grid.sync();
+    }
+
+    /**
+     * @brief Resolve the immutable storage format once, outside the projection loops.
+     * @tparam RowTiles Whether the enclosing entry has the registers for the tiles that share weight reads between rows.
+     */
+    template<bool RowTiles>
+    __device__ __forceinline__ void publishFloatingVerifierShared(const NativeSharedVerifier &a,
+        const float *hidden, unsigned rows, cooperative_groups::grid_group grid)
+    {
+        switch (a.format)
+        {
+        case DeviceMoEWeightFormat::BF16: return publishFloatingVerifierShared<DeviceMoEWeightFormat::BF16, RowTiles>(a, hidden, rows, grid);
+        case DeviceMoEWeightFormat::FP16: return publishFloatingVerifierShared<DeviceMoEWeightFormat::FP16, false>(a, hidden, rows, grid);
+        case DeviceMoEWeightFormat::FP32: return publishFloatingVerifierShared<DeviceMoEWeightFormat::FP32, false>(a, hidden, rows, grid);
+        default: __trap();
+        }
+    }
 
     /** @brief One CTA reuses its native argument storage after the Gate/Up grid join. */
     struct VerifierSharedTileScratch

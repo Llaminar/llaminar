@@ -20,6 +20,10 @@
 #include <gtest/gtest.h>
 
 #include "kernels/deepseek4/DeepSeekV4Kernels.h"
+#ifdef HAVE_CUDA
+#include "execution/compute_stages/stages/deepseek4/DeepSeekV4DecodeFlowWorkspace.h"
+#include "execution/compute_stages/stages/deepseek4/DeepSeekV4PostAttentionLowering.h"
+#endif
 #include "models/deepseek4/DeepSeekV4BufferLayout.h"
 #include "models/deepseek4/DeepSeekV4ResidentAdmission.h"
 #include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
@@ -51,6 +55,63 @@ TEST(DeepSeekV4TensorParallelGeometry, OrdinaryResidentWorkspaceIsNotExecutableF
     EXPECT_FALSE(request->declaresWorkspace(input));
     EXPECT_TRUE(request->admits(input));
 }
+
+#ifdef HAVE_CUDA
+namespace
+{
+/** @brief Anchor for a declaration; it needs no workspace and never runs. */
+class DeclarationAnchor final : public IComputeStage
+{
+public:
+    explicit DeclarationAnchor(DeviceId device) : IComputeStage(device) {}
+    ComputeStageType type() const override { return ComputeStageType::GEMM; }
+    bool supportsBackend(ComputeBackendType b) const override { return b == ComputeBackendType::GPU_CUDA; }
+    StageDumpInfo buildDumpInfoImpl() const override { return {}; }
+    bool execute(IDeviceContext *) override { throw std::logic_error("not executable"); }
+};
+}
+
+/** @test The decode declaration names both persistent banks. A server that seals its workspace without them cannot build its decode graph. */
+TEST(DeepSeekV4TensorParallelGeometry, DecodeDeclarationPublishesTheDataflowBanks)
+{
+    const auto device = DeviceId::cuda(0);
+    ForwardInput input;
+    input.batch_size = input.seq_len = 1;
+    input.device = device;
+    input.execution_role = ForwardExecutionRole::MainInference;
+    input.execution_phase = ForwardExecutionPhase::Decode;
+    input.graph_submission_intent = ForwardGraphSubmissionIntent::WorkspaceDeclaration;
+    const auto declared = [&](int major, int minor) {
+        ComputeGraph graph;
+        applyForwardGraphConstructionIntent(graph, input);
+        graph.addNode("terminal", std::make_unique<DeclarationAnchor>(device), device);
+        deepseek4::declareDecodeFlowWorkspace(graph, input, GraphComposer(graph).ref("terminal"), major, minor);
+        std::vector<WorkspaceDescriptor> banks;
+        for (const auto &bank : deepseek4::decodeFlowBanks())
+            if (const auto *node = graph.getNode("terminal_" + bank.name))
+            {
+                const auto *consumer = dynamic_cast<const IWorkspaceConsumer *>(node->stage.get());
+                EXPECT_TRUE(consumer);
+                if (!consumer) continue;
+                const auto needs = consumer->getWorkspaceRequirements(1, 1, 1);
+                EXPECT_EQ(needs.buffers.size(), 1u);
+                banks.insert(banks.end(), needs.buffers.begin(), needs.buffers.end());
+                EXPECT_TRUE(graph.hasDependency("terminal", "terminal_" + bank.name));
+            }
+        return banks;
+    };
+    const auto banks = declared(9, 0);
+    ASSERT_EQ(banks.size(), 2u);
+    EXPECT_EQ(banks[0].name, deepseek4::kPreAttentionFlowBank);
+    EXPECT_EQ(banks[0].size_bytes, sizeof(deepseek4::decode_flow::PreAttentionBank));
+    EXPECT_EQ(banks[1].name, deepseek4::kPostAttentionFlowBank);
+    EXPECT_EQ(banks[1].size_bytes, sizeof(deepseek4::decode_flow::PostAttentionBank));
+    for (const auto &bank : banks) EXPECT_EQ(bank.regime, WorkspaceExecutionRegime::CompactDecodeOnly) << "a decode graph must keep it";
+    EXPECT_TRUE(declared(8, 0).empty());
+    input.execution_phase = ForwardExecutionPhase::Prefill;
+    EXPECT_THROW((void)declared(9, 0), std::invalid_argument);
+}
+#endif
 
 namespace
 {

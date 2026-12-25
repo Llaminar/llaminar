@@ -9,6 +9,7 @@
  */
 #include "loaders/GPUPreparedWeightPoolLayout.h"
 #include "loaders/DeepSeekV4SharedFP8WeightRole.h"
+#include "kernels/deepseek4/DeepSeekV4ProjectionFP8Planes.h"
 #include "planning/WeightMemoryEstimator.h"
 #include "planning/PreparedWeightPhysicalUses.h"
 #include "planning/ModelMemoryProfile.h"
@@ -47,6 +48,29 @@
 
 namespace llaminar2
 {
+    deepseek4::SharedArithmetic PlanningWeightSourcePolicy::sharedArithmetic(
+        DeviceId device, const ModelMemoryProfile &profile) const
+    {
+        if (!observed_cuda) return deepseek4::resolveSharedArithmetic(device, profile.architecture, deepseek_v4_family);
+        observed_cuda->require(device);
+        return deepseek4::resolveSharedArithmetic(device, profile.architecture, deepseek_v4_family,
+            observed_cuda->sm_major, observed_cuda->sm_minor);
+    }
+
+    bool PlanningWeightSourcePolicy::loadsDecodePlanes(DeviceId device, const ModelMemoryProfile &profile) const
+    {
+        if (sharedArithmetic(device, profile) != deepseek4::SharedArithmetic::HopperFP8K128V2) return false;
+#if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
+        if (!observed_cuda)
+        {
+            const auto &local = cudaHardwareMetadata().at(device.ordinal);
+            return deepseek4::decode_flow::admitsDevice(local.sm_major, local.sm_minor, local.sm_count);
+        }
+#endif
+        return !observed_cuda || !observed_cuda->sm_count ||
+            deepseek4::decode_flow::admitsDevice(observed_cuda->sm_major, observed_cuda->sm_minor, observed_cuda->sm_count);
+    }
+
     PlanningWeightSourcePolicy PlanningWeightSourcePolicy::current() {
         return {{},debugEnv().gemm.gdn_projection_arithmetic,debugEnv().gemm.moe_router_arithmetic};
     }
@@ -446,7 +470,8 @@ namespace llaminar2
         CPUStoragePlacement native_source_placement,const PlanningWeightSourcePolicy &source_policy)
     {
         if(source_policy.source_tensor_index)source_policy.source_tensor_index->requireProfile(profile);
-        const auto shared_arithmetic = deepseek4::resolveSharedArithmetic(device, profile.architecture);
+        const auto shared_arithmetic = source_policy.sharedArithmetic(device, profile);
+        const bool decode_planes = source_policy.loadsDecodePlanes(device, profile);
         const auto sourceRole=[&](const TensorSizeInfo &tensor) {
             if(source_policy.source_tensor_index)
                 if(const auto role=source_policy.source_tensor_index->roleForOriginal(tensor))return *role;
@@ -751,6 +776,23 @@ namespace llaminar2
             }
             if (isLMHeadTensor(t.name))
                 est.lm_head_bytes += device_size;
+            // The original BF16 weight stays the operand of every other program.
+            // The counted query wave and the decode dataflow own exact FP8 planes
+            // in the same persistent pool. Price them only after physical aliases
+            // have been removed.
+            const auto exact_projection = shared_arithmetic == deepseek4::SharedArithmetic::HopperFP8K128V2
+                ? deepseek4::ProjectionFP8Identity::parse(t.name) : std::nullopt;
+            if (exact_projection && (!deepseek4::servesDecodeOnly(exact_projection->role) ||
+                (decode_planes && tensorTypeFromName(t.quant_type) == TensorType::BF16)))
+            {
+                const auto &matrix = geometry.matrix();
+                if (!matrix || matrix->instances != 1 || tensorTypeFromName(t.quant_type) != TensorType::BF16)
+                    throw std::invalid_argument("DeepSeek-V4 FP8 projection requires a local BF16 matrix: " + t.name);
+                const deepseek4::ProjectionFP8Layout layout(matrix->rows, matrix->columns);
+                if (selected_elements != layout.plane().codes || native != selected_elements * sizeof(std::uint16_t))
+                    throw std::invalid_argument("DeepSeek-V4 FP8 projection lost its original BF16 extent: " + t.name);
+                device_size += alignUp(layout.plane().bytes(), kWeightPoolAlignment);
+            }
             est.device_bytes += device_size;
             if (debug_families)
             {

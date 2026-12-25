@@ -109,6 +109,13 @@ struct DSparkVerificationDepth
  * previous correction. Choose the most progress per measured transaction
  * nanosecond; ties use the smaller leaf. Confidence may change work, never
  * p/q probabilities, RNG purposes, or the boundary that decides commitment.
+ *
+ * The scan stops at the first proposal that does not raise progress per cost.
+ * This is required for sampling, not a shortcut: confidence[j] depends only on
+ * proposals realized before j, so whether proposal j is verified is fixed
+ * before its own value matters. A maximum over the whole block would let the
+ * value of proposal j decide, through later confidences, whether j itself is
+ * tested, and the emitted token would no longer follow the target law.
  * @param mode Fixed or explicitly priced adaptive verification.
  * @param live Device/CPU controller limits for this one request.
  * @param rawConfidence Real Markov head logits of the fixed draft block (adaptive only).
@@ -139,12 +146,10 @@ struct DSparkVerificationDepth
         const double e = exp(-fabs(c));
         survival *= c < 0.0 ? e / (1.0 + e) : 1.0 / (1.0 + e);
         progress += survival;
-        if (progress / cost > bestProgress / bestCost)
-        {
-            bestCost = cost;
-            bestProgress = progress;
-            best = j + 1;
-        }
+        if (!(progress / cost > bestProgress / bestCost)) break;
+        bestCost = cost;
+        bestProgress = progress;
+        best = j + 1;
     }
     return {best};
 }
@@ -214,6 +219,8 @@ struct DSparkCUDAVerificationDepthArgs
     DSparkTargetInputRows input;   ///< Transient target operands, prepared on the same controller edge.
     std::uint32_t *exactWidthPredicates; ///< One native predicate per admitted child, indexed by width minus one.
     const std::int32_t *activeStopCount = nullptr; ///< Original admitted request cursor, bounded by stopCount.
+    /// Bound only when a commit also proposes the next transaction: a completed window then selects no draft and width 0.
+    const std::int32_t *requestComplete = nullptr;
 };
 
 /**
@@ -233,6 +240,16 @@ void runCUDADeepSeekV4DSparkSelectDepth(const DSparkCUDAVerificationDepthArgs &a
  */
 void runCUDADeepSeekV4DSparkGateDraft(const DSparkCUDAVerificationDepthArgs &args,
     std::uint32_t *draftPredicate, void *exactStream);
+
+/**
+ * @brief End a generation loop whose tensor-parallel domain was cancelled.
+ * @param abortWord Communicator abort word; nonzero after any member failed.
+ * @param controllerOk Health word of this member's generation controller; cleared on abort and never set.
+ * @param exactStream Required original stream of this control edge.
+ * @details Recorded after the response of each transaction. A cancelled sum returns without data, so the loop must not
+ * start another transaction. The window then ends as unhealthy.
+ */
+void runCUDADeepSeekV4DSparkStopOnAbort(const volatile std::uint32_t *abortWord, std::int32_t *controllerOk, void *exactStream);
 } // namespace llaminar2::deepseek4
 
 #undef LLAMINAR_DSPARK_DEPTH_HD

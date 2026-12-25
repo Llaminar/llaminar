@@ -290,6 +290,7 @@ namespace llaminar2
         uint64_t mtp_main_terminal_logits_capture_identity = 0; ///< Exact canonical raw-logit publication bindings.
         uint64_t mtp_main_terminal_hidden_capture_identity = 0; ///< Non-zero when main decode publishes its MTP terminal row in-graph.
         uint64_t ordinary_compact_shard_argmax_capture_identity = 0; ///< Non-zero when ordinary greedy TP decode reduces logits to 8B shard pairs.
+        bool cpu_ordinary_greedy_shadow_argmax = false; ///< True when ordinary penalty-free greedy CPU M=1 decode uses ExactCertified shadow argmax.
         bool standard_path = true;
         bool pp_stage_enabled = false;
         int pp_first_layer = -1;
@@ -359,6 +360,8 @@ namespace llaminar2
                        other.mtp_main_terminal_hidden_capture_identity &&
                    ordinary_compact_shard_argmax_capture_identity ==
                        other.ordinary_compact_shard_argmax_capture_identity &&
+                   cpu_ordinary_greedy_shadow_argmax ==
+                       other.cpu_ordinary_greedy_shadow_argmax &&
                    standard_path == other.standard_path &&
                    pp_stage_enabled == other.pp_stage_enabled &&
                    pp_first_layer == other.pp_first_layer &&
@@ -687,6 +690,8 @@ namespace llaminar2
             h ^= (std::hash<uint64_t>{}(sig.mtp_main_terminal_logits_capture_identity) +
                   0x9e3779b9 + (h << 6) + (h >> 2));
             h ^= (std::hash<uint64_t>{}(sig.ordinary_compact_shard_argmax_capture_identity) +
+                  0x9e3779b9 + (h << 6) + (h >> 2));
+            h ^= (std::hash<bool>{}(sig.cpu_ordinary_greedy_shadow_argmax) +
                   0x9e3779b9 + (h << 6) + (h >> 2));
             h ^= (std::hash<bool>{}(sig.standard_path) + 0x9e3779b9 + (h << 6) + (h >> 2));
             h ^= (std::hash<bool>{}(sig.pp_stage_enabled) + 0x9e3779b9 + (h << 6) + (h >> 2));

@@ -34,6 +34,10 @@ namespace llaminar2
     {
         if (!send || !receive || !stream || degree < 2 || participant < 0 || participant >= degree)
             return false;
+        if (rows.payload() == NativeRowPayload::PackedBF16Sum &&
+            (operation != NativeRowCollective::AllReduce || reduction != CollectiveOp::ALLREDUCE_SUM ||
+             dtype != CollectiveDataType::BFLOAT16 || send != receive || !rows.rows().countOwner()))
+            return false;
         std::size_t element_bytes = 0;
         switch (dtype)
         {

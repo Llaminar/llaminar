@@ -5952,6 +5952,41 @@ TEST(Test__MemoryPlanner, OriginalNativeLoadedClosureConcurrentModuleReplay){
 
 #include "LocalNativePreparationBOMContract.inc"
 
+/** @test A drafter without a recurrent MTP policy admits each verifier width once, and no wider one. */
+TEST(Test__MemoryPlanner, MappedBatchTargetOwnedDrafterWidthContract)
+{
+    const std::vector<int> buckets{1, 8};
+    const MTPRuntimeConfig mtp;
+    for (const int widths : {1, 2, 4, 6})
+    {
+        const MoEOverlayInferenceGraphFamilyIdentity family{
+            .graph_family_generation = 41, .main_layer_count = 3, .max_graph_rows = 8, .max_decode_rows = widths,
+            .max_request_count = 1, .max_mtp_draft_depth = widths - 1};
+        const auto inventory = MoEOverlayActivationBatchInventory::declare(
+            family, buckets, 8, 1, mtp, MTPVerifierGraphFamily::ExactRows, 1);
+        const int admitted = widths > 1 ? widths : 0;
+        EXPECT_EQ(MoEOverlayActivationBatchInventory::targetOwnedVerifierWidths(family, mtp), admitted);
+        const auto serving = resolveCapturedServingGraphMemoryInventory({}, mtp, MTPVerifierGraphFamily::ExactRows,
+            MTPGenerationParentRole::Controller, DeviceGenerationExecutionDomain::HostedBoundary, 1);
+        EXPECT_EQ(inventory->mainGraphIdentityCount(), buckets.size() + kExpertOverlayPrefillGraphIdentityReserve +
+            serving.fixed_executable_count + admitted);
+        ForwardInput input;
+        input.batch_size = 1;
+        input.execution_phase = ForwardExecutionPhase::Decode;
+        input.execution_role = ForwardExecutionRole::GroupedMTPVerifier;
+        for (int layer = 0; layer < 3; ++layer)
+        {
+            const auto identity = LayerGraphSourceIdentity::main(layer, 3, 0, GraphCacheLayerIndex::CacheLocal);
+            for (int rows = 1; rows <= 8; ++rows)
+            {
+                input.seq_len = rows;
+                if (rows <= admitted) EXPECT_NO_THROW(inventory->require(input, identity, rows, layer));
+                else EXPECT_THROW(inventory->require(input, identity, rows, layer), std::invalid_argument);
+            }
+        }
+    }
+}
+
 /** @test Batch storage follows actual retained sources and original layer ordinals at arbitrary bounds. */
 TEST(Test__MemoryPlanner, MappedBatchOriginalSourceInventoryContract)
 {

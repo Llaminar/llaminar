@@ -15,6 +15,7 @@
  * @date February 2026
  */
 
+#include "collective/PeerPushReduction.h"
 #include "collective/RankOrderedNativeResources.h"
 #include "TPAllreduceStage.h"
 #include "../../../collective/AllreducePrecisionPolicy.h"
@@ -104,6 +105,23 @@ namespace llaminar2
          */
         TPAllreduceParams validateAndNormalizeAllreduceRows(TPAllreduceParams params)
         {
+            if (params.live_rows && params.live_rows->payload() == NativeRowPayload::PackedBF16Sum)
+            {
+                // The participant is a communicator slot, not a physical ordinal. A valid
+                // slot on the wrong GPU would name a different producer's packed bank.
+                const auto *local = dynamic_cast<const ILocalTPContext *>(params.tp_ctx);
+                const int rank = params.sideband_device_index;
+                if (!params.device_id.is_cuda() || !local || local->backend() != CollectiveBackendType::NCCL ||
+                    local->degree() < 2 || rank < 0 || rank >= local->degree() ||
+                    local->deviceAt(rank).toLocalDeviceId() != params.device_id)
+                    throw std::invalid_argument("Packed BF16 sum requires the original CUDA communicator participant");
+                if (params.precision != "bf16" || params.arithmetic_policy != TPAllreduceArithmeticPolicy::NativeCollective ||
+                    !params.tensor || params.tensor->native_type() != TensorType::FP32 || !params.tensor_buffer_id ||
+                    params.live_rows->elementsPerRow() != params.tensor->cols() || params.count > params.tensor->numel() ||
+                    !params.live_rows->rows().countOwner() || params.request_rows || !params.sidebands.empty() ||
+                    !params.sideband_workspace_bindings.empty())
+                    throw std::invalid_argument("Packed BF16 sum requires a counted local CUDA bank and native arithmetic");
+            }
             if (params.live_rows && (params.count == 0 ||
                 params.live_rows->bankElements() != params.count ||
                 !params.device_id.is_gpu() || params.sideband_device_index < 0))
@@ -171,6 +189,8 @@ namespace llaminar2
             const TPAllreduceParams &params,
             size_t effective_count)
         {
+            if (params.live_rows && params.live_rows->payload() == NativeRowPayload::PackedBF16Sum)
+                return "bf16";
             const std::string requested_precision = requestedTransportPrecision(params);
             // Host TP has a native FP32 tensor contract and does not consume
             // the GPU transport selector. Its BOM must report the actual type.
@@ -217,6 +237,8 @@ namespace llaminar2
         {
             const std::string transport_precision =
                 effectiveTransportPrecision(params, effective_count);
+            if (params.live_rows && params.live_rows->payload() == NativeRowPayload::PackedBF16Sum)
+                return sizeof(std::uint16_t);
             if (transport_precision == "fp16" && params.tensor &&
                 params.tensor->native_type() == TensorType::FP32)
             {
@@ -466,6 +488,43 @@ namespace llaminar2
     // IComputeStage Implementation
     // =========================================================================
 
+    bool TPAllreduceStage::declareInlineTransport(std::size_t rows)
+    {
+        // In-band packets are the small-payload form of the peer push. Above this size per row the bulk form wins.
+        constexpr std::size_t kInlineMaxElements = PeerPushLayout::inline_channel_columns;
+        const auto *local = dynamic_cast<const ILocalTPContext *>(params_.tp_ctx);
+        const auto count = params_.count ? params_.count : params_.tensor ? params_.tensor->numel() : 0u;
+        if (!params_.device_id.is_cuda() || !local || local->degree() < 2 ||
+            local->backend() != CollectiveBackendType::NCCL || !local->hasRankOrderedPeerPush() ||
+            !params_.tensor || params_.tensor->native_type() != TensorType::FP32 || !count || !rows || rows > PeerPushLayout::inline_channels ||
+            count % rows || count / rows > kInlineMaxElements ||
+            effectiveTransportPrecision(params_, count) != "fp32" || params_.live_rows || params_.request_rows ||
+            !params_.sidebands.empty() || !params_.sideband_workspace_bindings.empty() ||
+            params_.sideband_device_index < 0 || params_.sideband_device_index >= local->degree())
+            return false;
+        inline_transport_ = true;
+        return true;
+    }
+
+    std::uint64_t TPAllreduceStage::graphCaptureVariantSignature() const
+    {
+        if (inline_transport_) return 0x494e4c494e453031ull; // Same operands, no launch of its own.
+        if (!params_.live_rows || params_.live_rows->payload() == NativeRowPayload::Tensor) return 0;
+        const auto &rows = *params_.live_rows;
+        std::uint64_t h = 14695981039346656037ull;
+        const auto mix = [&](std::uint64_t word) { h = (h ^ word) * 1099511628211ull; };
+        mix(static_cast<unsigned>(rows.payload())); mix(static_cast<unsigned>(params_.arithmetic_policy));
+        mix(params_.device_id.ordinal); mix(params_.sideband_device_index); mix(params_.tp_ctx->degree());
+        mix(reinterpret_cast<std::uintptr_t>(params_.tp_ctx)); mix(reinterpret_cast<std::uintptr_t>(params_.tensor));
+        mix(reinterpret_cast<std::uintptr_t>(params_.tensor->gpu_data_ptr()));
+        mix(static_cast<unsigned>(*params_.tensor_buffer_id)); mix(params_.count); mix(rows.elementsPerRow());
+        const auto extent = rows.rows().captureIdentity();
+        mix(reinterpret_cast<std::uintptr_t>(extent.count)); mix(extent.count_capacity); mix(extent.first_physical_row);
+        mix(extent.physical_rows); mix(extent.repeats_per_row); mix(extent.schema_version);
+        mix(reinterpret_cast<std::uintptr_t>(rows.payloadReceipt()));
+        return h ? h : 1;
+    }
+
     bool TPAllreduceStage::execute(IDeviceContext *ctx)
     {
         // Zero-allocation fast path for small CPU ShmemSpin allreduces inside a retained decode team.
@@ -514,6 +573,10 @@ namespace llaminar2
         {
             return true;
         }
+
+        // The producer kernel has pushed the packets and the consumer kernel adds them. Both hold the endpoint.
+        if (inline_transport_)
+            return true;
 
         LOG_TRACE("TPAllreduceStage: tensor diagnostics"
                       << " stage_name=" << (params_.stage_name.empty() ? "(none)" : params_.stage_name)
@@ -741,6 +804,8 @@ namespace llaminar2
             input.device() != params_.device_id ||
             !params_.sidebands.empty() || !params_.sideband_workspace_bindings.empty() || params_.request_rows)
             throw std::invalid_argument("TP allreduce fork requires its exact tensor without control sidebands");
+        if (inline_transport_)
+            throw std::invalid_argument("TP allreduce fork cannot launch a sum its adjacent kernels transport");
         const auto count = params_.count ? params_.count : params_.tensor->numel();
         if (count == 0 || count > params_.tensor->numel())
             throw std::invalid_argument("TP allreduce fork exceeds its exact tensor extent");

@@ -341,6 +341,7 @@ namespace llaminar2
                 {"bypass_reason", mtp.bypass_reason}, {"verify_mode", mtp.verify_mode},
                 {"stochastic_verify", mtp.stochastic_verify},
                 {"adaptive_depth_enabled", mtp.adaptive_depth_enabled},
+                {"method", mtp.method}, {"source", mtp.source},
                 {"depth_policy_mode", mtp.depth_policy_mode}, {"current_depth", mtp.current_depth},
                 {"min_depth", mtp.min_depth}, {"max_depth", mtp.max_depth},
                 {"depth_policy_updates", mtp.depth_policy_updates},
@@ -500,6 +501,33 @@ namespace llaminar2
             return request.tool_choice.permitsCalls() &&
                    request.tools.is_array() &&
                    !request.tools.empty();
+        }
+
+        /**
+         * @brief Format exact parser/schema rejections as a corrective user turn.
+         *
+         * Appended alongside the rejected assistant output during bounded
+         * server-side self-repair so the model knows precisely what failed
+         * validation without the server fabricating or guessing arguments.
+         */
+        std::string buildToolCallRepairUserMessage(
+            const std::vector<MalformedToolCallDiagnostic> &diagnostics)
+        {
+            std::ostringstream oss;
+            oss << "Your previous tool call was rejected by the tool-call parser "
+                   "and was NOT executed due to the following error(s):\n";
+            for (const auto &diag : diagnostics)
+            {
+                oss << "- ";
+                if (!diag.tool_name.empty())
+                    oss << "Tool '" << diag.tool_name << "': ";
+                oss << diag.error << "\n";
+            }
+            oss << "\nPlease fix the tool call syntax/arguments to match the declared "
+                   "tool schema (use valid JSON values such as lowercase true/false/null "
+                   "for non-string parameters and include all required parameters) and "
+                   "emit the corrected tool call(s) now.";
+            return oss.str();
         }
     }
 
@@ -1322,7 +1350,7 @@ namespace llaminar2
         const ChatCompletionRequest &request,
         ChatCompletionResponse &error_out,
         std::vector<int32_t> &input_ids,
-        HttpRuntimeStats::Request &observation)
+        HttpRuntimeStats::Request *observation)
     {
         // Fresh generation state for this request
         lane.beginRequest(request.prompt_cache_retention, request.prompt_cache_key);
@@ -1536,8 +1564,8 @@ namespace llaminar2
 
         const auto prefill_start = SteadyClock::now();
         lane.setOutputBudget(outputBudget(request.max_tokens, max_context, prompt_tokens));
-        if (!lane.prefill(input_ids, {.started = [&](SteadyClock::time_point at) { observation.prefillStarted(at); },
-                .ready = [&](SteadyClock::time_point at) { observation.prefillFinished(at); }}))
+        if (!lane.prefill(input_ids, {.started = [&](SteadyClock::time_point at) { if (observation) observation->prefillStarted(at); },
+                .ready = [&](SteadyClock::time_point at) { if (observation) observation->prefillFinished(at); }}))
         {
             error_out.http_status = 500;
             json err = {{"error", {{"message", std::string("Prefill failed: ") + lane.lastError()}, {"type", "server_error"}}}};
@@ -1573,36 +1601,29 @@ namespace llaminar2
             observation.fail(response.http_status);
             return response;
         }
-        // The lane owns this request's generation state and retires it.
-        const auto lane_owner = lane_factory_();
-        IRequestGenerationLane &lane = *lane_owner;
+        // A lane owns the generation state of one attempt and retires it.
+        auto lane = lane_factory_();
+        ChatCompletionRequest active_request = request;
         std::vector<int32_t> input_ids;
 
-        int prompt_tokens = setupInference(lane, request, response, input_ids, observation);
+        int prompt_tokens = setupInference(*lane, active_request, response, input_ids, &observation);
         if (prompt_tokens < 0)
         {
             observation.fail(response.http_status);
             return response;
         }
 
-        int max_context = runner_.config().max_seq_len;
+        const int max_context = runner_.config().max_seq_len;
+        const bool tools_enabled = toolCallParsingEnabled(request);
+        const ToolCallFormat tool_format =
+            tools_enabled ? metadata_.tool_call_format : ToolCallFormat::NONE;
+        const json admitted_tools =
+            tools_enabled ? admittedToolDefinitions(request) : json::array();
+        const bool repair_eligible =
+            tools_enabled &&
+            tool_format != ToolCallFormat::NONE &&
+            request.token_output != CompletionTokenOutput::TextAndIds;
 
-        const int effective_max_tokens = outputBudget(request.max_tokens, max_context, prompt_tokens);
-
-        // Decode loop
-        std::string content;
-        std::string reasoning_content;
-        // Allocate only for an explicitly requested terminal observation. The
-        // runner already publishes these IDs for ordinary text output; keeping
-        // them requires no extra device transfer or speculative-state access.
-        std::vector<int32_t> completion_token_ids;
-        // Grow with actual output, not an untrusted max_tokens reservation:
-        // requests can ask for more tokens than are available before EOS.
-        int completion_tokens = 0;
-        // Native publication commits the complete returned batch even when
-        // the HTTP consumer disconnects partway through its text deltas.
-        int committed_tokens = 0;
-        std::string finish_reason = "length";
         std::string thinking_start_tag;
         std::string thinking_end_tag;
         if (thinkingEnabled(request) && tokenizer_.hasChatTemplate())
@@ -1615,24 +1636,12 @@ namespace llaminar2
                     thinking_start_tag = chat_template.thinkingStartTag();
             }
         }
-        StreamingThinkSplitter splitter(thinking_end_tag, toolCallParsingEnabled(request)
-            ? toolSectionReasoningExits(metadata_.tool_call_format) : std::vector<std::string>{},
-            thinking_start_tag);
-        const auto append_output = [&](const StreamingThinkSplitter::SplitResult &part)
-        {
-            (part.field == "reasoning_content" ? reasoning_content : content) += part.text;
-        };
 
-        // Thinking budget state
-        int thinking_tokens = 0;
-        bool in_thinking = true; // Assume we start in thinking mode
-        bool thinking_budget_active = (request.thinking_budget_tokens >= 0 && thinkingEnabled(request));
-        std::vector<int32_t> stop_thinking_tokens; // Injected token sequence
-        int stop_thinking_idx = 0;                 // Current position in injection
-        bool injecting_stop_thinking = false;      // True while forcing stop prompt tokens
-
-        // Pre-tokenize stop-thinking prompt if budget is active
-        if (thinking_budget_active)
+        // Pre-tokenize stop-thinking prompt once if thinking budget is active
+        const bool thinking_budget_requested =
+            (request.thinking_budget_tokens >= 0 && thinkingEnabled(request));
+        std::vector<int32_t> stop_thinking_tokens;
+        if (thinking_budget_requested)
         {
             std::string stop_prompt = metadata_.stop_thinking_prompt;
             if (!stop_prompt.empty())
@@ -1656,192 +1665,271 @@ namespace llaminar2
                          << " token_ids=[" << tokenIdPreview(stop_thinking_tokens)
                          << "]");
             }
-            injecting_stop_thinking =
-                request.thinking_budget_tokens == 0 && !stop_thinking_tokens.empty();
-            if (injecting_stop_thinking)
-                in_thinking = false;
         }
 
-        bool stop_generation = false;
-        while (completion_tokens < effective_max_tokens && !stop_generation)
+        std::string content;
+        std::string reasoning_content;
+        // Allocate only for an explicitly requested terminal observation. The
+        // runner already publishes these IDs for ordinary text output; keeping
+        // them requires no extra device transfer or speculative-state access.
+        std::vector<int32_t> completion_token_ids;
+        // Grow with actual output, not an untrusted max_tokens reservation:
+        // requests can ask for more tokens than are available before EOS.
+        int total_completion_tokens = 0;
+        int attempt_completion_tokens = 0;
+        // Native publication commits the complete returned batch even when
+        // the HTTP consumer disconnects partway through its text deltas.
+        int total_committed_tokens = 0;
+        std::string finish_reason = "length";
+        ToolCallParseResult tool_result;
+        bool has_tool_calls = false;
+        std::optional<RequestRuntimeSummary> cached_runtime_summary;
+
+        for (int repair_attempt = 0;; ++repair_attempt)
         {
-            std::vector<int32_t> step_tokens;
-            bool step_complete = false;
-            bool step_context_limit = false;
-            bool step_forced = false;
+            const int effective_max_tokens = outputBudget(request.max_tokens, max_context, prompt_tokens);
 
-            // Check if we're injecting stop-thinking tokens.
-            if (injecting_stop_thinking &&
-                stop_thinking_idx < static_cast<int>(stop_thinking_tokens.size()))
+            content.clear();
+            reasoning_content.clear();
+            attempt_completion_tokens = 0;
+            finish_reason = "length";
+
+            StreamingThinkSplitter splitter(
+                thinking_end_tag,
+                tools_enabled ? toolSectionReasoningExits(tool_format) : std::vector<std::string>{},
+                thinking_start_tag);
+            const auto append_output = [&](const StreamingThinkSplitter::SplitResult &part)
             {
-                step_forced = true;
-                const int32_t forced_token = stop_thinking_tokens[stop_thinking_idx++];
-                const auto forced_start = SteadyClock::now();
-                GenerationResult result = lane.forceDecodeToken(forced_token);
-                if (traceGeneratedTokensEnabled())
-                {
-                    LOG_INFO("[ChatCompletion/trace] forceDecodeToken token="
-                             << forced_token
-                             << " ms=" << std::fixed << std::setprecision(3)
-                             << elapsedMs(forced_start)
-                             << " success=" << boolString(result.success()));
-                }
-                if (!result.success())
-                {
-                    response.http_status = 500;
-                    json err = {{"error", {{"message", std::string("Forced decode failed: ") + result.error}, {"type", "server_error"}}}};
-                    response.json_body = dumpJsonForHttp(err);
-                    observation.fail(response.http_status);
-                    return response;
-                }
-                step_tokens = result.tokens;
-                step_complete = result.is_complete;
-                if (stop_thinking_idx >= static_cast<int>(stop_thinking_tokens.size()))
-                    injecting_stop_thinking = false;
-            }
-            else
+                (part.field == "reasoning_content" ? reasoning_content : content) += part.text;
+            };
+
+            // Per-attempt thinking budget state
+            int thinking_tokens = 0;
+            bool in_thinking = true;
+            bool thinking_budget_active = thinking_budget_requested;
+            int stop_thinking_idx = 0;
+            bool injecting_stop_thinking =
+                thinking_budget_active &&
+                request.thinking_budget_tokens == 0 &&
+                !stop_thinking_tokens.empty();
+            if (injecting_stop_thinking)
+                in_thinking = false;
+
+            bool stop_generation = false;
+            while (attempt_completion_tokens < effective_max_tokens && !stop_generation)
             {
-                const int remaining = effective_max_tokens - completion_tokens;
-                const int step_budget = thinking_budget_active ? 1 : remaining;
-                const auto decode_start = SteadyClock::now();
-                GenerationResult result = lane.decodeStep(step_budget);
-                if (traceGeneratedTokensEnabled())
-                {
-                    LOG_INFO("[ChatCompletion/trace] decodeStep budget="
-                             << step_budget
-                             << " ms=" << std::fixed << std::setprecision(3)
-                             << elapsedMs(decode_start)
-                             << " tokens=" << result.tokens.size()
-                             << " success=" << boolString(result.success()));
-                }
+                std::vector<int32_t> step_tokens;
+                bool step_complete = false;
+                bool step_context_limit = false;
+                bool step_forced = false;
 
-                if (!result.success())
+                // Check if we're injecting stop-thinking tokens.
+                if (injecting_stop_thinking &&
+                    stop_thinking_idx < static_cast<int>(stop_thinking_tokens.size()))
                 {
-                    response.http_status = 500;
-                    json err = {{"error", {{"message", std::string("Decode failed: ") + result.error}, {"type", "server_error"}}}};
-                    response.json_body = dumpJsonForHttp(err);
-                    observation.fail(response.http_status);
-                    return response;
-                }
-
-                if (result.tokens.empty())
-                {
-                    finish_reason = "stop";
-                    break;
-                }
-
-                step_tokens = result.tokens;
-                step_complete = result.is_complete;
-                step_context_limit = result.reached_context_limit;
-            }
-
-            committed_tokens += static_cast<int>(step_tokens.size());
-            for (size_t token_idx = 0;
-                 token_idx < step_tokens.size() && completion_tokens < effective_max_tokens;
-                 ++token_idx)
-            {
-                int32_t next_token = step_tokens[token_idx];
-                if (request.token_output == CompletionTokenOutput::TextAndIds)
-                    completion_token_ids.push_back(next_token);
-                const bool is_final_returned_token = token_idx + 1 == step_tokens.size();
-                const bool tokenizer_stop = tokenizer_.is_stop_token(next_token);
-                const bool terminal = tokenizer_stop || (step_complete && is_final_returned_token);
-                if (!terminal && !step_forced)
-                    observation.modelTokenObserved();
-                // The terminal ID is necessary to distinguish an actual model
-                // EOS from a runner boundary. It is observed before filtering,
-                // but decoded only when its opt-in trace consumes the preview.
-                std::string token_text = !terminal || traceGeneratedTokensEnabled()
-                    ? tokenizer_.decode_token(next_token) : std::string{};
-                traceGeneratedToken("nonstream", completion_tokens, next_token,
-                                    token_text, step_forced,
-                                    tokenizer_stop ? GeneratedTokenDisposition::StopToken
-                                        : terminal ? GeneratedTokenDisposition::RunnerComplete
-                                                   : GeneratedTokenDisposition::Text);
-                if (terminal)
-                {
-                    completion_tokens++;
-                    finish_reason = "stop";
-                    stop_generation = true;
-                    break;
-                }
-
-                // Check thinking budget
-                if (thinking_budget_active && in_thinking)
-                {
-                    if (token_text.find("</think>") != std::string::npos)
+                    step_forced = true;
+                    const int32_t forced_token = stop_thinking_tokens[stop_thinking_idx++];
+                    const auto forced_start = SteadyClock::now();
+                    GenerationResult result = lane->forceDecodeToken(forced_token);
+                    if (traceGeneratedTokensEnabled())
                     {
-                        in_thinking = false;
+                        LOG_INFO("[ChatCompletion/trace] forceDecodeToken token="
+                                 << forced_token
+                                 << " ms=" << std::fixed << std::setprecision(3)
+                                 << elapsedMs(forced_start)
+                                 << " success=" << boolString(result.success()));
                     }
-                    else
+                    if (!result.success())
                     {
-                        thinking_tokens++;
-                        if (thinking_tokens >= request.thinking_budget_tokens &&
-                            !stop_thinking_tokens.empty())
+                        response.http_status = 500;
+                        json err = {{"error", {{"message", std::string("Forced decode failed: ") + result.error}, {"type", "server_error"}}}};
+                        response.json_body = dumpJsonForHttp(err);
+                        observation.fail(response.http_status);
+                        return response;
+                    }
+                    step_tokens = result.tokens;
+                    step_complete = result.is_complete;
+                    if (stop_thinking_idx >= static_cast<int>(stop_thinking_tokens.size()))
+                        injecting_stop_thinking = false;
+                }
+                else
+                {
+                    const int remaining = effective_max_tokens - attempt_completion_tokens;
+                    const int step_budget = thinking_budget_active ? 1 : remaining;
+                    const auto decode_start = SteadyClock::now();
+                    GenerationResult result = lane->decodeStep(step_budget);
+                    if (traceGeneratedTokensEnabled())
+                    {
+                        LOG_INFO("[ChatCompletion/trace] decodeStep budget="
+                                 << step_budget
+                                 << " ms=" << std::fixed << std::setprecision(3)
+                                 << elapsedMs(decode_start)
+                                 << " tokens=" << result.tokens.size()
+                                 << " success=" << boolString(result.success()));
+                    }
+
+                    if (!result.success())
+                    {
+                        response.http_status = 500;
+                        json err = {{"error", {{"message", std::string("Decode failed: ") + result.error}, {"type", "server_error"}}}};
+                        response.json_body = dumpJsonForHttp(err);
+                        observation.fail(response.http_status);
+                        return response;
+                    }
+
+                    if (result.tokens.empty())
+                    {
+                        finish_reason = "stop";
+                        break;
+                    }
+
+                    step_tokens = result.tokens;
+                    step_complete = result.is_complete;
+                    step_context_limit = result.reached_context_limit;
+                }
+
+                total_committed_tokens += static_cast<int>(step_tokens.size());
+                for (size_t token_idx = 0;
+                     token_idx < step_tokens.size() && attempt_completion_tokens < effective_max_tokens;
+                     ++token_idx)
+                {
+                    int32_t next_token = step_tokens[token_idx];
+                    if (request.token_output == CompletionTokenOutput::TextAndIds)
+                        completion_token_ids.push_back(next_token);
+                    const bool is_final_returned_token = token_idx + 1 == step_tokens.size();
+                    const bool tokenizer_stop = tokenizer_.is_stop_token(next_token);
+                    const bool terminal = tokenizer_stop || (step_complete && is_final_returned_token);
+                    if (!terminal && !step_forced)
+                        observation.modelTokenObserved();
+                    // The terminal ID is necessary to distinguish an actual model
+                    // EOS from a runner boundary. It is observed before filtering,
+                    // but decoded only when its opt-in trace consumes the preview.
+                    std::string token_text = !terminal || traceGeneratedTokensEnabled()
+                        ? tokenizer_.decode_token(next_token) : std::string{};
+                    traceGeneratedToken("nonstream", total_completion_tokens, next_token,
+                                        token_text, step_forced,
+                                        tokenizer_stop ? GeneratedTokenDisposition::StopToken
+                                            : terminal ? GeneratedTokenDisposition::RunnerComplete
+                                                       : GeneratedTokenDisposition::Text);
+                    if (terminal)
+                    {
+                        attempt_completion_tokens++;
+                        total_completion_tokens++;
+                        finish_reason = "stop";
+                        stop_generation = true;
+                        break;
+                    }
+
+                    // Check thinking budget
+                    if (thinking_budget_active && in_thinking)
+                    {
+                        if (token_text.find("</think>") != std::string::npos)
                         {
-                            // Budget exhausted. Keep the token we just sampled
-                            // because decodeStep() has already made it the
-                            // authoritative last token. The stop prompt begins
-                            // at the next decode position through
-                            // forceDecodeToken(), which preserves KV/GDN state.
-                            LOG_DEBUG("[ChatCompletion] Thinking budget exhausted ("
-                                      << thinking_tokens << " tokens), injecting stop-thinking prompt");
-                            injecting_stop_thinking = true;
-                            stop_thinking_idx = 0;
                             in_thinking = false;
                         }
+                        else
+                        {
+                            thinking_tokens++;
+                            if (thinking_tokens >= request.thinking_budget_tokens &&
+                                !stop_thinking_tokens.empty())
+                            {
+                                // Budget exhausted. Keep the token we just sampled
+                                // because decodeStep() has already made it the
+                                // authoritative last token. The stop prompt begins
+                                // at the next decode position through
+                                // forceDecodeToken(), which preserves KV/GDN state.
+                                LOG_DEBUG("[ChatCompletion] Thinking budget exhausted ("
+                                          << thinking_tokens << " tokens), injecting stop-thinking prompt");
+                                injecting_stop_thinking = true;
+                                stop_thinking_idx = 0;
+                                in_thinking = false;
+                            }
+                        }
+                    }
+
+                    attempt_completion_tokens++;
+                    total_completion_tokens++;
+                    const auto part = splitter.process(token_text);
+                    append_output(part);
+                    if (thinking_budget_active && !thinking_end_tag.empty() &&
+                        !splitter.inThinking())
+                    {
+                        // The reasoning budget owns only the reasoning phase.
+                        // Once a model-declared close marker is complete, restore
+                        // the normal captured answer window instead of leaving the
+                        // whole response on one-token device transactions. A
+                        // template-free caller has no delimiter evidence, so its
+                        // explicit budget must remain authoritative until the
+                        // forced stop sequence has been committed.
+                        thinking_budget_active = false;
                     }
                 }
 
-                completion_tokens++;
-                const auto part = splitter.process(token_text);
-                append_output(part);
-                if (thinking_budget_active && !thinking_end_tag.empty() &&
-                    !splitter.inThinking())
+                if (step_context_limit && !stop_generation)
                 {
-                    // The reasoning budget owns only the reasoning phase.
-                    // Once a model-declared close marker is complete, restore
-                    // the normal captured answer window instead of leaving the
-                    // whole response on one-token device transactions. A
-                    // template-free caller has no delimiter evidence, so its
-                    // explicit budget must remain authoritative until the
-                    // forced stop sequence has been committed.
-                    thinking_budget_active = false;
+                    finish_reason = "length";
+                    stop_generation = true;
                 }
             }
 
-            if (step_context_limit && !stop_generation)
+            // HTTP and SSE share marker decisions, including token-split closes;
+            // non-streaming only accumulates the same safe fields into one response.
+            append_output(splitter.flush());
+
+            // Parse tool calls from model output (if tools were requested)
+            tool_result = ToolCallParseResult{};
+            has_tool_calls = false;
+            if (tools_enabled)
             {
-                finish_reason = "length";
-                stop_generation = true;
+                tool_result = parseToolCalls(content, tool_format, admitted_tools);
+                has_tool_calls = tool_result.hasToolCalls();
+                if (has_tool_calls)
+                {
+                    content = tool_result.content;
+                    finish_reason = "tool_calls";
+                }
             }
+
+            if (repair_eligible && !has_tool_calls &&
+                tool_result.hasMalformedToolCalls() &&
+                finish_reason == "stop" &&
+                repair_attempt < kMaxMalformedToolCallRetries)
+            {
+                LOG_WARN("[ChatCompletion] Malformed tool call detected (attempt "
+                         << (repair_attempt + 1) << "/" << (kMaxMalformedToolCallRetries + 1)
+                         << ", error: " << tool_result.malformed_tool_calls.front().error
+                         << "); feeding error back to model for self-repair");
+                const auto prior_summary = lane->requestRuntimeSummary();
+                active_request.messages.push_back(ChatMessage{"assistant", content});
+                active_request.messages.push_back(ChatMessage{
+                    "user", buildToolCallRepairUserMessage(tool_result.malformed_tool_calls)});
+                ChatCompletionResponse retry_error;
+                std::vector<int32_t> retry_input_ids;
+                auto retry_lane = lane_factory_();
+                const int retry_prompt_tokens =
+                    setupInference(*retry_lane, active_request, retry_error, retry_input_ids, nullptr);
+                if (retry_prompt_tokens >= 0)
+                {
+                    lane = std::move(retry_lane);
+                    prompt_tokens = retry_prompt_tokens;
+                    input_ids = std::move(retry_input_ids);
+                    continue;
+                }
+                LOG_WARN("[ChatCompletion] Tool-call self-repair setup failed (HTTP "
+                         << retry_error.http_status
+                         << "); returning rejected model output verbatim");
+                cached_runtime_summary = prior_summary;
+            }
+            break;
         }
 
         observation.decodeFinished();
-        lane.flushStageTimeline();
+        lane->flushStageTimeline();
         // Read once after the terminal result, before RAII request cleanup.
         // Logging and the opt-in response see the same immutable outcome.
-        const auto runtime_summary = lane.requestRuntimeSummary();
+        const auto runtime_summary =
+            cached_runtime_summary ? *cached_runtime_summary : lane->requestRuntimeSummary();
         logRuntimeStateSummary(runtime_summary, "non-streaming");
-
-        // HTTP and SSE share marker decisions, including token-split closes;
-        // non-streaming only accumulates the same safe fields into one response.
-        append_output(splitter.flush());
-
-        // Parse tool calls from model output (if tools were requested)
-        ToolCallParseResult tool_result;
-        bool has_tool_calls = false;
-        if (toolCallParsingEnabled(request))
-        {
-            ToolCallFormat format = metadata_.tool_call_format;
-            tool_result = parseToolCalls(content, format, admittedToolDefinitions(request));
-            has_tool_calls = tool_result.hasToolCalls();
-            if (has_tool_calls)
-            {
-                content = tool_result.content;
-                finish_reason = "tool_calls";
-            }
-        }
 
         // Build response metadata
         std::string request_id = generateRequestId();
@@ -1877,7 +1965,7 @@ namespace llaminar2
             {"choices", json::array({json{{"index", 0},
                                           {"message", message},
                                           {"finish_reason", finish_reason}}})},
-            {"usage", {{"prompt_tokens", prompt_tokens}, {"completion_tokens", completion_tokens}, {"total_tokens", prompt_tokens + completion_tokens}, {"context_window", max_context}, {"context_used", prompt_tokens + completion_tokens},
+            {"usage", {{"prompt_tokens", prompt_tokens}, {"completion_tokens", total_completion_tokens}, {"total_tokens", prompt_tokens + total_completion_tokens}, {"context_window", max_context}, {"context_used", prompt_tokens + attempt_completion_tokens},
                        {"prompt_tokens_details", {{"cached_tokens", cachedPromptTokens(runtime_summary)}}}}}};
 
         if (request.token_output == CompletionTokenOutput::TextAndIds)
@@ -1909,7 +1997,7 @@ namespace llaminar2
         response.ok = true;
         response.http_status = 200;
         response.json_body = dumpJsonForHttp(json_response);
-        observation.complete(prompt_tokens, committed_tokens, runtime_summary,
+        observation.complete(prompt_tokens, total_committed_tokens, runtime_summary,
                              HttpRuntimeStats::Delivery::Completed);
         return response;
     }
@@ -1954,12 +2042,12 @@ namespace llaminar2
             observation.fail(response.http_status);
             return response;
         }
-        // The lane owns this request's generation state and retires it.
-        const auto lane_owner = lane_factory_();
-        IRequestGenerationLane &lane = *lane_owner;
+        // A lane owns the generation state of one attempt and retires it.
+        auto lane = lane_factory_();
+        ChatCompletionRequest active_request = request;
         std::vector<int32_t> input_ids;
 
-        int prompt_tokens = setupInference(lane, request, response, input_ids, observation);
+        int prompt_tokens = setupInference(*lane, active_request, response, input_ids, &observation);
         if (prompt_tokens < 0)
         {
             observation.fail(response.http_status);
@@ -1967,7 +2055,6 @@ namespace llaminar2
         }
 
         const int max_context = runner_.config().max_seq_len;
-        const int effective_max_tokens = outputBudget(request.max_tokens, max_context, prompt_tokens);
 
         // Generate consistent metadata for all chunks
         std::string request_id = generateRequestId();
@@ -2016,21 +2103,18 @@ namespace llaminar2
             return response;
         }
 
-        // Set up thinking splitter
+        // Resolve thinking framing & stop-thinking tokens once for the request
         bool use_think_split = thinkingEnabled(request) && tokenizer_.hasChatTemplate();
-        StreamingThinkSplitter splitter;
+        std::string thinking_start_tag;
+        std::string thinking_end_tag;
         if (use_think_split)
         {
             const auto &chat_template = tokenizer_.getChatTemplate();
             if (chat_template.isThinkingModel())
             {
-                const std::string thinking_start_tag =
-                    chat_template.type() == ChatTemplateType::MISTRAL_V15
-                        ? chat_template.thinkingStartTag()
-                        : std::string{};
-                splitter = StreamingThinkSplitter(chat_template.thinkingEndTag(), toolCallParsingEnabled(request)
-                    ? toolSectionReasoningExits(metadata_.tool_call_format) : std::vector<std::string>{},
-                    thinking_start_tag);
+                thinking_end_tag = chat_template.thinkingEndTag();
+                if (chat_template.type() == ChatTemplateType::MISTRAL_V15)
+                    thinking_start_tag = chat_template.thinkingStartTag();
             }
             else
             {
@@ -2038,94 +2122,10 @@ namespace llaminar2
             }
         }
 
-        // Decode loop with per-token emission
-        int completion_tokens = 0;
-        // Native publication commits the complete returned batch even when
-        // the HTTP consumer disconnects partway through its text deltas.
-        int committed_tokens = 0;
-        std::string finish_reason = "length";
-
-        // Tool-call framing is incremental. Reasoning bypasses this splitter;
-        // only answer content can become an executable model-native call.
-        const bool has_tools = toolCallParsingEnabled(request);
-        const ToolCallFormat tool_format = has_tools
-            ? metadata_.tool_call_format
-            : ToolCallFormat::NONE;
-        StreamingToolCallSplitter tool_splitter(tool_format, admittedToolDefinitions(request));
-        StreamingUtf8Text utf8_text;
-        size_t streamed_tool_call_index = 0;
-        bool emitted_tool_call = false;
-        bool client_connected = true;
-
-        const auto emit_tool_events = [&](
-            std::vector<StreamingToolCallSplitter::Event> events) -> bool
-        {
-            for (auto &event : events)
-            {
-                json delta;
-                if (event.kind ==
-                    StreamingToolCallSplitter::Event::Kind::Content)
-                {
-                    if (event.content.empty())
-                        continue;
-                    delta["content"] = std::move(event.content);
-                }
-                else
-                {
-                    const auto &call = event.tool_call;
-                    json call_delta = {
-                        {"index", static_cast<int>(streamed_tool_call_index++)},
-                        {"id", call.id},
-                        {"type", "function"},
-                        {"function", {
-                            {"name", call.name},
-                            {"arguments", call.arguments}}}};
-                    delta["tool_calls"] = json::array({std::move(call_delta)});
-                    emitted_tool_call = true;
-                }
-                if (!emit_chunk(delta, nullptr))
-                {
-                    client_connected = false;
-                    return false;
-                }
-            }
-            return true;
-        };
-
-        const auto emit_split_output = [&](
-            StreamingThinkSplitter::SplitResult part) -> bool
-        {
-            if (part.text.empty())
-                return true;
-            if (part.field == "reasoning_content")
-            {
-                if (!emit_chunk({{"reasoning_content", std::move(part.text)}}, nullptr))
-                {
-                    client_connected = false;
-                    return false;
-                }
-                return true;
-            }
-            if (!has_tools)
-            {
-                if (!emit_chunk({{"content", std::move(part.text)}}, nullptr))
-                {
-                    client_connected = false;
-                    return false;
-                }
-                return true;
-            }
-            return emit_tool_events(tool_splitter.process(part.text));
-        };
-
-        // Thinking budget state
-        int thinking_tokens = 0;
-        bool thinking_budget_active = (request.thinking_budget_tokens >= 0 && thinkingEnabled(request));
+        const bool thinking_budget_requested =
+            (request.thinking_budget_tokens >= 0 && thinkingEnabled(request));
         std::vector<int32_t> stop_thinking_tokens;
-        int stop_thinking_idx = 0;
-        bool injecting_stop_thinking = false;
-
-        if (thinking_budget_active)
+        if (thinking_budget_requested)
         {
             std::string stop_prompt = metadata_.stop_thinking_prompt;
             if (!stop_prompt.empty())
@@ -2149,230 +2149,413 @@ namespace llaminar2
                          << " token_ids=[" << tokenIdPreview(stop_thinking_tokens)
                          << "]");
             }
-            injecting_stop_thinking =
-                request.thinking_budget_tokens == 0 && !stop_thinking_tokens.empty();
         }
 
-        bool stop_generation = false;
-        while (completion_tokens < effective_max_tokens && !stop_generation)
+        // Tool-call framing is incremental. Reasoning bypasses this splitter;
+        // only answer content can become an executable model-native call.
+        const bool has_tools = toolCallParsingEnabled(request);
+        const ToolCallFormat tool_format =
+            has_tools ? metadata_.tool_call_format : ToolCallFormat::NONE;
+        const json admitted_tools =
+            has_tools ? admittedToolDefinitions(request) : json::array();
+        const bool repair_eligible =
+            has_tools && tool_format != ToolCallFormat::NONE;
+
+        int total_completion_tokens = 0;
+        // Native publication commits the complete returned batch even when
+        // the HTTP consumer disconnects partway through its text deltas.
+        int total_committed_tokens = 0;
+        std::string finish_reason = "length";
+        size_t streamed_tool_call_index = 0;
+        bool emitted_tool_call = false;
+        bool client_connected = true;
+        std::optional<RequestRuntimeSummary> cached_runtime_summary;
+
+        for (int repair_attempt = 0;; ++repair_attempt)
         {
-            std::vector<int32_t> step_tokens;
-            bool step_complete = false;
-            bool step_context_limit = false;
-            bool step_forced = false;
+            const int effective_max_tokens = outputBudget(request.max_tokens, max_context, prompt_tokens);
 
-            // Check if we're injecting stop-thinking tokens.
-            if (injecting_stop_thinking &&
-                stop_thinking_idx < static_cast<int>(stop_thinking_tokens.size()))
+            StreamingThinkSplitter splitter;
+            if (use_think_split)
             {
-                step_forced = true;
-                const int32_t forced_token = stop_thinking_tokens[stop_thinking_idx++];
-                const auto forced_start = SteadyClock::now();
-                GenerationResult result = lane.forceDecodeToken(forced_token);
-                if (traceGeneratedTokensEnabled())
-                {
-                    LOG_INFO("[ChatCompletion/trace] stream forceDecodeToken token="
-                             << forced_token
-                             << " ms=" << std::fixed << std::setprecision(3)
-                             << elapsedMs(forced_start)
-                             << " success=" << boolString(result.success()));
-                }
-                if (!result.success())
-                {
-                    json error_data = {{"error", result.error}};
-                    emit_chunk(error_data, "stop");
-                    chunk_cb("data: [DONE]\n\n");
-                    response.ok = false;
-                    response.http_status = 500;
-                    json err = {{"error", {{"message", std::string("Decode failed: ") + result.error}, {"type", "server_error"}}}};
-                    response.json_body = dumpJsonForHttp(err);
-                    observation.fail(response.http_status);
-                    return response;
-                }
-                step_tokens = result.tokens;
-                step_complete = result.is_complete;
-                if (stop_thinking_idx >= static_cast<int>(stop_thinking_tokens.size()))
-                    injecting_stop_thinking = false;
+                splitter = StreamingThinkSplitter(
+                    thinking_end_tag,
+                    has_tools ? toolSectionReasoningExits(tool_format) : std::vector<std::string>{},
+                    thinking_start_tag);
             }
-            else
+            StreamingToolCallSplitter tool_splitter(tool_format, admitted_tools);
+            StreamingUtf8Text utf8_text;
+
+            int attempt_completion_tokens = 0;
+            finish_reason = "length";
+            std::string attempt_streamed_content;
+            std::string held_malformed_content;
+            std::vector<MalformedToolCallDiagnostic> malformed_diagnostics;
+            const bool can_hold_malformed =
+                repair_eligible &&
+                !emitted_tool_call &&
+                repair_attempt < kMaxMalformedToolCallRetries;
+
+            const auto flush_held_malformed = [&]() -> bool
             {
-                const int remaining = effective_max_tokens - completion_tokens;
-                // Bound time-to-publication without falling back to eager or
-                // serial-row execution. The device controller remains the
-                // inference/state authority for each complete retained-graph
-                // window, and its resident continuation joins adjacent windows.
-                const int step_budget = thinking_budget_active
-                    ? 1
-                    : std::min(
-                          remaining,
-                          ChatCompletionHandler::
-                              kStreamingPublicationWindowTokens);
-                const auto decode_start = SteadyClock::now();
-                GenerationResult result = lane.decodeStep(step_budget);
-                if (traceGeneratedTokensEnabled())
+                if (held_malformed_content.empty())
+                    return true;
+                std::string pending = std::move(held_malformed_content);
+                held_malformed_content.clear();
+                if (!emit_chunk({{"content", std::move(pending)}}, nullptr))
                 {
-                    LOG_INFO("[ChatCompletion/trace] stream decodeStep budget="
-                             << step_budget
-                             << " ms=" << std::fixed << std::setprecision(3)
-                             << elapsedMs(decode_start)
-                             << " tokens=" << result.tokens.size()
-                             << " success=" << boolString(result.success()));
+                    client_connected = false;
+                    return false;
                 }
+                return true;
+            };
 
-                if (!result.success())
-                {
-                    json error_data = {{"error", result.error}};
-                    emit_chunk(error_data, "stop");
-                    chunk_cb("data: [DONE]\n\n");
-                    response.ok = false;
-                    response.http_status = 500;
-                    json err = {{"error", {{"message", std::string("Decode failed: ") + result.error}, {"type", "server_error"}}}};
-                    response.json_body = dumpJsonForHttp(err);
-                    observation.fail(response.http_status);
-                    return response;
-                }
-
-                if (result.tokens.empty())
-                {
-                    finish_reason = "stop";
-                    break;
-                }
-
-                step_tokens = result.tokens;
-                step_complete = result.is_complete;
-                step_context_limit = result.reached_context_limit;
-            }
-
-            committed_tokens += static_cast<int>(step_tokens.size());
-            for (size_t token_idx = 0;
-                 token_idx < step_tokens.size() && completion_tokens < effective_max_tokens;
-                 ++token_idx)
+            const auto emit_tool_events = [&](
+                std::vector<StreamingToolCallSplitter::Event> events) -> bool
             {
-                int32_t next_token = step_tokens[token_idx];
-                const bool is_final_returned_token = token_idx + 1 == step_tokens.size();
-
-                completion_tokens++;
-
-                const bool tokenizer_stop = tokenizer_.is_stop_token(next_token);
-                const bool terminal = tokenizer_stop || (step_complete && is_final_returned_token);
-                if (!terminal && !step_forced)
-                    observation.modelTokenObserved();
-                // Trace the same complete committed token sequence as the
-                // nonstreaming endpoint, including the withheld terminal ID.
-                std::string token_text = !terminal || traceGeneratedTokensEnabled()
-                    ? tokenizer_.decode_token(next_token) : std::string{};
-                traceGeneratedToken("stream", completion_tokens - 1, next_token,
-                                    token_text, step_forced,
-                                    tokenizer_stop ? GeneratedTokenDisposition::StopToken
-                                        : terminal ? GeneratedTokenDisposition::RunnerComplete
-                                                   : GeneratedTokenDisposition::Text);
-                if (terminal)
+                for (auto &event : events)
                 {
-                    finish_reason = "stop";
-                    stop_generation = true;
-                    break;
-                }
-
-                // Join byte-level tokenizer fragments before either reasoning
-                // or tool framing can publish a JSON string containing them.
-                token_text = utf8_text.process(token_text);
-
-                if (use_think_split)
-                {
-                    auto split = splitter.process(token_text);
-                    // Interpret closure before counting budget work. Forced
-                    // control tokens are not sampled reasoning, including the
-                    // last injected piece that has already ended injection.
-                    if (thinking_budget_active && !step_forced && splitter.inThinking())
+                    if (event.kind ==
+                        StreamingToolCallSplitter::Event::Kind::Content)
                     {
-                        ++thinking_tokens;
-                        if (thinking_tokens >= request.thinking_budget_tokens &&
-                            !stop_thinking_tokens.empty())
+                        if (event.content.empty())
+                            continue;
+                        if (can_hold_malformed && !emitted_tool_call &&
+                            (event.malformed_tool_call.has_value() ||
+                             !malformed_diagnostics.empty()))
                         {
-                            LOG_DEBUG("[ChatCompletion/stream] Thinking budget exhausted ("
-                                      << thinking_tokens << " tokens), injecting stop-thinking prompt");
-                            injecting_stop_thinking = true;
-                            stop_thinking_idx = 0;
+                            if (event.malformed_tool_call)
+                            {
+                                malformed_diagnostics.push_back(
+                                    std::move(*event.malformed_tool_call));
+                            }
+                            held_malformed_content += event.content;
+                            continue;
+                        }
+                        attempt_streamed_content += event.content;
+                        if (!emit_chunk({{"content", std::move(event.content)}}, nullptr))
+                        {
+                            client_connected = false;
+                            return false;
                         }
                     }
-                    if (thinking_budget_active && !splitter.inThinking())
+                    else
                     {
-                        // The explicit budget governs only the reasoning
-                        // phase. Once the closing marker is complete, restore
-                        // the normal captured publication window for answer
-                        // content instead of imposing one-token transactions
-                        // for the remainder of the response.
-                        thinking_budget_active = false;
-                    }
-                    if (!split.text.empty())
-                    {
-                        if (!emit_split_output(std::move(split)))
+                        if (!flush_held_malformed())
+                            return false;
+                        const auto &call = event.tool_call;
+                        json call_delta = {
+                            {"index", static_cast<int>(streamed_tool_call_index++)},
+                            {"id", call.id},
+                            {"type", "function"},
+                            {"function", {
+                                {"name", call.name},
+                                {"arguments", call.arguments}}}};
+                        emitted_tool_call = true;
+                        if (!emit_chunk({{"tool_calls", json::array({std::move(call_delta)})}}, nullptr))
                         {
-                            stop_generation = true;
-                            break;
+                            client_connected = false;
+                            return false;
                         }
                     }
+                }
+                return true;
+            };
 
-                    // Drain a buffered answer tail without declaring end-of-input.
-                    // A terminal flush here would expose a split closing marker
-                    // before its next tokenizer piece can complete the match.
-                    if (!splitter.inThinking())
+            const auto emit_split_output = [&](
+                StreamingThinkSplitter::SplitResult part) -> bool
+            {
+                if (part.text.empty())
+                    return true;
+                if (part.field == "reasoning_content")
+                {
+                    if (!emit_chunk({{"reasoning_content", std::move(part.text)}}, nullptr))
                     {
-                        auto flushed = splitter.process("");
-                        if (!flushed.text.empty())
+                        client_connected = false;
+                        return false;
+                    }
+                    return true;
+                }
+                if (!has_tools)
+                {
+                    if (!emit_chunk({{"content", std::move(part.text)}}, nullptr))
+                    {
+                        client_connected = false;
+                        return false;
+                    }
+                    return true;
+                }
+                return emit_tool_events(tool_splitter.process(part.text));
+            };
+
+            // Per-attempt thinking budget state
+            int thinking_tokens = 0;
+            bool thinking_budget_active = thinking_budget_requested;
+            int stop_thinking_idx = 0;
+            bool injecting_stop_thinking =
+                thinking_budget_active &&
+                request.thinking_budget_tokens == 0 &&
+                !stop_thinking_tokens.empty();
+
+            bool stop_generation = false;
+            while (attempt_completion_tokens < effective_max_tokens && !stop_generation)
+            {
+                std::vector<int32_t> step_tokens;
+                bool step_complete = false;
+                bool step_context_limit = false;
+                bool step_forced = false;
+
+                // Check if we're injecting stop-thinking tokens.
+                if (injecting_stop_thinking &&
+                    stop_thinking_idx < static_cast<int>(stop_thinking_tokens.size()))
+                {
+                    step_forced = true;
+                    const int32_t forced_token = stop_thinking_tokens[stop_thinking_idx++];
+                    const auto forced_start = SteadyClock::now();
+                    GenerationResult result = lane->forceDecodeToken(forced_token);
+                    if (traceGeneratedTokensEnabled())
+                    {
+                        LOG_INFO("[ChatCompletion/trace] stream forceDecodeToken token="
+                                 << forced_token
+                                 << " ms=" << std::fixed << std::setprecision(3)
+                                 << elapsedMs(forced_start)
+                                 << " success=" << boolString(result.success()));
+                    }
+                    if (!result.success())
+                    {
+                        json error_data = {{"error", result.error}};
+                        emit_chunk(error_data, "stop");
+                        chunk_cb("data: [DONE]\n\n");
+                        response.ok = false;
+                        response.http_status = 500;
+                        json err = {{"error", {{"message", std::string("Decode failed: ") + result.error}, {"type", "server_error"}}}};
+                        response.json_body = dumpJsonForHttp(err);
+                        observation.fail(response.http_status);
+                        return response;
+                    }
+                    step_tokens = result.tokens;
+                    step_complete = result.is_complete;
+                    if (stop_thinking_idx >= static_cast<int>(stop_thinking_tokens.size()))
+                        injecting_stop_thinking = false;
+                }
+                else
+                {
+                    const int remaining = effective_max_tokens - attempt_completion_tokens;
+                    // Bound time-to-publication without falling back to eager or
+                    // serial-row execution. The device controller remains the
+                    // inference/state authority for each complete retained-graph
+                    // window, and its resident continuation joins adjacent windows.
+                    const int step_budget = thinking_budget_active
+                        ? 1
+                        : std::min(
+                              remaining,
+                              ChatCompletionHandler::
+                                  kStreamingPublicationWindowTokens);
+                    const auto decode_start = SteadyClock::now();
+                    GenerationResult result = lane->decodeStep(step_budget);
+                    if (traceGeneratedTokensEnabled())
+                    {
+                        LOG_INFO("[ChatCompletion/trace] stream decodeStep budget="
+                                 << step_budget
+                                 << " ms=" << std::fixed << std::setprecision(3)
+                                 << elapsedMs(decode_start)
+                                 << " tokens=" << result.tokens.size()
+                                 << " success=" << boolString(result.success()));
+                    }
+
+                    if (!result.success())
+                    {
+                        json error_data = {{"error", result.error}};
+                        emit_chunk(error_data, "stop");
+                        chunk_cb("data: [DONE]\n\n");
+                        response.ok = false;
+                        response.http_status = 500;
+                        json err = {{"error", {{"message", std::string("Decode failed: ") + result.error}, {"type", "server_error"}}}};
+                        response.json_body = dumpJsonForHttp(err);
+                        observation.fail(response.http_status);
+                        return response;
+                    }
+
+                    if (result.tokens.empty())
+                    {
+                        finish_reason = "stop";
+                        break;
+                    }
+
+                    step_tokens = result.tokens;
+                    step_complete = result.is_complete;
+                    step_context_limit = result.reached_context_limit;
+                }
+
+                total_committed_tokens += static_cast<int>(step_tokens.size());
+                for (size_t token_idx = 0;
+                     token_idx < step_tokens.size() && attempt_completion_tokens < effective_max_tokens;
+                     ++token_idx)
+                {
+                    int32_t next_token = step_tokens[token_idx];
+                    const bool is_final_returned_token = token_idx + 1 == step_tokens.size();
+
+                    attempt_completion_tokens++;
+                    total_completion_tokens++;
+
+                    const bool tokenizer_stop = tokenizer_.is_stop_token(next_token);
+                    const bool terminal = tokenizer_stop || (step_complete && is_final_returned_token);
+                    if (!terminal && !step_forced)
+                        observation.modelTokenObserved();
+                    // Trace the same complete committed token sequence as the
+                    // nonstreaming endpoint, including the withheld terminal ID.
+                    std::string token_text = !terminal || traceGeneratedTokensEnabled()
+                        ? tokenizer_.decode_token(next_token) : std::string{};
+                    traceGeneratedToken("stream", total_completion_tokens - 1, next_token,
+                                        token_text, step_forced,
+                                        tokenizer_stop ? GeneratedTokenDisposition::StopToken
+                                            : terminal ? GeneratedTokenDisposition::RunnerComplete
+                                                       : GeneratedTokenDisposition::Text);
+                    if (terminal)
+                    {
+                        finish_reason = "stop";
+                        stop_generation = true;
+                        break;
+                    }
+
+                    // Join byte-level tokenizer fragments before either reasoning
+                    // or tool framing can publish a JSON string containing them.
+                    token_text = utf8_text.process(token_text);
+
+                    if (use_think_split)
+                    {
+                        auto split = splitter.process(token_text);
+                        // Interpret closure before counting budget work. Forced
+                        // control tokens are not sampled reasoning, including the
+                        // last injected piece that has already ended injection.
+                        if (thinking_budget_active && !step_forced && splitter.inThinking())
                         {
-                            if (!emit_split_output(std::move(flushed)))
+                            ++thinking_tokens;
+                            if (thinking_tokens >= request.thinking_budget_tokens &&
+                                !stop_thinking_tokens.empty())
+                            {
+                                LOG_DEBUG("[ChatCompletion/stream] Thinking budget exhausted ("
+                                          << thinking_tokens << " tokens), injecting stop-thinking prompt");
+                                injecting_stop_thinking = true;
+                                stop_thinking_idx = 0;
+                            }
+                        }
+                        if (thinking_budget_active && !splitter.inThinking())
+                        {
+                            // The explicit budget governs only the reasoning
+                            // phase. Once the closing marker is complete, restore
+                            // the normal captured publication window for answer
+                            // content instead of imposing one-token transactions
+                            // for the remainder of the response.
+                            thinking_budget_active = false;
+                        }
+                        if (!split.text.empty())
+                        {
+                            if (!emit_split_output(std::move(split)))
                             {
                                 stop_generation = true;
                                 break;
                             }
                         }
+
+                        // Drain a buffered answer tail without declaring end-of-input.
+                        // A terminal flush here would expose a split closing marker
+                        // before its next tokenizer piece can complete the match.
+                        if (!splitter.inThinking())
+                        {
+                            auto flushed = splitter.process("");
+                            if (!flushed.text.empty())
+                            {
+                                if (!emit_split_output(std::move(flushed)))
+                                {
+                                    stop_generation = true;
+                                    break;
+                                }
+                            }
+                        }
                     }
-                }
-                else
-                {
-                    if (!emit_split_output(
-                            {"content", std::move(token_text)}))
+                    else
                     {
-                        stop_generation = true;
-                        break;
+                        if (!emit_split_output(
+                                {"content", std::move(token_text)}))
+                        {
+                            stop_generation = true;
+                            break;
+                        }
                     }
                 }
+                if (step_context_limit && !stop_generation)
+                {
+                    finish_reason = "length";
+                    stop_generation = true;
+                }
             }
-            if (step_context_limit && !stop_generation)
+
+            if (const std::string terminal_bytes = utf8_text.finish();
+                !terminal_bytes.empty() && client_connected)
             {
-                finish_reason = "length";
-                stop_generation = true;
+                emit_split_output(use_think_split
+                    ? splitter.process(terminal_bytes)
+                    : StreamingThinkSplitter::SplitResult{"content", terminal_bytes});
             }
-        }
 
-        if (const std::string terminal_bytes = utf8_text.finish();
-            !terminal_bytes.empty() && client_connected)
-        {
-            emit_split_output(use_think_split
-                ? splitter.process(terminal_bytes)
-                : StreamingThinkSplitter::SplitResult{"content", terminal_bytes});
-        }
+            // Flush any remaining buffered thinking content
+            if (use_think_split)
+            {
+                auto flushed = splitter.flush();
+                if (!flushed.text.empty() && client_connected)
+                    emit_split_output(std::move(flushed));
+            }
 
-        // Flush any remaining buffered thinking content
-        if (use_think_split)
-        {
-            auto flushed = splitter.flush();
-            if (!flushed.text.empty() && client_connected)
-                emit_split_output(std::move(flushed));
-        }
+            if (has_tools && client_connected)
+                emit_tool_events(tool_splitter.flush());
 
-        if (has_tools && client_connected)
-            emit_tool_events(tool_splitter.flush());
+            if (can_hold_malformed && client_connected && !emitted_tool_call &&
+                !malformed_diagnostics.empty() && finish_reason == "stop")
+            {
+                LOG_WARN("[ChatCompletion/stream] Malformed tool call detected (attempt "
+                         << (repair_attempt + 1) << "/" << (kMaxMalformedToolCallRetries + 1)
+                         << ", error: " << malformed_diagnostics.front().error
+                         << "); feeding error back to model for self-repair");
+                const auto prior_summary = lane->requestRuntimeSummary();
+                const std::string failed_assistant_output =
+                    attempt_streamed_content + held_malformed_content;
+                active_request.messages.push_back(
+                    ChatMessage{"assistant", failed_assistant_output});
+                active_request.messages.push_back(ChatMessage{
+                    "user", buildToolCallRepairUserMessage(malformed_diagnostics)});
+                ChatCompletionResponse retry_error;
+                std::vector<int32_t> retry_input_ids;
+                auto retry_lane = lane_factory_();
+                const int retry_prompt_tokens =
+                    setupInference(*retry_lane, active_request, retry_error, retry_input_ids, nullptr);
+                if (retry_prompt_tokens >= 0)
+                {
+                    lane = std::move(retry_lane);
+                    prompt_tokens = retry_prompt_tokens;
+                    input_ids = std::move(retry_input_ids);
+                    continue;
+                }
+                LOG_WARN("[ChatCompletion/stream] Tool-call self-repair setup failed (HTTP "
+                         << retry_error.http_status
+                         << "); flushing rejected model output verbatim");
+                cached_runtime_summary = prior_summary;
+            }
+
+            if (client_connected)
+                flush_held_malformed();
+            break;
+        }
 
         observation.decodeFinished();
-        lane.flushStageTimeline();
-        const auto runtime_summary = lane.requestRuntimeSummary();
+        lane->flushStageTimeline();
+        const auto runtime_summary =
+            cached_runtime_summary ? *cached_runtime_summary : lane->requestRuntimeSummary();
         logRuntimeStateSummary(runtime_summary, "streaming");
 
         if (!client_connected)
         {
-            observation.complete(prompt_tokens, committed_tokens, runtime_summary,
+            observation.complete(prompt_tokens, total_committed_tokens, runtime_summary,
                                  HttpRuntimeStats::Delivery::Disconnected);
             response.ok = true;
             response.http_status = 200;
@@ -2387,12 +2570,12 @@ namespace llaminar2
         if (emit_chunk(json::object(), finish_reason.c_str()) &&
             (request.streaming_usage == StreamingUsageOutput::Omit ||
              emit_payload(json::array(), {{"prompt_tokens", prompt_tokens},
-                 {"completion_tokens", completion_tokens},
-                 {"total_tokens", prompt_tokens + completion_tokens},
+                 {"completion_tokens", total_completion_tokens},
+                 {"total_tokens", prompt_tokens + total_completion_tokens},
                  {"prompt_tokens_details", {{"cached_tokens", cachedPromptTokens(runtime_summary)}}}})))
             client_connected = chunk_cb("data: [DONE]\n\n");
 
-        observation.complete(prompt_tokens, committed_tokens, runtime_summary,
+        observation.complete(prompt_tokens, total_committed_tokens, runtime_summary,
                              client_connected ? HttpRuntimeStats::Delivery::Completed
                                               : HttpRuntimeStats::Delivery::Disconnected);
         response.ok = true;

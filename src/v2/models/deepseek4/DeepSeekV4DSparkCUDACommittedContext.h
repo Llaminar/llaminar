@@ -7,7 +7,7 @@
  * sidecar's prepared weights and the enclosing serial graph workspace.
  */
 #pragma once
-#include "DeepSeekV4DSparkPreparedSidecar.h"
+#include "DeepSeekV4PreparedDrafter.h"
 #include "execution/compute_stages/IComputeStage.h"
 #include "execution/local_execution/device/WorkspaceDescriptor.h"
 #include "memory/GraphArenaStorageLayout.h"
@@ -20,10 +20,10 @@ class DSparkCUDACommittedContext final
 {
 public:
     /** @brief Form the one original packed ring root declaration for PMA quote and registration. */
-    [[nodiscard]] static GraphArenaStorageEntry declareRing(const DeepSeekV4DSparkManifest &manifest, DeviceId device);
+    [[nodiscard]] static GraphArenaStorageEntry declareRing(const DeepSeekV4DrafterManifest &manifest, DeviceId device);
 
     /** @brief Quote original packed-operand workspace before address binding, at the exact admitted bucket and hardware. */
-    [[nodiscard]] static WorkspaceRequirements quoteWorkspace(const DeepSeekV4DSparkManifest &manifest,
+    [[nodiscard]] static WorkspaceRequirements quoteWorkspace(const DeepSeekV4DrafterManifest &manifest,
         DeviceId device, int bucketRows);
 
     /**
@@ -35,7 +35,7 @@ public:
      * @return Stage that joins all stage-ring stores, not the logical frontier.
      */
     [[nodiscard]] static std::unique_ptr<IComputeStage> makeStage(
-        std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner, BufferArena &arena, int bucketRows);
+        std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, BufferArena &arena, int bucketRows);
 
     /**
      * @brief Publish accepted verifier rows using the same native FC/KV program.
@@ -45,12 +45,12 @@ public:
      * @return Cold stage that writes only accepted draft context before frontier publication.
      */
     [[nodiscard]] static std::unique_ptr<IComputeStage> makeAcceptedStage(
-        std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner, BufferArena &arena, int maxRows);
+        std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, BufferArena &arena, int maxRows);
 
 private:
     enum class Source { CountedPrefill, AcceptedVerifier };
     /** @brief Resolve typed source roots and authenticate their common PMA owner. */
     static std::unique_ptr<IComputeStage> bindStage(
-        std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner, BufferArena &arena, int rows, Source source);
+        std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, BufferArena &arena, int rows, Source source);
 };
 } // namespace llaminar2::deepseek4

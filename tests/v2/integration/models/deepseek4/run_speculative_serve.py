@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""Compare speculative and ordinary decoding through the public HTTP server, complete and streamed.
+
+With --mmproj the requests carry images instead of plain text."""
+
+import argparse
+import base64
+import json
+import re
+import socket
+import struct
+import subprocess
+import threading
+import urllib.request
+import zlib
+from contextlib import contextmanager
+from pathlib import Path
+
+READY_SECONDS = 600
+REQUEST_SECONDS = 600
+PROMPTS = ("List three prime numbers.", "Write one sentence about rivers and then repeat it twice.")
+LIMITS = (1, 2, 3, 7, 24)
+IMAGE_LIMITS = (1, 3, 24)
+GREEDY = {"temperature": 0}
+SAMPLED = {"temperature": 0.8, "top_k": 4, "top_p": 0.94, "seed": 42}
+
+
+def picture(seed: int) -> str:
+    """Return a deterministic 48x32 PNG as a data URL; another seed is another picture of the same size."""
+    width, height = 48, 32
+    rows = b"".join(b"\0" + bytes((x * (3 + seed) + y * (5 + channel) + 40 * seed) % 256 for x in range(width) for channel in range(3))
+                    for y in range(height))
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)) +
+           chunk(b"IDAT", zlib.compress(rows, 9)) + chunk(b"IEND", b""))
+    return "data:image/png;base64," + base64.b64encode(png).decode()
+
+
+def with_picture(text: str, seed: int) -> list:
+    """Return the content parts of a user message with one picture."""
+    return [{"type": "image_url", "image_url": {"url": picture(seed)}}, {"type": "text", "text": text}]
+
+
+class Server:
+    """One server process and the requests this check sends to it."""
+
+    def __init__(self, port: int) -> None:
+        self.root = f"http://127.0.0.1:{port}"
+
+    def _open(self, prompt, limit: int, law: dict, stream: bool, **extra):
+        body = {"model": "target", "messages": [{"role": "user", "content": prompt}], "max_tokens": limit, "stream": stream, **law, **extra}
+        if stream:
+            body["stream_options"] = {"include_usage": True}
+        request = urllib.request.Request(f"{self.root}/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
+        return urllib.request.urlopen(request, timeout=REQUEST_SECONDS)
+
+    def complete(self, prompt, limit: int, law: dict, **extra) -> dict:
+        """Return the visible outcome of one ordinary request."""
+        with self._open(prompt, limit, law, False, **extra) as response:
+            value = json.load(response)
+        choice, message = value["choices"][0], value["choices"][0]["message"]
+        return {"reasoning": message.get("reasoning_content") or "", "content": message.get("content") or "",
+                "finish": choice["finish_reason"], "tokens": value["usage"]["completion_tokens"]}
+
+    def stream(self, prompt, limit: int, law: dict, **extra) -> dict:
+        """Return the same outcome assembled from server-sent events."""
+        out, done = {"reasoning": "", "content": "", "finish": None, "tokens": None}, False
+        with self._open(prompt, limit, law, True, **extra) as response:
+            for raw in response:
+                line = raw.decode().strip()
+                if not line.startswith("data: "):
+                    continue
+                if done:
+                    raise RuntimeError("the stream continued after its end marker")
+                if line == "data: [DONE]":
+                    done = True
+                    continue
+                value = json.loads(line[6:])
+                if "error" in value:
+                    raise RuntimeError(f"stream error: {value['error']}")
+                if value.get("usage"):
+                    out["tokens"] = value["usage"]["completion_tokens"]
+                for choice in value.get("choices", []):
+                    delta = choice.get("delta", {})
+                    out["reasoning"] += delta.get("reasoning_content") or ""
+                    out["content"] += delta.get("content") or ""
+                    out["finish"] = choice.get("finish_reason") or out["finish"]
+        if not done:
+            raise RuntimeError("the stream ended without its end marker")
+        return out
+
+    def abandon(self, prompt: str, limit: int) -> None:
+        """Disconnect after the first event of a longer stream."""
+        with self._open(prompt, limit, GREEDY, True) as response:
+            for raw in response:
+                if raw.startswith(b"data: "):
+                    return
+
+    def work(self) -> tuple:
+        """Return the verifier runs and the drafted tokens so far."""
+        with urllib.request.urlopen(f"{self.root}/stats", timeout=60) as response:
+            mtp = json.load(response).get("mtp", {})
+        return int(mtp.get("verifier_runs", 0)), int(mtp.get("draft_tokens", 0))
+
+
+@contextmanager
+def serve(binary: Path, target: Path, options: list):
+    """Own one server from readiness to a clean exit."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    command = [binary, "serve", "-m", target, "--mpi-procs", "1", "--device", "cpu:0", "--context-length", "512",
+               "--moe-residency-maintenance", "off", "--port", str(port), *options]
+    # Keep the canonical CTest guardian's inheritable descendants receipt.
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", close_fds=False)
+    ready, lines = threading.Event(), []
+
+    def read() -> None:
+        for line in process.stdout:
+            lines.append(line)
+            if re.search("ready and serving on", line, re.I):
+                ready.set()
+        ready.set()
+
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    try:
+        if not ready.wait(READY_SECONDS) or process.poll() is not None:
+            raise RuntimeError("the server did not start:\n" + "".join(lines[-30:]))
+        yield Server(port)
+        if process.poll() is not None:
+            raise RuntimeError("the server died:\n" + "".join(lines[-30:]))
+    finally:
+        process.terminate()
+        try:
+            process.wait(120)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            raise
+        finally:
+            reader.join(10)
+
+
+def expect(name: str, actual, expected) -> None:
+    if actual != expected:
+        raise RuntimeError(f"{name}:\n  got      {actual}\n  expected {expected}")
+
+
+def run(binary: Path, target: Path) -> None:
+    """Record ordinary decoding once, then hold every speculative configuration to it."""
+    with serve(binary, target, ["--no-mtp"]) as server:
+        control = {(p, n): server.complete(p, n, GREEDY) for p in PROMPTS for n in LIMITS}
+        expect("ordinary decoding must not verify or draft", server.work(), (0, 0))
+    longest = control[PROMPTS[0], LIMITS[-1]]
+    text = longest["content"] or longest["reasoning"]
+    if len(text) < 8:
+        raise RuntimeError("the control response is too short to place a stop string")
+    stop = text[len(text) // 2:][:3]
+    with serve(binary, target, ["--no-mtp"]) as server:
+        stopped = server.complete(PROMPTS[0], LIMITS[-1], GREEDY, stop=[stop])
+    for options in ([], ["--mtp-depth-policy", "fixed", "--mtp-draft-tokens", "1"], ["--mtp-depth-policy", "fixed", "--mtp-draft-tokens", "3"]):
+        name = " ".join(options) or "defaults"
+        with serve(binary, target, options) as server:
+            for (prompt, limit), expected in control.items():
+                expect(f"{name}: complete, {limit} tokens", server.complete(prompt, limit, GREEDY), expected)
+                expect(f"{name}: streamed, {limit} tokens", server.stream(prompt, limit, GREEDY), expected)
+            expect(f"{name}: complete with a stop string", server.complete(PROMPTS[0], LIMITS[-1], GREEDY, stop=[stop]), stopped)
+            expect(f"{name}: streamed with a stop string", server.stream(PROMPTS[0], LIMITS[-1], GREEDY, stop=[stop]), stopped)
+            sampled = server.complete(PROMPTS[1], LIMITS[-1], SAMPLED)
+            expect(f"{name}: seeded request, streamed", server.stream(PROMPTS[1], LIMITS[-1], SAMPLED), sampled)
+            server.abandon(PROMPTS[1], 200)
+            expect(f"{name}: after a disconnect", server.complete(PROMPTS[0], LIMITS[-1], GREEDY), longest)
+            runs, drafted = server.work()
+            # Adaptive depth may decline every proposal of an unsure drafter; a fixed depth may not.
+            if runs <= 0 or (options and drafted <= 0):
+                raise RuntimeError(f"{name}: speculation was not active ({runs} verifier runs, {drafted} tokens drafted)")
+            print(f"{name}: {2 * len(control) + 5} requests match; {runs} verifier runs, {drafted} tokens drafted")
+
+
+def run_images(binary: Path, target: Path, mmproj: Path) -> None:
+    """Hold speculative answers about pictures to ordinary decoding, across a changed picture and a text request."""
+    first, second = (with_picture("What is in this picture?", seed) for seed in (1, 2))
+    images = ["--mmproj", str(mmproj)]
+    with serve(binary, target, ["--no-mtp", *images]) as server:
+        control = {n: server.complete(first, n, GREEDY) for n in IMAGE_LIMITS}
+        changed = server.complete(second, IMAGE_LIMITS[-1], GREEDY)
+        text = server.complete(PROMPTS[0], IMAGE_LIMITS[-1], GREEDY)
+        expect("ordinary decoding must not verify or draft", server.work(), (0, 0))
+    if changed == control[IMAGE_LIMITS[-1]]:
+        raise RuntimeError("both pictures gave the same control answer, so a stale picture would go unnoticed")
+    for options in ([], ["--mtp-depth-policy", "fixed", "--mtp-draft-tokens", "3"]):
+        name = "pictures, " + (" ".join(options) or "defaults")
+        with serve(binary, target, options + images) as server:
+            for limit, expected in control.items():
+                expect(f"{name}: complete, {limit} tokens", server.complete(first, limit, GREEDY), expected)
+                expect(f"{name}: streamed, {limit} tokens", server.stream(first, limit, GREEDY), expected)
+            # Every request so far carried a picture, so this work cannot come from a text request.
+            runs, drafted = server.work()
+            if runs <= 0 or (options and drafted <= 0):
+                raise RuntimeError(f"{name}: pictures were not speculated on ({runs} verifier runs, {drafted} tokens drafted)")
+            # Same tokens, other pixels: neither the target prefix nor the drafter context may survive.
+            expect(f"{name}: another picture", server.complete(second, IMAGE_LIMITS[-1], GREEDY), changed)
+            expect(f"{name}: text after a picture", server.complete(PROMPTS[0], IMAGE_LIMITS[-1], GREEDY), text)
+            expect(f"{name}: the first picture again", server.stream(first, IMAGE_LIMITS[-1], GREEDY), control[IMAGE_LIMITS[-1]])
+            sampled = server.complete(first, IMAGE_LIMITS[-1], SAMPLED)
+            expect(f"{name}: seeded request, streamed", server.stream(first, IMAGE_LIMITS[-1], SAMPLED), sampled)
+            runs, drafted = server.work()
+            print(f"{name}: {2 * len(control) + 4} requests match; {runs} verifier runs, {drafted} tokens drafted")
+
+
+def main() -> None:
+    """Check one target file with a drafter packed inside."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("target", type=Path)
+    parser.add_argument("--mmproj", type=Path, help="vision projector of the target; send pictures")
+    args = parser.parse_args()
+    if args.mmproj:
+        run_images(args.binary, args.target, args.mmproj)
+    else:
+        run(args.binary, args.target)
+
+
+if __name__ == "__main__":
+    main()

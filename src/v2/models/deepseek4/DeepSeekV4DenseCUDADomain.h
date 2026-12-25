@@ -11,6 +11,7 @@
 #pragma once
 
 #include "DeepSeekV4TensorParallelGeometry.h"
+#include "DeepSeekV4MappedShardDomain.h"
 #include "execution/moe/MoERoutedExpertPlacementPlan.h"
 
 #include <algorithm>
@@ -34,14 +35,15 @@ namespace llaminar2::deepseek4
         [[nodiscard]] static DenseCUDADomain bind(const MoERoutedExpertPlacementPlan &plan,
             const DeepSeekV4MemoryGeometry &model)
         {
-            if (!plan.usesExpertOverlayAuthority() || plan.domains.size() != 1 || plan.routed_tiers.size() != 1 ||
+            const auto mapped = MappedShardDomain::bind(plan);
+            if (!plan.usesExpertOverlayAuthority() || (!mapped && (plan.domains.size() != 1 || plan.routed_tiers.size() != 1)) ||
                 plan.continuation_domain_spec.effectiveDensePolicy() != DenseParallelPolicy::TensorParallel ||
                 plan.effectiveBaseModelDomain() != plan.continuation_domain ||
                 plan.shared_expert_domain != plan.continuation_domain ||
                 plan.routed_tiers.front().domain != plan.continuation_domain)
                 throw std::invalid_argument("DeepSeek-V4 dense TP requires one unified full-depth tensor-parallel CUDA continuation and expert tier");
 
-            const auto &domain = plan.domains.front();
+            const auto &domain = mapped ? mapped->continuation : plan.domains.front();
             const auto count = domain.participants.size();
             if (domain.name != plan.continuation_domain || domain.scope != ExecutionDomainScope::RANK_LOCAL ||
                 domain.backend != CollectiveBackendType::NCCL || domain.owner_rank < 0 || count < 2 ||
@@ -72,7 +74,7 @@ namespace llaminar2::deepseek4
                     }))
                     throw std::invalid_argument("DeepSeek-V4 dense TP needs distinct CUDA members on the original rank's observed NUMA node");
             }
-            return DenseCUDADomain(domain);
+            return DenseCUDADomain(domain, mapped ? &mapped->service : nullptr);
         }
 
         /** @brief The borrowed binding cannot be built from a temporary placement owner. */
@@ -81,9 +83,14 @@ namespace llaminar2::deepseek4
         /** @return The original, ordered placement owner, not a second topology. */
         [[nodiscard]] const RoutedExpertDomain &domain() const noexcept { return *domain_; }
 
+        /** @return The original mapped F-shard service, absent on a CUDA-only continuation. */
+        [[nodiscard]] const RoutedExpertDomain *mappedService() const noexcept { return mapped_; }
+
     private:
         /** @brief Only a checked placement may construct this borrowed witness. */
-        explicit DenseCUDADomain(const RoutedExpertDomain &domain) : domain_(&domain) {}
+        DenseCUDADomain(const RoutedExpertDomain &domain, const RoutedExpertDomain *mapped)
+            : domain_(&domain), mapped_(mapped) {}
         const RoutedExpertDomain *domain_;
+        const RoutedExpertDomain *mapped_;
     };
 }

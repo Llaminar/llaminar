@@ -1335,9 +1335,8 @@ namespace llaminar2
         try
         {
             ctx->loader_.loadModel(model_path);
-            if (config.shared_predictor)
-                ctx->loader_.bindSharedPredictor(
-                    *config.shared_predictor, config.predictor_materialization, config.predictor_repack_q4_0);
+            ctx->loader_.bindRequestedDrafter(
+                config.shared_predictor, config.predictor_materialization, config.predictor_repack_q4_0);
         }
         catch (const std::exception &e)
         {

@@ -16,6 +16,7 @@
 
 #include "kernels/cuda/qwen4exp/CUDARetainedPrefillQSA.h"
 #include "kernels/cuda/qwen4exp/CUDARetainedPrefillCommon.cuh"
+#include "kernels/cuda/qwen4exp/CUDARetainedPrefillFloat.cuh"
 #include "kernels/cuda/qwen4exp/CUDARetainedPrefillGDNQSACore.cuh"
 #include "kernels/cuda/qwen4exp/CUDARetainedPrefillHCUp.cuh"
 #include "kernels/cuda/qwen4exp/CUDARetainedPrefillImma128.cuh"
@@ -87,15 +88,18 @@ namespace llaminar2::cuda::retained_prefill_qsa
     template <PrefillQSAPreCodebookMode Mode, bool kSkipHC = false>
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ >= 1200)
     __global__ __launch_bounds__(256, 1)
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 890)
+    __global__ __launch_bounds__(256, 2)
 #else
     __global__ __launch_bounds__(256, Mode == PrefillQSAPreCodebookMode::GeneralCompat ? 1 : 2)
 #endif
     void cudaRetainedPrefillQSAPreKernel(const __grid_constant__ PrefillQSAPreInvocation inv)
     {
         constexpr bool kCompat = (Mode == PrefillQSAPreCodebookMode::GeneralCompat);
+        constexpr uint8_t kHcUpCb = (Mode == PrefillQSAPreCodebookMode::Q6Fast_HC6) ? 8u : 19u;
         constexpr uint8_t kProjCb =
             (Mode == PrefillQSAPreCodebookMode::Q8Only) ? 19u :
-            (Mode == PrefillQSAPreCodebookMode::Q6Fast) ? 8u :
+            (Mode == PrefillQSAPreCodebookMode::Q6Fast || Mode == PrefillQSAPreCodebookMode::Q6Fast_HC6) ? 8u :
             (Mode == PrefillQSAPreCodebookMode::Q5Fast) ? 7u : 5u;
 
         const int live_rows_init = inv.live_rows ? *inv.live_rows : inv.row_capacity;
@@ -163,10 +167,10 @@ namespace llaminar2::cuda::retained_prefill_qsa
                 sh.norm_work.red, live_rows, inv.hidden, inv.hc_eps,
                 inv.has_previous_write, inv.prev_write_residual, inv.prev_write_block, inv.prev_write_gates,
                 inv.trunk_out, inv.norm_gain,
-                kCompat ? inv.normalized_out : nullptr,
+                (kCompat || (kHcUpCb != 19u && kHcUpCb != 8u)) ? inv.normalized_out : nullptr,
                 norm_codes, norm_scales, norm_sums, inv.injection, inv.injection_out, cta_id, num_ctas,
                 sh.norm_work.row, inj_parts,
-                kCompat ? nullptr : reinterpret_cast<float *>(sptr(2)));
+                (kCompat || (kHcUpCb != 19u && kHcUpCb != 8u)) ? nullptr : reinterpret_cast<float *>(sptr(2)));
             grid_sync();
             retained_prefill::phasePrefillHCFoldInjection(
                 inv.injection, inj_parts, inv.injection_out, live_rows, cta_id, num_ctas);
@@ -179,9 +183,20 @@ namespace llaminar2::cuda::retained_prefill_qsa
                         sh.imma, norm_codes, norm_scales, norm_sums, inv.injection.quantised, live_rows,
                         cta_id, num_ctas, retained_prefill::DirectStoreEpilogue{inv.injection_out, 4});
                 }
-                retained_prefill::dispatchImmaGemmAll19(
-                    sh.imma, norm_codes, norm_scales, norm_sums, inv.hc_down.quantised, live_rows,
-                    cta_id, num_ctas, retained_prefill::DirectStoreEpilogue{inv.raw_down_out, inv.low_rank});
+                if (retained_prefill::isFloatingWeightEncoding(inv.hc_down.encoding))
+                {
+                    (void)retained_prefill::runPrefillFloatGemm(
+                        reinterpret_cast<uint8_t *>(&sh.two_term),
+                        inv.normalized_out, inv.hc_down.floating_weights, inv.hc_down.encoding,
+                        inv.raw_down_out, nullptr, nullptr, nullptr,
+                        live_rows, inv.low_rank, 4 * inv.hidden, inv.low_rank, 0, 1, cta_id, num_ctas);
+                }
+                else
+                {
+                    retained_prefill::dispatchImmaGemmAll19(
+                        sh.imma, norm_codes, norm_scales, norm_sums, inv.hc_down.quantised, live_rows,
+                        cta_id, num_ctas, retained_prefill::DirectStoreEpilogue{inv.raw_down_out, inv.low_rank});
+                }
             }
             else
             {
@@ -207,10 +222,19 @@ namespace llaminar2::cuda::retained_prefill_qsa
             auto *down_p_sc    = reinterpret_cast<float *>(sptr(4));
             auto *down_r_codes = reinterpret_cast<int8_t *>(sptr(5));
             auto *down_r_sc    = reinterpret_cast<float *>(sptr(6));
-            retained_prefill::phasePrefillHCDownSiluTwoTerm(
-                live_rows, inv.low_rank, inv.raw_down_out, inv.activated_down_out,
-                down_p_codes, down_p_sc, down_r_codes, down_r_sc, cta_id, num_ctas,
-                (!kCompat && s_qsa_ctx[5] > 1) ? inv.read_logits_out : nullptr, s_qsa_ctx[5]);
+            if (kCompat && retained_prefill::isFloatingWeightEncoding(inv.hc_up.encoding))
+            {
+                float *act_down = inv.activated_down_out ? inv.activated_down_out : inv.raw_down_out;
+                retained_prefill::phasePrefillHCDownSiluFloatOnly(
+                    live_rows, inv.low_rank, inv.raw_down_out, act_down, nullptr, 1, cta_id, num_ctas);
+            }
+            else
+            {
+                retained_prefill::phasePrefillHCDownSiluTwoTerm(
+                    live_rows, inv.low_rank, inv.raw_down_out, inv.activated_down_out,
+                    down_p_codes, down_p_sc, down_r_codes, down_r_sc, cta_id, num_ctas,
+                    (!kCompat && s_qsa_ctx[5] > 1) ? inv.read_logits_out : nullptr, s_qsa_ctx[5]);
+            }
             grid_sync();
         }
 
@@ -221,9 +245,9 @@ namespace llaminar2::cuda::retained_prefill_qsa
             auto *down_r_codes = reinterpret_cast<int8_t *>(sptr(5));
             auto *down_r_sc    = reinterpret_cast<float *>(sptr(6));
 
-            if constexpr (!kCompat)
+            if constexpr (!kCompat && (kHcUpCb == 19u || kHcUpCb == 8u))
             {
-                retained_prefill::persistentFusedHCUpReadQ8(
+                retained_prefill::persistentFusedHCUpReadQ8<kHcUpCb>(
                     sh.two_term, down_p_codes, down_p_sc, down_r_codes, down_r_sc,
                     inv.hc_up.quantised, live_rows, inv.hidden,
                     inv.trunk_out, inv.norm_gain, reinterpret_cast<const float *>(sptr(2)),
@@ -234,11 +258,38 @@ namespace llaminar2::cuda::retained_prefill_qsa
                     cta_id, num_ctas);
                 grid_sync();
             }
-            else
+            else if constexpr (!kCompat)
             {
-                retained_prefill::dispatchTwoTermImmaGemmAll19(
+                retained_prefill::persistentTwoTermImmaGemm<kHcUpCb>(
                     sh.two_term, down_p_codes, down_p_sc, down_r_codes, down_r_sc,
                     inv.hc_up.quantised, live_rows, inv.read_logits_out, cta_id, num_ctas);
+                grid_sync();
+                retained_prefill::phasePrefillHCReadNormQ8(
+                    sh.norm_256, live_rows, inv.hidden, inv.normalized_out, inv.read_logits_out, inv.mixed_out,
+                    false, nullptr, 0.0f, false, nullptr,
+                    reinterpret_cast<int8_t *>(sptr(7)),
+                    reinterpret_cast<float *>(sptr(8)),
+                    nullptr,
+                    nullptr, nullptr, cta_id, num_ctas);
+                grid_sync();
+            }
+            else
+            {
+                if (retained_prefill::isFloatingWeightEncoding(inv.hc_up.encoding))
+                {
+                    const float *act_down = inv.activated_down_out ? inv.activated_down_out : inv.raw_down_out;
+                    (void)retained_prefill::runPrefillFloatGemm(
+                        reinterpret_cast<uint8_t *>(&sh.two_term),
+                        act_down, inv.hc_up.floating_weights, inv.hc_up.encoding,
+                        inv.read_logits_out, nullptr, nullptr, nullptr,
+                        live_rows, 4 * inv.hidden, inv.low_rank, 4 * inv.hidden, 0, 1, cta_id, num_ctas);
+                }
+                else
+                {
+                    retained_prefill::dispatchTwoTermImmaGemmAll19(
+                        sh.two_term, down_p_codes, down_p_sc, down_r_codes, down_r_sc,
+                        inv.hc_up.quantised, live_rows, inv.read_logits_out, cta_id, num_ctas);
+                }
                 grid_sync();
                 retained_prefill::phasePrefillHCReadNormQ8(
                     sh.norm_256, live_rows, inv.hidden, inv.normalized_out, inv.read_logits_out, inv.mixed_out,
@@ -280,21 +331,43 @@ namespace llaminar2::cuda::retained_prefill_qsa
                 float *q_dst = inv.Q + q_row_off * static_cast<std::size_t>(q_dim);
                 float *gate_dst = inv.fa_gate + q_row_off * static_cast<std::size_t>(q_dim);
                 const int kv_dim = inv.local_kv_heads * 256;
-                retained_prefill::dispatchImmaGemmAll19(
-                    sh.imma,
-                    reinterpret_cast<int8_t *>(sptr(7)) + q_h_off,
-                    reinterpret_cast<float *>(sptr(8)) + q_blk_off,
-                    reinterpret_cast<int16_t *>(sptr(9)) + q_blk_off * 4u,
-                    inv.wq.quantised, q_rows,
-                    cta_id, num_ctas, retained_prefill::QSASplitQGateEpilogue{q_dst, gate_dst, q_dim});
-                retained_prefill::dispatchImmaGemmAll19(
-                    sh.imma, reinterpret_cast<int8_t *>(sptr(7)), reinterpret_cast<float *>(sptr(8)),
-                    reinterpret_cast<int16_t *>(sptr(9)), inv.wk.quantised, live_rows,
-                    cta_id, num_ctas, retained_prefill::DirectStoreEpilogue{inv.K, kv_dim});
-                retained_prefill::dispatchImmaGemmAll19(
-                    sh.imma, reinterpret_cast<int8_t *>(sptr(7)), reinterpret_cast<float *>(sptr(8)),
-                    reinterpret_cast<int16_t *>(sptr(9)), inv.wv.quantised, live_rows,
-                    cta_id, num_ctas, retained_prefill::DirectStoreEpilogue{inv.V, kv_dim});
+                if (retained_prefill::isFloatingWeightEncoding(inv.wq.encoding))
+                    (void)retained_prefill::runPrefillFloatGemm(
+                        reinterpret_cast<uint8_t *>(&sh.two_term),
+                        inv.mixed_out + q_h_off, inv.wq.floating_weights, inv.wq.encoding,
+                        q_dst, gate_dst, nullptr, nullptr,
+                        q_rows, q_dim * 2, inv.hidden, q_dim, 0, 1, cta_id, num_ctas,
+                        retained_prefill::FloatGemmEpilogue::QSASplitQGate);
+                else
+                    retained_prefill::dispatchImmaGemmAll19(
+                        sh.imma,
+                        reinterpret_cast<int8_t *>(sptr(7)) + q_h_off,
+                        reinterpret_cast<float *>(sptr(8)) + q_blk_off,
+                        reinterpret_cast<int16_t *>(sptr(9)) + q_blk_off * 4u,
+                        inv.wq.quantised, q_rows,
+                        cta_id, num_ctas, retained_prefill::QSASplitQGateEpilogue{q_dst, gate_dst, q_dim});
+                if (retained_prefill::isFloatingWeightEncoding(inv.wk.encoding))
+                    (void)retained_prefill::runPrefillFloatGemm(
+                        reinterpret_cast<uint8_t *>(&sh.two_term),
+                        inv.mixed_out, inv.wk.floating_weights, inv.wk.encoding,
+                        inv.K, nullptr, nullptr, nullptr,
+                        live_rows, kv_dim, inv.hidden, kv_dim, 0, 1, cta_id, num_ctas);
+                else
+                    retained_prefill::dispatchImmaGemmAll19(
+                        sh.imma, reinterpret_cast<int8_t *>(sptr(7)), reinterpret_cast<float *>(sptr(8)),
+                        reinterpret_cast<int16_t *>(sptr(9)), inv.wk.quantised, live_rows,
+                        cta_id, num_ctas, retained_prefill::DirectStoreEpilogue{inv.K, kv_dim});
+                if (retained_prefill::isFloatingWeightEncoding(inv.wv.encoding))
+                    (void)retained_prefill::runPrefillFloatGemm(
+                        reinterpret_cast<uint8_t *>(&sh.two_term),
+                        inv.mixed_out, inv.wv.floating_weights, inv.wv.encoding,
+                        inv.V, nullptr, nullptr, nullptr,
+                        live_rows, kv_dim, inv.hidden, kv_dim, 0, 1, cta_id, num_ctas);
+                else
+                    retained_prefill::dispatchImmaGemmAll19(
+                        sh.imma, reinterpret_cast<int8_t *>(sptr(7)), reinterpret_cast<float *>(sptr(8)),
+                        reinterpret_cast<int16_t *>(sptr(9)), inv.wv.quantised, live_rows,
+                        cta_id, num_ctas, retained_prefill::DirectStoreEpilogue{inv.V, kv_dim});
             }
             else
             {
@@ -666,8 +739,10 @@ namespace llaminar2::cuda::retained_prefill_qsa
     template <PrefillQSAPostCodebookMode Mode>
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     __global__ __launch_bounds__(256, 1)
-#else
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 890)
     __global__ __launch_bounds__(256, 2)
+#else
+    __global__ __launch_bounds__(256, Mode == PrefillQSAPostCodebookMode::GeneralCompat ? 1 : 2)
 #endif
     void cudaRetainedPrefillQSAPostKernel(const __grid_constant__ PrefillQSAPostInvocation inv)
     {
@@ -750,13 +825,27 @@ namespace llaminar2::cuda::retained_prefill_qsa
         if constexpr (kCompat)
         {
             const int post_rows = inv.terminal_row_only ? 1 : v_live_rows;
-            retained_prefill::dispatchImmaGemmAll19(
-                sh.imma,
-                reinterpret_cast<int8_t *>(post_sptr(0)),
-                reinterpret_cast<float *>(post_sptr(1)),
-                reinterpret_cast<int16_t *>(post_sptr(2)),
-                inv.wo.quantised, post_rows,
-                cta_id, num_ctas, retained_prefill::DirectStoreEpilogue{inv.wo_out, inv.hidden});
+            if (retained_prefill::isFloatingWeightEncoding(inv.wo.encoding))
+            {
+                const std::size_t row_off = inv.terminal_row_only
+                    ? static_cast<std::size_t>(v_live_rows - 1) * static_cast<std::size_t>(inv.feature_dim)
+                    : 0u;
+                (void)retained_prefill::runPrefillFloatGemm(
+                    reinterpret_cast<uint8_t *>(&sh),
+                    inv.attn_in_out + row_off, inv.wo.floating_weights, inv.wo.encoding,
+                    inv.wo_out, nullptr, nullptr, nullptr,
+                    post_rows, inv.hidden, inv.feature_dim, inv.hidden, 0, 1, cta_id, num_ctas);
+            }
+            else
+            {
+                retained_prefill::dispatchImmaGemmAll19<retained_prefill::DirectStoreEpilogue, 0>(
+                    sh.imma,
+                    reinterpret_cast<int8_t *>(post_sptr(0)),
+                    reinterpret_cast<float *>(post_sptr(1)),
+                    reinterpret_cast<int16_t *>(post_sptr(2)),
+                    inv.wo.quantised, post_rows,
+                    cta_id, num_ctas, retained_prefill::DirectStoreEpilogue{inv.wo_out, inv.hidden});
+            }
         }
         else
         {

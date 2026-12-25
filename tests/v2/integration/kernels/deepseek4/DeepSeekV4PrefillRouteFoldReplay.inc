@@ -6,7 +6,7 @@ namespace llaminar2::test
         const int *inverse, const float *compact, const float *shared, float *routed, float *combined,
         cudaStream_t stream);
     cudaError_t recordDeepSeekV4GroupedTerminalFold(const unsigned *live, const int *inverse,
-        const float *compact, const float *shared, float *routed, float *combined, cudaStream_t stream);
+        const std::uint16_t *compact, const float *shared, float *routed, float *combined, bool packedOutput, cudaStream_t stream);
 }
 
 TEST_F(DeepSeekV4CUDAKernels, PackedPrefillTerminalRouteFoldReplay)
@@ -92,8 +92,11 @@ TEST_F(DeepSeekV4CUDAKernels, GroupedBF16TerminalFoldAbsentSlotsReplay)
     DeviceBuffer<unsigned> live(1);
     DeviceBuffer<int> inverse(capacity * slots);
     DeviceBuffer<float> compact(cells * slots), shared(cells);
+    DeviceBuffer<std::uint16_t> compactBF16(cells * slots);
+    DeviceBuffer<float> packedCombined(cells), unusedRouted(cells);
     DeviceBuffer<float> expectedRouted(cells), expectedCombined(cells), actualRouted(cells), actualCombined(cells);
-    for (auto *p : {expectedRouted.data, expectedCombined.data, actualRouted.data, actualCombined.data})
+    for (auto *p : {expectedRouted.data, expectedCombined.data, actualRouted.data, actualCombined.data,
+                    packedCombined.data, unusedRouted.data})
         CUDA_OK(cudaMemsetAsync(p, 0xa5, cells * sizeof(float), stream_));
     struct GraphOwner {
         cudaGraph_t graph = nullptr;
@@ -103,8 +106,10 @@ TEST_F(DeepSeekV4CUDAKernels, GroupedBF16TerminalFoldAbsentSlotsReplay)
     CUDA_OK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
     CUDA_OK(llaminar2::test::recordDeepSeekV4TerminalFold(false,live.data,width,slots,inverse.data,compact.data,
         shared.data,expectedRouted.data,expectedCombined.data,stream_));
-    CUDA_OK(llaminar2::test::recordDeepSeekV4GroupedTerminalFold(live.data,inverse.data,compact.data,
-        shared.data,actualRouted.data,actualCombined.data,stream_));
+    CUDA_OK(llaminar2::test::recordDeepSeekV4GroupedTerminalFold(live.data,inverse.data,compactBF16.data,
+        shared.data,actualRouted.data,actualCombined.data,false,stream_));
+    CUDA_OK(llaminar2::test::recordDeepSeekV4GroupedTerminalFold(live.data,inverse.data,compactBF16.data,
+        shared.data,unusedRouted.data,packedCombined.data,true,stream_));
     CUDA_OK(cudaStreamEndCapture(stream_, &graph.graph));
     CUDA_OK(cudaGraphInstantiate(&graph.executable, graph.graph, 0));
     const std::vector<int> map{-1,-1,-1,-1,-1,-1, 6,7,8,9,10,11,
@@ -114,10 +119,21 @@ TEST_F(DeepSeekV4CUDAKernels, GroupedBF16TerminalFoldAbsentSlotsReplay)
     std::vector<float> down(cells * slots), sh(cells,-0.0f);
     for (unsigned i = 0; i < down.size(); ++i) down[i] = words[(i / width + i % width) % slots];
     sh[1] = std::bit_cast<float>(std::uint32_t{1});
+    sh[2] = 1.00390625f; // ties on either side of an even BF16 word
+    sh[3] = 1.01171875f;
+    std::vector<std::uint16_t> encoded(down.size());
+    for (unsigned i = 0; i < down.size(); ++i)
+    {
+        const auto bits = std::bit_cast<std::uint32_t>(down[i]);
+        ASSERT_EQ(bits & 0xffffu, 0u);
+        encoded[i] = static_cast<std::uint16_t>(bits >> 16);
+    }
+    upload(compactBF16,encoded);
     upload(compact,down);
     upload(shared,sh);
     const float poison = std::bit_cast<float>(0xa5a5a5a5u);
     std::vector<float> previousRouted(cells,poison), previousCombined(cells,poison);
+    std::vector<std::uint16_t> expectedPacked(2 * cells, 0xa5a5u);
     for (const unsigned rows : {4u, 1u, 0u, 3u, 2u, 4u})
     {
         SCOPED_TRACE(rows);
@@ -128,6 +144,14 @@ TEST_F(DeepSeekV4CUDAKernels, GroupedBF16TerminalFoldAbsentSlotsReplay)
         ASSERT_EQ(std::memcmp(refRouted.data(),routed.data(),cells*sizeof(float)),0);
         ASSERT_EQ(std::memcmp(refCombined.data(),combined.data(),cells*sizeof(float)),0);
         const auto cut = rows * width;
+        for (unsigned i = 0; i < cut; ++i)
+        {
+            const auto bits = std::bit_cast<std::uint32_t>(refCombined[i]);
+            expectedPacked[i] = static_cast<std::uint16_t>((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+        }
+        const auto packed = download(packedCombined), untouched = download(unusedRouted);
+        ASSERT_EQ(std::memcmp(expectedPacked.data(), packed.data(), cells * sizeof(float)), 0);
+        for (float v : untouched) ASSERT_EQ(std::bit_cast<std::uint32_t>(v), 0xa5a5a5a5u);
         ASSERT_EQ(std::memcmp(previousRouted.data()+cut,routed.data()+cut,(cells-cut)*sizeof(float)),0);
         ASSERT_EQ(std::memcmp(previousCombined.data()+cut,combined.data()+cut,(cells-cut)*sizeof(float)),0);
         if (rows) EXPECT_EQ(std::bit_cast<std::uint32_t>(routed[0]),0u);

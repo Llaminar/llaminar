@@ -18,7 +18,7 @@ namespace llaminar2::deepseek4
  * @return Additional arena declarations; trunk and HC work reuse the attention roots.
  */
 std::array<GraphArenaStorageEntry, 7> makeDSparkCPUDraftFFNWorkspace(
-    const DeepSeekV4DSparkManifest &manifest, DeviceId device);
+    const DeepSeekV4DrafterManifest &manifest, DeviceId device);
 
 /** @brief Lower complete CPU draft blocks with the original prepared source and fixed arena. */
 class DSparkCPUDraftFFNGraph final
@@ -30,10 +30,11 @@ public:
      * @param predecessor Original edge publishing the block's positions and HC trunk.
      * @param owner Prepared sidecar matching this exact CPU participant.
      * @param arena Exact arena backing the reusable attention/FFN roots and original ring.
+     * @param step NextN only: host cell with the running proposal index.
      * @return Name of the final HC trunk producer for the target-owned output head.
      */
     static std::string appendBlocks(ComputeGraph &graph, const std::string &predecessor,
-        std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner, const BufferArena &arena);
+        std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, const BufferArena &arena, const std::int32_t *step = nullptr);
 
 private:
     /**
@@ -47,6 +48,6 @@ private:
      * @return Name of the completed residual publication edge.
      */
     static std::string append(ComputeGraph &graph, const std::string &predecessor, const std::string &prefix,
-        std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner, std::size_t layer, const BufferArena &arena);
+        std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, std::size_t layer, const BufferArena &arena);
 };
 } // namespace llaminar2::deepseek4

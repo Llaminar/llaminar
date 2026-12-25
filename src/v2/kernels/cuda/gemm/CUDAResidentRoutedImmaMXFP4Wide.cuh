@@ -45,6 +45,63 @@ struct alignas(16) WideBank
 static_assert(sizeof(WideBank)==68864);
 
 /**
+ * @brief Exact power-of-two weight-scale form of the canonical MXFP4 K32 fold.
+ *
+ * The canonical contribution is fadd(total, mul.rn(mul.rn(as, ws), float(d))),
+ * with IEEE (non-FTZ) products and the translation unit's __fadd_rn total.
+ * An MXFP4 weight scale ws is +0 or 2^(e-128). While as*ws is a normal
+ * finite product it is exact, so mul.rn(as*ws, d) = mul.rn(as, d) * ws
+ * exactly (power-of-two scaling commutes with RNE in the normal range), and
+ * __fmaf_rn(mul.rn(as, d), ws, total) rounds the same exact sum once with
+ * the same flush policy as __fadd_rn. Zero operands keep their signs:
+ * +0*ws and as*(+-0) give the canonical signed zero addend.
+ *
+ * Admitted domain, proven per warp and staged chunk before the form is used:
+ *  - exponent byte e is 0 or in [26, 223], i.e. ws is +0 or in [2^-102, 2^95];
+ *  - activation scale as is +0 or in [2^-24, 65504] (the Q8 scale contract,
+ *    zero-filled dead rows included).
+ * Then as*ws >= 2^-126 is normal and |as*ws*d| < 65504*48768*2^95 < 2^127
+ * stays finite for every MXFP4 K32 dot (|d| <= 32*127*12). Any other value
+ * keeps the canonical fold for that warp and chunk; both forms publish the
+ * same bytes, so the choice is invisible to every consumer.
+ */
+namespace pow2_fold
+{
+inline constexpr unsigned kLowestExponent=26, kHighestExponent=223;
+inline constexpr uint32_t kLowestScaleBits=0x33800000u, kHighestScaleBits=0x477fe000u; // 2^-24, 65504
+
+/** @return True when all four E8M0 bytes of @p word are inside the exact domain. */
+__device__ __forceinline__ bool exponentsAdmitted(uint32_t word)
+{
+    bool ok=true;
+#pragma unroll
+    for(int i=0;i<4;++i)
+    {
+        const unsigned e=(word>>(8*i))&0xffu;
+        ok&=e==0u || e-kLowestExponent<=kHighestExponent-kLowestExponent;
+    }
+    return ok;
+}
+
+/** @return True for +0 or a Q8 scale in [2^-24, 65504]; negatives, -0, NaN and infinities fail. */
+__device__ __forceinline__ bool scaleAdmitted(float scale)
+{
+    const uint32_t bits=__float_as_uint(scale);
+    return bits==0u || bits-kLowestScaleBits<=kHighestScaleBits-kLowestScaleBits;
+}
+
+/** @brief One K32 contribution: canonical fold, or its exact power-of-two form. */
+template<bool Pow2>
+__device__ __forceinline__ float fold(float total,int dot,float ws,float as)
+{
+    if constexpr(Pow2)
+        return __fmaf_rn(device_fp32_contract::multiply(as,static_cast<float>(dot)),ws,total);
+    else
+        return __fadd_rn(total,device_native_quantised_contract::singleScaleBlock(dot,ws,as));
+}
+} // namespace pow2_fold
+
+/**
  * @brief Consume one positive wide MXFP4 ticket in the enclosing captured kernel.
  * @details Each lane folds the canonical K32 dots, in ascending order, into
  * the same 16 partitions as the general tile. The fixed K extent makes
@@ -152,6 +209,23 @@ __device__ __forceinline__ void projectWideMXFP4(const IO &a, ResidentRoutedImma
         asm volatile("cp.async.wait_group %0;" :: "n"(kWideDepth-1):"memory");
         join(team);
         auto &stage=bank.ring[chunk%kWideDepth];
+        // This warp's whole chunk domain: its 4 x 32 exponent bytes and all
+        // 4 x 64 staged activation scales, one shared word plus 8 scales per lane.
+        static_assert(kWideChunk*ColsPerWarp==32*4 && kWideChunk*kWideRows==32*8);
+        const bool pow2=[&] {
+            bool ok=pow2_fold::exponentsAdmitted(
+                reinterpret_cast<const uint32_t *>(stage.exponents[lane/8]+warp*ColsPerWarp)[lane%8]);
+            const auto *s=reinterpret_cast<const float4 *>(&stage.activationScales[0][0])+2*lane;
+#pragma unroll
+            for(int h=0;h<2;++h)
+            {
+                const float4 v=s[h];
+                ok&=pow2_fold::scaleAdmitted(v.x)&pow2_fold::scaleAdmitted(v.y)&
+                    pow2_fold::scaleAdmitted(v.z)&pow2_fold::scaleAdmitted(v.w);
+            }
+            return __all_sync(0xffffffffu,ok);
+        }();
+        const auto body=[&]<bool Pow2>() {
         if constexpr(registerTotals)
         {
             // Exactly two K32 blocks form one ordered Down partition. Hold
@@ -202,8 +276,7 @@ __device__ __forceinline__ void projectWideMXFP4(const IO &a, ResidentRoutedImma
 #pragma unroll
                                 for(int e=0;e<4;++e)
                                 {
-                                    const auto v=device_native_quantised_contract::singleScaleBlock(dot[e],ws[q][e%2],as[q][r][e/2]);
-                                    part[e]=__fadd_rn(part[e],v);
+                                    part[e]=pow2_fold::fold<Pow2>(part[e],dot[e],ws[q][e%2],as[q][r][e/2]);
                                 }
                             }
 #pragma unroll
@@ -213,6 +286,7 @@ __device__ __forceinline__ void projectWideMXFP4(const IO &a, ResidentRoutedImma
             }
         }
         else
+        {
 #pragma unroll
         for(int p=0;p<PartsPerChunk;++p)
         {
@@ -262,8 +336,7 @@ __device__ __forceinline__ void projectWideMXFP4(const IO &a, ResidentRoutedImma
 #pragma unroll
                             for(int e=0;e<4;++e)
                             {
-                                const auto v=device_native_quantised_contract::singleScaleBlock(dot[e],e%2?s1:s0,as[r][e/2]);
-                                accum[r][j][e]=__fadd_rn(accum[r][j][e],v);
+                                accum[r][j][e]=pow2_fold::fold<Pow2>(accum[r][j][e],dot[e],e%2?s1:s0,as[r][e/2]);
                             }
                         }
                 }
@@ -283,12 +356,27 @@ __device__ __forceinline__ void projectWideMXFP4(const IO &a, ResidentRoutedImma
                         }
             }
         }
+        }
+        };
+        if(pow2) body.template operator()<true>();
+        else body.template operator()<false>();
         join(team);
         prefetch(stage,chunk+kWideDepth);
     }
     asm volatile("cp.async.wait_all;" ::: "memory");
     if constexpr(!Gate)
     {
+        // A lane owns two rows per group. Read each route weight once, before the first
+        // possibly aliasing store, instead of once per published column.
+        float rowWeight[RowGroups][2];
+#pragma unroll
+        for(int r=0;r<RowGroups;++r)
+#pragma unroll
+            for(int half=0;half<2;++half)
+            {
+                const int row=r*16+r0+8*half;
+                rowWeight[r][half]=a.weights && row<live ? a.weights[work.firstGroupedRow+row] : 1.0f;
+            }
 #pragma unroll
         for(int r=0;r<RowGroups;++r)
 #pragma unroll
@@ -301,7 +389,7 @@ __device__ __forceinline__ void projectWideMXFP4(const IO &a, ResidentRoutedImma
                     {
                         const int group=work.firstGroupedRow+row;
                         auto value=registerTotals?accum[r][j][e]:totalWord(r,j,e);
-                        if(a.weights) value=__fmul_rn(a.weights[group],value);
+                        if(a.weights) value=__fmul_rn(rowWeight[r][e/2],value);
                         a.output[static_cast<std::size_t>(group)*n+n0+c]=value;
                     }
                 }

@@ -3,6 +3,7 @@
  * @brief DeviceGraphOrchestrator method shard (17631..22590).
  */
 #include "DeviceGraphOrchestratorInternal.h"
+#include "models/deepseek4/DeepSeekV4MappedWidths.h"
 #include "utils/DebugEnv.h"
 #include "utils/Logger.h"
 
@@ -867,6 +868,16 @@ namespace llaminar2
                 ++packed_step.prepared;
             }
         }
+        input.cpu_ordinary_greedy_shadow_argmax =
+            !state_.device_id.is_gpu() &&
+            cpu_ordinary_greedy_shadow_argmax_enabled_ &&
+            execution_role == ForwardExecutionRole::MainInference &&
+            input.execution_phase == ForwardExecutionPhase::Decode &&
+            input.state_transaction == ForwardStateTransaction::Ordinary &&
+            batch_size == 1 &&
+            seq_len == 1 &&
+            !compute_all_position_logits_ &&
+            !live_mtp_request_batch_condition_;
 
         /*
          * Pipeline prefill binds each non-embedding participant's persistent
@@ -1619,7 +1630,9 @@ namespace llaminar2
         };
         mix_u64(generation);
         const auto placement = graph_builder_ ? graph_builder_->config().ngram_table_placement : nullptr;
-        const bool require_exact_rows = placement && placement->fixedHeadPipeline();
+        const bool require_exact_rows = (placement && placement->fixedHeadPipeline()) ||
+            (graph_builder_ && graph_builder_->config().deepseek_v4 &&
+             deepseek4::requiresExactMappedWidths(graph_builder_->config().moe.routed_expert_plan.get()));
         mix_u64(static_cast<uint64_t>(bucket_seq_len));
         if (require_exact_rows) mix_u64(1);
         mix_u64(static_cast<uint64_t>(request_input_row_capacity_));
@@ -1833,10 +1846,12 @@ namespace llaminar2
         }
 
         const auto placement = graph_builder_ ? graph_builder_->config().ngram_table_placement : nullptr;
-        const bool exact = placement && placement->fixedHeadPipeline();
+        const bool exact = (placement && placement->fixedHeadPipeline()) ||
+            (graph_builder_ && graph_builder_->config().deepseek_v4 &&
+             deepseek4::requiresExactMappedWidths(graph_builder_->config().moe.routed_expert_plan.get()));
         if (exact && (policy.width_policy != PrefillChunkWidthPolicy::ExactRetained ||
             !serving_graph_family_plan_ || policy.bucket_sizes != serving_graph_family_plan_->prefill_bucket_rows))
-            throw std::invalid_argument("Fixed PLE pipeline requires its original retained exact prefill widths");
+            throw std::invalid_argument("Exact prefill requires its original retained width family");
         transitionToPhase(InferencePhase::PREFILL);
 
         const auto planned_chunks = planPrefillChunkSchedule(policy);
@@ -2494,6 +2509,51 @@ namespace llaminar2
         }
         if (!ensureMTPTerminalHiddenBuffer())
             return false;
+        if (!state_.device_id.is_gpu())
+        {
+            if (row_idx < 0 || row_idx >= seq_len)
+            {
+                LOG_ERROR("[DeviceGraphOrchestrator] Invalid MTP hidden row selection: row="
+                          << row_idx << " seq_len=" << seq_len);
+                return false;
+            }
+            const int width = graph_builder_->config().residualWidth();
+            if (width <= 0)
+            {
+                LOG_ERROR("[DeviceGraphOrchestrator] Cannot select MTP hidden row with invalid d_model="
+                          << width);
+                return false;
+            }
+            const ResidualRowGeometry residual_rows(width);
+            residual_rows.validate(state_.hidden->shape());
+            residual_rows.validate(state_.prefix_terminal_hidden->shape());
+            if (state_.hidden->rows() < static_cast<size_t>(seq_len) ||
+                state_.prefix_terminal_hidden->rows() < 1)
+            {
+                LOG_ERROR("[DeviceGraphOrchestrator] Hidden-state row-select capacity too small: capacity="
+                          << state_.hidden->rows() << " seq_len=" << seq_len);
+                return false;
+            }
+            const float *input_data = state_.hidden->data();
+            float *output_data = state_.prefix_terminal_hidden->mutable_data();
+            if (!input_data || !output_data)
+            {
+                LOG_ERROR("[DeviceGraphOrchestrator] Missing CPU data pointers for terminal-hidden row select");
+                return false;
+            }
+            std::memcpy(
+                output_data,
+                input_data + static_cast<size_t>(row_idx) * static_cast<size_t>(width),
+                residual_rows.rowBytes());
+            TransferEngine::publishHostWrite(state_.prefix_terminal_hidden.get());
+            if (arena_ && arena_->isRegistered(BufferId::PREFIX_TERMINAL_HIDDEN))
+            {
+                arena_->markWrittenFlagsOnly(
+                    BufferId::PREFIX_TERMINAL_HIDDEN,
+                    DeviceId::cpu());
+            }
+            return true;
+        }
         return executeMTPHiddenRowSelect(
             state_.hidden.get(),
             BufferId::HIDDEN_STATE,
@@ -3192,20 +3252,30 @@ namespace llaminar2
 
         if (!state_.device_id.is_gpu())
         {
-            std::vector<int> selected_rows;
-            selected_rows.reserve(static_cast<size_t>(row_count));
-            for (int i = 0; i < row_count; ++i)
-                selected_rows.push_back(row_start + i);
-            return executeMTPHiddenRowsSelect(
-                input,
-                input_buffer_id,
-                output,
-                output_buffer_id,
-                cache,
-                node_name,
-                selected_rows,
-                seq_len,
-                stream);
+            if (output->rows() < static_cast<size_t>(row_count))
+            {
+                LOG_ERROR("[DeviceGraphOrchestrator] Hidden-state rows-select output capacity too small: capacity="
+                          << output->rows() << " rows=" << row_count);
+                return false;
+            }
+            const float *input_data = input->data();
+            float *output_data = output->mutable_data();
+            if (!input_data || !output_data)
+            {
+                LOG_ERROR("[DeviceGraphOrchestrator] Missing CPU data pointers for contiguous hidden rows select");
+                return false;
+            }
+            const size_t width = static_cast<size_t>(graph_builder_->config().residualWidth());
+            std::memcpy(
+                output_data,
+                input_data + static_cast<size_t>(row_start) * width,
+                static_cast<size_t>(row_count) * residual_rows.rowBytes());
+            TransferEngine::publishHostWrite(output);
+            if (arena_ && arena_->isRegistered(output_buffer_id))
+            {
+                arena_->markWrittenFlagsOnly(output_buffer_id, DeviceId::cpu());
+            }
+            return true;
         }
 
         if (input != state_.hidden.get() ||
@@ -3325,6 +3395,38 @@ namespace llaminar2
                           << row << " for seq_len=" << seq_len);
                 return false;
             }
+        }
+
+        if (!state_.device_id.is_gpu())
+        {
+            if (output->rows() < selected_rows.size())
+            {
+                LOG_ERROR("[DeviceGraphOrchestrator] Hidden-state rows-select output capacity too small: capacity="
+                          << output->rows() << " rows=" << selected_rows.size());
+                return false;
+            }
+            const float *input_data = input->data();
+            float *output_data = output->mutable_data();
+            if (!input_data || !output_data)
+            {
+                LOG_ERROR("[DeviceGraphOrchestrator] Missing CPU data pointers for explicit hidden rows select");
+                return false;
+            }
+            const size_t width = static_cast<size_t>(graph_builder_->config().residualWidth());
+            const size_t row_bytes = residual_rows.rowBytes();
+            for (size_t out_row = 0; out_row < selected_rows.size(); ++out_row)
+            {
+                std::memcpy(
+                    output_data + out_row * width,
+                    input_data + static_cast<size_t>(selected_rows[out_row]) * width,
+                    row_bytes);
+            }
+            TransferEngine::publishHostWrite(output);
+            if (arena_ && arena_->isRegistered(output_buffer_id))
+            {
+                arena_->markWrittenFlagsOnly(output_buffer_id, DeviceId::cpu());
+            }
+            return true;
         }
 
         const uint64_t current_workspace_generation =

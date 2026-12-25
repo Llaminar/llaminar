@@ -56,15 +56,4 @@ struct DeepSeekV4CUDAVerifierCompressor
     RopePolicy rope;              ///< Original rotation of compressed block positions.
     std::uint8_t *pool;          ///< Pending packed records, rebased to floor(originalFrontier / ratio).
 };
-
-/**
- * @brief Record the two original compressor operations without mutating durable state.
- * @param args Exact participant-local roots from the original layer and admitted pending storage.
- * @param exactStream Non-null non-default stream of the owning native CUDA capture.
- * @details The first leaf publishes APE to the live score rows and sizes the
- * dependent pool node to only newly completed records. A zero-record replay
- * executes no pool CTA. Native pooling retains the M=1 channel fold, norm,
- * RoPE and packing sequence. The parent owns durable prefix publication.
- */
-void runCUDADeepSeekV4VerifierCompressor(const DeepSeekV4CUDAVerifierCompressor &args, void *exactStream);
 } // namespace llaminar2::deepseek4

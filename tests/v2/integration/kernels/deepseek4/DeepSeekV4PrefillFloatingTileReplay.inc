@@ -5,20 +5,38 @@
 #include "DeepSeekV4PrefillFloatingTileReplay.h"
 #include <limits>
 
-/** @test Every native floating encoding keeps original bytes across row, column and K tails and reused scratch. */
+/** @test Every native floating encoding and delivery form keeps original bytes across row, column and K tails and reused scratch. */
 TEST_F(DeepSeekV4CUDAKernels, ResidentPrefillFloatingTileReplay)
 {
     namespace backend = llaminar2::test;
     using Encoding = backend::PrefillFloatingTileEncoding;
+    using Form = backend::PrefillFloatingTileForm;
     int ordinal = -1;
     CUDA_OK(cudaGetDevice(&ordinal));
     // Fewer than 32 rows keeps the independent control on the original one-cell block projection.
-    constexpr unsigned capacity = 21u, maxColumns = 137u, maxReduction = 1024u;
+    constexpr unsigned capacity = 21u, maxColumns = 137u, maxReduction = 16384u;
     constexpr unsigned rowTile = 8u, columnTile = 8u;
     struct Shape { unsigned columns, reduction; };
     // Column tails 1 and 5 of 8, a single column tile narrower than a warp set, K below one
     // lane set, K with a two-term second step, an unaligned multi-step K, and aligned K.
-    constexpr Shape shapes[]{{137u, 258u}, {5u, 31u}, {9u, 1000u}, {64u, 1024u}, {8u, 256u}, {17u, 1u}};
+    // The position-major forms additionally see the released FFN HC mixer (N24, K16384),
+    // an odd complete-step count against a two-step lookahead (K768) and N below one
+    // tree round of a pass (N3, K513). Live rows 1-4 skip the second four-row pass.
+    constexpr Shape shapes[]{{137u, 258u}, {5u, 31u}, {9u, 1000u}, {64u, 1024u}, {8u, 256u}, {17u, 1u},
+        {24u, 16384u}, {24u, 768u}, {3u, 513u}};
+    struct Case { Encoding encoding; Form form; };
+    constexpr Case cases[]{{Encoding::FP32, Form::WarpColumn}, {Encoding::FP16, Form::WarpColumn},
+        {Encoding::BF16, Form::WarpColumn}, {Encoding::FP32, Form::PositionMajor8x2},
+        {Encoding::FP32, Form::PositionMajor8x1}, {Encoding::FP32, Form::PositionMajor4x2}};
+    const auto formName = [](Form form) {
+        switch (form)
+        {
+            case Form::PositionMajor8x2: return "position-major 8x2";
+            case Form::PositionMajor8x1: return "position-major 8x1";
+            case Form::PositionMajor4x2: return "position-major 4x2";
+            default: return "warp-column";
+        }
+    };
     DeviceBuffer<float> input(capacity * maxReduction), output(capacity * maxColumns + 2u);
     DeviceBuffer<float> weights32(maxColumns * maxReduction);
     DeviceBuffer<std::uint16_t> weights16(maxColumns * maxReduction);
@@ -26,9 +44,10 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentPrefillFloatingTileReplay)
     const std::vector<float> poison(output.count, -1503.125f);
     const auto bits = [](float value) { std::uint32_t word; std::memcpy(&word, &value, sizeof(word)); return word; };
     unsigned frame = 0u;
-    for (const auto encoding : {Encoding::FP32, Encoding::FP16, Encoding::BF16})
+    for (const auto [encoding, form] : cases)
     {
         SCOPED_TRACE(encoding == Encoding::FP32 ? "FP32" : encoding == Encoding::FP16 ? "FP16" : "BF16");
+        SCOPED_TRACE(formName(form));
         for (const auto [columns, reduction] : shapes)
         {
             SCOPED_TRACE(columns);
@@ -50,7 +69,7 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentPrefillFloatingTileReplay)
                 weights = weights16.data;
             }
             const backend::PrefillFloatingTileReplayBinding live{input.data, weights, output.data + 1,
-                counts.data, counts.data + 1, counts.data + 2, capacity, columns, reduction, encoding};
+                counts.data, counts.data + 1, counts.data + 2, capacity, columns, reduction, encoding, form};
             llaminar2::CUDAGraphCapture graph(stream_, ordinal);
             ASSERT_TRUE(graph.beginCapture());
             const auto recording = backend::recordResidentPrefillFloatingTileReplay(stream_, live);
@@ -102,6 +121,33 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentPrefillFloatingTileReplay)
                 for (std::size_t i = 1u; i < suffix; ++i)
                     ASSERT_FALSE(std::isnan(actual[i])) << "inactive input reached output " << i - 1u;
             }
+        }
+    }
+    // Signed-zero witness: every chain starts at +0, so FFMA(-0, +1, +0) = +0 and every
+    // published cell is +0. A first term folded into a multiply would publish -0.
+    {
+        constexpr unsigned columns = 8u, reduction = 768u, rows = 8u;
+        constexpr unsigned guard = 0x7b83a291u;
+        upload(weights32, std::vector<float>(static_cast<std::size_t>(columns) * reduction, 1.0f));
+        for (const auto form : {Form::WarpColumn, Form::PositionMajor8x2, Form::PositionMajor8x1, Form::PositionMajor4x2})
+        {
+            SCOPED_TRACE(formName(form));
+            const backend::PrefillFloatingTileReplayBinding live{input.data, weights32.data, output.data + 1,
+                counts.data, counts.data + 1, counts.data + 2, capacity, columns, reduction, Encoding::FP32, form};
+            llaminar2::CUDAGraphCapture graph(stream_, ordinal);
+            ASSERT_TRUE(graph.beginCapture());
+            const auto recording = backend::recordResidentPrefillFloatingTileReplay(stream_, live);
+            ASSERT_TRUE(graph.endCapture());
+            CUDA_OK(recording);
+            ASSERT_TRUE(graph.instantiate());
+            upload(input, std::vector<float>(static_cast<std::size_t>(capacity) * reduction, -0.0f));
+            upload(output, poison);
+            upload(counts, std::vector<unsigned>{rows, 0u, 0u, guard, guard});
+            ASSERT_TRUE(graph.launch());
+            const auto actual = download(output);
+            for (std::size_t i = 1u; i <= static_cast<std::size_t>(rows) * columns; ++i)
+                ASSERT_EQ(bits(actual[i]), 0u) << "cell " << i - 1u;
+            EXPECT_EQ(actual[1u + rows * columns], poison.front());
         }
     }
 }

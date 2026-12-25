@@ -665,6 +665,14 @@ namespace llaminar2
             !verify_sidecar_preserves_main_state &&
             !verify_commit_replay_check);
 
+        const bool use_cpu_terminal_hidden_only_verifier_checkpoint =
+            !use_device_publication_without_rollback_checkpoint &&
+            use_grouped_outcome_host_publication_verifier &&
+            !runner_->primaryDeviceId().is_gpu() &&
+            runner_->supportsMTPSidecarPreservesMainState() &&
+            !verify_sidecar_preserves_main_state &&
+            !verify_commit_replay_check;
+
         if (use_device_publication_without_rollback_checkpoint)
         {
             std::string position_error;
@@ -686,6 +694,61 @@ namespace llaminar2
                 "decode",
                 {},
                 {{"verifier_path", "grouped_decode_equivalent_outcome"}});
+        }
+        else if (use_cpu_terminal_hidden_only_verifier_checkpoint)
+        {
+            /*
+             * CPU grouped-outcome host publication proves that sidecar drafting
+             * preserves main state and publishes accepted KV/GDN state directly
+             * from verifier slots without ever restoring hybrid rollback state.
+             * Capture only cursor metadata, headroom validation, and the 8 KB
+             * terminal hidden row required for shifted MTP0 catchup.
+             */
+            {
+                PerfStatsCollector::ScopedTimer timer(
+                    "mtp",
+                    "capture_live_prefix_state",
+                    "decode");
+                if (!runner_->ensureMTPCheckpointTerminalHidden())
+                {
+                    PerfStatsCollector::addCounter(
+                        "mtp",
+                        "capture_live_prefix_terminal_hidden_failures",
+                        1.0,
+                        "decode");
+                    return fail_without_checkpoint(
+                        "MTP decode could not materialize terminal hidden for CPU checkpoint");
+                }
+                std::string position_error;
+                auto capture_request =
+                    current_checkpoint_capture_request(
+                        speculative_draft_count,
+                        (!use_ready_logits && !use_pending_condition_row) ? 1 : 0,
+                        "cpu terminal-hidden-only checkpoint capture",
+                        &position_error);
+                if (!capture_request)
+                    return fail_without_checkpoint(position_error);
+                capture_request->payload_policy =
+                    PrefixCheckpointPayloadPolicy::TerminalHiddenOnly;
+                verifier_base_checkpoint =
+                    runner_->captureLivePrefixCheckpoint(*capture_request);
+            }
+            if (!verifier_base_checkpoint.valid)
+            {
+                PerfStatsCollector::addCounter(
+                    "mtp",
+                    "capture_live_prefix_state_failures",
+                    1.0,
+                    "decode");
+                return fail_without_checkpoint(
+                    "MTP decode could not capture CPU terminal-hidden-only live prefix state");
+            }
+            transaction_base_cached_tokens = verifier_base_checkpoint.cached_tokens;
+            PerfStatsCollector::addCounter(
+                "mtp",
+                "live_prefix_checkpoint_terminal_hidden_only",
+                1.0,
+                "decode");
         }
         else
         {
@@ -980,6 +1043,19 @@ namespace llaminar2
                 const int32_t token = tokens[i];
                 sampler_.record_token(token);
                 result.tokens.push_back(token);
+            }
+            if (runner_ && !runner_->primaryDeviceId().is_gpu() &&
+                static_cast<size_t>(emitted_token_start_index) < tokens.size())
+            {
+                const std::span<const int32_t> newly_emitted(
+                    tokens.data() + static_cast<size_t>(emitted_token_start_index),
+                    tokens.size() - static_cast<size_t>(emitted_token_start_index));
+                cpu_mtp_prompt_suffix_controller_.appendCommittedTokens(newly_emitted);
+                PerfStatsCollector::addCounter(
+                    "mtp",
+                    "prompt_suffix_committed_tokens_ingested",
+                    static_cast<double>(newly_emitted.size()),
+                    "decode");
             }
             last_token_ = tokens.back();
             result.is_complete = result.is_complete || is_complete;
@@ -1432,7 +1508,7 @@ namespace llaminar2
                         "MTP decode could not materialize verifier base terminal hidden");
                 }
                 std::string position_error;
-                const auto capture_request =
+                auto capture_request =
                     current_checkpoint_capture_request(
                         speculative_draft_count,
                         /*preceding_condition_rows=*/0,
@@ -1440,6 +1516,11 @@ namespace llaminar2
                         &position_error);
                 if (!capture_request)
                     return fail_after_checkpoint(position_error);
+                if (use_cpu_terminal_hidden_only_verifier_checkpoint)
+                {
+                    capture_request->payload_policy =
+                        PrefixCheckpointPayloadPolicy::TerminalHiddenOnly;
+                }
                 verifier_base_checkpoint =
                     runner_->captureLivePrefixCheckpoint(*capture_request);
             }
@@ -1878,6 +1959,17 @@ namespace llaminar2
                                 static_cast<size_t>(vocab),
                                 active_sampling_params_);
                         }
+                    }
+                    if (!runner_->primaryDeviceId().is_gpu() &&
+                        mtpRankRequiresModelCollectives(mtpRankParticipation()))
+                    {
+                        int32_t coordinated_first =
+                            mpi_ctx_->rank() == mpi_coordinated_root_rank_
+                                ? first_token
+                                : 0;
+                        mpi_ctx_->broadcast_int32(
+                            &coordinated_first, 1, mpi_coordinated_root_rank_);
+                        first_token = coordinated_first;
                     }
                     PerfStatsCollector::addCounter("mtp", "first_token_stochastic_samples", 1.0, "decode");
                 }
@@ -2795,6 +2887,8 @@ namespace llaminar2
             }
             if (token >= 0)
             {
+                if (!runner_->primaryDeviceId().is_gpu())
+                    last_host_draft_confidence_q = runner_->lastMTPDraftConfidenceQ();
                 PerfStatsCollector::addCounter("mtp", "mtp_token_device_samples", 1.0, "decode");
                 return token;
             }
@@ -2932,7 +3026,220 @@ namespace llaminar2
             mtp.depth_policy.use_generated_policy;
         if (cpu_mtp2_capture_confidence)
             mtp_depth_controller_->beginDraftTransaction();
-        for (int draft_idx = 0; draft_idx < speculative_draft_count; ++draft_idx)
+
+        // CPU Prompt-Suffix Automaton (Track 77C / H-14, exact GPU parity):
+        // Probe the request-owned committed SAM before issuing neural sidecar
+        // draft hops. On a profitable `E'/T' > E/T` burst, broadcast the exact
+        // proposals across CPU MPI TP ranks in one compact message and skip all
+        // neural sidecar hops; target verification and shifted-KV catchup then
+        // maintain 0-ULP serial parity and exact shifted-KV coherence.
+        const bool cpu_prompt_suffix_env_enabled = []() noexcept -> bool
+        {
+            const char *env = DebugEnv::envValue("LLAMINAR_MTP_PROMPT_SUFFIX");
+            if (!env || env[0] == '\0')
+                return true;
+            return !DebugEnv::isFalseyEnvValue(env);
+        }();
+        const bool cpu_prompt_suffix_eligible =
+            !runner_->primaryDeviceId().is_gpu() &&
+            cpu_prompt_suffix_env_enabled &&
+            speculative_draft_count > 0 &&
+            first_token >= 0 &&
+            !verify_sidecar_preserves_main_state;
+        const bool coordinate_cpu_mtp_mpi_scalars_early =
+            !runner_->primaryDeviceId().is_gpu() &&
+            mtpRankRequiresModelCollectives(mtpRankParticipation());
+
+        const auto cpu_prompt_suffix_costs = [&]() -> std::pair<double, double>
+        {
+            if (mtp_depth_controller_ && mtp_depth_controller_->mtp2Policy().valid &&
+                mtp_depth_controller_->mtp2Policy().ledger.valid())
+            {
+                const auto &led = mtp_depth_controller_->mtp2Policy().ledger;
+                const double v_ms = static_cast<double>(led.transactionTimeUs(0u)) * 1e-3;
+                const double cn_ms = static_cast<double>(led.draft_hop_us) * 1e-3;
+                if (v_ms > 0.0 && cn_ms > 0.0)
+                    return {v_ms, cn_ms};
+            }
+            return {24.0, 1.5};
+        };
+        const auto cpu_prompt_suffix_verifier_ms =
+            [&](uint32_t burst_len) -> double
+        {
+            if (mtp_depth_controller_ && mtp_depth_controller_->mtp2Policy().valid &&
+                mtp_depth_controller_->mtp2Policy().ledger.valid())
+            {
+                const auto &led = mtp_depth_controller_->mtp2Policy().ledger;
+                const double total_us = static_cast<double>(led.transactionTimeUs(burst_len));
+                const double draft_us = static_cast<double>(burst_len) * static_cast<double>(led.draft_hop_us);
+                const double ver_ms = (total_us - draft_us) * 1e-3;
+                if (ver_ms > 0.01)
+                    return ver_ms;
+            }
+            return cpu_prompt_suffix_costs().first;
+        };
+        const auto cpu_prompt_suffix_baseline_neural_ms =
+            [&](int depth_cap) -> double
+        {
+            const double d_eff =
+                (mtp.depth_policy.mode == MTPDepthPolicyMode::Fixed)
+                    ? static_cast<double>(std::max(1, depth_cap))
+                    : std::clamp(cpu_mtp_prompt_suffix_controller_.emaNeuralDepth(),
+                                 1.0,
+                                 static_cast<double>(std::max(1, depth_cap)));
+            if (mtp_depth_controller_ && mtp_depth_controller_->mtp2Policy().valid &&
+                mtp_depth_controller_->mtp2Policy().ledger.valid())
+            {
+                const auto &led = mtp_depth_controller_->mtp2Policy().ledger;
+                const uint32_t d_u = static_cast<uint32_t>(std::lround(d_eff));
+                const double tx_ms = static_cast<double>(led.transactionTimeUs(d_u)) * 1e-3;
+                if (tx_ms > 0.01)
+                    return tx_ms;
+            }
+            const auto [v_ms, cn_ms] = cpu_prompt_suffix_costs();
+            return v_ms + d_eff * cn_ms;
+        };
+
+        bool used_prompt_suffix_burst = false;
+        uint32_t prompt_suffix_burst_len = 0u;
+        double prompt_suffix_verifier_ms_for_tx = 0.0;
+        double prompt_suffix_baseline_ms_for_tx = 0.0;
+        if (cpu_prompt_suffix_eligible)
+        {
+            const bool is_root_or_local =
+                !coordinate_cpu_mtp_mpi_scalars_early ||
+                mpi_ctx_->rank() == mpi_coordinated_root_rank_;
+            CPUMTPPromptSuffixProbeResult suffix_probe{};
+            if (is_root_or_local)
+            {
+                const auto [v_ms, cn_ms] = cpu_prompt_suffix_costs();
+                prompt_suffix_baseline_ms_for_tx =
+                    cpu_prompt_suffix_baseline_neural_ms(speculative_draft_count);
+                const int32_t provisional_prefix =
+                    first_token_is_already_emitted_condition
+                        ? kMTPPromptSuffixInvalidToken
+                        : first_token;
+                auto verifier_cb = [](uint32_t k, const void *ctx) -> double
+                {
+                    return (*static_cast<const decltype(cpu_prompt_suffix_verifier_ms) *>(ctx))(k);
+                };
+                suffix_probe = cpu_mtp_prompt_suffix_controller_.probeNextTransaction(
+                    speculative_draft_count,
+                    provisional_prefix,
+                    v_ms,
+                    cn_ms,
+                    prompt_suffix_baseline_ms_for_tx,
+                    verifier_cb,
+                    &cpu_prompt_suffix_verifier_ms);
+                PerfStatsCollector::addCounter(
+                    "mtp",
+                    "prompt_suffix_probes",
+                    1.0,
+                    "decode");
+                if (suffix_probe.gate_suppressed)
+                {
+                    PerfStatsCollector::addCounter(
+                        "mtp",
+                        "prompt_suffix_suppressed_transactions",
+                        1.0,
+                        "decode");
+                }
+                else if (suffix_probe.declined_short_burst)
+                {
+                    PerfStatsCollector::addCounter(
+                        "mtp",
+                        "prompt_suffix_short_burst_declines",
+                        1.0,
+                        "decode",
+                        {},
+                        {{"matched_burst_len",
+                          std::to_string(suffix_probe.matched_burst_len)}});
+                }
+            }
+
+            if (coordinate_cpu_mtp_mpi_scalars_early)
+            {
+                std::array<int32_t, 2 + kCPUMTPPromptSuffixMaxDraftSlots> wire{};
+                if (is_root_or_local)
+                {
+                    wire[0] = suffix_probe.use_suffix ? 1 : 0;
+                    wire[1] = static_cast<int32_t>(suffix_probe.emitted_burst_len);
+                    for (uint32_t i = 0u; i < suffix_probe.emitted_burst_len; ++i)
+                        wire[2u + i] = suffix_probe.tokens[i];
+                }
+                mpi_ctx_->broadcast_int32(
+                    wire.data(),
+                    static_cast<int>(wire.size()),
+                    mpi_coordinated_root_rank_);
+                used_prompt_suffix_burst = (wire[0] != 0 && wire[1] > 0);
+                prompt_suffix_burst_len = used_prompt_suffix_burst
+                    ? std::min<uint32_t>(
+                          static_cast<uint32_t>(wire[1]),
+                          static_cast<uint32_t>(speculative_draft_count))
+                    : 0u;
+                for (uint32_t i = 0u; i < prompt_suffix_burst_len; ++i)
+                    suffix_probe.tokens[i] = wire[2u + i];
+            }
+            else
+            {
+                used_prompt_suffix_burst =
+                    suffix_probe.use_suffix && suffix_probe.emitted_burst_len > 0u;
+                prompt_suffix_burst_len =
+                    used_prompt_suffix_burst ? suffix_probe.emitted_burst_len : 0u;
+            }
+
+            if (used_prompt_suffix_burst)
+            {
+                prompt_suffix_verifier_ms_for_tx =
+                    cpu_prompt_suffix_verifier_ms(prompt_suffix_burst_len);
+                for (uint32_t i = 0u; i < prompt_suffix_burst_len; ++i)
+                {
+                    const int32_t tok = suffix_probe.tokens[i];
+                    draft_tokens.push_back(tok);
+                    if (stochastic_verify || use_sampling_penalties)
+                    {
+                        draft_sampler.record_token(tok);
+                    }
+                    if (stochastic_verify && !stochastic_device_verify &&
+                        i < host_mtp_draft_distributions.size())
+                    {
+                        // Exact one-hot proposal distribution (q(tok)=1), matching GPU
+                        // stochastic prompt-suffix rejection parity.
+                        host_mtp_draft_distributions[i] = {
+                            SamplingDistributionEntry{.token_id = tok, .probability = 1.0f}};
+                    }
+                }
+                mtp_stats_.draft_steps += static_cast<uint64_t>(prompt_suffix_burst_len);
+                PerfStatsCollector::addCounter(
+                    "mtp",
+                    "draft_steps",
+                    static_cast<double>(prompt_suffix_burst_len),
+                    "decode");
+                PerfStatsCollector::addCounter(
+                    "mtp",
+                    "prompt_suffix_burst_hits",
+                    1.0,
+                    "decode",
+                    {},
+                    {{"burst_len", std::to_string(prompt_suffix_burst_len)},
+                     {"skipped_neural_hops", std::to_string(prompt_suffix_burst_len)}});
+                PerfStatsCollector::addCounter(
+                    "mtp",
+                    "prompt_suffix_proposed_tokens",
+                    static_cast<double>(prompt_suffix_burst_len),
+                    "decode");
+            }
+            else
+            {
+                PerfStatsCollector::addCounter(
+                    "mtp",
+                    "prompt_suffix_neural_fallback_transactions",
+                    1.0,
+                    "decode");
+            }
+        }
+
+        for (int draft_idx = 0; !used_prompt_suffix_burst && draft_idx < speculative_draft_count; ++draft_idx)
         {
             bool sidecar_ok = false;
             bool used_prelaunched_first_sidecar = false;
@@ -3339,6 +3646,42 @@ namespace llaminar2
                 }
                 PerfStatsCollector::addCounter("mtp", "mtp_token_device_samples", 1.0, "decode");
             }
+            const bool coordinate_cpu_mtp_mpi_scalars =
+                !runner_->primaryDeviceId().is_gpu() &&
+                mtpRankRequiresModelCollectives(mtpRankParticipation());
+            bool should_continue = true;
+            if (coordinate_cpu_mtp_mpi_scalars)
+            {
+                const bool is_root = (mpi_ctx_->rank() == mpi_coordinated_root_rank_);
+                if (is_root && cpu_mtp2_capture_confidence)
+                {
+                    should_continue = mtp_depth_controller_->afterDraftHop(
+                        draft_idx, last_host_draft_confidence_q);
+                }
+                // Coordinate root-sampled draft token, logit-margin confidence,
+                // and per-hop stopping flag in a single compact MPI broadcast so
+                // every CPU rank executes the exact same sidecar chain and depth.
+                int32_t hop_payload[3] = {
+                    is_root ? mtp_token : 0,
+                    is_root ? mtp2::floatToWord(last_host_draft_confidence_q) : 0,
+                    is_root ? (should_continue ? 1 : 0) : 0,
+                };
+                mpi_ctx_->broadcast_int32(
+                    hop_payload, 3, mpi_coordinated_root_rank_);
+                mtp_token = hop_payload[0];
+                last_host_draft_confidence_q = mtp2::wordToFloat(hop_payload[1]);
+                if (!is_root && cpu_mtp2_capture_confidence)
+                {
+                    (void)mtp_depth_controller_->afterDraftHop(
+                        draft_idx, last_host_draft_confidence_q);
+                }
+                should_continue = (hop_payload[2] != 0);
+            }
+            else if (cpu_mtp2_capture_confidence)
+            {
+                should_continue = mtp_depth_controller_->afterDraftHop(
+                    draft_idx, last_host_draft_confidence_q);
+            }
             draft_tokens.push_back(mtp_token);
             if ((stochastic_verify || use_sampling_penalties) &&
                 mtp_token != kDeferredMTPDraftTokenShadow)
@@ -3348,13 +3691,8 @@ namespace llaminar2
 
             ++mtp_stats_.draft_steps;
             PerfStatsCollector::addCounter("mtp", "draft_steps", 1.0, "decode");
-            if (cpu_mtp2_capture_confidence)
-            {
-                const bool should_continue = mtp_depth_controller_->afterDraftHop(
-                    draft_idx, last_host_draft_confidence_q);
-                if (cpu_mtp2_per_hop_stopping && !should_continue)
-                    break;
-            }
+            if (cpu_mtp2_per_hop_stopping && !should_continue)
+                break;
         }
         const int executed_host_speculative_draft_count =
             std::max(0, static_cast<int>(draft_tokens.size()) - 1);
@@ -3371,7 +3709,17 @@ namespace llaminar2
         const bool can_skip_sidecar_flush_before_verifier =
             runner_->primaryDeviceId().is_gpu() &&
             use_device_resident_sidecar_stream_handoff;
-        if (can_skip_sidecar_flush_before_verifier)
+        if (used_prompt_suffix_burst)
+        {
+            PerfStatsCollector::addCounter(
+                "mtp",
+                "sidecar_final_flush_skipped_prompt_suffix",
+                1.0,
+                "decode",
+                {},
+                {{"burst_len", std::to_string(prompt_suffix_burst_len)}});
+        }
+        else if (can_skip_sidecar_flush_before_verifier)
         {
             PerfStatsCollector::addCounter(
                 "mtp",
@@ -3691,6 +4039,7 @@ namespace llaminar2
              * token, not yet a condition-token state boundary.
              */
             const bool first_shifted_row_available_from_sidecar =
+                !used_prompt_suffix_burst &&
                 sidecar_preserves_main_state &&
                 runner_->supportsMTPShiftedRowReuseFromSidecar() &&
                 !first_token_is_stop;
@@ -3831,9 +4180,13 @@ namespace llaminar2
                 // The verifier forward still consumes every draft token so KV,
                 // GDN, and MoE state publication can see the full sequence.
                 // Row-indexed logits only shrink the LM-head projection rows.
+                auto active_verifier_input_plan = verifier_input_plan;
+                active_verifier_input_plan.cpu_greedy_compact_shard_argmax =
+                    !runner_->primaryDeviceId().is_gpu() && !stochastic_verify && !use_sampling_penalties &&
+                    verifier_row_count >= 2 && verifier_row_count <= 16;
                 ScopedMTPSpecVerifierInputPlan verifier_plan_scope(
                     runner_.get(),
-                    verifier_input_plan);
+                    active_verifier_input_plan);
                 if (!verifier_plan_scope.installed())
                 {
                     return fail_after_checkpoint(
@@ -4046,6 +4399,22 @@ namespace llaminar2
                             std::string("All-position stochastic MTP verifier row failed: ") +
                             row_result.error);
                     }
+                    if (!runner_->primaryDeviceId().is_gpu() &&
+                        mtpRankRequiresModelCollectives(mtpRankParticipation()))
+                    {
+                        int32_t ver_payload[2] = {
+                            mpi_ctx_->rank() == mpi_coordinated_root_rank_
+                                ? (row_result.accepted ? 1 : 0)
+                                : 0,
+                            mpi_ctx_->rank() == mpi_coordinated_root_rank_
+                                ? row_result.token
+                                : 0,
+                        };
+                        mpi_ctx_->broadcast_int32(
+                            ver_payload, 2, mpi_coordinated_root_rank_);
+                        row_result.accepted = (ver_payload[0] != 0);
+                        row_result.token = ver_payload[1];
+                    }
 
                     ++mtp_stats_.stochastic_accept_tests;
                     PerfStatsCollector::addCounterWithSequence(
@@ -4154,13 +4523,24 @@ namespace llaminar2
                         return fail_after_checkpoint(
                             "All-position stochastic MTP bonus distribution build failed");
                     }
-                    const int32_t ready_token =
+                    int32_t ready_token =
                         sampleMTPDistributionWithThreshold(
                             host_target_distribution,
                             sample_threshold_for_position(
                                 sampler_,
                                 transaction_base_cached_tokens +
                                     static_cast<int>(draft_tokens.size())));
+                    if (!runner_->primaryDeviceId().is_gpu() &&
+                        mtpRankRequiresModelCollectives(mtpRankParticipation()))
+                    {
+                        int32_t coordinated_bonus =
+                            mpi_ctx_->rank() == mpi_coordinated_root_rank_
+                                ? ready_token
+                                : 0;
+                        mpi_ctx_->broadcast_int32(
+                            &coordinated_bonus, 1, mpi_coordinated_root_rank_);
+                        ready_token = coordinated_bonus;
+                    }
                     if (ready_token < 0)
                     {
                         return fail_after_checkpoint(
@@ -4237,6 +4617,58 @@ namespace llaminar2
             int shifted_publication_commit_count = 0;
             bool first_shifted_row_available_for_publication =
                 first_shifted_row_available_from_sidecar;
+            bool committed_batched_checkpoint_and_prefix_rows = false;
+            if (!first_shifted_row_available_for_publication &&
+                !first_token_is_stop &&
+                accepted_state_count > 1 &&
+                !runner_->primaryDeviceId().is_gpu())
+            {
+                if (accepted_state_count >
+                    static_cast<int>(catchup.accepted_tokens.size()))
+                {
+                    return fail_after_checkpoint(
+                        "All-position MTP verifier accepted-state publication exceeds committed outputs");
+                }
+                bool batched_shifted_commit_ok = false;
+                {
+                    PerfStatsCollector::ScopedTimer timer(
+                        "mtp",
+                        "all_position_batched_shifted_commit",
+                        "decode");
+                    /*
+                     * On CPU, row 0 (from verifier-base checkpoint terminal
+                     * hidden) and rows 1..accepted_state_count-1 (from verifier
+                     * forward hidden rows 0..accepted_state_count-2) are
+                     * independent KV-only depth-0 rows. Executing them in one
+                     * multi-row sidecar call halves weight reads, OpenMP
+                     * barriers, and TP collectives versus separate row-0 and
+                     * suffix commits.
+                     */
+                    batched_shifted_commit_ok =
+                        runner_->commitMTPShiftedRowsFromCheckpointAndPartialForward(
+                            verifier_base_checkpoint,
+                            catchup.accepted_tokens.data(),
+                            accepted_state_count,
+                            catchup.main_forward_token_count,
+                            /*allow_speculative_discard=*/true,
+                            static_cast<int>(verifier_base_checkpoint.cached_tokens));
+                }
+                if (!batched_shifted_commit_ok)
+                {
+                    return fail_after_checkpoint(
+                        "All-position MTP verifier batched checkpoint+prefix shifted-cache commit failed");
+                }
+                first_shifted_row_available_for_publication = true;
+                committed_batched_checkpoint_and_prefix_rows = true;
+                shifted_publication_commit_count += accepted_state_count;
+                PerfStatsCollector::addCounter(
+                    "mtp",
+                    "all_position_batched_shifted_commits",
+                    static_cast<double>(accepted_state_count),
+                    "decode",
+                    {},
+                    {{"source", "checkpoint_and_partial_forward"}});
+            }
             if (!first_shifted_row_available_for_publication &&
                 !first_token_is_stop &&
                 accepted_state_count > 0)
@@ -4290,7 +4722,8 @@ namespace llaminar2
             mutable_step.reuse_initial_mtp_shifted_kv_row =
                 first_shifted_row_available_for_publication;
             const MTPSpecStepPlan &step = mutable_step;
-            if (!first_token_is_stop &&
+            if (!committed_batched_checkpoint_and_prefix_rows &&
+                !first_token_is_stop &&
                 accepted_state_count > 1)
             {
                 if (accepted_state_count >
@@ -4698,6 +5131,38 @@ namespace llaminar2
             recordMTPDepthObservation(
                 requested_speculative_draft_count, executed_host_speculative_draft_count, accepted_speculative_prefix,
                 draft_count_budget_limited, /*rollback=*/false, publication);
+            if (cpu_prompt_suffix_eligible &&
+                (!coordinate_cpu_mtp_mpi_scalars_early ||
+                 mpi_ctx_->rank() == mpi_coordinated_root_rank_))
+            {
+                cpu_mtp_prompt_suffix_controller_.recordTransactionOutcome(
+                    used_prompt_suffix_burst,
+                    prompt_suffix_burst_len,
+                    executed_host_speculative_draft_count,
+                    static_cast<uint32_t>(std::max(0, accepted_speculative_prefix)),
+                    static_cast<uint32_t>(std::max(0, newly_emitted_token_count)),
+                    prompt_suffix_verifier_ms_for_tx,
+                    prompt_suffix_baseline_ms_for_tx);
+                if (used_prompt_suffix_burst)
+                {
+                    PerfStatsCollector::addCounter(
+                        "mtp",
+                        "prompt_suffix_transactions",
+                        1.0,
+                        "decode",
+                        {},
+                        {{"burst_len", std::to_string(prompt_suffix_burst_len)},
+                         {"accepted_prefix", std::to_string(accepted_speculative_prefix)}});
+                    if (accepted_speculative_prefix > 0)
+                    {
+                        PerfStatsCollector::addCounter(
+                            "mtp",
+                            "prompt_suffix_accepted_tokens",
+                            static_cast<double>(accepted_speculative_prefix),
+                            "decode");
+                    }
+                }
+            }
             PerfStatsCollector::addCounter(
                 "mtp",
                 "output_tokens",

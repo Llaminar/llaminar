@@ -132,27 +132,31 @@ namespace llaminar2
             }
             const auto &g = *profile.flash_next;
             namespace published = qwen4exp::published;
-            if (profile.d_model != published::ComputeWidth || profile.n_layers != published::MainLayers ||
+            const auto *spec = profile.d_model > 0
+                ? published::findByComputeWidth(static_cast<uint32_t>(profile.d_model))
+                : nullptr;
+            if (!spec || profile.n_layers != static_cast<int>(spec->main_layers) ||
                 profile.mtp_layer_count < 0 || profile.mtp_layer_count > 1 ||
-                profile.n_heads != published::QueryHeads || profile.n_kv_heads != published::KVHeads ||
-                profile.head_dim != published::HeadDimension ||
-                g.residual_branches != published::Branches || g.residual_gate_rank != published::GateRank ||
-                g.indexer_query_heads != published::IndexerQueryHeads ||
-                g.indexer_key_heads != published::IndexerKeyHeads ||
-                g.indexer_head_dimension != published::IndexerDimension ||
-                g.compression_ratio != published::CompressionRatio ||
-                g.selected_token_budget != published::SelectedTokenBudget ||
-                g.ple_decoder_layer != published::PLELayer ||
-                g.ple_heads != (published::NgramOrder - 1) * published::HeadsPerOrder ||
-                g.ple_row_elements != published::RowElements ||
-                g.ple_convolution_kernel != published::PLEKernel ||
-                g.ple_convolution_dilation != published::NgramOrder ||
-                g.ple_hash_history_tokens != published::NgramOrder - 1)
+                profile.n_heads != static_cast<int>(spec->query_heads) ||
+                profile.n_kv_heads != static_cast<int>(spec->kv_heads) ||
+                profile.head_dim != static_cast<int>(spec->head_dim) ||
+                g.residual_branches != spec->branches || g.residual_gate_rank != spec->gate_rank ||
+                g.indexer_query_heads != spec->indexer_query_heads ||
+                g.indexer_key_heads != spec->indexer_key_heads ||
+                g.indexer_head_dimension != spec->indexer_dim ||
+                g.compression_ratio != spec->compression_ratio ||
+                g.selected_token_budget != spec->selected_token_budget ||
+                g.ple_decoder_layer != spec->ple_layer ||
+                g.ple_heads != (spec->ngram_order - 1) * spec->heads_per_order ||
+                g.ple_row_elements != spec->ple_row_elements ||
+                g.ple_convolution_kernel != spec->ple_kernel ||
+                g.ple_convolution_dilation != spec->ngram_order ||
+                g.ple_hash_history_tokens != spec->ngram_order - 1)
                 throw std::runtime_error("ModelMemoryProfile qwen4exp geometry differs from published source contract");
             std::vector<uint32_t> expected_sparse;
-            for (uint32_t layer = 0; layer < published::MainLayers + profile.mtp_layer_count; ++layer)
-                if ((layer < published::MainLayers && (layer + 1) % published::AttentionInterval == 0) ||
-                    (layer >= published::MainLayers && profile.flash_next_predictor &&
+            for (uint32_t layer = 0; layer < spec->main_layers + static_cast<uint32_t>(profile.mtp_layer_count); ++layer)
+                if ((layer < spec->main_layers && (layer + 1) % spec->attention_interval == 0) ||
+                    (layer >= spec->main_layers && profile.flash_next_predictor &&
                      profile.flash_next_predictor->attention == Qwen4ExpPredictorAttention::Sparse))
                     expected_sparse.push_back(layer);
             if (g.sparse_decoder_layers != expected_sparse)
@@ -659,8 +663,8 @@ namespace llaminar2
     {
         // A dormant DSpark pair contributes no predictor bytes or execution
         // geometry. Never price an active pair as ordinary target-only work.
-        if (loader.dsparkManifest() && loader.predictorMaterialization() == SharedPredictorMaterialization::Active)
-            throw std::invalid_argument("DeepSeek V4: active DSpark requires paired memory planning; speculative decoding is unimplemented");
+        if (loader.drafterManifest() && loader.predictorMaterialization() == SharedPredictorMaterialization::Active)
+            throw std::invalid_argument("DeepSeek V4: an active drafter requires paired memory planning");
         if (const auto *predictor = loader.ggufPredictorDirectory())
         {
             if (!loader.predictorManifest() && !loader.nemoChonkPredictorManifest())

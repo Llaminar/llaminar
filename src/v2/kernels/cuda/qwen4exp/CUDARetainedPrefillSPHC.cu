@@ -118,6 +118,8 @@ namespace
         if (inv.write_only)
             return reinterpret_cast<const void *>(cudaRetainedPrefillSPHCWriteOnlyKernel);
         const bool fast_q8 =
+            inv.hc_down.encoding == WeightEncoding::NativeQuantised &&
+            inv.hc_up.encoding == WeightEncoding::NativeQuantised &&
             inv.hc_down.quantised.codebook_id == 19u &&
             inv.hc_up.quantised.codebook_id == 19u &&
             (inv.hc_injection.encoding != WeightEncoding::NativeQuantised ||
@@ -125,6 +127,8 @@ namespace
         if (fast_q8)
             return reinterpret_cast<const void *>(detail::cudaRetainedPrefillSPHCKernel<0>);
         const bool fast_iq4nl =
+            inv.hc_down.encoding == WeightEncoding::NativeQuantised &&
+            inv.hc_up.encoding == WeightEncoding::NativeQuantised &&
             inv.hc_down.quantised.codebook_id == 4u &&
             inv.hc_up.quantised.codebook_id == 4u &&
             (inv.hc_injection.encoding != WeightEncoding::NativeQuantised ||
@@ -223,11 +227,17 @@ namespace
         {
             return inv.prev_write_residual && inv.prev_write_block && inv.prev_write_gates && inv.trunk_out;
         }
+        const auto valid_hc_op = [](const retained_prefill::PrefillMatrixOperand &op) noexcept -> bool {
+            if (op.encoding == WeightEncoding::NativeQuantised)
+                return op.quantised.valid();
+            if (retained_prefill::isFloatingWeightEncoding(op.encoding))
+                return op.floating_weights != nullptr;
+            return false;
+        };
         if (inv.low_rank <= 0 || (inv.low_rank & 31) != 0 ||
             !inv.trunk_out || !inv.hc_norm_gain || !inv.local_mixed_out ||
             !inv.hc_raw_down_out || !inv.hc_activated_down_out || !inv.hc_read_logits_out ||
-            inv.hc_down.encoding != WeightEncoding::NativeQuantised ||
-            inv.hc_up.encoding != WeightEncoding::NativeQuantised)
+            !valid_hc_op(inv.hc_down) || !valid_hc_op(inv.hc_up))
             return false;
 
         const std::size_t M = static_cast<std::size_t>(inv.local_row_capacity);
@@ -272,7 +282,14 @@ namespace
         const void *fn = selectSPHCKernelFn(invocation, valid_fn);
         if (!valid_fn || !fn)
             return false;
-        if (!invocation.write_only && fn == detail::getCUDASPHCCompatKernelFn())
+        const auto is_float_or_q8 = [](const retained_prefill::PrefillMatrixOperand &op) noexcept {
+            return op.encoding == WeightEncoding::Absent ||
+                   retained_prefill::isFloatingWeightEncoding(op.encoding) ||
+                   (op.encoding == WeightEncoding::NativeQuantised && op.quantised.codebook_id == 19u);
+        };
+        if (!invocation.write_only && fn == detail::getCUDASPHCCompatKernelFn() &&
+            !(is_float_or_q8(invocation.hc_down) && is_float_or_q8(invocation.hc_up) &&
+              is_float_or_q8(invocation.hc_injection)))
         {
             llaminar2::kernels::warnGeneralCompatDispatch(
                 "CUDARetainedPrefillSPHC",

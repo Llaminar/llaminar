@@ -194,6 +194,9 @@ TEST(PagedKVTierConfig, IneligibleFactsSelectTheRing)
     facts = eligibleServing();
     facts.single_cpu_participant = false;
     EXPECT_TRUE(selectsRing(facts));
+    facts = eligibleServing();
+    facts.drafter = true;
+    EXPECT_TRUE(selectsRing(facts)) << "a DeepSeek-V4 drafter works for one request at a time";
 }
 
 /** @test Several ranks take the pool for what they can do together, and name what they cannot. */

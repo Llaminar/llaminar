@@ -6,8 +6,8 @@
  * is reused only after the ordered layer node has published its final trunk.
  */
 #include "DeepSeekV4DSparkCUDADraftPost.h"
-#include "DeepSeekV4DSparkManifest.h"
-#include "DeepSeekV4DSparkPreparedSidecar.h"
+#include "DeepSeekV4DrafterManifest.h"
+#include "DeepSeekV4PreparedDrafter.h"
 #include "execution/compute_stages/IComputeStage.h"
 #include "interfaces/IWorkspaceConsumer.h"
 #include <algorithm>
@@ -32,7 +32,7 @@ namespace llaminar2::deepseek4
 namespace
 {
 using B = BufferId;
-using S = DSparkStageWeight;
+using S = DrafterStageWeight;
 constexpr auto kDenseCodes = GemmWorkspaceBuffers::QUANT_A;
 constexpr auto kDenseScales = GemmWorkspaceBuffers::SCALES_A_BLOCKWISE;
 
@@ -85,7 +85,7 @@ struct Scratch
 };
 
 /** @return Serial numerical scratch plus the ordinary IMMA directory geometry. */
-Scratch scratchFor(const DeepSeekV4DSparkManifest &m, std::size_t layer)
+Scratch scratchFor(const DeepSeekV4DrafterManifest &m, std::size_t layer)
 {
     require(layer < m.stages(), "foreign draft layer");
     const auto &g = m.block();
@@ -108,7 +108,7 @@ Scratch scratchFor(const DeepSeekV4DSparkManifest &m, std::size_t layer)
 }
 
 /** @return Cold original projection descriptor, preserving its on-device representation. */
-cuda::DecodeProjectionOutput denseProjection(const DeepSeekV4DSparkPreparedSidecar &draft, std::size_t layer,
+cuda::DecodeProjectionOutput denseProjection(const DeepSeekV4PreparedDrafter &draft, std::size_t layer,
     S role, float *output, int n, int k)
 {
     const auto &source = draft.stage(layer, role);
@@ -133,7 +133,7 @@ class DraftPost final : public IComputeStage, public IWorkspaceConsumer
 {
 public:
     /** @brief Pin the prepared sidecar and exact materialized graph roots. */
-    DraftPost(std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner, std::size_t layer,
+    DraftPost(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, std::size_t layer,
         std::array<Root, kActivations.size()> a, std::array<TensorBase *, kRawRoles.size()> w)
         : IComputeStage(owner->device()), owner_(std::move(owner)), layer_(layer), a_(std::move(a)), w_(w),
           scratch_(scratchFor(owner_->manifest(), layer)), storage_(device(), roots()) {}
@@ -227,7 +227,7 @@ private:
         leases_.push_back(std::move(region));
         return {data, n};
     }
-    const std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner_;
+    const std::shared_ptr<const DeepSeekV4PreparedDrafter> owner_;
     const std::size_t layer_;
     const std::array<Root, kActivations.size()> a_;
     const std::array<TensorBase *, kRawRoles.size()> w_;
@@ -313,7 +313,7 @@ bool DraftPost::prepareGraphLaunch(IDeviceContext *ctx, void *stream)
 #endif
 } // namespace
 
-std::array<GraphArenaStorageEntry, 9> DSparkCUDADraftPost::declareActivations(const DeepSeekV4DSparkManifest &m, DeviceId device)
+std::array<GraphArenaStorageEntry, 9> DSparkCUDADraftPost::declareActivations(const DeepSeekV4DrafterManifest &m, DeviceId device)
 {
     require(device.is_cuda() && device.is_valid(), "activation declaration needs an admitted CUDA participant");
     const auto &g = m.block();
@@ -328,7 +328,7 @@ std::array<GraphArenaStorageEntry, 9> DSparkCUDADraftPost::declareActivations(co
         root(B::DSPARK_SHARED_GATE, g.sharedWidth), root(B::DSPARK_SHARED_UP, g.sharedWidth)};
 }
 
-WorkspaceRequirements DSparkCUDADraftPost::quoteWorkspace(const DeepSeekV4DSparkManifest &m, std::size_t layer)
+WorkspaceRequirements DSparkCUDADraftPost::quoteWorkspace(const DeepSeekV4DrafterManifest &m, std::size_t layer)
 {
 #ifdef HAVE_CUDA
     return scratchFor(m, layer).quote(layer);
@@ -338,7 +338,7 @@ WorkspaceRequirements DSparkCUDADraftPost::quoteWorkspace(const DeepSeekV4DSpark
 #endif
 }
 
-std::unique_ptr<IComputeStage> DSparkCUDADraftPost::makeStage(std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner,
+std::unique_ptr<IComputeStage> DSparkCUDADraftPost::makeStage(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
     BufferArena &arena, std::size_t layer)
 {
 #ifdef HAVE_CUDA

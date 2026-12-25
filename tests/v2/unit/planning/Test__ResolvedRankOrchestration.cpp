@@ -593,13 +593,17 @@ TEST(ResolvedRankOrchestration, MixedExpertTiersShareExactNativeDownGeometry)
                 EXPECT_NE(cpu_intervals, MoEExpertShardCohort::gpuIntervals(layer, degree, tensor.layer_index, 128));
         }
 
-        // The predictor's original format must participate in the same proof.
-        // 320-channel fragments cannot retain complete Q4_K source blocks.
+        // The predictor's original format participates in the same proof:
+        // Q4_K requires full source width K % 256 == 0 (degree % 4 == 0 gives
+        // K = 1280 or 2560 -> BalancedNativeK32 with 320-col fragments;
+        // degree = 2 has K = 640, not divisible by 256 -> Coarse128).
         model.tensors.back().quant_type = "Q4_K";
+        EXPECT_EQ(selectGPUExpertIntermediateTiling(plan, model),
+                  (degree % 4 == 0) ? GPUExpertIntermediateTiling::BalancedNativeK32
+                                    : GPUExpertIntermediateTiling::Coarse128);
+        model.tensors.back().quant_type = "Q8_0";
         const auto expected = qfnGPUExpertPreferredIntermediateGrain(128) == 32
             ? GPUExpertIntermediateTiling::BalancedNativeK32 : GPUExpertIntermediateTiling::Coarse128;
-        EXPECT_EQ(selectGPUExpertIntermediateTiling(plan, model), expected);
-        model.tensors.back().quant_type = "Q8_0";
         plan.domains.back().participants.pop_back();
         EXPECT_EQ(selectGPUExpertIntermediateTiling(plan, model), expected);
     }

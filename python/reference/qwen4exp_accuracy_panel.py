@@ -154,13 +154,17 @@ def original_source(model, tokenizer_path, shared_predictor=None):
         stat = _file_identity(path)
         shards.append(dict(name=Path(path).name, path=stat['path'], bytes=stat['bytes'],
                            object_identity=json.dumps(stat, sort_keys=True, separators=(',', ':'))))
-    source = dict(architecture='qwen4exp', main_layers=48, expert_count=512,
+    main_layers = int(getattr(model, 'main_layers', 48))
+    expert_count = int(getattr(model, 'expert_count', 512))
+    width = int(getattr(model, 'width', 2560))
+    branches = int(getattr(model, 'branches', 4))
+    source = dict(architecture='qwen4exp', main_layers=main_layers, expert_count=expert_count,
                 vocabulary=vocabulary, reference_arithmetic='cpu_fp32',
                 reference_execution='incremental_cached', shards=shards,
                 tokenizer_revision=CHECKPOINT_REVISION, tokenizer_path=str(tokenizer_path) if tokenizer_path else None,
                 checkpoint_revision=CHECKPOINT_REVISION, transformers_revision=TRANSFORMERS_REVISION,
                 converter_revision=CONVERTER_REVISION, gdn_output_gate='sigmoid',
-                residual_width=10240, terminal_head_width=2560)
+                residual_width=width * branches, terminal_head_width=width)
     if shared_predictor is not None:
         stat = _file_identity(shared_predictor)
         source['shared_predictor'] = dict(

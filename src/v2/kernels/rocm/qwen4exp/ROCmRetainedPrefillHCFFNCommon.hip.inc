@@ -245,21 +245,32 @@
 #if defined(__GFX9__)
         struct
         {
-            struct
+            struct MoEDn16SABlock
             {
-                struct MoEDn16SABlock
+                alignas(16) int4 a[kMoETM][2];
+                alignas(16) int4 pad;
+            };
+            union
+            {
+                struct
                 {
-                    alignas(16) int4 a[kMoETM][2];
-                    alignas(16) int4 pad;
+                    struct
+                    {
+                        MoEDn16SABlock sA[kMoEKB];        // 3,168 B (kMoEKB=6 -> covers Fr <= 192, bpr=1..6!)
+                        alignas(16) float2 sMeta[kMoEKB][kMoETM]; // 768 B (16B-aligned pairs for ds_read_b128)
+                    } comp;
+                    alignas(16) std::uint16_t sOutDual[2][4][kMoETM][64]; // 16,384 B (disjoint from sA -> multi-pass 0-barrier DualOut!)
                 };
-                MoEDn16SABlock sA[kMoEKB];        // 3,168 B (kMoEKB=6 -> covers Fr <= 192, bpr=1..6!)
-                alignas(16) float2 sMeta[kMoEKB][kMoETM]; // 768 B (16B-aligned pairs for ds_read_b128)
-            } comp;
-            alignas(16) std::uint16_t sOutDual[2][4][kMoETM][64]; // 16,384 B (disjoint from sA -> multi-pass 0-barrier DualOut!)
+                struct
+                {
+                    MoEDn16SABlock sA[16];                    // 8,448 B (same offset 0 & stride as comp.sA for bpr=7..16!)
+                    alignas(16) float2 sMeta[16][kMoETM];     // 2,048 B
+                } comp_wide;                                  // 10,496 B <= 20,320 B (overlay w/ sOutDual when passes_per_wi==1!)
+            };
             int sSlot[kMoETM];
             int ti;
             alignas(16) std::int32_t sQ2Lut[256]; // 1,024 B pure-ALU Q2_0 signed byte LUT (21,424 B <= 21,504 B!)
-        } moe_dn2; // 21,424 B <= 21,504 B (multi-pass 2Col x TM16 Down with cross-pass weight prefetch for bpr=1..6!)
+        } moe_dn2; // 21,424 B <= 21,504 B (multi-pass 2Col x TM16 Down for bpr=1..6 & 1-pass wide DualOut for bpr=7..16!)
 #endif
         struct
         {
@@ -1537,8 +1548,9 @@
 #if defined(__GFX9__)
         if constexpr (SkipNormStore)
         {
-            if (H == 2560 && live_rows >= 2)
+            if ((H == 2560 || H == 2048) && live_rows >= 2)
             {
+                const bool has_k4 = __builtin_amdgcn_readfirstlane(H == 2560 ? 1 : 0) != 0;
                 // 2-wave-per-row (128 threads/row x 2 rows/CTA, same branch):
                 //   Wave-uniform half/row/valid/t0/b0 -> 100% saddr global_load/store (zero 64-bit vaddr!),
                 //   burst 10-load res0[0..4]+blk0[0..4] overlapping residualGate, burst gain4[0..4] overlapping
@@ -1581,6 +1593,7 @@
                             #pragma unroll
                             for (unsigned k = 0u; k < 5u; ++k)
                             {
+                                if (k == 4u && !has_k4) continue;
                                 const unsigned idx = k * 128u + l128;
                                 if constexpr (kUseNtRes)
                                 {
@@ -1598,9 +1611,10 @@
                             #pragma unroll
                             for (unsigned k = 0u; k < 5u; ++k)
                             {
+                                if (k == 4u && !has_k4) continue;
                                 const unsigned idx = k * 128u + l128;
                                 float4 bv_new{};
-                                if (k + 2u < 5u) bv_new = blk0[(k + 2u) * 128u + l128];
+                                if (k + 2u < 4u || (k + 2u == 4u && has_k4)) bv_new = blk0[(k + 2u) * 128u + l128];
                                 float4 v0 = c[k];
                                 v0 = make_float4(
                                     qwen4exp::branch_norm_native::residualValue(v0.x, g0, bv0.x),
@@ -1628,6 +1642,7 @@
                             #pragma unroll
                             for (unsigned k = 0u; k < 5u; ++k)
                             {
+                                if (k == 4u && !has_k4) continue;
                                 const unsigned idx = k * 128u + l128;
                                 float4 v0;
                                 if constexpr (kUseNtRes)
@@ -1710,6 +1725,7 @@
                         #pragma unroll
                         for (unsigned k = 0u; k < 5u; ++k)
                         {
+                            if (k == 4u && !has_k4) continue;
                             const unsigned idx = k * 128u + el128;
                             const float4 q0 = c[k];
                             const float4 n0 = make_float4(
@@ -1717,7 +1733,7 @@
                                 qwen4exp::branch_norm_native::normalizedElement(q0.y, ir, g_cur.y),
                                 qwen4exp::branch_norm_native::normalizedElement(q0.z, ir, g_cur.z),
                                 qwen4exp::branch_norm_native::normalizedElement(q0.w, ir, g_cur.w));
-                            if (k + 1u < 5u) g_cur = gain4[(k + 1u) * 128u + el128];
+                            if (k + 1u < 4u || (k + 1u == 4u && has_k4)) g_cur = gain4[(k + 1u) * 128u + el128];
                             float4 w0{}, w1{};
                             if (do_inj_fp32)
                             {

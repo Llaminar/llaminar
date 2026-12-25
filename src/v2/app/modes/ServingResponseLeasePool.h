@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <utility>
 #include <stdexcept>
 
 namespace llaminar2
@@ -38,6 +39,11 @@ namespace llaminar2
             std::size_t responses = 0; ///< Admitted response leases (<= R).
             std::size_t executing = 0; ///< Resident or waiting requests (<= S + Q).
             bool closed = false;
+
+            std::size_t executionCapacity() const noexcept
+            {
+                return static_cast<std::size_t>(capacity.residentSlots()) + static_cast<std::size_t>(capacity.queueCapacity());
+            }
         };
 
     public:
@@ -51,30 +57,60 @@ namespace llaminar2
             Lease(const Lease &) = delete;
             Lease &operator=(const Lease &) = delete;
 
-            /** @brief The request's serving row finished: free its execution claim (idempotent). */
+            /**
+             * @brief Claim the execution of one serving request of this response.
+             *
+             * The first uses the claim that admission made. A response that runs its
+             * request again (the repair of a malformed tool call) needs a new one,
+             * so that resident and waiting requests never exceed S + Q.
+             * @return False when no execution is free.
+             */
+            [[nodiscard]] bool beginExecution() noexcept
+            {
+                std::lock_guard lock(state_->mutex);
+                if (std::exchange(begun_, true))
+                {
+                    if (state_->closed || state_->executing >= state_->executionCapacity()) return false;
+                    ++executing_;
+                    ++state_->executing;
+                }
+                return true;
+            }
+
+            /** @brief No serving request was submitted: free the claim that admission made. */
+            void executionAbandoned() noexcept
+            {
+                std::lock_guard lock(state_->mutex);
+                if (!std::exchange(begun_, true)) finishOne();
+            }
+
+            /** @brief One serving request finished: free its execution claim; nothing happens without a claim. */
             void executionFinished() noexcept
             {
                 std::lock_guard lock(state_->mutex);
-                if (executing_)
-                {
-                    executing_ = false;
-                    --state_->executing;
-                }
+                finishOne();
             }
 
             /** @brief Publication complete: release the response lease (and any claim). */
             ~Lease()
             {
                 std::lock_guard lock(state_->mutex);
-                if (executing_)
-                    --state_->executing;
+                state_->executing -= executing_;
                 --state_->responses;
             }
 
         private:
             friend class ServingResponseLeasePool;
+            void finishOne() noexcept
+            {
+                if (!executing_) return;
+                --executing_;
+                --state_->executing;
+            }
+
             std::shared_ptr<State> state_;
-            bool executing_ = true;
+            std::size_t executing_ = 1; ///< Execution claims of this response.
+            bool begun_ = false;        ///< The claim of admission is in use.
         };
 
         /** @brief Coherent counters for /stats. */
@@ -123,9 +159,7 @@ namespace llaminar2
         {
             std::lock_guard lock(state_->mutex);
             const auto responses = static_cast<std::size_t>(state_->capacity.responseLeases());
-            const auto execution = static_cast<std::size_t>(state_->capacity.residentSlots()) +
-                                   static_cast<std::size_t>(state_->capacity.queueCapacity());
-            if (state_->closed || state_->responses >= responses || state_->executing >= execution)
+            if (state_->closed || state_->responses >= responses || state_->executing >= state_->executionCapacity())
                 return {};
             ++state_->responses;
             ++state_->executing;

@@ -96,8 +96,16 @@ struct DeepSeekV4MemoryGeometry
     ServingLayer servingLayer(int layer) const;
     /** @return Compressed rows in pages; raw window and carried compressor rows per request. */
     ModelServingState servingState() const;
-    /** @brief Packed indexer key record. */
-    deepseek4::PackedIndexerKeyFormat indexerFormat() const { return {static_cast<int>(index_head_dim)}; }
+    /** @brief Runtime projection only: the checkpoint profile never selects a participant's storage. */
+    deepseek4::IndexerStorage indexer_storage = deepseek4::IndexerStorage::MXFP4;
+    [[nodiscard]] DeepSeekV4MemoryGeometry withIndexerStorage(deepseek4::IndexerStorage storage) const
+    {
+        auto layout = *this;
+        layout.indexer_storage = storage;
+        return layout;
+    }
+    /** @brief Packed indexer key record used by both the arena and archive formulas. */
+    deepseek4::PackedIndexerKeyFormat indexerFormat() const { return {static_cast<int>(index_head_dim), indexer_storage}; }
 };
 
 /**
@@ -204,11 +212,12 @@ constexpr int deepSeekV4BankContext(bool paged_serving_state, int context_tokens
     return paged_serving_state ? 128 : context_tokens;
 }
 
-/** @brief Let the map of image rows cover the whole context, also where the state banks do not. */
-void applyDeepSeekV4ImageMapContext(GraphResolverConfig &resolver, const DeepSeekV4MemoryGeometry &geometry, int context_tokens);
+/** @brief Let the map of image rows and the scores of the indexer cover the whole context, also where the state banks do not. */
+void applyDeepSeekV4RequestContext(GraphResolverConfig &resolver, const DeepSeekV4MemoryGeometry &geometry, int rows, int context_tokens);
 
 /** @brief Resolve the state-bank geometry from the admitted row and context envelope. */
-DeepSeekV4StateLayout deepSeekV4StateLayout(const DeepSeekV4Config &model, int maxRows, int contextTokens);
+DeepSeekV4StateLayout deepSeekV4StateLayout(const DeepSeekV4Config &model, int maxRows, int contextTokens,
+    deepseek4::IndexerStorage storage = deepseek4::IndexerStorage::MXFP4);
 
 /**
  * @brief Prefix-archive geometry of one layer with compression @p ratio.
@@ -224,7 +233,8 @@ deepseek4::DeepSeekV4LayerArchive deepSeekV4LayerArchive(int ratio, int headDim,
  * @param model Authenticated configuration whose per-layer ratios own the banks.
  * @param contextTokens Admitted per-request context.
  */
-deepseek4::DeepSeekV4ArchiveGeometry deepSeekV4ArchiveGeometry(const DeepSeekV4Config &model, int contextTokens);
+deepseek4::DeepSeekV4ArchiveGeometry deepSeekV4ArchiveGeometry(const DeepSeekV4Config &model, int contextTokens,
+    deepseek4::IndexerStorage storage = deepseek4::IndexerStorage::MXFP4);
 
 /**
  * @brief The same archive extents from planning geometry, before any graph exists.

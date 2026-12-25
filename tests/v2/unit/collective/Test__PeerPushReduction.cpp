@@ -15,6 +15,7 @@
 #include <optional>
 #include <string>
 #include <type_traits>
+#include <vector>
 
 using llaminar2::PeerPushLayout;
 
@@ -30,6 +31,37 @@ TEST(PeerPushReduction, StorageCoversEveryOriginalMember)
         EXPECT_EQ(layout.flagBytes(),std::size_t(ranks)*3*64);
         EXPECT_EQ(layout.endpointBytes(),std::size_t(ranks)*sizeof(llaminar2::PeerPushEndpoint));
     }
+}
+
+/** @test Rows of an inline sum use the packets and the lanes that their columns have in a flat bank, and never those of another row. */
+TEST(PeerPushReduction, InlineChannelsAreDisjointSlicesOfOneBank)
+{
+    using llaminar2::PeerPushEndpoint;
+    EXPECT_EQ(PeerPushLayout::create(1024,2,60).inlineChannels(),1u);
+    const auto layout = PeerPushLayout::create(256u*1024u,3,256);
+    ASSERT_EQ(layout.inlineChannels(),PeerPushLayout::inline_channels);
+    EXPECT_EQ(layout.channelTableBytes(),6u*layout.endpointBytes());
+    constexpr std::size_t columns = PeerPushLayout::inline_channel_columns, perLane = 2u*PeerPushLayout::threads;
+    // One lane block per source rank and one slot per source rank and epoch parity: the last row must stay inside both.
+    EXPECT_LE(layout.inlineChannels()*columns,layout.bank_elements/2u);
+    EXPECT_LE(layout.inlineChannels()*columns/perLane,layout.blocks);
+    std::vector<float> inbox(layout.inboxBytes()/sizeof(float));
+    std::vector<std::uint64_t> flags(layout.flagBytes()/sizeof(std::uint64_t));
+    const PeerPushEndpoint original{inbox.data(),flags.data()};
+    for (std::size_t row = 0; row < layout.inlineChannels(); ++row)
+        for (const std::size_t column : {std::size_t{0},perLane-1u,perLane,columns-1u})
+        {
+            const auto at = llaminar2::inlineChannelEndpoint(original,row);
+            const auto flat = row*columns+column;
+            EXPECT_EQ(reinterpret_cast<std::uint64_t*>(at.inbox)+column,reinterpret_cast<std::uint64_t*>(original.inbox)+flat);
+            EXPECT_EQ(at.flags+column/perLane*PeerPushLayout::flag_stride,original.flags+flat/perLane*PeerPushLayout::flag_stride);
+        }
+    std::vector<PeerPushEndpoint> tables(3u*layout.inlineChannels());
+    const llaminar2::PeerPushBinding binding{tables.data(),layout,nullptr,1,static_cast<int>(layout.inlineChannels())};
+    EXPECT_EQ(binding.channel(0).endpoints,tables.data());
+    EXPECT_EQ(binding.channel(5).endpoints,tables.data()+15);
+    EXPECT_THROW((void)binding.channel(6),std::out_of_range);
+    EXPECT_THROW((void)binding.channel(2).channel(1),std::out_of_range);
 }
 
 /** @test Empty/invalid geometry and grids that could deadlock scheduling reject before allocation. */

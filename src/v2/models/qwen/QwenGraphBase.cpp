@@ -1378,7 +1378,7 @@ namespace llaminar2
         const std::vector<std::string> &cache_source_dependencies,
         const Qwen4ExpPredictorProjectionLayout *predictor_layout)
     {
-        if ((identity.source().sourcePolicy()==GraphLayerSourcePolicy::Qwen4ExpSharedPredictor) != (predictor_layout!=nullptr))
+        if (isQwen4ExpPredictorPolicy(identity.source().sourcePolicy()) != (predictor_layout!=nullptr))
             throw std::invalid_argument("Shared predictor attention requires its explicit authenticated projection layout");
         (void)position_ids_device;
         int total_tokens = batch_size * seq_len;

@@ -722,7 +722,7 @@ TEST(Test__PrefixStateCacheLRU, DSparkHarvestChargesExactDraftEndpoint)
     layout.block_size = block;
     layout.total_layers = layout.model_state_layers = 3;
     layout.main_auxiliary = {CacheAuxiliaryStateKind::DeepSeekV4, blockBytes, targetEndpointBytes, true};
-    layout.dspark_endpoint.emplace(deepseek4::DeepSeekV4DSparkContextLayout(512, window, stageCount, entryBytes), 256, block);
+    layout.drafter_endpoint.emplace(deepseek4::DeepSeekV4DrafterContextLayout(512, window, stageCount, entryBytes), 256, block);
     for (const auto [tokens, shortage] : {std::pair{17, 0u}, {17, 1u}, {91, 0u}, {91, 1u},
                                           {128, 0u}, {128, 1u}, {197, 0u}, {197, 1u}})
     {
@@ -750,7 +750,7 @@ TEST(Test__PrefixStateCacheLRU, DSparkHarvestChargesExactDraftEndpoint)
         const auto directory = tempDir();
         auto disk = makeDiskBackend(directory, expected);
         std::string error;
-        const auto &geometry = layout.dspark_endpoint->geometry();
+        const auto &geometry = layout.drafter_endpoint->geometry();
         std::vector<uint8_t> ring(geometry.ringBytes());
         for (size_t byte = 0; byte < ring.size(); ++byte) ring[byte] = byte % 251u;
         auto nativeRing = std::shared_ptr<TensorBase>(test::TestTensorFactory::createINT32({1, ring.size() / sizeof(int32_t)}));
@@ -768,8 +768,8 @@ TEST(Test__PrefixStateCacheLRU, DSparkHarvestChargesExactDraftEndpoint)
                 {input.begin() + first, input.begin() + end});
             parent = key.stableHash();
             auto record = layout;
-            record.projectDSparkEndpoint(end, end == tokens);
-            ASSERT_EQ(record.dsparkEndpointBytes(), end == tokens ? std::min(end, window) * stageCount * entryBytes : 0u);
+            record.projectDrafterEndpoint(end, end == tokens);
+            ASSERT_EQ(record.drafterEndpointBytes(), end == tokens ? std::min(end, window) * stageCount * entryBytes : 0u);
             const auto allocation = PrefixPayloadAllocationPlan::archive(record);
             const auto handle = ram->allocate(key, record);
             ASSERT_TRUE(handle.valid());
@@ -777,7 +777,7 @@ TEST(Test__PrefixStateCacheLRU, DSparkHarvestChargesExactDraftEndpoint)
             constructed += handle.total_bytes;
             auto *payload = static_cast<uint8_t *>(handle.model_auxiliary_payload);
             ASSERT_NE(payload, nullptr);
-            const auto draftOffset = record.dsparkEndpointOffset();
+            const auto draftOffset = record.drafterEndpointOffset();
             std::fill_n(payload, draftOffset, 0x7a);
             if (end == tokens) archive.exportRecord(handle, end, nullptr);
             ASSERT_TRUE(disk->writeBlock(handle, nullptr, nullptr, &error)) << error;
@@ -794,7 +794,7 @@ TEST(Test__PrefixStateCacheLRU, DSparkHarvestChargesExactDraftEndpoint)
             ASSERT_TRUE(disk->readBlock(key, record, &restored, &error)) << error;
             ASSERT_EQ(restored.layout, record);
             ASSERT_EQ(restored.total_bytes, record.totalBytes());
-            const auto &endpoint = *restored.layout.dspark_endpoint;
+            const auto &endpoint = *restored.layout.drafter_endpoint;
             const int frontier = record.main_auxiliary.includes_endpoint ? tokens : 0;
             ASSERT_EQ(endpoint.frontier(), frontier);
             if (frontier == 0)
@@ -802,7 +802,7 @@ TEST(Test__PrefixStateCacheLRU, DSparkHarvestChargesExactDraftEndpoint)
                 EXPECT_THROW(archive.importRecord(restored, key.token_start + key.token_count, nullptr), std::invalid_argument);
                 continue;
             }
-            const auto *draft = static_cast<const uint8_t *>(restored.model_auxiliary_payload) + record.dsparkEndpointOffset();
+            const auto *draft = static_cast<const uint8_t *>(restored.model_auxiliary_payload) + record.drafterEndpointOffset();
             std::vector<uint8_t> expectedRing(ring.size(), 0xa5);
             size_t serialized = 0;
             // Independently enumerate positions, including unfilled slots and
@@ -815,7 +815,7 @@ TEST(Test__PrefixStateCacheLRU, DSparkHarvestChargesExactDraftEndpoint)
                     std::memcpy(expectedRing.data() + slot, ring.data() + slot, entryBytes);
                     serialized += entryBytes;
                 }
-            EXPECT_EQ(serialized, record.dsparkEndpointBytes());
+            EXPECT_EQ(serialized, record.drafterEndpointBytes());
             std::fill_n(nativeBytes, ring.size(), 0xa5);
             archive.importRecord(restored, frontier, nullptr);
             EXPECT_EQ(std::memcmp(nativeBytes, expectedRing.data(), ring.size()), 0);

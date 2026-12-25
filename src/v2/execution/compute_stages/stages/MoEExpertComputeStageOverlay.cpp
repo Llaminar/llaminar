@@ -3,6 +3,8 @@
  * @brief MoEExpertComputeStage workspace binding, sparse overlay invocation, and auxiliary stage execution.
  */
 #include "MoEExpertComputeStageInternal.h"
+#include "../../../kernels/cpu/gemm/CPUProjectionQ8Publication.h"
+#include <numeric>
 #ifdef HAVE_ROCM
 #include "kernels/rocm/gemm/ROCmQuantisedGemmKernel.h"
 #include <chrono>
@@ -885,6 +887,99 @@ namespace llaminar2
             return false;
         }
 #endif
+
+        // CPU ordinary prefill: fuse Gate+Up -> SwiGLU -> Q8_1 -> Down into one
+        // single-OMP NativeQuantised grouped MoE FFN transaction (num_experts=1)
+        // to eliminate intermediate FP32 Gate/Up/SwiGLU DRAM round-trips and
+        // saturate all physical cores across narrow shared-expert intermediate dims.
+        if (!params_.device_id.is_gpu() && seq_len >= 16)
+        {
+            auto *native_gate = dynamic_cast<cpu::native_quantised::CPUNativeQuantisedGemmKernel *>(cached_gate_gemm_);
+            auto *native_up = dynamic_cast<cpu::native_quantised::CPUNativeQuantisedGemmKernel *>(cached_up_gemm_);
+            auto *native_down = dynamic_cast<cpu::native_quantised::CPUNativeQuantisedGemmKernel *>(cached_down_gemm_);
+            const auto *gate_pw = native_gate ? native_gate->exportCPUNativeQuantisedPackedWeights() : nullptr;
+            const auto *up_pw = native_up ? native_up->exportCPUNativeQuantisedPackedWeights() : nullptr;
+            const auto *down_pw = native_down ? native_down->exportCPUNativeQuantisedPackedWeights() : nullptr;
+            if (gate_pw && up_pw && down_pw &&
+                gate_pw->numerical_policy == up_pw->numerical_policy &&
+                gate_pw->numerical_policy == down_pw->numerical_policy)
+            {
+                const float *input_data = params_.input->data();
+                float *output_data = params_.output->mutable_data();
+                if (input_data && output_data)
+                {
+                    const int in_blocks = (d_model + static_cast<int>(Q8_1Block::BLOCK_SIZE) - 1) /
+                                          static_cast<int>(Q8_1Block::BLOCK_SIZE);
+                    const int inter_blocks = (intermediate + static_cast<int>(Q8_1Block::BLOCK_SIZE) - 1) /
+                                             static_cast<int>(Q8_1Block::BLOCK_SIZE);
+                    thread_local std::vector<Q8_1Block> shared_in_q8;
+                    thread_local std::vector<Q8_1Block> shared_act_q8;
+                    thread_local std::vector<int> shared_row_indices;
+                    const size_t need_in = static_cast<size_t>(seq_len) * static_cast<size_t>(in_blocks);
+                    const size_t need_act = static_cast<size_t>(seq_len) * static_cast<size_t>(inter_blocks);
+                    if (shared_in_q8.size() < need_in)
+                        shared_in_q8.resize(need_in);
+                    if (shared_act_q8.size() < need_act)
+                        shared_act_q8.resize(need_act);
+                    if (shared_row_indices.size() < static_cast<size_t>(seq_len))
+                    {
+                        const size_t prev = shared_row_indices.size();
+                        shared_row_indices.resize(static_cast<size_t>(seq_len));
+                        std::iota(shared_row_indices.begin() + static_cast<std::ptrdiff_t>(prev),
+                                  shared_row_indices.end(), static_cast<int>(prev));
+                    }
+
+                    cpu::native_quantised::quantize_activations_to_q8_1(
+                        input_data, shared_in_q8.data(), seq_len, d_model, in_blocks, gate_pw->numerical_policy);
+
+                    using BatchedDesc = cpu::native_quantised::CPUNativeQuantisedGemmKernel::BatchedPrequantizedProjectionDesc;
+                    const std::array<BatchedDesc, 2> gu_descs = {
+                        BatchedDesc{
+                            .kernel = native_gate,
+                            .input_q8 = shared_in_q8.data(),
+                            .output = scratch_gate_->mutable_data(),
+                            .rows = seq_len,
+                            .n = intermediate,
+                            .ldc = intermediate,
+                            .purpose = cpu::native_quantised::ProjectionRowsPurpose::Prefill},
+                        BatchedDesc{
+                            .kernel = native_up,
+                            .input_q8 = shared_in_q8.data(),
+                            .output = scratch_up_->mutable_data(),
+                            .rows = seq_len,
+                            .n = intermediate,
+                            .ldc = intermediate,
+                            .purpose = cpu::native_quantised::ProjectionRowsPurpose::Prefill}};
+                    const std::array<BatchedDesc, 1> down_descs = {
+                        BatchedDesc{
+                            .kernel = native_down,
+                            .input_q8 = shared_act_q8.data(),
+                            .output = output_data,
+                            .rows = seq_len,
+                            .n = d_model,
+                            .ldc = d_model,
+                            .purpose = cpu::native_quantised::ProjectionRowsPurpose::Prefill}};
+
+                    if (cpu::native_quantised::CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
+                            gu_descs,
+                            shared_in_q8.data(),
+                            seq_len,
+                            in_blocks,
+                            std::span<const int>(shared_row_indices.data(), static_cast<size_t>(seq_len)),
+                            d_model,
+                            shared_act_q8.data(),
+                            seq_len,
+                            intermediate,
+                            inter_blocks,
+                            down_descs,
+                            std::nullopt,
+                            params_.swiglu_activation.operandLimit()))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
 
         // Gate+Up projections via fused multi-projection (quantizes input once)
         std::vector<ITensorGemm::TensorProjectionDesc> projections = {
@@ -2616,10 +2711,11 @@ namespace llaminar2
                 .lane = node_local_producer_binding_,
                 .canonical_route_contributions = route_contributions,
                 .domain_assignment = domain_assignment,
-                .live_route_slots =
-                    static_cast<std::uint32_t>(live_route_slots),
+                .live_route_slots = static_cast<std::uint32_t>(live_route_slots),
                 .ownership = params_.node_local_route_ownership,
                 .payload_precision = params_.node_local_route_precision,
+                .counted_rows = cohort_rows_,
+                .counted_top_k = cohort_rows_ ? static_cast<unsigned>(params_.top_k) : 0u,
             };
             if (!kernel->publishNodeLocalCanonicalRoutes(
                     launch, publication))
@@ -2652,12 +2748,31 @@ namespace llaminar2
         return true;
     }
 
+    void MoECanonicalRouteReduceStage::bindCohortPublicationRows(const DeviceRowRange &rows)
+    {
+        if (cohort_rows_ || !rows.countOwner() || rows.physicalRows() != params_.seq_len ||
+            !device().is_cuda() || !params_.node_local_route_exchange ||
+            params_.node_local_route_ownership != MoENodeLocalRouteOwnership::ContinuationCohort ||
+            params_.node_local_route_precision != MoENodeLocalRoutePayloadPrecision::FP32 ||
+            params_.reduction_role != MoECanonicalRouteReductionRole::NonRootParticipant)
+            throw std::invalid_argument("Counted cohort publication needs the original CUDA peer and bucket");
+        cohort_rows_ = rows.countOwner();
+    }
+
     uint64_t MoECanonicalRouteReduceStage::graphCaptureVariantSignature() const
     {
-        return static_cast<uint64_t>(params_.node_local_route_ownership) |
+        const auto policy = static_cast<uint64_t>(params_.node_local_route_ownership) |
                (params_.gated_shared_residual ? (uint64_t{1} << 8) : 0u) |
                (static_cast<uint64_t>(params_.node_local_sparse_phase) << 16) |
                (static_cast<uint64_t>(params_.node_local_route_precision) << 24);
+        if (!cohort_rows_) return policy;
+        auto h = policy;
+        const auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+        mix(reinterpret_cast<std::uintptr_t>(cohort_rows_));
+        mix(reinterpret_cast<std::uintptr_t>(params_.domain_route_assignment.participant_ids));
+        mix(reinterpret_cast<std::uintptr_t>(params_.node_local_route_exchange.get()));
+        mix(params_.seq_len); mix(params_.top_k); mix(params_.d_model); mix(params_.route_participant_id);
+        return h;
     }
 
     size_t MoECanonicalRouteReduceStage::estimatedFlops() const

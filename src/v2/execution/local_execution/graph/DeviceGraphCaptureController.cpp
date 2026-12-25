@@ -58,7 +58,12 @@ namespace llaminar2
                 return false;
             }
             unresolved_names += node.name_resolved ? 0u : 1u;
+        }
 
+        // A bad late node must not leave a partial census that can be
+        // mistaken for a smaller retained graph on a subsequent capture.
+        for (const GPUGraphKernelNodeInfo &node : kernel_nodes)
+        {
             const std::string grid =
                 std::to_string(node.grid_x) + "x" +
                 std::to_string(node.grid_y) + "x" +
@@ -126,6 +131,13 @@ namespace llaminar2
             "graph_setup",
             device.toString(),
             summary_tags);
+        // The budget counts the worst IF branch and budgets each WHILE
+        // body independently. Neither the number of root nodes nor the sum
+        // of all definitions is this peak. Keep extrema across materializations.
+        const auto peak = capture.computeNodeCount();
+        PerfStatsCollector::addCounterWithSequence(
+            "gpu_graph_inventory", "fragment_peak_compute_nodes",
+            static_cast<double>(peak), {peak}, "graph_setup", device.toString(), summary_tags);
         return true;
     }
 

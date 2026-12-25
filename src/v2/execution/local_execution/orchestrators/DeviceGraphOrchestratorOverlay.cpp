@@ -3237,6 +3237,41 @@ namespace llaminar2
             static_cast<size_t>(maximum_rows),
             0);
 
+        // On CPU, also include the bucket-wide kv_cache_only shifted-prefill
+        // sidecar graph so the serial workspace family reserves cpu_projection_q8
+        // for single-pass shifted prefill (avoiding N/16 mini-chunk calls).
+        int cpu_kv_prefill_rows = 0;
+        if (!state_.device_id.is_gpu() && state_.hidden)
+        {
+            int min_rows = static_cast<int>(state_.hidden->rows());
+            auto clamp_ext = [&](BufferId id)
+            {
+                auto *t = extension(id);
+                if (t)
+                    min_rows = std::min(min_rows, static_cast<int>(t->rows()));
+            };
+            clamp_ext(BufferId::MTP_EMBEDDING);
+            clamp_ext(BufferId::MTP_NORM_HIDDEN);
+            clamp_ext(BufferId::MTP_NORM_EMBEDDING);
+            clamp_ext(BufferId::MTP_CONCAT);
+            clamp_ext(BufferId::MTP_PROJECTED);
+            clamp_ext(BufferId::MTP_Q_PROJ);
+            clamp_ext(BufferId::MTP_K_PROJ);
+            clamp_ext(BufferId::MTP_V_PROJ);
+            clamp_ext(BufferId::MTP_K_FULL_PREFILL);
+            clamp_ext(BufferId::MTP_V_FULL_PREFILL);
+            clamp_ext(BufferId::MTP_FA_Q_RAW);
+            clamp_ext(BufferId::MTP_FA_GATE);
+            if (min_rows > maximum_rows)
+                cpu_kv_prefill_rows = min_rows;
+        }
+        const int manifest_max_rows = std::max(maximum_rows, cpu_kv_prefill_rows);
+        if (static_cast<int>(host_tokens.size()) < manifest_max_rows)
+        {
+            host_tokens.assign(static_cast<size_t>(manifest_max_rows), 0);
+            host_positions.assign(static_cast<size_t>(manifest_max_rows), 0);
+        }
+
         auto append_sidecar =
             [&](MTPSidecarCaptureRole role,
                 int rows,
@@ -3244,7 +3279,7 @@ namespace llaminar2
                 BufferId terminal_hidden_buffer_id,
                 bool kv_cache_only) -> bool
         {
-            if (rows <= 0 || rows > maximum_rows || !terminal_hidden)
+            if (rows <= 0 || rows > manifest_max_rows || !terminal_hidden)
                 return false;
             // Drafts are one row for each of several requests, all else rows of one request.
             const int requests = kv_cache_only ? 1 : rows;
@@ -3356,6 +3391,18 @@ namespace llaminar2
                     rows,
                     state_.prefix_terminal_hidden.get(),
                     BufferId::PREFIX_TERMINAL_HIDDEN,
+                    /*kv_cache_only=*/true))
+            {
+                return false;
+            }
+        }
+        if (cpu_kv_prefill_rows > maximum_rows)
+        {
+            if (!append_sidecar(
+                    MTPSidecarCaptureRole::KVOnly,
+                    cpu_kv_prefill_rows,
+                    state_.hidden.get(),
+                    BufferId::HIDDEN_STATE,
                     /*kv_cache_only=*/true))
             {
                 return false;

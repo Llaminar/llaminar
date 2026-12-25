@@ -94,7 +94,7 @@ public:
         std::optional<Qwen4ExpIntBinding> observations; ///< Optional exact decoded-coordinate counters.
         std::optional<Qwen4ExpImmutableWeightBinding> keyCosine, keySine;
         int keyPositionCapacity = 0, keyRotaryDim = 64;
-        int queryHeads = 24, kvHeads = 2, queryHeadStart = 0, kvHeadStart = 0;
+        int queryHeads = 24, kvHeads = 2, queryHeadStart = 0, kvHeadStart = 0, gqaGroupSize = 12;
         qwen4exp::QwenSparseRotarySource keyRotarySource = qwen4exp::QwenSparseRotarySource::TablePlanes;
         qwen4exp::QwenSparseAttentionArithmetic arithmetic = qwen4exp::kDefaultQwenSparseAttentionArithmetic; ///< Resolved immutable program; copied to native args and capture identity.
         std::optional<ForwardExecutionPhase> executionPhase; ///< Original graph phase for cold admission/counters only; never forwarded as a native arithmetic switch.

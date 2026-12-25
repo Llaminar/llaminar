@@ -228,6 +228,8 @@ namespace llaminar2
         std::string verify_mode = "greedy";
         bool stochastic_verify = false;
         bool adaptive_depth_enabled = false;
+        std::string method; ///< Drafter method of a DeepSeek-V4 plan ("dspark", "nextn"); empty otherwise.
+        std::string source; ///< "embedded" or "external" for that drafter; empty otherwise.
         std::string depth_policy_mode = "fixed";
         int current_depth = 0;
         int min_depth = 0;

@@ -36,6 +36,7 @@
 #include "execution/serving/CPUServingMTPState.h"
 #include "execution/config/PackedCPUServingSelection.h"
 #include "planning/PagedKVInstancePlan.h"
+#include "execution/mtp/MTPDynamicPolicy2.h"
 #include "execution/qwen4exp/QwenSparseQueryProgramObservation.h"
 #include "loaders/ModelContext.h"
 #include "MTPGraphPolicyScopes.h"
@@ -2126,7 +2127,7 @@ namespace llaminar2
             float value = 0.0f;
             int32_t token = -1;
             int32_t valid = 0;
-            int32_t reserved = 0;
+            float second_value = -std::numeric_limits<float>::infinity();
         };
 
         int vocabOffsetForTPConfig(const GraphConfig &config)
@@ -2271,7 +2272,8 @@ namespace llaminar2
             void *argmax_partial_idxs = nullptr,
             int argmax_partial_capacity = 0,
             void *stream = nullptr,
-            const char *source = "unknown")
+            const char *source = "unknown",
+            bool capture_second_value = false)
         {
             GreedyLogitCandidate candidate;
             if (!tensor || row < 0)
@@ -2388,6 +2390,24 @@ namespace llaminar2
             const float *row_data = data + row_offset;
             if (!greedyMarginStatsEnabled())
             {
+                if (capture_second_value && cols >= 2)
+                {
+                    // AVX-512/AVX2 top-2 scan preserves exact first-token tie
+                    // order while capturing the runner-up logit for Dynamic MTP 2.0
+                    // per-hop confidence stopping on CPU (including GlobalTP shards).
+                    float top_vals[2] = {0.0f, -std::numeric_limits<float>::infinity()};
+                    int top_idxs[2] = {-1, -1};
+                    const int count = cpu_sampling::select_topk(
+                        row_data, static_cast<int>(cols), 2, top_vals, top_idxs);
+                    if (count < 1)
+                        return candidate;
+                    candidate.value = top_vals[0];
+                    candidate.second_value =
+                        count >= 2 ? top_vals[1] : -std::numeric_limits<float>::infinity();
+                    candidate.token = token_offset + top_idxs[0];
+                    candidate.valid = 1;
+                    return candidate;
+                }
                 // The selector visits lanes in vocabulary order and only
                 // replaces a winner on strict greater-than. SIMD therefore
                 // preserves first-token ties (including signed zero) without
@@ -2422,6 +2442,7 @@ namespace llaminar2
             }
 
             candidate.value = max_val;
+            candidate.second_value = second_val;
             candidate.token = token_offset + max_idx;
             candidate.valid = 1;
             if (cols >= 2)
@@ -2434,10 +2455,20 @@ namespace llaminar2
 
         int coordinateGreedyCandidate(
             const GreedyLogitCandidate &local_candidate,
-            IGlobalTPContext *ctx)
+            IGlobalTPContext *ctx,
+            float *out_confidence_q = nullptr)
         {
             if (!ctx || ctx->degree() <= 1)
+            {
+                if (out_confidence_q)
+                {
+                    *out_confidence_q = local_candidate.valid
+                        ? mtp2::mtpConfidenceFromLogitMargin(
+                              local_candidate.value, local_candidate.second_value)
+                        : 1.0f;
+                }
                 return local_candidate.valid ? local_candidate.token : -1;
+            }
 
             std::vector<GreedyLogitCandidate> candidates(static_cast<size_t>(ctx->degree()));
             if (!ctx->allgatherBytes(&local_candidate,
@@ -2449,10 +2480,24 @@ namespace llaminar2
             }
 
             GreedyLogitCandidate best;
-            for (const auto &candidate : candidates)
+            size_t best_idx = candidates.size();
+            for (size_t i = 0; i < candidates.size(); ++i)
             {
-                if (isBetterGreedyCandidate(candidate, best))
-                    best = candidate;
+                if (isBetterGreedyCandidate(candidates[i], best))
+                {
+                    best = candidates[i];
+                    best_idx = i;
+                }
+            }
+            if (out_confidence_q && best.valid)
+            {
+                float global_second = best.second_value;
+                for (size_t i = 0; i < candidates.size(); ++i)
+                {
+                    if (i != best_idx && candidates[i].valid && candidates[i].value > global_second)
+                        global_second = candidates[i].value;
+                }
+                *out_confidence_q = mtp2::mtpConfidenceFromLogitMargin(best.value, global_second);
             }
             return best.valid ? best.token : -1;
         }

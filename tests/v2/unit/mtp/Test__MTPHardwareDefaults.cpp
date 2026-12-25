@@ -212,6 +212,15 @@ namespace
                 .is_superblock = false, .present = true}};
     }
 
+    /** @brief Authenticated published Qwen4-35B-A3B planning geometry, without any model payload. */
+    ModelConfig ordinaryQwen435BA3B()
+    {
+        return {.name = "qwen4exp", .n_layers = 40, .n_heads = 16, .n_kv_heads = 2,
+            .hidden_size = 2048, .intermediate_size = 512, .vocab_size = 248320, .head_dim = 256,
+            .terminal_head_source = {.codebook_id = native_quantised_formats::Q6_K.codebook_id,
+                .is_superblock = true, .present = true}};
+    }
+
     /**
      * @brief Build one observed MI50 clique with exact local TP addresses.
      * @param count Synthetic physical participants, including unmeasured negative degrees.
@@ -255,6 +264,55 @@ namespace
         }
         EXPECT_EQ(config.mtp.terminal_head_policy, MTPTerminalHeadPolicy::Automatic);
     }
+}
+
+/** @test Qwen4-35B-A3B (40L/2048/512/16Q/2KV) selects VocabularySharded on equal local GPU TP and rejects mutations. */
+TEST(MTPHardwareDefaults, Qwen435BA3BOrdinaryHeadDefaultsSelectEqualLocalTPAndRejectMutations)
+{
+    const auto model = ordinaryQwen435BA3B();
+    auto [config, cluster] = ordinaryQFNLocalTP(4);
+    expectOrdinaryQFNPolicy(config, model, cluster, MTPTerminalHeadPolicy::VocabularySharded);
+
+    auto mtp_config = config;
+    mtp_config.mtp.enabled = true;
+    expectOrdinaryQFNPolicy(mtp_config, model, cluster, MTPTerminalHeadPolicy::VocabularySharded);
+
+    // Named-domain equal TP=4 on MI50 and 2xRTX3090 also select VocabularySharded.
+    auto named_config = config;
+    named_config.domain_definitions = {domain("terminal", config.tp_devices, {0, 0, 0, 0})};
+    named_config.tp_devices.clear();
+    expectOrdinaryQFNPolicy(named_config, model, cluster, MTPTerminalHeadPolicy::VocabularySharded);
+
+    {
+        OrchestrationConfig cuda_cfg;
+        cuda_cfg.tp_devices = {address(DeviceType::CUDA, 0), address(DeviceType::CUDA, 1)};
+        const auto cuda_cluster = inventory({{card(DeviceType::CUDA, 0), card(DeviceType::CUDA, 1)}});
+        expectOrdinaryQFNPolicy(cuda_cfg, model, cuda_cluster, MTPTerminalHeadPolicy::VocabularySharded);
+    }
+
+    // 1xMI50 stays MirroredFullVocabulary.
+    {
+        const auto [single_cfg, single_cluster] = ordinaryQFNLocalTP(1);
+        expectOrdinaryQFNPolicy(single_cfg, model, single_cluster, MTPTerminalHeadPolicy::MirroredFullVocabulary);
+    }
+
+    // Any single-field geometry mutation or non-native head source rejects VocabularySharded.
+    for (const auto member : {&ModelConfig::n_layers, &ModelConfig::n_heads,
+             &ModelConfig::n_kv_heads, &ModelConfig::hidden_size, &ModelConfig::intermediate_size,
+             &ModelConfig::vocab_size, &ModelConfig::head_dim})
+    {
+        auto mutated = ordinaryQwen435BA3B();
+        ++(mutated.*member);
+        expectOrdinaryQFNPolicy(config, mutated, cluster, MTPTerminalHeadPolicy::MirroredFullVocabulary);
+    }
+
+    auto missing_source = ordinaryQwen435BA3B();
+    missing_source.terminal_head_source.present = false;
+    expectOrdinaryQFNPolicy(config, missing_source, cluster, MTPTerminalHeadPolicy::MirroredFullVocabulary);
+
+    auto batched = config;
+    batched.batch_size = 2;
+    expectOrdinaryQFNPolicy(batched, model, cluster, MTPTerminalHeadPolicy::MirroredFullVocabulary);
 }
 
 /** @test The measured ordinary default follows both actual simple and named-domain ownership. */
@@ -349,6 +407,65 @@ TEST(MTPHardwareDefaults, QFNOrdinaryHeadDefaultsRejectBatchAndRetainedMTP)
     config = original;
     config.mtp.draft_tokens = 15;
     expectOrdinaryQFNPolicy(config, model, cluster, MTPTerminalHeadPolicy::VocabularySharded);
+}
+
+/**
+ * @test DeepSeek-V4 splits its floating-point head by vocabulary on equal local CUDA domains without MTP, and nowhere else.
+ *
+ * The choice was measured on two H100 cards: identical answers, 0.11 ms less per token. Every other case keeps the mirrored head: one card, unequal
+ * shares, several request rows, MTP or capacity retained for it, another model. An explicit choice always wins. ROCm is not covered: the
+ * planner rejects this model there before it chooses a head.
+ */
+TEST(MTPHardwareDefaults, DeepSeekV4OrdinaryHeadDefaultsSelectEqualLocalCUDA)
+{
+    const ModelConfig model{.name = "deepseek4", .n_layers = 43, .n_heads = 64, .n_kv_heads = 64,
+        .hidden_size = 4096, .intermediate_size = 2048, .vocab_size = 129280, .head_dim = 512};
+    const auto localTP = [](int count) {
+        OrchestrationConfig config;
+        std::vector<DeviceInfo> devices;
+        for (int ordinal = 0; ordinal < count; ++ordinal)
+        {
+            devices.push_back(card(DeviceType::CUDA, ordinal));
+            config.tp_devices.push_back(address(DeviceType::CUDA, ordinal));
+        }
+        return std::pair{config, inventory({devices})};
+    };
+    constexpr auto sharded = MTPTerminalHeadPolicy::VocabularySharded, mirrored = MTPTerminalHeadPolicy::MirroredFullVocabulary;
+    for (const int count : {2, 4})
+    {
+        const auto [config, cluster] = localTP(count);
+        expectOrdinaryQFNPolicy(config, model, cluster, sharded);
+        auto equal = config;
+        equal.tp_weights.assign(static_cast<std::size_t>(count), 1.f / static_cast<float>(count));
+        expectOrdinaryQFNPolicy(equal, model, cluster, sharded);
+    }
+    {
+        const auto [config, cluster] = localTP(1);
+        expectOrdinaryQFNPolicy(config, model, cluster, mirrored);
+    }
+    const auto [original, cluster] = localTP(2);
+    auto config = original;
+    config.tp_weights = {.75f, .25f};
+    expectOrdinaryQFNPolicy(config, model, cluster, mirrored);
+    config = original;
+    config.batch_size = 2;
+    expectOrdinaryQFNPolicy(config, model, cluster, mirrored);
+    config = original;
+    config.mtp.enabled = true;
+    expectOrdinaryQFNPolicy(config, model, cluster, mirrored);
+    config = original;
+    config.mtp.graph_capacity_draft_tokens = 1;
+    expectOrdinaryQFNPolicy(config, model, cluster, mirrored);
+    auto other = model;
+    other.name = "deepseek3";
+    expectOrdinaryQFNPolicy(original, other, cluster, mirrored);
+    for (const auto chosen : {sharded, mirrored})
+    {
+        config = original;
+        config.mtp.terminal_head_policy = chosen;
+        for (const auto &plan : ExecutionPlanBuilder{}.buildAllPlans(config, model, cluster))
+            EXPECT_EQ(plan.runtime.mtp.terminal_head_policy, chosen);
+    }
 }
 
 /** @test Real hardware, full-model stage and equal shares bound the measured clique. */

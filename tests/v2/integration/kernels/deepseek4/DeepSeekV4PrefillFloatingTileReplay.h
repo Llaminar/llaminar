@@ -12,6 +12,12 @@ namespace llaminar2::test
     /** @brief Native persistent weight encoding of one replayed projection (original CUDA bridge IDs). */
     enum class PrefillFloatingTileEncoding : std::int8_t { FP32 = -1, FP16 = 0, BF16 = 1 };
 
+    /**
+     * @brief Production delivery form of the tile. The position-major forms exist for FP32
+     * weights only and name their (pass rows, lookahead) policy: (8, 2), (8, 1) and (4, 2).
+     */
+    enum class PrefillFloatingTileForm : std::uint8_t { WarpColumn, PositionMajor8x2, PositionMajor8x1, PositionMajor4x2 };
+
     /** @brief Original physical roots of one resident floating projection and its device live count. */
     struct PrefillFloatingTileReplayBinding
     {
@@ -25,6 +31,7 @@ namespace llaminar2::test
         unsigned columns;
         unsigned reduction;
         PrefillFloatingTileEncoding encoding;
+        PrefillFloatingTileForm form = PrefillFloatingTileForm::WarpColumn;
     };
 
     /** @brief CTAs of the replay's deliberately small resident grid; every CTA recycles its scratch. */

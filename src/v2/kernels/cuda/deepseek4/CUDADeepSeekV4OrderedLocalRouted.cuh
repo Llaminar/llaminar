@@ -10,10 +10,11 @@
 
 #include "CUDADeepSeekV4GroupedPostExperts.cuh"
 #include "kernels/cuda/moe/CUDAResidentPackedExpertDecode.cuh"
+#include "kernels/deepseek4/DeepSeekV4CompactRoute.h"
 
 namespace llaminar2::deepseek4::cuda::post_attention
 {
-    /** @brief Original compact route identity and its one prepared expert descriptor slot. */
+    /** @brief Original compact route identity and its one prepared expert descriptor slot; no group on a CPU-owned route. */
     struct ExactLocalRoute { int group, expert; };
 
     /** @brief The original local compact route identity, independent of placement authority. */
@@ -23,17 +24,17 @@ namespace llaminar2::deepseek4::cuda::post_attention
         const int *slots;
         const int *originalToGrouped;
         int experts, topK;
+        bool external = false; ///< CPU experts own some routes. The grouping leaves those at -1.
     };
 
-    /** @return An exact local route from both original grouping directions. */
+    /** @return An exact local route from both original grouping directions, or group -1 for an admitted external route. */
     [[nodiscard]] __device__ __forceinline__ ExactLocalRoute
     exactLocalRoute(CompactLocalRouteMap owner, unsigned slot, unsigned live)
     {
         const int group = owner.originalToGrouped[slot];
         const int expertIndex = static_cast<int>(owner.ids[slot]);
-        if (group < 0 || static_cast<unsigned>(group) >= live || owner.slots[group] != static_cast<int>(slot) ||
-            expertIndex < 0 || expertIndex >= owner.experts)
-            __trap();
+        const auto kind = classifyCompactRoute(owner.slots, group, slot, live, expertIndex, owner.experts, owner.external);
+        if (kind == CompactRouteOwner::Invalid) __trap();
         return {group, expertIndex};
     }
 
@@ -44,6 +45,8 @@ namespace llaminar2::deepseek4::cuda::post_attention
      * @param rows The positive live token count of the retained caller, never padded work.
      * @param scratch One CTA's canonical ascending K-partition scratch.
      * @param grid Orders all Gate/Up publications before any Down role, then the original router-order fold.
+     * @note Without route weights the Down rows stay raw: the cohort applies the weights after its shard sum, as serial
+     * decode does. Both forms add the same ordered K partitions.
      */
     __device__ __forceinline__ void publishOrderedLocalRouted(const NativeGroupedPostExperts &routed,
         CompactLocalRouteMap owner, unsigned rows, expert::ResidentExpertDecodeScratch &scratch, cooperative_groups::grid_group grid)
@@ -62,6 +65,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
         {
             const auto slot = static_cast<unsigned>(job / gateStripes);
             const auto route = exactLocalRoute(owner, slot, live);
+            if (route.group < 0) continue;
             const auto row = static_cast<std::size_t>(slot / topK);
             const auto group = static_cast<std::size_t>(route.group);
             expert::publishResidentPackedExpertDecodeGateUpTile(gate.gate[route.expert], gate.up[route.expert],
@@ -74,11 +78,14 @@ namespace llaminar2::deepseek4::cuda::post_attention
         {
             const auto slot = static_cast<unsigned>(job / downStripes);
             const auto route = exactLocalRoute(owner, slot, live);
+            if (route.group < 0) continue;
             const auto group = static_cast<std::size_t>(route.group);
             expert::publishResidentPackedExpertDecodeDownTile(down.down[route.expert],
                 down.swigluCodes + group * down.reduction, down.swigluScales + group * swigluPackets,
-                static_cast<int>((job % downStripes) * stripe), expert::ResidentExpertDecodeDownPublication::PreweightedOrderedGroupedRoute,
-                down.weights[group], down.output + group * down.columns, scratch);
+                static_cast<int>((job % downStripes) * stripe), down.weights
+                    ? expert::ResidentExpertDecodeDownPublication::PreweightedOrderedGroupedRoute
+                    : expert::ResidentExpertDecodeDownPublication::UnweightedPartial,
+                down.weights ? down.weights[group] : 0.0f, down.output + group * down.columns, scratch);
         }
         grid.sync();
     }

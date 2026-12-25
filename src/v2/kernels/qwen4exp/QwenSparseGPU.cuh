@@ -1394,7 +1394,7 @@ __global__ __launch_bounds__(256, 2) void rotateQueries(QwenSparseAttention p)
     const auto r = replay(p.replay, p.row_capacity, p.token_capacity);
     const int row = int(blockIdx.x), head = int(blockIdx.y), d = int(threadIdx.x);
     if (row >= r.live_rows) return;
-    const int kv_head = (p.query_head_start + head) / 12 - p.kv_head_start;
+    const int kv_head = (p.query_head_start + head) / p.gqa_group_size - p.kv_head_start;
     const auto *rotation = p.kv.keys.rotations[kv_head];
     const auto offset = (std::size_t(row) * p.query_heads + head) * 256;
     __shared__ float query[256];
@@ -1428,7 +1428,7 @@ __global__ __launch_bounds__(256, 2) void selectedAttentionPartitions(QwenSparse
     const int row = int(blockIdx.x);
     const int head = int(blockIdx.y);
     const int d = int(threadIdx.x);
-    const int kv_head = (p.query_head_start + head) / 12 - p.kv_head_start;
+    const int kv_head = (p.query_head_start + head) / p.gqa_group_size - p.kv_head_start;
     auto &partial = p.gpu_partials[(std::size_t(row) * p.query_heads + head) * QwenSparsePartitions + blockIdx.z];
     float *output = partial.weighted;
     if (row >= r.live_rows) return; // Spare query capacity owns no native reads or partial writes.
@@ -1585,10 +1585,15 @@ __global__ __launch_bounds__(256, 2) void selectedAttentionPartitionsSharedKV(Qw
     const int row = int(blockIdx.x);
     const int d = int(threadIdx.x);
     if (row >= r.live_rows) return;
-    const int aligned_global_start = (p.query_head_start / GroupHeads) * GroupHeads;
-    const int g0 = aligned_global_start + int(blockIdx.y) * GroupHeads;
-    const int g1 = g0 + GroupHeads;
-    const int kv_head = g0 / 12 - p.kv_head_start;
+    const int gqa = p.gqa_group_size;
+    const int sub = (gqa + GroupHeads - 1) / GroupHeads;
+    const int first_slot = (p.query_head_start / gqa) * sub + (p.query_head_start % gqa) / GroupHeads;
+    const int slot = first_slot + int(blockIdx.y);
+    const int kv_group = slot / sub;
+    const int sub_idx = slot % sub;
+    const int g0 = kv_group * gqa + sub_idx * GroupHeads;
+    const int g1 = min(g0 + GroupHeads, (kv_group + 1) * gqa);
+    const int kv_head = kv_group - p.kv_head_start;
     const int head_begin = max(0, g0 - p.query_head_start);
     const int head_end = min(p.query_heads, g1 - p.query_head_start);
     const int group_heads = head_end - head_begin;
@@ -1992,7 +1997,7 @@ __global__ __launch_bounds__(256, 2) void reduceAttentionPartitions(QwenSparseAt
         if (d == 0 && p.observations && !p.terminal_row_only) p.observations[row * p.query_heads + head] = {};
         return;
     }
-    const int kv_head = (p.query_head_start + head) / 12 - p.kv_head_start;
+    const int kv_head = (p.query_head_start + head) / p.gqa_group_size - p.kv_head_start;
     const auto *parts = p.gpu_partials + (std::size_t(row) * p.query_heads + head) * Parts;
     float *output = p.output + (std::size_t(row) * p.query_heads + head) * 256;
     __shared__ float scales[Parts];

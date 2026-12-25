@@ -86,7 +86,9 @@ namespace llaminar2
         Params params_;
         const float *retained_in_ptr_ = nullptr;
         float *retained_out_ptr_ = nullptr;
+        size_t retained_seq_len_ = 0;
         size_t retained_send_count_ = 0;
+        size_t retained_full_stride_ = 0;
 
         /// Execute using new CollectiveContext infrastructure
         bool executeViaCollectiveContext();

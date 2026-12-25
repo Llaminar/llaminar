@@ -30,6 +30,8 @@ namespace llaminar2::cuda::grouped_verifier_qsa
         Q6Fast,
         Q5Fast,
         Q4Fast,
+        Q6Fast_HC6,
+        FloatMixed,
         GeneralCompat,
     };
 
@@ -44,7 +46,11 @@ namespace llaminar2::cuda::grouped_verifier_qsa
         bool inj_fast_ok = true) noexcept
     {
         if (!inj_fast_ok || !key_fast_ok || !query_fast_ok ||
-            hc_down_cb != 19u || hc_up_cb != 19u || wq_cb != wk_cb || wq_cb != wv_cb)
+            hc_down_cb != 19u || wq_cb != wk_cb || wq_cb != wv_cb)
+            return VerifierQSACodebookMode::GeneralCompat;
+        if (hc_up_cb == 8u)
+            return (wq_cb == 8u) ? VerifierQSACodebookMode::Q6Fast_HC6 : VerifierQSACodebookMode::GeneralCompat;
+        if (hc_up_cb != 19u)
             return VerifierQSACodebookMode::GeneralCompat;
         if (wq_cb == 19u) return VerifierQSACodebookMode::Q8Only;
         if (wq_cb == 8u)  return VerifierQSACodebookMode::Q6Fast;
@@ -89,6 +95,7 @@ namespace llaminar2::cuda::grouped_verifier_qsa
         VerifierProjection hc_down{};
         float *activated_down_out = nullptr;
         DeviceNativeQuantisedMatrixDesc hc_up_weights{};
+        PrefillMatrixOperand hc_up_float{}; ///< Non-Absent when hc_up is FP16/BF16/FP32.
         float *read_logits_out = nullptr;
         float *mixed_out = nullptr;
 
@@ -182,7 +189,10 @@ namespace llaminar2::cuda::grouped_verifier_qsa
         alloc(5, M * (R / 32u) * sizeof(float));
         alloc(6, M * H * sizeof(std::int8_t));
         alloc(7, M * (H / 32u) * sizeof(float));
-        alloc(8, (row_capacity == 1) ? ((4u * H / 32u) * R * sizeof(float)) : 0u);
+        const std::size_t m1_flat_floats = (row_capacity == 1)
+            ? std::max<std::size_t>((4u * H / 32u) * R, (H / 32u) * 10240u)
+            : 0u;
+        alloc(8, m1_flat_floats * sizeof(float));
         return cur;
     }
 

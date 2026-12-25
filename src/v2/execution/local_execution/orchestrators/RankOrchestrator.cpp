@@ -3,6 +3,7 @@
  * @brief RankOrchestrator construction, lifecycle, and rank_orchestrator_detail helpers.
  */
 #include "RankOrchestratorInternal.h"
+#include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
 #include "models/ModelCapabilities.h"
 #include <chrono>
 #include <iomanip>
@@ -988,6 +989,7 @@ namespace llaminar2
                 // Build unified WeightManagerConfig
                 WeightManagerConfig wm_config;
                 wm_config.tp_config = dense_tp_enabled ? tp_config : nullptr;
+                wm_config.deepseek_v4_family = config_.deepseek_v4_routed_prefill_arithmetic;
                 wm_config.sharding = SchemaFactoryRegistry::getWeightShardingConfig(model_ctx_->architecture());
                 if (routedOverlayUsesExpertIdApportionment(config_.moe_routed_expert_plan))
                 {
@@ -1374,6 +1376,10 @@ namespace llaminar2
                                                  runner_config.ordinary_terminal_projection = config_.ordinary_terminal_projection;
                                                  runner_config.activation_precision = config_.activation_precision;
                                                  runner_config.deepseek_v4_routed_prefill_arithmetic = config_.deepseek_v4_routed_prefill_arithmetic;
+                                                 for (const auto &member : config_.dspark_cuda)
+                                                     if (member->participant().device == device_id) runner_config.dspark_cuda = member;
+                                                 if (!config_.dspark_cuda.empty() && !runner_config.dspark_cuda)
+                                                     throw std::logic_error("DeepSeek-V4 speculation has no declaration for " + device_id.toString());
                                                  runner_config.fused_attention_backend = config_.fused_attention_backend;
                                                  runner_config.kv_cache_scale_k = config_.kv_cache_scale_k;
                                                  runner_config.kv_cache_scale_v = config_.kv_cache_scale_v;
@@ -5030,6 +5036,18 @@ namespace llaminar2
 
         if (all_local_logits)
         {
+            if (!device_runners_.empty() && device_runners_[0])
+            {
+                if (auto tok = device_runners_[0]->consumeCPUOrdinaryShadowTop1())
+                {
+                    for (size_t i = 1; i < device_runners_.size(); ++i)
+                    {
+                        if (device_runners_[i])
+                            (void)device_runners_[i]->consumeCPUOrdinaryShadowTop1();
+                    }
+                    return *tok;
+                }
+            }
             /*
              * CPU LocalTP has no graph-stream handoff to consume: the current
              * LOGITS_LOCAL tensors are ordinary host-resident shard rows.  Use

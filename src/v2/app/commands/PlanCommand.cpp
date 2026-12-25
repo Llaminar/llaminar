@@ -153,6 +153,8 @@ namespace llaminar2
                 std::cout << "=== Automatic Execution Plan ===\n"
                           << "Model: " << request.model_path << '\n'
                           << "Strategy: " << orchestrationStrategyName(selected.candidate().strategy()) << '\n'
+                          << (selected.candidate().speculationNote()
+                                  ? "Speculation: " + selected.candidate().speculationNote()->text + '\n' : std::string{})
                           << "Candidates: " << selected.counts().evaluated << " admitted ("
                           << selected.counts().capacity_rejected << " capacity-rejected)\n"
                           << "Expected workload: " << selected.cost().workload().promptTokens()

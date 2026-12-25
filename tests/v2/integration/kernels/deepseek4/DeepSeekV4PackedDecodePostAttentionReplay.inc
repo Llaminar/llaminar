@@ -17,8 +17,9 @@
  * @param packedFormat Original prepared expert source name, not a physical decoder ID.
  * @param intermediate Expert width for the original direct or split-K example.
  * @param allFloatingRoles Also exercise mixed floating and packed expert roles with FP32 attention projection.
+ * @param topK Original router slots per row; values around the K1024 Down panel exercise whole, ragged and repeated panels.
  */
-void DeepSeekV4CUDAKernels::replayPackedDecodePost(const char *packedFormat, int intermediate, bool allFloatingRoles)
+void DeepSeekV4CUDAKernels::replayPackedDecodePost(const char *packedFormat, int intermediate, bool allFloatingRoles, int topK)
 {
     namespace backend = llaminar2::deepseek4::cuda;
     namespace q8 = llaminar2::device_q8_activation_contract;
@@ -32,7 +33,9 @@ void DeepSeekV4CUDAKernels::replayPackedDecodePost(const char *packedFormat, int
     // keeping the mixed floating-format cross product small.
     const int width = allFloatingRoles ? 256 : 1024;
     constexpr int hc = 4, mixWidth = (2 + hc) * hc;
-    constexpr int experts = 3, topK = 2, groups = 2, rank = 128;
+    constexpr int groups = 2, rank = 128;
+    ASSERT_GE(topK, 2);
+    const int experts = topK + 1;
     constexpr float guard = -1799.125f, clamp = 0.125f, routeScale = 1.125f;
     constexpr std::uint64_t generation = 110u;
     constexpr int gateParts = llaminar2::CUDAMoEBatchInvariantPolicy::gate_up_k_partitions;
@@ -292,7 +295,9 @@ void DeepSeekV4CUDAKernels::replayPackedDecodePost(const char *packedFormat, int
         ASSERT_TRUE(graph.endCapture());
         ASSERT_EQ(graph.computeNodeCount(), 1u);
         ASSERT_TRUE(graph.instantiate());
+        DeviceBuffer<int> visits(llaminar2::sampling_math::kDeviceGenerationControlCount);
         auto suffixBinding = binding;
+        suffixBinding.visit = {visits.data + GridVisit::offset(GridPhase::Decode), 0, 1};
         suffixBinding.attention = backend::ReducedAttentionHCBinding{attentionHC, {}, {}};
         foreign = suffixBinding;
         foreign.localOwnership = Owner::ParticipantAssigned;
@@ -346,7 +351,17 @@ void DeepSeekV4CUDAKernels::replayPackedDecodePost(const char *packedFormat, int
             else
             {
                 upload(routerGate, bits);
-                upload(bias, frame == 1 ? std::vector{1.5f, 0.125f, -0.75f} : std::vector{-0.75f, 0.125f, 1.5f});
+                // Three experts keep the original recorded scores; wider
+                // rosters use the same descending-then-ascending ramp.
+                std::vector<float> scores{1.5f, 0.125f, -0.75f};
+                if (experts != 3)
+                {
+                    scores.resize(experts);
+                    for (int e = 0; e < experts; ++e)
+                        scores[e] = 1.5f - 2.25f * static_cast<float>(e) / static_cast<float>(experts - 1);
+                }
+                if (frame != 1) std::reverse(scores.begin(), scores.end());
+                upload(bias, scores);
             }
             reset();
             gpu_->groupedProjection(grouped, stream_);
@@ -372,7 +387,13 @@ void DeepSeekV4CUDAKernels::replayPackedDecodePost(const char *packedFormat, int
             ASSERT_TRUE(cudaMoE_softmax_topk(logits.data, ids.data, weights.data, 1, experts, topK, true, ordinal, stream_, nullptr));
             ASSERT_TRUE(cudaMoE_scale_route_weights(weights.data, 1, topK, routeScale, nullptr, ordinal, stream_));
             const auto selected = download(ids);
-            if (frame == 3) EXPECT_EQ(selected, (std::vector<float>{0.f, 1.f}));
+            if (frame == 3)
+            {
+                // A complete tie selects the lowest original expert IDs in order.
+                std::vector<float> lowest(topK);
+                std::iota(lowest.begin(), lowest.end(), 0.f);
+                EXPECT_EQ(selected, lowest);
+            }
             upload(controlIDs, std::vector<int>(selected.begin(), selected.end()));
             const auto x = download(normalized);
             std::vector<std::int8_t> hidden(width);
@@ -466,7 +487,7 @@ void DeepSeekV4CUDAKernels::replayPackedDecodePost(const char *packedFormat, int
             EXPECT_EQ(download(hiddenCodes), expectedHidden);
             EXPECT_EQ(download(swigluCodes), swi);
             EXPECT_EQ(download(sharedCodes), unweighted);
-            EXPECT_EQ(download(owners), (std::vector<int>{0, 0}));
+            EXPECT_EQ(download(owners), std::vector<int>(topK, 0));
             const auto published = download(runtime);
             for (int e = 0; e < experts; ++e)
             {
@@ -478,7 +499,9 @@ void DeepSeekV4CUDAKernels::replayPackedDecodePost(const char *packedFormat, int
             // local wo_a and projection pack banks must stay entirely unused.
             reset();
             upload(wo, reference[1]);
+            seedDecodePost(visits);
             ASSERT_TRUE(suffixGraph.launch());
+            observedGrids(visits, GridPhase::Decode, 1);
             EXPECT_EQ(download(low), std::vector<float>(low.count, guard));
             EXPECT_EQ(download(projectionCodes), std::vector<std::int8_t>(projectionCodes.count, -128));
             EXPECT_EQ(download(projectionScales), std::vector<float>(projectionScales.count, guard));
@@ -507,6 +530,25 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentPackedExpertDecodeReplay)
         {
             SCOPED_TRACE(width);
             ASSERT_NO_FATAL_FAILURE(replayPackedDecodePost(format.label, width, false));
+        }
+    }
+}
+
+/**
+ * @test The K1024 device-only Down panel keeps the ordered split-K arithmetic of the standalone operators.
+ * @details Every admitted packed source replays DeepSeek-V4's expert width with a partial panel,
+ * exactly one panel, one panel plus a single route, and two panels plus a ragged third, each
+ * across dirty repeated frames and a router tie.
+ */
+TEST_F(DeepSeekV4CUDAKernels, ResidentPackedExpertDecodeK1024PanelReplay)
+{
+    for (const auto &format : llaminar2::test::quantizedVerifierFormats())
+    {
+        SCOPED_TRACE(format.label);
+        for (const int topK : {2, 6, 7, 13})
+        {
+            SCOPED_TRACE(topK);
+            ASSERT_NO_FATAL_FAILURE(replayPackedDecodePost(format.label, 1024, false, topK));
         }
     }
 }

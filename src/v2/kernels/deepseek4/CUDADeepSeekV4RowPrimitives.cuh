@@ -377,6 +377,11 @@ __device__ inline void quantizeShared(ActivationQuant quant, float *vec, int dim
         }
         __syncthreads();
     }
+    else if (quant == ActivationQuant::HadamardE4M3)
+    {
+        // Decode and counted prefill both defer BF16 rounding to the scorer.
+        hadamardShared(vec, dim);
+    }
     else if (quant == ActivationQuant::HadamardFP4)
     {
         hadamardShared(vec, dim);
@@ -390,10 +395,37 @@ __device__ inline void quantizeShared(ActivationQuant quant, float *vec, int dim
     }
 }
 
-/** @brief qat::packIndexerKey of a shared (already rotated) vector; all threads must call. */
+/** @brief One warp owns the four K32 stripes of a Hadamard head. Round before
+ * absmax, then publish one scale across all stripes for both Q and K. The
+ * caller joins the warp's stores before reusing either shared bank. */
+__device__ __forceinline__ void packHopperIndexerHead(const float *head, std::uint8_t *bytes, float *scaleOut)
+{
+    const unsigned lane = threadIdx.x & 31u;
+    float x[4], peak = 0.f;
+#pragma unroll
+    for (unsigned p = 0; p < 4; ++p)
+    {
+        x[p] = qat::decodeBF16(qat::encodeBF16(head[lane + 32 * p]));
+        peak = fmaxf(peak, fabsf(x[p]));
+    }
+    for (int d = 16; d; d >>= 1) peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, d));
+    const float scale = qat::exp2i(qat::fp8ScaleExponent(peak));
+    if (!lane) *scaleOut = scale;
+#pragma unroll
+    for (unsigned p = 0; p < 4; ++p) bytes[lane + 32 * p] = qat::encodeE4M3(x[p] / scale);
+}
+
+/** @brief Pack a shared (already rotated) vector; all threads must call. */
 __device__ inline void packIndexerShared(const PackedIndexerKeyFormat &format, const float *vec, int *exponents,
                                          std::uint8_t *entry)
 {
+    if (format.fp8())
+    {
+        if (threadIdx.x < 32)
+            packHopperIndexerHead(vec, entry, reinterpret_cast<float *>(entry + kHopperIndexerFormat.scaleOffset()));
+        __syncthreads();
+        return;
+    }
     blockExponents(vec, format.scaleCount(), kFP4BlockSize, true, exponents);
     for (int t = threadIdx.x; t < format.headDim / 2; t += kThreads)
     {
@@ -526,7 +558,7 @@ __device__ __forceinline__ void finishCompletedCompressorInterval(const PoolArgs
     else
     {
         hadamardShared(vec, d);
-        packIndexerShared({d}, vec, exponents, entry);
+        packIndexerShared({d, g.indexerStorage}, vec, exponents, entry);
     }
 }
 

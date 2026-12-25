@@ -23,6 +23,7 @@
 #include "TPAllreduceStage.h"
 #include <memory>
 #include <optional>
+#include "execution/moe/RoutedProjectionWorkspaceOwnership.h"
 #include <string>
 
 namespace llaminar2
@@ -99,12 +100,22 @@ namespace llaminar2
         [[nodiscard]] virtual DeviceMoEWeightFormat weightFormat() const noexcept = 0;
         [[nodiscard]] virtual ResidentExpertPrefillWorkspace prepareResident(
             DeviceWorkspaceManager &workspace, void *stream) = 0;
+        /**
+         * @brief Bind the same fragment bank for the fixed rows of one grouped-verifier width.
+         * @param workspace Admitted workspace of the enclosing graph.
+         * @param stream Exact cold stream of the enclosing capture.
+         * @details The width is captured, so no live row count may exist.
+         */
+        [[nodiscard]] virtual ResidentExpertPrefillWorkspace prepareResidentVerifier(
+            DeviceWorkspaceManager &workspace, void *stream) = 0;
         virtual void validatePreparedStorage() const = 0;
         virtual void invalidate() = 0;
     };
 
     /** @brief Return only the source of the authentic original local F fold, never a lookalike stage. */
     [[nodiscard]] std::shared_ptr<ICUDAMoEResidentShardSource> originalCUDAUngatedShardSource(const IComputeStage &fold);
+    /** @brief Borrow the original unweighted slot producer for an external cohort reducer. */
+    [[nodiscard]] std::shared_ptr<ICUDAMoEResidentShardSource> originalCUDAMappedShardSource(const IComputeStage &compute);
     /** @brief Match the other original stage to the same sealed source. */
     [[nodiscard]] bool isOriginalCUDAIntermediateShardCompute(const IComputeStage &compute,
         const ICUDAMoEResidentShardSource &source);
@@ -190,7 +201,8 @@ namespace llaminar2
      */
     MoEIntermediateShardLocalPartial appendMoEIntermediateShardPipeline(
         ComputeGraph &graph, MoEIntermediateShardPipelineParams params,
-        const MoEOverlayParticipantLayerBank &source);
+        const MoEOverlayParticipantLayerBank &source,
+        RoutedProjectionWorkspaceOwnership ownership = RoutedProjectionWorkspaceOwnership::IncludesGenericProjections);
 
     /** @brief Raw original route-slot partials for the tier-aware reducer's single router multiply. */
     struct MoEIntermediateShardRouteSlots
@@ -406,4 +418,11 @@ namespace llaminar2
      * @return True when the closed Region-2 return+fold+gate region was lowered.
      */
     bool lowerCUDAMappedOverlayReturnFoldGate(ComputeGraph& graph, const std::string& layer_prefix);
+
+    /** @brief Reduce raw GPU fragments in the original slots after the CPU ticket.
+     * @param counted_rows Original device count for prefill; null only for fixed decode.
+     * The shared sum stays explicit. The next ingress owns route weights and broadcast.
+     */
+    void lowerCUDATicketCohortReturn(ComputeGraph &graph, const std::string &layer_prefix,
+        const DeviceRowRange &rows);
 }

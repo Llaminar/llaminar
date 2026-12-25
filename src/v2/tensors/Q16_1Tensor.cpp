@@ -16,7 +16,7 @@
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 
 #include "TensorClasses.h"
-#include "Q16AdaptiveBlockEncoder.h"
+#include "Q16QuantizeSIMD.h"
 #include "../utils/OpenMPUtils.h"
 #include "../utils/Logger.h"
 #include "../utils/Assertions.h"
@@ -1285,57 +1285,29 @@ namespace llaminar2
 
         std::vector<uint8_t> raw_data(total_bytes);
         Q16_1Block *blocks = reinterpret_cast<Q16_1Block *>(raw_data.data());
+        const ISALevel isa = activeISALevel();
 
-::llaminar::v2::noteOpenMPTeamFork();
-#pragma omp parallel for
-        for (size_t block_idx = 0; block_idx < n_blocks; ++block_idx)
+        auto quantize_one = [&](size_t block_idx) noexcept
         {
             const size_t offset = block_idx * Q16_1Block::BLOCK_SIZE;
             const size_t count = std::min(static_cast<size_t>(Q16_1Block::BLOCK_SIZE), total_elements - offset);
+            q16_detail::quantizeQ16Block(src + offset, blocks[block_idx], count, isa);
+        };
 
-            Q16_1Block &block = blocks[block_idx];
-
-            // Find max absolute value in block
-            float max_abs = 0.0f;
-            for (size_t i = 0; i < count; ++i)
+        if (n_blocks <= 4 && !::llaminar::v2::inLexicalWorkshare())
+        {
+            for (size_t block_idx = 0; block_idx < n_blocks; ++block_idx)
+                quantize_one(block_idx);
+        }
+        else
+        {
+            auto do_work = [&]()
             {
-                max_abs = std::max(max_abs, std::abs(src[offset + i]));
-            }
-
-            // Compute scale factor (d = max_abs / 32767 for int16 range)
-            const float d = (max_abs > 1e-10f) ? (max_abs / 32767.0f) : 0.0f;
-            block.d = d; // FP32 scale, no conversion needed
-
-            // Quantize AND compute sum simultaneously
-            int64_t sum_i64 = 0;
-            if (d > 1e-10f)
-            {
-                const float inv_d = 1.0f / d;
-                for (size_t i = 0; i < count; ++i)
-                {
-                    const float val = src[offset + i];
-                    const float scaled = val * inv_d;
-                    const float clamped = std::max(-32767.0f, std::min(32767.0f, scaled));
-                    block.qs[i] = static_cast<int16_t>(std::round(clamped));
-                    sum_i64 += static_cast<int64_t>(block.qs[i]);
-                }
-            }
-            else
-            {
-                for (size_t i = 0; i < count; ++i)
-                {
-                    block.qs[i] = 0;
-                }
-            }
-
-            // Zero-fill partial block tail
-            for (size_t i = count; i < Q16_1Block::BLOCK_SIZE; ++i)
-            {
-                block.qs[i] = 0;
-            }
-
-            // Store pre-computed integer sum (INT32 for wider int16 value range)
-            block.sum_qs = static_cast<int32_t>(sum_i64);
+#pragma omp for schedule(static)
+                for (size_t block_idx = 0; block_idx < n_blocks; ++block_idx)
+                    quantize_one(block_idx);
+            };
+            OMP_WORKSHARE_REGION(do_work);
         }
 
         return std::make_shared<Q16_1Tensor>(shape, raw_data);
@@ -1364,57 +1336,32 @@ namespace llaminar2
         const size_t elements_per_row = cols;
 
         Q16_1Block *blocks = mutable_q16_1_blocks();
+        const ISALevel isa = activeISALevel();
 
-::llaminar::v2::noteOpenMPTeamFork();
-#pragma omp parallel for if (n_blocks > 4)
-        for (size_t block_idx = 0; block_idx < n_blocks; ++block_idx)
+        auto quantize_one = [&](size_t block_idx) noexcept
         {
             const size_t row_idx = block_idx / blocks_per_row;
             const size_t col_block = block_idx % blocks_per_row;
             const size_t col_offset = col_block * Q16_1Block::BLOCK_SIZE;
             const size_t count = std::min(static_cast<size_t>(Q16_1Block::BLOCK_SIZE), cols - col_offset);
-
-            Q16_1Block &block = blocks[block_idx];
-
-            // Source data is row-major: src_data[row * cols + col]
             const float *row_data = src_data + row_idx * elements_per_row + col_offset;
+            q16_detail::quantizeQ16Block(row_data, blocks[block_idx], count, isa);
+        };
 
-            float max_abs = 0.0f;
-            for (size_t i = 0; i < count; ++i)
+        if (n_blocks <= 4 && !::llaminar::v2::inLexicalWorkshare())
+        {
+            for (size_t block_idx = 0; block_idx < n_blocks; ++block_idx)
+                quantize_one(block_idx);
+        }
+        else
+        {
+            auto do_work = [&]()
             {
-                max_abs = std::max(max_abs, std::abs(row_data[i]));
-            }
-
-            const float d = (max_abs > 1e-10f) ? (max_abs / 32767.0f) : 0.0f;
-            block.d = d;
-
-            int64_t sum_i64 = 0;
-            if (d > 1e-10f)
-            {
-                const float inv_d = 1.0f / d;
-                for (size_t i = 0; i < count; ++i)
-                {
-                    const float scaled = row_data[i] * inv_d;
-                    const float clamped = std::max(-32767.0f, std::min(32767.0f, scaled));
-                    const int16_t quantized = static_cast<int16_t>(std::round(clamped));
-                    block.qs[i] = quantized;
-                    sum_i64 += static_cast<int64_t>(quantized);
-                }
-            }
-            else
-            {
-                for (size_t i = 0; i < count; ++i)
-                {
-                    block.qs[i] = 0;
-                }
-            }
-
-            for (size_t i = count; i < Q16_1Block::BLOCK_SIZE; ++i)
-            {
-                block.qs[i] = 0;
-            }
-
-            block.sum_qs = static_cast<int32_t>(sum_i64);
+#pragma omp for schedule(static)
+                for (size_t block_idx = 0; block_idx < n_blocks; ++block_idx)
+                    quantize_one(block_idx);
+            };
+            OMP_WORKSHARE_REGION(do_work);
         }
 
         if (!dequant_cache_.empty())
@@ -1433,13 +1380,13 @@ namespace llaminar2
         {
             constexpr size_t BLOCK_SIZE = BlockType::BLOCK_SIZE;
             BlockType *blocks = static_cast<BlockType *>(dst_blocks);
+            const ISALevel isa = activeISALevel();
 
             auto quantize_one = [&](size_t block_idx) noexcept
             {
                 const size_t offset = block_idx * BLOCK_SIZE;
                 const size_t count = std::min(BLOCK_SIZE, total_elements - offset);
-
-                encodeAdaptiveQ16Block(src_data + offset, count, blocks[block_idx]);
+                q16_detail::quantizeQ16Block(src_data + offset, blocks[block_idx], count, isa);
             };
 
             if (n_blocks <= 4 && !::llaminar::v2::inLexicalWorkshare())

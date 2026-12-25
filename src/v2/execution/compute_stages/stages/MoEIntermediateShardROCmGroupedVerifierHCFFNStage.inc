@@ -103,6 +103,7 @@ namespace
         std::string previous_write;
         std::string branch_norm;
         std::string down;
+        std::string activation;
         std::string up;
         std::string read;
         std::string injection;
@@ -120,9 +121,10 @@ namespace
         const auto *read_op = read_prim ? std::get_if<HC::ResidualRead>(&read_prim->getParams().operation) : nullptr;
         if (!read_op) return false;
 
-        std::string norm_name, up_name, down_name, inj_name;
+        std::string norm_name, up_name, act_name, down_name, inj_name;
         const HC *norm_prim = nullptr;
         const GEMMStage *up_stage = nullptr;
+        const HC *act_prim = nullptr;
         const GEMMStage *down_stage = nullptr;
         for (const auto &dep : read_node->dependencies)
         {
@@ -152,12 +154,39 @@ namespace
         for (const auto &dep : up_node->dependencies)
         {
             const auto *node = graph.getNode(dep);
-            const auto *gemm = node ? dynamic_cast<const GEMMStage *>(node->stage.get()) : nullptr;
-            if (gemm && gemm->getParams().C == up_stage->getParams().A)
+            if (!node) continue;
+            if (const auto *gemm = dynamic_cast<const GEMMStage *>(node->stage.get());
+                gemm && gemm->getParams().C == up_stage->getParams().A)
             {
-                if (down_stage) return false;
+                if (down_stage || act_prim) return false;
                 down_stage = gemm;
                 down_name = dep;
+            }
+            else if (const auto *prim = dynamic_cast<const HC *>(node->stage.get()))
+            {
+                if (const auto *rd = std::get_if<HC::ResidualDown>(&prim->getParams().operation);
+                    rd && rd->output.tensor == up_stage->getParams().A)
+                {
+                    if (down_stage || act_prim) return false;
+                    act_prim = prim;
+                    act_name = dep;
+                }
+            }
+        }
+        if (act_prim)
+        {
+            const auto &rd = std::get<HC::ResidualDown>(act_prim->getParams().operation);
+            const auto *act_node = graph.getNode(act_name);
+            for (const auto &dep : act_node->dependencies)
+            {
+                const auto *node = graph.getNode(dep);
+                const auto *gemm = node ? dynamic_cast<const GEMMStage *>(node->stage.get()) : nullptr;
+                if (gemm && gemm->getParams().C == rd.input.tensor)
+                {
+                    if (down_stage) return false;
+                    down_stage = gemm;
+                    down_name = dep;
+                }
             }
         }
         if (!down_stage) return false;
@@ -176,7 +205,7 @@ namespace
                 inj_name = name;
             }
         }
-        out = {previous_write, norm_name, down_name, up_name, read_name, inj_name};
+        out = {previous_write, norm_name, down_name, act_name, up_name, read_name, inj_name};
         return true;
     }
 
@@ -201,10 +230,16 @@ struct ROCmGroupedVerifierHCFFNDeclaration
     Qwen4ExpPrimitiveStage::BranchRMSNorm branch_norm;
     std::optional<GEMMStage::Params> injection;
     GEMMStage::Params hc_down;
+    std::optional<Qwen4ExpPrimitiveStage::ResidualDown> hc_activation;
     GEMMStage::Params hc_up;
     Qwen4ExpPrimitiveStage::ResidualRead read;
     std::string terminal_name;
+    DeviceMoEWeightFormat routed_weight_format = DeviceMoEWeightFormat::NativeQuantised;
+    bool floating_shared = false;
     std::optional<PeerPushBinding> inline_out_peer_push;
+    std::optional<MoEExpertComputeStage::Params> single_gpu_compute;
+    TensorBase *single_gpu_routed_out = nullptr;
+    BufferId single_gpu_routed_out_buffer_id = BufferId::MOE_COMBINED_OUTPUT;
 };
 
 /** @brief Persistent cooperative per-layer ROCm Grouped Verifier HC+Router+Shared+Routed MoE stage. */
@@ -213,12 +248,15 @@ class ROCmRetainedGroupedVerifierHCFFNStage final
 {
 public:
     explicit ROCmRetainedGroupedVerifierHCFFNStage(ROCmGroupedVerifierHCFFNDeclaration decl)
-        : IComputeStage(decl.binding->device()), decl_(std::move(decl))
+        : IComputeStage(decl.binding ? decl.binding->device() : decl.single_gpu_compute->device_id),
+          decl_(std::move(decl))
     {
-        const auto &p = decl_.binding->params;
-        const int M = p.rows;
-        const int H = static_cast<int>(decl_.binding->original.modelColumns());
+        if (!decl_.binding && !decl_.single_gpu_compute)
+            throw std::invalid_argument("ROCmRetainedGroupedVerifierHCFFN requires binding or single_gpu_compute");
+        const int M = rowsCount();
+        const int H = modelColumns();
         const int R = decl_.low_rank;
+        const int K = topKCount();
 
         auto addInput = [&](TensorBase *t, BufferId id, std::size_t elems) {
             if (!t || t->native_type() != TensorType::FP32)
@@ -236,7 +274,7 @@ public:
         const std::size_t uM = static_cast<std::size_t>(M);
         const std::size_t uH = static_cast<std::size_t>(H);
         const std::size_t uR = static_cast<std::size_t>(R);
-        const std::size_t uK = static_cast<std::size_t>(p.top_k);
+        const std::size_t uK = static_cast<std::size_t>(K);
         const std::size_t uFs = static_cast<std::size_t>(decl_.shared.intermediate);
 
         if (decl_.prev_write)
@@ -257,12 +295,25 @@ public:
         addOutput(dynamic_cast<TensorBase *>(decl_.hc_down.C), *decl_.hc_down.c_buffer_id, uM * uR);
         if (decl_.hc_up.hc_residual_down && decl_.hc_up.hc_residual_down->activated)
             addOutput(decl_.hc_up.hc_residual_down->activated, decl_.hc_up.hc_residual_down->buffer, uM * uR);
+        else if (decl_.hc_activation && decl_.hc_activation->output.tensor)
+            addOutput(decl_.hc_activation->output.tensor, decl_.hc_activation->output.buffer, uM * uR);
         addOutput(dynamic_cast<TensorBase *>(decl_.hc_up.C), *decl_.hc_up.c_buffer_id, uM * 4u * uH);
         addOutput(decl_.read.output.tensor, decl_.read.output.buffer, uM * uH);
         addOutput(decl_.router.output_indices, decl_.router.output_indices_buffer_id, uM * uK);
         addOutput(decl_.router.output_weights, decl_.router.output_weights_buffer_id, uM * uK);
-        addOutput(dynamic_cast<TensorBase *>(p.route_partials.tensor), p.route_partials.id, uM * uK * uH);
-        addOutput(dynamic_cast<TensorBase *>(p.output.tensor), p.output.id, uM * uH);
+        if (decl_.binding)
+        {
+            const auto &p = decl_.binding->params;
+            addOutput(dynamic_cast<TensorBase *>(p.route_partials.tensor), p.route_partials.id, uM * uK * uH);
+            addOutput(dynamic_cast<TensorBase *>(p.output.tensor), p.output.id, uM * uH);
+        }
+        else
+        {
+            const auto &c = *decl_.single_gpu_compute;
+            if (c.canonical_route_contributions)
+                addOutput(c.canonical_route_contributions, c.canonical_route_contributions_buffer_id, uM * uK * uH);
+            addOutput(decl_.single_gpu_routed_out, decl_.single_gpu_routed_out_buffer_id, uM * uH);
+        }
         addOutput(decl_.shared.output, decl_.shared.output_buffer_id, uM * uH);
         if (decl_.shared.gate_scratch)
             addOutput(decl_.shared.gate_scratch, decl_.shared.gate_scratch_buffer_id, uM * uFs);
@@ -288,6 +339,9 @@ public:
     bool supportsBackend(ComputeBackendType backend) const override { return backend == ComputeBackendType::GPU_ROCM; }
     bool isGraphCapturable() const override { return admission_.has_value(); }
     bool supportsGraphCaptureAfterLaunchPreparation() const override { return true; }
+    bool supportsPaddedPrefillGraphCapturePreflight() const override { return true; }
+    bool supportsLazyPrefillGraphCapturePreflight() const override { return true; }
+    bool supportsPaddedPrefillRealLengthContract() const override { return true; }
     GraphLaunchPreparationPolicy graphLaunchPreparationPolicy() const override
     {
         return GraphLaunchPreparationPolicy::CaptureOnly;
@@ -326,12 +380,7 @@ public:
     WorkspaceRequirements getWorkspaceRequirements(int, int = 0, int = 0) const override
     {
         WorkspaceRequirements req;
-        const auto &p = decl_.binding->params;
-        const int H = static_cast<int>(decl_.binding->original.modelColumns());
-        const int Fr = static_cast<int>(decl_.binding->original.localIntermediateColumns());
-        const std::size_t bytes = verifier_hc_ffn::groupedVerifierHCFFNScratchBytes(
-            p.rows, H, decl_.low_rank, decl_.router.num_experts,
-            p.top_k, Fr, decl_.shared.intermediate);
+        const std::size_t bytes = totalScratchBytes();
         req.buffers.emplace_back(kPrefillHCFFNScratchBank, bytes, 64, true,
             WorkspaceExecutionRegime::Any, WorkspaceContentLifetime::SerialGraphFamily);
         return req;
@@ -357,13 +406,15 @@ public:
     std::optional<StageDumpInfo> coldSnapshotPublicationDeclaration() const override
     {
         auto info = buildDumpInfoImpl();
-        const int M = decl_.binding->params.rows;
-        const int H = static_cast<int>(decl_.binding->original.modelColumns());
+        const int M = rowsCount();
+        const int H = modelColumns();
         if (decl_.hc_up.hc_residual_down && decl_.hc_up.hc_residual_down->activated)
             info.addOutput("hc_activated_down", decl_.hc_up.hc_residual_down->activated, M, decl_.low_rank);
+        else if (decl_.hc_activation && decl_.hc_activation->output.tensor)
+            info.addOutput("hc_activated_down", decl_.hc_activation->output.tensor, M, decl_.low_rank);
         if (auto *up_t = dynamic_cast<TensorBase *>(decl_.hc_up.C))
             info.addOutput("hc_read_logits", up_t, M, 4 * H);
-        if (auto *routed_t = dynamic_cast<TensorBase *>(decl_.binding->params.output.tensor))
+        if (auto *routed_t = routedOutTensor())
             info.addOutput("routed_out", routed_t, M, H);
         if (decl_.shared.output)
             info.addOutput("shared_output", decl_.shared.output, M, H);
@@ -399,10 +450,12 @@ public:
         if (decl_.hc_up.hc_residual_down && decl_.hc_up.hc_residual_down->activated)
             addCand(FullNativeHCFFNOutputRole::HCActivated, decl_.hc_up.hc_residual_down->activated,
                     decl_.hc_up.hc_residual_down->buffer);
+        else if (decl_.hc_activation && decl_.hc_activation->output.tensor)
+            addCand(FullNativeHCFFNOutputRole::HCActivated, decl_.hc_activation->output.tensor,
+                    decl_.hc_activation->output.buffer);
         if (decl_.hc_up.c_buffer_id)
             addCand(FullNativeHCFFNOutputRole::HCUp, dynamic_cast<const TensorBase *>(decl_.hc_up.C), *decl_.hc_up.c_buffer_id);
-        addCand(FullNativeHCFFNOutputRole::Routed, dynamic_cast<const TensorBase *>(decl_.binding->params.output.tensor),
-                decl_.binding->params.output.id);
+        addCand(FullNativeHCFFNOutputRole::Routed, routedOutTensor(), routedOutBufferId());
         addCand(FullNativeHCFFNOutputRole::Shared, decl_.shared.output, decl_.shared.output_buffer_id);
         if (decl_.shared.gate_scratch)
             addCand(FullNativeHCFFNOutputRole::SharedGate, decl_.shared.gate_scratch, decl_.shared.gate_scratch_buffer_id);
@@ -453,18 +506,21 @@ public:
             return true;
         }
         setGPUStream(stream);
-        const auto &p = decl_.binding->params;
-        const int H = static_cast<int>(decl_.binding->original.modelColumns());
-        const int Fr = static_cast<int>(decl_.binding->original.localIntermediateColumns());
+        const int M = rowsCount();
+        const int H = modelColumns();
+        const int Fr = routedIntermediate();
+        const int K = topKCount();
 
         for (auto &in : inputs_)
             in.lease = TransferEngine::instance().retainCapturedDeviceStorage(*in.tensor, device(), in.bytes);
         for (auto &out : outputs_)
             out.lease = TransferEngine::instance().retainCapturedDeviceStorage(*out.tensor, device(), out.bytes);
 
-        const std::size_t scratch_bytes = verifier_hc_ffn::groupedVerifierHCFFNScratchBytes(
-            p.rows, H, decl_.low_rank, decl_.router.num_experts,
-            p.top_k, Fr, decl_.shared.intermediate);
+        const bool floating_routed = deviceMoEWeightFormatIsFloating(decl_.routed_weight_format);
+        const std::size_t base_scratch = verifier_hc_ffn::groupedVerifierHCFFNScratchBytes(
+            M, H, decl_.low_rank, decl_.router.num_experts,
+            K, Fr, decl_.shared.intermediate, floating_routed, decl_.floating_shared);
+        const std::size_t scratch_bytes = totalScratchBytes();
         scratch_ = workspace_->retainBuffer(kPrefillHCFFNScratchBank, 0, scratch_bytes);
         if (!scratch_ || !scratch_->data())
             throw std::runtime_error("ROCmRetainedGroupedVerifierHCFFN failed to retain scratch bank");
@@ -479,11 +535,11 @@ public:
         };
 
         verifier_hc_ffn::GroupedVerifierHCFFNInvocation inv{};
-        inv.row_capacity = p.rows;
+        inv.row_capacity = M;
         inv.live_rows = resolvePrefillHCFFNLiveRowsPtr(
             decl_.hc_rows.liveRows, decl_.router.active_row_count_device, device());
         inv.num_experts = decl_.router.num_experts;
-        inv.top_k = p.top_k;
+        inv.top_k = K;
         inv.routed_intermediate = Fr;
         inv.shared_intermediate = decl_.shared.intermediate;
         inv.norm_topk_prob = decl_.router.norm_topk_prob;
@@ -513,18 +569,23 @@ public:
                 throw std::runtime_error("ROCmRetainedGroupedVerifierHCFFN failed to export hc_injection");
             inv.hc.injection_out = static_cast<float *>(dynamic_cast<TensorBase *>(decl_.injection->C)->gpu_data_ptr());
         }
+        const bool two_term_up = decl_.hc_up.hc_residual_down.has_value();
         if (!exportVerifierHCFFNMatrixOperand(
                 decl_.hc_down.prepared_store->gemmKernel(*decl_.hc_down.prepared_ref),
-                decl_.low_rank, 4 * H, false, false, inv.hc.hc_down) ||
+                decl_.low_rank, 4 * H, true, false, inv.hc.hc_down) ||
             !exportVerifierHCFFNMatrixOperand(
                 decl_.hc_up.prepared_store->gemmKernel(*decl_.hc_up.prepared_ref),
-                4 * H, decl_.low_rank, false, true, inv.hc.hc_up))
+                4 * H, decl_.low_rank, true, two_term_up, inv.hc.hc_up))
             throw std::runtime_error("ROCmRetainedGroupedVerifierHCFFN failed to export HC operands");
+        inv.hc.two_term_up = two_term_up &&
+            (inv.hc.hc_up.encoding == verifier_hc_ffn::WeightEncoding::NativeQuantised);
         inv.hc.raw_down_out = static_cast<float *>(dynamic_cast<TensorBase *>(decl_.hc_down.C)->gpu_data_ptr());
         inv.hc.activated_down_out = output_demand_.contains(FullNativeHCFFNOutputRole::HCActivated)
-            ? ((decl_.hc_up.hc_residual_down && decl_.hc_up.hc_residual_down->activated)
-                   ? static_cast<float *>(decl_.hc_up.hc_residual_down->activated->gpu_data_ptr())
-                   : inv.hc.raw_down_out)
+            ? (decl_.hc_activation
+                   ? static_cast<float *>(decl_.hc_activation->output.tensor->gpu_data_ptr())
+                   : ((decl_.hc_up.hc_residual_down && decl_.hc_up.hc_residual_down->activated)
+                          ? static_cast<float *>(decl_.hc_up.hc_residual_down->activated->gpu_data_ptr())
+                          : inv.hc.raw_down_out))
             : nullptr;
         inv.hc.read_logits_out = static_cast<float *>(dynamic_cast<TensorBase *>(decl_.hc_up.C)->gpu_data_ptr());
         inv.hc.optional_read_logits_omittable = !output_demand_.contains(FullNativeHCFFNOutputRole::HCUp);
@@ -543,13 +604,13 @@ public:
 
         if (!exportVerifierHCFFNMatrixOperand(
                 decl_.shared.prepared_store->gemmKernel(*decl_.shared.prepared_ref_gate),
-                decl_.shared.intermediate, H, false, false, inv.shared_gate, true) ||
+                decl_.shared.intermediate, H, true, false, inv.shared_gate, true) ||
             !exportVerifierHCFFNMatrixOperand(
                 decl_.shared.prepared_store->gemmKernel(*decl_.shared.prepared_ref_up),
-                decl_.shared.intermediate, H, false, false, inv.shared_up, true) ||
+                decl_.shared.intermediate, H, true, false, inv.shared_up, true) ||
             !exportVerifierHCFFNMatrixOperand(
                 decl_.shared.prepared_store->gemmKernel(*decl_.shared.prepared_ref_down),
-                H, decl_.shared.intermediate, false, false, inv.shared_down, true))
+                H, decl_.shared.intermediate, true, false, inv.shared_down, true))
             throw std::runtime_error("ROCmRetainedGroupedVerifierHCFFN failed to export shared expert operands");
         inv.shared_gate_inp = static_cast<const float *>(requireWeightPtr(decl_.shared_gate_inp));
         inv.shared_gate_scratch = (decl_.shared.gate_scratch && output_demand_.contains(FullNativeHCFFNOutputRole::SharedGate))
@@ -559,31 +620,75 @@ public:
         inv.shared_output = output_demand_.contains(FullNativeHCFFNOutputRole::Shared)
             ? static_cast<float *>(decl_.shared.output->gpu_data_ptr()) : nullptr;
 
-        inv.runtime_layer = p.runtime->deviceLayerState(decl_.binding->layer);
+        if (decl_.single_gpu_compute)
+            ensureROCmSingleGPULocalMoERuntimeBankPrepared(*decl_.single_gpu_compute, H, Fr, stream);
+        IMoERuntimeTable *const rt = runtimeTable();
+        inv.runtime_layer = rt ? rt->deviceLayerState(layerIndex()) : nullptr;
         if (!inv.runtime_layer)
             throw std::runtime_error("ROCmRetainedGroupedVerifierHCFFN missing device runtime layer state");
+        inv.routed_weight_format = decl_.routed_weight_format;
         inv.routed_gate_k_partitions = decl_.routed_gate_kb;
         inv.routed_up_k_partitions = decl_.routed_up_kb;
         inv.routed_down_k_partitions = decl_.routed_down_kb;
 
         std::uint64_t gu_mask = 0u, dn_mask = 0u;
-        for (const auto &desc : decl_.binding->descriptors)
+        if (decl_.binding)
         {
-            if (desc.gate.valid()) gu_mask |= (1ull << desc.gate.codebook_id);
-            if (desc.up.valid())   gu_mask |= (1ull << desc.up.codebook_id);
-            if (desc.down.valid()) dn_mask |= (1ull << desc.down.codebook_id);
+            const auto &p = decl_.binding->params;
+            if (!floating_routed)
+            {
+                for (const auto &desc : decl_.binding->descriptors)
+                {
+                    if (desc.gate.valid()) gu_mask |= (1ull << desc.gate.codebook_id);
+                    if (desc.up.valid())   gu_mask |= (1ull << desc.up.codebook_id);
+                    if (desc.down.valid()) dn_mask |= (1ull << desc.down.codebook_id);
+                }
+                if (gu_mask == 0u || dn_mask == 0u)
+                {
+                    gu_mask |= decl_.binding->descriptor_declaration.nativeGateUpEnvelope().execution_codebook_mask;
+                    dn_mask |= decl_.binding->descriptor_declaration.nativeDownEnvelope().execution_codebook_mask;
+                }
+            }
+            inv.route_partials = static_cast<float *>(dynamic_cast<TensorBase *>(p.route_partials.tensor)->gpu_data_ptr());
         }
-        if (gu_mask == 0u || dn_mask == 0u)
+        else
         {
-            gu_mask |= decl_.binding->descriptor_declaration.nativeGateUpEnvelope().execution_codebook_mask;
-            dn_mask |= decl_.binding->descriptor_declaration.nativeDownEnvelope().execution_codebook_mask;
+            const auto &c = *decl_.single_gpu_compute;
+            if (!floating_routed)
+            {
+                for (std::size_t e = 0u; e < c.prepared_gate_gemm.size(); ++e)
+                {
+                    if (!c.prepared_gate_gemm[e] || !c.prepared_up_gemm[e] || !c.prepared_down_gemm[e])
+                        continue;
+                    DeviceMoEExpertDescriptor desc{};
+                    if (!exportDeviceMoEExpertWeightDescriptors(
+                            c.prepared_gate_gemm[e], c.prepared_up_gemm[e], c.prepared_down_gemm[e],
+                            H, Fr, desc) ||
+                        desc.weight_format != DeviceMoEWeightFormat::NativeQuantised)
+                        throw std::runtime_error("ROCmRetainedGroupedVerifierHCFFN SingleGPU requires NativeQuantised experts");
+                    if (desc.gate.valid()) gu_mask |= (1ull << desc.gate.codebook_id);
+                    if (desc.up.valid())   gu_mask |= (1ull << desc.up.codebook_id);
+                    if (desc.down.valid()) dn_mask |= (1ull << desc.down.codebook_id);
+                }
+                if (gu_mask == 0u) gu_mask = (1ull << 19);
+                if (dn_mask == 0u) dn_mask = (1ull << 19);
+            }
+            if (c.canonical_route_contributions)
+            {
+                inv.route_partials = static_cast<float *>(c.canonical_route_contributions->gpu_data_ptr());
+            }
+            else
+            {
+                const std::size_t aligned_base = (base_scratch + 63u) & ~std::size_t(63u);
+                inv.route_partials = reinterpret_cast<float *>(
+                    static_cast<std::uint8_t *>(scratch_->data()) + aligned_base);
+            }
         }
         inv.routed_gate_up_codebook_mask = gu_mask;
         inv.routed_down_codebook_mask = dn_mask;
 
-        inv.route_partials = static_cast<float *>(dynamic_cast<TensorBase *>(p.route_partials.tensor)->gpu_data_ptr());
         inv.routed_out = output_demand_.contains(FullNativeHCFFNOutputRole::Routed)
-            ? static_cast<float *>(dynamic_cast<TensorBase *>(p.output.tensor)->gpu_data_ptr()) : nullptr;
+            ? static_cast<float *>(routedOutTensor()->gpu_data_ptr()) : nullptr;
         inv.combined_out = static_cast<float *>(decl_.combined_output->gpu_data_ptr());
         if (decl_.inline_out_peer_push)
         {
@@ -591,7 +696,7 @@ public:
             inv.inline_out_peer_push = *decl_.inline_out_peer_push;
         }
         inv.scratch = scratch_->data();
-        inv.scratch_bytes = scratch_bytes;
+        inv.scratch_bytes = base_scratch;
 
         verifier_hc_ffn::GroupedVerifierHCFFNAdmission adm{};
         const hipError_t st = verifier_hc_ffn::prepareROCmGroupedVerifierHCFFN(inv, device().ordinal, adm);
@@ -622,7 +727,7 @@ public:
         PerfStatsCollector::addCounter("qfn_verifier_megakernel",
             "rocm_grouped_verifier_hc_ffn_launched", 1.0,
             "graph_capture", device().toString(),
-            {{"layer", std::to_string(decl_.binding->layer)},
+            {{"layer", std::to_string(layerIndex())},
              {"compat", admission_->uses_general_compat_shard ? "1" : "0"},
              {"grid", std::to_string(admission_->grid_blocks)}});
         return true;
@@ -632,7 +737,20 @@ public:
     {
         std::uint64_t h = kFNV1a64OffsetBasis ^ 0x56484346464e3232ull;
         auto mix = [&](std::uint64_t v) { h = (h ^ v) * kFNV1a64Prime; };
-        mix(decl_.binding->signature);
+        if (decl_.binding)
+        {
+            mix(decl_.binding->signature);
+        }
+        else
+        {
+            mix(0x53475055ull);
+            mix(static_cast<std::uint64_t>(layerIndex()));
+            mix(static_cast<std::uint64_t>(rowsCount()));
+            mix(static_cast<std::uint64_t>(modelColumns()));
+            mix(static_cast<std::uint64_t>(routedIntermediate()));
+            mix(reinterpret_cast<std::uintptr_t>(decl_.single_gpu_compute->canonical_route_contributions));
+            mix(reinterpret_cast<std::uintptr_t>(decl_.single_gpu_routed_out));
+        }
         mix(static_cast<std::uint64_t>(decl_.low_rank));
         mix(static_cast<std::uint64_t>(decl_.prev_write.has_value()));
         mix(static_cast<std::uint64_t>(decl_.injection.has_value()));
@@ -677,9 +795,9 @@ public:
     {
         StageDumpInfo info;
         info.addScalarInt("rocm_grouped_verifier_hc_ffn", 1);
-        info.addScalarInt("layer", decl_.binding->layer);
+        info.addScalarInt("layer", layerIndex());
         info.addOutput("combined_out", decl_.combined_output,
-            decl_.binding->params.rows, static_cast<int>(decl_.binding->original.modelColumns()));
+            rowsCount(), modelColumns());
         return info;
     }
 
@@ -692,13 +810,37 @@ private:
         std::shared_ptr<const CapturedDeviceStorageLease> lease;
     };
 
+    int rowsCount() const noexcept { return decl_.binding ? decl_.binding->params.rows : decl_.single_gpu_compute->seq_len; }
+    int modelColumns() const noexcept { return decl_.binding ? static_cast<int>(decl_.binding->original.modelColumns()) : decl_.single_gpu_compute->d_model; }
+    int routedIntermediate() const noexcept { return decl_.binding ? static_cast<int>(decl_.binding->original.localIntermediateColumns()) : decl_.single_gpu_compute->expert_intermediate; }
+    int topKCount() const noexcept { return decl_.binding ? decl_.binding->params.top_k : decl_.single_gpu_compute->top_k; }
+    int layerIndex() const noexcept { return decl_.binding ? decl_.binding->layer : decl_.single_gpu_compute->layer_idx; }
+    IMoERuntimeTable *runtimeTable() const noexcept { return decl_.binding ? static_cast<IMoERuntimeTable *>(decl_.binding->params.runtime) : decl_.single_gpu_compute->moe_runtime_table; }
+    TensorBase *routedOutTensor() const noexcept { return decl_.binding ? dynamic_cast<TensorBase *>(decl_.binding->params.output.tensor) : decl_.single_gpu_routed_out; }
+    BufferId routedOutBufferId() const noexcept { return decl_.binding ? decl_.binding->params.output.id : decl_.single_gpu_routed_out_buffer_id; }
+
+    std::size_t totalScratchBytes() const noexcept
+    {
+        const std::size_t base = verifier_hc_ffn::groupedVerifierHCFFNScratchBytes(
+            rowsCount(), modelColumns(), decl_.low_rank, decl_.router.num_experts,
+            topKCount(), routedIntermediate(), decl_.shared.intermediate,
+            deviceMoEWeightFormatIsFloating(decl_.routed_weight_format),
+            decl_.floating_shared);
+        const std::size_t partials_tail = (decl_.single_gpu_compute && !decl_.single_gpu_compute->canonical_route_contributions)
+            ? (64u + static_cast<std::size_t>(rowsCount()) * static_cast<std::size_t>(topKCount()) *
+                     static_cast<std::size_t>(modelColumns()) * sizeof(float))
+            : 0u;
+        return base + partials_tail;
+    }
+
     void validateStorage(void *stream) const
     {
         if (!admission_ || !workspace_ || workspace_->id() != workspace_id_ ||
             prepared_stream_ != stream || !scratch_ ||
             scratch_->data() != admission_->invocation.scratch)
             throw std::logic_error("ROCmRetainedGroupedVerifierHCFFN workspace/stream identity changed");
-        if (decl_.binding->params.runtime->deviceLayerState(decl_.binding->layer) !=
+        IMoERuntimeTable *const rt = runtimeTable();
+        if (!rt || rt->deviceLayerState(layerIndex()) !=
             admission_->invocation.runtime_layer)
             throw std::logic_error("ROCmRetainedGroupedVerifierHCFFN runtime layer storage changed");
         for (const auto &in : inputs_)

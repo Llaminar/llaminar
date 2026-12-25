@@ -19,8 +19,8 @@ class IComputeStage;
 
 namespace llaminar2::deepseek4
 {
-class DeepSeekV4DSparkManifest;
-class DeepSeekV4DSparkPreparedSidecar;
+class DeepSeekV4DrafterManifest;
+class DeepSeekV4PreparedDrafter;
 
 /** @brief Bind the fixed noncausal attention block to one manifested draft layer. */
 class DSparkCUDABlockAttention final
@@ -33,7 +33,7 @@ public:
      * @return Shared serial layer roots consumed by attention, not additional persistent rings.
      */
     [[nodiscard]] static std::array<GraphArenaStorageEntry, 3> declareActivations(
-        const DeepSeekV4DSparkManifest &manifest, DeviceId device);
+        const DeepSeekV4DrafterManifest &manifest, DeviceId device);
 
     /**
      * @brief Seal the original packed ring interval and immutable sink for this layer.
@@ -43,6 +43,6 @@ public:
      * @return One capture-only stage consuming the fixed block and only the live committed window.
      */
     [[nodiscard]] static std::unique_ptr<IComputeStage> makeStage(
-        std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner, BufferArena &arena, std::size_t layer);
+        std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, BufferArena &arena, std::size_t layer);
 };
 } // namespace llaminar2::deepseek4

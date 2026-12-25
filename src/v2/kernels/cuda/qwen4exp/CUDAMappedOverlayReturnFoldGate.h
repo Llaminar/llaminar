@@ -69,6 +69,9 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
         bool has_route_fold = false;                           ///< Perform node-local peer consume + canonical fold.
         bool prefolded_cohort_rows = false;                    ///< ContinuationCohort peers publish pre-weighted `[M, H]` row sums instead of `[M*K, H]` raw slots.
         MoENodeLocalRouteConsumeLaunch route_consume{};        ///< Canonical route consume descriptor (0..P peers).
+        /** In-place collective destination instead of a dense fold. Only GPU-owned
+         * slots are reduced. The original CPU packet values are never modified. */
+        float *cohort_slot_sums = nullptr;
 
         bool has_shared_gate = false;                          ///< Fuse SharedExpertGate + ResidualAdd into output.
         bool fuse_peer_shared_reduce = false;                  ///< Reduce node-local peer `shared_payload` into `shared_output` before gating.

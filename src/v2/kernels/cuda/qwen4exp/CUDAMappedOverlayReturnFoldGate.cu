@@ -20,7 +20,9 @@
 #include <cuda_runtime.h>
 
 #include "backends/cuda/CUDAHardwareMetadata.h"
+#include "backends/cuda/CUDADeferredKernelLaunch.h"
 #include "kernels/common/DeviceFP32NumericalContract.h"
+#include "kernels/common/DeviceCohortRouteFold.h"
 #include "kernels/common/MoEIntermediateShardRowExecution.h"
 #include "kernels/common/MoEOverlayActivationPacketDevice.inl"
 #include "kernels/common/MoEOverlayNativeInvocationDevice.inl"
@@ -1182,6 +1184,16 @@ namespace llaminar2::cuda::mapped_overlay
                 }
                 else
                 {
+                    const bool prefill_fp16 =
+                        vec4_ok && (eff_rows > 16u) && (overlay->prefill_peer_fp16 != 0u);
+                    const bool fuse_sh_fp16 =
+                        prefill_fp16 &&
+                        (overlay->direct_peer_shared_down == 0u) &&
+                        (overlay->peer_shared_output != nullptr) &&
+                        (launch.lane.shared_payload != nullptr) &&
+                        (((reinterpret_cast<std::uintptr_t>(overlay->peer_shared_output) |
+                           reinterpret_cast<std::uintptr_t>(launch.lane.shared_payload)) &
+                          15u) == 0u);
 #pragma unroll 1
                     for (std::uint32_t row = blockIdx.x; row < eff_rows; row += gridDim.x)
                     {
@@ -1194,10 +1206,64 @@ namespace llaminar2::cuda::mapped_overlay
                             s_row_weights[threadIdx.x] = overlay->routing_weights[slot];
                         }
                         __syncthreads();
-                        float *__restrict__ dst_row =
-                            launch.lane.route_payload + static_cast<std::size_t>(row) * width;
-                        if (vec4_ok)
+                        if (prefill_fp16)
                         {
+                            auto *__restrict__ dst_h4 = reinterpret_cast<uint2 *>(
+                                reinterpret_cast<__half *>(launch.lane.route_payload) +
+                                static_cast<std::size_t>(row) * width);
+                            const auto *__restrict__ sh_src4 = fuse_sh_fp16
+                                ? reinterpret_cast<const float4 *>(
+                                      overlay->peer_shared_output + static_cast<std::size_t>(row) * width)
+                                : nullptr;
+                            auto *__restrict__ sh_dst_h4 = fuse_sh_fp16
+                                ? reinterpret_cast<uint2 *>(
+                                      reinterpret_cast<__half *>(launch.lane.shared_payload) +
+                                      static_cast<std::size_t>(row) * width)
+                                : nullptr;
+#pragma unroll 1
+                            for (std::uint32_t vc = threadIdx.x; vc < vecs; vc += blockDim.x)
+                            {
+                                float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+#pragma unroll 1
+                                for (std::uint32_t r = 0u; r < top_k_u; ++r)
+                                {
+                                    if (s_row_owned[r] == 0u)
+                                        continue;
+                                    const float w = s_row_weights[r];
+                                    const auto *__restrict__ src4 = reinterpret_cast<const float4 *>(
+                                        launch.canonical_route_contributions +
+                                        static_cast<std::size_t>(row * top_k_u + r) * width);
+                                    const float4 v = src4[vc];
+                                    s0 = device_fp32_contract::add(s0, device_fp32_contract::multiply(v.x, w));
+                                    s1 = device_fp32_contract::add(s1, device_fp32_contract::multiply(v.y, w));
+                                    s2 = device_fp32_contract::add(s2, device_fp32_contract::multiply(v.z, w));
+                                    s3 = device_fp32_contract::add(s3, device_fp32_contract::multiply(v.w, w));
+                                }
+                                const __half2 h0 = __floats2half2_rn(s0, s1);
+                                const __half2 h1 = __floats2half2_rn(s2, s3);
+                                std::uint32_t u0 = 0u, u1 = 0u;
+                                __builtin_memcpy(&u0, &h0, sizeof(u0));
+                                __builtin_memcpy(&u1, &h1, sizeof(u1));
+                                dst_h4[vc] = make_uint2(u0, u1);
+                                if (sh_src4 != nullptr)
+                                {
+                                    const float4 sv = sh_src4[vc];
+                                    const __half2 sh0 = __floats2half2_rn(sv.x, sv.y);
+                                    const __half2 sh1 = __floats2half2_rn(sv.z, sv.w);
+                                    std::uint32_t su0 = 0u, su1 = 0u;
+                                    __builtin_memcpy(&su0, &sh0, sizeof(su0));
+                                    __builtin_memcpy(&su1, &sh1, sizeof(su1));
+                                    sh_dst_h4[vc] = make_uint2(su0, su1);
+                                }
+                            }
+                            __syncthreads();
+                            if (threadIdx.x == 0u)
+                                launch.lane.slot_epochs[row] = next_epoch | kMoENodeLocalSlotEpochFP16Bit;
+                        }
+                        else if (vec4_ok)
+                        {
+                            float *__restrict__ dst_row =
+                                launch.lane.route_payload + static_cast<std::size_t>(row) * width;
                             auto *__restrict__ dst4 = reinterpret_cast<float4 *>(dst_row);
 #pragma unroll 1
                             for (std::uint32_t vc = threadIdx.x; vc < vecs; vc += blockDim.x)
@@ -1220,9 +1286,14 @@ namespace llaminar2::cuda::mapped_overlay
                                 }
                                 dst4[vc] = make_float4(s0, s1, s2, s3);
                             }
+                            __syncthreads();
+                            if (threadIdx.x == 0u)
+                                launch.lane.slot_epochs[row] = next_epoch;
                         }
                         else
                         {
+                            float *__restrict__ dst_row =
+                                launch.lane.route_payload + static_cast<std::size_t>(row) * width;
 #pragma unroll 1
                             for (std::uint32_t col = threadIdx.x; col < width; col += blockDim.x)
                             {
@@ -1239,10 +1310,10 @@ namespace llaminar2::cuda::mapped_overlay
                                 }
                                 dst_row[col] = acc;
                             }
+                            __syncthreads();
+                            if (threadIdx.x == 0u)
+                                launch.lane.slot_epochs[row] = next_epoch;
                         }
-                        __syncthreads();
-                        if (threadIdx.x == 0u)
-                            launch.lane.slot_epochs[row] = next_epoch;
                     }
                 }
             }
@@ -1571,10 +1642,28 @@ namespace llaminar2::cuda::mapped_overlay
                 launch.lane.slot_epochs[slot] = epoch_word;
         }
         }
-        if (overlay->direct_peer_shared_down != 0u &&
+        const bool shared_already_fused_fp16 =
+            prefold_cohort &&
+            (overlay->direct_peer_shared_down == 0u) &&
+            (overlay->prefill_peer_fp16 != 0u) &&
+            (overlay->peer_shared_output != nullptr) &&
+            (launch.lane.shared_payload != nullptr) &&
+            ((width & 3u) == 0u) &&
+            (((reinterpret_cast<std::uintptr_t>(launch.canonical_route_contributions) |
+               reinterpret_cast<std::uintptr_t>(launch.lane.route_payload) |
+               reinterpret_cast<std::uintptr_t>(overlay->peer_shared_output) |
+               reinterpret_cast<std::uintptr_t>(launch.lane.shared_payload)) &
+              15u) == 0u) &&
+            ([&]() {
+                int r_chk = overlay->live_rows_device ? *overlay->live_rows_device : overlay->row_capacity;
+                if (r_chk < 0) r_chk = 0;
+                if (r_chk > overlay->row_capacity) r_chk = overlay->row_capacity;
+                return r_chk > 16;
+            }());
+        if ((overlay->direct_peer_shared_down != 0u || shared_already_fused_fp16) &&
             launch.lane.shared_payload != nullptr)
         {
-            // Phase 5b SharedDown already wrote coalesced float2 directly into lane.shared_payload;
+            // Phase 5b SharedDown or the fused FP16 prefold loop above already wrote lane.shared_payload;
             // still mark wrote_peer so every CTA drains P2P writes via __threadfence_system().
             wrote_peer = true;
         }
@@ -2038,7 +2127,69 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
             __syncthreads();
         }
 
-        /** @brief Cooperative Region-2 Return + NodeLocal Sparse Consume + Canonical Fold + SharedGate. */
+        /** @brief Read one ordinary continuation slot after the protocol acquired all peer lanes. */
+        __device__ __forceinline__ float reduceCohortSlot(const MoENodeLocalRouteConsumeLaunch &rc,
+            std::size_t elem) noexcept
+        {
+            return device_cohort_route_fold::reduceSlot(rc.root_canonical_route_contributions[elem],
+                rc.root_participant, rc.peers, rc.peer_count, [=](const auto &peer) {
+                    return peer.mapped_route_payload == peer.route_payload
+                        ? loadPeerPublished(peer.route_payload + elem) : peer.route_payload[elem];
+                });
+        }
+
+        /** @brief Stripe only the GPU slots over resident CTAs, without a compact index bank.
+         * Each warp sees the same immutable ownership ballot. Its cursor counts hidden
+         * tiles among winners, not among original slots, so skew cannot strand CTAs.
+         * A ballot can supply many tiles to each CTA, including in a one-CTA grid. */
+        __device__ __forceinline__ void reduceCohortTiles(const MoENodeLocalRouteConsumeLaunch &rc,
+            unsigned slots, float *sums)
+        {
+            static_assert(kRegion2Threads % 32u == 0u);
+            const unsigned tiles = 1u + (rc.d_model - 1u) / kRegion2Threads;
+            std::size_t cursor = blockIdx.x;
+            for (std::size_t base = 0; base < slots; base += 32u)
+            {
+                const auto i = base + (threadIdx.x & 31u);
+                const unsigned mask = __ballot_sync(0xffffffffu,
+                    i < slots && rc.domain_assignment.participant_ids[i] >= 0);
+                // The width is a positive int, hence 32 * ceil(width/256) fits unsigned.
+                const unsigned offered = __popc(mask) * tiles;
+                for (; cursor < offered; cursor += gridDim.x)
+                {
+                    const unsigned task = static_cast<unsigned>(cursor);
+                    const unsigned col = (task % tiles) * kRegion2Threads + threadIdx.x;
+                    if (col >= rc.d_model) continue;
+                    const auto slot = base + __fns(mask, 0, 1u + task / tiles);
+                    const auto elem = slot * rc.d_model + col;
+                    sums[elem] = reduceCohortSlot(rc, elem);
+                }
+                cursor -= offered;
+            }
+        }
+
+#if CUDART_VERSION >= 13000
+        /** @brief Count just enough live GPU slot tiles to fill the resident wave.
+         * CPU-only and empty batches owe one acknowledgement per lane plus peer progress. */
+        __global__ void selectCohortReturn(cudaGraphDeviceNode_t handle, const int *count,
+            int capacity, unsigned width, unsigned lanes, unsigned resident, const int *owners, unsigned topK)
+        {
+            const int live = *count;
+            if (live < 0 || live > capacity) __trap();
+            const unsigned slots = static_cast<unsigned>(live) * topK;
+            const unsigned tiles = 1u + (width - 1u) / kRegion2Threads;
+            std::size_t work = 0;
+            for (std::size_t base = 0; base < slots && work < resident; base += blockDim.x)
+            {
+                const auto i = base + threadIdx.x;
+                work += static_cast<std::size_t>(__syncthreads_count(i < slots && owners[i] >= 0)) * tiles;
+            }
+            const unsigned blocks = work >= resident ? resident : min(resident, max(lanes + 1u, static_cast<unsigned>(work)));
+            if (!threadIdx.x && cudaGraphKernelNodeSetGridDim(handle, dim3(blocks)) != cudaSuccess) __trap();
+        }
+#endif
+
+        /** @brief Cooperative return + sparse reduction. Only dense invocations own fold and gate. */
         __global__ __launch_bounds__(kRegion2Threads, 2) void cudaMappedOverlayReturnFoldGateKernel(
             MappedOverlayReturnFoldGateInvocation inv)
         {
@@ -2077,6 +2228,7 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                     unsigned int slot_wide_mask;
                     std::uint32_t active_count;
                     std::uint32_t pcie_count;
+                    std::uint32_t peer_fp16_mask;
                 } fold;
                 float gate_partial[256];
             };
@@ -2383,7 +2535,7 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                         sh.work.peer_failed = 0u;
                     }
                     __syncthreads();
-                    if (rc.peer_count > 0u && !rc.valid())
+                    if (rc.peer_count > 0u && !(inv.cohort_slot_sums ? rc.validCohortSum(inv.cohort_slot_sums) : rc.valid()))
                     {
                         if (tid == 0u)
                             *rc.validation_status = static_cast<std::int32_t>(
@@ -2812,7 +2964,15 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                         for (std::uint32_t li = 0u; li < inv.return_lane_count; ++li)
                         {
                             if (inv.lane_valid != nullptr && inv.lane_valid[li] == 0)
+                            {
+                                // A rejected CPU grant must not expose last replay's
+                                // external slots to the next grid. Phase 4 aborts peers.
+                                if (inv.cohort_slot_sums && !tid && !cta_id)
+                                    atomicCAS(reinterpret_cast<unsigned *>(inv.route_consume.validation_status),
+                                        raw(MoENodeLocalRouteExchangeCode::Success),
+                                        raw(MoENodeLocalRouteExchangeCode::InvalidControl));
                                 continue;
+                            }
                             const auto &pkt = inv.return_lanes[li].packet;
                             if (tid == 0u)
                             {
@@ -2829,7 +2989,14 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                             const std::uint64_t lane_rows = sh.work.live_rows_lane;
                             const std::uint64_t lane_entries = sh.work.live_entries_lane;
                             if (lane_entries > pkt.returned.route_slot_capacity)
+                            {
+                                if (inv.cohort_slot_sums && !tid && !cta_id)
+                                    atomicCAS(reinterpret_cast<unsigned *>(inv.route_consume.validation_status),
+                                        raw(MoENodeLocalRouteExchangeCode::Success),
+                                        raw(MoENodeLocalRouteExchangeCode::InvalidControl));
+                                __syncthreads();
                                 continue;
+                            }
 
                             if (direct_remote_fold)
                             {
@@ -3009,7 +3176,15 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                                             loadPeerPublished(pkt.dispatch.original_route_slots + ce);
                                     __syncthreads();
                                     const std::int32_t orig = sh.work.s_orig_slots[0];
-                                    if (orig >= 0 &&
+                                    if (inv.cohort_slot_sums && (orig < 0 ||
+                                        static_cast<unsigned>(orig) >= static_cast<unsigned>(active_rows) * inv.top_k ||
+                                        inv.route_consume.domain_assignment.participant_ids[orig] >= 0))
+                                    {
+                                        if (!tid) atomicCAS(reinterpret_cast<unsigned *>(inv.route_consume.validation_status),
+                                            raw(MoENodeLocalRouteExchangeCode::Success),
+                                            raw(MoENodeLocalRouteExchangeCode::RouteAssignmentMismatch));
+                                    }
+                                    else if (orig >= 0 &&
                                         static_cast<std::size_t>(orig) < pkt.returned.route_slot_capacity)
                                     {
                                         const std::size_t offset = static_cast<std::size_t>(orig) * width;
@@ -3032,12 +3207,11 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                     const auto &rc = inv.route_consume;
                     if (tid == 0u)
                     {
-                        sh.work.status_ok =
-                            (rc.validation_status != nullptr &&
-                             *rc.validation_status ==
-                                 static_cast<std::int32_t>(raw(MoENodeLocalRouteExchangeCode::Success)))
-                                ? 1u
-                                : 0u;
+                        // A different CTA can still reject a CPU slot during
+                        // this phase. Staging is speculative until the grid join.
+                        const auto success = static_cast<std::int32_t>(raw(MoENodeLocalRouteExchangeCode::Success));
+                        sh.work.status_ok = rc.validation_status && (inv.cohort_slot_sums
+                            ? atomicCAS(rc.validation_status, success, success) : *rc.validation_status) == success;
                     }
                     __syncthreads();
 
@@ -3168,7 +3342,14 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
             const std::uint32_t tile_cols = aligned_vec4 ? (kRegion2Threads * 4u) : kRegion2Threads;
             const std::uint32_t tiles_per_row =
                 (static_cast<std::uint32_t>(inv.d_model) + tile_cols - 1u) / tile_cols;
-            const std::uint32_t total_tiles =
+            // The raw cohort ends at the collective boundary: no dense projection,
+            // route weighting or padded writes. The next cooperative consumer owns
+            // those original-slot weights. Each writer first reads its local summand;
+            // peer payloads remain leased until the Phase 4 grid join below.
+            if (inv.cohort_slot_sums && validation_ok)
+                reduceCohortTiles(inv.route_consume, static_cast<unsigned>(active_rows) * inv.route_consume.top_k,
+                    inv.cohort_slot_sums);
+            const std::uint32_t total_tiles = inv.cohort_slot_sums ? 0u :
                 static_cast<std::uint32_t>(inv.row_capacity) * tiles_per_row;
             const float qnan = __int_as_float(0x7fc00000);
 
@@ -3327,6 +3508,20 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                                     : 1.0f;
                             sh.fold.tk_compact_for_orig[tid] = -1;
                         }
+                        if (tid == 0u)
+                        {
+                            std::uint32_t fp16_m = 0u;
+                            const std::uint32_t n_p = rc.peer_count < 32u ? rc.peer_count : 32u;
+                            for (std::uint32_t p = 0u; p < n_p; ++p)
+                            {
+                                if ((loadPeerPublished(rc.peers[p].slot_epochs + row) &
+                                     kMoENodeLocalSlotEpochFP16Bit) != 0u)
+                                {
+                                    fp16_m |= (std::uint32_t{1} << p);
+                                }
+                            }
+                            sh.fold.peer_fp16_mask = fp16_m;
+                        }
                         __syncthreads();
                         if (fast_direct_tk0_fold && sh_tk0_valid != 0u)
                         {
@@ -3388,15 +3583,49 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                         if (validation_ok && fast1_peer)
                         {
                             const auto &peer0 = rc.peers[0];
-                            const auto *rp4 = reinterpret_cast<const float4 *>(peer0.route_payload + row_off);
-                            pr0 = (peer0.mapped_route_payload == peer0.route_payload)
-                                      ? loadPeerPublishedFloat4(rp4 + vec_col)
-                                      : rp4[vec_col];
-                            if (inv.has_shared_gate && inv.fuse_peer_shared_reduce)
+                            const bool peer0_fp16 = ((sh.fold.peer_fp16_mask & 1u) != 0u);
+                            if (peer0_fp16)
                             {
-                                psh0 = peer0.mapped_shared_payload ? peer0.mapped_shared_payload : peer0.shared_payload;
-                                if (psh0 != nullptr)
-                                    ps0 = loadPeerPublishedFloat4(reinterpret_cast<const float4 *>(psh0) + v_idx);
+                                const auto *rp_h4 = reinterpret_cast<const uint2 *>(
+                                    reinterpret_cast<const __half *>(peer0.route_payload) + row_off);
+                                const uint2 pk = (peer0.mapped_route_payload == peer0.route_payload)
+                                    ? __ldcg(rp_h4 + vec_col)
+                                    : rp_h4[vec_col];
+                                __half2 h0{}, h1{};
+                                __builtin_memcpy(&h0, &pk.x, sizeof(h0));
+                                __builtin_memcpy(&h1, &pk.y, sizeof(h1));
+                                const float2 a = __half22float2(h0);
+                                const float2 b = __half22float2(h1);
+                                pr0 = make_float4(a.x, a.y, b.x, b.y);
+                                if (inv.has_shared_gate && inv.fuse_peer_shared_reduce)
+                                {
+                                    psh0 = peer0.mapped_shared_payload ? peer0.mapped_shared_payload : peer0.shared_payload;
+                                    if (psh0 != nullptr)
+                                    {
+                                        const auto *sp_h4 = reinterpret_cast<const uint2 *>(
+                                            reinterpret_cast<const __half *>(psh0) + row_off);
+                                        const uint2 spk = __ldcg(sp_h4 + vec_col);
+                                        __half2 sh0{}, sh1{};
+                                        __builtin_memcpy(&sh0, &spk.x, sizeof(sh0));
+                                        __builtin_memcpy(&sh1, &spk.y, sizeof(sh1));
+                                        const float2 sa = __half22float2(sh0);
+                                        const float2 sb = __half22float2(sh1);
+                                        ps0 = make_float4(sa.x, sa.y, sb.x, sb.y);
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                const auto *rp4 = reinterpret_cast<const float4 *>(peer0.route_payload + row_off);
+                                pr0 = (peer0.mapped_route_payload == peer0.route_payload)
+                                          ? loadPeerPublishedFloat4(rp4 + vec_col)
+                                          : rp4[vec_col];
+                                if (inv.has_shared_gate && inv.fuse_peer_shared_reduce)
+                                {
+                                    psh0 = peer0.mapped_shared_payload ? peer0.mapped_shared_payload : peer0.shared_payload;
+                                    if (psh0 != nullptr)
+                                        ps0 = loadPeerPublishedFloat4(reinterpret_cast<const float4 *>(psh0) + v_idx);
+                                }
                             }
                         }
 
@@ -3515,10 +3744,28 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                                 for (std::uint32_t p = 0u; p < rc.peer_count; ++p)
                                 {
                                     const auto &peer = rc.peers[p];
-                                    const auto *rp4 = reinterpret_cast<const float4 *>(peer.route_payload + row_off);
-                                    const float4 pv = (peer.mapped_route_payload == peer.route_payload)
-                                                          ? loadPeerPublishedFloat4(rp4 + vec_col)
-                                                          : rp4[vec_col];
+                                    float4 pv{};
+                                    if (p < 32u && ((sh.fold.peer_fp16_mask >> p) & 1u) != 0u)
+                                    {
+                                        const auto *rp_h4 = reinterpret_cast<const uint2 *>(
+                                            reinterpret_cast<const __half *>(peer.route_payload) + row_off);
+                                        const uint2 pk = (peer.mapped_route_payload == peer.route_payload)
+                                            ? __ldcg(rp_h4 + vec_col)
+                                            : rp_h4[vec_col];
+                                        __half2 h0{}, h1{};
+                                        __builtin_memcpy(&h0, &pk.x, sizeof(h0));
+                                        __builtin_memcpy(&h1, &pk.y, sizeof(h1));
+                                        const float2 a = __half22float2(h0);
+                                        const float2 b = __half22float2(h1);
+                                        pv = make_float4(a.x, a.y, b.x, b.y);
+                                    }
+                                    else
+                                    {
+                                        const auto *rp4 = reinterpret_cast<const float4 *>(peer.route_payload + row_off);
+                                        pv = (peer.mapped_route_payload == peer.route_payload)
+                                                 ? loadPeerPublishedFloat4(rp4 + vec_col)
+                                                 : rp4[vec_col];
+                                    }
                                     s0 = device_fp32_contract::add(s0, pv.x);
                                     s1 = device_fp32_contract::add(s1, pv.y);
                                     s2 = device_fp32_contract::add(s2, pv.z);
@@ -3574,8 +3821,24 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                                             : peer.shared_payload;
                                         if (psh != nullptr)
                                         {
-                                            const float4 p4 = loadPeerPublishedFloat4(
-                                                reinterpret_cast<const float4 *>(psh) + v_idx);
+                                            float4 p4{};
+                                            if (p < 32u && ((sh.fold.peer_fp16_mask >> p) & 1u) != 0u)
+                                            {
+                                                const auto *sp_h4 = reinterpret_cast<const uint2 *>(
+                                                    reinterpret_cast<const __half *>(psh) + row_off);
+                                                const uint2 spk = __ldcg(sp_h4 + vec_col);
+                                                __half2 sh0{}, sh1{};
+                                                __builtin_memcpy(&sh0, &spk.x, sizeof(sh0));
+                                                __builtin_memcpy(&sh1, &spk.y, sizeof(sh1));
+                                                const float2 sa = __half22float2(sh0);
+                                                const float2 sb = __half22float2(sh1);
+                                                p4 = make_float4(sa.x, sa.y, sb.x, sb.y);
+                                            }
+                                            else
+                                            {
+                                                p4 = loadPeerPublishedFloat4(
+                                                    reinterpret_cast<const float4 *>(psh) + v_idx);
+                                            }
                                             acc4 = added_any
                                                 ? make_float4(
                                                       device_fp32_contract::add(acc4.x, p4.x),
@@ -4301,6 +4564,15 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                             }
                             routed_val = static_cast<float>(acc) * kMoEPrefillFixedPointInvScale;
                         }
+                        else if (rc.peer_count && rc.ownership == MoENodeLocalRouteOwnership::ContinuationCohort)
+                        {
+                            routed_val = device_cohort_route_fold::fold(static_cast<std::uint32_t>(row) * rc.top_k,
+                                rc.top_k, rc.domain_assignment.participant_ids, rc.cohort_route_weights,
+                                [&](std::uint32_t slot, bool local) {
+                                    const std::size_t elem = static_cast<std::size_t>(slot) * rc.d_model + col;
+                                    return local ? reduceCohortSlot(rc, elem) : rc.root_canonical_route_contributions[elem];
+                                });
+                        }
                         else
                         {
                             float sum = 0.0f;
@@ -4321,37 +4593,7 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                                 {
                                     const std::int32_t participant =
                                         moe_node_local_route_device::routeParticipantForSlot(rc.domain_assignment, slot);
-                                    if (rc.ownership == MoENodeLocalRouteOwnership::ContinuationCohort && participant >= 0)
-                                    {
-                                        const float local = rc.root_canonical_route_contributions[elem];
-                                        bool added_root = false;
-                                        bool added_operand = false;
-                                        for (std::uint32_t p = 0u; p < rc.peer_count; ++p)
-                                        {
-                                            const auto &peer = rc.peers[p];
-                                            if (!added_root && rc.root_participant < peer.producer_participant)
-                                            {
-                                                contribution = added_operand
-                                                    ? device_fp32_contract::add(contribution, local)
-                                                    : local;
-                                                added_root = true;
-                                                added_operand = true;
-                                            }
-                                            const float partial =
-                                                (peer.mapped_route_payload == peer.route_payload)
-                                                    ? loadPeerPublished(peer.route_payload + elem)
-                                                    : peer.route_payload[elem];
-                                            contribution = added_operand
-                                                ? device_fp32_contract::add(contribution, partial)
-                                                : partial;
-                                            added_operand = true;
-                                        }
-                                        if (!added_root)
-                                            contribution = device_fp32_contract::add(contribution, local);
-                                        contribution = device_fp32_contract::multiply(
-                                            contribution, rc.cohort_route_weights[slot]);
-                                    }
-                                    else if (participant == rc.root_participant)
+                                    if (participant == rc.root_participant)
                                     {
                                         contribution = rc.root_canonical_route_contributions[elem];
                                     }
@@ -4447,6 +4689,13 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                 }
             }
 
+            if (p2p_active)
+            {
+                __syncthreads();
+                if (tid == 0u)
+                    __threadfence_system();
+            }
+
             grid.sync();
 
             // =========================================================================
@@ -4520,6 +4769,9 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                     }
                 }
 
+                // A failed collective has no defined slot image. Release blocked
+                // publishers above, then fail before another grid can consume it.
+                if (inv.cohort_slot_sums && !validation_ok) { __syncthreads(); __trap(); }
                 if (fast_direct_tk0_fold)
                 {
 #pragma unroll 1
@@ -4585,6 +4837,7 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                 std::int32_t tk_compact_for_orig[32];
                 std::uint32_t peer_status;
                 std::uint32_t p2p_ok;
+                std::uint32_t all_gpu_cohort;
                 std::uint32_t tk0_valid;
                 std::uint32_t tk0_fixed_point;
                 std::uint32_t tk0_live_entries;
@@ -4596,8 +4849,8 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
             const int raw_live = (inv.live_rows != nullptr) ? *inv.live_rows : 1;
             const int active_rows = (raw_live <= 0) ? 0 : 1;
 
-            // Step 1: Compute exact 0-ULP SharedExpertGate scalar (~0.5us from L2, hidden well
-            // ahead of CPU arrival) before splitting warps to concurrently poll peers & tickets.
+            // Step 1: Compute exact 0-ULP SharedExpertGate scalar (~0.5us from L2) and
+            // pre-resolve route descriptors (already finalized on GPU:0 by M1Kernel).
             if (active_rows > 0)
             {
                 computeSharedGateRow(
@@ -4608,12 +4861,91 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                     inv.d_model,
                     sh.u.gate_partial);
             }
+            if (tid < top_k)
+            {
+                const std::int32_t participant =
+                    moe_node_local_route_device::routeParticipantForSlot(rc.domain_assignment, tid);
+                std::uint8_t kind = 0u;
+                if (participant >= 0)
+                    kind = 1u;
+                else if (rc.external_route_source ==
+                         MoEExternalCanonicalRouteSource::RootCanonicalRouteBank)
+                    kind = 2u;
+                sh.route_kind[tid] = kind;
+                sh.route_weight[tid] =
+                    (kind == 1u && rc.cohort_route_weights != nullptr)
+                        ? rc.cohort_route_weights[tid]
+                        : 1.0f;
+                sh.tk_compact_for_orig[tid] = -1;
+            }
+            if (tid == 0u)
+                sh.all_gpu_cohort = 1u;
+            __syncthreads();
+            if (tid < top_k && sh.route_kind[tid] != 1u)
+                sh.all_gpu_cohort = 0u;
+            __syncthreads();
 
-            // Step 2: Concurrent warp-specialized wait + validation + route descriptor pre-resolution.
-            // Warp 0 (tid==0): poll node-local GPU peers + validate row-0 slot_epochs + poll P2P mailbox.
+            // Step 1b: Overlap GPU:0's local 0-ULP route fold + shared_output load in
+            // registers BEFORE waiting on peer produced_epoch / ready_epoch (~3-4us hidden!).
+            const bool prefold_local =
+                (active_rows > 0) && (sh.all_gpu_cohort != 0u) && (d4 <= 2u * kRegion2Threads);
+            float4 pref_r0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 pref_r1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 pref_s0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 pref_s1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (prefold_local)
+            {
+                auto foldLocalVc = [&](std::uint32_t vc) -> float4 {
+                    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+                    for (std::uint32_t r0 = 0u; r0 < top_k; r0 += 4u)
+                    {
+                        float4 bv[4];
+                        float bw[4];
+#pragma unroll
+                        for (std::uint32_t j = 0u; j < 4u; ++j)
+                        {
+                            const std::uint32_t route = r0 + j;
+                            if (route < top_k)
+                            {
+                                bw[j] = sh.route_weight[route];
+                                bv[j] = reinterpret_cast<const float4 *>(
+                                    rc.root_canonical_route_contributions +
+                                    static_cast<std::size_t>(route) * rc.d_model)[vc];
+                            }
+                        }
+#pragma unroll
+                        for (std::uint32_t j = 0u; j < 4u; ++j)
+                        {
+                            if (r0 + j < top_k)
+                            {
+                                const float w = bw[j];
+                                s0 = device_fp32_contract::add(s0, device_fp32_contract::multiply(bv[j].x, w));
+                                s1 = device_fp32_contract::add(s1, device_fp32_contract::multiply(bv[j].y, w));
+                                s2 = device_fp32_contract::add(s2, device_fp32_contract::multiply(bv[j].z, w));
+                                s3 = device_fp32_contract::add(s3, device_fp32_contract::multiply(bv[j].w, w));
+                            }
+                        }
+                    }
+                    return make_float4(s0, s1, s2, s3);
+                };
+                if (tid < d4)
+                {
+                    pref_s0 = reinterpret_cast<const float4 *>(inv.shared_output)[tid];
+                    pref_r0 = foldLocalVc(tid);
+                }
+                const std::uint32_t vc1 = tid + kRegion2Threads;
+                if (vc1 < d4)
+                {
+                    pref_s1 = reinterpret_cast<const float4 *>(inv.shared_output)[vc1];
+                    pref_r1 = foldLocalVc(vc1);
+                }
+            }
+
+            // Step 2: Concurrent warp-specialized wait + validation.
+            // Warp 0 (tid==0): poll node-local GPU peers + validate row-0 slot_epochs.
             // Warp 1 (tid==32): poll all canonical CPU tickets + snapshot & validate control headers.
             // Warp 2 (tid==64): poll remote contributor return lane 0 (e.g. Rank 1 CPU:1) timeline.
-            // Warp 3 (tid 96..96+top_k-1): resolve route_kind & route_weight into SMEM.
+            // Warp 4 (tid==128): poll P2P mailbox ready_epoch concurrently with Warp 0!
             if (tid == 0u)
             {
                 std::uint32_t status = raw(MoENodeLocalRouteExchangeCode::Success);
@@ -4668,7 +5000,10 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                         }
                     }
                 }
-
+                sh.peer_status = status;
+            }
+            else if (tid == 128u)
+            {
                 bool p2p_ok = true;
                 if (inv.fuse_direct_p2p_broadcast)
                 {
@@ -4734,12 +5069,8 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                                 &inv.dense_pub.control->state,
                                 raw(MoENodeLocalDensePublicationState::Aborted));
                         }
-                        status = raw(MoENodeLocalRouteExchangeCode::PeerAborted);
                     }
                 }
-                if (rc.validation_status != nullptr)
-                    *rc.validation_status = static_cast<std::int32_t>(status);
-                sh.peer_status = status;
                 sh.p2p_ok = (inv.fuse_direct_p2p_broadcast && p2p_ok) ? 1u : 0u;
             }
             else if (tid == 32u)
@@ -4803,23 +5134,15 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                     waitSystemAcquire64(inv.return_lanes[0].wait);
                 }
             }
-            else if (tid >= 96u && tid < 96u + top_k)
+            __syncthreads();
+            if (tid == 0u)
             {
-                const std::uint32_t k = tid - 96u;
-                const std::int32_t participant =
-                    moe_node_local_route_device::routeParticipantForSlot(rc.domain_assignment, k);
-                std::uint8_t kind = 0u;
-                if (participant >= 0)
-                    kind = 1u;
-                else if (rc.external_route_source ==
-                         MoEExternalCanonicalRouteSource::RootCanonicalRouteBank)
-                    kind = 2u;
-                sh.route_kind[k] = kind;
-                sh.route_weight[k] =
-                    (kind == 1u && rc.cohort_route_weights != nullptr)
-                        ? rc.cohort_route_weights[k]
-                        : 1.0f;
-                sh.tk_compact_for_orig[k] = -1;
+                std::uint32_t status = sh.peer_status;
+                if (inv.fuse_direct_p2p_broadcast && sh.p2p_ok == 0u)
+                    status = raw(MoENodeLocalRouteExchangeCode::PeerAborted);
+                sh.peer_status = status;
+                if (rc.validation_status != nullptr)
+                    *rc.validation_status = static_cast<std::int32_t>(status);
             }
             __syncthreads();
 
@@ -4901,7 +5224,10 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                 float4 pr0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                 float4 ps0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                 const float *psh0 = nullptr;
-                const float4 root_s = reinterpret_cast<const float4 *>(inv.shared_output)[vc];
+                const bool is_first_vc = (vc == tid);
+                const float4 root_s = prefold_local
+                    ? (is_first_vc ? pref_s0 : pref_s1)
+                    : reinterpret_cast<const float4 *>(inv.shared_output)[vc];
                 if (validation_ok && fast1_peer)
                 {
                     const auto &peer0 = rc.peers[0];
@@ -4918,6 +5244,16 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                 if (validation_ok)
                 {
                     float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+                    if (prefold_local)
+                    {
+                        const float4 pr = is_first_vc ? pref_r0 : pref_r1;
+                        s0 = pr.x;
+                        s1 = pr.y;
+                        s2 = pr.z;
+                        s3 = pr.w;
+                    }
+                    else
+                    {
                     // 5-wide overlapped route loads (2 flights for QFN top_k=10) reducing in exact
                     // ascending 0..top_k-1 FP32 order for 0-ULP identity with general kernel.
                     for (std::uint32_t r0 = 0u; r0 < top_k; r0 += 5u)
@@ -5028,6 +5364,7 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                                 s3 = device_fp32_contract::add(s3, bv[j].w);
                             }
                         }
+                    }
                     }
 
                     if (fast1_peer)
@@ -5555,6 +5892,7 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                 ov.top_k = inv.peer_publish.top_k;
                 ov.hidden = inv.peer_publish.d_model;
                 ov.prefolded_cohort_rows = inv.peer_publish.prefolded_cohort_rows ? 1u : 0u;
+                ov.prefill_peer_fp16 = (inv.row_capacity > 16 && inv.use_fp16) ? 1u : 0u;
                 mapped_overlay::phasePeerRouteBeginEarly(&ov);
                 grid.sync();
                 mapped_overlay::phasePeerRoutePublishPayload(&ov);
@@ -5693,6 +6031,17 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                 if (!inv.canonical_tickets[t].valid())
                     return false;
             }
+            if (inv.cohort_slot_sums)
+            {
+                // The ticket ingress of a cohort stays outside this launch, so none of the inline ticket paths applies.
+                // Without a device count every captured row is live: one decode row, or one fixed verifier width.
+                const auto &rc = inv.route_consume;
+                return inv.has_route_fold && inv.top_k > 0 && !inv.has_shared_gate && !inv.fuse_peer_shared_reduce &&
+                    inv.canonical_ticket_count == 0u && !inv.fuse_direct_p2p_broadcast && !inv.slot_remote_tag &&
+                    inv.return_lane_count < UINT32_MAX && rc.physical_rows == static_cast<unsigned>(inv.row_capacity) &&
+                    rc.top_k == static_cast<unsigned>(inv.top_k) && rc.d_model == static_cast<unsigned>(inv.d_model) &&
+                    rc.validCohortSum(inv.cohort_slot_sums);
+            }
             if (inv.has_route_fold &&
                 (inv.top_k <= 0 || !validRouteConsumeAllowZeroPeers(inv.route_consume)))
                 return false;
@@ -5780,9 +6129,10 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
 
         // Fast lean single-CTA non-cooperative path for M=1 ContinuationCohort decode:
         // eliminates cooperative launch overhead, grid.sync(), and 142KB L1I misses.
+        // Covers BOTH 0-ticket (100% GPU-resident `--moe-residency-maintenance off`)
+        // AND 1-payload-ticket (+ optional metadata-only ContributorCompletion) hybrids!
         if (inv.row_capacity == 1 &&
             inv.return_lane_count <= 1u &&
-            inv.canonical_ticket_count > 0u &&
             inv.has_route_fold &&
             inv.route_consume.ownership == MoENodeLocalRouteOwnership::ContinuationCohort &&
             inv.prefolded_cohort_rows &&
@@ -5804,8 +6154,11 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                     ++payload_tk_count;
                 }
             }
-            if (payload_tk_count == 1u &&
-                inv.canonical_tickets[direct_tk_idx].output_fixed_point_int32_bits == 0u)
+            const bool tk_ok =
+                (inv.canonical_ticket_count == 0u) ||
+                (payload_tk_count == 1u &&
+                 inv.canonical_tickets[direct_tk_idx].output_fixed_point_int32_bits == 0u);
+            if (tk_ok)
             {
                 const auto cuda_stream = static_cast<cudaStream_t>(stream);
                 cudaMappedOverlayReturnFoldGateM1CohortKernel<<<1u, kRegion2Threads, 0u, cuda_stream>>>(
@@ -5835,9 +6188,33 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
 
         MappedOverlayReturnFoldGateInvocation arg = inv;
         void *args[] = {&arg};
-        const dim3 grid(ctas, 1u, 1u);
+        // A fixed width has no selector: its mandatory ticket and peer CTAs share
+        // the live fragment tiles. Even fully CPU-routed rows need those CTAs.
+        const dim3 grid(inv.cohort_slot_sums ? std::min(max_coop_ctas, acquire_ctas) : ctas);
         const dim3 block(kRegion2Threads, 1u, 1u);
         const auto cuda_stream = static_cast<cudaStream_t>(stream);
+        if (inv.cohort_slot_sums && inv.live_rows)
+        {
+#if CUDART_VERSION >= 13000
+            cudaGraphDeviceNode_t handle{};
+            unsigned resident = max_coop_ctas, width = inv.d_model;
+            void *control_args[]{&handle, &arg.live_rows, &arg.row_capacity, &width, &arg.return_lane_count, &resident,
+                &arg.route_consume.domain_assignment.participant_ids, &arg.route_consume.top_k};
+            cudaKernelNodeParams control{}, work{};
+            control.func = reinterpret_cast<void *>(selectCohortReturn);
+            control.gridDim = dim3(1);
+            control.blockDim = dim3(kRegion2Threads);
+            control.kernelParams = control_args;
+            work.func = reinterpret_cast<void *>(cudaMappedOverlayReturnFoldGateKernel);
+            work.gridDim = dim3(1);
+            work.blockDim = block;
+            work.kernelParams = args;
+            return appendCUDADeferredKernelLaunch(cuda_stream, control, std::size(control_args), work,
+                CUDACapturedKernelGrid::Cooperative) == cudaSuccess;
+#else
+            return false;
+#endif
+        }
         return cudaLaunchCooperativeKernel(
                    reinterpret_cast<const void *>(cudaMappedOverlayReturnFoldGateKernel),
                    grid,

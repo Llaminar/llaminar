@@ -44,10 +44,6 @@ namespace llaminar2
             return {{}, "remote_pp"};
         if (retained_depth == 0)
             return {{}, "no_retained_mtp_capacity"};
-        if (plan.global_tp_domain_size != 1)
-            return {{}, "global_tp_membership"};
-        if (plan.primary_device.device_type == DeviceType::CPU)
-            return {{}, "cpu_architecture_unscoped"};
         const int main_layers = model.mainLayerCount();
         if (main_layers <= 0)
             throw std::invalid_argument("MTP learned scope requires positive loaded main-layer geometry");
@@ -58,6 +54,33 @@ namespace llaminar2
             (plan.last_layer != -1 && plan.last_layer != main_layers - 1) ||
             !plan.has_embedding || !plan.has_lm_head)
             return {{}, "incomplete_main_model_coverage"};
+        if (plan.primary_device.device_type == DeviceType::CPU)
+        {
+            if (plan.local_pp_devices.size() > 1)
+                return {{}, "cpu_local_pp_unscoped"};
+            for (const auto &device : plan.local_tp_devices)
+                if (device.device_type != DeviceType::CPU)
+                    return {{}, "cpu_heterogeneous_unscoped"};
+            for (const auto &domain : plan.my_domains)
+                for (const auto &device : domain.devices)
+                    if (device.device_type != DeviceType::CPU)
+                        return {{}, "cpu_heterogeneous_unscoped"};
+            MTPDepthPolicyScope cpu_scope{
+                .tp_width = std::max(1, plan.totalTPDegree()),
+                .pp_stages = 1,
+                .retained_depth = retained_depth,
+                .hidden_dim = model.d_model,
+                .main_layers = main_layers,
+                .expert_count = model.expert_count,
+                .experts_per_token = model.expert_used_count,
+                .compute_capability_major = 1,
+                .compute_capability_minor = 0};
+            if (!cpu_scope.valid())
+                throw std::invalid_argument("MTP learned CPU scope requires valid loaded model and retained geometry");
+            return {cpu_scope, "complete_cpu_geometry"};
+        }
+        if (plan.global_tp_domain_size != 1)
+            return {{}, "global_tp_membership"};
         int width = plan.totalTPDegree();
         const int stages = std::max(1, static_cast<int>(plan.local_pp_devices.size()));
         if (stages > 1)

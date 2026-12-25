@@ -25,12 +25,14 @@ Qwen4ExpPredictorTrunkTarget Qwen4ExpPredictorTrunkTarget::fromArena(BufferArena
 void Qwen4ExpPredictorResidualBinding::requireFrozenSource(const LayerGraphSourceIdentity &source,
     const MTPDepthWeightBindings &weights)
 {
-    if (source.sourcePolicy() != GraphLayerSourcePolicy::Qwen4ExpSharedPredictor ||
+    if (!isQwen4ExpPredictorPolicy(source.sourcePolicy()) ||
         source.predictorDepth() != weights.depth_index || weights.depth_index != 0)
-        throw std::invalid_argument("Dense0 HC construction requires its paired shared depth0 source");
+        throw std::invalid_argument("Dense0 HC construction requires its paired shared or inline depth0 source");
     source.requireFrozenSource(weights.source_layer_index);
     const auto &extension = weights.fa_block.flash_next;
-    if (extension.indexer.query || extension.indexer.key || extension.indexer.query_norm || extension.indexer.key_norm ||
+    const bool forbid_indexer = source.sourcePolicy() == GraphLayerSourcePolicy::Qwen4ExpSharedPredictor;
+    if ((forbid_indexer &&
+         (extension.indexer.query || extension.indexer.key || extension.indexer.query_norm || extension.indexer.key_norm)) ||
         extension.ple.key || extension.ple.value || extension.ple.key_norm || extension.ple.query_norm ||
         extension.ple.convolution_norm || extension.ple.convolution)
         throw std::invalid_argument("Dense0 predictor cannot bind QSA indexers or PLE state/weights");

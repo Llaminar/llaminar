@@ -28,6 +28,8 @@ namespace llaminar2::deepseek4::cuda::split_output
     inline constexpr unsigned kFusedWoSharedBaseAlignment = 1024;
     inline constexpr unsigned kFusedWoDynamicShared = kDynamicShared + kFusedWoSharedBaseAlignment - 1;
 
+    /** @brief Immutable mapping of the input image to the fused sparse reader. */
+    enum class FusedWoMember : std::uint8_t { Window, Decoded, Transposed };
     /** @brief Exact Hopper kernel handle with the shared bank admitted before capture. */
-    [[nodiscard]] const void *prepareFusedWoEntry(bool window = false);
+    [[nodiscard]] const void *prepareFusedWoEntry(FusedWoMember member);
 }

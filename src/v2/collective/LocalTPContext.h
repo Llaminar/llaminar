@@ -550,6 +550,7 @@ namespace llaminar2
         std::atomic<bool> logged_graph_policy_reject_marker_{false};
         std::atomic<bool> logged_graph_policy_allow_marker_{false};
         std::atomic<bool> abort_requested_{false};
+        std::atomic<bool> abort_published_{false}; ///< All waiters were woken and native operations cancelled.
 
         // =====================================================================
         // On-stream collective rendezvous and contract state. Device worker

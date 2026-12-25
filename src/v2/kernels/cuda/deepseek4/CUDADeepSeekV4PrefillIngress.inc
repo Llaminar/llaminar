@@ -76,17 +76,11 @@ namespace
         finishIngressQueryHeads(a, rows, scratch.head);
     }
 
-    /** @return Number of real grouped mixer column tiles for the original draft. */
-    __device__ __host__ unsigned draftMixerTiles(const GroupedProjectionArgs &mix)
-    {
-        return ::llaminar2::cuda::prefill::residentBK64Tiles(mix.rank, cuda_detail::kProjectionOutputsPerCTA);
-    }
-
     /** @return Peak CTA work of actual fixed draft rows, bounded by native occupancy. */
     __device__ __host__ unsigned draftIngressGrid(const PrefillIngressArgs &a, const GroupedProjectionArgs &mix, unsigned resident)
     {
         const auto rows = static_cast<unsigned>(mix.extent.rows);
-        const auto tiles = ::llaminar2::cuda::prefill::residentBK64Tiles(rows, cuda_detail::kProjectionRowTile) * draftMixerTiles(mix);
+        const auto tiles = cuda_detail::mixerWarpBlocks(mix, rows);
         const auto projections = prefillIngressGrid(a, rows, resident);
         const auto peak = tiles > projections ? tiles : projections;
         return peak < resident ? peak : resident;
@@ -100,16 +94,7 @@ namespace
         if (gridDim.x != draftIngressGrid(a, mix, resident)) cuda_detail::invalidDeviceState();
         __shared__ PrefillIngressScratch scratch;
         const auto grid = cooperative_groups::this_grid();
-        const auto cols = draftMixerTiles(mix);
-        const auto tiles = ::llaminar2::cuda::prefill::residentBK64Tiles(rows, cuda_detail::kProjectionRowTile) * cols;
-        for (auto tile = blockIdx.x; tile < tiles; tile += gridDim.x)
-        {
-            const auto first = (tile / cols) * cuda_detail::kProjectionRowTile;
-            const auto live = min(rows - first, static_cast<unsigned>(cuda_detail::kProjectionRowTile));
-            cuda_detail::executeGroupedProjectionTile(mix, static_cast<int>(tile % cols), static_cast<int>(first),
-                static_cast<int>(live), scratch.grouped);
-            __syncthreads();
-        }
+        cuda_detail::publishMixerWarps(mix, rows);
         grid.sync(); // Mix columns can be produced by CTAs other than the HC reader.
         publishIngressAfterMix(a, rows, scratch, grid);
     }
@@ -197,12 +182,13 @@ PrefillIngressProgram PrefillIngressProgram::prepare(DeviceId device, const Pref
 }
 
 PrefillIngressProgram PrefillIngressProgram::prepareExactProjections(DeviceId device, const DecodeIngressBinding &inv,
-    std::uint64_t workspaceGeneration)
+    std::uint64_t workspaceGeneration, const std::optional<DSparkHCTape> &priorTape)
 {
-    if (inv.read.extent.rows <= 0 || inv.read.extent.liveRows)
+    if (inv.read.extent.rows <= 0 || inv.read.extent.liveRows || (priorTape && !inv.priorFFN))
         throw std::invalid_argument("DeepSeek-V4 verifier projections require a positive exact child extent");
     // Do not bind durable publication operands to a verifier executable.
-    return seal(device, {.rows = DeviceRowRange::fullyActive(inv.read.extent.rows), .operators = inv},
+    return seal(device, {.rows = DeviceRowRange::fullyActive(inv.read.extent.rows), .operators = inv,
+        .priorFFN = inv.priorFFN, .priorTape = priorTape},
         workspaceGeneration, NativeCoResidencyReservation::none(), nullptr);
 }
 
@@ -229,7 +215,8 @@ PrefillIngressProgram PrefillIngressProgram::seal(DeviceId device, const Prefill
             (a.headDim <= kMaxHeadDim || (!a.rope.ropeDim && a.quant == ActivationQuant::None));
     };
     if (!device.is_cuda() || !rows || (draftMixer && extent.count) ||
-        (!extent.count && (inv.compressedAttention || inv.compressedIndexer || inv.priorFFN)) ||
+        (!extent.count && (inv.compressedAttention || inv.compressedIndexer || (inv.priorFFN && draftMixer))) ||
+        (inv.priorTape && !inv.priorFFN) ||
         extent.first_physical_row != 0 || extent.repeats_per_row != 1 ||
         extent.count_capacity != static_cast<int>(rows) || !same(b.read.extent) || b.read.head || !b.read.trunk ||
         !b.read.output || !b.read.post || !b.read.comb || !b.read.gain || !b.read.scale || !b.read.base ||
@@ -241,8 +228,14 @@ PrefillIngressProgram PrefillIngressProgram::seal(DeviceId device, const Prefill
         throw std::invalid_argument("DeepSeek-V4 prefill ingress requires its original exact eligible prefix and operator roles");
     if (extent.count && !counted_query::admits(b.queryFinish))
         throw std::invalid_argument("DeepSeek-V4 counted prefill query requires the original FP32 RMS/RoPE role");
-    if (extent.count && b.indexer && !counted_index_query::admits(b.indexer->queryFinish))
-        throw std::invalid_argument("DeepSeek-V4 counted prefill index query requires the original packed FP4 head geometry");
+    const bool direct = inv.indexerArithmetic == IndexerArithmetic::HopperDirectQuery;
+    if (extent.count && b.indexer && (!counted_index_query::admits(b.indexer->queryFinish) ||
+        direct != (b.indexer->queryFinish.quant == ActivationQuant::HadamardE4M3)))
+        throw std::invalid_argument("DeepSeek-V4 counted prefill index query requires matching quantization");
+    if (inv.indexerArithmetic != IndexerArithmetic::Exact &&
+        (!extent.count || !b.indexer || b.indexer->queryFinish.headDim != 128 ||
+            b.indexer->queryFinish.heads != 64 || inv.indexerArithmetic != IndexerArithmetic::HopperDirectQuery))
+        throw std::invalid_argument("DeepSeek-V4 FP8 index query requires counted 64x128 heads and a matching scorer");
     PrefillIngressArgs a{.rows = inv.rows,
         .mix = {.input = b.read.trunk, .reduction = static_cast<unsigned>(b.read.hc * b.read.hidden)}, .read = b.read,
         .normalized = {.input = b.read.output, .reduction = static_cast<unsigned>(b.read.hidden)},
@@ -252,7 +245,10 @@ PrefillIngressProgram PrefillIngressProgram::seal(DeviceId device, const Prefill
         // A standalone head operation defaults to one head. The absent
         // indexer is zero work, not a head with an unbound activation pointer.
         .indexFinish = {.heads = 0},
-        .queryOwner = extent.count ? QueryFinishOwner::CountedWarp : QueryFinishOwner::FixedCTA};
+        .queryOwner = extent.count ? QueryFinishOwner::CountedWarp : QueryFinishOwner::FixedCTA,
+        .indexerArithmetic = inv.indexerArithmetic,
+        .fusedSparseQuery = inv.fusedSparseQuery,
+        .bf16Trunk = inv.bf16Trunk};
     const auto bind = [&](auto &target, const DecodeProjectionOutput &p) {
         wave::bindResidentProjection(target, device, p.weights, p.output, p.columns, rows);
     };
@@ -328,7 +324,8 @@ PrefillIngressProgram PrefillIngressProgram::seal(DeviceId device, const Prefill
         const auto &p = state->pool;
         const auto &g = p.geometry;
         const bool format = kind == CompressedStream::Indexer
-            ? g.ratio == 4 && PackedIndexerKeyFormat{g.headDim}.valid()
+            ? g.ratio == 4 && PackedIndexerKeyFormat{g.headDim, g.indexerStorage}.valid() &&
+                direct == (g.indexerStorage == IndexerStorage::HopperE4M3)
             : (g.ratio == 4 || g.ratio == 128) && g.ropeDim == p.rope.ropeDim &&
                 PackedKVEntryFormat{g.headDim, g.ropeDim}.valid();
         if (!original || !same(p.extent) || !p.positions || p.positions != b.rawFinish.positions ||
@@ -342,6 +339,8 @@ PrefillIngressProgram PrefillIngressProgram::seal(DeviceId device, const Prefill
     };
     a.compressedAttention = bindState(inv.compressedAttention, b.compressor ? &*b.compressor : nullptr,
         CompressedStream::Attention);
+    if (direct && !inv.compressedIndexer)
+        throw std::invalid_argument("DeepSeek-V4 E4M3 ingress requires its paired persistent compressor");
     a.compressedIndexer = bindState(inv.compressedIndexer, b.indexer ? &b.indexer->compressor : nullptr,
         CompressedStream::Indexer);
     const auto packWidth = std::max({a.mix.packs ? a.mix.reduction : 0u,
@@ -375,11 +374,13 @@ PrefillIngressProgram PrefillIngressProgram::seal(DeviceId device, const Prefill
     }
     if (inv.priorFFN)
     {
-        const auto &h = *inv.priorFFN;
-        if (!same(h.extent) || h.hc != b.read.hc || h.hidden != b.read.hidden || !h.block || !h.post || !h.comb ||
+        const auto &h = inv.priorFFN->write;
+        if (!same(h.extent) || h.hc != b.read.hc || h.hidden != b.read.hidden || !inv.priorFFN->validSources() ||
+            (inv.bf16Trunk && (inv.priorFFN->routed || inv.priorFFN->cohort.present())) || !h.post || !h.comb ||
             !h.trunk || h.trunk != h.output || h.output != b.read.trunk)
             throw std::invalid_argument("DeepSeek-V4 ingress cannot consume a foreign reduced FFN publication");
-        a.priorFFN = h;
+        a.priorFFN = *inv.priorFFN;
+        if (inv.priorTape) a.priorTape = sealDSparkHCTape(h, *inv.priorTape);
     }
     auto *entry = draftMixer ? reinterpret_cast<const void *>(draftAttentionIngressKernel) :
         reinterpret_cast<const void *>(prefillAttentionIngressKernel);
@@ -388,7 +389,7 @@ PrefillIngressProgram PrefillIngressProgram::seal(DeviceId device, const Prefill
     if (a.member != IngressMember::Original)
     {
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
-        auto base = bindHopperIngressMaps(a, inv.splitPlanes);
+        auto base = bindHopperIngressMaps(a, inv.splitPlanes, inv.queryWeights);
         if (a.member == IngressMember::HopperGeneral)
         {
             const auto requiresIQ = [](const auto &roleWave) {
@@ -404,7 +405,7 @@ PrefillIngressProgram PrefillIngressProgram::seal(DeviceId device, const Prefill
         }
         else maps.emplace<HopperIngressMaps>(std::move(base));
         shared = a.member == IngressMember::HopperGeneral ? kHopperGeneralIngressDynamicShared : kHopperIngressDynamicShared;
-        entry = hopperIngressEntry(a.member);
+        entry = hopperIngressEntry(a);
 #else
         static_assert(!kDeepSeekV4HopperSplitCompiled);
         LLAMINAR_UNREACHABLE("Uncompiled Hopper split ingress was selected");

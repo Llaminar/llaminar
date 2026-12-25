@@ -12,7 +12,7 @@
 #include "DeepSeekV4VerifierBankGraph.h"
 #ifdef HAVE_CUDA
 #include "execution/compute_stages/stages/deepseek4/DeepSeekV4DecodeIngressLowering.h"
-#include "execution/compute_stages/stages/deepseek4/DeepSeekV4PostAttentionLowering.h"
+#include "execution/compute_stages/stages/deepseek4/DeepSeekV4VerifierPreSumLowering.h"
 #endif
 #include "execution/compute_stages/stages/deepseek4/DeepSeekV4PrimitiveStage.h"
 
@@ -38,11 +38,12 @@ struct DeepSeekV4VerifierAttentionRoots
     BufferId output;
 };
 
-/** @brief Native attention completion plus tentative state receipts used by the enclosing layer. */
+/** @brief Native attention completion, tentative producers and CUDA grid members used by the enclosing layer. */
 struct DeepSeekV4VerifierAttentionLayerEdges
 {
     DeepSeekV4VerifierBankProducers tentative;
     std::string output;
+    std::string ingress, lowRank; ///< CUDA: the joined projections and the first half of the output projection.
 };
 
 /**
@@ -61,6 +62,8 @@ struct DeepSeekV4VerifierAttentionLayerEdges
  * @param positions Exact native absolute position rows packed by the same transaction.
  * @param roots Original typed arena roles resolved before execution.
  * @param normalizedReady Original HC pre-normalization's completion edge.
+ * @param decodeRows Present on a CUDA participant whose verifier rows run as ordinary decode rows: the storage of the committed index keys,
+ *        which also decides how the index query is rounded.
  * @return Projected attention and all tentative bank producer receipts for the parent.
  */
 [[nodiscard]] inline DeepSeekV4VerifierAttentionLayerEdges appendDeepSeekV4VerifierAttentionLayer(
@@ -68,7 +71,8 @@ struct DeepSeekV4VerifierAttentionLayerEdges
     const DeepSeekV4Config &model, int localModelLayer, std::size_t participantLayer,
     const DeepSeekV4AuxiliaryState::ReadLayer &original, const DeepSeekV4LayerWeights<const WeightBinding *> &weights,
     PreparedWeightStore &store, int rows, NativeIntInput frontier, NativeIntInput positions,
-    const DeepSeekV4VerifierAttentionRoots &roots, const std::string &normalizedReady)
+    const DeepSeekV4VerifierAttentionRoots &roots, const std::string &normalizedReady,
+    std::optional<IndexerStorage> decodeRows = std::nullopt)
 {
     using Ops = DeepSeekV4PrimitiveStage;
     const auto device = workspace.geometry().device;
@@ -157,7 +161,8 @@ struct DeepSeekV4VerifierAttentionLayerEdges
     {
         const auto iq = project("idx_q", weight(weights.indexer_q_b, "indexer.attn_q_b.weight"), roots.lowRankQuery, roots.indexerQuery, keyReady);
         const auto iqReady = primitive("idx_rotary_qat", Ops::HeadNormRope{model.indexerHeads(), model.indexerHeadDim(), false,
-            eps, std::nullopt, policy.rope, false, ActivationQuant::HadamardFP4, coordinate, view(roots.indexerQuery)}, iq);
+            eps, std::nullopt, policy.rope, false, decodeRows && PackedIndexerKeyFormat{model.indexerHeadDim(), *decodeRows}.fp8()
+                ? ActivationQuant::HadamardE4M3 : ActivationQuant::HadamardFP4, coordinate, view(roots.indexerQuery)}, iq);
         const auto iw = project("idx_w", weight(weights.indexer_proj, "indexer.proj.weight"), roots.normalized, roots.indexerWeights, iqReady);
         indexer.emplace(view(roots.indexerQuery), view(roots.indexerWeights), iqReady, iw);
         projectionFence = iw;
@@ -167,7 +172,7 @@ struct DeepSeekV4VerifierAttentionLayerEdges
     }
     auto pending = appendDeepSeekV4CPUVerifierBankAttention(graph, arena, workspace, model, localModelLayer, participantLayer,
         original, weights, store, rows, frontier, {roots.normalized, projectionFence, view(roots.key), keyReady},
-        {view(roots.query), view(roots.attended), queryReady, indexer});
+        {view(roots.query), view(roots.attended), queryReady, indexer}, decodeRows);
 #ifdef HAVE_CUDA
     if (nativeIngress)
     {
@@ -216,10 +221,41 @@ struct DeepSeekV4VerifierAttentionLayerEdges
         .n = model.hidden(), .k = static_cast<int>(shape[1]), .a_buffer_id = roots.lowRankOutput,
         .c_buffer_id = roots.output, .prepared_ref = wo.prepared, .prepared_store = &store}), device);
     graph.addDependency(out, low);
-    const GraphComposer composer(graph);
-    lowerExactVerifierOutput(graph, device, rows, composer.ref(low), composer.ref(out));
-    return {std::move(pending), out};
+    // The layer joins these stages into one grid as soon as the previous FFN is attached to the ingress.
+    return {std::move(pending), out, queryReady, low};
 #else
+    throw std::logic_error("CUDA verifier output is not compiled");
+#endif
+}
+
+/**
+ * @brief Join the first half of an appended CUDA layer into its one cooperative grid.
+ * @param graph Cold graph that still holds every member of the layer.
+ * @param device CUDA participant of the layer.
+ * @param rows Exact rows of this verifier graph.
+ * @param layer Edges returned by appendDeepSeekV4VerifierAttentionLayer().
+ * @param decodeRows The memory of rows that run as ordinary decode rows, when the layer was appended that way.
+ * @note The grid completes the previous layer's FFN. Attach that FFN to the ingress before this call.
+ */
+inline void joinDeepSeekV4VerifierFirstHalf(ComputeGraph &graph, DeviceId device, int rows,
+    const DeepSeekV4VerifierAttentionLayerEdges &layer
+#ifdef HAVE_CUDA
+    , std::optional<VerifierDecodeRows> decodeRows = std::nullopt
+#endif
+    )
+{
+#ifdef HAVE_CUDA
+    const GraphComposer composer(graph);
+    const auto optional = [&](const std::optional<std::string> &name) {
+        return name ? std::optional{composer.ref(*name)} : std::nullopt;
+    };
+    const auto &banks = layer.tentative;
+    lowerVerifierPreSum(graph, device, rows, {composer.ref(layer.ingress),
+        decodeRows ? std::nullopt : std::optional{composer.ref(banks.raw)},
+        optional(banks.attentionCompressor), optional(banks.indexerCompressor), optional(banks.selection),
+        composer.ref(banks.attention), composer.ref(layer.lowRank), composer.ref(layer.output), std::move(decodeRows)});
+#else
+    (void)graph; (void)device; (void)rows; (void)layer;
     throw std::logic_error("CUDA verifier output is not compiled");
 #endif
 }

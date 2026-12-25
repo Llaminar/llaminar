@@ -1468,6 +1468,7 @@ namespace llaminar2
             mtp_sidecar_depth0_chained_cache_.invalidate();
             mtp_sidecar_depth0_chained_device_token_cache_.invalidate();
             mtp_sidecar_depth0_kv_only_cache_.invalidate();
+            mtp_sidecar_depth0_kv_only_cpu_prefill_cache_.invalidate();
             mtp_sidecar_depth0_kv_only_device_token_cache_.invalidate();
             for (auto &cache : mtp_sidecar_depth0_kv_only_batch_caches_)
             {
@@ -2075,6 +2076,7 @@ namespace llaminar2
             mtp_sidecar_depth0_chained_cache_.invalidate();
             mtp_sidecar_depth0_chained_device_token_cache_.invalidate();
             mtp_sidecar_depth0_kv_only_cache_.invalidate();
+            mtp_sidecar_depth0_kv_only_cpu_prefill_cache_.invalidate();
             mtp_sidecar_depth0_kv_only_device_token_cache_.invalidate();
             for (auto &cache : mtp_sidecar_depth0_kv_only_batch_caches_)
                 cache->invalidate();
@@ -2394,7 +2396,9 @@ namespace llaminar2
                 reject("layer graph cache");
         for (const auto *cache : {&mtp_sidecar_depth0_cache_, &mtp_sidecar_depth0_device_token_cache_,
                  &mtp_sidecar_depth0_chained_cache_, &mtp_sidecar_depth0_chained_device_token_cache_,
-                 &mtp_sidecar_depth0_kv_only_cache_, &mtp_sidecar_depth0_kv_only_device_token_cache_})
+                 &mtp_sidecar_depth0_kv_only_cache_,
+                 &mtp_sidecar_depth0_kv_only_cpu_prefill_cache_,
+                 &mtp_sidecar_depth0_kv_only_device_token_cache_})
             if (cache->graph)
                 reject("scalar MTP sidecar graph cache");
         for (const auto &cache : mtp_sidecar_depth0_kv_only_batch_caches_)
@@ -3388,22 +3392,22 @@ namespace llaminar2
                         .storage = config.deepseek_v4 ? Storage::DeviceOnly : Storage::Standard}))
                     throw std::logic_error(std::string("Failed to register argmax arena root: ") + bufferIdName(id));
             }
-            // A CUDA DSpark pair declares these four exact-width roots in its own cold
+            // A CUDA drafter pair declares some of these roots, sized for its widest verifier, in its own cold
             // inventory, registered before this point; they are not re-registered here.
             const auto pairedRoot = [&](BufferId id) {
                 return dspark_cuda_cold_ && std::ranges::any_of(dspark_cuda_cold_->activationEntries(),
                     [&](const auto &entry) { return entry.id == id; });
             };
-            if (!arena_->registerBuffer(BufferId::STOCHASTIC_TARGET_TOKEN_IDS,
+            if ((!pairedRoot(BufferId::STOCHASTIC_TARGET_TOKEN_IDS) && !arena_->registerBuffer(BufferId::STOCHASTIC_TARGET_TOKEN_IDS,
                                         static_cast<size_t>(stochastic_target_row_capacity_),
                                         kStochasticDistributionMaxK,
                                         "INT32",
-                                        state_.device_id) ||
-                !arena_->registerBuffer(BufferId::STOCHASTIC_TARGET_PROBS,
+                                        state_.device_id)) ||
+                (!pairedRoot(BufferId::STOCHASTIC_TARGET_PROBS) && !arena_->registerBuffer(BufferId::STOCHASTIC_TARGET_PROBS,
                                         static_cast<size_t>(stochastic_target_row_capacity_),
                                         kStochasticDistributionMaxK,
                                         "FP32",
-                                        state_.device_id) ||
+                                        state_.device_id)) ||
                 !arena_->registerBuffer(BufferId::STOCHASTIC_DRAFT_TOKEN_IDS,
                                         static_cast<size_t>(stochastic_draft_row_capacity_),
                                         kStochasticDistributionMaxK,
@@ -3492,16 +3496,16 @@ namespace llaminar2
                         stochastic_batch_output_request_capacity_),
                     "INT32",
                     state_.device_id) ||
-                !arena_->registerBuffer(BufferId::STOCHASTIC_TOPK_PARTIAL_VALS,
+                (!pairedRoot(BufferId::STOCHASTIC_TOPK_PARTIAL_VALS) && !arena_->registerBuffer(BufferId::STOCHASTIC_TOPK_PARTIAL_VALS,
                                         1,
                                         stochastic_topk_partial_capacity,
                                         "FP32",
-                                        state_.device_id) ||
-                !arena_->registerBuffer(BufferId::STOCHASTIC_TOPK_PARTIAL_IDXS,
+                                        state_.device_id)) ||
+                (!pairedRoot(BufferId::STOCHASTIC_TOPK_PARTIAL_IDXS) && !arena_->registerBuffer(BufferId::STOCHASTIC_TOPK_PARTIAL_IDXS,
                                         1,
                                         stochastic_topk_partial_capacity,
                                         "INT32",
-                                        state_.device_id) ||
+                                        state_.device_id)) ||
                 !arena_->registerBuffer(BufferId::STOCHASTIC_DRAFT_TOPK_PARTIAL_VALS,
                                         1,
                                         stochastic_draft_topk_partial_capacity,
@@ -4813,9 +4817,14 @@ namespace llaminar2
             .spans_multiple_global_ranks = global_tp && global_tp->degree() > 1,
             .native_local_gpu_tp = cfg.hasNativeLocalVocabularyGather(),
         });
+        const bool tp_compact_argmax =
+            collective == MTPTerminalLogitsCollective::NativeLocalVocabularyAllGather &&
+            cfg.tp_ctx != nullptr && cfg.tp_ctx->degree() >= 2;
+        const bool single_gpu_compact_argmax =
+            collective == MTPTerminalLogitsCollective::None &&
+            (cfg.tp_ctx == nullptr || cfg.tp_ctx->degree() == 1);
         return (cfg.flash_next != nullptr || cfg.nemochonk != nullptr) &&
-               collective == MTPTerminalLogitsCollective::NativeLocalVocabularyAllGather &&
-               cfg.tp_ctx != nullptr && cfg.tp_ctx->degree() >= 2 &&
+               (tp_compact_argmax || single_gpu_compact_argmax) &&
                !mtp_request_penalty_policy_.enabled() &&
                mtp_diagnostic_record_mode_ != sampling_math::MTPDiagnosticRecordMode::FirstTransaction &&
                argmax_partial_vals_dev_ != nullptr &&

@@ -29,6 +29,7 @@
  */
 
 #pragma once
+#include "ISpeculativeCUDAContinuation.h"
 #include "execution/PromptEmbeddingStaging.h"
 #include "execution/mtp/OrdinaryForwardRetention.h"
 #include "execution/serving/ServingBodySource.h"
@@ -124,6 +125,7 @@ namespace llaminar2
         enum class DSparkCPUForcedOutput;
         class DeepSeekV4DSparkCUDAColdRequirements;
         class DeepSeekV4DSparkCUDAGeneration;
+        class ISpeculativeTargetHost;
         struct DSparkCUDAGenerationRequest;
         struct DSparkCUDAWindowResult;
     }
@@ -742,7 +744,8 @@ namespace llaminar2
                                     public IMoEOverlayDeviceInitialRuntimePublisher,
                                     public IPrefixRestoreSourceRetirement,
                                     public IServingMTPExecutor,
-                                    public IServingBodySource
+                                    public IServingBodySource,
+                                    public ISpeculativeCUDAContinuation
     {
         // Pipeline composition borrows participant-local recordings and the
         // existing event handoff; it never owns a second sampler/controller.
@@ -1547,13 +1550,14 @@ namespace llaminar2
         /** @brief Capture the paired parent once the native serving family sealed its serial workspace. */
         void captureDSparkCUDAProgram();
         /** @return Whether the entire paired CUDA program and its original shared workspace are ready. */
-        [[nodiscard]] bool hasPreparedDSparkCUDAProgram() const noexcept;
+        [[nodiscard]] bool hasPreparedDSparkCUDAProgram() const noexcept override;
         /** @return Whether the program borrows the current request's immutable stop and sample policy. */
-        [[nodiscard]] bool hasAdmittedDSparkCUDARequest() const noexcept;
+        [[nodiscard]] bool hasAdmittedDSparkCUDARequest() const noexcept override;
+        [[nodiscard]] int committedDSparkCUDAFrontier() const override { return get_position(); }
         /** @brief Bind the current request after its original prefill has retired. */
-        void admitDSparkCUDARequest(deepseek4::DSparkCUDAGenerationRequest request);
+        void admitDSparkCUDARequest(deepseek4::DSparkCUDAGenerationRequest request) override;
         /** @brief Retire a bounded window on the original CUDA executor and canonical device frontier. */
-        [[nodiscard]] deepseek4::DSparkCUDAWindowResult decodeDSparkCUDAWindow(DecodeStepBudget budget);
+        [[nodiscard]] deepseek4::DSparkCUDAWindowResult decodeDSparkCUDAWindow(DecodeStepBudget budget) override;
 
         /**
          * @brief Prepare CPU MoE expert slabs used only by MTP/nextn sidecars.
@@ -2507,6 +2511,10 @@ namespace llaminar2
         bool flushPendingMTPWork() override;
         void setMTPAllPositionVerifierSyncDeferralEnabled(bool enabled) override;
         void setMTPMainDecodeSyncDeferralEnabled(bool enabled) override;
+        void setCPUOrdinaryGreedyShadowArgmaxEnabled(bool enabled) override
+        {
+            cpu_ordinary_greedy_shadow_argmax_enabled_ = enabled;
+        }
         bool consumeUnusedReplicatedMainLogitsPublication() override;
         bool supportsMTPSpecStatePublication() const override;
         bool supportsDeviceResidentMTPSpecStatePublication() const override;
@@ -2562,6 +2570,13 @@ namespace llaminar2
             int already_appended_tokens,
             bool allow_speculative_discard = false,
             int position_offset_override = -1) override;
+        bool commitMTPShiftedRowsFromCheckpointAndPartialForward(
+            const PrefixStateSnapshot &checkpoint,
+            const int32_t *tokens,
+            int token_count,
+            int main_forward_token_count,
+            bool allow_speculative_discard = false,
+            int position_offset_override = -1) override;
         /**
          * @brief Append the initial shifted row from a device outcome/checkpoint.
          * @copydetails IInferenceRunner::commitMTPInitialShiftedRowFromDeviceOutcome
@@ -2608,6 +2623,7 @@ namespace llaminar2
         std::string mtpDecodeUnsupportedReason() const override;
         bool supportsMTPTokenCoordination() const override;
         int sampleGreedyFromMTPLogitsOnDevice() override;
+        float lastMTPDraftConfidenceQ() const override { return last_mtp_draft_confidence_q_; }
         bool sampleGreedyFromMTPLogitsToDeviceDraftSlot(
             int draft_sample_slot,
             int32_t *out_token) override;
@@ -3084,6 +3100,7 @@ namespace llaminar2
          * @throws std::logic_error if no current scalar main row is published.
          */
         int sampleGreedyOnDevice() override;
+        std::optional<int> consumeCPUOrdinaryShadowTop1() override;
         int sampleOnDevice(const SamplingParams &params) override;
         int sampleOnDeviceAtLogicalPosition(
             const SamplingParams &params,
@@ -4024,6 +4041,7 @@ namespace llaminar2
                 mtp_sidecar_depth0_chained_cache_.resetSessionStatePreservingGraphReplay();
                 mtp_sidecar_depth0_chained_device_token_cache_.resetSessionStatePreservingGraphReplay();
                 mtp_sidecar_depth0_kv_only_cache_.resetSessionStatePreservingGraphReplay();
+                mtp_sidecar_depth0_kv_only_cpu_prefill_cache_.resetSessionStatePreservingGraphReplay();
                 mtp_sidecar_depth0_kv_only_device_token_cache_.resetSessionStatePreservingGraphReplay();
             }
             else
@@ -4033,6 +4051,7 @@ namespace llaminar2
                 mtp_sidecar_depth0_chained_cache_.resetSessionState();
                 mtp_sidecar_depth0_chained_device_token_cache_.resetSessionState();
                 mtp_sidecar_depth0_kv_only_cache_.resetSessionState();
+                mtp_sidecar_depth0_kv_only_cpu_prefill_cache_.resetSessionState();
                 mtp_sidecar_depth0_kv_only_device_token_cache_.resetSessionState();
             }
             for (auto &cache : mtp_sidecar_depth0_kv_only_batch_caches_)
@@ -4141,6 +4160,7 @@ namespace llaminar2
             last_pos_offset_ = -1;
             defer_next_mtp_main_decode_sync_ = false;
             defer_all_position_verifier_sync_ = false;
+            cpu_ordinary_greedy_shadow_argmax_enabled_ = false;
             clearAllPendingLogitsStreams(reset_reason);
             clearCurrentMainLogitsPublication(reset_reason);
             std::fill(stochastic_target_distribution_streams_.begin(),
@@ -6309,6 +6329,15 @@ namespace llaminar2
             ComputeGraph &graph,
             const ForwardInput &input,
             std::string *error = nullptr);
+        /**
+         * @brief Acquire the published expert placement before a graph's first stage and release it after its last.
+         * @param graph Complete forward that reads the overlay runtime table; it gets the release as its terminal.
+         * @param error Receives the reason of a rejection.
+         * @return False without an epoch binding, or for a graph that already owns such a transaction.
+         * @details The routed-expert kernels trap without an acquired placement. A captured loop repeats both
+         * boundaries with every launch of the graph.
+         */
+        bool encloseInMoEOverlayEpochTransaction(ComputeGraph &graph, std::string *error);
 
         /**
          * @brief Resolve the persistent device-owned MoE controller record.
@@ -7845,6 +7874,7 @@ namespace llaminar2
         MTPSidecarGraphCache mtp_sidecar_depth0_chained_cache_;
         MTPSidecarGraphCache mtp_sidecar_depth0_chained_device_token_cache_;
         MTPSidecarGraphCache mtp_sidecar_depth0_kv_only_cache_;
+        MTPSidecarGraphCache mtp_sidecar_depth0_kv_only_cpu_prefill_cache_;
         MTPSidecarGraphCache mtp_sidecar_depth0_kv_only_device_token_cache_;
         /**
          * @brief Shape-specific KV-only graph caches, allocated before inference.
@@ -8327,6 +8357,7 @@ namespace llaminar2
         std::vector<std::shared_ptr<GpuExpertTransferStagingPool>> gpu_direct_transfer_staging_pools_;
         bool defer_next_mtp_main_decode_sync_ = false;
         bool defer_all_position_verifier_sync_ = false;
+        bool cpu_ordinary_greedy_shadow_argmax_enabled_ = false;
 
         struct MTPTerminalHiddenRowSelectGraphCache
         {
@@ -10075,6 +10106,10 @@ namespace llaminar2
         std::unique_ptr<deepseek4::DSparkCPUGeneration> dspark_cpu_program_; ///< Retires before the ordinary graph, workspace and arena.
         std::shared_ptr<const deepseek4::DeepSeekV4DSparkCUDAColdRequirements> dspark_cuda_cold_; ///< Quoted by this exact runner's rank plan.
         std::unique_ptr<deepseek4::DeepSeekV4DSparkCUDAGeneration> dspark_cuda_program_; ///< Retires before the ordinary graph, workspace and arena.
+        class DSparkCUDATargetHost;
+        std::shared_ptr<deepseek4::ISpeculativeTargetHost> dspark_cuda_target_host_; ///< Tensor-parallel member only; retires before the program.
+        /** @return Host that records, arms and launches the target forwards of this tensor-parallel member. */
+        [[nodiscard]] std::shared_ptr<deepseek4::ISpeculativeTargetHost> makeDSparkCUDATargetHost();
         /** @brief Reset only paired request data on the original controller timeline. */
         void resetDSparkCUDARequest() noexcept;
         /** @brief Destroy exact paired borrowers before replacing or releasing model storage. */
@@ -10152,6 +10187,7 @@ namespace llaminar2
         void *argmax_partial_vals_dev_ = nullptr; ///< FP32 [1, argmax_partial_capacity_]
         void *argmax_partial_idxs_dev_ = nullptr; ///< INT32 [1, argmax_partial_capacity_]
         int argmax_partial_capacity_ = 0;         ///< Entries in the partial scratch (0 = unavailable)
+        float last_mtp_draft_confidence_q_ = 1.0f; ///< Last CPU greedy MTP top-2 margin confidence `q in [0, 1]`
 
         int stochastic_target_row_capacity_ = 0;
         int stochastic_draft_row_capacity_ = 0;
@@ -12749,6 +12785,14 @@ namespace llaminar2
             const int32_t *condition, OrdinaryForwardRetentionKind retention, std::string *error,
             OrdinaryForwardPurpose purpose = OrdinaryForwardPurpose::OutputGeneratingDecode,
             bool compact_shard_argmax = false);
+
+        /**
+         * @brief Whether penalty-free greedy decode reduces this participant's vocabulary shard to one (value, id) pair in its graph.
+         *
+         * The reduced forward is a different capture than the one that gathers all logits. Startup materializes both, because the first
+         * greedy request would otherwise wait for a graph build. The request-dependent half of the decision stays with the caller.
+         */
+        [[nodiscard]] bool ordinaryShardArgmaxAvailable() const;
 
         /** @brief Authenticate the immutable serving-domain export contract.
          * @return Hosted only for a declared host-serviced ExpertOverlay body.

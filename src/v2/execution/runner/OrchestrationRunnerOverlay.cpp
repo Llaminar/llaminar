@@ -3,7 +3,11 @@
  * @brief OrchestrationRunner MoE overlay residency authority, maintenance, sealing, and serving-family setup.
  */
 
+#include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
+#include "models/deepseek4/DeepSeekV4SpeculativeAdmission.h"
 #include "OrchestrationRunnerInternal.h"
+#include "models/ModelCapabilities.h"
+#include "models/deepseek4/DeepSeekV4MappedWidths.h"
 #include <chrono>
 #include "utils/DebugEnv.h"
 #include "utils/Logger.h"
@@ -219,9 +223,9 @@ namespace llaminar2
                         ? std::max(
                               1,
                               resolveMTPRetainedTargetQueryRows(mtp))
-                        : 1;
-                const int activation_max_mtp_draft_depth =
-                    resolveMTPRetainedDraftCapacity(mtp);
+                        : plan_.speculative_target_rows;
+                const int activation_max_mtp_draft_depth = retains_mtp_capacity
+                    ? resolveMTPRetainedDraftCapacity(mtp) : plan_.speculative_target_rows - 1;
                 const int activation_identity_rows = std::max(
                     activation_max_decode_rows,
                     std::max(
@@ -393,6 +397,11 @@ namespace llaminar2
                         auto inputs = buildMoEOverlayMemoryPlanInputs(
                             memory_request, candidate_resident_rows);
                         inputs.local_capacity.retained_host_services=host_service_projection;
+                        if (plan_.speculation)
+                            inputs.local_capacity.declare_speculation = [this](DevicePlanConfig &member, int members) {
+                                deepseek4::declareSpeculativeMemory(model_ctx_->concreteLoader(), planningModelMetadata(),
+                                    *plan_.speculation, config_.top_k, member, members);
+                            };
                         auto capacity = MoEOverlayLocalCapacityPlanner::plan(inputs.local_capacity);
                         local_candidate.emplace(LocalCapacityCandidate{
                             std::move(inputs), std::move(capacity)});
@@ -613,6 +622,9 @@ namespace llaminar2
                     plan_.runtime.resident_graph_rows =
                         selected_local_capacity->resident_graph_rows;
                     plan_.runtime.deepseek_v4_routed_prefill_arithmetic = deepseek4::CountedRoutedArithmetic::ExactQ8;
+                    dspark_cuda_requirements_.clear();
+                    for (const auto &cfg : selected_local_capacity->device_inputs)
+                        if (cfg.dspark_cuda) dspark_cuda_requirements_.push_back(cfg.dspark_cuda);
                     for (const auto &cfg : selected_local_capacity->device_inputs)
                         if (deepseek4::requiresGroupedRoutedPrefillWorkspace(cfg.deepseek_v4_resolved_routed_prefill_arithmetic))
                             plan_.runtime.deepseek_v4_routed_prefill_arithmetic = cfg.deepseek_v4_resolved_routed_prefill_arithmetic;
@@ -1609,6 +1621,27 @@ namespace llaminar2
         // GPU joint source declarations have their own original native local
         // context. They must never enter the CPU domain/barrier owner.
         if (!MoEExpertOwnerMap::usesCPUJointFragments(plan)) return true;
+        // When static placement (`--moe-residency-maintenance off`) admits 100% of
+        // routed experts onto GPU tiers, every CPU TensorSharded tier has frozen
+        // all-zero `resolved_live_experts_per_layer` and is already excluded by
+        // `MoEOverlayHostServiceContract::admittedExpertParticipants`.
+        const bool any_admitted_cpu_joint_tier = std::any_of(
+            plan.routed_tiers.begin(), plan.routed_tiers.end(),
+            [&](const auto &tier) {
+                const auto domain = std::find_if(plan.domains.begin(), plan.domains.end(),
+                    [&](const auto &candidate) { return candidate.name == tier.domain; });
+                if (domain == plan.domains.end() ||
+                    domain->routed_compute_policy != RoutedExpertComputePolicy::TensorSharded ||
+                    domain->participants.size() <= 1 ||
+                    !std::all_of(domain->participants.begin(), domain->participants.end(),
+                        [](const auto &p) { return p.isCPU(); }))
+                    return false;
+                return tier.resolved_live_experts_per_layer.empty() ||
+                    std::any_of(tier.resolved_live_experts_per_layer.begin(),
+                        tier.resolved_live_experts_per_layer.end(),
+                        [](int count) { return count > 0; });
+            });
+        if (!any_admitted_cpu_joint_tier) return true;
         if(plan.authority_execution!=MoEOverlayAuthorityExecutionKind::HostResident)
             return setError("CPU expert domain requires its original declared host residency authority");
         const auto world=moe_expert_overlay_mpi_ctx_?moe_expert_overlay_mpi_ctx_:mpi_ctx_;
@@ -4091,7 +4124,9 @@ namespace llaminar2
         {
             const int configured_cache_entries =
                 debugEnv().execution.prefill_graph_max_cached_buckets;
-            const bool exact = plan_.runtime.ngram_table_placement && plan_.runtime.ngram_table_placement->fixedHeadPipeline();
+            const bool exact = (plan_.runtime.ngram_table_placement && plan_.runtime.ngram_table_placement->fixedHeadPipeline()) ||
+                (model_ctx_ && model_ctx_->architecture() == kDeepSeekV4Architecture &&
+                 deepseek4::requiresExactMappedWidths(config_.moe_routed_expert_plan.get()));
             if (!exact && configured_cache_entries <=
                 static_cast<int>(
                     kExpertOverlayPrefillGraphIdentityReserve))
@@ -4270,9 +4305,9 @@ namespace llaminar2
                     ? std::max(
                           1,
                           resolveMTPRetainedTargetQueryRows(active_mtp))
-                    : 1;
-            const int max_mtp_draft_depth =
-                resolveMTPRetainedDraftCapacity(active_mtp);
+                    : plan_.speculative_target_rows;
+            const int max_mtp_draft_depth = retains_mtp_capacity
+                ? resolveMTPRetainedDraftCapacity(active_mtp) : plan_.speculative_target_rows - 1;
             const int max_graph_rows = std::max(
                 plan_.runtime.overlay_prefill_schedule.graph_row_capacity,
                 max_decode_rows);
@@ -4824,12 +4859,12 @@ namespace llaminar2
         const MTPRuntimeConfig &active_mtp = retainedMTPConfig();
         const bool retains_mtp_capacity =
             retainsMTPGraphCapacity(active_mtp);
-        const int max_mtp_draft_depth =
-            resolveMTPRetainedDraftCapacity(active_mtp);
+        const int max_mtp_draft_depth = retains_mtp_capacity
+            ? resolveMTPRetainedDraftCapacity(active_mtp) : plan_.speculative_target_rows - 1;
         const int max_decode_rows =
             retains_mtp_capacity
                 ? resolveMTPRetainedTargetQueryRows(active_mtp)
-                : 1;
+                : plan_.speculative_target_rows;
         const int max_graph_rows = std::max(
             plan_.runtime.overlay_prefill_schedule.graph_row_capacity,
             max_decode_rows);

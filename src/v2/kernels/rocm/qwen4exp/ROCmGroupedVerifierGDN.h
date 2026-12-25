@@ -12,6 +12,7 @@
  */
 #pragma once
 
+#include "collective/PeerPushReduction.h"
 #include "kernels/rocm/qwen4exp/ROCmGroupedVerifierCommon.cuh"
 #include "kernels/common/GatedNormActivation.h"
 #include "kernels/common/NativeEmbeddingIQTables.h"
@@ -51,14 +52,16 @@ namespace llaminar2::rocm::grouped_verifier_gdn
         // Phase 5: Causal ShortConv1d (k=4) with read-only live conv_state + per-row snapshot capture
         const float *conv_weight = nullptr;      ///< [N_qkv, 4]
         const float *conv_bias = nullptr;        ///< Optional [N_qkv]
-        const float *conv_state = nullptr;       ///< Read-only live [N_qkv, 3]
-        float *conv_snapshots = nullptr;         ///< [M, conv_snapshot_stride] per-row post-conv history
+        const float *conv_state = nullptr;       ///< Live [N_qkv, 3] (read-only when conv_snapshots != nullptr)
+        float *conv_state_mut = nullptr;         ///< In-place live [N_qkv, 3] update when conv_snapshots == nullptr
+        float *conv_snapshots = nullptr;         ///< [M, conv_snapshot_stride] per-row post-conv history (null => in-place)
         int conv_snapshot_stride = 0;            ///< Stride in floats (>= N_qkv * 3)
         float *gdn_recurrence_in = nullptr;      ///< [M, N_qkv]
 
-        // Phase 6: ValueMajor GDN Recurrence + ExactCorrections compact retention + GatedRMSNorm
+        // Phase 6: ValueMajor GDN Recurrence + ExactCorrections compact retention (or in-place when storage == nullptr) + GatedRMSNorm
         const float *A_log = nullptr;            ///< [n_v_heads]
         const float *dt_bias = nullptr;          ///< [n_v_heads]
+        float *rec_state_mut = nullptr;          ///< In-place live [n_v_heads, 128, 128] update when compact_transaction.storage == nullptr
         gdn::GDNDenseCompactTransaction compact_transaction{
             .geometry = gdn::GDNDenseCompactGeometry(1, 128, 128, 1, 1),
             .initial_state = nullptr,
@@ -81,6 +84,8 @@ namespace llaminar2::rocm::grouped_verifier_gdn
         // Phase 7: ssm_out [H, N_z] -> attn_proj [M, H]
         VerifierMatrixOperand w_out{};
         float *attn_proj_out = nullptr; ///< [M, H]
+        bool inline_out_peer_push_enabled = false; ///< Fused Mode-1 P==4 inline PeerPush AR on attn_proj_out (last-CTA epilogue).
+        PeerPushBinding inline_out_peer_push{};
 
         // Workspace scratch & IQ tables
         void *scratch = nullptr;

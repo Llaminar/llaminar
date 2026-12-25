@@ -586,7 +586,11 @@ namespace
             const auto &p = binding_->params;
             const auto g = p.fixed_down->ownership().geometry();
             const int rows = std::max(m, p.rows);
-            return binding_->device().is_cuda() ? MoEWorkspaceBuffers::cudaMoE(rows, g.model_columns, g.intermediate_columns, g.experts, p.top_k)
+            // Projection phases borrow the grouped expert buffers. They must not
+            // reintroduce a gate cache omitted by the actual router owner.
+            return binding_->device().is_cuda()
+                ? MoEWorkspaceBuffers::cudaMoE(rows, g.model_columns, g.intermediate_columns, g.experts, p.top_k,
+                    MoEWorkspaceBuffers::CUDARouterGateCache::None)
                 : MoEWorkspaceBuffers::rocmMoE(rows, g.model_columns, g.intermediate_columns, g.experts, p.top_k);
         }
         /** @brief Borrow the executor's sole admitted workspace. */

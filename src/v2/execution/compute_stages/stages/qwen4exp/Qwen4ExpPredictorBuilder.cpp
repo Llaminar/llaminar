@@ -14,6 +14,7 @@
 #include "../../ComputeStageFactory.h"
 #include "../../../../memory/BufferArena.h"
 #include "../../../../models/GraphTypes.h"
+#include "../../../../tensors/TensorClasses.h"
 #include "../../../../execution/local_execution/graph/ComputeGraph.h"
 #include <cmath>
 namespace llaminar2 {
@@ -24,7 +25,7 @@ void Qwen4ExpPredictorBuilder::declareNativeCaptureWave(ComputeGraph &graph,
     if (!context.device.is_gpu() || requiresHeterogeneousTicketSegmentation(graph.nativeCaptureEnvelope()))
         return;
     const auto &source = context.layer.source();
-    if (source.sourcePolicy() != GraphLayerSourcePolicy::Qwen4ExpSharedPredictor ||
+    if (!isQwen4ExpPredictorPolicy(source.sourcePolicy()) ||
         source.predictorDepth() != std::optional<int>{0} || source.cacheLayer() != 0 ||
         (invocation != Qwen4ExpPredictorInvocation::Draft &&
          invocation != Qwen4ExpPredictorInvocation::ShiftedPrefill) ||
@@ -92,12 +93,18 @@ std::string Qwen4ExpPredictorBuilder::appendEmbedding(ComputeGraph &graph,Buffer
         throw std::invalid_argument("Dense0 target embedding requires exact native token rows and its declared reconstruction");
     auto output=buffer(arena,BufferId::MTP_EMBEDDING,c.device);
     const auto &source=globals.embedding();
+    // Native floating (FP32/FP16/BF16) GPU embeddings read directly from resident
+    // GPU TensorBase storage with no PreparedEmbeddingHandle in PreparedWeightStore.
+    const std::optional<PreparedWeightRef> embed_prepared_ref =
+        (c.device.is_gpu() && !IINT8Unpackable::fromTensor(source.tensor))
+            ? std::nullopt
+            : source.prepared;
     auto embedding=ComputeStageFactory::createEmbedding({.device_id=c.device,.mpi_ctx=c.mpi,
         .embed_table=source.tensor,.token_ids=input.draft_token_ids,.token_ids_device=input.draft_token_ids_device,
         .output=output.tensor,.num_tokens=c.rows.tokens().physicalRows(),.d_model=c.hidden,
         .vocab_size=globals.vocabulary(),
         .vocab_offset=globals.embeddingOffset(),.local_vocab_size=globals.embeddingRows(),
-        .output_buffer_id=BufferId::MTP_EMBEDDING,.prepared_ref=source.prepared,.prepared_store=&store});
+        .output_buffer_id=BufferId::MTP_EMBEDDING,.prepared_ref=embed_prepared_ref,.prepared_store=&store});
     graph.addNode(c.prefix+"embedding",std::move(embedding),c.device);
     if (!reconstruction) return c.prefix+"embedding";
     graph.addNode(c.prefix+"embedding_allreduce",std::move(reconstruction),c.device);
@@ -150,7 +157,8 @@ std::string Qwen4ExpPredictorBuilder::appendVocabulary(ComputeGraph &graph,Buffe
     int serial_partition_width,const std::string &head_ready,
     std::optional<LMHeadStage::FusedShardLocalArgmax> fused_shard_local_argmax,
     LMHeadShadowScreenPolicy lm_head_shadow_screen_policy,
-    const std::string &stage_name_override)
+    const std::string &stage_name_override,
+    std::optional<LMHeadStage::CPUShadowScreenConfig> cpu_shadow_screen)
 {
     c.rows.requireCompactCPUQuery();
     if (head_ready.empty() || (serial_partition_width!=0 && !globals.selection().mirrored_head))
@@ -164,6 +172,7 @@ std::string Qwen4ExpPredictorBuilder::appendVocabulary(ComputeGraph &graph,Buffe
         .use_prefill_replay_row_offset=false,.compute_all_positions=true,
         .force_decode_equivalent_verifier_prefill=c.rows.tokens().physicalRows()>1,
         .fused_shard_local_argmax=std::move(fused_shard_local_argmax),
+        .cpu_shadow_screen=std::move(cpu_shadow_screen),
         .lm_head_shadow_screen_policy=lm_head_shadow_screen_policy,
         .input_buffer_id=BufferId::MTP_NORM_EMBEDDING,.output_buffer_id=BufferId::MTP_LOGITS,
         .prepared_ref=head.prepared,.prepared_store=&store}),c.device);

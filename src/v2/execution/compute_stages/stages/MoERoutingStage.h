@@ -24,6 +24,8 @@
 #include <vector>
 namespace llaminar2
 {
+    class ITPContext;
+
     /**
      * @brief Authority that consumes one GPU decode router publication.
      *
@@ -336,7 +338,29 @@ namespace llaminar2
 
 
         bool allowsZeroOutput() const override { return false; }
+        bool isCollectiveStage() const override { return sp_prefill_tp_ctx_ != nullptr; }
         bool isGraphCapturable() const override;
+
+        /**
+         * @brief Enable Sequence-Parallel CPU prefill routing across TP ranks.
+         *
+         * Each rank computes router logits, softmax, and top-k exclusively on its
+         * contiguous row slice (`ceil(M/P)` rows) using a balanced 2D L2-blocked
+         * schedule, then exchanges compact `[M, 2 * top_k]` route pairs via
+         * `allgatherRowSlicesFloats` while publishing complete Q8_1 router inputs
+         * for downstream tensor-sharded experts. Strictly 0-ULP bit-identical.
+         */
+        /** @brief Graph-shared setup-allocated scratch for column-outer Sequence-Parallel CPU routing. */
+        struct SPPrefillRouterScratch
+        {
+            std::vector<float> a_packed;
+            std::vector<float> logits;
+        };
+
+        void enableSequenceParallelCPUPrefill(
+            ITPContext *tp_ctx,
+            int rank,
+            std::shared_ptr<SPPrefillRouterScratch> shared_scratch = nullptr);
         bool supportsGraphCaptureAfterLaunchPreparation() const override;
         /**
          * @brief Describe every routing graph-capture admission predicate.
@@ -503,6 +527,11 @@ namespace llaminar2
 
         /// Pre-allocated routing result (avoids heap allocs per decode token)
         mutable MoERoutingResult cached_routing_;
+        /// Optional TP context & participant rank for Sequence-Parallel CPU prefill routing.
+        ITPContext *sp_prefill_tp_ctx_ = nullptr;
+        int sp_prefill_rank_ = 0;
+        mutable std::vector<float> sp_packed_routes_;
+        mutable std::shared_ptr<SPPrefillRouterScratch> sp_router_scratch_;
         /** Setup-owned accumulator for allocation-free host histogram merges. */
         mutable std::vector<std::uint64_t>
             routing_evidence_count_scratch_;

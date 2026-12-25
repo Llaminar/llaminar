@@ -13,8 +13,9 @@ arguments) must exit 1 and follow the observer's receipt rule exactly:
 * with a directory already holding `logits.json`, that receipt stays byte-for-byte
   unchanged and no other file appears.
 
-One trigger only (the pre-runtime source-mismatch rejection); exactly the three
-directory states, each one child invocation. Standard library only; temporary
+A separate saved-plan regression uses an empty history set to prove that a
+one-rank identity selection reaches history validation, while a proper subset
+of a larger world never does. Standard library only; temporary
 directories only; no network. Run directly (the repository's CTest registration
 drives the same script with `--binary`).
 """
@@ -33,7 +34,7 @@ SENTINEL = b'{"sentinel":"earlier receipt"}\n'
 
 
 class DeepSeekV4RejectionPathsTest(unittest.TestCase):
-    """The three directory states of one pre-runtime rejection, exactly."""
+    """Pre-runtime rejection and full-world membership checks without loading weights."""
 
     binary: Path = None  # type: ignore[assignment]  # set by main() from --binary
 
@@ -79,6 +80,34 @@ class DeepSeekV4RejectionPathsTest(unittest.TestCase):
     def assert_rejected(self, result: subprocess.CompletedProcess) -> None:
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn(EXPECTED_ERROR, result.stderr.splitlines())
+
+    def test_saved_local_plan_preserves_identity_membership(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kld-saved-plan-") as tmp:
+            root = Path(tmp)
+            model = root / "model.gguf"
+            model.write_bytes(b"not opened by history validation")
+            workload, document, output = root / "work.json", root / "plan.json", root / "out"
+            workload.write_text(json.dumps({
+                "schema": "llaminar.deepseek4-frozen-history.v1", "model": str(model),
+                "vocabulary": 8, "cases": [],
+            }))
+            described = subprocess.check_output([
+                self.binary, "--describe-config", "--", "-m", model, "--device", "cpu:0",
+                "--mpi-procs", "1", "--no-mtp", "--no-prefix-cache",
+            ], text=True, timeout=20)
+            plan = json.loads(described)["config"]
+            for world, members in ((1, None), (1, [0]), (2, [0]), (2, [1]), (2, [0, 1])):
+                with self.subTest(world=world, members=members):
+                    plan["configuration"].update(planning_mode="Apply", mpi_procs=world,
+                                                 execution_rank_selection=members)
+                    document.write_text(json.dumps(plan))
+                    result = subprocess.run([
+                        self.binary, "--workload", workload, "--output", output, "--", "--config", document,
+                    ], capture_output=True, text=True, timeout=20)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    expected = "DeepSeek-V4 panel requires distinct frozen histories" if world == 1 else EXPECTED_ERROR
+                    self.assertIn(expected, result.stderr.splitlines())
+                    self.assertFalse(output.exists())
 
     def test_rejection_leaves_absent_output_directory_untouched(self) -> None:
         with tempfile.TemporaryDirectory(prefix="m12-kld-absent-") as tmp:

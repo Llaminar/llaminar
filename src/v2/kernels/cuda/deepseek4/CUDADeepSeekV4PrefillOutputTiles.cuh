@@ -58,6 +58,11 @@ namespace llaminar2::deepseek4::cuda::post_attention
         PrefillQ8OutputTileScratch packed;
     };
 
+    /** @brief Partition only the compiled tile bodies, never the arithmetic.
+     * Hopper's RDC pre-sum must not retain the Q8 pipeline alongside both
+     * other stripe readers. The original host admission selects the tile. */
+    enum class StripeProgram { All, Pipelined, Direct };
+
     /** @brief One CTA can recycle the same bytes across the two projections. */
     union PrefillOutputScratch
     {
@@ -177,12 +182,15 @@ namespace llaminar2::deepseek4::cuda::post_attention
      * @param scratch CTA-exclusive scratch through the final output tile.
      * @param grid Parent cooperative group; joins order the FP32/K32 publications.
      */
-    template<tiles::ResidentBK64TileDomain Domain>
-    __device__ __forceinline__ void publishPrefillAttentionProjection(const PrefillProjectionTiles &a, unsigned rows,
+    template<StripeProgram Program = StripeProgram::All>
+    __device__ __forceinline__ void publishPrefillLowRank(const PrefillProjectionTiles &a, unsigned rows,
         PrefillOutputScratch &scratch, cooperative_groups::grid_group grid)
     {
         static_assert(cuda_detail::kThreads == wave::kResidentProjectionThreads);
-        const bool fixedStripe = a.stripeReader == PrefillOutputStripeReader::CountedFixedKDouble;
+        const bool fixedStripe = Program != StripeProgram::Pipelined &&
+            a.stripeReader == PrefillOutputStripeReader::CountedFixedKDouble;
+        const bool pipeline = Program == StripeProgram::Pipelined ||
+            (Program == StripeProgram::All && a.stripeReader == PrefillOutputStripeReader::PipelinedQ8);
         const unsigned stripeRows = fixedStripe ? fixed_double::wide::rows : cuda_detail::kProjectionRowTile;
         const auto work = tiles::residentBK64Tiles(rows, stripeRows) * a.groupTiles;
         for (auto task = blockIdx.x; task < work; task += gridDim.x)
@@ -211,7 +219,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
                 fixed_double::wide::bf16Tile(slice, first, count, column, scratch.projection.doubleWide);
 #endif
             }
-            else if (a.stripeReader == PrefillOutputStripeReader::PipelinedQ8)
+            else if (pipeline)
                 executePipelinedQ8PrefillOutputTile(a.lowRank, groupTile, first, count,
                     scratch.grouped.activation, scratch.grouped.packed);
             else
@@ -222,6 +230,14 @@ namespace llaminar2::deepseek4::cuda::post_attention
         // All low-rank rows are materialized (in FP32) before the resident wave
         // reuses the CTA scratch and touches the shared dense activation bank.
         grid.sync();
+    }
+
+    /** @brief Publish Wo-A and its dependent Wo-B when there is no shared dense wave loop. */
+    template<tiles::ResidentBK64TileDomain Domain, StripeProgram Program = StripeProgram::All, class Native = std::nullptr_t>
+    __device__ __forceinline__ void publishPrefillAttentionProjection(const PrefillProjectionTiles &a, unsigned rows,
+        PrefillOutputScratch &scratch, cooperative_groups::grid_group grid, Native native = nullptr)
+    {
+        publishPrefillLowRank<Program>(a, rows, scratch, grid);
         if (a.fullReader == PrefillOutputFullReader::CountedFixedKDouble)
         {
             const auto &w = a.output.projections[0];
@@ -244,7 +260,9 @@ namespace llaminar2::deepseek4::cuda::post_attention
             }
             grid.sync();
         }
-        else wave::publishResidentProjectionWave<Domain>(a.output, a.bank, rows, scratch.projection, grid);
+        else if constexpr (std::is_same_v<Native, std::nullptr_t>)
+            wave::publishResidentProjectionWave<Domain>(a.output, a.bank, rows, scratch.projection, grid);
+        else native(); // Final Wo-B publication; no subsequent reader within the RDC grid.
     }
 
     /** @brief Commit reduced/complete FP32 output to the original trunk and order any FFN reader. */

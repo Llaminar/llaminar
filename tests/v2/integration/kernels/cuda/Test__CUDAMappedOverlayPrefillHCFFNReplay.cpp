@@ -31,7 +31,9 @@
 #include <gtest/gtest.h>
 
 #include "backends/cuda/CUDAHardwareMetadata.h"
+#include "backends/cuda/CUDAGraphCapture.h"
 #include "execution/moe/MoERuntimeTable.h"
+#include "kernels/cuda/moe/CUDAMoEOverlayActivationPacketKernels.h"
 #include "kernels/cuda/qwen4exp/CUDAMappedOverlayDeviceHelpers.cuh"
 #include "kernels/cuda/qwen4exp/CUDAMappedOverlayReturnFoldGate.h"
 #include "kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFN.h"
@@ -49,6 +51,11 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+namespace llaminar2::deepseek4::cuda::test_detail
+{
+    void *submittedGridProbeEntry() noexcept;
+}
 
 namespace
 {
@@ -631,8 +638,9 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, Region2ReturnFoldGateZeroUlpAndF
         MoENodeLocalRoutePayloadPrecision precision;
         bool has_shared_gate;
         bool fuse_peer_shared_reduce;
+        bool cohort = false;
     };
-    const std::array<R2Case, 9> cases = {{
+    const std::array<R2Case, 13> cases = {{
         {"M1_Peer1_FP32_SharedGate",                 1,  1,  1u, MoENodeLocalRoutePayloadPrecision::FP32,                   true,  false},
         {"M1_Peer1_FP32_FusedPeerSharedGate",        1,  1,  1u, MoENodeLocalRoutePayloadPrecision::FP32,                   true,  true},
         {"M8_Peer1_FP32_SharedGate",                 8,  8,  1u, MoENodeLocalRoutePayloadPrecision::FP32,                   true,  false},
@@ -642,6 +650,10 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, Region2ReturnFoldGateZeroUlpAndF
         {"M64_Live13_Peer1_FP32_FusedPeerShared",    64, 13, 1u, MoENodeLocalRoutePayloadPrecision::FP32,                   true,  true},
         {"M64_Live13_Peer1_Fixed16_Gate",            64, 13, 1u, MoENodeLocalRoutePayloadPrecision::FixedPoint32Adaptive16, true,  false},
         {"M64_Live13_Peer1_Fixed16_FusedPeerShared", 64, 13, 1u, MoENodeLocalRoutePayloadPrecision::FixedPoint32Adaptive16, true,  true},
+        {"M1_RawCohort", 1, 1, 1u, MoENodeLocalRoutePayloadPrecision::FP32, false, false, true},
+        {"M2_RawCohort", 2, 2, 1u, MoENodeLocalRoutePayloadPrecision::FP32, false, false, true},
+        {"M6_RawCohort", 6, 6, 1u, MoENodeLocalRoutePayloadPrecision::FP32, false, false, true}, // More than 32 slots.
+        {"M257_RawCohort", 257, 257, 1u, MoENodeLocalRoutePayloadPrecision::FP32, false, false, true},
     }};
 
     std::uint64_t next_gen = 9501u;
@@ -674,6 +686,12 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, Region2ReturnFoldGateZeroUlpAndF
                     h_parts[sl] = -1;
             }
         }
+
+        // Raw GPU fragments share each local slot. External slots already
+        // contain a weighted CPU return: a second multiply must be visible.
+        std::vector<float> h_weights(total_slots);
+        for (std::uint32_t slot = 0; slot < total_slots; ++slot)
+            h_weights[slot] = 0.125f * static_cast<float>(1u + slot % 5u);
 
         // Exact dyadic FP32 values for local/remote/peer slots + shared_output.
         constexpr float kRootCpuSlotPoison = -999.25f;
@@ -711,7 +729,12 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, Region2ReturnFoldGateZeroUlpAndF
                     float v = (static_cast<int>(h & 0x7Fu) - 64) * 0.015625f;
                     if (make_wide && c == 0)
                         v = 10.5f; // 10.5 * 4096 = 43008 > 32767 -> forces 32-bit wide lane!
-                    if (part == 0)
+                    if (tc.cohort && part >= 0)
+                    {
+                        h_root_slots[base + c] = v;
+                        h_peer_fp32[base + c] = 0.25f - 0.5f * v;
+                    }
+                    else if (part == 0)
                     {
                         h_root_slots[base + c] = v;
                     }
@@ -732,7 +755,7 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, Region2ReturnFoldGateZeroUlpAndF
                         h_peer_fp32[base + c] = v;
                     }
                 }
-                if (part == 1)
+                if (part == 1 || (tc.cohort && part == 0))
                 {
                     if (fixed_pt)
                     {
@@ -798,7 +821,9 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, Region2ReturnFoldGateZeroUlpAndF
                         const std::uint32_t sl = static_cast<std::uint32_t>(r * kTopK + k);
                         const std::size_t base = static_cast<std::size_t>(sl) * kH;
                         const std::int32_t part = h_parts[sl];
-                        const float contrib = (part == 1) ? h_peer_fp32[base + c] : h_root_slots[base + c];
+                        const float contrib = tc.cohort && part >= 0
+                            ? (h_root_slots[base + c] + h_peer_fp32[base + c]) * h_weights[sl]
+                            : (part == 1) ? h_peer_fp32[base + c] : h_root_slots[base + c];
                         acc = acc + contrib;
                     }
                     routed_val = acc;
@@ -856,8 +881,8 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, Region2ReturnFoldGateZeroUlpAndF
         MoENodeLocalRoutePeerDeviceBinding h_peer{};
         h_peer.control = d_peer_ctrl.ptr;
         h_peer.slot_epochs = d_slot_epochs.ptr;
-        // Exercise non-P2P staging path (mapped != staged) for FixedPoint & FP32 coverage!
-        h_peer.route_payload = d_peer_staged.ptr;
+        // Match direct peer reads on the mapped cohort and retain staged coverage otherwise.
+        h_peer.route_payload = tc.cohort ? d_peer_mapped.ptr : d_peer_staged.ptr;
         h_peer.mapped_route_payload = d_peer_mapped.ptr;
         h_peer.producer_participant = 1;
         h_peer.route_capacity = total_slots;
@@ -886,6 +911,14 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, Region2ReturnFoldGateZeroUlpAndF
         inv.route_consume.d_model = static_cast<std::uint32_t>(kH);
         inv.route_consume.ownership = MoENodeLocalRouteOwnership::ExclusiveParticipant;
         inv.route_consume.payload_precision = tc.precision;
+        DeviceArray<float> d_weights(total_slots);
+        if (tc.cohort)
+        {
+            d_weights.upload(h_weights, s.stream);
+            inv.route_consume.ownership = MoENodeLocalRouteOwnership::ContinuationCohort;
+            inv.route_consume.cohort_route_weights = d_weights.ptr;
+            inv.route_consume.cohort_route_capacity = total_slots;
+        }
         inv.has_shared_gate = tc.has_shared_gate;
         inv.fuse_peer_shared_reduce = tc.fuse_peer_shared_reduce;
         if (tc.has_shared_gate)
@@ -918,7 +951,7 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, Region2ReturnFoldGateZeroUlpAndF
                 d_peer_ctrl.uploadOne(h_ctrl, s.stream);
                 for (std::uint32_t sl = 0u; sl < total_slots; ++sl)
                 {
-                    if (h_parts[sl] == 1)
+                    if (h_parts[sl] == 1 || (tc.cohort && h_parts[sl] == 0))
                     {
                         const std::uint64_t wide_bit = h_slot_epochs[sl] & (std::uint64_t{1} << 63u);
                         h_slot_epochs[sl] = wide_bit | epoch;
@@ -971,6 +1004,219 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, Region2ReturnFoldGateZeroUlpAndF
             else
                 EXPECT_EQ(std::memcmp(epoch1_routed.data(), got_routed.data(), got_routed.size() * sizeof(float)), 0);
         }
+#if CUDART_VERSION >= 13000
+        if (!tc.cohort) continue;
+        // Split the exact same fixture at the communication boundary. No
+        // dense output or weight lease may reach this collective. The next
+        // ingress owns multiplication, including when a peer changes tiers.
+        inv.cohort_slot_sums = d_root_slots.ptr;
+        EXPECT_FALSE(r2::prepareCUDAMappedOverlayReturnFoldGate(device, inv, next_gen++));
+        inv.route_consume.dense_output = nullptr;
+        EXPECT_FALSE(r2::prepareCUDAMappedOverlayReturnFoldGate(device, inv, next_gen++));
+        inv.route_consume.cohort_route_weights = nullptr;
+        inv.route_consume.cohort_route_capacity = 0;
+        ASSERT_TRUE(r2::prepareCUDAMappedOverlayReturnFoldGate(device, inv, next_gen++));
+        // Drive the producer too: a stale positive assignment beyond the live
+        // prefix must never put even one extra slot or epoch on the wire.
+        const MoENodeLocalRoutePublishLaunch publish{.lane = h_peer,
+            .canonical_route_contributions = d_peer_staged.ptr,
+            .domain_assignment = inv.route_consume.domain_assignment, .live_route_slots = total_slots,
+            .ownership = MoENodeLocalRouteOwnership::ContinuationCohort,
+            .counted_rows = d_live_rows.ptr, .counted_top_k = kTopK};
+        // Former CPU slots must also have nonzero GPU fragments when reassigned.
+        // Otherwise dropping the only winner of the final ballot would add zero.
+        for (std::size_t i = 0; i < h_peer_fp32.size(); ++i)
+            if (h_parts[i / kH] < 0) h_peer_fp32[i] = 0.125f * (1u + i % 7u);
+        d_peer_staged.upload(h_peer_fp32, s.stream);
+        CUDAGraphCapture transfer(s.stream, ordinal);
+        ASSERT_TRUE(transfer.beginCapture());
+        ASSERT_TRUE(cudaMoEOverlayPublishNodeLocalCanonicalRoutes(&publish, ordinal, s.stream));
+        ASSERT_TRUE(r2::launchCUDAMappedOverlayReturnFoldGate(device, inv, s.stream));
+        ASSERT_TRUE(transfer.endCapture());
+        ASSERT_TRUE(transfer.instantiate());
+        ASSERT_EQ(transfer.loweredLiveLaunchSiteCount(), 2u);
+        // A separate capture witnesses both actual submissions. Keep the
+        // production selectors, argument handles, protocol nodes and edges;
+        // never include these probes in the byte-equivalence graph above.
+        CUDAGraphCapture witness(s.stream, ordinal);
+        ASSERT_TRUE(witness.beginCapture());
+        ASSERT_TRUE(cudaMoEOverlayPublishNodeLocalCanonicalRoutes(&publish, ordinal, s.stream));
+        ASSERT_TRUE(r2::launchCUDAMappedOverlayReturnFoldGate(device, inv, s.stream));
+        ASSERT_TRUE(witness.endCapture());
+        DeviceArray<unsigned> sparseShape(6), rootShape(6);
+        std::size_t n = 0;
+        requireCUDA(cudaGraphGetNodes(witness.graph(), nullptr, &n), "count witness nodes");
+        std::vector<cudaGraphNode_t> nodes(n);
+        requireCUDA(cudaGraphGetNodes(witness.graph(), nodes.data(), &n), "list witness nodes");
+        int resident = 0;
+        bool publisher = false;
+        for (const auto node : nodes)
+        {
+            cudaGraphNodeType type{};
+            requireCUDA(cudaGraphNodeGetType(node, &type), "witness node type");
+            if (type != cudaGraphNodeTypeGraph) continue;
+            cudaGraph_t chain{};
+            cudaGraphNode_t selector{}, leaf{};
+            requireCUDA(cudaGraphChildGraphNodeGetGraph(node, &chain), "witness chain");
+            n = 1;
+            requireCUDA(cudaGraphGetRootNodes(chain, &selector, &n), "witness selector");
+            ASSERT_EQ(n, 1u);
+            requireCUDA(cudaGraphNodeGetDependentNodes(selector, &leaf, nullptr, &n), "witness leaf");
+            ASSERT_EQ(n, 1u);
+            cudaKernelNodeParams work{};
+            cudaKernelNodeAttrValue cooperative{};
+            requireCUDA(cudaGraphKernelNodeGetParams(leaf, &work), "witness work");
+            requireCUDA(cudaGraphKernelNodeGetAttribute(leaf, cudaKernelNodeAttributeCooperative, &cooperative), "witness role");
+            ASSERT_EQ(work.blockDim.x, 256u);
+            if (cooperative.cooperative)
+            {
+                ASSERT_EQ(resident, 0);
+                int occupancy = 0;
+                requireCUDA(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occupancy, work.func, 256, work.sharedMemBytes), "return residency");
+                const int sms = cudaHardwareMetadata().at(ordinal).sm_count;
+                resident = occupancy * (sms > 4 ? sms - 2 : sms);
+            }
+            else { ASSERT_FALSE(publisher); publisher = true; }
+            void *args[]{cooperative.cooperative ? &rootShape.ptr : &sparseShape.ptr};
+            work.func = llaminar2::deepseek4::cuda::test_detail::submittedGridProbeEntry();
+            work.kernelParams = args;
+            work.sharedMemBytes = 0;
+            requireCUDA(cudaGraphKernelNodeSetParams(leaf, &work), "install shape witness");
+        }
+        ASSERT_TRUE(publisher);
+        ASSERT_GT(resident, 0);
+        ASSERT_TRUE(witness.instantiate());
+        const auto placement = h_parts;
+        const std::vector<float> dirty(h_peer_fp32.size(), -142.f);
+        std::uint64_t epoch = 2;
+        for (const int active : {M, 1, 0, std::min(M, 7), M, M, M, M})
+        {
+            ++epoch;
+            const unsigned active_slots = static_cast<unsigned>(active * kTopK);
+            h_parts = placement;
+            if (epoch == 4 || epoch == 9) std::fill_n(h_parts.begin(), active_slots, -1); // CPU only.
+            if (epoch == 10)
+            {
+                // The only GPU payload is in the last ballot of the full bucket.
+                std::fill_n(h_parts.begin(), active_slots, -1);
+                h_parts[active_slots - 1] = 0;
+            }
+            if (epoch == 6) std::fill_n(h_parts.begin(), active_slots, 0);  // Reassign in place.
+            if (epoch == 7)
+            {
+                // Every owned slot maps to CTA zero with original-slot strides.
+                std::fill_n(h_parts.begin(), active_slots, -1);
+                const unsigned stride = active_slots >= 1024u ? 32u : 2u;
+                for (unsigned i = 0; i < stride; ++i) h_parts[i * stride] = 0;
+            }
+            d_parts.upload(h_parts, s.stream);
+            d_peer_mapped.upload(dirty, s.stream);
+            auto wire = dirty;
+            auto expected = h_root_slots;
+            for (unsigned sl = 0; sl < active_slots; ++sl)
+            {
+                if (h_parts[sl] < 0) continue; // Already-weighted CPU row.
+                h_slot_epochs[sl] = epoch;
+                for (int c = 0; c < kH; ++c)
+                {
+                    const auto i = std::size_t(sl) * kH + c;
+                    wire[i] = h_peer_fp32[i];
+                    expected[i] += wire[i];
+                }
+            }
+            // Start with the prior epoch's exact control, tags and dirty payload.
+            d_root_slots.upload(h_root_slots, s.stream);
+            d_live_rows.uploadOne(active, s.stream);
+            ASSERT_TRUE(transfer.launch());
+            requireCUDA(cudaStreamSynchronize(s.stream), "cohort slot transfer");
+            EXPECT_EQ(d_peer_ctrl.downloadOne(s.stream).consumed_epoch, epoch);
+            EXPECT_EQ(d_slot_epochs.download(s.stream), h_slot_epochs);
+            const auto sent = d_peer_mapped.download(s.stream);
+            ASSERT_EQ(std::memcmp(wire.data(), sent.data(), wire.size() * sizeof(float)), 0);
+            EXPECT_EQ(d_val_status.downloadOne(s.stream), static_cast<int>(MoENodeLocalRouteExchangeCode::Success));
+            const auto actual = d_root_slots.download(s.stream);
+            ASSERT_EQ(std::memcmp(expected.data(), actual.data(), expected.size() * sizeof(float)), 0)
+                << "raw slot, external slot or inactive tail changed at active=" << active;
+
+            // The witness replaces the acquire/release leaf too. Restore the
+            // acknowledged epoch before allowing the next production replay.
+            const auto prior = d_peer_ctrl.downloadOne(s.stream);
+            sparseShape.zero(s.stream);
+            rootShape.zero(s.stream);
+            ASSERT_TRUE(witness.launch());
+            requireCUDA(cudaStreamSynchronize(s.stream), "cohort grid witness");
+            const unsigned owned = std::count_if(h_parts.begin(), h_parts.begin() + active_slots, [](int id) { return id >= 0; });
+            const auto shape = [](unsigned blocks) {
+                return blocks ? std::vector<unsigned>{blocks, 1, 1, 256, 1, 1} : std::vector<unsigned>(6);
+            };
+            EXPECT_EQ(sparseShape.download(s.stream), shape(std::min(owned, 256u)));
+            const unsigned payloadTiles = owned * ((kH + 255u) / 256u);
+            EXPECT_EQ(rootShape.download(s.stream), shape(std::min(static_cast<unsigned>(resident), std::max(1u, payloadTiles))));
+            d_peer_ctrl.uploadOne(prior, s.stream);
+        }
+
+        if (M <= 6)
+        {
+            // Fixed decode and a fixed verifier width have no live-row selector. The sole peer
+            // progress block must cover every tile of every owned slot, or just the epoch.
+            auto fixed = publish;
+            fixed.counted_rows = nullptr;
+            fixed.counted_top_k = 0;
+            inv.live_rows = nullptr;
+            ASSERT_TRUE(r2::prepareCUDAMappedOverlayReturnFoldGate(device, inv, next_gen++));
+            ScopedCUDAGraphExec decode;
+            requireCUDA(cudaStreamBeginCapture(s.stream, cudaStreamCaptureModeThreadLocal), "begin fixed cohort");
+            ASSERT_TRUE(cudaMoEOverlayPublishNodeLocalCanonicalRoutes(&fixed, ordinal, s.stream));
+            ASSERT_TRUE(r2::launchCUDAMappedOverlayReturnFoldGate(device, inv, s.stream));
+            requireCUDA(cudaStreamEndCapture(s.stream, &decode.graph), "end fixed cohort");
+            // Beyond 32 slots the sender opens and closes its epoch in kernels of their own.
+            ASSERT_EQ(countCapturedKernelNodes(decode.graph), total_slots <= 32u ? 2u : 4u);
+            std::size_t count = 0;
+            requireCUDA(cudaGraphGetNodes(decode.graph, nullptr, &count), "count fixed nodes");
+            nodes.resize(count);
+            requireCUDA(cudaGraphGetNodes(decode.graph, nodes.data(), &count), "list fixed nodes");
+            unsigned cooperatives = 0;
+            for (auto node : nodes)
+            {
+                cudaGraphNodeType type{};
+                requireCUDA(cudaGraphNodeGetType(node, &type), "fixed node type");
+                if (type != cudaGraphNodeTypeKernel) continue;
+                cudaKernelNodeParams work{};
+                cudaKernelNodeAttrValue cooperative{};
+                requireCUDA(cudaGraphKernelNodeGetParams(node, &work), "fixed work");
+                requireCUDA(cudaGraphKernelNodeGetAttribute(node, cudaKernelNodeAttributeCooperative, &cooperative), "fixed role");
+                if (cooperative.cooperative || total_slots <= 32u) EXPECT_EQ(work.gridDim.x, 1u);
+                else EXPECT_LE(work.gridDim.x, total_slots);
+                cooperatives += cooperative.cooperative != 0;
+            }
+            EXPECT_EQ(cooperatives, 1u);
+            requireCUDA(cudaGraphInstantiate(&decode.exec, decode.graph, nullptr, nullptr, 0), "instantiate fixed cohort");
+            for (int owner : {0, -1, 1})
+            {
+                std::fill(h_parts.begin(), h_parts.end(), owner);
+                d_parts.upload(h_parts, s.stream);
+                d_peer_mapped.upload(dirty, s.stream);
+                d_root_slots.upload(h_root_slots, s.stream);
+                requireCUDA(cudaGraphLaunch(decode.exec, s.stream), "launch fixed cohort");
+                requireCUDA(cudaStreamSynchronize(s.stream), "finish fixed cohort");
+                ++epoch;
+                auto expected = h_root_slots;
+                if (owner >= 0)
+                {
+                    std::fill(h_slot_epochs.begin(), h_slot_epochs.end(), epoch);
+                    for (std::size_t i = 0; i < expected.size(); ++i) expected[i] += h_peer_fp32[i];
+                }
+                EXPECT_EQ(d_peer_ctrl.downloadOne(s.stream).consumed_epoch, epoch);
+                EXPECT_EQ(d_slot_epochs.download(s.stream), h_slot_epochs);
+                EXPECT_EQ(d_val_status.downloadOne(s.stream), static_cast<int>(MoENodeLocalRouteExchangeCode::Success));
+                const auto sent = d_peer_mapped.download(s.stream);
+                const auto &wire = owner >= 0 ? h_peer_fp32 : dirty;
+                EXPECT_EQ(std::memcmp(wire.data(), sent.data(), wire.size() * sizeof(float)), 0);
+                const auto actual = d_root_slots.download(s.stream);
+                EXPECT_EQ(std::memcmp(expected.data(), actual.data(), expected.size() * sizeof(float)), 0);
+            }
+        }
+#endif
     }
 }
 

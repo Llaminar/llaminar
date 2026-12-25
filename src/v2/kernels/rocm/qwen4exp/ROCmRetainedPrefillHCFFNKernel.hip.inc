@@ -1549,9 +1549,9 @@
             else if constexpr (GateUpCB == 10 || GateUpCB == 17)
                 p6_fused_act = phase6bRoutedGateUpSpecial<ShortChunk, GateUpCB>(inv, smem, bank_experts, ctrl[2]);
             else
-                p6_fused_act = phase6bRoutedGateUpFast<ShortChunk, GateUpCB>(inv, smem, bank_experts, ctrl[2]);
+                p6_fused_act = phase6bRoutedGateUpFast<ShortChunk, GateUpCB, DownCB>(inv, smem, bank_experts, ctrl[2]);
 #else
-            p6_fused_act = phase6bRoutedGateUpFast<ShortChunk, GateUpCB>(
+            p6_fused_act = phase6bRoutedGateUpFast<ShortChunk, GateUpCB, DownCB>(
                 inv, smem, bank_experts, ctrl[2]);
 #endif
         }

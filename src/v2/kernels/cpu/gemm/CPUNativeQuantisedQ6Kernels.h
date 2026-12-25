@@ -354,6 +354,115 @@ namespace llaminar2::cpu::native_quantised
             const __m512i nibble_mask = _mm512_set1_epi8(0x0F);
             const __m512i center = _mm512_set1_epi32(32);
 
+            if constexpr (Rows == 1 && ZSpan == 4)
+            {
+                // Fast zero-spill M=1 Q6_K linear-streaming superblock specialization:
+                // keeps v16/v32 in ZMM registers across the compact group loop (zero %rsp
+                // reloads) while streaming 1664B blocks with 1-block-ahead L1/L2 prefetch.
+                __m512 fp0 = accumulate ? _mm512_loadu_ps(outputs[0]) : _mm512_setzero_ps();
+                __m512 fp1 = accumulate ? _mm512_loadu_ps(outputs[0] + 16) : _mm512_setzero_ps();
+                __m512 fp2 = accumulate ? _mm512_loadu_ps(outputs[0] + 32) : _mm512_setzero_ps();
+                __m512 fp3 = accumulate ? _mm512_loadu_ps(outputs[0] + 48) : _mm512_setzero_ps();
+                const __m512i v16 = _mm512_set1_epi8(0x10);
+                const __m512i v32 = _mm512_set1_epi8(0x20);
+                const Q8_1Block *const act0 = activations[0];
+
+                for (int kb = kb_start; kb < kb_end;)
+                {
+                    const int sb_end = std::min(kb_end, static_cast<int>(geometry.superblockEnd(kb)));
+                    const auto *bases = reinterpret_cast<const std::uint16_t *>(data + geometry.headerOffset(0, kb));
+                    // Hoist the 4 constant FP16 superblock base conversions once per 8-block superblock
+                    // (eliminates 28 redundant memory loads + vcvtph2ps conversions per superblock).
+                    const __m512 base0 = _mm512_cvtph_ps(_mm256_load_si256(reinterpret_cast<const __m256i *>(bases + 0)));
+                    const __m512 base1 = _mm512_cvtph_ps(_mm256_load_si256(reinterpret_cast<const __m256i *>(bases + 16)));
+                    const __m512 base2 = _mm512_cvtph_ps(_mm256_load_si256(reinterpret_cast<const __m256i *>(bases + 32)));
+                    const __m512 base3 = _mm512_cvtph_ps(_mm256_load_si256(reinterpret_cast<const __m256i *>(bases + 48)));
+
+                    for (; kb < sb_end; ++kb)
+                    {
+                        const auto *unit = data + geometry.blockOffset(0, kb);
+                        const int pf_kb = (kb + 1 < kb_end) ? (kb + 1) : kb;
+                        const char *next_u = reinterpret_cast<const char *>(data + geometry.blockOffset(0, pf_kb));
+                        const Q8_1Block &activation = act0[kb];
+                        __m512i dl0 = _mm512_setzero_si512(), dl1 = _mm512_setzero_si512();
+                        __m512i dl2 = _mm512_setzero_si512(), dl3 = _mm512_setzero_si512();
+                        __m512i dh0 = _mm512_setzero_si512(), dh1 = _mm512_setzero_si512();
+                        __m512i dh2 = _mm512_setzero_si512(), dh3 = _mm512_setzero_si512();
+
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+                        for (int group = 0; group < 4; ++group)
+                        {
+                            // Distribute 128B-strided next-block prefetches across the 4 groups
+                            // (nibble planes + high-bit planes; L2 spatial prefetcher pulls the
+                            // paired +64B lines) so all 26 lines of the 1664B block arrive in L1
+                            // without bursting Cascade Lake's 10-entry L1 Fill Buffer.
+                            _mm_prefetch(next_u + group * 256 + 0, _MM_HINT_T0);
+                            _mm_prefetch(next_u + group * 256 + 128, _MM_HINT_T0);
+                            _mm_prefetch(next_u + 1024 + group * 128, _MM_HINT_T0);
+                            const __m512i a_lo = _mm512_set1_epi32(packSignedActivationWord(activation, group * 4));
+                            const __m512i a_hi = _mm512_set1_epi32(packSignedActivationWord(activation, group * 4 + 16));
+                            const uint8_t *n_ptr = unit + group * 256;
+                            const uint8_t *hl_ptr = unit + 1024 + group * 64;
+                            const uint8_t *hh_ptr = unit + 1024 + (group + 4) * 64;
+
+                            auto step = [&](int z, __m512i &dl, __m512i &dh) noexcept {
+                                const __m512i raw = _mm512_load_si512(n_ptr + z * 64);
+                                uint64_t m0, m1, m2, m3;
+                                std::memcpy(&m0, hl_ptr + z * 16, sizeof(m0));
+                                std::memcpy(&m1, hl_ptr + z * 16 + 8, sizeof(m1));
+                                __m512i wl = _mm512_and_si512(raw, nibble_mask);
+                                wl = _mm512_mask_add_epi8(wl, static_cast<__mmask64>(m0), wl, v16);
+                                wl = _mm512_mask_add_epi8(wl, static_cast<__mmask64>(m1), wl, v32);
+                                dl = _mm512_dpbusd_epi32(dl, wl, a_lo);
+
+                                std::memcpy(&m2, hh_ptr + z * 16, sizeof(m2));
+                                std::memcpy(&m3, hh_ptr + z * 16 + 8, sizeof(m3));
+                                __m512i wh = _mm512_and_si512(_mm512_srli_epi16(raw, 4), nibble_mask);
+                                wh = _mm512_mask_add_epi8(wh, static_cast<__mmask64>(m2), wh, v16);
+                                wh = _mm512_mask_add_epi8(wh, static_cast<__mmask64>(m3), wh, v32);
+                                dh = _mm512_dpbusd_epi32(dh, wh, a_hi);
+                            };
+                            step(0, dl0, dh0);
+                            step(1, dl1, dh1);
+                            step(2, dl2, dh2);
+                            step(3, dl3, dh3);
+                        }
+
+                        const int low_sum = activationLowHalfSum(activation);
+                        const int high_sum = static_cast<int>(activation.sum_qs) - low_sum;
+                        const __m512i low_center = _mm512_slli_epi32(_mm512_set1_epi32(low_sum), 5);
+                        const __m512i high_center = _mm512_slli_epi32(_mm512_set1_epi32(high_sum), 5);
+                        const __m512 act_scale = _mm512_set1_ps(nativeQuantisedFP16ScaleToFP32(activation.d));
+                        const auto *coefficients = reinterpret_cast<const std::uint16_t *>(unit + 1536);
+                        _mm_prefetch(next_u + 1536, _MM_HINT_T0);
+
+                        auto finish = [&](int z, __m512 base, __m512 &fp, __m512i dl, __m512i dh) noexcept {
+                            const __m512i words = _mm512_cvtepu16_epi32(_mm256_load_si256(
+                                reinterpret_cast<const __m256i *>(coefficients + z * 16)));
+                            const __m512 sl = _mm512_mul_ps(base, _mm512_cvtepi32_ps(_mm512_srai_epi32(_mm512_slli_epi32(words, 24), 24)));
+                            const __m512 sh = _mm512_mul_ps(base, _mm512_cvtepi32_ps(_mm512_srai_epi32(_mm512_slli_epi32(words, 16), 24)));
+                            const __m512 low_term = _mm512_mul_ps(sl, _mm512_cvtepi32_ps(_mm512_sub_epi32(dl, low_center)));
+                            const __m512 high_term = _mm512_mul_ps(sh, _mm512_cvtepi32_ps(_mm512_sub_epi32(dh, high_center)));
+                            const __m512 contribution = _mm512_mul_ps(act_scale, _mm512_add_ps(low_term, high_term));
+                            fp = accumulateQ6AVX512<Ordered>(fp, contribution);
+                        };
+                        finish(0, base0, fp0, dl0, dh0);
+                        finish(1, base1, fp1, dl1, dh1);
+                        finish(2, base2, fp2, dl2, dh2);
+                        finish(3, base3, fp3, dl3, dh3);
+                    }
+                }
+                _mm512_storeu_ps(outputs[0], fp0);
+                _mm512_storeu_ps(outputs[0] + 16, fp1);
+                _mm512_storeu_ps(outputs[0] + 32, fp2);
+                _mm512_storeu_ps(outputs[0] + 48, fp3);
+                return;
+            }
+
             for (int z_base = 0; z_base < 4; z_base += ZSpan)
             {
                 __m512 fp_accumulators[Rows][ZSpan];
@@ -1406,6 +1515,196 @@ namespace llaminar2::cpu::native_quantised
         q6k_detail::withQ6Order(packed, [&]<bool Ordered>() {
             q6k_detail::genericRowsChunkAVX512<Rows, Ordered, true>(
                 packed, activations, outputs, chunk, kb_start, kb_end, accumulate, z_sub);
+        });
+    }
+
+    /**
+     * @brief Materialize or fold a partition range `[p_start, p_end)` for M=1 AVX-512 Q6_K
+     *        in one superblock-hoisted pass with continuous cross-partition/chunk prefetch (0-ULP).
+     *
+     * @note Uses explicit named ZMM registers (`base0..3`, `fp0..3`, `dl0..3`, `dh0..3`) and
+     *       128B-pair staggered prefetches matching `genericRowsChunkAVX512<1, Ordered, false>`
+     *       for zero ZMM spills and full Cascade Lake DRAM streaming bandwidth.
+     */
+    template <bool FoldIntoDst = false>
+    inline void gemvQ6KNativeAVX512PartitionRangeUnfolded(
+        const CPUNativeQuantisedPackedWeights &packed,
+        const Q8_1Block *activation,
+        float *dst,
+        int chunk,
+        int blocks,
+        int p_start,
+        int p_end,
+        int bpt,
+        const std::uint8_t *next_chunk_data = nullptr,
+        const std::uint8_t *next_chunk_header = nullptr)
+    {
+        if (!packed.usesQ6KNativeDualScale())
+            throw std::invalid_argument("Native Q6_K AVX-512 unfolded kernel received another packed encoding");
+        if (p_start >= p_end)
+        {
+            if constexpr (FoldIntoDst)
+                std::fill_n(dst, 64, 0.0f);
+            return;
+        }
+        const auto geometry = q6k_detail::q6Geometry(packed.blocks_per_row);
+        const auto *data = packed.interleavedBase() + geometry.blockOffset(chunk, 0);
+        const int kb_total_end = std::min(p_end * bpt, blocks);
+        const __m512i nibble_mask = _mm512_set1_epi8(0x0F);
+        const __m512i v16 = _mm512_set1_epi8(0x10);
+        const __m512i v32 = _mm512_set1_epi8(0x20);
+
+        q6k_detail::withQ6Order(packed, [&]<bool Ordered>() LLAMINAR_Q6K_EXACT_FP {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#pragma clang fp reassociate(off)
+#endif
+            __m512 base0 = _mm512_setzero_ps(), base1 = _mm512_setzero_ps();
+            __m512 base2 = _mm512_setzero_ps(), base3 = _mm512_setzero_ps();
+            int cur_sb_end = -1;
+            for (int p = p_start; p < p_end; ++p)
+            {
+                const int kb_start = p * bpt;
+                const int kb_end = std::min(kb_start + bpt, blocks);
+                if (kb_start >= kb_end)
+                {
+                    if constexpr (FoldIntoDst)
+                    {
+                        if (p == p_start)
+                            std::fill_n(dst, 64, 0.0f);
+                    }
+                    else
+                    {
+                        std::fill_n(dst + static_cast<std::size_t>(p - p_start) * 64u, 64, 0.0f);
+                    }
+                    continue;
+                }
+                __m512 fp0 = _mm512_setzero_ps(), fp1 = _mm512_setzero_ps();
+                __m512 fp2 = _mm512_setzero_ps(), fp3 = _mm512_setzero_ps();
+                for (int kb = kb_start; kb < kb_end;)
+                {
+                    if (kb >= cur_sb_end)
+                    {
+                        cur_sb_end = static_cast<int>(geometry.superblockEnd(kb));
+                        const auto *bases = reinterpret_cast<const std::uint16_t *>(data + geometry.headerOffset(0, kb));
+                        base0 = _mm512_cvtph_ps(_mm256_load_si256(reinterpret_cast<const __m256i *>(bases + 0)));
+                        base1 = _mm512_cvtph_ps(_mm256_load_si256(reinterpret_cast<const __m256i *>(bases + 16)));
+                        base2 = _mm512_cvtph_ps(_mm256_load_si256(reinterpret_cast<const __m256i *>(bases + 32)));
+                        base3 = _mm512_cvtph_ps(_mm256_load_si256(reinterpret_cast<const __m256i *>(bases + 48)));
+                    }
+                    const int sub_end = std::min(kb_end, cur_sb_end);
+                    for (; kb < sub_end; ++kb)
+                    {
+                        const auto *unit = data + geometry.blockOffset(0, kb);
+                        const char *next_u = (kb + 1 < kb_total_end)
+                            ? reinterpret_cast<const char *>(data + geometry.blockOffset(0, kb + 1))
+                            : (next_chunk_data != nullptr
+                                   ? reinterpret_cast<const char *>(next_chunk_data)
+                                   : reinterpret_cast<const char *>(unit));
+                        if (kb + 1 == cur_sb_end && cur_sb_end < kb_total_end)
+                        {
+                            const char *const nh = reinterpret_cast<const char *>(data + geometry.headerOffset(0, cur_sb_end));
+                            _mm_prefetch(nh, _MM_HINT_T0);
+                            _mm_prefetch(nh + 64, _MM_HINT_T0);
+                        }
+                        else if (kb + 1 == kb_total_end && next_chunk_header != nullptr)
+                        {
+                            const char *const nch = reinterpret_cast<const char *>(next_chunk_header);
+                            _mm_prefetch(nch, _MM_HINT_T0);
+                            _mm_prefetch(nch + 64, _MM_HINT_T0);
+                        }
+                        const Q8_1Block &act = activation[kb];
+                        __m512i dl0 = _mm512_setzero_si512(), dl1 = _mm512_setzero_si512();
+                        __m512i dl2 = _mm512_setzero_si512(), dl3 = _mm512_setzero_si512();
+                        __m512i dh0 = _mm512_setzero_si512(), dh1 = _mm512_setzero_si512();
+                        __m512i dh2 = _mm512_setzero_si512(), dh3 = _mm512_setzero_si512();
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+                        for (int group = 0; group < 4; ++group)
+                        {
+                            _mm_prefetch(next_u + group * 256 + 0, _MM_HINT_T0);
+                            _mm_prefetch(next_u + group * 256 + 128, _MM_HINT_T0);
+                            _mm_prefetch(next_u + 1024 + group * 128, _MM_HINT_T0);
+                            const __m512i a_lo = _mm512_set1_epi32(q6k_detail::packSignedActivationWord(act, group * 4));
+                            const __m512i a_hi = _mm512_set1_epi32(q6k_detail::packSignedActivationWord(act, group * 4 + 16));
+                            const uint8_t *n_ptr = unit + group * 256;
+                            const uint8_t *hl_ptr = unit + 1024 + group * 64;
+                            const uint8_t *hh_ptr = unit + 1024 + (group + 4) * 64;
+
+                            auto step = [&](int z, __m512i &dl, __m512i &dh) noexcept {
+                                const __m512i raw = _mm512_load_si512(n_ptr + z * 64);
+                                uint64_t m0, m1, m2, m3;
+                                std::memcpy(&m0, hl_ptr + z * 16, sizeof(m0));
+                                std::memcpy(&m1, hl_ptr + z * 16 + 8, sizeof(m1));
+                                __m512i wl = _mm512_and_si512(raw, nibble_mask);
+                                wl = _mm512_mask_add_epi8(wl, static_cast<__mmask64>(m0), wl, v16);
+                                wl = _mm512_mask_add_epi8(wl, static_cast<__mmask64>(m1), wl, v32);
+                                dl = _mm512_dpbusd_epi32(dl, wl, a_lo);
+                                std::memcpy(&m2, hh_ptr + z * 16, sizeof(m2));
+                                std::memcpy(&m3, hh_ptr + z * 16 + 8, sizeof(m3));
+                                __m512i wh = _mm512_and_si512(_mm512_srli_epi16(raw, 4), nibble_mask);
+                                wh = _mm512_mask_add_epi8(wh, static_cast<__mmask64>(m2), wh, v16);
+                                wh = _mm512_mask_add_epi8(wh, static_cast<__mmask64>(m3), wh, v32);
+                                dh = _mm512_dpbusd_epi32(dh, wh, a_hi);
+                            };
+                            step(0, dl0, dh0);
+                            step(1, dl1, dh1);
+                            step(2, dl2, dh2);
+                            step(3, dl3, dh3);
+                        }
+                        _mm_prefetch(next_u + 1536, _MM_HINT_T0);
+                        const int low_sum = q6k_detail::activationLowHalfSum(act);
+                        const int high_sum = static_cast<int>(act.sum_qs) - low_sum;
+                        const __m512i low_center = _mm512_slli_epi32(_mm512_set1_epi32(low_sum), 5);
+                        const __m512i high_center = _mm512_slli_epi32(_mm512_set1_epi32(high_sum), 5);
+                        const __m512 act_scale = _mm512_set1_ps(nativeQuantisedFP16ScaleToFP32(act.d));
+                        const auto *coefficients = reinterpret_cast<const std::uint16_t *>(unit + 1536);
+
+                        auto finish = [&](int z, __m512 base, __m512 &fp, __m512i dl, __m512i dh) noexcept {
+                            const __m512i words = _mm512_cvtepu16_epi32(_mm256_load_si256(
+                                reinterpret_cast<const __m256i *>(coefficients + z * 16)));
+                            const __m512 sl = _mm512_mul_ps(base, _mm512_cvtepi32_ps(_mm512_srai_epi32(_mm512_slli_epi32(words, 24), 24)));
+                            const __m512 sh = _mm512_mul_ps(base, _mm512_cvtepi32_ps(_mm512_srai_epi32(_mm512_slli_epi32(words, 16), 24)));
+                            const __m512 low_term = _mm512_mul_ps(sl, _mm512_cvtepi32_ps(_mm512_sub_epi32(dl, low_center)));
+                            const __m512 high_term = _mm512_mul_ps(sh, _mm512_cvtepi32_ps(_mm512_sub_epi32(dh, high_center)));
+                            const __m512 contribution = _mm512_mul_ps(act_scale, _mm512_add_ps(low_term, high_term));
+                            fp = q6k_detail::accumulateQ6AVX512<Ordered>(fp, contribution);
+                        };
+                        finish(0, base0, fp0, dl0, dh0);
+                        finish(1, base1, fp1, dl1, dh1);
+                        finish(2, base2, fp2, dl2, dh2);
+                        finish(3, base3, fp3, dl3, dh3);
+                    }
+                }
+                if constexpr (FoldIntoDst)
+                {
+                    if (p == p_start)
+                    {
+                        _mm512_storeu_ps(dst + 0, fp0);
+                        _mm512_storeu_ps(dst + 16, fp1);
+                        _mm512_storeu_ps(dst + 32, fp2);
+                        _mm512_storeu_ps(dst + 48, fp3);
+                    }
+                    else
+                    {
+                        _mm512_storeu_ps(dst + 0, addOrderedAVX512(_mm512_loadu_ps(dst + 0), fp0));
+                        _mm512_storeu_ps(dst + 16, addOrderedAVX512(_mm512_loadu_ps(dst + 16), fp1));
+                        _mm512_storeu_ps(dst + 32, addOrderedAVX512(_mm512_loadu_ps(dst + 32), fp2));
+                        _mm512_storeu_ps(dst + 48, addOrderedAVX512(_mm512_loadu_ps(dst + 48), fp3));
+                    }
+                }
+                else
+                {
+                    float *const out_p = dst + static_cast<std::size_t>(p - p_start) * 64u;
+                    _mm512_storeu_ps(out_p + 0, fp0);
+                    _mm512_storeu_ps(out_p + 16, fp1);
+                    _mm512_storeu_ps(out_p + 32, fp2);
+                    _mm512_storeu_ps(out_p + 48, fp3);
+                }
+            }
         });
     }
 #endif

@@ -22,6 +22,7 @@
  *    the terminal layer, with device-owned real row counts.
  * Reset and repeated replay are covered by rerunning the same buffers.
  */
+#include "kernels/common/DeviceSwiGLUNumericalContract.h"
 #include "kernels/deepseek4/DeepSeekV4Kernels.h"
 #include "kernels/deepseek4/DeepSeekV4KVFormat.h"
 #include "kernels/deepseek4/DeepSeekV4Math.h"
@@ -51,12 +52,37 @@
 #include <tuple>
 #include <vector>
 
+#include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
+#include "kernels/deepseek4/DeepSeekV4DecodeLayout.h"
+#include "kernels/deepseek4/DeepSeekV4GridVisits.h"
+#include "kernels/deepseek4/DeepSeekV4SharedFP8Geometry.h"
+#include "kernels/deepseek4/DeepSeekV4SharedFP8WeightEncoding.h"
+
+#if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT) && CUDART_VERSION >= 13000
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillPostAttention.h"
+#include "backends/BackendManager.h"
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4CountedPreAttention.h"
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4FusedWo.h"
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillGridControl.h"
+#include "loaders/DeepSeekV4ProjectionFP8Source.h"
+#include "collective/LocalTPContext.h"
+#include "collective/RankOrderedPeerPushOptIn.h"
+#include "planning/CollectiveMemoryEstimator.h"
+#include "app/MPIProcessSession.h"
+#include "utils/MPIContext.h"
+#include <barrier>
+#include <thread>
+#endif
+
 using namespace llaminar2::deepseek4;
 
 namespace llaminar2::test
 {
     struct QuantizedVerifierFormatCase;
-    cudaError_t recordDeepSeekV4IndexQueryProjectionCut(const deepseek4::HeadNormRopeArgs &a, cudaStream_t stream);
+    cudaError_t recordDeepSeekV4VariableIndexQueryCut(const deepseek4::HeadNormRopeArgs &, cudaStream_t);
+    cudaError_t recordDeepSeekV4IndexKeyCut(const float *, unsigned, std::uint8_t *, cudaStream_t);
+    cudaError_t recordDeepSeekV4IndexQueryProjectionCut(const deepseek4::HeadNormRopeArgs &a, cudaStream_t stream,
+        deepseek4::IndexerArithmetic mode = deepseek4::IndexerArithmetic::Exact);
 }
 
 namespace
@@ -94,22 +120,66 @@ protected:
      * @param packedFormat Original deterministic packed fixture format name.
      * @param intermediate Actual expert width, selecting the original narrow or split-K Down equation.
      * @param allFloatingRoles Also exercise all original packed/floating shared and routed combinations.
+     * @param topK Original router slots per row; the roster always holds one more expert.
      */
-    void replayPackedDecodePost(const char *packedFormat, int intermediate, bool allFloatingRoles);
+    void replayPackedDecodePost(const char *packedFormat, int intermediate, bool allFloatingRoles, int topK = 2);
 
     /** @brief Prepared MXFP4 routed shape, including adjacent generic geometries. */
-    struct RoutedMXFP4Shape { int hidden, intermediate; };
+    /** @brief Routed MXFP4 replay shape; edgeExponents forces E8M0 bytes outside the exact power-of-two fold domain. */
+    struct RoutedMXFP4Shape { int hidden, intermediate; bool edgeExponents = false; };
 
-#if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT) && CUDART_VERSION >= 13000
-    void replayGroupedRoutedSmallShape(CountedRoutedArithmetic routed,
-        PrefillHCMixerArithmetic mixer, bool sharedFP8);
-#endif
 
     enum class IndexerReplayGeometry { DeepGrid, Shape };
     void replayPartitionedIndexer(int context, int capacity, int deepRows, int idxWidth, int idxHeads,
         IndexerReplayGeometry geometry);
 
-    enum class PackedPostReplay { Arithmetic, JoinedGrid };
+#if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT) && CUDART_VERSION >= 13000
+    /** @brief Fixture-only participants borrow the communicator for the entire capture/replay lifetime. */
+    struct PeerReplay
+    {
+        llaminar2::ILocalTPContext &tp;
+        int participant;
+        std::barrier<> &ready;
+    };
+    const PeerReplay *peer_ = nullptr;
+    enum class GroupedReplay { Mixer, JoinedHCA, JoinedWindow, JoinedCSA, JoinedDecoded, TerminalWindow, TerminalHCA,
+        InteriorHCA, InteriorCSA, ExactWindow, ExactHCA, ExactCSA, GeneralWindow, GeneralHCA, GeneralCSA,
+        VariableWindow, VariableHCA, VariableCSA, MappedVerifier };
+    static constexpr bool usesVariableHeads(GroupedReplay scenario) noexcept
+    {
+        return scenario == GroupedReplay::VariableWindow || scenario == GroupedReplay::VariableHCA ||
+            scenario == GroupedReplay::VariableCSA;
+    }
+    static constexpr bool usesGeneralIngress(GroupedReplay scenario) noexcept
+    {
+        return scenario == GroupedReplay::GeneralWindow || scenario == GroupedReplay::GeneralHCA ||
+            scenario == GroupedReplay::GeneralCSA;
+    }
+    static constexpr bool groupedTerminal(GroupedReplay scenario) noexcept
+    {
+        return scenario == GroupedReplay::JoinedDecoded || scenario == GroupedReplay::TerminalWindow ||
+            scenario == GroupedReplay::TerminalHCA;
+    }
+    static constexpr bool usesExactTrunk(GroupedReplay scenario) noexcept
+    {
+        return usesGeneralIngress(scenario) || usesVariableHeads(scenario) || scenario == GroupedReplay::ExactWindow ||
+            scenario == GroupedReplay::ExactHCA || scenario == GroupedReplay::ExactCSA || scenario == GroupedReplay::MappedVerifier;
+    }
+    enum class WoReplay { Split, NativeDirect, NativeQ8 };
+    void replayGroupedPost(GroupedReplay scenario, int capacity = 256, WoReplay woMode = WoReplay::Split, bool priorTape = false);
+    void replayCountedPreSum(GroupedReplay scenario, WoReplay woMode, DeviceBuffer<float> &postTrunk,
+        const llaminar2::deepseek4::cuda::PackedPrefillPostAttentionProgram &post,
+        const llaminar2::deepseek4::cuda::PackedPrefillPostAttentionProgram &oraclePost, DeviceBuffer<int> &visits,
+        llaminar2::DeviceRowRange rows, DeviceBuffer<int> &live, int ordinal, std::uint64_t generation, bool priorTape = false);
+#endif
+#if CUDART_VERSION >= 13000
+    /** @brief Same 1M history, compact carries and reference graphs for both fixed-row grids. */
+    void replayFixedPreSum(DecodeAttentionLayout layout);
+    void replayHopperPost(bool flow);
+#endif
+    enum class HeadReplay { Original, MappedRoot, MappedReceiver, Direct, InlineSum };
+    void replayHeadIngress(HeadReplay transport, int width = 256);
+    enum class PackedPostReplay { Arithmetic, JoinedGrid, PortablePreSum, PublishedVerifier };
 
     /** @brief Replay arithmetic or observe the joined native graph's submitted work. */
     void replayPackedPrefillPost(int capacity, bool replayChunkExtents, int routerExperts = 0,
@@ -155,6 +225,39 @@ protected:
                   cudaSuccess);
         EXPECT_EQ(cudaStreamSynchronize(stream_), cudaSuccess);
         return host;
+    }
+
+    /** @brief Decode component fixtures stop before the collective. Check the unfinished pre-sum directly. */
+    void checkDecodePreSum(const DeviceBuffer<int> &visits, bool executed)
+    {
+        const auto control = download(visits);
+        const auto *words = control.data() + GridVisit::offset(GridPhase::Decode);
+        EXPECT_EQ(words[GridVisit::Fault], 0);
+        EXPECT_EQ(words[GridVisit::ExpectPost], int(executed));
+        EXPECT_EQ(words[GridVisit::Pre], int(executed));
+        EXPECT_EQ(words[GridVisit::ActiveRows], int(executed));
+        EXPECT_EQ(words[GridVisit::PreBlocks] > 0, executed);
+        EXPECT_EQ(words[GridVisit::Post], 0);
+    }
+
+    /** @brief Initialize the post-only fixture to a known pre-sum observation at its sum boundary. */
+    void seedDecodePost(DeviceBuffer<int> &visits)
+    {
+        std::vector<int> row(visits.count);
+        GridVisit{row.data() + GridVisit::offset(GridPhase::Decode), 0, 1}.observe<GridRegion::PreSum>(1, 17);
+        upload(visits, row);
+    }
+
+    /** @brief Read the real grid cursor after a complete one-layer test replay, including disabled nodes. */
+    GridTotals observedGrids(const DeviceBuffer<int> &visits, GridPhase phase, int rows)
+    {
+        const auto control = download(visits);
+        GridTotals totals{};
+        EXPECT_TRUE(GridVisit::read(control.data(), phase, 1, totals));
+        EXPECT_EQ(totals.rows, rows);
+        EXPECT_EQ(totals.pre, unsigned(rows > 0));
+        EXPECT_EQ(totals.post, unsigned(rows > 0));
+        return totals;
     }
 
     cudaStream_t stream_ = nullptr;
@@ -216,31 +319,69 @@ TEST_F(DeepSeekV4CUDAKernels, CountedIndexQueryProjectionCutReplay)
         values[6 * width] = qat::floatOf(0x7f800000u);
         values[7 * width] = qat::floatOf(0xff800000u);
         values[8 * width] = qat::floatOf(0x7fc00100u);
-        DeviceBuffer<float> ref(input.size()), candidate(input.size());
+        DeviceBuffer<float> ref(input.size()), candidate(input.size()), variable(input.size());
+        for (const auto mode : {IndexerArithmetic::Exact, IndexerArithmetic::HopperDirectQuery})
         for (const int rotary : {0, 2, width / 2 + 2, width})
         {
-            SCOPED_TRACE(::testing::Message() << "width=" << width << " rope=" << rotary);
+            const bool direct = mode == IndexerArithmetic::HopperDirectQuery;
+            if (direct && width != 128) continue;
+            SCOPED_TRACE(::testing::Message() << "width=" << width << " rope=" << rotary << " direct=" << direct);
             const auto rope = rotary ? RopePolicy::make(rotary, 10000.0f, 4096, 8.0f, 32.0f, 1.0f) :
                 RopePolicy{.ropeDim = 0};
             HeadNormRopeArgs a{{rows, nullptr}, heads, width, false, 1.e-6f, nullptr, rope, rotary == width,
-                              ActivationQuant::HadamardFP4, positions.data, candidate.data + 1};
+                              direct ? ActivationQuant::HadamardE4M3 : ActivationQuant::HadamardFP4,
+                              positions.data, candidate.data + 1};
+            DeviceBuffer<std::uint8_t> keys(8 + rows * heads * kHopperIndexerFormat.entryBytes());
             int device = -1;
             CUDA_OK(cudaGetDevice(&device));
             llaminar2::CUDAGraphCapture graph(stream_, device);
             ASSERT_TRUE(graph.beginCapture());
-            CUDA_OK(llaminar2::test::recordDeepSeekV4IndexQueryProjectionCut(a, stream_));
+            CUDA_OK(llaminar2::test::recordDeepSeekV4IndexQueryProjectionCut(a, stream_, mode));
+            if (!direct)
+            {
+                auto rolled = a;
+                rolled.data = variable.data + 1;
+                if (!rotary) rolled.positions = nullptr;
+                CUDA_OK(llaminar2::test::recordDeepSeekV4VariableIndexQueryCut(rolled, stream_));
+            }
+            if (direct) CUDA_OK(llaminar2::test::recordDeepSeekV4IndexKeyCut(a.data, rows * heads, keys.data + 4, stream_));
             ASSERT_TRUE(graph.endCapture());
             ASSERT_TRUE(graph.instantiate());
             auto original = a;
             original.data = ref.data + 1;
+            if (direct)
+            {
+                // Independent direct-query reference: original CTA RoPE, then
+                // host Sylvester butterflies, without the FP4 projection cut.
+                original.quant = ActivationQuant::None;
+                std::fill_n(values + 3 * width, 6 * width, 0.125f); // finite head contract
+            }
             for (float guard : {-913.125f, 2039.5f})
             {
                 input.front() = input.back() = guard;
                 upload(ref, input);
                 upload(candidate, input);
+                if (!direct) upload(variable, input);
+                std::vector<std::uint8_t> packed(keys.count, guard < 0.f ? 0x59 : 0xba);
+                if (direct) upload(keys, packed);
                 gpu_->headNormRope(original, stream_);
                 ASSERT_TRUE(graph.launch());
-                const auto expected = download(ref);
+                auto expected = download(ref);
+                if (direct)
+                {
+                    for (int h = 0; h < rows * heads; ++h)
+                    {
+                        auto *head = expected.data() + 1 + h * width;
+                        qat::hadamard(head, width);
+                        qat::packIndexerKey(kHopperIndexerFormat, head, packed.data() + 4 + h * 132);
+                    }
+                    ASSERT_EQ(download(keys), packed);
+                }
+                if (!direct)
+                {
+                    const auto rolled = download(variable);
+                    ASSERT_EQ(std::memcmp(expected.data(), rolled.data(), expected.size() * sizeof(float)), 0);
+                }
                 const auto actual = download(candidate);
                 ASSERT_EQ(qat::bitsOf(actual.front()), qat::bitsOf(guard));
                 ASSERT_EQ(qat::bitsOf(actual.back()), qat::bitsOf(guard));
@@ -269,17 +410,23 @@ TEST_F(DeepSeekV4CUDAKernels, CountedIndexQueryProjectionCutReplay)
     HeadNormRopeArgs a{{1, nullptr}, 1, 128, false, 1.e-6f, nullptr, rope, false, ActivationQuant::HadamardFP4,
                       positions.data, upload(tieReference, tie)};
     gpu_->headNormRope(a, stream_);
+    DeviceBuffer<float> tieVariable(tie.size());
+    auto rolled = a;
+    rolled.data = upload(tieVariable, tie);
     a.data = upload(tieCandidate, tie);
     int device = -1;
     CUDA_OK(cudaGetDevice(&device));
     llaminar2::CUDAGraphCapture graph(stream_, device);
     ASSERT_TRUE(graph.beginCapture());
     CUDA_OK(llaminar2::test::recordDeepSeekV4IndexQueryProjectionCut(a, stream_));
+    CUDA_OK(llaminar2::test::recordDeepSeekV4VariableIndexQueryCut(rolled, stream_));
     ASSERT_TRUE(graph.endCapture());
     ASSERT_TRUE(graph.instantiate());
     ASSERT_TRUE(graph.launch());
     const auto expected = download(tieReference), actual = download(tieCandidate);
     ASSERT_EQ(qat::bitsOf(expected[112]), qat::bitsOf(0.25f));
+    const auto variable = download(tieVariable);
+    ASSERT_EQ(std::memcmp(expected.data(), variable.data(), expected.size() * sizeof(float)), 0);
     ASSERT_EQ(std::memcmp(expected.data(), actual.data(), expected.size() * sizeof(float)), 0);
 }
 
@@ -728,7 +875,8 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeCompressorCommitReplay)
     DeviceBuffer<std::int32_t> pos(1);
     for (const auto g : {CompressorGeometry{4, 512, 16, CompressedStream::Attention, 64},
                          CompressorGeometry{128, 512, 16, CompressedStream::Attention, 64},
-                         CompressorGeometry{4, 128, 16, CompressedStream::Indexer, 0}})
+                         CompressorGeometry{4, 128, 16, CompressedStream::Indexer, 0},
+                         CompressorGeometry{4, 128, 16, CompressedStream::Indexer, 0, IndexerStorage::HopperE4M3}})
     {
         SCOPED_TRACE(g.ratio);
         SCOPED_TRACE(static_cast<int>(g.stream));
@@ -816,6 +964,14 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeCompressorCommitReplay)
                 initial = actual;
             }
         }
+        if (g.indexerStorage == IndexerStorage::HopperE4M3)
+        {
+            auto foreign = pooling;
+            foreign.geometry.headDim = 64;
+            EXPECT_THROW(gpu_->compressorPool(foreign, stream_), std::invalid_argument);
+            EXPECT_THROW(gpu_->compressorCommitSingleRow(foreign, stateKV.data + 1, stateScore.data + 1, stream_),
+                std::invalid_argument);
+        }
         EXPECT_THROW(gpu_->compressorCommitSingleRow(pooling, stateScore.data + 1, stateKV.data + 1, stream_),
             std::invalid_argument);
     }
@@ -823,6 +979,13 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeCompressorCommitReplay)
 
 #include "DeepSeekV4DecodeOutputReplay.inc"
 #include "DeepSeekV4DecodeIngressReplay.inc"
+#include "DeepSeekV4ScriptedPeer.inc"
+#include "DeepSeekV4HopperPreSumReplay.inc"
+#include "DeepSeekV4GeneralPreSumReplay.inc"
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4VerifierPreSum.h"
+#include "kernels/deepseek4/DeepSeekV4VerifierScratchGeometry.h"
+#include "kernels/deepseek4/DeepSeekV4VerifierSparseSplits.h"
+#include "DeepSeekV4VerifierPreSumReplay.inc"
 #include "DeepSeekV4PrefillTileReplay.inc"
 #include "DeepSeekV4PrefillFloatingTileReplay.inc"
 #include "kernels/deepseek4/DeepSeekV4PrefillPostWorkspace.h"
@@ -832,10 +995,11 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeCompressorCommitReplay)
 #include "DeepSeekV4PrefillIngressReplay.inc"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4SpreadGeometry.h"
 #include "DeepSeekV4NativeAttentionReplay.inc"
+#include "DeepSeekV4PreSumGridWitness.h"
+#include "DeepSeekV4HeadIngressReplay.inc"
 #include "DeepSeekV4PartitionedIndexerReplay.inc"
 #include "DeepSeekV4CountedSparseTileReplay.inc"
 #include "DeepSeekV4PrefillDecodedKVReplay.inc"
-#include "DeepSeekV4PrefillK64Replay.inc"
 #include "DeepSeekV4CountedImageAttentionReplay.inc"
 #include "DeepSeekV4PrefillOutputSplitReplay.inc"
 #include "DeepSeekV4PrefillIngressSplitReplay.inc"
@@ -846,7 +1010,9 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeCompressorCommitReplay)
 #include "DeepSeekV4CountedHCReplay.inc"
 #include "DeepSeekV4DSparkHCTapeReplay.inc"
 #include "DeepSeekV4DSparkGreedyMarkovReplay.inc"
+#include "DeepSeekV4DraftLatencyReplay.inc"
 #include "DeepSeekV4PackedDecodePostAttentionReplay.inc"
+#include "DeepSeekV4HopperPostReplay.inc"
 
 TEST_F(DeepSeekV4CUDAKernels, SparseAttentionMatchesCPUAndChunking)
 {

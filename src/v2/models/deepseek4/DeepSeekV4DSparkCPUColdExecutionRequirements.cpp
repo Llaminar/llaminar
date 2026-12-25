@@ -15,12 +15,12 @@ std::shared_ptr<const DSparkCPUColdExecutionRequirements> DSparkCPUColdExecution
     ModelLoader &loader, const PlanningModelMetadata &target, PhysicalMemoryAllocatorIdentity participant,
     int contextLimit, int targetRows, DSparkCPUCompactEnvelope compact)
 {
-    target.requireOriginalDSparkPair(loader);
+    target.requireOriginalDrafterPair(loader);
     const DeepSeekV4Config model(loader.getModel());
     if (participant.world_rank < 0 || !participant.device.is_cpu() || target.mainLayerCount() != model.layers())
         throw std::invalid_argument("DeepSeek-V4 DSpark requires the original whole CPU continuation and MPI rank");
     auto workspace = DSparkCPUWorkspacePlan::declare(loader, target.tensorIndex(), targetRows, participant.device, contextLimit);
-    auto weights = DSparkPairedWeightRequirements::declare(loader, participant.device);
+    auto weights = DrafterPairedWeightRequirements::declare(loader, participant.device);
     DSparkCPUCanonicalStorage arena(weights.manifest(), model, participant.device, contextLimit,
         targetRows, compact.proposalSupport, compact.targetSupport);
     return std::shared_ptr<const DSparkCPUColdExecutionRequirements>(new DSparkCPUColdExecutionRequirements(
@@ -28,7 +28,7 @@ std::shared_ptr<const DSparkCPUColdExecutionRequirements> DSparkCPUColdExecution
 }
 
 DSparkCPUColdExecutionRequirements::DSparkCPUColdExecutionRequirements(PhysicalMemoryAllocatorIdentity participant,
-    DSparkPairedWeightRequirements weights, std::shared_ptr<const DSparkCPUWorkspacePlan> workspace, DSparkCPUCanonicalStorage arena)
+    DrafterPairedWeightRequirements weights, std::shared_ptr<const DSparkCPUWorkspacePlan> workspace, DSparkCPUCanonicalStorage arena)
     : participant_(participant), weights_(std::move(weights)), workspace_(std::move(workspace)), arena_(std::move(arena))
 {}
 

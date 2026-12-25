@@ -855,6 +855,22 @@ namespace llaminar2::rocm::fast_full_hc_ffn
                     reinterpret_cast<float *>(dynamic_storage), barrier_phase);
             }
         }
+        else if constexpr (GateCB == 7u && DownCB == 7u && SharedCB == 7u)
+        {
+            if (waveUniform(inv.hc.hc_down.quantised.codebook_id) == 7u &&
+                waveUniform(inv.hc.hc_up.quantised.codebook_id) == 7u)
+            {
+                grouped_verifier::executeVerifierHCPrefix<7, 7, true>(
+                    inv.hc, hc_sc, static_cast<int>(live), decoder,
+                    reinterpret_cast<float *>(dynamic_storage), barrier_phase);
+            }
+            else
+            {
+                grouped_verifier::executeVerifierHCPrefix<19, 19, true>(
+                    inv.hc, hc_sc, static_cast<int>(live), decoder,
+                    reinterpret_cast<float *>(dynamic_storage), barrier_phase);
+            }
+        }
         else
         {
             grouped_verifier::executeVerifierHCPrefix<19, 19, true>(

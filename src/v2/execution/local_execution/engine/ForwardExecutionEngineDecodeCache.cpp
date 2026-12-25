@@ -1269,6 +1269,8 @@ namespace llaminar2
                     effective_input.ordinary_compact_shard_argmax
                         ? effective_input.ordinary_compact_shard_argmax->captureIdentity()
                         : uint64_t{0},
+                .cpu_ordinary_greedy_shadow_argmax =
+                    effective_input.cpu_ordinary_greedy_shadow_argmax,
                 .standard_path = is_standard_path,
                 .pp_stage_enabled = config_.pp_stage_config.has_value(),
                 .pp_first_layer = pp_first_layer,

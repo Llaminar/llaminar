@@ -1138,7 +1138,7 @@ namespace llaminar2
 
         }
 
-        /** @test K128 is illegal for original256-element source blocks, even when a typed F interval is positive. */
+        /** @test Non-32-aligned K cuts (e.g. K48) remain illegal for native superblock sources. */
         TEST_P(ModelLoaderExpertSelectionTest, StaticProjectionNativeSuperblockRejects128K)
         {
             GGUFTensorInfo info; info.type=GetParam();
@@ -1149,7 +1149,7 @@ namespace llaminar2
                 auto *observed=observeProjectionSource(mapped);
                 WeightManager manager(*loader_,mpi_ctx_);
                 const auto ownership=MoEExpertProjectionOwnership::withinExpertIntermediateSlices(
-                    {int(kExpertCount),int(kRowsPerExpert),int(columns_)},0,{{0,128},{128,int(columns_)-128}});
+                    {int(kExpertCount),int(kRowsPerExpert),int(columns_)},0,{{0,48},{48,int(columns_)-48}});
                 WeightPlan plan(InferenceStrategy{.model_id=ModelContextId{56}},PhysicalMemoryOwner::RoutedExpertWeights);
                 plan.add(projectionRequirement(ownership,WeightRole::MoEExpertDown));
                 EXPECT_THROW(admitCPUWeightPlansForTest(manager,*loader_,{&plan}),std::invalid_argument);

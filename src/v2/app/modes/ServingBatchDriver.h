@@ -71,15 +71,15 @@ namespace llaminar2
          */
         void releaseExecution() noexcept
         {
-            if (lease)
-                lease->executionFinished();
+            if (const auto claimed = std::exchange(lease, nullptr))
+                claimed->executionFinished();
         }
 
         /** @brief Resolve as failed unless already terminal; wakes the lane. */
         void fail(const std::string &reason)
         {
-            releaseExecution();
             std::lock_guard lock(mutex);
+            releaseExecution();
             if (!admitted)
             {
                 admitted = true;
@@ -584,7 +584,7 @@ namespace llaminar2
             // the execution claim ends only at the runner's terminal event
             // (dispatch or failure), after the posted cancel retired the row.
             if (!mailbox_ && lease_)
-                lease_->executionFinished();
+                lease_->executionAbandoned();
             if (id_ == 0 || !mailbox_)
                 return;
             {
@@ -633,6 +633,11 @@ namespace llaminar2
             if (cancellation_ && cancellation_->cancelled())
             {
                 error_ = "request cancelled by the client";
+                return false;
+            }
+            if (lease_ && !lease_->beginExecution())
+            {
+                error_ = "no serving slot or queue place is free for another attempt";
                 return false;
             }
             id_ = request.id;

@@ -20,6 +20,7 @@
 #include "utils/DebugEnv.h"
 #include "execution/moe/MoEOverlayCPUServiceMeasurement.h"
 #include "../../utils/PlanningGGUFFixture.h"
+#include "../../utils/DeepSeekV4TensorParallelFixture.h"
 #include "../../utils/Qwen4ExpPlanningGGUFFixture.h"
 #include "../../utils/PlanningHostServiceFixture.h"
 #include "../../utils/CPUExecutionTestGeometry.h"
@@ -1326,6 +1327,70 @@ TEST(PlanningRequestCostModel, MappedOverlayDoesNotSubstituteNativePeerMeasureme
 // constructs GPU-native objects that do not exist in a CPU-only build.
 #if defined(HAVE_CUDA) || defined(HAVE_ROCM)
 /** @brief Auto admission preserves Dynamic policy for every floating source family. */
+#ifdef HAVE_CUDA
+/** @test Real request pricing consumes admitted TP shards and FP32 links, not the
+ * local CUDA runtime. The receipts are synthetic; no hardware speed is asserted. */
+TEST(PlanningRequestCostModel, DeepSeekV4DenseTPCompetesWithSingletonAndOverlay)
+{
+    auto cluster = requestInventory(true);
+    cluster.world_size = 1;
+    cluster.ranks.resize(1);
+    auto &rank = cluster.ranks.front();
+    std::erase_if(rank.gpus, [](const auto &gpu) { return gpu.type != DeviceType::CUDA; });
+    rank.p2p_rocm.clear();
+    rank.p2p_rocm_count = 0;
+    for (auto &gpu : rank.gpus)
+    {
+        gpu.compute_capability_major = 8;
+        gpu.compute_capability_minor = 6;
+    }
+    cluster.buildNodeAggregations();
+    DeepSeekV4TensorParallelFile file({.hidden = 256, .heads = 8, .groups = 4, .o_rank = 32,
+        .expert_intermediate = 384}, {});
+    PlanningModelSource source(file.path());
+    OrchestrationConfig config;
+    config.model_path = source.path();
+    config.max_seq_len = 512;
+    config.prefill_max_bucket_size = 64;
+    config.moe_rebalance.mode = MoERebalanceRuntimeMode::Off;
+    config.mtp_activation_policy = MTPActivationPolicy::Disabled;
+    for (const auto *name : {"output_hc_fn.weight", "output_hc_base.weight", "output_hc_scale.weight"})
+    {
+        const auto role = inferWeightRole(name);
+        EXPECT_TRUE(planningTerminalWeight(role, -1, name));
+        EXPECT_EQ(planningWeightInvocationRows(role, 64, name), 1);
+    }
+    EXPECT_EQ(planningOrdinaryWeightKind(WeightRole::Other, "blk.1.hc_attn_fn.weight"),
+              PlanningOrdinaryWeightKind::Projection);
+    EXPECT_EQ(planningOrdinaryWeightKind(WeightRole::Other, "blk.1.unknown.weight"),
+              PlanningOrdinaryWeightKind::Unclassified);
+    const auto plan = PlanningCommunicationSamplePlan::resolve(cluster, AutomaticOrchestrationRequest{},
+        source.metadata().memoryProfile().d_model, 64, std::array{PlanningAllreducePrecision::FP32},
+        config.routed_expert_compute_policy);
+    const auto encoded = nativeReceipts(plan, cluster.world_size);
+    const auto observations = PlanningCommunicationService::acceptLocal(plan, cluster.world_size, borrow(encoded));
+    const PlanningRequestCostModel costs(source.metadata(), cluster, requestWeights(source, cluster),
+        requestArithmetic(cluster), PlanningCommunicationCost(cluster, observations.native, {}, observations.host_device));
+    std::set<OrchestrationStrategy> priced;
+    const auto result = AutomaticOrchestrationPlanner::select(config, source, cluster,
+        {.prefill_bucket_rows = {32, 64}, .minimum_prefill_sequence_rows = 1, .maximum_cached_prefill_buckets = 8,
+         .retained_host_services = planningHostServiceBudgets(1),
+         .native_graph_objects = NativeGraphObjectGeometryRecordedAccess::uniform()}, {64, 16},
+        [&](const auto &candidate, const auto &work) {
+            auto estimate = costs.evaluate(candidate, work);
+            EXPECT_TRUE(candidate.physicalAdmission().plan().fits());
+            EXPECT_GT(estimate.requestSeconds(), 0);
+            if (candidate.strategy() == OrchestrationStrategy::TensorParallel)
+                EXPECT_NE(estimate.evidence().find("tensor-shard FFN uses one live FP32 sum"), std::string::npos);
+            priced.insert(candidate.strategy());
+            return estimate;
+        });
+    EXPECT_EQ(priced, (std::set{OrchestrationStrategy::SingleDevice,
+        OrchestrationStrategy::TensorParallel, OrchestrationStrategy::ExpertOverlay}));
+    EXPECT_TRUE(priced.contains(result.candidate().strategy()));
+}
+#endif
+
 TEST(PlanningRequestCostModel, FloatingHomogeneousMoETPAdmitsDynamicWithoutChangingPolicy)
 {
     const auto cluster = requestInventory(true);
@@ -1836,6 +1901,84 @@ TEST(PlanningCommunicationService, ProjectionOnlyTPSamplesItsActualHostScopes)
                 RoutedExpertComputePolicy::GateUpOwnedDownColumns).serialize());
         EXPECT_THROW(PlanningCommunicationSamplePlan::resolve(cluster, tp, 257, 31, precision,
             static_cast<RoutedExpertComputePolicy>(255)), std::invalid_argument);
+    }
+}
+
+/**
+ * @brief Models with host-eligible immutable row tables (e.g. PLE) must sample rank-local
+ *        GPU/host first-touch scopes even under explicit `--only-strategies single` or
+ *        whole-expert TP searches, without expanding into cross-rank host scopes or breaking
+ *        zero-overhead skipping on models without immutable tables.
+ */
+TEST(PlanningCommunicationService, SingleDeviceImmutableRowTableSamplesRankLocalHostScope)
+{
+    const auto cluster = communicationInventory();
+    constexpr std::array precision{PlanningAllreducePrecision::FP32};
+    for (const auto backend : {DeviceType::CUDA, DeviceType::ROCm})
+    {
+        SCOPED_TRACE(int(backend));
+        const AutomaticOrchestrationRequest single({.only_backends = {{backend}},
+            .only_strategies = {{OrchestrationStrategy::SingleDevice}}});
+        const AutomaticOrchestrationRequest tp_apportioned({.only_backends = {{backend}},
+            .only_strategies = {{OrchestrationStrategy::TensorParallel}}});
+
+        // Without immutable tables, single-device and apportioned TP keep hostDevice() empty.
+        const auto single_none = PlanningCommunicationSamplePlan::resolve(
+            cluster, single, 257, 31, precision,
+            RoutedExpertComputePolicy::Apportioned,
+            PlanningLocalTPMeasurementMode::NativeCollective,
+            PlanningHostTableScope::None);
+        EXPECT_TRUE(single_none.native().empty());
+        EXPECT_TRUE(single_none.mpi().empty());
+        EXPECT_TRUE(single_none.hostDevice().empty());
+
+        // With RankLocalImmutableTable, single-device samples ONLY rank-local GPU/host scopes
+        // (zero native multi-GPU collectives, zero MPI packets, zero cross-rank host scopes).
+        const auto single_ple = PlanningCommunicationSamplePlan::resolve(
+            cluster, single, 257, 31, precision,
+            RoutedExpertComputePolicy::Apportioned,
+            PlanningLocalTPMeasurementMode::NativeCollective,
+            PlanningHostTableScope::RankLocalImmutableTable);
+        EXPECT_TRUE(single_ple.native().empty());
+        EXPECT_TRUE(single_ple.mpi().empty());
+        ASSERT_FALSE(single_ple.hostDevice().empty());
+        EXPECT_NE(single_none.serialize(), single_ple.serialize());
+        for (const auto &sample : single_ple.hostDevice())
+        {
+            EXPECT_EQ(sample.device().type, backend);
+            EXPECT_EQ(sample.gpuRank(), sample.hostRank());
+            EXPECT_EQ(sample, PlanningHostDeviceRequest::fromInventory(
+                cluster, {sample.gpuRank(), sample.device()}, {sample.hostRank()}, 257 * 31 * sizeof(float)));
+        }
+
+        // Whole-expert TP with RankLocalImmutableTable also retains rank-local host scopes.
+        const auto tp_ple = PlanningCommunicationSamplePlan::resolve(
+            cluster, tp_apportioned, 257, 31, precision,
+            RoutedExpertComputePolicy::Apportioned,
+            PlanningLocalTPMeasurementMode::NativeCollective,
+            PlanningHostTableScope::RankLocalImmutableTable);
+        ASSERT_EQ(tp_ple.hostDevice().size(), single_ple.hostDevice().size());
+        for (size_t i = 0; i < tp_ple.hostDevice().size(); ++i)
+            EXPECT_EQ(tp_ple.hostDevice()[i], single_ple.hostDevice()[i]);
+
+        // Accepted receipts satisfy PlanningCommunicationCost::hostTransfer for MappedKernel PLE lookup.
+        const auto encoded = nativeReceipts(single_ple, cluster.world_size);
+        const auto observed = PlanningCommunicationService::acceptLocal(single_ple, cluster.world_size, borrow(encoded));
+        const PlanningCommunicationCost cost(cluster, observed.native, {}, observed.host_device);
+        const auto &first = single_ple.hostDevice().front();
+        const auto d2h = cost.hostTransfer(first.gpuRank(), first.device(), first.hostRank(),
+            PlanningHostTransferMechanism::MappedKernel, MappedTransferDirection::DeviceToHost, 64);
+        const auto h2d = cost.hostTransfer(first.gpuRank(), first.device(), first.hostRank(),
+            PlanningHostTransferMechanism::MappedKernel, MappedTransferDirection::HostToDevice, 4096);
+        EXPECT_GT(d2h.seconds, 0.0);
+        EXPECT_GT(h2d.seconds, 0.0);
+
+        // Invalid enum value must fail hard.
+        EXPECT_THROW(PlanningCommunicationSamplePlan::resolve(
+            cluster, single, 257, 31, precision,
+            RoutedExpertComputePolicy::Apportioned,
+            PlanningLocalTPMeasurementMode::NativeCollective,
+            static_cast<PlanningHostTableScope>(255)), std::invalid_argument);
     }
 }
 

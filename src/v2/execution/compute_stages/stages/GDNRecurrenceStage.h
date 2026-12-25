@@ -360,6 +360,14 @@ namespace llaminar2
             int request_count,
             int request_row_width) const override;
         void clearVerifierStateCaptureBindingAfterPublication() override;
+        /** @brief Borrow the bound manager-owned CPU verifier snapshot buffer metadata. */
+        bool cpuVerifierStateCaptureSlots(float *&slots_out, int &rows_out, int &stride_floats_out) const noexcept
+        {
+            slots_out = cpuVerifierStateCaptureWorkspace();
+            rows_out = verifier_capture_rows_bound_;
+            stride_floats_out = verifier_capture_state_size_bound_;
+            return slots_out != nullptr && rows_out > 0 && stride_floats_out > 0;
+        }
         /// @brief Allows cold GPU prefill graph preflight before warmup allocates recurrence state.
         bool supportsLazyPrefillGraphCapturePreflight() const override;
         /// @brief Allows cold GPU padded-prefill graph preflight before warmup allocates recurrence state.

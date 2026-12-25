@@ -51,6 +51,41 @@ bool build(const DSparkCPUCompactTarget &law, const float *logits, int vocab, in
         law.topP, law.temperature, selected, law.mass.data() + offset, law.scratch.data() + law.topK) > 0;
 }
 
+/** @brief One ordinary sampler distribution as separate ID and mass columns. */
+class SampledRow
+{
+public:
+    SampledRow(Sampler &history, const float *logits, int vocab, const SamplingParams &law) : vocab_(vocab)
+    {
+        const auto entries = history.compute_distribution(logits, static_cast<std::size_t>(vocab), law);
+        ids_.reserve(entries.size());
+        mass_.reserve(entries.size());
+        for (const auto &e : entries) { ids_.push_back(e.token_id); mass_.push_back(e.probability); }
+    }
+    /** @return The same support consumed by verification and boundary sampling. */
+    DSparkProbabilityRow row() const
+    { return DSparkProbabilityRow::compact(ids_.data(), mass_.data(), static_cast<int>(ids_.size()), vocab_); }
+private:
+    int vocab_;
+    std::vector<std::int32_t> ids_;
+    std::vector<float> mass_;
+};
+
+/** @brief Draw the next condition from the last accepted row, evaluated only when it is needed. */
+struct SamplerBoundary
+{
+    Sampler &history; ///< Already holds every accepted token of the transaction.
+    const DSparkCPUSamplerTarget &target;
+    std::span<const float> logits;
+    int liveRows;
+    int sample(int row, int position, int vocab) const
+    {
+        if (row != liveRows - 1) return -1;
+        const SampledRow p(history, logits.data() + static_cast<std::size_t>(row) * vocab, vocab, target.law);
+        return sampleDSparkProbabilityRow(p.row(), dsparkVerifierUniform(*target.seed, position, DSparkVerifierDrawPurpose::BoundarySample));
+    }
+};
+
 /** @brief Reject incomplete or overlapping cold scratch before producing native probabilities. */
 void require(bool valid, const char *why)
 {
@@ -59,7 +94,7 @@ void require(bool valid, const char *why)
 } // namespace
 
 DSparkCPUTargetSampler::DSparkCPUTargetSampler(int vocab, int maxRows,
-    std::variant<DSparkCPUGreedyTarget, DSparkCPUCompactTarget> operands)
+    std::variant<DSparkCPUGreedyTarget, DSparkCPUCompactTarget, DSparkCPUSamplerTarget> operands)
     : vocab_(vocab), maxRows_(maxRows), operands_(operands)
 {
     require(vocab_ > 0 && maxRows_ > 0 && static_cast<std::size_t>(maxRows_) <= std::numeric_limits<std::size_t>::max() / vocab_,
@@ -69,6 +104,15 @@ DSparkCPUTargetSampler::DSparkCPUTargetSampler(int vocab, int maxRows,
     {
         require(greedy->ids.size() >= rows && !greedy->value.empty() &&
             disjoint(std::array{extent(greedy->ids), extent(greedy->value)}), "missing or overlapping greedy scratch");
+        return;
+    }
+    if (const auto *sampled = std::get_if<DSparkCPUSamplerTarget>(&operands_))
+    {
+        require(sampled->history && sampled->seed && std::isfinite(sampled->law.temperature) && sampled->law.temperature >= 0.f &&
+            sampled->law.top_k >= 0 && sampled->law.top_p > 0.f && sampled->law.top_p <= 1.f &&
+            (rows == 1 || (sampled->draft.support > 0 && rows - 1 <= sampled->draft.ids.size() / sampled->draft.support &&
+                rows - 1 <= sampled->draft.mass.size() / sampled->draft.support && sampled->comparisons.size() >= rows - 1)),
+            "the general law needs its request history and admitted proposal rows");
         return;
     }
     const auto &law = std::get<DSparkCPUCompactTarget>(operands_);
@@ -87,6 +131,11 @@ std::int32_t DSparkCPUTargetSampler::first(std::span<const float> logits, int fr
     require(logits.size() == static_cast<std::size_t>(vocab_) && frontier > 0, "fresh condition needs exactly one prefilled row");
     if (const auto *greedy = std::get_if<DSparkCPUGreedyTarget>(&operands_))
         return cpu_sampling::select_topk(logits.data(), vocab_, 1, greedy->value.data(), greedy->ids.data()) == 1 ? greedy->ids.front() : -1;
+    if (const auto *sampled = std::get_if<DSparkCPUSamplerTarget>(&operands_))
+    {
+        const SampledRow p(*sampled->history, logits.data(), vocab_, sampled->law);
+        return sampleDSparkProbabilityRow(p.row(), sampling_math::mtp_spec_threshold_from_seed(*sampled->seed, frontier, 0));
+    }
     const auto &law = std::get<DSparkCPUCompactTarget>(operands_);
     if (!build(law, logits.data(), vocab_, 0)) return -1;
     const auto threshold = sampling_math::mtp_spec_threshold_from_seed(*law.seed, frontier, 0);
@@ -108,6 +157,23 @@ DSparkGenerationDecision DSparkCPUTargetSampler::decide(std::span<const float> l
         return DSparkGenerationDecision::resolve(bounds, input, DSparkGreedyPublicationRows{greedy->ids.data(), input.tokens + 1},
             DSparkGreedyBoundary{greedy->ids.data(), input.liveRows});
     }
+    if (const auto *sampled = std::get_if<DSparkCPUSamplerTarget>(&operands_))
+    {
+        Sampler tentative = *sampled->history;
+        if (bounds.anchorVisibility == DSparkAnchorVisibility::PendingOutput) tentative.record_token(bounds.anchor);
+        for (int row = 0; row < bounds.proposals; ++row)
+        {
+            const SampledRow p(tentative, logits.data() + static_cast<std::size_t>(row) * vocab_, vocab_, sampled->law);
+            const auto q = static_cast<std::size_t>(row) * sampled->draft.support;
+            sampled->comparisons[row] = verifyDSparkProbabilityRow(p.row(),
+                DSparkProbabilityRow::compact(sampled->draft.ids.data() + q, sampled->draft.mass.data() + q, sampled->draft.support, vocab_),
+                input.tokens[row + 1], dsparkVerifierDraws(*sampled->seed, input.frontier, row));
+            if (sampled->comparisons[row].decision != DSparkVerificationDecision::Accepted) break;
+            tentative.record_token(input.tokens[row + 1]);
+        }
+        return DSparkGenerationDecision::resolve(bounds, input, DSparkStochasticPublicationRows{sampled->comparisons.data()},
+            SamplerBoundary{tentative, *sampled, logits, input.liveRows});
+    }
     const auto &law = std::get<DSparkCPUCompactTarget>(operands_);
     for (int row = 0; row < input.liveRows; ++row)
     {
@@ -122,5 +188,11 @@ DSparkGenerationDecision DSparkCPUTargetSampler::decide(std::span<const float> l
     }
     return DSparkGenerationDecision::resolve(bounds, input, DSparkStochasticPublicationRows{law.comparisons.data()},
         DSparkSeededCompactBoundary{law.ids.data(), law.mass.data(), law.seed, law.topK, law.topK, input.liveRows});
+}
+
+void DSparkCPUTargetSampler::recordOutputs(std::span<const std::int32_t> tokens) const
+{
+    if (const auto *sampled = std::get_if<DSparkCPUSamplerTarget>(&operands_))
+        for (const auto token : tokens) sampled->history->record_token(token);
 }
 } // namespace llaminar2::deepseek4

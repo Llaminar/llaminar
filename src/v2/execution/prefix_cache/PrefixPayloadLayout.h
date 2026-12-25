@@ -18,7 +18,7 @@
 #include "tensors/TensorLayout.h"
 #include "kernels/kvcache/CacheAuxiliaryState.h"
 #include "kernels/deepseek4/DeepSeekV4ArchiveGeometry.h"
-#include "models/deepseek4/DeepSeekV4DSparkContextLayout.h"
+#include "models/deepseek4/DeepSeekV4DrafterContextLayout.h"
 #include <optional>
 
 #include <cstddef>
@@ -60,32 +60,32 @@ namespace llaminar2
      * Its section extent derives from the exact authenticated endpoint. It never
      * contains proposal/pending rows, feature capture scratch or response state.
      */
-    class PrefixDSparkEndpointLayout final
+    class PrefixDrafterEndpointLayout final
     {
     public:
-        static constexpr std::uint32_t kWireVersion = 1u; ///< Chronological stage-major packed ring records.
+        static constexpr std::uint32_t kWireVersion = 2u; ///< Chronological stage-major packed ring records, then the carried state.
 
         /** @brief Bind original packed geometry and the admitted target horizon. */
-        PrefixDSparkEndpointLayout(deepseek4::DeepSeekV4DSparkContextLayout geometry,
+        PrefixDrafterEndpointLayout(deepseek4::DeepSeekV4DrafterContextLayout geometry,
             int context_capacity, int frontier = 0);
         /** @return Same original layout interpreted at one exact retained frontier. */
-        [[nodiscard]] PrefixDSparkEndpointLayout atFrontier(int frontier) const;
+        [[nodiscard]] PrefixDrafterEndpointLayout atFrontier(int frontier) const;
         /** @return Exact chronological live draft bytes, not retained ring capacity. */
         [[nodiscard]] std::size_t bytes() const;
         /** @return Typed bound containing the largest legal archive section. */
-        [[nodiscard]] PrefixDSparkEndpointLayout largest() const { return atFrontier(context_capacity_); }
+        [[nodiscard]] PrefixDrafterEndpointLayout largest() const { return atFrontier(context_capacity_); }
         /** @return The source layout needed by both pack directions. */
-        const deepseek4::DeepSeekV4DSparkContextLayout &geometry() const noexcept { return geometry_; }
+        const deepseek4::DeepSeekV4DrafterContextLayout &geometry() const noexcept { return geometry_; }
         /** @return Authenticated frontier of this archived section (zero for a base declaration). */
         int frontier() const noexcept { return frontier_; }
         /** @return Original admitted context limit, independent of this record's frontier. */
         int contextCapacity() const noexcept { return context_capacity_; }
         /** @return Whether this pair's packed layout and admission envelope match. */
-        bool compatibleGeometry(const PrefixDSparkEndpointLayout &other) const noexcept;
-        bool operator==(const PrefixDSparkEndpointLayout &) const = default;
+        bool compatibleGeometry(const PrefixDrafterEndpointLayout &other) const noexcept;
+        bool operator==(const PrefixDrafterEndpointLayout &) const = default;
 
     private:
-        deepseek4::DeepSeekV4DSparkContextLayout geometry_;
+        deepseek4::DeepSeekV4DrafterContextLayout geometry_;
         int context_capacity_;
         int frontier_;
     };
@@ -135,7 +135,7 @@ namespace llaminar2
         PrefixAuxiliaryPayloadLayout main_auxiliary; ///< Main QSA pools and compact PLE/QSA endpoint.
         PrefixAuxiliaryPayloadLayout mtp_auxiliary; ///< Shifted predictor pools and compact endpoint.
         /** Draft-only endpoint tail; block-only reads retain its identity but do not move it. */
-        std::optional<PrefixDSparkEndpointLayout> dspark_endpoint;
+        std::optional<PrefixDrafterEndpointLayout> drafter_endpoint;
         bool includes_hybrid_state = false;
         bool includes_mtp_state = false;
         bool includes_terminal_hidden = false;
@@ -151,11 +151,11 @@ namespace llaminar2
         /** @return Exact compact model auxiliary section bytes. */
         [[nodiscard]] size_t modelAuxiliaryBytes() const;
         /** @return Exact compact DSpark tail bytes, absent from ancestor block-only reads. */
-        [[nodiscard]] size_t dsparkEndpointBytes() const;
+        [[nodiscard]] size_t drafterEndpointBytes() const;
         /** @return Draft section offset inside its original model-auxiliary lease. */
-        [[nodiscard]] size_t dsparkEndpointOffset() const;
+        [[nodiscard]] size_t drafterEndpointOffset() const;
         /** @brief Project the paired auxiliary endpoint at a planned/materialized key frontier. */
-        void projectDSparkEndpoint(int frontier, bool include_endpoint);
+        void projectDrafterEndpoint(int frontier, bool include_endpoint);
         /** @return Total bytes of sections included by this particular record. */
         size_t totalBytes() const;
         /** @return Whether the main cache exposes all state required for restore. */

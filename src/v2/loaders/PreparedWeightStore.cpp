@@ -1,4 +1,5 @@
 #include "PreparedWeightStore.h"
+#include "kernels/deepseek4/DeepSeekV4ProjectionFP8Planes.h"
 #include "tensors/PreparedCPUWeightTensor.h"
 #include "execution/moe/ExpertShardSourceSelection.h"
 #include "loaders/PreparedWeightIdentityContract.h"
@@ -328,8 +329,27 @@ namespace llaminar2
         DeviceId device,
         std::shared_ptr<llaminar::v2::kernels::KernelFactory::PreparedGemmHandle> handle,
         std::optional<PhysicalMemoryOwner> memory_owner,
-        std::shared_ptr<const deepseek4::SharedFP8PreparedOwner> sharedFP8)
+        std::shared_ptr<const deepseek4::SharedFP8PreparedOwner> sharedFP8,
+        std::shared_ptr<const deepseek4::ProjectionFP8PreparedOwner> projectionFP8,
+        std::shared_ptr<const deepseek4::ProjectionFP8PreparedOwner> lowRankFP8)
     {
+        if (projectionFP8)
+        {
+            const auto role = deepseek4::ProjectionFP8Identity::parse(binding.identity.canonical_name);
+            if (!role || role->layer != binding.identity.layer || sharedFP8 || !device.is_cuda() || !memory_owner ||
+                !binding.immutable || !binding.tensor || binding.tensor->native_type() != TensorType::BF16 ||
+                !handle || !handle->prepared_weights || !handle->prepared_weights->kernel)
+                throw std::invalid_argument("Prepared FP8 projection requires the original immutable CUDA BF16 GEMM");
+            projectionFP8->requireBinding(*role, device.ordinal, binding.tensor->rows(), binding.tensor->cols());
+        }
+        if (lowRankFP8)
+        {
+            // The rows of Wo-A are the reduction of the Wo-B behind it.
+            if (!projectionFP8 || projectionFP8->identity.role != deepseek4::ProjectionFP8Role::OutputB)
+                throw std::invalid_argument("Prepared FP8 low-rank projection belongs to the output projection behind it");
+            lowRankFP8->requireBinding({projectionFP8->identity.layer, deepseek4::ProjectionFP8Role::OutputA}, device.ordinal,
+                projectionFP8->layout.width(), lowRankFP8->layout.width());
+        }
         if (memory_owner && !isPersistentWeightOwner(*memory_owner))
             throw std::invalid_argument("Registered prepared GEMM requires an explicit persistent owner");
         if (sharedFP8 && (!device.is_cuda() || !memory_owner || !binding.immutable ||
@@ -353,7 +373,7 @@ namespace llaminar2
             stored.tensor->publishPreparedDeviceState();
 
         std::unique_lock<std::shared_mutex> lock(mutex_);
-        publishGemmEntry(keyFor(ref), Entry{std::move(stored), ref, std::move(handle), memory_owner, std::move(sharedFP8)});
+        publishGemmEntry(keyFor(ref), Entry{std::move(stored), ref, std::move(handle), memory_owner, std::move(sharedFP8), std::move(projectionFP8), std::move(lowRankFP8)});
         WeightLifecycleTrace::record(
             WeightLifecycleEventType::RegisterPrepared,
             binding.identity.canonical_name,
@@ -495,7 +515,9 @@ namespace llaminar2
             auto handle = selected->owned_handle;
             const auto owner = selected->memory_owner;
             auto sharedFP8 = selected->sharedFP8;
-            publishGemmEntry(keyFor(ref), Entry{std::move(stored), ref, std::move(handle), owner, std::move(sharedFP8)});
+            auto projectionFP8 = selected->projectionFP8;
+            auto lowRankFP8 = selected->lowRankFP8;
+            publishGemmEntry(keyFor(ref), Entry{std::move(stored), ref, std::move(handle), owner, std::move(sharedFP8), std::move(projectionFP8), std::move(lowRankFP8)});
             return true;
         }
 
@@ -680,10 +702,28 @@ namespace llaminar2
     std::shared_ptr<const deepseek4::SharedFP8PreparedOwner>
     PreparedWeightStore::sharedFP8Lifetime(const PreparedWeightRef &ref) const
     {
-        std::lock_guard lock(mutex_);
+        std::shared_lock<std::shared_mutex> lock(mutex_);
         const auto found = entries_.find(keyFor(ref));
         if (found == entries_.end() || !samePreparedRef(found->second.ref, ref)) return {};
         return found->second.sharedFP8;
+    }
+
+    std::shared_ptr<const deepseek4::ProjectionFP8PreparedOwner>
+    PreparedWeightStore::projectionFP8Lifetime(const PreparedWeightRef &ref) const
+    {
+        std::shared_lock<std::shared_mutex> lock(mutex_);
+        const auto found = entries_.find(keyFor(ref));
+        if (found == entries_.end() || !samePreparedRef(found->second.ref, ref)) return {};
+        return found->second.projectionFP8;
+    }
+
+    std::shared_ptr<const deepseek4::ProjectionFP8PreparedOwner>
+    PreparedWeightStore::lowRankFP8Lifetime(const PreparedWeightRef &ref) const
+    {
+        std::shared_lock<std::shared_mutex> lock(mutex_);
+        const auto found = entries_.find(keyFor(ref));
+        if (found == entries_.end() || !samePreparedRef(found->second.ref, ref)) return {};
+        return found->second.lowRankFP8;
     }
 
     std::shared_ptr<ITensorGemm> PreparedWeightStore::gemmKernelLifetime(const PreparedWeightRef& ref) const

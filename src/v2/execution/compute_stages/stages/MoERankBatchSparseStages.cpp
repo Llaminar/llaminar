@@ -663,7 +663,8 @@ namespace llaminar2
         }
         if (!last_result_.ok)
         {
-            LOG_ERROR("[MoERankBatchDispatchStage] " << last_result_.error);
+            LOG_ERROR("[MoERankBatchDispatchStage] " << last_result_.error
+                      << " (local_key=" << runtime_key.toString() << ")");
             return false;
         }
 
@@ -1085,7 +1086,8 @@ namespace llaminar2
         }
         if (!last_result_.ok)
         {
-            LOG_ERROR("[MoERankBatchReturnReduceStage] " << last_result_.error);
+            LOG_ERROR("[MoERankBatchReturnReduceStage] " << last_result_.error
+                      << " (local_key=" << runtime_key.toString() << ")");
             return false;
         }
 

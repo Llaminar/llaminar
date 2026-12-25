@@ -961,8 +961,29 @@ TEST(Test__GpuWorkspaceAllocationPolicy, RouterQ8GateCacheIsDeclaredOnlyForFP32G
     EXPECT_GE(q8.total_bytes_with_alignment() - none.total_bytes_with_alignment(), 144ull << 20);
     // The hidden-row Q8 scratch still exists for both: grouped decode uses it.
     EXPECT_NE(none.find(moe::DECODE_HIDDEN_INT8), nullptr);
-    const auto expert = moe::cudaMoE(512, 4096, 2048, 256, 6, CUDARouterGateCache::None);
-    EXPECT_EQ(expert.find(moe::CUDA_ROUTER_Q8_GATE_WEIGHTS), nullptr);
+    // At 512 rows / 1M context a default-Q8 projection declaration pushed the
+    // TP2 serial family over its admitted BF16-router budget. Check both real
+    // stage declarations, not just the factory with a hand-picked cache mode.
+    const auto stages = repoRoot() / "src/v2/execution/compute_stages/stages";
+    for (const auto *file : {"MoEIntermediateShardPipeline.cpp", "MoEProjectionPipeline.cpp"})
+    {
+        SCOPED_TRACE(file);
+        const auto stage = stripCommentsAndStringLiterals(readFile(stages / file));
+        const auto declaration = sliceBetween(stage, "MoEWorkspaceBuffers::cudaMoE(", "MoEWorkspaceBuffers::rocmMoE(");
+        EXPECT_NE(declaration.find("MoEWorkspaceBuffers::CUDARouterGateCache::None"), std::string::npos);
+    }
+    for (const int rows : {512, 16384})
+    {
+        auto expert = moe::cudaMoE(rows, 4096, 1024, 256, 6, CUDARouterGateCache::None);
+        expert.merge(moe::cudaRouting(rows, 4096, 256, CUDARouterGateCache::None));
+        EXPECT_EQ(expert.find(moe::CUDA_ROUTER_Q8_GATE_WEIGHTS), nullptr);
+        EXPECT_EQ(expert.find(moe::CUDA_ROUTER_Q8_GATE_SCALES), nullptr);
+        EXPECT_NE(expert.find(moe::CUDA_GROUPED_DOWN_DESC_TABLES), nullptr);
+        EXPECT_NE(expert.find(moe::DECODE_HIDDEN_INT8), nullptr);
+        const auto nativeBytes = expert.total_bytes_with_alignment();
+        expert.merge(moe::cudaRouting(rows, 4096, 256, CUDARouterGateCache::Q8));
+        EXPECT_EQ(expert.total_bytes_with_alignment() - nativeBytes, 144ull << 20);
+    }
 }
 
 TEST(Test__GpuWorkspaceAllocationPolicy, MoEWorkspaceActiveExpertIdsCoversAllExperts)
@@ -10159,9 +10180,9 @@ TEST(Test__GpuWorkspaceAllocationPolicy,
             "graph.addDependency(kReleaseNode,leaf);"),
         std::string::npos);
     EXPECT_NE(
-        compact_builder.find("graph.setTerminalNode(kReleaseNode);"),
+        compact_builder.find("graph.advanceTerminal(prior_terminal,kReleaseNode);"),
         std::string::npos)
-        << "Release must be the sole graph terminal after every original leaf.";
+        << "Release must replace exactly the original terminal, after every original leaf.";
     EXPECT_NE(
         compact_build_forward.find(
             "appendCapturedMainForwardMoEOverlayEpochTransaction("),
@@ -15364,12 +15385,13 @@ TEST(Test__GpuWorkspaceAllocationPolicy, Qwen35MoEMultiRowVerifierKeepsStrictPub
            "branch-local storage and must remain parallel with routed expert "
            "execution until their explicit publication join.";
     EXPECT_NE(compact_shared_dependency.find(
-                  "if(main_verifier_rows&&!mapped_cuda_retained_m1&&"
+                  "if(main_verifier_rows&&!mapped_cuda_retained_m1&&!mapped_post&&"
                   "!shared_verifier_owns_branch_local_math&&"
                   "!ffn_terminal.empty())"),
               std::string::npos)
-        << "The retained CUDA program already owns its shared-math edge. Other "
-           "routes should serialize only when they lack branch-local ownership.";
+        << "The retained CUDA program already owns its shared-math edge, and so does a "
+           "model's mapped post megakernel, which takes its producers from the service. "
+           "Other routes should serialize only when they lack branch-local ownership.";
 
     const auto canonical_rank_bank_section = sliceBetween(
         graph_source,

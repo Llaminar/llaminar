@@ -618,10 +618,167 @@ TEST(Test__ToolCallParser, MistralV15_TruncatedOrInvalidFailsClosedAsLiteralCont
     const std::string truncated = "[TOOL_CALLS]read[ARGS]{\"path\":\"foo.txt\"";
     const auto r1 = parseToolCalls(truncated, ToolCallFormat::MISTRAL_V15);
     EXPECT_FALSE(r1.hasToolCalls());
+    EXPECT_TRUE(r1.hasMalformedToolCalls());
     EXPECT_EQ(r1.content, truncated);
 
     const std::string bad_json = "[TOOL_CALLS]read[ARGS]{not_json}";
     const auto r2 = parseToolCalls(bad_json, ToolCallFormat::MISTRAL_V15);
     EXPECT_FALSE(r2.hasToolCalls());
+    EXPECT_TRUE(r2.hasMalformedToolCalls());
+    EXPECT_EQ(r2.malformed_tool_calls[0].tool_name, "read");
     EXPECT_EQ(r2.content, bad_json);
+}
+
+/**
+ * @test Schema-typed Qwen parameters accept unambiguous Python/YAML scalar spellings
+ *       (e.g. True/False/None, quoted booleans/numbers) while preserving string fields
+ *       verbatim and failing closed on genuinely invalid payloads.
+ */
+TEST(Test__ToolCallParser, QwenSchemaGuidedBooleanNullAndNumericResilience)
+{
+    const auto tools = nlohmann::json::parse(R"([
+      {"type":"function","function":{
+        "name":"edit",
+        "parameters":{
+          "type":"object",
+          "properties":{
+            "filePath":{"type":"string"},
+            "oldString":{"type":"string"},
+            "newString":{"type":"string"},
+            "replaceAll":{"type":"boolean"},
+            "nullableFlag":{"type":["boolean","null"]},
+            "count":{"type":"integer"},
+            "threshold":{"type":"number"}
+          },
+          "required":["filePath"]
+        }
+      }}
+    ])");
+
+    // Exact OpenCode Phase 10 regression: Python capital True/False for boolean parameter.
+    for (const auto &[raw_bool, expected_bool] : std::vector<std::pair<std::string, bool>>{
+             {"True", true}, {"False", false}, {"TRUE", true}, {"FALSE", false},
+             {"\"true\"", true}, {"\"True\"", true}, {"\"false\"", false}, {"\"False\"", false}})
+    {
+        SCOPED_TRACE(raw_bool);
+        const std::string text =
+            "<tool_call>\n<function=edit>\n"
+            "<parameter=filePath>\n/tmp/a.py\n</parameter>\n"
+            "<parameter=oldString>\nTrue\n</parameter>\n"
+            "<parameter=newString>\nNone\n</parameter>\n"
+            "<parameter=replaceAll>\n" + raw_bool + "\n</parameter>\n"
+            "<parameter=nullableFlag>\nNone\n</parameter>\n"
+            "<parameter=count>\n\"42\"\n</parameter>\n"
+            "<parameter=threshold>\n\"3.5\"\n</parameter>\n"
+            "</function>\n</tool_call>";
+
+        const auto result = parseToolCalls(text, ToolCallFormat::QWEN_3_XML, tools);
+        ASSERT_TRUE(result.hasToolCalls());
+        EXPECT_FALSE(result.hasMalformedToolCalls());
+        ASSERT_EQ(result.tool_calls.size(), 1u);
+        const auto args = nlohmann::json::parse(result.tool_calls[0].arguments);
+        EXPECT_EQ(args["filePath"], "/tmp/a.py");
+        // String parameters must stay literal strings without coercion.
+        ASSERT_TRUE(args["oldString"].is_string());
+        EXPECT_EQ(args["oldString"], "True");
+        ASSERT_TRUE(args["newString"].is_string());
+        EXPECT_EQ(args["newString"], "None");
+        // Typed non-string parameters normalize cleanly under the schema.
+        ASSERT_TRUE(args["replaceAll"].is_boolean());
+        EXPECT_EQ(args["replaceAll"], expected_bool);
+        EXPECT_TRUE(args["nullableFlag"].is_null());
+        ASSERT_TRUE(args["count"].is_number_integer());
+        EXPECT_EQ(args["count"], 42);
+        ASSERT_TRUE(args["threshold"].is_number());
+        EXPECT_DOUBLE_EQ(args["threshold"].get<double>(), 3.5);
+
+        // Byte-by-byte streaming splitter must decode identically.
+        StreamingToolCallSplitter splitter(ToolCallFormat::QWEN_3_XML, tools);
+        std::vector<StreamingToolCallSplitter::Event> events;
+        for (char ch : text)
+        {
+            auto part = splitter.process(std::string_view(&ch, 1));
+            events.insert(events.end(), part.begin(), part.end());
+        }
+        auto tail = splitter.flush();
+        events.insert(events.end(), tail.begin(), tail.end());
+        ASSERT_EQ(events.size(), 1u);
+        ASSERT_EQ(events[0].kind, StreamingToolCallSplitter::Event::Kind::ToolCall);
+        EXPECT_EQ(nlohmann::json::parse(events[0].tool_call.arguments), args);
+    }
+
+    // Ambiguous / genuinely invalid values must still fail closed with actionable diagnostics.
+    const std::string bad_bool =
+        "<tool_call>\n<function=edit>\n<parameter=filePath>\n/tmp/a.py\n</parameter>\n"
+        "<parameter=replaceAll>\nyes\n</parameter>\n</function>\n</tool_call>";
+    const auto r_bad_bool = parseToolCalls(bad_bool, ToolCallFormat::QWEN_3_XML, tools);
+    EXPECT_FALSE(r_bad_bool.hasToolCalls());
+    ASSERT_TRUE(r_bad_bool.hasMalformedToolCalls());
+    EXPECT_EQ(r_bad_bool.malformed_tool_calls[0].tool_name, "edit");
+    EXPECT_NE(r_bad_bool.malformed_tool_calls[0].error.find("replaceAll"), std::string::npos);
+
+    // Quoted float cannot silently coerce into an integer field.
+    const std::string float_in_int =
+        "<tool_call>\n<function=edit>\n<parameter=filePath>\n/tmp/a.py\n</parameter>\n"
+        "<parameter=count>\n\"3.14\"\n</parameter>\n</function>\n</tool_call>";
+    const auto r_float_int = parseToolCalls(float_in_int, ToolCallFormat::QWEN_3_XML, tools);
+    EXPECT_FALSE(r_float_int.hasToolCalls());
+    ASSERT_TRUE(r_float_int.hasMalformedToolCalls());
+    EXPECT_NE(r_float_int.malformed_tool_calls[0].error.find("count"), std::string::npos);
+}
+
+/** @test Rejected blocks across formats emit structured diagnostics on both batch and streaming paths. */
+TEST(Test__ToolCallParser, MalformedToolCallDiagnosticsRecordedForSelfRepair)
+{
+    auto tools = qwenTestTools();
+    tools[0]["function"]["parameters"]["required"] = {"content", "filePath"};
+
+    struct Case
+    {
+        std::string text;
+        std::string expected_tool;
+        std::string expected_error_substring;
+    };
+    const std::vector<Case> qwen_cases = {
+        {"<tool_call><function=search_records><parameter=filters>{not JSON}</parameter></function></tool_call>",
+         "search_records", "filters"},
+        {"<tool_call><function=write><parameter=content>hi</parameter></function></tool_call>",
+         "write", "filePath"},
+        {"<tool_call><function=write><parameter=bogus>1</parameter></function></tool_call>",
+         "write", "bogus"},
+        {"<tool_call><function=nonexistent><parameter=x>1</parameter></function></tool_call>",
+         "nonexistent", "unknown tool"},
+        {"<tool_call><function=write><parameter=content>unclosed",
+         "", "unclosed"},
+    };
+
+    for (const auto &tc : qwen_cases)
+    {
+        SCOPED_TRACE(tc.text);
+        const auto batch = parseToolCalls(tc.text, ToolCallFormat::QWEN_3_XML, tools);
+        EXPECT_FALSE(batch.hasToolCalls());
+        EXPECT_EQ(batch.content, tc.text);
+        ASSERT_EQ(batch.malformed_tool_calls.size(), 1u);
+        EXPECT_EQ(batch.malformed_tool_calls[0].tool_name, tc.expected_tool);
+        EXPECT_NE(batch.malformed_tool_calls[0].error.find(tc.expected_error_substring),
+                  std::string::npos);
+
+        StreamingToolCallSplitter splitter(ToolCallFormat::QWEN_3_XML, tools);
+        std::vector<StreamingToolCallSplitter::Event> events = splitter.process(tc.text);
+        auto tail = splitter.flush();
+        events.insert(events.end(), tail.begin(), tail.end());
+        ASSERT_EQ(events.size(), 1u);
+        EXPECT_EQ(events[0].kind, StreamingToolCallSplitter::Event::Kind::Content);
+        EXPECT_EQ(events[0].content, tc.text);
+        ASSERT_TRUE(events[0].malformed_tool_call.has_value());
+        EXPECT_NE(events[0].malformed_tool_call->error.find(tc.expected_error_substring),
+                  std::string::npos);
+    }
+
+    // Hermes invalid JSON diagnostic.
+    const std::string hermes_bad = "<tool_call>\n{\"name\":\"get_weather\", broken}\n</tool_call>";
+    const auto hermes_res = parseToolCalls(hermes_bad, ToolCallFormat::HERMES_2_PRO);
+    EXPECT_FALSE(hermes_res.hasToolCalls());
+    ASSERT_EQ(hermes_res.malformed_tool_calls.size(), 1u);
+    EXPECT_NE(hermes_res.malformed_tool_calls[0].error.find("invalid JSON"), std::string::npos);
 }

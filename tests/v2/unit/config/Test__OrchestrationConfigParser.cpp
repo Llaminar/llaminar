@@ -105,16 +105,12 @@ private:
     std::vector<char *> argv_;
 };
 
-/** @test The diagnostic accepts only authored routed arithmetic families. */
+/** @test Only the grouped Hopper family requests the extra routed planes. */
 TEST(Test__OrchestrationConfigParser, DeepSeekV4RoutedPrefillArithmeticValues)
 {
     using namespace deepseek4;
-    EXPECT_EQ(parseCountedRoutedArithmetic("exact-q8"), CountedRoutedArithmetic::ExactQ8);
-    EXPECT_EQ(parseCountedRoutedArithmetic("grouped-bf16"), CountedRoutedArithmetic::GroupedBF16);
     EXPECT_TRUE(requiresGroupedRoutedPrefillWorkspace(CountedRoutedArithmetic::GroupedBF16));
     EXPECT_FALSE(requiresGroupedRoutedPrefillWorkspace(CountedRoutedArithmetic::ExactQ8));
-    EXPECT_THROW((void)parseCountedRoutedArithmetic("grouped-fp8"), std::invalid_argument);
-    EXPECT_THROW((void)parseCountedRoutedArithmetic("approximate"), std::invalid_argument);
 }
 
 TEST(Test__OrchestrationConfigParser, DeepSeekV4RoutedPrefillCaptureIdentity)

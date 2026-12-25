@@ -235,6 +235,8 @@ namespace llaminar2
         void setMTPAllPositionVerifierSyncDeferralAll(bool enabled);
         /** @brief Forward hosted main-forward ordering without borrowing a remote vocabulary owner. */
         void setMTPMainDecodeSyncDeferralAll(bool enabled);
+        /** @brief Forward scoped CPU ordinary greedy shadow-argmax policy to every local runner. */
+        void setCPUOrdinaryGreedyShadowArgmaxAll(bool enabled);
         /** @copydoc IInferenceRunner::setSkipLogitsGatherDecode */
         void setSkipLogitsGatherDecodeAll(bool skip);
         /** @copydoc IInferenceRunner::setSkipLogitsGatherPrefill */
@@ -293,6 +295,14 @@ namespace llaminar2
             const PrefixStateSnapshot &checkpoint,
             int32_t token,
             int already_appended_tokens,
+            bool allow_speculative_discard = false,
+            int position_offset_override = -1);
+        /** @copydoc IInferenceRunner::commitMTPShiftedRowsFromCheckpointAndPartialForward */
+        bool commitMTPShiftedRowsFromCheckpointAndPartialForwardAll(
+            const PrefixStateSnapshot &checkpoint,
+            const int32_t *tokens,
+            int token_count,
+            int main_forward_token_count,
             bool allow_speculative_discard = false,
             int position_offset_override = -1);
         /** @copydoc IInferenceRunner::ensureMTPCheckpointTerminalHidden */
@@ -656,6 +666,13 @@ namespace llaminar2
             int already_appended_tokens,
             bool allow_speculative_discard = false,
             int position_offset_override = -1) override;
+        bool commitMTPShiftedRowsFromCheckpointAndPartialForward(
+            const PrefixStateSnapshot &checkpoint,
+            const int32_t *tokens,
+            int token_count,
+            int main_forward_token_count,
+            bool allow_speculative_discard = false,
+            int position_offset_override = -1) override;
         bool ensureMTPCheckpointTerminalHidden() override;
         const float *mtpLogits() const override;
         /**
@@ -728,6 +745,7 @@ namespace llaminar2
         bool restorePrefixTerminalState(
             const PrefixLookupResult &hit) override;
         int sampleGreedyFromMTPLogitsOnDevice() override;
+        float lastMTPDraftConfidenceQ() const override { return last_mtp_draft_confidence_q_; }
         int sampleGreedyFromAllPositionLogitsOnDevice(int row) override;
         PrefixStateSnapshot captureLivePrefixState(int seq_idx = 0) const override;
         PrefixStateSnapshot captureLivePrefixCheckpoint(
@@ -1086,6 +1104,8 @@ namespace llaminar2
         void setMTPAllPositionVerifierSyncDeferralEnabled(bool enabled) override;
         /** @copydoc IInferenceRunner::setMTPMainDecodeSyncDeferralEnabled */
         void setMTPMainDecodeSyncDeferralEnabled(bool enabled) override;
+        /** @copydoc IInferenceRunner::setCPUOrdinaryGreedyShadowArgmaxEnabled */
+        void setCPUOrdinaryGreedyShadowArgmaxEnabled(bool enabled) override;
         /** @copydoc IInferenceRunner::commitMTPInitialShiftedRowFromDeviceOutcome */
         bool commitMTPInitialShiftedRowFromDeviceOutcome(const PrefixStateSnapshot &checkpoint,
             const DeviceSpeculativeOutcomeHandle &outcome,
@@ -1551,6 +1571,7 @@ namespace llaminar2
         bool is_pipeline_tail_ = false;
 
         int last_seq_len_ = 0;   ///< Sequence length from last forward() call (for buffer sizing)
+        float last_mtp_draft_confidence_q_ = 1.0f; ///< Last CPU greedy MTP top-2 margin confidence `q in [0, 1]`
     };
 
 } // namespace llaminar2

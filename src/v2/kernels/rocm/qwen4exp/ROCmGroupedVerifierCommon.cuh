@@ -125,6 +125,7 @@ namespace llaminar2::rocm::grouped_verifier
         int low_rank = 320;
         float hc_eps = 1e-6f;
         bool optional_read_logits_omittable = false;
+        bool two_term_up = true;
     };
 
     /** @brief Compute scratch bytes for barrier + HC prefix + split-K HC_Down partials + mixed Q8 bank. */

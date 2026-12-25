@@ -229,6 +229,14 @@ namespace
         int shared_intermediate = 256;
         const char *sh_dn_fmt = nullptr;
         bool use_bf16_router = false;
+        int hidden = 2560;
+        int low_rank = 320;
+        int num_experts = 512;
+        int top_k = 10;
+        int hc_down_k_partitions = 16;
+        int routed_down_k_partitions = 0; // 0 => kFr / 32
+        const char *hc_up_fmt = "Q8_0";
+        int shared_down_k_partitions = 0; // 0 => kFs / 32
     };
 
     void runRooflineParityCase(const ShardMixCase &tc)
@@ -238,15 +246,16 @@ namespace
         ScopedCUDAStream s;
 
         constexpr int kCap = 16;
-        constexpr int kH = 2560;
-        constexpr int kR = 320;
-        constexpr int kE = 512;
-        constexpr int kTopK = 10;
+        const int kH = tc.hidden;
+        const int kR = tc.low_rank;
+        const int kE = tc.num_experts;
+        const int kTopK = tc.top_k;
         const int kFr = tc.routed_intermediate;
         const int kFs = tc.shared_intermediate;
+        const int kRtDnKp = tc.routed_down_k_partitions > 0 ? tc.routed_down_k_partitions : (kFr / 32);
 
         auto hc_down = prepareQuantMatrix("Q8_0", kR, 4 * kH, tc.seed_base + 1, device, std::string(tc.name) + ".hc_dn");
-        auto hc_up   = prepareQuantMatrix("Q8_0", 4 * kH, kR, tc.seed_base + 2, device, std::string(tc.name) + ".hc_up");
+        auto hc_up   = prepareQuantMatrix(tc.hc_up_fmt, 4 * kH, kR, tc.seed_base + 2, device, std::string(tc.name) + ".hc_up");
         auto sh_g    = prepareQuantMatrix(tc.sh_fmt, kFs, kH, tc.seed_base + 3, device, std::string(tc.name) + ".sh_g");
         auto sh_u    = prepareQuantMatrix(tc.sh_fmt, kFs, kH, tc.seed_base + 4, device, std::string(tc.name) + ".sh_u");
         auto sh_d    = prepareQuantMatrix(tc.sh_dn_fmt ? tc.sh_dn_fmt : tc.sh_fmt, kH, kFs, tc.seed_base + 5, device, std::string(tc.name) + ".sh_d");
@@ -375,7 +384,7 @@ namespace
             inv.trunk_out = d_trunk.ptr;
             inv.hc_norm_gain = d_gain.ptr;
             inv.hc_normalized_out = d_norm.ptr;
-            inv.hc_down = makeVerifierProj(hc_down.desc, d_down.ptr, 16);
+            inv.hc_down = makeVerifierProj(hc_down.desc, d_down.ptr, tc.hc_down_k_partitions);
             inv.hc_activated_down_out = d_act_down.ptr;
             inv.hc_up_weights = hc_up.desc;
             inv.hc_read_logits_out = d_read_logits.ptr;
@@ -388,7 +397,8 @@ namespace
             inv.routing_weights_out = d_r_wts.ptr;
             inv.shared_gate = makeVerifierProj(sh_g.desc, nullptr, 16);
             inv.shared_up   = makeVerifierProj(sh_u.desc, nullptr, 16);
-            inv.shared_down = makeVerifierProj(sh_d.desc, d_sh_out.ptr, kFs / 32);
+            const int sh_dn_kp = tc.shared_down_k_partitions > 0 ? tc.shared_down_k_partitions : (kFs / 32);
+            inv.shared_down = makeVerifierProj(sh_d.desc, d_sh_out.ptr, sh_dn_kp);
             inv.shared_gate_inp = d_sh_gate.ptr;
             inv.shared_output = d_sh_out.ptr;
             inv.direct_gate_descs = d_g_descs.ptr;
@@ -398,7 +408,7 @@ namespace
             inv.routed_gate_up_codebook_mask = gu_mask;
             inv.routed_down_codebook_mask = dn_mask;
             inv.routed_gate_up_k_partitions = 16;
-            inv.routed_down_k_partitions = force_compat ? 1 : (kFr / 32);
+            inv.routed_down_k_partitions = force_compat ? 1 : kRtDnKp;
             inv.route_partials = d_partials.ptr;
             inv.routed_out = d_routed.ptr;
             inv.combined_out = d_combined.ptr;
@@ -419,7 +429,8 @@ namespace
             return inv;
         };
 
-        // 1a. Verify M=1 specialized kernel vs GeneralCompat (bps == 1) on rows 0..3 + 4x repeated replay!
+        // 1a. Verify M=1 specialized kernel vs GeneralCompat (same schedule) on rows 0..3 + 4x repeated replay!
+        if (tc.expected_shard != gv::PrefillHCFFNCodebookShard::GeneralCompat)
         {
             auto inv_m1 = makeInv(1, false);
             const auto adm_m1 = gv::prepareCUDAGroupedVerifierHCFFN(device, inv_m1, tc.seed_base + 100u);
@@ -551,7 +562,7 @@ namespace
             requireCUDA(cudaStreamEndCapture(s.stream, &g_gv.graph), "end GV");
             requireCUDA(cudaGraphInstantiate(&g_gv.exec, g_gv.graph, nullptr, nullptr, 0), "inst GV");
 
-            for (const int live : {16, 1, 4, 8, 16})
+            for (const int live : {16, 2, 1, 4, 8, 16})
             {
                 const std::vector<std::int32_t> lv = {live};
                 d_live_rows.upload(lv, s.stream);
@@ -617,6 +628,42 @@ TEST(Test__CUDAGroupedVerifierHCFFNRooflineReplay, AllLargeQuantAndQ40AndIQ2Shar
         {"ShardIQ2_IQ2XS_Q20_Fr320",         "IQ2_XS",  "Q2_0",   "Q8_0", gv::PrefillHCFFNCodebookShard::ShardIQ2,  false, 73300u, 320, 320, "Q8_0", false},
         {"ShardIQc_IQ2S_Q20_Fr320_BF16",     "IQ2_S",   "Q2_0",   "Q8_0", gv::PrefillHCFFNCodebookShard::ShardIQc,  false, 73400u, 320, 320, "Q8_0", true},
         {"ShardIQc_LocalMask50_Fr320",       "IQ2_S",   "Q2_0",   "Q8_0", gv::PrefillHCFFNCodebookShard::ShardIQc,  true,  73500u, 320, 320, "Q8_0", false},
+    };
+    for (const auto &tc : cases)
+        runRooflineParityCase(tc);
+}
+
+TEST(Test__CUDAGroupedVerifierHCFFNRooflineReplay, Qwen4_35B_TP2_And_SingleGPU_Dual64_ZeroUlpReplay)
+{
+    const std::vector<ShardMixCase> cases = {
+        {"Qwen4_35B_TP2_ShardQ45a_Q4K_Q5K_Q80", "Q4_K", "Q5_K", "Q8_0",
+         gv::PrefillHCFFNCodebookShard::ShardQ45a, false, 74100u, 256, 256, "Q8_0", false, 2048, 256, 256, 8, 52, 8},
+        {"Qwen4_35B_TP2_ShardQ45b_Q80_Q80_Q80", "Q8_0", "Q8_0", "Q8_0",
+         gv::PrefillHCFFNCodebookShard::ShardQ45b, false, 74200u, 256, 256, "Q8_0", false, 2048, 256, 256, 8, 52, 8},
+        {"Qwen4_35B_TP2_ShardQ45a_BF16Rtr", "Q4_K", "Q5_K", "Q8_0",
+         gv::PrefillHCFFNCodebookShard::ShardQ45a, false, 74300u, 256, 256, "Q8_0", true, 2048, 256, 256, 8, 52, 8},
+        {"Qwen4_35B_1xGPU_Dual64_IQ4XS_IQ4NL_kb12", "IQ4_XS", "IQ4_NL", "Q6_K",
+         gv::PrefillHCFFNCodebookShard::GeneralCompat, false, 74400u, 512, 512, "Q6_K", false, 2048, 256, 256, 8, 52, 12},
+        {"Qwen4_35B_TP2_ShardQ3X_IQ4XS_Q4K_bps1", "IQ4_XS", "Q4_K", "Q8_0",
+         gv::PrefillHCFFNCodebookShard::ShardQ3X, false, 74500u, 256, 256, "Q8_0", false, 2048, 256, 256, 8, 52, 8},
+        {"Qwen4_35B_TP2_ShardQ3X_IQ4XS_Q4K_LocalMask50", "IQ4_XS", "Q4_K", "Q8_0",
+         gv::PrefillHCFFNCodebookShard::ShardQ3X, true, 74600u, 256, 256, "Q8_0", false, 2048, 256, 256, 8, 52, 8},
+        {"Qwen4_35B_TP2_ShardQ6_Q6K_Q6K_Q80", "Q6_K", "Q6_K", "Q8_0",
+         gv::PrefillHCFFNCodebookShard::ShardQ6, false, 74700u, 256, 256, "Q8_0", false, 2048, 256, 256, 8, 52, 8},
+        {"Qwen4_35B_TP2_ShardQ6_Q4K_Q6K_Q80", "Q4_K", "Q6_K", "Q8_0",
+         gv::PrefillHCFFNCodebookShard::ShardQ6, false, 74800u, 256, 256, "Q8_0", false, 2048, 256, 256, 8, 52, 8},
+        {"Qwen4_35B_TP2_ShardQ6_Q5K_Q6K_Q80", "Q5_K", "Q6_K", "Q8_0",
+         gv::PrefillHCFFNCodebookShard::ShardQ6, false, 74900u, 256, 256, "Q8_0", false, 2048, 256, 256, 8, 52, 8},
+        {"Qwen4_35B_1xGPU_ShardQ3X_IQ3S_Q4K_shBps2", "IQ3_S", "Q4_K", "Q8_0",
+         gv::PrefillHCFFNCodebookShard::ShardQ3X, false, 75000u, 512, 512, "Q8_0", false, 2048, 256, 256, 8, 52, 16, "Q8_0", 8},
+        {"Qwen4_35B_1xGPU_ShardQ3X_IQ4XS_Q4K_shBps2", "IQ4_XS", "Q4_K", "Q8_0",
+         gv::PrefillHCFFNCodebookShard::ShardQ3X, false, 75100u, 512, 512, "Q8_0", false, 2048, 256, 256, 8, 52, 16, "Q8_0", 8},
+        {"Qwen4_35B_1xGPU_ShardIQ3S_IQ3XXS_IQ3S_Q6K", "IQ3_XXS", "IQ3_S", "Q6_K",
+         gv::PrefillHCFFNCodebookShard::ShardIQ3S, false, 75200u, 512, 512, "Q6_K", false, 2048, 256, 256, 8, 52, 16, "Q6_K", 8},
+        {"Qwen4_35B_1xGPU_ShardIQ3S_IQ3S_IQ4XS_Q6K", "IQ3_S", "IQ4_XS", "Q6_K",
+         gv::PrefillHCFFNCodebookShard::ShardIQ3S, false, 75300u, 512, 512, "Q6_K", false, 2048, 256, 256, 8, 52, 16, "Q6_K", 8},
+        {"Qwen4_35B_1xGPU_ShardIQ3S_IQ4XS_Q4K_Q6K", "IQ4_XS", "Q4_K", "Q6_K",
+         gv::PrefillHCFFNCodebookShard::ShardIQ3S, false, 75400u, 512, 512, "Q6_K", false, 2048, 256, 256, 8, 52, 16, "Q6_K", 8},
     };
     for (const auto &tc : cases)
         runRooflineParityCase(tc);

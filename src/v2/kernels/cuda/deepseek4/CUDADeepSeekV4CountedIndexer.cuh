@@ -70,6 +70,15 @@ struct TileLayout
     }
 };
 static_assert(sizeof(TileLayout) == 3 * sizeof(unsigned));
+
+/** @brief Grid-constant shortlist operands for device-linked pre-sums. Only
+ * MXFP4 roles consume the tile and first competitive position. */
+struct JoinedScoreWork
+{
+    IndexerTopKArgs indexer;
+    TileLayout tile;
+    unsigned firstCompetitivePosition;
+};
 inline constexpr TileLayout kReleaseTile{kFixedScoreGeometry.tileRows, kFixedScoreGeometry.tileWarps,
     kFixedScoreGeometry.queryRowWords};
 static_assert(kReleaseTile.sharedBytes(64, PackedIndexerKeyFormat{128}) == 188992);
@@ -92,6 +101,17 @@ inline TileLayout quote(const IndexerTopKArgs &args, std::size_t limit, unsigned
             if (tile.sharedBytes(static_cast<unsigned>(heads), args.format) <= limit) return tile;
         }
     throw std::invalid_argument("DeepSeek-V4 rows-major scorer cannot admit one row and one key warp");
+}
+
+/** @brief A joined scorer must use all eight resident warps. Only the number
+ * of complete query rows may shrink to fit the shared projection slab. */
+inline TileLayout quoteJoined(const IndexerTopKArgs &args, std::size_t limit)
+{
+    auto tile = quote(args, limit, original::kThreads);
+    tile.warps = original::kWarps;
+    while (tile.rows && tile.sharedBytes(args.heads, args.format) > limit) tile.rows /= 2u;
+    if (!tile.rows) throw std::invalid_argument("DeepSeek-V4 pre-sum cannot admit a complete score tile");
+    return tile;
 }
 
 /** @brief Original query/position row and compact score row remain distinct. */

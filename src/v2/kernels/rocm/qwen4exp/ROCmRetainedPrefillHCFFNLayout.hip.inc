@@ -438,7 +438,8 @@ namespace
     __host__ __device__ __forceinline__ ScratchLayout computeScratchLayout(
         int row_cap, int hidden, int low_rank, int num_experts, int top_k,
         int routed_inter, int shared_inter,
-        bool include_routed_fp32_gate_up = true) noexcept
+        bool include_routed_fp32_gate_up = true,
+        bool floating_routed = false) noexcept
     {
         ScratchLayout L{};
         const std::size_t M = static_cast<std::size_t>(row_cap > 0 ? row_cap : 1);
@@ -491,11 +492,11 @@ namespace
         const std::size_t max_rt_sk_rows = routerSplitKReservedRows(row_cap);
         L.router_partials_off = b1; b1 += align64(max_rt_sk_rows * E * sizeof(float));
 
-        // Sub-overlay B2: Routed Gate/Up + SwiGLU-Q8
+        // Sub-overlay B2: Routed Gate/Up + SwiGLU-Q8 (or FP32 SwiGLU for floating routed experts)
         // GFX9 fuses SwiGLU+Q8 in Phase 6 and never writes FP32 gate/up scratch (-26.21 MB @ TP1 C=512).
         std::size_t b2 = sub_b_base;
         L.routed_gate_out_off = b2;
-        if (include_routed_fp32_gate_up) b2 += align64(max_slots * Fr * sizeof(float));
+        if (include_routed_fp32_gate_up || floating_routed) b2 += align64(max_slots * Fr * sizeof(float));
         L.routed_up_out_off = b2;
         if (include_routed_fp32_gate_up) b2 += align64(max_slots * Fr * sizeof(float));
         L.routed_act_q8_off = b2; b2 += align64(max_slots * Fr);

@@ -14,6 +14,8 @@
  */
 
 #include "GlobalTPContext.h"
+#include "backends/ShmemSpinBackend.h"
+#include "models/qwen4exp/Qwen4ExpSequenceParallelHCPolicy.h"
 #include "CollectiveTimeoutPolicy.h"
 #include "DeviceGroup.h"
 #include "backends/ShmemSpinBackend.h"
@@ -904,6 +906,74 @@ namespace llaminar2
         if (send_count == 0)
             return true;
         return backend_->allgather(send_data, recv_data, send_count, CollectiveDataType::FLOAT32);
+    }
+
+    bool GlobalTPContext::hasFastInTeamShmemAllgather() const noexcept
+    {
+        return !isAbortRequested() &&
+               scope() == TPScope::NODE_LOCAL &&
+               domain_size_ >= 2 &&
+               my_rank_in_domain_ >= 0 &&
+               my_rank_in_domain_ < domain_size_ &&
+               dynamic_cast<const ShmemSpinBackend *>(backend_.get()) != nullptr;
+    }
+
+    bool GlobalTPContext::reduceScatterRowSliceFloats(float *full_buffer, int total_rows, int row_width)
+    {
+        if (isAbortRequested())
+            return false;
+        if (!backend_ || total_rows <= 0 || row_width <= 0 || !full_buffer)
+            return false;
+        if (domain_size_ <= 1)
+            return true;
+        if (auto *shmem = dynamic_cast<ShmemSpinBackend *>(backend_.get()))
+        {
+            return shmem->reduceScatterRowSliceFloats(full_buffer, total_rows, row_width);
+        }
+        // Fallback for non-ShmemSpin global backends: full FP32 allreduce leaves every slice exact.
+        return backend_->allreduce(
+            full_buffer,
+            static_cast<size_t>(total_rows) * static_cast<size_t>(row_width),
+            CollectiveDataType::FLOAT32,
+            CollectiveOp::ALLREDUCE_SUM);
+    }
+
+    bool GlobalTPContext::allgatherRowSlicesFloats(float *full_buffer, int total_rows, int row_width)
+    {
+        if (isAbortRequested())
+            return false;
+        if (!backend_ || total_rows <= 0 || row_width <= 0 || !full_buffer)
+            return false;
+        if (domain_size_ <= 1)
+            return true;
+        std::vector<int> counts(static_cast<size_t>(domain_size_), 0);
+        std::vector<int> displs(static_cast<size_t>(domain_size_), 0);
+        for (int r = 0; r < domain_size_; ++r)
+        {
+            const auto sl = computeQwen4ExpSPRowSlice(total_rows, r, domain_size_);
+            counts[static_cast<size_t>(r)] = sl.row_count * row_width;
+            displs[static_cast<size_t>(r)] = sl.row_start * row_width;
+        }
+        const auto my_sl = computeQwen4ExpSPRowSlice(total_rows, my_rank_in_domain_, domain_size_);
+        const float *send_ptr = full_buffer + static_cast<size_t>(my_sl.row_start) * static_cast<size_t>(row_width);
+        return backend_->allgatherv(
+            send_ptr,
+            static_cast<size_t>(my_sl.row_count) * static_cast<size_t>(row_width),
+            full_buffer,
+            counts,
+            displs,
+            CollectiveDataType::FLOAT32);
+    }
+
+    bool GlobalTPContext::broadcastFloats(float *data, size_t count, int root_rank)
+    {
+        if (isAbortRequested())
+            return false;
+        if (!backend_ || (count > 0 && !data) || root_rank < 0 || root_rank >= domain_size_)
+            return false;
+        if (count == 0 || domain_size_ <= 1)
+            return true;
+        return backend_->broadcast(data, count, CollectiveDataType::FLOAT32, root_rank);
     }
 
     void GlobalTPContext::requestAbort()

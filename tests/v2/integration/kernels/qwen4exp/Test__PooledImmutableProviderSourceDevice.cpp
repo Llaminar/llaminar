@@ -139,9 +139,11 @@ void providerAllFormatsReplay(DeviceId device, bool productionPLE, unsigned slot
     std::cout<<"POOLED_PROVIDER_FORMAT_INVENTORY supported="<<supported<<" unsupported="<<unsupported<<" source_only_and_positive_owner=1 capture_reset_empty_tail=1\n";
 }
 /** @brief Execute the model builder's exact INT64/token-count lookup helper through retained native capture. */
-void productionPLELookupReplay(DeviceId device){
-    if(!hasCPUBackend())initCPUBackend(-1);std::vector<ProviderReplaySpec> specs;
-    for(auto slots:{0u,4u})specs.push_back({std::make_shared<ProviderFile>(),64,slots,slots?2u:0u,n::OriginalIdWidth::UInt64,true});
+void productionPLELookupReplay(DeviceId device, unsigned slots){
+    if(!hasCPUBackend())initCPUBackend(-1);
+    std::vector<ProviderReplaySpec> specs{
+        {std::make_shared<ProviderFile>(),64,slots,slots?2u:0u,n::OriginalIdWidth::UInt64,true}
+    };
     ProviderReplayPrograms programs(specs);programs.prepare(device);
     for(std::size_t i=0;i<specs.size();++i)programs.run(i,[&](ProviderReplay& replay){auto& file=replay.file;
         const auto signature=replay.boundary->captureIdentity();
@@ -214,15 +216,15 @@ void pooledACKReadyCancellation(DeviceId device, ProviderACKReadyCase mode){
  * @brief Replay original cold declarations, exact arena materialization and strict post-capture root seals.
  * @param device Explicit CUDA or ROCm participant; no backend substitution is admitted.
  * @param slots Admitted owner cache slot capacity (0 or 4).
- * @param highEnvelope False runs {16, 64}; true runs {256, 1024}, bounding each process to <= 2 specs (<= 8 GiB).
+ * @param maximum Single row-envelope capacity ({16, 64, 256, 1024}), bounding each process to 1 spec (<= 4 GiB).
  * @note C0 and positive cache ownership share the real RAM/SSD provider. Full,
  * partial, empty and repeated request resets reuse the same retained graph.
  */
-void productionColdArenaSealReplay(DeviceId device, unsigned slots, bool highEnvelope){
-    if(!hasCPUBackend())initCPUBackend(-1);std::vector<ProviderReplaySpec> specs;
-    const std::array<unsigned, 2> maxima = highEnvelope ? std::array<unsigned, 2>{256u, 1024u}
-                                                        : std::array<unsigned, 2>{16u, 64u};
-    for(auto maximum:maxima)specs.push_back({std::make_shared<ProviderFile>(),maximum,slots,slots?2u:0u,n::OriginalIdWidth::UInt64,true,OwnerAdmission::Original,ACKInterleaving::None,ActivationPreparation::ColdGraph});
+void productionColdArenaSealReplay(DeviceId device, unsigned slots, unsigned maximum){
+    if(!hasCPUBackend())initCPUBackend(-1);
+    std::vector<ProviderReplaySpec> specs{
+        {std::make_shared<ProviderFile>(),maximum,slots,slots?2u:0u,n::OriginalIdWidth::UInt64,true,OwnerAdmission::Original,ACKInterleaving::None,ActivationPreparation::ColdGraph}
+    };
     ProviderReplayPrograms programs(specs);programs.prepare(device);
     for(std::size_t i=0;i<specs.size();++i)programs.run(i,[&](ProviderReplay& replay){const auto maximum=replay.maximum;
         std::vector<std::uint64_t> large(maximum,ProviderFile::High),small(16,700);
@@ -249,9 +251,11 @@ void productionColdArenaSealReplay(DeviceId device, unsigned slots, bool highEnv
     });programs.retire();
 }
 /** @brief Reject actual foreign equal-sized owner leases before source roots publish. */
-void productionSourceAuthorityRejection(DeviceId device){
-    if(!hasCPUBackend())initCPUBackend(-1);std::vector<ProviderReplaySpec> specs;
-    for(auto slots:{0u,4u})specs.push_back({std::make_shared<ProviderFile>(),64,slots,slots?2u:0u,n::OriginalIdWidth::UInt64,true,OwnerAdmission::RejectForeignAuthority});
+void productionSourceAuthorityRejection(DeviceId device, unsigned slots){
+    if(!hasCPUBackend())initCPUBackend(-1);
+    std::vector<ProviderReplaySpec> specs{
+        {std::make_shared<ProviderFile>(),64,slots,slots?2u:0u,n::OriginalIdWidth::UInt64,true,OwnerAdmission::RejectForeignAuthority}
+    };
     ProviderReplayPrograms programs(specs);programs.prepare(device);
     for(std::size_t i=0;i<specs.size();++i)programs.run(i,[](ProviderReplay&){});programs.retire();
 }
@@ -298,14 +302,14 @@ INSTANTIATE_TEST_SUITE_P(ACKCase, ProviderACKReadyCancellation,
         return std::string("Unknown");
     });
 
-/** @brief Cold arena sealing retains each row envelope pair (<= 2 specs, <= 8 GiB) for one cache capacity. */
-class ProviderColdArenaSeal : public ::testing::TestWithParam<std::tuple<unsigned, bool>> {};
+/** @brief Cold arena sealing retains each row envelope (1 spec, <= 4 GiB) for one cache capacity. */
+class ProviderColdArenaSeal : public ::testing::TestWithParam<std::tuple<unsigned, unsigned>> {};
 INSTANTIATE_TEST_SUITE_P(Capacity, ProviderColdArenaSeal,
-    ::testing::Combine(::testing::Values(0u, 4u), ::testing::Values(false, true)),
+    ::testing::Combine(::testing::Values(0u, 4u), ::testing::Values(16u, 64u, 256u, 1024u)),
     [](const ::testing::TestParamInfo<ProviderColdArenaSeal::ParamType>& info) {
         const auto slots = std::get<0>(info.param);
-        const auto highEnvelope = std::get<1>(info.param);
-        return std::string(slots == 0u ? "C0" : "Positive") + (highEnvelope ? "High" : "Low");
+        const auto maximum = std::get<1>(info.param);
+        return std::string(slots == 0u ? "C0Max" : "PositiveMax") + std::to_string(maximum);
     });
 #ifdef HAVE_CUDA
 TEST_P(ProviderFormatReplay, CUDACapturedRealProviderAllFormatsReplay) {
@@ -314,17 +318,17 @@ TEST_P(ProviderFormatReplay, CUDACapturedRealProviderAllFormatsReplay) {
 }
 TEST_P(ProviderCapacityReplay, CUDACapturedRealProviderFailureReplay){providerFailureReplay(DeviceId::cuda(0), GetParam());}
 TEST_P(ProviderCapacityReplay, CUDACapturedRealProviderResetReplay){providerReplay(DeviceId::cuda(0), GetParam());}
-TEST(PooledImmutableProviderSourceDevice,CUDAProductionPLEInt64RepeatedTokenReplay){productionPLELookupReplay(DeviceId::cuda(0));}
+TEST_P(ProviderCapacityReplay, CUDAProductionPLEInt64RepeatedTokenReplay){productionPLELookupReplay(DeviceId::cuda(0), GetParam());}
 TEST_P(ProviderFormatReplay, CUDAProductionPLEAllFormatsReplay) {
     const auto [slots, group] = GetParam();
     providerAllFormatsReplay(DeviceId::cuda(0), true, slots, PooledFormatReplayGroup(group));
 }
 TEST_P(ProviderACKReadyCancellation, CUDAACKReadyCancellationReplay){pooledACKReadyCancellation(DeviceId::cuda(0), GetParam());}
 TEST_P(ProviderColdArenaSeal, CUDAProductionColdArenaSealReplay) {
-    const auto [slots, highEnvelope] = GetParam();
-    productionColdArenaSealReplay(DeviceId::cuda(0), slots, highEnvelope);
+    const auto [slots, maximum] = GetParam();
+    productionColdArenaSealReplay(DeviceId::cuda(0), slots, maximum);
 }
-TEST(PooledImmutableProviderSourceDevice,CUDAProductionSourceAuthorityRejection){productionSourceAuthorityRejection(DeviceId::cuda(0));}
+TEST_P(ProviderCapacityReplay, CUDAProductionSourceAuthorityRejection){productionSourceAuthorityRejection(DeviceId::cuda(0), GetParam());}
 #endif
 #ifdef HAVE_ROCM
 TEST_P(ProviderFormatReplay, ROCmCapturedRealProviderAllFormatsReplay) {
@@ -333,17 +337,17 @@ TEST_P(ProviderFormatReplay, ROCmCapturedRealProviderAllFormatsReplay) {
 }
 TEST_P(ProviderCapacityReplay, ROCmCapturedRealProviderFailureReplay){providerFailureReplay(DeviceId::rocm(0), GetParam());}
 TEST_P(ProviderCapacityReplay, ROCmCapturedRealProviderResetReplay){providerReplay(DeviceId::rocm(0), GetParam());}
-TEST(PooledImmutableProviderSourceDevice,ROCmProductionPLEInt64RepeatedTokenReplay){productionPLELookupReplay(DeviceId::rocm(0));}
+TEST_P(ProviderCapacityReplay, ROCmProductionPLEInt64RepeatedTokenReplay){productionPLELookupReplay(DeviceId::rocm(0), GetParam());}
 TEST_P(ProviderFormatReplay, ROCmProductionPLEAllFormatsReplay) {
     const auto [slots, group] = GetParam();
     providerAllFormatsReplay(DeviceId::rocm(0), true, slots, PooledFormatReplayGroup(group));
 }
 TEST_P(ProviderACKReadyCancellation, ROCmACKReadyCancellationReplay){pooledACKReadyCancellation(DeviceId::rocm(0), GetParam());}
 TEST_P(ProviderColdArenaSeal, ROCmProductionColdArenaSealReplay) {
-    const auto [slots, highEnvelope] = GetParam();
-    productionColdArenaSealReplay(DeviceId::rocm(0), slots, highEnvelope);
+    const auto [slots, maximum] = GetParam();
+    productionColdArenaSealReplay(DeviceId::rocm(0), slots, maximum);
 }
-TEST(PooledImmutableProviderSourceDevice,ROCmProductionSourceAuthorityRejection){productionSourceAuthorityRejection(DeviceId::rocm(0));}
+TEST_P(ProviderCapacityReplay, ROCmProductionSourceAuthorityRejection){productionSourceAuthorityRejection(DeviceId::rocm(0), GetParam());}
 #endif
 #ifdef HAVE_CUDA
 /** @test Explicit observed NoPeer mode reuses production capture, live-byte and reset oracles. */

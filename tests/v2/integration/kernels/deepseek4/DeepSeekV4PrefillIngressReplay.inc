@@ -210,13 +210,18 @@ template<bool ExactQueryA> void DeepSeekV4CUDAKernels::replayResidentPrefillIngr
                 positiveRope, a.pooled.data + 16}, kv, score};
         };
         backend::PrefillIngressBinding binding{live, inv};
+        // DSpark observes the streams that the preceding FFN completes: the last `kept` active rows, also when the chunk ends inside a row tile.
+        constexpr int kept = 5, tapeLayers = 2, tapeOrdinal = 1;
+        constexpr float untaped = -3.5e9f;
+        DeviceBuffer<float> tape(static_cast<std::size_t>(kept) * tapeLayers * hidden);
         // Replay the device-only counted policy (the graph owner's selection for non-hosted forwards).
         binding.queryArithmetic = ::llaminar2::deepseek4::PrefillQueryArithmetic::CountedHopperFixedKDouble;
         if (prior)
         {
-            binding.priorFFN = HCWriteArgs{row, hc, hidden, reducedFFN.data, ptr(Post), ptr(Comb), trunk.data, trunk.data};
+            binding.priorFFN = backend::IngressFFN{{row, hc, hidden, reducedFFN.data, ptr(Post), ptr(Comb), trunk.data, trunk.data}};
+            binding.priorTape = backend::DSparkHCTape{{tape.data, tape.count}, kept, tapeLayers, tapeOrdinal};
             auto foreignPrior = binding;
-            foreignPrior.priorFFN->extent.liveRows = count.data;
+            foreignPrior.priorFFN->write.extent.liveRows = count.data;
             EXPECT_THROW(backend::PrefillIngressProgram::prepare(device, foreignPrior, 9u), std::invalid_argument);
         }
         std::optional<CompactArchive> compressedReference, indexerReference;
@@ -353,7 +358,7 @@ template<bool ExactQueryA> void DeepSeekV4CUDAKernels::replayResidentPrefillIngr
                 oracle.rawFinish.extent = fixed;
                 if (binding.priorFFN)
                 {
-                    auto hc = *binding.priorFFN;
+                    auto hc = binding.priorFFN->write;
                     hc.extent = fixed;
                     gpu_->hcWrite(hc, stream_);
                 }
@@ -493,8 +498,30 @@ template<bool ExactQueryA> void DeepSeekV4CUDAKernels::replayResidentPrefillIngr
             if constexpr (!ExactQueryA) resetArchives(compressed, indexer);
             upload(trunk, record);
             upload(count, std::vector<std::int32_t>{guard, rows, guard});
+            upload(tape, std::vector<float>(tape.count, untaped));
             ASSERT_TRUE(candidate.launch());
             const auto actualTrunk = download(trunk);
+            if (prior)
+            {
+                const auto taped = download(tape);
+                const int retained = std::min(rows, kept), skip = rows - retained;
+                std::size_t wrong = 0;
+                for (int slot = 0; slot < kept; ++slot)
+                    for (int layer = 0; layer < tapeLayers; ++layer)
+                        for (int column = 0; column < hidden; ++column)
+                        {
+                            float expected = untaped;
+                            if (slot < retained && layer == tapeOrdinal)
+                            {
+                                const float *lanes = actualTrunk.data() + static_cast<std::size_t>(skip + slot) * hc * hidden + column;
+                                volatile float sum = lanes[0];
+                                for (int lane = 1; lane < hc; ++lane) sum = sum + lanes[static_cast<std::size_t>(lane) * hidden];
+                                expected = sum / static_cast<float>(hc);
+                            }
+                            wrong += qat::bitsOf(taped[(static_cast<std::size_t>(slot) * tapeLayers + layer) * hidden + column]) != qat::bitsOf(expected);
+                        }
+                EXPECT_EQ(wrong, 0u) << "the tape holds the lane mean of the last " << retained << " active rows and nothing else";
+            }
             EXPECT_EQ(std::memcmp(actualTrunk.data(), trunkOracle.data(), actualTrunk.size() * sizeof(float)), 0);
             EXPECT_EQ(download(count), (std::vector<std::int32_t>{guard, rows, guard}));
             EXPECT_EQ(download(positions), replayPosition);

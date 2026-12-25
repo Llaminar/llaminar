@@ -906,6 +906,9 @@ namespace llaminar2
         /** Optional shard-local argmax reduction for greedy penalty-free ordinary GPU TP decode. */
         std::optional<OrdinaryCompactShardArgmaxBinding> ordinary_compact_shard_argmax;
 
+        /** Optional Track 70 exact 0-ULP Q4_0 shadow-screened greedy argmax for penalty-free ordinary CPU M=1 decode. */
+        bool cpu_ordinary_greedy_shadow_argmax = false;
+
         /**
          * @brief Omit the tail's forward-start Kind::NextToken send when its sampler publishes it early.
          *

@@ -460,6 +460,9 @@ namespace llaminar2
         server.new_task_queue = [workers] {
             return std::make_unique<httplib::ThreadPool>(workers).release();
         };
+        // Set this before bind so accepted sockets inherit it. A small SSE
+        // delta must not wait for a delayed ACK of an earlier chunk.
+        server.set_tcp_nodelay(true);
         // A completed connection releases HTTP ownership. Inference thread
         // locality belongs solely to the executor, never a rotating web worker.
         server.set_keep_alive_max_count(1);

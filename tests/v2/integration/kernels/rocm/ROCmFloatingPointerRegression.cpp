@@ -132,6 +132,9 @@ void inspect(Captured &graph,std::vector<unsigned> expectedZ,int expectedPublica
     if (is_tiled_fp32) {
      const std::string tiledRowArg=", "+rowType+", false>";
      ASSERT_NE(readable.find(tiledRowArg),std::string::npos)<<readable<<" expected "<<tiledRowArg;
+    } else if (is_k2560_slc_fp16) {
+     const std::string slcRowArg=", "+rowType+", 2560>";
+     ASSERT_NE(readable.find(slcRowArg),std::string::npos)<<readable<<" expected "<<slcRowArg;
     } else if (is_n1_multirow_fp32) {
      const std::string rowSuffix=", "+rowType+">";
      ASSERT_NE(readable.find(rowSuffix),std::string::npos)<<readable<<" expected "<<rowSuffix;

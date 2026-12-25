@@ -161,12 +161,16 @@ namespace llaminar2
 
     PlanningCommunicationSamplePlan PlanningCommunicationSamplePlan::resolve(const ClusterInventory &inventory,
         const AutomaticOrchestrationRequest &request, int width, int rows,
-        std::span<const PlanningAllreducePrecision> precisions, RoutedExpertComputePolicy routed_compute_policy, PlanningLocalTPMeasurementMode mode)
+        std::span<const PlanningAllreducePrecision> precisions, RoutedExpertComputePolicy routed_compute_policy,
+        PlanningLocalTPMeasurementMode mode, PlanningHostTableScope host_table_scope)
     {
         require(width > 0 && rows > 0 && size_t(width) <= size_t(INT_MAX) / sizeof(float) / size_t(rows),
             "activation payload must be positive and MPI-representable");
         require(mode == PlanningLocalTPMeasurementMode::NativeCollective || mode == PlanningLocalTPMeasurementMode::PhysicalPeersOnly,
             "unknown native versus physical measurement policy");
+        require(host_table_scope == PlanningHostTableScope::None ||
+                host_table_scope == PlanningHostTableScope::RankLocalImmutableTable,
+            "unknown host table scope policy");
         std::set<PlanningAllreducePrecision> unique;
         for (const auto precision : precisions)
             require((precision == PlanningAllreducePrecision::FP32 || precision == PlanningAllreducePrecision::FP16) &&
@@ -189,98 +193,109 @@ namespace llaminar2
         (void)PlanningKernelServiceCatalog::observers(inventory, request);
         PlanningCommunicationSamplePlan result;
         result.routed_compute_policy_ = routed_compute_policy;
+        result.host_table_scope_ = host_table_scope;
         for (const auto &rank : inventory.ranks) result.rank_nodes_.push_back(rank.node_id);
-        if (!request.allows(OrchestrationStrategy::TensorParallel) &&
-            !request.allows(OrchestrationStrategy::PipelineParallel) &&
-            !request.allows(OrchestrationStrategy::ExpertOverlay)) return result;
+        const bool multi_participant_strategy =
+            request.allows(OrchestrationStrategy::TensorParallel) ||
+            request.allows(OrchestrationStrategy::PipelineParallel) ||
+            request.allows(OrchestrationStrategy::ExpertOverlay);
+        const bool needs_rank_local_host_table_scope =
+            host_table_scope == PlanningHostTableScope::RankLocalImmutableTable;
+        if (!multi_participant_strategy && !needs_rank_local_host_table_scope)
+            return result;
 
-        using Key = std::tuple<int, int, DeviceType, std::vector<std::string>>;
-        /** @brief A NUMA-local executable group and deterministic eligible process owner. */
-        struct Group
-        {
-            int rank, affinity;
-            std::vector<DeviceId> devices;
-            std::vector<std::string> uuids;
-        };
-        std::map<Key, Group> groups;
-        std::vector<int> participants;
-        for (const auto &rank : inventory.ranks)
-        {
-            bool compute = request.allows(DeviceType::CPU) && rank.cpu.memory_bytes > 0 && rank.cpu_cores > 0;
-            for (const auto backend : {DeviceType::CUDA, DeviceType::ROCm})
-            {
-                if (!request.allows(backend)) continue;
-                std::vector<const DeviceInfo *> devices;
-                for (const auto &gpu : rank.gpus)
-                    if (gpu.type == backend && rankOwnsGPUDevice(rank, gpu)) devices.push_back(&gpu);
-                compute |= !devices.empty();
-                if (devices.size() < 2) continue;
-                // Match the candidate compiler's ordinal order. Sorting the
-                // actual communicator by UUID would measure another ring and
-                // miss the production coordinator pool on subsequent serving.
-                // Only the deduplication key uses the unordered physical set.
-                // Original observers remain distinct: alternate eligible MPI
-                // owners cannot borrow another process's native pair timings.
-                std::sort(devices.begin(), devices.end(), [](const auto *a, const auto *b) {
-                    return a->local_device_id < b->local_device_id;
-                });
-                Group group{rank.rank, 0, {}, {}};
-                for (const auto *gpu : devices)
-                {
-                    group.uuids.push_back(gpu->uuid);
-                    group.devices.emplace_back(backend, gpu->local_device_id);
-                    group.affinity += gpu->numa_node >= 0 && gpu->numa_node == rank.cpu.numa_node;
-                }
-                auto uuids = group.uuids;
-                std::sort(uuids.begin(), uuids.end());
-                require(std::adjacent_find(uuids.begin(), uuids.end()) == uuids.end(),
-                    "one native group cannot contain a physical GPU twice");
-                const Key key{rank.rank, rank.node_id, backend, std::move(uuids)};
-                const auto previous = groups.find(key);
-                if (previous == groups.end()) groups.emplace(key, std::move(group));
-                else if (group.affinity > previous->second.affinity) previous->second = std::move(group);
-            }
-            if (compute) participants.push_back(rank.rank);
-        }
-        for (const auto &[key, group] : groups)
-        {
-            const auto &[observer, node, backend, uuids] = key;
-            const bool covered = std::any_of(groups.begin(), groups.end(), [&](const auto &other) {
-                const auto &[other_observer, other_node, other_backend, other_uuids] = other.first;
-                return observer == other_observer && node == other_node && backend == other_backend && uuids.size() < other_uuids.size() &&
-                    std::includes(other_uuids.begin(), other_uuids.end(), uuids.begin(), uuids.end());
-            });
-            if (covered) continue;
-            bool first_precision = true;
-            for (const auto precision : unique)
-            {
-                if (mode == PlanningLocalTPMeasurementMode::PhysicalPeersOnly && !first_precision) continue;
-                result.native_.push_back({group.rank, node, group.uuids,
-                    PlanningLocalTPRequest(group.devices, width, rows, precision),
-                    first_precision ? PlanningPairSampling::Enabled : PlanningPairSampling::Disabled,
-                    planningDirectedPeerCopyAccess(inventory.ranks.at(group.rank), group.devices), mode});
-                first_precision = false;
-            }
-        }
-        // Each sample is a completed round trip. Changing one payload at a
-        // time separates outbound and return service without inventing a
-        // symmetric half-RTT or inferring physical locality from timings.
         const size_t payload = size_t(width) * rows * sizeof(float);
-        for (const int from : participants)
-            for (const int to : participants)
-                if (from != to)
+        if (multi_participant_strategy)
+        {
+            using Key = std::tuple<int, int, DeviceType, std::vector<std::string>>;
+            /** @brief A NUMA-local executable group and deterministic eligible process owner. */
+            struct Group
+            {
+                int rank, affinity;
+                std::vector<DeviceId> devices;
+                std::vector<std::string> uuids;
+            };
+            std::map<Key, Group> groups;
+            std::vector<int> participants;
+            for (const auto &rank : inventory.ranks)
+            {
+                bool compute = request.allows(DeviceType::CPU) && rank.cpu.memory_bytes > 0 && rank.cpu_cores > 0;
+                for (const auto backend : {DeviceType::CUDA, DeviceType::ROCm})
                 {
-                    result.mpi_.push_back({from, to, 1, 1});
-                    result.mpi_.push_back({from, to, payload, 1});
-                    result.mpi_.push_back({from, to, 1, payload});
+                    if (!request.allows(backend)) continue;
+                    std::vector<const DeviceInfo *> devices;
+                    for (const auto &gpu : rank.gpus)
+                        if (gpu.type == backend && rankOwnsGPUDevice(rank, gpu)) devices.push_back(&gpu);
+                    compute |= !devices.empty();
+                    if (devices.size() < 2) continue;
+                    // Match the candidate compiler's ordinal order. Sorting the
+                    // actual communicator by UUID would measure another ring and
+                    // miss the production coordinator pool on subsequent serving.
+                    // Only the deduplication key uses the unordered physical set.
+                    // Original observers remain distinct: alternate eligible MPI
+                    // owners cannot borrow another process's native pair timings.
+                    std::sort(devices.begin(), devices.end(), [](const auto *a, const auto *b) {
+                        return a->local_device_id < b->local_device_id;
+                    });
+                    Group group{rank.rank, 0, {}, {}};
+                    for (const auto *gpu : devices)
+                    {
+                        group.uuids.push_back(gpu->uuid);
+                        group.devices.emplace_back(backend, gpu->local_device_id);
+                        group.affinity += gpu->numa_node >= 0 && gpu->numa_node == rank.cpu.numa_node;
+                    }
+                    auto uuids = group.uuids;
+                    std::sort(uuids.begin(), uuids.end());
+                    require(std::adjacent_find(uuids.begin(), uuids.end()) == uuids.end(),
+                        "one native group cannot contain a physical GPU twice");
+                    const Key key{rank.rank, rank.node_id, backend, std::move(uuids)};
+                    const auto previous = groups.find(key);
+                    if (previous == groups.end()) groups.emplace(key, std::move(group));
+                    else if (group.affinity > previous->second.affinity) previous->second = std::move(group);
                 }
+                if (compute) participants.push_back(rank.rank);
+            }
+            for (const auto &[key, group] : groups)
+            {
+                const auto &[observer, node, backend, uuids] = key;
+                const bool covered = std::any_of(groups.begin(), groups.end(), [&](const auto &other) {
+                    const auto &[other_observer, other_node, other_backend, other_uuids] = other.first;
+                    return observer == other_observer && node == other_node && backend == other_backend && uuids.size() < other_uuids.size() &&
+                        std::includes(other_uuids.begin(), other_uuids.end(), uuids.begin(), uuids.end());
+                });
+                if (covered) continue;
+                bool first_precision = true;
+                for (const auto precision : unique)
+                {
+                    if (mode == PlanningLocalTPMeasurementMode::PhysicalPeersOnly && !first_precision) continue;
+                    result.native_.push_back({group.rank, node, group.uuids,
+                        PlanningLocalTPRequest(group.devices, width, rows, precision),
+                        first_precision ? PlanningPairSampling::Enabled : PlanningPairSampling::Disabled,
+                        planningDirectedPeerCopyAccess(inventory.ranks.at(group.rank), group.devices), mode});
+                    first_precision = false;
+                }
+            }
+            // Each sample is a completed round trip. Changing one payload at a
+            // time separates outbound and return service without inventing a
+            // symmetric half-RTT or inferring physical locality from timings.
+            for (const int from : participants)
+                for (const int to : participants)
+                    if (from != to)
+                    {
+                        result.mpi_.push_back({from, to, 1, 1});
+                        result.mpi_.push_back({from, to, payload, 1});
+                        result.mpi_.push_back({from, to, 1, payload});
+                    }
+        }
         // A strategy name is not its physical communication contract: the
         // homogeneous gate/up-owner mode is enumerated as TP, but its counted
         // intermediate fabric needs mapped pages when direct P2P is absent.
         // Keep a bounded per-GPU basis for the candidate subsets, rather than
         // changing the inference transport or probing each candidate. PP and
-        // heterogeneous overlay searches also need host staging. Preserve
-        // each owned GPU's original same-machine host first-touch scopes.
+        // heterogeneous overlay searches also need host staging. Models with
+        // immutable row tables (e.g., PLE) may place that table on rank-local
+        // host RAM even under SingleDevice or whole-expert TP searches, so
+        // retain each owned GPU's rank-local host first-touch scope.
         // Those host roles never gain native execution authority from visibility;
         // they establish shared pages for the existing NUMA-local GPU executor.
         const bool expanded_host_scopes = request.allows(OrchestrationStrategy::PipelineParallel) || request.allows(OrchestrationStrategy::ExpertOverlay) ||
@@ -294,7 +309,7 @@ namespace llaminar2
                     if (source != destination && !sample.direct_peer_access[source * degree + destination]) return true;
             return false;
         });
-        if (expanded_host_scopes || needs_host_pairs)
+        if (expanded_host_scopes || needs_host_pairs || needs_rank_local_host_table_scope)
             for (const auto &rank : inventory.ranks)
             {
                 std::vector<DeviceId> devices;
@@ -323,7 +338,8 @@ namespace llaminar2
     {
         Json wire{{"schema", kSchema}, {"rank_nodes", rank_nodes_}, {"native", Json::array()},
             {"mpi", Json::array()}, {"host_device", Json::array()},
-            {"routed_compute_policy", int(routed_compute_policy_)}};
+            {"routed_compute_policy", int(routed_compute_policy_)},
+            {"host_table_scope", int(host_table_scope_)}};
         for (const auto &sample : native_)
             wire["native"].push_back({{"rank", sample.discovery_rank}, {"node", sample.physical_node},
                 {"uuids", sample.uuids}, {"request", identity(sample.request)},
@@ -492,7 +508,8 @@ namespace llaminar2
     std::optional<PlanningCommunicationService> PlanningCommunicationService::collect(const std::shared_ptr<IMPIContext> &mpi,
         const ClusterInventory &inventory, const AutomaticOrchestrationRequest &request,
         int width, int rows, std::span<const PlanningAllreducePrecision> precisions,
-        RoutedExpertComputePolicy routed_compute_policy, PlanningLocalTPMeasurementMode mode)
+        RoutedExpertComputePolicy routed_compute_policy, PlanningLocalTPMeasurementMode mode,
+        PlanningHostTableScope host_table_scope)
     {
         std::optional<PlanningCommunicationSamplePlan> plan;
         std::shared_ptr<PhysicalMemoryAuthority> memory;
@@ -501,13 +518,13 @@ namespace llaminar2
         exchangePlanningSamples(mpi, [&](int count) {
             require(count == inventory.world_size, "discovery communicator size mismatch");
             const auto agreed = PlanningCommunicationSamplePlan::resolve(inventory, request, width, rows, precisions,
-                routed_compute_policy, mode).serialize();
+                routed_compute_policy, mode, host_table_scope).serialize();
             return std::vector<std::vector<uint8_t>>(count, agreed);
         }, [&](auto envelope) {
             require(!mpi || (mpi->clusterInventory() && mpi->clusterInventory().get() == &inventory),
                 "collection must use context-owned inventory");
             plan = PlanningCommunicationSamplePlan::resolve(inventory, request, width, rows, precisions,
-                routed_compute_policy, mode);
+                routed_compute_policy, mode, host_table_scope);
             require(plan->serialize() == std::vector<uint8_t>(envelope.begin(), envelope.end()), "sample basis disagrees across ranks");
             memory = admit(inventory, rank, *plan);
             std::map<int, int> slots;

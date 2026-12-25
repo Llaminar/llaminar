@@ -2766,7 +2766,7 @@ namespace llaminar2
         FoldStaged = 2, ///< Root-only validation + ordered fold after StageOnly and external returns.
     };
 
-    class MoECanonicalRouteReduceStage final : public IComputeStage
+    class MoECanonicalRouteReduceStage final : public IComputeStage, public ICUDANativeArrivalCaptureStage
     {
     public:
         /** @brief Shared prepared bindings/validation status between paired StageOnly and FoldStaged nodes. */
@@ -2857,6 +2857,10 @@ namespace llaminar2
 
         explicit MoECanonicalRouteReduceStage(Params params);
 
+        /** @brief Bind the original prefill count only on the sparse CUDA publisher. */
+        void bindCohortPublicationRows(const DeviceRowRange &rows);
+        std::size_t cudaLiveArrivalSites() const noexcept override { return cohort_rows_ ? 1u : 0u; }
+
         /**
          * @brief Bind an already-gated shared-expert row to be folded into the final combined output.
          * @param shared_output Root-owned pre-gated shared expert tensor [1, d_model].
@@ -2879,6 +2883,19 @@ namespace llaminar2
         {
             return "moe_canonical_route_reduce";
         }
+        /** @return A sparse cohort peer is an active, graph-local publisher even for M1. */
+        bool isCollectiveStage() const override
+        {
+            return params_.device_id.is_cuda() && params_.node_local_route_exchange &&
+                params_.node_local_route_ownership == MoENodeLocalRouteOwnership::ContinuationCohort &&
+                params_.reduction_role == MoECanonicalRouteReductionRole::NonRootParticipant;
+        }
+        CollectiveGraphCaptureAuthority collectiveGraphCaptureAuthority() const noexcept override
+        {
+            return isCollectiveStage() ? CollectiveGraphCaptureAuthority::ParticipantLocalCapturedTransfer
+                                       : CollectiveGraphCaptureAuthority::RuntimeBackend;
+        }
+        bool supportsPaddedPrefillRealLengthContract() const override { return cohort_rows_ != nullptr; }
         /** @return Captured sparse ownership policy, alongside base topology and buffer identity. */
         uint64_t graphCaptureVariantSignature() const override;
         size_t estimatedFlops() const override;
@@ -2964,6 +2981,7 @@ namespace llaminar2
 
     private:
         Params params_;
+        const std::int32_t *cohort_rows_ = nullptr;
         /**
          * Root-owned record lookup allocated once with graph construction.
          * Entry `i` is the gathered record containing original route slot `i`.

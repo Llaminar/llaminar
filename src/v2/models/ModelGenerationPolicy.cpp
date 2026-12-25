@@ -65,6 +65,7 @@ namespace llaminar2
             {"qwen3.6-35b-a3b", "qwen35moe", QwenGenerationProfile::Qwen36MoE},
             {"qwen3.8-27b", "qwen35", QwenGenerationProfile::Qwen38Dense},
             {"qwen3.8-flash-next", "qwen4exp", QwenGenerationProfile::Qwen38FlashNext},
+            {"qwen4-35b-a3b", "qwen4exp", QwenGenerationProfile::Qwen38FlashNext},
         });
 
         /**

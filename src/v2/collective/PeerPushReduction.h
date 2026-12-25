@@ -31,6 +31,10 @@ namespace llaminar2
         static constexpr std::size_t elements_per_block = 4 * threads;
         static constexpr std::size_t flag_stride = 64 / sizeof(std::uint64_t);
 
+        /** Columns of one sum that two adjacent kernels transport inline, and how many such sums may be open at once (rows of a grouped forward). */
+        static constexpr std::size_t inline_channel_columns = 4096;
+        static constexpr std::size_t inline_channels = 6;
+
         std::size_t bank_elements = 0; ///< Whole fixed-block bank extent, never the transfer extent.
         std::size_t blocks = 0; ///< Retained progress lanes; launch only the selected row geometry.
         int participants = 0; ///< Original communicator membership, with no engine count cap.
@@ -70,6 +74,15 @@ namespace llaminar2
         /** @return Exact device pointer-table bytes for the original membership. */
         [[nodiscard]] std::size_t endpointBytes() const noexcept
         { return std::size_t(participants) * sizeof(PeerPushEndpoint); }
+        /** @return Inline channels that fit into one inbox slot, at least one. An inline column is one 8-byte packet. */
+        [[nodiscard]] std::size_t inlineChannels() const noexcept
+        {
+            const auto fit = bank_elements / 2u / inline_channel_columns;
+            return fit < 1u ? 1u : fit < inline_channels ? fit : inline_channels;
+        }
+        /** @return Device bytes of one pointer table per inline channel. The first table is the original directory. */
+        [[nodiscard]] std::size_t channelTableBytes() const noexcept
+        { return inlineChannels() * endpointBytes(); }
         /** @return Smallest nonempty grid covering the exact captured operand. */
         [[nodiscard]] static constexpr std::size_t blocksFor(std::size_t elements) noexcept
         { return elements ? (elements - 1) / elements_per_block + 1 : 0; }
@@ -82,7 +95,30 @@ namespace llaminar2
         PeerPushLayout layout; ///< Exact admitted layout, common to all participants.
         const volatile std::uint32_t *abort = nullptr; ///< Borrowed original communicator abort observation.
         int rank = -1; ///< Original member index, never a physical GPU ordinal.
+        int channels = 1; ///< Tables that follow each other at `endpoints`, one per inline channel.
+
+        /**
+         * @brief The binding of one row of a grouped inline sum.
+         * Column c of row r uses the packets and the progress lane of column r * inline_channel_columns + c of a flat bank, so rows are open
+         * at the same time and any other form of the push may follow on the same communicator.
+         * @throws std::out_of_range For a row without a published table.
+         */
+        [[nodiscard]] PeerPushBinding channel(std::size_t row) const
+        {
+            if (!endpoints || row >= static_cast<std::size_t>(channels)) throw std::out_of_range("Peer push has no inline channel for this row");
+            auto one = *this;
+            one.endpoints += row * static_cast<std::size_t>(layout.participants);
+            one.channels = 1;
+            return one;
+        }
     };
+
+    /** @return Where inline channel @p row of a participant begins: its first packet and its first progress lane. */
+    [[nodiscard]] constexpr PeerPushEndpoint inlineChannelEndpoint(PeerPushEndpoint original, std::size_t row) noexcept
+    {
+        constexpr std::size_t lanes = PeerPushLayout::inline_channel_columns / (2u * PeerPushLayout::threads);
+        return {original.inbox + row * PeerPushLayout::inline_channel_columns * 2u, original.flags + row * lanes * PeerPushLayout::flag_stride};
+    }
 
     /**
      * @brief Query this kernel's cold simultaneous block capacity on the current GPU.

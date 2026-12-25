@@ -28,6 +28,7 @@
 
 #include "GDNRecurrenceStage.h"
 #include "kernels/common/SeatStateScope.h"
+#include "kernels/cpu/gdn/CPUGatedDeltaNet.h"
 #include "kernels/gdn/GDNPlanarRecurrence.h"
 #include "transfer/TransferEngine.h"
 #include "backends/ExplicitGPUStream.h"
@@ -406,7 +407,11 @@ namespace llaminar2
             reqs.buffers.push_back({speculativeStateSlotsBufferName(),
                                     footprint.slot_bytes,
                                     256,
-                                    true});
+                                    true,
+                                    WorkspaceExecutionRegime::Any,
+                                    params_.device_id.is_cpu()
+                                        ? WorkspaceContentLifetime::SerialGraphFamily
+                                        : WorkspaceContentLifetime::ParticipantExecution});
             if (params_.device_id.is_gpu())
             {
                 reqs.buffers.push_back({speculativeStateWorkBufferName(),
@@ -803,8 +808,18 @@ namespace llaminar2
             };
         }
 
-        const float *capture = cpuVerifierStateCaptureWorkspace();
-        if (!capture || !params_.recurrence_state)
+        if (!bound_workspace_ || !params_.recurrence_state)
+        {
+            return {
+                .status = CPUVerifierStateRestorePlanStatus::Invalid,
+            };
+        }
+        const std::string slots_name = speculativeStateSlotsBufferName();
+        const float *capture =
+            bound_workspace_->hasBuffer(slots_name)
+                ? static_cast<const float *>(bound_workspace_->getBuffer(slots_name))
+                : nullptr;
+        if (!capture)
         {
             return {
                 .status = CPUVerifierStateRestorePlanStatus::Invalid,
@@ -816,22 +831,29 @@ namespace llaminar2
         if (requests!=1) return {.status=CPUVerifierStateRestorePlanStatus::Invalid};
         const int width=verifier_capture_rows_bound_;
         const size_t span=CPUSharedGDNSnapshots::headFloats(layout,width);
-        const size_t slots=bound_workspace_->getBufferSize(speculativeStateSlotsBufferName())/sizeof(float);
+        const size_t slot_bytes=bound_workspace_->getBufferSize(slots_name);
+        const size_t slots=slot_bytes/sizeof(float);
         if (span>slots/static_cast<size_t>(params_.n_heads))
             return {.status=CPUVerifierStateRestorePlanStatus::Invalid};
         const size_t state_bytes=static_cast<size_t>(layout.floats())*sizeof(float);
-        const size_t slot_bytes=bound_workspace_->getBufferSize(speculativeStateSlotsBufferName());
         if (CPUSharedGDNSnapshots::buffersOverlap(params_.recurrence_state,state_bytes,capture,slot_bytes))
             return {.status=CPUVerifierStateRestorePlanStatus::Invalid};
         for(int head=0;head<params_.n_heads;++head)
             if (!CPUSharedGDNSnapshots(layout,const_cast<float *>(capture)+static_cast<size_t>(head)*span,width).validRow(row))
                 return {.status=CPUVerifierStateRestorePlanStatus::Invalid};
+        const auto *cpu_gdn = dynamic_cast<const CPUGatedDeltaNet *>(params_.kernel);
+        const float *preserved_initial_bank =
+            cpu_gdn ? cpu_gdn->sharedPreservedInitialBank(capture) : nullptr;
         CPUSharedGDNTransaction transaction{
             .slots=const_cast<float *>(capture),.slot_floats=slots,
             .width=width,.requests=1,
             .live_width=params_.request_seq_len>0 ? params_.request_seq_len : params_.seq_len,
             .heads=params_.n_heads,.dk=params_.d_k,.dv=params_.d_v,
-            .generation_authority=&cpu_capture_generation_,.generation=cpu_capture_generation_};
+            .generation_authority=&cpu_capture_generation_,.generation=cpu_capture_generation_,
+            .immutable_initial_bank=
+                (preserved_initial_bank == params_.recurrence_state)
+                    ? params_.recurrence_state
+                    : nullptr};
         return {.status=CPUVerifierStateRestorePlanStatus::Ready,
             .destination=params_.recurrence_state,.source=capture,
             .bytes=static_cast<size_t>(layout.floats())*sizeof(float),
@@ -858,6 +880,9 @@ namespace llaminar2
         const size_t slots=bound_workspace_->getBufferSize(speculativeStateSlotsBufferName())/sizeof(float);
         if(stride>width || head_span>slots/static_cast<size_t>(requests)/params_.n_heads)return false;
         const size_t request_span=head_span*static_cast<size_t>(params_.n_heads);
+        const auto *cpu_gdn = dynamic_cast<const CPUGatedDeltaNet *>(params_.kernel);
+        const float *preserved_bank_base =
+            cpu_gdn ? cpu_gdn->sharedPreservedInitialBank(capture) : nullptr;
         // The current owner supplies addresses only. Each request borrows its
         // own immutable checkpoint/log slice: flattened candidate rows are not
         // full state snapshots. The publisher validates every slice and all
@@ -878,11 +903,17 @@ namespace llaminar2
                 .live_width=rows_used,.heads=params_.n_heads,.dk=params_.d_k,.dv=params_.d_v,
                 .generation_authority=&cpu_capture_generation_,.generation=cpu_capture_generation_};
             const auto bytes=std::size_t(layout.floats())*sizeof(float);
+            const auto *initial=preserved_bank_base ? preserved_bank_base+std::size_t(request)*std::size_t(layout.floats()) : nullptr;
             for(auto *destination:live[std::size_t(request)])
+            {
+                // Only the bank that the verifier read still holds the state before its rows. A second copy of the
+                // state of the request, which the serial path keeps, is written completely.
+                transaction.immutable_initial_bank=destination==initial ? initial : nullptr;
                 plans.push_back({.status=CPUVerifierStateRestorePlanStatus::Ready,
                     .destination=destination,.source=selected,.bytes=bytes,
                     .kind=CPUVerifierStateRestorePlanKind::SharedGDNPrefixScatter,
                     .shared_gdn_prefix=CPUSharedGDNAcceptedPrefix{transaction,local_row}});
+            }
         }
         return true;
     }

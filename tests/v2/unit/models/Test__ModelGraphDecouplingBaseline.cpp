@@ -33,6 +33,7 @@
 #include "execution/local_execution/graph/GraphResolver.h"
 #include "execution/local_execution/graph/SchemaFactoryRegistry.h"
 #include "execution/prefix_cache/PrefixCacheFingerprint.h"
+#include "loaders/PreparedWeightIdentityContract.h"
 #include "memory/BufferArena.h"
 #include "tensors/Tensors.h"
 #include "unit/models/deepseek4/DeepSeekV4MetadataFixture.h"
@@ -200,6 +201,34 @@ TEST(ModelGraphDecouplingBaseline, GraphConfigResidualAndTerminalWidths)
     EXPECT_EQ(nc_cfg.terminalHeadWidth(), 128);
 }
 
+/** @test Replicated Sinkhorn matrices still need prepared engines; wide-residual controls never do. */
+TEST(ModelGraphDecouplingBaseline, HyperConnectionPackingFollowsExactOperandRoles)
+{
+    const auto dense = DeepSeekV4SchemaFactory{}.getWeightShardingConfig();
+    const auto wide = NemoChonkSchemaFactory{}.getWeightShardingConfig();
+    for (const auto *name : {"blk.0.hc_attn_fn.weight", "blk.42.hc_ffn_fn.weight", "output_hc_fn.weight"})
+    {
+        SCOPED_TRACE(name);
+        EXPECT_EQ(dense.getMode(name), WeightShardingMode::Replicate);
+        EXPECT_FALSE(dense.isNonGemmWeight(name));
+        for (auto device : {DeviceId::cpu(), DeviceId::cuda(0), DeviceId::rocm(0)})
+            EXPECT_NE(PreparedWeightIdentityContract::classifyOriginalMatrix(inferWeightRole(name), device),
+                      PreparedGemmClassification::Rejected);
+    }
+    for (const auto *name : {"blk.0.hc_attn_scale.weight", "blk.42.hc_ffn_base.weight", "output_hc_scale.weight"})
+    {
+        EXPECT_TRUE(dense.isNonGemmWeight(name)) << name;
+        EXPECT_EQ(inferWeightRole(name), WeightRole::DeepSeekV4Operator) << name;
+    }
+    for (const auto *name : {"hc_head_read.weight", "blk.4.hc_moe_read.weight", "blk.2.hc_attn_read.weight",
+                             "blk.2.hc_attn_write.weight", "blk.2.hc_attn_mix.weight", "blk.2.hc_ffn_read.weight",
+                             "blk.2.hc_ffn_write.weight", "blk.2.hc_ffn_mix.weight"})
+    {
+        EXPECT_TRUE(wide.isNonGemmWeight(name)) << name;
+        EXPECT_EQ(inferWeightRole(name), WeightRole::HyperConnectionNorm) << name;
+    }
+}
+
 TEST(ModelGraphDecouplingBaseline, DeepSeekV4SchemaShardingAndArenaLayoutPinned)
 {
     registerBuiltinModels();
@@ -215,7 +244,7 @@ TEST(ModelGraphDecouplingBaseline, DeepSeekV4SchemaShardingAndArenaLayoutPinned)
     // Without an engine for these the graph cannot mix its residual streams.
     for (const char *projection : {"blk.0.hc_attn_fn.weight", "blk.0.hc_ffn_fn.weight", "output_hc_fn.weight", "blk.0.attn_q_a.weight"})
         EXPECT_FALSE(sharding.isNonGemmWeight(projection)) << projection;
-    for (const char *operand : {"blk.0.hc_attn_base.weight", "blk.0.hc_ffn_scale.weight", "blk.0.hc_attn_read.weight", "blk.0.hc_moe_mix.weight"})
+    for (const char *operand : {"blk.0.hc_attn_base.weight", "blk.0.hc_ffn_scale.weight", "blk.0.hc_attn_read.weight", "blk.0.hc_moe_read.weight"})
         EXPECT_TRUE(sharding.isNonGemmWeight(operand)) << operand;
     EXPECT_EQ(sharding.getMode("blk.0.attn_q_a.weight"), WeightShardingMode::Replicate);
     EXPECT_EQ(sharding.getMode("blk.0.attn_kv.weight"), WeightShardingMode::Replicate);

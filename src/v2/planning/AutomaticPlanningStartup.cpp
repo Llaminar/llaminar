@@ -39,6 +39,7 @@ namespace llaminar2
             const auto rank = context.mpi() ? context.mpi()->rank() : 0;
             auto &pool = GPUDeviceContextPool::instance();
             std::vector<DeviceId> devices;
+            std::optional<PlanningCUDAPeerPush> local_peers;
             std::optional<AutomaticOrchestrationPlanner::Evaluate> evaluator;
             std::exception_ptr error;
             try
@@ -52,6 +53,7 @@ namespace llaminar2
                     devices = std::move(measured);
                 });
                 evaluator = PlanningRequestCostModel::prepare(context);
+                local_peers = PlanningCUDAPeerPush::observe(devices, context.inventory().ranks.at(rank));
             }
             catch (...)
             {
@@ -74,6 +76,9 @@ namespace llaminar2
                 if (error)
                     std::rethrow_exception(error);
             });
+            // An observation or retirement failure has already reached consensus.
+            // Publish only host facts, never an address or a retained context.
+            context.peer_output_ = collectPlanningCUDAPeerPush(context, local_peers.value());
             return evaluator;
         };
     }
@@ -137,22 +142,25 @@ namespace llaminar2
             const bool predictor_repack_q4_0 =
                 resolveEffectiveMTPDraftDiet(shared.mtp_draft_diet, observed_cuda && cuda_allowed)
                     .repack_predictor_q4_0;
-            source.emplace(shared.model_path, shared.shared_predictor, predictor_repack_q4_0);
+            source.emplace(shared.model_path, shared.shared_predictor, predictor_repack_q4_0,
+                PlanningPairPublication::IncludeDrafterCapability);
             // Root authenticates learned weights before any hardware samples,
             // BOM search or rank selection. This fallible work stays inside the
             // metadata publication transaction so every discovery rank rejects
             // the same request rather than leaving followers in a collective.
-            if (retainsMTPGraphCapacity(shared.mtp))
+            if (retainsMTPGraphCapacity(shared.mtp) && !source->metadata().drafterPair())
                 (void)requireMTPWeightManifest(source->loader(),
                     source->loader().architecture(),
                     static_cast<int>(source->loader().blockCount()));
             return source->metadata();
         });
-        resolveMTPStartupPolicy(shared, metadata.memoryProfile());
+        // A drafter directory is resolved per candidate: only some placements support it.
+        if (!metadata.drafterPair()) resolveMTPStartupPolicy(shared, metadata.memoryProfile());
         resolveModelCollectiveStartupPolicy(shared, metadata.memoryProfile());
         phase("model_read_and_metadata");
+        std::optional<PlanningCUDAPeerPushBudgets> peer_output;
         const AutomaticPlanningPreparation context(shared, inventory, mpi, metadata,
-            *workload, source ? &*source : nullptr);
+            *workload, source ? &*source : nullptr, peer_output);
         std::optional<AutomaticOrchestrationPlanner::Evaluate> evaluate;
         std::exception_ptr preparation_error;
         try { evaluate = prepare(context); }
@@ -196,6 +204,7 @@ namespace llaminar2
             memory.retained_host_services = std::move(host_services);
             memory.native_context_budgets=std::move(native_budgets);
             memory.require_native_context_budgets=true;
+            memory.cuda_peer_push = std::move(peer_output);
             selected.emplace(AutomaticOrchestrationPlanner::select(shared, *source, inventory,
                 memory, *workload, *evaluate));
             return selected->candidate().config();

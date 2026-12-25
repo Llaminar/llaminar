@@ -3,7 +3,7 @@
  * @brief Replay original committed inputs through the composed native greedy draft graph.
  */
 void replayWholeCUDADraft(DeviceGraphOrchestrator &original, BufferArena &arena,
-    const std::shared_ptr<const deepseek4::DeepSeekV4DSparkPreparedSidecar> &draft,
+    const std::shared_ptr<const deepseek4::DeepSeekV4PreparedDrafter> &draft,
     const PreparedGPUContextUsePermit &permit, const std::shared_ptr<PhysicalMemoryAuthority> &memory,
     const SerialWorkspaceFamilyPlan &plan)
 {

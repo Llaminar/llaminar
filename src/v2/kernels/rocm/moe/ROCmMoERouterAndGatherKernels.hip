@@ -4,6 +4,7 @@
  */
 #include "ROCmMoERebalanceCommon.hip.inc"
 #include "backends/rocm/ROCmHardwareMetadata.h"
+#include "ROCmMoEScoredRouter.h"
 
 namespace
 {
@@ -6655,11 +6656,10 @@ namespace llaminar2::rocm
     /** @brief Share installed router arithmetic while assigning each live row once. */
     bool routeOwnedRows(const MoERouterOwnedRowsLaunch &launch, void *stream)
     {
-        // sqrt(softplus) routing serves only DeepSeek-V4, which has no ROCm
-        // implementation; reject it rather than route with softmax.
-        if (launch.scored.enabled)
+        // Scored selection consumes raw floating logits; the Q8 router has no scored contract.
+        if (launch.scored.enabled && launch.format == MoERouterPreparedFormat::BlockQ8)
         {
-            fprintf(stderr, "[ROCmMoE] DeepSeek V4: ROCm unimplemented (scored owned-row routing)\n");
+            fprintf(stderr, "[ROCmMoE] scored owned-row routing does not implement the Q8 router\n");
             return false;
         }
         if (!stream || stream == hipStreamLegacy || stream == hipStreamPerThread ||
@@ -6812,6 +6812,11 @@ namespace llaminar2::rocm
             return false;
         }
         if (hipGetLastError() != hipSuccess) return false;
+        // The chosen experts keep log(s), so the normalized softmax below yields s / sum(s).
+        const auto &scored = launch.scored;
+        if (scored.enabled && !transformScoredRouterLogits(launch.logits, launch.capacity, launch.experts,
+                launch.top_k, scored, launch.live_rows, &launch.partition, stream)) return false;
+        const bool normalize = launch.normalize || scored.enabled;
         int topk_ordinal = -1;
         const bool use_owned_reg_selector =
             launch.experts == kQFNRegisterSelectorExperts &&
@@ -6823,17 +6828,19 @@ namespace llaminar2::rocm
         {
             hipLaunchKernelGGL((qfn_grouped_softmax_register_selector_kernel<true>),
                 dim3(std::max(1, rows)), dim3(256), 0, native_stream, launch.logits, nullptr, nullptr,
-                launch.capacity, launch.experts, launch.top_k, launch.normalize,
+                launch.capacity, launch.experts, launch.top_k, normalize,
                 launch.live_rows, nullptr, launch.partition, launch.selected, launch.selected_bytes);
         }
         else
         {
             hipLaunchKernelGGL((rocm_moe_softmax_topk_decode_equivalent_rows_kernel<true>),
                 dim3(std::max(1, rows)), dim3(256), 0, native_stream, launch.logits, nullptr, nullptr,
-                launch.capacity, launch.experts, launch.top_k, launch.normalize,
+                launch.capacity, launch.experts, launch.top_k, normalize,
                 launch.live_rows, nullptr, launch.partition, launch.selected, launch.selected_bytes);
         }
         if (hipGetLastError() != hipSuccess) return false;
+        if (scored.enabled && !scaleScoredOwnedRoutes(launch.selected, launch.capacity, launch.top_k,
+                scored.route_scale, launch.live_rows, launch.partition, stream)) return false;
         if (launch.format == MoERouterPreparedFormat::FP16)
         {
             int ordinal = -1;

@@ -613,6 +613,21 @@ namespace llaminar2
             requires (KPrecision == ActivationPrecision::FP16 && VPrecision == ActivationPrecision::FP16);
 
         /**
+         * @brief Quantize two host-owned FP32 producers directly into Q16_1 ring slots.
+         * @details Encodes K and V directly into their final HEAD_MAJOR or POSITION_MAJOR
+         *          ring storage in one workshare without allocating temporary Q16_1 tensors
+         *          or performing a second single-threaded ring copy.
+         * @param layer Original cache layer. @param seq_idx Owning cache sequence.
+         * @param keys Producer FP32 key tensor. @param values Producer FP32 value tensor.
+         * @param rows Number of producer rows to append.
+         * @param geometry Physical source and ring advance contract selected by the original entry.
+         * @return True after both destinations and their shared cursor are published.
+         */
+        bool appendConvertedQ16(int layer, int seq_idx, const TensorBase &keys, const TensorBase &values,
+            int rows, ConvertedAppendGeometry geometry)
+            requires (KPrecision == ActivationPrecision::Q16_1 && VPrecision == ActivationPrecision::Q16_1);
+
+        /**
          * @brief Encode FP32 projections directly into native anchored K/V slots.
          * @param layer Local attention layer owning the cache entry.
          * @param seq_idx Request slot owning the immutable key basis.

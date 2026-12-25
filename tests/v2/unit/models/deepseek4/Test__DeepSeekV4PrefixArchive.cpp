@@ -167,11 +167,12 @@ void run(const IDeepSeekV4Kernels &k, const Inputs &in, Banks &b, int from, int 
                                   in.rope, Banks::bytes(b.idxPool[l])}, nullptr);
                 k.compressorStore({extent, g, pos.data(), &in.idxKV[at], &in.idxScore[at], in.idxApe.data(),
                                    Banks::floats(b.idxKV[l]), Banks::floats(b.idxScore[l])}, nullptr);
+                std::vector<float> scores(static_cast<std::size_t>(rows) * poolRows(4));
                 k.indexerTopK({extent, kIdxHeads, in.idx, 4, kTopK, poolRows(4), rows, pos.data(),
                                &in.idxQ[static_cast<std::size_t>(start) * kIdxHeads * kIdxDim],
                                &in.idxW[static_cast<std::size_t>(start) * kIdxHeads],
                                1.0f / std::sqrt(static_cast<float>(kIdxDim * kIdxHeads)), Banks::bytes(b.idxPool[l]),
-                               nullptr, &out.selected[static_cast<std::size_t>(start) * kTopK]}, nullptr);
+                               scores.data(), &out.selected[static_cast<std::size_t>(start) * kTopK]}, nullptr);
             }
             const auto access = ratio == 0 ? CompressedAccess::None
                               : ratio == 4 ? CompressedAccess::Selected : CompressedAccess::All;

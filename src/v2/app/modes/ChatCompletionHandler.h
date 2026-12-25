@@ -315,6 +315,17 @@ namespace llaminar2
          */
         static constexpr int kStreamingPublicationWindowTokens = 16;
 
+        /**
+         * @brief Maximum bounded server-side self-repair retries when a model
+         *        emits a malformed tool-call block that fails parser/schema validation.
+         *
+         * On each retry, the server feeds the exact parser diagnostic back to the
+         * model as a corrective turn (hitting the prefix cache) instead of leaking
+         * broken protocol markup to the client. Exhausting retries fails closed
+         * and returns the raw assistant content verbatim.
+         */
+        static constexpr int kMaxMalformedToolCallRetries = 2;
+
         ChatCompletionHandler(IOrchestrationRunner &runner, ITokenizer &tokenizer,
                               const std::string &model_name = "",
                               std::shared_ptr<const multimodal::IPromptImageEncoder> image_encoder = nullptr);
@@ -403,12 +414,15 @@ namespace llaminar2
         bool thinkingEnabled(const ChatCompletionRequest &request) const;
 
         /// Common setup: clear cache, merge sampling params, encode, prefill.
+        /// @param observation Optional HTTP stats observer; non-null on initial
+        ///        attempt and null on bounded self-repair retries so prefill
+        ///        timing is recorded exactly once per request.
         /// Returns prompt_tokens on success, or sets error response and returns -1.
         int setupInference(IRequestGenerationLane &lane,
                            const ChatCompletionRequest &request,
                            ChatCompletionResponse &error_out,
                            std::vector<int32_t> &input_ids,
-                           HttpRuntimeStats::Request &observation);
+                           HttpRuntimeStats::Request *observation);
 
         ChatCompletionResponse handleUnhandledRequestException(
             const char *phase,

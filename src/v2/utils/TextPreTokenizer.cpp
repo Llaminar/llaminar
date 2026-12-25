@@ -38,6 +38,7 @@ namespace llaminar2
             case TextPreTokenizerProfile::Qwen2:
                 return R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
             case TextPreTokenizerProfile::Qwen35:
+            case TextPreTokenizerProfile::Qwen4:
                 return R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
             case TextPreTokenizerProfile::Llama3:
                 return R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
@@ -85,11 +86,12 @@ namespace llaminar2
         if (name == "gpt-2") return TextPreTokenizerProfile::GPT2;
         if (name == "qwen2") return TextPreTokenizerProfile::Qwen2;
         if (name == "qwen35") return TextPreTokenizerProfile::Qwen35;
+        if (name == "qwen4") return TextPreTokenizerProfile::Qwen4;
         if (name == "llama-bpe") return TextPreTokenizerProfile::Llama3;
         if (name == "joyai-llm") return TextPreTokenizerProfile::DeepSeekV4;
         if (name == "tekken-num3") return TextPreTokenizerProfile::TekkenNum3;
         throw std::invalid_argument("Unsupported tokenizer.ggml.pre='" + std::string(name)
-                                    + "'; expected gpt-2, qwen2, qwen35, llama-bpe, joyai-llm or tekken-num3");
+                                    + "'; expected gpt-2, qwen2, qwen35, qwen4, llama-bpe, joyai-llm or tekken-num3");
     }
 
     TextPreTokenizer::TextPreTokenizer(TextPreTokenizerProfile profile)

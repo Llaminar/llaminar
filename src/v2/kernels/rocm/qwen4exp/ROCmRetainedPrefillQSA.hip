@@ -118,11 +118,11 @@ hipError_t prepareROCmRetainedPrefillQSAPre(
         !fitsU32(static_cast<std::size_t>(n_q_gate), static_cast<std::size_t>(H)) ||
         !fitsU32(static_cast<std::size_t>(n_kv), static_cast<std::size_t>(H)))
         return hipErrorInvalidValue;
-    if (!isSupportedQuantised(invocation.hc_down, R, 4 * H) ||
-        !isSupportedQuantised(invocation.hc_up, 4 * H, R) ||
-        !isSupportedQuantised(invocation.wq, n_q_gate, H) ||
-        !isSupportedQuantised(invocation.wk, n_kv, H) ||
-        !isSupportedQuantised(invocation.wv, n_kv, H) ||
+    if (!isSupportedFlex(invocation.hc_down, R, 4 * H, false) ||
+        !isSupportedFlex(invocation.hc_up, 4 * H, R, false) ||
+        !isSupportedFlex(invocation.wq, n_q_gate, H, false) ||
+        !isSupportedFlex(invocation.wk, n_kv, H, false) ||
+        !isSupportedFlex(invocation.wv, n_kv, H, false) ||
         !isSupportedFlex(invocation.injection, 4, 4 * H, true) ||
         !isSupportedFlex(invocation.qsa_key, 128, H, false) ||
         !isSupportedFlex(invocation.qsa_query, 512, H, true) ||
@@ -148,18 +148,57 @@ hipError_t prepareROCmRetainedPrefillQSAPre(
     bound.scratch_off[kPreOffDownRs]       = static_cast<std::uint32_t>(L.down_rs_off);
     bound.scratch_off[kPreOffIdxPartials]  = static_cast<std::uint32_t>(L.idx_partials_off);
 
+    const bool has_floating_main =
+        (bound.hc_down.encoding != WeightEncoding::NativeQuantised) ||
+        (bound.hc_up.encoding != WeightEncoding::NativeQuantised) ||
+        (!bound.hc_up_two_term) ||
+        (bound.wq.encoding != WeightEncoding::NativeQuantised) ||
+        (bound.wk.encoding != WeightEncoding::NativeQuantised) ||
+        (bound.wv.encoding != WeightEncoding::NativeQuantised);
+    const auto isQ8OrFloat = [](const MatrixOperand &op) noexcept {
+        return op.encoding != WeightEncoding::NativeQuantised || op.quantised.codebook_id == 19;
+    };
+    const bool float_mix_ok =
+        has_floating_main &&
+        isQ8OrFloat(bound.hc_down) &&
+        isQ8OrFloat(bound.hc_up) &&
+        isQ8OrFloat(bound.injection) &&
+        isQ8OrFloat(bound.wq) &&
+        isQ8OrFloat(bound.wk) &&
+        isQ8OrFloat(bound.wv) &&
+        isQ8OrFloat(bound.qsa_key) &&
+        isQ8OrFloat(bound.qsa_query);
+    if (has_floating_main && !float_mix_ok)
+        return hipErrorInvalidValue;
+
+    const auto isQ4568Op = [](const MatrixOperand &op) noexcept {
+        if (op.encoding != WeightEncoding::NativeQuantised)
+            return false;
+        const int cb = op.quantised.codebook_id;
+        return cb == 5 || cb == 7 || cb == 8 || cb == 19;
+    };
     const bool inj_fast_ok = (bound.skip_hc_prefix ||
                               bound.injection.encoding == WeightEncoding::Absent ||
                               bound.injection.encoding == WeightEncoding::FP32);
+    const bool inj_mix_ok = inj_fast_ok || isQ4568Op(bound.injection);
     const bool key_fast_ok = (bound.qsa_key.encoding != WeightEncoding::NativeQuantised || isQ8Fast(bound.qsa_key));
     const bool query_fast_ok = (bound.qsa_query.encoding != WeightEncoding::NativeQuantised || isQ8Fast(bound.qsa_query));
-    const PrefillQSAPreCodebookMode pre_mode = selectPrefillQSAPreCodebookMode(
-        bound.hc_down.quantised.codebook_id,
-        bound.hc_up.quantised.codebook_id,
-        bound.wq.quantised.codebook_id,
-        bound.wk.quantised.codebook_id,
-        bound.wv.quantised.codebook_id,
-        key_fast_ok, query_fast_ok, inj_fast_ok);
+    PrefillQSAPreCodebookMode pre_mode = float_mix_ok
+        ? PrefillQSAPreCodebookMode::FloatMix
+        : selectPrefillQSAPreCodebookMode(
+              bound.hc_down.quantised.codebook_id,
+              bound.hc_up.quantised.codebook_id,
+              bound.wq.quantised.codebook_id,
+              bound.wk.quantised.codebook_id,
+              bound.wv.quantised.codebook_id,
+              key_fast_ok, query_fast_ok, inj_fast_ok);
+    if (pre_mode == PrefillQSAPreCodebookMode::GeneralCompat &&
+        !has_floating_main && inj_mix_ok && key_fast_ok && query_fast_ok &&
+        isQ4568Op(bound.hc_down) && isQ4568Op(bound.hc_up) &&
+        isQ4568Op(bound.wq) && isQ4568Op(bound.wk) && isQ4568Op(bound.wv))
+    {
+        pre_mode = PrefillQSAPreCodebookMode::MixQ4568;
+    }
     const bool is_general = isPrefillQSAPreCompatCodebookMode(pre_mode);
 
     if (is_general)
@@ -192,6 +231,8 @@ hipError_t prepareROCmRetainedPrefillQSAPre(
     case PrefillQSAPreCodebookMode::Q6Fast: fn = detail::getQSAPreKernelFnQ6(short_chunk, skip_hc); break;
     case PrefillQSAPreCodebookMode::Q5Fast: fn = detail::getQSAPreKernelFnQ5(short_chunk, skip_hc); break;
     case PrefillQSAPreCodebookMode::Q4Fast: fn = detail::getQSAPreKernelFnQ4(short_chunk, skip_hc); break;
+    case PrefillQSAPreCodebookMode::MixQ4568: fn = detail::getQSAPreKernelFnMix(short_chunk, skip_hc); break;
+    case PrefillQSAPreCodebookMode::FloatMix: fn = detail::getQSAPreKernelFnFloat(short_chunk, skip_hc); break;
     case PrefillQSAPreCodebookMode::GeneralCompat:
     default:                                fn = detail::getQSAPreKernelFnGen(short_chunk, skip_hc); break;
     }
@@ -264,7 +305,7 @@ hipError_t prepareROCmRetainedPrefillQSAPost(
         invocation.hidden <= 0 || (invocation.hidden % 64) != 0 ||
         invocation.feature_dim <= 0 || (invocation.feature_dim % 64) != 0 ||
         !invocation.attn_in_out || !invocation.fa_gate || !invocation.wo_out || !invocation.scratch ||
-        !isSupportedQuantised(invocation.wo, invocation.hidden, invocation.feature_dim))
+        !isSupportedFlex(invocation.wo, invocation.hidden, invocation.feature_dim, false))
         return hipErrorInvalidValue;
 
     const PostScratchLayout L = computePostScratchLayout(
@@ -279,7 +320,10 @@ hipError_t prepareROCmRetainedPrefillQSAPost(
     bound.scratch_off[kPostOffAttnScales] = static_cast<std::uint32_t>(L.attn_scales_off);
     bound.scratch_off[kPostOffWoPartials] = static_cast<std::uint32_t>(L.wo_partials_off);
 
-    const PrefillQSAPostCodebookMode post_mode = selectPrefillQSAPostCodebookMode(bound.wo.quantised.codebook_id);
+    const PrefillQSAPostCodebookMode post_mode =
+        (bound.wo.encoding != WeightEncoding::NativeQuantised)
+            ? PrefillQSAPostCodebookMode::FloatMix
+            : selectPrefillQSAPostCodebookMode(bound.wo.quantised.codebook_id);
     const bool is_general = isPrefillQSAPostCompatCodebookMode(post_mode);
     if (is_general)
     {
@@ -304,6 +348,7 @@ hipError_t prepareROCmRetainedPrefillQSAPost(
     case PrefillQSAPostCodebookMode::Q6Fast: fn = detail::getQSAPostKernelFnQ6(short_chunk); break;
     case PrefillQSAPostCodebookMode::Q5Fast: fn = detail::getQSAPostKernelFnQ5(short_chunk); break;
     case PrefillQSAPostCodebookMode::Q4Fast: fn = detail::getQSAPostKernelFnQ4(short_chunk); break;
+    case PrefillQSAPostCodebookMode::FloatMix: fn = detail::getQSAPostKernelFnFloat(short_chunk); break;
     case PrefillQSAPostCodebookMode::GeneralCompat:
     default:                                 fn = detail::getQSAPostKernelFnGen(short_chunk); break;
     }

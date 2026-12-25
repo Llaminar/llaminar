@@ -141,6 +141,10 @@ namespace llaminar2
         std::vector<int32_t> query_start_locs;
         std::vector<int32_t> verifier_logit_rows;
         std::vector<int32_t> bonus_logit_rows;
+
+        /// True on CPU greedy penalty-free verifier runs: LMHeadStage performs in-team
+        /// shard-local argmax + `M * 8 B` ShmemSpin gather directly into `ALL_POSITION_LOGITS`.
+        bool cpu_greedy_compact_shard_argmax = false;
     };
 
     /**

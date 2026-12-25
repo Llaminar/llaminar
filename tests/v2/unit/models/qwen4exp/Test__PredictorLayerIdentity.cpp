@@ -74,4 +74,22 @@ TEST(PredictorLayerIdentity, OrdinaryDenseSelectedAndInlineRolesRemainExplicit)
     EXPECT_EQ(inline_source.prefix(), "MTP3_");
     EXPECT_EQ(FullAttentionLayerIdentity::inlinePredictor(inline_source).consumer(), GraphAttentionConsumer::Dense);
     EXPECT_THROW((void)FullAttentionLayerIdentity::qwen4ExpSharedPredictor(inline_source), std::invalid_argument);
+    EXPECT_THROW((void)FullAttentionLayerIdentity::qwen4ExpInlinePredictor(inline_source), std::invalid_argument);
+}
+TEST(PredictorLayerIdentity, Qwen4ExpInlinePredictorSource40AuthenticatesAndRejectsContradictions)
+{
+    const Qwen4ExpPredictorMetadata meta{40, Qwen4ExpPredictorAttention::Sparse,
+        Qwen4ExpPredictorHiddenNorm::PerBranch, Qwen4ExpPredictorSource::Inline};
+    const auto source = LayerGraphSourceIdentity::qwen4ExpInlinePredictor(40, meta, 40, 0, 0);
+    const auto identity = FullAttentionLayerIdentity::qwen4ExpInlinePredictor(source);
+    EXPECT_EQ(source.sourceLayer(), 40);
+    EXPECT_EQ(source.cacheLayer(), 0);
+    EXPECT_EQ(source.predictorDepth(), 0);
+    EXPECT_EQ(source.sourcePolicy(), GraphLayerSourcePolicy::Qwen4ExpInlinePredictor);
+    EXPECT_TRUE(isQwen4ExpPredictorPolicy(source.sourcePolicy()));
+    EXPECT_EQ(identity.consumer(), GraphAttentionConsumer::Dense);
+    EXPECT_THROW((void)FullAttentionLayerIdentity::qwen4ExpSharedPredictor(source), std::invalid_argument);
+    auto bad = meta;
+    bad.source = Qwen4ExpPredictorSource::SharedGGUF;
+    EXPECT_THROW((void)LayerGraphSourceIdentity::qwen4ExpInlinePredictor(40, bad, 40, 0, 0), std::invalid_argument);
 }

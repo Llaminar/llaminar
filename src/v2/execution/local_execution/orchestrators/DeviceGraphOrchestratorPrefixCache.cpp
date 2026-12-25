@@ -3,9 +3,13 @@
  * @brief Retain original prefix cache identity and runtime/transfer observations.
  */
 #include "DeviceGraphOrchestratorInternal.h"
+#include "execution/compute_stages/stages/CPULMHeadShadowScreen.h"
+#include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
 #include "utils/DebugEnv.h"
 #include "utils/Logger.h"
+
+#include <bit>
 
 namespace llaminar2
 {
@@ -1066,14 +1070,111 @@ namespace llaminar2
                 }
             }
         }
-        return coordinateGreedyCandidate(
+        const bool capture_cpu_confidence = !state_.device_id.is_gpu();
+        float conf_q = 1.0f;
+        if (capture_cpu_confidence && workspace_allocator_)
+        {
+            DeviceWorkspaceManager *ws = workspace_allocator_->getDeviceWorkspace(state_.device_id);
+            if (ws &&
+                ws->hasBuffer(cpu::lm_head_shadow::kLMHeadCPUShadowCompactResultBufferName) &&
+                ws->getBufferSize(cpu::lm_head_shadow::kLMHeadCPUShadowCompactResultBufferName) >=
+                    sizeof(cpu::lm_head_shadow::CPULMHeadShadowCompactResult))
+            {
+                auto *cr = static_cast<cpu::lm_head_shadow::CPULMHeadShadowCompactResult *>(
+                    ws->getBuffer(cpu::lm_head_shadow::kLMHeadCPUShadowCompactResultBufferName));
+                if (cr &&
+                    cr->magic == cpu::lm_head_shadow::CPULMHeadShadowCompactResult::kValidMagic &&
+                    cr->producer_tag == cpu::lm_head_shadow::CPULMHeadShadowCompactResult::kProducerMTP0 &&
+                    cr->local_count >= 0 &&
+                    cr->local_count <= cpu::lm_head_shadow::CPULMHeadShadowCompactResult::kMaxEntries &&
+                    (cr->global_top1_id >= 0 || (cr->local_count > 0 && cr->local_vocab_limit > 0)))
+                {
+                    cr->magic = 0; // consume-once so stale sparse IDs can never be reused
+                    cr->producer_tag = 0;
+                    // Check whether in-place penalties mutated `MTP_LOGITS` (~8 float compares = 5 ns).
+                    bool local_mutated = false;
+                    if (cr->local_count > 0 &&
+                        mtpSidecarLogitsAreColumnParallel() &&
+                        static_cast<size_t>(cr->local_vocab_limit) <= mtp_logits->numel())
+                    {
+                        const float *local_ptr = mtp_logits->data();
+                        for (int i = 0; i < cr->local_count; ++i)
+                        {
+                            const int id = cr->local_ids[static_cast<size_t>(i)];
+                            if (id >= 0 && id < cr->local_vocab_limit &&
+                                local_ptr[id] != cr->local_vals[static_cast<size_t>(i)])
+                            {
+                                local_mutated = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    // Fast zero-MPI path: `CPULMHeadShadowScreen` already exchanged Top-K
+                    // across all TP ranks via in-team `ShmemSpin` (~5 us) and stamped the exact
+                    // global `(top1_id, top1_val, top2_val)` identically on every rank!
+                    if (!local_mutated && cr->global_top1_id >= 0)
+                    {
+                        last_mtp_draft_confidence_q_ =
+                            mtp2::mtpConfidenceFromLogitMargin(cr->global_top1_val, cr->global_top2_val);
+                        return cr->global_top1_id;
+                    }
+
+                    // Penalized or single-rank path: scan only the sparse local IDs.
+                    if (static_cast<size_t>(cr->local_vocab_limit) <= mtp_logits->numel())
+                    {
+                        const float *logits = mtp_logits->data();
+                        int best_id = -1;
+                        float top1 = -std::numeric_limits<float>::infinity();
+                        float top2 = -std::numeric_limits<float>::infinity();
+                        for (int i = 0; i < cr->local_count; ++i)
+                        {
+                            const int id = cr->local_ids[static_cast<size_t>(i)];
+                            if (id < 0 || id >= cr->local_vocab_limit)
+                                continue;
+                            const float v = logits[id];
+                            if (best_id < 0 || v > top1 || (v == top1 && id < best_id))
+                            {
+                                if (best_id >= 0 && id != best_id && top1 > top2)
+                                    top2 = top1;
+                                top1 = v;
+                                best_id = id;
+                            }
+                            else if (id != best_id && v > top2)
+                            {
+                                top2 = v;
+                            }
+                        }
+                        if (best_id >= 0)
+                        {
+                            GreedyLogitCandidate cand{};
+                            cand.token = best_id + token_offset;
+                            cand.value = top1;
+                            cand.second_value = top2;
+                            cand.valid = 1;
+                            const int token = coordinateGreedyCandidate(
+                                cand, globalTPContextForMTPCoordination(), &conf_q);
+                            if (token >= 0)
+                                last_mtp_draft_confidence_q_ = conf_q;
+                            return token;
+                        }
+                    }
+                }
+            }
+        }
+        const int token = coordinateGreedyCandidate(
             sampleGreedyCandidateFromTensor(mtp_logits, 0, token_offset,
                                             argmax_partial_vals_dev_,
                                             argmax_partial_idxs_dev_,
                                             argmax_partial_capacity_,
                                             pending_stream,
-                                            "mtp_logits"),
-            globalTPContextForMTPCoordination());
+                                            "mtp_logits",
+                                            capture_cpu_confidence),
+            globalTPContextForMTPCoordination(),
+            capture_cpu_confidence ? &conf_q : nullptr);
+        if (capture_cpu_confidence && token >= 0)
+            last_mtp_draft_confidence_q_ = conf_q;
+        return token;
     }
 
     std::vector<MTPMirroredTensorDigest>
@@ -2025,6 +2126,18 @@ namespace llaminar2
             return -1;
         }
 
+        if (!state_.device_id.is_gpu() &&
+            pending_mtp_spec_verifier_input_plan_ &&
+            pending_mtp_spec_verifier_input_plan_->cpu_greedy_compact_shard_argmax &&
+            state_.all_position_logits)
+        {
+            const float *pairs = state_.all_position_logits->data();
+            if (pairs && state_.all_position_logits->numel() >= static_cast<size_t>(row + 1) * 2u)
+            {
+                return std::bit_cast<int32_t>(pairs[static_cast<size_t>(row) * 2u + 1u]);
+            }
+        }
+
         if (state_.all_position_logits)
         {
             void *stream = nullptr;
@@ -2088,6 +2201,20 @@ namespace llaminar2
     {
         if (start_row < 0 || row_count <= 0 || !out_tokens)
             return false;
+
+        if (!state_.device_id.is_gpu() &&
+            pending_mtp_spec_verifier_input_plan_ &&
+            pending_mtp_spec_verifier_input_plan_->cpu_greedy_compact_shard_argmax &&
+            state_.all_position_logits)
+        {
+            const float *pairs = state_.all_position_logits->data();
+            if (pairs && state_.all_position_logits->numel() >= static_cast<size_t>(start_row + row_count) * 2u)
+            {
+                for (int i = 0; i < row_count; ++i)
+                    out_tokens[i] = std::bit_cast<int32_t>(pairs[static_cast<size_t>(start_row + i) * 2u + 1u]);
+                return true;
+            }
+        }
 
         const IGlobalTPContext *global_ctx = globalTPContextForMTPCoordination();
         if (global_ctx && global_ctx->degree() > 1)
@@ -3237,6 +3364,21 @@ namespace llaminar2
                     "logits row",
                     terminal_logits->slice.byteOffset());
             }
+            else if (const auto &row = current_main_logits_publication_; prefix_layout_.terminal_logits_bytes == 0 &&
+                     row.valid && row.tensor && row.session_epoch == session_epoch_ && row.descriptor.supportsScalarMainConsumer())
+            {
+                // Without a prefix cache there is no archive width; this participant's own published row is the evidence.
+                hash_terminal_tensor(
+                    row.tensor,
+                    fp32LogitsRowBytes(row.tensor),
+                    &snapshot.terminal_logits_hash_available,
+                    &snapshot.terminal_logits_bytes,
+                    &snapshot.terminal_logits_hash,
+                    capture_policy.capture_terminal_logits_values
+                        ? &snapshot.terminal_logits_values
+                        : nullptr,
+                    "logits row");
+            }
 
             /*
              * The aggregate probe above is the durable correctness evidence.
@@ -4180,6 +4322,7 @@ namespace llaminar2
         mtp_sidecar_depth0_chained_cache_.resetReplayState();
         mtp_sidecar_depth0_chained_device_token_cache_.resetReplayState();
         mtp_sidecar_depth0_kv_only_cache_.resetReplayState();
+        mtp_sidecar_depth0_kv_only_cpu_prefill_cache_.resetReplayState();
         mtp_sidecar_depth0_kv_only_device_token_cache_.resetReplayState();
         for (auto &cache : mtp_sidecar_depth0_kv_only_batch_caches_)
         {
@@ -4535,32 +4678,35 @@ namespace llaminar2
                                  {"terminal_hidden_bytes", std::to_string(prefix_layout_.terminal_hidden_bytes)},
                              }
                            : std::vector<PrefixFingerprintField>{{"enabled", "false"}};
-        if (const auto &draft = prefix_layout_.dspark_endpoint)
+        if (const auto &draft = prefix_layout_.drafter_endpoint)
         {
             // Pair and packing identity are immutable. Sampling law and RNG
             // start fresh after restore and are not encoded as prefix state.
             const auto *model = dynamic_cast<const ModelContext *>(injected_model_ctx_.get());
             const auto *loader = model ? &model->concreteLoader() : nullptr;
-            const auto *manifest = loader ? loader->dsparkManifest() : nullptr;
-            const auto identity = loader ? loader->dsparkArtifactIdentity() : std::nullopt;
-            if (!manifest || !identity || !dspark_cpu_cold_ ||
-                manifest != &dspark_cpu_cold_->weights().manifest() ||
+            const auto *manifest = loader ? loader->drafterManifest() : nullptr;
+            const auto identity = loader ? loader->drafterArtifactIdentity() : std::nullopt;
+            const auto *cold = dspark_cpu_cold_ ? &dspark_cpu_cold_->weights().manifest()
+                : dspark_cuda_cold_ ? &dspark_cuda_cold_->weights().manifest() : nullptr;
+            if (!manifest || !identity || !cold || manifest != cold ||
                 loader->predictorMaterialization() != SharedPredictorMaterialization::Active ||
                 draft->geometry() != manifest->contextLayout())
-                throw std::logic_error("DSpark prefix fingerprint lost the original paired source or layout");
+                throw std::logic_error("Drafter prefix fingerprint lost the original paired source or layout");
             const auto format = manifest->kvFormat();
             const auto &geometry = draft->geometry();
-            material.mtp.push_back({"dspark.pair_revision", std::string(*identity)});
-            material.mtp.push_back({"dspark.endpoint_version", std::to_string(PrefixDSparkEndpointLayout::kWireVersion)});
-            material.mtp.push_back({"dspark.context_capacity", std::to_string(draft->contextCapacity())});
-            material.mtp.push_back({"dspark.window", std::to_string(geometry.window())});
-            material.mtp.push_back({"dspark.stages", std::to_string(geometry.stages())});
-            material.mtp.push_back({"dspark.entry_bytes", std::to_string(geometry.entryBytes())});
-            material.mtp.push_back({"dspark.head_dim", std::to_string(format.headDim)});
-            material.mtp.push_back({"dspark.rotary_dim", std::to_string(format.ropeDim)});
+            material.mtp.push_back({"drafter.method", std::string(drafterMethodName(manifest->method()))});
+            material.mtp.push_back({"drafter.origin", std::string(drafterOriginName(*loader->drafterOrigin()))});
+            material.mtp.push_back({"drafter.pair_revision", std::string(*identity)});
+            material.mtp.push_back({"drafter.endpoint_version", std::to_string(PrefixDrafterEndpointLayout::kWireVersion)});
+            material.mtp.push_back({"drafter.context_capacity", std::to_string(draft->contextCapacity())});
+            material.mtp.push_back({"drafter.window", std::to_string(geometry.window())});
+            material.mtp.push_back({"drafter.stages", std::to_string(geometry.stages())});
+            material.mtp.push_back({"drafter.entry_bytes", std::to_string(geometry.entryBytes())});
+            material.mtp.push_back({"drafter.head_dim", std::to_string(format.headDim)});
+            material.mtp.push_back({"drafter.rotary_dim", std::to_string(format.ropeDim)});
             const auto layers = manifest->targetLayers();
             for (std::size_t i = 0; i < layers.size(); ++i)
-                material.mtp.push_back({"dspark.capture." + std::to_string(i), std::to_string(layers[i])});
+                material.mtp.push_back({"drafter.capture." + std::to_string(i), std::to_string(layers[i])});
         }
 
         const bool model_is_moe = isPrefixCacheMoEModel();

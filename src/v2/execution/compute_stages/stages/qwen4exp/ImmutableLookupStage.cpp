@@ -166,7 +166,7 @@ const std::int32_t *ImmutableLookupStage::liveCount() const
 IComputeStage::CPURetainedTeamMode ImmutableLookupStage::cpuRetainedTeamMode() const noexcept
 {
     if (device().is_cpu() && std::holds_alternative<CPUStorage>(params_.storage) &&
-        params_.rows.capacity == 1 && !params_.rows.liveRows.has_value())
+        params_.rows.capacity >= 1 && params_.rows.capacity <= 16 && !params_.rows.liveRows.has_value())
         return CPURetainedTeamMode::CollectiveTeam;
     return CPURetainedTeamMode::None;
 }

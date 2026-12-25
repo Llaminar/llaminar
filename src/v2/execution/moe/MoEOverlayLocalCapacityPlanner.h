@@ -38,6 +38,7 @@
 #include "planning/VisionTowerMemoryDemand.h"
 
 #include <cstddef>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -145,7 +146,6 @@ namespace llaminar2
         /** Candidate graph rows; zero selects the configured maximum shape. */
         int resident_graph_rows = 0;
         /** Exact max rows embedded by every retained activation transaction. */
-        deepseek4::CountedRoutedArithmetic requested_routed_prefill_arithmetic = deepseek4::kDefaultCountedRoutedArithmetic;
         int activation_channel_row_capacity = 0;
         /** Main plus routed MTP graph families sharing each channel. */
         std::size_t activation_graph_family_count = 0;
@@ -190,7 +190,9 @@ namespace llaminar2
         const OriginalCPUPipelineProgram* original_cpu_stage_program=nullptr;
         /// Request vision tower (--mmproj) priced before expert capacity fills memory; absent without one.
         std::optional<VisionTowerMemoryDemand> vision_tower;
-
+        /// Declares one continuation member's drafter; the second argument counts the members. Required when the
+        /// rank plan speculates, so that expert capacity is resolved after the drafter's memory.
+        std::function<void(DevicePlanConfig &, int)> declare_speculation;
     };
 
     /** @brief Rank-local fixed BOM plus the exact graph-row shape it priced. */

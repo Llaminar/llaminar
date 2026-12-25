@@ -4,6 +4,9 @@
  */
 #pragma once
 #include "CUDADeepSeekV4PrefillIngress.h"
+#include "CUDADeepSeekV4GridVisits.cuh"
+#include "CUDADeepSeekV4IngressFFN.cuh"
+#include "CUDADeepSeekV4DSparkHCTape.cuh"
 #include "kernels/deepseek4/CUDADeepSeekV4RowPrimitives.cuh"
 #include "CUDADeepSeekV4PrefillQueryNormRope.cuh"
 #include "CUDADeepSeekV4PrefillIndexQuery.cuh"
@@ -36,10 +39,16 @@ namespace llaminar2::deepseek4::cuda::ingress
         wave::ResidentProjectionWave<2> query;
         HeadNormRopeArgs queryFinish, indexFinish;
         QueryFinishOwner queryOwner = QueryFinishOwner::FixedCTA;
+        IndexerArithmetic indexerArithmetic = IndexerArithmetic::Exact;
+        unsigned stripeDegree=0, stripeRank=0;
+        bool fusedSparseQuery = false; ///< Publish the main query as BF16 for the fused sparse owner.
+        bool bf16Trunk = false; ///< forward-wide BF16 residual trunk.
         wave::ResidentDenseK32Bank bank;
         IngressCompactStateBinding compressedAttention, compressedIndexer;
         IngressMember member = IngressMember::Original; ///< Exact cold-bound entry and selector geometry.
-        HCWriteArgs priorFFN;
+        IngressFFN priorFFN;
+        DSparkHCTapeView priorTape{}; ///< Bound only for the tap layers of a sharded DSpark target.
+        GridVisit visit{}; ///< Filled only when the parent seals the joined pre-sum.
     };
 
     /** @return Two warpgroup tile widths; partial rows use narrow tiles without changing the order. */
@@ -247,7 +256,7 @@ namespace llaminar2::deepseek4::cuda::ingress
                 counted_query::publishHead(a.queryFinish, task);
             // Index QAT owns disjoint heads; no scratch reuse edge from the
             // primary query warps, and compact state reads other projections.
-            counted_index_query::publish(a.indexFinish, indexHeads);
+            counted_index_query::publish(a.indexFinish, indexHeads, a.indexerArithmetic);
         }
         else
         {
@@ -261,23 +270,49 @@ namespace llaminar2::deepseek4::cuda::ingress
         }
     }
 
-    /** @brief Publish and join the previous block's in-place HC write before reading trunk rows. */
+    /**
+     * @brief Publish and join the previous block's in-place HC write before reading trunk rows.
+     * @tparam Tape Whether this entry can serve a tap layer of a sharded DSpark target.
+     */
+    template <bool Tape = true>
     __device__ __forceinline__ void publishPriorFFN(const PrefillIngressArgs &a, unsigned rows,
         cooperative_groups::grid_group grid)
     {
-        if (a.priorFFN.output)
+        if (a.priorFFN.write.output)
         {
             // Every HC output column is independent, including in-place trunk.
-            const auto width = static_cast<unsigned>(a.priorFFN.hidden);
+            const auto width = static_cast<unsigned>(a.priorFFN.write.hidden);
             // Keep the same work mapping and arithmetic. Expose shift/mask
             // indexing for the checkpoint's 4096 columns.
             const auto writeColumns = [&](unsigned columns) {
-                for (auto i = blockIdx.x * blockDim.x + threadIdx.x; i < rows * columns; i += gridDim.x * blockDim.x)
-                    cuda_detail::publishHCColumn(a.priorFFN, i / columns, static_cast<int>(i % columns), a.priorFFN.block[i]);
+                visitFFNColumns(a.priorFFN, rows, columns, [&](unsigned i, float value) {
+                    cuda_detail::publishHCColumn(a.priorFFN.write, i / columns, static_cast<int>(i % columns), value);
+                });
             };
             if (width == 4096u) writeColumns(4096u);
             else writeColumns(width);
             grid.sync();
+            if constexpr (Tape) if (a.priorTape.bank)
+            {
+                // Tap layers only: fold the lanes just stored, in the order the inline publishers use. A second copy
+                // of the column writer would double its code in every kernel that contains this ingress.
+                const auto &write = a.priorFFN.write;
+                const auto &tape = a.priorTape;
+                const auto kept = static_cast<unsigned>(tape.retainedRows);
+                const auto skip = rows > kept ? rows - kept : 0u;
+                const auto columns = static_cast<std::size_t>(rows - skip) * width;
+                const auto stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+                for (auto i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < columns; i += stride)
+                {
+                    const auto row = i / width, column = i % width;
+                    const float *lanes = write.output + (skip + row) * write.hc * width + column;
+                    DSparkHCLaneMean mean{.retained = true};
+                    for (int lane = 0; lane < write.hc; ++lane) mean(lane, lanes[static_cast<std::size_t>(lane) * width]);
+                    tape.bank[(row * tape.layers + tape.ordinal) * width + column] =
+                        __fdiv_rn(mean.value, static_cast<float>(write.hc));
+                }
+                grid.sync();
+            }
         }
     }
 } // namespace llaminar2::deepseek4::cuda::ingress

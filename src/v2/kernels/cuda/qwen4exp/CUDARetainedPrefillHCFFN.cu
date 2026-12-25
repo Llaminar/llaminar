@@ -32,12 +32,28 @@ namespace detail
     const void *lookupPrefillHCFFNShard2Entry(PrefillHCFFNCodebookShard shard, int iqd_sub_mode) noexcept;
     const void *lookupPrefillHCFFNShard3Entry(PrefillHCFFNCodebookShard shard, int iq2_sub_mode) noexcept;
     const void *lookupPrefillHCFFNShard4Entry(PrefillHCFFNCodebookShard shard) noexcept;
+    const void *lookupPrefillHCFFNShard5Entry(PrefillHCFFNCodebookShard shard) noexcept;
+    const void *lookupPrefillHCFFNShardFloatEntry() noexcept;
     const void *lookupPrefillHCFFNShardCompatEntry() noexcept;
 } // namespace detail
 
 namespace
 {
     constexpr unsigned kThreads = 256u;
+
+    bool isFloatingWeight(const PrefillMatrixOperand &op) noexcept
+    {
+        return op.encoding == WeightEncoding::FP16 ||
+               op.encoding == WeightEncoding::BF16 ||
+               op.encoding == WeightEncoding::FP32;
+    }
+
+    bool isFloatOrQ8OrAbsent(const PrefillMatrixOperand &op) noexcept
+    {
+        return op.encoding == WeightEncoding::Absent ||
+               isFloatingWeight(op) ||
+               (op.encoding == WeightEncoding::NativeQuantised && op.quantised.codebook_id == 19u);
+    }
 
     bool validOperand(const PrefillMatrixOperand &op, int n, int k, bool allow_floating) noexcept
     {
@@ -64,8 +80,12 @@ PrefillHCFFNAdmission prepareCUDARetainedPrefillHCFFN(
     const std::size_t req_scratch = populateCUDAPrefillHCFFNScratchOffsets(
         inv.row_capacity, inv.hidden, inv.low_rank, inv.num_experts, inv.top_k,
         inv.routed_intermediate, inv.shared_intermediate, inv.scratch_off,
-        &inv.overlay_routed_in_partials);
+        &inv.overlay_routed_in_partials, inv.routed_has_floating);
     const bool fold_and_combine = (inv.overlay == nullptr);
+    const bool direct_descs_ok = inv.runtime_layer != nullptr ||
+        (inv.routed_has_floating
+            ? (inv.direct_floating_gate_descs && inv.direct_floating_up_descs && inv.direct_floating_down_descs)
+            : (inv.direct_gate_descs && inv.direct_up_descs && inv.direct_down_descs));
     if ((fold_and_combine ? (inv.row_capacity <= 1) : (inv.row_capacity <= 0)) ||
         inv.hidden <= 0 || (inv.hidden % 64) != 0 ||
         inv.low_rank <= 0 || (inv.low_rank % 32) != 0 ||
@@ -76,19 +96,19 @@ PrefillHCFFNAdmission prepareCUDARetainedPrefillHCFFN(
         !inv.hc_raw_down_out || !inv.hc_read_logits_out || !inv.hc_mixed_out ||
         !inv.routing_indices_out || !inv.routing_weights_out ||
         !inv.route_partials || (fold_and_combine && !inv.combined_out) ||
-        !validOperand(inv.hc_down, inv.low_rank, 4 * inv.hidden, false) ||
-        !validOperand(inv.hc_up, 4 * inv.hidden, inv.low_rank, false) ||
+        !validOperand(inv.hc_down, inv.low_rank, 4 * inv.hidden, true) ||
+        !validOperand(inv.hc_up, 4 * inv.hidden, inv.low_rank, true) ||
         !validOperand(inv.router_weights, inv.num_experts, inv.hidden, true) ||
-        (!inv.runtime_layer && (!inv.direct_gate_descs || !inv.direct_up_descs || !inv.direct_down_descs)) ||
+        !direct_descs_ok ||
         !inv.scratch || inv.scratch_bytes < req_scratch)
     {
         throw std::invalid_argument("CUDARetainedPrefillHCFFN received invalid operands or scratch");
     }
     if (inv.shared_intermediate > 0 &&
         (!inv.shared_output || (fold_and_combine && !inv.shared_gate_inp) ||
-         !validOperand(inv.shared_gate, inv.shared_intermediate, inv.hidden, false) ||
-         !validOperand(inv.shared_up, inv.shared_intermediate, inv.hidden, false) ||
-         !validOperand(inv.shared_down, inv.hidden, inv.shared_intermediate, false)))
+         !validOperand(inv.shared_gate, inv.shared_intermediate, inv.hidden, true) ||
+         !validOperand(inv.shared_up, inv.shared_intermediate, inv.hidden, true) ||
+         !validOperand(inv.shared_down, inv.hidden, inv.shared_intermediate, true)))
     {
         throw std::invalid_argument("CUDARetainedPrefillHCFFN received invalid shared expert operands");
     }
@@ -96,6 +116,12 @@ PrefillHCFFNAdmission prepareCUDARetainedPrefillHCFFN(
     if (!llaminar2::cudamoe_detail::ensureCudaMoEIQGridTablesInitialized(device.ordinal) ||
         !cudaNativeEmbeddingIQTableView(device.ordinal, &inv.iq_tables))
         throw std::runtime_error("CUDARetainedPrefillHCFFN failed to initialize device IQ lookup tables");
+
+    const bool has_core_float =
+        isFloatingWeight(inv.hc_down) || isFloatingWeight(inv.hc_up) ||
+        inv.routed_has_floating ||
+        (inv.shared_intermediate > 0 &&
+         (isFloatingWeight(inv.shared_gate) || isFloatingWeight(inv.shared_up) || isFloatingWeight(inv.shared_down)));
 
     const int sh_g_cb = inv.shared_intermediate > 0 ? int(inv.shared_gate.quantised.codebook_id) : 19;
     const int sh_u_cb = inv.shared_intermediate > 0 ? int(inv.shared_up.quantised.codebook_id) : 19;
@@ -105,37 +131,64 @@ PrefillHCFFNAdmission prepareCUDARetainedPrefillHCFFN(
     const bool router_quant = (inv.router_weights.encoding == WeightEncoding::NativeQuantised);
     const int router_cb = router_quant ? int(inv.router_weights.quantised.codebook_id) : 19;
 
-    const PrefillHCFFNCodebookShard shard = selectPrefillHCFFNCodebookShard(
-        int(inv.hc_down.quantised.codebook_id), int(inv.hc_up.quantised.codebook_id),
-        sh_g_cb, sh_u_cb, sh_d_cb,
-        inv.routed_gate_up_codebook_mask, inv.routed_down_codebook_mask,
-        inj_quant, router_quant, router_cb, inj_cb);
-
+    PrefillHCFFNCodebookShard shard = PrefillHCFFNCodebookShard::GeneralCompat;
     const void *entry = nullptr;
-    if (shard == PrefillHCFFNCodebookShard::ShardIQc && !inv.routed_gate_up_all_coded)
+    if (has_core_float)
     {
-        entry = detail::lookupPrefillHCFFNShard3Entry(PrefillHCFFNCodebookShard::ShardIQ2, 3);
+        const std::uint64_t non_q8_mask = ~(std::uint64_t{1} << 19);
+        const bool float_q8_only =
+            isFloatOrQ8OrAbsent(inv.hc_down) && isFloatOrQ8OrAbsent(inv.hc_up) &&
+            isFloatOrQ8OrAbsent(inv.hc_injection) && isFloatOrQ8OrAbsent(inv.router_weights) &&
+            (inv.shared_intermediate <= 0 ||
+             (isFloatOrQ8OrAbsent(inv.shared_gate) && isFloatOrQ8OrAbsent(inv.shared_up) &&
+              isFloatOrQ8OrAbsent(inv.shared_down))) &&
+            ((inv.routed_gate_up_codebook_mask & non_q8_mask) == 0u) &&
+            ((inv.routed_down_codebook_mask & non_q8_mask) == 0u);
+        if (float_q8_only)
+        {
+            shard = PrefillHCFFNCodebookShard::FloatMixed;
+            entry = detail::lookupPrefillHCFFNShardFloatEntry();
+        }
+        else
+        {
+            shard = PrefillHCFFNCodebookShard::GeneralCompat;
+            entry = detail::lookupPrefillHCFFNShardCompatEntry();
+        }
     }
     else
     {
-        int iq2_sub_mode = 3;
-        if (shard == PrefillHCFFNCodebookShard::ShardIQ2 && inv.routed_gate_up_all_coded)
+        shard = selectPrefillHCFFNCodebookShard(
+            int(inv.hc_down.quantised.codebook_id), int(inv.hc_up.quantised.codebook_id),
+            sh_g_cb, sh_u_cb, sh_d_cb,
+            inv.routed_gate_up_codebook_mask, inv.routed_down_codebook_mask,
+            inj_quant, router_quant, router_cb, inj_cb);
+
+        if (shard == PrefillHCFFNCodebookShard::ShardIQc && !inv.routed_gate_up_all_coded)
         {
-            if (inv.routed_gate_up_codebook_mask == (std::uint64_t{1} << 15))
-                iq2_sub_mode = 0;
-            else if (inv.routed_gate_up_codebook_mask == (std::uint64_t{1} << 14))
-                iq2_sub_mode = 1;
-            else if (inv.routed_gate_up_codebook_mask == ((std::uint64_t{1} << 13) | (std::uint64_t{1} << 15)))
-                iq2_sub_mode = 2;
+            entry = detail::lookupPrefillHCFFNShard3Entry(PrefillHCFFNCodebookShard::ShardIQ2, 3);
         }
-        const int iqd_sub_mode =
-            (shard == PrefillHCFFNCodebookShard::ShardIQd &&
-             inv.routed_gate_up_codebook_mask != (std::uint64_t{1} << 4)) ? 1 : 0;
-        entry = detail::lookupPrefillHCFFNShard1Entry(shard);
-        if (!entry) entry = detail::lookupPrefillHCFFNShard2Entry(shard, iqd_sub_mode);
-        if (!entry) entry = detail::lookupPrefillHCFFNShard3Entry(shard, iq2_sub_mode);
-        if (!entry) entry = detail::lookupPrefillHCFFNShard4Entry(shard);
-        if (!entry) entry = detail::lookupPrefillHCFFNShardCompatEntry();
+        else
+        {
+            int iq2_sub_mode = 3;
+            if (shard == PrefillHCFFNCodebookShard::ShardIQ2 && inv.routed_gate_up_all_coded)
+            {
+                if (inv.routed_gate_up_codebook_mask == (std::uint64_t{1} << 15))
+                    iq2_sub_mode = 0;
+                else if (inv.routed_gate_up_codebook_mask == (std::uint64_t{1} << 14))
+                    iq2_sub_mode = 1;
+                else if (inv.routed_gate_up_codebook_mask == ((std::uint64_t{1} << 13) | (std::uint64_t{1} << 15)))
+                    iq2_sub_mode = 2;
+            }
+            const int iqd_sub_mode =
+                (shard == PrefillHCFFNCodebookShard::ShardIQd &&
+                 inv.routed_gate_up_codebook_mask != (std::uint64_t{1} << 4)) ? 1 : 0;
+            entry = detail::lookupPrefillHCFFNShard1Entry(shard);
+            if (!entry) entry = detail::lookupPrefillHCFFNShard2Entry(shard, iqd_sub_mode);
+            if (!entry) entry = detail::lookupPrefillHCFFNShard3Entry(shard, iq2_sub_mode);
+            if (!entry) entry = detail::lookupPrefillHCFFNShard4Entry(shard);
+            if (!entry) entry = detail::lookupPrefillHCFFNShard5Entry(shard);
+            if (!entry) entry = detail::lookupPrefillHCFFNShardCompatEntry();
+        }
     }
 
     if (shard == PrefillHCFFNCodebookShard::GeneralCompat)

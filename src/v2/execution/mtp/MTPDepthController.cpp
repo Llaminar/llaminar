@@ -233,18 +233,23 @@ namespace llaminar2
             uint8_t{0});
         mtp2_entry_idx_ = mtp2::selectGeneratedMTPDynamicPolicy2Index(
             config_.backend, config_.model_class, verify_mode_,
-            config_.scope.verifier_width_policy, config_.scope.tp_width, config_.scope.pp_stages);
+            config_.scope.verifier_width_policy, config_.scope.tp_width, config_.scope.pp_stages,
+            config_.scope.hidden_dim);
         mtp2_policy_ = mtp2::resolveGeneratedMTPDynamicPolicy2Entry(
             config_.backend, config_.model_class, verify_mode_, config_.scope);
         mtp2::MTPPrefixHistogram32B::clear(mtp2_prefix_hist_.data());
         mtp2_draft_conf_q15_.fill(0u);
         mtp2_survival_ = 1.0f;
-        mtp2_lambda_ = (mtp2_policy_.valid && mtp2_policy_.initial_lambda_tok_per_us > 0.0f)
+        const float raw_init_lam = (mtp2_policy_.valid && mtp2_policy_.initial_lambda_tok_per_us > 0.0f)
             ? mtp2_policy_.initial_lambda_tok_per_us : 0.00025f;
+        const float t0_us = (mtp2_entry_idx_ >= 0)
+            ? mtp2::lookupGeneratedMTP2TransactionCostUs(mtp2_entry_idx_, 0u) : 0.0f;
+        mtp2_lambda_ = mtp2::clampRenewalRateToSerialFloor(raw_init_lam, t0_us);
         mtp2_ema_l_ = (mtp2_policy_.valid && mtp2_policy_.prior_tokens > 0.0f)
             ? mtp2_policy_.prior_tokens : 4.0f;
         mtp2_ema_t_ = mtp2::mtp2DivRn(mtp2_ema_l_, mtp2_lambda_);
         mtp2_issued_drafts_ = 0;
+        mtp2_transaction_per_hop_active_ = false;
     }
 
     bool MTPDepthController::depthZeroProbeReady() const
@@ -276,12 +281,16 @@ namespace llaminar2
         mtp2::MTPPrefixHistogram32B::clear(mtp2_prefix_hist_.data());
         mtp2_draft_conf_q15_.fill(0u);
         mtp2_survival_ = 1.0f;
-        mtp2_lambda_ = (mtp2_policy_.valid && mtp2_policy_.initial_lambda_tok_per_us > 0.0f)
+        const float raw_init_lam = (mtp2_policy_.valid && mtp2_policy_.initial_lambda_tok_per_us > 0.0f)
             ? mtp2_policy_.initial_lambda_tok_per_us : 0.00025f;
+        const float t0_us = (mtp2_entry_idx_ >= 0)
+            ? mtp2::lookupGeneratedMTP2TransactionCostUs(mtp2_entry_idx_, 0u) : 0.0f;
+        mtp2_lambda_ = mtp2::clampRenewalRateToSerialFloor(raw_init_lam, t0_us);
         mtp2_ema_l_ = (mtp2_policy_.valid && mtp2_policy_.prior_tokens > 0.0f)
             ? mtp2_policy_.prior_tokens : 4.0f;
         mtp2_ema_t_ = mtp2::mtp2DivRn(mtp2_ema_l_, mtp2_lambda_);
         mtp2_issued_drafts_ = 0;
+        mtp2_transaction_per_hop_active_ = false;
         std::fill(rejected_depths_.begin(), rejected_depths_.end(), uint8_t{0});
     }
 
@@ -289,6 +298,11 @@ namespace llaminar2
     {
         mtp2_survival_ = 1.0f;
         mtp2_issued_drafts_ = 0;
+        mtp2_transaction_per_hop_active_ =
+            (config_.mode == MTPDepthPolicyMode::Dynamic &&
+             config_.min_depth > 0 &&
+             config_.use_generated_policy &&
+             mtp2_policy_.valid);
         mtp2_draft_conf_q15_.fill(0u);
     }
 
@@ -606,6 +620,9 @@ namespace llaminar2
         }
         if (observation.publication && observation.publication->modelStopped())
         {
+            mtp2_survival_ = 1.0f;
+            mtp2_issued_drafts_ = 0;
+            mtp2_transaction_per_hop_active_ = false;
             decision.reason = MTPDepthDecisionReason::ModelStopped;
             last_decision_ = decision;
             return decision;
@@ -613,6 +630,22 @@ namespace llaminar2
 
         if (observation.budget_limited || observation.effective_depth <= 0)
         {
+            const bool active_per_hop =
+                mtp2_issued_drafts_ > 0 || mtp2_transaction_per_hop_active_;
+            mtp2_survival_ = 1.0f;
+            mtp2_issued_drafts_ = 0;
+            mtp2_transaction_per_hop_active_ = false;
+            if (active_per_hop &&
+                config_.mode == MTPDepthPolicyMode::Dynamic &&
+                config_.min_depth > 0 &&
+                config_.use_generated_policy &&
+                mtp2_policy_.valid)
+            {
+                current_depth_ = config_.max_depth;
+                decision.new_depth = current_depth_;
+                decision.recommended_depth = current_depth_;
+                decision.changed = decision.new_depth != decision.old_depth;
+            }
             decision.reason = MTPDepthDecisionReason::BudgetLimited;
             last_decision_ = decision;
             return decision;
@@ -651,18 +684,28 @@ namespace llaminar2
                     static_cast<float>(accepted_prefix + 1),
                     cost_us, eta);
                 if (next_lam > 0.0f)
-                    mtp2_lambda_ = next_lam;
+                {
+                    const float t0_us = mtp2::lookupGeneratedMTP2TransactionCostUs(mtp2_entry_idx_, 0u);
+                    mtp2_lambda_ = mtp2::clampRenewalRateToSerialFloor(next_lam, t0_us);
+                }
             }
         }
         const int active_mtp2_issued = mtp2_issued_drafts_;
+        const bool active_mtp2_per_hop = mtp2_transaction_per_hop_active_;
         mtp2_survival_ = 1.0f;
         mtp2_issued_drafts_ = 0;
+        mtp2_transaction_per_hop_active_ = false;
 
+        // Regime B (per-hop Dynamic MTP 2.0): every eligible transaction —
+        // including prompt-suffix bypass transactions where neural drafting was
+        // skipped (`active_mtp2_issued == 0`, `active_mtp2_per_hop == true`) —
+        // stays in Regime B and restores full envelope capacity (`max_depth`),
+        // matching `SamplingMath.h` device-controller parity bit-for-bit.
         if (config_.mode == MTPDepthPolicyMode::Dynamic &&
             config_.min_depth > 0 &&
             config_.use_generated_policy &&
             mtp2_policy_.valid &&
-            active_mtp2_issued > 0)
+            (active_mtp2_issued > 0 || active_mtp2_per_hop))
         {
             ++window_.verifier_runs;
             window_.attempted_draft_tokens += static_cast<uint64_t>(mtp2_played);

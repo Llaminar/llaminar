@@ -1299,3 +1299,79 @@ TEST(Test__MPIBootstrap, AutomaticMultiNumaBackendDiscoveryResolvesEligibleParti
                   (std::set<int>{0}));
     }
 }
+
+/**
+ * @test Explicit `--threads <N>` updates pre-MPI launch config, startup summary
+ *       banner (`OpenMP: <N> threads/rank`), and socket PE reservation without
+ *       exceeding physical cores/rank when SMT counts are requested across ranks.
+ */
+TEST(Test__MPIBootstrap, ExplicitThreadsFlagUpdatesBootstrapSummaryAndLaunchCommand)
+{
+    using namespace llaminar2;
+
+    CPUTopology topology{};
+    topology.num_sockets = 2;
+    topology.physical_cores = 56;
+    topology.logical_cores = 112;
+    topology.cores_per_socket = 28;
+    topology.threads_per_core = 2;
+    topology.numa_nodes = 2;
+    topology.hyperthreading = true;
+
+    MPIEnvironmentInfo env{};
+    env.is_mpi_process = false;
+
+    for (const int requested_threads : {4, 7, 14, 28})
+    {
+        OrchestrationConfig cfg = OrchestrationConfig::defaults();
+        cfg.n_threads = requested_threads;
+
+        MPILaunchConfig launch = MPIBootstrap::getDefaultConfig(topology);
+        launch.num_procs = 2;
+        launch.omp_threads_per_rank = topology.cores_per_socket;
+        MPIBootstrapPhase::applyRequestedOpenMPThreads(launch, cfg);
+
+        EXPECT_EQ(launch.omp_threads_per_rank, requested_threads);
+
+        ::testing::internal::CaptureStdout();
+        MPIBootstrap::printConfigurationSummary(topology, launch, env);
+        const std::string banner = ::testing::internal::GetCapturedStdout();
+        EXPECT_NE(banner.find("OpenMP: " + std::to_string(requested_threads) + " threads/rank"),
+                  std::string::npos)
+            << "Banner did not reflect --threads " << requested_threads << ":\n" << banner;
+
+        const auto cmd = buildCommand(launch, topology);
+        EXPECT_TRUE(contains(cmd, "socket:PE=" + std::to_string(requested_threads)));
+    }
+
+    // SMT thread count above cores_per_socket on 2 ranks keeps banner at 56 while
+    // capping OpenMPI physical PE reservation to 28 physical cores per rank.
+    {
+        OrchestrationConfig smt_cfg = OrchestrationConfig::defaults();
+        smt_cfg.n_threads = 56;
+        MPILaunchConfig launch = MPIBootstrap::getDefaultConfig(topology);
+        launch.num_procs = 2;
+        launch.omp_threads_per_rank = topology.cores_per_socket;
+        MPIBootstrapPhase::applyRequestedOpenMPThreads(launch, smt_cfg);
+        EXPECT_EQ(launch.omp_threads_per_rank, 56);
+
+        ::testing::internal::CaptureStdout();
+        MPIBootstrap::printConfigurationSummary(topology, launch, env);
+        const std::string banner = ::testing::internal::GetCapturedStdout();
+        EXPECT_NE(banner.find("OpenMP: 56 threads/rank"), std::string::npos);
+
+        const auto cmd = buildCommand(launch, topology);
+        EXPECT_TRUE(contains(cmd, "socket:PE=28"));
+    }
+
+    // Default n_threads == -1 preserves topology cores_per_socket untouched.
+    {
+        OrchestrationConfig auto_cfg = OrchestrationConfig::defaults();
+        EXPECT_EQ(auto_cfg.n_threads, -1);
+        MPILaunchConfig launch = MPIBootstrap::getDefaultConfig(topology);
+        launch.num_procs = 2;
+        launch.omp_threads_per_rank = topology.cores_per_socket;
+        MPIBootstrapPhase::applyRequestedOpenMPThreads(launch, auto_cfg);
+        EXPECT_EQ(launch.omp_threads_per_rank, 28);
+    }
+}

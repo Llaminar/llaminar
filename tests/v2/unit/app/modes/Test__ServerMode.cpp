@@ -144,6 +144,42 @@ TEST(Test__ServerMode, ImageEncoderRetiresBeforeExclusiveRunnerShutdown)
     EXPECT_TRUE(ctx.runner); // terminal metrics still have a live object
 }
 
+/**
+ * @test Small SSE writes must not wait for an ACK of the previous chunk.
+ *
+ * Inspect the accepted endpoint, not the client or a flag in the HTTP library.
+ * Use the bound production listener before starting any worker so the test is
+ * the only acceptor. A latency threshold would depend on the peer's ACK policy.
+ */
+TEST(Test__ServerMode, StreamingConnectionDisablesNagle)
+{
+    httplib::Server server;
+    configureInferenceHttpServer(server, 1);
+    socket_t listener = INVALID_SOCKET;
+    server.set_socket_options([&](socket_t socket) {
+        httplib::default_socket_options(socket);
+        listener = socket;
+    });
+    const int port = server.bind_to_any_port("127.0.0.1");
+    ASSERT_GT(port, 0);
+    const httplib::detail::scope_exit close_listener([&] { httplib::detail::close_socket(listener); });
+    const socket_t client = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    ASSERT_NE(client, INVALID_SOCKET);
+    const httplib::detail::scope_exit close_client([&] { httplib::detail::close_socket(client); });
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(static_cast<uint16_t>(port));
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ASSERT_EQ(::connect(client, reinterpret_cast<const sockaddr *>(&address), sizeof(address)), 0);
+    const socket_t accepted = ::accept(listener, nullptr, nullptr);
+    ASSERT_NE(accepted, INVALID_SOCKET);
+    const httplib::detail::scope_exit close_accepted([&] { httplib::detail::close_socket(accepted); });
+    int enabled = 0;
+    socklen_t size = sizeof(enabled);
+    ASSERT_EQ(::getsockopt(accepted, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<char *>(&enabled), &size), 0);
+    EXPECT_EQ(enabled, 1);
+}
+
 /** @brief An idle non-streaming client cannot retain the only worker. */
 TEST(Test__ServerMode, HTTPConnection_ReleasesWorkerAfterOrdinaryResponse)
 {

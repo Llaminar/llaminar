@@ -71,7 +71,7 @@ enum class ModelChatTemplateSource : std::uint8_t
 enum class ModelPredictorPairing : std::uint8_t
 {
     LearnedSidecar, ///< Learned MTP layers resolved through the target's sidecar manifest.
-    DSparkBlock,    ///< DSpark block drafter: own file, own context; validated as a pair.
+    TargetOwnedDrafter, ///< DeepSeek-V4 drafter directory (DSpark or NextN), embedded or external; validated as a pair.
 };
 
 /** @brief Dense tensor-parallel contract of the main layers. */
@@ -89,13 +89,6 @@ enum class ModelMemoryGeometry : std::uint8_t
 {
     Standard,   ///< KV-cache geometry from the generic GGUF fields.
     DeepSeekV4, ///< DeepSeekV4MemoryGeometry: compact KV records and model-owned banks.
-};
-
-/** @brief Process-fixed diagnostic arithmetic switches a model honours. */
-enum class ModelDiagnosticArithmetic : std::uint8_t
-{
-    None,       ///< No model-specific diagnostic arithmetic.
-    DeepSeekV4, ///< LLAMINAR_DSV4_* switches (config/DeepSeekV4FastArithmeticAdmission.h).
 };
 
 /** @brief Architecture-specific CUDA objects a model needs in this binary. */
@@ -125,6 +118,13 @@ struct ModelCapabilities
     ModelBackendSupport compute{};
     /** @brief Admission diagnostic for a compute role on an unsupported backend. */
     std::string_view unsupported_backend_message = "Model architecture does not support this compute backend";
+    /**
+     * @brief A ROCm participant must be the only one: one GPU runs the whole
+     * model. Splits, expert tiers and hosted experts are rejected at admission.
+     */
+    bool rocm_whole_model_only = false;
+    /** @brief Admission diagnostic for a ROCm participant beside any other one. */
+    std::string_view rocm_whole_model_message{};
     /** @brief CUDA objects this binary must contain for a given device capability. */
     ModelCUDABuildRequirement cuda_build_requirement = ModelCUDABuildRequirement::None;
     /** @brief Admission diagnostic for a CUDA device this binary cannot serve. */
@@ -141,16 +141,20 @@ struct ModelCapabilities
     std::string_view learned_mtp_message{};
     /** @brief How a separate predictor GGUF pairs with the target. */
     ModelPredictorPairing predictor_pairing = ModelPredictorPairing::LearnedSidecar;
-    /** @brief Continuation backends on which a DSpark block drafter is admitted (greedy). */
+    /** @brief Continuation backends on which a DSpark block drafter is admitted. */
     ModelBackendSupport dspark{false, false, false};
-    /** @brief Admission diagnostic for a predictor GGUF (`--mtp-model`) on a backend without DSpark admission. */
-    std::string_view dspark_message{};
+    /** @brief Continuation backends on which a V4 learned NextN drafter is admitted. */
+    ModelBackendSupport nextn{false, false, false};
+    /** @brief Whether an admitted CUDA drafter may also run on one local dense tensor-parallel domain. */
+    bool drafter_cuda_tensor_parallel = false;
+    /** @brief Whether that domain may also use CPU expert shards on the same host. */
+    bool drafter_cuda_cpu_experts = false;
+    /** @brief Admission diagnostic for a drafter on a backend that does not admit its method. */
+    std::string_view drafter_message{};
     /** @brief Continuation backends on which a vision projector (`--mmproj`) and image rows are supported. */
     ModelBackendSupport prompt_images{false, false, false};
     /** @brief Admission diagnostic for `--mmproj` on a continuation backend without image support. */
     std::string_view prompt_images_message = "--mmproj is implemented for DeepSeek-V4 vision checkpoints only";
-    /** @brief Diagnostic arithmetic switches honoured by this model. */
-    ModelDiagnosticArithmetic diagnostic_arithmetic = ModelDiagnosticArithmetic::None;
     /**
      * @brief Routed experts are non-gated (up/down only): the planning sample
      * prices the up projection in the gate slot. Only this declared identity
@@ -193,11 +197,13 @@ constexpr ModelCapabilities modelCapabilitiesOf(std::string_view architecture) n
         caps.attention_state = AttentionStateOwner::ModelBanks;
         caps.chat_template = ModelChatTemplateSource::DeepSeekV4Native;
         caps.memory_geometry = ModelMemoryGeometry::DeepSeekV4;
-        // Scored owned-row routing (sqrt-softplus selection and router gather)
-        // has no ROCm implementation and every compute role needs it, expert
-        // tiers included. Flip `rocm` when the native ROCm series is qualified.
-        caps.compute = {.cpu = true, .cuda = true, .rocm = false};
-        caps.unsupported_backend_message = "DeepSeek V4: ROCm unimplemented";
+        // The resident ROCm layer programs own complete, undivided layers.
+        // Shards, expert tiers and hosted experts have no ROCm program.
+        caps.compute = {.cpu = true, .cuda = true, .rocm = true};
+        caps.unsupported_backend_message = "DeepSeek V4: this compute backend is unimplemented";
+        caps.rocm_whole_model_only = true;
+        caps.rocm_whole_model_message = "DeepSeek V4: ROCm runs the whole model on one GPU; splitting it or its experts "
+                                        "between devices is unimplemented";
         // The published Hopper policy includes the sm_90a members; a binary
         // without them must not serve capability 9.0 with the original chain.
         caps.cuda_build_requirement = ModelCUDABuildRequirement::DeepSeekV4HopperSplit;
@@ -206,23 +212,21 @@ constexpr ModelCapabilities modelCapabilitiesOf(std::string_view architecture) n
         caps.pipeline_parallel_message = deepseek4::kPipelineParallelUnimplemented;
         caps.dense_tensor_parallel = ModelDenseTensorParallel::OriginalDomainFP32;
         caps.learned_mtp = false;
-        caps.learned_mtp_message = "DeepSeek V4: learned MTP (--mtp) is not supported";
-        caps.predictor_pairing = ModelPredictorPairing::DSparkBlock;
-        // The CPU and CUDA DSpark implementations (and their component and
-        // tiny-pair replays) are retained but admitted nowhere: the official
-        // checkpoint stores the drafter under its own mtp.* namespace, so
-        // DSpark must load from the main GGUF rather than a separate
-        // `--mtp-model` file. Flip a backend once that redesign is qualified.
-        caps.dspark = {.cpu = false, .cuda = false, .rocm = false};
-        caps.dspark_message = "DeepSeek V4: DSpark speculative decoding (--mtp-model) is not admitted yet; it will "
-                              "load from the main GGUF (see issue #94)";
+        caps.learned_mtp_message = "DeepSeek V4: --mtp needs a drafter, and this target embeds none; pack one with "
+                                   "scripts/deepseek4/export_drafter_gguf.py or name it with --mtp-model";
+        caps.predictor_pairing = ModelPredictorPairing::TargetOwnedDrafter;
+        // The two methods are admitted separately. A backend enters one of these
+        // records only with its own proposal graph, grouped target verification
+        // and accepted-state publication qualified on that backend.
+        caps.dspark = {.cpu = true, .cuda = false, .rocm = false};
+        caps.nextn = {.cpu = true, .cuda = false, .rocm = false};
+        caps.drafter_message = "DeepSeek V4: this drafter method is not admitted on the continuation backend";
         // The vision tower has CPU and CUDA implementations only; image
         // support is flipped separately from `compute.rocm`.
         caps.packed_cpu_kv = true;
         caps.prompt_images = {.cpu = true, .cuda = true, .rocm = false};
         caps.prompt_images_message = "DeepSeek V4: image prompts (--mmproj) are implemented on CPU and CUDA "
                                      "continuations only";
-        caps.diagnostic_arithmetic = ModelDiagnosticArithmetic::DeepSeekV4;
         return caps;
     }
     if (architecture == kNemoChonkArchitecture)

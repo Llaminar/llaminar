@@ -210,9 +210,22 @@ Qwen3.6-35B-A3B UD-IQ2_XXS (a file with an MTP layer) starts only on the pool, a
 decision 75: 1,019 kernels for 4 requests, where one kernel now prepares the queries and
 keys of an attention layer and four did before. The old path has 1,038 without MTP and 1,055
 with it, and 1,026 in both cases with buckets chosen by hand, and starts with none of them. So
-no model with MTP runs on this GPU on the old path, and a CPU run is the reference. Without MTP,
+this model does not run on this GPU on the old path, and a CPU run is its reference with MTP. Without MTP,
 the pool gives 16 requests in groups of 4 the tokens of their runs alone, also from reused
-prefixes. New prompts run at 174, 242 and 333 tokens/s for 1, 2 and 4 clients.
+prefixes. After the merge of `master` at `c5bea61ad`, new prompts run at 172, 233, 350 and 423 tokens/s
+for 1, 2, 4 and 8 clients (means of four rounds; one round before the merge gave 174, 242 and 333 for 1, 2 and 4).
+
+Qwen4-35B-A3B came with that merge (decision 81). It starts on this GPU on the old path, with its MTP on
+by default. Baseline of UD-IQ3_S there, with `--context-length 8192 --ngram-storage mmap`, two rounds:
+
+| Clients | Tokens/s, new prompts | Median time to first token | Tokens/s, repeated |
+|---|---|---|---|
+| 1 | 87 and 119 | 0.24 and 0.19 s | 141 and 139 |
+| 2 | 113 and 96 | 1.21 and 1.42 s | 145 and 131 |
+| 4 | 120 and 111 | 3.14 and 3.40 s | 148 and 141 |
+| 8 | 116 and 113 | 7.74 and 7.88 s | 143 and 137 |
+
+The rounds differ much; the cause is not known. The pool does not serve this model on a GPU yet.
 
 **Baseline of the old path** on the RTX 3090: Qwen3.5-35B-A3B UD-IQ2_XXS, context
 4,096, Integration build, greedy, 128 tokens per answer, streamed, at `517ba2b41`. That commit started only with
@@ -420,21 +433,31 @@ with the code.
   that is decided with a number from an AMD machine.
 
 **Complete suites on this host** (one RTX 3090, WSL2, x86 with AVX-512), with RAM and disk
-below the GPU: all 1,191 Unit tests pass. The CUDA preflight passes 674 of 860 tests; at
-`9a6b9af28` it was 576 of 843. No test that passed in an earlier run fails now.
-The other 186:
+below the GPU, for the merge of `master` at `c5bea61ad`: 1,194 of 1,195 Unit tests passed in the complete
+run. The other one asked for a tensor name that no model has; it is corrected and passes. The CUDA
+preflight passes 682 of 867 tests; before the merge it was 674 of 860. No test that passed before the merge
+fails now. The other 185:
 
 | Tests | Reason |
 |---|---|
 | 131 | They need a group of GPUs on one NUMA node; there is one GPU. |
 | 44 | They need a second GPU, by their own check or because they build `CUDA:1`. One of them is skipped because it copies between two GPUs. |
 | 1 | It needs `sm_90`. |
-| 4 | `CUDACountedCanonicalReturnReplay` and three `CanonicalRouteTicketAckRace_CUDA` tests pass with `CUDA_DEVICE_MAX_CONNECTIONS=32`. They run copies in 32 streams beside a stream that waits for the host. With the default number of hardware queues 2 or 3 of the copies wait behind it; a program without Llaminar shows the same. |
+| 3 | Three `CanonicalRouteTicketAckRace_CUDA` tests, and in earlier runs also `CUDACountedCanonicalReturnReplay`, pass with `CUDA_DEVICE_MAX_CONNECTIONS=32`. They run copies in 32 streams beside a stream that waits for the host. With the default number of hardware queues 2 or 3 of the copies wait behind it; a program without Llaminar shows the same. |
 | 5 | They fail in the same way on master (`884655e52`), built and run on this host: `GPURamPrefixArena_CUDA` and `MappedTransferProgressEpoch` reach their time limit, cases of `CUDAGraphCapture` find that waiting graphs hold up the copies of others, and `CUDA_MoEArrivalNativeGraphPool` and `CachedGraphReplayExecution_CUDA` fail in one check of a native graph pool. |
 | 1 | `CUDA_MoEOverlayPrefixRestoreArrivalBOM` ends with "Retained-parent ticket transaction failed" and then waits for a graph that never finishes. A graph of the GPU waits for an answer of the CPU there, as in `MappedTransferProgressEpoch`. That is ExpertOverlay, which the page pool does not use. On master the test ends earlier, because the GPU has no NUMA node there. |
 
 The planning tests among them pass since a GPU without a NUMA entry gets the only node of its
 host (`7253ee387`).
+
+**Two H100 NVL** (native Linux, kernel 4.18, `sm_90`), reported by the session on that host for
+`ac401bdc8`: 168 of the 170 preflight tests that need two GPUs pass. `CUDANoPeerGPUExpertBlobTransfer`
+cannot run there. `CapturedFixedRankGather_CUDA2` fails, with 166 MiB of graph memory where 132 are
+admitted: NCCL takes memory once, with its first collective, and the graph that records it is charged
+with that. After one collective outside a graph the growth is 0 MiB, and the test passes in 3 of 3 runs. The
+correction, which prices this memory where the communicator is set up, is open. `master` was not run.
+The kernels of the serving window, the sampler and the paged attention have no spills for `sm_90`.
+`CUDA_MoEOverlayPrefixRestoreArrivalBOM`, which never finishes here, passes there in 3 of 3 runs.
 
 A test fault on `gfx1151`, low priority: `V2_Integration_ROCm_MoELiveArrivalGridStride`
 computes the slots of one resident wave from the thread limit and gets 167, but the kernel
@@ -494,7 +517,12 @@ Open, in this order:
 3. Routed experts over ranks. The engine wants a CPU of its own for every rank
    there, so this needs a host with two sockets.
 4. Several forwards under way at once, one per stage, so that stages add speed.
-5. Several participants in one rank, and GPUs, after step 5.
+5. Several participants in one rank, and GPUs. Tensor parallelism over two CUDA cards of one
+   rank has begun, with DeepSeek-V4 Q8 as its first model (decisions 79 and 80). Proved on two
+   H100, without a model: collectives run inside the cases of a `SWITCH` in a `WHILE`. 1,000
+   windows with 17 bodies and 1,479 collectives gave exact sums. 82 injected differences between
+   the cards ended the window on both. The comparison costs at most 8 µs per step. A word written by the
+   host freed a waiting card within 8 ms, also from a sum of NCCL. No serving code exists for it yet.
 
 A rank waits for the disk of the slowest one: the session installs a transfer
 when its own rank has finished it, and the others wait for theirs.

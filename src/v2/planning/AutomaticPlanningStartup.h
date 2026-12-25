@@ -47,15 +47,18 @@ namespace llaminar2
         AutomaticPlanningPreparation(const OrchestrationConfig &request,
             const ClusterInventory &inventory, const std::shared_ptr<IMPIContext> &mpi,
             const PlanningModelMetadata &metadata, OrchestrationPlanningWorkload workload,
-            const PlanningModelSource *source)
+            const PlanningModelSource *source, std::optional<PlanningCUDAPeerPushBudgets> &peer_output)
             : request_(request), inventory_(inventory), mpi_(mpi), metadata_(metadata),
-              workload_(workload), source_(source) {}
+              workload_(workload), source_(source), peer_output_(peer_output) {}
         const OrchestrationConfig &request_;
         const ClusterInventory &inventory_;
         const std::shared_ptr<IMPIContext> &mpi_;
         const PlanningModelMetadata &metadata_;
         OrchestrationPlanningWorkload workload_;
         const PlanningModelSource *source_;
+        // Startup owns this output, separate from immutable calibration inputs.
+        // Only the production policy can publish it, after worker retirement.
+        std::optional<PlanningCUDAPeerPushBudgets> &peer_output_;
     };
 
     /** @brief Completed apply publication everywhere, with root-only search evidence. */

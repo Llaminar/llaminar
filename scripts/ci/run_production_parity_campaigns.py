@@ -1058,7 +1058,7 @@ def preflight_optional_hardware_requirements(
             continue
         device_labels = sorted(label for label in row.labels if label.startswith("Devices"))
         if (any(not re.fullmatch(r"Devices[1-9][0-9]*", label) for label in device_labels)
-                or any(not re.fullmatch(r"NativeISA-[a-z][a-z0-9_]*", label) for label in isa_labels)
+                or any(not re.fullmatch(r"NativeISA(?:Except)?-[a-z][a-z0-9_]*", label) for label in isa_labels)
                 or any(not re.fullmatch(r"StageSizes[1-9][0-9]*(?:x[1-9][0-9]*)+", label) for label in stage_labels)
                 or any(not re.fullmatch(r"RankSizes[1-9][0-9]*x[1-9][0-9]*", label) for label in rank_labels)):
             raise RuntimeError("malformed optional native geometry: " + row.name)
@@ -1066,7 +1066,7 @@ def preflight_optional_hardware_requirements(
         local_host = "LocalHostDevices" in row.labels
         local_ordinal_zero = "LocalHostOrdinal0" in row.labels
         if local_ordinal_zero and (not local_host or len(isa_labels) != 1 or row.mpi_ranks is not None):
-            raise RuntimeError("local ordinal-zero qualification needs a local non-MPI exact ISA: " + row.name)
+            raise RuntimeError("local ordinal-zero qualification needs a local non-MPI ISA rule: " + row.name)
         independent_reporters = "IndependentNUMAReporters" in row.labels
         if independent_reporters and (backends != {"CUDA", "ROCm"} or "DistinctNUMARanks" in row.labels):
             raise RuntimeError("independent reporters require both native families: " + row.name)
@@ -1120,7 +1120,8 @@ def preflight_optional_hardware_requirements(
                 requirement["peer_access"] = peer_contracts[next(iter(peer_labels))]
                 requirement["mpi_ranks"] = row.mpi_ranks
             if isa_labels:
-                requirement["native_isa"] = isa_labels[0].removeprefix("NativeISA-")
+                rule, isa = isa_labels[0].split("-", 1)
+                requirement["excluded_cuda_capability" if rule == "NativeISAExcept" else "native_isa"] = isa
             if stage_labels:
                 requirement["stage_sizes"] = [int(size) for size in stage_labels[0][10:].split("x")]
                 requirement["mpi_ranks"] = row.mpi_ranks

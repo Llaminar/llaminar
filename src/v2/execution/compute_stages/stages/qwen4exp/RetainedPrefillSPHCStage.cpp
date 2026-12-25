@@ -1305,12 +1305,16 @@ namespace llaminar2
             sp_p.hc_read_logits_scratch_id = BufferId::HIDDEN_STATE;
             sp_p.hc_raw_down_scratch = dynamic_cast<TensorBase *>(desc.hc_down.C);
             sp_p.hc_raw_down_scratch_id = desc.hc_down.c_buffer_id;
-            sp_p.hc_activated_down_scratch = desc.hc_up.hc_residual_down
-                ? desc.hc_up.hc_residual_down->activated
-                : sp_p.hc_raw_down_scratch;
-            sp_p.hc_activated_down_scratch_id = desc.hc_up.hc_residual_down
-                ? std::optional<BufferId>{desc.hc_up.hc_residual_down->buffer}
-                : desc.hc_down.c_buffer_id;
+            sp_p.hc_activated_down_scratch = desc.hc_activation
+                ? desc.hc_activation->output.tensor
+                : (desc.hc_up.hc_residual_down
+                       ? desc.hc_up.hc_residual_down->activated
+                       : sp_p.hc_raw_down_scratch);
+            sp_p.hc_activated_down_scratch_id = desc.hc_activation
+                ? std::optional<BufferId>{desc.hc_activation->output.buffer}
+                : (desc.hc_up.hc_residual_down
+                       ? std::optional<BufferId>{desc.hc_up.hc_residual_down->buffer}
+                       : desc.hc_down.c_buffer_id);
             if (desc.injection)
             {
                 sp_p.injection = desc.injection;

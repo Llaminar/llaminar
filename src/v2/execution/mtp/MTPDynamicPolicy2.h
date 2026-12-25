@@ -464,6 +464,28 @@ namespace llaminar2::mtp2
     }
 
     /**
+     * @brief Enforce the Bellman-Dinkelbach serial-decode lower bound
+     *        `lambda >= 1 / T(0)` (`PRIV = 0`, binary32 RNE bit-exact).
+     *
+     * Because the serial `d = 0` action always achieves renewal rate `1 / T(0)`,
+     * the optimal Bellman-Dinkelbach rate satisfies `lambda* >= 1 / T(0)`.
+     * Allowing the online EMA ratio `EMA(L) / EMA(T)` to fall below `1 / T(0)`
+     * during low-acceptance regimes drives per-hop stopping thresholds
+     * `tau_d = lambda * c_d` toward zero, creating a positive-feedback spiral
+     * that drafts deeper as acceptance degrades. Clamping `lambda` at `1 / T(0)`
+     * breaks that spiral while remaining inactive whenever speculation beats `d = 0`.
+     */
+    LLAMINAR_MTP2_HD float clampRenewalRateToSerialFloor(
+        float lambda_tok_per_us,
+        float serial_cost_t0_us) noexcept
+    {
+        if (!(serial_cost_t0_us > 0.0f))
+            return lambda_tok_per_us;
+        const float serial_floor = mtp2DivRn(1.0f, serial_cost_t0_us);
+        return (lambda_tok_per_us >= serial_floor) ? lambda_tok_per_us : serial_floor;
+    }
+
+    /**
      * @brief Track 105 exact 32-byte prefix histogram (`uint16_t[16]` in 8 `int32_t` words).
      *
      * Pure scalar bit operations; zero local device arrays (`PRIV = 0`).

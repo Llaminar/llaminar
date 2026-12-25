@@ -178,6 +178,7 @@ namespace {
 /** @brief Minimal packed publication: the kernel entry reads only these before its walk admission. */
 struct StuckRangePublication {
     int blocks_per_row = 8;
+    std::uint8_t superblock_phase = 0;
     [[nodiscard]] const std::uint8_t *interleavedBase() const noexcept { return nullptr; }
 };
 } // namespace
@@ -266,6 +267,7 @@ namespace {
 struct EmptyTilePublication {
     int blocks_per_row = 0;
     int N_padded = 64;
+    std::uint8_t superblock_phase = 0;
     [[nodiscard]] const std::uint8_t *interleavedBase() const noexcept { return nullptr; }
 };
 } // namespace

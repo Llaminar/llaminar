@@ -100,10 +100,10 @@ namespace llaminar2
             }
         }
         if (params_.shard_argmax_participants != 0 &&
-            (params_.shard_argmax_participants < 2 || params_.logits_row != 0 ||
+            (params_.shard_argmax_participants < 1 || params_.logits_row != 0 ||
              params_.apply_penalties || params_.first_transaction_diagnostic_device != nullptr))
         {
-            LOG_ERROR("[MTPDraftTokenPublicationStage] Compact shard-argmax mode requires >=2 participants, row 0, no penalties, and no diagnostics");
+            LOG_ERROR("[MTPDraftTokenPublicationStage] Compact shard-argmax mode requires >=1 participant, row 0, no penalties, and no diagnostics");
             return false;
         }
         return true;
@@ -176,11 +176,12 @@ namespace llaminar2
             }
         }
 
-        if (params_.shard_argmax_participants >= 2)
+        if (params_.shard_argmax_participants >= 1)
         {
-            const float *gathered_pairs =
-                params_.logits_row_device +
-                NativeVocabularyAllGatherStage::shardArgmaxGatherOffsetFloats(1);
+            const float *gathered_pairs = (params_.shard_argmax_participants >= 2)
+                ? (params_.logits_row_device +
+                   NativeVocabularyAllGatherStage::shardArgmaxGatherOffsetFloats(1))
+                : params_.logits_row_device;
             if (!params_.backend->enqueueFinalizeShardArgmaxPublishMTPChainDevice(
                     gathered_pairs,
                     params_.shard_argmax_participants,

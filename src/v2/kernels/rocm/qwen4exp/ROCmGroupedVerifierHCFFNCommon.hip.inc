@@ -1593,9 +1593,11 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                     inv.routing_weights_out[slot] = wt;
                     slot_eid[slot] = eid;
                     slot_wt[slot] = wt;
-                    const auto sel = router_native::runtime_intermediate_shard_row(rt, bank, eid);
-                    slot_loc[slot] =
-                        (sel.disposition == MoEIntermediateShardRowDisposition::Local) ? std::uint8_t{1} : std::uint8_t{0};
+                    const bool local_ok = (rt->intermediate_shard.localIntermediateColumns() != 0u)
+                        ? (router_native::runtime_intermediate_shard_row(rt, bank, eid).disposition ==
+                           MoEIntermediateShardRowDisposition::Local)
+                        : (bank.local_compute_mask[eid] != 0u);
+                    slot_loc[slot] = local_ok ? std::uint8_t{1} : std::uint8_t{0};
                 }
                 if (row + static_cast<int>(grid_size) < live)
                     workgroupJoin<WorkgroupJoinMemory::LDSOnly>();

@@ -58,6 +58,8 @@ namespace llaminar2::rocm::retained_prefill_gdn
         Q8Q6_Q8,
         Q4_Q8,
         Q4_Q4,
+        MixQ4568,
+        FloatMix,
         GeneralCompat,
     };
 
@@ -70,22 +72,32 @@ namespace llaminar2::rocm::retained_prefill_gdn
         std::uint8_t ssm_out_cb,
         bool common_fast_ok = true) noexcept
     {
-        if (!common_fast_ok || hc_down_cb != 19u || hc_up_cb != 19u)
+        if (!common_fast_ok)
             return PrefillGDNCodebookMode::GeneralCompat;
-        if (qkv_cb == 7u && z_cb == 8u && ssm_out_cb == 19u) return PrefillGDNCodebookMode::Q5Q6_Q8;
-        if (qkv_cb == 7u && z_cb == 8u && ssm_out_cb == 7u)  return PrefillGDNCodebookMode::Q5Q6_Q5;
-        if (qkv_cb == 19u && z_cb == 8u && ssm_out_cb == 19u) return PrefillGDNCodebookMode::Q8Q6_Q8;
-        if (qkv_cb != z_cb)
-            return PrefillGDNCodebookMode::GeneralCompat;
-        if (qkv_cb == 19u && ssm_out_cb == 19u) return PrefillGDNCodebookMode::Q8Only;
-        if (qkv_cb == 8u  && ssm_out_cb == 19u) return PrefillGDNCodebookMode::Q6_Q8;
-        if (qkv_cb == 8u  && ssm_out_cb == 8u)  return PrefillGDNCodebookMode::Q6_Q6;
-        if (qkv_cb == 19u && ssm_out_cb == 8u)  return PrefillGDNCodebookMode::Q8_Q6;
-        if (qkv_cb == 7u  && ssm_out_cb == 19u) return PrefillGDNCodebookMode::Q5_Q8;
-        if (qkv_cb == 7u  && ssm_out_cb == 7u)  return PrefillGDNCodebookMode::Q5_Q5;
-        if (qkv_cb == 8u  && ssm_out_cb == 7u)  return PrefillGDNCodebookMode::Q6_Q5;
-        if (qkv_cb == 5u  && ssm_out_cb == 19u) return PrefillGDNCodebookMode::Q4_Q8;
-        if (qkv_cb == 5u  && ssm_out_cb == 5u)  return PrefillGDNCodebookMode::Q4_Q4;
+        if (hc_down_cb == 19u && hc_up_cb == 19u)
+        {
+            if (qkv_cb == 7u && z_cb == 8u && ssm_out_cb == 19u) return PrefillGDNCodebookMode::Q5Q6_Q8;
+            if (qkv_cb == 7u && z_cb == 8u && ssm_out_cb == 7u)  return PrefillGDNCodebookMode::Q5Q6_Q5;
+            if (qkv_cb == 19u && z_cb == 8u && ssm_out_cb == 19u) return PrefillGDNCodebookMode::Q8Q6_Q8;
+            if (qkv_cb == z_cb)
+            {
+                if (qkv_cb == 19u && ssm_out_cb == 19u) return PrefillGDNCodebookMode::Q8Only;
+                if (qkv_cb == 8u  && ssm_out_cb == 19u) return PrefillGDNCodebookMode::Q6_Q8;
+                if (qkv_cb == 8u  && ssm_out_cb == 8u)  return PrefillGDNCodebookMode::Q6_Q6;
+                if (qkv_cb == 19u && ssm_out_cb == 8u)  return PrefillGDNCodebookMode::Q8_Q6;
+                if (qkv_cb == 7u  && ssm_out_cb == 19u) return PrefillGDNCodebookMode::Q5_Q8;
+                if (qkv_cb == 7u  && ssm_out_cb == 7u)  return PrefillGDNCodebookMode::Q5_Q5;
+                if (qkv_cb == 8u  && ssm_out_cb == 7u)  return PrefillGDNCodebookMode::Q6_Q5;
+                if (qkv_cb == 5u  && ssm_out_cb == 19u) return PrefillGDNCodebookMode::Q4_Q8;
+                if (qkv_cb == 5u  && ssm_out_cb == 5u)  return PrefillGDNCodebookMode::Q4_Q4;
+            }
+        }
+        const auto isQ4568 = [](std::uint8_t cb) noexcept {
+            return cb == 5u || cb == 7u || cb == 8u || cb == 19u;
+        };
+        if (isQ4568(hc_down_cb) && isQ4568(hc_up_cb) &&
+            isQ4568(qkv_cb) && isQ4568(z_cb) && isQ4568(ssm_out_cb))
+            return PrefillGDNCodebookMode::MixQ4568;
         return PrefillGDNCodebookMode::GeneralCompat;
     }
 
@@ -138,7 +150,8 @@ namespace llaminar2::rocm::retained_prefill_gdn
         PrefillProjectionOperand hc_down{};         ///< [R, 4H] NativeQuantised (all 18 codebooks).
         float *raw_down_out = nullptr;              ///< [M, R] FP32 raw down projection output.
         float *activated_down_out = nullptr;        ///< [M, R] FP32 /4-SiLU activated down output (may alias raw_down_out).
-        PrefillProjectionOperand hc_up{};           ///< [4H, R] NativeQuantised (all 18 codebooks).
+        PrefillProjectionOperand hc_up{};           ///< [4H, R] NativeQuantised (all 18 codebooks) or FP16/BF16/FP32.
+        bool hc_up_two_term = true;                 ///< True for TwoTermQ8 quantised hc_up; false for SingleQ8 / FloatingNative.
         float *read_logits_out = nullptr;           ///< [M, 4H] FP32 HC up logits.
         float *mixed_out = nullptr;                 ///< [M, H] FP32 branch-mixed hidden output.
 

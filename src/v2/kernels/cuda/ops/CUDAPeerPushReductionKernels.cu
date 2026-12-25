@@ -313,47 +313,64 @@ namespace llaminar2
                 }
             }
 
+            // Two independent LL64 packets per lane, one ordered walk over
+            // ranks. Each volatile relaxed system load still returns one
+            // indivisible epoch/payload word. Do not combine into a 128-bit
+            // transaction: the original tag protocol is per 64-bit packet.
             if (valid0)
             {
-                float sum = 0.0f;
+                float sum0 = 0.f, sum1 = 0.f;
                 for (int peer = 0; peer < layout.participants; ++peer)
                 {
-                    float val = own0;
+                    float val0 = own0, val1 = own1;
                     if (peer != binding.rank)
                     {
-                        std::uint32_t pbits = 0u;
-                        if (pollLLPacket(own_inbox + std::size_t(peer) * ll_stride + idx0, epoch32, binding.abort, pbits))
+                        const auto *const src = own_inbox + std::size_t(peer) * ll_stride;
+                        // A ragged single-value lane must never read the
+                        // suffix. Keep it outside the full-pair polling loop:
+                        // predicating the second word with the first creates
+                        // a dependency on that first load in the hot path.
+                        if (!valid1)
                         {
-                            aborted = true;
-                            break;
+                            std::uint32_t payload = 0u;
+                            aborted = pollLLPacket(src + idx0, epoch32, binding.abort, payload);
+                            if (aborted) break;
+                            val0 = __uint_as_float(payload);
                         }
-                        val = __uint_as_float(pbits);
+                        else for (unsigned spins = 0u;;)
+                        {
+                            const auto first = loadRelaxedSysU64(src + idx0);
+                            const auto second = loadRelaxedSysU64(src + idx1);
+                            if (static_cast<std::uint32_t>(first >> 32) == epoch32 &&
+                                static_cast<std::uint32_t>(second >> 32) == epoch32)
+                            {
+                                val0 = __uint_as_float(static_cast<std::uint32_t>(first));
+                                val1 = __uint_as_float(static_cast<std::uint32_t>(second));
+                                break;
+                            }
+                            ++spins;
+                            if ((spins & 63u) == 0u)
+                            {
+#if __CUDA_ARCH__ >= 700
+                                __nanosleep(32u);
+#endif
+                                if ((spins & 4095u) == 0u && *binding.abort != 0u)
+                                {
+                                    aborted = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (aborted) break;
                     }
-                    sum = (peer == 0) ? val : __fadd_rn(sum, val);
+                    sum0 = (peer == 0) ? val0 : __fadd_rn(sum0, val0);
+                    if (valid1) sum1 = (peer == 0) ? val1 : __fadd_rn(sum1, val1);
                 }
                 if (!aborted)
-                    output[idx0] = sum;
-            }
-            if (!aborted && valid1)
-            {
-                float sum = 0.0f;
-                for (int peer = 0; peer < layout.participants; ++peer)
                 {
-                    float val = own1;
-                    if (peer != binding.rank)
-                    {
-                        std::uint32_t pbits = 0u;
-                        if (pollLLPacket(own_inbox + std::size_t(peer) * ll_stride + idx1, epoch32, binding.abort, pbits))
-                        {
-                            aborted = true;
-                            break;
-                        }
-                        val = __uint_as_float(pbits);
-                    }
-                    sum = (peer == 0) ? val : __fadd_rn(sum, val);
+                    output[idx0] = sum0;
+                    if (valid1) output[idx1] = sum1;
                 }
-                if (!aborted)
-                    output[idx1] = sum;
             }
             if (__syncthreads_or(aborted))
                 return;

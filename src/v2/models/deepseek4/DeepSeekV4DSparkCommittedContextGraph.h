@@ -8,7 +8,7 @@
  */
 #pragma once
 
-#include "DeepSeekV4DSparkPreparedSidecar.h"
+#include "DeepSeekV4PreparedDrafter.h"
 #include "execution/compute_stages/StageValueBindings.h"
 #include "memory/GraphArenaStorageLayout.h"
 
@@ -26,7 +26,7 @@ namespace llaminar2::deepseek4
  * @details The canonical ring and authoritative target positions are not duplicate roots.
  */
 std::array<GraphArenaStorageEntry, 3> makeDSparkCommittedContextWorkspace(
-    const DeepSeekV4DSparkManifest &manifest, DeviceId device);
+    const DeepSeekV4DrafterManifest &manifest, DeviceId device);
 
 /** @brief Preallocated operands for a graph leaf whose HCs are already known to be committed. */
 struct DSparkContextAppendArena
@@ -53,7 +53,7 @@ public:
      * @return Name of the last packed-ring publication node, before any frontier advance.
      */
     static std::string append(ComputeGraph &graph, const std::optional<std::string> &predecessor,
-        const std::string &prefix, std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner,
+        const std::string &prefix, std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
         int liveRows, const DSparkContextAppendArena &arena);
 };
 
@@ -65,5 +65,5 @@ public:
  * @param arena Preallocated roots with positions borrowing the whole original CPU forward span.
  */
 void appendDSparkCPUCommittedPrefillSuffix(ComputeGraph &graph,
-    std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner, int livePromptRows, DSparkContextAppendArena arena);
+    std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, int livePromptRows, DSparkContextAppendArena arena);
 } // namespace llaminar2::deepseek4

@@ -92,6 +92,12 @@ namespace llaminar2
         StageBufferRequirements getBufferRequirements() const override;
         /** @brief Return the graph-owned input/output coherence bindings. */
         StageBufferContract bufferContract() const override;
+        CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override
+        {
+            return (!params_.device_id.is_gpu() && params_.seq_len >= 1 && params_.seq_len <= 16)
+                       ? CPURetainedTeamMode::CollectiveTeam
+                       : CPURetainedTeamMode::None;
+        }
 
         /** @return Whether the recorded kernel also writes INT8 rows. */
         uint64_t graphCaptureVariantSignature() const override { return publishes() ? 0x5138524f57530001ull : 0u; }

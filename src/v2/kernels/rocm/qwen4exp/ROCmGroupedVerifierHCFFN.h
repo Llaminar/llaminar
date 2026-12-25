@@ -17,6 +17,7 @@
 #pragma once
 
 #include "collective/PeerPushReduction.h"
+#include "kernels/common/DeviceMoEFloatingMatrixDesc.h"
 #include "kernels/rocm/qwen4exp/ROCmGroupedVerifierCommon.cuh"
 
 #include <hip/hip_runtime_api.h>
@@ -71,6 +72,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn
         int routed_down_k_partitions = 1;         ///< Exact serial-M1 KB for routed Down projection.
         std::uint64_t routed_gate_up_codebook_mask = 0; ///< Execution codebook bitmask for routed Gate/Up.
         std::uint64_t routed_down_codebook_mask = 0;    ///< Execution codebook bitmask for routed Down.
+        DeviceMoEWeightFormat routed_weight_format = DeviceMoEWeightFormat::NativeQuantised; ///< Contiguous floating format for BF16/FP16/FP32 routed experts.
 
         // Phase 7: Outputs
         float *route_partials = nullptr;          ///< [row_capacity, top_k, H] FP32 weighted per-slot partials.
@@ -108,7 +110,9 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn
         int num_experts,
         int top_k,
         int routed_intermediate,
-        int shared_intermediate) noexcept;
+        int shared_intermediate,
+        bool floating_routed = false,
+        bool floating_shared = false) noexcept;
 
     /**
      * @brief Device-free pure host kernel selector shared by admission and unit tests.

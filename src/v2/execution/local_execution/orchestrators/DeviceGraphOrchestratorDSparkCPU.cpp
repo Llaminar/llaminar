@@ -36,8 +36,8 @@ void DeviceGraphOrchestrator::prepareDSparkCPUProgram()
         plan->bytes(PhysicalMemoryOwner::ExecutionWorkspace) == 0)
         throw std::invalid_argument("DeepSeek-V4 DSpark CPU factory has no original paired PMA certificate");
     setBuffers(state_.toModelBuffers());
-    auto draft = std::make_shared<const deepseek4::DeepSeekV4DSparkPreparedSidecar>(
-        deepseek4::DeepSeekV4DSparkPreparedSidecar::materializeCPU(model, cold->weights(), state_.device_id, pma));
+    auto draft = std::make_shared<const deepseek4::DeepSeekV4PreparedDrafter>(
+        deepseek4::DeepSeekV4PreparedDrafter::materializeCPU(model, cold->weights(), state_.device_id, pma));
     dspark_cpu_program_ = std::make_unique<deepseek4::DSparkCPUGeneration>(cold->arena(), *graph,
         *state_.kv_cache, *frozen, std::move(draft),
         deepseek4::DSparkDraftHeadPolicy{.topK = cold->arena().proposalSupport(), .topP = 1.f, .temperature = 1.f}, pma);

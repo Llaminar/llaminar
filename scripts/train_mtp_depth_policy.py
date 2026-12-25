@@ -1479,14 +1479,25 @@ def emit_dynamic_policy2_inc(path: Path, fitted_entries: list[dict]) -> None:
         "        MTPVerifyMode verify_mode,",
         "        MTPVerifierPhysicalWidthPolicy width_policy,",
         "        int tp_width,",
-        "        int pp_stages) noexcept",
+        "        int pp_stages,",
+        "        int hidden_dim = 0) noexcept",
         "    {",
         "        (void)model_class; (void)pp_stages;",
     ]
-    for idx, entry in enumerate(fitted_entries):
+    # Emit model-scoped (hidden_dim > 0) predicates ahead of generic fallback rules
+    # while keeping each entry's stable switch index intact.
+    ordered_indices = [
+        idx for idx, e in enumerate(fitted_entries) if int(e.get("hidden_dim", 0)) > 0
+    ] + [
+        idx for idx, e in enumerate(fitted_entries) if int(e.get("hidden_dim", 0)) <= 0
+    ]
+    for idx in ordered_indices:
+        entry = fitted_entries[idx]
         b_enum = {"rocm": "ROCm", "cuda": "CUDA", "cpu": "CPU", "any": "Any"}[entry["backend"].lower()]
         m_enum = {"greedy": "Greedy", "stochastic": "SpeculativeSampling"}[entry["verify_mode"].lower()]
         conds = []
+        if int(entry.get("hidden_dim", 0)) > 0:
+            conds.append(f"hidden_dim == {int(entry['hidden_dim'])}")
         if b_enum != "Any":
             conds.append(f"backend == MTPDepthPolicyBackend::{b_enum}")
         conds.append(f"verify_mode == MTPVerifyMode::{m_enum}")
@@ -1613,7 +1624,7 @@ def emit_dynamic_policy2_inc(path: Path, fitted_entries: list[dict]) -> None:
     lines.append("    {")
     lines.append("        const int idx = selectGeneratedMTPDynamicPolicy2Index(")
     lines.append("            backend, model_class, verify_mode,")
-    lines.append("            scope.verifier_width_policy, scope.tp_width, scope.pp_stages);")
+    lines.append("            scope.verifier_width_policy, scope.tp_width, scope.pp_stages, scope.hidden_dim);")
     lines.append("        switch (idx)")
     lines.append("        {")
     for idx, entry in enumerate(fitted_entries):
@@ -1703,8 +1714,24 @@ def run_factorized_v2_trainer(spec_path: Path, output_path: Path, summary_path: 
             timings,
             exact_row_residual_threshold=float(item.get("exact_row_residual_threshold", 0.01)),
         )
+        if ledger.has_exact_rows and "draft_hop_us_override" in item:
+            dh = float(item["draft_hop_us_override"])
+            ledger = FactorizedHardwareLedger(
+                draft_hop_us=dh,
+                verifier_m1_us=ledger.exact_rows_us[0],
+                verifier_m4_us=max(0.0, ledger.exact_rows_us[3] - 3.0 * dh),
+                verifier_m8_us=max(0.0, ledger.exact_rows_us[7] - 7.0 * dh),
+                verifier_m16_us=max(0.0, ledger.exact_rows_us[15] - 15.0 * dh),
+                has_exact_rows=True,
+                exact_rows_us=ledger.exact_rows_us,
+                max_bucket_rel_residual=ledger.max_bucket_rel_residual,
+            )
         bin_count = int(item.get("bin_count", 16))
-        if "train_mtp2_pav_tail" in item:
+        if "pav_override" in item:
+            pav = [float(x) for x in item["pav_override"]]
+            hop_hists = [[float(x) for x in row] for row in item["hop_bin_probs"]]
+            pav_stats = {"bin_count": len(pav), "fitted_pav": pav, "source": "pav_override"}
+        elif "train_mtp2_pav_tail" in item:
             tail = item["train_mtp2_pav_tail"]
             pav, hop_hists, pav_stats = fit_pav_from_sufficient_stats(
                 tail["pav_trials"], tail["pav_accepts"], tail["hop_bin_counts"],
@@ -1715,6 +1742,8 @@ def run_factorized_v2_trainer(spec_path: Path, output_path: Path, summary_path: 
                 item["train_fixed_d15_transactions"], bin_count=bin_count,
                 prior_strength=float(item.get("prior_strength", 1.0)),
             )
+            if "hop_bin_probs" in item:
+                hop_hists = [[float(x) for x in row] for row in item["hop_bin_probs"]]
         solved = solve_bellman_dinkelbach_thresholds(
             ledger, pav, hop_hists,
             force_first_draft=bool(item.get("force_first_draft", True)),
@@ -1725,6 +1754,7 @@ def run_factorized_v2_trainer(spec_path: Path, output_path: Path, summary_path: 
             "verify_mode": item["verify_mode"],
             "width_policy": item.get("width_policy", ""),
             "tp_width": int(item.get("tp_width", 0)),
+            "hidden_dim": int(item.get("hidden_dim", 0)),
             "ledger": ledger,
             "pav": pav,
             "cuts_us": solved["cuts_us"],

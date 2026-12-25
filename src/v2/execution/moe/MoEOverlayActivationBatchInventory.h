@@ -40,6 +40,9 @@ public:
         std::optional<MTPSidecarCaptureRole> sidecar_role;
         std::optional<DraftTokenSource> draft_token_source;
     };
+    /** @return Verifier widths of a target-owned drafter, from one row up to the family's decode rows; zero without one. */
+    [[nodiscard]] static int targetOwnedVerifierWidths(
+        const MoEOverlayInferenceGraphFamilyIdentity& family, const MTPRuntimeConfig& mtp);
     /**
      * @brief Freeze the original retained prefill and MTP graph source roster.
      * @param family Original complete main and learned-source layer identity.

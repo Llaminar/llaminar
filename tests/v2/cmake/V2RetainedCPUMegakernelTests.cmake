@@ -54,3 +54,35 @@ foreach(cpu_mk_isa IN LISTS cpu_mk_isa_cells)
             "LLAMINAR_SKIP_ROCM_STARTUP=1" "LLAMINAR_ISA_LEVEL=${cpu_mk_runtime}")
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS ${cpu_strip_test_name})
 endforeach()
+
+add_executable(v2_test_cpu_mtp0_sidecar_replay
+    unit/execution/qwen4exp/Test__CPUMTP0SidecarReplay.cpp
+    unit/execution/qwen4exp/Test__CPUMTP0ShiftedKVMultiRowReplay.cpp
+    unit/execution/qwen4exp/Test__CPUPrefillStageOptimizationsReplay.cpp)
+target_compile_features(v2_test_cpu_mtp0_sidecar_replay PRIVATE cxx_std_20)
+target_include_directories(v2_test_cpu_mtp0_sidecar_replay PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(v2_test_cpu_mtp0_sidecar_replay PRIVATE llaminar2_core v2_core_gtest_main GTest::gtest OpenMP::OpenMP_CXX)
+
+add_v2_test(V2_Unit_CPUMTP0SidecarReplay
+    COMMAND $<TARGET_FILE:v2_test_cpu_mtp0_sidecar_replay>
+    LABELS "V2;Unit;DeviceFree;CPU;Qwen4Exp;MTP;Replay"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 60
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1" "LLAMINAR_SKIP_CUDA_STARTUP=1"
+        "LLAMINAR_SKIP_ROCM_STARTUP=1")
+
+foreach(cpu_mk_isa IN LISTS cpu_mk_isa_cells)
+    if(cpu_mk_isa STREQUAL "scalar")
+        set(cpu_mk_runtime scalar)
+    else()
+        string(TOUPPER "${cpu_mk_isa}" cpu_mk_upper)
+        v2_cpu_native_isa_runtime("${cpu_mk_upper}" cpu_mk_runtime)
+    endif()
+    set(cpu_mtp0_test_name "V2_Integration_CPUMTP0SidecarReplay_${cpu_mk_isa}")
+    add_v2_test(${cpu_mtp0_test_name}
+        COMMAND $<TARGET_FILE:v2_test_cpu_mtp0_sidecar_replay>
+        LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;Qwen4Exp;MTP;Replay;Regression"
+        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 60
+        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1" "LLAMINAR_SKIP_CUDA_STARTUP=1"
+            "LLAMINAR_SKIP_ROCM_STARTUP=1" "LLAMINAR_ISA_LEVEL=${cpu_mk_runtime}")
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS ${cpu_mtp0_test_name})
+endforeach()

@@ -490,8 +490,10 @@ if(HAVE_CUDA)
         kernels/cuda/gemm/CUDAQ8ResidualCorrection.cu # Explicit two-term native Q8 activation projection
         kernels/cuda/qwen4exp/CUDAQwen4ExpKernels.cu # Flash Next residual and PLE primitives
         kernels/cuda/deepseek4/CUDADeepSeekV4Kernels.cu # DeepSeek-V4 HC, compressor, indexer, sparse attention, routing
+        kernels/cuda/deepseek4/CUDADeepSeekV4HeadIngress.cu # Last TP FFN publication through normalized head input
         kernels/cuda/deepseek4/CUDADSparkGreedyMarkov.cu # retained original W1/W2 proposal and confidence
         kernels/cuda/deepseek4/CUDADeepSeekV4DSparkCompactVerifier.cu # exact retained DSpark p/q comparison leaf
+        kernels/cuda/deepseek4/CUDADeepSeekV4VerifierUndo.cu # restore of what rejected verifier rows replaced
         kernels/cuda/deepseek4/CUDADeepSeekV4SpeculativeBankPublish.cu # tentative raw pack and accepted native bank publication
         kernels/cuda/deepseek4/CUDADeepSeekV4VisionTower.cu # DeepSeek-V4 device vision tower (BF16 tensor-core ViT + aligner)
         kernels/cuda/qwen4exp/CUDARetainedGDN.cu     # Cooperative CUDA Full GDN Attention megakernel
@@ -504,24 +506,35 @@ if(HAVE_CUDA)
         kernels/cuda/qwen4exp/CUDARetainedPrefillGDN.cu
         kernels/cuda/qwen4exp/CUDARetainedPrefillGDNShard1.cu
         kernels/cuda/qwen4exp/CUDARetainedPrefillGDNShard2.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillGDNShard3.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillGDNShardFloat.cu
         kernels/cuda/qwen4exp/CUDARetainedPrefillGDNShardCompat.cu
         kernels/cuda/qwen4exp/CUDARetainedPrefillQSA.cu
         kernels/cuda/qwen4exp/CUDARetainedPrefillQSAShard1.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillQSAShard2.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillQSAShardFloat.cu
         kernels/cuda/qwen4exp/CUDARetainedPrefillQSAShardCompat.cu
         kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFN.cu
         kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFNShard1.cu
         kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFNShard2.cu
         kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFNShard3.cu
         kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFNShard4.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFNShard5.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFNShardFloat.cu
         kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFNShardCompat.cu
         kernels/cuda/qwen4exp/CUDARetainedPrefillSPHC.cu
         kernels/cuda/qwen4exp/CUDARetainedPrefillSPHCShardCompat.cu
         kernels/cuda/qwen4exp/CUDAMappedOverlayReturnFoldGate.cu
         kernels/cuda/qwen4exp/CUDAGroupedVerifierGDN.cu
         kernels/cuda/qwen4exp/CUDAGroupedVerifierGDNShard1.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierGDNShard2.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierGDNM1.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierGDNShardFloat.cu
         kernels/cuda/qwen4exp/CUDAGroupedVerifierGDNShardCompat.cu
         kernels/cuda/qwen4exp/CUDAGroupedVerifierQSA.cu
         kernels/cuda/qwen4exp/CUDAGroupedVerifierQSAShard1.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierQSAShard2.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierQSAShardFloat.cu
         kernels/cuda/qwen4exp/CUDAGroupedVerifierQSAShardCompat.cu
         kernels/cuda/qwen4exp/CUDAGroupedVerifierHCHead.cu
         kernels/cuda/qwen4exp/CUDAGroupedVerifierMTPInputMix.cu
@@ -530,6 +543,8 @@ if(HAVE_CUDA)
         kernels/cuda/qwen4exp/CUDAGroupedVerifierHCFFNShard2.cu
         kernels/cuda/qwen4exp/CUDAGroupedVerifierHCFFNShard3.cu
         kernels/cuda/qwen4exp/CUDAGroupedVerifierHCFFNShard4.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierHCFFNShard5.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierHCFFNShardFloat.cu
         kernels/cuda/qwen4exp/CUDAGroupedVerifierHCFFNShardCompat.cu
         kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFN.cu
         kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFNShard1.cu
@@ -538,6 +553,7 @@ if(HAVE_CUDA)
         kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFNShard4.cu
         kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFNShard5.cu
         kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFNShard6.cu
+        kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFNShardFloat.cu
         kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFNShardCompat.cu
         kernels/cuda/qwen4exp/CUDADiagnosticSnapshotCopy.cu
         kernels/cuda/qwen4exp/CUDAImmutableLookupKernels.cu
@@ -884,6 +900,8 @@ if(HAVE_ROCM)
         # MoE (Mixture of Experts) kernels
         kernels/rocm/moe/ROCmRouterQ8Prefill.hip             # Native gfx1100 exact router tiles
         kernels/rocm/moe/ROCmMoEKernels.hip                  # MoE token grouping, prefill LLEP, floating MoE, pointer staging
+        kernels/rocm/moe/ROCmMoEScoredRouter.hip             # sqrt(softplus) score/hash router transform and route scale
+        kernels/rocm/ROCmResidentTeam.hip                    # Resident work-group team state reset
         kernels/rocm/moe/ROCmMoERouterAndGatherKernels.hip   # MoE router logits, softmax/top-k, gather/scatter, shared gate, swiglu
         kernels/rocm/moe/ROCmMoERebalancePlannerKernels.hip  # MoE overlay rebalance planner & dynamic ownership controller
         kernels/rocm/moe/ROCmMoERebalanceProjectionKernels.hip # MoE overlay rebalance command projection & LLEP materialization
@@ -901,16 +919,27 @@ if(HAVE_ROCM)
         kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardQ5.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardQ65.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardQ4.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardMix.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardFloat.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardGen.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierGDN.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierGDNShardQ8.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierGDNShardQ5.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierGDNShardQ4.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierGDNShardMix.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierGDNShardFloat.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierGDNShardGen.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierQSA.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierQSAShardFast.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierQSAShardMix.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierQSAShardFloat.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierQSAShardGen.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFN.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNM1Qwen4.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNM1SingleQwen4.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNM1Qwen4FlexLow.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNM1Qwen4FlexMidA.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNM1Qwen4FlexMidB.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardQ40.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardQ45a.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardQ45b.hip
@@ -918,14 +947,22 @@ if(HAVE_ROCM)
         kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardIQa.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardIQb.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardIQc.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardFlexIQ12.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardFlexIQ23.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardFlexQ48.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardFloat.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardGen.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierHCHead.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCHeadShardFloat.hip
         kernels/rocm/qwen4exp/ROCmGroupedVerifierMTPInputMix.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierMTPInputMixShardFloat.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillQSA.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillQSAShardQ8.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillQSAShardQ6.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillQSAShardQ5.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillQSAShardQ4.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillQSAShardMix.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillQSAShardFloat.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillQSAShardGen.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFN.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardQ45a.hip
@@ -941,8 +978,15 @@ if(HAVE_ROCM)
         kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardHomB1.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardHomB2.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardIQ1.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardFlexIQ12.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardFlexIQ23.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardFlexQ4.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardFlexQ58.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardFloat.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardGen.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillSPHC.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillSPHCShardMix.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillSPHCShardFloat.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillSPHCShardGen.hip
         kernels/rocm/qwen4exp/ROCmRetainedQSA.hip
         kernels/rocm/gemm/ROCmFastFullNativeHCFFNShard0.hip
@@ -955,11 +999,14 @@ if(HAVE_ROCM)
         kernels/rocm/gemm/ROCmFastMappedHCFFNPrefix.hip
         kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFNShard0.hip
         kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFN1024.hip
+        kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFN1024Qwen4.hip
         kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFNCompact8.hip
+        kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFNCompact8Qwen4.hip
         kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFNShard1.hip
         kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFNShard2a.hip
         kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFNShard2b.hip
         kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFNShard3.hip
+        kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFNShardFloat.hip
         kernels/rocm/moe/ROCmMappedFollowerMoEShard0.hip
         kernels/rocm/moe/ROCmMappedFollowerMoEShard1.hip
         kernels/rocm/moe/ROCmMappedFollowerMoEGroupedShard0.hip
@@ -975,6 +1022,7 @@ if(HAVE_ROCM)
         kernels/rocm/repack/ROCmExpertTierWeightKernels.hip  # ExpertOverlay GPU/CPU stream conversion
         # Profiling utilities
         utils/ROCmKernelProfiler.hip                         # ROCm/HIP event-based kernel profiling
+        kernels/rocm/deepseek4/ROCmDeepSeekV4Kernels.hip     # DeepSeek-V4 native megakernel programs (HIP)
     )
     
     # ROCm enumeration and backend must be compiled with hipcc to use HIP runtime
@@ -1779,6 +1827,10 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierMTPInputMixStage.cpp
     execution/compute_stages/stages/qwen4exp/RetainedROCmPrefillQSAStage.cpp
     execution/compute_stages/stages/qwen4exp/RetainedCPUMegakernelStages.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedCPUMTP0DraftStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedCPUMTP0ShiftedKVMultiRow.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedCPUGroupedVerifierStages.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedCPUPrefillSPHCStage.cpp
     execution/compute_stages/stages/qwen4exp/RetainedCUDAGDNStage.cpp
     execution/compute_stages/stages/qwen4exp/RetainedCUDAQSAAttentionStage.cpp
     execution/compute_stages/stages/qwen4exp/RetainedCUDAPrefillGDNStage.cpp
@@ -1980,6 +2032,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/compute_stages/stages/EmbeddingStage.cpp
     execution/compute_stages/stages/HiddenStateRowSelectStage.cpp
     execution/compute_stages/stages/HiddenStateRowsSelectStage.cpp
+    execution/compute_stages/stages/CPULMHeadShadowScreen.cpp
     execution/compute_stages/stages/LMHeadStage.cpp
     execution/local_execution/graph/DeviceGraphCaptureController.cpp
     execution/local_execution/graph/DeviceGraphCaptureControllerPhases.cpp
@@ -2007,6 +2060,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/local_execution/orchestrators/DeviceGraphOrchestratorRebalance.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorDSparkCPU.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorDSparkCUDA.cpp
+    execution/local_execution/orchestrators/DeviceGraphOrchestratorDSparkTargetHost.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorForward.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorMTPGraph.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorMTPShifted.cpp
@@ -2041,6 +2095,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/local_execution/orchestrators/RankOrchestrator.cpp
     execution/local_execution/orchestrators/RankOrchestratorForward.cpp
     execution/local_execution/orchestrators/RankOrchestratorMTP.cpp
+    execution/local_execution/orchestrators/RankOrchestratorSpeculation.cpp
     execution/local_execution/orchestrators/RankOrchestratorOverlay.cpp
     execution/local_execution/orchestrators/RankOrchestratorMovement.cpp
     execution/local_execution/orchestrators/RankOrchestratorConfig.cpp
@@ -2148,6 +2203,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     collective/backends/CollectiveProviderPreload.cpp
     planning/PlanningHostServiceEvidence.cpp
     planning/PlanningNativeContextEvidence.cpp
+    planning/PlanningCUDAPeerPush.cpp
     planning/ResolvedRankOrchestration.cpp
     planning/AutomaticOrchestrationCandidates.cpp
     planning/OrchestrationCandidateAdmission.cpp
@@ -2219,6 +2275,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     app/modes/HttpPrefixCacheStats.cpp
     app/modes/CompletionMode.cpp
     app/modes/LocalRequests.cpp
+    loaders/DrafterDirectory.cpp
     loaders/ModelLoader.cpp
     loaders/ImmutableRowTable.cpp
     loaders/CpuAdaptiveImmutableRowCache.cpp
@@ -2331,13 +2388,18 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/compute_stages/stages/deepseek4/DeepSeekV4VerifierBankStage.cpp
     execution/compute_stages/stages/deepseek4/DeepSeekV4DecodeOutputLowering.cpp
     execution/compute_stages/stages/deepseek4/DeepSeekV4DecodeIngressLowering.cpp
+    execution/compute_stages/stages/deepseek4/DeepSeekV4ROCmLowering.cpp
     execution/compute_stages/stages/deepseek4/DeepSeekV4NativeAttentionLowering.cpp
     execution/compute_stages/stages/deepseek4/DeepSeekV4PostAttentionLowering.cpp
+    execution/compute_stages/stages/deepseek4/DeepSeekV4VerifierPreSumLowering.cpp
     models/deepseek4/DeepSeekV4Config.cpp
-    models/deepseek4/DeepSeekV4DSparkManifest.cpp
-    models/deepseek4/DeepSeekV4DSparkWeightPlan.cpp
-    models/deepseek4/DeepSeekV4DSparkPreparedSidecar.cpp
+    models/deepseek4/DeepSeekV4DrafterManifest.cpp
+    models/deepseek4/DeepSeekV4DSparkCUDADraftLayer.cpp
+    models/deepseek4/DeepSeekV4DrafterHalfLoad.cpp
+    models/deepseek4/DeepSeekV4DrafterWeightPlan.cpp
+    models/deepseek4/DeepSeekV4PreparedDrafter.cpp
     models/deepseek4/DeepSeekV4DSparkCommittedContextGraph.cpp
+    models/deepseek4/DeepSeekV4CUDACommittedProjection.cpp
     models/deepseek4/DeepSeekV4DSparkCUDACommittedContext.cpp
     models/deepseek4/DeepSeekV4DSparkCUDADraftIngress.cpp
     models/deepseek4/DeepSeekV4DSparkCUDABlockAttention.cpp
@@ -2351,14 +2413,18 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     models/deepseek4/DeepSeekV4DSparkCPUTargetSampler.cpp
     models/deepseek4/DeepSeekV4DSparkCPUCanonicalStorage.cpp
     models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.cpp
+    models/deepseek4/DeepSeekV4SpeculativeAdmission.cpp
     models/deepseek4/DeepSeekV4DSparkCPUGeneration.cpp
     models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.cpp
     models/deepseek4/DeepSeekV4DSparkCUDAGeneration.cpp
+    models/deepseek4/DeepSeekV4NextNCUDAGraph.cpp
     models/deepseek4/DeepSeekV4DSparkCPUWorkspace.cpp
     models/deepseek4/DeepSeekV4DSparkDraftAttentionGraph.cpp
     models/deepseek4/DeepSeekV4DSparkDraftFFNGraph.cpp
     models/deepseek4/DeepSeekV4DSparkCPUProposalGraph.cpp
+    models/deepseek4/DeepSeekV4NextNCPUGraph.cpp
     models/deepseek4/DeepSeekV4VerifierBankPublicationStage.cpp
+    models/deepseek4/DeepSeekV4VerifierUndoStage.cpp
     models/deepseek4/DeepSeekV4ImagePreprocess.cpp
     models/deepseek4/DeepSeekV4VisionEncoder.cpp
     models/deepseek4/DeepSeekV4DeviceVisionTower.cpp
@@ -2811,7 +2877,6 @@ if(HAVE_CUDA)
     if(_dsv4_hopper_toolchain AND _dsv4_targets_hopper)
         add_library(cuda_deepseek4_hopper_output OBJECT
             kernels/cuda/deepseek4/CUDADeepSeekV4PrefillOutputSplit.cu
-            kernels/cuda/deepseek4/CUDADeepSeekV4PrefillK64.cu
             kernels/cuda/deepseek4/CUDADeepSeekV4PrefillIngressHopper.cu
             kernels/cuda/deepseek4/CUDADeepSeekV4IndexerFP8.cu
             kernels/cuda/deepseek4/CUDADeepSeekV4GroupedBF16Post.cu)
@@ -2835,7 +2900,6 @@ if(HAVE_CUDA)
             kernels/cuda/deepseek4/CUDADeepSeekV4PrefillIngressHopperGeneral.cu)
 
         add_library(cuda_deepseek4_hopper_shared_fp8 OBJECT
-            kernels/cuda/deepseek4/CUDADeepSeekV4PrefillSharedFP8Hopper.cu
             kernels/cuda/deepseek4/CUDADeepSeekV4DecodeSharedFP8Hopper.cu)
         set_target_properties(cuda_deepseek4_hopper_shared_fp8 PROPERTIES
             CUDA_SEPARABLE_COMPILATION ON CUDA_ARCHITECTURES "90a-real"
@@ -2875,7 +2939,8 @@ if(HAVE_CUDA)
             set_property(SOURCE kernels/cuda/deepseek4/CUDADeepSeekV4Kernels.cu APPEND PROPERTY
                 COMPILE_DEFINITIONS LLAMINAR_CUDA_DSV4_DECODED_SPARSE_RN_BF16=1)
             set_property(SOURCE kernels/cuda/deepseek4/CUDADeepSeekV4PrefillOutputSplit.cu
-                kernels/cuda/deepseek4/CUDADeepSeekV4PrefillK64.cu APPEND PROPERTY
+                kernels/cuda/deepseek4/CUDADeepSeekV4PrefillIngressHopper.cu
+                kernels/cuda/deepseek4/CUDADeepSeekV4PrefillIngressHopperGeneral.cu APPEND PROPERTY
                 COMPILE_DEFINITIONS LLAMINAR_CUDA_DSV4_DECODED_SPARSE_RN_BF16=1)
             set(LLAMINAR_DSV4_DECODED_SPARSE_RN_BF16_COMPILED ON)
         endif()

@@ -6,8 +6,8 @@
 if(HAVE_CUDA AND HAVE_ROCM)
     foreach(_pooled_read_direction CUDAConsumerROCmStorage ROCmConsumerCUDAStorage)
         foreach(_pooled_read_capacity C0 Positive)
-            # One original CTest process per PooledFormatReplayGroup (Count = 13).
-            foreach(_pooled_read_group RANGE 0 12)
+            # One original CTest process per PooledFormatReplayGroup (Count = 25).
+            foreach(_pooled_read_group RANGE 0 24)
                 set(_pooled_read_test "V2_Integration_CrossVendor_PooledImmutable_${_pooled_read_direction}_${_pooled_read_capacity}_ReadAllFormatsReplayGroup${_pooled_read_group}")
                 add_v2_test(${_pooled_read_test}
                     COMMAND $<TARGET_FILE:v2_test_qwen4exp_device_primitives>

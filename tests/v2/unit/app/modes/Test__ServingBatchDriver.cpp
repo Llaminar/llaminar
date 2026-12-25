@@ -691,6 +691,30 @@ namespace llaminar2::test
         EXPECT_FALSE(pool.tryAcquire());
     }
 
+    TEST(ServingResponseLeasePool, ARequestThatRunsAgainNeedsAFreeExecution)
+    {
+        // S + Q = 2. A response that repairs a malformed tool call submits a second serving request.
+        ServingResponseLeasePool pool(resolveInstalledServingCapacity(ServingCapacityRequest::authored(2, 4, 0)));
+        const auto repaired = pool.tryAcquire();
+        ASSERT_TRUE(repaired && repaired->beginExecution()) << "admission made the first claim";
+        EXPECT_EQ(pool.snapshot().executing, 1u);
+        repaired->executionFinished();
+        ASSERT_TRUE(repaired->beginExecution());
+        EXPECT_EQ(pool.snapshot().executing, 1u) << "the second attempt counts";
+        repaired->executionAbandoned();
+        EXPECT_EQ(pool.snapshot().executing, 1u) << "only a claim that was never used can be abandoned";
+        const auto other = pool.tryAcquire();
+        ASSERT_TRUE(other);
+        repaired->executionFinished();
+        const auto third = pool.tryAcquire();
+        ASSERT_TRUE(third);
+        EXPECT_FALSE(repaired->beginExecution()) << "both executions are taken";
+        third->executionAbandoned();
+        EXPECT_EQ(pool.snapshot().executing, 1u);
+        EXPECT_TRUE(repaired->beginExecution());
+        repaired->executionFinished();
+    }
+
     TEST(ServingResponseLeasePool, ExecutionClaimOutlivesTheLaneUntilTheRowRetires)
     {
         // S + Q = 1: a destroyed lane posts a cancel, but its claim stays held

@@ -6,6 +6,8 @@
 #include "PrefillGraphCache.h"
 #include "backends/GPUGraphComputeNodeBudget.h"
 #include "backends/GPUGraphKernelCensus.h"
+#include "execution/local_execution/graph/DeviceGraphCaptureController.h"
+#include "utils/DebugEnv.h"
 #ifdef HAVE_CUDA
 #include "backends/cuda/CUDAGraphCapture.h"
 #endif
@@ -550,6 +552,38 @@ namespace llaminar2
                 << expected_cuda_arrival_sites << " lowered=" << lowered);
             entry.phase = PrefillGraphPhase::Cold;
             return false;
+        }
+
+        // Inspect only an admitted executable, before publishing Ready. These
+        // are retained definitions, not the live grids chosen on each replay.
+        if (debugEnv().runtime_debug.gpu_graph_kernel_inventory)
+        {
+            try
+            {
+                // PerfStats already keys by device. Keep every other cache-key
+                // field distinct, with the free-form domain last.
+                const auto fragment = "prefill:" + std::to_string(key.seq_len) +
+                    "/real:" + std::to_string(key.real_token_count) +
+                    "/participant:" + std::to_string(key.participant_id) +
+                    "/first:" + std::to_string(key.first_layer) +
+                    "/layers:" + std::to_string(key.layer_count) +
+                    "/epoch:" + std::to_string(key.placement_epoch) +
+                    "/topology:" + std::to_string(key.topology_signature) +
+                    "/domain:" + key.domain_id;
+                std::string error;
+                if (!DeviceGraphCaptureController::publishKernelInventory(
+                        *pending_capture, fragment, std::nullopt, key.device_id, error))
+                {
+                    LOG_ERROR("[PrefillGraphCache] " << error);
+                    reset_entry_on_capture_failure();
+                    return false;
+                }
+            }
+            catch (...)
+            {
+                reset_entry_on_capture_failure();
+                throw;
+            }
         }
 
         entry.node_count = pending_capture->nodeCount();

@@ -56,11 +56,12 @@
 #include "planning/ServingPoolAgreement.h"
 #include "execution/global/HostedPipelineActivationStorage.h"
 #include "execution/serving/GPUServingPooledTier.h" // Completes a type that the runner owns.
-#include "models/deepseek4/DeepSeekV4DSparkBlockPlan.h"
+#include "models/deepseek4/DeepSeekV4SpeculativePlan.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
 #include "collective/backends/CollectiveProviderPreload.h"
 #include "execution/moe/MoERoutedExpertStartupSeeding.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
+#include "models/deepseek4/DeepSeekV4SpeculativeAdmission.h"
 #include <iostream>
 #include <chrono>
 #include <filesystem>
@@ -294,7 +295,9 @@ namespace llaminar2
             // Automatic intent is resolved by the SAME metadata-only startup
             // authority used during planning, against this retained source inventory.
             auto predictor_request=config_;
-            resolveMTPStartupPolicy(predictor_request,ModelMemoryProfile::fromLoader(original_loader));
+            // A drafter directory is not a recurrent MTP block; its own resolver decides later.
+            if(!original_loader.drafterManifest())
+                resolveMTPStartupPolicy(predictor_request,ModelMemoryProfile::fromLoader(original_loader));
             const bool requested_predictor_active = retainsMTPGraphCapacity(predictor_request.mtp);
             const bool requested_predictor_repack_q4_0 =
                 requested_predictor_active &&
@@ -1584,7 +1587,7 @@ namespace llaminar2
             }
         }
         dspark_cpu_requirements_.reset();
-        dspark_cuda_requirements_.reset();
+        dspark_cuda_requirements_.clear();
         model_ctx_.reset();
 
         if (exports_reusable_model_context)
@@ -1808,7 +1811,7 @@ bool OrchestrationRunner::buildExecutionPlan()
         {
             planning_model_metadata_.emplace(exchangePlanningModelMetadata(mpi_ctx_, [&] {
                 return readPlanningModelMetadata(config_.model_path, config_.shared_predictor,
-                    PlanningPairPublication::IncludeDSparkCapability);
+                    PlanningPairPublication::IncludeDrafterCapability);
             }));
         }
         catch (const std::exception &error)
@@ -1822,6 +1825,11 @@ bool OrchestrationRunner::buildExecutionPlan()
             const auto resolved = ResolvedRankOrchestration::resolve(
                 config_, *planning_model_metadata_, cluster_inventory_, *plan_builder_, rank,
                 ordinary_terminal_projection_setup_);
+            if (const auto &note = resolved.speculationNote(); note && rank == 0)
+            {
+                if (note->used) LOG_INFO("DeepSeek V4: " << note->text);
+                else LOG_WARN("DeepSeek V4: " << note->text);
+            }
             if (!resolved.pipelineStages().empty())
             {
                 // Movement storage is not the authority locus. Singleton
@@ -2096,7 +2104,7 @@ bool OrchestrationRunner::buildExecutionPlan()
         weight_config.weight_precision = WeightPrecision::NATIVE;
         weight_config.use_mmap = config_.use_mmap;
         weight_config.shared_predictor = config_.shared_predictor;
-        weight_config.predictor_materialization = plan_.dspark_block || retainsMTPGraphCapacity(config_.mtp)
+        weight_config.predictor_materialization = plan_.speculation || retainsMTPGraphCapacity(config_.mtp)
             ? SharedPredictorMaterialization::Active : SharedPredictorMaterialization::Inactive;
         weight_config.predictor_repack_q4_0 =
             retainsMTPGraphCapacity(config_.mtp) &&
@@ -3112,6 +3120,7 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
             const auto selection = resolvePackedCPUServingRoute({
                 .serving = config_.servesRequests(),
                 .single_cpu_participant = single_cpu,
+                .drafter = static_cast<bool>(plan_.speculation),
                 .ranks = ranks,
                 .unsharded_feature =
                     profile.expert_count > 0 ? "routed experts"
@@ -3225,32 +3234,15 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
             }
         }
 
-        if (const auto &block = plan_.dspark_block)
+        if (const auto &block = plan_.speculation)
         {
             if (device_configs.size() != 1 || imported_model_context_reuse_authority_ || dspark_cpu_requirements_ ||
-                dspark_cuda_requirements_ || snapshot_capture_setup_.enabled())
+                !dspark_cuda_requirements_.empty() || snapshot_capture_setup_.enabled())
                 return setError("DeepSeek-V4 DSpark requires its one fresh original continuation without diagnostic graph variants");
             auto &input = device_configs.front();
-            const auto &metadata = planningModelMetadata();
-            const auto original = PhysicalMemoryAllocatorIdentity{input.world_rank, input.device};
-            if (input.device.is_cpu())
-            {
-                dspark_cpu_requirements_ = deepseek4::DSparkCPUColdExecutionRequirements::declare(model_ctx_->concreteLoader(),
-                    metadata, original, block->contextLimit(), block->retainedRows(),
-                    {.proposalSupport = std::min(5, profile.vocab_size),
-                     .targetSupport = std::clamp(config_.top_k, 1, profile.vocab_size)});
-                input.source_tensor_index = metadata.tensorIndex();
-                input.dspark_cpu = dspark_cpu_requirements_;
-            }
-            else
-            {
-                dspark_cuda_requirements_ = deepseek4::DeepSeekV4DSparkCUDAColdRequirements::declare(model_ctx_->concreteLoader(),
-                    metadata, original, block->contextLimit(), block->retainedRows(),
-                    {.proposalSupport = std::min(5, profile.vocab_size),
-                     .targetSupport = std::clamp(config_.top_k, 1, profile.vocab_size)});
-                input.source_tensor_index = metadata.tensorIndex();
-                input.dspark_cuda = dspark_cuda_requirements_;
-            }
+            deepseek4::declareSpeculativeMemory(model_ctx_->concreteLoader(), planningModelMetadata(), *block, config_.top_k, input);
+            dspark_cpu_requirements_ = input.dspark_cpu;
+            if (input.dspark_cuda) dspark_cuda_requirements_.push_back(input.dspark_cuda);
         }
 
         // CPU threads are not needed to observe GPUs. Only immutable role/BOM
@@ -3920,21 +3912,22 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                                 retains_mtp_capacity
                                     ? resolveMTPRetainedTargetQueryRows(
                                           active_mtp)
-                                    : 1),
+                                    : plan_.speculative_target_rows),
                         .prefill_graph_row_capacity = plan_.runtime.overlay_prefill_schedule.graph_row_capacity,
                         .prefill_graph_row_shapes =
                             plan_.runtime.overlay_prefill_schedule.bucket_rows,
                         .max_decode_activation_rows =
                             retains_mtp_capacity
                                 ? resolveMTPRetainedTargetQueryRows(active_mtp)
-                                : 1,
+                                : plan_.speculative_target_rows,
                         .mtp_graph_family_policy =
                             retains_mtp_capacity
                                 ? MoEOverlayMTPGraphFamilyPolicy::
                                       RetainModelSidecars
                                 : MoEOverlayMTPGraphFamilyPolicy::MainOnly,
-                        .max_mtp_draft_depth =
-                            resolveMTPRetainedDraftCapacity(active_mtp),
+                        // A target-owned drafter runs on the continuation only; its followers see the verifier rows.
+                        .max_mtp_draft_depth = retains_mtp_capacity
+                            ? resolveMTPRetainedDraftCapacity(active_mtp) : plan_.speculative_target_rows - 1,
                         .max_request_count =
                             std::max(1, plan_.runtime.batch_size),
                         .cpu_joint_context=cpu_expert_shard_ctx_,
@@ -4096,6 +4089,7 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
 
         // Build config from execution plan via canonical factory
         auto mdo_config = RankOrchestrator::Config::fromPlan(plan_);
+        mdo_config.dspark_cuda = dspark_cuda_requirements_;
         mdo_config.mtp_draft_diet = config_.mtp_draft_diet;
         if (retained_prepared_weight_plan_validated_)
         {
@@ -4259,7 +4253,7 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
 
     bool OrchestrationRunner::buildSingleDeviceComputeGraph()
     {
-        if (plan_.dspark_block && !dspark_cpu_requirements_ && !dspark_cuda_requirements_)
+        if (plan_.speculation && !dspark_cpu_requirements_ && dspark_cuda_requirements_.size() != 1)
             return setError("DeepSeek-V4 DSpark requires its original admitted cold pair");
         // Determine target device from execution plan
         DeviceId device = DeviceId::cpu();
@@ -4327,7 +4321,7 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
             runner_config.batch_size = 1;
         runner_config.dspark_cpu = dspark_cpu_requirements_;
         runner_config.mtp_draft_diet = config_.mtp_draft_diet;
-        runner_config.dspark_cuda = dspark_cuda_requirements_;
+        if (!dspark_cuda_requirements_.empty()) runner_config.dspark_cuda = dspark_cuda_requirements_.front();
         if (retained_prepared_weight_plan_validated_)
         {
             const auto weight_manager =

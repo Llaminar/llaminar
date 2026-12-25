@@ -96,7 +96,7 @@ void selectedAttentionQ81RegQ1(const __grid_constant__ QwenSparseAttention p)
     const int d = int(threadIdx.x);
     if (row >= r.live_rows) return;
 
-    const int kv_head = (p.query_head_start + head) / 12 - p.kv_head_start;
+    const int kv_head = (p.query_head_start + head) / p.gqa_group_size - p.kv_head_start;
     const int total_count = p.selected_count[row];
     require(total_count > 0 && total_count <= QwenSparseSelected);
     const int begin = int(blockIdx.z) * QwenSparsePartitionTokens;
@@ -276,10 +276,15 @@ void selectedAttentionQ81SQ4_256T(const __grid_constant__ QwenSparseAttention p)
     const int d = int(threadIdx.x);
     if (row >= r.live_rows) return;
 
-    const int aligned_global_start = (p.query_head_start / GroupHeads) * GroupHeads;
-    const int g0 = aligned_global_start + int(blockIdx.y) * GroupHeads;
-    const int g1 = g0 + GroupHeads;
-    const int kv_head = g0 / 12 - p.kv_head_start;
+    const int gqa = p.gqa_group_size;
+    const int sub = (gqa + GroupHeads - 1) / GroupHeads;
+    const int first_slot = (p.query_head_start / gqa) * sub + (p.query_head_start % gqa) / GroupHeads;
+    const int slot = first_slot + int(blockIdx.y);
+    const int kv_group = slot / sub;
+    const int sub_idx = slot % sub;
+    const int g0 = kv_group * gqa + sub_idx * GroupHeads;
+    const int g1 = min(g0 + GroupHeads, (kv_group + 1) * gqa);
+    const int kv_head = kv_group - p.kv_head_start;
     const int head_begin = max(0, g0 - p.query_head_start);
     const int head_end = min(p.query_heads, g1 - p.query_head_start);
     const int group_heads = head_end - head_begin;
@@ -521,10 +526,11 @@ void selectedAttentionQ81SQ4_128T_G12(const __grid_constant__ QwenSparseAttentio
     const int tid = int(threadIdx.x);
     if (row >= r.live_rows) return;
 
-    const int aligned_global_start = (p.query_head_start / 12) * 12;
-    const int g0 = aligned_global_start + int(blockIdx.y) * 12;
-    const int g1 = g0 + 12;
-    const int kv_head = g0 / 12 - p.kv_head_start;
+    const int gqa = p.gqa_group_size;
+    const int kv_group = p.query_head_start / gqa + int(blockIdx.y);
+    const int g0 = kv_group * gqa;
+    const int g1 = g0 + gqa;
+    const int kv_head = kv_group - p.kv_head_start;
     const int head_begin = max(0, g0 - p.query_head_start);
     const int head_end = min(p.query_heads, g1 - p.query_head_start);
     const int group_heads = head_end - head_begin;
@@ -902,11 +908,12 @@ void selectedAttentionQ81PrefillFA2Sparse1RowTC(
     if (p.terminal_row_only)
         return;
 
-    const int firstKvGroup = p.query_head_start / 12;
+    const int gqa = p.gqa_group_size;
+    const int firstKvGroup = p.query_head_start / gqa;
     const int kvGroup = firstKvGroup + int(blockIdx.x);
     const int kvHead = kvGroup - p.kv_head_start;
-    const int grpLo = max(0, kvGroup * 12 - p.query_head_start);
-    const int grpHi = min(p.query_heads, (kvGroup + 1) * 12 - p.query_head_start);
+    const int grpLo = max(0, kvGroup * gqa - p.query_head_start);
+    const int grpHi = min(p.query_heads, (kvGroup + 1) * gqa - p.query_head_start);
     const int gSize = grpHi - grpLo;
 
     const bool enableSplit = SplitTail && (splitK > 1) && (r.prefix_tokens >= 1024);

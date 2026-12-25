@@ -7,7 +7,7 @@
  */
 #pragma once
 
-#include "DeepSeekV4DSparkPreparedSidecar.h"
+#include "DeepSeekV4PreparedDrafter.h"
 #include "execution/compute_stages/stages/GEMMStage.h"
 
 namespace llaminar2::deepseek4
@@ -21,7 +21,7 @@ public:
      * @param params Native GEMM geometry and original prepared operands.
      * @param owner Prepared sidecar with the same participant as the operands.
      */
-    DSparkCPUExactProjectionStage(Params params, std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner)
+    DSparkCPUExactProjectionStage(Params params, std::shared_ptr<const DeepSeekV4PreparedDrafter> owner)
         : GEMMStage(params), owner_(std::move(owner)) {}
 
     /** @return Scratch for the exact packed rows, not the surrounding graph family's hints. */
@@ -32,6 +32,6 @@ public:
     }
 
 private:
-    std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner_; ///< Pins the prepared projection storage.
+    std::shared_ptr<const DeepSeekV4PreparedDrafter> owner_; ///< Pins the prepared projection storage.
 };
 } // namespace llaminar2::deepseek4

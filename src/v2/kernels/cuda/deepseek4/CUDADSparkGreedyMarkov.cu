@@ -81,12 +81,36 @@ namespace
             [&](int k) { return fp::readWeight<Format>(a.w2.floatingWeights, first + k); });
     }
 
+    /** Rank of the release model. Each lane of the column dot then owns one operand in each of the eight sections of a block. */
+    constexpr int kHeldRank = 256;
+    constexpr unsigned kHeldSections = kHeldRank / 32;
+    static_assert(kHeldRank == int(fp::kOriginalBlockThreads));
+
+    /** @return floating_projection::originalWarpDot() of one 256-wide column, whose operands this lane already holds. */
+    __device__ __forceinline__ float heldColumnDot(const float (&embedding)[kHeldSections], const float (&weight)[kHeldSections])
+    {
+        float v[kHeldSections];
+#pragma unroll
+        for (unsigned s = 0; s < kHeldSections; ++s)
+        {
+            float value = 0.0f;
+            value += embedding[s] * weight[s];
+            v[s] = value;
+        }
+        const float low = (v[0] + v[4]) + (v[2] + v[6]);
+        const float high = (v[1] + v[5]) + (v[3] + v[7]);
+        float result = low + high;
+#pragma unroll
+        for (int stride = 16; stride > 0; stride >>= 1) result += __shfl_down_sync(0xffffffffu, result, stride);
+        return result;
+    }
+
     /** @brief Publish the biased original logit and update its lane's fixed-order argmax witness. */
-    __device__ __forceinline__ void applyBias(const NativeArgs &a, float *logits, unsigned column, float bias,
+    __device__ __forceinline__ void applyBias(const NativeArgs &a, float *logits, unsigned column, float prior, float bias,
         CudaArgmaxPair &best)
     {
         a.w2.output[column] = bias;
-        const float value = __fadd_rn(logits[column], bias);
+        const float value = __fadd_rn(prior, bias);
         logits[column] = value;
         if (argmax_better(value, static_cast<int>(column), best.value, best.index))
             best = {value, static_cast<int>(column)};
@@ -110,16 +134,48 @@ namespace
                 const unsigned column = tile * 32u + lane;
                 const auto bias = projection::foldTile32<false>(a.w2.native, a.w2.partitions, a.w2.blocksPerPartition,
                     tile * 32u, a.codes, a.scales, scratch.kpart);
-                if (warp == 0u && column < unsigned(a.base.vocab)) applyBias(a, logits, column, bias, best);
+                if (warp == 0u && column < unsigned(a.base.vocab)) applyBias(a, logits, column, logits[column], bias, best);
             }
         }
         else
         {
             constexpr auto fmt = Kind == projection::DecodeKind::F32 ? fp::NativeWeight::FP32 : fp::NativeWeight::BF16;
+            if (a.base.rank == kHeldRank)
+            {
+                // A warp has about 130 columns per row. Reading them one after the other cost a memory trip per section and column,
+                // 0.6 ms per row. Here the operands of four columns are requested together.
+                constexpr unsigned kColumns = 4;
+                const unsigned vocab = static_cast<unsigned>(a.base.vocab), stride = gridDim.x * warps;
+                float embedding[kHeldSections];
+#pragma unroll
+                for (unsigned s = 0; s < kHeldSections; ++s) embedding[s] = a.base.embedding[s * 32u + lane];
+                for (auto first = blockIdx.x * warps + warp; first < vocab; first += kColumns * stride)
+                {
+                    float weight[kColumns][kHeldSections], prior[kColumns];
+#pragma unroll
+                    for (unsigned i = 0; i < kColumns; ++i)
+                    {
+                        const unsigned column = first + i * stride;
+                        prior[i] = !lane && column < vocab ? logits[column] : 0.f;
+#pragma unroll
+                        for (unsigned s = 0; s < kHeldSections; ++s)
+                            weight[i][s] = column < vocab
+                                ? fp::readWeight<fmt>(a.w2.floatingWeights, std::size_t(column) * kHeldRank + s * 32u + lane) : 0.f;
+                    }
+#pragma unroll
+                    for (unsigned i = 0; i < kColumns; ++i)
+                    {
+                        const unsigned column = first + i * stride;
+                        const float bias = heldColumnDot(embedding, weight[i]);
+                        if (!lane && column < vocab) applyBias(a, logits, column, prior[i], bias, best);
+                    }
+                }
+                return best;
+            }
             for (auto column = blockIdx.x * warps + warp; column < unsigned(a.base.vocab); column += gridDim.x * warps)
             {
                 const float bias = biasColumn<fmt>(a, column);
-                if (!lane) applyBias(a, logits, column, bias, best);
+                if (!lane) applyBias(a, logits, column, logits[column], bias, best);
             }
         }
         return best;

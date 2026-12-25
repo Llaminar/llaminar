@@ -3,7 +3,8 @@
 DeepSeek layout (FP8 e4m3 128x128 block weights + UE8M0 scales, MXFP4 routed
 experts, BF16/F32 small tensors, vision tower + aligner), with the real
 tokenizer, so llama.cpp's convert_hf_to_gguf.py converts it exactly like the
-production checkpoint (text GGUF + mmproj, with an opt-in DSpark draft GGUF).
+production checkpoint (text GGUF + mmproj). Either drafter method can be added
+(--dspark or --nextn) and is packed by export_drafter_gguf.py.
 
 Weights are random but scaled so activations stay O(1) through the network.
 The optional BF16 dense variant pairs original BF16 operands with unchanged
@@ -60,9 +61,19 @@ def main():
     ap.add_argument("--dspark-markov-chain", default="",
                     help="comma-separated token chain t0,t1,...: the draft's Markov head proposes t[i+1] after "
                          "t[i], so a chain equal to the target's greedy output yields accepted proposals")
+    ap.add_argument("--nextn", action="store_true",
+                    help="include one learned NextN layer (mtp.0 with e_proj/h_proj) as in V4-Flash; "
+                         "text and vision tensors equal those of the same seed without it")
+    ap.add_argument("--nextn-chain", default="",
+                    help="comma-separated token chain t0,t1,...: author the NextN layer so it proposes t[i+1] after "
+                         "t[i]; otherwise its weights are random and rarely agree with the target")
     ap.add_argument("--bf16-dense", action="store_true",
                     help="emit dense projections as BF16 while retaining native MXFP4 routed experts")
     a = ap.parse_args()
+    if a.nextn and a.dspark:
+        ap.error("a checkpoint has one drafter: --dspark or --nextn")
+    if a.nextn_chain and not a.nextn:
+        ap.error("--nextn-chain requires --nextn")
     torch.manual_seed(a.seed)
 
     cfg = json.load(open(os.path.join(a.ref, "config.json")))
@@ -92,6 +103,8 @@ def main():
         for k in ("n_mtp_layers", "dspark_block_size", "dspark_noise_token_id",
                   "dspark_target_layer_ids", "dspark_markov_rank"):
             cfg.pop(k, None)
+    if a.nextn:
+        cfg.update({"num_nextn_predict_layers": 1, "compress_ratios": cfg["compress_ratios"] + [0]})
     V = cfg["vocab_size"]
     H, HD, QR = cfg["num_attention_heads"], cfg["head_dim"], cfg["q_lora_rank"]
     OG, OR, FF, NE = cfg["o_groups"], cfg["o_lora_rank"], cfg["moe_intermediate_size"], cfg["n_routed_experts"]
@@ -165,7 +178,7 @@ def main():
     t["embed.weight"] = bf(rn(V, D))
     t["head.weight"] = bf(lin(V, D))
     hc_head("")
-    for il, ratio in enumerate(cfg["compress_ratios"]):
+    for il, ratio in enumerate(cfg["compress_ratios"][:L]):
         block(f"layers.{il}.", ratio, hash_routed=il < cfg["num_hash_layers"])
 
     # vision tower + aligner (BF16 like the release)
@@ -217,6 +230,35 @@ def main():
                 w1[prev, column] = scale
                 w2[nxt, column] = scale
         t[head + "confidence_head.proj.weight"] = bf(lin(1, D + rank))
+
+    if a.nextn:
+        block("mtp.0.", ratio=0, hash_routed=False)
+        hc_head("mtp.0.")
+        for n in ("enorm", "hnorm"):
+            t[f"mtp.0.{n}.weight"] = nrm(D)
+        dense("mtp.0.e_proj", D, D)
+        dense("mtp.0.h_proj", D, D)
+        if a.nextn_chain:
+            chain = [int(x) for x in a.nextn_chain.split(",")]
+            if len(chain) < 2 or len(set(chain[:-1])) != len(chain) - 1 or len(chain) > D or not all(0 <= x < V for x in chain):
+                ap.error("--nextn-chain needs >=2 in-vocabulary tokens and distinct predecessors")
+            # Solve e_proj so that each predecessor maps to its successor's head row. The target
+            # residual and both sublayers stay random but small: they change every logit, yet the
+            # authored direction wins. The doubly stochastic HC mix keeps equal streams equal.
+            def weaken(name, shape):
+                t[name + ".weight"], t[name + ".scale"] = fp8_block(lin(*shape) / 64)
+            weaken("mtp.0.h_proj", (D, D))
+            weaken("mtp.0.attn.wo_b", (D, OG * OR))
+            weaken("mtp.0.ffn.shared_experts.w2", (D, FF))
+            for e in range(NE):
+                q, sc = mxfp4(lin(D, FF) / 64)
+                t[f"mtp.0.ffn.experts.{e}.w2.weight"], t[f"mtp.0.ffn.experts.{e}.w2.scale"] = q, sc
+            x = t["embed.weight"][chain[:-1]].float()
+            x = x * torch.rsqrt(x.square().mean(-1, keepdim=True)) * t["mtp.0.enorm.weight"].float()
+            y = t["head.weight"][chain[1:]].float()
+            y = 4 * y / y.norm(dim=-1, keepdim=True) / t["mtp.0.norm.weight"].float()
+            w = (torch.linalg.pinv(x.double()) @ y.double()).T.float()
+            t["mtp.0.e_proj.weight"], t["mtp.0.e_proj.scale"] = fp8_block(w)
 
     os.makedirs(a.out, exist_ok=True)
     t = {k: v.contiguous() for k, v in t.items()}

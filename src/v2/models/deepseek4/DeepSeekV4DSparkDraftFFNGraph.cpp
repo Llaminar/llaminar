@@ -23,7 +23,7 @@ namespace llaminar2::deepseek4
 namespace
 {
 using B = BufferId;
-using S = DSparkStageWeight;
+using S = DrafterStageWeight;
 using Ops = DeepSeekV4PrimitiveStage;
 
 /** @brief Report a broken FFN declaration instead of selecting another expert path. */
@@ -48,19 +48,19 @@ class ExactFFNStage final : public Stage
 {
 public:
     /** @brief Retain the prepared expert store for this stage's exact logical invocation. */
-    ExactFFNStage(typename Stage::Params params, int rows, std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner)
+    ExactFFNStage(typename Stage::Params params, int rows, std::shared_ptr<const DeepSeekV4PreparedDrafter> owner)
         : Stage(std::move(params)), rows_(rows), owner_(std::move(owner)) {}
     /** @return Scratch for the fixed draft block, never the main prefill envelope. */
     WorkspaceRequirements getWorkspaceRequirements(int, int, int) const override
     { return Stage::getWorkspaceRequirements(rows_, 0, 0); }
 private:
     int rows_; ///< Immutable block extent, not the number of proposals eventually considered.
-    std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner_; ///< Pins original engines and coefficients.
+    std::shared_ptr<const DeepSeekV4PreparedDrafter> owner_; ///< Pins original engines and coefficients.
 };
 } // namespace
 
 std::array<GraphArenaStorageEntry, 7> makeDSparkCPUDraftFFNWorkspace(
-    const DeepSeekV4DSparkManifest &m, DeviceId device)
+    const DeepSeekV4DrafterManifest &m, DeviceId device)
 {
     require(device.is_cpu() && device.is_valid(), "workspace requires its original CPU participant");
     const auto &g = m.block();
@@ -75,7 +75,7 @@ std::array<GraphArenaStorageEntry, 7> makeDSparkCPUDraftFFNWorkspace(
 }
 
 std::string DSparkCPUDraftFFNGraph::append(ComputeGraph &graph, const std::string &predecessor,
-    const std::string &prefix, std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> sidecar,
+    const std::string &prefix, std::shared_ptr<const DeepSeekV4PreparedDrafter> sidecar,
     std::size_t layer, const BufferArena &arena)
 {
     const auto &m = sidecar->manifest();
@@ -123,7 +123,7 @@ std::string DSparkCPUDraftFFNGraph::append(ComputeGraph &graph, const std::strin
     for (int e = 0; e < g.experts; ++e)
     {
         const auto engine = [&](Role role) {
-            auto *prepared = experts.getEngine(device, static_cast<int>(layer), e, role);
+            auto *prepared = experts.getEngine(device, m.sourceLayer(layer), e, role);
             require(prepared != nullptr, "original prepared expert triplet is incomplete");
             return prepared;
         };
@@ -210,7 +210,7 @@ std::string DSparkCPUDraftFFNGraph::append(ComputeGraph &graph, const std::strin
 }
 
 std::string DSparkCPUDraftFFNGraph::appendBlocks(ComputeGraph &graph, const std::string &predecessor,
-    std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner, const BufferArena &arena)
+    std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, const BufferArena &arena, const std::int32_t *step)
 {
     require(owner && owner->device().is_cpu() && graph.getNode(predecessor) && arena.isAllocated(),
             "complete CPU draft needs its original prepared owner, predecessor and arena");
@@ -223,7 +223,7 @@ std::string DSparkCPUDraftFFNGraph::appendBlocks(ComputeGraph &graph, const std:
     for (std::size_t layer = 0; layer < m.stages(); ++layer)
     {
         const auto prefix = "dspark.draft." + std::to_string(layer);
-        edge = DSparkCPUDraftAttentionGraph::append(graph, edge, prefix, owner, layer, arena);
+        edge = DSparkCPUDraftAttentionGraph::append(graph, edge, prefix, owner, layer, arena, step);
         edge = append(graph, edge, prefix, owner, layer, arena);
     }
     return edge;

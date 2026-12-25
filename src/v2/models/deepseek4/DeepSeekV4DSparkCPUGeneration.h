@@ -21,13 +21,18 @@ struct DSparkCPUGreedyRequest {};
 /** @brief Explicit compact target law, independent of the authored compact draft law. */
 struct DSparkCPUCompactRequest { int topK; float topP, temperature; };
 
-/** @brief The immutable CPU request law and explicit fixed retained comparison cap. */
+/** @brief The ordinary sampler's law with its request history, for top-k beyond the compact envelope and penalties. */
+struct DSparkCPUSamplerRequest { SamplingParams law; Sampler *history; };
+
+/** @brief The immutable CPU request law, comparison cap and depth rule. */
 struct DSparkCPUGenerationRequest
 {
-    std::variant<DSparkCPUGreedyRequest, DSparkCPUCompactRequest> sampling;
+    std::variant<DSparkCPUGreedyRequest, DSparkCPUCompactRequest, DSparkCPUSamplerRequest> sampling;
     int comparisons;
     std::uint64_t seed;
     std::span<const std::int32_t> stops; ///< Same borrowed immutable stop IDs as the owning request.
+    DSparkVerificationDepthMode depth = DSparkVerificationDepthMode::Fixed; ///< Cap itself, or confidence-priced within it.
+    DSparkVerificationPrice price{};     ///< Measured transaction costs with static lifetime; required by ConfidenceCost.
 };
 
 /** @brief Retired work for one native CPU publication, excluding future retained capacity. */
@@ -58,7 +63,7 @@ public:
      * @param memory Exact rank PMA already installed on the original arena and weights.
      */
     DSparkCPUGeneration(const DSparkCPUCanonicalStorage &storage, DeepSeekV4Graph &original, IKVCache &cache,
-        const FrozenModelWeightSet &targetWeights, std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> sidecar,
+        const FrozenModelWeightSet &targetWeights, std::shared_ptr<const DeepSeekV4PreparedDrafter> sidecar,
         DSparkDraftHeadPolicy authoredDraft, std::shared_ptr<PhysicalMemoryAuthority> memory);
     DSparkCPUGeneration(const DSparkCPUGeneration &) = delete;
     DSparkCPUGeneration &operator=(const DSparkCPUGeneration &) = delete;
@@ -73,12 +78,15 @@ public:
     void reset() noexcept;
 
     /**
-     * @brief Execute the positive caller budget; only joined state may advance the original frontier.
+     * @brief Publish the next tokens of the request; only joined state may advance the original frontier.
      * @param executor Original CPU graph execution authority.
      * @param context Original exact CPU execution context.
      * @param frontier Owning runner's only next uncommitted position, borrowed for this call.
      * @param budget Authored window vs hard limit, never inferred from its count.
      * @return Immutable retired response observation and actual native work.
+     * @details The host owns this loop, so nothing waits for a full window. A fresh request returns the token that its
+     * prompt already determines, before any draft or target row. Every later call returns after a whole transaction, so
+     * the caller's window has no influence on what is drafted. A second one follows only if the first left room for it.
      */
     [[nodiscard]] DSparkCPUWindowResult decode(DeviceGraphExecutor &executor, IDeviceContext &context,
         std::int32_t &frontier, DecodeStepBudget budget);
@@ -102,6 +110,8 @@ private:
         DSparkDraftSelection draft;
         int comparisons;
         std::span<const std::int32_t> stops;
+        DSparkVerificationDepthMode depth;
+        DSparkVerificationPrice price;
     };
     /** @return True only from the cleared not-yet-started canonical request. */
     [[nodiscard]] bool fresh() const noexcept;
@@ -109,11 +119,25 @@ private:
     void requireOriginalExecution(const DeviceGraphExecutor &executor, const IDeviceContext &context) const;
     /** @brief Run the selected exact target leaf with independently prepared rows, never serial row replay. */
     void computeTarget(DeviceGraphExecutor &executor, IDeviceContext &context, DSparkVerificationDepth depth, int before, int anchor);
+    /**
+     * @brief Obtain the proposals of one transaction and choose how many to verify.
+     * @param live Request limits; at least one comparison fits.
+     * @return Verified depth. A block drafter computes its whole block, a recurrent one stops
+     *         drafting at the first proposal its price rejects.
+     */
+    [[nodiscard]] DSparkVerificationDepth propose(DeviceGraphExecutor &executor, IDeviceContext &context,
+        DSparkVerificationDepthInput live, int capacity);
     /** @brief Publish an optional fresh stop token without entering a target model row. */
     void publishFreshStop(int token);
+    /**
+     * @brief Emit a token before a target row consumes it.
+     * @return Whether it stopped the request. Any other token is the anchor of the next transaction.
+     */
+    bool publishLeading(std::int32_t token);
 
     BufferArena &arena_;
-    const int contextLimit_, draftLimit_, blockRows_, width_, targetSupport_;
+    const int contextLimit_, draftLimit_, blockRows_, width_, targetSupport_; ///< blockRows_ also bounds a transaction's proposals.
+    const DrafterMethod method_;
     const DeviceId device_;
     const std::span<const float> prefillLogits_;
     DSparkCPUCanonicalBinding binding_;

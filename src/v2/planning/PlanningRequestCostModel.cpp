@@ -21,6 +21,7 @@
 #include "execution/moe/MoEGroupedIntermediateExchangeABI.h"
 #include "collective/DeviceCountedAllGather.h"
 #include "interfaces/IMPIContext.h"
+#include "loaders/WeightIdentity.h"
 #include "tensors/NativeQuantisedFormatInfo.h"
 #include "utils/Logger.h"
 #include <algorithm>
@@ -495,10 +496,18 @@ namespace llaminar2
         // This is a bounded FP32 link-service basis, not a precision override
         // for inference. The final evidence labels volume proxies explicitly.
         constexpr std::array precisions{PlanningAllreducePrecision::FP32};
+        const auto &profile = context.metadata().memoryProfile();
+        const bool has_immutable_row_table = std::any_of(
+            profile.tensors.begin(), profile.tensors.end(),
+            [](const auto &t) { return inferWeightRole(t.name) == WeightRole::ImmutableRowTable; });
+        const auto host_table_scope = has_immutable_row_table
+            ? PlanningHostTableScope::RankLocalImmutableTable
+            : PlanningHostTableScope::None;
         auto communication = PlanningCommunicationService::collect(context.mpi(), context.inventory(), *request,
-            context.metadata().memoryProfile().d_model, 64, precisions,
+            profile.d_model, 64, precisions,
             context.request().routed_expert_compute_policy,
-            PlanningLocalTPMeasurementMode::NativeCollective);
+            PlanningLocalTPMeasurementMode::NativeCollective,
+            host_table_scope);
         completed_phase("communication");
         if (!context.isRoot()) return std::nullopt;
         auto service = std::make_shared<const PlanningRequestCostModel>(context.metadata(), context.inventory(),
@@ -780,7 +789,8 @@ namespace llaminar2
                 std::visit([&](const auto &value) {
                     using Operation = std::decay_t<decltype(value)>;
                     const auto &weight = value.weight;
-                    const int count = planningWeightInvocationRows(weight.role, rows);
+                    const int count = planningWeightInvocationRows(weight.role, rows, weight.source_name);
+                    const bool terminal = planningTerminalWeight(weight.role, weight.layer, weight.source_name);
                     double seconds = 0;
                     if constexpr (std::is_same_v<Operation, PlanningUnclassifiedWeight>)
                         throw std::invalid_argument("Unclassified request work: " + weight.source_name);
@@ -790,7 +800,7 @@ namespace llaminar2
                         const auto &shape = *weight.geometry.matrix();
                         const bool fused_layer_gpu = participant.device.is_gpu() &&
                             weight.layer >= 0 && weight.layer < layers &&
-                            !planningTerminalWeight(weight.role, weight.layer) &&
+                            !terminal &&
                             weight.role != WeightRole::Embedding;
                         if (fused_layer_gpu)
                         {
@@ -831,6 +841,12 @@ namespace llaminar2
                             2.0 * count * shape->columns * share,
                             count * (parameterBytes(weight) / shape->rows * share + sizeof(float) * profile.d_model));
                     }
+                    else if (weight.role == WeightRole::DeepSeekV4HashTable)
+                    {
+                        // Each live token reads its own original top-k integer IDs.
+                        seconds = scalarSeconds(participant.discovery_rank, participant.device, count, 0,
+                            double(count) * profile.expert_used_count * sizeof(std::int32_t));
+                    }
                     else
                     {
                         const double elements = weight.geometry.elements();
@@ -851,7 +867,7 @@ namespace llaminar2
                             parameterBytes(weight) + 2.0 * sizeof(float) * count * coordinates);
                     }
                     if (weight.role == WeightRole::Embedding) cost.entry += seconds;
-                    else if (planningTerminalWeight(weight.role, weight.layer)) cost.terminal += seconds;
+                    else if (terminal) cost.terminal += seconds;
                     else
                     {
                         if (weight.layer < 0 || weight.layer >= layers)

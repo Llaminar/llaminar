@@ -11,6 +11,7 @@
 
 
 #include "CUDADeepSeekV4PrefillPostAttentionPrefix.cuh"
+#include "CUDADeepSeekV4GridVisits.cuh"
 #include "CUDADeepSeekV4GroupedPostExperts.cuh"
 #include "CUDADeepSeekV4FloatingPrefillExperts.cuh"
 #include "CUDADeepSeekV4PrefillSharedExpert.cuh"
@@ -51,21 +52,8 @@ namespace llaminar2::deepseek4::cuda::post_attention
         DSparkHCTapeView dsparkTape; ///< Nonempty only for the local original FFN publication.
     };
 
-    /** @brief Default shared publication policy; also encodes its scratch requirements. */
-    struct ExactSharedPrefillPublication
-    {
-        using Scratch = wave::ResidentProjectionScratch;
-
-        template<tiles::ResidentBK64TileDomain Domain, bool Paired>
-        __device__ __forceinline__ void publish(const NativeDenseSharedPrefill &binding, unsigned rows,
-            Scratch &scratch, cooperative_groups::grid_group grid) const
-        {
-            publishDenseSharedPrefill<Domain, Paired>(binding, rows, scratch, grid);
-        }
-    };
-
     /** @brief Participant-local outer scratch; no phase may retain a reference across its join. */
-    template<int ExpertCapacity, int TopKCapacity, class SharedPublication = ExactSharedPrefillPublication>
+    template<int ExpertCapacity, int TopKCapacity>
     union NativePostAttentionScratch
     {
         PrefillBF16PostAttentionScratch<ExpertCapacity, TopKCapacity> prefix;
@@ -73,7 +61,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
         expert::ResidentExpertDecodeScratch verifierRouted;
         VerifierSharedTileScratch verifierShared;
         device_integer_scan::Scratch<cuda_detail::kThreads> grouping;
-        typename SharedPublication::Scratch shared;
+        wave::ResidentProjectionScratch shared;
         inline_dense::Scratch floatingInlineDense;
         HostedTicketScratch<expert::kResidentGroupedImmaThreads> exchange;
     };
@@ -96,13 +84,11 @@ namespace llaminar2::deepseek4::cuda::post_attention
      */
     template<bool Hosted, tiles::ResidentBK64TileDomain Domain, bool FloatingRoutes, AttentionHCProducer Producer,
         bool CaptureTape, bool ExactVerifier, bool SingleTerm, int ExpertCapacity, int TopKCapacity,
-        bool PairedShared = false, class SharedPublication = ExactSharedPrefillPublication,
-        bool RoutedRegisterTotals = PairedShared>
+        bool PairedShared = false>
     __device__ __forceinline__ void executeNativePrefillPostAttention(const NativePrefillPostAttention &a,
         const HostedTicketEndpoints &endpoints, unsigned rows,
-        NativePostAttentionScratch<ExpertCapacity, TopKCapacity, SharedPublication> &scratch,
-        cooperative_groups::grid_group grid, std::uint16_t *roundedPlane = nullptr,
-        const SharedPublication &sharedPublication = {})
+        NativePostAttentionScratch<ExpertCapacity, TopKCapacity> &scratch,
+        cooperative_groups::grid_group grid, std::uint16_t *roundedPlane = nullptr)
     {
         if (!rows) __trap(); // Empty compute is disabled; the selector handles protocol progress.
         static_assert(!SingleTerm || (!Hosted && !CaptureTape && !ExactVerifier && Producer == AttentionHCProducer::Reduced));
@@ -113,8 +99,16 @@ namespace llaminar2::deepseek4::cuda::post_attention
             // no tap into a team bank while either routed phase is live.
             else return reinterpret_cast<inline_dense::Scratch *>(expert::routed_imma_team::teamBank(0u));
         };
-        publishPrefillBF16PostAttentionPrefix<Domain, Producer, SingleTerm, PairedShared>(a.prefix, rows, scratch.prefix, grid,
-            denseScratch(), roundedPlane);
+        // Four-row passes keep the 255-register exact owners spill-free.
+        // SM80 spills when the entry that projects the complete attention output also holds the row tiles.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
+        constexpr bool rowTiles = ExactVerifier && Producer == AttentionHCProducer::Reduced;
+#else
+        constexpr bool rowTiles = ExactVerifier;
+#endif
+        constexpr wave::position_major::Delivery delivery{.passRows = 4u, .lookahead = 2u};
+        publishPrefillBF16PostAttentionPrefix<Domain, Producer, SingleTerm, PairedShared, ExpertCapacity, TopKCapacity,
+            delivery, rowTiles>(a.prefix, rows, scratch.prefix, grid, denseScratch(), roundedPlane);
         if constexpr (Hosted)
             publishHostedTicket(endpoints.outbound, scratch.exchange, grid);
         // The enclosing cooperative program owns all three phase joins.
@@ -141,21 +135,26 @@ namespace llaminar2::deepseek4::cuda::post_attention
         {
             packResidentExpertHidden(a.prefix.ffnRead.output, a.hiddenCodes, a.hiddenScales, rows,
                 static_cast<unsigned>(a.prefix.ffnRead.hidden), a.scatter.originalToGrouped,
-                static_cast<unsigned>(a.scatter.topK), ExactVerifier && a.verifierShared.output);
+                static_cast<unsigned>(a.scatter.topK), ExactVerifier && a.verifierShared.output && !a.verifierShared.floating());
             grid.sync();
             if constexpr (ExactVerifier)
                 publishOrderedLocalRouted(a.routed.packed, {owner.ids, owner.slots, owner.originalToGrouped,
-                    owner.experts, owner.topK}, rows, scratch.verifierRouted, grid);
-            else publishNativeRoutedImma<RoutedRegisterTotals>(a.routed.packed, scratch.experts.scan, grid);
+                    owner.experts, owner.topK, owner.ownership == expert::ResidentWholeExpertOwnership::MappedIntermediateShard},
+                    rows, scratch.verifierRouted, grid);
+            else publishNativeRoutedImma<PairedShared>(a.routed.packed, scratch.experts.scan, grid);
         }
         if constexpr (Hosted)
             scatterNativeLocalRoutes(a.scatter, rows, grid);
         if (a.commit.shared)
         {
             if constexpr (ExactVerifier)
-                publishVerifierShared(a.verifierShared, a.hiddenCodes, a.hiddenScales, a.prefix.ffnRead.hidden,
+            {
+                if (a.verifierShared.floating())
+                    publishFloatingVerifierShared<rowTiles>(a.verifierShared, a.prefix.ffnRead.output, rows, grid);
+                else publishVerifierShared(a.verifierShared, a.hiddenCodes, a.hiddenScales, a.prefix.ffnRead.hidden,
                     rows, scratch.verifierShared, grid);
-            else sharedPublication.template publish<Domain, PairedShared>(a.shared, rows, scratch.shared, grid);
+            }
+            else publishDenseSharedPrefill<Domain, PairedShared>(a.shared, rows, scratch.shared, grid);
         }
         if constexpr (Hosted)
         {
@@ -164,12 +163,26 @@ namespace llaminar2::deepseek4::cuda::post_attention
             retireHostedTicket(endpoints.inbound, grid);
         }
         else if constexpr (CaptureTape || ExactVerifier)
+        {
+            if constexpr (ExactVerifier && !CaptureTape)
+                if (a.ownership.ownership == expert::ResidentWholeExpertOwnership::MappedIntermediateShard)
+                {
+                    // CPU experts still owe part of the sum. The cohort folds these raw fragments; there is no local result.
+                    scatterNativeLocalRoutes(a.scatter, rows, grid);
+                    return;
+                }
             commitCompactLocalFFN<CaptureTape>(a.commit, a.scatter.originalToGrouped, a.scatter.compactOutput,
                 rows, grid, a.dsparkTape);
+        }
         else
         {
             static_assert(TopKCapacity <= prefill_fold::kLanes);
-            commitCompactPrefillFFN(a.commit, a.scatter.originalToGrouped, a.scatter.compactOutput, rows, grid);
+            // The mapped reducer joins F shards before weighting and owns
+            // the returned CPU slots. Do not execute a second local fold.
+            if (a.ownership.ownership == expert::ResidentWholeExpertOwnership::MappedIntermediateShard)
+                scatterNativeLocalRoutes(a.scatter, rows, grid);
+            else
+                commitCompactPrefillFFN(a.commit, a.scatter.originalToGrouped, a.scatter.compactOutput, rows, grid);
         }
     }
     /** @brief Exact arguments for the counted resident layer and its optional original CPU service. */
@@ -178,21 +191,29 @@ namespace llaminar2::deepseek4::cuda::post_attention
         DeviceRowRange rows;
         NativePrefillPostAttention compute;
         HostedTicketEndpoints ticket;
+        GridVisit visit{};
     };
 
     /** @brief Device views of the two generation-bound grouped BF16 roots. */
     struct GroupedBF16PostViews
     {
         std::uint16_t *activation, *middle;
+        std::uint8_t *grouped8 = nullptr; ///< E4M3 GateUp rows, upper half of the activation bank.
+        float *scaleUp = nullptr;         ///< one scale per grouped GateUp row, just below grouped8.
+        CUtensorMap mapUp{}, mapDown{};   ///< [64 rows][64 bytes] SW64 boxes over grouped8 and the in-place middle codes.
     };
 
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
-    [[nodiscard]] const void *groupedBF16PostEntry();
     [[nodiscard]] const void *groupedBF16PostSelectorEntry();
 #endif
 
-    /** @return Bounded useful grid size from the current row prefix and measured loaded entry residency. */
-    template<bool SingleTerm = false>
+    /**
+     * @return Bounded useful grid size from the current row prefix and measured loaded entry residency.
+     *
+     * Every resident post kernel repeats this check on entry. The floating verifier case is therefore compiled only
+     * where a verifier can run: in the ordinary sm_90 prefill kernels, which use every register, it caused spills.
+     */
+    template<bool SingleTerm = false, bool ExactVerifier = false>
     __device__ __host__ inline unsigned nativePrefillPostBlocks(const NativePrefillPostArguments &a,
         unsigned rows, unsigned resident)
     {
@@ -205,6 +226,14 @@ namespace llaminar2::deepseek4::cuda::post_attention
         if (a.compute.verifierShared.output)
         {
             const auto &shared = a.compute.verifierShared;
+            if constexpr (ExactVerifier) if (shared.floating())
+            {
+                const auto columns = static_cast<std::size_t>(rows) *
+                    static_cast<unsigned>(shared.intermediate() > shared.width() ? shared.intermediate() : shared.width());
+                const auto blocks = (columns + device_moe_floating_warp::columns_per_block - 1u) / device_moe_floating_warp::columns_per_block;
+                if (blocks > useful) useful = blocks;
+                return useful < resident ? static_cast<unsigned>(useful) : resident;
+            }
             const auto gate = ::llaminar2::cuda::prefill::residentBK64Tiles(shared.up.n, expert::kResidentGroupedGateUpColumns);
             const auto down = ::llaminar2::cuda::prefill::residentBK64Tiles(shared.down.n, expert::kResidentGroupedDownColumns);
             const auto work = ::llaminar2::cuda::prefill::residentBK64Tiles(rows, expert::kGroupedImmaTileRows) * (gate > down ? gate : down);
@@ -237,7 +266,8 @@ namespace llaminar2::deepseek4::cuda::post_attention
         const __grid_constant__ NativePrefillPostArguments a, unsigned resident)
     {
         const auto rows = static_cast<unsigned>(a.rows.activeRows());
-        if (!rows || gridDim.x != nativePrefillPostBlocks(a, rows, resident)) __trap();
+        if constexpr (!ExactVerifier && Producer == AttentionHCProducer::Reduced) visitGrid<GridRegion::Post>(a.visit, rows);
+        if (!rows || gridDim.x != nativePrefillPostBlocks<false, ExactVerifier>(a, rows, resident)) __trap();
         __shared__ NativePostAttentionScratch<1024, 16> scratch;
         executeNativePrefillPostAttention<Hosted, Domain, FloatingRoutes, Producer, CaptureTape, ExactVerifier, false>(
             a.compute, a.ticket, rows, scratch, cooperative_groups::this_grid());
@@ -249,6 +279,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
         const __grid_constant__ NativePrefillPostArguments a, unsigned resident, std::uint16_t *roundedPlane)
     {
         const auto rows = static_cast<unsigned>(a.rows.activeRows());
+        visitGrid<GridRegion::Post>(a.visit, rows);
         if (!roundedPlane || a.compute.prefix.arithmetic != kCountedPostInlineArithmetic ||
             !rows || gridDim.x != nativePrefillPostBlocks<true>(a, rows, resident)) __trap();
         __shared__ NativePostAttentionScratch<1024, 16> scratch;
@@ -263,6 +294,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
     {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
         const auto rows = static_cast<unsigned>(a.rows.activeRows());
+        visitGrid<GridRegion::Post>(a.visit, rows);
         if (!roundedPlane || !a.compute.commit.shared || a.compute.prefix.arithmetic != kCountedPostInlineArithmetic ||
             !rows || gridDim.x != nativePrefillPostBlocks<true>(a, rows, resident)) __trap();
         __shared__ NativePostAttentionScratch<1024, 16> scratch;
@@ -273,31 +305,6 @@ namespace llaminar2::deepseek4::cuda::post_attention
         __trap();
 #endif
     }
-
-#if defined(LLAMINAR_DSV4_SHARED_FP8_DIAGNOSTIC_TU)
-    /** @brief Private Hopper work entry. The separate descriptor argument stays grid-constant for TMA. */
-    template<tiles::ResidentBK64TileDomain Domain>
-    static __global__ __launch_bounds__(cuda_detail::kThreads) void nativePrefillFP8SharedPostAttentionKernel(
-        const __grid_constant__ NativePrefillPostArguments a, unsigned resident, std::uint16_t *roundedPlane,
-        const __grid_constant__ shared_fp8::Wave operands)
-    {
-        const auto rows = static_cast<unsigned>(a.rows.activeRows());
-        if (!roundedPlane || !a.compute.commit.shared || a.compute.prefix.arithmetic != kCountedPostInlineArithmetic ||
-            !rows || gridDim.x != nativePrefillPostBlocks<true>(a, rows, resident)) __trap();
-        // The shared wave strides over its live tiles on the same admitted
-        // cooperative grid, including when a partial M tile owns more work
-        // than the grid selected for the original prefix and scatter.
-        using Scratch = NativePostAttentionScratch<1024, 16, shared_fp8::Publication>;
-        // The aligned TMA member may round the union size up. Exact linked
-        // static + dynamic shared usage is checked by cold admission.
-        static_assert(sizeof(shared_fp8::TileScratch) <= 34880u,
-            "FP8 tile exceeds the measured exact post static shared budget");
-        __shared__ Scratch scratch;
-        executeNativePrefillPostAttention<false, Domain, false, AttentionHCProducer::Reduced, false, false, true,
-            1024, 16, false, shared_fp8::Publication, true>(a.compute, a.ticket, rows, scratch,
-                cooperative_groups::this_grid(), roundedPlane, shared_fp8::Publication{operands});
-    }
-#endif
 
 #if CUDART_VERSION >= 13000
     /** @brief Select one positive native grid, or retire the authenticated empty CPU ticket only. */
@@ -330,7 +337,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
         CountedRoutedPost routedPost; ///< Cold selector/work pairing.
         std::uint16_t *roundedPlane; ///< Counted Hopper operand.
         GroupedBF16PostViews grouped; ///< Present only in the grouped work ABI.
-        std::optional<shared_fp8::Wave> fp8 = {}; ///< Private shared expert work operand.
+        std::optional<shared_fp8::Wave> fp8 = {}; ///< Present exactly for the grouped Hopper TP post.
 
         /** @brief Expose the exact active work ABI to both capture owners. */
         template<class Consumer> auto withWorkArguments(Consumer &&consume) const
@@ -339,22 +346,10 @@ namespace llaminar2::deepseek4::cuda::post_attention
             auto resident = admission.maximumGrid();
             auto plane = roundedPlane;
             auto routed = grouped;
-            const auto groupArguments = [&](auto views) {
-                if (fp8)
-                {
-                    auto operands = *fp8;
-                    void *arguments[]{&image, &resident, &plane, &views, &operands};
-                    return consume(arguments);
-                }
-                void *arguments[]{&image, &resident, &plane, &views};
-                return consume(arguments);
-            };
             if (routedPost == CountedRoutedPost::HopperGroupedBF16)
-                return groupArguments(routed);
-            if (fp8)
             {
-                auto operands = *fp8;
-                void *arguments[]{&image, &resident, &plane, &operands};
+                auto operands = fp8.value();
+                void *arguments[]{&image, &resident, &plane, &routed, &operands};
                 return consume(arguments);
             }
             if (plane)
@@ -380,7 +375,6 @@ namespace llaminar2::deepseek4::cuda::post_attention
         CountedRoutedArithmetic arithmetic, std::optional<shared_fp8::Wave> fp8);
 
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
-    [[nodiscard]] const void *sharedFP8HopperEntry(bool onlyQ8) noexcept;
     [[nodiscard]] const void *groupedBF16SharedFP8PostEntry();
 #endif
 

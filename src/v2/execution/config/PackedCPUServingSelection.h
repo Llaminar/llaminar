@@ -57,6 +57,8 @@ namespace llaminar2
         bool serving = false;
         /** One original, non-retained CPU participant on every rank that runs the model. */
         bool single_cpu_participant = false;
+        /** The model drafts with a DeepSeek-V4 drafter, which serves one request at a time. */
+        bool drafter = false;
         /** Ranks among which tensor parallelism splits that participant's model. */
         int ranks = 1;
         /** With more than one rank: what the ranks cannot do together yet, or empty. */
@@ -87,6 +89,8 @@ namespace llaminar2
             ring_reason = "the packed pool belongs to serving sessions; this command drives the runner directly";
         else if (!facts.single_cpu_participant)
             ring_reason = "the packed pool requires one original, non-retained CPU continuation participant";
+        else if (facts.drafter)
+            ring_reason = "a DeepSeek-V4 drafter serves one request at a time; --parallel 2 or more, or --no-mtp, serves without it";
         else if (facts.ranks > 1 && !facts.unsharded_feature.empty())
             ring_reason = "continuous batching over " + std::to_string(facts.ranks) + " ranks does not support " +
                           std::string(facts.unsharded_feature) + " yet";

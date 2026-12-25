@@ -412,6 +412,7 @@ struct DevicePlanConfig
      * exact runtime launch/workspace policy.
      */
     int device_compute_units = 0;
+    std::optional<ObservedCUDAArchitecture> observed_cuda; ///< Original CUDA member, not the planning process's ordinal.
     CPUExecutionGeometry cpu_execution; ///< Rank-published CPU kernel geometry; absent for GPU resources.
     /**
      * Local backend context is live, so workspace admission may query its

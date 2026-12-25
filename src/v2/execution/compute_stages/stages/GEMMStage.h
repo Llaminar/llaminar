@@ -218,6 +218,9 @@ namespace llaminar2
             PreparedWeightStore *prepared_store = nullptr;
             /// Explicit immutable operand precision; existing model defaults retain SingleQ8.
             QuantizedActivationOperandPrecision quantized_operand_precision=QuantizedActivationOperandPrecision::SingleQ8;
+            /// C is one dense root whose declared shape groups the output rows (HC lanes of one row). Its capacity is
+            /// checked instead of its row count; the product is written with leading dimension n.
+            bool dense_output_root = false;
         };
 
         explicit GEMMStage(Params params);

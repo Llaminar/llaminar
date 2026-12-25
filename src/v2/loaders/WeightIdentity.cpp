@@ -8,6 +8,7 @@
  */
 
 #include "WeightIdentity.h"
+#include "HyperConnectionControl.h"
 
 #include <functional>
 
@@ -128,14 +129,7 @@ namespace llaminar2
         if (name == "per_layer_token_embd.weight") return WeightRole::ImmutableRowTable;
         // Model-owned canonical names are parsed before generic norm or
         // attention matches. MTP's nested nextn component keeps its identity.
-        std::string stem = name;
-        if (stem.starts_with("blk."))
-        {
-            const auto dot = stem.find('.', 4);
-            if (dot != std::string::npos && dot > 4 &&
-                stem.find_first_not_of("0123456789", 4) == dot)
-                stem.erase(0, dot + 1);
-        }
+        const auto stem = weightOperandStem(name);
         if (stem == "hc_attn_down.weight" || stem == "hc_attn_up.weight" ||
             stem == "hc_attn_inject.weight" || stem == "hc_ffn_down.weight" ||
             stem == "hc_ffn_up.weight" || stem == "hc_ffn_inject.weight" ||
@@ -144,10 +138,7 @@ namespace llaminar2
             return WeightRole::HyperConnectionProjection;
         if (stem == "hc_attn_norm.weight" || stem == "hc_ffn_norm.weight" ||
             stem == "output_hc_norm.weight" || stem == "nextn.hc_head_norm.weight" ||
-            stem == "nextn.hnorm.weight" ||
-            stem == "hc_head_read.weight" || stem == "hc_moe_read.weight" ||
-            stem == "hc_attn_read.weight" || stem == "hc_attn_write.weight" || stem == "hc_attn_mix.weight" ||
-            stem == "hc_ffn_read.weight" || stem == "hc_ffn_write.weight" || stem == "hc_ffn_mix.weight")
+            stem == "nextn.hnorm.weight" || isHyperConnectionControlStem(stem))
             return WeightRole::HyperConnectionNorm;
         if (stem == "indexer.q_proj.weight" || stem == "indexer.k_proj.weight" ||
             stem == "indexer.attn_q_b.weight" || stem == "indexer.attn_k.weight" ||
@@ -176,9 +167,8 @@ namespace llaminar2
             return WeightRole::PerLayerEmbeddingConvolution;
         if (stem == "nextn.eh_proj.weight") return WeightRole::PredictorProjection;
         if (stem == "attn_compressor_ape.weight" || stem == "indexer_compressor_ape.weight" ||
-            stem == "attn_sinks.weight" || stem == "hc_attn_base.weight" || stem == "hc_attn_scale.weight" ||
-            stem == "hc_ffn_base.weight" || stem == "hc_ffn_scale.weight" || stem == "output_hc_base.weight" ||
-            stem == "output_hc_scale.weight" || stem == "exp_probs_b" || stem == "exp_probs_b.bias" || stem == "exp_probs_b_vl.bias")
+            stem == "attn_sinks.weight" || isHyperConnectionGainStem(stem) ||
+            stem == "exp_probs_b" || stem == "exp_probs_b.bias" || stem == "exp_probs_b_vl.bias")
             return WeightRole::DeepSeekV4Operator;
         if (stem == "ffn_gate_tid2eid.weight") return WeightRole::DeepSeekV4HashTable;
         if (stem == "attn_output_a.weight") return WeightRole::DeepSeekV4NativeProjection;

@@ -42,7 +42,7 @@ namespace llaminar2
         {
             const int seq = params_.seq_len > 0 ? params_.seq_len
                                                 : static_cast<int>(params_.input->rows());
-            if (seq == 1)
+            if (seq >= 1 && seq <= 16)
                 return CPURetainedTeamMode::MasterSingle;
         }
         return CPURetainedTeamMode::None;
@@ -54,6 +54,7 @@ namespace llaminar2
         retained_gamma_ = nullptr;
         retained_out_ = nullptr;
         retained_hidden_dim_ = 0;
+        retained_seq_len_ = 0;
         if (cpuRetainedTeamMode() != CPURetainedTeamMode::MasterSingle)
             return;
         auto *input_base = requireTensorBasePtr(params_.input, "input");
@@ -79,21 +80,28 @@ namespace llaminar2
         retained_gamma_ = effective_gamma->data();
         retained_out_ = output_base->mutable_data();
         retained_hidden_dim_ = static_cast<size_t>(input_base->cols());
+        retained_seq_len_ = params_.seq_len > 0 ? params_.seq_len
+                                                : static_cast<int>(input_base->rows());
     }
 
     bool RMSNormStage::execute(IDeviceContext *ctx)
     {
         if (llaminar::v2::inLexicalWorkshare() &&
-            retained_in_ && retained_gamma_ && retained_out_ && retained_hidden_dim_ > 0)
+            retained_in_ && retained_gamma_ && retained_out_ &&
+            retained_hidden_dim_ > 0 && retained_seq_len_ > 0)
         {
             traceInput("input", params_.input);
             traceInput("gamma", params_.gamma);
-            primitives::rmsnorm_fused_vectorized_row(
-                retained_in_,
-                retained_gamma_,
-                retained_out_,
-                retained_hidden_dim_,
-                params_.eps);
+            for (int t = 0; t < retained_seq_len_; ++t)
+            {
+                const size_t off = static_cast<size_t>(t) * retained_hidden_dim_;
+                primitives::rmsnorm_fused_vectorized_row(
+                    retained_in_ + off,
+                    retained_gamma_,
+                    retained_out_ + off,
+                    retained_hidden_dim_,
+                    params_.eps);
+            }
             traceOutput("output", params_.output);
             return true;
         }

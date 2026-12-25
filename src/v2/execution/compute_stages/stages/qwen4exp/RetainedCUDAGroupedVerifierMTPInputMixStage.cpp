@@ -67,8 +67,13 @@ namespace
         if (!eng)
             return false;
         DeviceNativeQuantisedMatrixDesc qdesc{};
-        return eng->inspectPreparedNativeQuantisedMatrixDesc(qdesc) &&
-               qdesc.n == n && qdesc.k == k && isSupportedCodebook(qdesc.codebook_id);
+        if (eng->inspectPreparedNativeQuantisedMatrixDesc(qdesc) &&
+            qdesc.n == n && qdesc.k == k && isSupportedCodebook(qdesc.codebook_id))
+            return true;
+        ContiguousFloatingPointWeightDescriptor fdesc{};
+        return eng->exportContiguousFloatingPointWeights(fdesc) &&
+               fdesc.valid() && fdesc.n == n && fdesc.k == k &&
+               (fdesc.type == TensorType::FP16 || fdesc.type == TensorType::BF16 || fdesc.type == TensorType::FP32);
     }
 
     bool bindFcProjection(
@@ -83,21 +88,41 @@ namespace
         if (!eng || !output)
             return false;
         DeviceNativeQuantisedMatrixDesc desc{};
-        if (!eng->exportNativeQuantisedMatrixDesc(desc) || !desc.valid() ||
-            desc.n != n || desc.k != k || !desc.source_identity_present ||
-            !isSupportedCodebook(desc.codebook_id))
-            return false;
-        int ordered = 0, partitions = 0;
-        if (!cudaNativeQuantisedGemvTuned_queryCanonicalM1Schedule(
-                desc.source_codebook_id, n, k, sm_count, &ordered, &partitions) ||
-            partitions <= 0 || partitions > k / 32 || (!ordered && partitions != 1))
-            return false;
-        out.weights = desc;
-        out.output = output;
-        out.k_partitions = partitions;
-        out.blocks_per_partition = (k / 32 + partitions - 1) / partitions;
-        out.ordered_kpar = (ordered != 0);
-        return true;
+        if (eng->exportNativeQuantisedMatrixDesc(desc) && desc.valid() &&
+            desc.n == n && desc.k == k && desc.source_identity_present &&
+            isSupportedCodebook(desc.codebook_id))
+        {
+            int ordered = 0, partitions = 0;
+            if (!cudaNativeQuantisedGemvTuned_queryCanonicalM1Schedule(
+                    desc.source_codebook_id, n, k, sm_count, &ordered, &partitions) ||
+                partitions <= 0 || partitions > k / 32 || (!ordered && partitions != 1))
+                return false;
+            out.encoding = cuda::retained_prefill::WeightEncoding::NativeQuantised;
+            out.weights = desc;
+            out.output = output;
+            out.k_partitions = partitions;
+            out.blocks_per_partition = (k / 32 + partitions - 1) / partitions;
+            out.ordered_kpar = (ordered != 0);
+            return true;
+        }
+        ContiguousFloatingPointWeightDescriptor fdesc{};
+        if (eng->exportContiguousFloatingPointWeights(fdesc) &&
+            fdesc.valid() && fdesc.n == n && fdesc.k == k)
+        {
+            if (fdesc.type == TensorType::FP16) out.encoding = cuda::retained_prefill::WeightEncoding::FP16;
+            else if (fdesc.type == TensorType::BF16) out.encoding = cuda::retained_prefill::WeightEncoding::BF16;
+            else if (fdesc.type == TensorType::FP32) out.encoding = cuda::retained_prefill::WeightEncoding::FP32;
+            else return false;
+            out.floating_weights = fdesc.data;
+            out.float_n = n;
+            out.float_k = k;
+            out.output = output;
+            out.k_partitions = 1;
+            out.blocks_per_partition = 1;
+            out.ordered_kpar = false;
+            return true;
+        }
+        return false;
     }
 
     struct GroupedVerifierMTPInputMixDecl
@@ -338,7 +363,9 @@ namespace
                 mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.live_rows));
                 mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.hidden_norm_gamma));
                 mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.embedding_norm_gamma));
+                mix(static_cast<std::uint64_t>(admission_->invocation.fc.encoding));
                 mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.fc.weights.payload));
+                mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.fc.floating_weights));
                 mix(reinterpret_cast<std::uintptr_t>(stream_));
                 mix(workspace_id_);
                 for (const auto &in : inputs_) mix(reinterpret_cast<std::uintptr_t>(in.tensor->gpu_data_ptr()));

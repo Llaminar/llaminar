@@ -102,13 +102,14 @@ int maxKvGroupHeads(const QwenSparseAttention &p)
 {
     if (p.query_heads <= 0)
         return 0;
-    const int firstKv = p.query_head_start / 12;
-    const int lastKv = (p.query_head_start + p.query_heads - 1) / 12;
+    const int gqa = p.gqa_group_size;
+    const int firstKv = p.query_head_start / gqa;
+    const int lastKv = (p.query_head_start + p.query_heads - 1) / gqa;
     int best = 0;
     for (int g = firstKv; g <= lastKv; ++g)
     {
-        const int lo = std::max(0, g * 12 - p.query_head_start);
-        const int hi = std::min(p.query_heads, (g + 1) * 12 - p.query_head_start);
+        const int lo = std::max(0, g * gqa - p.query_head_start);
+        const int hi = std::min(p.query_heads, (g + 1) * gqa - p.query_head_start);
         best = std::max(best, hi - lo);
     }
     return best;
@@ -692,7 +693,7 @@ void launchFP16TilesOnly(
         }
         const dim3 grid(
             tile_rows,
-            (p.query_head_start % GroupHeads + p.query_heads + GroupHeads - 1) / GroupHeads,
+            qsaHeadSlotGridY(p.query_head_start, p.query_heads, p.gqa_group_size, GroupHeads),
             Parts);
         cuda_sparse_detail::selectedAttentionFP16Tiles<Transform, Parts, TreeMask, GroupHeads>
             <<<grid, Threads, 0, stream>>>(p, spec_ancestor_mask, skip_proven_sparse);
@@ -704,8 +705,8 @@ void launchFP16TilesOnly(
     {
         if (!transform && !detail::isRotated(p.kv.values) && p.query_heads > 0 && currentDeviceSupportsSm80())
         {
-            const int firstKvGroup = p.query_head_start / 12;
-            const int lastKvGroup = (p.query_head_start + p.query_heads - 1) / 12;
+            const int firstKvGroup = p.query_head_start / p.gqa_group_size;
+            const int lastKvGroup = (p.query_head_start + p.query_heads - 1) / p.gqa_group_size;
             const int kvGroups = lastKvGroup - firstKvGroup + 1;
             const dim3 grid(tile_rows, kvGroups, 33);
             if (tree)
@@ -1072,8 +1073,8 @@ void cudaQwenSparseAttention(const QwenSparseAttention &p, cudaStream_t stream)
                 p.row_capacity > 16 && !p.terminal_row_only && p.query_heads > 0 &&
                 currentDeviceSupportsSm80())
             {
-                const int firstKvGroup = p.query_head_start / 12;
-                const int lastKvGroup = (p.query_head_start + p.query_heads - 1) / 12;
+                const int firstKvGroup = p.query_head_start / p.gqa_group_size;
+                const int lastKvGroup = (p.query_head_start + p.query_heads - 1) / p.gqa_group_size;
                 const int numKvGroups = lastKvGroup - firstKvGroup + 1;
                 const int smCount = currentDeviceSmCount();
                 const int fullWave = 2 * smCount;
@@ -1114,20 +1115,20 @@ void cudaQwenSparseAttention(const QwenSparseAttention &p, cudaStream_t stream)
                     }
                     else if (p.row_capacity <= 8 || p.query_heads < 12)
                     {
-                        const int headGroups6 = (p.query_head_start % 6 + p.query_heads + 5) / 6;
+                        const int headGroups6 = qsaHeadSlotGridY(p.query_head_start, p.query_heads, p.gqa_group_size, 6);
                         cuda_sparse_detail::selectedAttentionQ81SQ4_256T<TransformKeys, CanonicalTheta, 6>
                             <<<dim3(p.row_capacity, headGroups6, QwenSparsePartitions), 256, 0, stream>>>(p);
                     }
                     else if (p.row_capacity <= 16)
                     {
-                        const int headGroups12 = (p.query_head_start % 12 + p.query_heads + 11) / 12;
+                        const int headGroups12 = qsaHeadSlotGridY(p.query_head_start, p.query_heads, p.gqa_group_size, 12);
                         ensureMaxSharedCarveout<cuda_sparse_detail::selectedAttentionQ81SQ4_256T<TransformKeys, CanonicalTheta, 12>>();
                         cuda_sparse_detail::selectedAttentionQ81SQ4_256T<TransformKeys, CanonicalTheta, 12>
                             <<<dim3(p.row_capacity, headGroups12, QwenSparsePartitions), 256, 0, stream>>>(p);
                     }
                     else
                     {
-                        const int headGroups12 = (p.query_head_start % 12 + p.query_heads + 11) / 12;
+                        const int headGroups12 = qsaHeadSlotGridY(p.query_head_start, p.query_heads, p.gqa_group_size, p.gqa_group_size);
                         ensureMaxSharedCarveout<cuda_sparse_detail::selectedAttentionQ81SQ4_128T_G12<TransformKeys, CanonicalTheta>>();
                         cuda_sparse_detail::selectedAttentionQ81SQ4_128T_G12<TransformKeys, CanonicalTheta>
                             <<<dim3(p.row_capacity, headGroups12, QwenSparsePartitions), 128, 0, stream>>>(p);
@@ -1186,20 +1187,20 @@ void cudaQwenSparseQ81TilesOnly(const QwenSparseAttention &p, cudaStream_t strea
             }
             else if (p.row_capacity <= 8 || p.query_heads < 12)
             {
-                const int headGroups6 = (p.query_head_start % 6 + p.query_heads + 5) / 6;
+                const int headGroups6 = qsaHeadSlotGridY(p.query_head_start, p.query_heads, p.gqa_group_size, 6);
                 cuda_sparse_detail::selectedAttentionQ81SQ4_256T<TransformKeys, CanonicalTheta, 6>
                     <<<dim3(p.row_capacity, headGroups6, QwenSparsePartitions), 256, 0, stream>>>(p);
             }
             else if (p.row_capacity <= 16)
             {
-                const int headGroups12 = (p.query_head_start % 12 + p.query_heads + 11) / 12;
+                const int headGroups12 = qsaHeadSlotGridY(p.query_head_start, p.query_heads, p.gqa_group_size, 12);
                 ensureMaxSharedCarveout<cuda_sparse_detail::selectedAttentionQ81SQ4_256T<TransformKeys, CanonicalTheta, 12>>();
                 cuda_sparse_detail::selectedAttentionQ81SQ4_256T<TransformKeys, CanonicalTheta, 12>
                     <<<dim3(p.row_capacity, headGroups12, QwenSparsePartitions), 256, 0, stream>>>(p);
             }
             else
             {
-                const int headGroups12 = (p.query_head_start % 12 + p.query_heads + 11) / 12;
+                const int headGroups12 = qsaHeadSlotGridY(p.query_head_start, p.query_heads, p.gqa_group_size, p.gqa_group_size);
                 ensureMaxSharedCarveout<cuda_sparse_detail::selectedAttentionQ81SQ4_128T_G12<TransformKeys, CanonicalTheta>>();
                 cuda_sparse_detail::selectedAttentionQ81SQ4_128T_G12<TransformKeys, CanonicalTheta>
                     <<<dim3(p.row_capacity, headGroups12, QwenSparsePartitions), 128, 0, stream>>>(p);
@@ -1274,8 +1275,8 @@ void cudaQwenSparseFP16AttentionG12(const QwenSparseAttention &p, cudaStream_t s
             bank->token_stride_bytes % 16 || bank->head_stride_bytes % 16)
             throw std::invalid_argument("cudaQwenSparseFP16AttentionG12 requires 16-byte aligned native bank rows");
     const int tile_rows = p.terminal_row_only ? 1 : p.row_capacity;
-    const int firstKvGroup = p.query_head_start / 12;
-    const int lastKvGroup = (p.query_head_start + p.query_heads - 1) / 12;
+    const int firstKvGroup = p.query_head_start / p.gqa_group_size;
+    const int lastKvGroup = (p.query_head_start + p.query_heads - 1) / p.gqa_group_size;
     const int kvGroups = (p.query_heads > 0) ? (lastKvGroup - firstKvGroup + 1) : 0;
     if (kvGroups > 0 && currentDeviceSupportsSm80())
     {
@@ -1308,8 +1309,8 @@ void cudaQwenSparseFP16Attention(const QwenSparseAttention &p, cudaStream_t stre
         currentDeviceSupportsSm80();
     if (useAllPrefixTC)
     {
-        const int firstKvGroup = p.query_head_start / 12;
-        const int lastKvGroup = (p.query_head_start + p.query_heads - 1) / 12;
+        const int firstKvGroup = p.query_head_start / p.gqa_group_size;
+        const int lastKvGroup = (p.query_head_start + p.query_heads - 1) / p.gqa_group_size;
         const int numKvGroups = lastKvGroup - firstKvGroup + 1;
         const int smCount = currentDeviceSmCount();
         const int fullWave = 2 * smCount;

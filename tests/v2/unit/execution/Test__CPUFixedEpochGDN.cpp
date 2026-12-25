@@ -10,9 +10,12 @@
  * before they can select another state format or physical allocation extent.
  */
 #include "kernels/cpu/gdn/CPUGatedDeltaNet.h"
+#include "kernels/cpu/gdn/CPUFixedEpochGDN.h"
 #include "kernels/CPUSharedGDNSnapshots.h"
+#include "utils/CPUFeatures.h"
 #include <gtest/gtest.h>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <vector>
@@ -450,3 +453,262 @@ TEST(CPUFixedEpochGDN, StateExtentRejectsUnknownStorageIdentity)
         }
     }
 }
+
+/** @brief Multi-row prefill value-slice path with FP64-exact subnormal/zero/demote regimes matches scalar oracle bit-for-bit. */
+TEST(CPUFixedEpochGDN, PrefillValueSlicePrecomputedSubnormalAndDecayDropBitExact)
+{
+    constexpr int dk = 128, dv = 128, heads = 4, rows = 48;
+    const llaminar2::CPUGDNStateLayout layout(heads, dk, dv);
+    for (int init_phase : {0, 3, 7})
+    {
+        SCOPED_TRACE(::testing::Message() << "init_phase=" << init_phase);
+        std::vector<float> q(rows * heads * dk), k(rows * heads * dk), v(rows * heads * dv);
+        std::vector<float> alpha(rows * heads), beta_raw(rows * heads);
+        std::vector<float> a_log(heads), dt_bias(heads, 0.0f);
+        // Head 0: normal decays; Head 1: extreme subnormal decay (exp(-133*ln2));
+        // Head 2: gradual underflow into subnormal then normal recovery (promote + demote);
+        // Head 3: exact +/-0.0 mixed with occasional subnormal decay.
+        a_log[0] = -0.25f;
+        a_log[1] = -3.0f;
+        a_log[2] = -1.5f;
+        a_log[3] = -2.0f;
+        for (int t = 0; t < rows; ++t)
+        {
+            for (int h = 0; h < heads; ++h)
+            {
+                if (h == 0) alpha[t * heads + h] = 0.5f + 0.1f * (t % 5);
+                else if (h == 1) alpha[t * heads + h] = 31.0f; // exp(-93) -> FP_SUBNORMAL!
+                else if (h == 2) alpha[t * heads + h] = (t < 24) ? 14.0f : 0.1f; // subnormal -> demote!
+                else alpha[t * heads + h] = (t % 7 == 0) ? 45.0f : 0.2f; // mixed zero + subnormal!
+                beta_raw[t * heads + h] = -1.0f + 0.2f * (t % 9);
+                for (int j = 0; j < dk; ++j)
+                {
+                    float qv = (((t * 17 + j * 13 + h * 7) % 31) - 15) / 32.0f;
+                    float kv = (((t * 11 + j * 19 + h * 5) % 29) - 14) / (64.0f * std::sqrt(static_cast<float>(dk)));
+                    if (h == 3 && ((t + j) % 3 == 0)) qv = ((t + j) % 6 == 0) ? 0.0f : -0.0f;
+                    if (h == 3 && ((t + j) % 5 == 0)) kv = 0.0f;
+                    q[(t * heads + h) * dk + j] = qv;
+                    k[(t * heads + h) * dk + j] = kv;
+                }
+                for (int vi = 0; vi < dv; ++vi)
+                {
+                    float vv = (((t * 7 + vi * 23 + h * 11) % 37) - 18) / 32.0f;
+                    if (h == 3 && ((t + vi) % 4 == 0)) vv = -0.0f;
+                    v[(t * heads + h) * dv + vi] = vv;
+                }
+            }
+        }
+
+        // Advance each head through `init_phase` warmup steps via scalar oracle to build valid initial checkpoint+log.
+        std::vector<float> initial(layout.floats(), 0.0f);
+        std::vector<std::vector<float>> oracle_head_states(heads);
+        for (int h = 0; h < heads; ++h)
+        {
+            std::vector<float> hs(layout.headFloats(), 0.0f);
+            for (int i = 0; i < dk * dv; ++i)
+                hs[1 + i] = (h == 3 && (i % 4 == 0)) ? 0.0f : ((((i * 13 + h * 7) % 31) - 15) / 256.0f);
+            for (int p = 0; p < init_phase; ++p)
+            {
+                std::vector<float> q0(dk), k0(dk), v0(dv);
+                for (int j = 0; j < dk; ++j) { q0[j] = q[h * dk + j]; k0[j] = k[h * dk + j]; }
+                for (int vi = 0; vi < dv; ++vi) v0[vi] = v[h * dv + vi];
+                (void)reference(hs, q0, k0, v0, alpha[h], beta_raw[h], a_log[h], dt_bias[h]);
+            }
+            std::copy(hs.begin(), hs.end(), initial.begin() + static_cast<size_t>(h) * layout.headFloats());
+            oracle_head_states[h] = std::move(hs);
+        }
+
+        // Compute independent scalar oracle across all `rows` for every head.
+        std::vector<float> expected_out(rows * heads * dv, 0.0f);
+        std::vector<float> expected_state(layout.floats(), 0.0f);
+        for (int h = 0; h < heads; ++h)
+        {
+            for (int t = 0; t < rows; ++t)
+            {
+                const float *qt = q.data() + (t * heads + h) * dk;
+                const float *kt = k.data() + (t * heads + h) * dk;
+                const float *vt = v.data() + (t * heads + h) * dv;
+                const auto out = reference(
+                    oracle_head_states[h],
+                    {qt, qt + dk}, {kt, kt + dk}, {vt, vt + dv},
+                    alpha[t * heads + h], beta_raw[t * heads + h], a_log[h], dt_bias[h]);
+                std::copy(out.begin(), out.end(), expected_out.begin() + (t * heads + h) * dv);
+            }
+            std::copy(oracle_head_states[h].begin(), oracle_head_states[h].end(),
+                      expected_state.begin() + static_cast<size_t>(h) * layout.headFloats());
+        }
+
+        // Execute production CPUGatedDeltaNet::chunk_forward (exercises prefill value-slice + decay_drop + 8-col split).
+        llaminar2::CPUGatedDeltaNet kernel;
+        std::vector<float> actual_state = initial;
+        std::vector<float> actual_out(rows * heads * dv, 0.0f);
+        ASSERT_TRUE(kernel.chunk_forward(
+            q.data(), k.data(), v.data(),
+            alpha.data(), beta_raw.data(), a_log.data(), dt_bias.data(),
+            actual_out.data(), actual_state.data(),
+            rows, heads, dk, dv, 64, false));
+
+        EXPECT_EQ(std::memcmp(actual_out.data(), expected_out.data(), expected_out.size() * sizeof(float)), 0);
+        EXPECT_EQ(std::memcmp(actual_state.data(), expected_state.data(), expected_state.size() * sizeof(float)), 0);
+    }
+}
+
+/** @brief Single-subnormal-head prefill exercises 8-col subnormal split alongside 32-col normal slices bit-for-bit. */
+TEST(CPUFixedEpochGDN, PrefillValueSliceSingleSubnormalHeadBitExact)
+{
+    constexpr int dk = 128, dv = 128, heads = 2, rows = 40;
+    const llaminar2::CPUGDNStateLayout layout(heads, dk, dv);
+    std::vector<float> q(rows * heads * dk), k(rows * heads * dk), v(rows * heads * dv);
+    std::vector<float> alpha(rows * heads), beta_raw(rows * heads);
+    const std::vector<float> a_log = {-0.2f, -3.0f};
+    const std::vector<float> dt_bias = {0.0f, 0.0f};
+    for (int t = 0; t < rows; ++t)
+    {
+        for (int h = 0; h < heads; ++h)
+        {
+            alpha[t * heads + h] = (h == 0) ? (0.4f + 0.05f * (t % 7)) : 32.0f;
+            beta_raw[t * heads + h] = -0.5f + 0.15f * (t % 11);
+            for (int j = 0; j < dk; ++j)
+            {
+                q[(t * heads + h) * dk + j] = (((t * 13 + j * 7 + h * 5) % 31) - 15) / 32.0f;
+                k[(t * heads + h) * dk + j] = (((t * 17 + j * 11 + h * 3) % 29) - 14) / (64.0f * std::sqrt(static_cast<float>(dk)));
+            }
+            for (int vi = 0; vi < dv; ++vi)
+                v[(t * heads + h) * dv + vi] = (((t * 19 + vi * 13 + h * 7) % 37) - 18) / 32.0f;
+        }
+    }
+    std::vector<float> initial(layout.floats(), 0.0f);
+    std::vector<std::vector<float>> oracle_head_states(heads);
+    for (int h = 0; h < heads; ++h)
+    {
+        std::vector<float> hs(layout.headFloats(), 0.0f);
+        for (int i = 0; i < dk * dv; ++i)
+            hs[1 + i] = (((i * 11 + h * 9) % 31) - 15) / 256.0f;
+        std::copy(hs.begin(), hs.end(), initial.begin() + static_cast<size_t>(h) * layout.headFloats());
+        oracle_head_states[h] = std::move(hs);
+    }
+    std::vector<float> expected_out(rows * heads * dv, 0.0f);
+    std::vector<float> expected_state(layout.floats(), 0.0f);
+    for (int h = 0; h < heads; ++h)
+    {
+        for (int t = 0; t < rows; ++t)
+        {
+            const float *qt = q.data() + (t * heads + h) * dk;
+            const float *kt = k.data() + (t * heads + h) * dk;
+            const float *vt = v.data() + (t * heads + h) * dv;
+            const auto out = reference(
+                oracle_head_states[h],
+                {qt, qt + dk}, {kt, kt + dk}, {vt, vt + dv},
+                alpha[t * heads + h], beta_raw[t * heads + h], a_log[h], dt_bias[h]);
+            std::copy(out.begin(), out.end(), expected_out.begin() + (t * heads + h) * dv);
+        }
+        std::copy(oracle_head_states[h].begin(), oracle_head_states[h].end(),
+                  expected_state.begin() + static_cast<size_t>(h) * layout.headFloats());
+    }
+    llaminar2::CPUGatedDeltaNet kernel;
+    std::vector<float> actual_state = initial;
+    std::vector<float> actual_out(rows * heads * dv, 0.0f);
+    ASSERT_TRUE(kernel.chunk_forward(
+        q.data(), k.data(), v.data(),
+        alpha.data(), beta_raw.data(), a_log.data(), dt_bias.data(),
+        actual_out.data(), actual_state.data(),
+        rows, heads, dk, dv, 64, false));
+    EXPECT_EQ(std::memcmp(actual_out.data(), expected_out.data(), expected_out.size() * sizeof(float)), 0);
+    EXPECT_EQ(std::memcmp(actual_state.data(), expected_state.data(), expected_state.size() * sizeof(float)), 0);
+}
+
+#if defined(__AVX512F__) && defined(__AVX512VL__) && defined(__AVX512DQ__) && defined(__AVX512BW__)
+/** @brief Exact subnormal-safe AVX-512 FP64<->FP32 rounding and FMA match IEEE-754 std::fma on all tie/boundary cases. */
+TEST(CPUFixedEpochGDN, SubnormalSafeAVX512RoundAndFmaExactEdgeCases)
+{
+    if (llaminar2::activeISALevel() < llaminar2::ISALevel::AVX512)
+        GTEST_SKIP() << "AVX-512 runtime ISA not active";
+
+    using namespace llaminar2::cpu_gdn_epoch::subnormal_safe_avx512;
+
+    const double min_sub = std::ldexp(1.0, -149);
+    const double min_norm = std::ldexp(1.0, -126);
+    const double inf = std::numeric_limits<double>::infinity();
+
+    // Test exact rounding edge cases: subnormal ties, halfway-to-min-normal, deep underflow,
+    // signed zeros, infinities, and mixed normal+subnormal lanes in one vector.
+    const std::vector<double> round_cases = {
+        0.0, -0.0,
+        0.5 * min_sub, -0.5 * min_sub,
+        1.5 * min_sub, -1.5 * min_sub,
+        2.5 * min_sub, -2.5 * min_sub,
+        std::nextafter(0.5 * min_sub, 1.0), std::nextafter(-0.5 * min_sub, -1.0),
+        min_norm - 0.5 * min_sub, -(min_norm - 0.5 * min_sub),
+        std::nextafter(min_norm - 0.5 * min_sub, 0.0), std::nextafter(min_norm - 0.5 * min_sub, 1.0),
+        1e-60, -1e-60,
+        min_norm, -min_norm,
+        1.25, -3.5,
+        inf, -inf,
+        min_sub, 0.25 * min_sub
+    };
+    ASSERT_EQ(round_cases.size() % 8u, 0u);
+    for (size_t base = 0; base < round_cases.size(); base += 8)
+    {
+        const __m512d vd = _mm512_loadu_pd(round_cases.data() + base);
+        const __m512d vr = roundToFP32AsDouble(vd);
+        const __m256 vf = cvtFP64ToFP32NoTrap(vd);
+        const __m512d vw = cvtFP32ToFP64NoTrap(vf);
+        alignas(64) double got_r[8], got_w[8];
+        alignas(32) float got_f[8];
+        _mm512_store_pd(got_r, vr);
+        _mm512_store_pd(got_w, vw);
+        _mm256_store_ps(got_f, vf);
+        for (int i = 0; i < 8; ++i)
+        {
+            const float expected_f = static_cast<float>(round_cases[base + i]);
+            const double expected_d = static_cast<double>(expected_f);
+            EXPECT_EQ(std::memcmp(&got_f[i], &expected_f, sizeof(float)), 0) << "lane=" << (base + i);
+            EXPECT_EQ(std::memcmp(&got_r[i], &expected_d, sizeof(double)), 0) << "lane=" << (base + i);
+            EXPECT_EQ(std::memcmp(&got_w[i], &expected_d, sizeof(double)), 0) << "lane=" << (base + i);
+        }
+    }
+
+    // Test exact FP32 FMA in FP64 across normal ties, subnormal ties, halfway-to-min-normal,
+    // double-rounding traps (exact value = tie +/- tiny eps), deep underflow, and +/-0.0.
+    struct FmaCase { float a, b, c; };
+    const float f_min_sub = std::ldexp(1.0f, -149);
+    const float f_min_norm = std::ldexp(1.0f, -126);
+    const std::vector<FmaCase> fma_cases = {
+        {std::ldexp(1.0f, -75), std::ldexp(1.0f, -75), 0.0f},                           // exact 0.5 * min_sub tie
+        {std::ldexp(1.0f, -75), std::ldexp(1.0f, -75), f_min_sub},                      // exact 1.5 * min_sub tie
+        {-std::ldexp(1.0f, -75), std::ldexp(1.0f, -75), 0.0f},                          // exact -0.5 * min_sub tie
+        {std::ldexp(1.0f, -100), std::ldexp(1.0f, -100), 0.0f},                         // deep underflow -> +0.0
+        {-std::ldexp(1.0f, -100), std::ldexp(1.0f, -100), 0.0f},                        // deep underflow -> -0.0
+        {std::ldexp(1.0f, -75), std::ldexp(1.0f, -75), f_min_norm - f_min_sub},         // exact halfway to min_norm
+        {std::ldexp(1.0f, -75), std::ldexp(1.0f, -75) * (1.0f + std::ldexp(1.0f, -23)), f_min_norm - f_min_sub}, // halfway + eps
+        {std::ldexp(1.0f, -75), std::ldexp(1.0f, -75) * (1.0f - std::ldexp(1.0f, -23)), f_min_norm - f_min_sub}, // halfway - eps
+        {1.0f + std::ldexp(1.0f, -23), std::ldexp(1.0f, -24), 1.0f},                    // normal halfway + eps (double-rounding trap!)
+        {1.0f - std::ldexp(1.0f, -23), std::ldexp(1.0f, -24), 1.0f},                    // normal halfway - eps (double-rounding trap!)
+        {1.0f, std::ldexp(1.0f, -24), 1.0f},                                            // normal exact halfway (even)
+        {1.0f, std::ldexp(1.0f, -24), 1.0f + std::ldexp(1.0f, -23)},                    // normal exact halfway (odd)
+        {0.0f, 0.0f, -0.0f},                                                            // signed zero
+        {-0.0f, 1.0f, -0.0f},                                                           // -0.0 preservation
+        {f_min_sub, 0.5f, f_min_sub * 2.0f},                                            // mixed subnormal tie (2.5 * min_sub)
+        {std::numeric_limits<float>::infinity(), 1.0f, 0.0f},                           // +Inf
+    };
+    ASSERT_EQ(fma_cases.size() % 8u, 0u);
+    for (size_t base = 0; base < fma_cases.size(); base += 8)
+    {
+        alignas(64) double da[8], db[8], dc[8], got[8];
+        for (int i = 0; i < 8; ++i)
+        {
+            da[i] = static_cast<double>(fma_cases[base + i].a);
+            db[i] = static_cast<double>(fma_cases[base + i].b);
+            dc[i] = static_cast<double>(fma_cases[base + i].c);
+        }
+        const __m512d res = fmaAsDoubleExact(_mm512_load_pd(da), _mm512_load_pd(db), _mm512_load_pd(dc));
+        _mm512_store_pd(got, res);
+        for (int i = 0; i < 8; ++i)
+        {
+            const float expected_f = std::fma(fma_cases[base + i].a, fma_cases[base + i].b, fma_cases[base + i].c);
+            const double expected_d = static_cast<double>(expected_f);
+            EXPECT_EQ(std::memcmp(&got[i], &expected_d, sizeof(double)), 0) << "fma_case=" << (base + i);
+        }
+    }
+}
+#endif

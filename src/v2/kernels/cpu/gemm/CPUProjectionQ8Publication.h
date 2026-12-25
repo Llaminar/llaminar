@@ -113,6 +113,29 @@ namespace llaminar2::cpu::native_quantised
 
         auto do_quantize = [&]()
         {
+#if defined(__AVX512F__)
+            if (M > 0 && M <= 16 && (K % 64) == 0 && K_blocks >= 8)
+            {
+                const int pairs = K_blocks / 2;
+                const int total_tasks = M * pairs;
+#pragma omp for schedule(static)
+                for (int task = 0; task < total_tasks; ++task)
+                {
+                    const int m = task / pairs;
+                    if (!row_grid.active(m))
+                        continue;
+                    const int p = task % pairs;
+                    const float *row_a = A_fp32 + std::size_t(m) * K;
+                    Q8_1Block *row_q8 = A_q8 + static_cast<size_t>(m) * K_blocks;
+                    quantizeTwoActivationBlocks(
+                        row_a + p * 64,
+                        row_q8[p * 2],
+                        row_q8[p * 2 + 1],
+                        policy);
+                }
+                return;
+            }
+#endif
 #pragma omp for schedule(static)
             for (int m = 0; m < M; ++m)
             {

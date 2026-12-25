@@ -6351,23 +6351,23 @@ TEST(Test__MTPGraphConstruction, CPUShiftedPrefillChunksAtConfiguredRuntimeCapac
         {"device_positions", "false"},
         {"kv_cache_only", "true"},
         {"batch", "1"},
-        {"seq_len", "2"}};
+        {"seq_len", "4"}};
     const PerfStatRecord *sidecar_record = findMTPRecord(
         records,
         PerfStatRecord::Kind::Counter,
         "sidecar_depth0_calls",
         sidecar_tags);
     ASSERT_NE(sidecar_record, nullptr);
-    EXPECT_DOUBLE_EQ(sidecar_record->value, 2.0);
+    EXPECT_DOUBLE_EQ(sidecar_record->value, 1.0);
 
-    const auto batch_tags = PerfStatsCollector::Tags{{"rows", "2"}};
+    const auto batch_tags = PerfStatsCollector::Tags{{"rows", "4"}};
     const PerfStatRecord *batch_record = findMTPRecord(
         records,
         PerfStatRecord::Kind::Counter,
         "shifted_prefill_sidecar_batches",
         batch_tags);
     ASSERT_NE(batch_record, nullptr);
-    EXPECT_DOUBLE_EQ(batch_record->value, 2.0);
+    EXPECT_DOUBLE_EQ(batch_record->value, 1.0);
 
     const auto after_prefill = orchestrator.prefixStateProbe();
     EXPECT_EQ(maxCachedTokens(after_prefill.mtp_kv_caches),

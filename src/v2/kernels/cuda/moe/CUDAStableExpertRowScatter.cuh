@@ -60,7 +60,7 @@ namespace llaminar2::cuda::moe
             // precede every local hit, then low bits precede high bits.
             const int first = chunk_start + threadIdx.x * SlotsPerLane;
             unsigned mask = 0;
-            #pragma unroll
+            #pragma unroll 1
             for (int i = 0; i < SlotsPerLane; ++i)
                 if (first + i < current_slots && routes.belongs(first + i, expert)) mask |= 1u << i;
             const auto local = llaminar2::device_integer_scan::exclusive(__popc(mask), scan);

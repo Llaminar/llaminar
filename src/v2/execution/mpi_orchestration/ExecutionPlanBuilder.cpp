@@ -18,11 +18,11 @@
  */
 
 #include "ExecutionPlanBuilder.h"
-#include "config/DeepSeekV4FastArithmeticAdmission.h"
 #include "planning/RankHardwareOwnership.h"
 #include "../moe/MoERoutedExpertPlacementPlan.h"
 #include "../../utils/Logger.h"
 #include "../../backends/ComputeBackend.h"
+#include <optional>
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -311,9 +311,12 @@ namespace llaminar2
             const bool measured_verifier = (graph_maximum == 2 || graph_maximum == 15) &&
                 resolveMTPMaximumExecutionDraftDepth(mtp) == graph_maximum;
             const auto profile = mtpProfileForDomain(devices, ranks, inventory);
-            const bool ordinary_qfn = model.name == "qwen4exp" && model.n_layers == 48 &&
-                model.hidden_size == 2560 && model.intermediate_size == 640 && model.vocab_size == 248320 &&
-                model.n_heads == 24 && model.n_kv_heads == 2 && model.head_dim == 256 &&
+            const bool ordinary_qfn = model.name == "qwen4exp" &&
+                ((model.n_layers == 48 && model.hidden_size == 2560 && model.intermediate_size == 640 &&
+                  model.n_heads == 24) ||
+                 (model.n_layers == 40 && model.hidden_size == 2048 && model.intermediate_size == 512 &&
+                  model.n_heads == 16)) &&
+                model.vocab_size == 248320 && model.n_kv_heads == 2 && model.head_dim == 256 &&
                 model.terminal_head_source.present;
             const bool ordinary_nemochonk = model.name == "nemochonk" && model.n_layers == 40 &&
                 model.hidden_size == 3072 && model.vocab_size == 262144 &&
@@ -329,6 +332,13 @@ namespace llaminar2
                 ((!mtp.enabled && !retainsMTPGraphCapacity(mtp) &&
                   ordinary_domain == OrdinaryHeadDomain::EqualLocalFullModelSingleRow) ||
                  (mtp.enabled && mtp.max_request_batch == 1)))
+                return MTPTerminalHeadPolicy::VocabularySharded;
+            // The DeepSeek-V4 head is one gigabyte of floating-point weights, a sixth of the bytes that a decode step reads. In an equal local
+            // domain every card projects its share of the vocabulary, and greedy decode exchanges one (value, id) pair per card. Measured on
+            // two H100 cards. This model has no ROCm implementation yet; when it gets one, this choice needs its own measurement there.
+            if (model.name == "deepseek4" && distinct_local_gpu_domain && devices.front().device_type == DeviceType::CUDA &&
+                !mtp.enabled && !retainsMTPGraphCapacity(mtp) &&
+                ordinary_domain == OrdinaryHeadDomain::EqualLocalFullModelSingleRow)
                 return MTPTerminalHeadPolicy::VocabularySharded;
             const auto resolved_sidecar_policy = mtpSidecarDensePolicyForDomain(
                 mtp.sidecar_dense_policy, devices, ranks, model);
@@ -534,6 +544,18 @@ namespace llaminar2
                 return !caps.compute.admits(device.device_type);
             }))
             throw std::invalid_argument(std::string(caps.unsupported_backend_message));
+        if (caps.rocm_whole_model_only)
+        {
+            std::optional<GlobalDeviceAddress> rocm;
+            (void)any_device([&](const GlobalDeviceAddress &device) {
+                if (device.device_type == DeviceType::ROCm) rocm = device;
+                return rocm.has_value();
+            });
+            if (rocm && (plans.size() != 1u || any_device([&](const GlobalDeviceAddress &device) {
+                    return device.device_type != DeviceType::ROCm || device.device_ordinal != rocm->device_ordinal;
+                })))
+                throw std::invalid_argument(std::string(caps.rocm_whole_model_message));
+        }
         // The vision tower runs on the dense continuation; expert-only tiers
         // never execute it. Reject an unsupported continuation backend here,
         // before the tower or any weight loads.
@@ -559,18 +581,6 @@ namespace llaminar2
                 });
             }))
             throw std::invalid_argument(std::string(caps.cuda_build_message));
-
-        if (caps.diagnostic_arithmetic == ModelDiagnosticArithmetic::DeepSeekV4)
-        {
-            using deepseek4::FastArithmeticTopology;
-            const bool includes_cpu = any_device([](const GlobalDeviceAddress &device) {
-                return device.device_type == DeviceType::CPU;
-            });
-            deepseek4::requireFastArithmeticTopology(includes_cpu
-                ? FastArithmeticTopology::IncludesCPU : FastArithmeticTopology::GPUOnly);
-            deepseek4::requireFastIndexerTopology(std::any_of(plans.begin(), plans.end(),
-                [](const auto &plan) { return plan.usesLocalTP(); }));
-        }
 
         // Declared ngram source/cache roles may be outside compute domains,
         // including opposite-vendor storage-only GPUs. Authenticate their

@@ -2265,7 +2265,8 @@ namespace llaminar2
         IGPUGraphCapture *capture,
         GraphCaptureRecordPurpose purpose,
         const char *context,
-        IWorkerGPUContext *setup_worker)
+        IWorkerGPUContext *setup_worker,
+        const std::function<bool(const std::string &, void *)> &domain)
     {
         graph.requireExecutable();
         const bool setup_only = purpose == GraphCaptureRecordPurpose::SetupOnly;
@@ -2353,8 +2354,7 @@ namespace llaminar2
                                                     << "' rejects selected backend");
                 return false;
             }
-            if ((node->stage->isCollectiveStage() && !node->stage->isParticipantLocalCapturedTransfer()) ||
-                node->stage->isManualGraphBoundary())
+            if (!admitsDirectRecording(*node->stage, static_cast<bool>(domain)))
             {
                 LOG_ERROR("[DeviceGraphExecutor] " << capture_context
                                                     << " stage '" << name
@@ -2494,6 +2494,16 @@ namespace llaminar2
             ctx,
             gpu_stream,
             capture_context);
+        // Members of a collective domain enter native recording together, after their inputs are ready, and leave it
+        // together. A member that failed still arrives at the second edge, so no sibling waits for it.
+        const auto rendezvous = [&](const char *edge) {
+            const auto boundary = std::string(capture_context) + ':' + edge;
+            if (!domain || domain(boundary, gpu_stream)) return true;
+            LOG_ERROR("[DeviceGraphExecutor] tensor-parallel capture rendezvous failed at " << boundary);
+            return false;
+        };
+        if (!rendezvous("begin"))
+            return false;
         // Construct the same nonmovable guard directly; only setup owns a
         // worker software-capture flag. Prvalue construction adds no heap owner.
         ScopedBackendGraphCapture capture_transaction(
@@ -2508,6 +2518,7 @@ namespace llaminar2
         {
             LOG_ERROR("[DeviceGraphExecutor] " << capture_context
                                                 << " stage capture activity admission failed");
+            (void)rendezvous("end_failed");
             return false;
         }
         if (!capture_transaction.begin())
@@ -2516,6 +2527,7 @@ namespace llaminar2
                 GraphCaptureActivityTransition::Aborted);
             LOG_ERROR("[DeviceGraphExecutor] " << capture_context
                                                 << " beginCapture failed");
+            (void)rendezvous("end_failed");
             return false;
         }
 
@@ -2530,7 +2542,7 @@ namespace llaminar2
                     *node,
                     ctx,
                     capture_policy,
-                    /*is_collective=*/false))
+                    /*is_collective=*/domain && node->stage->isCollectiveStage()))
             {
                 LOG_ERROR("[DeviceGraphExecutor] Stage failed during "
                           << capture_context << ": " << name);
@@ -2542,6 +2554,7 @@ namespace llaminar2
 
         // End capture unconditionally before inspecting failure or graph state.
         capture_transaction.finish();
+        exec_success = rendezvous(exec_success ? "end" : "end_failed") && exec_success;
         const bool usable_capture =
             exec_success && capture->nodeCount() != 0u;
         if (!stage_capture_activity.finish(
@@ -2578,7 +2591,8 @@ namespace llaminar2
         ComputeGraph &graph,
         IDeviceContext *ctx,
         IGPUGraphCapture *capture,
-        const char *context)
+        const char *context,
+        const std::function<bool(const std::string &, void *)> &domain)
     {
         graph.requireExecutable();
         return recordGraphCaptureBody(
@@ -2586,7 +2600,9 @@ namespace llaminar2
             ctx,
             capture,
             GraphCaptureRecordPurpose::RetainedComposition,
-            context);
+            context,
+            /*setup_worker=*/nullptr,
+            domain);
     }
 
     bool DeviceGraphExecutor::captureSetupGraphFragment(

@@ -162,13 +162,13 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeIngressProjectionAndQATReplay)
         if (ratio == 4)
         {
             upload(reducedFFN, randomVector(reducedFFN.count, 1114, 0.125f));
-            inv.priorFFN = HCWriteArgs{row, hc, hidden, reducedFFN.data, ptr(Post), ptr(Comb), trunk.data, trunk.data};
+            inv.priorFFN = backend::IngressFFN{{row, hc, hidden, reducedFFN.data, ptr(Post), ptr(Comb), trunk.data, trunk.data}};
         }
         const auto candidateProgram = backend::DecodeIngressProgram::prepare(device, inv, 9u,
             llaminar2::NativeCoResidencyReservation::none());
         llaminar2::CUDAGraphCapture control(stream_, ordinal), candidate(stream_, ordinal);
         ASSERT_TRUE(control.beginCapture());
-        if (inv.priorFFN) gpu_->hcWrite(*inv.priorFFN, stream_);
+        if (inv.priorFFN) gpu_->hcWrite(inv.priorFFN->write, stream_);
         ASSERT_NO_FATAL_FAILURE(project(inv.mixes, trunk.data, hc * hidden));
         gpu_->hcRead(inv.read, stream_);
         ASSERT_NO_FATAL_FAILURE(project(inv.queryA, ptr(Normalized), hidden));

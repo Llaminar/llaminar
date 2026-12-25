@@ -107,26 +107,47 @@ namespace
         native::VerifierProjection &proj,
         const std::optional<OriginalOutputSlice> &slice = std::nullopt)
     {
+        proj = {};
         if (!engine) return false;
         DeviceNativeQuantisedMatrixDesc desc{};
-        if (!engine->exportNativeQuantisedMatrixDesc(desc) ||
-            !desc.valid() || desc.n != n || desc.k != k ||
-            !isSupportedCodebook(desc.codebook_id) ||
-            !desc.source_identity_present)
-            return false;
-        const std::uint8_t policy_cb = slice ? slice->sourceIdentity().codebook_id : desc.source_codebook_id;
-        const int policy_n = slice ? slice->policyColumns() : n;
-        int ordered = 0, partitions = 0;
-        if (!cudaNativeQuantisedGemvTuned_queryCanonicalM1Schedule(
-                policy_cb, policy_n, k, sm_count, &ordered, &partitions) ||
-            partitions <= 0 || partitions > k / 32 || (!ordered && partitions != 1))
-            return false;
-        proj.weights = desc;
-        proj.output = output;
-        proj.k_partitions = partitions;
-        proj.blocks_per_partition = (k / 32 + partitions - 1) / partitions;
-        proj.ordered_kpar = (ordered != 0);
-        return true;
+        if (engine->exportNativeQuantisedMatrixDesc(desc) &&
+            desc.valid() && desc.n == n && desc.k == k &&
+            isSupportedCodebook(desc.codebook_id) &&
+            desc.source_identity_present)
+        {
+            const std::uint8_t policy_cb = slice ? slice->sourceIdentity().codebook_id : desc.source_codebook_id;
+            const int policy_n = slice ? slice->policyColumns() : n;
+            int ordered = 0, partitions = 0;
+            if (!cudaNativeQuantisedGemvTuned_queryCanonicalM1Schedule(
+                    policy_cb, policy_n, k, sm_count, &ordered, &partitions) ||
+                partitions <= 0 || partitions > k / 32 || (!ordered && partitions != 1))
+                return false;
+            proj.encoding = native::WeightEncoding::NativeQuantised;
+            proj.weights = desc;
+            proj.output = output;
+            proj.k_partitions = partitions;
+            proj.blocks_per_partition = (k / 32 + partitions - 1) / partitions;
+            proj.ordered_kpar = (ordered != 0);
+            return true;
+        }
+        ContiguousFloatingPointWeightDescriptor fdesc{};
+        if (engine->exportContiguousFloatingPointWeights(fdesc) &&
+            fdesc.valid() && fdesc.n == n && fdesc.k == k)
+        {
+            if (fdesc.type == TensorType::FP16) proj.encoding = native::WeightEncoding::FP16;
+            else if (fdesc.type == TensorType::BF16) proj.encoding = native::WeightEncoding::BF16;
+            else if (fdesc.type == TensorType::FP32) proj.encoding = native::WeightEncoding::FP32;
+            else return false;
+            proj.floating_weights = fdesc.data;
+            proj.float_n = n;
+            proj.float_k = k;
+            proj.output = output;
+            proj.k_partitions = 1;
+            proj.blocks_per_partition = 1;
+            proj.ordered_kpar = false;
+            return true;
+        }
+        return false;
     }
 
     bool exportFloatOperand(
@@ -213,6 +234,7 @@ namespace
         Qwen4ExpPrimitiveStage::BranchRMSNorm branch_norm;
         std::optional<GEMMStage::Params> injection;
         GEMMStage::Params hc_down;
+        std::optional<Qwen4ExpPrimitiveStage::ResidualDown> hc_activation;
         GEMMStage::Params hc_up;
         Qwen4ExpPrimitiveStage::ResidualRead read;
 
@@ -286,7 +308,9 @@ namespace
             if (decl_.injection)
                 addOut(dynamic_cast<TensorBase *>(decl_.injection->C), *decl_.injection->c_buffer_id, 0, uM * 4u * sizeof(float));
             addOut(dynamic_cast<TensorBase *>(decl_.hc_down.C), *decl_.hc_down.c_buffer_id, 0, uM * uR * sizeof(float));
-            if (decl_.hc_up.hc_residual_down)
+            if (decl_.hc_activation)
+                addOut(decl_.hc_activation->output.tensor, decl_.hc_activation->output.buffer, 0, uM * uR * sizeof(float));
+            else if (decl_.hc_up.hc_residual_down)
                 addOut(decl_.hc_up.hc_residual_down->activated, decl_.hc_up.hc_residual_down->buffer, 0, uM * uR * sizeof(float));
             addOut(dynamic_cast<TensorBase *>(decl_.hc_up.C), *decl_.hc_up.c_buffer_id, 0, uM * 4u * uH * sizeof(float));
             addOut(decl_.read.output.tensor, decl_.read.output.buffer, 0, uM * uH * sizeof(float));
@@ -574,12 +598,19 @@ namespace
                                            R, 4 * H, hw.sm_count, inv.hc_down),
                 "RetainedCUDAGroupedVerifierQSAPre unsupported hc_down encoding");
             inv.activated_down_out = static_cast<float *>(
-                decl_.hc_up.hc_residual_down ? decl_.hc_up.hc_residual_down->activated->gpu_data_ptr() : decl_.hc_down.C->gpu_data_ptr());
+                decl_.hc_activation
+                    ? decl_.hc_activation->output.tensor->gpu_data_ptr()
+                    : (decl_.hc_up.hc_residual_down ? decl_.hc_up.hc_residual_down->activated->gpu_data_ptr() : decl_.hc_down.C->gpu_data_ptr()));
             {
                 auto *up_eng = decl_.hc_up.prepared_store->gemmKernel(*decl_.hc_up.prepared_ref);
-                require(up_eng && up_eng->exportNativeQuantisedMatrixDesc(inv.hc_up_weights) &&
-                        inv.hc_up_weights.valid() && inv.hc_up_weights.n == 4 * H && inv.hc_up_weights.k == R,
-                    "RetainedCUDAGroupedVerifierQSAPre unsupported hc_up encoding");
+                if (!(up_eng && up_eng->exportNativeQuantisedMatrixDesc(inv.hc_up_weights) &&
+                      inv.hc_up_weights.valid() && inv.hc_up_weights.n == 4 * H && inv.hc_up_weights.k == R &&
+                      isSupportedCodebook(inv.hc_up_weights.codebook_id)))
+                {
+                    inv.hc_up_weights = {};
+                    require(exportFloatOperand(up_eng, 4 * H, R, inv.hc_up_float),
+                        "RetainedCUDAGroupedVerifierQSAPre unsupported hc_up encoding");
+                }
             }
             inv.read_logits_out = static_cast<float *>(decl_.hc_up.C->gpu_data_ptr());
             inv.mixed_out = static_cast<float *>(decl_.read.output.tensor->gpu_data_ptr());
@@ -721,6 +752,12 @@ namespace
                 mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.scratch));
                 mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.live_rows));
                 mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.kv_keys_data));
+                mix(static_cast<std::uint64_t>(admission_->invocation.hc_down.encoding));
+                mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.hc_down.floating_weights));
+                mix(static_cast<std::uint64_t>(admission_->invocation.hc_up_float.encoding));
+                mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.hc_up_float.floating_weights));
+                mix(static_cast<std::uint64_t>(admission_->invocation.wq.encoding));
+                mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.wq.floating_weights));
                 mix(workspace_id_);
             }
             return h ? h : 1u;
@@ -780,6 +817,7 @@ namespace
         std::optional<Qwen4ExpIntInput> live_rows_input;
         const std::int32_t *live_rows_fallback = nullptr;
         QwenSparseAttentionStage::Params attn_stage;
+        std::optional<QwenSparseAttentionStage::CommitPartial> commit_partial;
         AttentionOutputGateStage::Params gate;
         GEMMStage::Params wo;
     };
@@ -817,6 +855,16 @@ namespace
                 if (const auto *b = std::get_if<Qwen4ExpIntBinding>(&decl_.live_rows_input->value))
                     inputs_.push_back({b->tensor, b->buffer, b->byteOffset, sizeof(std::int32_t), {}});
             }
+            if (decl_.commit_partial)
+            {
+                const auto &cp = *decl_.commit_partial;
+                inputs_.push_back({cp.priorPartial.tensor, cp.priorPartial.buffer,
+                    cp.priorPartial.byteOffset, 4u * 128u * sizeof(float), {}});
+                inputs_.push_back({cp.rawKey.tensor, cp.rawKey.buffer,
+                    cp.rawKey.byteOffset, uM * 128u * sizeof(float), {}});
+                if (const auto *b = std::get_if<Qwen4ExpIntBinding>(&cp.acceptedRows.value))
+                    inputs_.push_back({b->tensor, b->buffer, b->byteOffset, sizeof(std::int32_t), {}});
+            }
 
             outputs_.push_back({attn_sel_.gpuPartials->tensor, attn_sel_.gpuPartials->buffer,
                 attn_sel_.gpuPartials->byteOffset, uM * q_heads * parts * sizeof(llaminar2::qwen4exp::QwenSparseAttentionPartial), {}});
@@ -828,6 +876,12 @@ namespace
             {
                 outputs_.push_back({attn_sel_.observations->tensor, attn_sel_.observations->buffer,
                     attn_sel_.observations->byteOffset, uM * q_heads * sizeof(llaminar2::qwen4exp::QwenSparseAttentionObservation), {}});
+            }
+            if (decl_.commit_partial)
+            {
+                const auto &cp = *decl_.commit_partial;
+                outputs_.push_back({cp.outputPartial.tensor, cp.outputPartial.buffer,
+                    cp.outputPartial.byteOffset, 4u * 128u * sizeof(float), {}});
             }
         }
 
@@ -949,7 +1003,28 @@ namespace
                 .kv_heads = attn_sel_.kvHeads,
                 .query_head_start = attn_sel_.queryHeadStart,
                 .kv_head_start = attn_sel_.kvHeadStart,
+                .gqa_group_size = attn_sel_.gqaGroupSize,
                 .arithmetic = attn_sel_.arithmetic};
+
+            commit_args_.reset();
+            if (decl_.commit_partial)
+            {
+                const auto &cp = *decl_.commit_partial;
+                const std::int32_t *accepted_ptr = nullptr;
+                if (const auto *b = std::get_if<Qwen4ExpIntBinding>(&cp.acceptedRows.value))
+                    accepted_ptr = static_cast<const std::int32_t *>(ptrAt(b->tensor, b->byteOffset));
+                else
+                    accepted_ptr = std::get<Qwen4ExpNativeIntInput>(cp.acceptedRows.value).data;
+                commit_args_.emplace(llaminar2::qwen4exp::QwenSparsePartialCommit{
+                    .replay = replay_ptr,
+                    .prior_partial = static_cast<const float *>(ptrAt(cp.priorPartial.tensor, cp.priorPartial.byteOffset)),
+                    .raw_keys = static_cast<const float *>(ptrAt(cp.rawKey.tensor, cp.rawKey.byteOffset)),
+                    .acceptance = AcceptedRequestPrefixes::counted(
+                        DeviceRequestRowRanges::deviceCounted(1, decl_.row_capacity, &replay_ptr->live_rows),
+                        accepted_ptr),
+                    .partial_keys = static_cast<float *>(ptrAt(cp.outputPartial.tensor, cp.outputPartial.byteOffset)),
+                    .token_capacity = decl_.attn_stage.tokenCapacity});
+            }
 
             const auto &hw = cudaHardwareMetadata().at(device().ordinal);
             native::GroupedVerifierQSAPostInvocation inv{};
@@ -992,6 +1067,8 @@ namespace
                 llaminar2::qwen4exp::cudaQwenSparseQ81TilesOnly(attn_args_, cuda_stream);
             else
                 llaminar2::qwen4exp::cudaQwenSparseFP16TilesOnly(attn_args_, cuda_stream);
+            if (commit_args_)
+                llaminar2::qwen4exp::cudaQwenSparseCommitPartial(*commit_args_, cuda_stream);
             native::launchCUDAGroupedVerifierQSAPost(*admission_, execution.nativeStream(), workspace_id_);
             for (const auto &out : outputs_) execution.publish(out.tensor);
             PerfStatsCollector::addCounter("qfn_cuda_megakernel",
@@ -1010,12 +1087,17 @@ namespace
             mix(static_cast<std::uint64_t>(decl_.hidden));
             mix(static_cast<std::uint64_t>(attn_sel_.queryHeads));
             mix(static_cast<std::uint64_t>(attn_sel_.arithmetic));
+            mix(static_cast<std::uint64_t>(attn_sel_.gqaGroupSize));
+            mix(decl_.commit_partial ? 1ull : 0ull);
             if (admission_)
             {
                 mix(static_cast<std::uint64_t>(admission_->mode));
                 mix(admission_->grid);
                 mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.scratch));
                 mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.live_rows));
+                mix(static_cast<std::uint64_t>(admission_->invocation.wo.encoding));
+                mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.wo.weights.payload));
+                mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.wo.floating_weights));
                 mix(workspace_id_);
             }
             return h ? h : 1u;
@@ -1024,6 +1106,7 @@ namespace
         void invalidateKernelDynamicState() override
         {
             admission_.reset();
+            commit_args_.reset();
             scratch_.reset();
             for (auto &in : inputs_) in.lease.reset();
             for (auto &out : outputs_) out.lease.reset();
@@ -1054,6 +1137,7 @@ namespace
         VerifierQSAPostDecl decl_;
         QwenSparseAttentionStage::SelectedAttention attn_sel_;
         llaminar2::qwen4exp::QwenSparseAttention attn_args_{};
+        std::optional<llaminar2::qwen4exp::QwenSparsePartialCommit> commit_args_;
         std::vector<BufferLeaseSlot> inputs_;
         std::vector<BufferLeaseSlot> outputs_;
         DeviceWorkspaceManager *workspace_ = nullptr;
@@ -1233,7 +1317,9 @@ namespace
                 mix(admission_->grid);
                 mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.scratch));
                 mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.live_rows));
+                mix(static_cast<std::uint64_t>(admission_->invocation.wo.encoding));
                 mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.wo.weights.payload));
+                mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.wo.floating_weights));
                 mix(reinterpret_cast<std::uintptr_t>(prepared_stream_));
                 mix(workspace_id_);
                 for (const auto &in : inputs_) mix(reinterpret_cast<std::uintptr_t>(in.tensor->gpu_data_ptr()));
@@ -1416,7 +1502,17 @@ bool lowerRetainedCUDAGroupedVerifierQSA(
             graph, previousInputBoundary, read_name, Qwen4ExpHCInjectionOwnership::DiscoverInRegion,
             Qwen4ExpProjectionArithmetic::DecodeEquivalentVerifier);
     }
-    catch (...) { return false; }
+    catch (...)
+    {
+        if (M != 1) return false;
+        try
+        {
+            region = Qwen4ExpHyperconnectionBuilder::describeFullNativeReadRegion(
+                graph, previousInputBoundary, read_name, Qwen4ExpHCInjectionOwnership::DiscoverInRegion,
+                Qwen4ExpProjectionArithmetic::Ordinary);
+        }
+        catch (...) { return false; }
+    }
 
     const auto *norm_node = graph.getNode(region.branch_norm);
     const auto *down_node = graph.getNode(region.down);
@@ -1436,20 +1532,37 @@ bool lowerRetainedCUDAGroupedVerifierQSA(
     const auto &dp = down_stage->getParams();
     const auto &up = up_stage->getParams();
 
+    const bool hc_up_two_term =
+        (up.quantized_operand_precision == QuantizedActivationOperandPrecision::TwoTermQ8) &&
+        up.hc_residual_down.has_value() && region.activation.empty();
+    std::optional<Primitive::ResidualDown> hc_act_op;
+    if (!hc_up_two_term)
+    {
+        if (region.activation.empty()) return false;
+        const auto *act_node = graph.getNode(region.activation);
+        const auto *act_stage = act_node ? dynamic_cast<const Primitive *>(act_node->stage.get()) : nullptr;
+        const auto *act = act_stage ? std::get_if<Primitive::ResidualDown>(&act_stage->getParams().operation) : nullptr;
+        if (!act || act_stage->getParams().rows.capacity != M || act->lowRank != dp.n ||
+            act->input.byteOffset != 0 || act->output.byteOffset != 0 ||
+            !up.B || (up.B->native_type() != TensorType::FP16 &&
+                      up.B->native_type() != TensorType::BF16 &&
+                      up.B->native_type() != TensorType::FP32))
+            return false;
+        hc_act_op = *act;
+    }
+
     if (norm_stage->getParams().rows.capacity != M ||
-        up.quantized_operand_precision != QuantizedActivationOperandPrecision::TwoTermQ8 ||
-        !up.hc_residual_down.has_value() ||
         dp.m != M || up.m != M || dp.n <= 0 || (dp.n % 32) != 0 ||
         dp.k != 4 * H || up.n != 4 * H || up.k != dp.n ||
         !dp.C || !dp.c_buffer_id || !up.C || !up.c_buffer_id)
         return false;
 
     const DeviceId dev = qkv.device_id;
-    if (!isEngineSupported(dp.prepared_store, dp.prepared_ref, std::nullopt, dp.B, dev, dp.n, 4 * H, false) ||
-        !isEngineSupported(up.prepared_store, up.prepared_ref, std::nullopt, up.B, dev, 4 * H, dp.n, false) ||
-        !isEngineSupported(qkv.prepared_store, qkv.prepared_ref_q, qkv.original_output_slice_q, qkv.wq, dev, qkv.n_q, H, false) ||
-        !isEngineSupported(qkv.prepared_store, qkv.prepared_ref_k, qkv.original_output_slice_k, qkv.wk, dev, qkv.n_k, H, false) ||
-        !isEngineSupported(qkv.prepared_store, qkv.prepared_ref_v, qkv.original_output_slice_v, qkv.wv, dev, qkv.n_v, H, false))
+    if (!isEngineSupported(dp.prepared_store, dp.prepared_ref, std::nullopt, dp.B, dev, dp.n, 4 * H, true) ||
+        !isEngineSupported(up.prepared_store, up.prepared_ref, std::nullopt, up.B, dev, 4 * H, dp.n, true) ||
+        !isEngineSupported(qkv.prepared_store, qkv.prepared_ref_q, qkv.original_output_slice_q, qkv.wq, dev, qkv.n_q, H, true) ||
+        !isEngineSupported(qkv.prepared_store, qkv.prepared_ref_k, qkv.original_output_slice_k, qkv.wk, dev, qkv.n_k, H, true) ||
+        !isEngineSupported(qkv.prepared_store, qkv.prepared_ref_v, qkv.original_output_slice_v, qkv.wv, dev, qkv.n_v, H, true))
         return false;
 
     if (key_stage)
@@ -1518,6 +1631,7 @@ bool lowerRetainedCUDAGroupedVerifierQSA(
         .branch_norm = *norm_op,
         .injection = std::move(inj_opt),
         .hc_down = dp,
+        .hc_activation = std::move(hc_act_op),
         .hc_up = up,
         .read = *read_op,
         .qkv = qkv,
@@ -1542,6 +1656,7 @@ bool lowerRetainedCUDAGroupedVerifierQSA(
         if (!region.previous_write.empty()) members.push_back(composer.ref(region.previous_write));
         members.push_back(composer.ref(region.branch_norm));
         members.push_back(composer.ref(region.down));
+        if (!region.activation.empty()) members.push_back(composer.ref(region.activation));
         members.push_back(composer.ref(region.up));
         members.push_back(composer.ref(region.read));
         if (!region.injection.empty()) members.push_back(composer.ref(region.injection));
@@ -1599,8 +1714,17 @@ bool lowerRetainedCUDAGroupedVerifierQSA(
             wp.m == M && wp.n == H && wp.k == sel->queryHeads * kHeadDim &&
             wp.A == gp.output && !wp.bias && !wp.bias_tensor && wp.alpha == 1.0f && wp.beta == 0.0f &&
             wp.prepared_store && wp.prepared_ref && wp.C && wp.c_buffer_id &&
-            isEngineSupported(wp.prepared_store, wp.prepared_ref, std::nullopt, wp.B, dev, H, sel->queryHeads * kHeadDim, false))
+            isEngineSupported(wp.prepared_store, wp.prepared_ref, std::nullopt, wp.B, dev, H, sel->queryHeads * kHeadDim, true))
         {
+            const std::string commit_name = layerPrefix + "qsa_commit_partial";
+            const auto *commit_node = graph.getNode(commit_name);
+            const auto *commit_stage = commit_node ? dynamic_cast<const QwenSparseAttentionStage *>(commit_node->stage.get()) : nullptr;
+            std::optional<QwenSparseAttentionStage::CommitPartial> commit_partial;
+            if (commit_stage && commit_stage->getParams().rowCapacity == M &&
+                std::holds_alternative<QwenSparseAttentionStage::CommitPartial>(commit_stage->getParams().operation))
+            {
+                commit_partial = std::get<QwenSparseAttentionStage::CommitPartial>(commit_stage->getParams().operation);
+            }
             VerifierQSAPostDecl post_decl{
                 .device = dev,
                 .terminal_name = wo_name,
@@ -1609,12 +1733,15 @@ bool lowerRetainedCUDAGroupedVerifierQSA(
                 .live_rows_input = post_live_rows_input,
                 .live_rows_fallback = post_live_rows_fallback,
                 .attn_stage = ap,
+                .commit_partial = std::move(commit_partial),
                 .gate = gp,
                 .wo = wp,
             };
             GraphComposer composer(graph);
             GraphNodeRef post_terminal = composer.ref(wo_name);
             std::vector<GraphNodeRef> post_members{composer.ref(attn_name), composer.ref(gate_name), post_terminal};
+            if (post_decl.commit_partial)
+                post_members.push_back(composer.ref(commit_name));
             try
             {
                 (void)lowerLocalMegakernelRegion(graph, LocalMegakernelRegionSpec{
@@ -1641,7 +1768,7 @@ bool lowerRetainedCUDAGroupedVerifierQSA(
             wp.quantized_operand_precision == QuantizedActivationOperandPrecision::SingleQ8 &&
             !wp.bias && !wp.bias_tensor && wp.alpha == 1.0f && wp.beta == 0.0f &&
             wp.prepared_store && wp.prepared_ref && wp.C && wp.c_buffer_id &&
-            isEngineSupported(wp.prepared_store, wp.prepared_ref, std::nullopt, wp.B, dev, H, gp.feature_dim, false))
+            isEngineSupported(wp.prepared_store, wp.prepared_ref, std::nullopt, wp.B, dev, H, gp.feature_dim, true))
         {
             VerifierDenseFAPostDecl post_decl{
                 .device = dev,

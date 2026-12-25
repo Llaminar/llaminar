@@ -216,6 +216,8 @@ nlohmann::json observeFixedNativePipelineTerminal(const IOrchestrationRunner& ru
             {"verify_mode", request.verify_mode},
             {"stochastic_verify", request.stochastic_verify},
             {"adaptive_depth_enabled", request.adaptive_depth_enabled},
+            {"method", request.method},
+            {"source", request.source},
             {"depth_policy_mode", request.depth_policy_mode},
             {"current_depth", request.current_depth},
             {"min_depth", request.min_depth},

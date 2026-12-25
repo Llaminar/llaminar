@@ -4,7 +4,7 @@
  */
 
 #include "OrchestrationRunnerInternal.h"
-#include "models/deepseek4/DeepSeekV4DSparkBlockPlan.h"
+#include "models/deepseek4/DeepSeekV4SpeculativePlan.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUGeneration.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDAGeneration.h"
 #include "utils/DebugEnv.h"
@@ -2732,6 +2732,70 @@ namespace llaminar2
         return result;
     }
 
+    void OrchestrationRunner::decodeSpeculativeWindow(GenerationResult &result)
+    {
+        const auto &block = plan_.speculation;
+        auto *cuda = primaryDeviceId().is_gpu() ? dynamic_cast<ISpeculativeCUDAContinuation *>(runner_.get()) : nullptr;
+        auto *native = primaryDeviceId().is_cpu() ? dynamic_cast<DeviceGraphOrchestrator *>(runner_.get()) : nullptr;
+        try
+        {
+            // No authored cap requests an ordinary intermediate publication.
+            // A positive legacy cap is rejected above rather than guessing
+            // which lifecycle boundary its caller intended.
+            const auto budget = !decode_step_boundary_ ? DecodeStepBudget::window(block->comparisons() + 1)
+                : (*decode_step_boundary_ == DecodeStepBudgetBoundary::RequestHardLimit
+                    ? DecodeStepBudget::hardLimit(decode_step_token_budget_) : DecodeStepBudget::window(decode_step_token_budget_));
+            std::span<const std::int32_t> tokens;
+            int transactions, attempted, accepted, rejectedTransactions, verifierRows, lastDepth, lastEmitted;
+            bool paused, stopped, contextExhausted;
+            if (cuda)
+            {
+                const auto window = cuda->decodeDSparkCUDAWindow(budget);
+                tokens = window.tokens;
+                transactions = window.transactions; attempted = window.attempted; accepted = window.accepted;
+                rejectedTransactions = window.rejectedTransactions; verifierRows = window.verifierRows;
+                lastDepth = window.lastDepth; lastEmitted = window.lastEmitted;
+                paused = window.paused; stopped = window.stopped; contextExhausted = window.contextExhausted;
+            }
+            else
+            {
+                const auto window = native->decodeDSparkCPUWindow(budget);
+                tokens = window.tokens;
+                transactions = window.transactions; attempted = window.attempted; accepted = window.accepted;
+                rejectedTransactions = window.rejectedTransactions; verifierRows = window.verifierRows;
+                lastDepth = window.lastDepth; lastEmitted = window.lastEmitted;
+                paused = window.paused; stopped = window.stopped; contextExhausted = window.contextExhausted;
+            }
+            result.tokens.assign(tokens.begin(), tokens.end());
+            // A context boundary must not hide a real last token: public
+            // clients interpret a non-empty completed step as a stop ID.
+            result.is_complete = stopped || (contextExhausted && result.tokens.empty());
+            prefill_logits_ready_ = paused;
+            if (!result.tokens.empty()) last_token_ = result.tokens.back();
+            mtp_stats_.verifier_runs += transactions;
+            mtp_stats_.draft_steps += attempted;
+            mtp_stats_.accepted_tokens += accepted;
+            mtp_stats_.rejected_tokens += rejectedTransactions;
+            if (!active_sampling_params_.is_greedy())
+            {
+                // Each transaction tests its accepted proposals and at most the one that ended it.
+                mtp_stats_.stochastic_accept_tests += accepted + rejectedTransactions;
+                mtp_stats_.stochastic_accepts += accepted;
+                mtp_stats_.stochastic_residual_samples += rejectedTransactions;
+            }
+            mtp_stats_.verifier_token_count += verifierRows;
+            mtp_stats_.transaction_commits += transactions;
+            mtp_stats_.last_transaction_draft_depth = lastDepth;
+            mtp_stats_.last_transaction_emitted_token_count = lastEmitted;
+            mtp_stats_.current_depth = lastDepth;
+        }
+        catch (const std::exception &error)
+        {
+            prefill_logits_ready_ = false;
+            last_error_ = result.error = error.what();
+        }
+    }
+
     GenerationResult OrchestrationRunner::decodeStep()
     {
         request_state_clean_ = false;
@@ -2757,17 +2821,18 @@ namespace llaminar2
                 "use decodeStepBatch()";
             return result;
         }
-        if (const auto &block = plan_.dspark_block)
+        if (const auto &block = plan_.speculation)
         {
-            auto *native = dynamic_cast<DeviceGraphOrchestrator *>(runner_.get());
-            const bool cuda = primaryDeviceId().is_gpu();
-            if (!native || (cuda ? !native->hasAdmittedDSparkCUDARequest() : !native->hasAdmittedDSparkCPURequest()) ||
+            // Reject before any other rank enters the command.
+            auto *cuda = primaryDeviceId().is_gpu() ? dynamic_cast<ISpeculativeCUDAContinuation *>(runner_.get()) : nullptr;
+            auto *native = primaryDeviceId().is_cpu() ? dynamic_cast<DeviceGraphOrchestrator *>(runner_.get()) : nullptr;
+            if ((!cuda && !native) || (cuda ? !cuda->hasAdmittedDSparkCUDARequest() : !native->hasAdmittedDSparkCPURequest()) ||
                 (decode_step_token_budget_ > 0 && !decode_step_boundary_))
             {
                 result.error = "DeepSeek-V4 DSpark decode requires its original admitted request and an explicit publication boundary";
                 return result;
             }
-            if (native->get_position() == block->contextLimit())
+            if ((cuda ? cuda->committedDSparkCUDAFrontier() : native->get_position()) == block->contextLimit())
             {
                 prefill_logits_ready_ = false;
                 result.is_complete = true;
@@ -2778,57 +2843,6 @@ namespace llaminar2
                 result.error = "DeepSeek-V4 DSpark cannot resume a terminal request";
                 return result;
             }
-            try
-            {
-                // No authored cap requests an ordinary intermediate publication.
-                // A positive legacy cap is rejected above rather than guessing
-                // which lifecycle boundary its caller intended.
-                const auto budget = !decode_step_boundary_ ? DecodeStepBudget::window(block->comparisons() + 1)
-                    : (*decode_step_boundary_ == DecodeStepBudgetBoundary::RequestHardLimit
-                        ? DecodeStepBudget::hardLimit(decode_step_token_budget_) : DecodeStepBudget::window(decode_step_token_budget_));
-                std::span<const std::int32_t> tokens;
-                int transactions, attempted, accepted, rejectedTransactions, verifierRows, lastDepth, lastEmitted;
-                bool paused, stopped, contextExhausted;
-                if (cuda)
-                {
-                    const auto window = native->decodeDSparkCUDAWindow(budget);
-                    tokens = window.tokens;
-                    transactions = window.transactions; attempted = window.attempted; accepted = window.accepted;
-                    rejectedTransactions = window.rejectedTransactions; verifierRows = window.verifierRows;
-                    lastDepth = window.lastDepth; lastEmitted = window.lastEmitted;
-                    paused = window.paused; stopped = window.stopped; contextExhausted = window.contextExhausted;
-                }
-                else
-                {
-                    const auto window = native->decodeDSparkCPUWindow(budget);
-                    tokens = window.tokens;
-                    transactions = window.transactions; attempted = window.attempted; accepted = window.accepted;
-                    rejectedTransactions = window.rejectedTransactions; verifierRows = window.verifierRows;
-                    lastDepth = window.lastDepth; lastEmitted = window.lastEmitted;
-                    paused = window.paused; stopped = window.stopped; contextExhausted = window.contextExhausted;
-                }
-                result.tokens.assign(tokens.begin(), tokens.end());
-                // A context boundary must not hide a real last token: public
-                // clients interpret a non-empty completed step as a stop ID.
-                result.is_complete = stopped || (contextExhausted && result.tokens.empty());
-                prefill_logits_ready_ = paused;
-                if (!result.tokens.empty()) last_token_ = result.tokens.back();
-                mtp_stats_.verifier_runs += transactions;
-                mtp_stats_.draft_steps += attempted;
-                mtp_stats_.accepted_tokens += accepted;
-                mtp_stats_.rejected_tokens += rejectedTransactions;
-                mtp_stats_.verifier_token_count += verifierRows;
-                mtp_stats_.transaction_commits += transactions;
-                mtp_stats_.last_transaction_draft_depth = lastDepth;
-                mtp_stats_.last_transaction_emitted_token_count = lastEmitted;
-                mtp_stats_.current_depth = lastDepth;
-            }
-            catch (const std::exception &error)
-            {
-                prefill_logits_ready_ = false;
-                last_error_ = result.error = error.what();
-            }
-            return result;
         }
         const bool mpi_coordinated_world =
             mpi_coordinated_mode_ && mpi_ctx_ && mpi_ctx_->world_size() > 1;
@@ -2951,6 +2965,16 @@ namespace llaminar2
                     command_error;
                 return result;
             }
+        }
+
+        if (plan_.speculation)
+        {
+            decodeSpeculativeWindow(result);
+            std::string error;
+            if (result.success() && !overlay_decode_command.complete(&error))
+                result.error = "DeepSeek-V4 speculative command completion failed: " + error;
+            if (result.success()) decode_command_failure_abort.markCompleted();
+            return result;
         }
 
         auto *const original_global = dynamic_cast<GlobalOrchestrator *>(runner_.get());
@@ -3273,6 +3297,28 @@ namespace llaminar2
                     sequence_error;
                 return result;
             }
+            struct ScopedCPUOrdinaryGreedyShadowArgmax
+            {
+                IInferenceRunner *runner = nullptr;
+                bool armed = false;
+                ScopedCPUOrdinaryGreedyShadowArgmax(IInferenceRunner *r, bool enable)
+                    : runner(r), armed(r != nullptr && enable)
+                {
+                    if (armed)
+                        runner->setCPUOrdinaryGreedyShadowArgmaxEnabled(true);
+                }
+                ~ScopedCPUOrdinaryGreedyShadowArgmax()
+                {
+                    if (armed && runner)
+                        runner->setCPUOrdinaryGreedyShadowArgmaxEnabled(false);
+                }
+            };
+            const bool use_cpu_ordinary_greedy_shadow =
+                !runner_->primaryDeviceId().is_gpu() &&
+                active_sampling_params_.is_greedy() &&
+                !active_sampling_params_.has_penalties();
+            ScopedCPUOrdinaryGreedyShadowArgmax cpu_ordinary_shadow_scope(
+                runner_.get(), use_cpu_ordinary_greedy_shadow);
             if (!runner_->forward(&last_token_, 1))
             {
                 runner_->setMTPMainDecodeSyncDeferralEnabled(false);
@@ -3593,6 +3639,15 @@ namespace llaminar2
 
         // Record token for presence/frequency penalty tracking
         sampler_.record_token(token);
+        if (runner_ && !runner_->primaryDeviceId().is_gpu() && token >= 0)
+        {
+            cpu_mtp_prompt_suffix_controller_.appendCommittedToken(token);
+            PerfStatsCollector::addCounter(
+                "mtp",
+                "prompt_suffix_committed_tokens_ingested",
+                1.0,
+                "decode");
+        }
 
         LOG_TRACE("[decodeStep] sampled token=" << token << " stop_tokens_size=" << stop_tokens_.size());
 
@@ -3654,7 +3709,7 @@ namespace llaminar2
                 "forceDecodeToken() cannot consume request-batched prefill state";
             return result;
         }
-        if (plan_.dspark_block)
+        if (plan_.speculation)
         {
             auto *native = dynamic_cast<DeviceGraphOrchestrator *>(runner_.get());
             if (!native || !prefill_logits_ready_ || !native->hasAdmittedDSparkCPURequest())
@@ -4315,6 +4370,15 @@ namespace llaminar2
         prelaunched_mtp_first_sidecar_params_.reset();
 
         sampler_.record_token(token);
+        if (runner_ && !runner_->primaryDeviceId().is_gpu() && token >= 0)
+        {
+            cpu_mtp_prompt_suffix_controller_.appendCommittedToken(token);
+            PerfStatsCollector::addCounter(
+                "mtp",
+                "prompt_suffix_committed_tokens_ingested",
+                1.0,
+                "decode");
+        }
         last_token_ = token;
         result.tokens.push_back(token);
         result.is_complete = token_is_stop;
@@ -4427,7 +4491,7 @@ namespace llaminar2
          * so GPU request-input or prefix-restore publication can initialize the
          * graph-stable penalty policy on its exact reset-ordered stream.
          */
-        if (plan_.dspark_block)
+        if (plan_.speculation)
         {
             try { setSamplingParams(sampling); }
             catch (const std::exception &error) { result.error = error.what(); return result; }

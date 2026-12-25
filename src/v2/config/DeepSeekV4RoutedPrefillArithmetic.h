@@ -1,11 +1,9 @@
 /** @file DeepSeekV4RoutedPrefillArithmetic.h
- * @brief Typed startup arithmetic choice for the counted DeepSeek-V4 Hopper TP post.
+ * @brief Immutable arithmetic family resolved from the DeepSeek-V4 continuation cohort.
  */
 #pragma once
 
 #include <cstdint>
-#include "DeepSeekV4FastArithmeticAdmission.h"
-#include <stdexcept>
 #include <string_view>
 
 namespace llaminar2::deepseek4
@@ -41,21 +39,6 @@ namespace llaminar2::deepseek4
         case CountedRoutedArithmetic::GroupedBF16: return "grouped-bf16";
         }
         return {};
-    }
-
-    [[nodiscard]] inline CountedRoutedArithmetic parseCountedRoutedArithmetic(std::string_view value)
-    {
-        if (value == "exact-q8") return CountedRoutedArithmetic::ExactQ8;
-        if (value == "grouped-bf16") return CountedRoutedArithmetic::GroupedBF16;
-        throw std::invalid_argument("DeepSeek-V4 routed prefill arithmetic must be exact-q8 or grouped-bf16");
-    }
-
-    /** @brief Resolve the diagnostic policy once before planning any request. */
-    [[nodiscard]] inline CountedRoutedArithmetic startupCountedRoutedArithmetic()
-    {
-        static const auto arithmetic = parseCountedRoutedArithmetic(
-            startupFastArithmeticValue(FastArithmeticSwitch::RoutedPrefill));
-        return arithmetic;
     }
 
 }

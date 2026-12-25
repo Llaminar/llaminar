@@ -44,6 +44,7 @@
 #include "../mpi_orchestration/DeviceInventory.h"
 #include "../prefix_cache/PrefixCacheStats.h"
 #include "../mtp/MTPDepthController.h"
+#include "../mtp/MTPPromptSuffixAutomaton.h"
 #include "../local_execution/orchestrators/RankOrchestrator.h"
 #include "../moe/MoEOverlayDeviceControllerGraphService.h"
 #include "../../planning/MemoryPlanner.h"
@@ -1627,7 +1628,8 @@ namespace llaminar2
         std::optional<PlanningModelMetadata> planning_model_metadata_;
         /** Original prepared-source and graph BOM, retired before the model loader it borrows. */
         std::shared_ptr<const deepseek4::DSparkCPUColdExecutionRequirements> dspark_cpu_requirements_;
-        std::shared_ptr<const deepseek4::DeepSeekV4DSparkCUDAColdRequirements> dspark_cuda_requirements_;
+        /// One declaration per member of the CUDA continuation, in participant order.
+        std::vector<std::shared_ptr<const deepseek4::DeepSeekV4DSparkCUDAColdRequirements>> dspark_cuda_requirements_;
 
         // Dependencies (injected or created)
         std::unique_ptr<IExecutionPlanBuilder> plan_builder_;
@@ -2430,6 +2432,11 @@ namespace llaminar2
         void requireDSparkRequestSampling(const SamplingParams &sampling) const;
         /** @return Whether the admitted paired program still borrows this request's policy. */
         bool hasAdmittedDSparkCPURequest() const noexcept;
+        /**
+         * @brief Run one speculative publication window of the admitted request.
+         * @param result Receives the new tokens and completion, or an error that ends the request.
+         */
+        void decodeSpeculativeWindow(GenerationResult &result);
         bool mpi_coordinated_mode_{false};
         /**
          * @brief Sole authority for the coordinated command protocol.
@@ -2460,6 +2467,15 @@ namespace llaminar2
         MTPDepthPolicyScope mtp_depth_policy_scope_geometry_;
         const char *mtp_depth_policy_scope_generic_reason_ = "model_free";
         std::unique_ptr<MTPDepthController> mtp_depth_controller_;
+        /**
+         * @brief Request-owned CPU prompt-suffix automaton & live `E'/T' > E/T`
+         *        profitability gate matching GPU `DeviceMTPPromptSuffixMath.h`.
+         *
+         * Reset & seeded on every single-request CPU prefill (including prefix
+         * cache restores), updated only with target-committed tokens, and
+         * retained across requests to avoid allocation churn (Maxim 14).
+         */
+        CPUMTPPromptSuffixController cpu_mtp_prompt_suffix_controller_;
         PrefillChunkStats prefill_chunk_stats_;
         PrefixCacheRequestSummary prefix_request_summary_;
         bool mtp_bypassed_{false};
