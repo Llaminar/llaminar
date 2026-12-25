@@ -2979,8 +2979,10 @@ size_t WorkspaceMemoryEstimator::estimate(
                     const auto planned = deepseek4::HopperIngressPlan::resolve(formats).workspace(
                         checkedWorkspaceDimension(rows, "DeepSeek-V4 ingress rows"),
                         checkedWorkspaceDimension(trunk, "DeepSeek-V4 ingress trunk K"), m.hidden, m.q_rank,
-                        checkedWorkspaceDimension(mixer, "DeepSeek-V4 ingress HC N"));
-                    ingressBytes=std::max(ingressBytes,planned.split.bytes());
+                        checkedWorkspaceDimension(mixer, "DeepSeek-V4 ingress HC N"),
+                        w.indexer_q_b ? checkedWorkspaceDimension((static_cast<std::size_t>(std::max(1, geometry.max_context_rows)) + 3u) / 4u,
+                            "DeepSeek-V4 index pool rows") : 0);
+                    ingressBytes=std::max(ingressBytes,planned.bytes());
                 }
                 dsv4_launch_scratch.buffers.push_back(dsv4AliasedPlane({deepseek4::kPrefillIngressSplitBank, ingressBytes,
                     deepseek4::kIngressSplitAlignment, true, WorkspaceExecutionRegime::PrefillOnly}));

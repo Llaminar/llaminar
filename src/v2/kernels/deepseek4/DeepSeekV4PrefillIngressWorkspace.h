@@ -24,6 +24,20 @@ namespace llaminar2::deepseek4
 #endif
     constexpr unsigned ingressPad(unsigned x, unsigned tile) { return ingressUnits(x, tile) * tile; }
 
+    /** @return Keys of the selector image: every admitted pool row, in whole 64-key tiles. */
+    constexpr unsigned selectorKeyCapacity(int poolRows)
+    {
+        if (poolRows <= 0 || poolRows > std::numeric_limits<int>::max() - 63)
+            throw std::invalid_argument("DeepSeek-V4 selector key image requires a positive pool extent");
+        return ingressPad(static_cast<unsigned>(poolRows), 64u);
+    }
+
+    /** @return Bytes of the selector image: 128 code bytes and one FP32 scale per key. */
+    constexpr std::size_t selectorKeyImageBytes(int poolRows)
+    {
+        return std::size_t{selectorKeyCapacity(poolRows)} * (128u + sizeof(float));
+    }
+
     /** @brief The three phases reuse one RN-BF16 activation plane; rounded HC B is disjoint during the trunk phase. */
     struct PrefillIngressSplitLayout
     {

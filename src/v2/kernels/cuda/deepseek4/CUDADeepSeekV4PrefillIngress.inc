@@ -352,7 +352,7 @@ PrefillIngressProgram PrefillIngressProgram::seal(DeviceId device, const Prefill
         if (!b.codes.empty() || !b.scales.empty())
             throw std::invalid_argument("DeepSeek-V4 packed Hopper ingress requires its original split-bank overlay");
         const auto ws = splitPlan->workspace(rows,a.mix.reduction,a.normalized.reduction,
-            a.query.reduction,a.mix.projections[0].columns);
+            a.query.reduction,a.mix.projections[0].columns,a.compressedIndexer.pool.geometry.poolRows);
         if (!inv.splitPlanes.data() || inv.splitPlanes.size_bytes() < ws.split.bytes() ||
             reinterpret_cast<std::uintptr_t>(inv.splitPlanes.data()) % kIngressSplitAlignment)
             throw std::invalid_argument("DeepSeek-V4 packed Hopper Q lacks its exact aligned split-bank owner");

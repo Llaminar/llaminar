@@ -114,7 +114,7 @@ namespace
     /** @brief Quote the same original operands before count materialization and before capture. */
     std::size_t ingressSplitBytes(DeviceId device, PrefillQueryArithmetic policy, int rows,
         const Projection &mix, const Projection &queryA, const Projection &queryB,
-        const HopperIngressPlan::Formats &formats)
+        const HopperIngressPlan::Formats &formats, int selectorRows)
     {
         if (policy != PrefillQueryArithmetic::CountedDenseTensorParallel) return 0;
         const auto &h = cudaHardwareMetadata().at(device.ordinal);
@@ -127,7 +127,7 @@ namespace
             queryA.n == queryB.k && sameFormat(Role::HCMixer,mix) && sameFormat(Role::MainQueryA,queryA) &&
             sameFormat(Role::MainQueryB,queryB),
             "DeepSeek-V4 Hopper ingress quote lost its original HC or Q-A/Q-B role or format");
-        return HopperIngressPlan::resolve(formats).workspace(rows,mix.k,queryA.k,queryB.k,mix.n).split.bytes();
+        return HopperIngressPlan::resolve(formats).workspace(rows,mix.k,queryA.k,queryB.k,mix.n,selectorRows).bytes();
     }
 
     /** @brief The named PMA quote is prefill-only; every layer overlays the same physical capacity. */
@@ -759,12 +759,17 @@ namespace
         }
         /** @return Borrowed logical size for the fixed workspace admission, not issued live work. */
         std::size_t packElements() const noexcept { return pack_width_ * static_cast<std::size_t>(extent().rows); }
-        /** @return One bank for all three split lifetimes; validated again against exported device operands. */
+        /** @return Index pool rows whose keys the scorer stages in the retired ingress bank. */
+        int selectorRows() const
+        {
+            return decl_.indexer && decl_.indexer->compressor.state ? decl_.indexer->compressor.state->geometry.poolRows : 0;
+        }
+        /** @return One bank for the split lifetimes and the selector keys; validated again against exported device operands. */
         std::size_t splitBankBytes() const
         {
             const auto *p = prefill();
             return p ? ingressSplitBytes(device(), p->queryArithmetic, extent().rows, decl_.mixes, decl_.queryA, decl_.queryB,
-                ingressSources(decl_).formats()) : 0u;
+                ingressSources(decl_).formats(), selectorRows()) : 0u;
         }
         /** @return Ordinary original GEMM has one of the native floating storage types. */
         static bool floating(const Projection &p)
@@ -976,7 +981,7 @@ namespace
 
 void declareCountedAttentionIngressWorkspace(ComputeGraph &graph, const ForwardInput &declaration,
     GraphNodeRef normalized, GraphNodeRef queryA, GraphNodeRef queryBottleneck, GraphNodeRef queryB,
-    const HopperIngressPlan::Formats &formats)
+    const HopperIngressPlan::Formats &formats, int selectorRows)
 {
     const auto device = declaration.device;
     const int capacity = declaration.seq_len;
@@ -1033,7 +1038,7 @@ void declareCountedAttentionIngressWorkspace(ComputeGraph &graph, const ForwardI
         sameView(dynamic_cast<const TensorBase *>(b.A), b.a_buffer_id, bottleneck->data),
         "DeepSeek-V4 ingress workspace declaration lost original HC/Q operand roots or widths");
     const auto bytes = ingressSplitBytes(device, deepSeekV4QueryPrefillPolicy(PostAttentionBoundary::LocalIntermediateShard),
-        capacity, mix, a, b, formats);
+        capacity, mix, a, b, formats, selectorRows);
     if (bytes)
     {
         GraphComposer mutator(graph);

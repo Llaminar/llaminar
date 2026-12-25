@@ -33,6 +33,8 @@ namespace llaminar2::deepseek4::cuda::ingress
         // copies of the weights with one biased exponent byte per 128 x 128 block.
         CUtensorMap queryCodes{};
         struct Weight8 { CUtensorMap map{}; const std::uint8_t *exponents = nullptr; } query8[2];
+        /** @brief Contiguous selector keys of the scoring phase in this bank: 128 code bytes per key, then one FP32 scale per key. */
+        struct SelectorKeys { CUtensorMap map{}; std::uint8_t *codes = nullptr; unsigned capacity = 0; } selector;
     };
 
     /** @brief The cold member borrows IQ tables from the primary CUDA image. */

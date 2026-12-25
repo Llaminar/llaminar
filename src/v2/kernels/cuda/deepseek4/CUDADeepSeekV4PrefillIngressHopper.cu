@@ -124,6 +124,20 @@ HopperIngressMaps bindHopperIngressMaps(const PrefillIngressArgs &a, std::span<s
             set8(maps.query8[i].map,owner->codes,a.query.reduction,p.columns,256u);
             maps.query8[i].exponents=owner->exponents();
         }
+        if (a.query.count==2u)
+        {
+            // Every reader of the activation bank retires before the shortlist starts.
+            auto &keys=maps.selector;
+            keys.capacity=selectorKeyCapacity(a.compressedIndexer.pool.geometry.poolRows);
+            require(selectorKeyImageBytes(a.compressedIndexer.pool.geometry.poolRows)<=bank.size_bytes(),
+                "DeepSeek-V4 selector key image exceeds the admitted ingress bank");
+            keys.codes=reinterpret_cast<std::uint8_t *>(bank.data());
+            const cuuint64_t dims[]{128u,keys.capacity}, strides[]{128u};
+            const cuuint32_t box[]{128u,64u}, elements[]{1,1};
+            const auto status=encode(&keys.map,CU_TENSOR_MAP_DATA_TYPE_UINT8,2,keys.codes,dims,strides,box,elements,
+                CU_TENSOR_MAP_INTERLEAVE_NONE,CU_TENSOR_MAP_SWIZZLE_128B,CU_TENSOR_MAP_L2_PROMOTION_L2_128B,CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+            if (status!=CUDA_SUCCESS) throw std::invalid_argument("DeepSeek-V4 selector key descriptor: "+std::to_string(status));
+        }
     }
     else if (hot)
         for (unsigned i=0;i<a.query.count;++i)
@@ -226,7 +240,7 @@ namespace
             ingress::IngressRegion::JoinedIndexed>(
             a, f.resident, maps, storage);
         cooperative_groups::this_grid().sync();
-        if constexpr (packed) scorePasses(index, storage, storage, exchange);
+        if constexpr (packed) scorePasses(index, storage, storage, exchange, maps.selector);
         else exact_index::publish(index, storage);
         split_output::fusedWoPhase<Member, true>(f, out, storage);
     }

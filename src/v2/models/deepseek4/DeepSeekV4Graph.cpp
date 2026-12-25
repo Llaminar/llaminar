@@ -1474,7 +1474,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     {
         const auto formats = ingressFormats();
         deepseek4::declareCountedAttentionIngressWorkspace(graph, core_.modelForwardInput(), composer.ref(normalized),
-            composer.ref(q_a), composer.ref(q_a_norm), composer.ref(q_b), formats);
+            composer.ref(q_a), composer.ref(q_a_norm), composer.ref(q_b), formats, w.indexer_q_b ? layout.csaPoolRows : 0);
     }
     bool lowersIngress = device.is_cuda() && (decode_row || prefill_rows);
 #else
