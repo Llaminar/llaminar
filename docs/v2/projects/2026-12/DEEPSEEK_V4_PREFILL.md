@@ -6,28 +6,28 @@ support: [`DEEPSEEK_V4.md`](DEEPSEEK_V4.md). Numerical evidence: [`DEEPSEEK_V4_A
 ## Current target
 
 The [independent cold 32K roofline](DEEPSEEK_V4_ROOFLINE.md) requires **≤482.027 ms**
-at 90%. **Current: 1,786.3 ms, 24.29% of burst and 31.6% of sustained rates** (Dec 25, core
-`e651133a4068`, code `30ceb4d49`). The last step moved the attention sum into the two kernels: Wo-b
-stores each finished tile on both GPUs; the post kernel adds them.
+at 90%. **Current: 1,756.9 ms, 24.69% of burst and 32.1% of sustained rates** (Dec 25, code
+`a76537cc7`). Both sums of a layer now run inside its two kernels: the producer stores finished rows on
+both GPUs, the next kernel adds them.
 
-| Exclusive Release, two rounds, four services each | Before | After |
+| Exclusive Release, four services each | Before FFN sum | After |
 |---|---:|---:|
-| Engine prefill | 1,808.3 ms (1,802.1–1,815.0) | 1,786.3 ms (1,783.8–1,788.2) |
-| TTFT | 1,835.2 ms | 1,813.9 ms |
-| Ordinary decode per token | 4.597 ms | 4.592 ms |
+| Engine prefill | 1,789.8 ms (1,783.7–1,801.4) | 1,756.9 ms (1,751.8–1,761.5) |
+| TTFT | 1,817.5 ms | 1,782.3 ms |
+| Decode per token | 4.609 ms | 4.581 ms |
 
-Bits are unchanged: 19 of 19 replies are equal; `InlineBankSumReplay` compares two GPUs with a host sum
-at seven row counts. No memory is added. The first layer, FFN sums and every topology other than two
-CUDA participants with direct peer push keep the collective. Not yet run on mixed CPU/GPU.
+The attention sum before it: 1,808.3 to 1,786.3 ms. Bits are unchanged: 19 of 19 replies are equal;
+`InlineBankSumReplay` checks two GPUs against a host sum. Both sums share the unused half of the FP32
+bank; a producer waits until the peer has read the preceding one. The first attention sum, the last FFN
+sum and topologies other than two CUDA participants with direct peer push keep the collective. Not yet
+run on mixed CPU/GPU.
 
-The step before moved the window-only layers to the transposed tensor-core reader. Its bits differ: one
+Before that, the window-only layers moved to the transposed tensor-core reader. Its bits differ: one
 pass of the frozen 1,152-answer panel scored 469 (earlier baseline 469; vLLM 475/467/477), difference
-−0.347 points, one-sided 95% lower bound −1.360 above the −2.0 margin. Not superiority. The prefix
-identity became v3 afterwards.
+−0.347 points, one-sided 95% lower bound −1.360 above the −2.0 margin. Not superiority.
 
-Previous build, one instrumented run, ms: sparse attention 251, Wo 217, query and
-index heads 142, normalized projections 111, HC 110, shortlist 83, post kernels 700–715, pauses between
-kernels 127–148.
+Phases before both sums, one instrumented run, ms: sparse attention 251, Wo 217, query and index heads
+142, normalized projections 111, HC 110, shortlist 83, post 700–715, pauses 127–148.
 
 ## Historical vLLM comparison
 
@@ -185,7 +185,7 @@ Local217: joined E4M3 CSA skips index Q-B until position 2,051. Peer push exchan
 and a complete M64 group fits per rank. The tail stays local. Without that channel,
 each rank scores its own shortlist inside the grid. No separate gather or route-ID
 counter. At 2 × 16K rows, 21 CSA layers issue 339,200 index projection tile-rows per
-rank with peer push, 645,120 without. Extra work earns no roofline credit.
+rank with peer push, 645,120 without.
 
 ## Ordered FFN HC mixer delivery
 
