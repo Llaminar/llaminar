@@ -15,6 +15,7 @@
 #include <map>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace llaminar2
@@ -23,8 +24,12 @@ namespace llaminar2
      * @brief Log each kernel of @p capture once, with the number of its nodes.
      * @param tag What rejected the graph; the first word of every line.
      * @param context Device and graph, for the reader.
+     * @param branches Adds the kernels inside conditional branches, which the limit counts and
+     *        inspectKernelNodes() does not enter. A backend without conditional nodes passes nothing.
      */
-    inline void logRejectedGraphKernels(IGPUGraphCapture &capture, std::string_view tag, const std::string &context)
+    template <class Branches = std::nullptr_t>
+    void logRejectedGraphKernels(IGPUGraphCapture &capture, std::string_view tag, const std::string &context,
+                                 Branches &&branches = nullptr)
     {
         if (!Logger::getInstance().shouldLog(LogLevel::VERBOSITY_DEBUG)) return;
         std::vector<GPUGraphKernelNodeInfo> nodes;
@@ -34,9 +39,20 @@ namespace llaminar2
             LOG_DEBUG("[" << tag << "] " << context << " kernels unreadable: " << error);
             return;
         }
-        std::map<std::string, std::size_t> census;
-        for (const auto &node : nodes) ++census[node.name];
-        for (const auto &[name, count] : census)
-            LOG_DEBUG("[" << tag << "] " << context << " count=" << count << " " << name);
+        const auto list = [&](const char *where) {
+            std::map<std::string, std::size_t> census;
+            for (const auto &node : nodes) ++census[node.name];
+            for (const auto &[name, count] : census)
+                LOG_DEBUG("[" << tag << "] " << context << where << " count=" << count << " " << name);
+        };
+        list("");
+        if constexpr (!std::is_same_v<std::remove_cvref_t<Branches>, std::nullptr_t>)
+        {
+            nodes.clear();
+            if (branches(nodes, error))
+                list(" in conditional branches");
+            else
+                LOG_DEBUG("[" << tag << "] " << context << " conditional branches unreadable: " << error);
+        }
     }
 } // namespace llaminar2

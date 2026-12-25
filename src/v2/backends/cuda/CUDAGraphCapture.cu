@@ -2912,7 +2912,26 @@ namespace llaminar2
         }
         catch (const GPUGraphComputeNodeBudgetExceededError &)
         {
-            logRejectedGraphKernels(*this, "RejectedGraphKernel", std::string("backend=CUDA boundary=") + operation);
+            logRejectedGraphKernels(*this, "RejectedGraphKernel", std::string("backend=CUDA boundary=") + operation,
+                [&](std::vector<GPUGraphKernelNodeInfo> &kernels, std::string &error) {
+                    // Every branch of a switch is listed; the limit counts only the largest.
+                    std::vector<cudaGraphNode_t> nodes(selected_nodes.begin(), selected_nodes.end());
+                    std::size_t count = 0;
+                    if (nodes.empty() && cudaGraphGetNodes(graph_, nullptr, &count) == cudaSuccess)
+                    {
+                        nodes.resize(count);
+                        if (count && cudaGraphGetNodes(graph_, nodes.data(), &count) != cudaSuccess) nodes.clear();
+                    }
+                    for (const auto node : nodes)
+                    {
+                        std::vector<cudaGraph_t> branches;
+                        if (!CudaConditionalNodeRegistry::instance().lookup(node, nullptr, &branches)) continue;
+                        for (const auto branch : branches)
+                            if (branch && !inspectCudaKernelNodesRecursive(reinterpret_cast<CUgraph>(branch), "branch", 1, kernels, error))
+                                return false;
+                    }
+                    return true;
+                });
             if (timeline_recording_ && recording_role_ == RecordingRole::Fragment)
                 timeline_recording_->state = OrderedTimelineRecording::State::Failed;
             reset();
