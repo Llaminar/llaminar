@@ -62,23 +62,27 @@ namespace llaminar2::deepseek4::cuda::rows_panel
         asm volatile("ld.global.v4.u32 {%0,%1,%2,%3},[%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(from));
         return v;
     }
-    /** @return Chains of this lane: code rows l / 4 and l / 4 + 8 of its quarter with both limbs of row first + l mod 4. @param limbs limbs(row) of storeWide(). */
+    /** @return Chains of this lane: code rows l / 4 and l / 4 + 8 of its quarter with both limbs of row first + l mod 4. @param limbs limbs(row, offset) is byte @p offset of the operand of storeWide(). */
     template <class Limbs>
     __device__ __forceinline__ void multiplyWide(const Limbs &limbs, unsigned first, unsigned count, const Panel &s, float (&c)[4])
     {
         const unsigned lane = thread() & 31u, warp = thread() >> 5, own = lane >> 3;
         uint4 b[8];
+        // Without a fourth row its columns repeat the first one, and nobody reads them.
+        const auto from = [&](unsigned i) { return limbs(first + (own < count ? own : 0u), warp * 1024u + (lane & 7u) * 16u + 128u * i); };
+        // The last operand follows when the first ones are used up. All eight at once leave no register for an address, and the compiler would spill it.
+        constexpr unsigned kEarly = 7u, kLateStep = 4u;
         {
-            // Without a fourth row its columns repeat the first one, and nobody reads them.
-            const std::uint8_t *const from = limbs(first + (own < count ? own : 0u)) + warp * 1024u + (lane & 7u) * 16u;
+            const std::uint8_t *const rows = from(0u);
 #pragma unroll
-            for (unsigned i = 0; i < 8; ++i) b[i] = issue16(from + 128u * i);
+            for (unsigned i = 0; i < kEarly; ++i) b[i] = issue16(rows + 128u * i);
         }
         const unsigned codes = static_cast<unsigned>(__cvta_generic_to_shared(s.code));
         c[0] = c[1] = c[2] = c[3] = 0.f;
 #pragma unroll
         for (unsigned step = 0; step < 16; ++step)
         {
+            if (step == kLateStep) b[kEarly] = issue16(from(kEarly));
             unsigned a[4];
             asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                          : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3])
@@ -90,7 +94,7 @@ namespace llaminar2::deepseek4::cuda::rows_panel
     }
     /**
      * @brief Multiply the held panel of a matrix with K = 4096 with all rows.
-     * @param limbs limbs(row) of storeWide(). @param scale scale(row) is the power of two of its products.
+     * @param limbs limbs(row, offset) is byte @p offset of the operand of storeWide(). @param scale scale(row) is the power of two of its products.
      * @param publish publish(row, column, y) runs in the thread that owns the result: sixteen columns of up to four rows.
      */
     template <class Limbs, class Scale, class Publish>

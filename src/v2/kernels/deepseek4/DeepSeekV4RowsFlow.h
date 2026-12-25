@@ -81,14 +81,30 @@ namespace llaminar2::deepseek4::decode_flow
         static constexpr unsigned kReservedJobs = 3u + 2u * kMaxRows; ///< Output blocks from PreAttentionSchedule::firstJob() on whose single jobs others wait for.
         static constexpr unsigned kNone = ~0u;
         /**
-         * @param states Whether the layer has compressors. @param scoring Whether a row scores its pool.
-         * @return Blocks that take no key and value tasks because they project the states of the compressors for a long time. Without scoring nobody waits for the
-         * index heads, and the weights that they need come late, so their blocks are left out, too.
+         * @param scoring Whether a row scores its pool.
+         * @return Blocks that project the states of the compressors. The row blocks always do. The early blocks have the index heads and the scores of a shortlist to
+         * compute; if no row is scored, nobody waits for those, and they project states first.
+         */
+        DSV4_ROWS_HD static ColumnRange stateBlocks(const PreAttentionSchedule &s, bool scoring) noexcept
+        {
+            const unsigned first = scoring ? s.early : 1u;
+            return {first, s.early + PreAttentionSchedule::kRowBlocks - first};
+        }
+        /** @return Number of block @p b among stateBlocks(), or kNone. The row blocks come first: they have the inputs at once. */
+        DSV4_ROWS_HD static unsigned stateUnit(const PreAttentionSchedule &s, bool scoring, unsigned b) noexcept
+        {
+            constexpr unsigned rowBlocks = PreAttentionSchedule::kRowBlocks;
+            if (b - s.early < rowBlocks) return b - s.early; // Huge for blocks in front of the range.
+            return !scoring && b && b < s.early ? rowBlocks + b - 1u : kNone;
+        }
+        /**
+         * @param states Whether the layer has compressors.
+         * @return Blocks that take no key and value tasks: every row would wait for them until their states are done. With scores the tasks wait for those longer than
+         * for the states, and leaving blocks out would only make the others slower.
          */
         DSV4_ROWS_HD static ColumnRange busyBlocks(const PreAttentionSchedule &s, bool states, bool scoring) noexcept
         {
-            const unsigned first = s.shortlist && !scoring ? 1u : s.early;
-            return {first, states ? s.early + PreAttentionSchedule::kRowBlocks - first : 0u};
+            return states && !scoring ? stateBlocks(s, false) : ColumnRange{s.early, 0u};
         }
         /** @return Number of block @p b among workers(), or kNone. */
         DSV4_ROWS_HD static unsigned worker(const PreAttentionSchedule &s, ColumnRange busy, unsigned b) noexcept

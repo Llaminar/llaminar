@@ -53,6 +53,7 @@ namespace llaminar2::deepseek4::cuda
 namespace llaminar2::deepseek4::cuda::pre_attention_rows
 {
     using namespace pre_attention_flow;
+    using RowInputs = decode_flow::PreAttentionRowInputs;
     constexpr unsigned kMaxRows = decode_flow::PreAttentionRowsSchedule::kMaxRows;
     constexpr unsigned Carry = EventCount, Opened = EventCount + 1u, Normalized = EventCount + 2u;
     static_assert(Normalized < flow::Signals::kEvents);
@@ -67,6 +68,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         float inverse[kMaxRows]; ///< Row blocks: factors that normalize the hidden rows.
         unsigned block, start;   ///< Number of this block; position of the first row.
         unsigned scoring;        ///< Whether any row scores its pool.
+        unsigned grid;           ///< Number of blocks. Every block range is computed from it.
         unsigned row;            ///< Row that the attention works on.
         unsigned wave, waves;    ///< Wave of ten key tiles per partition, and their number.
         unsigned dealt;          ///< Number of the next key job, modulo the attention blocks. They go round without a gap between rows.
@@ -175,7 +177,6 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
     }
 
     // ---------------------------------------------------------------------------------------------- projections
-    using RowInputs = decode_flow::PreAttentionRowInputs;
     using RowsSchedule = decode_flow::PreAttentionRowsSchedule;
     /** @brief Round the row in @p v for all holders of the 128 columns @p block and publish it. @param inverse Travels with it. */
     __device__ __forceinline__ void publishInputs(float (&v)[16], unsigned exponent, float inverse, RowInputs &to, unsigned block, unsigned tag, Panel &s)
@@ -212,6 +213,21 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         held_panel::loadInputs(row, v);
         publishInputs(v, exponent, 0.f, to, block, tag, s);
     }
+    /** @brief Wait in one thread for the inputs of row @p r for the 128 columns @p block. @param scale If given, receives their power of two (bits). */
+    __device__ __forceinline__ const RowInputs::Arrival &awaitArrival(const Forward &all, unsigned r, unsigned block, unsigned *scale = nullptr)
+    {
+        const auto &from = all.table.inputs[r].arrival[block];
+        const unsigned tag = all.tag(r);
+        unsigned long long packet;
+        for (unsigned polls = 0;; ++polls)
+        {
+            asm volatile("ld.acquire.gpu.u64 %0,[%1];" : "=l"(packet) : "l"(&from.scale) : "memory");
+            if (static_cast<unsigned>(packet >> 32) == tag) break;
+            if (polls > flow::kPollLimit) __trap();
+        }
+        if (scale) *scale = static_cast<unsigned>(packet);
+        return from;
+    }
     /**
      * @brief Multiply the panel that this block holds with all rows.
      * @param block The 128 columns of PreAttentionRowInputs to which the panel belongs.
@@ -220,89 +236,139 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
     template <class Arrived, class Publish>
     __device__ __forceinline__ void projectRows(const Forward &all, unsigned block, const Arrived &arrived, const Publish &publish, Panel &s)
     {
-        static_assert(kMaxRows <= sizeof(s.peak) / sizeof(s.peak[0]));
+        // Behind the powers of two. Read anew for every pass, or the address stays in registers over the product.
+        constexpr unsigned kBlock = kMaxRows;
+        static_assert(kBlock < sizeof(s.peak) / sizeof(s.peak[0]) && kMaxRows * sizeof(RowInputs) < 0x80000000u);
+        if (threadIdx.x == kBlock) s.peak[kBlock] = block;
         if (const unsigned r = threadIdx.x; r < all.rows)
         {
-            const auto &from = all.table.inputs[r].arrival[block];
-            const unsigned tag = all.tag(r);
-            unsigned long long packet;
-            for (unsigned polls = 0;; ++polls)
-            {
-                asm volatile("ld.acquire.gpu.u64 %0,[%1];" : "=l"(packet) : "l"(&from.scale) : "memory");
-                if (static_cast<unsigned>(packet >> 32) == tag) break;
-                if (polls > flow::kPollLimit) __trap();
-            }
-            s.peak[r] = static_cast<unsigned>(packet);
+            const auto &from = awaitArrival(all, r, block, &s.peak[r]);
             arrived(r, from);
         }
         held::awaitAllBut<0>();
         __syncthreads();
-        rows_panel::projectWide(all.rows, [&](unsigned r) { return all.table.inputs[r].limbs[block]; }, [&](unsigned r) { return __uint_as_float(parked(s.peak[r])); }, publish, s);
+        rows_panel::projectWide(all.rows, [&](unsigned r, unsigned at) {
+            // One base for all threads and an offset of 32 bits: at the tightest place of the product no thread has two registers for an address.
+            const unsigned offset = r * unsigned(sizeof(RowInputs)) + unsigned(offsetof(RowInputs, limbs)) + parked(s.peak[kBlock]) * RowInputs::kBytes + at;
+            return reinterpret_cast<const std::uint8_t *>(all.table.inputs) + std::size_t(offset);
+        }, [&](unsigned r) { return __uint_as_float(parked(s.peak[r])); }, publish, s);
     }
     /**
      * @brief projectTeams() for several rows: all rows use the held columns before their units are loaded anew.
-     * @param input input(row, x) reads the normalized input values of this thread.
+     *
+     * The two lists of columns stay, but all 256 threads work on both: thread t owns one chain of 4096 / 256 steps, so the inputs of three rows fit into registers.
+     * One ldmatrix gives a thread eight steps of its chain. Loading them one by one for every row took most of the time.
+     * @param hidden hidden(row) is the collapsed row, inverse(row) its factor; both are multiplied as in held::readTeamInput().
      * @param publish publish(row, matrix | number << 16, sum). @param done done(row, group) behind the last fold of a group.
      */
-    template <unsigned Groups, class Matrices, class Input, class Publish, class Done>
-    __device__ __forceinline__ void projectTeamsRows(const Matrices &all, held::TeamScratch &s, unsigned rows, const Input &input, const Publish &publish, const Done &done)
+    template <unsigned Groups, class Matrices, class Hidden, class Inverse, class Publish, class Done>
+    __device__ __forceinline__ void projectTeamsRows(const Matrices &all, held::TeamScratch &s, unsigned rows, const Hidden &hidden, const float *gain, const Inverse &inverse,
+                                                     const Publish &publish, const Done &done)
     {
         using held::TeamScratch;
         static_assert(TeamScratch::kUnits == 2u * TeamScratch::kRound); // A round of columns fills the ring.
-        const unsigned t = held::thread() & 127u, team = held::thread() >> 7;
+        constexpr unsigned kColumns = 2u * TeamScratch::kRound, kRows = 3u, kPart = kColumns / kRows; ///< Columns of a round, rows and columns between two folds.
+        const auto chain = [] { const unsigned t = held::thread(), lane = t & 31u; return (t & ~31u) + 8u * (lane & 3u) + (lane >> 2); };
+        // The address that this lane contributes: row 2q + e of matrix m begins at chain 8 (4 warp + q) of step 2m + e, and lane 4i + q receives column i of rows 2q and 2q + 1.
+        const auto place = [] {
+            const unsigned t = held::thread(), lane = t & 31u;
+            return 16u * (4u * (t >> 5) + (lane >> 1 & 3u)) + 512u * (2u * (lane >> 3) + (lane & 1u));
+        };
         unsigned issued = TeamScratch::kUnits;
 #pragma unroll 1
         for (unsigned g = 0; g < Groups; ++g)
         {
             const auto before = [&](unsigned who) { return g ? s.end[who][g - 1u] : 0u; };
             const unsigned most = max(s.end[0][g] - before(0u), s.end[1][g] - before(1u));
-            unsigned base = 0;
-            do // A group without columns is reported, too.
+            if (!most) // A group without columns is reported, too. Layers without a shortlist have two of them.
             {
-                const unsigned from = before(team) + base, to = min(from + TeamScratch::kRound, s.end[team][g]);
+#pragma unroll 1
+                for (unsigned row = 0; row < rows; ++row) done(row, g);
+            }
+#pragma unroll 1
+            for (unsigned base = 0; base < most; base += TeamScratch::kRound)
+            {
+                const unsigned team = held::thread() >> 7, from = before(team) + base, to = min(from + TeamScratch::kRound, s.end[team][g]);
                 if (from < to) held::awaitAllBut(issued - 2u * to);
                 __syncthreads();
 #pragma unroll 1
-                for (unsigned row = 0; row < rows; ++row)
+                for (unsigned first = 0; first < rows; first += kRows)
                 {
-                    float2 x[16];
-                    input(row, x);
-#pragma unroll 1
-                    for (unsigned n = from; n < to; ++n)
+                    float x[kRows][16];
                     {
-                        float even = 0.f, odd = 0.f;
+                        float scale[16];
 #pragma unroll
-                        for (unsigned h = 0; h < 2; ++h)
+                        for (unsigned r = 0; r < kRows; ++r)
                         {
-                            const unsigned *pairs = reinterpret_cast<const unsigned *>(s.ring[team][(2u * n + h) % TeamScratch::kUnits]) + t;
+                            const float *const from = hidden(min(first + r, rows - 1u)) + chain();
 #pragma unroll
-                            for (unsigned k = 0; k < 8; ++k)
-                            {
-                                const unsigned pair = pairs[k * 128u];
-                                even = fmaf(x[8u * h + k].x, held::lower(pair), even);
-                                odd = fmaf(x[8u * h + k].y, held::upper(pair), odd);
-                            }
+                            for (unsigned k = 0; k < 16; ++k) x[r][k] = __uint_as_float(issueWord(from + 256u * k));
                         }
-                        *reinterpret_cast<float2 *>(&s.parts[2u * (n - from) + team][2u * t]) = make_float2(even, odd);
-                    }
-                    __syncthreads();
-                    const unsigned lane = held::thread() & 31u, c = held::thread() >> 5, who = c & 1u, own = before(who) + base + (c >> 1);
-                    if (own < s.end[who][g])
-                    {
-                        const float *p = s.parts[c] + lane;
-                        float sum = ((p[0] + p[128]) + (p[64] + p[192])) + ((p[32] + p[160]) + (p[96] + p[224]));
 #pragma unroll
-                        for (int stride = 16; stride; stride >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, stride);
-                        if (!lane) publish(row, s.column[who][own], sum);
+                        for (unsigned k = 0; k < 16; ++k) scale[k] = __uint_as_float(issueWord(gain + chain() + 256u * k));
+#pragma unroll
+                        for (unsigned r = 0; r < kRows; ++r)
+                        {
+                            const float f = inverse(min(first + r, rows - 1u));
+#pragma unroll
+                            for (unsigned k = 0; k < 16; ++k) x[r][k] = x[r][k] * f * scale[k];
+                        }
                     }
-                    __syncthreads(); // The next row overwrites the partials, and the refill the weights.
-                    if (base + TeamScratch::kRound >= most) done(row, g);
+#pragma unroll 1
+                    for (unsigned column = 0; column < kColumns; column += kPart)
+                    {
+#pragma unroll 1
+                        for (unsigned c = column; c < column + kPart; ++c)
+                        {
+                            const unsigned who = c & 1u, n = before(who) + base + (c >> 1);
+                            if (n >= s.end[who][g]) continue;
+                            float sum[kRows];
+#pragma unroll
+                            for (unsigned r = 0; r < kRows; ++r) sum[r] = 0.f;
+#pragma unroll
+                            for (unsigned h = 0; h < 2; ++h)
+                            {
+                                unsigned pair[4];
+                                asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                                             : "=r"(pair[0]), "=r"(pair[1]), "=r"(pair[2]), "=r"(pair[3])
+                                             : "r"(static_cast<unsigned>(__cvta_generic_to_shared(s.ring[who][(2u * n + h) % TeamScratch::kUnits])) + place())
+                                             : "memory");
+#pragma unroll
+                                for (unsigned m = 0; m < 4; ++m)
+                                {
+                                    const float even = held::lower(pair[m]), odd = held::upper(pair[m]);
+#pragma unroll
+                                    for (unsigned r = 0; r < kRows; ++r)
+                                    {
+                                        sum[r] = fmaf(x[r][8u * h + 2u * m], even, sum[r]);
+                                        sum[r] = fmaf(x[r][8u * h + 2u * m + 1u], odd, sum[r]);
+                                    }
+                                }
+                            }
+#pragma unroll
+                            for (unsigned r = 0; r < kRows; ++r) s.parts[(c - column) * kRows + r][chain()] = sum[r];
+                        }
+                        __syncthreads();
+                        const unsigned lane = held::thread() & 31u, warp = held::thread() >> 5, c = column + warp / kRows, row = first + warp % kRows;
+                        if (warp < kPart * kRows && row < rows)
+                            if (const unsigned who = c & 1u, own = before(who) + base + (c >> 1); own < s.end[who][g])
+                            {
+                                const float *p = s.parts[warp] + lane;
+                                float sum = ((p[0] + p[128]) + (p[64] + p[192])) + ((p[32] + p[160]) + (p[96] + p[224]));
+#pragma unroll
+                                for (int stride = 16; stride; stride >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, stride);
+                                if (!lane) publish(row, s.column[who][own], sum);
+                            }
+                        __syncthreads(); // The next columns overwrite the partials, and the refill the weights.
+                    }
+                    if (base + TeamScratch::kRound >= most)
+#pragma unroll 1
+                        for (unsigned row = first; row < min(first + kRows, rows); ++row) done(row, g);
                 }
                 if (from < to)
 #pragma unroll 1
                     for (; issued < 2u * to + TeamScratch::kUnits; ++issued) held::issueUnit(all, s, issued);
-                base += TeamScratch::kRound;
-            } while (base < most);
+            }
         }
     }
 
@@ -473,7 +539,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         static constexpr unsigned kReserved = RowsSchedule::kReservedJobs; ///< The first jobs, which others wait for. Their blocks take no key or value jobs.
         static_assert(kEnd < kOutputBlocks && kMaxRows <= kFolds && kReserved == First + kMaxRows);
         // Layers without a shortlist keep their value tasks over several waves.
-        static_assert(kMaxRows * kValueBlocks <= kKept * (Schedule::kMinimumGrid - kReserved - Schedule::kRowBlocks));
+        static_assert(kMaxRows * kValueBlocks <= kKept * (Schedule::kMinimumGrid - kReserved - Schedule::kRowBlocks - decode_flow::kResidualWorkers));
     };
 
     /** @tparam Selected Whether the layer reads a shortlist of its compressed pool. @tparam Block Rows of a draft block instead of verifier rows. */
@@ -490,8 +556,9 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         constexpr unsigned indexHeads = Selected ? 64u : 0u, period = Selected ? 4u : 128u;
         const unsigned heads = unsigned(sparseArgs.attention.heads), halves = 2u * heads;
         // Block ranges and limits, computed anew at every use: kept, they would occupy registers over the whole kernel.
-        const auto roles = [] { return Schedule::of(flow::again(gridDim.x), indexHeads); };
-        if (!rows || rows > kMaxRows || !roles().admits(heads) || roles().query < max(residual::kWorkers, heads) * rows || after.a.groups != int(Schedule::kGroups) ||
+        const auto roles = [&] { return Schedule::of(parked(frame.grid), indexHeads); };
+        const Schedule whole = Schedule::of(gridDim.x, indexHeads); // roles() reads what the first threads store below.
+        if (!rows || rows > kMaxRows || !whole.admits(heads) || whole.query < max(residual::kWorkers, heads) * rows || after.a.groups != int(Schedule::kGroups) ||
             after.a.rank != 1024 || after.columns != 4096 ||
             args.normalized.projections[0].columns != 1024 || args.normalized.projections[1].columns != 512 || args.bottleneck.count != (Selected ? 2u : 1u) ||
             args.bottleneck.projections[0].columns != 16384 || (Selected && args.bottleneck.projections[1].columns != 8192)) cuda_detail::invalidDeviceState();
@@ -500,6 +567,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         {
             frame.block = decode_flow::logicalBlock(blockIdx.x, gridDim.x);
             frame.start = unsigned(*table.row[0].position);
+            frame.grid = gridDim.x;
         }
         const Forward all{table, banks, frame, rows};
         const auto b = [&] { return parked(frame.block); };
@@ -507,10 +575,10 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         __syncthreads();
         all.phase(0).arrive(Opened);
         if (threadIdx.x < rows && unsigned(*all[threadIdx.x].position) != start() + threadIdx.x) cuda_detail::invalidDeviceState();
-        const bool compressed = Selected || (!Block && args.compressedAttention.pool.pool);
+        const auto compressed = [&] { return Selected || (!Block && args.compressedAttention.pool.pool); };
         static_assert(!(Selected && Block));
         if (Block && (args.compressedAttention.pool.pool || sparseArgs.attention.access != CompressedAccess::None)) cuda_detail::invalidDeviceState();
-        const auto completes = [&](unsigned r) { return compressed && (start() + r + 1u) % period == 0u; };
+        const auto completes = [&](unsigned r) { return compressed() && (start() + r + 1u) % period == 0u; };
         const auto &indexer = sparseArgs.shortlist.indexer;
         const auto visibleKeys = [&](unsigned r) {
             return start() + r >= sparseArgs.shortlist.firstCompetitivePosition ? min((start() + r + 1u) / 4u, static_cast<unsigned>(indexer.poolRows)) : 0u;
@@ -521,6 +589,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         const auto busyScorers = [&](unsigned visible) { return min(roles().early - 1u, (visible + kKeysPerTask - 1u) / kKeysPerTask); };
 
         // ---- residual streams, 32 blocks per row
+        const auto stateBlocks = [&] { return RowsSchedule::stateBlocks(roles(), scoring()).count; };
         const auto holder = [&] { return b() >= roles().early + Schedule::kRowBlocks ? roles().holder(b()) : ~0u; };
         if (holder() < residual::kWorkers * rows)
         {
@@ -547,36 +616,48 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         if (b() >= roles().early && b() < roles().early + Schedule::kRowBlocks)
         {
             // ---- query A and the raw rows, then the matrices without an FP8 form
+            // These numbers are computed anew at every use: over the product no register is free for them.
             const auto unit = [&] { return b() - roles().early; };
+            const auto raw = [&] { return unit() >= Schedule::kQueryAPanels; };
+            const auto number = [&] { return unit() % Schedule::kQueryAPanels; };
+            static_assert(Schedule::kRawPanels <= Schedule::kQueryAPanels);
+            const auto block = [&] { return (raw() ? RowInputs::kRawKV : RowInputs::kQueryA) + number() / RowsSchedule::kHolders; };
             {
-                const bool raw = unit() >= Schedule::kQueryAPanels;
-                const unsigned number = raw ? unit() - Schedule::kQueryAPanels : unit();
-                const auto &matrix = raw ? exact.rawKV : exact.queryA;
-                rows_panel::holdWide<2>(matrix.codes + std::size_t(number) * held_panel::kBytes, held_panel::kRows, panel);
-                const unsigned exponent = held_panel::factor<4096>(matrix, 16u * number);
-                const unsigned block = (raw ? RowInputs::kRawKV : RowInputs::kQueryA) + number / RowsSchedule::kHolders;
-                if (const unsigned r = number % RowsSchedule::kHolders; r < rows)
+                const auto &matrix = raw() ? exact.rawKV : exact.queryA;
+                rows_panel::holdWide<2>(matrix.codes + std::size_t(number()) * held_panel::kBytes, held_panel::kRows, panel);
+                if (const unsigned r = number() % RowsSchedule::kHolders; r < rows)
                 {
+                    const unsigned exponent = held_panel::factor<4096>(matrix, 16u * number());
                     all.phase(r).await(Hidden, residual::kWorkers);
-                    publishHiddenInputs(args.read, banks[r].residual, exponent, table.inputs[r], block, all.tag(r), panel);
+                    publishHiddenInputs(args.read, banks[r].residual, exponent, table.inputs[r], block(), all.tag(r), panel);
                 }
-                projectRows(all, block, [&](unsigned r, const RowInputs::Arrival &from) { frame.inverse[r] = from.inverse; },
-                    [&](unsigned r, unsigned column, float y) { all[r].normal[raw ? 1 : 0][16u * number + column] = y; }, panel);
-                all.common().arrive(raw ? RawState : QueryA); // Joins the block.
             }
+            projectRows(all, block(), [&](unsigned r, const RowInputs::Arrival &from) { frame.inverse[r] = from.inverse; },
+                [&](unsigned r, unsigned column, float y) { all[r].normal[raw() ? 1 : 0][16u * number() + column] = y; }, panel);
+            all.common().arrive(raw() ? RawState : QueryA); // Joins the block.
+        }
+        if (RowsSchedule::stateUnit(roles(), scoring(), b()) != RowsSchedule::kNone)
+        {
+            // ---- the matrices without an FP8 form
             if (const RowStateMatrices<Selected> matrices{{args}, scoring()}; matrices.count())
             {
                 __syncthreads();
-                held::planTeams(matrices, teams, unit(), Schedule::kRowBlocks);
+                held::planTeams(matrices, teams, RowsSchedule::stateUnit(roles(), scoring(), b()), stateBlocks());
                 held::preloadTeams<8>(matrices, teams);
+                if (b() < roles().early)
+                {
+                    // Row blocks received the factors with their first product. They are published with the inputs of query A, after the collapsed rows.
+                    if (const unsigned r = threadIdx.x; r < rows) frame.inverse[r] = awaitArrival(all, r, RowInputs::kQueryA).inverse;
+                    __syncthreads();
+                }
                 static_assert(IndexState == IndexWeights + 1 && States == IndexWeights + 2);
                 projectTeamsRows<3>(matrices, teams, rows,
-                    [&](unsigned r, float2 (&x)[16]) { held::readTeamInput(banks[r].residual.collapsed, args.read.gain, frame.inverse[r], x); },
+                    [&](unsigned r) { return banks[r].residual.collapsed; }, args.read.gain, [&](unsigned r) { return frame.inverse[r]; },
                     [&](unsigned r, unsigned entry, float sum) { all[r].normal[matrices.index(entry & 15u)][entry >> 16] = sum; },
                     [&](unsigned r, unsigned group) { all.phase(r).arrive(matrices.event(group)); });
             }
         }
-        else if (Selected && b() && b() < roles().early) // Block zero has no head.
+        if (Selected && b() && b() < roles().early) // Block zero has no head.
         {
             // ---- index heads, then the scores: held keys serve every row
             auto &bank = *reinterpret_cast<ScoreBank *>(storage);
@@ -597,7 +678,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
             {
                 const auto head = headOf(args.indexFinish, all[r], all[r].indexQuery);
                 if (!r) all.common().await(IndexQuery, Schedule::kIndexPanels);
-                all.phase(r).await(IndexWeights, Schedule::kRowBlocks);
+                all.phase(r).await(IndexWeights, stateBlocks());
                 const IndexRotation rotation(head); // Not before the wait: it would not fit into the registers.
                 if (threadIdx.x < 32u) finishIndexHead(head, b() - 1u, rotation, all[r].partial, visibleKeys(r) != 0u);
                 all.phase(r).arrive(IndexHeads);
@@ -675,14 +756,14 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                 if (Selected) all.common().await(IndexQuery, Schedule::kIndexPanels); // One after the other: nobody waits here, and awaitBoth() needs one more register.
                 cuda_detail::executeHeadNormRopeTile(headOf(args.queryBottleneck, all[r], all[r].normal[0]), 0, scratch.head);
             }
-            else if (job == Jobs::State && compressed)
+            else if (job == Jobs::State && compressed())
             {
 #pragma unroll 1
                 for (unsigned r = 0; r < rows; ++r)
                 {
                     const auto state = stateOf(args.compressedAttention, all[r], all[r].compressorKV, all[r].compressorScore);
                     const unsigned position = start() + r;
-                    all.phase(r).await(States, Schedule::kRowBlocks);
+                    all.phase(r).await(States, stateBlocks());
                     if constexpr (Selected) commitRow<4, 512, CompressedStream::Attention, IndexerStorage::MXFP4>(state, int(position), scratch.compressor);
                     else
                     {
@@ -705,7 +786,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
 #pragma unroll 1
                     for (unsigned r = 0; r < rows; ++r)
                     {
-                        all.phase(r).await(IndexState, Schedule::kRowBlocks);
+                        all.phase(r).await(IndexState, stateBlocks());
                         commitRow<4, 128, CompressedStream::Indexer, IndexerStorage::HopperE4M3>(
                             stateOf(args.compressedIndexer, all[r], all[r].indexerKV, all[r].indexerScore), int(start() + r), scratch.compressor);
                         all.phase(r).arrive(IndexCommit);
@@ -740,7 +821,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                 for (unsigned r = 0; r < rows; ++r)
                     if (completes(r)) // At most one row of a forward.
                     {
-                        all.phase(r).await(States, Schedule::kRowBlocks);
+                        all.phase(r).await(States, stateBlocks());
                         all.phase(r).await(Carry, 1u);
                         foldShare(stateOf(args.compressedAttention, all[r], all[r].compressorKV, all[r].compressorScore), start() + r, job - Jobs::First, Jobs::kFolds,
                                   scratch.seamTile, banks[r].folded);
@@ -753,7 +834,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         // three waves of value jobs for six rows. No single job waits for keys or values, and the output panel is not needed before the rows are merged.
         if (b() >= roles().attention)
             if (const unsigned job = b() - roles().firstJob(); job < Jobs::kEnd) doBeside(job); // huge for output blocks in front of the first one
-        const auto busy = [&] { return RowsSchedule::busyBlocks(roles(), compressed, scoring()); };
+        const auto busy = [&] { return RowsSchedule::busyBlocks(roles(), compressed(), scoring()); };
         const auto worker = [&] { return RowsSchedule::worker(roles(), busy(), b()); };
         {
             const auto awaitRows = [&](const AttentionPlan &plan, unsigned r, int first, int count) {
@@ -921,7 +1002,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
             }
         if (!b())
         {
-            all.phase(0).await(Opened, gridDim.x); // Every block has read the launch numbers.
+            all.phase(0).await(Opened, parked(frame.grid)); // Every block has read the launch numbers.
 #pragma unroll 1
             for (unsigned r = 0; r < rows; ++r) all.phase(r).close();
         }

@@ -284,7 +284,7 @@ TEST(DeepSeekV4DecodeFlow, EveryRowOfTheOutputProjectionHasOneProducer)
 /**
  * @test The grid for several rows leaves no key, value or merge task without a block, whichever blocks are busy with the compressor states.
  *
- * Busy blocks are no workers, but they still own merges. A kernel that skipped both waited for these merges until it trapped.
+ * The same holds for the shares of the compressor states. Busy blocks are no workers, but they still own merges. A kernel that skipped both waited for these merges until it trapped.
  */
 TEST(DeepSeekV4DecodeFlow, AttentionOfSeveralRowsHasOneOwnerPerTask)
 {
@@ -302,12 +302,19 @@ TEST(DeepSeekV4DecodeFlow, AttentionOfSeveralRowsHasOneOwnerPerTask)
                 if (indexHeads ? !states : scoring) continue; // A shortlist has states, and only a shortlist is scored.
                 SCOPED_TRACE(::testing::Message() << grid << " blocks, " << indexHeads << " index heads, states " << states << ", scoring " << scoring);
                 const auto busy = Rows::busyBlocks(s, states, scoring);
-                std::vector<unsigned> workers(Rows::workers(s, busy), 0u), merges(halves * Rows::kMaxRows, 0u);
+                const auto projecting = Rows::stateBlocks(s, scoring);
+                std::vector<unsigned> workers(Rows::workers(s, busy), 0u), units(projecting.count, 0u), merges(halves * Rows::kMaxRows, 0u);
                 unsigned mergesOfBusyBlocks = 0u;
                 for (unsigned b = 0; b < grid; ++b)
                 {
                     const bool takesNone = b - busy.first < busy.count || b - s.firstJob() < Rows::kReservedJobs;
-                    const unsigned n = Rows::worker(s, busy, b);
+                    const unsigned n = Rows::worker(s, busy, b), unit = Rows::stateUnit(s, scoring, b);
+                    ASSERT_EQ(unit != Rows::kNone, b - projecting.first < projecting.count) << "block " << b;
+                    if (unit != Rows::kNone)
+                    {
+                        ASSERT_LT(unit, units.size()) << "block " << b;
+                        ++units[unit];
+                    }
                     ASSERT_EQ(n == Rows::kNone, takesNone) << "block " << b;
                     if (!takesNone)
                     {
@@ -322,9 +329,10 @@ TEST(DeepSeekV4DecodeFlow, AttentionOfSeveralRowsHasOneOwnerPerTask)
                             mergesOfBusyBlocks += b - busy.first < busy.count;
                         }
                 }
+                EXPECT_TRUE(std::all_of(units.begin(), units.end(), [](unsigned n) { return n == 1u; }));
                 EXPECT_TRUE(std::all_of(workers.begin(), workers.end(), [](unsigned n) { return n == 1u; }));
                 EXPECT_TRUE(std::all_of(merges.begin(), merges.end(), [](unsigned n) { return n == 1u; }));
-                EXPECT_EQ(mergesOfBusyBlocks != 0u, states);
+                EXPECT_EQ(mergesOfBusyBlocks != 0u, states && !scoring);
             }
         }
     EXPECT_GT(grids, 0u);
