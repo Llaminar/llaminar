@@ -6,63 +6,20 @@
 #include "CUDAResidentOwnerGrouping.cuh"
 #include "CUDAResidentDecodeRoutes.cuh"
 #include "CUDAStableExpertRowScatter.cuh"
+#include "CUDAMoERouteGrouping.h"
 
 namespace
 {
     /**
-     * @brief Initialize grouping arrays in one coalesced, barrier-free launch.
-     * @param binding Exact borrowed workspace arrays and independent extents.
+     * @brief Sort the routes of a prefill chunk by expert, in one block.
+     * @param binding Borrowed workspace arrays and extents of this launch.
      */
-    __global__ void initialize_grouping_kernel(llaminar2::MoEGroupingInitialization binding)
+    template <class Index>
+    __global__ __launch_bounds__(kThreads) void group_routes_kernel(
+        llaminar2::device_route_grouping::Binding<Index> binding)
     {
-        binding.resetIndex(blockIdx.x * blockDim.x + threadIdx.x);
-    }
-
-    __global__ void count_per_expert_kernel(
-        const int *__restrict__ routing_indices,
-        int *__restrict__ expert_counts,
-        int total_slots, int num_experts)
-    {
-        const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-        if (idx >= total_slots)
-            return;
-        const int expert = routing_indices[idx];
-        if (expert >= 0 && expert < num_experts)
-            atomicAdd(expert_counts + expert, 1);
-    }
-
-    /**
-     * @brief Publish exact expert offsets with a cooperative integer scan.
-     * @param expert_counts Immutable per-expert route counts.
-     * @param expert_offsets Output offsets in ascending expert order.
-     * @param num_experts Admitted expert count, including partial block tails.
-     */
-    __global__ void exclusive_scan_kernel(const int *__restrict__ expert_counts, int *__restrict__ expert_offsets, int num_experts)
-    {
-        __shared__ llaminar2::device_integer_scan::Scratch<kThreads> scan;
-        llaminar2::device_integer_scan::arrayExclusive(
-            expert_counts, expert_offsets, num_experts, scan);
-    }
-
-    __global__ void scatter_tokens_kernel(
-        const int *__restrict__ routing_indices,
-        const float *__restrict__ routing_weights,
-        int *__restrict__ write_heads,
-        const int *__restrict__ expert_offsets,
-        int *__restrict__ grouped_token_indices,
-        float *__restrict__ grouped_weights,
-        int total_slots, int top_k, int num_experts)
-    {
-        const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-        if (idx >= total_slots)
-            return;
-        const int expert = routing_indices[idx];
-        if (expert < 0 || expert >= num_experts)
-            return;
-        const int local = atomicAdd(write_heads + expert, 1);
-        const int dest = expert_offsets[expert] + local;
-        grouped_token_indices[dest] = idx / top_k;
-        grouped_weights[dest] = routing_weights[idx];
+        __shared__ llaminar2::device_route_grouping::Scratch<kThreads, kDeviceMoEMaxExperts> scratch;
+        llaminar2::device_route_grouping::group(binding, scratch);
     }
 
     constexpr int kActiveExpertWarpSize = 32;
@@ -516,77 +473,6 @@ namespace
                 max_active_experts,
                 scratch.active_experts);
         }
-    }
-
-    /**
-     * @brief Build a stable compact list from precomputed expert counts.
-     *
-     * One block processes the expert domain in ascending 256-id chunks.  The
-     * output is therefore byte-identical to the former serial scan while count
-     * reads, ballot classification, writes, and sentinel padding are parallel.
-     */
-    __global__ void build_active_expert_list_kernel(
-        const int *__restrict__ expert_counts,
-        int *__restrict__ active_expert_ids,
-        int num_experts,
-        int max_active_experts)
-    {
-        __shared__ ActiveExpertCompactionScratch scratch;
-        initialize_active_expert_compaction(scratch);
-
-        for (int chunk = 0; chunk < num_experts; chunk += blockDim.x)
-        {
-            const int expert = chunk + static_cast<int>(threadIdx.x);
-            const bool is_active =
-                expert < num_experts && expert_counts[expert] > 0;
-            compact_active_expert_chunk(
-                is_active,
-                expert,
-                max_active_experts,
-                active_expert_ids,
-                scratch);
-        }
-        pad_active_expert_list(
-            active_expert_ids,
-            max_active_experts,
-            scratch);
-    }
-
-    __global__ void scatter_tokens_deterministic_kernel(
-        const int *__restrict__ routing_indices,
-        const float *__restrict__ routing_weights,
-        const int *__restrict__ expert_offsets,
-        const int *__restrict__ expert_counts,
-        int *__restrict__ grouped_token_indices,
-        int *__restrict__ original_to_grouped,
-        int *__restrict__ original_expert_ids,
-        float *__restrict__ grouped_weights,
-        int total_slots,
-        int top_k,
-        int num_experts)
-    {
-        const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-        if (idx >= total_slots)
-            return;
-
-        const int expert = routing_indices[idx];
-        if (expert < 0 || expert >= num_experts)
-            return;
-
-        int local = 0;
-        for (int prev = 0; prev < idx; ++prev)
-        {
-            if (routing_indices[prev] == expert)
-                ++local;
-        }
-        if (local >= expert_counts[expert])
-            return;
-
-        const int dest = expert_offsets[expert] + local;
-        grouped_token_indices[dest] = idx / top_k;
-        original_to_grouped[idx] = dest;
-        original_expert_ids[idx] = expert;
-        grouped_weights[dest] = routing_weights[idx];
     }
 
     /**
@@ -3245,91 +3131,40 @@ __device__ void publishResidentOwnerDescriptors(const ResidentOwnerGrouping &a, 
 }
 } // namespace llaminar2::cuda::moe
 
+namespace
+{
+    template <class Index>
+    bool launchRouteGrouping(const llaminar2::device_route_grouping::Binding<Index> &binding, int device, void *stream)
+    {
+        if (!stream || !binding.expert_of_slot || !binding.weight_of_slot || !binding.expert_counts ||
+            !binding.expert_offsets || !binding.active_experts || !binding.grouped_tokens || !binding.grouped_weights ||
+            !binding.grouped_of_slot || !binding.valid_expert_of_slot || binding.slots <= 0 || binding.experts <= 0 ||
+            binding.experts > kDeviceMoEMaxExperts || binding.top_k <= 0 || binding.slots % binding.top_k != 0)
+        {
+            std::fprintf(stderr, "CUDA MoE route grouping: invalid arguments, slots=%d experts=%d top_k=%d\n",
+                binding.slots, binding.experts, binding.top_k);
+            return false;
+        }
+        if (cudaSetDevice(device) != cudaSuccess) return false;
+        group_routes_kernel<Index><<<1, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(binding);
+        return finishLaunch("cudaMoE_group_routes");
+    }
+}
+
+namespace llaminar2
+{
+    bool cudaMoEGroupRoutes(const device_route_grouping::Binding<int> &binding, int device, void *stream)
+    {
+        return launchRouteGrouping(binding, device, stream);
+    }
+    bool cudaMoEGroupRoutes(const device_route_grouping::Binding<float> &binding, int device, void *stream)
+    {
+        return launchRouteGrouping(binding, device, stream);
+    }
+}
+
 extern "C"
 {
-    /** @brief Validate and launch the shared grouping-reset contract; see its public declaration. */
-    bool cudaMoE_initialize_grouping(
-        llaminar2::MoEGroupingInitialization binding, int device_ordinal, void *stream)
-    {
-        if (!binding.valid() || !stream || cudaSetDevice(device_ordinal) != cudaSuccess)
-            return false;
-        const int blocks = 1 + (binding.workItems() - 1) / kThreads;
-        initialize_grouping_kernel<<<blocks, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(binding);
-        return finishLaunch("cudaMoE_initialize_grouping");
-    }
-
-    bool cudaMoE_count_per_expert(const int *routing_indices, int *expert_counts, int total_slots,
-                                  int num_experts, int device_idx, void *stream)
-    {
-        cudaSetDevice(device_idx);
-        count_per_expert_kernel<<<blocksFor(total_slots), kThreads, 0, static_cast<cudaStream_t>(stream)>>>(
-            routing_indices, expert_counts, total_slots, num_experts);
-        return finishLaunch("cudaMoE_count_per_expert");
-    }
-
-    bool cudaMoE_exclusive_scan(const int *expert_counts, int *expert_offsets,
-                                int num_experts, int device_idx, void *stream)
-    {
-        cudaSetDevice(device_idx);
-        exclusive_scan_kernel<<<1, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(expert_counts, expert_offsets, num_experts);
-        return finishLaunch("cudaMoE_exclusive_scan");
-    }
-
-    bool cudaMoE_build_active_expert_list(
-        const int *expert_counts,
-        int *active_expert_ids,
-        int num_experts,
-        int max_active_experts,
-        int device_idx,
-        void *stream)
-    {
-        if (!expert_counts || !active_expert_ids || num_experts <= 0 ||
-            max_active_experts <= 0 || max_active_experts > num_experts || !stream)
-            return false;
-        cudaSetDevice(device_idx);
-        build_active_expert_list_kernel<<<1, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(
-            expert_counts, active_expert_ids, num_experts, max_active_experts);
-        return finishLaunch("cudaMoE_build_active_expert_list");
-    }
-
-    bool cudaMoE_scatter_tokens(const int *routing_indices, const float *routing_weights,
-                                int *write_heads, const int *expert_offsets,
-                                int *grouped_token_indices, float *grouped_weights,
-                                int total_slots, int top_k, int num_experts,
-                                int device_idx, void *stream)
-    {
-        cudaSetDevice(device_idx);
-        scatter_tokens_kernel<<<blocksFor(total_slots), kThreads, 0, static_cast<cudaStream_t>(stream)>>>(
-            routing_indices, routing_weights, write_heads, expert_offsets,
-            grouped_token_indices, grouped_weights, total_slots, top_k, num_experts);
-        return finishLaunch("cudaMoE_scatter_tokens");
-    }
-
-    bool cudaMoE_scatter_tokens_deterministic(
-        const int *routing_indices,
-        const float *routing_weights,
-        const int *expert_offsets,
-        const int *expert_counts,
-        int *grouped_token_indices,
-        int *original_to_grouped,
-        int *original_expert_ids,
-        float *grouped_weights,
-        int total_slots,
-        int top_k,
-        int num_experts,
-        int device_idx,
-        void *stream)
-    {
-        if (!stream)
-            return false;
-        cudaSetDevice(device_idx);
-        scatter_tokens_deterministic_kernel<<<blocksFor(total_slots), kThreads, 0, static_cast<cudaStream_t>(stream)>>>(
-            routing_indices, routing_weights, expert_offsets, expert_counts,
-            grouped_token_indices, original_to_grouped, original_expert_ids, grouped_weights,
-            total_slots, top_k, num_experts);
-        return finishLaunch("cudaMoE_scatter_tokens_deterministic");
-    }
-
     /**
      * @brief Submit one complete grouping with a fixed geometry-selected integer prefix.
      *

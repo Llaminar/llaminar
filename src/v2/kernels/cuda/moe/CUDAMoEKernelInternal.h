@@ -33,7 +33,7 @@
 #include "CUDARouterQ8Prefill.h"
 #include "kernels/common/MoEGroupedFloatingPrefillKernels.h"
 #include "kernels/common/MoEGroupedIntermediateExchangeKernels.h"
-#include "kernels/common/MoEGroupingInitialization.h"
+#include "CUDAMoERouteGrouping.h"
 #include "CUDAMoEBatchInvariantPolicy.h"
 #include "CUDAMoEOverlayActivationPacketKernels.h"
 #include "CUDAMoEOverlayDeviceControllerKernels.h"
@@ -1537,41 +1537,6 @@ extern "C"
     bool cudaMoE_swiglu(float *gate, const float *up, int count, int device_idx, void *stream,
         float swiglu_limit);
     bool cudaMoE_weighted_add(float *output, const float *input, float weight, int count, int device_idx, void *stream);
-
-    bool cudaMoE_count_per_expert(
-        const int *routing_indices, int *expert_counts, int total_slots,
-        int num_experts, int device_idx, void *stream);
-
-    bool cudaMoE_exclusive_scan(
-        const int *expert_counts, int *expert_offsets,
-        int num_experts, int device_idx, void *stream);
-
-    bool cudaMoE_build_active_expert_list(
-        const int *expert_counts, int *active_expert_ids,
-        int num_experts, int max_active_experts,
-        int device_idx, void *stream);
-
-    bool cudaMoE_scatter_tokens(
-        const int *routing_indices, const float *routing_weights,
-        int *write_heads, const int *expert_offsets,
-        int *grouped_token_indices, float *grouped_weights,
-        int total_slots, int top_k, int num_experts,
-        int device_idx, void *stream);
-
-    bool cudaMoE_scatter_tokens_deterministic(
-        const int *routing_indices,
-        const float *routing_weights,
-        const int *expert_offsets,
-        const int *expert_counts,
-        int *grouped_token_indices,
-        int *original_to_grouped,
-        int *original_expert_ids,
-        float *grouped_weights,
-        int total_slots,
-        int top_k,
-        int num_experts,
-        int device_idx,
-        void *stream);
 
     bool cudaMoE_group_tokens_small_float(
         const float *routing_indices,

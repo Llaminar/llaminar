@@ -2824,36 +2824,28 @@ namespace llaminar2
         grouped_prefill_grouping_.invalidate();
         runtime_gate_plan_.reset();
         const int total_slots = seq_len * top_k;
-        void *stream = requireStream("CUDAMoEKernel::groupTokensByExpertDevice");
-        // One graph node resets every publication, including padded/remote
-        // slots. Preserve -1 maps and exact-zero compact tails across replay.
-        if (!cudaMoE_initialize_grouping({
-                .expert_counts = d_expert_counts,
-                .write_heads = d_group_write_heads_,
-                .original_to_grouped = d_group_original_to_grouped_,
-                .original_expert_ids = d_group_original_expert_ids_,
-                .grouped_token_indices = d_grouped_token_indices,
-                .grouped_weights = d_grouped_weights,
-                .num_experts = num_experts,
-                .total_slots = total_slots}, device_ordinal_, stream))
-            return false;
-        return cudaMoE_count_per_expert(d_routing_indices, d_expert_counts, total_slots,
-                                        num_experts, device_ordinal_, stream) &&
-               cudaMoE_exclusive_scan(d_expert_counts, d_expert_offsets,
-                                       num_experts, device_ordinal_, stream) &&
-               cudaMoE_build_active_expert_list(
-                   d_expert_counts, d_group_active_expert_ids_,
-                   num_experts, std::min(total_slots, num_experts),
-                   device_ordinal_, stream) &&
-               cudaMoE_scatter_tokens_deterministic(
-                   d_routing_indices, d_routing_weights,
-                   d_expert_offsets, d_expert_counts,
-                   d_grouped_token_indices,
-                   d_group_original_to_grouped_,
-                   d_group_original_expert_ids_,
-                   d_grouped_weights,
-                   total_slots, top_k, num_experts,
-                   device_ordinal_, stream);
+        return cudaMoEGroupRoutes(device_route_grouping::Binding<int>{
+                .expert_of_slot = d_routing_indices, .weight_of_slot = d_routing_weights, .expert_mask = nullptr,
+                .expert_counts = d_expert_counts, .expert_offsets = d_expert_offsets,
+                .active_experts = d_group_active_expert_ids_,
+                .grouped_tokens = d_grouped_token_indices, .grouped_weights = d_grouped_weights,
+                .grouped_of_slot = d_group_original_to_grouped_, .valid_expert_of_slot = d_group_original_expert_ids_,
+                .slots = total_slots, .experts = num_experts, .top_k = top_k},
+            device_ordinal_, requireStream("CUDAMoEKernel::groupTokensByExpertDevice"));
+    }
+
+    bool CUDAMoEKernel::groupRoutedSlots(const float *indices, const float *weights, const uint8_t *expert_mask,
+                                         int seq_len, int num_experts, int top_k, void *stream)
+    {
+        runtime_gate_plan_.reset();
+        return cudaMoEGroupRoutes(device_route_grouping::Binding<float>{
+                .expert_of_slot = indices, .weight_of_slot = weights, .expert_mask = expert_mask,
+                .expert_counts = d_group_counts_, .expert_offsets = d_group_offsets_,
+                .active_experts = d_group_active_expert_ids_,
+                .grouped_tokens = d_group_token_indices_, .grouped_weights = d_group_weights_,
+                .grouped_of_slot = d_group_original_to_grouped_, .valid_expert_of_slot = d_group_original_expert_ids_,
+                .slots = seq_len * top_k, .experts = num_experts, .top_k = top_k},
+            device_ordinal_, stream);
     }
 
     bool CUDAMoEKernel::groupPrefillRoutes(

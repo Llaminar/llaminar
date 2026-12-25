@@ -734,13 +734,11 @@ namespace llaminar2
         d_route_logits_ = nullptr;
         route_logits_capacity_ = 0;
         route_logits_workspace_bound_ = false;
-        d_group_int_indices_ = nullptr;
         d_group_offsets_ = nullptr;
         d_group_counts_ = nullptr;
         d_group_token_indices_ = nullptr;
         d_group_original_to_grouped_ = nullptr;
         d_group_original_expert_ids_ = nullptr;
-        d_group_write_heads_ = nullptr;
         d_group_weights_ = nullptr;
         d_group_active_expert_ids_ = nullptr;
         d_group_expert_mask_ = nullptr;
@@ -1625,17 +1623,16 @@ namespace llaminar2
          * targeting an arena range owned by another graph buffer.
          */
         if (group_buffers_workspace_bound_ &&
-            d_group_int_indices_ && d_group_token_indices_ &&
+            d_group_token_indices_ &&
             d_group_original_to_grouped_ && d_group_original_expert_ids_ &&
             d_group_weights_ && d_group_offsets_ && d_group_counts_ &&
-            d_group_active_expert_ids_ && d_group_write_heads_ &&
+            d_group_active_expert_ids_ &&
             total_slots <= group_slots_cap_ &&
             num_experts <= group_experts_cap_)
         {
             return true;
         }
 
-        void *group_int_indices = nullptr;
         void *group_token_indices = nullptr;
         void *group_original_to_grouped = nullptr;
         void *group_original_expert_ids = nullptr;
@@ -1643,11 +1640,8 @@ namespace llaminar2
         void *group_offsets = nullptr;
         void *group_counts = nullptr;
         void *group_active_expert_ids = nullptr;
-        void *group_write_heads = nullptr;
 
         const bool ok =
-            bindWorkspaceBuffer(&group_int_indices, MoEWorkspaceBuffers::GROUP_INT_INDICES,
-                                static_cast<size_t>(total_slots) * sizeof(int), "group int indices") &&
             bindWorkspaceBuffer(&group_token_indices, MoEWorkspaceBuffers::GROUP_TOKEN_INDICES,
                                 static_cast<size_t>(total_slots) * sizeof(int), "group token indices") &&
             bindWorkspaceBuffer(&group_original_to_grouped, MoEWorkspaceBuffers::GROUP_ORIGINAL_TO_GROUPED,
@@ -1661,12 +1655,9 @@ namespace llaminar2
             bindWorkspaceBuffer(&group_counts, MoEWorkspaceBuffers::GROUP_COUNTS,
                                 static_cast<size_t>(num_experts) * sizeof(int), "group counts") &&
             bindWorkspaceBuffer(&group_active_expert_ids, MoEWorkspaceBuffers::GROUP_ACTIVE_EXPERT_IDS,
-                                static_cast<size_t>(num_experts) * sizeof(int), "group active expert ids") &&
-            bindWorkspaceBuffer(&group_write_heads, MoEWorkspaceBuffers::GROUP_WRITE_HEADS,
-                                static_cast<size_t>(num_experts) * sizeof(int), "group write heads");
+                                static_cast<size_t>(num_experts) * sizeof(int), "group active expert ids");
         if (!ok)
         {
-            d_group_int_indices_ = nullptr;
             d_group_token_indices_ = nullptr;
             d_group_original_to_grouped_ = nullptr;
             d_group_original_expert_ids_ = nullptr;
@@ -1674,14 +1665,12 @@ namespace llaminar2
             d_group_offsets_ = nullptr;
             d_group_counts_ = nullptr;
             d_group_active_expert_ids_ = nullptr;
-            d_group_write_heads_ = nullptr;
             group_slots_cap_ = 0;
             group_experts_cap_ = 0;
             group_buffers_workspace_bound_ = false;
             return false;
         }
 
-        d_group_int_indices_ = static_cast<int *>(group_int_indices);
         d_group_token_indices_ = static_cast<int *>(group_token_indices);
         d_group_original_to_grouped_ = static_cast<int *>(group_original_to_grouped);
         d_group_original_expert_ids_ = static_cast<int *>(group_original_expert_ids);
@@ -1689,7 +1678,6 @@ namespace llaminar2
         d_group_offsets_ = static_cast<int *>(group_offsets);
         d_group_counts_ = static_cast<int *>(group_counts);
         d_group_active_expert_ids_ = static_cast<int *>(group_active_expert_ids);
-        d_group_write_heads_ = static_cast<int *>(group_write_heads);
         group_slots_cap_ = total_slots;
         group_experts_cap_ = num_experts;
         group_buffers_workspace_bound_ = true;

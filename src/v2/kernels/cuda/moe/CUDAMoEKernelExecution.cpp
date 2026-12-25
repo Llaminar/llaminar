@@ -567,18 +567,14 @@ namespace llaminar2
             return true;
         }
 
-        if (!cudaMoE_float_to_int(d_float_indices, d_group_int_indices_, total_slots, device_ordinal_, stream))
-            return false;
-        if (!groupTokensByExpertDevice(d_group_int_indices_, d_float_weights,
-                                       seq_len, num_experts, top_k,
-                                       d_group_offsets_, d_group_counts_,
-                                       d_group_token_indices_, d_group_weights_))
+        if (!groupRoutedSlots(d_float_indices, d_float_weights, /*expert_mask=*/nullptr,
+                              seq_len, num_experts, top_k, stream))
             return false;
 
         group_active_expert_slots_ = std::min(total_slots, num_experts);
         /*
          * Runtime-M verifier batches above the compact planner's fixed work
-         * envelope use the scalable count/scan/scatter pipeline.  Publish a
+         * envelope use the route grouping without a slot limit.  Publish a
          * distinct counter so correctness tests can prove an extended-depth
          * row batch did not accidentally reuse the M<=4 planner or skip
          * grouping altogether.
@@ -639,22 +635,8 @@ namespace llaminar2
         }
 
         group_active_expert_slots_ = 0;
-        if (!cudaMoE_float_to_masked_int(
-                d_float_indices,
-                d_group_int_indices_,
-                d_group_expert_mask_,
-                total_slots,
-                num_experts,
-                device_ordinal_,
-                stream))
-        {
-            return false;
-        }
-
-        if (!groupTokensByExpertDevice(d_group_int_indices_, d_float_weights,
-                                       seq_len, num_experts, top_k,
-                                       d_group_offsets_, d_group_counts_,
-                                       d_group_token_indices_, d_group_weights_))
+        if (!groupRoutedSlots(d_float_indices, d_float_weights, d_group_expert_mask_,
+                              seq_len, num_experts, top_k, stream))
             return false;
 
         /*

@@ -13923,11 +13923,11 @@ TEST(Test__GpuWorkspaceAllocationPolicy, CUDAMoERouteLogitsScratchReuseRequiresW
         << "Grouped scratch capacity alone must not authorize singleton-kernel reuse.";
     EXPECT_NE(
         executable_grouping_capacity.find(
-            "d_group_int_indices_&&d_group_token_indices_&&d_group_original_to_grouped_&&d_group_original_expert_ids_&&d_group_weights_&&d_group_offsets_&&d_group_counts_&&d_group_active_expert_ids_&&d_group_write_heads_"),
+            "d_group_token_indices_&&d_group_original_to_grouped_&&d_group_original_expert_ids_&&d_group_weights_&&d_group_offsets_&&d_group_counts_&&d_group_active_expert_ids_"),
         std::string::npos)
         << "Every grouped pointer touched by planning or the 0xff initialization must belong to the current workspace.";
     EXPECT_LT(executable_grouping_capacity.find("if(group_buffers_workspace_bound_&&"),
-              executable_grouping_capacity.find("bindWorkspaceBuffer(&group_int_indices"))
+              executable_grouping_capacity.find("bindWorkspaceBuffer(&group_token_indices"))
         << "The binding-aware grouped reuse guard must precede workspace rebinding.";
 
     const auto clear_bindings = sliceBetween(

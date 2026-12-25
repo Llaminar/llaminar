@@ -14989,10 +14989,16 @@ add_v2_test(V2_Integration_CUDA_MoERowGridMTotality
 )
 add_v2_test(V2_Integration_CUDA_MoEActiveExpertCompaction
     COMMAND $<TARGET_FILE:v2_integration_cuda_moe_kernel>
-            --gtest_filter=Test__CUDAMoEKernel.ActiveExpertCompactionIsStableTotalAndGraphCapturable:Test__CUDAMoEKernel.RuntimePrefillDescriptorMaterializationUsesActiveRuntimeBank
+            --gtest_filter=Test__CUDAMoEKernel.RuntimePrefillDescriptorMaterializationUsesActiveRuntimeBank
             --gtest_brief=1
     LABELS "V2;Integration;CUDA;MoE;LLEP;ActiveExperts;StableCompaction;DeviceResident;GraphCapture;Regression"
     MPI_PROCS 1 NO_MODELS TIMEOUT 120
+)
+add_v2_test(V2_Integration_CUDA_MoERouteGrouping
+    COMMAND $<TARGET_FILE:v2_integration_cuda_moe_kernel>
+            --gtest_filter=Test__CUDAMoEKernel.RouteGroupingEqualsASerialPass
+    LABELS "V2;Integration;ProductionTestPreflight;CUDA;MoE;GraphCapture;ByteExact;Replay;Regression"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 60
 )
 add_v2_test(V2_Integration_CUDA_MoETransferStateMachine
     COMMAND $<TARGET_FILE:v2_integration_cuda_moe_kernel>
@@ -15404,6 +15410,12 @@ add_v2_test(V2_Integration_GDNInputTileLifecycle_CUDA
     MPI_PROCS 1
     NO_MODELS
 )
+add_v2_test(V2_Integration_CUDAShortConvPrefillReplay
+    COMMAND $<TARGET_FILE:v2_integration_cuda_gdn_padded_real_length>
+        --gtest_filter=Test__CUDAGDNPaddedRealLength.ShortConvPrefillIsOneKernelAndEqualsDecodeByteExact
+    LABELS "V2;Integration;ProductionTestPreflight;CUDA;GatedDeltaNet;Prefill;GraphCapture;ByteExact;Replay;Regression"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 120 RESOURCE_LOCK cuda_gpu_0
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1")
 # Both immutable persistent formats use the existing production CUDA fixture.
 add_v2_test(V2_Integration_CUDAGDNValueMajorAllRows
     COMMAND $<TARGET_FILE:v2_integration_cuda_gdn_padded_real_length>
@@ -31709,13 +31721,15 @@ if(HAVE_CUDA OR HAVE_ROCM)
                 LABELS "V2;Integration;ProductionTestPreflight;${_live_rows_backend};MoE;Lifecycle;Regression"
                 MPI_PROCS 1 NO_MODELS TIMEOUT 30)
             list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MoERuntimeScratchCapacity_${_live_rows_backend})
-            add_v2_test(V2_Integration_MoEGroupingInitialization_${_live_rows_backend}
-                COMMAND $<TARGET_FILE:v2_integration_moe_live_rows>
-                    --gtest_filter=Backends/MoEGroupingInitializationTest.*/${_live_rows_backend}
-                LABELS "V2;Integration;${_live_rows_backend};MoE;GraphCapture;ByteExact;Regression"
-                MPI_PROCS 1
-                NO_MODELS
-                TIMEOUT 30)
+            if(_live_rows_backend STREQUAL "ROCm")
+                add_v2_test(V2_Integration_MoEGroupingInitialization_${_live_rows_backend}
+                    COMMAND $<TARGET_FILE:v2_integration_moe_live_rows>
+                        --gtest_filter=Backends/MoEGroupingInitializationTest.*/${_live_rows_backend}
+                    LABELS "V2;Integration;${_live_rows_backend};MoE;GraphCapture;ByteExact;Regression"
+                    MPI_PROCS 1
+                    NO_MODELS
+                    TIMEOUT 30)
+            endif()
             add_v2_test(V2_Perf_GPUExpertPipeline_${_live_rows_backend}
                 COMMAND $<TARGET_FILE:v2_perf_gpu_expert_pipeline>
                     --gtest_filter=ProductionShape/GPUExpertPipeline.CapturedPipeline/${_live_rows_backend}_*-*_Route_*
@@ -36135,7 +36149,7 @@ if(HAVE_CUDA)
     V2_Integration_LearnedMTPDepthPolicy_CUDA
     V2_Integration_LearnedMTPScopedControllerAllDepths_CUDA
     V2_Integration_MoECompactProductionPackets_CUDA
-    V2_Integration_MoEGroupingInitialization_CUDA
+    V2_Integration_CUDA_MoERouteGrouping
     V2_Integration_MoELiveRows_CUDA
     V2_Integration_MoEColdSharedPreparation_CUDA
     V2_Integration_MoECanonicalQ5Partitions_CUDA

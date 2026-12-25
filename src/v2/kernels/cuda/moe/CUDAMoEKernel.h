@@ -1312,6 +1312,12 @@ namespace llaminar2
             int num_active,
             const int **device_expert_ids,
             const float **device_expert_weights);
+        /**
+         * @brief Sort the routes of a chunk by expert into the bound grouping buffers.
+         * @param expert_mask Experts of this participant, or null for all.
+         */
+        bool groupRoutedSlots(const float *indices, const float *weights, const uint8_t *expert_mask,
+                              int seq_len, int num_experts, int top_k, void *stream);
         bool groupTokensByExpertDeviceMapped(
             const int *d_routing_indices,
             const float *d_routing_weights,
@@ -1619,13 +1625,11 @@ namespace llaminar2
         bool route_logits_workspace_bound_ = false;
         uint64_t bound_workspace_id_ = 0;
 
-        int *d_group_int_indices_ = nullptr;
         int *d_group_offsets_ = nullptr;
         int *d_group_counts_ = nullptr;
         int *d_group_token_indices_ = nullptr;
         int *d_group_original_to_grouped_ = nullptr;
         int *d_group_original_expert_ids_ = nullptr;
-        int *d_group_write_heads_ = nullptr;
         float *d_group_weights_ = nullptr;
         int *d_group_active_expert_ids_ = nullptr;
         uint8_t *d_group_expert_mask_ = nullptr;
