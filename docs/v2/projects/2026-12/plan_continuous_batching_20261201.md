@@ -230,6 +230,13 @@ The code before the fused route grouping never started this model, so that fusio
 proved by a serial pass over generated routes, and the prefill router by the two old
 kernels on generated input, not by a real model.
 
+**Complete Unit suite on this host** (x86-64, AVX-512, CUDA build): all 1,186 tests pass at
+`19660f5e5`. The run at `04e83fef7` had four failures, and those four tests were repeated
+after their correction: three stated details that the kernel fusions changed on purpose, and
+one, of the CPU policy cache, fails on master as well because it compared source codebooks 20
+and 21 with the table of the wrong codebook. At `19660f5e5` the 35B answers JSON and SSE with
+default settings and gives the texts of the baseline.
+
 **Kernels over pages** (`src/v2/kernels/cuda/paged`): append, decode in two kernels
 and prefill in one, for `fp32`, `fp16`, `bf16`, both forms of `q8_1`, `tq4` and `tq`.
 They compile without spills or stack for `sm_80`, `86`, `89`, `90` and `120`.
