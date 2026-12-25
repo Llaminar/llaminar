@@ -25,7 +25,9 @@ namespace
         using namespace post_attention_flow;
         using Rows = decode_flow::PostAttentionRowsSchedule;
         constexpr unsigned Dealt = EventCount; ///< Counts half tiles behind the first one of every worker. Cleared like the events.
-        static_assert(Dealt < flow::Signals::kEvents);
+        constexpr unsigned Kept = Dealt + 1u;  ///< Counts the half tiles that only routers take.
+        constexpr unsigned RowGates = Kept + 1u; ///< One event per row, in place of Gates: Up half tiles of that row.
+        static_assert(RowGates + Rows::kMaxRows <= flow::Signals::kEvents);
         static_assert(Rows::kGrid == Schedule::kGrid && Rows::kStripes == kStripes && Rows::kRouters == kRouters && Rows::kPackers == kPackers);
 
         /** @brief Shared memory of one block: the slab of the one-row program, and what must outlive the reuse of its unions. */
@@ -242,7 +244,7 @@ const auto request = [&](unsigned row) {
                 flow::Phase{banks[0].signals, parked(s, 1)}.arrive(SharedGates);
             }
             // ---- routed Gate/Up: job j is half (j & 1) of tile (j >> 1) % kTiles of row j / kJobsPerRow. The first job of a worker is its number, the
-            // others are dealt out in ascending order: stripes have more to do besides than routers. Who computes a tile does not change it, and an Up
+            // others are dealt out in ascending order: stripes have more to do besides than routers, which also get the last ones for themselves. Who computes a tile does not change it, and an Up
             // half only waits for a Gate half that was dealt out before it.
             if (stripeBlock || routerBlock)
             {
@@ -278,7 +280,12 @@ const auto request = [&](unsigned row) {
                         for (unsigned batch = 0; batch < 4u; ++batch)
                         {
                             unsigned next = 0u;
-                            if (!batch && !threadIdx.x) next = atomicAdd(flow::Phase{banks[0].signals, parked(s, 1)}.counter(Dealt), 1u); // Its number is there before the batch is computed.
+                            if (!batch && !threadIdx.x) // Its number is there before the batch is computed.
+                            {
+                                const flow::Phase from{banks[0].signals, parked(s, 1)};
+                                next = Rows::kWorkers + atomicAdd(from.counter(Dealt), 1u);
+                                if (next >= Rows::sharedJobs(rows)) next = parked(s, 0) >= Rows::kFirstRouter ? Rows::sharedJobs(rows) + atomicAdd(from.counter(Kept), 1u) : ~0u;
+                            }
                             held_columns::awaitAllBut<1>();
                             __syncthreads(); // The exponents were copied by other threads.
                             sum = addBatch(halfTiles(s), side(0u), batch, sum);
@@ -287,7 +294,7 @@ const auto request = [&](unsigned row) {
                                 halfTiles(s).part[(threadIdx.x >> 5) + (batch >> 1) * 8u][threadIdx.x & 31u] = sum;
                                 sum = 0.f;
                             }
-                            if (!batch && !threadIdx.x) rs.row = Rows::kWorkers + next;
+                            if (!batch && !threadIdx.x) rs.row = next;
                             __syncthreads(); // Now the slot is free, and everybody sees the next job.
                             request(batch >> 1, batch ^ 2u);
                             if (batch == 1u) prepare(1u);
@@ -311,7 +318,7 @@ const auto request = [&](unsigned row) {
                             rank_experts::publishExpertDecodeSwiGLUK32(gate[0], own, routed.codes + offset, routed.scales + offset / 32u, int(t), routed.operandLimit);
                         }
                     }
-                    if (which) flow::Phase{banks[0].signals, tag}.arrive(Gates);
+                    if (which) flow::Phase{banks[0].signals, tag}.arrive(RowGates + row);
                     else __syncthreads();
                     if (!t)
                     {
@@ -360,11 +367,13 @@ const auto request = [&](unsigned row) {
 #pragma unroll 1
                 for (unsigned r = 0; r < kRoutes; ++r) hold(0u, r);
                 // The sums of the attention outputs use the same communicators. Their retirement, which precedes Coefficients, opens the exchanges of these sums.
-                flow::Phase{banks[0].signals, parked(s, 1)}.awaitBoth(Gates, kTiles * rows, Coefficients, rows);
+                flow::Phase{banks[0].signals, parked(s, 1)}.awaitBoth(RowGates, kTiles, Coefficients, rows);
                 storeRouted(requestRouted(table[0]), activationsOf(s, 0u));
 #pragma unroll 1
                 while (now() < rows)
                 {
+                    // The activations of the next row travel during this one, so its half tiles must be complete. Those of later rows may still be computed.
+                    if (now() + 1u < rows) flow::Phase{banks[0].signals, parked(s, 1)}.await(RowGates + now() + 1u, kTiles);
                     {
                         RoutedPart next = requestRouted(table[min(now() + 1u, rows - 1u)]);
 #pragma unroll 1
