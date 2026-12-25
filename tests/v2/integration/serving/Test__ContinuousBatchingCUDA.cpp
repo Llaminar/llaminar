@@ -28,6 +28,8 @@ namespace
 {
 using namespace llaminar2::test;
 constexpr int kSeats = 8;
+/** GPU memory with room for the model, its graphs and about 34 pages. Eight full requests would need 128. */
+constexpr std::size_t kTightMegabytes = 1375;
 
 struct Answer
 {
@@ -35,6 +37,7 @@ struct Answer
     ServingFinishReason finish = ServingFinishReason::None;
     std::vector<std::uint64_t> logits; ///< Digests of the complete logits behind each token.
     int cached = 0;
+    std::string source; ///< The tier that the cached part came from.
     bool operator==(const Answer &other) const { return tokens == other.tokens && finish == other.finish && logits == other.logits; }
 };
 using Answers = std::map<std::uint64_t, Answer>;
@@ -65,15 +68,34 @@ protected:
     }
     static void TearDownTestSuite() { std::filesystem::remove(path_); }
 
-    void start(bool reuse, bool benchmark = false)
+    struct Options
+    {
+        bool reuse = false, benchmark = false;
+        PrefixCacheStorageMode storage = PrefixCacheStorageMode::Device;
+        std::size_t gpu_megabytes = 0; ///< Zero: whatever is free.
+        std::size_t ram_megabytes = 0; ///< Zero: the default.
+    };
+    void start(const Options &options)
     {
         auto config = TestOrchestrationHelper::buildSimpleConfig(path_, DeviceId::cuda(0), 1024);
-        config.serve_mode = !benchmark;
-        config.local_requests = config.benchmark_mode = benchmark;
+        config.serve_mode = !options.benchmark;
+        config.local_requests = config.benchmark_mode = options.benchmark;
         config.batch_size = kSeats;
         config.deterministic = false;
-        config.prefix_cache.enabled = reuse;
-        config.prefix_cache.storage_mode = PrefixCacheStorageMode::Ram;
+        config.prefix_cache.enabled = options.reuse;
+        config.prefix_cache.storage_mode = options.storage;
+        config.prefix_cache.disk_dir = store_ = path_ + ".store";
+        config.prefix_cache.disk_budget_bytes = 256u << 20;
+        if (options.ram_megabytes)
+        {
+            config.prefix_cache.ram_budget_bytes = options.ram_megabytes << 20;
+            config.prefix_cache.ram_budget_authored = true;
+        }
+        if (options.gpu_megabytes)
+        {
+            config.max_gpu_memory_mb = options.gpu_megabytes;
+            config.prefix_cache.device_budget_bytes = 0; // Nothing extra for prompts that nobody runs.
+        }
         runner_ = TestOrchestrationHelper::create(config);
         ASSERT_NE(runner_, nullptr);
         runner_->recordServingLogits();
@@ -96,8 +118,10 @@ protected:
                 answer.tokens.insert(answer.tokens.end(), event.tokens.begin(), event.tokens.end());
                 answer.logits.insert(answer.logits.end(), event.logit_digests.begin(), event.logit_digests.end());
                 answer.cached = std::max(answer.cached, event.cached_prompt_tokens);
+                if (event.cached_prompt_tokens) answer.source = event.pooled_source_tier;
                 EXPECT_EQ(event.error, "");
                 if (event.finished()) answer.finish = event.finish;
+                else if (event.prompt_ready_at) runner_->grantServingTokens(event.id, 5); // Of use to paced requests only.
             }
             if (!runner_->servingBatchFailure().empty())
             {
@@ -121,14 +145,21 @@ protected:
         return answers;
     }
 
+    void TearDown() override
+    {
+        runner_.reset(); // Its shutdown still writes there.
+        if (!store_.empty()) std::filesystem::remove_all(store_);
+    }
+
     static inline std::string path_;
+    std::string store_;
     std::unique_ptr<IOrchestrationRunner> runner_;
 };
 
 /** @test Prompts of every length class, greedy and sampled, that start together or later give what they give alone. */
 TEST_F(Test__ContinuousBatchingCUDA, RequestsTogetherEqualTheirRunAlone)
 {
-    start(false);
+    start({});
     const std::vector<ServingBatchRequest> requests{request(1, 1, 40, 0.0f), request(2, 17, 33, 0.8f), request(3, 64, 50, 0.0f), request(4, 65, 21, 0.9f),
         request(5, 300, 40, 0.0f), request(6, 511, 30, 0.7f), request(7, 700, 25, 0.0f), request(8, 38, 60, 1.0f)};
     const auto want = alone(requests);
@@ -154,7 +185,7 @@ TEST_F(Test__ContinuousBatchingCUDA, RequestsTogetherEqualTheirRunAlone)
 /** @test A short piece of a prompt has the bytes of the same tokens decoded one after another. */
 TEST_F(Test__ContinuousBatchingCUDA, AShortPieceEqualsSingleDecodes)
 {
-    start(false);
+    start({});
     for (const int rows : {2, 4, 8, 16, 23}) // The last one is pieces of 16, 4, 2 and 1.
     {
         const auto piece = request(1, rows, 6, 0.0f);
@@ -180,7 +211,7 @@ TEST_F(Test__ContinuousBatchingCUDA, AShortPieceEqualsSingleDecodes)
 /** @test A repeated prompt starts from its pages and its saved recurrent state, with the tokens of its cold run. */
 TEST_F(Test__ContinuousBatchingCUDA, AReusedPrefixEqualsAColdRun)
 {
-    start(true);
+    start({.reuse = true});
     const std::vector<ServingBatchRequest> requests{request(1, 400, 30, 0.8f, 384), request(2, 200, 30, 0.0f), request(3, 64, 30, 0.0f)};
     const auto cold = alone(requests);
     for (const auto &[id, answer] : cold) EXPECT_EQ(answer.cached, 0) << "request " << id;
@@ -195,10 +226,53 @@ TEST_F(Test__ContinuousBatchingCUDA, AReusedPrefixEqualsAColdRun)
     for (const auto &r : requests) EXPECT_TRUE(warm.at(r.id) == cold.at(r.id)) << "request " << r.id;
 }
 
+/** @test A pool that is too small for its requests: the youngest gives way to RAM and returns. All logits stay the same. */
+TEST_F(Test__ContinuousBatchingCUDA, SuspendedRequestsEqualTheirRunAlone)
+{
+    start({.reuse = true, .storage = PrefixCacheStorageMode::Ram, .gpu_megabytes = kTightMegabytes});
+    std::vector<ServingBatchRequest> requests;
+    for (std::uint64_t id = 1; id <= kSeats; ++id) requests.push_back(request(id, 150 + 40 * static_cast<int>(id), 220, id % 2 ? 0.0f : 0.9f));
+    const auto want = alone(requests);
+    ASSERT_TRUE(runner_->beginServingBatch(kSeats)) << runner_->lastError();
+    const auto got = serve({{0, requests}});
+    const auto suspensions = runner_->servingBatchOccupancy().suspensions;
+    runner_->endServingBatch();
+    EXPECT_GT(suspensions, 0u) << "the pool was meant to be too small";
+    for (const auto &r : requests) EXPECT_TRUE(got.at(r.id) == want.at(r.id)) << "request " << r.id;
+}
+
+/** @test Prompts that the pool had to drop come back from RAM, and after a new session from disk. */
+TEST_F(Test__ContinuousBatchingCUDA, PromptsComeBackFromRamAndDisk)
+{
+    start({.reuse = true, .storage = PrefixCacheStorageMode::Tiered, .gpu_megabytes = kTightMegabytes});
+    std::vector<ServingBatchRequest> requests;
+    for (std::uint64_t id = 1; id <= 12; ++id) requests.push_back(request(id, 200 + 30 * static_cast<int>(id), 12, id % 2 ? 0.0f : 0.8f));
+    for (auto &r : requests) r.paced = true; // Like a client of the server, which asks for output once its prompt is ready.
+    std::map<std::string, int> sources;
+    Answers cold;
+    for (int round = 0; round < 3; ++round)
+    {
+        SCOPED_TRACE("round " + std::to_string(round));
+        if (round != 1) ASSERT_TRUE(runner_->beginServingBatch(kSeats)) << runner_->lastError();
+        const auto answers = serve({{0, requests}});
+        if (round) runner_->endServingBatch(); // Writes what is only in RAM to the disk.
+        if (!round) { cold = answers; continue; }
+        for (const auto &r : requests)
+        {
+            EXPECT_EQ(answers.at(r.id).tokens, cold.at(r.id).tokens) << "request " << r.id;
+            EXPECT_TRUE(answers.at(r.id) == cold.at(r.id)) << "logits of request " << r.id;
+            EXPECT_EQ(answers.at(r.id).cached, static_cast<int>(r.prompt.size())) << "request " << r.id << " from " << answers.at(r.id).source;
+            ++sources[answers.at(r.id).source];
+        }
+    }
+    EXPECT_GT(sources["ram"], 0);
+    EXPECT_GT(sources["disk"], 0);
+}
+
 /** @test The benchmark computes each prompt again, and a runner ends the session that is still open when it shuts down. */
 TEST_F(Test__ContinuousBatchingCUDA, ABenchmarkReusesNothingAndMayOutliveTheRunner)
 {
-    start(true, true);
+    start({.reuse = true, .benchmark = true});
     const auto r = request(1, 200, 16, 0.0f);
     ASSERT_TRUE(runner_->beginServingBatch(1)) << runner_->lastError();
     EXPECT_EQ(serve({{0, {r}}}).at(1).cached, 0);

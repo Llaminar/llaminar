@@ -289,6 +289,9 @@ public:
     /** @return Geometry of the serving session on a GPU, priced in this plan, or null without one. */
     [[nodiscard]] std::shared_ptr<const GPUServingGeometry> gpuServing() const noexcept { return gpu_serving_; }
 
+    /** @return The pool in RAM below that session, with its disk if there is one, or null. */
+    [[nodiscard]] std::shared_ptr<const PagedKVInstancePlan> gpuServingLowerTier() const noexcept { return gpu_serving_lower_tier_; }
+
     /** @return Complete topology footprint from the canonical aggregate. */
     [[nodiscard]] size_t total_bytes() const
     {
@@ -342,6 +345,7 @@ private:
     std::shared_ptr<const PagedKVInstancePlan> packed_cpu_serving_kv_;
     std::shared_ptr<const PagedKVInstancePlan> packed_cpu_serving_shifted_kv_;
     std::shared_ptr<const GPUServingGeometry> gpu_serving_;
+    std::shared_ptr<const PagedKVInstancePlan> gpu_serving_lower_tier_;
 };
 
 } // namespace llaminar2

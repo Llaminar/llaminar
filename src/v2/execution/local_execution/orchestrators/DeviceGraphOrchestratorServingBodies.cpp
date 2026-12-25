@@ -98,6 +98,13 @@ bool DeviceGraphOrchestrator::openGPUServingWindow()
         LOG_INFO("[Serving] " << state_.device_id.toString() << " serves " << gpu_serving_->seats << " requests at once from " << gpu_serving_->frames << " pages of "
             << gpu_serving_->page_rows << " tokens (" << (gpu_serving_->frameBytes() >> 20) << " MiB); one step has at most " << window->kernels() << " kernels, captured in "
             << std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count() << " s");
+        std::size_t planned = 0;
+        for (const auto &row : physical_memory_authority_->admission()->plan().resources())
+            if (row.resource().device == state_.device_id) planned += row.bytes(PhysicalMemoryOwner::NativeGraphExecutable);
+        // The driver decides what a graph takes; the plan can only estimate it. More than planned is memory that somebody else counts on.
+        const auto message = "[Serving] The graphs of the window take " + std::to_string(window->graphBytes() >> 20) + " MiB of GPU memory; the plan has " +
+            std::to_string(planned >> 20) + " MiB for them";
+        if (window->graphBytes() > planned) LOG_WARN(message); else LOG_INFO(message);
         gpu_serving_window_ = std::move(window);
         return true;
     }

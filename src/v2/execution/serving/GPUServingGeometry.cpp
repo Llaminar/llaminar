@@ -62,6 +62,13 @@ std::vector<GPUServingGeometry::Array> GPUServingGeometry::arrays() const
     };
 }
 
+std::vector<GPUServingGeometry::Array> GPUServingGeometry::stagingArrays() const
+{
+    if (!staging_pages) return {};
+    const std::size_t rows = staging_pages * pages.frame_bytes, logits = vocabulary * sizeof(float);
+    return {{"staged_pages", rows}, {"staged_image", state_bytes}, {"staged_logits", logits},
+        {"collected_pages", rows}, {"collected_image", state_bytes}, {"collected_tokens", sizeof(std::uint32_t)}, {"prompt_logits", seats * logits}};
+}
 std::uint32_t GPUServingGeometry::buckets() const
 {
     return reuses_prefixes && frames && (!state_bytes || checkpoints) ? std::bit_ceil(frames) : 0u;
@@ -80,12 +87,18 @@ std::string GPUServingGeometry::refusal() const
     return {};
 }
 std::size_t GPUServingGeometry::frameBytes() const { return static_cast<std::size_t>(frames) * pages.frame_bytes; }
-std::size_t GPUServingGeometry::controlBytes() const
+namespace
 {
+std::size_t bytesOf(const std::vector<GPUServingGeometry::Array> &arrays)
+{
+    constexpr std::size_t alignment = GPUServingGeometry::kArrayAlignment;
     std::size_t bytes = 0;
-    for (const auto &a : arrays()) bytes += (a.bytes + kArrayAlignment - 1) / kArrayAlignment * kArrayAlignment;
+    for (const auto &a : arrays) bytes += (a.bytes + alignment - 1) / alignment * alignment;
     return bytes;
 }
+} // namespace
+std::size_t GPUServingGeometry::controlBytes() const { return bytesOf(arrays()); }
+std::size_t GPUServingGeometry::stagingBytes() const { return bytesOf(stagingArrays()); }
 bool GPUServingGeometry::fit(std::size_t bytes, std::size_t most_frames)
 {
     most_frames = std::min<std::size_t>(most_frames, rules::PageEntry::kIndexMask);

@@ -6,6 +6,7 @@
 #include "OrchestrationRunnerInternal.h"
 #include "execution/serving/SingleRequestSession.h"
 #include "execution/serving/GPUServingGeometry.h"
+#include "execution/serving/GPUServingPooledTier.h"
 #include "execution/serving/GPUServingSession.h"
 #include "planning/ServingPoolAgreement.h"
 #include "models/deepseek4/DeepSeekV4DSparkBlockPlan.h"
@@ -2376,7 +2377,7 @@ namespace llaminar2
     {
         if (pooled_prefix_telemetry_)
         {
-            const auto &disk = admitted_packed_serving_kv_->disk;
+            const auto &disk = (admitted_packed_serving_kv_ ? admitted_packed_serving_kv_ : admitted_gpu_serving_lower_tier_)->disk;
             return {{.participant = runner_ ? runner_->primaryDeviceId().toString() : DeviceId::cpu().toString(),
                 .ram_enabled = true, .disk_enabled = disk.has_value(),
                 .ram_capacity_bytes = pooled_ram_telemetry_->snapshot().capacity_bytes,
@@ -2827,7 +2828,9 @@ namespace llaminar2
         }
         if (auto *window = runner_->gpuServingWindow())
         {
-            serving_session_ = std::make_unique<GPUServingSession>(*window, kServingWaitingRequests, admitted_gpu_serving_->most_steps);
+            std::string error;
+            if (!openGPULowerTier(window->arithmeticIdentity(), std::move(wakeup), error)) return setError(error);
+            serving_session_ = std::make_unique<GPUServingSession>(*window, kServingWaitingRequests, admitted_gpu_serving_->most_steps, gpu_lower_tier_.get());
             return true;
         }
         std::string error;
@@ -2925,6 +2928,8 @@ namespace llaminar2
             serving_leader_->persist();
         else if (healthy && pooled_slots_)
             pooled_slots_->cache().persist();
+        else if (healthy && gpu_lower_tier_)
+            gpu_lower_tier_->cache().persist();
         releasePooledServing();
     }
 
@@ -2945,6 +2950,35 @@ namespace llaminar2
         pooled_mtp_state_.reset();
         pooled_shifted_instance_.reset();
         pooled_instance_.reset();
+        gpu_lower_tier_.reset();
+        gpu_lower_instance_.reset();
+    }
+
+    bool OrchestrationRunner::openGPULowerTier(std::uint64_t arithmetic, std::function<void()> wakeup, std::string &error)
+    {
+        if (!admitted_gpu_serving_lower_tier_) return true;
+        const auto &plan = *admitted_gpu_serving_lower_tier_;
+        try
+        {
+            auto instance = PagedKVInstance::create(physical_memory_authority_, plan, DeviceId::cpu(), CPUStoragePlacement::local(), &error);
+            if (!instance) return false;
+            gpu_lower_instance_ = std::make_unique<PagedKVInstance>(std::move(*instance));
+            const auto &session = *admitted_gpu_serving_;
+            gpu_lower_tier_ = std::make_unique<GPUServingPooledTier>(*gpu_lower_instance_, session.pages, static_cast<int>(session.seats), session.seats + plan.idle_prefixes);
+            if (plan.terminal_rows) gpu_lower_tier_->cache().bindTerminalRows(vocabSize(), 0, plan.terminal_rows, DeviceId::cpu(), physical_memory_authority_);
+            if (session.state_bytes)
+                gpu_lower_tier_->bindRecurrent(session.state_bytes, {session.state_bytes, session.state_spans}, plan.recurrent_checkpoint_images, physical_memory_authority_);
+            gpu_lower_tier_->cache().bindTelemetry(pooled_ram_telemetry_, pooled_disk_telemetry_);
+            if (plan.disk) gpu_lower_tier_->cache().bindDisk(*plan.disk, prefixProducerIdentity() ? prefixProducerIdentity() ^ arithmetic : 0u, std::move(wakeup));
+            return true;
+        }
+        catch (const std::exception &refusal)
+        {
+            gpu_lower_tier_.reset();
+            gpu_lower_instance_.reset();
+            error = std::string("RAM and disk below the GPU could not be opened: ") + refusal.what();
+            return false;
+        }
     }
 
     void OrchestrationRunner::setServingTraceRecorder(std::shared_ptr<IServingTraceRecorder> recorder)

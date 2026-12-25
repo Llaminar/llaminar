@@ -223,6 +223,8 @@ public:
     bool reserve(std::size_t running);
     /** @brief Keep the prompt of a seat. What does not fit is not kept; nothing fails. */
     void retain(PrefixContent content, std::size_t slot);
+    /** @brief The same for pages that belong to no seat. If they have fewer rows than the prompt, its beginning is kept. */
+    void retain(PrefixContent content, std::shared_ptr<const PooledPages> pages);
 
     // ----- Movement -----
 

@@ -2540,6 +2540,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/serving/GPUServingCodecTables.cpp
     execution/serving/GPUServingGeometry.cpp
     execution/serving/GPUServingPages.cpp
+    execution/serving/GPUServingPooledTier.cpp # RAM and disk below a GPU serving session
     execution/serving/GPUServingSession.cpp
     execution/serving/CPUServingStateBank.cpp
     execution/serving/JoinedServingSeatState.cpp

@@ -55,6 +55,7 @@
 #include "OrchestrationRunnerInternal.h"
 #include "planning/ServingPoolAgreement.h"
 #include "execution/global/HostedPipelineActivationStorage.h"
+#include "execution/serving/GPUServingPooledTier.h" // Completes a type that the runner owns.
 #include "models/deepseek4/DeepSeekV4DSparkBlockPlan.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
 #include "collective/backends/CollectiveProviderPreload.h"
@@ -3139,27 +3140,33 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                     serving_geometry.page_tokens = servingPageTokens(serving_geometry.page_tokens, kept);
             if (const auto sparse = profile.sparseServingState())
                 serving_geometry.page_tokens = servingPageTokens(serving_geometry.page_tokens, {&sparse->index, 1});
+            // One engine-owned subdirectory per model artifact, codec and
+            // KV geometry: servers sharing the prefix directory never
+            // share (or retire) each other's extents.
+            const auto store_directory = [&](const std::string &parent, ActivationPrecision codec, int layers, std::string &identity_error) {
+                std::vector<std::filesystem::path> artifacts;
+                for (const auto &path : model_ctx_->artifactPaths())
+                    artifacts.emplace_back(path);
+                const auto identity = sha256FileSetIdentityHex(artifacts, &identity_error);
+                if (!identity)
+                {
+                    identity_error = "The disk tier of the KV pool cannot identify the loaded model artifact: " + identity_error;
+                    return std::string{};
+                }
+                identity_error.clear();
+                return (std::filesystem::path(parent) /
+                    packedCPUServingDiskSubdirectory(*identity, codec, layers, profile.n_kv_heads,
+                        profile.head_dim, serving_geometry.page_tokens,
+                        device_configs.front().mtp_enabled, plan_.rank, ranks, stages ? plan_.first_layer : 0)).string();
+            };
             if (std::string geometry_error;
                 selection.packed() && !serving_geometry.aligned(&geometry_error))
                 return setError("Packed CPU serving page geometry refused: " + geometry_error);
             if (selection.packed() && limits.diskEnabled())
             {
-                // One engine-owned subdirectory per model artifact, codec and
-                // KV geometry: servers sharing the prefix directory never
-                // share (or retire) each other's extents.
-                std::vector<std::filesystem::path> artifacts;
-                for (const auto &path : model_ctx_->artifactPaths())
-                    artifacts.emplace_back(path);
                 std::string identity_error;
-                const auto identity = sha256FileSetIdentityHex(artifacts, &identity_error);
-                if (!identity)
-                    return setError("Packed CPU KV disk tier cannot identify the loaded model artifact: " +
-                                    identity_error);
-                limits.disk_dir = (std::filesystem::path(limits.disk_dir) /
-                    packedCPUServingDiskSubdirectory(*identity, kv_storage,
-                        attention_layers, profile.n_kv_heads,
-                        profile.head_dim, serving_geometry.page_tokens,
-                        device_configs.front().mtp_enabled, plan_.rank, ranks, stages ? plan_.first_layer : 0)).string();
+                limits.disk_dir = store_directory(limits.disk_dir, kv_storage, attention_layers, identity_error);
+                if (!identity_error.empty()) return setError(identity_error);
             }
             if (selection.packed())
             {
@@ -3189,10 +3196,25 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                 {
                     if (std::string geometry_error; !serving_geometry.aligned(&geometry_error))
                         return setError("Serving on the GPU is refused: " + geometry_error);
-                    participant.gpu_serving_request = GPUServingRequest{std::max(1, plan_.runtime.batch_size), serving_geometry, kGPUServingWindowSteps, records_serving_logits_};
+                    participant.gpu_serving_request = GPUServingRequest{std::max(1, plan_.runtime.batch_size), serving_geometry, kGPUServingWindowSteps, {}, records_serving_logits_};
                     participant.batch_size = 1;
                     // As on the CPU: every measured prompt is computed.
                     if (config_.benchmark_mode) plan_.runtime.prefix_cache.enabled = participant.prefix_cache.enabled = false;
+                    if (prefix.enabled && prefix.storage_mode == PrefixCacheStorageMode::Disk)
+                        return setError("--prefix-cache-storage disk is not available for serving on a GPU yet: pages reach the disk through RAM; use tiered, ram or device");
+                    if (prefix.enabled && prefix.storage_mode != PrefixCacheStorageMode::Device)
+                    {
+                        if (const std::string refusal = packedCPUServingRamBudgetRefusal(prefix); !refusal.empty()) return setError(refusal);
+                        auto below = resolvePackedCPUServingLimits(prefix);
+                        if (below.diskEnabled())
+                        {
+                            std::string identity_error;
+                            below.disk_dir = store_directory(below.disk_dir, resolveKVCacheStoragePrecision(plan_.runtime.kv_cache_precision, false), attention_layers, identity_error);
+                            if (!identity_error.empty()) return setError(identity_error);
+                            below.disk_dir += ".cuda"; // Rows of a GPU have other bytes than those of a CPU.
+                        }
+                        participant.gpu_serving_request->lower_tier = std::move(below);
+                    }
                 }
                 else if (const std::string refusal = ringPrefixCacheStorageRefusal(prefix); !refusal.empty())
                     return setError(refusal);
@@ -3571,7 +3593,8 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
         admitted_packed_serving_kv_ = plan.packedCPUServingKV();
         admitted_packed_serving_shifted_kv_ = plan.packedCPUServingShiftedKV();
         admitted_gpu_serving_ = plan.gpuServing();
-        if (const auto &packed = admitted_packed_serving_kv_; packed && plan_.runtime.prefix_cache.enabled)
+        admitted_gpu_serving_lower_tier_ = plan.gpuServingLowerTier();
+        if (const auto &packed = admitted_packed_serving_kv_ ? admitted_packed_serving_kv_ : admitted_gpu_serving_lower_tier_; packed && plan_.runtime.prefix_cache.enabled)
         {
             // Retained prefixes share the pool with running requests, so the
             // whole pool is the capacity they can reach.

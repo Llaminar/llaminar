@@ -23,7 +23,7 @@ both through one interface (`IServingSession`).
 | # | Case | Path today |
 |---|---|---|
 | 1, 2 | `serve` on one CPU participant: every model. Every KV codec, MTP on or off, prefix cache on or off, image prompts | **New** |
-| 3 | `serve` on CUDA or ROCm | One CUDA GPU with the whole model, Qwen3.5-MoE without MTP: **New**, without images and without RAM and disk below the GPU. Otherwise old. Dense Qwen2, Qwen3 and Qwen3.5 have the code for the pool, but start on neither path while the kernel limit per layer stands: decode has 462 kernels for Qwen2.5-0.5B (224 allowed) and 558 for Qwen3.5-4B (288 allowed) |
+| 3 | `serve` on CUDA or ROCm | One CUDA GPU with the whole model, Qwen3.5-MoE without MTP: **New**, without images. Otherwise old. Dense Qwen2, Qwen3 and Qwen3.5 have the code for the pool, but start on neither path while the kernel limit per layer stands: decode has 462 kernels for Qwen2.5-0.5B (224 allowed) and 558 for Qwen3.5-4B (288 allowed) |
 | 4 | `serve` with more than one participant in a rank (TP, PP), or with an ExpertOverlay plan | Old |
 | 5 | `serve` with more than one MPI rank | CPU ranks: **New** for attention and hybrid models. Tensor parallelism with MTP and the disk tier, pipeline stages without them. Routed experts, models with their own state, several stages on one rank, a stage without attention layers: old. Image prompts: refused, also on the old path |
 | 6 | `oneshot`, single-shot and interactive chat | One CPU participant, the GPU of case 3, and the ranks of case 5: **New**. Elsewhere `SingleRequestSession` |
@@ -110,7 +110,7 @@ Rules for every step:
 | 2 | The pool correct on a real model, case 1 complete | Done but for the runs and gaps named in §1 |
 | 3 | Every CPU codec on the pool | Done, except the fixed arithmetic order below |
 | 4 | Hybrid, MTP and MoE state on the new system (CPU); case 2 | Done |
-| 5 | The pool on CUDA and ROCm | **In work.** One CUDA GPU serves several requests from the pool. Next: RAM and disk below it, then MTP and the remaining models. ROCm has the page layout and its proof |
+| 5 | The pool on CUDA and ROCm | **In work.** One CUDA GPU serves several requests from the pool, with RAM and disk below it. Next: MTP and the remaining models. ROCm has the page layout and its proof |
 | 6 | More than one participant, rank and host | Done for tensor parallelism and pipeline stages on CPU ranks; the rest is open |
 | 7 | `oneshot`, chat and `benchmark` on the session; response custody | Done where `serve` has a pool; the rest with steps 5 and 6 |
 | 8 | Cutover: §3 emptied, defaults switched | Not started |
@@ -245,6 +245,7 @@ On ARM64 the complete Unit suite (1,194) and the complete device-free preflight 
 pass at `20cb93f3e`. So do all 129 runs of real and generated CPU models, restart and
 pressure included. The server E2E suite gives 44, 44 and 43 of 44 checks, the last with
 the known `auto_sse`.
+The complete gate for milestone 4 of the GPU pool (`5f157a650`) is running there.
 
 **Kernels over pages** (`src/v2/kernels/cuda/paged`): append, decode in two kernels
 and prefill in one, for `fp32`, `fp16`, `bf16`, both forms of `q8_1`, `tq4` and `tq`.
@@ -272,31 +273,38 @@ sampled, half of them with a common start, give the same texts alone, repeated f
 prefix, with 2, 4 and 8 at once, and with 8 at once after a restart with nothing cached.
 Against the ring, four of five
 greedy answers of 64 tokens are equal and one differs after 200 characters: attention
-sums in another order (decision 53). The KLD against `fp32` is not measured yet. The same
+sums in another order (decision 53). The same
 prompts and rounds as the baseline above, in turn with it, `--parallel 8`:
 
 | Clients | Tokens/s, new prompts | Ring | Median time to first token | Ring | Tokens/s, repeated | Ring |
 |---|---|---|---|---|---|---|
-| 1 | 164 | 163 | 0.10 s | 0.15 s | 165 | 176 |
-| 2 | 239 | 167 | 0.16 s | 0.85 s | 241 | 180 |
-| 4 | 304 | 168 | 0.34 s | 2.36 s | 335 | 183 |
-| 8 | 417 | 169 | 0.59 s | 5.38 s | 415 | 183 |
+| 1 | 172 | 163 | 0.06 s | 0.15 s | 182 | 176 |
+| 2 | 244 | 167 | 0.12 s | 0.85 s | 223 | 180 |
+| 4 | 341 | 168 | 0.23 s | 2.36 s | 334 | 183 |
+| 8 | 418 | 169 | 0.38 s | 5.38 s | 420 | 183 |
 
-Time for a new prompt and one token, after this comparison, with one client. The router of a
-prompt piece computed eight tokens one after another in each block and took 0.55 ms per
-layer for any number of rows; it now takes 0.11 ms up to 82 rows and 0.29 ms for 512, with
-the same bytes. The ring had cached 64 and 192 tokens of its last two prompts:
+Qwen3.5-35B-A3B UD-IQ2_XXS, FP16 KV, prompts of about 33 tokens, answers of 128 tokens,
+two runs of each, with RAM and disk below the GPU.
 
-| Prompt tokens | Pool | Ring |
-|---|---|---|
-| 12 | 22 ms | 56 ms |
-| 41 | 62 ms | 65 ms |
-| 101 | 101 ms | 130 ms |
-| 231 | 126 ms | 158 ms |
-| 461 | 134 ms | 191 ms |
+**RAM and disk below the GPU, and suspension.** The same model, one client, time to the first
+text; "restart" is a new server that finds the prompt on disk:
 
-What a client sees, streamed, greedy, FP16 KV, no prompt reused, two runs of each server; for
-the ring the better one, with an empty disk cache. Median and worst time to the first text:
+| Prompt tokens | New | Repeated | After a restart | Repeated, GPU memory only |
+|---|---|---|---|---|
+| 21 | 46 ms | 13 ms | 21 ms | 41 ms |
+| 118 | 149 ms | 14 ms | 21 ms | 85 ms |
+| 468 | 276 ms | 15 ms | 23 ms | 36 ms |
+| 1,919 | 864 ms | 16 ms | 30 ms | 110 ms |
+
+Storing a new prompt costs 5 to 13 ms before its first text. With GPU memory for 135 pages, 16
+requests of 27 to 2,822 tokens, 8 at a time, give the texts that they give alone, with two
+suspensions. A generated Qwen3.5-MoE gives the same bytes of all logits under pressure, from RAM
+and from disk (`ContinuousBatchingCUDA`); a model of a few kernels does it for FP16, FP32,
+Q8_1 and TurboQuant pages, with recurrent state, and across a restart (`CUDAServingWindowDevice`).
+
+What a client saw at milestone 4, before windows ended with a prompt: streamed, greedy, FP16 KV,
+no prompt reused, two runs of each server; for the ring the better one, with an empty disk
+cache. Median and worst time to the first text:
 
 | Clients | Prompt tokens | Pool | Ring |
 |---|---|---|---|
@@ -319,12 +327,36 @@ State of the conditions from the review:
   model, new, reused, and after a restart.
 - A prompt is cut by the request only: replay tests of the step rules.
 - The memory of the session and an estimate for its graphs are part of the plan that is admitted
-  before the server is ready. The estimate is not compared with the driver yet.
+  before the server is ready. The estimate is an upper bound: for 1, 4, 8 and 16 requests the
+  plan has 484, 616, 792 and 1,144 MiB, and the driver takes 252, 304, 372 and 508 MiB. Startup
+  reports both, and warns if the driver takes more.
 - Startup: 0.85 s to capture all bodies for 8 requests and chunks of 512.
 
-One client with a repeated short prompt is still slower: these prompts are shorter than a
-page, and only full pages are reused so far. On this path MTP, images, and the RAM and disk
-tiers are missing; servers with `--mtp` and models without serving bodies keep the ring.
+On this path MTP and images are missing; servers with `--mtp` and models without serving bodies
+keep the ring.
+
+**KLD of the pool and the ring.** Qwen3.5-35B-A3B UD-IQ2_XXS, four texts of this repository
+(prose, code, documentation, mixed) with 592 to 3,821 tokens, then 48 forced tokens each: 196
+rows with all 248,320 logits, scored in FP64. The hybrid cache has no TurboQuant, and the ring
+does not start with `q8_1` (1,028 kernels).
+
+| Reference | Compared | KL after the prompt | Mean KL in decode | Largest | Top-1 equal | Top-5 overlap |
+|---|---|---|---|---|---|---|
+| Ring `fp32` | Ring `fp16` | 6.3e-3 | 2.5e-3 | 1.9e-2 | 96.9 % | 95.4 % |
+| Ring `fp32` | Pool `fp32` | 3.6e-3 | 2.9e-3 | 1.9e-2 | 99.0 % | 94.3 % |
+| Ring `fp32` | Pool `fp16` | 4.8e-3 | 2.7e-3 | 1.9e-2 | 98.5 % | 94.3 % |
+| Ring `fp32` | Pool `q8_1` | 9.2e-3 | 3.1e-3 | 2.8e-2 | 96.9 % | 94.5 % |
+| Pool `fp32` | Pool `fp16` | 4.4e-3 | 2.7e-3 | 2.7e-2 | 98.5 % | 94.7 % |
+| Pool `fp32` | Pool `q8_1` | 8.2e-3 | 3.3e-3 | 3.8e-2 | 98.0 % | 94.3 % |
+
+The new order of sums moves the logits as far as `fp16` does on the ring, and pairs across the
+two paths (2.7 to 3.1e-3) are hardly further apart than pairs inside one (2.5 and 2.7e-3). So
+the layout and the order of sums stay. An independent reference is missing: the model does not
+fit into 16 GB for the CPU path on this host. The Mac session will compute it with "CPU `fp32` of
+this engine"; `v2_serving_logit_panel` writes the rows, and `scripts/ci/serving_logit_panel.py`
+compares them. Its compact format has 1,024 logits of each row and loses 2 % of the KL. The
+PyTorch panel of the design stays open. Dense models and TurboQuant pages are not covered,
+because no dense model starts on this GPU.
 
 **The captured serving step** (agreed with the Mac session). One body
 is captured for each exact number of rows: decode for 1 to N requests, prefill for
@@ -349,10 +381,9 @@ with the code.
   classes of attention units multiply to about 82 graphs for 16 requests instead of 40;
   that is decided with a number from an AMD machine.
 
-**Complete suites on this host** (one RTX 3090, WSL2, x86 with AVX-512). All 1,191 Unit
-tests pass at `f04f70000`. The CUDA preflight ran on the same code before one change: the
-wait for the result of a serving window was rewritten afterwards, and its tests ran again. The CUDA preflight
-passes 672 of 858 tests; at `9a6b9af28` it was 576 of 843. No test that passed then fails now.
+**Complete suites on this host** (one RTX 3090, WSL2, x86 with AVX-512), with RAM and disk
+below the GPU: all 1,191 Unit tests pass. The CUDA preflight passes 674 of 860 tests; at
+`9a6b9af28` it was 576 of 843. No test that passed in an earlier run fails now.
 The other 186:
 
 | Tests | Reason |
@@ -361,7 +392,8 @@ The other 186:
 | 44 | They need a second GPU, by their own check or because they build `CUDA:1`. One of them is skipped because it copies between two GPUs. |
 | 1 | It needs `sm_90`. |
 | 4 | `CUDACountedCanonicalReturnReplay` and three `CanonicalRouteTicketAckRace_CUDA` tests pass with `CUDA_DEVICE_MAX_CONNECTIONS=32`. They run copies in 32 streams beside a stream that waits for the host. With the default number of hardware queues 2 or 3 of the copies wait behind it; a program without Llaminar shows the same. |
-| 6 | Not explained yet, and the same as at `9a6b9af28`: `GPURamPrefixArena_CUDA`, `MappedTransferProgressEpoch` and `CUDA_MoEOverlayPrefixRestoreArrivalBOM` reach their time limit; one case of `CUDAGraphCapture` finds that two waiting graphs hold up the copies of others; `CUDA_MoEArrivalNativeGraphPool` and `CachedGraphReplayExecution_CUDA` fail in the same check of a native graph pool. They will be compared with master before the work on RAM and disk is pushed. |
+| 5 | They fail in the same way on master (`884655e52`), built and run on this host: `GPURamPrefixArena_CUDA` and `MappedTransferProgressEpoch` reach their time limit, cases of `CUDAGraphCapture` find that waiting graphs hold up the copies of others, and `CUDA_MoEArrivalNativeGraphPool` and `CachedGraphReplayExecution_CUDA` fail in one check of a native graph pool. |
+| 1 | `CUDA_MoEOverlayPrefixRestoreArrivalBOM` ends with "Retained-parent ticket transaction failed" and then waits for a graph that never finishes. A graph of the GPU waits for an answer of the CPU there, as in `MappedTransferProgressEpoch`. That is ExpertOverlay, which the page pool does not use. On master the test ends earlier, because the GPU has no NUMA node there. |
 
 The planning tests among them pass since a GPU without a NUMA entry gets the only node of its
 host (`7253ee387`).
@@ -378,6 +410,15 @@ needs one line in the RCCL patches, which is not in the repository; with it
 Qwen2.5-0.5B stops there at startup: its prefill graph has 559 kernels, and the
 budget for 24 layers is 224. No server of this branch has answered a request on an
 AMD GPU yet.
+
+**ROCm preflight** on that laptop (`gfx1151`), without `HIPGraphBatchPublication`, 613 tests at
+`60c384076` and 706 at `20cb93f3e`: 650 passed, 615 were skipped (323 need a second GPU, 270 need
+`gfx906` or `gfx1100`), 52 failed and 2 reached their time limit. 41 of the failures counted only
+free RAM, which `65bddc10c` changes; they run again. 7 are `ROCmNativeQ8N320` tile tests that did
+not capture the cooperative kernel they ask for, 2 are the planning tests fixed in `5f157a650`,
+1 is `MoELiveArrivalGridStride`, and in `ROCmRouterHalfOperands` one word differs in its last
+bits. `ROCmRetainedPrefillCodebookReplay` and `NemoChonk_MegakernelReplay_ROCm` took too long.
+Master was not run for comparison.
 
 At `20cb93f3e` the same laptop compiles `llaminar2` and the native GEMM test for `gfx1151`
 without spills; the shipping architectures were not built there. The Q6_K fix

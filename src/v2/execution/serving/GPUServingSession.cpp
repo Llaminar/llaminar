@@ -30,8 +30,8 @@ ServingFinishReason reasonOf(Finish finish)
 }
 } // namespace
 
-GPUServingSession::GPUServingSession(IServingWindowDevice &device, int queue_capacity, std::uint32_t window_steps)
-    : device_(device), queue_capacity_(static_cast<std::size_t>(std::max(0, queue_capacity))), window_steps_(window_steps),
+GPUServingSession::GPUServingSession(IServingWindowDevice &device, int queue_capacity, std::uint32_t window_steps, IServingLowerTier *tier)
+    : device_(device), tier_(tier), queue_capacity_(static_cast<std::size_t>(std::max(0, queue_capacity))), window_steps_(window_steps),
       taken_(static_cast<std::size_t>(device.seats()), false)
 {
     if (taken_.empty() || !window_steps) throw std::invalid_argument("A GPU serving session needs a seat and a window of at least one step");
@@ -85,6 +85,8 @@ bool GPUServingSession::mayProgress(const Request &r) const
 {
     if (r.cancelled) return true;
     if (r.seat < 0) return std::ranges::find(taken_, false) != taken_.end();
+    // While it is away, windows can only help it when it asks for its rows or has something to produce.
+    if (r.opening || r.known.phase == Phase::Leaving || r.known.asks || (tier_ && !r.settled)) return true;
     return r.known.phase == Phase::Prompt || r.granted || !r.forced.empty() || r.known.mayProduce();
 }
 bool GPUServingSession::hasRunnableWork() const
@@ -94,7 +96,8 @@ bool GPUServingSession::hasRunnableWork() const
 ServingBatchOccupancy GPUServingSession::occupancy() const
 {
     const int running = static_cast<int>(std::ranges::count(taken_, true));
-    return {.resident = running, .queued = static_cast<int>(requests_.size()) - running};
+    return {.resident = running, .queued = static_cast<int>(requests_.size()) - running,
+        .suspended = static_cast<int>(std::ranges::count_if(requests_, [](const Request &r) { return r.known.suspended(); })), .suspensions = suspensions_};
 }
 
 ServingBatchEvent GPUServingSession::eventOf(const Request &r) const
@@ -111,7 +114,7 @@ ServingBatchEvent GPUServingSession::eventOf(const Request &r) const
         event.cached_prompt_tokens = cached;
         event.prefix_matched_blocks = cached / device_.pageTokens();
         event.pooled_hit = true;
-        event.pooled_source_tier = "device";
+        event.pooled_source_tier = r.found.rows && r.known.cached_tokens >= r.found.rows ? r.found.source : "device";
     }
     return event;
 }
@@ -126,39 +129,156 @@ void GPUServingSession::admit(std::vector<ServingBatchEvent> &events)
         if (r.seat >= 0) { ++it; continue; }
         const int seat = static_cast<int>(free - taken_.begin());
         std::string error;
-        if (!device_.prepareSeat(seat, r.request, error))
+        r.seat = seat;
+        *free = true;
+        if (tier_ && !open(r, tier_->open(seat, r.request, r.found, error), error) && r.opening) { ++it; continue; }
+        if (!error.empty() || !enter(r, error))
         {
+            taken_[seat] = false;
+            if (tier_) tier_->close(seat);
+            r.seat = -1;
             events.push_back(eventOf(r));
             events.back().finish = ServingFinishReason::Error;
             events.back().error = std::move(error);
             it = requests_.erase(it);
             continue;
         }
-        r.seat = seat;
+        events.push_back(eventOf(r));
+        ++it;
+    }
+}
+
+bool GPUServingSession::open(Request &r, IServingLowerTier::Opening state, std::string &error)
+{
+    r.opening = state == IServingLowerTier::Opening::Waiting;
+    if (state == IServingLowerTier::Opening::Refused && error.empty()) error = "a stored prompt cannot be read";
+    return state == IServingLowerTier::Opening::Ready;
+}
+
+bool GPUServingSession::enter(Request &r, std::string &error)
+{
+        if (!device_.prepareSeat(r.seat, r.request, error)) return false;
         r.started_at = std::chrono::steady_clock::now();
-        *free = true;
         Command c{};
         c.kind = Command::Kind::Admit;
-        c.seat = static_cast<std::uint32_t>(seat);
+        c.seat = static_cast<std::uint32_t>(r.seat);
         c.id = c.request.id = r.incarnation;
         c.request.order = ++last_order_;
         c.request.prompt_tokens = static_cast<std::uint32_t>(r.request.prompt.size());
         c.request.max_output = static_cast<std::uint32_t>(r.request.max_new_tokens);
-        c.request.permitted = r.request.paced ? r.granted : ~0u;
-        r.granted = 0;
+        // With a lower tier the first output waits until the end of the prompt is stored, see exchange().
+        c.request.permitted = tier_ ? 0u : r.request.paced ? r.granted : ~0u;
+        if (!tier_) r.granted = 0;
         c.request.stop_count = static_cast<std::uint32_t>(r.request.stop_tokens.size());
         std::ranges::copy(r.request.stop_tokens, c.request.stop);
         const auto &sampling = r.request.sampling;
         c.request.finds_repeats = sampling.dry_multiplier != 0.0f && sampling.dry_base >= 1.0f && sampling.dry_penalty_last_n != 0;
         c.request.counts_outputs = sampling.has_penalties();
+        c.request.loadable = r.found.rows;
+        r.copied = r.found.rows;
+        r.whole = r.found.whole;
+        r.settled = false;
         commands_.push_back(c);
         // What the device will hold after it applied the command.
         r.known = c.request;
         r.known.phase = Phase::Prompt;
         r.known.tokens = r.known.forced_until = c.request.prompt_tokens;
-        events.push_back(eventOf(r));
-        ++it;
+        return true;
+}
+
+void GPUServingSession::copyDown(Request &r, std::uint32_t end)
+{
+    const std::uint32_t page = static_cast<std::uint32_t>(device_.pageTokens());
+    if (tier_->rows(r.seat) >= end) return;
+    std::string error;
+    // A page that the slot has in part comes again as a whole.
+    for (std::uint32_t first = tier_->rows(r.seat) / page * page; first < end;)
+    {
+        const std::uint32_t rows = std::min<std::uint32_t>(end - first, static_cast<std::uint32_t>(device_.staging().capacity()) * page);
+        const auto *from = device_.collect(r.seat, first / page, rows, ServingStateSource::None, false, error);
+        if (!from || !tier_->write(r.seat, first, rows, *from, error)) throw std::runtime_error(error);
+        first += rows;
     }
+}
+
+void GPUServingSession::copyPrompt(Request &r)
+{
+    const std::uint32_t page = static_cast<std::uint32_t>(device_.pageTokens()), prompt = r.known.prompt_tokens, whole = (prompt - 1u) / page * page;
+    const bool recurrent = !device_.staging().image.empty();
+    std::string error;
+    const auto collect = [&](ServingStateSource state, bool logits) {
+        const auto *from = device_.collect(r.seat, 0u, 0u, state, logits, error);
+        if (!from) throw std::runtime_error(error);
+        return from;
+    };
+    // The next turn of a conversation often starts at the last full page, so that state is worth its own copy.
+    if (recurrent && whole && tier_->rows(r.seat) < whole)
+    {
+        copyDown(r, whole);
+        const auto *saved = collect(ServingStateSource::Checkpoint, false);
+        if (saved->image_tokens == whole) tier_->writeState(r.seat, saved->image);
+    }
+    // The state and the logits behind the whole prompt are there only until the request goes on.
+    if (r.known.outputs() == 0u)
+    {
+        copyDown(r, prompt);
+        const auto *now = collect(recurrent ? ServingStateSource::Seat : ServingStateSource::None, true);
+        if (recurrent) tier_->writeState(r.seat, now->image);
+        tier_->writeLogits(r.seat, now->logits);
+    }
+    else if (!recurrent) copyDown(r, prompt);
+}
+
+void GPUServingSession::exchange()
+{
+    Request *asks = nullptr;
+    for (auto &r : requests_)
+    {
+        if (r.seat < 0 || r.opening || r.cancelled) continue;
+        const auto &seat = r.known;
+        if (!r.settled && (seat.phase == Phase::Ready || seat.phase == Phase::Decode))
+        {
+            if (!r.whole) copyPrompt(r);
+            tier_->publish(r.seat);
+            r.settled = r.settles_now = true;
+        }
+        if (seat.phase == Phase::Leaving)
+        {
+            std::string error;
+            const bool first = seat.copied == seat.away_rows;
+            copyDown(r, seat.away_rows);
+            // While it still waits for a part of its prompt, its state is only that of the seat before; the right one comes with the rest.
+            if (first && !device_.staging().image.empty() && seat.away_rows >= seat.loadable)
+            {
+                const auto *from = device_.collect(r.seat, 0u, 0u, ServingStateSource::Seat, false, error);
+                if (!from) throw std::runtime_error(error);
+                tier_->writeState(r.seat, from->image);
+            }
+            Command c{};
+            c.kind = Command::Kind::Leave;
+            c.seat = static_cast<std::uint32_t>(r.seat);
+            c.id = r.incarnation;
+            commands_.push_back(c); // The slot has all rows, from the first on.
+            suspensions_ += first;
+        }
+        // The staging memory exists once. An older request may take it from a younger one.
+        if ((seat.asks || seat.staged_rows) && (!asks || seat.order < asks->known.order)) asks = &r;
+    }
+    if (!asks || !asks->known.asks) return;
+    const auto &seat = asks->known;
+    const bool away = seat.phase == Phase::Away;
+    const std::uint32_t first = seat.asks - 1u, end = away ? seat.away_rows : seat.loadable;
+    const std::uint32_t rows = std::min<std::uint32_t>(end - first, static_cast<std::uint32_t>(device_.staging().capacity() * device_.pageTokens()));
+    const bool last = first + rows == end, image = last && !device_.staging().image.empty(), logits = last && !away && end == seat.prompt_tokens;
+    std::string error;
+    if (!tier_->read(asks->seat, first, rows, device_.staging(), image, logits, error) || !device_.stage(rows, image, logits, error)) throw std::runtime_error(error);
+    Command c{};
+    c.kind = Command::Kind::Stage;
+    c.seat = static_cast<std::uint32_t>(asks->seat);
+    c.id = asks->incarnation;
+    c.from = first;
+    c.outputs = rows;
+    commands_.push_back(c);
 }
 
 void GPUServingSession::command(Request &r)
@@ -172,6 +292,8 @@ void GPUServingSession::command(Request &r)
         commands_.push_back(c);
         return;
     }
+    if (tier_ && !r.settled) return;
+    if (r.settles_now && !r.request.paced) r.granted = ~0u;
     if (!r.forced.empty())
     {
         // Behind what is already there. The request ends when its token list is full, so later ones have no meaning.
@@ -183,18 +305,21 @@ void GPUServingSession::command(Request &r)
             std::string error;
             if (!device_.writeTokens(r.seat, first, tokens, error)) throw std::runtime_error(error);
             c.kind = Command::Kind::Force;
+            releases_first_ |= r.known.phase == Phase::Ready;
             c.outputs = first + static_cast<std::uint32_t>(tokens.size());
             commands_.push_back(c);
         }
     }
-    if (r.granted && r.request.paced)
+    if (r.granted && (r.request.paced || r.settles_now))
     {
         // After a forced token: a first output that waits must not take its place.
         c.kind = Command::Kind::Permit;
+        releases_first_ |= r.known.phase == Phase::Ready;
         c.outputs = r.granted;
         commands_.push_back(c);
     }
     r.granted = 0;
+    r.settles_now = false;
 }
 
 void GPUServingSession::fail(std::string why, std::vector<ServingBatchEvent> &events)
@@ -215,7 +340,12 @@ std::vector<ServingBatchEvent> GPUServingSession::step()
     std::vector<ServingBatchEvent> events;
     for (auto it = requests_.begin(); it != requests_.end();)
     {
-        if (!it->cancelled || it->seat >= 0) { ++it; continue; }
+        if (!it->cancelled || (it->seat >= 0 && !it->opening)) { ++it; continue; }
+        if (it->opening)
+        {
+            tier_->close(it->seat);
+            taken_[it->seat] = false;
+        }
         events.push_back(eventOf(*it));
         events.back().finish = ServingFinishReason::Cancelled;
         it = requests_.erase(it);
@@ -223,14 +353,37 @@ std::vector<ServingBatchEvent> GPUServingSession::step()
     if (!failure_.empty() || requests_.empty()) return events;
     try
     {
+        if (tier_)
+        {
+            tier_->poll();
+            // Alone in the session, a request that waits for the disk has nothing better to do.
+            if (std::ranges::none_of(requests_, [this](const Request &r) { return !r.opening && mayProgress(r); })) tier_->wait();
+            for (auto it = requests_.begin(); it != requests_.end();)
+            {
+                Request &r = *it;
+                if (!r.opening) { ++it; continue; }
+                std::string error;
+                if (!open(r, tier_->resume(r.seat, r.found, error), error) && r.opening) { ++it; continue; }
+                const bool entered = error.empty() && enter(r, error);
+                events.push_back(eventOf(r));
+                if (entered) { ++it; continue; }
+                events.back().finish = ServingFinishReason::Error;
+                events.back().error = std::move(error);
+                tier_->close(r.seat);
+                taken_[r.seat] = false;
+                it = requests_.erase(it);
+            }
+        }
         const std::size_t before = events.size();
         admit(events);
         // Clients learn that their request has started before its prompt runs, which can take long.
         if (events.size() != before || !hasRunnableWork()) return events;
-        for (auto &r : requests_) if (r.seat >= 0) command(r);
+        if (tier_) exchange();
+        for (auto &r : requests_) if (r.seat >= 0 && !r.opening) command(r);
         ServingWindowResult result;
         std::string error;
-        const bool ran = device_.run(commands_, window_steps_, result, error);
+        // A first output that has just been released reaches its client after one step, not after a whole window.
+        const bool ran = device_.run(commands_, std::exchange(releases_first_, false) ? 1u : window_steps_, result, error);
         commands_.clear();
         if (!ran || result.seats.size() != taken_.size() || result.outputs.size() != taken_.size())
         {
@@ -240,7 +393,7 @@ std::vector<ServingBatchEvent> GPUServingSession::step()
         for (auto it = requests_.begin(); it != requests_.end();)
         {
             Request &r = *it;
-            if (r.seat < 0) { ++it; continue; }
+            if (r.seat < 0 || r.opening) { ++it; continue; }
             const auto &seat = result.seats[r.seat];
             auto &outputs = result.outputs[r.seat];
             if (seat.id != r.incarnation || seat.outputs() != r.known.outputs() + outputs.size())
@@ -251,7 +404,7 @@ std::vector<ServingBatchEvent> GPUServingSession::step()
             const bool changed = seat.phase != r.known.phase || !outputs.empty();
             r.known = seat;
             // A request that was cancelled in its prompt has never been ready.
-            if (!r.prompt_ready_at && (seat.phase == Phase::Ready || seat.phase == Phase::Decode || seat.outputs()))
+            if (!r.prompt_ready_at && (seat.phase == Phase::Ready || seat.phase == Phase::Decode || seat.outputs() || (seat.suspended() && seat.resumes != Phase::Prompt)))
                 r.prompt_ready_at = std::chrono::steady_clock::now();
             if (changed)
             {
@@ -269,6 +422,7 @@ std::vector<ServingBatchEvent> GPUServingSession::step()
             c.id = r.incarnation;
             commands_.push_back(c); // Before any admission into this seat.
             taken_[r.seat] = false;
+            if (tier_) tier_->close(r.seat);
             it = requests_.erase(it);
         }
     }

@@ -26,7 +26,11 @@ inline constexpr std::uint32_t kMaxSeats = 64, kMaxStopTokens = 16;
 inline constexpr std::uint32_t kClosed = 0xffffffffu; ///< More than any growth.
 
 /** Ready: the prompt is computed and the first output drawn, but the request may not produce it yet. */
-enum class Phase : std::uint32_t { Empty = 0, Prompt, Ready, Decode, Finished };
+/**
+ * Leaving: an older request needs its last pages; it stands still until the host has copied them. Away: they are gone, and
+ * with them its recurrent state; it keeps its other pages, its tokens and its settings.
+ */
+enum class Phase : std::uint32_t { Empty = 0, Prompt, Ready, Decode, Finished, Leaving, Away };
 enum class Finish : std::uint32_t { None = 0, Stop, Length, Cancelled };
 
 /** @brief One request in its seat. Everything above @c phase is fixed at admission. */
@@ -49,11 +53,24 @@ struct Seat
     std::uint32_t cached_tokens;  ///< Tokens of the prompt that came from the prefix index.
     std::uint32_t kept_entry;     ///< Index entry of the last page of the prompt that is kept, see kept_pages.
     std::uint32_t kept_pages;     ///< Pages of the prompt that are in the index.
+    /**
+     * Rows of the prompt that a lower tier of the host has, fixed at admission. The seat never computes them: what the
+     * pool lacks is staged by the host and copied. All rows of the prompt mean that its last logits are there as well.
+     */
+    std::uint32_t loadable;
+    std::uint32_t asks;           ///< One more than the first row that the host shall stage, or zero.
+    Phase resumes;                ///< Leaving and Away: the phase it goes on with.
+    std::uint32_t away_rows;      ///< Leaving and Away: its rows when it stopped.
+    std::uint32_t stays;          ///< Leaving and Away: whole pages that it keeps.
+    std::uint32_t copied;         ///< Leaving and Away: the host has its rows from here on. While that is away_rows, it has no recurrent state either.
+    std::uint32_t staged_rows;    ///< Rows in the staging memory, from the first row that the pool lacks.
 
     SERVING_PAGE_RULE std::uint32_t outputs() const { return tokens - prompt_tokens; }
     SERVING_PAGE_RULE bool mayProduce() const { return outputs() < permitted || tokens < forced_until; }
-    /** @return Whether the request runs and can hold pages. */
+    /** @return Whether the request runs and can take pages. */
     SERVING_PAGE_RULE bool runs() const { return phase == Phase::Prompt || phase == Phase::Ready || phase == Phase::Decode; }
+    SERVING_PAGE_RULE bool suspended() const { return phase == Phase::Leaving || phase == Phase::Away; }
+    SERVING_PAGE_RULE bool lives() const { return runs() || suspended(); }
 };
 
 /** @brief A forward over rows consecutive tokens of one seat, from @c position on. */
@@ -69,6 +86,7 @@ struct Step
     std::uint32_t copies;                   ///< Page copies that run before any append.
     serving_pages::PageCopy copy[kMaxSeats + 1];
     std::uint32_t held;                     ///< Requests that had work but no free pages.
+    std::uint32_t loads;                    ///< The chunk is copied from the staging memory; it is one piece.
     std::uint32_t restore, save;            ///< Checkpoint slot + 1 to copy to the prompt's seat before its first piece, and from it after the last.
     SERVING_PAGE_RULE bool works() const { return decode_rows || prompt.rows; }
 };
@@ -82,6 +100,10 @@ struct State
     std::int32_t *penalty_history;          ///< seats x vocabulary, as sampling_math::TokenPenaltyHistory.
     std::uint32_t vocabulary;
     serving_pages::PrefixIndex prefixes;    ///< Without buckets nothing is reused.
+    std::uint32_t away_pages;               ///< Pages of suspended requests that the lower tier can always take. Zero: nobody is suspended.
+    std::uint32_t needy;                    ///< One more than the oldest seat that found too few pages in a step, or zero.
+    std::uint32_t needy_frames;             ///< What it needed.
+    std::uint32_t staging_rows;             ///< Rows that the host can stage at once; zero without a lower tier.
     const std::uint64_t *page_keys;         ///< seats x pages of a request: the chained key of each full page of its prompt.
 };
 
@@ -146,7 +168,7 @@ SERVING_PAGE_RULE bool completes(State &s, std::uint32_t seat, std::uint32_t fra
     std::uint32_t available = usable - frames, all = 0u, open = 0u;
     std::uint32_t growth[kMaxSeats], release[kMaxSeats];
     const auto holds = [&](std::uint32_t i) {
-        return s.seats[i].runs() && (i == seat || s.pages.rows[i]);
+        return s.seats[i].lives() && (i == seat || s.pages.rows[i]);
     };
     for (std::uint32_t i = 0; i < s.seat_count; ++i)
     {
@@ -182,6 +204,8 @@ SERVING_PAGE_RULE bool admit(State &s, std::uint32_t seat, const Seat &request)
     to.phase = Phase::Prompt;
     to.finish = Finish::None;
     to.tokens = to.forced_until = request.prompt_tokens;
+    if (to.loadable > request.prompt_tokens || !s.staging_rows) to.loadable = 0u;
+    to.asks = to.staged_rows = 0u;
     return true;
 }
 SERVING_PAGE_RULE void finish(State &s, std::uint32_t seat, Finish why)
@@ -193,7 +217,7 @@ SERVING_PAGE_RULE void finish(State &s, std::uint32_t seat, Finish why)
 SERVING_PAGE_RULE bool cancel(State &s, std::uint32_t seat, std::uint64_t id)
 {
     Seat &to = s.seats[seat];
-    if (to.id != id || !to.runs()) return false;
+    if (to.id != id || !to.lives()) return false;
     finish(s, seat, Finish::Cancelled);
     return true;
 }
@@ -202,6 +226,25 @@ SERVING_PAGE_RULE bool release(State &s, std::uint32_t seat, std::uint64_t id)
 {
     if (s.seats[seat].phase != Phase::Finished || s.seats[seat].id != id) return false;
     s.seats[seat] = Seat{};
+    return true;
+}
+
+/** @return Whether staged rows that end at @p end are the last ones, so that recurrent state comes with them. */
+SERVING_PAGE_RULE bool loadEnds(const State &s, std::uint32_t seat, std::uint32_t end)
+{
+    const Seat &to = s.seats[seat];
+    return end == (to.phase == Phase::Away ? to.away_rows : to.loadable);
+}
+/** @brief Give up the pages of a request after the host has copied its rows. @param from It has all of them from here on. @return False for a request that does not leave. */
+SERVING_PAGE_RULE bool leave(State &s, std::uint32_t seat, std::uint64_t id, std::uint32_t from)
+{
+    Seat &to = s.seats[seat];
+    if (to.id != id || to.phase != Phase::Leaving || from > to.stays * s.pages.page_rows) return false;
+    // A request holds all pages before those of it that the index has, so the index entries go back with the pages.
+    for (; to.kept_pages > to.stays; --to.kept_pages) to.kept_entry = s.prefixes.page[to.kept_entry - 1u].parent;
+    if (to.stays * s.pages.page_rows < s.pages.rows[seat]) serving_pages::truncate(s.pages, seat, to.stays * s.pages.page_rows);
+    if (from < to.copied) to.copied = from;
+    to.phase = Phase::Away;
     return true;
 }
 
@@ -222,12 +265,75 @@ struct InOrder
     }
 };
 
+/** @return The oldest or the youngest seat for which @p counts, or seat_count. */
+template <class Counts> SERVING_PAGE_RULE std::uint32_t seatByAge(const State &s, bool oldest, Counts counts)
+{
+    std::uint32_t found = s.seat_count;
+    for (std::uint32_t i = 0; i < s.seat_count; ++i)
+        if (counts(i) && (found == s.seat_count || (s.seats[i].order < s.seats[found].order) == oldest)) found = i;
+    return found;
+}
+/** @return Whether @p seat is the oldest request that lives. */
+SERVING_PAGE_RULE bool isOldest(const State &s, std::uint32_t seat)
+{
+    return seatByAge(s, true, [&](std::uint32_t i) { return s.seats[i].lives(); }) == seat;
+}
+/**
+ * @brief Whether the oldest request can finish by suspending all others, if @p seat takes @p frames now.
+ *
+ * Then the next one is the oldest, so all finish. The lower tier has to have room for the pages of all but the oldest.
+ */
+SERVING_PAGE_RULE bool suspendable(const State &s, std::uint32_t seat, std::uint32_t frames)
+{
+    std::uint32_t pages = 0u;
+    for (std::uint32_t i = 0; i < s.seat_count; ++i)
+    {
+        if (!s.seats[i].lives() || isOldest(s, i)) continue;
+        const std::uint32_t rows = s.seats[i].suspended() && s.seats[i].away_rows > s.pages.rows[i] ? s.seats[i].away_rows : s.pages.rows[i];
+        pages += serving_pages::pagesFor(s.pages, rows) + (i == seat && !s.seats[i].suspended() ? frames : 0u);
+    }
+    return pages <= s.away_pages;
+}
+/** @brief Let the youngest request that is younger than @p seat give up its last pages, until @p frames more are usable. */
+SERVING_PAGE_RULE void suspendForOlder(State &s, std::uint32_t seat, std::uint32_t frames)
+{
+    for (std::uint32_t i = 0; i < s.seat_count; ++i)
+        if (s.seats[i].phase == Phase::Leaving) return; // Its pages are on their way already.
+    const std::uint32_t youngest = seatByAge(s, false, [&](std::uint32_t i) {
+        return s.seats[i].order > s.seats[seat].order && s.seats[i].lives() && s.pages.rows[i]; });
+    if (youngest == s.seat_count) return;
+    Seat &to = s.seats[youngest];
+    const std::uint32_t rows = s.pages.rows[youngest];
+    std::uint32_t page = serving_pages::pagesFor(s.pages, rows);
+    for (std::uint32_t freed = 0u; page && freed < frames;)
+    {
+        const auto &frame = s.pages.frames[serving_pages::entryOf(s.pages, youngest, --page).index()];
+        freed += frame.holders == 1u + frame.kept && !frame.readers;
+    }
+    to.asks = to.staged_rows = 0u; // What the host may have staged comes too late.
+    if (to.phase != Phase::Away)
+    {
+        to.resumes = to.phase;
+        to.away_rows = to.copied = rows;
+    }
+    to.stays = page;
+    to.phase = Phase::Leaving;
+    // One that was about to return may still have a copy of all it gives up.
+    if (to.copied <= page * s.pages.page_rows) (void)leave(s, youngest, to.id, to.copied);
+}
 /** @brief Take the pages for @p rows more rows of a request, or count it as held. */
 SERVING_PAGE_RULE bool takePages(State &s, Step &step, std::uint32_t seat, std::uint32_t rows)
 {
     const auto need = serving_pages::appendNeed(s.pages, seat, rows);
     serving_pages::PageCopy copy;
-    if ((need.frames && (!completes(s, seat, need.frames) || !serving_pages::reclaim(s.pages, s.prefixes, need.frames))) ||
+    const std::uint32_t usable = s.pages.free_count + s.pages.idle;
+    const bool safe = !need.frames || completes(s, seat, need.frames) || suspendable(s, seat, need.frames);
+    if (need.frames > usable && suspendable(s, seat, need.frames) && (!s.needy || s.seats[seat].order < s.seats[s.needy - 1u].order))
+    {
+        s.needy = seat + 1u;
+        s.needy_frames = need.frames;
+    }
+    if ((need.frames && (!safe || need.frames > usable || !serving_pages::reclaim(s.pages, s.prefixes, need.frames))) ||
         !serving_pages::grantAppend(s.pages, seat, rows, copy))
     {
         ++step.held;
@@ -319,11 +425,49 @@ SERVING_PAGE_RULE void keepPrefix(State &s, std::uint32_t seat)
     }
 }
 
+/**
+ * @brief Bring back a suspended request when its rows and one more page for each running request fit, or when it is the oldest.
+ * @return Whether the step copies its rows.
+ */
+SERVING_PAGE_RULE bool planReturn(State &s, Step &step, std::uint32_t seat)
+{
+    Seat &to = s.seats[seat];
+    if (to.staged_rows)
+    {
+        if (!takePages(s, step, seat, to.staged_rows)) return false;
+        step.prompt = {seat, s.pages.rows[seat], to.staged_rows};
+        step.loads = 1u;
+        return true;
+    }
+    std::uint32_t running = 0u;
+    for (std::uint32_t i = 0; i < s.seat_count; ++i) running += s.seats[i].runs() && s.pages.rows[i];
+    const std::uint32_t missing = serving_pages::pagesFor(s.pages, to.away_rows) - serving_pages::pagesFor(s.pages, s.pages.rows[seat]);
+    if (missing + running > s.pages.free_count + s.pages.idle && !isOldest(s, seat)) return false;
+    // Pages of its prompt may still be in the index, or be there again. Not earlier: a request that cannot return yet must not take any.
+    for (std::uint32_t entry; s.prefixes.buckets && to.kept_pages * s.pages.page_rows == s.pages.rows[seat] && (to.kept_pages + 1u) * s.pages.page_rows <= to.prompt_tokens &&
+             (to.kept_pages + 1u) * s.pages.page_rows < to.away_rows && // Its state comes with a row at least.
+             (entry = serving_pages::findPage(s.pages, s.prefixes, to.domain, to.kept_entry, pageKeyOf(s, seat, to.kept_pages), &tokenAt(s, seat, to.kept_pages * s.pages.page_rows))) &&
+             serving_pages::attachPage(s.pages, s.prefixes, seat, entry);)
+    {
+        to.kept_entry = entry;
+        ++to.kept_pages;
+    }
+    to.asks = s.pages.rows[seat] + 1u;
+    return false;
+}
+
 /** @brief Choose the work of a step and take its pages. */
 SERVING_PAGE_RULE void plan(State &s, Step &step)
 {
-    step.decode_rows = step.copies = step.held = step.prompt_ends = step.restore = step.save = 0u;
+    step.decode_rows = step.copies = step.held = step.prompt_ends = step.loads = step.restore = step.save = 0u;
     step.prompt = {0u, 0u, 0u};
+    // Now, because a request that is part of a step cannot leave in it.
+    if (s.needy)
+    {
+        const std::uint32_t usable = s.pages.free_count + s.pages.idle, seat = s.needy - 1u;
+        if (s.seats[seat].lives() && s.needy_frames > usable) suspendForOlder(s, seat, s.needy_frames - usable);
+        s.needy = 0u;
+    }
     InOrder running;
     for (std::uint32_t seat; (seat = running.next(s, Phase::Decode)) != s.seat_count;)
     {
@@ -331,12 +475,27 @@ SERVING_PAGE_RULE void plan(State &s, Step &step)
         step.decode_seat[step.decode_rows] = seat;
         step.decode_position[step.decode_rows++] = s.pages.rows[seat];
     }
+    // The oldest suspended request returns before a newer one starts.
+    const std::uint32_t away = seatByAge(s, true, [&](std::uint32_t i) { return s.seats[i].phase == Phase::Away; });
+    if (away != s.seat_count && planReturn(s, step, away)) return;
     InOrder prompts;
     for (std::uint32_t seat; (seat = prompts.next(s, Phase::Prompt)) != s.seat_count;)
     {
         const bool starts = !s.pages.rows[seat];
+        if (starts && away != s.seat_count && s.seats[away].order < s.seats[seat].order) return;
         const std::uint32_t restore = starts ? attachPrefix(s, seat) : 0u;
-        const std::uint32_t done = s.pages.rows[seat], left = s.seats[seat].prompt_tokens - done;
+        Seat &to = s.seats[seat];
+        const std::uint32_t done = s.pages.rows[seat], left = to.prompt_tokens - done;
+        if (done < to.loadable)
+        {
+            // The pages that it has attached stay with it while it waits.
+            if (!to.staged_rows) { to.asks = done + 1u; return; }
+            if (!takePages(s, step, seat, to.staged_rows)) return;
+            step.prompt = {seat, done, to.staged_rows};
+            step.loads = 1u;
+            step.prompt_ends = to.staged_rows == left;
+            return;
+        }
         // A chunk ends where the state is saved.
         const std::uint32_t save = nextCheckpoint(s, seat, done), room = save ? save - done : left;
         const std::uint32_t rows = room < s.most_chunk_rows ? room : s.most_chunk_rows;
@@ -386,7 +545,7 @@ SERVING_PAGE_RULE void produceDrawn(State &s, std::uint32_t seat)
 SERVING_PAGE_RULE bool permit(State &s, std::uint32_t seat, std::uint64_t id, std::uint32_t outputs)
 {
     Seat &to = s.seats[seat];
-    if (to.id != id || !to.runs()) return false;
+    if (to.id != id || !to.lives()) return false;
     to.permitted = to.permitted + outputs < to.permitted ? ~0u : to.permitted + outputs;
     produceDrawn(s, seat);
     return true;
@@ -395,12 +554,45 @@ SERVING_PAGE_RULE bool permit(State &s, std::uint32_t seat, std::uint64_t id, st
 SERVING_PAGE_RULE bool force(State &s, std::uint32_t seat, std::uint64_t id, std::uint32_t until)
 {
     Seat &to = s.seats[seat];
-    if (to.id != id || !to.runs() || until <= to.tokens || until > tokenStride(s.context)) return false;
+    if (to.id != id || !to.lives() || until <= to.tokens || until > tokenStride(s.context)) return false;
     to.forced_until = until;
     produceDrawn(s, seat);
     return true;
 }
 
+/**
+ * @brief Take note of rows that the host has put into the staging memory because the seat asked for them.
+ *
+ * That memory exists once. Rows of another request that were in it are lost, and that request asks again. The host only
+ * does this for an older request, so the oldest one always gets its rows.
+ * @param rows Zero if the host has lost them. Then the request starts again and computes its prompt.
+ */
+SERVING_PAGE_RULE bool stage(State &s, std::uint32_t seat, std::uint64_t id, std::uint32_t from, std::uint32_t rows)
+{
+    Seat &to = s.seats[seat];
+    for (std::uint32_t i = 0; i < s.seat_count; ++i) s.seats[i].staged_rows = 0u; // Overwritten, whatever becomes of this command.
+    if (to.id != id || !to.asks || to.asks != from + 1u || rows > s.staging_rows) return false;
+    if (to.phase == Phase::Away)
+    {
+        // The only copy of its pages is with the host. If that one is lost, so is the request.
+        if (!rows || rows > to.away_rows - from) return false;
+        to.asks = 0u;
+        to.staged_rows = rows;
+        return true;
+    }
+    if (to.phase != Phase::Prompt || rows > to.loadable - from) return false;
+    to.asks = 0u;
+    to.staged_rows = rows;
+    if (rows) return true;
+    to.loadable = 0u;
+    detachPrefix(s, seat);
+    return true;
+}
+
+SERVING_PAGE_RULE void finishDecodes(State &s, const Step &step, const std::int32_t *decoded)
+{
+    for (std::uint32_t i = 0; i < step.decode_rows; ++i) addOutput(s, step.decode_seat[i], decoded[i]);
+}
 /**
  * @brief Make the rows of a step visible and add its outputs.
  * @param decoded One token for each decode row.
@@ -415,24 +607,37 @@ SERVING_PAGE_RULE void commit(State &s, Step &step, const std::int32_t *decoded,
         serving_pages::commitAppend(s.pages, step.prompt.seat, step.prompt.rows, step.copy[step.decode_rows]);
         const std::uint32_t seat = step.prompt.seat;
         keepPrefix(s, seat);
-        const Seat &to = s.seats[seat];
+        Seat &to = s.seats[seat];
         const std::uint32_t rows = s.pages.rows[seat];
-        if (nextCheckpoint(s, seat, rows - 1u) == rows && to.kept_pages * s.pages.page_rows == rows)
+        if (step.loads)
+        {
+            to.staged_rows = 0u;
+            if (to.phase == Phase::Prompt) to.cached_tokens = rows;
+        }
+        if (to.phase == Phase::Away)
+        {
+            if (rows < to.away_rows) return finishDecodes(s, step, decoded);
+            to.phase = to.resumes;
+            produceDrawn(s, seat);
+            return finishDecodes(s, step, decoded);
+        }
+        // The seat has the state behind copied rows only after the last of them.
+        if ((!step.loads || rows == to.loadable) && nextCheckpoint(s, seat, rows - 1u) == rows && to.kept_pages * s.pages.page_rows == rows)
             step.save = serving_pages::takeCheckpoint(s.prefixes, to.kept_entry);
     }
-    for (std::uint32_t i = 0; i < step.decode_rows; ++i) addOutput(s, step.decode_seat[i], decoded[i]);
+    finishDecodes(s, step, decoded);
     if (step.prompt_ends) addOutput(s, step.prompt.seat, first_output);
 }
 
 /** @brief What the host asks for between two windows. The tokens of an admitted prompt are in the token list already. */
 struct Command
 {
-    enum class Kind : std::uint32_t { Admit = 0, Permit, Force, Cancel, Release };
+    enum class Kind : std::uint32_t { Admit = 0, Permit, Force, Cancel, Release, Stage, Leave };
     Kind kind;
     std::uint32_t seat;
     std::uint64_t id;
-    std::uint32_t outputs;  ///< Permit: that many more. Force: end of the outputs that the host has put into the token list.
-    std::uint32_t reserved;
+    std::uint32_t outputs;  ///< Permit: that many more. Force: end of the outputs that the host has put into the token list. Stage: rows, or none any more.
+    std::uint32_t from;     ///< Stage: the first row. Leave: the first row that the host has.
     Seat request;           ///< Admit.
 };
 /** @return Whether the command fitted the state of its seat. A command that comes too late changes nothing. */
@@ -446,6 +651,8 @@ SERVING_PAGE_RULE bool apply(State &s, const Command &c)
     case Command::Kind::Force: return force(s, c.seat, c.id, c.outputs);
     case Command::Kind::Cancel: return cancel(s, c.seat, c.id);
     case Command::Kind::Release: return release(s, c.seat, c.id);
+    case Command::Kind::Leave: return leave(s, c.seat, c.id, c.from);
+    case Command::Kind::Stage: return stage(s, c.seat, c.id, c.from, c.outputs);
     }
     return false;
 }
@@ -460,7 +667,7 @@ SERVING_PAGE_RULE bool apply(State &s, const Command &c)
 struct Window
 {
     std::int32_t healthy, complete;   ///< The loop ends when a word says so; the graph reads both.
-    std::uint32_t body;               ///< Case of the captured body; the number of bodies for none.
+    std::uint32_t body;               ///< Case of the captured body; caseCount() for none.
     std::uint32_t steps_left;
     std::uint32_t in_step, decoding;  ///< Whether a step is open, and whether this turn decodes.
     std::uint32_t piece_done;         ///< Rows of the prompt chunk that are computed.
@@ -468,6 +675,7 @@ struct Window
     std::uint32_t rows;
     std::uint32_t seat[kMaxSeats], position[kMaxSeats];
     Step step;
+    const float *logits;              ///< Of the last body, by row. Only passed on.
     std::int32_t decoded[kMaxSeats];  ///< Tokens of the decode body, until the step ends.
     std::uint32_t repeats, repeat_seat[kMaxSeats]; ///< Requests that got an output in this turn and look for repetitions.
 };
@@ -478,6 +686,8 @@ SERVING_PAGE_RULE std::uint32_t bodyCount(std::uint32_t seats, std::uint32_t mos
     for (std::uint32_t rows = 2; rows <= most_chunk_rows; rows *= 2) ++count;
     return count;
 }
+/** @return Cases of the captured loop: the bodies, and behind them the copy of staged rows if there is a lower tier. */
+SERVING_PAGE_RULE std::uint32_t caseCount(const State &s) { return bodyCount(s.seat_count, s.most_chunk_rows) + (s.staging_rows ? 1u : 0u); }
 /** @return The body for one token of @p rows requests. */
 SERVING_PAGE_RULE std::uint32_t decodeBody(std::uint32_t rows) { return rows - 1u; }
 /** @return The body for a piece of @p rows rows, a power of two. One row is the same work as decoding one request. */
@@ -488,6 +698,8 @@ SERVING_PAGE_RULE std::uint32_t pieceBody(std::uint32_t seats, std::uint32_t row
     return rows && body >= seats ? body : 0u;
 }
 
+/** @return Whether the body of this turn computes the last token of a prompt. */
+SERVING_PAGE_RULE bool endsPrompt(const Window &w) { return w.in_step && !w.decoding && w.step.prompt_ends && w.piece_done + w.rows == w.step.prompt.rows; }
 SERVING_PAGE_RULE void openWindow(Window &w, std::uint32_t steps)
 {
     w.healthy = 1;
@@ -499,7 +711,7 @@ SERVING_PAGE_RULE void openWindow(Window &w, std::uint32_t steps)
 SERVING_PAGE_RULE void next(State &s, Window &w)
 {
     w.rows = 0u;
-    w.body = bodyCount(s.seat_count, s.most_chunk_rows);
+    w.body = caseCount(s);
     if (!w.in_step)
     {
         plan(s, w.step);
@@ -519,8 +731,8 @@ SERVING_PAGE_RULE void next(State &s, Window &w)
         }
         return;
     }
-    w.rows = pieceRows(w.step.prompt.rows - w.piece_done);
-    w.body = pieceBody(s.seat_count, w.rows);
+    w.rows = w.step.loads ? w.step.prompt.rows : pieceRows(w.step.prompt.rows - w.piece_done);
+    w.body = w.step.loads ? caseCount(s) - 1u : pieceBody(s.seat_count, w.rows);
     w.seat[0] = w.step.prompt.seat;
     w.position[0] = w.step.prompt.position + w.piece_done;
 }
@@ -543,6 +755,7 @@ SERVING_PAGE_RULE void after(State &s, Window &w, const std::int32_t *sampled)
     for (std::uint32_t i = 0; i < w.step.decode_rows; ++i) look(w.step.decode_seat[i]);
     if (w.step.prompt_ends) look(w.step.prompt.seat);
     w.in_step = 0u;
-    w.complete = --w.steps_left == 0u;
+    // A complete prompt ends the window: its client waits for the first output, and what is behind the prompt can be stored.
+    w.complete = --w.steps_left == 0u || w.step.prompt_ends;
 }
 } // namespace llaminar2::serving_step

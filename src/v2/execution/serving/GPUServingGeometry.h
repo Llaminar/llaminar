@@ -27,6 +27,9 @@ struct GPUServingGeometry
     bool records_logits = false;        ///< Diagnostic: keep the logits of each output until the report.
     std::uint32_t checkpoints = 0;      ///< Saved recurrent states. Such a model reuses a prefix only where one was saved.
 
+    std::uint32_t away_pages = 0;       ///< Pages of suspended requests that the lower tier can always take. Zero: nobody is suspended.
+    std::uint32_t staging_pages = 0;    ///< Pages that go to or come from a lower tier at once; zero without one.
+
     /** @return Why no session can have this geometry, or empty. */
     [[nodiscard]] std::string refusal() const;
     /** @return Bytes of the frames, and of all other memory of the session on the device. */
@@ -47,8 +50,11 @@ struct GPUServingGeometry
     /** @brief A named array of the session. This list gives the price, the allocation and the addresses. */
     struct Array { const char *name; std::size_t bytes; };
     [[nodiscard]] std::vector<Array> arrays() const;
+    /** @brief What the session needs in addition to exchange pages with a lower tier. Empty without one. */
+    [[nodiscard]] std::vector<Array> stagingArrays() const;
+    [[nodiscard]] std::size_t stagingBytes() const;
     static constexpr std::size_t kArrayAlignment = 256;
-    /** Commands of one seat between two windows: release, admit, force, and permit or cancel. */
-    static constexpr std::size_t kCommandsPerSeat = 4;
+    /** Commands of one seat between two windows: release, admit, stage, leave, force, and permit or cancel. */
+    static constexpr std::size_t kCommandsPerSeat = 6;
 };
 } // namespace llaminar2

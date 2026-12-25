@@ -541,8 +541,7 @@ namespace llaminar2
                 cfg.prefix_cache.storage_mode !=
                     PrefixCacheStorageMode::Device;
             if (device.is_gpu() &&
-                (owns_host_prefix_tier ||
-                 cfg.weight_load_staging.host_bytes != 0u || profile.flash_next.has_value() ||
+                (owns_host_prefix_tier || cfg.weight_load_staging.host_bytes != 0u || profile.flash_next.has_value() ||
                  request.serving_pool_demand_bytes.has_value()))
             {
                 // DeviceId::cpu() is the rank-local allocator used by runtime

@@ -2406,6 +2406,9 @@ namespace llaminar2
         /// Frozen MTP-shifted pool geometry beside the main pool; null without pooled MTP.
         std::shared_ptr<const PagedKVInstancePlan> admitted_packed_serving_shifted_kv_;
         bool records_serving_logits_ = false;
+        std::shared_ptr<const PagedKVInstancePlan> admitted_gpu_serving_lower_tier_; ///< RAM and disk below that session.
+        std::unique_ptr<PagedKVInstance> gpu_lower_instance_;                        ///< Pages in RAM.
+        std::unique_ptr<class GPUServingPooledTier> gpu_lower_tier_;                 ///< Before the instance that it borrows retires.
         std::shared_ptr<const struct GPUServingGeometry> admitted_gpu_serving_; ///< Session on one GPU; its window belongs to the runner.
         std::unique_ptr<PagedKVInstance> pooled_instance_;
         /// MTP-shifted history instance (page role Shifted); null without pooled MTP.
@@ -2417,6 +2420,8 @@ namespace llaminar2
         std::unique_ptr<PooledServingSlotOwner> pooled_slots_;
         /** @brief Detach pooled MTP from the runner and retire the seat owner, state and instances in order. */
         void releasePooledServing() noexcept;
+        /** @brief Open the RAM and disk tier of a GPU serving session, if one was planned. @param arithmetic IServingWindowDevice::arithmeticIdentity(). */
+        bool openGPULowerTier(std::uint64_t arithmetic, std::function<void()> wakeup, std::string &error);
         std::shared_ptr<IServingTraceRecorder> serving_trace_recorder_;
         bool batched_decode_active_{false};
         int decode_step_token_budget_{0};                               // Optional per-step cap; 0 means no authored count.

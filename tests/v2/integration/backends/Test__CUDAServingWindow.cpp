@@ -264,7 +264,7 @@ private:
             const std::uint32_t rows = piece ? 2u << (body - kSeats) : body + 1;
             names_.push_back((piece ? "piece of " : "requests: ") + std::to_string(rows));
             // The input and the body are captures of their own, as they are for a model.
-            for (const auto &part : {record([&] { return recordBodyInput(b, toy.input, static_cast<int>(rows), piece, stream_); }),
+            for (const auto &part : {record([&] { return recordBodyInput(b, toy.input, static_cast<int>(rows), piece, nullptr, stream_); }),
                                      record([&] { return recordToyBody(toy, rows, piece, stream_); })})
                 loop.push_back({.name = names_.back().c_str(), .capture = part,
                     .execution = DeviceControlledLoopFragmentExecution::CaseOfDeviceWord, .condition_word_device = &window_.device->body,

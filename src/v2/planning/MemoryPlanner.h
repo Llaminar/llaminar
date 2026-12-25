@@ -55,6 +55,10 @@
 
 namespace llaminar2
 {
+struct GPUServingAttention;
+struct GPUServingGeometry;
+struct PagedKVInstancePlan;
+
 class PlanningTensorIndex;
 namespace deepseek4 { class DSparkCPUColdExecutionRequirements; class DeepSeekV4DSparkCUDAColdRequirements; }
 class IMPIContext;
@@ -980,6 +984,13 @@ private:
      */
     static MemoryPlan planOwnerGroup(const ModelMemoryProfile &profile,
         const std::vector<DevicePlanConfig> &devices, SharedOwnerIdentities &shared);
+    /**
+     * @brief Size the RAM and the disk below a GPU serving session, and charge them to the host.
+     * @param result Gets or extends the row of the host.
+     * @return A pool whose pages have the sections of the GPU.
+     */
+    static PagedKVInstancePlan planGPUServingLowerTier(const ModelMemoryProfile &profile, const DevicePlanConfig &cfg, const GPUServingGeometry &session,
+        const GPUServingAttention &attention, int context, MemoryPlan &result);
 };
 
 } // namespace llaminar2

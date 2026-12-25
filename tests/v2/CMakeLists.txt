@@ -30929,7 +30929,7 @@ if(HAVE_CUDA)
         list(TRANSFORM _serving_test PREPEND "integration/")
         set(_target v2_integration_cuda_${_target})
         add_executable(${_target} ${_serving_test})
-        target_include_directories(${_target} PRIVATE integration/backends)
+        target_include_directories(${_target} PRIVATE integration/backends ${CMAKE_CURRENT_SOURCE_DIR})
         if(LLAMINAR_SHARED_CORE)
             target_link_libraries(${_target} PRIVATE llaminar2_core GTest::gtest GTest::gtest_main)
         else()
@@ -30950,7 +30950,7 @@ if(HAVE_CUDA)
         integration/mpi_gtest_main.cpp)
     target_include_directories(v2_integration_continuous_batching_cuda PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(v2_integration_continuous_batching_cuda llaminar2_core v2_test_utils GTest::gtest MPI::MPI_CXX)
-    foreach(_case IN ITEMS RequestsTogetherEqualTheirRunAlone AShortPieceEqualsSingleDecodes AReusedPrefixEqualsAColdRun ABenchmarkReusesNothingAndMayOutliveTheRunner)
+    foreach(_case IN ITEMS RequestsTogetherEqualTheirRunAlone AShortPieceEqualsSingleDecodes AReusedPrefixEqualsAColdRun SuspendedRequestsEqualTheirRunAlone PromptsComeBackFromRamAndDisk ABenchmarkReusesNothingAndMayOutliveTheRunner)
         add_v2_test(V2_Integration_ContinuousBatchingCUDA_${_case}
             COMMAND $<TARGET_FILE:v2_integration_continuous_batching_cuda> --gtest_filter=*.${_case}
             LABELS "V2;Integration;ProductionTestPreflight;Serving;ContinuousBatching;PagedKV;CUDA;MoE;Lifecycle;Regression"

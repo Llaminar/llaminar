@@ -18,7 +18,13 @@
 
 #include <gtest/gtest.h>
 
+#include "execution/serving/GPUServingPooledTier.h"
+#include "kernels/cpu/attention/CPUFP32PagedKVTable.h"
+#include "planning/PagedKVInstance.h"
+#include "utils/PagedKVTestPools.h"
+
 #include <algorithm>
+#include <filesystem>
 #include <cmath>
 #include <functional>
 #include <map>
@@ -55,13 +61,14 @@ HybridKVCacheConfig hybrid()
     config.n_heads = config.local_n_heads = 4;
     return config;
 }
-std::shared_ptr<PhysicalMemoryAuthority> admit(std::size_t pages, std::size_t control, std::size_t states = 0, std::size_t images = 0)
+std::shared_ptr<PhysicalMemoryAuthority> admit(std::size_t pages, std::size_t control, std::size_t states = 0, std::size_t images = 0, std::size_t staging = 0)
 {
-    PhysicalMemoryBOMBuilder gpu({.world_rank = 0, .device = DeviceId::cuda(0), .total_bytes = pages + control + states + images, .admission_available_bytes = pages + control + states + images});
+    PhysicalMemoryBOMBuilder gpu({.world_rank = 0, .device = DeviceId::cuda(0), .total_bytes = pages + control + states + images + staging, .admission_available_bytes = pages + control + states + images + staging});
     gpu.add(PhysicalMemoryOwner::KVCache, pages);
     gpu.add(PhysicalMemoryOwner::SequenceMetadata, control);
     if (states) gpu.add(PhysicalMemoryOwner::RecurrentLiveState, states);
     if (images) gpu.add(PhysicalMemoryOwner::RecurrentCheckpointState, images);
+    if (staging) gpu.add(PhysicalMemoryOwner::PrefixArchiveStaging, staging);
     PhysicalMemoryPlanBuilder builder;
     auto plan = builder.add(gpu.build()).build();
     return std::make_shared<PhysicalMemoryAuthority>(std::make_shared<const PhysicalMemoryPlanAdmissionCertificate>(std::move(plan)), 0);
@@ -120,6 +127,128 @@ private:
 
 struct Heard { std::vector<std::int32_t> tokens; ServingFinishReason finish = ServingFinishReason::None; };
 /** @brief A session with a toy model. With @p checkpoints the model has recurrent state, and that many can be saved. */
+/** @brief A lower tier in ordinary memory: complete prompts, and what the slots hold. */
+class MemoryTier final : public IServingLowerTier
+{
+public:
+    MemoryTier(std::uint32_t page, bool recurrent) : recurrent(recurrent), page_(page) {}
+    struct Rows
+    {
+        std::vector<std::int32_t> tokens;
+        std::uint32_t rows = 0;
+        std::vector<std::vector<std::uint8_t>> pages;
+        std::map<std::uint32_t, std::vector<std::uint8_t>> states; ///< By the rows they stand behind.
+        std::vector<float> logits;
+    };
+    std::vector<Rows> prompts;
+    const bool recurrent;
+    int delays = 0;             ///< Every other opening waits.
+    std::uint32_t whole = 0, parts = 0, written = 0, readings = 0;
+
+    Opening open(int seat, const ServingBatchRequest &r, Found &found, std::string &error) override
+    {
+        slots_[seat] = {.tokens = r.prompt, .rows = 0, .pages = {}, .states = {}, .logits = {}};
+        return ++delays % 2 ? Opening::Waiting : resume(seat, found, error);
+    }
+    Opening resume(int seat, Found &found, std::string &) override
+    {
+        Rows &slot = slots_.at(seat);
+        const Rows *best = nullptr;
+        found = {};
+        for (const auto &p : prompts)
+        {
+            const auto common = static_cast<std::uint32_t>(std::ranges::mismatch(p.tokens, slot.tokens).in1 - p.tokens.begin());
+            const bool all = common == slot.tokens.size() && p.tokens.size() == common && p.rows == common && !p.logits.empty();
+            std::uint32_t rows = all ? common : std::min({common, p.rows, static_cast<std::uint32_t>(slot.tokens.size()) - 1u}) / page_ * page_;
+            if (recurrent && !all)
+            {
+                const auto after = p.states.upper_bound(std::min({common, p.rows, static_cast<std::uint32_t>(slot.tokens.size()) - 1u}));
+                rows = after == p.states.begin() ? 0u : std::prev(after)->first;
+            }
+            if (rows <= found.rows) continue;
+            found = {rows, all, "ram"};
+            best = &p;
+        }
+        if (!best) return Opening::Ready;
+        ++(found.whole ? whole : parts);
+        slot.rows = found.rows;
+        slot.pages.assign(best->pages.begin(), best->pages.begin() + (found.rows + page_ - 1) / page_);
+        if (recurrent) slot.states[found.rows] = best->states.at(found.rows);
+        if (found.whole) slot.logits = best->logits;
+        return Opening::Ready;
+    }
+    std::uint32_t rows(int seat) const override { return slots_.at(seat).rows; }
+    bool read(int seat, std::uint32_t first, std::uint32_t rows, ServingPageBuffer &to, bool image, bool logits, std::string &) override
+    {
+        const Rows &slot = slots_.at(seat);
+        ++readings;
+        EXPECT_LE(first + rows, slot.rows);
+        std::ranges::fill(to.pages, std::uint8_t{0xa5}); // Nothing may depend on what was there before.
+        for (std::uint32_t i = 0; i * page_ < rows; ++i) std::ranges::copy(slot.pages.at(first / page_ + i), to.page(i).begin());
+        if (image) std::ranges::copy(slot.states.at(slot.rows), to.image.begin());
+        if (logits) std::ranges::copy(slot.logits, to.logits.begin());
+        return true;
+    }
+    bool write(int seat, std::uint32_t first, std::uint32_t rows, const ServingPageBuffer &from, std::string &) override
+    {
+        Rows &slot = slots_.at(seat);
+        EXPECT_EQ(first % page_, 0u);
+        EXPECT_LE(first, slot.rows);
+        slot.pages.resize(first / page_);
+        for (std::uint32_t i = 0; i * page_ < rows; ++i) slot.pages.emplace_back(from.page(i).begin(), from.page(i).end());
+        slot.rows = first + rows;
+        written += rows;
+        return true;
+    }
+    void writeState(int seat, std::span<const std::uint8_t> image) override { slots_.at(seat).states[slots_.at(seat).rows].assign(image.begin(), image.end()); }
+    void writeLogits(int seat, std::span<const float> logits) override { slots_.at(seat).logits.assign(logits.begin(), logits.end()); }
+    void publish(int seat) override { if (slots_.at(seat).rows) prompts.push_back(slots_.at(seat)); }
+    void close(int seat) override { slots_.erase(seat); }
+    void poll() override {}
+    void wait() override {}
+
+private:
+    const std::uint32_t page_;
+    std::map<int, Rows> slots_;
+};
+
+/** @brief The real tier: the prefix cache of a CPU pool, with a disk store in a directory of the test. */
+struct PooledTier
+{
+    std::optional<PagedKVInstance> instance;
+    std::unique_ptr<GPUServingPooledTier> tier;
+
+    static std::shared_ptr<PhysicalMemoryAuthority> host(PhysicalMemoryOwner owner, std::size_t bytes)
+    {
+        PhysicalMemoryPlanBuilder builder;
+        builder.add({.world_rank = 0, .device = DeviceId::cpu(), .total_bytes = bytes, .admission_available_bytes = bytes}, owner, bytes);
+        return std::make_shared<PhysicalMemoryAuthority>(std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(builder.build()), 0);
+    }
+    PooledTier(const GPUServingGeometry &g, const GPUServingPages &pages, KVStorageFormat format, std::size_t frames, const std::string &directory)
+    {
+        const auto cpu = DeviceId::cpu();
+        constexpr std::size_t kPrompts = 24;
+        const PagedKVInstancePolicy policy{.page_tokens = static_cast<int>(g.page_rows), .bank_count = 3 * std::size_t(g.seats) + 2 + kPrompts, .readers_per_bank = 4,
+            .request_records = 2 * std::size_t(g.seats) + 2, .forward_workspaces = PagedKVForwardWorkspacePlan{1, 64, kKeys, kWidth}, .format = format};
+        const PagedKVPoolBudget budget{.remaining_budget_bytes = 64u << 20, .page = test::kvPage(static_cast<int>(g.page_rows), kKeys, kWidth, format, kLayers),
+            .request_records = policy.request_records, .max_pages_per_request = std::min<std::size_t>(frames, 40)};
+        auto plan = planPagedKVInstance({}, budget, policy, cpu).value();
+        plan.pool_geometry.frames = frames; // A budget buys whole allocation blocks; the test needs this number.
+        plan.table_geometry.frame_capacity = 2 * frames + 4;
+        plan.total_bytes = PhysicalPagePool::physicalBytes(plan.pool_geometry, cpu) + CPUFP32PagedKVTable::physicalBytes(plan.table_geometry, cpu) +
+            plan.forward_workspaces->physicalBytes(plan.pool_geometry.page, plan.table_geometry, cpu, CPUStoragePlacement::local());
+        std::string refusal;
+        instance = PagedKVInstance::create(host(PhysicalMemoryOwner::KVCache, plan.total_bytes), plan, cpu, CPUStoragePlacement::local(), &refusal);
+        if (!instance) throw std::runtime_error(refusal);
+        tier = std::make_unique<GPUServingPooledTier>(*instance, pages, static_cast<int>(g.seats), kPrompts);
+        const std::size_t logits = 6;
+        tier->cache().bindTerminalRows(kVocabulary, 0, logits, cpu, host(PhysicalMemoryOwner::PrefixHostTier, 1u << 20));
+        if (g.state_bytes) tier->bindRecurrent(g.state_bytes, {g.state_bytes}, 2 * g.seats + 3, host(PhysicalMemoryOwner::PrefixHostTier, 64u << 20));
+        tier->cache().bindDisk({directory, 512u << 20}, 7u, [] {});
+    }
+    ~PooledTier() { if (tier) tier->cache().persist(); }
+};
+
 struct Server
 {
     ToyModel model;
@@ -129,24 +258,31 @@ struct Server
     CUDAServingWindowDevice device;
     GPUServingSession session;
     std::map<std::uint64_t, Heard> heard;
-    static GPUServingGeometry recording(GPUServingGeometry g, bool logits) { g.records_logits = logits; return g; }
+    static GPUServingGeometry recording(GPUServingGeometry g, bool logits, bool tier)
+    {
+        g.records_logits = logits;
+        if (tier) { g.staging_pages = 3; g.away_pages = 200; }
+        return g;
+    }
     std::map<std::uint64_t, std::vector<float>> logits;
+    std::map<std::string, long> from; ///< The same by tier.
+    bool permits = false; ///< Whether paced requests get outputs, a few at a time.
     long cached = 0; ///< Prompt tokens that came from the index.
     Server(IWorkerGPUContext &context, std::uint32_t seats, std::uint32_t frames, std::uint32_t steps, KVStorageFormat format = KVStorageFormat::FP16,
-           std::optional<std::uint32_t> checkpoints = {}, bool logits = false)
-        : model(context), geometry(recording(geometryOf(seats, frames, format), logits)), memory(prepare(context, checkpoints)),
-          device(geometry, context, memory, codecs(), model, bank.get()), session(device, 100, steps)
+           std::optional<std::uint32_t> checkpoints = {}, bool logits = false, IServingLowerTier *tier = nullptr)
+        : model(context), geometry(recording(geometryOf(seats, frames, format), logits, tier)), memory(prepare(context, checkpoints)),
+          device(geometry, context, memory, codecs(), model, bank.get()), session(device, 100, steps, tier)
     {
     }
     std::shared_ptr<PhysicalMemoryAuthority> prepare(IWorkerGPUContext &context, std::optional<std::uint32_t> checkpoints)
     {
-        if (!checkpoints) return admit(geometry.frameBytes(), geometry.controlBytes());
+        if (!checkpoints) return admit(geometry.frameBytes(), geometry.controlBytes(), 0, 0, geometry.stagingBytes());
         const auto config = hybrid();
         const auto states = GPUServingRecurrentStateBank::physicalBytes(config, static_cast<int>(geometry.seats));
         geometry.state_bytes = 2 * sizeof(float) * (4 * 16 * 16 + 3 * (2 * 2 * 16 + 64));
         geometry.state_spans = static_cast<std::uint32_t>(GPUServingRecurrentStateBank::spanCount(config));
         geometry.checkpoints = *checkpoints;
-        auto authority = admit(geometry.frameBytes(), geometry.controlBytes(), states, (geometry.checkpointBytes() + 255) / 256 * 256);
+        auto authority = admit(geometry.frameBytes(), geometry.controlBytes(), states, (geometry.checkpointBytes() + 255) / 256 * 256, geometry.stagingBytes());
         bank = std::make_unique<GPUServingRecurrentStateBank>(config, static_cast<int>(geometry.seats), DeviceId::cuda(0), context.defaultStream(), authority);
         model.bank = bank.get();
         return authority;
@@ -159,7 +295,8 @@ struct Server
             h.tokens.insert(h.tokens.end(), e.tokens.begin(), e.tokens.end());
             h.finish = e.finish;
             logits[e.id].insert(logits[e.id].end(), e.logits.begin(), e.logits.end());
-            if (e.finished()) cached += e.cached_prompt_tokens;
+            if (e.finished()) { cached += e.cached_prompt_tokens; from[e.pooled_source_tier] += e.cached_prompt_tokens; }
+            if (e.prompt_ready_at && !e.finished() && permits) session.grant(e.id, 1 + static_cast<int>(e.id % 5));
             if (e.finish == ServingFinishReason::Error) ADD_FAILURE() << e.error;
         }
     }
@@ -344,6 +481,118 @@ TEST_F(Test__CUDAServingWindowDevice, PacedForcedAndCancelledRequestsDoNotDistur
         ASSERT_EQ(server.heard[2].tokens.size(), 5u);
         EXPECT_EQ(server.heard[2].tokens[0], 111);
         EXPECT_EQ(server.heard[2].tokens[1], 112);
+    });
+}
+
+/**
+ * @test Prompts and suspended requests go to a lower tier and come back, and every request gives the tokens it gives alone.
+ *
+ * The pool is too small for all requests. The tier outlives the first session, as RAM and disk outlive a request or a server.
+ */
+TEST_F(Test__CUDAServingWindowDevice, PagesThatWentDownAndUpGiveTheSameTokens)
+{
+    onDevice([](IWorkerGPUContext &context) {
+        for (const bool recurrent : {false, true})
+            for (const auto format : {KVStorageFormat::FP16, KVStorageFormat::TQ4})
+            {
+                if (recurrent && format != KVStorageFormat::FP16) continue;
+                SCOPED_TRACE(std::string(recurrent ? "recurrent, " : "attention only, ") + KVStorageFormatName(format));
+                const std::optional<std::uint32_t> checkpoints = recurrent ? std::optional<std::uint32_t>(2) : std::nullopt;
+                std::mt19937 random(83 + recurrent);
+                std::vector<ServingBatchRequest> requests;
+                for (std::uint64_t id = 1; id <= 40; ++id)
+                {
+                    requests.push_back(randomRequest(id, random));
+                    // Repeated prompts, and prompts that go on where another one ends.
+                    if (id % 3 == 0) requests.back().prompt = requests[random() % (id - 1)].prompt;
+                    requests.back().paced = id % 2; // As a client of the server: it asks for output once its prompt is ready.
+                    if (id % 6 == 0) for (int n = 1 + random() % 30; n; --n) requests.back().prompt.push_back(random() % kVocabulary);
+                }
+                std::map<std::uint64_t, Heard> alone;
+                for (const auto &r : requests)
+                {
+                    Server server(context, 1, 16, 8, format, checkpoints);
+                    std::string error;
+                    ASSERT_NE(server.session.submit(r, error), ServingSubmissionOutcome::Refused) << error;
+                    server.permits = true;
+                    server.finish();
+                    alone.merge(server.heard);
+                }
+                MemoryTier tier(16, recurrent);
+                for (int start = 0; start < 2; ++start)
+                {
+                    Server server(context, 5, 22, 6, format, checkpoints, false, &tier);
+                    std::string error;
+                    for (const auto &r : requests) ASSERT_NE(server.session.submit(r, error), ServingSubmissionOutcome::Refused) << error;
+                    server.permits = true;
+                    server.finish();
+                    ASSERT_EQ(server.session.failure(), "");
+                    for (const auto &r : requests)
+                    {
+                        EXPECT_EQ(server.heard.at(r.id).tokens, alone.at(r.id).tokens) << "request " << r.id << " start " << start;
+                        EXPECT_EQ(server.heard.at(r.id).finish, alone.at(r.id).finish) << "request " << r.id << " start " << start;
+                    }
+                    EXPECT_GT(server.session.occupancy().suspensions, 0u) << "the pool was meant to be too small";
+                    std::printf("start %d: %lu suspensions, %u rows down, %u stagings, %u whole and %u partial prompts from the tier\n", start,
+                        static_cast<unsigned long>(server.session.occupancy().suspensions), tier.written, tier.readings, tier.whole, tier.parts);
+                }
+                EXPECT_GT(tier.parts, 0u);
+                EXPECT_GT(tier.whole, 0u);
+            }
+    });
+}
+
+/**
+ * @test The same with the prefix cache of the CPU pool below the device: RAM that is too small for all prompts, a disk,
+ * and a second server that finds there what the first one has written.
+ */
+TEST_F(Test__CUDAServingWindowDevice, RamAndDiskGiveTheSameTokens)
+{
+    onDevice([](IWorkerGPUContext &context) {
+        for (const auto &[recurrent, format] : {std::pair{false, KVStorageFormat::FP16}, {false, KVStorageFormat::FP32}, {false, KVStorageFormat::Q8_1}, {false, KVStorageFormat::TQ4}, {true, KVStorageFormat::FP16}})
+        {
+            SCOPED_TRACE(std::string(recurrent ? "recurrent, " : "attention only, ") + KVStorageFormatName(format));
+            const std::optional<std::uint32_t> checkpoints = recurrent ? std::optional<std::uint32_t>(2) : std::nullopt;
+            std::mt19937 random(131 + recurrent);
+            std::vector<ServingBatchRequest> requests;
+            for (std::uint64_t id = 1; id <= 60; ++id)
+            {
+                requests.push_back(randomRequest(id, random));
+                if (id % 2 == 0) requests.back().prompt = requests[random() % (id - 1)].prompt;
+                requests.back().paced = id % 4 != 0;
+                if (id % 6 == 0) for (int n = 1 + random() % 30; n; --n) requests.back().prompt.push_back(random() % kVocabulary);
+            }
+            std::map<std::uint64_t, Heard> alone;
+            for (const auto &r : requests)
+            {
+                Server server(context, 1, 16, 8, format, checkpoints);
+                std::string error;
+                ASSERT_NE(server.session.submit(r, error), ServingSubmissionOutcome::Refused) << error;
+                server.permits = true;
+                server.finish();
+                alone.merge(server.heard);
+            }
+            const auto directory = std::filesystem::temp_directory_path() / ("llaminar-gpu-tier-" + std::to_string(::getpid()));
+            std::filesystem::remove_all(directory);
+            for (int start = 0; start < 2; ++start)
+            {
+                auto shape = Server::recording(geometryOf(5, 22, format), false, true);
+                if (recurrent) shape.state_bytes = 2 * sizeof(float) * (4 * 16 * 16 + 3 * (2 * 2 * 16 + 64));
+                PooledTier lower(shape, shape.pages, format, 48, directory.string());
+                Server server(context, 5, 22, 6, format, checkpoints, false, lower.tier.get());
+                std::string error;
+                for (const auto &r : requests) ASSERT_NE(server.session.submit(r, error), ServingSubmissionOutcome::Refused) << error;
+                server.permits = true;
+                server.finish();
+                ASSERT_EQ(server.session.failure(), "");
+                for (const auto &r : requests) EXPECT_EQ(server.heard.at(r.id).tokens, alone.at(r.id).tokens) << "request " << r.id << " start " << start;
+                std::printf("%s start %d: %lu suspensions, tokens from the device %ld, ram %ld, disk %ld\n", recurrent ? "recurrent" : "attention", start,
+                    static_cast<unsigned long>(server.session.occupancy().suspensions), server.from["device"], server.from["ram"], server.from["disk"]);
+                EXPECT_GT(server.from["ram"] + server.from["disk"], 0);
+                if (start) EXPECT_GT(server.from["disk"], 0) << "the second server finds the prompts of the first";
+            }
+            std::filesystem::remove_all(directory);
+        }
     });
 }
 

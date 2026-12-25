@@ -49,6 +49,17 @@ struct StateBinding
     std::uint8_t *images;                         ///< One for each checkpoint slot.
     std::uint64_t image_bytes;                    ///< A multiple of 4.
 };
+/**
+ * @brief Rows that the host has copied up from a lower tier. The place of each section is that of a frame.
+ *
+ * There is room for one request at a time, see serving_step::stage().
+ */
+struct StagingBinding
+{
+    std::uint8_t *pages;                          ///< serving_step::State::staging_rows, as whole frames. Null without a lower tier.
+    std::uint8_t *image;                          ///< Recurrent state behind the last row, like a saved image, or null.
+    float *logits;                                ///< Of the last row of a whole prompt.
+};
 struct WindowBinding
 {
     serving_step::State *state;

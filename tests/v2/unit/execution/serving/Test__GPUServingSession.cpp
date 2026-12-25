@@ -35,6 +35,11 @@ public:
 
     int seats() const override { return static_cast<int>(seats_.size()); }
     int context() const override { return kContext; }
+    std::uint64_t arithmeticIdentity() const override { return 1; }
+    // Without a lower tier nothing is exchanged. Test__CUDAServingWindowDevice covers it with real pages.
+    ServingPageBuffer &staging() override { return no_pages_; }
+    bool stage(std::uint32_t, bool, bool, std::string &error) override { error = "nothing to stage"; return false; }
+    const ServingPageBuffer *collect(int, std::uint32_t, std::uint32_t, ServingStateSource, bool, std::string &error) override { error = "nothing to collect"; return nullptr; }
     bool reusesPrefixes() const override { return false; }
     int pageTokens() const override { return kPageRows; }
     std::string refuses(const ServingBatchRequest &r) const override { return r.prompt_rows ? "no images here" : ""; }
@@ -86,6 +91,7 @@ public:
     }
 
 private:
+    ServingPageBuffer no_pages_;
     std::vector<Seat> seats_;
     std::vector<std::int32_t> tokens_;
     std::vector<FrameRecord> records_;

@@ -8,9 +8,11 @@
  */
 #pragma once
 
+#include "execution/config/PackedCPUServingSelection.h"
 #include "execution/config/RuntimeConfig.h"
 #include "models/ModelCapabilities.h"
 
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -46,12 +48,16 @@ inline constexpr int kGPUServingWindowSteps = 8;
 /** Recurrent states that a GPU keeps at most. Saving one looks at all of them to find the one used longest ago. */
 inline constexpr std::size_t kMostGPUServingCheckpoints = 64;
 
+/** Pages that go to or come from the lower tier at once, at most. They take GPU memory from the pool. */
+inline constexpr std::size_t kMostGPUServingStagingPages = 64;
+
 /** @brief What the planner needs to size a pool on a GPU. */
 struct GPUServingRequest
 {
     int seats = 0;                    ///< Requests that run together.
     ServingGeometry geometry{};       ///< Page and prompt chunk.
     int window_steps = 0;             ///< Steps of one launch.
+    std::optional<PagedKVTierLimits> lower_tier{}; ///< RAM, and maybe disk, below the GPU. Absent: pages exist on the GPU only.
     bool records_logits = false;      ///< Diagnostic: requests may ask for the logits behind their outputs.
 };
 } // namespace llaminar2

@@ -1100,22 +1100,26 @@ develop has none for the host boundary.
 
 #### Lower tiers
 
-Not built yet; the plan says when it is.
-
 - RAM and disk under a GPU are the prefix cache of the CPU pool (§7): the same index,
   ranking, TTL, prompt ends, disk store and suspended requests. Its frames hold GPU pages.
   A page has the same rows in both; only the places of its sections in a frame differ.
 - Pages go down between two windows. When a prompt is complete, or a request must yield, a
-  kernel gathers its pages through its table into bounded staging memory, and the copy to
-  RAM runs beside the next window. The host names a request and a range of rows, never
-  frames. Because a finished prompt is copied at once, the device can drop an idle page
-  without asking.
+  kernel gathers its pages through its table into bounded staging memory, and the host
+  copies them to RAM before the next window starts. The host names a request and a range of
+  rows, never frames. Because a finished prompt is copied at once, the device can drop an
+  idle page without asking.
+- A window ends with the step that completes a prompt. The recurrent state and the logits
+  behind the prompt are there only then. After they are stored the request may go on, and a
+  window of one step delivers its first output.
 - Pages come back as one more body of the window. The host stages the rows that the device
   lacks, and the device plans them like a chunk of the prompt: it grants the pages and
   commits the rows, but copies them, and the recurrent state behind them, instead of
   computing them. A prefix longer than the staging memory takes several windows.
-- What the device has already is asked at admission, with one small answer. The host keeps no
-  list of it.
+- The admission says how many rows the lower tier has. The device takes what its own index
+  has, and its report asks for the rest from the first row that is missing. The host keeps no
+  list of what the device has.
+- The staging memory exists once in each direction. The oldest request that asks gets it, also
+  when a younger one still waits to use its rows; that one asks again.
 - The device chooses who yields: the youngest request, when an older one needs a page and
   neither a free nor an idle one is left. A suspended request keeps its seat with its tokens,
   settings and penalties. Its pages and its recurrent state leave, and it returns by the

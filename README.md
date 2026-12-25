@@ -465,11 +465,15 @@ history of every request; both are cached, shared and moved together.
 
 On one CUDA GPU the pool lies in GPU memory, and requests are planned, computed and sampled
 on the device. New requests join, and tokens are delivered, after every window of 8 steps.
-Cached prefixes stay in GPU memory until running requests need it; copies in RAM and on
-disk do not exist on this path yet, so a restarted server starts without them. For a
-hybrid model a prefix is reused up to the last full page of an earlier prompt, or up to
-4096 tokens and their doublings. `--prefix-cache-block-size` must be a multiple of 16
-there. Image prompts are refused, and a request can have 16 stop tokens and 32 DRY
+Cached prefixes stay in GPU memory until running requests need it. With
+`--prefix-cache-storage ram` or `tiered` every finished prompt also goes to RAM, and with
+`tiered` from there to disk, where a restarted server finds it. When GPU memory is short,
+the youngest request moves to RAM and returns later. `disk` without RAM is refused there.
+For a hybrid model a prefix is reused where its recurrent state was saved: at the end of an
+earlier prompt, at its last full page, or at 4096 tokens and their doublings. Such a state
+is large (63 MB for Qwen3.5-35B-A3B), and a quarter of the RAM budget holds them, so a
+larger `--prefix-cache-ram-budget-mb` keeps more prompts reusable.
+`--prefix-cache-block-size` must be a multiple of 16 there. Image prompts are refused, and a request can have 16 stop tokens and 32 DRY
 sequence breakers.
 
 With several CPU ranks every rank has such a pool for its part of the attention

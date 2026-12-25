@@ -540,18 +540,21 @@ void PooledPrefixCache::retain(PrefixContent content, std::size_t slot)
     // needs a frame for its copy. Without one the prompt ends a page earlier.
     if (rows % page_tokens_ && makeRoom(1, /*suspended=*/false) == Room::Ready) keep();
     if (!backing && (rows -= rows % page_tokens_)) keep();
-    if (backing && rows < content.tokens.size())
+    retain(std::move(content), backing ? std::make_shared<const PooledPages>(std::move(*backing)) : nullptr);
+}
+void PooledPrefixCache::retain(PrefixContent content, std::shared_ptr<const PooledPages> ram)
+{
+    if (const auto rows = ram ? static_cast<std::size_t>(ram->rows().main) : 0; ram && rows < content.tokens.size())
     {
         content.tokens.resize(rows);
         content.terminal.reset();
         std::erase_if(content.checkpoints, [&](const auto &c) { return static_cast<std::size_t>(c.tokens) > rows; });
     }
-    if (!backing || (recurrent_ && content.checkpoints.empty()))
+    if (!ram || (recurrent_ && content.checkpoints.empty()))
     {
         count("pooled_retain_skips");
         return;
     }
-    auto ram = std::make_shared<const PooledPages>(std::move(*backing));
     // The names that server certification looks for on every backend.
     PerfStatsCollector::addCounter("prefix_cache", "harvest_inserts", 1.0, "harvest", "cpu",
         {{"includes_hybrid_state", content.checkpoints.empty() ? "false" : "true"},

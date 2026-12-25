@@ -80,10 +80,15 @@ public:
             if (!window.rows) break;
             if (opens && window.step.restore) recurrent_[window.step.prompt.seat] = saved_.at(window.step.restore - 1);
             worked = true;
-            EXPECT_LT(window.body, bodyCount(state.seat_count, state.most_chunk_rows));
+            EXPECT_LT(window.body, caseCount(state));
             std::vector<std::int32_t> sampled;
             if (window.decoding)
                 for (std::uint32_t i = 0; i < window.rows; ++i) sampled.push_back(forward({window.seat[i], window.position[i], 1}));
+            else if (window.step.loads)
+            {
+                EXPECT_EQ(window.body, caseCount(state) - 1u);
+                sampled.push_back(load({window.seat[0], window.position[0], window.rows}));
+            }
             else
             {
                 pieces.push_back(window.rows);
@@ -102,7 +107,29 @@ public:
         return {{from + s.prompt_tokens, from + s.tokens}, s.finish};
     }
 
+    /** @brief What the host has staged: rows from one position on, and the state and the output behind the last one. */
+    struct Staged { std::uint32_t seat, from; std::vector<std::int32_t> rows; std::uint32_t state; std::int32_t output; } staged{};
+    std::uint32_t loaded = 0; ///< Rows that came from there.
+    /** @brief What the host copies of a request that leaves. */
+    std::pair<std::vector<std::int32_t>, std::uint32_t> copyOf(std::uint32_t seat)
+    {
+        std::vector<std::int32_t> rows;
+        for (std::uint32_t p = state.seats[seat].stays * kPageRows; p < state.seats[seat].copied; ++p)
+            rows.push_back(row(entryOf(state.pages, seat, p / kPageRows).index(), p % kPageRows));
+        return {rows, std::exchange(recurrent_[seat], 0u)};
+    }
+
 private:
+    std::int32_t load(Chunk c)
+    {
+        EXPECT_EQ(c.seat, staged.seat);
+        EXPECT_EQ(c.position, staged.from);
+        EXPECT_EQ(c.rows, staged.rows.size());
+        for (std::uint32_t i = 0; i < c.rows; ++i) row(entryOf(state.pages, c.seat, (c.position + i) / kPageRows).index(), (c.position + i) % kPageRows) = staged.rows[i];
+        recurrent_[c.seat] = staged.state; // Of no use before the last portion.
+        loaded += c.rows;
+        return staged.output;
+    }
     std::int32_t &row(std::uint32_t frame, std::uint32_t r) { return bytes_[frame * kPageRows + r]; }
     std::int32_t forward(Chunk c)
     {
@@ -438,6 +465,191 @@ TEST(Test__ServingStepRulesReplay, ReusedPrefixesGiveTheTokensOfAColdPrompt)
         EXPECT_GT(id, 300u);
         // Random cuts of common texts seldom end at the same page, which recurrent state needs.
         EXPECT_GT(cached * (slots ? 40 : 4), prompts) << cached << " of " << prompts << " prompt tokens came from the index";
+    }
+}
+
+/**
+ * @test Rows from a lower tier replace computed ones: any part of a prompt, in portions, together with what the pool has
+ * already, or the whole prompt with its first output. When the host loses them the request computes its prompt.
+ */
+TEST(Test__ServingStepRulesReplay, StagedRowsGiveTheTokensOfAColdPrompt)
+{
+    for (const std::uint32_t slots : {0u, 6u, 1u})
+    {
+        std::mt19937 random(53 + slots);
+        std::vector<std::vector<std::int32_t>> common(4);
+        for (auto &c : common) for (int i = 0; i < 120; ++i) c.push_back(random() % 97);
+        ReusingSession session(4, 24, slots);
+        session.state.staging_rows = 3 * kPageRows;
+        std::map<std::uint64_t, Request> all;
+        std::map<std::uint32_t, std::uint64_t> running;
+        std::uint64_t id = 0;
+        std::uint32_t lost = 0, whole = 0, portions = 0;
+        for (int turn = 0; turn < 4000; ++turn)
+        {
+            if (random() % 3 == 0)
+            {
+                Request r;
+                const auto &c = common[random() % common.size()];
+                r.prompt.assign(c.begin(), c.begin() + 1 + random() % c.size());
+                if (random() % 2) for (int n = random() % 20; n; --n) r.prompt.push_back(random() % 97);
+                r.max_output = 1 + random() % 30;
+                const std::uint32_t size = r.prompt.size(), pages = (size - 1) / kPageRows;
+                const std::uint32_t loadable = random() % 4 == 0 ? size : random() % 3 && pages ? (1 + random() % pages) * kPageRows : 0u;
+                if (const auto seat = session.admitWith(id + 1, r, 9))
+                {
+                    session.state.seats[*seat].loadable = loadable;
+                    all[++id] = r;
+                    running[*seat] = id;
+                    whole += loadable == size;
+                }
+            }
+            // The host answers one request at a time: the staging memory is there once.
+            for (std::uint32_t seat = 0; seat < session.state.seat_count; ++seat)
+            {
+                const Seat &to = session.state.seats[seat];
+                if (to.phase != Phase::Prompt || !to.asks) continue;
+                const auto &prompt = all[to.id].prompt;
+                const std::uint32_t from = to.asks - 1u, rows = random() % 12 ? std::min(to.loadable - from, session.state.staging_rows) : 0u;
+                EXPECT_FALSE(stage(session.state, seat, to.id, from + 1u, rows)) << "not what it asked for";
+                session.staged = {seat, from, {prompt.begin() + from, prompt.begin() + from + rows}, 5u, 0};
+                for (std::uint32_t i = 0; i < from + rows; ++i) session.staged.state = session.staged.state * 33 + static_cast<std::uint32_t>(prompt[i]);
+                if (from + rows == prompt.size()) session.staged.output = alone({prompt, 1, {}}, slots != 0).output.at(0);
+                lost += rows == 0;
+                portions += rows != 0;
+                ASSERT_TRUE(stage(session.state, seat, to.id, from, rows));
+                break;
+            }
+            session.run(1 + random() % 3);
+            ASSERT_NO_FATAL_FAILURE(session.expectConsistent()) << "turn " << turn;
+            for (auto it = running.begin(); it != running.end();)
+            {
+                if (session.state.seats[it->first].phase != Phase::Finished) { ++it; continue; }
+                ASSERT_EQ(session.result(it->first), alone(all[it->second], slots != 0)) << "request " << it->second << " with " << slots << " slots";
+                ASSERT_TRUE(release(session.state, it->first, it->second));
+                it = running.erase(it);
+            }
+        }
+        EXPECT_GT(id, 300u);
+        EXPECT_GT(lost, 10u);
+        EXPECT_GT(whole, 50u);
+        EXPECT_GT(portions, 200u);
+        EXPECT_GT(session.loaded, 4000u);
+    }
+}
+
+/**
+ * @test A pool that is far too small for its requests: the youngest gives way, returns, and gives the tokens it gives alone.
+ *
+ * Without room in the lower tier nobody is suspended, and they wait for each other as before. All of them finish.
+ */
+TEST(Test__ServingStepRulesReplay, SuspendedRequestsGiveTheTokensTheyGiveAlone)
+{
+    struct Case { std::uint32_t frames, room, slots; bool reuses; };
+    for (const Case c : {Case{12, 40, 0, true}, {12, 40, 6, true}, {10, 40, 6, true}, {12, 14, 6, true}, {12, 40, 0, false}, {12, 0, 6, true}})
+    {
+        SCOPED_TRACE(std::to_string(c.frames) + " frames, room for " + std::to_string(c.room) + ", " + std::to_string(c.slots) + " slots");
+        std::mt19937 random(97 + c.frames + c.room + c.slots);
+        std::vector<std::int32_t> common;
+        for (int i = 0; i < 60; ++i) common.push_back(random() % 97);
+        ReusingSession session(4, c.frames, c.slots);
+        if (!c.reuses) session.state.prefixes = {};
+        session.state.staging_rows = 3 * kPageRows;
+        session.state.away_pages = c.room;
+        std::map<std::uint64_t, Request> all;
+        std::map<std::uint32_t, std::uint64_t> running;
+        struct Copy { std::uint32_t first; std::vector<std::int32_t> rows; std::uint32_t state; };
+        std::map<std::uint64_t, Copy> copies;
+        std::uint64_t id = 0;
+        std::uint32_t suspensions = 0, more = 0, cancelled = 0;
+        int idle = 0;
+        for (int turn = 0; turn < 6000 || !running.empty(); ++turn)
+        {
+            if (turn < 6000 && random() % 2 == 0)
+            {
+                Request r;
+                if (random() % 3 == 0) r.prompt.assign(common.begin(), common.begin() + 1 + random() % common.size());
+                for (int n = 1 + random() % 60; n; --n) r.prompt.push_back(random() % 97);
+                r.max_output = 1 + random() % 40;
+                const std::uint32_t size = r.prompt.size(), pages = (size - 1) / kPageRows;
+                if (const auto seat = session.admitWith(id + 1, r, 9))
+                {
+                    // Some prompts are in the lower tier already, in part or as a whole.
+                    session.state.seats[*seat].loadable = random() % 5 == 0 ? size : random() % 3 == 0 && pages ? (1 + random() % pages) * kPageRows : 0u;
+                    all[++id] = r;
+                    running[*seat] = id;
+                }
+            }
+            // The staging memory is there once: the oldest request that asks gets it, unless an older one still has rows in it.
+            const std::uint32_t asks = seatByAge(session.state, true, [&](std::uint32_t i) { return session.state.seats[i].asks || session.state.seats[i].staged_rows; });
+            bool staged = false;
+            for (std::uint32_t seat = 0; seat < session.state.seat_count; ++seat)
+            {
+                Seat &to = session.state.seats[seat];
+                if (to.phase == Phase::Leaving && random() % 3) // A copy can take longer than a window.
+                {
+                    auto [rows, state] = session.copyOf(seat);
+                    auto &copy = copies[to.id];
+                    more += to.copied != to.away_rows;
+                    if (to.copied == to.away_rows) copy = {0u, {}, state};
+                    rows.insert(rows.end(), copy.rows.begin(), copy.rows.end()); // Those that left earlier are behind them.
+                    copy.first = to.stays * kPageRows;
+                    copy.rows = rows;
+                    ASSERT_TRUE(leave(session.state, seat, to.id, copy.first));
+                    ++suspensions;
+                }
+                else if (to.phase == Phase::Away && to.asks && seat == asks)
+                {
+                    const auto &copy = copies.at(to.id);
+                    const std::uint32_t from = to.asks - 1u, rows = std::min(to.away_rows - from, session.state.staging_rows);
+                    ASSERT_GE(from, copy.first);
+                    session.staged = {seat, from, {copy.rows.begin() + (from - copy.first), copy.rows.begin() + (from - copy.first + rows)}, copy.state, 0};
+                    ASSERT_TRUE(stage(session.state, seat, to.id, from, rows));
+                    staged = true;
+                }
+                else if (to.phase == Phase::Prompt && to.asks && seat == asks)
+                {
+                    const auto &prompt = all[to.id].prompt;
+                    const std::uint32_t from = to.asks - 1u, rows = random() % 12 ? std::min(to.loadable - from, session.state.staging_rows) : 0u;
+                    session.staged = {seat, from, {prompt.begin() + from, prompt.begin() + from + rows}, 5u, 0};
+                    for (std::uint32_t i = 0; i < from + rows; ++i) session.staged.state = session.staged.state * 33 + static_cast<std::uint32_t>(prompt[i]);
+                    if (from + rows == prompt.size()) session.staged.output = alone({prompt, 1, {}}, c.slots != 0).output.at(0);
+                    ASSERT_TRUE(stage(session.state, seat, to.id, from, rows));
+                    staged = true;
+                }
+                else if (to.suspended() && random() % 60 == 0)
+                {
+                    ASSERT_TRUE(cancel(session.state, seat, to.id));
+                    ++cancelled;
+                }
+            }
+            idle = session.run(1 + random() % 3) || staged ? 0 : idle + 1;
+            const auto waits = [&] {
+                std::string text = "nobody can go on: " + std::to_string(session.state.pages.free_count) + " free, " + std::to_string(session.state.pages.idle) + " idle";
+                for (std::uint32_t i = 0; i < session.state.seat_count; ++i)
+                {
+                    const Seat &w = session.state.seats[i];
+                    text += "\n  order " + std::to_string(w.order) + " phase " + std::to_string(int(w.phase)) + " rows " + std::to_string(session.state.pages.rows[i]) + " prompt " +
+                            std::to_string(w.prompt_tokens) + " tokens " + std::to_string(w.tokens) + " away " + std::to_string(w.away_rows) + " asks " + std::to_string(w.asks) + " staged " +
+                            std::to_string(w.staged_rows) + " needs " + std::to_string(growthOf(session.state, i));
+                }
+                return text;
+            };
+            ASSERT_LT(idle, 60) << waits();
+            if (c.reuses) ASSERT_NO_FATAL_FAILURE(session.expectConsistent()) << "turn " << turn;
+            for (auto it = running.begin(); it != running.end();)
+            {
+                const Seat &to = session.state.seats[it->first];
+                if (to.phase != Phase::Finished) { ++it; continue; }
+                if (to.finish != Finish::Cancelled) { ASSERT_EQ(session.result(it->first), alone(all[it->second], c.slots != 0)) << "request " << it->second; }
+                copies.erase(to.id);
+                ASSERT_TRUE(release(session.state, it->first, it->second));
+                it = running.erase(it);
+            }
+        }
+        EXPECT_GT(id, 300u);
+        if (c.room) { EXPECT_GT(suspensions, 60u); EXPECT_GT(more, 2u) << "a request that is away gives up more"; EXPECT_GT(cancelled, 2u); }
+        else { EXPECT_EQ(suspensions, 0u); }
     }
 }
 

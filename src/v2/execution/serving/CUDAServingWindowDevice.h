@@ -42,15 +42,21 @@ public:
 
     int seats() const override;
     int context() const override;
+    std::uint64_t arithmeticIdentity() const override;
     bool reusesPrefixes() const override;
     int pageTokens() const override;
     std::string refuses(const ServingBatchRequest &request) const override;
     bool prepareSeat(int seat, const ServingBatchRequest &request, std::string &error) override;
     bool writeTokens(int seat, std::uint32_t first, std::span<const std::int32_t> tokens, std::string &error) override;
+    ServingPageBuffer &staging() override;
+    bool stage(std::uint32_t rows, bool image, bool logits, std::string &error) override;
+    const ServingPageBuffer *collect(int seat, std::uint32_t first_page, std::uint32_t rows, ServingStateSource state, bool logits, std::string &error) override;
     bool run(std::span<const serving_step::Command> commands, std::uint32_t steps, ServingWindowResult &result, std::string &error) override;
 
     /** @return Kernels of the captured window as the limit counts them: with its largest body. */
     std::size_t kernels() const;
+    /** @return Free GPU memory that the driver lost while all bodies were captured and the window was built. */
+    std::size_t graphBytes() const;
     /** @return Frames that no request holds, read after the last window. For tests and statistics. */
     std::uint32_t freeFrames() const;
 
