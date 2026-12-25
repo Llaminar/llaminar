@@ -9,6 +9,7 @@
 #pragma once
 
 #include "backends/DeviceId.h"
+#include "collective/PeerPushReduction.h"
 #include "kernels/common/NativeEmbeddingLayout.h"
 #include "kernels/cuda/gemm/CUDAOriginalDecodeProjection.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkKernels.h"
@@ -62,6 +63,12 @@ namespace llaminar2::deepseek4
         std::int32_t *support = nullptr;
         float *probability = nullptr;
         std::int32_t *proposal = nullptr;
+        /**
+         * Columns of this participant when the cards share the vocabulary, else none: then this card has all of them. The logits then hold these columns only,
+         * densely, and the bias is written for them only. Winners, confidence and proposals are those of the whole vocabulary on every card.
+         */
+        int firstColumn = 0, columns = 0;
+        PeerPushBinding peer; ///< Communicator of the shared vocabulary.
     };
 
     /** @brief Sealed native execution of the single-owner greedy Markov recurrence. */

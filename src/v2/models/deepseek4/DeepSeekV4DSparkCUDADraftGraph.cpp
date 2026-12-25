@@ -145,6 +145,12 @@ ComputeGraph DSparkCUDADraftGraph::buildGreedy(std::shared_ptr<const DeepSeekV4P
             .outputEps = m.normEps(), .sinkhornIters = g.sinkhornIterations, .trunk = trunk, .mixes = mixes,
             .scale = gain(G::HCHeadScale), .base = gain(G::HCHeadBase), .gain = gain(G::OutputNorm),
             .mixed = f(B::DSPARK_HEAD_RAW), .output = norm, .post = std::nullopt, .comb = std::nullopt}}));
+    if (auto *const matrix = store.gemmKernel(*head->prepared); halves && DSparkCUDAMarkovStage::sharesVocabulary(*owner, *matrix))
+    {
+        append("dspark.head.markov", DSparkCUDAMarkovStage::makeSharedGreedy(owner, arena, *matrix, InlineSum::between(*split.communicator, split.participant)));
+        graph.setTerminalNode(previous);
+        return graph;
+    }
     append("dspark.head.target_lm", std::make_unique<DraftVocabularyStage>(GEMMStage::Params{
         .device_id = device, .A = norm.tensor, .B = head->tensor, .C = f(B::DSPARK_LOGITS).tensor,
         .m = rows, .n = g.vocab, .k = hidden, .a_buffer_id = B::DSPARK_NORMALIZED, .c_buffer_id = B::DSPARK_LOGITS,

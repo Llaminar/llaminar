@@ -9,6 +9,7 @@
 #include <cuda_fp16.h>
 #include "CUDADSparkGreedyMarkov.h"
 #include "CUDADeepSeekV4DSparkMarkovMath.cuh"
+#include "CUDADeepSeekV4SplitVocabulary.cuh"
 #include "kernels/common/NativeCooperativeKernel.cuh"
 #include "kernels/common/NativeEmbeddingDecode.h"
 #include "kernels/cuda/gemm/CUDADenseK32Activation.cuh"
@@ -49,6 +50,8 @@ namespace
         std::int32_t *support;
         float *probability;
         std::int32_t *proposal;
+        int firstColumn, endColumn; ///< Columns of this card.
+        PeerPushBinding peer;       ///< Without endpoints this card has the whole vocabulary.
     };
 
     constexpr int kHeldConfidence = 4608; ///< Widest confidence operand that a block holds. The release model has 4096 + 256.
@@ -188,21 +191,21 @@ namespace
                 // A warp has about 130 columns per row. Reading them one after the other cost a memory trip per section and column,
                 // 0.6 ms per row. Here the operands of four columns are requested together.
                 constexpr unsigned kColumns = 4;
-                const unsigned vocab = static_cast<unsigned>(a.base.vocab), stride = gridDim.x * warps;
+                const unsigned end = static_cast<unsigned>(a.endColumn), stride = gridDim.x * warps;
                 float embedding[kHeldSections];
 #pragma unroll
                 for (unsigned s = 0; s < kHeldSections; ++s) embedding[s] = a.base.embedding[s * 32u + lane];
-                for (auto first = blockIdx.x * warps + warp; first < vocab; first += kColumns * stride)
+                for (auto first = unsigned(a.firstColumn) + blockIdx.x * warps + warp; first < end; first += kColumns * stride)
                 {
                     float weight[kColumns][kHeldSections], prior[kColumns];
 #pragma unroll
                     for (unsigned i = 0; i < kColumns; ++i)
                     {
                         const unsigned column = first + i * stride;
-                        prior[i] = !lane && column < vocab ? logits[column] : 0.f;
+                        prior[i] = !lane && column < end ? logits[column] : 0.f;
 #pragma unroll
                         for (unsigned s = 0; s < kHeldSections; ++s)
-                            weight[i][s] = column < vocab
+                            weight[i][s] = column < end
                                 ? fp::readWeight<fmt>(a.w2.floatingWeights, std::size_t(column) * kHeldRank + s * 32u + lane) : 0.f;
                     }
 #pragma unroll
@@ -210,12 +213,12 @@ namespace
                     {
                         const unsigned column = first + i * stride;
                         const float bias = heldColumnDot(embedding, weight[i]);
-                        if (!lane && column < vocab) applyBias(a, logits, column, prior[i], bias, best);
+                        if (!lane && column < end) applyBias(a, logits, column, prior[i], bias, best);
                     }
                 }
                 return best;
             }
-            for (auto column = blockIdx.x * warps + warp; column < unsigned(a.base.vocab); column += gridDim.x * warps)
+            for (auto column = unsigned(a.firstColumn) + blockIdx.x * warps + warp; column < unsigned(a.endColumn); column += gridDim.x * warps)
             {
                 const float bias = biasColumn<fmt>(a, column);
                 if (!lane) applyBias(a, logits, column, logits[column], bias, best);
@@ -242,7 +245,7 @@ namespace
             grid.sync();
             auto operands = a.base;
             operands.preNorm += std::size_t(row) * a.base.hidden;
-            operands.logits += std::size_t(row) * a.base.vocab;
+            operands.logits += std::ptrdiff_t(row) * (a.endColumn - a.firstColumn) - a.firstColumn; // Indexed by token.
             operands.confidence += row;
             if (blockIdx.x == 0u)
             {
@@ -264,6 +267,7 @@ namespace
                     if (argmax_better(a.partialValues[b], a.partialIds[b], final.value, final.index))
                         final = {a.partialValues[b], a.partialIds[b]};
                 final = cuda_argmax_block_reduce(final, scratch.warpValues, scratch.warpIds);
+                if (a.peer.endpoints) final = bestOfParticipants(a.peer, final, scratch.confidenceWeight); // This row's confidence is done.
                 if (threadIdx.x == 0u)
                 {
                     if (final.index < 0 || final.index >= a.base.vocab) __trap();
@@ -301,6 +305,11 @@ CUDADSparkGreedyMarkovProgram CUDADSparkGreedyMarkovProgram::prepare(DeviceId de
         b.supportStride <= 0 || b.supportStride > b.vocab || b.support == b.proposal || (a.confidenceFormat != WeightFormat::FP32 && a.confidenceFormat != WeightFormat::BF16 &&
             (a.confidenceFormat != WeightFormat::Q8_0 || (a.hidden + a.rank) % 32 != 0)))
         throw std::invalid_argument("DeepSeek-V4 resident Markov lost its original vocabulary, operand or publication role");
+    const bool shared = b.columns != 0;
+    const int own = shared ? b.columns : b.vocab;
+    if (b.firstColumn < 0 || own <= 0 || b.firstColumn > b.vocab - own || (!shared && b.firstColumn) || shared != (b.peer.endpoints != nullptr) ||
+        (shared && (!b.peer.abort || b.peer.rank < 0 || b.peer.rank >= b.peer.layout.participants || 2 * b.peer.layout.participants > int(threads) || !b.codes.empty())))
+        throw std::invalid_argument("DeepSeek-V4 resident Markov has an incomplete shared vocabulary");
     std::size_t stride = 0;
     if (b.inputFormat == TensorType::Q8_0)
     {
@@ -325,10 +334,11 @@ CUDADSparkGreedyMarkovProgram CUDADSparkGreedyMarkovProgram::prepare(DeviceId de
     default: throw std::invalid_argument("DeepSeek-V4 resident Markov W2 is outside the manifest format contract");
     }
     const NativeArgs args{a, w2, b.inputWeights, b.inputFormat, stride, b.blockRows, b.anchor,
-        b.codes.data(), b.scales.data(), b.partialIds.data(), b.partialValues.data(), b.supportStride, b.support, b.probability, b.proposal};
+        b.codes.data(), b.scales.data(), b.partialIds.data(), b.partialValues.data(), b.supportStride, b.support, b.probability, b.proposal,
+        b.firstColumn, b.firstColumn + own, b.peer};
     const auto native = Boundary::prepare(device, function, threads, 0u, workspaceGeneration);
     // Every block has columns of its own. The winner does not depend on their number: ties go to the lowest identifier.
-    const auto blocks = static_cast<unsigned>(std::min({dsparkMarkovPartials(b.vocab), static_cast<std::size_t>(native.maximumGrid()),
+    const auto blocks = static_cast<unsigned>(std::min({dsparkMarkovPartials(own), static_cast<std::size_t>(native.maximumGrid()),
         b.partialIds.size(), b.partialValues.size()}));
     if (!blocks)
         throw std::invalid_argument("DeepSeek-V4 resident Markov lost its original vocabulary partials");

@@ -8,11 +8,15 @@
 #include <array>
 #include <memory>
 
-namespace llaminar2 { class BufferArena; class IComputeStage; }
+#include <optional>
+
+namespace llaminar2 { class BufferArena; class IComputeStage; class ITensorGemm; }
 namespace llaminar2::deepseek4
 {
 class DeepSeekV4DrafterManifest;
 class DeepSeekV4PreparedDrafter;
+
+class InlineSum;
 
 /** @brief Cold arena declaration and retained Markov graph stage. */
 class DSparkCUDAMarkovStage final
@@ -26,5 +30,17 @@ public:
     /** @brief Bind the original prepared pair and GPU-resident anchor with no host proposal state. */
     [[nodiscard]] static std::unique_ptr<IComputeStage> makeGreedy(
         std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, BufferArena &arena);
+    /** @return Whether the participants of a split drafter can share the vocabulary: BF16 head and floating bias. Other formats keep whole ones on every card. */
+    [[nodiscard]] static bool sharesVocabulary(const DeepSeekV4PreparedDrafter &owner, const ITensorGemm &head);
+    /**
+     * @brief The vocabulary head and makeGreedy() as one stage in which every participant computes its own columns.
+     * @param head Prepared vocabulary matrix of the target. @p owner keeps its store alive.
+     * @param sum Endpoint of the communicator that also joins the halves of the draft layers.
+     */
+    [[nodiscard]] static std::unique_ptr<IComputeStage> makeSharedGreedy(
+        std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, BufferArena &arena, const ITensorGemm &head, const InlineSum &sum);
+private:
+    struct Shared;
+    [[nodiscard]] static std::unique_ptr<IComputeStage> make(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, BufferArena &arena, const Shared *shared);
 };
 } // namespace llaminar2::deepseek4

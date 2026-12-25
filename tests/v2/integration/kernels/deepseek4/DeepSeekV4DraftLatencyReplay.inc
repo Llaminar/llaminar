@@ -265,3 +265,105 @@ TEST_F(DeepSeekV4CUDAKernels, NextNSplitProposalReplay)
         }
     }
 }
+
+/**
+ * @test Each half of a shared DSpark vocabulary gives the head rows, biased logits, winners and confidences of the whole one, bit for bit.
+ *
+ * The other card is scripted: its best tokens come from the whole vocabulary. Two rows, because a scripted card can send only two exchanges ahead. The second row
+ * depends on the winner of the first one, which lies in either half, or in both with equal logits, where the lower identifier wins.
+ */
+TEST_F(DeepSeekV4CUDAKernels, DSparkSharedVocabularyReplay)
+{
+    constexpr int vocab = 9001, rows = 2, hidden = 4096, rank = 256, partials = 282, middle = vocab / 2;
+    constexpr float poison = -77.25f;
+    int ordinal = -1;
+    CUDA_OK(cudaGetDevice(&ordinal));
+    const auto device = llaminar2::DeviceId::cuda(ordinal);
+    ASSERT_NE(llaminar2::getBackendFor(device), nullptr); // Admits the physical metadata that prepare() reads.
+    using Projection = llaminar2::cuda::FloatingDecodeProjection;
+    const auto half = [](float v) { return static_cast<std::uint16_t>(qat::bitsOf(v) >> 16); };
+    DeviceBuffer<float> w1(vocab * rank), h(rows * hidden), confWeight(hidden + rank), embedding(rank), confInput(hidden + rank), partial(partials);
+    DeviceBuffer<std::uint16_t> w2(vocab * rank), head(std::size_t(vocab) * hidden);
+    DeviceBuffer<int> anchor(1), partialId(partials);
+    DeviceBuffer<const float *> a(1), b(1);
+    DeviceBuffer<float *> c(1);
+    struct Results
+    {
+        DeviceBuffer<float> logits{rows * vocab}, bias{vocab}, conf{rows}, probability{rows};
+        DeviceBuffer<int> support{rows}, proposal{rows};
+    } whole, own;
+    const auto states = randomVector(h.count, 401), noise = randomVector(head.count, 402, 0.02f), bias = randomVector(w2.count, 403, 0.02f);
+    upload(h, states);
+    upload(w1, randomVector(w1.count, 404));
+    upload(confWeight, randomVector(confWeight.count, 405));
+    upload(anchor, std::vector<int>{1234});
+    std::vector<std::uint16_t> biasWords(w2.count);
+    std::ranges::transform(bias, biasWords.begin(), half);
+    // Head projection of rows [2, hidden] on the columns [first, first + count), dense, then the program.
+    const auto run = [&](Results &to, int first, int count, const llaminar2::PeerPushBinding &peer) {
+        for (auto *f : {&to.logits, &to.bias, &to.conf, &to.probability}) upload(*f, std::vector<float>(f->count, poison));
+        for (auto *i : {&to.support, &to.proposal}) upload(*i, std::vector<int>(i->count, -5));
+        const bool shared = peer.endpoints != nullptr;
+        const auto program = CUDADSparkGreedyMarkovProgram::prepare(device, {
+            .rows = {vocab, hidden, rank, h.data, embedding.data, to.bias.data, to.logits.data, confInput.data, confWeight.data, WeightFormat::FP32, to.conf.data},
+            .blockRows = rows, .vocab = vocab, .anchor = anchor.data, .inputWeights = w1.data, .biasWeights = Projection{Projection::Encoding::BF16, w2.data, vocab, rank},
+            .partialIds = {partialId.data, partials}, .partialValues = {partial.data, partials}, .supportStride = 1, .support = to.support.data,
+            .probability = to.probability.data, .proposal = to.proposal.data, .firstColumn = shared ? first : 0, .columns = shared ? count : 0, .peer = peer}, 7u);
+        llaminar2::CUDAGraphCapture graph(stream_, ordinal);
+        ASSERT_TRUE(graph.beginCapture());
+        const float *x[]{h.data}, *w[]{reinterpret_cast<const float *>(head.data + std::size_t(first) * hidden)};
+        float *y[]{to.logits.data};
+        ASSERT_TRUE(cudaFp32_stage_batched_projection_pointers(a.data, b.data, c.data, x, w, y, 1, ordinal, stream_));
+        ASSERT_TRUE(cudaFp32x16_tiny_batched_projection(a.data, b.data, c.data, rows, count, hidden, 1, 1, ordinal, stream_, nullptr, nullptr));
+        program.record(stream_, 7u);
+        ASSERT_TRUE(graph.endCapture());
+        ASSERT_TRUE(graph.instantiate());
+        ASSERT_TRUE(graph.launch());
+    };
+    for (const auto &best : {std::vector<int>{100}, std::vector<int>{8000}, std::vector<int>{middle - 1, middle}})
+    {
+        SCOPED_TRACE(best.front());
+        std::vector<std::uint16_t> words(head.count);
+        std::ranges::transform(noise, words.begin(), half);
+        auto biased = biasWords;
+        for (const int column : best) // Best token of both rows. Its bias is zero, so equal columns have equal logits.
+        {
+            for (int k = 0; k < hidden; ++k) words[std::size_t(column) * hidden + k] = half(0.003f * (states[k] + states[hidden + k]));
+            std::fill_n(biased.begin() + std::ptrdiff_t(column) * rank, rank, std::uint16_t{0});
+        }
+        upload(head, words);
+        upload(w2, biased);
+        ASSERT_NO_FATAL_FAILURE(run(whole, 0, vocab, {}));
+        const auto all = download(whole.logits), allBias = download(whole.bias);
+        ASSERT_EQ(download(whole.proposal), std::vector<int>(rows, best.front()));
+        for (const int side : {0, 1})
+        {
+            SCOPED_TRACE(side);
+            const int first = side ? middle : 0, count = side ? vocab - middle : middle;
+            ScriptedPeer peer(side, stream_);
+            std::vector<float> champion[rows];
+            for (int row = 0; row < rows; ++row)
+            {
+                const auto from = all.begin() + row * vocab + (side ? 0 : middle), to = all.begin() + row * vocab + (side ? middle : vocab);
+                const auto top = std::max_element(from, to); // The first one of equal logits.
+                champion[row].resize(ScriptedPeer::columns);
+                champion[row][2 * (1 - side)] = *top;
+                champion[row][2 * (1 - side) + 1] = static_cast<float>(top - all.begin() - row * vocab);
+            }
+            peer.deliver(champion[0]);
+            peer.deliverNext(champion[1]);
+            ASSERT_NO_FATAL_FAILURE(run(own, first, count, peer.binding()));
+            const auto got = download(own.logits), gotBias = download(own.bias);
+            for (int row = 0; row < rows; ++row)
+                EXPECT_EQ(std::memcmp(got.data() + row * count, all.data() + row * vocab + first, std::size_t(count) * sizeof(float)), 0) << "row " << row;
+            EXPECT_TRUE(std::all_of(got.begin() + rows * count, got.end(), [](float v) { return v == poison; }));
+            EXPECT_EQ(std::memcmp(gotBias.data() + first, allBias.data() + first, std::size_t(count) * sizeof(float)), 0);
+            EXPECT_EQ(download(own.proposal), download(whole.proposal));
+            EXPECT_EQ(download(own.support), download(whole.support));
+            EXPECT_EQ(download(own.probability), download(whole.probability));
+            const auto confidence = download(own.conf), wholeConfidence = download(whole.conf);
+            EXPECT_EQ(std::memcmp(confidence.data(), wholeConfidence.data(), confidence.size() * sizeof(float)), 0);
+            EXPECT_TRUE(peer.closedFirstLane(rows));
+        }
+    }
+}

@@ -4,6 +4,7 @@
  */
 #include <cuda_fp16.h> // First: the embedding decoder behind the next header needs its types.
 #include "CUDANextNSplitProposal.h"
+#include "CUDADeepSeekV4SplitVocabulary.cuh"
 #include "kernels/common/NativeCooperativeKernel.cuh"
 #include "kernels/cuda/ops/CUDAInlineRankSum.cuh"
 #include "kernels/cuda/ops/CUDASamplingCommon.cuh"
@@ -122,34 +123,13 @@ namespace
             for (unsigned i = t; i < gridDim.x; i += kThreads)
                 if (argmax_better(b.blockValues[i], b.blockIds[i], best.value, best.index)) best = {b.blockValues[i], b.blockIds[i]};
             best = cuda_argmax_block_reduce(best, s.warpValues, s.warpIds);
-            // Column 2r holds the best logit of participant r, column 2r + 1 its token: an exact float. Everybody else adds zero.
+            best = bestOfParticipants(b.peer, best, s.held); // The held row is used up.
             if (!t)
             {
-                s.slots[0] = best.value;
-                s.slots[1] = static_cast<float>(best.index);
-            }
-            __syncthreads();
-            const unsigned words = 2u * b.peer.layout.participants;
-            if (t < words)
-            {
-                const float mine = t / 2u == unsigned(b.peer.rank) ? s.slots[t & 1u] : 0.f;
-                const unsigned epoch = inlined::epochOf(b.peer, t);
-                inlined::send(b.peer, t, mine, epoch);
-                const float all = inlined::receive(b.peer, t, mine, epoch);
-                s.held[t] = all; // The held row is used up.
-            }
-            __syncthreads();
-            if (!t)
-            {
-                best = {-FLT_MAX, INT_MAX};
-                for (unsigned r = 0; r < unsigned(b.peer.layout.participants); ++r)
-                    if (argmax_better(s.held[2u * r], static_cast<int>(s.held[2u * r + 1u]), best.value, best.index))
-                        best = {s.held[2u * r], static_cast<int>(s.held[2u * r + 1u])};
                 if (best.index < 0 || best.index >= p.vocab || !isfinite(best.value)) __trap();
                 *b.winner = best.index;
                 *b.winnerLogit = best.value;
             }
-            inlined::retire(b.peer, words);
         }
         grid.sync();
         // ---- softmax mass of the other tokens relative to the winner, in the order of nextNPartialMassKernel()
