@@ -336,6 +336,44 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
     }
 
     /**
+     * @brief Fold the eight history rows of the ratio-4 interval that ends at @p position into @p vec. All of them are requested together.
+     * @param read Loads (position, channel, score, value) with the bias of the position in the score. Entries 0..3 belong to the previous interval.
+     * @return Share of this thread in the sum of squares.
+     */
+    template <class Read>
+    __device__ __forceinline__ float foldHistory(int position, int d, const Read &read, float *vec)
+    {
+        const int t = threadIdx.x;
+        float sq = 0.0f;
+#pragma unroll
+        for (int half = 0; half < 2; ++half)
+        {
+            const int c = t + 256 * half;
+            if (c >= d) continue;
+            float score[8], kv[8];
+#pragma unroll
+            for (int e = 0; e < 8; ++e) read(position - 7 + e, e < 4 ? c : d + c, score[e], kv[e]);
+            float m = -FLT_MAX;
+#pragma unroll
+            for (int e = 0; e < 8; ++e)
+                if (position - 7 + e >= 0) m = fmaxf(m, score[e]);
+            float sum = 0.0f, acc = 0.0f;
+#pragma unroll
+            for (int e = 0; e < 8; ++e)
+                if (position - 7 + e >= 0)
+                {
+                    const float w = expf(score[e] - m);
+                    sum += w;
+                    acc = fmaf(w, kv[e], acc);
+                }
+            const float value = acc / sum;
+            vec[c] = value;
+            sq = fmaf(value, value, sq);
+        }
+        return sq;
+    }
+
+    /**
      * @brief commitCompressorSingleRow() for ratio 4 with the eight history rows requested together.
      * Every fourth position completes a pool entry. Read one after another, as the shared program does, its rows cost sixteen round trips.
      */
@@ -346,44 +384,16 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
         const auto &a = state.pool;
         const auto &g = a.geometry;
         static_assert(Ratio == 4 && Dim <= 512);
-        const int d = g.headDim, width = g.projectionWidth(), block = position / 4, t = threadIdx.x;
+        const int d = g.headDim, width = g.projectionWidth(), block = position / 4;
         if (position < 0 || block >= g.poolRows) cuda_detail::invalidDeviceState();
         if (position % 4 == 3)
         {
-            float sq = 0.0f;
-#pragma unroll
-            for (int half = 0; half < 2; ++half)
-            {
-                const int c = t + 256 * half;
-                if (c >= d) continue;
-                float score[8], kv[8];
-#pragma unroll
-                for (int e = 0; e < 8; ++e)
-                {
-                    // Entries 0..3 belong to the previous interval, 4..7 to the one that ends here.
-                    const int p = position - 7 + e, channel = e < 4 ? c : d + c;
-                    const std::size_t at = std::size_t(p < 0 ? 0 : p % 8) * width + channel;
-                    score[e] = e == 7 ? a.score[channel] : a.stateScore[at];
-                    kv[e] = e == 7 ? a.kv[channel] : a.stateKV[at];
-                }
-                score[7] = score[7] + a.ape[std::size_t(position % 4) * width + d + c];
-                float m = -FLT_MAX;
-#pragma unroll
-                for (int e = 0; e < 8; ++e)
-                    if (position - 7 + e >= 0) m = fmaxf(m, score[e]);
-                float sum = 0.0f, acc = 0.0f;
-#pragma unroll
-                for (int e = 0; e < 8; ++e)
-                    if (position - 7 + e >= 0)
-                    {
-                        const float w = expf(score[e] - m);
-                        sum += w;
-                        acc = fmaf(w, kv[e], acc);
-                    }
-                const float value = acc / sum;
-                bank.vec[c] = value;
-                sq = fmaf(value, value, sq);
-            }
+            const float sq = foldHistory(position, d, [&](int p, int channel, float &score, float &kv) {
+                const std::size_t at = std::size_t(p < 0 ? 0 : p % 8) * width + channel;
+                score = p == position ? a.score[channel] : a.stateScore[at];
+                kv = p == position ? a.kv[channel] : a.stateKV[at];
+                if (p == position) score = score + a.ape[std::size_t(position % 4) * width + channel];
+            }, bank.vec);
             cuda_detail::finishCompletedCompressorInterval(a, block, sq, bank);
             __syncthreads();
         }

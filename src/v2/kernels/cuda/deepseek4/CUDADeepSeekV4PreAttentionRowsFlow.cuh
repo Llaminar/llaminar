@@ -176,6 +176,63 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         return s;
     }
 
+    /**
+     * @brief Commit the ratio-4 state of all rows like commitRow() row after row, but publish the pool entries first.
+     * @details The rows from a completed entry on wait for it. Its fold therefore takes the rows of this forward from their projections and only older ones from
+     * the carried state, which is replaced after the last fold. A row replaces the state of eight positions before it, which no fold of the forward reads: at most
+     * six rows. Until the projections are there, the block runs one fold without a result, so that its code is loaded when the rows begin to wait.
+     * @param of State binding of a row. @param await Waits for the projections of a row. @param ready Reports the entry that a row has completed.
+     * @param elsewhere Place for the entry of the rehearsal.
+     */
+    template <int Dim, CompressedStream Kind, IndexerStorage Storage, class Of, class Completes, class Await, class Ready>
+    __device__ __forceinline__ void commitRows(unsigned rows, int start, const Of &of, const Completes &completes, const Await &await, const Ready &ready,
+                                               void *elsewhere, cuda_detail::CompressorIntervalScratch &bank)
+    {
+        static_assert(kMaxRows <= 8u);
+        bool rehearsal = flow::again(1u) != 0u;
+#pragma unroll 1
+        for (unsigned r = 0; r < rows;)
+        {
+            if (!completes(r)) { ++r; continue; }
+            if (!rehearsal)
+#pragma unroll 1
+                for (unsigned j = 0; j <= r; ++j) await(j);
+            const int position = start + int(r);
+            auto a = fixedState<4, Dim, Kind, Storage>(of(r)).pool;
+            const int d = a.geometry.headDim, width = a.geometry.projectionWidth();
+            if (position / 4 >= a.geometry.poolRows) cuda_detail::invalidDeviceState();
+            __syncthreads();
+            const float sq = foldHistory(position, d, [&](int p, int channel, float &score, float &kv) {
+                if (p >= start)
+                {
+                    const auto from = of(unsigned(p - start)).pool;
+                    score = from.score[channel] + a.ape[std::size_t(p % 4) * width + channel];
+                    kv = from.kv[channel];
+                }
+                else
+                {
+                    const std::size_t at = std::size_t(p < 0 ? 0 : p % 8) * width + channel;
+                    score = a.stateScore[at];
+                    kv = a.stateKV[at];
+                }
+            }, bank.vec);
+            if (rehearsal) a.pool = static_cast<std::uint8_t *>(elsewhere);
+            cuda_detail::finishCompletedCompressorInterval(a, rehearsal ? 0 : position / 4, sq, bank);
+            __syncthreads();
+            if (rehearsal) rehearsal = false;
+            else ready(r++);
+        }
+#pragma unroll 1
+        for (unsigned r = 0; r < rows; ++r)
+        {
+            const auto state = fixedState<4, Dim, Kind, Storage>(of(r));
+            if ((start + int(r)) / 4 >= state.pool.geometry.poolRows) cuda_detail::invalidDeviceState();
+            await(r);
+            cuda_detail::writeCompressorCurrentCarry(state.pool, state.stateKV, state.stateScore, start + int(r));
+        }
+        __syncthreads();
+    }
+
     // ---------------------------------------------------------------------------------------------- projections
     using RowsSchedule = decode_flow::PreAttentionRowsSchedule;
     /** @brief Round the row in @p v for all holders of the 128 columns @p block and publish it. @param inverse Travels with it. */
@@ -758,15 +815,19 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
             }
             else if (job == Jobs::State && compressed())
             {
-#pragma unroll 1
-                for (unsigned r = 0; r < rows; ++r)
+                if constexpr (Selected)
+                    commitRows<512, CompressedStream::Attention, IndexerStorage::MXFP4>(rows, int(start()),
+                        [&](unsigned r) { return stateOf(args.compressedAttention, all[r], all[r].compressorKV, all[r].compressorScore); }, completes,
+                        [&](unsigned r) { all.phase(r).await(States, stateBlocks()); }, [&](unsigned r) { all.phase(r).arrive(EntryReady); }, banks[0].discarded,
+                        scratch.compressor);
+                else
                 {
-                    const auto state = stateOf(args.compressedAttention, all[r], all[r].compressorKV, all[r].compressorScore);
-                    const unsigned position = start() + r;
-                    all.phase(r).await(States, stateBlocks());
-                    if constexpr (Selected) commitRow<4, 512, CompressedStream::Attention, IndexerStorage::MXFP4>(state, int(position), scratch.compressor);
-                    else
+#pragma unroll 1
+                    for (unsigned r = 0; r < rows; ++r)
                     {
+                        const auto state = stateOf(args.compressedAttention, all[r], all[r].compressorKV, all[r].compressorScore);
+                        const unsigned position = start() + r;
+                        all.phase(r).await(States, stateBlocks());
                         if (position / 128u >= unsigned(state.pool.geometry.poolRows)) cuda_detail::invalidDeviceState();
                         if (completes(r))
                         {
@@ -775,22 +836,18 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                             finishInterval(state, position, banks[r].folded, scratch.compressor);
                         }
                         cuda_detail::writeCompressorCurrentCarry(intervalPool(state), state.stateKV, state.stateScore, int(position));
+                        __syncthreads();
+                        if (completes(r)) all.phase(r).arrive(EntryReady);
                     }
-                    __syncthreads();
-                    if (completes(r)) all.phase(r).arrive(EntryReady);
                 }
             }
             else if constexpr (Selected)
             {
                 if (job == Jobs::IndexState)
-#pragma unroll 1
-                    for (unsigned r = 0; r < rows; ++r)
-                    {
-                        all.phase(r).await(IndexState, stateBlocks());
-                        commitRow<4, 128, CompressedStream::Indexer, IndexerStorage::HopperE4M3>(
-                            stateOf(args.compressedIndexer, all[r], all[r].indexerKV, all[r].indexerScore), int(start() + r), scratch.compressor);
-                        all.phase(r).arrive(IndexCommit);
-                    }
+                    commitRows<128, CompressedStream::Indexer, IndexerStorage::HopperE4M3>(rows, int(start()),
+                        [&](unsigned r) { return stateOf(args.compressedIndexer, all[r], all[r].indexerKV, all[r].indexerScore); }, completes,
+                        [&](unsigned r) { all.phase(r).await(IndexState, stateBlocks()); }, [&](unsigned r) { all.phase(r).arrive(IndexCommit); }, banks[0].discarded,
+                        scratch.compressor);
                 else if (job >= Jobs::First && job - Jobs::First < rows)
                 {
                     const unsigned r = job - Jobs::First, visible = visibleKeys(r), topK = unsigned(indexer.topK);
