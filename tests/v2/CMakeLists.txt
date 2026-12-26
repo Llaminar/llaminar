@@ -23353,8 +23353,10 @@ add_v2_test(V2_Integration_PooledMoEContinuousBatchingE2E
 add_v2_test(V2_Integration_PooledOwnStateContinuousBatchingE2E
     COMMAND $<TARGET_FILE:v2_integration_continuous_batching_cpu>
         --gtest_filter=PooledCPUBatchingOwnState*.*:SingleRequestServing.*:PooledCPUBatchingImages.*:BenchmarkOnPool.*
-    LABELS "V2;Integration;Serving;ContinuousBatching;Pooled;MoE;Regression"
-    MPI_PROCS 1)
+    LABELS "V2;Integration;ProductionTestPreflight;Serving;ContinuousBatching;Pooled;MoE;CPU;DeviceFree;Regression"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 600
+    ENVIRONMENT "LLAMINAR_PERF_STATS_JSON=${CMAKE_CURRENT_BINARY_DIR}/pooled_own_state_perf_stats.json")
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PooledOwnStateContinuousBatchingE2E)
 
 # Qwen4exp on the paged pool. Its published size does not fit a test, and production refuses
 # any other. This program compiles the two files that check the geometry from copies that
@@ -23402,9 +23404,17 @@ target_link_libraries(v2_integration_reduced_qwen4exp_serving
     GTest::gtest
     MPI::MPI_CXX
 )
+# The preflight compares the bytes of requests together, alone and without MTP; prefixes, tiers and pressure follow below.
+add_v2_test(V2_Integration_PooledQwen4ExpServingBytes
+    COMMAND $<TARGET_FILE:v2_integration_reduced_qwen4exp_serving>
+        --gtest_filter=PooledCPUBatchingOwnState/Qwen4Exp.*:PooledCPUBatchingMTPQwen4Exp.*
+    LABELS "V2;Integration;ProductionTestPreflight;Serving;ContinuousBatching;Pooled;MTP;MoE;CPU;DeviceFree;Regression"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 600
+    ENVIRONMENT "LLAMINAR_PERF_STATS_JSON=${CMAKE_CURRENT_BINARY_DIR}/pooled_qwen4exp_bytes_perf_stats.json")
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PooledQwen4ExpServingBytes)
 add_v2_test(V2_Integration_PooledQwen4ExpContinuousBatchingE2E
     COMMAND $<TARGET_FILE:v2_integration_reduced_qwen4exp_serving>
-        --gtest_filter=PooledCPUBatchingOwnState*/Qwen4Exp.*:PooledCPUBatchingMTPQwen4Exp*.*
+        --gtest_filter=PooledCPUBatchingOwnStatePrefix/Qwen4Exp.*:PooledCPUBatchingOwnStateDisk/Qwen4Exp.*:PooledCPUBatchingOwnStateTightPool/Qwen4Exp.*:PooledCPUBatchingMTPQwen4ExpRam.*:PooledCPUBatchingMTPQwen4ExpDisk.*
     LABELS "V2;Integration;Serving;ContinuousBatching;Pooled;MTP;MoE;Regression"
     MPI_PROCS 1
     ENVIRONMENT "LLAMINAR_PERF_STATS_JSON=${CMAKE_CURRENT_BINARY_DIR}/pooled_qwen4exp_perf_stats.json")
