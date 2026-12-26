@@ -1,9 +1,10 @@
 /**
  * @file Test__Q16AdaptiveBlockEncoder.cpp
- * @brief The Q16_1 block encoder gives the bytes of its scalar definition.
+ * @brief The Q16_1 block encoders give the bytes of their scalar definition.
  */
 #include "tensors/BlockStructures.h"
 #include "tensors/Q16AdaptiveBlockEncoder.h"
+#include "tensors/Q16QuantizeSIMD.h"
 
 #include <gtest/gtest.h>
 
@@ -43,15 +44,25 @@ Block defined(const float *source, std::size_t count)
 }
 
 template <typename Block>
-void expectDefined(const std::vector<float> &source)
+void expectEqual(const Block &block, const Block &expected)
 {
-    Block block;
-    std::memset(&block, 0x5a, sizeof(block));
-    encodeAdaptiveQ16Block(source.data(), source.size(), block);
-    const auto expected = defined<Block>(source.data(), source.size());
     EXPECT_EQ(std::bit_cast<std::uint32_t>(block.d), std::bit_cast<std::uint32_t>(expected.d));
     EXPECT_EQ(block.sum_qs, expected.sum_qs);
     EXPECT_TRUE(std::equal(std::begin(block.qs), std::end(block.qs), std::begin(expected.qs)));
+}
+
+/** @brief Pages use the first encoder; tensors and the ring use the second, which picks the instruction set at run time. */
+template <typename Block>
+void expectDefined(const std::vector<float> &source)
+{
+    const auto expected = defined<Block>(source.data(), source.size());
+    Block page, tensor;
+    std::memset(&page, 0x5a, sizeof(page));
+    std::memset(&tensor, 0x5a, sizeof(tensor));
+    encodeAdaptiveQ16Block(source.data(), source.size(), page);
+    q16_detail::quantizeQ16Block(source.data(), tensor, source.size(), activeISALevel());
+    expectEqual(page, expected);
+    expectEqual(tensor, expected);
 }
 
 template <typename Block>
