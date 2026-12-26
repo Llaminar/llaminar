@@ -46,6 +46,8 @@
 #include "kernels/cpu/gemm/FloatingPointGemmKernel.h"
 #endif
 #include "kernels/cpu/gemm/CPUNativeOrderedKTile.h"
+#include "kernels/cpu/gemm/CPUNativeQuantisedCodebookPanelsAVX512.h"
+#include "kernels/cpu/gemm/CPUNativeQuantisedCodebookPanelsAVX2.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.h"
 #include "loaders/ModelLoader.h"
 #include "tensors/Tensors.h"
@@ -3496,12 +3498,22 @@ namespace
                 record.tags.at("route") == "two_row_n_major" ||
                 record.tags.at("route") == "two_row_pair_grid" ||
                 record.tags.at("route") == "four_row_grid" ||
-                record.tags.at("route") == "packed_panel");
+                record.tags.at("route") == "packed_panel" ||
+                record.tags.at("route") == "l1_codebook_panel");
             if (record.tags.at("route") == "packed_panel")
             {
                 EXPECT_EQ(record.tags.at("requested_policy"), "Auto");
                 EXPECT_EQ(record.tags.at("task_grid"), "n_strip_all_rows");
                 EXPECT_GE(std::stoi(record.tags.at("m")), x86_panel::min_rows);
+            }
+            if (record.tags.at("route") == "l1_codebook_panel")
+            {
+                EXPECT_EQ(record.tags.at("requested_policy"), "Auto");
+                EXPECT_EQ(record.tags.at("effective_policy"), "L1CodebookPanel");
+                EXPECT_EQ(record.tags.at("task_grid"), "full_chunk_row_bands");
+                EXPECT_GE(
+                    std::stoi(record.tags.at("m")),
+                    record.tags.at("isa") == "AVX2" ? 8 : 16);
             }
             EXPECT_GT(std::stoi(record.tags.at("parallel_tasks")), 0);
             if (record.tags.at("route") == "two_row_pair_grid")
@@ -3878,8 +3890,21 @@ namespace
             CPUNativeQuantisedGemmKernel kernel(weights.get());
             ASSERT_TRUE(kernel.isValid()) << format.name;
 #if !defined(__aarch64__)
-            panel_formats += x86_panel::formatFor(kernel.packedWeights().encoding,
-                kernel.packedWeights().codebook_id) != x86_panel::Format::None;
+            const bool has_l1_panel =
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+                (activeISALevel() >= ISALevel::AVX512 &&
+                 ((kernel.packedWeights().usesSignedInt8SingleScale() &&
+                   !kernel.packedWeights().is_asymmetric) ||
+                  codebook_panels::supportsCodebookPanelAVX512(kernel.packedWeights()))) ||
+#endif
+#if defined(__AVX2__)
+                (activeISALevel() == ISALevel::AVX2 &&
+                 codebook_panels_avx2::supportsCodebookPanelAVX2(kernel.packedWeights())) ||
+#endif
+                false;
+            panel_formats += (has_l1_panel ||
+                x86_panel::formatFor(kernel.packedWeights().encoding,
+                    kernel.packedWeights().codebook_id) != x86_panel::Format::None);
 #endif
 
             std::vector<float> serial(
@@ -3966,6 +3991,14 @@ namespace
                 // The decode-once panel replaces only ordinary Auto prefill.
                 EXPECT_EQ(record.tags.at("requested_policy"), "Auto");
                 EXPECT_EQ(record.tags.at("task_grid"), "n_strip_all_rows");
+                EXPECT_EQ(record.tags.at("threads"), "1");
+                observed_panel_launches += record.count;
+            }
+            else if (record.tags.at("route") == "l1_codebook_panel")
+            {
+                EXPECT_EQ(record.tags.at("requested_policy"), "Auto");
+                EXPECT_EQ(record.tags.at("effective_policy"), "L1CodebookPanel");
+                EXPECT_EQ(record.tags.at("task_grid"), "full_chunk_row_bands");
                 EXPECT_EQ(record.tags.at("threads"), "1");
                 observed_panel_launches += record.count;
             }
@@ -4361,6 +4394,18 @@ namespace
                 EXPECT_EQ(record.tags.at("requested_policy"), "Auto");
                 EXPECT_EQ(record.tags.at("task_grid"), "n_strip_all_rows");
                 EXPECT_EQ(record.tags.at("m"), "64");
+                packed_panel_launches += record.count;
+                kpart_launches += record.count;
+                continue;
+            }
+            if (record.tags.at("route") == "l1_codebook_panel")
+            {
+                EXPECT_EQ(record.tags.at("requested_policy"), "Auto");
+                EXPECT_EQ(record.tags.at("effective_policy"), "L1CodebookPanel");
+                EXPECT_EQ(record.tags.at("task_grid"), "full_chunk_row_bands");
+                EXPECT_GE(
+                    std::stoi(record.tags.at("m")),
+                    record.tags.at("isa") == "AVX2" ? 8 : 16);
                 packed_panel_launches += record.count;
                 kpart_launches += record.count;
                 continue;

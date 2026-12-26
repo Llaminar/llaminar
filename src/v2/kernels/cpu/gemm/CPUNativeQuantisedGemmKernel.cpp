@@ -27,6 +27,61 @@
 
 namespace llaminar2::cpu::native_quantised
 {
+#if defined(__AVX2__) || (defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__))
+    namespace
+    {
+        void recordPrefillNativeL1PanelLaunch(
+            const CPUNativeQuantisedPackedWeights &packed,
+            int m,
+            int policy_n,
+            const char *isa_name,
+            int row_tile,
+            const char *task_grid,
+            int k_tile_blocks,
+            int k_tiles,
+            int parallel_tasks,
+            int workers) noexcept
+        {
+            if ((!omp_in_parallel() || omp_get_thread_num() == 0) &&
+                PerfStatsCollector::isDomainEnabled("kernel"))
+            {
+                try
+                {
+                    PerfStatsCollector::addCounter(
+                        "kernel",
+                        "cpu_native_quantised_prefill_gemm_launch",
+                        1.0,
+                        "gemm",
+                        {},
+                        PerfStatsCollector::Tags{
+                            {"m", std::to_string(m)},
+                            {"n", std::to_string(packed.N)},
+                            {"policy_n", std::to_string(policy_n)},
+                            {"k", std::to_string(packed.K)},
+                            {"codebook", std::to_string(packed.codebook_id)},
+                            {"build_isa", compiledNativeQuantisedBuildISAName()},
+                            {"isa", isa_name},
+                            {"route", "l1_codebook_panel"},
+                            {"row_tile", std::to_string(row_tile)},
+                            {"requested_policy", "Auto"},
+                            {"effective_policy", "L1CodebookPanel"},
+                            {"n_block_chunks", "1"},
+                            {"task_grid", task_grid},
+                            {"k_tile_blocks", std::to_string(k_tile_blocks)},
+                            {"k_tiles", std::to_string(k_tiles)},
+                            {"parallel_tasks", std::to_string(parallel_tasks)},
+                            {"reduction_tasks", "0"},
+                            {"threads", std::to_string(workers)},
+                        });
+                }
+                catch (...)
+                {
+                }
+            }
+        }
+    } // namespace
+#endif
+
 #if defined(__AVX2__)
     namespace
     {
@@ -3331,6 +3386,22 @@ namespace llaminar2::cpu::native_quantised
                         total_half_chunks, half_row_bands);
                 }
             };
+            for (int p = 0; p < num_projections; ++p)
+            {
+                const auto &meta = metas[static_cast<size_t>(p)];
+                recordPrefillNativeL1PanelLaunch(
+                    *meta.packed,
+                    m,
+                    policy_ns[p],
+                    "AVX512",
+                    use_fullchunk_team ? 6 : 8,
+                    use_fullchunk_team ? "full_chunk_row_bands" : "half_chunk_row_bands",
+                    meta.bpt,
+                    meta.k_tiles,
+                    use_fullchunk_team ? (meta.full_chunks * full_row_bands)
+                                       : (meta.half_chunks * half_row_bands),
+                    workers);
+            }
             OMP_WORKSHARE_REGION(run_all);
             return true;
         }
@@ -3482,6 +3553,17 @@ namespace llaminar2::cpu::native_quantised
                     runPrefillQ8HalfChunkBundleInTeam(shared_q8, m, k_blocks, &meta, 1, hc, half_row_bands);
                 }
             };
+            recordPrefillNativeL1PanelLaunch(
+                packed,
+                m,
+                policy_n,
+                "AVX512",
+                use_fullchunk_team ? 6 : 8,
+                use_fullchunk_team ? "full_chunk_row_bands" : "half_chunk_row_bands",
+                bpt,
+                k_tiles,
+                use_fullchunk_team ? (fc * full_row_bands) : (hc * half_row_bands),
+                workers);
             OMP_WORKSHARE_REGION(run_all);
             return true;
         }
@@ -4275,6 +4357,21 @@ namespace llaminar2::cpu::native_quantised
                     shared_q8, low_ptr, dr_ptr, m, k_blocks, metas_ptr, num_projections,
                     total_full_chunks, row_bands);
             };
+            for (int p = 0; p < num_projections; ++p)
+            {
+                const auto &meta = metas[static_cast<size_t>(p)];
+                recordPrefillNativeL1PanelLaunch(
+                    *meta.packed,
+                    m,
+                    policy_ns[p],
+                    "AVX2",
+                    4,
+                    "full_chunk_row_bands",
+                    meta.bpt,
+                    meta.k_tiles,
+                    meta.full_chunks * row_bands,
+                    workers);
+            }
             OMP_WORKSHARE_REGION(run_all);
             return true;
         }
@@ -4371,6 +4468,17 @@ namespace llaminar2::cpu::native_quantised
                 runPrefillNativeFullChunkBundleInTeamAVX2(
                     shared_q8, low_ptr, dr_ptr, m, k_blocks, &meta, 1, fc, row_bands);
             };
+            recordPrefillNativeL1PanelLaunch(
+                packed,
+                m,
+                policy_n,
+                "AVX2",
+                4,
+                "full_chunk_row_bands",
+                bpt,
+                k_tiles,
+                fc * row_bands,
+                workers);
             OMP_WORKSHARE_REGION(run_all);
             return true;
         }
