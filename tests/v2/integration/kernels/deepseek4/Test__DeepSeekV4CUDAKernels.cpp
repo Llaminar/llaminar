@@ -63,6 +63,8 @@
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT) && CUDART_VERSION >= 13000
 #include "backends/cuda/CUDAHardwareMetadata.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillPostAttention.h"
+#include "DeepSeekV4StandaloneIngressReplay.h"
+#include "DeepSeekV4StandaloneFusedWoReplay.h"
 #include "backends/BackendManager.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4CountedPreAttention.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4FusedWo.h"
@@ -174,7 +176,7 @@ protected:
         std::barrier<> &ready;
     };
     const PeerReplay *peer_ = nullptr;
-    enum class GroupedReplay { Mixer, JoinedHCA, JoinedWindow, JoinedCSA, JoinedDecoded, TerminalWindow, TerminalHCA,
+    enum class GroupedReplay { Mixer, JoinedHCA, JoinedWindow, TransposedWindow, JoinedCSA, JoinedDecoded, TerminalWindow, TerminalHCA,
         InteriorHCA, InteriorCSA, ExactWindow, ExactHCA, ExactCSA, GeneralWindow, GeneralHCA, GeneralCSA,
         VariableWindow, VariableHCA, VariableCSA, MappedVerifier };
     static constexpr bool usesVariableHeads(GroupedReplay scenario) noexcept
@@ -202,7 +204,8 @@ protected:
     void replayCountedPreSum(GroupedReplay scenario, WoReplay woMode, DeviceBuffer<float> &postTrunk,
         const llaminar2::deepseek4::cuda::PackedPrefillPostAttentionProgram &post,
         const llaminar2::deepseek4::cuda::PackedPrefillPostAttentionProgram &oraclePost, DeviceBuffer<int> &visits,
-        llaminar2::DeviceRowRange rows, DeviceBuffer<int> &live, int ordinal, std::uint64_t generation, bool priorTape = false);
+        llaminar2::DeviceRowRange rows, DeviceBuffer<int> &live, int ordinal, std::uint64_t generation, bool priorTape = false,
+        const llaminar2::deepseek4::cuda::PackedPrefillPostAttentionProgram *keptPost = nullptr, DeviceBuffer<int> *keptRow = nullptr);
 #endif
 #if CUDART_VERSION >= 13000
     /** @brief Same 1M history, compact carries and reference graphs for both fixed-row grids. */
@@ -211,7 +214,7 @@ protected:
 #endif
     enum class HeadReplay { Original, MappedRoot, MappedReceiver, Direct, InlineSum };
     void replayHeadIngress(HeadReplay transport, int width = 256);
-    enum class PackedPostReplay { Arithmetic, JoinedGrid, PortablePreSum, PublishedVerifier };
+    enum class PackedPostReplay { Arithmetic, PortablePreSum, PublishedVerifier };
 
     /** @brief Replay arithmetic or observe the joined native graph's submitted work. */
     void replayPackedPrefillPost(int capacity, bool replayChunkExtents, int routerExperts = 0,
@@ -1010,6 +1013,7 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeCompressorCommitReplay)
     }
 }
 
+#include "DeepSeekV4SeparateDecodeOutput.inc"
 #include "DeepSeekV4DecodeOutputReplay.inc"
 #include "DeepSeekV4DecodeIngressReplay.inc"
 #include "DeepSeekV4ScriptedPeer.inc"
@@ -1044,6 +1048,11 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeCompressorCommitReplay)
 #include "DeepSeekV4DSparkHCTapeReplay.inc"
 #include "DeepSeekV4DSparkGreedyMarkovReplay.inc"
 #include "DeepSeekV4DraftLatencyReplay.inc"
+#include "DeepSeekV4HCWriteMixReplay.inc"
+#include "DeepSeekV4HashRouterReplay.inc"
+#include "DeepSeekV4PreHCWriteMixReplay.inc"
+#include "DeepSeekV4PrefillRowFinishReplay.inc"
+#include "DeepSeekV4SelectorKeyImageReplay.inc"
 #include "DeepSeekV4PackedDecodePostAttentionReplay.inc"
 #include "DeepSeekV4HopperPostReplay.inc"
 

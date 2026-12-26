@@ -30,6 +30,9 @@ struct SparseWoPublication
     { return stripe + layout.operandWord(row,h,0u); }
     __device__ __forceinline__ void pair(std::uint16_t *head_output,int d,float2 y) const
     { *reinterpret_cast<std::uint32_t *>(head_output+d) = pairRNE(y.x,y.y); }
+    /** @brief Dims [d, d+8), d a multiple of eight. */
+    __device__ __forceinline__ void octet(std::uint16_t *head_output,int d,float4 low,float4 high) const
+    { *reinterpret_cast<uint4 *>(head_output+d) = make_uint4(pairRNE(low.x,low.y),pairRNE(low.z,low.w),pairRNE(high.x,high.y),pairRNE(high.z,high.w)); }
 };
 
 /** @brief Variable-width pre-sums reuse the original packed key layout. The
@@ -81,7 +84,7 @@ __device__ __forceinline__ void fusedWoPhase(const FusedWoArguments &a, const De
     {
         const cuda_detail::CountedPredecodedSparseArgs sparse{a.sparse,a.scratch.decoded.operandImage,a.scratch.decoded.layout,resident};
         if constexpr (Member == FusedWoMember::Transposed)
-            cuda_detail::swSparseAttentionBody<Joined>(sparse, publication, aligned);
+            cuda_detail::swSparseAttentionBody<Joined>(sparse, publication, aligned, maps.decodedKeys);
         else
             cuda_detail::sparseAttentionBody<true, cuda_detail::CountedPredecodedSparseArgs, SparseWoPublication,
                 false, Joined, false, false, LiveProjectionGrid ? cuda_detail::JoinedHeadLayout::Original :
@@ -119,7 +122,8 @@ __device__ __forceinline__ void fusedWoPhase(const FusedWoArguments &a, const De
         const auto &s=a.output.stripe; const auto &f=a.output.full;
         return f.input==s.output && f.groups==1u && f.reduction==s.groups*s.columns && f.reduction%K==0u && s.columns%128u==0u;
     };
-    projectLive(a.output.stripe,maps.stripe,ring,ready,rows,direct() ? a.output.planes : nullptr);
+    projectLive(a.output.stripe,maps.stripe,ring,ready,rows,direct() ? a.output.planes : nullptr,nullptr,
+        prefillTailFirst(rows,a.sparse.tailTile));
     grid.sync();
     if (direct())
     {
@@ -132,9 +136,23 @@ __device__ __forceinline__ void fusedWoPhase(const FusedWoArguments &a, const De
     else producePlane(a.output.full,a.output.planes,rows,cap);
     asm volatile("fence.proxy.async.global;" ::: "memory");
     grid.sync();
-    if (a.output.bf16Sum && (a.output.full.groups != 1u || a.output.full.columns % 128u)) cuda_detail::invalidDeviceState();
-    projectLive(a.output.full,maps.full,ring,ready,rows,
-        a.output.bf16Sum ? reinterpret_cast<std::uint16_t *>(a.output.full.output) : nullptr);
+    if (a.output.bf16Sum && (a.sparse.tailTile || a.output.full.groups != 1u || a.output.full.columns % 128u)) cuda_detail::invalidDeviceState();
+    if (a.output.bf16Sum)
+    {
+        if (a.output.sum.active())
+        {
+            if (!pre_attention::thread()) ::llaminar2::cuda::inline_bank_sum::awaitRetired(a.output.sum.peer);
+            __syncthreads();
+        }
+        projectLive<true>(a.output.full,maps.full,ring,ready,rows,reinterpret_cast<std::uint16_t *>(a.output.full.output),&a.output.sum);
+        if (a.output.sum.active())
+        {
+            __threadfence_system(); // Every thread orders its own stores to the peer before the announcement.
+            grid.sync();
+            if (!pre_attention::block() && !pre_attention::thread()) ::llaminar2::cuda::inline_bank_sum::publish(a.output.sum.peer);
+        }
+    }
+    else projectLive(a.output.full,maps.full,ring,ready,rows,nullptr,nullptr,prefillTailFirst(rows,a.sparse.tailTile));
 #elif defined(__CUDA_ARCH__)
     cuda_detail::invalidDeviceState();
 #endif

@@ -29,6 +29,7 @@ namespace llaminar2::deepseek4
         std::optional<PeerStripe> peer = {};
         std::optional<DecodeAttentionLayout> decodeLayout = {}; ///< Required for a fixed TP projection owner.
         std::optional<GridVisitBinding> visit{}; ///< Diagnostic only; shared with this layer's post grid.
+        TensorBase *terminalRow = nullptr; ///< Count and token of the only row kept behind the last prefill attention.
     };
 
     /** @brief Contract the attention cut under its participant's native capture envelope.

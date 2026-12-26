@@ -31,14 +31,4 @@ namespace llaminar2::deepseek4
             : (signature ^ static_cast<std::uint8_t>(arithmetic)) * 1099511628211ull;
     }
 
-    [[nodiscard]] constexpr std::string_view countedRoutedArithmeticName(CountedRoutedArithmetic arithmetic)
-    {
-        switch (arithmetic)
-        {
-        case CountedRoutedArithmetic::ExactQ8: return "exact-q8";
-        case CountedRoutedArithmetic::GroupedBF16: return "grouped-bf16";
-        }
-        return {};
-    }
-
 }

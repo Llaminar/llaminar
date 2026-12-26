@@ -68,17 +68,6 @@ namespace llaminar2::deepseek4::cuda
         [[nodiscard]] static DecodeOutputProgram prepare(DeviceId device, DecodeOutputBinding binding,
             std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve);
 
-        /**
-         * @brief Prepare a resident one-row projection that ends before the graph-owned TP sum.
-         * @param device Participant owning the local wo_a/wo_b operands and workspace.
-         * @param binding Native local source rectangles and one exact FP32 partial row.
-         * @param workspaceGeneration Original lease generation through replay.
-         * @param reserve Processor reservation for concurrent original services.
-         * @return Immutable ready-to-record producer with no HC side effect.
-         */
-        [[nodiscard]] static DecodeOutputProgram preparePartial(DeviceId device, AttentionOutputPartialBinding binding,
-            std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve);
-
         /** @brief Submit the single resident CUDA grid on the exact current capture stream. */
         void record(void *stream, std::uint64_t workspaceGeneration) const;
 
@@ -88,17 +77,13 @@ namespace llaminar2::deepseek4::cuda
         [[nodiscard]] std::uint64_t captureIdentity() const noexcept;
 
     private:
-        /** @brief Only successfully resolved and admitted native launch bindings enter this representation. */
-        using Binding = std::variant<DecodeOutputBinding, AttentionOutputPartialBinding>;
-        DecodeOutputProgram(Binding binding, NativeCooperativeKernelAdmission native,
+        /** @brief Only a successfully resolved and admitted native launch binding enters this representation. */
+        DecodeOutputProgram(DecodeOutputBinding binding, NativeCooperativeKernelAdmission native,
             unsigned blocks, unsigned partitions, unsigned blocksPerPartition)
             : binding_(binding), native_(native), blocks_(blocks), partitions_(partitions),
               blocks_per_partition_(blocksPerPartition) {}
 
-        /** @brief Bind the semantic publication role to its compiled graph entry. */
-        [[nodiscard]] static DecodeOutputProgram prepareRole(DeviceId device, Binding binding,
-            std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve);
-        Binding binding_;
+        DecodeOutputBinding binding_;
         NativeCooperativeKernelAdmission native_;
         unsigned blocks_, partitions_, blocks_per_partition_;
     };

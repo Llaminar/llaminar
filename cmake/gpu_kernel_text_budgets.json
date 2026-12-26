@@ -193,6 +193,18 @@
         "reason": "DeepSeek-V4 sm_90a counted attention-ingress megakernel, general-codebook entry covering every supported NativeQuantised projection encoding (measured sm_90a max 637.00 KB, 0 B private)."
       },
       {
+        "pattern": "DeepSeekV4StandaloneIngressReplay.cu",
+        "max_text_bytes": 655360,
+        "forbid_private_memory": true,
+        "reason": "Test-only launch of the hot DeepSeek-V4 attention-ingress phase, moved out of CUDADeepSeekV4PrefillIngressHopper.cu with that file's budget (measured sm_90a max 634.75 KB, 0 B private)."
+      },
+      {
+        "pattern": "DeepSeekV4StandaloneIngressGeneralReplay.cu",
+        "max_text_bytes": 557056,
+        "forbid_private_memory": true,
+        "reason": "Test-only launch of the general-codebook DeepSeek-V4 attention-ingress phase, moved out of CUDADeepSeekV4PrefillIngressHopperGeneral.cu (measured sm_90a max 522.00 KB, 0 B private)."
+      },
+      {
         "pattern": "CUDAMappedGroupedVerifierHCFFNShardCompat.cu",
         "max_text_bytes": 1556480,
         "forbid_private_memory": true,

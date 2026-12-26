@@ -50,6 +50,12 @@ TEST_F(DeepSeekV4CUDAKernels, CountedWindowReplay)
     replayGroupedPost(GroupedReplay::JoinedWindow);
 }
 
+/** @test Window attention in the transposed reader: the joined grid against the standalone reader byte for byte, both against the host. */
+TEST_F(DeepSeekV4CUDAKernels, CountedTransposedWindowReplay)
+{
+    replayGroupedPost(GroupedReplay::TransposedWindow);
+}
+
 /** @test The grouped terminal keeps the separate projection's FP32 sum. */
 TEST_F(DeepSeekV4CUDAKernels, CountedTerminalWindowReplay)
 {
@@ -427,7 +433,23 @@ void DeepSeekV4CUDAKernels::replayGroupedPost(GroupedReplay scenario, int capaci
         binding.visit = {visits.data + GridVisit::offset(GridPhase::Prefill), 0, 1};
         const auto joinedPost = backend::PackedPrefillPostAttentionProgram::prepareWithRoundedInput(
             device, binding, span(rounded), generation, reserve);
-        replayCountedPreSum(scenario, woMode, trunk, joinedPost, oraclePost, visits, binding.rows, live, ordinal, generation, priorTape);
+        // The last layer of an ordinary prefill: its post grid counts the one row that the head reads.
+        DeviceBuffer<int> keptRow(2);
+        std::optional<backend::PackedPrefillPostAttentionProgram> keptPost;
+        if (groupedTerminal(scenario) && woMode == WoReplay::Split && !peer_)
+        {
+            auto kept = binding;
+            const RowExtent one{capacity, keptRow.data};
+            kept.rows = ll::DeviceRowRange::deviceCounted(capacity, keptRow.data);
+            std::get<backend::ReducedAttentionHCBinding>(kept.attention).trunk.extent = one;
+            kept.ffnRead.extent = one;
+            kept.router.tokenIDs = keptRow.data + 1;
+            kept.visit.terminalRow = true;
+            keptPost.emplace(backend::PackedPrefillPostAttentionProgram::prepareWithRoundedInput(
+                device, kept, span(rounded), generation, reserve));
+        }
+        replayCountedPreSum(scenario, woMode, trunk, joinedPost, oraclePost, visits, binding.rows, live, ordinal, generation, priorTape,
+            keptPost ? &*keptPost : nullptr, &keptRow);
         return;
     }
     // Drop the resolved launch member or its scratch from the actual cold

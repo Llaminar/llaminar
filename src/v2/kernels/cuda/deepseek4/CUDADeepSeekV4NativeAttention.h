@@ -44,7 +44,8 @@ namespace llaminar2::deepseek4::cuda
     /** @brief The owning CUDA image's Q/P policy; callers never infer it from device naming. */
     DecodedSparseQP prefillDecodedKVArithmetic() noexcept;
     /** @brief Exact Hopper dense TP compressed-lane predicate; unaffected roles never bind a bank. */
-    bool prefillDecodedKVSelected(DeviceId device, NativeAttentionPhase phase, int ratio);
+    /** @param transposed The transposed reader takes its keys from the decoded image even without compressed keys (ratio zero). */
+    bool prefillDecodedKVSelected(DeviceId device, NativeAttentionPhase phase, int ratio, bool transposed = false);
 
     /** @brief Borrowed from the owning participant workspace after reservation and materialization. */
     struct NativeDecodedKVBinding

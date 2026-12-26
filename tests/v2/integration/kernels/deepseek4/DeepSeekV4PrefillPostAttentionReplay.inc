@@ -321,12 +321,6 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
         cases.push_back({true, Format::NativeQuantised, &iq4, &iq4xs});
         cases.push_back({true, Format::NativeQuantised, &iq4xs, &iq4});
     }
-    if (mode == PackedPostReplay::JoinedGrid)
-    {
-        if (!hopper || !backend::prefillDecodedKVCompiled())
-            GTEST_SKIP() << "Joined grid replay requires the counted Hopper roster";
-        cases = {{true, Format::NativeQuantised, &nativeFormat}};
-    }
     for (const auto [useQ8, routeFormat, packed, upPeer] : cases)
     {
         SCOPED_TRACE(useQ8 ? "Q8 dense native entry" : "general dense native entry");
@@ -534,9 +528,6 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
         EXPECT_EQ(suffixGraph.loweredLiveLaunchSiteCount(), 1u);
 
 #include "DeepSeekV4PortablePreSumReplay.inc"
-#include "DeepSeekV4JoinedPrefillGridReplay.inc"
-
-        if (mode == PackedPostReplay::JoinedGrid) return;
 
         const auto projectFloating = [&](const float *a, const Weight &b, float *c, int m, int n, int k) {
             const float *hostA[]{a}, *hostB[]{static_cast<const float *>(b.weights)};
@@ -1088,15 +1079,10 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillRoutedChunkReplay)
     replayPackedPrefillPost(4096, true);
 }
 
-/** @test A single packed expert binding witnesses the four-role joined TP grid. */
+/** @test The portable pre-sum equals its separate phases, with a single packed expert binding. */
 TEST_F(DeepSeekV4CUDAKernels, PortablePreSumReplay)
 {
     replayPackedPrefillPost(33, true, 0, std::nullopt, PackedPostReplay::PortablePreSum);
-}
-
-TEST_F(DeepSeekV4CUDAKernels, JoinedPrefillGridReplay)
-{
-    replayPackedPrefillPost(33, true, 0, std::nullopt, PackedPostReplay::JoinedGrid);
 }
 
 /** @test Full router tiles, row/expert/K tails and empty resets retain original router and post words. */

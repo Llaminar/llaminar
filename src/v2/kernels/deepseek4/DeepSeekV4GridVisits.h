@@ -39,6 +39,7 @@ namespace llaminar2::deepseek4
     {
         std::int32_t *words = nullptr;
         int layer = 0, layers = 0;
+        bool terminalRow = false; ///< The post grid of the last layer runs on the one row that the head reads.
 
         static constexpr int begin = sampling_math::kDeviceGenerationControlFixedHeadCallsLow;
         static constexpr int end = sampling_math::kDeviceGenerationControlAdaptiveFailedFramesHigh + 1;
@@ -71,7 +72,9 @@ namespace llaminar2::deepseek4
                 words[Depth] = layers;
                 words[ActiveRows] = live;
             }
-            if (words[ActiveRows] != live || !add(post ? Post : Pre, 1u) ||
+            const int chunk = words[ActiveRows];
+            const bool narrowed = post && terminalRow;
+            if ((narrowed ? live != 1 || chunk <= 0 || layer + 1 != layers : live != chunk) || !add(post ? Post : Pre, 1u) ||
                 !add(post ? PostBlocks : PreBlocks, blocks))
             {
                 words[Fault] = 2;
@@ -82,12 +85,12 @@ namespace llaminar2::deepseek4
             {
                 if (layer + 1 == layers)
                 {
-                    if (words[Rows] > INT_MAX - live || words[Forwards] == INT_MAX)
+                    if (words[Rows] > INT_MAX - chunk || words[Forwards] == INT_MAX)
                     {
                         words[Fault] = 3;
                         return;
                     }
-                    words[Rows] += live;
+                    words[Rows] += chunk;
                     ++words[Forwards];
                     words[ActiveRows] = 0;
                     words[NextLayer] = 0;

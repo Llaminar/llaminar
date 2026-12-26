@@ -3,12 +3,14 @@
  * @brief Ordered terminal fold for the counted grouped BF16 post owner.
  */
 #include "CUDADeepSeekV4PostAttentionCommit.cuh"
+#include "kernels/cuda/ops/CUDAInlineBankSum.cuh"
 
 namespace llaminar2::deepseek4::cuda::post_attention
 {
-/** @brief Request the six compact sectors together, then fold in original route order. */
+/** @brief Request the six compact sectors together, then fold in original route order.
+ * @param sum Active: a BF16 result is this participant's partial and also goes to the peer, whose next kernel adds both. */
 __device__ __forceinline__ void commitGrouped(const PreweightedFFNCommit &a,const int *inverse,
-    const std::uint16_t *compact,unsigned rows,cooperative_groups::grid_group grid,bool combined16=false)
+    const std::uint16_t *compact,unsigned rows,cooperative_groups::grid_group grid,bool combined16=false,const PeerPushBankBinding &sum={})
 {
     if (combined16 && (!a.shared || a.shared==a.combined || a.routed==a.combined || a.trunk.output)) __trap();
     constexpr unsigned H=4096,Top=6,tileColumns=128,tilesPerRow=H/tileColumns;
@@ -21,6 +23,14 @@ __device__ __forceinline__ void commitGrouped(const PreweightedFFNCommit &a,cons
         // row-owned fold (the entry check guarantees a separate shared bank and no trunk publication).
         constexpr unsigned wide=256u;
         if ((reinterpret_cast<std::uintptr_t>(a.combined)&15u)!=0u) __trap();
+        namespace bank=::llaminar2::cuda::inline_bank_sum;
+        std::uint16_t *remote=nullptr;
+        if (sum.active())
+        {
+            if (!threadIdx.x) bank::awaitRetired(sum.peer);
+            __syncthreads();
+            remote=bank::peerBank(sum.peer);
+        }
 #pragma unroll 1
         for (auto row=(blockIdx.x*blockDim.x+threadIdx.x)/32u;row<rows;row+=stride)
         {
@@ -65,11 +75,15 @@ __device__ __forceinline__ void commitGrouped(const PreweightedFFNCommit &a,cons
                     packed[2u*half]=pack(combined.x,combined.y);
                     packed[2u*half+1u]=pack(combined.z,combined.w);
                 }
-                *reinterpret_cast<uint4 *>(reinterpret_cast<std::uint16_t *>(a.combined)+std::size_t(row)*H+tile*wide+lane*8u)=
-                    make_uint4(packed[0],packed[1],packed[2],packed[3]);
+                const uint4 word=make_uint4(packed[0],packed[1],packed[2],packed[3]);
+                const auto at=std::size_t(row)*H+tile*wide+lane*8u;
+                *reinterpret_cast<uint4 *>(reinterpret_cast<std::uint16_t *>(a.combined)+at)=word;
+                if (remote) *reinterpret_cast<uint4 *>(remote+at)=word;
             }
         }
+        if (remote) __threadfence_system(); // Every thread orders its own stores to the peer before the announcement.
         grid.sync();
+        if (remote && !blockIdx.x && !threadIdx.x) bank::publish(sum.peer);
         return;
     }
     for (auto item=(blockIdx.x*blockDim.x+threadIdx.x)/32u;item<rows*tilesPerRow;item+=stride)

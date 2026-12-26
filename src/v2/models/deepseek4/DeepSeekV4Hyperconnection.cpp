@@ -355,7 +355,9 @@ namespace llaminar2
             selection.output_buffer_id = Borrow::owner;
             selection.output_layout = HiddenStateRowSelectStage::Params::OutputLayout::BorrowedWordPrefix;
             selection.selection_policy = HiddenStateRowSelectStage::SelectionPolicy::DeviceResidentRequestLength;
-            selection.request_sequence_length_device = input.sequence_lengths_device;
+            // The chunk's count, or one if the last layer already kept only the terminal row.
+            const auto live = core.prefillCollectiveRows(device, rows);
+            selection.request_sequence_length_device = live ? live->countOwner() : input.sequence_lengths_device;
             graph.addNode("hc_head_trunk_select", ComputeStageFactory::createHiddenStateRowSelect(selection), device);
             graph.addDependency("hc_head_trunk_select", upstream);
             auto producer = addDeepSeekV4HeadRead(

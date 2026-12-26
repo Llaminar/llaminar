@@ -64,16 +64,17 @@ namespace llaminar2::deepseek4::cuda::counted_index_query
     }
 
     /** @brief Rotate adjacent lanes without changing the contracted FP32 operand.
-     * Even lanes evaluate both expressions, rounding the x1 product first. */
+     * Even lanes evaluate both expressions, rounding the x1 product first.
+     * @param frequency Rotation frequency of this pair if the caller already has it. */
     __device__ __forceinline__ float rotatePair(const HeadNormRopeArgs &a, float x, unsigned lane,
-        unsigned c0, unsigned start, int position)
+        unsigned c0, unsigned start, int position, const float *frequency = nullptr)
     {
         const float x1 = __shfl_xor_sync(kMask, x, 1);
         float odd = 0.0f;
         if (!(lane & 1u) && c0 >= start)
         {
-            const float angle = static_cast<float>(position) * math::ropeFrequency(a.rope,
-                static_cast<int>((c0 - start) / 2u));
+            const float angle = static_cast<float>(position) * (frequency ? *frequency :
+                math::ropeFrequency(a.rope, static_cast<int>((c0 - start) / 2u)));
             const float c = cosf(angle), s = a.inverse ? -sinf(angle) : sinf(angle);
             odd = ropeFma(s, x, ropeProduct(c, x1));
             x = ropeFma(c, x, -ropeProduct(s, x1));
@@ -132,10 +133,13 @@ namespace llaminar2::deepseek4::cuda::counted_index_query
         __syncthreads();
     }
 
-    /** @brief Finish one complete head; width specialization keeps every plane in registers. */
+    /**
+     * @brief Finish one complete head; width specialization keeps every plane in registers.
+     * @param frequency This lane's two rotation frequencies for a head whose last 64 channels rotate, computed once for many heads.
+     */
     template<unsigned Width, class Direct = std::nullptr_t>
     __device__ __forceinline__ void publishHead(const HeadNormRopeArgs &a, unsigned task, IndexerArithmetic mode,
-        const float *parked = nullptr, Direct direct = nullptr)
+        const float *parked = nullptr, Direct direct = nullptr, const float *frequency = nullptr)
     {
         constexpr unsigned planes = Width / kWarp;
         const unsigned lane = threadIdx.x % kWarp;
@@ -155,7 +159,8 @@ namespace llaminar2::deepseek4::cuda::counted_index_query
             {
                 const unsigned c0 = p * kWarp + (lane & ~1u);
                 if ((p + 1u) * kWarp > start)
-                    value[p] = rotatePair(a, value[p], lane, c0, start, position);
+                    value[p] = rotatePair(a, value[p], lane, c0, start, position,
+                        frequency && p + 2u >= planes ? frequency + (p + 2u - planes) : nullptr);
             }
         }
 

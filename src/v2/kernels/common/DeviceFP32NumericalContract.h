@@ -150,6 +150,30 @@ namespace llaminar2::device_fp32_contract
     }
 
     /**
+     * @brief Subtract two values with one retained round-to-nearest boundary.
+     * @details The same word as `add(lhs, -rhs)`. On CUDA the compiler cannot fold a negation into the
+     * explicit instruction of add(), so that form costs one more instruction for the sign alone.
+     * @param lhs Left operand.
+     * @param rhs Right operand.
+     * @return Explicitly rounded binary32 difference.
+     */
+    LLAMINAR_FP32_CONTRACT_INLINE float subtract(
+        float lhs,
+        float rhs) noexcept
+    {
+#if defined(__CUDA_ARCH__)
+        float value;
+        asm("sub.rn.f32 %0, %1, %2;"
+            : "=f"(value) : "f"(lhs), "f"(rhs));
+        return persistRounded(value);
+#elif defined(__HIP_DEVICE_COMPILE__)
+        return persistRounded(__fsub_rn(lhs, rhs));
+#else
+        return persistRounded(lhs - rhs);
+#endif
+    }
+
+    /**
      * @brief Fused multiply-add with one retained round-to-nearest boundary.
      * @details CUDA explicitly retains subnormal inputs and results under the
      * translation unit fast-math policy; HIP and CPU keep their existing RNE paths.
@@ -196,7 +220,7 @@ namespace llaminar2::device_fp32_contract
         for (int iteration = 0; iteration < 5; ++iteration)
         {
             const float product = multiply(denominator, reciprocal);
-            const float correction = add(2.0f, -product);
+            const float correction = subtract(2.0f, product);
             reciprocal = multiply(reciprocal, correction);
         }
         return reciprocal;

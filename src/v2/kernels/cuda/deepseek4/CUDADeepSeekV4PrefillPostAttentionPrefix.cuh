@@ -147,7 +147,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
         if constexpr (roundRouter && PairedShared)
         {
             if (hidden == 4096 && experts == 256 && a.routes.selection.topK == 6 &&
-                !a.routes.selection.hashTable && !(reinterpret_cast<std::uintptr_t>(a.routerGate) & 15u) &&
+                !(reinterpret_cast<std::uintptr_t>(a.routerGate) & 15u) &&
                 !(reinterpret_cast<std::uintptr_t>(a.ffnRead.output) & 15u))
             {
                 for (unsigned i = blockIdx.x * 256 + threadIdx.x; i < rows * 512; i += gridDim.x * 256)

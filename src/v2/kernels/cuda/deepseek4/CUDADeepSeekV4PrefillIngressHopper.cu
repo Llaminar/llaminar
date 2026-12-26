@@ -1,6 +1,7 @@
 /** @file CUDADeepSeekV4PrefillIngressHopper.cu
  * @brief Non-RDC hot ingress and shared cold tensor-map/launch admission.
  */
+#include "kernels/cuda/ops/CUDAInlineBankSum.cuh"
 #include "CUDADeepSeekV4PrefillIngressDevice.cuh"
 #include "CUDADeepSeekV4PrefillIngressHopper.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
@@ -61,20 +62,13 @@ HopperIngressMaps bindHopperIngressMaps(const PrefillIngressArgs &a, std::span<s
         set(maps.a[i],maps.activation,ingressPad(k,K),cap,M);
     }
     if (hot && a.bf16Trunk)
-    {
         require(a.mix.input && a.mix.reduction==16384u && reinterpret_cast<std::uintptr_t>(a.mix.input)%16u==0u,
             "DeepSeek-V4 BF16 trunk requires the released HC geometry");
-        // Rows keep the FP32 pitch; rows past the physical extent are zero-filled by the descriptor.
-        const cuuint64_t dims[]{16384u,static_cast<cuuint64_t>(a.rows.physicalRows())}, strides[]{16384u*sizeof(float)};
-        const cuuint32_t box[]{K,M}, elements[]{1,1};
-        const auto status=encode(&maps.trunk,CU_TENSOR_MAP_DATA_TYPE_UINT16,2,const_cast<void *>(static_cast<const void *>(a.mix.input)),
-            dims,strides,box,elements,CU_TENSOR_MAP_INTERLEAVE_NONE,CU_TENSOR_MAP_SWIZZLE_128B,CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
-            CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
-        if (status!=CUDA_SUCCESS) throw std::invalid_argument("DeepSeek-V4 BF16 trunk has no TMA descriptor: "+std::to_string(status));
-    }
     if (mix.kind==Encoding::F32)
         set(maps.mixer,maps.mixerWeights,ingressPad(a.mix.reduction,K),
-            ingressPad(mix.columns,kIngressMixTileN),kIngressMixTileN);
+            ingressPad(mix.columns,kIngressMixTileN),
+            // The joint HC pass takes all columns at once.
+            hot && a.bf16Trunk && a.priorFFN.write.output ? unsigned(mix.columns) : kIngressMixTileN);
     const auto waveMaps=[&](auto &dst,const auto &w,bool norm)
     {
         for (unsigned i=0;i<w.count;++i)
@@ -102,7 +96,7 @@ HopperIngressMaps bindHopperIngressMaps(const PrefillIngressArgs &a, std::span<s
         require(hot && a.query.count>=1u && a.query.count<=2u && a.query.reduction == 1024u &&
                 a.queryFinish.headDim == 512 && a.queryFinish.rope.ropeDim == 64 &&
                 a.queryOwner == QueryFinishOwner::CountedWarp &&
-                (a.query.count == 1u || (a.indexFinish.heads == 64 && a.indexFinish.headDim == 128 &&
+                (a.query.count == 1u || (a.indexFinish.heads == 64 && a.indexFinish.headDim == 128 && a.indexFinish.rope.ropeDim == 64 &&
                     a.indexerArithmetic == IndexerArithmetic::HopperDirectQuery)),
             "DeepSeek-V4 FP8 query wave requires the released bottleneck geometry");
         const auto set8=[&](CUtensorMap &target,const void *base,std::uint64_t pitch,std::uint64_t height,unsigned boxRows)
@@ -124,6 +118,20 @@ HopperIngressMaps bindHopperIngressMaps(const PrefillIngressArgs &a, std::span<s
             set8(maps.query8[i].map,owner->codes,a.query.reduction,p.columns,256u);
             maps.query8[i].exponents=owner->exponents();
         }
+        if (a.query.count==2u)
+        {
+            // Every reader of the activation bank retires before the shortlist starts.
+            auto &keys=maps.selector;
+            keys.capacity=selectorKeyCapacity(a.compressedIndexer.pool.geometry.poolRows);
+            require(selectorKeyImageBytes(a.compressedIndexer.pool.geometry.poolRows)<=bank.size_bytes(),
+                "DeepSeek-V4 selector key image exceeds the admitted ingress bank");
+            keys.codes=reinterpret_cast<std::uint8_t *>(bank.data());
+            const cuuint64_t dims[]{128u,keys.capacity}, strides[]{128u};
+            const cuuint32_t box[]{128u,64u}, elements[]{1,1};
+            const auto status=encode(&keys.map,CU_TENSOR_MAP_DATA_TYPE_UINT8,2,keys.codes,dims,strides,box,elements,
+                CU_TENSOR_MAP_INTERLEAVE_NONE,CU_TENSOR_MAP_SWIZZLE_128B,CU_TENSOR_MAP_L2_PROMOTION_L2_128B,CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+            if (status!=CUDA_SUCCESS) throw std::invalid_argument("DeepSeek-V4 selector key descriptor: "+std::to_string(status));
+        }
     }
     else if (hot)
         for (unsigned i=0;i<a.query.count;++i)
@@ -136,31 +144,6 @@ HopperIngressMaps bindHopperIngressMaps(const PrefillIngressArgs &a, std::span<s
     return maps;
 }
 
-const void *hopperIngressEntry(const PrefillIngressArgs &args)
-{
-    const auto member = args.member;
-    if (isGraphCaptureActive()) throw std::logic_error("DeepSeek-V4 split ingress needs cold native admission");
-    const auto *entry = [&]() -> const void * {
-        switch (member)
-        {
-        case IngressMember::HopperBF16:
-            if (args.bf16Trunk)
-                return reinterpret_cast<const void *>(countedAttentionIngressHopperKernel<IngressMember::HopperBF16, HopperIngressMaps, true>);
-            return reinterpret_cast<const void *>(countedAttentionIngressHopperKernel<IngressMember::HopperBF16>);
-        case IngressMember::HopperGeneral:
-            return hopperIngressGeneralEntry();
-        case IngressMember::Original: throw std::invalid_argument("DeepSeek-V4 original ingress is not a Hopper split member");
-        }
-        throw std::invalid_argument("DeepSeek-V4 unknown Hopper ingress member");
-    }();
-    cudaFuncAttributes attributes{};
-    check(cudaFuncGetAttributes(&attributes,entry),"DeepSeek-V4 split ingress compiled resources");
-    const auto bytes = member == IngressMember::HopperGeneral ? kHopperGeneralIngressDynamicShared : kHopperIngressDynamicShared;
-    if (attributes.maxDynamicSharedSizeBytes<int(bytes))
-        check(cudaFuncSetAttribute(entry,cudaFuncAttributeMaxDynamicSharedMemorySize,bytes),
-            "DeepSeek-V4 split ingress dynamic shared opt-in");
-    return entry;
-}
 } // namespace llaminar2::deepseek4::cuda::ingress
 
 #include "CUDADeepSeekV4JoinedSparse.cuh"
@@ -169,6 +152,27 @@ namespace llaminar2::deepseek4::cuda::pre_attention
 {
 namespace
 {
+    /** @brief Move the last live row of everything the post grid reads to position zero: the attention partial, the residual trunk
+     * and the mixer's write coefficients. Runs after the last reader of the whole chunk; keys and compact state are not touched. */
+    __device__ __forceinline__ void keepTerminalRow(const ingress::PrefillIngressArgs &a, const split_output::FusedWoArguments &f)
+    {
+        if (!a.tailTile) return;
+        cooperative_groups::this_grid().sync();
+        const unsigned last = a.rows.activeRows() - 1u;
+        if (!last) return;
+        const auto move = [&](float *bank, unsigned width) {
+#pragma unroll 1
+            for (unsigned i = (block() * 256u + thread()) * 4u; i < width; i += stride() * 256u * 4u)
+                *reinterpret_cast<float4 *>(bank + i) = *reinterpret_cast<const float4 *>(bank + std::size_t(last) * width + i);
+        };
+        const unsigned hc = static_cast<unsigned>(a.read.hc);
+        if (hc != 4u || f.output.full.columns % 4u || a.read.hidden % 4) cuda_detail::invalidDeviceState();
+        move(f.output.full.output, f.output.full.columns);
+        move(const_cast<float *>(a.read.trunk), hc * static_cast<unsigned>(a.read.hidden));
+        move(a.read.post, hc);
+        move(a.read.comb, hc * hc);
+    }
+
     /** @brief Publish the original window or HCA query image and any compact keys
      * before sparse decoding borrows the ingress slab. All map operands remain references
      * to grid-constant storage for the whole TMA lifetime.
@@ -196,10 +200,11 @@ namespace
         cooperative_groups::this_grid().sync();
         // A packed residual does not imply a transposed query. Exhaustive
         // terminal and narrow shards consume the original decoded K16 image.
-        static_assert(Image == SparseQueryImage::FloatHeads || (packed && Access == CompressedAccess::All));
-        constexpr auto reader = Access == CompressedAccess::None ? split_output::FusedWoMember::Window :
-            Image == SparseQueryImage::TransposedBF16 ? split_output::FusedWoMember::Transposed : split_output::FusedWoMember::Decoded;
+        static_assert(Image == SparseQueryImage::FloatHeads || packed);
+        constexpr auto reader = Image == SparseQueryImage::TransposedBF16 ? split_output::FusedWoMember::Transposed :
+            Access == CompressedAccess::None ? split_output::FusedWoMember::Window : split_output::FusedWoMember::Decoded;
         split_output::fusedWoPhase<reader, true>(f, out, storage);
+        keepTerminalRow(a, f);
     }
 
     /** @brief After the last score read, the retired index query image becomes
@@ -226,9 +231,10 @@ namespace
             ingress::IngressRegion::JoinedIndexed>(
             a, f.resident, maps, storage);
         cooperative_groups::this_grid().sync();
-        if constexpr (packed) scorePasses(index, storage, storage, exchange);
+        if constexpr (packed) scorePasses(index, storage, storage, exchange, maps.selector);
         else exact_index::publish(index, storage);
         split_output::fusedWoPhase<Member, true>(f, out, storage);
+        keepTerminalRow(a, f);
     }
 
 }
@@ -262,7 +268,10 @@ const void *prepareJoined(CompressedAccess access, SparseQueryImage image, Count
                 return reinterpret_cast<const void *>(countedUnindexedPreAttention<CompressedAccess::All, grouped>);
 #endif
             throw std::invalid_argument("DeepSeek-V4 joined HCA requires a compiled sparse query reader");
-        case CompressedAccess::None: return reinterpret_cast<const void *>(countedUnindexedPreAttention<CompressedAccess::None, grouped>);
+        case CompressedAccess::None:
+            if (image == SparseQueryImage::TransposedBF16)
+                return reinterpret_cast<const void *>(countedUnindexedPreAttention<CompressedAccess::None, grouped, SparseQueryImage::TransposedBF16>);
+            return reinterpret_cast<const void *>(countedUnindexedPreAttention<CompressedAccess::None, grouped>);
         case CompressedAccess::Selected:
             if (image == SparseQueryImage::TransposedBF16)
                 return reinterpret_cast<const void *>(countedSelectedPreAttention<split_output::FusedWoMember::Transposed, grouped>);

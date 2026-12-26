@@ -70,12 +70,12 @@ namespace llaminar2::deepseek4
         DSV4_DECODED_KV_HD constexpr unsigned total() const noexcept { return compressed + carry + current; }
     };
 
-    /** @brief Authenticated contiguous nonnegative positions and positive ratio/window are supplied by admission. */
+    /** @brief Authenticated contiguous nonnegative positions and a positive window are supplied by admission; ratio zero has no compressed keys. */
     DSV4_DECODED_KV_HD constexpr PrefillDecodedKVWork prefillDecodedKVWork(unsigned first, unsigned rows,
         unsigned ratio, unsigned window) noexcept
     {
         if (rows == 0) return {};
-        return {(first + rows) / ratio, first < window ? first : window - 1u, rows};
+        return {ratio ? (first + rows) / ratio : 0u, first < window ? first : window - 1u, rows};
     }
 
     /** @brief Actual resident cooperative grid. Every CTA either produces a live record or owns a live head tile. */

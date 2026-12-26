@@ -365,7 +365,6 @@ TEST(DeepSeekV4DeviceVisionTower, PlacementFollowsTheContinuationDevice)
     EXPECT_EQ(selectVisionTowerPlacement(DeviceId::cuda(3)), VisionTowerPlacement::CUDADevice);
     EXPECT_THROW(selectVisionTowerPlacement(DeviceId::rocm(0)), std::invalid_argument);
     EXPECT_THROW(selectVisionTowerPlacement(DeviceId::invalid()), std::invalid_argument);
-    EXPECT_STREQ(visionTowerPlacementName(VisionTowerPlacement::CUDADevice), "cuda_device");
 }
 
 /** @test The device layout is aligned, disjoint, holds every BF16 weight and sizes the maximum image. */

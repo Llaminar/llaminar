@@ -62,7 +62,6 @@ namespace
         float grouped[1][kProjectionColumns];
         float native[native_projection::kPartitionChunk][32];
         float floating[kThreads];
-        cuda_detail::RawRingPackScratch raw;
     };
 
     /** @brief One physical compiled body per encoding family, with no runtime dispatch of child kernels. */
@@ -170,30 +169,17 @@ namespace
     /**
      * @brief Publish the original local projections on the caller's timeline.
      * @tparam Kind Compiled arithmetic inventory selected cold from the prepared source.
-     * @tparam WriteHC True only when the projection requires no intervening sum.
      * @param args Original exact-row operands and original partition schedule.
      * @param scratch CTA-exclusive backing reused only after the preceding role's join.
      * @param grid Parent grid. Callers with an FFN reader join this output before using the trunk.
      */
-    template <Program Kind, bool WriteHC = true>
+    template <Program Kind>
     __device__ __forceinline__ void publishDecodeAttentionOutput(const DecodeOutputArgs &args,
         DecodeOutputScratch &scratch, cooperative_groups::grid_group grid)
     {
         static_assert(kThreads == floating::kOriginalBlockThreads);
-        if constexpr (!WriteHC && (Kind == Program::Q8 || Kind == Program::Native))
-        {
-            if (args.raw.ring && blockIdx.x == 0u)
-            {
-                cuda_detail::packRawRingRow(args.raw, 0, cuda_detail::contiguousStart(args.raw.positions, 0), scratch.raw);
-                __syncthreads(); // This CTA can now reuse its raw scratch for the first projection.
-            }
-        }
-        if constexpr (WriteHC)
-        {
-            for (auto tile = blockIdx.x; tile < args.groupsTiles; tile += gridDim.x)
-                executeGroupedProjectionTile(args.a, static_cast<int>(tile), 0, 1, scratch.grouped);
-        }
-        else publishDecodeWoA(args.a);
+        for (auto tile = blockIdx.x; tile < args.groupsTiles; tile += gridDim.x)
+            executeGroupedProjectionTile(args.a, static_cast<int>(tile), 0, 1, scratch.grouped);
         // Every low-rank stripe is complete before any K32 packet, or any
         // floating native reader, consumes the original FP32 intermediate.
         grid.sync();
@@ -218,7 +204,7 @@ namespace
                 if (warp == 0u && col < columns)
                 {
                     args.publish(col, value, args.openSum(col));
-                    if constexpr (WriteHC) publishHCColumn(args.hc, 0u, static_cast<int>(col), value);
+                    publishHCColumn(args.hc, 0u, static_cast<int>(col), value);
                 }
             }
         }
@@ -237,47 +223,13 @@ namespace
                 if (threadIdx.x == 0u)
                 {
                     args.publish(col, value, args.openSum(col));
-                    if constexpr (WriteHC) publishHCColumn(args.hc, 0u, static_cast<int>(col), value);
+                    publishHCColumn(args.hc, 0u, static_cast<int>(col), value);
                 }
                 // The next column must not replace cross-warp partials under
                 // this column's first warp before its publication completes.
                 __syncthreads();
             }
         }
-    }
-
-    /** @brief Native projection producer, with an HC epilogue only for an unpartitioned operand. */
-    template <Program Kind, bool WriteHC>
-    __global__ __launch_bounds__(kThreads, Kind == Program::Native ? 2 : 4)
-    void decodeAttentionOutputKernel(const __grid_constant__ DecodeOutputArgs args)
-    {
-        __shared__ DecodeOutputScratch scratch;
-        publishDecodeAttentionOutput<Kind, WriteHC>(args, scratch, cooperative_groups::this_grid());
-        if constexpr (!WriteHC && Kind != Program::Q8 && Kind != Program::Native)
-        {
-            // Raw retirement consumes the preceding attention's KV/position,
-            // not the projection. In the floating leaf, the final column's
-            // CTA join already releases scratch. Pack at the end so these
-            // temporaries do not cross a projection grid join or require a
-            // second barrier. Both publications have the same captured owner.
-            if (args.raw.ring && blockIdx.x == 0u)
-                cuda_detail::packRawRingRow(args.raw, 0, cuda_detail::contiguousStart(args.raw.positions, 0), scratch.raw);
-        }
-    }
-
-    /** @return The compiled entry for the original arithmetic and explicit graph output role. */
-    template <bool WriteHC>
-    const void *decodeOutputEntry(Program kind)
-    {
-        switch (kind)
-        {
-            case Program::Q8: return reinterpret_cast<const void *>(&decodeAttentionOutputKernel<Program::Q8, WriteHC>);
-            case Program::Native: return reinterpret_cast<const void *>(&decodeAttentionOutputKernel<Program::Native, WriteHC>);
-            case Program::F32: return reinterpret_cast<const void *>(&decodeAttentionOutputKernel<Program::F32, WriteHC>);
-            case Program::F16: return reinterpret_cast<const void *>(&decodeAttentionOutputKernel<Program::F16, WriteHC>);
-            case Program::BF16: return reinterpret_cast<const void *>(&decodeAttentionOutputKernel<Program::BF16, WriteHC>);
-        }
-        throw std::invalid_argument("DeepSeek-V4 decode output requires a known native encoding");
     }
 
     /** @brief Count original grouped output tiles, including a partial tile per owned group. */
@@ -376,26 +328,38 @@ namespace
 }
 
 #if !defined(LLAMINAR_DSV4_SHARED_FP8_DECODE_TU)
+// Only this unit owns the standalone program. An includer that reuses the phases must not compile these kernels again.
+namespace
+{
+    /** @brief Native projection producer with its HC epilogue for an unpartitioned operand. */
+    template <Program Kind>
+    __global__ __launch_bounds__(kThreads, Kind == Program::Native ? 2 : 4)
+    void decodeAttentionOutputKernel(const __grid_constant__ DecodeOutputArgs args)
+    {
+        __shared__ DecodeOutputScratch scratch;
+        publishDecodeAttentionOutput<Kind>(args, scratch, cooperative_groups::this_grid());
+    }
+
+    /** @return The compiled entry for the original arithmetic. */
+    const void *decodeOutputEntry(Program kind)
+    {
+        switch (kind)
+        {
+            case Program::Q8: return reinterpret_cast<const void *>(&decodeAttentionOutputKernel<Program::Q8>);
+            case Program::Native: return reinterpret_cast<const void *>(&decodeAttentionOutputKernel<Program::Native>);
+            case Program::F32: return reinterpret_cast<const void *>(&decodeAttentionOutputKernel<Program::F32>);
+            case Program::F16: return reinterpret_cast<const void *>(&decodeAttentionOutputKernel<Program::F16>);
+            case Program::BF16: return reinterpret_cast<const void *>(&decodeAttentionOutputKernel<Program::BF16>);
+        }
+        throw std::invalid_argument("DeepSeek-V4 decode output requires a known native encoding");
+    }
+}
+
 DecodeOutputProgram DecodeOutputProgram::prepare(DeviceId device, DecodeOutputBinding binding,
     std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve)
 {
-    return prepareRole(device, binding, workspaceGeneration, reserve);
-}
-
-DecodeOutputProgram DecodeOutputProgram::preparePartial(DeviceId device, AttentionOutputPartialBinding binding,
-    std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve)
-{
-    return prepareRole(device, binding, workspaceGeneration, reserve);
-}
-
-DecodeOutputProgram DecodeOutputProgram::prepareRole(DeviceId device, Binding binding,
-    std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve)
-{
-    const auto *const complete = std::get_if<DecodeOutputBinding>(&binding);
-    const auto output = complete ? prepareDecodeOutput(device, *complete)
-        : prepareDecodePartial(device, std::get<AttentionOutputPartialBinding>(binding));
-    const auto *const fn = complete ? decodeOutputEntry<true>(output.arithmetic) : decodeOutputEntry<false>(output.arithmetic);
-    const auto native = Boundary::prepare(device, fn, kThreads, 0u, workspaceGeneration,
+    const auto output = prepareDecodeOutput(device, binding);
+    const auto native = Boundary::prepare(device, decodeOutputEntry(output.arithmetic), kThreads, 0u, workspaceGeneration,
         NativeResidentLaunchPolicy::Cooperative, reserve);
     return {binding, native, std::min(output.usefulTiles, native.maximumGrid()),
         output.arguments.partitions, output.arguments.blocksPerPartition};
@@ -403,9 +367,7 @@ DecodeOutputProgram DecodeOutputProgram::prepareRole(DeviceId device, Binding bi
 
 void DecodeOutputProgram::record(void *stream, std::uint64_t workspaceGeneration) const
 {
-    const auto *const complete = std::get_if<DecodeOutputBinding>(&binding_);
-    auto args = complete ? decodeOutputArguments(projectionRole(*complete), partitions_, blocks_per_partition_, complete->trunk)
-        : decodeOutputArguments(std::get<AttentionOutputPartialBinding>(binding_), partitions_, blocks_per_partition_);
+    auto args = decodeOutputArguments(projectionRole(binding_), partitions_, blocks_per_partition_, binding_.trunk);
     void *params[] = {&args};
     Boundary::launch(native_, params, blocks_, stream, workspaceGeneration);
 }

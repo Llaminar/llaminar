@@ -275,6 +275,12 @@ __device__ __forceinline__ void sparseAttentionBody(const AttentionArgs &a, Publ
         publishedRawFirst = first - static_cast<int>(work.carry);
         publishedRaw = reinterpret_cast<const std::uint8_t *>(a.decoded) + std::size_t(work.rawBase()) * a.layout.rowBytes();
     }
+    if constexpr (Joined)
+        if (a.tailTile)
+        {
+            owner += prefillTailFirst(static_cast<unsigned>(live), a.tailTile) * static_cast<unsigned>(groups);
+            if (owner >= static_cast<unsigned>(live) * groups) return;
+        }
     do
     {
     const int r = strided ? static_cast<int>(owner) / groups : gridRow;
