@@ -1,6 +1,6 @@
 # DeepSeek-V4 ordinary decode on two H100 NVLs — Dec 24
 
-Both [90% targets](DEEPSEEK_V4_ROOFLINE.md) remain open. Decode takes 4.49 ms per step, 44.3% of
+Both [90% targets](DEEPSEEK_V4_ROOFLINE.md) remain open. Decode takes 4.46 ms per step, 44.5% of
 the sustained bound for the bytes it now reads.
 
 ## FP8 projections on tensor cores (Dec 24)

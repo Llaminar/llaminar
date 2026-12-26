@@ -808,6 +808,33 @@ With one testing block, the others would already compute on wrong assumptions be
 therefore lets the host evaluate the same functions on the same arguments whenever it records a launch, and it throws
 if one fails. The machine code of the three kernels is identical with and without that commit.
 
+### Warm code for the softmax of the values
+
+`cb7016809`, Dec 26. In layers without a shortlist, the softmax of the value sums took 3.9 µs for 384 keys. With a
+shortlist it takes 1.6 µs for 640 keys, because those blocks run their program once in advance while they wait. A trace with a
+rehearsal confirmed the cause: the code was cold.
+
+- **All arithmetic rehearsed:** the softmax takes 1.6 to 1.7 µs, but the rehearsal is cold itself and ends 4 µs after the
+  scores have arrived. The grids end 1.1 to 1.3 µs later. An earlier timing of this variant showed no gain (+0.003 ms).
+- **Only the softmax rehearsed in the value blocks:** the value sums arrive 1.3 to 1.6 µs earlier, the grids end only 0.8 to
+  0.9 µs earlier. On card 0, one output block was the last at the low-rank row in 92% of these launches: it also stores the
+  compressor state.
+
+The published version rehearses the softmax only and lets a key block that merges no heads store the state after the
+attention. Every 128th step, which completes a compressed entry, keeps the old order, because it reads that entry at once.
+The combination itself was timed, but not traced.
+
+Two rounds in alternating order, four services per build, decode only:
+
+| Build | Decode ms/step | Engine prefill of the three prompts, ms |
+|---|---:|---|
+| Before (`3c741a19b`) | 4.492 | 1,663.2 / 2,211.9 / 2,780.8 |
+| Now (`cb7016809`) | 4.464, −0.61% | 1,666.0 / 2,211.7 / 2,775.4 |
+
+The difference is 0.028 ms with a standard error of 0.0027 ms, without overlap between the services. The rule was the same as
+above. The softmax-only rehearsal alone had missed the bar set for its trace (1 µs); this was the one further attempt.
+12 kernel replay cases and 19 replies pass.
+
 ### Naming the experts before the attention (rejected, 2026-12-26)
 
 The post grid waits for memory once the routed experts are known, and the memory is mostly idle before. So the router
