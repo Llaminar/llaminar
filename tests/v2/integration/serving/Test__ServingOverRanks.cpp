@@ -11,6 +11,7 @@
 
 #include "backends/BackendManager.h"
 #include "execution/runner/IOrchestrationRunner.h"
+#include "utils/NUMATopology.h"
 #include "utils/PerfStatsCollector.h"
 #include "utils/TestOrchestrationHelper.h"
 #include "utils/TinyModelGGUF.h"
@@ -44,6 +45,18 @@ namespace llaminar2::test
             MPI_Comm_size(MPI_COMM_WORLD, &size);
             return size;
         }
+        /** @return The NUMA node of every rank, or -1 where it is unknown. On a host with several sockets the ranks are on different ones. */
+        const std::vector<int> &rankNodes()
+        {
+            static const std::vector<int> nodes = [] {
+                const auto numa = NUMATopology::detectLocalNUMANode();
+                const int own = numa.detection_succeeded ? numa.local_numa_node : -1;
+                std::vector<int> all(static_cast<std::size_t>(worldSize()), -1);
+                MPI_Allgather(&own, 1, MPI_INT, all.data(), 1, MPI_INT, MPI_COMM_WORLD);
+                return all;
+            }();
+            return nodes;
+        }
 
         /** @brief A tiny model that the first rank writes for all of them. */
         struct TinyModel
@@ -61,6 +74,7 @@ namespace llaminar2::test
             void SetUp() override
             {
                 ASSERT_GT(worldSize(), 1) << "run this with several ranks";
+                for (const int node : rankNodes()) ASSERT_GE(node, 0) << "a rank is not bound to one NUMA node";
                 char pattern[] = "/tmp/llaminar-ranks-XXXXXX";
                 if (worldRank() == 0)
                 {
@@ -69,7 +83,7 @@ namespace llaminar2::test
                 }
                 MPI_Bcast(pattern, sizeof(pattern), MPI_CHAR, 0, MPI_COMM_WORLD);
                 directory_ = pattern;
-                if (!hasCPUBackend()) initCPUBackend(0);
+                if (!hasCPUBackend()) initCPUBackend(rankNodes().at(static_cast<std::size_t>(worldRank())));
             }
             void TearDown() override
             {
@@ -90,7 +104,7 @@ namespace llaminar2::test
                     std::string devices, ranks;
                     for (int rank = stage; rank < worldSize(); rank += stages)
                     {
-                        devices += (devices.empty() ? "" : ",") + std::string("cpu:0");
+                        devices += (devices.empty() ? "" : ",") + ("cpu:" + std::to_string(rankNodes().at(static_cast<std::size_t>(rank))));
                         ranks += (ranks.empty() ? "" : ",") + std::to_string(rank);
                     }
                     const bool one = ranks.find(',') == std::string::npos;
