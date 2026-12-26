@@ -874,7 +874,7 @@ class ImageGateTests(unittest.TestCase):
         for caller, build in (("pr.yml", "unit"), ("ci.yml", "master-images")):
             job = yaml.load((workflows / caller).read_text(), Loader=yaml.BaseLoader)["jobs"]["failed-job-logs"]
             if caller == "ci.yml":
-                self.assertEqual(job["needs"], [build, "publish"])
+                self.assertEqual(job["needs"], [build, "publish", "master-amx", "publish-amx"])
                 self.assertEqual(job["if"], "always() && (contains(needs.*.result, 'failure') || "
                                  "contains(needs.*.result, 'cancelled'))")
             else:
@@ -1739,6 +1739,77 @@ esac
                                                log, sleep=sleeps.append)
             self.assertEqual(attempts, 2)
             self.assertEqual(sleeps, [gate.REGISTRY_TRANSFER_RETRY_DELAYS[0]])
+
+    def test_amx_cpu_admission_requires_avx512_and_amx_flags(self):
+        """AMX PR tests require AVX-512 VNNI plus amx_tile, amx_int8 and amx_bf16 on every CPU."""
+        amx = gate.AMX_CPU_FEATURES
+        with patch.object(gate.Path, "read_text", return_value="flags: " + " ".join(amx)):
+            gate.require_host_cpu_isa("AMX")
+        for missing in ("amx_tile", "amx_int8", "amx_bf16", "avx512_vnni"):
+            with self.subTest(missing=missing), \
+                 patch.object(gate.Path, "read_text", return_value="flags: " + " ".join(amx - {missing})), \
+                 self.assertRaisesRegex(ValueError, f"AMX.*missing CPU flags.*{missing}"):
+                gate.require_host_cpu_isa("AMX")
+
+    def test_amx_staged_publication_emits_amx_and_master_amx_tags(self):
+        """Publishing staged AMX receipts verifies labels and writes :amx, :master-amx, and source pins."""
+        source = {"revision": "a" * 40, "tree": "tree", "dirty": False}
+        base = "ghcr.io/llaminar/llaminar:master"
+        sha_tag = f"ghcr.io/llaminar/llaminar:sha-{source['revision']}"
+        runtime_id = "sha256:" + "1" * 64
+        manifest = "sha256:" + "2" * 64
+        ref = f"ghcr.io/llaminar/llaminar@{manifest}"
+        registry = {ref: runtime_id}
+        published_tags = []
+
+        def fake_remote(tag: str):
+            return registry.get(tag)
+
+        def fake_transfer(command: list[str], log: Path, **_kwargs):
+            alias = command[command.index("-t") + 1]
+            published_tags.append(alias)
+            registry[alias] = runtime_id
+
+        amx_image = {
+            "config": {
+                "Labels": {
+                    "org.opencontainers.image.revision": source["revision"],
+                    "org.llaminar.source_tree": source["tree"],
+                    "org.llaminar.image_role": "runtime",
+                    "org.llaminar.build_type": "Release",
+                    "org.llaminar.cpu_isa": "AMX",
+                    "org.llaminar.cuda": "ON",
+                    "org.llaminar.rocm": "ON",
+                }
+            }
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            staging = Path(temporary) / "staged"
+            (staging / "master-stage-AMX").mkdir(parents=True)
+            gate.write_json(staging / "master-stage-AMX/image-gate.json", {
+                "schema": 1, "source": source, "complete": True, "published": False,
+                "image": base, "validation": "build-only",
+                "variants": {"AMX": {"runtime_image": runtime_id, "staged_manifest": manifest}},
+            })
+            out = Path(temporary) / "out"
+            with patch.object(gate, "source_identity", return_value=source), \
+                 patch.object(gate, "remote_image_id", side_effect=fake_remote), \
+                 patch.object(gate, "run_registry_transfer", side_effect=fake_transfer), \
+                 patch.object(gate.subprocess, "check_output", return_value=json.dumps(amx_image)):
+                rc = gate.main(["--publish-staged", str(staging), "--cpu-isa", "AMX",
+                                "--image", base, "--extra-tags", sha_tag, "--output", str(out)])
+            self.assertEqual(rc, 0)
+            self.assertEqual(published_tags, [
+                f"ghcr.io/llaminar/llaminar:master-{source['revision']}-amx",
+                f"ghcr.io/llaminar/llaminar:sha-{source['revision']}-amx",
+                "ghcr.io/llaminar/llaminar:master-amx",
+                "ghcr.io/llaminar/llaminar:amx",
+            ])
+        policy = yaml.load((ROOT / ".github/workflows/ci.yml").read_text(), Loader=yaml.BaseLoader)
+        self.assertEqual(policy["jobs"]["master-amx"]["uses"], "./.github/workflows/master-image-isa.yml")
+        self.assertEqual(policy["jobs"]["master-amx"]["with"], {"cpu-isa": "AMX"})
+        self.assertEqual(policy["jobs"]["publish-amx"]["needs"], "master-amx")
+        self.assertIn("--cpu-isa AMX", "\n".join(s.get("run", "") for s in policy["jobs"]["publish-amx"]["steps"]))
 
 if __name__ == "__main__":
     unittest.main()
