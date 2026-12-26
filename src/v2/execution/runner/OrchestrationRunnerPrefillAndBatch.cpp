@@ -739,8 +739,10 @@ namespace llaminar2
                             .stops = stop_tokens_};
                         if (block->depthPolicy() == deepseek4::SpeculativeDepthPolicy::ConfidenceCost)
                             request.price = deepseek4::speculativeTransactionPrice(block->method(), block->costCurve());
-                        if (!sampling.is_greedy()) request.sampling = deepseek4::DSparkCUDACompactRequest{
-                            sampling.top_k, sampling.top_p, sampling.temperature};
+                        const bool penalties = sampling.has_penalties();
+                        if (sampling.is_greedy()) request.sampling = deepseek4::DSparkCUDAGreedyRequest{penalties};
+                        else request.sampling = deepseek4::DSparkCUDACompactRequest{
+                            sampling.top_k, sampling.top_p, sampling.temperature, penalties};
                         dynamic_cast<ISpeculativeCUDAContinuation &>(*runner_).admitDSparkCUDARequest(request);
                     }
                 }

@@ -7,6 +7,7 @@
  * compare every token and controller word. This certifies the sampler boundary,
  * not a real-model pipeline: model/server certification remains separate.
  */
+#include "../../utils/FullVocabularyOracle.h"
 #include "backends/BackendManager.h"
 #include "backends/GPUDeviceContextPool.h"
 #include "backends/IBackend.h"
@@ -577,6 +578,53 @@ TEST_P(OrdinaryDeviceGenerationSampling, CapturedSamplesMatchSerialLawAcrossRese
                 }
             }
         }
+    });
+}
+
+/** @test A request without top-k: the captured draw equals the host law over the sorted vocabulary, with and without penalties, for changing seeds and positions. */
+TEST_P(OrdinaryDeviceGenerationSampling, CompleteVocabularyMatchesHostLaw)
+{
+    const bool cuda = GetParam() == "CUDA";
+    auto *backend = cuda ? getCUDABackend() : getROCmBackend();
+    ASSERT_NE(backend, nullptr);
+    if (!backend->supportsFullVocabularySampling()) GTEST_SKIP() << "this backend needs a top-k";
+    auto &context = GPUDeviceContextPool::instance().getNvidiaContext(0);
+    context.submitAndWait([&]
+    {
+        constexpr int vocab = 32003;
+        void *const stream = context.defaultStream();
+        const auto release = [backend](void *p) { if (p) backend->free(p, 0); };
+        const auto allocate = [&](size_t bytes) { return std::unique_ptr<void, decltype(release)>(backend->allocate(bytes, 0), release); };
+        std::vector<float> logits(vocab), penalized(vocab);
+        std::vector<int32_t> counts(vocab, 0);
+        for (int i = 0; i < vocab; ++i) logits[i] = 3.F * std::sin(float(i) * 0.37F) + std::round(2.F * std::cos(float(i) * 0.011F));
+        for (int i = 0; i < vocab; i += 3) counts[i] = 1 + i % 4;
+        auto d_logits = allocate(vocab * sizeof(float)), d_counts = allocate(vocab * sizeof(int32_t)), d_policy = allocate(sizeof(MTPGreedyPenaltyPolicy)),
+             d_words = allocate(4 * sizeof(uint64_t));
+        ASSERT_TRUE(d_logits && d_counts && d_policy && d_words);
+        auto *seed = static_cast<uint64_t *>(d_words.get());
+        auto *position = reinterpret_cast<int32_t *>(seed + 1), *token = position + 1;
+        ASSERT_TRUE(backend->hostToDevice(d_logits.get(), logits.data(), vocab * sizeof(float), 0, stream));
+        ASSERT_TRUE(backend->hostToDevice(d_counts.get(), counts.data(), vocab * sizeof(int32_t), 0, stream));
+        ASSERT_TRUE(backend->enqueueConfigureMTPGreedyPenaltyPolicyDevice(d_policy.get(), 0.75F, 0.125F, false, 0, stream, 1.F));
+        for (int i = 0; i < vocab; ++i) penalized[i] = logits[i] - (counts[i] ? 0.75F + 0.125F * float(counts[i]) : 0.F);
+        for (const bool penalties : {false, true})
+            for (const auto [temperature, top_p] : {std::pair{1.F, 1.F}, {0.6F, 0.95F}, {1.3F, 0.2F}})
+                for (uint64_t request = 1; request <= 40; ++request)
+                {
+                    const int32_t live[] = {static_cast<int32_t>(7 * request), -5};
+                    ASSERT_TRUE(backend->hostToDevice(seed, &request, sizeof(request), 0, stream));
+                    ASSERT_TRUE(backend->hostToDevice(position, live, sizeof(live), 0, stream));
+                    ASSERT_TRUE(backend->enqueueSampleFullVocabularyF32Device({.logits = static_cast<const float *>(d_logits.get()), .vocab = vocab,
+                        .temperature = temperature, .topP = top_p, .seed = seed, .position = position, .positionOffset = 1,
+                        .penaltyCounts = penalties ? static_cast<const int32_t *>(d_counts.get()) : nullptr,
+                        .penaltyPolicy = penalties ? static_cast<const MTPGreedyPenaltyPolicy *>(d_policy.get()) : nullptr, .token = token}, 0, stream));
+                    int32_t sampled = -5;
+                    ASSERT_TRUE(backend->deviceToHost(&sampled, token, sizeof(sampled), 0, stream));
+                    const auto expected = llaminar2::test::fullVocabularyOracle((penalties ? penalized : logits).data(), vocab, temperature, top_p, -1, 0.F,
+                        mtp_spec_threshold_from_seed(request, live[0] + 1, 0));
+                    ASSERT_EQ(sampled, expected.token) << "request " << request << " temperature " << temperature << " penalties " << penalties;
+                }
     });
 }
 

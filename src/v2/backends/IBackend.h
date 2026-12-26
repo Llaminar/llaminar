@@ -17,6 +17,7 @@
  */
 
 #pragma once
+#include "../kernels/common/FullVocabularySampling.h"
 #include "execution/mtp/MTPShiftedCacheOrigin.h"
 
 #include "DeviceType.h"
@@ -1997,6 +1998,21 @@ namespace llaminar2
             (void)threshold_position_device;
             (void)threshold_position_offset;
             (void)threshold_seed_device;
+            return false;
+        }
+
+        /** @return Whether enqueueSampleFullVocabularyF32Device() is implemented: requests without top-k need it. */
+        virtual bool supportsFullVocabularySampling() const { return false; }
+        /**
+         * @brief Enqueue one graph-capturable draw from a complete vocabulary row: temperature, nucleus and penalties, no top-k limit.
+         * @param args Resident operands; logits stay unchanged. Without a finite logit or without a seed the token is -1.
+         * @param stream Explicit non-null stream.
+         */
+        virtual bool enqueueSampleFullVocabularyF32Device(const FullVocabularySampleArgs &args, int device_id, void *stream)
+        {
+            (void)args;
+            (void)device_id;
+            (void)stream;
             return false;
         }
 

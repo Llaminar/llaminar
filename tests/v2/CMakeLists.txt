@@ -11604,7 +11604,8 @@ if(HAVE_CUDA)
         REQUIRED_FILES "${_drafter_cuda_dir}/target.gguf"
         MPI_PROCS 1 NO_MPI RESOURCE_LOCK cuda_gpu_0 TIMEOUT 300)
     foreach(method IN ITEMS dspark nextn)
-        foreach(case IN ITEMS GreedyFixedDepthMatchesSerial ShortPrefillChunkMatchesSerial NarrowPrefillChunksMatchSerial GreedyAdaptiveDepthMatchesSerial TopOneLawMatchesSerial SampledRequestReplays)
+        foreach(case IN ITEMS GreedyFixedDepthMatchesSerial ShortPrefillChunkMatchesSerial NarrowPrefillChunksMatchSerial GreedyAdaptiveDepthMatchesSerial TopOneLawMatchesSerial SampledRequestReplays
+                CompleteVocabularyWithOneTokenMatchesSerial CompleteVocabularyReplays NeutralPenaltiesMatchSerial)
             add_v2_test(V2_Integration_CUDA_DeepSeekV4Speculation_${method}_${case}
                 COMMAND $<TARGET_FILE:v2_test_cuda_deepseek4_speculation>
                     --gtest_filter=Method/CUDADeepSeekV4Speculation.${case}/${method}
@@ -31792,6 +31793,14 @@ if(HAVE_CUDA OR HAVE_ROCM)
                 LABELS "V2;Integration;ProductionTestPreflight;${_repetition_backend};Sampling;MTP;Penalty;GraphCapture;ByteExact;Replay;Regression"
                 MPI_PROCS 1 NO_MODELS TIMEOUT 120)
             list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_StochasticRawLogitPreservation_${_repetition_backend})
+            if(_repetition_backend STREQUAL "CUDA")
+                add_v2_test(V2_Integration_CompleteVocabularySampling_CUDA
+                    COMMAND $<TARGET_FILE:v2_integration_gpu_sampling_kernels>
+                        --gtest_filter=*OrdinaryDeviceGenerationSampling.CompleteVocabularyMatchesHostLaw/CUDA
+                    LABELS "V2;Integration;ProductionTestPreflight;CUDA;Sampling;Penalty;Replay;Regression"
+                    MPI_PROCS 1 NO_MODELS TIMEOUT 120)
+                list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CompleteVocabularySampling_CUDA)
+            endif()
             # A stale controller depth must publish the fatal outcome into the
             # owned sample slots only, never a neighbouring request's slots.
             add_v2_test(V2_Integration_InvalidVerifierDepthFatalOutcome_${_repetition_backend}

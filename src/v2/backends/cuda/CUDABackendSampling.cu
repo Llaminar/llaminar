@@ -12,6 +12,8 @@
 
 namespace llaminar2
 {
+    bool cudaOps_sample_full_vocabulary_f32(const FullVocabularySampleArgs &args, int device, void *stream);
+
     bool CUDABackend::enqueueBuildTopKTopPDistributionF32Device(
         const void *data_device,
         int n,
@@ -284,6 +286,11 @@ namespace llaminar2
             device_id,
             stream,
             threshold_seed_device);
+    }
+
+    bool CUDABackend::enqueueSampleFullVocabularyF32Device(const FullVocabularySampleArgs &args, int device_id, void *stream)
+    {
+        return device_id >= 0 && device_id < device_count_ && cudaOps_sample_full_vocabulary_f32(args, device_id, stream);
     }
 
     bool CUDABackend::enqueueSampleProcessedLogitsF32Device(
