@@ -4219,10 +4219,11 @@ namespace llaminar2::cpu::native_quantised
         }
         else
         {
+            // The wide tile needs three rows. For two, the generated table names the schedule.
             gemm_native_quantised_preq_decode_equivalent_rows(
                 packed_, q8_all, output_fp32,
-                partialWorkspace(workspace, physical_m), live_rows, n,
-                ISAPath::AUTO, VerifierRowsPolicy::WideRows, /*publish_verifier_route=*/false);
+                partialWorkspace(workspace, physical_m), live_rows, n, ISAPath::AUTO,
+                live_rows >= 3 ? VerifierRowsPolicy::WideRows : VerifierRowsPolicy::Auto, /*publish_verifier_route=*/false);
         }
 
         if (bias_fp32)

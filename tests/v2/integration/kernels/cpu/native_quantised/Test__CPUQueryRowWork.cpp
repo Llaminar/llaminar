@@ -140,6 +140,41 @@ TEST_P(CPUQueryRowWork, OrdinaryM1WorkNeverEnablesVerifierMathAndPreservesUnused
         EXPECT_TRUE(bytePattern(q8,q8Bytes,0xa5));
     }
 }
+/** @test The output head gives each of two or more live rows the bytes that the row has alone. Two rows once asked for a schedule that needs three. */
+TEST_P(CPUQueryRowWork, OutputHeadRowsHaveTheBytesOfSingleRows) {
+    QueryWorkerPolicy restore;
+    int grouped=0;
+    for(const auto [n,k]:{std::pair{65,512},std::pair{512,2560}}) {
+        auto source=GetParam().create({std::size_t(n),std::size_t(k)},17551);
+        ASSERT_NE(source,nullptr);
+        CPUNativeQuantisedGemmKernel kernel(source.get());
+        ASSERT_TRUE(kernel.isValid());
+        constexpr int physical=9;
+        FP32Tensor input({physical,std::size_t(k)}),output({physical,std::size_t(n)}),single({1,std::size_t(k)}),serial({1,std::size_t(n)});
+        for(std::size_t i=0;i<input.numel();++i)input.mutable_data()[i]=float(int(i%31)-15)/37.f;
+        CPUProjectionTestWorkspace workspace(physical,k,kernel.getWorkspaceRequirements(physical));
+        for(int workers:{1,3,6}) {
+            omp_set_num_threads(workers);
+            std::vector<float> expected(std::size_t(physical)*n);
+            for(int row=0;row<physical;++row) {
+                std::copy_n(input.data()+std::size_t(row)*k,k,single.mutable_data());
+                ASSERT_TRUE(kernel.multiply_tensor(&single,&serial,1,n,k,true,1,0,nullptr,nullptr,-1,workspace.get()));
+                std::copy_n(serial.data(),n,expected.data()+std::size_t(row)*n);
+            }
+            for(int live=2;live<=physical;++live) {
+                SCOPED_TRACE(std::string(GetParam().label)+" N="+std::to_string(n)+" K="+std::to_string(k)+" rows="+std::to_string(live)+" workers="+std::to_string(workers));
+                std::fill_n(output.mutable_data(),output.numel(),-12345.f);
+                bool computed=false;
+                ASSERT_NO_THROW(computed=kernel.multiply_lm_head_verifier_rows_cpu(&input,&output,physical,live,n,k,nullptr,n,workspace.get()));
+                if(!computed)continue; // Another route computes the rows: without AVX-512, or with the columns of K in parts.
+                ++grouped;
+                EXPECT_EQ(std::memcmp(output.data(),expected.data(),std::size_t(live)*n*sizeof(float)),0);
+                EXPECT_TRUE(std::all_of(output.data()+std::size_t(live)*n,output.data()+output.numel(),[](float value){return value==-12345.f;}));
+            }
+        }
+    }
+    if(activeISALevel()>=ISALevel::AVX512)EXPECT_GT(grouped,0);
+}
 TEST(CPUQueryRowWorkAdmission, WorkBearingFusedBundleFailsBeforeOutputOrScratchWrites) {
     QueryWorkerPolicy restore;omp_set_num_threads(1);
     auto source=quantizedVerifierFormats().front().create({64,512},17541);
