@@ -11617,7 +11617,7 @@ if(HAVE_CUDA)
 endif()
 
 set(LLAMINAR_DSV4_REAL_DSPARK_DIRECTORY "" CACHE PATH
-    "Directory with real-sources.json for the Vision-Exp target with its embedded DSpark drafter")
+    "Directory with real-sources.json for the Vision-Exp target with its embedded DSpark drafter; \"vision_fits\": false there expects a refusal of pictures")
 set(LLAMINAR_DSV4_REAL_NEXTN_DIRECTORY "" CACHE PATH
     "Directory with real-sources.json for the V4-Flash target with its embedded NextN drafter")
 add_executable(v2_test_deepseek4_real_drafter_cpu

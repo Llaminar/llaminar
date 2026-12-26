@@ -328,6 +328,14 @@ void verifyPublicSpeculation(bool vision)
     // Rank 0 issues every request; another rank only serves experts until the root retires it.
     const auto serve = [&](bool active, const std::function<void(OrchestrationRunner &)> &requests) {
         OrchestrationRunner runner(configFor(active), createExecutionPlanBuilder());
+        if (active && vision && !inputs.value("vision_fits", true))
+        {
+            // The pair is too large beside the vision tower. It must be refused before anything is loaded, not fail later.
+            EXPECT_FALSE(runner.initialize());
+            EXPECT_NE(runner.lastError().find("ExpertOverlay"), std::string::npos) << runner.lastError();
+            std::cout << "RealDrafterRefused " << runner.lastError() << '\n';
+            return;
+        }
         ASSERT_TRUE(runner.initialize()) << runner.lastError();
         if (topology.ranks > 1) runner.setMPICoordinatedMode(true);
         int rank = 0;

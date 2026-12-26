@@ -2920,8 +2920,8 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     : 0u)
             .add(
                 PhysicalMemoryOwner::NativeGraphExecutable,
-                checkedAdd(captured_graph_bytes, immutable_lookup_executable_bytes,
-                    "native lookup terminal close executable"))
+                checkedAdd(checkedAdd(captured_graph_bytes, immutable_lookup_executable_bytes, "native lookup terminal close executable"),
+                    cfg.dspark_cuda ? cfg.dspark_cuda->driverReserveBytes() : 0u, "DeepSeek-V4 speculation driver reserve"))
             .add(
                 PhysicalMemoryOwner::GraphSnapshotArena,
                 graph_snapshot_bytes)
