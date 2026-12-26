@@ -503,7 +503,7 @@ void verifyPublicSpeculation(bool vision)
             publishesStop = stopped.size() == first + 1;
             ASSERT_TRUE(publishesStop || stopped.size() == first);
             ASSERT_TRUE(std::equal(stopped.begin(), stopped.end(), full.begin()));
-            lawControl = countSampledTokens(ordinary, longer, sampled, 1000);
+            lawControl = countSampledTokens(ordinary, longer, sampled, 7000000);
         }
         if (!exchange.compare) exchange.write(identity, control);
     });
@@ -665,7 +665,7 @@ void verifyPublicSpeculation(bool vision)
 
     // Other seeds than the reference: equal frequencies must not come from equal draws. Five standard deviations are one false alarm in millions.
     LawEvidence evidence;
-    const auto law = countSampledTokens(paired, longer, sampled, 500000, &evidence);
+    const auto law = countSampledTokens(paired, longer, sampled, 9000000, &evidence);
     EXPECT_GT(evidence.proposed, evidence.accepted) << "no sampled proposal was rejected";
     // The drafter of a tiny model follows one greedy text, so sampled requests may leave it at once. Then only the corrections are tested.
     if (!inputs.contains("authored_response")) EXPECT_GT(evidence.accepted, std::uint64_t{kLawSeeds} / 10) << "too few accepted proposals to test their law";
@@ -675,6 +675,8 @@ void verifyPublicSpeculation(bool vision)
         deviations.push_back(lawDeviation(lawControl[place], law[place]));
         choices.push_back(law[place].size());
         EXPECT_LT(deviations.back().get<double>(), 5.) << "sampled tokens at place " << place << " follow another law than ordinary decode";
+        EXPECT_GT(deviations.back().get<double>(), -5.) << "place " << place << " repeats the draws of ordinary decode, so the seeds were not independent";
+        std::cout << "RealDrafterCounts " << nlohmann::json{{"method", method}, {"place", place}, {"ordinary", lawControl[place]}, {"speculative", law[place]}}.dump() << '\n';
         EXPECT_GT(law[place].size(), 1u) << "place " << place << " has no choice, so it proves nothing about sampling";
     }
     std::cout << "RealDrafterLaw " << nlohmann::json{{"method", method}, {"depth", depth ? std::to_string(*depth) : "auto"}, {"seeds", kLawSeeds}, {"stops", stops.size()},
