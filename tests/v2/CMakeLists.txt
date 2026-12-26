@@ -2775,6 +2775,13 @@ add_v2_routed_expert_policy_unit(
     V2_Unit_MoEOverlayEpochLeaseLifecycle
     unit/execution/moe/Test__MoEOverlayEpochLeaseLifecycle.cpp
 )
+add_v2_test(V2_Integration_MoEOverlayCompletePrefixHitLeaseLifecycle
+    COMMAND $<TARGET_FILE:v2_unit_moe_overlay_epoch_lease_lifecycle>
+        --gtest_filter=MoEOverlayEpochLeaseLifecycle.CompletePrefixHitBeginsTheInternalParentAtIdle
+    LABELS "V2;Integration;ProductionTestPreflight;CPU;DeviceFree;ExpertOverlay;PrefixCache;Lifecycle;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1"
+)
 add_v2_test(V2_Integration_MoEPipelineHostedFollowerEpochLeaseReplay
     COMMAND $<TARGET_FILE:v2_unit_moe_overlay_epoch_lease_lifecycle>
         --gtest_filter=MoEOverlayEpochLeaseLifecycle.CompleteCapturedHostedParent*
@@ -35859,6 +35866,7 @@ set(V2_PRODUCTION_TEST_PREFLIGHT_TESTS
     V2_Integration_OriginalRankAsyncFailureTeardownReplay_MPI
     V2_Integration_MoEOverlayHostDispatchEpochLease_MPI
     V2_Integration_MoEPipelineHostedFollowerEpochLeaseReplay
+    V2_Integration_MoEOverlayCompletePrefixHitLeaseLifecycle
     V2_Integration_MoEOverlayRankBatchForkJoin_MPI
     V2_Integration_MoEOverlayRankBatchLocalWork
     V2_Integration_MoEOverlayCPUForkJoinGraph
