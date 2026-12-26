@@ -6,21 +6,25 @@ support: [`DEEPSEEK_V4.md`](DEEPSEEK_V4.md). Numerical evidence: [`DEEPSEEK_V4_A
 ## Current target
 
 The [independent cold 32K roofline](DEEPSEEK_V4_ROOFLINE.md) requires **≤470.61 ms**
-at 90%. **Current: 1,682.6 ms, 25.2% of burst and 32.7% of sustained rates** (Dec 25, code
-`7fdcbd571`).
+at 90%. **Current: 1,668.8 ms, 25.4% of burst and 33.0% of sustained rates** (Dec 25, code
+`a2492fc44`).
 
-| Exclusive Release, four services each | Before | Terminal row, hash router |
+| Exclusive Release, four services each | Before | Joint HC pass |
 |---|---:|---:|
-| Engine prefill | 1,751.9 ms (1,751.0–1,753.0) | 1,682.6 ms (1,678.8–1,689.8) |
-| TTFT | 1,779.4 ms | 1,716.1 ms |
-| Decode per token | 4.598 ms | 4.563 ms |
+| Engine prefill | 1,681.1 ms (1,674.0–1,691.3) | 1,668.8 ms (1,664.1–1,673.8) |
+| TTFT | 1,711.0 ms | 1,696.2 ms |
+| Decode per token | 4.595 ms | 4.623 ms (kernels unchanged, noise) |
 
-- **Terminal row** (−65 ms alone): the head reads one row of the last layer. Query, shortlist,
-  sparse attention and Wo run on the last 128-row tile, sums and post on one row. Drafters, pipeline
-  stages and CPU experts keep all rows. `CountedPreSumReplay`: equal bits.
+- **Joint HC pass** (−12 ms): the pre kernel updates the residual streams and mixes them in one pass over
+  the rows (`PreHCWriteMixReplay`). The mixer rounds differently, so its archive key is v4. One pass of the
+  frozen 1,152-answer panel scored **464** (before 469; vLLM 475/467/477): −0.78 points, one-sided 95% lower
+  bound −1.82 against the −2.0 margin. Not superiority, and little room for further rounding changes.
+- **Terminal row** (−65 ms): the head reads one row of the last layer. Query, shortlist, sparse attention
+  and Wo run on the last 128-row tile, sums and post on one row. Drafters, pipeline stages and CPU experts
+  keep all rows. `CountedPreSumReplay`: equal bits.
 - **Hash router** (−10 ms): the three hash layers use the 256-expert router.
 
-19 of 19 replies equal; 43 pre and 43 post grids per forward.
+43 pre and 43 post grids per forward.
 
 Both sums of a layer run inside its kernels (1,808.3 → 1,756.9 ms): the producer stores finished rows on
 both GPUs, the next kernel adds them (`InlineBankSumReplay`). They share the unused half of the FP32
@@ -28,9 +32,7 @@ bank; a producer waits until the peer has read the last one. The first attention
 sum and topologies other than two CUDA participants with direct peer push keep the collective.
 So does mixed CPU/GPU (12 of 12 replies equal).
 
-Before that, the window-only layers moved to the transposed tensor-core reader. Its bits differ: one
-pass of the frozen 1,152-answer panel scored 469 (earlier baseline 469; vLLM 475/467/477), difference
-−0.347 points, one-sided 95% lower bound −1.360 above the −2.0 margin. Not superiority.
+Before that, the window-only layers moved to the transposed tensor-core reader (panel 469, lower bound −1.36).
 
 ## Historical vLLM comparison
 
@@ -59,12 +61,9 @@ window, all six orders of three builds, fresh server per sample. Medians:
 
 Admission is 98,804,104,720 B/card including 897,635,840 B of query planes, leaving 593,297,904 B.
 
-**The timed Release binary reproduced all 1,152 unstripped responses byte-for-byte** at 16,384 rows
-and 256-token blocks. The separate key-free run verified each cold 32K prompt echo and the complete
-response digest `60277c52e14e…` against the blinded predecessor (12,288 rows, 64-token blocks).
-That gate scored 469 exact answers vs vLLM 475/467/477, difference −0.347 percentage points, paired
-one-sided 95% lower bound −1.389 above the −2.0 margin. This establishes non-inferiority within the
-specified margin, not superiority. Neither the speed nor the answer result covers mixed CPU/GPU service.
+**The timed Release binary reproduced all 1,152 unstripped responses byte-for-byte** (469 exact answers,
+lower bound −1.389): [evidence](DEEPSEEK_V4_ACCURACY.md). Non-inferior within the margin, not superior.
+Neither the speed nor the answer result covers mixed CPU/GPU service.
 
 ## Arithmetic
 
