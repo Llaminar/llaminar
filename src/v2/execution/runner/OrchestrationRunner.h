@@ -1931,6 +1931,7 @@ namespace llaminar2
         std::vector<int32_t> stop_tokens_;
         Sampler sampler_;
         SamplingParams active_sampling_params_;                         // Current sampling params for decodeStep()
+        std::optional<bool> skip_decode_logits_;                        ///< What the caller said about decode logits; none if nothing.
         /** Immutable request entropy for ordinary/MTP draws, retained across budget continuations. */
         std::optional<GenerationRequestSeeds> generation_request_seeds_;
         ModelGenerationPolicy model_generation_policy_;              ///< Loaded revision's mode-specific defaults.

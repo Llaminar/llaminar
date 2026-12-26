@@ -2472,6 +2472,12 @@ namespace llaminar2
         }
 
         /**
+         * @return Whether logits() holds every logit of the current main row. False after a
+         * greedy CPU step that computed only its best token; the tensor then keeps an older row.
+         */
+        virtual bool mainLogitsComplete() const { return true; }
+
+        /**
          * @brief Consume a replicated main-logits publication without sampling it.
          *
          * A replicated LocalTP decode graph produces the same full-vocabulary

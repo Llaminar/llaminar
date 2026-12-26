@@ -1144,7 +1144,8 @@ namespace llaminar2
          *
          * Returns raw logits before sampling. Shape: [vocab_size]
          *
-         * @return Pointer to logits, or nullptr if not available
+         * @return Pointer to logits, or nullptr if the last step did not compute them all: a greedy step on the
+         * CPU finds its token alone, unless setSkipLogitsGatherDecode(false) asks for the logits
          */
         virtual const float *lastLogits() const = 0;
 

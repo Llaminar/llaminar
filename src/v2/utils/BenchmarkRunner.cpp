@@ -2243,10 +2243,11 @@ nlohmann::json observeFixedNativePipelineTerminal(const IOrchestrationRunner& ru
         LOG_DEBUG("  Benchmark runs: " << benchmark_iterations);
         LOG_DEBUG("");
 
-        // Enable GPU-side greedy sampling to skip D2H logits gather during decode.
-        // Only enabled on GPU — CPU has no device-side argmax, so logits must be
-        // gathered to host for CPU-side sampling.
-        runner_->setSkipLogitsGatherDecode(has_gpu);
+        // A GPU samples on the device, so its logits need not reach the host. On the CPU this loop
+        // reads them only from a runner without decode steps of its own. Any other runner samples by
+        // itself, and gets no word here: it then finds a greedy token without the other logits.
+        if (has_gpu || !runner_->supportsDecodeStep())
+            runner_->setSkipLogitsGatherDecode(has_gpu);
 
         decode_sampling_params_ = SamplingParams{};
         // Sampling is request intent, independent of whether speculation is

@@ -610,7 +610,7 @@ namespace llaminar2
 
     const float *OrchestrationRunner::lastLogits() const
     {
-        if (!runner_)
+        if (!runner_ || !runner_->mainLogitsComplete())
         {
             return nullptr;
         }
@@ -1514,6 +1514,7 @@ namespace llaminar2
     void OrchestrationRunner::setSkipLogitsGatherDecode(bool skip)
     {
         request_state_clean_ = false;
+        skip_decode_logits_ = skip;
         // Broadcast to worker ranks
         if (mpi_coordinated_mode_ && mpi_ctx_ &&
             mpi_ctx_->rank() == mpi_coordinated_root_rank_ &&
@@ -2316,6 +2317,7 @@ namespace llaminar2
                 int32_t skip = 0;
                 mpi_ctx_->broadcast_int32(
                     &skip, 1, mpi_coordinated_root_rank_);
+                skip_decode_logits_ = skip != 0; // Every rank decides by itself how its output stage finds a greedy token.
                 runner_->setSkipLogitsGatherDecode(skip != 0);
                 break;
             }

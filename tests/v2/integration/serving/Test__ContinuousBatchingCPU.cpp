@@ -328,6 +328,7 @@ namespace llaminar2::test
                     return outcomes;
                 }
                 EXPECT_FALSE(runner_->servingBatchUnsupportedReason().empty()) << "the oracle must not run on the pool";
+                runner_->setSkipLogitsGatherDecode(false); // Greedy steps, too, compute all logits.
                 for (const auto &request : requests)
                 {
                     auto &outcome = outcomes[request.id];
@@ -344,7 +345,11 @@ namespace llaminar2::test
                         }
                         outcome.tokens.push_back(step.tokens.front());
                         if (request.record_logit_digests)
-                            outcome.logit_digests.push_back(decisionDigest(runner_->lastLogits()));
+                        {
+                            const float *logits = runner_->lastLogits();
+                            if (!logits) { ADD_FAILURE() << "no logits for request " << request.id; return outcomes; }
+                            outcome.logit_digests.push_back(decisionDigest(logits));
+                        }
                     }
                     outcome.finish = ServingFinishReason::Length;
                     runner_->clearCache();
@@ -2040,6 +2045,55 @@ namespace llaminar2::test
             EXPECT_EQ(together.at(request.id).finish, ServingFinishReason::Length);
             EXPECT_EQ(together.at(request.id).tokens, alone.at(request.id).tokens) << request.id;
         }
+    }
+
+    /** @brief The scalar path of a model whose output stage can find a greedy token alone. */
+    class PooledCPUBatchingOwnStateScalarPath : public PooledCPUBatchingOwnState<DeepSeekV4Model>
+    {
+    protected:
+        void adjust(OrchestrationConfig &config) const override
+        {
+            PooledCPUBatchingOwnState::adjust(config);
+            config.serve_mode = false;
+            config.batch_size = 1;
+        }
+        int capacity() const override { return 1; }
+        /** @brief Tokens and logit digests of four steps after a prompt; digest zero where the runner gives no logits. */
+        std::pair<std::vector<std::int32_t>, std::vector<std::uint64_t>> steps(const std::vector<std::int32_t> &forced)
+        {
+            const auto request = makeRequest(1, 9, 4, 0.0f, 1);
+            runner_->setSamplingParams(request.sampling);
+            EXPECT_TRUE(runner_->prefill(request.prompt)) << runner_->lastError();
+            std::pair<std::vector<std::int32_t>, std::vector<std::uint64_t>> result;
+            for (std::size_t i = 0; i < 4; ++i)
+            {
+                const auto step = forced.empty() ? runner_->decodeStep() : runner_->forceDecodeToken(forced[i]);
+                EXPECT_EQ(step.tokens.size(), 1u) << step.error;
+                if (step.tokens.size() != 1u) break;
+                const float *logits = runner_->lastLogits();
+                result.first.push_back(step.tokens.front());
+                result.second.push_back(logits ? decisionDigest(logits) : 0u);
+            }
+            runner_->clearCache();
+            return result;
+        }
+    };
+    /** @test A greedy step that found its token alone gives no logits, and never those of an older step. Who asks gets them all. */
+    TEST_F(PooledCPUBatchingOwnStateScalarPath, GreedyStepsGiveTheirOwnLogitsOrNone)
+    {
+        const auto fast = steps({});
+        ASSERT_EQ(fast.second.size(), 4u);
+        EXPECT_NE(fast.second[0], 0u) << "the first token comes from the logits of the prompt";
+        for (std::size_t i = 1; i < 4; ++i) EXPECT_EQ(fast.second[i], 0u) << "step " << i;
+
+        runner_->setSkipLogitsGatherDecode(false);
+        const auto complete = steps({}), forced = steps(fast.first);
+        EXPECT_EQ(complete.first, fast.first);
+        EXPECT_EQ(complete.second, forced.second);
+        EXPECT_EQ(std::set<std::uint64_t>(complete.second.begin(), complete.second.end()).size(), 4u);
+
+        runner_->setSkipLogitsGatherDecode(true);
+        EXPECT_EQ(steps({}), fast);
     }
 
     /** @brief What the benchmark command makes of a configuration. */

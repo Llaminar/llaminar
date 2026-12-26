@@ -1106,6 +1106,7 @@ namespace llaminar2
         void setMTPMainDecodeSyncDeferralEnabled(bool enabled) override;
         /** @copydoc IInferenceRunner::setCPUOrdinaryGreedyShadowArgmaxEnabled */
         void setCPUOrdinaryGreedyShadowArgmaxEnabled(bool enabled) override;
+        bool mainLogitsComplete() const override;
         /** @copydoc IInferenceRunner::commitMTPInitialShiftedRowFromDeviceOutcome */
         bool commitMTPInitialShiftedRowFromDeviceOutcome(const PrefixStateSnapshot &checkpoint,
             const DeviceSpeculativeOutcomeHandle &outcome,

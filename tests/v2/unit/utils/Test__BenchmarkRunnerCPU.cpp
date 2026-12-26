@@ -1222,6 +1222,26 @@ TEST(Test__BenchmarkRunnerCPU, DoesNotSkipLogitsGatherOnCPU)
 }
 
 /**
+ * @brief A CPU runner with decode steps of its own gets no word about decode logits.
+ *
+ * "Do not skip" would make its greedy steps compute logits that nobody reads, and "skip"
+ * would take them from its own sampler.
+ */
+TEST(Test__BenchmarkRunnerCPU, LeavesDecodeLogitsToARunnerThatSamplesItself)
+{
+    auto runner = std::make_shared<MockOrchestratedDecodeRunner>();
+    ASSERT_TRUE(runner->primaryDeviceId().is_cpu());
+    BenchmarkRunner bench(runner, createMockTokenizer());
+    OrchestrationConfig config;
+    config.temperature = 0.0f;
+    config.prompt = "Hello world";
+    config.n_predict = 3;
+    (void)bench.run(config);
+    EXPECT_GT(runner->decodeStepCalls(), 0);
+    EXPECT_FALSE(runner->skipLogitsGatherDecodeWasCalled());
+}
+
+/**
  * @brief Verify that GPU benchmark DOES enable skip-logits-gather.
  *
  * Ensures the GPU optimization path is preserved.

@@ -2522,6 +2522,7 @@ namespace llaminar2
         {
             cpu_ordinary_greedy_shadow_argmax_enabled_ = enabled;
         }
+        bool mainLogitsComplete() const override;
         bool consumeUnusedReplicatedMainLogitsPublication() override;
         bool supportsMTPSpecStatePublication() const override;
         bool supportsDeviceResidentMTPSpecStatePublication() const override;
@@ -8185,6 +8186,7 @@ namespace llaminar2
                 MainLogitsPublicationSource::None;
             uint64_t session_epoch = 0;
             bool valid = false;
+            bool best_token_only = false; ///< The producer computed a token, and the tensor keeps an older row.
         };
 
         /** Classify an owned tensor without inferring from graph role or M. */

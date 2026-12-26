@@ -2548,6 +2548,12 @@ namespace llaminar2
         return nullptr;
     }
 
+    bool GlobalOrchestrator::mainLogitsComplete() const
+    {
+        const IInferenceRunner *runner = is_pipeline_tail_ ? stage_runners_.pipelineTailRunner() : nullptr;
+        return !runner || runner->mainLogitsComplete();
+    }
+
     int GlobalOrchestrator::vocab_size() const
     {
         return config_.vocab_size;
