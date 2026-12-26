@@ -197,8 +197,8 @@ request, sources of `0497d2f66` (`b172d2f19` for the mixed placement with Q8_0 d
 
 ## GPU runs, December 23
 
-Two H100 NVL cards, product sources of `c9dde6f16` with the GPU placements switched on for the test, Q8_0 drafters, fixed
-depth 3 unless noted. Speculation was correct on two cards, but still much slower than ordinary decode.
+Two H100 NVL cards, product sources of `c9dde6f16` with the GPU placements switched on, Q8_0 drafters, fixed depth 3 unless noted.
+Speculation was correct, but still much slower than ordinary decode.
 
 Published weights, `V2_Integration_CUDA_DeepSeekV4RealDrafter_cuda_tp2_*` with the test of `49910dfb4`: cold, fully cached and partly
 cached greedy requests return the tokens and prompt logits of the target-only run, and a seeded top-4 request repeats
