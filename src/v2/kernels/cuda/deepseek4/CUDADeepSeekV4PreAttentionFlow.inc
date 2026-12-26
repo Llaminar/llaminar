@@ -21,7 +21,7 @@ namespace llaminar2::deepseek4::cuda
         static_assert(cuda_detail::kThreads == decode_flow::kThreads && kDeepSeekV4SparseAttentionChunks == 4);
         const auto &read = before.read;
         const auto &sparse = a.attention;
-        if (read.hc != 4 || read.hidden != 4096 || read.head || read.mixed || !read.gain ||
+        flow::require([&] { return !(read.hc != 4 || read.hidden != 4096 || read.head || read.mixed || !read.gain ||
             before.mix.projections[0].kind != ingress_projection::DecodeKind::F32 || before.queryFinish.heads != sparse.heads ||
             before.queryFinish.headDim != 512 || before.queryFinish.data != sparse.query || !sparse.partial || sparse.format.headDim != 512 ||
             sparse.format.ropeDim != 64 || sparse.rope.ropeDim != 64 || sparse.heads != after.a.groups * 8 ||
@@ -29,13 +29,12 @@ namespace llaminar2::deepseek4::cuda
             ((reinterpret_cast<std::uintptr_t>(sparse.rawRing) | reinterpret_cast<std::uintptr_t>(sparse.pool)) & 3u) ||
             (reinterpret_cast<std::uintptr_t>(after.a.output) & 7u) ||
             (Selected ? (sparse.access != CompressedAccess::Selected || sparse.ratio != 4 || sparse.topK != 512)
-                      : !(sparse.access == CompressedAccess::None || (sparse.access == CompressedAccess::All && sparse.ratio == 128))))
-            backend::invalidDeviceState();
+                      : !(sparse.access == CompressedAccess::None || (sparse.access == CompressedAccess::All && sparse.ratio == 128)))); });
         if constexpr (Selected)
         {
             const auto &i = a.shortlist.indexer;
-            if (a.admittedContext <= 0 || i.heads != 64 || i.format.headDim != 128 || !i.format.fp8() || i.topK != 512 ||
-                a.shortlist.work.interval != 4u) backend::invalidDeviceState();
+            flow::require([&] { return !(a.admittedContext <= 0 || i.heads != 64 || i.format.headDim != 128 || !i.format.fp8() || i.topK != 512 ||
+                a.shortlist.work.interval != 4u); });
         }
         pre_attention_flow::execute<Selected>(before, a, after, exact, memory, storage);
 #else

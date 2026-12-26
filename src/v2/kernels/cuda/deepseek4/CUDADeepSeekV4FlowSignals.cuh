@@ -89,6 +89,23 @@ namespace llaminar2::deepseek4::cuda::flow
         return w;
     }
 
+    /**
+     * @brief Contract on the arguments of a launch. They are the same for every block, so one block tests them, and a trap there ends the grid.
+     * Tested by all blocks, the contracts of a decode grid kept every SM busy for more than a microsecond before the first request left.
+     * The last block does it: in both flows it has nothing on the critical path at the start.
+     * The others only tell the compiler, which relies on these values as constants.
+     */
+    template <class Valid>
+    __device__ __forceinline__ void require(const Valid &valid)
+    {
+        if (again(blockIdx.x + 1u) == gridDim.x) // Opaque, or the compiler evaluates the contract everywhere and only guards the trap.
+        {
+            if (!valid()) __trap();
+            asm volatile("" ::: "memory");
+        }
+        __builtin_assume(valid());
+    }
+
     /** @brief Arrivals of one launch. Only thread zero of a block signals and polls. */
     struct Phase
     {

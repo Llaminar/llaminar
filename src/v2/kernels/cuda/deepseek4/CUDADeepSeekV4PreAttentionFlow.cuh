@@ -918,9 +918,9 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
         constexpr unsigned indexHeads = Selected ? 64u : 0u, queryRank = 1024u;
         const unsigned queryHeads = unsigned(a.heads);
         Schedule roles = Schedule::of(G, indexHeads);
-        if (args.normalized.projections[0].columns != int(queryRank) || args.normalized.projections[1].columns != 512 ||
+        flow::require([&] { return !(args.normalized.projections[0].columns != int(queryRank) || args.normalized.projections[1].columns != 512 ||
             args.bottleneck.projections[0].columns != 16384 || (Selected && (args.indexFinish.heads != int(indexHeads) || args.bottleneck.projections[1].columns != 8192)) ||
-            !roles.admits(queryHeads) || after.a.groups != int(Schedule::kGroups) || after.columns != 4096) cuda_detail::invalidDeviceState();
+            !roles.admits(queryHeads) || after.a.groups != int(Schedule::kGroups) || after.columns != 4096); });
         const auto &state = args.compressedAttention;
         const auto &indexer = sparseArgs.shortlist.indexer;
         const auto positionNow = [&] { return unsigned(*args.queryFinish.positions); };
