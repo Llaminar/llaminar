@@ -1968,6 +1968,7 @@ TEST_F(Test__ChatCompletionHandler, PoolWithGPUMTPTakesDRYRequests)
     ON_CALL(*runner_, primaryDeviceId()).WillByDefault(Return(DeviceId::cuda(0)));
     runner_->serving_batch_refusal.clear();
     EXPECT_TRUE(ChatRunnerMetadata::snapshot(*runner_).serves_batch);
+    ON_CALL(*tokenizer_, encodeChat(_, _, _)).WillByDefault(Return(std::vector<int>{1}));
     // The lane of this test hands the sampling to the runner, so it arriving there shows the admission.
     EXPECT_CALL(*runner_, setSamplingParams(::testing::Truly([](const SamplingParams &p) { return p.dry_multiplier == 0.8f; }))).Times(1);
     ChatCompletionResponse error;
