@@ -5,6 +5,7 @@
 
 #include "CPULMHeadShadowScreen.h"
 
+#include "execution/local_execution/device/WorkspaceDescriptor.h"
 #include "kernels/common/LMHeadShadowScreenContract.h"
 #include "kernels/cpu/CPURetainedTeamBarrier.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedDecode.h"
