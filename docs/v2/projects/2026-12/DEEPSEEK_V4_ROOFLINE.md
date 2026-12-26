@@ -76,45 +76,35 @@ a breakdown of the current build. The traces do not distinguish bandwidth from s
 
 ## Where cold prefill time goes
 
-Diagnostic trace of the code of `4bd4f6949` (built before its rebase onto master), never a
-timing result: a private rebuild stores the GPU
-clock in every block after each cooperative join (about 1% slower). Mean of the 256 traced
-launches with 16,384 rows, scaled to the 86 of one cold 32K prefill. Useful ms is the
-matrix service [below](#cold-prefill-tensor-engines-limit-useful-work) on the slower card.
+Diagnostic trace of the published kernels (`0b0d34ccb`, Dec 26), never a timing result: a private
+rebuild stores GPU time and SM cycles in every block after each cooperative join. One run, the 250
+traced launches with 16,384 rows, scaled to the 84 of one cold 32K prefill; the shortened layer 42 is
+left out. Useful ms is the [matrix service](#cold-prefill-tensor-engines-limit-useful-work) of the slower card at
+burst rates with constant operands, and at second-1 rates with [real operands](#constant-operands-overstate-the-tensor-rates).
 
-| Phase, both chunks, 43 layers | CUDA:0 ms | CUDA:1 ms | Useful ms |
-|---|---:|---:|---:|
-| Pre: HC write, mixer, read | 121.3 | 122.6 | 1.4 |
-| Pre: normalized projections | 110.5 | 111.5 | 47.5 |
-| Pre: raw heads, compressor, key decode | 21.8 | 21.7 | – |
-| Pre: query and index heads | 145.7 | 144.9 | 33.3 |
-| Pre: shortlist | 86.0 | 86.2 | 14.2 |
-| Pre: sparse attention | 258.0 | 257.0 | 48.4 |
-| Pre: raw ring, Wo-a, Wo-b | 226.1 | 226.4 | 116.7 |
-| Post: half of the sum, HC, router, top-k | 162.9 | 163.0 | 4.8 |
-| Post: shared expert | 71.6 | 71.6 | 22.5 |
-| Post: grouping, requantize | 33.6 | 33.5 | – |
-| Post: routed Gate/Up | 264.0 | 263.3 | 89.9 |
-| Post: routed Down | 161.4 | 160.5 | 44.9 |
-| Post: route fold and commit | 50.9 | 51.3 | – |
-| **Both kernels** | **1,713.8** | **1,713.5** | **423.6** |
+| Phase, both chunks, 42 full layers | CUDA:0 ms | CUDA:1 ms | Useful, constant operands | Useful, real operands |
+|---|---:|---:|---:|---:|
+| Pre: HC write, mixer, read | 81.5 | 85.2 | 1.4 | 2.2 |
+| Pre: normalized projections | 103.9 | 104.7 | 47.5 | 75.6 |
+| Pre: raw heads, compressor, key decode | 21.4 | 21.3 | – | – |
+| Pre: query and index heads | 143.6 | 142.7 | 33.3 | 68.6 |
+| Pre: shortlist | 79.7 | 80.0 | 14.2 | 29.3 |
+| Pre: sparse attention | 239.0 | 237.6 | 48.4 | 77.0 |
+| Pre: raw ring, Wo-a, Wo-b | 219.8 | 221.4 | 116.7 | 185.8 |
+| Post: half of the sum, HC, router, top-k | 145.8 | 145.1 | 4.8 | 7.6 |
+| Post: shared expert | 71.0 | 70.7 | 22.5 | 42.7 |
+| Post: grouping, requantize | 33.1 | 32.9 | – | – |
+| Post: routed Gate/Up | 261.7 | 259.8 | 89.9 | 170.7 |
+| Post: routed Down | 160.1 | 159.0 | 44.9 | 85.2 |
+| Post: route fold and commit | 48.7 | 49.0 | – | – |
+| **Both kernels** | **1,609.2** | **1,609.4** | **423.6** | **744.8** |
 
-- Between the kernels and at the chunk change about 12 ms remain (165 ms before both sums
-  moved into the kernels).
-- No tensor phase is near the calibrated rate: Wo 52%, normalized projections 43%, routed
-  Gate/Up 34%, shared expert 31%, Down 28%, query and index 23%, sparse attention 19%,
-  shortlist 16%.
-- Phases with little or no matrix credit take about 384 ms. If every matrix product ran at
-  the calibrated rate and nothing else changed, prefill would need about 820 ms
-  (52%). The 90% target therefore also needs these phases to overlap tensor work
-  or disappear; faster tiles alone cannot reach it.
-- Waiting for the slowest block: 4.6% of Gate/Up, 2.6% of Down, 3.2% of sparse attention.
-- A routed layer-chunk has a median of 655 groups of ≤192 rows.
-- The trace still computes all rows of layer 42. The current build does not (−65 ms);
-  the bound counts only the one that the head reads.
-- Model from this table, not a measurement: hiding every phase without matrix credit behind
-  the matrix phases gives 1,323 ms at today's tile rates. For the sustained target the matrix
-  phases must also average 69% of burst (now 32%, best phase 52%), for the burst target 90%.
+- At the real rates Wo reaches 84%, normalized projections 72%, Gate/Up 65%, shared expert 60%, Down 53%,
+  query and index 48%, shortlist 37%, sparse attention 32%.
+- Phases with little or no matrix credit take about 334 ms. They must overlap tensor work or disappear.
+- Between the kernels and at the chunk change about 5 ms remain.
+- Waiting for the slowest block: 4.5% of Gate/Up, 2.7% of Down, 3.2% of sparse attention.
+- A routed layer-chunk has a median of 656 groups of ≤192 rows.
 
 ## Same-input vLLM comparison, not a roofline calibration
 
@@ -194,7 +184,8 @@ Random and real operands reach the 400 W cap. Dec 26, same library and shape, sl
 | Layer 20: query weights | – | 748 / 704 |
 
 Real activations, but the expert weights were paired with query activations. At the real second-1 rates
-prefill needs 737–770 ms of useful time: **44–46%**, 90% at 819–856 ms. The target above is unchanged.
+prefill needs 737–770 ms of useful time: **44–46%**, 90% at 819–856 ms. The target above is unchanged,
+but **these products cannot reach it**: even the best 20 ms rates with real operands (560 and 935) need 647 ms > 470.6 ms.
 SM clocks inside the engine: 1,180–1,290 MHz in both prefill kernels, 980 in Wo-b.
 
 ## Cold prefill: tensor engines limit useful work
