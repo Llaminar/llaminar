@@ -765,6 +765,17 @@ Results do not change: all 330 full-vocabulary rows including resets equal the p
 prompts), 12 kernel replay cases and 19 replies pass, and 2 CUDA + 2 CPU (static and dynamic) return the same
 56 IDs with 172 / 172 pre and post nodes in decode and 1,118 / 1,118 in prefill per card.
 
+The trace of this build shows what limits the gain. The hidden row is complete 1.6 to 2.0 µs earlier, query A only 0.5 to
+1.1 µs. The panels of query A are loaded long before, but the delayed loads of the holders now cross the hand-over
+to query A, where the blocks react more slowly (1.0 to 1.6 instead of 0.8 to 0.9 µs).
+
+Two variants were rejected. Both are correct (12 replay cases, 19 replies); two rounds, four services per build:
+
+| Variant | Decode against this build, ms |
+|---|---|
+| Post grid: the blocks of the shared expert wait for the residual streams, too | 4.564 against 4.557, +0.007 (standard error 0.001) |
+| Pre grid: the holders wait until the streams are requested, not until they have arrived | 4.580 against 4.559, +0.021 (standard error 0.010, one outlier) |
+
 ### Decode trials without a proven gain of their own (2026-12-24)
 
 The first three are in the branch since `c36ae0bdc`, as part of the build above. All three equal the
