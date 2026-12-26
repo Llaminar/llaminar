@@ -74,21 +74,22 @@ DSpark, and between 7% slower and 17% faster for NextN, which has already paid f
 
 ## GPU runs, December 26
 
-Two H100 NVL cards, TP2, `UD-Q8_K_XL` targets with their own BF16 drafters, sources of `60e728664`. **CUDA speculation is off in the published sources.** These
+Two H100 NVL cards, TP2, `UD-Q8_K_XL` targets with their own BF16 drafters, sources as named. **CUDA speculation is off in the published sources.** These
 builds set `dspark.cuda`, `nextn.cuda`, `drafter_cuda_tensor_parallel` and `drafter_cuda_cpu_experts` in `ModelCapabilities.h` to `true` and change nothing else.
 
-Release server, automatic depth, cards exclusive, seven prompts in three rounds, first round left out of the medians. All 42 texts equal those without a drafter:
+Release server, `db49d8c8a`, automatic depth, cards exclusive, no compiler on the machine, seven prompts in three rounds, first round left out of the medians. All 42 texts equal
+those without a drafter:
 
-| | Median, coding | Median, general | Time per transaction | Tokens per transaction | Memory per card |
-|---|---:|---:|---:|---:|---:|
-| Off, both models | 217.5 tok/s | 217.7 tok/s | n/a | n/a | 82,985 MiB |
-| DSpark, Vision-Exp | 413.1 tok/s (1.90x) | 339.0 tok/s (1.56x) | 8.75 ms | 3.1 | 90,431 MiB |
-| NextN, V4-Flash | 371.7 tok/s (1.71x) | 337.3 tok/s (1.55x) | 7.35 ms | 2.5 | 86,371 MiB |
-| vLLM 0.34 with DSpark, same session | 406.2 tok/s | 273.6 tok/s | n/a | n/a | 92,109 MiB |
+| | Median, coding | Median, general | First token | Time per transaction | Tokens per transaction | Memory per card |
+|---|---:|---:|---:|---:|---:|---:|
+| Off, both models | 217.4 tok/s | 217.5 tok/s | 0.13 s | n/a | n/a | 82,985 MiB |
+| DSpark, Vision-Exp | 412.4 tok/s (1.90x) | 339.6 tok/s (1.56x) | 0.10 s | 8.71 ms | 3.1 | 90,429 MiB |
+| NextN, V4-Flash | 370.4 tok/s (1.70x) | 336.5 tok/s (1.55x) | 0.10 s | 7.35 ms | 2.5 | 86,371 MiB |
+| vLLM 0.34 with DSpark, same session | 406.2 tok/s | 271.5 tok/s | 0.03 s | n/a | n/a | 92,109 MiB |
 
-On coding, vLLM varied between 401.6 and 418.7 tok/s over six sessions, so DSpark is level with it there and not reliably faster.
+Coding is level with vLLM, whose sessions varied between 401.6 and 418.7 tok/s. vLLM is about three times faster to the first token on these prompts of 23 to 37 tokens; it had no prefix hits.
 
-Stage times at every fixed depth, diagnostic build with a stage clock, one prompt of 128 tokens per model. They are the source of the CUDA table in
+Stage times at every fixed depth, `60e728664`, diagnostic build with a stage clock, one prompt of 128 tokens per model. They are the source of the CUDA table in
 `DeepSeekV4SpeculativePrice.h`. All texts equal ordinary decode:
 
 | Rows verified | 1 | 2 | 3 | 4 | 5 | 6 |
@@ -98,8 +99,6 @@ Stage times at every fixed depth, diagnostic build with a stage clock, one promp
 
 The DSpark draft takes 0.77 ms for five proposals, a NextN step 0.25 ms. A simulation on recorded rounds finds no difference in speed beyond 0.3% between this table
 and the one before it, and a third NextN step about 6% slower on general prompts.
-
-With this table (`935162e87`) DSpark reaches 412.3 / 339.2 tok/s and vLLM 413.1 / 268.1 in the same session.
 
 **State and logits**, published weights, `1608bcd9e`, `V2_Integration_CUDA_DeepSeekV4RealDrafter_cuda_tp2_*`: an opt-in probe hashes the committed state and every
 verifier row over the whole vocabulary on each card. At each compared position both equal ordinary decode byte for byte:
@@ -129,7 +128,7 @@ both drafters turn on without any option, one text each. On two cards with two C
 
 Pictures pass through `serve` with DSpark on two cards, at automatic depth and 3.
 
-Open: a Release run of this code, the complete unit suite and the full `ProductionTestPreflight`.
+Open: the complete unit suite and the full `ProductionTestPreflight`.
 
 ## GPU runs, December 24
 

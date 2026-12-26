@@ -20,8 +20,8 @@ The published `UD-Q8_K_XL` GGUF of Vision-Exp contains the target only. Export a
 |---|---|---|
 | One CPU participant | Admitted | Admitted |
 | One CUDA participant | Implemented, not admitted: tiny models pass on one H100 | Implemented, not admitted: tiny models pass on one H100 |
-| One local CUDA tensor-parallel domain | Implemented, not admitted until qualified: text equals ordinary decode, [1.9x as fast on code, 1.56x on other text](DEEPSEEK_V4_SPECULATIVE_EVIDENCE.md#gpu-runs-december-26); pictures need the BF16 drafter | Implemented, not admitted until qualified: text equals ordinary decode, [1.71x as fast on code, 1.55x on other text](DEEPSEEK_V4_SPECULATIVE_EVIDENCE.md#gpu-runs-december-26) |
-| That domain with one CPU expert shard per GPU (2 CUDA + 2 CPU) | Implemented, not admitted: [text requests equal ordinary decode](DEEPSEEK_V4_SPECULATIVE_EVIDENCE.md#published-weights-public-requests); no speed measured, no prefix cache or pictures | Implemented, not admitted: same |
+| One local CUDA tensor-parallel domain | Implemented, not admitted until qualified: text equals ordinary decode, [1.9x as fast on code, 1.56x on other text](DEEPSEEK_V4_SPECULATIVE_EVIDENCE.md#gpu-runs-december-26); pictures need the BF16 drafter | Implemented, not admitted until qualified: text equals ordinary decode, [1.70x as fast on code, 1.55x on other text](DEEPSEEK_V4_SPECULATIVE_EVIDENCE.md#gpu-runs-december-26) |
+| That domain with one CPU expert shard per GPU (2 CUDA + 2 CPU) | Implemented, not admitted: [text requests equal ordinary decode](DEEPSEEK_V4_SPECULATIVE_EVIDENCE.md#gpu-runs-december-26); no speed measured, no prefix cache or pictures | Implemented, not admitted: same |
 | Other ExpertOverlay placements, such as one GPU with CPU experts | Not implemented | Not implemented |
 | ROCm, pipeline parallelism, more than one request | Not implemented | Not implemented |
 
