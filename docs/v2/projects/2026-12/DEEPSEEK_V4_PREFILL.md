@@ -7,7 +7,7 @@ support: [`DEEPSEEK_V4.md`](DEEPSEEK_V4.md). Numerical evidence: [`DEEPSEEK_V4_A
 
 The [independent cold 32K roofline](DEEPSEEK_V4_ROOFLINE.md) requires **≤470.61 ms**
 at 90%. **Current: 1,668.8 ms, 25.4% of burst and 33.0% of sustained rates** (Dec 25, code
-`a2492fc44`).
+`a2492fc44`), [46% if the tensor rates are measured with random operands](DEEPSEEK_V4_ROOFLINE.md#constant-operands-overstate-the-tensor-rates).
 
 | Exclusive Release, four services each | Before | Joint HC pass |
 |---|---:|---:|
@@ -23,8 +23,6 @@ at 90%. **Current: 1,668.8 ms, 25.4% of burst and 33.0% of sustained rates** (De
   and Wo run on the last 128-row tile, sums and post on one row. Drafters, pipeline stages and CPU experts
   keep all rows. `CountedPreSumReplay`: equal bits.
 - **Hash router** (−10 ms): the three hash layers use the 256-expert router.
-
-43 pre and 43 post grids per forward.
 
 Both sums of a layer run inside its kernels (1,808.3 → 1,756.9 ms): the producer stores finished rows on
 both GPUs, the next kernel adds them (`InlineBankSumReplay`). They share the unused half of the FP32

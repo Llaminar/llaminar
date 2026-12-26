@@ -15,6 +15,7 @@ Prefill: Dec 25, `a2492fc44`. Decode: Dec 24, FP8 reads (2.47777 ms with BF16).
 The first request measures uncached engine prefill including cache harvest, not
 tokenization. The decode slope uses restored 32K prompts. See the [exclusive trial](DEEPSEEK_V4_DECODE.md)
 for order, endpoints, TTFT and replay scope. No profiling during timing.
+**The tensor rates behind the prefill bound come from [constant operands](#constant-operands-overstate-the-tensor-rates).**
 
 ## Joined prefill: coverage versus speed
 
@@ -40,10 +41,6 @@ passed. Matched control: 1,994.120 ms prefill and 10.66725 ms/token.
   Dynamic 32K → 307 twice retired 97 promotions and 97 demotions in 16 waves
   (1,164 pieces, 2,593,652,736 B). Max native nodes stayed at 1,010 / 536.
   Not proof of profitability or actual per-layer execution counts.
-
-SHA-256 prefixes: core `55a31c6f5fb810c9`, layout `593d2d80f2194447`, replays
-`518d68e42c034c06`, TP2 `aa5651a304b35902`, mixed history `d96c1790bc95926a`,
-observer `39fcd51598a06ce4`.
 
 ## Graph integration check
 
@@ -182,8 +179,21 @@ same useful work divided by the rates a run of that length can hold, the bounds 
 | Cold prefill, second-1 tensor rates | 551.0 ms | ≤612.2 ms | 32.75% |
 | Sustained decode, tail HBM rate | 1.988 ms/step | ≤2.209 ms/step | 43.26% |
 
-Even using these sustained rates the gap is 1,070.4 ms and 2.386 ms/step.
 The headline keeps the stricter burst bounds.
+
+### Constant operands overstate the tensor rates
+
+Both tables filled the tensor operands with one repeated byte. Few bits switch, so power stays near
+305 W. Random signs, mantissas and four exponents reach the 400 W cap (398 W, clock down to
+760–1,090 MHz). Dec 26, same library and shape, slower card, TFLOP/s:
+
+| Operands | BF16 20 ms / second 1 / 4–6 s | E4M3 20 ms / second 1 / 4–6 s |
+|---|---:|---:|
+| Constant | 666 / 617 / 613 | 1,333 / 1,177 / 1,168 |
+| Random | 522 / 471 / 445 | 884 / 781 / 716 |
+
+With the random rates of second 1, prefill needs 772 ms of useful time: **46.2%**, 90% at 857 ms. Random values are not model data either, so this is a sensitivity. The target is unchanged.
+The engine shows the same limit: SM clocks of 1,180–1,290 MHz in both prefill kernels, 980 in Wo-b.
 
 ## Cold prefill: tensor engines limit useful work
 
