@@ -637,15 +637,17 @@ void verifyPublicSpeculation(bool vision)
         const double top = *std::ranges::max_element(want), topHere = *std::ranges::max_element(row);
         double largest = 0., sum = 0., sumHere = 0., divergence = 0.;
         std::size_t different = 0;
+        auto examples = nlohmann::json::array(); // Token, ordinary logit, verifier logit.
         for (std::size_t n = 0; n < row.size(); ++n)
         {
             largest = std::max(largest, std::abs(double(row[n]) - want[n]));
-            different += row[n] != want[n];
+            if (row[n] != want[n] && ++different <= 4) examples.push_back({n, want[n], row[n]});
             sum += std::exp(want[n] - top), sumHere += std::exp(row[n] - topHere);
         }
         for (std::size_t n = 0; n < row.size(); ++n)
             divergence += std::exp(want[n] - top) / sum * ((want[n] - top - std::log(sum)) - (row[n] - topHere - std::log(sumHere)));
-        std::cout << "RealDrafterLogits " << nlohmann::json{{"method", method}, {"position", position}, {"different", different}, {"of", row.size()}, {"largest", largest},
+        std::cout << "RealDrafterLogits " << nlohmann::json{{"method", method}, {"position", position}, {"different", different}, {"of", row.size()}, {"examples", std::move(examples)},
+            {"next_token", std::size_t(position) - promptIds.size() < stateControl.tokens.size() ? stateControl.tokens[position - promptIds.size()] : -1}, {"largest", largest},
             {"top", top}, {"kl", divergence}, {"same_winner", std::ranges::max_element(row) - row.begin() == std::ranges::max_element(want) - want.begin()}}.dump() << '\n';
     }
     // Every committed row of the verifier, over the whole vocabulary. Rejected rows follow another history.
