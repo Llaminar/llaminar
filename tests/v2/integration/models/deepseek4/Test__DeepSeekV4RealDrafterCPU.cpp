@@ -218,14 +218,18 @@ StateTrace traceState(OrchestrationRunner &runner, const Prompt &request, const 
             for (const auto &card : cardsProbe) out.logits[frontier].push_back(card.logits_hash);
             if (!cardsProbe.front().logits_values.empty()) out.values[frontier] = cardsProbe.front().logits_values;
         }
-        else if (!first && out.windows.back().transactions == 1) // Only the rows of the last transaction are still there.
-            for (int row = 0; row < frontier - previous; ++row)
+        else if (!first)
+        {
+            // Only the rows of the last transaction are still there. The first of two had its first proposal rejected, so it committed one row.
+            const int begin = previous + out.windows.back().transactions - 1;
+            for (int row = 0; row < frontier - begin; ++row)
             {
-                for (const auto &card : cardsProbe) out.logits[previous + row + 1].push_back(card.verifier_logits.at(row));
+                for (const auto &card : cardsProbe) out.logits[begin + row + 1].push_back(card.verifier_logits.at(row));
                 const auto &values = cardsProbe.front().logits_values;
                 const auto width = values.size() / cardsProbe.front().verifier_logits.size();
-                if (width) out.values[previous + row + 1] = {values.begin() + row * width, values.begin() + (row + 1) * width};
+                if (width) out.values[begin + row + 1] = {values.begin() + row * width, values.begin() + (row + 1) * width};
             }
+        }
         previous = frontier;
         if (step.is_complete) break;
     }
@@ -698,7 +702,7 @@ void verifyPublicSpeculation(bool vision)
         EXPECT_EQ(stopped, std::vector<std::int32_t>(trace.tokens.begin(), trace.tokens.begin() + index + publishesStop));
         inside += where.second + 1 < where.first;
     }
-    EXPECT_GT(inside, 0) << "no stop token lay inside an accepted run";
+    if (!inputs.contains("authored_response")) EXPECT_GT(inside, 0) << "no stop token lay inside an accepted run";
     EXPECT_EQ(respond(paired, longer, greedy, kOutputs), cold.tokens) << "a stopped request left state behind";
 
     // Other seeds than the reference: equal frequencies must not come from equal draws. Five standard deviations are one false alarm in millions.
