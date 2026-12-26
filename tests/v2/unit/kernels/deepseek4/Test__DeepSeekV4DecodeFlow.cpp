@@ -305,7 +305,7 @@ TEST(DeepSeekV4DecodeFlow, AttentionOfSeveralRowsHasOneOwnerPerTask)
                 const auto projecting = Rows::stateBlocks(s, scoring);
                 std::vector<unsigned> workers(Rows::workers(s, busy), 0u), units(projecting.count, 0u), merges(halves * Rows::kMaxRows, 0u);
                 unsigned mergesOfBusyBlocks = 0u;
-                // Panels of query B and the index query. A forward without scores computes query B in one round if the grid is large enough.
+                // Panels of query B and the index query. A forward without scores computes query B in one round if the grid is large enough, and no index query.
                 std::vector<unsigned> panels(s.panels(), 0u);
                 const unsigned lent = Rows::lentBlocks(s, scoring);
                 ASSERT_LT(1u + lent + Rows::kMaxRows, s.early); // The raw rows follow the lent blocks.
@@ -317,7 +317,8 @@ TEST(DeepSeekV4DecodeFlow, AttentionOfSeveralRowsHasOneOwnerPerTask)
                         if (b - 1u < lent) EXPECT_EQ(b - projecting.first < projecting.count, false) << "block " << b;
                         if (grid >= 396u && !scoring && n < PreAttentionSchedule::kQueryPanels) EXPECT_EQ(turn, 0u) << "panel " << n;
                     }
-                EXPECT_TRUE(std::all_of(panels.begin(), panels.end(), [](unsigned n) { return n == 1u; }));
+                for (unsigned n = 0; n < panels.size(); ++n)
+                    EXPECT_EQ(panels[n], n < PreAttentionSchedule::kQueryPanels || scoring ? 1u : 0u) << "panel " << n;
                 for (unsigned b = 0; b < grid; ++b)
                 {
                     const bool takesNone = b - busy.first < busy.count || b - s.firstJob() < Rows::kReservedJobs;

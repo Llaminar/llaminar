@@ -58,6 +58,7 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
         heads = groups * 8, reduction = groups * rank, idxHeads = 64, idxDim = 128, wide = 2 * dim, window = 128, topK = 512, context = 1048576;
     constexpr std::uint64_t generation = 14;
     constexpr float poison = -797.f;
+    constexpr float unwritten = -911.125f; ///< In the projections before a launch.
     static constexpr RowExtent one{1, nullptr};
     int ordinal = -1;
     CUDA_OK(cudaGetDevice(&ordinal));
@@ -277,7 +278,7 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
             {
                 auto &row = *rows[r];
                 for (int j = 0; j < RegionCount; ++j)
-                    upload(*row.regions[j], std::vector<float>(row.regions[j]->count, ratio && (j == Post || j == Comb) ? 0.25f : -911.125f));
+                    upload(*row.regions[j], std::vector<float>(row.regions[j]->count, ratio && (j == Post || j == Comb) ? 0.25f : unwritten));
                 for (auto *b : {&row.attention, &row.partial, &row.low, &row.sum, &row.scores}) upload(*b, std::vector<float>(b->count, poison));
                 upload(row.ids, std::vector<std::int32_t>(row.ids.count, 117527));
                 upload(row.trunk, randomVector(row.trunk.count, 4349 + start + 7 * r, 0.23f));
@@ -441,9 +442,11 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
             program.record(stream_, generation);
             ASSERT_TRUE(grouped.endCapture());
             ASSERT_TRUE(grouped.instantiate());
-            for (const int start : {0, 2, 123, 2045, 32764, context - int(most)})
+            for (const int start : {0, 2, 123, 2045, 2048, 32764, context - int(most)}) // From 2048 on, only the last rows of six score their pool.
             {
                 SCOPED_TRACE(start);
+                // A forward that ranks no pool does not compute the index query, which serial decode still leaves behind.
+                const bool ranked = (start + int(count)) / 4 > topK;
                 std::vector<std::uint8_t> expected;
                 for (const bool together : {false, true})
                 {
@@ -462,7 +465,15 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
                     {
                         auto &row = *rows[r];
                         keep(row.trunk);
-                        for (int j = 0; j < RegionCount; ++j) keep(*row.regions[j]);
+                        for (int j = 0; j < RegionCount; ++j)
+                        {
+                            if (j != IndexQuery || ratio != 4 || ranked) keep(*row.regions[j]);
+                            else if (together)
+                            {
+                                const auto idle = download(*row.regions[j]);
+                                ASSERT_TRUE(std::all_of(idle.begin(), idle.end(), [&](float v) { return v == unwritten; })) << "an index query that nobody reads";
+                            }
+                        }
                         keep(row.attention);
                         keep(row.low);
                         keep(row.sum);

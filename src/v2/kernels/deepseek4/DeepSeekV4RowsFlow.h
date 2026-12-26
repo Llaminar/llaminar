@@ -95,7 +95,7 @@ namespace llaminar2::deepseek4::decode_flow
         static constexpr unsigned kNone = ~0u;
         /**
          * @return Early blocks, from block one on, that hold a panel of query B in a forward that scores nothing. The index heads take so many blocks that not every
-         * panel has a holder of its own, and all heads would wait for a second round of these few. Without scores nobody waits for the index heads.
+         * panel has a holder of its own, and all heads would wait for a second round of these few. Without scores there are no index heads to compute.
          */
         DSV4_ROWS_HD static unsigned lentBlocks(const PreAttentionSchedule &s, bool scoring) noexcept
         {
@@ -105,16 +105,18 @@ namespace llaminar2::deepseek4::decode_flow
         }
         /**
          * @param before Panel that block @p b had before, or kNone for its first one.
-         * @return Next panel of query B or the index query that block @p b holds, or kNone. Holders pass over the panels of lentBlocks().
+         * @return Next panel of query B or the index query that block @p b holds, or kNone. Holders pass over the panels of lentBlocks(). Only the scores read the index
+         * query, so a forward without them does not compute it: its holders are the blocks that finish the query heads and stage the values.
          */
         DSV4_ROWS_HD static unsigned queryPanel(const PreAttentionSchedule &s, bool scoring, unsigned b, unsigned before) noexcept
         {
+            constexpr unsigned panels = PreAttentionSchedule::kQueryPanels;
             const unsigned lent = lentBlocks(s, scoring);
             if (b - 1u < lent) return before == kNone ? s.query + b - 1u : kNone;
             if (b < s.early + PreAttentionSchedule::kRowBlocks) return kNone;
             unsigned n = before == kNone ? s.holder(b) : before + s.query;
             if (n - s.query < lent) n += s.query;
-            return n < s.panels() ? n : kNone;
+            return n < (scoring ? s.panels() : panels) ? n : kNone;
         }
         /**
          * @param scoring Whether a row scores its pool.
@@ -136,12 +138,12 @@ namespace llaminar2::deepseek4::decode_flow
         }
         /**
          * @param states Whether the layer has compressors.
-         * @return Blocks that take no key and value tasks: every row would wait for them until their states or index heads are done. With scores the tasks wait for those longer than
+         * @return Blocks that take no key and value tasks: every row would wait for them until their states are done. With scores the tasks wait for those longer than
          * for the states, and leaving blocks out would only make the others slower.
          */
         DSV4_ROWS_HD static ColumnRange busyBlocks(const PreAttentionSchedule &s, bool states, bool scoring) noexcept
         {
-            return states && !scoring ? ColumnRange{1u, s.early + PreAttentionSchedule::kRowBlocks - 1u} : ColumnRange{s.early, 0u};
+            return states && !scoring ? stateBlocks(s, false) : ColumnRange{s.early, 0u};
         }
         /** @return Number of block @p b among workers(), or kNone. */
         DSV4_ROWS_HD static unsigned worker(const PreAttentionSchedule &s, ColumnRange busy, unsigned b) noexcept

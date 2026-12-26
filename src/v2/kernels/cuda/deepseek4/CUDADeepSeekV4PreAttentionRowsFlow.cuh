@@ -715,7 +715,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                     [&](unsigned r, unsigned group) { all.phase(r).arrive(matrices.event(group)); });
             }
         }
-        // ---- query B and the index query. The scores need the index query first; without them only query B is on the critical path.
+        // ---- query B and the index query. The scores need the index query first. Without scores nobody reads it, and it is not computed.
 #pragma unroll 1
         for (unsigned n = RowsSchedule::queryPanel(roles(), scoring(), b(), RowsSchedule::kNone); n != RowsSchedule::kNone;
              n = RowsSchedule::queryPanel(roles(), scoring(), b(), n))
@@ -746,7 +746,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                 [&](unsigned r, unsigned column, float y) { (index ? all[r].indexQuery : all[r].query)[64u * number + column] = y; }, panel);
             all.common().arrive(index ? IndexQuery : QueryB);
         }
-        if (Selected && b() && b() < roles().early) // Block zero has no head.
+        if (Selected && scoring() && b() && b() < roles().early) // Block zero has no head.
         {
             // ---- index heads, then the scores: held keys serve every row
             auto &bank = *reinterpret_cast<ScoreBank *>(storage);
@@ -810,7 +810,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                 all.phase(r).await(Hidden, residual::kWorkers);
                 residual::publishHidden(readOf(args, all[r]), banks[r].residual, scratch.head.sum);
                 all.common().await(QueryB, Schedule::kQueryPanels);
-                if (Selected) all.common().await(IndexQuery, Schedule::kIndexPanels); // One after the other: nobody waits here, and awaitBoth() needs one more register.
+                if (Selected && scoring()) all.common().await(IndexQuery, Schedule::kIndexPanels); // One after the other: nobody waits here, and awaitBoth() needs one more register.
                 cuda_detail::executeHeadNormRopeTile(headOf(args.queryBottleneck, all[r], all[r].normal[0]), 0, scratch.head);
             }
             else if (job == Jobs::State && compressed())
