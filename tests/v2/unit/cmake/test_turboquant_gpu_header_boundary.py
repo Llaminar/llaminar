@@ -49,6 +49,7 @@ def compile_source(source, frontend, avx512, device_pass=True, host_flags=()):
                "-I", str(HEADER.parent), f"-D{frontend}=1",
                "-DLLAMINAR_COMPILED_WITH_AVX2=1",
                f"-DLLAMINAR_COMPILED_WITH_AVX512={int(avx512)}",
+               "-DLLAMINAR_COMPILED_WITH_AMX=0",
                "-DLLAMINAR_COMPILED_WITH_NEON=0",
                "-DLLAMINAR_COMPILED_WITH_NEON_DOTPROD=0",
                "-DLLAMINAR_COMPILED_WITH_NEON_I8MM=0",

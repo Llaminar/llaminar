@@ -34,11 +34,14 @@ from run_pr_tests import ARM64_REPORT_SCOPE, PRTestScope
 from production_artifacts import CPUISA, digest, image_identity, write_json, validate_preflight_qualification
 from run_production_cross_host_e2e import CPU_ISA_FEATURES
 from run_production_pipeline import (
-    ARM64_PR_ISA, IMAGE_ISAS, TestRunnerInventory, ImageRole, SHIPPING_ISAS, build,
+    AMX_ISA, ARM64_PR_ISA, IMAGE_ISAS, TestRunnerInventory, ImageRole, SHIPPING_ISAS, build,
     logged_container_command, require_image, run, source_identity,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
+AMX_CPU_FEATURES: frozenset[str] = (
+    CPU_ISA_FEATURES[CPUISA.AVX512] | frozenset({"amx_tile", "amx_int8", "amx_bf16"})
+)
 
 
 class PRGPUCoverage(str, Enum):
@@ -81,7 +84,7 @@ def require_host_cpu_isa(isa: str) -> None:
         if not rows or any("asimd" not in row.split() for row in rows):
             raise ValueError(f"{isa} PR tests require Advanced SIMD on every visible CPU")
         return
-    required = CPU_ISA_FEATURES[CPUISA(isa)]
+    required = AMX_CPU_FEATURES if isa == AMX_ISA else CPU_ISA_FEATURES[CPUISA(isa)]
     rows = re.findall(r"^flags[ \t]*:[ \t]*(.*)$", Path("/proc/cpuinfo").read_text(), re.M)
     if not rows:
         raise ValueError(f"{isa} PR tests require explicit x86 CPU flags from the runner")
@@ -92,12 +95,12 @@ def require_host_cpu_isa(isa: str) -> None:
 
 
 def runtime_tag(base: str, isa: str) -> str:
-    """Return the tag for one explicitly named image ISA (ARM64 uses the master-arm64 suffix)."""
+    """Return the tag for one explicitly named image ISA (ARM64 uses -arm64, AMX uses -amx)."""
     if isa not in IMAGE_ISAS:
         raise ValueError("image publication requires an explicit image ISA")
     if not isinstance(base, str) or not base or any(character.isspace() for character in base):
         raise ValueError("image tag must be a nonempty Docker reference without whitespace")
-    return base + {"AVX2": "-avx2", ARM64_PR_ISA: "-arm64"}.get(isa, "")
+    return base + {"AVX2": "-avx2", AMX_ISA: "-amx", ARM64_PR_ISA: "-arm64"}.get(isa, "")
 
 
 def revision_tag(base: str, isa: str, revision: str) -> str:
@@ -656,12 +659,13 @@ def stage_runtime(runtime: str, isa: str, base: str, directory: Path) -> str:
 
 
 def publish_staged_pair(staging: Path, source: dict, base: str, directory: Path,
-                        extra_tags: list[str] | None = None) -> dict:
-    """Admit both immutable registry images before writing any public master alias."""
+                        extra_tags: list[str] | None = None,
+                        isas: tuple[str, ...] = SHIPPING_ISAS) -> dict:
+    """Admit every staged immutable registry image before writing any public master alias."""
     images = {}
     repository = base.rsplit(":", 1)[0]
     log = directory / "publish.log"
-    for isa in SHIPPING_ISAS:
+    for isa in isas:
         lane = json.loads((staging / f"master-stage-{isa}" / "image-gate.json").read_text())
         variants = lane.get("variants", {})
         if (lane.get("schema") != 1 or lane.get("source") != source or lane.get("image") != base
@@ -708,12 +712,18 @@ def publish_staged_pair(staging: Path, source: dict, base: str, directory: Path,
     for isa, (ref, runtime, pinned, _, extras) in images.items():
         tag = runtime_tag(base, isa)
         copy(ref, tag, runtime)
+        published_aliases = [alias for alias, _, _ in extras]
         for alias, immutable, _ in extras:
             if not immutable:
                 copy(ref, alias, runtime)
+        if isa == AMX_ISA:
+            amx_alias = f"{repository}:amx"
+            copy(ref, amx_alias, runtime)
+            if amx_alias not in published_aliases:
+                published_aliases.append(amx_alias)
         result[isa] = {"runtime_image": runtime,
                        "publication": {"tag": tag, "ref_tag": pinned, "image": runtime,
-                                       "aliases": [alias for alias, _, _ in extras]}}
+                                       "aliases": published_aliases}}
     return result
 
 
@@ -722,7 +732,7 @@ def parse_arguments(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True,
                         help="new ignored directory for build or required PR scope evidence")
-    parser.add_argument("--image", help="AVX512 master runtime tag; AVX2 appends -avx2")
+    parser.add_argument("--image", help="AVX512 master runtime tag; AVX2 appends -avx2; AMX appends -amx and aliases :amx")
     parser.add_argument("--build-only", action="store_true",
                         help="build runtime images without compiling or executing Unit/preflight tests")
     publication = parser.add_mutually_exclusive_group()
@@ -733,13 +743,13 @@ def parse_arguments(argv: list[str] | None) -> argparse.Namespace:
     publication.add_argument("--stage-test-runner", action="store_true",
                              help="build and push one model-free PR test-runner image to its staging tag")
     publication.add_argument("--publish-staged", type=Path,
-                             help="publish a pair from the two CI staging receipt directories")
+                             help="publish staged CI runtime receipts (AVX512+AVX2 pair or explicit AMX)")
     publication.add_argument("--test-staged-image",
                              help="pull and execute PR tests from a digest-pinned staged test-runner")
     publication.add_argument("--aggregate-pr-shards", type=Path,
                              help="verify disjoint union across fanned-out PR host shard and GPU receipts")
     parser.add_argument("--cpu-isa", choices=IMAGE_ISAS, action="append", dest="cpu_isas",
-                        help="explicit local diagnostic ISA subset; publication requires both x86 ISAs; "
+                        help="explicit local diagnostic ISA subset; publication requires both x86 ISAs or AMX; "
                              "NEON only stages, tests and aggregates the ARM64 PR test-runner")
     parser.add_argument("--extra-tags", action="append", dest="extra_tags", default=[],
                         help="with --publish or --publish-staged: docker/metadata-action reference "
@@ -783,8 +793,10 @@ def parse_arguments(argv: list[str] | None) -> argparse.Namespace:
         parser.error("--test-staged-image requires one explicit --cpu-isa without --build-only")
     if args.aggregate_pr_shards and (args.build_only or len(args.cpu_isas) != 1):
         parser.error("--aggregate-pr-shards requires one explicit --cpu-isa without --build-only")
-    if args.publish_staged and (args.build_only or not args.image or set(args.cpu_isas) != set(SHIPPING_ISAS)):
-        parser.error("--publish-staged requires --image and both ISA receipts without a build")
+    if args.publish_staged and (
+            args.build_only or not args.image or (
+                set(args.cpu_isas) != set(SHIPPING_ISAS) and args.cpu_isas != [AMX_ISA])):
+        parser.error("--publish-staged requires --image and both shipping ISA receipts (or explicit AMX) without a build")
     if (args.build_only or args.publish_staged or args.stage_test_runner) and args.pr_gpus is not PRGPUCoverage.NONE:
         parser.error("--pr-gpus requires a PR validation run")
     if ((args.extra_tags or os.environ.get(OCI_TAGS_ENV, "").strip())
@@ -828,7 +840,7 @@ def main(argv: list[str] | None = None) -> int:
     write_json(args.output / "image-gate.json", receipt)
     if args.publish_staged:
         receipt["variants"] = publish_staged_pair(args.publish_staged, source, args.image, args.output,
-                                                  extra_tags)
+                                                  extra_tags, isas=tuple(args.cpu_isas))
         receipt["complete"] = receipt["published"] = True
         write_json(args.output / "image-gate.json", receipt)
         return 0

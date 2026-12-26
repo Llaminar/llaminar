@@ -350,9 +350,10 @@ RUN set -e; \
     onednn_started_epoch="$(date +%s)"; \
     case "${LLAMINAR_CPU_ISA}" in \
         AVX512) ONEDNN_ISA_SUFFIX=avx512 ;; \
+        AMX) ONEDNN_ISA_SUFFIX=amx ;; \
         AVX2) ONEDNN_ISA_SUFFIX=avx2 ;; \
         NEON) ONEDNN_ISA_SUFFIX=neon ;; \
-        *) echo "Unsupported LLAMINAR_CPU_ISA='${LLAMINAR_CPU_ISA}'. Use AVX512, AVX2, or NEON." >&2; exit 1 ;; \
+        *) echo "Unsupported LLAMINAR_CPU_ISA='${LLAMINAR_CPU_ISA}'. Use AVX512, AMX, AVX2, or NEON." >&2; exit 1 ;; \
     esac; \
     ONEDNN_BUILD_DIR="/src/external/onednn/build-${ONEDNN_ISA_SUFFIX}"; \
     mkdir -p /src/external; \

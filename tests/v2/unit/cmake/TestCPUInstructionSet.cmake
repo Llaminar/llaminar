@@ -57,6 +57,7 @@ foreach(processor IN ITEMS x86_64 AMD64 amd64 x64)
         llaminar_cpu_instruction_set("${processor}" "${isa}" flags definitions)
         if(NOT flags MATCHES "-mavx2" OR flags MATCHES "-march=" OR
            NOT "LLAMINAR_COMPILED_WITH_AVX2=1" IN_LIST definitions OR
+           NOT "LLAMINAR_COMPILED_WITH_AMX=0" IN_LIST definitions OR
            NOT "LLAMINAR_COMPILED_WITH_NEON=0" IN_LIST definitions OR
            NOT "LLAMINAR_COMPILED_WITH_NEON_DOTPROD=0" IN_LIST definitions OR
            NOT "LLAMINAR_COMPILED_WITH_NEON_I8MM=0" IN_LIST definitions OR
@@ -64,13 +65,26 @@ foreach(processor IN ITEMS x86_64 AMD64 amd64 x64)
             message(FATAL_ERROR "x86 compiler envelope changed: '${flags}' '${definitions}'")
         endif()
         if(isa STREQUAL "AVX2")
-            if(flags MATCHES "avx512" OR NOT "LLAMINAR_COMPILED_WITH_AVX512=0" IN_LIST definitions)
-                message(FATAL_ERROR "AVX2-only binary advertises AVX512")
+            if(flags MATCHES "avx512" OR flags MATCHES "amx" OR NOT "LLAMINAR_COMPILED_WITH_AVX512=0" IN_LIST definitions)
+                message(FATAL_ERROR "AVX2-only binary advertises AVX512 or AMX")
             endif()
-        elseif(NOT flags MATCHES "-mavx512vnni" OR NOT "LLAMINAR_COMPILED_WITH_AVX512=1" IN_LIST definitions)
-            message(FATAL_ERROR "AVX512 compiler envelope lost VNNI")
+        elseif(NOT flags MATCHES "-mavx512vnni" OR flags MATCHES "amx" OR NOT "LLAMINAR_COMPILED_WITH_AVX512=1" IN_LIST definitions)
+            message(FATAL_ERROR "AVX512 compiler envelope lost VNNI or leaked AMX")
         endif()
     endforeach()
+    llaminar_cpu_instruction_set("${processor}" amx flags definitions)
+    if(NOT flags MATCHES "-mavx512vnni" OR NOT flags MATCHES "-mamx-tile" OR
+       NOT flags MATCHES "-mamx-int8" OR NOT flags MATCHES "-mamx-bf16" OR
+       flags MATCHES "-march=" OR
+       NOT "LLAMINAR_COMPILED_WITH_AVX2=1" IN_LIST definitions OR
+       NOT "LLAMINAR_COMPILED_WITH_AVX512=1" IN_LIST definitions OR
+       NOT "LLAMINAR_COMPILED_WITH_AMX=1" IN_LIST definitions OR
+       NOT "LLAMINAR_COMPILED_WITH_NEON=0" IN_LIST definitions OR
+       NOT "LLAMINAR_COMPILED_WITH_NEON_DOTPROD=0" IN_LIST definitions OR
+       NOT "LLAMINAR_COMPILED_WITH_NEON_I8MM=0" IN_LIST definitions OR
+       NOT "LLAMINAR_COMPILED_WITH_FP16FML=0" IN_LIST definitions)
+        message(FATAL_ERROR "AMX compiler envelope invalid: '${flags}' '${definitions}'")
+    endif()
 endforeach()
 
 # @brief Require one rejected pair and its precise diagnostic in a fresh CMake process.
@@ -84,6 +98,7 @@ function(expect_rejection processor isa diagnostic)
     endif()
 endfunction()
 expect_rejection(arm64 AVX512 "incompatible with AArch64")
+expect_rejection(arm64 AMX "incompatible with AArch64")
 expect_rejection(aarch64 AVX2 "incompatible with AArch64")
 expect_rejection(x86_64 NEON "incompatible with x86-64")
 expect_rejection(x86_64 NEON_DOTPROD "incompatible with x86-64")

@@ -1431,6 +1431,7 @@ namespace llaminar2
      *   LLAMINAR_CPU_VNNI_M_UNROLL         - M-loop unroll factor (0=auto, 1 or 2)
      *   LLAMINAR_CPU_VNNI_K_TILES          - K-parallel tile count for GEMV (0=auto)
      *   LLAMINAR_CPU_VNNI_MIN_BPR_K_PARALLEL - Min blocks-per-row for K-parallel (0=auto, default 256)
+     *   LLAMINAR_CPU_AMX                     - Enable/disable Intel AMX kernels when compiled with AMX (default 1; 0 disables)
      */
     struct CPUVNNIConfig
     {
@@ -1439,6 +1440,7 @@ namespace llaminar2
         int m_unroll = 0;           ///< Override m_unroll (0=auto)
         int k_tiles = 0;            ///< Override k_tiles (0=auto)
         int min_bpr_k_parallel = 0; ///< Override MIN_BPR_FOR_K_PARALLEL (0=auto → 256)
+        bool amx_enabled = true;    ///< Enable Intel AMX kernels on AMX builds (LLAMINAR_CPU_AMX=0 disables)
 
         CPUVNNIConfig();
 
