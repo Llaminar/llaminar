@@ -778,6 +778,36 @@ Two variants were rejected. Both are correct (12 replay cases, 19 replies); two 
 | Post grid: the blocks of the shared expert wait for the residual streams, too | 4.564 against 4.557, +0.007 (standard error 0.001) |
 | Pre grid: the holders wait until the streams are requested, not until they have arrived | 4.580 against 4.559, +0.021 (standard error 0.010, one outlier) |
 
+### One block tests the arguments of a grid
+
+`3c741a19b`, Dec 26. Nothing runs for about 3.2 µs between two decode grids, 86 times per token. Stamps at the first
+instruction of a block split this time (both cards alike, µs):
+
+| Boundary | Last block has left → first instruction | → first argument read | → all arguments tested | → launch number requested |
+|---|---:|---:|---:|---:|
+| Pre to post grid | 2.1 | 0.2 | 1.2 to 1.25 | 1.3 |
+| Post to pre grid | 1.8 | 0.1 | 1.25 to 1.3 | 1.5 |
+
+The last three columns count from the first instruction. So about 1.1 µs per grid went into testing arguments that
+are the same for all 396 blocks. Now the last block tests them, and a trap there still ends the grid. The other
+blocks only pass the tested facts on to the compiler, so the generated programs keep their size. Both kernels keep 80 registers
+without spills.
+
+Two rounds in alternating order, four services per build, decode only:
+
+| Build | Decode ms/step | Engine prefill of the three prompts, ms |
+|---|---:|---|
+| Before (`972970f6d`) | 4.560 | 1,670.8 / 2,229.7 / 2,808.4 |
+| One testing block (`3c741a19b`) | 4.490, −1.53% | 1,669.7 / 2,218.5 / 2,783.1 |
+
+The difference is 0.070 ms with a standard error of 0.0014 ms, without overlap between the services. The rule was the same as
+above. Results do not change: 330 full-vocabulary rows equal the previous build bit for bit, 12 kernel replay cases and
+19 replies pass, and 2 CUDA + 2 CPU (static and dynamic) return the same 56 IDs with 172 / 172 and 1,118 / 1,118 nodes.
+
+With one testing block, the others would already compute on wrong assumptions before a trap ends the grid. `dcc84e5fa`
+therefore lets the host evaluate the same functions on the same arguments whenever it records a launch, and it throws
+if one fails. The machine code of the three kernels is identical with and without that commit.
+
 ### Naming the experts before the attention (rejected, 2026-12-26)
 
 The post grid waits for memory once the routed experts are known, and the memory is mostly idle before. So the router

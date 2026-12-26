@@ -9,9 +9,9 @@ Burst rates below. Earlier PerfStats-enabled trials are [diagnostic only](DEEPSE
 | Phase | Useful time | 90% requires | Measured | Fraction |
 |---|---:|---:|---:|---:|
 | Cold 32,768 IDs, two 16,384-row chunks | 423.55 ms | ≤470.61 ms | 1,668.8 ms | 25.38% |
-| Sustained ordinary decode, 129 forwards | 1.754 ms/step | ≤1.949 ms/step | 4.560 ms/step | 38.46% |
+| Sustained ordinary decode, 129 forwards | 1.754 ms/step | ≤1.949 ms/step | 4.490 ms/step | 39.06% |
 
-Prefill: Dec 25, `a2492fc44`. Decode: Dec 26, `972970f6d`, FP8 reads (2.47777 ms with BF16).
+Prefill: Dec 25, `a2492fc44`. Decode: Dec 26, `3c741a19b`, FP8 reads (2.47777 ms with BF16).
 The first request measures uncached engine prefill including cache harvest, not
 tokenization. Decode follows restored 32K prompts. See the [exclusive trial](DEEPSEEK_V4_DECODE.md)
 for order, endpoints, TTFT and replay scope. No profiling during timing.
