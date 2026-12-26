@@ -108,7 +108,7 @@ Rules for every step:
 | 0 | These documents | Done |
 | 1 | The decided flag surface on case 1 | Done, except two defaults: `--prefix-cache-storage device` waits for step 8, the VRAM budget for step 5 |
 | 2 | The pool correct on a real model, case 1 complete | Done but for the runs and gaps named in §1 |
-| 3 | Every CPU codec on the pool | Done, except the fixed arithmetic order below |
+| 3 | Every CPU codec on the pool | Done, except the measurements on x86 named below |
 | 4 | Hybrid, MTP and MoE state on the new system (CPU); case 2 | Done |
 | 5 | The pool on CUDA and ROCm | **In work.** One CUDA GPU serves several requests from the pool, with RAM and disk below it. Next: MTP and the remaining models. ROCm has the page layout and its proof |
 | 6 | More than one participant, rank and host | Done for tensor parallelism and pipeline stages on CPU ranks; the rest is open |
@@ -126,12 +126,28 @@ the same codec in a ring cache. At one thread and 2,048 rows on ARM64,
 attention over pages costs at most 1.14 times as much as over the ring for
 `q16_1`, 1.08 times for `fp32`, and 1.01 times for the others.
 
-Open: the CPU attention kernels that this PR rewrites have to fix their own
-arithmetic order (design §6.3, decision 38). Their traversal does so already:
-bytes do not depend on workers, chunks or batch. Some scalar tails still leave
-it to the compiler which products are fused, and only `noinline` keeps that
-stable. Closing this changes the last bits of attention once, so it needs KLD
-and throughput evidence on both CPU architectures.
+Done: the CPU attention and codec kernels fix their own arithmetic order (design
+§6.3, decision 38). Every fused operation is written in the source, so bytes do not
+depend on inlining or on unrelated edits, and not on workers, chunks or batch.
+`V2_Integration_CPUAttentionArithmeticOrder` compiles the kernels with and without
+contraction by the compiler and requires the same code. The key of the prefix cache
+goes to version 20, so state from before is not restored.
+
+On ARM64 nothing changes in the results: for `fp32`, `fp16`, `q16_1`, `q8_1`, `tq4` and
+`tq` with two small models, 784 complete rows of logits have the same bytes as before.
+Time of attention in prefill there, new against old, geometric mean over the model
+widths of the benchmark, median of 8 rounds in turn, 4 threads, `fp32` KV:
+
+| Rows | 32 | 128 | 256 | 512 |
+|---|---|---|---|---|
+| New / old | 1.03 | 1.01 | 1.01 | 0.99 |
+
+Two halves of the old measurements differ by up to 0.01 in these means. With `q16_1` the
+mean is 1.00. The 3 % at 32 rows are 3 to 7 µs for each call.
+
+On x86 with AVX-512 the test passes too: 1,677 and 351 functions of the two files have the same code. Before
+the change 307 and 5 of them left the rounding to the compiler, so there the last bits do change.
+Open on x86: KLD against `fp32`, and the same measurement of time with AVX2 and AVX-512.
 
 ### Step 4: models that own their attention state
 
@@ -264,8 +280,14 @@ default settings and gives the texts of the baseline.
 
 On ARM64 the complete Unit suite (1,194) and the complete device-free preflight (2,629)
 pass at `20cb93f3e`. So do all 129 runs of real and generated CPU models, restart and
-pressure included. The server E2E suite gives 44, 44 and 43 of 44 checks, the last with
-the known `auto_sse`.
+pressure included. The server E2E suite gives 44, 44 and 43 of 44 checks. The last is
+`auto_sse`: with `tool_choice` "auto" Qwen3.5-0.8B answers in text instead of calling the tool, in 8 of 8
+runs, with and without MTP, streamed or not, with the default KV codec and with `fp32`. The 3B and 4B
+models call it.
+With the fixed arithmetic order on top of `27dfc64e8` the Unit suite has 1,198 of 1,199 there and the
+device-free preflight 2,634 of 2,635. Both failures are one old expectation of the planner test, corrected
+since. All generated and real CPU models, restart and pressure pass, and the server E2E suite gives the
+same numbers.
 At `5f157a650` (milestone 4 of the GPU pool) the Unit suite has 1,199 of 1,199 there, and
 all generated and real CPU models, restart and pressure pass. The server E2E suite again
 gives 44, 44 and 43 of 44. The device-free preflight has 2,633 of 2,634: once

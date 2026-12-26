@@ -18799,7 +18799,7 @@ list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_Qwen4ExpHCUpPrefix
 
 add_v2_test(V2_Integration_PrefixCacheAttentionArithmeticGeneration
     COMMAND $<TARGET_FILE:v2_test_prefix_cache_fingerprint>
-        --gtest_filter=Test__PrefixCacheFingerprint.ScopedAttentionRecoveryArithmeticIsRepeatable:Test__PrefixCacheFingerprint.LegacyUnvalidatedCheckpointArithmeticCannotRestore:Test__PrefixCacheFingerprint.LegacyRestoredFP32ArithmeticCannotRestore:Test__PrefixCacheFingerprint.LegacyFP32PrefillArithmeticCannotRestore:Test__PrefixCacheFingerprint.LegacyM512OnlyTensorArithmeticCannotRestore:Test__PrefixCacheFingerprint.LegacyLargeGridFP32ArithmeticCannotRestore
+        --gtest_filter=Test__PrefixCacheFingerprint.ScopedAttentionRecoveryArithmeticIsRepeatable:Test__PrefixCacheFingerprint.LegacyUnvalidatedCheckpointArithmeticCannotRestore:Test__PrefixCacheFingerprint.LegacyRestoredFP32ArithmeticCannotRestore:Test__PrefixCacheFingerprint.LegacyFP32PrefillArithmeticCannotRestore:Test__PrefixCacheFingerprint.LegacyM512OnlyTensorArithmeticCannotRestore:Test__PrefixCacheFingerprint.LegacyLargeGridFP32ArithmeticCannotRestore:Test__PrefixCacheFingerprint.CPUAttentionOrderRejectsV19AndRestartsStably
         --gtest_brief=1
     LABELS "V2;Integration;PrefixCache;Fingerprint;Attention;Regression;ProductionTestPreflight"
     MPI_PROCS 1
@@ -50457,6 +50457,34 @@ add_test(NAME V2_Unit_NativePartitionPlanLinkAuthorityControls
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_native_partition_plan_link_authority.py")
 set_tests_properties(V2_Unit_NativePartitionPlanLinkAuthorityControls PROPERTIES
     LABELS "V2;Unit;DeviceFree;CPU;Build;CMake;Regression" TIMEOUT 30)
+
+# The CPU attention and KV codec kernels name every fused operation themselves. The build compares
+# its machine code with and without compiler contraction; the test reads the
+# receipt. Unoptimised builds fuse nothing, so they could not show a difference.
+if(CMAKE_BUILD_TYPE IN_LIST V2_CPU_CONTRACTION_PROOF_BUILD_TYPES)
+    set(V2_ATTENTION_ORDER_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/scripts/attention_arithmetic_order.py")
+    set(V2_ATTENTION_ORDER_SOURCES
+        "${CMAKE_SOURCE_DIR}/kernels/cpu/attention/CPUFlashAttentionKernelT.cpp"
+        "${CMAKE_SOURCE_DIR}/execution/compute_stages/stages/PooledKVBlockForward.cpp")
+    set(V2_ATTENTION_ORDER_RECEIPT "${CMAKE_CURRENT_BINARY_DIR}/attention_arithmetic_order/receipt.json")
+    add_custom_command(OUTPUT "${V2_ATTENTION_ORDER_RECEIPT}"
+        COMMAND "${Python3_EXECUTABLE}" "${V2_ATTENTION_ORDER_SCRIPT}" build --receipt "${V2_ATTENTION_ORDER_RECEIPT}"
+            --compile-database "${CMAKE_BINARY_DIR}/compile_commands.json"
+            --sources ${V2_ATTENTION_ORDER_SOURCES} --compiler "${CMAKE_CXX_COMPILER}"
+        DEPENDS "${V2_ATTENTION_ORDER_SCRIPT}" ${V2_ATTENTION_ORDER_SOURCES} "${CMAKE_CXX_COMPILER}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CPUCodegenEnvelope.py"
+        DEPFILE "${CMAKE_CURRENT_BINARY_DIR}/attention_arithmetic_order/receipt.d"
+        VERBATIM)
+    add_custom_target(v2_attention_arithmetic_order DEPENDS "${V2_ATTENTION_ORDER_RECEIPT}")
+    add_test(NAME V2_Integration_CPUAttentionArithmeticOrder
+        COMMAND "${Python3_EXECUTABLE}" "${V2_ATTENTION_ORDER_SCRIPT}" verify --receipt "${V2_ATTENTION_ORDER_RECEIPT}"
+            --sources ${V2_ATTENTION_ORDER_SOURCES})
+    set_property(GLOBAL PROPERTY V2_TEST_BUILD_TARGETS_V2_Integration_CPUAttentionArithmeticOrder
+        v2_attention_arithmetic_order)
+    set_tests_properties(V2_Integration_CPUAttentionArithmeticOrder PROPERTIES
+        LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;Attention;Build;Regression" TIMEOUT 30)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CPUAttentionArithmeticOrder)
+endif()
 
 # NemoChonk persistent cooperative megakernel replay + 0-ULP MTP verifier + captured graph tests
 add_executable(v2_integration_nemochonk_megakernel_replay

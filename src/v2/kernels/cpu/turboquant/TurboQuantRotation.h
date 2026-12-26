@@ -290,7 +290,7 @@ namespace llaminar2
             const float *row = rot.row_ptr(i);
             float sum = 0.0f;
             for (int j = 0; j < d; ++j)
-                sum += row[j] * x[j];
+                sum = std::fma(row[j], x[j], sum);
             y[i] = sum;
         }
     }
@@ -324,7 +324,7 @@ namespace llaminar2
             float sum = _mm_cvtss_f32(sum128);
 
             for (; j < d; ++j)
-                sum += row[j] * x[j];
+                sum = std::fma(row[j], x[j], sum);
 
             y[i] = sum;
         }
@@ -403,7 +403,7 @@ namespace llaminar2
             const float *row = rot.row_ptr(i);
             float yi = y[i];
             for (int j = 0; j < d; ++j)
-                x[j] += yi * row[j];
+                x[j] = std::fma(yi, row[j], x[j]);
         }
     }
 
@@ -435,7 +435,7 @@ namespace llaminar2
             }
 
             for (; j < d; ++j)
-                x[j] += y[i] * row[j];
+                x[j] = std::fma(y[i], row[j], x[j]);
         }
     }
 #endif

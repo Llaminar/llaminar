@@ -3,18 +3,11 @@
  * @brief The shared pre-widened FP16 value tile must reproduce native-row bytes.
  *
  * The shared CPU attention traversal widens each four-token FP16 value group
- * once and lets every query row of the KV head consume it. A regression found
- * during slice 3.1 showed why this needs a pinned contract: accumulating the
- * widened FP32 tile through a float-typed instantiation of the native
- * accumulator let GCC (-ffp-contract=fast) contract the coordinate tail
- * `w0*a + w1*b + w2*c + w3*e` differently, so non-16-multiple widths changed
- * output bytes. A restated fused order did not fix it either: the 781449d14
- * native body associates the tail around an out-of-line FP16 conversion, and
- * a source-level order cannot reproduce every compiler decision.
+ * once and lets every query row of the KV head consume it. The tile covers the
+ * full vector lanes, with the order of the native accumulator, and hands every
+ * remaining coordinate to that accumulator itself.
  *
- * The tile therefore covers only full vector lanes, with the native explicit
- * FMA order, and hands every remaining coordinate to the native accumulator
- * body itself. This test pins that native rows and the tile produce identical
+ * This test pins that native rows and the tile produce identical
  * bytes for every width from 1 to 80 plus 128 and 256, under the runtime ISA
  * of the process. CMake registers one test per native ISA cell of the
  * compiled envelope plus scalar, each selecting its ISA through

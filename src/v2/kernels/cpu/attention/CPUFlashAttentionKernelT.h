@@ -345,20 +345,21 @@ namespace llaminar2
      * can participate in an outer parallel region without redundant thread
      * fork/join overhead (see copilot-instructions.md § OpenMP).
      *
-     * ## Numerical call shape
+     * ## Arithmetic order
      *
-     * The CPU kernel TUs use the compiler's default floating-point
-     * contraction, so a scalar tail such as `w0*a + w1*b + ...` or
-     * `sum += q*k` is fused according to the code around it after inlining.
-     * Result bytes therefore depend on which helpers are separate
-     * functions. Every helper marked `[[gnu::noinline]]` here (the native
-     * 16-bit dispatchers, the FP16 scalar conversion and the FP32/Q16/VNNI
-     * ISA leaves their dispatchers call) is a numerical authority that was
-     * out of line at 781449d14. Keeping it out of line keeps one compiled
-     * body for every caller and keeps result bytes independent of
-     * unrelated inlining-budget changes. Do not remove these attributes;
-     * the frozen-byte comparison and the tile/worker-invariance preflight
-     * tests depend on them.
+     * Every multiply-add names its rounding: `std::fma` or a vector FMA where
+     * the product is not rounded, a separate multiplication where it is. No
+     * expression leaves that choice to the compiler, so result bytes do not
+     * depend on inlining, on the instantiation or on unrelated edits. A scalar
+     * tail does per coordinate what the vector body does per lane, and a
+     * four-row helper gives the bytes of four single-row calls.
+     * V2_Integration_CPUAttentionArithmeticOrder compiles this kernel with and
+     * without compiler contraction and requires the same code.
+     *
+     * `noinline` and `always_inline` on the row helpers are about speed only.
+     * GCC has one inlining budget per file, so it decides about one helper by
+     * the size of all others. A change here needs a measurement of prefill with
+     * 32 and with 512 rows: what helps one can cost the other.
      *
      * @tparam Precision  The activation storage format.  Currently FP32 is
      *                    fully optimised; non-FP32 precisions are unsupported.
@@ -2275,7 +2276,7 @@ namespace llaminar2
             float sum = 0.0f;
             for (int i = 0; i < n; ++i)
             {
-                sum += a[i] * b[i];
+                sum = std::fma(a[i], b[i], sum);
             }
             return sum;
         }
@@ -2306,7 +2307,7 @@ namespace llaminar2
             float sum = _mm512_reduce_add_ps(acc);
             for (; i < n; ++i)
             {
-                sum += a[i] * b[i];
+                sum = std::fma(a[i], b[i], sum);
             }
             return sum;
 #else
@@ -2367,7 +2368,7 @@ namespace llaminar2
             sum4 = _mm_add_ss(sum4, shuf);
             float sum = _mm_cvtss_f32(sum4);
             for (; i < n; ++i)
-                sum += a[i] * b[i];
+                sum = std::fma(a[i], b[i], sum);
             return sum;
         }
 #endif
@@ -2462,18 +2463,8 @@ namespace llaminar2
          * Throughput: ~13 cycles per K-row vs ~32 for the single-accumulator
          * dot_fp32_avx512 path (limited by FMA latency).
          *
-         * Tail-fold contract (frozen at 781449d14): after the complete
-         * 16-coordinate vectors are reduced, every product of a complete
-         * 8-coordinate tail is rounded explicitly and then added in ascending
-         * lane order; any complete 4-coordinate tail follows the same rule;
-         * only the final 0-3 coordinates use scalar `std::fma` into the running
-         * sum. Compiler contraction is not an oracle: an algebraically equal
-         * multiply-add can fuse a different subset of additions once an
-         * address projection (for example a paged view) is inlined, moving a
-         * rounding point without changing K/V bytes. Shared traversals must
-         * therefore call this primitive rather than restate its reduction.
-         * Widths 72, 68 and 67 in the FP32 shared-span regression cover the
-         * 8-coordinate, 4-coordinate and scalar-residue folds.
+         * The tail adds its products in coordinate order with one fused operation
+         * each, like dot_fp32_avx512, so both give the same bytes.
          */
 #if defined(__AVX512F__)
         [[gnu::noinline]] static void dot_fp32_avx512_4row(
@@ -2502,38 +2493,8 @@ namespace llaminar2
             s2 = _mm512_reduce_add_ps(acc2);
             s3 = _mm512_reduce_add_ps(acc3);
 
-            // The serial AVX-512 contract rounds the products of complete
-            // 8- and 4-coordinate tails before summing them in lane order.
-            // Make those rounding points explicit: the compiler can otherwise
-            // fuse a different subset of the four reductions after inlining
-            // a paged address projection, despite identical K bytes.
-            const auto fold8 = [](__m256 products, float sum) {
-                alignas(32) float lanes[8];
-                _mm256_store_ps(lanes, products);
-                for (const float product : lanes) sum += product;
-                return sum;
-            };
-            const auto fold4 = [](__m128 products, float sum) {
-                alignas(16) float lanes[4];
-                _mm_store_ps(lanes, products);
-                for (const float product : lanes) sum += product;
-                return sum;
-            };
-            // Out of line as at 781449d14 (see "Numerical call shape"); the
-            // explicit rounding points above already fix its arithmetic.
-            const auto tail = [&](const float *key, float sum) __attribute__((noinline)) {
-                int next = d;
-                if (head_dim - next >= 8)
-                {
-                    sum = fold8(_mm256_mul_ps(_mm256_loadu_ps(q + next), _mm256_loadu_ps(key + next)), sum);
-                    next += 8;
-                }
-                if (head_dim - next >= 4)
-                {
-                    sum = fold4(_mm_mul_ps(_mm_loadu_ps(q + next), _mm_loadu_ps(key + next)), sum);
-                    next += 4;
-                }
-                for (; next < head_dim; ++next)
+            const auto tail = [&](const float *key, float sum) {
+                for (int next = d; next < head_dim; ++next)
                     sum = std::fma(q[next], key[next], sum);
                 return sum;
             };
@@ -2564,27 +2525,8 @@ namespace llaminar2
         static float decode_native16_scalar(std::uint16_t value)
         {
             if constexpr (Format == Native16BitKVFormat::FP16)
-                return fp16_to_fp32_out_of_line(value);
+                return fp16_to_fp32(value);
             return simd::bf16_to_fp32(value);
-        }
-
-        /**
-         * @brief Exact FP16 conversion with a fixed out-of-line call shape.
-         *
-         * Scalar 16-bit tails such as `w0*a + w1*b + w2*c + w3*e` or
-         * `sum += q*k` are contracted by the compiler, and the contraction
-         * depends on whether each FP16 conversion is an opaque call or inlined
-         * code. At 781449d14 every FP16 decode in this kernel was an
-         * out-of-line call; later inlining-budget changes inlined some of them
-         * and changed or dropped the fused multiply-adds (measured during
-         * slice 3.1). Keeping the conversion out of line preserves the original
-         * call shape whatever the rest of the translation unit does. BF16
-         * decoding was inline at the pin and stays so. The conversion itself
-         * is exact either way.
-         */
-        [[gnu::noinline]] static float fp16_to_fp32_out_of_line(std::uint16_t value)
-        {
-            return fp16_to_fp32(value);
         }
 
         /** @brief Scalar FP32-query dot product against one native 16-bit row. */
@@ -2596,7 +2538,7 @@ namespace llaminar2
         {
             float sum = 0.0f;
             for (int d = 0; d < head_dim; ++d)
-                sum += query[d] * decode_native16_scalar<Format>(key[d]);
+                sum = std::fma(query[d], decode_native16_scalar<Format>(key[d]), sum);
             return sum;
         }
 
@@ -2621,10 +2563,10 @@ namespace llaminar2
             for (int d = 0; d < head_dim; ++d)
             {
                 const float q = query[d];
-                score0 += q * decode_native16_scalar<Format>(key0[d]);
-                score1 += q * decode_native16_scalar<Format>(key1[d]);
-                score2 += q * decode_native16_scalar<Format>(key2[d]);
-                score3 += q * decode_native16_scalar<Format>(key3[d]);
+                score0 = std::fma(q, decode_native16_scalar<Format>(key0[d]), score0);
+                score1 = std::fma(q, decode_native16_scalar<Format>(key1[d]), score1);
+                score2 = std::fma(q, decode_native16_scalar<Format>(key2[d]), score2);
+                score3 = std::fma(q, decode_native16_scalar<Format>(key3[d]), score3);
             }
         }
 
@@ -2638,8 +2580,7 @@ namespace llaminar2
         {
             for (int d = 0; d < head_dim; ++d)
             {
-                output[d] +=
-                    weight * decode_native16_scalar<Format>(value[d]);
+                output[d] = std::fma(weight, decode_native16_scalar<Format>(value[d]), output[d]);
             }
         }
 
@@ -2659,11 +2600,12 @@ namespace llaminar2
         {
             for (int d = 0; d < head_dim; ++d)
             {
-                output[d] +=
-                    weight0 * decode_native16_scalar<Format>(value0[d]) +
-                    weight1 * decode_native16_scalar<Format>(value1[d]) +
-                    weight2 * decode_native16_scalar<Format>(value2[d]) +
-                    weight3 * decode_native16_scalar<Format>(value3[d]);
+                float sum = output[d];
+                sum = std::fma(weight0, decode_native16_scalar<Format>(value0[d]), sum);
+                sum = std::fma(weight1, decode_native16_scalar<Format>(value1[d]), sum);
+                sum = std::fma(weight2, decode_native16_scalar<Format>(value2[d]), sum);
+                sum = std::fma(weight3, decode_native16_scalar<Format>(value3[d]), sum);
+                output[d] = sum;
             }
         }
 
@@ -2701,7 +2643,7 @@ namespace llaminar2
             }
             float sum = avx2::hsum_ps(accumulator);
             for (; d < head_dim; ++d)
-                sum += query[d] * decode_native16_scalar<Format>(key[d]);
+                sum = std::fma(query[d], decode_native16_scalar<Format>(key[d]), sum);
             return sum;
         }
 
@@ -2743,10 +2685,10 @@ namespace llaminar2
             for (; d < head_dim; ++d)
             {
                 const float q = query[d];
-                score0 += q * decode_native16_scalar<Format>(key0[d]);
-                score1 += q * decode_native16_scalar<Format>(key1[d]);
-                score2 += q * decode_native16_scalar<Format>(key2[d]);
-                score3 += q * decode_native16_scalar<Format>(key3[d]);
+                score0 = std::fma(q, decode_native16_scalar<Format>(key0[d]), score0);
+                score1 = std::fma(q, decode_native16_scalar<Format>(key1[d]), score1);
+                score2 = std::fma(q, decode_native16_scalar<Format>(key2[d]), score2);
+                score3 = std::fma(q, decode_native16_scalar<Format>(key3[d]), score3);
             }
         }
 
@@ -2772,8 +2714,7 @@ namespace llaminar2
             }
             for (; d < head_dim; ++d)
             {
-                output[d] +=
-                    weight * decode_native16_scalar<Format>(value[d]);
+                output[d] = std::fma(weight, decode_native16_scalar<Format>(value[d]), output[d]);
             }
         }
 
@@ -2819,11 +2760,12 @@ namespace llaminar2
             }
             for (; d < head_dim; ++d)
             {
-                output[d] +=
-                    weight0 * decode_native16_scalar<Format>(value0[d]) +
-                    weight1 * decode_native16_scalar<Format>(value1[d]) +
-                    weight2 * decode_native16_scalar<Format>(value2[d]) +
-                    weight3 * decode_native16_scalar<Format>(value3[d]);
+                float sum = output[d];
+                sum = std::fma(weight0, decode_native16_scalar<Format>(value0[d]), sum);
+                sum = std::fma(weight1, decode_native16_scalar<Format>(value1[d]), sum);
+                sum = std::fma(weight2, decode_native16_scalar<Format>(value2[d]), sum);
+                sum = std::fma(weight3, decode_native16_scalar<Format>(value3[d]), sum);
+                output[d] = sum;
             }
         }
 #endif
@@ -2862,7 +2804,7 @@ namespace llaminar2
             }
             float sum = _mm512_reduce_add_ps(accumulator);
             for (; d < head_dim; ++d)
-                sum += query[d] * decode_native16_scalar<Format>(key[d]);
+                sum = std::fma(query[d], decode_native16_scalar<Format>(key[d]), sum);
             return sum;
         }
 
@@ -2904,10 +2846,10 @@ namespace llaminar2
             for (; d < head_dim; ++d)
             {
                 const float q = query[d];
-                score0 += q * decode_native16_scalar<Format>(key0[d]);
-                score1 += q * decode_native16_scalar<Format>(key1[d]);
-                score2 += q * decode_native16_scalar<Format>(key2[d]);
-                score3 += q * decode_native16_scalar<Format>(key3[d]);
+                score0 = std::fma(q, decode_native16_scalar<Format>(key0[d]), score0);
+                score1 = std::fma(q, decode_native16_scalar<Format>(key1[d]), score1);
+                score2 = std::fma(q, decode_native16_scalar<Format>(key2[d]), score2);
+                score3 = std::fma(q, decode_native16_scalar<Format>(key3[d]), score3);
             }
         }
 
@@ -2933,8 +2875,7 @@ namespace llaminar2
             }
             for (; d < head_dim; ++d)
             {
-                output[d] +=
-                    weight * decode_native16_scalar<Format>(value[d]);
+                output[d] = std::fma(weight, decode_native16_scalar<Format>(value[d]), output[d]);
             }
         }
 
@@ -2980,21 +2921,18 @@ namespace llaminar2
             }
             for (; d < head_dim; ++d)
             {
-                output[d] +=
-                    weight0 * decode_native16_scalar<Format>(value0[d]) +
-                    weight1 * decode_native16_scalar<Format>(value1[d]) +
-                    weight2 * decode_native16_scalar<Format>(value2[d]) +
-                    weight3 * decode_native16_scalar<Format>(value3[d]);
+                float sum = output[d];
+                sum = std::fma(weight0, decode_native16_scalar<Format>(value0[d]), sum);
+                sum = std::fma(weight1, decode_native16_scalar<Format>(value1[d]), sum);
+                sum = std::fma(weight2, decode_native16_scalar<Format>(value2[d]), sum);
+                sum = std::fma(weight3, decode_native16_scalar<Format>(value3[d]), sum);
+                output[d] = sum;
             }
         }
 #endif
 
         /**
          * @brief Runtime-ISA dispatch for one native 16-bit K dot product.
-         *
-         * Out of line for the same reason as accum_native16_4row: this body
-         * is the numerical authority for native 16-bit scalar tails, and an
-         * inlined copy may contract differently (measured during slice 3.1).
          */
         template <Native16BitKVFormat Format>
         [[gnu::noinline]] static float dot_native16(
@@ -3029,9 +2967,6 @@ namespace llaminar2
 
         /**
          * @brief Runtime-ISA dispatch for four native 16-bit K dot products.
-         *
-         * Out of line for the same reason as accum_native16_4row: shared and
-         * per-row traversals must execute this one compiled body.
          */
         template <Native16BitKVFormat Format>
         [[gnu::noinline]] static void dot_native16_4row(
@@ -3083,9 +3018,6 @@ namespace llaminar2
 
         /**
          * @brief Runtime-ISA dispatch for one native 16-bit V accumulation.
-         *
-         * Out of line for the same reason as accum_native16_4row: every
-         * scalar value-tail token executes this one compiled body.
          */
         template <Native16BitKVFormat Format>
         [[gnu::noinline]] static void accum_native16(
@@ -3237,17 +3169,6 @@ namespace llaminar2
 
         /**
          * @brief Runtime-ISA dispatch for four native 16-bit V accumulations.
-         *
-         * This body is the single numerical authority for native 16-bit
-         * value tails. `noinline` is a correctness requirement, not a tuning
-         * hint: native rows and the coordinate tail of the shared FP16 value
-         * tile must execute this one compiled body. Its scalar tail
-         * expression is left to the compiler's contraction (781449d14
-         * source), which depends on the surrounding code after inlining, so a
-         * restated order or an inlined copy can change bytes (measured during
-         * slice 3.1). Do not remove the attribute or restate the tail order;
-         * V2_Integration_CPUNative16TileArithmeticContract_* pins tile/native
-         * equality and the frozen Release comparison pins the bytes.
          */
         template <Native16BitKVFormat Format>
         [[gnu::noinline]] static void accum_native16_4row(
@@ -3387,10 +3308,10 @@ namespace llaminar2
             for (; d < head_dim; ++d)
             {
                 float qd = q[d];
-                s0 += qd * k0[d];
-                s1 += qd * k1[d];
-                s2 += qd * k2[d];
-                s3 += qd * k3[d];
+                s0 = std::fma(qd, k0[d], s0);
+                s1 = std::fma(qd, k1[d], s1);
+                s2 = std::fma(qd, k2[d], s2);
+                s3 = std::fma(qd, k3[d], s3);
             }
         }
 #endif
@@ -3408,10 +3329,10 @@ namespace llaminar2
             for (int d = 0; d < head_dim; ++d)
             {
                 float qd = q[d];
-                s0 += qd * k0[d];
-                s1 += qd * k1[d];
-                s2 += qd * k2[d];
-                s3 += qd * k3[d];
+                s0 = std::fma(qd, k0[d], s0);
+                s1 = std::fma(qd, k1[d], s1);
+                s2 = std::fma(qd, k2[d], s2);
+                s3 = std::fma(qd, k3[d], s3);
             }
         }
 
@@ -3601,7 +3522,7 @@ namespace llaminar2
         {
             for (int d = 0; d < head_dim; ++d)
             {
-                out[d] += weight * v[d];
+                out[d] = std::fma(weight, v[d], out[d]);
             }
         }
 
@@ -3618,7 +3539,7 @@ namespace llaminar2
                 _mm256_storeu_ps(out + d, o);
             }
             for (; d < head_dim; ++d)
-                out[d] += weight * v[d];
+                out[d] = std::fma(weight, v[d], out[d]);
         }
 #endif
 
@@ -3636,12 +3557,12 @@ namespace llaminar2
             }
             for (; d < head_dim; ++d)
             {
-                out[d] += weight * v[d];
+                out[d] = std::fma(weight, v[d], out[d]);
             }
         }
 #endif
 
-        static void accum_weighted_v(float *out, const float *v, float weight, int head_dim, bool use_avx512)
+        [[gnu::always_inline]] static void accum_weighted_v(float *out, const float *v, float weight, int head_dim, bool use_avx512)
         {
             (void)use_avx512;
             switch (activeISALevel())
@@ -3689,7 +3610,12 @@ namespace llaminar2
         {
             for (int d = 0; d < head_dim; ++d)
             {
-                out[d] += w0 * v0[d] + w1 * v1[d] + w2 * v2[d] + w3 * v3[d];
+                float sum = out[d];
+                sum = std::fma(w0, v0[d], sum);
+                sum = std::fma(w1, v1[d], sum);
+                sum = std::fma(w2, v2[d], sum);
+                sum = std::fma(w3, v3[d], sum);
+                out[d] = sum;
             }
         }
 
@@ -3732,7 +3658,14 @@ namespace llaminar2
                 _mm256_storeu_ps(out + d, o);
             }
             for (; d < head_dim; ++d)
-                out[d] += w0 * v0[d] + w1 * v1[d] + w2 * v2[d] + w3 * v3[d];
+            {
+                float sum = out[d];
+                sum = std::fma(w0, v0[d], sum);
+                sum = std::fma(w1, v1[d], sum);
+                sum = std::fma(w2, v2[d], sum);
+                sum = std::fma(w3, v3[d], sum);
+                out[d] = sum;
+            }
         }
 #endif
 
@@ -3776,7 +3709,12 @@ namespace llaminar2
             }
             for (; d < head_dim; ++d)
             {
-                out[d] += w0 * v0[d] + w1 * v1[d] + w2 * v2[d] + w3 * v3[d];
+                float sum = out[d];
+                sum = std::fma(w0, v0[d], sum);
+                sum = std::fma(w1, v1[d], sum);
+                sum = std::fma(w2, v2[d], sum);
+                sum = std::fma(w3, v3[d], sum);
+                out[d] = sum;
             }
         }
 #endif
@@ -4615,8 +4553,7 @@ namespace llaminar2
             }
             for (; d < head_dim; ++d)
             {
-                destination[d] = destination[d] * destination_scale +
-                                 partial[d] * partial_scale;
+                destination[d] = std::fma(partial[d], partial_scale, destination[d] * destination_scale);
             }
 #elif defined(__AVX2__)
             const __m256 vd = _mm256_set1_ps(destination_scale);
@@ -4635,18 +4572,15 @@ namespace llaminar2
             }
             for (; d < head_dim; ++d)
             {
-                destination[d] = destination[d] * destination_scale +
-                                 partial[d] * partial_scale;
+                destination[d] = std::fma(partial[d], partial_scale, destination[d] * destination_scale);
             }
 #else
             for (int d = 0; d < head_dim; ++d)
             {
-                destination[d] = destination[d] * destination_scale +
-                                 partial[d] * partial_scale;
+                destination[d] = std::fma(destination[d], destination_scale, partial[d] * partial_scale);
             }
 #endif
-            merged_l = merged_l * destination_scale +
-                       partial_l * partial_scale;
+            merged_l = std::fma(merged_l, destination_scale, partial_l * partial_scale);
             merged_m = new_m;
         }
 
@@ -5482,7 +5416,7 @@ namespace llaminar2
         {
             for (int d = 0; d < head_dim; ++d)
             {
-                out[d] += combined * static_cast<float>(v_qs[d]);
+                out[d] = std::fma(combined, static_cast<float>(v_qs[d]), out[d]);
             }
         }
 
@@ -5502,7 +5436,7 @@ namespace llaminar2
                 _mm256_storeu_ps(out + d, o);
             }
             for (; d < head_dim; ++d)
-                out[d] += combined * static_cast<float>(v_qs[d]);
+                out[d] = std::fma(combined, static_cast<float>(v_qs[d]), out[d]);
         }
 #endif
 
@@ -5535,7 +5469,7 @@ namespace llaminar2
             }
             for (; d < head_dim; ++d)
             {
-                out[d] += combined * static_cast<float>(v_qs[d]);
+                out[d] = std::fma(combined, static_cast<float>(v_qs[d]), out[d]);
             }
         }
 #endif
@@ -5589,7 +5523,12 @@ namespace llaminar2
         {
             for (int d = 0; d < head_dim; ++d)
             {
-                out[d] += w0 * static_cast<float>(v0[d]) + w1 * static_cast<float>(v1[d]) + w2 * static_cast<float>(v2[d]) + w3 * static_cast<float>(v3[d]);
+                float sum = out[d];
+                sum = std::fma(w0, static_cast<float>(v0[d]), sum);
+                sum = std::fma(w1, static_cast<float>(v1[d]), sum);
+                sum = std::fma(w2, static_cast<float>(v2[d]), sum);
+                sum = std::fma(w3, static_cast<float>(v3[d]), sum);
+                out[d] = sum;
             }
         }
 
@@ -5622,7 +5561,14 @@ namespace llaminar2
                 _mm256_storeu_ps(out + d, o);
             }
             for (; d < head_dim; ++d)
-                out[d] += w0 * static_cast<float>(v0[d]) + w1 * static_cast<float>(v1[d]) + w2 * static_cast<float>(v2[d]) + w3 * static_cast<float>(v3[d]);
+            {
+                float sum = out[d];
+                sum = std::fma(w0, static_cast<float>(v0[d]), sum);
+                sum = std::fma(w1, static_cast<float>(v1[d]), sum);
+                sum = std::fma(w2, static_cast<float>(v2[d]), sum);
+                sum = std::fma(w3, static_cast<float>(v3[d]), sum);
+                out[d] = sum;
+            }
         }
 #endif
 
@@ -5702,7 +5648,12 @@ namespace llaminar2
             }
             for (; d < head_dim; ++d)
             {
-                out[d] += w0 * static_cast<float>(v0[d]) + w1 * static_cast<float>(v1[d]) + w2 * static_cast<float>(v2[d]) + w3 * static_cast<float>(v3[d]);
+                float sum = out[d];
+                sum = std::fma(w0, static_cast<float>(v0[d]), sum);
+                sum = std::fma(w1, static_cast<float>(v1[d]), sum);
+                sum = std::fma(w2, static_cast<float>(v2[d]), sum);
+                sum = std::fma(w3, static_cast<float>(v3[d]), sum);
+                out[d] = sum;
             }
         }
 #endif
@@ -6782,9 +6733,7 @@ namespace llaminar2
                                 reinterpret_cast<const std::int16_t *>(
                                     stored + QS_OFFSET),
                                 elements, q16_bound);
-                            score += static_cast<float>(dot) *
-                                     scratch.combined_query_scale *
-                                     stored_scale;
+                            score = std::fma(static_cast<float>(dot) * scratch.combined_query_scale, stored_scale, score);
                         }
                         scores[static_cast<std::size_t>(kv_row - tile_begin)] =
                             score;
@@ -7086,7 +7035,7 @@ namespace llaminar2
                                             std::min(block_elems, static_cast<size_t>(head_dim) - bi * block_elems));
                                         int32_t dot = dot_i16_i16_i32(
                                             q_i16_buf + bi * block_elems, k_qs, elem_count, q16_bound);
-                                        s += static_cast<float>(dot) * q_scale * kd;
+                                        s = std::fma(static_cast<float>(dot) * q_scale, kd, s);
                                     }
                                     s *= scale;
                                     block_scores[static_cast<size_t>(k - k0)] = s;
@@ -7267,7 +7216,7 @@ namespace llaminar2
             const float k_scale = fp16_to_fp32(k_block->d);
             float dot = 0.0f;
             for (int i = 0; i < 32; ++i)
-                dot += q_fp32[i] * (static_cast<float>(k_block->qs[i]) * k_scale);
+                dot = std::fma(q_fp32[i], static_cast<float>(k_block->qs[i]) * k_scale, dot);
             return dot;
 #endif
         }
