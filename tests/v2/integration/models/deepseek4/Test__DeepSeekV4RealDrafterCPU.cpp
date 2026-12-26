@@ -516,7 +516,9 @@ void verifyPublicSpeculation(bool vision)
         {
             ASSERT_TRUE(ordinary.purgePrefixCache()) << ordinary.lastError();
             // One token more: a transaction without a rejection has committed its last token already, ordinary decode commits it with the next one.
-            stateControl = traceState(ordinary, longer, greedy, 1, topology.cards, stateOutputs(longer) + 1);
+            // On one card greedy decode stores its choice, the value and the token, in the first two logits of the row. Top-k 1 chooses the same and leaves the row.
+            const SamplingParams reference = topology.cards > 1 ? greedy : SamplingParams{.temperature = 1.f, .top_k = 1, .top_p = 1.f, .seed = 42};
+            stateControl = traceState(ordinary, longer, reference, 1, topology.cards, stateOutputs(longer) + 1);
             ASSERT_EQ(stateControl.tokens.size(), stateOutputs(longer) + 1);
             const auto &full = stateControl.tokens;
             const auto stopped = respond(ordinary, longer, greedy, stateOutputs(longer), {full[1]});
