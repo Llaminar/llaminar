@@ -57,6 +57,8 @@ def digest() -> str:
 
 
 def verify(args) -> None:
+    if not args.receipt.exists():
+        raise SystemExit(f"no receipt {args.receipt}: build the target v2_serving_kernel_stack first, it is not part of 'all'")
     receipt, errors = json.loads(args.receipt.read_text()), []
     if receipt["script"] != digest():
         errors.append("the receipt is from another version of this script; build its target again")
