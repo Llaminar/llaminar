@@ -445,7 +445,7 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
             for (const int start : {0, 2, 123, 2045, 2048, 32764, context - int(most)}) // From 2048 on, only the last rows of six score their pool.
             {
                 SCOPED_TRACE(start);
-                // A forward that ranks no pool does not compute the index query, which serial decode still leaves behind.
+                // A forward that ranks no pool computes neither the index query nor the weights of its heads, which serial decode still leaves behind.
                 const bool ranked = (start + int(count)) / 4 > topK;
                 std::vector<std::uint8_t> expected;
                 for (const bool together : {false, true})
@@ -467,11 +467,11 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
                         keep(row.trunk);
                         for (int j = 0; j < RegionCount; ++j)
                         {
-                            if (j != IndexQuery || ratio != 4 || ranked) keep(*row.regions[j]);
+                            if ((j != IndexQuery && j != IndexWeights) || ratio != 4 || ranked) keep(*row.regions[j]);
                             else if (together)
                             {
                                 const auto idle = download(*row.regions[j]);
-                                ASSERT_TRUE(std::all_of(idle.begin(), idle.end(), [&](float v) { return v == unwritten; })) << "an index query that nobody reads";
+                                ASSERT_TRUE(std::all_of(idle.begin(), idle.end(), [&](float v) { return v == unwritten; })) << "a projection of the index that nobody reads";
                             }
                         }
                         keep(row.attention);

@@ -357,6 +357,17 @@ TEST(DeepSeekV4DecodeFlow, AttentionOfSeveralRowsHasOneOwnerPerTask)
                         if (grid >= 396u) EXPECT_EQ(s.outputColumns(b).count, 0u) << "block " << b;
                     }
                 EXPECT_TRUE(std::all_of(rings.begin(), rings.end(), [](unsigned n) { return n == 1u; }));
+                // One more such block commits the state of the index if nothing is scored.
+                unsigned late = 0u;
+                for (unsigned b = 0; b < grid; ++b)
+                    if (Rows::commitsIndexLate(s, b))
+                    {
+                        ++late;
+                        EXPECT_GE(b, s.attention);
+                        EXPECT_GE(Rows::ringRow(s, b), Rows::kMaxRows);
+                        if (grid >= 396u) EXPECT_EQ(s.outputColumns(b).count, 0u) << "block " << b;
+                    }
+                EXPECT_EQ(late, 1u);
             }
         }
     EXPECT_GT(grids, 0u);

@@ -574,10 +574,11 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         StateMatrices<Selected> all;
         bool scoring;
         __device__ __forceinline__ bool entriesFirst() const { return Selected && !scoring; }
-        __device__ __forceinline__ unsigned index(unsigned m) const { return entriesFirst() ? m + 2u : all.index(m); }
-        __device__ __forceinline__ unsigned count() const { return all.count(); }
+        // Only the scores read the weights of the index heads (projection 4). Without scores they are not projected.
+        __device__ __forceinline__ unsigned index(unsigned m) const { return Selected ? (scoring ? 0x32654u : 0x6532u) >> 4u * m & 15u : all.index(m); } // In one step: no register is free where the sums are stored.
+        __device__ __forceinline__ unsigned count() const { return all.count() - (entriesFirst() ? 1u : 0u); }
         __device__ __forceinline__ unsigned columns(unsigned m) const { return unsigned(all.args.normalized.projections[index(m)].columns); }
-        __device__ __forceinline__ unsigned group(unsigned m) const { return entriesFirst() ? 0x22100u >> 4u * m & 15u : all.group(m); }
+        __device__ __forceinline__ unsigned group(unsigned m) const { return Selected ? (scoring ? 0x22110u : 0x2200u) >> 4u * m & 15u : all.group(m); }
         /** @return Event of a finished group. */
         __device__ __forceinline__ unsigned event(unsigned group) const { return entriesFirst() ? (group ? IndexWeights + group - 1u : unsigned(States)) : IndexWeights + group; }
         __device__ __forceinline__ held::Matrix operator()(unsigned m) const
@@ -843,7 +844,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
             }
             else if constexpr (Selected)
             {
-                if (job == Jobs::IndexState)
+                if (job == Jobs::IndexState && scoring()) // Without scores see commitsIndexLate().
                     commitRows<128, CompressedStream::Indexer, IndexerStorage::HopperE4M3>(rows, int(start()),
                         [&](unsigned r) { return stateOf(args.compressedIndexer, all[r], all[r].indexerKV, all[r].indexerScore); }, completes,
                         [&](unsigned r) { all.phase(r).await(IndexState, stateBlocks()); }, [&](unsigned r) { all.phase(r).arrive(IndexCommit); }, banks[0].discarded,
@@ -1035,6 +1036,16 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
             cuda_detail::packRawRingRow(raw, 0, int(start() + r), reinterpret_cast<PreSumOutputScratch *>(storage)->raw);
             __syncthreads();
         }
+        // Without scores nobody in this grid reads the state of the index. Committed among the first jobs, it would delay the low-rank panel of that block, and all wait for it.
+        if constexpr (Selected)
+            if (!scoring() && RowsSchedule::commitsIndexLate(roles(), b()))
+            {
+                __syncthreads();
+                commitRows<128, CompressedStream::Indexer, IndexerStorage::HopperE4M3>(rows, int(start()),
+                    [&](unsigned r) { return stateOf(args.compressedIndexer, all[r], all[r].indexerKV, all[r].indexerScore); }, completes,
+                    [&](unsigned r) { all.phase(r).await(IndexState, stateBlocks()); }, [&](unsigned r) { all.phase(r).arrive(IndexCommit); }, banks[0].discarded,
+                    scratch.compressor);
+            }
         // ---- output projection
         const auto own = [&] { return roles().outputColumns(b()); }; // Computed anew like the numbers above.
         if (own().count)
