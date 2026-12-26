@@ -386,6 +386,7 @@ CUDANextNRows rowViews(const TensorBase &words, std::int32_t *positions, int win
 #endif
 } // namespace
 
+#ifdef HAVE_CUDA
 /** @brief A recorded stage with eight-bit copies of its matrices in the workspace. All steps share them; every step writes them before the capture, always with the same bytes. */
 class CopiedWeightStage : public RecordedStage, public IWorkspaceConsumer
 {
@@ -504,6 +505,7 @@ private:
     const InlineSum sum_;
     const std::shared_ptr<Native> native_;
 };
+#endif
 
 std::vector<GraphArenaStorageEntry> NextNCUDAGraph::declareActivations(const DeepSeekV4DrafterManifest &m, DeviceId device, int proposals)
 {
