@@ -48,16 +48,17 @@ enum class SpeculativeCostCurve : std::uint8_t
     static constexpr std::array<std::uint64_t, kMaxPricedProposals + 1> cpuNextN{
         1000, 1129, 1449, 1651, 1987, 2200, 2451, 2702,
         2953, 3204, 3455, 3706, 3957, 4208, 4459, 4710};
-    // Two H100 NVL, UD-Q8_K_XL targets with BF16 drafters, microseconds: stage times of the captured graphs at fixed depths (Integration build with
-    // stage clock, one prompt). Verifier passes of one to six rows take 5.75, 6.45, 7.39, 8.56, 10.01 and 11.05 ms; the one-row pass was seen twice.
-    // Every entry adds the whole draft up to the automatic cap, publication and gaps: 1.35 ms for a DSpark block of five, 1.23 ms for two NextN
-    // steps of 0.43 ms each. Entries above five continue with the mean step of the measured passes.
+    // Two H100 NVL, UD-Q8_K_XL targets with BF16 drafters, microseconds: stage times of the captured graphs at every fixed depth (60e728664, Integration
+    // build with stage clock, one prompt per model). Verifier passes of one to six rows take 5.39, 6.00, 6.93, 8.04, 9.38 and 10.34 ms with DSpark, and up to
+    // four rows 5.39, 5.97, 6.92 and 8.01 ms with NextN; the one-row pass was seen once, with NextN. Every entry adds the whole draft up to the automatic cap,
+    // publication and gaps: 0.96 ms for a DSpark block of five, 0.74 ms for two NextN steps. NextN takes the passes of five and six rows from DSpark.
+    // Entries above five continue with the mean step of the measured passes.
     static constexpr std::array<std::uint64_t, kMaxPricedProposals + 1> cudaPairBlock{
-        7100, 7800, 8740, 9910, 11360, 12400, 13460, 14520,
-        15580, 16640, 17700, 18760, 19820, 20880, 21940, 23000};
+        6350, 6960, 7890, 9000, 10340, 11300, 12290, 13280,
+        14270, 15260, 16250, 17240, 18230, 19220, 20210, 21200};
     static constexpr std::array<std::uint64_t, kMaxPricedProposals + 1> cudaPairNextN{
-        6980, 7680, 8620, 9790, 11240, 12280, 13340, 14400,
-        15460, 16520, 17580, 18640, 19700, 20760, 21820, 22880};
+        6130, 6710, 7660, 8750, 10120, 11080, 12070, 13060,
+        14050, 15040, 16030, 17020, 18010, 19000, 19990, 20980};
     if (!hasSpeculativeTransactionPrice(method, curve))
         throw std::invalid_argument("DeepSeek-V4 speculation: adaptive depth has no measured price on this placement; use --mtp-depth-policy fixed");
     const bool block = method == DrafterMethod::DSparkBlock;

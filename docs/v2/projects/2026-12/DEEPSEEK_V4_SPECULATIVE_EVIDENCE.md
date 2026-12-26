@@ -72,6 +72,35 @@ A simulation with these costs and invented confidences compared rules for the ad
 2.1%, so the simple rule stays. Against the best fixed depth for each case, the adaptive one was between 0.3% slower and 16% faster for
 DSpark, and between 7% slower and 17% faster for NextN, which has already paid for the proposal that it declines.
 
+## GPU runs, December 26
+
+Two H100 NVL cards, TP2, `UD-Q8_K_XL` targets with their own BF16 drafters, sources of `60e728664`. **CUDA speculation is off in the published sources.** These
+builds set `dspark.cuda`, `nextn.cuda`, `drafter_cuda_tensor_parallel` and `drafter_cuda_cpu_experts` in `ModelCapabilities.h` to `true` and change nothing else.
+
+Release server, automatic depth, cards exclusive, seven prompts in three rounds, first round left out of the medians. All 42 texts equal those without a drafter:
+
+| | Median, coding | Median, general | Time per transaction | Tokens per transaction | Memory per card |
+|---|---:|---:|---:|---:|---:|
+| Off, both models | 217.5 tok/s | 217.7 tok/s | n/a | n/a | 82,985 MiB |
+| DSpark, Vision-Exp | 413.1 tok/s (1.90x) | 339.0 tok/s (1.56x) | 8.75 ms | 3.1 | 90,431 MiB |
+| NextN, V4-Flash | 371.7 tok/s (1.71x) | 337.3 tok/s (1.55x) | 7.35 ms | 2.5 | 86,371 MiB |
+| vLLM 0.34 with DSpark, same session | 406.2 tok/s | 273.6 tok/s | n/a | n/a | 92,109 MiB |
+
+On coding, vLLM varied between 401.6 and 418.7 tok/s over six sessions, so DSpark is level with it there and not reliably faster.
+
+Stage times at every fixed depth, diagnostic build with a stage clock, one prompt of 128 tokens per model. They are the source of the CUDA table in
+`DeepSeekV4SpeculativePrice.h`. All texts equal ordinary decode:
+
+| Rows verified | 1 | 2 | 3 | 4 | 5 | 6 |
+|---|---:|---:|---:|---:|---:|---:|
+| Verifier with DSpark | n/a | 6.00 ms | 6.93 ms | 8.04 ms | 9.38 ms | 10.34 ms |
+| Verifier with NextN | 5.39 ms (one pass) | 5.97 ms | 6.92 ms | 8.01 ms | n/a | n/a |
+
+The DSpark draft takes 0.77 ms for five proposals, a NextN step 0.25 ms. A simulation on recorded rounds finds no difference in speed beyond 0.3% between this table
+and the one before it, and a third NextN step about 6% slower on general prompts.
+
+Open: the full qualification, the picture request that ran out of memory, and a speed measurement with this table.
+
 ## GPU runs, December 24
 
 Two H100 NVL cards, TP2, sources of `672586056` (DSpark) and `16330b4f9` (NextN) with the GPU placements switched on for the test, cards exclusive, CPU shared with other jobs.
@@ -159,11 +188,6 @@ Tiny models: `VerifierPreSumReplay`, `DSparkParentReplay`, `DSparkCompactVerifie
 **Two cards with two CPU ranks** ended with a driver fault (Xid 43) at `9eab0de7b`: the verifier's second grid stopped the device on every route owned by a
 CPU expert. `20fee58bb` lets it skip those routes; `V2_Integration_CUDA_DeepSeekV4MappedVerifierPostReplay` covers it.
 
-**Changed after these runs, never run on a GPU:** `e6a17b881` and `4e1ac6610` give the verifier's BF16 projections in both grids a tile that
-shares each weight read between up to four rows and needs no block join per step. An emulation of the tile on the CPU matches serial
-decode's sum in all 81,144 cells, and the kernels compile for sm_80, 86, 89, 90, 120 and 121 without spills. The gain is unknown.
-The correctness and speed results above do not cover these two commits.
-
 ## GPU runs, December 22
 
 All on H100 NVL cards with Q8_0 drafters, fixed depth 3 unless noted. No run has qualified a placement.
@@ -184,5 +208,4 @@ attention sum (`deepSeekV4VerifierPreSum`) joins ingress, key packing, compressi
 projection, which were 6 launches on a window layer, 8 on a ratio-128 layer and 14 on a ratio-4 layer. It compiles for
 sm_80, 86, 89, 90, 120 and 121 without spills.
 
-Open: whole-model speed against `--no-mtp` on the CPU. On GPUs a faster verifier and drafter, a cost table for the adaptive depth and the
-mixed placement.
+Open: whole-model speed against `--no-mtp` on the CPU.

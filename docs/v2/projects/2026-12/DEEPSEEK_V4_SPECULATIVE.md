@@ -20,7 +20,7 @@ The published `UD-Q8_K_XL` GGUF of Vision-Exp contains the target only. Export a
 |---|---|---|
 | One CPU participant | Admitted | Admitted |
 | One CUDA participant | Implemented, not admitted: tiny models pass on one H100 | Implemented, not admitted: tiny models pass on one H100 |
-| One local CUDA tensor-parallel domain | Implemented, not admitted: text equals ordinary decode, [as fast on code, slower on other text](DEEPSEEK_V4_SPECULATIVE_EVIDENCE.md#gpu-runs-december-24); pictures lack memory | Implemented, not admitted: text equals ordinary decode, [at best 5% faster on code, slower on other text](DEEPSEEK_V4_SPECULATIVE_EVIDENCE.md#gpu-runs-december-24) |
+| One local CUDA tensor-parallel domain | Implemented, not admitted until qualified: text equals ordinary decode, [1.9x as fast on code, 1.56x on other text](DEEPSEEK_V4_SPECULATIVE_EVIDENCE.md#gpu-runs-december-26); pictures lacked memory in their last run | Implemented, not admitted until qualified: text equals ordinary decode, [1.71x as fast on code, 1.55x on other text](DEEPSEEK_V4_SPECULATIVE_EVIDENCE.md#gpu-runs-december-26) |
 | That domain with one CPU expert shard per GPU (2 CUDA + 2 CPU) | Implemented, not admitted: [text requests equal ordinary decode](DEEPSEEK_V4_SPECULATIVE_EVIDENCE.md#published-weights-public-requests); no speed measured, no prefix cache or pictures | Implemented, not admitted: same |
 | Other ExpertOverlay placements, such as one GPU with CPU experts | Not implemented | Not implemented |
 | ROCm, pipeline parallelism, more than one request | Not implemented | Not implemented |
@@ -117,8 +117,9 @@ The adaptive depth (`--mtp-depth-policy dynamic`, the default) takes the K with 
 It stops at the first proposal that does not improve the ratio. A search over the whole block would let a proposal's
 value decide whether it is tested, which changes the sampled distribution. Costs are a fixed table in
 `DeepSeekV4SpeculativePrice.h`, never a startup measurement, so repeating a seeded request repeats its text. The CPU
-table is [measured](DEEPSEEK_V4_SPECULATIVE_EVIDENCE.md#cost-of-a-transaction-on-the-cpu). CUDA has no table yet, so planning
-asks for `--mtp-depth-policy fixed` there.
+table is [measured](DEEPSEEK_V4_SPECULATIVE_EVIDENCE.md#cost-of-a-transaction-on-the-cpu), and so is the one for
+[two Hopper cards that share the drafter](DEEPSEEK_V4_SPECULATIVE_EVIDENCE.md#gpu-runs-december-26). Other CUDA placements
+have no table, so planning asks for `--mtp-depth-policy fixed` there. NextN drafts at most two steps on that pair of cards.
 
 On the CPU the first token comes straight from the prompt's logits and every later step publishes one transaction. CUDA
 publishes windows of at most 16 tokens; one that cannot hold another whole transaction ends early. So a seeded request
