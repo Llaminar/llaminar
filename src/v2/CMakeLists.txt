@@ -1738,6 +1738,7 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/NativePartitionPlan.cmake")
 # GPU backends, and standalone core-free unit tests so headers do not drag
 # heavy stdlib or env-parsing implementations into every translation unit.
 add_library(llaminar2_base_utils STATIC
+    collective/NativeCollectiveProcessMemory.cpp
     execution/config/RuntimeConfig.cpp
     tensors/CoherenceAuditLog.cpp
     utils/DebugEnv.cpp
@@ -2542,7 +2543,6 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     # Collective communication infrastructure
     collective/DeviceGroup.cpp
     collective/BackendRouter.cpp
-    collective/NativeCollectiveProcessMemory.cpp
     collective/LocalTPCollectiveInventory.cpp
     collective/backends/HostBackend.cpp
     collective/backends/MPIBackend.cpp

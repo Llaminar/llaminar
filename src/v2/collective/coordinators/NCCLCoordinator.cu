@@ -22,6 +22,7 @@
 
 #include "NCCLCoordinator.h"
 #include "backends/NativeDeviceBinding.h"
+#include "backends/BackendManager.h"
 #include "../NativeReduceScatterContract.h"
 #include "../NativeCollectiveRowsContract.h"
 #include "../CUDAPeerPushQuote.h"
@@ -1090,6 +1091,8 @@ namespace llaminar2
                           std::to_string(device_ordinals_[device]) + ": " + why;
             return false;
         };
+        IBackend *const backend = getCUDABackend();
+        if (!backend) return fail("backend allocation", 0, "CUDA backend is unavailable");
         const auto run = [&]
         {
             for (int i = 0; i < num_devices_; ++i)
@@ -1097,8 +1100,8 @@ namespace llaminar2
                 const auto bytes = capacity * sizeof(float);
                 if (const auto error = cudaSetDevice(device_ordinals_[i]); error != cudaSuccess)
                     return fail("cudaSetDevice", i, cudaGetErrorString(error));
-                if (const auto error = cudaMalloc(&values[i], bytes); error != cudaSuccess)
-                    return fail("cudaMalloc", i, cudaGetErrorString(error));
+                values[i] = static_cast<float *>(backend->allocate(bytes, device_ordinals_[i]));
+                if (!values[i]) return fail("backend allocation", i, "CUDA backend returned null");
                 if (const auto error = cudaMemsetAsync(values[i], 0, bytes, static_cast<cudaStream_t>(streams_[i])); error != cudaSuccess)
                     return fail("cudaMemsetAsync", i, cudaGetErrorString(error));
             }
@@ -1143,8 +1146,14 @@ namespace llaminar2
                     std::this_thread::sleep_for(std::chrono::microseconds(50));
             if (state == cudaSuccess)
             {
-                if (const auto error = cudaFree(values[i]); error != cudaSuccess && good)
-                    good = fail("cudaFree", i, cudaGetErrorString(error));
+                try
+                {
+                    backend->free(values[i], device_ordinals_[i]);
+                }
+                catch (const std::exception &error)
+                {
+                    if (good) good = fail("backend free", i, error.what());
+                }
                 continue;
             }
             if (good) good = fail("completion", i, state == cudaErrorNotReady ? "no end within 30 s" : cudaGetErrorString(state));
