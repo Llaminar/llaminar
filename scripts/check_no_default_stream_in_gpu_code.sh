@@ -389,14 +389,14 @@ collect_pattern_candidates()
     local -n output="$1"
     local pattern="$2"
     shift 2
-    local candidate_pid candidate_status file
+    local candidate_status file
     local -a found=()
-    mapfile -d '' found < <(grep -lZE "$pattern" -- "$@")
-    candidate_pid=$!
-    if wait "$candidate_pid"; then :; else
-        candidate_status=$?
-        if (( candidate_status != 1 )); then return "$candidate_status"; fi
-    fi
+    # The status of grep is the last record. bash 5.2 sometimes returns -1 when it waits for a process substitution.
+    mapfile -d '' found < <(status=0; grep -lZE "$pattern" -- "$@" || status=$?; printf '%s\0' "$status")
+    (( ${#found[@]} )) || return 2
+    candidate_status="${found[-1]}"
+    unset 'found[-1]'
+    if (( candidate_status > 1 )); then return "$candidate_status"; fi
     for file in "${found[@]}"; do output["$file"]=1; done
 }
 
