@@ -980,6 +980,7 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeCompressorCommitReplay)
     }
 }
 
+#include "DeepSeekV4SeparateDecodeOutput.inc"
 #include "DeepSeekV4DecodeOutputReplay.inc"
 #include "DeepSeekV4DecodeIngressReplay.inc"
 #include "DeepSeekV4ScriptedPeer.inc"
