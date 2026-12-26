@@ -21,6 +21,7 @@
 #include "../utils/PerfStatsCollector.h"
 #include "../utils/OpenMPUtils.h"
 #include "ModelLoader.h"
+#include "ImmutableRowTable.h"
 #include "BoundedGPUExpertSource.h"
 #include "PredictorQ4_0Repack.h"
 #include "PreparedWeightRepresentationContract.h"
@@ -1472,6 +1473,32 @@ namespace llaminar2
             paths.insert(paths.end(), predictor_paths.begin(), predictor_paths.end());
         }
         return paths;
+    }
+
+    ImmutableRowTableSource ModelLoader::immutableRowTableSource() const
+    {
+        const auto *table = model_.findTensor("per_layer_token_embd.weight");
+        if (!table || table->dimensions.size() != 2)
+            throw std::invalid_argument("native table requires its original canonical [rows,columns] tensor");
+        const auto split = static_cast<std::size_t>(table->split_idx);
+        const auto paths = artifactPaths();
+        if (split >= paths.size())
+            throw std::invalid_argument("native table source shard is absent from immutable artifact identity");
+        const auto data_offset = model_.split_count > 1
+            ? model_.split_data_offsets.at(split) : model_.data_offset;
+        if (table->offset > std::numeric_limits<std::uint64_t>::max() - data_offset)
+            throw std::overflow_error("native table source file offset overflow");
+        ImmutableRowTableSource source{
+            .path = paths.at(split),
+            .tensor_name = table->name,
+            .file_offset = data_offset + table->offset,
+            .rows = table->dimensions[0],
+            .row_elements = table->dimensions[1],
+            .format = table->type,
+        };
+        if (source.tensorBytes() != table->size_bytes)
+            throw std::invalid_argument("native table extent differs from its original tensor directory");
+        return source;
     }
 
     bool ModelLoader::loadModel(const std::string &file_path)

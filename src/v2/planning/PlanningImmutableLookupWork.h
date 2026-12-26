@@ -57,6 +57,11 @@ struct PlanningImmutableMemoryTraffic {
     PlanningImmutableEndpoint endpoint;
     std::size_t read_bytes = 0, write_bytes = 0;
 };
+/** @brief One owner-local cold random-row file read from mmap-backed storage (never priced via DRAM). */
+struct PlanningImmutableStorageTraffic {
+    PlanningImmutableEndpoint endpoint;
+    std::size_t queries = 0, row_bytes = 0, read_bytes = 0;
+};
 /** @brief Distinct measured service families; no transport choice is made here. */
 enum class PlanningImmutableChannelKind { HostRequestReply, NativeRequestReply, NativeGather };
 /** @brief Actual fixed-head graph payload transport; headers use equal native row gather. */
@@ -77,6 +82,7 @@ struct PlanningImmutableChannel {
 /** @brief One complete invocation, with cold misses and no unobserved cache benefit. */
 struct PlanningImmutableLookupWork {
     std::vector<PlanningImmutableMemoryTraffic> memory;
+    std::vector<PlanningImmutableStorageTraffic> storage_reads;
     std::vector<PlanningImmutableChannel> channels;
     std::size_t live_queries = 0;
     bool requires_storage_read_service = false;

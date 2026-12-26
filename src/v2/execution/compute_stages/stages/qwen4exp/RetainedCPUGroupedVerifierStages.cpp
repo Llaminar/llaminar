@@ -762,6 +762,51 @@ namespace
                         return true;
                     }
 #endif
+#if defined(__AVX2__)
+                    if (isa >= ISALevel::AVX2 && (K % 256) == 0 && (N % 4) == 0)
+                    {
+                        if (live_rows == 1)
+                        {
+                            const int n_quads = N / 4;
+#pragma omp for schedule(static) nowait
+                            for (int q = 0; q < n_quads; ++q)
+                            {
+                                float out4[4];
+                                gemm::dot_gpu_aligned_expert_1x4_avx2<TensorType::BF16, false, false>(
+                                    input_ptr, proj.fp_weight_data,
+                                    static_cast<size_t>(q * 4) * static_cast<size_t>(K), K, out4);
+                                std::memcpy(output_ptr + q * 4, out4, 4u * sizeof(float));
+                            }
+                        }
+                        else
+                        {
+                            const int n_pairs = N / 2;
+#pragma omp for schedule(static) nowait
+                            for (int p = 0; p < n_pairs; ++p)
+                            {
+                                const size_t w_off = static_cast<size_t>(p * 2) * static_cast<size_t>(K);
+                                auto run_r = [&]<int R>(int r0) {
+                                    float out[R][2];
+                                    gemm::dot_gpu_aligned_expert_rx2_avx2<TensorType::BF16, R, false, false>(
+                                        input_ptr + static_cast<size_t>(r0) * static_cast<size_t>(K),
+                                        proj.fp_weight_data, w_off, K, out);
+                                    for (int rr = 0; rr < R; ++rr)
+                                    {
+                                        output_ptr[static_cast<size_t>(r0 + rr) * static_cast<size_t>(N) + p * 2 + 0] = out[rr][0];
+                                        output_ptr[static_cast<size_t>(r0 + rr) * static_cast<size_t>(N) + p * 2 + 1] = out[rr][1];
+                                    }
+                                };
+                                int r = 0;
+                                for (; r + 4 <= live_rows; r += 4) run_r.template operator()<4>(r);
+                                if (r + 3 <= live_rows) { run_r.template operator()<3>(r); r += 3; }
+                                if (r + 2 <= live_rows) { run_r.template operator()<2>(r); r += 2; }
+                                if (r < live_rows) run_r.template operator()<1>(r);
+                            }
+                        }
+                        cpu::retainedTeamBarrier();
+                        return true;
+                    }
+#endif
 #pragma omp for schedule(static) nowait
                     for (int col = 0; col < N; ++col)
                     {
@@ -806,6 +851,51 @@ namespace
                                     proj.fp_weight_data, w_off, K, out4);
                                 std::memcpy(output_ptr + static_cast<size_t>(r) * static_cast<size_t>(N) + q * 4,
                                             out4, 4u * sizeof(float));
+                            }
+                        }
+                        cpu::retainedTeamBarrier();
+                        return true;
+                    }
+#endif
+#if defined(__AVX2__)
+                    if (isa >= ISALevel::AVX2 && (K % 256) == 0 && (N % 4) == 0)
+                    {
+                        if (live_rows == 1)
+                        {
+                            const int n_quads = N / 4;
+#pragma omp for schedule(static) nowait
+                            for (int q = 0; q < n_quads; ++q)
+                            {
+                                float out4[4];
+                                gemm::dot_gpu_aligned_expert_1x4_avx2<TensorType::FP16, false, false>(
+                                    input_ptr, proj.fp_weight_data,
+                                    static_cast<size_t>(q * 4) * static_cast<size_t>(K), K, out4);
+                                std::memcpy(output_ptr + q * 4, out4, 4u * sizeof(float));
+                            }
+                        }
+                        else
+                        {
+                            const int n_pairs = N / 2;
+#pragma omp for schedule(static) nowait
+                            for (int p = 0; p < n_pairs; ++p)
+                            {
+                                const size_t w_off = static_cast<size_t>(p * 2) * static_cast<size_t>(K);
+                                auto run_r = [&]<int R>(int r0) {
+                                    float out[R][2];
+                                    gemm::dot_gpu_aligned_expert_rx2_avx2<TensorType::FP16, R, false, false>(
+                                        input_ptr + static_cast<size_t>(r0) * static_cast<size_t>(K),
+                                        proj.fp_weight_data, w_off, K, out);
+                                    for (int rr = 0; rr < R; ++rr)
+                                    {
+                                        output_ptr[static_cast<size_t>(r0 + rr) * static_cast<size_t>(N) + p * 2 + 0] = out[rr][0];
+                                        output_ptr[static_cast<size_t>(r0 + rr) * static_cast<size_t>(N) + p * 2 + 1] = out[rr][1];
+                                    }
+                                };
+                                int r = 0;
+                                for (; r + 4 <= live_rows; r += 4) run_r.template operator()<4>(r);
+                                if (r + 3 <= live_rows) { run_r.template operator()<3>(r); r += 3; }
+                                if (r + 2 <= live_rows) { run_r.template operator()<2>(r); r += 2; }
+                                if (r < live_rows) run_r.template operator()<1>(r);
                             }
                         }
                         cpu::retainedTeamBarrier();
@@ -936,6 +1026,68 @@ namespace
                     run_paired_4.template operator()<TensorType::BF16>();
                 else
                     run_paired_4.template operator()<TensorType::FP16>();
+                return true;
+            }
+#endif
+#if defined(__AVX2__)
+            if (isa >= ISALevel::AVX2 && (K % 256) == 0 && (N0 % 4) == 0 && (N1 % 4) == 0 &&
+                (p0.fp_weight_type == TensorType::BF16 || p0.fp_weight_type == TensorType::FP16))
+            {
+                auto run_paired_avx2 = [&]<TensorType WT>() {
+                    if (live_rows == 1)
+                    {
+                        const int q0 = N0 / 4;
+                        const int total_q = total_n / 4;
+#pragma omp for schedule(static) nowait
+                        for (int q = 0; q < total_q; ++q)
+                        {
+                            const bool is1 = (q >= q0);
+                            const int c = is1 ? (q - q0) * 4 : q * 4;
+                            const void *w = is1 ? p1.fp_weight_data : p0.fp_weight_data;
+                            float *dst = is1 ? out1 : out0;
+                            float out4[4];
+                            gemm::dot_gpu_aligned_expert_1x4_avx2<WT, false, false>(
+                                input_ptr, w, static_cast<size_t>(c) * static_cast<size_t>(K), K, out4);
+                            std::memcpy(dst + c, out4, 4u * sizeof(float));
+                        }
+                    }
+                    else
+                    {
+                        const int p0_cnt = N0 / 2;
+                        const int total_p = total_n / 2;
+#pragma omp for schedule(static) nowait
+                        for (int p = 0; p < total_p; ++p)
+                        {
+                            const bool is1 = (p >= p0_cnt);
+                            const int c = is1 ? (p - p0_cnt) * 2 : p * 2;
+                            const void *w = is1 ? p1.fp_weight_data : p0.fp_weight_data;
+                            float *dst = is1 ? out1 : out0;
+                            const int ld = is1 ? N1 : N0;
+                            const size_t w_off = static_cast<size_t>(c) * static_cast<size_t>(K);
+                            auto run_r = [&]<int R>(int r0) {
+                                float out[R][2];
+                                gemm::dot_gpu_aligned_expert_rx2_avx2<WT, R, false, false>(
+                                    input_ptr + static_cast<size_t>(r0) * static_cast<size_t>(K),
+                                    w, w_off, K, out);
+                                for (int rr = 0; rr < R; ++rr)
+                                {
+                                    dst[static_cast<size_t>(r0 + rr) * static_cast<size_t>(ld) + c + 0] = out[rr][0];
+                                    dst[static_cast<size_t>(r0 + rr) * static_cast<size_t>(ld) + c + 1] = out[rr][1];
+                                }
+                            };
+                            int r = 0;
+                            for (; r + 4 <= live_rows; r += 4) run_r.template operator()<4>(r);
+                            if (r + 3 <= live_rows) { run_r.template operator()<3>(r); r += 3; }
+                            if (r + 2 <= live_rows) { run_r.template operator()<2>(r); r += 2; }
+                            if (r < live_rows) run_r.template operator()<1>(r);
+                        }
+                    }
+                    cpu::retainedTeamBarrier();
+                };
+                if (p0.fp_weight_type == TensorType::BF16)
+                    run_paired_avx2.template operator()<TensorType::BF16>();
+                else
+                    run_paired_avx2.template operator()<TensorType::FP16>();
                 return true;
             }
 #endif
@@ -3830,6 +3982,33 @@ namespace
                         quad_done = true;
                     }
 #endif
+#if defined(__AVX2__)
+                    if (!quad_done && r.gate_type != TensorType::FP32 && r.isa >= ISALevel::AVX2 &&
+                        (r.d_model % 256) == 0 && (local_experts % 4) == 0)
+                    {
+                        const int n_quads = local_experts / 4;
+                        const int tasks = n_quads * live;
+#pragma omp for schedule(static) nowait
+                        for (int t = 0; t < tasks; ++t)
+                        {
+                            const int q = t / live;
+                            const int row = t % live;
+                            const int e0 = e_start + q * 4;
+                            const float *in_row = act_rows + static_cast<size_t>(row) * static_cast<size_t>(r.d_model);
+                            float *dst = dst_logits + static_cast<size_t>(row) * lstride + static_cast<size_t>(q * 4);
+                            if (r.gate_type == TensorType::FP16)
+                                gemm::dot_gpu_aligned_expert_1x4_avx2<TensorType::FP16, false, false>(
+                                    in_row, r.router_gate_data,
+                                    static_cast<std::size_t>(e0) * static_cast<std::size_t>(r.d_model), r.d_model, dst);
+                            else
+                                gemm::dot_gpu_aligned_expert_1x4_avx2<TensorType::BF16, false, false>(
+                                    in_row, r.router_gate_data,
+                                    static_cast<std::size_t>(e0) * static_cast<std::size_t>(r.d_model), r.d_model, dst);
+                        }
+                        cpu::retainedTeamBarrier();
+                        quad_done = true;
+                    }
+#endif
                     if (!quad_done && r.gate_type == TensorType::FP32 && (local_experts % 4) == 0)
                     {
                         const float *w_fp32 = static_cast<const float *>(r.router_gate_data);
@@ -5026,6 +5205,52 @@ namespace
                         return true;
                     }
 #endif
+#if defined(__AVX2__)
+                    if (r.isa >= ISALevel::AVX2 && (K % 256) == 0 && (col_count % 4) == 0)
+                    {
+                        if (live == 1)
+                        {
+                            const int n_quads = col_count / 4;
+#pragma omp for schedule(static) nowait
+                            for (int q = 0; q < n_quads; ++q)
+                            {
+                                const int col = col_begin + q * 4;
+                                float out4[4];
+                                gemm::dot_gpu_aligned_expert_1x4_avx2<TensorType::BF16, false, false>(
+                                    r.emb_ptr, proj.fp_weight_data,
+                                    static_cast<size_t>(col) * static_cast<size_t>(K), K, out4);
+                                std::memcpy(dst + dst_col_off + q * 4, out4, 4u * sizeof(float));
+                            }
+                        }
+                        else
+                        {
+                            const int n_pairs = col_count / 2;
+#pragma omp for schedule(static) nowait
+                            for (int p = 0; p < n_pairs; ++p)
+                            {
+                                const int col = col_begin + p * 2;
+                                const size_t w_off = static_cast<size_t>(col) * static_cast<size_t>(K);
+                                auto run_r = [&]<int R>(int r0) {
+                                    float out[R][2];
+                                    gemm::dot_gpu_aligned_expert_rx2_avx2<TensorType::BF16, R, false, false>(
+                                        r.emb_ptr + static_cast<size_t>(r0) * static_cast<size_t>(K),
+                                        proj.fp_weight_data, w_off, K, out);
+                                    for (int rr = 0; rr < R; ++rr)
+                                    {
+                                        dst[static_cast<size_t>(r0 + rr) * static_cast<size_t>(dst_stride) + dst_col_off + p * 2 + 0] = out[rr][0];
+                                        dst[static_cast<size_t>(r0 + rr) * static_cast<size_t>(dst_stride) + dst_col_off + p * 2 + 1] = out[rr][1];
+                                    }
+                                };
+                                int row = 0;
+                                for (; row + 4 <= live; row += 4) run_r.template operator()<4>(row);
+                                if (row + 3 <= live) { run_r.template operator()<3>(row); row += 3; }
+                                if (row + 2 <= live) { run_r.template operator()<2>(row); row += 2; }
+                                if (row < live) run_r.template operator()<1>(row);
+                            }
+                        }
+                        return true;
+                    }
+#endif
 #pragma omp for schedule(static) nowait
                     for (int i = 0; i < col_count; ++i)
                     {
@@ -5084,6 +5309,52 @@ namespace
                                     proj.fp_weight_data, w_off, K, out4);
                                 std::memcpy(dst + static_cast<size_t>(row) * static_cast<size_t>(dst_stride) + dst_col_off + q * 4,
                                             out4, 4u * sizeof(float));
+                            }
+                        }
+                        return true;
+                    }
+#endif
+#if defined(__AVX2__)
+                    if (r.isa >= ISALevel::AVX2 && (K % 256) == 0 && (col_count % 4) == 0)
+                    {
+                        if (live == 1)
+                        {
+                            const int n_quads = col_count / 4;
+#pragma omp for schedule(static) nowait
+                            for (int q = 0; q < n_quads; ++q)
+                            {
+                                const int col = col_begin + q * 4;
+                                float out4[4];
+                                gemm::dot_gpu_aligned_expert_1x4_avx2<TensorType::FP16, false, false>(
+                                    r.emb_ptr, proj.fp_weight_data,
+                                    static_cast<size_t>(col) * static_cast<size_t>(K), K, out4);
+                                std::memcpy(dst + dst_col_off + q * 4, out4, 4u * sizeof(float));
+                            }
+                        }
+                        else
+                        {
+                            const int n_pairs = col_count / 2;
+#pragma omp for schedule(static) nowait
+                            for (int p = 0; p < n_pairs; ++p)
+                            {
+                                const int col = col_begin + p * 2;
+                                const size_t w_off = static_cast<size_t>(col) * static_cast<size_t>(K);
+                                auto run_r = [&]<int R>(int r0) {
+                                    float out[R][2];
+                                    gemm::dot_gpu_aligned_expert_rx2_avx2<TensorType::FP16, R, false, false>(
+                                        r.emb_ptr + static_cast<size_t>(r0) * static_cast<size_t>(K),
+                                        proj.fp_weight_data, w_off, K, out);
+                                    for (int rr = 0; rr < R; ++rr)
+                                    {
+                                        dst[static_cast<size_t>(r0 + rr) * static_cast<size_t>(dst_stride) + dst_col_off + p * 2 + 0] = out[rr][0];
+                                        dst[static_cast<size_t>(r0 + rr) * static_cast<size_t>(dst_stride) + dst_col_off + p * 2 + 1] = out[rr][1];
+                                    }
+                                };
+                                int row = 0;
+                                for (; row + 4 <= live; row += 4) run_r.template operator()<4>(row);
+                                if (row + 3 <= live) { run_r.template operator()<3>(row); row += 3; }
+                                if (row + 2 <= live) { run_r.template operator()<2>(row); row += 2; }
+                                if (row < live) run_r.template operator()<1>(row);
                             }
                         }
                         return true;

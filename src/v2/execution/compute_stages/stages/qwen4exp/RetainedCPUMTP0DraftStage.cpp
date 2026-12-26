@@ -40,6 +40,7 @@
 #include "execution/compute_stages/stages/TPAllreduceStage.h"
 #include "execution/compute_stages/stages/qwen4exp/Qwen4ExpBranchConcatStage.h"
 #include "execution/compute_stages/stages/qwen4exp/Qwen4ExpPrimitiveStage.h"
+#include "models/qwen4exp/Qwen4ExpCPUMegakernelWorkspace.h"
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
 #include "execution/local_execution/graph/LocalMegakernelLowering.h"
 #include "kernels/IKVCache.h"
@@ -114,10 +115,9 @@ namespace
     constexpr int kMTP0MaxLocalQHeads = 64;
     constexpr int kMTP0MaxHeadDim = 256;
 
-    inline const std::string kMTP0RoundedA = "cpu_megakernel_rounded_a";
-    inline const std::string kMTP0FFNRoutedScratch = "cpu_megakernel_ffn_routed_scratch";
-
-    inline size_t alignUp64(size_t bytes) noexcept { return (bytes + 63u) & ~size_t{63u}; }
+    inline const std::string &kMTP0RoundedA = kCPUMegakernelRoundedA;
+    inline const std::string &kMTP0FFNRoutedScratch = kCPUMegakernelFFNRoutedScratch;
+    using MTP0FFNRoutedLayout = CPUMegakernelFFNRoutedLayout;
 
     inline void requireMTP0(bool condition, const char *message)
     {
@@ -1059,34 +1059,6 @@ namespace
             return false;
         }
     }
-
-    struct MTP0FFNRoutedLayout
-    {
-        size_t gate_offset = 0;
-        size_t up_offset = 0;
-        size_t down_offset = 0;
-        size_t swiglu_q8_offset = 0;
-        size_t splitk_offset = 0;
-        size_t total_bytes = 0;
-
-        static MTP0FFNRoutedLayout compute(size_t top_k, size_t inter, size_t d_model) noexcept
-        {
-            MTP0FFNRoutedLayout l{};
-            size_t cur = 0;
-            l.gate_offset = cur;
-            cur = alignUp64(cur + top_k * inter * sizeof(float));
-            l.up_offset = cur;
-            cur = alignUp64(cur + top_k * inter * sizeof(float));
-            l.down_offset = cur;
-            cur = alignUp64(cur + top_k * d_model * sizeof(float));
-            l.swiglu_q8_offset = cur;
-            cur = alignUp64(cur + (top_k + 1u) * ((inter + 31u) / 32u) * sizeof(Q8_1Block));
-            l.splitk_offset = cur;
-            cur = alignUp64(cur + CPUNativeQuantisedGemmKernel::kStandaloneMoESplitKScratchFloats * sizeof(float));
-            l.total_bytes = cur;
-            return l;
-        }
-    };
 
     /** @brief Merge StageBufferContract, StageBufferRequirements, and WorkspaceRequirements from contracted nodes. */
     struct MTP0ContractedMetadata
