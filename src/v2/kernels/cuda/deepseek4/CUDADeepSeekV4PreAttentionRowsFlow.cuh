@@ -177,19 +177,18 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
     }
 
     /**
-     * @brief Commit the ratio-4 state of all rows like commitRow() row after row, but publish the pool entries first.
+     * @brief Publish the ratio-4 pool entries that the rows of this forward complete.
      * @details The rows from a completed entry on wait for it. Its fold therefore takes the rows of this forward from their projections and only older ones from
-     * the carried state, which is replaced after the last fold. A row replaces the state of eight positions before it, which no fold of the forward reads: at most
-     * six rows. Until the projections are there, the block runs one fold without a result, so that its code is loaded when the rows begin to wait.
+     * the carried state, which carryRow() replaces after the last fold.
      * @param of State binding of a row. @param await Waits for the projections of a row. @param ready Reports the entry that a row has completed.
+     * @param rehearse Run one fold without a result until the projections are there, so that the code is loaded when the rows begin to wait.
      * @param elsewhere Place for the entry of the rehearsal.
      */
     template <int Dim, CompressedStream Kind, IndexerStorage Storage, class Of, class Completes, class Await, class Ready>
-    __device__ __forceinline__ void commitRows(unsigned rows, int start, const Of &of, const Completes &completes, const Await &await, const Ready &ready,
-                                               void *elsewhere, cuda_detail::CompressorIntervalScratch &bank)
+    __device__ __forceinline__ void foldRows(unsigned rows, int start, const Of &of, const Completes &completes, const Await &await, const Ready &ready,
+                                             bool rehearse, void *elsewhere, cuda_detail::CompressorIntervalScratch &bank)
     {
-        static_assert(kMaxRows <= 8u);
-        bool rehearsal = flow::again(1u) != 0u;
+        bool rehearsal = flow::again(rehearse) != 0u;
 #pragma unroll 1
         for (unsigned r = 0; r < rows;)
         {
@@ -222,14 +221,25 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
             if (rehearsal) rehearsal = false;
             else ready(r++);
         }
+    }
+    /** @brief Replace the carried state of eight positions before row @p r. Every row of a forward has a slot of its own, so the rows need no order among each other. */
+    template <int Dim, CompressedStream Kind, IndexerStorage Storage, class Of, class Await>
+    __device__ __forceinline__ void carryRow(unsigned r, int start, const Of &of, const Await &await)
+    {
+        static_assert(kMaxRows <= 8u);
+        const auto state = fixedState<4, Dim, Kind, Storage>(of(r));
+        if ((start + int(r)) / 4 >= state.pool.geometry.poolRows) cuda_detail::invalidDeviceState();
+        await(r);
+        cuda_detail::writeCompressorCurrentCarry(state.pool, state.stateKV, state.stateScore, start + int(r));
+    }
+    /** @brief Commit the ratio-4 state of all rows like commitRow() row after row, but publish the pool entries first. The parameters are those of foldRows(). */
+    template <int Dim, CompressedStream Kind, IndexerStorage Storage, class Of, class Completes, class Await, class Ready>
+    __device__ __forceinline__ void commitRows(unsigned rows, int start, const Of &of, const Completes &completes, const Await &await, const Ready &ready,
+                                               void *elsewhere, cuda_detail::CompressorIntervalScratch &bank)
+    {
+        foldRows<Dim, Kind, Storage>(rows, start, of, completes, await, ready, true, elsewhere, bank);
 #pragma unroll 1
-        for (unsigned r = 0; r < rows; ++r)
-        {
-            const auto state = fixedState<4, Dim, Kind, Storage>(of(r));
-            if ((start + int(r)) / 4 >= state.pool.geometry.poolRows) cuda_detail::invalidDeviceState();
-            await(r);
-            cuda_detail::writeCompressorCurrentCarry(state.pool, state.stateKV, state.stateScore, start + int(r));
-        }
+        for (unsigned r = 0; r < rows; ++r) carryRow<Dim, Kind, Storage>(r, start, of, await);
         __syncthreads();
     }
 
@@ -844,7 +854,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
             }
             else if constexpr (Selected)
             {
-                if (job == Jobs::IndexState && scoring()) // Without scores see commitsIndexLate().
+                if (job == Jobs::IndexState && scoring()) // Without scores see lateIndexJob().
                     commitRows<128, CompressedStream::Indexer, IndexerStorage::HopperE4M3>(rows, int(start()),
                         [&](unsigned r) { return stateOf(args.compressedIndexer, all[r], all[r].indexerKV, all[r].indexerScore); }, completes,
                         [&](unsigned r) { all.phase(r).await(IndexState, stateBlocks()); }, [&](unsigned r) { all.phase(r).arrive(IndexCommit); }, banks[0].discarded,
@@ -1038,13 +1048,23 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         }
         // Without scores nobody in this grid reads the state of the index. Committed among the first jobs, it would delay the low-rank panel of that block, and all wait for it.
         if constexpr (Selected)
-            if (!scoring() && RowsSchedule::commitsIndexLate(roles(), b()))
+            if (const unsigned late = RowsSchedule::lateIndexJob(roles(), b()); !scoring() && late <= rows)
             {
                 __syncthreads();
-                commitRows<128, CompressedStream::Indexer, IndexerStorage::HopperE4M3>(rows, int(start()),
-                    [&](unsigned r) { return stateOf(args.compressedIndexer, all[r], all[r].indexerKV, all[r].indexerScore); }, completes,
-                    [&](unsigned r) { all.phase(r).await(IndexState, stateBlocks()); }, [&](unsigned r) { all.phase(r).arrive(IndexCommit); }, banks[0].discarded,
-                    scratch.compressor);
+                const auto of = [&](unsigned r) { return stateOf(args.compressedIndexer, all[r], all[r].indexerKV, all[r].indexerScore); };
+                const auto projected = [&](unsigned r) { all.phase(r).await(IndexState, stateBlocks()); };
+                if (!late)
+                    foldRows<128, CompressedStream::Indexer, IndexerStorage::HopperE4M3>(rows, int(start()), of, completes, projected,
+                        [&](unsigned r) { all.phase(r).arrive(IndexCommit); }, false, banks[0].discarded, scratch.compressor);
+                else
+                {
+                    // The folds read the old state.
+#pragma unroll 1
+                    for (unsigned r = 0; r < rows; ++r)
+                        if (completes(r)) all.phase(r).await(IndexCommit, 1u);
+                    carryRow<128, CompressedStream::Indexer, IndexerStorage::HopperE4M3>(late - 1u, int(start()), of, projected);
+                }
+                __syncthreads();
             }
         // ---- output projection
         const auto own = [&] { return roles().outputColumns(b()); }; // Computed anew like the numbers above.

@@ -89,8 +89,11 @@ namespace llaminar2::deepseek4::decode_flow
          * before it still read. The last blocks of the grid have no output columns if it is large enough, so they do this while the others project the output.
          */
         DSV4_ROWS_HD static unsigned ringRow(const PreAttentionSchedule &s, unsigned b) noexcept { return s.grid - 1u - b; }
-        /** @return Whether block @p b commits the state of the index in a forward that scores nothing: the block next to those of ringRow(), behind its low-rank panel. */
-        DSV4_ROWS_HD static bool commitsIndexLate(const PreAttentionSchedule &s, unsigned b) noexcept { return ringRow(s, b) == kMaxRows; }
+        /**
+         * @return Share of block @p b in the state of the index if the forward scores nothing. 0: the pool entries. 1 + r: the carried state of row r. More: none. The blocks
+         * next to those of ringRow() do this behind their low-rank panels.
+         */
+        DSV4_ROWS_HD static unsigned lateIndexJob(const PreAttentionSchedule &s, unsigned b) noexcept { return ringRow(s, b) - kMaxRows; }
 
         // Attention. Keys and values go to the workers, merges to the attention blocks: a block can own merges without being a worker.
         static constexpr unsigned kReservedJobs = 2u + 2u * kMaxRows; ///< Output blocks from PreAttentionSchedule::firstJob() on whose single jobs others wait for.
