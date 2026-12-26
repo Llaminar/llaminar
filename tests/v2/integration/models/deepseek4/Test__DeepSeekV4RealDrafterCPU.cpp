@@ -43,7 +43,6 @@
 #include <functional>
 #include <iostream>
 #include <map>
-#include <numeric>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -148,17 +147,24 @@ Observation observe(OrchestrationRunner &runner, const Prompt &request, const Sa
     return out;
 }
 
+/** @brief What one publication window did, from the counters of the request. */
+struct TracedWindow
+{
+    int tokens = 0, transactions = 0, accepted = 0, rejected = 0; ///< @c rejected counts transactions that ended with a rejection.
+};
+
 /** @brief One greedy request, stopped after every publication window to hash the committed state. */
 struct StateTrace
 {
     std::vector<std::int32_t> tokens;
     std::map<int, nlohmann::json> states; ///< By committed position: one entry per card, with the hashes of its banks.
-    std::vector<int> windows;             ///< Tokens of every window behind the first one.
+    std::vector<TracedWindow> windows;    ///< Every window behind the first one.
 };
 
 /**
  * @brief Decode @p outputs tokens and hash the model-owned banks at every pause.
- * @param window Room of a publication window. A window never cuts a transaction, so room for the anchor and every proposal holds exactly one.
+ * @param window Room of a publication window. A window never cuts a transaction. Room for the anchor and every proposal holds one, and a second one
+ * exactly if the first had its first proposal rejected: that correction is published already and leaves its place to the next transaction.
  * @details The hashes cover what a later row can still read (see DeepSeekV4AuxiliaryState), not slots that a later row replaces first.
  */
 StateTrace traceState(OrchestrationRunner &runner, const Prompt &request, const SamplingParams &sampling, int window, std::size_t cards, int outputs)
@@ -167,6 +173,7 @@ StateTrace traceState(OrchestrationRunner &runner, const Prompt &request, const 
     runner.setSamplingParams(sampling);
     if (!runner.prefill(request.tokens)) throw std::runtime_error(runner.lastError());
     StateTrace out;
+    TracedWindow before;
     while (static_cast<int>(out.tokens.size()) < outputs)
     {
         const int left = outputs - static_cast<int>(out.tokens.size());
@@ -176,7 +183,12 @@ StateTrace traceState(OrchestrationRunner &runner, const Prompt &request, const 
         runner.setDecodeStepTokenBudget(0);
         if (!step.success()) throw std::runtime_error(step.error);
         if (step.tokens.empty()) throw std::runtime_error("A window with room for a transaction published nothing");
-        if (!out.tokens.empty()) out.windows.push_back(static_cast<int>(step.tokens.size()));
+        const auto summary = runner.requestRuntimeSummary();
+        const TracedWindow now{.transactions = static_cast<int>(summary.mtp_verifier_runs), .accepted = static_cast<int>(summary.mtp_request.accepted_tokens),
+            .rejected = static_cast<int>(summary.mtp_request.rejected_tokens)};
+        if (!out.tokens.empty()) out.windows.push_back({static_cast<int>(step.tokens.size()), now.transactions - before.transactions,
+            now.accepted - before.accepted, now.rejected - before.rejected});
+        before = now;
         out.tokens.insert(out.tokens.end(), step.tokens.begin(), step.tokens.end());
         const auto probe = runner.prefixStateProbe(PrefixProbeCapturePolicy{.hash_model_auxiliary_state = true});
         if (probe.model_auxiliary.size() != cards) throw std::runtime_error("The probe did not hash the banks of every card");
@@ -590,26 +602,37 @@ void verifyPublicSpeculation(bool vision)
         EXPECT_EQ(state, ordinary->second) << "committed state differs from ordinary decode at position " << position;
         ++compared;
     }
-    const std::set<int> seen(trace.windows.begin(), trace.windows.end());
+    std::set<int> rejections; // Accepted proposals in front of a rejected one.
+    int complete = 0;         // Transactions as wide as possible whose proposals were all accepted.
+    auto windows = nlohmann::json::array();
+    for (const auto &w : trace.windows)
+    {
+        windows.push_back({w.tokens, w.transactions, w.accepted, w.rejected});
+        ASSERT_TRUE(w.transactions == 1 || (w.transactions == 2 && w.rejected >= 1)) << "a window held " << w.transactions << " transactions";
+        if (w.transactions == 2) rejections.insert(0);
+        if (w.rejected == w.transactions) rejections.insert(w.accepted);
+        else complete += w.accepted == most - 1;
+    }
     std::cout << "RealDrafterState " << nlohmann::json{{"topology", topology.name}, {"method", method}, {"depth", depth ? std::to_string(*depth) : "auto"}, {"tokens", trace.tokens.size()},
-        {"positions", compared}, {"last_position", trace.states.empty() ? -1 : trace.states.rbegin()->first}, {"tokens_per_transaction", trace.windows}}.dump() << '\n';
+        {"positions", compared}, {"last_position", trace.states.empty() ? -1 : trace.states.rbegin()->first}, {"windows", std::move(windows)}}.dump() << '\n';
     if (!inputs.contains("authored_response")) // A tiny model with an authored drafter does not reject on its own.
     {
-        EXPECT_TRUE(seen.contains(1)) << "no transaction had its first proposal rejected";
-        EXPECT_TRUE(seen.contains(most)) << "no transaction had every proposal accepted";
+        EXPECT_TRUE(rejections.contains(0)) << "no transaction had its first proposal rejected";
+        EXPECT_GT(complete, 0) << "no transaction had every proposal accepted";
         // At the default depth every place of a rejection must occur. The others add widths, and automatic depth rows that were drafted but not verified.
         if (depth == kFixedDepth)
-            for (int tokens = 2; tokens < most; ++tokens) EXPECT_TRUE(seen.contains(tokens)) << "no transaction committed " << tokens << " tokens";
+            for (int place = 1; place < *depth; ++place) EXPECT_TRUE(rejections.contains(place)) << "no transaction was rejected after " << place << " accepted proposals";
         EXPECT_GT(trace.states.rbegin()->first, kRingRows + static_cast<int>(promptIds.size())) << "the raw ring did not wrap behind the prompt";
     }
 
     // A stop token at every place of a transaction, wherever the reference has it for the first time. The response must end like ordinary decode, and the
     // next request must not notice the abandoned rows.
     std::map<std::pair<int, int>, std::size_t> stops; // By tokens of the transaction and place in it.
-    std::size_t next = trace.tokens.size() - std::accumulate(trace.windows.begin(), trace.windows.end(), std::size_t{0});
-    for (const int size : trace.windows)
+    std::size_t next = trace.tokens.size();
+    for (const auto &w : trace.windows) next -= w.tokens;
+    for (const auto &[size, transactions, accepted, rejected] : trace.windows)
         for (int place = 0; place < size; ++place, ++next)
-            if (std::find(trace.tokens.begin(), trace.tokens.begin() + next, trace.tokens[next]) == trace.tokens.begin() + next) stops.try_emplace({size, place}, next);
+            if (transactions == 1 && std::find(trace.tokens.begin(), trace.tokens.begin() + next, trace.tokens[next]) == trace.tokens.begin() + next) stops.try_emplace({size, place}, next);
     int inside = 0;
     for (const auto &[where, index] : stops)
     {
