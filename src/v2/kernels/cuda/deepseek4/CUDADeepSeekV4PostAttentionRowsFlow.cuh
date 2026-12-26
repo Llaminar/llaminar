@@ -58,15 +58,15 @@ namespace
         __device__ __forceinline__ HalfTileRing &halfTiles(Slab &s) { return *reinterpret_cast<HalfTileRing *>(&s.ring); }
         /** @return First packet of batch @p batch for warp @p warp. Batches 0 and 1 fill the partials 0 to 7, batches 2 and 3 the others. */
         __device__ __forceinline__ unsigned firstPacket(unsigned batch, unsigned warp) { return (warp + (batch >> 1) * 8u) * 8u + (batch & 1u) * 4u; }
-        /** @brief Request one batch as one group. @param first First column of the tile. */
+        /** @brief Request one batch as one group. Every warp copies all that it reads, so it needs no other one to go on. @param first First column of the tile. */
         __device__ __forceinline__ void requestBatch(const Pointers &matrix, unsigned first, unsigned batch, HalfTileRing &to)
         {
             const Plane w = plane(matrix);
-            const unsigned t = threadIdx.x, slot = batch & 1u;
-            const auto *payload = w.payload + firstPacket(batch, t >> 5) * kMiddlePitch + first + (t & 31u);
+            const unsigned t = threadIdx.x, slot = batch & 1u, warp = t >> 5, lane = t & 31u;
+            const auto *payload = w.payload + firstPacket(batch, warp) * kMiddlePitch + first + lane;
 #pragma unroll
             for (unsigned j = 0; j < 4; ++j) held_columns::copy16(&to.payload[slot][j][t], payload + j * kMiddlePitch);
-            if (t < 64u) held_columns::copy16(to.exponent[slot][t >> 1] + (t & 1u) * 16u, w.exponent + (firstPacket(batch, t >> 3) + (t >> 1 & 3u)) * kMiddlePitch + first + (t & 1u) * 16u);
+            if (lane < 8u) held_columns::copy16(to.exponent[slot][warp * 4u + (lane >> 1)] + (lane & 1u) * 16u, w.exponent + (firstPacket(batch, warp) + (lane >> 1)) * kMiddlePitch + first + (lane & 1u) * 16u);
             held_columns::closeGroup();
         }
         /** @return @p sum plus the four packets of this thread, in ascending order. */
@@ -77,6 +77,16 @@ namespace
             for (unsigned j = 0; j < 4; ++j)
                 sum = __fadd_rn(sum, contribution(ring.row[side].input[k + j], ring.row[side].scale[k + j], ring.payload[slot][j][t], ring.exponent[slot][warp * 4u + j][t & 31u]));
             return sum;
+        }
+        /** @brief holdDownFrom(), but every warp copies what downPartial() reads in it. */
+        __device__ __forceinline__ void holdDownOfWarp(const Pointers &matrix, unsigned stripe, Slab::Route &to)
+        {
+            const Plane w = plane(matrix);
+            const unsigned t = threadIdx.x, c = t & 15u, row = 4u * (t >> 5) + (t & 31u);
+#pragma unroll
+            for (unsigned k = 2u * (t >> 4), i = 0; i < 2; ++i) held_columns::copy16(&to.payload[k + i][c], w.payload + std::size_t(k + i) * 4096u + stripe * 16u + c);
+            if ((t & 31u) < 4u) held_columns::copy16(to.exponent[row], w.exponent + std::size_t(row) * 4096u + stripe * 16u);
+            held_columns::closeGroup();
         }
         /** @brief The activations of one row for routed Down. */
         struct Activations
@@ -286,7 +296,7 @@ const auto request = [&](unsigned row) {
                                 next = Rows::kWorkers + atomicAdd(flow::Phase{banks[0].signals, parked(s, 1)}.counter(Dealt), 1u);
                             }
                             held_columns::awaitAllBut<1>();
-                            __syncthreads(); // The exponents were copied by other threads.
+                            __syncwarp(); // The exponents were copied by other threads of this warp.
                             sum = addBatch(halfTiles(s), side(0u), batch, sum);
                             if (batch & 1u)
                             {
@@ -294,12 +304,16 @@ const auto request = [&](unsigned row) {
                                 sum = 0.f;
                             }
                             if (!batch && !threadIdx.x) rs.row = next;
-                            __syncthreads(); // Now the slot is free, and everybody sees the next job.
+                            // Now the slot is free: nobody else reads this warp's part of it. Barriers of the block took more time than the products, so there is only one, with
+                            // which everybody sees the next job. prepare() ends with another one if that job exists, so its matrix is known before batch 2 requests it.
+                            if (batch == 1u) __syncthreads();
+                            else __syncwarp();
                             request(batch >> 1, batch ^ 2u);
                             if (batch == 1u) prepare(1u);
                         }
                     }
-                    float own = 0.f; // All partials are complete since the last barrier.
+                    __syncthreads(); // All partials are complete.
+                    float own = 0.f;
                     if (t < 32u)
 #pragma unroll
                         for (int part = 0; part < 16; ++part) own = ::moe_accumulate_rn(own, halfTiles(s).part[part][t]);
@@ -354,7 +368,7 @@ const auto request = [&](unsigned row) {
                 const auto side = [&](unsigned ahead) { return parkedWord(rs.side) ^ ahead; };
                 const auto exists = [&](unsigned ahead) { return job(ahead) < rows * Rows::kDownJobsPerRow; };
                 const auto hold = [&](unsigned ahead, unsigned r) {
-                    if (exists(ahead)) holdDownFrom(downRows(s).routed[Rows::downRow(job(ahead))][r], Rows::downColumn(job(ahead)) / 16u, s.ring[r]);
+                    if (exists(ahead)) holdDownOfWarp(downRows(s).routed[Rows::downRow(job(ahead))][r], Rows::downColumn(job(ahead)) / 16u, s.ring[r]);
                     else held_columns::closeGroup(); // Nothing left to load. The number of groups stays the same.
                 };
                 const auto deal = [&] { return atomicAdd(flow::Phase{banks[0].signals, parked(s, 1)}.counter(DownDealt), 1u); };
@@ -395,15 +409,16 @@ const auto request = [&](unsigned row) {
                         {
                             held_columns::awaitAllBut<kRoutes - 2u>(); // Six matrices are on their way, the oldest two are next.
                             if (!r && t < 16u) rs.sharedOut[t] = shared;
-                            __syncthreads();
+                            __syncwarp(); // As in Gate/Up: slots and partials of the warps are disjoint.
                             downPartial(activationsOf(s, side(0u)), r, s.ring[r], s.down.part[r]);
                             downPartial(activationsOf(s, side(0u)), r + 1u, s.ring[r + 1u], s.down.part[r + 1u]);
-                            __syncthreads();
+                            __syncwarp();
                             hold(1u, r);
                             hold(1u, r + 1u);
                             if (!r && turns()) storeRouted(next, activationsOf(s, side(1u)));
                         }
                     }
+                    __syncthreads(); // foldRoutes() reads the partials of all warps.
                     const float routed = foldRoutes(s.down, downRows(s).order[Rows::downRow(job(0u))]);
                     const auto &a = table[Rows::downRow(job(0u))];
                     const unsigned epoch = pa::openDecodeFFNSum(a.experts.ffnSum, Rows::downColumn(job(0u)));
