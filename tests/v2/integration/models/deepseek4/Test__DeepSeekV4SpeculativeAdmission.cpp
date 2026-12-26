@@ -137,7 +137,7 @@ TEST(DeepSeekV4SpeculativeAdmission, PublishedPairFitsBothTensorParallelPlacemen
                     .native_graph_objects = NativeGraphObjectGeometryRecordedAccess::uniform()});
         };
         const auto ordinary = admit(false);
-        if (!kSizesCUDAPrograms || !backends.cuda || !capabilities.drafter_cuda_tensor_parallel || (ranks == 2 && !capabilities.drafter_cuda_cpu_experts))
+        if (!kSizesCUDAPrograms || !backends.cuda || capabilities.drafter_cuda_tensor_parallel_members != 2 || (ranks == 2 && !capabilities.drafter_cuda_cpu_experts))
         {
             EXPECT_THROW((void)admit(true), std::invalid_argument);
             continue;

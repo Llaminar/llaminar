@@ -766,7 +766,8 @@ TEST(DeepSeekV4SpeculationPlanning, ResolvesEmbeddedAndExternalDraftersOnce)
             const auto &backends = method == DrafterMethod::DSparkBlock ? capabilities.dspark : capabilities.nextn;
             const auto backend = device.starts_with("cpu") ? DeviceType::CPU : DeviceType::CUDA;
             // The CUDA context append reads Q8_0 and BF16 projections; any other drafter is reported, not started.
-            const bool admitted = backends.admits(backend) && (backend == DeviceType::CPU || metadata.drafterPair()->cudaContext);
+            const bool admitted = backends.admits(backend) &&
+                (backend == DeviceType::CPU || (metadata.drafterPair()->cudaContext && capabilities.drafter_cuda_single_device));
             // The default depth is adaptive, and that needs a measured cost curve of the placement. One CUDA device has none.
             const bool adaptive = admitted && deepseek4::hasSpeculativeTransactionPrice(
                 method, backend == DeviceType::CPU ? deepseek4::SpeculativeCostCurve::CPU : deepseek4::SpeculativeCostCurve::None);
@@ -872,7 +873,7 @@ TEST(DeepSeekV4SpeculationPlanning, ResolvesTensorParallelPlacementsOnEveryRank)
             auto demanded = fixed;
             demanded.push_back("--mtp");
             const auto &backends = method == DrafterMethod::DSparkBlock ? capabilities.dspark : capabilities.nextn;
-            const bool admitted = metadata.drafterPair()->cudaContext && backends.cuda && capabilities.drafter_cuda_tensor_parallel &&
+            const bool admitted = metadata.drafterPair()->cudaContext && backends.cuda && capabilities.drafter_cuda_tensor_parallel_members == 2 &&
                 (ranks == 1 || capabilities.drafter_cuda_cpu_experts);
             for (int rank = 0; rank < ranks; ++rank)
             {
@@ -945,6 +946,52 @@ TEST(DeepSeekV4SpeculationPlanning, ResolvesTensorParallelPlacementsOnEveryRank)
     }
 }
 
+/** @test CUDA placements without a qualified run are refused, and the reason names the placement and what is supported instead. */
+TEST(DeepSeekV4SpeculationPlanning, NamesTheCUDAPlacementsThatAreNotQualified)
+{
+    const PairFiles pair;
+    const auto capabilities = modelCapabilitiesOf(kDeepSeekV4Architecture);
+    if (!capabilities.dspark.cuda || !capabilities.nextn.cuda) GTEST_FAIL() << "both methods run on CUDA";
+    const auto leader = dsparkPlanningInventory(3).ranks.front();
+    const auto quantize = [](GGUFModel &packed) {
+        for (auto &tensor : packed.tensors)
+            if (tensor.name.starts_with("drafter.") && (tensor.name.ends_with("attn_kv.weight") || tensor.name.ends_with("fc.weight") ||
+                    tensor.name.ends_with("eh_proj.weight")))
+            {
+                const auto cells = std::accumulate(tensor.dimensions.begin(), tensor.dimensions.end(), uint64_t{1}, std::multiplies<>{});
+                tensor.type = GGUFTensorType::Q8_0;
+                tensor.size_bytes = cells / tensor.getBlockSize() * tensor.getTypeSize();
+            }
+    };
+    for (const auto method : {DrafterMethod::DSparkBlock, DrafterMethod::LearnedNextN})
+    {
+        SCOPED_TRACE(drafterMethodName(method));
+        const auto path = pair.pack(method, quantize, {.heads = 8, .groups = 4, .o_rank = 32, .expert_intermediate = 384});
+        const auto metadata = readPlanningModelMetadata(path, std::nullopt, PlanningPairPublication::IncludeDrafterCapability);
+        ASSERT_TRUE(metadata.drafterPair() && metadata.drafterPair()->cudaContext);
+        const auto reason = [&](std::vector<std::string> placement) {
+            std::vector<std::string> arguments{"llaminar2", "--model", path, "--context-length", "256", "--no-prefix-cache",
+                "--mtp-depth-policy", "fixed", "--mtp-draft-tokens", "3"};
+            arguments.insert(arguments.end(), placement.begin(), placement.end());
+            std::vector<char *> argv;
+            for (auto &argument : arguments) argv.push_back(argument.data());
+            return ResolvedRankOrchestration::speculationUnsupported(
+                OrchestrationConfigParser{}.parseArgs(static_cast<int>(argv.size()), argv.data()), metadata, 1, leader).value_or("");
+        };
+        const auto domain = [](const std::string &cards) {
+            return std::vector<std::string>{"--moe-continuation-dense-policy", "tensor-parallel", "--expert-tier",
+                "main=" + cards + ";priority=0;scope=rank_local;backend=nccl;expert_compute=tensor-sharded"};
+        };
+        EXPECT_EQ(reason(domain("cuda:0,cuda:1")), "");
+        const auto three = reason(domain("cuda:0,cuda:1,cuda:2"));
+        EXPECT_NE(three.find("not been qualified on 3 cards"), std::string::npos) << three;
+        EXPECT_NE(three.find("two CUDA cards"), std::string::npos) << three;
+        const auto one = ResolvedRankOrchestration::speculationUnsupported(
+            embeddedPlanningConfig(path, "cuda:1", {"--mtp-depth-policy", "fixed", "--mtp-draft-tokens", "3"}), metadata, 1, leader).value_or("");
+        EXPECT_EQ(one.find("not been qualified on one card") == std::string::npos, capabilities.drafter_cuda_single_device) << one;
+    }
+}
+
 /** @test An external drafter is always a requirement, and `--no-mtp` still wins over it. */
 TEST(DeepSeekV4SpeculationPlanning, ExternalDrafterIsRequiredUnlessDisabled)
 {
@@ -955,9 +1002,10 @@ TEST(DeepSeekV4SpeculationPlanning, ExternalDrafterIsRequiredUnlessDisabled)
     EXPECT_EQ(metadata.drafterPair()->origin, DrafterOrigin::External);
     const auto cluster = dsparkPlanningInventory(2);
     ExecutionPlanBuilder builder;
-    const auto support = modelCapabilitiesOf(kDeepSeekV4Architecture).dspark;
+    const auto capabilities = modelCapabilitiesOf(kDeepSeekV4Architecture);
+    const auto support = capabilities.dspark;
     // CUDA appends its context from Q8_0 and BF16 projections only, so another drafter is an error even on an admitted placement.
-    const bool cuda = support.cuda && metadata.drafterPair()->cudaContext;
+    const bool cuda = support.cuda && capabilities.drafter_cuda_single_device && metadata.drafterPair()->cudaContext;
     for (const auto &[device, admitted] : {std::pair{std::string("cpu:0"), support.cpu}, {std::string("cuda:1"), cuda}})
     {
         SCOPED_TRACE(device);

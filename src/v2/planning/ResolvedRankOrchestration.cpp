@@ -39,6 +39,7 @@
 #include <numeric>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 
 namespace llaminar2
 {
@@ -542,12 +543,21 @@ namespace llaminar2
         const auto placement = deepseek4::speculativePlacement(config, worldSize);
         const bool mixed = placement == deepseek4::SpeculativePlacement::CUDATensorParallelWithCPUExperts;
         const bool sharded = mixed || placement == deepseek4::SpeculativePlacement::LocalCUDATensorParallel;
-        if (placement == deepseek4::SpeculativePlacement::Unsupported || (sharded && !capabilities.drafter_cuda_tensor_parallel) ||
-            (mixed && !capabilities.drafter_cuda_cpu_experts))
-            return "it requires one explicit device or CPU NUMA node without TP, PP or ExpertOverlay";
+        const std::string supported = "it runs on one CPU NUMA node, or on two CUDA cards of one rank that share every layer, with or without one CPU expert shard per card; ";
+        if (placement == deepseek4::SpeculativePlacement::Unsupported) return supported + "this placement is none of these";
         const auto backend = sharded ? DeviceType::CUDA : config.device_for_this_rank->device_type;
         const auto &admitted = pair.method == DrafterMethod::DSparkBlock ? capabilities.dspark : capabilities.nextn;
         if (!admitted.admits(backend)) return std::string(capabilities.drafter_message);
+        if (sharded)
+        {
+            const auto &plan = *config.moe_routed_expert_plan;
+            const auto cards = std::ranges::find(plan.domains, plan.continuation_domain, &RoutedExpertDomain::name)->participants.size();
+            if (std::cmp_not_equal(cards, capabilities.drafter_cuda_tensor_parallel_members))
+                return supported + "it has not been qualified on " + std::to_string(cards) + " cards";
+            if (mixed && !capabilities.drafter_cuda_cpu_experts) return supported + "CPU expert shards have not been qualified";
+        }
+        else if (backend == DeviceType::CUDA && !capabilities.drafter_cuda_single_device)
+            return supported + "it has not been qualified on one card";
         if (backend == DeviceType::CUDA && !pair.cudaContext)
             return "its dense matrices must be Q8_0 or BF16 on CUDA; export the drafter with --dense q8_0 or without --dense";
         if (backend == DeviceType::CUDA && !config.use_mmap) return "CUDA loads it from the mapped model file; remove --no-mmap";

@@ -19,13 +19,15 @@ The published `UD-Q8_K_XL` GGUF of Vision-Exp contains the target only. Export a
 | Placement | DSpark | NextN |
 |---|---|---|
 | One CPU participant | Admitted | Admitted |
-| One CUDA participant | Implemented, not admitted: tiny models pass on one H100 | Implemented, not admitted: tiny models pass on one H100 |
-| One local CUDA tensor-parallel domain | Implemented, not admitted until qualified: text equals ordinary decode, [1.9x as fast on code, 1.56x on other text](DEEPSEEK_V4_SPECULATIVE_EVIDENCE.md#gpu-runs-december-26); pictures need the BF16 drafter | Implemented, not admitted until qualified: text equals ordinary decode, [1.70x as fast on code, 1.55x on other text](DEEPSEEK_V4_SPECULATIVE_EVIDENCE.md#gpu-runs-december-26) |
-| That domain with one CPU expert shard per GPU (2 CUDA + 2 CPU) | Implemented, not admitted: [text requests equal ordinary decode](DEEPSEEK_V4_SPECULATIVE_EVIDENCE.md#gpu-runs-december-26); no speed measured, no prefix cache or pictures | Implemented, not admitted: same |
+| One CUDA card | Refused: only tiny models have passed | Refused: only tiny models have passed |
+| Two CUDA cards of one rank that share every layer | Admitted: text, committed state and logits equal ordinary decode, [1.90x as fast on code, 1.56x on other text](DEEPSEEK_V4_SPECULATIVE_EVIDENCE.md#gpu-runs-december-26); pictures need the BF16 drafter | Admitted: same equality, [1.70x as fast on code, 1.55x on other text](DEEPSEEK_V4_SPECULATIVE_EVIDENCE.md#gpu-runs-december-26) |
+| Those two cards with one CPU expert shard each (2 CUDA + 2 CPU) | Admitted with a fixed depth: [text requests equal ordinary decode](DEEPSEEK_V4_SPECULATIVE_EVIDENCE.md#gpu-runs-december-26); no speed measured, no pictures | Admitted with a fixed depth: same |
+| Three or more CUDA cards | Refused: never run | Refused: never run |
 | Other ExpertOverlay placements, such as one GPU with CPU experts | Not implemented | Not implemented |
 | ROCm, pipeline parallelism, more than one request | Not implemented | Not implemented |
 
-An embedded drafter is used automatically where its method is admitted. Elsewhere the target runs without it and
+An embedded drafter is used automatically where its method is admitted and the automatic depth has a measured cost: on the
+CPU, and on two Hopper cards with a BF16 drafter. Other admitted placements need `--mtp-depth-policy fixed`. Where the drafter is not used, the target runs without it and
 one warning says why. `--mtp`, `--mtp-model FILE` or an enabled configuration makes the same reason a startup
 error. `--no-mtp` turns speculation off and loads no drafter weight.
 

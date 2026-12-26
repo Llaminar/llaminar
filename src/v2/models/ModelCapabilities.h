@@ -138,8 +138,13 @@ struct ModelCapabilities
     ModelBackendSupport dspark{false, false, false};
     /** @brief Continuation backends on which a V4 learned NextN drafter is admitted. */
     ModelBackendSupport nextn{false, false, false};
-    /** @brief Whether an admitted CUDA drafter may also run on one local dense tensor-parallel domain. */
-    bool drafter_cuda_tensor_parallel = false;
+    /** @brief Whether an admitted CUDA drafter may run on one whole card. */
+    bool drafter_cuda_single_device = false;
+    /**
+     * @brief Cards of the one local dense tensor-parallel domain on which an admitted CUDA drafter may run; 0 for none.
+     * @details This records which widths have been qualified on hardware. The graphs themselves derive their width from the topology.
+     */
+    int drafter_cuda_tensor_parallel_members = 0;
     /** @brief Whether that domain may also use CPU expert shards on the same host. */
     bool drafter_cuda_cpu_experts = false;
     /** @brief Admission diagnostic for a drafter on a backend that does not admit its method. */
@@ -205,8 +210,11 @@ constexpr ModelCapabilities modelCapabilitiesOf(std::string_view architecture) n
         // The two methods are admitted separately. A backend enters one of these
         // records only with its own proposal graph, grouped target verification
         // and accepted-state publication qualified on that backend.
-        caps.dspark = {.cpu = true, .cuda = false, .rocm = false};
-        caps.nextn = {.cpu = true, .cuda = false, .rocm = false};
+        caps.dspark = {.cpu = true, .cuda = true, .rocm = false};
+        caps.nextn = {.cpu = true, .cuda = true, .rocm = false};
+        // Published weights passed on two cards, and on two cards with one CPU expert shard each. One card passed with tiny models only.
+        caps.drafter_cuda_tensor_parallel_members = 2;
+        caps.drafter_cuda_cpu_experts = true;
         caps.drafter_message = "DeepSeek V4: this drafter method is not admitted on the continuation backend";
         // The vision tower has CPU and CUDA implementations only; image
         // support is flipped separately from `compute.rocm`.
