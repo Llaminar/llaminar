@@ -1228,6 +1228,7 @@ if(HAVE_CUDA)
             integration/kernels/deepseek4/DeepSeekV4PreHCWriteMixReplay.cu
             integration/kernels/deepseek4/DeepSeekV4PrefillRowFinishReplay.cu
             integration/kernels/deepseek4/DeepSeekV4SelectorKeyImageReplay.cu
+            integration/kernels/deepseek4/DeepSeekV4StandaloneFusedWoReplay.cu
             integration/kernels/deepseek4/DeepSeekV4StandaloneIngressReplay.cu)
         set_target_properties(v2_test_deepseek4_hopper_replay PROPERTIES
             CUDA_SEPARABLE_COMPILATION OFF CUDA_RESOLVE_DEVICE_SYMBOLS OFF
@@ -1239,6 +1240,9 @@ if(HAVE_CUDA)
         target_compile_options(v2_test_deepseek4_hopper_replay PRIVATE
             "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>")
         target_compile_definitions(v2_test_deepseek4_hopper_replay PRIVATE LLAMINAR_CUDA_DSV4_HOPPER_SPLIT=1)
+        # The reader with its fused Wo exists only with the decoded KV bank, whose macro selects its arithmetic.
+        set_source_files_properties(integration/kernels/deepseek4/DeepSeekV4StandaloneFusedWoReplay.cu
+            PROPERTIES COMPILE_DEFINITIONS "LLAMINAR_CUDA_DSV4_DECODED_SPARSE_RN_BF16=1")
         target_link_libraries(v2_test_deepseek4_hopper_replay PRIVATE CUDA::cudart)
         target_sources(v2_test_deepseek4_cuda_kernels PRIVATE $<TARGET_OBJECTS:v2_test_deepseek4_hopper_replay>)
         # The general ingress calls the resident leaves: close its device link at 90a, like the production member.

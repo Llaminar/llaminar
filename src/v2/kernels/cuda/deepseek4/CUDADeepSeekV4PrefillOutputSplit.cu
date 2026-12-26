@@ -26,17 +26,6 @@
 #include <stdexcept>
 #include <string>
 
-#define DSV4_BACKEND_NAMESPACE cuda_detail
-#define DSV4_SHFL_XOR(v, s) __shfl_xor_sync(0xffffffffu, v, s)
-namespace llaminar2::deepseek4::cuda_detail
-{
-#include "kernels/deepseek4/DeepSeekV4SparseAttentionDevice.inc"
-#include "CUDADeepSeekV4TransposedSparse.inc"
-}
-#undef DSV4_SHFL_XOR
-#undef DSV4_BACKEND_NAMESPACE
-#include "CUDADeepSeekV4FusedWo.inc"
-
 namespace llaminar2::deepseek4::cuda::split_output
 {
 namespace

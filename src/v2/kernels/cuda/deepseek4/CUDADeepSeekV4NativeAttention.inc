@@ -579,20 +579,20 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
                 b.indexerArithmetic == IndexerArithmetic::HopperDirectQuery);
     const bool nativeWindow = nativeWo && !a.ratio && a.access == CompressedAccess::None;
     const bool transposedWindow = p.joined && transposed && predecode && !a.ratio && a.access == CompressedAccess::None && !a.pool;
-    if ((transposed && (p.joined ? !packedSum : a.access == CompressedAccess::All)) ||
+    if ((transposed && !packedSum) ||
         (p.joined && !original && !joinedHCA && !joinedCSA && !transposedWindow && (!(fusedWindow || nativeWindow) || a.pool || !supportedHead)))
         throw std::invalid_argument("DeepSeek-V4 joined ingress requires matching trunk, query and sparse reader roles");
     if (b.exchange.has_value() != (a.stripeDegree != 0) || b.exchange.has_value() != (a.rankMajor != nullptr) ||
         (b.exchange && !joinedCSA))
         throw std::invalid_argument("DeepSeek-V4 peer prefix requires an explicitly striped joined CSA reader");
     p.exchange = b.exchange;
-    if (b.fusedWo && (b.phase != NativeAttentionPhase::CountedTensorParallelPrefill || (!predecode && !fusedWindow)))
-        throw std::invalid_argument("DeepSeek-V4 fused Wo requires the original counted TP window or decoded sparse owner");
+    if (b.fusedWo && (!p.joined || b.phase != NativeAttentionPhase::CountedTensorParallelPrefill || (!predecode && !fusedWindow)))
+        throw std::invalid_argument("DeepSeek-V4 fused Wo requires the joined counted TP window or decoded sparse owner");
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT) && defined(LLAMINAR_CUDA_DSV4_DECODED_SPARSE_RN_BF16)
     if (const auto &f = b.fusedWo)
     {
         const auto &out = f->projection;
-        if ((p.joined && out.bf16Sum != packedSum) ||
+        if (out.bf16Sum != packedSum ||
             out.rows.captureIdentity() != identity || out.raw.positions != raw.positions ||
             out.raw.ring != raw.ring || out.raw.kv != raw.kv || out.raw.window != raw.window ||
             out.stripe.input != a.output || f->stripeActivation != reinterpret_cast<std::uint16_t *>(a.output) ||
@@ -637,18 +637,9 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
                 // sparse retirement; neither may overlap the live Wo-a stripe.
                 f->stripeLayout.requireDisjoint(f->stripeActivation, d.operandImage, layout.bytes());
                 if (transposed) p.rows.groups = 1u; // One CTA owns all heads of a live query.
-                if (p.joined)
-                {
-                    entry = general ? pre_attention::prepareGeneralJoined(a.access, *p.joined) :
-                        pre_attention::prepareJoined(a.access, b.sparseImage, family);
-                    shared = joinedBytes;
-                }
-                else
-                {
-                    entry = split_output::prepareFusedWoEntry(transposed ? split_output::FusedWoMember::Transposed
-                                                                       : split_output::FusedWoMember::Decoded);
-                    shared = split_output::kFusedWoDynamicShared;
-                }
+                entry = general ? pre_attention::prepareGeneralJoined(a.access, *p.joined) :
+                    pre_attention::prepareJoined(a.access, b.sparseImage, family);
+                shared = joinedBytes;
 #else
                 throw std::invalid_argument("DeepSeek-V4 fused Wo kernel is absent from the compiled member");
 #endif
@@ -682,12 +673,10 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
             const auto &f = *b.fusedWo;
             const auto &out = f.projection;
             const auto *entry = general ? pre_attention::prepareGeneralJoined(a.access, *p.joined) :
-                p.joined ? pre_attention::prepareJoined(a.access, b.sparseImage, family)
-                                         : split_output::prepareFusedWoEntry(split_output::FusedWoMember::Window);
-            p.countedSparse.emplace(Native::prepare(device, entry, backend::kThreads,
-                p.joined ? joinedBytes : split_output::kFusedWoDynamicShared,
+                pre_attention::prepareJoined(a.access, b.sparseImage, family);
+            p.countedSparse.emplace(Native::prepare(device, entry, backend::kThreads, joinedBytes,
                 generation, NativeResidentLaunchPolicy::Cooperative, reserve));
-            if (p.joined && p.countedSparse->resources().blocks_per_processor < minimumBlocks)
+            if (p.countedSparse->resources().blocks_per_processor < minimumBlocks)
                 throw std::invalid_argument("DeepSeek-V4 joined window fell below its required loaded residency");
             p.rows.windowResident = p.countedSparse->maximumGrid();
             p.fusedWo.emplace(Impl::FusedWo{{a,{.window={}},out,f.stripeLayout,f.stripeActivation,p.rows.windowResident},
@@ -944,10 +933,7 @@ void NativeAttentionProgram::record(void *stream, std::uint64_t generation) cons
     auto attention = impl_->attention;
     auto predecoded = impl_->predecoded;
     auto raw = impl_->raw;
-    auto fused = impl_->fusedWo;
-    void *attentionArgs[]{fused ? static_cast<void *>(&fused->arguments) :
-        predecoded ? static_cast<void *>(&*predecoded) : static_cast<void *>(&attention),
-        fused ? static_cast<void *>(&fused->maps) : nullptr}, *rawArgs[]{&raw};
+    void *attentionArgs[]{predecoded ? static_cast<void *>(&*predecoded) : static_cast<void *>(&attention)}, *rawArgs[]{&raw};
     const auto work = [](void *function, void **arguments, unsigned shared = 0u,
         CUDACapturedKernelGrid grid = CUDACapturedKernelGrid::Ordinary, unsigned threads = backend::kThreads) {
         return CUDACapturedKernelWork{{.func = function, .gridDim = dim3(1), .blockDim = dim3(threads),
@@ -992,7 +978,7 @@ void NativeAttentionProgram::record(void *stream, std::uint64_t generation) cons
     }
     const auto sparse = work(const_cast<void *>(impl_->countedSparse->function()), attentionArgs,
         static_cast<unsigned>(impl_->countedSparse->dynamicSharedBytes()),
-        (fused || predecoded) ? CUDACapturedKernelGrid::Cooperative : CUDACapturedKernelGrid::Ordinary,
+        predecoded ? CUDACapturedKernelGrid::Cooperative : CUDACapturedKernelGrid::Ordinary,
         impl_->countedSparse->threads());
     const auto window = work(reinterpret_cast<void *>(prefillSurvivingRawRowsKernel), rawArgs);
     if (impl_->phase == NativeAttentionPhase::CountedPrefillProjectionOwnsRaw ||

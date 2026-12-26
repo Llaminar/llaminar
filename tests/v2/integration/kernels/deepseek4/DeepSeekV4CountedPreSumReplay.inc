@@ -397,7 +397,7 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay
     EXPECT_THROW(grid.record(Role::Ingress, stream_, generation), std::logic_error);
     EXPECT_THROW(grid.record(Role::Attention, stream_, generation + 1), std::invalid_argument);
     EXPECT_THROW(native.record(stream_, generation), std::logic_error);
-    ll::CUDAGraphCapture joined(stream_, ordinal), separate(stream_, ordinal);
+    ll::CUDAGraphCapture joined(stream_, ordinal), separate(stream_, ordinal), separatePost(stream_, ordinal);
     const bool fullReference = csa || fp32Sum || (hasPool && !transposed);
     if (fullReference)
     {
@@ -405,8 +405,12 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay
         // never the joined transposed IMMA or two-warpgroup score body.
         original.joinedIngress.reset();
         original.originalWo = nullptr;
-        if (fp32Sum) original.fusedWo.reset();
-        const auto split = backend::NativeAttentionProgram::prepare(device, original, generation, reserve);
+        original.fusedWo.reset();
+        // With a packed sum the sparse reader and Wo run below as a launch of their own. Of this
+        // program only the shortlist counts then: its FP32 attention output is overwritten.
+        original.sparseImage = SparseQueryImage::FloatHeads;
+        std::optional<backend::NativeAttentionProgram> split;
+        if (fp32Sum || csa) split = backend::NativeAttentionProgram::prepare(device, original, generation, reserve);
         auto prior = ingress;
         if (exact)
         {
@@ -422,10 +426,18 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay
                 PrefillWoPlacement::LocalTensorParallel, generation, reserve);
         ASSERT_TRUE(separate.beginCapture());
         backend::test::StandaloneIngress::prepare(prior, reserve).record(stream_, generation);
-        split.record(stream_, generation);
+        if (split) split->record(stream_, generation);
         if (projection) projection->record(stream_, generation);
-        oraclePost.record(stream_, generation);
+        if (fp32Sum) oraclePost.record(stream_, generation);
         ASSERT_TRUE(separate.endCapture());
+        if (!fp32Sum)
+        {
+            ASSERT_TRUE(separatePost.beginCapture());
+            oraclePost.record(stream_, generation);
+            ASSERT_TRUE(separatePost.endCapture());
+            ASSERT_TRUE(separatePost.instantiate());
+            ASSERT_EQ(separatePost.loweredLiveLaunchSiteCount(), 1u);
+        }
         // Recording only retains definitions. No executable owns update bindings yet.
         EXPECT_EQ(separate.loweredLiveLaunchSiteCount(), 0u);
     }
@@ -436,10 +448,9 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay
         ASSERT_TRUE(separate.endCapture());
     }
     ASSERT_TRUE(separate.instantiate());
-    // The oracle has standalone ingress, attention and post plus optional
-    // selection and projection. The ingress-only oracle submits Wo directly.
-    ASSERT_EQ(separate.loweredLiveLaunchSiteCount(),
-        fullReference ? 3u + unsigned(csa) + unsigned(fp32Sum) : 1u);
+    // With an FP32 sum: ingress, optional selection, attention, projection and post.
+    // Otherwise ingress and optional selection; the reader with its Wo is submitted directly.
+    ASSERT_EQ(separate.loweredLiveLaunchSiteCount(), fp32Sum ? 4u + unsigned(csa) : 1u + 2u * unsigned(csa));
     ASSERT_TRUE(joined.beginCapture());
     grid.record(Role::Attention, stream_, generation);
     grid.record(Role::Post, stream_, generation);
@@ -463,11 +474,13 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay
         ASSERT_TRUE(reduction->instantiate());
     }
     // The standalone reader has its own slab and live sparse grid. No production row replay.
-    const auto *entry = fullReference ? nullptr : wo::prepareFusedWoEntry(
-        transposed ? wo::FusedWoMember::Transposed : wo::FusedWoMember::Window);
+    const bool decodedReader = binding.decoded.has_value();
+    const auto *entry = fp32Sum ? nullptr : wo::standaloneFusedWoEntry(transposed ? wo::FusedWoMember::Transposed :
+        decodedReader ? wo::FusedWoMember::Decoded : wo::FusedWoMember::Window);
     const unsigned resident = 2u * (hardware.multiProcessorCount - reserve.reserved_processors);
+    const unsigned headTiles = transposed ? 1u : unsigned(heads + kDeepSeekV4SparseAttentionHeadTile - 1) / kDeepSeekV4SparseAttentionHeadTile;
     using Scratch = wo::FusedWoArguments::SparseScratch;
-    wo::FusedWoArguments args{binding.attention, transposed ? Scratch{.decoded = *binding.decoded} : Scratch{.window = {}}, cut->projection,
+    wo::FusedWoArguments args{original.attention, decodedReader ? Scratch{.decoded = *binding.decoded} : Scratch{.window = {}}, cut->projection,
         cut->stripeLayout, cut->stripeActivation, resident};
     auto maps = wo::bindFusedDescriptors(cut->projection, cut->stripeActivation,
         transposed ? binding.decoded->operandImage : nullptr, transposed ? binding.decoded->layout.totalRows() : 0u);
@@ -542,9 +555,11 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay
             if (!pass)
             {
                 ASSERT_TRUE(separate.launch());
-                const auto blocks = transposed ? prefillDecodedKVGrid(prefillDecodedKVWork(first, count, hasPool ? ratio : 0, window), 1, 8, resident)
-                                        : std::min(resident, count * (heads / kDeepSeekV4SparseAttentionHeadTile));
-                if (!fullReference && blocks) CUDA_OK(cudaLaunchCooperativeKernel(entry, dim3(blocks), dim3(256), params, wo::kFusedWoDynamicShared, stream_));
+                const auto blocks = decodedReader
+                    ? prefillDecodedKVGrid(prefillDecodedKVWork(first, count, hasPool ? ratio : 0, window), headTiles, 8, resident)
+                    : std::min(resident, count * headTiles);
+                if (!fp32Sum && blocks) CUDA_OK(cudaLaunchCooperativeKernel(entry, dim3(blocks), dim3(256), params, wo::kFusedWoDynamicShared, stream_));
+                if (fullReference && !fp32Sum) ASSERT_TRUE(separatePost.launch());
             }
             else if (peer_)
             {
