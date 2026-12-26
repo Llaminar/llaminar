@@ -28,7 +28,10 @@ IMAGE_LIMITS = (1, 3, 64)
 IMAGE_QUESTION = "Which one colour fills most of this picture? Answer with that word first, then describe the picture in two sentences."
 GREEDY = {"temperature": 0}
 SAMPLED = {"temperature": 0.8, "top_k": 4, "top_p": 0.94, "seed": 42}
-PENALIZED = {"temperature": 0, "presence_penalty": 0.6, "frequency_penalty": 0.3, "repetition_penalty": 1.1}
+PENALTIES = {"presence_penalty": 0.6, "frequency_penalty": 0.3, "repetition_penalty": 1.1}
+# The tiny target never repeats a token, so penalties leave its text alone; a reward for repetition changes it. The tiny drafters do not
+# follow these prompts, so only published weights test the counts after accepted proposals.
+PENALIZED = ({"temperature": 0, **PENALTIES}, {"temperature": 0, "presence_penalty": -2, "frequency_penalty": 0.5})
 DEFAULT_LAW = {"seed": 42}  # No sampling fields: the model's own law, temperature 1 without top-k.
 COMMAND_SECONDS = 1800
 FIXED = ["--mtp-depth-policy", "fixed", "--mtp-draft-tokens"]
@@ -195,9 +198,9 @@ def run(binary: Path, model: list, automatic: bool) -> None:
     """Record ordinary decoding once, then hold every speculative configuration to it."""
     with serve(binary, [*model, "--no-mtp"]) as server:
         control = {(p, n): server.complete(p, n, GREEDY) for p in PROMPTS for n in LIMITS}
-        penalized = {p: server.complete(p, LIMITS[-1], PENALIZED) for p in PROMPTS}
+        penalized = {(p, i): server.complete(p, LIMITS[-1], law) for p in PROMPTS for i, law in enumerate(PENALIZED)}
         expect("ordinary decoding must not verify or draft", server.work(), (0, 0))
-    if all(penalized[p] == control[p, LIMITS[-1]] for p in PROMPTS):
+    if all(answer == control[p, LIMITS[-1]] for (p, _), answer in penalized.items()):
         raise RuntimeError("the penalties changed no control response, so they would prove nothing")
     longest = control[PROMPTS[0], LIMITS[-1]]
     text = longest["content"] or longest["reasoning"]
@@ -216,12 +219,12 @@ def run(binary: Path, model: list, automatic: bool) -> None:
                 expect(f"{name}: streamed, {limit} tokens", server.stream(prompt, limit, GREEDY), expected)
             expect(f"{name}: complete with a stop string", server.complete(PROMPTS[0], LIMITS[-1], GREEDY, stop=[stop]), stopped)
             expect(f"{name}: streamed with a stop string", server.stream(PROMPTS[0], LIMITS[-1], GREEDY, stop=[stop]), stopped)
-            for prompt, expected in penalized.items():
-                expect(f"{name}: penalties", server.complete(prompt, LIMITS[-1], PENALIZED), expected)
-                expect(f"{name}: penalties, streamed", server.stream(prompt, LIMITS[-1], PENALIZED), expected)
-            sampled = server.complete(PROMPTS[1], LIMITS[-1], {**SAMPLED, **{k: v for k, v in PENALIZED.items() if k != "temperature"}})
+            for (prompt, law), expected in penalized.items():
+                expect(f"{name}: penalties", server.complete(prompt, LIMITS[-1], PENALIZED[law]), expected)
+                expect(f"{name}: penalties, streamed", server.stream(prompt, LIMITS[-1], PENALIZED[law]), expected)
+            sampled = server.complete(PROMPTS[1], LIMITS[-1], {**SAMPLED, **PENALTIES})
             expect(f"{name}: seeded request with penalties, streamed",
-                   server.stream(PROMPTS[1], LIMITS[-1], {**SAMPLED, **{k: v for k, v in PENALIZED.items() if k != "temperature"}}), sampled)
+                   server.stream(PROMPTS[1], LIMITS[-1], {**SAMPLED, **PENALTIES}), sampled)
             sampled = server.complete(PROMPTS[1], LIMITS[-1], SAMPLED)
             expect(f"{name}: seeded request, streamed", server.stream(PROMPTS[1], LIMITS[-1], SAMPLED), sampled)
             sampled = server.complete(PROMPTS[1], LIMITS[-1], DEFAULT_LAW)
