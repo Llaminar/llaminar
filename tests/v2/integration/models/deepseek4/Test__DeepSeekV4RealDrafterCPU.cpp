@@ -468,7 +468,7 @@ void verifyPublicSpeculation(bool vision)
     auto &[coldControl, prefixControl, partialControl, promptIds, prefixIds, stateControl, publishesStop, lawControl] = control;
     const bool compareState = topology.gpu && topology.ranks == 1 && !vision;
     // The context of a tiny model is shorter than the published length of this check.
-    const auto stateOutputs = [&](const Prompt &request) { return std::min(kStateOutputs, context - static_cast<int>(request.tokens.size())); };
+    const auto stateOutputs = [&](const Prompt &request) { return std::min(kStateOutputs, context - static_cast<int>(request.tokens.size()) - 1); };
     if (exchange.record) serve(false, [&](OrchestrationRunner &ordinary) {
         ASSERT_FALSE(ordinary.executionPlan().speculation);
         ordinary.setStopTokens({});
@@ -495,8 +495,9 @@ void verifyPublicSpeculation(bool vision)
         if (compareState)
         {
             ASSERT_TRUE(ordinary.purgePrefixCache()) << ordinary.lastError();
-            stateControl = traceState(ordinary, longer, greedy, 1, topology.cards, stateOutputs(longer));
-            ASSERT_EQ(stateControl.tokens.size(), stateOutputs(longer));
+            // One token more: a transaction without a rejection has committed its last token already, ordinary decode commits it with the next one.
+            stateControl = traceState(ordinary, longer, greedy, 1, topology.cards, stateOutputs(longer) + 1);
+            ASSERT_EQ(stateControl.tokens.size(), stateOutputs(longer) + 1);
             const auto &full = stateControl.tokens;
             const auto stopped = respond(ordinary, longer, greedy, stateOutputs(longer), {full[1]});
             const auto first = std::size_t(std::find(full.begin(), full.end(), full[1]) - full.begin());
