@@ -163,8 +163,8 @@ struct StateTrace
 
 /**
  * @brief Decode @p outputs tokens and hash the model-owned banks at every pause.
- * @param window Room of a publication window. A window never cuts a transaction. Room for the anchor and every proposal holds one, and a second one
- * exactly if the first had its first proposal rejected: that correction is published already and leaves its place to the next transaction.
+ * @param window Room of a publication window. A window never cuts a transaction. Room for the anchor and every proposal holds one. A second one follows
+ * only if the first began with a published correction and had its first proposal rejected: it then publishes a single token, a correction again.
  * @details The hashes cover what a later row can still read (see DeepSeekV4AuxiliaryState), not slots that a later row replaces first.
  */
 StateTrace traceState(OrchestrationRunner &runner, const Prompt &request, const SamplingParams &sampling, int window, std::size_t cards, int outputs)
