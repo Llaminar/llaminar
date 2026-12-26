@@ -45,6 +45,14 @@ public:
             seats, kContext, kMostRows};
     }
     State state{};
+    /** @brief Let every later request choose its depth by @p policy. */
+    void choosesDepth(const llaminar2::sampling_math::DeviceGenerationPolicy &policy)
+    {
+        using namespace llaminar2::sampling_math;
+        depth_ = policy;
+        policies_.assign(state.seat_count * kDeviceGenerationControlCount, 0);
+        state.depth_policies = policies_.data();
+    }
     bool recurrent = false; ///< The model has state besides its pages.
     std::uint32_t wrong_drafts = 3; ///< One of so many drafts is wrong.
     long drafted = 0, accepted = 0, rejected = 0, predictor_rows = 0;
@@ -62,6 +70,14 @@ public:
             request.max_output = r.max_output;
             request.permitted = permitted;
             request.drafts = state.most_drafts;
+            if (depth_)
+            {
+                using namespace llaminar2::sampling_math;
+                std::int32_t *policy = &policies_[seat * kDeviceGenerationControlCount];
+                std::fill_n(policy, kDeviceGenerationControlCount, 0);
+                EXPECT_TRUE(initialize_device_generation_control(static_cast<int>(r.max_output), static_cast<int>(r.max_output), *depth_, policy));
+                request.drafts = static_cast<std::uint32_t>(depth_->initial_depth);
+            }
             request.stop_count = r.stop.size();
             std::copy(r.stop.begin(), r.stop.end(), request.stop);
             EXPECT_TRUE(admit(state, seat, request));
@@ -249,6 +265,8 @@ private:
             hash = hash * 31 + static_cast<std::uint32_t>(row(entryOf(state.pages, c.seat, p / kPageRows).index(), p % kPageRows));
         return static_cast<std::int32_t>(hash % 97);
     }
+    std::optional<llaminar2::sampling_math::DeviceGenerationPolicy> depth_;
+    std::vector<std::int32_t> policies_;
     std::vector<Seat> seats_;
     std::vector<std::int32_t> tokens_;
     std::vector<FrameRecord> records_;
@@ -282,6 +300,60 @@ std::vector<Request> randomRequests(std::mt19937 &random, int count)
         all.push_back(r);
     }
     return all;
+}
+
+/** @test A policy that moves the depth of each request changes the steps, never the tokens. A server that drafts well ends deep, one that drafts badly shallow. */
+TEST(Test__ServingStepRulesReplay, ADepthPolicyMovesTheDraftsAndNotTheTokens)
+{
+    using namespace llaminar2::sampling_math;
+    DeviceGenerationPolicy policy;
+    policy.mode = DeviceGenerationPolicyMode::Dynamic;
+    policy.minimum_depth = 1; policy.initial_depth = 2; policy.maximum_depth = kMaxDrafts;
+    policy.window_size = 4; policy.minimum_samples = 2; policy.cooldown_steps = 0; policy.promote_consecutive_windows = 1;
+    ASSERT_TRUE(policy.valid());
+    for (const std::uint32_t wrong : {1u, 3u, 1000000u}) // Every draft is wrong, some are, hardly one is.
+    {
+        long changes = 0, deepest = 0, shallowest = 0;
+        for (unsigned seed = 1; seed <= 20; ++seed)
+        {
+            SCOPED_TRACE("one of " + std::to_string(wrong) + " wrong, seed " + std::to_string(seed));
+            std::mt19937 random(seed);
+            const auto requests = randomRequests(random, 8);
+            ToySession session(4, kContext / kPageRows + 14, seed);
+            session.state.most_drafts = kMaxDrafts;
+            session.recurrent = seed % 2;
+            session.wrong_drafts = wrong;
+            session.choosesDepth(policy);
+            std::map<std::uint32_t, std::size_t> running;
+            std::size_t next = 0, finished = 0;
+            for (int steps = 0; finished < requests.size(); ++steps)
+            {
+                ASSERT_LT(steps, 20000) << "no progress";
+                if (next < requests.size())
+                    if (const auto seat = session.start(next + 1, requests[next], ~0u)) running[*seat] = next++;
+                session.run();
+                ASSERT_EQ(session.state.lost_policies, 0u);
+                for (auto it = running.begin(); it != running.end();)
+                {
+                    const auto [seat, index] = *it;
+                    const Seat &s = session.state.seats[seat];
+                    ASSERT_GE(s.drafts, 1u);
+                    ASSERT_LE(s.drafts, kMaxDrafts);
+                    if (s.phase != Phase::Finished) { ++it; continue; }
+                    ASSERT_EQ(session.result(seat).output, alone(requests[index], seed % 2).output) << "request " << index;
+                    changes += s.depth_changes;
+                    deepest += s.depth_changes && s.drafts == kMaxDrafts;
+                    shallowest += s.depth_changes && s.drafts == 1u;
+                    ASSERT_TRUE(release(session.state, seat, index + 1));
+                    it = running.erase(it);
+                    ++finished;
+                }
+            }
+        }
+        EXPECT_GT(changes, 20);
+        if (wrong == 1u) { EXPECT_GT(shallowest, 20); EXPECT_EQ(deepest, 0); }
+        if (wrong == 1000000u) { EXPECT_GT(deepest, 20); EXPECT_EQ(shallowest, 0); }
+    }
 }
 
 /**

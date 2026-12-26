@@ -165,6 +165,7 @@ struct CUDAServingWindowDevice::Impl
         state.staging_rows = g.staging_pages * g.page_rows;
         state.away_pages = g.staging_pages ? g.away_pages : 0u;
         state.most_drafts = g.most_drafts;
+        if (g.most_drafts) state.depth_policies = at<std::int32_t>("depth_policies");
         if (g.buckets())
         {
             state.prefixes = {at<rules::KeptPage>("kept"), at<std::int32_t>("kept_tokens"), at<std::uint32_t>("buckets"), g.buckets(), 0u, 0u};
@@ -439,7 +440,7 @@ std::string CUDAServingWindowDevice::refuses(const ServingBatchRequest &request)
         if (token < 0 || static_cast<std::uint32_t>(token) >= impl_->g.vocabulary) return "the prompt has a token outside the vocabulary: " + std::to_string(token);
     return {};
 }
-bool CUDAServingWindowDevice::prepareSeat(int seat, const ServingBatchRequest &request, std::string &error)
+bool CUDAServingWindowDevice::prepareSeat(int seat, const ServingBatchRequest &request, std::span<const std::int32_t> depth, std::string &error)
 {
     auto &d = *impl_;
     try
@@ -457,6 +458,11 @@ bool CUDAServingWindowDevice::prepareSeat(int seat, const ServingBatchRequest &r
         d.upload(tokens, request.prompt.data(), request.prompt.size() * sizeof(std::int32_t));
         d.upload(d.at<SeatSampling>("settings") + seat, &resolved, sizeof(resolved));
         if (dry.enabled()) d.upload(d.at<serving_penalty::DrySettings>("dry") + seat, &dry, sizeof(dry));
+        if (d.g.most_drafts)
+        {
+            if (depth.size() != sampling_math::kDeviceGenerationControlCount) throw std::invalid_argument("a request of a session with a predictor needs a depth policy");
+            d.upload(d.at<std::int32_t>("depth_policies") + static_cast<std::size_t>(seat) * depth.size(), depth.data(), depth.size_bytes());
+        }
         if (d.g.buckets())
         {
             // The device compares tokens; the keys only tell it where to look.

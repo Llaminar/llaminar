@@ -2859,7 +2859,7 @@ namespace llaminar2
         {
             std::string error;
             if (!openGPULowerTier(window->arithmeticIdentity(), std::move(wakeup), error)) return setError(error);
-            serving_session_ = std::make_unique<GPUServingSession>(*window, kServingWaitingRequests, admitted_gpu_serving_->most_steps, gpu_lower_tier_.get());
+            serving_session_ = std::make_unique<GPUServingSession>(*window, kServingWaitingRequests, admitted_gpu_serving_->most_steps, gpu_lower_tier_.get(), plan_.runtime.mtp);
             return true;
         }
         std::string error;

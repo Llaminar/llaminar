@@ -42,10 +42,14 @@ public:
     const ServingPageBuffer *collect(int, std::uint32_t, std::uint32_t, ServingStateSource, bool, std::string &error) override { error = "nothing to collect"; return nullptr; }
     bool reusesPrefixes() const override { return false; }
     int pageTokens() const override { return kPageRows; }
+    int mostDrafts() const override { return drafts; }
+    int drafts = 0;
+    std::vector<std::vector<std::int32_t>> depths; ///< The policy row of each request that got a seat.
     std::string refuses(const ServingBatchRequest &r) const override { return r.prompt_rows ? "no images here" : ""; }
-    bool prepareSeat(int seat, const ServingBatchRequest &r, std::string &error) override
+    bool prepareSeat(int seat, const ServingBatchRequest &r, std::span<const std::int32_t> depth, std::string &error) override
     {
         if (r.prompt.front() < 0) { error = "not a token"; return false; }
+        depths.emplace_back(depth.begin(), depth.end());
         std::ranges::copy(r.prompt, &tokenAt(state, seat, 0));
         return true;
     }
@@ -131,6 +135,52 @@ Heard alone(const ServingBatchRequest &r)
     std::map<std::uint64_t, Heard> heard;
     listen(session, heard);
     return heard[r.id];
+}
+
+/** @test The depth setting of the server reaches the seat of each request, within what the device can draft. */
+TEST(Test__GPUServingSession, TheDepthPolicyFitsTheDevice)
+{
+    using namespace llaminar2::sampling_math;
+    const auto rowOf = [](const MTPRuntimeConfig &mtp, float temperature) {
+        ToyDevice device(1, kContext / kPageRows);
+        device.drafts = 3;
+        GPUServingSession session(device, 0, 1, nullptr, mtp);
+        auto r = requestOf(1, {5, 6, 7}, 4);
+        r.sampling.temperature = temperature;
+        std::string error;
+        EXPECT_NE(session.submit(r, error), ServingSubmissionOutcome::Refused) << error;
+        std::map<std::uint64_t, Heard> heard;
+        listen(session, heard);
+        EXPECT_EQ(device.depths.size(), 1u);
+        return device.depths.front();
+    };
+    for (const float temperature : {0.0f, 0.8f})
+    {
+        MTPRuntimeConfig mtp;
+        mtp.enabled = true;
+        mtp.depth_policy.mode = MTPDepthPolicyMode::Dynamic;
+        mtp.depth_policy.min_depth = 1;
+        mtp.depth_policy.max_depth = 8;
+        auto row = rowOf(mtp, temperature);
+        ASSERT_EQ(row.size(), static_cast<std::size_t>(kDeviceGenerationControlCount));
+        EXPECT_EQ(row[kDeviceGenerationControlDepthPolicyMode], static_cast<int>(DeviceGenerationPolicyMode::Dynamic));
+        EXPECT_EQ(row[kDeviceGenerationControlMinimumDraftDepth], 1);
+        EXPECT_EQ(row[kDeviceGenerationControlMaximumDraftDepth], 3);
+        EXPECT_LE(row[kDeviceGenerationControlCurrentDraftDepth], 3);
+        EXPECT_EQ(row[kDeviceGenerationControlMtp2PerHopStopEnabled], 0) << "a step plans its drafts together";
+        mtp.depth_policy.mode = MTPDepthPolicyMode::Fixed;
+        mtp.draft_tokens = 2;
+        row = rowOf(mtp, temperature);
+        EXPECT_EQ(row[kDeviceGenerationControlCurrentDraftDepth], 2);
+        EXPECT_EQ(row[kDeviceGenerationControlDepthPolicyMode], static_cast<int>(DeviceGenerationPolicyMode::Fixed));
+    }
+    ToyDevice device(1, kContext / kPageRows);
+    device.drafts = 3;
+    MTPRuntimeConfig never;
+    never.enabled = true;
+    never.depth_policy.mode = MTPDepthPolicyMode::Dynamic;
+    never.depth_policy.min_depth = 0;
+    EXPECT_THROW(GPUServingSession(device, 0, 1, nullptr, never), std::invalid_argument);
 }
 
 TEST(Test__GPUServingSession, EveryRequestHearsWhatItHearsAlone)

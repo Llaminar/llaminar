@@ -65,6 +65,7 @@ std::vector<GPUServingGeometry::Array> GPUServingGeometry::arrays() const
         {"recorded_logits", g.records_logits ? seats * (g.mostOutputs() + g.most_drafts) * vocabulary * sizeof(float) : 0u},
         {"rope_low", codec.rope_low * sizeof(float)}, {"rope_high", codec.rope_high * sizeof(float)},
         {"rotation", codec.rotation * sizeof(float)}, {"codes", codec.codes * sizeof(float)},
+        {"depth_policies", g.most_drafts ? seats * sampling_math::kDeviceGenerationControlCount * sizeof(std::int32_t) : 0u},
         {"body_drafts", g.most_drafts ? decoded * serving_step::kMaxDrafts * sizeof(std::int32_t) : 0u}, {"drafted", g.most_drafts ? seats * g.hidden_width * sizeof(float) : 0u}, {"traced_states", g.most_drafts ? g.state_spans * sizeof(serving_drafts::TracedState) : 0u},
         {"known", seats * sizeof(ReportBinding::Known)}, {"report", sizeof(WindowReport) + seats * g.mostOutputs() * sizeof(std::int32_t)},
     };

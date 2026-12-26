@@ -5,6 +5,7 @@
 #include "execution/serving/GPUServingSession.h"
 
 #include "execution/config/RuntimeConfig.h"
+#include "execution/mtp/MTPDeviceGenerationPolicy.h"
 
 #include <algorithm>
 #include <random>
@@ -30,10 +31,25 @@ ServingFinishReason reasonOf(Finish finish)
     }
     return ServingFinishReason::Error;
 }
+sampling_math::DeviceGenerationPolicy depthPolicy(MTPRuntimeConfig mtp, MTPVerifyMode verify, int most_drafts)
+{
+    using sampling_math::DeviceGenerationPolicy;
+    if (!most_drafts) return DeviceGenerationPolicy::ordinary();
+    if (!mtp.enabled) return DeviceGenerationPolicy::fixed(most_drafts);
+    mtp.verify_mode = verify;
+    auto policy = resolveMTPDeviceGenerationDepthPolicy(mtp);
+    if (!policy.valid()) throw std::invalid_argument("the MTP depth policy cannot run on a GPU; it needs a smallest depth of at least 1");
+    policy.maximum_depth = std::min(policy.maximum_depth, most_drafts);
+    policy.minimum_depth = std::min(policy.minimum_depth, policy.maximum_depth);
+    policy.initial_depth = std::clamp(policy.initial_depth, policy.minimum_depth, policy.maximum_depth);
+    policy.enable_per_hop_stopping = false; // The drafts of a step are planned together.
+    return policy;
+}
 } // namespace
 
-GPUServingSession::GPUServingSession(IServingWindowDevice &device, int queue_capacity, std::uint32_t window_steps, IServingLowerTier *tier)
+GPUServingSession::GPUServingSession(IServingWindowDevice &device, int queue_capacity, std::uint32_t window_steps, IServingLowerTier *tier, const MTPRuntimeConfig &mtp)
     : device_(device), tier_(tier), queue_capacity_(static_cast<std::size_t>(std::max(0, queue_capacity))), window_steps_(window_steps),
+      greedy_depth_(depthPolicy(mtp, MTPVerifyMode::Greedy, device.mostDrafts())), sampled_depth_(depthPolicy(mtp, MTPVerifyMode::SpeculativeSampling, device.mostDrafts())),
       taken_(static_cast<std::size_t>(device.seats()), false)
 {
     if (taken_.empty() || !window_steps) throw std::invalid_argument("A GPU serving session needs a seat and a window of at least one step");
@@ -118,7 +134,7 @@ ServingBatchEvent GPUServingSession::eventOf(const Request &r) const
         event.pooled_hit = true;
         event.pooled_source_tier = r.found.rows && r.known.cached_tokens >= r.found.rows ? r.found.source : "device";
     }
-    if (const int drafts = device_.mostDrafts(); drafts && r.known.phase == Phase::Finished)
+    if (device_.mostDrafts() && r.known.phase == Phase::Finished)
     {
         // The device draws every token with the key of its position, so a sampled draft is compared like a greedy one.
         auto &report = event.mtp.emplace();
@@ -126,8 +142,15 @@ ServingBatchEvent GPUServingSession::eventOf(const Request &r) const
         summary.enabled = true;
         summary.stochastic_verify = !r.request.sampling.is_greedy();
         summary.verify_mode = mtpVerifyModeToString(summary.stochastic_verify ? MTPVerifyMode::SpeculativeSampling : MTPVerifyMode::Greedy);
-        summary.depth_policy_mode = mtpDepthPolicyModeToString(MTPDepthPolicyMode::Fixed);
-        summary.current_depth = summary.max_depth = static_cast<int>(std::min<std::uint32_t>(r.known.drafts, static_cast<std::uint32_t>(drafts)));
+        const auto &depth = r.request.sampling.is_greedy() ? greedy_depth_ : sampled_depth_;
+        using Mode = sampling_math::DeviceGenerationPolicyMode;
+        summary.adaptive_depth_enabled = depth.mode != Mode::Fixed;
+        summary.depth_policy_mode = mtpDepthPolicyModeToString(depth.mode == Mode::Dynamic ? MTPDepthPolicyMode::Dynamic
+            : depth.mode == Mode::Observe ? MTPDepthPolicyMode::Observe : MTPDepthPolicyMode::Fixed);
+        summary.current_depth = static_cast<int>(r.known.drafts); // None for a request with DRY.
+        summary.min_depth = r.known.finds_repeats ? 0 : depth.minimum_depth;
+        summary.max_depth = r.known.finds_repeats ? 0 : depth.maximum_depth;
+        summary.depth_policy_updates = r.known.depth_changes;
         summary.draft_steps = r.known.drafted;
         summary.accepted_tokens = r.known.accepted;
         summary.rejected_tokens = r.known.drafted - r.known.accepted;
@@ -176,7 +199,11 @@ bool GPUServingSession::open(Request &r, IServingLowerTier::Opening state, std::
 
 bool GPUServingSession::enter(Request &r, std::string &error)
 {
-        if (!device_.prepareSeat(r.seat, r.request, error)) return false;
+        const auto &depth = r.request.sampling.is_greedy() ? greedy_depth_ : sampled_depth_;
+        std::vector<std::int32_t> policy(device_.mostDrafts() ? sampling_math::kDeviceGenerationControlCount : 0);
+        if (!policy.empty() && !sampling_math::initialize_device_generation_control(r.request.max_new_tokens, r.request.max_new_tokens, depth, policy.data()))
+            throw std::logic_error("the depth policy of a request was not accepted");
+        if (!device_.prepareSeat(r.seat, r.request, policy, error)) return false;
         r.started_at = std::chrono::steady_clock::now();
         Command c{};
         c.kind = Command::Kind::Admit;
@@ -194,7 +221,7 @@ bool GPUServingSession::enter(Request &r, std::string &error)
         c.request.finds_repeats = sampling.dry_multiplier != 0.0f && sampling.dry_base >= 1.0f && sampling.dry_penalty_last_n != 0;
         c.request.counts_outputs = sampling.has_penalties();
         // DRY compares whole texts after each output, so nothing can be drafted. Other penalties count the drafts of a row.
-        c.request.drafts = c.request.finds_repeats ? 0u : serving_step::kMaxDrafts;
+        c.request.drafts = c.request.finds_repeats ? 0u : static_cast<std::uint32_t>(depth.initial_depth);
         c.request.loadable = r.found.rows;
         r.copied = r.found.rows;
         r.whole = r.found.whole;

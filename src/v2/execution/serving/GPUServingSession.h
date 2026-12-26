@@ -8,6 +8,7 @@
  */
 #pragma once
 
+#include "execution/config/RuntimeConfig.h"
 #include "execution/serving/IServingLowerTier.h"
 #include "execution/serving/IServingSession.h"
 #include "kernels/common/ServingStepRules.h"
@@ -66,8 +67,11 @@ public:
     virtual int mostDrafts() const { return 0; }
     /** @return Why this server cannot run the request, or empty. Asked before the request is accepted. */
     virtual std::string refuses(const ServingBatchRequest &request) const = 0;
-    /** @brief Put prompt, sampling settings and empty states into a seat, ordered before the next window. */
-    virtual bool prepareSeat(int seat, const ServingBatchRequest &request, std::string &error) = 0;
+    /**
+     * @brief Put prompt, sampling settings and empty states into a seat, ordered before the next window.
+     * @param depth The depth policy of the request, a row of the generation controller; empty without a predictor.
+     */
+    virtual bool prepareSeat(int seat, const ServingBatchRequest &request, std::span<const std::int32_t> depth, std::string &error) = 0;
     /** @brief Write outputs that the client chose into the token list of a seat, from position @p first on. */
     virtual bool writeTokens(int seat, std::uint32_t first, std::span<const std::int32_t> tokens, std::string &error) = 0;
     /** @return Where pages for the device are put before stage(). */
@@ -92,8 +96,10 @@ public:
      * @param queue_capacity Requests that may wait besides those in seats.
      * @param window_steps Steps of a window. New requests and cancellations wait for its end.
      * @param tier RAM and disk below the device, or null; outlives the session.
+     * @param mtp How requests choose their drafts. While it is off, a device with a predictor drafts as many as it can.
      */
-    GPUServingSession(IServingWindowDevice &device, int queue_capacity, std::uint32_t window_steps, IServingLowerTier *tier = nullptr);
+    GPUServingSession(IServingWindowDevice &device, int queue_capacity, std::uint32_t window_steps, IServingLowerTier *tier = nullptr,
+        const MTPRuntimeConfig &mtp = {});
 
     ServingSubmissionOutcome submit(ServingBatchRequest request, std::string &error) override;
     void cancel(std::uint64_t id) override;
@@ -150,6 +156,8 @@ private:
     IServingLowerTier *const tier_;
     const std::size_t queue_capacity_;
     const std::uint32_t window_steps_;
+    /** Of requests without and with sampling, within what the device can draft. */
+    sampling_math::DeviceGenerationPolicy greedy_depth_, sampled_depth_;
     std::deque<Request> requests_;                ///< In arrival order; those in seats and those that wait.
     std::vector<bool> taken_;                     ///< Seats with a request.
     std::vector<serving_step::Command> commands_; ///< For the next window, in order.

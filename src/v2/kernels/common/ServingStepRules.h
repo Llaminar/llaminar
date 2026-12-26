@@ -20,6 +20,7 @@
  */
 #pragma once
 
+#include "kernels/common/SamplingMath.h"
 #include "kernels/common/ServingPrefixRules.h"
 
 #include <cstdint>
@@ -68,8 +69,13 @@ struct Seat
     std::uint32_t stays;          ///< Leaving and Away: whole pages that it keeps.
     std::uint32_t copied;         ///< Leaving and Away: the host has its rows from here on. While that is away_rows, it has no recurrent state either.
     std::uint32_t staged_rows;    ///< Rows in the staging memory, from the first row that the pool lacks.
-    std::uint32_t drafts;         ///< Tokens that it may draft before a row. None for DRY, which compares the whole text after each output. Fixed at admission.
+    /**
+     * Tokens that it may draft before a row. The depth policy moves it after each round. None for DRY, which compares the
+     * whole text after each output.
+     */
+    std::uint32_t drafts;
     std::uint32_t rounds, drafted, accepted; ///< Steps with drafts so far, and what became of the drafts.
+    std::uint32_t depth_changes;  ///< How often the depth policy has moved @c drafts.
 
     SERVING_PAGE_RULE std::uint32_t outputs() const { return tokens - prompt_tokens; }
     SERVING_PAGE_RULE bool mayProduce() const { return outputs() < permitted || tokens < forced_until; }
@@ -111,6 +117,8 @@ struct State
     std::uint32_t staging_rows;             ///< Rows that the host can stage at once; zero without a lower tier.
     const std::uint64_t *page_keys;         ///< seats x pages of a request: the chained key of each full page of its prompt.
     std::uint32_t most_drafts;              ///< Zero without a predictor.
+    std::int32_t *depth_policies;           ///< seats x sampling_math::kDeviceGenerationControlCount: how each request chooses its depth. Null without a predictor.
+    std::uint32_t lost_policies;            ///< Policies whose state was wrong. The window ends as failed.
     /** Room for completes(), of each seat. Arrays of a function would be private memory of a GPU kernel. */
     std::uint32_t growth[kMaxSeats], release[kMaxSeats];
 };
@@ -627,6 +635,31 @@ SERVING_PAGE_RULE void finishDecodes(State &s, const Step &step, const Decoded &
     }
 }
 /**
+ * @brief Let the depth policy of a request see a round.
+ *
+ * It is the rule of the generation controller for one request. The drafts of a step are planned together, so a policy never
+ * stops inside a round. How many drafts a request has does not change its tokens.
+ * @param drafts Drafts of the round; fewer than the depth when pages, permissions or the length limited them.
+ */
+SERVING_PAGE_RULE void learnDepth(State &s, std::uint32_t seat, std::uint32_t drafts, std::uint32_t accepted)
+{
+    if (!s.depth_policies) return;
+    std::int32_t *policy = s.depth_policies + static_cast<std::uint64_t>(seat) * sampling_math::kDeviceGenerationControlCount;
+    const int outputs = static_cast<int>(accepted) + 1; // As many rows stay in the pages.
+    MTPPublicationWitness round;
+    policy[sampling_math::kDeviceGenerationControlLastTransactionEmittedTokenCount] = outputs;
+    if (!MTPPublicationWitness::fromCounts(outputs, 0, outputs, false, &round) ||
+        !sampling_math::record_device_generation_depth_observation(static_cast<int>(accepted), accepted < drafts,
+            static_cast<int>(drafts) < policy[sampling_math::kDeviceGenerationControlCurrentDraftDepth], policy, round))
+    {
+        ++s.lost_policies;
+        return;
+    }
+    Seat &to = s.seats[seat];
+    to.drafts = static_cast<std::uint32_t>(policy[sampling_math::kDeviceGenerationControlCurrentDraftDepth]);
+    to.depth_changes = static_cast<std::uint32_t>(policy[sampling_math::kDeviceGenerationControlDepthUpdates]);
+}
+/**
  * @brief Make the rows of a step visible and add its outputs.
  * @param decoded The tokens of the requests that decode.
  * @param first_output The token after the prompt, if prompt_ends.
@@ -642,6 +675,7 @@ SERVING_PAGE_RULE void commit(State &s, Step &step, const Decoded &decoded, std:
         to.rounds += step.drafts[i] != 0u;
         to.drafted += step.drafts[i];
         to.accepted += decoded.accepted[i];
+        if (step.drafts[i]) learnDepth(s, seat, step.drafts[i], decoded.accepted[i]);
     }
     if (step.prompt.rows)
     {
@@ -820,7 +854,7 @@ SERVING_PAGE_RULE void next(State &s, Window &w)
     if (!w.in_step)
     {
         plan(s, w.step);
-        if (s.pages.refused) { w.healthy = 0; return; } // The bookkeeping is wrong. Nothing may be written with it.
+        if (s.pages.refused || s.lost_policies) { w.healthy = 0; return; } // The bookkeeping is wrong. Nothing may be written with it.
         if (!w.step.works()) { w.complete = 1; return; }
         w.in_step = 1u;
         w.piece_done = 0u;
