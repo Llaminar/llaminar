@@ -246,4 +246,43 @@ TEST(CPUStorageRoot, ExactNodeBasePagePlacementReplay)
         EXPECT_EQ(live(memory), 0u);
     }
 }
+
+/** @brief Prove thousands of exact-node roots coalesce in Linux without exhausting vm.max_map_count. */
+TEST(CPUStorageRoot, ExactNodeMappingsCoalesceWithoutExhaustingVMAs)
+{
+    auto &allocator = NUMAAllocator::instance();
+    const int node = allocator.getNUMANodeForAddress(&allocator);
+    if (!allocator.isNUMAAvailable() || node < 0 || !std::ifstream("/proc/self/maps"))
+        GTEST_SKIP() << "Linux VMA and exact NUMA page observation required";
+    const auto countVMAs = []() -> size_t {
+        std::ifstream maps("/proc/self/maps");
+        size_t count = 0;
+        for (std::string line; std::getline(maps, line);)
+            ++count;
+        return count;
+    };
+    constexpr size_t kRoots = 4000;
+    constexpr size_t kBytes = 65536;
+    const CPUStorageRoot<uint8_t> root(kBytes, owner, cpu1, CPUStoragePlacement::onNode(node),
+                                       CPUStorageInitialization::Uninitialized);
+    auto memory = authority(kRoots * root.physicalBytes());
+    const size_t before = countVMAs();
+    {
+        std::vector<AlignedVector<uint8_t>> roots;
+        roots.reserve(kRoots);
+        for (size_t i = 0; i < kRoots; ++i)
+        {
+            auto storage = root.allocate(memory);
+            EXPECT_EQ(storage.storageKind(), AlignedVector<uint8_t>::StorageKind::ExactNodePageMapping);
+            roots.push_back(std::move(storage));
+        }
+        const size_t peak = countVMAs();
+        // Adjacent same-node base-page mappings coalesce in Linux vma_merge() instead of
+        // creating 2-3 VMAs per root (which would exhaust default vm.max_map_count on MoE models).
+        EXPECT_LT(peak - before, 512u) << "before=" << before << " peak=" << peak;
+        EXPECT_EQ(allocator.getNUMANodeForAddress(roots.front().data()), node);
+        EXPECT_EQ(allocator.getNUMANodeForAddress(roots.back().data()), node);
+    }
+    EXPECT_EQ(live(memory), 0u);
+}
 #endif

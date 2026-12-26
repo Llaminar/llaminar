@@ -343,12 +343,94 @@ namespace llaminar2::primitives
     }
 
 #if defined(__AVX2__)
+    /**
+     * @brief Zero-spill L1d-K-blocked AVX2 4-row x 2-weight dot (0-ULP bit-identical to vec_dot_avx2).
+     *
+     * Accumulates the even-8 (`a`) and odd-8 (`b`) SIMD chains in disjoint 256-float L1d K-slices
+     * (8 YMM accumulators + 2 weight regs + 1 activation reg = 11 YMMs, zero spills), keeping
+     * all 4 rows and both weights L1d-hot and preserving exact `fold_dot_avx2(a, b)` arithmetic.
+     */
     static void vec_dot_four_rows_two_weights_avx2(
         const float *w0, const float *w1, const float *rows, int n,
         std::size_t row_stride, float *output, std::size_t output_stride)
     {
-        vec_dot_four_rows_avx2(w0, rows, n, row_stride, output, output_stride);
-        vec_dot_four_rows_avx2(w1, rows, n, row_stride, output + 1, output_stride);
+        const float *r1 = rows + row_stride;
+        const float *r2 = r1 + row_stride;
+        const float *r3 = r2 + row_stride;
+        const int n16 = n & ~15;
+        alignas(32) float a_buf[8][8]{};
+        alignas(32) float b_buf[8][8]{};
+        constexpr int kKBlock = 256;
+        for (int k0 = 0; k0 < n16; k0 += kKBlock)
+        {
+            const int kend = (k0 + kKBlock < n16) ? (k0 + kKBlock) : n16;
+            // Even-8 chain (a): 4 rows x 2 weights = 8 YMMs live.
+            __m256 c00 = _mm256_load_ps(a_buf[0]), c01 = _mm256_load_ps(a_buf[1]);
+            __m256 c10 = _mm256_load_ps(a_buf[2]), c11 = _mm256_load_ps(a_buf[3]);
+            __m256 c20 = _mm256_load_ps(a_buf[4]), c21 = _mm256_load_ps(a_buf[5]);
+            __m256 c30 = _mm256_load_ps(a_buf[6]), c31 = _mm256_load_ps(a_buf[7]);
+            for (int i = k0; i < kend; i += 16)
+            {
+                const __m256 u0 = _mm256_loadu_ps(w0 + i);
+                const __m256 u1 = _mm256_loadu_ps(w1 + i);
+                __m256 x = _mm256_loadu_ps(rows + i);
+                c00 = _mm256_fmadd_ps(u0, x, c00);
+                c01 = _mm256_fmadd_ps(u1, x, c01);
+                x = _mm256_loadu_ps(r1 + i);
+                c10 = _mm256_fmadd_ps(u0, x, c10);
+                c11 = _mm256_fmadd_ps(u1, x, c11);
+                x = _mm256_loadu_ps(r2 + i);
+                c20 = _mm256_fmadd_ps(u0, x, c20);
+                c21 = _mm256_fmadd_ps(u1, x, c21);
+                x = _mm256_loadu_ps(r3 + i);
+                c30 = _mm256_fmadd_ps(u0, x, c30);
+                c31 = _mm256_fmadd_ps(u1, x, c31);
+            }
+            _mm256_store_ps(a_buf[0], c00); _mm256_store_ps(a_buf[1], c01);
+            _mm256_store_ps(a_buf[2], c10); _mm256_store_ps(a_buf[3], c11);
+            _mm256_store_ps(a_buf[4], c20); _mm256_store_ps(a_buf[5], c21);
+            _mm256_store_ps(a_buf[6], c30); _mm256_store_ps(a_buf[7], c31);
+
+            // Odd-8 chain (b): 4 rows x 2 weights = 8 YMMs live.
+            c00 = _mm256_load_ps(b_buf[0]); c01 = _mm256_load_ps(b_buf[1]);
+            c10 = _mm256_load_ps(b_buf[2]); c11 = _mm256_load_ps(b_buf[3]);
+            c20 = _mm256_load_ps(b_buf[4]); c21 = _mm256_load_ps(b_buf[5]);
+            c30 = _mm256_load_ps(b_buf[6]); c31 = _mm256_load_ps(b_buf[7]);
+            for (int i = k0 + 8; i < kend; i += 16)
+            {
+                const __m256 u0 = _mm256_loadu_ps(w0 + i);
+                const __m256 u1 = _mm256_loadu_ps(w1 + i);
+                __m256 x = _mm256_loadu_ps(rows + i);
+                c00 = _mm256_fmadd_ps(u0, x, c00);
+                c01 = _mm256_fmadd_ps(u1, x, c01);
+                x = _mm256_loadu_ps(r1 + i);
+                c10 = _mm256_fmadd_ps(u0, x, c10);
+                c11 = _mm256_fmadd_ps(u1, x, c11);
+                x = _mm256_loadu_ps(r2 + i);
+                c20 = _mm256_fmadd_ps(u0, x, c20);
+                c21 = _mm256_fmadd_ps(u1, x, c21);
+                x = _mm256_loadu_ps(r3 + i);
+                c30 = _mm256_fmadd_ps(u0, x, c30);
+                c31 = _mm256_fmadd_ps(u1, x, c31);
+            }
+            _mm256_store_ps(b_buf[0], c00); _mm256_store_ps(b_buf[1], c01);
+            _mm256_store_ps(b_buf[2], c10); _mm256_store_ps(b_buf[3], c11);
+            _mm256_store_ps(b_buf[4], c20); _mm256_store_ps(b_buf[5], c21);
+            _mm256_store_ps(b_buf[6], c30); _mm256_store_ps(b_buf[7], c31);
+        }
+        for (int row = 0; row < 4; ++row)
+        {
+            float v0 = fold_dot_avx2(_mm256_load_ps(a_buf[row * 2 + 0]), _mm256_load_ps(b_buf[row * 2 + 0]));
+            float v1 = fold_dot_avx2(_mm256_load_ps(a_buf[row * 2 + 1]), _mm256_load_ps(b_buf[row * 2 + 1]));
+            for (int tail = n16; tail < n; ++tail)
+            {
+                const float x = rows[row * row_stride + tail];
+                v0 += w0[tail] * x;
+                v1 += w1[tail] * x;
+            }
+            output[row * output_stride] = v0;
+            output[row * output_stride + 1] = v1;
+        }
     }
 #endif
 

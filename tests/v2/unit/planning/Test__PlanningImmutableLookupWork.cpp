@@ -7,6 +7,9 @@
  * no model, GPU, source payload or measurement service is opened by this suite.
  */
 #include "planning/PlanningImmutableLookupWork.h"
+#include "planning/PlanningStorageReadMeasurement.h"
+#include "planning/PlanningWeightServiceModel.h"
+#include "planning/PlanningCommunicationCost.h"
 #include "planning/MemoryPlanner.h"
 #include "planning/ImmutableRowTablePlacementPlanner.h"
 #include "models/qwen4exp/Qwen4ExpFixedHeadShards.h"
@@ -41,9 +44,9 @@ ModelMemoryProfile profile(std::size_t heads=3,std::size_t elements=4,std::size_
 PhysicalMemoryResource resource(DeviceId device) { return {0,device,1u<<24,1u<<24}; }
 /** @return Actual whole-tier placement from the canonical PMA selector. */
 std::shared_ptr<const ResolvedImmutableRowTablePlacement> whole(const ModelMemoryProfile &p,
-    ImmutableRowStoragePreference mode,DeviceId consumer) {
+    ImmutableRowStoragePreference mode,DeviceId consumer,GGUFTensorType format=static_cast<GGUFTensorType>(0)) {
     const auto &g=*p.flash_next;
-    const auto extent=ImmutableRowTableExtent::fromNative(static_cast<GGUFTensorType>(0),g.ple_table_rows,g.ple_table_row_bytes);
+    const auto extent=ImmutableRowTableExtent::fromNative(format,g.ple_table_rows,g.ple_table_row_bytes);
     const std::array consumers{resource(consumer)};
     const auto input=ImmutableRowTablePlacementInput::forConsumers(extent,resource(DeviceId::cpu()),consumers);
     PhysicalMemoryPlanBuilder base;base.add(consumers[0],PhysicalMemoryOwner::PrimaryModelWeights,1);
@@ -352,5 +355,49 @@ TEST(PlanningImmutableLookupWork, AutomaticPipelinePublishesFinalFixedHeadPlacem
         ASSERT_TRUE(cleared);
         EXPECT_THROW(compilePlanningImmutableLookupWork(profile,missing,admitted->membership().discoveryRanks(),1),std::invalid_argument);
     }
+}
+
+/** @test Real bounded cold storage-read measurement prices mmap-backed PLE honestly and stays fail-closed when absent. */
+TEST(PlanningImmutableLookupWork, ColdStorageReadMeasurementPricesMemoryMappedPLE) {
+    Qwen4ExpPlanningGGUFFixture file;
+    PlanningModelSource source(file.path());
+    const auto table_source = source.loader().immutableRowTableSource();
+    const auto request = PlanningStorageReadRequest::fromSource(table_source);
+    EXPECT_EQ(request.rows, table_source.rows);
+    EXPECT_EQ(request.row_bytes, table_source.rowBytes());
+
+    const auto observed = PlanningStorageReadCatalog::measure(/*discovery_rank=*/0, /*physical_node=*/0, request);
+    EXPECT_EQ(observed.discovery_rank, 0);
+    EXPECT_EQ(observed.physical_node, 0);
+    EXPECT_EQ(observed.row_bytes, request.row_bytes);
+    EXPECT_GT(observed.sampled_queries, 0u);
+    EXPECT_GT(observed.service.unitsPerSecond(), 0.0);
+    EXPECT_NE(observed.service.provenance().find("DONTNEED"), std::string::npos);
+
+    const PlanningStorageReadCatalog catalog({observed});
+    EXPECT_TRUE(catalog.hasRank(0));
+    EXPECT_FALSE(catalog.hasRank(1));
+    const double t1 = catalog.secondsFor(0, request.row_bytes, 16);
+    const double t4 = catalog.secondsFor(0, request.row_bytes, 64);
+    EXPECT_GT(t1, 0.0);
+    EXPECT_NEAR(t4, 4.0 * t1, 1e-12 * t4);
+    EXPECT_EQ(catalog.secondsFor(0, request.row_bytes, 0), 0.0);
+    EXPECT_THROW((void)catalog.secondsFor(1, request.row_bytes, 16), std::out_of_range);
+    EXPECT_THROW((void)catalog.secondsFor(0, request.row_bytes + 1, 16), std::invalid_argument);
+
+    // Compile work for an admitted MemoryMapped placement: reads belong to storage_reads, never DRAM memory.
+    const auto &p = source.metadata().memoryProfile();
+    const std::array discovery{0};
+    const std::array mapped{device(DeviceId::cpu(), whole(p, ImmutableRowStoragePreference::MemoryMapped, DeviceId::cpu(), table_source.format))};
+    const auto work = compilePlanningImmutableLookupWork(p, mapped, discovery, 3);
+    EXPECT_TRUE(work.requires_storage_read_service);
+    ASSERT_EQ(work.storage_reads.size(), 1u);
+    EXPECT_EQ(work.storage_reads[0].queries, 3u * p.flash_next->ple_heads);
+    EXPECT_EQ(work.storage_reads[0].row_bytes, p.flash_next->ple_table_row_bytes);
+    EXPECT_EQ(work.storage_reads[0].read_bytes, 3u * p.flash_next->ple_heads * p.flash_next->ple_table_row_bytes);
+    // Decoded FP32 output write stays in DRAM memory, while native source read is billed only in storage_reads.
+    ASSERT_EQ(work.memory.size(), 1u);
+    EXPECT_EQ(work.memory[0].read_bytes, 0u);
+    EXPECT_GT(work.memory[0].write_bytes, 0u);
 }
 } // namespace llaminar2::test

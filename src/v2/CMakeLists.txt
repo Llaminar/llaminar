@@ -2190,6 +2190,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     planning/PlanningExecutionMeasurement.cpp
     planning/PlanningGPUClockBuffer.cpp
     planning/PlanningMemoryBandwidthMeasurement.cpp
+    planning/PlanningStorageReadMeasurement.cpp
     planning/PlanningProjectionMeasurement.cpp
     planning/PlanningLocalTPMeasurement.cpp
     planning/PlanningInterconnectCostMatrix.cpp

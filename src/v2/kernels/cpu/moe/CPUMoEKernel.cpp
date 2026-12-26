@@ -59,6 +59,209 @@ namespace llaminar2
                    type == TensorType::BF16;
         }
 
+#if defined(__AVX2__)
+        /** @brief Fold even/odd 8-lane chains bit-identically to serial AVX2 primitives::vec_dot. */
+        [[nodiscard, gnu::always_inline]] inline float foldRouterDotAVX2(__m256 low, __m256 high) noexcept
+        {
+            const __m256 sum = _mm256_add_ps(low, high);
+            __m128 folded = _mm_add_ps(
+                _mm256_castps256_ps128(sum), _mm256_extractf128_ps(sum, 1));
+            folded = _mm_add_ps(folded, _mm_movehdup_ps(folded));
+            return _mm_cvtss_f32(
+                _mm_add_ss(folded, _mm_movehl_ps(folded, folded)));
+        }
+
+        /**
+         * @brief Zero-spill 3-row x 4-expert AVX2 FP32 router microkernel (12 YMM accumulators +
+         *        3 activation regs + 1 weight reg = 16 YMMs, 0 spills, 1.71 FMAs/load).
+         *        Accumulates one K-slice (`k_steps <= 32`, i.e., `<= 512` floats) of either the
+         *        even-8 (`odd_offset == 0`) or odd-8 (`odd_offset == 8`) chain, preserving exact
+         *        0-ULP parity with serial `primitives::vec_dot` on AVX2.
+         */
+        template <int R>
+        __attribute__((noinline)) void routerFP32Chain3x4SliceAVX2(
+            const float (*w_panel)[4][8],
+            const float *rows,
+            size_t row_stride,
+            int k_steps,
+            int odd_offset,
+            float (*acc)[4][8]) noexcept
+        {
+            static_assert(R >= 1 && R <= 3);
+            const float *const r0 = rows + odd_offset;
+            const float *const r1 = (R >= 2) ? (r0 + row_stride) : r0;
+            const float *const r2 = (R >= 3) ? (r1 + row_stride) : r0;
+            __m256 c00 = _mm256_load_ps(acc[0][0]), c01 = _mm256_load_ps(acc[0][1]);
+            __m256 c02 = _mm256_load_ps(acc[0][2]), c03 = _mm256_load_ps(acc[0][3]);
+            __m256 c10 = (R >= 2) ? _mm256_load_ps(acc[1][0]) : _mm256_setzero_ps();
+            __m256 c11 = (R >= 2) ? _mm256_load_ps(acc[1][1]) : _mm256_setzero_ps();
+            __m256 c12 = (R >= 2) ? _mm256_load_ps(acc[1][2]) : _mm256_setzero_ps();
+            __m256 c13 = (R >= 2) ? _mm256_load_ps(acc[1][3]) : _mm256_setzero_ps();
+            __m256 c20 = (R >= 3) ? _mm256_load_ps(acc[2][0]) : _mm256_setzero_ps();
+            __m256 c21 = (R >= 3) ? _mm256_load_ps(acc[2][1]) : _mm256_setzero_ps();
+            __m256 c22 = (R >= 3) ? _mm256_load_ps(acc[2][2]) : _mm256_setzero_ps();
+            __m256 c23 = (R >= 3) ? _mm256_load_ps(acc[2][3]) : _mm256_setzero_ps();
+
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+            for (int ks = 0; ks < k_steps; ++ks)
+            {
+                const int off = ks * 16;
+                const __m256 x0 = _mm256_loadu_ps(r0 + off);
+                const __m256 x1 = (R >= 2) ? _mm256_loadu_ps(r1 + off) : _mm256_setzero_ps();
+                const __m256 x2 = (R >= 3) ? _mm256_loadu_ps(r2 + off) : _mm256_setzero_ps();
+                __m256 w = _mm256_load_ps(w_panel[ks][0]);
+                c00 = _mm256_fmadd_ps(w, x0, c00);
+                if constexpr (R >= 2) c10 = _mm256_fmadd_ps(w, x1, c10);
+                if constexpr (R >= 3) c20 = _mm256_fmadd_ps(w, x2, c20);
+                w = _mm256_load_ps(w_panel[ks][1]);
+                c01 = _mm256_fmadd_ps(w, x0, c01);
+                if constexpr (R >= 2) c11 = _mm256_fmadd_ps(w, x1, c11);
+                if constexpr (R >= 3) c21 = _mm256_fmadd_ps(w, x2, c21);
+                w = _mm256_load_ps(w_panel[ks][2]);
+                c02 = _mm256_fmadd_ps(w, x0, c02);
+                if constexpr (R >= 2) c12 = _mm256_fmadd_ps(w, x1, c12);
+                if constexpr (R >= 3) c22 = _mm256_fmadd_ps(w, x2, c22);
+                w = _mm256_load_ps(w_panel[ks][3]);
+                c03 = _mm256_fmadd_ps(w, x0, c03);
+                if constexpr (R >= 2) c13 = _mm256_fmadd_ps(w, x1, c13);
+                if constexpr (R >= 3) c23 = _mm256_fmadd_ps(w, x2, c23);
+            }
+            _mm256_store_ps(acc[0][0], c00); _mm256_store_ps(acc[0][1], c01);
+            _mm256_store_ps(acc[0][2], c02); _mm256_store_ps(acc[0][3], c03);
+            if constexpr (R >= 2)
+            {
+                _mm256_store_ps(acc[1][0], c10); _mm256_store_ps(acc[1][1], c11);
+                _mm256_store_ps(acc[1][2], c12); _mm256_store_ps(acc[1][3], c13);
+            }
+            if constexpr (R >= 3)
+            {
+                _mm256_store_ps(acc[2][0], c20); _mm256_store_ps(acc[2][1], c21);
+                _mm256_store_ps(acc[2][2], c22); _mm256_store_ps(acc[2][3], c23);
+            }
+        }
+
+        /** @brief Derive runtime L1d/L2-resident row band for the 3x4 AVX2 FP32 router.
+         *  Keeps both `a_acc+b_acc` inside ~30% of L1d and `hidden[band x d_model]` inside
+         *  ~50% of private L2 (rounded to a multiple of 3 rows for full 3x4 FMA tiles).
+         */
+        [[nodiscard]] inline int chooseRouterRowBandAVX2(int d_model) noexcept
+        {
+            static const std::pair<size_t, size_t> l1_l2 = []() noexcept -> std::pair<size_t, size_t> {
+                const auto &obs = cpu_cache_observation();
+                const size_t l1 = obs.private_l1d_bytes ? static_cast<size_t>(obs.private_l1d_bytes)
+                                                        : static_cast<size_t>(cpu_l1_cache_size());
+                const size_t l2 = obs.private_l2_bytes ? static_cast<size_t>(obs.private_l2_bytes)
+                                                       : static_cast<size_t>(cpu_l2_cache_size());
+                return {l1 > 0 ? l1 : size_t{32u * 1024u}, l2 > 0 ? l2 : size_t{256u * 1024u}};
+            }();
+            const size_t l1_acc_bytes = (l1_l2.first * 3u) / 10u;
+            const int l1_rows = static_cast<int>(l1_acc_bytes / (4u * 8u * 2u * sizeof(float)));
+            const size_t row_bytes = static_cast<size_t>(std::max(16, d_model)) * sizeof(float);
+            const int l2_rows = static_cast<int>((l1_l2.second / 2u) / row_bytes);
+            const int raw = std::clamp(std::min(l1_rows, l2_rows), 12, 48);
+            return std::max(12, (raw / 3) * 3);
+        }
+
+        /** @brief L1d/L2-blocked 3x4 FP32 router pass for a 4-expert panel across one row band.
+         *  Packs each 512-float K-slice (`8 KiB w_ev+w_od`) once into L1d and reuses it across
+         *  all `rn <= 48` rows while `a_acc+b_acc` (`<=12 KiB`) stays in L1d and `hidden` band
+         *  stays in private L2/L3 across all expert quads (45x less DRAM traffic on prefill!).
+         */
+        void routerFP32AllRows4ExpertsAVX2(
+            const float *gate_fp32,
+            const float *hidden,
+            float *logits,
+            int seq_len,
+            int e_begin,
+            int num_experts,
+            int d_model) noexcept
+        {
+            constexpr int kKSlice = 512; // 32 steps x 16 floats -> 4 KiB w_ev + 4 KiB w_od in L1d
+            constexpr int kMaxSteps = kKSlice / 16;
+            constexpr int kMaxRowBand = 48;
+            const int row_band = chooseRouterRowBandAVX2(d_model);
+            const int n16 = d_model & ~15;
+            const float *w0 = gate_fp32 + static_cast<size_t>(e_begin + 0) * d_model;
+            const float *w1 = gate_fp32 + static_cast<size_t>(e_begin + 1) * d_model;
+            const float *w2 = gate_fp32 + static_cast<size_t>(e_begin + 2) * d_model;
+            const float *w3 = gate_fp32 + static_cast<size_t>(e_begin + 3) * d_model;
+
+            alignas(32) float w_ev[kMaxSteps][4][8];
+            alignas(32) float w_od[kMaxSteps][4][8];
+            alignas(32) float a_acc[kMaxRowBand][4][8];
+            alignas(32) float b_acc[kMaxRowBand][4][8];
+            for (int r_begin = 0; r_begin < seq_len; r_begin += row_band)
+            {
+                const int rn = std::min(row_band, seq_len - r_begin);
+                std::memset(a_acc, 0, static_cast<size_t>(rn) * 4u * 8u * sizeof(float));
+                std::memset(b_acc, 0, static_cast<size_t>(rn) * 4u * 8u * sizeof(float));
+                const float *const h_band = hidden + static_cast<size_t>(r_begin) * d_model;
+                for (int k0 = 0; k0 < n16; k0 += kKSlice)
+                {
+                    const int kend = std::min(k0 + kKSlice, n16);
+                    const int k_steps = (kend - k0) / 16;
+                    for (int ks = 0; ks < k_steps; ++ks)
+                    {
+                        const int off = k0 + ks * 16;
+                        _mm256_store_ps(w_ev[ks][0], _mm256_loadu_ps(w0 + off));
+                        _mm256_store_ps(w_ev[ks][1], _mm256_loadu_ps(w1 + off));
+                        _mm256_store_ps(w_ev[ks][2], _mm256_loadu_ps(w2 + off));
+                        _mm256_store_ps(w_ev[ks][3], _mm256_loadu_ps(w3 + off));
+                        _mm256_store_ps(w_od[ks][0], _mm256_loadu_ps(w0 + off + 8));
+                        _mm256_store_ps(w_od[ks][1], _mm256_loadu_ps(w1 + off + 8));
+                        _mm256_store_ps(w_od[ks][2], _mm256_loadu_ps(w2 + off + 8));
+                        _mm256_store_ps(w_od[ks][3], _mm256_loadu_ps(w3 + off + 8));
+                    }
+                    int r = 0;
+                    for (; r + 3 <= rn; r += 3)
+                    {
+                        const float *const rptr = h_band + static_cast<size_t>(r) * d_model + k0;
+                        routerFP32Chain3x4SliceAVX2<3>(w_ev, rptr, static_cast<size_t>(d_model), k_steps, 0, a_acc + r);
+                        routerFP32Chain3x4SliceAVX2<3>(w_od, rptr, static_cast<size_t>(d_model), k_steps, 8, b_acc + r);
+                    }
+                    const int rem = rn - r;
+                    if (rem == 2)
+                    {
+                        const float *const rptr = h_band + static_cast<size_t>(r) * d_model + k0;
+                        routerFP32Chain3x4SliceAVX2<2>(w_ev, rptr, static_cast<size_t>(d_model), k_steps, 0, a_acc + r);
+                        routerFP32Chain3x4SliceAVX2<2>(w_od, rptr, static_cast<size_t>(d_model), k_steps, 8, b_acc + r);
+                    }
+                    else if (rem == 1)
+                    {
+                        const float *const rptr = h_band + static_cast<size_t>(r) * d_model + k0;
+                        routerFP32Chain3x4SliceAVX2<1>(w_ev, rptr, static_cast<size_t>(d_model), k_steps, 0, a_acc + r);
+                        routerFP32Chain3x4SliceAVX2<1>(w_od, rptr, static_cast<size_t>(d_model), k_steps, 8, b_acc + r);
+                    }
+                }
+                for (int r = 0; r < rn; ++r)
+                {
+                    const float *const h_row = h_band + static_cast<size_t>(r) * d_model;
+                    float *const dst = logits + static_cast<size_t>(r_begin + r) * num_experts + e_begin;
+                    float v0 = foldRouterDotAVX2(_mm256_load_ps(a_acc[r][0]), _mm256_load_ps(b_acc[r][0]));
+                    float v1 = foldRouterDotAVX2(_mm256_load_ps(a_acc[r][1]), _mm256_load_ps(b_acc[r][1]));
+                    float v2 = foldRouterDotAVX2(_mm256_load_ps(a_acc[r][2]), _mm256_load_ps(b_acc[r][2]));
+                    float v3 = foldRouterDotAVX2(_mm256_load_ps(a_acc[r][3]), _mm256_load_ps(b_acc[r][3]));
+                    for (int tail = n16; tail < d_model; ++tail)
+                    {
+                        const float x = h_row[tail];
+                        v0 += w0[tail] * x;
+                        v1 += w1[tail] * x;
+                        v2 += w2[tail] * x;
+                        v3 += w3[tail] * x;
+                    }
+                    dst[0] = v0;
+                    dst[1] = v1;
+                    dst[2] = v2;
+                    dst[3] = v3;
+                }
+            }
+        }
+#endif
+
         /** @brief Publish one complete CPU epoch-operation diagnostic. */
         void writeOverlayEpochStatus(
             DeviceMoEOverlayEpochStatus *status,
@@ -1363,63 +1566,120 @@ namespace llaminar2
             if (gate_type == TensorType::FP32)
             {
                 const float *const gate_fp32 = static_cast<const float *>(gate_weights);
+                bool avx2_routed = false;
+#if defined(__AVX2__)
+                // AVX2 FMA-bound 3x4 L1d/L2-blocked FP32 router (12 YMM accumulators, 0 spills,
+                // zero 4 KiB L1d aliasing, 0-ULP bit-identical to serial AVX2 primitives::vec_dot).
+                // Outer L2-sized row-band loop keeps each `hidden` slice hot across all expert quads
+                // while each worker's static expert-quad slice stays resident in private L2/L3.
+                if (activeISALevel() == ISALevel::AVX2 &&
+                    seq_len >= 6 && num_experts >= 8 && d_model >= 16)
+                {
+                    avx2_routed = true;
+                    const int expert_quads = num_experts / 4;
+                    const int tail_start = expert_quads * 4;
+                    const int outer_row_band = chooseRouterRowBandAVX2(d_model);
+                    for (int r0 = 0; r0 < seq_len; r0 += outer_row_band)
+                    {
+                        const int rn = std::min(outer_row_band, seq_len - r0);
+                        const float *const h_slice = hidden + static_cast<size_t>(r0) * d_model;
+                        float *const l_slice = result.router_logits.data() + static_cast<size_t>(r0) * num_experts;
+#pragma omp for schedule(static) nowait
+                        for (int eq = 0; eq < expert_quads; ++eq)
+                        {
+                            routerFP32AllRows4ExpertsAVX2(
+                                gate_fp32, h_slice, l_slice,
+                                rn, eq * 4, num_experts, d_model);
+                        }
+                    }
+                    if (tail_start < num_experts)
+                    {
+#pragma omp for schedule(static) nowait
+                        for (int expert = tail_start; expert < num_experts; ++expert)
+                        {
+                            const float *weights = gate_fp32 + static_cast<size_t>(expert) * d_model;
+                            for (int row = 0; row < seq_len; ++row)
+                                result.router_logits[static_cast<size_t>(row) * num_experts + expert] =
+                                    primitives::vec_dot(weights, hidden + static_cast<size_t>(row) * d_model, d_model);
+                        }
+                    }
+#pragma omp barrier
+                }
+#endif
                 // For prefill/grouped M >= 8, block experts into L2-resident 8-expert groups
                 // as the outer workshare loop and evaluate 4 rows x 2 experts (16 ZMM chains)
                 // so weights stay in private L2 across all rows instead of streaming from L3/DRAM.
                 constexpr int kExpertBlock = 8;
                 const int expert_blocks = (num_experts + kExpertBlock - 1) / kExpertBlock;
                 const int active_workers = std::max(1, omp_get_num_threads());
-                if (seq_len >= 4 && expert_blocks >= active_workers)
+                if (avx2_routed)
                 {
-#pragma omp for schedule(static)
-                    for (int eb = 0; eb < expert_blocks; ++eb)
+                }
+                else if (seq_len >= 4 && expert_blocks >= active_workers)
+                {
+                    // 2D L2-resident blocking: when M * d_model > 512 KiB (prefill), sweep
+                    // 32-row activation panels (256 KiB @ H=2048) in the outer loop so all
+                    // threads share L2/L3-hot activations across expert blocks instead of
+                    // streaming all M rows from DRAM once per expert block.
+                    constexpr int kRowTileBlock = 8; // 8 * 4 = 32 rows
+                    const int row_tile_blocks = (seq_len >= 32)
+                        ? ((row_tiles + kRowTileBlock - 1) / kRowTileBlock)
+                        : 1;
+                    for (int rb = 0; rb < row_tile_blocks; ++rb)
                     {
-                        const int e_begin = eb * kExpertBlock;
-                        const int e_end = std::min(e_begin + kExpertBlock, num_experts);
-                        for (int tile = 0; tile < row_tiles; ++tile)
+                        const int t_begin = (row_tile_blocks == 1) ? 0 : rb * kRowTileBlock;
+                        const int t_end = (row_tile_blocks == 1) ? row_tiles : std::min(t_begin + kRowTileBlock, row_tiles);
+#pragma omp for schedule(static) nowait
+                        for (int eb = 0; eb < expert_blocks; ++eb)
                         {
-                            const int first_row = tile * 4;
-                            const bool full4 = (seq_len - first_row >= 4);
-                            int expert = e_begin;
-                            if (full4)
+                            const int e_begin = eb * kExpertBlock;
+                            const int e_end = std::min(e_begin + kExpertBlock, num_experts);
+                            for (int tile = t_begin; tile < t_end; ++tile)
                             {
-                                for (; expert + 2 <= e_end; expert += 2)
+                                const int first_row = tile * 4;
+                                const bool full4 = (seq_len - first_row >= 4);
+                                int expert = e_begin;
+                                if (full4)
                                 {
-                                    primitives::vec_dot_four_rows_two_weights(
-                                        gate_fp32 + static_cast<size_t>(expert) * d_model,
-                                        gate_fp32 + static_cast<size_t>(expert + 1) * d_model,
-                                        hidden + static_cast<size_t>(first_row) * d_model,
-                                        d_model, static_cast<size_t>(d_model),
-                                        result.router_logits.data() +
-                                            static_cast<size_t>(first_row) * num_experts + expert,
-                                        static_cast<size_t>(num_experts));
+                                    for (; expert + 2 <= e_end; expert += 2)
+                                    {
+                                        primitives::vec_dot_four_rows_two_weights(
+                                            gate_fp32 + static_cast<size_t>(expert) * d_model,
+                                            gate_fp32 + static_cast<size_t>(expert + 1) * d_model,
+                                            hidden + static_cast<size_t>(first_row) * d_model,
+                                            d_model, static_cast<size_t>(d_model),
+                                            result.router_logits.data() +
+                                                static_cast<size_t>(first_row) * num_experts + expert,
+                                            static_cast<size_t>(num_experts));
+                                    }
+                                    for (; expert < e_end; ++expert)
+                                    {
+                                        primitives::vec_dot_four_rows(
+                                            gate_fp32 + static_cast<size_t>(expert) * d_model,
+                                            hidden + static_cast<size_t>(first_row) * d_model,
+                                            d_model, static_cast<size_t>(d_model),
+                                            result.router_logits.data() +
+                                                static_cast<size_t>(first_row) * num_experts + expert,
+                                            static_cast<size_t>(num_experts));
+                                    }
                                 }
-                                for (; expert < e_end; ++expert)
+                                else
                                 {
-                                    primitives::vec_dot_four_rows(
-                                        gate_fp32 + static_cast<size_t>(expert) * d_model,
-                                        hidden + static_cast<size_t>(first_row) * d_model,
-                                        d_model, static_cast<size_t>(d_model),
-                                        result.router_logits.data() +
-                                            static_cast<size_t>(first_row) * num_experts + expert,
-                                        static_cast<size_t>(num_experts));
-                                }
-                            }
-                            else
-                            {
-                                for (; expert < e_end; ++expert)
-                                {
-                                    const float *weights = gate_fp32 + static_cast<size_t>(expert) * d_model;
-                                    for (int row = first_row; row < seq_len; ++row)
-                                        result.router_logits[
-                                            static_cast<size_t>(row) * num_experts + expert] =
-                                            primitives::vec_dot(weights,
-                                                hidden + static_cast<size_t>(row) * d_model,
-                                                d_model);
+                                    for (; expert < e_end; ++expert)
+                                    {
+                                        const float *weights = gate_fp32 + static_cast<size_t>(expert) * d_model;
+                                        for (int row = first_row; row < seq_len; ++row)
+                                            result.router_logits[
+                                                static_cast<size_t>(row) * num_experts + expert] =
+                                                primitives::vec_dot(weights,
+                                                    hidden + static_cast<size_t>(row) * d_model,
+                                                    d_model);
+                                    }
                                 }
                             }
                         }
                     }
+#pragma omp barrier
                 }
                 else
                 {

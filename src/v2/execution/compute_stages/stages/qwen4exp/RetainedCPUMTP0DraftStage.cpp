@@ -40,6 +40,7 @@
 #include "execution/compute_stages/stages/TPAllreduceStage.h"
 #include "execution/compute_stages/stages/qwen4exp/Qwen4ExpBranchConcatStage.h"
 #include "execution/compute_stages/stages/qwen4exp/Qwen4ExpPrimitiveStage.h"
+#include "models/qwen4exp/Qwen4ExpCPUMegakernelWorkspace.h"
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
 #include "execution/local_execution/graph/LocalMegakernelLowering.h"
 #include "kernels/IKVCache.h"
@@ -114,10 +115,9 @@ namespace
     constexpr int kMTP0MaxLocalQHeads = 64;
     constexpr int kMTP0MaxHeadDim = 256;
 
-    inline const std::string kMTP0RoundedA = "cpu_megakernel_rounded_a";
-    inline const std::string kMTP0FFNRoutedScratch = "cpu_megakernel_ffn_routed_scratch";
-
-    inline size_t alignUp64(size_t bytes) noexcept { return (bytes + 63u) & ~size_t{63u}; }
+    inline const std::string &kMTP0RoundedA = kCPUMegakernelRoundedA;
+    inline const std::string &kMTP0FFNRoutedScratch = kCPUMegakernelFFNRoutedScratch;
+    using MTP0FFNRoutedLayout = CPUMegakernelFFNRoutedLayout;
 
     inline void requireMTP0(bool condition, const char *message)
     {
@@ -1059,34 +1059,6 @@ namespace
             return false;
         }
     }
-
-    struct MTP0FFNRoutedLayout
-    {
-        size_t gate_offset = 0;
-        size_t up_offset = 0;
-        size_t down_offset = 0;
-        size_t swiglu_q8_offset = 0;
-        size_t splitk_offset = 0;
-        size_t total_bytes = 0;
-
-        static MTP0FFNRoutedLayout compute(size_t top_k, size_t inter, size_t d_model) noexcept
-        {
-            MTP0FFNRoutedLayout l{};
-            size_t cur = 0;
-            l.gate_offset = cur;
-            cur = alignUp64(cur + top_k * inter * sizeof(float));
-            l.up_offset = cur;
-            cur = alignUp64(cur + top_k * inter * sizeof(float));
-            l.down_offset = cur;
-            cur = alignUp64(cur + top_k * d_model * sizeof(float));
-            l.swiglu_q8_offset = cur;
-            cur = alignUp64(cur + (top_k + 1u) * ((inter + 31u) / 32u) * sizeof(Q8_1Block));
-            l.splitk_offset = cur;
-            cur = alignUp64(cur + CPUNativeQuantisedGemmKernel::kStandaloneMoESplitKScratchFloats * sizeof(float));
-            l.total_bytes = cur;
-            return l;
-        }
-    };
 
     /** @brief Merge StageBufferContract, StageBufferRequirements, and WorkspaceRequirements from contracted nodes. */
     struct MTP0ContractedMetadata
@@ -2581,6 +2553,34 @@ namespace
                         }
                         cpu::retainedTeamBarrier();
                     }
+                }
+                else
+#endif
+#if defined(__AVX2__)
+                if (isa >= ISALevel::AVX2 && ((chunk_start + local_chunks) * 64 <= H))
+                {
+                    const Q8_1Block *rows4[4] = {
+                        fc_q8_.data(),
+                        fc_q8_.data() + static_cast<size_t>(blocks_k),
+                        fc_q8_.data() + static_cast<size_t>(2 * blocks_k),
+                        fc_q8_.data() + static_cast<size_t>(3 * blocks_k),
+                    };
+                    const int bpt = (packed.blocks_per_row + k_tiles - 1) / k_tiles;
+#pragma omp for schedule(static) nowait
+                    for (int lc = 0; lc < local_chunks; ++lc)
+                    {
+                        const int chunk = chunk_start + lc;
+                        alignas(64) float out4[4][64];
+                        CPUNativeQuantisedGemmKernel::project_multi_row_chunk_ordered(
+                            packed, rows4, 4, out4, chunk, 64, k_tiles, bpt, isa);
+                        for (int row = 0; row < 4; ++row)
+                        {
+                            float *row_dst = dst_base + static_cast<size_t>(row) * static_cast<size_t>(local_n) +
+                                             static_cast<size_t>(lc) * 64u;
+                            std::memcpy(row_dst, out4[row], 64u * sizeof(float));
+                        }
+                    }
+                    cpu::retainedTeamBarrier();
                 }
                 else
 #endif

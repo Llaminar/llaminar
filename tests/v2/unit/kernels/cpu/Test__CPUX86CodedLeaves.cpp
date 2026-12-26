@@ -1260,9 +1260,10 @@ namespace llaminar2::test
                                 continue;
                             const auto dims = FusedProjectionEvidenceDimensions::from(descriptors[p], plan.projections[p],
                                 lanes == 16 ? ISAPath::AVX512 : ISAPath::AVX2, true);
-                            EXPECT_EQ(dims.panel_row_tile, split ? 1 : 2) << p;
+                            const int expected_tile = lanes == 8 ? 4 : (split ? 1 : 2);
+                            EXPECT_EQ(dims.panel_row_tile, expected_tile) << p;
                             const auto tags = dims.tags();
-                            EXPECT_EQ(tags.at("physical_row_tile"), split ? "1" : "2") << p;
+                            EXPECT_EQ(tags.at("physical_row_tile"), std::to_string(expected_tile)) << p;
                             EXPECT_EQ(tags.at("route"), "prefill_x86_packed_panel_rows") << p;
                         }
                         const auto reset = [&] { for (auto &bank : actual) std::fill(bank.begin(), bank.end(), dirty); };

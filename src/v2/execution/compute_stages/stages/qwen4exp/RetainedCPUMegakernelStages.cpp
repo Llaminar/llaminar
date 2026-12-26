@@ -42,6 +42,7 @@
 #include "execution/compute_stages/stages/qwen4exp/Qwen4ExpHyperconnectionBuilder.h"
 #include "execution/compute_stages/stages/qwen4exp/Qwen4ExpPrimitiveStage.h"
 #include "execution/compute_stages/stages/qwen4exp/QwenSparseAttentionStage.h"
+#include "models/qwen4exp/Qwen4ExpCPUMegakernelWorkspace.h"
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
 #include "execution/local_execution/graph/LocalMegakernelLowering.h"
 #include "kernels/IKVCache.h"
@@ -106,43 +107,6 @@ namespace
     using cpu::native_quantised::NativeQuantisedFusedRowsPlan;
 
     constexpr size_t kDefaultPartialScratchFloats = 262144u; ///< Fallback partial capacity only if no workspace is bound.
-    inline const std::string kCPUMegakernelRoundedA = "cpu_megakernel_rounded_a";
-    inline const std::string kCPUMegakernelFFNRoutedScratch = "cpu_megakernel_ffn_routed_scratch";
-
-    inline size_t alignUp64(size_t bytes) noexcept { return (bytes + 63u) & ~size_t{63u}; }
-
-    /**
-     * @brief Compute shared FFN routed scratch byte offsets inside one 64-byte-aligned
-     *        device workspace slab reused across all FFN megakernel layers (L3-hot!).
-     */
-    struct CPUMegakernelFFNRoutedLayout
-    {
-        size_t gate_offset = 0;
-        size_t up_offset = 0;
-        size_t down_offset = 0;
-        size_t swiglu_q8_offset = 0;
-        size_t splitk_offset = 0;
-        size_t total_bytes = 0;
-
-        static CPUMegakernelFFNRoutedLayout compute(size_t top_k, size_t inter, size_t d_model) noexcept
-        {
-            CPUMegakernelFFNRoutedLayout l{};
-            size_t cur = 0;
-            l.gate_offset = cur;
-            cur = alignUp64(cur + top_k * inter * sizeof(float));
-            l.up_offset = cur;
-            cur = alignUp64(cur + top_k * inter * sizeof(float));
-            l.down_offset = cur;
-            cur = alignUp64(cur + top_k * d_model * sizeof(float));
-            l.swiglu_q8_offset = cur;
-            // Reserve (top_k + 1) SwiGLU Q8_1 rows so shared_expert can fuse as route `top_k`.
-            cur = alignUp64(cur + (top_k + 1u) * ((inter + 31u) / 32u) * sizeof(Q8_1Block));
-            l.splitk_offset = cur;
-            cur = alignUp64(cur + CPUNativeQuantisedGemmKernel::kStandaloneMoESplitKScratchFloats * sizeof(float));
-            l.total_bytes = cur;
-            return l;
-        }
-    };
 
     struct CPUProjectionHandle;
     inline size_t maxPartialFloatsForHandle(const CPUProjectionHandle &h);
@@ -734,6 +698,14 @@ namespace
                         cpu::retainedTeamBarrier();
                     return (on_cols_desc_idx >= 0 && on_cols_desc_idx < num_descs && on_cols_written != nullptr);
                 }
+            }
+            if (isa == ISALevel::AVX2 && num_descs >= 1 && num_descs <= 8 && nt > 1 &&
+                cpu::native_quantised::gemv_native_quantised_bundle_avx2_contiguous_in_team(
+                    active_q8, descs, num_descs, k_blocks, on_cols_desc_idx, on_cols_written, on_cols_ctx))
+            {
+                if (!no_barrier)
+                    cpu::retainedTeamBarrier();
+                return (on_cols_desc_idx >= 0 && on_cols_desc_idx < num_descs && on_cols_written != nullptr);
             }
             if (num_descs == 1 && descs[0].bias == nullptr &&
                 (descs[0].policy_n == 0 || descs[0].policy_n == descs[0].N))
