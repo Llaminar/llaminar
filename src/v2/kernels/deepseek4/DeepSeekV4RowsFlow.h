@@ -94,13 +94,36 @@ namespace llaminar2::deepseek4::decode_flow
         static constexpr unsigned kReservedJobs = 2u + 2u * kMaxRows; ///< Output blocks from PreAttentionSchedule::firstJob() on whose single jobs others wait for.
         static constexpr unsigned kNone = ~0u;
         /**
+         * @return Early blocks, from block one on, that hold a panel of query B in a forward that scores nothing. The index heads take so many blocks that not every
+         * panel has a holder of its own, and all heads would wait for a second round of these few. Without scores nobody waits for the index heads.
+         */
+        DSV4_ROWS_HD static unsigned lentBlocks(const PreAttentionSchedule &s, bool scoring) noexcept
+        {
+            constexpr unsigned panels = PreAttentionSchedule::kQueryPanels;
+            const unsigned missing = panels > s.query ? panels - s.query : 0u, most = (s.early - 1u) / 2u; // The others project states and finish the raw rows.
+            return !s.shortlist || scoring ? 0u : missing < most ? missing : most;
+        }
+        /**
+         * @param before Panel that block @p b had before, or kNone for its first one.
+         * @return Next panel of query B or the index query that block @p b holds, or kNone. Holders pass over the panels of lentBlocks().
+         */
+        DSV4_ROWS_HD static unsigned queryPanel(const PreAttentionSchedule &s, bool scoring, unsigned b, unsigned before) noexcept
+        {
+            const unsigned lent = lentBlocks(s, scoring);
+            if (b - 1u < lent) return before == kNone ? s.query + b - 1u : kNone;
+            if (b < s.early + PreAttentionSchedule::kRowBlocks) return kNone;
+            unsigned n = before == kNone ? s.holder(b) : before + s.query;
+            if (n - s.query < lent) n += s.query;
+            return n < s.panels() ? n : kNone;
+        }
+        /**
          * @param scoring Whether a row scores its pool.
          * @return Blocks that project the states of the compressors. The row blocks always do. The early blocks have the index heads and the scores of a shortlist to
          * compute; if no row is scored, nobody waits for those, and they project states first.
          */
         DSV4_ROWS_HD static ColumnRange stateBlocks(const PreAttentionSchedule &s, bool scoring) noexcept
         {
-            const unsigned first = scoring ? s.early : 1u;
+            const unsigned first = scoring ? s.early : 1u + lentBlocks(s, false);
             return {first, s.early + PreAttentionSchedule::kRowBlocks - first};
         }
         /** @return Number of block @p b among stateBlocks(), or kNone. The row blocks come first: they have the inputs at once. */
@@ -108,16 +131,17 @@ namespace llaminar2::deepseek4::decode_flow
         {
             constexpr unsigned rowBlocks = PreAttentionSchedule::kRowBlocks;
             if (b - s.early < rowBlocks) return b - s.early; // Huge for blocks in front of the range.
-            return !scoring && b && b < s.early ? rowBlocks + b - 1u : kNone;
+            const unsigned first = 1u + lentBlocks(s, scoring);
+            return !scoring && b >= first && b < s.early ? rowBlocks + b - first : kNone;
         }
         /**
          * @param states Whether the layer has compressors.
-         * @return Blocks that take no key and value tasks: every row would wait for them until their states are done. With scores the tasks wait for those longer than
+         * @return Blocks that take no key and value tasks: every row would wait for them until their states or index heads are done. With scores the tasks wait for those longer than
          * for the states, and leaving blocks out would only make the others slower.
          */
         DSV4_ROWS_HD static ColumnRange busyBlocks(const PreAttentionSchedule &s, bool states, bool scoring) noexcept
         {
-            return states && !scoring ? stateBlocks(s, false) : ColumnRange{s.early, 0u};
+            return states && !scoring ? ColumnRange{1u, s.early + PreAttentionSchedule::kRowBlocks - 1u} : ColumnRange{s.early, 0u};
         }
         /** @return Number of block @p b among workers(), or kNone. */
         DSV4_ROWS_HD static unsigned worker(const PreAttentionSchedule &s, ColumnRange busy, unsigned b) noexcept

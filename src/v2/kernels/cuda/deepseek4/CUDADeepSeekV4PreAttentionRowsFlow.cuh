@@ -660,10 +660,11 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
             residual::collapse(readOf(args, own), banks[row].residual, all.tag(row), worker, bank);
             all.phase(row).arrive(Hidden);
         }
-        if (b() - 1u < rows)
+        const auto rawRow = [&] { return b() - 1u - RowsSchedule::lentBlocks(roles(), scoring()); }; // Huge for the blocks in front.
+        if (rawRow() < rows)
         {
             // ---- raw rows
-            const unsigned r = b() - 1u;
+            const unsigned r = rawRow();
             const auto head = fixedHead<512, true, ActivationQuant::FP8NopeBF16Rope>(headOf(args.rawFinish, all[r], all[r].normal[1]));
             const HeadConstants constants = headConstants(head);
             all.common().await(RawState, Schedule::kRawPanels);
@@ -714,6 +715,37 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                     [&](unsigned r, unsigned group) { all.phase(r).arrive(matrices.event(group)); });
             }
         }
+        // ---- query B and the index query. The scores need the index query first; without them only query B is on the critical path.
+#pragma unroll 1
+        for (unsigned n = RowsSchedule::queryPanel(roles(), scoring(), b(), RowsSchedule::kNone); n != RowsSchedule::kNone;
+             n = RowsSchedule::queryPanel(roles(), scoring(), b(), n))
+        {
+            const auto resident = [&] { return n < roles().query || b() < roles().early; }; // The first panel of a block arrives before its row does.
+            const bool front = Selected && scoring(), index = front ? n < Schedule::kIndexPanels : n >= Schedule::kQueryPanels;
+            const unsigned number = front ? (index ? n : n - Schedule::kIndexPanels) : (index ? n - Schedule::kQueryPanels : n);
+            const auto &matrix = index ? exact.indexQuery : exact.queryB;
+            const auto *const codes = matrix.codes + std::size_t(number) * held_panel::kBytes;
+            if (resident()) held_panel::hold<2>(codes, held_panel::kRows, panel);
+            else held_panel::hold<8>(codes, held_panel::kRows, panel);
+            if (resident())
+            {
+                all.common().await(QueryA, Schedule::kQueryAPanels);
+                if (n < rows)
+                {
+                    // One block normalizes a row for all.
+                    HeadNormRopeArgs a = args.queryBottleneck;
+                    a.data = all[n].normal[0];
+                    normalizeBottleneck(a, panel);
+#pragma unroll
+                    for (unsigned k = 0; k < 4; ++k) table.inputs[n].query[threadIdx.x + 256u * k] = panel.row()[threadIdx.x + 256u * k];
+                    all.common().arrive(Normalized);
+                }
+                all.common().await(Normalized, rows);
+            }
+            rows_panel::projectNarrow(rows, [&](unsigned r) { return table.inputs[r].query; }, matrix.exponents + (number >> 1) * 8u,
+                [&](unsigned r, unsigned column, float y) { (index ? all[r].indexQuery : all[r].query)[64u * number + column] = y; }, panel);
+            all.common().arrive(index ? IndexQuery : QueryB);
+        }
         if (Selected && b() && b() < roles().early) // Block zero has no head.
         {
             // ---- index heads, then the scores: held keys serve every row
@@ -753,38 +785,6 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                     scoreWide(indexerOf(indexer, all[r]), all[r].partial, visible, first, bank);
                     if (first + stride >= visible) all.phase(r).arrive(Scores);
                 }
-            }
-        }
-        if (holder() < roles().panels())
-        {
-            // ---- query B and the index query. The scores need the index query first; without them only query B is on the critical path.
-#pragma unroll 1
-            for (unsigned n = holder(); n < roles().panels(); n += roles().query)
-            {
-                const bool front = Selected && scoring(), index = front ? n < Schedule::kIndexPanels : n >= Schedule::kQueryPanels;
-                const unsigned number = front ? (index ? n : n - Schedule::kIndexPanels) : (index ? n - Schedule::kQueryPanels : n);
-                const auto &matrix = index ? exact.indexQuery : exact.queryB;
-                const auto *const codes = matrix.codes + std::size_t(number) * held_panel::kBytes;
-                if (n < roles().query) held_panel::hold<2>(codes, held_panel::kRows, panel);
-                else held_panel::hold<8>(codes, held_panel::kRows, panel);
-                if (n < roles().query)
-                {
-                    all.common().await(QueryA, Schedule::kQueryAPanels);
-                    if (n < rows)
-                    {
-                        // One block normalizes a row for all.
-                        HeadNormRopeArgs a = args.queryBottleneck;
-                        a.data = all[n].normal[0];
-                        normalizeBottleneck(a, panel);
-#pragma unroll
-                        for (unsigned k = 0; k < 4; ++k) table.inputs[n].query[threadIdx.x + 256u * k] = panel.row()[threadIdx.x + 256u * k];
-                        all.common().arrive(Normalized);
-                    }
-                    all.common().await(Normalized, rows);
-                }
-                rows_panel::projectNarrow(rows, [&](unsigned r) { return table.inputs[r].query; }, matrix.exponents + (number >> 1) * 8u,
-                    [&](unsigned r, unsigned column, float y) { (index ? all[r].indexQuery : all[r].query)[64u * number + column] = y; }, panel);
-                all.common().arrive(index ? IndexQuery : QueryB);
             }
         }
         if (holder() < heads * rows)
