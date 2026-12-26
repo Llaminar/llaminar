@@ -75,6 +75,8 @@ namespace llaminar2
         runtime.lm_head_shadow_screen_policy = rank_plan_.runtime.lm_head_shadow_screen_policy;
         if (!rank_plan_.runtime.rank_ordered_resources.empty())
             runtime.rank_ordered_resources = rank_plan_.runtime.rank_ordered_resources;
+        if (!rank_plan_.runtime.native_collective_memory.empty())
+            runtime.native_collective_memory = rank_plan_.runtime.native_collective_memory;
     }
 
     AdmittedMoEPipelineMemory AdmittedMoEPipelineMemory::admit(
@@ -124,6 +126,8 @@ namespace llaminar2
         bindOriginalPipelineSource(parent,policy.native_context_preparation);
         if (!policy.rank_ordered_resources.empty())
             parent.runtime.rank_ordered_resources = policy.rank_ordered_resources;
+        if (!policy.native_collective_memory.empty())
+            parent.runtime.native_collective_memory = policy.native_collective_memory;
         AdmittedMoEPipelineMemory result(parent);
         result.global_pipeline_ = topology.globalPipeline();
         result.stages_.reserve(topology.pipelineStages().size());
@@ -137,9 +141,15 @@ namespace llaminar2
             throw std::invalid_argument("MoE pipeline descriptor differs from the model's main-layer manifest");
         const auto declaration=[&](const ResolvedMoEPipelineStage& child,bool own_source) {
             AdmittedMoEPipelineStage stage(child);
+            // Every stage carries the total of its card; the planner charges a card once.
+            if (!policy.candidate_rank_budgets.empty())
+                stage.rank_plan_.runtime.native_collective_memory =
+                    policy.candidate_rank_budgets.at(stage.rank_plan_.rank).native_collective_memory;
             if(own_source)
             {
                 bindOriginalPipelineSource(stage.rank_plan_,policy.native_context_preparation);
+                if (!policy.native_collective_memory.empty())
+                    stage.rank_plan_.runtime.native_collective_memory = policy.native_collective_memory;
                 if (!policy.rank_ordered_resources.empty() && stage.rank_plan_.usesLocalTP())
                 {
                     stage.rank_plan_.runtime.rank_ordered_resources.clear();

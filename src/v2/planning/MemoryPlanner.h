@@ -478,6 +478,7 @@ struct DevicePlanConfig
      */
     std::optional<CollectiveBackendType> local_tp_backend;
     std::optional<RankOrderedNativeResources> rank_ordered_resources; ///< Original communicator quote for this physical participant.
+    std::size_t native_collective_bytes = 0; ///< Memory of the native collective library on this card; charged once per card, not per graph owner.
 
     /** Exact PP parent ownership, independent of transport leadership and TP sharding. */
     PipelineForwardOnlyGraphOwner pipeline_forward_only_graph_owner = PipelineForwardOnlyGraphOwner::None;

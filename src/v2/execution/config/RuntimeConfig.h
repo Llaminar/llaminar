@@ -18,6 +18,7 @@
 #pragma once
 
 #include "collective/RankOrderedNativeResources.h"
+#include "collective/NativeCollectiveProcessMemory.h"
 #include "config/DeepSeekV4RoutedPrefillArithmetic.h"
 
 #include "../../backends/ComputeBackend.h"
@@ -2262,6 +2263,7 @@ struct ServingGeometry
         /** Original selected-worker source owner; immutable mandatory BOM precedes all optional quotas. */
         std::shared_ptr<NativeContextPreparation> native_context_preparation;
         std::vector<RankOrderedNativeResources> rank_ordered_resources; ///< Original LocalTP's cold native connector quote.
+        std::vector<NativeCollectiveDeviceMemory> native_collective_memory; ///< One entry per card of this rank, also for a card that runs without NCCL now.
 
         /// Optional startup intent resolved before participant BOMs; never a live DebugEnv
         /// reference.

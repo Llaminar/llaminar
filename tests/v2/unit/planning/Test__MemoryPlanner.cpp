@@ -11,6 +11,7 @@
  * Per-layer CPU packet roots retain their own exact backing allocation claims.
  */
 
+#include "collective/NativeCollectiveQualifiedLimits.h"
 #include "execution/compute_stages/stages/CPULMHeadShadowScreen.h"
 #include "execution/moe/MoEOverlayActivationBatchInventory.h"
 #include "execution/local_execution/engine/ForwardGraphTypes.h"
@@ -2676,6 +2677,94 @@ TEST(Test__MemoryPlanner, NativeRankOrderedConnectorStorageHasOnePhysicalBOM)
     cfg.local_tp_backend = CollectiveBackendType::RCCL;
     cfg.rank_ordered_resources->device = DeviceId::rocm(2);
     EXPECT_THROW((void)MemoryPlanner::plan(profile, {cfg}), std::invalid_argument);
+}
+
+/** @test The memory of the collective library is charged once per card, also on a card that has no communicator now. */
+TEST(Test__MemoryPlanner, NativeCollectiveLibraryMemoryIsChargedOncePerCard)
+{
+    const auto profile = createTestProfile();
+    DevicePlanConfig cfg;
+    cfg.device = DeviceId::cuda(0); cfg.world_rank = 0;
+    cfg.device_compute_units = 132;
+    cfg.device_total_bytes = cfg.device_free_bytes = 32ull << 30;
+    cfg.max_seq_len = 512; cfg.activation_seq_len = 64;
+    cfg.associated_host_memory = PhysicalMemoryResource{0, DeviceId::cpu(), 128ull << 30, 128ull << 30};
+    constexpr std::size_t held = std::size_t{710} << 20;
+    const auto charged = [&](std::vector<DevicePlanConfig> configs)
+    {
+        const auto plan = MemoryPlanner::plan(profile, configs);
+        const auto *card = plan.physicalPlan().find({0, cfg.device});
+        return card ? card->bytes(PhysicalMemoryOwner::LocalCollective) : 0u;
+    };
+    for (const bool communicator : {false, true})
+    {
+        SCOPED_TRACE(communicator);
+        cfg.native_collective_bytes = 0;
+        if (communicator) cfg.local_tp_backend = CollectiveBackendType::NCCL;
+        const auto one = charged({cfg}), two = charged({cfg, cfg});
+        cfg.native_collective_bytes = held;
+        EXPECT_EQ(charged({cfg}) - one, held);
+        EXPECT_EQ(charged({cfg, cfg}) - two, held) << "two graph owners on one card share one library";
+    }
+}
+
+/** @test Read, create, destroy, read again, create: each reading leads to the same total, whatever it had already seen. */
+TEST(Test__MemoryPlanner, NativeCollectiveLibraryMemoryIsNeitherLostNorCountedTwice)
+{
+    using Memory = NativeCollectiveProcessMemory;
+    const auto card = DeviceId::cuda(61); // No such card: the amounts belong to this test alone.
+    constexpr long long mib = 1 << 20, total = 95320 * mib;
+    long long free = total;
+    const auto item = [&](std::size_t held_at_reading) { return static_cast<long long>(Memory::unseenBytes(Memory::heldBytes(card), held_at_reading)); };
+    const auto first_free = free; const auto first_held = Memory::heldBytes(card);
+    EXPECT_EQ(first_held, 0u);
+    free -= 710 * mib; EXPECT_EQ(Memory::charge(card, 710 * mib), 710 * mib);
+    EXPECT_EQ(first_free - item(first_held), free);
+    free += 290 * mib; EXPECT_EQ(Memory::release(card, 290 * mib, 710 * mib), std::size_t(290 * mib));
+    EXPECT_EQ(first_free - item(first_held), free) << "a card without a communicator still misses what the library keeps";
+    const auto second_free = free; const auto second_held = Memory::heldBytes(card);
+    EXPECT_EQ(item(second_held), 0);
+    free -= 292 * mib; EXPECT_EQ(Memory::charge(card, 292 * mib), 712 * mib);
+    EXPECT_EQ(first_free - item(first_held), free) << "retained start: the plan still uses the first reading";
+    EXPECT_EQ(second_free - item(second_held), free) << "new reading: only the new communicator is missing";
+    // A foreign release cannot take back more than this communicator was charged with.
+    EXPECT_EQ(Memory::release(card, 5000 * mib, 292 * mib), std::size_t(292 * mib));
+    EXPECT_EQ(Memory::release(card, -3 * mib, 292 * mib), 0u);
+    EXPECT_EQ(Memory::heldBytes(card), std::size_t(420 * mib));
+    // A reset of the card frees the rest. A plan with a reading from before it adds only what is new beyond that.
+    const auto reset_free = free; const auto reset_held = Memory::heldBytes(card);
+    free += 420 * mib; Memory::forget(card);
+    EXPECT_EQ(Memory::heldBytes(card), 0u);
+    free -= 710 * mib; EXPECT_EQ(Memory::charge(card, 710 * mib), 710 * mib);
+    EXPECT_EQ(reset_free - item(reset_held), free);
+    Memory::forget(card);
+    EXPECT_THROW((void)Memory::heldBytes(DeviceId::cpu()), std::invalid_argument);
+}
+
+/** @test The bound covers the measured amounts; a backend without a measurement has none. */
+TEST(Test__MemoryPlanner, NativeCollectiveBoundsCoverTheMeasuredAmounts)
+{
+    constexpr std::size_t mib = std::size_t{1} << 20;
+    EXPECT_GE(nativeCollectiveUpperBytes(DeviceType::CUDA, 1).value(), 710 * mib);
+    EXPECT_GE(nativeCollectiveUpperBytes(DeviceType::CUDA, 1, true).value(), 292 * mib);
+    EXPECT_EQ(nativeCollectiveUpperBytes(DeviceType::CUDA, 2).value(), 1536 * mib);
+    EXPECT_EQ(nativeCollectiveUpperBytes(DeviceType::CUDA, 0).value(), 0u);
+    EXPECT_FALSE(nativeCollectiveUpperBytes(DeviceType::ROCm, 1));
+    for (const auto &row : kNativeCollectiveQualifiedLimits) EXPECT_EQ(row.evidence_sha256.size(), 64u);
+}
+
+/** @test Communicators are counted per card; groups without a native communicator add nothing. */
+TEST(Test__MemoryPlanner, NativeCollectiveBoundsCountTheCommunicatorsOfEachCard)
+{
+    constexpr std::size_t mib = std::size_t{1} << 20;
+    const auto a = DeviceId::cuda(0), b = DeviceId::cuda(1), c = DeviceId::cuda(2), r = DeviceId::rocm(0);
+    EXPECT_TRUE(nativeCollectiveBounds({}).empty());
+    EXPECT_TRUE(nativeCollectiveBounds({{a}, {a, DeviceId::cpu()}, {r, DeviceId::rocm(1)}}).empty());
+    const auto bounds = nativeCollectiveBounds({{a, b}, {b, c}, {a, b}, {c}});
+    ASSERT_EQ(bounds.size(), 3u);
+    EXPECT_EQ(bounds[0].device, a); EXPECT_EQ(bounds[0].bytes, 1536 * mib);
+    EXPECT_EQ(bounds[1].device, b); EXPECT_EQ(bounds[1].bytes, 2048 * mib);
+    EXPECT_EQ(bounds[2].device, c); EXPECT_EQ(bounds[2].bytes, 1024 * mib);
 }
 
 /** @test Missing owners, duplicate identities, overflow and unmeasured large banks reject. */

@@ -12,6 +12,7 @@
  * source and PMA handoff. Global topology remains immutable metadata; remote
  * execution, activation transport and model-context reuse are not impersonated.
  */
+#include "collective/NativeCollectiveQualifiedLimits.h"
 #include "planning/OriginalRankCapacityExchange.h"
 #include "planning/LMHeadShadowAdmission.h"
 #include "collective/NativeCPUCollectiveProgram.h"
@@ -333,6 +334,30 @@ class MoEPipelineResidencySetup : public ::testing::TestWithParam<int> {};
 // constructs GPU-native objects that do not exist in a CPU-only build.
 #if defined(HAVE_CUDA) || defined(HAVE_ROCM)
 
+
+/** @test A pipeline candidate carries the bound for all communicators of a card, and each card is charged once, not per stage. */
+TEST(MoEPipelineMemoryAdmission, CandidatePricesTheCommunicatorsOfEveryStageOncePerCard)
+{
+    constexpr std::size_t mib = std::size_t{1} << 20;
+    PlanningGGUFFixture file(true, false, GGUFTensorType::Q4_0, 256, std::nullopt, 8, PlanningGGUFFixture::Geometry::Directory, 3);
+    const PlanningModelSource source(file.path());
+    for (const int width : {1, 2})
+    {
+        SCOPED_TRACE(width);
+        // Three stages on the same CUDA cards: one communicator each, or none with a single card.
+        const auto expected = nativeCollectiveUpperBytes(DeviceType::CUDA, width > 1 ? 3 : 0).value();
+        EXPECT_EQ(expected, width > 1 ? 2048 * mib : 0u);
+        const auto admitted = AdmittedOrchestrationCandidate::admit(threeStageProposal(source, width), source, policy());
+        for (const auto &device : admitted.devicePlans()) EXPECT_EQ(device.native_collective_bytes, expected) << device.device.toString();
+        for (int card = 0; card < width; ++card)
+        {
+            const auto *plan = admitted.physicalAdmission().plan().find({0, DeviceId::cuda(card)});
+            ASSERT_NE(plan, nullptr);
+            EXPECT_GE(plan->bytes(PhysicalMemoryOwner::LocalCollective), expected);
+            EXPECT_LT(plan->bytes(PhysicalMemoryOwner::LocalCollective), expected + 1024 * mib);
+        }
+    }
+}
 
 /** @test Serving-pool contribution at the ADMIT level: the parent serving
  *  stage charges the pool exactly ONCE (local multi-stage pipelines included);

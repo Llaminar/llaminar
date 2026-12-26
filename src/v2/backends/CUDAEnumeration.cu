@@ -13,6 +13,7 @@
 
 #include <cuda_runtime.h>
 #include "../utils/NUMATopology.h"
+#include "collective/NativeCollectiveProcessMemory.h"
 #include <vector>
 #include <string>
 #include <exception>
@@ -110,6 +111,8 @@ namespace llaminar2
                 if (select_status != cudaSuccess)
                     throw std::runtime_error("CUDA capacity observation could not select ordinal " +
                         std::to_string(i) + ": " + cudaGetErrorString(select_status));
+                // Held first: if the library grows in between, the plan counts that part twice rather than never.
+                dev.native_collective_held_bytes = NativeCollectiveProcessMemory::heldBytes(DeviceId::cuda(i));
                 const auto memory_status = cudaMemGetInfo(&free_bytes, &total_bytes);
                 if (memory_status != cudaSuccess)
                     throw std::runtime_error("CUDA capacity observation failed at ordinal " +

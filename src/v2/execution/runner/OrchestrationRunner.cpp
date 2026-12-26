@@ -52,6 +52,7 @@
  */
 
 
+#include "collective/NativeCollectiveQualifiedLimits.h"
 #include "OrchestrationRunnerInternal.h"
 #include "planning/ServingPoolAgreement.h"
 #include "execution/global/HostedPipelineActivationStorage.h"
@@ -570,7 +571,7 @@ namespace llaminar2
             // Step 3.5: Setup LOCAL PP context
             if (!run_phase(
                     "setupLocalPPContext",
-                    [&] { return setupLocalPPContext(); }))
+                    [&] { return setupLocalPPContext() && publishNativeCollectiveMemory(); }))
             {
                 return false;
             }
@@ -1090,7 +1091,7 @@ namespace llaminar2
             return false;
         if (!run_phase(
                 "setupLocalPPContext",
-                [&] { return setupLocalPPContext(); }))
+                [&] { return setupLocalPPContext() && publishNativeCollectiveMemory(); }))
             return false;
         if (!run_phase(
                 "loadWeights",
@@ -1918,6 +1919,45 @@ bool OrchestrationRunner::buildExecutionPlan()
         return *llaminar2::gatherClusterInventory(mpi_ctx_, config_.hostfile);
     }
 
+    bool OrchestrationRunner::checkRoomForNativeCollective(const std::vector<GlobalDeviceAddress> &devices)
+    {
+        if (devices.size() < 2) return true;
+        for (const auto &address : devices)
+        {
+            const auto device = address.toLocalDeviceId();
+            if (!device.is_gpu()) return true; // Not a native collective.
+            const auto held = NativeCollectiveProcessMemory::heldBytes(device);
+            const auto bound = nativeCollectiveUpperBytes(device.type, 1, held != 0u);
+            if (!bound) continue;
+            const auto &gpus = cluster_inventory_.ranks.at(plan_.rank).gpus;
+            const auto observed = std::find_if(gpus.begin(), gpus.end(), [&](const auto &gpu)
+                { return gpu.type == device.type && gpu.local_device_id == device.ordinal; });
+            if (observed == gpus.end())
+                return setError("Native collective setup: " + device.toString() + " is absent from the rank inventory");
+            const auto room = PhysicalMemoryAuthority::admissionCapacity(
+                observed->free_memory_bytes, config_.memoryLimitBytes(device.type));
+            const auto unseen = NativeCollectiveProcessMemory::unseenBytes(held, observed->native_collective_held_bytes);
+            if (unseen > room || *bound > room - unseen)
+                return setError("Native collective setup: " + device.toString() + " (" + observed->name + ") needs up to " +
+                    std::to_string(*bound) + " bytes for a communicator, but " + std::to_string(room > unseen ? room - unseen : 0u) +
+                    " bytes are available within its memory limit");
+        }
+        return true;
+    }
+
+    bool OrchestrationRunner::publishNativeCollectiveMemory()
+    {
+        plan_.runtime.native_collective_memory.clear();
+        for (const auto &gpu : cluster_inventory_.ranks.at(plan_.rank).gpus)
+        {
+            const DeviceId device{gpu.type, gpu.local_device_id};
+            const auto bytes = NativeCollectiveProcessMemory::unseenBytes(
+                NativeCollectiveProcessMemory::heldBytes(device), gpu.native_collective_held_bytes);
+            if (bytes) plan_.runtime.native_collective_memory.push_back({device, bytes});
+        }
+        return true;
+    }
+
     bool OrchestrationRunner::setupLocalTPContext()
     {
         // Pipeline graphs (both named-domain global PP and rank-local PP) own
@@ -1950,6 +1990,7 @@ bool OrchestrationRunner::buildExecutionPlan()
                     all_cuda_local_tp;
                 if (!admit_measured_peer_push)
                     return true;
+                if (!checkRoomForNativeCollective(devices)) return false;
                 auto stage_ctx = createLocalTPContext(
                     devices,
                     weights,
@@ -2027,6 +2068,7 @@ bool OrchestrationRunner::buildExecutionPlan()
         const bool admit_measured_peer_push =
             (config_.moe_routed_expert_plan && config_.moe_routed_expert_plan->usesGFX906MI50Kernels()) ||
             all_cuda_local_tp;
+        if (!checkRoomForNativeCollective(plan_.local_tp_devices)) return false;
         local_tp_ctx_ = createLocalTPContext(
             plan_.local_tp_devices,
             plan_.local_tp_weights,
@@ -3010,11 +3052,10 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
         if (retained_prepared_weight_plan_validated_)
         {
             /*
-             * The retained pool is already absent from driver-reported free
-             * memory and is credited explicitly below. Refresh after the
-             * previous runner's topology has retired; a process-start snapshot
-             * would otherwise reject valid reuse or admit against bytes owned
-             * by a now-retired external process.
+             * The retained pool is credited explicitly below. This borrows the
+             * original source and reads no free memory: the plan keeps the
+             * reading of buildExecutionPlan(), and what the native collective
+             * library took since then is an item of its own.
              */
             if (!prepareRankLocalGPUContexts(
                     rankLocalGPUExecutionDevices(

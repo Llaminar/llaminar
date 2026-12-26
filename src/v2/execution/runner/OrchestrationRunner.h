@@ -686,6 +686,13 @@ namespace llaminar2
          * @brief Gather cluster inventory for plan building
          */
         ClusterInventory gatherClusterInventory();
+        /**
+         * @brief Refuse a communicator that a card has no room for, before the library allocates anything.
+         * The bound is checked here, not reserved: PhysicalMemoryAuthority exists only after the model is loaded.
+         */
+        bool checkRoomForNativeCollective(const std::vector<GlobalDeviceAddress> &devices);
+        /** @brief Put what the native collective library took since the free-memory reading into the plan, for every card of this rank. */
+        bool publishNativeCollectiveMemory();
 
         /**
          * @brief Return this admission's sole immutable planning model descriptor.

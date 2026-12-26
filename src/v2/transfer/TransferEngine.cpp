@@ -44,6 +44,7 @@
 #include "backends/GPUCaptureDependencyRoster.h"
 #include "collective/BackendRouter.h"
 #include "collective/ICollectiveBackend.h"
+#include "collective/NativeCollectiveProcessMemory.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
 #include "execution/local_execution/device/WorkspaceBufferLease.h"
 #include "tensors/TensorClasses.h"
@@ -581,6 +582,10 @@ namespace llaminar2
                     ->retireExclusiveDeviceRuntimeGeneration(
                         runtime_request));
             const auto &runtime_receipt = runtime_receipts.back();
+            // The native collective library lost its memory with the runtime. After a failed reset it stays counted: a plan may be
+            // too careful, never too small.
+            if (runtime_receipt.success && runtime_receipt.reset_invoked)
+                NativeCollectiveProcessMemory::forget(retirement.device);
             if (!runtime_receipt.supported || !runtime_receipt.success ||
                 !runtime_receipt.reset_invoked ||
                 runtime_receipt.retired_generation == 0u ||

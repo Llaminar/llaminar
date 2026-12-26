@@ -29243,6 +29243,16 @@ if(HAVE_CUDA OR HAVE_ROCM)
                 LABELS "V2;Integration;ProductionTestPreflight;LocalTP;GraphCapture;CUDA;ByteExact;Geometry;Replay;Regression"
                 GPU_DEVICES 2 MPI_PROCS 1 TIMEOUT 60 NO_MODELS)
             list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PeerPushLaunchGrid_CUDA2)
+            add_executable(v2_integration_native_collective_start
+                integration/collective/Test__NativeCollectiveStart.cpp
+                integration/mpi_gtest_main.cpp)
+            target_link_libraries(v2_integration_native_collective_start PRIVATE llaminar2_core v2_test_utils GTest::gtest)
+            add_v2_test(V2_Integration_NativeCollectiveStart_CUDA2
+                COMMAND $<TARGET_FILE:v2_integration_native_collective_start>
+                    --gtest_filter=Test__NativeCollectiveStart.RefusedNormalRetainedAndAfterReset_CUDA2
+                LABELS "V2;Integration;ProductionTestPreflight;LocalTP;CUDA;Memory;Lifecycle;Regression"
+                GPU_DEVICES 2 MPI_PROCS 1 TIMEOUT 120 NO_MODELS)
+            list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_NativeCollectiveStart_CUDA2)
         endif()
         add_executable(v2_integration_peer_push_row_sharded_replay
             integration/collective/Test__PeerPushRowShardedReplay.cpp

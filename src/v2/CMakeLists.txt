@@ -2542,6 +2542,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     # Collective communication infrastructure
     collective/DeviceGroup.cpp
     collective/BackendRouter.cpp
+    collective/NativeCollectiveProcessMemory.cpp
     collective/LocalTPCollectiveInventory.cpp
     collective/backends/HostBackend.cpp
     collective/backends/MPIBackend.cpp

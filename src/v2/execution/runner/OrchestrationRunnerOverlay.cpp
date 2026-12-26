@@ -920,6 +920,7 @@ namespace llaminar2
                      .retained_host_services = RetainedHostServiceBudgetProjection::original(),
                      .native_context_preparation = plan_.runtime.native_context_preparation,
                      .rank_ordered_resources = plan_.runtime.rank_ordered_resources,
+                     .native_collective_memory = plan_.runtime.native_collective_memory,
                      .original_parent = mpi_ctx_}));
                 moe_pipeline_prepared_plan_ = MoEPipelinePreparedPlan::create(std::move(admission), model_ctx_);
             }

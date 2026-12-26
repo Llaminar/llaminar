@@ -21,6 +21,7 @@
 #include <fstream>
 #include <optional>
 #include "../utils/NUMATopology.h"
+#include "collective/NativeCollectiveProcessMemory.h"
 #include <cstring>
 #include <exception>
 #include <stdexcept>
@@ -244,6 +245,8 @@ namespace llaminar2
                 // Get free memory
                 size_t free_bytes = 0, total_bytes = 0;
                 current_device.select(i);
+                // Held first: if the library grows in between, the plan counts that part twice rather than never.
+                dev.native_collective_held_bytes=NativeCollectiveProcessMemory::heldBytes(DeviceId::rocm(i));
                 const auto memory_status=hipMemGetInfo(&free_bytes,&total_bytes);
                 if(memory_status!=hipSuccess)
                     throw std::runtime_error("ROCm capacity observation failed at ordinal "+std::to_string(i)+": "+hipGetErrorString(memory_status));

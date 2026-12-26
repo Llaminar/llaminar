@@ -9,6 +9,7 @@
  * and unsupported codebooks remain their original errors.
  */
 #include "execution/config/ServingCapacity.h"
+#include "collective/NativeCollectiveQualifiedLimits.h"
 #include "execution/config/ServingPoolMemoryDemand.h"
 #include "planning/OrchestrationCandidateAdmission.h"
 #include "execution/mtp/MTPWeightManifest.h"
@@ -35,6 +36,26 @@ namespace llaminar2
 {
     namespace
     {
+        /** @return The bound for the communicators of @p rank: one for each LocalTP stage of a pipeline, or the one of plain LocalTP. */
+        std::vector<NativeCollectiveDeviceMemory> candidateCollectiveBounds(const ResolvedRankOrchestration &rank)
+        {
+            std::vector<std::vector<DeviceId>> communicators;
+            const auto add = [&](const std::vector<GlobalDeviceAddress> &members) {
+                auto &group = communicators.emplace_back();
+                for (const auto &member : members) group.push_back(member.toLocalDeviceId());
+            };
+            const auto &plan = rank.rankPlan();
+            if (!rank.pipelineStages().empty())
+            {
+                for (const auto &stage : rank.pipelineStages())
+                    if (stage.rankPlan().usesLocalTP()) add(stage.rankPlan().local_tp_devices);
+            }
+            else if (plan.usesLocalPP())
+                for (const auto &stage : plan.local_pp_stage_tp_info) add(stage.devices);
+            else if (plan.usesLocalTP()) add(plan.local_tp_devices);
+            return nativeCollectiveBounds(communicators);
+        }
+
         /** @brief Project final per-rank table inputs from already frozen graph geometry.
          * @param profile Complete original source directory and immutable model metadata.
          * @param ranks Compiled execution ranks carrying the lossless requested policy.
@@ -199,6 +220,9 @@ namespace llaminar2
         candidate.config = compiled.front().config();
         note = compiled.front().speculationNote();
         const auto &config = candidate.config;
+        // No communicator exists yet: a candidate gets the bound, so that the automatic choice and the admission agree.
+        for (std::size_t rank = 0; rank < ranks.size(); ++rank)
+            ranks[rank].runtime.native_collective_memory = candidateCollectiveBounds(compiled[rank]);
         if (!compiled.front().pipelineStages().empty())
         {
             if (std::any_of(compiled.begin(), compiled.end(), [](const auto &rank) {
@@ -217,7 +241,8 @@ namespace llaminar2
                 budgets.push_back({
                     .host = projectPlanningHostServiceBudget(policy.retained_host_services, candidate.membership, rank.rank),
                     .native_contexts = native != policy.native_context_budgets.end()
-                        ? native->second : std::vector<PlanningNativeContextDeclaration>{}});
+                        ? native->second : std::vector<PlanningNativeContextDeclaration>{},
+                    .native_collective_memory = rank.runtime.native_collective_memory});
             }
             auto pipeline = std::make_shared<const AdmittedMoEPipelineMemory>(AdmittedMoEPipelineMemory::admit(
                 compiled.front(), model, loader, inventory, {

@@ -33,6 +33,8 @@ namespace llaminar2
     {
         RetainedHostServiceBudgetProjection host = RetainedHostServiceBudgetProjection::installed({});
         std::vector<PlanningNativeContextDeclaration> native_contexts;
+        /** @brief Bound for the communicators that this rank will create, in total for each card. */
+        std::vector<NativeCollectiveDeviceMemory> native_collective_memory;
     };
 
     /** @brief Frozen setup policy shared by discovery and live runner admission. */
@@ -50,6 +52,8 @@ namespace llaminar2
         std::shared_ptr<NativeContextPreparation> native_context_preparation;
         /** @brief Original rank-local stage LocalTP cold peer-push resource quotes; empty in source-free planning. */
         std::vector<RankOrderedNativeResources> rank_ordered_resources;
+        /** @brief Memory of the native collective library per card of this rank; the planner charges it once per card. */
+        std::vector<NativeCollectiveDeviceMemory> native_collective_memory;
         /** Same original parent used for all-rank fixed contribution/candidate/final admission metadata. */
         std::shared_ptr<IMPIContext> original_parent;
         /** Original immutable birth declarations projected before stage quotas. */

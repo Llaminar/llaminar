@@ -1071,6 +1071,7 @@ struct MemoryPlanner::SharedOwnerIdentities
 {
     std::set<std::tuple<int,std::string,RetainedHostServiceRole>> host_service_instances; ///< Typed physical instance identities, never capacity counters.
     std::set<std::tuple<int,DeviceType,int>> planning_native_contexts; ///< Immutable original endpoint identity only.
+    std::set<std::tuple<int,DeviceType,int>> native_collective_devices; ///< Cards whose collective library is already in the plan.
     std::set<const PhysicalMemoryAuthority*> native_context_sources; ///< Immutable source identity deduplication, never another capacity ledger.
     std::map<std::pair<int,DeviceId>,size_t> native_weight_source_windows; ///< One immutable serialized source-window maximum per original CPU allocator.
     std::set<std::pair<int, std::string>> prefix_archives;
@@ -2524,6 +2525,10 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             if (cfg.local_pipeline_backend.has_value())
                 collective_bytes += CollectiveMemoryEstimator::nativePipelineBoundaryBytes(*cfg.local_pipeline_backend);
         }
+        // Also without a communicator: the library keeps memory for the process after the last one is gone.
+        if (cfg.native_collective_bytes &&
+            shared.native_collective_devices.emplace(cfg.world_rank, cfg.device.type, cfg.device.ordinal).second)
+            collective_bytes = checkedAdd(collective_bytes, cfg.native_collective_bytes, "native collective library memory");
 
         // Activation estimation
         int local_n_heads = cfg.tensor_parallel_assignment.has_value()
