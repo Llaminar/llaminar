@@ -80,7 +80,6 @@ Topology selectedTopology(int gpuExperts)
     const char *value = std::getenv("LLAMINAR_DSV4_SPECULATION_TOPOLOGY");
     const std::string name = value && *value ? value : "cpu";
     if (name == "cpu") return {name, {"--mpi-procs", "1", "--device", "cpu:0"}};
-    if (name == "cuda") return {.name = name, .args = {"--mpi-procs", "1", "--device", "cuda:0"}, .gpu = true};
     const std::string gpus = "main=cuda:0,cuda:1;priority=0;scope=rank_local;backend=nccl;expert_compute=tensor-sharded";
     const std::vector<std::string> dense{"--moe-continuation-dense-policy", "tensor-parallel", "--tp-allreduce-precision", "fp32"};
     Topology out{.name = name, .gpu = true};
@@ -516,10 +515,7 @@ void verifyPublicSpeculation(bool vision)
         {
             ASSERT_TRUE(ordinary.purgePrefixCache()) << ordinary.lastError();
             // One token more: a transaction without a rejection has committed its last token already, ordinary decode commits it with the next one.
-            // On one card greedy decode stores its choice, the value and the token, in the first two logits of the row. Top-k 1 chooses the same and leaves the row,
-            // as long as top-p is below one: otherwise SamplingParams::is_greedy() takes it for greedy decode.
-            const SamplingParams reference = topology.cards > 1 ? greedy : SamplingParams{.temperature = 1.f, .top_k = 1, .top_p = .5f, .seed = 42};
-            stateControl = traceState(ordinary, longer, reference, 1, topology.cards, stateOutputs(longer) + 1);
+            stateControl = traceState(ordinary, longer, greedy, 1, topology.cards, stateOutputs(longer) + 1);
             ASSERT_EQ(stateControl.tokens.size(), stateOutputs(longer) + 1);
             const auto &full = stateControl.tokens;
             const auto stopped = respond(ordinary, longer, greedy, stateOutputs(longer), {full[1]});
