@@ -14,6 +14,7 @@ import struct
 import subprocess
 import tempfile
 import threading
+import urllib.error
 import urllib.request
 import zlib
 from contextlib import contextmanager
@@ -73,7 +74,10 @@ class Server:
         if stream:
             body["stream_options"] = {"include_usage": True}
         request = urllib.request.Request(f"{self.root}/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
-        return urllib.request.urlopen(request, timeout=REQUEST_SECONDS)
+        try:
+            return urllib.request.urlopen(request, timeout=REQUEST_SECONDS)
+        except urllib.error.HTTPError as error:
+            raise RuntimeError(f"HTTP {error.code} for {limit} tokens, {law}, {extra}: {error.read().decode(errors='replace')[:2000]}") from error
 
     def complete(self, prompt, limit: int, law: dict, **extra) -> dict:
         """Return the visible outcome of one ordinary request."""
@@ -229,24 +233,23 @@ def run_images(binary: Path, model: list, mmproj: Path) -> None:
 
 
 def command(arguments: list) -> str:
-    """Return the output of one command that must succeed. Its counters tell whether it speculated."""
-    environment = {**os.environ, "LLAMINAR_PERF_STATS_SUMMARY": "1"}
-    done = subprocess.run(arguments, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", close_fds=False,
+    """Return the standard output of one command that must succeed; logs go to the other stream. Its last table lists the speculation counters, if any."""
+    environment = {**os.environ, "LLAMINAR_PERF_STATS_SUMMARY": "1", "LLAMINAR_PERF_STATS_FILTER": "dspark"}
+    done = subprocess.run(arguments, capture_output=True, text=True, errors="replace", close_fds=False,
                           timeout=COMMAND_SECONDS, env=environment, check=False)
-    output = re.sub(r"\x1b\[[0-9;]*m", "", done.stdout)
     if done.returncode:
-        raise RuntimeError(f"{arguments[1]} ended with {done.returncode}:\n{output[-4000:]}")
-    return output
+        raise RuntimeError(f"{arguments[1]} ended with {done.returncode}:\n{done.stdout[-2000:]}\n{done.stderr[-4000:]}")
+    return re.sub(r"\x1b\[[0-9;]*m", "", done.stdout)
 
 
 def run_commands(binary: Path, model: list, target: Path, backend: str, cards: int) -> None:
     """Hold oneshot to ordinary decoding, then a server that applies the placement which plan chose for the same model."""
     def answer(options: list) -> tuple:
         output = command([binary, "oneshot", *model, *options, "-p", PROMPTS[1], "-n", str(LIMITS[-1]), "--temperature", "0"])
-        text = re.search(r"^Response:\n(.*?)(?=^\[\d\d:\d\d:\d\d|\Z)", output, re.M | re.S)
-        if not text or not text[1].strip():
+        text, _, counters = output.partition("\nResponse:\n")[2].partition("\n\u2554")
+        if not text.strip():
             raise RuntimeError(f"oneshot printed no response:\n{output[-4000:]}")
-        return text[1], bool(re.search(r"\bdspark\.", output))
+        return text.rstrip("\n"), "dspark." in counters
 
     ordinary, speculated = answer(["--no-mtp"])
     expect("oneshot --no-mtp must not speculate", speculated, False)
