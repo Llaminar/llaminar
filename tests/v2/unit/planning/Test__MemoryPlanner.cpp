@@ -421,7 +421,7 @@ TEST(Test__MemoryPlanner, PackedCPUServingReplacesTheRingKVLine)
         ASSERT_TRUE(packed);
         EXPECT_EQ(packed->pool_geometry.page.sections.size(), 24u);
         EXPECT_EQ(packed->table_geometry.page_tokens, 8);
-        EXPECT_EQ(packed->table_geometry.bank_count, static_cast<std::size_t>(3 * seats + 2));
+        EXPECT_EQ(packed->table_geometry.bank_count, static_cast<std::size_t>(4 * seats + 4));
         EXPECT_GE(packed->pool_geometry.frames, static_cast<std::size_t>(seats * (cfg.max_seq_len / 8)));
         const auto *bom = selected.physicalPlan().find({0, cpu});
         ASSERT_NE(bom, nullptr);

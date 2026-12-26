@@ -173,7 +173,7 @@ std::optional<PackedCPUServingRolePlans> planPackedCPUServingRoles(const PackedC
     if (!in.config.valid(&refusal)) throw std::invalid_argument(refusal);
     if (!in.geometry.aligned(&refusal)) throw std::invalid_argument(refusal);
     const auto count = static_cast<std::size_t>(in.seats);
-    if (count > (std::numeric_limits<std::size_t>::max() - 2) / 3)
+    if (count > (std::numeric_limits<std::size_t>::max() - 4) / 4)
         throw std::overflow_error("Packed CPU serving seat envelope overflows");
     const auto page_tokens = in.geometry.page_tokens;
     const auto policy_for = [&](PagedKVPageRole role, std::size_t idle) {
