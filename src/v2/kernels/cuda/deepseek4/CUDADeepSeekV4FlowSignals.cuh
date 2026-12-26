@@ -103,6 +103,15 @@ namespace llaminar2::deepseek4::cuda::flow
             __syncthreads();
             if (!threadIdx.x) addRelease(counter(event));
         }
+        /**
+         * @brief Count without publishing anything: the reader only learns when, and must not use data of this block. One thread.
+         * An arrival would wait until all earlier stores of its thread are visible, which the critical path cannot afford.
+         */
+        __device__ __forceinline__ void hint(unsigned event) const
+        {
+            unsigned old;
+            asm volatile("atom.add.relaxed.gpu.u32 %0,[%1],1;" : "=r"(old) : "l"(counter(event)) : "memory");
+        }
         /** @brief Continue after @p count arrivals, with all their writes visible to the whole block. */
         __device__ __forceinline__ void await(unsigned event, unsigned count) const
         {

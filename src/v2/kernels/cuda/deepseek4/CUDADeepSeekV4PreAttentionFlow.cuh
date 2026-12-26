@@ -33,7 +33,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
     enum Event : unsigned
     {
         Hidden, QueryA, RawState, IndexWeights, IndexState, States, IndexCommit, IndexQuery, IndexHeads, Scores, QueryB, Heads, Fold,
-        RawReady, Picking, EntryReady, Logits, Values, Merged, LowRank, EventCount
+        RawReady, Picking, EntryReady, Logits, Values, Merged, LowRank, Streams, EventCount
     };
     static_assert(EventCount <= flow::Signals::kEvents);
     using Schedule = decode_flow::PreAttentionSchedule;
@@ -938,6 +938,9 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
         // The compiler turns comparisons round as it likes, but not a flag that it cannot see through: its branch is laid out in front of the other.
         // With a shortlist the critical sections do not fit anyway, and the flag would cost registers.
         const auto inFront = [](bool critical) { return Selected ? critical : flow::again(unsigned(critical)) != 0u; };
+        // The holders of the query panels need their weights only after query A. They ask for them when the residual streams have arrived, so the few
+        // requests that the whole chain waits for do not compete with theirs. The panels of query A and of the raw row are part of that chain.
+        if (b >= roles.early + Schedule::kRowBlocks) phase.await(Streams, residual::kWorkers);
         // For if/else the assembler lays out the else branch first, and sections in a row stay in their order. So what the grid waits for comes first,
         // and the output blocks, which are idle until the heads are merged, do the rest behind it.
         if (b >= roles.early && b < roles.early + Schedule::kRowBlocks)
@@ -977,8 +980,8 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
             {
                 auto &bank = *reinterpret_cast<residual::Scratch *>(storage);
                 const auto *weights = static_cast<const float *>(args.mix.projections[0].floatingWeights);
-                if (args.priorFFN.write.output) residual::update(args.priorFFN.write, weights, b, bank, residual::arrivingFFN(args.priorFFN));
-                else residual::loadStreams(args.read.trunk, weights, b, bank);
+                if (args.priorFFN.write.output) residual::update(args.priorFFN.write, weights, b, bank, residual::arrivingFFN(args.priorFFN), [&] { phase.hint(Streams); });
+                else residual::loadStreams(args.read.trunk, weights, b, bank, [&] { phase.hint(Streams); });
                 residual::mix(memory.residual, tag, b, bank);
                 residual::collapse(args.read, memory.residual, tag, b, bank);
                 phase.arrive(Hidden);
