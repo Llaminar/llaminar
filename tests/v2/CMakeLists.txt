@@ -29232,6 +29232,18 @@ if(HAVE_CUDA OR HAVE_ROCM)
                 GPU_DEVICES 4 MPI_PROCS 1 TIMEOUT 60 NO_MODELS)
             list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PeerPushBroadcastReplay_ROCm4)
         endif()
+        if(HAVE_CUDA)
+            add_executable(v2_integration_peer_push_launch_grid
+                integration/collective/Test__PeerPushLaunchGrid.cpp
+                integration/mpi_gtest_main.cpp)
+            target_link_libraries(v2_integration_peer_push_launch_grid PRIVATE llaminar2_core CUDA::cudart GTest::gtest)
+            add_v2_test(V2_Integration_PeerPushLaunchGrid_CUDA2
+                COMMAND $<TARGET_FILE:v2_integration_peer_push_launch_grid>
+                    --gtest_filter=Test__PeerPushLaunchGrid.CUDA2
+                LABELS "V2;Integration;ProductionTestPreflight;LocalTP;GraphCapture;CUDA;ByteExact;Geometry;Replay;Regression"
+                GPU_DEVICES 2 MPI_PROCS 1 TIMEOUT 60 NO_MODELS)
+            list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PeerPushLaunchGrid_CUDA2)
+        endif()
         add_executable(v2_integration_peer_push_row_sharded_replay
             integration/collective/Test__PeerPushRowShardedReplay.cpp
             integration/mpi_gtest_main.cpp)
