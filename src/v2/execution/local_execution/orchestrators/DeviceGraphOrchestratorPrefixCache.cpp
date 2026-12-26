@@ -4081,6 +4081,38 @@ namespace llaminar2
             }
         }
 
+        if (const auto *owner = capture_policy.hash_model_auxiliary_state && state_.kv_cache ? state_.kv_cache->auxiliaryState() : nullptr)
+        {
+            const auto &cache = *state_.kv_cache;
+            if (snapshot.current_position < 0) throw std::runtime_error("Model auxiliary diagnostics have no committed frontier");
+            PrefixModelAuxiliaryProbe probe{.device = state_.device_id, .frontier = snapshot.current_position};
+            // The copies are only queued, so nothing is hashed before the stream has finished.
+            std::vector<std::vector<uint8_t>> payloads;
+            const auto reserve = [&](size_t bytes) -> CacheAuxiliaryMemory {
+                return {payloads.emplace_back(bytes).data(), bytes, CacheAuxiliaryMemoryDomain::Host};
+            };
+            const int layers = prefixAuxiliaryArchiveLayerCount(cache);
+            for (int ordinal = 0; ordinal < layers; ++ordinal)
+            {
+                const CacheAuxiliaryBlockRange range{prefixAuxiliaryArchiveLayer(cache, ordinal), 0, 0, probe.frontier};
+                const auto bytes = owner->blockArchiveBytes(range);
+                if (!bytes) continue;
+                probe.blocks.push_back({.layer = range.layer, .bytes = bytes});
+                owner->exportBlock(range, reserve(bytes), probe_stream);
+            }
+            probe.endpoint_bytes = owner->endpointArchiveBytes(0, probe.frontier);
+            if (probe.endpoint_bytes) owner->exportEndpoint(0, probe.frontier, reserve(probe.endpoint_bytes), probe_stream);
+            if (state_.device_id.is_gpu())
+            {
+                auto *backend = getBackendFor(state_.device_id);
+                if (!backend || !backend->synchronizeStream(probe_stream, state_.device_id.gpu_ordinal()))
+                    throw std::runtime_error("Model auxiliary diagnostics could not finish their copies");
+            }
+            for (size_t n = 0; n < probe.blocks.size(); ++n) probe.blocks[n].hash = hashByteBufferForPrefixProbe(payloads[n].data(), payloads[n].size());
+            if (probe.endpoint_bytes) probe.endpoint_hash = hashByteBufferForPrefixProbe(payloads.back().data(), payloads.back().size());
+            snapshot.model_auxiliary.push_back(std::move(probe));
+        }
+
         return snapshot;
     }
 

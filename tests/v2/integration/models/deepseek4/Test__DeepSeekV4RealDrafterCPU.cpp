@@ -40,6 +40,9 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <map>
+#include <optional>
+#include <set>
 #include <stdexcept>
 
 namespace llaminar2::test
@@ -47,6 +50,8 @@ namespace llaminar2::test
 namespace
 {
 constexpr int kOutputs = 24, kBlock = 64, kFixedDepth = 3;
+/// Response of the state comparison: long enough to wrap the raw ring of 128 rows and to complete entries of every pool.
+constexpr int kStateOutputs = 200, kRingRows = 128;
 using Prompt = multimodal::ExpandedPrompt;
 
 /** @brief One public placement of target and drafter. */
@@ -56,6 +61,7 @@ struct Topology
     std::vector<std::string> args;
     int ranks = 1;
     bool gpu = false, prefixes = true;
+    std::size_t cards = 1; ///< Cards that hold the state, where gpu is set.
 };
 
 /**
@@ -72,6 +78,7 @@ Topology selectedTopology(int gpuExperts)
     const std::string gpus = "main=cuda:0,cuda:1;priority=0;scope=rank_local;backend=nccl;expert_compute=tensor-sharded";
     const std::vector<std::string> dense{"--moe-continuation-dense-policy", "tensor-parallel", "--tp-allreduce-precision", "fp32"};
     Topology out{.name = name, .gpu = true};
+    out.cards = 2;
     if (name == "cuda_tp2") out.args = {"--mpi-procs", "1", "--expert-tier", gpus};
     else if (name == "cuda_tp2_cpu2")
     {
@@ -85,6 +92,19 @@ Topology selectedTopology(int gpuExperts)
     else throw std::invalid_argument("Unknown LLAMINAR_DSV4_SPECULATION_TOPOLOGY " + name);
     out.args.insert(out.args.end(), dense.begin(), dense.end());
     return out;
+}
+
+/**
+ * @return Proposals per transaction on CUDA: LLAMINAR_DSV4_SPECULATION_DEPTH, kFixedDepth without it, or nothing for "auto".
+ * @throws std::invalid_argument For another value.
+ */
+std::optional<int> selectedDepth()
+{
+    const char *value = std::getenv("LLAMINAR_DSV4_SPECULATION_DEPTH");
+    const std::string text = value && *value ? value : std::to_string(kFixedDepth);
+    if (text == "auto") return std::nullopt;
+    if (text.size() == 1 && text[0] >= '1' && text[0] <= '5') return text[0] - '0';
+    throw std::invalid_argument("LLAMINAR_DSV4_SPECULATION_DEPTH is 1 to 5 or auto");
 }
 
 /** @brief Keep the cold/warm control evidence independent of the paired implementation. */
@@ -123,11 +143,58 @@ Observation observe(OrchestrationRunner &runner, const Prompt &request, const Sa
     return out;
 }
 
+/** @brief One greedy request, stopped after every publication window to hash the committed state. */
+struct StateTrace
+{
+    std::vector<std::int32_t> tokens;
+    std::map<int, nlohmann::json> states; ///< By committed position: one entry per card, with the hashes of its banks.
+    std::vector<int> windows;             ///< Tokens of every window behind the first one.
+};
+
+/**
+ * @brief Decode kStateOutputs tokens and hash the model-owned banks at every pause.
+ * @param window Room of a publication window. A window never cuts a transaction, so room for the anchor and every proposal holds exactly one.
+ * @details The hashes cover what a later row can still read (see DeepSeekV4AuxiliaryState), not slots that a later row replaces first.
+ */
+StateTrace traceState(OrchestrationRunner &runner, const Prompt &request, const SamplingParams &sampling, int window, std::size_t cards)
+{
+    runner.clearCache();
+    runner.setSamplingParams(sampling);
+    if (!runner.prefill(request.tokens)) throw std::runtime_error(runner.lastError());
+    StateTrace out;
+    while (out.tokens.size() < kStateOutputs)
+    {
+        const int left = kStateOutputs - static_cast<int>(out.tokens.size());
+        if (left < window) break; // The limit of a request may shorten a transaction; that is not what this compares.
+        runner.setDecodeStepBudget(DecodeStepBudget::window(window));
+        const auto step = runner.decodeStep();
+        runner.setDecodeStepTokenBudget(0);
+        if (!step.success()) throw std::runtime_error(step.error);
+        if (step.tokens.empty()) throw std::runtime_error("A window with room for a transaction published nothing");
+        if (!out.tokens.empty()) out.windows.push_back(static_cast<int>(step.tokens.size()));
+        out.tokens.insert(out.tokens.end(), step.tokens.begin(), step.tokens.end());
+        const auto probe = runner.prefixStateProbe(PrefixProbeCapturePolicy{.hash_model_auxiliary_state = true});
+        if (probe.model_auxiliary.size() != cards) throw std::runtime_error("The probe did not hash the banks of every card");
+        auto state = nlohmann::json::array();
+        for (const auto &card : probe.model_auxiliary)
+        {
+            if (!card.endpoint_bytes || card.frontier != probe.current_position) throw std::runtime_error("The probe hashed no live banks");
+            auto pools = nlohmann::json::array();
+            for (const auto &pool : card.blocks) pools.push_back({pool.layer, pool.bytes, pool.hash});
+            state.push_back({{"carried_bytes", card.endpoint_bytes}, {"carried", card.endpoint_hash}, {"pools", std::move(pools)}});
+        }
+        out.states[probe.current_position] = std::move(state);
+        if (step.is_complete) break;
+    }
+    return out;
+}
+
 /** @brief Everything the speculative run is compared with. */
 struct Control
 {
     Observation cold, prefix, partial;
     std::vector<std::int32_t> promptIds, prefixIds;
+    StateTrace state{}; ///< Only where the cards own all state and the prompt is text.
 };
 
 /** @brief Which half of the check this process runs, and the file between the halves. */
@@ -152,9 +219,12 @@ struct ControlExchange
     void write(const std::string &identity, const Control &control) const
     {
         const auto item = [](const Observation &o) { return nlohmann::json{{"tokens", o.tokens}, {"logits", o.logits}}; };
+        auto states = nlohmann::json::array();
+        for (const auto &[position, state] : control.state.states) states.push_back({position, state});
         std::ofstream out(file);
         out << nlohmann::json{{"identity", identity}, {"cold", item(control.cold)}, {"prefix", item(control.prefix)},
-            {"partial", item(control.partial)}, {"prompt_ids", control.promptIds}, {"prefix_ids", control.prefixIds}};
+            {"partial", item(control.partial)}, {"prompt_ids", control.promptIds}, {"prefix_ids", control.prefixIds},
+            {"state_tokens", control.state.tokens}, {"states", std::move(states)}};
         if (!out.flush()) throw std::runtime_error("Cannot write the control to " + file.string());
     }
 
@@ -173,8 +243,11 @@ struct ControlExchange
             json.at(name).at("logits").get_to(o.logits);
             return o;
         };
+        StateTrace state;
+        json.at("state_tokens").get_to(state.tokens);
+        for (const auto &entry : json.at("states")) state.states[entry.at(0).get<int>()] = entry.at(1);
         return {item("cold"), item("prefix"), item("partial"), json.at("prompt_ids").get<std::vector<std::int32_t>>(),
-            json.at("prefix_ids").get<std::vector<std::int32_t>>()};
+            json.at("prefix_ids").get<std::vector<std::int32_t>>(), std::move(state)};
     }
 };
 
@@ -190,6 +263,7 @@ void verifyPublicSpeculation(bool vision)
     ASSERT_EQ(inputs.at("schema"), "llaminar.deepseek4.real_drafter.v1");
     // 192 of the published 256 experts; a tiny model names its own share.
     const auto topology = selectedTopology(inputs.value("gpu_experts_per_layer", 192));
+    const auto depth = selectedDepth();
     // A path is absolute, or relative to the directory of the source file.
     const auto target = (dir / inputs.at("target").get<std::string>()).string();
     const auto method = inputs.at("method").get<std::string>();
@@ -211,8 +285,8 @@ void verifyPublicSpeculation(bool vision)
         else args.push_back("--no-prefix-cache");
         if (vision) args.insert(args.end(), {"--mmproj", mmproj});
         if (!active) args.push_back("--no-mtp");
-        else if (topology.gpu) // The same depth on every CUDA placement, whether or not automatic depth has a cost curve there.
-            args.insert(args.end(), {"--mtp-depth-policy", "fixed", "--mtp-draft-tokens", std::to_string(kFixedDepth)});
+        else if (topology.gpu && depth) // The same depth on every CUDA placement, whether or not automatic depth has a cost curve there.
+            args.insert(args.end(), {"--mtp-depth-policy", "fixed", "--mtp-draft-tokens", std::to_string(*depth)});
         std::vector<char *> argv;
         for (auto &arg : args) argv.push_back(arg.data());
         auto config = OrchestrationConfigParser{}.parseArgs(static_cast<int>(argv.size()), argv.data());
@@ -273,7 +347,8 @@ void verifyPublicSpeculation(bool vision)
     const auto exchange = ControlExchange::fromEnvironment();
     const auto identity = nlohmann::json{topology.name, target, vision, inputs.at("prompt"), context, kOutputs}.dump();
     Control control;
-    auto &[coldControl, prefixControl, partialControl, promptIds, prefixIds] = control;
+    auto &[coldControl, prefixControl, partialControl, promptIds, prefixIds, stateControl] = control;
+    const bool compareState = topology.gpu && topology.ranks == 1 && !vision;
     if (exchange.record) serve(false, [&](OrchestrationRunner &ordinary) {
         ASSERT_FALSE(ordinary.executionPlan().speculation);
         ordinary.setStopTokens({});
@@ -297,6 +372,13 @@ void verifyPublicSpeculation(bool vision)
         ASSERT_TRUE(partialControl.prefix.partial_hit && !partialControl.prefix.terminal_logits_restored);
         ASSERT_EQ(prefixControl.tokens.size(), kOutputs);
         ASSERT_EQ(partialControl.tokens.size(), kOutputs);
+        if (compareState)
+        {
+            ASSERT_LE(promptIds.size() + kStateOutputs, static_cast<std::size_t>(context));
+            ASSERT_TRUE(ordinary.purgePrefixCache()) << ordinary.lastError();
+            stateControl = traceState(ordinary, longer, greedy, 1, topology.cards);
+            ASSERT_EQ(stateControl.tokens.size(), kStateOutputs);
+        }
         if (!exchange.compare) exchange.write(identity, control);
     });
     if (::testing::Test::HasFailure() || !exchange.compare) return;
@@ -321,14 +403,14 @@ void verifyPublicSpeculation(bool vision)
     EXPECT_GT(cold.mtp.draft_steps, 0);
     // A drafter that is authored to follow the target's CPU text must also get proposals committed.
     if (!vision && !topology.gpu) EXPECT_GE(cold.mtp.accepted_tokens, inputs.value("minimum_accepted", 0));
-    if (!vision && topology.gpu && inputs.contains("authored_response"))
+    if (!vision && topology.gpu && depth && inputs.contains("authored_response"))
     {
         // Other arithmetic leaves that text earlier. Until then every proposal is right, and at a fixed
         // depth each full transaction commits one token of its own beside the accepted ones.
         const auto authored = inputs.at("authored_response").get<std::vector<std::int32_t>>();
         const auto followed = std::ranges::mismatch(authored, cold.tokens).in1 - authored.begin() - 1;
         EXPECT_GT(followed, 0) << "the fixture proves nothing about proposals on this placement";
-        EXPECT_GE(cold.mtp.accepted_tokens, followed - followed / (kFixedDepth + 1));
+        EXPECT_GE(cold.mtp.accepted_tokens, followed - followed / (*depth + 1));
     }
     const SamplingParams compact{.temperature = 0.8f, .top_k = 4, .top_p = 0.94f, .seed = 42};
     if (!topology.prefixes)
@@ -387,6 +469,33 @@ void verifyPublicSpeculation(bool vision)
         {"greedy_attempts", cold.mtp.draft_steps}, {"greedy_accepts", cold.mtp.accepted_tokens},
         {"compact_response", compactWarm.tokens}, {"attempts", compactWarm.mtp.draft_steps},
         {"accepts", compactWarm.mtp.accepted_tokens}}.dump() << '\n';
+
+    if (!compareState) return;
+    ASSERT_TRUE(paired.purgePrefixCache()) << paired.lastError();
+    const int most = paired.executionPlan().speculative_target_rows; // Tokens of the widest transaction.
+    if (depth) ASSERT_EQ(most, *depth + 1);
+    const auto trace = traceState(paired, longer, greedy, most, topology.cards);
+    ASSERT_LE(trace.tokens.size(), stateControl.tokens.size());
+    EXPECT_TRUE(std::equal(trace.tokens.begin(), trace.tokens.end(), stateControl.tokens.begin()));
+    std::size_t compared = 0;
+    for (const auto &[position, state] : trace.states)
+    {
+        const auto ordinary = stateControl.states.find(position);
+        // Ordinary decode pauses at every position, so a missing one means that the two disagree about the frontier.
+        if (ordinary == stateControl.states.end()) { ADD_FAILURE() << "ordinary decode never committed position " << position; continue; }
+        EXPECT_EQ(state, ordinary->second) << "committed state differs from ordinary decode at position " << position;
+        ++compared;
+    }
+    const std::set<int> seen(trace.windows.begin(), trace.windows.end());
+    std::cout << "RealDrafterState " << nlohmann::json{{"topology", topology.name}, {"method", method}, {"depth", depth ? std::to_string(*depth) : "auto"}, {"tokens", trace.tokens.size()},
+        {"positions", compared}, {"last_position", trace.states.empty() ? -1 : trace.states.rbegin()->first}, {"tokens_per_transaction", trace.windows}}.dump() << '\n';
+    if (inputs.contains("authored_response")) return; // A tiny model with an authored drafter does not reject on its own.
+    EXPECT_TRUE(seen.contains(1)) << "no transaction had its first proposal rejected";
+    EXPECT_TRUE(seen.contains(most)) << "no transaction had every proposal accepted";
+    // At the default depth every place of a rejection must occur. The others add widths, and automatic depth rows that were drafted but not verified.
+    if (depth == kFixedDepth)
+        for (int tokens = 2; tokens < most; ++tokens) EXPECT_TRUE(seen.contains(tokens)) << "no transaction committed " << tokens << " tokens";
+    EXPECT_GT(trace.states.rbegin()->first, kRingRows + static_cast<int>(promptIds.size())) << "the raw ring did not wrap behind the prompt";
     });
 }
 } // namespace

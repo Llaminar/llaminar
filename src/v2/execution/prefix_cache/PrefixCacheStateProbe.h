@@ -205,6 +205,16 @@ namespace llaminar2
         bool hash_gdn_device_state = false;
 
         /**
+         * @brief Hash the state banks that a model keeps beside its canonical cache.
+         *
+         * The extent is that of a prefix archive at the current frontier: what a
+         * later row can still read. Stale slots are not part of it, so two
+         * histories of the same tokens must give equal hashes. Copies all of
+         * these banks to the host, so production inference never enables it.
+         */
+        bool hash_model_auxiliary_state = false;
+
+        /**
          * @brief Hash the one-row terminal logits and MTP hidden mailboxes.
          *
          * These buffers are the bridge from a completed prefill or prefix
@@ -377,6 +387,25 @@ namespace llaminar2
         }
     };
 
+    /** @brief Hashes of the model-owned banks of one participant, see PrefixProbeCapturePolicy::hash_model_auxiliary_state. */
+    struct PrefixModelAuxiliaryProbe
+    {
+        /** @brief Rows completed since the start of the sequence, such as compressed pools, of one cache layer. */
+        struct Block
+        {
+            int layer = -1;
+            size_t bytes = 0;
+            uint64_t hash = 0;
+            bool operator==(const Block &) const = default;
+        };
+        DeviceId device = DeviceId::invalid();
+        int frontier = -1;            ///< Committed tokens at which the archive extent was taken.
+        std::vector<Block> blocks;    ///< Layers without such rows are absent.
+        size_t endpoint_bytes = 0;    ///< Rings and carried state of all layers together.
+        uint64_t endpoint_hash = 0;
+        bool operator==(const PrefixModelAuxiliaryProbe &) const = default;
+    };
+
     struct PrefixRuntimeStateSnapshot
     {
         bool initialized = false;
@@ -517,6 +546,7 @@ namespace llaminar2
         std::vector<float> terminal_logits_values;
         PrefixCacheRequestSummary prefix_request;
         MTPRequestSummary mtp_request;
+        std::vector<PrefixModelAuxiliaryProbe> model_auxiliary; ///< One per participant, in stable participant order.
         std::vector<int> positions;
         std::vector<int> sequence_lengths;
         std::vector<PrefixKVCacheProbe> kv_caches;
