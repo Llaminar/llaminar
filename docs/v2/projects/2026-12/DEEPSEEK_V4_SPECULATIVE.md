@@ -134,8 +134,14 @@ gives the same text with and without `stream`, and only the request's own limit 
 NextN pairs the residual at position p with the token at p + 1. The last committed residual is therefore carried
 until its token is known, and prefix-cache endpoints store it with the context ring.
 
-Sampling on the CPU supports the ordinary sampler's complete law, including penalties. The CUDA program supports
-greedy and top-k (up to 256) with top-p, without penalties.
+Sampling on the CPU supports the ordinary sampler's complete law. The CUDA program supports greedy requests, and sampled
+ones with top-p and a top-k of up to 256 or none, all with presence, frequency and repetition penalties. DRY is refused,
+as in ordinary decode on GPUs. A request without sampling fields uses the model's own law: temperature 1 without top-k.
+
+On CUDA both drafters propose their most likely token, also for sampled requests, and the target accepts it with its own
+probability. The paper draws the proposals from the drafter's distribution. Both give exactly the target's law. An
+offline comparison on 5,472 recorded DSpark rounds at temperature 1 estimated 3.17 tokens per round for drawn proposals
+and 3.10 for the most likely ones, so the simpler method stays.
 
 ## Tiny fixtures
 
