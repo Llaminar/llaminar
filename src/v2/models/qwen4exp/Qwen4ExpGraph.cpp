@@ -285,7 +285,7 @@ void Qwen4ExpGraph::postLayerComposition(ComputeGraph &graph, const LayerComposi
         input.execution_phase == ForwardExecutionPhase::Decode &&
         input.execution_role == ForwardExecutionRole::GroupedMTPVerifier &&
         input.seq_len >= 2 && input.seq_len <= 16 && input.batch_size == 1 &&
-        qfnRetainedCPUMegakernelsEnabled(true))
+        qfnRetainedCPUMegakernelsEnabled(kGroupedCPUVerifierEqualsSerialRows))
     {
         const std::string layer_prefix = "layer" + std::to_string(composition.layer) + "_";
         const bool lowered_pre = isGDNLayer(composition.layer)
