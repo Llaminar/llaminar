@@ -74,6 +74,8 @@ namespace llaminar2::cpu::native_quantised::x86_panel
             const auto geo = w.geometry();
             requireSuperblockWalk(begin, end, geo.blocks_per_row, geo.phase);
             const auto *root = w.interleavedBase() + geo.rowBytes() * chunk;
+            [[maybe_unused]] const __m256i iq4_lut_avx2 =
+                (Lanes == 8 && CB == 4) ? build_decode_lut_avx2_for_codebook(4) : _mm256_setzero_si256();
             for (int k = begin; k < end;)
             {
                 const auto next = CB == 6 ? end : std::min(end, int(geo.superblockEnd(k)));
@@ -127,7 +129,7 @@ namespace llaminar2::cpu::native_quantised::x86_panel
                                     {
                                         if constexpr (Lanes == 8)
                                             low = std::bit_cast<I>(_mm256_shuffle_epi8(
-                                                build_decode_lut_avx2_for_codebook(4), std::bit_cast<__m256i>(low)));
+                                                iq4_lut_avx2, std::bit_cast<__m256i>(low)));
 #if defined(__AVX512VNNI__)
                                         else
                                             low = std::bit_cast<I>(_mm512_shuffle_epi8(
@@ -266,25 +268,154 @@ namespace llaminar2::cpu::native_quantised::x86_panel
             using Ops = multi_scale::SIMD<Lanes>;
             using F = typename Ops::F;
             using I = typename Ops::I;
-                I dots[Rows]{};
-                if constexpr (Lanes == 8)
+            if constexpr (Lanes == 8)
+            {
+                // Keep FP32 accumulators in L1d during the rolled dot loop so Rows=4
+                // stays <= 10 live YMMs with zero hot-loop spills across all formats.
+                alignas(32) float acc_buf[Rows][8];
+#pragma GCC unroll 4
+                for (int r = 0; r < Rows; ++r)
+                    std::memcpy(acc_buf[r], &acc[r], sizeof(F));
+                alignas(32) std::int32_t dots_buf[Rows][8];
+                if constexpr (CB == 5)
                 {
+                    __m256i s16[Rows];
+#pragma GCC unroll 4
+                    for (int r = 0; r < Rows; ++r)
+                        s16[r] = _mm256_setzero_si256();
 #pragma GCC unroll 1
                     for (int g = 0; g < 8; ++g)
                     {
-                        const I w = multi_scale::load<I>(p + g * Lanes);
+                        const __m256i w = std::bit_cast<__m256i>(multi_scale::load<I>(p + g * Lanes));
 #pragma GCC unroll 4
                         for (int r = 0; r < Rows; ++r)
                         {
-                            const int word = multi_scale::load<int>(a[r][i].qs + g * 4);
-                            if constexpr (CB == 5 || CB == 6 || CB == 7)
-                                dots[r] = Ops::dotUnsignedQ5(dots[r], w, I{} + word);
-                            else
-                                dots[r] = Ops::dot(dots[r], w, I{} + word);
+                            const __m256i va = _mm256_set1_epi32(multi_scale::load<int>(a[r][i].qs + g * 4));
+                            s16[r] = _mm256_add_epi16(s16[r], _mm256_maddubs_epi16(w, va));
                         }
+                    }
+                    const __m256i ones = _mm256_set1_epi16(1);
+#pragma GCC unroll 4
+                    for (int r = 0; r < Rows; ++r)
+                        _mm256_store_si256(reinterpret_cast<__m256i *>(dots_buf[r]), _mm256_madd_epi16(s16[r], ones));
+                }
+                else if constexpr (CB == 6 || CB == 7)
+                {
+                    const __m256i ones = _mm256_set1_epi16(1);
+                    {
+                        __m256i s16[Rows];
+#pragma GCC unroll 4
+                        for (int r = 0; r < Rows; ++r)
+                            s16[r] = _mm256_setzero_si256();
+#pragma GCC unroll 1
+                        for (int g = 0; g < 4; ++g)
+                        {
+                            const __m256i w = std::bit_cast<__m256i>(multi_scale::load<I>(p + g * Lanes));
+#pragma GCC unroll 4
+                            for (int r = 0; r < Rows; ++r)
+                            {
+                                const __m256i va = _mm256_set1_epi32(multi_scale::load<int>(a[r][i].qs + g * 4));
+                                s16[r] = _mm256_add_epi16(s16[r], _mm256_maddubs_epi16(w, va));
+                            }
+                        }
+#pragma GCC unroll 4
+                        for (int r = 0; r < Rows; ++r)
+                            _mm256_store_si256(reinterpret_cast<__m256i *>(dots_buf[r]), _mm256_madd_epi16(s16[r], ones));
+                    }
+                    {
+                        __m256i s16[Rows];
+#pragma GCC unroll 4
+                        for (int r = 0; r < Rows; ++r)
+                            s16[r] = _mm256_setzero_si256();
+#pragma GCC unroll 1
+                        for (int g = 4; g < 8; ++g)
+                        {
+                            const __m256i w = std::bit_cast<__m256i>(multi_scale::load<I>(p + g * Lanes));
+#pragma GCC unroll 4
+                            for (int r = 0; r < Rows; ++r)
+                            {
+                                const __m256i va = _mm256_set1_epi32(multi_scale::load<int>(a[r][i].qs + g * 4));
+                                s16[r] = _mm256_add_epi16(s16[r], _mm256_maddubs_epi16(w, va));
+                            }
+                        }
+#pragma GCC unroll 4
+                        for (int r = 0; r < Rows; ++r)
+                            _mm256_store_si256(reinterpret_cast<__m256i *>(dots_buf[r]),
+                                _mm256_add_epi32(_mm256_load_si256(reinterpret_cast<const __m256i *>(dots_buf[r])),
+                                                 _mm256_madd_epi16(s16[r], ones)));
                     }
                 }
                 else
+                {
+                    bool any_min = false;
+#pragma GCC unroll 4
+                    for (int r = 0; r < Rows; ++r)
+                        any_min = any_min || q8BlockHasInt8MinAVX2(a[r][i]);
+                    __m256i d[Rows];
+#pragma GCC unroll 4
+                    for (int r = 0; r < Rows; ++r)
+                        d[r] = _mm256_setzero_si256();
+                    const __m256i ones = _mm256_set1_epi16(1);
+                    if (__builtin_expect(!any_min, 1))
+                    {
+                        // Fast path (no -128 in activations): hoist abs(w) once per group across all Rows.
+#pragma GCC unroll 1
+                        for (int g = 0; g < 8; ++g)
+                        {
+                            const __m256i w = std::bit_cast<__m256i>(multi_scale::load<I>(p + g * Lanes));
+                            const __m256i w_abs = _mm256_abs_epi8(w);
+#pragma GCC unroll 4
+                            for (int r = 0; r < Rows; ++r)
+                            {
+                                const __m256i va = _mm256_set1_epi32(multi_scale::load<int>(a[r][i].qs + g * 4));
+                                const __m256i p16 = _mm256_maddubs_epi16(w_abs, _mm256_sign_epi8(va, w));
+                                d[r] = _mm256_add_epi32(d[r], _mm256_madd_epi16(p16, ones));
+                            }
+                        }
+                    }
+                    else
+                    {
+#pragma GCC unroll 1
+                        for (int g = 0; g < 8; ++g)
+                        {
+                            const __m256i w = std::bit_cast<__m256i>(multi_scale::load<I>(p + g * Lanes));
+#pragma GCC unroll 4
+                            for (int r = 0; r < Rows; ++r)
+                            {
+                                const __m256i va = _mm256_set1_epi32(multi_scale::load<int>(a[r][i].qs + g * 4));
+                                const __m256i p16 = _mm256_maddubs_epi16(_mm256_abs_epi8(va), _mm256_sign_epi8(w, va));
+                                d[r] = _mm256_add_epi32(d[r], _mm256_madd_epi16(p16, ones));
+                            }
+                        }
+                    }
+#pragma GCC unroll 4
+                    for (int r = 0; r < Rows; ++r)
+                        _mm256_store_si256(reinterpret_cast<__m256i *>(dots_buf[r]), d[r]);
+                }
+                const __m256 sc = std::bit_cast<__m256>(multi_scale::load<F>(p + 8 * Lanes));
+                [[maybe_unused]] const __m256 mn = affine(static_cast<Format>(CB))
+                    ? std::bit_cast<__m256>(multi_scale::load<F>(p + 9 * Lanes))
+                    : _mm256_setzero_ps();
+#pragma GCC unroll 4
+                for (int r = 0; r < Rows; ++r)
+                {
+                    const auto &act = a[r][i];
+                    __m256i dv = _mm256_load_si256(reinterpret_cast<const __m256i *>(dots_buf[r]));
+                    if constexpr (CB == 6)
+                        dv = _mm256_sub_epi32(dv, _mm256_set1_epi32(16 * q5::sumQ8(act.qs)));
+                    const auto s = nativeQuantisedFP16ScaleToFP32(act.d);
+                    if constexpr (affine(static_cast<Format>(CB)))
+                        acc[r] = std::bit_cast<F>(accumulateCorrectedSingleScaleBlockAVX2Static<P>(
+                            _mm256_load_ps(acc_buf[r]), dv, sc, act.sum_qs, mn, s));
+                    else
+                        acc[r] = std::bit_cast<F>(accumulateSingleScaleBlockAVX2Static<P>(
+                            _mm256_load_ps(acc_buf[r]), dv, sc, s));
+                }
+                return;
+            }
+            else
+            {
+                I dots[Rows]{};
                 {
                     // All eight groups unrolled, with even and odd groups in
                     // separate INT32 chains: each row's VPDPBUSD sequence is
@@ -325,40 +456,26 @@ namespace llaminar2::cpu::native_quantised::x86_panel
                     if constexpr (Lanes == 16 && (CB == 4 || CB == 11))
                         dots[r] -= 128 * int(act.sum_qs);
                     const auto s = nativeQuantisedFP16ScaleToFP32(act.d);
-                    if constexpr (Lanes == 8)
-                    {
-                        if constexpr (affine(static_cast<Format>(CB)))
-                            acc[r] = std::bit_cast<F>(accumulateCorrectedSingleScaleBlockAVX2(
-                                std::bit_cast<__m256>(acc[r]), std::bit_cast<__m256i>(dots[r]),
-                                std::bit_cast<__m256>(multi_scale::load<F>(p + 8 * Lanes)), act.sum_qs,
-                                std::bit_cast<__m256>(multi_scale::load<F>(p + 9 * Lanes)), s, P));
-                        else
-                            acc[r] = std::bit_cast<F>(accumulateSingleScaleBlockAVX2(
-                                std::bit_cast<__m256>(acc[r]), std::bit_cast<__m256i>(dots[r]),
-                                std::bit_cast<__m256>(multi_scale::load<F>(p + 8 * Lanes)), s, P));
-                    }
 #if defined(__AVX512VNNI__)
+                    if constexpr (affine(static_cast<Format>(CB)))
+                        acc[r] = std::bit_cast<F>(accumulateCorrectedSingleScaleBlockAVX512(
+                            std::bit_cast<__m512>(acc[r]), std::bit_cast<__m512i>(dots[r]),
+                            std::bit_cast<__m512>(multi_scale::load<F>(p + 8 * Lanes)), act.sum_qs,
+                            std::bit_cast<__m512>(multi_scale::load<F>(p + 9 * Lanes)), s, P));
                     else
-                    {
-                        if constexpr (affine(static_cast<Format>(CB)))
-                            acc[r] = std::bit_cast<F>(accumulateCorrectedSingleScaleBlockAVX512(
-                                std::bit_cast<__m512>(acc[r]), std::bit_cast<__m512i>(dots[r]),
-                                std::bit_cast<__m512>(multi_scale::load<F>(p + 8 * Lanes)), act.sum_qs,
-                                std::bit_cast<__m512>(multi_scale::load<F>(p + 9 * Lanes)), s, P));
-                        else
-                            acc[r] = std::bit_cast<F>(accumulateSingleScaleBlockAVX512(
-                                std::bit_cast<__m512>(acc[r]), std::bit_cast<__m512i>(dots[r]),
-                                std::bit_cast<__m512>(multi_scale::load<F>(p + 8 * Lanes)), s, P));
-                    }
+                        acc[r] = std::bit_cast<F>(accumulateSingleScaleBlockAVX512(
+                            std::bit_cast<__m512>(acc[r]), std::bit_cast<__m512i>(dots[r]),
+                            std::bit_cast<__m512>(multi_scale::load<F>(p + 8 * Lanes)), s, P));
 #endif
                 }
+            }
         }
 
         /**
          * @brief Consume a reusable panel with independent row dots and unchanged FP rounding.
          * @tparam Lanes Physical SIMD columns per row.
          * @tparam CB File-density source decoder that wrote the panel.
-         * @tparam Rows Independently accumulated rows: one or two (AVX2), up to four (AVX-512).
+         * @tparam Rows Independently accumulated rows: up to four on AVX2 and AVX-512.
          * @tparam P Original FP32 block and partition policy.
          * @param p Worker-local panel of decoded dot groups and widened factors.
          * @param n K blocks in this physical panel; zero for an empty serial partition.
@@ -379,87 +496,221 @@ namespace llaminar2::cpu::native_quantised::x86_panel
             using F = typename Ops::F;
             using I = typename Ops::I;
             constexpr int stride = blockFloats(static_cast<Format>(CB), Lanes);
-            std::array<F, Rows> acc{};
-#pragma GCC unroll 4
-            for (int r = 0; r < Rows; ++r)
-                if (!first_panel)
-                    acc[r] = fold_earlier ? loadOutput<Lanes>(carry[r], Lanes) : loadOutput<Lanes>(out[r], live);
-            for (int i = 0; i < n; ++i, p += stride)
+            if constexpr (Lanes == 8)
             {
-                I dots[Rows]{};
-                if constexpr (Lanes == 8)
+                // Keep FP32 accumulators in L1d stack across the K-block dot loop so
+                // Rows=4 stays <= 10 live YMMs with zero hot-loop spills across all formats.
+                alignas(32) float acc_buf[Rows][8];
+#pragma GCC unroll 4
+                for (int r = 0; r < Rows; ++r)
                 {
-#pragma GCC unroll 1
-                    for (int g = 0; g < 8; ++g)
+                    const F init = first_panel
+                        ? F{}
+                        : (fold_earlier ? loadOutput<8>(carry[r], 8) : loadOutput<8>(out[r], live));
+                    std::memcpy(acc_buf[r], &init, sizeof(F));
+                }
+                for (int i = 0; i < n; ++i, p += stride)
+                {
+                    alignas(32) std::int32_t dots_buf[Rows][8];
+                    if constexpr (CB == 5)
                     {
-                        const I w = multi_scale::load<I>(p + g * Lanes);
+                        __m256i s16[Rows];
 #pragma GCC unroll 4
                         for (int r = 0; r < Rows; ++r)
+                            s16[r] = _mm256_setzero_si256();
+#pragma GCC unroll 1
+                        for (int g = 0; g < 8; ++g)
                         {
-                            const int word = multi_scale::load<int>(a[r][i].qs + g * 4);
-                            if constexpr (CB == 5 || CB == 6 || CB == 7)
-                                dots[r] = Ops::dotUnsignedQ5(dots[r], w, I{} + word);
-                            else
-                                dots[r] = Ops::dot(dots[r], w, I{} + word);
+                            const __m256i w = std::bit_cast<__m256i>(multi_scale::load<I>(p + g * 8));
+#pragma GCC unroll 4
+                            for (int r = 0; r < Rows; ++r)
+                            {
+                                const __m256i va = _mm256_set1_epi32(multi_scale::load<int>(a[r][i].qs + g * 4));
+                                s16[r] = _mm256_add_epi16(s16[r], _mm256_maddubs_epi16(w, va));
+                            }
+                        }
+                        const __m256i ones = _mm256_set1_epi16(1);
+#pragma GCC unroll 4
+                        for (int r = 0; r < Rows; ++r)
+                            _mm256_store_si256(reinterpret_cast<__m256i *>(dots_buf[r]), _mm256_madd_epi16(s16[r], ones));
+                    }
+                    else if constexpr (CB == 6 || CB == 7)
+                    {
+                        const __m256i ones = _mm256_set1_epi16(1);
+                        {
+                            __m256i s16[Rows];
+#pragma GCC unroll 4
+                            for (int r = 0; r < Rows; ++r)
+                                s16[r] = _mm256_setzero_si256();
+#pragma GCC unroll 1
+                            for (int g = 0; g < 4; ++g)
+                            {
+                                const __m256i w = std::bit_cast<__m256i>(multi_scale::load<I>(p + g * 8));
+#pragma GCC unroll 4
+                                for (int r = 0; r < Rows; ++r)
+                                {
+                                    const __m256i va = _mm256_set1_epi32(multi_scale::load<int>(a[r][i].qs + g * 4));
+                                    s16[r] = _mm256_add_epi16(s16[r], _mm256_maddubs_epi16(w, va));
+                                }
+                            }
+#pragma GCC unroll 4
+                            for (int r = 0; r < Rows; ++r)
+                                _mm256_store_si256(reinterpret_cast<__m256i *>(dots_buf[r]), _mm256_madd_epi16(s16[r], ones));
+                        }
+                        {
+                            __m256i s16[Rows];
+#pragma GCC unroll 4
+                            for (int r = 0; r < Rows; ++r)
+                                s16[r] = _mm256_setzero_si256();
+#pragma GCC unroll 1
+                            for (int g = 4; g < 8; ++g)
+                            {
+                                const __m256i w = std::bit_cast<__m256i>(multi_scale::load<I>(p + g * 8));
+#pragma GCC unroll 4
+                                for (int r = 0; r < Rows; ++r)
+                                {
+                                    const __m256i va = _mm256_set1_epi32(multi_scale::load<int>(a[r][i].qs + g * 4));
+                                    s16[r] = _mm256_add_epi16(s16[r], _mm256_maddubs_epi16(w, va));
+                                }
+                            }
+#pragma GCC unroll 4
+                            for (int r = 0; r < Rows; ++r)
+                                _mm256_store_si256(reinterpret_cast<__m256i *>(dots_buf[r]),
+                                    _mm256_add_epi32(_mm256_load_si256(reinterpret_cast<const __m256i *>(dots_buf[r])),
+                                                     _mm256_madd_epi16(s16[r], ones)));
                         }
                     }
-                }
-                else
-                {
-                    // All eight groups unrolled, with even and odd groups in
-                    // separate INT32 chains: each row's VPDPBUSD sequence is
-                    // no longer one serial dependency, and every panel vector
-                    // feeds all rows of the tile. The exact integer sum is
-                    // order-free, so the dot equals the single-chain result.
-                    I odd[Rows]{};
-                    const auto group = [&]<int G>() {
-                        const I w = multi_scale::load<I>(p + G * Lanes);
+                    else
+                    {
+                        bool any_min = false;
 #pragma GCC unroll 4
                         for (int r = 0; r < Rows; ++r)
+                            any_min = any_min || q8BlockHasInt8MinAVX2(a[r][i]);
+                        __m256i d[Rows];
+#pragma GCC unroll 4
+                        for (int r = 0; r < Rows; ++r)
+                            d[r] = _mm256_setzero_si256();
+                        const __m256i ones = _mm256_set1_epi16(1);
+                        if (__builtin_expect(!any_min, 1))
                         {
-                            const I word = I{} + multi_scale::load<int>(a[r][i].qs + G * 4);
-                            if constexpr (G % 2 == 0)
-                                dots[r] = Ops::dot(dots[r], w, word);
-                            else
-                                odd[r] = Ops::dot(odd[r], w, word);
+                            // Hoist abs(w) once per group across all Rows when activations exclude -128.
+#pragma GCC unroll 1
+                            for (int g = 0; g < 8; ++g)
+                            {
+                                const __m256i w = std::bit_cast<__m256i>(multi_scale::load<I>(p + g * 8));
+                                const __m256i w_abs = _mm256_abs_epi8(w);
+#pragma GCC unroll 4
+                                for (int r = 0; r < Rows; ++r)
+                                {
+                                    const __m256i va = _mm256_set1_epi32(multi_scale::load<int>(a[r][i].qs + g * 4));
+                                    const __m256i p16 = _mm256_maddubs_epi16(w_abs, _mm256_sign_epi8(va, w));
+                                    d[r] = _mm256_add_epi32(d[r], _mm256_madd_epi16(p16, ones));
+                                }
+                            }
                         }
-                    };
-                    group.template operator()<0>();
-                    group.template operator()<1>();
-                    group.template operator()<2>();
-                    group.template operator()<3>();
-                    group.template operator()<4>();
-                    group.template operator()<5>();
-                    group.template operator()<6>();
-                    group.template operator()<7>();
+                        else
+                        {
+#pragma GCC unroll 1
+                            for (int g = 0; g < 8; ++g)
+                            {
+                                const __m256i w = std::bit_cast<__m256i>(multi_scale::load<I>(p + g * 8));
+#pragma GCC unroll 4
+                                for (int r = 0; r < Rows; ++r)
+                                {
+                                    const __m256i va = _mm256_set1_epi32(multi_scale::load<int>(a[r][i].qs + g * 4));
+                                    const __m256i p16 = _mm256_maddubs_epi16(_mm256_abs_epi8(va), _mm256_sign_epi8(w, va));
+                                    d[r] = _mm256_add_epi32(d[r], _mm256_madd_epi16(p16, ones));
+                                }
+                            }
+                        }
+#pragma GCC unroll 4
+                        for (int r = 0; r < Rows; ++r)
+                            _mm256_store_si256(reinterpret_cast<__m256i *>(dots_buf[r]), d[r]);
+                    }
+                    const __m256 sc = std::bit_cast<__m256>(multi_scale::load<F>(p + 8 * 8));
+                    [[maybe_unused]] const __m256 mn = affine(static_cast<Format>(CB))
+                        ? std::bit_cast<__m256>(multi_scale::load<F>(p + 9 * 8))
+                        : _mm256_setzero_ps();
 #pragma GCC unroll 4
                     for (int r = 0; r < Rows; ++r)
-                        dots[r] += odd[r];
+                    {
+                        const auto &act = a[r][i];
+                        __m256i dv = _mm256_load_si256(reinterpret_cast<const __m256i *>(dots_buf[r]));
+                        if constexpr (CB == 6)
+                            dv = _mm256_sub_epi32(dv, _mm256_set1_epi32(16 * q5::sumQ8(act.qs)));
+                        const auto s = nativeQuantisedFP16ScaleToFP32(act.d);
+                        if constexpr (affine(static_cast<Format>(CB)))
+                            _mm256_store_ps(acc_buf[r], accumulateCorrectedSingleScaleBlockAVX2Static<P>(
+                                _mm256_load_ps(acc_buf[r]), dv, sc, act.sum_qs, mn, s));
+                        else
+                            _mm256_store_ps(acc_buf[r], accumulateSingleScaleBlockAVX2Static<P>(
+                                _mm256_load_ps(acc_buf[r]), dv, sc, s));
+                    }
                 }
 #pragma GCC unroll 4
                 for (int r = 0; r < Rows; ++r)
                 {
-                    const auto &act = a[r][i];
-                    if constexpr (CB == 6)
-                        dots[r] -= 16 * q5::sumQ8(act.qs);
-                    if constexpr (Lanes == 16 && (CB == 4 || CB == 11))
-                        dots[r] -= 128 * int(act.sum_qs);
-                    const auto s = nativeQuantisedFP16ScaleToFP32(act.d);
-                    if constexpr (Lanes == 8)
-                    {
-                        if constexpr (affine(static_cast<Format>(CB)))
-                            acc[r] = std::bit_cast<F>(accumulateCorrectedSingleScaleBlockAVX2(
-                                std::bit_cast<__m256>(acc[r]), std::bit_cast<__m256i>(dots[r]),
-                                std::bit_cast<__m256>(multi_scale::load<F>(p + 8 * Lanes)), act.sum_qs,
-                                std::bit_cast<__m256>(multi_scale::load<F>(p + 9 * Lanes)), s, P));
-                        else
-                            acc[r] = std::bit_cast<F>(accumulateSingleScaleBlockAVX2(
-                                std::bit_cast<__m256>(acc[r]), std::bit_cast<__m256i>(dots[r]),
-                                std::bit_cast<__m256>(multi_scale::load<F>(p + 8 * Lanes)), s, P));
-                    }
-#if defined(__AVX512VNNI__)
+                    const F acc_r = multi_scale::load<F>(acc_buf[r]);
+                    if (!fold_earlier)
+                        writeOutput<8>(out[r], live, acc_r);
+                    else if (!last_panel)
+                        writeOutput<8>(carry[r], 8, acc_r);
                     else
+                        writeOutput<8>(out[r], live, fold<8, P>(loadOutput<8>(out[r], live), acc_r));
+                }
+                return;
+            }
+            else
+            {
+                std::array<F, Rows> acc{};
+#pragma GCC unroll 4
+                for (int r = 0; r < Rows; ++r)
+                    if (!first_panel)
+                        acc[r] = fold_earlier ? loadOutput<Lanes>(carry[r], Lanes) : loadOutput<Lanes>(out[r], live);
+                for (int i = 0; i < n; ++i, p += stride)
+                {
+                    I dots[Rows]{};
                     {
+                        // All eight groups unrolled, with even and odd groups in
+                        // separate INT32 chains: each row's VPDPBUSD sequence is
+                        // no longer one serial dependency, and every panel vector
+                        // feeds all rows of the tile. The exact integer sum is
+                        // order-free, so the dot equals the single-chain result.
+                        I odd[Rows]{};
+                        const auto group = [&]<int G>() {
+                            const I w = multi_scale::load<I>(p + G * Lanes);
+#pragma GCC unroll 4
+                            for (int r = 0; r < Rows; ++r)
+                            {
+                                const I word = I{} + multi_scale::load<int>(a[r][i].qs + G * 4);
+                                if constexpr (G % 2 == 0)
+                                    dots[r] = Ops::dot(dots[r], w, word);
+                                else
+                                    odd[r] = Ops::dot(odd[r], w, word);
+                            }
+                        };
+                        group.template operator()<0>();
+                        group.template operator()<1>();
+                        group.template operator()<2>();
+                        group.template operator()<3>();
+                        group.template operator()<4>();
+                        group.template operator()<5>();
+                        group.template operator()<6>();
+                        group.template operator()<7>();
+#pragma GCC unroll 4
+                        for (int r = 0; r < Rows; ++r)
+                            dots[r] += odd[r];
+                    }
+#pragma GCC unroll 4
+                    for (int r = 0; r < Rows; ++r)
+                    {
+                        const auto &act = a[r][i];
+                        if constexpr (CB == 6)
+                            dots[r] -= 16 * q5::sumQ8(act.qs);
+                        if constexpr (Lanes == 16 && (CB == 4 || CB == 11))
+                            dots[r] -= 128 * int(act.sum_qs);
+                        const auto s = nativeQuantisedFP16ScaleToFP32(act.d);
+#if defined(__AVX512VNNI__)
                         if constexpr (affine(static_cast<Format>(CB)))
                             acc[r] = std::bit_cast<F>(accumulateCorrectedSingleScaleBlockAVX512(
                                 std::bit_cast<__m512>(acc[r]), std::bit_cast<__m512i>(dots[r]),
@@ -469,19 +720,19 @@ namespace llaminar2::cpu::native_quantised::x86_panel
                             acc[r] = std::bit_cast<F>(accumulateSingleScaleBlockAVX512(
                                 std::bit_cast<__m512>(acc[r]), std::bit_cast<__m512i>(dots[r]),
                                 std::bit_cast<__m512>(multi_scale::load<F>(p + 8 * Lanes)), s, P));
-                    }
 #endif
+                    }
                 }
-            }
 #pragma GCC unroll 4
-            for (int r = 0; r < Rows; ++r)
-            {
-                if (!fold_earlier)
-                    writeOutput<Lanes>(out[r], live, acc[r]);
-                else if (!last_panel)
-                    writeOutput<Lanes>(carry[r], Lanes, acc[r]);
-                else
-                    writeOutput<Lanes>(out[r], live, fold<Lanes, P>(loadOutput<Lanes>(out[r], live), acc[r]));
+                for (int r = 0; r < Rows; ++r)
+                {
+                    if (!fold_earlier)
+                        writeOutput<Lanes>(out[r], live, acc[r]);
+                    else if (!last_panel)
+                        writeOutput<Lanes>(carry[r], Lanes, acc[r]);
+                    else
+                        writeOutput<Lanes>(out[r], live, fold<Lanes, P>(loadOutput<Lanes>(out[r], live), acc[r]));
+                }
             }
         }
         /**
@@ -531,6 +782,40 @@ namespace llaminar2::cpu::native_quantised::x86_panel
             static_assert(P == Policy::GPUAlignedExpert, "Only operand-ordered folds may move into registers");
             using F = typename multi_scale::SIMD<Lanes>::F;
             constexpr int stride = blockFloats(static_cast<Format>(CB), Lanes);
+            if constexpr (Lanes == 8)
+            {
+                alignas(32) float total_buf[Rows][8]{};
+#pragma GCC unroll 4
+                for (int r = 0; r < Rows; ++r)
+                    if (!first)
+                        _mm256_store_ps(total_buf[r], _mm256_loadu_ps(out[r]));
+                for (int i = 0; i < n;)
+                {
+                    const int end = std::min(n, i + width);
+                    std::array<F, Rows> acc{};
+                    for (; i < end; ++i, p += stride)
+                        consumeBlock<8, CB, Rows, P>(acc, p, a, i);
+#pragma GCC unroll 4
+                    for (int r = 0; r < Rows; ++r)
+                    {
+                        const F prev = multi_scale::load<F>(total_buf[r]);
+                        const F next = first ? acc[r] : fold<8, P>(prev, acc[r]);
+                        std::memcpy(total_buf[r], &next, sizeof(F));
+                    }
+                    first = false;
+                }
+                for (int e = 0; e < empty_tail; ++e)
+#pragma GCC unroll 4
+                    for (int r = 0; r < Rows; ++r)
+                    {
+                        const F next = fold<8, P>(multi_scale::load<F>(total_buf[r]), F{});
+                        std::memcpy(total_buf[r], &next, sizeof(F));
+                    }
+#pragma GCC unroll 4
+                for (int r = 0; r < Rows; ++r)
+                    _mm256_storeu_ps(out[r], _mm256_load_ps(total_buf[r]));
+                return;
+            }
             std::array<F, Rows> total{};
 #pragma GCC unroll 4
             for (int r = 0; r < Rows; ++r)
@@ -1016,7 +1301,66 @@ namespace llaminar2::cpu::native_quantised::x86_panel
                     orderedPanels<Lanes, Strip, CB, P, split ? 1 : tile_rows, false>(s, blocks, width, empty);
             }
             else
+            {
+                if constexpr (Lanes == 8 && Strip == 8)
+                {
+                    const int step = depth / width * width;
+                    const int total_tiles = s.grid->tiles(tile_rows);
+                    if (blocks > step && total_tiles > 0)
+                    {
+                        constexpr int kTileBatch = 64;
+                        alignas(32) float strip_acc[kTileBatch * tile_rows][8];
+                        for (int tile_base = 0; tile_base < total_tiles; tile_base += kTileBatch)
+                        {
+                            const int tile_end = std::min(total_tiles, tile_base + kTileBatch);
+                            for (int begin = 0; begin < blocks;)
+                            {
+                                const int next = begin + std::min(step, blocks - begin);
+                                packPanel<8, 1, CB>(*s.w, s.n, begin, next, s.panel);
+                                const auto fold_v = std::bit_cast<PanelFold>(
+                                    std::array<std::uint64_t, 2>{foldWord(width, next - begin),
+                                                                 foldWord(begin == 0, next == blocks ? empty : 0)});
+                                int acc_idx = 0;
+                                auto emit_buf = [&]<int Rows>(int row)
+                                {
+                                    std::array<const Q8_1Block *, Rows> in{};
+                                    std::array<float *, Rows> out{};
+                                    for (int r = 0; r < Rows; ++r)
+                                    {
+                                        in[r] = s.a + std::size_t(row + r) * blocks + begin;
+                                        out[r] = strip_acc[acc_idx + r];
+                                    }
+                                    acc_idx += Rows;
+                                    consumeOrdered<8, CB, Rows, P>(s.panel, fold_v, in, out);
+                                };
+                                for (int tile = tile_base; tile < tile_end; ++tile)
+                                {
+                                    const auto span = s.grid->tileSpan(tile, tile_rows);
+                                    switch (span.size())
+                                    {
+                                    case 4: emit_buf.template operator()<4>(span.first); break;
+                                    case 3: emit_buf.template operator()<3>(span.first); break;
+                                    case 2: emit_buf.template operator()<2>(span.first); break;
+                                    case 1: emit_buf.template operator()<1>(span.first); break;
+                                    default: break;
+                                    }
+                                }
+                                begin = next;
+                            }
+                            int acc_idx = 0;
+                            for (int tile = tile_base; tile < tile_end; ++tile)
+                            {
+                                const auto span = s.grid->tileSpan(tile, tile_rows);
+                                for (int r = 0; r < span.size(); ++r)
+                                    _mm256_storeu_ps(s.c + std::size_t(span.first + r) * s.ldc + s.n,
+                                                     _mm256_load_ps(strip_acc[acc_idx++]));
+                            }
+                        }
+                        return;
+                    }
+                }
                 orderedPanels<Lanes, Strip, CB, P, tile_rows, false>(s, blocks, width, empty);
+            }
         }
 
         /**
@@ -1046,6 +1390,74 @@ namespace llaminar2::cpu::native_quantised::x86_panel
             const int live = std::min(Strip, w.N - n);
             const int blocks = w.blocks_per_row;
             const int width = (blocks - 1) / parts + 1;
+            if constexpr (Lanes == 8 && Strip == 8)
+            {
+                // Keep per-strip FP32 accumulators in a contiguous <= 8 KiB L1d stack buffer
+                // across all K panels (eliminates 2 MiB hugepage L2 physical-set aliasing on
+                // power-of-2 row strides like N=8192 while keeping 100% 0-ULP bit-identical math).
+                constexpr int tile_rows = rowTile(8);
+                constexpr int kTileBatch = 64; // <= 256 active rows -> 8 KiB L1d resident
+                const int total_tiles = grid.tiles(tile_rows);
+                if (blocks > depth && total_tiles > 0)
+                {
+                    alignas(32) float strip_acc[kTileBatch * tile_rows][8];
+                    for (int tile_base = 0; tile_base < total_tiles; tile_base += kTileBatch)
+                    {
+                        const int tile_end = std::min(total_tiles, tile_base + kTileBatch);
+                        for (int kpart = 0; kpart < parts; ++kpart)
+                        {
+                            const int first = static_cast<int>(std::min(std::int64_t(kpart) * width, std::int64_t(blocks))),
+                                      end = first + std::min(width, blocks - first);
+                            for (int begin = first;;)
+                            {
+                                const int next = std::min(end, begin + depth);
+                                if (next > begin)
+                                    pack<8, 1, 0, CB>(w, n / 64, n % 64, begin, next, panel);
+                                int acc_idx = 0;
+                                auto update_buf = [&]<int Rows>(int row)
+                                {
+                                    std::array<const Q8_1Block *, Rows> in{};
+                                    std::array<float *, Rows> out{}, partial{};
+                                    for (int r = 0; r < Rows; ++r)
+                                    {
+                                        out[r] = strip_acc[acc_idx + r];
+                                        in[r] = a + std::size_t(row + r) * blocks + begin;
+                                        if (carry)
+                                            partial[r] = carry + std::size_t(row + r) * 8;
+                                    }
+                                    acc_idx += Rows;
+                                    consume<8, CB, Rows, P>(panel, next - begin, in, out, partial, 8,
+                                                            begin == first, next == end, kpart != 0);
+                                };
+                                for (int tile = tile_base; tile < tile_end; ++tile)
+                                {
+                                    const auto span = grid.tileSpan(tile, tile_rows);
+                                    switch (span.size())
+                                    {
+                                    case 4: update_buf.template operator()<4>(span.first); break;
+                                    case 3: update_buf.template operator()<3>(span.first); break;
+                                    case 2: update_buf.template operator()<2>(span.first); break;
+                                    case 1: update_buf.template operator()<1>(span.first); break;
+                                    default: break;
+                                    }
+                                }
+                                if (next == end)
+                                    break;
+                                begin = next;
+                            }
+                        }
+                        int acc_idx = 0;
+                        for (int tile = tile_base; tile < tile_end; ++tile)
+                        {
+                            const auto span = grid.tileSpan(tile, tile_rows);
+                            for (int r = 0; r < span.size(); ++r)
+                                writeOutput<8>(c + std::size_t(span.first + r) * ldc + n, live,
+                                               multi_scale::load<typename multi_scale::SIMD<8>::F>(strip_acc[acc_idx++]));
+                        }
+                    }
+                    return;
+                }
+            }
             for (int kpart = 0; kpart < parts; ++kpart)
             {
                 const int first = static_cast<int>(std::min(std::int64_t(kpart) * width, std::int64_t(blocks))),
@@ -1161,6 +1573,85 @@ namespace llaminar2::cpu::native_quantised::x86_panel
                                   ? panel + std::min(w.blocks_per_row, depth) * blockFloats(format, Strip)
                                   : nullptr;
                 const int strips = columnStrips(w.N, Strip);
+                if constexpr (Lanes == 8 && Strip == 8)
+                {
+                    // Full 64B cache-line paired-strip path for wide power-of-2 output matrices
+                    // (e.g. GDN QKV N=8192): computes adjacent even+odd 8-col strips into L1d
+                    // buffers and flushes complete 64B cache lines via non-temporal WC stores,
+                    // eliminating 2 MiB hugepage L2 physical-set RFO thrashing (+sfence before barrier).
+                    const bool use_nt_pair = (parts == 1) && (w.blocks_per_row > depth) &&
+                        ((strips % 2) == 0) && (w.N == strips * 8) &&
+                        (ldc >= 4096) && ((ldc % 16) == 0) &&
+                        ((reinterpret_cast<std::uintptr_t>(c) & 31u) == 0u);
+                    if (use_nt_pair)
+                    {
+                        constexpr int tile_rows = rowTile(8);
+                        constexpr int kTileBatch = 64;
+                        const int total_tiles = grid.tiles(tile_rows);
+                        const int blocks = w.blocks_per_row;
+                        const int pairs = strips / 2;
+                        alignas(32) float acc0[kTileBatch * tile_rows][8];
+                        alignas(32) float acc1[kTileBatch * tile_rows][8];
+#pragma omp for schedule(static)
+                        for (int pair = 0; pair < pairs; ++pair)
+                        {
+                            const int n0 = pair * 16;
+                            const int n1 = n0 + 8;
+                            for (int tile_base = 0; tile_base < total_tiles; tile_base += kTileBatch)
+                            {
+                                const int tile_end = std::min(total_tiles, tile_base + kTileBatch);
+                                for (int begin = 0; begin < blocks; begin += depth)
+                                {
+                                    const int next = std::min(blocks, begin + depth);
+                                    auto run_strip = [&](int n_col, float (&acc_buf)[kTileBatch * tile_rows][8]) {
+                                        pack<8, 1, 0, CB>(w, n_col / 64, n_col % 64, begin, next, panel);
+                                        int acc_idx = 0;
+                                        auto emit = [&]<int Rows>(int row) {
+                                            std::array<const Q8_1Block *, Rows> in{};
+                                            std::array<float *, Rows> out{}, partial{};
+                                            for (int r = 0; r < Rows; ++r)
+                                            {
+                                                out[r] = acc_buf[acc_idx + r];
+                                                in[r] = a + std::size_t(row + r) * blocks + begin;
+                                            }
+                                            acc_idx += Rows;
+                                            consume<8, CB, Rows, P>(panel, next - begin, in, out, partial, 8,
+                                                                    begin == 0, next == blocks, false);
+                                        };
+                                        for (int tile = tile_base; tile < tile_end; ++tile)
+                                        {
+                                            const auto span = grid.tileSpan(tile, tile_rows);
+                                            switch (span.size())
+                                            {
+                                            case 4: emit.template operator()<4>(span.first); break;
+                                            case 3: emit.template operator()<3>(span.first); break;
+                                            case 2: emit.template operator()<2>(span.first); break;
+                                            case 1: emit.template operator()<1>(span.first); break;
+                                            default: break;
+                                            }
+                                        }
+                                    };
+                                    run_strip(n0, acc0);
+                                    run_strip(n1, acc1);
+                                }
+                                int acc_idx = 0;
+                                for (int tile = tile_base; tile < tile_end; ++tile)
+                                {
+                                    const auto span = grid.tileSpan(tile, tile_rows);
+                                    for (int r = 0; r < span.size(); ++r)
+                                    {
+                                        float *dst = c + std::size_t(span.first + r) * ldc + n0;
+                                        _mm256_stream_ps(dst + 0, _mm256_load_ps(acc0[acc_idx]));
+                                        _mm256_stream_ps(dst + 8, _mm256_load_ps(acc1[acc_idx]));
+                                        ++acc_idx;
+                                    }
+                                }
+                            }
+                        }
+                        _mm_sfence();
+                        return;
+                    }
+                }
 #pragma omp for schedule(static)
                 for (int strip = 0; strip < strips; ++strip)
                 {
@@ -1266,6 +1757,106 @@ namespace llaminar2::cpu::native_quantised::x86_panel
             auto *carry = needsCarry(blocks, parts)
                               ? panel + std::min(blocks, depth) * blockFloats(format, Strip)
                               : nullptr;
+
+            if constexpr (Lanes == 8 && Strip == 8)
+            {
+                // Panel-outer -> column-inner for AVX2 64-col MoE chunks: streams each 8-block
+                // superblock (8.5-9.0 KiB) ONCE sequentially from DRAM into L1d instead of
+                // making 8 strided 32B passes over the entire chunk (0-ULP bit-identical).
+                if constexpr (P == Policy::GPUAlignedExpert)
+                {
+                    if (columns == 64 && foldsInRegisters<8, P>(w, 64 * chunk, parts))
+                    {
+                        const int empty = parts - ((blocks - 1) / width + 1);
+                        const int step = depth / width * width;
+                        constexpr int tile_rows = rowTile(8);
+                        for (int begin = 0; begin < blocks;)
+                        {
+                            const int next = begin + std::min(step, blocks - begin);
+                            const auto fold = std::bit_cast<PanelFold>(
+                                std::array<std::uint64_t, 2>{foldWord(width, next - begin),
+                                                             foldWord(begin == 0, next == blocks ? empty : 0)});
+                            for (int column = 0; column < 64; column += 8)
+                            {
+                                packPanel<8, 1, CB>(w, 64 * chunk + column, begin, next, panel);
+                                for (int row = 0; row < rows;)
+                                {
+                                    const int rem = rows - row;
+                                    const auto emit = [&]<int Rows>()
+                                    {
+                                        std::array<const Q8_1Block *, Rows> in{};
+                                        std::array<float *, Rows> out{};
+                                        for (int r = 0; r < Rows; ++r)
+                                        {
+                                            in[r] = row_ptrs[row + r] + begin;
+                                            out[r] = output[row + r] + column;
+                                        }
+                                        consumeOrdered<8, CB, Rows, P>(panel, fold, in, out);
+                                    };
+                                    if constexpr (tile_rows >= 4)
+                                    {
+                                        if (rem >= 4) { emit.template operator()<4>(); row += 4; continue; }
+                                        if (rem == 3) { emit.template operator()<3>(); row += 3; continue; }
+                                    }
+                                    if (rem >= 2) { emit.template operator()<2>(); row += 2; continue; }
+                                    emit.template operator()<1>();
+                                    row += 1;
+                                }
+                            }
+                            begin = next;
+                        }
+                        return;
+                    }
+                }
+                if (!carry)
+                {
+                    constexpr int tile_w = rowTile(8);
+                    for (int kpart = 0; kpart < parts; ++kpart)
+                    {
+                        const int first = static_cast<int>(std::min(std::int64_t(kpart) * width, std::int64_t(blocks)));
+                        const int end = first + std::min(width, blocks - first);
+                        for (int begin = first;;)
+                        {
+                            const int next = std::min(end, begin + depth);
+                            for (int column = 0; column < columns; column += 8)
+                            {
+                                const int n = 64 * chunk + column;
+                                const int live = std::min(8, w.N - n);
+                                if (next > begin)
+                                    packPanel<8, 1, CB>(w, n, begin, next, panel);
+                                auto update = [&]<int Rows>(int row)
+                                {
+                                    std::array<const Q8_1Block *, Rows> in{};
+                                    std::array<float *, Rows> out{}, partial{};
+                                    for (int r = 0; r < Rows; ++r)
+                                    {
+                                        in[r] = row_ptrs[row + r] + begin;
+                                        out[r] = output[row + r] + column;
+                                    }
+                                    consume<8, CB, Rows, P>(panel, next - begin, in, out, partial, live,
+                                                            begin == first, next == end, kpart != 0);
+                                };
+                                for (int row = 0; row < rows;)
+                                {
+                                    const int rem = rows - row;
+                                    if constexpr (tile_w >= 4)
+                                    {
+                                        if (rem >= 4) { update.template operator()<4>(row); row += 4; continue; }
+                                        if (rem == 3) { update.template operator()<3>(row); row += 3; continue; }
+                                    }
+                                    if (rem >= 2) { update.template operator()<2>(row); row += 2; continue; }
+                                    update.template operator()<1>(row);
+                                    row += 1;
+                                }
+                            }
+                            if (next == end)
+                                break;
+                            begin = next;
+                        }
+                    }
+                    return;
+                }
+            }
 
             for (int column = 0; column < columns; column += Strip)
             {

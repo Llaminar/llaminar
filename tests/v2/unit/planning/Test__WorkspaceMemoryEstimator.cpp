@@ -25,6 +25,7 @@
 #include <gtest/gtest.h>
 #include "planning/WorkspaceMemoryEstimator.h"
 #include "models/qwen/LayerGraphIdentity.h"
+#include "models/qwen4exp/Qwen4ExpCPUMegakernelWorkspace.h"
 #include "planning/MemoryPlanner.h"
 #include "backends/DeviceId.h"
 #include "config/GDNHeadAssignment.h"
@@ -3262,4 +3263,64 @@ TEST(Test__WorkspaceMemoryEstimator, DeepSeekV4LaunchScratchOverlaysPlanesOnMoEG
         plane(kPrefillPostRoundedBank, rounded)}});
     EXPECT_EQ(small.total_bytes_with_alignment(), moe.total_bytes_with_alignment())
         << "At C=33,024 the decoded bank (12,779,520 B) also overlays the gate anchor";
+}
+
+TEST(Test__WorkspaceMemoryEstimator, Qwen4ExpCPUNoMTPAdmitsRetainedMegakernelScratch)
+{
+    ModelMemoryProfile profile;
+    profile.architecture = "qwen4exp";
+    profile.n_layers = 4;
+    profile.n_heads = 16;
+    profile.n_kv_heads = 2;
+    profile.head_dim = 256;
+    profile.d_model = 2048;
+    profile.d_ff = 512;
+    profile.vocab_size = 32768;
+    profile.expert_count = 16;
+    profile.expert_used_count = 8;
+    profile.expert_feed_forward_length = 512;
+    profile.gdn_group_count = 16;
+    profile.gdn_time_step_rank = 32;
+    profile.gdn_state_size = 128;
+    profile.gdn_inner_size = 4096;
+    profile.gdn_conv_kernel_size = 4;
+    Qwen4ExpMemoryGeometry g;
+    g.residual_gate_rank = 256;
+    g.ple_heads = 16;
+    g.ple_row_elements = 160;
+    g.ple_decoder_layer = 1;
+    g.ple_table_rows = 160;
+    g.ple_table_row_bytes = 90;
+    g.ple_table_native_bytes = 160 * 90;
+    profile.flash_next = g;
+    profile.tensors = {
+        {"blk.0.hc_attn_down_inject.weight", 260u * 8192u, "Q8_0", 260u * 8192u, 8192u, 0},
+        {"blk.0.ffn_gate_exps.weight", 16u * 512u * 2048u / 2u, "IQ4_XS", 16u * 512u * 2048u, 2048u, 0},
+        {"blk.0.ffn_up_exps.weight", 16u * 512u * 2048u / 2u, "IQ4_XS", 16u * 512u * 2048u, 2048u, 0},
+        {"blk.0.ffn_down_exps.weight", 16u * 2048u * 512u / 2u, "Q4_K", 16u * 2048u * 512u, 512u, 0},
+        {"output.weight", 32768u * 2048u, "Q6_K", 32768u * 2048u, 2048u, -1},
+    };
+    WorkspaceMemoryGeometry geometry;
+    geometry.device = DeviceId::cpu();
+    geometry.device_compute_units = 8;
+    geometry.cpu_execution = llaminar2::test::kSyntheticCPUExecutionGeometry;
+    geometry.batch_size = 1;
+    geometry.resident_graph_rows = 64;
+    geometry.max_context_rows = 256;
+    geometry.first_layer = 0;
+    geometry.last_layer = 3;
+    geometry.total_shards = 1;
+    geometry.mtp_target_query_rows = 0; // --no-mtp
+
+    const size_t admitted = WorkspaceMemoryEstimator::estimate(profile, geometry);
+    const auto megakernel_reqs = qwen4ExpCPUMegakernelWorkspaceRequirements(
+        /*max_float_k=*/8192, /*top_k=*/8, /*expert_intermediate=*/512, /*d_model=*/2048, /*has_routed=*/true);
+    // The admitted CPU budget must cover both ordinary projection scratch and the
+    // retained M=1 megakernel scratch banks even when --no-mtp omits compact MTP headroom.
+    WorkspaceRequirements runtime_family = megakernel_reqs;
+    runtime_family.merge(CPUProjectionWorkspaceContract::sourceNative("Q8_0",
+        {.rows = 64, .n = 260, .k = 8192, .serial_n = 0, .workers = 8, .execution = geometry.cpu_execution}));
+    const auto plan = DeviceWorkspaceManager::planSerialFamily({runtime_family});
+    ASSERT_TRUE(plan.valid());
+    EXPECT_GE(admitted, plan.totalPhysicalBytes());
 }

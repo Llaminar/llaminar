@@ -13,6 +13,7 @@
 #include "CPUNativeQuantisedPackedWeightsSIMD.h"
 #include "CPUNativeQuantisedGemv.h"
 #include "CPUNativeQuantisedCodebookPanelsAVX512.h"
+#include "CPUNativeQuantisedCodebookPanelsAVX2.h"
 #include "CPUNativeMXFP4GroupedAVX512.h"
 #include "CPUNativeQuantisedScalarReference.h"
 #include "CPUNativeQuantisedTileConfig.h"
@@ -1911,13 +1912,35 @@ namespace
 #endif
 
 #if defined(__AVX2__)
-        // Decode-once L1d panel prefill for AVX2-only hosts (AVX-512 hosts use the zero-spill
-        // 6-row x 2/4-ZMM panel engine above, or direct register-tiled leaves below min rows).
+        // Unified zero-spill 4x16 AVX2 L1d panel across all 23 NativeQuantised codebooks
+        // (including zero-copy Q8_0/Q8_1/Q8_K) for both prefill and grouped MTP verifier
+        // (M >= 3): reads weights 1.0x from DRAM instead of ceil(M/4) or ceil(M/2) passes.
+        if (isa >= ISALevel::AVX2 && !handled_by_avx512_panel &&
+            codebook_panels_avx2::supportsCodebookPanelAVX2(packed) &&
+            strip_rows >= codebook_panels_avx2::codebookPanelMinRowsAVX2(packed))
+        {
+            codebook_panels_avx2::runCodebookStripChunkPanelAVX2(
+                packed, row_ptrs, strip_rows, out_buf, chunk, k_blocks, k_tiles, bpt,
+                aux.low_sum_ptrs, aux.scale_ptrs);
+            (void)bounded;
+            return;
+        }
+#endif
+
+#if defined(__AVX2__)
+        // Decode-once L1d panel prefill for AVX2-only hosts on multi-bitplane codebooks
+        // (Q5_K, Q5_0, IQ3_S) where decode amortization beats register-tiled loops by ~2x.
+        // Plain nibble formats (IQ4_XS, Q4_K) stay on direct nibbleSingleScaleRowsAVX2
+        // (320-377 GMAC/s on Zen 2 vs 190-280 GMAC/s for L1d panel store/reload).
         if (purpose == ProjectionRowsPurpose::Prefill && strip_rows >= 4 &&
             (isa >= ISALevel::AVX2) && !handled_by_avx512_panel)
         {
             const auto panel_fmt = x86_panel::formatFor(packed.encoding, packed.codebook_id);
-            if (panel_fmt != x86_panel::Format::None)
+            const bool avx2_panel_wins =
+                (panel_fmt != x86_panel::Format::None) &&
+                (panel_fmt != x86_panel::Format::IQ4XS) &&
+                (panel_fmt != x86_panel::Format::Q4K);
+            if (avx2_panel_wins)
             {
                 int lanes = 8;
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
@@ -2301,31 +2324,230 @@ namespace
         {
             if (m.is_compact_ms)
             {
+                if (strip_rows >= 3 && packed.codebook_id >= 9 && packed.codebook_id <= 17)
+                {
+                    multi_scale::avx2_compact::projectCompactMultiScaleStripChunkOrderedAVX2(
+                        packed, row_ptrs, strip_rows, out_buf, chunk, 0, k_blocks, k_tiles, bpt);
+                    (void)bounded;
+                    return;
+                }
+                const bool is_q5k = (packed.codebook_id == native_quantised_formats::Q5_K.codebook_id);
+                if (is_q5k && strip_rows >= 3)
+                {
+                    projectQ5KStripChunkOrderedAVX2(
+                        packed, row_ptrs, strip_rows, out_buf, chunk, 0, k_blocks, k_tiles, bpt);
+                    (void)bounded;
+                    return;
+                }
                 int r = 0;
                 if (k_tiles <= 1)
                 {
+                    if (is_q5k)
+                    {
+                        for (; r + 4 <= strip_rows; r += 4)
+                            multi_scale::avx2_compact::dispatchAVX2(packed,
+                                std::array{row_ptrs[r], row_ptrs[r + 1], row_ptrs[r + 2], row_ptrs[r + 3]},
+                                std::array{out_buf[r], out_buf[r + 1], out_buf[r + 2], out_buf[r + 3]},
+                                chunk, 0, k_blocks, false, cols);
+                        if (r + 3 <= strip_rows)
+                        {
+                            multi_scale::avx2_compact::dispatchAVX2(packed,
+                                std::array{row_ptrs[r], row_ptrs[r + 1], row_ptrs[r + 2]},
+                                std::array{out_buf[r], out_buf[r + 1], out_buf[r + 2]},
+                                chunk, 0, k_blocks, false, cols);
+                            r += 3;
+                        }
+                    }
                     for (; r + 2 <= strip_rows; r += 2)
-                        multi_scale::dispatch<8>(packed,
+                        multi_scale::avx2_compact::dispatchAVX2(packed,
                             std::array{row_ptrs[r], row_ptrs[r + 1]},
                             std::array{out_buf[r], out_buf[r + 1]},
                             chunk, 0, k_blocks, false, cols);
                     for (; r < strip_rows; ++r)
-                        multi_scale::dispatch<8>(packed,
+                        multi_scale::avx2_compact::dispatchAVX2(packed,
                             std::array{row_ptrs[r]}, std::array{out_buf[r]},
                             chunk, 0, k_blocks, false, cols);
                 }
                 else
                 {
+                    if (is_q5k)
+                    {
+                        for (; r + 4 <= strip_rows; r += 4)
+                            multi_scale::avx2_compact::dispatchOrderedAVX2<4>(packed,
+                                std::array{row_ptrs[r], row_ptrs[r + 1], row_ptrs[r + 2], row_ptrs[r + 3]},
+                                std::array{out_buf[r], out_buf[r + 1], out_buf[r + 2], out_buf[r + 3]},
+                                chunk, k_blocks, k_tiles, bpt, cols);
+                        if (r + 3 <= strip_rows)
+                        {
+                            multi_scale::avx2_compact::dispatchOrderedAVX2<3>(packed,
+                                std::array{row_ptrs[r], row_ptrs[r + 1], row_ptrs[r + 2]},
+                                std::array{out_buf[r], out_buf[r + 1], out_buf[r + 2]},
+                                chunk, k_blocks, k_tiles, bpt, cols);
+                            r += 3;
+                        }
+                    }
                     for (; r + 2 <= strip_rows; r += 2)
-                        multi_scale::dispatchOrdered<8, 2>(packed,
+                        multi_scale::avx2_compact::dispatchOrderedAVX2<2>(packed,
                             std::array{row_ptrs[r], row_ptrs[r + 1]},
                             std::array{out_buf[r], out_buf[r + 1]},
                             chunk, k_blocks, k_tiles, bpt, cols);
                     for (; r < strip_rows; ++r)
-                        multi_scale::dispatchOrdered<8, 1>(packed,
+                        multi_scale::avx2_compact::dispatchOrderedAVX2<1>(packed,
                             std::array{row_ptrs[r]}, std::array{out_buf[r]},
                             chunk, k_blocks, k_tiles, bpt, cols);
                 }
+                return;
+            }
+
+            // Direct superblock-outer Q4_K / IQ4_XS and single-pass plain nibble (Q4_0, Q4_1, IQ4_NL,
+            // MXFP4, Q2_0) multi-row paths: handle M=1..4 in one DRAM pass with in-register ordered folds.
+            if (m.is_nibble && packed.encoding == CPUNativeQuantisedEncoding::NibbleLUT)
+            {
+                int r = 0;
+                if (k_tiles <= 1)
+                {
+                    for (; r + 4 <= strip_rows; r += 4)
+                        projectPlainNibbleAVX2<4>(
+                            packed, std::array{row_ptrs[r], row_ptrs[r + 1], row_ptrs[r + 2], row_ptrs[r + 3]},
+                            std::array{out_buf[r], out_buf[r + 1], out_buf[r + 2], out_buf[r + 3]},
+                            chunk, 0, k_blocks, false, m.lut256);
+                    if (r + 3 <= strip_rows)
+                    {
+                        projectPlainNibbleAVX2<3>(
+                            packed, std::array{row_ptrs[r], row_ptrs[r + 1], row_ptrs[r + 2]},
+                            std::array{out_buf[r], out_buf[r + 1], out_buf[r + 2]},
+                            chunk, 0, k_blocks, false, m.lut256);
+                        r += 3;
+                    }
+                    if (r + 2 <= strip_rows)
+                    {
+                        projectPlainNibbleAVX2<2>(
+                            packed, std::array{row_ptrs[r], row_ptrs[r + 1]},
+                            std::array{out_buf[r], out_buf[r + 1]},
+                            chunk, 0, k_blocks, false, m.lut256);
+                        r += 2;
+                    }
+                    for (; r < strip_rows; ++r)
+                        projectPlainNibbleAVX2<1>(
+                            packed, std::array{row_ptrs[r]}, std::array{out_buf[r]},
+                            chunk, 0, k_blocks, false, m.lut256);
+                }
+                else
+                {
+                    constexpr auto Ord = multi_scale::Reduction::OrderedPartitions;
+                    for (; r + 4 <= strip_rows; r += 4)
+                        projectPlainNibbleAVX2<4, Ord>(
+                            packed, std::array{row_ptrs[r], row_ptrs[r + 1], row_ptrs[r + 2], row_ptrs[r + 3]},
+                            std::array{out_buf[r], out_buf[r + 1], out_buf[r + 2], out_buf[r + 3]},
+                            chunk, 0, k_blocks, false, m.lut256, k_tiles, bpt);
+                    if (r + 3 <= strip_rows)
+                    {
+                        projectPlainNibbleAVX2<3, Ord>(
+                            packed, std::array{row_ptrs[r], row_ptrs[r + 1], row_ptrs[r + 2]},
+                            std::array{out_buf[r], out_buf[r + 1], out_buf[r + 2]},
+                            chunk, 0, k_blocks, false, m.lut256, k_tiles, bpt);
+                        r += 3;
+                    }
+                    if (r + 2 <= strip_rows)
+                    {
+                        projectPlainNibbleAVX2<2, Ord>(
+                            packed, std::array{row_ptrs[r], row_ptrs[r + 1]},
+                            std::array{out_buf[r], out_buf[r + 1]},
+                            chunk, 0, k_blocks, false, m.lut256, k_tiles, bpt);
+                        r += 2;
+                    }
+                    for (; r < strip_rows; ++r)
+                        projectPlainNibbleAVX2<1, Ord>(
+                            packed, std::array{row_ptrs[r]}, std::array{out_buf[r]},
+                            chunk, 0, k_blocks, false, m.lut256, k_tiles, bpt);
+                }
+                (void)bounded;
+                return;
+            }
+            if (!m.is_nibble && strip_rows >= 3 && packed.usesQ6KNativeDualScale())
+            {
+                projectQ6KStripChunkOrderedAVX2(packed, row_ptrs, strip_rows, out_buf, chunk, 0, k_blocks, k_tiles, bpt);
+                (void)bounded;
+                return;
+            }
+            if (!m.is_nibble && strip_rows >= 2 &&
+                packed.encoding == CPUNativeQuantisedEncoding::Q5NativeSingleScale)
+            {
+                projectQ5StripChunkOrderedAVX2(packed, row_ptrs, strip_rows, out_buf, chunk, 0, k_blocks, k_tiles, bpt);
+                (void)bounded;
+                return;
+            }
+            if (m.is_nibble &&
+                ((packed.encoding == CPUNativeQuantisedEncoding::Q4KSuperblockCoded &&
+                  packed.codebook_id == native_quantised_formats::Q4_K.codebook_id && packed.is_asymmetric) ||
+                 (packed.encoding == CPUNativeQuantisedEncoding::NibbleLUTSourceScale &&
+                  packed.codebook_id == native_quantised_formats::IQ4_XS.codebook_id && !packed.is_asymmetric)))
+            {
+                const auto dispatch_coded = [&]<int CB>() {
+                    int r = 0;
+                    if (k_tiles <= 1)
+                    {
+                        for (; r + 4 <= strip_rows; r += 4)
+                            multi_scale::x86::nibbleSingleScaleRowsAVX2<CB, 4>(
+                                packed, std::array{row_ptrs[r], row_ptrs[r + 1], row_ptrs[r + 2], row_ptrs[r + 3]},
+                                std::array{out_buf[r], out_buf[r + 1], out_buf[r + 2], out_buf[r + 3]},
+                                chunk, 0, k_blocks, false, m.lut256);
+                        if (r + 3 <= strip_rows)
+                        {
+                            multi_scale::x86::nibbleSingleScaleRowsAVX2<CB, 3>(
+                                packed, std::array{row_ptrs[r], row_ptrs[r + 1], row_ptrs[r + 2]},
+                                std::array{out_buf[r], out_buf[r + 1], out_buf[r + 2]},
+                                chunk, 0, k_blocks, false, m.lut256);
+                            r += 3;
+                        }
+                        if (r + 2 <= strip_rows)
+                        {
+                            multi_scale::x86::nibbleSingleScaleRowsAVX2<CB, 2>(
+                                packed, std::array{row_ptrs[r], row_ptrs[r + 1]},
+                                std::array{out_buf[r], out_buf[r + 1]},
+                                chunk, 0, k_blocks, false, m.lut256);
+                            r += 2;
+                        }
+                        for (; r < strip_rows; ++r)
+                            multi_scale::x86::nibbleSingleScaleRowsAVX2<CB, 1>(
+                                packed, std::array{row_ptrs[r]}, std::array{out_buf[r]},
+                                chunk, 0, k_blocks, false, m.lut256);
+                    }
+                    else
+                    {
+                        constexpr auto Ord = multi_scale::Reduction::OrderedPartitions;
+                        for (; r + 4 <= strip_rows; r += 4)
+                            multi_scale::x86::nibbleSingleScaleRowsAVX2<CB, 4, Ord>(
+                                packed, std::array{row_ptrs[r], row_ptrs[r + 1], row_ptrs[r + 2], row_ptrs[r + 3]},
+                                std::array{out_buf[r], out_buf[r + 1], out_buf[r + 2], out_buf[r + 3]},
+                                chunk, 0, k_blocks, false, m.lut256, k_tiles, bpt);
+                        if (r + 3 <= strip_rows)
+                        {
+                            multi_scale::x86::nibbleSingleScaleRowsAVX2<CB, 3, Ord>(
+                                packed, std::array{row_ptrs[r], row_ptrs[r + 1], row_ptrs[r + 2]},
+                                std::array{out_buf[r], out_buf[r + 1], out_buf[r + 2]},
+                                chunk, 0, k_blocks, false, m.lut256, k_tiles, bpt);
+                            r += 3;
+                        }
+                        if (r + 2 <= strip_rows)
+                        {
+                            multi_scale::x86::nibbleSingleScaleRowsAVX2<CB, 2, Ord>(
+                                packed, std::array{row_ptrs[r], row_ptrs[r + 1]},
+                                std::array{out_buf[r], out_buf[r + 1]},
+                                chunk, 0, k_blocks, false, m.lut256, k_tiles, bpt);
+                            r += 2;
+                        }
+                        for (; r < strip_rows; ++r)
+                            multi_scale::x86::nibbleSingleScaleRowsAVX2<CB, 1, Ord>(
+                                packed, std::array{row_ptrs[r]}, std::array{out_buf[r]},
+                                chunk, 0, k_blocks, false, m.lut256, k_tiles, bpt);
+                    }
+                };
+                if (packed.encoding == CPUNativeQuantisedEncoding::Q4KSuperblockCoded)
+                    dispatch_coded.template operator()<5>();
+                else
+                    dispatch_coded.template operator()<4>();
+                (void)bounded;
                 return;
             }
 
@@ -2362,6 +2584,87 @@ namespace
                 }
                 else
                 {
+                    const bool is_q8_0_direct =
+                        !packed.is_asymmetric &&
+                        packed.usesSignedInt8SingleScale();
+                    if (is_q8_0_direct)
+                    {
+                        alignas(32) float p2[kChunkCols], p3[kChunkCols];
+                        for (; r + 4 <= strip_rows; r += 4)
+                        {
+                            float *d0 = first ? out_buf[r] : p0;
+                            float *d1 = first ? out_buf[r + 1] : p1;
+                            float *d2 = first ? out_buf[r + 2] : p2;
+                            float *d3 = first ? out_buf[r + 3] : p3;
+                            projectSignedQ8AVX2<4>(
+                                packed,
+                                std::array{row_ptrs[r], row_ptrs[r + 1], row_ptrs[r + 2], row_ptrs[r + 3]},
+                                std::array{d0, d1, d2, d3},
+                                chunk, kb_start, kb_end, false);
+                            if (!first)
+                            {
+                                foldOrderedAVX2Partition<false>(out_buf[r], p0, false, kChunkCols);
+                                foldOrderedAVX2Partition<false>(out_buf[r + 1], p1, false, kChunkCols);
+                                foldOrderedAVX2Partition<false>(out_buf[r + 2], p2, false, kChunkCols);
+                                foldOrderedAVX2Partition<false>(out_buf[r + 3], p3, false, kChunkCols);
+                            }
+                        }
+                        if (r + 3 <= strip_rows)
+                        {
+                            float *d0 = first ? out_buf[r] : p0;
+                            float *d1 = first ? out_buf[r + 1] : p1;
+                            float *d2 = first ? out_buf[r + 2] : p2;
+                            projectSignedQ8AVX2<3>(
+                                packed,
+                                std::array{row_ptrs[r], row_ptrs[r + 1], row_ptrs[r + 2]},
+                                std::array{d0, d1, d2},
+                                chunk, kb_start, kb_end, false);
+                            if (!first)
+                            {
+                                foldOrderedAVX2Partition<false>(out_buf[r], p0, false, kChunkCols);
+                                foldOrderedAVX2Partition<false>(out_buf[r + 1], p1, false, kChunkCols);
+                                foldOrderedAVX2Partition<false>(out_buf[r + 2], p2, false, kChunkCols);
+                            }
+                            r += 3;
+                        }
+                    }
+                    else if (packed.usesQ6KNativeDualScale())
+                    {
+                        alignas(32) float p2[kChunkCols], p3[kChunkCols];
+                        for (; r + 4 <= strip_rows; r += 4)
+                        {
+                            float *d0 = first ? out_buf[r] : p0;
+                            float *d1 = first ? out_buf[r + 1] : p1;
+                            float *d2 = first ? out_buf[r + 2] : p2;
+                            float *d3 = first ? out_buf[r + 3] : p3;
+                            gemmQ6KNativeFourRowsAVX2Chunk(
+                                packed, row_ptrs[r], row_ptrs[r + 1], row_ptrs[r + 2], row_ptrs[r + 3],
+                                d0, d1, d2, d3, chunk, kb_start, kb_end, false);
+                            if (!first)
+                            {
+                                foldOrderedAVX2Partition<false>(out_buf[r], p0, false, kChunkCols);
+                                foldOrderedAVX2Partition<false>(out_buf[r + 1], p1, false, kChunkCols);
+                                foldOrderedAVX2Partition<false>(out_buf[r + 2], p2, false, kChunkCols);
+                                foldOrderedAVX2Partition<false>(out_buf[r + 3], p3, false, kChunkCols);
+                            }
+                        }
+                        if (r + 3 <= strip_rows)
+                        {
+                            float *d0 = first ? out_buf[r] : p0;
+                            float *d1 = first ? out_buf[r + 1] : p1;
+                            float *d2 = first ? out_buf[r + 2] : p2;
+                            gemmQ6KNativeThreeRowsAVX2Chunk(
+                                packed, row_ptrs[r], row_ptrs[r + 1], row_ptrs[r + 2],
+                                d0, d1, d2, chunk, kb_start, kb_end, false);
+                            if (!first)
+                            {
+                                foldOrderedAVX2Partition<false>(out_buf[r], p0, false, kChunkCols);
+                                foldOrderedAVX2Partition<false>(out_buf[r + 1], p1, false, kChunkCols);
+                                foldOrderedAVX2Partition<false>(out_buf[r + 2], p2, false, kChunkCols);
+                            }
+                            r += 3;
+                        }
+                    }
                     for (; r + 2 <= strip_rows; r += 2)
                     {
                         float *d0 = first ? out_buf[r] : p0;
@@ -2446,6 +2749,19 @@ namespace
                 runQ8StripChunkL1AVX512(
                     packed, row_ptrs, rows, out_buf, chunk, m.k_blocks, m.k_tiles, m.k_blocks_per_tile,
                     aux.u8_ptrs, aux.scale_ptrs);
+                return;
+            }
+        }
+#endif
+#if defined(__AVX2__)
+        if (purpose == ProjectionRowsPurpose::Prefill && isa == ISALevel::AVX2 && rows > kStripMaxRows)
+        {
+            const auto &packed = *m.packed;
+            if (codebook_panels_avx2::supportsCodebookPanelAVX2(packed))
+            {
+                codebook_panels_avx2::runCodebookStripChunkPanelAVX2(
+                    packed, row_ptrs, rows, out_buf, chunk, m.k_blocks, m.k_tiles, m.k_blocks_per_tile,
+                    aux.low_sum_ptrs, aux.scale_ptrs);
                 return;
             }
         }
@@ -2623,6 +2939,143 @@ namespace
             return;
         }
 #endif
+#if defined(__AVX2__)
+        if (cols == 64 && isa >= ISALevel::AVX2)
+        {
+            if (policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
+            {
+                // Exact in-register AVX2 two-block Q8_1 quantizer (0-ULP match to
+                // cpu::gpu_aligned_expert_q8::quantizeBlock), publishing low_sums / FP32
+                // scales / u8 (^0x80) directly from live registers without reloading qs.
+                const __m256 sign_mask = _mm256_set1_ps(-0.0f);
+                const __m256 v0 = _mm256_loadu_ps(swiglu_vals + 0);
+                const __m256 v1 = _mm256_loadu_ps(swiglu_vals + 8);
+                const __m256 v2 = _mm256_loadu_ps(swiglu_vals + 16);
+                const __m256 v3 = _mm256_loadu_ps(swiglu_vals + 24);
+                const __m256 v4 = _mm256_loadu_ps(swiglu_vals + 32);
+                const __m256 v5 = _mm256_loadu_ps(swiglu_vals + 40);
+                const __m256 v6 = _mm256_loadu_ps(swiglu_vals + 48);
+                const __m256 v7 = _mm256_loadu_ps(swiglu_vals + 56);
+
+                auto hmax_abs = [&](__m256 a, __m256 b, __m256 c, __m256 d) noexcept -> float {
+                    const __m256 m = _mm256_max_ps(
+                        _mm256_max_ps(_mm256_andnot_ps(sign_mask, a), _mm256_andnot_ps(sign_mask, b)),
+                        _mm256_max_ps(_mm256_andnot_ps(sign_mask, c), _mm256_andnot_ps(sign_mask, d)));
+                    __m128 r = _mm_max_ps(_mm256_castps256_ps128(m), _mm256_extractf128_ps(m, 1));
+                    r = _mm_max_ps(r, _mm_movehl_ps(r, r));
+                    r = _mm_max_ss(r, _mm_shuffle_ps(r, r, 0x55));
+                    return _mm_cvtss_f32(r);
+                };
+                const float max0 = hmax_abs(v0, v1, v2, v3);
+                const float max1 = hmax_abs(v4, v5, v6, v7);
+
+                uint32_t mb0 = 0, mb1 = 0;
+                std::memcpy(&mb0, &max0, sizeof(mb0));
+                std::memcpy(&mb1, &max1, sizeof(mb1));
+                const float raw0 = ((mb0 & 0x7fffffffu) != 0u)
+                    ? (max0 * MoEProjectionNumericalContract::q8_scale_multiplier)
+                    : 1.0f;
+                const float raw1 = ((mb1 & 0x7fffffffu) != 0u)
+                    ? (max1 * MoEProjectionNumericalContract::q8_scale_multiplier)
+                    : 1.0f;
+
+                const __m128 raw_pair = _mm_set_ps(1.0f, 1.0f, raw1, raw0);
+                const __m128 clamped_pair = _mm_min_ps(
+                    _mm_max_ps(raw_pair, _mm_set1_ps(0x1p-24f)),
+                    _mm_set1_ps(65504.0f));
+                const uint32_t d_packed = static_cast<uint32_t>(_mm_cvtsi128_si32(
+                    _mm_cvtps_ph(clamped_pair, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)));
+                const uint16_t d0 = static_cast<uint16_t>(d_packed & 0xffffu);
+                const uint16_t d1 = static_cast<uint16_t>(d_packed >> 16u);
+
+                const __m256 vmin = _mm256_set1_ps(-127.0f);
+                const __m256 vmax = _mm256_set1_ps(127.0f);
+                const __m256 vinv0 = _mm256_set1_ps(cpu::prepared_half_reciprocal::reciprocal(d0));
+                const __m256 vinv1 = _mm256_set1_ps(cpu::prepared_half_reciprocal::reciprocal(d1));
+                const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+
+                auto qvec = [&](__m256 v, __m256 vinv) noexcept -> __m256i {
+                    return _mm256_cvttps_epi32(_mm256_round_ps(
+                        _mm256_max_ps(vmin, _mm256_min_ps(vmax, _mm256_mul_ps(v, vinv))),
+                        _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+                };
+                auto hsum8 = [](__m256i x) noexcept -> int {
+                    __m128i s = _mm_add_epi32(_mm256_castsi256_si128(x), _mm256_extracti128_si256(x, 1));
+                    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(1, 0, 3, 2)));
+                    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(0, 0, 0, 1)));
+                    return _mm_cvtsi128_si32(s);
+                };
+
+                const __m256i q0 = qvec(v0, vinv0), q1 = qvec(v1, vinv0), q2 = qvec(v2, vinv0), q3 = qvec(v3, vinv0);
+                const __m256i p0 = _mm256_permutevar8x32_epi32(
+                    _mm256_packs_epi16(_mm256_packs_epi32(q0, q1), _mm256_packs_epi32(q2, q3)), perm);
+                dst_q8[0].d = d0;
+                _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst_q8[0].qs), p0);
+
+                const __m256i q4 = qvec(v4, vinv1), q5 = qvec(v5, vinv1), q6 = qvec(v6, vinv1), q7 = qvec(v7, vinv1);
+                const __m256i p1 = _mm256_permutevar8x32_epi32(
+                    _mm256_packs_epi16(_mm256_packs_epi32(q4, q5), _mm256_packs_epi32(q6, q7)), perm);
+                dst_q8[1].d = d1;
+                _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst_q8[1].qs), p1);
+
+                const __m256i lo_v0 = _mm256_add_epi32(q0, q1);
+                const __m256i hi_v0 = _mm256_add_epi32(q2, q3);
+                const __m256i lo_v1 = _mm256_add_epi32(q4, q5);
+                const __m256i hi_v1 = _mm256_add_epi32(q6, q7);
+                if (dst_low_sums)
+                {
+                    const int low0 = hsum8(lo_v0);
+                    const int hi0 = hsum8(hi_v0);
+                    const int low1 = hsum8(lo_v1);
+                    const int hi1 = hsum8(hi_v1);
+                    dst_q8[0].sum_qs = static_cast<int16_t>(low0 + hi0);
+                    dst_q8[1].sum_qs = static_cast<int16_t>(low1 + hi1);
+                    dst_low_sums[0] = static_cast<int16_t>(low0);
+                    dst_low_sums[1] = static_cast<int16_t>(low1);
+                }
+                else
+                {
+                    dst_q8[0].sum_qs = static_cast<int16_t>(hsum8(_mm256_add_epi32(lo_v0, hi_v0)));
+                    dst_q8[1].sum_qs = static_cast<int16_t>(hsum8(_mm256_add_epi32(lo_v1, hi_v1)));
+                }
+                if (dst_scales)
+                {
+                    const __m128 dr_pair = _mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(d_packed)));
+                    dst_scales[0] = _mm_cvtss_f32(dr_pair);
+                    dst_scales[1] = _mm_cvtss_f32(_mm_shuffle_ps(dr_pair, dr_pair, 1));
+                }
+                if (dst_u8)
+                {
+                    const __m256i sign8 = _mm256_set1_epi8(static_cast<char>(-128));
+                    _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst_u8 + 0), _mm256_xor_si256(p0, sign8));
+                    _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst_u8 + 32), _mm256_xor_si256(p1, sign8));
+                }
+                return;
+            }
+            quantizeTwoActivationBlocks(swiglu_vals, dst_q8[0], dst_q8[1], policy);
+            if (dst_low_sums)
+            {
+                dst_low_sums[0] = static_cast<int16_t>(q6k_detail::activationLowHalfSum(dst_q8[0]));
+                dst_low_sums[1] = static_cast<int16_t>(q6k_detail::activationLowHalfSum(dst_q8[1]));
+            }
+            if (dst_scales)
+            {
+                dst_scales[0] = nativeQuantisedFP16ScaleToFP32(dst_q8[0].d);
+                dst_scales[1] = nativeQuantisedFP16ScaleToFP32(dst_q8[1].d);
+            }
+            if (dst_u8)
+            {
+                const __m256i sign8 = _mm256_set1_epi8(static_cast<char>(-128));
+                _mm256_storeu_si256(
+                    reinterpret_cast<__m256i *>(dst_u8 + 0),
+                    _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(dst_q8[0].qs)), sign8));
+                _mm256_storeu_si256(
+                    reinterpret_cast<__m256i *>(dst_u8 + 32),
+                    _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(dst_q8[1].qs)), sign8));
+            }
+            return;
+        }
+#endif
         (void)isa;
         const int blocks = (cols + static_cast<int>(Q8_1Block::BLOCK_SIZE) - 1) /
                            static_cast<int>(Q8_1Block::BLOCK_SIZE);
@@ -2631,7 +3084,7 @@ namespace
             const int off = b * static_cast<int>(Q8_1Block::BLOCK_SIZE);
             const int valid = std::min(static_cast<int>(Q8_1Block::BLOCK_SIZE), cols - off);
             quantizeActivationBlock(swiglu_vals + off, dst_q8[b], valid, policy);
-#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+#if defined(__AVX2__)
             if (dst_low_sums)
                 dst_low_sums[b] = static_cast<int16_t>(q6k_detail::activationLowHalfSum(dst_q8[b]));
 #endif
@@ -2646,20 +3099,34 @@ namespace
         }
     }
 
-#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
-    inline bool matrixNeedsPrefillScaleAux(const PreparedMatrixInfo &info) noexcept
+#if defined(__AVX2__)
+    inline bool matrixNeedsPrefillScaleAuxX86(const PreparedMatrixInfo &info, ISALevel isa) noexcept
     {
         if (!info.packed)
             return false;
-        return info.is_signed_int8 || codebook_panels::supportsCodebookPanelAVX512(*info.packed);
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+        if (isa >= ISALevel::AVX512)
+            return info.is_signed_int8 || codebook_panels::supportsCodebookPanelAVX512(*info.packed);
+#endif
+        if (isa >= ISALevel::AVX2)
+            return codebook_panels_avx2::supportsCodebookPanelAVX2(*info.packed);
+        return false;
     }
 
-    inline bool matrixNeedsPrefillLowSumAux(const PreparedMatrixInfo &info) noexcept
+    inline bool matrixNeedsPrefillLowSumAuxX86(const PreparedMatrixInfo &info, ISALevel isa) noexcept
     {
-        return info.packed && codebook_panels::codebookPanelNeedsLowHalfSumAVX512(*info.packed);
+        if (!info.packed)
+            return false;
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+        if (isa >= ISALevel::AVX512)
+            return codebook_panels::codebookPanelNeedsLowHalfSumAVX512(*info.packed);
+#endif
+        if (isa >= ISALevel::AVX2)
+            return codebook_panels_avx2::codebookPanelNeedsLowHalfSumAVX2(*info.packed);
+        return false;
     }
 
-    inline void populateRouterAuxRowAVX512(
+    inline void populateRouterAuxRowX86(
         const Q8_1Block *src,
         int k_blocks,
         int16_t *dst_low,
@@ -2681,6 +3148,28 @@ namespace
                     _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(blk.qs)), sign8));
             }
         }
+    }
+#endif
+
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+    inline bool matrixNeedsPrefillScaleAux(const PreparedMatrixInfo &info) noexcept
+    {
+        return matrixNeedsPrefillScaleAuxX86(info, ISALevel::AVX512);
+    }
+
+    inline bool matrixNeedsPrefillLowSumAux(const PreparedMatrixInfo &info) noexcept
+    {
+        return matrixNeedsPrefillLowSumAuxX86(info, ISALevel::AVX512);
+    }
+
+    inline void populateRouterAuxRowAVX512(
+        const Q8_1Block *src,
+        int k_blocks,
+        int16_t *dst_low,
+        float *dst_scale,
+        uint8_t *dst_u8) noexcept
+    {
+        populateRouterAuxRowX86(src, k_blocks, dst_low, dst_scale, dst_u8);
     }
 
     __attribute__((noinline)) void runSharedQ8GateUpBandU8AVX512(
@@ -2884,7 +3373,7 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
     thread_local std::vector<Phase2StripTask> phase2_tasks;
     thread_local std::vector<SinglePassExpertTask> single_pass_tasks;
     thread_local std::vector<HybridPhase2Task> hybrid_phase2_tasks;
-#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+#if defined(__AVX2__)
     thread_local std::vector<int16_t> router_low_half_sums;
     thread_local std::vector<int16_t> act_low_half_sums;
     thread_local std::vector<float> router_scales_buf;
@@ -3332,6 +3821,161 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
             }
         }
 #endif
+#if defined(__AVX2__)
+        if (!handled_single_q8_shared && num_experts == 1u && isa == ISALevel::AVX2 &&
+            can_use_team_aux && down_descriptors[0].input_q8 == activation_q8)
+        {
+            gate_info[0] = prepareMatrixInfoCached(
+                gate_up_descriptors[0].kernel->packed_, intermediate, hidden_width, workers, cache, tile_cache, tile_cache_count);
+            up_info[0] = prepareMatrixInfoCached(
+                gate_up_descriptors[1].kernel->packed_, intermediate, hidden_width, workers, cache, tile_cache, tile_cache_count);
+            down_info[0] = prepareMatrixInfoCached(
+                down_descriptors[0].kernel->packed_, hidden_width, intermediate, workers, cache, tile_cache, tile_cache_count);
+            const bool all_native_panel_shared =
+                matrixNeedsPrefillScaleAuxX86(gate_info[0], isa) &&
+                matrixNeedsPrefillScaleAuxX86(up_info[0], isa) &&
+                matrixNeedsPrefillScaleAuxX86(down_info[0], isa);
+            bool identity_rows = all_native_panel_shared;
+            for (int r = 0; r < route_rows && identity_rows; ++r)
+            {
+                if (router_row_indices[static_cast<size_t>(r)] != r)
+                    identity_rows = false;
+            }
+            const int gate_fc = (intermediate + 63) / 64;
+            const int down_fc = (hidden_width + 63) / 64;
+            if (identity_rows &&
+                activation_blocks_per_row >= (intermediate + 31) / 32 &&
+                down_info[0].k_blocks == (intermediate + 31) / 32)
+            {
+                const PreparedMatrixInfo g_info = gate_info[0];
+                const PreparedMatrixInfo u_info = up_info[0];
+                const PreparedMatrixInfo d_info = down_info[0];
+                const BatchedPrequantizedProjectionDesc d_desc = down_descriptors[0];
+
+                const bool need_r_low =
+                    matrixNeedsPrefillLowSumAuxX86(g_info, isa) || matrixNeedsPrefillLowSumAuxX86(u_info, isa);
+                const bool need_a_low = matrixNeedsPrefillLowSumAuxX86(d_info, isa);
+                const size_t r_need = static_cast<size_t>(route_rows) * static_cast<size_t>(router_q8_blocks_per_row);
+                const size_t a_need = static_cast<size_t>(route_rows) * static_cast<size_t>(activation_blocks_per_row);
+                if (router_scales_buf.size() < r_need) router_scales_buf.resize(r_need);
+                if (act_scales_buf.size() < a_need) act_scales_buf.resize(a_need);
+                if (need_r_low && router_low_half_sums.size() < r_need) router_low_half_sums.resize(r_need);
+                if (need_a_low && act_low_half_sums.size() < a_need) act_low_half_sums.resize(a_need);
+
+                float *const r_scales_ptr = router_scales_buf.data();
+                float *const a_scales_ptr = act_scales_buf.data();
+                int16_t *const r_low_ptr = need_r_low ? router_low_half_sums.data() : nullptr;
+                int16_t *const a_low_ptr = need_a_low ? act_low_half_sums.data() : nullptr;
+
+                const int gu_bands = (gate_fc >= workers * 2)
+                    ? 1
+                    : std::clamp((workers * 2 + gate_fc - 1) / gate_fc, 1, std::max(1, route_rows / 24));
+                const int dn_bands = (down_fc >= workers * 2)
+                    ? 1
+                    : std::clamp((workers * 2 + down_fc - 1) / down_fc, 1, std::max(1, route_rows / 32));
+                const int total_gu_tasks = gate_fc * gu_bands;
+                const int total_dn_tasks = down_fc * dn_bands;
+                const int gu_base = route_rows / gu_bands;
+                const int gu_rem = route_rows % gu_bands;
+                const int dn_base = route_rows / dn_bands;
+                const int dn_rem = route_rows % dn_bands;
+
+                auto run_shared_panel_avx2 = [=]()
+                {
+                    thread_local std::vector<const Q8_1Block *> sp_rows;
+                    thread_local std::vector<const int16_t *> sp_lows;
+                    thread_local std::vector<const float *> sp_scales;
+                    thread_local std::vector<AlignedChunkRow> sp_gate;
+                    thread_local std::vector<AlignedChunkRow> sp_up;
+                    thread_local std::vector<AlignedChunkRow> sp_out;
+
+#pragma omp for schedule(static)
+                    for (int row = 0; row < route_rows; ++row)
+                    {
+                        const size_t blk_off = static_cast<size_t>(row) * static_cast<size_t>(router_q8_blocks_per_row);
+                        populateRouterAuxRowX86(
+                            unique_router_q8 + blk_off, router_q8_blocks_per_row,
+                            r_low_ptr ? (r_low_ptr + blk_off) : nullptr,
+                            r_scales_ptr + blk_off, nullptr);
+                    }
+
+#pragma omp for schedule(dynamic, 1)
+                    for (int t = 0; t < total_gu_tasks; ++t)
+                    {
+                        const int chunk = t % gate_fc;
+                        const int b = t / gate_fc;
+                        const int rb = b * gu_base + std::min(b, gu_rem);
+                        const int br = gu_base + (b < gu_rem ? 1 : 0);
+                        if (br <= 0)
+                            continue;
+                        const int cols = std::min(64, intermediate - chunk * 64);
+                        if (sp_rows.size() < static_cast<size_t>(br)) sp_rows.resize(static_cast<size_t>(br));
+                        if (r_low_ptr && sp_lows.size() < static_cast<size_t>(br)) sp_lows.resize(static_cast<size_t>(br));
+                        if (sp_scales.size() < static_cast<size_t>(br)) sp_scales.resize(static_cast<size_t>(br));
+                        if (sp_gate.size() < static_cast<size_t>(br)) sp_gate.resize(static_cast<size_t>(br));
+                        if (sp_up.size() < static_cast<size_t>(br)) sp_up.resize(static_cast<size_t>(br));
+                        for (int r = 0; r < br; ++r)
+                        {
+                            const size_t blk_off = static_cast<size_t>(rb + r) * static_cast<size_t>(router_q8_blocks_per_row);
+                            sp_rows[static_cast<size_t>(r)] = unique_router_q8 + blk_off;
+                            if (r_low_ptr) sp_lows[static_cast<size_t>(r)] = r_low_ptr + blk_off;
+                            sp_scales[static_cast<size_t>(r)] = r_scales_ptr + blk_off;
+                        }
+                        const PrefillRowAuxViews gu_aux{r_low_ptr ? sp_lows.data() : nullptr, sp_scales.data(), nullptr};
+                        auto *g_buf = reinterpret_cast<float (*)[kChunkCols]>(sp_gate.data());
+                        auto *u_buf = reinterpret_cast<float (*)[kChunkCols]>(sp_up.data());
+                        runStripChunkOrderedArbitraryRows(g_info, sp_rows.data(), br, g_buf, chunk, cols, isa, d_desc.purpose, gu_aux);
+                        runStripChunkOrderedArbitraryRows(u_info, sp_rows.data(), br, u_buf, chunk, cols, isa, d_desc.purpose, gu_aux);
+                        const int q8_chunk_offset = chunk * 2;
+                        for (int r = 0; r < br; ++r)
+                        {
+                            const size_t act_off =
+                                static_cast<size_t>(rb + r) * static_cast<size_t>(activation_blocks_per_row) +
+                                static_cast<size_t>(q8_chunk_offset);
+                            quantizeSwiGLUChunkToQ8(
+                                g_buf[r], u_buf[r], activation_q8 + act_off, cols, swiglu_policy, isa, swiglu_limit,
+                                a_low_ptr ? (a_low_ptr + act_off) : nullptr, a_scales_ptr + act_off, nullptr);
+                        }
+                    }
+
+#pragma omp for schedule(dynamic, 1) nowait
+                    for (int t = 0; t < total_dn_tasks; ++t)
+                    {
+                        const int chunk = t % down_fc;
+                        const int b = t / down_fc;
+                        const int rb = b * dn_base + std::min(b, dn_rem);
+                        const int br = dn_base + (b < dn_rem ? 1 : 0);
+                        if (br <= 0)
+                            continue;
+                        const int cols = std::min(64, hidden_width - chunk * 64);
+                        if (sp_rows.size() < static_cast<size_t>(br)) sp_rows.resize(static_cast<size_t>(br));
+                        if (a_low_ptr && sp_lows.size() < static_cast<size_t>(br)) sp_lows.resize(static_cast<size_t>(br));
+                        if (sp_scales.size() < static_cast<size_t>(br)) sp_scales.resize(static_cast<size_t>(br));
+                        if (sp_out.size() < static_cast<size_t>(br)) sp_out.resize(static_cast<size_t>(br));
+                        for (int r = 0; r < br; ++r)
+                        {
+                            const size_t act_blk = static_cast<size_t>(rb + r) * static_cast<size_t>(activation_blocks_per_row);
+                            sp_rows[static_cast<size_t>(r)] = activation_q8 + act_blk;
+                            if (a_low_ptr) sp_lows[static_cast<size_t>(r)] = a_low_ptr + act_blk;
+                            sp_scales[static_cast<size_t>(r)] = a_scales_ptr + act_blk;
+                        }
+                        const PrefillRowAuxViews dn_aux{a_low_ptr ? sp_lows.data() : nullptr, sp_scales.data(), nullptr};
+                        auto *o_buf = reinterpret_cast<float (*)[kChunkCols]>(sp_out.data());
+                        runStripChunkOrderedArbitraryRows(d_info, sp_rows.data(), br, o_buf, chunk, cols, isa, d_desc.purpose, dn_aux);
+                        const int col_off = chunk * 64;
+                        for (int r = 0; r < br; ++r)
+                        {
+                            float *dst = d_desc.output_rows.rowAddress(
+                                d_desc.output, d_desc.ldc, static_cast<size_t>(rb + r)) + col_off;
+                            std::memcpy(dst, o_buf[r], static_cast<size_t>(cols) * sizeof(float));
+                        }
+                    }
+                };
+                OMP_WORKSHARE_REGION(run_shared_panel_avx2);
+                handled_single_q8_shared = true;
+            }
+        }
+#endif
         if (!handled_single_q8_shared)
         {
         // Zero-barrier lock-free Zipf hybrid schedule:
@@ -3383,21 +4027,26 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                 gate_up_descriptors[2u * e + 1u].kernel->packed_, intermediate, hidden_width, workers, cache, tile_cache, tile_cache_count);
             down_info[e] = prepareMatrixInfoCached(
                 down_descriptors[e].kernel->packed_, hidden_width, intermediate, workers, cache, tile_cache, tile_cache_count);
-#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
-            if (can_use_team_aux && isa >= ISALevel::AVX512)
+#if defined(__AVX2__)
+            if (can_use_team_aux && isa >= ISALevel::AVX2)
             {
-                if (matrixNeedsPrefillLowSumAux(gate_info[e]) || matrixNeedsPrefillLowSumAux(up_info[e]))
+                if (matrixNeedsPrefillLowSumAuxX86(gate_info[e], isa) || matrixNeedsPrefillLowSumAuxX86(up_info[e], isa))
                     any_q6k_gu = true;
-                if (matrixNeedsPrefillLowSumAux(down_info[e]))
+                if (matrixNeedsPrefillLowSumAuxX86(down_info[e], isa))
                     any_q6k_down = true;
-                if (matrixNeedsPrefillScaleAux(gate_info[e]) || matrixNeedsPrefillScaleAux(up_info[e]))
+                if (matrixNeedsPrefillScaleAuxX86(gate_info[e], isa) || matrixNeedsPrefillScaleAuxX86(up_info[e], isa))
                     any_scale_gu = true;
-                if (matrixNeedsPrefillScaleAux(down_info[e]))
+                if (matrixNeedsPrefillScaleAuxX86(down_info[e], isa))
                     any_scale_down = true;
-                if (gate_info[e].is_signed_int8 || up_info[e].is_signed_int8)
-                    any_q8_gu = true;
-                if (down_info[e].is_signed_int8)
-                    any_q8_down = true;
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+                if (isa >= ISALevel::AVX512)
+                {
+                    if (gate_info[e].is_signed_int8 || up_info[e].is_signed_int8)
+                        any_q8_gu = true;
+                    if (down_info[e].is_signed_int8)
+                        any_q8_down = true;
+                }
+#endif
             }
 #endif
 
@@ -3470,7 +4119,7 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
         float *act_scale_ptr = nullptr;
         uint8_t *router_u8_ptr = nullptr;
         uint8_t *act_u8_ptr = nullptr;
-#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+#if defined(__AVX2__)
         const size_t router_need = static_cast<size_t>(unique_router_rows) * static_cast<size_t>(router_q8_blocks_per_row);
         const size_t act_need = static_cast<size_t>(route_rows) * static_cast<size_t>(activation_blocks_per_row);
         if (any_q6k_gu)
@@ -3555,7 +4204,7 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
             thread_local std::vector<AlignedChunkRow> worker_up_buf;
             thread_local std::vector<AlignedChunkRow> worker_out_buf;
 
-#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+#if defined(__AVX2__)
             if (router_low_ptr || router_scale_ptr || router_u8_ptr)
             {
 #pragma omp for schedule(static)
@@ -3563,7 +4212,7 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                 {
                     const size_t blk_off =
                         static_cast<size_t>(row) * static_cast<size_t>(router_q8_blocks_per_row);
-                    populateRouterAuxRowAVX512(
+                    populateRouterAuxRowX86(
                         unique_router_q8 + blk_off, router_q8_blocks_per_row,
                         router_low_ptr ? (router_low_ptr + blk_off) : nullptr,
                         router_scale_ptr ? (router_scale_ptr + blk_off) : nullptr,
@@ -3868,21 +4517,26 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                 gate_up_descriptors[2u * e + 1u].kernel->packed_, intermediate, hidden_width, workers, cache, tile_cache, tile_cache_count);
             down_info[e] = prepareMatrixInfoCached(
                 down_descriptors[e].kernel->packed_, hidden_width, intermediate, workers, cache, tile_cache, tile_cache_count);
-#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
-            if (can_use_team_aux && isa >= ISALevel::AVX512 && down_descriptors[e].purpose == ProjectionRowsPurpose::Prefill)
+#if defined(__AVX2__)
+            if (can_use_team_aux && isa >= ISALevel::AVX2 && down_descriptors[e].purpose == ProjectionRowsPurpose::Prefill)
             {
-                if (matrixNeedsPrefillLowSumAux(gate_info[e]) || matrixNeedsPrefillLowSumAux(up_info[e]))
+                if (matrixNeedsPrefillLowSumAuxX86(gate_info[e], isa) || matrixNeedsPrefillLowSumAuxX86(up_info[e], isa))
                     any_q6k_gu = true;
-                if (matrixNeedsPrefillLowSumAux(down_info[e]))
+                if (matrixNeedsPrefillLowSumAuxX86(down_info[e], isa))
                     any_q6k_down = true;
-                if (matrixNeedsPrefillScaleAux(gate_info[e]) || matrixNeedsPrefillScaleAux(up_info[e]))
+                if (matrixNeedsPrefillScaleAuxX86(gate_info[e], isa) || matrixNeedsPrefillScaleAuxX86(up_info[e], isa))
                     any_scale_gu = true;
-                if (matrixNeedsPrefillScaleAux(down_info[e]))
+                if (matrixNeedsPrefillScaleAuxX86(down_info[e], isa))
                     any_scale_down = true;
-                if (gate_info[e].is_signed_int8 || up_info[e].is_signed_int8)
-                    any_q8_gu = true;
-                if (down_info[e].is_signed_int8)
-                    any_q8_down = true;
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+                if (isa >= ISALevel::AVX512)
+                {
+                    if (gate_info[e].is_signed_int8 || up_info[e].is_signed_int8)
+                        any_q8_gu = true;
+                    if (down_info[e].is_signed_int8)
+                        any_q8_down = true;
+                }
+#endif
             }
 #endif
 
@@ -3905,7 +4559,7 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
         float *act_scale_ptr = nullptr;
         uint8_t *router_u8_ptr = nullptr;
         uint8_t *act_u8_ptr = nullptr;
-#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+#if defined(__AVX2__)
         const size_t router_need = static_cast<size_t>(unique_router_rows) * static_cast<size_t>(router_q8_blocks_per_row);
         const size_t act_need = static_cast<size_t>(route_rows) * static_cast<size_t>(activation_blocks_per_row);
         if (any_q6k_gu)
@@ -3964,7 +4618,7 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
 
         auto run_single_pass = [=]()
         {
-#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+#if defined(__AVX2__)
             if (router_low_ptr || router_scale_ptr || router_u8_ptr)
             {
 #pragma omp for schedule(static)
@@ -3972,7 +4626,7 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                 {
                     const size_t blk_off =
                         static_cast<size_t>(row) * static_cast<size_t>(router_q8_blocks_per_row);
-                    populateRouterAuxRowAVX512(
+                    populateRouterAuxRowX86(
                         unique_router_q8 + blk_off, router_q8_blocks_per_row,
                         router_low_ptr ? (router_low_ptr + blk_off) : nullptr,
                         router_scale_ptr ? (router_scale_ptr + blk_off) : nullptr,
@@ -4526,21 +5180,26 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                 gate_up_descriptors[2u * e + 1u].kernel->packed_, intermediate, hidden_width, workers, cache, tile_cache, tile_cache_count);
             down_info[e] = prepareMatrixInfoCached(
                 down_descriptors[e].kernel->packed_, hidden_width, intermediate, workers, cache, tile_cache, tile_cache_count);
-#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
-            if (can_use_team_aux && isa >= ISALevel::AVX512 && down_descriptors[e].purpose == ProjectionRowsPurpose::Prefill)
+#if defined(__AVX2__)
+            if (can_use_team_aux && isa >= ISALevel::AVX2 && down_descriptors[e].purpose == ProjectionRowsPurpose::Prefill)
             {
-                if (matrixNeedsPrefillLowSumAux(gate_info[e]) || matrixNeedsPrefillLowSumAux(up_info[e]))
+                if (matrixNeedsPrefillLowSumAuxX86(gate_info[e], isa) || matrixNeedsPrefillLowSumAuxX86(up_info[e], isa))
                     any_q6k_gu = true;
-                if (matrixNeedsPrefillLowSumAux(down_info[e]))
+                if (matrixNeedsPrefillLowSumAuxX86(down_info[e], isa))
                     any_q6k_down = true;
-                if (matrixNeedsPrefillScaleAux(gate_info[e]) || matrixNeedsPrefillScaleAux(up_info[e]))
+                if (matrixNeedsPrefillScaleAuxX86(gate_info[e], isa) || matrixNeedsPrefillScaleAuxX86(up_info[e], isa))
                     any_scale_gu = true;
-                if (matrixNeedsPrefillScaleAux(down_info[e]))
+                if (matrixNeedsPrefillScaleAuxX86(down_info[e], isa))
                     any_scale_down = true;
-                if (gate_info[e].is_signed_int8 || up_info[e].is_signed_int8)
-                    any_q8_gu = true;
-                if (down_info[e].is_signed_int8)
-                    any_q8_down = true;
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+                if (isa >= ISALevel::AVX512)
+                {
+                    if (gate_info[e].is_signed_int8 || up_info[e].is_signed_int8)
+                        any_q8_gu = true;
+                    if (down_info[e].is_signed_int8)
+                        any_q8_down = true;
+                }
+#endif
             }
 #endif
 
@@ -4568,7 +5227,7 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
         float *act_scale_ptr = nullptr;
         uint8_t *router_u8_ptr = nullptr;
         uint8_t *act_u8_ptr = nullptr;
-#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+#if defined(__AVX2__)
         const size_t router_need = static_cast<size_t>(unique_router_rows) * static_cast<size_t>(router_q8_blocks_per_row);
         const size_t act_need = static_cast<size_t>(route_rows) * static_cast<size_t>(activation_blocks_per_row);
         if (any_q6k_gu)
@@ -4632,7 +5291,7 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
 
         auto run_fused_team = [=]()
         {
-#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+#if defined(__AVX2__)
             if (router_low_ptr || router_scale_ptr || router_u8_ptr)
             {
 #pragma omp for schedule(static)
@@ -4640,7 +5299,7 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                 {
                     const size_t blk_off =
                         static_cast<size_t>(row) * static_cast<size_t>(router_q8_blocks_per_row);
-                    populateRouterAuxRowAVX512(
+                    populateRouterAuxRowX86(
                         unique_router_q8 + blk_off, router_q8_blocks_per_row,
                         router_low_ptr ? (router_low_ptr + blk_off) : nullptr,
                         router_scale_ptr ? (router_scale_ptr + blk_off) : nullptr,
@@ -4988,6 +5647,11 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_verifier_in_team(
     // order (up to M=8 at K=2048 -> 512 blocks = 18.4 KiB) to prevent 28-core L3 HitM snoop
     // stalls immediately after quantization.
     alignas(64) Q8_1Block local_router_q8[512];
+#if defined(__AVX2__)
+    alignas(32) float local_router_scales[512];
+    alignas(32) int16_t local_router_lows[512];
+    bool have_local_router_aux = false;
+#endif
     const Q8_1Block *router_q8_ptr = unique_router_q8;
     int max_unique_row = -1;
     for (int idx : router_row_indices)
@@ -5010,6 +5674,17 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_verifier_in_team(
             std::memcpy(local_router_q8, unique_router_q8,
                         static_cast<size_t>(start) * sizeof(Q8_1Block));
         router_q8_ptr = local_router_q8;
+#if defined(__AVX2__)
+        if (isa == ISALevel::AVX2 && max_unique_row >= 2)
+        {
+            for (int bi = 0; bi < total_router_blocks; ++bi)
+            {
+                local_router_scales[bi] = nativeQuantisedFP16ScaleToFP32(local_router_q8[bi].d);
+                local_router_lows[bi] = static_cast<int16_t>(q6k_detail::activationLowHalfSum(local_router_q8[bi]));
+            }
+            have_local_router_aux = true;
+        }
+#endif
     }
 
     if (scratch.prepared_use_fused_phase1)
@@ -5028,21 +5703,36 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_verifier_in_team(
             const int base_route = expert_begins_ptr[e];
             const int sr = down_desc_ptr[e].rows;
             const auto purpose = down_desc_ptr[e].purpose;
-            const Q8_1Block *const in_q8_base = expert_input_ptr[e] ? expert_input_ptr[e] : router_q8_ptr;
+            const bool uses_unique = (!expert_input_ptr[e] || expert_input_ptr[e] == unique_router_q8);
+            const Q8_1Block *const in_q8_base = uses_unique ? router_q8_ptr : expert_input_ptr[e];
             const auto e_swiglu_pol = expert_swiglu_pol_ptr[e];
 
             const Q8_1Block *in_rows[kStripMaxRows];
+            const int16_t *in_lows[kStripMaxRows];
+            const float *in_scales[kStripMaxRows];
+            bool pass_aux = false;
+#if defined(__AVX2__)
+            pass_aux = (uses_unique && have_local_router_aux && sr >= 3);
+#endif
             for (int r = 0; r < sr; ++r)
             {
                 const int unique_row = row_idx_ptr[base_route + r];
-                in_rows[r] = in_q8_base +
-                             static_cast<size_t>(unique_row) * static_cast<size_t>(router_q8_blocks_per_row);
+                const size_t boff = static_cast<size_t>(unique_row) * static_cast<size_t>(router_q8_blocks_per_row);
+                in_rows[r] = in_q8_base + boff;
+#if defined(__AVX2__)
+                if (pass_aux)
+                {
+                    in_lows[r] = local_router_lows + boff;
+                    in_scales[r] = local_router_scales + boff;
+                }
+#endif
             }
+            const PrefillRowAuxViews gu_aux{pass_aux ? in_lows : nullptr, pass_aux ? in_scales : nullptr, nullptr};
 
             alignas(64) float gate_buf[kStripMaxRows][kChunkCols];
             alignas(64) float up_buf[kStripMaxRows][kChunkCols];
-            runStripChunkOrdered(gate_info_ptr[e], in_rows, sr, gate_buf, chunk, cols, isa, purpose);
-            runStripChunkOrdered(up_info_ptr[e], in_rows, sr, up_buf, chunk, cols, isa, purpose);
+            runStripChunkOrdered(gate_info_ptr[e], in_rows, sr, gate_buf, chunk, cols, isa, purpose, gu_aux);
+            runStripChunkOrdered(up_info_ptr[e], in_rows, sr, up_buf, chunk, cols, isa, purpose, gu_aux);
 
             const int q8_chunk_offset = chunk * 2;
             for (int r = 0; r < sr; ++r)
@@ -5074,17 +5764,32 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_verifier_in_team(
             const int cols = std::min(kChunkCols, intermediate - chunk * kChunkCols);
             const int base_route = expert_begins_ptr[e];
             const int sr = down_desc_ptr[e].rows;
-            const Q8_1Block *const in_q8_base = expert_input_ptr[e] ? expert_input_ptr[e] : router_q8_ptr;
+            const bool uses_unique = (!expert_input_ptr[e] || expert_input_ptr[e] == unique_router_q8);
+            const Q8_1Block *const in_q8_base = uses_unique ? router_q8_ptr : expert_input_ptr[e];
             const Q8_1Block *in_rows[kStripMaxRows];
+            const int16_t *in_lows[kStripMaxRows];
+            const float *in_scales[kStripMaxRows];
+            bool pass_aux = false;
+#if defined(__AVX2__)
+            pass_aux = (uses_unique && have_local_router_aux && sr >= 3);
+#endif
             for (int r = 0; r < sr; ++r)
             {
                 const int unique_row = row_idx_ptr[base_route + r];
-                in_rows[r] = in_q8_base +
-                             static_cast<size_t>(unique_row) * static_cast<size_t>(router_q8_blocks_per_row);
+                const size_t boff = static_cast<size_t>(unique_row) * static_cast<size_t>(router_q8_blocks_per_row);
+                in_rows[r] = in_q8_base + boff;
+#if defined(__AVX2__)
+                if (pass_aux)
+                {
+                    in_lows[r] = local_router_lows + boff;
+                    in_scales[r] = local_router_scales + boff;
+                }
+#endif
             }
+            const PrefillRowAuxViews gu_aux{pass_aux ? in_lows : nullptr, pass_aux ? in_scales : nullptr, nullptr};
             alignas(64) float tmp_buf[kStripMaxRows][kChunkCols];
             const auto &info = is_up ? up_info_ptr[e] : gate_info_ptr[e];
-            runStripChunkOrdered(info, in_rows, sr, tmp_buf, chunk, cols, isa, down_desc_ptr[e].purpose);
+            runStripChunkOrdered(info, in_rows, sr, tmp_buf, chunk, cols, isa, down_desc_ptr[e].purpose, gu_aux);
             float *dst_base = is_up ? up_scratch_ptr : gate_scratch_ptr;
             const int col_offset = chunk * kChunkCols;
             for (int r = 0; r < sr; ++r)
@@ -5228,8 +5933,27 @@ void CPUNativeQuantisedGemmKernel::project_multi_row_chunk_krange(
     const bool is_signed_int8 = packed.usesSignedInt8SingleScale() && !packed.is_asymmetric;
     const bool is_compact_ms = packed.usesCompactMultiScale();
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
-    if (isa >= ISALevel::AVX512 && !is_compact_ms)
+    if (isa >= ISALevel::AVX512)
     {
+        if (is_compact_ms)
+        {
+            int r = 0;
+            for (; r + 4 <= live_rows; r += 4)
+                multi_scale::dispatch<16>(packed,
+                    std::array{row_ptrs[r], row_ptrs[r + 1], row_ptrs[r + 2], row_ptrs[r + 3]},
+                    std::array{out_buf[r], out_buf[r + 1], out_buf[r + 2], out_buf[r + 3]},
+                    chunk, kb_start, kb_end, false, cols);
+            for (; r + 2 <= live_rows; r += 2)
+                multi_scale::dispatch<16>(packed,
+                    std::array{row_ptrs[r], row_ptrs[r + 1]},
+                    std::array{out_buf[r], out_buf[r + 1]},
+                    chunk, kb_start, kb_end, false, cols);
+            for (; r < live_rows; ++r)
+                multi_scale::dispatch<16>(packed,
+                    std::array{row_ptrs[r]}, std::array{out_buf[r]},
+                    chunk, kb_start, kb_end, false, cols);
+            return;
+        }
         int r = 0;
         if (is_signed_int8)
         {
@@ -5304,13 +6028,113 @@ void CPUNativeQuantisedGemmKernel::project_multi_row_chunk_krange(
     }
 #endif
 #if defined(__AVX2__)
-    if (isa >= ISALevel::AVX2 && !is_compact_ms)
+    if (isa >= ISALevel::AVX2)
     {
+        if (codebook_panels_avx2::supportsCodebookPanelAVX2(packed) &&
+            live_rows >= codebook_panels_avx2::codebookPanelMinRowsAVX2(packed))
+        {
+            codebook_panels_avx2::runCodebookStripChunkKRangePanelAVX2(
+                packed, row_ptrs, live_rows, out_buf, chunk, kb_start, kb_end);
+            return;
+        }
+        if (is_compact_ms)
+        {
+            if (live_rows >= 3 && packed.codebook_id >= 9 && packed.codebook_id <= 17)
+            {
+                multi_scale::avx2_compact::projectCompactMultiScaleStripChunkOrderedAVX2(
+                    packed, row_ptrs, live_rows, out_buf, chunk, kb_start, kb_end, 1, kb_end - kb_start);
+                return;
+            }
+            const bool is_q5k = (packed.codebook_id == native_quantised_formats::Q5_K.codebook_id);
+            if (is_q5k && live_rows >= 3)
+            {
+                projectQ5KStripChunkOrderedAVX2(
+                    packed, row_ptrs, live_rows, out_buf, chunk, kb_start, kb_end, 1, kb_end - kb_start);
+                return;
+            }
+            int r = 0;
+            if (is_q5k)
+            {
+                for (; r + 4 <= live_rows; r += 4)
+                    multi_scale::avx2_compact::dispatchAVX2(packed,
+                        std::array{row_ptrs[r], row_ptrs[r + 1], row_ptrs[r + 2], row_ptrs[r + 3]},
+                        std::array{out_buf[r], out_buf[r + 1], out_buf[r + 2], out_buf[r + 3]},
+                        chunk, kb_start, kb_end, false, cols);
+                if (r + 3 <= live_rows)
+                {
+                    multi_scale::avx2_compact::dispatchAVX2(packed,
+                        std::array{row_ptrs[r], row_ptrs[r + 1], row_ptrs[r + 2]},
+                        std::array{out_buf[r], out_buf[r + 1], out_buf[r + 2]},
+                        chunk, kb_start, kb_end, false, cols);
+                    r += 3;
+                }
+            }
+            for (; r + 2 <= live_rows; r += 2)
+                multi_scale::avx2_compact::dispatchAVX2(packed,
+                    std::array{row_ptrs[r], row_ptrs[r + 1]},
+                    std::array{out_buf[r], out_buf[r + 1]},
+                    chunk, kb_start, kb_end, false, cols);
+            for (; r < live_rows; ++r)
+                multi_scale::avx2_compact::dispatchAVX2(packed,
+                    std::array{row_ptrs[r]}, std::array{out_buf[r]},
+                    chunk, kb_start, kb_end, false, cols);
+            return;
+        }
         int r = 0;
         if (is_nibble)
         {
             const __m256i lut256 = (nibbleDecodeKind(packed.codebook_id) == NibbleDecodeKind::LUT)
                 ? build_decode_lut_avx2_for_codebook(packed.codebook_id) : _mm256_setzero_si256();
+            if (packed.encoding == CPUNativeQuantisedEncoding::Q4KSuperblockCoded &&
+                packed.codebook_id == native_quantised_formats::Q4_K.codebook_id && packed.is_asymmetric)
+            {
+                for (; r + 4 <= live_rows; r += 4)
+                    multi_scale::x86::nibbleSingleScaleRowsAVX2<5, 4>(
+                        packed, std::array{row_ptrs[r], row_ptrs[r + 1], row_ptrs[r + 2], row_ptrs[r + 3]},
+                        std::array{out_buf[r], out_buf[r + 1], out_buf[r + 2], out_buf[r + 3]},
+                        chunk, kb_start, kb_end, false, lut256);
+                if (r + 3 <= live_rows)
+                {
+                    multi_scale::x86::nibbleSingleScaleRowsAVX2<5, 3>(
+                        packed, std::array{row_ptrs[r], row_ptrs[r + 1], row_ptrs[r + 2]},
+                        std::array{out_buf[r], out_buf[r + 1], out_buf[r + 2]},
+                        chunk, kb_start, kb_end, false, lut256);
+                    r += 3;
+                }
+            }
+            else if (packed.encoding == CPUNativeQuantisedEncoding::NibbleLUTSourceScale &&
+                     packed.codebook_id == native_quantised_formats::IQ4_XS.codebook_id && !packed.is_asymmetric)
+            {
+                for (; r + 4 <= live_rows; r += 4)
+                    multi_scale::x86::nibbleSingleScaleRowsAVX2<4, 4>(
+                        packed, std::array{row_ptrs[r], row_ptrs[r + 1], row_ptrs[r + 2], row_ptrs[r + 3]},
+                        std::array{out_buf[r], out_buf[r + 1], out_buf[r + 2], out_buf[r + 3]},
+                        chunk, kb_start, kb_end, false, lut256);
+                if (r + 3 <= live_rows)
+                {
+                    multi_scale::x86::nibbleSingleScaleRowsAVX2<4, 3>(
+                        packed, std::array{row_ptrs[r], row_ptrs[r + 1], row_ptrs[r + 2]},
+                        std::array{out_buf[r], out_buf[r + 1], out_buf[r + 2]},
+                        chunk, kb_start, kb_end, false, lut256);
+                    r += 3;
+                }
+            }
+            else if (packed.encoding == CPUNativeQuantisedEncoding::NibbleLUT)
+            {
+                for (; r + 4 <= live_rows; r += 4)
+                    projectPlainNibbleAVX2<4>(
+                        packed, std::array{row_ptrs[r], row_ptrs[r + 1], row_ptrs[r + 2], row_ptrs[r + 3]},
+                        std::array{out_buf[r], out_buf[r + 1], out_buf[r + 2], out_buf[r + 3]},
+                        chunk, kb_start, kb_end, false, lut256);
+                if (r + 3 <= live_rows)
+                {
+                    projectPlainNibbleAVX2<3>(
+                        packed, std::array{row_ptrs[r], row_ptrs[r + 1], row_ptrs[r + 2]},
+                        std::array{out_buf[r], out_buf[r + 1], out_buf[r + 2]},
+                        chunk, kb_start, kb_end, false, lut256);
+                    r += 3;
+                }
+            }
             for (; r + 2 <= live_rows; r += 2)
                 gemm_2row_native_chunk_avx2<false>(
                     packed, row_ptrs[r], row_ptrs[r + 1],
@@ -5322,6 +6146,37 @@ void CPUNativeQuantisedGemmKernel::project_multi_row_chunk_krange(
         }
         else
         {
+            const bool is_q8_0_direct =
+                !packed.is_asymmetric &&
+                packed.usesSignedInt8SingleScale();
+            if (is_q8_0_direct)
+            {
+                for (; r + 4 <= live_rows; r += 4)
+                    projectSignedQ8AVX2<4>(
+                        packed,
+                        std::array{row_ptrs[r], row_ptrs[r + 1], row_ptrs[r + 2], row_ptrs[r + 3]},
+                        std::array{out_buf[r], out_buf[r + 1], out_buf[r + 2], out_buf[r + 3]},
+                        chunk, kb_start, kb_end, false);
+                if (r + 3 <= live_rows)
+                {
+                    projectSignedQ8AVX2<3>(
+                        packed,
+                        std::array{row_ptrs[r], row_ptrs[r + 1], row_ptrs[r + 2]},
+                        std::array{out_buf[r], out_buf[r + 1], out_buf[r + 2]},
+                        chunk, kb_start, kb_end, false);
+                    r += 3;
+                }
+            }
+            else if (packed.usesQ6KNativeDualScale() && live_rows >= 3)
+            {
+                projectQ6KStripChunkOrderedAVX2(packed, row_ptrs, live_rows, out_buf, chunk, kb_start, kb_end, 1, kb_end - kb_start);
+                return;
+            }
+            else if (packed.encoding == CPUNativeQuantisedEncoding::Q5NativeSingleScale && live_rows >= 2)
+            {
+                projectQ5StripChunkOrderedAVX2(packed, row_ptrs, live_rows, out_buf, chunk, kb_start, kb_end, 1, kb_end - kb_start);
+                return;
+            }
             for (; r + 2 <= live_rows; r += 2)
                 gemm_2row_non_nibble_chunk_avx2<false, false>(
                     packed, row_ptrs[r], row_ptrs[r + 1],

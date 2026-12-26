@@ -869,7 +869,7 @@ namespace
 #endif
 
 #if defined(__AVX2__)
-    /** @brief Single-stream AVX2 16-row tile kernel (2x8 rows, 576B paired layout). */
+    /** @brief Single-stream AVX2 16-row tile kernel (2x8 rows, 8-group INT16, streaming prefetch). */
     inline void dotQ4ShadowTile16AVX2(
         const std::uint8_t *tile,
         const std::int32_t *a_lo32,
@@ -887,25 +887,36 @@ namespace
         {
             const std::uint8_t *p = tile + tileBlockNibblesOffset(kb, bpr);
             const std::uint8_t *sc = tile + tileBlockScalesOffset(kb, bpr);
-            __m256i dot_lo = _mm256_setzero_si256();
-            __m256i dot_hi = _mm256_setzero_si256();
+            if (kb + 1 < bpr)
+            {
+                const char *np = reinterpret_cast<const char *>(tile + tileBlockNibblesOffset(kb + 1, bpr));
+                _mm_prefetch(np + 0, _MM_HINT_T0);
+                _mm_prefetch(np + 64, _MM_HINT_T0);
+                _mm_prefetch(np + 128, _MM_HINT_T0);
+                _mm_prefetch(np + 192, _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char *>(tile + tileBlockScalesOffset(kb + 1, bpr)), _MM_HINT_T0);
+            }
+            // All 4 j4 pairs fit in INT16 without saturation (4 * 2 * 2 * 15 * 128 = 30720 <= 32767):
+            // 4x fewer vpmaddwd + vpaddd per 32-element block while remaining 100% exact.
+            __m256i s0 = _mm256_setzero_si256();
+            __m256i s1 = _mm256_setzero_si256();
             const int base4 = kb * 4;
+#pragma GCC unroll 4
             for (int j4 = 0; j4 < 4; ++j4)
             {
                 const __m256i alo = _mm256_set1_epi32(a_lo32[base4 + j4]);
                 const __m256i ahi = _mm256_set1_epi32(a_hi32[base4 + j4]);
                 const __m256i r0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p + static_cast<std::size_t>(j4) * 64u));
                 const __m256i r1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p + static_cast<std::size_t>(j4) * 64u + 32u));
-                // Max per-pair sum = 2*15*128 + 2*15*128 = 7680 << 32767 (zero int16 saturation!).
-                const __m256i s0 = _mm256_add_epi16(
+                s0 = _mm256_add_epi16(s0, _mm256_add_epi16(
                     _mm256_maddubs_epi16(_mm256_and_si256(r0, mask0f), alo),
-                    _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(r0, 4), mask0f), ahi));
-                const __m256i s1 = _mm256_add_epi16(
+                    _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(r0, 4), mask0f), ahi)));
+                s1 = _mm256_add_epi16(s1, _mm256_add_epi16(
                     _mm256_maddubs_epi16(_mm256_and_si256(r1, mask0f), alo),
-                    _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(r1, 4), mask0f), ahi));
-                dot_lo = _mm256_add_epi32(dot_lo, _mm256_madd_epi16(s0, ones16));
-                dot_hi = _mm256_add_epi32(dot_hi, _mm256_madd_epi16(s1, ones16));
+                    _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(r1, 4), mask0f), ahi)));
             }
+            const __m256i dot_lo = _mm256_madd_epi16(s0, ones16);
+            const __m256i dot_hi = _mm256_madd_epi16(s1, ones16);
             const __m256 da_v = _mm256_set1_ps(da[kb]);
             const __m256 n8_v = _mm256_set1_ps(neg8_da_sumqs[kb]);
 #if defined(__F16C__)
@@ -927,8 +938,9 @@ namespace
         _mm256_storeu_ps(out + 8, acc_hi);
     }
 
-    /** @brief Spill-free 2-row AVX2 16-col tile kernel reading packed 8-row strip activations. */
-    inline void dotQ4ShadowTile16PairAVX2(
+    /** @brief Zero-spill multi-row (Rows in [2,4]) AVX2 16-col Q4 shadow tile kernel. */
+    template <int Rows>
+    inline void dotQ4ShadowTile16MultiRowAVX2(
         const std::uint8_t *tile,
         const std::int32_t *lo_pack,
         const std::int32_t *hi_pack,
@@ -936,71 +948,114 @@ namespace
         const float *neg8_pack,
         int bpr,
         int r0_in_strip,
-        float out0[16],
-        float out1[16]) noexcept
+        float out[8][16]) noexcept
     {
+        static_assert(Rows >= 2 && Rows <= 4);
         const __m256i mask0f = _mm256_set1_epi8(0x0F);
         const __m256i ones16 = _mm256_set1_epi16(1);
-        __m256 acc0_lo = _mm256_setzero_ps(), acc0_hi = _mm256_setzero_ps();
-        __m256 acc1_lo = _mm256_setzero_ps(), acc1_hi = _mm256_setzero_ps();
+        alignas(32) float acc_lo[Rows][8]{};
+        alignas(32) float acc_hi[Rows][8]{};
         for (int kb = 0; kb < bpr; ++kb)
         {
             const std::uint8_t *p = tile + tileBlockNibblesOffset(kb, bpr);
             const std::uint8_t *sc = tile + tileBlockScalesOffset(kb, bpr);
-            __m256i d0_lo = _mm256_setzero_si256(), d0_hi = _mm256_setzero_si256();
-            __m256i d1_lo = _mm256_setzero_si256(), d1_hi = _mm256_setzero_si256();
+            if (kb + 1 < bpr)
+            {
+                const char *np = reinterpret_cast<const char *>(tile + tileBlockNibblesOffset(kb + 1, bpr));
+                _mm_prefetch(np + 0, _MM_HINT_T0);
+                _mm_prefetch(np + 64, _MM_HINT_T0);
+                _mm_prefetch(np + 128, _MM_HINT_T0);
+                _mm_prefetch(np + 192, _MM_HINT_T0);
+            }
             const std::int32_t *lo_kb = lo_pack + static_cast<std::size_t>(kb) * 32u + r0_in_strip;
             const std::int32_t *hi_kb = hi_pack + static_cast<std::size_t>(kb) * 32u + r0_in_strip;
+            __m256i s0[Rows], s1[Rows];
+#pragma GCC unroll 4
+            for (int r = 0; r < Rows; ++r)
+            {
+                s0[r] = _mm256_setzero_si256();
+                s1[r] = _mm256_setzero_si256();
+            }
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
             for (int j4 = 0; j4 < 4; ++j4)
             {
-                const __m256i r0 = _mm256_loadu_si256(
-                    reinterpret_cast<const __m256i *>(p + static_cast<std::size_t>(j4) * 64u));
-                const __m256i r1 = _mm256_loadu_si256(
-                    reinterpret_cast<const __m256i *>(p + static_cast<std::size_t>(j4) * 64u + 32u));
-                const __m256i r0_lo = _mm256_and_si256(r0, mask0f);
-                const __m256i r0_hi = _mm256_and_si256(_mm256_srli_epi16(r0, 4), mask0f);
-                const __m256i r1_lo = _mm256_and_si256(r1, mask0f);
-                const __m256i r1_hi = _mm256_and_si256(_mm256_srli_epi16(r1, 4), mask0f);
-
-                const __m256i a0_lo = _mm256_set1_epi32(lo_kb[j4 * 8]);
-                const __m256i a0_hi = _mm256_set1_epi32(hi_kb[j4 * 8]);
-                d0_lo = _mm256_add_epi32(d0_lo, _mm256_madd_epi16(
-                    _mm256_add_epi16(_mm256_maddubs_epi16(r0_lo, a0_lo), _mm256_maddubs_epi16(r0_hi, a0_hi)), ones16));
-                d0_hi = _mm256_add_epi32(d0_hi, _mm256_madd_epi16(
-                    _mm256_add_epi16(_mm256_maddubs_epi16(r1_lo, a0_lo), _mm256_maddubs_epi16(r1_hi, a0_hi)), ones16));
-
-                const __m256i a1_lo = _mm256_set1_epi32(lo_kb[j4 * 8 + 1]);
-                const __m256i a1_hi = _mm256_set1_epi32(hi_kb[j4 * 8 + 1]);
-                d1_lo = _mm256_add_epi32(d1_lo, _mm256_madd_epi16(
-                    _mm256_add_epi16(_mm256_maddubs_epi16(r0_lo, a1_lo), _mm256_maddubs_epi16(r0_hi, a1_hi)), ones16));
-                d1_hi = _mm256_add_epi32(d1_hi, _mm256_madd_epi16(
-                    _mm256_add_epi16(_mm256_maddubs_epi16(r1_lo, a1_lo), _mm256_maddubs_epi16(r1_hi, a1_hi)), ones16));
+                const __m256i r0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p + static_cast<std::size_t>(j4) * 64u));
+                const __m256i r1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p + static_cast<std::size_t>(j4) * 64u + 32u));
+                {
+                    const __m256i r0_lo = _mm256_and_si256(r0, mask0f);
+                    const __m256i r1_lo = _mm256_and_si256(r1, mask0f);
+#pragma GCC unroll 4
+                    for (int r = 0; r < Rows; ++r)
+                    {
+                        const __m256i alo = _mm256_set1_epi32(lo_kb[j4 * 8 + r]);
+                        s0[r] = _mm256_add_epi16(s0[r], _mm256_maddubs_epi16(r0_lo, alo));
+                        s1[r] = _mm256_add_epi16(s1[r], _mm256_maddubs_epi16(r1_lo, alo));
+                    }
+                }
+                {
+                    const __m256i r0_hi = _mm256_and_si256(_mm256_srli_epi16(r0, 4), mask0f);
+                    const __m256i r1_hi = _mm256_and_si256(_mm256_srli_epi16(r1, 4), mask0f);
+#pragma GCC unroll 4
+                    for (int r = 0; r < Rows; ++r)
+                    {
+                        const __m256i ahi = _mm256_set1_epi32(hi_kb[j4 * 8 + r]);
+                        s0[r] = _mm256_add_epi16(s0[r], _mm256_maddubs_epi16(r0_hi, ahi));
+                        s1[r] = _mm256_add_epi16(s1[r], _mm256_maddubs_epi16(r1_hi, ahi));
+                    }
+                }
+#if defined(__GNUC__) || defined(__clang__)
+                if constexpr (Rows == 4)
+                    asm volatile("" : "+x"(s0[0]), "+x"(s1[0]), "+x"(s0[1]), "+x"(s1[1]),
+                                      "+x"(s0[2]), "+x"(s1[2]), "+x"(s0[3]), "+x"(s1[3]));
+                else if constexpr (Rows == 3)
+                    asm volatile("" : "+x"(s0[0]), "+x"(s1[0]), "+x"(s0[1]), "+x"(s1[1]),
+                                      "+x"(s0[2]), "+x"(s1[2]));
+                else
+                    asm volatile("" : "+x"(s0[0]), "+x"(s1[0]), "+x"(s0[1]), "+x"(s1[1]));
+#endif
             }
+#if defined(__GNUC__) || defined(__clang__)
+            asm volatile("" ::: "memory");
+#endif
 #if defined(__F16C__)
             const __m256 dw_lo = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(sc)));
             const __m256 dw_hi = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(sc + 16u)));
 #else
-            const auto *ds = reinterpret_cast<const std::uint16_t *>(sc);
+            const auto *ds0 = reinterpret_cast<const std::uint16_t *>(sc);
             const __m256 dw_lo = _mm256_setr_ps(
-                fp16_to_fp32(ds[0]), fp16_to_fp32(ds[1]), fp16_to_fp32(ds[2]), fp16_to_fp32(ds[3]),
-                fp16_to_fp32(ds[4]), fp16_to_fp32(ds[5]), fp16_to_fp32(ds[6]), fp16_to_fp32(ds[7]));
+                fp16_to_fp32(ds0[0]), fp16_to_fp32(ds0[1]), fp16_to_fp32(ds0[2]), fp16_to_fp32(ds0[3]),
+                fp16_to_fp32(ds0[4]), fp16_to_fp32(ds0[5]), fp16_to_fp32(ds0[6]), fp16_to_fp32(ds0[7]));
+            const auto *ds1 = reinterpret_cast<const std::uint16_t *>(sc + 16u);
             const __m256 dw_hi = _mm256_setr_ps(
-                fp16_to_fp32(ds[8]), fp16_to_fp32(ds[9]), fp16_to_fp32(ds[10]), fp16_to_fp32(ds[11]),
-                fp16_to_fp32(ds[12]), fp16_to_fp32(ds[13]), fp16_to_fp32(ds[14]), fp16_to_fp32(ds[15]));
+                fp16_to_fp32(ds1[0]), fp16_to_fp32(ds1[1]), fp16_to_fp32(ds1[2]), fp16_to_fp32(ds1[3]),
+                fp16_to_fp32(ds1[4]), fp16_to_fp32(ds1[5]), fp16_to_fp32(ds1[6]), fp16_to_fp32(ds1[7]));
 #endif
             const float *da_kb = da_pack + static_cast<std::size_t>(kb) * 8u + r0_in_strip;
             const float *n8_kb = neg8_pack + static_cast<std::size_t>(kb) * 8u + r0_in_strip;
-            const __m256 da0 = _mm256_set1_ps(da_kb[0]), n80 = _mm256_set1_ps(n8_kb[0]);
-            const __m256 da1 = _mm256_set1_ps(da_kb[1]), n81 = _mm256_set1_ps(n8_kb[1]);
-            acc0_lo = _mm256_fmadd_ps(dw_lo, _mm256_fmadd_ps(_mm256_cvtepi32_ps(d0_lo), da0, n80), acc0_lo);
-            acc0_hi = _mm256_fmadd_ps(dw_hi, _mm256_fmadd_ps(_mm256_cvtepi32_ps(d0_hi), da0, n80), acc0_hi);
-            acc1_lo = _mm256_fmadd_ps(dw_lo, _mm256_fmadd_ps(_mm256_cvtepi32_ps(d1_lo), da1, n81), acc1_lo);
-            acc1_hi = _mm256_fmadd_ps(dw_hi, _mm256_fmadd_ps(_mm256_cvtepi32_ps(d1_hi), da1, n81), acc1_hi);
+#pragma GCC unroll 4
+            for (int r = 0; r < Rows; ++r)
+            {
+                const __m256 da_v = _mm256_set1_ps(da_kb[r]);
+                const __m256 n8_v = _mm256_set1_ps(n8_kb[r]);
+                const __m256 d0_fp = _mm256_cvtepi32_ps(_mm256_madd_epi16(s0[r], ones16));
+                const __m256 d1_fp = _mm256_cvtepi32_ps(_mm256_madd_epi16(s1[r], ones16));
+                _mm256_store_ps(acc_lo[r], _mm256_fmadd_ps(dw_lo, _mm256_fmadd_ps(d0_fp, da_v, n8_v), _mm256_load_ps(acc_lo[r])));
+                _mm256_store_ps(acc_hi[r], _mm256_fmadd_ps(dw_hi, _mm256_fmadd_ps(d1_fp, da_v, n8_v), _mm256_load_ps(acc_hi[r])));
+            }
+#if defined(__GNUC__) || defined(__clang__)
+            asm volatile("" ::: "memory");
+#endif
         }
-        _mm256_storeu_ps(out0, acc0_lo);
-        _mm256_storeu_ps(out0 + 8, acc0_hi);
-        _mm256_storeu_ps(out1, acc1_lo);
-        _mm256_storeu_ps(out1 + 8, acc1_hi);
+#pragma GCC unroll 4
+        for (int r = 0; r < Rows; ++r)
+        {
+            _mm256_storeu_ps(out[r0_in_strip + r] + 0, _mm256_load_ps(acc_lo[r]));
+            _mm256_storeu_ps(out[r0_in_strip + r] + 8, _mm256_load_ps(acc_hi[r]));
+        }
     }
 #endif
 
@@ -1089,10 +1144,17 @@ namespace
         if (isa >= ISALevel::AVX2)
         {
             int sr = 0;
-            for (; sr + 2 <= strip_rows; sr += 2)
+            for (; sr + 4 <= strip_rows; sr += 4)
+                dotQ4ShadowTile16MultiRowAVX2<4>(tile, lo_pack, hi_pack, da_pack, neg8_pack, bpr, sr, out);
+            if (sr + 3 <= strip_rows)
             {
-                dotQ4ShadowTile16PairAVX2(
-                    tile, lo_pack, hi_pack, da_pack, neg8_pack, bpr, sr, out[sr], out[sr + 1]);
+                dotQ4ShadowTile16MultiRowAVX2<3>(tile, lo_pack, hi_pack, da_pack, neg8_pack, bpr, sr, out);
+                sr += 3;
+            }
+            if (sr + 2 <= strip_rows)
+            {
+                dotQ4ShadowTile16MultiRowAVX2<2>(tile, lo_pack, hi_pack, da_pack, neg8_pack, bpr, sr, out);
+                sr += 2;
             }
             if (sr < strip_rows)
             {
@@ -1994,6 +2056,22 @@ bool CPULMHeadShadowEngine::executeInTeam(
             return;
         }
 #endif
+#if defined(__AVX2__)
+        if (isa >= ISALevel::AVX2 && my_topk_cnt == cap)
+        {
+            const __m256 vth = _mm256_set1_ps(my_topk[cap - 1].score);
+            unsigned m0 =
+                static_cast<unsigned>(_mm256_movemask_ps(_mm256_cmp_ps(_mm256_load_ps(s + 0), vth, _CMP_GE_OQ))) |
+                (static_cast<unsigned>(_mm256_movemask_ps(_mm256_cmp_ps(_mm256_load_ps(s + 8), vth, _CMP_GE_OQ))) << 8u);
+            while (m0)
+            {
+                const int k = std::countr_zero(m0);
+                m0 &= m0 - 1u;
+                insertTopK<false>(my_topk, my_topk_cnt, cap, s[k], r0 + k);
+            }
+            return;
+        }
+#endif
         for (int k = 0; k < 16; ++k)
             insertTopK<false>(my_topk, my_topk_cnt, cap, s[k], r0 + k);
     };
@@ -2256,8 +2334,24 @@ bool CPULMHeadShadowEngine::executeInTeam(
                         }
                         if (my_topk)
                         {
-                            for (int k = 0; k < 16; ++k)
-                                insertTopK<false>(my_topk, my_topk_cnt, kExactSeedK, s[k], r0 + k);
+                            if (my_topk_cnt == kExactSeedK)
+                            {
+                                const __m256 vth = _mm256_set1_ps(my_topk[kExactSeedK - 1].score);
+                                unsigned mask =
+                                    static_cast<unsigned>(_mm256_movemask_ps(_mm256_cmp_ps(_mm256_load_ps(s + 0), vth, _CMP_GE_OQ))) |
+                                    (static_cast<unsigned>(_mm256_movemask_ps(_mm256_cmp_ps(_mm256_load_ps(s + 8), vth, _CMP_GE_OQ))) << 8u);
+                                while (mask)
+                                {
+                                    const int k = std::countr_zero(mask);
+                                    mask &= mask - 1u;
+                                    insertTopK<false>(my_topk, my_topk_cnt, kExactSeedK, s[k], r0 + k);
+                                }
+                            }
+                            else
+                            {
+                                for (int k = 0; k < 16; ++k)
+                                    insertTopK<false>(my_topk, my_topk_cnt, kExactSeedK, s[k], r0 + k);
+                            }
                         }
                         return;
                     }

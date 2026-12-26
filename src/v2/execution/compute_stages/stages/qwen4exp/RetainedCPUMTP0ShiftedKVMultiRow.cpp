@@ -437,7 +437,7 @@ namespace
                 int r = 0;
                 for (; r + 2 <= live_rows; r += 2)
                 {
-                    cpu::native_quantised::multi_scale::dispatch<8>(
+                    cpu::native_quantised::multi_scale::avx2_compact::dispatchAVX2(
                         packed,
                         std::array{row_ptrs[r], row_ptrs[r + 1]},
                         std::array{out_buf[r], out_buf[r + 1]},
@@ -445,7 +445,7 @@ namespace
                 }
                 for (; r < live_rows; ++r)
                 {
-                    cpu::native_quantised::multi_scale::dispatch<8>(
+                    cpu::native_quantised::multi_scale::avx2_compact::dispatchAVX2(
                         packed,
                         std::array{row_ptrs[r]},
                         std::array{out_buf[r]},

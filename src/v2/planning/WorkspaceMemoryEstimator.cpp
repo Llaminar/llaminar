@@ -38,6 +38,7 @@
 #include "memory/CPUGroupedMoEStorageLayout.h"
 #include "execution/moe/MoEExpertProjectionOwnership.h"
 #include "planning/PersistentStateMemoryEstimator.h"
+#include "models/qwen4exp/Qwen4ExpCPUMegakernelWorkspace.h"
 #include "models/qwen4exp/Qwen4ExpPredictorProjectionGeometry.h"
 #include "models/qwen4exp/Qwen4ExpProjectionWorkspace.h"
 #include "models/qwen/LayerGraphIdentity.h"
@@ -1275,6 +1276,38 @@ WorkspaceRequirements exactCPUProjectionWorkspaceRequirements(const ModelMemoryP
             {.rows = terminalRows,
              .n = shape.output_columns, .k = shape.input_columns, .serial_n = serial_shape.output_columns,
              .workers = geometry.device_compute_units, .execution = geometry.cpu_execution}));
+    }
+    if (profile.flash_next && groupedRows == 0)
+    {
+        // Retained Qwen4Exp M=1 CPU megakernels (GDN, QSA, FFN, MTP0) declare
+        // cpu_megakernel_rounded_a and cpu_megakernel_ffn_routed_scratch inside
+        // the serial workspace family. Quote them from the same shared contract
+        // whenever this participant owns real Qwen4Exp projection payloads (K > 0)
+        // so --no-mtp admits the exact physical family requirement without
+        // inflating metadata-only (K == 0) synthetic estimator fixtures.
+        std::size_t max_float_k = 0;
+        bool has_routed = false;
+        for (const auto &tensor : profile.tensors)
+        {
+            if (tensor.K == 0 || !WorkspaceMemoryEstimator::ownsProjectionSource(tensor, profile, geometry))
+                continue;
+            if (tensor.K > max_float_k)
+                max_float_k = tensor.K;
+            if (isRoutedExpertWeight(tensor.name))
+                has_routed = true;
+        }
+        if (max_float_k > 0 || has_routed)
+        {
+            max_float_k = std::max(max_float_k, static_cast<std::size_t>(std::max({profile.d_model, profile.d_ff,
+                profile.expert_feed_forward_length})));
+            const std::size_t expert_inter = profile.expert_feed_forward_length > 0
+                ? static_cast<std::size_t>(profile.expert_feed_forward_length) : std::size_t{0};
+            const std::size_t top_k = profile.expert_used_count > 0
+                ? static_cast<std::size_t>(profile.expert_used_count) : std::size_t{0};
+            requirements.merge(qwen4ExpCPUMegakernelWorkspaceRequirements(
+                max_float_k, top_k, expert_inter,
+                static_cast<std::size_t>(std::max(0, profile.d_model)), has_routed));
+        }
     }
     return requirements;
 }

@@ -12,6 +12,7 @@
 #include "CPUNativeQuantisedWeightPacker.h"
 #include "CPUNativeQuantisedGemv.h"
 #include "CPUNativeQuantisedCodebookPanelsAVX512.h"
+#include "CPUNativeQuantisedCodebookPanelsAVX2.h"
 #include "CPUQ8ResidualCorrection.h"
 #include "tensors/TensorClasses.h"
 #include "kernels/cpu/primitives/SwiGLUPrimitives.h"
@@ -26,6 +27,49 @@
 
 namespace llaminar2::cpu::native_quantised
 {
+#if defined(__AVX2__)
+    namespace
+    {
+        inline bool supportsDensePrefillL1AVX2(const CPUNativeQuantisedPackedWeights &packed) noexcept
+        {
+            return codebook_panels_avx2::supportsCodebookPanelAVX2(packed);
+        }
+
+        bool tryPrefillNativeL1MultiProjectionAVX2(
+            const float *A_fp32,
+            Q8_1Block *shared_q8,
+            int m,
+            int k,
+            CPUProjectionNumericalPolicy act_policy,
+            const CPUNativeQuantisedPackedWeights *const *packed_ptrs,
+            float *const *outputs,
+            const float *const *biases,
+            const int *policy_ns,
+            int num_projections) noexcept;
+
+        bool tryPrefillNativeL1SwiGLUDownAVX2(
+            const CPUNativeQuantisedPackedWeights &packed,
+            const float *gate_fp32,
+            const float *up_fp32,
+            Q8_1Block *shared_q8,
+            float *output_fp32,
+            int m,
+            int k,
+            CPUProjectionNumericalPolicy act_policy,
+            int policy_n) noexcept;
+
+        template <bool HasHCActivation>
+        bool tryPrefillTwoTermQ8PanelAVX2(
+            const CPUNativeQuantisedPackedWeights &packed,
+            const float *input,
+            float *activated,
+            float *output,
+            DeviceRowRange rows,
+            std::span<Q8_1Block> primary,
+            std::span<Q8_1Block> residual);
+    } // namespace
+#endif
+
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
     namespace
     {
@@ -264,6 +308,15 @@ namespace llaminar2::cpu::native_quantised
             return;
         }
 #endif
+#if defined(__AVX2__)
+        if (activeISALevel() == ISALevel::AVX2 && !omp_in_parallel() &&
+            codebook_panels_avx2::supportsCodebookPanelAVX2(packed_) &&
+            tryPrefillTwoTermQ8PanelAVX2<false>(
+                packed_, input->data(), nullptr, output->mutable_data(), rows, primary, residual))
+        {
+            return;
+        }
+#endif
         cpuQ8ResidualCorrectedProjection(packed_,input->data(),output->mutable_data(),rows,primary,residual);
     }
 
@@ -286,6 +339,15 @@ namespace llaminar2::cpu::native_quantised
         if (activeISALevel() >= ISALevel::AVX512 && !omp_in_parallel() &&
             codebook_panels::supportsCodebookPanelAVX512(packed_) &&
             tryPrefillTwoTermQ8PanelAVX512<true>(
+                packed_, input->data(), activated->mutable_data(), output->mutable_data(), rows, primary, residual))
+        {
+            return;
+        }
+#endif
+#if defined(__AVX2__)
+        if (activeISALevel() == ISALevel::AVX2 && !omp_in_parallel() &&
+            codebook_panels_avx2::supportsCodebookPanelAVX2(packed_) &&
+            tryPrefillTwoTermQ8PanelAVX2<true>(
                 packed_, input->data(), activated->mutable_data(), output->mutable_data(), rows, primary, residual))
         {
             return;
@@ -399,6 +461,30 @@ namespace llaminar2::cpu::native_quantised
                     packed_ptrs, out_ptrs, bias_ptrs, policy_ns, 1))
             {
                 return true;
+            }
+        }
+#endif
+#if defined(__AVX2__)
+        {
+            const auto &tile_override_avx2 = debugEnv().cpu_vnni;
+            if (!work && m >= 8 && alpha == 1.0f && beta == 0.0f &&
+                activeISALevel() == ISALevel::AVX2 &&
+                supportsDensePrefillL1AVX2(packed_) &&
+                tile_override_avx2.n_block_chunks <= 0 &&
+                tile_override_avx2.k_tile_blocks <= 0 &&
+                tile_override_avx2.m_unroll <= 0)
+            {
+                const float *bias_data = bias ? bias->data() : nullptr;
+                const CPUNativeQuantisedPackedWeights *const packed_ptrs[1] = {&packed_};
+                float *const out_ptrs[1] = {C_data};
+                const float *const bias_ptrs[1] = {bias_data};
+                const int policy_ns[1] = {cpuNativeQuantisedSerialEquivalentPolicyN(n)};
+                if (tryPrefillNativeL1MultiProjectionAVX2(
+                        A_data, activation_storage.data(), m, k, numerical_policy_,
+                        packed_ptrs, out_ptrs, bias_ptrs, policy_ns, 1))
+                {
+                    return true;
+                }
             }
         }
 #endif
@@ -706,6 +792,28 @@ namespace llaminar2::cpu::native_quantised
                     cpuNativeQuantisedSerialEquivalentPolicyN(n)))
             {
                 return true;
+            }
+        }
+#endif
+#if defined(__AVX2__)
+        {
+            const auto &tile_override_avx2 = debugEnv().cpu_vnni;
+            if (m >= 8 && alpha == 1.0f && beta == 0.0f && (k % 16) == 0 &&
+                activeISALevel() == ISALevel::AVX2 &&
+                supportsDensePrefillL1AVX2(packed_) &&
+                tile_override_avx2.n_block_chunks <= 0 &&
+                tile_override_avx2.k_tile_blocks <= 0 &&
+                tile_override_avx2.m_unroll <= 0)
+            {
+                auto shared_q8 = q8Workspace(workspace, m, k);
+                (void)partialWorkspace(workspace, m);
+                if (tryPrefillNativeL1SwiGLUDownAVX2(
+                        packed_, gate_fp32, up_fp32, shared_q8.data(), output_fp32,
+                        m, k, numerical_policy_,
+                        cpuNativeQuantisedSerialEquivalentPolicyN(n)))
+                {
+                    return true;
+                }
             }
         }
 #endif
@@ -1032,6 +1140,54 @@ namespace llaminar2::cpu::native_quantised
                             {"projections", std::to_string(projections.size())}});
                 }
                 return true;
+            }
+        }
+#endif
+#if defined(__AVX2__)
+        {
+            const auto &tile_override_avx2 = debugEnv().cpu_vnni;
+            if (m >= 8 && activeISALevel() == ISALevel::AVX2 &&
+                tile_override_avx2.n_block_chunks <= 0 &&
+                tile_override_avx2.k_tile_blocks <= 0 &&
+                tile_override_avx2.m_unroll <= 0)
+            {
+                bool all_supported = true;
+                std::array<const CPUNativeQuantisedPackedWeights *, kMaxFusedProjections> packed_ptrs{};
+                std::array<int, kMaxFusedProjections> policy_ns{};
+                for (size_t i = 0; i < projections.size(); ++i)
+                {
+                    const auto &p = vnni_kernels[i]->packed_;
+                    if (!supportsDensePrefillL1AVX2(p))
+                    {
+                        all_supported = false;
+                        break;
+                    }
+                    packed_ptrs[i] = &p;
+                    policy_ns[i] = projections[i].original_output_slice
+                        ? projections[i].original_output_slice->policyColumns()
+                        : cpuNativeQuantisedSerialEquivalentPolicyN(projections[i].n);
+                }
+                if (all_supported &&
+                    tryPrefillNativeL1MultiProjectionAVX2(
+                        input_data, shared_q8.data(), m, k, numerical_policy_,
+                        packed_ptrs.data(), outputs.data(), biases.data(),
+                        policy_ns.data(), static_cast<int>(projections.size())))
+                {
+                    if (PerfStatsCollector::isDomainEnabled("kernel"))
+                    {
+                        PerfStatsCollector::addCounter(
+                            "kernel",
+                            "cpu_native_quantised_small_m_fused_projection_calls",
+                            1.0,
+                            "gemm",
+                            "cpu",
+                            PerfStatsCollector::Tags{
+                                {"m", std::to_string(m)},
+                                {"k", std::to_string(k)},
+                                {"projections", std::to_string(projections.size())}});
+                    }
+                    return true;
+                }
             }
         }
 #endif
@@ -3897,6 +4053,558 @@ namespace llaminar2::cpu::native_quantised
     } // namespace
 #endif
 
+#if defined(__AVX2__)
+    namespace
+    {
+        template <typename T>
+        class PersistentAlignedScratchAVX2 final
+        {
+            static_assert(std::is_trivially_destructible_v<T>);
+        public:
+            PersistentAlignedScratchAVX2() = default;
+            ~PersistentAlignedScratchAVX2() { reset(); }
+            PersistentAlignedScratchAVX2(const PersistentAlignedScratchAVX2 &) = delete;
+            PersistentAlignedScratchAVX2 &operator=(const PersistentAlignedScratchAVX2 &) = delete;
+
+            [[nodiscard]] T *ensure(size_t count) noexcept
+            {
+                if (count == 0 || count <= cap_)
+                    return ptr_;
+                const size_t bytes = (count * sizeof(T) + 63u) & ~size_t(63u);
+                void *raw = ::operator new(bytes, std::align_val_t{64}, std::nothrow);
+                if (!raw)
+                    return nullptr;
+                reset();
+                ptr_ = static_cast<T *>(raw);
+                cap_ = bytes / sizeof(T);
+                return ptr_;
+            }
+
+            void reset() noexcept
+            {
+                if (ptr_)
+                {
+                    ::operator delete(ptr_, std::align_val_t{64});
+                    ptr_ = nullptr;
+                    cap_ = 0;
+                }
+            }
+
+        private:
+            T *ptr_ = nullptr;
+            size_t cap_ = 0;
+        };
+
+        struct PrefillPanelProjMetaAVX2
+        {
+            const CPUNativeQuantisedPackedWeights *packed = nullptr;
+            float *output = nullptr;
+            const float *bias = nullptr;
+            int full_chunks = 0;
+            int prefix_full_chunks = 0;
+            int k_tiles = 1;
+            int bpt = 1;
+            bool needs_low_sum = false;
+        };
+
+        int choosePrefillFullChunkRowBandsAVX2(
+            int m, int k_blocks, int total_full_chunks, int workers, bool is_q8_direct = false) noexcept
+        {
+            (void)is_q8_direct;
+            if (total_full_chunks <= 0)
+                return 1;
+            // Inner strip runners already bound out_buf inside L1d via chooseCodebookOuterBandAVX2.
+            // OpenMP outer row-banding keeps each task's A_q8 slice inside private L2 while
+            // avoiding over-sharding small-K projections (such as HC-up K=256) into thousands of tasks.
+            const int l2_band = codebook_panels_avx2::chooseCodebookL2TaskBandAVX2(k_blocks);
+            const int l2_bands = (m > l2_band) ? ((m + l2_band - 1) / l2_band) : 1;
+            if (workers <= 1)
+                return l2_bands;
+            const int target_tasks = workers * 2;
+            const int parallel_bands = (total_full_chunks >= target_tasks)
+                ? 1
+                : ((target_tasks + total_full_chunks - 1) / total_full_chunks);
+            const int min_band = std::max(8, std::min(l2_band, 64) / 2);
+            const int max_by_rows = std::max(1, m / min_band);
+            return std::clamp(std::max(l2_bands, parallel_bands), 1, max_by_rows);
+        }
+
+        void runPrefillNativeFullChunkBundleInTeamAVX2(
+            const Q8_1Block *shared_q8,
+            const int16_t *low_all,
+            const float *dr_all,
+            int m,
+            int k_blocks,
+            const PrefillPanelProjMetaAVX2 *metas,
+            int num_projections,
+            int total_full_chunks,
+            int row_bands) noexcept
+        {
+            const int total_tasks = total_full_chunks * row_bands;
+            const int base_band = m / row_bands;
+            const int rem_band = m % row_bands;
+
+#pragma omp for schedule(dynamic, 1)
+            for (int task = 0; task < total_tasks; ++task)
+            {
+                const int chunk_global = task / row_bands;
+                const int band = task % row_bands;
+                const int row_begin = band * base_band + std::min(band, rem_band);
+                const int band_rows = base_band + (band < rem_band ? 1 : 0);
+                if (band_rows <= 0)
+                    continue;
+
+                int p = 0;
+                while (p + 1 < num_projections && chunk_global >= metas[p + 1].prefix_full_chunks)
+                    ++p;
+                const auto &meta = metas[p];
+                const int chunk = chunk_global - meta.prefix_full_chunks;
+                const int col_start = chunk * 64;
+                const int cols_in_chunk = std::min(64, meta.packed->N - col_start);
+                if (cols_in_chunk <= 0)
+                    continue;
+
+                const size_t blk_offset = static_cast<size_t>(row_begin) * static_cast<size_t>(k_blocks);
+                const Q8_1Block *const q8_band = shared_q8 + blk_offset;
+                const int16_t *const low_band = (meta.needs_low_sum && low_all) ? (low_all + blk_offset) : nullptr;
+                const float *const dr_band = dr_all ? (dr_all + blk_offset) : nullptr;
+                float *const dst_band =
+                    meta.output + static_cast<size_t>(row_begin) * static_cast<size_t>(meta.packed->N);
+                const float *const bias_chunk = meta.bias ? (meta.bias + col_start) : nullptr;
+
+                codebook_panels_avx2::runCodebookContiguousBandPanelAVX2(
+                    *meta.packed, q8_band, low_band, dr_band, band_rows, k_blocks, dst_band,
+                    static_cast<size_t>(meta.packed->N), bias_chunk,
+                    chunk, meta.k_tiles, meta.bpt, cols_in_chunk, m);
+            }
+        }
+
+        bool tryPrefillNativeL1MultiProjectionAVX2(
+            const float *A_fp32,
+            Q8_1Block *shared_q8,
+            int m,
+            int k,
+            CPUProjectionNumericalPolicy act_policy,
+            const CPUNativeQuantisedPackedWeights *const *packed_ptrs,
+            float *const *outputs,
+            const float *const *biases,
+            const int *policy_ns,
+            int num_projections) noexcept
+        {
+            constexpr int kMaxProjs = static_cast<int>(NativeQuantisedFusedRowsPlan::capacity);
+            if (!A_fp32 || !shared_q8 || m < 8 || k <= 0 || omp_in_parallel() ||
+                num_projections <= 0 || num_projections > kMaxProjs)
+            {
+                return false;
+            }
+            const int k_blocks = (k + Q8_1Block::BLOCK_SIZE - 1) / Q8_1Block::BLOCK_SIZE;
+            const int workers = std::max(1, nativeQuantisedInvocationWorkerCount());
+            std::array<PrefillPanelProjMetaAVX2, NativeQuantisedFusedRowsPlan::capacity> metas{};
+            int total_full_chunks = 0;
+            bool any_low_sum = false;
+            for (int p = 0; p < num_projections; ++p)
+            {
+                const auto *packed = packed_ptrs[p];
+                if (!packed || !packed->hasInterleavedData() || !outputs[p] ||
+                    packed->K != k || packed->blocks_per_row != k_blocks ||
+                    !codebook_panels_avx2::supportsCodebookPanelAVX2(*packed))
+                {
+                    return false;
+                }
+                const bool needs_low = codebook_panels_avx2::codebookPanelNeedsLowHalfSumAVX2(*packed);
+                any_low_sum = any_low_sum || needs_low;
+                const auto serial_cfg = serialTileConfigForPackedMatrix(*packed, policy_ns[p], packed->K, workers);
+                const int k_tiles = nativeQuantisedUsesKPartitions(serial_cfg.k_tiles) ? serial_cfg.k_tiles : 1;
+                const int bpt = (k_blocks + k_tiles - 1) / k_tiles;
+                const int fc = (packed->N + 63) / 64;
+                metas[static_cast<size_t>(p)] = PrefillPanelProjMetaAVX2{
+                    .packed = packed,
+                    .output = outputs[p],
+                    .bias = biases[p],
+                    .full_chunks = fc,
+                    .prefix_full_chunks = total_full_chunks,
+                    .k_tiles = k_tiles,
+                    .bpt = bpt,
+                    .needs_low_sum = needs_low,
+                };
+                total_full_chunks += fc;
+            }
+            if (total_full_chunks <= 0)
+                return false;
+
+            thread_local PersistentAlignedScratchAVX2<int16_t> low_storage;
+            thread_local PersistentAlignedScratchAVX2<float> dr_storage;
+            const size_t total_blocks = static_cast<size_t>(m) * static_cast<size_t>(k_blocks);
+            int16_t *low_ptr = nullptr;
+            if (any_low_sum)
+            {
+                low_ptr = low_storage.ensure(total_blocks);
+                if (!low_ptr)
+                    return false;
+            }
+            float *const dr_ptr = dr_storage.ensure(total_blocks);
+            if (!dr_ptr)
+                return false;
+
+            const bool any_q8_direct = (metas[0].packed != nullptr) &&
+                (codebook_panels_avx2::classifyCodebookPanelAVX2(*metas[0].packed) ==
+                 codebook_panels_avx2::PanelCodebookKindAVX2::Q8_Direct);
+            const int row_bands = choosePrefillFullChunkRowBandsAVX2(
+                m, k_blocks, total_full_chunks, workers, any_q8_direct);
+            const PrefillPanelProjMetaAVX2 *const metas_ptr = metas.data();
+            auto run_all = [=]()
+            {
+#pragma omp for schedule(static)
+                for (int row = 0; row < m; ++row)
+                {
+                    const float *const src_row = A_fp32 + static_cast<size_t>(row) * static_cast<size_t>(k);
+                    const size_t blk_off = static_cast<size_t>(row) * static_cast<size_t>(k_blocks);
+                    Q8_1Block *const dst_row = shared_q8 + blk_off;
+                    int16_t *const low_row = low_ptr ? (low_ptr + blk_off) : nullptr;
+                    float *const dr_row = dr_ptr + blk_off;
+                    for (int kb = 0; kb < k_blocks; ++kb)
+                    {
+                        quantizeActivationBlock(src_row + kb * 32, dst_row[kb], std::min(32, k - kb * 32), act_policy);
+                        if (low_row)
+                            low_row[kb] = static_cast<int16_t>(q6k_detail::activationLowHalfSum(dst_row[kb]));
+                        dr_row[kb] = nativeQuantisedFP16ScaleToFP32(dst_row[kb].d);
+                    }
+                }
+                // Implicit barrier publishes shared_q8 / low / dr across all workers.
+                runPrefillNativeFullChunkBundleInTeamAVX2(
+                    shared_q8, low_ptr, dr_ptr, m, k_blocks, metas_ptr, num_projections,
+                    total_full_chunks, row_bands);
+            };
+            OMP_WORKSHARE_REGION(run_all);
+            return true;
+        }
+
+        bool tryPrefillNativeL1SwiGLUDownAVX2(
+            const CPUNativeQuantisedPackedWeights &packed,
+            const float *gate_fp32,
+            const float *up_fp32,
+            Q8_1Block *shared_q8,
+            float *output_fp32,
+            int m,
+            int k,
+            CPUProjectionNumericalPolicy act_policy,
+            int policy_n) noexcept
+        {
+            if (!packed.hasInterleavedData() || !gate_fp32 || !up_fp32 || !shared_q8 || !output_fp32 ||
+                m < 8 || k <= 0 || omp_in_parallel() || packed.K != k ||
+                !codebook_panels_avx2::supportsCodebookPanelAVX2(packed))
+            {
+                return false;
+            }
+            const int k_blocks = (k + Q8_1Block::BLOCK_SIZE - 1) / Q8_1Block::BLOCK_SIZE;
+            if (packed.blocks_per_row != k_blocks)
+                return false;
+            const bool needs_low = codebook_panels_avx2::codebookPanelNeedsLowHalfSumAVX2(packed);
+            const int workers = std::max(1, nativeQuantisedInvocationWorkerCount());
+            const auto serial_cfg = serialTileConfigForPackedMatrix(packed, policy_n, packed.K, workers);
+            const int k_tiles = nativeQuantisedUsesKPartitions(serial_cfg.k_tiles) ? serial_cfg.k_tiles : 1;
+            const int bpt = (k_blocks + k_tiles - 1) / k_tiles;
+            const int fc = (packed.N + 63) / 64;
+            if (fc <= 0)
+                return false;
+
+            const PrefillPanelProjMetaAVX2 meta{
+                .packed = &packed,
+                .output = output_fp32,
+                .bias = nullptr,
+                .full_chunks = fc,
+                .prefix_full_chunks = 0,
+                .k_tiles = k_tiles,
+                .bpt = bpt,
+                .needs_low_sum = needs_low,
+            };
+            thread_local PersistentAlignedScratchAVX2<int16_t> sw_low_storage;
+            thread_local PersistentAlignedScratchAVX2<float> sw_dr_storage;
+            const size_t total_blocks = static_cast<size_t>(m) * static_cast<size_t>(k_blocks);
+            int16_t *low_ptr = nullptr;
+            if (needs_low)
+            {
+                low_ptr = sw_low_storage.ensure(total_blocks);
+                if (!low_ptr)
+                    return false;
+            }
+            float *const dr_ptr = sw_dr_storage.ensure(total_blocks);
+            if (!dr_ptr)
+                return false;
+
+            const bool is_q8_direct =
+                (codebook_panels_avx2::classifyCodebookPanelAVX2(packed) ==
+                 codebook_panels_avx2::PanelCodebookKindAVX2::Q8_Direct);
+            const int row_bands = choosePrefillFullChunkRowBandsAVX2(m, k_blocks, fc, workers, is_q8_direct);
+            auto run_all = [=, &meta]()
+            {
+#pragma omp for schedule(static)
+                for (int row = 0; row < m; ++row)
+                {
+                    const float *const g_row = gate_fp32 + static_cast<size_t>(row) * static_cast<size_t>(k);
+                    const float *const u_row = up_fp32 + static_cast<size_t>(row) * static_cast<size_t>(k);
+                    const size_t blk_off = static_cast<size_t>(row) * static_cast<size_t>(k_blocks);
+                    Q8_1Block *const dst_row = shared_q8 + blk_off;
+                    int16_t *const low_row = low_ptr ? (low_ptr + blk_off) : nullptr;
+                    float *const dr_row = dr_ptr + blk_off;
+                    alignas(32) float swiglu_chunk[64];
+                    for (int c = 0; c < k; c += 64)
+                    {
+                        const int cols = std::min(64, k - c);
+                        if (act_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
+                            primitives::compute_swiglu_gpu_aligned_expert_serial(g_row + c, u_row + c, swiglu_chunk, cols);
+                        else
+                            primitives::compute_swiglu_serial(g_row + c, u_row + c, swiglu_chunk, cols);
+                        const int kb = c / 32;
+                        const int n_b = (cols + 31) / 32;
+                        for (int b = 0; b < n_b; ++b)
+                        {
+                            quantizeActivationBlock(
+                                swiglu_chunk + b * 32, dst_row[kb + b], std::min(32, cols - b * 32), act_policy);
+                            if (low_row)
+                                low_row[kb + b] = static_cast<int16_t>(q6k_detail::activationLowHalfSum(dst_row[kb + b]));
+                            dr_row[kb + b] = nativeQuantisedFP16ScaleToFP32(dst_row[kb + b].d);
+                        }
+                    }
+                }
+                // Implicit barrier publishes SwiGLU Q8 / low / dr rows across all workers.
+                runPrefillNativeFullChunkBundleInTeamAVX2(
+                    shared_q8, low_ptr, dr_ptr, m, k_blocks, &meta, 1, fc, row_bands);
+            };
+            OMP_WORKSHARE_REGION(run_all);
+            return true;
+        }
+
+        template <bool HasHCActivation>
+        bool tryPrefillTwoTermQ8PanelAVX2(
+            const CPUNativeQuantisedPackedWeights &packed,
+            const float *input,
+            float *activated,
+            float *output,
+            DeviceRowRange rows,
+            std::span<Q8_1Block> primary,
+            std::span<Q8_1Block> residual)
+        {
+            const int physical = rows.physicalRows();
+            const int n = packed.N;
+            const int k = packed.K;
+            const int bpr = packed.blocks_per_row;
+            validateCPUQ8ResidualSource(packed, physical, n, k);
+            const auto needed = cpuProjectionQ8Blocks(physical, k);
+            if (!input || !output || input == output ||
+                primary.size() < needed || residual.size() < needed ||
+                primary.data() == residual.data())
+            {
+                throw std::invalid_argument(
+                    "Two-term CPU Q8 requires distinct prepared operands and complete admitted primary/residual banks");
+            }
+            const std::array writes{
+                Q8ResidualStorageSpan{output, static_cast<std::size_t>(physical) * static_cast<std::size_t>(n) * sizeof(float), alignof(float)},
+                Q8ResidualStorageSpan{primary.data(), needed * sizeof(Q8_1Block), alignof(Q8_1Block)},
+                Q8ResidualStorageSpan{residual.data(), needed * sizeof(Q8_1Block), alignof(Q8_1Block)}};
+            const std::array reads{
+                Q8ResidualStorageSpan{input, static_cast<std::size_t>(physical) * static_cast<std::size_t>(k) * sizeof(float), alignof(float)},
+                Q8ResidualStorageSpan{packed.interleavedBase(), interleavedWorkspaceSize(packed), 1},
+                Q8ResidualStorageSpan{rows.countOwner(), rows.countOwner() ? sizeof(std::int32_t) : 0, alignof(std::int32_t)},
+                Q8ResidualStorageSpan{&packed, sizeof(packed), alignof(CPUNativeQuantisedPackedWeights)}};
+            validateQ8ResidualStorage(writes, reads);
+            if constexpr (HasHCActivation)
+            {
+                const auto bytes = static_cast<std::size_t>(physical) * static_cast<std::size_t>(k) * sizeof(float);
+                const std::array activationWrites{Q8ResidualStorageSpan{activated, bytes, alignof(float)}};
+                const std::array activationReads{
+                    Q8ResidualStorageSpan{input, activated == input ? 0 : bytes, alignof(float)},
+                    reads[1], reads[2], reads[3], writes[0], writes[1], writes[2]};
+                if (!activated)
+                    throw std::invalid_argument("HC CPU requires its retained activation output");
+                validateQ8ResidualStorage(activationWrites, activationReads);
+            }
+
+            const int live = rows.activeRowsFor(rows.countOwner() ? *rows.countOwner() : rows.countCapacity());
+            if (live < 0)
+                throw std::invalid_argument("Two-term CPU Q8 live count exceeds retained capacity");
+            if (live == 0)
+                return true;
+            if (live < 4 || omp_in_parallel() || !codebook_panels_avx2::supportsCodebookPanelAVX2(packed))
+                return false;
+
+            const bool needs_low = codebook_panels_avx2::codebookPanelNeedsLowHalfSumAVX2(packed);
+            const int full_chunks = (n + 63) / 64;
+            const int workers = std::max(1, nativeQuantisedInvocationWorkerCount());
+            const bool is_q8_direct =
+                (codebook_panels_avx2::classifyCodebookPanelAVX2(packed) ==
+                 codebook_panels_avx2::PanelCodebookKindAVX2::Q8_Direct);
+            const int row_bands = choosePrefillFullChunkRowBandsAVX2(live * 2, bpr, full_chunks, workers, is_q8_direct);
+            const int total_tasks = full_chunks * row_bands;
+            const int base_band = live / row_bands;
+            const int rem_band = live % row_bands;
+            const int pub_width = HasHCActivation ? qwen4exp::cpu_detail::vectorWidth() : 1;
+
+            thread_local PersistentAlignedScratchAVX2<float> tt_dr_storage;
+            thread_local PersistentAlignedScratchAVX2<int16_t> tt_low_storage;
+            const size_t total_pair_blocks = static_cast<size_t>(live) * 2u * static_cast<size_t>(bpr);
+            float *const dr_ptr = tt_dr_storage.ensure(total_pair_blocks);
+            if (!dr_ptr)
+                return false;
+            int16_t *low_ptr = nullptr;
+            if (needs_low)
+            {
+                low_ptr = tt_low_storage.ensure(total_pair_blocks);
+                if (!low_ptr)
+                    return false;
+            }
+
+            Q8_1Block *const primary_ptr = primary.data();
+            Q8_1Block *const residual_ptr = residual.data();
+            const CPUNativeQuantisedPackedWeights *const packed_ptr = &packed;
+            std::atomic<bool> failed{false};
+
+            auto run_work = [&]()
+            {
+#pragma omp for schedule(static)
+                for (int row = 0; row < live; ++row)
+                {
+                    const size_t base_elem = static_cast<size_t>(row) * static_cast<size_t>(k);
+                    if constexpr (HasHCActivation)
+                    {
+                        qwen4exp::cpu_detail::residualDownChannels(
+                            input + base_elem, activated + base_elem, 0, k, pub_width);
+                    }
+                    const float *const src_row = HasHCActivation ? (activated + base_elem) : (input + base_elem);
+                    const size_t row_blk_off = static_cast<size_t>(row) * static_cast<size_t>(bpr);
+                    const size_t pair_blk_off = static_cast<size_t>(row) * 2u * static_cast<size_t>(bpr);
+                    bool row_failed = false;
+                    for (int block = 0; block < bpr; ++block)
+                    {
+                        Q8_1Block &p_blk = primary_ptr[row_blk_off + static_cast<size_t>(block)];
+                        Q8_1Block &r_blk = residual_ptr[row_blk_off + static_cast<size_t>(block)];
+                        if (!quantizeTwoTermQ8BlockChecked(
+                                src_row + static_cast<size_t>(block) * 32u,
+                                p_blk, r_blk, packed_ptr->numerical_policy, true))
+                        {
+                            row_failed = true;
+                            continue;
+                        }
+                        dr_ptr[pair_blk_off + static_cast<size_t>(block)] =
+                            nativeQuantisedFP16ScaleToFP32(p_blk.d);
+                        dr_ptr[pair_blk_off + static_cast<size_t>(bpr + block)] =
+                            nativeQuantisedFP16ScaleToFP32(r_blk.d);
+                        if (low_ptr)
+                        {
+                            low_ptr[pair_blk_off + static_cast<size_t>(block)] =
+                                static_cast<int16_t>(q6k_detail::activationLowHalfSum(p_blk));
+                            low_ptr[pair_blk_off + static_cast<size_t>(bpr + block)] =
+                                static_cast<int16_t>(q6k_detail::activationLowHalfSum(r_blk));
+                        }
+                    }
+                    if (row_failed)
+                        failed.store(true, std::memory_order_relaxed);
+                }
+
+                if (failed.load(std::memory_order_relaxed))
+                    return;
+
+                thread_local PersistentAlignedScratchAVX2<const Q8_1Block *> row_ptrs_scratch;
+                thread_local PersistentAlignedScratchAVX2<const float *> scale_ptrs_scratch;
+                thread_local PersistentAlignedScratchAVX2<const int16_t *> low_ptrs_scratch;
+                thread_local PersistentAlignedScratchAVX2<codebook_panels_avx2::AlignedPanelChunkRowAVX2> out_buf_scratch;
+
+#pragma omp for schedule(dynamic, 1)
+                for (int task = 0; task < total_tasks; ++task)
+                {
+                    const int chunk = task / row_bands;
+                    const int band = task % row_bands;
+                    const int row_begin = band * base_band + std::min(band, rem_band);
+                    const int band_rows = base_band + (band < rem_band ? 1 : 0);
+                    if (band_rows <= 0)
+                        continue;
+
+                    const int col_start = chunk * 64;
+                    const int valid = std::min(64, n - col_start);
+                    if (valid <= 0)
+                        continue;
+
+                    const int pair_rows = band_rows * 2;
+                    const size_t pair_sz = static_cast<size_t>(pair_rows);
+                    const Q8_1Block **const row_ptrs = row_ptrs_scratch.ensure(pair_sz);
+                    const float **const scale_ptrs = scale_ptrs_scratch.ensure(pair_sz);
+                    const int16_t **const low_ptrs = low_ptr ? low_ptrs_scratch.ensure(pair_sz) : nullptr;
+                    auto *const out_buf = out_buf_scratch.ensure(pair_sz);
+                    if (!row_ptrs || !scale_ptrs || (low_ptr && !low_ptrs) || !out_buf)
+                    {
+                        failed.store(true, std::memory_order_relaxed);
+                        continue;
+                    }
+
+                    for (int r = 0; r < band_rows; ++r)
+                    {
+                        const int gr = row_begin + r;
+                        const size_t roff = static_cast<size_t>(gr) * static_cast<size_t>(bpr);
+                        const size_t poff = static_cast<size_t>(gr) * 2u * static_cast<size_t>(bpr);
+                        row_ptrs[static_cast<size_t>(2 * r)] = primary_ptr + roff;
+                        row_ptrs[static_cast<size_t>(2 * r + 1)] = residual_ptr + roff;
+                        scale_ptrs[static_cast<size_t>(2 * r)] = dr_ptr + poff;
+                        scale_ptrs[static_cast<size_t>(2 * r + 1)] = dr_ptr + poff + static_cast<size_t>(bpr);
+                        if (low_ptr)
+                        {
+                            low_ptrs[static_cast<size_t>(2 * r)] = low_ptr + poff;
+                            low_ptrs[static_cast<size_t>(2 * r + 1)] = low_ptr + poff + static_cast<size_t>(bpr);
+                        }
+                    }
+
+                    auto *out_rows = reinterpret_cast<float (*)[codebook_panels_avx2::kPanelChunkCols]>(out_buf);
+                    codebook_panels_avx2::runCodebookStripChunkPanelAVX2(
+                        *packed_ptr, row_ptrs, pair_rows, out_rows, chunk, bpr,
+                        /*k_tiles=*/1, /*bpt=*/bpr, low_ptr ? low_ptrs : nullptr, scale_ptrs, 0, valid);
+
+                    const size_t ldc = static_cast<size_t>(n);
+                    if (valid == 64)
+                    {
+                        const bool use_nt = (band_rows >= 16) &&
+                            codebook_panels_avx2::shouldUseNTStoreAVX2(live, ldc, output + col_start);
+                        for (int r = 0; r < band_rows; ++r)
+                        {
+                            float *dst = output + static_cast<size_t>(row_begin + r) * ldc + col_start;
+                            const float *p0 = out_rows[2 * r];
+                            const float *p1 = out_rows[2 * r + 1];
+                            for (int s = 0; s < 8; ++s)
+                            {
+                                const __m256 sum = _mm256_add_ps(_mm256_load_ps(p0 + s * 8), _mm256_load_ps(p1 + s * 8));
+                                if (use_nt) _mm256_stream_ps(dst + s * 8, sum);
+                                else _mm256_storeu_ps(dst + s * 8, sum);
+                            }
+                        }
+                        if (use_nt)
+                            _mm_sfence();
+                    }
+                    else
+                    {
+                        for (int r = 0; r < band_rows; ++r)
+                        {
+                            float *dst = output + static_cast<size_t>(row_begin + r) * ldc + col_start;
+                            const float *p0 = out_rows[2 * r];
+                            const float *p1 = out_rows[2 * r + 1];
+                            for (int col = 0; col < valid; col += 8)
+                            {
+                                storeNativeQuantisedLiveAVX2(
+                                    dst, valid, col,
+                                    _mm256_add_ps(_mm256_load_ps(p0 + col), _mm256_load_ps(p1 + col)));
+                            }
+                        }
+                    }
+                }
+            };
+            OMP_WORKSHARE_REGION(run_work);
+            if (failed.load(std::memory_order_relaxed))
+            {
+                throw std::invalid_argument(
+                    "Two-term CPU Q8 activation is nonfinite or its native primary half scale overflows");
+            }
+            return true;
+        }
+    } // namespace
+#endif
+
     void gemm_unsigned_int8_avx512_l1_strip_chunk(
         const CPUNativeQuantisedPackedWeights &packed,
         const Q8_1Block *A_q8_strip,
@@ -4076,8 +4784,9 @@ namespace llaminar2::cpu::native_quantised
         DeviceWorkspaceManager *workspace) const
     {
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
-        if (activeISALevel() < ISALevel::AVX512 ||
-            !input || !output || live_rows < 2 || physical_m < live_rows ||
+        if (activeISALevel() >= ISALevel::AVX512)
+        {
+        if (!input || !output || live_rows < 2 || physical_m < live_rows ||
             n != packed_.N || k != packed_.K ||
             input->native_type() != TensorType::FP32 ||
             output->native_type() != TensorType::FP32)
@@ -4228,11 +4937,126 @@ namespace llaminar2::cpu::native_quantised
         if (bias_fp32)
             apply_bias_epilogue(output_fp32, bias_fp32, live_rows, n, n);
         return true;
-#else
+        }
+#endif
+#if defined(__AVX2__)
+        if (activeISALevel() >= ISALevel::AVX2 &&
+            input && output && live_rows >= 2 && physical_m >= live_rows &&
+            n == packed_.N && k == packed_.K &&
+            input->native_type() == TensorType::FP32 &&
+            output->native_type() == TensorType::FP32 &&
+            codebook_panels_avx2::supportsCodebookPanelAVX2(packed_))
+        {
+            const int workers = nativeQuantisedInvocationWorkerCount();
+            const int policy_n = serial_partition_n > 0 ? serial_partition_n : n;
+            const auto cfg = serialTileConfigForPackedMatrix(packed_, policy_n, k, workers);
+            if (!nativeQuantisedUsesKPartitions(cfg.k_tiles))
+            {
+                requireAdmittedNativeQuantisedWeights(packed_);
+                const float *input_fp32 = static_cast<const float *>(input->raw_data());
+                float *output_fp32 = static_cast<float *>(output->raw_mutable_data());
+                if (!input_fp32 || !output_fp32)
+                    return false;
+                const float *bias_fp32 = bias ? static_cast<const float *>(bias->raw_data()) : nullptr;
+                const int K_blocks = packed_.blocks_per_row;
+                auto shared_q8 = q8Workspace(workspace, physical_m, k);
+                const bool needs_low = codebook_panels_avx2::codebookPanelNeedsLowHalfSumAVX2(packed_);
+                Q8_1Block *const q8_all = shared_q8.data();
+                const int n_chunks = (n + 63) / 64;
+                const CPUNativeQuantisedPackedWeights *const packed_ptr = &packed_;
+                const CPUProjectionNumericalPolicy policy = numerical_policy_;
+                auto work = [&]()
+                {
+#pragma omp for schedule(static)
+                    for (int row = 0; row < live_rows; ++row)
+                    {
+                        const float *const src_row = input_fp32 + static_cast<size_t>(row) * static_cast<size_t>(k);
+                        const size_t boff = static_cast<size_t>(row) * static_cast<size_t>(K_blocks);
+                        Q8_1Block *const dst_row = q8_all + boff;
+                        for (int kb = 0; kb < K_blocks; ++kb)
+                            quantizeActivationBlock(src_row + kb * 32, dst_row[kb], std::min(32, k - kb * 32), policy);
+                    }
+                    // Thread-private persistent aligned aux arrays computed after the q8_all
+                    // barrier so this path is 100% race-free both standalone and inside a
+                    // retained OMP team.
+                    thread_local PersistentAlignedScratchAVX2<float> lm_dr_storage;
+                    thread_local PersistentAlignedScratchAVX2<int16_t> lm_low_storage;
+                    const size_t total_blk = static_cast<size_t>(live_rows) * static_cast<size_t>(K_blocks);
+                    const float *dr_ptr = nullptr;
+                    const int16_t *low_ptr = nullptr;
+                    bool use_panel = (live_rows >= 3);
+                    if (use_panel)
+                    {
+                        float *const dr_buf = lm_dr_storage.ensure(total_blk);
+                        int16_t *const low_buf = needs_low ? lm_low_storage.ensure(total_blk) : nullptr;
+                        if (dr_buf && (!needs_low || low_buf))
+                        {
+                            for (size_t i = 0; i < total_blk; ++i)
+                            {
+                                dr_buf[i] = nativeQuantisedFP16ScaleToFP32(q8_all[i].d);
+                                if (needs_low)
+                                    low_buf[i] = static_cast<int16_t>(q6k_detail::activationLowHalfSum(q8_all[i]));
+                            }
+                            dr_ptr = dr_buf;
+                            low_ptr = low_buf;
+                        }
+                        else
+                        {
+                            use_panel = false;
+                        }
+                    }
+#pragma omp for schedule(static)
+                    for (int chunk = 0; chunk < n_chunks; ++chunk)
+                    {
+                        const int col_start = chunk * 64;
+                        const int cols = std::min(64, n - col_start);
+                        const float *const bias_chunk = bias_fp32 ? (bias_fp32 + col_start) : nullptr;
+                        if (use_panel)
+                        {
+                            codebook_panels_avx2::runCodebookContiguousBandPanelAVX2(
+                                *packed_ptr, q8_all, low_ptr, dr_ptr, live_rows, K_blocks,
+                                output_fp32, static_cast<size_t>(n), bias_chunk,
+                                chunk, /*k_tiles=*/1, /*bpt=*/K_blocks, cols);
+                        }
+                        else
+                        {
+                            alignas(32) float out_buf[2][64];
+                            for (int r0 = 0; r0 < live_rows; r0 += 2)
+                            {
+                                const int batch = std::min(2, live_rows - r0);
+                                const Q8_1Block *ptrs[2] = {
+                                    q8_all + static_cast<size_t>(r0) * static_cast<size_t>(K_blocks),
+                                    (batch > 1)
+                                        ? (q8_all + static_cast<size_t>(r0 + 1) * static_cast<size_t>(K_blocks))
+                                        : (q8_all + static_cast<size_t>(r0) * static_cast<size_t>(K_blocks)),
+                                };
+                                CPUNativeQuantisedGemmKernel::project_multi_row_chunk_ordered(
+                                    *packed_ptr, ptrs, batch, out_buf, chunk, cols, 1, K_blocks, ISALevel::AVX2);
+                                for (int r = 0; r < batch; ++r)
+                                {
+                                    float *dst = output_fp32 + static_cast<size_t>(r0 + r) * static_cast<size_t>(n) + col_start;
+                                    if (bias_chunk)
+                                    {
+                                        for (int c = 0; c < cols; ++c)
+                                            dst[c] = out_buf[r][c] + bias_chunk[c];
+                                    }
+                                    else
+                                    {
+                                        std::memcpy(dst, out_buf[r], static_cast<size_t>(cols) * sizeof(float));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
+                OMP_WORKSHARE_REGION(work);
+                return true;
+            }
+        }
+#endif
         (void)input; (void)output; (void)physical_m; (void)live_rows;
         (void)n; (void)k; (void)bias; (void)serial_partition_n; (void)workspace;
         return false;
-#endif
     }
 
 } // namespace llaminar2::cpu::native_quantised

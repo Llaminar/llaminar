@@ -187,8 +187,12 @@ PlanningImmutableLookupWork compilePlanningImmutableLookupWork(const ModelMemory
         } else if(mode!=ImmutableRowLookupExecution::ResidentGPU)
             throw std::invalid_argument("Unknown immutable lookup execution contract");
         const auto source=endpoint(owner,ranks);const auto bytes=volume.nativeBytes();
-        if(storage==ImmutableRowStorage::MemoryMapped)out.requires_storage_read_service=true;
-        out.memory.push_back({source,bytes,0});
+        if(storage==ImmutableRowStorage::MemoryMapped) {
+            out.requires_storage_read_service=true;
+            if(rows)out.storage_reads.push_back({source,queries,g.ple_table_row_bytes,bytes});
+        } else {
+            out.memory.push_back({source,bytes,0});
+        }
         if(mode==ImmutableRowLookupExecution::AdaptiveGPUCache) {
             const auto coordinator=placement->gpuAdaptiveLayout().gpuCoordinatorFor(identity).value_or(identity);
             const auto query=endpoint(coordinator,ranks);
@@ -204,15 +208,32 @@ PlanningImmutableLookupCost pricePlanningImmutableLookupWork(const PlanningModel
     const AdmittedOrchestrationCandidate &candidate,std::size_t rows,const PlanningWeightServiceModel &weights,
     const PlanningCommunicationCost &communication) {
     const auto work=compilePlanningImmutableLookupWork(model.memoryProfile(),candidate.devicePlans(),candidate.membership().discoveryRanks(),rows);
-    if(work.requires_storage_read_service)throw std::invalid_argument("Immutable lookup cold SSD read cost lacks measured storage/random-read service; DRAM bandwidth cannot price SSD");
+    if(work.requires_storage_read_service) {
+        if(work.storage_reads.empty()) {
+            // Even when rows==0, keep fail-closed behavior if no storage service was measured for any host reader.
+            bool missing=false;
+            for(const auto &traffic:work.memory)
+                if(!weights.hasStorageReadService(traffic.endpoint.discovery_rank))missing=true;
+            if(missing)throw std::invalid_argument("Immutable lookup cold SSD read cost lacks measured storage/random-read service; DRAM bandwidth cannot price SSD");
+        }
+        for(const auto &storage:work.storage_reads) {
+            if(!weights.hasStorageReadService(storage.endpoint.discovery_rank))
+                throw std::invalid_argument("Immutable lookup cold SSD read cost lacks measured storage/random-read service; DRAM bandwidth cannot price SSD");
+        }
+    }
     PlanningImmutableLookupCost result;
-    if(work.memory.empty() && work.channels.empty())return result;
+    if(work.memory.empty() && work.storage_reads.empty() && work.channels.empty())return result;
     result.qualifications={"immutable lookup: cold native-row misses; no cache-hit, deduplication or future hot-cache benefit",
         "immutable lookup: measured streaming-memory traffic proxy; random-access/dequantization/control latency unmeasured",
         "immutable lookup: serial owner/reader/link composition without unproved overlap credit",
         "immutable host source: original rank-bound CPU streaming team proxy, not sampled single-worker/random-row IO latency"};
+    if(!work.storage_reads.empty())
+        result.qualifications.push_back(
+            "immutable storage source: measured cold random-row file read service (POSIX_FADV_DONTNEED); DRAM bandwidth is not used to price SSD and no OS page-cache hit credit is assumed");
     for(const auto &traffic:work.memory)result.compute_seconds+=weights.memorySeconds(traffic.endpoint.discovery_rank,
         traffic.endpoint.device,static_cast<double>(add(traffic.read_bytes,traffic.write_bytes)));
+    for(const auto &storage:work.storage_reads)result.compute_seconds+=weights.storageReadSeconds(
+        storage.endpoint.discovery_rank,storage.row_bytes,storage.queries);
     for(const auto &channel:work.channels) {
         if(channel.kind==PlanningImmutableChannelKind::HostRequestReply) {
             const auto &gpu=channel.consumer;const auto &host=channel.producer;

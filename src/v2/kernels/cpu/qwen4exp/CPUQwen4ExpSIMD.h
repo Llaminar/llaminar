@@ -221,7 +221,8 @@ inline void normalizeBranch(int hidden, float epsilon, const float *input, const
 inline void residualWriteAndNormalizeBranch(int hidden, float epsilon, float gate,
                                             const float *__restrict res, const float *__restrict blk,
                                             const float *__restrict gain, float *__restrict out,
-                                            float *__restrict norm, int vectorWidth)
+                                            float *__restrict norm, int vectorWidth,
+                                            bool use_nt_stores = false)
 {
     alignas(64) float partial[256]{};
 #if defined(__AVX512F__)
@@ -270,6 +271,59 @@ inline void residualWriteAndNormalizeBranch(int hidden, float epsilon, float gat
     }
 #endif
 #if defined(__AVX2__)
+    if (vectorWidth >= 8 && (hidden % 256) == 0)
+    {
+        // Fused single-pass write + 256-lane sum-of-squares tree on AVX2 (0-ULP identical to
+        // separate write + normalizeBranch). When streaming large prefill rows (>=32), stage
+        // the 8 KiB updated branch in L1d and stream both `out` and `norm` with NT stores to
+        // eliminate 2x Read-For-Ownership DRAM traffic.
+        const bool nt = use_nt_stores && hidden <= 4096 &&
+            ((reinterpret_cast<std::uintptr_t>(out) & 31u) == 0u) &&
+            ((reinterpret_cast<std::uintptr_t>(norm) & 31u) == 0u);
+        alignas(32) float val_l1[4096];
+        const __m256 vgate = _mm256_set1_ps(gate);
+        const __m256 vzero = _mm256_setzero_ps();
+        for (int seg = 0; seg < hidden; seg += 256)
+        {
+            const bool first_seg = (seg == 0);
+            for (int lane = 0; lane < 256; lane += 8)
+            {
+                const int off = seg + lane;
+                const __m256 upd = _mm256_fmadd_ps(vgate, _mm256_loadu_ps(blk + off), vzero);
+                const __m256 val = _mm256_add_ps(_mm256_loadu_ps(res + off), upd);
+                if (nt)
+                {
+                    _mm256_store_ps(val_l1 + off, val);
+                    _mm256_stream_ps(out + off, val);
+                }
+                else
+                {
+                    _mm256_storeu_ps(out + off, val);
+                }
+                const __m256 prev = first_seg ? vzero : _mm256_load_ps(partial + lane);
+                _mm256_store_ps(partial + lane, _mm256_fmadd_ps(val, val, prev));
+            }
+        }
+        for (int stride = 128; stride >= 8; stride >>= 1)
+        {
+            for (int lane = 0; lane < stride; lane += 8)
+                _mm256_store_ps(partial + lane,
+                    _mm256_add_ps(_mm256_load_ps(partial + lane), _mm256_load_ps(partial + lane + stride)));
+        }
+        for (int stride = 4; stride > 0; stride >>= 1)
+            for (int lane = 0; lane < stride; ++lane)
+                partial[lane] += partial[lane + stride];
+        const float inverse = 1.0f / std::sqrt(partial[0] / static_cast<float>(hidden) + epsilon);
+        const __m256 vinv = _mm256_set1_ps(inverse);
+        const float *const src = nt ? val_l1 : out;
+        for (int c = 0; c < hidden; c += 8)
+        {
+            const __m256 nv = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(src + c), vinv), _mm256_loadu_ps(gain + c));
+            if (nt) _mm256_stream_ps(norm + c, nv);
+            else _mm256_storeu_ps(norm + c, nv);
+        }
+        return;
+    }
     if (vectorWidth >= 8)
     {
         const __m256 vgate = _mm256_set1_ps(gate);
@@ -289,6 +343,7 @@ inline void residualWriteAndNormalizeBranch(int hidden, float epsilon, float gat
         return;
     }
 #endif
+    (void)use_nt_stores;
     for (int channel = 0; channel < hidden; ++channel)
     {
         const float update = std::fma(gate, blk[channel], 0.0f);
