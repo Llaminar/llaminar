@@ -325,11 +325,70 @@ TEST(PooledPrefixStore, RestartFindsPrompts)
         (void)store.saveNow(young);
     }
     EXPECT_TRUE(Store(dir.path, 40, 8, /*layout=*/10)->takeFound().empty());
+}
+
+/** @test A program without an identity is refused with both remedies, before it touches the directory or the files in it. */
+TEST(PooledPrefixStore, AProgramWithoutIdentityIsRefusedAndLeavesEveryFile)
+{
+    TempDir dir;
+    const auto prompt = makePrompt(1, 3);
+    std::string path;
     {
-        Store store(dir.path, 40, /*producer=*/0);
-        (void)store.saveNow(young);
+        Store store(dir.path);
+        path = store->path();
+        (void)store.saveNow(prompt);
     }
-    EXPECT_TRUE(Store(dir.path, 40, 0)->takeFound().empty()) << "an unproved program adopts nothing";
+    const auto unused = dir.path + "/unused";
+    for (const auto &directory : {dir.path, unused})
+        try
+        {
+            Store store(directory, 40, /*producer=*/0);
+            ADD_FAILURE() << "accepted";
+        }
+        catch (const std::invalid_argument &refusal)
+        {
+            const std::string why = refusal.what();
+            EXPECT_NE(why.find("--build-id"), std::string::npos) << why;
+            EXPECT_NE(why.find("--prefix-cache-storage ram"), std::string::npos) << why;
+        }
+    EXPECT_FALSE(std::filesystem::exists(unused));
+    ASSERT_TRUE(std::filesystem::exists(path));
+    Store store(dir.path);
+    const auto found = store->takeFound();
+    ASSERT_EQ(found.size(), 1u);
+    EXPECT_EQ(store.verify(prompt, found[0].entry), "");
+}
+
+/** @test The file of another program goes when nobody uses it, and stays while its server runs. */
+TEST(PooledPrefixStore, TheFileOfAnotherProgramGoesOnlyWhenNobodyUsesIt)
+{
+    TempDir dir;
+    std::string path;
+    {
+        Store other(dir.path, 40, /*producer=*/8);
+        path = other->path();
+        (void)other.saveNow(makePrompt(1, 3));
+        Store store(dir.path);
+        EXPECT_NE(store->path(), path);
+        EXPECT_TRUE(store->takeFound().empty());
+        EXPECT_TRUE(std::filesystem::exists(path)) << "in use";
+    }
+    EXPECT_EQ(Store(dir.path, 40, /*producer=*/9)->takeFound().size(), 0u);
+    EXPECT_TRUE(Store(dir.path, 40, /*producer=*/8)->takeFound().empty()) << "removed by the program before";
+}
+
+/** @test The installed core has an identity, it is stable, and the arithmetic of a GPU is part of it. */
+TEST(PooledPrefixStore, TheInstalledProgramHasAnIdentity)
+{
+    const auto identity = prefixProducerIdentity();
+    EXPECT_NE(identity, 0u) << "the linker wrote no build ID into the module of the core";
+    EXPECT_EQ(prefixProducerIdentity(), identity);
+    EXPECT_NE(prefixProducerIdentity(1), identity);
+    EXPECT_NE(prefixProducerIdentity(1), prefixProducerIdentity(2));
+    TempDir dir;
+    const auto prompt = makePrompt(1, 3);
+    { Store store(dir.path, 40, identity); (void)store.saveNow(prompt); }
+    EXPECT_EQ(Store(dir.path, 40, identity)->takeFound().size(), 1u) << "a second start finds the prompt of the first";
 }
 
 /** @test A changed budget keeps every prompt that still fits in the file. */

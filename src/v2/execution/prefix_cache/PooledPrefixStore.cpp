@@ -274,8 +274,16 @@ int findBuildId(dl_phdr_info *info, std::size_t, void *data)
             cursor = next;
         }
     }
-    return 1; // The right module has no build ID: the producer is unproved.
+    return 1; // The right module has no build ID.
 }
+std::uint64_t moduleBuildIdentity()
+{
+    BuildIdQuery query{reinterpret_cast<std::uintptr_t>(&findBuildId)};
+    dl_iterate_phdr(findBuildId, &query);
+    return query.hash;
+}
+#else
+std::uint64_t moduleBuildIdentity() { return 0; }
 #endif
 } // namespace
 
@@ -303,25 +311,17 @@ struct PrefixStoreFile
     bool matches(const FileHeader &expected) const
     {
         FileHeader header;
-        return expected.producer && bytes >= kFirstSlot && readAt(fd, std::as_writable_bytes(std::span(&header, 1)), 0) &&
+        return bytes >= kFirstSlot && readAt(fd, std::as_writable_bytes(std::span(&header, 1)), 0) &&
             !std::memcmp(&header, &expected, sizeof(header));
     }
 };
 
-std::uint64_t prefixProducerIdentity()
+std::uint64_t prefixProducerIdentity(std::uint64_t arithmetic)
 {
-#if defined(__linux__)
-    static const std::uint64_t build = [] {
-        BuildIdQuery query{reinterpret_cast<std::uintptr_t>(&findBuildId)};
-        dl_iterate_phdr(findBuildId, &query);
-        return query.hash;
-    }();
+    static const std::uint64_t build = moduleBuildIdentity();
     if (!build) return 0;
-    const std::uint64_t words[] = {build, static_cast<std::uint64_t>(activeISALevel())};
+    const std::uint64_t words[] = {build, static_cast<std::uint64_t>(activeISALevel()), arithmetic};
     return hashPrefixBytes(words, sizeof(words));
-#else
-    return 0;
-#endif
 }
 
 /** @brief One sector of the entry table. All zero is a free entry. */
@@ -384,6 +384,11 @@ PooledPrefixStore::PooledPrefixStore(Config config)
       look_interval_(config.look_interval), ranks_(config.ranks)
 {
     if (directory_.empty()) throw std::invalid_argument("The prefix cache needs a directory for its disk tier");
+    // Before any file is opened: without an identity this program could neither trust its own file later nor tell it from others.
+    if (!producer_)
+        throw std::invalid_argument("The disk tier of the prefix cache needs a program with a build ID, and this one has none, so no "
+            "stored prompt could be recognised after a restart. Link it with a build ID (-Wl,--build-id=sha1), or turn the disk tier "
+            "off with --prefix-cache-storage ram");
     if (!slots_)
         throw std::invalid_argument("The prefix cache disk budget of " + std::to_string(config.quota) +
             " bytes cannot hold one KV page of " + std::to_string(config.page_bytes) + " bytes and its index");

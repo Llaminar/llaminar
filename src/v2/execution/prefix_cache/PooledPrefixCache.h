@@ -168,11 +168,11 @@ public:
     void bindTelemetry(std::shared_ptr<PrefixCacheTierTelemetry> ram, std::shared_ptr<PrefixCacheTierTelemetry> disk);
     /**
      * @brief Add the disk tier and take over the prompts an earlier server left. Call last.
-     * @param producer prefixProducerIdentity(); 0 starts with an empty file.
+     * @param producer prefixProducerIdentity(); 0 is refused before the directory is touched.
      * @param wakeup Called on another thread when poll() has something to do; may be empty.
      * @param look_interval Shortest time between two looks at the files of other servers.
      * @param ranks The ranks with the other shards of the same prompts, or null without any.
-     * @throws std::invalid_argument When the directory or the quota cannot be used, on any rank.
+     * @throws std::invalid_argument When the program has no identity, or the directory or the quota cannot be used, on any rank.
      */
     void bindDisk(const PooledDiskTier &tier, std::uint64_t producer, std::function<void()> wakeup,
         std::chrono::milliseconds look_interval = std::chrono::seconds(1), IPrefixRanks *ranks = nullptr);

@@ -101,8 +101,12 @@ struct SharedPrompt
 };
 using SharedPromptRef = std::shared_ptr<const SharedPrompt>;
 
-/** @return Identity of the program that computed the cached bytes, or 0 when it cannot be proved. */
-std::uint64_t prefixProducerIdentity();
+/**
+ * @brief Identity of the program that computed the cached bytes: its GNU build ID and the instruction set.
+ * @param arithmetic Whatever else decides about the bytes, for example the kernels of a GPU.
+ * @return 0 when the linker wrote no build ID, or on a platform without one. PooledPrefixStore refuses it.
+ */
+std::uint64_t prefixProducerIdentity(std::uint64_t arithmetic = 0);
 
 class PooledPrefixStore final
 {
@@ -112,7 +116,7 @@ public:
         std::string directory;        ///< Engine-owned directory; created when missing.
         std::size_t quota = 0;        ///< Largest size of the file.
         std::size_t page_bytes = 0;   ///< Bytes of one full KV page; the slot size is this, rounded up.
-        std::uint64_t producer = 0;   ///< prefixProducerIdentity(); 0 adopts nothing.
+        std::uint64_t producer = 0;   ///< prefixProducerIdentity(); 0 is refused.
         std::uint64_t layout = 0;     ///< Everything else the bytes depend on.
         std::function<void()> wakeup; ///< Called on the worker thread after each finished write or read.
         std::chrono::milliseconds look_interval{1000}; ///< Shortest time between two looks at other files.

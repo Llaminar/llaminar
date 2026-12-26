@@ -2797,6 +2797,13 @@ endif()
 # =============================================================================
 # Link GPU Backend Libraries (Phase 3)
 # =============================================================================
+if(UNIX AND NOT APPLE)
+    # The disk tier of the prefix cache recognises its files by the build ID of
+    # the module that holds the core: the shared library, or with a static core
+    # the program. Not every compiler asks the linker for one by default.
+    target_link_options(llaminar2_core PUBLIC "LINKER:--build-id=sha1")
+endif()
+
 if((HAVE_CUDA OR HAVE_ROCM) AND LLAMINAR_SHARED_CORE AND UNIX AND NOT APPLE)
     set(LLAMINAR_FATBIN_LAYOUT_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/llaminar-fatbin-layout.lds")
     target_link_options(llaminar2_core PRIVATE "LINKER:-T,${LLAMINAR_FATBIN_LAYOUT_SCRIPT}")

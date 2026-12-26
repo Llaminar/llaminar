@@ -2998,7 +2998,7 @@ namespace llaminar2
             if (session.state_bytes)
                 gpu_lower_tier_->bindRecurrent(session.state_bytes, {session.state_bytes, session.state_spans}, plan.recurrent_checkpoint_images, physical_memory_authority_);
             gpu_lower_tier_->cache().bindTelemetry(pooled_ram_telemetry_, pooled_disk_telemetry_);
-            if (plan.disk) gpu_lower_tier_->cache().bindDisk(*plan.disk, prefixProducerIdentity() ? prefixProducerIdentity() ^ arithmetic : 0u, std::move(wakeup));
+            if (plan.disk) gpu_lower_tier_->cache().bindDisk(*plan.disk, prefixProducerIdentity(arithmetic), std::move(wakeup));
             return true;
         }
         catch (const std::exception &refusal)
