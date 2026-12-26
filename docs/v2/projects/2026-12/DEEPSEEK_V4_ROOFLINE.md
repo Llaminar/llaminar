@@ -183,17 +183,19 @@ The headline keeps the stricter burst bounds.
 
 ### Constant operands overstate the tensor rates
 
-Both tables filled the tensor operands with one repeated byte. Few bits switch, so power stays near
-305 W. Random signs, mantissas and four exponents reach the 400 W cap (398 W, clock down to
-760–1,090 MHz). Dec 26, same library and shape, slower card, TFLOP/s:
+Both tables filled the tensor operands with one repeated byte: few bits switch, power stays near 305 W.
+Random and real operands reach the 400 W cap. Dec 26, same library and shape, slowest card and run, TFLOP/s:
 
-| Operands | BF16 20 ms / second 1 / 4–6 s | E4M3 20 ms / second 1 / 4–6 s |
+| Operands | BF16 second 1 / 4–6 s | E4M3 second 1 / 4–6 s |
 |---|---:|---:|
-| Constant | 666 / 617 / 613 | 1,333 / 1,177 / 1,168 |
-| Random | 522 / 471 / 445 | 884 / 781 / 716 |
+| Constant | 612 / 608 | 1,177 / 1,168 |
+| Random | 471 / 445 | 778 / 716 |
+| Layer 20: Wo-b; expert weights | 497 / 464 | 812 / 752 |
+| Layer 20: query weights | – | 748 / 704 |
 
-With the random rates of second 1, prefill needs 772 ms of useful time: **46.2%**, 90% at 857 ms. Random values are not model data either, so this is a sensitivity. The target is unchanged.
-The engine shows the same limit: SM clocks of 1,180–1,290 MHz in both prefill kernels, 980 in Wo-b.
+Real activations, but the expert weights were paired with query activations. At the real second-1 rates
+prefill needs 737–770 ms of useful time: **44–46%**, 90% at 819–856 ms. The target above is unchanged.
+SM clocks inside the engine: 1,180–1,290 MHz in both prefill kernels, 980 in Wo-b.
 
 ## Cold prefill: tensor engines limit useful work
 

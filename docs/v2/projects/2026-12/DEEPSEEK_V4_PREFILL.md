@@ -7,7 +7,7 @@ support: [`DEEPSEEK_V4.md`](DEEPSEEK_V4.md). Numerical evidence: [`DEEPSEEK_V4_A
 
 The [independent cold 32K roofline](DEEPSEEK_V4_ROOFLINE.md) requires **≤470.61 ms**
 at 90%. **Current: 1,668.8 ms, 25.4% of burst and 33.0% of sustained rates** (Dec 25, code
-`a2492fc44`), [46% if the tensor rates are measured with random operands](DEEPSEEK_V4_ROOFLINE.md#constant-operands-overstate-the-tensor-rates).
+`a2492fc44`), [44–46% at tensor rates measured with real operands](DEEPSEEK_V4_ROOFLINE.md#constant-operands-overstate-the-tensor-rates).
 
 | Exclusive Release, four services each | Before | Joint HC pass |
 |---|---:|---:|
