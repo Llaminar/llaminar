@@ -221,9 +221,11 @@ std::vector<std::int32_t> respond(OrchestrationRunner &runner, const Prompt &req
 
 /** @brief How often every token was sampled at each place of the response, over kLawSeeds seeds. */
 using TokenCounts = std::array<std::map<std::int32_t, int>, kLawOutputs>;
+/** @brief Proposals of all these requests together. */
+struct LawEvidence { std::uint64_t proposed = 0, accepted = 0; };
 
 /** @brief Sample one short response per seed. The prompt comes from the prefix cache after the first one. */
-TokenCounts countSampledTokens(OrchestrationRunner &runner, const Prompt &request, SamplingParams sampling, int firstSeed)
+TokenCounts countSampledTokens(OrchestrationRunner &runner, const Prompt &request, SamplingParams sampling, int firstSeed, LawEvidence *evidence = nullptr)
 {
     TokenCounts out;
     for (int n = 0; n < kLawSeeds; ++n)
@@ -232,6 +234,10 @@ TokenCounts countSampledTokens(OrchestrationRunner &runner, const Prompt &reques
         const auto tokens = respond(runner, request, sampling, kLawOutputs);
         if (tokens.size() != kLawOutputs) throw std::runtime_error("A sampled response is incomplete");
         for (int place = 0; place < kLawOutputs; ++place) ++out[place][tokens[place]];
+        if (!evidence) continue;
+        const auto summary = runner.requestRuntimeSummary().mtp_request;
+        evidence->proposed += summary.draft_steps;
+        evidence->accepted += summary.accepted_tokens;
     }
     return out;
 }
@@ -616,7 +622,11 @@ void verifyPublicSpeculation(bool vision)
     EXPECT_EQ(respond(paired, longer, greedy, kOutputs), cold.tokens) << "a stopped request left state behind";
 
     // Other seeds than the reference: equal frequencies must not come from equal draws. Five standard deviations are one false alarm in millions.
-    const auto law = countSampledTokens(paired, longer, sampled, 500000);
+    LawEvidence evidence;
+    const auto law = countSampledTokens(paired, longer, sampled, 500000, &evidence);
+    EXPECT_GT(evidence.proposed, evidence.accepted) << "no sampled proposal was rejected";
+    // The drafter of a tiny model follows one greedy text, so sampled requests may leave it at once. Then only the corrections are tested.
+    if (!inputs.contains("authored_response")) EXPECT_GT(evidence.accepted, std::uint64_t{kLawSeeds} / 10) << "too few accepted proposals to test their law";
     auto deviations = nlohmann::json::array(), choices = nlohmann::json::array();
     for (int place = 0; place < kLawOutputs; ++place)
     {
@@ -626,7 +636,7 @@ void verifyPublicSpeculation(bool vision)
         EXPECT_GT(law[place].size(), 1u) << "place " << place << " has no choice, so it proves nothing about sampling";
     }
     std::cout << "RealDrafterLaw " << nlohmann::json{{"method", method}, {"depth", depth ? std::to_string(*depth) : "auto"}, {"seeds", kLawSeeds}, {"stops", stops.size()},
-        {"stops_inside", inside}, {"deviations", std::move(deviations)}, {"distinct_tokens", std::move(choices)}}.dump() << '\n';
+        {"stops_inside", inside}, {"proposed", evidence.proposed}, {"accepted", evidence.accepted}, {"deviations", std::move(deviations)}, {"distinct_tokens", std::move(choices)}}.dump() << '\n';
     });
 }
 } // namespace
