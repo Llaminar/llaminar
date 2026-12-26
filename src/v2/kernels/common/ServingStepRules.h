@@ -111,6 +111,8 @@ struct State
     std::uint32_t staging_rows;             ///< Rows that the host can stage at once; zero without a lower tier.
     const std::uint64_t *page_keys;         ///< seats x pages of a request: the chained key of each full page of its prompt.
     std::uint32_t most_drafts;              ///< Zero without a predictor.
+    /** Room for completes(), of each seat. Arrays of a function would be private memory of a GPU kernel. */
+    std::uint32_t growth[kMaxSeats], release[kMaxSeats];
 };
 
 /** @return Places of a request in the token list. The last output of a full context is never fed, but it needs a place. */
@@ -165,7 +167,7 @@ SERVING_PAGE_RULE bool completes(State &s, std::uint32_t seat, std::uint32_t fra
     const std::uint32_t usable = s.pages.free_count + s.pages.idle;
     if (frames > usable) return false;
     std::uint32_t available = usable - frames, all = 0u, open = 0u;
-    std::uint32_t growth[kMaxSeats], release[kMaxSeats];
+    auto &growth = s.growth, &release = s.release;
     const auto holds = [&](std::uint32_t i) {
         return s.seats[i].lives() && (i == seat || s.pages.rows[i]);
     };

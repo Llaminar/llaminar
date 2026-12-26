@@ -7529,6 +7529,30 @@ foreach(V2_SPILL_LANGUAGE CUDA HIP)
     endif()
 endforeach()
 
+# The serving window keeps no private memory. Only the device link knows the stack
+# of a kernel, so the build measures the module that holds the core.
+if(CMAKE_CUDA_COMPILER AND CMAKE_BUILD_TYPE MATCHES "^(Release|Integration)$")
+    set(V2_SERVING_STACK_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/scripts/serving_kernel_stack.py")
+    set(V2_SERVING_STACK_RECEIPT "${CMAKE_CURRENT_BINARY_DIR}/serving_kernel_stack.json")
+    set(V2_SERVING_STACK_MODULE llaminar2)
+    if(LLAMINAR_SHARED_CORE)
+        set(V2_SERVING_STACK_MODULE llaminar2_core)
+    endif()
+    add_custom_command(OUTPUT "${V2_SERVING_STACK_RECEIPT}"
+        COMMAND ${Python3_EXECUTABLE} "${V2_SERVING_STACK_SCRIPT}" build --receipt "${V2_SERVING_STACK_RECEIPT}"
+            --module "$<TARGET_FILE:${V2_SERVING_STACK_MODULE}>" --compiler "${CMAKE_CUDA_COMPILER}"
+            --architectures "${CMAKE_CUDA_ARCHITECTURES}"
+        DEPENDS "${V2_SERVING_STACK_SCRIPT}" ${V2_SERVING_STACK_MODULE} "${CMAKE_CUDA_COMPILER}"
+        VERBATIM)
+    add_custom_target(v2_serving_kernel_stack DEPENDS "${V2_SERVING_STACK_RECEIPT}")
+    add_test(NAME V2_Integration_CUDAServingKernelStack
+        COMMAND ${Python3_EXECUTABLE} "${V2_SERVING_STACK_SCRIPT}" verify --receipt "${V2_SERVING_STACK_RECEIPT}")
+    set_property(GLOBAL PROPERTY V2_TEST_BUILD_TARGETS_V2_Integration_CUDAServingKernelStack v2_serving_kernel_stack)
+    set_tests_properties(V2_Integration_CUDAServingKernelStack PROPERTIES
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;Serving;Build;Regression" TIMEOUT 30)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDAServingKernelStack)
+endif()
+
 add_test(NAME V2_Integration_HIPDeviceInputIdentity
     COMMAND ${Python3_EXECUTABLE}
         ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_gpu_spill_guard.py DeviceInputIdentityTest)

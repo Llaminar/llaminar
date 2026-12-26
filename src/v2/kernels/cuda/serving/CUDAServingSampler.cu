@@ -128,18 +128,19 @@ __global__ __launch_bounds__(kLanes, 2) void selectCandidates(SamplerBinding b)
     {
         Rank mine = 0u;
         int item = 0;
+        float held = 0.0f; // value[item]; an index at run time would put the array into private memory.
 #pragma unroll
         for (int i = 0; i < kItems; ++i)
         {
             const Rank rank = open >> i & 1u ? rankOf(value[i], first + i * kLanes + threadIdx.x) : 0u;
-            if (rank > mine) { mine = rank; item = i; }
+            if (rank > mine) { mine = rank; item = i; held = value[i]; }
         }
         const Rank winner = blockBest(mine, ranks);
         const bool own = winner && winner == mine;
         if (own)
         {
             open &= ~(1u << item);
-            b.scratch.values[at * kSampledCandidates + k] = value[item];
+            b.scratch.values[at * kSampledCandidates + k] = held;
             b.scratch.tokens[at * kSampledCandidates + k] = tokenOf(winner);
         }
         else if (!winner && threadIdx.x == 0)
@@ -147,7 +148,7 @@ __global__ __launch_bounds__(kLanes, 2) void selectCandidates(SamplerBinding b)
             b.scratch.values[at * kSampledCandidates + k] = -FLT_MAX;
             b.scratch.tokens[at * kSampledCandidates + k] = -1;
         }
-        if (k == 0) best = blockSum(own ? value[item] : 0.0f, sums);
+        if (k == 0) best = blockSum(own ? held : 0.0f, sums);
     }
     if (r.greedy() || r.bounded()) return;
     float mass = 0.0f;

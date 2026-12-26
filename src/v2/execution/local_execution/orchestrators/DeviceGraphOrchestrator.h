@@ -768,7 +768,7 @@ namespace llaminar2
         /** @return The input of a body, the same for its declaration and its capture. */
         ForwardInput servingBodyInput(const ServingBodyRequest &request, ForwardGraphSubmissionIntent intent) const;
         /** @return The graph of the predictor for a serving body. Its layers and buffers are those of the model's MTP block. */
-        GraphBuildResult buildServingPredictorGraph(const ForwardInput &input);
+        llaminar2::GraphBuildResult buildServingPredictorGraph(const ForwardInput &input);
         /** @brief Declare the memory of every predictor body of the session. */
         bool declareServingPredictorBodies(std::vector<std::unique_ptr<ComputeGraph>> &owned);
         /** @return MTP owners of the ring route, or nothing in a session on the page pool: its window drafts and verifies itself. */

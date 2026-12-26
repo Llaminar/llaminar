@@ -48,22 +48,28 @@ cudaError_t appendWork(const Layer &layer, const Work *work, const float *K, con
 #define PAGED_8(X, n) X(n##0) X(n##1) X(n##2) X(n##3) X(n##4) X(n##5) X(n##6) X(n##7)
 #define PAGED_32(X) PAGED_8(X, 0) PAGED_8(X, 1) PAGED_8(X, 2) PAGED_8(X, 3)
 #define PAGED_PARAMETER(n) cudaGraphDeviceNode_t node##n,
-#define PAGED_NAME(n) node##n,
+#define PAGED_SIZE(n) if (layer++ < layers) sizeSummary(node##n, units);
 
-/** @brief Give every layer one block for each summary of this step. The handles are arguments because the graph fills them in. */
+__device__ __forceinline__ void sizeSummary(cudaGraphDeviceNode_t node, int units)
+{
+    cudaError_t status = cudaGraphKernelNodeSetEnabled(node, units > 0);
+    if (status == cudaSuccess && units > 0) status = cudaGraphKernelNodeSetGridDim(node, dim3(units));
+    // A launch with an old size would compute other rows than this step has.
+    if (status != cudaSuccess) __trap();
+}
+/**
+ * @brief Give every layer one block for each summary of this step.
+ *
+ * The handles are arguments because the graph fills them in. Each one is used by its name: an array of them would be
+ * private memory.
+ */
 __global__ void sizeSummaries(PAGED_32(PAGED_PARAMETER) const DecodeWork *work, int groups, int layers)
 {
-    const cudaGraphDeviceNode_t nodes[]{PAGED_32(PAGED_NAME)};
     const int units = work->parts * groups;
-    for (int i = 0; i < layers; ++i)
-    {
-        cudaError_t status = cudaGraphKernelNodeSetEnabled(nodes[i], units > 0);
-        if (status == cudaSuccess && units > 0) status = cudaGraphKernelNodeSetGridDim(nodes[i], dim3(units));
-        // A launch with an old size would compute other rows than this step has.
-        if (status != cudaSuccess) __trap();
-    }
+    int layer = 0;
+    PAGED_32(PAGED_SIZE)
 }
-#undef PAGED_NAME
+#undef PAGED_SIZE
 #undef PAGED_PARAMETER
 #undef PAGED_32
 #undef PAGED_8
