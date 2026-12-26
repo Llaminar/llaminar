@@ -20,6 +20,7 @@
  * prerequisite contract and does not select a serving implementation.
  */
 
+#include "execution/compute_stages/stages/CPULMHeadShadowScreen.h"
 #include "../../utils/ScopedGDNProjectionArithmetic.h"
 #include "../../utils/PlanningGGUFFixture.h"
 #include <gtest/gtest.h>
@@ -446,6 +447,33 @@ TEST(Test__WorkspaceMemoryEstimator, CPUQ8InputBankCoversTailsAndTiedOutput)
     profile.tensors.push_back(terminal);
     EXPECT_EQ(WorkspaceMemoryEstimator::estimate(profile, geometry) - empty,
         terminal_banks);
+}
+
+/**
+ * @test The plan admits the compact result that every wide CPU output head publishes, in any weight format and with a tied embedding.
+ * @details The head declared this buffer without a plan for it, so DeepSeek-V4, whose CPU workspace is exact, exceeded its budget at the first token.
+ */
+TEST(Test__WorkspaceMemoryEstimator, CPUWideOutputHeadAdmitsItsCompactResult)
+{
+    const auto quote = [](const char *name, const char *format, std::size_t vocabulary) {
+        ModelMemoryProfile profile;
+        profile.architecture = "qwen35";
+        profile.d_model = 256;
+        profile.vocab_size = static_cast<int>(vocabulary);
+        profile.tensors = {{.name = name, .quant_type = format, .elements = vocabulary * 256u, .K = 256, .layer_index = -1}};
+        WorkspaceMemoryGeometry geometry{.device = DeviceId::cpu(), .resident_graph_rows = 64};
+        geometry.device_compute_units = 1;
+        geometry.cpu_execution = test::kSyntheticCPUExecutionGeometry;
+        return WorkspaceMemoryEstimator::estimate(profile, geometry);
+    };
+    constexpr std::size_t wide = kLMHeadShadowMinVocabShard;
+    const auto required = cpu::lm_head_shadow::compactResultWorkspace(wide, false).total_bytes_with_alignment();
+    EXPECT_GT(required, 0u);
+    EXPECT_TRUE(cpu::lm_head_shadow::compactResultWorkspace(wide - 1, false).buffers.empty());
+    // One column less stays below the threshold and needs the same tiles, so the difference is this buffer alone.
+    for (const char *name : {"output.weight", "token_embd.weight"})
+        for (const char *format : {"Q8_0", "BF16"})
+            EXPECT_GE(quote(name, format, wide), quote(name, format, wide - 1) + required) << name << ' ' << format;
 }
 
 /**

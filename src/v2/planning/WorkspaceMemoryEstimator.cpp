@@ -51,6 +51,7 @@
 #include "execution/moe/MoEOverlayCPUServiceMeasurement.h"
 #include "execution/compute_stages/stages/TPAllreduceStage.h"
 #include "execution/compute_stages/ComputeStageUtils.h"
+#include "execution/compute_stages/stages/CPULMHeadShadowScreen.h"
 #include "interfaces/IWorkspaceConsumer.h"
 #include "kernels/common/FloatingPointGemmWorkspaceABI.h"
 #include "kernels/rocm/gemm/ROCmFloatingPointGemmWorkspaceContract.h"
@@ -1196,6 +1197,7 @@ WorkspaceRequirements exactCPUProjectionWorkspaceRequirements(const ModelMemoryP
     const WeightShardingConfig *sharding = nullptr;
     bool has_terminal = false;
     const TensorSizeInfo *tied_embedding = nullptr;
+    const TensorSizeInfo *embedding = nullptr; // In any format, unlike the quantized source of a tied projection.
     const int rows = checkedWorkspaceDimension(checkedMultiply(
         static_cast<size_t>(std::max(1, geometry.batch_size)),
         static_cast<size_t>(std::max(1, geometry.resident_graph_rows)), "CPU SwiGLU rows"), "CPU SwiGLU rows");
@@ -1211,8 +1213,19 @@ WorkspaceRequirements exactCPUProjectionWorkspaceRequirements(const ModelMemoryP
         if (WorkspaceMemoryEstimator::ownsProjectionSource(tensor, profile, geometry))
         {
             has_terminal = has_terminal || isTerminalProjectionWeight(tensor.name);
+            if (workspaceSourceRole(tensor, profile, geometry) == WeightRole::Embedding) embedding = &tensor;
             if ((workspaceSourceRole(tensor,profile,geometry)==WeightRole::Embedding) && isQuantizedMatrixWeight(tensor))
                 tied_embedding = &tensor;
+        }
+        if (WorkspaceMemoryEstimator::ownsProjectionSource(tensor, profile, geometry) && isTerminalProjectionWeight(tensor.name))
+        {
+            // Every wide output head publishes a compact result, also one in a floating format.
+            if (!sharding)
+                sharding = &schema.get();
+            const auto shape = localWorkspaceMatrixShape(tensor, profile, geometry, *sharding,
+                geometry.mtp_terminal_logits_layout == MTPTerminalLogitsLayout::FullVocabularyPerParticipant);
+            if (shape.valid())
+                requirements.merge(cpu::lm_head_shadow::compactResultWorkspace(static_cast<int>(shape.output_columns), false));
         }
         if (WorkspaceMemoryEstimator::ownsProjectionSource(tensor, profile, geometry) &&
             isQuantizedMatrixWeight(tensor) && !(workspaceSourceRole(tensor,profile,geometry)==WeightRole::Embedding))
@@ -1276,6 +1289,17 @@ WorkspaceRequirements exactCPUProjectionWorkspaceRequirements(const ModelMemoryP
              .n = shape.output_columns, .k = shape.input_columns, .serial_n = serial_shape.output_columns,
              .workers = geometry.device_compute_units, .execution = geometry.cpu_execution}));
     }
+    if (weightScopeOwnsTerminal(geometry.weight_components) && !has_terminal && embedding)
+    {
+        if (!sharding)
+            sharding = &schema.get();
+        auto terminal = *embedding;
+        terminal.name = "output.weight";
+        const auto shape = localWorkspaceMatrixShape(terminal, profile, geometry, *sharding,
+            geometry.mtp_terminal_logits_layout == MTPTerminalLogitsLayout::FullVocabularyPerParticipant);
+        if (shape.valid())
+            requirements.merge(cpu::lm_head_shadow::compactResultWorkspace(static_cast<int>(shape.output_columns), false));
+    }
     return requirements;
 }
 
@@ -1308,10 +1332,14 @@ size_t exactCPUProjectionWorkspaceBytes(const ModelMemoryProfile& profile,
     std::vector<WorkspaceRequirements> participants;
     const auto append = [&](WorkspaceRequirements requirements) {
         for (const auto &buffer : requirements.buffers)
+        {
+            // The family keeps this result alive across its members, so the serial planner never overlays it.
+            if (buffer.name == cpu::lm_head_shadow::kLMHeadCPUShadowCompactResultBufferName) continue;
             if ((buffer.name != kCPUProjectionQ8 && buffer.name != kCPUProjectionPartials && buffer.name != kCPUSwiGLUInput) ||
                 buffer.alignment != 64 || buffer.regime != WorkspaceExecutionRegime::Any ||
                 buffer.content_lifetime != WorkspaceContentLifetime::ParticipantExecution)
                 throw std::invalid_argument("DeepSeek-V4 DSpark CPU workspace has a foreign scratch identity: " + buffer.name);
+        }
         participants.push_back(std::move(requirements));
     };
     target.merge(paired->contextRequirements(paired->prefillSuffixRows(geometry.resident_graph_rows), workers, execution));

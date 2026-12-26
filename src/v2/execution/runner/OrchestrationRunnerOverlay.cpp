@@ -637,7 +637,8 @@ namespace llaminar2
                         "ExpertOverlay has no resident captured-prefill shape with complete expert coverage under the physical BOM" +
                         (last_capacity_error.empty()
                              ? std::string{}
-                             : ": " + last_capacity_error));
+                             : ": " + last_capacity_error) +
+                        (plan_.speculation ? "; this plan includes the drafter of the model, which --no-mtp leaves out" : ""));
                 }
 
                 if (!selected_capacity)

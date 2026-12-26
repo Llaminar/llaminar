@@ -813,9 +813,8 @@ namespace
             if (declaresFlow()) requirements_.buffers.push_back(decodeFlowDescriptor<decode_flow::PostAttentionBank>(kPostAttentionFlowBank));
             if (const auto *rows = decodeRows())
                 requirePost(flowShape() && rows->root && rows->root->home_device() == device && static_cast<unsigned>(e.rows) <= decode_flow::PostAttentionRowsSchedule::kMaxRows &&
-                    rows->argumentsOffset + rows->argumentsBytes <= rows->root->size_bytes() && rows->scratchOffset + rows->scratchBytes <= rows->root->size_bytes() &&
+                    rows->scratchOffset + rows->scratchBytes <= rows->root->size_bytes() &&
                     rows->banksOffset + rows->banksBytes <= rows->root->size_bytes() &&
-                    rows->argumentsBytes >= static_cast<std::size_t>(e.rows) * decode_flow::kPostRowArgumentBytes &&
                     rows->scratchBytes >= static_cast<std::size_t>(e.rows) * decode_flow::kPostRowScratchBytes &&
                     rows->banksBytes >= (static_cast<std::size_t>(e.rows) + 1u) * sizeof(decode_flow::PostAttentionBank),
                     "DeepSeek-V4 verifier rows as decode rows need the dataflow shape of the layer and their admitted memory");
@@ -1644,8 +1643,7 @@ namespace
                         .shared = rowShared, .canonical = {}, .routed = routed.subspan(r * width, width), .combined = combined.subspan(r * width, width),
                         .terminal = slice(finalHC, r), .boundary = endpoints, .visit = GridVisit{}, .flow = banks + r, .ffnSum = channel(boundFFNSum_)});
                 }
-                program_ = backend::PackedDecodePostAttentionRowsProgram::prepare(device(), rows,
-                    std::span<std::byte>{base + memory->argumentsOffset, m * decode_flow::kPostRowArgumentBytes}, stream, generation_, sealCoResidentProcessors());
+                program_ = backend::PackedDecodePostAttentionRowsProgram::prepare(device(), rows, generation_, sealCoResidentProcessors());
                 return;
             }
             auto *const flow = declaresFlow() && admitsPostAttentionFlow(published)

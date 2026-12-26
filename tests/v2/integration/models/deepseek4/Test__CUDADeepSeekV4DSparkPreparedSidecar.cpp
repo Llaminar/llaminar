@@ -661,7 +661,7 @@ void verifyOriginalCUDAOwners(Proof proof)
         const auto sourceType = ggufToTensorType(m.global(DrafterGlobalWeight::TargetOutput).tensor.type);
         ASSERT_TRUE(sourceType == TensorType::BF16 || sourceType == TensorType::FP32);
         participants.push_back(cuda::floating_gemm_workspace::projectionRequirements(m.blockSize(), m.block().vocab));
-        participants.push_back(DSparkCUDAMarkovStage::quoteWorkspace(m));
+        participants.push_back(DSparkCUDAMarkovStage::quoteWorkspace(m, 1));
         qkvWorkspace = DeviceWorkspaceManager::planSerialFamily(participants);
         ASSERT_TRUE(qkvWorkspace.valid());
         plan.add(source->originalResource(device), PhysicalMemoryOwner::ExecutionWorkspace, qkvWorkspace.totalPhysicalBytes());

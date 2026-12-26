@@ -9,6 +9,9 @@ namespace llaminar2::deepseek4::cuda
                   sizeof(PreAttentionRowTable) + 32u < 32764u);
     /** Shared memory of one block: the slab of the one-row program and the launch numbers of the rows. */
     inline constexpr unsigned kRowsSharedBytes = decode_flow::kSharedBytes + 96u;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+    static_assert(sizeof(pre_attention_rows::Frame) <= kRowsSharedBytes - decode_flow::kSharedBytes);
+#endif
 
     extern "C" __global__ __launch_bounds__(decode_flow::kThreads, decode_flow::kResidents) void deepSeekV4PreAttentionRowsFlowCSA(
         const __grid_constant__ DecodeIngressArgs before, const __grid_constant__ ResidentSparseDecode a, const __grid_constant__ DecodeOutputArgs after,
@@ -69,7 +72,7 @@ namespace llaminar2::deepseek4::cuda
     };
 
     NativeAttentionRowsGrid NativeAttentionRowsGrid::prepare(DeviceId device, std::span<const NativeAttentionProgram> rows,
-        std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve, PreAttentionRowsKind kind)
+        decode_flow::PreAttentionRowInputs *inputs, std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve, PreAttentionRowsKind kind)
     {
         const auto require = [](bool ok, const char *what) {
             if (!ok) throw std::invalid_argument(std::string("DeepSeek-V4 pre-attention rows: ") + what);
@@ -79,7 +82,9 @@ namespace llaminar2::deepseek4::cuda
         const auto &first = *rows[0].impl_;
         require(first.decode && first.flow && std::holds_alternative<PreSumArguments>(first.preSum), "the first row is no sealed one-row dataflow");
         const auto &base = std::get<PreSumArguments>(first.preSum);
+        require(inputs && reinterpret_cast<std::uintptr_t>(inputs) % alignof(decode_flow::PreAttentionRowInputs) == 0u, "the rows need aligned memory for their rounded inputs");
         PreAttentionRowTable table{};
+        table.inputs = inputs;
         for (unsigned r = 0; r < count; ++r)
         {
             const auto &p = *rows[r].impl_;

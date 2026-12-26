@@ -45,7 +45,7 @@ class DSparkCUDADraftLayer final
 public:
     /** @return Whether the matrices and the geometry of @p manifest fit the grids. The device is judged by decode_flow::admitsDevice(). */
     [[nodiscard]] static bool admits(const DeepSeekV4DrafterManifest &manifest);
-    /** @brief Quote banks, row scratch, argument images and the expert table of one layer. */
+    /** @brief Quote banks, row scratch and the expert table of one layer. */
     [[nodiscard]] static WorkspaceRequirements quoteWorkspace(const DeepSeekV4DrafterManifest &manifest, std::size_t layer);
     /**
      * @param sum Endpoint of the communicator that joins both participants.
@@ -54,11 +54,12 @@ public:
     [[nodiscard]] static std::unique_ptr<IComputeStage> makeStage(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, BufferArena &arena,
         std::size_t layer, InlineSum sum);
     /**
-     * @brief The stages behind the last layer, whose FFN partial no other layer reads: its sum over both participants, then the update of the streams.
+     * @brief The stages behind the last layer, whose FFN partial no other layer reads: its sum over both participants, then the update of the streams and the
+     * raw and normalized head rows. A drafter that CUDADraftExit admits needs one launch behind the sum.
      * @param prefix Start of the node names.
      * @return Names and stages in their order.
      */
-    [[nodiscard]] static std::vector<std::pair<std::string, std::unique_ptr<IComputeStage>>> makeCompletion(const DeepSeekV4PreparedDrafter &owner,
+    [[nodiscard]] static std::vector<std::pair<std::string, std::unique_ptr<IComputeStage>>> makeCompletion(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
         BufferArena &arena, DraftTensorParallel split, const std::string &prefix);
 };
 } // namespace llaminar2::deepseek4

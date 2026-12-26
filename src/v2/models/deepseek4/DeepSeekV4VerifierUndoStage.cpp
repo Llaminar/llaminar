@@ -54,7 +54,7 @@ namespace
             if (!base_) throw std::runtime_error("DeepSeek-V4 verifier undo lost its device root");
             const auto &layers = registry_->complete();
             program_.emplace(cuda::VerifierUndoProgram::prepare(device(), layers, maximumRows_, receipt_.executedRows, receipt_.acceptedRows,
-                std::span<std::byte>{static_cast<std::byte *>(base_) + table_.byteOffset, table_.bytes}, stream));
+                std::span<std::byte>{static_cast<std::byte *>(base_) + table_.byteOffset, table_.bytes}));
             stream_ = stream;
             return true;
         }

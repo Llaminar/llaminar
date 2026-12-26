@@ -1,18 +1,23 @@
 /**
  * @file DeepSeekV4DrafterHalfLoad.h
- * @brief Price, pack and upload the FP8 halves of a drafter for one of two tensor-parallel participants.
+ * @brief Price, pack and upload the halves of a drafter for one of two tensor-parallel participants.
+ *
+ * The dense matrices become FP8 planes. The routed experts keep their MXFP4 blocks: Gate and Up lose the rows, Down the columns of the other
+ * participant, and every expert gets the layout that the loader gives an expert of a tensor-parallel target.
  *
  * The quote and the load plan the same slots, so admission charges exactly what is allocated. Packing writes into the pinned upload slot; its
  * scratch is accounted like that of the target planes (DeepSeekV4SharedFP8Source.h).
  */
 #pragma once
 
+#include "kernels/common/DeviceNativeQuantisedMatrixDesc.h"
 #include "kernels/deepseek4/DeepSeekV4DrafterHalfPlanes.h"
 #include "kernels/deepseek4/DeepSeekV4SharedFP8PreparedPlanes.h"
 #include "loaders/GPUVramPreflight.h"
 
 #include <cstddef>
 #include <memory>
+#include <span>
 
 namespace llaminar2
 {
@@ -33,10 +38,21 @@ struct DrafterHalfQuote
     GPUWeightLoadMemoryGeometry staging;
 };
 
-/** @return Whether every matrix that the decode dataflows need is BF16 of the published shape. Values are checked when they are packed. */
+/** @return Whether every matrix that the decode dataflows need is BF16, and every expert MXFP4, of the published shape. Values are checked when they are packed. */
 [[nodiscard]] bool hasDrafterHalves(const DeepSeekV4DrafterManifest &manifest);
-/** @brief Price the halves of @p stages stages without allocating. */
-[[nodiscard]] DrafterHalfQuote quoteDrafterHalves(std::size_t stages, DeviceId device);
+/** @brief Price the halves of @p stages stages with @p experts routed experts each, without allocating. */
+[[nodiscard]] DrafterHalfQuote quoteDrafterHalves(std::size_t stages, int experts, DeviceId device);
+
+/** @brief Gate, Up and Down of a routed expert, in this order. */
+inline constexpr std::size_t kDrafterExpertMatrices = 3;
+
+/**
+ * @brief Copy a part of one participant's experts out of a whole expert tensor.
+ * @param whole Tensor of all experts. @param run Bytes that lie together: the kept rows of one expert (Gate, Up) or the kept half of one row (Down).
+ * @param offset First byte wanted, counted in the kept bytes only.
+ * @throws std::invalid_argument When the range leaves the tensor.
+ */
+void copyDrafterExpertHalves(std::span<const std::byte> whole, std::size_t run, unsigned half, std::size_t offset, std::span<std::byte> output);
 
 /** @brief The uploaded halves. Operands stay valid as long as this owner lives. */
 class DrafterHalves final
@@ -56,11 +72,15 @@ public:
     [[nodiscard]] decode_flow::ExactMatrix matrix(std::size_t stage, DrafterHalfPlane which) const;
     /** @return The shared expert as the post-attention dataflow binds it. It keeps the pool alive. */
     [[nodiscard]] std::shared_ptr<const SharedFP8PreparedOwner> shared(std::size_t stage) const;
+    /** @return The half of matrix @p role (0 Gate, 1 Up, 2 Down) of a routed expert. */
+    [[nodiscard]] DeviceNativeQuantisedMatrixDesc expert(std::size_t stage, std::size_t role, int expert) const;
 
 private:
-    DrafterHalves(std::shared_ptr<LoadOrchestrator> pool, int device, unsigned half) : pool_(std::move(pool)), device_(device), half_(half) {}
+    DrafterHalves(std::shared_ptr<LoadOrchestrator> pool, int device, unsigned half, int experts)
+        : pool_(std::move(pool)), device_(device), half_(half), experts_(experts) {}
     std::shared_ptr<LoadOrchestrator> pool_;
     int device_;
     unsigned half_;
+    int experts_;
 };
 } // namespace llaminar2::deepseek4

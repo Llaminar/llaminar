@@ -7,6 +7,7 @@
  */
 #pragma once
 
+#include "CUDADeepSeekV4CountedLaunches.h"
 #include "kernels/deepseek4/DeepSeekV4Kernels.h"
 
 #include <cstdint>
@@ -31,10 +32,11 @@ struct DSparkCommittedSuffixSource
  * @param projected Exact packed-FC arena span; normalization is in place.
  * @param eps Original learned context norm epsilon.
  * @param exactStream Non-null original capturing stream after the FC producer.
+ * @param chain Takes the counted launches instead of the stream. Its owner records them together, in order.
  * @throws std::invalid_argument For foreign, aliased or inconsistent operands.
  */
 void recordCUDADeepSeekV4DSparkCommittedFCNorm(DSparkCommittedSuffixSource source, std::span<const float> gain,
-    std::span<float> projected, float eps, void *exactStream);
+    std::span<float> projected, float eps, void *exactStream, CUDACountedLaunches *chain = nullptr);
 
 /** @brief Rows of a counted projection. The live suffix has min(count, pitch) rows and begins at row zero. */
 struct DSparkCommittedRows
@@ -44,6 +46,9 @@ struct DSparkCommittedRows
     int pitch;                ///< Rows that input and output hold.
 };
 
+/** Rows of one group with equal leading elements: the residual streams of one NextN row behind its embedding. */
+inline constexpr int kDSparkForkedRows = 4;
+
 /** @brief One BF16 matrix of the committed context, whole and in its original representation. */
 struct DSparkCommittedBF16Projection
 {
@@ -51,7 +56,21 @@ struct DSparkCommittedBF16Projection
     std::span<const float> input;           ///< [retained pitch, reduction]; the live suffix begins at row zero.
     std::span<float> output;                ///< [retained pitch, columns]; only live rows are written.
     int columns, reduction;                 ///< Multiples of 8 and of 512.
+    /** Leading input elements that are equal in each group of kDSparkForkedRows rows, counted from row zero. Their sum is computed once per group. Zero for none. */
+    int common = 0;
 };
+
+/** Matrices or draft layers that one launch takes at most. */
+inline constexpr std::size_t kDSparkCommittedFamily = 4;
+
+/**
+ * @brief Record several projections of the same rows as one launch. Each has the bits of a launch of its own.
+ * @param chain Takes the counted launches instead of the stream. Its owner records them together, in order.
+ * @details A KV matrix alone gives work to 32 blocks, a quarter of the processors of a large card.
+ * @throws std::invalid_argument As for one projection, and unless all have one input and one shape.
+ */
+void recordCUDADeepSeekV4DSparkCommittedBF16(DSparkCommittedRows rows, std::span<const DSparkCommittedBF16Projection> family, void *exactStream,
+    CUDACountedLaunches *chain = nullptr);
 
 /**
  * @brief Record the projection of exactly the live suffix rows.
@@ -85,4 +104,10 @@ struct DSparkCommittedSuffixKVArgs
  * its logical frontier. Zero rows submit no compute CTA.
  */
 void recordCUDADeepSeekV4DSparkCommittedSuffixKV(const DSparkCommittedSuffixKVArgs &args, void *exactStream);
+
+/**
+ * @brief The same for several draft layers in one launch, with one block per layer and live row.
+ * @throws std::invalid_argument As for one layer, and unless all share source, format, RoPE, epsilon and plane count, and no ring overlaps another.
+ */
+void recordCUDADeepSeekV4DSparkCommittedSuffixKV(std::span<const DSparkCommittedSuffixKVArgs> layers, void *exactStream, CUDACountedLaunches *chain = nullptr);
 } // namespace llaminar2::deepseek4

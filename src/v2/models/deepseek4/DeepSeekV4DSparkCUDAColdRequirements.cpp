@@ -84,7 +84,7 @@ std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements> DeepSeekV4DSparkCUDA
     // ordinary graph storage, not additional DSpark roots.
     constexpr std::array ordinaryScratch{BufferId::MOE_EXPERT_INDICES, BufferId::MOE_EXPERT_WEIGHTS,
         BufferId::MOE_COMBINED_OUTPUT, BufferId::MOE_SHARED_EXPERT_OUTPUT};
-    auto verifierRoots = DeepSeekV4Graph::declareCUDAExactVerifierActivations(model, verifier, heads);
+    auto verifierRoots = DeepSeekV4Graph::declareCUDAExactVerifierActivations(model, verifier, heads, members);
     std::erase_if(verifierRoots, [&](const GraphArenaStorageEntry &entry) {
         return std::ranges::find(ordinaryScratch, entry.id) != ordinaryScratch.end();
     });
@@ -134,10 +134,12 @@ std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements> DeepSeekV4DSparkCUDA
     {
         participants.push_back(NextNCUDAGraph::quoteJointWorkspace(manifest, participant.device));
         participants.push_back(NextNCUDAGraph::quoteContextWorkspace(manifest, participant.device));
+        if (half) participants.push_back(NextNCUDAGraph::quoteSplitHeadWorkspace(manifest, members));
+        if (half) participants.push_back(NextNCUDAGraph::quoteStepEntryWorkspace(manifest, members));
     }
     else
     {
-        participants.push_back(DSparkCUDAMarkovStage::quoteWorkspace(manifest));
+        participants.push_back(DSparkCUDAMarkovStage::quoteWorkspace(manifest, half ? members : 1));
         participants.push_back(DSparkCUDACommittedContext::quoteWorkspace(manifest, participant.device, contextLimit));
     }
     participants.push_back(embedding_workspace::requirements({.graph_rows = manifest.blockSize()}));

@@ -1747,16 +1747,7 @@ namespace llaminar2
             // Always declare the ~3 KB compact shadow result buffer on CPU shards >= min vocab
             // (and whenever shadow is configured) so WorkspaceDeclaration preflight and live
             // greedy ExactCertified M=1 decode share identical SerialGraphFamily schemas.
-            if (has_shadow_cfg || params_.vocab_size >= kLMHeadShadowMinVocabShard)
-            {
-                reqs.buffers.emplace_back(
-                    cpu::lm_head_shadow::kLMHeadCPUShadowCompactResultBufferName,
-                    sizeof(cpu::lm_head_shadow::CPULMHeadShadowCompactResult),
-                    64,
-                    true,
-                    WorkspaceExecutionRegime::Any,
-                    WorkspaceContentLifetime::SerialGraphFamily);
-            }
+            reqs.merge(cpu::lm_head_shadow::compactResultWorkspace(params_.vocab_size, has_shadow_cfg));
         }
 
         return reqs;

@@ -11,6 +11,7 @@
  * Per-layer CPU packet roots retain their own exact backing allocation claims.
  */
 
+#include "execution/compute_stages/stages/CPULMHeadShadowScreen.h"
 #include "execution/moe/MoEOverlayActivationBatchInventory.h"
 #include "execution/local_execution/engine/ForwardGraphTypes.h"
 #include "utils/PrefillGraphBucketDefaults.h"
@@ -3063,6 +3064,8 @@ TEST(Test__MemoryPlanner, CPUOnly_AttentionWorkspaceUsesPhysicalWorkerBOM)
             .n = static_cast<int>(tensor.elements / tensor.K), .k = static_cast<int>(tensor.K),
             .workers = cfg.device_compute_units, .execution = cfg.cpu_execution}));
     }
+    // The wide output head also publishes its compact result.
+    expected.merge(cpu::lm_head_shadow::compactResultWorkspace(static_cast<int>(profile.vocab_size), false));
     EXPECT_EQ(
         plan.devices[0].workspace_bytes(),
         expected.total_bytes_with_alignment());

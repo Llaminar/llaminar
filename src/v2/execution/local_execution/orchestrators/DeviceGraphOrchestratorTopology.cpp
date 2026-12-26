@@ -3538,7 +3538,7 @@ namespace llaminar2
          * all first-transaction state, so the parent's first captured acquire
          * sees an empty request ticket.
          */
-        if (lease_state == MoEOverlayEpochLeaseState::ExternalReader)
+        if (moeOverlayEpochInternalParentAction(lease_state) == MoEOverlayEpochInternalParentAction::CloseExternalReader)
         {
             return releaseMoEOverlayEpochForExternalTransaction(
                 parent_stream,
@@ -3553,10 +3553,13 @@ namespace llaminar2
          */
         auto release_submission =
             moe_overlay_epoch_lease_lifecycle_->beginSubmission();
-        if (release_submission.state() !=
-            MoEOverlayEpochLeaseState::ReleasePublished)
+        const auto action = moeOverlayEpochInternalParentAction(release_submission.state());
+        // The whole prompt came from the prefix cache: no forward ran, so the request ticket is empty already.
+        if (action == MoEOverlayEpochInternalParentAction::BeginAtIdle)
+            return true;
+        if (action != MoEOverlayEpochInternalParentAction::ConsumePublishedRelease)
         {
-            LOG_ERROR("[DeviceGraphOrchestrator] ExpertOverlay internal parent has neither an active external reader nor a published release at "
+            LOG_ERROR("[DeviceGraphOrchestrator] ExpertOverlay internal parent found a live inference owner at "
                       << (parent_name ? parent_name : "unnamed")
                       << " lease_state="
                       << moeOverlayEpochLeaseStateName(

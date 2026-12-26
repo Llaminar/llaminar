@@ -1217,7 +1217,7 @@ if(HAVE_CUDA)
         LLAMINAR_HEADMIX_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/integration/kernels/deepseek4/data")
     add_v2_test(V2_Integration_CUDA_DeepSeekV4CompactKV
         COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
-            --gtest_filter=-DeepSeekV4CUDAKernels.HeadIngressReplay:DeepSeekV4CUDAKernels.PostAttentionFlowReplay:DeepSeekV4CUDAKernels.PostAttentionFlowEqualsPhases:DeepSeekV4CUDAKernels.PostAttentionRowsFlowEqualsOneRow:DeepSeekV4CUDAKernels.PreAttentionFlowReplay:DeepSeekV4CUDAKernels.PreAttentionRowsFlowEqualsSerialRows:DeepSeekV4CUDAKernels.MappedVerifierPostReplay:DeepSeekV4CUDAKernels.CountedExactWindowReplay:DeepSeekV4CUDAKernels.CountedExactHCAReplay:DeepSeekV4CUDAKernels.CountedExactCSAReplay:DeepSeekV4CUDAKernels.CountedGeneralWindowReplay:DeepSeekV4CUDAKernels.CountedGeneralHCAReplay:DeepSeekV4CUDAKernels.CountedGeneralCSAReplay:DeepSeekV4CUDAKernels.CountedNativeWoWindowReplay:DeepSeekV4CUDAKernels.CountedNativeWoHCAReplay:DeepSeekV4CUDAKernels.CountedNativeWoCSAReplay:DeepSeekV4CUDAKernels.CountedGroupedWoWindowReplay:DeepSeekV4CUDAKernels.CountedGroupedWoHCAReplay:DeepSeekV4CUDAKernels.CountedGroupedWoCSAReplay:DeepSeekV4CUDAKernels.CountedVariableWindowReplay:DeepSeekV4CUDAKernels.CountedVariableHCAReplay:DeepSeekV4CUDAKernels.CountedVariableCSAReplay:DeepSeekV4CUDAKernels.CountedTerminalWindowReplay:DeepSeekV4CUDAKernels.CountedTerminalHCAReplay:DeepSeekV4CUDAKernels.CountedInteriorHCAReplay:DeepSeekV4CUDAKernels.CountedInteriorCSAReplay:DeepSeekV4CUDAKernels.CountedTapedHCAReplay:DeepSeekV4CUDAKernels.CountedTapedCSAReplay:DeepSeekV4CUDAKernels.CountedDecodedCSAReplay:DeepSeekV4CUDAKernels.CountedPeerCSAReplay:DeepSeekV4CUDAKernels.CountedCSAReplay:DeepSeekV4CUDAKernels.CountedWindowReplay:DeepSeekV4CUDAKernels.CountedHCAReplay:DeepSeekV4CUDAKernels.GroupedCompensatedHCMixerAdmittedReplay:DeepSeekV4CUDAKernels.CountedPairedSharedReplay:DeepSeekV4CUDAKernels.CountedInlinePostReplay:DeepSeekV4CUDAKernels.CountedSparseSingleTermReplay:DeepSeekV4CUDAKernels.CountedHopperTPDecodedKVReplay:DeepSeekV4CUDAKernels.CountedSparseAttentionTileReplay:DeepSeekV4CapturedStages.ColdAttentionCaptureBindsOnlySplitDecodeScratch:DeepSeekV4CUDAKernels.GroupedProjectionTileArithmeticReplay:DeepSeekV4CUDAKernels.DecodeCompressorCommitReplay:DeepSeekV4CUDAKernels.DecodeOutputProjectionAndHCReplay:DeepSeekV4CUDAKernels.DecodeIngressProjectionAndQATReplay:DeepSeekV4CUDAKernels.ResidentPrefillTensorTileReplay:DeepSeekV4CUDAKernels.ResidentPrefillFloatingTileReplay:DeepSeekV4CUDAKernels.ResidentPrefillProjectionWaveReplay:DeepSeekV4CUDAKernels.ResidentPrefillIngressReplay:DeepSeekV4CUDAKernels.CountedIndexQueryProjectionCutReplay:DeepSeekV4CUDAKernels.ResidentPrefillQueryAStagingReplay:DeepSeekV4CUDAKernels.PackedPrefillPostAttentionReplay:DeepSeekV4CUDAKernels.PackedPrefillTerminalRouteFoldReplay:DeepSeekV4CUDAKernels.GroupedBF16TerminalFoldAbsentSlotsReplay:DeepSeekV4CUDAKernels.PackedPrefillRoutedChunkReplay:DeepSeekV4CUDAKernels.JoinedPrefillGridReplay:DeepSeekV4CUDAKernels.PortablePreSumReplay:DeepSeekV4CUDAKernels.PartitionedIndexer256KReplay:DeepSeekV4CUDAKernels.PartitionedIndexer1MReplay:DeepSeekV4CUDAKernels.PartitionedIndexerShapeReplay:DeepSeekV4CUDAKernels.PackedPrefillRouterTileReplay:DeepSeekV4CUDAKernels.PackedPrefillRoutedMXFP4ShapeReplay:DeepSeekV4CUDAKernels.ExactVerifierPublishedSharedReplay:DeepSeekV4CUDAKernels.CountedHCReplay:DeepSeekV4CUDAKernels.CountedImageHCExpansionReplay:DeepSeekV4CUDAKernels.DSparkHCTapeReplay:DeepSeekV4CUDAKernels.ResidentPackedExpertDecodeReplay:DeepSeekV4CUDAKernels.ResidentPackedExpertDecodeK1024PanelReplay:DeepSeekV4CUDAKernels.PackedDecodePostAttentionReplay:DeepSeekV4CUDAKernels.HopperPostReplay:DeepSeekV4CUDAKernels.HopperPreSumReplay:DeepSeekV4CUDAKernels.GeneralPreSumReplay:DeepSeekV4CUDAKernels.VerifierPreSumReplay:DeepSeekV4CUDAKernels.GeneralCompressedPreSumReplay:DeepSeekV4CUDAKernels.ResidentNativeAttentionRoleReplay:DeepSeekV4CUDAKernels.CountedPrefillSplitOutputReplay:DeepSeekV4CUDAKernels.CountedPrefillSplitOutputModelRawRingReplay:DeepSeekV4CUDAKernels.CountedPrefillSplitIngressReplay:DeepSeekV4CapturedStages.HopperIngressQuotesOriginalPrefillDeclaration:DeepSeekV4CUDAKernels.CountedHopperTPFP32QueryIngressReplay:DeepSeekV4CUDAKernels.CountedHopperTPFP16QueryIngressReplay:PreparedNativeSources/CountedHopperPackedQueryIngress.*
+            --gtest_filter=-DeepSeekV4CUDAKernels.HeadIngressReplay:DeepSeekV4CUDAKernels.DraftExitReplay:DeepSeekV4CUDAKernels.NextNStepEntryReplay:DeepSeekV4CUDAKernels.NextNSplitProposalReplay:DeepSeekV4CUDAKernels.DSparkSharedVocabularyReplay:DeepSeekV4CUDAKernels.PostAttentionFlowReplay:DeepSeekV4CUDAKernels.PostAttentionFlowEqualsPhases:DeepSeekV4CUDAKernels.PostAttentionRowsFlowEqualsOneRow:DeepSeekV4CUDAKernels.PreAttentionFlowReplay:DeepSeekV4CUDAKernels.PreAttentionRowsFlowEqualsSerialRows:DeepSeekV4CUDAKernels.MappedVerifierPostReplay:DeepSeekV4CUDAKernels.CountedExactWindowReplay:DeepSeekV4CUDAKernels.CountedExactHCAReplay:DeepSeekV4CUDAKernels.CountedExactCSAReplay:DeepSeekV4CUDAKernels.CountedGeneralWindowReplay:DeepSeekV4CUDAKernels.CountedGeneralHCAReplay:DeepSeekV4CUDAKernels.CountedGeneralCSAReplay:DeepSeekV4CUDAKernels.CountedNativeWoWindowReplay:DeepSeekV4CUDAKernels.CountedNativeWoHCAReplay:DeepSeekV4CUDAKernels.CountedNativeWoCSAReplay:DeepSeekV4CUDAKernels.CountedGroupedWoWindowReplay:DeepSeekV4CUDAKernels.CountedGroupedWoHCAReplay:DeepSeekV4CUDAKernels.CountedGroupedWoCSAReplay:DeepSeekV4CUDAKernels.CountedVariableWindowReplay:DeepSeekV4CUDAKernels.CountedVariableHCAReplay:DeepSeekV4CUDAKernels.CountedVariableCSAReplay:DeepSeekV4CUDAKernels.CountedTerminalWindowReplay:DeepSeekV4CUDAKernels.CountedTerminalHCAReplay:DeepSeekV4CUDAKernels.CountedInteriorHCAReplay:DeepSeekV4CUDAKernels.CountedInteriorCSAReplay:DeepSeekV4CUDAKernels.CountedTapedHCAReplay:DeepSeekV4CUDAKernels.CountedTapedCSAReplay:DeepSeekV4CUDAKernels.CountedDecodedCSAReplay:DeepSeekV4CUDAKernels.CountedPeerCSAReplay:DeepSeekV4CUDAKernels.CountedCSAReplay:DeepSeekV4CUDAKernels.CountedWindowReplay:DeepSeekV4CUDAKernels.CountedHCAReplay:DeepSeekV4CUDAKernels.GroupedCompensatedHCMixerAdmittedReplay:DeepSeekV4CUDAKernels.CountedPairedSharedReplay:DeepSeekV4CUDAKernels.CountedInlinePostReplay:DeepSeekV4CUDAKernels.CountedSparseSingleTermReplay:DeepSeekV4CUDAKernels.CountedHopperTPDecodedKVReplay:DeepSeekV4CUDAKernels.CountedSparseAttentionTileReplay:DeepSeekV4CapturedStages.ColdAttentionCaptureBindsOnlySplitDecodeScratch:DeepSeekV4CUDAKernels.GroupedProjectionTileArithmeticReplay:DeepSeekV4CUDAKernels.DecodeCompressorCommitReplay:DeepSeekV4CUDAKernels.DecodeOutputProjectionAndHCReplay:DeepSeekV4CUDAKernels.DecodeIngressProjectionAndQATReplay:DeepSeekV4CUDAKernels.ResidentPrefillTensorTileReplay:DeepSeekV4CUDAKernels.ResidentPrefillFloatingTileReplay:DeepSeekV4CUDAKernels.ResidentPrefillProjectionWaveReplay:DeepSeekV4CUDAKernels.ResidentPrefillIngressReplay:DeepSeekV4CUDAKernels.CountedIndexQueryProjectionCutReplay:DeepSeekV4CUDAKernels.ResidentPrefillQueryAStagingReplay:DeepSeekV4CUDAKernels.PackedPrefillPostAttentionReplay:DeepSeekV4CUDAKernels.PackedPrefillTerminalRouteFoldReplay:DeepSeekV4CUDAKernels.GroupedBF16TerminalFoldAbsentSlotsReplay:DeepSeekV4CUDAKernels.PackedPrefillRoutedChunkReplay:DeepSeekV4CUDAKernels.JoinedPrefillGridReplay:DeepSeekV4CUDAKernels.PortablePreSumReplay:DeepSeekV4CUDAKernels.PartitionedIndexer256KReplay:DeepSeekV4CUDAKernels.PartitionedIndexer1MReplay:DeepSeekV4CUDAKernels.PartitionedIndexerShapeReplay:DeepSeekV4CUDAKernels.PackedPrefillRouterTileReplay:DeepSeekV4CUDAKernels.PackedPrefillRoutedMXFP4ShapeReplay:DeepSeekV4CUDAKernels.ExactVerifierPublishedSharedReplay:DeepSeekV4CUDAKernels.CountedHCReplay:DeepSeekV4CUDAKernels.CountedImageHCExpansionReplay:DeepSeekV4CUDAKernels.DSparkHCTapeReplay:DeepSeekV4CUDAKernels.ResidentPackedExpertDecodeReplay:DeepSeekV4CUDAKernels.ResidentPackedExpertDecodeK1024PanelReplay:DeepSeekV4CUDAKernels.PackedDecodePostAttentionReplay:DeepSeekV4CUDAKernels.HopperPostReplay:DeepSeekV4CUDAKernels.HopperPreSumReplay:DeepSeekV4CUDAKernels.GeneralPreSumReplay:DeepSeekV4CUDAKernels.VerifierPreSumReplay:DeepSeekV4CUDAKernels.GeneralCompressedPreSumReplay:DeepSeekV4CUDAKernels.ResidentNativeAttentionRoleReplay:DeepSeekV4CUDAKernels.CountedPrefillSplitOutputReplay:DeepSeekV4CUDAKernels.CountedPrefillSplitOutputModelRawRingReplay:DeepSeekV4CUDAKernels.CountedPrefillSplitIngressReplay:DeepSeekV4CapturedStages.HopperIngressQuotesOriginalPrefillDeclaration:DeepSeekV4CUDAKernels.CountedHopperTPFP32QueryIngressReplay:DeepSeekV4CUDAKernels.CountedHopperTPFP16QueryIngressReplay:PreparedNativeSources/CountedHopperPackedQueryIngress.*
         LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;KVCache;ByteExact;Regression"
         ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
         MPI_PROCS 1 NO_MODELS TIMEOUT 120)
@@ -1236,6 +1236,38 @@ if(HAVE_CUDA)
         ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
         MPI_PROCS 1 NO_MODELS TIMEOUT 120)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4DSparkDraftLatencyReplay)
+    # Every card of a split NextN drafter projects only its token ranges; the proposal keeps the bits of the whole head.
+    add_v2_test(V2_Integration_CUDA_DeepSeekV4NextNSplitProposalReplay
+        COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
+            --gtest_filter=DeepSeekV4CUDAKernels.NextNSplitProposalReplay
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;MTP;Replay;ByteExact"
+        ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+        MPI_PROCS 1 NO_MODELS TIMEOUT 120)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4NextNSplitProposalReplay)
+    # One launch makes the trunk of a NextN step from its token and residuals; every value equals a CPU computation of the eight-bit joint projection.
+    add_v2_test(V2_Integration_CUDA_DeepSeekV4NextNStepEntryReplay
+        COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
+            --gtest_filter=DeepSeekV4CUDAKernels.NextNStepEntryReplay
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;MTP;Replay;ByteExact"
+        ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+        MPI_PROCS 1 NO_MODELS TIMEOUT 120)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4NextNStepEntryReplay)
+    # One launch behind the last sum of a split drafter keeps the streams of the three separate kernels and their head rows within rounding.
+    add_v2_test(V2_Integration_CUDA_DeepSeekV4DraftExitReplay
+        COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
+            --gtest_filter=DeepSeekV4CUDAKernels.DraftExitReplay
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;MTP;Replay"
+        ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+        MPI_PROCS 1 NO_MODELS TIMEOUT 120)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4DraftExitReplay)
+    # Every card of a split DSpark drafter projects and biases only its columns; proposals and confidences keep the bits of the whole vocabulary.
+    add_v2_test(V2_Integration_CUDA_DeepSeekV4DSparkSharedVocabularyReplay
+        COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
+            --gtest_filter=DeepSeekV4CUDAKernels.DSparkSharedVocabularyReplay
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;MTP;Replay;ByteExact"
+        ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+        MPI_PROCS 1 NO_MODELS TIMEOUT 120)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4DSparkSharedVocabularyReplay)
     # Focused M=256/768 replay of the M-invariant fixed-order head-mix
     # projection (saved real row 12977 + output_hc_fn.weight). Registered by
     # exact case, not merely via its containing binary, because it guards the
@@ -2742,6 +2774,13 @@ add_v2_routed_expert_policy_unit(
     v2_unit_moe_overlay_epoch_lease_lifecycle
     V2_Unit_MoEOverlayEpochLeaseLifecycle
     unit/execution/moe/Test__MoEOverlayEpochLeaseLifecycle.cpp
+)
+add_v2_test(V2_Integration_MoEOverlayCompletePrefixHitLeaseLifecycle
+    COMMAND $<TARGET_FILE:v2_unit_moe_overlay_epoch_lease_lifecycle>
+        --gtest_filter=MoEOverlayEpochLeaseLifecycle.CompletePrefixHitBeginsTheInternalParentAtIdle
+    LABELS "V2;Integration;ProductionTestPreflight;CPU;DeviceFree;ExpertOverlay;PrefixCache;Lifecycle;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1"
 )
 add_v2_test(V2_Integration_MoEPipelineHostedFollowerEpochLeaseReplay
     COMMAND $<TARGET_FILE:v2_unit_moe_overlay_epoch_lease_lifecycle>
@@ -11238,13 +11277,13 @@ if(HAVE_CUDA)
     target_link_libraries(v2_test_cuda_deepseek4_dspark_counted_context PRIVATE llaminar2_core CUDA::cudart GTest::gtest_main)
     add_v2_test(V2_Integration_CUDA_DeepSeekV4DSparkCountedContextProjectionContract
         COMMAND $<TARGET_FILE:v2_test_cuda_deepseek4_dspark_counted_context>
-            --gtest_filter=CUDADeepSeekV4DSparkCountedSuffixContract.PitchedQ8ProjectionsMatchFixedOriginal:CUDADeepSeekV4DSparkCountedSuffixContract.BF16ProjectionMatchesHostChainsForEveryLiveCount
+            --gtest_filter=CUDADeepSeekV4DSparkCountedSuffixContract.PitchedQ8ProjectionsMatchFixedOriginal:CUDADeepSeekV4DSparkCountedSuffixContract.CommonElementsForkWithoutChangingBits:CUDADeepSeekV4DSparkCountedSuffixContract.BF16ProjectionMatchesHostChainsForEveryLiveCount
         LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;MTP;NativeQuantised;TensorCore;ByteExact;Regression"
         ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
         MPI_PROCS 1 NO_MPI NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 120)
     add_v2_test(V2_Integration_CUDA_DeepSeekV4DSparkCountedContextPublicationContract
         COMMAND $<TARGET_FILE:v2_test_cuda_deepseek4_dspark_counted_context>
-            --gtest_filter=CUDADeepSeekV4DSparkCountedSuffixContract.FusedContextPublicationMatchesOriginalNormAndRingBytes:CUDADeepSeekV4DSparkCountedSuffixContract.FinalizedKVPlanePreservesPackedRingAndGuards
+            --gtest_filter=CUDADeepSeekV4DSparkCountedSuffixContract.FusedContextPublicationMatchesOriginalNormAndRingBytes:CUDADeepSeekV4DSparkCountedSuffixContract.JoinedLayersMatchSeparateLaunches:CUDADeepSeekV4DSparkCountedSuffixContract.FinalizedKVPlanePreservesPackedRingAndGuards
         LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;MTP;KVCache;ByteExact;Regression"
         ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
         MPI_PROCS 1 NO_MPI NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 120)
@@ -11585,7 +11624,7 @@ if(HAVE_CUDA)
 endif()
 
 set(LLAMINAR_DSV4_REAL_DSPARK_DIRECTORY "" CACHE PATH
-    "Directory with real-sources.json for the Vision-Exp target with its embedded DSpark drafter")
+    "Directory with real-sources.json for the Vision-Exp target with its embedded DSpark drafter; \"vision_fits\": false there expects a refusal of pictures, \"automatic_depth\": true a drafter that turns on by itself on two cards")
 set(LLAMINAR_DSV4_REAL_NEXTN_DIRECTORY "" CACHE PATH
     "Directory with real-sources.json for the V4-Flash target with its embedded NextN drafter")
 add_executable(v2_test_deepseek4_real_drafter_cpu
@@ -11603,6 +11642,20 @@ function(add_dsv4_drafter_test name environment)
     add_v2_test(${name} ENVIRONMENT "${environment};LLAMINAR_DSV4_DRAFTER_CONTROL=compare:${_file}" ${ARGN})
     set_property(TEST ${name}_Control APPEND PROPERTY FIXTURES_SETUP ${name})
     set_property(TEST ${name} APPEND PROPERTY FIXTURES_REQUIRED ${name})
+endfunction()
+# The public commands against ordinary decoding on two cards: `serve` complete and streamed, with pictures, and `oneshot` with `plan`.
+# One more argument: --automatic-depth, if a cost was measured for this drafter on these cards, so that it turns on without an option.
+function(add_dsv4_public_command_tests name target mmproj gpu_experts timeout)
+    set(_script ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/integration/models/deepseek4/run_speculative_serve.py $<TARGET_FILE:llaminar2> ${target} ${ARGN})
+    set(_common LABELS "V2;Integration;CUDA;MultiGPU;DeepSeekV4;MTP;Streaming;Regression"
+        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+        MPI_PROCS 1 NO_MPI NO_MODELS CUDA_DEVICES 2 RESOURCE_LOCK cuda_gpu_0 cuda_gpu_1 TIMEOUT ${timeout})
+    add_v2_test(${name}_cuda_tp2_Serve COMMAND ${_script} --placement cuda_tp2 ${_common})
+    add_v2_test(${name}_cuda_tp2_Commands COMMAND ${_script} --placement cuda_tp2 --commands ${_common})
+    add_v2_test(${name}_cuda_tp2_cpu2_Serve COMMAND ${_script} --placement cuda_tp2_cpu2 --gpu-experts ${gpu_experts} ${_common})
+    if(mmproj)
+        add_v2_test(${name}_cuda_tp2_ServeImages COMMAND ${_script} --placement cuda_tp2 --mmproj ${mmproj} ${_common})
+    endif()
 endfunction()
 # The same public checks as on published weights, in seconds: tiny targets with a packed drafter that follows them.
 if(LLAMINAR_DSV4_DRAFTER_FIXTURE_DIRECTORY)
@@ -11644,6 +11697,12 @@ if(LLAMINAR_DSV4_DRAFTER_FIXTURE_DIRECTORY)
                 MPI_PROCS ${_ranks} ${_run} NO_MODELS TIMEOUT 300)
         endforeach()
     endforeach()
+    if(HAVE_CUDA)
+        set(_public ${LLAMINAR_DSV4_DRAFTER_FIXTURE_DIRECTORY}/public)
+        add_dsv4_public_command_tests(V2_Integration_CUDA_DeepSeekV4TinyPublic_dspark ${_public}/dspark/target.gguf
+            ${LLAMINAR_DSV4_DRAFTER_FIXTURE_DIRECTORY}/mmproj.gguf 8 900)
+        add_dsv4_public_command_tests(V2_Integration_CUDA_DeepSeekV4TinyPublic_nextn ${_public}/nextn/target.gguf "" 8 900)
+    endif()
 endif()
 if(LLAMINAR_DSV4_REAL_DSPARK_DIRECTORY OR LLAMINAR_DSV4_REAL_NEXTN_DIRECTORY)
     # Metadata only: recorded cards, no device and no weight payload.
@@ -11689,6 +11748,25 @@ if(LLAMINAR_DSV4_REAL_DSPARK_DIRECTORY OR LLAMINAR_DSV4_REAL_NEXTN_DIRECTORY)
     endforeach()
     # The same public checks on GPUs. A placement that ModelCapabilities.h does not admit yet fails here, by design.
     if(HAVE_CUDA)
+        foreach(_method IN ITEMS DSPARK NEXTN)
+            set(_sources "${LLAMINAR_DSV4_REAL_${_method}_DIRECTORY}/real-sources.json")
+            if(LLAMINAR_DSV4_REAL_${_method}_DIRECTORY AND EXISTS "${_sources}")
+                file(READ "${_sources}" _json)
+                string(JSON _target GET "${_json}" target)
+                string(JSON _mmproj ERROR_VARIABLE _no_mmproj GET "${_json}" mmproj)
+                string(JSON _fits ERROR_VARIABLE _no_fits GET "${_json}" vision_fits)
+                if(_no_mmproj OR (NOT _no_fits AND NOT _fits))
+                    set(_mmproj "")
+                endif()
+                string(JSON _automatic ERROR_VARIABLE _no_automatic GET "${_json}" automatic_depth)
+                set(_depth "")
+                if(NOT _no_automatic AND _automatic)
+                    set(_depth --automatic-depth)
+                endif()
+                cmake_path(ABSOLUTE_PATH _target BASE_DIRECTORY "${LLAMINAR_DSV4_REAL_${_method}_DIRECTORY}" NORMALIZE)
+                add_dsv4_public_command_tests(V2_Integration_CUDA_DeepSeekV4RealPublic_${_method} "${_target}" "${_mmproj}" 192 7200 ${_depth})
+            endif()
+        endforeach()
         foreach(case IN ITEMS DSPARK_Text DSPARK_Vision NEXTN_Text)
             string(REPLACE "_" ";" _case ${case})
             list(GET _case 0 _method)
@@ -35794,6 +35872,7 @@ set(V2_PRODUCTION_TEST_PREFLIGHT_TESTS
     V2_Integration_OriginalRankAsyncFailureTeardownReplay_MPI
     V2_Integration_MoEOverlayHostDispatchEpochLease_MPI
     V2_Integration_MoEPipelineHostedFollowerEpochLeaseReplay
+    V2_Integration_MoEOverlayCompletePrefixHitLeaseLifecycle
     V2_Integration_MoEOverlayRankBatchForkJoin_MPI
     V2_Integration_MoEOverlayRankBatchLocalWork
     V2_Integration_MoEOverlayCPUForkJoinGraph
@@ -36849,6 +36928,12 @@ if(HAVE_CUDA)
         LABELS "V2;Integration;ProductionTestPreflight;CUDA;BF16;FP16;LMHead;Capture;ByteExact;Regression"
         MPI_PROCS 1 NO_MODELS TIMEOUT 120)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_HeldRowProjection_CUDA)
+    # Two to six verifier or draft rows share one read of the vocabulary matrix; each keeps the bits of the one-column kernel.
+    add_v2_test(V2_Integration_HeldRowsProjection_CUDA
+        COMMAND $<TARGET_FILE:v2_integration_moe_live_rows> --gtest_filter=HeldRowsProjection.CUDA --gtest_brief=1
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;BF16;FP16;LMHead;MTP;Capture;ByteExact;Regression"
+        MPI_PROCS 1 NO_MODELS TIMEOUT 180)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_HeldRowsProjection_CUDA)
 endif()
 
 # First-quantization router rotation keeps the expert publication in original coordinates.

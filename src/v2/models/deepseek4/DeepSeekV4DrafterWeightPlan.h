@@ -62,10 +62,11 @@ struct DrafterCUDAWeightMemory
  *        mapped file, which speculation resolution requires on CUDA.
  * @param draftModel Original distinct draft model context.
  * @param device Exact CUDA participant.
+ * @param expertsInHalves Whether the routed experts are part of the halves of a tensor-parallel participant and are priced there.
  * @return Weight-related addition to the topology PMA BOM, excluding target table borrows and graph storage.
  */
 [[nodiscard]] DrafterCUDAWeightMemory quoteDrafterCUDAWeightMemory(
-    const DeepSeekV4DrafterManifest &manifest, ModelLoader &loader, ModelContextId draftModel, DeviceId device);
+    const DeepSeekV4DrafterManifest &manifest, ModelLoader &loader, ModelContextId draftModel, DeviceId device, bool expertsInHalves = false);
 
 /** @brief Owner of the whole embedding and output head that a drafter borrows from its target. */
 enum class DrafterVocabularyTables

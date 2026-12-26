@@ -42,6 +42,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <numeric>
@@ -49,6 +50,7 @@
 #include <limits>
 #include <optional>
 #include <random>
+#include <stdexcept>
 #include <tuple>
 #include <vector>
 
@@ -64,6 +66,9 @@
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4CountedPreAttention.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4FusedWo.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillGridControl.h"
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4DraftExit.h"
+#include "kernels/cuda/deepseek4/CUDANextNSplitProposal.h"
+#include "kernels/cuda/deepseek4/CUDANextNStepEntry.h"
 #include "loaders/DeepSeekV4ProjectionFP8Source.h"
 #include "collective/LocalTPContext.h"
 #include "collective/RankOrderedPeerPushOptIn.h"
@@ -112,6 +117,32 @@ template <typename T> struct DeviceBuffer
     DeviceBuffer(const DeviceBuffer &) = delete;
     DeviceBuffer &operator=(const DeviceBuffer &) = delete;
 };
+
+/**
+ * @brief Mean time of a launch in microseconds, with a warm and with a cold L2.
+ *
+ * Repeating one launch keeps the weights in the L2 that all rows share. In a model, the other layers have replaced them. For the cold time, a fill that is larger
+ * than the L2 goes before every launch, and the time of the fills alone is subtracted.
+ */
+template <class Launch>
+std::array<double, 2> warmAndColdMicroseconds(cudaStream_t stream, const Launch &launch)
+{
+    constexpr int repeats = 200;
+    DeviceBuffer<std::uint8_t> flush(std::size_t{128} << 20);
+    const auto mean = [&](bool fill, bool run) {
+        if (cudaStreamSynchronize(stream) != cudaSuccess) throw std::runtime_error("the stream failed before the timing");
+        const auto begin = std::chrono::steady_clock::now();
+        for (int i = 0; i < repeats; ++i)
+        {
+            if (fill && cudaMemsetAsync(flush.data, i & 255, flush.count, stream) != cudaSuccess) throw std::runtime_error("the L2 flush failed");
+            if (run && !launch()) throw std::runtime_error("a timed launch failed");
+        }
+        if (cudaStreamSynchronize(stream) != cudaSuccess) throw std::runtime_error("a timed launch failed on the device");
+        return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - begin).count() / repeats;
+    };
+    const double warm = mean(false, true), both = mean(true, true), fills = mean(true, false);
+    return {warm, both - fills};
+}
 
 class DeepSeekV4CUDAKernels : public ::testing::Test
 {

@@ -1012,7 +1012,8 @@ namespace llaminar2
             }
             if (speculation_required)
                 if (auto reason = ResolvedRankOrchestration::speculationUnsupported(proposal.config, model,
-                        static_cast<int>(proposal.membership.discoveryRanks().size())))
+                        static_cast<int>(proposal.membership.discoveryRanks().size()),
+                        inventory.ranks.at(proposal.membership.discoveryRanks().front())))
                 {
                     rejected_speculation = std::move(reason);
                     return;

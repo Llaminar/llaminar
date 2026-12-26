@@ -5,6 +5,7 @@
  * check the division of the grid for every size, not only for the cards of the development host.
  */
 #include "kernels/deepseek4/DeepSeekV4DecodeFlow.h"
+#include "kernels/deepseek4/DeepSeekV4RowsFlow.h"
 #include <algorithm>
 #include <gtest/gtest.h>
 #include <utility>
@@ -251,6 +252,144 @@ TEST(DeepSeekV4DecodeFlow, LaunchTagsSurviveTheWrap)
             previous = tag;
             finished = finishedAfter(tag);
         }
+    }
+}
+
+/** @test Holders of a panel wait for the rounded inputs of every row. A row without a producer would stop the grid, and two producers would write the same bytes. */
+TEST(DeepSeekV4DecodeFlow, EveryRowOfTheOutputProjectionHasOneProducer)
+{
+    using Rows = PreAttentionRowsSchedule;
+    for (unsigned multiprocessors = 1; multiprocessors <= 200u; ++multiprocessors)
+        for (const unsigned indexHeads : {0u, 64u})
+        {
+            const auto s = PreAttentionSchedule::of(kResidents * multiprocessors, indexHeads);
+            if (!s.admits(32u)) continue;
+            std::vector<unsigned> producers(32u * Rows::kMaxRows, 0u);
+            for (unsigned b = 0; b < s.grid; ++b)
+            {
+                const auto own = s.outputColumns(b);
+                if (!own.count) continue;
+                ASSERT_EQ(own.first / 128u, (own.first + own.count - 1u) / 128u) << "a panel has one row of weight factors";
+                if (const unsigned r = Rows::outputProducer(s, b); r < Rows::kMaxRows) ++producers[own.first / 128u * Rows::kMaxRows + r];
+            }
+            EXPECT_TRUE(std::all_of(producers.begin(), producers.end(), [](unsigned n) { return n == 1u; })) << s.grid << " blocks, " << indexHeads << " index heads";
+        }
+    // The other matrices have whole groups of holders.
+    EXPECT_EQ(PreAttentionSchedule::kQueryAPanels, Rows::kHolders * (PreAttentionRowInputs::kRawKV - PreAttentionRowInputs::kQueryA));
+    EXPECT_EQ(PreAttentionSchedule::kRawPanels, Rows::kHolders * (PreAttentionRowInputs::kOutputA - PreAttentionRowInputs::kRawKV));
+    EXPECT_EQ(PreAttentionSchedule::kOutputBlocks, Rows::kHolders * (PreAttentionRowInputs::kOutputB - PreAttentionRowInputs::kOutputA));
+    EXPECT_EQ(PreAttentionRowInputs::kBlocks - PreAttentionRowInputs::kOutputB, 32u);
+}
+
+/**
+ * @test The grid for several rows leaves no key, value or merge task without a block, whichever blocks are busy with the compressor states.
+ *
+ * The same holds for the shares of the compressor states. Busy blocks are no workers, but they still own merges. A kernel that skipped both waited for these merges until it trapped.
+ */
+TEST(DeepSeekV4DecodeFlow, AttentionOfSeveralRowsHasOneOwnerPerTask)
+{
+    using Rows = PreAttentionRowsSchedule;
+    constexpr unsigned halves = 64u;
+    unsigned grids = 0u;
+    for (unsigned grid = PreAttentionSchedule::kMinimumGrid; grid <= 3u * 200u; ++grid)
+        for (const unsigned indexHeads : {0u, 64u})
+        {
+            const auto s = PreAttentionSchedule::of(grid, indexHeads);
+            if (!s.admits(halves / 2u)) continue;
+            ++grids;
+            for (const auto &[states, scoring] : {std::pair{false, false}, std::pair{true, false}, std::pair{true, true}})
+            {
+                if (indexHeads ? !states : scoring) continue; // A shortlist has states, and only a shortlist is scored.
+                SCOPED_TRACE(::testing::Message() << grid << " blocks, " << indexHeads << " index heads, states " << states << ", scoring " << scoring);
+                const auto busy = Rows::busyBlocks(s, states, scoring);
+                const auto projecting = Rows::stateBlocks(s, scoring);
+                std::vector<unsigned> workers(Rows::workers(s, busy), 0u), units(projecting.count, 0u), merges(halves * Rows::kMaxRows, 0u);
+                unsigned mergesOfBusyBlocks = 0u;
+                // Panels of query B and the index query. A forward without scores computes query B in one round if the grid is large enough, and no index query.
+                std::vector<unsigned> panels(s.panels(), 0u);
+                const unsigned lent = Rows::lentBlocks(s, scoring);
+                ASSERT_LT(1u + lent + Rows::kMaxRows, s.early); // The raw rows follow the lent blocks.
+                for (unsigned b = 0; b < grid; ++b)
+                    for (unsigned turn = 0, n = Rows::queryPanel(s, scoring, b, Rows::kNone); n != Rows::kNone; n = Rows::queryPanel(s, scoring, b, n), ++turn)
+                    {
+                        ASSERT_LT(n, panels.size()) << "block " << b;
+                        ++panels[n];
+                        if (b - 1u < lent) EXPECT_EQ(b - projecting.first < projecting.count, false) << "block " << b;
+                        if (grid >= 396u && !scoring && n < PreAttentionSchedule::kQueryPanels) EXPECT_EQ(turn, 0u) << "panel " << n;
+                    }
+                for (unsigned n = 0; n < panels.size(); ++n)
+                    EXPECT_EQ(panels[n], n < PreAttentionSchedule::kQueryPanels || scoring ? 1u : 0u) << "panel " << n;
+                for (unsigned b = 0; b < grid; ++b)
+                {
+                    const bool takesNone = b - busy.first < busy.count || b - s.firstJob() < Rows::kReservedJobs;
+                    const unsigned n = Rows::worker(s, busy, b), unit = Rows::stateUnit(s, scoring, b);
+                    ASSERT_EQ(unit != Rows::kNone, b - projecting.first < projecting.count) << "block " << b;
+                    if (unit != Rows::kNone)
+                    {
+                        ASSERT_LT(unit, units.size()) << "block " << b;
+                        ++units[unit];
+                    }
+                    ASSERT_EQ(n == Rows::kNone, takesNone) << "block " << b;
+                    if (!takesNone)
+                    {
+                        ASSERT_LT(n, workers.size()) << "block " << b;
+                        ++workers[n];
+                    }
+                    if (b >= s.attention) continue;
+                    for (unsigned row = 0; row < Rows::kMaxRows; ++row)
+                        if (const unsigned task = Rows::mergeTask(s, b, row, halves); task < halves)
+                        {
+                            ++merges[row * halves + task];
+                            mergesOfBusyBlocks += b - busy.first < busy.count;
+                        }
+                }
+                EXPECT_TRUE(std::all_of(units.begin(), units.end(), [](unsigned n) { return n == 1u; }));
+                EXPECT_TRUE(std::all_of(workers.begin(), workers.end(), [](unsigned n) { return n == 1u; }));
+                EXPECT_TRUE(std::all_of(merges.begin(), merges.end(), [](unsigned n) { return n == 1u; }));
+                EXPECT_EQ(mergesOfBusyBlocks != 0u, states && !scoring);
+                // One block per row writes the raw ring behind its low-rank panel. On the grid of an H100 none of them has output columns to compute.
+                std::vector<unsigned> rings(Rows::kMaxRows, 0u);
+                for (unsigned b = 0; b < grid; ++b)
+                    if (const unsigned row = Rows::ringRow(s, b); row < Rows::kMaxRows)
+                    {
+                        ++rings[row];
+                        EXPECT_GE(b, s.attention);
+                        if (grid >= 396u) EXPECT_EQ(s.outputColumns(b).count, 0u) << "block " << b;
+                    }
+                EXPECT_TRUE(std::all_of(rings.begin(), rings.end(), [](unsigned n) { return n == 1u; }));
+                // Further such blocks commit the state of the index if sharesLateIndex(): one the entries, one per row the carried state.
+                std::vector<unsigned> late(1u + Rows::kMaxRows, 0u);
+                for (unsigned b = 0; b < grid; ++b)
+                    if (const unsigned job = Rows::lateIndexJob(s, b); job < late.size())
+                    {
+                        ++late[job];
+                        EXPECT_GE(b, s.attention);
+                        EXPECT_GE(Rows::ringRow(s, b), Rows::kMaxRows);
+                        if (grid >= 396u) EXPECT_EQ(s.outputColumns(b).count, 0u) << "block " << b;
+                    }
+                EXPECT_TRUE(std::all_of(late.begin(), late.end(), [](unsigned n) { return n == 1u; }));
+            }
+        }
+    EXPECT_GT(grids, 0u);
+}
+
+/** @test The jobs of routed Down name every sixteen columns of every row once, and later jobs never belong to an earlier row: a block waits for later half tiles only. */
+TEST(DeepSeekV4DecodeFlow, DownJobsCoverEveryColumnInTheOrderOfTheRows)
+{
+    using Rows = PostAttentionRowsSchedule;
+    for (unsigned rows = 1; rows <= Rows::kMaxRows; ++rows)
+    {
+        std::vector<unsigned> columns(rows * 4096u, 0u);
+        for (unsigned job = 0, last = 0; job < rows * Rows::kDownJobsPerRow; ++job)
+        {
+            const unsigned row = Rows::downRow(job), first = Rows::downColumn(job);
+            ASSERT_LT(row, rows);
+            ASSERT_LE(first + 16u, 4096u);
+            EXPECT_GE(row, last);
+            last = row;
+            for (unsigned c = 0; c < 16u; ++c) ++columns[row * 4096u + first + c];
+        }
+        EXPECT_TRUE(std::all_of(columns.begin(), columns.end(), [](unsigned n) { return n == 1u; })) << rows << " rows";
     }
 }
 

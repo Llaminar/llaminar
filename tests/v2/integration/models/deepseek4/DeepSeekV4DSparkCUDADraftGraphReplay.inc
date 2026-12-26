@@ -21,7 +21,7 @@ void replayWholeCUDADraft(DeviceGraphOrchestrator &original, BufferArena &arena,
     ASSERT_TRUE(ctx);
     DeviceWorkspaceManager workspace(d, plan.totalPhysicalBytes(), memory);
     ASSERT_TRUE(workspace.allocateSerialFamily(plan));
-    auto graph = DSparkCUDADraftGraph::buildGreedy(draft, *freeze, arena, *cache);
+    auto graph = DSparkCUDADraftGraph::buildGreedy(draft, *freeze, arena, *cache, m.blockSize());
     ASSERT_EQ(graph.getExecutionOrder().size(), 5u + 3u*m.stages());
     for (auto *stage : graph.getExecutionStages())
         if (auto *consumer = dynamic_cast<IWorkspaceConsumer *>(stage)) consumer->bindWorkspace(&workspace);

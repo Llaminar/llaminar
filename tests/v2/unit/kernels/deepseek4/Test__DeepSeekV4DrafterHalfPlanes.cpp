@@ -117,13 +117,55 @@ TEST(DeepSeekV4DrafterHalfPlanes, QuoteChargesEveryStageAndTheLargestScratch)
         largest = std::max(largest, L::plane(which).bytes());
         scratch = std::max(scratch, drafterHalfScratchWords(which) * sizeof(std::uint16_t));
     }
-    const auto one = quoteDrafterHalves(1u, DeviceId::cuda(0)), three = quoteDrafterHalves(3u, DeviceId::cuda(1));
+    // Half of 256 experts with three matrices of 4096 x 2048 weights in FP4 with one exponent byte per 32: 1.7 GB a stage, not 3.4.
+    constexpr int experts = 256;
+    payload += std::size_t(experts) * 3u * 4096u * 1024u / 32u * 17u;
+    const auto one = quoteDrafterHalves(1u, experts, DeviceId::cuda(0)), three = quoteDrafterHalves(3u, experts, DeviceId::cuda(1));
     EXPECT_GE(one.retainedBytes, payload);
     EXPECT_GE(three.retainedBytes, 3u * payload);
-    EXPECT_LE(three.retainedBytes, 3u * payload + 3u * L::kPlanes * 4096u); // Nothing but alignment beside the payload.
+    EXPECT_LE(three.retainedBytes, 3u * payload + 3u * (L::kPlanes + 2u * kDrafterExpertMatrices) * 4096u); // Nothing but alignment beside the payload.
     EXPECT_GE(one.staging.staging_slot_bytes, largest); // An operand is packed into one slot.
     EXPECT_EQ(one.hostStagingBytes, one.staging.host_staging_bytes + scratch);
     EXPECT_EQ(three.hostStagingBytes, one.hostStagingBytes); // Stages are packed one after the other.
+}
+
+/** @test Any split of the upload yields the same bytes, and the two participants together have every byte of the source once. */
+TEST(DeepSeekV4DrafterHalfPlanes, ExpertHalvesJoinToTheWholeTensorInEveryUploadSize)
+{
+    constexpr std::size_t rows = 6, columns = 4, experts = 3, block = 17; // Small matrices in the layout of the file: [expert][row][block].
+    std::vector<std::byte> whole(experts * rows * columns * block);
+    for (std::size_t i = 0; i < whole.size(); ++i) whole[i] = static_cast<std::byte>((i * 131u + i / 251u) & 255u);
+    for (const bool byRows : {true, false})
+    {
+        const std::size_t run = byRows ? rows / 2 * columns * block : columns / 2 * block;
+        std::vector<std::byte> joined(whole.size());
+        for (unsigned half = 0; half < 2u; ++half)
+        {
+            std::vector<std::byte> once(whole.size() / 2);
+            copyDrafterExpertHalves(whole, run, half, 0, once);
+            for (std::size_t expert = 0, at = 0; expert < experts; ++expert)
+                for (std::size_t row = byRows ? half * rows / 2 : 0; row < (byRows ? (half + 1) * rows / 2 : rows); ++row)
+                    for (std::size_t b = byRows ? 0 : half * columns / 2; b < (byRows ? columns : (half + 1) * columns / 2); ++b)
+                        for (std::size_t i = 0; i < block; ++i, ++at)
+                        {
+                            const std::size_t source = ((expert * rows + row) * columns + b) * block + i;
+                            ASSERT_EQ(once[at], whole[source]) << at;
+                            joined[source] = once[at];
+                        }
+            for (const std::size_t step : {std::size_t(1), std::size_t(7), run, run + 5, once.size()})
+            {
+                std::vector<std::byte> parts(once.size());
+                for (std::size_t at = 0; at < parts.size(); at += step)
+                    copyDrafterExpertHalves(whole, run, half, at, std::span(parts).subspan(at, std::min(step, parts.size() - at)));
+                EXPECT_EQ(parts, once) << step;
+            }
+        }
+        EXPECT_EQ(joined, whole);
+    }
+    std::vector<std::byte> out(2);
+    EXPECT_THROW(copyDrafterExpertHalves(whole, block, 2u, 0, out), std::invalid_argument);
+    EXPECT_THROW(copyDrafterExpertHalves(whole, block, 0u, whole.size() / 2 - 1, out), std::invalid_argument);
+    EXPECT_THROW(copyDrafterExpertHalves(std::span(whole).first(block * 3), block, 0u, 0, out), std::invalid_argument);
 }
 
 TEST(DeepSeekV4DrafterHalfPlanes, OneOperandNeedsItsExactScratch)

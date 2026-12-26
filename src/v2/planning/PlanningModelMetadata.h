@@ -106,6 +106,7 @@ namespace llaminar2
         std::uint32_t proposalLimit;///< Largest proposals per transaction.
         std::uint32_t window, contextLimit;
         std::uint32_t cudaContext;  ///< 1 if the CUDA append takes every context projection, which must be Q8_0 or BF16; else 0.
+        std::uint32_t cudaHalves;   ///< 1 if two CUDA participants can share every draft layer; else 0 and each runs the whole drafter.
         std::string artifactIdentity; ///< Digest of the sealed ordered target/draft filesystem revision, not a byte-content hash.
         /** @return Whether this descriptor has representable native geometry and a valid ordered source stamp. */
         [[nodiscard]] bool validForTarget(int targetContext) const noexcept;

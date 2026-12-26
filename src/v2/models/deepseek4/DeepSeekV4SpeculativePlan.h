@@ -11,6 +11,7 @@
 
 #include "execution/config/MTPDepthPolicyTypes.h"
 #include "loaders/DrafterDirectory.h"
+#include "models/deepseek4/DeepSeekV4SpeculativePrice.h"
 
 #include <stdexcept>
 
@@ -40,6 +41,7 @@ public:
         int proposals = 0;     ///< Fixed depth, or the cap of the adaptive policy.
         int retained = 0;      ///< Largest retained verifier alternative, at least `proposals`.
         SpeculativeDepthPolicy depth = SpeculativeDepthPolicy::Fixed;
+        SpeculativeCostCurve costs = SpeculativeCostCurve::None; ///< Required by the adaptive policy.
         MTPVerifyMode verification = MTPVerifyMode::SpeculativeSampling;
     };
 
@@ -55,6 +57,8 @@ public:
             throw std::invalid_argument("DeepSeek-V4 speculation: draft tokens, retained capacity, context or sampling law "
                 "are outside the " + std::string(drafterMethodName(r.method)) + " drafter's contract (at most " +
                 std::to_string(r.proposalLimit) + " draft tokens)");
+        if (r.depth == SpeculativeDepthPolicy::ConfidenceCost && !hasSpeculativeTransactionPrice(r.method, r.costs))
+            throw std::invalid_argument("DeepSeek-V4 speculation: adaptive depth requires the measured cost curve of its placement");
         return SpeculativePlan(r);
     }
 
@@ -68,6 +72,8 @@ public:
     [[nodiscard]] int comparisons() const noexcept { return r_.proposals; }
     /** @return Rule that selects the verified proposals of each transaction. */
     [[nodiscard]] SpeculativeDepthPolicy depthPolicy() const noexcept { return r_.depth; }
+    /** @return Measured costs behind the adaptive policy. */
+    [[nodiscard]] SpeculativeCostCurve costCurve() const noexcept { return r_.costs; }
     /** @return Largest positive target leaf, including its initial condition. */
     [[nodiscard]] int retainedRows() const noexcept { return r_.retained + 1; }
     /** @return Target verification capability independent of the draft sampling law. */

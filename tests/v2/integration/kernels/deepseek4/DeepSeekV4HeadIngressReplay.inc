@@ -11,7 +11,7 @@ TEST_F(DeepSeekV4CUDAKernels, HeadIngressReplay)
 {
     for (auto role : {HeadReplay::Original, HeadReplay::MappedRoot, HeadReplay::MappedReceiver})
         replayHeadIngress(role);
-    // The width of the model: a fixed decode row takes the form for 32 workers.
+    // The width of the model: a fixed decode row and the fixed rows of a grouped forward take the form for 32 workers per row.
     replayHeadIngress(HeadReplay::Original, 4096);
     // The other half of the FFN arrives as packets, in the form for 32 workers and in the general program.
     replayHeadIngress(HeadReplay::InlineSum, 4096);
@@ -78,8 +78,8 @@ void DeepSeekV4CUDAKernels::replayHeadIngress(HeadReplay transport, int width)
     DeviceBuffer<unsigned long long> traffic(2);
     DeviceBuffer<ll::MoENodeLocalDensePublicationControl> control(1);
     DeviceBuffer<ll::MoENodeLocalDensePublicationPeer> peer(1);
-    enum class Mode { Decode, Tail, Compact, All };
-    for (const auto mode : {Mode::Decode, Mode::Tail, Mode::Compact, Mode::All})
+    enum class Mode { Decode, Rows, Tail, Compact, All };
+    for (const auto mode : {Mode::Decode, Mode::Rows, Mode::Tail, Mode::Compact, Mode::All})
     for (bool mapped : {false, true})
     {
         if (inlineRoute && !mapped) continue;
@@ -98,17 +98,20 @@ void DeepSeekV4CUDAKernels::replayHeadIngress(HeadReplay transport, int width)
         }
         SCOPED_TRACE(static_cast<int>(mode));
         SCOPED_TRACE(mapped);
-        const bool fixed = mode == Mode::Decode, compact = mode == Mode::Compact;
-        const int cap = fixed || mode == Mode::Tail ? 1 : capacity;
+        const bool grouped = mode == Mode::Rows, fixed = mode == Mode::Decode || grouped, compact = mode == Mode::Compact;
+        const int cap = grouped ? 6 : fixed || mode == Mode::Tail ? 1 : capacity;
+        const bool taped = grouped && mapped; // The capture for DSpark, in the second of two layers.
+        DeviceBuffer<float> tape(std::size_t(cap) * 2u * width);
         const RowExtent extent{cap, fixed ? nullptr : live.data};
         backend::HeadIngressBinding binding{
-            .rows = fixed ? llaminar2::DeviceRowRange::fullyActive(1) : llaminar2::DeviceRowRange::deviceCounted(cap, live.data),
+            .rows = fixed ? llaminar2::DeviceRowRange::fullyActive(cap) : llaminar2::DeviceRowRange::deviceCounted(cap, live.data),
             .prior = {{extent, copies, width, mapped ? shared.data : combined.data, post.data, comb.data, trunk.data,
                 trunk.data}, mapped ? routes.data : nullptr},
             .mixer = {Projection{Projection::Encoding::FP32, shifted ? moved.data + 1 : matrix.data, copies, stride}, mixes.data, copies},
             .read = {.extent = compact ? RowExtent{1, nullptr} : extent, .hc = copies, .hidden = width, .head = true,
                 .trunk = trunk.data, .mixes = mixes.data, .scale = scale.data, .base = base.data, .gain = gain.data,
                 .output = output.data}, .selectedLength = compact ? length.data : nullptr};
+        if (taped) binding.tape = backend::DSparkHCTape{.bank = {tape.data, tape.count}, .retainedRows = cap, .layers = 2, .ordinal = 1};
         if (packets)
         {
             binding.prior.write.block = shared.data;
@@ -174,7 +177,7 @@ void DeepSeekV4CUDAKernels::replayHeadIngress(HeadReplay transport, int width)
         ASSERT_EQ(graph.loweredLiveLaunchSiteCount(), fixed ? 0u : 1u);
         ASSERT_EQ(graph.computeNodeCount(), fixed ? 1u : 2u);
         std::uint64_t epoch = 0;
-        for (int rows : {cap, 1, fixed ? 1 : 0, std::min(cap, 3), cap})
+        for (int rows : grouped ? std::vector<int>{cap, cap} : std::vector<int>{cap, 1, fixed ? 1 : 0, std::min(cap, 3), cap})
         {
             SCOPED_TRACE(rows);
             stage(live, std::vector<int>{rows});
@@ -241,10 +244,23 @@ void DeepSeekV4CUDAKernels::replayHeadIngress(HeadReplay transport, int width)
 #endif
                 epoch += rows != 0;
             }
+            if (taped) stage(tape, std::vector<float>(tape.count, poison));
             if (packets) other->deliver({contributions.begin(), contributions.begin() + width});
             ASSERT_TRUE(graph.launch());
             if (packets) ASSERT_TRUE(other->retired());
             const auto actual = snapshot();
+            if (taped)
+            {
+                std::vector<float> means(tape.count, poison);
+                for (int r = 0; r < cap; ++r)
+                    for (int c = 0; c < width; ++c)
+                    {
+                        const float *const y = expected.data() + std::size_t(r) * stride + c;
+                        means[(std::size_t(r) * 2u + 1u) * width + c] = (((y[0] + y[width]) + y[2 * width]) + y[3 * width]) / 4.f;
+                    }
+                const auto kept = download(tape);
+                ASSERT_EQ(std::memcmp(kept.data(), means.data(), means.size() * sizeof(float)), 0);
+            }
             if (inlineRoute)
             {
                 std::vector<unsigned long long> expectedBytes(2);

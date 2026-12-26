@@ -519,6 +519,8 @@ namespace llaminar2
     {
         if (!config_.lm_head_column_parallel || logits_local == nullptr)
             return false;
+        if (config_.verifier_head_column_parallel)
+            return true;
         if (useMirroredMTPHeadWeights())
             return false;
         return !useDecodeReplicatedDenseWeights();

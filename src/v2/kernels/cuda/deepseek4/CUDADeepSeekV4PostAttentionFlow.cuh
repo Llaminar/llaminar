@@ -341,31 +341,26 @@ namespace
             if (ticket && !transient) index = unsigned(issue8(&reinterpret_cast<const ::llaminar2::DeviceMoEOverlayEpochTicket *>(ticket)->selector));
             return reinterpret_cast<unsigned long long>(banks + (index & 1u));
         }
-        /** @brief Experts of a target layer: the placement bank of the request, and matrices that hold the middle columns of this participant only. */
+        /** @brief Experts of a target layer: the placement bank of the request. */
         struct PlacedExperts
         {
             static constexpr bool kPlaced = true;
-            static constexpr unsigned kPitch = 1024; ///< Middle width of the matrices, the distance of neighbouring K blocks in Gate and Up.
             __device__ __forceinline__ static unsigned long long table(const PackedDecodePostArguments &a) { return bankAddress(reinterpret_cast<const void *>(a.experts.routes.runtime)); }
         };
-        /**
-         * @brief Experts of a draft layer: a fixed table of whole matrices. Every participant computes one half of the middle width, and the sum of
-         * the participants is the result. A half of Gate and Up begins 1024 packets into every K block. A half of Down is 32 whole K blocks.
-         */
-        struct StaticHalves
+        /** @brief Experts of a draft layer: a fixed table. The matrices are cut like those of a target layer. */
+        struct StaticExpertTable
         {
             static constexpr bool kPlaced = false;
-            static constexpr unsigned kPitch = 2048;
             __device__ __forceinline__ static unsigned long long table(const PackedDecodePostArguments &a) { return reinterpret_cast<unsigned long long>(a.staticExperts); }
         };
+        constexpr unsigned kMiddlePitch = 1024; ///< Middle columns of one participant, the distance of neighbouring K blocks in Gate and Up.
         /** @brief Addresses of Gate, Up and Down of one expert, checked for this program. */
         struct ExpertPointers { Pointers matrix[3]; };
         /**
          * @brief Look one expert up. Every thread of the choosing block does this for its own expert before the scores exist, and the winners
          * send the addresses with the choice. The blocks that load the weights would otherwise make one more dependent trip to the descriptors.
          */
-        template <class Experts = PlacedExperts>
-        __device__ __forceinline__ ExpertPointers lookUp(unsigned long long bank, unsigned expert, unsigned half = 0u)
+        __device__ __forceinline__ ExpertPointers lookUp(unsigned long long bank, unsigned expert)
         {
             using Matrix = DeviceNativeQuantisedMatrixDesc;
             constexpr unsigned book = offsetof(Matrix, codebook_id), layout = offsetof(Matrix, metadata_layout), shape = offsetof(Matrix, n);
@@ -387,11 +382,10 @@ namespace
             for (unsigned m = 0; m < 3; ++m)
             {
                 const auto *const w = word[m];
-                const unsigned long long size = m == 2u ? 4096ull | (unsigned long long)(Experts::kPitch) << 32 : Experts::kPitch | 4096ull << 32; // n, k
+                const unsigned long long size = m == 2u ? 4096ull | (unsigned long long)(kMiddlePitch) << 32 : kMiddlePitch | 4096ull << 32; // n, k
                 // Admission has seen every expert of the layer. A matrix that this program cannot use stops the block that would load it.
                 const bool usable = (unsigned(w[3] >> (book % 8u * 8u)) & 255u) == kMX && !(unsigned(w[4] >> (layout % 8u * 8u)) & 255u) && w[2] == size && !((w[0] | w[1]) & 15u);
-                const unsigned long long skipped = Experts::kPlaced ? 0ull : half * (m == 2u ? 32ull * 4096ull : 1024ull); // packets of 16 bytes, one exponent each
-                p.matrix[m] = {usable ? w[0] + 16ull * skipped : 0ull, usable ? w[1] + skipped : 0ull};
+                p.matrix[m] = {usable ? w[0] : 0ull, usable ? w[1] : 0ull};
             }
             return p;
         }
@@ -427,7 +421,7 @@ namespace
             const float bias = expertBias(r);
             if (!threadIdx.x) s.bank = Experts::table(a);
             __syncthreads();
-            const ExpertPointers mine = lookUp<Experts>(s.bank, threadIdx.x & (kExperts - 1u), unsigned(a.expertHalf));
+            const ExpertPointers mine = lookUp(s.bank, threadIdx.x & (kExperts - 1u));
             float x[1];
             flow::collect(x, tag, [&](unsigned) { return memory.logit + threadIdx.x; });
             selectTeam(r, s.team, bias, x[0], [&] {
@@ -458,14 +452,36 @@ namespace
         }
 
         // ------------------------------------------------------------------------------------------ shared expert
+        /** @brief This thread's share of one row for projectHeld(): codes and factors of its weight sweeps. */
+        template <unsigned K>
+        struct HeldInput
+        {
+            static constexpr unsigned kPasses = K == 4096u ? 2u : 1u;
+            uint2 codes[kPasses];
+            float factor[kPasses];
+        };
+        /** @brief Request a row for projectHeld(). For several rows: request the next one before this one is multiplied. */
+        template <unsigned K>
+        __device__ __forceinline__ HeldInput<K> requestHeld(const unsigned char *codes, const float *scales, const unsigned char *exponents)
+        {
+            const unsigned lane = threadIdx.x % 128u, group = threadIdx.x / 128u;
+            HeldInput<K> x;
+#pragma unroll
+            for (unsigned pass = 0; pass < HeldInput<K>::kPasses; ++pass)
+            {
+                const unsigned p = K == 4096u ? (group + pass * 2u) * 8u : 0u;
+                x.codes[pass] = *reinterpret_cast<const uint2 *>(codes + p * 128u + lane * 8u);
+                x.factor[pass] = lane < 8u ? scales[p + lane] * __uint_as_float(unsigned(exponents[p + lane]) << 23u) : 0.f;
+            }
+            return x;
+        }
         /**
          * @brief shared_fp8::diagonal::project() for weights that this block already holds, one weight sweep at a time.
          * The original keeps both sweeps in registers to overlap their global reads. Held weights need no overlap, and half the
          * registers let three blocks share an SM. K = 4096: eight columns of both warpgroups; K = 1024: eight columns per warpgroup.
          */
         template <unsigned K>
-        __device__ __forceinline__ void projectHeld(shared_fp8::diagonal::Partials &s, const unsigned char *codes, const float *scales, const unsigned char (*weights)[K + kRowSkew],
-                                                    const unsigned char *exponents, float *out)
+        __device__ __forceinline__ void projectHeld(shared_fp8::diagonal::Partials &s, const HeldInput<K> &input, const unsigned char (*weights)[K + kRowSkew], float *out)
         {
             using namespace cute;
             using E = float_e4m3_t;
@@ -484,8 +500,8 @@ namespace
                 const unsigned slot = group + pass * 2u, p = K == 4096u ? slot * 8u : 0u;
                 auto b = make_tensor(make_smem_ptr(reinterpret_cast<E *>(s.bank[slot].bytes)), Layout{});
                 const unsigned col = lane / 16u, off = (lane % 16u) * 8u;
-                *reinterpret_cast<uint2 *>(&b(col, off)) = *reinterpret_cast<const uint2 *>(codes + p * 128u + lane * 8u);
-                if (lane < 8u) s.factor[rowBase + p + lane] = scales[p + lane] * __uint_as_float(unsigned(exponents[p + lane]) << 23u);
+                *reinterpret_cast<uint2 *>(&b(col, off)) = input.codes[pass];
+                if (lane < 8u) s.factor[rowBase + p + lane] = input.factor[pass];
             }
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
             asm volatile("bar.sync %0,128;" :: "r"(group + 1u) : "memory");
@@ -603,8 +619,8 @@ namespace
             __syncthreads();
         }
         /** @brief Gate or Up of 32 columns: sixteen ordered partials of eight packets, folded in this block. Lane i of warp 0 gets column i. */
-        /** @param beside Runs before batch 0..3 of the weights is requested. @tparam Pitch Packets between neighbouring K blocks. */
-        template <unsigned Pitch = 1024u, class Beside>
+        /** @param beside Runs before batch 0..3 of the weights is requested. */
+        template <class Beside>
         __device__ __forceinline__ float halfTile(const Plane &w, unsigned first, Slab::Expert &s, const Beside &beside)
         {
             const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
@@ -620,13 +636,13 @@ namespace
                     int4 packed[4];
                     unsigned exponents = 0;
                     {
-                        const unsigned at = (k + from) * Pitch + first + lane;
+                        const unsigned at = (k + from) * kMiddlePitch + first + lane;
                         unsigned exponent[4];
 #pragma unroll
                         for (unsigned j = 0; j < 4; ++j)
                         {
-                            packed[j] = load16(w.payload + at + j * Pitch);
-                            exponent[j] = load1(w.exponent + at + j * Pitch);
+                            packed[j] = load16(w.payload + at + j * kMiddlePitch);
+                            exponent[j] = load1(w.exponent + at + j * kMiddlePitch);
                         }
                         exponents = exponent[0] | exponent[1] << 8 | exponent[2] << 16 | exponent[3] << 24; // one register while the packets are used
                     }
@@ -645,11 +661,10 @@ namespace
         }
 
         // ------------------------------------------------------------------------------------------ stripes
-        /** @brief Copy this stripe's columns of the routed Down matrix @p r into its slot, as one group. */
-        __device__ __forceinline__ void holdDown(unsigned r, unsigned stripe, Slab &s)
+        /** @brief Copy this stripe's columns of one routed Down matrix into a slot, as one group. */
+        __device__ __forceinline__ void holdDownFrom(const Pointers &matrix, unsigned stripe, Slab::Route &to)
         {
-            const Plane w = plane(s.routed[r]);
-            auto &to = s.ring[r];
+            const Plane w = plane(matrix);
 #pragma unroll
             for (unsigned i = 0; i < 2; ++i)
             {
@@ -659,40 +674,61 @@ namespace
             if (threadIdx.x < 32u) held_columns::copy16(to.exponent[threadIdx.x], w.exponent + std::size_t(threadIdx.x) * 4096u + stripe * 16u);
             held_columns::closeGroup();
         }
+        /** @brief Copy this stripe's columns of the routed Down matrix @p r into its slot, as one group. */
+        __device__ __forceinline__ void holdDown(unsigned r, unsigned stripe, Slab &s) { holdDownFrom(s.routed[r], stripe, s.ring[r]); }
         static_assert(kEarlyRoutes <= 4); // one per batch of the half tile, which itself works in the last slot
-        /** @brief Activations of all routes. The rows are complete when the last Up half has arrived. */
-        __device__ __forceinline__ void stageRouted(const PackedDecodePostArguments &a, Slab::Down &s)
+        /** @brief This thread's share of the activations of all routes. */
+        struct RoutedPart { int4 first, second; float scale; };
+        __device__ __forceinline__ RoutedPart requestRouted(const PackedDecodePostArguments &a)
         {
             const unsigned t = threadIdx.x;
             const auto *codes = reinterpret_cast<const int4 *>(a.experts.routed.codes);
-            const int4 first = load16(codes + t), second = load16(codes + (t < 128u ? t + 256u : t));
-            const float scale = a.experts.routed.scales[t < 192u ? t : 0u];
-            stagePacket(first, t & 1u, reinterpret_cast<unsigned (*)[8]>(s.input)[t >> 1]);
-            if (t < 128u) stagePacket(second, t & 1u, reinterpret_cast<unsigned (*)[8]>(s.input)[128u + (t >> 1)]);
-            if (t < 192u) reinterpret_cast<float *>(s.scale)[t] = scale;
+            return {load16(codes + t), load16(codes + (t < 128u ? t + 256u : t)), a.experts.routed.scales[t < 192u ? t : 0u]};
+        }
+        /** @tparam Activations Anything with the input and scale members of Slab::Down. */
+        template <class Activations>
+        __device__ __forceinline__ void storeRouted(const RoutedPart &own, Activations &s)
+        {
+            const unsigned t = threadIdx.x;
+            stagePacket(own.first, t & 1u, reinterpret_cast<unsigned (*)[8]>(s.input)[t >> 1]);
+            if (t < 128u) stagePacket(own.second, t & 1u, reinterpret_cast<unsigned (*)[8]>(s.input)[128u + (t >> 1)]);
+            if (t < 192u) reinterpret_cast<float *>(s.scale)[t] = own.scale;
+        }
+        /** @brief Activations of all routes. The rows are complete when the last Up half has arrived. */
+        __device__ __forceinline__ void stageRouted(const PackedDecodePostArguments &a, Slab::Down &s)
+        {
+            storeRouted(requestRouted(a), s);
             __syncthreads();
+        }
+        __device__ __forceinline__ float foldRoutes(Slab::Down &d, const unsigned (&order)[2 * kRoutes]);
+        /** @brief Partials of one routed Down matrix. @param d Activations of its row. */
+        template <class Activations>
+        __device__ __forceinline__ void downPartial(const Activations &d, unsigned r, const Slab::Route &w, float (&to)[16][16])
+        {
+            const unsigned part = threadIdx.x >> 4, lane = threadIdx.x & 15u, k = 2u * part;
+            const float first = __fadd_rn(0.f, contribution(d.input[r][k], d.scale[r][k], w.payload[k][lane], w.exponent[k][lane]));
+            to[part][lane] = __fadd_rn(first, contribution(d.input[r][k + 1u], d.scale[r][k + 1u], w.payload[k + 1u][lane], w.exponent[k + 1u][lane]));
         }
         /** @brief Routed Down of sixteen columns, ordered folds and the weighted sum in router order. Threads 0..15 get their column. The experts lie in the order they were found. */
         __device__ __forceinline__ float routedDown(Slab &s)
         {
-            auto &d = s.down;
-            const unsigned part = threadIdx.x >> 4, lane = threadIdx.x & 15u, k = 2u * part;
             held_columns::awaitAllBut<0>();
             __syncthreads();
 #pragma unroll 1
-            for (unsigned r = 0; r < kRoutes; ++r)
-            {
-                const auto &w = s.ring[r];
-                const float first = __fadd_rn(0.f, contribution(d.input[r][k], d.scale[r][k], w.payload[k][lane], w.exponent[k][lane]));
-                d.part[r][part][lane] = __fadd_rn(first, contribution(d.input[r][k + 1u], d.scale[r][k + 1u], w.payload[k + 1u][lane], w.exponent[k + 1u][lane]));
-            }
+            for (unsigned r = 0; r < kRoutes; ++r) downPartial(s.down, r, s.ring[r], s.down.part[r]);
             __syncthreads();
+            return foldRoutes(s.down, s.order);
+        }
+        /** @param order Slab::order of the row. Every partial of the row is complete. */
+        __device__ __forceinline__ float foldRoutes(Slab::Down &d, const unsigned (&order)[2 * kRoutes])
+        {
+            const unsigned part = threadIdx.x >> 4, lane = threadIdx.x & 15u;
             if (part < kRoutes)
             {
                 float row = 0.f;
 #pragma unroll
-                for (int p = 0; p < 16; ++p) row = ::moe_accumulate_rn(row, d.part[s.order[2u * part]][p][lane]);
-                d.routes[part][lane] = ::moe_weight_route_rn(__uint_as_float(s.order[2u * part + 1u]), row);
+                for (int p = 0; p < 16; ++p) row = ::moe_accumulate_rn(row, d.part[order[2u * part]][p][lane]);
+                d.routes[part][lane] = ::moe_weight_route_rn(__uint_as_float(order[2u * part + 1u]), row);
             }
             __syncthreads();
             float total = 0.f;
@@ -789,7 +825,7 @@ namespace
                 held_columns::awaitAllBut<0>();
                 __syncthreads();
                 const unsigned col = stripe * 8u;
-                projectHeld<4096>(s.panel, wave.activationCodes, wave.activationScales, s.early.gateUp, wave.gateUpExponents + (col / 64u) * 32u,
+                projectHeld<4096>(s.panel, requestHeld<4096>(wave.activationCodes, wave.activationScales, wave.gateUpExponents + (col / 64u) * 32u), s.early.gateUp,
                                   (col & 64u ? wave.up : wave.gate) + (col / 128u) * 64u + col % 64u);
                 phase.arrive(SharedGates);
             }
@@ -838,7 +874,7 @@ namespace
                 phase.awaitBoth(SharedRow, 1u, Coefficients, 1u);
                 const unsigned epoch = pa::openDecodeFFNSum(a.experts.ffnSum, stripe * 16u);
                 const shared_fp8::SharedDownInput live(wave.gate);
-                projectHeld<1024>(s.panel, live.codes, live.scales, s.sharedDown, wave.downExponents + (stripe * 16u / 128u) * 8u, s.sharedOut);
+                projectHeld<1024>(s.panel, requestHeld<1024>(live.codes, live.scales, wave.downExponents + (stripe * 16u / 128u) * 8u), s.sharedDown, s.sharedOut);
                 phase.await(Gates, kTiles);
                 stageRouted(a, s.down);
                 const float routed = routedDown(s);

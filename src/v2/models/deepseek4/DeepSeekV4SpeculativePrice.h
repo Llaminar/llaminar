@@ -9,11 +9,11 @@
  */
 #pragma once
 
-#include "backends/DeviceType.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkDepthPolicy.h"
 #include "loaders/DrafterDirectory.h"
 
 #include <array>
+#include <cstdint>
 #include <stdexcept>
 
 namespace llaminar2::deepseek4
@@ -21,15 +21,23 @@ namespace llaminar2::deepseek4
 /** @brief Largest K any price table covers. */
 inline constexpr int kMaxPricedProposals = 15;
 
-/** @return Whether adaptive depth has a cost curve for @p method on @p backend. */
-[[nodiscard]] constexpr bool hasSpeculativeTransactionPrice(DrafterMethod, DeviceType backend) noexcept
-{ return backend == DeviceType::CPU; }
+/** @brief The machine and drafter layout behind a cost curve. Rank resolution names it once, and the plan carries it. */
+enum class SpeculativeCostCurve : std::uint8_t
+{
+    None,             ///< Nobody measured this placement. Only a fixed depth is available.
+    CPU,              ///< Target and drafter on one CPU device.
+    SplitOnCUDAPair,  ///< Two CUDA cards that share target and drafter. A whole drafter costs several times more and has no curve.
+};
+
+/** @return Whether adaptive depth has a measured cost curve for @p method on @p curve. */
+[[nodiscard]] constexpr bool hasSpeculativeTransactionPrice(DrafterMethod, SpeculativeCostCurve curve) noexcept
+{ return curve == SpeculativeCostCurve::CPU || curve == SpeculativeCostCurve::SplitOnCUDAPair; }
 
 /**
- * @brief Return the static cost curve of one method and backend.
+ * @brief Return the static cost curve of one method.
  * @throws std::invalid_argument If no curve was measured for the combination.
  */
-[[nodiscard]] inline DSparkVerificationPrice speculativeTransactionPrice(DrafterMethod method, DeviceType backend)
+[[nodiscard]] inline DSparkVerificationPrice speculativeTransactionPrice(DrafterMethod method, SpeculativeCostCurve curve)
 {
     // CPU: stage times of real layers at every fixed depth from zero to five on 32 AVX-512 cores, scaled to the 43-layer target
     // (docs/v2/projects/2026-12/DEEPSEEK_V4_SPECULATIVE_EVIDENCE.md). Entry zero still pays the draft that was not worth
@@ -40,9 +48,21 @@ inline constexpr int kMaxPricedProposals = 15;
     static constexpr std::array<std::uint64_t, kMaxPricedProposals + 1> cpuNextN{
         1000, 1129, 1449, 1651, 1987, 2200, 2451, 2702,
         2953, 3204, 3455, 3706, 3957, 4208, 4459, 4710};
-    if (!hasSpeculativeTransactionPrice(method, backend))
-        throw std::invalid_argument("DeepSeek-V4 speculation: adaptive depth has no measured price on this backend; use --mtp-depth-policy fixed");
-    const auto &table = method == DrafterMethod::DSparkBlock ? cpuBlock : cpuNextN;
+    // Two H100 NVL, UD-Q8_K_XL targets with BF16 drafters, microseconds: stage times of the captured graphs at every fixed depth (60e728664, Integration
+    // build with stage clock, one prompt per model). Verifier passes of one to six rows take 5.39, 6.00, 6.93, 8.04, 9.38 and 10.34 ms with DSpark, and up to
+    // four rows 5.39, 5.97, 6.92 and 8.01 ms with NextN; the one-row pass was seen once, with NextN. Every entry adds the whole draft up to the automatic cap,
+    // publication and gaps: 0.96 ms for a DSpark block of five, 0.74 ms for two NextN steps. NextN takes the passes of five and six rows from DSpark.
+    // Entries above five continue with the mean step of the measured passes.
+    static constexpr std::array<std::uint64_t, kMaxPricedProposals + 1> cudaPairBlock{
+        6350, 6960, 7890, 9000, 10340, 11300, 12290, 13280,
+        14270, 15260, 16250, 17240, 18230, 19220, 20210, 21200};
+    static constexpr std::array<std::uint64_t, kMaxPricedProposals + 1> cudaPairNextN{
+        6130, 6710, 7660, 8750, 10120, 11080, 12070, 13060,
+        14050, 15040, 16030, 17020, 18010, 19000, 19990, 20980};
+    if (!hasSpeculativeTransactionPrice(method, curve))
+        throw std::invalid_argument("DeepSeek-V4 speculation: adaptive depth has no measured price on this placement; use --mtp-depth-policy fixed");
+    const bool block = method == DrafterMethod::DSparkBlock;
+    const auto &table = curve == SpeculativeCostCurve::CPU ? (block ? cpuBlock : cpuNextN) : (block ? cudaPairBlock : cudaPairNextN);
     return {table.data(), static_cast<int>(table.size())};
 }
 } // namespace llaminar2::deepseek4

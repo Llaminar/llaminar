@@ -2,6 +2,7 @@
  * @file Test__DeepSeekV4DrafterManifestContract.cpp
  * @brief Authenticate explicit DSpark directory pairing without payloads or devices.
  */
+#include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
 #include "models/deepseek4/DeepSeekV4SpeculativePrice.h"
 #include "DeepSeekV4MetadataFixture.h"
 #include "models/deepseek4/DeepSeekV4DrafterManifest.h"
@@ -766,8 +767,9 @@ TEST(DeepSeekV4SpeculationPlanning, ResolvesEmbeddedAndExternalDraftersOnce)
             const auto backend = device.starts_with("cpu") ? DeviceType::CPU : DeviceType::CUDA;
             // The CUDA context append reads Q8_0 and BF16 projections; any other drafter is reported, not started.
             const bool admitted = backends.admits(backend) && (backend == DeviceType::CPU || metadata.drafterPair()->cudaContext);
-            // The default depth is adaptive, and that needs a measured cost curve on the backend.
-            const bool adaptive = admitted && deepseek4::hasSpeculativeTransactionPrice(method, backend);
+            // The default depth is adaptive, and that needs a measured cost curve of the placement. One CUDA device has none.
+            const bool adaptive = admitted && deepseek4::hasSpeculativeTransactionPrice(
+                method, backend == DeviceType::CPU ? deepseek4::SpeculativeCostCurve::CPU : deepseek4::SpeculativeCostCurve::None);
             const auto automatic = resolve({}).rankPlan().speculation;
             EXPECT_EQ(static_cast<bool>(automatic), adaptive);
             EXPECT_FALSE(resolve({"--no-mtp"}).rankPlan().speculation);
@@ -851,7 +853,7 @@ TEST(DeepSeekV4SpeculationPlanning, ResolvesTensorParallelPlacementsOnEveryRank)
         for (const int ranks : {1, 2})
         {
             SCOPED_TRACE(std::string(drafterMethodName(method)) + " on " + std::to_string(ranks) + " ranks");
-            const auto resolve = [&](int rank, std::vector<std::string> extra) {
+            const auto resolveWith = [&](const PlanningModelMetadata &model, const ClusterInventory &inventory, int rank, std::vector<std::string> extra) {
                 std::vector<std::string> arguments{"llaminar2", "--model", path, "--context-length", "256", "--no-prefix-cache",
                     "--moe-continuation-dense-policy", "tensor-parallel", "--expert-tier",
                     ranks == 1 ? gpus : gpus + ";max-experts-per-layer=2"};
@@ -862,8 +864,9 @@ TEST(DeepSeekV4SpeculationPlanning, ResolvesTensorParallelPlacementsOnEveryRank)
                 std::vector<char *> argv;
                 for (auto &argument : arguments) argv.push_back(argument.data());
                 return ResolvedRankOrchestration::resolve(
-                    OrchestrationConfigParser{}.parseArgs(static_cast<int>(argv.size()), argv.data()), metadata, cluster(ranks), builder, rank);
+                    OrchestrationConfigParser{}.parseArgs(static_cast<int>(argv.size()), argv.data()), model, inventory, builder, rank);
             };
+            const auto resolve = [&](int rank, std::vector<std::string> extra) { return resolveWith(metadata, cluster(ranks), rank, std::move(extra)); };
             const std::vector<std::string> fixed{"--moe-residency-maintenance", "off", "--mtp-depth-policy", "fixed",
                 "--mtp-draft-tokens", "3"};
             auto demanded = fixed;
@@ -882,10 +885,62 @@ TEST(DeepSeekV4SpeculationPlanning, ResolvesTensorParallelPlacementsOnEveryRank)
             }
             auto moving = demanded;
             moving[1] = "dynamic";
-            EXPECT_THROW((void)resolve(0, moving), std::invalid_argument) << "experts must stay in place";
+            // Dynamic maintenance is the default. Where each card holds a shard of every expert none can move, and the plan turns it off.
+            if (admitted && ranks == 1)
+            {
+                const auto stationary = resolve(0, moving);
+                EXPECT_TRUE(stationary.rankPlan().speculation);
+                EXPECT_EQ(stationary.config().moe_rebalance.mode, MoERebalanceRuntimeMode::Off);
+            }
+            else EXPECT_THROW((void)resolve(0, moving), std::invalid_argument) << "experts must stay in place";
+            moving[1] = "observe";
+            EXPECT_THROW((void)resolve(0, moving), std::invalid_argument) << "a request to observe the routes is not dropped";
             auto unmapped = demanded;
             unmapped.push_back("--no-mmap");
             EXPECT_THROW((void)resolve(0, unmapped), std::invalid_argument) << "the drafter needs the mapped file";
+
+            // Automatic depth needs the cost curve that was measured on two Hopper cards which share the drafter. No other placement borrows it.
+            const std::vector<std::string> still{"--moe-residency-maintenance", "off"};
+            auto wanted = still;
+            wanted.push_back("--mtp");
+            auto bytes = metadata.serialize();
+            constexpr std::size_t halvesWord = 8 + 4 * 8; // Behind the header: method, origin, five extents, context flag.
+            ASSERT_EQ(bytes.at(halvesWord), 0) << "this small drafter has no halves";
+            bytes[halvesWord] = 1;
+            const auto shared = PlanningModelMetadata::deserialize(bytes);
+            ASSERT_EQ(shared.drafterPair()->cudaHalves, 1u);
+            auto hopper = cluster(ranks);
+            for (auto &card : hopper.ranks.front().gpus)
+            {
+                card.name = "NVIDIA H100 NVL";
+                card.compute_units = 132;
+                card.compute_capability_major = 9;
+                card.compute_capability_minor = 0;
+            }
+            if constexpr (!deepseek4::kDeepSeekV4HopperSplitCompiled)
+            {
+                // Without the Hopper prefill kernels the target itself is refused on these cards, with or without a drafter.
+                EXPECT_THROW((void)resolveWith(shared, hopper, 0, still), std::invalid_argument);
+                continue;
+            }
+            auto unequal = hopper;
+            unequal.ranks.front().gpus.back().compute_capability_major = 8;
+            const auto automatic = resolveWith(shared, hopper, 0, still).rankPlan().speculation;
+            EXPECT_EQ(static_cast<bool>(automatic), admitted && ranks == 1);
+            if (automatic)
+            {
+                EXPECT_EQ(automatic->depthPolicy(), deepseek4::SpeculativeDepthPolicy::ConfidenceCost);
+                EXPECT_EQ(automatic->costCurve(), deepseek4::SpeculativeCostCurve::SplitOnCUDAPair);
+                const int limit = static_cast<int>(shared.drafterPair()->proposalLimit);
+                EXPECT_EQ(automatic->comparisons(), std::min({method == DrafterMethod::DSparkBlock ? limit : std::min(limit, 2),
+                    static_cast<int>(shared.drafterPair()->window) - 1}));
+                EXPECT_TRUE(resolveWith(shared, hopper, 0, wanted).rankPlan().speculation);
+            }
+            for (const auto &[model, inventory] : {std::pair{&metadata, &hopper}, std::pair{&shared, &unequal}})
+            {
+                EXPECT_FALSE(resolveWith(*model, *inventory, 0, still).rankPlan().speculation);
+                EXPECT_THROW((void)resolveWith(*model, *inventory, 0, wanted), std::invalid_argument);
+            }
         }
     }
 }

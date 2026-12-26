@@ -595,13 +595,13 @@ void DeepSeekV4Graph::requireOriginalCUDAPrefillTapeInput(const ForwardInput &in
 }
 
 std::vector<GraphArenaStorageEntry> DeepSeekV4Graph::declareCUDAExactVerifierActivations(
-    const DeepSeekV4Config &model, const deepseek4::DeepSeekV4VerifierWorkspace &pending, int localHeads)
+    const DeepSeekV4Config &model, const deepseek4::DeepSeekV4VerifierWorkspace &pending, int localHeads, int members)
 {
     const auto &geometry = pending.geometry();
     const auto device = geometry.device;
     if (!device.is_cuda() || geometry.maxRows <= 0 ||
         geometry.heads != localHeads || localHeads <= 0 || localHeads > model.heads() || geometry.headDim != model.headDim() ||
-        pending.bankLayout().layers() != static_cast<std::size_t>(model.layers()))
+        pending.bankLayout().layers() != static_cast<std::size_t>(model.layers()) || members < 1 || model.vocab() % members)
         throw std::invalid_argument("DeepSeek-V4 exact CUDA verifier activation quote does not match the target");
     const auto rows = static_cast<std::size_t>(geometry.maxRows);
     std::vector<GraphArenaStorageEntry> roots(pending.entries().begin(), pending.entries().end());
@@ -613,6 +613,9 @@ std::vector<GraphArenaStorageEntry> DeepSeekV4Graph::declareCUDAExactVerifierAct
             .shape = {rows, static_cast<std::size_t>(columns)}, .tensor_type = BufferTensorType::FP32, .device = device}});
     roots.push_back({BufferId::ALL_POSITION_LOGITS, {.name = "verifier_logits", .role = BufferRole::OUTPUT,
         .shape = {rows, static_cast<std::size_t>(model.vocab())}, .tensor_type = BufferTensorType::FP32, .device = device}});
+    if (members > 1)
+        roots.push_back({BufferId::ALL_POSITION_LOGITS_LOCAL, {.name = "verifier_logits_local", .role = BufferRole::SCRATCH,
+            .shape = {rows, static_cast<std::size_t>(model.vocab() / members)}, .tensor_type = BufferTensorType::FP32, .device = device}});
     for (auto id : {BufferId::MTP_VERIFIER_INPUT_TOKENS, BufferId::MTP_VERIFIER_POSITION_IDS})
         roots.push_back({id, {.name = bufferIdName(id), .role = BufferRole::INPUT,
             .shape = {1u, rows}, .tensor_type = BufferTensorType::INT32, .device = device}});
@@ -642,12 +645,23 @@ std::unique_ptr<DeepSeekV4Graph> DeepSeekV4Graph::makeCUDAExactVerifier(
     grouped.grouped_mtp_verifier = true;
     grouped.compute_all_position_logits = true;
     grouped.deepseek_v4_verifier = std::move(pending);
+    // With the whole head every member reads the complete vocabulary matrix, a gigabyte in BF16, for the same logits. Each member projects the shard that
+    // it holds anyway, and the gather puts the rows together: decision and sampling read the same complete logits as before.
+    grouped.verifier_head_column_parallel = hasDenseAttentionTP();
+    if (grouped.verifier_head_column_parallel)
+    {
+        const auto *const shard = core_.weightBindings().lm_head;
+        const auto *const weights = shard ? shard->tensor : nullptr;
+        if (!grouped.lm_head_column_parallel || !grouped.hasNativeLocalVocabularyGather() || !weights ||
+            weights->rows() != static_cast<std::size_t>(grouped.vocab_local) || grouped.vocab_local * grouped.tp_ctx->degree() != grouped.vocab_size)
+            throw std::invalid_argument("DeepSeek-V4 exact CUDA verifier requires equal vocabulary shards and the native local gather of its members");
+    }
     auto builder = std::make_unique<DeepSeekV4Graph>(grouped, core_.mpiContext());
     builder->setModelContext(core_.modelContext());
     builder->setWeightBindings(core_.weightBindings());
     if (hasDenseAttentionTP())
     {
-        // Each member verifies with the whole head beside its shard, and reads the target's own expert placement.
+        // Each member has the whole dense weights beside its shards, and reads the target's own expert placement.
         builder->setDecodeReplicatedDenseWeightBindings(core_.decodeReplicatedDenseWeightBindings());
         builder->moe_.borrowPlacementRuntime(moe_);
     }
@@ -662,6 +676,7 @@ std::unique_ptr<DeepSeekV4Graph> DeepSeekV4Graph::makeCUDAExactVerifier(
         return tensor;
     };
     bindings.logits = root(BufferId::ALL_POSITION_LOGITS);
+    if (grouped.verifier_head_column_parallel) bindings.logits_local = root(BufferId::ALL_POSITION_LOGITS_LOCAL);
     for (auto id : {BufferId::MOE_EXPERT_INDICES, BufferId::MOE_EXPERT_WEIGHTS,
                     BufferId::MOE_COMBINED_OUTPUT, BufferId::MOE_SHARED_EXPERT_OUTPUT})
         bindings.layer_buffers.extensions.insert_or_assign(id, root(id));
@@ -1813,11 +1828,14 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
             if (!hasDenseAttentionTP() || !root || root->home_device() != layer.device)
                 throw std::invalid_argument("DeepSeek-V4 verifier rows as decode rows need a tensor-parallel shard and their admitted arena root");
             if (!verifier_undo_) verifier_undo_ = std::make_shared<deepseek4::VerifierUndoRegistry>(workspace.bankLayout().layers());
-            const auto bank = workspace.preBank();
-            firstRows = deepseek4::VerifierDecodeRows{local, root, replaced.byteOffset, replaced.bytes, bank.byteOffset, bank.bytes, verifier_undo_};
-            const auto arguments = workspace.postArguments(local), scratch = workspace.postScratch(), banks = workspace.postBanks();
-            secondRows = deepseek4::VerifierPostDecodeRows{root, arguments.byteOffset, arguments.bytes, scratch.byteOffset, scratch.bytes,
-                banks.byteOffset, banks.bytes};
+            const auto bank = workspace.preBank(), table = workspace.replacedStateTable();
+            firstRows = deepseek4::VerifierDecodeRows{local, root, replaced.byteOffset, replaced.bytes, bank.byteOffset, bank.bytes, table.byteOffset, table.bytes, verifier_undo_};
+            if (local == 0)
+                for (const auto id : {BufferId::DSV4_RAW_RING, BufferId::DSV4_COMP_RING_KV, BufferId::DSV4_COMP_RING_SCORE, BufferId::DSV4_IDX_RING_KV,
+                         BufferId::DSV4_IDX_RING_SCORE})
+                    if (auto *const tensor = dynamic_cast<TensorBase *>(core_.arena()->getTensor(id))) firstRows->savedRoots.emplace_back(id, tensor);
+            const auto scratch = workspace.postScratch(), banks = workspace.postBanks();
+            secondRows = deepseek4::VerifierPostDecodeRows{root, scratch.byteOffset, scratch.bytes, banks.byteOffset, banks.bytes};
         }
         if (firstRows && !layer_frontiers_.at(layer.layer).local_fragments_node.size())
         {

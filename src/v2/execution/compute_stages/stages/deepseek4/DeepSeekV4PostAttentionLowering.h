@@ -65,12 +65,12 @@ namespace llaminar2::deepseek4
 
     /**
      * @brief Persistent memory for a verifier second grid whose rows run as ordinary decode rows (DeepSeekV4VerifierUndo.h).
-     * Intervals of one arena root: argument images of this layer, scratch and banks of the rows (shared by all layers).
+     * Intervals of one arena root: scratch and banks of the rows, shared by all layers.
      */
     struct VerifierPostDecodeRows
     {
         TensorBase *root;
-        std::size_t argumentsOffset, argumentsBytes, scratchOffset, scratchBytes, banksOffset, banksBytes;
+        std::size_t scratchOffset, scratchBytes, banksOffset, banksBytes;
     };
 
     /** @brief Take over the output projection pair of one verifier width for its joined first-half grid. */

@@ -62,13 +62,12 @@ namespace llaminar2::deepseek4::cuda
     enum class DecodeDemandPublication : std::uint8_t { None, OriginalDeviceLedger };
 
     /**
-     * @brief Experts of a draft layer: whole MXFP4 matrices in a fixed device table, of which every participant computes one half of the middle
-     * width. The table is immutable. No placement, epoch or demand belongs to it.
+     * @brief Experts of a draft layer: MXFP4 matrices in a fixed device table, which hold the middle columns of this participant only, like those of a
+     * target layer. The table is immutable. No placement, epoch or demand belongs to it.
      */
-    struct StaticExpertHalves
+    struct StaticExperts
     {
         const DeviceMoEExpertDescriptor *table; ///< One descriptor per expert, in device memory.
-        std::uint32_t half;                     ///< 0 or 1.
     };
 
     /**
@@ -106,7 +105,7 @@ namespace llaminar2::deepseek4::cuda
         decode_flow::PostAttentionBank *flow = nullptr;
         PeerPushBinding ffnSum{}; ///< Declared inline sum of the combined FFN partial; the next ingress receives it.
         /** Instead of `runtime`, for PackedDecodePostAttentionRowsProgram only. The caller has checked every matrix with postAttentionFlowTakes(). */
-        std::optional<StaticExpertHalves> staticExperts{};
+        std::optional<StaticExperts> staticExperts{};
     };
 
     /** @brief Cold verification and one native cooperative submission on the original stream. */
@@ -136,16 +135,13 @@ namespace llaminar2::deepseek4::cuda
     class PackedDecodePostAttentionRowsProgram final
     {
     public:
-        /** @return Bytes of device memory that hold the argument images of @p rows rows. */
-        [[nodiscard]] static std::size_t tableBytes(unsigned rows) noexcept;
         /**
          * @param rows One binding per row. Each names its own bank in `flow`, and the banks follow each other in memory. Rows share weights and
          *             policies and differ in their operands, results and inline sums.
-         * @param table Persistent device memory of tableBytes(rows.size()), aligned to 16 bytes. The images are stored on @p stream here.
          * @throws std::invalid_argument For a row that the one-row dataflow refuses, for more rows than the schedule has, or for foreign memory.
          */
         [[nodiscard]] static PackedDecodePostAttentionRowsProgram prepare(DeviceId device,
-            std::span<const PackedDecodePostAttentionBinding> rows, std::span<std::byte> table, void *stream,
+            std::span<const PackedDecodePostAttentionBinding> rows,
             std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve = NativeCoResidencyReservation::none());
         /** @brief Record exactly one native cooperative compute definition for all rows. */
         void record(void *stream, std::uint64_t workspaceGeneration) const;

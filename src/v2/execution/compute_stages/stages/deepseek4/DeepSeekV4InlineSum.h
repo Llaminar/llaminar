@@ -52,6 +52,9 @@ namespace llaminar2::deepseek4
                 throw std::logic_error("DeepSeek-V4 inline sum endpoint changed during a captured lifetime");
         }
 
+        /** @return Number of cards that take part in the sum. */
+        [[nodiscard]] int participants() const { return tp_ ? tp_->degree() : 0; }
+
     private:
         InlineSum(ILocalTPContext *tp, int participant) : tp_(tp), participant_(participant) {}
         ILocalTPContext *tp_;

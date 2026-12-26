@@ -536,15 +536,16 @@ TEST(DeepSeekV4DSparkDepthSelectionReplay, LaterConfidenceCannotDecideWhetherAPr
 }
 
 /**
- * @test The measured CPU prices are usable at every depth, for both drafters.
+ * @test The measured prices are usable at every depth, for both drafters.
  * @details Costs grow with every proposal, so a hopeless draft is not verified and a certain one uses the whole width. A
  * backend without a measurement has no price instead of borrowing the CPU's.
  */
-TEST(DeepSeekV4DSparkDepthSelectionReplay, MeasuredCPUPricesCoverEveryDepth)
+TEST(DeepSeekV4DSparkDepthSelectionReplay, MeasuredPricesCoverEveryDepth)
 {
     for (const auto method : {DrafterMethod::DSparkBlock, DrafterMethod::LearnedNextN})
+    for (const auto curve : {SpeculativeCostCurve::CPU, SpeculativeCostCurve::SplitOnCUDAPair})
     {
-        const auto price = speculativeTransactionPrice(method, DeviceType::CPU);
+        const auto price = speculativeTransactionPrice(method, curve);
         ASSERT_EQ(price.entries, kMaxPricedProposals + 1);
         for (int k = 0; k < kMaxPricedProposals; ++k)
             EXPECT_LT(price.transactionNanoseconds[k], price.transactionNanoseconds[k + 1]) << "proposal " << k + 1;
@@ -557,8 +558,8 @@ TEST(DeepSeekV4DSparkDepthSelectionReplay, MeasuredCPUPricesCoverEveryDepth)
             EXPECT_TRUE(chosen.valid());
             EXPECT_EQ(chosen.proposals, depth);
         }
-        EXPECT_FALSE(hasSpeculativeTransactionPrice(method, DeviceType::CUDA));
-        EXPECT_THROW((void)speculativeTransactionPrice(method, DeviceType::CUDA), std::invalid_argument);
+        EXPECT_FALSE(hasSpeculativeTransactionPrice(method, SpeculativeCostCurve::None));
+        EXPECT_THROW((void)speculativeTransactionPrice(method, SpeculativeCostCurve::None), std::invalid_argument);
     }
 }
 } // namespace llaminar2::test
