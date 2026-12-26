@@ -614,6 +614,119 @@ namespace
         }
 #endif
 
+#if defined(__AVX2__)
+        // Mirror the AVX-512 subchunk wave-tail balancer for AVX2 symmetric Q8_0 M=2 or M=4.
+        bool all_q8_subchunkable_avx2 = (isa == ISALevel::AVX2 && workers > 1 &&
+                                         (live_rows == 2 || live_rows == 4) &&
+                                         total_chunks > 0 && total_chunks < 4 * workers &&
+                                         (total_chunks % workers) != 0);
+        for (int p = 0; p < num_descs && all_q8_subchunkable_avx2; ++p)
+        {
+            const auto &pk = *descs[p].packed;
+            if ((descs[p].n % 64) != 0 ||
+                pk.codebook_id != native_quantised_formats::Q8_0.codebook_id ||
+                pk.is_superblock || pk.is_asymmetric || !pk.usesSignedInt8SingleScale())
+                all_q8_subchunkable_avx2 = false;
+        }
+        if (all_q8_subchunkable_avx2)
+        {
+            const int tid = omp_get_thread_num();
+            const int full_per_thread = total_chunks / workers;
+            const int f_begin = tid * full_per_thread;
+            const int f_end = f_begin + full_per_thread;
+            for (int gc = f_begin; gc < f_end; ++gc)
+            {
+                int p = 0;
+                while (p + 1 < num_descs && gc >= chunk_ends[static_cast<size_t>(p)])
+                    ++p;
+                const int prev_end = (p > 0) ? chunk_ends[static_cast<size_t>(p - 1)] : 0;
+                const int local_chunk = gc - prev_end;
+                const auto &d = descs[p];
+                alignas(32) float out_buf[kMaxVerifierRows][64];
+                CPUNativeQuantisedGemmKernel::project_multi_row_chunk_ordered(
+                    *d.packed, row_ptrs, live_rows, out_buf, local_chunk, 64,
+                    k_tiles[static_cast<size_t>(p)], bpts[static_cast<size_t>(p)], isa);
+                for (int r = 0; r < live_rows; ++r)
+                    std::memcpy(d.output + static_cast<size_t>(r) * static_cast<size_t>(d.n) + local_chunk * 64,
+                                out_buf[r], 64u * sizeof(float));
+            }
+            const int rem_chunks = total_chunks - full_per_thread * workers;
+            const int tail_off = full_per_thread * workers * 4;
+            const int rem_sub = rem_chunks * 4;
+            const int t_base = rem_sub / workers;
+            const int t_rem = rem_sub % workers;
+            const int t_begin = tail_off + tid * t_base + std::min(tid, t_rem);
+            const int t_end = t_begin + t_base + (tid < t_rem ? 1 : 0);
+            for (int task = t_begin; task < t_end; ++task)
+            {
+                const int gc = task / 4;
+                const int z = task % 4;
+                int p = 0;
+                while (p + 1 < num_descs && gc >= chunk_ends[static_cast<size_t>(p)])
+                    ++p;
+                const int prev_end = (p > 0) ? chunk_ends[static_cast<size_t>(p - 1)] : 0;
+                const int local_chunk = gc - prev_end;
+                const auto &d = descs[p];
+                const int kt_count = k_tiles[static_cast<size_t>(p)];
+                const int bpt_p = bpts[static_cast<size_t>(p)];
+                const bool gpu_ord = d.packed->numerical_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert;
+                for (int r = 0; r + 1 < live_rows; r += 2)
+                {
+                    float *dst0_chunk = d.output + static_cast<size_t>(r) * static_cast<size_t>(d.n) + local_chunk * 64;
+                    float *dst1_chunk = d.output + static_cast<size_t>(r + 1) * static_cast<size_t>(d.n) + local_chunk * 64;
+                    if (kt_count <= 1)
+                    {
+                        cpu::native_quantised::gemm_2row_q8_subchunk_avx2<false>(
+                            *d.packed, row_ptrs[r], row_ptrs[r + 1], dst0_chunk, dst1_chunk,
+                            local_chunk, z, 0, bpr, false);
+                    }
+                    else
+                    {
+                        alignas(32) float tmp0[64], tmp1[64];
+                        __m256 a0_lo = _mm256_setzero_ps(), a0_hi = _mm256_setzero_ps();
+                        __m256 a1_lo = _mm256_setzero_ps(), a1_hi = _mm256_setzero_ps();
+                        for (int kt = 0; kt < kt_count; ++kt)
+                        {
+                            const int kb0 = kt * bpt_p;
+                            const int kb1 = std::min(kb0 + bpt_p, bpr);
+                            cpu::native_quantised::gemm_2row_q8_subchunk_avx2<false>(
+                                *d.packed, row_ptrs[r], row_ptrs[r + 1], tmp0, tmp1,
+                                local_chunk, z, kb0, kb1, false);
+                            const __m256 v0l = _mm256_load_ps(tmp0 + z * 16 + 0);
+                            const __m256 v0h = _mm256_load_ps(tmp0 + z * 16 + 8);
+                            const __m256 v1l = _mm256_load_ps(tmp1 + z * 16 + 0);
+                            const __m256 v1h = _mm256_load_ps(tmp1 + z * 16 + 8);
+                            if (kt == 0)
+                            {
+                                a0_lo = v0l; a0_hi = v0h; a1_lo = v1l; a1_hi = v1h;
+                            }
+                            else if (gpu_ord)
+                            {
+                                a0_lo = cpu::native_quantised::addOrderedAVX2(a0_lo, v0l);
+                                a0_hi = cpu::native_quantised::addOrderedAVX2(a0_hi, v0h);
+                                a1_lo = cpu::native_quantised::addOrderedAVX2(a1_lo, v1l);
+                                a1_hi = cpu::native_quantised::addOrderedAVX2(a1_hi, v1h);
+                            }
+                            else
+                            {
+                                a0_lo = _mm256_add_ps(a0_lo, v0l);
+                                a0_hi = _mm256_add_ps(a0_hi, v0h);
+                                a1_lo = _mm256_add_ps(a1_lo, v1l);
+                                a1_hi = _mm256_add_ps(a1_hi, v1h);
+                            }
+                        }
+                        _mm256_storeu_ps(dst0_chunk + z * 16 + 0, a0_lo);
+                        _mm256_storeu_ps(dst0_chunk + z * 16 + 8, a0_hi);
+                        _mm256_storeu_ps(dst1_chunk + z * 16 + 0, a1_lo);
+                        _mm256_storeu_ps(dst1_chunk + z * 16 + 8, a1_hi);
+                    }
+                }
+            }
+            cpu::retainedTeamBarrier();
+            return;
+        }
+#endif
+
 #pragma omp for schedule(static) nowait
         for (int gc = 0; gc < total_chunks; ++gc)
         {
@@ -3986,24 +4099,54 @@ namespace
                     if (!quad_done && r.gate_type != TensorType::FP32 && r.isa >= ISALevel::AVX2 &&
                         (r.d_model % 256) == 0 && (local_experts % 4) == 0)
                     {
-                        const int n_quads = local_experts / 4;
-                        const int tasks = n_quads * live;
-#pragma omp for schedule(static) nowait
-                        for (int t = 0; t < tasks; ++t)
+                        if (live == 1)
                         {
-                            const int q = t / live;
-                            const int row = t % live;
-                            const int e0 = e_start + q * 4;
-                            const float *in_row = act_rows + static_cast<size_t>(row) * static_cast<size_t>(r.d_model);
-                            float *dst = dst_logits + static_cast<size_t>(row) * lstride + static_cast<size_t>(q * 4);
-                            if (r.gate_type == TensorType::FP16)
-                                gemm::dot_gpu_aligned_expert_1x4_avx2<TensorType::FP16, false, false>(
-                                    in_row, r.router_gate_data,
-                                    static_cast<std::size_t>(e0) * static_cast<std::size_t>(r.d_model), r.d_model, dst);
-                            else
-                                gemm::dot_gpu_aligned_expert_1x4_avx2<TensorType::BF16, false, false>(
-                                    in_row, r.router_gate_data,
-                                    static_cast<std::size_t>(e0) * static_cast<std::size_t>(r.d_model), r.d_model, dst);
+                            const int n_quads = local_experts / 4;
+#pragma omp for schedule(static) nowait
+                            for (int q = 0; q < n_quads; ++q)
+                            {
+                                const int e0 = e_start + q * 4;
+                                float *dst = dst_logits + static_cast<size_t>(q * 4);
+                                if (r.gate_type == TensorType::FP16)
+                                    gemm::dot_gpu_aligned_expert_1x4_avx2<TensorType::FP16, false, false>(
+                                        act_rows, r.router_gate_data,
+                                        static_cast<std::size_t>(e0) * static_cast<std::size_t>(r.d_model), r.d_model, dst);
+                                else
+                                    gemm::dot_gpu_aligned_expert_1x4_avx2<TensorType::BF16, false, false>(
+                                        act_rows, r.router_gate_data,
+                                        static_cast<std::size_t>(e0) * static_cast<std::size_t>(r.d_model), r.d_model, dst);
+                            }
+                        }
+                        else
+                        {
+                            // Weight-outer Rx2 across all live rows -> reads router weights 1.0x from DRAM!
+                            const int n_pairs = local_experts / 2;
+#pragma omp for schedule(static) nowait
+                            for (int p = 0; p < n_pairs; ++p)
+                            {
+                                const int e0 = e_start + p * 2;
+                                const size_t w_off = static_cast<size_t>(e0) * static_cast<size_t>(r.d_model);
+                                auto run_r = [&]<int R>(int r0) {
+                                    float out[R][2];
+                                    const float *in_tile = act_rows + static_cast<size_t>(r0) * static_cast<size_t>(r.d_model);
+                                    if (r.gate_type == TensorType::FP16)
+                                        gemm::dot_gpu_aligned_expert_rx2_avx2<TensorType::FP16, R, false, false>(
+                                            in_tile, r.router_gate_data, w_off, r.d_model, out);
+                                    else
+                                        gemm::dot_gpu_aligned_expert_rx2_avx2<TensorType::BF16, R, false, false>(
+                                            in_tile, r.router_gate_data, w_off, r.d_model, out);
+                                    for (int rr = 0; rr < R; ++rr)
+                                    {
+                                        dst_logits[static_cast<size_t>(r0 + rr) * lstride + static_cast<size_t>(p * 2 + 0)] = out[rr][0];
+                                        dst_logits[static_cast<size_t>(r0 + rr) * lstride + static_cast<size_t>(p * 2 + 1)] = out[rr][1];
+                                    }
+                                };
+                                int row = 0;
+                                for (; row + 4 <= live; row += 4) run_r.template operator()<4>(row);
+                                if (row + 3 <= live) { run_r.template operator()<3>(row); row += 3; }
+                                if (row + 2 <= live) { run_r.template operator()<2>(row); row += 2; }
+                                if (row < live) run_r.template operator()<1>(row);
+                            }
                         }
                         cpu::retainedTeamBarrier();
                         quad_done = true;
@@ -4013,20 +4156,55 @@ namespace
                     {
                         const float *w_fp32 = static_cast<const float *>(r.router_gate_data);
                         const int n_quads = local_experts / 4;
-                        const int tasks = n_quads * live;
-#pragma omp for schedule(static) nowait
-                        for (int t = 0; t < tasks; ++t)
+                        if (live >= 2 && r.isa >= ISALevel::AVX2)
                         {
-                            const int q = t / live;
-                            const int row = t % live;
-                            const int e0 = e_start + q * 4;
-                            alignas(16) float tmp4[4];
-                            primitives::vec_dot_four_rows(
-                                act_rows + static_cast<size_t>(row) * static_cast<size_t>(r.d_model),
-                                w_fp32 + static_cast<size_t>(e0) * static_cast<size_t>(r.d_model),
-                                r.d_model, static_cast<std::size_t>(r.d_model), tmp4, 1u);
-                            std::memcpy(dst_logits + static_cast<size_t>(row) * lstride + static_cast<size_t>(q * 4),
-                                        tmp4, 4u * sizeof(float));
+                            // Weight-outer over 4-expert quads -> reads FP32 router weights 1.0x from DRAM!
+#pragma omp for schedule(static) nowait
+                            for (int q = 0; q < n_quads; ++q)
+                            {
+                                const int e0 = e_start + q * 4;
+                                const float *w0 = w_fp32 + static_cast<size_t>(e0 + 0) * static_cast<size_t>(r.d_model);
+                                const float *w1 = w_fp32 + static_cast<size_t>(e0 + 1) * static_cast<size_t>(r.d_model);
+                                const float *w2 = w_fp32 + static_cast<size_t>(e0 + 2) * static_cast<size_t>(r.d_model);
+                                const float *w3 = w_fp32 + static_cast<size_t>(e0 + 3) * static_cast<size_t>(r.d_model);
+                                int row = 0;
+                                for (; row + 4 <= live; row += 4)
+                                {
+                                    const float *a = act_rows + static_cast<size_t>(row) * static_cast<size_t>(r.d_model);
+                                    float *d = dst_logits + static_cast<size_t>(row) * lstride + static_cast<size_t>(q * 4);
+                                    primitives::vec_dot_four_rows_two_weights(
+                                        w0, w1, a, r.d_model, static_cast<std::size_t>(r.d_model), d + 0, lstride);
+                                    primitives::vec_dot_four_rows_two_weights(
+                                        w2, w3, a, r.d_model, static_cast<std::size_t>(r.d_model), d + 2, lstride);
+                                }
+                                for (; row < live; ++row)
+                                {
+                                    alignas(16) float tmp4[4];
+                                    primitives::vec_dot_four_rows(
+                                        act_rows + static_cast<size_t>(row) * static_cast<size_t>(r.d_model),
+                                        w0, r.d_model, static_cast<std::size_t>(r.d_model), tmp4, 1u);
+                                    std::memcpy(dst_logits + static_cast<size_t>(row) * lstride + static_cast<size_t>(q * 4),
+                                                tmp4, 4u * sizeof(float));
+                                }
+                            }
+                        }
+                        else
+                        {
+                            const int tasks = n_quads * live;
+#pragma omp for schedule(static) nowait
+                            for (int t = 0; t < tasks; ++t)
+                            {
+                                const int q = t / live;
+                                const int row = t % live;
+                                const int e0 = e_start + q * 4;
+                                alignas(16) float tmp4[4];
+                                primitives::vec_dot_four_rows(
+                                    act_rows + static_cast<size_t>(row) * static_cast<size_t>(r.d_model),
+                                    w_fp32 + static_cast<size_t>(e0) * static_cast<size_t>(r.d_model),
+                                    r.d_model, static_cast<std::size_t>(r.d_model), tmp4, 1u);
+                                std::memcpy(dst_logits + static_cast<size_t>(row) * lstride + static_cast<size_t>(q * 4),
+                                            tmp4, 4u * sizeof(float));
+                            }
                         }
                         cpu::retainedTeamBarrier();
                         quad_done = true;
@@ -5495,6 +5673,63 @@ namespace
                                 const int vq = q - key_quads;
                                 const int col = val_begin + vq * 4;
                                 gemm::dot_gpu_aligned_expert_1x4_avx512<TensorType::BF16, false, false>(
+                                    local_emb, val_proj_.fp_weight_data,
+                                    static_cast<size_t>(col) * static_cast<size_t>(K), K, out4);
+                                std::memcpy(local_kv_buf_.data() + local_key_n_ + vq * 4, out4, 4u * sizeof(float));
+                            }
+                        }
+                        key_ok = true;
+                        val_ok = true;
+                    }
+                    else
+#endif
+#if defined(__AVX2__)
+                    if ((live == 1) && !key_native && !val_native &&
+                        r.isa >= ISALevel::AVX2 &&
+                        key_proj_.transpose_b && val_proj_.transpose_b &&
+                        key_proj_.fp_weight_data != nullptr && val_proj_.fp_weight_data != nullptr &&
+                        key_proj_.fp_weight_type == TensorType::BF16 &&
+                        val_proj_.fp_weight_type == TensorType::BF16 &&
+                        key_proj_.k == val_proj_.k &&
+                        (key_proj_.k % 256) == 0 && key_proj_.k <= 4096 &&
+                        (local_key_n_ % 4) == 0 && (local_val_n_ % 4) == 0 &&
+                        (key_proj_.fp_operand_precision == FloatingActivationOperandPrecision::Native ||
+                         key_proj_.fp_operand_precision == FloatingActivationOperandPrecision::FP32) &&
+                        (val_proj_.fp_operand_precision == FloatingActivationOperandPrecision::Native ||
+                         val_proj_.fp_operand_precision == FloatingActivationOperandPrecision::FP32))
+                    {
+                        const int K = key_proj_.k;
+                        alignas(64) float local_emb[4096];
+                        const int nt_p = std::max(1, omp_get_num_threads());
+                        const int tid_p = omp_get_thread_num();
+                        const int k_lines = K / 16;
+                        const int start_l = (tid_p * k_lines) / nt_p;
+                        for (int step = 0; step < k_lines; ++step)
+                        {
+                            int l = start_l + step;
+                            if (l >= k_lines) l -= k_lines;
+                            std::memcpy(local_emb + l * 16, r.emb_ptr + l * 16, 16u * sizeof(float));
+                        }
+                        const int key_quads = local_key_n_ / 4;
+                        const int val_quads = local_val_n_ / 4;
+                        const int total_quads = key_quads + val_quads;
+#pragma omp for schedule(static) nowait
+                        for (int q = 0; q < total_quads; ++q)
+                        {
+                            float out4[4];
+                            if (q < key_quads)
+                            {
+                                const int col = key_begin + q * 4;
+                                gemm::dot_gpu_aligned_expert_1x4_avx2<TensorType::BF16, false, false>(
+                                    local_emb, key_proj_.fp_weight_data,
+                                    static_cast<size_t>(col) * static_cast<size_t>(K), K, out4);
+                                std::memcpy(local_kv_buf_.data() + q * 4, out4, 4u * sizeof(float));
+                            }
+                            else
+                            {
+                                const int vq = q - key_quads;
+                                const int col = val_begin + vq * 4;
+                                gemm::dot_gpu_aligned_expert_1x4_avx2<TensorType::BF16, false, false>(
                                     local_emb, val_proj_.fp_weight_data,
                                     static_cast<size_t>(col) * static_cast<size_t>(K), K, out4);
                                 std::memcpy(local_kv_buf_.data() + local_key_n_ + vq * 4, out4, 4u * sizeof(float));

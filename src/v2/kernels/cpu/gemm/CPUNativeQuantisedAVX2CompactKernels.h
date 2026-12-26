@@ -28,6 +28,7 @@
 #if defined(__AVX2__)
 
 #include "CPUNativeOrderedKTile.h"
+#include "CPUNativeQuantisedMultiScaleKernels.h"
 #include <immintrin.h>
 #include <algorithm>
 #include <array>
@@ -196,22 +197,23 @@ namespace llaminar2::cpu::native_quantised::multi_scale::avx2_compact
         high = _mm256_castps_si256(_mm256_shuffle_ps(f0, f1, 0xDD));
     }
 
-    /** @brief Gather 8 x 32-bit grid entries directly from GPR indices (zero YMM->stack->GPR stall). */
+    /** @brief Gather 8 x 32-bit grid entries directly via memory->XMM vmovd+vpunpckldq (zero vpinsrq!). */
     [[nodiscard, gnu::always_inline]] inline __m256i loadGrid4DirectAVX2(
         const uint32_t *table,
         uint32_t i0, uint32_t i1, uint32_t i2, uint32_t i3,
         uint32_t i4, uint32_t i5, uint32_t i6, uint32_t i7) noexcept
     {
-        auto pack2 = [table](uint32_t x, uint32_t y) noexcept -> __m128i {
-            const uint64_t q = static_cast<uint64_t>(table[x]) | (static_cast<uint64_t>(table[y]) << 32);
-            return _mm_cvtsi64_si128(static_cast<long long>(q));
+        auto load2 = [table](uint32_t x, uint32_t y) noexcept -> __m128i {
+            return _mm_unpacklo_epi32(
+                _mm_loadu_si32(table + x),
+                _mm_loadu_si32(table + y));
         };
-        const __m128i lo = _mm_unpacklo_epi64(pack2(i0, i1), pack2(i2, i3));
-        const __m128i hi = _mm_unpacklo_epi64(pack2(i4, i5), pack2(i6, i7));
+        const __m128i lo = _mm_unpacklo_epi64(load2(i0, i1), load2(i2, i3));
+        const __m128i hi = _mm_unpacklo_epi64(load2(i4, i5), load2(i6, i7));
         return _mm256_set_m128i(hi, lo);
     }
 
-    /** @brief Gather 8 x (g0, g1) 32-bit grid entry pairs into paired 64-bit layout p0=[0,1|4,5], p1=[2,3|6,7]. */
+    /** @brief Gather 8 x (g0, g1) 32-bit grid entry pairs directly via memory->XMM vmovd+vpunpckldq (zero vpinsrq!). */
     [[gnu::always_inline]] inline void loadGrid4PairPairedDirectAVX2(
         const uint32_t *table,
         uint32_t a0, uint32_t b0, uint32_t a1, uint32_t b1,
@@ -220,14 +222,15 @@ namespace llaminar2::cpu::native_quantised::multi_scale::avx2_compact
         uint32_t a6, uint32_t b6, uint32_t a7, uint32_t b7,
         __m256i &p0, __m256i &p1) noexcept
     {
-        auto pack2 = [table](uint32_t x, uint32_t y) noexcept -> __m128i {
-            const uint64_t q = static_cast<uint64_t>(table[x]) | (static_cast<uint64_t>(table[y]) << 32);
-            return _mm_cvtsi64_si128(static_cast<long long>(q));
+        auto load2 = [table](uint32_t x, uint32_t y) noexcept -> __m128i {
+            return _mm_unpacklo_epi32(
+                _mm_loadu_si32(table + x),
+                _mm_loadu_si32(table + y));
         };
-        const __m128i lo0 = _mm_unpacklo_epi64(pack2(a0, b0), pack2(a1, b1));
-        const __m128i lo1 = _mm_unpacklo_epi64(pack2(a2, b2), pack2(a3, b3));
-        const __m128i hi0 = _mm_unpacklo_epi64(pack2(a4, b4), pack2(a5, b5));
-        const __m128i hi1 = _mm_unpacklo_epi64(pack2(a6, b6), pack2(a7, b7));
+        const __m128i lo0 = _mm_unpacklo_epi64(load2(a0, b0), load2(a1, b1));
+        const __m128i lo1 = _mm_unpacklo_epi64(load2(a2, b2), load2(a3, b3));
+        const __m128i hi0 = _mm_unpacklo_epi64(load2(a4, b4), load2(a5, b5));
+        const __m128i hi1 = _mm_unpacklo_epi64(load2(a6, b6), load2(a7, b7));
         p0 = _mm256_set_m128i(hi0, lo0);
         p1 = _mm256_set_m128i(hi1, lo1);
     }
@@ -457,24 +460,30 @@ namespace llaminar2::cpu::native_quantised::multi_scale::avx2_compact
         }
         else if constexpr (Codebook == 11)
         {
-            // IQ3_S: single-shift 32-bit GPR index loads + paired 64-bit layout -> ALL 4 quarters in INT16!
+            // IQ3_S: extract all 8 qh bytes from already-loaded w2 into one uint64_t register
+            // (zero extra memory loads, zero stack spills) + direct vmovd/vpunpckldq grid loads!
             const uint8_t *const p0 = unit + 0 * 256 + col * 4;
             const uint8_t *const p1 = unit + 1 * 256 + col * 4;
             const uint8_t *const p2 = unit + 2 * 256 + col * 4;
             const __m256i w2 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p2));
             const __m256i w3 = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(unit + 768 + col)));
-            uint32_t qh[8];
-#pragma GCC unroll 8
-            for (int c = 0; c < 8; ++c) qh[c] = p2[c * 4];
+            const __m256i qh_shuf = _mm256_setr_epi8(
+                0, 4, 8, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+                0, 4, 8, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+            const __m256i qh_v = _mm256_shuffle_epi8(w2, qh_shuf);
+            const uint64_t qh8 = static_cast<uint64_t>(static_cast<uint32_t>(_mm_cvtsi128_si32(_mm256_castsi256_si128(qh_v)))) |
+                                 (static_cast<uint64_t>(static_cast<uint32_t>(_mm_cvtsi128_si32(_mm256_extracti128_si256(qh_v, 1)))) << 32);
             __m256i s16_0 = _mm256_setzero_si256(), s16_1 = _mm256_setzero_si256();
             auto step_q = [&]<int Q, int SByte>(const uint8_t *pq, __m256i sw) noexcept {
                 constexpr int g0 = 2 * Q, g1 = 2 * Q + 1;
                 constexpr int o0 = g0 % 4, o1 = g1 % 4;
                 auto i_g0 = [&](int c) noexcept -> uint32_t {
-                    return static_cast<uint32_t>(pq[c * 4 + o0]) | ((qh[c] << (8 - g0)) & 0x100u);
+                    const uint32_t qhc = static_cast<uint32_t>(qh8 >> (c * 8));
+                    return static_cast<uint32_t>(pq[c * 4 + o0]) | ((qhc << (8 - g0)) & 0x100u);
                 };
                 auto i_g1 = [&](int c) noexcept -> uint32_t {
-                    return static_cast<uint32_t>(pq[c * 4 + o1]) | ((qh[c] << (8 - g1)) & 0x100u);
+                    const uint32_t qhc = static_cast<uint32_t>(qh8 >> (c * 8));
+                    return static_cast<uint32_t>(pq[c * 4 + o1]) | ((qhc << (8 - g1)) & 0x100u);
                 };
                 __m256i q0, q1;
                 loadGrid4PairPairedDirectAVX2(
@@ -581,17 +590,25 @@ namespace llaminar2::cpu::native_quantised::multi_scale::avx2_compact
             [[maybe_unused]] const __m256i w2_raw = (Codebook == 15) ? _mm256_setzero_si256()
                 : _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(unit + 512 + col)));
             [[maybe_unused]] const __m256i w2 = (Codebook == 14) ? restoreSignParityAVX2(w2_raw) : w2_raw;
-            [[maybe_unused]] uint32_t qh[8];
+            [[maybe_unused]] uint64_t qh8 = 0;
             if constexpr (Codebook == 13 || Codebook == 14)
-#pragma GCC unroll 8
-                for (int c = 0; c < 8; ++c) qh[c] = p1[c * 4];
+            {
+                const __m256i qh_shuf = _mm256_setr_epi8(
+                    0, 4, 8, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+                    0, 4, 8, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+                const __m256i qh_v = _mm256_shuffle_epi8(w1_raw, qh_shuf);
+                qh8 = static_cast<uint64_t>(static_cast<uint32_t>(_mm_cvtsi128_si32(_mm256_castsi256_si128(qh_v)))) |
+                      (static_cast<uint64_t>(static_cast<uint32_t>(_mm_cvtsi128_si32(_mm256_extracti128_si256(qh_v, 1)))) << 32);
+            }
             const uint64_t *const table = (Codebook == 13) ? iq2s_grid
                 : (Codebook == 15) ? iq2xxs_grid : iq2xs_grid;
             auto load_q = [&]<int Q>(__m256i &q0, __m256i &q1) noexcept {
                 auto idx_c = [&](int c) noexcept -> uint32_t {
                     uint32_t v = p0[c * 4 + Q];
-                    if constexpr (Codebook == 13) v |= (qh[c] << (8 - Q * 2)) & 0x300u;
-                    else if constexpr (Codebook == 14) v |= (qh[c] << (8 - Q)) & 0x100u;
+                    if constexpr (Codebook == 13)
+                        v |= (static_cast<uint32_t>(qh8 >> (c * 8)) << (8 - Q * 2)) & 0x300u;
+                    else if constexpr (Codebook == 14)
+                        v |= (static_cast<uint32_t>(qh8 >> (c * 8)) << (8 - Q)) & 0x100u;
                     return v;
                 };
                 loadGridPairPairedDirectAVX2(
@@ -1219,20 +1236,11 @@ namespace llaminar2::cpu::native_quantised::multi_scale::avx2_compact
                 const uint8_t *unit = chunk_base + geometry.blockOffset(0, kb);
                 for (; kb < sub_end; ++kb, unit += block_stride)
                 {
-                    const char *const pf = reinterpret_cast<const char *>(
-                        unit + ((kb + 1 < sub_end) ? block_stride : 0u));
-                    _mm_prefetch(pf + 0, _MM_HINT_T0);
-                    _mm_prefetch(pf + 128, _MM_HINT_T0);
-                    if (block_stride > 256)
-                    {
-                        _mm_prefetch(pf + 256, _MM_HINT_T0);
-                        _mm_prefetch(pf + 384, _MM_HINT_T0);
-                    }
-                    if (block_stride > 512)
-                    {
-                        _mm_prefetch(pf + 512, _MM_HINT_T0);
-                        _mm_prefetch(pf + 640, _MM_HINT_T0);
-                    }
+                    const char *const pf_base = (kb + 2 < sub_end)
+                        ? reinterpret_cast<const char *>(unit + 2u * block_stride)
+                        : ((kb + 1 < sub_end)
+                               ? reinterpret_cast<const char *>(unit + block_stride)
+                               : nullptr);
                     if constexpr (Rows == 1)
                     {
                         const Q8_1Block &a0 = activation[0][kb];
@@ -1244,8 +1252,21 @@ namespace llaminar2::cpu::native_quantised::multi_scale::avx2_compact
                                 _mm256_set1_epi8(-128))) != 0);
                             if (__builtin_expect(!has_m128, 1))
                             {
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
                                 for (int s = 0; s < 8; ++s)
                                 {
+                                    if (pf_base)
+                                    {
+                                        const std::size_t off = static_cast<std::size_t>(s) * 128u;
+                                        if (off < block_stride)
+                                            _mm_prefetch(pf_base + off, _MM_HINT_T0);
+                                        if (off + 64u < block_stride)
+                                            _mm_prefetch(pf_base + off + 64u, _MM_HINT_T0);
+                                    }
                                     const int col = s * 8;
                                     const I sw = load<I>(sb_words[s]);
                                     __m256i d_lo, d_hi;
@@ -1264,8 +1285,21 @@ namespace llaminar2::cpu::native_quantised::multi_scale::avx2_compact
                         }
                         else
                         {
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
                             for (int s = 0; s < 8; ++s)
                             {
+                                if (pf_base)
+                                {
+                                    const std::size_t off = static_cast<std::size_t>(s) * 128u;
+                                    if (off < block_stride)
+                                        _mm_prefetch(pf_base + off, _MM_HINT_T0);
+                                    if (off + 64u < block_stride)
+                                        _mm_prefetch(pf_base + off + 64u, _MM_HINT_T0);
+                                }
                                 const int col = s * 8;
                                 const I sw = load<I>(sb_words[s]);
                                 __m256i d_lo, d_hi;
@@ -1738,6 +1772,83 @@ namespace llaminar2::cpu::native_quantised::multi_scale::avx2_compact
         });
         if (!ok)
             throw std::invalid_argument("AVX2 compact MoE strip panel received unsupported codebook");
+    }
+
+    /**
+     * @brief AVX2 compact multi-scale dispatcher preserving 0-ULP equivalence with
+     *        `multi_scale::dispatch<8>` while routing full 64-col chunks for codebooks 9..17
+     *        through the zero-spill AVX2 compact kernels (and codebook 7 through x86 single-scale).
+     */
+    template <size_t Rows, typename Packed>
+    inline void dispatchAVX2(
+        const Packed &packed,
+        const std::array<const Q8_1Block *, Rows> &activation,
+        const std::array<float *, Rows> &output,
+        int chunk,
+        int begin,
+        int end,
+        bool accumulate,
+        int columns = 64)
+    {
+        if (packed.codebook_id == 7 && columns == 64)
+        {
+            x86::singleScaleRows<7, 8, Rows, Reduction::Contiguous>(
+                packed, activation, output, chunk, begin, end, accumulate, 1, 0);
+            return;
+        }
+        if (columns == 64 && packed.codebook_id >= 9 && packed.codebook_id <= 17)
+        {
+            switch (packed.codebook_id)
+            {
+#define LLAMINAR_AVX2_COMPACT_DISP_WRAP(C) \
+    case C: return compactRowsAVX2<C, Rows, Reduction::Contiguous>(packed, activation, output, chunk, begin, end, accumulate, 1, 0)
+            LLAMINAR_AVX2_COMPACT_DISP_WRAP(9);  LLAMINAR_AVX2_COMPACT_DISP_WRAP(10); LLAMINAR_AVX2_COMPACT_DISP_WRAP(11);
+            LLAMINAR_AVX2_COMPACT_DISP_WRAP(12); LLAMINAR_AVX2_COMPACT_DISP_WRAP(13); LLAMINAR_AVX2_COMPACT_DISP_WRAP(14);
+            LLAMINAR_AVX2_COMPACT_DISP_WRAP(15); LLAMINAR_AVX2_COMPACT_DISP_WRAP(16); LLAMINAR_AVX2_COMPACT_DISP_WRAP(17);
+#undef LLAMINAR_AVX2_COMPACT_DISP_WRAP
+            }
+        }
+        multi_scale::dispatch<8>(packed, activation, output, chunk, begin, end, accumulate, columns);
+    }
+
+    /**
+     * @brief Ordered-partition AVX2 compact multi-scale dispatcher matching `multi_scale::dispatchOrdered<8>`.
+     */
+    template <size_t Rows, typename Packed>
+    inline void dispatchOrderedAVX2(
+        const Packed &packed,
+        const std::array<const Q8_1Block *, Rows> &activation,
+        const std::array<float *, Rows> &output,
+        int chunk,
+        int blocks,
+        int partitions,
+        int blocks_per_partition,
+        int columns = 64)
+    {
+        if (partitions <= 0 || blocks_per_partition <= 0 || blocks < 0 ||
+            static_cast<int64_t>(partitions) * blocks_per_partition > INT32_MAX)
+        {
+            throw std::invalid_argument("Compact ordered dot requires its exact admitted K tree");
+        }
+        if (packed.codebook_id == 7 && columns == 64)
+        {
+            x86::singleScaleRows<7, 8, Rows, Reduction::OrderedPartitions>(
+                packed, activation, output, chunk, 0, blocks, false, partitions, blocks_per_partition);
+            return;
+        }
+        if (columns == 64 && packed.codebook_id >= 9 && packed.codebook_id <= 17)
+        {
+            switch (packed.codebook_id)
+            {
+#define LLAMINAR_AVX2_COMPACT_ORD_WRAP(C) \
+    case C: return compactRowsAVX2<C, Rows, Reduction::OrderedPartitions>(packed, activation, output, chunk, 0, blocks, false, partitions, blocks_per_partition)
+            LLAMINAR_AVX2_COMPACT_ORD_WRAP(9);  LLAMINAR_AVX2_COMPACT_ORD_WRAP(10); LLAMINAR_AVX2_COMPACT_ORD_WRAP(11);
+            LLAMINAR_AVX2_COMPACT_ORD_WRAP(12); LLAMINAR_AVX2_COMPACT_ORD_WRAP(13); LLAMINAR_AVX2_COMPACT_ORD_WRAP(14);
+            LLAMINAR_AVX2_COMPACT_ORD_WRAP(15); LLAMINAR_AVX2_COMPACT_ORD_WRAP(16); LLAMINAR_AVX2_COMPACT_ORD_WRAP(17);
+#undef LLAMINAR_AVX2_COMPACT_ORD_WRAP
+            }
+        }
+        multi_scale::dispatchOrdered<8, Rows>(packed, activation, output, chunk, blocks, partitions, blocks_per_partition, columns);
     }
 
 #undef LLAMINAR_AVX2_COMPACT_EXACT

@@ -2556,6 +2556,34 @@ namespace
                 }
                 else
 #endif
+#if defined(__AVX2__)
+                if (isa >= ISALevel::AVX2 && ((chunk_start + local_chunks) * 64 <= H))
+                {
+                    const Q8_1Block *rows4[4] = {
+                        fc_q8_.data(),
+                        fc_q8_.data() + static_cast<size_t>(blocks_k),
+                        fc_q8_.data() + static_cast<size_t>(2 * blocks_k),
+                        fc_q8_.data() + static_cast<size_t>(3 * blocks_k),
+                    };
+                    const int bpt = (packed.blocks_per_row + k_tiles - 1) / k_tiles;
+#pragma omp for schedule(static) nowait
+                    for (int lc = 0; lc < local_chunks; ++lc)
+                    {
+                        const int chunk = chunk_start + lc;
+                        alignas(64) float out4[4][64];
+                        CPUNativeQuantisedGemmKernel::project_multi_row_chunk_ordered(
+                            packed, rows4, 4, out4, chunk, 64, k_tiles, bpt, isa);
+                        for (int row = 0; row < 4; ++row)
+                        {
+                            float *row_dst = dst_base + static_cast<size_t>(row) * static_cast<size_t>(local_n) +
+                                             static_cast<size_t>(lc) * 64u;
+                            std::memcpy(row_dst, out4[row], 64u * sizeof(float));
+                        }
+                    }
+                    cpu::retainedTeamBarrier();
+                }
+                else
+#endif
                 {
 #pragma omp for schedule(static) nowait
                     for (int lc = 0; lc < local_chunks; ++lc)

@@ -143,17 +143,11 @@ namespace llaminar2::cpu::native_quantised::multi_scale
         {
             return std::bit_cast<I>(_mm256_sub_epi8(std::bit_cast<__m256i>(a), std::bit_cast<__m256i>(b)));
         }
-        /** @return Selected four-byte halves of immutable eight-byte grid entries (scalar L1d load, avoids Zen 2 microcoded vpgatherdd). */
+        /** @return Selected four-byte halves of immutable eight-byte grid entries. */
         static inline __attribute__((always_inline)) I grid(const uint64_t *table, I index, int half)
         {
-            alignas(32) uint32_t idx[8];
-            _mm256_store_si256(reinterpret_cast<__m256i *>(idx), std::bit_cast<__m256i>(index));
-            const auto *words = reinterpret_cast<const int *>(table);
-            return std::bit_cast<I>(_mm256_setr_epi32(
-                words[idx[0] * 2 + half], words[idx[1] * 2 + half],
-                words[idx[2] * 2 + half], words[idx[3] * 2 + half],
-                words[idx[4] * 2 + half], words[idx[5] * 2 + half],
-                words[idx[6] * 2 + half], words[idx[7] * 2 + half]));
+            return std::bit_cast<I>(_mm256_i32gather_epi32(
+                reinterpret_cast<const int *>(table), std::bit_cast<__m256i>(index * 2 + half), 4));
         }
         /** @return One selected metadata byte repeated within each column's word. */
         template <int Byte> static I repeatByte(I metadata)
@@ -168,35 +162,23 @@ namespace llaminar2::cpu::native_quantised::multi_scale
         template <int Half> static I signGrid(I values, I signs)
         {
             const auto bits = _mm256_set1_epi32(0x08040201 << (Half * 4));
-            const auto negative = _mm256_cmpeq_epi8(
-                _mm256_and_si256(std::bit_cast<__m256i>(signs), bits), bits);
+            const auto positive = _mm256_cmpeq_epi8(
+                _mm256_and_si256(std::bit_cast<__m256i>(signs), bits), _mm256_setzero_si256());
+            const auto negative = _mm256_xor_si256(positive, _mm256_set1_epi8(-1));
             return std::bit_cast<I>(_mm256_sub_epi8(
                 _mm256_xor_si256(std::bit_cast<__m256i>(values), negative), negative));
         }
-        /** @brief Load both four-byte halves via eight 64-bit scalar L1d loads + in-lane vshufps split. */
+        /** @brief Load both four-byte halves with the AVX2 gather geometry. */
         static inline __attribute__((always_inline)) void gridPair(const uint64_t *table, I index, I &low, I &high)
         {
-            alignas(32) uint32_t idx[8];
-            _mm256_store_si256(reinterpret_cast<__m256i *>(idx), std::bit_cast<__m256i>(index));
-            const __m128i lo0 = _mm_set_epi64x(static_cast<long long>(table[idx[1]]), static_cast<long long>(table[idx[0]]));
-            const __m128i lo1 = _mm_set_epi64x(static_cast<long long>(table[idx[3]]), static_cast<long long>(table[idx[2]]));
-            const __m128i hi0 = _mm_set_epi64x(static_cast<long long>(table[idx[5]]), static_cast<long long>(table[idx[4]]));
-            const __m128i hi1 = _mm_set_epi64x(static_cast<long long>(table[idx[7]]), static_cast<long long>(table[idx[6]]));
-            const __m256 p0 = _mm256_castsi256_ps(_mm256_set_m128i(hi0, lo0));
-            const __m256 p1 = _mm256_castsi256_ps(_mm256_set_m128i(hi1, lo1));
-            low = std::bit_cast<I>(_mm256_castps_si256(_mm256_shuffle_ps(p0, p1, 0x88)));
-            high = std::bit_cast<I>(_mm256_castps_si256(_mm256_shuffle_ps(p0, p1, 0xDD)));
+            low = grid(table, index, 0);
+            high = grid(table, index, 1);
         }
-        /** @brief Gather four source grid values for each output column (scalar L1d loads, zero vpgatherdd). */
-        static inline __attribute__((always_inline)) I grid4(const std::uint32_t *table, I index)
+        /** @brief Gather four source grid values for each output column. */
+        static I grid4(const std::uint32_t *table, I index)
         {
-            alignas(32) uint32_t idx[8];
-            _mm256_store_si256(reinterpret_cast<__m256i *>(idx), std::bit_cast<__m256i>(index));
-            return std::bit_cast<I>(_mm256_setr_epi32(
-                static_cast<int>(table[idx[0]]), static_cast<int>(table[idx[1]]),
-                static_cast<int>(table[idx[2]]), static_cast<int>(table[idx[3]]),
-                static_cast<int>(table[idx[4]]), static_cast<int>(table[idx[5]]),
-                static_cast<int>(table[idx[6]]), static_cast<int>(table[idx[7]])));
+            return std::bit_cast<I>(_mm256_i32gather_epi32(
+                reinterpret_cast<const int *>(table), std::bit_cast<__m256i>(index), 4));
         }
         /** @param source Four readable bytes of column-ordered nibbles.
          * @return Eight adjacent column nibbles widened to INT32.
@@ -774,8 +756,9 @@ namespace llaminar2::cpu::native_quantised::multi_scale
                 // signGrid tests one bit per value byte, so the shared sign
                 // byte must be replicated into every byte of each lane.
                 const I signs = Ops::template repeatByte<Q>(word(2));
-                I low = Ops::grid4(iq3xxs_grid, index_even);
-                I high = Ops::grid4(iq3xxs_grid, index_odd);
+                I low, high, unused;
+                Ops::gridPair(iq3xxs_grid64, index_even, low, unused);
+                Ops::gridPair(iq3xxs_grid64, index_odd, high, unused);
                 low = Ops::template signGrid<0>(low, signs);
                 high = Ops::template signGrid<1>(high, signs);
                 consume(low, high, Q * 8);
@@ -918,8 +901,9 @@ namespace llaminar2::cpu::native_quantised::multi_scale
                 // signGrid tests one bit per value byte, so the shared sign
                 // byte must be replicated into every byte of each lane.
                 const I signs = Ops::template repeatByte<Q>(word(2));
-                I low = Ops::grid4(iq3xxs_grid, index_even);
-                I high = Ops::grid4(iq3xxs_grid, index_odd);
+                I low, high, unused;
+                Ops::gridPair(iq3xxs_grid64, index_even, low, unused);
+                Ops::gridPair(iq3xxs_grid64, index_odd, high, unused);
                 const auto consume = [&]<int H>(I weights) {
                     weights = Ops::template signGrid<H>(weights, signs);
                     if constexpr (Lanes == 16)
@@ -968,7 +952,7 @@ namespace llaminar2::cpu::native_quantised::multi_scale
                     signs = Ops::template repeatByte<sign_byte % 4>(word(sign_byte / 4));
                 }
                 const auto consume = [&]<int H>(I weights) {
-                    if constexpr (Codebook != 16 && Codebook != 17)
+                    if constexpr (Codebook != 17)
                         weights = Ops::template signGrid<H>(weights, signs);
                     if constexpr (Lanes == 16)
                         weights ^= static_cast<int>(0x80808080u);
@@ -1410,13 +1394,6 @@ namespace llaminar2::cpu::native_quantised::multi_scale
                                     const std::array<float *, Rows> &output, int chunk, int begin, int end,
                                     bool accumulate, int partitions, int blocks_per_partition);
     }
-    namespace avx2_compact
-    {
-        template <int Codebook, std::size_t Rows, Reduction Tree, typename Packed>
-        inline void compactRowsAVX2(const Packed &packed, const std::array<const Q8_1Block *, Rows> &activation,
-                                    const std::array<float *, Rows> &output, int chunk, int begin, int end,
-                                    bool accumulate, int partitions, int blocks_per_partition);
-    }
 #endif
 
     /**
@@ -1439,37 +1416,20 @@ namespace llaminar2::cpu::native_quantised::multi_scale
         if (!packed.usesCompactMultiScale())
             throw std::invalid_argument("Compact multi-scale kernel requires its native encoding");
 #if defined(__AVX2__)
-        if constexpr (Lanes == 8)
-        {
+        // x86 owns dedicated contiguous leaves for the whole-block single-scale
+        // codebooks; their padded callers always pass complete 64-column chunks.
+        // Multi-row AVX2 tiles keep the traversal below: with all groups
+        // unrolled their accumulators and decode constants exceed the sixteen
+        // YMM registers and would spill in the K loop.
+        if constexpr (Lanes == 16 || (Lanes == 8 && Rows == 1))
             if (packed.codebook_id == 7 || packed.codebook_id == 11)
             {
                 if (columns != 64)
                     throw std::invalid_argument("x86 single-scale compact tiles require complete 64-column chunks");
                 if (packed.codebook_id == 7)
-                    return x86::singleScaleRows<7, 8, Rows, Reduction::Contiguous>(
+                    return x86::singleScaleRows<7, Lanes, Rows, Reduction::Contiguous>(
                         packed, activation, output, chunk, begin, end, accumulate, 1, 0);
-            }
-            if (columns == 64 && packed.codebook_id >= 9 && packed.codebook_id <= 17)
-            {
-                switch (packed.codebook_id)
-                {
-#define LLAMINAR_AVX2_COMPACT_DISP(C) case C: return avx2_compact::compactRowsAVX2<C, Rows, Reduction::Contiguous>(packed, activation, output, chunk, begin, end, accumulate, 1, 0)
-                LLAMINAR_AVX2_COMPACT_DISP(9);  LLAMINAR_AVX2_COMPACT_DISP(10); LLAMINAR_AVX2_COMPACT_DISP(11);
-                LLAMINAR_AVX2_COMPACT_DISP(12); LLAMINAR_AVX2_COMPACT_DISP(13); LLAMINAR_AVX2_COMPACT_DISP(14);
-                LLAMINAR_AVX2_COMPACT_DISP(15); LLAMINAR_AVX2_COMPACT_DISP(16); LLAMINAR_AVX2_COMPACT_DISP(17);
-#undef LLAMINAR_AVX2_COMPACT_DISP
-                }
-            }
-        }
-        else if constexpr (Lanes == 16)
-            if (packed.codebook_id == 7 || packed.codebook_id == 11)
-            {
-                if (columns != 64)
-                    throw std::invalid_argument("x86 single-scale compact tiles require complete 64-column chunks");
-                if (packed.codebook_id == 7)
-                    return x86::singleScaleRows<7, 16, Rows, Reduction::Contiguous>(
-                        packed, activation, output, chunk, begin, end, accumulate, 1, 0);
-                return x86::singleScaleRows<11, 16, Rows, Reduction::Contiguous>(
+                return x86::singleScaleRows<11, Lanes, Rows, Reduction::Contiguous>(
                     packed, activation, output, chunk, begin, end, accumulate, 1, 0);
             }
 #endif
@@ -1522,37 +1482,17 @@ namespace llaminar2::cpu::native_quantised::multi_scale
             static_cast<int64_t>(partitions) * blocks_per_partition > INT32_MAX)
             throw std::invalid_argument("Compact ordered dot requires its exact admitted K tree");
 #if defined(__AVX2__)
-        if constexpr (Lanes == 8)
-        {
+        // The x86 single-scale leaves also own the ordered tree (GPU-aligned
+        // expert decode), with the same partition starts and left fold.
+        if constexpr (Lanes == 16 || (Lanes == 8 && Rows == 1))
             if (packed.codebook_id == 7 || packed.codebook_id == 11)
             {
                 if (columns != 64)
                     throw std::invalid_argument("x86 single-scale compact tiles require complete 64-column chunks");
                 if (packed.codebook_id == 7)
-                    return x86::singleScaleRows<7, 8, Rows, Reduction::OrderedPartitions>(
+                    return x86::singleScaleRows<7, Lanes, Rows, Reduction::OrderedPartitions>(
                         packed, activation, output, chunk, 0, blocks, false, partitions, blocks_per_partition);
-            }
-            if (columns == 64 && packed.codebook_id >= 9 && packed.codebook_id <= 17)
-            {
-                switch (packed.codebook_id)
-                {
-#define LLAMINAR_AVX2_COMPACT_ORD(C) case C: return avx2_compact::compactRowsAVX2<C, Rows, Reduction::OrderedPartitions>(packed, activation, output, chunk, 0, blocks, false, partitions, blocks_per_partition)
-                LLAMINAR_AVX2_COMPACT_ORD(9);  LLAMINAR_AVX2_COMPACT_ORD(10); LLAMINAR_AVX2_COMPACT_ORD(11);
-                LLAMINAR_AVX2_COMPACT_ORD(12); LLAMINAR_AVX2_COMPACT_ORD(13); LLAMINAR_AVX2_COMPACT_ORD(14);
-                LLAMINAR_AVX2_COMPACT_ORD(15); LLAMINAR_AVX2_COMPACT_ORD(16); LLAMINAR_AVX2_COMPACT_ORD(17);
-#undef LLAMINAR_AVX2_COMPACT_ORD
-                }
-            }
-        }
-        else if constexpr (Lanes == 16)
-            if (packed.codebook_id == 7 || packed.codebook_id == 11)
-            {
-                if (columns != 64)
-                    throw std::invalid_argument("x86 single-scale compact tiles require complete 64-column chunks");
-                if (packed.codebook_id == 7)
-                    return x86::singleScaleRows<7, 16, Rows, Reduction::OrderedPartitions>(
-                        packed, activation, output, chunk, 0, blocks, false, partitions, blocks_per_partition);
-                return x86::singleScaleRows<11, 16, Rows, Reduction::OrderedPartitions>(
+                return x86::singleScaleRows<11, Lanes, Rows, Reduction::OrderedPartitions>(
                     packed, activation, output, chunk, 0, blocks, false, partitions, blocks_per_partition);
             }
 #endif
@@ -1577,6 +1517,5 @@ namespace llaminar2::cpu::native_quantised::multi_scale
 
 #if defined(__AVX2__)
 #include "CPUNativeQuantisedSingleScaleX86Kernels.h"
-#include "CPUNativeQuantisedAVX2CompactKernels.h"
 #endif
 #undef LLAMINAR_MULTISCALE_EXACT

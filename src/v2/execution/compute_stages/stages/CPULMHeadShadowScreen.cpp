@@ -969,67 +969,86 @@ namespace
             }
             const std::int32_t *lo_kb = lo_pack + static_cast<std::size_t>(kb) * 32u + r0_in_strip;
             const std::int32_t *hi_kb = hi_pack + static_cast<std::size_t>(kb) * 32u + r0_in_strip;
-            __m256i s0[Rows];
+            __m256i s0[Rows], s1[Rows];
 #pragma GCC unroll 4
             for (int r = 0; r < Rows; ++r)
+            {
                 s0[r] = _mm256_setzero_si256();
+                s1[r] = _mm256_setzero_si256();
+            }
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
 #pragma GCC unroll 1
+#endif
             for (int j4 = 0; j4 < 4; ++j4)
             {
                 const __m256i r0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p + static_cast<std::size_t>(j4) * 64u));
-                const __m256i r0_lo = _mm256_and_si256(r0, mask0f);
-                const __m256i r0_hi = _mm256_and_si256(_mm256_srli_epi16(r0, 4), mask0f);
+                const __m256i r1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p + static_cast<std::size_t>(j4) * 64u + 32u));
+                {
+                    const __m256i r0_lo = _mm256_and_si256(r0, mask0f);
+                    const __m256i r1_lo = _mm256_and_si256(r1, mask0f);
 #pragma GCC unroll 4
-                for (int r = 0; r < Rows; ++r)
-                    s0[r] = _mm256_add_epi16(s0[r], _mm256_add_epi16(
-                        _mm256_maddubs_epi16(r0_lo, _mm256_set1_epi32(lo_kb[j4 * 8 + r])),
-                        _mm256_maddubs_epi16(r0_hi, _mm256_set1_epi32(hi_kb[j4 * 8 + r]))));
+                    for (int r = 0; r < Rows; ++r)
+                    {
+                        const __m256i alo = _mm256_set1_epi32(lo_kb[j4 * 8 + r]);
+                        s0[r] = _mm256_add_epi16(s0[r], _mm256_maddubs_epi16(r0_lo, alo));
+                        s1[r] = _mm256_add_epi16(s1[r], _mm256_maddubs_epi16(r1_lo, alo));
+                    }
+                }
+                {
+                    const __m256i r0_hi = _mm256_and_si256(_mm256_srli_epi16(r0, 4), mask0f);
+                    const __m256i r1_hi = _mm256_and_si256(_mm256_srli_epi16(r1, 4), mask0f);
+#pragma GCC unroll 4
+                    for (int r = 0; r < Rows; ++r)
+                    {
+                        const __m256i ahi = _mm256_set1_epi32(hi_kb[j4 * 8 + r]);
+                        s0[r] = _mm256_add_epi16(s0[r], _mm256_maddubs_epi16(r0_hi, ahi));
+                        s1[r] = _mm256_add_epi16(s1[r], _mm256_maddubs_epi16(r1_hi, ahi));
+                    }
+                }
+#if defined(__GNUC__) || defined(__clang__)
+                if constexpr (Rows == 4)
+                    asm volatile("" : "+x"(s0[0]), "+x"(s1[0]), "+x"(s0[1]), "+x"(s1[1]),
+                                      "+x"(s0[2]), "+x"(s1[2]), "+x"(s0[3]), "+x"(s1[3]));
+                else if constexpr (Rows == 3)
+                    asm volatile("" : "+x"(s0[0]), "+x"(s1[0]), "+x"(s0[1]), "+x"(s1[1]),
+                                      "+x"(s0[2]), "+x"(s1[2]));
+                else
+                    asm volatile("" : "+x"(s0[0]), "+x"(s1[0]), "+x"(s0[1]), "+x"(s1[1]));
+#endif
             }
+#if defined(__GNUC__) || defined(__clang__)
+            asm volatile("" ::: "memory");
+#endif
 #if defined(__F16C__)
             const __m256 dw_lo = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(sc)));
+            const __m256 dw_hi = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(sc + 16u)));
 #else
             const auto *ds0 = reinterpret_cast<const std::uint16_t *>(sc);
             const __m256 dw_lo = _mm256_setr_ps(
                 fp16_to_fp32(ds0[0]), fp16_to_fp32(ds0[1]), fp16_to_fp32(ds0[2]), fp16_to_fp32(ds0[3]),
                 fp16_to_fp32(ds0[4]), fp16_to_fp32(ds0[5]), fp16_to_fp32(ds0[6]), fp16_to_fp32(ds0[7]));
+            const auto *ds1 = reinterpret_cast<const std::uint16_t *>(sc + 16u);
+            const __m256 dw_hi = _mm256_setr_ps(
+                fp16_to_fp32(ds1[0]), fp16_to_fp32(ds1[1]), fp16_to_fp32(ds1[2]), fp16_to_fp32(ds1[3]),
+                fp16_to_fp32(ds1[4]), fp16_to_fp32(ds1[5]), fp16_to_fp32(ds1[6]), fp16_to_fp32(ds1[7]));
 #endif
             const float *da_kb = da_pack + static_cast<std::size_t>(kb) * 8u + r0_in_strip;
             const float *n8_kb = neg8_pack + static_cast<std::size_t>(kb) * 8u + r0_in_strip;
 #pragma GCC unroll 4
             for (int r = 0; r < Rows; ++r)
             {
-                const __m256 d_fp = _mm256_cvtepi32_ps(_mm256_madd_epi16(s0[r], ones16));
-                const __m256 v = _mm256_fmadd_ps(dw_lo, _mm256_fmadd_ps(d_fp, _mm256_set1_ps(da_kb[r]), _mm256_set1_ps(n8_kb[r])), _mm256_load_ps(acc_lo[r]));
-                _mm256_store_ps(acc_lo[r], v);
-                s0[r] = _mm256_setzero_si256();
+                const __m256 da_v = _mm256_set1_ps(da_kb[r]);
+                const __m256 n8_v = _mm256_set1_ps(n8_kb[r]);
+                const __m256 d0_fp = _mm256_cvtepi32_ps(_mm256_madd_epi16(s0[r], ones16));
+                const __m256 d1_fp = _mm256_cvtepi32_ps(_mm256_madd_epi16(s1[r], ones16));
+                _mm256_store_ps(acc_lo[r], _mm256_fmadd_ps(dw_lo, _mm256_fmadd_ps(d0_fp, da_v, n8_v), _mm256_load_ps(acc_lo[r])));
+                _mm256_store_ps(acc_hi[r], _mm256_fmadd_ps(dw_hi, _mm256_fmadd_ps(d1_fp, da_v, n8_v), _mm256_load_ps(acc_hi[r])));
             }
-#pragma GCC unroll 1
-            for (int j4 = 0; j4 < 4; ++j4)
-            {
-                const __m256i r1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p + static_cast<std::size_t>(j4) * 64u + 32u));
-                const __m256i r1_lo = _mm256_and_si256(r1, mask0f);
-                const __m256i r1_hi = _mm256_and_si256(_mm256_srli_epi16(r1, 4), mask0f);
-#pragma GCC unroll 4
-                for (int r = 0; r < Rows; ++r)
-                    s0[r] = _mm256_add_epi16(s0[r], _mm256_add_epi16(
-                        _mm256_maddubs_epi16(r1_lo, _mm256_set1_epi32(lo_kb[j4 * 8 + r])),
-                        _mm256_maddubs_epi16(r1_hi, _mm256_set1_epi32(hi_kb[j4 * 8 + r]))));
-            }
-#if defined(__F16C__)
-            const __m256 dw_hi = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(sc + 16u)));
-#else
-            const auto *ds1 = reinterpret_cast<const std::uint16_t *>(sc + 16u);
-            const __m256 dw_hi = _mm256_setr_ps(
-                fp16_to_fp32(ds1[0]), fp16_to_fp32(ds1[1]), fp16_to_fp32(ds1[2]), fp16_to_fp32(ds1[3]),
-                fp16_to_fp32(ds1[4]), fp16_to_fp32(ds1[5]), fp16_to_fp32(ds1[6]), fp16_to_fp32(ds1[7]));
+#if defined(__GNUC__) || defined(__clang__)
+            asm volatile("" ::: "memory");
 #endif
-#pragma GCC unroll 4
-            for (int r = 0; r < Rows; ++r)
-            {
-                const __m256 d_fp = _mm256_cvtepi32_ps(_mm256_madd_epi16(s0[r], ones16));
-                const __m256 v = _mm256_fmadd_ps(dw_hi, _mm256_fmadd_ps(d_fp, _mm256_set1_ps(da_kb[r]), _mm256_set1_ps(n8_kb[r])), _mm256_load_ps(acc_hi[r]));
-                _mm256_store_ps(acc_hi[r], v);
-            }
         }
 #pragma GCC unroll 4
         for (int r = 0; r < Rows; ++r)
@@ -2028,6 +2047,22 @@ bool CPULMHeadShadowEngine::executeInTeam(
         {
             const __m512 vth = _mm512_set1_ps(my_topk[cap - 1].score);
             unsigned m0 = static_cast<unsigned>(_mm512_cmp_ps_mask(_mm512_load_ps(s), vth, _CMP_GE_OQ));
+            while (m0)
+            {
+                const int k = std::countr_zero(m0);
+                m0 &= m0 - 1u;
+                insertTopK<false>(my_topk, my_topk_cnt, cap, s[k], r0 + k);
+            }
+            return;
+        }
+#endif
+#if defined(__AVX2__)
+        if (isa >= ISALevel::AVX2 && my_topk_cnt == cap)
+        {
+            const __m256 vth = _mm256_set1_ps(my_topk[cap - 1].score);
+            unsigned m0 =
+                static_cast<unsigned>(_mm256_movemask_ps(_mm256_cmp_ps(_mm256_load_ps(s + 0), vth, _CMP_GE_OQ))) |
+                (static_cast<unsigned>(_mm256_movemask_ps(_mm256_cmp_ps(_mm256_load_ps(s + 8), vth, _CMP_GE_OQ))) << 8u);
             while (m0)
             {
                 const int k = std::countr_zero(m0);

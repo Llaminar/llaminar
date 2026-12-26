@@ -1289,6 +1289,15 @@ namespace llaminar2::cpu::native_quantised
                     const bool is_last_sb = (last == kb_end);
                     const auto *bases = reinterpret_cast<const std::uint16_t *>(data + geometry.headerOffset(0, first));
                     const auto *sb_unit0 = data + geometry.blockOffset(0, first);
+                    const char *const next_sb = (last < kb_end)
+                        ? reinterpret_cast<const char *>(data + geometry.blockOffset(0, last))
+                        : nullptr;
+                    if (next_sb)
+                    {
+                        const char *const nh = reinterpret_cast<const char *>(data + geometry.headerOffset(0, last));
+                        _mm_prefetch(nh, _MM_HINT_T0);
+                        _mm_prefetch(nh + 64, _MM_HINT_T0);
+                    }
                     int low_shift[Rows][8];
                     int high_shift[Rows][8];
                     float act_scale[Rows][8];
@@ -1320,32 +1329,29 @@ namespace llaminar2::cpu::native_quantised
                                 fp[r] = _mm256_load_ps(fp_spill[r][s]);
                         }
                         const auto *unit = sb_unit0;
+                        const char *pf_unit = next_sb;
+                        const size_t pf_n_off = static_cast<size_t>(s & 3) * 64u;
                         for (int t = 0; t < nb; ++t, unit += geometry.block_stride)
                         {
-                            if (s == 0 && (t + 1 < nb || last < kb_end))
+                            // Spread all 26 cache lines (1,664 B) of the NEXT superblock's block `t`
+                            // evenly across s=0..7 (~1 full superblock ahead, 100% cache-line coverage).
+                            if (pf_unit)
                             {
-                                const char *pf = (t + 1 < nb)
-                                    ? reinterpret_cast<const char *>(unit + geometry.block_stride)
-                                    : reinterpret_cast<const char *>(data + geometry.blockOffset(0, last));
-                                _mm_prefetch(pf + 0, _MM_HINT_T0);
-                                _mm_prefetch(pf + 256, _MM_HINT_T0);
-                                _mm_prefetch(pf + 512, _MM_HINT_T0);
-                                _mm_prefetch(pf + 768, _MM_HINT_T0);
-                                _mm_prefetch(pf + 1024, _MM_HINT_T0);
-                                _mm_prefetch(pf + 1280, _MM_HINT_T0);
-                                _mm_prefetch(pf + 1536, _MM_HINT_T0);
-                            }
-                            else if (s == 4 && (t + 1 < nb || last < kb_end))
-                            {
-                                const char *pf = (t + 1 < nb)
-                                    ? reinterpret_cast<const char *>(unit + geometry.block_stride)
-                                    : reinterpret_cast<const char *>(data + geometry.blockOffset(0, last));
-                                _mm_prefetch(pf + 128, _MM_HINT_T0);
-                                _mm_prefetch(pf + 384, _MM_HINT_T0);
-                                _mm_prefetch(pf + 640, _MM_HINT_T0);
-                                _mm_prefetch(pf + 896, _MM_HINT_T0);
-                                _mm_prefetch(pf + 1152, _MM_HINT_T0);
-                                _mm_prefetch(pf + 1408, _MM_HINT_T0);
+                                if (s < 4)
+                                {
+                                    _mm_prefetch(pf_unit + pf_n_off + 0u, _MM_HINT_T0);
+                                    _mm_prefetch(pf_unit + pf_n_off + 256u, _MM_HINT_T0);
+                                    _mm_prefetch(pf_unit + pf_n_off + 512u, _MM_HINT_T0);
+                                    _mm_prefetch(pf_unit + pf_n_off + 768u, _MM_HINT_T0);
+                                }
+                                else
+                                {
+                                    _mm_prefetch(pf_unit + 1024u + pf_n_off, _MM_HINT_T0);
+                                    _mm_prefetch(pf_unit + 1280u + pf_n_off, _MM_HINT_T0);
+                                    if (s < 6)
+                                        _mm_prefetch(pf_unit + 1536u + pf_n_off, _MM_HINT_T0);
+                                }
+                                pf_unit += geometry.block_stride;
                             }
                             const uint8_t *const nb_p = unit + z * 64 + z_half * 32;
                             const uint8_t *const hb_p = unit + 1024 + z * 16;

@@ -31,6 +31,7 @@
 #include "CPUNativeQuantisedQ6Kernels.h"
 #include "CPUNativeQuantisedQ5X86Kernels.h"
 #include "CPUNativeQuantisedMultiScaleKernels.h"
+#include "CPUNativeQuantisedAVX2CompactKernels.h"
 #include "CPUNativeQuantisedPackedWeightsSIMD.h"
 #include "CPUNativeQuantisedOutputVector.h"
 #include "VNNIEmulation.h"
@@ -1149,8 +1150,8 @@ namespace llaminar2::cpu::native_quantised
                 chunk, kb_start, kb_end, accumulate);
         if (packed.usesCompactMultiScale())
         {
-            multi_scale::dispatch<8>(packed, std::array{A_q8}, std::array{C},
-                                     chunk, kb_start, kb_end, accumulate);
+            multi_scale::avx2_compact::dispatchAVX2(packed, std::array{A_q8}, std::array{C},
+                                                    chunk, kb_start, kb_end, accumulate);
             return;
         }
         if (packed.usesQ6KNativeDualScale())
@@ -1512,8 +1513,8 @@ namespace llaminar2::cpu::native_quantised
                 chunk, kb_start, kb_end, accumulate);
         if (packed.usesCompactMultiScale())
         {
-            multi_scale::dispatch<8>(packed, std::array{A_q8_row0, A_q8_row1},
-                                     std::array{C_row0, C_row1}, chunk, kb_start, kb_end, accumulate);
+            multi_scale::avx2_compact::dispatchAVX2(packed, std::array{A_q8_row0, A_q8_row1},
+                                                    std::array{C_row0, C_row1}, chunk, kb_start, kb_end, accumulate);
             return;
         }
         if (packed.usesQ6KNativeDualScale())
