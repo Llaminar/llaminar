@@ -854,7 +854,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
             }
             else if constexpr (Selected)
             {
-                if (job == Jobs::IndexState && scoring()) // Without scores see lateIndexJob().
+                if (job == Jobs::IndexState && !RowsSchedule::sharesLateIndex(rows, scoring())) // Otherwise see lateIndexJob().
                     commitRows<128, CompressedStream::Indexer, IndexerStorage::HopperE4M3>(rows, int(start()),
                         [&](unsigned r) { return stateOf(args.compressedIndexer, all[r], all[r].indexerKV, all[r].indexerScore); }, completes,
                         [&](unsigned r) { all.phase(r).await(IndexState, stateBlocks()); }, [&](unsigned r) { all.phase(r).arrive(IndexCommit); }, banks[0].discarded,
@@ -1048,7 +1048,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         }
         // Without scores nobody in this grid reads the state of the index. Committed among the first jobs, it would delay the low-rank panel of that block, and all wait for it.
         if constexpr (Selected)
-            if (const unsigned late = RowsSchedule::lateIndexJob(roles(), b()); !scoring() && late <= rows)
+            if (const unsigned late = RowsSchedule::lateIndexJob(roles(), b()); RowsSchedule::sharesLateIndex(rows, scoring()) && late <= rows)
             {
                 __syncthreads();
                 const auto of = [&](unsigned r) { return stateOf(args.compressedIndexer, all[r], all[r].indexerKV, all[r].indexerScore); };

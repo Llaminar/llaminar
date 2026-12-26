@@ -90,7 +90,14 @@ namespace llaminar2::deepseek4::decode_flow
          */
         DSV4_ROWS_HD static unsigned ringRow(const PreAttentionSchedule &s, unsigned b) noexcept { return s.grid - 1u - b; }
         /**
-         * @return Share of block @p b in the state of the index if the forward scores nothing. 0: the pool entries. 1 + r: the carried state of row r. More: none. The blocks
+         * @return Whether the state of the index is committed by the blocks of lateIndexJob(). The scores read it, so a forward that scores needs it early. Without scores one
+         * block could still commit it before its low-rank panel. From four rows on this panel would be the last one, and the output projection would wait for it. With fewer
+         * rows it is in time, and the late blocks would be the last ones of the grid (measured on an H100 with real weights: 1.5 us slower at two and three rows, 6 us
+         * faster at four).
+         */
+        DSV4_ROWS_HD static bool sharesLateIndex(unsigned rows, bool scoring) noexcept { return !scoring && rows >= 4u; }
+        /**
+         * @return Share of block @p b in the state of the index if sharesLateIndex(). 0: the pool entries. 1 + r: the carried state of row r. More: none. The blocks
          * next to those of ringRow() do this behind their low-rank panels.
          */
         DSV4_ROWS_HD static unsigned lateIndexJob(const PreAttentionSchedule &s, unsigned b) noexcept { return ringRow(s, b) - kMaxRows; }

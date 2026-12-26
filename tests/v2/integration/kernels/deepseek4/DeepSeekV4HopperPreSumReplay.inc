@@ -418,7 +418,7 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
         DeviceBuffer<std::uint8_t> saved(undoBytes), savedTwin(undoBytes), undoTable(backend::VerifierUndoProgram::tableBytes(2));
         for (auto *bank : {&saved, &savedTwin}) upload(*bank, std::vector<std::uint8_t>(bank->count)); // Their padding is never written.
         DeviceBuffer<std::int32_t> counts(2); // Rows of the forward, rows that stay.
-        for (const unsigned count : {1u, 3u, most})
+        for (const unsigned count : {1u, 3u, 4u, most}) // From four rows on, other blocks commit the state of the index.
         {
             SCOPED_TRACE(count);
             CUDA_OK(cudaStreamSynchronize(stream_));
