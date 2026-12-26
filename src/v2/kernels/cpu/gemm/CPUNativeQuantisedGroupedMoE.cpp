@@ -1890,7 +1890,6 @@ namespace
         const int k_tiles = m.k_tiles;
         const int bpt = m.k_blocks_per_tile;
         const bool bounded = (cols < kChunkCols);
-        bool handled_by_avx512_panel = false;
 
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
         // Unified zero-spill AVX-512 L1d panel prefill across all 18 non-Q8 codebooks
@@ -1898,7 +1897,6 @@ namespace
         // IQ2_S/IQ2_XS/IQ2_XXS/Q2_K, IQ1_S/IQ1_M) with 0-ULP serial M=1 equivalence.
         if (isa >= ISALevel::AVX512 && codebook_panels::supportsCodebookPanelAVX512(packed))
         {
-            handled_by_avx512_panel = true;
             if (purpose == ProjectionRowsPurpose::Prefill &&
                 strip_rows >= codebook_panels::codebookPanelMinPrefillRowsAVX512(packed))
             {
@@ -1915,7 +1913,8 @@ namespace
         // Unified zero-spill 4x16 AVX2 L1d panel across all 23 NativeQuantised codebooks
         // (including zero-copy Q8_0/Q8_1/Q8_K) for both prefill and grouped MTP verifier
         // (M >= 3): reads weights 1.0x from DRAM instead of ceil(M/4) or ceil(M/2) passes.
-        if (isa >= ISALevel::AVX2 && !handled_by_avx512_panel &&
+        // Strictly gated to ISALevel::AVX2 so AVX-512 hosts never fall into 256-bit AVX2.
+        if (isa == ISALevel::AVX2 &&
             codebook_panels_avx2::supportsCodebookPanelAVX2(packed) &&
             strip_rows >= codebook_panels_avx2::codebookPanelMinRowsAVX2(packed))
         {
@@ -1933,7 +1932,7 @@ namespace
         // Plain nibble formats (IQ4_XS, Q4_K) stay on direct nibbleSingleScaleRowsAVX2
         // (320-377 GMAC/s on Zen 2 vs 190-280 GMAC/s for L1d panel store/reload).
         if (purpose == ProjectionRowsPurpose::Prefill && strip_rows >= 4 &&
-            (isa >= ISALevel::AVX2) && !handled_by_avx512_panel)
+            isa == ISALevel::AVX2)
         {
             const auto panel_fmt = x86_panel::formatFor(packed.encoding, packed.codebook_id);
             const bool avx2_panel_wins =
@@ -1942,12 +1941,8 @@ namespace
                 (panel_fmt != x86_panel::Format::Q4K);
             if (avx2_panel_wins)
             {
-                int lanes = 8;
-#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
-                if (isa >= ISALevel::AVX512)
-                    lanes = 16;
-#endif
-                const int strip_w = (lanes == 16) ? x86_panel::wide_strip : 8;
+                const int lanes = 8;
+                const int strip_w = 8;
                 const int parts = std::max(1, k_tiles);
                 const size_t need = x86_panel::workerFloats(panel_fmt, strip_w, strip_rows, k_blocks, parts);
                 // Max stack slot: 8 blocks * 10 planes * 64 + 64 rows * 64 = 9216 floats (36 KiB).
@@ -1962,8 +1957,6 @@ namespace
                 }
             }
         }
-#else
-        (void)handled_by_avx512_panel;
 #endif
 
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
@@ -2940,7 +2933,7 @@ namespace
         }
 #endif
 #if defined(__AVX2__)
-        if (cols == 64 && isa >= ISALevel::AVX2)
+        if (cols == 64 && isa == ISALevel::AVX2)
         {
             if (policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
             {
@@ -6028,7 +6021,7 @@ void CPUNativeQuantisedGemmKernel::project_multi_row_chunk_krange(
     }
 #endif
 #if defined(__AVX2__)
-    if (isa >= ISALevel::AVX2)
+    if (isa == ISALevel::AVX2)
     {
         if (codebook_panels_avx2::supportsCodebookPanelAVX2(packed) &&
             live_rows >= codebook_panels_avx2::codebookPanelMinRowsAVX2(packed))

@@ -5142,7 +5142,7 @@ namespace llaminar2
                         }
 #endif
 #if defined(__AVX2__) && defined(__FMA__)
-                        if (activeISALevel() >= ISALevel::AVX2 && m >= 16 && transpose_B &&
+                        if (activeISALevel() == ISALevel::AVX2 && m >= 16 && transpose_B &&
                             alpha == 1.0f && beta == 0.0f &&
                             !FloatingOutputPartitionScope::requiresFixedColumns(*this, n) &&
                             !cpuFloatingProjectionRows(m))
@@ -5232,7 +5232,7 @@ namespace llaminar2
                         }
 #endif
 #if defined(__AVX2__) && defined(__FMA__)
-                        if (activeISALevel() >= ISALevel::AVX2 && m >= 16 && transpose_B &&
+                        if (activeISALevel() == ISALevel::AVX2 && m >= 16 && transpose_B &&
                             alpha == 1.0f && beta == 0.0f &&
                             !FloatingOutputPartitionScope::requiresFixedColumns(*this, n) &&
                             !cpuFloatingProjectionRows(m))
@@ -5432,7 +5432,7 @@ namespace llaminar2
                         }
 #endif
 #if defined(__AVX2__) && defined(__FMA__)
-                        if (activeISALevel() >= ISALevel::AVX2 && m >= 16 && transpose_B &&
+                        if (activeISALevel() == ISALevel::AVX2 && m >= 16 && transpose_B &&
                             alpha == 1.0f && beta == 0.0f &&
                             !FloatingOutputPartitionScope::requiresFixedColumns(*this, n) &&
                             !cpuFloatingProjectionRows(m))
@@ -5522,7 +5522,7 @@ namespace llaminar2
                         }
 #endif
 #if defined(__AVX2__) && defined(__FMA__)
-                        if (activeISALevel() >= ISALevel::AVX2 && m >= 16 && transpose_B &&
+                        if (activeISALevel() == ISALevel::AVX2 && m >= 16 && transpose_B &&
                             alpha == 1.0f && beta == 0.0f &&
                             !FloatingOutputPartitionScope::requiresFixedColumns(*this, n) &&
                             !cpuFloatingProjectionRows(m))
@@ -5754,7 +5754,7 @@ namespace llaminar2
                     const auto *weights =
                         dynamic_cast<const FP16Tensor *>(weight_tensor_);
 #if defined(__AVX2__) && defined(__FMA__)
-                    if (weights && activeISALevel() >= ISALevel::AVX2 && m >= 16 &&
+                    if (weights && activeISALevel() == ISALevel::AVX2 && m >= 16 &&
                         alpha == 1.0f && beta == 0.0f &&
                         !FloatingOutputPartitionScope::requiresFixedColumns(*this, n) &&
                         !cpuFloatingProjectionRows(m))
@@ -5783,7 +5783,7 @@ namespace llaminar2
                     const auto *weights =
                         dynamic_cast<const BF16Tensor *>(weight_tensor_);
 #if defined(__AVX2__) && defined(__FMA__)
-                    if (weights && activeISALevel() >= ISALevel::AVX2 && m >= 16 &&
+                    if (weights && activeISALevel() == ISALevel::AVX2 && m >= 16 &&
                         alpha == 1.0f && beta == 0.0f &&
                         !FloatingOutputPartitionScope::requiresFixedColumns(*this, n) &&
                         !cpuFloatingProjectionRows(m))
@@ -6285,7 +6285,7 @@ namespace llaminar2
 #if defined(__AVX2__) && defined(__FMA__)
                 if (mixed_fp32_activation &&
                     numerical_policy_ == NumericalPolicy::BackendNative &&
-                    activeISALevel() >= ISALevel::AVX2 &&
+                    activeISALevel() == ISALevel::AVX2 &&
                     projections.size() <= 16u &&
                     !cpuFloatingProjectionRows(m))
                 {

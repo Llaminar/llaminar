@@ -5048,7 +5048,7 @@ namespace llaminar2::cpu::native_quantised
         }
 #endif
 #if defined(__AVX2__)
-        if (activeISALevel() >= ISALevel::AVX2 &&
+        if (activeISALevel() == ISALevel::AVX2 &&
             input && output && live_rows >= 2 && physical_m >= live_rows &&
             n == packed_.N && k == packed_.K &&
             input->native_type() == TensorType::FP32 &&

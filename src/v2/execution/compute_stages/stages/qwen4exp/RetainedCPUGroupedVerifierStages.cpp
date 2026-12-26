@@ -876,7 +876,7 @@ namespace
                     }
 #endif
 #if defined(__AVX2__)
-                    if (isa >= ISALevel::AVX2 && (K % 256) == 0 && (N % 4) == 0)
+                    if (isa == ISALevel::AVX2 && (K % 256) == 0 && (N % 4) == 0)
                     {
                         if (live_rows == 1)
                         {
@@ -971,7 +971,7 @@ namespace
                     }
 #endif
 #if defined(__AVX2__)
-                    if (isa >= ISALevel::AVX2 && (K % 256) == 0 && (N % 4) == 0)
+                    if (isa == ISALevel::AVX2 && (K % 256) == 0 && (N % 4) == 0)
                     {
                         if (live_rows == 1)
                         {
@@ -1143,7 +1143,7 @@ namespace
             }
 #endif
 #if defined(__AVX2__)
-            if (isa >= ISALevel::AVX2 && (K % 256) == 0 && (N0 % 4) == 0 && (N1 % 4) == 0 &&
+            if (isa == ISALevel::AVX2 && (K % 256) == 0 && (N0 % 4) == 0 && (N1 % 4) == 0 &&
                 (p0.fp_weight_type == TensorType::BF16 || p0.fp_weight_type == TensorType::FP16))
             {
                 auto run_paired_avx2 = [&]<TensorType WT>() {
@@ -4096,7 +4096,7 @@ namespace
                     }
 #endif
 #if defined(__AVX2__)
-                    if (!quad_done && r.gate_type != TensorType::FP32 && r.isa >= ISALevel::AVX2 &&
+                    if (!quad_done && r.gate_type != TensorType::FP32 && r.isa == ISALevel::AVX2 &&
                         (r.d_model % 256) == 0 && (local_experts % 4) == 0)
                     {
                         if (live == 1)
@@ -5384,7 +5384,7 @@ namespace
                     }
 #endif
 #if defined(__AVX2__)
-                    if (r.isa >= ISALevel::AVX2 && (K % 256) == 0 && (col_count % 4) == 0)
+                    if (r.isa == ISALevel::AVX2 && (K % 256) == 0 && (col_count % 4) == 0)
                     {
                         if (live == 1)
                         {
@@ -5493,7 +5493,7 @@ namespace
                     }
 #endif
 #if defined(__AVX2__)
-                    if (r.isa >= ISALevel::AVX2 && (K % 256) == 0 && (col_count % 4) == 0)
+                    if (r.isa == ISALevel::AVX2 && (K % 256) == 0 && (col_count % 4) == 0)
                     {
                         if (live == 1)
                         {
@@ -5685,7 +5685,7 @@ namespace
 #endif
 #if defined(__AVX2__)
                     if ((live == 1) && !key_native && !val_native &&
-                        r.isa >= ISALevel::AVX2 &&
+                        r.isa == ISALevel::AVX2 &&
                         key_proj_.transpose_b && val_proj_.transpose_b &&
                         key_proj_.fp_weight_data != nullptr && val_proj_.fp_weight_data != nullptr &&
                         key_proj_.fp_weight_type == TensorType::BF16 &&

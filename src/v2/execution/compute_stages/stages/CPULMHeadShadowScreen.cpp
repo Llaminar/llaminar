@@ -2057,7 +2057,7 @@ bool CPULMHeadShadowEngine::executeInTeam(
         }
 #endif
 #if defined(__AVX2__)
-        if (isa >= ISALevel::AVX2 && my_topk_cnt == cap)
+        if (isa == ISALevel::AVX2 && my_topk_cnt == cap)
         {
             const __m256 vth = _mm256_set1_ps(my_topk[cap - 1].score);
             unsigned m0 =
