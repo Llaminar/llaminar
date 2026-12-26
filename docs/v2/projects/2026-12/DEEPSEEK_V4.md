@@ -714,6 +714,33 @@ than two standard errors. How much each change contributes was not timed separat
 change: all 330 full-vocabulary rows including resets equal the previous build bit for bit, the
 kernel and verifier replays pass, and 2 CUDA + 2 CPU (static and dynamic) return the same 56 IDs each.
 
+### Decode time without the prompt restore
+
+Dec 26. Until now decode time per step was (time of the 130-ID requests − time of the two-ID requests) / 128.
+Both times include restoring the 32K prompt from RAM. The restore takes 60 to 280 ms, depends on other CPU
+load and does not cancel: under foreign load two servers reported 3.77 and 4.99 ms while their decode loops
+both took 4.62 ms. The metric is now the engine's decode time of the 130-ID requests / 129. The stored raw
+data of the earlier rounds, evaluated again (standard error in brackets):
+
+| Builds | Services per build | Old formula, ms | Decode only, ms |
+|---|---:|---:|---:|
+| `d42e1887e` → 16-byte row loads | 2 | −0.156 (0.013) | −0.159 (0.001) |
+| 16-byte row loads → terminal head on 32 blocks | 4 | −0.083 (0.034) | −0.080 (0.001) |
+| Terminal head → idle blocks (`c36ae0bdc`) | 16 | −0.064 (0.015) | −0.062 (0.001) |
+| Terminal head → first trial below | 4 | +0.001 (0.038) | −0.028 (0.001) |
+| Terminal head → second trial below | 8 | −0.003 (0.024) | −0.024 (0.001) |
+| Terminal head → third trial below | 16 | −0.012 (0.017) | −0.024 (0.001) |
+| Idle blocks → last trial below | 16 | +0.008 (0.019) | −0.006 (0.001) |
+
+The published gains stand. The first three trials were small real gains; they are in the branch. The last
+one stays out: builds that only change prefill differ by up to 0.011 ms in decode as well, which the
+standard error does not show. A decode change now has to exceed 0.015 ms and two standard errors.
+This metric was chosen after seeing disturbed rounds, not before.
+
+*Rejected with it:* key and value blocks of layers without a shortlist run their arithmetic once in advance
+while they wait for the scores. Results are identical (12 replay cases, 19 replies), decode is 4.618 against
+4.614 ms (4 services per build).
+
 ### Decode trials without a proven gain of their own (2026-12-24)
 
 The first three are in the branch since `c36ae0bdc`, as part of the build above. All three equal the

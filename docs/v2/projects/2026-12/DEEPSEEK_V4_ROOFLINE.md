@@ -9,11 +9,11 @@ Burst rates below. Earlier PerfStats-enabled trials are [diagnostic only](DEEPSE
 | Phase | Useful time | 90% requires | Measured | Fraction |
 |---|---:|---:|---:|---:|
 | Cold 32,768 IDs, two 16,384-row chunks | 423.55 ms | ≤470.61 ms | 1,668.8 ms | 25.38% |
-| Sustained ordinary decode, 128 marginal forwards | 1.754 ms/step | ≤1.949 ms/step | 4.595 ms/step | 38.17% |
+| Sustained ordinary decode, 129 forwards | 1.754 ms/step | ≤1.949 ms/step | 4.614 ms/step | 38.01% |
 
-Prefill: Dec 25, `a2492fc44`. Decode: Dec 24, FP8 reads (2.47777 ms with BF16).
+Prefill: Dec 25, `a2492fc44`. Decode: Dec 26, `75c3087b4`, FP8 reads (2.47777 ms with BF16).
 The first request measures uncached engine prefill including cache harvest, not
-tokenization. The decode slope uses restored 32K prompts. See the [exclusive trial](DEEPSEEK_V4_DECODE.md)
+tokenization. Decode follows restored 32K prompts. See the [exclusive trial](DEEPSEEK_V4_DECODE.md)
 for order, endpoints, TTFT and replay scope. No profiling during timing.
 **The tensor rates behind the prefill bound come from [constant operands](#constant-operands-overstate-the-tensor-rates).**
 
