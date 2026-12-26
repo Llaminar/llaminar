@@ -211,7 +211,7 @@ namespace llaminar2
          * later row can still read. Stale slots are not part of it, so two
          * histories of the same tokens must give equal hashes. Copies all of
          * these banks to the host, so production inference never enables it.
-         * On a GPU it also needs capture_device_logical_state, which reads the frontier.
+         * The frontier comes from the device and is part of the result.
          */
         bool hash_model_auxiliary_state = false;
 

@@ -35,12 +35,15 @@
 #include <mpi.h>
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iostream>
 #include <map>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -52,6 +55,8 @@ namespace
 constexpr int kOutputs = 24, kBlock = 64, kFixedDepth = 3;
 /// Response of the state comparison: long enough to wrap the raw ring of 128 rows and to complete entries of every pool.
 constexpr int kStateOutputs = 200, kRingRows = 128;
+/// Seeds and response length of the comparison of sampled token frequencies. The first token comes from the prompt; every later one may be a proposal.
+constexpr int kLawSeeds = 1200, kLawOutputs = 4;
 using Prompt = multimodal::ExpandedPrompt;
 
 /** @brief One public placement of target and drafter. */
@@ -152,19 +157,19 @@ struct StateTrace
 };
 
 /**
- * @brief Decode kStateOutputs tokens and hash the model-owned banks at every pause.
+ * @brief Decode @p outputs tokens and hash the model-owned banks at every pause.
  * @param window Room of a publication window. A window never cuts a transaction, so room for the anchor and every proposal holds exactly one.
  * @details The hashes cover what a later row can still read (see DeepSeekV4AuxiliaryState), not slots that a later row replaces first.
  */
-StateTrace traceState(OrchestrationRunner &runner, const Prompt &request, const SamplingParams &sampling, int window, std::size_t cards)
+StateTrace traceState(OrchestrationRunner &runner, const Prompt &request, const SamplingParams &sampling, int window, std::size_t cards, int outputs)
 {
     runner.clearCache();
     runner.setSamplingParams(sampling);
     if (!runner.prefill(request.tokens)) throw std::runtime_error(runner.lastError());
     StateTrace out;
-    while (out.tokens.size() < kStateOutputs)
+    while (static_cast<int>(out.tokens.size()) < outputs)
     {
-        const int left = kStateOutputs - static_cast<int>(out.tokens.size());
+        const int left = outputs - static_cast<int>(out.tokens.size());
         if (left < window) break; // The limit of a request may shorten a transaction; that is not what this compares.
         runner.setDecodeStepBudget(DecodeStepBudget::window(window));
         const auto step = runner.decodeStep();
@@ -173,23 +178,88 @@ StateTrace traceState(OrchestrationRunner &runner, const Prompt &request, const 
         if (step.tokens.empty()) throw std::runtime_error("A window with room for a transaction published nothing");
         if (!out.tokens.empty()) out.windows.push_back(static_cast<int>(step.tokens.size()));
         out.tokens.insert(out.tokens.end(), step.tokens.begin(), step.tokens.end());
-        const auto probe = runner.prefixStateProbe(PrefixProbeCapturePolicy{.hash_model_auxiliary_state = true, .capture_device_logical_state = true});
+        const auto probe = runner.prefixStateProbe(PrefixProbeCapturePolicy{.hash_model_auxiliary_state = true});
         if (probe.model_auxiliary.size() != cards) throw std::runtime_error("The probe did not hash the banks of every card");
         // Every published token is committed, except possibly the last one, which the next forward takes as its input.
-        const int uncommitted = static_cast<int>(request.tokens.size() + out.tokens.size()) - probe.current_position;
+        const int frontier = probe.model_auxiliary.front().frontier;
+        const int uncommitted = static_cast<int>(request.tokens.size() + out.tokens.size()) - frontier;
         if (uncommitted < 0 || uncommitted > 1) throw std::runtime_error("The committed frontier does not follow the response: " + std::to_string(uncommitted) + " tokens apart");
         auto state = nlohmann::json::array();
         for (const auto &card : probe.model_auxiliary)
         {
-            if (!card.endpoint_bytes || card.frontier != probe.current_position) throw std::runtime_error("The probe hashed no live banks");
+            if (!card.endpoint_bytes || card.frontier != frontier) throw std::runtime_error("The probe hashed no live banks");
             auto pools = nlohmann::json::array();
             for (const auto &pool : card.blocks) pools.push_back({pool.layer, pool.bytes, pool.hash});
             state.push_back({{"carried_bytes", card.endpoint_bytes}, {"carried", card.endpoint_hash}, {"pools", std::move(pools)}});
         }
-        out.states[probe.current_position] = std::move(state);
+        out.states[frontier] = std::move(state);
         if (step.is_complete) break;
     }
     return out;
+}
+
+/** @brief Decode up to @p limit tokens, or to one of @p stops. @return The published response. */
+std::vector<std::int32_t> respond(OrchestrationRunner &runner, const Prompt &request, const SamplingParams &sampling, int limit,
+    std::vector<std::int32_t> stops = {})
+{
+    runner.clearCache(); // Stop tokens are fixed while a request lives.
+    runner.setStopTokens(stops);
+    runner.setSamplingParams(sampling);
+    if (!runner.prefill(request.tokens)) throw std::runtime_error(runner.lastError());
+    std::vector<std::int32_t> out;
+    while (static_cast<int>(out.size()) < limit)
+    {
+        runner.setDecodeStepBudget(DecodeStepBudget::hardLimit(limit - static_cast<int>(out.size())));
+        const auto step = runner.decodeStep();
+        runner.setDecodeStepTokenBudget(0);
+        if (!step.success()) throw std::runtime_error(step.error);
+        out.insert(out.end(), step.tokens.begin(), step.tokens.end());
+        if (step.is_complete || step.tokens.empty()) break;
+    }
+    return out;
+}
+
+/** @brief How often every token was sampled at each place of the response, over kLawSeeds seeds. */
+using TokenCounts = std::array<std::map<std::int32_t, int>, kLawOutputs>;
+
+/** @brief Sample one short response per seed. The prompt comes from the prefix cache after the first one. */
+TokenCounts countSampledTokens(OrchestrationRunner &runner, const Prompt &request, SamplingParams sampling, int firstSeed)
+{
+    TokenCounts out;
+    for (int n = 0; n < kLawSeeds; ++n)
+    {
+        sampling.seed = firstSeed + n;
+        const auto tokens = respond(runner, request, sampling, kLawOutputs);
+        if (tokens.size() != kLawOutputs) throw std::runtime_error("A sampled response is incomplete");
+        for (int place = 0; place < kLawOutputs; ++place) ++out[place][tokens[place]];
+    }
+    return out;
+}
+
+/**
+ * @return How far two histograms of kLawSeeds samples each are apart, in standard deviations of a chi-square statistic under one common law.
+ * @details Tokens seen fewer than ten times in both together share one class. Wilson-Hilferty turns the statistic into a normal deviate.
+ */
+double lawDeviation(const std::map<std::int32_t, int> &a, const std::map<std::int32_t, int> &b)
+{
+    std::map<std::int32_t, std::array<double, 2>> classes;
+    for (const auto &[token, count] : a) classes[token][0] += count;
+    for (const auto &[token, count] : b) classes[token][1] += count;
+    std::array<double, 2> rare{};
+    double statistic = 0.;
+    int used = 0;
+    const auto add = [&](const std::array<double, 2> &c) {
+        if (c[0] + c[1] <= 0.) return;
+        statistic += (c[0] - c[1]) * (c[0] - c[1]) / (c[0] + c[1]); // Both histograms have the same size.
+        ++used;
+    };
+    for (const auto &[token, c] : classes)
+        if (c[0] + c[1] < 10.) { rare[0] += c[0]; rare[1] += c[1]; }
+        else add(c);
+    add(rare);
+    if (used < 2) return 0.;
+    const double freedom = used - 1, scale = 2. / (9. * freedom);
+    return (std::cbrt(statistic / freedom) - (1. - scale)) / std::sqrt(scale);
 }
 
 /** @brief Everything the speculative run is compared with. */
@@ -198,6 +268,8 @@ struct Control
     Observation cold, prefix, partial;
     std::vector<std::int32_t> promptIds, prefixIds;
     StateTrace state{}; ///< Only where the cards own all state and the prompt is text.
+    bool publishesStop = false; ///< Whether ordinary decode ends a response with the stop token itself.
+    TokenCounts law{};
 };
 
 /** @brief Which half of the check this process runs, and the file between the halves. */
@@ -224,10 +296,13 @@ struct ControlExchange
         const auto item = [](const Observation &o) { return nlohmann::json{{"tokens", o.tokens}, {"logits", o.logits}}; };
         auto states = nlohmann::json::array();
         for (const auto &[position, state] : control.state.states) states.push_back({position, state});
+        auto law = nlohmann::json::array();
+        for (const auto &place : control.law) law.push_back(std::vector<std::pair<std::int32_t, int>>(place.begin(), place.end()));
         std::ofstream out(file);
         out << nlohmann::json{{"identity", identity}, {"cold", item(control.cold)}, {"prefix", item(control.prefix)},
             {"partial", item(control.partial)}, {"prompt_ids", control.promptIds}, {"prefix_ids", control.prefixIds},
-            {"state_tokens", control.state.tokens}, {"states", std::move(states)}};
+            {"state_tokens", control.state.tokens}, {"states", std::move(states)},
+            {"publishes_stop", control.publishesStop}, {"law", std::move(law)}};
         if (!out.flush()) throw std::runtime_error("Cannot write the control to " + file.string());
     }
 
@@ -249,8 +324,11 @@ struct ControlExchange
         StateTrace state;
         json.at("state_tokens").get_to(state.tokens);
         for (const auto &entry : json.at("states")) state.states[entry.at(0).get<int>()] = entry.at(1);
+        TokenCounts law;
+        for (int place = 0; place < kLawOutputs; ++place)
+            for (const auto &entry : json.at("law").at(place)) law[place][entry.at(0).get<std::int32_t>()] = entry.at(1).get<int>();
         return {item("cold"), item("prefix"), item("partial"), json.at("prompt_ids").get<std::vector<std::int32_t>>(),
-            json.at("prefix_ids").get<std::vector<std::int32_t>>(), std::move(state)};
+            json.at("prefix_ids").get<std::vector<std::int32_t>>(), std::move(state), json.at("publishes_stop").get<bool>(), law};
     }
 };
 
@@ -355,11 +433,14 @@ void verifyPublicSpeculation(bool vision)
         if (topology.ranks > 1) runner.shutdownMPIWorkers();
     };
     const SamplingParams greedy{.temperature = 0.f, .seed = 42};
+    const SamplingParams sampled{.temperature = 1.f, .top_k = 4, .top_p = 1.f, .seed = 42};
     const auto exchange = ControlExchange::fromEnvironment();
     const auto identity = nlohmann::json{topology.name, target, vision, inputs.at("prompt"), context, kOutputs}.dump();
     Control control;
-    auto &[coldControl, prefixControl, partialControl, promptIds, prefixIds, stateControl] = control;
+    auto &[coldControl, prefixControl, partialControl, promptIds, prefixIds, stateControl, publishesStop, lawControl] = control;
     const bool compareState = topology.gpu && topology.ranks == 1 && !vision;
+    // The context of a tiny model is shorter than the published length of this check.
+    const auto stateOutputs = [&](const Prompt &request) { return std::min(kStateOutputs, context - static_cast<int>(request.tokens.size())); };
     if (exchange.record) serve(false, [&](OrchestrationRunner &ordinary) {
         ASSERT_FALSE(ordinary.executionPlan().speculation);
         ordinary.setStopTokens({});
@@ -385,10 +466,16 @@ void verifyPublicSpeculation(bool vision)
         ASSERT_EQ(partialControl.tokens.size(), kOutputs);
         if (compareState)
         {
-            ASSERT_LE(promptIds.size() + kStateOutputs, static_cast<std::size_t>(context));
             ASSERT_TRUE(ordinary.purgePrefixCache()) << ordinary.lastError();
-            stateControl = traceState(ordinary, longer, greedy, 1, topology.cards);
-            ASSERT_EQ(stateControl.tokens.size(), kStateOutputs);
+            stateControl = traceState(ordinary, longer, greedy, 1, topology.cards, stateOutputs(longer));
+            ASSERT_EQ(stateControl.tokens.size(), stateOutputs(longer));
+            const auto &full = stateControl.tokens;
+            const auto stopped = respond(ordinary, longer, greedy, stateOutputs(longer), {full[1]});
+            const auto first = std::size_t(std::find(full.begin(), full.end(), full[1]) - full.begin());
+            publishesStop = stopped.size() == first + 1;
+            ASSERT_TRUE(publishesStop || stopped.size() == first);
+            ASSERT_TRUE(std::equal(stopped.begin(), stopped.end(), full.begin()));
+            lawControl = countSampledTokens(ordinary, longer, sampled, 1000);
         }
         if (!exchange.compare) exchange.write(identity, control);
     });
@@ -429,9 +516,9 @@ void verifyPublicSpeculation(bool vision)
         const auto again = observe(paired, longer, greedy);
         EXPECT_EQ(again.tokens, cold.tokens);
         EXPECT_EQ(again.logits, cold.logits);
-        const auto sampled = observe(paired, longer, compact), replayed = observe(paired, longer, compact);
-        EXPECT_EQ(replayed.tokens, sampled.tokens);
-        EXPECT_EQ(replayed.mtp.accepted_tokens, sampled.mtp.accepted_tokens);
+        const auto once = observe(paired, longer, compact), replayed = observe(paired, longer, compact);
+        EXPECT_EQ(replayed.tokens, once.tokens);
+        EXPECT_EQ(replayed.mtp.accepted_tokens, once.mtp.accepted_tokens);
         std::cout << "RealDrafterPublic " << nlohmann::json{{"topology", topology.name}, {"method", method}, {"vision", vision},
             {"prompt_tokens", promptIds.size()}, {"cold_logits", cold.logits}, {"cold_response", cold.tokens},
             {"greedy_attempts", cold.mtp.draft_steps}, {"greedy_accepts", cold.mtp.accepted_tokens},
@@ -485,7 +572,7 @@ void verifyPublicSpeculation(bool vision)
     ASSERT_TRUE(paired.purgePrefixCache()) << paired.lastError();
     const int most = paired.executionPlan().speculative_target_rows; // Tokens of the widest transaction.
     if (depth) ASSERT_EQ(most, *depth + 1);
-    const auto trace = traceState(paired, longer, greedy, most, topology.cards);
+    const auto trace = traceState(paired, longer, greedy, most, topology.cards, stateOutputs(longer));
     ASSERT_LE(trace.tokens.size(), stateControl.tokens.size());
     EXPECT_TRUE(std::equal(trace.tokens.begin(), trace.tokens.end(), stateControl.tokens.begin()));
     std::size_t compared = 0;
@@ -500,13 +587,46 @@ void verifyPublicSpeculation(bool vision)
     const std::set<int> seen(trace.windows.begin(), trace.windows.end());
     std::cout << "RealDrafterState " << nlohmann::json{{"topology", topology.name}, {"method", method}, {"depth", depth ? std::to_string(*depth) : "auto"}, {"tokens", trace.tokens.size()},
         {"positions", compared}, {"last_position", trace.states.empty() ? -1 : trace.states.rbegin()->first}, {"tokens_per_transaction", trace.windows}}.dump() << '\n';
-    if (inputs.contains("authored_response")) return; // A tiny model with an authored drafter does not reject on its own.
-    EXPECT_TRUE(seen.contains(1)) << "no transaction had its first proposal rejected";
-    EXPECT_TRUE(seen.contains(most)) << "no transaction had every proposal accepted";
-    // At the default depth every place of a rejection must occur. The others add widths, and automatic depth rows that were drafted but not verified.
-    if (depth == kFixedDepth)
-        for (int tokens = 2; tokens < most; ++tokens) EXPECT_TRUE(seen.contains(tokens)) << "no transaction committed " << tokens << " tokens";
-    EXPECT_GT(trace.states.rbegin()->first, kRingRows + static_cast<int>(promptIds.size())) << "the raw ring did not wrap behind the prompt";
+    if (!inputs.contains("authored_response")) // A tiny model with an authored drafter does not reject on its own.
+    {
+        EXPECT_TRUE(seen.contains(1)) << "no transaction had its first proposal rejected";
+        EXPECT_TRUE(seen.contains(most)) << "no transaction had every proposal accepted";
+        // At the default depth every place of a rejection must occur. The others add widths, and automatic depth rows that were drafted but not verified.
+        if (depth == kFixedDepth)
+            for (int tokens = 2; tokens < most; ++tokens) EXPECT_TRUE(seen.contains(tokens)) << "no transaction committed " << tokens << " tokens";
+        EXPECT_GT(trace.states.rbegin()->first, kRingRows + static_cast<int>(promptIds.size())) << "the raw ring did not wrap behind the prompt";
+    }
+
+    // A stop token at every place of a transaction, wherever the reference has it for the first time. The response must end like ordinary decode, and the
+    // next request must not notice the abandoned rows.
+    std::map<std::pair<int, int>, std::size_t> stops; // By tokens of the transaction and place in it.
+    std::size_t next = trace.tokens.size() - std::accumulate(trace.windows.begin(), trace.windows.end(), std::size_t{0});
+    for (const int size : trace.windows)
+        for (int place = 0; place < size; ++place, ++next)
+            if (std::find(trace.tokens.begin(), trace.tokens.begin() + next, trace.tokens[next]) == trace.tokens.begin() + next) stops.try_emplace({size, place}, next);
+    int inside = 0;
+    for (const auto &[where, index] : stops)
+    {
+        SCOPED_TRACE(::testing::Message() << "stop at token " << index << ", place " << where.second << " of a transaction with " << where.first);
+        const auto stopped = respond(paired, longer, greedy, stateOutputs(longer), {trace.tokens[index]});
+        EXPECT_EQ(stopped, std::vector<std::int32_t>(trace.tokens.begin(), trace.tokens.begin() + index + publishesStop));
+        inside += where.second + 1 < where.first;
+    }
+    EXPECT_GT(inside, 0) << "no stop token lay inside an accepted run";
+    EXPECT_EQ(respond(paired, longer, greedy, kOutputs), cold.tokens) << "a stopped request left state behind";
+
+    // Other seeds than the reference: equal frequencies must not come from equal draws. Five standard deviations are one false alarm in millions.
+    const auto law = countSampledTokens(paired, longer, sampled, 500000);
+    auto deviations = nlohmann::json::array(), choices = nlohmann::json::array();
+    for (int place = 0; place < kLawOutputs; ++place)
+    {
+        deviations.push_back(lawDeviation(lawControl[place], law[place]));
+        choices.push_back(law[place].size());
+        EXPECT_LT(deviations.back().get<double>(), 5.) << "sampled tokens at place " << place << " follow another law than ordinary decode";
+        EXPECT_GT(law[place].size(), 1u) << "place " << place << " has no choice, so it proves nothing about sampling";
+    }
+    std::cout << "RealDrafterLaw " << nlohmann::json{{"method", method}, {"depth", depth ? std::to_string(*depth) : "auto"}, {"seeds", kLawSeeds}, {"stops", stops.size()},
+        {"stops_inside", inside}, {"deviations", std::move(deviations)}, {"distinct_tokens", std::move(choices)}}.dump() << '\n';
     });
 }
 } // namespace
