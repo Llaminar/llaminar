@@ -81,8 +81,11 @@ processes that this container cannot provide.
   MTP 5.1, 6.4, 7.6 and 8.2; Qwen3.5-0.8B 28.7, 31.5, 34.1 and 36.9, without MTP
   35.4, 47.9, 54.7 and 59.2. `--no-mtp` turns it off. The load never changes
   the draft depth of a request (design §8.2).
-- Since the merge of `master` at `c5bea61ad` requests with MTP share fewer verifiers, and two tests are red (see the ARM64
-  runs under step 5). Eight clients with Qwen3.5-0.8B need 6 % more time on ARM64 and 19 % more on x86.
+- Qwen4exp, NemoChonk and DeepSeek-V4 share a verifier only between requests with equal numbers of drafts (decision 92).
+- The pool chooses draft depths with the general CPU costs, also where `master` has measured ones for the model width: a
+  single request passes the width to the policy, the pool does not. With Qwen3.6-35B-A3B a printed choice showed entries 8
+  and 9 instead of 14 and 15. The GPU pool passes neither backend nor model class, so by reading it plans with CPU costs too.
+  This changes depths and speed, not tokens. The correction follows.
 - The predictor of Qwen4exp drafts for one request at a time. Its verifiers
   are grouped.
 - The graph of a serving forward is rebuilt at every step. This takes 0.8 ms,
@@ -95,6 +98,24 @@ processes that this container cannot provide.
   bytes at every split.
 
 ## 2. Steps
+
+### What is left, in this order
+
+The PR is ready when no request of any front end runs on the old path and §3 is empty (decision 94).
+
+1. Code that this PR added and nothing uses (§3) is deleted.
+2. DeepSeek-V4 on the GPU pool. The operator chose it as the next architecture. Only its Q8 model counts, and that needs two
+   H100, so the window over several CUDA cards of one rank comes with it (decisions 79 and 80), which is the first part of case 4.
+3. The other models of one CUDA GPU: Qwen4-35B-A3B, NemoChonk, and image prompts. Then the old path has no caller there. After
+   that the rest of case 4: other models over several GPUs, several participants in one rank, and ExpertOverlay plans.
+4. The rest of case 5: routed experts and models with their own state over CPU ranks, the disk tier and MTP with stages.
+5. ROCm (case 3).
+6. `oneshot`, chat and `benchmark` move with each of these. When the last case has moved: `SingleRequestSession`, the ring caches,
+   the prefix storage that owns copies, the scalar and the fixed-group request calls, and the choice between old and new are deleted.
+7. Qualification (step 9).
+
+The faults of `master` in the table of step 5 are corrected beside this, each with a test. Dense Qwen models on a GPU stay out
+(decision 76); they start on neither path.
 
 Rules for every step:
 
@@ -158,7 +179,22 @@ Reported by cb@pcai, `018221feb` against `6966e2e4a`, Release:
   and 100 change with both instruction sets, 40 and 72 with AVX-512 only. Old and new are 1.5e-8 to 1.0e-7 apart
   (relative RMS), and the error against FP64 is between 3.4e-7 and 7.3e-7 for both.
 
-Open on x86: such widths with the other codecs, and the measurement of time with AVX2 and AVX-512.
+Time of attention in prefill for the same two commits, Release, 32 threads on one socket, median of 10 rounds in turn, new
+against old, with the 95 % interval:
+
+| Codec | AVX-512 | AVX2 |
+|---|---|---|
+| `fp32` | 0.90 (0.76 to 0.98) | 1.04 (0.99 to 1.11) |
+| `q16_1` | 1.04 (0.89 to 1.12) | 1.07 (0.99 to 1.11) |
+| `fp16` | 1.03 (0.95 to 1.06) | 1.00 (0.97 to 1.03) |
+| `q8_1` | 1.06 (0.98 to 1.09) | 1.03 (0.99 to 1.09) |
+| `tq4` | 1.00 (0.98 to 1.00) | 1.00 (1.00 to 1.01) |
+| `tq8` | 0.98 (0.91 to 1.02) | 1.02 (0.95 to 1.08) |
+
+No slowdown is shown. One of 5 to 10 % is not excluded for several codecs; `tq4` is unchanged within 2 %. The old program was
+not measured against itself, so the size of the noise is not known.
+
+Open on x86: such widths with the other codecs, and a second measurement of time with that control.
 
 ### Step 4: models that own their attention state
 
@@ -254,10 +290,34 @@ from reused prefixes. Tokens/s for new prompts, `--parallel 8`, three rounds in 
 | 8 | 425, 425, 429 | 342, 344, 354 | -19 % |
 
 About 75 % of the drafts are accepted. From 4 clients on MTP costs more than it gives, and it is on by default for this
-file; `--no-mtp` turns it off. The load does not change the drafts of a request (design §8.2). The reason is the
-cost of a row. Without MTP a step takes about 4.2 ms and 1.8 ms more for each row (fitted to the table). A round with MTP
-has 3.7 rows for each request and gives 3.0 tokens, so with 8 clients 30 rows are computed instead of 8. That a body has at
-most 16 rows, and such a step takes two turns, explains about 4 of its 70 ms. Cheaper rows would help with and without MTP.
+file; `--no-mtp` turns it off. The load does not change the drafts of a request (design §8.2).
+
+The same on one H100 (`sm_90`) at `40e521699`, UD-IQ3_S, otherwise the same setting, medians of three rounds in turn:
+
+| Clients | Without MTP | With MTP | Difference |
+|---|---|---|---|
+| 1 | 170.6 | 274.9 | +61 % |
+| 2 | 228.1 | 280.1 | +23 % |
+| 4 | 345.2 | 322.5 | -7 % |
+| 8 | 487.3 | 374.8 | -23 % |
+
+Fixed depths there with 8 clients, in one session with both of the others, medians of three rounds. The time of a round is the
+wall time times 8, divided by the verifier runs:
+
+| Drafts | Tokens/s | Against none | Time of a round | Tokens per round | Drafts accepted |
+|---|---|---|---|---|---|
+| none | 486.3 | | 16.4 ms | 1.00 | |
+| 1 | 431.4 | -11 % | 36.1 ms | 1.88 | 88 % |
+| 2 | 405.5 | -17 % | 51.0 ms | 2.53 | 79 % |
+| 3 | 388.7 | -20 % | 63.9 ms | 3.03 | 72 % |
+| by policy | 377.2 | -22 % | 64.1 ms | 2.93 | 72 % |
+
+With 8 clients every depth costs more than it gives. The cost of the verified rows is not the main reason: a step without MTP
+takes about 4.3 ms and 1.5 ms more for each row there, and that alone predicts a loss of about 3 %. The rest is roughly 5 ms
+for each round and 3 ms for each draft position, a rough split of a line through two points. Its cause is not known yet.
+Both tables were measured with the wrong costs in the policy (see the known gaps of case 1); the fixed depths do not use
+them. The policy drafts at least one token, and the GPU pool cannot run with a smallest depth of 0: such a server is refused
+at startup with that reason.
 
 With `--parallel 8` this server did not start at first: the memory plan had one bank of recurrent state for each verified
 row, as the old path keeps them, and added the workspaces of graphs that run one after another. The pool has neither.
@@ -336,21 +396,19 @@ preflight; the five cases behind the failures fail on `master` too. The generate
 the real dense, hybrid and MoE models, both restarts, and the server E2E suite with 44, 44 and 43 of 44, the
 same case as before. Two things are open since the merge:
 
-- Two of 15 tests with MTP fail (`PooledCPUBatchingMTPQ8` and `PooledCPUBatchingMTPMoE`,
-  `RoundsMatchSoloGroupedAndMTPOff`). Tokens and logits are right, but the requests share too few verifiers: 43
-  forwards for 60 rounds, and 26 for 38. The first fails on x86 in the same way (44 for 65); the second needs more
-  than the 16 GiB of the test container there and was not run. Only equal numbers of
-  drafts share a verifier (decision 47), and each request ends its drafts by its own policy. The cause is that `master`
-  changed the costs of this policy for CPUs. Only the old costs, preloaded into the same program, make the red test green on
-  x86, and eight clients with Qwen3.5-0.8B then take 159 and 160 s instead of 188 to 190 s (four runs), with 1,355
-  instead of 1,700 verifier forwards and the same answers. On ARM64 the loss since the merge is 6 % (228 s against 216 s).
-  Without the learned policy it takes 519 s there.
+- Two of 15 tests with MTP failed (`PooledCPUBatchingMTPQ8` and `PooledCPUBatchingMTPMoE`,
+  `RoundsMatchSoloGroupedAndMTPOff`). Tokens and logits were right, but the requests shared too few verifiers: 43
+  forwards for 60 rounds, and 26 for 38. Only equal numbers of drafts shared a verifier (decision 47), each request ends its
+  drafts by its own policy, and `master` had changed the costs of this policy for CPUs. Decision 92 lets all requests share
+  one verifier. Eight clients with Qwen3.5-0.8B on x86 (4 threads) then take 119 and 120 s instead of 188 to 190 s, with
+  655 and 665 instead of about 1,700 verifier forwards and the same answers, and `PooledCPUBatchingMTPQ8` passes. With only
+  the old costs it was 159 and 160 s. ARM64 has not run it yet; there the loss since the merge was 6 % (228 s against 216 s).
 - With `--threads 4` eight clients take longer: 63.9 s against 42.8 s before the merge, also on a pool that holds
   them all, and 113.6 s against 57.0 s on a small pool without the disk tier (Qwen2.5-0.5B, 10 cores, one run each).
   `master` now lets `--threads N` reserve only N cores for the whole server, so its other threads share them with the
   compute threads. The same program shows it without `mpirun`, two runs each: on 4 cores 64 s for the pool that holds
   them all and 113 to 115 s for the small one, on all 10 cores 43 s and 58 to 59 s. `master` has a test that asks for this
-  reservation, so changing it is a decision for the maintainers.
+  reservation. Decision 93 changes it; the patch follows after a measurement on x86.
 
 **Kernels over pages** (`src/v2/kernels/cuda/paged`): append, decode in two kernels
 and prefill in one, for `fp32`, `fp16`, `bf16`, both forms of `q8_1`, `tq4` and `tq`.
@@ -517,7 +575,7 @@ fails now. The other 185:
 | Tests | Reason |
 |---|---|
 | 131 | They need a group of GPUs on one NUMA node; there is one GPU. |
-| 44 | They need a second GPU, by their own check or because they build `CUDA:1`. One of them is skipped because it copies between two GPUs. |
+| 44 | They need a second GPU, by their own check or because they build `CUDA:1`. One of them is skipped because it copies between two GPUs. One, `PipelineMTPStateOwnership_CUDA_OrdinaryRequests`, also has a case that is red on one GPU, on `master` too (see below). |
 | 1 | It needs `sm_90`. |
 | 3 | Three `CanonicalRouteTicketAckRace_CUDA` tests, and in earlier runs also `CUDACountedCanonicalReturnReplay`, pass with `CUDA_DEVICE_MAX_CONNECTIONS=32`. They run copies in 32 streams beside a stream that waits for the host. With the default number of hardware queues 2 or 3 of the copies wait behind it; a program without Llaminar shows the same. |
 | 5 | They fail in the same way on master (`884655e52`), built and run on this host: `GPURamPrefixArena_CUDA` and `MappedTransferProgressEpoch` reach their time limit, cases of `CUDAGraphCapture` find that waiting graphs hold up the copies of others, and `CUDA_MoEArrivalNativeGraphPool` and `CachedGraphReplayExecution_CUDA` fail in one check of a native graph pool. |
@@ -539,8 +597,10 @@ host (`7253ee387`).
 `ac401bdc8`: 168 of the 170 preflight tests that need two GPUs pass. `CUDANoPeerGPUExpertBlobTransfer`
 cannot run there. `CapturedFixedRankGather_CUDA2` fails, with 166 MiB of graph memory where 132 are
 admitted: NCCL takes memory once, with its first collective, and the graph that records it is charged
-with that. After one collective outside a graph the growth is 0 MiB, and the test passes in 3 of 3 runs. The
-correction, which prices this memory where the communicator is set up, is open. `master` was not run.
+with that. A new communicator now runs one sum and one gather before any graph exists, and what NCCL takes is an item of the
+memory plan, once for each card. The test passes in 3 of 3 runs, and so do the new tests of real starts (5 of 5) and of the
+launch size of an FP32 sum over FP16 (3 of 3). Limits: the room is checked and not reserved; the bounds, 1,024 MiB for the
+first communicator of a process and 512 for each other one, come from two H100 (710 and 292 MiB measured); RCCL is not covered.
 `CUDA_MoEOverlayPrefixRestoreArrivalBOM`, which never finishes here, passes there in 3 of 3 runs.
 
 At `d4a60787d` one of these cards runs 688 preflight tests and passes 673. Of the other 15, 9 are
@@ -548,14 +608,19 @@ for another architecture, one failed because of an old report file, and two were
 that are corrected: the disk tier did not recognise its files without a build ID, and a sweep of prefill
 tiles missed one shape on a card with 132 SMs. The last 3 fail in the same way on `master` (`c5bea61ad`), see below.
 
+At `40e521699` all 16 tests of serving on the GPU pass there, with small generated models, and 167 of 171 preflight tests that
+need two GPUs. The other four: `CapturedFixedRankGather_CUDA2`, corrected since as described; `CUDANoPeerGPUExpertBlobTransfer`,
+which needs cards without a direct link; and two that fail on `master` too, see below.
+
 **Private memory of kernels.** ptxas warns about spilled registers and not about local arrays, and an
 object with relocatable device code always reports a stack of zero. Only the linked module tells. For `sm_86`
 119 of 10,317 kernels had one, 4 of them from this branch: the two that plan a step, the one that sizes
 live summaries, and the candidate selection. They have none now, and `V2_Integration_CUDAServingKernelStack`
 checks it. For `sm_90` it was 149 of 10,191 kernels on `master` and 154 of 10,344 on this branch: the same
-four, and one kernel of `master` that is a template with two variants here.
+four, and one kernel of `master` that is a template with two variants here. At `40e521699` it is 150 of 10,351: the four
+have none any more, and the test passes for `sm_90` too.
 
-**Faults of `master` at `c5bea61ad`** that the runs for this branch have shown. They are not corrected here, except where the table says so:
+**Faults of `master` at `c5bea61ad`** that the runs for this branch have shown. This PR corrects them (decision 94). Open unless the table says otherwise:
 
 | Where | What |
 |---|---|
@@ -565,6 +630,8 @@ four, and one kernel of `master` that is a template with two variants here.
 | CUDA | `CUDAGroupedVerifierGDN` with a tree in which a row has two children: one block writes the key and the decay of a row and other blocks read them without an order. 32 of 40 runs gave other bytes. No code passes such a tree. A root and a chain for each request is right in 40 of 40. |
 | CPU | Without `--threads` a server does not start where fewer cores are allowed than the socket has: MPI is asked for 8 of 6 cores. Corrected here. |
 | `gfx1151` | 11 tests: seven `ROCmNativeQ8N320` tile tests, `ROCmRouterHalfOperands`, `MoELiveArrivalGridStride`, `NemoChonk_MegakernelReplay_ROCm` and `ROCmRetainedPrefillCodebookReplay`. The last one gives other values in each run of the same program. |
+| CUDA | `PipelineMTPStateOwnership_CUDA_OrdinaryRequests`: the graph of the test writes full logits where the sampler asks for pairs of value and token, so the second token is refused (`InvalidOrdinarySample`). Red on `master` in 3 of 3 runs, on one RTX 3090 as well. A second case of the program fails for the same reason; it was seen on this branch only. A corrected test graph makes both pass and comes with the next push. The serving code is not concerned. |
+| CUDA | `StaticExpertProjectionPreparationGPU_CUDA` asks that a cut at 128 is refused. `master` allows it since #130. That the values of such a cut are right on the GPU is not shown. |
 | All CUDA | The option that forbids private memory reads the object before the device link and can never fail. |
 
 A test fault on `gfx1151`, low priority: `V2_Integration_ROCm_MoELiveArrivalGridStride`

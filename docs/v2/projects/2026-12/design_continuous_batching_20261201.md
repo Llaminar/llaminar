@@ -849,8 +849,11 @@ role map to the main history is defined by the model
 - A correction updates KV, history and output once.
 - Depth, seed, sampler and learner stay per request inside one grouped
   verification, and grouped verification is byte-identical to verifying each
-  row alone. Requests with the same number of drafts share a verifier; rows are
-  never padded to a common width.
+  row alone. All requests of a step share one verifier, also with different
+  numbers of drafts: it is one list of rows, those of one request after those
+  of the other, and rows are never padded to a common width. Where a model lays
+  out the state of its seats itself (Qwen4exp, NemoChonk, DeepSeek-V4), only
+  requests with the same number of drafts share one.
 - The main page and the shifted page of the same tokens are kept, shared,
   moved and dropped as one. On disk they share one slot.
 - The last pair of a shifted history needs the token that follows it. The
@@ -999,6 +1002,7 @@ These are all the exchanges between host and device:
 | Window result | device → host | The committed output of the window, accounting, outcomes and ownership receipts |
 | Scheduler ticket (HIP) | device → host | A fixed-size authenticated name of one retained complete transaction. The host submits exactly that. |
 | Tier I/O | through `TransferEngine` | Storage commands and identity-bound completions. Not a way to read model state. |
+| Immutable table rows (Qwen4 n-gram table outside the GPU) | device → host → device | Row numbers of the live rows, and those rows. The table never changes, and the host decides nothing. |
 
 These exchanges are within the host-boundary rule of `AGENTS.md` as it
 stands. The rule keeps decisions on the device after admission and names "one
@@ -1012,7 +1016,10 @@ and the HIP ticket as exceptions.
   budget in one step; here it runs in windows too.
 - Cancellation is the one exchange the rule does not name. It sends nothing
   back to the host and reads no device state.
-- All exchanges happen between captured steps, never during one.
+- All exchanges happen between captured steps, never during one, with one
+  exception: the rows of an immutable table that does not fit on the GPU. The
+  tokens that need them are drawn inside the step. `master` has this exchange
+  in its captured graphs already.
 - The prefix index lives on the device. Three things that a lookup needs exist
   only on the host: which blocks of a prompt the disk store holds, the wall
   clock for TTLs, and the trust domain and image identity of a request. The
