@@ -27,6 +27,7 @@
 #include "execution/mpi_orchestration/ExecutionPlanBuilder.h"
 #include "execution/global/NamedDomainGraphBuilder.h"
 #include "execution/moe/MoEIntermediateShardStaticGraphAdmission.h"
+#include "execution/moe/MoEOverlayNoPeerResidency.h"
 #include "execution/global_pp/GlobalPPRankPlanBuilder.h"
 #include "config/OrchestrationConfigParser.h"
 #include "config/OrchestrationStartupPolicy.h"
@@ -552,7 +553,10 @@ namespace llaminar2
             return "its dense matrices must be Q8_0 or BF16 on CUDA; export the drafter with --dense q8_0 or without --dense";
         if (backend == DeviceType::CUDA && !config.use_mmap) return "CUDA loads it from the mapped model file; remove --no-mmap";
         if (config.batch_size != 1 || config.mtp.max_request_batch != 1) return "it serves one request at a time";
-        if (sharded && config.moe_rebalance.mode != MoERebalanceRuntimeMode::Off)
+        // Cards that each hold a shard of every expert have no other place for one, so the default of dynamic maintenance has nothing to do there.
+        const bool stationary = config.moe_rebalance.mode == MoERebalanceRuntimeMode::Dynamic && !mixed && config.moe_routed_expert_plan &&
+            hasStationaryTensorShardTopology(*config.moe_routed_expert_plan);
+        if (sharded && !stationary && config.moe_rebalance.mode != MoERebalanceRuntimeMode::Off)
             return "its experts must stay in place; add --moe-residency-maintenance off";
         if (config.prefix_cache.enabled && config.prefix_cache.storage_mode != PrefixCacheStorageMode::Ram &&
             config.prefix_cache.storage_mode != PrefixCacheStorageMode::Tiered)
@@ -605,7 +609,7 @@ namespace llaminar2
             config.mtp_activation_policy = MTPActivationPolicy::Disabled;
             return nullptr;
         }
-        // An unsharded continuation owns every expert; there is no placement to maintain.
+        // An unsharded continuation owns every expert, and a stationary cohort a shard of each; there is no placement to maintain.
         config.moe_rebalance.mode = MoERebalanceRuntimeMode::Off;
         const bool fixed = authored.depth_policy.mode == MTPDepthPolicyMode::Fixed;
         const int limit = static_cast<int>(pair.proposalLimit);

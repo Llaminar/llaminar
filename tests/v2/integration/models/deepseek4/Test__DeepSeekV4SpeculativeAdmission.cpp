@@ -110,14 +110,14 @@ TEST(DeepSeekV4SpeculativeAdmission, PublishedPairFitsBothTensorParallelPlacemen
     for (const int ranks : {1, 2})
     {
         SCOPED_TRACE(ranks);
-        const auto admit = [&](bool speculative, int prefixMiB = 0) {
+        const auto admit = [&](bool speculative, int prefixMiB = 0, const char *maintenance = "off") {
             // Whole experts of the published checkpoints do not fit two cards beside a drafter, so one rank gets larger ones.
             auto inventory = recordedInventory(ranks);
             if (ranks == 1)
                 for (auto &gpu : inventory.ranks.front().gpus) gpu.memory_bytes = 200ull << 30, gpu.free_memory_bytes = 198ull << 30;
             std::vector<std::string> arguments{"llaminar2", "--model", target, "--context-length", "4096",
                 "--tp-allreduce-precision", "fp32", "--moe-continuation-dense-policy", "tensor-parallel",
-                "--moe-residency-maintenance", "off", "--expert-tier", ranks == 1 ? gpus : gpus + ";max-experts-per-layer=64"};
+                "--moe-residency-maintenance", maintenance, "--expert-tier", ranks == 1 ? gpus : gpus + ";max-experts-per-layer=64"};
             if (ranks == 2)
                 arguments.insert(arguments.end(), {"--moe-routed-expert-residency", "rebalanced", "--expert-tier",
                     "capacity=cpu:0,cpu:1;priority=10;scope=node_local;expert_compute=tensor-sharded"});
@@ -166,6 +166,10 @@ TEST(DeepSeekV4SpeculativeAdmission, PublishedPairFitsBothTensorParallelPlacemen
             EXPECT_GE(plan->bytes(additional), before->bytes(additional) + device.dspark_cuda->weights().retainedBytes());
         }
         EXPECT_EQ(drafters, 2);
+        // Dynamic maintenance is the default. It must not keep the drafter off where no expert can move, and must where one can.
+        EXPECT_THROW((void)admit(true, 0, "observe"), std::invalid_argument);
+        if (ranks == 1) EXPECT_TRUE(admit(true, 0, "dynamic").rankPlans().front().speculation);
+        else EXPECT_THROW((void)admit(true, 0, "dynamic"), std::invalid_argument);
         if (ranks == 1)
         {
             const PhysicalMemoryAllocatorIdentity card{0, DeviceId::cuda(0)};
