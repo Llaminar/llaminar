@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace llaminar2
@@ -41,13 +42,18 @@ struct GPUServingGeometry
     /** @return Bytes of the frames, and of all other memory of the session on the device. */
     [[nodiscard]] std::size_t frameBytes() const;
     [[nodiscard]] std::size_t controlBytes() const;
-    [[nodiscard]] std::size_t checkpointBytes() const { return checkpoints * state_bytes; }
+    [[nodiscard]] std::size_t checkpointBytes() const { return (checkpoints * state_bytes + kArrayAlignment - 1) / kArrayAlignment * kArrayAlignment; }
     /**
-     * @brief Set @c frames to the pages that fit into @p bytes together with everything else of the session.
+     * @brief Set @c frames and @c checkpoints to what fits into @p bytes together with everything else of the session.
+     *
+     * The pages of one full context come first. Saved states are optional, and take at most a quarter of what is left then.
      * @param most_frames More are of no use.
+     * @param most_checkpoints Used only for a model with recurrent state that reuses prefixes.
      * @return False if not even one request with a full context fits.
      */
-    [[nodiscard]] bool fit(std::size_t bytes, std::size_t most_frames);
+    [[nodiscard]] bool fit(std::size_t bytes, std::size_t most_frames, std::size_t most_checkpoints = 0);
+    /** @return Bytes without which no session of this kind starts: the pages of one full context, and all other memory. */
+    [[nodiscard]] std::pair<std::size_t, std::size_t> leastBytes() const;
     /** @return Chains of the prefix index: a power of two, about one for each page; zero without reuse. */
     [[nodiscard]] std::uint32_t buckets() const;
     /** @return Pages of a request with a full context. */

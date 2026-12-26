@@ -142,6 +142,34 @@ TEST(Test__GPUServingPages, ASessionTakesThePagesThatFit)
     EXPECT_FALSE(g.fit(0, 500));
 }
 
+/** @test Saved states are optional: they never take the memory that the pages of one full context need. */
+TEST(Test__GPUServingPages, SavedStatesTakeOnlyWhatOneContextLeaves)
+{
+    GPUServingGeometry g;
+    g.seats = 4; g.context = 4000; g.page_rows = 64; g.most_chunk_rows = 512; g.most_steps = 8; g.vocabulary = 1000;
+    g.pages = GPUServingPages::of({.format = KVStorageFormat::FP16, .layers = 2, .query_heads = 4, .kv_heads = 2, .head_dim = 64}, 64, DeviceId::cuda(0));
+    g.reuses_prefixes = true;
+    g.state_bytes = 1u << 20; g.state_spans = 2;
+    const auto [pages, others] = g.leastBytes();
+    const std::size_t least = pages + others;
+    const auto everything = [&] { return g.frameBytes() + g.controlBytes() + g.checkpointBytes(); };
+    EXPECT_FALSE(g.fit(least - 1, 500, 64));
+    ASSERT_TRUE(g.fit(least, 500, 64)) << "enough for one context is enough to start";
+    EXPECT_EQ(g.checkpoints, 0u);
+    EXPECT_EQ(g.frames, g.pagesPerRequest());
+    for (const std::size_t more : {std::size_t(4) * g.state_bytes, std::size_t(41) * g.state_bytes, std::size_t(4000) * g.state_bytes})
+    {
+        ASSERT_TRUE(g.fit(least + more, 500, 64));
+        EXPECT_EQ(g.checkpoints, std::min<std::size_t>(more / 4 / g.state_bytes, 64)) << more;
+        EXPECT_GE(g.frames, g.pagesPerRequest());
+        EXPECT_LE(everything(), least + more);
+        EXPECT_EQ(g.refusal(), "");
+    }
+    g.reuses_prefixes = false;
+    ASSERT_TRUE(g.fit(least + 400 * g.state_bytes, 500, 64));
+    EXPECT_EQ(g.checkpoints, 0u) << "nobody would read them";
+}
+
 TEST(Test__GPUServingPages, TheRouteSaysWhatIsMissing)
 {
     const GPUServingFacts good{.serving = true, .single_cuda = true, .mtp = false, .architecture = "qwen35moe"};

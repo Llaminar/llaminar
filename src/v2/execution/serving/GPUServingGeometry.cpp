@@ -112,14 +112,27 @@ std::size_t bytesOf(const std::vector<GPUServingGeometry::Array> &arrays)
 } // namespace
 std::size_t GPUServingGeometry::controlBytes() const { return bytesOf(arrays()); }
 std::size_t GPUServingGeometry::stagingBytes() const { return bytesOf(stagingArrays()); }
-bool GPUServingGeometry::fit(std::size_t bytes, std::size_t most_frames)
+std::pair<std::size_t, std::size_t> GPUServingGeometry::leastBytes() const
+{
+    auto least = *this;
+    least.checkpoints = 0;
+    least.frames = pagesPerRequest();
+    return {least.frameBytes(), least.controlBytes()};
+}
+bool GPUServingGeometry::fit(std::size_t bytes, std::size_t most_frames, std::size_t most_checkpoints)
 {
     most_frames = std::min<std::size_t>(most_frames, rules::PageEntry::kIndexMask);
     const auto fits = [&](std::size_t count) {
         frames = static_cast<std::uint32_t>(count);
-        const std::size_t control = controlBytes();
-        return control <= bytes && frameBytes() <= bytes - control;
+        const std::size_t fixed = controlBytes() + checkpointBytes();
+        return fixed <= bytes && frameBytes() <= bytes - fixed;
     };
+    const auto [pages_of_one, others] = leastBytes();
+    checkpoints = 0;
+    if (reuses_prefixes && state_bytes && pages_of_one + others <= bytes)
+        checkpoints = static_cast<std::uint32_t>(std::min((bytes - pages_of_one - others) / 4 / state_bytes, most_checkpoints));
+    // With saved states there is an index of prefixes, which takes some memory as well.
+    while (checkpoints && !fits(pagesPerRequest())) --checkpoints;
     // The control memory grows with the pages, so search for the last count that fits.
     std::size_t low = 0, high = most_frames;
     while (low < high)

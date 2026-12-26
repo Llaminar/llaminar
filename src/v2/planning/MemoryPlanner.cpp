@@ -2714,6 +2714,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                             ? cfg.mtp_target_query_rows
                             : 0,
                     .paged_serving_state = cfg.packed_cpu_serving_request.has_value(),
+                    .seat_recurrent_state = cfg.gpu_serving_request.has_value(),
                     .generation_request_capacity = cfg.generation_request_capacity,
                     .gpu_gdn_retention = gdn_retained,
                     .mtp_dense_layout = cfg.mtp_enabled && profile.flash_next_predictor
@@ -3391,14 +3392,15 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     std::to_string(staging >> 20) + " MiB of it; use a smaller context (-c), a lower --parallel, or --prefix-cache-storage device");
             left -= staging;
         }
-        // Recurrent state can only be reused where it was saved. Saved states take at most a quarter of what is left for pages.
-        if (session.reuses_prefixes && session.state_bytes)
-            session.checkpoints = static_cast<std::uint32_t>(std::min<std::size_t>(left / 4 / session.state_bytes, kMostGPUServingCheckpoints));
-        const std::size_t images = (session.checkpointBytes() + 255u) / 256u * 256u;
-        if (!session.fit(left - images, std::size_t(session.seats) * session.pagesPerRequest() + kept))
-            throw PhysicalMemoryCapacityExhausted("The GPU has " + std::to_string(left >> 20) + " MiB left for KV pages, but one request with a context of " +
-                std::to_string(session.context) + " tokens needs " + std::to_string((session.pagesPerRequest() * session.pages.frame_bytes) >> 20) +
-                " MiB; use a smaller context (-c)");
+        if (!session.fit(left, std::size_t(session.seats) * session.pagesPerRequest() + kept, kMostGPUServingCheckpoints))
+        {
+            const auto [pages, others] = session.leastBytes();
+            const auto mib = [](std::size_t bytes) { return std::to_string((bytes + (std::size_t(1) << 20) - 1) >> 20) + " MiB"; };
+            throw PhysicalMemoryCapacityExhausted("The GPU has " + std::to_string(left >> 20) + " MiB left to serve requests, but the pages of one context of " +
+                std::to_string(session.context) + " tokens take " + mib(pages) + " and the working memory of " + std::to_string(session.seats) + " requests " + mib(others) +
+                "; use a smaller context (-c) or a lower --parallel");
+        }
+        const std::size_t images = session.checkpointBytes();
         if (auto reason = session.refusal(); !reason.empty()) throw std::invalid_argument("Serving on the GPU is refused: " + reason);
         PhysicalMemoryBOMBuilder complete(allocator->bom());
         complete.add(PhysicalMemoryOwner::KVCache, session.frameBytes());

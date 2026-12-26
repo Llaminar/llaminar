@@ -3273,9 +3273,10 @@ size_t WorkspaceMemoryEstimator::estimate(
         // The shared main-prefill handoff was already priced above.
         mtp_geometry.gdn_live_state_handoff.reset();
         compact_family_bytes = estimate(profile, mtp_geometry);
-        persistent_hybrid_snapshot_bytes =
-            exactHybridVerifierStateWorkspaceBytes(profile, geometry);
-        if (persistent_hybrid_snapshot_bytes > 0)
+        persistent_hybrid_snapshot_bytes = geometry.seat_recurrent_state
+            ? 0u : exactHybridVerifierStateWorkspaceBytes(profile, geometry);
+        // The bodies of a serving window run one after another as well.
+        if (persistent_hybrid_snapshot_bytes > 0 || geometry.seat_recurrent_state)
         {
             /*
              * Main and compact graph participants are serial and therefore

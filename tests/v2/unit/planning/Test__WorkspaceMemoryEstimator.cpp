@@ -2692,6 +2692,36 @@ TEST(Test__WorkspaceMemoryEstimator, PipelineWorkspaceSourceOwnershipReplaysAllC
     EXPECT_THROW((void)WorkspaceMemoryEstimator::ownsProjectionSource(local, profile, bad), std::invalid_argument);
 }
 
+/** @test The seats of a serving session hold the recurrent state, so its verifier has no rollback bank for each row. With 128 rows they once took the memory of all pages. */
+TEST(Test__WorkspaceMemoryEstimator, SeatsNeedNoRollbackBanks)
+{
+    auto profile = qwen35MoEProfile(true);
+    installQwen122HybridLayerInventory(profile);
+    profile.d_model = 3072;
+    profile.n_heads = 32;
+    for (const DeviceId device : {DeviceId::cuda(0), DeviceId::rocm(0)})
+    {
+        auto geometry = graphGeometry(device);
+        geometry.resident_graph_rows = 512;
+        geometry.last_layer = 47;
+        const auto priced = [&](int rows, bool seats) {
+            geometry.mtp_target_query_rows = rows;
+            geometry.seat_recurrent_state = seats;
+            return WorkspaceMemoryEstimator::estimate(profile, geometry);
+        };
+        const std::size_t ordinary = priced(0, true);
+        EXPECT_EQ(priced(0, false), ordinary);
+        // 64 value heads of 128 x 128 floats for each of 36 layers.
+        constexpr std::size_t row = 36u * 64u * 128u * 128u * sizeof(float);
+        for (const int rows : {4, 16, 128})
+        {
+            SCOPED_TRACE(device.toString() + " rows " + std::to_string(rows));
+            EXPECT_GE(priced(rows, false) - priced(rows, true), rows * row);
+            EXPECT_LT(priced(rows, true) - ordinary, row) << "no state of a row is left";
+        }
+    }
+}
+
 /** @test Unowned terminal/predictor operands cannot inflate real retained verifier workspace. */
 TEST(Test__WorkspaceMemoryEstimator, PipelineVerifierWorkspaceIgnoresForeignPredictorAndHead)
 {

@@ -28,6 +28,13 @@ namespace
 {
 using namespace llaminar2::test;
 constexpr int kSeats = 8;
+/**
+ * GPU memory for the model, its graphs and a pool that holds a few contexts of 16 pages, but not all eight.
+ *
+ * It depends on the memory plan. When that changes, start the server with other numbers: the log line "serves 8 requests
+ * at once from N pages" should name 20 to 40 pages. A process can start only one GPU runner, so no test can search for it.
+ */
+constexpr std::size_t kTightMegabytes = 1370, kDraftMegabytes = 2125;
 
 struct Answer
 {
@@ -74,31 +81,11 @@ protected:
         std::size_t ram_megabytes = 0; ///< Zero: the default.
         int drafts = 0; ///< With any, the model has a predictor.
     };
-    /**
-     * @brief Start with the least GPU memory that the server accepts.
-     *
-     * The planner refuses a pool without room for one full context, so this one has little more than 16 pages of 64 tokens.
-     * A number in the test would stop being tight whenever the memory plan changes.
-     */
-    void startTight(Options options)
-    {
-        std::size_t refused = 0, enough = 8192;
-        while (enough - refused > 4)
-        {
-            options.gpu_megabytes = (refused + enough) / 2;
-            create(options);
-            ASSERT_NE(runner_, nullptr);
-            (runner_->initialize() ? enough : refused) = options.gpu_megabytes;
-            runner_.reset();
-        }
-        ASSERT_LT(enough, 8192u);
-        options.gpu_megabytes = enough;
-        start(options);
-    }
     void start(const Options &options)
     {
         create(options);
         ASSERT_NE(runner_, nullptr);
+        runner_->recordServingLogits();
         ASSERT_TRUE(runner_->initialize()) << runner_->lastError();
         ASSERT_EQ(runner_->servingBatchUnsupportedReason(), "") << "the model must run on the page pool";
         ASSERT_GE(runner_->servingBatchCapacity(), kSeats);
@@ -129,7 +116,6 @@ protected:
             config.prefix_cache.device_budget_bytes = 0; // Nothing extra for prompts that nobody runs.
         }
         runner_ = TestOrchestrationHelper::create(config);
-        if (runner_) runner_->recordServingLogits();
     }
 
     /** @brief Serve requests; `entries[step]` arrive before that step. */
@@ -220,7 +206,7 @@ TEST_F(Test__ContinuousBatchingCUDA, RequestsTogetherEqualTheirRunAlone)
  */
 TEST_F(Test__ContinuousBatchingCUDA, DraftsEqualSingleTokens)
 {
-    startTight({.reuse = true, .storage = PrefixCacheStorageMode::Ram, .drafts = 2});
+    start({.reuse = true, .storage = PrefixCacheStorageMode::Ram, .gpu_megabytes = kDraftMegabytes, .drafts = 2});
     std::vector<ServingBatchRequest> requests;
     for (std::uint64_t id = 1; id <= kSeats; ++id)
     {
@@ -240,7 +226,7 @@ TEST_F(Test__ContinuousBatchingCUDA, DraftsEqualSingleTokens)
     const auto together = serve({{0, requests}});
     const auto occupancy = runner_->servingBatchOccupancy();
     runner_->endServingBatch();
-    EXPECT_GT(occupancy.suspensions, 0u) << "the pool was meant to be too small";
+    EXPECT_GT(occupancy.suspensions, 0u) << "the pool was meant to be too small: see kTightMegabytes";
     std::printf("%lu of %lu drafts accepted\n", static_cast<unsigned long>(accepted_), static_cast<unsigned long>(drafted_));
     EXPECT_GT(drafted_, 200u);
     EXPECT_GT(accepted_, drafted_ / 10) << "the generated predictor is meant to agree often";
@@ -300,7 +286,7 @@ TEST_F(Test__ContinuousBatchingCUDA, AReusedPrefixEqualsAColdRun)
 /** @test A pool that is too small for its requests: the youngest gives way to RAM and returns. All logits stay the same. */
 TEST_F(Test__ContinuousBatchingCUDA, SuspendedRequestsEqualTheirRunAlone)
 {
-    startTight({.reuse = true, .storage = PrefixCacheStorageMode::Ram});
+    start({.reuse = true, .storage = PrefixCacheStorageMode::Ram, .gpu_megabytes = kTightMegabytes});
     std::vector<ServingBatchRequest> requests;
     for (std::uint64_t id = 1; id <= kSeats; ++id) requests.push_back(request(id, 150 + 40 * static_cast<int>(id), 220, id % 2 ? 0.0f : 0.9f));
     const auto want = alone(requests);
@@ -308,14 +294,14 @@ TEST_F(Test__ContinuousBatchingCUDA, SuspendedRequestsEqualTheirRunAlone)
     const auto got = serve({{0, requests}});
     const auto suspensions = runner_->servingBatchOccupancy().suspensions;
     runner_->endServingBatch();
-    EXPECT_GT(suspensions, 0u) << "the pool was meant to be too small";
+    EXPECT_GT(suspensions, 0u) << "the pool was meant to be too small: see kTightMegabytes";
     for (const auto &r : requests) EXPECT_TRUE(got.at(r.id) == want.at(r.id)) << "request " << r.id;
 }
 
 /** @test Prompts that the pool had to drop come back from RAM, and after a new session from disk. */
 TEST_F(Test__ContinuousBatchingCUDA, PromptsComeBackFromRamAndDisk)
 {
-    startTight({.reuse = true, .storage = PrefixCacheStorageMode::Tiered});
+    start({.reuse = true, .storage = PrefixCacheStorageMode::Tiered, .gpu_megabytes = kTightMegabytes});
     std::vector<ServingBatchRequest> requests;
     for (std::uint64_t id = 1; id <= 12; ++id) requests.push_back(request(id, 200 + 30 * static_cast<int>(id), 12, id % 2 ? 0.0f : 0.8f));
     for (auto &r : requests) r.paced = true; // Like a client of the server, which asks for output once its prompt is ready.
