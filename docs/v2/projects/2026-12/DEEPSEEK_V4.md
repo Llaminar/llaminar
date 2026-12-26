@@ -833,7 +833,8 @@ Two rounds in alternating order, four services per build, decode only:
 
 The difference is 0.028 ms with a standard error of 0.0027 ms, without overlap between the services. The rule was the same as
 above. The softmax-only rehearsal alone had missed the bar set for its trace (1 µs); this was the one further attempt.
-12 kernel replay cases and 19 replies pass.
+Results do not change: 330 full-vocabulary rows equal the previous build bit for bit, 12 kernel replay cases and 19 replies
+pass, and 2 CUDA + 2 CPU (static and dynamic) return the same 56 IDs with 172 / 172 and 1,118 / 1,118 nodes.
 
 ### Naming the experts before the attention (rejected, 2026-12-26)
 
