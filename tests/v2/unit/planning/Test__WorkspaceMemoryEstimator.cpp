@@ -20,6 +20,8 @@
  * prerequisite contract and does not select a serving implementation.
  */
 
+#include "execution/compute_stages/stages/CPULMHeadShadowScreen.h"
+#include "kernels/common/LMHeadShadowScreenContract.h"
 #include "../../utils/ScopedGDNProjectionArithmetic.h"
 #include "../../utils/PlanningGGUFFixture.h"
 #include <gtest/gtest.h>
@@ -447,6 +449,31 @@ TEST(Test__WorkspaceMemoryEstimator, CPUQ8InputBankCoversTailsAndTiedOutput)
     profile.tensors.push_back(terminal);
     EXPECT_EQ(WorkspaceMemoryEstimator::estimate(profile, geometry) - empty,
         terminal_banks);
+}
+
+/** @test The plan has what the output stage of a CPU participant keeps, for a head of its own and for a tied one, from the first shard size that declares it. */
+TEST(Test__WorkspaceMemoryEstimator, CPUOutputStageStateIsPriced)
+{
+    const auto priced = [](int vocab, const char *name, const char *type) {
+        ModelMemoryProfile profile;
+        profile.architecture = "qwen35";
+        profile.d_model = 256;
+        profile.vocab_size = vocab;
+        profile.tensors = {{.name = name, .quant_type = type, .elements = size_t(vocab) * 256u, .K = 256, .layer_index = -1}};
+        WorkspaceMemoryGeometry geometry{.device = DeviceId::cpu(), .resident_graph_rows = 64};
+        geometry.device_compute_units = 1;
+        geometry.cpu_execution = test::kSyntheticCPUExecutionGeometry;
+        return WorkspaceMemoryEstimator::estimate(profile, geometry);
+    };
+    const auto state = cpu::lm_head_shadow::terminalWorkspaceRequirements(kLMHeadShadowMinVocabShard, false, false).total_bytes_with_alignment();
+    ASSERT_GE(state, sizeof(cpu::lm_head_shadow::CPULMHeadShadowCompactResult));
+    for (const char *type : {"Q8_0", "F16"})
+        for (const char *name : {"output.weight", "token_embd.weight"})
+        {
+            SCOPED_TRACE(std::string(type) + " " + name);
+            // The other scratch of the projection depends on its rows and its input width, not on the vocabulary.
+            EXPECT_EQ(priced(kLMHeadShadowMinVocabShard, name, type) - priced(kLMHeadShadowMinVocabShard - 32, name, type), state);
+        }
 }
 
 /**

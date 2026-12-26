@@ -11,6 +11,7 @@
  * Per-layer CPU packet roots retain their own exact backing allocation claims.
  */
 
+#include "execution/compute_stages/stages/CPULMHeadShadowScreen.h"
 #include "execution/moe/MoEOverlayActivationBatchInventory.h"
 #include "execution/local_execution/engine/ForwardGraphTypes.h"
 #include "utils/PrefillGraphBucketDefaults.h"
@@ -3631,15 +3632,16 @@ TEST(Test__MemoryPlanner, CPUOnly_AttentionWorkspaceUsesPhysicalWorkerBOM)
             .n = static_cast<int>(tensor.elements / tensor.K), .k = static_cast<int>(tensor.K),
             .workers = cfg.device_compute_units, .execution = cfg.cpu_execution}));
     }
-    EXPECT_EQ(
-        plan.devices[0].workspace_bytes(),
-        expected.total_bytes_with_alignment());
+    // The output stage keeps its result between graphs, beside this scratch.
+    const auto workspace = expected.total_bytes_with_alignment() +
+        cpu::lm_head_shadow::terminalWorkspaceRequirements(static_cast<int>(profile.vocab_size), false, false).total_bytes_with_alignment();
+    EXPECT_EQ(plan.devices[0].workspace_bytes(), workspace);
     const auto *host_bom = plan.physicalPlan().find(
         {-1, DeviceId::cpu()});
     ASSERT_NE(host_bom, nullptr);
     EXPECT_EQ(
         host_bom->bytes(PhysicalMemoryOwner::ExecutionWorkspace),
-        expected.total_bytes_with_alignment());
+        workspace);
     EXPECT_TRUE(plan.fits());
 }
 

@@ -40,6 +40,20 @@
 
 namespace llaminar2::cpu::lm_head_shadow
 {
+    WorkspaceRequirements terminalWorkspaceRequirements(int columns, bool screened, bool shortlist)
+    {
+        WorkspaceRequirements requirements;
+        const auto keep = [&](const char *name, std::size_t bytes) {
+            requirements.buffers.emplace_back(name, bytes, 64, true, WorkspaceExecutionRegime::Any,
+                WorkspaceContentLifetime::SerialGraphFamily);
+        };
+        if (screened && shortlist)
+            keep(kLMHeadDraftShortlistBufferName, computeLMHeadShadowWorkspaceBytes(columns).draft_shortlist_bytes);
+        if (screened || columns >= kLMHeadShadowMinVocabShard)
+            keep(kLMHeadCPUShadowCompactResultBufferName, sizeof(CPULMHeadShadowCompactResult));
+        return requirements;
+    }
+
 namespace
 {
     using native_quantised::CPUNativeQuantisedPackedWeights;

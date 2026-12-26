@@ -23,6 +23,7 @@
 #pragma once
 
 #include "collective/ITPContext.h"
+#include "interfaces/IWorkspaceConsumer.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedPackedWeights.h"
 #include "tensors/AlignedVector.h"
 #include "tensors/BlockStructures.h"
@@ -82,6 +83,17 @@ namespace llaminar2::cpu::lm_head_shadow
         UnrefinedQ4Shadow = 2, ///< Track 77 Lever A: full-shard Q4_0 screen + Top-K native refine.
         ExactCertified = 3,    ///< Track 70 exact 0-ULP certified Q4_0 upper-bound screen + survivor native refine.
     };
+
+    /**
+     * @brief Workspace that the output stage of a CPU participant keeps between graphs.
+     *
+     * The stage declares it and the memory plan prices it by this one rule.
+     * @param columns Vocabulary columns of the stage.
+     * @param screened The stage has a shadow screen. Without one, a shard that could get one still declares the result, so that
+     *        every graph of a family has the same schema.
+     * @param shortlist The screen reads the columns that a prompt adds to a draft shortlist.
+     */
+    [[nodiscard]] WorkspaceRequirements terminalWorkspaceRequirements(int columns, bool screened, bool shortlist);
 
     /**
      * @brief Immutable 16-row transposed contiguous Q4_0 shadow slab + outward-rounded Track 70 radii.

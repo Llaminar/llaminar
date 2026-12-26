@@ -1729,34 +1729,10 @@ namespace llaminar2
         }
         else if (!params_.device_id.is_gpu())
         {
-            const bool has_shadow_cfg =
-                params_.cpu_shadow_screen.has_value() && params_.cpu_shadow_screen->mode != 0;
-            if (has_shadow_cfg &&
-                params_.cpu_shadow_screen->mode ==
-                    static_cast<std::uint8_t>(cpu::lm_head_shadow::CPULMHeadShadowMode::ShortlistQ4Shadow))
-            {
-                const auto ws_bytes = computeLMHeadShadowWorkspaceBytes(params_.vocab_size);
-                reqs.buffers.emplace_back(
-                    kLMHeadDraftShortlistBufferName,
-                    ws_bytes.draft_shortlist_bytes,
-                    64,
-                    true,
-                    WorkspaceExecutionRegime::Any,
-                    WorkspaceContentLifetime::SerialGraphFamily);
-            }
-            // Always declare the ~3 KB compact shadow result buffer on CPU shards >= min vocab
-            // (and whenever shadow is configured) so WorkspaceDeclaration preflight and live
-            // greedy ExactCertified M=1 decode share identical SerialGraphFamily schemas.
-            if (has_shadow_cfg || params_.vocab_size >= kLMHeadShadowMinVocabShard)
-            {
-                reqs.buffers.emplace_back(
-                    cpu::lm_head_shadow::kLMHeadCPUShadowCompactResultBufferName,
-                    sizeof(cpu::lm_head_shadow::CPULMHeadShadowCompactResult),
-                    64,
-                    true,
-                    WorkspaceExecutionRegime::Any,
-                    WorkspaceContentLifetime::SerialGraphFamily);
-            }
+            const auto &screen = params_.cpu_shadow_screen;
+            const bool screened = screen.has_value() && screen->mode != 0;
+            reqs.merge(cpu::lm_head_shadow::terminalWorkspaceRequirements(params_.vocab_size, screened,
+                screened && screen->mode == static_cast<std::uint8_t>(cpu::lm_head_shadow::CPULMHeadShadowMode::ShortlistQ4Shadow)));
         }
 
         return reqs;

@@ -45,6 +45,7 @@
 #include "config/GDNHeadAssignment.h"
 #include "loaders/PreparedWeightRepresentationContract.h"
 #include "utils/DebugEnv.h"
+#include "execution/compute_stages/stages/CPULMHeadShadowScreen.h"
 #include "execution/compute_stages/stages/GDNSpeculativeWorkspaceContract.h"
 #include "execution/local_execution/graph/SchemaFactoryRegistry.h"
 #include "execution/moe/MoEWorkspaceRequirements.h"
@@ -1278,6 +1279,27 @@ WorkspaceRequirements exactCPUProjectionWorkspaceRequirements(const ModelMemoryP
              .workers = geometry.device_compute_units, .execution = geometry.cpu_execution}));
     }
     return requirements;
+}
+
+/** @brief What the output stage of a CPU participant keeps between graphs. It shares no bytes with invocation scratch. */
+size_t cpuTerminalWorkspaceBytes(const ModelMemoryProfile &profile, const WorkspaceMemoryGeometry &geometry, LazyWorkspaceSharding &schema)
+{
+    const TensorSizeInfo *head = nullptr, *embedding = nullptr;
+    for (const auto &tensor : profile.tensors)
+    {
+        if (!WorkspaceMemoryEstimator::ownsProjectionSource(tensor, profile, geometry)) continue;
+        if (isTerminalProjectionWeight(tensor.name)) head = &tensor;
+        else if (workspaceSourceRole(tensor, profile, geometry) == WeightRole::Embedding) embedding = &tensor;
+    }
+    if (!head && !(embedding && weightScopeOwnsTerminal(geometry.weight_components))) return 0u;
+    auto terminal = head ? *head : *embedding;
+    terminal.name = "output.weight";
+    const auto shape = localWorkspaceMatrixShape(terminal, profile, geometry, schema.get(),
+        geometry.mtp_terminal_logits_layout == MTPTerminalLogitsLayout::FullVocabularyPerParticipant);
+    if (!shape.valid()) throw std::runtime_error("CPU output admission requires complete projection geometry");
+    // Only the predictor of Qwen4exp screens a draft shortlist.
+    const bool drafts = profile.flash_next.has_value() && geometry.mtp_target_query_rows > 0 && shape.output_columns >= kLMHeadShadowMinVocabShard;
+    return cpu::lm_head_shadow::terminalWorkspaceRequirements(shape.output_columns, drafts, drafts).total_bytes_with_alignment();
 }
 
 /** @brief Quote target and DSpark invocation scratch with the native serial layout compiler. */
@@ -3027,6 +3049,8 @@ size_t WorkspaceMemoryEstimator::estimate(
 #endif
     bytes = checkedAdd(bytes, exactCPUProjectionWorkspaceBytes(profile, geometry, schema),
         "CPU invocation-owned projection requirements");
+    if (geometry.device.is_cpu())
+        bytes = checkedAdd(bytes, cpuTerminalWorkspaceBytes(profile, geometry, schema), "CPU output stage requirements");
 
     const size_t moe_bytes = moe_workspace.total_bytes_with_alignment();
     bytes = checkedAdd(bytes, moe_bytes, "MoE graph-family and launch-scratch requirements");
