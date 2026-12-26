@@ -15485,12 +15485,22 @@ TEST(Test__GpuWorkspaceAllocationPolicy, Qwen35GDNAllPositionVerifierBatchesCarr
     EXPECT_NE(tensor_header.find("chunkForwardBatchedRequests"),
               std::string::npos)
         << "GDN recurrence needs a request-batched execution hook, not a scalar loop.";
-    EXPECT_NE(graph_source.find("conv_params.request_count = batch_size"),
+    EXPECT_NE(graph_source.find("conv_params.request_count = requests"),
               std::string::npos)
-        << "Short-conv verifier capture needs request shape, not only flattened token count.";
-    EXPECT_NE(graph_source.find("rec_params.request_count = batch_size"),
+        << "Short-conv verifier capture needs the actual request count, including variable draft counts.";
+    EXPECT_NE(graph_source.find("rec_params.request_count = requests"),
               std::string::npos)
-        << "GDN recurrence verifier capture needs request shape, not only flattened token count.";
+        << "GDN recurrence verifier capture needs the actual request count, including variable draft counts.";
+    EXPECT_NE(graph_source.find("conv_params.requests_without_stride = row_counts != nullptr"),
+              std::string::npos)
+        << "Short-conv must distinguish packed variable rows from a fixed stride.";
+    EXPECT_NE(graph_source.find("rec_params.requests_without_stride = row_counts != nullptr"),
+              std::string::npos)
+        << "GDN recurrence must distinguish packed variable rows from a fixed stride.";
+    EXPECT_NE(graph_source.find("conv_params.request_seq_lens_host = row_counts ? row_counts : sequence_lengths"),
+              std::string::npos);
+    EXPECT_NE(graph_source.find("rec_params.request_seq_lens_host = row_counts ? row_counts : sequence_lengths"),
+              std::string::npos);
     EXPECT_NE(graph_source.find("conv_params.request_seq_len = seq_len"),
               std::string::npos);
     EXPECT_NE(graph_source.find("rec_params.request_seq_len = seq_len"),
