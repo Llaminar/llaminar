@@ -99,7 +99,25 @@ Stage times at every fixed depth, diagnostic build with a stage clock, one promp
 The DSpark draft takes 0.77 ms for five proposals, a NextN step 0.25 ms. A simulation on recorded rounds finds no difference in speed beyond 0.3% between this table
 and the one before it, and a third NextN step about 6% slower on general prompts.
 
-Open: the full qualification, the picture request that ran out of memory, and a speed measurement with this table.
+With this table (`935162e87`) DSpark reaches 412.3 / 339.2 tok/s and vLLM 413.1 / 268.1 in the same session.
+
+**State and logits**, published weights, `1608bcd9e`, `V2_Integration_CUDA_DeepSeekV4RealDrafter_cuda_tp2_*`: an opt-in probe hashes the committed state and every
+verifier row over the whole vocabulary on each card. At each compared position both equal ordinary decode byte for byte:
+
+| Depth | 1 | 3 | 5 | automatic |
+|---|---:|---:|---:|---:|
+| Logit rows, DSpark / NextN | 198 / 197 | 194 / 190 | 190 / n/a | 192 / 193 |
+| State positions, DSpark / NextN | 104 / 103 | 66 / 62 | 54 / n/a | 67 / 73 |
+
+Rejections after every number of accepted proposals occur, as do complete rounds, a wrapped window, stop tokens inside a transaction and sampled frequencies within chance.
+
+**PyTorch**, `9b93d1107`: ordinary decode of V4-Flash `UD-Q8_K_XL` against CPU/FP32 PyTorch on the same file, the three histories of the accuracy panel, whole vocabulary:
+mean KL 0.0135 nats for prefill and 0.0154 for decode, worst row 0.037, same top token on 10 of 10 rows. The logits of the verifier are those of ordinary decode, as shown above.
+
+**Public commands**, tiny models, `d669e5296`: `V2_Integration_CUDA_DeepSeekV4TinyPublic_*_cuda_tp2_*` holds `serve` (complete, streamed, stop string, seeded, after a
+disconnect, after a restart, with pictures), `oneshot` and a server started from `plan` to ordinary decode. All 5 pass. These drafters have no measured cost, so the depth is fixed.
+
+Open: the public commands on published weights, PyTorch for Vision-Exp, and the mixed placement with this code.
 
 ## GPU runs, December 24
 
@@ -160,52 +178,26 @@ request, sources of `0497d2f66` (`b172d2f19` for the mixed placement with Q8_0 d
 |---|---|---|
 | Two cards; cold, cached, partly cached, sampled | BF16 and Q8_0 drafter: equal | BF16 (`UD-Q8_K_XL`) and Q8_0 (Q8_0 target): equal |
 | Two cards with two CPU ranks, at most 192 experts per layer on the cards; cold, repeated, sampled | BF16 and Q8_0 drafter: equal | BF16 and Q8_0: equal |
-| Two cards with a picture | **Fails: too little memory on the first card** | No vision tower |
+| Two cards with a picture | BF16: equal. Q8_0: refused, too little memory | No vision tower |
 
 - **Fixed by `0497d2f66`:** on two cards, `UD-Q8_K_XL` targets had other prompt logits with a drafter than without: up to 0.27, KL up to 1.5e-4, same first token.
   With a drafter the last prefill layer summed its attention output in BF16 instead of FP32.
-- **Pictures:** with the BF16 drafter the plan lacks a few MiB. With the Q8_0 drafter it fits by 33 MiB, and then the allocation of the vision tower fails.
-  The target alone passes. On several ranks the target itself refuses pictures.
+- **Pictures** run with the BF16 drafter at `14818b6b3`. With the Q8_0 drafter the plan refuses them at startup, because it now keeps 256 MiB per card free.
+  On several ranks the target itself refuses pictures.
 
 ## GPU runs, December 23
 
 Two H100 NVL cards, product sources of `c9dde6f16` with the GPU placements switched on for the test, Q8_0 drafters, fixed
-depth 3 unless noted. **Speculation is correct on two cards but much slower than ordinary decode, so the placements stay off.**
+depth 3 unless noted. Speculation was correct on two cards, but still much slower than ordinary decode.
 
 Published weights, `V2_Integration_CUDA_DeepSeekV4RealDrafter_cuda_tp2_*` with the test of `49910dfb4`: cold, fully cached and partly
 cached greedy requests return the tokens and prompt logits of the target-only run, and a seeded top-4 request repeats
-itself after a cache hit. The target-only run uses the exact routed prefill, as speculation does. Each request has 24 tokens:
-
-| Test | Requests | Transactions | Proposals accepted | Transactions with a rejection |
-|---|---|---|---|---|
-| `DSPARK_Text`, Vision-Exp | 6 | 64 | 78 of 180 | 44 |
-| `DSPARK_Vision`, Vision-Exp with a picture | 7 | 77 | 87 of 222 | 60 |
-| `NEXTN_Text`, V4-Flash | 6 | 70 | 72 of 196 | 56 |
+itself after a cache hit. The target-only run uses the exact routed prefill, as speculation does.
 
 Tiny models: `VerifierPreSumReplay`, `DSparkParentReplay`, `DSparkCompactVerifierReplay`, `ExactVerifierPublishedSharedReplay` and
 `PackedPrefillPostAttentionReplay` passed, as did all 13 one-card cases of `V2_Integration_CUDA_DeepSeekV4Speculation_*`.
 
 **Two cards with two CPU ranks** ended with a driver fault (Xid 43) at `9eab0de7b`: the verifier's second grid stopped the device on every route owned by a
 CPU expert. `20fee58bb` lets it skip those routes; `V2_Integration_CUDA_DeepSeekV4MappedVerifierPostReplay` covers it.
-
-## GPU runs, December 22
-
-All on H100 NVL cards with Q8_0 drafters, fixed depth 3 unless noted. No run has qualified a placement.
-
-- **One card, tiny models (`73cae250c` without its prefill-chunk fix):** 9 of 9 `V2_Integration_CUDA_DeepSeekV4Speculation_*` cases passed.
-  Fixed and adaptive greedy output, and the sampled program restricted to one token, equal serial decode for both drafters.
-- **Two cards, V4-Flash with NextN (`73cae250c`):** 96 readable tokens in 30 transactions, 65 of 90 proposals
-  accepted. The same request with `--no-mtp` was not run, so equality with ordinary decode is unproven.
-- **Two cards, Vision-Exp with DSpark:** no output yet. The verifier rejected the target's BF16 shared experts. It now
-  evaluates BF16, FP16 and FP32 shared experts with the arithmetic of serial decode. The kernel replay of BF16 and FP32
-  passed on an H100 at a small shape (`V2_Integration_CUDA_DeepSeekV4PackedPrefillPostAttentionReplay`); no model has run it.
-- **Compute nodes:** the retained verifier widths are branches of one native SWITCH, of which one runs. A width had 606 nodes,
-  the NextN draft 48 and its context append 20, against the limit of 1024 per graph scope.
-- Pinning host memory failed during the two-card runs, so they give no load or first-token times.
-
-Since then a verifier layer records two persistent grids on every CUDA placement, like ordinary decode. The one before the
-attention sum (`deepSeekV4VerifierPreSum`) joins ingress, key packing, compression, index selection, attention and output
-projection, which were 6 launches on a window layer, 8 on a ratio-128 layer and 14 on a ratio-4 layer. It compiles for
-sm_80, 86, 89, 90, 120 and 121 without spills.
 
 Open: whole-model speed against `--no-mtp` on the CPU.
