@@ -173,8 +173,11 @@ StateTrace traceState(OrchestrationRunner &runner, const Prompt &request, const 
         if (step.tokens.empty()) throw std::runtime_error("A window with room for a transaction published nothing");
         if (!out.tokens.empty()) out.windows.push_back(static_cast<int>(step.tokens.size()));
         out.tokens.insert(out.tokens.end(), step.tokens.begin(), step.tokens.end());
-        const auto probe = runner.prefixStateProbe(PrefixProbeCapturePolicy{.hash_model_auxiliary_state = true});
+        const auto probe = runner.prefixStateProbe(PrefixProbeCapturePolicy{.hash_model_auxiliary_state = true, .capture_device_logical_state = true});
         if (probe.model_auxiliary.size() != cards) throw std::runtime_error("The probe did not hash the banks of every card");
+        // Every published token is committed, except possibly the last one, which the next forward takes as its input.
+        const int uncommitted = static_cast<int>(request.tokens.size() + out.tokens.size()) - probe.current_position;
+        if (uncommitted < 0 || uncommitted > 1) throw std::runtime_error("The committed frontier does not follow the response: " + std::to_string(uncommitted) + " tokens apart");
         auto state = nlohmann::json::array();
         for (const auto &card : probe.model_auxiliary)
         {

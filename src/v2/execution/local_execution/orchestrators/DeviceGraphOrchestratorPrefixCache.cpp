@@ -4084,7 +4084,7 @@ namespace llaminar2
         if (const auto *owner = capture_policy.hash_model_auxiliary_state && state_.kv_cache ? state_.kv_cache->auxiliaryState() : nullptr)
         {
             const auto &cache = *state_.kv_cache;
-            if (snapshot.current_position < 0) throw std::runtime_error("Model auxiliary diagnostics have no committed frontier");
+            if (snapshot.current_position < 0) throw std::runtime_error("Model auxiliary diagnostics need the committed frontier: enable capture_device_logical_state");
             PrefixModelAuxiliaryProbe probe{.device = state_.device_id, .frontier = snapshot.current_position};
             // The copies are only queued, so nothing is hashed before the stream has finished.
             std::vector<std::vector<uint8_t>> payloads;
