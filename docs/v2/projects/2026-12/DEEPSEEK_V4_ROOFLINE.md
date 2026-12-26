@@ -8,13 +8,14 @@ Burst rates below. Earlier PerfStats-enabled trials are [diagnostic only](DEEPSE
 
 | Phase | Useful time | 90% requires | Measured | Fraction |
 |---|---:|---:|---:|---:|
-| Cold 32,768 IDs, two 16,384-row chunks | 433.824 ms | ≤482.027 ms | 2,000.001 ms | 21.69% |
-| Sustained ordinary decode, 128 marginal forwards | 1.754 ms/step | ≤1.949 ms/step | 4.595 ms/step | 38.17% |
+| Cold 32,768 IDs, two 16,384-row chunks | 423.55 ms | ≤470.61 ms | 1,668.8 ms | 25.38% |
+| Sustained ordinary decode, 129 forwards | 1.754 ms/step | ≤1.949 ms/step | 4.464 ms/step | 39.29% |
 
-Prefill row: Stripe227. Decode row: Dec 24, FP8 reads (2.47777 ms with BF16).
+Prefill: Dec 25, `a2492fc44`. Decode: Dec 26, `cb7016809`, FP8 reads (2.47777 ms with BF16).
 The first request measures uncached engine prefill including cache harvest, not
-tokenization. The decode slope uses restored 32K prompts. See the [exclusive trial](DEEPSEEK_V4_DECODE.md)
+tokenization. Decode follows restored 32K prompts. See the [exclusive trial](DEEPSEEK_V4_DECODE.md)
 for order, endpoints, TTFT and replay scope. No profiling during timing.
+**The tensor rates behind the prefill bound come from [constant operands](#constant-operands-overstate-the-tensor-rates).**
 
 ## Joined prefill: coverage versus speed
 
@@ -23,7 +24,6 @@ Release `3bda6eee6c2174c5`. 24 linked variable pre-sums:
 167–250 registers, ≤694,272 B. 18 post entries: ≤255 registers, ≤617,344 B.
 Zero stack/local. 43 H100 replays passed; 43 grid pairs per sweep per GPU.
 Portable unqualified. Slower than Window191 (+0.29% prefill, +0.97% decode).
-Independent recount `199b59cf4dba7879`: all four pairs regressed on both metrics.
 
 Join188 absorbed ingress on the 20 exhaustive HCA layers. Versus Merge186 in the
 same trial (2,004.187 ms / 10.64016 ms), there is no clear prefill gain and decode
@@ -41,10 +41,6 @@ passed. Matched control: 1,994.120 ms prefill and 10.66725 ms/token.
   Dynamic 32K → 307 twice retired 97 promotions and 97 demotions in 16 waves
   (1,164 pieces, 2,593,652,736 B). Max native nodes stayed at 1,010 / 536.
   Not proof of profitability or actual per-layer execution counts.
-
-SHA-256 prefixes: core `55a31c6f5fb810c9`, layout `593d2d80f2194447`, replays
-`518d68e42c034c06`, TP2 `aa5651a304b35902`, mixed history `d96c1790bc95926a`,
-observer `39fcd51598a06ce4`.
 
 ## Graph integration check
 
@@ -80,52 +76,35 @@ a breakdown of the current build. The traces do not distinguish bandwidth from s
 
 ## Where cold prefill time goes
 
-Diagnostics of one cold 32,768-ID service of Shards1381, never timing results. Production
-captured stage events on participant 0 gave 1,983.7 ms: post megakernel 824.9, fused sparse
-attention and Wo 484.1, ingress 408.9, striped shortlist 80.7, TP sums 135.0, the terminal
-layer's separate attention and Wo 39.0, rest 11.1. A private rebuild of the four counted
-kernels then stored `%globaltimer` in block zero after every cooperative join: both cards,
-unchanged linked resources, exact completion, prefill 1,992 ms. Useful ms is the matrix
-service below on the slower card.
+Diagnostic trace of the published kernels (`0b0d34ccb`, Dec 26), never a timing result: a private
+rebuild stores GPU time and SM cycles in every block after each cooperative join. One run, the 250
+traced launches with 16,384 rows, scaled to the 84 of one cold 32K prefill; the shortened layer 42 is
+left out. Useful ms is the [matrix service](#cold-prefill-tensor-engines-limit-useful-work) of the slower card at
+burst rates with constant operands, and at second-1 rates with [real operands](#constant-operands-overstate-the-tensor-rates).
 
-| Phase, both chunks, 43 layers | CUDA:0 ms | CUDA:1 ms | Useful ms |
-|---|---:|---:|---:|
-| Post: routed Gate/Up tiles | 312.8 | 309.1 | 92.0 |
-| Post: routed Down tiles | 185.2 | 183.1 | 46.0 |
-| Post: shared Gate/Up and Down | 96.4 | 96.2 | 23.0 |
-| Post: HC write, mixer, read | 130.3 | 129.3 | 1.4 |
-| Post: router, top-k | 34.0 | 33.7 | 3.5 |
-| Post: grouping, fan-out, requantize, ordered fold | 69.2 | 68.8 | – |
-| Sparse attention body, 40 layers; window body, 2 layers | 241.0; 35.2 | 237.9; 36.1 | 50.1 |
-| Wo-A and Wo-B | 215.0 | 216.6 | 119.5 |
-| Ingress: HC mixer, read | 92.7 | 92.2 | 1.4 |
-| Ingress: normalized projections | 107.0 | 107.9 | 47.8 |
-| Ingress: norms, RoPE, raw, compressed commit | 64.0 | 63.3 | – |
-| Ingress: E4M3 Q-B and index query | 144.1 | 143.0 | 34.2 |
-| Striped shortlist score and select | 89.4 | 88.0 | 14.9 |
-| Between kernels: two sums, selectors, terminal attention | 164.8 | 175.6 | 91.2 wire |
-| **Span** | **1,981.1** | **1,980.9** | **433.8** |
+| Phase, both chunks, 42 full layers | CUDA:0 ms | CUDA:1 ms | Useful, constant operands | Useful, real operands |
+|---|---:|---:|---:|---:|
+| Pre: HC write, mixer, read | 81.5 | 85.2 | 1.4 | 2.2 |
+| Pre: normalized projections | 103.9 | 104.7 | 47.5 | 75.6 |
+| Pre: raw heads, compressor, key decode | 21.4 | 21.3 | – | – |
+| Pre: query and index heads | 143.6 | 142.7 | 33.3 | 68.6 |
+| Pre: shortlist | 79.7 | 80.0 | 14.2 | 29.3 |
+| Pre: sparse attention | 239.0 | 237.6 | 48.4 | 77.0 |
+| Pre: raw ring, Wo-a, Wo-b | 219.8 | 221.4 | 116.7 | 185.8 |
+| Post: half of the sum, HC, router, top-k | 145.8 | 145.1 | 4.8 | 7.6 |
+| Post: shared expert | 71.0 | 70.7 | 22.5 | 42.7 |
+| Post: grouping, requantize | 33.1 | 32.9 | – | – |
+| Post: routed Gate/Up | 261.7 | 259.8 | 89.9 | 170.7 |
+| Post: routed Down | 160.1 | 159.0 | 44.9 | 85.2 |
+| Post: route fold and commit | 48.7 | 49.0 | – | – |
+| **Both kernels** | **1,609.2** | **1,609.4** | **423.6** | **744.8** |
 
-- No tensor phase is near the calibrated rate: Wo 56%, normalized projections 45%, routed
-  and shared expert tiles 24–29%, Q-B 24%, sparse QK/PV 18%, shortlist 17%.
-- Phases with little or no matrix credit take about 420 ms and the time between kernels
-  165 ms. With every product at the calibrated rate this prefill would still need about
-  1,015 ms (43%). HC stream passes alone take 2.5 ms per layer-chunk; streaming their
-  bytes once needs about 1.2 ms.
-- A routed layer-chunk has a median 658 groups of ≤192 rows (1,669 live M64 panels; 1,536
-  if perfectly packed; largest expert up to 11,730 rows). A K128 stage of three panels
-  takes 2.6 µs: 0.44 waiting on a barrier, 0.83 decoding MXFP4, 1.07 in the chained
-  WGMMAs, 0.25 joining. The post megakernel is one 384-thread CTA per SM at 168 registers,
-  because each lane holds a 64x256 accumulator. Decode, rebasing, SwiGLU, HC passes,
-  fan-out and fold all run on those twelve warps per SM.
-- Outliers: the window layers' attention body costs 8.8 ms per chunk against 1.7–2.3 ms
-  on a ratio-128 layer. In this trace terminal attention and split Wo ran separately
-  (about 22 ms); the shortlist was a third compute kernel on 21 layers.
-- Rejected: a third TMA slot for shared tiles and for routed activations and packed
-  weights (≤2%); decode woven between the chained WGMMAs (spills twice).
-- Kept: the shared Down epilogue wrote 49,152 separate FP32 words per tile, filling half
-  of each 32-byte sector per instruction. Publishing each (even, odd) column pair as one
-  aligned `float2` cut that phase from 58.4 to 27.3 ms with identical values.
+- At the real rates Wo reaches 84%, normalized projections 72%, Gate/Up 65%, shared expert 60%, Down 53%,
+  query and index 48%, shortlist 37%, sparse attention 32%.
+- Phases with little or no matrix credit take about 334 ms. They must overlap tensor work or disappear.
+- Between the kernels and at the chunk change about 5 ms remain.
+- Waiting for the slowest block: 4.5% of Gate/Up, 2.7% of Down, 3.2% of sparse attention.
+- A routed layer-chunk has a median of 656 groups of ≤192 rows.
 
 ## Same-input vLLM comparison, not a roofline calibration
 
@@ -187,11 +166,27 @@ same useful work divided by the rates a run of that length can hold, the bounds 
 
 | Phase | Useful time | 90% requires | Fraction |
 |---|---:|---:|---:|
-| Cold prefill, second-1 tensor rates | 564.4 ms | ≤627.1 ms | 28.22% |
+| Cold prefill, second-1 tensor rates | 551.0 ms | ≤612.2 ms | 32.75% |
 | Sustained decode, tail HBM rate | 1.988 ms/step | ≤2.209 ms/step | 43.26% |
 
-Even using these sustained rates the gap is 1,372.9 ms and 2.386 ms/step.
 The headline keeps the stricter burst bounds.
+
+### Constant operands overstate the tensor rates
+
+Both tables filled the tensor operands with one repeated byte: few bits switch, power stays near 305 W.
+Random and real operands reach the 400 W cap. Dec 26, same library and shape, slowest card and run, TFLOP/s:
+
+| Operands | BF16 second 1 / 4–6 s | E4M3 second 1 / 4–6 s |
+|---|---:|---:|
+| Constant | 612 / 608 | 1,177 / 1,168 |
+| Random | 471 / 445 | 778 / 716 |
+| Layer 20: Wo-b; expert weights | 497 / 464 | 812 / 752 |
+| Layer 20: query weights | – | 748 / 704 |
+
+Real activations, but the expert weights were paired with query activations. At the real second-1 rates
+prefill needs 737–770 ms of useful time: **44–46%**, 90% at 819–856 ms. The target above is unchanged,
+but **these products cannot reach it**: even the best 20 ms rates with real operands (560 and 935) need 647 ms > 470.6 ms.
+SM clocks inside the engine: 1,180–1,290 MHz in both prefill kernels, 980 in Wo-b.
 
 ## Cold prefill: tensor engines limit useful work
 
@@ -201,7 +196,9 @@ ratio-128 layers. Count `2 × live rows × K × N` for each matrix result. Each 
 compressed state projections required by this topology. Count only six useful router
 logits on each of the first three hash layers, 256 otherwise. Count three products per
 expert with local width 1,024, one shared and six routed. Do not count extra rounding
-terms, padded rows, re-reads or inactive routes.
+terms, padded rows, re-reads or inactive routes. The head reads one row, so in layer 42
+query, selection, sparse attention, Wo and post do not count for the others (before:
+433.824 ms). Since `7fdcbd571` the build does not compute them either.
 
 - At zero-based position `p`, QK and PV together cost `4 × 32 × 512` FLOPs per visible
   key. Count `min(p+1, 128)` raw keys, plus `floor((p+1)/128)` exhaustive keys or
@@ -211,31 +208,31 @@ terms, padded rows, re-reads or inactive routes.
   channels. Across TP2 there are 645,057 distinct competitive queries and 2,807,368,704
   query/key pairs. Split useful work equally. With peer push the M64 stripe map duplicates
   125 tail rows in chunk one; 20 layers exchange IDs, layer 42 stays local. Without it,
-  both ranks score every query. Neither duplication raises the useful-work target.
+  both ranks score every query. Neither raises the target.
 
 | Per rank, TFLOP | BF16 | E4M3 |
 |---|---:|---:|
-| Ingress HC, normalized projections, index weights | 38.935 | — |
-| Q-B, index query and score | — | 75.688 |
-| Sparse QK/PV and both Wo | 134.199 | — |
-| Post HC and router | 3.862 | — |
-| Shared and routed Gate/Up/Down | — | 248.215 |
-| **Total** | **176.996** | **323.903** |
+| Ingress HC, normalized projections, index weights | 38.66 | — |
+| Q-B, index query and score | — | 73.24 |
+| Sparse QK/PV and both Wo | 130.66 | — |
+| Post HC and router | 3.77 | — |
+| Shared and routed Gate/Up/Down | — | 242.44 |
+| **Total** | **173.09** | **315.68** |
 
 BF16 and E4M3 compete for the same tensor engines. Add their service times on each card,
-then take the slower card: 267.934 ms pre-sum and 165.890 ms post-sum. Parameter reads
+then take the slower card: 261.52 ms pre-sum and 162.03 ms post-sum. Parameter reads
 alone, even one pass over all experts, cost about 22.1 ms at streaming bandwidth. That is
 a sensitivity, not a count of active experts or physical HBM transactions.
 
-The 84 BF16 and three FP32 dense reductions (embedding and both terminal sums in FP32)
-require `32768 × 4096 × (84 × 2 + 3 × 4)` bytes per direction, 91.192 ms. Exchanging
+The 84 BF16 dense reductions and the FP32 embedding sum require
+`32768 × 4096 × (84 × 2 + 4)` bytes per direction, 87.139 ms. Exchanging
 15,296 rows of 512 int32 IDs per card on 20 layers costs another 2.365 ms at peak link
 rate. This exchange is specific to striped selection; do not credit it as mandatory.
 These are live payloads, not protocol or wire counters.
 
 The Wo sum precedes its dependent post and the FFN sum precedes the next ingress. At
-whole-chunk boundaries, serialized matrix and dense wire service alone total 525.016 ms.
-Even at peak, **42.989 ms** must overlap independent work or be eliminated. Keep the
+whole-chunk boundaries, serialized matrix and dense wire service alone total 510.69 ms.
+Even at peak, **40.08 ms** must overlap independent work or be eliminated. Keep the
 optimistic maximum across independent resources as the target rather than rewarding
 serialization. Scalar work, terminal processing, synchronization and cache costs remain
 in measured time. Decode instead has a provisional streaming bound of 8.891 GB per rank

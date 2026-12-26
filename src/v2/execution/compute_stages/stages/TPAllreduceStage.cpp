@@ -15,7 +15,7 @@
  * @date February 2026
  */
 
-#include "collective/PeerPushReduction.h"
+#include "collective/PeerPushBank.h"
 #include "collective/RankOrderedNativeResources.h"
 #include "TPAllreduceStage.h"
 #include "../../../collective/AllreducePrecisionPolicy.h"
@@ -506,6 +506,17 @@ namespace llaminar2
         return true;
     }
 
+    bool TPAllreduceStage::declareInlineBank()
+    {
+        const auto *local = dynamic_cast<const ILocalTPContext *>(params_.tp_ctx);
+        if (!params_.live_rows || params_.live_rows->payload() != NativeRowPayload::PackedBF16Sum || inline_transport_ ||
+            !local || local->degree() != PeerPushBank::participants || !local->hasRankOrderedPeerPush())
+            return false;
+        // The packed sum of an even capacity bank leaves its trailing half to the peer.
+        inline_bank_ = params_.tensor->cols() % 128u == 0u;
+        return inline_bank_;
+    }
+
     std::uint64_t TPAllreduceStage::graphCaptureVariantSignature() const
     {
         if (inline_transport_) return 0x494e4c494e453031ull; // Same operands, no launch of its own.
@@ -513,6 +524,7 @@ namespace llaminar2
         const auto &rows = *params_.live_rows;
         std::uint64_t h = 14695981039346656037ull;
         const auto mix = [&](std::uint64_t word) { h = (h ^ word) * 1099511628211ull; };
+        mix(inline_bank_);
         mix(static_cast<unsigned>(rows.payload())); mix(static_cast<unsigned>(params_.arithmetic_policy));
         mix(params_.device_id.ordinal); mix(params_.sideband_device_index); mix(params_.tp_ctx->degree());
         mix(reinterpret_cast<std::uintptr_t>(params_.tp_ctx)); mix(reinterpret_cast<std::uintptr_t>(params_.tensor));
@@ -575,7 +587,7 @@ namespace llaminar2
         }
 
         // The producer kernel has pushed the packets and the consumer kernel adds them. Both hold the endpoint.
-        if (inline_transport_)
+        if (inline_transport_ || inline_bank_)
             return true;
 
         LOG_TRACE("TPAllreduceStage: tensor diagnostics"
@@ -804,7 +816,7 @@ namespace llaminar2
             input.device() != params_.device_id ||
             !params_.sidebands.empty() || !params_.sideband_workspace_bindings.empty() || params_.request_rows)
             throw std::invalid_argument("TP allreduce fork requires its exact tensor without control sidebands");
-        if (inline_transport_)
+        if (inline_transport_ || inline_bank_)
             throw std::invalid_argument("TP allreduce fork cannot launch a sum its adjacent kernels transport");
         const auto count = params_.count ? params_.count : params_.tensor->numel();
         if (count == 0 || count > params_.tensor->numel())

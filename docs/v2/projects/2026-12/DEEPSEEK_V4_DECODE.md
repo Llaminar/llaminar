@@ -1,6 +1,6 @@
 # DeepSeek-V4 ordinary decode on two H100 NVLs — Dec 24
 
-Both [90% targets](DEEPSEEK_V4_ROOFLINE.md) remain open. Decode takes 4.60 ms per step, 43.3% of
+Both [90% targets](DEEPSEEK_V4_ROOFLINE.md) remain open. Decode takes 4.46 ms per step, 44.5% of
 the sustained bound for the bytes it now reads.
 
 ## FP8 projections on tensor cores (Dec 24)
@@ -84,8 +84,8 @@ outside the Hopper specialization.
 
 UD-Q8_K_XL GGUF, TP2, 1,048,576 positions, 16,384-row prefill, 256-token cache blocks, greedy, MTP
 off. Fresh servers under exclusive CPU and GPU locks in balanced order, 18 requests each: three 32K
-prompts; requests 1, 11 and 18 are uncached, the others restore the whole prompt. Per server, subtract
-the median two-ID decode time from the median 130-ID time and divide by 128.
+prompts; requests 1, 11 and 18 are uncached, the others restore the whole prompt. Per server:
+(130-ID − two-ID time) / 128; [since Dec 26](DEEPSEEK_V4.md#decode-metric) decode only.
 
 **Dec 22, `52804a963`**, four rounds, PerfStats unset: Cache279 (control) 10.754 ms/step
 (10.743–10.777), 26.12% of 2.8085 ms → 9.432 (9.415–9.446), 29.78%.

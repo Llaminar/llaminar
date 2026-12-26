@@ -234,7 +234,9 @@ void DeepSeekV4CUDAKernels::replayHopperPrefillIngress(llaminar2::cuda::Floating
         rejected.splitPlanes = {planes.data + 1, words};
         EXPECT_THROW((void)backend::PrefillIngressProgram::prepare(device,rejected,3u),std::invalid_argument);
     }
-    const auto program=backend::PrefillIngressProgram::prepare(device,binding,3u);
+    const auto image=backend::PrefillIngressProgram::prepare(device,binding,3u);
+    EXPECT_THROW(image.record(stream_,3u),std::logic_error); // Only its pre-sum grid launches a Hopper member.
+    const auto program=backend::test::StandaloneIngress::prepare(image);
     llaminar2::CUDAGraphCapture graph(stream_,ordinal);
     ASSERT_TRUE(graph.beginCapture());
     program.record(stream_,3u);

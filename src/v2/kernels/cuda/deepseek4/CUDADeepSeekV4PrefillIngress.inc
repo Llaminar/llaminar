@@ -10,7 +10,7 @@
  */
 #include "CUDADeepSeekV4PrefillIngress.h"
 #include "CUDADeepSeekV4PrefillIngressDevice.cuh"
-#include "CUDADeepSeekV4PrefillIngressHopper.h"
+#include "CUDADeepSeekV4PrefillIngressImage.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillIngressPlan.h"
 #include "backends/cuda/CUDADeferredKernelLaunch.h"
 #include "backends/cuda/CUDAHardwareMetadata.h"
@@ -130,48 +130,6 @@ namespace
 
 
 }
-
-/** @brief Immutable program plus exact compiled register/residency admission. */
-struct PrefillIngressProgram::Impl
-{
-    PrefillIngressArgs arguments;
-    NativeCooperativeKernelAdmission native;
-    std::optional<GroupedProjectionArgs> draftMixer;
-    using SplitOperands = std::variant<std::monostate, HopperIngressMaps, HopperGeneralIngressOperands>;
-    SplitOperands splitOperands;
-
-    /** @brief Use the same admitted cap for the shared selector and the cooperative work node. */
-    unsigned residentGrid() const noexcept
-    {
-        return native.maximumGrid();
-    }
-
-#if CUDART_VERSION >= 13000
-    /** @brief Same work argument image for a stand-alone or dense TP grid selector. */
-    template<class Consumer> auto withWork(Consumer &&consume) const
-    {
-        CUDACapturedKernelWork work{{.func = const_cast<void *>(native.function()), .gridDim = dim3(1),
-            .blockDim = dim3(native.threads()), .sharedMemBytes = static_cast<unsigned>(native.dynamicSharedBytes())},
-            CUDACapturedKernelGrid::Cooperative};
-        auto args = arguments;
-        auto resident = residentGrid();
-        return std::visit([&](auto operands) {
-            if constexpr (std::is_same_v<decltype(operands), std::monostate>)
-            {
-                void *params[]{&args, &resident};
-                work.params.kernelParams = params;
-                return consume(work);
-            }
-            else
-            {
-                void *params[]{&args, &resident, &operands};
-                work.params.kernelParams = params;
-                return consume(work);
-            }
-        }, splitOperands);
-    }
-#endif
-};
 
 PrefillIngressProgram PrefillIngressProgram::prepare(DeviceId device, const PrefillIngressBinding &inv,
     std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve)
@@ -352,7 +310,7 @@ PrefillIngressProgram PrefillIngressProgram::seal(DeviceId device, const Prefill
         if (!b.codes.empty() || !b.scales.empty())
             throw std::invalid_argument("DeepSeek-V4 packed Hopper ingress requires its original split-bank overlay");
         const auto ws = splitPlan->workspace(rows,a.mix.reduction,a.normalized.reduction,
-            a.query.reduction,a.mix.projections[0].columns);
+            a.query.reduction,a.mix.projections[0].columns,a.compressedIndexer.pool.geometry.poolRows);
         if (!inv.splitPlanes.data() || inv.splitPlanes.size_bytes() < ws.split.bytes() ||
             reinterpret_cast<std::uintptr_t>(inv.splitPlanes.data()) % kIngressSplitAlignment)
             throw std::invalid_argument("DeepSeek-V4 packed Hopper Q lacks its exact aligned split-bank owner");
@@ -376,18 +334,21 @@ PrefillIngressProgram PrefillIngressProgram::seal(DeviceId device, const Prefill
     {
         const auto &h = inv.priorFFN->write;
         if (!same(h.extent) || h.hc != b.read.hc || h.hidden != b.read.hidden || !inv.priorFFN->validSources() ||
-            (inv.bf16Trunk && (inv.priorFFN->routed || inv.priorFFN->cohort.present())) || !h.post || !h.comb ||
+            (inv.bf16Trunk ? inv.priorFFN->routed || inv.priorFFN->cohort.present() : inv.priorFFN->bankSum.active()) || !h.post || !h.comb ||
             !h.trunk || h.trunk != h.output || h.output != b.read.trunk)
             throw std::invalid_argument("DeepSeek-V4 ingress cannot consume a foreign reduced FFN publication");
         a.priorFFN = *inv.priorFFN;
         if (inv.priorTape) a.priorTape = sealDSparkHCTape(h, *inv.priorTape);
     }
-    auto *entry = draftMixer ? reinterpret_cast<const void *>(draftAttentionIngressKernel) :
-        reinterpret_cast<const void *>(prefillAttentionIngressKernel);
-    unsigned shared = 0;
     Impl::SplitOperands maps;
-    if (a.member != IngressMember::Original)
+    std::optional<NativeCooperativeKernelAdmission> admission;
+    if (a.member == IngressMember::Original)
+        admission.emplace(Native::prepare(device, draftMixer ? reinterpret_cast<const void *>(draftAttentionIngressKernel) :
+            reinterpret_cast<const void *>(prefillAttentionIngressKernel), cuda_detail::kThreads, 0u, workspaceGeneration,
+            NativeResidentLaunchPolicy::Cooperative, reserve));
+    else
     {
+        // A Hopper member only binds operands: the pre-sum grid of its layer admits and launches the kernel.
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
         auto base = bindHopperIngressMaps(a, inv.splitPlanes, inv.queryWeights);
         if (a.member == IngressMember::HopperGeneral)
@@ -404,24 +365,12 @@ PrefillIngressProgram PrefillIngressProgram::seal(DeviceId device, const Prefill
             maps.emplace<HopperGeneralIngressOperands>(HopperGeneralIngressOperands{std::move(base), {iq}, hcK32});
         }
         else maps.emplace<HopperIngressMaps>(std::move(base));
-        shared = a.member == IngressMember::HopperGeneral ? kHopperGeneralIngressDynamicShared : kHopperIngressDynamicShared;
-        entry = hopperIngressEntry(a);
 #else
         static_assert(!kDeepSeekV4HopperSplitCompiled);
         LLAMINAR_UNREACHABLE("Uncompiled Hopper split ingress was selected");
 #endif
     }
-    auto admission = Native::prepare(device, entry, cuda_detail::kThreads, shared, workspaceGeneration,
-        NativeResidentLaunchPolicy::Cooperative, reserve);
-    // The TMA ring and HC/head/compressor overlays are CTA-private. The
-    // original live work waves and carry barriers are independent of grid width.
-    const auto &resources = admission.resources();
-    if (a.member == IngressMember::HopperBF16 && resources.blocks_per_processor != 2u)
-        throw std::logic_error("DeepSeek-V4 Hopper BF16 ingress requires two resident cooperative CTAs per SM");
-    if (a.member == IngressMember::HopperGeneral &&
-        (resources.registers_per_thread > 255u || resources.private_bytes != 0u))
-        throw std::logic_error("DeepSeek-V4 Hopper general ingress exceeded its register/private-memory budget");
-    return PrefillIngressProgram(std::make_shared<const Impl>(Impl{a, admission,
+    return PrefillIngressProgram(std::make_shared<const Impl>(Impl{a, device, workspaceGeneration, std::move(admission),
         draftMixer ? std::optional{*draftMixer} : std::nullopt, std::move(maps)}));
 }
 
@@ -430,15 +379,17 @@ void PrefillIngressProgram::record(void *stream, std::uint64_t workspaceGenerati
 #if CUDART_VERSION >= 13000
     const auto native = static_cast<cudaStream_t>(stream);
     if (!native || native == cudaStreamLegacy || native == cudaStreamPerThread || !impl_ ||
-        workspaceGeneration != impl_->native.generation())
+        workspaceGeneration != impl_->generation)
         throw std::invalid_argument("DeepSeek-V4 prefill ingress requires its exact prepared stream and generation");
+    if (!impl_->native) throw std::logic_error("DeepSeek-V4 Hopper ingress is launched by the pre-sum grid of its layer");
+    const auto &admission = *impl_->native;
     auto arguments = impl_->arguments;
-    auto resident = impl_->residentGrid();
+    auto resident = admission.maximumGrid();
     if (impl_->draftMixer)
     {
         auto mixer = *impl_->draftMixer;
         void *args[]{&arguments, &mixer, &resident};
-        Native::launch(impl_->native, args, draftIngressGrid(arguments, mixer, resident), stream, workspaceGeneration);
+        Native::launch(admission, args, draftIngressGrid(arguments, mixer, resident), stream, workspaceGeneration);
         return;
     }
     if (!arguments.rows.countOwner())
@@ -446,7 +397,7 @@ void PrefillIngressProgram::record(void *stream, std::uint64_t workspaceGenerati
         // The enclosing verifier switch owns the width. There is no mutable
         // count to read or grid-selection node to record inside this child.
         void *args[]{&arguments, &resident};
-        Native::launch(impl_->native, args, prefillIngressGrid(arguments, arguments.rows.physicalRows(), resident),
+        Native::launch(admission, args, prefillIngressGrid(arguments, arguments.rows.physicalRows(), resident),
             stream, workspaceGeneration);
         return;
     }
@@ -456,9 +407,11 @@ void PrefillIngressProgram::record(void *stream, std::uint64_t workspaceGenerati
     control.func = reinterpret_cast<void *>(selectPrefillIngressGrid);
     control.gridDim = control.blockDim = dim3(1u);
     control.kernelParams = controlArgs;
-    const auto status = impl_->withWork([&](const CUDACapturedKernelWork &work) {
-        return appendCUDADeferredKernelLaunch(native, control, 3u, work.params, work.grid);
-    });
+    void *workArgs[]{&arguments, &resident};
+    const cudaKernelNodeParams work{.func = const_cast<void *>(admission.function()), .gridDim = dim3(1),
+        .blockDim = dim3(admission.threads()), .sharedMemBytes = static_cast<unsigned>(admission.dynamicSharedBytes()),
+        .kernelParams = workArgs};
+    const auto status = appendCUDADeferredKernelLaunch(native, control, 3u, work, CUDACapturedKernelGrid::Cooperative);
     if (status != cudaSuccess)
         throw std::runtime_error(std::string("DeepSeek-V4 prefill ingress native recording: ") + cudaGetErrorString(status));
 #else

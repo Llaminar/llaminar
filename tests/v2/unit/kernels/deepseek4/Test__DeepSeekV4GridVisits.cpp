@@ -109,6 +109,35 @@ TEST(DeepSeekV4GridVisits, RejectsPartialDuplicatedReorderedAndNonliveGrids)
     }
 }
 
+TEST(DeepSeekV4GridVisits, OnlyTheDeclaredLastPostRunsOnTheTerminalRow)
+{
+    // The chunk's rows are counted, not the one row behind the last attention.
+    const auto run = [](Row &row, int declared, int postRows) {
+        for (int layer = 0; layer < 3; ++layer)
+        {
+            GridVisit v{row.data() + GridVisit::offset(prefill), layer, 3, layer == declared};
+            v.observe<GridRegion::PreSum>(4096, 40);
+            v.observe<GridRegion::Post>(layer == 2 ? postRows : 4096, 3);
+        }
+    };
+    GridTotals out{};
+    Row row{};
+    run(row, 2, 1);
+    run(row, 2, 1);
+    ASSERT_TRUE(GridVisit::read(row.data(), prefill, 3, out));
+    EXPECT_EQ(out.forwards, 2);
+    EXPECT_EQ(out.rows, 8192);
+    EXPECT_EQ(out.pre, 6u);
+    EXPECT_EQ(out.post, 6u);
+    for (const auto &[declared, postRows] : {std::pair{-1, 1}, std::pair{2, 4096}, std::pair{2, 2}, std::pair{1, 4096}})
+    {
+        SCOPED_TRACE(::testing::Message() << "declared=" << declared << " rows=" << postRows);
+        row.fill(0);
+        run(row, declared, postRows);
+        EXPECT_FALSE(GridVisit::read(row.data(), prefill, 3, out));
+    }
+}
+
 TEST(DeepSeekV4GridVisits, UnalignedBlockCarryDecodeWidthAndOverflow)
 {
     GridTotals out{};

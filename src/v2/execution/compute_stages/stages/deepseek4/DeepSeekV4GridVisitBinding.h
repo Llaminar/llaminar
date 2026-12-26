@@ -43,7 +43,15 @@ namespace llaminar2::deepseek4
         {
             control_.requireRequest(device, 0);
             if (phase != phase_) throw std::logic_error("DeepSeek-V4 grid observation belongs to another phase");
-            return {control_.row() + GridVisit::offset(phase), layer_, layers_};
+            return {control_.row() + GridVisit::offset(phase), layer_, layers_, terminalRow_};
+        }
+
+        /** @brief Declare that the post grid of the last prefill layer runs on the one row that the head reads. */
+        void keepTerminalRow()
+        {
+            if (phase_ != GridPhase::Prefill || layer_ + 1 != layers_)
+                throw std::logic_error("DeepSeek-V4 only the last prefill layer keeps one row");
+            terminalRow_ = true;
         }
 
         /** @return The existing controller root for event-aware read/modify/write publication. */
@@ -53,7 +61,7 @@ namespace llaminar2::deepseek4
         std::uint64_t captureIdentity() const noexcept
         {
             auto h = control_.captureIdentity();
-            for (int v : {GridVisit::offset(phase_), layer_, layers_}) h = (h ^ v) * 1099511628211ull;
+            for (int v : {GridVisit::offset(phase_), layer_, layers_, int(terminalRow_)}) h = (h ^ v) * 1099511628211ull;
             return h;
         }
 
@@ -63,5 +71,6 @@ namespace llaminar2::deepseek4
         DeviceGenerationControlBinding control_;
         GridPhase phase_;
         int layer_, layers_;
+        bool terminalRow_ = false;
     };
 }

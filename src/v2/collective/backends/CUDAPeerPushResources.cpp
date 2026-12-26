@@ -126,6 +126,33 @@ namespace llaminar2
         state_ = State::Ready;
     }
 
+    void CUDAPeerPushResources::acceptBank(int writer, std::uint16_t *bank)
+    {
+        if (state_ != State::Ready || binding_.layout.participants != PeerPushBank::participants ||
+            writer != 1 - binding_.rank || !bank || reinterpret_cast<std::uintptr_t>(bank) % 16u)
+            throw std::invalid_argument("CUDA peer push accepts one aligned receive bank from its only peer");
+        const std::lock_guard lock(bank_mutex_);
+        if (peer_bank_ == bank) return;
+        int previous = -1;
+        requireCUDA(cudaGetDevice(&previous), "bank caller query");
+        requireCUDA(cudaSetDevice(device_.ordinal), "bank owner selection");
+        try
+        {
+            requireColdOwner(device_, stream_);
+            const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(bank));
+            requireCUDA(cudaMemcpyAsync(endpoint_.flags + PeerPushBank::line(binding_.layout, writer) + PeerPushBank::address_word,
+                &address, sizeof(address), cudaMemcpyHostToDevice, static_cast<cudaStream_t>(stream_)), "bank address publication");
+            requireCUDA(cudaStreamSynchronize(static_cast<cudaStream_t>(stream_)), "bank address completion");
+        }
+        catch (...)
+        {
+            (void)cudaSetDevice(previous);
+            throw;
+        }
+        requireCUDA(cudaSetDevice(previous), "bank caller restore");
+        peer_bank_ = bank;
+    }
+
     const PeerPushBinding &CUDAPeerPushResources::binding() const
     {
         if (state_ != State::Ready)

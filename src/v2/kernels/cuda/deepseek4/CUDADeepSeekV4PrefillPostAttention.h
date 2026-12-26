@@ -7,6 +7,7 @@
  * device owns every actual row, route, expert tile, and transport extent.
  */
 #pragma once
+#include "collective/PeerPushBank.h"
 #include "kernels/deepseek4/DeepSeekV4SharedFP8PreparedPlanes.h"
 #include "kernels/common/NativeCooperativeKernel.h"
 
@@ -186,6 +187,8 @@ namespace llaminar2::deepseek4::cuda
     struct GroupedBF16PostBinding
     {
         std::span<std::uint16_t> activation, middle;
+        PeerPushBankBinding attentionSum{}; ///< Active: this kernel adds the peer's partial result to the attention block first.
+        PeerPushBankBinding ffnSum{}; ///< Active: this kernel stores its packed FFN partial on the peer as well.
     };
 
     struct PackedPrefillPostAttentionBinding

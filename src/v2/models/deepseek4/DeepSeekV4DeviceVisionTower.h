@@ -56,9 +56,6 @@ namespace llaminar2::deepseek4
         CUDADevice, ///< DeepSeekV4DeviceVisionTower on the CUDA continuation device.
     };
 
-    /** @return Stable lowercase name for logs and diagnostics. */
-    const char *visionTowerPlacementName(VisionTowerPlacement placement) noexcept;
-
     /**
      * @brief Select the tower for the text model's continuation device.
      * @param continuation Device that owns the prompt-embedding bank.

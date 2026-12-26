@@ -554,6 +554,9 @@ namespace llaminar2
         std::optional<DeviceRowRange> projectionVerifierRows(
             DeviceId device, int seq_len, int batch_size, const int32_t *lengths) const;
         std::optional<DeviceRowRange> prefillCollectiveRows(DeviceId device, int rows) const;
+        /** @brief From here to the end of this forward every stage keeps the chunk's row capacity, but takes its live count from @p count.
+         * The caller proves that a stage recorded before publishes it. The enclosing PrefillCollectiveRowsScope restores the chunk's count. */
+        void narrowPrefillCollectiveRows(const std::int32_t *count);
 
         bool hasLayerWeightSource() const;
         bool hasDecodeReplicatedDenseWeightSource() const;

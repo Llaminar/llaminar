@@ -65,8 +65,6 @@ public:
     int experts() const noexcept { return experts_; }
     int expertsUsed() const noexcept { return experts_used_; }
     int expertIntermediate() const noexcept { return expert_ff_; }
-    int sharedExperts() const noexcept { return shared_experts_; }
-    int hashLayers() const noexcept { return hash_layers_; }
     float routeScale() const noexcept { return route_scale_; }
     int indexerHeads() const noexcept { return index_heads_; }
     int indexerHeadDim() const noexcept { return index_head_dim_; }
@@ -93,7 +91,7 @@ public:
 private:
     int layers_ = 0, hidden_ = 0, hc_mult_ = 0, heads_ = 0, head_dim_ = 0, rope_dim_ = 0;
     int q_lora_rank_ = 0, o_groups_ = 0, o_lora_rank_ = 0, window_ = 0;
-    int experts_ = 0, experts_used_ = 0, expert_ff_ = 0, shared_experts_ = 0, hash_layers_ = 0;
+    int experts_ = 0, experts_used_ = 0, expert_ff_ = 0, hash_layers_ = 0;
     float route_scale_ = 1.0f;
     int index_heads_ = 0, index_head_dim_ = 0, index_topk_ = 0, sinkhorn_iters_ = 0;
     float hc_eps_ = 0.0f, norm_eps_ = 0.0f;

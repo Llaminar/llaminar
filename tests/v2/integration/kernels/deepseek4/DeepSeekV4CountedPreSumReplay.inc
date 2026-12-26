@@ -10,7 +10,8 @@
 void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay woMode, DeviceBuffer<float> &postTrunk,
     const llaminar2::deepseek4::cuda::PackedPrefillPostAttentionProgram &post,
     const llaminar2::deepseek4::cuda::PackedPrefillPostAttentionProgram &oraclePost, DeviceBuffer<int> &visits,
-    llaminar2::DeviceRowRange rows, DeviceBuffer<int> &live, int ordinal, std::uint64_t generation, bool priorTape)
+    llaminar2::DeviceRowRange rows, DeviceBuffer<int> &live, int ordinal, std::uint64_t generation, bool priorTape,
+    const llaminar2::deepseek4::cuda::PackedPrefillPostAttentionProgram *keptPost, DeviceBuffer<int> *keptRow)
 {
     namespace ll = llaminar2;
     namespace backend = ll::deepseek4::cuda;
@@ -39,7 +40,8 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay
     const bool hasPool = csa || scenario == GroupedReplay::JoinedHCA || scenario == GroupedReplay::ExactHCA ||
         scenario == GroupedReplay::GeneralHCA || scenario == GroupedReplay::VariableHCA ||
         scenario == GroupedReplay::TerminalHCA || scenario == GroupedReplay::InteriorHCA;
-    const bool transposed = hasPool && !fp32Sum && heads == 32;
+    const bool transposedWindow = scenario == GroupedReplay::TransposedWindow;
+    const bool transposed = (hasPool || transposedWindow) && !fp32Sum && heads == 32;
     const int ratio = csa ? 4 : 128, poolRows = csa ? 768 : 8, wide = csa ? 2 * dim : dim;
     const auto device = ll::DeviceId::cuda(ordinal);
     const auto capacity = static_cast<int>(rows.physicalRows());
@@ -260,7 +262,8 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay
         .sparseImage = transposed ? SparseQueryImage::TransposedBF16 : SparseQueryImage::FloatHeads,
         .joinedIngress = variable ? Contract::HopperVariable : general ? Contract::HopperGeneral : exact ? Contract::Exact :
             terminal ? Contract::GroupedTerminal : Contract::GroupedInterior};
-    if (hasPool) binding.decoded = backend::NativeDecodedKVBinding{decoded.data, decodedLayout};
+    if (hasPool || transposedWindow)
+        binding.decoded = backend::NativeDecodedKVBinding{decoded.data, hasPool ? decodedLayout : PrefillDecodedKVLayout(dim, 0, window, capacity)};
     // The oracle and the joined grid consume the very same archive weights.
     // Keep every IQ owner and physical packet bank live through the last replay.
     backend::AttentionOutputPartialBinding output{
@@ -383,19 +386,18 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay
         terminal ? (hasPool ? Grid::WoCut::JoinedDecoded : Grid::WoCut::JoinedTerminalWindow) :
         hasPool && !transposed ? Grid::WoCut::JoinedInteriorDecoded :
         csa ? Grid::IndexedCohort{64, 8, 2, capacity, poolRows, slab, bool(peer_)}.cut() :
-        transposed ? Grid::WoCut::FusedTransposed : Grid::WoCut::JoinedWindow,
+        transposedWindow ? Grid::WoCut::JoinedTransposedWindow :
+        transposed ? Grid::WoCut::JoinedTransposed : Grid::WoCut::JoinedWindow,
         family, binding.queryImage);
-    ASSERT_TRUE(grid.joinsIngress());
     ASSERT_EQ(grid.exchangesShortlist(), bool(peer_));
     using Role = Grid::Role;
     grid.bind(post, stream_, generation);
     grid.bind(ingress, stream_, generation);
     grid.bind(native, stream_, generation);
-    EXPECT_THROW(grid.record(Role::Ingress, stream_, generation), std::invalid_argument);
+    EXPECT_THROW(grid.record(Role::Ingress, stream_, generation), std::logic_error);
     EXPECT_THROW(grid.record(Role::Attention, stream_, generation + 1), std::invalid_argument);
     EXPECT_THROW(native.record(stream_, generation), std::logic_error);
-    ll::CUDAGraphCapture joined(stream_, ordinal), separate(stream_, ordinal);
-    std::optional<Grid> oracle;
+    ll::CUDAGraphCapture joined(stream_, ordinal), separate(stream_, ordinal), separatePost(stream_, ordinal);
     const bool fullReference = csa || fp32Sum || (hasPool && !transposed);
     if (fullReference)
     {
@@ -403,49 +405,52 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay
         // never the joined transposed IMMA or two-warpgroup score body.
         original.joinedIngress.reset();
         original.originalWo = nullptr;
-        if (fp32Sum) original.fusedWo.reset();
-        const auto split = backend::NativeAttentionProgram::prepare(device, original, generation, reserve);
-        oracle.emplace(device, rows, positions.data, csa,
-            fp32Sum ? Grid::WoCut::ProjectionNode : transposed ? Grid::WoCut::FusedTransposed : Grid::WoCut::FusedSparse,
-            family, binding.queryImage);
-        if (fp32Sum)
-        {
-            // Standalone projection reads each original FP32 intermediate.
-            const auto projection = backend::PrefillAttentionPartialProgram::prepare(device, rows, output,
-                PrefillWoPlacement::LocalTensorParallel, generation, reserve);
-            oracle->bind(projection, stream_, generation);
-        }
-        oracle->bind(oraclePost, stream_, generation);
+        original.fusedWo.reset();
+        // With a packed sum the sparse reader and Wo run below as a launch of their own. Of this
+        // program only the shortlist counts then: its FP32 attention output is overwritten.
+        original.sparseImage = SparseQueryImage::FloatHeads;
+        std::optional<backend::NativeAttentionProgram> split;
+        if (fp32Sum || csa) split = backend::NativeAttentionProgram::prepare(device, original, generation, reserve);
+        auto prior = ingress;
         if (exact)
         {
             auto splitSource = source;
             splitSource.priorFFN->write.block = priorSum.data;
             splitSource.priorFFN->routed = nullptr;
-            const auto prior = backend::PrefillIngressProgram::prepare(device, splitSource, generation, reserve);
-            oracle->bind(prior, stream_, generation);
+            prior = backend::PrefillIngressProgram::prepare(device, splitSource, generation, reserve);
         }
-        else oracle->bind(ingress, stream_, generation);
-        oracle->bind(split, stream_, generation);
+        // Standalone projection reads each original FP32 intermediate.
+        std::optional<backend::PrefillAttentionPartialProgram> projection;
+        if (fp32Sum)
+            projection = backend::PrefillAttentionPartialProgram::prepare(device, rows, output,
+                PrefillWoPlacement::LocalTensorParallel, generation, reserve);
         ASSERT_TRUE(separate.beginCapture());
-        oracle->record(Role::Ingress, stream_, generation);
-        oracle->record(Role::Attention, stream_, generation);
-        if (fp32Sum) oracle->record(Role::Projection, stream_, generation);
-        oracle->record(Role::Post, stream_, generation);
+        backend::test::StandaloneIngress::prepare(prior, reserve).record(stream_, generation);
+        if (split) split->record(stream_, generation);
+        if (projection) projection->record(stream_, generation);
+        if (fp32Sum) oraclePost.record(stream_, generation);
         ASSERT_TRUE(separate.endCapture());
+        if (!fp32Sum)
+        {
+            ASSERT_TRUE(separatePost.beginCapture());
+            oraclePost.record(stream_, generation);
+            ASSERT_TRUE(separatePost.endCapture());
+            ASSERT_TRUE(separatePost.instantiate());
+            ASSERT_EQ(separatePost.loweredLiveLaunchSiteCount(), 1u);
+        }
         // Recording only retains definitions. No executable owns update bindings yet.
         EXPECT_EQ(separate.loweredLiveLaunchSiteCount(), 0u);
     }
     else
     {
         ASSERT_TRUE(separate.beginCapture());
-        ingress.record(stream_, generation);
+        backend::test::StandaloneIngress::prepare(ingress, reserve).record(stream_, generation);
         ASSERT_TRUE(separate.endCapture());
     }
     ASSERT_TRUE(separate.instantiate());
-    // The oracle has standalone ingress, attention and post plus optional
-    // selection and projection. The ingress-only oracle submits Wo directly.
-    ASSERT_EQ(separate.loweredLiveLaunchSiteCount(),
-        fullReference ? 3u + unsigned(csa) + unsigned(fp32Sum) : 1u);
+    // With an FP32 sum: ingress, optional selection, attention, projection and post.
+    // Otherwise ingress and optional selection; the reader with its Wo is submitted directly.
+    ASSERT_EQ(separate.loweredLiveLaunchSiteCount(), fp32Sum ? 4u + unsigned(csa) : 1u + 2u * unsigned(csa));
     ASSERT_TRUE(joined.beginCapture());
     grid.record(Role::Attention, stream_, generation);
     grid.record(Role::Post, stream_, generation);
@@ -469,13 +474,16 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay
         ASSERT_TRUE(reduction->instantiate());
     }
     // The standalone reader has its own slab and live sparse grid. No production row replay.
-    const auto *entry = fullReference ? nullptr : wo::prepareFusedWoEntry(
-        transposed ? wo::FusedWoMember::Transposed : wo::FusedWoMember::Window);
+    const bool decodedReader = binding.decoded.has_value();
+    const auto *entry = fp32Sum ? nullptr : wo::standaloneFusedWoEntry(transposed ? wo::FusedWoMember::Transposed :
+        decodedReader ? wo::FusedWoMember::Decoded : wo::FusedWoMember::Window);
     const unsigned resident = 2u * (hardware.multiProcessorCount - reserve.reserved_processors);
+    const unsigned headTiles = transposed ? 1u : unsigned(heads + kDeepSeekV4SparseAttentionHeadTile - 1) / kDeepSeekV4SparseAttentionHeadTile;
     using Scratch = wo::FusedWoArguments::SparseScratch;
-    wo::FusedWoArguments args{binding.attention, transposed ? Scratch{.decoded = *binding.decoded} : Scratch{.window = {}}, cut->projection,
+    wo::FusedWoArguments args{original.attention, decodedReader ? Scratch{.decoded = *binding.decoded} : Scratch{.window = {}}, cut->projection,
         cut->stripeLayout, cut->stripeActivation, resident};
-    auto maps = wo::bindFusedDescriptors(cut->projection, cut->stripeActivation);
+    auto maps = wo::bindFusedDescriptors(cut->projection, cut->stripeActivation,
+        transposed ? binding.decoded->operandImage : nullptr, transposed ? binding.decoded->layout.totalRows() : 0u);
     void *params[]{&args, &maps};
     const auto snapshot = [&] {
         std::vector<std::uint8_t> out;
@@ -547,9 +555,11 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay
             if (!pass)
             {
                 ASSERT_TRUE(separate.launch());
-                const auto blocks = transposed ? prefillDecodedKVGrid(prefillDecodedKVWork(first, count, ratio, window), 1, 8, resident)
-                                        : std::min(resident, count * (heads / kDeepSeekV4SparseAttentionHeadTile));
-                if (!fullReference && blocks) CUDA_OK(cudaLaunchCooperativeKernel(entry, dim3(blocks), dim3(256), params, wo::kFusedWoDynamicShared, stream_));
+                const auto blocks = decodedReader
+                    ? prefillDecodedKVGrid(prefillDecodedKVWork(first, count, hasPool ? ratio : 0, window), headTiles, 8, resident)
+                    : std::min(resident, count * headTiles);
+                if (!fp32Sum && blocks) CUDA_OK(cudaLaunchCooperativeKernel(entry, dim3(blocks), dim3(256), params, wo::kFusedWoDynamicShared, stream_));
+                if (fullReference && !fp32Sum) ASSERT_TRUE(separatePost.launch());
             }
             else if (peer_)
             {
@@ -690,6 +700,43 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay
                 ASSERT_EQ(std::memcmp(tape.data(), expected.data(), tape.size() * sizeof(float)), 0)
                     << "DSpark tape: kept rows " << (count - skip) << " of " << count;
             }
+            if (transposedWindow && !first && count == physical)
+            {
+                // Independent host reference in FP64: rows below and beyond a full window, every head. The inverse rotation keeps the
+                // norm of a channel pair, so the rotary half is compared by pair norms.
+                const auto q = download(qB), kv = download(rawKV), sink = download(sinks), got = download(attention);
+                const auto *const codes = reinterpret_cast<const std::uint16_t *>(got.data());
+                const int nope = dim - rope.ropeDim;
+                double error = 0, norm = 0;
+                for (const int r : {0, 1, 63, 64, 126, 127, 128, 129, 200, capacity - 1})
+                    for (int h = 0; h < heads; ++h)
+                    {
+                        const auto *const query = reinterpret_cast<const std::uint16_t *>(q.data() + (std::size_t(r) * heads + h) * dim);
+                        const int from = std::max(0, r - window + 1);
+                        std::vector<double> score;
+                        double peak = sink[h];
+                        for (int k = from; k <= r; ++k)
+                        {
+                            double s = 0;
+                            for (int d = 0; d < dim; ++d) s += double(widen16(query[d])) * kv[std::size_t(k) * dim + d];
+                            score.push_back(s / std::sqrt(double(dim)));
+                            peak = std::max(peak, score.back());
+                        }
+                        double total = std::exp(sink[h] - peak);
+                        for (double s : score) total += std::exp(s - peak);
+                        std::vector<double> want(dim);
+                        for (int k = from; k <= r; ++k)
+                            for (int d = 0; d < dim; ++d) want[d] += std::exp(score[k - from] - peak) / total * kv[std::size_t(k) * dim + d];
+                        const auto *const out = codes + (std::size_t(h / 8) * capacity + r) * stripeK + std::size_t(h % 8) * dim;
+                        const auto add = [&](double x, double y) { error += (x - y) * (x - y); norm += y * y; };
+                        for (int d = 0; d < nope; ++d) add(widen16(out[d]), want[d]);
+                        for (int d = nope; d < dim; d += 2)
+                            add(std::hypot(double(widen16(out[d])), double(widen16(out[d + 1]))), std::hypot(want[d], want[d + 1]));
+                    }
+                ASSERT_GT(norm, 0.0);
+                EXPECT_LT(std::sqrt(error / norm), 0.01) << "window attention against the host reference";
+                RecordProperty(pass ? "joined_window_error" : "standalone_window_error", std::to_string(std::sqrt(error / norm)));
+            }
             auto image = snapshot();
             if (!pass)
             {
@@ -704,6 +751,88 @@ void DeepSeekV4CUDAKernels::replayCountedPreSum(GroupedReplay scenario, WoReplay
             }
             else ASSERT_TRUE(reference.at(index) == image) << "Wo partial, raw ring, compressor or HC state changed";
             ++index;
+            first += count;
+        }
+    }
+    if (keptPost)
+    {
+        // The same layer when the head reads one row: every key, pool and carry word as before, and row n - 1 of everything that the
+        // post grid reads at position zero, bit for bit. Both launches start from the same state.
+        DeviceBuffer<int> tokens(capacity);
+        std::vector<int> tokenIDs(capacity);
+        for (int r = 0; r < capacity; ++r) tokenIDs[r] = capacity - 1 - r; // Inside the hash vocabulary, different in every row.
+        stage(tokens, tokenIDs);
+        const Grid::TerminalRow row{keptRow->data, tokens.data};
+        EXPECT_THROW(Grid(device, rows, positions.data, csa, csa ? Grid::WoCut::JoinedIndexed : Grid::WoCut::JoinedWindow,
+            family, binding.queryImage, row), std::invalid_argument);
+        Grid kept(device, rows, positions.data, csa, hasPool ? Grid::WoCut::JoinedDecoded : Grid::WoCut::JoinedTerminalWindow,
+            family, binding.queryImage, row);
+        ASSERT_TRUE(kept.keepsTerminalRow() && !grid.keepsTerminalRow());
+        EXPECT_EQ(grid.rowsBehindAttention().captureIdentity(), rows.captureIdentity());
+        EXPECT_EQ(kept.rowsBehindAttention().countOwner(), keptRow->data);
+        EXPECT_EQ(kept.rowsBehindAttention().physicalRows(), rows.physicalRows());
+        EXPECT_NE(kept.captureSignature(Role::Attention), grid.captureSignature(Role::Attention));
+        EXPECT_THROW(kept.bind(post, stream_, generation), std::invalid_argument); // It counts the whole chunk.
+        kept.bind(*keptPost, stream_, generation);
+        kept.bind(ingress, stream_, generation);
+        kept.bind(native, stream_, generation);
+        ll::CUDAGraphCapture shortened(stream_, ordinal);
+        ASSERT_TRUE(shortened.beginCapture());
+        kept.record(Role::Attention, stream_, generation);
+        kept.record(Role::Post, stream_, generation);
+        ASSERT_TRUE(shortened.endCapture());
+        ASSERT_TRUE(shortened.instantiate());
+        EXPECT_EQ(shortened.loweredLiveLaunchSiteCount(), 2u);
+        const auto state = [&] {
+            return std::tuple{download(ring), download(pool), download(carry), download(carryScores),
+                download(ixPool), download(ixCarry), download(ixCarryScores)};
+        };
+        const auto restore = [&](const auto &saved) {
+            stage(ring, std::get<0>(saved)); stage(pool, std::get<1>(saved)); stage(carry, std::get<2>(saved));
+            stage(carryScores, std::get<3>(saved)); stage(ixPool, std::get<4>(saved)); stage(ixCarry, std::get<5>(saved));
+            stage(ixCarryScores, std::get<6>(saved));
+        };
+        // The post grid's own input is independent of this layer and updated in place: its terminal FP32 result is no BF16 input.
+        const auto fresh = [&] {
+            stage(trunk, trunkInput);
+            stage(visits, std::vector<int>(visits.count));
+            CUDA_OK(cudaMemsetAsync(postTrunk.data, 0, postTrunk.count * sizeof(float), stream_));
+        };
+        for (auto *b : {&ring, &pool, &ixPool}) if (b->count) stage(*b, std::vector<std::uint8_t>(b->count));
+        for (auto *b : {&carry, &carryScores, &ixCarry, &ixCarryScores}) if (b->count) stage(*b, std::vector<float>(b->count));
+        unsigned first = csa ? 4u * (top - 1) : 0u;
+        for (const unsigned count : {256u, 1u, 2u, 129u, 128u, 0u, 127u, 64u, 65u, 256u})
+        {
+            SCOPED_TRACE(::testing::Message() << "terminal row: first=" << first << " count=" << count);
+            std::vector<int> pos(capacity, -1);
+            std::iota(pos.begin(), pos.begin() + count, int(first));
+            stage(positions, pos);
+            stage(live, std::vector<int>{int(count)});
+            const auto before = state();
+            ASSERT_NO_FATAL_FAILURE(fresh());
+            ASSERT_TRUE(joined.launch());
+            CUDA_OK(cudaStreamSynchronize(stream_));
+            const auto after = state();
+            const std::tuple full{download(partial), download(trunk), download(factors), download(comb)};
+            restore(before);
+            ASSERT_NO_FATAL_FAILURE(fresh());
+            for (auto *b : {&partial, &factors, &comb}) stage(*b, std::vector<float>(b->count, -43.f));
+            stage(*keptRow, std::vector<int>{-1, -1});
+            ASSERT_TRUE(shortened.launch());
+            CUDA_OK(cudaStreamSynchronize(stream_));
+            observedGrids(visits, GridPhase::Prefill, int(count));
+            ASSERT_TRUE(state() == after) << "raw ring, pools or carried compressor state";
+            const auto published = download(*keptRow);
+            ASSERT_EQ(published[0], count ? 1 : 0);
+            ASSERT_EQ(published[1], count ? tokenIDs[count - 1] : 0);
+            if (!count) continue;
+            const auto same = [&](const auto &got, const auto &want, std::size_t width) {
+                return std::memcmp(got.data(), want.data() + (count - 1) * width, width * sizeof(float)) == 0;
+            };
+            EXPECT_TRUE(same(download(partial), std::get<0>(full), hidden)) << "attention partial";
+            EXPECT_TRUE(same(download(trunk), std::get<1>(full), copies * hidden)) << "residual trunk";
+            EXPECT_TRUE(same(download(factors), std::get<2>(full), copies)) << "write factors";
+            EXPECT_TRUE(same(download(comb), std::get<3>(full), copies * copies)) << "combination";
             first += count;
         }
     }

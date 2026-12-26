@@ -1,16 +1,36 @@
 # DeepSeek-V4 CUDA prefill
 
-Current state of DeepSeek-V4 prefill on CUDA, mainly the two-H100 NVL dense TP2 lane. Model and topology
+DeepSeek-V4 prefill on CUDA, mainly dense TP2 on two H100 NVLs. Model and topology
 support: [`DEEPSEEK_V4.md`](DEEPSEEK_V4.md). Numerical evidence: [`DEEPSEEK_V4_ACCURACY.md`](DEEPSEEK_V4_ACCURACY.md).
 
 ## Current target
 
-The [independent cold 32K roofline](DEEPSEEK_V4_ROOFLINE.md) requires **≤482.027 ms**
-at 90%. Join188 (HCA only) reached 21.72% in 1,997.342 ms. Window191 added the
-window layers. Stripe227 passed 43 focused CUDA replays on the H100 pair
-(`4a96a16b9c8e1c56`), including two-party CSA, staged Wo and mapped return.
-Exclusive Release: Window191 → Stripe227, 1,994.120 → 2,000.001 ms. All four
-pairs regressed. Stripe227 reached 21.69% of burst, 28.22% of sustained rates.
+The [independent cold 32K roofline](DEEPSEEK_V4_ROOFLINE.md) requires **≤470.61 ms**
+at 90%. **Current: 1,668.8 ms, 25.4% of burst and 33.0% of sustained rates** (Dec 25, code
+`a2492fc44`), [44–46% at tensor rates measured with real operands](DEEPSEEK_V4_ROOFLINE.md#constant-operands-overstate-the-tensor-rates).
+
+| Exclusive Release, four services each | Before | Joint HC pass |
+|---|---:|---:|
+| Engine prefill | 1,681.1 ms (1,674.0–1,691.3) | 1,668.8 ms (1,664.1–1,673.8) |
+| TTFT | 1,711.0 ms | 1,696.2 ms |
+| Decode per token | 4.595 ms | 4.623 ms (kernels unchanged, noise) |
+
+- **Joint HC pass** (−12 ms): the pre kernel updates the residual streams and mixes them in one pass over
+  the rows (`PreHCWriteMixReplay`). The mixer rounds differently, so its archive key is v4. One pass of the
+  frozen 1,152-answer panel scored **464** (before 469; vLLM 475/467/477): −0.78 points, one-sided 95% lower
+  bound −1.82 against the −2.0 margin. Not superiority, and little room for further rounding changes.
+- **Terminal row** (−65 ms): the head reads one row of the last layer. Query, shortlist, sparse attention
+  and Wo run on the last 128-row tile, sums and post on one row. Drafters, pipeline stages and CPU experts
+  keep all rows. `CountedPreSumReplay`: equal bits.
+- **Hash router** (−10 ms): the three hash layers use the 256-expert router.
+
+Both sums of a layer run inside its kernels (1,808.3 → 1,756.9 ms): the producer stores finished rows on
+both GPUs, the next kernel adds them (`InlineBankSumReplay`). They share the unused half of the FP32
+bank; a producer waits until the peer has read the last one. The first attention sum, the last FFN
+sum and topologies other than two CUDA participants with direct peer push keep the collective.
+So does mixed CPU/GPU (12 of 12 replies equal).
+
+Before that, the window-only layers moved to the transposed tensor-core reader (panel 469, lower bound −1.36).
 
 ## Historical vLLM comparison
 
@@ -32,35 +52,16 @@ weights or clocks: vLLM uses safetensors and measures scheduled request to first
 restored tokens. Native: two 16,384-row chunks, no MTP, profiling or stage timing. Exclusive CPU/GPU
 window, all six orders of three builds, fresh server per sample. Medians:
 
-| Native build | Prefill (s) | TTFT (s) | Six-ID decode (ms) | Restored step (ms) |
-|---|---:|---:|---:|---:|
-| Dec 18 control, 12,288 rows / 64-token blocks | 3.892013 | 4.032716 | 113.476 | 19.856 |
-| Mapped tiers, before Down panel | 2.003475 | 2.143170 | 114.965 | 19.880 |
-| Mapped tiers and Down panel | 2.003509 | 2.143512 | 114.721 | 19.805 |
+| Native build | Prefill (s) | TTFT (s) | Six-ID decode (ms) |
+|---|---:|---:|---:|
+| Dec 18 control, 12,288 rows / 64-token blocks | 3.892013 | 4.032716 | 113.476 |
+| Mapped tiers and Down panel | 2.003509 | 2.143512 | 114.721 |
 
-Restored step = (median six-ID decode − median two-ID decode) / 4 after full prefix hits. This is
-not a sustained long-generation rate. Cold decode still costs 1.25 ms more than the Dec 18 control.
 Admission is 98,804,104,720 B/card including 897,635,840 B of query planes, leaving 593,297,904 B.
 
-**The timed Release binary reproduced all 1,152 unstripped responses byte-for-byte** at 16,384 rows
-and 256-token blocks. The separate key-free run verified each cold 32K prompt echo and the complete
-response digest `60277c52e14e…` against the blinded predecessor (12,288 rows, 64-token blocks).
-That gate scored 469 exact answers vs vLLM 475/467/477, difference −0.347 percentage points, paired
-one-sided 95% lower bound −1.389 above the −2.0 margin. This establishes non-inferiority within the
-specified margin, not superiority. Neither the speed nor the answer result covers mixed CPU/GPU service.
-
-### Dec 17–18: failed answer gates
-
-At 12,288 rows, the original automatic Hopper TP2 arithmetic (`1bd314fd3ecd…`) took
-3.913 s cold and 4.053 s TTFT. The E4M3 indexer (`640b3ba6f0c0…`) took 3.897 s and
-4.036 s. Both passed 32 CUDA replays; the latter also passed 94 paired checks.
-**Neither passed the blinded answer gates.** Small replays cannot transfer answer quality.
-
-### Earlier controls
-
-At 4,096 rows `b136fe90f` took 7.20–7.25 s. `c39fafd07` and `0fecf3e1e` reached 4.372 and 4.343 s
-but failed the numerical gate. At 12,288 rows `df0162638480…` reached 3.913 s with compensated HC;
-47/47 short TP2 checks passed but blinded answers failed (27/72 vs 31/72).
+**The timed Release binary reproduced all 1,152 unstripped responses byte-for-byte** (469 exact answers,
+lower bound −1.389): [evidence](DEEPSEEK_V4_ACCURACY.md). Non-inferior within the margin, not superior.
+Neither the speed nor the answer result covers mixed CPU/GPU service.
 
 ## Arithmetic
 
@@ -79,7 +80,7 @@ capability 9.0 devices. Non-Hopper devices keep the original FP32 members. An in
 admission; there is no runtime switch between forms.
 
 Historical Dec 18 Hopper TP2 fields (counted main prefill, local intermediate shard). **Do not infer
-current physical operand widths from these names.** See the resident arithmetic changes below.
+current operand widths from these names**; see the resident changes below.
 
 | Prefix key field | Member | Arithmetic |
 |---|---|---|
@@ -116,7 +117,7 @@ exact-Q8 routed arithmetic and ordered mixer. There is no independent tuning ove
 ### Resident arithmetic changes
 
 The grouped family versions `deepseek4_prefill_routed_arithmetic` as a unit. The ordered roster now
-emits `counted-hopper-tp-q-e4m3-k128-sparse-bf16-hc-bf16-mxfp4-e4m3-down-bf16-ordered-f32-fused-wo-interior-ffn-native-bf16-sum-terminal-fp32-v2`
+emits `counted-hopper-tp-q-e4m3-k128-sparse-bf16-hc-bf16-mxfp4-e4m3-down-bf16-ordered-f32-fused-wo-interior-ffn-native-bf16-sum-terminal-fp32-window-transposed-v4`
 for the grouped member. Exact-only rosters still omit that field. The loader retains original BF16 decode
 weights and separately charges K128-scaled E4M3 main and index query planes. Normalized BF16
 projections reuse a weight panel across two 64-row groups. Interior residuals, FFN sums and
@@ -132,7 +133,7 @@ byte-equivalent to the Dec 18 arithmetic.
 ## Chunk size
 
 Set `--prefill-max-bucket-size` and `--moe-overlay-prefill-segment-rows` together. Check both
-admitted values in `/stats`; a request is not proof of actual geometry. Wider chunks cost VRAM.
+admitted values in `/stats`; a request is not proof of actual geometry.
 The default cap stays 512 (`src/v2/utils/PrefillGraphBucketDefaults.h`).
 
 ## Kernel architecture and limits
@@ -140,9 +141,9 @@ The default cap stays 512 (`src/v2/utils/PrefillGraphBucketDefaults.h`).
 Hopper dense TP joins the prior FFN write, ingress, attention, raw KV retirement
 and both Wo stages before the sum. Empty chunks submit no compute.
 
-- Grouped: windows retain K16/term order. Interior split Wo uses transposed BF16
-  queries at 32 heads for HCA and CSA. Other compressed layers read FP32 heads
-  and decoded K16. Wo retires Q before head reuse.
+- Grouped: interior split Wo uses transposed BF16 queries at 32 heads in window,
+  HCA and CSA layers. Other compressed layers read FP32 heads and decoded K16;
+  other windows retain K16/term order. Wo retires Q before head reuse.
 - Exact: FP32 residual and sum. The fixed split BF16 reader uses two CTAs per
   SM, transposed integer MMA and an ordered FP32 head fold. Wo maps bound each
   group to physical rows, not an M64-rounded allocation.
@@ -183,7 +184,7 @@ Local217: joined E4M3 CSA skips index Q-B until position 2,051. Peer push exchan
 and a complete M64 group fits per rank. The tail stays local. Without that channel,
 each rank scores its own shortlist inside the grid. No separate gather or route-ID
 counter. At 2 × 16K rows, 21 CSA layers issue 339,200 index projection tile-rows per
-rank with peer push, 645,120 without. Extra work earns no roofline credit.
+rank with peer push, 645,120 without.
 
 ## Ordered FFN HC mixer delivery
 

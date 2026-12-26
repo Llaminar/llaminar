@@ -159,18 +159,43 @@ TEST(DeepSeekV4PrefillIngressPlan, PackedTrunkAndRetiredTrunkSuffixDoNotGrowSpli
         const auto bank = prefillIngressSplitLayout(rows,trunk,normalized,bottleneck,mix);
         auto allPacked=hotRoster();
         allPacked.fill(Weight::Packed);
-        const auto plan=HopperIngressPlan::resolve(allPacked).workspace(rows,trunk,normalized,bottleneck,mix);
+        const auto plan=HopperIngressPlan::resolve(allPacked).workspace(rows,trunk,normalized,bottleneck,mix,4096);
         ASSERT_TRUE(plan.hcK32 && plan.laterK32);
         EXPECT_EQ(plan.split.bytes(),bank.bytes());
         const auto hc=*plan.hcK32, later=*plan.laterK32;
         EXPECT_EQ(hc.codesOffset,0u);
-        EXPECT_EQ(hc.codeElements,std::size_t(rows)*trunk);
+        // One FP32 scale per 32 codes; the later waves pack at most the normalized width.
+        const auto scaleBytes=[&](unsigned width) { return std::size_t(rows)*width/8u; };
         EXPECT_EQ(hc.scaleOffset%kIngressSplitAlignment,0u);
-        EXPECT_LE(hc.scaleOffset+hc.codeElements/8u,bank.activationWords*2u);
+        EXPECT_LE(hc.scaleOffset+scaleBytes(trunk),bank.activationWords*2u);
         EXPECT_GE(later.codesOffset,std::size_t(ingressPad(rows,kIngressTileRows))*normalized*2u);
-        EXPECT_LE(later.scaleOffset+later.codeElements/8u,bank.bytes());
+        EXPECT_LE(later.scaleOffset+scaleBytes(normalized),bank.bytes());
     }
     const auto bank = prefillIngressSplitLayout(4096,normalized,normalized,bottleneck,mix);
     EXPECT_THROW((void)prefillIngressHCK32Overlay(bank,4096,trunk),std::invalid_argument);
+}
+
+/** @test The scorer stages every index key of the admitted context in the retired ingress bank: 132 bytes per key in whole 64-key tiles. */
+TEST(DeepSeekV4PrefillIngressPlan, SelectorKeysRuleTheBankOnlyForShortChunksOfLongContexts)
+{
+    constexpr unsigned trunk=16384, normalized=4096, bottleneck=1024, mix=24;
+    constexpr int million=262144;
+    const auto plan=HopperIngressPlan::resolve(hotRoster());
+    EXPECT_EQ(selectorKeyImageBytes(million),std::size_t(million)*132u);
+    EXPECT_EQ(selectorKeyImageBytes(65),std::size_t(128)*132u);
+    for (auto rows : {64u, 512u, 4096u, 16384u})
+    {
+        const auto split=prefillIngressSplitLayout(rows,trunk,normalized,bottleneck,mix).bytes();
+        const auto admitted=plan.workspace(rows,trunk,normalized,bottleneck,mix,million).bytes();
+        EXPECT_EQ(admitted,std::max(split,selectorKeyImageBytes(million)));
+        EXPECT_EQ(admitted==split,rows>=4096u);
+    }
+    EXPECT_EQ(plan.workspace(64,trunk,normalized,bottleneck,mix,0).selectorKeys,0u); // Pool state owned outside the ingress.
+    EXPECT_THROW((void)plan.workspace(64,trunk,normalized,bottleneck,mix,-1),std::invalid_argument);
+    auto unindexed=hotRoster();
+    for (auto role : {Role::IndexerQueryB,Role::IndexerKV,Role::IndexerGate,Role::IndexerWeight}) unindexed[index(role)].reset();
+    const auto window=HopperIngressPlan::resolve(unindexed);
+    EXPECT_EQ(window.workspace(64,trunk,normalized,bottleneck,mix,0).bytes(),prefillIngressSplitLayout(64,trunk,normalized,bottleneck,mix).bytes());
+    EXPECT_THROW((void)window.workspace(64,trunk,normalized,bottleneck,mix,million),std::invalid_argument);
 }
 }

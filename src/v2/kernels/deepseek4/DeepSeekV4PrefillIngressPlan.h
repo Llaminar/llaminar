@@ -53,6 +53,10 @@ namespace llaminar2::deepseek4
         PrefillIngressSplitLayout split;
         std::optional<PrefillIngressK32Overlay> hcK32;
         std::optional<PrefillIngressK32Overlay> laterK32;
+        std::size_t selectorKeys = 0; ///< Selector key image of a layer with an indexer. It starts after every ingress wave has retired.
+
+        /** @return One physical extent for all lifetimes; a short chunk with a long context is ruled by the selector keys. */
+        [[nodiscard]] std::size_t bytes() const noexcept { return split.bytes() > selectorKeys ? split.bytes() : selectorKeys; }
     };
 
     /** @brief Resolve a present production role from its original scalar/source encoding. */
@@ -121,11 +125,16 @@ namespace llaminar2::deepseek4
             return false;
         }
 
-        /** @brief The interval certificate participates in PMA quotation and again in retained binding. */
+        /** @brief The interval certificate participates in PMA quotation and again in retained binding.
+         * @param selectorRows Index pool rows whose keys the scorer stages in this bank; zero without an indexer or
+         * if the ingress does not own the pool state. */
         [[nodiscard]] HopperIngressWorkspacePlan workspace(unsigned rows, unsigned trunkK,
-            unsigned normalizedK, unsigned queryK, unsigned mixN) const
+            unsigned normalizedK, unsigned queryK, unsigned mixN, int selectorRows) const
         {
+            if (selectorRows < 0 || (selectorRows && !leaf(Role::IndexerQueryB)))
+                throw std::invalid_argument("DeepSeek-V4 Hopper ingress workspace has a foreign index pool extent");
             HopperIngressWorkspacePlan out{prefillIngressSplitLayout(rows,trunkK,normalizedK,queryK,mixN)};
+            if (selectorRows > 0) out.selectorKeys = selectorKeyImageBytes(selectorRows);
             if (packs(HopperIngressPhase::Mixer)) out.hcK32 = prefillIngressHCK32Overlay(out.split,rows,trunkK);
             const auto laterK = std::max(packs(HopperIngressPhase::Normalized) ? normalizedK : 0u,
                 packs(HopperIngressPhase::Bottleneck) ? queryK : 0u);

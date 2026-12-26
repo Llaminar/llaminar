@@ -11,6 +11,9 @@
 #define DSV4_STRIPE_HD constexpr
 #endif
 namespace llaminar2::deepseek4 {
+/** @return First row of the last @p tile rows of a chunk, on a tile boundary, or zero when @p tile is zero and every row is live.
+ * The last layer of a prefill needs its attention for the terminal row only. Whole tiles keep the arithmetic of a full chunk. */
+DSV4_STRIPE_HD unsigned prefillTailFirst(unsigned rows, unsigned tile) { return tile ? (rows-1u)/tile*tile : 0u; }
 struct ShortlistStripe {
     static constexpr unsigned group = 64; // M64 projection tile, eight 8-row score groups
     static constexpr unsigned threshold = (512u+1u)*4u-1u;
@@ -22,6 +25,12 @@ struct ShortlistStripe {
     DSV4_STRIPE_HD static ShortlistStripe localQueries(unsigned start, unsigned live) {
         const unsigned identity = start >= threshold ? 0u : threshold-start;
         const unsigned skip = live < identity ? live : identity;
+        return {0,0,0,skip,0,live-skip};
+    }
+    /** The same local queries, but none before row @p first. */
+    DSV4_STRIPE_HD static ShortlistStripe localQueries(unsigned start, unsigned live, unsigned first) {
+        const auto all = localQueries(start,live);
+        const unsigned skip = all.skipped < first ? first : all.skipped;
         return {0,0,0,skip,0,live-skip};
     }
     /** The caller admits capacity >= degree*group and a canonical, contiguous live history. */

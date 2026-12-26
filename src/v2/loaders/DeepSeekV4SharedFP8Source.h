@@ -150,13 +150,6 @@ inline void withSharedFP8HostScratch(const std::shared_ptr<PhysicalMemoryAuthori
     consume(std::span<std::uint16_t>(storage.data(), words));
 }
 
-struct SharedFP8SourcePlane {
-    WeightRole role;
-    int layer;
-    unsigned output, reduction;
-    std::span<const std::uint16_t> bf16;
-};
-
 /** @brief Copy one exact native source into caller-owned aligned BF16 staging.
  * A bounded reader provides the same bytes as the mapped-source arm. */
 template<class Reader>
@@ -172,21 +165,4 @@ inline void readSharedFP8BF16(std::span<std::uint16_t> destination, const void *
         readBounded(bytes);
 }
 
-inline void prepareSharedFP8Payloads(const std::array<SharedFP8SourcePlane, 3> &source,
-    std::span<std::uint8_t> gateUp, std::span<std::uint8_t> down,
-    std::span<std::uint8_t> staging)
-{
-    using M = SharedFP8Geometry::Matrix;
-    constexpr std::array roles{M::Gate, M::Up, M::Down};
-    const int layer = source.front().layer;
-    for (std::size_t i = 0; i < roles.size(); ++i) {
-        const auto &p = source[i];
-        if (layer < 0 || p.layer != layer || sharedFP8MatrixRole(p.role) != roles[i] ||
-            !sharedFP8MatrixShape(roles[i], p.output, p.reduction) ||
-            !p.bf16.data() || p.bf16.size() != std::size_t(p.output) * p.reduction)
-            throw std::invalid_argument("DeepSeek-V4 shared FP8 requires an ordered rank-local BF16 triplet from one layer");
-    }
-    SharedFP8WeightEncoding::packPayloads(source[0].bf16, source[1].bf16, source[2].bf16,
-        gateUp, down, staging);
-}
 }

@@ -16,15 +16,6 @@
 
 namespace llaminar2::deepseek4
 {
-    const char *visionTowerPlacementName(VisionTowerPlacement placement) noexcept
-    {
-        switch (placement)
-        {
-        case VisionTowerPlacement::Host: return "host";
-        case VisionTowerPlacement::CUDADevice: return "cuda_device";
-        }
-        return "unknown";
-    }
 
     VisionTowerPlacement selectVisionTowerPlacement(DeviceId continuation)
     {

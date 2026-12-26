@@ -118,8 +118,11 @@ namespace llaminar2::deepseek4::cuda::post_attention::scored256
         for(unsigned row=blockIdx.x*warps+threadIdx.x/32;row<rows;row+=gridDim.x*warps)
         {
             const auto &p=a.selection;
-            const int token=p.imageBias?p.tokens[row]:-1;
-            const float *bias=p.imageBias && token>=p.imageBase && token<p.imageBase+p.imageCount?p.imageBias:p.bias;
+            const int token=p.imageBias||p.hashTable?p.tokens[row]:-1;
+            const bool image=p.imageBias && token>=p.imageBase && token<p.imageBase+p.imageCount;
+            const bool hashed=p.hashTable && !image; // The table names the six experts; image rows are ranked in every layer.
+            if(hashed && (token<0 || token>=p.hashVocabulary)) __trap();
+            const float *bias=image?p.imageBias:p.bias;
             float v[8]; unsigned keys[8]; int id[6];
 #pragma unroll
             for(int j=0;j<8;++j)
@@ -127,10 +130,23 @@ namespace llaminar2::deepseek4::cuda::post_attention::scored256
                 int e=lane+32*j;
                 float x=a.logits[row*256+e];
                 v[j]=sqrtf(x>20.f?x:log1pf(expf(x)));
-                keys[j]=ordered(v[j]+bias[e]);
+                keys[j]=hashed?1u:ordered(v[j]+bias[e]);
             }
+            // Either way a chosen expert ends with key zero.
+            if(hashed)
+            {
+                const auto *chosen=p.hashTable+std::size_t(token)*6;
 #pragma unroll
-            for(int k=0;k<6;++k) pop(keys,lane);
+                for(int k=0;k<6;++k)
+                {
+                    const int e=chosen[k];
+#pragma unroll
+                    for(int j=0;j<8;++j) if(lane+32*j==e) keys[j]=0;
+                }
+            }
+            else
+#pragma unroll
+                for(int k=0;k<6;++k) pop(keys,lane);
 #pragma unroll
             for(int j=0;j<8;++j)
             {

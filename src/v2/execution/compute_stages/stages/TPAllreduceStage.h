@@ -194,6 +194,14 @@ namespace llaminar2
         bool declareInlineTransport(std::size_t rows = 1);
         /** @return Whether the adjacent kernels transport this sum. */
         bool transportsInline() const noexcept { return inline_transport_; }
+        /**
+         * @brief Let the two adjacent megakernels carry a packed BF16 sum of two participants (PeerPushBank).
+         * The stage remains the declaration of the sum and its order, and launches nothing.
+         * @return False when the sum keeps its own launch: other precision, more participants or no direct peer push.
+         */
+        bool declareInlineBank();
+        /** @return Whether the producer stores into the peer's bank and the consumer adds both partial results. */
+        bool transportsInlineBank() const noexcept { return inline_bank_; }
         /** @brief Seal the physical packed row image independently of the FP32 allocation. */
         std::uint64_t graphCaptureVariantSignature() const override;
 
@@ -400,6 +408,7 @@ namespace llaminar2
         DeviceWorkspaceManager *bound_workspace_ = nullptr;
         float *cached_cpu_allreduce_data_ = nullptr;
         size_t cached_cpu_allreduce_count_ = 0;
+        bool inline_bank_ = false; ///< As inline_transport_, for the bulk form.
         bool inline_transport_ = false; ///< Set once while the graph is lowered, before any capture.
     };
 

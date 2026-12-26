@@ -580,7 +580,7 @@ TEST(DeepSeekV4CapturedStages, HopperIngressQuotesOriginalPrefillDeclaration)
             add(HopperIngressRole::MainQueryA,qp);
             add(HopperIngressRole::MainQueryB,qp);
             declareCountedAttentionIngressWorkspace(graph, forward, composer.ref("normalized"),
-                composer.ref("qa"), composer.ref("qa_norm"), composer.ref("qb"), formats);
+                composer.ref("qa"), composer.ref("qa_norm"), composer.ref("qb"), formats, 0);
         };
         auto foreign = inv;
         foreign.sequence_lengths_device = count + 1;
