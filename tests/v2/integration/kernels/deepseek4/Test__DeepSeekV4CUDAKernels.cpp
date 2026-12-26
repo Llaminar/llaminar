@@ -61,6 +61,7 @@
 #include "kernels/deepseek4/DeepSeekV4SharedFP8WeightEncoding.h"
 
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT) && CUDART_VERSION >= 13000
+#include "backends/cuda/CUDAHardwareMetadata.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillPostAttention.h"
 #include "backends/BackendManager.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4CountedPreAttention.h"
@@ -234,6 +235,7 @@ protected:
         int devices = 0;
         if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
             GTEST_FAIL() << "CUDA integration suite requires a CUDA device";
+        llaminar2::initializeCUDAHardwareMetadata(); // Done by the backend in the product. Projections choose their grid from it.
         ASSERT_EQ(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), cudaSuccess);
         cpu_ = createCPUDeepSeekV4Kernels();
         gpu_ = createCUDADeepSeekV4Kernels();
