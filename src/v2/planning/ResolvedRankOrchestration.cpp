@@ -27,7 +27,6 @@
 #include "execution/mpi_orchestration/ExecutionPlanBuilder.h"
 #include "execution/global/NamedDomainGraphBuilder.h"
 #include "execution/moe/MoEIntermediateShardStaticGraphAdmission.h"
-#include "execution/moe/MoEOverlayNoPeerResidency.h"
 #include "execution/global_pp/GlobalPPRankPlanBuilder.h"
 #include "config/OrchestrationConfigParser.h"
 #include "config/OrchestrationStartupPolicy.h"
@@ -554,8 +553,8 @@ namespace llaminar2
         if (backend == DeviceType::CUDA && !config.use_mmap) return "CUDA loads it from the mapped model file; remove --no-mmap";
         if (config.batch_size != 1 || config.mtp.max_request_batch != 1) return "it serves one request at a time";
         // Cards that each hold a shard of every expert have no other place for one, so the default of dynamic maintenance has nothing to do there.
-        const bool stationary = config.moe_rebalance.mode == MoERebalanceRuntimeMode::Dynamic && !mixed && config.moe_routed_expert_plan &&
-            hasStationaryTensorShardTopology(*config.moe_routed_expert_plan);
+        const bool stationary = config.moe_rebalance.mode == MoERebalanceRuntimeMode::Dynamic &&
+            placement == deepseek4::SpeculativePlacement::LocalCUDATensorParallel && deepseek4::shardsEveryExpertOnce(config);
         if (sharded && !stationary && config.moe_rebalance.mode != MoERebalanceRuntimeMode::Off)
             return "its experts must stay in place; add --moe-residency-maintenance off";
         if (config.prefix_cache.enabled && config.prefix_cache.storage_mode != PrefixCacheStorageMode::Ram &&
