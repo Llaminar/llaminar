@@ -451,7 +451,7 @@ answers HTTP 503. N is exact: if the system cannot run N requests at once,
 startup fails instead of serializing. A server on one CPU, and one whose model is
 split among CPU ranks by tensor parallelism, pipeline stages or both, uses
 continuous batching even at `--parallel 1`. So does a server on one CUDA GPU that holds
-the whole model, for Qwen3.5-MoE without MTP. Every other runner, including ROCm and
+the whole model, for Qwen3.5-MoE with or without MTP. Every other runner, including ROCm and
 several GPUs, runs its requests one after another and rejects larger values. `/stats`
 names the mode of the server. Dense Qwen2, Qwen3 and Qwen3.5 models do not start on one
 CUDA GPU at present: their graphs have more kernels per layer than the engine allows, and
@@ -475,6 +475,10 @@ For a hybrid model a prefix is reused where its recurrent state was saved: at th
 earlier prompt, at its last full page, or at 4096 tokens and their doublings. Such a state
 is large (63 MB for Qwen3.5-35B-A3B), and a quarter of the RAM budget holds them, so a
 larger `--prefix-cache-ram-budget-mb` keeps more prompts reusable.
+With MTP a request drafts at most 3 tokens before each step there. `--mtp-depth-policy` chooses
+how many for each request by itself, and the smallest depth is 1. A request with DRY drafts none.
+MTP helps most with one or two clients. With many clients at once `--no-mtp` can give more tokens per second:
+Qwen3.6-35B-A3B on an RTX 3090 had 347 with MTP and 426 without it for 8 clients, and 265 and 172 for one.
 `--prefix-cache-block-size` must be a multiple of 16 there. Image prompts are refused, and a request can have 16 stop tokens and 32 DRY
 sequence breakers.
 

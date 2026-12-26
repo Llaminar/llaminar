@@ -495,7 +495,9 @@ order the bytes depend only on the source: not on inlining, the worker count,
 the chunking, or contiguous against paged operands. Tests pin that inside the
 build.
 
-Fixing the order changes develop's attention results once, in the last bits.
+Fixing the order changes develop's attention results once, in the last bits,
+where the compiler had chosen another order. The plan (step 3) names the cases
+measured so far.
 For these kernels the comparison against develop is therefore an accuracy
 bound, not byte equality: KLD against the `fp32` reference no worse than
 develop's for the same codec, and no loss of throughput. Byte equality is
