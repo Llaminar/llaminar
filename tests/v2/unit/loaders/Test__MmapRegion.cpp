@@ -12,16 +12,21 @@
 
 #include "loaders/MmapRegion.h"
 #include "loaders/MmapReclaimLifecycle.h"
+#include "../../mocks/MockBackend.h"
+#include "tensors/TensorClasses.h"
+#include "transfer/TransferEngine.h"
 
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <future>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include <cstdlib>
 #include <fcntl.h>
@@ -342,6 +347,42 @@ namespace llaminar2::test
         EXPECT_EQ(source->available_bytes, region->size() - 37);
         EXPECT_FALSE(MmapRegion::resolveFileSource(&source, sizeof(source)).has_value())
             << "Heap addresses must never be mistaken for model-file ranges";
+    }
+
+    /**
+     * CUDA pins writable pages only. Asking it to pin weights in the read-only model mapping fails, and the driver logs a kernel message for
+     * each attempt. The upload itself has to work without the request; ordinary heap weights are still pinned.
+     */
+    TEST(Test__MmapRegion, CUDAUploadPinsHeapWeightsButNeverTheModelFile)
+    {
+        class PinCounter final : public MockBackend
+        {
+        public:
+            PinCounter() : MockBackend(DeviceType::CUDA) {}
+            bool pinHostMemory(void *, std::size_t, int) override { return ++pins; }
+            bool unpinHostMemory(void *, int) override { return ++unpins; }
+            int pins = 0, unpins = 0;
+        } backend;
+        const std::vector<std::size_t> shape{2, 32};
+        constexpr std::size_t bytes = 2 * sizeof(Q8_0Block);
+        TemporaryMmapFile file;
+        auto region = MmapRegion::create(file.path().string(), -1, false, MmapRegion::PrefaultPolicy::DemandPaged);
+        ASSERT_NE(region, nullptr);
+        ASSERT_GE(region->size(), bytes);
+        const std::vector<std::uint8_t> expected(region->data(), region->data() + bytes);
+        {
+            Q8_0Tensor mapped(shape, region->data(), bytes, std::make_shared<int>(0)), heap(shape, expected);
+            for (Q8_0Tensor *tensor : {&mapped, &heap})
+            {
+                tensor->setBackendForTesting(&backend);
+                const auto result = TransferEngine::instance().upload(tensor, DeviceId::cuda(0));
+                ASSERT_TRUE(result.success) << result.error;
+                ASSERT_NE(tensor->gpu_data_ptr(), nullptr);
+                EXPECT_EQ(std::memcmp(tensor->gpu_data_ptr(), expected.data(), bytes), 0);
+                EXPECT_EQ(backend.pins, tensor == &heap ? 1 : 0);
+            }
+        }
+        EXPECT_EQ(backend.unpins, 1);
     }
 
     TEST(Test__MmapRegion, RequestedNumaBindFailureFailsFastByDefault)
