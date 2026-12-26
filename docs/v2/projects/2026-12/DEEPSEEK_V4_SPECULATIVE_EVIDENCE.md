@@ -88,6 +88,7 @@ those without a drafter:
 | vLLM 0.34 with DSpark, same session | 406.2 tok/s | 271.5 tok/s | 0.03 s | n/a | n/a | 92,109 MiB |
 
 Coding is level with vLLM, whose sessions varied between 401.6 and 418.7 tok/s. vLLM is about three times faster to the first token on these prompts of 23 to 37 tokens; it had no prefix hits.
+vLLM ran with five greedy proposals and without `enable_adaptive_verification`, which the model card recommends; that form is not measured.
 
 Stage times at every fixed depth, `60e728664`, diagnostic build with a stage clock, one prompt of 128 tokens per model. They are the source of the CUDA table in
 `DeepSeekV4SpeculativePrice.h`. All texts equal ordinary decode:

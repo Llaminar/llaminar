@@ -26,6 +26,9 @@ The published `UD-Q8_K_XL` GGUF of Vision-Exp contains the target only. Export a
 | Other ExpertOverlay placements, such as one GPU with CPU experts | Not implemented | Not implemented |
 | ROCm, pipeline parallelism, more than one request | Not implemented | Not implemented |
 
+The [DSpark paper](https://arxiv.org/abs/2607.05147) also schedules verification across all active requests by load. That part
+is not implemented: the depth is chosen for one request.
+
 An embedded drafter is used automatically where its method is admitted and the automatic depth has a measured cost: on the
 CPU, and on two Hopper cards with a BF16 drafter. Other admitted placements need `--mtp-depth-policy fixed`. Where the drafter is not used, the target runs without it and
 one warning says why. `--mtp`, `--mtp-model FILE` or an enabled configuration makes the same reason a startup
