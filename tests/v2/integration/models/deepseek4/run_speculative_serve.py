@@ -180,7 +180,9 @@ def run(binary: Path, model: list) -> None:
     if len(text) < 8:
         raise RuntimeError("the control response is too short to place a stop string")
     stop = text[len(text) // 2:][:3]
+    # This prompt is complete in the prefix archive of the first server, so the new process decodes without any prefill.
     with serve(binary, [*model, "--no-mtp"]) as server:
+        expect("ordinary decoding after a restart", server.complete(PROMPTS[0], LIMITS[-1], GREEDY), longest)
         stopped = server.complete(PROMPTS[0], LIMITS[-1], GREEDY, stop=[stop])
     for options in ([], ["--mtp-depth-policy", "fixed", "--mtp-draft-tokens", "1"], ["--mtp-depth-policy", "fixed", "--mtp-draft-tokens", "3"]):
         name = " ".join(options) or "defaults"
@@ -242,7 +244,7 @@ def command(arguments: list) -> str:
     return re.sub(r"\x1b\[[0-9;]*m", "", done.stdout)
 
 
-def run_commands(binary: Path, model: list, target: Path, backend: str, cards: int) -> None:
+def run_commands(binary: Path, model: list, target: Path, archive: str, backend: str, cards: int) -> None:
     """Hold oneshot to ordinary decoding, then a server that applies the placement which plan chose for the same model."""
     def answer(options: list) -> tuple:
         output = command([binary, "oneshot", *model, *options, "-p", PROMPTS[1], "-n", str(LIMITS[-1]), "--temperature", "0"])
@@ -253,10 +255,11 @@ def run_commands(binary: Path, model: list, target: Path, backend: str, cards: i
 
     ordinary, speculated = answer(["--no-mtp"])
     expect("oneshot --no-mtp must not speculate", speculated, False)
+    expect("oneshot --no-mtp again, from the prefix archive", answer(["--no-mtp"]), (ordinary, False))
     expect("oneshot with the defaults", answer([]), (ordinary, True))
     print("oneshot: the response matches ordinary decoding")
 
-    filters = ["--only-backends", backend] + (["--auto-device-counts", f"cuda={cards}"] if cards else [])
+    filters = ["--prefix-cache-disk-dir", archive, "--only-backends", backend] + (["--auto-device-counts", f"cuda={cards}"] if cards else [])
     with tempfile.TemporaryDirectory() as scratch:
         documents = {}
         for name, options in {"off": ["--no-mtp"], "on": []}.items():
@@ -284,15 +287,19 @@ def main() -> None:
     parser.add_argument("--gpu-experts", type=int, default=192, help="experts per layer on the cards where CPU ranks serve the others")
     parser.add_argument("--commands", action="store_true", help="check oneshot and plan instead of the server alone")
     args = parser.parse_args()
-    model = ["-m", args.target, "--context-length", "512", "--moe-residency-maintenance", "off", *placement(args.placement, args.gpu_experts)]
-    if args.commands:
-        if args.placement == "cuda_tp2_cpu2":
-            parser.error("plan chooses its placement itself, so --commands needs cpu or cuda_tp2")
-        run_commands(args.binary, model, args.target, *(("cpu", 0) if args.placement == "cpu" else ("cuda", 2)))
-    elif args.mmproj:
-        run_images(args.binary, model, args.mmproj)
-    else:
-        run(args.binary, model)
+    if args.commands and args.placement == "cuda_tp2_cpu2":
+        parser.error("plan chooses its placement itself, so --commands needs cpu or cuda_tp2")
+    # Every check starts with an empty prefix archive; the one of the user would make its first request depend on earlier runs.
+    with tempfile.TemporaryDirectory(prefix="llaminar-speculative-serve-") as archive:
+        model = ["-m", args.target, "--context-length", "512", "--moe-residency-maintenance", "off", *placement(args.placement, args.gpu_experts)]
+        if args.placement != "cuda_tp2_cpu2":
+            model += ["--prefix-cache-disk-dir", archive]
+        if args.commands:
+            run_commands(args.binary, model, args.target, archive, *(("cpu", 0) if args.placement == "cpu" else ("cuda", 2)))
+        elif args.mmproj:
+            run_images(args.binary, model, args.mmproj)
+        else:
+            run(args.binary, model)
 
 
 if __name__ == "__main__":
