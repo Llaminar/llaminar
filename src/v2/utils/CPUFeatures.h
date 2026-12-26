@@ -9,6 +9,10 @@
 #if defined(__aarch64__)
 #include "ARMCPUFeatures.h"
 #endif
+#if defined(__linux__) && defined(__x86_64__) && !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 /**
  * @file CPUFeatures.h
@@ -37,6 +41,14 @@ namespace llaminar2
 #define LLAMINAR_COMPILED_WITH_AVX512 1
 #else
 #define LLAMINAR_COMPILED_WITH_AVX512 0
+#endif
+#endif
+
+#ifndef LLAMINAR_COMPILED_WITH_AMX
+#if defined(__AMX_TILE__) && defined(__AMX_INT8__) && defined(__AMX_BF16__)
+#define LLAMINAR_COMPILED_WITH_AMX 1
+#else
+#define LLAMINAR_COMPILED_WITH_AMX 0
 #endif
 #endif
 
@@ -109,6 +121,14 @@ namespace llaminar2
 
 #if !LLAMINAR_COMPILED_WITH_AVX512 && defined(__AVX512F__)
 #error "Compiler enables AVX512 outside the declared envelope"
+#endif
+
+#if LLAMINAR_COMPILED_WITH_AMX && \
+    (!LLAMINAR_COMPILED_WITH_AVX512 || !defined(__AMX_TILE__) || !defined(__AMX_INT8__) || !defined(__AMX_BF16__))
+#error "Declared AMX envelope requires AVX512 plus AMX-TILE, AMX-INT8 and AMX-BF16"
+#endif
+#if !LLAMINAR_COMPILED_WITH_AMX && (defined(__AMX_TILE__) || defined(__AMX_INT8__) || defined(__AMX_BF16__))
+#error "Compiler enables AMX outside the declared AMX envelope"
 #endif
 
 // The I8MM build envelope is DotProd plus the Int8 matrix-multiply extension.
@@ -243,6 +263,9 @@ namespace llaminar2
     // Forward declarations for activeISALevel()
     inline bool cpu_supports_avx2();
     inline bool cpu_supports_avx512();
+    inline bool cpu_supports_amx_int8();
+    inline bool cpu_supports_amx_bf16();
+    inline bool cpu_request_amx_tile_permission();
 
     /**
      * @brief Resolve a requested CPU ISA against the real compiled/native capabilities.
@@ -274,6 +297,13 @@ namespace llaminar2
         // The machine must still execute every instruction in the envelope.
         if (!cpu_supports_neon_i8mm())
             throw std::runtime_error("The NEON_I8MM binary requires native ARM I8MM support");
+#endif
+#if LLAMINAR_COMPILED_WITH_AMX
+        // AMX is an AVX-512 superset whose leaf instructions publish identical
+        // exact INT32 sums. Authenticate native AMX-INT8/AMX-BF16 and request
+        // Linux XTILEDATA permission once at process admission.
+        if (!cpu_supports_amx_int8() || !cpu_supports_amx_bf16() || !cpu_request_amx_tile_permission())
+            throw std::runtime_error("The AMX binary requires native Intel AMX (AMX-TILE, AMX-INT8, AMX-BF16) and OS tile-state support");
 #endif
         if (env && *env)
         {
@@ -904,6 +934,42 @@ namespace llaminar2
     }
 
     /**
+     * @brief Request OS permission for dynamic Intel AMX tile state (XTILEDATA) once per process.
+     *
+     * Linux 5.16+ requires `arch_prctl(ARCH_REQ_XCOMP_PERM, XFEATURE_XTILEDATA)` before any
+     * thread executes AMX tile instructions (`ldtilecfg`, `tileloadd`, `tdpbssd`, `tdpbf16ps`).
+     * The permission is process-wide once granted and cached across subsequent calls.
+     */
+    inline bool cpu_request_amx_tile_permission()
+    {
+        static const bool granted = []() noexcept -> bool
+        {
+            if (!cpu_supports_amx_int8() && !cpu_supports_amx_bf16())
+                return false;
+#if defined(__linux__) && defined(__x86_64__) && !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+            constexpr unsigned long kArchReqXcompPerm = 0x1023ul;
+            constexpr unsigned long kXfeatureXtiledata = 18ul;
+            return ::syscall(SYS_arch_prctl, kArchReqXcompPerm, kXfeatureXtiledata) == 0;
+#else
+            return false;
+#endif
+        }();
+        return granted;
+    }
+
+    /** @return True when hardware AMX-INT8 is present and OS tile-state permission is granted. */
+    inline bool cpu_amx_int8_ready()
+    {
+        return cpu_supports_amx_int8() && cpu_request_amx_tile_permission();
+    }
+
+    /** @return True when hardware AMX-BF16 is present and OS tile-state permission is granted. */
+    inline bool cpu_amx_bf16_ready()
+    {
+        return cpu_supports_amx_bf16() && cpu_request_amx_tile_permission();
+    }
+
+    /**
      * @brief Detect CPU vendor
      * @return "GenuineIntel" for Intel, "AuthenticAMD" for AMD, or other vendor string
      * @note Thread-safe via C++11 static local initialization guarantee
@@ -1099,6 +1165,9 @@ namespace llaminar2
     inline bool cpu_supports_avx512_vnni() { return false; }
     inline bool cpu_supports_amx_bf16() { return false; }
     inline bool cpu_supports_amx_int8() { return false; }
+    inline bool cpu_request_amx_tile_permission() { return false; }
+    inline bool cpu_amx_int8_ready() { return false; }
+    inline bool cpu_amx_bf16_ready() { return false; }
     inline const char *cpu_vendor() { return "Unknown"; }
     inline bool cpu_is_intel() { return false; }
     inline bool cpu_is_amd() { return false; }

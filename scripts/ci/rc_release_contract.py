@@ -234,15 +234,17 @@ RC_BENCHMARK_WORKLOAD: dict[str, Any] = {
 }
 
 # Shipping GHCR image variants authenticated and promoted atomically without rebuild.
-SHIPPING_IMAGE_VARIANTS: tuple[str, ...] = ("AVX512", "AVX2", "ARM64")
+SHIPPING_IMAGE_VARIANTS: tuple[str, ...] = ("AVX512", "AVX2", "AMX", "ARM64")
 IMAGE_EXPECTED_CPU_ISA: dict[str, str] = {
     "AVX512": "AVX512",
     "AVX2": "AVX2",
+    "AMX": "AMX",
     "ARM64": "NEON",
 }
 IMAGE_EXPECTED_ROCM: dict[str, str] = {
     "AVX512": "ON",
     "AVX2": "ON",
+    "AMX": "ON",
     "ARM64": "OFF",
 }
 
@@ -625,7 +627,7 @@ def parse_rc_tag(tag: str) -> str:
 
 
 def source_pinned_image_tags(repository: str, revision: str) -> dict[str, str]:
-    """Return the three CI-published immutable source-SHA tags on GHCR."""
+    """Return the CI-published immutable source-SHA tags on GHCR."""
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
         raise ValueError(f"Invalid repository: {repository!r}")
     if not SHA40_RE.fullmatch(revision):
@@ -634,12 +636,13 @@ def source_pinned_image_tags(repository: str, revision: str) -> dict[str, str]:
     return {
         "AVX512": f"{image}:master-{revision}",
         "AVX2": f"{image}:master-{revision}-avx2",
+        "AMX": f"{image}:master-{revision}-amx",
         "ARM64": f"{image}:sha-{revision}-arm64",
     }
 
 
 def promoted_release_image_tags(repository: str, release_tag: str) -> dict[str, str]:
-    """Return the three immutable GHCR release tags for a vetted release."""
+    """Return the immutable GHCR release tags for a vetted release."""
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
         raise ValueError(f"Invalid repository: {repository!r}")
     if not is_final_release_tag(release_tag):
@@ -648,19 +651,20 @@ def promoted_release_image_tags(repository: str, release_tag: str) -> dict[str, 
     return {
         "AVX512": f"{image}:{release_tag}",
         "AVX2": f"{image}:{release_tag}-avx2",
+        "AMX": f"{image}:{release_tag}-amx",
         "ARM64": f"{image}:{release_tag}-arm64",
     }
 
 
 def validate_image_triad(triad: Mapping[str, Any], repository: str, revision: str, tree: str) -> None:
-    """Authenticate all three GHCR runtime images against the exact source commit and tree."""
+    """Authenticate all shipping GHCR runtime images against the exact source commit and tree."""
     if (triad.get("schema") != RC_IMAGE_TRIAD_SCHEMA
             or triad.get("repository", "").lower() != repository.lower()
             or triad.get("source") != {"revision": revision, "tree": tree, "dirty": False}):
         raise ValueError("RC image triad source identity does not match certified master commit")
     images = triad.get("images")
     if not isinstance(images, Mapping) or set(images) != set(SHIPPING_IMAGE_VARIANTS):
-        raise ValueError("RC image triad must contain AVX512, AVX2, and ARM64 images")
+        raise ValueError("RC image triad must contain AVX512, AVX2, AMX, and ARM64 images")
     expected_tags = source_pinned_image_tags(repository, revision)
     seen_ids: set[str] = set()
     for variant in SHIPPING_IMAGE_VARIANTS:
@@ -1170,6 +1174,7 @@ def render_readme_latest_release(
         "| Platform / CPU | Pinned release (`" + release_tag + "`) | Latest `master` |",
         "|---|---|---|",
         f"| Linux x86-64 (`AVX512-VNNI`, CPU + CUDA + ROCm) | `{promoted['AVX512']}` | `{image_base}:master` |",
+        f"| Linux x86-64 (`AVX512 + AMX`, CPU + CUDA + ROCm) | `{promoted['AMX']}` | `{image_base}:amx` (`:master-amx`) |",
         f"| Linux x86-64 (`AVX2`, CPU + CUDA + ROCm) | `{promoted['AVX2']}` | `{image_base}:master-avx2` |",
         f"| Linux ARM64 (`NEON`, CPU + CUDA `sm_121` / DGX Spark) | `{promoted['ARM64']}` | `{image_base}:master-arm64` |",
     ]

@@ -4,7 +4,7 @@ name: Cache toolchains
 description: Restore dependency-bound OCI toolchains before source compilation
 inputs:
   cpu-isa:
-    description: AVX512, AVX2, NEON, or both x86 ISAs
+    description: AVX512, AMX, AVX2, NEON, or both x86 ISAs (AVX512+AVX2)
     required: true
 outputs:
   neon-context:
@@ -41,12 +41,20 @@ runs:
       with:
         path: ${{ steps.cache.outputs.path_avx2 }}
         key: ${{ steps.cache.outputs.key_avx2 }}
+    - name: Restore complete AMX toolchain
+      id: restore-amx
+      if: inputs.cpu-isa == 'AMX'
+      uses: actions/cache/restore@v5
+      with:
+        path: ${{ steps.cache.outputs.path_amx }}
+        key: ${{ steps.cache.outputs.key_amx }}
     # Only a cold complete-image cache needs BuildKit's SDK layer cache. A
     # warm image is consumed directly, without solving the toolchain stages.
     - name: Checkpoint shared CUDA and ROCm SDKs for cold toolchains
       if: >-
         (inputs.cpu-isa == 'both' && steps.restore-avx512.outputs.cache-hit != 'true') ||
-        ((inputs.cpu-isa == 'AVX2' || inputs.cpu-isa == 'both') && steps.restore-avx2.outputs.cache-hit != 'true')
+        ((inputs.cpu-isa == 'AVX2' || inputs.cpu-isa == 'both') && steps.restore-avx2.outputs.cache-hit != 'true') ||
+        (inputs.cpu-isa == 'AMX' && steps.restore-amx.outputs.cache-hit != 'true')
       uses: docker/build-push-action@v7
       env:
         DOCKER_BUILD_RECORD_UPLOAD: "false"
@@ -62,6 +70,7 @@ runs:
           type=gha,scope=llaminar-gpu-sdk,version=2
           type=registry,ref=${{ steps.cache.outputs.image }}-avx512
           type=registry,ref=${{ steps.cache.outputs.image }}-avx2
+          type=registry,ref=${{ steps.cache.outputs.image }}-amx
         # A cache outage can cost a future rebuild. This job still requires
         # a successful SDK build and a verified complete OCI toolchain.
         cache-to: type=gha,scope=llaminar-gpu-sdk,mode=max,version=2,ignore-error=true
@@ -139,6 +148,42 @@ runs:
       with:
         path: ${{ steps.cache.outputs.path_avx2 }}
         key: ${{ steps.cache.outputs.key_avx2 }}
+    - name: Build complete AMX toolchain on a cache miss
+      if: inputs.cpu-isa == 'AMX' && steps.restore-amx.outputs.cache-hit != 'true'
+      uses: docker/build-push-action@v7
+      env:
+        DOCKER_BUILD_RECORD_UPLOAD: "false"
+        DOCKER_BUILD_SUMMARY: "false"
+      with:
+        context: ${{ steps.cache.outputs.context }}
+        network: host
+        target: toolchain
+        build-args: LLAMINAR_CPU_ISA=AMX
+        labels: |
+          org.llaminar.toolchain_inputs=${{ steps.cache.outputs.fingerprint_amx }}
+          org.llaminar.toolchain_isa=AMX
+        outputs: type=oci,dest=${{ steps.cache.outputs.path_amx }},tar=false
+        provenance: false
+        sbom: false
+        cache-from: |
+          type=gha,scope=llaminar-gpu-sdk,version=2
+          type=registry,ref=${{ steps.cache.outputs.image }}-amx
+          type=registry,ref=${{ steps.cache.outputs.image }}-avx512
+    - name: Authenticate AMX toolchain bytes and inputs
+      if: inputs.cpu-isa == 'AMX'
+      shell: bash
+      env:
+        CACHE_HIT: ${{ steps.restore-amx.outputs.cache-hit }}
+      run: |
+        python3 scripts/ci/toolchain_cache.py verify \
+          --root "$RUNNER_TEMP/llaminar-toolchains" --cpu-isa AMX \
+          --cache-hit "${CACHE_HIT:-false}"
+    - name: Save complete AMX toolchain before compiling Llaminar
+      if: inputs.cpu-isa == 'AMX' && steps.restore-amx.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v5
+      with:
+        path: ${{ steps.cache.outputs.path_amx }}
+        key: ${{ steps.cache.outputs.key_amx }}
     - name: Restore complete NEON toolchain
       id: restore-neon
       if: inputs.cpu-isa == 'NEON'

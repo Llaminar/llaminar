@@ -84,6 +84,63 @@ jobs:
           overwrite: true
           retention-days: 30
 
+  master-amx:
+    if: github.ref == 'refs/heads/master'
+    name: Master image (AMX)
+    uses: ./.github/workflows/master-image-isa.yml
+    with:
+      cpu-isa: AMX
+
+  publish-amx:
+    name: Publish master AMX image
+    needs: master-amx
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: false
+          lfs: false
+          persist-credentials: false
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: master-stage-AMX
+          path: ${{ runner.temp }}/llaminar-staged-images
+      - name: Generate OCI tags from git context
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=sha,format=long
+      - name: Verify and publish the AMX Release image (:amx, :master-amx, source pins)
+        shell: bash
+        env:
+          LLAMINAR_OCI_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          exec python3 scripts/ci/run_image_gate.py \
+            --publish-staged "$RUNNER_TEMP/llaminar-staged-images" \
+            --cpu-isa AMX \
+            --output parity-results/image-gate \
+            --image "ghcr.io/${GITHUB_REPOSITORY,,}:master"
+      - name: Retain AMX master publication evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: master-image-gate-amx-${{ github.run_id }}
+          path: |
+            parity-results/image-gate/image-gate.json
+            parity-results/image-gate/publish.log
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+
   master-arm64-toolchain:
     if: github.ref == 'refs/heads/master'
     name: Prepare master ARM64 toolchain
@@ -322,7 +379,7 @@ jobs:
           retention-days: 30
 
   failed-job-logs:
-    needs: [master-images, publish]
+    needs: [master-images, publish, master-amx, publish-amx]
     if: always() && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
     permissions:
       actions: read

@@ -2689,6 +2689,8 @@ namespace llaminar2
             m_unroll = readInt("LLAMINAR_CPU_VNNI_M_UNROLL");
             k_tiles = readInt("LLAMINAR_CPU_VNNI_K_TILES");
             min_bpr_k_parallel = readInt("LLAMINAR_CPU_VNNI_MIN_BPR_K_PARALLEL");
+            const std::string amx_env = DebugEnv::normalizedEnvValue(std::getenv("LLAMINAR_CPU_AMX"));
+            amx_enabled = !(amx_env == "0" || amx_env == "false" || amx_env == "off" || amx_env == "no");
         }
 
 

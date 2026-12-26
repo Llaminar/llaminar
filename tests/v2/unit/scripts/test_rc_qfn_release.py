@@ -459,7 +459,7 @@ class RCQFNReleaseContractTests(unittest.TestCase):
         # Missing ARM64 variant must reject.
         missing = deepcopy(triad)
         del missing["images"]["ARM64"]
-        with self.assertRaisesRegex(ValueError, "AVX512, AVX2, and ARM64"):
+        with self.assertRaisesRegex(ValueError, "AVX512, AVX2, AMX, and ARM64"):
             contract.validate_image_triad(missing, "Llaminar/llaminar", rev, tree)
 
     def test_kld_validator_enforces_canonical_qfn_mean_row_and_agreement_limits(self):
@@ -695,6 +695,7 @@ class RCPromoterAndDocsTests(unittest.TestCase):
                 {
                     f"ghcr.io/llaminar/llaminar:{release_tag}",
                     f"ghcr.io/llaminar/llaminar:{release_tag}-avx2",
+                    f"ghcr.io/llaminar/llaminar:{release_tag}-amx",
                     f"ghcr.io/llaminar/llaminar:{release_tag}-arm64",
                 },
             )
@@ -704,7 +705,7 @@ class RCPromoterAndDocsTests(unittest.TestCase):
             publish_idx = next(i for i, e in enumerate(events) if e[:2] == ("gh", ("gh", "release", "edit")))
             delete_idx = next(i for i, e in enumerate(events) if e[0] == "rc-delete")
             tag_events = [e for e in events[1:upload_idx] if e[0] == "tag"]
-            self.assertEqual(len(tag_events), 6)  # 3 release tags + 3 source-pinned re-assertions
+            self.assertEqual(len(tag_events), 8)  # 4 release tags + 4 source-pinned re-assertions
             self.assertTrue(all(e[1] is True for e in tag_events))
             self.assertLess(upload_idx, publish_idx)
             self.assertLess(publish_idx, delete_idx)
