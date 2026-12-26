@@ -138,7 +138,8 @@ def serve(binary: Path, options: list):
         port = probe.getsockname()[1]
     command = [binary, "serve", "--port", str(port), *options]
     # Keep the canonical CTest guardian's inheritable descendants receipt.
-    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", close_fds=False)
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", close_fds=False,
+                               env={**os.environ, "LLAMINAR_ENABLE_SERVER_SHUTDOWN_ENDPOINT": "1"})
     ready, lines = threading.Event(), []
 
     def read() -> None:
@@ -156,15 +157,20 @@ def serve(binary: Path, options: list):
         yield Server(port)
         if process.poll() is not None:
             raise RuntimeError("the server died:\n" + "".join(lines[-30:]))
+        # A signal would end mpirun after its own short grace, while the server still closes its cards and its prefix archive.
+        request = urllib.request.Request(f"http://127.0.0.1:{port}/admin/shutdown", b"{}", {"Content-Type": "application/json"})
+        urllib.request.urlopen(request, timeout=60).close()
+        if process.wait(300):
+            raise RuntimeError(f"the server ended with {process.returncode}:\n" + "".join(lines[-30:]))
     finally:
-        process.terminate()
-        try:
-            process.wait(120)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            raise
-        finally:
-            reader.join(10)
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(120)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                raise
+        reader.join(10)
 
 
 def expect(name: str, actual, expected) -> None:
