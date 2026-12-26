@@ -56,6 +56,8 @@ constexpr int kOutputs = 24, kBlock = 64, kFixedDepth = 3;
 constexpr int kStateOutputs = 200, kRingRows = 128;
 /// Seeds and response length of the comparison of sampled token frequencies. The first token comes from the prompt; every later one may be a proposal.
 constexpr int kLawSeeds = 1200, kLawOutputs = 4;
+/// Positions behind the prompt whose logits are also kept as values, so that a difference is measured and not only found.
+constexpr int kValuePositions = 10;
 using Prompt = multimodal::ExpandedPrompt;
 
 /** @brief One public placement of target and drafter. */
@@ -159,6 +161,7 @@ struct StateTrace
     std::vector<std::int32_t> tokens;
     std::map<int, nlohmann::json> states; ///< By committed position: one entry per card, with the hashes of its banks.
     std::map<int, nlohmann::json> logits; ///< By committed position: the hash of the logits behind it, per card. With a drafter, from the verifier.
+    std::map<int, std::vector<float>> values; ///< Logits of the first card behind the first kValuePositions positions.
     std::vector<TracedWindow> windows;    ///< Every window behind the first one.
 };
 
@@ -193,7 +196,8 @@ StateTrace traceState(OrchestrationRunner &runner, const Prompt &request, const 
             now.accepted - before.accepted, now.rejected - before.rejected});
         before = now;
         out.tokens.insert(out.tokens.end(), step.tokens.begin(), step.tokens.end());
-        const auto probe = runner.prefixStateProbe(PrefixProbeCapturePolicy{.hash_model_auxiliary_state = true});
+        const auto probe = runner.prefixStateProbe(PrefixProbeCapturePolicy{.hash_model_auxiliary_state = true,
+            .capture_model_logits_values = previous < static_cast<int>(request.tokens.size()) + kValuePositions});
         if (probe.model_auxiliary.size() != cards) throw std::runtime_error("The probe did not hash the banks of every card");
         // Every published token is committed, except possibly the last one, which the next forward takes as its input.
         const int frontier = probe.model_auxiliary.front().frontier;
@@ -210,10 +214,18 @@ StateTrace traceState(OrchestrationRunner &runner, const Prompt &request, const 
         out.states[frontier] = std::move(state);
         const auto &cardsProbe = probe.model_auxiliary;
         if (cardsProbe.front().verifier_logits.empty())
+        {
             for (const auto &card : cardsProbe) out.logits[frontier].push_back(card.logits_hash);
+            if (!cardsProbe.front().logits_values.empty()) out.values[frontier] = cardsProbe.front().logits_values;
+        }
         else if (!first && out.windows.back().transactions == 1) // Only the rows of the last transaction are still there.
             for (int row = 0; row < frontier - previous; ++row)
+            {
                 for (const auto &card : cardsProbe) out.logits[previous + row + 1].push_back(card.verifier_logits.at(row));
+                const auto &values = cardsProbe.front().logits_values;
+                const auto width = values.size() / cardsProbe.front().verifier_logits.size();
+                if (width) out.values[previous + row + 1] = {values.begin() + row * width, values.begin() + (row + 1) * width};
+            }
         previous = frontier;
         if (step.is_complete) break;
     }
@@ -324,12 +336,14 @@ struct ControlExchange
         const auto item = [](const Observation &o) { return nlohmann::json{{"tokens", o.tokens}, {"logits", o.logits}}; };
         auto states = nlohmann::json::array();
         for (const auto &[position, state] : control.state.states) states.push_back({position, state, control.state.logits.at(position)});
+        auto values = nlohmann::json::array();
+        for (const auto &[position, row] : control.state.values) values.push_back({position, row});
         auto law = nlohmann::json::array();
         for (const auto &place : control.law) law.push_back(std::vector<std::pair<std::int32_t, int>>(place.begin(), place.end()));
         std::ofstream out(file);
         out << nlohmann::json{{"identity", identity}, {"cold", item(control.cold)}, {"prefix", item(control.prefix)},
             {"partial", item(control.partial)}, {"prompt_ids", control.promptIds}, {"prefix_ids", control.prefixIds},
-            {"state_tokens", control.state.tokens}, {"states", std::move(states)},
+            {"state_tokens", control.state.tokens}, {"states", std::move(states)}, {"values", std::move(values)},
             {"publishes_stop", control.publishesStop}, {"law", std::move(law)}};
         if (!out.flush()) throw std::runtime_error("Cannot write the control to " + file.string());
     }
@@ -352,6 +366,7 @@ struct ControlExchange
         StateTrace state;
         json.at("state_tokens").get_to(state.tokens);
         for (const auto &entry : json.at("states")) state.states[entry.at(0).get<int>()] = entry.at(1), state.logits[entry.at(0).get<int>()] = entry.at(2);
+        for (const auto &entry : json.at("values")) state.values[entry.at(0).get<int>()] = entry.at(1).get<std::vector<float>>();
         TokenCounts law;
         for (int place = 0; place < kLawOutputs; ++place)
             for (const auto &entry : json.at("law").at(place)) law[place][entry.at(0).get<std::int32_t>()] = entry.at(1).get<int>();
@@ -613,6 +628,25 @@ void verifyPublicSpeculation(bool vision)
         if (ordinary == stateControl.states.end()) { ADD_FAILURE() << "ordinary decode never committed position " << position; continue; }
         EXPECT_EQ(state, ordinary->second) << "committed state differs from ordinary decode at position " << position;
         ++compared;
+    }
+    for (const auto &[position, row] : trace.values)
+    {
+        const auto ordinary = stateControl.values.find(position);
+        if (ordinary == stateControl.values.end() || ordinary->second.size() != row.size()) continue;
+        const auto &want = ordinary->second;
+        const double top = *std::ranges::max_element(want), topHere = *std::ranges::max_element(row);
+        double largest = 0., sum = 0., sumHere = 0., divergence = 0.;
+        std::size_t different = 0;
+        for (std::size_t n = 0; n < row.size(); ++n)
+        {
+            largest = std::max(largest, std::abs(double(row[n]) - want[n]));
+            different += row[n] != want[n];
+            sum += std::exp(want[n] - top), sumHere += std::exp(row[n] - topHere);
+        }
+        for (std::size_t n = 0; n < row.size(); ++n)
+            divergence += std::exp(want[n] - top) / sum * ((want[n] - top - std::log(sum)) - (row[n] - topHere - std::log(sumHere)));
+        std::cout << "RealDrafterLogits " << nlohmann::json{{"method", method}, {"position", position}, {"different", different}, {"of", row.size()}, {"largest", largest},
+            {"top", top}, {"kl", divergence}, {"same_winner", std::ranges::max_element(row) - row.begin() == std::ranges::max_element(want) - want.begin()}}.dump() << '\n';
     }
     // Every committed row of the verifier, over the whole vocabulary. Rejected rows follow another history.
     for (const auto &[position, logits] : trace.logits)

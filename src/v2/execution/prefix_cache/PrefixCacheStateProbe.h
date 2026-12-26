@@ -214,6 +214,8 @@ namespace llaminar2
          * The frontier comes from the device and is part of the result.
          */
         bool hash_model_auxiliary_state = false;
+        /// Beside these hashes, return the logits themselves, so that a difference can be measured.
+        bool capture_model_logits_values = false;
 
         /**
          * @brief Hash the one-row terminal logits and MTP hidden mailboxes.
@@ -411,6 +413,7 @@ namespace llaminar2
         uint64_t logits_hash = 0;
         /// The same range of every row of the last grouped verifier forward. Row i follows the i-th input of that forward; rows that it did not run are stale.
         std::vector<uint64_t> verifier_logits;
+        std::vector<float> logits_values; ///< The hashed rows one after another, only with capture_model_logits_values.
         bool operator==(const PrefixModelAuxiliaryProbe &) const = default;
     };
 

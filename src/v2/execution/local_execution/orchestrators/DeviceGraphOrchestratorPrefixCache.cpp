@@ -4138,6 +4138,11 @@ namespace llaminar2
             if (probe.endpoint_bytes) probe.endpoint_hash = hashByteBufferForPrefixProbe(payloads.back().data(), payloads.back().size());
             for (size_t row = 0; row < probe.verifier_logits.size(); ++row)
                 probe.verifier_logits[row] = hashByteBufferForPrefixProbe(logits.data() + row * logits_bytes, logits_bytes);
+            if (capture_policy.capture_model_logits_values)
+            {
+                probe.logits_values.resize(logits.size() / sizeof(float));
+                std::memcpy(probe.logits_values.data(), logits.data(), logits.size());
+            }
             if (probe.verifier_logits.empty() && !logits.empty()) probe.logits_hash = hashByteBufferForPrefixProbe(logits.data(), logits.size());
             snapshot.model_auxiliary.push_back(std::move(probe));
         }
