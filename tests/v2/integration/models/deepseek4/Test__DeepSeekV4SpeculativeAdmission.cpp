@@ -20,6 +20,7 @@
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -90,7 +91,10 @@ ClusterInventory recordedInventory(int ranks)
 }
 } // namespace
 
-/** @test Every member is charged for a whole drafter and whole vocabulary tables, and an expert-only rank for neither. */
+/**
+ * @test Every member is charged for a whole drafter and whole vocabulary tables, and an expert-only rank for neither. The prefix tier on a
+ * card is planned in blocks that contain the drafter's context: smaller blocks gave a plan that the runtime could exceed by rounding.
+ */
 TEST(DeepSeekV4SpeculativeAdmission, PublishedPairFitsBothTensorParallelPlacements)
 {
     const char *directory = std::getenv("LLAMINAR_DSV4_REAL_DRAFTER_DIRECTORY");
@@ -106,17 +110,19 @@ TEST(DeepSeekV4SpeculativeAdmission, PublishedPairFitsBothTensorParallelPlacemen
     for (const int ranks : {1, 2})
     {
         SCOPED_TRACE(ranks);
-        const auto admit = [&](bool speculative) {
+        const auto admit = [&](bool speculative, int prefixMiB = 0) {
             // Whole experts of the published checkpoints do not fit two cards beside a drafter, so one rank gets larger ones.
             auto inventory = recordedInventory(ranks);
             if (ranks == 1)
                 for (auto &gpu : inventory.ranks.front().gpus) gpu.memory_bytes = 200ull << 30, gpu.free_memory_bytes = 198ull << 30;
-            std::vector<std::string> arguments{"llaminar2", "--model", target, "--context-length", "4096", "--no-prefix-cache",
+            std::vector<std::string> arguments{"llaminar2", "--model", target, "--context-length", "4096",
                 "--tp-allreduce-precision", "fp32", "--moe-continuation-dense-policy", "tensor-parallel",
                 "--moe-residency-maintenance", "off", "--expert-tier", ranks == 1 ? gpus : gpus + ";max-experts-per-layer=64"};
             if (ranks == 2)
                 arguments.insert(arguments.end(), {"--moe-routed-expert-residency", "rebalanced", "--expert-tier",
                     "capacity=cpu:0,cpu:1;priority=10;scope=node_local;expert_compute=tensor-sharded"});
+            if (prefixMiB) arguments.insert(arguments.end(), {"--prefix-cache-storage", "tiered", "--prefix-cache-vram-budget-mb", std::to_string(prefixMiB)});
+            else arguments.push_back("--no-prefix-cache");
             if (speculative) arguments.insert(arguments.end(), {"--mtp", "--mtp-depth-policy", "fixed", "--mtp-draft-tokens", "3"});
             else arguments.push_back("--no-mtp");
             std::vector<char *> argv;
@@ -160,6 +166,23 @@ TEST(DeepSeekV4SpeculativeAdmission, PublishedPairFitsBothTensorParallelPlacemen
             EXPECT_GE(plan->bytes(additional), before->bytes(additional) + device.dspark_cuda->weights().retainedBytes());
         }
         EXPECT_EQ(drafters, 2);
+        if (ranks == 1)
+        {
+            const PhysicalMemoryAllocatorIdentity card{0, DeviceId::cuda(0)};
+            const auto tier = [&](const AdmittedOrchestrationCandidate &candidate) {
+                return candidate.physicalAdmission().plan().find(card)->bytes(PhysicalMemoryOwner::PrefixDeviceTier); };
+            // The first doubled budget that holds a block holds exactly one, so the tier shows the size of a block.
+            int budget = 1;
+            std::size_t block = 0;
+            while (!(block = tier(admit(false, budget))) && budget < 1024) budget *= 2;
+            ASSERT_GT(block, 0u);
+            const auto drafter = std::ranges::find_if(paired.devicePlans(), [](const auto &device) { return static_cast<bool>(device.dspark_cuda); });
+            const auto context = drafter->dspark_cuda->weights().manifest().contextLayout().endpoint(4096).totalBytes;
+            ASSERT_GT(context, 0u);
+            for (const int mebibytes : {4 * budget, 64 * budget})
+                EXPECT_EQ(tier(admit(true, mebibytes)), prefixCacheWholeBlockReservationBytes(static_cast<std::size_t>(mebibytes) << 20, block + context))
+                    << mebibytes << " MiB, block " << block << ", drafter context " << context;
+        }
         for (const auto &plan : paired.rankPlans())
         {
             EXPECT_EQ(static_cast<bool>(plan.speculation), plan.rank == 0);
