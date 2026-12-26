@@ -179,12 +179,24 @@ namespace llaminar2
         static void configureRequestedCPUThreads(const OrchestrationConfig &config);
 
         /**
-         * @brief Propagate an explicit `--threads <N>` override into a pre-MPI launch config.
+         * @brief Set the compute threads and the reserved cores of every rank in a pre-MPI launch config.
          * @param launch_config Launch configuration consumed by startup summary and `selfLaunchMPI`.
          * @param config Parsed CLI/YAML configuration (`n_threads > 0` overrides auto defaults).
+         *        Without a requested number a rank has at most one compute thread for each reserved core.
+         * @param topology CPU of the machine.
+         * @param allowed_cores_per_socket Result of allowedCoresPerSocket().
          */
-        static void applyRequestedOpenMPThreads(MPILaunchConfig &launch_config,
-                                                const OrchestrationConfig &config) noexcept;
+        static void applyRequestedOpenMPThreads(MPILaunchConfig &launch_config, const OrchestrationConfig &config,
+                                                const CPUTopology &topology, std::span<const int> allowed_cores_per_socket);
+
+        /**
+         * @brief Count the physical cores that MPI may give to ranks, for every socket that has one.
+         *
+         * The affinity mask of this process is not the limit: a program that uses OpenMP is bound to one core, and
+         * the servers that it starts inherit that mask.
+         * @param cores Observed cores of this machine or container.
+         */
+        static std::vector<int> allowedCoresPerSocket(std::span<const MPICorePlacement> cores);
 
         /** @brief Print the already initialized device inventory for diagnostics. */
         static void listDevices();

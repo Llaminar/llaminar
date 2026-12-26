@@ -38,6 +38,7 @@
 #include <filesystem>
 #include <stdexcept>
 #include <limits>
+#include <numeric>
 
 namespace llaminar2
 {
@@ -614,6 +615,33 @@ namespace llaminar2
         return config;
     }
 
+    std::optional<RankCoreReservation> MPIBootstrap::reserveRankCores(const MPILaunchConfig &config,
+        const CPUTopology &topology, std::span<const int> allowed_cores_per_socket, int wanted_cores)
+    {
+        if (!config.hostfile.empty() || config.numa_mapping || !config.bind_to_socket || !config.map_by_socket)
+            return std::nullopt;
+        std::vector<int> allowed;
+        for (const int cores : allowed_cores_per_socket)
+            if (cores > 0) allowed.push_back(cores);
+        if (allowed.empty() || wanted_cores <= 0)
+            return std::nullopt;
+        const int ranks = config.num_procs > 0 ? config.num_procs : std::max(1, topology.num_sockets);
+        const int sockets = static_cast<int>(allowed.size());
+        const int largest = *std::max_element(allowed.begin(), allowed.end());
+        if (ranks == 1)
+        {
+            // One rank may span sockets, but only if it wants more than one socket of the machine has.
+            const int available = wanted_cores > topology.cores_per_socket
+                ? std::accumulate(allowed.begin(), allowed.end(), 0) : largest;
+            const int cores = std::min(wanted_cores, available);
+            return RankCoreReservation{.cores = cores, .one_socket = cores <= largest};
+        }
+        // MPI deals the ranks to the sockets in turn, so the fullest socket holds the rounded-up number.
+        const int ranks_per_socket = (ranks + sockets - 1) / sockets;
+        const int share = std::max(1, *std::min_element(allowed.begin(), allowed.end()) / ranks_per_socket);
+        return RankCoreReservation{.cores = std::min(wanted_cores, share), .one_socket = true};
+    }
+
     // ========================================================================
     // MPI Run Command Building
     // ========================================================================
@@ -682,14 +710,16 @@ namespace llaminar2
             (num_procs > 1 && topology.physical_cores > 0)
                 ? std::max(1, topology.physical_cores / num_procs)
                 : pe_threads;
-        const int mapped_pe_threads = std::min(pe_threads, max_pe_per_rank);
+        const int mapped_pe_threads = config.reservation ? config.reservation->cores
+                                                         : std::min(pe_threads, max_pe_per_rank);
         const bool use_pe_mapping =
             config.hostfile.empty() &&
             config.bind_to_socket &&
             config.map_by_socket &&
             mapped_pe_threads > 1;
-        const bool pe_fits_socket =
-            mapped_pe_threads <= std::max(1, topology.cores_per_socket);
+        const bool pe_fits_socket = config.reservation
+            ? config.reservation->one_socket
+            : mapped_pe_threads <= std::max(1, topology.cores_per_socket);
 
         // Process binding. OpenMPI requires bind-to core when a mapping
         // requests multiple processing elements per rank; bind-to socket with

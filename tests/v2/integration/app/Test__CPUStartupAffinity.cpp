@@ -20,6 +20,7 @@
 #include "utils/MPISessionOwner.h"
 #include "app/MPIBootstrapPhase.h"
 #include "config/OrchestrationConfigParser.h"
+#include "utils/NUMATopology.h"
 #include "utils/ScopedOpenMPPartitionAffinity.h"
 
 #include <mpi.h>
@@ -245,7 +246,7 @@ namespace
      * @brief Run the real parser/bootstrap and check the resulting MPI worker team.
      * @param argc Argument count passed through MPI bootstrap unchanged.
      * @param argv Arguments naming one device and one MPI rank.
-     * @return Zero only for one worker per physical core on the selected node.
+     * @return Zero only for one worker per allowed physical core on the selected node.
      */
     int probe(int argc, char **argv)
     {
@@ -261,11 +262,11 @@ namespace
         int world_size = 0;
         MPI_Comm_size(MPI_COMM_WORLD, &world_size);
         const auto &address = *config.device_for_this_rank;
-        const auto topology = MPIBootstrap::detectCPUTopology();
-        const auto physical_cpus = MPIBootstrapPhase::parseCpuList(
-            MPIBootstrap::getPhysicalCpuSetForNumaNode(address.numa_node));
+        // A container can allow fewer cores than the machine has.
+        const auto cores = NUMATopology::observeMPICorePlacement();
         const int expected_threads = address.hasValidNuma()
-            ? static_cast<int>(physical_cpus.size()) : topology.cores_per_socket;
+            ? static_cast<int>(std::ranges::count(cores, address.numa_node, &MPICorePlacement::os_numa_node))
+            : std::ranges::max(MPIBootstrapPhase::allowedCoresPerSocket(cores));
         std::string details;
         const bool affinity_ok = MPIBootstrapPhase::verifyStartupThreadAffinity(
             address.numa_node, true, details);

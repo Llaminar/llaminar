@@ -30,6 +30,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <sched.h>
 #include <unistd.h>
 #include <optional>
 #include <thread>
@@ -40,6 +41,8 @@
 #include <string>
 #include <vector>
 #include <array>
+#include <numeric>
+#include <span>
 #include "utils/NUMATopology.h"
 #include <type_traits>
 #include <thread>
@@ -1318,6 +1321,8 @@ TEST(Test__MPIBootstrap, ExplicitThreadsFlagUpdatesBootstrapSummaryAndLaunchComm
     topology.numa_nodes = 2;
     topology.hyperthreading = true;
 
+    const std::array both_sockets{28, 28}; // Every core is allowed.
+
     MPIEnvironmentInfo env{};
     env.is_mpi_process = false;
 
@@ -1329,7 +1334,7 @@ TEST(Test__MPIBootstrap, ExplicitThreadsFlagUpdatesBootstrapSummaryAndLaunchComm
         MPILaunchConfig launch = MPIBootstrap::getDefaultConfig(topology);
         launch.num_procs = 2;
         launch.omp_threads_per_rank = topology.cores_per_socket;
-        MPIBootstrapPhase::applyRequestedOpenMPThreads(launch, cfg);
+        MPIBootstrapPhase::applyRequestedOpenMPThreads(launch, cfg, topology, both_sockets);
 
         EXPECT_EQ(launch.omp_threads_per_rank, requested_threads);
 
@@ -1352,7 +1357,7 @@ TEST(Test__MPIBootstrap, ExplicitThreadsFlagUpdatesBootstrapSummaryAndLaunchComm
         MPILaunchConfig launch = MPIBootstrap::getDefaultConfig(topology);
         launch.num_procs = 2;
         launch.omp_threads_per_rank = topology.cores_per_socket;
-        MPIBootstrapPhase::applyRequestedOpenMPThreads(launch, smt_cfg);
+        MPIBootstrapPhase::applyRequestedOpenMPThreads(launch, smt_cfg, topology, both_sockets);
         EXPECT_EQ(launch.omp_threads_per_rank, 56);
 
         ::testing::internal::CaptureStdout();
@@ -1371,7 +1376,109 @@ TEST(Test__MPIBootstrap, ExplicitThreadsFlagUpdatesBootstrapSummaryAndLaunchComm
         MPILaunchConfig launch = MPIBootstrap::getDefaultConfig(topology);
         launch.num_procs = 2;
         launch.omp_threads_per_rank = topology.cores_per_socket;
-        MPIBootstrapPhase::applyRequestedOpenMPThreads(launch, auto_cfg);
+        MPIBootstrapPhase::applyRequestedOpenMPThreads(launch, auto_cfg, topology, both_sockets);
         EXPECT_EQ(launch.omp_threads_per_rank, 28);
     }
+}
+
+namespace
+{
+    /** @return The mapping that a CPU launch asks MPI for. @param threads Value of --threads, or -1 without it. */
+    std::string rankMapping(int ranks, int threads, std::span<const int> allowed, llaminar2::CPUTopology topology,
+        int default_threads)
+    {
+        using namespace llaminar2;
+        auto config = OrchestrationConfig::defaults();
+        config.n_threads = threads;
+        auto launch = MPIBootstrap::getDefaultConfig(topology);
+        launch.num_procs = ranks;
+        launch.omp_threads_per_rank = default_threads;
+        MPIBootstrapPhase::applyRequestedOpenMPThreads(launch, config, topology, allowed);
+        const auto command = buildCommand(launch, topology);
+        const auto at = std::find(command.begin(), command.end(), "--map-by");
+        return at == command.end() || at + 1 == command.end() ? "" : *(at + 1);
+    }
+
+    /** @return A machine with simultaneous multithreading. */
+    llaminar2::CPUTopology smtMachine(int sockets, int cores_per_socket)
+    {
+        llaminar2::CPUTopology topology{};
+        topology.num_sockets = topology.numa_nodes = sockets;
+        topology.cores_per_socket = cores_per_socket;
+        topology.physical_cores = sockets * cores_per_socket;
+        topology.logical_cores = 2 * topology.physical_cores;
+        topology.threads_per_core = 2;
+        topology.hyperthreading = true;
+        return topology;
+    }
+}
+
+/** @test A container that allows 6 of 8 cores starts: no launch asks for more than those. */
+TEST(Test__MPIBootstrap, ReservationStaysWithinTheAllowedCores)
+{
+    const auto machine = smtMachine(1, 8);
+    const std::array six{6};
+    EXPECT_EQ(rankMapping(1, -1, six, machine, 8), "socket:PE=6");
+    EXPECT_EQ(rankMapping(1, 6, six, machine, 8), "socket:PE=6");
+    EXPECT_EQ(rankMapping(1, 12, six, machine, 8), "socket:PE=6") << "more threads than allowed cores";
+    // A rank over two sockets, each with 10 of 28 cores allowed, does not fit in one of them.
+    const std::array ten{10, 10};
+    EXPECT_EQ(rankMapping(1, -1, ten, smtMachine(2, 28), 56), "slot:PE=20");
+    EXPECT_EQ(rankMapping(1, -1, ten, smtMachine(2, 28), 28), "socket:PE=10");
+}
+
+/** @test Ranks on one socket get separate cores, also if the machine or the container has fewer than they want. */
+TEST(Test__MPIBootstrap, RanksOfOneSocketShareItsAllowedCores)
+{
+    const std::array eight{8}, six{6};
+    const std::array uneven{8, 6};
+    EXPECT_EQ(rankMapping(2, -1, eight, smtMachine(1, 8), 8), "socket:PE=4");
+    EXPECT_EQ(rankMapping(2, -1, six, smtMachine(1, 8), 8), "socket:PE=3");
+    EXPECT_EQ(rankMapping(4, -1, uneven, smtMachine(2, 8), 8), "socket:PE=3") << "two ranks on the socket with 6 cores";
+    EXPECT_EQ(rankMapping(3, -1, uneven, smtMachine(2, 8), 8), "socket:PE=3") << "one socket holds two of three ranks";
+    // SMT: more threads than cores keep the cap of physical cores.
+    EXPECT_EQ(rankMapping(2, 16, eight, smtMachine(1, 8), 8), "socket:PE=4");
+}
+
+/** @test Without --threads no core gets two compute threads. A requested number stays as it is. */
+TEST(Test__MPIBootstrap, ComputeThreadsFitTheReservedCores)
+{
+    using namespace llaminar2;
+    const auto threads = [](int ranks, int requested, std::span<const int> allowed, const CPUTopology &topology) {
+        auto config = OrchestrationConfig::defaults();
+        config.n_threads = requested;
+        auto launch = MPIBootstrap::getDefaultConfig(topology);
+        launch.num_procs = ranks;
+        launch.omp_threads_per_rank = topology.cores_per_socket;
+        MPIBootstrapPhase::applyRequestedOpenMPThreads(launch, config, topology, allowed);
+        return launch.omp_threads_per_rank;
+    };
+    const auto machine = smtMachine(1, 8);
+    const std::array six{6}, eight{8};
+    EXPECT_EQ(threads(1, -1, eight, machine), 8);
+    EXPECT_EQ(threads(1, -1, six, machine), 6) << "a container allows 6 of 8 cores";
+    EXPECT_EQ(threads(2, -1, eight, machine), 4) << "two ranks share the socket";
+    EXPECT_EQ(threads(1, 8, six, machine), 8);
+    EXPECT_EQ(threads(1, 4, six, machine), 4);
+}
+
+/** @test A server that a bound OpenMP program starts inherits a mask of one core. It must still use all that MPI has. */
+TEST(Test__MPIBootstrap, AllowedCoresDoNotDependOnTheInheritedMask)
+{
+    using namespace llaminar2;
+    const auto observe = [] { return MPIBootstrapPhase::allowedCoresPerSocket(NUMATopology::observeMPICorePlacement()); };
+    const auto allowed = observe();
+    ASSERT_FALSE(allowed.empty());
+    const int total = std::accumulate(allowed.begin(), allowed.end(), 0);
+    EXPECT_GE(total, 1);
+    EXPECT_LE(total, static_cast<int>(sysconf(_SC_NPROCESSORS_ONLN)));
+    std::vector<int> bound;
+    std::thread([&] {
+        cpu_set_t one;
+        CPU_ZERO(&one);
+        CPU_SET(sched_getcpu(), &one);
+        ASSERT_EQ(sched_setaffinity(0, sizeof(one), &one), 0);
+        bound = observe();
+    }).join();
+    EXPECT_EQ(bound, allowed);
 }

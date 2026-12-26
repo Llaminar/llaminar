@@ -21,6 +21,7 @@
 #include "utils/Logger.h"
 #include "utils/DebugEnv.h"
 #include "utils/NUMATopology.h"
+#include "utils/NodeTopology.h"
 #include "utils/ScopedOpenMPPartitionAffinity.h"
 #include <omp.h>
 #include <sched.h>
@@ -534,13 +535,29 @@ namespace llaminar2
         omp_set_dynamic(0);
     }
 
-    void MPIBootstrapPhase::applyRequestedOpenMPThreads(MPILaunchConfig &launch_config,
-                                                        const OrchestrationConfig &config) noexcept
+    void MPIBootstrapPhase::applyRequestedOpenMPThreads(MPILaunchConfig &launch_config, const OrchestrationConfig &config,
+                                                        const CPUTopology &topology, std::span<const int> allowed_cores_per_socket)
     {
         if (config.n_threads > 0)
         {
             launch_config.omp_threads_per_rank = config.n_threads;
         }
+        const int wanted_cores = launch_config.omp_threads_per_rank > 0 ? launch_config.omp_threads_per_rank
+                                                                        : std::max(1, topology.cores_per_socket);
+        launch_config.reservation = MPIBootstrap::reserveRankCores(launch_config, topology, allowed_cores_per_socket, wanted_cores);
+        // Compute threads spin while they wait. More of them than cores would take the cores from each other.
+        if (config.n_threads <= 0 && launch_config.reservation)
+            launch_config.omp_threads_per_rank = std::min(wanted_cores, launch_config.reservation->cores);
+    }
+
+    std::vector<int> MPIBootstrapPhase::allowedCoresPerSocket(std::span<const MPICorePlacement> cores)
+    {
+        std::map<int, int> sockets;
+        for (const auto &core : cores)
+            if (!core.os_cpu_ids.empty()) ++sockets[NodeTopology::parseSocketId(core.os_cpu_ids.front())];
+        std::vector<int> result;
+        for (const auto &[socket, count] : sockets) result.push_back(count);
+        return result;
     }
 
     void MPIBootstrapPhase::configureClusterRankThreads(const OrchestrationConfig &config,
@@ -828,7 +845,9 @@ namespace llaminar2
 
         // Apply explicit --threads override so both the startup banner and
         // child OMP_NUM_THREADS reflect the requested thread budget accurately.
-        applyRequestedOpenMPThreads(launch_config, config);
+        const auto *observed = dm.hardware();
+        applyRequestedOpenMPThreads(launch_config, config, cpu_topology,
+            observed ? allowedCoresPerSocket(observed->mpi_core_placement) : std::vector<int>{});
 
         // Handle dry-run
         if (config.mpi_dry_run)

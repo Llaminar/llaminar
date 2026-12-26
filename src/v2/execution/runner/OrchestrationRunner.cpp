@@ -62,6 +62,7 @@
 #include "execution/moe/MoERoutedExpertStartupSeeding.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
 #include "models/deepseek4/DeepSeekV4SpeculativeAdmission.h"
+#include <omp.h>
 #include <iostream>
 #include <chrono>
 #include <filesystem>
@@ -3641,16 +3642,8 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
 
         // Phase 1: Cluster topology
         data.cluster = &cluster_inventory_;
-        if (config_.n_threads > 0)
-            data.threads_per_rank = config_.n_threads;
-        else
-        {
-            // cpu_cores is per-socket (this rank's local cores) — use directly as threads/rank
-            if (!cluster_inventory_.ranks.empty())
-            {
-                data.threads_per_rank = cluster_inventory_.ranks[0].cpu_cores;
-            }
-        }
+        // The real team of this rank. A container can allow fewer threads than the socket has cores.
+        data.threads_per_rank = omp_get_max_threads();
         data.bind_policy = "socket";
 
         // Phase 2: Inference configuration
