@@ -717,10 +717,7 @@ namespace
             const shared_fp8::DecodeWave wave{h.output, a.sharedFP8.gate.codes, a.sharedFP8.gate.scales, a.sharedFP8.down.codes, a.sharedFP8.down.scales,
                                               memory.hiddenCodes, memory.hiddenFactors,
                                               a.sharedFloating.gateScratch, a.sharedFloating.upScratch, a.sharedFloating.output, a.sharedFloating.operandLimit};
-            if (G != Schedule::kGrid || h.hc != 4 || h.hidden != 4096 || h.head || !h.gain || a.mix.kind != native_projection::DecodeKind::F32 ||
-                a.mix.reduction != 16384 || a.mix.columns != 24 || a.routes.selection.experts != int(kExperts) || a.routes.selection.topK != int(kRoutes) ||
-                a.experts.routed.intermediate != 1024 || a.experts.width != 4096 || !a.sharedFloating.output || a.experts.shared.output ||
-                (reinterpret_cast<std::uintptr_t>(a.routerGate) & 15u)) cuda_detail::invalidDeviceState();
+            flow::require([&] { return admitsPostAttentionArguments(a, G); });
             const unsigned tag = flow::launchTag(memory.signals);
             const flow::Phase phase{memory.signals, tag};
             if (!t)

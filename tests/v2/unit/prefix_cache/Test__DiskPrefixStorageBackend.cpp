@@ -3069,9 +3069,11 @@ TEST(Test__DiskPrefixStorageBackend, DeepSeekV4IndexerProductionCaptureSeparates
             // Only pointer identity is read: no device work or host mirror.
             std::int32_t count = 0, position = 0;
             const auto rows = DeviceRowRange::deviceCounted(1, &count);
-            const Grid grid(DeviceId::cuda(0), rows, &position, true, Grid::WoCut::ProjectionNode, family);
-            // Bit 11: this roster selects keys. An exhaustive one can hold the same number of handles.
-            constexpr auto published = 0x4453503454500d01ull;
+            const auto cut = fp8 ? Grid::WoCut::JoinedNativeGrouped : Grid::WoCut::JoinedOriginal;
+            const Grid grid(DeviceId::cuda(0), rows, &position, true, cut, family,
+                fp8 ? deepseek4::IndexQueryImage::SwizzledE4M3 : deepseek4::IndexQueryImage::FloatHeads);
+            // Bit 11: this roster selects keys. Bits [8,11): two grids. Bits [3,8): the cut. Bits [0,3): the role.
+            const auto published = 0x4453503454500a01ull | (static_cast<std::uint64_t>(cut) << 3u);
             const auto actual = grid.captureSignature(Grid::Role::Attention);
             if ((actual != published) != fp8) std::exit(6);
             if ((grid.captureSignature(Grid::Role::Ingress) != (published & ~1ull)) != fp8) std::exit(7);

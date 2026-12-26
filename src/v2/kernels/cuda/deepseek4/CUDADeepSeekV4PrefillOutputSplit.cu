@@ -8,6 +8,7 @@
  * the explicit participant sum/HC remains outside this stage. No runtime
  * state changes the registered kernel or the bound split bank.
  */
+#include "kernels/cuda/ops/CUDAInlineBankSum.cuh"
 #include "CUDADeepSeekV4CountedPreAttention.h"
 #include "CUDADeepSeekV4PrefillOutputSplit.h"
 #include "CUDADeepSeekV4RawRingPack.cuh"
@@ -24,17 +25,6 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
-
-#define DSV4_BACKEND_NAMESPACE cuda_detail
-#define DSV4_SHFL_XOR(v, s) __shfl_xor_sync(0xffffffffu, v, s)
-namespace llaminar2::deepseek4::cuda_detail
-{
-#include "kernels/deepseek4/DeepSeekV4SparseAttentionDevice.inc"
-#include "CUDADeepSeekV4TransposedSparse.inc"
-}
-#undef DSV4_SHFL_XOR
-#undef DSV4_BACKEND_NAMESPACE
-#include "CUDADeepSeekV4FusedWo.inc"
 
 namespace llaminar2::deepseek4::cuda::split_output
 {
@@ -105,7 +95,8 @@ void check(cudaError_t status,const char *op)
 }
 } // namespace
 
-Descriptors bindFusedDescriptors(const Arguments &a, const std::uint16_t *stripeActivation)
+Descriptors bindFusedDescriptors(const Arguments &a, const std::uint16_t *stripeActivation,
+    const std::uint16_t *decodedKeys, unsigned records)
 {
     if (isGraphCaptureActive()) throw std::logic_error("DeepSeek-V4 split output cannot encode a TMA map during capture");
     void *entry=nullptr;
@@ -156,12 +147,13 @@ Descriptors bindFusedDescriptors(const Arguments &a, const std::uint16_t *stripe
     };
     Descriptors result{};
     bind(result.stripe,a.stripe,stripeActivation); bind(result.full,a.full,a.planes);
+    if (decodedKeys) set(result.decodedKeys,decodedKeys,512u,records,M);
     return result;
 }
 
 Descriptors bindDescriptors(const Arguments &a)
 {
-    return bindFusedDescriptors(a,a.planes);
+    return bindFusedDescriptors(a,a.planes,nullptr,0u);
 }
 
 const void *prepareEntry()

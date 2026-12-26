@@ -272,6 +272,7 @@ struct IndexerTopKArgs
     float *scores = nullptr;                 ///< [scoreRows, poolRows] scratch; keeps every visible score of the last pass.
     std::int32_t *selected = nullptr;        ///< Compact send and local suffix for striped CSA.
     unsigned stripeDegree = 0, stripeRank = 0; ///< Joined peer exchange only; local selection owns every row.
+    unsigned tailTile = 0;                   ///< Select only for the chunk's last rows from a multiple of this; 0 = every row.
 };
 
 /** @brief Threads per GPU indexer-score CTA; each thread scores one pool block per sweep. */
@@ -444,6 +445,7 @@ struct SparseAttentionArgs
     ImageSentinelIds imageIds;
     unsigned stripeDegree = 0;
     const std::int32_t *rankMajor = nullptr;
+    unsigned tailTile = 0;                   ///< Joined prefill: attend only for the last rows from a multiple of this; 0 = every row.
 };
 
 /**

@@ -454,6 +454,8 @@ ALLOWANCES: tuple[Allowance, ...] = (
         ("src/v2/collective/backends/ROCmPeerPushResources.cpp", "ROCmPeerPushResources::publish", "raw_stream", 1),
         ("src/v2/collective/backends/ROCmPeerPushResources.cpp", "ROCmPeerPushResources::~ROCmPeerPushResources", "raw_stream", 1),
         ("src/v2/collective/backends/CUDAPeerPushResources.cpp", "CUDAPeerPushResources::publish", "raw_stream", 1),
+        # A participant tells its peer the address of its receive bank once, while the graph is bound and never during a capture.
+        ("src/v2/collective/backends/CUDAPeerPushResources.cpp", "CUDAPeerPushResources::acceptBank", "raw_stream", 1),
         ("src/v2/collective/backends/CUDAPeerPushResources.cpp", "CUDAPeerPushResources::~CUDAPeerPushResources", "raw_stream", 1),
         # Untimed planning observations retain their terminal host destinations,
         # including on failure from any one of the evidence plane copies.

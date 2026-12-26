@@ -71,6 +71,8 @@ const std::vector<DeepSeekV4BufferDeclaration> declarations{
     {BufferId::DSV4_IDX_RING_KV, {"dsv4_idx_ring_kv", {"dsv4_idx_state_elements"}, "fp32", BufferSemantic::InOut}},
     {BufferId::DSV4_IDX_RING_SCORE, {"dsv4_idx_ring_score", {"dsv4_idx_state_elements"}, "fp32", BufferSemantic::InOut}},
     {BufferId::DSV4_IDX_POOL, {"dsv4_idx_pool", {"dsv4_idx_pool_words"}, "int32", BufferSemantic::InOut}},
+    // Live rows behind the last attention of a prefill whose head reads one row, and that row's token.
+    {BufferId::DSV4_TERMINAL_ROW, {"dsv4_terminal_row", {"dsv4_terminal_row_words"}, "int32", BufferSemantic::Scratch}},
     // Vision: request image rows (four learned sentinels at their type index,
     // then encoded IMAGE rows) and the per-position bank row (-1 = token
     // embedding). Uploaded at request admission; one element for text models.
@@ -143,6 +145,7 @@ std::vector<std::pair<std::string, std::size_t>> deepSeekV4Formulas(const DeepSe
         {"dsv4_idx_pool_words", std::max<std::size_t>(1,
             product(product(g.csa_layers, per_seq), product(csa_pool, idx_words)))},
         {"dsv4_image_bank_rows", std::max<std::size_t>(1, g.image_bank_rows)},
+        {"dsv4_terminal_row_words", 2},
         {"dsv4_image_map_rows", g.image_bank_rows ? product(per_seq, context) : std::size_t{1}},
     };
 }

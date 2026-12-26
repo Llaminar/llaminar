@@ -501,6 +501,30 @@ class TestGPUBlockingSyncPolicy(unittest.TestCase):
                          "reinterpret_cast<std::uintptr_t>(stream)<=2", "backend!=destination.backend_", "std::terminate()"):
             self.assertIn(required, compact)
 
+    def test_peer_bank_address_wait_is_exact_and_never_part_of_a_capture(self) -> None:
+        """One cold wait per new receive bank; an unchanged address returns before it."""
+        allowance, = (entry for entry in ALLOWANCES if entry.caller == "CUDAPeerPushResources::acceptBank")
+        self.assertEqual((allowance.kind, allowance.count), ("raw_stream", 1))
+        fixture = dataclasses.replace(allowance, path="src/v2/example.cpp")
+        for caller, count, accepted in (("acceptBank", 1, True), ("acceptBank", 2, False),
+                                        ("binding", 1, False), ("execute", 1, False)):
+            with self.subTest(caller=caller, count=count):
+                temporary, root = self.make_repo(f"void CUDAPeerPushResources::{caller}() {{" +
+                    "cudaStreamSynchronize(stream);" * count + "}")
+                with temporary:
+                    self.assertEqual(not validate(root, (fixture,)), accepted)
+        root = pathlib.Path(__file__).resolve().parents[4]
+        source = strip_comments_and_literals((root / allowance.path).read_text(encoding="utf-8"))
+        body, = ("".join(source[first + 1:last].split()) for first, last, name in function_intervals(source)
+                 if name == allowance.caller)
+        steps = [body.index(step) for step in ("if(peer_bank_==bank)return;", "requireColdOwner(device_,stream_);",
+                                               "cudaStreamSynchronize", "peer_bank_=bank;")]
+        self.assertEqual(steps, sorted(steps))
+        guard, = ("".join(source[first + 1:last].split()) for first, last, name in function_intervals(source)
+                  if name.endswith("requireColdOwner"))
+        self.assertIn("cudaStreamIsCapturing", guard)
+        self.assertIn("if(status!=cudaStreamCaptureStatusNone)throw", guard)
+
     def test_workspace_metadata_setup_event_cannot_escape_into_execution(self) -> None:
         """Each overload retires one immutable setup copy outside capture."""
         allowance, = (entry for entry in ALLOWANCES

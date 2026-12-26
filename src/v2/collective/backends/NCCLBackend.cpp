@@ -2209,6 +2209,17 @@ namespace llaminar2
 #endif
     }
 
+    bool NCCLBackend::announcePeerBank(int device_idx, std::uint16_t *bank)
+    {
+#ifdef HAVE_NCCL
+        return supportsPeerPushRowShardedSingleDeviceOnStream() && coordinator_->announcePeerBank(device_idx, bank);
+#else
+        (void)device_idx;
+        (void)bank;
+        return false;
+#endif
+    }
+
     bool NCCLBackend::peerPushReduceScatterRowsSingleDeviceOnStream(
         const float *send_buf, float *recv_buf, const std::int32_t *live_rows,
         std::size_t rows, std::size_t columns, bool via_fp16,

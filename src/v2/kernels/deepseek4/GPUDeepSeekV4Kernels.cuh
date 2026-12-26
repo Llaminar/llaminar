@@ -248,13 +248,8 @@ inline std::size_t indexerScoreSharedBytes(int heads, int headDim)
            rows * static_cast<std::size_t>(headDim / kFP4BlockSize) * sizeof(int);
 }
 
-enum class IndexerBlockPublication { ExponentBasis, Binary32Scale };
-
-/** @brief Stage exact FP4 query integers and the caller's typed block metadata.
- * The owning CTA publishes all requested rows with its own barrier. Counted
- * prefill calculates the positive scale once, rather than reconstructing it
- * in every key/head dot; legacy entries keep the original exponent words. */
-template<IndexerBlockPublication Publication = IndexerBlockPublication::ExponentBasis>
+/** @brief Stage exact FP4 query integers and the basis exponent of every block.
+ * The owning CTA publishes all requested rows with its own barrier. */
 __device__ __forceinline__ void stageIndexerIntegerQuery(const float *query, int heads,
     int dim, int blocks, int paddedHeads, int stride, std::int8_t *integers, int *basis)
 {
@@ -270,18 +265,7 @@ __device__ __forceinline__ void stageIndexerIntegerQuery(const float *query, int
         int integer = 0;
         if (!qat::indexerQueryInteger(v, b, integer)) invalidDeviceState();
         integers[h * stride + blk * kFP4BlockSize + lane] = static_cast<std::int8_t>(integer);
-        if (lane == 0)
-        {
-            if constexpr (Publication == IndexerBlockPublication::Binary32Scale)
-            {
-                // S*2^(b-151) is exact for every admitted S. The smallest
-                // factor (b=17) is 2^-134, itself exactly representable as
-                // a binary32 subnormal; the dot uses non-FTZ mul.rn.
-                const int exponent = b - 151;
-                basis[hb] = exponent >= -126 ? (exponent + 127) << 23 : 1 << (exponent + 149);
-            }
-            else basis[hb] = b;
-        }
+        if (lane == 0) basis[hb] = b;
     }
 }
 

@@ -16,14 +16,14 @@ namespace llaminar2::deepseek4
     enum class IndexQueryImage : std::uint8_t { FloatHeads, SwizzledE4M3 };
 
     /** @brief Main query image: the transposed WGMMA reader consumes 32 compact
-     * BF16 heads, each at the original 512-float pitch. Other geometries and
-     * the independent window reader consume the original float heads. */
+     * BF16 heads, each at the original 512-float pitch. Other geometries
+     * consume the original float heads. */
     enum class SparseQueryImage : std::uint8_t { FloatHeads, TransposedBF16 };
 
-    [[nodiscard]] constexpr SparseQueryImage sparseQueryImage(bool grouped, bool compressedFused,
+    [[nodiscard]] constexpr SparseQueryImage sparseQueryImage(bool grouped, bool fused,
         int heads, int width, int rotary) noexcept
     {
-        return grouped && compressedFused && heads == 32 && width == 512 && rotary == 64
+        return grouped && fused && heads == 32 && width == 512 && rotary == 64
             ? SparseQueryImage::TransposedBF16 : SparseQueryImage::FloatHeads;
     }
 

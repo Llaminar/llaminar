@@ -9,6 +9,7 @@
 #include "kernels/cuda/ops/CUDAPeerPushPrefixInline.cuh"
 #include "kernels/deepseek4/DeepSeekV4StripedPass.h"
 #include "CUDADeepSeekV4IndexerFP8Group.cuh"
+#include "CUDADeepSeekV4SelectorKeyImage.cuh"
 #include "kernels/common/CountedIndexerPass.h"
 #include "kernels/common/OrderedVisibleTileWork.h"
 
@@ -19,16 +20,18 @@ namespace
     namespace wire = ::llaminar2::cuda::peer_push_row_sharded;
 
     /** @brief The original Wo reader consumes local IDs. Only the transposed
-     * split reader can own a rank-major image and an exchange binding. */
-    template<class Exchange = std::nullptr_t>
+     * split reader can own a rank-major image and an exchange binding.
+     * @param keys Bank of the contiguous key image, for the owner whose ingress bound one. */
+    template<class Exchange = std::nullptr_t, class Keys = std::nullptr_t>
     __device__ __forceinline__ void scorePasses(const IndexerTopKArgs &args, unsigned char *aligned,
-        unsigned char *storage, const Exchange &exchange = nullptr)
+        unsigned char *storage, const Exchange &exchange = nullptr, const Keys &keys = nullptr)
     {
-        using Bank = indexer_fp8::GroupStorage<2>;
+        constexpr bool imaged = !std::is_same_v<Keys, std::nullptr_t>;
+        using Bank = std::conditional_t<imaged, indexer_fp8::KeyImageStorage, indexer_fp8::GroupStorage<2>>;
         static_assert(sizeof(Bank) <= kDynamicBytes);
         constexpr bool local = std::is_same_v<Exchange, std::nullptr_t>;
         const auto rows = static_cast<unsigned>(cuda_detail::liveRows(args.extent));
-        if (!rows || args.positions[0] < 0 || args.topK != 512 || args.ratio != 4 || (local && args.stripeDegree))
+        if (!rows || args.positions[0] < 0 || args.topK != 512 || args.ratio != 4 || ((local || args.tailTile) && args.stripeDegree))
             cuda_detail::invalidDeviceState();
         const unsigned start = args.positions[0];
         const auto pass = CountedIndexerPass::forChunk(start, rows, 4, args.topK, args.poolRows, args.scoreRows);
@@ -39,14 +42,25 @@ namespace
         const unsigned total = striped ? stripe.local : rows;
         const unsigned batch = striped ? stripedBatch(stripe, pass.rows) : pass.rows;
         if (striped && total && (!pass.pitch || !batch || batch > pass.rows)) cuda_detail::invalidDeviceState();
-        for (unsigned base = 0; base < total;)
+        if constexpr (imaged)
+        {
+            const unsigned visible = min((start + rows) / 4u, static_cast<unsigned>(args.poolRows));
+            if (visible > keys.capacity) cuda_detail::invalidDeviceState();
+            if (pass.pitch) indexer_fp8::publishKeyImage(args, visible, keys); // no pitch: every key is selected, none is scored
+            grid.sync();
+        }
+        for (unsigned base = prefillTailFirst(rows, args.tailTile); base < total;)
         {
             const unsigned count = min(batch, total - base);
             const auto span = OrderedVisibleTileSpan::atOrAfter(start + (striped ? stripe.query(base) : base), count, ShortlistStripe::threshold);
             if (span.rows && pass.pitch)
             {
-                indexer_fp8::scoreRowGroups(args, start, base, span.skipped, span.rows, pass.pitch,
-                    *reinterpret_cast<Bank *>(aligned), stripe);
+                if constexpr (imaged)
+                    indexer_fp8::scoreRowGroupsImage(args, start, base, span.skipped, span.rows, pass.pitch,
+                        *reinterpret_cast<Bank *>(aligned), stripe, keys);
+                else
+                    indexer_fp8::scoreRowGroups(args, start, base, span.skipped, span.rows, pass.pitch,
+                        *reinterpret_cast<Bank *>(aligned), stripe);
                 grid.sync();
             }
             auto &radix = counted_indexer::radixBank(storage);

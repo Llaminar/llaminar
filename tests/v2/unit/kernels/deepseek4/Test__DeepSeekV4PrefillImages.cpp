@@ -480,7 +480,7 @@ TEST(DeepSeekV4PrefillImages, PeerStripeCaptureEnvelope)
 
 #ifdef HAVE_CUDA
 /** @test The terminal K16 reader preserves the original two query ABIs and
- * cannot collide with either transposed pre-sum or the separate projection. */
+ * cannot collide with either transposed pre-sum. */
 TEST(DeepSeekV4PrefillImages, DecodedCSAFrontier)
 {
     using Grid = cuda::DenseTPPrefillGridControl;
@@ -492,18 +492,15 @@ TEST(DeepSeekV4PrefillImages, DecodedCSAFrontier)
     constexpr auto family = CountedRoutedArithmetic::GroupedBF16;
     constexpr auto image = IndexQueryImage::SwizzledE4M3;
     const Grid terminal(device, rows, positions.data(), true, Cut::JoinedDecoded, family, image);
-    EXPECT_TRUE(terminal.joinsIngress());
     EXPECT_EQ(terminal.joinedIngress(), cuda::pre_attention::Ingress::GroupedTerminal);
-    EXPECT_TRUE(terminal.fusesProjection());
     EXPECT_FALSE(terminal.exchangesShortlist());
     EXPECT_EQ(terminal.sparseImage(), SparseQueryImage::FloatHeads);
     EXPECT_EQ(terminal.queryImage(), image);
-    for (auto cut : {Cut::ProjectionNode, Cut::JoinedIndexed, Cut::JoinedStriped})
+    for (auto cut : {Cut::JoinedIndexed, Cut::JoinedStriped})
     {
         const Grid other(device, rows, positions.data(), true, cut, family, image);
-        EXPECT_EQ(other.fusesProjection(), cut != Cut::ProjectionNode);
         EXPECT_EQ(other.exchangesShortlist(), cut == Cut::JoinedStriped);
-        EXPECT_EQ(other.sparseImage(), cut == Cut::ProjectionNode ? SparseQueryImage::FloatHeads : SparseQueryImage::TransposedBF16);
+        EXPECT_EQ(other.sparseImage(), SparseQueryImage::TransposedBF16);
         for (auto role : {Grid::Role::Ingress, Grid::Role::Attention, Grid::Role::Post})
             EXPECT_NE(terminal.captureSignature(role), other.captureSignature(role));
     }
@@ -534,7 +531,6 @@ TEST(DeepSeekV4PrefillImages, GroupedSumFrontiers)
         EXPECT_EQ(middle.joinedIngress(), Contract::GroupedInterior);
         for (const auto *grid : {&end, &middle})
         {
-            EXPECT_TRUE(grid->fusesProjection());
             EXPECT_FALSE(grid->exchangesShortlist());
             EXPECT_EQ(grid->sparseImage(), SparseQueryImage::FloatHeads);
             EXPECT_EQ(grid->queryImage(), image);
@@ -542,6 +538,16 @@ TEST(DeepSeekV4PrefillImages, GroupedSumFrontiers)
         for (auto role : {Grid::Role::Ingress, Grid::Role::Attention, Grid::Role::Post})
             EXPECT_NE(end.captureSignature(role), middle.captureSignature(role));
     }
+    const Grid window(device, rows, positions.data(), false, Cut::JoinedWindow, grouped), transposed(device, rows, positions.data(), false,
+        Cut::JoinedTransposedWindow, grouped);
+    EXPECT_EQ(transposed.joinedIngress(), Contract::GroupedInterior);
+    EXPECT_EQ(transposed.sparseImage(), SparseQueryImage::TransposedBF16);
+    for (auto role : {Grid::Role::Ingress, Grid::Role::Attention, Grid::Role::Post})
+        EXPECT_NE(window.captureSignature(role), transposed.captureSignature(role));
+    for (auto cut : {Cut::JoinedTransposedWindow, Cut::JoinedTransposed}) // Readers without a shortlist.
+        EXPECT_THROW(Grid(device, rows, positions.data(), true, cut, grouped, IndexQueryImage::SwizzledE4M3), std::invalid_argument);
+    EXPECT_THROW(Grid(device, rows, positions.data(), false, Cut::JoinedTransposedWindow, CountedRoutedArithmetic::ExactQ8),
+        std::invalid_argument);
     EXPECT_THROW(Grid(device, rows, positions.data(), true, Cut::JoinedTerminalWindow, grouped,
         IndexQueryImage::SwizzledE4M3), std::invalid_argument);
     EXPECT_THROW(Grid(device, rows, positions.data(), true, Cut::JoinedInteriorDecoded, grouped), std::invalid_argument);
@@ -575,7 +581,6 @@ TEST(DeepSeekV4PrefillImages, JoinedIndexedCohortContract)
         Grid grid(DeviceId::cuda(0), DeviceRowRange::deviceCounted(capacity, &count), positions.data(), true,
             cohort.cut(), CountedRoutedArithmetic::GroupedBF16, IndexQueryImage::SwizzledE4M3);
         EXPECT_EQ(grid.joinedIngress(), cuda::pre_attention::Ingress::GroupedInterior);
-        EXPECT_TRUE(grid.fusesProjection());
         EXPECT_EQ(grid.exchangesShortlist(), exchange);
     }
 }
@@ -594,8 +599,6 @@ TEST(DeepSeekV4PrefillImages, ExactPreSumRoster)
     const Grid window(device, rows, positions.data(), false, Cut::JoinedExactWindow, exact);
     const Grid hca(device, rows, positions.data(), false, Cut::JoinedExactDecoded, exact);
     const Grid csa(device, rows, positions.data(), true, Cut::JoinedExactDecoded, exact);
-    const Grid separate(device, rows, positions.data(), true, Cut::FusedSparse, exact);
-    EXPECT_FALSE(separate.joinedIngress());
     const Grid portable(device, rows, positions.data(), false, Cut::JoinedOriginal, exact);
     const Grid portableCSA(device, rows, positions.data(), true, Cut::JoinedOriginal, exact);
     const Grid general(device, rows, positions.data(), false, Cut::JoinedHopperGeneral, exact);
@@ -605,7 +608,6 @@ TEST(DeepSeekV4PrefillImages, ExactPreSumRoster)
     {
         const Grid variable(device, rows, positions.data(), selected, Cut::JoinedHopperVariable, exact);
         EXPECT_EQ(variable.joinedIngress(), Ingress::HopperVariable);
-        EXPECT_TRUE(variable.fusesProjection());
         EXPECT_FALSE(variable.usesOriginalWo());
         EXPECT_FALSE(variable.exchangesShortlist());
         EXPECT_EQ(variable.sparseImage(), SparseQueryImage::FloatHeads);
@@ -617,7 +619,6 @@ TEST(DeepSeekV4PrefillImages, ExactPreSumRoster)
         for (const auto *grid : {&hot, &mixed})
         {
             EXPECT_TRUE(grid->usesOriginalWo());
-            EXPECT_TRUE(grid->fusesProjection());
             EXPECT_FALSE(grid->exchangesShortlist());
             EXPECT_EQ(grid->queryImage(), IndexQueryImage::FloatHeads);
             EXPECT_EQ(grid->sparseImage(), SparseQueryImage::FloatHeads);
@@ -641,7 +642,6 @@ TEST(DeepSeekV4PrefillImages, ExactPreSumRoster)
         const Grid native(device, rows, positions.data(), selected, Cut::JoinedNativeGrouped, grouped, image);
         EXPECT_EQ(native.joinedIngress(), Ingress::HopperNativeGrouped);
         EXPECT_TRUE(native.usesOriginalWo());
-        EXPECT_TRUE(native.fusesProjection());
         EXPECT_FALSE(native.exchangesShortlist());
         EXPECT_EQ(native.queryImage(), image);
         EXPECT_EQ(native.sparseImage(), SparseQueryImage::FloatHeads);
@@ -664,7 +664,6 @@ TEST(DeepSeekV4PrefillImages, ExactPreSumRoster)
     {
         EXPECT_EQ(grid->joinedIngress(), cuda::pre_attention::Ingress::HopperGeneral);
         EXPECT_FALSE(grid->usesOriginalWo());
-        EXPECT_TRUE(grid->fusesProjection());
         EXPECT_FALSE(grid->exchangesShortlist());
         EXPECT_EQ(grid->queryImage(), IndexQueryImage::FloatHeads);
         EXPECT_EQ(grid->sparseImage(), SparseQueryImage::FloatHeads);
@@ -677,7 +676,6 @@ TEST(DeepSeekV4PrefillImages, ExactPreSumRoster)
     {
         EXPECT_EQ(grid->joinedIngress(), cuda::pre_attention::Ingress::Original);
         EXPECT_TRUE(grid->usesOriginalWo());
-        EXPECT_TRUE(grid->fusesProjection());
         EXPECT_FALSE(grid->exchangesShortlist());
         EXPECT_EQ(grid->queryImage(), IndexQueryImage::FloatHeads);
         EXPECT_EQ(grid->sparseImage(), SparseQueryImage::FloatHeads);
@@ -689,7 +687,6 @@ TEST(DeepSeekV4PrefillImages, ExactPreSumRoster)
     for (const auto *grid : {&window, &hca, &csa})
     {
         EXPECT_EQ(grid->joinedIngress(), cuda::pre_attention::Ingress::Exact);
-        EXPECT_TRUE(grid->fusesProjection());
         EXPECT_FALSE(grid->exchangesShortlist());
         EXPECT_EQ(grid->sparseImage(), SparseQueryImage::FloatHeads);
         EXPECT_EQ(grid->queryImage(), IndexQueryImage::FloatHeads);
@@ -699,7 +696,6 @@ TEST(DeepSeekV4PrefillImages, ExactPreSumRoster)
     {
         EXPECT_NE(window.captureSignature(role), hca.captureSignature(role));
         EXPECT_NE(hca.captureSignature(role), csa.captureSignature(role));
-        EXPECT_NE(csa.captureSignature(role), separate.captureSignature(role));
         EXPECT_NE(portable.captureSignature(role), portableCSA.captureSignature(role));
         EXPECT_NE(portable.captureSignature(role), window.captureSignature(role));
         EXPECT_NE(portableCSA.captureSignature(role), csa.captureSignature(role));

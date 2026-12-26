@@ -113,7 +113,6 @@ if (portable)
         joined.bind(before,stream_,generation);
         joined.bind(whole,stream_,generation);
         joined.bind(after,stream_,generation);
-        EXPECT_THROW(joined.bind(projectionOnly,stream_,generation),std::invalid_argument);
         llaminar2::CUDAGraphCapture oracle(stream_,ordinal), candidate(stream_,ordinal);
         ASSERT_TRUE(oracle.beginCapture());
         before.record(stream_,generation);

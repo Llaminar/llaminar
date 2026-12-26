@@ -109,12 +109,12 @@ TEST_F(DeepSeekV4CUDAKernels, GeneralPreSumReplay)
         ASSERT_EQ(joined.decodeMode(), backend::NativeAttentionDecodeMode::GeneralDirect);
         auto first = backend::DecodeIngressProgram::prepare(device, in, 17u, reserve);
         auto middle = backend::NativeAttentionProgram::prepare(device, sparse, 17u, reserve);
-        auto last = backend::DecodeOutputProgram::preparePartial(device, out, 17u, reserve);
+        const SeparateDecodeOutput last(device, out, 17u, reserve);
         llaminar2::CUDAGraphCapture candidate(stream_, ordinal), reference(stream_, ordinal);
         ASSERT_TRUE(reference.beginCapture());
         first.record(stream_, 17u);
         middle.record(stream_, 17u);
-        last.record(stream_, 17u);
+        last.record(*gpu_, stream_, 17u);
         ASSERT_TRUE(reference.endCapture() && reference.instantiate());
         ASSERT_TRUE(candidate.beginCapture());
         joined.record(stream_, 17u);

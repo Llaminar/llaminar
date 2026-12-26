@@ -24,6 +24,20 @@ namespace llaminar2::deepseek4
 #endif
     constexpr unsigned ingressPad(unsigned x, unsigned tile) { return ingressUnits(x, tile) * tile; }
 
+    /** @return Keys of the selector image: every admitted pool row, in whole 64-key tiles. */
+    constexpr unsigned selectorKeyCapacity(int poolRows)
+    {
+        if (poolRows <= 0 || poolRows > std::numeric_limits<int>::max() - 63)
+            throw std::invalid_argument("DeepSeek-V4 selector key image requires a positive pool extent");
+        return ingressPad(static_cast<unsigned>(poolRows), 64u);
+    }
+
+    /** @return Bytes of the selector image: 128 code bytes and one FP32 scale per key. */
+    constexpr std::size_t selectorKeyImageBytes(int poolRows)
+    {
+        return std::size_t{selectorKeyCapacity(poolRows)} * (128u + sizeof(float));
+    }
+
     /** @brief The three phases reuse one RN-BF16 activation plane; rounded HC B is disjoint during the trunk phase. */
     struct PrefillIngressSplitLayout
     {
@@ -55,7 +69,7 @@ namespace llaminar2::deepseek4
      * PMA-owned split bank and reject any geometry that cannot fit. */
     struct PrefillIngressK32Overlay
     {
-        std::size_t codesOffset, scaleOffset, codeElements;
+        std::size_t codesOffset, scaleOffset;
     };
 
     /** @brief Pack HC only when the wide BF16 trunk/mixer are not live.
@@ -72,7 +86,7 @@ namespace llaminar2::deepseek4
         const auto aperture = layout.activationWords * sizeof(std::uint16_t);
         if (scaleOffset > aperture || codes / 32u * sizeof(float) > aperture - scaleOffset)
             throw std::invalid_argument("DeepSeek-V4 packed HC K32 overlay does not fit the admitted activation bank");
-        return {0u, static_cast<std::size_t>(scaleOffset), static_cast<std::size_t>(codes)};
+        return {0u, static_cast<std::size_t>(scaleOffset)};
     }
 
     inline PrefillIngressK32Overlay prefillIngressK32Overlay(const PrefillIngressSplitLayout &layout,
@@ -88,6 +102,6 @@ namespace llaminar2::deepseek4
         if (codes > std::numeric_limits<int>::max() || scaleOffset > layout.bytes() ||
             codes / 32u * sizeof(float) > layout.bytes() - scaleOffset)
             throw std::invalid_argument("DeepSeek-V4 packed Q K32 overlay does not fit the admitted BF16 split bank");
-        return {static_cast<std::size_t>(codeOffset), static_cast<std::size_t>(scaleOffset), static_cast<std::size_t>(codes)};
+        return {static_cast<std::size_t>(codeOffset), static_cast<std::size_t>(scaleOffset)};
     }
 }

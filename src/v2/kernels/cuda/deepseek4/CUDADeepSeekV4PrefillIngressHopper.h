@@ -27,12 +27,13 @@ namespace llaminar2::deepseek4::cuda::ingress
             bool mapped = false;
         } normalized[7], query[2];
         CUtensorMap pairedQuery[2]{}; ///< N128 weight panel shared by two adjacent row tiles.
-        CUtensorMap trunk{}; ///< BF16 trunk rows at their FP32 row pitch, the mixer's A operand.
         // E4M3 twins of the query wave. queryCodes reads the leading code bytes of the bottleneck rows in
         // the activation bank (row pitch 2 * reduction bytes, exponents at byte `reduction`); query8 the prefill side
         // copies of the weights with one biased exponent byte per 128 x 128 block.
         CUtensorMap queryCodes{};
         struct Weight8 { CUtensorMap map{}; const std::uint8_t *exponents = nullptr; } query8[2];
+        /** @brief Contiguous selector keys of the scoring phase in this bank: 128 code bytes per key, then one FP32 scale per key. */
+        struct SelectorKeys { CUtensorMap map{}; std::uint8_t *codes = nullptr; unsigned capacity = 0; } selector;
     };
 
     /** @brief The cold member borrows IQ tables from the primary CUDA image. */
@@ -73,9 +74,5 @@ namespace llaminar2::deepseek4::cuda::ingress
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
     /** @brief Bind original immutable operands and the retained PMA plane storage before native capture. */
     HopperIngressMaps bindHopperIngressMaps(const PrefillIngressArgs &a, std::span<std::uint16_t> bank, const QueryFP8Owners &owners);
-    /** @brief The sm_90a handle; common native admission opts it into the exact dynamic shared envelope. */
-    const void *hopperIngressEntry(const PrefillIngressArgs &args);
-    /** @brief Internal host handle from the separately linked sm_90a general image. */
-    const void *hopperIngressGeneralEntry();
 #endif
 }

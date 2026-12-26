@@ -25,6 +25,42 @@
 #include "CUDADeepSeekV4FlowResidual.cuh"
 #include "CUDADeepSeekV4PreSumDevice.cuh"
 
+// Contracts of a launch. The host proves them for the very arguments that it records, and one block of the grid tests them once more.
+namespace llaminar2::deepseek4::cuda::pre_attention_flow
+{
+    /** @return Whether the operands have the shapes and edges that the program computes. */
+    template <bool Selected>
+    __host__ __device__ __forceinline__ bool admitsOperands(const DecodeIngressArgs &before, const ResidentSparseDecode &a, const DecodeOutputArgs &after)
+    {
+        const auto &read = before.read;
+        const auto &sparse = a.attention;
+        return !(read.hc != 4 || read.hidden != 4096 || read.head || read.mixed || !read.gain ||
+            before.mix.projections[0].kind != ingress_projection::DecodeKind::F32 || before.queryFinish.heads != sparse.heads ||
+            before.queryFinish.headDim != 512 || before.queryFinish.data != sparse.query || !sparse.partial || sparse.format.headDim != 512 ||
+            sparse.format.ropeDim != 64 || sparse.rope.ropeDim != 64 || sparse.heads != after.a.groups * 8 ||
+            a.groups != (unsigned(sparse.heads) + 15u) / 16u || sparse.window != 128 ||
+            ((reinterpret_cast<std::uintptr_t>(sparse.rawRing) | reinterpret_cast<std::uintptr_t>(sparse.pool)) & 3u) ||
+            (reinterpret_cast<std::uintptr_t>(after.a.output) & 7u) ||
+            (Selected ? (sparse.access != CompressedAccess::Selected || sparse.ratio != 4 || sparse.topK != 512)
+                      : !(sparse.access == CompressedAccess::None || (sparse.access == CompressedAccess::All && sparse.ratio == 128))));
+    }
+    /** @return Whether the shortlist has the shape that the program scores. */
+    __host__ __device__ __forceinline__ bool admitsShortlist(const ResidentSparseDecode &a)
+    {
+        const auto &i = a.shortlist.indexer;
+        return !(a.admittedContext <= 0 || i.heads != 64 || i.format.headDim != 128 || !i.format.fp8() || i.topK != 512 ||
+                a.shortlist.work.interval != 4u);
+    }
+    /** @return Whether the projections have the widths of the schedule @p roles, and every job a block. */
+    template <bool Selected>
+    __host__ __device__ __forceinline__ bool admitsSchedule(const DecodeIngressArgs &args, const DecodeOutputArgs &after, const decode_flow::PreAttentionSchedule &roles, unsigned queryHeads)
+    {
+        return !(args.normalized.projections[0].columns != 1024 || args.normalized.projections[1].columns != 512 ||
+            args.bottleneck.projections[0].columns != 16384 || (Selected && (args.indexFinish.heads != 64 || args.bottleneck.projections[1].columns != 8192)) ||
+            !roles.admits(queryHeads) || after.a.groups != int(decode_flow::PreAttentionSchedule::kGroups) || after.columns != 4096);
+    }
+}
+
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900 // The attention leaves exist in this device pass only.
 namespace llaminar2::deepseek4::cuda::pre_attention_flow
 {
@@ -33,7 +69,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
     enum Event : unsigned
     {
         Hidden, QueryA, RawState, IndexWeights, IndexState, States, IndexCommit, IndexQuery, IndexHeads, Scores, QueryB, Heads, Fold,
-        RawReady, Picking, EntryReady, Logits, Values, Merged, LowRank, EventCount
+        RawReady, Picking, EntryReady, Logits, Values, Merged, LowRank, Streams, EventCount
     };
     static_assert(EventCount <= flow::Signals::kEvents);
     using Schedule = decode_flow::PreAttentionSchedule;
@@ -675,9 +711,10 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
      * @brief Softmax and value products of one wave on staged keys: the second half of pvStrip().
      * One thread owns one tile of one head and evaluates its sixteen weights, so the maximum and the sum need no shuffles and all
      * tiles run side by side. The additions of a tile keep the 8, 4, 2, 1 tree, the running denominator its order over the tiles.
+     * @param whole False for a rehearsal of the softmax alone, on whatever the bank holds. It leaves the staged keys and all results as they are.
      */
     __device__ __forceinline__ void multiplyValues(const SparseAttentionArgs &a, const AttentionPlan &p, unsigned task, int base, ValueBank &s,
-                                                   const sparse::QKWave &wave, float &m, float &l, float (&o)[4], const Results &result)
+                                                   const sparse::QKWave &wave, float &m, float &l, float (&o)[4], const Results &result, bool whole = true)
     {
         const int slice = task & 7, group = (task / 8) % p.strip.groups, chunk = task / (8 * p.strip.groups);
         const int first = chunk * p.strip.per + base, count = min(10, min(p.strip.per - base, p.strip.tiles - first)), width = p.width(base);
@@ -689,6 +726,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
             m = liveHead ? (chunk == 0 ? a.sinks[group * 16 + i] : -FLT_MAX) : 0.f;
             l = chunk == 0 ? 1.f : 0.f;
         }
+        if (whole)
         {
             float x[10];
 #pragma unroll
@@ -771,6 +809,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
             s.carry[1][head] = denominator;
         }
         __syncthreads();
+        if (!whole) return;
         m = s.carry[0][i];
         l = s.carry[1][i];
         const int g = lane / 4, t = lane % 4;
@@ -915,12 +954,10 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
         const unsigned G = gridDim.x;
         unsigned b = decode_flow::logicalBlock(blockIdx.x, G);
         // Constants of this program, so that most of its schedule is known to the compiler.
-        constexpr unsigned indexHeads = Selected ? 64u : 0u, queryRank = 1024u;
+        constexpr unsigned indexHeads = Selected ? 64u : 0u;
         const unsigned queryHeads = unsigned(a.heads);
         Schedule roles = Schedule::of(G, indexHeads);
-        if (args.normalized.projections[0].columns != int(queryRank) || args.normalized.projections[1].columns != 512 ||
-            args.bottleneck.projections[0].columns != 16384 || (Selected && (args.indexFinish.heads != int(indexHeads) || args.bottleneck.projections[1].columns != 8192)) ||
-            !roles.admits(queryHeads) || after.a.groups != int(Schedule::kGroups) || after.columns != 4096) cuda_detail::invalidDeviceState();
+        flow::require([&] { return admitsSchedule<Selected>(args, after, roles, queryHeads); });
         const auto &state = args.compressedAttention;
         const auto &indexer = sparseArgs.shortlist.indexer;
         const auto positionNow = [&] { return unsigned(*args.queryFinish.positions); };
@@ -938,6 +975,9 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
         // The compiler turns comparisons round as it likes, but not a flag that it cannot see through: its branch is laid out in front of the other.
         // With a shortlist the critical sections do not fit anyway, and the flag would cost registers.
         const auto inFront = [](bool critical) { return Selected ? critical : flow::again(unsigned(critical)) != 0u; };
+        // The holders of the query panels need their weights only after query A. They ask for them when the residual streams have arrived, so the few
+        // requests that the whole chain waits for do not compete with theirs. The panels of query A and of the raw row are part of that chain.
+        if (b >= roles.early + Schedule::kRowBlocks) phase.await(Streams, residual::kWorkers);
         // For if/else the assembler lays out the else branch first, and sections in a row stay in their order. So what the grid waits for comes first,
         // and the output blocks, which are idle until the heads are merged, do the rest behind it.
         if (b >= roles.early && b < roles.early + Schedule::kRowBlocks)
@@ -977,8 +1017,8 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
             {
                 auto &bank = *reinterpret_cast<residual::Scratch *>(storage);
                 const auto *weights = static_cast<const float *>(args.mix.projections[0].floatingWeights);
-                if (args.priorFFN.write.output) residual::update(args.priorFFN.write, weights, b, bank, residual::arrivingFFN(args.priorFFN));
-                else residual::loadStreams(args.read.trunk, weights, b, bank);
+                if (args.priorFFN.write.output) residual::update(args.priorFFN.write, weights, b, bank, residual::arrivingFFN(args.priorFFN), [&] { phase.hint(Streams); });
+                else residual::loadStreams(args.read.trunk, weights, b, bank, [&] { phase.hint(Streams); });
                 residual::mix(memory.residual, tag, b, bank);
                 residual::collapse(args.read, memory.residual, tag, b, bank);
                 phase.arrive(Hidden);
@@ -1073,6 +1113,9 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
         const unsigned halves = 2u * queryHeads;
         // Work of single output blocks beside the critical path.
         constexpr unsigned stateBlocks = Selected ? Schedule::kRowBlocks : Schedule::kStateBlocks;
+        // Without a shortlist, only the last step of an interval needs its state at once. In all others the last key block stores it after the attention:
+        // it merges no heads (see PreAttentionSchedule::admits()), while an output block would come late to its share of the low-rank row.
+        const auto storesLater = [&](unsigned position) { return !Selected && !completes(position); };
         const auto doBeside = [&](unsigned job) {
             __syncthreads();
             position = positionNow();
@@ -1097,7 +1140,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
             }
             else if (job == Beside::State)
             {
-                if (Selected || state.pool.pool)
+                if (Selected || (state.pool.pool && !storesLater(position)))
                 {
                     const bool complete = completes(position);
                     phase.await(States, stateBlocks);
@@ -1166,7 +1209,8 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
         if (inFront(b < roles.attention))
         {
             const unsigned keyBlocks = roles.keyBlocks();
-            const AttentionPlan plan(a, int(!Selected && b < roles.early ? position : positionNow()), sparseArgs.groups); // With a shortlist there is time to load it again.
+            const AttentionPlan plan(a, int(positionNow()), sparseArgs.groups); // Loaded again: kept from the start, it would occupy a register in every section above.
+            __builtin_assume(plan.strip.per > 0); // There is at least the row of this step.
             if ((Selected && (plan.position >= sparseArgs.admittedContext || plan.waves() != 1)) || plan.strip.pv > kValueBlocks) cuda_detail::invalidDeviceState();
             const auto waves = [&] { return Selected ? 1 : plan.waves(); };
             // Almost every row was written by an earlier step. Three kinds are new: the raw row of this position, the shortlist, and now and then a
@@ -1201,14 +1245,18 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
                         int *const slots = reinterpret_cast<int *>(storage + decode_flow::kSharedBytes) - 16;
                         static_assert(sizeof(bank) + 64 <= decode_flow::kSharedBytes);
                         // A tile with selected rows waits for the shortlist. The leader has no time left to rehearse.
+                        // Without a shortlist the rows are there long before the heads: load them once, then rehearse only the product.
 #pragma unroll 1
-                        for (unsigned take = Selected && b && !ready && tile * 16 + 15 >= plan.strip.raw ? 0u : 1u; take < 2u; ++take)
+                        for (unsigned take = (Selected ? b && !ready && tile * 16 + 15 >= plan.strip.raw : !ready) ? 0u : 1u; take < 2u; ++take)
                         {
                             const bool live = flow::again(take) != 0u;
-                            if (live) awaitRows(tile * 16, 16);
-                            fetchSlots<Selected>(a, plan.strip, plan.position, tile * 16, 16, memory.shortlist, tag, slots, live);
-                            stageKeyRows(a, slots[flow::again(threadIdx.x) & 15u], bank.keys[threadIdx.x >> 5]);
-                            __syncthreads();
+                            if (Selected || !live || ready)
+                            {
+                                if (!Selected || live) awaitRows(tile * 16, 16);
+                                fetchSlots<Selected>(a, plan.strip, plan.position, tile * 16, 16, memory.shortlist, tag, slots, !Selected || live);
+                                stageKeyRows(a, slots[flow::again(threadIdx.x) & 15u], bank.keys[threadIdx.x >> 5]);
+                                __syncthreads();
+                            }
                             if (live && !ready)
                             {
                                 phase.await(Heads, queryHeads);
@@ -1231,6 +1279,15 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
                     mergeHalf(a, AttentionPlan::count(a, int(flow::again(unsigned(plan.position)))), b, rotation); // Not kept during the key products.
                     phase.arrive(Merged);
                 }
+                else if (!Selected && b + 1u == keyBlocks && state.pool.pool)
+                {
+                    const unsigned at = positionNow();
+                    if (storesLater(at))
+                    {
+                        phase.await(States, stateBlocks);
+                        cuda_detail::writeCompressorCurrentCarry(intervalPool(state), state.stateKV, state.stateScore, int(at));
+                    }
+                }
             }
             else
             {
@@ -1239,19 +1296,25 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
                 const unsigned task = b - keyBlocks;
                 float m = 0.f, l = 0.f, o[4] = {};
                 unsigned expected = 0;
-                bool rehearsal = Selected && flow::again(1u) != 0u; // The whole program, before the shortlist exists.
+                // The first pass runs early and its results go nowhere: afterwards the code is in the caches. With a shortlist it is the whole program
+                // on old rows. Without one the rows of this step are loaded once, and only the softmax runs twice: its cold code
+                // took longer than its arithmetic, and rehearsing the products as well would end long after the scores have arrived.
+                bool rehearsal = flow::again(1u) != 0u;
 #pragma unroll 1
                 for (int w = 0; w < waves();)
                 {
-                    if (!w && !rehearsal) awaitRows(0, plan.strip.live); // Every value block reads one slice of all rows of its partition.
-                    if (task < plan.strip.pv) stageValues<Selected>(a, plan, task, 10 * w, memory.shortlist, tag, bank, !rehearsal);
+                    if (Selected || rehearsal || w)
+                    {
+                        if (!w && !(Selected && rehearsal)) awaitRows(0, plan.strip.live); // Every value block reads one slice of all rows of its partition.
+                        if (task < plan.strip.pv) stageValues<Selected>(a, plan, task, 10 * w, memory.shortlist, tag, bank, !(Selected && rehearsal));
+                    }
                     if (!rehearsal)
                     {
                         expected += plan.tasks(10 * w);
                         phase.await(Logits, expected);
                     }
                     else __syncthreads();
-                    if (task < plan.strip.pv) multiplyValues(a, plan, task, 10 * w, bank, wave, m, l, o, Results{memory.discarded, !rehearsal});
+                    if (task < plan.strip.pv) multiplyValues(a, plan, task, 10 * w, bank, wave, m, l, o, Results{memory.discarded, !rehearsal}, Selected || !rehearsal);
                     if (rehearsal)
                     {
                         __syncthreads();

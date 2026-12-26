@@ -1211,13 +1211,65 @@ if(HAVE_CUDA)
     # Compare device bytes using the production CUDA arithmetic mode, not host libm.
     set_source_files_properties(integration/kernels/deepseek4/DeepSeekV4HCSerialOracle.cu
         integration/kernels/deepseek4/DeepSeekV4HCMixerReplay.cu
+        integration/kernels/deepseek4/DeepSeekV4HashRouterReplay.cu
+        integration/kernels/deepseek4/DeepSeekV4HCWriteMixReplay.cu
+        integration/kernels/deepseek4/DeepSeekV4InlineBankSumReplay.cu
+        integration/kernels/deepseek4/DeepSeekV4PreHCWriteMixReplay.cu
+        integration/kernels/deepseek4/DeepSeekV4PrefillRowFinishReplay.cu
+        integration/kernels/deepseek4/DeepSeekV4SelectorKeyImageReplay.cu
         PROPERTIES COMPILE_OPTIONS "--use_fast_math;--ftz=true;--prec-div=false;--prec-sqrt=false")
     target_link_libraries(v2_test_deepseek4_cuda_kernels PRIVATE llaminar2_core GTest::gtest_main CUDA::cudart)
+    if(TARGET cuda_deepseek4_hopper_output)
+        # The joint HC pass issues sm_90a instructions: build its replay like the production member it observes.
+        add_library(v2_test_deepseek4_hopper_replay OBJECT
+            integration/kernels/deepseek4/DeepSeekV4HashRouterReplay.cu
+            integration/kernels/deepseek4/DeepSeekV4HCWriteMixReplay.cu
+            integration/kernels/deepseek4/DeepSeekV4InlineBankSumReplay.cu
+            integration/kernels/deepseek4/DeepSeekV4PreHCWriteMixReplay.cu
+            integration/kernels/deepseek4/DeepSeekV4PrefillRowFinishReplay.cu
+            integration/kernels/deepseek4/DeepSeekV4SelectorKeyImageReplay.cu
+            integration/kernels/deepseek4/DeepSeekV4StandaloneFusedWoReplay.cu
+            integration/kernels/deepseek4/DeepSeekV4StandaloneIngressReplay.cu)
+        set_target_properties(v2_test_deepseek4_hopper_replay PROPERTIES
+            CUDA_SEPARABLE_COMPILATION OFF CUDA_RESOLVE_DEVICE_SYMBOLS OFF
+            CUDA_ARCHITECTURES "90a-real"
+            CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON CUDA_EXTENSIONS ON
+            POSITION_INDEPENDENT_CODE ON)
+        target_include_directories(v2_test_deepseek4_hopper_replay PRIVATE
+            $<TARGET_PROPERTY:cuda_deepseek4_hopper_output,INCLUDE_DIRECTORIES>)
+        target_compile_options(v2_test_deepseek4_hopper_replay PRIVATE
+            "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>")
+        target_compile_definitions(v2_test_deepseek4_hopper_replay PRIVATE LLAMINAR_CUDA_DSV4_HOPPER_SPLIT=1)
+        # The reader with its fused Wo exists only with the decoded KV bank, whose macro selects its arithmetic.
+        set_source_files_properties(integration/kernels/deepseek4/DeepSeekV4StandaloneFusedWoReplay.cu
+            PROPERTIES COMPILE_DEFINITIONS "LLAMINAR_CUDA_DSV4_DECODED_SPARSE_RN_BF16=1")
+        target_link_libraries(v2_test_deepseek4_hopper_replay PRIVATE CUDA::cudart)
+        target_sources(v2_test_deepseek4_cuda_kernels PRIVATE $<TARGET_OBJECTS:v2_test_deepseek4_hopper_replay>)
+        # The general ingress calls the resident leaves: close its device link at 90a, like the production member.
+        add_library(v2_test_deepseek4_hopper_ingress_general STATIC
+            integration/kernels/deepseek4/DeepSeekV4StandaloneIngressGeneralReplay.cu)
+        foreach(shard RANGE 0 7)
+            target_sources(v2_test_deepseek4_hopper_ingress_general PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/../../src/v2/kernels/cuda/gemm/CUDANativeQuantisedResidentLeaf${shard}.cu)
+        endforeach()
+        set_target_properties(v2_test_deepseek4_hopper_ingress_general PROPERTIES
+            CUDA_SEPARABLE_COMPILATION ON CUDA_RESOLVE_DEVICE_SYMBOLS ON
+            CUDA_ARCHITECTURES "90a-real"
+            CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON CUDA_EXTENSIONS ON
+            POSITION_INDEPENDENT_CODE ON)
+        target_include_directories(v2_test_deepseek4_hopper_ingress_general PRIVATE
+            $<TARGET_PROPERTY:cuda_deepseek4_hopper_ingress_general,INCLUDE_DIRECTORIES>)
+        target_compile_options(v2_test_deepseek4_hopper_ingress_general PRIVATE
+            "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>")
+        target_compile_definitions(v2_test_deepseek4_hopper_ingress_general PRIVATE LLAMINAR_CUDA_DSV4_HOPPER_SPLIT=1)
+        target_link_libraries(v2_test_deepseek4_hopper_ingress_general PRIVATE CUDA::cudart)
+        target_link_libraries(v2_test_deepseek4_cuda_kernels PRIVATE v2_test_deepseek4_hopper_ingress_general)
+    endif()
     target_compile_definitions(v2_test_deepseek4_cuda_kernels PRIVATE
         LLAMINAR_HEADMIX_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/integration/kernels/deepseek4/data")
     add_v2_test(V2_Integration_CUDA_DeepSeekV4CompactKV
         COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
-            --gtest_filter=-DeepSeekV4CUDAKernels.HeadIngressReplay:DeepSeekV4CUDAKernels.PostAttentionFlowReplay:DeepSeekV4CUDAKernels.PostAttentionFlowEqualsPhases:DeepSeekV4CUDAKernels.PostAttentionRowsFlowEqualsOneRow:DeepSeekV4CUDAKernels.PreAttentionFlowReplay:DeepSeekV4CUDAKernels.PreAttentionRowsFlowEqualsSerialRows:DeepSeekV4CUDAKernels.MappedVerifierPostReplay:DeepSeekV4CUDAKernels.CountedExactWindowReplay:DeepSeekV4CUDAKernels.CountedExactHCAReplay:DeepSeekV4CUDAKernels.CountedExactCSAReplay:DeepSeekV4CUDAKernels.CountedGeneralWindowReplay:DeepSeekV4CUDAKernels.CountedGeneralHCAReplay:DeepSeekV4CUDAKernels.CountedGeneralCSAReplay:DeepSeekV4CUDAKernels.CountedNativeWoWindowReplay:DeepSeekV4CUDAKernels.CountedNativeWoHCAReplay:DeepSeekV4CUDAKernels.CountedNativeWoCSAReplay:DeepSeekV4CUDAKernels.CountedGroupedWoWindowReplay:DeepSeekV4CUDAKernels.CountedGroupedWoHCAReplay:DeepSeekV4CUDAKernels.CountedGroupedWoCSAReplay:DeepSeekV4CUDAKernels.CountedVariableWindowReplay:DeepSeekV4CUDAKernels.CountedVariableHCAReplay:DeepSeekV4CUDAKernels.CountedVariableCSAReplay:DeepSeekV4CUDAKernels.CountedTerminalWindowReplay:DeepSeekV4CUDAKernels.CountedTerminalHCAReplay:DeepSeekV4CUDAKernels.CountedInteriorHCAReplay:DeepSeekV4CUDAKernels.CountedInteriorCSAReplay:DeepSeekV4CUDAKernels.CountedTapedHCAReplay:DeepSeekV4CUDAKernels.CountedTapedCSAReplay:DeepSeekV4CUDAKernels.CountedDecodedCSAReplay:DeepSeekV4CUDAKernels.CountedPeerCSAReplay:DeepSeekV4CUDAKernels.CountedCSAReplay:DeepSeekV4CUDAKernels.CountedWindowReplay:DeepSeekV4CUDAKernels.CountedHCAReplay:DeepSeekV4CUDAKernels.GroupedCompensatedHCMixerAdmittedReplay:DeepSeekV4CUDAKernels.CountedPairedSharedReplay:DeepSeekV4CUDAKernels.CountedInlinePostReplay:DeepSeekV4CUDAKernels.CountedSparseSingleTermReplay:DeepSeekV4CUDAKernels.CountedHopperTPDecodedKVReplay:DeepSeekV4CUDAKernels.CountedSparseAttentionTileReplay:DeepSeekV4CapturedStages.ColdAttentionCaptureBindsOnlySplitDecodeScratch:DeepSeekV4CUDAKernels.GroupedProjectionTileArithmeticReplay:DeepSeekV4CUDAKernels.DecodeCompressorCommitReplay:DeepSeekV4CUDAKernels.DecodeOutputProjectionAndHCReplay:DeepSeekV4CUDAKernels.DecodeIngressProjectionAndQATReplay:DeepSeekV4CUDAKernels.ResidentPrefillTensorTileReplay:DeepSeekV4CUDAKernels.ResidentPrefillFloatingTileReplay:DeepSeekV4CUDAKernels.ResidentPrefillProjectionWaveReplay:DeepSeekV4CUDAKernels.ResidentPrefillIngressReplay:DeepSeekV4CUDAKernels.CountedIndexQueryProjectionCutReplay:DeepSeekV4CUDAKernels.ResidentPrefillQueryAStagingReplay:DeepSeekV4CUDAKernels.PackedPrefillPostAttentionReplay:DeepSeekV4CUDAKernels.PackedPrefillTerminalRouteFoldReplay:DeepSeekV4CUDAKernels.GroupedBF16TerminalFoldAbsentSlotsReplay:DeepSeekV4CUDAKernels.PackedPrefillRoutedChunkReplay:DeepSeekV4CUDAKernels.JoinedPrefillGridReplay:DeepSeekV4CUDAKernels.PortablePreSumReplay:DeepSeekV4CUDAKernels.PartitionedIndexer256KReplay:DeepSeekV4CUDAKernels.PartitionedIndexer1MReplay:DeepSeekV4CUDAKernels.PartitionedIndexerShapeReplay:DeepSeekV4CUDAKernels.PackedPrefillRouterTileReplay:DeepSeekV4CUDAKernels.PackedPrefillRoutedMXFP4ShapeReplay:DeepSeekV4CUDAKernels.ExactVerifierPublishedSharedReplay:DeepSeekV4CUDAKernels.CountedHCReplay:DeepSeekV4CUDAKernels.CountedImageHCExpansionReplay:DeepSeekV4CUDAKernels.DSparkHCTapeReplay:DeepSeekV4CUDAKernels.ResidentPackedExpertDecodeReplay:DeepSeekV4CUDAKernels.ResidentPackedExpertDecodeK1024PanelReplay:DeepSeekV4CUDAKernels.PackedDecodePostAttentionReplay:DeepSeekV4CUDAKernels.HopperPostReplay:DeepSeekV4CUDAKernels.HopperPreSumReplay:DeepSeekV4CUDAKernels.GeneralPreSumReplay:DeepSeekV4CUDAKernels.VerifierPreSumReplay:DeepSeekV4CUDAKernels.GeneralCompressedPreSumReplay:DeepSeekV4CUDAKernels.ResidentNativeAttentionRoleReplay:DeepSeekV4CUDAKernels.CountedPrefillSplitOutputReplay:DeepSeekV4CUDAKernels.CountedPrefillSplitOutputModelRawRingReplay:DeepSeekV4CUDAKernels.CountedPrefillSplitIngressReplay:DeepSeekV4CapturedStages.HopperIngressQuotesOriginalPrefillDeclaration:DeepSeekV4CUDAKernels.CountedHopperTPFP32QueryIngressReplay:DeepSeekV4CUDAKernels.CountedHopperTPFP16QueryIngressReplay:PreparedNativeSources/CountedHopperPackedQueryIngress.*
+            --gtest_filter=-DeepSeekV4CUDAKernels.HeadIngressReplay:DeepSeekV4CUDAKernels.PostAttentionFlowReplay:DeepSeekV4CUDAKernels.PostAttentionFlowEqualsPhases:DeepSeekV4CUDAKernels.PostAttentionRowsFlowEqualsOneRow:DeepSeekV4CUDAKernels.PreAttentionFlowReplay:DeepSeekV4CUDAKernels.PreAttentionRowsFlowEqualsSerialRows:DeepSeekV4CUDAKernels.MappedVerifierPostReplay:DeepSeekV4CUDAKernels.CountedExactWindowReplay:DeepSeekV4CUDAKernels.CountedExactHCAReplay:DeepSeekV4CUDAKernels.CountedExactCSAReplay:DeepSeekV4CUDAKernels.CountedGeneralWindowReplay:DeepSeekV4CUDAKernels.CountedGeneralHCAReplay:DeepSeekV4CUDAKernels.CountedGeneralCSAReplay:DeepSeekV4CUDAKernels.CountedNativeWoWindowReplay:DeepSeekV4CUDAKernels.CountedNativeWoHCAReplay:DeepSeekV4CUDAKernels.CountedNativeWoCSAReplay:DeepSeekV4CUDAKernels.CountedGroupedWoWindowReplay:DeepSeekV4CUDAKernels.CountedGroupedWoHCAReplay:DeepSeekV4CUDAKernels.CountedGroupedWoCSAReplay:DeepSeekV4CUDAKernels.CountedVariableWindowReplay:DeepSeekV4CUDAKernels.CountedVariableHCAReplay:DeepSeekV4CUDAKernels.CountedVariableCSAReplay:DeepSeekV4CUDAKernels.CountedTerminalWindowReplay:DeepSeekV4CUDAKernels.CountedTerminalHCAReplay:DeepSeekV4CUDAKernels.CountedInteriorHCAReplay:DeepSeekV4CUDAKernels.CountedInteriorCSAReplay:DeepSeekV4CUDAKernels.CountedTapedHCAReplay:DeepSeekV4CUDAKernels.CountedTapedCSAReplay:DeepSeekV4CUDAKernels.CountedDecodedCSAReplay:DeepSeekV4CUDAKernels.CountedPeerCSAReplay:DeepSeekV4CUDAKernels.CountedCSAReplay:DeepSeekV4CUDAKernels.CountedWindowReplay:DeepSeekV4CUDAKernels.CountedHCAReplay:DeepSeekV4CUDAKernels.GroupedCompensatedHCMixerAdmittedReplay:DeepSeekV4CUDAKernels.CountedPairedSharedReplay:DeepSeekV4CUDAKernels.CountedInlinePostReplay:DeepSeekV4CUDAKernels.CountedSparseSingleTermReplay:DeepSeekV4CUDAKernels.CountedHopperTPDecodedKVReplay:DeepSeekV4CUDAKernels.CountedSparseAttentionTileReplay:DeepSeekV4CapturedStages.ColdAttentionCaptureBindsOnlySplitDecodeScratch:DeepSeekV4CUDAKernels.GroupedProjectionTileArithmeticReplay:DeepSeekV4CUDAKernels.DecodeCompressorCommitReplay:DeepSeekV4CUDAKernels.DecodeOutputProjectionAndHCReplay:DeepSeekV4CUDAKernels.DecodeIngressProjectionAndQATReplay:DeepSeekV4CUDAKernels.ResidentPrefillTensorTileReplay:DeepSeekV4CUDAKernels.ResidentPrefillFloatingTileReplay:DeepSeekV4CUDAKernels.ResidentPrefillProjectionWaveReplay:DeepSeekV4CUDAKernels.ResidentPrefillIngressReplay:DeepSeekV4CUDAKernels.CountedIndexQueryProjectionCutReplay:DeepSeekV4CUDAKernels.ResidentPrefillQueryAStagingReplay:DeepSeekV4CUDAKernels.PackedPrefillPostAttentionReplay:DeepSeekV4CUDAKernels.PackedPrefillTerminalRouteFoldReplay:DeepSeekV4CUDAKernels.GroupedBF16TerminalFoldAbsentSlotsReplay:DeepSeekV4CUDAKernels.PackedPrefillRoutedChunkReplay:DeepSeekV4CUDAKernels.PortablePreSumReplay:DeepSeekV4CUDAKernels.PartitionedIndexer256KReplay:DeepSeekV4CUDAKernels.PartitionedIndexer1MReplay:DeepSeekV4CUDAKernels.PartitionedIndexerShapeReplay:DeepSeekV4CUDAKernels.PackedPrefillRouterTileReplay:DeepSeekV4CUDAKernels.PackedPrefillRoutedMXFP4ShapeReplay:DeepSeekV4CUDAKernels.ExactVerifierPublishedSharedReplay:DeepSeekV4CUDAKernels.CountedHCReplay:DeepSeekV4CUDAKernels.CountedImageHCExpansionReplay:DeepSeekV4CUDAKernels.DSparkHCTapeReplay:DeepSeekV4CUDAKernels.ResidentPackedExpertDecodeReplay:DeepSeekV4CUDAKernels.ResidentPackedExpertDecodeK1024PanelReplay:DeepSeekV4CUDAKernels.PackedDecodePostAttentionReplay:DeepSeekV4CUDAKernels.HopperPostReplay:DeepSeekV4CUDAKernels.HopperPreSumReplay:DeepSeekV4CUDAKernels.GeneralPreSumReplay:DeepSeekV4CUDAKernels.VerifierPreSumReplay:DeepSeekV4CUDAKernels.GeneralCompressedPreSumReplay:DeepSeekV4CUDAKernels.ResidentNativeAttentionRoleReplay:DeepSeekV4CUDAKernels.CountedPrefillSplitOutputReplay:DeepSeekV4CUDAKernels.CountedPrefillSplitOutputModelRawRingReplay:DeepSeekV4CUDAKernels.CountedPrefillSplitIngressReplay:DeepSeekV4CapturedStages.HopperIngressQuotesOriginalPrefillDeclaration:DeepSeekV4CUDAKernels.CountedHopperTPFP32QueryIngressReplay:DeepSeekV4CUDAKernels.CountedHopperTPFP16QueryIngressReplay:PreparedNativeSources/CountedHopperPackedQueryIngress.*:DeepSeekV4CUDAKernels.HCWriteMixReplay:DeepSeekV4CUDAKernels.PreHCWriteMixReplay:DeepSeekV4CUDAKernels.HashRouterReplay:DeepSeekV4CUDAKernels.PrefillRowFinishReplay:DeepSeekV4CUDAKernels.SelectorKeyImageReplay:DeepSeekV4CUDAKernels.CountedTransposedWindowReplay:DeepSeekV4CUDAKernels.InlineBankSumReplay
         LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;KVCache;ByteExact;Regression"
         ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
         MPI_PROCS 1 NO_MODELS TIMEOUT 120)
@@ -1500,6 +1552,13 @@ if(HAVE_CUDA)
                 ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
                 CUDA_DEVICES 2 MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 120)
             list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4CountedPeerCSAReplay)
+            add_v2_test(V2_Integration_CUDA_DeepSeekV4InlineBankSumReplay
+                COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
+                    --gtest_filter=DeepSeekV4CUDAKernels.InlineBankSumReplay
+                LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;NativeQuantised;ByteExact;Replay;GraphCapture;Regression;NativeISA-sm_90"
+                ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+                CUDA_DEVICES 2 MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 120)
+            list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4InlineBankSumReplay)
             foreach(reader IN ITEMS ExactWindow ExactHCA ExactCSA GeneralWindow GeneralHCA GeneralCSA
                     NativeWoWindow NativeWoHCA NativeWoCSA GroupedWoWindow GroupedWoHCA GroupedWoCSA
                     VariableWindow VariableHCA VariableCSA
@@ -1533,6 +1592,13 @@ if(HAVE_CUDA)
                 ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
                 CUDA_DEVICES 1 MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 120)
             list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4CountedWindowReplay)
+            add_v2_test(V2_Integration_CUDA_DeepSeekV4CountedTransposedWindowReplay
+                COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
+                    --gtest_filter=DeepSeekV4CUDAKernels.CountedTransposedWindowReplay
+                LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;NativeQuantised;ByteExact;Replay;GraphCapture;Regression;NativeISA-sm_90;LocalHostOrdinal0"
+                ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+                CUDA_DEVICES 1 MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 120)
+            list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4CountedTransposedWindowReplay)
             # One production Hopper TP post covers partial routed tiles, shared loans and compensated HC.
             add_v2_test(V2_Integration_CUDA_DeepSeekV4GroupedCompensatedHCMixerReplay
                 COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
@@ -1541,6 +1607,46 @@ if(HAVE_CUDA)
                 ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
                 CUDA_DEVICES 1 MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 120)
             list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4GroupedCompensatedHCMixerReplay)
+            # The post kernel updates the BF16 trunk and mixes it in one pass; the separate phases are the oracle.
+            add_v2_test(V2_Integration_CUDA_DeepSeekV4HCWriteMixReplay
+                COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
+                    --gtest_filter=DeepSeekV4CUDAKernels.HCWriteMixReplay
+                LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;Replay;ByteExact;Regression;NativeISA-sm_90;LocalHostOrdinal0"
+                ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+                CUDA_DEVICES 1 MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 120)
+            list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4HCWriteMixReplay)
+            # The pre kernel does the same for the FFN block of the layer before.
+            add_v2_test(V2_Integration_CUDA_DeepSeekV4PreHCWriteMixReplay
+                COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
+                    --gtest_filter=DeepSeekV4CUDAKernels.PreHCWriteMixReplay
+                LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;Replay;ByteExact;Regression;NativeISA-sm_90;LocalHostOrdinal0"
+                ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+                CUDA_DEVICES 1 MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 120)
+            list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4PreHCWriteMixReplay)
+            # Hash layers use the 256-expert prefill router; the router for any expert count is the oracle.
+            add_v2_test(V2_Integration_CUDA_DeepSeekV4HashRouterReplay
+                COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
+                    --gtest_filter=DeepSeekV4CUDAKernels.HashRouterReplay
+                LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;Replay;ByteExact;Regression;NativeISA-sm_90;LocalHostOrdinal0"
+                ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+                CUDA_DEVICES 1 MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 120)
+            list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4HashRouterReplay)
+            # One warp finishes one row of the prefill ingress; the block-wide forms are the oracle.
+            add_v2_test(V2_Integration_CUDA_DeepSeekV4PrefillRowFinishReplay
+                COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
+                    --gtest_filter=DeepSeekV4CUDAKernels.PrefillRowFinishReplay
+                LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;Replay;ByteExact;Regression;NativeISA-sm_90;LocalHostOrdinal0"
+                ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+                CUDA_DEVICES 1 MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 120)
+            list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4PrefillRowFinishReplay)
+            # The prefill scorer reads a contiguous image of the index keys; direct reads of the key records are the oracle.
+            add_v2_test(V2_Integration_CUDA_DeepSeekV4SelectorKeyImageReplay
+                COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
+                    --gtest_filter=DeepSeekV4CUDAKernels.SelectorKeyImageReplay
+                LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;Replay;ByteExact;Regression;NativeISA-sm_90;LocalHostOrdinal0"
+                ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+                CUDA_DEVICES 1 MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 120)
+            list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4SelectorKeyImageReplay)
         endif()
         add_v2_test(V2_Integration_CUDA_DeepSeekV4CountedPrefillSplitOutputReplay
             COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
@@ -1638,15 +1744,6 @@ if(HAVE_CUDA)
         ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
         CUDA_DEVICES 1 MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 120)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4PortablePreSumReplay)
-    if(LLAMINAR_DSV4_DECODED_SPARSE_COMPILED)
-        add_v2_test(V2_Integration_CUDA_DeepSeekV4JoinedPrefillGridReplay
-            COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
-                --gtest_filter=DeepSeekV4CUDAKernels.JoinedPrefillGridReplay
-            LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;Replay;Regression;NativeISA-sm_90;LocalHostOrdinal0"
-            ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
-            CUDA_DEVICES 1 MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 60)
-        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4JoinedPrefillGridReplay)
-    endif()
     add_v2_test(V2_Integration_CUDA_DeepSeekV4PackedPrefillRouterTileReplay
         COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
             --gtest_filter=DeepSeekV4CUDAKernels.PackedPrefillRouterTileReplay

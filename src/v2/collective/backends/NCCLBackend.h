@@ -396,6 +396,7 @@ namespace llaminar2
         bool supportsFusedFP32ViaFP16BroadcastSingleDeviceOnStream() const noexcept override;
         bool supportsPeerPushRowShardedSingleDeviceOnStream() const noexcept override;
         bool exportPeerPushBinding(int device_idx, PeerPushBinding &out_binding) const noexcept override;
+        bool announcePeerBank(int device_idx, std::uint16_t *bank) override;
         bool peerPushReduceScatterRowsSingleDeviceOnStream(
             const float *send_buf, float *recv_buf, const std::int32_t *live_rows,
             std::size_t rows, std::size_t columns, bool via_fp16,

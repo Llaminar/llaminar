@@ -114,8 +114,7 @@ DeepSeekV4Config::DeepSeekV4Config(const GGUFModel &model)
     if (experts_used_ > experts_)
         reject("deepseek4.expert_used_count", "exceeds expert_count");
     expert_ff_ = positiveInt(model, "expert_feed_forward_length");
-    shared_experts_ = positiveInt(model, "expert_shared_count");
-    if (shared_experts_ != 1)
+    if (positiveInt(model, "expert_shared_count") != 1)
         reject("deepseek4.expert_shared_count", "requires exactly one shared expert");
     hash_layers_ = static_cast<int>(required(model, "hash_layer_count").asUInt64Checked());
     route_scale_ = finiteFloat(model, "expert_weights_scale");

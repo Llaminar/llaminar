@@ -679,7 +679,9 @@ multi-row verifier replays pass, and 2 CUDA + 2 CPU (static and dynamic) return 
 
 - *Programmatic launch of the decode grids.* An isolated chain of grids saves 0.5 to 0.8 µs per
   boundary. In the server it cost 5.3% (5.142 against 4.885 ms, two services each): the grids
-  themselves became 3 to 5 µs longer. A different placement of blocks on SMs may be why; not proven.
+  themselves became 3 to 5 µs longer. The cause is open. It is not the placement of blocks on SMs: in an isolated
+  chain (Dec 26, both cards, equal and staggered block ends), every block lands where the schedule expects it. The chain also
+  shows that a cooperative grid starts only after the last block of its predecessor has left, so the grids never overlap.
 - *Requesting all kernel arguments at once.* The trace still shows 3.2 to 3.7 µs from the end of one
   grid until the next one has read its launch number. In that experimental image, 1.8 to 2.2 µs of
   it pass before the first instruction. An isolated chain needs 1.0 µs for this part, and 1.5 to
@@ -713,6 +715,149 @@ The difference is 0.064 ms with a standard error of 0.015 ms. The rule fixed bef
 than two standard errors. How much each change contributes was not timed separately. Results do not
 change: all 330 full-vocabulary rows including resets equal the previous build bit for bit, the
 kernel and verifier replays pass, and 2 CUDA + 2 CPU (static and dynamic) return the same 56 IDs each.
+
+### Decode metric
+
+Dec 26. Until now decode time per step was (time of the 130-ID requests − time of the two-ID requests) / 128.
+Both times include restoring the 32K prompt from RAM. The restore takes 60 to 280 ms, depends on other CPU
+load and does not cancel: under foreign load two servers reported 3.77 and 4.99 ms while their decode loops
+both took 4.62 ms. The metric is now the engine's decode time of the 130-ID requests / 129. The stored raw
+data of the earlier rounds, evaluated again (standard error in brackets):
+
+| Builds | Services per build | Old formula, ms | Decode only, ms |
+|---|---:|---:|---:|
+| `d42e1887e` → 16-byte row loads | 2 | −0.156 (0.013) | −0.159 (0.001) |
+| 16-byte row loads → terminal head on 32 blocks | 4 | −0.083 (0.034) | −0.080 (0.001) |
+| Terminal head → idle blocks (`c36ae0bdc`) | 16 | −0.064 (0.015) | −0.062 (0.001) |
+| Terminal head → first trial below | 4 | +0.001 (0.038) | −0.028 (0.001) |
+| Terminal head → second trial below | 8 | −0.003 (0.024) | −0.024 (0.001) |
+| Terminal head → third trial below | 16 | −0.012 (0.017) | −0.024 (0.001) |
+| Idle blocks → last trial below | 16 | +0.008 (0.019) | −0.006 (0.001) |
+
+The published gains stand. The first three trials were small real gains; they are in the branch. The last
+one stays out: builds that only change prefill differ by up to 0.011 ms in decode as well, which the
+standard error does not show. A decode change now has to exceed 0.015 ms and two standard errors.
+This metric was chosen after seeing disturbed rounds, not before.
+
+*Rejected with it:* key and value blocks of layers without a shortlist run their arithmetic once in advance
+while they wait for the scores. Results are identical (12 replay cases, 19 replies), decode is 4.618 against
+4.614 ms (4 services per build).
+
+### Weights in the order of their use
+
+`972970f6d`, Dec 26. All blocks of a pre-attention grid used to ask for their weights at once, also the holders
+of the query panels, which need them only after query A. The few requests of the residual streams, which the
+whole chain waits for, competed with them. The holders now start when the streams have arrived. Query A and
+the raw row still load at once.
+
+An earlier trial had made all blocks wait. Its trace showed the hidden row 2.3 µs earlier in both layer kinds
+and query A 1 to 2 µs later, because its own panels had waited too. The grids became slower. Only the
+order was wrong.
+
+Two rounds in alternating order, four services per build, decode only:
+
+| Build | Decode ms/step | Engine prefill of the three prompts, ms |
+|---|---:|---|
+| Before (`75c3087b4`) | 4.614 | 1,668.4 / 2,233.2 / 2,816.0 |
+| Now (`972970f6d`) | 4.560, −1.17% | 1,664.8 / 2,224.7 / 2,797.9 |
+
+The difference is 0.054 ms with a standard error of 0.0025 ms, and no service of one build overlaps the other.
+The rule fixed before the run asked for 0.015 ms and two standard errors. The prefill kernels did not change.
+Results do not change: all 330 full-vocabulary rows including resets equal the previous build bit for bit (2K to 64K
+prompts), 12 kernel replay cases and 19 replies pass, and 2 CUDA + 2 CPU (static and dynamic) return the same
+56 IDs with 172 / 172 pre and post nodes in decode and 1,118 / 1,118 in prefill per card.
+
+The trace of this build shows what limits the gain. The hidden row is complete 1.6 to 2.0 µs earlier, query A only 0.5 to
+1.1 µs. The panels of query A are loaded long before, but the delayed loads of the holders now cross the hand-over
+to query A, where the blocks react more slowly (1.0 to 1.6 instead of 0.8 to 0.9 µs).
+
+Two variants were rejected. Both are correct (12 replay cases, 19 replies); two rounds, four services per build:
+
+| Variant | Decode against this build, ms |
+|---|---|
+| Post grid: the blocks of the shared expert wait for the residual streams, too | 4.564 against 4.557, +0.007 (standard error 0.001) |
+| Pre grid: the holders wait until the streams are requested, not until they have arrived | 4.580 against 4.559, +0.021 (standard error 0.010, one outlier) |
+
+### One block tests the arguments of a grid
+
+`3c741a19b`, Dec 26. Nothing runs for about 3.2 µs between two decode grids, 86 times per token. Stamps at the first
+instruction of a block split this time (both cards alike, µs):
+
+| Boundary | Last block has left → first instruction | → first argument read | → all arguments tested | → launch number requested |
+|---|---:|---:|---:|---:|
+| Pre to post grid | 2.1 | 0.2 | 1.2 to 1.25 | 1.3 |
+| Post to pre grid | 1.8 | 0.1 | 1.25 to 1.3 | 1.5 |
+
+The last three columns count from the first instruction. So about 1.1 µs per grid went into testing arguments that
+are the same for all 396 blocks. Now the last block tests them, and a trap there still ends the grid. The other
+blocks only pass the tested facts on to the compiler, so the generated programs keep their size. Both kernels keep 80 registers
+without spills.
+
+Two rounds in alternating order, four services per build, decode only:
+
+| Build | Decode ms/step | Engine prefill of the three prompts, ms |
+|---|---:|---|
+| Before (`972970f6d`) | 4.560 | 1,670.8 / 2,229.7 / 2,808.4 |
+| One testing block (`3c741a19b`) | 4.490, −1.53% | 1,669.7 / 2,218.5 / 2,783.1 |
+
+The difference is 0.070 ms with a standard error of 0.0014 ms, without overlap between the services. The rule was the same as
+above. Results do not change: 330 full-vocabulary rows equal the previous build bit for bit, 12 kernel replay cases and
+19 replies pass, and 2 CUDA + 2 CPU (static and dynamic) return the same 56 IDs with 172 / 172 and 1,118 / 1,118 nodes.
+
+With one testing block, the others would already compute on wrong assumptions before a trap ends the grid. `dcc84e5fa`
+therefore lets the host evaluate the same functions on the same arguments whenever it records a launch, and it throws
+if one fails. The machine code of the three kernels is identical with and without that commit.
+
+### Warm code for the softmax of the values
+
+`cb7016809`, Dec 26. In layers without a shortlist, the softmax of the value sums took 3.9 µs for 384 keys. With a
+shortlist it takes 1.6 µs for 640 keys, because those blocks run their program once in advance while they wait. A trace with a
+rehearsal confirmed the cause: the code was cold.
+
+- **All arithmetic rehearsed:** the softmax takes 1.6 to 1.7 µs, but the rehearsal is cold itself and ends 4 µs after the
+  scores have arrived. The grids end 1.1 to 1.3 µs later. An earlier timing of this variant showed no gain (+0.003 ms).
+- **Only the softmax rehearsed in the value blocks:** the value sums arrive 1.3 to 1.6 µs earlier, the grids end only 0.8 to
+  0.9 µs earlier. On card 0, one output block was the last at the low-rank row in 92% of these launches: it also stores the
+  compressor state.
+
+The published version rehearses the softmax only and lets a key block that merges no heads store the state after the
+attention. Every 128th step, which completes a compressed entry, keeps the old order, because it reads that entry at once.
+The combination itself was timed, but not traced.
+
+Two rounds in alternating order, four services per build, decode only:
+
+| Build | Decode ms/step | Engine prefill of the three prompts, ms |
+|---|---:|---|
+| Before (`3c741a19b`) | 4.492 | 1,663.2 / 2,211.9 / 2,780.8 |
+| Now (`cb7016809`) | 4.464, −0.61% | 1,666.0 / 2,211.7 / 2,775.4 |
+
+The difference is 0.028 ms with a standard error of 0.0027 ms, without overlap between the services. The rule was the same as
+above. The softmax-only rehearsal alone had missed the bar set for its trace (1 µs); this was the one further attempt.
+Results do not change: 330 full-vocabulary rows equal the previous build bit for bit, 12 kernel replay cases and 19 replies
+pass, and 2 CUDA + 2 CPU (static and dynamic) return the same 56 IDs with 172 / 172 and 1,118 / 1,118 nodes.
+
+### Naming the experts before the attention (rejected, 2026-12-26)
+
+The post grid waits for memory once the routed experts are known, and the memory is mostly idle before. So the router
+could run early, on the residual streams without the contribution of the attention, only to read weights into the L2
+cache ahead of time. Results cannot change, because the real choice is still made at its usual place.
+
+The prediction is good. In 1,920 recorded choices (40 scored layers, 48 decode steps), it names 4.35 of the six
+experts; its first three are right 2.62 times. The choice of the previous token repeats only 2.28 of six. As a check, the same
+program on the streams after the attention reproduced 99.9% of the real choices completely.
+
+Using it costs more than it saves. Two prototypes, two rounds and four services per build each, decode only:
+
+| Prototype | Decode, ms | Difference (standard error) |
+|---|---|---|
+| Five experts, read by the post grid | 5.035 against 4.559 | +0.476 (0.0015) |
+| Three experts, read by waiting blocks of the pre grid; ranking in a tree | 4.972 against 4.557 | +0.415 (0.0018) |
+
+Both returned the same 19 replies. The kernel replays also pass, but do not run the prediction. A trace of the
+first prototype shows two causes. The block that ranks the experts finished at 52 µs in layers without a shortlist and
+held back the output projection, so these grids ended at 64 instead of 48 µs. In the post grid, a routed tile took
+4.4 instead of 7.7 µs, but the reads delayed the shared expert by 6.6 µs, and the grid ended no earlier. The second
+prototype was meant to remove both causes. It was not traced, so the reason for its loss is not established.
 
 ### Decode trials without a proven gain of their own (2026-12-24)
 

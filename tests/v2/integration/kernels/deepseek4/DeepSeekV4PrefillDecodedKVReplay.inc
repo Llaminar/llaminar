@@ -18,6 +18,7 @@ TEST_F(DeepSeekV4CUDAKernels, CountedHopperTPDecodedKVReplay)
     EXPECT_FALSE(backend::prefillDecodedKVSelected(device, backend::NativeAttentionPhase::CountedPrefillProjectionOwnsRaw, 4));
     EXPECT_FALSE(backend::prefillDecodedKVSelected(device, backend::NativeAttentionPhase::FixedDecodeProjectionOwnsRaw, 4));
     EXPECT_FALSE(backend::prefillDecodedKVSelected(device, phase, 0));
+    EXPECT_TRUE(backend::prefillDecodedKVSelected(device, phase, 0, true));
 
     constexpr int cap = 35, window = 23, poolRows = 4096, topK = 8, scoreRows = 8, idxHeads = 8, idxWidth = 128;
     constexpr int guard = 4, byteGuard = 20, bankGuard = kDecodedKVAlignment / sizeof(std::uint16_t);

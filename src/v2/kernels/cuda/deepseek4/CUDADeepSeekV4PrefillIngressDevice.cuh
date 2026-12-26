@@ -11,6 +11,7 @@
 #include "CUDADeepSeekV4PrefillQueryNormRope.cuh"
 #include "CUDADeepSeekV4PrefillIndexQuery.cuh"
 #include "CUDADeepSeekV4PrefillHCReadWarp.cuh"
+#include "CUDADeepSeekV4PrefillRowFinish.cuh"
 #include "kernels/deepseek4/DeepSeekV4PrefillIngressWorkspace.h"
 #include "kernels/cuda/gemm/CUDAResidentProjectionWave.cuh"
 #include <cooperative_groups.h>
@@ -41,6 +42,7 @@ namespace llaminar2::deepseek4::cuda::ingress
         QueryFinishOwner queryOwner = QueryFinishOwner::FixedCTA;
         IndexerArithmetic indexerArithmetic = IndexerArithmetic::Exact;
         unsigned stripeDegree=0, stripeRank=0;
+        unsigned tailTile=0; ///< Queries only for the last rows from a multiple of this; 0 = every row. Keys and state keep all rows.
         bool fusedSparseQuery = false; ///< Publish the main query as BF16 for the fused sparse owner.
         bool bf16Trunk = false; ///< forward-wide BF16 residual trunk.
         wave::ResidentDenseK32Bank bank;
@@ -228,6 +230,98 @@ namespace llaminar2::deepseek4::cuda::ingress
             state.stateKV[into] = a.kv[from];
             state.stateScore[into] = a.score[from] + a.ape[static_cast<std::size_t>(pos % g.ratio) * width + col];
         }
+    }
+
+    /** @brief Completed intervals of a chunk: [first, blockwise) take a whole block each, [blockwise, after) one warp each. */
+    struct CompactIntervals { int start, first, blockwise, after; };
+
+    template<unsigned Width>
+    __device__ __forceinline__ CompactIntervals compactIntervals(const CompressorPoolArgs &a, unsigned rows)
+    {
+        const auto &g = a.geometry;
+        const int start = a.positions[0];
+        if (start < 0 || static_cast<unsigned>(start) > 0x7fffffffu - rows) cuda_detail::invalidDeviceState();
+        const int first = start / g.ratio, after = (start + static_cast<int>(rows)) / g.ratio;
+        if (after > g.poolRows) cuda_detail::invalidDeviceState();
+        // Only the first interval can need carried rows.
+        return {start, first, warp_rows::admitsInterval<Width>(a) ? min(after, max(first, (start + 7) / 4)) : after, after};
+    }
+
+    /**
+     * @brief commitPrefillCompactState with one warp per interval, for the packed-query entries.
+     * @tparam Width Channels of the stream: 512 for attention keys, 128 for index keys. Each role compiles only its own form.
+     * @details Every interval writes its own record and reads carry that nobody replaces before the grid join, so their order is free.
+     * Each pass derives its bounds again: a bound kept across the block-wide form does not fit into its registers.
+     */
+    template<unsigned Width>
+    __device__ __forceinline__ void commitPrefillCompactRows(const IngressCompactStateBinding &state, unsigned rows,
+        cooperative_groups::grid_group grid, void *storage)
+    {
+        const auto &a = state.pool;
+        if (!a.pool) return; // Static role absence, uniform across the entire grid.
+        const auto &g = a.geometry;
+        {
+            const auto range = compactIntervals<Width>(a, rows);
+            if (range.after != range.blockwise)
+            {
+                auto &bank = *static_cast<warp_rows::IntervalBank *>(storage);
+                warp_rows::stageBiases<Width>(a, bank);
+                __syncthreads();
+                warp_rows::eachWarp(static_cast<unsigned>(range.after - range.blockwise), [&](unsigned i) {
+                    warp_rows::publishFreshR4Interval<Width>(a, range.start, range.blockwise + static_cast<int>(i), bank); });
+            }
+        }
+        __syncthreads();
+        {
+            const auto range = compactIntervals<Width>(a, rows);
+            auto &bank = *static_cast<cuda_detail::CompressorIntervalScratch *>(storage);
+            for (auto block = range.first + static_cast<int>(blockIdx.x); block < range.blockwise;
+                 block += static_cast<int>(gridDim.x))
+            {
+                bool published = false;
+                if constexpr (Width == 512u)
+                    if (g.ratio == 128 && g.headDim == 512 && g.stream == CompressedStream::Attention &&
+                        block * 128 >= range.start)
+                    {
+                        publishFreshR128Interval(a, range.start, block, bank);
+                        published = true;
+                    }
+                if (!published)
+                {
+                    if constexpr (Width == 128u) warp_rows::publishCarriedR4Interval(a, range.start, block, bank);
+                    else cuda_detail::publishCompletedCompressorInterval(a, range.start, block, bank);
+                }
+                __syncthreads();
+            }
+        }
+        const auto range = compactIntervals<Width>(a, rows);
+        // No carry slot is reused until every interval has read it.
+        if (range.after != range.first) grid.sync();
+        const int keep = min(static_cast<int>(rows), g.stateRows()), end = range.start + static_cast<int>(rows);
+        const auto width = static_cast<unsigned>(g.projectionWidth());
+        for (auto cell = blockIdx.x * blockDim.x + threadIdx.x; cell < static_cast<unsigned>(keep) * width;
+             cell += gridDim.x * blockDim.x)
+        {
+            const unsigned col = cell % width;
+            const int pos = end - keep + static_cast<int>(cell / width);
+            const auto from = static_cast<std::size_t>(pos - range.start) * width + col;
+            const auto into = static_cast<std::size_t>(pos % g.stateRows()) * width + col;
+            state.stateKV[into] = a.kv[from];
+            state.stateScore[into] = a.score[from] + a.ape[static_cast<std::size_t>(pos % g.ratio) * width + col];
+        }
+        __syncthreads(); // The next stream reuses the bank.
+    }
+
+    /** @brief finishIngressBottleneckAndRaw with one warp per row. @return False if a shape needs the block-wide form. */
+    __device__ __forceinline__ bool finishBottleneckAndRawRows(const HeadNormRopeArgs &bottleneck,
+        const HeadNormRopeArgs &raw, unsigned rows)
+    {
+        if (!warp_rows::admitsBottleneck(bottleneck) || !warp_rows::admitsRaw(raw)) return false;
+        warp_rows::eachWarp(2u * rows, [&](unsigned task) {
+            if (task < rows) warp_rows::finishRow<1024, false>(bottleneck, task);
+            else warp_rows::finishRow<512, true>(raw, task - rows);
+        });
+        return true;
     }
 
     /** @brief Complete both original pre-query head transforms before consuming the bottleneck. */

@@ -9,10 +9,11 @@
  */
 #pragma once
 
-#include "collective/PeerPushReduction.h"
+#include "collective/PeerPushBank.h"
 #include "planning/PhysicalMemoryAuthority.h"
 
 #include <memory>
+#include <mutex>
 #include <span>
 
 namespace llaminar2
@@ -46,6 +47,12 @@ namespace llaminar2
         /** @brief Publish the complete peer directory once before graph capture. */
         void publish(std::span<const PeerPushEndpoint> peers, void *stream);
 
+        /**
+         * @brief Store where @p writer receives bulk partial results into the spare word of its progress line in this storage.
+         * An unchanged address is not written again. The kernels read the word when they run, so captured graphs stay valid.
+         */
+        void acceptBank(int writer, std::uint16_t *bank);
+
         /** @return Frozen graph binding; unpublished or failed storage cannot execute. */
         [[nodiscard]] const PeerPushBinding &binding() const;
 
@@ -62,5 +69,7 @@ namespace llaminar2
         PhysicalMemorySuballocationLease slab_lease_;
         PhysicalMemorySuballocationLease table_lease_;
         State state_ = State::Materializing;
+        std::mutex bank_mutex_;               ///< The participants bind from their own threads.
+        std::uint16_t *peer_bank_ = nullptr; ///< Last address accepted from the only peer.
     };
 } // namespace llaminar2

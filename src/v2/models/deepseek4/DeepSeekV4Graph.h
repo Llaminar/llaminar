@@ -200,6 +200,8 @@ private:
         std::string shared_partial_node;
         std::string ordered_return_node;
         std::string combine_node;
+        TensorBase *terminal_row = nullptr; ///< Set when everything behind this prefill attention keeps only the row that the head reads.
+        [[nodiscard]] const std::int32_t *terminalCount() const { return static_cast<const std::int32_t *>(terminal_row->gpu_data_ptr()); }
         std::shared_ptr<const deepseek4::DeepSeekV4VerifierAttentionLayerEdges> verifier; ///< Members of the verifier's first-half grid.
         std::size_t verifier_participant_layer = 0; ///< Index of the layer in the verifier's banks.
     };
@@ -226,6 +228,8 @@ private:
     DeepSeekV4StateLayout stateLayout() const;
     deepseek4::ImageSentinelIds imageSentinelIds() const;
     std::optional<IntInput> imageTokens(int rows, DeviceId device) const;
+    /** @return Whether this forward's head reads one row of the last layer and nothing else needs the others. */
+    [[nodiscard]] bool headReadsOneRow(int layer, DeviceId device) const;
     const std::int32_t *cudaAcceptedCounts() const;
     void requireOriginalCUDAPrefillTapeInput(const ForwardInput &input) const;
     void appendCUDAPairedPrefill(ComputeGraph &graph, const ForwardInput &input) const;

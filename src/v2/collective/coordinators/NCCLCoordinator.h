@@ -354,6 +354,8 @@ namespace llaminar2
                                                       void *stream);
         bool supportsPeerPushRowShardedSingleDeviceOnStream() const noexcept;
         bool exportPeerPushBinding(int device_idx, struct PeerPushBinding &out_binding) const noexcept;
+        /** @copydoc ILocalTPContext::announcePeerBank */
+        bool announcePeerBank(int device_idx, std::uint16_t *bank);
         bool peerPushReduceScatterRowsSingleDeviceOnStream(
             const float *send_buf, float *recv_buf, const std::int32_t *live_rows,
             std::size_t rows, std::size_t columns, bool via_fp16,

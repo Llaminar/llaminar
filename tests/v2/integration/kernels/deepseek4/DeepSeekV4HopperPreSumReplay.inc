@@ -1044,15 +1044,15 @@ void DeepSeekV4CUDAKernels::replayFixedPreSum(DecodeAttentionLayout layout)
             }
             auto start = backend::DecodeIngressProgram::prepare(device, referenceIngress, 9u, reserve);
             auto middle = backend::NativeAttentionProgram::prepare(device, sparse, 9u, reserve);
-            auto finish = backend::DecodeOutputProgram::preparePartial(device, complete, 9u, reserve);
+            const SeparateDecodeOutput finish(device, complete, 9u, reserve);
             llaminar2::CUDAGraphCapture independent(stream_, ordinal);
             ASSERT_TRUE(independent.beginCapture());
             start.record(stream_, 9u);
             middle.record(stream_, 9u);
-            finish.record(stream_, 9u);
+            finish.record(*gpu_, stream_, 9u);
             ASSERT_TRUE(independent.endCapture());
             ASSERT_TRUE(independent.instantiate());
-            ASSERT_EQ(independent.computeNodeCount(), 4u);
+            ASSERT_EQ(independent.computeNodeCount(), 5u);
             ASSERT_EQ(independent.loweredLiveLaunchSiteCount(), 1u);
             const auto makePool = [&](int size, bool idx) {
                 const int stride = idx ? keyFmt.entryBytes() : fmt.entryBytes();
