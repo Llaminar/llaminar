@@ -45,7 +45,7 @@ TEST(OrdinaryGenerationController, OrdinarySamplingAdmissionRejectsUnsupportedOr
         {
         case 0: broken.sampling_seeds.reset(); break;
         case 1: broken.ordinary_sampling->temperature = -1; break;
-        case 2: broken.ordinary_sampling->top_k = 0; break;
+        case 2: broken.ordinary_sampling->top_k = -1; break;
         case 3: broken.ordinary_sampling->top_k = kMaxTopK + 1; break;
         case 4: broken.ordinary_sampling->top_p = 0; break;
         case 5: broken.ordinary_sampling->top_p = 1.01F; break;
@@ -55,6 +55,8 @@ TEST(OrdinaryGenerationController, OrdinarySamplingAdmissionRejectsUnsupportedOr
         }
         EXPECT_FALSE(broken.valid()) << defect;
     }
+    request.ordinary_sampling->top_k = 0;
+    EXPECT_TRUE(request.valid()) << "Without top-k the complete vocabulary is sampled; the stage refuses a backend that cannot";
     request.sampling_seeds.reset();
     request.ordinary_sampling->temperature = 0;
     EXPECT_TRUE(request.valid()) << "Greedy needs no unused random seed";
