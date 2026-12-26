@@ -5,7 +5,8 @@
  * partial results. Compared with a separate collective the transfer overlaps the producer's last phase.
  *
  * No storage is added. The receive bank is the unused trailing half of an FP32 capacity bank whose packed BF16 sum fills only the leading half.
- * Its address travels in a spare word of the sender's first progress line: the line belongs to one writer and carries one epoch otherwise.
+ * Its address travels in a spare word of the sender's first progress line. The line belongs to one writer. The CUDA collectives keep their
+ * epoch in word 0 and the acknowledgement of a broadcast in word 1, so the address needs a word of its own: it has to outlive every broadcast.
  * The exchange takes one epoch of progress lane zero, so it may follow or precede any other form of the peer push.
  *
  * Consecutive sums share the one receive bank. Before its first store a producer reads the progress word of the peer in the peer's own storage
@@ -22,9 +23,9 @@ namespace llaminar2 {
 struct PeerPushBank {
     /** The transfer needs a receive bank per peer. The spare half of the capacity bank holds exactly one. */
     static constexpr int participants = 2;
-    /** Word of the progress line behind the epoch. */
-    static constexpr std::size_t address_word = 1;
-    static_assert(address_word < PeerPushLayout::flag_stride);
+    /** Word of the progress line that no CUDA collective writes. */
+    static constexpr std::size_t address_word = PeerPushLayout::flag_stride - 1u;
+    static_assert(address_word > PeerPushLayout::acknowledgement_word);
 
     /** @return First progress line that @p writer owns inside the flag storage of any participant. */
     LLAMINAR_BANK_HD static constexpr std::size_t line(const PeerPushLayout &layout, int writer) noexcept
