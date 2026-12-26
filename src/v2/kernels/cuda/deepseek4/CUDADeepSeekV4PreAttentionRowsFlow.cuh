@@ -894,16 +894,20 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         const auto busy = [&] { return RowsSchedule::busyBlocks(roles(), compressed(), scoring()); };
         const auto worker = [&] { return RowsSchedule::worker(roles(), busy(), b()); };
         {
+            // Entries that rows up to r complete in this forward.
+            const auto awaitEntries = [&](unsigned r) {
+#pragma unroll 1
+                for (unsigned j = 0; j <= r; ++j)
+                    if (completes(j)) all.phase(j).await(EntryReady, 1u);
+            };
+            // With a shortlist, awaitEntries() is left to the caller: only the shortlist tells which task reads a new entry.
             const auto awaitRows = [&](const AttentionPlan &plan, unsigned r, int first, int count) {
                 const int last = first + count - 1, raw = plan.strip.raw;
                 if (first < raw && last >= raw - (Block ? int(rows) : 1 + int(r)))
 #pragma unroll 1
                     for (unsigned j = 0; j < (Block ? rows : r + 1u); ++j) all.phase(j).await(RawReady, 1u);
                 if (Selected && last >= raw) all.phase(r).await(Picking, 1u);
-                if (Selected ? last >= raw : last >= plan.strip.live - 1)
-#pragma unroll 1
-                    for (unsigned j = 0; j <= r; ++j)
-                        if (completes(j)) all.phase(j).await(EntryReady, 1u);
+                if (!Selected && last >= plan.strip.live - 1) awaitEntries(r);
             };
             const auto now = [&] { return parked(frame.row); };
             const auto operands = [&] { return attentionOf(sparseArgs.attention, all[now()]); };
@@ -956,6 +960,8 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                             const int tile = task / plan().strip.groups;
                             awaitRows(plan(), now(), tile * 16, 16);
                             fetchRowSlots<Selected, Block>(plan().strip, Block ? rows : now(), plan().position, tile * 16, 16, banks[now()].shortlist, all.tag(now()), slots);
+                            // Entries from start() / 4 on are completed by this forward. All other key tasks go on without them.
+                            if (Selected && __syncthreads_or(slots[threadIdx.x & 15u] >= int(start() / 4u))) awaitEntries(now());
                             stageKeys(sparseArgs.attention, all, slots[threadIdx.x & 15u], bank.keys[threadIdx.x >> 5]);
                             __syncthreads();
                             if (!wave()) all.phase(now()).await(Heads, heads);
@@ -976,6 +982,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                         auto &kept = reinterpret_cast<KeptValues *>(storage + kKeptAt)[parked(frame.kept)];
                         float m = 0.f, l = 0.f, o[4] = {};
                         awaitRows(plan(), now(), 0, plan().strip.live);
+                        if (Selected) awaitEntries(now()); // A value task reads one slice of every row.
                         stageValueRows<Selected, Block>(sparseArgs.attention, all, now(), plan(), task(), 10 * wave(), bank);
                         all.phase(now()).await(Logits, scored());
                         if (!Selected && wave()) kept.load(m, l, o);
