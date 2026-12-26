@@ -203,6 +203,60 @@ TEST(ImmutableRowTableNUMA, InvalidOwnedNodeRejectsBeforeReadingPayload)
               PhysicalMemoryMaterializationKind::NewAllocation),0u);
 }
 
+/** @return Whether the mapping containing @p address carries the kernel's huge-page advice flag. */
+bool carriesHugePageAdvice(uintptr_t address)
+{
+    std::ifstream smaps("/proc/self/smaps");if(!smaps)throw std::runtime_error("cannot inspect mapping flags");
+    std::string line;bool selected=false;
+    while(std::getline(smaps,line))
+    {
+        std::istringstream fields(line);std::string first;fields>>first;
+        const auto dash=first.find('-');
+        if(dash!=std::string::npos && first.back()!=':')
+            selected=std::stoull(first.substr(0,dash),nullptr,16)<=address &&
+                     address<std::stoull(first.substr(dash+1),nullptr,16);
+        else if(selected && first=="VmFlags:")
+        {
+            for(std::string flag;fields>>flag;)if(flag=="hg")return true;
+            return false;
+        }
+    }
+    throw std::runtime_error("mapping flags are not observable");
+}
+
+/**
+ * @test An exact-node table must not request huge pages; a task-policy table must.
+ *
+ * A hinted fault may leave the bound node when it has no free huge page. The
+ * advice flag is checked instead of page placement, so the result does not
+ * depend on how much memory happens to be free.
+ */
+TEST(ImmutableRowTableNUMA, OnlyTaskPolicyRequestsHugePages)
+{
+    const auto page=llaminar2::hostPageBytes();
+    void *control=::mmap(nullptr,page,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    ASSERT_NE(control,MAP_FAILED);
+    const bool advice_supported=::madvise(control,page,MADV_HUGEPAGE)==0;
+    ::munmap(control,page);
+    if(!advice_supported)GTEST_SKIP()<<"kernel has no transparent huge pages";
+    const int node=::numa_node_of_cpu(::sched_getcpu());
+    if(node<0)GTEST_SKIP()<<"kernel exposes no NUMA node";
+    SparseRows file;const auto source=file.source();const DeviceId device=DeviceId::cpu();
+    auto memory=authority(source,device);
+    const auto policy=ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM,page,1);
+    for(const bool exact:{true,false})
+    {
+        SCOPED_TRACE(exact?"exact node":"task policy");
+        const auto before=immutableAnonymousRanges();
+        ImmutableRowTable table(source,policy,device,memory,
+            exact?ImmutableRowTableHostPlacement::onNode(node):ImmutableRowTableHostPlacement::taskPolicy());
+        auto added=addedRanges(before,immutableAnonymousRanges());
+        added.erase(std::remove_if(added.begin(),added.end(),[](auto r){return r.end-r.begin!=SparseRows::Bytes;}),added.end());
+        ASSERT_EQ(added.size(),1u);
+        EXPECT_EQ(carriesHugePageAdvice(added[0].begin),!exact);
+    }
+}
+
 /** @test Parallel RAM materialization (>32 MiB) preserves exact bytes across worker chunks and NUMA placement. */
 TEST(ImmutableRowTableNUMA, ParallelLargeRAMTablePreservesEveryByteAcrossWorkers)
 {
