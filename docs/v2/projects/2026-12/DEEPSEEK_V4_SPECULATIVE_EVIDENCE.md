@@ -74,8 +74,8 @@ DSpark, and between 7% slower and 17% faster for NextN, which has already paid f
 
 ## GPU runs, December 26
 
-Two H100 NVL cards, TP2, `UD-Q8_K_XL` targets with their own BF16 drafters, sources as named. **CUDA speculation is off in the published sources.** These
-builds set `dspark.cuda`, `nextn.cuda`, `drafter_cuda_tensor_parallel` and `drafter_cuda_cpu_experts` in `ModelCapabilities.h` to `true` and change nothing else.
+Two H100 NVL cards, TP2, `UD-Q8_K_XL` targets with their own BF16 drafters, sources as named. The sources enable CUDA speculation
+since `bee8ea9f1`. The builds of earlier commits switched it on in `ModelCapabilities.h` and changed nothing else.
 
 Release server, `db49d8c8a`, automatic depth, cards exclusive, no compiler on the machine, seven prompts in three rounds, first round left out of the medians. All 42 texts equal
 those without a drafter:
@@ -123,6 +123,19 @@ The other top token of Vision-Exp is a near tie: PyTorch gives the two candidate
 
 **Public commands**, tiny models, `d669e5296`: `V2_Integration_CUDA_DeepSeekV4TinyPublic_*_cuda_tp2_*` holds `serve` (complete, streamed, stop string, seeded, after a
 disconnect, after a restart, with pictures), `oneshot` and a server started from `plan` to ordinary decode. All 5 pass. These drafters have no measured cost, so the depth is fixed.
+
+**Sampling without top-k**: one draw needs one block of the card. Its token and its accept or reject decision equal an independent host calculation in 23,040 cases of
+a separate test program, and in `V2_Integration_CompleteVocabularySampling_CUDA` and `V2_Integration_CUDA_DeepSeekV4DSparkCompactVerifierReplay`, the latter also with
+penalties. On one card, on synthetic rows, a draw takes 0.21 to 0.24 ms without top-p. With top-p 0.95 it takes 0.55 ms on a peaked row and 1.4 ms on a flat one. Requests
+without sampling fields pass the tiny server test at depth 1 and 3 (`a60fb9dd7`): complete and streamed texts are the same.
+
+**Penalties**, greedy, two cards, fixed depth 3, compared with ordinary decode. Tiny models accept no proposals on these prompts; published weights do:
+
+| | Source | Equal texts | Texts changed by the penalty | Accepted of drafted |
+|---|---|---:|---:|---:|
+| Tiny DSpark and NextN, rewards for repetition | `a60fb9dd7` | 24 of 24 | 20 | 0 of 2,736 |
+| Vision-Exp, DSpark | `b2f7a949c` | 8 of 8 | 4 | 682 of 1,166 |
+| V4-Flash, NextN | `a60fb9dd7` | 8 of 8 | 3 | 577 of 1,224 |
 
 **Published weights**: on two cards `serve`, `oneshot` and a server started from `plan` equal ordinary decode for both methods at `d669e5296`, at automatic depth, 1 and 3. At `db49d8c8a`
 both drafters turn on without any option, one text each. On two cards with two CPU ranks, `serve` with tiny models and the `*_Text` tests with published weights pass there at fixed depth 3.
