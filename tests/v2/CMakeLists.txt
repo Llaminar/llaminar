@@ -622,6 +622,16 @@ function(add_v2_test TEST_NAME)
     # tests choose their own explicit widths; a unit test must never inherit a
     # hidden 28-thread team merely because this host has 28 cores per socket.
     set(TEST_OMP_THREADS ${V2_TEST_CORES_PER_SOCKET})
+    # Ranks that share a socket share its cores. With a full team for each of
+    # them the spinning teams take the cores from each other: 185 s instead of
+    # 1.3 s for a case of ServingOverRanks with two ranks on six cores.
+    if(ARG_MPI_PROCS GREATER V2_TEST_SOCKETS)
+        math(EXPR TEST_RANKS_PER_SOCKET "(${ARG_MPI_PROCS} + ${V2_TEST_SOCKETS} - 1) / ${V2_TEST_SOCKETS}")
+        math(EXPR TEST_OMP_THREADS "${V2_TEST_CORES_PER_SOCKET} / ${TEST_RANKS_PER_SOCKET}")
+        if(TEST_OMP_THREADS LESS 1)
+            set(TEST_OMP_THREADS 1)
+        endif()
+    endif()
     set(TEST_OMP_PLACES sockets)
     set(TEST_OMP_PROC_BIND close)
     set(TEST_KMP_AFFINITY "granularity=fine,compact,1,0")
