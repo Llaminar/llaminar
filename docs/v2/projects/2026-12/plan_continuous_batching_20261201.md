@@ -82,7 +82,7 @@ processes that this container cannot provide.
   35.4, 47.9, 54.7 and 59.2. `--no-mtp` turns it off. The load never changes
   the draft depth of a request (design §8.2).
 - Since the merge of `master` at `c5bea61ad` requests with MTP share fewer verifiers, and two tests are red (see the ARM64
-  runs under step 5). What it costs is not measured yet.
+  runs under step 5). Eight clients with Qwen3.5-0.8B need 6 % more time on ARM64 and 19 % more on x86.
 - The predictor of Qwen4exp drafts for one request at a time. Its verifiers
   are grouped.
 - The graph of a serving forward is rebuilt at every step. This takes 0.8 ms,
@@ -243,7 +243,8 @@ prefixes. After the merge of `master` at `c5bea61ad`, new prompts run at 172, 23
 for 1, 2, 4 and 8 clients (means of four rounds; one round before the merge gave 174, 242 and 333 for 1, 2 and 4).
 
 With MTP the same model gives the answers that it gives without it, 8 requests at once against each one alone and also
-from reused prefixes. Tokens/s for new prompts, `--parallel 8`, three rounds in turn with one program:
+from reused prefixes. Tokens/s for new prompts, `--parallel 8`, three rounds in turn with one program
+(RTX 3090, UD-IQ2_XXS, Integration build, 128 tokens per answer, greedy; no Release build was measured):
 
 | Clients | Without MTP | With MTP | Difference |
 |---|---|---|---|
@@ -253,8 +254,10 @@ from reused prefixes. Tokens/s for new prompts, `--parallel 8`, three rounds in 
 | 8 | 425, 425, 429 | 342, 344, 354 | -19 % |
 
 About 75 % of the drafts are accepted. From 4 clients on MTP costs more than it gives, and it is on by default for this
-file; `--no-mtp` turns it off. The load does not change the drafts of a request (design §8.2). A step of 8 requests with 3
-drafts each has 32 rows, and a body computes at most 16, so it takes two turns; whether that is the reason is not measured.
+file; `--no-mtp` turns it off. The load does not change the drafts of a request (design §8.2). The reason is the
+cost of a row. Without MTP a step takes about 4.2 ms and 1.8 ms more for each row (fitted to the table). A round with MTP
+has 3.7 rows for each request and gives 3.0 tokens, so with 8 clients 30 rows are computed instead of 8. That a body has at
+most 16 rows, and such a step takes two turns, explains about 4 of its 70 ms. Cheaper rows would help with and without MTP.
 
 With `--parallel 8` this server did not start at first: the memory plan had one bank of recurrent state for each verified
 row, as the old path keeps them, and added the workspaces of graphs that run one after another. The pool has neither.
@@ -325,6 +328,8 @@ take the page records of running ones (decision 74). That fault was real, but no
 reason. The reason was the same fault with the writes of suspended requests, which took the
 roots of the page table (decision 77): a stress run failed after about 300 cases before that
 correction, and passes 3,000 of 3,000 after it.
+`40e521699` (MTP on the GPU pool and the corrections after the merge) has not run on ARM64: the machine is not
+available at the moment. Its Unit suite, preflight and generated models are open there. The last complete run is this one.
 After the merge of `master` at `c5bea61ad`, with the corrections of decisions 86 to 88 on top of
 `a414454eb` (reported by the ARM64 session): 1,201 of 1,203 Unit tests and 2,649 of 2,651 of the device-free
 preflight; the five cases behind the failures fail on `master` too. The generated models pass (24 of 24), as do
@@ -335,10 +340,11 @@ same case as before. Two things are open since the merge:
   `RoundsMatchSoloGroupedAndMTPOff`). Tokens and logits are right, but the requests share too few verifiers: 43
   forwards for 60 rounds, and 26 for 38. The first fails on x86 in the same way (44 for 65); the second needs more
   than the 16 GiB of the test container there and was not run. Only equal numbers of
-  drafts share a verifier (decision 47), and each request ends its drafts by its own policy. The probable cause is that
-  `master` changed the costs and limits of this policy for CPUs; an exact comparison is open. Eight clients with
-  Qwen3.5-0.8B are 6 % slower than before: 228 s against 216 s, with 2.6 instead of 3.0 rounds in each verifier forward
-  (ARM64, two runs each, at most 1.2 s apart). Without the learned policy it takes 519 s.
+  drafts share a verifier (decision 47), and each request ends its drafts by its own policy. The cause is that `master`
+  changed the costs of this policy for CPUs. Only the old costs, preloaded into the same program, make the red test green on
+  x86, and eight clients with Qwen3.5-0.8B then take 159 and 160 s instead of 188 to 190 s (four runs), with 1,355
+  instead of 1,700 verifier forwards and the same answers. On ARM64 the loss since the merge is 6 % (228 s against 216 s).
+  Without the learned policy it takes 519 s there.
 - With `--threads 4` eight clients take longer: 63.9 s against 42.8 s before the merge, also on a pool that holds
   them all, and 113.6 s against 57.0 s on a small pool without the disk tier (Qwen2.5-0.5B, 10 cores, one run each).
   `master` now lets `--threads N` reserve only N cores for the whole server, so its other threads share them with the
@@ -517,6 +523,9 @@ fails now. The other 185:
 | 5 | They fail in the same way on master (`884655e52`), built and run on this host: `GPURamPrefixArena_CUDA` and `MappedTransferProgressEpoch` reach their time limit, cases of `CUDAGraphCapture` find that waiting graphs hold up the copies of others, and `CUDA_MoEArrivalNativeGraphPool` and `CachedGraphReplayExecution_CUDA` fail in one check of a native graph pool. |
 | 1 | `CUDA_MoEOverlayPrefixRestoreArrivalBOM` ends with "Retained-parent ticket transaction failed" and then waits for a graph that never finishes. A graph of the GPU waits for an answer of the CPU there, as in `MappedTransferProgressEpoch`. That is ExpertOverlay, which the page pool does not use. On master the test ends earlier, because the GPU has no NUMA node there. |
 
+At `40e521699` all 1,195 Unit tests pass, all 18 tests of serving on the GPU, and 683 of 869 of the CUDA preflight. The
+other 186 are the 185 of the table and `CUDACountedCanonicalReturnReplay`, which passes with 32 connections.
+
 At `6c13d556b`, with MTP on the pool: 1,194 of 1,195 Unit tests and 680 of 869 of the CUDA preflight. Of the 189 others,
 185 are those of the table. `CUDACountedCanonicalReturnReplay` is named there for earlier runs. The remaining three, and
 the Unit test, were faults in new tests of this branch: a helper started several GPU runners in one process, and a mock
@@ -546,13 +555,15 @@ live summaries, and the candidate selection. They have none now, and `V2_Integra
 checks it. For `sm_90` it was 149 of 10,191 kernels on `master` and 154 of 10,344 on this branch: the same
 four, and one kernel of `master` that is a template with two variants here.
 
-**Faults of `master` at `c5bea61ad`** that the runs for this branch have shown. They are not corrected here:
+**Faults of `master` at `c5bea61ad`** that the runs for this branch have shown. They are not corrected here, except where the table says so:
 
 | Where | What |
 |---|---|
 | ARM64 | Five cases that ask for equal bytes fail: `RetainedCPUMegakernelReplay` (2) and `CPUMTP0SidecarReplay` (3). The first program does not compile there without a correction that this branch has. The checks that fail are the same on both; the bytes of the sparse attention case are not compared yet. |
 | `sm_90` | The retained GDN prefill kernel keeps 48 bytes in private memory and is refused at run time; a loop is not unrolled for this architecture only. One case of `CUDARetainedGDNCodebookReplay` does not end. `CUDAMappedGroupedVerifierHCFFNReplay` finds 14 recorded nodes instead of 1, and 2 blocks per SM instead of 3. |
 | `sm_90` | `LocalTP_BackendBehavior` fails; it is in no preflight list. |
+| CUDA | `CUDAGroupedVerifierGDN` with a tree in which a row has two children: one block writes the key and the decay of a row and other blocks read them without an order. 32 of 40 runs gave other bytes. No code passes such a tree. A root and a chain for each request is right in 40 of 40. |
+| CPU | Without `--threads` a server does not start where fewer cores are allowed than the socket has: MPI is asked for 8 of 6 cores. Corrected here. |
 | `gfx1151` | 11 tests: seven `ROCmNativeQ8N320` tile tests, `ROCmRouterHalfOperands`, `MoELiveArrivalGridStride`, `NemoChonk_MegakernelReplay_ROCm` and `ROCmRetainedPrefillCodebookReplay`. The last one gives other values in each run of the same program. |
 | All CUDA | The option that forbids private memory reads the object before the device link and can never fail. |
 
