@@ -25,6 +25,42 @@
 #include "CUDADeepSeekV4FlowResidual.cuh"
 #include "CUDADeepSeekV4PreSumDevice.cuh"
 
+// Contracts of a launch. The host proves them for the very arguments that it records, and one block of the grid tests them once more.
+namespace llaminar2::deepseek4::cuda::pre_attention_flow
+{
+    /** @return Whether the operands have the shapes and edges that the program computes. */
+    template <bool Selected>
+    __host__ __device__ __forceinline__ bool admitsOperands(const DecodeIngressArgs &before, const ResidentSparseDecode &a, const DecodeOutputArgs &after)
+    {
+        const auto &read = before.read;
+        const auto &sparse = a.attention;
+        return !(read.hc != 4 || read.hidden != 4096 || read.head || read.mixed || !read.gain ||
+            before.mix.projections[0].kind != ingress_projection::DecodeKind::F32 || before.queryFinish.heads != sparse.heads ||
+            before.queryFinish.headDim != 512 || before.queryFinish.data != sparse.query || !sparse.partial || sparse.format.headDim != 512 ||
+            sparse.format.ropeDim != 64 || sparse.rope.ropeDim != 64 || sparse.heads != after.a.groups * 8 ||
+            a.groups != (unsigned(sparse.heads) + 15u) / 16u || sparse.window != 128 ||
+            ((reinterpret_cast<std::uintptr_t>(sparse.rawRing) | reinterpret_cast<std::uintptr_t>(sparse.pool)) & 3u) ||
+            (reinterpret_cast<std::uintptr_t>(after.a.output) & 7u) ||
+            (Selected ? (sparse.access != CompressedAccess::Selected || sparse.ratio != 4 || sparse.topK != 512)
+                      : !(sparse.access == CompressedAccess::None || (sparse.access == CompressedAccess::All && sparse.ratio == 128))));
+    }
+    /** @return Whether the shortlist has the shape that the program scores. */
+    __host__ __device__ __forceinline__ bool admitsShortlist(const ResidentSparseDecode &a)
+    {
+        const auto &i = a.shortlist.indexer;
+        return !(a.admittedContext <= 0 || i.heads != 64 || i.format.headDim != 128 || !i.format.fp8() || i.topK != 512 ||
+                a.shortlist.work.interval != 4u);
+    }
+    /** @return Whether the projections have the widths of the schedule @p roles, and every job a block. */
+    template <bool Selected>
+    __host__ __device__ __forceinline__ bool admitsSchedule(const DecodeIngressArgs &args, const DecodeOutputArgs &after, const decode_flow::PreAttentionSchedule &roles, unsigned queryHeads)
+    {
+        return !(args.normalized.projections[0].columns != 1024 || args.normalized.projections[1].columns != 512 ||
+            args.bottleneck.projections[0].columns != 16384 || (Selected && (args.indexFinish.heads != 64 || args.bottleneck.projections[1].columns != 8192)) ||
+            !roles.admits(queryHeads) || after.a.groups != int(decode_flow::PreAttentionSchedule::kGroups) || after.columns != 4096);
+    }
+}
+
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900 // The attention leaves exist in this device pass only.
 namespace llaminar2::deepseek4::cuda::pre_attention_flow
 {
@@ -915,12 +951,10 @@ namespace llaminar2::deepseek4::cuda::pre_attention_flow
         const unsigned G = gridDim.x;
         unsigned b = decode_flow::logicalBlock(blockIdx.x, G);
         // Constants of this program, so that most of its schedule is known to the compiler.
-        constexpr unsigned indexHeads = Selected ? 64u : 0u, queryRank = 1024u;
+        constexpr unsigned indexHeads = Selected ? 64u : 0u;
         const unsigned queryHeads = unsigned(a.heads);
         Schedule roles = Schedule::of(G, indexHeads);
-        flow::require([&] { return !(args.normalized.projections[0].columns != int(queryRank) || args.normalized.projections[1].columns != 512 ||
-            args.bottleneck.projections[0].columns != 16384 || (Selected && (args.indexFinish.heads != int(indexHeads) || args.bottleneck.projections[1].columns != 8192)) ||
-            !roles.admits(queryHeads) || after.a.groups != int(Schedule::kGroups) || after.columns != 4096); });
+        flow::require([&] { return admitsSchedule<Selected>(args, after, roles, queryHeads); });
         const auto &state = args.compressedAttention;
         const auto &indexer = sparseArgs.shortlist.indexer;
         const auto positionNow = [&] { return unsigned(*args.queryFinish.positions); };

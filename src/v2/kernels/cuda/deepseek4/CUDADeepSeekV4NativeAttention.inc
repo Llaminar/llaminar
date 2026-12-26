@@ -959,6 +959,16 @@ void NativeAttentionProgram::record(void *stream, std::uint64_t generation) cons
             auto args = *hopper;
             auto *flow = impl_->flow;
             auto exact = impl_->exact;
+            if (flow)
+            {
+                const auto proves = [&]<bool Selected>() {
+                    return pre_attention_flow::admitsOperands<Selected>(args.ingress, full, args.output) && (!Selected || pre_attention_flow::admitsShortlist(full)) &&
+                           pre_attention_flow::admitsSchedule<Selected>(args.ingress, args.output, decode_flow::PreAttentionSchedule::of(blocks, Selected ? 64u : 0u),
+                                                                        static_cast<unsigned>(attention.heads));
+                };
+                if (!(impl_->indexed ? proves.template operator()<true>() : proves.template operator()<false>()))
+                    throw std::logic_error("DeepSeek-V4 pre-attention dataflow would be launched with arguments that it does not compute");
+            }
             void *params[]{&args.ingress, &full, &args.output, flow ? static_cast<void *>(&exact) : static_cast<void *>(&blocks), &flow};
             Native::launch(*impl_->decode, params, blocks, stream, generation);
             return;
