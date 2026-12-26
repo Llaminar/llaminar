@@ -776,6 +776,29 @@ Two variants were rejected. Both are correct (12 replay cases, 19 replies); two 
 | Post grid: the blocks of the shared expert wait for the residual streams, too | 4.564 against 4.557, +0.007 (standard error 0.001) |
 | Pre grid: the holders wait until the streams are requested, not until they have arrived | 4.580 against 4.559, +0.021 (standard error 0.010, one outlier) |
 
+### Naming the experts before the attention (rejected, 2026-12-26)
+
+The post grid waits for memory once the routed experts are known, and the memory is mostly idle before. So the router
+could run early, on the residual streams without the contribution of the attention, only to read weights into the L2
+cache ahead of time. Results cannot change, because the real choice is still made at its usual place.
+
+The prediction is good. In 1,920 recorded choices (40 scored layers, 48 decode steps), it names 4.35 of the six
+experts; its first three are right 2.62 times. The choice of the previous token repeats only 2.28 of six. As a check, the same
+program on the streams after the attention reproduced 99.9% of the real choices completely.
+
+Using it costs more than it saves. Two prototypes, two rounds and four services per build each, decode only:
+
+| Prototype | Decode, ms | Difference (standard error) |
+|---|---|---|
+| Five experts, read by the post grid | 5.035 against 4.559 | +0.476 (0.0015) |
+| Three experts, read by waiting blocks of the pre grid; ranking in a tree | 4.972 against 4.557 | +0.415 (0.0018) |
+
+Both returned the same 19 replies. The kernel replays also pass, but do not run the prediction. A trace of the
+first prototype shows two causes. The block that ranks the experts finished at 52 µs in layers without a shortlist and
+held back the output projection, so these grids ended at 64 instead of 48 µs. In the post grid, a routed tile took
+4.4 instead of 7.7 µs, but the reads delayed the shared expert by 6.6 µs, and the grid ended no earlier. The second
+prototype was meant to remove both causes. It was not traced, so the reason for its loss is not established.
+
 ### Decode trials without a proven gain of their own (2026-12-24)
 
 The first three are in the branch since `c36ae0bdc`, as part of the build above. All three equal the
