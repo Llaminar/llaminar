@@ -26,6 +26,8 @@
 #include "../../../utils/VramBillOfMaterials.h"
 
 #include <algorithm>
+#include <functional>
+#include <sstream>
 #include <atomic>
 #include <cstdint>
 #include <exception>
@@ -804,7 +806,17 @@ namespace llaminar2
             if (!plan.valid())
                 return false;
             if (plan.totalPhysicalBytes() > budget_bytes_)
-                throw std::logic_error("Complete CPU serial workspace exceeds admitted owner budget");
+            {
+                const auto typed = plan.totalPhysicalBytes() - plan.total_bytes;
+                std::ostringstream error;
+                error << "Complete CPU serial workspace exceeds admitted owner budget: named buffers " << plan.total_bytes
+                      << " + typed roots " << typed << " > " << budget_bytes_ << " bytes; largest named buffers:";
+                auto largest = plan.placements;
+                std::ranges::sort(largest, std::greater{}, [](const auto &placement) { return placement.descriptor.size_bytes; });
+                for (std::size_t i = 0; i < std::min<std::size_t>(largest.size(), 4u); ++i)
+                    error << ' ' << largest[i].descriptor.name << '=' << largest[i].descriptor.size_bytes;
+                throw std::logic_error(error.str());
+            }
             const auto allocator = plan.cpu_grouped_moe_storage
                 ? plan.cpu_grouped_moe_storage->batch.allocator()
                 : plan.cpu_router_q8_storage->root.allocator();

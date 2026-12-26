@@ -23,6 +23,8 @@
 #pragma once
 
 #include "collective/ITPContext.h"
+#include "execution/local_execution/device/WorkspaceDescriptor.h"
+#include "kernels/common/LMHeadShadowScreenContract.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedPackedWeights.h"
 #include "tensors/AlignedVector.h"
 #include "tensors/BlockStructures.h"
@@ -73,6 +75,21 @@ namespace llaminar2::cpu::lm_head_shadow
         std::array<float, kMaxEntries> local_vals{};
         std::array<std::int32_t, kMaxEntries> gathered_ids{};
     };
+
+    /**
+     * @brief Workspace of the compact result for one CPU output head. The stage declares it and the memory planner admits it from here.
+     * @param vocabulary Vocabulary columns that this head projects.
+     * @param configured Whether the head runs a shadow screen whatever its width.
+     * @return One buffer, or nothing for a narrow head without a screen.
+     */
+    [[nodiscard]] inline WorkspaceRequirements compactResultWorkspace(int vocabulary, bool configured)
+    {
+        WorkspaceRequirements out;
+        if (configured || vocabulary >= kLMHeadShadowMinVocabShard)
+            out.buffers.emplace_back(kLMHeadCPUShadowCompactResultBufferName, sizeof(CPULMHeadShadowCompactResult), 64, true,
+                WorkspaceExecutionRegime::Any, WorkspaceContentLifetime::SerialGraphFamily);
+        return out;
+    }
 
     /** @brief Execution mode for CPU M=1 shadow-screened LM head. */
     enum class CPULMHeadShadowMode : std::uint8_t
