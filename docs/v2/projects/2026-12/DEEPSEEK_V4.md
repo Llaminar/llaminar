@@ -741,6 +741,30 @@ This metric was chosen after seeing disturbed rounds, not before.
 while they wait for the scores. Results are identical (12 replay cases, 19 replies), decode is 4.618 against
 4.614 ms (4 services per build).
 
+### Weights in the order of their use
+
+`972970f6d`, Dec 26. All blocks of a pre-attention grid used to ask for their weights at once, also the holders
+of the query panels, which need them only after query A. The few requests of the residual streams, which the
+whole chain waits for, competed with them. The holders now start when the streams have arrived. Query A and
+the raw row still load at once.
+
+An earlier trial had made all blocks wait. Its trace showed the hidden row 2.3 µs earlier in both layer kinds
+and query A 1 to 2 µs later, because its own panels had waited too. The grids became slower. Only the
+order was wrong.
+
+Two rounds in alternating order, four services per build, decode only:
+
+| Build | Decode ms/step | Engine prefill of the three prompts, ms |
+|---|---:|---|
+| Before (`75c3087b4`) | 4.614 | 1,668.4 / 2,233.2 / 2,816.0 |
+| Now (`972970f6d`) | 4.560, −1.17% | 1,664.8 / 2,224.7 / 2,797.9 |
+
+The difference is 0.054 ms with a standard error of 0.0025 ms, and no service of one build overlaps the other.
+The rule fixed before the run asked for 0.015 ms and two standard errors. The prefill kernels did not change.
+Results do not change: all 330 full-vocabulary rows including resets equal the previous build bit for bit (2K to 64K
+prompts), 12 kernel replay cases and 19 replies pass, and 2 CUDA + 2 CPU (static and dynamic) return the same
+56 IDs with 172 / 172 pre and post nodes in decode and 1,118 / 1,118 in prefill per card.
+
 ### Decode trials without a proven gain of their own (2026-12-24)
 
 The first three are in the branch since `c36ae0bdc`, as part of the build above. All three equal the
