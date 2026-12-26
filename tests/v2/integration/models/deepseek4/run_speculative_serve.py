@@ -24,7 +24,8 @@ READY_SECONDS = 600
 REQUEST_SECONDS = 600
 PROMPTS = ("List three prime numbers.", "Write one sentence about rivers and then repeat it twice.")
 LIMITS = (1, 2, 3, 7, 24)
-IMAGE_LIMITS = (1, 3, 24)
+IMAGE_LIMITS = (1, 3, 64)
+IMAGE_QUESTION = "Which one colour fills most of this picture? Answer with that word first."
 GREEDY = {"temperature": 0}
 SAMPLED = {"temperature": 0.8, "top_k": 4, "top_p": 0.94, "seed": 42}
 COMMAND_SECONDS = 1800
@@ -47,9 +48,9 @@ def placement(name: str, gpu_experts: int) -> list:
 
 
 def picture(seed: int) -> str:
-    """Return a deterministic 48x32 PNG as a data URL; another seed is another picture of the same size."""
+    """Return a deterministic 48x32 PNG as a data URL: mostly red for seed 1, mostly blue for seed 2, so that a real model must answer differently."""
     width, height = 48, 32
-    rows = b"".join(b"\0" + bytes((x * (3 + seed) + y * (5 + channel) + 40 * seed) % 256 for x in range(width) for channel in range(3))
+    rows = b"".join(b"\0" + bytes((200 if channel == 2 * (seed - 1) else 0) + (x + y * (1 + channel)) % 32 for x in range(width) for channel in range(3))
                     for y in range(height))
 
     def chunk(kind: bytes, data: bytes) -> bytes:
@@ -221,7 +222,7 @@ def run(binary: Path, model: list, automatic: bool) -> None:
 
 def run_images(binary: Path, model: list, mmproj: Path, automatic: bool) -> None:
     """Hold speculative answers about pictures to ordinary decoding, across a changed picture and a text request."""
-    first, second = (with_picture("What is in this picture?", seed) for seed in (1, 2))
+    first, second = (with_picture(IMAGE_QUESTION, seed) for seed in (1, 2))
     images = ["--mmproj", str(mmproj)]
     with serve(binary, [*model, "--no-mtp", *images]) as server:
         control = {n: server.complete(first, n, GREEDY) for n in IMAGE_LIMITS}
@@ -229,7 +230,7 @@ def run_images(binary: Path, model: list, mmproj: Path, automatic: bool) -> None
         text = server.complete(PROMPTS[0], IMAGE_LIMITS[-1], GREEDY)
         expect("ordinary decoding must not verify or draft", server.work(), (0, 0))
     if changed == control[IMAGE_LIMITS[-1]]:
-        raise RuntimeError("both pictures gave the same control answer, so a stale picture would go unnoticed")
+        raise RuntimeError(f"both pictures gave the same control answer, so a stale picture would go unnoticed: {changed}")
     for options in ([], [*FIXED, "3"]):
         name = "pictures, " + (" ".join(options) or "defaults")
         with serve(binary, [*model, *options, *images]) as server:
