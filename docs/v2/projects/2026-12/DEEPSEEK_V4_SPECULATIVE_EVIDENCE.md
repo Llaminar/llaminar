@@ -127,57 +127,25 @@ disconnect, after a restart, with pictures), `oneshot` and a server started from
 **Published weights**: on two cards `serve`, `oneshot` and a server started from `plan` equal ordinary decode for both methods at `d669e5296`, at automatic depth, 1 and 3. At `db49d8c8a`
 both drafters turn on without any option, one text each. On two cards with two CPU ranks, `serve` with tiny models and the `*_Text` tests with published weights pass there at fixed depth 3.
 
-Open: pictures on published weights through `serve`, a Release run of this code, and the full `ProductionTestPreflight`.
+Pictures pass through `serve` with DSpark on two cards, at automatic depth and 3.
+
+Open: a Release run of this code, the complete unit suite and the full `ProductionTestPreflight`.
 
 ## GPU runs, December 24
 
-Two H100 NVL cards, TP2, sources of `672586056` (DSpark) and `16330b4f9` (NextN) with the GPU placements switched on for the test, cards exclusive, CPU shared with other jobs.
-**Both methods return the text of ordinary decode, but neither is clearly faster yet, so the placements stay off.**
+Two H100 NVL cards, TP2, GPU placements switched on for the test. These runs are superseded by those of December 26 and show where the speed came from. Texts equalled
+ordinary decode throughout. Release medians for coding / general prompts were 216.9 / 216.9 tok/s without a drafter, 213.2 / 154.3 with DSpark at five proposals (`672586056`, 20.5 ms
+per transaction) and at best 227.3 / 206.9 with NextN at two (`16330b4f9`, 12.1 ms). GPU clock readings of diagnostic builds, one prompt:
 
-Release server, Vision-Exp `UD-Q8_K_XL` with its BF16 drafter, seven prompts in three rounds, up to 1,024 greedy tokens, first round left out of the medians:
-
-| Prompt | Off | DSpark, 5 proposals | Ratio |
-|---|---:|---:|---:|
-| Coding: game / parser / cache | 217.0 / 216.8 / 216.9 tok/s | 226.0 / 213.2 / 191.7 tok/s | 1.04 / 0.98 / 0.88 |
-| General: code / explain / story / facts | 216.8 / 216.8 / 217.0 / 230.7 tok/s | 202.8 / 134.0 / 103.3 / 174.6 tok/s | 0.94 / 0.62 / 0.48 / 0.76 |
-| **Median, coding** | **216.9 tok/s** | **213.2 tok/s** | 0.98 |
-| **Median, general** | **216.9 tok/s** | **154.3 tok/s** | 0.71 |
-
-All 21 texts equal those without a drafter. A transaction takes 20.5 ms and yields 3.4 tokens on average. Each card holds 12 GiB more than without a drafter
-(82,985 → 95,025 MiB), because it still keeps whole drafter experts, of which it computes one half.
-
-The same prompts and rounds with V4-Flash `UD-Q8_K_XL` and its own NextN weights in BF16, all rows from one session. All 63 texts equal those without a drafter:
-
-| NextN proposals | Median, coding | Median, general | Time per transaction | Tokens per transaction | Memory per card |
-|---:|---:|---:|---:|---:|---:|
-| off | 216.7 tok/s | 216.8 tok/s | n/a | n/a | 82,985 MiB |
-| 1 | 216.6 tok/s | 207.9 tok/s | 9.1 ms | 1.9 | 87,687 MiB |
-| 2 | **227.3 tok/s** | 206.9 tok/s | 12.1 ms | 2.5 | 87,689 MiB |
-| 3 | 206.0 tok/s | 175.5 tok/s | 15.0 ms | 2.7 | 87,693 MiB |
-
-With Q8_0 drafter matrices and the sources of `672586056` the same three rows gave 172.4 / 165.5, 175.1 / 160.3 and 156.5 / 133.4 tok/s. Two changes made
-the difference, by GPU clock readings of a diagnostic build with three proposals on one prompt:
-
-| Part of a transaction | Before | After |
+| Change | Before | After |
 |---|---:|---:|
-| Three draft steps: each now runs on the two decode grids, split over the cards (`42baa63f9`) | 5.84 ms | 1.86 ms |
-| Update of the drafter's context: one warp per mixer output (`16330b4f9`) | 1.35 ms | 0.28 ms |
-| Verifier with four rows, unchanged | 13.2 ms | 13.2 ms |
-
-DSpark: GPU clock readings in a separate diagnostic build, one prompt of 128 tokens, five proposals:
-
-| Part | Drafter whole on each card (Q8_0) | Drafter split over the cards (BF16) |
-|---|---:|---:|
-| Drafter | 7.23 ms | 2.86 ms |
-| Verifier, first grid of all 43 layers, six rows | 9.70 ms | 9.74 ms |
-| Verifier, second grid of all 43 layers, six rows | 6.67 ms | 6.67 ms |
-| Target head | 1.09 ms | 1.09 ms |
-
-Before the first grid computed all rows in one launch, it took 17.7 ms (`8c1f7f31d`). One, three and five proposals give the same text as ordinary decode in
-these runs. On V4-Flash `UD-Q8_K_XL`, NextN with one, two and three proposals does too (one prompt of 128 tokens, sources of `6b2d72756`).
+| NextN, three draft steps on the two decode grids, split over the cards (`42baa63f9`) | 5.84 ms | 1.86 ms |
+| NextN, update of the drafter's context with one warp per mixer output (`16330b4f9`) | 1.35 ms | 0.28 ms |
+| DSpark, drafter split over the cards (BF16) instead of whole on each (Q8_0) | 7.23 ms | 2.86 ms |
+| DSpark verifier, first grid with all six rows in one launch (`8c1f7f31d` before) | 17.7 ms | 9.7 ms |
 
 **A launch failure (Xid 43)** ended the first run of the split drafter at `0595d577e`. Each card had put its own half of the FFN output into its residual streams, so the
-two cards drafted different tokens. `6038dc612` fixes that, and the runs above came after it. That this caused the failure is likely, not proven.
+two cards drafted different tokens. `6038dc612` fixes that, and later runs were clean. That this caused the failure is likely, not proven.
 
 ### Published weights, public requests
 
