@@ -6,7 +6,7 @@
  * order, so the token does not depend on the grid. 2^19 candidates fit into 63 bits.
  *
  * The nucleus is the shortest prefix in the order (logit descending, identifier ascending) whose mass reaches top_p. Its cutoff logit is found by a
- * sixteen-way search over the ordered bits of the logits; of the candidates at the cutoff, those with the lowest identifiers belong to it.
+ * sixteen-way search over the ordered bits of the logits, which leaves the vocabulary for a short list as soon as one suffices; of the candidates at the cutoff, those with the lowest identifiers belong to it.
  */
 #pragma once
 #include "kernels/common/DistributedStochasticSamplerDevice.inl"
@@ -16,6 +16,7 @@ namespace llaminar2::full_vocabulary
     using namespace dist_sampling_dev;
     constexpr unsigned kThreads = 256;
     constexpr int kMaxVocabulary = 1 << 19;
+    constexpr int kListed = 11; ///< Candidates per thread that the cutoff search keeps in shared memory. More would exceed the 48 KiB of a static allocation.
 
     /** @brief A row and its law. The history is read while loading; the logits stay as they are. */
     struct Law
@@ -32,12 +33,12 @@ namespace llaminar2::full_vocabulary
     struct Scratch
     {
         std::uint64_t mass[kThreads], bins[16];
-        std::uint64_t own[16][kThreads]; ///< Every thread has its own bins: atomic sums of 64 bits in shared memory took fifty times as long.
+        std::uint64_t own[16][kThreads]; ///< Every thread has its own bins: atomic sums of 64 bits in shared memory made the search five times slower.
         std::uint32_t low[kThreads], high[kThreads], pivots[16];
+        std::uint32_t list[kListed][kThreads]; ///< Ordered logits inside the search range.
         std::uint32_t searchLow, searchHigh, before;
-        std::uint64_t target, base, quota;
-        float peak;
-        int bins_, part, token, accepted;
+        std::uint64_t target, above, base, quota; ///< above: mass of the candidates over the search range.
+        int overflow, part, token, accepted;
         double probability;
     };
 
@@ -94,43 +95,55 @@ namespace llaminar2::full_vocabulary
         const bool nucleus = law.topP < 1.f;
         if (nucleus)
         {
-            std::uint64_t mass = 0u;
-            std::uint32_t low = ~0u;
-            for (int c = t; c < n; c += int(kThreads))
-                if (read(c, z)) { mass += weight(z); low = min(low, fp32ToOrderedKey(z)); }
-            s.mass[t] = mass;
-            s.low[t] = low;
-            s.high[t] = 0u;
-            reduce(s);
+            // A weight below 2^-45 of the largest one is zero, so nothing lower than 32 temperatures under the peak matters.
+            const auto below = [&](int bin) { return fp32ToOrderedKey(fmaxf(peak - 2.f * float(16 - bin) * law.temperature, -FLT_MAX)); };
             if (!t)
             {
-                s.target = computeNucleusTarget(u128From64(s.mass[0]), law.topP).lo;
-                s.searchLow = s.low[0];
+                s.searchLow = below(0);
                 s.searchHigh = top;
+                s.above = 0u;
+                s.overflow = 0;
             }
             __syncthreads();
-            while (s.searchLow < s.searchHigh)
+            int listed = -1; // Candidates of this thread in s.list, once those of the whole range fit there.
+            for (int round = 0; s.searchLow < s.searchHigh || !round; ++round)
             {
                 const std::uint32_t first = s.searchLow, last = s.searchHigh;
                 const std::uint64_t span = std::uint64_t(last) - first + 1u;
-                const int bins = span < 16u ? int(span) : 16;
+                const int bins = round && span < 16u ? int(span) : 16;
                 __syncthreads();
 #pragma unroll
                 for (int b = 0; b < 16; ++b) s.own[b][t] = 0u;
-                if (t < 16)
-                {
-                    s.pivots[t] = first + std::uint32_t(span < 16u ? t : (std::uint64_t(t) * span) / 16u);
-                }
+                if (t < 16) s.pivots[t] = !round ? below(t) : first + std::uint32_t(span < 16u ? t : (std::uint64_t(t) * span) / 16u);
                 __syncthreads();
-                for (int c = t; c < n; c += int(kThreads))
-                {
-                    if (!read(c, z)) continue;
-                    const std::uint32_t key = fp32ToOrderedKey(z);
-                    if (key < first) continue;
-                    int b = 0; // Last pivot at or below the key. Keys above the range belong to the last bin: they are in the nucleus.
+                const auto add = [&](std::uint32_t key) {
+                    int b = 0; // Last pivot at or below the key.
                     for (int step = 8; step; step /= 2)
                         if (b + step < bins && s.pivots[b + step] <= key) b += step;
-                    s.own[b][t] += weight(z);
+                    s.own[b][t] += weight(orderedKeyToFp32(key));
+                };
+                if (listed >= 0)
+                {
+                    for (int i = 0; i < listed; ++i)
+                        if (const std::uint32_t key = s.list[i][t]; key >= first && key <= last) add(key);
+                }
+                else
+                {
+                    int found = 0;
+                    for (int c = t; c < n; c += int(kThreads))
+                    {
+                        if (!read(c, z)) continue;
+                        const std::uint32_t key = fp32ToOrderedKey(z);
+                        if (key < first || key > last) continue;
+                        add(key);
+                        if (found < kListed) s.list[found][t] = key;
+                        ++found;
+                    }
+                    if (found > kListed) s.overflow = 1;
+                    __syncthreads();
+                    if (!s.overflow) listed = found;
+                    __syncthreads();
+                    if (!t) s.overflow = 0;
                 }
                 __syncthreads();
                 {
@@ -153,13 +166,14 @@ namespace llaminar2::full_vocabulary
                 }
                 if (!t)
                 {
-                    std::uint64_t suffix = 0u;
-                    int b = bins - 1;
-                    for (;; --b)
+                    if (!round)
                     {
-                        suffix += s.bins[b];
-                        if (suffix >= s.target || !b) break;
+                        std::uint64_t total = 0u;
+                        for (int b = 0; b < 16; ++b) total += s.bins[b];
+                        s.target = computeNucleusTarget(u128From64(total), law.topP).lo;
                     }
+                    int b = bins - 1;
+                    for (; b && s.above + s.bins[b] < s.target; --b) s.above += s.bins[b];
                     s.searchLow = s.pivots[b];
                     if (b + 1 < bins) s.searchHigh = s.pivots[b + 1] - 1u;
                 }
