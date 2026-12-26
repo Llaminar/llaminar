@@ -111,13 +111,20 @@ verifier row over the whole vocabulary on each card. At each compared position b
 
 Rejections after every number of accepted proposals occur, as do complete rounds, a wrapped window, stop tokens inside a transaction and sampled frequencies within chance.
 
-**PyTorch**, `9b93d1107`: ordinary decode of V4-Flash `UD-Q8_K_XL` against CPU/FP32 PyTorch on the same file, the three histories of the accuracy panel, whole vocabulary:
-mean KL 0.0135 nats for prefill and 0.0154 for decode, worst row 0.037, same top token on 10 of 10 rows. The logits of the verifier are those of ordinary decode, as shown above.
+**PyTorch**, `9b93d1107`: ordinary decode on two cards against CPU/FP32 PyTorch on the same `UD-Q8_K_XL` file, the three histories of the accuracy panel, whole vocabulary. The logits
+of the verifier are those of ordinary decode, as shown above:
+
+| | Mean KL, prefill | Mean KL, decode | Worst row | Same top token |
+|---|---:|---:|---:|---:|
+| Vision-Exp | 0.0073 nats | 0.0149 nats | 0.0869 | 9 of 10 |
+| V4-Flash | 0.0135 nats | 0.0154 nats | 0.0373 | 10 of 10 |
+
+The other top token of Vision-Exp is a near tie: PyTorch gives the two candidates 24.7% and 23.1%, the cards 22.7% and 24.4%.
 
 **Public commands**, tiny models, `d669e5296`: `V2_Integration_CUDA_DeepSeekV4TinyPublic_*_cuda_tp2_*` holds `serve` (complete, streamed, stop string, seeded, after a
 disconnect, after a restart, with pictures), `oneshot` and a server started from `plan` to ordinary decode. All 5 pass. These drafters have no measured cost, so the depth is fixed.
 
-Open: the public commands on published weights, PyTorch for Vision-Exp, and the mixed placement with this code.
+Open: the public commands on published weights and the mixed placement with this code.
 
 ## GPU runs, December 24
 
