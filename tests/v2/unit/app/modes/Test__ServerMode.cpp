@@ -17,7 +17,6 @@
 #include "app/modes/ServerMode.h"
 #include "mocks/MockOrchestrationRunner.h"
 #include "mocks/MockTokenizer.h"
-#include "app/modes/SerializedInferenceExecutor.h"
 #include "httplib.h"
 
 #include <chrono>
@@ -80,9 +79,8 @@ namespace
      */
     void expectCompletedConnectionReleasesWorker(bool streaming)
     {
-        SerializedInferenceExecutor executor;
         httplib::Server server;
-        configureInferenceHttpServer(server, executor);
+        configureInferenceHttpServer(server, 1);
         server.Get("/response", [streaming](const httplib::Request &, httplib::Response &response) {
             if (streaming)
             {
@@ -146,18 +144,6 @@ TEST(Test__ServerMode, ImageEncoderRetiresBeforeExclusiveRunnerShutdown)
     EXPECT_TRUE(ctx.runner); // terminal metrics still have a live object
 }
 
-TEST(Test__ServerMode, SerializedInferenceTaskQueue_RunsJobsOnOneWorkerThread)
-{
-    SerializedInferenceExecutor executor;
-    std::vector<std::thread::id> worker_ids;
-    for (int i = 0; i < 6; ++i)
-        worker_ids.push_back(executor.tryReserve()->run([] { return std::this_thread::get_id(); }));
-    ASSERT_EQ(worker_ids.size(), 6);
-    EXPECT_NE(worker_ids.front(), std::this_thread::get_id());
-    for (const auto &worker_id : worker_ids)
-        EXPECT_EQ(worker_id, worker_ids.front());
-}
-
 /**
  * @test Small SSE writes must not wait for an ACK of the previous chunk.
  *
@@ -167,9 +153,8 @@ TEST(Test__ServerMode, SerializedInferenceTaskQueue_RunsJobsOnOneWorkerThread)
  */
 TEST(Test__ServerMode, StreamingConnectionDisablesNagle)
 {
-    SerializedInferenceExecutor executor;
     httplib::Server server;
-    configureInferenceHttpServer(server, executor);
+    configureInferenceHttpServer(server, 1);
     socket_t listener = INVALID_SOCKET;
     server.set_socket_options([&](socket_t socket) {
         httplib::default_socket_options(socket);
@@ -195,14 +180,14 @@ TEST(Test__ServerMode, StreamingConnectionDisablesNagle)
     EXPECT_EQ(enabled, 1);
 }
 
-/** @brief An idle non-streaming client cannot retain the serialized worker. */
-TEST(Test__ServerMode, SerializedHTTPConnection_ReleasesWorkerAfterOrdinaryResponse)
+/** @brief An idle non-streaming client cannot retain the only worker. */
+TEST(Test__ServerMode, HTTPConnection_ReleasesWorkerAfterOrdinaryResponse)
 {
     expectCompletedConnectionReleasesWorker(false);
 }
 
 /** @brief Complete SSE data is sent before releasing the worker and connection. */
-TEST(Test__ServerMode, SerializedHTTPConnection_ReleasesWorkerAfterStreamingResponse)
+TEST(Test__ServerMode, HTTPConnection_ReleasesWorkerAfterStreamingResponse)
 {
     expectCompletedConnectionReleasesWorker(true);
 }
@@ -251,3 +236,4 @@ TEST(Test__ServerMode, OpenAIModelDiscoveryRoute_ReturnsLoadedModel)
         response->body,
         R"({"data":[{"created":0,"id":"Qwen3.5-122B-A10B-UD-Q8_K_XL","object":"model","owned_by":"llaminar"}],"object":"list"})");
 }
+

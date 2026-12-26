@@ -21,8 +21,6 @@ extern "C"
         llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes, float *, const float *, int, int,
         float, float, const float *, const float *, std::uint8_t, std::uint8_t, int, void *, CUDAGemvContext *,
         CUDARowMajorWeights **);
-    bool cudaFp32_stage_batched_projection_pointers(const float **, const float **, float **,
-        const float *const *, const float *const *, float *const *, int, int, void *);
 }
 
 /** @test The retained local output/HC component keeps original bytes and records one actual cooperative kernel. */
@@ -43,8 +41,6 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeOutputProjectionAndHCReplay)
     DeviceBuffer<float> aFloat(k * width), bFloat(n * k), partial(n * (k / 32));
     DeviceBuffer<std::uint16_t> aBF16(k * width), b16(n * k);
     DeviceBuffer<std::uint8_t> aQ8(k * (width / 32) * math::kQ8BlockBytes), pack(packBytes + 2 * guard);
-    DeviceBuffer<const float *> aRefs(1), bRefs(1);
-    DeviceBuffer<float *> cRefs(1);
     constexpr int rawWindow = 11;
     const PackedKVEntryFormat rawFormat{128, 64};
     DeviceBuffer<float> rawKV(rawFormat.headDim);
@@ -131,12 +127,10 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeOutputProjectionAndHCReplay)
             const float *hostA[]{a.output};
             const float *hostB[]{static_cast<const float *>(d.weights)};
             float *hostC[]{binding.projection};
-            ASSERT_TRUE(cudaFp32_stage_batched_projection_pointers(aRefs.data, bRefs.data, cRefs.data,
-                hostA, hostB, hostC, 1, ordinal, stream_));
             if (d.encoding == Encoding::FP32)
-                ASSERT_TRUE(cudaFp32_tiny_batched_projection(aRefs.data, bRefs.data, cRefs.data, 1, n, k, 1, ordinal, stream_));
+                ASSERT_TRUE(cudaFp32_tiny_batched_projection(hostA, hostB, hostC, 1, n, k, 1, ordinal, stream_));
             else
-                ASSERT_TRUE(cudaFp32x16_tiny_batched_projection(aRefs.data, bRefs.data, cRefs.data, 1, n, k, 1,
+                ASSERT_TRUE(cudaFp32x16_tiny_batched_projection(hostA, hostB, hostC, 1, n, k, 1,
                     d.encoding == Encoding::BF16 ? 1 : 0, ordinal, stream_));
         }
         gpu_->hcWrite(write, stream_);

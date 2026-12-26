@@ -75,6 +75,13 @@ namespace llaminar2
         std::string rank_file_contents_;
     };
 
+    /** @brief Physical cores that the launcher reserves for every rank of a socket mapping. */
+    struct RankCoreReservation
+    {
+        int cores = 1;           ///< Cores of one rank; the shares of ranks on one socket never overlap.
+        bool one_socket = true;  ///< False if a single rank needs cores of several sockets.
+    };
+
     /**
      * @brief MPI launch configuration
      */
@@ -95,6 +102,7 @@ namespace llaminar2
         std::string omp_proc_bind = "close";
         std::string cpu_set; ///< Optional OpenMPI --cpu-set for explicit CPU NUMA targeting
         std::optional<MPINUMAMapping> numa_mapping; ///< Exact local one-rank-per-observed-NUMA declaration.
+        std::optional<RankCoreReservation> reservation; ///< Of a local socket mapping; absent: one core per OpenMP thread.
     };
 
     /**
@@ -203,6 +211,20 @@ namespace llaminar2
          * buildMPIRunCommand exports the effective value to remote ranks.
          */
         static void configureOpenMPWaitPolicy();
+
+        /**
+         * @brief Physical cores for every rank of a local socket mapping.
+         *
+         * A container or an affinity mask can allow fewer cores than the machine has. MPI refuses to
+         * start if the ranks of a socket ask for more than those.
+         * @param config Launch with its final number of ranks and mapping.
+         * @param topology CPU of the machine.
+         * @param allowed_cores_per_socket Physical cores of each socket that this process may use.
+         * @param wanted_cores Cores that a rank would take if they were all free.
+         * @return At most @p wanted_cores and the rank's share; none if another placement applies.
+         */
+        [[nodiscard]] static std::optional<RankCoreReservation> reserveRankCores(const MPILaunchConfig &config,
+            const CPUTopology &topology, std::span<const int> allowed_cores_per_socket, int wanted_cores);
 
         /**
          * @brief Build mpirun command line for self-launch

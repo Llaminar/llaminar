@@ -87,9 +87,8 @@ namespace llaminar2
                     low_indices[lane] |
                     static_cast<uint8_t>(((high_bits >> lane) & 0x1u) << 3);
                 const float centroid = TQ4_CENTROIDS[index];
-                source_dot_centroids +=
-                    normalized_rotated[coordinate + lane] * centroid;
-                centroid_norm_sq += centroid * centroid;
+                source_dot_centroids = std::fma(normalized_rotated[coordinate + lane], centroid, source_dot_centroids);
+                centroid_norm_sq = std::fma(centroid, centroid, centroid_norm_sq);
             }
         }
         return centroid_norm_sq > 0.0f
@@ -114,7 +113,7 @@ namespace llaminar2
 
         float norm_sq = 0.0f;
         for (int i = 0; i < D; ++i)
-            norm_sq += input[i] * input[i];
+            norm_sq = std::fma(input[i], input[i], norm_sq);
         const float norm = std::sqrt(norm_sq);
         out.norm = norm;
         out.reconstruction_norm = 0.0f;

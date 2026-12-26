@@ -3315,6 +3315,7 @@ namespace llaminar2
             };
             const bool use_cpu_ordinary_greedy_shadow =
                 !runner_->primaryDeviceId().is_gpu() &&
+                skip_decode_logits_.value_or(true) && // Not for a caller who wants to read the logits.
                 active_sampling_params_.is_greedy() &&
                 !active_sampling_params_.has_penalties();
             ScopedCPUOrdinaryGreedyShadowArgmax cpu_ordinary_shadow_scope(

@@ -141,6 +141,17 @@ namespace
     std::vector<ISAPathEntry> compiledPaths()
     {
         std::vector<ISAPathEntry> out;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        // ARM admits the native NEON families only; ISAPath::SCALAR and the
+        // x86 routes are foreign there and fail requireNativeQuantisedISAPath.
+        out.push_back({ISAPath::NEON, "NEON"});
+#if defined(__ARM_FEATURE_DOTPROD)
+        out.push_back({ISAPath::NEON_DOTPROD, "NEON_DOTPROD"});
+#endif
+#if LLAMINAR_COMPILED_WITH_NEON_I8MM
+        out.push_back({ISAPath::NEON_I8MM, "NEON_I8MM"});
+#endif
+#else
 #if defined(__AVX2__) || defined(__AVX512F__)
         out.push_back({ISAPath::AVX2, "AVX2"});
 #endif
@@ -152,6 +163,7 @@ namespace
         {
             out.push_back({ISAPath::SCALAR, "Scalar"});
         }
+#endif
         return out;
     }
 

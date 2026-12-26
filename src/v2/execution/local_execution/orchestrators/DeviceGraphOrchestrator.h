@@ -32,6 +32,8 @@
 #include "ISpeculativeCUDAContinuation.h"
 #include "execution/PromptEmbeddingStaging.h"
 #include "execution/mtp/OrdinaryForwardRetention.h"
+#include "execution/serving/ServingBodySource.h"
+#include "execution/serving/ServingMTPExecutor.h"
 #include "execution/mtp/HostedDeviceGenerationFragment.h"
 #include "kernels/common/DeviceMTPPromptSuffixMath.h"
 #include "../../../execution/moe/MoEOverlayFinitePlacementGraphs.h"
@@ -80,6 +82,9 @@
 #include "../../mtp/OrdinaryGenerationGraphPlan.h"
 #include "../../mtp/MTPVerifierPolicy.h"
 #include "../../mtp/HostedDeviceGenerationLifecycle.h"
+#include "../../serving/CPUServingRecurrentStateBank.h"
+#include "../../serving/CPUServingStateBank.h"
+#include "../../serving/JoinedServingSeatState.h"
 #include "../../../interfaces/IMPITopology.h"          // For interface-based construction
 #include "../../../interfaces/ICollectiveContext.h"    // For interface-based construction
 #include "../../../config/TPDomain.h"                  // For MultiDomainTPConfig (Phase 6.3)
@@ -156,6 +161,7 @@ namespace llaminar2
             AcceptedVerifier,
             CheckpointRestore,
             VisibleZeroHiddenBootstrap,
+            ServingRows,
         };
 
         /** @brief Immutable identity of one current mailbox publication. */
@@ -197,6 +203,8 @@ namespace llaminar2
                 return "checkpoint_restore";
             case Source::VisibleZeroHiddenBootstrap:
                 return "visible_zero_hidden_bootstrap";
+            case Source::ServingRows:
+                return "serving_rows";
             }
             return "invalid";
         }
@@ -237,6 +245,9 @@ namespace llaminar2
         {
             publish(Source::VisibleZeroHiddenBootstrap);
         }
+
+        /** @brief Publish the hidden rows of one CPU serving seat. */
+        void publishServingRows() noexcept { publish(Source::ServingRows); }
 
         /**
          * @brief Acquire immutable evidence for one read-only sidecar use.
@@ -732,6 +743,8 @@ namespace llaminar2
                                     public IMoEOverlayDeviceInferenceBoundary,
                                     public IMoEOverlayDeviceInitialRuntimePublisher,
                                     public IPrefixRestoreSourceRetirement,
+                                    public IServingMTPExecutor,
+                                    public IServingBodySource,
                                     public ISpeculativeCUDAContinuation
     {
         // Pipeline composition borrows participant-local recordings and the
@@ -741,6 +754,73 @@ namespace llaminar2
     public:
         /** @brief Project only original declarative storage owner and host request epoch for complete TP source admission. */
         std::pair<std::shared_ptr<IRetainedGraphStorageBoundary>,std::uint64_t> retainedStorageSourceAdmission() const;
+    private:
+        /** Startup-selected physical cache ownership; never negotiated per forward. */
+        std::shared_ptr<const struct PagedKVInstancePlan> packed_cpu_serving_kv_;
+        /** Admitted geometry of a serving session on a GPU; then this runner has neither a ring nor recurrent state of its own. */
+        std::shared_ptr<const struct GPUServingGeometry> gpu_serving_;
+        std::unique_ptr<class GPUServingRecurrentStateBank> gpu_serving_recurrent_bank_;
+        std::shared_ptr<TensorBase> serving_logits_; ///< Rows x vocabulary, for bodies of several rows.
+        std::vector<std::shared_ptr<IPagedBodyRecorder>> declared_serving_bodies_; ///< Named by the declared graphs of the predictor.
+        std::unique_ptr<class IServingWindowDevice> gpu_serving_window_; ///< Holds captures of this runner, see its reset in the destructor.
+        /** @return Where a body leaves its logits, or null with a reason. */
+        TensorBase *servingBodyLogits(int rows, bool piece, int seats, std::string &error);
+        /** @return The input of a body, the same for its declaration and its capture. */
+        ForwardInput servingBodyInput(const ServingBodyRequest &request, ForwardGraphSubmissionIntent intent) const;
+        /** @return The graph of the predictor for a serving body. Its layers and buffers are those of the model's MTP block. */
+        llaminar2::GraphBuildResult buildServingPredictorGraph(const ForwardInput &input);
+        /** @brief Declare the memory of every predictor body of the session. */
+        bool declareServingPredictorBodies(std::vector<std::unique_ptr<ComputeGraph>> &owned);
+        /** @return MTP owners of the ring route, or nothing in a session on the page pool: its window drafts and verifies itself. */
+        MTPRuntimeConfig ringMTPConfig() const;
+        /** @brief Capture all bodies and build the window. */
+        bool openGPUServingWindow();
+        /**
+         * Request-owned recurrent state of a hybrid model on the packed route.
+         * Present exactly when the packed pool serves a model with GDN layers;
+         * the pool then holds only the attention layers. One seat per serving
+         * seat, zeroed when a seat is retired. Never a second owner beside a
+         * ring cache.
+         */
+        std::unique_ptr<CPUServingRecurrentStateBank> serving_recurrent_bank_;
+        /** The same for a model that lays out its request state itself. */
+        std::unique_ptr<CPUServingStateBank> serving_state_bank_;
+        /** @brief The recurrent bank and what the graph keeps in its arena for every seat, if it does. */
+        std::unique_ptr<JoinedServingSeatState> serving_joined_state_;
+        /** Original startup-owned packed CPU seat for this request. */
+        PooledKVBlockForward *pooled_kv_binding_ = nullptr;
+        /** Original seats for one compact grouped decoder forward. */
+        std::vector<PooledKVBlockForward *> pooled_kv_binding_group_;
+        /** Typed cursor lifecycle: last publication-epoch adopted per binding.
+         * When a binding's epoch advances (truncate/import changed the row
+         * counts) the orchestrator adopts the publication's authoritative
+         * position instead of requiring a host-side cursor setter. */
+        std::uint64_t pooled_cursor_epoch_seen_single_ = 0;
+        std::vector<std::uint64_t> pooled_cursor_epochs_seen_group_;
+        /**
+         * Pooled serving MTP, lent by the serving session for its lifetime
+         * (bindServingMTP): the seat owner of both page classes and the
+         * request-owned MTP state bank. Null outside a pooled MTP session.
+         */
+        PooledServingSlotOwner *serving_mtp_seats_ = nullptr;
+        CPUServingMTPState *serving_mtp_state_ = nullptr;
+        /**
+         * Seats whose verifier transactions stay staged after their forward and
+         * await settleServingVerifier, in row order; empty when there are none.
+         */
+        std::vector<int> serving_verifier_slots_;
+        /** The next pooled forward is a verifier: keep its transactions staged. */
+        bool pooled_verifier_forward_ = false;
+        /** Rows per seat of the latest verifier forward; its logits stay readable until the next forward. */
+        int serving_verifier_rows_ = 0;
+        /** Its rows of every seat, for the stages of the retained verifier graph. */
+        std::vector<int> serving_verifier_lengths_;
+        /** Tokens of the staged verifier: fed token and drafts of one seat after those of the other. */
+        std::vector<int32_t> serving_verifier_tokens_;
+        /** The latest serving forward produced one terminal row in the ordinary logits (MTP prefill). */
+        bool serving_logits_terminal_only_ = false;
+        /** Shifted-history seats of the predictor forward being built, one per request; empty for the ring cache. */
+        std::vector<PooledKVBlockForward *> pooled_shifted_seats_;
     private:
         // Only the original Rank can order these phases across every participant.
         /** @brief Join original prior producers and publish this grouped channel's reset close before any TP peer awaits. */
@@ -868,8 +948,11 @@ namespace llaminar2
              * a concrete weight-manager downcast because arenas, caches, and
              * workspaces are peer allocation owners rather than weight details.
              */
-            std::shared_ptr<PhysicalMemoryAuthority>
-                physical_memory_authority;
+            std::shared_ptr<PhysicalMemoryAuthority> physical_memory_authority;
+            /** Packed CPU serving KV plan admitted by the serving factory. */
+            std::shared_ptr<const PagedKVInstancePlan> packed_cpu_serving_kv;
+            /** Geometry of a serving session on a GPU, admitted by the same plan. */
+            std::shared_ptr<const struct GPUServingGeometry> gpu_serving;
             /** Original paired cold BOM; absent unless this factory owns both CPU sources. */
             std::shared_ptr<const deepseek4::DSparkCPUColdExecutionRequirements> dspark_cpu;
             /** Original paired CUDA cold BOM; absent unless this factory owns the CUDA pair. */
@@ -908,6 +991,65 @@ namespace llaminar2
          */
         [[nodiscard]] static std::unique_ptr<DeviceGraphOrchestrator>
         createForTest(Dependencies deps);
+
+        /**
+         * @brief Attach the seat of one request to the next forwards.
+         *
+         * Every forward graph built while it is attached appends to and reads
+         * from this seat. The caller owns the seat and detaches it with nullptr
+         * before the seat ends.
+         */
+        void setPooledDecodeBinding(PooledKVBlockForward *binding) noexcept
+        {
+            if (pooled_kv_binding_ != binding) pooled_cursor_epoch_seen_single_ = 0;
+            pooled_kv_binding_ = binding;
+        }
+
+        /**
+         * @brief Attach the seats of a grouped decode: one row per request, one graph.
+         *
+         * All members must share one pool and table; each forward checks this.
+         */
+        void setPooledDecodeGroup(std::vector<PooledKVBlockForward *> bindings) noexcept
+        {
+            if (pooled_kv_binding_group_ != bindings) pooled_cursor_epochs_seen_group_.clear();
+            pooled_kv_binding_group_ = std::move(bindings);
+        }
+
+        /**
+         * @brief Test-only: set the host decode cursor for a pooled forward.
+         *
+         * A runner-level truncate/import changes the pooled publication's
+         * row count; the host cursor authority must be re-seated to the
+         * truncated position before the next forward or the pooled gate
+         * refuses (which is exactly the fail-closed contract). This setter
+         * exists only for the runner-level unit fixture to model that
+         * re-seat; production restoration goes through the request/prefix
+         * admission path.
+         */
+        void setPooledDecodeStartPosition(int position) noexcept
+        {
+            if (!state_.positions.empty())
+                state_.positions[0] = position;
+        }
+
+        /**
+         * @brief Test-only: seed the per-REQUEST decode cursors for a GROUPED pooled forward.
+         *
+         * Grouped pooled decode (N bindings, one graph) checks each member's
+         * publication row count against its OWN host cursor row (request r
+         * uses positions[r]). This setter exists only for the runner-level
+         * unit fixture to model re-seating N requests after a shared-prefix
+         * attach; production restoration goes through the request/prefix
+         * admission path.
+         */
+        void setPooledDecodePositions(std::vector<int> positions) noexcept
+        {
+            state_.positions = std::move(positions);
+            if (!state_.sequence_lengths.empty() &&
+                state_.sequence_lengths.size() < state_.positions.size())
+                state_.sequence_lengths.resize(state_.positions.size(), 0);
+        }
 
         /**
          * @brief Construct an isolated orchestrator for model-free unit tests.
@@ -2380,6 +2522,7 @@ namespace llaminar2
         {
             cpu_ordinary_greedy_shadow_argmax_enabled_ = enabled;
         }
+        bool mainLogitsComplete() const override;
         bool consumeUnusedReplicatedMainLogitsPublication() override;
         bool supportsMTPSpecStatePublication() const override;
         bool supportsDeviceResidentMTPSpecStatePublication() const override;
@@ -4201,6 +4344,9 @@ namespace llaminar2
         {
             resetInferenceState(
                 InferenceStateResetRequest::requestBoundary("clear_cache"));
+            // A cleared runner starts every request seat from zero recurrent state.
+            if (auto *state = servingSeatState())
+                state->resetAll();
         }
 
         /** @copydoc IInferenceRunner::purgePrefixCache */
@@ -4330,6 +4476,29 @@ namespace llaminar2
          * @return true if forward pass succeeded
          */
         bool forward_batch(const std::vector<std::vector<int>> &token_batches) override;
+
+        /**
+         * @copydoc IServingBodySource::captureServingBody
+         * @details The recurrent state of a hybrid model lies in the bank of all seats.
+         */
+        std::optional<ServingBody> captureServingBody(const ServingBodyRequest &request, std::string &error) override;
+        /** @copydoc IServingBodySource::pairRows */
+        float *pairRows(int rows) override;
+        /** @return The captured window of a serving session, or null. Its seats are the requests that run together. */
+        class IServingWindowDevice *gpuServingWindow() override;
+
+        /** @brief Why this runner has no serving seats, or empty: they exist only with the paged CPU pool. */
+        std::string servingRowsUnsupportedReason() const override;
+        std::string servingRowError() const override { return serving_row_error_; }
+        /** @brief One forward over the given serving seats (CPU). */
+        bool forwardServingRows(const std::vector<int> &slots,
+                                const std::vector<std::vector<int>> &rows) override;
+
+        /** @brief Row @p row's last-token logits from the latest serving forward. */
+        const float *servingRowLogits(int row) const override;
+
+        /** @brief Clear the recurrent and MTP state of one serving seat (CPU). */
+        bool resetServingRow(int slot) override;
 
         /**
          * @brief Get logits for a specific sequence in batch
@@ -4641,6 +4810,16 @@ namespace llaminar2
          */
         int n_kv_heads() const { return graph_builder_ ? graph_builder_->config().n_kv_heads : 0; }
 
+        void setPooledServingGroup(
+            const std::vector<PooledKVBlockForward *> &bindings) override
+        {
+            setPooledDecodeGroup(bindings);
+        }
+        void setPooledServingBinding(
+            PooledKVBlockForward *binding) override
+        {
+            setPooledDecodeBinding(binding);
+        }
         /**
          * @brief Get cache statistics
          */
@@ -7281,6 +7460,74 @@ namespace llaminar2
                               BufferId terminal_hidden_buffer_id = BufferId::PREFIX_TERMINAL_HIDDEN,
                               bool defer_final_sync = false);
 
+        // ----- Pooled serving MTP (DeviceGraphOrchestratorServingMTP.cpp) -----
+    public:
+        /** @copydoc IInferenceRunner::declareServingWorkspace */
+        bool declareServingWorkspace(const std::vector<PooledKVBlockForward *> &seats, PooledKVBlockForward *shifted) override;
+        /** @copydoc IInferenceRunner::servingSeatState */
+        IServingSeatState *servingSeatState() override
+        {
+            if (serving_joined_state_) return serving_joined_state_.get();
+            if (serving_recurrent_bank_) return serving_recurrent_bank_.get();
+            return serving_state_bank_.get();
+        }
+        /** @copydoc IInferenceRunner::servingMTPExecutor */
+        IServingMTPExecutor *servingMTPExecutor() override;
+        /** @copydoc IServingMTPExecutor::bindServingMTP */
+        bool bindServingMTP(PooledServingSlotOwner *seats, CPUServingMTPState *state) override;
+        /** @copydoc IServingMTPExecutor::maxServingDraftDepth */
+        int maxServingDraftDepth() const override;
+        /** @copydoc IServingMTPExecutor::proposeServingDrafts */
+        bool proposeServingDrafts(std::span<const ServingDraftRequest> requests) override;
+        /** @copydoc IServingMTPExecutor::forwardServingVerifier */
+        bool forwardServingVerifier(std::span<const int> slots, std::span<const int32_t> rows) override;
+        /** @copydoc IServingMTPExecutor::servingVerifierLogits */
+        const float *servingVerifierLogits(int request, int row) const override;
+        /** @copydoc IServingMTPExecutor::settleServingVerifier */
+        bool settleServingVerifier(std::span<const int> accepted_rows) override;
+        /** @brief The runner itself never refuses before submission; the serving adapter's pool gate does. */
+        bool servingVerifierRefusedBeforeSubmission() const override { return false; }
+    private:
+        /** @return Whether the pooled serving route runs MTP on this runner. */
+        bool pooledServingMTP() const;
+        /** @return Most shifted rows one predictor transaction carries (condition rows and input mailbox). */
+        std::size_t servingShiftedRowGroup() const;
+        /** @return RoPE position of the next shifted row of a seat. */
+        int servingShiftedPosition(const PooledKVBlockForward &seat) const;
+        /**
+         * @brief Drop every predictor graph bound to a pooled shifted seat.
+         *
+         * Those graphs' stages borrow the seats; they are retired while the
+         * seats still exist, before the serving session releases them.
+         */
+        void retireServingShiftedSidecarGraphs() noexcept;
+        /**
+         * @brief After a committed main forward on an MTP seat: append the shifted pairs it completes.
+         *
+         * The seat's pending row pairs with the forward's first token; each
+         * forward row but the last pairs with the next token. The final row's
+         * hidden state becomes the seat's pending row.
+         * @param tokens The forward's tokens on this seat (a prompt chunk or a decode row).
+         * @param hidden One main hidden row per token.
+         */
+        bool appendServingShiftedAfterMain(int slot, std::span<const int32_t> tokens,
+                                           std::span<const float> hidden);
+        /**
+         * @brief One predictor transaction over new shifted rows of some seats.
+         * @param slots Their seats.
+         * @param hidden For every seat its row-major main hidden rows, the same number for each.
+         * @param tokens One successor token per hidden row, seat after seat.
+         * @param kv_only Append only (no logits) when true.
+         * @return The rows are committed to the shifted histories.
+         */
+        bool runServingShiftedRows(std::span<const int> slots, std::span<const std::span<const float>> hidden,
+                                   std::span<const int32_t> tokens, bool kv_only);
+        /** @brief The predictor forward behind it, on hidden rows that are in place. */
+        bool runServingPredictor(std::span<const int> slots, TensorBase *hidden, BufferId hidden_id,
+                                 std::span<const int32_t> tokens, bool kv_only, const char *context);
+        /** @brief Propose for requests whose drafts share every predictor forward. */
+        bool proposeServingDraftGroup(std::span<const ServingDraftRequest> requests);
+
         /**
          * @brief Submit one retained depth-zero MTP sidecar transaction.
          *
@@ -7538,6 +7785,8 @@ namespace llaminar2
             int seq_len = 0;
             int batch_size = 1;
             int first_seq_idx = 0;
+            /// Pooled shifted-history seats the graph's stages are bound to; empty for the ring cache.
+            std::vector<PooledKVBlockForward *> pooled_seats;
             bool uses_device_token_ids = false;
             bool uses_device_position_ids = false;
             bool compact_shard_argmax = false;
@@ -7616,6 +7865,7 @@ namespace llaminar2
                 condition_token_slot = -1;
                 condition_token_device = nullptr;
                 position_ids_device = nullptr;
+                pooled_seats.clear();
                 valid = false;
             }
         };
@@ -7936,6 +8186,7 @@ namespace llaminar2
                 MainLogitsPublicationSource::None;
             uint64_t session_epoch = 0;
             bool valid = false;
+            bool best_token_only = false; ///< The producer computed a token, and the tensor keeps an older row.
         };
 
         /** Classify an owned tensor without inferring from graph role or M. */
@@ -9795,6 +10046,12 @@ namespace llaminar2
 
         /// Padded sequence length from last forward_batch() call
         int padded_seq_len_ = 0;
+        /** @brief Rows of terminal logits published by the latest serving forward. */
+        int serving_logits_rows_ = 0;
+        /** @brief Diagnostic of the last failed serving forward. */
+        std::string serving_row_error_;
+        /** @brief Seat of each row of the serving forward in flight. */
+        std::vector<int> serving_row_slots_;
 
         // =========================================================================
         // Snapshot Capture Members

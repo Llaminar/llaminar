@@ -2542,6 +2542,132 @@ TEST_F(Test__CUDAGDNPaddedRealLength, ShortConvEffectivePrefillCapturesAndLaunch
     EXPECT_EQ(tail_abs, 0.0f) << "Captured CUDA short-conv padding rows must be inert";
 }
 
+/**
+ * @brief A prefill chunk leaves the bytes that its rows leave one at a time.
+ *
+ * One kernel computes the rows and replaces the state that its first rows read.
+ * Two chunks follow each other, so the second one reads what the first one wrote.
+ * Live lengths go below, to and across the rows that one lane computes.
+ */
+TEST_F(Test__CUDAGDNPaddedRealLength, ShortConvPrefillIsOneKernelAndEqualsDecodeByteExact)
+{
+    SKIP_IF_NO_CUDA();
+    checkCuda(cudaSetDevice(cuda_ordinal_), "cudaSetDevice");
+    constexpr int kernel_size = 4;
+    for (const int channels : {1, 255, 257, 6144})
+        for (const auto [bucket, live] : std::vector<std::array<int, 2>>{{5, 5}, {16, 1}, {16, 2}, {16, 3}, {16, 8}, {17, 9}, {64, 63}, {512, 512}, {512, 200}})
+        {
+            if (channels == 6144 && bucket < 64) continue;
+            SCOPED_TRACE("channels=" + std::to_string(channels) + " bucket=" + std::to_string(bucket) + " live=" + std::to_string(live));
+            const size_t row = static_cast<size_t>(channels);
+            CudaFloatBuffer weight(makeShortConvWeights(channels, kernel_size)), bias(makeBias(channels));
+            CudaFloatBuffer input(makeSequenceRows(2 * bucket, channels, 2 * bucket, 2 * bucket, 0.013f, 1.7f, 0.031f));
+            CudaFloatBuffer chunked(2 * bucket * row, 91.0f), stepped(2 * bucket * row, -37.0f);
+            CudaIntBuffer live_rows(live);
+            CudaStreamHandle stream;
+            CUDAShortConvolution prefill(cuda_ordinal_), decode(cuda_ordinal_);
+            CudaGDNStateOwner prefill_state(prefill, channels * (kernel_size - 1)), decode_state(decode, channels * (kernel_size - 1));
+            prefill.setGPUStream(stream.stream);
+            decode.setGPUStream(stream.stream);
+            for (int chunk = 0; chunk < 2; ++chunk)
+            {
+                const size_t base = static_cast<size_t>(chunk) * bucket * row;
+                cudaGraph_t graph = nullptr;
+                checkCuda(cudaStreamBeginCapture(stream.stream, cudaStreamCaptureModeGlobal), "begin capture");
+                ASSERT_TRUE(prefill.forwardWithEffectiveSeqLen(input.ptr + base, weight.ptr, bias.ptr, chunked.ptr + base, nullptr,
+                    bucket, channels, kernel_size, live_rows.ptr, true));
+                checkCuda(cudaStreamEndCapture(stream.stream, &graph), "end capture");
+                size_t nodes = 0;
+                checkCuda(cudaGraphGetNodes(graph, nullptr, &nodes), "count nodes");
+                EXPECT_EQ(nodes, 1u);
+                cudaGraphExec_t executable = nullptr;
+                checkCuda(cudaGraphInstantiate(&executable, graph, 0), "instantiate");
+                checkCuda(cudaGraphLaunch(executable, stream.stream), "launch");
+                for (int t = 0; t < live; ++t)
+                    ASSERT_TRUE(decode.forward(input.ptr + base + t * row, weight.ptr, bias.ptr, stepped.ptr + base + t * row,
+                        nullptr, 1, channels, kernel_size, true));
+                checkCuda(cudaStreamSynchronize(stream.stream), "synchronize");
+                checkCuda(cudaGraphExecDestroy(executable), "destroy executable");
+                checkCuda(cudaGraphDestroy(graph), "destroy graph");
+            }
+            const auto got = chunked.toHost(), want = stepped.toHost();
+            for (int chunk = 0; chunk < 2; ++chunk)
+            {
+                const size_t base = static_cast<size_t>(chunk) * bucket * row;
+                EXPECT_EQ(std::memcmp(&got[base], &want[base], live * row * sizeof(float)), 0) << "chunk " << chunk;
+                EXPECT_EQ(maxAbsSpan(got, base + live * row, (bucket - live) * row), 0.0f) << "rows after the live ones";
+            }
+        }
+}
+
+/**
+ * @brief Splitting inside the preparation kernel gives the bytes of splitting first.
+ *
+ * The reference splits the merged projection with its own kernel and then runs the
+ * chunk. The production route takes two kernels for both. Two chunks follow
+ * each other, so the second one starts from the state that the first one left.
+ */
+TEST_F(Test__CUDAGDNPaddedRealLength, MergedPrefillSplitsInItsPreparationByteExact)
+{
+    SKIP_IF_NO_CUDA();
+    checkCuda(cudaSetDevice(cuda_ordinal_), "cudaSetDevice");
+    struct Shape { int key_heads, heads, d_k, d_v, offset, bucket, live; };
+    for (const auto layout : {GDNRecurrenceStateLayout::KeyMajorValueContiguous, GDNRecurrenceStateLayout::ValueMajorKeyContiguous})
+        for (const Shape c : {Shape{16, 16, 128, 128, 0, 9, 9}, {16, 32, 128, 128, 0, 64, 64}, {16, 32, 128, 128, 0, 512, 200},
+                              {4, 6, 64, 96, 3, 33, 1}, {4, 6, 64, 96, 3, 33, 17}, {3, 5, 128, 64, 7, 40, 39}})
+        {
+            SCOPED_TRACE("heads=" + std::to_string(c.key_heads) + "/" + std::to_string(c.heads) + " d_k=" + std::to_string(c.d_k) +
+                " d_v=" + std::to_string(c.d_v) + " offset=" + std::to_string(c.offset) + " bucket=" + std::to_string(c.bucket) +
+                " live=" + std::to_string(c.live) + " layout=" + std::to_string(static_cast<int>(layout)));
+            const int merged_width = 2 * c.key_heads * c.d_k + c.heads * c.d_v, out_width = c.heads * c.d_v;
+            const int state = c.heads * c.d_k * c.d_v;
+            const size_t split = static_cast<size_t>(c.bucket) * c.heads * (2 * c.d_k + c.d_v);
+            const auto rows = [&](int width, float scale) { return makeSequenceRows(2 * c.bucket, width, 2 * c.bucket, 2 * c.bucket, scale, 1.3f, 0.019f); };
+            const auto merged = rows(merged_width, 0.011f), alpha = rows(c.heads, 0.07f), beta = rows(c.heads, 0.05f);
+            CudaFloatBuffer d_merged(merged), a_log(makeBias(c.heads)), dt_bias(makeBias(c.heads));
+            CudaFloatBuffer alpha_one(alpha), beta_one(beta), alpha_two(alpha), beta_two(beta);
+            CudaFloatBuffer out_one(2 * static_cast<size_t>(c.bucket) * out_width, 5.0f), out_two(2 * static_cast<size_t>(c.bucket) * out_width, 5.0f);
+            CudaFloatBuffer scratch_one(split, 0.0f), scratch_two(split, 0.0f);
+            CudaIntBuffer live(c.live);
+            CudaStreamHandle stream;
+            CUDAGatedDeltaNet fused(cuda_ordinal_), reference(cuda_ordinal_);
+            CudaGDNStateOwner fused_state(fused, state, 0, 1, layout), reference_state(reference, state, 0, 1, layout);
+            fused.setGPUStream(stream.stream);
+            reference.setGPUStream(stream.stream);
+            fused.bindDeinterleaveWorkspace(scratch_one.ptr, split);
+            reference.bindDeinterleaveWorkspace(scratch_two.ptr, split);
+            ASSERT_TRUE(fused.supportsPreNormMergedPrefill(1, c.bucket, c.heads, c.d_k, c.d_v, true));
+            const auto live_rows = DeviceRequestRowRanges::deviceCounted(1, c.bucket, live.ptr);
+            for (int chunk = 0; chunk < 2; ++chunk)
+            {
+                const size_t row = static_cast<size_t>(chunk) * c.bucket;
+                cudaGraph_t graph = nullptr;
+                checkCuda(cudaStreamBeginCapture(stream.stream, cudaStreamCaptureModeGlobal), "begin capture");
+                ASSERT_TRUE(fused.forwardPreNormMergedPrefill(d_merged.ptr + row * merged_width, alpha_one.ptr + row * c.heads,
+                    beta_one.ptr + row * c.heads, a_log.ptr, dt_bias.ptr, out_one.ptr + row * out_width,
+                    live_rows, c.key_heads, c.heads, c.d_k, c.d_v, c.offset));
+                checkCuda(cudaStreamEndCapture(stream.stream, &graph), "end capture");
+                size_t nodes = 0;
+                checkCuda(cudaGraphGetNodes(graph, nullptr, &nodes), "count nodes");
+                EXPECT_EQ(nodes, 2u);
+                cudaGraphExec_t executable = nullptr;
+                checkCuda(cudaGraphInstantiate(&executable, graph, 0), "instantiate");
+                checkCuda(cudaGraphLaunch(executable, stream.stream), "launch");
+                float *q = nullptr, *k = nullptr, *v = nullptr;
+                ASSERT_TRUE(reference.deinterleave_qkv_device(d_merged.ptr + row * merged_width, q, k, v, live_rows,
+                    c.key_heads, c.heads, c.d_k, c.d_v, c.offset));
+                ASSERT_TRUE(reference.chunkForwardWithEffectiveSeqLen(q, k, v, alpha_two.ptr + row * c.heads, beta_two.ptr + row * c.heads,
+                    a_log.ptr, dt_bias.ptr, out_two.ptr + row * out_width, nullptr, c.bucket, c.heads, c.d_k, c.d_v, 64, true, live.ptr));
+                checkCuda(cudaStreamSynchronize(stream.stream), "synchronize");
+                checkCuda(cudaGraphExecDestroy(executable), "destroy executable");
+                checkCuda(cudaGraphDestroy(graph), "destroy graph");
+            }
+            const auto got = out_one.toHost(), want = out_two.toHost();
+            EXPECT_EQ(std::memcmp(got.data(), want.data(), got.size() * sizeof(float)), 0);
+            EXPECT_GT(maxAbsSpan(got, 0, static_cast<size_t>(c.live) * out_width), 0.0f);
+        }
+}
+
 TEST_F(Test__CUDAGDNPaddedRealLength, RecurrenceVerifierStateSnapshotRestoresAcceptedRow)
 {
     SKIP_IF_NO_CUDA();

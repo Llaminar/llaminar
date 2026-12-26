@@ -1291,6 +1291,7 @@ namespace llaminar2
         void setMTPAllPositionVerifierSyncDeferralEnabled(bool enabled) override;
         void setMTPMainDecodeSyncDeferralEnabled(bool enabled) override;
         void setCPUOrdinaryGreedyShadowArgmaxEnabled(bool enabled) override;
+        bool mainLogitsComplete() const override;
 
         /**
          * @brief GPU-side greedy sampling for decode

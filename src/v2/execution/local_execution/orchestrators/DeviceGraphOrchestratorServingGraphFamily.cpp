@@ -496,6 +496,17 @@ namespace llaminar2
             return false;
         }
 
+        if (gpu_serving_)
+        {
+            // The window has every graph of this runner.
+            ServingGraphMaterializationPhaseTrace phase(state_.device_id, "serving_window");
+            if (!openGPUServingWindow())
+                return false;
+            serving_graph_family_lifecycle_ = ServingGraphFamilyLifecycle::Sealed;
+            materialized_serving_snapshot_identities_.insert(snapshot_identity);
+            return true;
+        }
+
         if (state_.device_id.is_cpu())
         {
             /*

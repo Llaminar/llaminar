@@ -49,6 +49,7 @@ namespace llaminar2
 
         // Force benchmark mode — this is the whole point of this subcommand
         config.benchmark_mode = true;
+        config.local_requests = true;
 
         if (!command_validation::printConfigErrors(config))
         {

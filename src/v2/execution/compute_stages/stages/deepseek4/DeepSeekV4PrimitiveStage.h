@@ -30,6 +30,8 @@
 
 namespace llaminar2
 {
+class PooledKVBlockForward;
+
 /** @brief Immutable model weight in any native format (Q8_0/BF16/FP32/INT32 payload). */
 struct DeepSeekV4NativeWeightBinding
 {
@@ -214,6 +216,25 @@ public:
     };
     static_assert(StageParamsRequired<Params>);
 
+    /** @brief What a request keeps for one compressor of a layer. */
+    struct ServingCompressor
+    {
+        int section = -1;                      ///< Page section of its records; none if the layer lacks it.
+        float *kv = nullptr, *score = nullptr; ///< Carried rows.
+    };
+    /** @brief What a request keeps for one layer. */
+    struct ServingState
+    {
+        PooledKVBlockForward *seat = nullptr;
+        float *ring = nullptr; ///< Packed raw window.
+        ServingCompressor main, indexer;
+    };
+    /**
+     * @brief Use the state of the requests of a CPU serving step instead of the arena's banks.
+     * @param requests In row order; every request has the same number of rows.
+     */
+    void bindServing(std::vector<ServingState> requests);
+
     /**
      * @brief Validate and seal one operation and construct its backend bundle.
      * @throws std::invalid_argument On type, geometry, capacity, alignment or alias violations.
@@ -288,6 +309,7 @@ private:
     template <typename T, TensorType Type> T *pointer(ArenaBinding<Type> binding, Access access) const;
     deepseek4::RowExtent rowExtent() const;
 
+    std::vector<ServingState> serving_;
     Params params_;
     std::vector<Operand> operands_;
     std::vector<WeightOperand> weights_;

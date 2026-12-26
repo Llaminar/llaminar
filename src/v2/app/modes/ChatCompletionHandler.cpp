@@ -26,6 +26,7 @@
 
 #include "multimodal/ImageIO.h"
 #include "app/modes/ChatCompletionHandler.h"
+#include "app/modes/StreamingDeltaFragments.h"
 #include "app/modes/MoEMovementLedgerJson.h"
 #include "app/modes/PrefixMovementJson.h"
 #include "execution/runner/IOrchestrationRunner.h"
@@ -59,6 +60,16 @@ namespace llaminar2
 {
     namespace
     {
+        /** @brief Admission and both transport loops must agree on the last
+         * output token. Terminal prompt logits can yield one token even
+         * when no more context remains for feeding a generated token. */
+        int outputBudget(int requested, int context, int prompt)
+        {
+            const int remaining = context > 0 ? std::max(1, context - prompt) : 0;
+            if (requested <= 0) return std::max(1, remaining);
+            return remaining > 0 ? std::min(requested, remaining) : requested;
+        }
+
         /**
          * @brief Retain only an incomplete UTF-8 suffix between tokenizer pieces.
          *
@@ -141,43 +152,6 @@ namespace llaminar2
             return value.dump(/*indent=*/-1, /*indent_char=*/' ', /*ensure_ascii=*/false,
                               json::error_handler_t::replace);
         }
-
-        GenerationResult decodeStepWithBudget(IOrchestrationRunner &runner, DecodeStepBudget budget)
-        {
-            struct BudgetGuard
-            {
-                IOrchestrationRunner &runner;
-                ~BudgetGuard() { runner.setDecodeStepTokenBudget(0); }
-            };
-
-            runner.setDecodeStepBudget(budget);
-            BudgetGuard guard{runner};
-            return runner.decodeStep();
-        }
-
-        class RequestCacheCleanup
-        {
-        public:
-            explicit RequestCacheCleanup(IOrchestrationRunner &runner) : runner_(runner) {}
-            ~RequestCacheCleanup() noexcept
-            {
-                try
-                {
-                    runner_.clearCache();
-                }
-                catch (const std::exception &e)
-                {
-                    LOG_WARN("[ChatCompletion] request cleanup failed: " << e.what());
-                }
-                catch (...)
-                {
-                    LOG_WARN("[ChatCompletion] request cleanup failed with unknown exception");
-                }
-            }
-
-        private:
-            IOrchestrationRunner &runner_;
-        };
 
         const char *boolString(bool value)
         {
@@ -392,13 +366,6 @@ namespace llaminar2
                 cache["movement_epochs"] = prefixMovementStagesJson(prefix.movement_stages);
             }
             return result;
-        }
-
-        bool runChatMoERebalanceMaintenance(
-            IOrchestrationRunner &runner,
-            uint64_t committed_tokens)
-        {
-            return runner.maybeApplyMoERebalance(committed_tokens);
         }
 
         /** @brief Validate the OpenAI function-name grammar before prompt insertion. */
@@ -742,18 +709,6 @@ namespace llaminar2
         const std::string &detail)
     {
         LOG_ERROR("[ChatCompletion] " << phase << " failed with unhandled exception: " << detail);
-        try
-        {
-            runner_.clearCache();
-        }
-        catch (const std::exception &cleanup_error)
-        {
-            LOG_ERROR("[ChatCompletion] request cleanup failed: " << cleanup_error.what());
-        }
-        catch (...)
-        {
-            LOG_ERROR("[ChatCompletion] request cleanup failed with unknown exception");
-        }
 
         ChatCompletionResponse response;
         response.ok = false;
@@ -1070,6 +1025,52 @@ namespace llaminar2
         if (body.contains("model"))
             request.model = body["model"].get<std::string>();
 
+        // §8.4 standard retention fields: exact typed parse with precise
+        // invalid_request_error for a mistyped or unsupported value (never a
+        // silent remap; absent value -> code-owned default class).
+        for (const auto *field : {"prompt_cache_retention", "prompt_cache_key"})
+        {
+            if (!body.contains(field)) continue;
+            if (!body[field].is_string())
+            {
+                error_out.http_status = 400;
+                error_out.json_body = dumpJsonForHttp({{"error", {
+                    {"message", std::string(field) + " must be a string"},
+                    {"type", "invalid_request_error"}}}});
+                return std::nullopt;
+            }
+        }
+        if (body.contains("prompt_cache_retention"))
+            request.prompt_cache_retention =
+                body["prompt_cache_retention"].get<std::string>();
+        if (body.contains("prompt_cache_key"))
+            request.prompt_cache_key = body["prompt_cache_key"].get<std::string>();
+        // Validate the two wire fields independently before combining them.
+        // An invalid shorter value must not disappear behind a valid 24h.
+        const auto invalid_cache_field = [&](const char *message) {
+            error_out.http_status = 400;
+            error_out.json_body = dumpJsonForHttp({{"error", {
+                {"message", message}, {"type", "invalid_request_error"}}}});
+            return std::nullopt;
+        };
+        if (body.contains("prompt_cache_retention") &&
+            request.prompt_cache_retention != "in_memory" && request.prompt_cache_retention != "24h")
+            return invalid_cache_field("prompt_cache_retention must be in_memory or 24h");
+        if (body.contains("prompt_cache_options"))
+        {
+            const auto &options = body["prompt_cache_options"];
+            if (!options.is_object())
+                return invalid_cache_field("prompt_cache_options must be an object");
+            if (options.contains("ttl"))
+            {
+                const auto &ttl = options["ttl"];
+                if (ttl != "30m" && ttl != "12h")
+                    return invalid_cache_field("prompt_cache_options.ttl must be 30m or 12h");
+                if (request.prompt_cache_retention != "24h")
+                    request.prompt_cache_retention = ttl.get<std::string>();
+            }
+        }
+
         // Sampling parameters — track which fields the client explicitly specified.
         // Fields not set by the client will be filled in from model-recommended defaults
         // during setupInference(), per-field (not all-or-nothing).
@@ -1341,25 +1342,26 @@ namespace llaminar2
         if (request.reasoning_effort && *request.reasoning_effort == "none")
             return false;
         return request.enable_thinking.value_or(
-            runner_.getDefaultThinkingMode() == ThinkingMode::Enabled);
+            metadata_.default_thinking == ThinkingMode::Enabled);
     }
 
     int ChatCompletionHandler::setupInference(
+        IRequestGenerationLane &lane,
         const ChatCompletionRequest &request,
         ChatCompletionResponse &error_out,
         std::vector<int32_t> &input_ids,
         HttpRuntimeStats::Request *observation)
     {
-        // Clear KV cache for fresh conversation
-        runner_.clearCache();
+        // Fresh generation state for this request
+        lane.beginRequest(request.prompt_cache_retention, request.prompt_cache_key);
 
         // Per-field merge of model-recommended defaults: the model defaults apply to
         // any field the client did NOT explicitly set. Use the loaded revision
         // and the same reasoning mode as the template: architecture-only defaults
         // incorrectly penalize Qwen3.8's thinking continuations.
         SamplingParams effective = request.sampling;
-        SamplingParams model_defaults = runner_.getRecommendedSamplingParams(
-            thinkingEnabled(request) ? ThinkingMode::Enabled : ThinkingMode::Disabled);
+        const SamplingParams &model_defaults =
+            thinkingEnabled(request) ? metadata_.recommended_thinking : metadata_.recommended_plain;
         const auto &set_ = request.sampling_set;
 
         if (!set_.temperature)
@@ -1386,6 +1388,10 @@ namespace llaminar2
             effective.dry_penalty_last_n = model_defaults.dry_penalty_last_n;
         if (!set_.dry_sequence_breakers)
             effective.dry_sequence_breakers = model_defaults.dry_sequence_breakers;
+        effective.dry_breaker_tokens.clear();
+        if (effective.dry_multiplier != 0.0f)
+            for (const auto &breaker : effective.dry_sequence_breakers)
+                effective.dry_breaker_tokens.push_back(tokenizer_.encode(breaker, /*add_bos=*/false, /*add_eos=*/false));
 
         LOG_DEBUG("[ChatCompletion] Sampling params (user-set fields marked *): "
                   << "temp=" << effective.temperature << (set_.temperature ? "* " : " ")
@@ -1397,7 +1403,8 @@ namespace llaminar2
 
         try
         {
-            runner_.setSamplingParams(effective);
+            // A session on the pool has DRY on the device, and a request with DRY drafts nothing there.
+            if (!metadata_.serves_batch) requireSupportedMTPSamplingRequest(metadata_.device, metadata_.mtp, effective);
         }
         catch (const UnsupportedMTPSamplingRequest &error)
         {
@@ -1410,6 +1417,7 @@ namespace llaminar2
                 {"param", UnsupportedMTPSamplingRequest::parameter}}}});
             return -1;
         }
+        lane.setSamplingParams(effective);
         /*
          * Stop policy is part of request admission, just like sampling policy.
          * In particular, a captured MTP verifier must see ChatML terminators on
@@ -1419,7 +1427,10 @@ namespace llaminar2
          * authority that clips a transaction after later verifier rows have
          * already mutated KV or recurrent state.
          */
-        runner_.setStopTokens(tokenizer_.stop_tokens());
+        {
+            const auto stop_tokens = tokenizer_.stop_tokens();
+            lane.setStopTokens(std::vector<int32_t>(stop_tokens.begin(), stop_tokens.end()));
+        }
 
         // Images: render each as the model's placeholder part, decode its
         // data: URL, and expand the placeholder tokens after encoding.
@@ -1491,8 +1502,10 @@ namespace llaminar2
             multimodal::ExpandedPrompt expanded;
             try
             {
-                expanded = image_encoder_->expand(
-                    std::vector<std::int32_t>(token_ids.begin(), token_ids.end()), images);
+                runner_reads_([&](IOrchestrationRunner &) {
+                    expanded = image_encoder_->expand(
+                        std::vector<std::int32_t>(token_ids.begin(), token_ids.end()), images);
+                });
             }
             catch (const std::invalid_argument &error)
             {
@@ -1518,13 +1531,7 @@ namespace llaminar2
                 error_out.json_body = dumpJsonForHttp(err);
                 return -1;
             }
-            if (!runner_.setNextPromptEmbeddingRows(std::move(expanded.rows)))
-            {
-                error_out.http_status = 500;
-                error_out.json_body = dumpJsonForHttp({{"error", {
-                    {"message", "Runner rejected image input: " + runner_.lastError()}, {"type", "server_error"}}}});
-                return -1;
-            }
+            lane.setPromptRows(std::move(expanded.rows));
         }
 
         int prompt_tokens = static_cast<int>(token_ids.size());
@@ -1557,17 +1564,15 @@ namespace llaminar2
         }
 
         const auto prefill_start = SteadyClock::now();
-        if (observation)
-            observation->prefillStarted(prefill_start);
-        if (!runner_.prefill(input_ids))
+        lane.setOutputBudget(outputBudget(request.max_tokens, max_context, prompt_tokens));
+        if (!lane.prefill(input_ids, {.started = [&](SteadyClock::time_point at) { if (observation) observation->prefillStarted(at); },
+                .ready = [&](SteadyClock::time_point at) { if (observation) observation->prefillFinished(at); }}))
         {
             error_out.http_status = 500;
-            json err = {{"error", {{"message", std::string("Prefill failed: ") + runner_.lastError()}, {"type", "server_error"}}}};
+            json err = {{"error", {{"message", std::string("Prefill failed: ") + lane.lastError()}, {"type", "server_error"}}}};
             error_out.json_body = dumpJsonForHttp(err);
             return -1;
         }
-        if (observation)
-            observation->prefillFinished();
         if (traceGeneratedTokensEnabled())
         {
             LOG_INFO("[ChatCompletion/trace] prefill_ms="
@@ -1597,11 +1602,12 @@ namespace llaminar2
             observation.fail(response.http_status);
             return response;
         }
-        RequestCacheCleanup request_cleanup(runner_);
+        // A lane owns the generation state of one attempt and retires it.
+        auto lane = lane_factory_();
         ChatCompletionRequest active_request = request;
         std::vector<int32_t> input_ids;
 
-        int prompt_tokens = setupInference(active_request, response, input_ids, &observation);
+        int prompt_tokens = setupInference(*lane, active_request, response, input_ids, &observation);
         if (prompt_tokens < 0)
         {
             observation.fail(response.http_status);
@@ -1611,7 +1617,7 @@ namespace llaminar2
         const int max_context = runner_.config().max_seq_len;
         const bool tools_enabled = toolCallParsingEnabled(request);
         const ToolCallFormat tool_format =
-            tools_enabled ? runner_.getToolCallFormat() : ToolCallFormat::NONE;
+            tools_enabled ? metadata_.tool_call_format : ToolCallFormat::NONE;
         const json admitted_tools =
             tools_enabled ? admittedToolDefinitions(request) : json::array();
         const bool repair_eligible =
@@ -1638,7 +1644,7 @@ namespace llaminar2
         std::vector<int32_t> stop_thinking_tokens;
         if (thinking_budget_requested)
         {
-            std::string stop_prompt = runner_.getStopThinkingPrompt();
+            std::string stop_prompt = metadata_.stop_thinking_prompt;
             if (!stop_prompt.empty())
             {
                 /*
@@ -1662,15 +1668,6 @@ namespace llaminar2
             }
         }
 
-        auto rebalance_error = [&]() -> ChatCompletionResponse
-        {
-            response.http_status = 500;
-            json err = {{"error", {{"message", "MoE rebalance failed"}, {"type", "server_error"}}}};
-            response.json_body = dumpJsonForHttp(err);
-            observation.fail(response.http_status);
-            return response;
-        };
-
         std::string content;
         std::string reasoning_content;
         // Allocate only for an explicitly requested terminal observation. The
@@ -1691,19 +1688,7 @@ namespace llaminar2
 
         for (int repair_attempt = 0;; ++repair_attempt)
         {
-            // Resolve effective max_tokens bounded by remaining context capacity
-            // (max_seq_len - prompt_tokens, minimum 1 when a prompt exactly fills
-            // the context window so the prefill terminal logits can still emit one
-            // token) so explicit max_tokens == context_length terminates cleanly
-            // with finish_reason="length".
-            const int remaining_context =
-                (max_context > 0) ? std::max(1, max_context - prompt_tokens) : 0;
-            const int effective_max_tokens =
-                (request.max_tokens > 0)
-                    ? (remaining_context > 0
-                           ? std::min(request.max_tokens, remaining_context)
-                           : request.max_tokens)
-                    : std::max(1, remaining_context);
+            const int effective_max_tokens = outputBudget(request.max_tokens, max_context, prompt_tokens);
 
             content.clear();
             reasoning_content.clear();
@@ -1746,7 +1731,7 @@ namespace llaminar2
                     step_forced = true;
                     const int32_t forced_token = stop_thinking_tokens[stop_thinking_idx++];
                     const auto forced_start = SteadyClock::now();
-                    GenerationResult result = runner_.forceDecodeToken(forced_token);
+                    GenerationResult result = lane->forceDecodeToken(forced_token);
                     if (traceGeneratedTokensEnabled())
                     {
                         LOG_INFO("[ChatCompletion/trace] forceDecodeToken token="
@@ -1773,7 +1758,7 @@ namespace llaminar2
                     const int remaining = effective_max_tokens - attempt_completion_tokens;
                     const int step_budget = thinking_budget_active ? 1 : remaining;
                     const auto decode_start = SteadyClock::now();
-                    GenerationResult result = decodeStepWithBudget(runner_, DecodeStepBudget::capped(remaining, step_budget));
+                    GenerationResult result = lane->decodeStep(step_budget);
                     if (traceGeneratedTokensEnabled())
                     {
                         LOG_INFO("[ChatCompletion/trace] decodeStep budget="
@@ -1881,12 +1866,6 @@ namespace llaminar2
                     }
                 }
 
-                if (!step_tokens.empty())
-                {
-                    if (!runChatMoERebalanceMaintenance(
-                            runner_, step_tokens.size()))
-                        return rebalance_error();
-                }
                 if (step_context_limit && !stop_generation)
                 {
                     finish_reason = "length";
@@ -1921,16 +1900,18 @@ namespace llaminar2
                          << (repair_attempt + 1) << "/" << (kMaxMalformedToolCallRetries + 1)
                          << ", error: " << tool_result.malformed_tool_calls.front().error
                          << "); feeding error back to model for self-repair");
-                const auto prior_summary = runner_.requestRuntimeSummary();
+                const auto prior_summary = lane->requestRuntimeSummary();
                 active_request.messages.push_back(ChatMessage{"assistant", content});
                 active_request.messages.push_back(ChatMessage{
                     "user", buildToolCallRepairUserMessage(tool_result.malformed_tool_calls)});
                 ChatCompletionResponse retry_error;
                 std::vector<int32_t> retry_input_ids;
+                auto retry_lane = lane_factory_();
                 const int retry_prompt_tokens =
-                    setupInference(active_request, retry_error, retry_input_ids, nullptr);
+                    setupInference(*retry_lane, active_request, retry_error, retry_input_ids, nullptr);
                 if (retry_prompt_tokens >= 0)
                 {
+                    lane = std::move(retry_lane);
                     prompt_tokens = retry_prompt_tokens;
                     input_ids = std::move(retry_input_ids);
                     continue;
@@ -1944,11 +1925,11 @@ namespace llaminar2
         }
 
         observation.decodeFinished();
-        runner_.flushStageTimeline();
+        lane->flushStageTimeline();
         // Read once after the terminal result, before RAII request cleanup.
         // Logging and the opt-in response see the same immutable outcome.
         const auto runtime_summary =
-            cached_runtime_summary ? *cached_runtime_summary : runner_.requestRuntimeSummary();
+            cached_runtime_summary ? *cached_runtime_summary : lane->requestRuntimeSummary();
         logRuntimeStateSummary(runtime_summary, "non-streaming");
 
         // Build response metadata
@@ -2000,15 +1981,18 @@ namespace llaminar2
         if (request.runtime_output == CompletionRuntimeOutput::Include)
         {
             json_response["runtime_summary"] = runtimeSummaryJson(runtime_summary);
-            json_response["runtime_summary"]["expert_optimization"] =
-                moeOptimizationStatusJson(runner_.moeOptimizationStatus());
+            // Mutable runner state is read on the runner's owning thread.
             // This is an immutable, already-published ledger, not a request
             // reset or maintenance join. Keep it out of routine INFO logging:
             // only an explicit terminal representation pays the copy cost.
-            json_response["runtime_summary"]["expert_movement"] =
-                moeMovementLedgerJson(runner_.moeOptimizationMovementLedger());
-            json_response["runtime_summary"]["expert_movement_topology"] =
-                moeMovementTopologyJson(runner_.moeOptimizationMovementTopology());
+            runner_reads_([&](IOrchestrationRunner &runner) {
+                json_response["runtime_summary"]["expert_optimization"] =
+                    moeOptimizationStatusJson(runner.moeOptimizationStatus());
+                json_response["runtime_summary"]["expert_movement"] =
+                    moeMovementLedgerJson(runner.moeOptimizationMovementLedger());
+                json_response["runtime_summary"]["expert_movement_topology"] =
+                    moeMovementTopologyJson(runner.moeOptimizationMovementTopology());
+            });
         }
 
         response.ok = true;
@@ -2059,11 +2043,12 @@ namespace llaminar2
             observation.fail(response.http_status);
             return response;
         }
-        RequestCacheCleanup request_cleanup(runner_);
+        // A lane owns the generation state of one attempt and retires it.
+        auto lane = lane_factory_();
         ChatCompletionRequest active_request = request;
         std::vector<int32_t> input_ids;
 
-        int prompt_tokens = setupInference(active_request, response, input_ids, &observation);
+        int prompt_tokens = setupInference(*lane, active_request, response, input_ids, &observation);
         if (prompt_tokens < 0)
         {
             observation.fail(response.http_status);
@@ -2095,11 +2080,15 @@ namespace llaminar2
             std::string sse_line = "data: " + dumpJsonForHttp(chunk) + "\n\n";
             return chunk_cb(sse_line);
         };
-        auto emit_chunk = [&](const json &delta, const char *finish_reason) -> bool
+        auto emit_one_chunk = [&](const json &delta, const char *finish_reason) -> bool
         {
             json choice = {{"index", 0}, {"delta", delta},
                            {"finish_reason", finish_reason ? json(finish_reason) : json(nullptr)}};
-            const bool delivered = emit_payload(json::array({choice}), nullptr);
+            return emit_payload(json::array({choice}), nullptr);
+        };
+        auto emit_chunk = [&](const json &delta, const char *finish_reason) -> bool
+        {
+            const bool delivered = streaming_detail::publishDeltaFragments(delta, finish_reason, emit_one_chunk);
             if (delivered && (delta.contains("content") || delta.contains("reasoning_content") ||
                               delta.contains("tool_calls")))
                 observation.outputPublished();
@@ -2139,7 +2128,7 @@ namespace llaminar2
         std::vector<int32_t> stop_thinking_tokens;
         if (thinking_budget_requested)
         {
-            std::string stop_prompt = runner_.getStopThinkingPrompt();
+            std::string stop_prompt = metadata_.stop_thinking_prompt;
             if (!stop_prompt.empty())
             {
                 /*
@@ -2167,7 +2156,7 @@ namespace llaminar2
         // only answer content can become an executable model-native call.
         const bool has_tools = toolCallParsingEnabled(request);
         const ToolCallFormat tool_format =
-            has_tools ? runner_.getToolCallFormat() : ToolCallFormat::NONE;
+            has_tools ? metadata_.tool_call_format : ToolCallFormat::NONE;
         const json admitted_tools =
             has_tools ? admittedToolDefinitions(request) : json::array();
         const bool repair_eligible =
@@ -2183,34 +2172,9 @@ namespace llaminar2
         bool client_connected = true;
         std::optional<RequestRuntimeSummary> cached_runtime_summary;
 
-        auto emit_rebalance_error = [&]() -> ChatCompletionResponse
-        {
-            json error_data = {{"error", "MoE rebalance failed"}};
-            emit_chunk(error_data, "stop");
-            chunk_cb("data: [DONE]\n\n");
-            response.ok = false;
-            response.http_status = 500;
-            json err = {{"error", {{"message", "MoE rebalance failed"}, {"type", "server_error"}}}};
-            response.json_body = dumpJsonForHttp(err);
-            observation.fail(response.http_status);
-            return response;
-        };
-
         for (int repair_attempt = 0;; ++repair_attempt)
         {
-            // Resolve effective max_tokens bounded by remaining context capacity
-            // (max_seq_len - prompt_tokens, minimum 1 when a prompt exactly fills
-            // the context window so the prefill terminal logits can still emit one
-            // token) so explicit max_tokens == context_length terminates cleanly
-            // with finish_reason="length".
-            const int remaining_context =
-                (max_context > 0) ? std::max(1, max_context - prompt_tokens) : 0;
-            const int effective_max_tokens =
-                (request.max_tokens > 0)
-                    ? (remaining_context > 0
-                           ? std::min(request.max_tokens, remaining_context)
-                           : request.max_tokens)
-                    : std::max(1, remaining_context);
+            const int effective_max_tokens = outputBudget(request.max_tokens, max_context, prompt_tokens);
 
             StreamingThinkSplitter splitter;
             if (use_think_split)
@@ -2349,7 +2313,7 @@ namespace llaminar2
                     step_forced = true;
                     const int32_t forced_token = stop_thinking_tokens[stop_thinking_idx++];
                     const auto forced_start = SteadyClock::now();
-                    GenerationResult result = runner_.forceDecodeToken(forced_token);
+                    GenerationResult result = lane->forceDecodeToken(forced_token);
                     if (traceGeneratedTokensEnabled())
                     {
                         LOG_INFO("[ChatCompletion/trace] stream forceDecodeToken token="
@@ -2389,7 +2353,7 @@ namespace llaminar2
                               ChatCompletionHandler::
                                   kStreamingPublicationWindowTokens);
                     const auto decode_start = SteadyClock::now();
-                    GenerationResult result = decodeStepWithBudget(runner_, DecodeStepBudget::capped(remaining, step_budget));
+                    GenerationResult result = lane->decodeStep(step_budget);
                     if (traceGeneratedTokensEnabled())
                     {
                         LOG_INFO("[ChatCompletion/trace] stream decodeStep budget="
@@ -2423,10 +2387,6 @@ namespace llaminar2
                     step_complete = result.is_complete;
                     step_context_limit = result.reached_context_limit;
                 }
-
-                if (!runChatMoERebalanceMaintenance(
-                        runner_, step_tokens.size()))
-                    return emit_rebalance_error();
 
                 total_committed_tokens += static_cast<int>(step_tokens.size());
                 for (size_t token_idx = 0;
@@ -2558,7 +2518,7 @@ namespace llaminar2
                          << (repair_attempt + 1) << "/" << (kMaxMalformedToolCallRetries + 1)
                          << ", error: " << malformed_diagnostics.front().error
                          << "); feeding error back to model for self-repair");
-                const auto prior_summary = runner_.requestRuntimeSummary();
+                const auto prior_summary = lane->requestRuntimeSummary();
                 const std::string failed_assistant_output =
                     attempt_streamed_content + held_malformed_content;
                 active_request.messages.push_back(
@@ -2567,10 +2527,12 @@ namespace llaminar2
                     "user", buildToolCallRepairUserMessage(malformed_diagnostics)});
                 ChatCompletionResponse retry_error;
                 std::vector<int32_t> retry_input_ids;
+                auto retry_lane = lane_factory_();
                 const int retry_prompt_tokens =
-                    setupInference(active_request, retry_error, retry_input_ids, nullptr);
+                    setupInference(*retry_lane, active_request, retry_error, retry_input_ids, nullptr);
                 if (retry_prompt_tokens >= 0)
                 {
+                    lane = std::move(retry_lane);
                     prompt_tokens = retry_prompt_tokens;
                     input_ids = std::move(retry_input_ids);
                     continue;
@@ -2587,9 +2549,9 @@ namespace llaminar2
         }
 
         observation.decodeFinished();
-        runner_.flushStageTimeline();
+        lane->flushStageTimeline();
         const auto runtime_summary =
-            cached_runtime_summary ? *cached_runtime_summary : runner_.requestRuntimeSummary();
+            cached_runtime_summary ? *cached_runtime_summary : lane->requestRuntimeSummary();
         logRuntimeStateSummary(runtime_summary, "streaming");
 
         if (!client_connected)

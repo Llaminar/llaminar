@@ -41,8 +41,6 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentPrefillFloatingTileReplay)
     DeviceBuffer<float> weights32(maxColumns * maxReduction);
     DeviceBuffer<std::uint16_t> weights16(maxColumns * maxReduction);
     DeviceBuffer<unsigned> counts(5);
-    DeviceBuffer<const float *> aRefs(1), bRefs(1);
-    DeviceBuffer<float *> cRefs(1);
     const std::vector<float> poison(output.count, -1503.125f);
     const auto bits = [](float value) { std::uint32_t word; std::memcpy(&word, &value, sizeof(word)); return word; };
     unsigned frame = 0u;
@@ -98,13 +96,11 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentPrefillFloatingTileReplay)
                 {
                     const float *hostA[]{input.data}, *hostB[]{static_cast<const float *>(weights)};
                     float *hostC[]{output.data + 1};
-                    ASSERT_TRUE(cudaFp32_stage_batched_projection_pointers(aRefs.data, bRefs.data, cRefs.data,
-                        hostA, hostB, hostC, 1, ordinal, stream_));
                     if (encoding == Encoding::FP32)
-                        ASSERT_TRUE(cudaFp32_tiny_batched_projection(aRefs.data, bRefs.data, cRefs.data,
+                        ASSERT_TRUE(cudaFp32_tiny_batched_projection(hostA, hostB, hostC,
                             static_cast<int>(rows), static_cast<int>(columns), static_cast<int>(reduction), 1, ordinal, stream_));
                     else
-                        ASSERT_TRUE(cudaFp32x16_tiny_batched_projection(aRefs.data, bRefs.data, cRefs.data,
+                        ASSERT_TRUE(cudaFp32x16_tiny_batched_projection(hostA, hostB, hostC,
                             static_cast<int>(rows), static_cast<int>(columns), static_cast<int>(reduction), 1,
                             encoding == Encoding::BF16 ? 1 : 0, ordinal, stream_));
                 }

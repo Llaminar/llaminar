@@ -93,8 +93,9 @@ TEST(NUMATopologyCPUList, CPULessMemoryNodesAreNotCPUEndpoints)
 /** @test The device registry's CPU endpoints are exactly NodeTopology's nodes. */
 TEST(NUMATopologyCPUList, RegistryCPUEndpointsFollowNodeTopology)
 {
-    if (!std::filesystem::exists("/sys/devices/system/node"))
-        GTEST_SKIP() << "Host exposes no NUMA sysfs";
+    // Host-independent: with sysfs present the registry registers NodeTopology's
+    // nodes verbatim; without it both sides fall back to the single implicit
+    // node 0. The assertion holds on every host, so it never skips.
     auto &registry = llaminar2::DeviceRegistry::instance();
     registry.discover();
     std::vector<int> registered;

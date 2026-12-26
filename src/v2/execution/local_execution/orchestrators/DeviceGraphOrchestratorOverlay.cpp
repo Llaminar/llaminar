@@ -3,6 +3,9 @@
  * @brief DeviceGraphOrchestrator method shard (60110..65100).
  */
 #include "DeviceGraphOrchestratorInternal.h"
+#include "execution/serving/GPUServingGeometry.h"
+#include "execution/serving/GPUServingRecurrentStateBank.h"
+#include "kernels/common/PagedBodyRecorder.h"
 #include <chrono>
 #include <iomanip>
 #include "utils/DebugEnv.h"
@@ -1335,6 +1338,158 @@ namespace llaminar2
         return true;
     }
 
+    std::string DeviceGraphOrchestrator::servingRowsUnsupportedReason() const
+    {
+        if (packed_cpu_serving_kv_ || gpu_serving_window_) return {};
+        if (!state_.device_id.is_cpu())
+            return "continuous batching on " + state_.device_id.toString() +
+                   " requires GPU retained serving execution, which is not implemented yet";
+        return "this configuration has no paged KV pool (see the startup log for the reason)";
+    }
+
+    bool DeviceGraphOrchestrator::forwardServingRows(
+        const std::vector<int> &slots,
+        const std::vector<std::vector<int>> &rows)
+    {
+        serving_row_error_.clear();
+        serving_logits_rows_ = 0;
+        auto fail = [&](const std::string &reason) {
+            serving_row_error_ = reason;
+            LOG_ERROR("[DeviceGraphOrchestrator] " << reason);
+            return false;
+        };
+        if (!packed_cpu_serving_kv_)
+            return fail("Serving rows are unsupported on this runner: " + servingRowsUnsupportedReason());
+        if (rows.empty() || rows.size() != slots.size() ||
+            static_cast<int>(rows.size()) > state_.batch_size)
+        {
+            return fail("Serving rows " + std::to_string(rows.size()) + " outside capacity " +
+                        std::to_string(state_.batch_size));
+        }
+        const bool grouped = !pooled_kv_binding_group_.empty();
+        const bool single = pooled_kv_binding_ != nullptr;
+        if (single == grouped || (single && rows.size() != 1) ||
+            (grouped && rows.size() != pooled_kv_binding_group_.size()))
+            return fail("Packed serving forward has no matching owner set");
+
+        std::vector<bool> used(static_cast<std::size_t>(state_.batch_size), false);
+        for (std::size_t row = 0; row < rows.size(); ++row)
+        {
+            const int slot = slots[row];
+            if (slot < 0 || slot >= state_.batch_size || used[static_cast<std::size_t>(slot)] ||
+                rows[row].empty() || (grouped && rows[row].size() != 1))
+                return fail("Serving row " + std::to_string(row) + " has an invalid slot or live shape");
+            const auto *seat = grouped ? pooled_kv_binding_group_[row] : pooled_kv_binding_;
+            if (!seat || !seat->requestId() || seat->slot() != slot)
+                return fail("Packed serving row does not name its original live slot");
+            const int position = seat->position();
+            if (position < 0 || position > state_.max_seq_len ||
+                rows[row].size() > static_cast<std::size_t>(state_.max_seq_len - position))
+                return fail("Serving row " + std::to_string(row) + " exceeds the admitted context");
+            used[static_cast<std::size_t>(slot)] = true;
+        }
+
+        // The LM head ordinarily computes one row (the last physical row of
+        // the whole batch). Serving needs each row's own last real token, so
+        // select exactly those terminal rows: row r is padded to the widest
+        // row, hence its terminal is r*width + len_r - 1.
+        int width = 0;
+        for (const auto &row : rows)
+            width = std::max(width, static_cast<int>(row.size()));
+        std::vector<int> terminal_rows;
+        terminal_rows.reserve(rows.size());
+        for (size_t row = 0; row < rows.size(); ++row)
+            terminal_rows.push_back(static_cast<int>(row) * width +
+                                    static_cast<int>(rows[row].size()) - 1);
+        const int row_count = static_cast<int>(rows.size());
+        // With MTP retained, all-position logits also select the grouped
+        // verifier's serial-decode program. A single seat's prompt chunk keeps
+        // the ordinary prefill program instead: its terminal row is the
+        // forward's own last row, the ordinary logits output.
+        const bool mtp_seats = pooledServingMTP() && serving_mtp_state_ != nullptr;
+        serving_logits_terminal_only_ = mtp_seats && single;
+        // An earlier pipeline stage hands all its rows on and has no logits.
+        const bool has_head = !pp_stage_config_ || pp_stage_config_->has_lm_head;
+        if (pooledServingMTP() && !mtp_seats)
+            return fail("Pooled MTP serving forward has no bound MTP state");
+        if (!graph_builder_ ||
+            (has_head && !serving_logits_terminal_only_ &&
+             (!setComputeAllPositionLogits(true) ||
+              !setComputeRowIndexedAllPositionLogits(true, row_count) ||
+              !graph_builder_->setRowIndexedAllPositionLogitRows(terminal_rows))))
+        {
+            return fail("Serving rows could not select terminal logits rows");
+        }
+        request_batched_prefill_logits_row_count_ = serving_logits_terminal_only_ || !has_head ? 0 : row_count;
+
+        // The compact RoPE input is a projection of each original owner's
+        // cursor in query-row order, not a second publication authority.
+        state_.positions.assign(rows.size(), 0);
+        state_.sequence_lengths.assign(rows.size(), 0);
+        for (std::size_t row = 0; row < rows.size(); ++row)
+        {
+            const auto *seat = grouped ? pooled_kv_binding_group_[row] : pooled_kv_binding_;
+            state_.positions[row] = seat->position();
+            state_.sequence_lengths[row] = seat->position();
+        }
+        serving_row_slots_ = slots;
+        bool ok = forwardHostTokenBatchImpl(rows, ForwardExecutionRole::MainInference);
+        serving_row_slots_.clear();
+        graph_builder_->setRowIndexedAllPositionLogitRows({});
+        setComputeRowIndexedAllPositionLogits(false, 0);
+        setComputeAllPositionLogits(false);
+        request_batched_prefill_logits_row_count_ = 0;
+        if (ok && mtp_seats)
+        {
+            // Append the shifted pairs this forward's tokens complete, per
+            // seat; each seat's rows sit at its own offset of the padded batch.
+            const auto hidden_width = static_cast<std::size_t>(graph_builder_->config().residualWidth());
+            const float *hidden = state_.hidden ? state_.hidden->fp32_data() : nullptr;
+            if (!hidden || state_.hidden->numel() < rows.size() * static_cast<std::size_t>(width) * hidden_width)
+                return fail("Pooled MTP serving forward has no main hidden rows");
+            for (std::size_t row = 0; ok && row < rows.size(); ++row)
+            {
+                const auto &tokens = rows[row];
+                ok = appendServingShiftedAfterMain(slots[row],
+                    std::span<const int32_t>(tokens.data(), tokens.size()),
+                    std::span<const float>(hidden + row * static_cast<std::size_t>(width) * hidden_width,
+                                           tokens.size() * hidden_width));
+            }
+            if (!ok)
+                serving_row_error_ = "Pooled MTP shifted history append failed (see the preceding error)";
+        }
+        serving_logits_rows_ = ok && has_head ? row_count : 0;
+        if (!ok && serving_row_error_.empty())
+            serving_row_error_ = "Serving forward failed in the graph executor (see the preceding error)";
+        return ok;
+    }
+
+    const float *DeviceGraphOrchestrator::servingRowLogits(int row) const
+    {
+        if (row < 0 || row >= serving_logits_rows_)
+            return nullptr;
+        if (serving_logits_terminal_only_)
+            return row == 0 ? logits() : nullptr;
+        const float *base = getAllPositionLogits();
+        return base ? base + static_cast<size_t>(row) * static_cast<size_t>(state_.vocab_size) : nullptr;
+    }
+
+    bool DeviceGraphOrchestrator::resetServingRow(int slot)
+    {
+        // The row adapter has cleared the seat's pages already.
+        if (!packed_cpu_serving_kv_ || slot < 0 || slot >= state_.batch_size)
+            return false;
+        // The next request in this seat must not inherit recurrent history.
+        if (auto *state = servingSeatState(); state && !state->resetSeat(slot))
+            return false;
+        // A retired seat's staged verifier was withdrawn with its pages; its
+        // pending hidden rows never reach the next request.
+        std::erase(serving_verifier_slots_, slot);
+        if (serving_mtp_state_)
+            serving_mtp_state_->resetSeat(slot);
+        return true;
+    }
+
     const float *DeviceGraphOrchestrator::getLogits(int seq_idx) const
     {
         if (!state_.logits)
@@ -1726,6 +1881,9 @@ namespace llaminar2
             return true;
 
         const GraphConfig &cfg = graph_builder_->config();
+        // These slabs hold gate, up and down. The graph of a model without gates takes the engines
+        // of its experts from the registry.
+        if (cfg.nemochonk) return true;
         int prepared_depths = 0;
         int reused_depths = 0;
 
@@ -2947,6 +3105,7 @@ namespace llaminar2
             LOG_ERROR("[DGO] MTP workspace-family manifest requires an empty dedicated owner");
             return false;
         }
+        if (gpu_serving_) return declareServingPredictorBodies(owned_mtp_graphs);
         if (!graph_builder_ ||
             !retainsMTPGraphCapacity(graph_builder_->config().mtp))
             return true;
@@ -2975,7 +3134,11 @@ namespace llaminar2
             LOG_ERROR("[DGO] Cannot declare the MTP workspace family before inference state and weights are initialized");
             return false;
         }
-        if (state_.mtp_kv_caches.empty() || !state_.mtp_kv_caches[0])
+        // On the packed pool the shifted history lives in serving seats that
+        // exist only once a session opens; the family is declared without a
+        // cache owner, exactly as the main-model family is on that route.
+        const bool pooled_shifted_history = packed_cpu_serving_kv_ != nullptr;
+        if (!pooled_shifted_history && (state_.mtp_kv_caches.empty() || !state_.mtp_kv_caches[0]))
         {
             LOG_ERROR("[DGO] Cannot declare the MTP workspace family without its depth-zero KV cache");
             return false;
@@ -3063,8 +3226,9 @@ namespace llaminar2
         const int maximum_rows =
             mtp_sidecar_capture_layout_.maximumRows();
         const auto &sidecar_weights = bindings.mtp.depths[0].fa_block;
-        if (sidecar_weights.moe_gate || sidecar_weights.moe_gate_exps ||
-            sidecar_weights.moe_up_exps || sidecar_weights.moe_down_exps)
+        if (graph_builder_->usesFragmentedMTPSidecarDiagnosticBuffers() &&
+            (sidecar_weights.moe_gate || sidecar_weights.moe_gate_exps ||
+             sidecar_weights.moe_up_exps || sidecar_weights.moe_down_exps))
             output.moe = MoEActivationBindings::bind(
                 graph_builder_->config().moe.routed_compute_policy, maximum_rows, extension);
         std::vector<int32_t> host_tokens(
@@ -3118,6 +3282,8 @@ namespace llaminar2
         {
             if (rows <= 0 || rows > manifest_max_rows || !terminal_hidden)
                 return false;
+            // Drafts are one row for each of several requests, all else rows of one request.
+            const int requests = kv_cache_only ? 1 : rows;
 
             const int condition_slot = state_.device_id.is_gpu()
                                            ? mtp_sidecar_capture_layout_
@@ -3152,15 +3318,15 @@ namespace llaminar2
                 .draft_token_ids = host_tokens.data(),
                 .draft_token_ids_device = condition_tokens,
                 .terminal_hidden = terminal_hidden,
-                .kv_cache = state_.mtp_kv_caches[0].get(),
+                .kv_cache = pooled_shifted_history ? nullptr : state_.mtp_kv_caches[0].get(),
                 .position_ids = host_positions.data(),
                 .position_ids_device = state_.device_id.is_gpu()
                                            ? mtp_sidecar_position_ids_dev_
                                            : nullptr,
                 .sequence_lengths = nullptr,
                 .sequence_lengths_device = nullptr,
-                .batch_size = 1,
-                .seq_len = rows,
+                .batch_size = requests,
+                .seq_len = rows / requests,
                 .first_sequence_index = 0,
                 .device_state_publication_stream = publication_stream,
                 .device = state_.device_id,
@@ -3170,6 +3336,7 @@ namespace llaminar2
                 .graph_submission_intent = ForwardGraphSubmissionIntent::WorkspaceDeclaration,
             };
 
+            if (!pooled_shifted_seats_.empty()) input.pooled_kv = pooled_shifted_seats_.front();
             ComputeGraph sidecar = graph_builder_->buildMTPGraph(
                 0,
                 bindings.mtp.depths[0],
@@ -3195,15 +3362,17 @@ namespace llaminar2
          * different terminal-hidden owners. Declare both because BufferId and
          * stage policy can legitimately select different workspace consumers.
          */
+        const int draft_requests = pooled_shifted_history && !graph_builder_->config().flash_next
+            ? std::min(maximum_rows, state_.batch_size) : 1;
         if (!append_sidecar(
                 MTPSidecarCaptureRole::Full,
-                1,
+                draft_requests,
                 state_.prefix_terminal_hidden.get(),
                 BufferId::PREFIX_TERMINAL_HIDDEN,
                 /*kv_cache_only=*/false) ||
             !append_sidecar(
                 MTPSidecarCaptureRole::Chained,
-                1,
+                draft_requests,
                 output.hidden,
                 BufferId::MTP_HIDDEN,
                 /*kv_cache_only=*/false))
@@ -3319,6 +3488,29 @@ namespace llaminar2
         return grouped;
     }
 
+    bool DeviceGraphOrchestrator::declareServingWorkspace(
+        const std::vector<PooledKVBlockForward *> &seats, PooledKVBlockForward *shifted)
+    {
+        if (forward_workspace_family_materialized_ || !graph_builder_ || !graph_builder_->config().flash_next ||
+            !graph_builder_->config().paged_serving_state)
+            return true;
+        if (seats.empty() || pooled_kv_binding_ || !pooled_kv_binding_group_.empty())
+            throw std::logic_error("Serving graphs are declared once, before the first step of a session");
+        struct Detach
+        {
+            DeviceGraphOrchestrator &owner;
+            ~Detach()
+            {
+                owner.setPooledDecodeGroup({});
+                owner.setPooledDecodeBinding(nullptr);
+                owner.pooled_shifted_seats_.clear();
+            }
+        } detach{*this};
+        setPooledDecodeGroup(seats);
+        if (shifted) pooled_shifted_seats_ = {shifted};
+        return materializeForwardGraphForShape(/*seq_len=*/1, static_cast<int>(seats.size()));
+    }
+
     bool DeviceGraphOrchestrator::materializeForwardGraphForShape(
         int seq_len,
         int batch_size,
@@ -3424,6 +3616,26 @@ namespace llaminar2
         input.moe_overlay_collective_step_id = 0;
         input.device = state_.device_id;
         input.kv_cache = state_.kv_cache.get();
+        // A decode step has a row of every seat, a prompt chunk one seat, a verifier either.
+        std::vector<int> seat_slots;
+        const auto declared_seats = pooled_kv_binding_group_;
+        const bool serving_seats = !declared_seats.empty();
+        const auto bind_seats = [&](std::size_t count) {
+            const bool single = count == 1;
+            setPooledDecodeGroup(single ? std::vector<PooledKVBlockForward *>{} : declared_seats);
+            setPooledDecodeBinding(single ? declared_seats.front() : nullptr);
+            seat_slots.resize(count);
+            std::iota(seat_slots.begin(), seat_slots.end(), 0);
+            batch_size = static_cast<int>(count);
+        };
+        if (serving_seats)
+        {
+            seat_slots.resize(pooled_kv_binding_group_.size());
+            std::iota(seat_slots.begin(), seat_slots.end(), 0);
+            input.serving_state = serving_state_bank_.get();
+            input.gdn_live_state = serving_recurrent_bank_.get();
+            if (input.gdn_live_state) input.gdn_live_seats = &seat_slots;
+        }
         input.external_hidden_state = pipeline_hidden_input;
         input.fixed_head_pipeline_port = std::move(fixed_head_port);
 
@@ -3458,11 +3670,35 @@ namespace llaminar2
             return false;
         }
 
+        // A serving session declares exactly the bodies that its window captures. Their recorders are never used, but the
+        // graphs below name them, so they go last.
+        std::vector<std::unique_ptr<IPagedBodyRecorder>> declared_bodies;
+        const auto declared_body = [&](int rows, bool piece, int width = 1) {
+            auto layers = gpu_serving_->pages.layers;
+            if (gpu_serving_->most_drafts) layers.pop_back(); // The predictor has the last one.
+            declared_bodies.push_back(declarePagedBody(std::move(layers), rows, piece, width));
+            std::string error;
+            ModelBuffers buffers = state_.toModelBuffers();
+            const int most_rows = static_cast<int>(gpu_serving_->mostRows());
+            buffers.logits = servingBodyLogits(rows, piece, most_rows, error);
+            if (!buffers.logits) throw std::runtime_error(error);
+            setBuffers(buffers);
+            return servingBodyInput({.rows = rows, .width = piece ? rows : width, .seats = static_cast<int>(gpu_serving_->seats), .most_rows = most_rows, .piece = piece,
+                .tokens = static_cast<const std::int32_t *>(request_token_ids_dev_), .positions = static_cast<const std::int32_t *>(request_position_ids_dev_),
+                .pages = declared_bodies.back().get(), .stream = publication_stream}, ForwardGraphSubmissionIntent::WorkspaceDeclaration);
+        };
+        if (gpu_serving_) initial_declaration_input = declared_body(1, false);
         auto result = buildForwardGraph(initial_declaration_input);
         if (!result)
         {
             LOG_ERROR("[DGO] Eager forward graph materialization failed: " << result.error());
             return false;
+        }
+
+        if (serving_seats)
+        {
+            bind_seats(1);
+            input.batch_size = 1;
         }
 
         std::vector<std::unique_ptr<ComputeGraph>>
@@ -3554,6 +3790,11 @@ namespace llaminar2
             return true;
         };
 
+        // One row alone can take another kernel path than a group.
+        if (serving_seats && !append_forward_participant(input, WorkspaceGraphParticipantRole::Decode,
+                "forward_workspace_family_one_request"))
+            return false;
+
         int maximum_prefill_seq_len =
             state_.activation_seq_len > 0
                 ? state_.activation_seq_len
@@ -3578,6 +3819,20 @@ namespace llaminar2
                     maximum_prefill_seq_len,
                     moe.routed_prefill_config.overlay_segment_rows);
             }
+        }
+        if (gpu_serving_)
+        {
+            for (int rows = 2; rows <= static_cast<int>(serving_step::mostRequests(gpu_serving_->seats, 1u)); ++rows)
+                if (!append_forward_participant(declared_body(rows, false), WorkspaceGraphParticipantRole::Decode, "forward_workspace_family_serving_requests"))
+                    return false;
+            for (int width = 2; width <= static_cast<int>(gpu_serving_->most_drafts) + 1; ++width)
+                for (int requests = 1; requests <= static_cast<int>(serving_step::mostRequests(gpu_serving_->seats, static_cast<std::uint32_t>(width))); ++requests)
+                    if (!append_forward_participant(declared_body(requests * width, false, width), WorkspaceGraphParticipantRole::Decode, "forward_workspace_family_serving_drafts"))
+                        return false;
+            for (int rows = 2; rows <= static_cast<int>(gpu_serving_->most_chunk_rows); rows *= 2)
+                if (!append_forward_participant(declared_body(rows, true), WorkspaceGraphParticipantRole::Prefill, "forward_workspace_family_serving_piece"))
+                    return false;
+            maximum_prefill_seq_len = 1; // No other graph runs in this process.
         }
         std::vector<int> maximum_prefill_tokens;
         std::vector<int> maximum_prefill_positions;
@@ -3679,7 +3934,7 @@ namespace llaminar2
                 maximum_prefill_seq_len);
         std::vector<int> bucket_tokens;
         std::vector<int> bucket_positions;
-        if (state_.device_id.is_gpu() &&
+        if (state_.device_id.is_gpu() && !gpu_serving_ &&
             debugEnv().execution.gpu_graphs &&
             debugEnv().execution.prefill_graph_buckets &&
             batch_size == 1 &&
@@ -3735,8 +3990,14 @@ namespace llaminar2
         std::vector<int> grouped_verifier_tokens;
         std::vector<int> grouped_verifier_positions;
         std::vector<int> grouped_verifier_request_lengths;
-        if (retainsMTPGraphCapacity(graph_builder_->config().mtp) &&
-            mtp_max_verifier_rows_ > 1)
+        // The widest one first: a later one leaves its rows in place. One seat stays bound.
+        std::vector<std::size_t> verifier_widths;
+        if (!gpu_serving_ && retainsMTPGraphCapacity(graph_builder_->config().mtp) && mtp_max_verifier_rows_ > 1)
+        {
+            if (declared_seats.size() > 1) verifier_widths.push_back(declared_seats.size());
+            verifier_widths.push_back(1);
+        }
+        for (const auto verifier_seats : verifier_widths)
         {
             /*
              * The grouped verifier is a main-model graph, not an MTP sidecar.
@@ -3751,7 +4012,13 @@ namespace llaminar2
              */
             // GPU metadata has exactly the admitted generation R entries,
             // independently of the ordinary/prefill batch passed to this method.
-            ForwardInput grouped_input = groupedVerifierWorkspaceInput(input, mtp_graph_owner_plan_);
+            ForwardInput ordinary_input = input;
+            if (serving_seats)
+            {
+                bind_seats(verifier_seats);
+                ordinary_input.batch_size = batch_size;
+            }
+            ForwardInput grouped_input = groupedVerifierWorkspaceInput(ordinary_input, mtp_graph_owner_plan_);
             const int grouped_requests = grouped_input.batch_size;
             const int grouped_rows = grouped_input.seq_len;
             const int grouped_total_rows = DeviceRequestRowRanges::fullyActiveRequests(
@@ -3829,7 +4096,7 @@ namespace llaminar2
         std::vector<int> mtp_condition_tokens;
         std::vector<int> mtp_condition_positions;
         std::vector<int> mtp_condition_sequence_lengths;
-        if (state_.device_id.is_gpu() &&
+        if (state_.device_id.is_gpu() && !gpu_serving_ &&
             retainsMTPGraphCapacity(graph_builder_->config().mtp))
         {
             /*

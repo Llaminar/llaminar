@@ -4,6 +4,7 @@
  */
 
 #include "ComputeStageFactory.h"
+#include "execution/compute_stages/stages/PooledKVAppendStage.h"
 
 #include <stdexcept>
 #include <utility>
@@ -388,6 +389,22 @@ namespace llaminar2
     {
         // KV cache append is backend-agnostic (pure memory operations)
         return std::make_unique<KVCacheAppendStage>(params);
+    }
+
+    std::unique_ptr<IComputeStage> ComputeStageFactory::createPooledKVAppend(
+        const PooledKVAppendStage::Params &params)
+    {
+        return std::make_unique<PooledKVAppendStage>(params);
+    }
+
+    std::unique_ptr<IComputeStage> ComputeStageFactory::createPagedBodyAppend(const PagedBodyAppendStage::Params &params)
+    {
+        return std::make_unique<PagedBodyAppendStage>(params);
+    }
+
+    std::unique_ptr<IComputeStage> ComputeStageFactory::createPagedBodyAttention(const PagedBodyAttentionStage::Params &params)
+    {
+        return std::make_unique<PagedBodyAttentionStage>(params);
     }
 
     std::unique_ptr<IComputeStage> ComputeStageFactory::createKVCacheGather(

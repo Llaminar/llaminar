@@ -434,32 +434,6 @@ namespace llaminar2
         }
     }
 
-    std::vector<int32_t> promptEmbeddingPrefixKeyTokens(
-        const std::vector<int32_t> &tokens, const PromptEmbeddingRows &rows)
-    {
-        std::vector<int32_t> keyed = tokens;
-        for (std::size_t position = 0; position < rows.position_rows.size() && position < keyed.size(); ++position)
-        {
-            const int32_t row = rows.position_rows[position];
-            if (row <= 0)
-                continue;
-            // FNV-1a over the sentinel id and the row's content hash: exact
-            // FP32 bytes for host rows, the producing image inputs for rows a
-            // device tower writes at admission (no host copy exists).
-            std::uint64_t hash = 1469598103934665603ull;
-            const auto mix = [&hash](const void *data, std::size_t bytes) {
-                const auto *byte = static_cast<const unsigned char *>(data);
-                for (std::size_t i = 0; i < bytes; ++i) hash = (hash ^ byte[i]) * 1099511628211ull;
-            };
-            const std::uint64_t content = rows.rowContentHash(static_cast<std::size_t>(row - 1));
-            mix(&keyed[position], sizeof(int32_t));
-            mix(&content, sizeof(content));
-            // Negative ids never collide with a vocabulary token.
-            keyed[position] = -1 - static_cast<int32_t>(hash % 2147483646ull);
-        }
-        return keyed;
-    }
-
     bool OrchestrationRunner::setNextPromptEmbeddingRows(std::shared_ptr<const PromptEmbeddingRows> rows)
     {
         if (rows && !rows->valid())
@@ -811,9 +785,7 @@ namespace llaminar2
             mtp_participation != MTPRankParticipation::ExpertTransactionFollower &&
             mtp_participation != MTPRankParticipation::OriginalPipelineFollower;
         const bool prefix_cache_enabled =
-            (plan_prefix.enabled || config_prefix.enabled) &&
-            plan_prefix.storage_mode != PrefixCacheStorageMode::Disabled &&
-            config_prefix.storage_mode != PrefixCacheStorageMode::Disabled;
+            plan_prefix.enabled || config_prefix.enabled;
         const bool mtp_full_hit_requires_terminal_hidden =
             active_mtp.enabled &&
             active_mtp.require_terminal_hidden_for_full_hit;
@@ -1492,9 +1464,7 @@ namespace llaminar2
         const auto &plan_prefix = plan_.runtime.prefix_cache;
         const auto &config_prefix = config_.prefix_cache;
         const bool prefix_cache_enabled =
-            (plan_prefix.enabled || config_prefix.enabled) &&
-            plan_prefix.storage_mode != PrefixCacheStorageMode::Disabled &&
-            config_prefix.storage_mode != PrefixCacheStorageMode::Disabled;
+            plan_prefix.enabled || config_prefix.enabled;
         if (prefix_cache_enabled)
             return false;
 
@@ -1541,9 +1511,7 @@ namespace llaminar2
         const auto &plan_prefix = plan_.runtime.prefix_cache;
         const auto &config_prefix = config_.prefix_cache;
         const bool prefix_cache_enabled =
-            (plan_prefix.enabled || config_prefix.enabled) &&
-            plan_prefix.storage_mode != PrefixCacheStorageMode::Disabled &&
-            config_prefix.storage_mode != PrefixCacheStorageMode::Disabled;
+            plan_prefix.enabled || config_prefix.enabled;
         if (prefix_cache_enabled)
         {
             return setError(

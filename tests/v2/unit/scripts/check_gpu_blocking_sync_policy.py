@@ -356,6 +356,9 @@ ALLOWANCES: tuple[Allowance, ...] = (
     ),
     *reviewed(
         "host_result",
+        # A window of the GPU serving session is one captured launch. The host waits once for its
+        # small report (design_continuous_batching_20261201.md, 10.1), never inside the window.
+        ("src/v2/execution/serving/CUDAServingWindowDevice.cpp", "finishWindow", "backend_event", 1),
         # All participant copies/events are enqueued before this terminal-only
         # observation of independent KV positions. The second lexical site is
         # the exceptional-exit RAII fence retaining accepted copy destinations;

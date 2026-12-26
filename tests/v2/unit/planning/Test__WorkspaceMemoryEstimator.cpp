@@ -20,6 +20,8 @@
  * prerequisite contract and does not select a serving implementation.
  */
 
+#include "execution/compute_stages/stages/CPULMHeadShadowScreen.h"
+#include "kernels/common/LMHeadShadowScreenContract.h"
 #include "../../utils/ScopedGDNProjectionArithmetic.h"
 #include "../../utils/PlanningGGUFFixture.h"
 #include <gtest/gtest.h>
@@ -30,6 +32,7 @@
 #include "config/GDNHeadAssignment.h"
 #include "execution/compute_stages/stages/GDNSpeculativeWorkspaceContract.h"
 #include "execution/compute_stages/stages/GDNRecurrenceStage.h"
+#include "kernels/gdn/GDNPlanarRecurrence.h"
 #include "execution/compute_stages/stages/ShortConv1dStage.h"
 #include "execution/moe/MoEWorkspaceRequirements.h"
 #include "kernels/attention/AttentionWorkspaceContract.h"
@@ -448,6 +451,31 @@ TEST(Test__WorkspaceMemoryEstimator, CPUQ8InputBankCoversTailsAndTiedOutput)
         terminal_banks);
 }
 
+/** @test The plan has what the output stage of a CPU participant keeps, for a head of its own and for a tied one, from the first shard size that declares it. */
+TEST(Test__WorkspaceMemoryEstimator, CPUOutputStageStateIsPriced)
+{
+    const auto priced = [](int vocab, const char *name, const char *type) {
+        ModelMemoryProfile profile;
+        profile.architecture = "qwen35";
+        profile.d_model = 256;
+        profile.vocab_size = vocab;
+        profile.tensors = {{.name = name, .quant_type = type, .elements = size_t(vocab) * 256u, .K = 256, .layer_index = -1}};
+        WorkspaceMemoryGeometry geometry{.device = DeviceId::cpu(), .resident_graph_rows = 64};
+        geometry.device_compute_units = 1;
+        geometry.cpu_execution = test::kSyntheticCPUExecutionGeometry;
+        return WorkspaceMemoryEstimator::estimate(profile, geometry);
+    };
+    const auto state = cpu::lm_head_shadow::terminalWorkspaceRequirements(kLMHeadShadowMinVocabShard, false, false).total_bytes_with_alignment();
+    ASSERT_GE(state, sizeof(cpu::lm_head_shadow::CPULMHeadShadowCompactResult));
+    for (const char *type : {"Q8_0", "F16"})
+        for (const char *name : {"output.weight", "token_embd.weight"})
+        {
+            SCOPED_TRACE(std::string(type) + " " + name);
+            // The other scratch of the projection depends on its rows and its input width, not on the vocabulary.
+            EXPECT_EQ(priced(kLMHeadShadowMinVocabShard, name, type) - priced(kLMHeadShadowMinVocabShard - 32, name, type), state);
+        }
+}
+
 /**
  * @brief Price only the attention ABI when updating historical family goldens.
  * @param geometry Unchanged captured participant geometry.
@@ -626,9 +654,12 @@ TEST(Test__WorkspaceMemoryEstimator, CPU_ReturnsZero)
  * @brief Reproduce the exact mixed LocalPP CPU workspace admission failure.
  *
  * The CPU stage retains sixteen verifier rows. With fourteen query heads and
- * the production 28-physical-core OpenMP team, each head owns two producer
- * slots plus one deterministic merge slot. Runtime and metadata preflight must
- * therefore publish the same 177,408-byte stable-name family.
+ * the production 28-physical-core OpenMP team, each admitted row owns two
+ * producer slots plus one deterministic merge slot. A geometry-selected
+ * context wave (fewer than 28 rows) instead holds one producer slot per
+ * worker, because a traversal item shares each span across all rows of its
+ * KV heads. Runtime and metadata preflight must publish the same family,
+ * sized by the larger wave for each buffer.
  */
 TEST(Test__WorkspaceMemoryEstimator,
      Qwen2CPUStageUsesCanonicalParallelAttentionContract)
@@ -671,7 +702,16 @@ TEST(Test__WorkspaceMemoryEstimator,
     ASSERT_NE(runtime_contract.find(attention_workspace::kPartialOutput), nullptr);
     ASSERT_NE(runtime_contract.find(attention_workspace::kPartialM), nullptr);
     ASSERT_NE(runtime_contract.find(attention_workspace::kPartialL), nullptr);
-    EXPECT_EQ(runtime_contract.total_bytes_with_alignment(), 177408u);
+    // Summaries: max(224 rows x 3 slots, 27 context rows x 29 slots) = 783.
+    const auto *numerators = runtime_contract.find(attention_workspace::kPartialOutput);
+    EXPECT_EQ(numerators->size_bytes, 783u * 64u * sizeof(float));
+    EXPECT_EQ(runtime_contract.find(attention_workspace::kPartialM)->size_bytes, 783u * sizeof(float));
+    // Scores: max(224 x 2 producers, 27 x 28 producers) = 756 rows x 256.
+    const auto *scores = runtime_contract.find(attention_workspace::kCPUCanonicalScores);
+    ASSERT_NE(scores, nullptr);
+    EXPECT_EQ(scores->size_bytes, 774144u);
+    // 200,448 + 2 x 3,136 (64-byte aligned 3,132) + 774,144.
+    EXPECT_EQ(runtime_contract.total_bytes_with_alignment(), 980864u);
     // The full-attention layers' RoPE borrows one set of CPU angle planes for
     // the graph's rows at the full head width; it coexists with attention.
     const auto rope_angles = cpu_rope_workspace::requirements({
@@ -1009,6 +1049,78 @@ TEST(Test__WorkspaceMemoryEstimator,
 }
 
 /**
+ * @brief The plan holds the scratch that a recurrent layer declares for its prefill.
+ *
+ * On ROCm a prompt of one request also needs the planes of the chunkwise parallel
+ * recurrence. The plan left them out, and a Qwen3.5-4B server without MTP needed
+ * 21 MB more workspace than it had admitted.
+ */
+TEST(Test__WorkspaceMemoryEstimator, RecurrentPrefillScratchMatchesItsStage)
+{
+    ModelMemoryProfile profile;
+    profile.architecture = "qwen35";
+    profile.n_layers = 1;
+    profile.d_model = 2560;
+    profile.d_ff = 9216;
+    profile.n_heads = 16;
+    profile.n_kv_heads = 4;
+    profile.head_dim = 256;
+    profile.vocab_size = 248320;
+    profile.max_seq_len = 4096;
+    profile.gdn_conv_kernel_size = 4;
+    profile.gdn_state_size = 128;
+    profile.gdn_inner_size = 4096;
+    profile.gdn_group_count = 16;
+    profile.gdn_time_step_rank = 32;
+    for (const auto &[name, rows] : {std::pair{"blk.0.attn_qkv.weight", 8192}, std::pair{"blk.0.attn_gate.weight", 4096}})
+    {
+        TensorSizeInfo projection;
+        projection.name = name;
+        projection.quant_type = "Q8_0";
+        projection.elements = static_cast<size_t>(rows) * 2560u;
+        projection.K = 2560;
+        projection.layer_index = 0;
+        profile.tensors.push_back(std::move(projection));
+    }
+    TensorSizeInfo marker;
+    marker.name = "blk.0.ssm_out.weight";
+    marker.layer_index = 0;
+    profile.tensors.push_back(std::move(marker));
+    auto without_state = profile; // The planes of the parallel recurrence need the size of its state.
+    without_state.gdn_state_size = 0;
+
+    const auto declared = [](DeviceId device, int rows, int requests) {
+        GDNRecurrenceStage::Params params;
+        params.device_id = device;
+        params.seq_len = rows * requests;
+        params.request_count = requests;
+        params.request_seq_len = rows;
+        params.n_heads = 32;
+        params.n_k_heads = 16;
+        params.d_k = params.d_v = 128;
+        const auto requirements = GDNRecurrenceStage(params).getWorkspaceRequirements(rows * requests);
+        return requirements.find(GDNRecurrenceStage::WS_DEINTERLEAVE_SCRATCH)->size_bytes;
+    };
+    EXPECT_EQ(declared(DeviceId::rocm(0), 512, 1), 63049728u) << "as a server asked for it";
+    for (const auto device : {DeviceId::rocm(0), DeviceId::cuda(0)})
+        for (const int rows : {128, 512, 4096})
+            for (const int requests : {1, 2, 4})
+            {
+                SCOPED_TRACE(device.to_string() + " rows " + std::to_string(rows) + " requests " + std::to_string(requests));
+                auto geometry = graphGeometry(device, 9216, 1);
+                geometry.batch_size = requests;
+                geometry.resident_graph_rows = rows;
+                geometry.local_query_heads = 16;
+                geometry.local_kv_heads = 4;
+                const auto parallel_recurrence = WorkspaceMemoryEstimator::estimate(profile, geometry) -
+                                                 WorkspaceMemoryEstimator::estimate(without_state, geometry);
+                const auto planes = static_cast<size_t>(rows) * requests * 3u * 4096u * sizeof(float);
+                // Prompts run together or one at a time, over the same buffer.
+                EXPECT_EQ(planes + parallel_recurrence, std::max(declared(device, rows, requests), declared(device, rows, 1)));
+            }
+}
+
+/**
  * @brief Every production quantized codebook prices the same prepared ABI.
  *
  * Source codebooks change persistent packed-weight bytes, but ROCm prepares
@@ -1303,14 +1415,13 @@ TEST(Test__WorkspaceMemoryEstimator, CUDAFloatingExpertsIncludeNestedBLASPointer
             base.merge(MoEWorkspaceBuffers::cudaMoE(rows * profile.expert_used_count, profile.d_model,
                 profile.expert_feed_forward_length, profile.expert_count, 1));
             const size_t expected = base.total_bytes_with_alignment() +
-                floating_gemm_abi::kBlasMatmulWorkspaceBytes + 6 * 256;
+                floating_gemm_abi::kBlasMatmulWorkspaceBytes + 3 * 256;
             EXPECT_EQ(WorkspaceMemoryEstimator::estimateRoutedExpertParticipant(profile, geometry), expected)
                 << format << " rows=" << rows;
             const auto contract = cuda::floating_gemm_workspace::projectionRequirements(rows, 512);
-            EXPECT_EQ(contract.buffers.size(), 7u); // Six pointer arrays plus library scratch; no blanket redirect.
+            EXPECT_EQ(contract.buffers.size(), 4u); // Three library pointer arrays plus library scratch; no blanket redirect.
             EXPECT_EQ(contract.find(GemmWorkspaceBuffers::CUDA_FP32_MAPPED_REDIRECT), nullptr);
             EXPECT_NE(contract.find(cuda::floating_gemm_workspace::kBatchedSameAAArray), nullptr);
-            EXPECT_NE(contract.find(GemmWorkspaceBuffers::CUDA_FP32_BATCH_A_PTRS), nullptr);
         }
     }
 
@@ -1794,9 +1905,13 @@ TEST(Test__WorkspaceMemoryEstimator,
     // retains the original lower/upper admission bounds below.
     constexpr size_t retired_half_router_bank_bytes =
         128ULL * 256ULL * 3072ULL * sizeof(uint16_t);
+    // It also predates the chunkwise parallel recurrence, for which the main
+    // prefill declares its planes (16 local value heads).
+    const std::size_t parallel_recurrence_bytes =
+        gdn::gdnWYPrefillWorkspaceFloats(geometry.resident_graph_rows, 16, 128, 128) * sizeof(float);
     const std::size_t exact_runtime_serial_family_bytes =
         2546278148ULL - removed_unadmitted_summaries - retired_half_router_bank_bytes -
-        retired_wide_n_scatter_bytes;
+        retired_wide_n_scatter_bytes + parallel_recurrence_bytes;
     EXPECT_GE(bytes, exact_runtime_serial_family_bytes)
         << "Preflight must cover the runtime interval plan before expert "
            "weights consume the remaining VRAM.";
@@ -2057,12 +2172,12 @@ TEST(Test__WorkspaceMemoryEstimator,
     const size_t quantized_bytes =
         WorkspaceMemoryEstimator::estimate(quantized, geometry);
 
-    // Wrapper and nested cuBLAS adapter retain separate captured triplets.
+    // Only the cuBLAS adapter retains a captured pointer triplet; the wrapper passes its operands on.
     // Device-owned projection outputs need no host-mapped redirect.
-    constexpr size_t kSixAlignedPointerArrays = 6ULL * 256ULL;
+    constexpr size_t kAlignedPointerArrays = 3ULL * 256ULL;
     EXPECT_EQ(
         floating_bytes - quantized_bytes,
-        kSixAlignedPointerArrays + floating_gemm_abi::kBlasMatmulWorkspaceBytes);
+        kAlignedPointerArrays + floating_gemm_abi::kBlasMatmulWorkspaceBytes);
 }
 
 TEST(Test__WorkspaceMemoryEstimator, PreparedEmbeddingPathDoesNotReserveEmbeddingTableTemp)
@@ -2577,6 +2692,36 @@ TEST(Test__WorkspaceMemoryEstimator, PipelineWorkspaceSourceOwnershipReplaysAllC
     EXPECT_THROW((void)WorkspaceMemoryEstimator::ownsProjectionSource(local, profile, bad), std::invalid_argument);
 }
 
+/** @test The seats of a serving session hold the recurrent state, so its verifier has no rollback bank for each row. With 128 rows they once took the memory of all pages. */
+TEST(Test__WorkspaceMemoryEstimator, SeatsNeedNoRollbackBanks)
+{
+    auto profile = qwen35MoEProfile(true);
+    installQwen122HybridLayerInventory(profile);
+    profile.d_model = 3072;
+    profile.n_heads = 32;
+    for (const DeviceId device : {DeviceId::cuda(0), DeviceId::rocm(0)})
+    {
+        auto geometry = graphGeometry(device);
+        geometry.resident_graph_rows = 512;
+        geometry.last_layer = 47;
+        const auto priced = [&](int rows, bool seats) {
+            geometry.mtp_target_query_rows = rows;
+            geometry.seat_recurrent_state = seats;
+            return WorkspaceMemoryEstimator::estimate(profile, geometry);
+        };
+        const std::size_t ordinary = priced(0, true);
+        EXPECT_EQ(priced(0, false), ordinary);
+        // 64 value heads of 128 x 128 floats for each of 36 layers.
+        constexpr std::size_t row = 36u * 64u * 128u * 128u * sizeof(float);
+        for (const int rows : {4, 16, 128})
+        {
+            SCOPED_TRACE(device.toString() + " rows " + std::to_string(rows));
+            EXPECT_GE(priced(rows, false) - priced(rows, true), rows * row);
+            EXPECT_LT(priced(rows, true) - ordinary, row) << "no state of a row is left";
+        }
+    }
+}
+
 /** @test Unowned terminal/predictor operands cannot inflate real retained verifier workspace. */
 TEST(Test__WorkspaceMemoryEstimator, PipelineVerifierWorkspaceIgnoresForeignPredictorAndHead)
 {
@@ -2697,6 +2842,34 @@ ModelMemoryProfile withoutQFNMainQueryMarker(ModelMemoryProfile profile)
         [](const auto &tensor) { return tensor.name == "blk.3.attn_q.weight"; }), profile.tensors.end());
     return profile;
 }
+}
+
+/** @test A server prices no draft shortlist, because its predictor computes all logits. */
+TEST(Test__WorkspaceMemoryEstimator, ServerPricesNoDraftShortlist)
+{
+    auto profile = qfnSelectedMainWorkspaceProfile();
+    profile.mtp_layer_count = 1;
+    profile.tensors.push_back({.name = "output.weight", .quant_type = "Q8_0",
+        .elements = size_t(profile.vocab_size) * size_t(profile.d_model), .K = profile.d_model, .layer_index = -1});
+    auto geometry = graphGeometry(DeviceId::cpu(), profile.d_ff, 1);
+    geometry.resident_graph_rows = 64;
+    geometry.max_context_rows = 4096;
+    geometry.last_layer = 47;
+    geometry.local_query_heads = profile.n_heads;
+    geometry.local_kv_heads = profile.n_kv_heads;
+    geometry.mtp_target_query_rows = 4;
+    geometry.mtp_dense_layout = MTPShiftedKVHeadLayout::FullModelPerParticipant;
+    geometry.mtp_terminal_logits_layout = MTPTerminalLogitsLayout::FullVocabularyPerParticipant;
+    geometry.cpu_execution = test::kSyntheticCPUExecutionGeometry;
+    const auto priced = [&](bool server) {
+        geometry.paged_serving_state = server;
+        return WorkspaceMemoryEstimator::estimate(profile, geometry);
+    };
+    const auto kept = [&](bool shortlist) {
+        return cpu::lm_head_shadow::terminalWorkspaceRequirements(profile.vocab_size, shortlist, shortlist).total_bytes_with_alignment();
+    };
+    ASSERT_GT(kept(true), kept(false));
+    EXPECT_EQ(priced(false) - priced(true), kept(true) - kept(false));
 }
 
 /** @test The actual selected main reader cannot acquire a nonexistent dense FA2 family. */

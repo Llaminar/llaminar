@@ -185,7 +185,7 @@ def managed_server_arguments(
             "--prefix-cache",
             "--prefix-cache-storage", "ram",
             "--prefix-cache-ram-budget-mb", "1024",
-            "--prefix-cache-terminal-state", "auto",
+            "--prefix-cache-terminal-state", "on",
             "--prefix-cache-moe-policy", "placement-fingerprint",
         ))
     return tuple(arguments)
@@ -1383,7 +1383,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "enabled": args.prefix_cache,
             "storage": "ram" if args.prefix_cache else None,
             "ram_budget_mb": 1024 if args.prefix_cache else None,
-            "terminal_state": "auto" if args.prefix_cache else None,
+            "terminal_state": "on" if args.prefix_cache else None,
             "moe_policy": (
                 "placement-fingerprint" if args.prefix_cache else None
             ),

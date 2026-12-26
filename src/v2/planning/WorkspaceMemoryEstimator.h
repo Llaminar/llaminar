@@ -111,6 +111,10 @@ struct WorkspaceMemoryGeometry
      * Zero means no MTP graph family is materialized on this participant.
      */
     int mtp_target_query_rows = 0;
+    /** Requests keep their KV in serving pages. The predictor of such a CPU participant drafts from all logits. */
+    bool paged_serving_state = false;
+    /** Requests keep recurrent state in the seats of a GPU serving session. The session prices the traces of verified rows, and no graph keeps a rollback bank for each row. */
+    bool seat_recurrent_state = false;
     /**
      * Exact generation request capacity from DevicePlanConfig, independent of
      * the prefill batch. GPU verifier flat rows must partition it exactly.

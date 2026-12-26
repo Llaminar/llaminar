@@ -25,12 +25,14 @@
  * OpenMP initial thread's single-place mask and compete with model service.
  */
 
+#include "app/modes/ServingBatchDriver.h"
+#include "app/modes/ServingResponseLeasePool.h"
 #include "app/modes/ServerMode.h"
 #include "planning/PhysicalMemoryAuthority.h"
 #include "app/modes/ServerRankMembership.h"
 #include "app/modes/ServerExecutionEvidence.h"
 #include "app/modes/ChatCompletionHandler.h"
-#include "app/modes/SerializedInferenceExecutor.h"
+#include "app/modes/SSEPublishChannel.h"
 #include "app/modes/HttpServiceThreadAffinity.h"
 #include "app/modes/HttpProcessStats.h"
 #include "app/modes/MoEMovementTransportJson.h"
@@ -447,10 +449,15 @@ namespace llaminar2
         return config.serve_mode;
     }
 
-    void configureInferenceHttpServer(httplib::Server &server,
-                                      const SerializedInferenceExecutor &executor)
+    std::size_t chatRequestBodyLimit(int context_tokens, bool images)
     {
-        server.new_task_queue = [workers = executor.httpWorkerCount()] {
+        return (std::size_t{images ? 80u : 16u} << 20) + 64 * static_cast<std::size_t>(std::max(0, context_tokens));
+    }
+
+    void configureInferenceHttpServer(httplib::Server &server, std::size_t workers, std::size_t body_limit)
+    {
+        server.set_payload_max_length(body_limit);
+        server.new_task_queue = [workers] {
             return std::make_unique<httplib::ThreadPool>(workers).release();
         };
         // Set this before bind so accepted sockets inherit it. A small SSE
@@ -470,9 +477,30 @@ namespace llaminar2
         return server.listen_after_bind();
     }
 
+    InferenceQueueStatsSource servingQueueStats(const ServingResponseLeasePool &responses,
+                                                const ServingBatchDriver &driver, std::string mode)
+    {
+        return [&responses, &driver, mode = std::move(mode)] {
+            const auto leases = responses.snapshot();
+            const auto occupancy = driver.occupancy();
+            // The session does not see a new request while it computes a step.
+            const auto active = std::min(static_cast<std::size_t>(occupancy.resident), leases.executing);
+            return json{{"mode", mode},
+                        {"response_buffers", leases.response_leases},
+                        {"responses", leases.responses},
+                        {"accepted_capacity", leases.execution_capacity},
+                        {"executing", leases.executing},
+                        {"parallel", driver.capacity()},
+                        {"active", active}, {"queued", leases.executing - active},
+                        {"suspended", occupancy.suspended}, {"suspensions", occupancy.suspensions},
+                        {"committed_bytes", leases.committed_bytes},
+                        {"materialized_bytes", leases.materialized_bytes}};
+        };
+    }
+
     void registerRuntimeStatsEndpoint(httplib::Server &server,
                                       ChatCompletionHandler &handler,
-                                      const SerializedInferenceExecutor &executor,
+                                      InferenceQueueStatsSource queue_stats,
                                       std::string model_name, json description,
                                       HttpResponseObserver response_observer,
                                       std::shared_ptr<HttpProcessStats> process_stats)
@@ -494,17 +522,15 @@ namespace llaminar2
         server.Options("/stats", [](const httplib::Request &, httplib::Response &response) {
             response.status = 204;
         });
-        server.Get("/stats", [&handler, &executor, model_name = std::move(model_name),
+        server.Get("/stats", [&handler, queue_stats = std::move(queue_stats), model_name = std::move(model_name),
                               description = std::move(description), process_stats = std::move(process_stats)](
                                const httplib::Request &, httplib::Response &response) {
             auto result = handler.runtimeStats();
-            const auto queue = executor.snapshot();
             result["model"] = model_name;
             result["topology"] = description.at("topology");
             result["configuration"] = description.at("configuration");
             result["resources"] = process_stats->snapshot();
-            result["inference_queue"] = {{"capacity", queue.capacity}, {"admitted", queue.admitted},
-                                         {"queued", queue.queued}, {"active", queue.active}};
+            result["inference_queue"] = queue_stats();
             response.set_header("Cache-Control", "no-store");
             response.set_content(result.dump(), "application/json");
         });
@@ -564,71 +590,169 @@ namespace llaminar2
                     {"disk_budget_bytes", runtime.prefix_cache.disk_budget_bytes}}}}}};
     }
 
+    namespace
+    {
+        /**
+         * @brief Own the SSE producer before installing any provider callbacks.
+         *        Closing the channel releases a blocked enqueue before join.
+         *        The thread never retains its owner; unwinding provider setup
+         *        must be able to destroy this object and join that thread.
+         */
+        struct ChatPublication
+        {
+            std::shared_ptr<ServingResponseLeasePool::Lease> lease;
+            std::shared_ptr<SSEPublishChannel> channel;
+            std::shared_ptr<ServingRequestCancellation> cancellation = std::make_shared<ServingRequestCancellation>();
+            std::thread producer;
+
+            ChatPublication(std::shared_ptr<ServingResponseLeasePool::Lease> held, SSEPublishChannelBudget budget)
+                : lease(std::move(held)), channel(std::make_shared<SSEPublishChannel>(budget)) {}
+            ChatPublication(const ChatPublication &) = delete;
+            ChatPublication &operator=(const ChatPublication &) = delete;
+            ~ChatPublication() { stop(); }
+
+            void cancel()
+            {
+                channel->close();
+                cancellation->cancel();
+            }
+
+            void stop()
+            {
+                if (producer.joinable())
+                {
+                    cancel();
+                    producer.join();
+                }
+            }
+        };
+    }
+
     void registerChatCompletionEndpoint(httplib::Server &server, ChatCompletionHandler &handler,
-                                        SerializedInferenceExecutor &inference_executor,
-                                        HttpStreamObserver stream_observer)
+                                        ServingResponseLeasePool &responses, HttpStreamObserver stream_observer,
+                                        std::function<std::string()> serving_failure)
     {
         server.Post("/v1/chat/completions",
-                 [&handler, &inference_executor, stream_observer = std::move(stream_observer)](const httplib::Request &req, httplib::Response &res)
-                 {
-                     const HttpRequestArrival arrival;
-                     // Parse before spending an inference reservation.
-                     ChatCompletionResponse parse_error;
-                     auto parsed_request = ChatCompletionHandler::parseRequest(req.body, parse_error);
+            [&handler, &responses, stream_observer = std::move(stream_observer),
+             serving_failure = std::move(serving_failure)](const httplib::Request &req, httplib::Response &res)
+        {
+            if (const auto failure = serving_failure ? serving_failure() : std::string{}; !failure.empty())
+            {
+                res.status = 503;
+                res.set_content(json{{"error", {{"message", failure}, {"type", "server_error"},
+                    {"code", "serving_failed"}}}}.dump(), "application/json");
+                return;
+            }
+            const HttpRequestArrival arrival;
+            ChatCompletionResponse parse_error;
+            auto request = ChatCompletionHandler::parseRequest(req.body, parse_error);
+            if (!request)
+            {
+                res.status = parse_error.http_status;
+                res.set_content(parse_error.json_body, "application/json");
+                return;
+            }
+            // Validate malformed requests independently of model occupancy.
+            auto lease = responses.tryAcquire();
+            if (!lease)
+            {
+                res.status = 503;
+                res.set_content(json{{"error", {{"message", "Inference request capacity is full"},
+                    {"type", "server_busy"}, {"code", "inference_queue_full"}}}}.dump(), "application/json");
+                return;
+            }
 
-                     if (!parsed_request)
-                     {
-                         res.status = parse_error.http_status;
-                         res.set_content(parse_error.json_body, "application/json");
-                         return;
-                     }
+            if (!request->stream)
+            {
+                auto cancellation = std::make_shared<ServingRequestCancellation>();
+                cancellation->setConnectionProbe(req.is_connection_closed);
+                auto response = [&] {
+                    ServingBatchDriver::RequestScope scope(cancellation, lease);
+                    return handler.handleRequest(*request, arrival);
+                }();
+                res.status = response.http_status;
+                // The response keeps its lease until it is written completely.
+                auto body = std::make_shared<std::string>(std::move(response.json_body));
+                res.set_content_provider(body->size(), "application/json",
+                    [body](size_t offset, size_t length, httplib::DataSink &sink) {
+                        return sink.write(body->data() + offset, length);
+                    },
+                    [lease = std::move(lease)](bool) mutable { lease.reset(); });
+                return;
+            }
 
-                     auto admission = inference_executor.tryReserve();
-                     if (!admission)
-                     {
-                         res.status = 503;
-                         res.set_content(json{{"error", {{"message", "Inference request capacity is full"},
-                             {"type", "server_busy"}, {"code", "inference_queue_full"}}}}.dump(),
-                             "application/json");
-                         return;
-                     }
-
-                     if (parsed_request->stream)
-                     {
-                         auto streamed_response_body = traceAccessLoggingEnabled()
-                                                           ? std::make_shared<std::string>()
-                                                           : nullptr;
-                         if (stream_observer) stream_observer(req, streamed_response_body);
-
-                         // SSE streaming response
-                         res.set_chunked_content_provider(
-                             "text/event-stream",
-                             [&handler,
-                              admission = std::move(admission),
-                              request = std::move(*parsed_request),
-                              streamed_response_body, arrival](size_t /*offset*/, httplib::DataSink &sink) -> bool
-                             {
-                                 auto chunk_cb = [&sink, streamed_response_body](const std::string &sse_line) -> bool
-                                 {
-                                     if (streamed_response_body)
-                                         streamed_response_body->append(sse_line);
-                                     return sink.write(sse_line.c_str(), sse_line.size());
-                                 };
-
-                                 admission->run([&] { return handler.publishStreamingRequest(request, chunk_cb, arrival); });
-
-                                 sink.done();
-                                 return true;
-                             });
-                     }
-                     else
-                     {
-                         // Non-streaming response
-                         auto response = admission->run([&] { return handler.handleRequest(*parsed_request, arrival); });
-                         res.status = response.http_status;
-                         res.set_content(response.json_body, "application/json");
-                     }
-                 });
+            auto streamed_response_body = traceAccessLoggingEnabled() ? std::make_shared<std::string>() : nullptr;
+            if (stream_observer) stream_observer(req, streamed_response_body);
+            auto budget = SSEPublishChannelBudget::forRequest(request->max_tokens);
+            budget.max_buffered_bytes = SSEPublishChannelBudget::queuedBytesWithin(
+                static_cast<std::size_t>(ServingPoolPerResponseBudget::defaultPolicy().bytes_per_response));
+            auto publication = std::make_shared<ChatPublication>(std::move(lease), budget);
+            publication->producer = std::thread(
+                [&handler, state = publication.get(), arrival, request = std::move(*request)] {
+                    try
+                    {
+                        ServingBatchDriver::RequestScope scope(state->cancellation, state->lease);
+                        (void)handler.publishStreamingRequest(request, [state](const std::string &line) {
+                            return state->channel->push(line);
+                        }, arrival);
+                    }
+                    catch (const std::exception &error)
+                    {
+                        LOG_ERROR("[Server] streaming request failed: " << error.what());
+                    }
+                    catch (...)
+                    {
+                        LOG_ERROR("[Server] unknown streaming request failure");
+                    }
+                    state->channel->close();
+                });
+            res.set_chunked_content_provider("text/event-stream",
+                [publication, streamed_response_body](size_t, httplib::DataSink &sink) {
+                    // Idle polls between SSE keep-alive comments (10 s).
+                    constexpr int kHeartbeatPolls = 50;
+                    int idle_polls = 0;
+                    for (;;)
+                    {
+                        std::string line;
+                        const auto status =
+                            publication->channel->popOrClosedFor(std::chrono::milliseconds(200), line);
+                        if (status == SSEPublishChannel::PopStatus::Closed)
+                            break;
+                        // While the request waits (queued, prefilling or
+                        // paced) probe the client (writability plus a
+                        // socket liveness peek) so a disconnect frees
+                        // its slot without waiting for the next token,
+                        // and periodically send an SSE comment, which a
+                        // reset connection turns into a write error.
+                        bool alive = true;
+                        if (status == SSEPublishChannel::PopStatus::Line)
+                        {
+                            idle_polls = 0;
+                            alive = sink.write(line.c_str(), line.size());
+                        }
+                        else if (++idle_polls >= kHeartbeatPolls)
+                        {
+                            idle_polls = 0;
+                            static constexpr char kHeartbeat[] = ": keep-alive\n\n";
+                            alive = sink.write(kHeartbeat, sizeof(kHeartbeat) - 1);
+                        }
+                        else
+                        {
+                            alive = sink.is_writable();
+                        }
+                        if (!alive)
+                        {
+                            publication->cancel();
+                            return false;
+                        }
+                        if (status == SSEPublishChannel::PopStatus::Line && streamed_response_body)
+                            streamed_response_body->append(line);
+                    }
+                    sink.done();
+                    return true;
+                },
+                [publication](bool) { publication->stop(); });
+        });
     }
 
     int ServerMode::execute(AppContext &ctx)
@@ -739,14 +863,73 @@ namespace llaminar2
         // request executor must leave scope before exclusive model retirement.
         const int service_status = [&]() -> int {
             ChatCompletionHandler handler(*runner, *tokenizer, model_name, ctx.image_encoder);
-            SerializedInferenceExecutor inference_executor;
+            // Adopted §9.4: one resolved serving capacity backs the execution response
+            // pool: --parallel N running requests plus a fixed number waiting or
+            // still being delivered. N is exact and refused when it cannot be served.
+            std::optional<ResolvedServingCapacity> resolved_capacity;
+            try
+            {
+                resolved_capacity.emplace(resolveInstalledServingCapacity(config.servingCapacityRequest()));
+            }
+            catch (const std::invalid_argument &error)
+            {
+                std::cerr << "Serving capacity admission failed: " << error.what() << "\n";
+                runner->shutdownMPIWorkers();
+                runner->shutdown();
+                return 1;
+            }
+            // PMA-RESERVED SERVING POOL CAPACITY (REQUIRED): serving requires the
+            // runner's published physical-memory authority. A missing authority is a
+            // fatal startup diagnostic — production never runs an unbacked pool and
+            // never falls back. The executor additionally requires the admitted
+            // ServingResponsePool owner line (exact typed demand; addServingPoolDemand
+            // in the memory plan) and reserves the capacity there (typed-layout
+            // materialization belongs to the real serving-engine slice).
+            const auto serving_memory_authority = runner->physicalMemoryAuthority();
+            if (!serving_memory_authority)
+            {
+                LOG_ERROR("Server mode requires the runner's physical-memory authority; "
+                          "refusing to start with an unbacked serving pool.");
+                runner->shutdownMPIWorkers();
+                runner->shutdown();
+                flushPerfStatsFromEnv();
+                return 1;
+            }
+            const int batch_capacity = resolved_capacity->residentSlots();
+            // A runner with seats runs N requests together. Without them it
+            // still serves one request after the other, and N > 1 is refused.
+            const bool seats = runner->servingBatchUnsupportedReason().empty() &&
+                runner->servingBatchCapacity() >= batch_capacity;
+            const std::string no_seats = seats ? std::string{}
+                : runner->servingBatchUnsupportedReason().empty()
+                    ? "the runner admitted " + std::to_string(runner->servingBatchCapacity()) + " concurrent requests"
+                    : runner->servingBatchUnsupportedReason();
+            if (batch_capacity > 1 && !seats)
+            {
+                LOG_ERROR("--parallel " << batch_capacity
+                          << " requests continuous batching, which is unavailable: " << no_seats);
+                if (mpi_coordinated)
+                    runner->shutdownMPIWorkers();
+                runner->shutdown();
+                flushPerfStatsFromEnv();
+                return 1;
+            }
+            const std::string serving_mode = seats ? "continuous_batching" : "one_at_a_time";
+            PerfStatsCollector::addCounter("server", "serving_path", 1.0, "startup", {},
+                                           {{"path", serving_mode},
+                                            {"parallel", std::to_string(batch_capacity)}});
+            if (!seats)
+                LOG_INFO("Requests run one after the other (" << no_seats << ")");
+            ServingResponseLeasePool response_leases(
+                *resolved_capacity, serving_memory_authority, ServingPoolPerResponseBudget::defaultPolicy(),
+                ServingSlotDecisionGeometry::forVocabulary(runner->vocabSize()));
             httplib::Server svr;
             ActiveHttpServer active_server(svr);
             RequestLogState request_log_state;
 
-            // The dedicated worker retains model/OpenMP ownership. HTTP waiters
-            // cannot consume the capacity reserved for passive control requests.
-            configureInferenceHttpServer(svr, inference_executor);
+            // HTTP waiters cannot consume the capacity reserved for passive control requests.
+            configureInferenceHttpServer(svr, static_cast<std::size_t>(servingHttpWorkerCount(*resolved_capacity)),
+                                         chatRequestBodyLimit(config.max_seq_len, ctx.image_encoder != nullptr));
 
             // Install signal handlers for graceful shutdown
             std::signal(SIGINT, signal_handler);
@@ -776,12 +959,6 @@ namespace llaminar2
                             res.status = 204;
                         });
 
-            // ─── GET /health ─────────────────────────────────────────────
-            svr.Get("/health", [](const httplib::Request &, httplib::Response &res)
-                    {
-                json response = {{"status", "ok"}};
-                res.set_content(response.dump(), "application/json"); });
-
             // ─── GET /v1/models ──────────────────────────────────────────
             // OpenAI clients commonly discover a server's usable model before
             // presenting it in their UI.  The response is immutable for this
@@ -792,11 +969,45 @@ namespace llaminar2
             if (runner->executionPlan().runtime.prefix_cache.enabled &&
                 runner->executionPlan().runtime.prefix_cache.disk_budget_bytes != 0)
                 process_options.filesystems.push_back(runner->executionPlan().runtime.prefix_cache.disk_dir);
-            const auto memory = runner->physicalMemoryAuthority();
-            const auto admission = memory ? memory->admission() : nullptr;
+            const auto admission = serving_memory_authority ? serving_memory_authority->admission() : nullptr;
             const auto description = serverRuntimeDescription(runner->executionPlan(), runner->config(),
                 mpi_ctx->world_size(), admission ? &admission->plan() : nullptr);
-            registerRuntimeStatsEndpoint(svr, handler, inference_executor, model_name, description,
+            // One thread owns the runner from here on. The decision store comes from
+            // the committed serving pool (one FP32 vocabulary row per running request).
+            ServingBatchDriver batch_driver(*runner, batch_capacity, config.max_seq_len,
+                response_leases.claimDecisionStorage(
+                    ServingSlotDecisionGeometry::forVocabulary(runner->vocabSize()).bytesFor(batch_capacity)));
+            // Snapshot request metadata before the driver thread owns the runner.
+            handler.setGenerationLaneFactory(
+                [&batch_driver] { return batch_driver.makeLane(); },
+                [&batch_driver](const std::function<void(IOrchestrationRunner &)> &access) { batch_driver.call(access); });
+            if (std::string error; !batch_driver.start(error))
+            {
+                LOG_ERROR("Serving session failed to open: " << error);
+                if (mpi_coordinated)
+                    runner->shutdownMPIWorkers();
+                runner->shutdown();
+                flushPerfStatsFromEnv();
+                return 1;
+            }
+            LOG_INFO("Serving: mode=" << serving_mode << ", parallel=" << batch_capacity << ", waiting="
+                     << resolved_capacity->queueCapacity() << ", response buffers="
+                     << response_leases.snapshot().committed_bytes << " bytes");
+
+            // ─── GET /health ─────────────────────────────────────────────
+            // Fatal serving policy: a failed session keeps the process up but reports
+            // 503 on /health and inference, so the operator's supervisor restarts it.
+            svr.Get("/health", [&batch_driver](const httplib::Request &, httplib::Response &res)
+                    {
+                const auto failure = batch_driver.failure();
+                json response = failure.empty() ? json{{"status", "ok"}}
+                                                 : json{{"status", "failed"}, {"reason", failure}};
+                if (!failure.empty())
+                    res.status = 503;
+                res.set_content(response.dump(), "application/json"); });
+
+            registerRuntimeStatsEndpoint(svr, handler, servingQueueStats(response_leases, batch_driver, serving_mode),
+                model_name, description,
                 [&request_log_state](const httplib::Request &req, const httplib::Response &res) {
                     logServedRequest(req, res, request_log_state);
                 }, std::make_shared<HttpProcessStats>(std::move(process_options)));
@@ -819,12 +1030,11 @@ namespace llaminar2
                          });
             }
 
-            // ─── POST /v1/chat/completions ───────────────────────────────
-
-            registerChatCompletionEndpoint(svr, handler, inference_executor,
+            registerChatCompletionEndpoint(svr, handler, response_leases,
                 [&request_log_state](const httplib::Request &request, std::shared_ptr<std::string> body) {
                     request_log_state.attachStreamedResponseBody(request, std::move(body));
-                });
+                },
+                [&batch_driver] { return batch_driver.failure(); });
 
             // Bind the socket before announcing readiness. cpp-httplib combines
             // bind(2) and listen(2) in bind_to_port(), then listen_after_bind()
@@ -838,6 +1048,11 @@ namespace llaminar2
                 {
                     LOG_ERROR("Failed to start server on " << serve_endpoint);
                 }
+                batch_driver.stop(); // the driver thread must stop using the runner first
+                if (mpi_coordinated)
+                    runner->shutdownMPIWorkers();
+                runner->shutdown();
+                flushPerfStatsFromEnv();
                 return 1;
             }
 
@@ -869,13 +1084,19 @@ namespace llaminar2
                 if (!g_shutdown_requested.load())
                 {
                     LOG_ERROR("Server stopped unexpectedly while serving on " << serve_endpoint);
+                    batch_driver.stop(); // the driver thread must stop using the runner first
+                    if (mpi_coordinated)
+                        runner->shutdownMPIWorkers();
+                    runner->shutdown();
+                    flushPerfStatsFromEnv();
                     return 1;
                 }
             }
 
             // All HTTP workers have drained their responses. Join inference before
             // retiring model/MPI owners; no maintenance or GPU cancellation occurs.
-            inference_executor.shutdown();
+            batch_driver.stop();
+            response_leases.close();
             LOG_INFO("Server shut down.");
             return 0;
         }();

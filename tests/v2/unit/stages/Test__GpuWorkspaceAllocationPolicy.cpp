@@ -4106,8 +4106,10 @@ TEST(Test__GpuWorkspaceAllocationPolicy, MTPVerifierGDNStateSnapshotsUseDecodeEq
                   "max_snapshot_rows>=seq_len"),
               std::string::npos);
     EXPECT_NE(cuda_batched_compact.find(
-                  "if(request_seq_len<=8||complete_verifier_capture)"),
+                  "constboolscalar_recurrence=request_seq_len<=8||complete_verifier_capture;"),
               std::string::npos);
+    expectNeedleBefore(cuda_batched_compact, "if(scalar_recurrence){", "returnlaunch_cuda_gdn_recurrent_step(",
+                       "The scalar recurrence must be the one that this condition selects.");
     EXPECT_NE(cuda_batched_compact.find(
                   "device_effective_seq_len,0,state_snapshots,"
                   "snapshot_stride_floats,max_snapshot_rows,"
@@ -12368,16 +12370,16 @@ TEST(Test__GpuWorkspaceAllocationPolicy, AttentionSnapshotDescriptorsNeverObserv
         std::string::npos)
         << "captured snapshot metadata must use the cache view published by execute()";
     EXPECT_NE(
-        dump_body.find("elseif(params_.kv_cache&&params_.layer_idx>=0&&!params_.device_id.is_gpu())"),
+        dump_body.find("if(params_.kv_cache&&params_.layer_idx>=0&&params_.device_id.is_cpu())"),
         std::string::npos)
         << "host sequence-state inspection must be confined to host-owned CPU caches";
 
     const auto gpu_branch_end = dump_body.find(
         "if(params_.Q)",
-        dump_body.find("if(debug_effective_k_tensor_"));
+        dump_body.find("debug_effective_k_tensor_"));
     ASSERT_NE(gpu_branch_end, std::string::npos);
     const auto descriptor_selection = dump_body.substr(0, gpu_branch_end);
-    const auto cpu_branch = descriptor_selection.find("!params_.device_id.is_gpu()");
+    const auto cpu_branch = descriptor_selection.find("params_.device_id.is_cpu()");
     ASSERT_NE(cpu_branch, std::string::npos);
     EXPECT_EQ(
         descriptor_selection.substr(0, cpu_branch).find("get_cached_tokens("),
@@ -13944,11 +13946,11 @@ TEST(Test__GpuWorkspaceAllocationPolicy, CUDAMoERouteLogitsScratchReuseRequiresW
         << "Grouped scratch capacity alone must not authorize singleton-kernel reuse.";
     EXPECT_NE(
         executable_grouping_capacity.find(
-            "d_group_int_indices_&&d_group_token_indices_&&d_group_original_to_grouped_&&d_group_original_expert_ids_&&d_group_weights_&&d_group_offsets_&&d_group_counts_&&d_group_active_expert_ids_&&d_group_write_heads_"),
+            "d_group_token_indices_&&d_group_original_to_grouped_&&d_group_original_expert_ids_&&d_group_weights_&&d_group_offsets_&&d_group_counts_&&d_group_active_expert_ids_"),
         std::string::npos)
         << "Every grouped pointer touched by planning or the 0xff initialization must belong to the current workspace.";
     EXPECT_LT(executable_grouping_capacity.find("if(group_buffers_workspace_bound_&&"),
-              executable_grouping_capacity.find("bindWorkspaceBuffer(&group_int_indices"))
+              executable_grouping_capacity.find("bindWorkspaceBuffer(&group_token_indices"))
         << "The binding-aware grouped reuse guard must precede workspace rebinding.";
 
     const auto clear_bindings = sliceBetween(

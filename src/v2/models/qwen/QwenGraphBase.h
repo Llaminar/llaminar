@@ -238,7 +238,8 @@ namespace llaminar2
             int layer_idx,
             DeviceId device,
             bool check_hybrid_q16 = true,
-            GraphLayerWorkload workload = GraphLayerWorkload::MainDecoder);
+            GraphLayerWorkload workload = GraphLayerWorkload::MainDecoder,
+            const TensorBase *q8_reader = nullptr); ///< Weights of the next projection, if it can take INT8 rows.
 
         enum class ResidualBlock { Attention, FeedForward };
 
@@ -324,6 +325,34 @@ namespace llaminar2
             bool layer_idx_is_cache_local = false,
             int first_seq_idx = 0,
             const Qwen4ExpPredictorProjectionLayout *predictor_layout = nullptr);
+
+        /**
+         * @brief Page-pool layer ordinal of a graph attention layer.
+         *
+         * A pool frame holds the attention layers one participant owns, in
+         * model order. Recurrent (GDN) layers own no pages, so for a hybrid
+         * model the ordinal counts only the full-attention layers before
+         * @p stage_layer. A dense model's ordinal is its stage layer.
+         * @param stage_layer Model layer of the pooled stage (global on the
+         *        single-participant pooled route).
+         * @throws std::invalid_argument when @p stage_layer is not a
+         *         full-attention layer of this graph.
+         */
+        int pooledKVLayer(int stage_layer) const;
+        /**
+         * @brief Page-pool layer ordinal of @p stage_layer for the pooled members of this forward.
+         *
+         * Main-history members use pooledKVLayer(). The MTP-shifted history
+         * holds only the predictor's attention layers, addressed by their
+         * cache-local ordinal, which is @p stage_layer for a predictor stage.
+         * @throws std::invalid_argument for a layer outside the members' pool.
+         */
+        int pooledKVLayerFor(const PooledKVBlockForward &member, int stage_layer) const;
+        /** @return Whether this graph construction binds a pooled (paged) KV owner. */
+        bool constructsPooledKV() const noexcept;
+        /** @throws std::invalid_argument if @p body is not the only KV owner of a GPU graph with its exact rows. */
+        void requirePagedBody(const IPagedBodyRecorder &body, const IKVCache *kv_cache, int seq_len, int batch_size,
+                              const int32_t *sequence_lengths_device, DeviceId device) const;
 
         virtual std::optional<std::string> addModelAttentionConsumer(
             ComputeGraph &graph, const AttentionConsumerBinding &binding);

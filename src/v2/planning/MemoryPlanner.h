@@ -25,6 +25,7 @@
 #include "planning/ModelMemoryProfile.h"
 #include "planning/GraphSnapshotMemoryCapacity.h"
 #include "planning/PipelineTransferMemory.h"
+#include "planning/ServingPoolShape.h"
 #include "backends/PeerAccessCoverage.h"
 #include "backends/PhysicalMemoryBacking.h"
 #include "planning/WeightMemoryEstimator.h"
@@ -34,6 +35,7 @@
 #include "kernels/common/NativeTileCompletion.h"
 #include "config/CollectiveBackendType.h"
 #include "config/TensorParallelConfig.h"
+#include "execution/config/GPUServingSelection.h"
 #include "execution/config/RuntimeConfig.h"
 #include "execution/mtp/MTPGraphOwnerPlan.h"
 #include "execution/mtp/MTPWeightManifest.h"
@@ -53,6 +55,10 @@
 
 namespace llaminar2
 {
+struct GPUServingAttention;
+struct GPUServingGeometry;
+struct PagedKVInstancePlan;
+
 class PlanningTensorIndex;
 namespace deepseek4 { class DSparkCPUColdExecutionRequirements; class DeepSeekV4DSparkCUDAColdRequirements; }
 class IMPIContext;
@@ -259,8 +265,28 @@ resolveCapturedServingGraphMemoryInventory(
 /// Configuration for a single device in a memory plan.
 class NativeContextPreparation;
 
+/** @brief Unpriced packed CPU KV intent. Only the complete allocator BOM sets its budget. */
+struct PackedCPUServingRequest
+{
+    PagedKVTierLimits tiers;       ///< Resolved pool cap and disk route; not an allocation.
+    ServingGeometry geometry; ///< Physical page and prefill chunk sizes.
+    /**
+     * Verifier rows per request (fed token plus the admitted maximum draft
+     * depth) when MTP runs on the pool; zero without MTP. Positive values add
+     * the shifted page class and the request-owned MTP state bank.
+     */
+    int mtp_verifier_rows = 0;
+    /** What the pools of all ranks of this server can have, once each rank has planned its own. */
+    std::optional<ServingPoolShape> agreed;
+};
+
 struct DevicePlanConfig
 {
+    /** Select packed instead of ring accounting; the result belongs to MemoryPlan. */
+    std::optional<PackedCPUServingRequest> packed_cpu_serving_request;
+    /** Serve on one GPU from a paged pool. The runner itself keeps a batch of one; the seats are in the request. */
+    std::optional<GPUServingRequest> gpu_serving_request;
+
     /** Pure original source index; never a physical capacity, quota or live weight authority. */
     std::shared_ptr<const PlanningTensorIndex> source_tensor_index;
     /** One original CPU paired source, activation and serial workspace declaration. */
@@ -324,6 +350,12 @@ struct DevicePlanConfig
      * their primary @ref device already names the same physical authority.
      */
     std::optional<PhysicalMemoryResource> associated_host_memory;
+        /** @brief Exact rank-local serving pool demand (BOM input).
+         *  Set by buildRankMemoryPlanInputs on EXACTLY ONE config per rank (the
+         *  designated host owner) when serving is selected; the consumer adds
+         *  the PhysicalMemoryOwner::ServingResponsePool owner line once for
+         *  this rank. Absent = no serving pool admission. */
+        std::optional<std::uint64_t> serving_pool_demand_bytes;
 
     /** Requested execution policy on compiled PLE consumers. Absence is valid only for
      * lower-level incremental estimates, never a production final table request. */
@@ -516,7 +548,6 @@ struct DevicePlanConfig
     {
         PrefixCacheRuntimeConfig disabled;
         disabled.enabled = false;
-        disabled.storage_mode = PrefixCacheStorageMode::Disabled;
         return disabled;
     }();
 
@@ -954,6 +985,13 @@ private:
      */
     static MemoryPlan planOwnerGroup(const ModelMemoryProfile &profile,
         const std::vector<DevicePlanConfig> &devices, SharedOwnerIdentities &shared);
+    /**
+     * @brief Size the RAM and the disk below a GPU serving session, and charge them to the host.
+     * @param result Gets or extends the row of the host.
+     * @return A pool whose pages have the sections of the GPU.
+     */
+    static PagedKVInstancePlan planGPUServingLowerTier(const ModelMemoryProfile &profile, const DevicePlanConfig &cfg, const GPUServingGeometry &session,
+        const GPUServingAttention &attention, int context, MemoryPlan &result);
 };
 
 } // namespace llaminar2

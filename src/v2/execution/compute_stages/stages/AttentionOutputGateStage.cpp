@@ -29,7 +29,7 @@
 #ifdef HAVE_CUDA
 extern "C" bool cudaGDN_attention_output_gate(
     const float *input, const float *gate, float *output,
-    int size, int device_idx, void *stream);
+    int size, int device_idx, void *stream, const llaminar2::ActivationQ8Target *q8);
 #endif
 #ifdef HAVE_ROCM
 extern "C" bool rocmGDN_attention_output_gate(
@@ -159,6 +159,12 @@ namespace llaminar2
         : IComputeStage(params.device_id), params_(std::move(params))
     {
         (void)liveElementCount();
+        if (params_.publish_q8)
+        {
+            if (!params_.device_id.is_cuda() || !params_.output || params_.output->native_type() != TensorType::FP32)
+                throw std::invalid_argument("AttentionOutputGateStage publishes INT8 rows from FP32 on CUDA only");
+            publishQ8(params_.seq_len, params_.feature_dim);
+        }
     }
 
     size_t AttentionOutputGateStage::liveElementCount() const
@@ -225,9 +231,12 @@ namespace llaminar2
 #ifdef HAVE_CUDA
             if (params_.device_id.is_cuda())
             {
+                const ActivationQ8Target q8 = q8Target();
                 bool ok = cudaGDN_attention_output_gate(
                     inp_gpu, gate_gpu, out_gpu,
-                    static_cast<int>(total), dev_idx, stream);
+                    static_cast<int>(total), dev_idx, stream, publishes() ? &q8 : nullptr);
+                if (ok && publishes())
+                    PublishedActivationQ8::publish(out_gpu, q8, stream);
                 if (!ok)
                 {
                     LOG_ERROR("[AttentionOutputGateStage] CUDA kernel failed");

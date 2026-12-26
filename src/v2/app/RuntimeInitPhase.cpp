@@ -367,9 +367,12 @@ namespace llaminar2
                 // malformed local input must reach consensus before discovery.
                 const bool benchmark = config.benchmark_mode;
                 const bool serve = config.serve_mode;
+                const bool local_requests = config.local_requests;
                 config = OrchestrationConfigParser{}.parseArgs(argc, argv);
                 config.benchmark_mode = config.benchmark_mode || benchmark;
                 config.serve_mode = config.serve_mode || serve;
+                config.local_requests = local_requests;
+                config.bindParallelToRunner(/*planning=*/false);
                 if (config.model_path.empty())
                     throw std::invalid_argument("Model path required (-m)");
 
@@ -402,6 +405,8 @@ namespace llaminar2
                 // source/measurement/selection/publication lifecycle.
                 auto startup = AutomaticPlanningStartup::run(config, *cluster, mpi_ctx, prepare_);
                 config = std::move(startup.applied);
+                // Planning re-derives placement; serving slots keep one authority.
+                config.bindParallelToRunner(/*planning=*/false);
                 if (startup.root_selection)
                 {
                     const auto &selected = *startup.root_selection;

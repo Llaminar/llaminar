@@ -35,9 +35,6 @@
 #include <vector>
 
 // These are the production grouping launch bridges, not test scan kernels.
-#ifdef HAVE_CUDA
-extern "C" bool cudaMoE_exclusive_scan(const int *, int *, int, int, void *);
-#endif
 #ifdef HAVE_ROCM
 extern "C" bool hipMoE_exclusive_scan(int *, int *, int, int, void *);
 #endif
@@ -47,7 +44,7 @@ namespace llaminar2::test
     /** @brief One symmetric captured protocol proof per accelerator backend. */
     class MoERuntimeGrouping : public ::testing::TestWithParam<std::string> {};
 
-    /** @brief Independently registered reset-publication proof for both vendors. */
+    /** @brief Reset and prefix of the ROCm route grouping. CUDA groups in one kernel, tested with its MoE kernels. */
     class MoEGroupingInitializationTest : public ::testing::TestWithParam<std::string> {};
 
     /**
@@ -92,10 +89,6 @@ namespace llaminar2::test
                         .num_experts = experts,
                         .total_slots = slots};
                     const auto enqueue = [&](MoEGroupingInitialization value, void *launch_stream) {
-#ifdef HAVE_CUDA
-                        if (device.is_cuda())
-                            return cudaMoE_initialize_grouping(value, device.ordinal, launch_stream);
-#endif
 #ifdef HAVE_ROCM
                         if (device.is_rocm())
                             return hipMoE_initialize_grouping(value, device.ordinal, launch_stream);
@@ -163,7 +156,7 @@ namespace llaminar2::test
      * words prove short tails cannot overwrite adjacent storage; input bytes
      * prove cooperative staging never destroys counts needed by later stages.
      */
-    TEST_P(MoERuntimeGrouping, CapturedStandalonePrefixIsExact)
+    TEST_P(MoEGroupingInitializationTest, CapturedStandalonePrefixIsExact)
     {
         const auto device = GetParam() == "CUDA" ? DeviceId::cuda(0) : DeviceId::rocm(0);
         auto &context = GPUDeviceContextPool::instance().getContext(device);
@@ -186,10 +179,6 @@ namespace llaminar2::test
                 auto *input = static_cast<int *>(counts->gpu_data_ptr()) + 1;
                 auto *output = static_cast<int *>(offsets->gpu_data_ptr()) + 1;
                 const auto enqueue = [&] {
-#ifdef HAVE_CUDA
-                    if (device.is_cuda())
-                        return cudaMoE_exclusive_scan(input, output, experts, device.ordinal, stream);
-#endif
 #ifdef HAVE_ROCM
                     if (device.is_rocm())
                         return hipMoE_exclusive_scan(input, output, experts, device.ordinal, stream);
@@ -432,6 +421,6 @@ namespace llaminar2::test
 
     INSTANTIATE_TEST_SUITE_P(Backends, MoERuntimeGrouping, ::testing::Values("CUDA", "ROCm"),
         [](const ::testing::TestParamInfo<std::string> &info) { return info.param; });
-    INSTANTIATE_TEST_SUITE_P(Backends, MoEGroupingInitializationTest, ::testing::Values("CUDA", "ROCm"),
+    INSTANTIATE_TEST_SUITE_P(Backends, MoEGroupingInitializationTest, ::testing::Values("ROCm"),
         [](const ::testing::TestParamInfo<std::string> &info) { return info.param; });
 }

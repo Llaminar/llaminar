@@ -8,6 +8,7 @@
  * ordinary admitted arena views.
  */
 #include "DeepSeekV4PrimitiveStage.h"
+#include "../PooledKVBlockForward.h"
 #include "../../../../kernels/KernelFactory.h"
 #include "../../../../tensors/Tensors.h"
 #ifdef HAVE_CUDA
@@ -323,6 +324,16 @@ deepseek4::RowExtent DeepSeekV4PrimitiveStage::rowExtent() const
     return {params_.rows.capacity, params_.rows.liveRows ? intInput(*params_.rows.liveRows) : nullptr};
 }
 
+void DeepSeekV4PrimitiveStage::bindServing(std::vector<ServingState> requests)
+{
+    const auto complete = [](const ServingCompressor &c) { return (c.section >= 0) == (c.kv && c.score); };
+    if (!params_.device_id.is_cpu() || params_.rows.liveRows || requests.empty() ||
+        static_cast<std::size_t>(params_.rows.capacity) % requests.size() != 0 ||
+        !std::ranges::all_of(requests, [&](const auto &r) { return r.seat && r.ring && complete(r.main) && complete(r.indexer); }))
+        throw std::invalid_argument("DeepSeek-V4 serving needs the complete state of every request and equal rows for each");
+    serving_ = std::move(requests);
+}
+
 bool DeepSeekV4PrimitiveStage::execute(IDeviceContext *context)
 {
     if (!context || context->deviceId() != device())
@@ -349,6 +360,19 @@ bool DeepSeekV4PrimitiveStage::execute(IDeviceContext *context)
         return reinterpret_cast<std::uint8_t *>(pointer<std::int32_t>(b, Access::Output));
     };
     const auto rows = rowExtent();
+    // The rows of a serving step's requests follow each other, and every request has its own state.
+    const auto eachRequest = [&](const auto &run) {
+        if (serving_.empty()) return run(rows, std::size_t{0}, static_cast<const ServingState *>(nullptr));
+        const auto count = static_cast<std::size_t>(rows.rows) / serving_.size();
+        for (std::size_t i = 0; i < serving_.size(); ++i)
+            run(deepseek4::RowExtent{static_cast<int>(count)}, i * count, &serving_[i]);
+    };
+    const auto compressorOf = [](const ServingState &request, const deepseek4::CompressorGeometry &geometry) -> const ServingCompressor & {
+        return geometry.stream == deepseek4::CompressedStream::Indexer ? request.indexer : request.main;
+    };
+    const auto sectionOf = [](const ServingCompressor &compressor) {
+        return PhysicalPagePool::FrameSection{static_cast<std::size_t>(compressor.section)};
+    };
     std::visit(Overload{
         [&](const HCRead &a) {
             const deepseek4::HCReadArgs args{rows, a.hc, a.hidden, a.head, a.normEps, a.hcEps, a.sinkhornIters,
@@ -387,35 +411,65 @@ bool DeepSeekV4PrimitiveStage::execute(IDeviceContext *context)
                                     out(a.data)}, stream);
         },
         [&](const CompressorStore &a) {
-            kernels_->compressorStore({rows, a.geometry, intInput(a.positions), f(a.kv), f(a.score), w32(a.ape),
-                                       out(a.stateKV), out(a.stateScore)}, stream);
+            eachRequest([&](deepseek4::RowExtent extent, std::size_t first, const ServingState *request) {
+                const auto *own = request ? &compressorOf(*request, a.geometry) : nullptr;
+                const auto at = first * static_cast<std::size_t>(a.geometry.projectionWidth());
+                kernels_->compressorStore({extent, a.geometry, intInput(a.positions) + first, f(a.kv) + at, f(a.score) + at,
+                                           w32(a.ape), own ? own->kv : out(a.stateKV),
+                                           own ? own->score : out(a.stateScore)}, stream);
+            });
         },
         [&](const CompressorPool &a) {
-            const deepseek4::CompressorPoolArgs pool{rows, a.geometry, intInput(a.positions), f(a.kv),
-                f(a.score), w32(a.ape), f(a.stateKV), f(a.stateScore), w32(a.gain), a.eps, a.rope, bytesOut(a.pool)};
-            if (a.carry == CompressorCarry::CommitOriginalDecodeRow)
-                kernels_->compressorCommitSingleRow(pool, out(a.stateKV), out(a.stateScore), stream);
-            else
-                kernels_->compressorPool(pool, stream);
+            eachRequest([&](deepseek4::RowExtent extent, std::size_t first, const ServingState *request) {
+                const auto *own = request ? &compressorOf(*request, a.geometry) : nullptr;
+                const auto at = first * static_cast<std::size_t>(a.geometry.projectionWidth());
+                const auto pages = own ? request->seat->openRows(sectionOf(*own)) : CPUPagedRows{};
+                const deepseek4::CompressorPoolArgs pool{extent, a.geometry, intInput(a.positions) + first, f(a.kv) + at,
+                    f(a.score) + at, w32(a.ape), own ? own->kv : f(a.stateKV), own ? own->score : f(a.stateScore),
+                    w32(a.gain), a.eps, a.rope, own ? nullptr : bytesOut(a.pool), own ? &pages : nullptr};
+                if (a.carry == CompressorCarry::CommitOriginalDecodeRow)
+                    kernels_->compressorCommitSingleRow(pool, out(a.stateKV), out(a.stateScore), stream);
+                else
+                    kernels_->compressorPool(pool, stream);
+                if (own) request->seat->completeRows(sectionOf(*own));
+            });
         },
         [&](const RawStore &a) {
-            kernels_->rawStore({rows, a.format, a.window, intInput(a.positions), f(a.kv), bytesOut(a.ring)}, stream);
+            eachRequest([&](deepseek4::RowExtent extent, std::size_t first, const ServingState *request) {
+                kernels_->rawStore({extent, a.format, a.window, intInput(a.positions) + first,
+                                    f(a.kv) + first * static_cast<std::size_t>(a.format.headDim),
+                                    request ? reinterpret_cast<std::uint8_t *>(request->ring) : bytesOut(a.ring)}, stream);
+            });
         },
         [&](const IndexerTopK &a) {
-            kernels_->indexerTopK({rows, a.heads, a.format, a.ratio, a.topK, a.poolRows, a.scoreRows,
-                                   intInput(a.positions), f(a.query), f(a.weights), a.weightScale, bytesIn(a.pool),
-                                   out(a.scores),
-                                   pointer<std::int32_t>(a.selected, Access::Output)}, stream);
+            eachRequest([&](deepseek4::RowExtent extent, std::size_t first, const ServingState *request) {
+                const auto heads = static_cast<std::size_t>(a.heads);
+                const auto pages = request ? request->seat->readRows(sectionOf(request->indexer)) : CPUPagedRows{};
+                kernels_->indexerTopK({extent, a.heads, a.format, a.ratio, a.topK, a.poolRows, a.scoreRows,
+                                       intInput(a.positions) + first,
+                                       f(a.query) + first * heads * static_cast<std::size_t>(a.format.headDim),
+                                       f(a.weights) + first * heads, a.weightScale, request ? nullptr : bytesIn(a.pool),
+                                       out(a.scores),
+                                       pointer<std::int32_t>(a.selected, Access::Output) + first * static_cast<std::size_t>(a.topK),
+                                       0, 0, request ? &pages : nullptr}, stream);
+            });
         },
         [&](const SparseAttention &a) {
-            kernels_->sparseAttention({rows, a.heads, a.format, a.window, a.ratio, a.topK, a.access, a.scale, a.rope,
-                                       intInput(a.positions), f(a.query), f(a.chunkKV), bytesIn(a.rawRing),
-                                       a.pool ? bytesIn(*a.pool) : nullptr,
-                                       a.selected ? pointer<const std::int32_t>(*a.selected, Access::Input) : nullptr,
-                                       w32(a.sinks), out(a.output), a.splitDecodePartial ? out(*a.splitDecodePartial) : nullptr,
-                                       a.splitDecodePartial ? deepseek4::kDeepSeekV4SparseAttentionChunks : 1,
-                                       a.tokens ? intInput(*a.tokens) : nullptr,
-                                       a.imageIds}, stream);
+            eachRequest([&](deepseek4::RowExtent extent, std::size_t first, const ServingState *request) {
+                const auto dim = static_cast<std::size_t>(a.format.headDim);
+                const auto at = first * static_cast<std::size_t>(a.heads) * dim;
+                const bool paged = request && a.pool;
+                const auto pages = paged ? request->seat->readRows(sectionOf(request->main)) : CPUPagedRows{};
+                kernels_->sparseAttention({extent, a.heads, a.format, a.window, a.ratio, a.topK, a.access, a.scale, a.rope,
+                    intInput(a.positions) + first, f(a.query) + at, f(a.chunkKV) + first * dim,
+                    request ? reinterpret_cast<const std::uint8_t *>(request->ring) : bytesIn(a.rawRing),
+                    a.pool && !paged ? bytesIn(*a.pool) : nullptr,
+                    a.selected ? pointer<const std::int32_t>(*a.selected, Access::Input) + first * static_cast<std::size_t>(a.topK) : nullptr,
+                    w32(a.sinks), out(a.output) + at, a.splitDecodePartial ? out(*a.splitDecodePartial) : nullptr,
+                    a.splitDecodePartial ? deepseek4::kDeepSeekV4SparseAttentionChunks : 1,
+                    a.tokens ? intInput(*a.tokens) + first : nullptr,
+                    a.imageIds, 0, nullptr, paged ? &pages : nullptr}, stream);
+            });
         },
         [&](const AdvanceSequenceFrontier &a) {
             // Exactly one device-resident frontier advance per forward, ordered

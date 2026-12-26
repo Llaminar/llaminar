@@ -7541,7 +7541,7 @@ namespace llaminar2::test::parity
                 productionParityPrefixRestoreProofBlockSize(
                     config_.token_ids.size());
             config.prefix_cache.terminal_state =
-                PrefixCacheTerminalStateMode::Auto;
+                PrefixCacheTerminalStateMode::On;
             config.prefix_cache.disk_dir =
                 (ensureResultsDir() /
                  ("prefix-cache-rank-" + std::to_string(mpiRank())))

@@ -25,7 +25,11 @@
 namespace llaminar2
 {
 /** @brief Directory arithmetic is part of immutable producer/consumer identity. */
-enum class MoEGroupingPackedLayout : uint8_t { WideFloor8, ColumnFloor8 };
+enum class MoEGroupingPackedLayout : uint8_t
+{
+    WideFloor8, ColumnFloor8,
+    DenseTiles ///< Tiles of moe_grouped_directory::kDenseTileRows rows, by ascending expert, without holes.
+};
 static_assert(sizeof(int) == sizeof(uint32_t));
 static_assert(std::bit_cast<uint32_t>(int{-1}) == UINT32_MAX);
 /** @brief Exact capture-time storage and geometry for the offset-slot layout. */
@@ -50,6 +54,18 @@ public:
         int rows, int top_k, int experts, DeviceId device,
         const void *workspace, ExplicitGPUStream stream)
     {
+        const size_t slots = rows > 0 && top_k > 0 ? size_t(rows) * size_t(top_k) : 0;
+        return bind(counts, offsets, active_ids, words, capacity_words, slots, rows, top_k, experts,
+            device, workspace, stream, MoEGroupingPackedLayout::WideFloor8);
+    }
+
+private:
+    /** @brief Check banks and geometry for a directory that uses @p used_words words. */
+    static MoEGroupingPackedDirectory bind(const int *counts, const int *offsets,
+        const int *active_ids, uint32_t *words, size_t capacity_words, size_t used_words,
+        int rows, int top_k, int experts, DeviceId device,
+        const void *workspace, ExplicitGPUStream stream, MoEGroupingPackedLayout layout)
+    {
         if (!counts || !offsets || !active_ids || !words || !workspace ||
             !device.is_gpu() || reinterpret_cast<uintptr_t>(stream.get()) <= 2u ||
             rows <= 0 || top_k <= 0 || experts <= 0 ||
@@ -58,11 +74,11 @@ public:
             throw std::invalid_argument("grouped packed directory requires original GPU bindings and representable geometry");
         const int slots = rows * top_k;
         if (static_cast<uint32_t>(slots) >= moe_grouped_directory::kMaximumRows ||
-            capacity_words < static_cast<size_t>(slots))
+            capacity_words < used_words)
             throw std::invalid_argument("grouped packed directory banks must be distinct and cover every physical route slot");
         const std::array<const void *,4> banks{counts, offsets, active_ids, words};
         const std::array<size_t,4> lengths{size_t(experts), size_t(experts),
-            size_t(std::min(slots,experts)), size_t(slots)};
+            size_t(std::min(slots,experts)), used_words};
         for (size_t i = 0; i < banks.size(); ++i)
         {
             const auto begin = reinterpret_cast<uintptr_t>(banks[i]);
@@ -76,8 +92,13 @@ public:
                     throw std::invalid_argument("grouped packed directory live banks overlap");
             }
         }
-        return {counts, offsets, active_ids, words, capacity_words, rows, top_k, experts, device, workspace, stream};
+        MoEGroupingPackedDirectory result{counts, offsets, active_ids, words, capacity_words, rows, top_k, experts,
+            device, workspace, stream};
+        result.layout_ = layout;
+        return result;
     }
+
+public:
 
     /** @brief Bind compact column work using the same original banks and owner.
      * @param counts Original count bank. @param offsets Exclusive offsets.
@@ -95,6 +116,20 @@ public:
         auto result=wideFloor8(counts,offsets,active_ids,words,capacity_words,rows,top_k,experts,device,workspace,stream);
         result.layout_=MoEGroupingPackedLayout::ColumnFloor8;
         return result;
+    }
+    /** @brief Bind tiles without holes, as the CUDA tensor core projections read them.
+     * @param capacity_words Tiles that fit; at least denseTileCapacity(). Other parameters as for wideFloor8().
+     * @return Validated tile binding. @throws std::invalid_argument For missing, aliased or too small banks. */
+    static MoEGroupingPackedDirectory denseTiles(const int *counts, const int *offsets, const int *active_ids,
+        uint32_t *words, size_t capacity_words, int rows, int top_k, int experts, DeviceId device,
+        const void *workspace, ExplicitGPUStream stream)
+    {
+        const auto tiles = rows > 0 && top_k > 0 && experts > 0 && rows <= std::numeric_limits<int>::max() / top_k
+            ? moe_grouped_directory::denseTileCapacity(size_t(rows) * size_t(top_k), size_t(experts)) : 0u;
+        if (!tiles || capacity_words < tiles)
+            throw std::invalid_argument("grouped tile directory does not hold every possible tile");
+        return bind(counts, offsets, active_ids, words, capacity_words, capacity_words, rows, top_k, experts,
+            device, workspace, stream, MoEGroupingPackedLayout::DenseTiles);
     }
     /** @return Exact arithmetic layout retained by this publication. */
     [[nodiscard]] MoEGroupingPackedLayout layout() const noexcept { return layout_; }

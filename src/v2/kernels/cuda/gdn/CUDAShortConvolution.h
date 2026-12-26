@@ -14,6 +14,7 @@
 #pragma once
 
 #include "../../../tensors/TensorKernels.h"
+#include "kernels/common/SeatStateScope.h"
 #include "../../../execution/local_execution/graph/GraphCaptureGuard.h"
 #include "../../../utils/Logger.h"
 #include "kernels/gdn/GDNInPlaceShortConv.h"
@@ -58,7 +59,7 @@ extern "C"
         float *state_snapshots,
         int snapshot_stride_floats,
         int max_snapshot_rows,
-        int device_idx, void *stream);
+        int device_idx, void *stream, float *trace = nullptr);
 
     // GPU memory helpers (implemented in CUDAGatedDeltaNetKernels.cu)
     void cudaGDN_gpu_memset_zero(float *ptr, size_t count);
@@ -110,6 +111,7 @@ namespace llaminar2
 
         ~CUDAShortConvolution() override = default;
 
+        bool bindDraftTrace(float *trace) override { draft_trace_ = trace; return trace != nullptr; }
         bool bindDeviceState(const GDNDeviceStateBinding &binding) override
         {
             if (device_state_bound_ || !binding.valid())
@@ -594,7 +596,7 @@ namespace llaminar2
             (void)conv_state;
             cudaGDN_gpu_set_device(device_ordinal_);
             const int required_state_size = channels * (kernel_size - 1);
-            if (!stream_ || !device_request_seq_lens ||
+            if (!stream_ || (!device_request_seq_lens && !SeatStateScope::seats()) ||
                 seq_len <= 0 || request_count <= 0 || request_seq_len <= 0 ||
                 seq_len != request_count * request_seq_len ||
                 required_state_size <= 0)
@@ -604,6 +606,12 @@ namespace llaminar2
             }
             if (!ensureRequestStateBank(request_count, required_state_size))
                 return false;
+            const bool drafts = SeatStateScope::drafts();
+            if (drafts && (!draft_trace_ || verifier_state_capture_))
+            {
+                LOG_ERROR("[CUDAShortConvolution] a body with drafts needs the memory for their trace");
+                return false;
+            }
 
             const bool capture_active =
                 verifier_state_capture_ != nullptr &&
@@ -646,7 +654,7 @@ namespace llaminar2
                     capture_active ? verifier_state_capture_ : nullptr,
                     required_state_size,
                     capture_active ? verifier_state_capture_rows_ : 0,
-                    device_ordinal_, stream_))
+                    device_ordinal_, stream_, drafts ? draft_trace_ : nullptr))
             {
                 return false;
             }
@@ -837,6 +845,7 @@ namespace llaminar2
         float *secondary_gpu_state_ = nullptr;
         int secondary_state_size_ = 0;
         float *request_state_bank_ = nullptr;
+        float *draft_trace_ = nullptr; ///< Input of each row while it is open which rows count.
         size_t request_state_bank_floats_ = 0;
         int request_state_bank_capacity_ = 0;
         float *bound_scratch_ = nullptr;

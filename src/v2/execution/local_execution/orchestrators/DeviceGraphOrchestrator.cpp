@@ -3,6 +3,9 @@
  * @brief DeviceGraphOrchestrator core lifecycle, rendezvous, trace logger, and initialization.
  */
 #include "DeviceGraphOrchestratorInternal.h"
+#include "execution/serving/GPUServingGeometry.h"
+#include "execution/serving/GPUServingRecurrentStateBank.h"
+#include "execution/serving/GPUServingSession.h"
 #include "memory/DeviceArgmaxArenaGeometry.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUGeneration.h"
@@ -989,7 +992,9 @@ namespace llaminar2
     DeviceGraphOrchestrator::DeviceGraphOrchestrator(
         Dependencies deps,
         MemoryAuthorityMode memory_authority_mode)
-        : graph_builder_(std::move(deps.graph_builder)),
+        : packed_cpu_serving_kv_(std::move(deps.packed_cpu_serving_kv)),
+          gpu_serving_(std::move(deps.gpu_serving)),
+          graph_builder_(std::move(deps.graph_builder)),
           mpi_ctx_(std::move(deps.mpi_ctx)),
           cache_config_(deps.cache_config),
           injected_model_ctx_(std::move(deps.model_ctx)),
@@ -1116,6 +1121,7 @@ namespace llaminar2
 
     DeviceGraphOrchestrator::~DeviceGraphOrchestrator()
     {
+        gpu_serving_window_.reset(); // Its graph contains captures of this runner.
         retireExecutionTopologyBeforeSharedStorageDetach();
         // A singleton DGO is its own complete parent owner. Shared participants
         // are detached by Rank only AFTER every child has crossed this phase.
@@ -2960,7 +2966,8 @@ namespace llaminar2
             .full_prefill_kv_handoff = config.dense_tp_enabled &&
                 config.dense_tp_decode_replicated && config.qkv_column_parallel,
             .terminal_hidden_rows = retained_mtp
-                ? static_cast<size_t>(resolveMTPTerminalHiddenRowCapacity(state_.batch_size, config.mtp)) : 0,
+                ? std::max(static_cast<size_t>(resolveMTPTerminalHiddenRowCapacity(state_.batch_size, config.mtp)),
+                    static_cast<size_t>(gpu_serving_ ? gpu_serving_->most_chunk_rows : 0u)) : 0,
             .terminal_hidden_columns = retained_mtp ? static_cast<size_t>(config.residualWidth()) : 0});
         for (const auto &entry : arena_layout.entries())
         {
@@ -3014,7 +3021,7 @@ namespace llaminar2
          */
         // The same declared execution projection is consumed by native memory admission.
         mtp_verifier_graph_family_ = resolveMTPVerifierGraphFamily(mtpVerifierExecutionRole());
-        mtp_graph_owner_plan_ = MTPGraphOwnerPlan(config.mtp, mtpVerifierGraphFamily(),
+        mtp_graph_owner_plan_ = MTPGraphOwnerPlan(ringMTPConfig(), mtpVerifierGraphFamily(),
             pp_stage_config_ && !pp_stage_config_->has_lm_head
                 ? MTPGenerationParentRole::PipelineFollower : MTPGenerationParentRole::Controller,
             sparseQueryProgramCount());

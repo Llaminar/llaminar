@@ -30,9 +30,6 @@
 #include <tuple>
 #include <vector>
 
-extern "C" bool cudaFp32_stage_batched_projection_pointers(
-    const float **, const float **, float **, const float *const *,
-    const float *const *, float *const *, int, int, void *);
 
 namespace
 {
@@ -170,8 +167,7 @@ public:
     ProjectionCase(int rows, int columns, int width, int dtype,
                    WeightCoverage coverage = WeightCoverage::SignedRandom)
         : m(rows), n(columns), k(width), type(dtype), a(size_t(m)*k),
-          b(size_t(n)*k*2), output(size_t(m)*n*2), oracle(size_t(m)*n*2),
-          aa(2), bb(2), cc(2)
+          b(size_t(n)*k*2), output(size_t(m)*n*2), oracle(size_t(m)*n*2)
     {
         checked(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
         std::vector<float> input(size_t(m)*k), weights(size_t(n)*k*2);
@@ -207,10 +203,7 @@ public:
         }
         const float *second_weights = type == 0 ? b.data+size_t(n)*k :
             reinterpret_cast<const float *>(reinterpret_cast<const uint16_t *>(b.data)+size_t(n)*k);
-        const float *as[2] = {a.data,a.data}, *bs[2] = {b.data,second_weights};
-        float *cs[2] = {output.data,output.data+size_t(m)*n};
-        if(!cudaFp32_stage_batched_projection_pointers(aa.data,bb.data,cc.data,as,bs,cs,2,0,stream))
-            throw std::runtime_error("projection pointer preparation failed");
+        operands = {.A = {a.data,a.data}, .B = {b.data,second_weights}, .C = {output.data,output.data+size_t(m)*n}};
         checked(cudaStreamSynchronize(stream));
         checked(cudaEventCreate(&start));
         checked(cudaEventCreate(&stop));
@@ -228,8 +221,8 @@ public:
     /** @brief Submit the actual public production launch bridge. */
     void launch()
     {
-        bool ok = type == 0 ? cudaFp32_tiny_batched_projection(aa.data,bb.data,cc.data,m,n,k,2,0,stream)
-                            : cudaFp32x16_tiny_batched_projection(aa.data,bb.data,cc.data,m,n,k,2,type-1,0,stream);
+        bool ok = type == 0 ? cudaFp32_tiny_batched_projection(operands.A,operands.B,operands.C,m,n,k,2,0,stream)
+                            : cudaFp32x16_tiny_batched_projection(operands.A,operands.B,operands.C,m,n,k,2,type-1,0,stream);
         if(!ok) throw std::runtime_error("production projection launch failed");
     }
     /** @brief Record the production projection into a retained graph once. */
@@ -502,7 +495,7 @@ private:
         checked(cudaGetLastError());
         checked(cudaStreamBeginCapture(stream,cudaStreamCaptureModeThreadLocal));
         kernel<<<dim3((n+7)/8,(m+RowsPerCTA-1)/RowsPerCTA,2),256,0,stream>>>(
-            aa.data,bb.data,cc.data,m,n,k, llaminar2::FloatingProjectionPrefixRows(llaminar2::DeviceRowRange::fullyActive(m)));
+            operands,m,n,k, llaminar2::FloatingProjectionPrefixRows(llaminar2::DeviceRowRange::fullyActive(m)));
         const auto launch_status = cudaGetLastError();
         checked(cudaStreamEndCapture(stream,&graph));
         checked(launch_status);
@@ -525,8 +518,7 @@ private:
     }
     int m,n,k,type;
     Storage<float> a,b,output,oracle;
-    Storage<const float *> aa,bb;
-    Storage<float *> cc;
+    llaminar2::cuda::detail::TinyProjectionPointers operands{}; ///< Addresses that every launch passes by value.
     cudaStream_t stream=nullptr;
     cudaEvent_t start=nullptr,stop=nullptr;
     cudaGraph_t graph=nullptr;

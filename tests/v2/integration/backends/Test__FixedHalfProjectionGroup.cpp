@@ -26,8 +26,6 @@
 #include <utility>
 #include <vector>
 
-extern "C" bool cudaFp32_stage_batched_projection_pointers(const float **, const float **,
-    float **, const float *const *, const float *const *, float *const *, int, int, void *);
 extern "C" bool rocmFp32_stage_batched_projection_pointers(const float **, const float **,
     float **, const float *const *, const float *const *, float *const *, int, int, void *);
 
@@ -67,9 +65,7 @@ bool enqueueHalfOracle(DeviceId device, const FixedHalfProjectionGroup &group,
         float *output = outputs[p];
         bool ok = false;
 #ifdef HAVE_CUDA
-        if (device.is_cuda()) ok = cudaFp32_stage_batched_projection_pointers(a,b,c,
-            &input,&weight,&output,1,device.ordinal,stream) &&
-            cudaFp16_tiny_batched_projection(a,b,c,m,group.columns(p),k,1,device.ordinal,stream,rows);
+        if (device.is_cuda()) ok = cudaFp16_tiny_batched_projection(&input,&weight,&output,m,group.columns(p),k,1,device.ordinal,stream,rows);
 #endif
 #ifdef HAVE_ROCM
         if (device.is_rocm()) ok = rocmFp32_stage_batched_projection_pointers(a,b,c,
@@ -299,24 +295,19 @@ TEST(HeldRowProjection, CUDA)
                         auto weights = std::make_unique<FP16Tensor>(std::vector<size_t>{words.size()}, words);
                         auto observed = TestTensorFactory::createFP32Zeros({size_t(n) + 16u});
                         auto expected = TestTensorFactory::createFP32Zeros({size_t(n) + 16u});
-                        auto pointers = TestTensorFactory::createINT32({3 * sizeof(void *) / sizeof(int32_t)});
                         requireHalf(input->allocateOnDevice(device, stream) && weights->ensureOnDevice(device, stream) &&
-                            observed->allocateOnDevice(device, stream) && expected->allocateOnDevice(device, stream) &&
-                            pointers->allocateOnDevice(device, stream), "Held row admitted storage");
+                            observed->allocateOnDevice(device, stream) && expected->allocateOnDevice(device, stream),
+                            "Held row admitted storage");
                         const std::vector<float> poison(size_t(n) + 16u, std::bit_cast<float>(UINT32_C(0x7fc01234)));
                         requireHalf(backend->hostToDevice(input->gpu_data_ptr(), row.data(), row.size() * 4, device.ordinal, stream) &&
                             backend->hostToDevice(observed->gpu_data_ptr(), poison.data(), poison.size() * 4, device.ordinal, stream) &&
                             backend->hostToDevice(expected->gpu_data_ptr(), poison.data(), poison.size() * 4, device.ordinal, stream),
                             "Held row operand publication");
-                        auto **a = static_cast<const float **>(pointers->gpu_data_ptr());
-                        auto **b = a + 1;
-                        auto **c = static_cast<float **>(pointers->gpu_data_ptr()) + 2;
                         const auto project = [&](int first, int count, void *output) {
                             const auto *x = static_cast<const float *>(input->gpu_data_ptr());
                             const auto *w = reinterpret_cast<const float *>(static_cast<const uint16_t *>(weights->gpu_data_ptr()) + shift + size_t(first) * k);
                             auto *y = static_cast<float *>(output) + first;
-                            requireHalf(cudaFp32_stage_batched_projection_pointers(a, b, c, &x, &w, &y, 1, device.ordinal, stream) &&
-                                cudaFp32x16_tiny_batched_projection(a, b, c, 1, count, k, 1, encoding, device.ordinal, stream, nullptr, nullptr),
+                            requireHalf(cudaFp32x16_tiny_batched_projection(&x, &w, &y, 1, count, k, 1, encoding, device.ordinal, stream, nullptr, nullptr),
                                 "Held row projection launch");
                         };
                         auto graph = context.createGraphCapture(stream);
@@ -328,10 +319,10 @@ TEST(HeldRowProjection, CUDA)
                         }
                         std::vector<GPUGraphKernelNodeInfo> nodes;
                         ASSERT_TRUE(graph->inspectKernelNodes(nodes));
-                        ASSERT_EQ(nodes.size(), 2u); // pointer publication and one projection
-                        EXPECT_NE(nodes[1].name.find("m1_streaming_projection"), std::string::npos);
-                        EXPECT_LE(nodes[1].grid_x, unsigned(n + 15) / 16u);
-                        EXPECT_EQ(nodes[1].local_memory_bytes_per_thread, 0u);
+                        ASSERT_EQ(nodes.size(), 1u); // the launch carries its matrix addresses
+                        EXPECT_NE(nodes[0].name.find("m1_streaming_projection"), std::string::npos);
+                        EXPECT_LE(nodes[0].grid_x, unsigned(n + 15) / 16u);
+                        EXPECT_EQ(nodes[0].local_memory_bytes_per_thread, 0u);
                         requireHalf(graph->instantiate() && graph->launch() && graph->launch(), "Held row retained replay");
                         for (int first = 0; first < n; first += 200)
                             project(first, std::min(200, n - first), expected->gpu_data_ptr());

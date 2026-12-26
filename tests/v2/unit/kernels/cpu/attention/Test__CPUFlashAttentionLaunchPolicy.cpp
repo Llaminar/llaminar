@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <limits>
 #include <utility>
+#include <vector>
 
 namespace
 {
@@ -745,6 +746,157 @@ TEST(Test__CPUFlashAttentionLaunchPolicy, WorkingSetOverflowRejectsWithoutNarrow
     EXPECT_EQ(selectCPUFA2KVTile(geometry, 256), 0);
 }
 
+/** @test Shared tiles cannot silently realign a row or consume its partial tail. */
+TEST(Test__CPUFlashAttentionLaunchPolicy, KVTraversalRetainsRowLocalFourTokenGroups)
+{
+    const CPUFA2VisibleTokenGroups left{253, 256};
+    EXPECT_EQ(left.tailBegin(), 253);
+    EXPECT_FALSE(left.usesTileAt(253));
+    const CPUFA2VisibleTokenGroups right{257, 267};
+    EXPECT_FALSE(right.usesTileAt(256));
+    EXPECT_TRUE(right.usesTileAt(257));
+    EXPECT_FALSE(right.usesTileAt(258));
+    EXPECT_TRUE(right.usesTileAt(261));
+    EXPECT_FALSE(right.usesTileAt(265));
+    EXPECT_EQ(right.tailBegin(), 265);
+
+    const std::array groups{left, right, CPUFA2VisibleTokenGroups{257, 265}, CPUFA2VisibleTokenGroups{258, 263}};
+    std::array<int, 4> next{253, 257, 257, 258};
+    int loads = 0;
+    visitCPUFA2VisibleTokenGroups(253, 267, static_cast<int>(groups.size()),
+        [&](int row) { return groups[row]; },
+        [&](int token) { ++loads; return token; },
+        [&](int row, int token, int loaded) {
+            EXPECT_EQ(token, next[row]);
+            EXPECT_EQ(token, loaded);
+            next[row] += 4;
+        },
+        [&](int row, int token) { EXPECT_EQ(token, next[row]++); });
+    EXPECT_EQ(loads, 3); // Tiles 257 and 261 are shared; 258 is not.
+    EXPECT_EQ(next, (std::array{256, 267, 265, 263}));
+}
+
+/** @test Identical visibility shares one tile per group and preserves every row's tail. */
+TEST(Test__CPUFlashAttentionLaunchPolicy, UniformVisibleSpanVisitsEachTileOnce)
+{
+    std::array<int, 3> next{258, 258, 258};
+    int loads = 0;
+    visitCPUFA2VisibleTokenGroups(256, 512, static_cast<int>(next.size()),
+        [&](int) { return CPUFA2VisibleTokenGroups{258, 269}; },
+        [&](int token) { ++loads; return token; },
+        [&](int row, int token, int loaded) {
+            EXPECT_EQ(token, next[row]);
+            EXPECT_EQ(token, loaded);
+            next[row] += 4;
+        },
+        [&](int row, int token) { EXPECT_EQ(token, next[row]++); });
+    EXPECT_EQ(loads, 2);
+    EXPECT_EQ(next, (std::array{269, 269, 269}));
+}
+
+/**
+ * @test Uniform and mixed row visibility take the same code path.
+ *
+ * Each callback has one call site, so a row's arithmetic is the same compiled
+ * code whether its batch neighbours share its visibility or not. Splitting the
+ * same rows into different batches must therefore produce identical per-row
+ * operation sequences.
+ */
+TEST(Test__CPUFlashAttentionLaunchPolicy, RowBatchingDoesNotChangeAnyRowSequence)
+{
+    const std::array rows{CPUFA2VisibleTokenGroups{256, 263}, CPUFA2VisibleTokenGroups{256, 263},
+        CPUFA2VisibleTokenGroups{256, 266}, CPUFA2VisibleTokenGroups{258, 269}};
+    const auto sequences = [&](int first_row, int count) {
+        std::array<std::vector<int>, rows.size()> events;
+        visitCPUFA2VisibleTokenGroups(256, 512, count,
+            [&](int local) { return rows[first_row + local]; },
+            [](int token) { return token; },
+            [&](int local, int token, int) { events[first_row + local].push_back(token); },
+            [&](int local, int token) { events[first_row + local].push_back(-token); });
+        return events;
+    };
+    const auto together = sequences(0, 4);
+    for (int row = 0; row < 4; ++row)
+        EXPECT_EQ(sequences(row, 1)[row], together[row]) << "row " << row;
+    const auto pair = sequences(0, 2);
+    EXPECT_EQ(pair[0], together[0]);
+    EXPECT_EQ(pair[1], together[1]);
+}
+
+/** @test A fully hidden canonical span performs no K/V traffic or row updates. */
+TEST(Test__CPUFlashAttentionLaunchPolicy, FullyHiddenSpanDoesNotVisitTokens)
+{
+    int visibility_calls = 0;
+    visitCPUFA2VisibleTokenGroups(256, 512, 3,
+        [&](int row) {
+            ++visibility_calls;
+            return row == 0 ? CPUFA2VisibleTokenGroups{512, 512} :
+                CPUFA2VisibleTokenGroups{512, 256};
+        },
+        [](int token) { ADD_FAILURE() << "Unexpected load " << token; return token; },
+        [](int, int, int) { ADD_FAILURE() << "Unexpected tile update"; },
+        [](int, int) { ADD_FAILURE() << "Unexpected scalar update"; });
+    EXPECT_EQ(visibility_calls, 3);
+}
+
+/** @test KV reuse preserves head ownership on clipped TP edges and canonical span identity. */
+TEST(Test__CPUFlashAttentionLaunchPolicy, KVTraversalOwnsEachClippedLocalHeadOnce)
+{
+    CPUFA2KVTraversalGeometry geometry{
+        .query_heads = 10,
+        .kv_heads = 4,
+        .head_start = 3,
+        .query_heads_per_kv = 4,
+        .kv_rows = 257,
+        .workers = 8,
+        .native_key_head_bytes = 256,
+        .native_value_head_bytes = 256,
+        .private_l2_bytes = 2u << 20,
+    };
+    const auto grouped = selectCPUFA2KVTraversal(geometry);
+    ASSERT_TRUE(grouped.valid());
+    EXPECT_EQ(grouped.mode, CPUFA2KVTraversal::HeadGroup);
+    EXPECT_EQ(grouped.head_group_count, 4);
+    EXPECT_EQ(grouped.head_group_width, 1);
+    EXPECT_EQ(grouped.span_count, 2);
+    ASSERT_EQ(grouped.itemCount(), 8u);
+    EXPECT_EQ(grouped.item(7).first_head, 3);
+    EXPECT_EQ(grouped.item(7).end_head, 4);
+    EXPECT_EQ(grouped.item(7).first_token, 256);
+    EXPECT_EQ(grouped.item(7).end_token, 257);
+    EXPECT_EQ(grouped.queriesFor(0).first, 0);
+    EXPECT_EQ(grouped.queriesFor(0).end, 1);
+    EXPECT_EQ(grouped.queriesFor(3).first, 9);
+    EXPECT_EQ(grouped.queriesFor(3).end, 10);
+
+    geometry.kv_rows = 4097;
+    const auto streamed = selectCPUFA2KVTraversal(geometry);
+    ASSERT_TRUE(streamed.valid());
+    EXPECT_EQ(streamed.mode, CPUFA2KVTraversal::TokenRowSpan);
+    EXPECT_EQ(streamed.span_count, 17);
+    EXPECT_EQ(streamed.head_group_count, 1);
+    EXPECT_EQ(streamed.head_group_width, 4);
+    ASSERT_EQ(streamed.itemCount(), 17u);
+    EXPECT_EQ(streamed.item(16).first_head, 0);
+    EXPECT_EQ(streamed.item(16).end_head, 4);
+    EXPECT_EQ(streamed.item(16).first_token, 4096);
+    EXPECT_EQ(streamed.item(16).end_token, 4097);
+    EXPECT_EQ(streamed.item(17).end_token, 0);
+    for (int head = 0; head < 4; ++head)
+    {
+        EXPECT_EQ(streamed.queriesFor(head).first, grouped.queriesFor(head).first);
+        EXPECT_EQ(streamed.queriesFor(head).end, grouped.queriesFor(head).end);
+    }
+
+    geometry.workers = 32;
+    EXPECT_EQ(selectCPUFA2KVTraversal(geometry).mode, CPUFA2KVTraversal::HeadGroup);
+    geometry.native_value_head_bytes = std::numeric_limits<std::size_t>::max();
+    EXPECT_FALSE(selectCPUFA2KVTraversal(geometry).valid());
+    geometry.native_value_head_bytes = 256;
+    geometry.head_start = std::numeric_limits<int>::max();
+    EXPECT_FALSE(selectCPUFA2KVTraversal(geometry).valid());
+}
+
 /** @test Original integer geometry is bounded before products and ceiling divisions. */
 TEST(Test__CPUFlashAttentionLaunchPolicy, ParallelGeometryBoundsPrecedeMultiplication)
 {
@@ -772,4 +924,44 @@ TEST(Test__CPUFlashAttentionLaunchPolicy, ParallelGeometryBoundsPrecedeMultiplic
     ASSERT_TRUE(plan.valid);
     EXPECT_EQ(plan.output_rows, limit);
     EXPECT_EQ(plan.partial_slots, limit);
+}
+
+/**
+ * @test Context rows split only until spans, head groups and chunks give every worker an item.
+ *
+ * Qwen2.5-0.5B decode (14/2 heads, 4 spans at 1k context) on 32 workers has
+ * only eight span x KV-head items; four chunks of each head's seven rows give
+ * every worker work. Long histories and full teams keep whole heads.
+ */
+TEST(Test__CPUFlashAttentionLaunchPolicy, ContextRowChunksReachWorkerCountWithoutSplittingFurther)
+{
+    EXPECT_EQ(selectCPUFA2ContextRowChunks(4, 2, 7, 32), 4);
+    EXPECT_EQ(selectCPUFA2ContextRowChunks(64, 1, 7, 32), 1);
+    EXPECT_EQ(selectCPUFA2ContextRowChunks(16, 2, 7, 32), 1);
+    // Never more chunks than rows; one row per item is the finest split.
+    EXPECT_EQ(selectCPUFA2ContextRowChunks(2, 1, 3, 64), 3);
+    EXPECT_EQ(selectCPUFA2ContextRowChunks(1, 1, 1, 128), 1);
+    // Odd and non-power-of-two teams and span counts.
+    EXPECT_EQ(selectCPUFA2ContextRowChunks(3, 1, 10, 5), 2);
+    EXPECT_EQ(selectCPUFA2ContextRowChunks(5, 3, 9, 7), 1);
+    EXPECT_EQ(selectCPUFA2ContextRowChunks(1, 1, 16, 1), 1);
+    for (const int workers : {1, 2, 5, 7, 8, 31, 32, 64, 96})
+        for (const int spans : {1, 3, 4, 17})
+            for (const int groups : {1, 2, 5})
+                for (const int rows : {1, 4, 7, 15})
+                {
+                    const int chunks = selectCPUFA2ContextRowChunks(spans, groups, rows, workers);
+                    ASSERT_GE(chunks, 1);
+                    ASSERT_LE(chunks, rows);
+                    const std::int64_t items = std::int64_t{spans} * groups * chunks;
+                    // Either every worker gets an item or every row is its own chunk.
+                    EXPECT_TRUE(items >= workers || chunks == rows);
+                    // The split is minimal: one chunk fewer would starve a worker.
+                    if (chunks > 1)
+                        EXPECT_LT(std::int64_t{spans} * groups * (chunks - 1), workers);
+                }
+    EXPECT_EQ(selectCPUFA2ContextRowChunks(0, 1, 1, 1), 0);
+    EXPECT_EQ(selectCPUFA2ContextRowChunks(1, 0, 1, 1), 0);
+    EXPECT_EQ(selectCPUFA2ContextRowChunks(1, 1, 0, 1), 0);
+    EXPECT_EQ(selectCPUFA2ContextRowChunks(1, 1, 1, 0), 0);
 }

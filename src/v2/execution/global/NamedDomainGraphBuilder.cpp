@@ -71,7 +71,8 @@ namespace llaminar2
         const std::shared_ptr<ModelContext> &model_ctx,
         const std::shared_ptr<IMPIContext> &mpi_ctx,
         std::span<const std::shared_ptr<const MoEOverlayPipelineStageBinding>> stage_bindings,
-        std::unordered_map<int, std::unique_ptr<ILocalTPContext>> *precreated_local_tp_contexts)
+        std::unordered_map<int, std::unique_ptr<ILocalTPContext>> *precreated_local_tp_contexts,
+        std::shared_ptr<const PagedKVInstancePlan> packed_cpu_serving_kv)
     {
         if (!model_ctx || !mpi_ctx)
             throw std::invalid_argument("Named-domain graph requires admitted model and MPI authorities");
@@ -120,6 +121,9 @@ namespace llaminar2
             context.model_ctx = model_ctx;
             context.mpi_ctx = mpi_ctx;
             context.runtime = plan.runtime;
+            if (packed_cpu_serving_kv && rank_plan.executeStages().size() != 1)
+                throw std::invalid_argument("A serving pool belongs to a rank with exactly one stage");
+            context.packed_cpu_serving_kv = std::move(packed_cpu_serving_kv);
             const auto weights = model_ctx->concreteWeightManager();
             if (!weights)
                 throw std::logic_error("Named-domain graph requires the model-owned weight manager");

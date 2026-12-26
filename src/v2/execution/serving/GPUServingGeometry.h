@@ -1,0 +1,72 @@
+/**
+ * @file GPUServingGeometry.h
+ * @brief Sizes of a serving session on one GPU, for the planner and for the session itself.
+ */
+#pragma once
+
+#include "execution/serving/GPUServingPages.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace llaminar2
+{
+/** @brief Sizes of a session, fixed before any allocation. */
+struct GPUServingGeometry
+{
+    std::uint32_t seats = 0, context = 0, page_rows = 0, frames = 0;
+    std::uint32_t most_chunk_rows = 0;  ///< Rows of a prompt chunk, a power of two.
+    std::uint32_t most_steps = 0;       ///< Of a window.
+    std::uint32_t vocabulary = 0;
+    bool reuses_prefixes = false;       ///< Pages of finished prompts stay until the pool needs them.
+    GPUServingPages pages;              ///< What a frame holds.
+    std::size_t state_bytes = 0;        ///< Recurrent state of one seat; zero for a model without it.
+    std::uint32_t state_spans = 0;      ///< Places it is spread over.
+    bool records_logits = false;        ///< Diagnostic: keep the logits of each output until the report.
+    std::uint32_t most_drafts = 0;      ///< Drafts of a request in one step; zero without a predictor. Then the last layer of the pages is the one of the predictor.
+    std::uint32_t hidden_width = 0;     ///< Of the rows that the predictor reads.
+    std::uint32_t checkpoints = 0;      ///< Saved recurrent states. Such a model reuses a prefix only where one was saved.
+
+    std::uint32_t away_pages = 0;       ///< Pages of suspended requests that the lower tier can always take. Zero: nobody is suspended.
+    std::uint32_t staging_pages = 0;    ///< Pages that go to or come from a lower tier at once; zero without one.
+
+    /** @return Rows of the largest body for several requests. */
+    [[nodiscard]] std::uint32_t mostRows() const;
+    /** @return Outputs of a request that one report can hold: those of a window, and a first one that waited for a permission. */
+    [[nodiscard]] std::uint32_t mostOutputs() const { return most_steps * (most_drafts + 1u) + 1u; }
+    /** @return Why no session can have this geometry, or empty. */
+    [[nodiscard]] std::string refusal() const;
+    /** @return Bytes of the frames, and of all other memory of the session on the device. */
+    [[nodiscard]] std::size_t frameBytes() const;
+    [[nodiscard]] std::size_t controlBytes() const;
+    [[nodiscard]] std::size_t checkpointBytes() const { return (checkpoints * state_bytes + kArrayAlignment - 1) / kArrayAlignment * kArrayAlignment; }
+    /**
+     * @brief Set @c frames and @c checkpoints to what fits into @p bytes together with everything else of the session.
+     *
+     * The pages of one full context come first. Saved states are optional, and take at most a quarter of what is left then.
+     * @param most_frames More are of no use.
+     * @param most_checkpoints Used only for a model with recurrent state that reuses prefixes.
+     * @return False if not even one request with a full context fits.
+     */
+    [[nodiscard]] bool fit(std::size_t bytes, std::size_t most_frames, std::size_t most_checkpoints = 0);
+    /** @return Bytes without which no session of this kind starts: the pages of one full context, and all other memory. */
+    [[nodiscard]] std::pair<std::size_t, std::size_t> leastBytes() const;
+    /** @return Chains of the prefix index: a power of two, about one for each page; zero without reuse. */
+    [[nodiscard]] std::uint32_t buckets() const;
+    /** @return Pages of a request with a full context. */
+    [[nodiscard]] std::uint32_t pagesPerRequest() const { return page_rows ? (context + page_rows - 1u) / page_rows : 0u; }
+
+    /** @brief A named array of the session. This list gives the price, the allocation and the addresses. */
+    struct Array { const char *name; std::size_t bytes; };
+    [[nodiscard]] std::vector<Array> arrays() const;
+    /** @brief What the session needs in addition to exchange pages with a lower tier. Empty without one. */
+    [[nodiscard]] std::vector<Array> stagingArrays() const;
+    [[nodiscard]] std::size_t stagingBytes() const;
+    static constexpr std::size_t kArrayAlignment = 256;
+    /** Commands of one seat between two windows: release, admit, stage, leave, force, and permit or cancel. */
+    static constexpr std::size_t kCommandsPerSeat = 6;
+};
+} // namespace llaminar2

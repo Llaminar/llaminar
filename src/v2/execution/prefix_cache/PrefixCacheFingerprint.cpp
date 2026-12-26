@@ -329,7 +329,11 @@ namespace llaminar2
         // BLAS, whose reduction order followed the chunk's row count. GDN
         // alpha/beta, and therefore recurrent/KV state, can differ from V18
         // under identical model/policy fields; reject V18 before payload I/O.
-        hash = fnvUpdateString(hash, "prefix-cache-v19");
+        // V20 follows the CPU attention kernels that name every fused operation.
+        // Before, the compiler chose the rounding of scalar tails and of merged
+        // context parts, so KV and recurrent state of V19 can differ in the last
+        // bits under identical metadata; reject V19 before payload I/O.
+        hash = fnvUpdateString(hash, "prefix-cache-v20");
 
         const std::array<std::pair<const char *, uint64_t>, 7> ordered_parts{{
             {"model", parts.model},

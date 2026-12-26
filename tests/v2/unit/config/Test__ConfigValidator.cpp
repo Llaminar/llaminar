@@ -874,6 +874,38 @@ TEST(Test__ConfigValidator, NgramHostAdaptiveRamSsdTypedPolicyIsBoundedAndExplic
     }
 }
 
+// ============================================================================
+// Serving Capacity (§9.4) validation rules
+// ============================================================================
+
+TEST(Test__ConfigValidator, ParallelSizesTheRunnerOfServeBenchmarkAndPlan)
+{
+    const auto validator = ConfigValidator::createStandard();
+    OrchestrationConfig serve;
+    EXPECT_EQ(serve.parallel, 1);
+    serve.serve_mode = true;
+    serve.bindParallelToRunner(/*planning=*/false);
+    EXPECT_EQ(serve.batch_size, 1);
+    serve.parallel = 3;
+    EXPECT_TRUE(validator.validate(serve).empty());
+    serve.bindParallelToRunner(false);
+    EXPECT_EQ(serve.batch_size, 3);
+    EXPECT_EQ(serve.mtp.max_request_batch, 1) << "requests join and leave one by one";
+
+    OrchestrationConfig benchmark;
+    benchmark.benchmark_mode = true;
+    benchmark.parallel = 3;
+    benchmark.bindParallelToRunner(false);
+    EXPECT_EQ(benchmark.batch_size, 3);
+    EXPECT_EQ(benchmark.mtp.max_request_batch, 3);
+
+    OrchestrationConfig plan;
+    plan.parallel = 2;
+    EXPECT_THROW(plan.bindParallelToRunner(false), std::invalid_argument) << "oneshot and chat run one request";
+    plan.bindParallelToRunner(/*planning=*/true);
+    EXPECT_EQ(plan.batch_size, 2);
+}
+
 /** @test --image is accepted for single-shot chat and rejected where no mode consumes it. */
 TEST(Test__ConfigValidator, ImageRequiresSingleShotChat)
 {

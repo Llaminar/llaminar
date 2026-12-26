@@ -858,7 +858,24 @@ or join maintenance. `prefixStateProbe()` is a separate explicit diagnostic
 that may synchronize live caches; ordinary HTTP/SSE logging must never invoke
 it, even when the corresponding log level is enabled.
 
+Native MPI bootstrap preserves the original rank and worker placement admitted
+by `NativeCPUPlacement` and `MPINUMAMapping`. MPI's application delimiter keeps
+launcher options separate from the application argument list. The original-entry
+claim and programmatic bootstrap reject the presence of a legacy placement-helper
+marker or receipt before native placement or launch. Diagnostic helper execution
+is test-only and does not select a product placement policy.
+
 ## 6. Memory, coherence, and weights
+
+`NUMAAllocator` owns exact page ranges, revocation, residency certification and
+allocation rollback/publication. `firstTouchPopulateRange` is the single caller-thread
+placement transaction for both allocator-owned storage and external receive ranges.
+It prepares the complete possible-node mask and captures both thread settings
+before binding, then restores and independently reads back both settings before
+page certification. A rejected or contradictory restoration is fatal even when
+the other setting was restored. Revoking an owned range with `MADV_DONTNEED`
+is not reversible; external callers must promise a complete overwrite. A
+successful placement syscall alone never certifies physical residency.
 
 ### 6.1 Activation and workspace ownership
 
@@ -1773,6 +1790,30 @@ joins the existing reset publication on its exact stream before overwriting
 resident control banks. Ordinary admission does not require speculative graph
 capacity; this storage contract alone does not certify a composed model
 generation loop or a pipeline follower protocol.
+
+### 8.1 Continuous batching and the packed KV pool
+
+HTTP requests run through one interface, `IServingSession`, which
+`OrchestrationRunner` creates and `ServingBatchDriver` drives. The response
+pool of the server is admitted through `PhysicalMemoryAuthority`.
+
+- `ServingSession` steps all running requests together and admits waiting ones
+  into free seats. It serves every runner that has a page pool, also at
+  `--parallel 1`.
+- `SingleRequestSession` runs the requests of any other runner one at a time.
+  `--parallel` above 1 fails startup there.
+
+`resolvePackedCPUServingRoute` gives a page pool to one original CPU
+participant whose model graph appends to and reads from pages
+(`ModelCapabilities::packed_cpu_kv`). No configuration value picks the route.
+`PagedKVInstance` owns the pool, the page table and the seats;
+`PooledServingSlotOwner` binds requests to seats, plans their completion and
+suspends the youngest under pressure. `PooledPrefixCache` indexes, ranks and
+moves cached prompts between RAM and `PooledPrefixStore`, the disk tier. With
+MTP the predictor's history is a second page class of the same seats. The
+design, the cases that are left and their order are in
+`docs/v2/projects/2026-12/design_continuous_batching_20261201.md` and the plan
+beside it.
 
 ## 9. Kernels and backends
 

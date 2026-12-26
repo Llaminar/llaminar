@@ -4,6 +4,15 @@
  */
 #pragma once
 
+#include "execution/mpi_orchestration/IExecutionPlanBuilder.h"
+#include "../global_pp/GlobalPPTopology.h"
+#include "execution/config/ServingPoolMemoryDemand.h"
+#include "execution/config/ServingCapacity.h"
+#include "utils/Sha256.h"
+#include "execution/config/PackedCPUServingSelection.h"
+#include "planning/PersistentStateMemoryEstimator.h"
+#include "planning/PagedKVInstancePlan.h"
+#include "planning/PagedKVInstanceFactory.h"
 #include "execution/local_execution/graph/RetainedHostServiceDeclarations.h"
 #include "execution/moe/MoEOverlayRestorationGeometry.h"
 #include "execution/moe/MoEOverlayRowCandidateFinalization.h"

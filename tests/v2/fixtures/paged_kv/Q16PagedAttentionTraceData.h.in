@@ -1,0 +1,9 @@
+/**
+ * @file Q16PagedAttentionTraceData.h
+ * @brief Embed the original Q16 ring recording for source-free installed test runners.
+ */
+#pragma once
+namespace llaminar2::test
+{
+inline constexpr const char *pagedQ16AttentionTrace = R"Q16_TRACE(@PMA_Q16_ATTENTION_TRACE@)Q16_TRACE";
+}

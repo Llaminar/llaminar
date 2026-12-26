@@ -79,6 +79,9 @@ extern "C"
         int pos_offset,
         int device_idx,
         cudaStream_t stream);
+    bool cudaOps_attention_input_fp32(const float *merged, float *gate, float *Q, float *K, const float *q_gamma, const float *k_gamma,
+        const float *d_inv_freq, const int *position_ids, int rows, int n_heads, int n_kv_heads, int head_dim, int rotary_dim, float eps, bool rotates_keys,
+        int device_idx, cudaStream_t stream);
     bool cudaOps_rope_fp32_v3(
         float *Q, float *K, const float *d_inv_freq, const int *position_ids,
         int seq_len, int n_heads, int n_kv_heads, int head_dim, int rotary_dim, int device_idx, cudaStream_t stream);
@@ -1285,6 +1288,32 @@ namespace llaminar2
                 static_cast<const int *>(position_ids_device);
             dynamic_position_ids_seq_len_ = seq_len;
             dynamic_position_ids_device_valid_ = true;
+        }
+
+        bool CUDARoPEKernelT<ActivationPrecision::FP32>::apply_attention_input(const AttentionInput &input, TensorBase *Q, TensorBase *K, int rows,
+            int n_heads, int n_kv_heads, int head_dim, float rope_theta, int device_idx, int rotary_dim)
+        {
+            const int dev = device_idx >= 0 ? device_idx : device_idx_;
+            const int rotated = rotary_dim > 0 && rotary_dim < head_dim ? rotary_dim : head_dim;
+            for (const TensorBase *tensor : std::initializer_list<const TensorBase *>{input.merged, input.gate, input.q_gamma, input.k_gamma, Q, K})
+                if (!tensor || tensor->native_type() != TensorType::FP32)
+                {
+                    LOG_ERROR("[CUDARoPEKernelT<FP32>] The input of attention needs FP32 operands");
+                    return false;
+                }
+            if (!gpu_stream_ || !dynamic_position_ids_device_ptr_ || !inv_freq_publication_ || inv_freq_publication_->rotary_dim != rotated ||
+                inv_freq_publication_->theta_bits != ropeThetaBits(rope_theta))
+            {
+                LOG_ERROR("[CUDARoPEKernelT<FP32>] The input of attention needs a stream, positions on the device and prepared frequencies");
+                return false;
+            }
+            const auto at = [](const TensorBase *tensor) { return static_cast<float *>(const_cast<TensorBase *>(tensor)->gpu_data_ptr()); };
+            if (!cudaOps_attention_input_fp32(at(input.merged), at(input.gate), at(Q), at(K), at(input.q_gamma), at(input.k_gamma),
+                    inv_freq_publication_->device_values, static_cast<const int *>(dynamic_position_ids_device_ptr_), rows, n_heads, n_kv_heads, head_dim, rotated,
+                    input.eps, input.rotates_keys, dev, static_cast<cudaStream_t>(gpu_stream_)))
+                return false;
+            for (auto *written : {Q, K, input.gate}) TransferEngine::publishDeviceWrite(written, DeviceId::cuda(dev), gpu_stream_);
+            return true;
         }
 
         bool CUDARoPEKernelT<ActivationPrecision::FP32>::apply_typed(

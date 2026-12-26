@@ -4,6 +4,8 @@
  */
 
 #include "ParticipantGraphCore.h"
+#include "kernels/common/PagedBodyRecorder.h"
+#include "kernels/common/SeatStateScope.h"
 #include "../../collective/ILocalPPContext.h"
 #ifdef HAVE_ROCM
 #include "../../collective/ILocalTPContext.h"
@@ -161,7 +163,8 @@ namespace llaminar2
             const ActivationBuffers &buffers,
             TensorBase *lm_head_input,
             int total_tokens,
-            std::optional<DeviceRowRange> verifier_rows)
+            std::optional<DeviceRowRange> verifier_rows,
+            bool pooled_group_decode_active)
         {
             const TensorBase *normalized = buffers.normalized;
             const TensorBase *compact_rows = buffers.get(BufferId::LM_HEAD_INPUT_ROWS);
@@ -188,7 +191,12 @@ namespace llaminar2
                 layout.verifier_rows = verifier_rows;
                 layout.compute_all_positions =
                     config.compute_all_position_logits ||
-                    config.live_mtp_request_batch_condition;
+                    config.live_mtp_request_batch_condition ||
+                    // P2 grouped pooled decode: N decode rows in one graph
+                    // must ALL project logits (each request reads its own
+                    // row) — the "prefill computes only the last row"
+                    // heuristic would silently drop every request but one.
+                    (pooled_group_decode_active && total_tokens > 1);
                 layout.use_prefill_replay_row_offset =
                     !config.compute_row_indexed_logits;
                 return layout;
@@ -876,6 +884,18 @@ namespace llaminar2
         const int total_tokens = input.batch_size * input.seq_len;
         ForwardExecutionPhaseScope execution_phase_scope(*this, input.execution_phase);
         DecodeReplicatedDenseScope decode_dense_scope(*this, total_tokens);
+        // Declared before any LM head layout is described, so every row projects logits.
+        struct ServingGroupDecodeScope
+        {
+            bool &active;
+            const bool previous;
+            ServingGroupDecodeScope(bool &flag, bool value) : active(flag), previous(flag) { active = value; }
+            ~ServingGroupDecodeScope() { active = previous; }
+        } serving_group_scope(
+            config_.serving_group_decode,
+            (input.pooled_kv_group && input.pooled_kv_group->size() > 1) || (input.paged_body && (input.batch_size > 1 || input.paged_body->binding().width > 1)));
+        ServingGroupDecodeScope serving_piece_scope(config_.serving_prompt_piece,
+            input.paged_body && input.paged_body->binding().width == 1 && input.batch_size == 1 && input.seq_len > 1 && input.seq_len <= kServingDecodeRows);
 
         ForwardInput forward_input = input;
         ForwardOutput forward_output;
@@ -1232,7 +1252,8 @@ namespace llaminar2
                   }
                 : describeLMHeadInputLayout(
                       config_, buffers_.layer_buffers, lm_head_input, total_tokens,
-                      projectionVerifierRows(device, input.seq_len, input.batch_size, input.sequence_lengths_device));
+                      projectionVerifierRows(device, input.seq_len, input.batch_size, input.sequence_lengths_device),
+                      config_.serving_group_decode);
 
         LMHeadStage::Params lm_params;
         lm_params.hidden_states = lm_head_input;
@@ -1701,7 +1722,8 @@ namespace llaminar2
 
             const LMHeadInputLayout lm_layout = describeLMHeadInputLayout(
                 config_, buffers_.layer_buffers, lm_head_input, total_tokens,
-                projectionVerifierRows(device, input.seq_len, input.batch_size, input.sequence_lengths_device));
+                projectionVerifierRows(device, input.seq_len, input.batch_size, input.sequence_lengths_device),
+                config_.serving_group_decode);
 
             LMHeadStage::Params lm_params;
             lm_params.hidden_states = lm_head_input;
@@ -2225,7 +2247,8 @@ namespace llaminar2
 
                 const LMHeadInputLayout lm_layout = describeLMHeadInputLayout(
                     config_, buffers_.layer_buffers, lm_head_input, total_tokens,
-                    projectionVerifierRows(stage_device, input.seq_len, input.batch_size, input.sequence_lengths_device));
+                    projectionVerifierRows(stage_device, input.seq_len, input.batch_size, input.sequence_lengths_device),
+                    config_.serving_group_decode);
 
                 LMHeadStage::Params lm_params;
                 lm_params.hidden_states = lm_head_input;

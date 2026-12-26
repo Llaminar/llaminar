@@ -32,6 +32,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -137,6 +138,47 @@ struct PromptEmbeddingRows
         return true;
     }
 };
+
+/**
+ * @brief What identifies a prompt with replaced rows in the prefix cache.
+ * @details Every image uses the same sentinel ids. Each position whose
+ * embedding is replaced by a prompt row is keyed instead by an FNV-1a hash of
+ * its sentinel id and the row's content hash (rowContentHash), mapped to a
+ * negative id that no vocabulary token uses. Forwards always consume the real
+ * tokens; only lookup and harvest use this vector, so equal images share
+ * prefix state and different images never do.
+ * @param tokens Real prompt token ids.
+ * @param rows The request's replacement rows and position map.
+ * @return Same length as @p tokens.
+ */
+[[nodiscard]] inline std::vector<std::int32_t> promptEmbeddingPrefixKeyTokens(
+    const std::vector<std::int32_t> &tokens, const PromptEmbeddingRows &rows)
+{
+    std::vector<std::int32_t> keyed = tokens;
+    for (std::size_t position = 0; position < rows.position_rows.size() && position < keyed.size(); ++position)
+    {
+        const std::int32_t row = rows.position_rows[position];
+        if (row <= 0) continue;
+        std::uint64_t hash = 1469598103934665603ull;
+        const auto mix = [&hash](const void *data, std::size_t bytes) {
+            const auto *byte = static_cast<const unsigned char *>(data);
+            for (std::size_t i = 0; i < bytes; ++i) hash = (hash ^ byte[i]) * 1099511628211ull;
+        };
+        const std::uint64_t content = rows.rowContentHash(static_cast<std::size_t>(row - 1));
+        mix(&keyed[position], sizeof(std::int32_t));
+        mix(&content, sizeof(content));
+        keyed[position] = -1 - static_cast<std::int32_t>(hash % 2147483646ull);
+    }
+    return keyed;
+}
+
+/** @return @p end, or the start of the span that a cut at @p end would divide. @p spans are sorted and disjoint. */
+[[nodiscard]] inline int promptEmbeddingCut(std::span<const std::pair<int, int>> spans, int end) noexcept
+{
+    for (const auto &[first, last] : spans)
+        if (first < end && end < last) return first;
+    return end;
+}
 
 /**
  * @brief Prepare replacement rows for the uncomputed suffix of an admitted request.

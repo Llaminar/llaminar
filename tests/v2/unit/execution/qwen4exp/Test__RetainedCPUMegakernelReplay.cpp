@@ -1330,9 +1330,19 @@ TEST(RetainedCPUMegakernelReplay, CPUNativeQuantisedTileConfigFloorKTilesContrac
                 const auto cfg = serialTileConfigForPreparedProjection(
                     fp, /*codebook_id=*/5, CPUProjectionNumericalPolicy::BackendNative,
                     n, k, workers, cache);
-                EXPECT_GE(cfg.n_block_chunks, 1);
-                EXPECT_GE(cfg.k_tiles, 0);
-                EXPECT_LE(cfg.k_tiles, k / 32);
+                // Check cache tiling independently: ARMRegisterK does not use
+                // cache-derived N chunks for its serial projection tree.
+                const auto tiled = computeTileConfig(n, k, 1, fp, workers, cache);
+                EXPECT_GE(tiled.n_block_chunks, 1);
+                EXPECT_GE(tiled.k_tiles, 0);
+                EXPECT_LE(tiled.k_tiles, k / 32);
+#if defined(__aarch64__)
+                EXPECT_EQ(cfg.n_block_chunks, 0);
+                EXPECT_EQ(cfg.k_tiles, 1);
+#else
+                EXPECT_EQ(cfg.n_block_chunks, tiled.n_block_chunks);
+                EXPECT_EQ(cfg.k_tiles, tiled.k_tiles);
+#endif
             }
         }
     }
@@ -1929,7 +1939,7 @@ TEST(RetainedCPUMegakernelReplay, TwoTermQ8PrimaryReuseAndSharedFailureEpochBitE
             llaminar::v2::ThreadCountGuard team(threads);
             const auto isa = activeISALevel();
 #if defined(__aarch64__) && defined(__ARM_NEON)
-            const auto q8_isa = cpu::native_quantised::neon_execution::instruction(ISAPath::AUTO);
+            const auto q8_isa = cpu::native_quantised::neon_execution::instruction(cpu::native_quantised::ISAPath::AUTO);
             constexpr bool use_avx512_finite = false;
 #else
             const bool q8_isa = (isa >= ISALevel::AVX512);

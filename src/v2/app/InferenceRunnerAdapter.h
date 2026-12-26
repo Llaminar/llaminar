@@ -8,8 +8,12 @@
 
 #pragma once
 
+#include "app/BenchmarkSession.h"
 #include "execution/runner/IOrchestrationRunner.h"
 #include "execution/local_execution/orchestrators/IInferenceRunner.h"
+
+#include <memory>
+#include <vector>
 
 namespace llaminar2
 {
@@ -93,6 +97,10 @@ namespace llaminar2
 
     private:
         IOrchestrationRunner *orch_runner_;
+        /** Present when the runner serves from a page pool. Other runners are driven call by call. */
+        std::unique_ptr<BenchmarkSession> session_;
+        std::vector<int32_t> stop_tokens_;
+        int budget_ = 0; ///< Tokens that the next decode step may return per request; zero for no limit.
         int position_;
         SamplingParams sampling_params_{};
     };

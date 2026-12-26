@@ -405,9 +405,10 @@ struct QwenSparsePreparationGrid
 
 /** @brief Validate static pointer/geometry bindings without reading device state.
  * @param params Complete arena/cache indexer bindings.
+ * @param paged_pools The pooled keys lie in serving pages; params names no bank for them.
  * @throws std::invalid_argument For an incomplete binding or unsupported immutable policy.
  */
-void validateQwenSparseIndexer(const QwenSparseIndexer &params);
+void validateQwenSparseIndexer(const QwenSparseIndexer &params, bool paged_pools = false);
 /** @brief Validate static native-cache/selected-index bindings.
  * @param params Native banks, sharding, mapping, and selected-output bindings.
  * @throws std::invalid_argument For incomplete codecs, ambiguous mapping, or invalid ownership.

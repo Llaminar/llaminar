@@ -33,6 +33,12 @@ namespace llaminar2
             return std::nullopt;
         }
 
+        if (packed_cpu_serving_kv_ && !pooled_kv_binding_ && pooled_kv_binding_group_.empty())
+        {
+            LOG_ERROR("[DeviceGraphOrchestrator] Serving-only packed CPU graph has no admitted request seats");
+            return std::nullopt;
+        }
+
         if (!hasGlobalWeights())
         {
             LOG_ERROR("[DeviceGraphOrchestrator] forward() called without global weights set");
@@ -351,10 +357,22 @@ namespace llaminar2
          * a bounded multi-row continuation with established history is decode.
          */
         const int decode_max_seq_len = std::max(1, cache_config_.decode_seq_len);
+        // POOLED shapes are phase-unambiguous by contract: the GROUP is a
+        // decode batch (one row per member); a single binding is DECODE for
+        // exactly one row and PREFILL for any multi-row row-batch (including
+        // a continued prefill over a live publication — never a heuristic
+        // decode-continuation). Resolve explicitly so the step-guard row
+        // count and the graph topology agree under the serving path too.
+        ForwardInvocationKind effective_invocation = invocation;
+        if (pooled_kv_binding_ || !pooled_kv_binding_group_.empty())
+            effective_invocation =
+                (seq_len == 1 || !pooled_kv_binding_group_.empty())
+                    ? ForwardInvocationKind::ExplicitDecode
+                    : ForwardInvocationKind::ExplicitPrefill;
         const ForwardExecutionPhase resolved_phase =
             resolveForwardExecutionPhase({
                 .role = execution_role,
-                .invocation = invocation,
+                .invocation = effective_invocation,
                 .seq_len = seq_len,
                 .batch_size = batch_size,
                 .decode_max_seq_len = decode_max_seq_len,
@@ -365,6 +383,43 @@ namespace llaminar2
                 ? InferencePhase::DECODE
                 : InferencePhase::PREFILL;
         transitionToPhase(new_phase);
+
+        // Typed cursor lifecycle (adopted EARLY, before any position/RoPE row
+        // is derived from state_.positions): when a pooled binding's
+        // publication epoch advanced (truncate/import changed the row counts
+        // OUTSIDE a forward), the orchestrator re-seats the host cursor to the
+        // publication's authoritative row count. The publication is the single
+        // position authority (M1); the host cursor is a mirror, never an
+        // independent one, and never a test-only raw setter.
+        if (pooled_kv_binding_)
+        {
+            const std::uint64_t epoch = pooled_kv_binding_->cursorEpoch();
+            if (epoch != pooled_cursor_epoch_seen_single_)
+            {
+                pooled_cursor_epoch_seen_single_ = epoch;
+                if (!state_.positions.empty())
+                    state_.positions[0] = pooled_kv_binding_->position();
+            }
+        }
+        if (!pooled_kv_binding_group_.empty())
+        {
+            if (pooled_cursor_epochs_seen_group_.size() !=
+                pooled_kv_binding_group_.size())
+                pooled_cursor_epochs_seen_group_.assign(
+                    pooled_kv_binding_group_.size(), 0);
+            for (std::size_t r = 0; r < pooled_kv_binding_group_.size(); ++r)
+            {
+                auto *member = pooled_kv_binding_group_[r];
+                if (!member) return std::nullopt;
+                const std::uint64_t epoch = member->cursorEpoch();
+                if (epoch != pooled_cursor_epochs_seen_group_[r])
+                {
+                    pooled_cursor_epochs_seen_group_[r] = epoch;
+                    if (r < state_.positions.size())
+                        state_.positions[r] = member->position();
+                }
+            }
+        }
 
         /*
          * A GPU grouped verifier executes after accepted-state publication has
@@ -581,15 +636,22 @@ namespace llaminar2
 
         TensorBase *logits_output = state_.logits.get();
         TensorBase *logits_local_output = state_.logits_local.get();
+        // P2 pooled GROUPED decode: N decode rows in one graph — every row
+        // must project terminal logits, so the all-position output bank is
+        // required exactly like live request-batch conditions (no last-row
+        // shortcut).
+        const bool pooled_group_logits =
+            !pooled_kv_binding_group_.empty();
         if (compute_all_position_logits_ ||
-            live_mtp_request_batch_condition_)
+            live_mtp_request_batch_condition_ ||
+            pooled_group_logits)
         {
             const auto &config = graph_builder_->config();
             size_t rows = static_cast<size_t>(total_tokens);
             if (compute_all_position_logits_ &&
                 compute_row_indexed_all_position_logits_)
             {
-                if (batch_size > 1 &&
+                if (batch_size > 1 && !pooled_verifier_forward_ &&
                     !pending_mtp_spec_verifier_input_plan_ &&
                     request_batched_prefill_logits_row_count_ <= 0)
                 {
@@ -724,7 +786,88 @@ namespace llaminar2
                 "device-state publication stream");
         }
         input.device = state_.device_id;
-        input.kv_cache = state_.kv_cache.get();
+        const bool pooled_attached = pooled_kv_binding_ ||
+            !pooled_kv_binding_group_.empty();
+        input.kv_cache = pooled_attached ? nullptr : state_.kv_cache.get();
+        input.pooled_kv = pooled_kv_binding_;
+        if (!pooled_kv_binding_group_.empty()) input.pooled_kv_group = &pooled_kv_binding_group_;
+        input.gdn_live_state = serving_recurrent_bank_.get();
+        input.serving_state = serving_state_bank_.get();
+        if (input.gdn_live_state) input.gdn_live_seats = &serving_row_slots_;
+
+        // This forward owns exactly the prepared prefix of the member set.
+        // Any graph-build, execution or finalization exit unwinds it here;
+        // no guard survives as mutable state on the orchestrator.
+        struct PackedStepScope
+        {
+            std::span<PooledKVBlockForward *const> members;
+            std::size_t prepared = 0;
+            ~PackedStepScope()
+            {
+                while (prepared) members[--prepared]->cancel();
+            }
+            bool ready() const noexcept
+            {
+                return std::ranges::all_of(members.first(prepared),
+                    [](const auto *member) { return member->ready(); });
+            }
+            void commit() noexcept
+            {
+                // Called only after every member and the complete graph have
+                // passed their readiness checks. Breaking that invariant is fatal.
+                for (auto *member : members.first(prepared)) member->commit();
+                prepared = 0;
+            }
+            /** @brief Hand a complete verifier transaction to its settlement, staged. */
+            void keepStaged() noexcept { prepared = 0; }
+        } packed_step{};
+        if (pooled_attached)
+        {
+            if ((pooled_kv_binding_ && !pooled_kv_binding_group_.empty()) ||
+                (!pooled_kv_binding_group_.empty() && seq_len != 1 && !pooled_verifier_forward_))
+            {
+                LOG_ERROR("[DeviceGraphOrchestrator] Packed KV decodes one row per seat");
+                return std::nullopt;
+            }
+            packed_step.members = pooled_kv_binding_
+                ? std::span<PooledKVBlockForward *const>(&pooled_kv_binding_, 1)
+                : std::span<PooledKVBlockForward *const>(pooled_kv_binding_group_);
+            if (packed_step.members.empty() || packed_step.members.size() != static_cast<std::size_t>(batch_size) ||
+                packed_step.members.size() > state_.positions.size() || !packed_step.members.front())
+            {
+                LOG_ERROR("[DeviceGraphOrchestrator] Packed KV forward has no matching live cursor vector");
+                return std::nullopt;
+            }
+            const auto *first = packed_step.members.front();
+            // A verifier forward appends every one of its rows (fed token
+            // and proposals) to each of its seats; decode groups append one.
+            const bool verifier = pooled_verifier_forward_;
+            if (verifier && execution_role != ForwardExecutionRole::GroupedMTPVerifier)
+            {
+                LOG_ERROR("[DeviceGraphOrchestrator] Pooled MTP verifier requires the verifier role");
+                return std::nullopt;
+            }
+            const int rows = input.execution_phase == ForwardExecutionPhase::Prefill || verifier ? seq_len : 1;
+            for (std::size_t index = 0; index < packed_step.members.size(); ++index)
+            {
+                const auto *member = packed_step.members[index];
+                if (!member || !member->requestId() || member->pool() != first->pool() ||
+                    member->table() != first->table() || member->position() != state_.positions[index])
+                {
+                    LOG_ERROR("[DeviceGraphOrchestrator] Packed KV request, authority or cursor mismatch at row " << index);
+                    return std::nullopt;
+                }
+            }
+            for (auto *member : packed_step.members)
+            {
+                if (!member->prepare(rows))
+                {
+                    LOG_ERROR("[DeviceGraphOrchestrator] Packed KV block or root admission refused before graph execution");
+                    return std::nullopt;
+                }
+                ++packed_step.prepared;
+            }
+        }
         input.cpu_ordinary_greedy_shadow_argmax =
             !state_.device_id.is_gpu() &&
             cpu_ordinary_greedy_shadow_argmax_enabled_ &&
@@ -803,6 +946,12 @@ namespace llaminar2
         else
         {
             input.sequence_lengths = nullptr;
+        }
+        if (pooled_verifier_forward_ && input.sequence_lengths)
+        {
+            // The stages read them again when the verifier settles, after this forward.
+            serving_verifier_lengths_ = std::move(transaction_request_lengths);
+            input.sequence_lengths = &serving_verifier_lengths_;
         }
         if (execution_role == ForwardExecutionRole::GroupedMTPVerifier &&
             state_.device_id.is_gpu())
@@ -1042,6 +1191,12 @@ namespace llaminar2
         // Execute forward pass
         bool success = executeForward(input, output);
 
+        if (success && !packed_step.ready())
+        {
+            LOG_ERROR("[DeviceGraphOrchestrator] Packed KV graph left an incomplete layer; no request was published");
+            success = false;
+        }
+
         std::string overlay_finish_error;
         if (!overlay_graph_scope.finish(
                 success, &overlay_finish_error))
@@ -1053,6 +1208,31 @@ namespace llaminar2
             return std::nullopt;
         }
 
+        if (success && pooled_verifier_forward_)
+        {
+            // The verifier's rows become history only when the session has
+            // decided them: settleServingVerifier publishes the accepted ones.
+            packed_step.keepStaged();
+        }
+        else if (success)
+        {
+            packed_step.commit();
+            if (!packed_step.members.empty() && PerfStatsCollector::isDomainEnabled("pooled_kv_decode"))
+            {
+                // Publication metrics observe actual writes only; query-history
+                // reads are not charged as append copies.
+                const auto phase = input.execution_phase == ForwardExecutionPhase::Prefill ? "prefill" : "decode";
+                const auto device = state_.device_id.toString();
+                for (const auto *member : packed_step.members)
+                {
+                    const auto &work = member->lastPublicationWork();
+                    PerfStatsCollector::addCounter("pooled_kv_decode", "projection_bytes", work.projection_bytes, phase, device);
+                    PerfStatsCollector::addCounter("pooled_kv_decode", "copied_prefix_bytes", work.copied_prefix_bytes, phase, device);
+                    PerfStatsCollector::addCounter("pooled_kv_decode", "fresh_frames", work.fresh_frames, phase, device);
+                    PerfStatsCollector::addCounter("pooled_kv_decode", "block_entries", work.block_entries, phase, device);
+                }
+            }
+        }
         if (!success)
         {
             LOG_ERROR("[DeviceGraphOrchestrator] forward() execution failed");
@@ -2819,6 +2999,7 @@ namespace llaminar2
 
     bool DeviceGraphOrchestrator::materializeMTPTerminalHiddenPublicationGraphs()
     {
+        if (gpu_serving_) return true; // The window hands the hidden rows to the predictor itself.
         if (!graph_builder_ || !retainsMTPGraphCapacity(graph_builder_->config().mtp) ||
             !state_.device_id.is_gpu())
         {

@@ -11,6 +11,7 @@
  * raw rows and O(ratio) compressor state persist besides the pools. The
  * only heap use is the indexer's per-row (visible blocks) score vector.
  */
+#include "kernels/cpu/attention/CPUPagedRows.h"
 #include "../../deepseek4/DeepSeekV4Kernels.h"
 #include "../../deepseek4/DeepSeekV4DSparkKernels.h"
 #include "../../deepseek4/DeepSeekV4Math.h"
@@ -416,7 +417,7 @@ public:
     void compressorPool(const CompressorPoolArgs &a, void *) const override
     {
         const auto &g = a.geometry;
-        require(a.positions && a.kv && a.score && a.ape && a.stateKV && a.stateScore && a.gain && a.pool,
+        require(a.positions && a.kv && a.score && a.ape && a.stateKV && a.stateScore && a.gain && (a.pool || a.pages),
                 "compressorPool requires operands");
         require(g.headDim <= kMaxHeadDim && (g.stream == CompressedStream::Indexer
                     ? g.indexerStorage == IndexerStorage::MXFP4 && PackedIndexerKeyFormat{g.headDim}.valid()
@@ -443,7 +444,7 @@ public:
             const int pos = start + r;
             if ((pos + 1) % g.ratio != 0) return;
             const int block = pos / g.ratio;
-            require(block < g.poolRows, "compressed pool capacity exceeded");
+            require(block < (a.pages ? a.pages->rows() : g.poolRows), "compressed pool capacity exceeded");
             float out[kMaxHeadDim];
             const int first = block * g.ratio;
             const int entries = g.overlap() ? 2 * g.ratio : g.ratio;
@@ -476,7 +477,8 @@ public:
             const float inv = 1.0f / sqrtf(static_cast<float>(ss / d) + a.eps);
             for (int c = 0; c < d; ++c) out[c] = out[c] * inv * a.gain[c];
             rotateTail(out, d, a.rope, block * g.ratio, false);
-            std::uint8_t *entry = a.pool + static_cast<std::size_t>(block) * entryBytes;
+            auto *entry = a.pages ? reinterpret_cast<std::uint8_t *>(a.pages->fresh(block))
+                                  : a.pool + static_cast<std::size_t>(block) * entryBytes;
             if (g.stream == CompressedStream::Attention)
                 qat::packKVEntry({d, g.ropeDim}, out, entry);
             else
@@ -505,20 +507,23 @@ public:
 
     void indexerTopK(const IndexerTopKArgs &a, void *) const override
     {
-        require(a.positions && a.query && a.weights && a.pool && a.scores && a.scoreRows > 0 && a.selected && a.topK > 0 &&
+        require(a.positions && a.query && a.weights && (a.pool || a.pages) && a.scores && a.scoreRows > 0 && a.selected && a.topK > 0 &&
                     a.format.valid() && !a.format.fp8(),
                 "indexerTopK requires operands and score scratch");
         const int rows = liveRows(a.extent);
         const auto entryBytes = static_cast<std::size_t>(a.format.entryBytes());
+        // The scratch has room for every key of the context, also when the keys lie in pages.
+        const int blocks = !rows ? 0 : a.pages ? std::min(a.pages->rows(), (a.positions[rows - 1] + 1) / a.ratio) : a.poolRows;
         for (int first = 0; first < rows; first += a.scoreRows)
         {
             const auto head = static_cast<std::size_t>(first) * a.heads;
             selectIndexBlocks({.rows = std::min(a.scoreRows, rows - first), .heads = a.heads, .topK = a.topK, .format = a.format,
                                   .query = a.query + head * a.format.headDim, .weights = a.weights + head, .weightScale = a.weightScale,
-                                  .scores = a.scores, .stride = static_cast<std::size_t>(a.poolRows),
+                                  .scores = a.scores, .stride = static_cast<std::size_t>(blocks),
                                   .selected = a.selected + static_cast<std::size_t>(first) * a.topK},
-                [&](int row) { return std::min((a.positions[first + row] + 1) / a.ratio, a.poolRows); },
-                [&](int block) { return a.pool + static_cast<std::size_t>(block) * entryBytes; });
+                [&](int row) { return std::min((a.positions[first + row] + 1) / a.ratio, blocks); },
+                [&](int block) { return a.pages ? reinterpret_cast<const std::uint8_t *>((*a.pages)(block))
+                                                : a.pool + static_cast<std::size_t>(block) * entryBytes; });
         }
     }
 
@@ -527,7 +532,7 @@ public:
         require(a.positions && a.query && a.chunkKV && a.rawRing && a.sinks && a.output && a.window > 0 &&
                     a.format.valid() && a.format.headDim <= kMaxHeadDim && a.format.ropeDim == a.rope.ropeDim,
                 "sparseAttention requires operands and a representable record format");
-        require(a.access == CompressedAccess::None || (a.pool && a.ratio > 0),
+        require(a.access == CompressedAccess::None || ((a.pool || a.pages) && a.ratio > 0),
                 "compressed access requires a pool and ratio");
         require(a.access != CompressedAccess::Selected || (a.selected && a.topK > 0),
                 "selected access requires indexer output");
@@ -549,8 +554,10 @@ public:
                 : a.access == CompressedAccess::All ? (position + 1) / a.ratio : 0;
             return std::pair{raw + pooled, [&a, isa, dim, entryBytes, start, first, raw, select, chosen](int i, float *buffer) -> const float * {
                 if (i < raw && first + i >= start) return a.chunkKV + static_cast<std::size_t>(first + i - start) * dim;
+                const int block = i < raw ? 0 : select ? chosen[i - raw] : i - raw;
                 const auto *entry = i < raw ? a.rawRing + static_cast<std::size_t>((first + i) % a.window) * entryBytes
-                                            : a.pool + static_cast<std::size_t>(select ? chosen[i - raw] : i - raw) * entryBytes;
+                    : a.pages ? reinterpret_cast<const std::uint8_t *>((*a.pages)(block))
+                              : a.pool + static_cast<std::size_t>(block) * entryBytes;
                 cpu_keys::decode(isa, a.format, entry, buffer);
                 return buffer;
             }};

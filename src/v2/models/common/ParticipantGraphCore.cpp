@@ -11,6 +11,7 @@
 #include "../../kernels/IHybridKVCache.h"
 #include "../../loaders/PreparedWeightStore.h"
 #include "../../memory/BufferId.h"
+#include "../../tensors/NativeQuantisedFormatInfo.h"
 #include "../../tensors/Tensors.h"
 #include "../../utils/Logger.h"
 #include "../../utils/MPIContext.h"
@@ -645,6 +646,17 @@ namespace llaminar2
         return prefill_collective_rows_;
     }
 
+    bool ParticipantGraphCore::prefillPublishesQ8(DeviceId device, int rows, int batch_size, int width,
+                                                  const TensorBase *activation, const TensorBase *next_weights) const
+    {
+        // The rows of one prompt, or one row of each of several serving requests. The rows of an MTP verifier have a
+        // device count, which the producers do not read.
+        const bool complete_rows = config_.servingDecodeRows() || (batch_size == 1 && !config_.usesMTPGroupedDecodeEquivalentRows());
+        return device.is_cuda() && rows > 1 && complete_rows && width > 0 && width % 32 == 0 && !config_.usesResidualTrunk() &&
+               activation && activation->native_type() == TensorType::FP32 && next_weights &&
+               native_quantised_formats::forQuantType(tensorTypeName(next_weights->native_type())) != nullptr;
+    }
+
     ParticipantGraphCore::MirroredMTPHeadScope::MirroredMTPHeadScope(
         ParticipantGraphCore &owner,
         bool active)
@@ -690,10 +702,14 @@ namespace llaminar2
         if (!forward_input_construction_)
             return rows;
         const auto &input = *forward_input_construction_;
-        if (input.batch_size != 1)
+        // A serving step has no padding: it is one exact prompt chunk, or one row per request.
+        const bool serving = !input.servingSeats().empty();
+        if (input.batch_size != 1 && !serving)
             throw std::invalid_argument("Model extension requires explicit per-request row views for a padded request batch");
-        if (capacity != input.seq_len)
+        if (capacity != input.seq_len * input.batch_size)
             throw std::invalid_argument("Model primitive rows do not match their complete forward invocation");
+        if (serving)
+            return rows;
         const int32_t *count = nullptr;
         if (device.is_gpu())
         {
@@ -717,6 +733,9 @@ namespace llaminar2
     DeviceRowRange ParticipantGraphCore::singleRequestProjectionQueryRows(int capacity, DeviceId device) const
     {
         const auto &input = modelForwardInput();
+        // Every row of a serving step is live; a grouped one has one row per request.
+        if (!input.servingSeats().empty())
+            return DeviceRowRange::fullyActive(modelExtensionRows(input.seq_len * input.batch_size, device).capacity);
         if (capacity <= 0 || input.seq_len != capacity || input.batch_size != 1 || input.device != device ||
             (input.execution_phase != ForwardExecutionPhase::Prefill && input.execution_phase != ForwardExecutionPhase::Decode) ||
             (input.execution_role != ForwardExecutionRole::MainInference &&

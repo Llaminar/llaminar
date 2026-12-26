@@ -122,8 +122,6 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
     DeviceBuffer<float> floatingF32(3 * floatMatrixSize), floatingSwiGLU(slots * floatIntermediate);
     DeviceBuffer<std::uint16_t> floatingF16(3 * floatMatrixSize);
     DeviceBuffer<DeviceMoELayerRuntime> runtime(1);
-    DeviceBuffer<const float *> aRefs(1), bRefs(1);
-    DeviceBuffer<float *> cRefs(1);
 
     std::vector<std::uint8_t> recordedQ8(lowWeightQ8.count);
     constexpr std::array<std::uint16_t, 6> scales{0x1400, 0x1700, 0x1980, 0x0001, 0x8000, 0x9a00};
@@ -541,13 +539,11 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
         const auto projectFloating = [&](const float *a, const Weight &b, float *c, int m, int n, int k) {
             const float *hostA[]{a}, *hostB[]{static_cast<const float *>(b.weights)};
             float *hostC[]{c};
-            ASSERT_TRUE(cudaFp32_stage_batched_projection_pointers(aRefs.data, bRefs.data, cRefs.data,
-                hostA, hostB, hostC, 1, ordinal, stream_));
             if (b.encoding == Weight::Encoding::BF16)
-                ASSERT_TRUE(cudaFp32x16_tiny_batched_projection(aRefs.data, bRefs.data, cRefs.data,
+                ASSERT_TRUE(cudaFp32x16_tiny_batched_projection(hostA, hostB, hostC,
                     m, n, k, 1, 1, ordinal, stream_));
             else
-                ASSERT_TRUE(cudaFp32_tiny_batched_projection(aRefs.data, bRefs.data, cRefs.data, m, n, k, 1, ordinal, stream_));
+                ASSERT_TRUE(cudaFp32_tiny_batched_projection(hostA, hostB, hostC, m, n, k, 1, ordinal, stream_));
         };
         const auto denseProject = [&](const DeviceNativeQuantisedMatrixDesc &w, float *out, int active) {
             ASSERT_TRUE(cudaNativeQuantisedPrefill_fp32_withPolicy(sharedCodes.data, w.payload,

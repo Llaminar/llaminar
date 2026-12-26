@@ -15,6 +15,7 @@
 #pragma once
 #include "kernels/FloatingActivationOperandPrecision.h"
 #include "kernels/common/Q8ResidualCorrection.h"
+#include "kernels/PagedKVSnapshotRef.h"
 #include "execution/local_execution/device/WorkspaceDescriptor.h"
 #include "kernels/common/OriginalOutputSlice.h"
 #include "kernels/common/GatedRMSNormProjection.h"
@@ -2218,6 +2219,82 @@ namespace llaminar2
         }
 
         /**
+         * @brief Compute one CPU decode row through a POOLED paged snapshot (P2).
+         *
+         * The pooled snapshot is the table's immutable publication for one
+         * request; this entry computes attention against the snapshot pages
+         * directly (no contiguous adapter, no full-history gather). Default
+         * fails closed: a backend without the pooled entry refuses rather than
+         * silently substituting another path (plan P2 exit).
+         * @return True on success; false on unsupported backend (never a
+         * silent ring-cache substitution).
+         */
+        virtual bool compute_pooled_snapshot_decoder(
+            const ITensor *Q, const PagedKVReadView &paged_view,
+            ITensor *output, int n_heads, int n_kv_heads, int head_dim,
+            bool causal, int window_size, int position_offset, int head_start,
+            int gqa_n_rep, const attention::AttentionExecutionPolicy &policy)
+        {
+            (void)Q;
+            (void)paged_view;
+            (void)output;
+            (void)n_heads;
+            (void)n_kv_heads;
+            (void)head_dim;
+            (void)causal;
+            (void)window_size;
+            (void)position_offset;
+            (void)head_start;
+            (void)gqa_n_rep;
+            (void)policy;
+            return false;
+        }
+
+        /**
+         * @brief Compute grouped pooled decode rows, one per request (P2).
+         *
+         * A grouped pooled decode graph carries N live requests in ONE forward:
+         * each row r owns its own pooled publication. This entry consumes the
+         * whole per-request paged-view descriptor set through one grouped API
+         * and preserves each request's ordinary serial-decode math (design
+         * §13.2 "ordinary grouped decode remains genuinely grouped"). Row-local
+         * internal loops inside the implementation are allowed; calling
+         * `compute_pooled_snapshot_decoder()` once per request at the stage
+         * layer is NOT — it would turn the production graph into a row-replay
+         * loop crossing the polymorphic dispatch path per request.
+         *
+         * @param Q Row-major query tensor `[request_count * rows, q_dim]`: the new rows of one request
+         *        after those of the other. Every request has the same number of new rows.
+         * @param paged_views One exact pooled paged view per request (distinct
+         *        publications; never the same view twice).
+         * @param positions Position of the first new row of each request; its view ends with the last one.
+         * @param output Row-major output tensor matching @p Q.
+         * @return true only when the grouped pooled implementation executed.
+         */
+        virtual bool compute_pooled_request_batch_decoder(
+            const ITensor *Q, const PagedKVReadView *const *paged_views,
+            const int *positions, ITensor *output, int request_count,
+            int n_heads, int n_kv_heads, int head_dim, bool causal,
+            int window_size, int head_start, int gqa_n_rep,
+            const attention::AttentionExecutionPolicy &policy)
+        {
+            (void)Q;
+            (void)paged_views;
+            (void)positions;
+            (void)output;
+            (void)request_count;
+            (void)n_heads;
+            (void)n_kv_heads;
+            (void)head_dim;
+            (void)causal;
+            (void)window_size;
+            (void)head_start;
+            (void)gqa_n_rep;
+            (void)policy;
+            return false;
+        }
+
+        /**
          * @brief Compute independent request-batched decode rows from per-request KV views.
          *
          * A request batch does not share one contiguous KV history: request
@@ -3085,6 +3162,29 @@ namespace llaminar2
             return true;
         }
 
+        /** @brief What apply_attention_input() needs besides the operands of a rotation. */
+        struct AttentionInput
+        {
+            const TensorBase *merged = nullptr;  ///< Rows of [query, gate] for each query head.
+            TensorBase *gate = nullptr;
+            const TensorBase *q_gamma = nullptr, *k_gamma = nullptr; ///< Norm of one head.
+            float eps = 0.0f;
+            bool rotates_keys = true;
+        };
+        /**
+         * @brief Split queries and gates, normalize the heads of Q and K, and rotate them, in one kernel.
+         *
+         * The bytes are those of the four separate steps. Positions come from setDynamicDevicePositionIds().
+         * @return False if the kernel does not have this form.
+         */
+        virtual bool apply_attention_input(const AttentionInput &input, TensorBase *Q, TensorBase *K, int rows, int n_heads, int n_kv_heads,
+            int head_dim, float rope_theta, int device_idx, int rotary_dim)
+        {
+            (void)input; (void)Q; (void)K; (void)rows; (void)n_heads; (void)n_kv_heads;
+            (void)head_dim; (void)rope_theta; (void)device_idx; (void)rotary_dim;
+            return false;
+        }
+
         /**
          * @brief Apply RoPE to Q8_1 input, output to FP32 (Hybrid mode)
          *
@@ -3874,6 +3974,12 @@ namespace llaminar2
         virtual void clearGPUStreamBinding() {}
 
         /**
+         * @brief Name the memory for the trace of each row of a body with drafts, see ServingDraftTypes.h.
+         * @return False if this backend has no such kernel.
+         */
+        virtual bool bindDraftTrace(float *trace) { (void)trace; return false; }
+
+        /**
          * @brief Bind cache-owned persistent GPU state before execution.
          *
          * GPU implementations must reject malformed or late bindings. CPU
@@ -3932,6 +4038,20 @@ namespace llaminar2
         {
             (void)workspace;
             (void)state_size;
+        }
+
+        /**
+         * @brief Bind serving-row states: request r of the next request-batched
+         *        call reads and advances @p states[r] in place (no request bank,
+         *        no request-zero mirror). Null unbinds.
+         *
+         * Continuous-batching rows address persistent per-slot state, so a
+         * request's state never depends on which other slots share the call.
+         * @return false when the kernel cannot address external states.
+         */
+        virtual bool bindServingRowStates(const std::vector<float *> *states)
+        {
+            return states == nullptr;
         }
 
         /**
@@ -4387,6 +4507,12 @@ namespace llaminar2
         virtual void clearGPUStreamBinding() {}
 
         /**
+         * @brief Name the memory for the trace of each row of a body with drafts, see ServingDraftTypes.h.
+         * @return False if this backend has no such kernel.
+         */
+        virtual bool bindDraftTrace(float *trace) { (void)trace; return false; }
+
+        /**
          * @brief Bind cache-owned persistent GPU state before execution.
          */
         virtual bool bindDeviceState(const GDNDeviceStateBinding &binding)
@@ -4526,6 +4652,20 @@ namespace llaminar2
         {
             (void)workspace;
             (void)state_size;
+        }
+
+        /**
+         * @brief Bind serving-row states: request r of the next request-batched
+         *        call reads and advances @p states[r] in place (no request bank,
+         *        no request-zero mirror). Null unbinds.
+         *
+         * Continuous-batching rows address persistent per-slot state, so a
+         * request's state never depends on which other slots share the call.
+         * @return false when the kernel cannot address external states.
+         */
+        virtual bool bindServingRowStates(const std::vector<float *> *states)
+        {
+            return states == nullptr;
         }
 
         /**
@@ -4871,6 +5011,24 @@ namespace llaminar2
             (void)state_snapshots;
             (void)snapshot_stride_floats;
             (void)max_snapshot_rows;
+            return false;
+        }
+
+        /**
+         * @brief Advance n requests by the same few tokens each, in the bank of all seats, on a GPU.
+         *
+         * The seats are device data: SeatStateScope of the caller names them. All rows are live, so there are no
+         * lengths. The arithmetic of a row does not depend on n.
+         * @return False if this backend has no such kernel or the operands are incomplete; the caller fails.
+         */
+        virtual bool recurrentStepOfSeats(
+            const float *merged_qkv, const float *alpha, const float *beta_raw,
+            const float *A_log, const float *dt_bias, float *output,
+            int requests, int rows_per_request, int n_k_heads, int n_heads, int d_k, int d_v,
+            int global_v_head_offset, bool use_qk_l2norm)
+        {
+            (void)merged_qkv; (void)alpha; (void)beta_raw; (void)A_log; (void)dt_bias; (void)output;
+            (void)requests; (void)rows_per_request; (void)n_k_heads; (void)n_heads; (void)d_k; (void)d_v; (void)global_v_head_offset; (void)use_qk_l2norm;
             return false;
         }
 

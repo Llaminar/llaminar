@@ -220,7 +220,7 @@ void verifyPublicSpeculation(bool vision)
         publishOrchestrationStartupPolicy(config);
         return config;
     };
-    const auto encoderFor = [&](OrchestrationRunner &runner) -> std::shared_ptr<const multimodal::IPromptImageEncoder> {
+    const auto encoderFor = [&](const IOrchestrationRunner &runner) -> std::shared_ptr<const multimodal::IPromptImageEncoder> {
         if (!vision) return {};
         return createPromptImageEncoder(mmproj, target, *MPIContextFactory::self(), runner.primaryDeviceId(), runner.physicalMemoryAuthority());
     };

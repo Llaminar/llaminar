@@ -36,8 +36,6 @@ void DeepSeekV4CUDAKernels::replayHeadIngress(HeadReplay transport, int width)
     DeviceBuffer<float> trunk(capacity * stride), shared(capacity * width), routes(shared.count), combined(shared.count),
         post(capacity * copies), comb(capacity * copies * copies), mixes(post.count), output(shared.count),
         scale(1), base(copies), gain(width), matrix(stride * copies);
-    DeviceBuffer<const float *> aRefs(1), bRefs(1);
-    DeviceBuffer<float *> cRefs(1);
     const auto stage = [&]<class T>(DeviceBuffer<T> &buffer, const std::vector<T> &v) {
         ASSERT_EQ(buffer.count, v.size());
         upload(buffer, v);
@@ -193,9 +191,7 @@ void DeepSeekV4CUDAKernels::replayHeadIngress(HeadReplay transport, int width)
                 if (compact) read.trunk += (selected - 1) * stride;
                 const float *a[]{read.trunk}, *b[]{matrix.data};
                 float *c[]{mixes.data};
-                ASSERT_TRUE(cudaFp32_stage_batched_projection_pointers(aRefs.data, bRefs.data, cRefs.data,
-                    a, b, c, 1, ordinal, stream_));
-                ASSERT_TRUE(cudaFp32_tiny_batched_projection(aRefs.data, bRefs.data, cRefs.data,
+                ASSERT_TRUE(cudaFp32_tiny_batched_projection(a, b, c,
                     read.extent.rows, copies, stride, 1, ordinal, stream_));
                 gpu_->hcRead(read, stream_);
                 CUDA_OK(cudaStreamSynchronize(stream_));

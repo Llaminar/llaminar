@@ -21,6 +21,7 @@
 #include <optional>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 #include <stdexcept>
@@ -1285,6 +1286,9 @@ namespace llaminar2
      *
      * Implemented by DeviceGraphOrchestrator for transformer model inference.
      */
+    class PooledKVBlockForward;
+    class IServingMTPExecutor;
+    class IServingSeatState;
     class IInferenceRunner
     {
     public:
@@ -2468,6 +2472,12 @@ namespace llaminar2
         }
 
         /**
+         * @return Whether logits() holds every logit of the current main row. False after a
+         * greedy CPU step that computed only its best token; the tensor then keeps an older row.
+         */
+        virtual bool mainLogitsComplete() const { return true; }
+
+        /**
          * @brief Consume a replicated main-logits publication without sampling it.
          *
          * A replicated LocalTP decode graph produces the same full-vocabulary
@@ -3235,6 +3245,55 @@ namespace llaminar2
             return false; // Default: not implemented
         }
 
+        // ----- Continuous batching: every row belongs to one serving seat -----
+
+        /** @return Why this runner has no serving seats, or empty when it has them. */
+        virtual std::string servingRowsUnsupportedReason() const
+        {
+            return "this execution topology has no serving seats";
+        }
+
+        /** @return The captured window of a serving session on one GPU, or null when this runner has none. */
+        virtual class IServingWindowDevice *gpuServingWindow() { return nullptr; }
+
+        /** @return Why the last forwardServingRows() failed, or empty after success. */
+        virtual std::string servingRowError() const { return {}; }
+
+        /**
+         * @brief One shared forward over the given seats.
+         * @param slots Distinct seat of each row.
+         * @param rows Tokens that row `r` appends to seat `slots[r]`; none empty.
+         * @return true when the complete forward succeeded; then
+         *         servingRowLogits(r) is row `r`'s last-token logits.
+         */
+        virtual bool forwardServingRows(const std::vector<int> &slots,
+                                        const std::vector<std::vector<int>> &rows)
+        {
+            (void)slots;
+            (void)rows;
+            return false;
+        }
+
+        /**
+         * @brief Logits of row @p row's last token from the latest
+         *        forwardServingRows() call (vocabulary-wide host row).
+         */
+        virtual const float *servingRowLogits(int row) const
+        {
+            (void)row;
+            return nullptr;
+        }
+
+        /**
+         * @brief Clear what the runner itself keeps for a seat: recurrent and MTP state.
+         * @param slot Seat below the runner's batch capacity.
+         */
+        virtual bool resetServingRow(int slot)
+        {
+            (void)slot;
+            return false;
+        }
+
         /**
          * @brief Whether this runner can initialize a benchmark request batch.
          *
@@ -3282,6 +3341,42 @@ namespace llaminar2
          * @brief Get current batch size
          */
         virtual int batch_size() const { return 1; }
+
+        /** @brief Attach the seats of the next grouped decode, one row each. Empty detaches. */
+        virtual void setPooledServingGroup(
+            const std::vector<PooledKVBlockForward *> &bindings)
+        {
+            (void)bindings;
+        }
+        /** @brief Attach the seat of the next prompt chunk. Null detaches. */
+        virtual void setPooledServingBinding(PooledKVBlockForward *binding)
+        {
+            (void)binding;
+        }
+        /**
+         * @brief Size the workspace for all graphs of a serving session, once for the runner.
+         *
+         * Most models declare their graphs when the runner is built. A model whose graphs cannot
+         * exist without the pages and state of a seat declares them here, with every seat.
+         * @param shifted Seat of the MTP predictor's history, or null.
+         */
+        virtual bool declareServingWorkspace(const std::vector<PooledKVBlockForward *> &seats, PooledKVBlockForward *shifted)
+        {
+            (void)seats, (void)shifted;
+            return true;
+        }
+        /**
+         * @brief State of the serving seats that does not grow with the context.
+         * @return The bank of a runner that serves from the paged pool, or null when its model has no such state.
+         */
+        virtual IServingSeatState *servingSeatState() { return nullptr; }
+
+        /**
+         * @brief Seat-addressed MTP rounds of the pooled serving route.
+         * @return The runner's MTP executor when MTP runs on its packed pool,
+         *         otherwise null (serving then runs without speculation).
+         */
+        virtual IServingMTPExecutor *servingMTPExecutor() { return nullptr; }
 
         /**
          * @brief Get padded sequence length for current batch

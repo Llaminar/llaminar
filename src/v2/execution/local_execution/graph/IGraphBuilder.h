@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "execution/serving/JoinedServingSeatState.h"
 #include "DeviceGraphExecutor.h"
 #include "ForwardGraphSubmissionIntent.h"
 #include "execution/mtp/MTPSidecarCaptureLayout.h"
@@ -44,6 +45,10 @@
 namespace llaminar2
 {
     class PhysicalMemoryAuthority;
+    class PooledKVBlockForward;
+    class CPUServingStateBank;
+    class IGDNLiveStateSource;
+    class IPagedBodyRecorder;
     // Forward declarations
     class TensorBase;
     class ICPUKVCache;
@@ -759,6 +764,64 @@ namespace llaminar2
         void *device_state_publication_stream = nullptr;
         DeviceId device = DeviceId::cpu(); ///< Target device
         IKVCache *kv_cache = nullptr;      ///< KV cache (optional)
+        /**
+         * @brief P2 pooled decode binding (CPU single-row, production caller).
+         *
+         * When non-null the graph uses pooled append+attention pages for this
+         * forward instead of the ring cache. The binding is owned by the
+         * runner and must outlive the graph. It supports only dense CPU
+         * single-row decode; any other combination refuses during
+         * construction (never falls back to the ring).
+         */
+        PooledKVBlockForward *pooled_kv = nullptr;
+        /**
+         * @brief P2 GROUPED pooled decode: N bindings, one graph (CPU decode).
+         *
+         * When non-empty and @p pooled_kv is null, the graph builds N
+         * per-request pooled append stages per layer (each with its own ref
+         * cell, prior and step grant) and ONE attention stage that consumes
+         * all N publications through the grouped pooled kernel entry. This is
+         * the genuine grouped-decode contract (design §13.2): one graph, N
+         * refs — never N separate graphs or a stage-level row-replay loop.
+         * All bindings must share the SAME pool and table (one PMA instance).
+         */
+        const std::vector<PooledKVBlockForward *> *pooled_kv_group = nullptr;
+        /** @brief Fixed-size state of the serving seats of a model that lays it out itself, or null. */
+        CPUServingStateBank *serving_state = nullptr;
+        /** @return The seats of a serving step in row order, one per request; empty outside serving. */
+        std::vector<PooledKVBlockForward *> servingSeats() const
+        {
+            if (pooled_kv) return {pooled_kv};
+            return pooled_kv_group ? *pooled_kv_group : std::vector<PooledKVBlockForward *>{};
+        }
+        /**
+         * @brief Live recurrent (GDN) state when it is not owned by @p kv_cache.
+         *
+         * Set only on the pooled serving route of a hybrid model, where the
+         * page pool holds the attention layers and the serving recurrent
+         * state bank holds each request's recurrent state. Null otherwise:
+         * a hybrid ring cache supplies its own recurrent state. The runner
+         * owns the bank; the graph borrows it for this construction only.
+         */
+        IGDNLiveStateSource *gdn_live_state = nullptr;
+        /** @brief Seat in @p gdn_live_state of each request row; set together with it on a CPU. */
+        const std::vector<int> *gdn_live_seats = nullptr;
+        /**
+         * @brief GPU: the page pool as one captured serving body uses it.
+         *
+         * The graph records its appends and attention through this recorder instead of a ring cache. The rows are
+         * exact, so the input has no lengths: either batch_size requests with one row each, or one request with
+         * seq_len rows. Seats and positions are device data. The runner owns the recorder; it must outlive the graph.
+         */
+        IPagedBodyRecorder *paged_body = nullptr;
+        /** @brief Which graph of the predictor this is, instead of one of the model. Only for a serving body. */
+        enum class ServingPredictor : std::uint8_t
+        {
+            None,
+            Drafts, ///< Logits and hidden rows for one row of each request.
+            KV,     ///< Only the KV rows.
+        };
+        ServingPredictor serving_predictor = ServingPredictor::None;
 
         // ----- Pipeline Parallelism -----
 
@@ -1129,6 +1192,9 @@ namespace llaminar2
          */
         virtual void initializeCacheAuxiliaryState(IKVCache &cache, void *publicationStream)
         { (void)cache; (void)publicationStream; }
+
+        /** @return Fixed-size state that a serving seat keeps in the arena, beside the seat banks. */
+        virtual std::vector<ServingSeatPiece> servingSeatPieces() const { return {}; }
 
         /** @brief Admitted arena roots that receive a request's prompt-embedding replacement rows. */
         struct PromptEmbeddingBank

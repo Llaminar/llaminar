@@ -195,12 +195,16 @@ namespace llaminar2
 
         const bool scalar_decode =
             request.seq_len == 1 && request.batch_size <= 1;
+        const bool grouped_continuation_decode =
+            request.seq_len == 1 && request.batch_size > 1 &&
+            request.logical_position > 0;
         const bool short_continuation_decode =
             request.batch_size <= 1 &&
             request.seq_len > 1 &&
             request.seq_len <= std::max(1, request.decode_max_seq_len) &&
             request.logical_position > 0;
-        return scalar_decode || short_continuation_decode
+        return scalar_decode || grouped_continuation_decode ||
+                       short_continuation_decode
                    ? ForwardExecutionPhase::Decode
                    : ForwardExecutionPhase::Prefill;
     }
@@ -298,6 +302,7 @@ namespace llaminar2
         bool rehydrate_prefix_runtime_on_device = false;
         /** Placement changes can change embedded expert-slot addresses; an old capture is never relabeled. */
         uint64_t moe_placement_epoch = 0;
+        uint64_t paged_body_capture_identity = 0; ///< Non-zero for a serving body; stands for the page addresses in its capture.
         /** Semantic diagnostic-node topology embedded in the native graph. */
         uint64_t snapshot_configuration_identity = 1;
 
@@ -368,6 +373,7 @@ namespace llaminar2
                    rehydrate_prefix_runtime_on_device ==
                        other.rehydrate_prefix_runtime_on_device &&
                    moe_placement_epoch == other.moe_placement_epoch &&
+                   paged_body_capture_identity == other.paged_body_capture_identity &&
                    snapshot_configuration_identity ==
                        other.snapshot_configuration_identity;
         }
@@ -645,6 +651,7 @@ namespace llaminar2
             h ^= (std::hash<int>{}(static_cast<int>(sig.sparse_query_execution_program)) +
                   0x9e3779b9 + (h << 6) + (h >> 2));
             h ^= (std::hash<bool>{}(sig.decode_has_history) + 0x9e3779b9 + (h << 6) + (h >> 2));
+            h ^= (std::hash<uint64_t>{}(sig.paged_body_capture_identity) + 0x9e3779b9 + (h << 6) + (h >> 2));
             h ^= (std::hash<bool>{}(sig.all_position_logits) + 0x9e3779b9 + (h << 6) + (h >> 2));
             h ^= (std::hash<bool>{}(sig.live_mtp_request_batch_condition) + 0x9e3779b9 + (h << 6) + (h >> 2));
             h ^= (std::hash<int>{}(sig.all_position_logit_rows) + 0x9e3779b9 + (h << 6) + (h >> 2));

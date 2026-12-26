@@ -48,7 +48,7 @@ builds tiny random checkpoints that carry every structural feature, and
 | Pipeline parallelism (authored, local or cross-rank) | Rejected: `DeepSeek V4: pipeline parallelism unimplemented; …`. |
 | One ROCm participant (`--device rocm:N`) | Experimental. Text on one GPU that holds the whole model, `UD-Q8_K_XL` only: the resident programs need floating-point dense weights and one quantised codebook per layer. Every other published quant has quantised dense weights and is rejected while the graph is built. Each layer records three resident programs (before attention, attention, after attention) plus the shortlist: 158 prefill nodes per bucket for 43 layers. An executable forward without its row owner is an error; there is no unfused path. Any split with another device, a ROCm expert tier or hosted experts is rejected at plan admission: `DeepSeek V4: ROCm runs the whole model on one GPU; …`. `--mmproj` and drafters are rejected or unavailable on ROCm. |
 | Speculative decoding | One CPU participant, with either drafter: DSpark (Vision-Exp) or learned NextN (V4-Flash). An embedded drafter is used automatically; on every other placement the target runs without it and a warning says why, and an explicit `--mtp` or `--mtp-model` is a startup error. Methods, export and evidence: [speculative decoding](DEEPSEEK_V4_SPECULATIVE.md). |
-| More than one request per graph | Rejected (`exactly one request per graph`). The bank layout has a sequence axis; per-sequence state follows continuous batching (PR #67). |
+| More than one request per graph | CPU server: any `--parallel`, also with image prompts. Compressed rows and index keys live in the pages of the shared pool, the raw window and the compressor carry in the seat of each request. With several requests a drafter is not used. Elsewhere rejected (`exactly one request per graph`). |
 | Image rows on multi-rank placements | Rejected (`Multimodal prompt rows are not implemented for multi-rank placements`). |
 
 Generic code reads these rules from one typed record, `src/v2/models/ModelCapabilities.h`
@@ -1010,5 +1010,5 @@ kernels compile for it without spills).
   workaround is applied.
 - Real-weight CPU-only decode was 0.45 tok/s (UD-IQ1_M, 4K context, GB10); CPU activations at 32K were
   34.4 GB. See the CPU note.
-- Production vLLM features without an equivalent: paged per-sequence pools, 8 concurrent sequences, an FP8 E4M3 block weight type rebuilt from the BF16 copy, cached-token usage reporting, and
+- Production vLLM features without an equivalent: paged per-sequence pools on GPU, 8 concurrent sequences on GPU, an FP8 E4M3 block weight type rebuilt from the BF16 copy, cached-token usage reporting, and
   a row-sharded indexer under TP (`indexer_tp_shard_min_rows`).

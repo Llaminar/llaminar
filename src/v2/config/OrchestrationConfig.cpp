@@ -13,10 +13,12 @@
 #include "OrchestrationConfig.h"
 #include "config/ActivationPrecisionPolicy.h"
 #include "config/ConfigValidator.h"
+#include "execution/config/ServingCapacity.h"
 #include "execution/moe/MoEIntermediateShardStaticGraphAdmission.h"
 #include "execution/moe/MoERoutedExpertStartupSeeding.h"
 #include "execution/parallelism_tree/ParallelismTree.h"
 #include "utils/Logger.h"
+#include <stdexcept>
 #include <sstream>
 #include <algorithm>
 #include <cctype>
@@ -1741,6 +1743,24 @@ namespace llaminar2
     OrchestrationConfig OrchestrationConfig::defaults()
     {
         return OrchestrationConfig{};
+    }
+
+    void OrchestrationConfig::bindParallelToRunner(bool planning)
+    {
+        if (!planning && !serve_mode && !benchmark_mode)
+        {
+            if (parallel != 1)
+                throw std::invalid_argument("--parallel applies only to serve and benchmark");
+            return;
+        }
+        batch_size = parallel;
+        if (benchmark_mode)
+            mtp.max_request_batch = parallel;
+    }
+
+    ServingCapacityRequest OrchestrationConfig::servingCapacityRequest() const
+    {
+        return ServingCapacityRequest::forParallel(parallel);
     }
 
     bool mtpDraftDietPredictorExecutesOnCUDA(const OrchestrationConfig &config) noexcept

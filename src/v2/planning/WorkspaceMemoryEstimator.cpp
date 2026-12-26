@@ -45,6 +45,7 @@
 #include "config/GDNHeadAssignment.h"
 #include "loaders/PreparedWeightRepresentationContract.h"
 #include "utils/DebugEnv.h"
+#include "execution/compute_stages/stages/CPULMHeadShadowScreen.h"
 #include "execution/compute_stages/stages/GDNSpeculativeWorkspaceContract.h"
 #include "execution/local_execution/graph/SchemaFactoryRegistry.h"
 #include "execution/moe/MoEWorkspaceRequirements.h"
@@ -70,6 +71,7 @@
 #include "kernels/cuda/qwen4exp/CUDARetainedPrefillQSA.h"
 #endif
 #include "kernels/kvcache/KVCacheWorkspaceContract.h"
+#include "kernels/gdn/GDNPlanarRecurrence.h"
 #include "kernels/rocm/attention/ROCmFlashAttentionLaunchPolicy.h"
 #include "kernels/rocm/gemm/ROCmQuantisedGemmWorkspaceContract.h"
 #ifdef HAVE_ROCM
@@ -1277,6 +1279,28 @@ WorkspaceRequirements exactCPUProjectionWorkspaceRequirements(const ModelMemoryP
              .workers = geometry.device_compute_units, .execution = geometry.cpu_execution}));
     }
     return requirements;
+}
+
+/** @brief What the output stage of a CPU participant keeps between graphs. It shares no bytes with invocation scratch. */
+size_t cpuTerminalWorkspaceBytes(const ModelMemoryProfile &profile, const WorkspaceMemoryGeometry &geometry, LazyWorkspaceSharding &schema)
+{
+    const TensorSizeInfo *head = nullptr, *embedding = nullptr;
+    for (const auto &tensor : profile.tensors)
+    {
+        if (!WorkspaceMemoryEstimator::ownsProjectionSource(tensor, profile, geometry)) continue;
+        if (isTerminalProjectionWeight(tensor.name)) head = &tensor;
+        else if (workspaceSourceRole(tensor, profile, geometry) == WeightRole::Embedding) embedding = &tensor;
+    }
+    if (!head && !(embedding && weightScopeOwnsTerminal(geometry.weight_components))) return 0u;
+    auto terminal = head ? *head : *embedding;
+    terminal.name = "output.weight";
+    const auto shape = localWorkspaceMatrixShape(terminal, profile, geometry, schema.get(),
+        geometry.mtp_terminal_logits_layout == MTPTerminalLogitsLayout::FullVocabularyPerParticipant);
+    if (!shape.valid()) throw std::runtime_error("CPU output admission requires complete projection geometry");
+    // Only the predictor of Qwen4exp screens a draft shortlist, and not in a server: Qwen4ExpPredictorGraph.cpp.
+    const bool drafts = profile.flash_next.has_value() && !geometry.paged_serving_state && geometry.mtp_target_query_rows > 0 &&
+        shape.output_columns >= kLMHeadShadowMinVocabShard;
+    return cpu::lm_head_shadow::terminalWorkspaceRequirements(shape.output_columns, drafts, drafts).total_bytes_with_alignment();
 }
 
 /** @brief Quote target and DSpark invocation scratch with the native serial layout compiler. */
@@ -3026,6 +3050,8 @@ size_t WorkspaceMemoryEstimator::estimate(
 #endif
     bytes = checkedAdd(bytes, exactCPUProjectionWorkspaceBytes(profile, geometry, schema),
         "CPU invocation-owned projection requirements");
+    if (geometry.device.is_cpu())
+        bytes = checkedAdd(bytes, cpuTerminalWorkspaceBytes(profile, geometry, schema), "CPU output stage requirements");
 
     const size_t moe_bytes = moe_workspace.total_bytes_with_alignment();
     bytes = checkedAdd(bytes, moe_bytes, "MoE graph-family and launch-scratch requirements");
@@ -3116,13 +3142,31 @@ size_t WorkspaceMemoryEstimator::estimate(
             /*
              * Hybrid GDN layers add one in-place short-convolution scratch
              * row of QKV width and one three-way deinterleave scratch row of
-             * gate width.
+             * gate width. On ROCm the deinterleave buffer also holds the planes
+             * of the chunkwise parallel recurrence when a graph has one request
+             * (GDNRecurrenceStage::deinterleaveScratchFloats).
              */
             const size_t hybrid_row_bytes =
                 (gdn_qkv + 3 * gdn_gate) * sizeof(float);
             hybrid_row_scratch_bytes =
                 checkedMultiply(execution_rows, hybrid_row_bytes,
                                 "hybrid recurrent row scratch");
+            if (geometry.device.is_rocm() && profile.gdn_state_size > 0)
+            {
+                const int rows = std::max(1, geometry.resident_graph_rows);
+                const size_t planes = 3 * gdn_gate;
+                const size_t one_request = checkedAdd(
+                    checkedMultiply(static_cast<size_t>(rows), planes, "recurrent planes of one request"),
+                    gdn::gdnWYPrefillWorkspaceFloats(rows,
+                        checkedWorkspaceDimension(gdn_gate / static_cast<size_t>(profile.gdn_state_size), "recurrent value heads"),
+                        profile.gdn_state_size, profile.gdn_state_size),
+                    "parallel recurrence of one request");
+                const size_t all_requests = checkedMultiply(execution_rows, planes, "recurrent planes of all requests");
+                if (one_request > all_requests)
+                    hybrid_row_scratch_bytes = checkedAdd(hybrid_row_scratch_bytes,
+                        checkedMultiply(one_request - all_requests, sizeof(float), "parallel recurrence bytes"),
+                        "hybrid recurrent row scratch");
+            }
             bytes = checkedAdd(
                 bytes,
                 hybrid_row_scratch_bytes,
@@ -3229,9 +3273,10 @@ size_t WorkspaceMemoryEstimator::estimate(
         // The shared main-prefill handoff was already priced above.
         mtp_geometry.gdn_live_state_handoff.reset();
         compact_family_bytes = estimate(profile, mtp_geometry);
-        persistent_hybrid_snapshot_bytes =
-            exactHybridVerifierStateWorkspaceBytes(profile, geometry);
-        if (persistent_hybrid_snapshot_bytes > 0)
+        persistent_hybrid_snapshot_bytes = geometry.seat_recurrent_state
+            ? 0u : exactHybridVerifierStateWorkspaceBytes(profile, geometry);
+        // The bodies of a serving window run one after another as well.
+        if (persistent_hybrid_snapshot_bytes > 0 || geometry.seat_recurrent_state)
         {
             /*
              * Main and compact graph participants are serial and therefore

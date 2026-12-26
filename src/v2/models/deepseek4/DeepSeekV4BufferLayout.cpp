@@ -56,7 +56,7 @@ const std::vector<DeepSeekV4BufferDeclaration> declarations{
     {BufferId::DSV4_IDX_W, {"dsv4_idx_w", {"seq_len", "dsv4_idx_heads"}, "fp32", BufferSemantic::Scratch}},
     {BufferId::DSV4_IDX_KV, {"dsv4_idx_kv", {"seq_len", "dsv4_idx_comp_width"}, "fp32", BufferSemantic::Scratch}},
     {BufferId::DSV4_IDX_SCORE, {"dsv4_idx_score", {"seq_len", "dsv4_idx_comp_width"}, "fp32", BufferSemantic::Scratch}},
-    {BufferId::DSV4_IDX_SCORES, {"dsv4_idx_scores", {"dsv4_idx_score_rows", "dsv4_csa_pool_rows"}, "fp32", BufferSemantic::Scratch}},
+    {BufferId::DSV4_IDX_SCORES, {"dsv4_idx_scores", {"dsv4_idx_score_rows", "dsv4_idx_score_blocks"}, "fp32", BufferSemantic::Scratch}},
     {BufferId::DSV4_IDX_SELECTED, {"dsv4_idx_selected", {"seq_len", "dsv4_idx_topk"}, "int32", BufferSemantic::Scratch}},
     {BufferId::DSV4_ATTN, {"dsv4_attn", {"seq_len", "dsv4_q_width"}, "fp32", BufferSemantic::Scratch}},
     {BufferId::DSV4_ATTN_PARTIAL, {"dsv4_attn_partial", {"dsv4_attn_partial_width"}, "fp32", BufferSemantic::Scratch}},
@@ -129,6 +129,7 @@ std::vector<std::pair<std::string, std::size_t>> deepSeekV4Formulas(const DeepSe
         {"dsv4_idx_comp_width", 2ull * g.index_head_dim},
         {"dsv4_idx_topk", g.index_topk},
         {"dsv4_idx_score_rows", static_cast<std::size_t>(deepSeekV4IndexerScoreRows(rows, contextTokens))},
+        {"dsv4_idx_score_blocks", csa_pool},
         {"dsv4_csa_pool_rows", csa_pool},
         {"dsv4_oa_width", product(localGroups, g.o_rank)},
         {"dsv4_experts", g.experts},
@@ -279,7 +280,52 @@ DeepSeekV4MemoryGeometry DeepSeekV4MemoryGeometry::fromConfig(const DeepSeekV4Co
             u(m.outputGroups()), u(m.outputLoraRank()), u(m.window()), u(m.indexerHeads()), u(m.indexerHeadDim()),
             u(m.indexerTopK()), u(m.experts()), u(m.expertsUsed()),
             u(m.countLayers(DeepSeekV4AttentionKind::Compressed)), u(m.countLayers(DeepSeekV4AttentionKind::Heavy)),
-            u(m.ropeDim()), m.visionCapable() ? u(deepseek4::imageBankRows()) : 0u};
+            u(m.ropeDim()), m.visionCapable() ? u(deepseek4::imageBankRows()) : 0u, [&] {
+                std::vector<uint32_t> ratios;
+                for (int layer = 0; layer < m.layers(); ++layer) ratios.push_back(u(m.layer(layer).ratio));
+                return ratios;
+            }()};
+}
+
+DeepSeekV4MemoryGeometry::ServingLayer DeepSeekV4MemoryGeometry::servingLayer(int layer) const
+{
+    ServingLayer at;
+    int section = 0;
+    for (int index = 0;; ++index)
+    {
+        const auto ratio = compress_ratios.at(static_cast<std::size_t>(index));
+        if (index == layer)
+        {
+            if (ratio) at.pool = section;
+            if (ratio == 4) at.indexer = section + 1;
+            return at;
+        }
+        section += ratio == 4 ? 2 : ratio ? 1 : 0;
+        at.region += ratio == 4 ? 5 : ratio ? 3 : 1;
+    }
+}
+
+ModelServingState DeepSeekV4MemoryGeometry::servingState() const
+{
+    if (compress_ratios.size() != layers)
+        throw std::logic_error("DeepSeek-V4 serving state needs the compression ratio of every layer");
+    ModelServingState state;
+    for (const auto ratio : compress_ratios)
+    {
+        const auto tokens = static_cast<int>(ratio);
+        state.regions.push_back(std::size_t{window} * static_cast<std::size_t>(kvFormat().entryWords()));
+        const auto carried = [&](const deepseek4::CompressorGeometry &geometry) {
+            const auto floats = static_cast<std::size_t>(geometry.stateRows()) * geometry.projectionWidth();
+            state.regions.insert(state.regions.end(), 2, floats);
+        };
+        if (!ratio) continue;
+        state.sections.push_back({.row_bytes = static_cast<std::size_t>(kvFormat().entryBytes()), .row_tokens = tokens});
+        carried({tokens, static_cast<int>(head_dim), 1, deepseek4::CompressedStream::Attention, static_cast<int>(rope_dim)});
+        if (ratio != 4) continue;
+        state.sections.push_back({.row_bytes = static_cast<std::size_t>(indexerFormat().entryBytes()), .row_tokens = tokens});
+        carried({tokens, static_cast<int>(index_head_dim), 1, deepseek4::CompressedStream::Indexer, 0});
+    }
+    return state;
 }
 
 namespace
@@ -397,6 +443,14 @@ void applyDeepSeekV4BufferLayout(GraphSchema &schema, DeepSeekV4PromptImageLayou
             throw std::invalid_argument("DeepSeek-V4 buffer layout was applied twice: " + entry.spec.name);
         schema.layer_buffers.push_back(entry.spec);
     }
+}
+
+void applyDeepSeekV4RequestContext(GraphResolverConfig &resolver, const DeepSeekV4MemoryGeometry &g, int rows, int context_tokens)
+{
+    // The indexer scores the keys of the whole context, also those in pages.
+    resolver.custom_formulas.at("dsv4_idx_score_rows") = static_cast<std::size_t>(deepSeekV4IndexerScoreRows(rows, context_tokens));
+    resolver.custom_formulas.at("dsv4_idx_score_blocks") = ceilDivSize(static_cast<std::size_t>(context_tokens), 4);
+    if (g.image_bank_rows) resolver.custom_formulas.at("dsv4_image_map_rows") = static_cast<std::size_t>(context_tokens);
 }
 
 void applyDeepSeekV4BufferGeometry(GraphResolverConfig &resolver, const DeepSeekV4MemoryGeometry &g,

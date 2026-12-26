@@ -1,0 +1,71 @@
+/**
+ * @file PagedBodyRecorder.cpp
+ * @brief The checks of a serving body that do not depend on a backend.
+ */
+#include "kernels/common/PagedBodyRecorder.h"
+
+#include <stdexcept>
+#include <utility>
+
+namespace llaminar2
+{
+std::string validatePagedBodyBinding(const PagedBodyBinding &b)
+{
+    if (b.layers.empty()) return "a serving body needs at least one attention layer";
+    if (!b.decode == !b.piece) return "a serving body is either one token of several requests or one piece of a prompt";
+    if (b.rows <= 0) return "a serving body needs rows";
+    if (b.width <= 0 || b.rows % b.width || (b.piece && b.width != 1)) return "a serving body has the same number of rows for each request";
+    if (b.decode && b.rows > paged_attention::DecodeWork::kMaxRows) return "a serving body has more requests than one step can hold";
+    if (b.decode && b.attends && (!b.summaries.sum || !b.summaries.highest || !b.summaries.total)) return "a decode body needs its summary bank";
+    if (!b.seats) return "a serving body needs the seats of its requests";
+    for (const auto &layer : b.layers)
+    {
+        const auto &s = layer.section;
+        if (!s.pool || !s.table || !s.page_rows || !s.pages_per_request) return "an attention layer has no pages";
+        if (layer.heads.queries <= 0 || layer.heads.keys <= 0 || layer.heads.width <= 0 || layer.heads.per_key <= 0)
+            return "an attention layer has no heads";
+        // The layers share one bank and one control kernel.
+        const auto &first = b.layers.front();
+        if (layer.heads.groups() != first.heads.groups() || layer.heads.queries != first.heads.queries || layer.heads.width != first.heads.width)
+            return "the attention layers of a serving body must have the same heads";
+        if (s.pool != first.section.pool || s.table != first.section.table || s.frame_bytes != first.section.frame_bytes)
+            return "the attention layers of a serving body must share one page pool";
+    }
+    return {};
+}
+
+namespace
+{
+class DeclaredPagedBody final : public IPagedBodyRecorder
+{
+public:
+    DeclaredPagedBody(std::vector<paged_attention::Layer> layers, int rows, bool piece, int width, bool attends, bool predictor)
+    {
+        b_.layers = std::move(layers);
+        b_.rows = rows;
+        b_.width = width;
+        b_.attends = attends;
+        b_.predictor = predictor;
+        if (piece) b_.piece = &piece_; else b_.decode = &decode_;
+        b_.seats = &seat_;
+    }
+    const PagedBodyBinding &binding() const noexcept override { return b_; }
+    std::string append(int, const float *, const float *, void *) override { return "a declared body cannot be recorded"; }
+    std::string attend(int, const float *, float *, void *) override { return "a declared body cannot be recorded"; }
+    bool complete() const noexcept override { return false; }
+
+private:
+    // Only their addresses count: they say which kind of body this is.
+    paged_attention::DecodeWork decode_{};
+    paged_attention::PrefillWork piece_{};
+    std::uint32_t seat_ = 0;
+    PagedBodyBinding b_;
+};
+} // namespace
+
+std::unique_ptr<IPagedBodyRecorder> declarePagedBody(std::vector<paged_attention::Layer> layers, int rows, bool piece, int width, bool attends, bool predictor)
+{
+    if (layers.empty() || rows <= 0) throw std::invalid_argument("a declared body needs attention layers and rows");
+    return std::make_unique<DeclaredPagedBody>(std::move(layers), rows, piece, width, attends, predictor);
+}
+} // namespace llaminar2

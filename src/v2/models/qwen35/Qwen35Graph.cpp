@@ -19,6 +19,7 @@
 #include "execution/compute_stages/stages/GDNSpeculativeWorkspaceContract.h"
 #include "execution/compute_stages/stages/GDNLiveStateWorkspaceContract.h"
 #include "kernels/gdn/GDNPreparedQK.h"
+#include "kernels/common/PagedBodyRecorder.h"
 #include "../../config/GDNHeadAssignment.h"
 #include "Qwen35Schema.h"
 #include "../qwen4exp/Qwen4ExpProjectionWorkspace.h"
@@ -530,7 +531,12 @@ namespace llaminar2
             (!input.draft_token_ids && !input.draft_token_ids_device &&
              missing("draft_token_ids", input.draft_token_ids)) ||
             missing("terminal_hidden", input.terminal_hidden) ||
-            (kv_cache_only && missing("kv_cache", input.kv_cache)) ||
+            // A pooled serving seat is the shifted history's owner instead of a
+            // ring cache; the packed route declares its workspaces before any
+            // seat exists, with no cache owner.
+            (kv_cache_only && !input.pooled_kv && !input.paged_body &&
+             input.graph_submission_intent != ForwardGraphSubmissionIntent::WorkspaceDeclaration &&
+             missing("kv_cache", input.kv_cache)) ||
             missing("mtp.fc", weights.fc) ||
             missing("mtp.pre_fc_norm_hidden", weights.pre_fc_norm_hidden) ||
             missing("mtp.pre_fc_norm_embedding", weights.pre_fc_norm_embedding) ||
@@ -1226,13 +1232,66 @@ namespace llaminar2
         const auto qkv_projection_rows = gdnQKVProjectionRows(gdn_layer->attn_qkv, layer_bindings.attn_qkv,
             layer_idx, seq_len, batch_size, device, sequence_lengths_device);
 
-        // Get GDN state from hybrid KV cache
-        auto *hybrid_cache = dynamic_cast<IHybridKVCache *>(kv_cache);
+        // Live recurrent state has one owner per forward: the serving
+        // recurrent bank beside the paged KV pool, or the hybrid ring cache.
+        // Both lend it through IGDNLiveStateSource, so the stages below are
+        // identical for either owner.
+        IGDNLiveStateSource *const bank =
+            forward_input_construction_ ? forward_input_construction_->gdn_live_state : nullptr;
+        if (bank && kv_cache)
+            throw std::invalid_argument("GDN recurrent state has two owners: a serving bank and a KV cache");
+        IGDNLiveStateSource *hybrid_cache = bank ? bank : dynamic_cast<IHybridKVCache *>(kv_cache);
         LLAMINAR_ASSERT(hybrid_cache != nullptr,
-                        "GDN layers require a hybrid KV cache (IHybridKVCache)");
+                        "GDN layers require recurrent state from a hybrid KV cache or a serving bank");
         auto *gdn_state = hybrid_cache->getGDNState(layer_idx);
         LLAMINAR_ASSERTF(gdn_state != nullptr,
                          "No GDN state found for layer " << layer_idx);
+        // CPU continuous-batching rows: each row advances its own seat's
+        // persistent recurrent/conv state. One row binds that seat's state
+        // directly; several rows bind per-row seat tables for the batched call.
+        HybridGDNLayerState *live_state = gdn_state;
+        const std::vector<float *> *serving_row_recurrence = nullptr;
+        const std::vector<float *> *serving_row_conv = nullptr;
+        // A workspace declaration describes the graph before any seat exists.
+        const std::uint32_t *body_seats = nullptr;
+        bool body_drafts = false; // It is open which rows count.
+        if (bank && device.is_gpu())
+        {
+            // A captured body finds the seats of its rows on the device.
+            const auto *body = forward_input_construction_->paged_body;
+            if (!body || sequence_lengths_device || body->binding().rows != total_tokens)
+                throw std::invalid_argument("A recurrent bank on a GPU serves exact rows of a serving body");
+            body_seats = body->binding().seats;
+            body_drafts = body->binding().decode && body->binding().width > 1;
+        }
+        else if (bank && forward_input_construction_->graph_submission_intent !=
+                ForwardGraphSubmissionIntent::WorkspaceDeclaration)
+        {
+            const auto *seats = forward_input_construction_->gdn_live_seats;
+            if (!seats || seats->size() != static_cast<std::size_t>(batch_size))
+                throw std::invalid_argument("A serving recurrent bank needs one seat per request row");
+            if (batch_size == 1)
+            {
+                live_state = bank->getGDNSequenceState(layer_idx, seats->front());
+                LLAMINAR_ASSERTF(live_state != nullptr, "No GDN state for serving seat " << seats->front());
+            }
+            else
+            {
+                auto &recurrence = serving_row_recurrence_states_[layer_idx];
+                auto &conv = serving_row_conv_states_[layer_idx];
+                recurrence.clear();
+                conv.clear();
+                for (const int seat : *seats)
+                {
+                    auto *seat_state = bank->getGDNSequenceState(layer_idx, seat);
+                    LLAMINAR_ASSERTF(seat_state != nullptr, "No GDN state for serving seat " << seat);
+                    recurrence.push_back(seat_state->recurrence_state.data());
+                    conv.push_back(seat_state->conv_state.data());
+                }
+                serving_row_recurrence = &recurrence;
+                serving_row_conv = &conv;
+            }
+        }
 
         const bool scalar_rocm_qk_pair=device.is_rocm() && batch_size==1 && seq_len==1 &&
             !config_.grouped_mtp_verifier &&
@@ -1296,10 +1355,11 @@ namespace llaminar2
          * capture-address bank alive, so append-only workspace growth retains
          * both allocations and can exhaust an otherwise healthy GPU.
          */
+        // A serving verifier on CPU has as many requests as got the same number of drafts.
         const int verifier_state_capture_rows =
-            verifier_state_capture_supported
-                ? resolveMTPMaxTargetQueryRows(config_.mtp)
-                : 0;
+            !verifier_state_capture_supported ? 0
+            : device.is_cpu() ? batch_size * (resolveMTPMaximumDraftDepth(config_.mtp) + 1)
+                              : resolveMTPMaxTargetQueryRows(config_.mtp);
         const bool force_decode_equivalent_gdn_verifier_prefill =
             config_.usesMTPGroupedDecodeEquivalentRows() &&
             (device.is_cpu() || device.is_cuda() || device.is_rocm()) &&
@@ -1358,7 +1418,9 @@ namespace llaminar2
         // =====================================================================
         // GDN layers don't check HybridQ16 (always use fused when not first layer)
         auto residual_read = addPreAttentionNorm(graph, prefix, buffers, gdn_layer->attn_norm,
-                            total_tokens, layer_idx, device, /*check_hybrid_q16=*/false);
+                            total_tokens, layer_idx, device, /*check_hybrid_q16=*/false, GraphLayerWorkload::MainDecoder,
+                            prefillPublishesQ8(device, total_tokens, batch_size, config_.d_model, buffers.normalized,
+                                gdn_layer->attn_qkv) ? gdn_layer->attn_qkv : nullptr);
         const std::string gdn_attention_norm_ready =
             maybeAddGDNDiagnosticCheckpoint(
                 graph,
@@ -1517,7 +1579,7 @@ namespace llaminar2
         // CPU kernels own live state in the cache vector. GPU kernels own stable
         // device banks and must never adopt a host pointer as live state.
         conv_params.conv_state = device.is_cpu()
-                                     ? gdn_state->conv_state.data()
+                                     ? live_state->conv_state.data()
                                      : nullptr;
         conv_params.seq_len = total_tokens;
         conv_params.request_count = batch_size;
@@ -1535,6 +1597,9 @@ namespace llaminar2
 
         // Use kernel instance from hybrid cache (lifetime tied to cache)
         conv_params.kernel = gdn_state->conv_kernel.get();
+        conv_params.serving_row_states = serving_row_conv;
+        conv_params.serving_seats = body_seats;
+        conv_params.serving_drafts = body_drafts;
 
         conv_params.qk_contract=qk_contract;
         conv_params.input_buffer_id = BufferId::GDN_QKV;
@@ -1577,7 +1642,7 @@ namespace llaminar2
         rec_params.dt_bias = gdn_layer->ssm_dt_bias;
         rec_params.output = buffers.attn_output;
         rec_params.recurrence_state = device.is_cpu()
-                                          ? gdn_state->recurrence_state.data()
+                                          ? live_state->recurrence_state.data()
                                           : nullptr;
         rec_params.seq_len = total_tokens;
         rec_params.request_count = batch_size;
@@ -1614,6 +1679,9 @@ namespace llaminar2
 
         // Use kernel instance from hybrid cache (lifetime tied to cache)
         rec_params.kernel = gdn_state->rec_kernel.get();
+        rec_params.serving_row_states = serving_row_recurrence;
+        rec_params.serving_seats = body_seats;
+        rec_params.serving_drafts = body_drafts;
         rec_params.sequence_state_cache = kv_cache;
 
         graph.addNode(prefix + "gdn_recurrence",
@@ -1726,6 +1794,8 @@ namespace llaminar2
         gnorm_params.input_buffer_id = BufferId::ATTN_OUTPUT;
         gnorm_params.gate_buffer_id = BufferId::GDN_Z;
         gnorm_params.output_buffer_id = BufferId::ATTN_OUTPUT;
+        gnorm_params.publish_q8 = d_v % 32 == 0 &&
+            prefillPublishesQ8(device, total_tokens, batch_size, value_dim, buffers.attn_output, gdn_layer->ssm_out);
 
         // Select one complete program from immutable geometry/operand policy.
         // Grouped/count-owned/floating/other backends retain their original
@@ -1868,7 +1938,9 @@ namespace llaminar2
             Qwen4ExpPredictorResidualBinding::requireFrozenSource(identity.source(),predictor->weights());
             predictor->requireLayerSource(layer);
             predictor->rows().requireCompactCPUQuery();
-            if (!kv_cache || kv_cache->local_n_kv_heads()!=predictor->layout().kvHeads() ||
+            // The serving seat of the predictor's history is one participant with all heads.
+            if (constructsPooledKV() ? predictor->layout().kvHeadStart()!=0 :
+                !kv_cache || kv_cache->local_n_kv_heads()!=predictor->layout().kvHeads() ||
                 kv_cache->kv_head_start()!=predictor->layout().kvHeadStart())
                 throw std::invalid_argument("Dense0 predictor cache must own its exact admitted local KV heads and global origin");
             if (identity.consumer()!=GraphAttentionConsumer::Dense || batch_size!=1 || first_seq_idx!=0 ||
@@ -1877,9 +1949,10 @@ namespace llaminar2
                 throw std::invalid_argument("Dense0 KV-only requires exact original rows/count and cache0/slot0");
         }
         ComputeGraph graph;
-        if (!kv_cache)
+        if (!kv_cache && !constructsPooledKV() && !forward_input_construction_->paged_body &&
+            modelForwardInput().graph_submission_intent != ForwardGraphSubmissionIntent::WorkspaceDeclaration)
         {
-            LOG_ERROR("[Qwen35Graph::buildMTPFAKVCacheAppendGraph] KV-only graph requires a KV cache");
+            LOG_ERROR("[Qwen35Graph::buildMTPFAKVCacheAppendGraph] KV-only graph requires a KV cache or a pooled seat");
             return graph;
         }
 
@@ -2042,7 +2115,9 @@ namespace llaminar2
             Qwen4ExpPredictorResidualBinding::requireFrozenSource(identity.source(), predictor->weights());
             predictor->requireLayerSource(layer);
             predictor->rows().requireCompactCPUQuery();
-            if (!kv_cache || kv_cache->local_n_kv_heads()!=predictor->layout().kvHeads() ||
+            // The serving seat of the predictor's history is one participant with all heads.
+            if (constructsPooledKV() ? predictor->layout().kvHeadStart()!=0 :
+                !kv_cache || kv_cache->local_n_kv_heads()!=predictor->layout().kvHeads() ||
                 kv_cache->kv_head_start()!=predictor->layout().kvHeadStart())
                 throw std::invalid_argument("Dense0 predictor cache must own its exact admitted local KV heads and global origin");
             if (identity.consumer() != GraphAttentionConsumer::Dense || batch_size != 1 ||
@@ -2077,7 +2152,10 @@ namespace llaminar2
             ? std::optional<ResidualBlockRead>{addBranchBlockRead(
                 graph, prefix, buffers, layer_idx, total_tokens, device, ResidualBlock::Attention, predictor)}
             : addPreAttentionNorm(graph, prefix, buffers, layer.attn_norm, total_tokens, layer_idx, device,
-                /*check_hybrid_q16=*/true, identity.source().workload());
+                /*check_hybrid_q16=*/true, identity.source().workload(),
+                layer.wk && layer.wv && identity.source().workload() == GraphLayerWorkload::MainDecoder &&
+                    prefillPublishesQ8(device, total_tokens, batch_size, config_.d_model, buffers.normalized, layer.wq)
+                    ? layer.wq : nullptr);
 
         // =================================================================
         // Stage 2: Q/K/V projections — Q outputs to fa_q_raw (2× width)
@@ -2208,6 +2286,10 @@ namespace llaminar2
         auto [local_n_heads, local_n_kv_heads] = predictor
             ? std::pair{predictor->layout().queryHeads(),predictor->layout().kvHeads()}
             : resolveLocalHeadCounts();
+        // A serving body on a GPU splits, normalizes and rotates in one kernel. Its rows have their positions on the device.
+        const bool one_kernel = forward_input_construction_ && forward_input_construction_->paged_body && device.is_cuda() &&
+            position_ids_device && layer.q_norm && layer.k_norm && has_qkv_proj;
+        if (!one_kernel)
         {
             graph.addNode(prefix + "q_gate_split",
                           ComputeStageFactory::createQGateSplit({
@@ -2231,7 +2313,7 @@ namespace llaminar2
         // =================================================================
         // Stage 2.75: Per-head QK RMSNorm
         // =================================================================
-        bool has_qk_norms = addQKNorms(
+        const bool has_qk_norms = !one_kernel && addQKNorms(
             graph, prefix, buffers, layer,
             local_n_heads, local_n_kv_heads, total_tokens, device,
             prefix + "q_gate_split",
@@ -2239,7 +2321,9 @@ namespace llaminar2
         const attention::AttentionExecutionPolicy attention_policy =
             resolveAttentionExecutionPolicy(device, kv_cache != nullptr);
         std::vector<std::string> cache_source_dependencies;
-        if (has_qk_norms)
+        if (one_kernel)
+            cache_source_dependencies.push_back(prefix + "rope");
+        else if (has_qk_norms)
         {
             cache_source_dependencies.push_back(prefix + "q_norm");
             cache_source_dependencies.push_back(prefix + "k_norm");
@@ -2254,12 +2338,42 @@ namespace llaminar2
         // =================================================================
         // Stage 3: RoPE on Q and K
         // =================================================================
-        std::string rope_node = addRoPE(
-            graph, prefix, buffers,
-            local_n_heads, local_n_kv_heads, total_tokens,
-            position_ids, position_ids_device, device, attention_policy);
+        std::string rope_node;
+        if (one_kernel)
+        {
+            rope_node = prefix + "rope";
+            graph.addNode(rope_node,
+                          ComputeStageFactory::createRoPE({
+                              .device_id = device,
+                              .Q = buffers.Q,
+                              .K = buffers.K,
+                              .n_heads = local_n_heads,
+                              .n_kv_heads = local_n_kv_heads,
+                              .head_dim = config_.head_dim,
+                              .theta_base = config_.rope_theta,
+                              .seq_len = total_tokens,
+                              .partial_rotary_factor = config_.partial_rotary_factor,
+                              .position_ids_device = position_ids_device,
+                              .attention_input = RoPEStage::Params::AttentionInput{
+                                  .merged = fa_q_raw, .gate = fa_gate, .q_gamma = layer.q_norm, .k_gamma = layer.k_norm, .eps = config_.rms_norm_eps,
+                                  .merged_buffer_id = buffers.idFor(BufferId::FA_Q_RAW), .gate_buffer_id = buffers.idFor(BufferId::FA_GATE)},
+                              .skip_k = attention_policy.key_cache.transformsOnRead(),
+                              .q_buffer_id = buffers.idFor(BufferId::Q_PROJ),
+                              .k_buffer_id = buffers.idFor(BufferId::K_PROJ),
+                          }),
+                          device);
+            graph.addDependency(rope_node, prefix + "qkv_proj");
+        }
+        else
+            rope_node = addRoPE(
+                graph, prefix, buffers,
+                local_n_heads, local_n_kv_heads, total_tokens,
+                position_ids, position_ids_device, device, attention_policy);
 
-        if (has_qk_norms)
+        // The one kernel depends on the projection alone, see above.
+        if (one_kernel)
+            LOG_TRACE("[Qwen35Graph] The input of attention is one kernel");
+        else if (has_qk_norms)
         {
             graph.addDependency(rope_node, prefix + "q_norm");
             graph.addDependency(rope_node, prefix + "k_norm");
@@ -2296,13 +2410,16 @@ namespace llaminar2
                               // Retained decode/GDN capacity can exceed this
                               // graph's actual participant-local FA width.
                               .feature_dim = local_n_heads * config_.head_dim,
+                              .publish_q8 = !predictor && identity.source().workload() == GraphLayerWorkload::MainDecoder &&
+                                  prefillPublishesQ8(device, total_tokens, batch_size, local_n_heads * config_.head_dim,
+                                      buffers.attn_output, layer.wo),
                               .input_buffer_id = buffers.idFor(BufferId::ATTN_OUTPUT),
                               .gate_buffer_id = buffers.idFor(BufferId::FA_GATE),
                               .output_buffer_id = buffers.idFor(BufferId::ATTN_OUTPUT),
                           }),
                           device);
             graph.addDependency(prefix + "attn_output_gate", attn_node);
-            graph.addDependency(prefix + "attn_output_gate", prefix + "q_gate_split");
+            graph.addDependency(prefix + "attn_output_gate", one_kernel ? rope_node : prefix + "q_gate_split");
         }
 
         // =================================================================

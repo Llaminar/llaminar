@@ -49,6 +49,7 @@
 #include "qwen4exp/Qwen4ExpWeights.h"
 #include "deepseek4/DeepSeekV4Weights.h"
 #include "nemochonk/NemoChonkWeights.h"
+#include "../execution/serving/ModelServingState.h"
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
@@ -77,6 +78,7 @@ namespace llaminar2
     class NemoChonkConfig;
     class ResolvedImmutableRowTablePlacement;
     class IKVCache;
+    class PooledKVBlockForward;
     class IMPIContext;
     class IGlobalTPContext;
     class ITPContext;
@@ -146,6 +148,12 @@ namespace llaminar2
 
         /// Exact NemoChonk metadata contract. Null for non-NemoChonk models.
         std::shared_ptr<const NemoChonkConfig> nemochonk;
+        /// Serving requests keep their attention state in pages and seats; the arena has no bank for it.
+        bool paged_serving_state = false;
+        /** @return What a serving request keeps, for models that do not keep K and V in a selectable codec. */
+        std::optional<ModelServingState> servingState() const;
+        /** @return What a serving request keeps beside K and V, for models with sparse attention. */
+        std::optional<SparseServingState> sparseServingState() const;
 
         /// Frozen family-level ordinary prefill arithmetic contract of the
         /// DeepSeek-V4 terminal head-mix projection ("hc_head_mixes"). The
@@ -565,10 +573,29 @@ namespace llaminar2
         bool live_mtp_request_batch_condition = false;
 
         /**
+         * @brief Runtime-only: the graph holds one decode row of each of several serving requests.
+         *
+         * Every row projects logits. A request must get the bytes it gets alone,
+         * whatever other requests are in the graph.
+         */
+        bool serving_group_decode = false;
+
+        /**
+         * @brief Runtime-only: the graph is a short piece of one prompt, at most kServingDecodeRows rows.
+         *
+         * It runs on the kernels for several decode rows. Those of a long prompt have fixed costs that a few rows
+         * never earn back, and with these a row has the bytes of a decode. Only its last row projects logits.
+         */
+        bool serving_prompt_piece = false;
+
+        /** @return Whether each row of this serving graph is computed like a decoded one. */
+        bool servingDecodeRows() const noexcept { return serving_group_decode || serving_prompt_piece; }
+
+        /**
          * @brief Whether small-M stages must use grouped serial-row-equivalent math.
          *
-         * Both speculative verifier rows and the live grouped condition forward
-         * publish state that must be byte-identical to serial M=1 decode. This
+         * Speculative verifier rows, the live grouped condition forward and a
+         * grouped serving decode must be byte-identical to serial M=1 decode. This
          * common predicate keeps kernel policy symmetric without conflating
          * their recurrent-state ownership semantics.
          */
@@ -581,9 +608,10 @@ namespace llaminar2
              * that an enabled lease will later capture; the runtime still
              * consults `mtp.enabled` before launching either transaction.
              */
-            return retainsMTPGraphCapacity(mtp) &&
-                   (compute_all_position_logits ||
-                    live_mtp_request_batch_condition);
+            return servingDecodeRows() ||
+                   (retainsMTPGraphCapacity(mtp) &&
+                    (compute_all_position_logits ||
+                     live_mtp_request_batch_condition));
         }
 
         /// Runtime-only verifier optimization: pack selected hidden rows into a
@@ -1099,6 +1127,18 @@ namespace llaminar2
         /// Returns true if this model has GDN (gated delta network) layers
         bool hasGDN() const { return gdn.enabled(); }
 
+        /**
+         * @brief Whether the graph has recurrent (GDN) layers beside its attention layers.
+         *
+         * GDN geometry in the model metadata alone does not make a model
+         * hybrid: a qwen35 model whose layers are all full attention keeps
+         * that geometry and has no recurrent state.
+         */
+        bool hasRecurrentLayers() const
+        {
+            return hasGDN() && std::find(layer_types.begin(), layer_types.end(), "gdn") != layer_types.end();
+        }
+
         /// Returns true if this model uses MoE
         bool isMoE() const { return moe.enabled(); }
 
@@ -1308,6 +1348,18 @@ namespace llaminar2
          * silently publishing every payload into slot zero.
          */
         int first_sequence_index = 0;
+        /**
+         * @brief Pooled serving seat of the MTP-shifted history (CPU), instead of @p kv_cache.
+         *
+         * Set only on the pooled serving route: the predictor's append and
+         * attention then use this seat's prepared transaction for one
+         * request. Excludes @p kv_cache.
+         */
+        PooledKVBlockForward *pooled_kv = nullptr;
+        /** @brief The pages of a GPU serving session, instead of a cache. */
+        IPagedBodyRecorder *paged_body = nullptr;
+        /** @brief The seats of several requests, one row each, instead of @p pooled_kv. */
+        const std::vector<PooledKVBlockForward *> *pooled_kv_group = nullptr;
         /**
          * @brief Exact producer stream for one-time sidecar device-state publication.
          *

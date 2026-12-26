@@ -15,10 +15,12 @@
 #include "../../execution/compute_stages/ComputeStageFactory.h"
 #include "../../execution/compute_stages/stages/FusedResidualNormStage.h"
 #include "../../execution/compute_stages/stages/QKNormStage.h"
+#include "../../execution/compute_stages/stages/PooledKVBlockForward.h"
 #include "../../execution/local_execution/graph/GraphBuildUtils.h"
 #include "../../execution/moe/MoEIntermediateShardStaticGraphAdmission.h"
 #include "../../execution/moe/MoERoutedExpertPlacementPlan.h"
 #include "../../kernels/IHybridKVCache.h"
+#include "../../kernels/common/PagedBodyRecorder.h"
 #include "../../memory/BufferId.h"
 #include "../../utils/Logger.h"
 
@@ -27,6 +29,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <span>
 
 namespace llaminar2
 {
@@ -761,7 +764,8 @@ namespace llaminar2
         int layer_idx,
         DeviceId device,
         bool check_hybrid_q16,
-        GraphLayerWorkload workload)
+        GraphLayerWorkload workload,
+        const TensorBase *q8_reader)
     {
         if (workload != GraphLayerWorkload::MainDecoder && workload != GraphLayerWorkload::MTPDepth)
             throw std::invalid_argument("Pre-attention norm requires an explicit main or MTP workload");
@@ -793,6 +797,7 @@ namespace llaminar2
             fused_params.gamma = norm_gamma;
             fused_params.norm_output = buffers.normalized;
             fused_params.eps = config_.rms_norm_eps;
+            fused_params.publish_q8 = q8_reader != nullptr;
             fused_params.seq_len = total_tokens;
             fused_params.hidden_dim = config_.d_model;
             fused_params.input_buffer_id = buffers.idFor(BufferId::ATTN_PROJ);
@@ -895,13 +900,16 @@ namespace llaminar2
          * explicit device conversion path because rotating before
          * quantization changes that representation's established arithmetic.
          */
+        // Pages have one rule for each codec, whatever the ring of the same precision does.
+        const auto *body = forward_input_construction_ ? forward_input_construction_->paged_body : nullptr;
         const bool native_floating_cache =
             config_.kv_cache_precision == KVCachePrecision::AUTO ||
             config_.kv_cache_precision == KVCachePrecision::FP16 ||
             config_.kv_cache_precision == KVCachePrecision::FP32;
-        const bool device_transforms_cached_keys =
-            cache_backed && device.is_gpu() && config_.rope_on_read &&
-            !native_floating_cache;
+        const bool device_transforms_cached_keys = body
+            ? paged_attention::isAnchored(body->binding().layers.front().codec)
+            : cache_backed && device.is_gpu() && config_.rope_on_read &&
+                  !native_floating_cache;
         return {
             .prefill_parallel_axis =
                 attention::AttentionPrefillParallelAxis::GeometrySelected,
@@ -1052,12 +1060,64 @@ namespace llaminar2
         int first_seq_idx,
         const Qwen4ExpPredictorProjectionLayout *predictor_layout)
     {
-        if (predictor_layout && (!kv_cache || kv_cache->local_n_kv_heads()!=predictor_layout->kvHeads() ||
-            kv_cache->kv_head_start()!=predictor_layout->kvHeadStart() || device!=predictor_layout->device()))
+        if (predictor_layout && (device!=predictor_layout->device() || (constructsPooledKV() ?
+            predictor_layout->kvHeadStart()!=0 || predictor_layout->kvHeads()!=config_.n_kv_heads :
+            !kv_cache || kv_cache->local_n_kv_heads()!=predictor_layout->kvHeads() ||
+            kv_cache->kv_head_start()!=predictor_layout->kvHeadStart())))
             throw std::invalid_argument("Predictor append must preserve its authenticated native cache projection/head/device layout");
         int total_tokens = batch_size * seq_len;
         const int kv_stage_layer = kvCacheLayerForGraphStage(
             kv_cache, layer_idx, config_.pp_layer_offset, layer_idx_is_cache_local);
+
+        if (auto *body = forward_input_construction_ ? forward_input_construction_->paged_body : nullptr)
+        {
+            requirePagedBody(*body, kv_cache, seq_len, batch_size, request_sequence_lengths_device, device);
+            graph.addNode(prefix + "kv_append", ComputeStageFactory::createPagedBodyAppend({
+                .device_id = device, .body = body, .layer = pooledKVLayer(kv_stage_layer), .K = buffers.K, .V = buffers.V,
+                .k_buffer_id = buffers.idFor(BufferId::K_PROJ), .v_buffer_id = buffers.idFor(BufferId::V_PROJ)}), device);
+            graph.addDependency(prefix + "kv_append", rope_dependency);
+            for (const auto &source : cache_source_dependencies) graph.addDependency(prefix + "kv_append", source);
+            return prefix + "kv_append";
+        }
+        auto *pooled = forward_input_construction_
+            ? forward_input_construction_->pooled_kv : nullptr;
+        const auto *pooled_group = forward_input_construction_
+            ? forward_input_construction_->pooled_kv_group : nullptr;
+        if (pooled || pooled_group)
+        {
+            if (!device.is_cpu() || kv_cache || (pooled && pooled_group) ||
+                (pooled && batch_size != 1) ||
+                (pooled_group && (pooled_group->empty() ||
+                    pooled_group->size() != static_cast<std::size_t>(batch_size))))
+                throw std::invalid_argument("Packed KV requires one CPU seat per live request, without a ring cache");
+
+            const std::span<PooledKVBlockForward *const> members = pooled
+                ? std::span<PooledKVBlockForward *const>(&pooled, 1)
+                : std::span<PooledKVBlockForward *const>(*pooled_group);
+            if (!members.front()) throw std::invalid_argument("Packed KV forward has no owner");
+            std::string dependency = rope_dependency;
+            for (std::size_t row = 0; row < members.size(); ++row)
+            {
+                auto *member = members[row];
+                if (!member || member->pool() != members.front()->pool() || member->table() != members.front()->table())
+                    throw std::invalid_argument("Packed KV forward members must share one native authority");
+                const auto node = pooled ? prefix + "kv_append" : prefix + "kv_append_r" + std::to_string(row);
+                graph.addNode(node, ComputeStageFactory::createPooledKVAppend({
+                    .device_id = device, .K = buffers.K, .V = buffers.V, .forward = member,
+                    .layer_idx = pooledKVLayerFor(*member, kv_stage_layer), .live_rows = seq_len,
+                    .row_offset = static_cast<int>(row) * seq_len, .kv_rotation = config_.kv_rotation,
+                    .turboquant_ctx = config_.turboquant_ctx,
+                    // A KV-only predictor graph has no attention reader of the layer; sparse
+                    // attention reads the rows of the completed one.
+                    .completes_layer = mtp_kv_cache_only_graph_active_ ||
+                        (config_.flash_next && member->role() == PagedKVPageRole::Main),
+                }), device);
+                // The consumer executes once after every member wrote the named layer.
+                graph.addDependency(node, dependency);
+                dependency = node;
+            }
+            return dependency;
+        }
 
         if (kv_cache)
         {
@@ -1217,6 +1277,48 @@ namespace llaminar2
         return rope_dependency;
     }
 
+    int QwenGraphBase::pooledKVLayerFor(const PooledKVBlockForward &member, int stage_layer) const
+    {
+        const int layer = member.role() == PagedKVPageRole::Shifted ? stage_layer : pooledKVLayer(stage_layer);
+        const auto section = member.kvSection(layer).index;
+        if (layer < 0 || section >= member.pageLayout().sections.size())
+            throw std::invalid_argument("Pooled " + std::string(toString(member.role())) + " history has no layer " +
+                                        std::to_string(layer));
+        return static_cast<int>(section);
+    }
+
+    void QwenGraphBase::requirePagedBody(const IPagedBodyRecorder &body, const IKVCache *kv_cache, int seq_len, int batch_size,
+        const int32_t *sequence_lengths_device, DeviceId device) const
+    {
+        const auto &b = body.binding();
+        if (!device.is_gpu() || kv_cache || forward_input_construction_->pooled_kv || forward_input_construction_->pooled_kv_group)
+            throw std::invalid_argument("A serving body on a GPU has the page pool as the only owner of its KV");
+        if (sequence_lengths_device || b.rows != seq_len * batch_size || (b.decode ? seq_len != b.width : batch_size != 1))
+            throw std::invalid_argument("A serving body has exact rows: the same number of each request, or some of one request");
+    }
+
+    bool QwenGraphBase::constructsPooledKV() const noexcept
+    {
+        return forward_input_construction_ &&
+               (forward_input_construction_->pooled_kv || forward_input_construction_->pooled_kv_group);
+    }
+
+    int QwenGraphBase::pooledKVLayer(int stage_layer) const
+    {
+        // A predictor body names only its own layers, counted from zero.
+        if (const auto *body = forward_input_construction_ ? forward_input_construction_->paged_body : nullptr; body && body->binding().predictor)
+            return stage_layer;
+        if (config_.layer_types.empty())
+            return stage_layer;
+        // The map names the layers of the whole model; a pipeline stage counts from its first one.
+        const auto first = config_.layer_types.begin() + config_.pp_layer_offset;
+        if (stage_layer < 0 || stage_layer >= config_.layer_types.end() - first || first[stage_layer] != "full_attention")
+            throw std::invalid_argument("Pooled KV names layer " + std::to_string(stage_layer) +
+                                        ", which is not a full-attention layer of this graph");
+        // Same ordering as HybridLayerMap::toKVIndex: attention layers in model order.
+        return static_cast<int>(std::count(first, first + stage_layer, "full_attention"));
+    }
+
     std::optional<std::string> QwenGraphBase::addModelAttentionConsumer(
         ComputeGraph &graph, const AttentionConsumerBinding &binding)
     {
@@ -1321,6 +1423,16 @@ namespace llaminar2
             return *terminal;
         if (identity.consumer() == GraphAttentionConsumer::Selected)
             throw std::logic_error("Flash Next full-attention layer requires a native selected-index graph consumer");
+
+        if (auto *body = forward_input_construction_ ? forward_input_construction_->paged_body : nullptr)
+        {
+            // The pages are the only source, for the first row of a request as for any other.
+            graph.addNode(prefix + "attention", ComputeStageFactory::createPagedBodyAttention({
+                .device_id = device, .body = body, .layer = pooledKVLayer(kv_stage_layer), .Q = buffers.Q, .output = buffers.attn_output,
+                .q_buffer_id = buffers.idFor(BufferId::Q_PROJ), .output_buffer_id = buffers.idFor(BufferId::ATTN_OUTPUT)}), device);
+            graph.addDependency(prefix + "attention", kv_append_dependency);
+            return prefix + "attention";
+        }
 
         // --- Determine K/V source for attention ---
         ITensor *K_for_attn = buffers.K;
@@ -1461,7 +1573,19 @@ namespace llaminar2
              * null here. Explicit-mask kernel and stage callers retain their
              * separate API contract.
              */
-            attn_params.kv_cache = kv_cache;
+            auto *pooled = forward_input_construction_ ? forward_input_construction_->pooled_kv : nullptr;
+            const auto *pooled_group = forward_input_construction_ ? forward_input_construction_->pooled_kv_group : nullptr;
+            if (pooled || pooled_group)
+            {
+                attn_params.pooled_forwards = pooled ? std::vector<PooledKVBlockForward *>{pooled} : *pooled_group;
+                attn_params.pooled_layer = pooledKVLayerFor(*attn_params.pooled_forwards.front(), kv_stage_layer);
+                // Staged layer data is the only attention source, including
+                // the first prompt chunk; never read transient K/V projections.
+                attn_params.K = nullptr;
+                attn_params.V = nullptr;
+            }
+            else
+                attn_params.kv_cache = kv_cache;
             attn_params.layer_idx = kv_stage_layer;
             attn_params.active_query_rows_device =
                 device.is_gpu() && batch_size == 1
@@ -1498,6 +1622,8 @@ namespace llaminar2
                 if (phase_split_handoff)
                     graph.addDependency(prefix + "attention", rope_dependency);
             }
+            else if (pooled || pooled_group)
+                graph.addDependency(prefix + "attention", kv_append_dependency);
             else
                 graph.addDependency(prefix + "attention", rope_dependency);
         }

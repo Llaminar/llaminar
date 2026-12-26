@@ -193,7 +193,6 @@ namespace llaminar2::test
             plan.has_embedding = rank != tail;
             OrchestrationConfig config;
             config.prefix_cache.enabled = false;
-            config.prefix_cache.storage_mode = PrefixCacheStorageMode::Disabled;
             config.mtp.graph_capacity_draft_tokens = 0;
             plan.runtime.prefix_cache = config.prefix_cache;
             plan.runtime.mtp = config.mtp;

@@ -139,7 +139,7 @@ namespace llaminar2
      * The field names stay; every CUDA DeepSeek-V4 family resolves new value
      * bytes (no grandfathering), so every legacy key misses once. CPU
      * DeepSeek-V4 and other architectures never call this function and keep
-     * byte-identical material. `prefix-cache-v19` is unchanged.
+     * byte-identical material. The global version tag does not depend on it.
      */
     void appendDeepSeekV4PrefillArithmeticFingerprintFields(
         std::vector<PrefixFingerprintField> &fields,

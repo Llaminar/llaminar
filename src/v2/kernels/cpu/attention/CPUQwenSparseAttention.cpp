@@ -10,6 +10,7 @@
  * CPUQwenSparseExecution seals original bindings and executes native fragments;
  * no selected cache head or weighted-value row is decoded into a FP32 mirror.
  */
+#include "CPUQwenSparsePages.h"
 #include "kernels/qwen4exp/QwenSparseQueryRowWork.h"
 #include "../../qwen4exp/QwenSparseReplay.h"
 #include "kernels/qwen4exp/QwenSparseAttention.h"
@@ -125,6 +126,7 @@ void preparePool(const std::array<const float*,4>&raw,const float*weight,int pos
  * @param query Original produced four-head query row, exactly4*128 coordinates.
  * @param pools Original persistent128-coordinate pool rows; never a decoded mirror.
  * @param scores Exclusive original output row for the declared complete pools.
+ * @param first First pool of the scored range.
  * @param blocks Original visible complete-pool count, strictly greater than512.
  * @param isa Original execution-admitted native arithmetic program.
  * @details One call covers every block/head in this score phase, not a complete
@@ -149,10 +151,24 @@ void preparePool(const std::array<const float*,4>&raw,const float*weight,int pos
     return score * 0.08838834764831844055f;
 }
 
-[[gnu::noinline]] void scorePools(const float*query,const float*pools,float*scores,int blocks,ISALevel isa)noexcept
+/** @brief The prepared pools of a request, in its bank or in its serving pages. */
+struct PreparedPools
+{
+    float *bank = nullptr;
+    const CPUPagedRows *pages = nullptr;
+    /** @return The 128 coordinates of a pool. */
+    [[gnu::always_inline]] const float *operator()(int block) const noexcept
+    {
+        return pages ? reinterpret_cast<const float *>((*pages)(block)) : bank + std::size_t(block) * 128;
+    }
+    /** @return Memory of a pool that this step completes. */
+    float *fresh(int block) const noexcept { return const_cast<float *>((*this)(block)); }
+};
+
+[[gnu::noinline]] void scorePools(const float*query,const PreparedPools&pools,float*scores,int first,int blocks,ISALevel isa)noexcept
 {
     for(int block=0;block<blocks;++block)
-        scores[block]=scoreSinglePool(query,pools+std::size_t(block)*128,isa);
+        scores[block]=scoreSinglePool(query,pools(first+block),isa);
 }
 
 /**
@@ -163,7 +179,7 @@ void preparePool(const std::array<const float*,4>&raw,const float*weight,int pos
  * exposing full multi-core parallelism for grouped MTP decode (`M = 2..16`) and prefill.
  */
 [[gnu::noinline]] void scorePoolsMultiRowSlice(
-    const QwenSparseIndexer &p, int prefix_tokens,
+    const QwenSparseIndexer &p, const PreparedPools &pools, int prefix_tokens,
     int r0, int r1, int b0, int b1, ISALevel isa) noexcept
 {
     const std::size_t block_cap = static_cast<std::size_t>(p.block_capacity);
@@ -177,11 +193,11 @@ void preparePool(const std::array<const float*,4>&raw,const float*weight,int pos
     {
         for (int bi = 0; bi < n_blocks; ++bi)
         {
-            const float *pool = p.pooled_keys + static_cast<std::size_t>(b0 + bi) * 128u;
+            const float *pool = pools(b0 + bi);
 #if defined(__AVX512F__) || defined(__AVX2__)
             if (bi + 2 < n_blocks)
             {
-                const char *pf = reinterpret_cast<const char *>(pool + 256);
+                const char *pf = reinterpret_cast<const char *>(pools(b0 + bi + 2));
                 _mm_prefetch(pf, _MM_HINT_T0);
                 _mm_prefetch(pf + 128, _MM_HINT_T0);
                 _mm_prefetch(pf + 256, _MM_HINT_T0);
@@ -206,11 +222,11 @@ void preparePool(const std::array<const float*,4>&raw,const float*weight,int pos
 
     for (int block = b0; block < b1; ++block)
     {
-        const float *pool = p.pooled_keys + static_cast<std::size_t>(block) * 128u;
+        const float *pool = pools(block);
 #if defined(__AVX512F__) || defined(__AVX2__)
         if (block + 2 < b1)
         {
-            const char *pf = reinterpret_cast<const char *>(pool + 256);
+            const char *pf = reinterpret_cast<const char *>(pools(block + 2));
             _mm_prefetch(pf, _MM_HINT_T0);
             _mm_prefetch(pf + 128, _MM_HINT_T0);
             _mm_prefetch(pf + 256, _MM_HINT_T0);
@@ -411,16 +427,21 @@ void mergePoolShardsParallelInTeam(
     }
 }
 
-void cpuQwenSparseIndexerImpl(const QwenSparseIndexer &p, PoolTopShard *shards, int max_shards)
+void cpuQwenSparseIndexerImpl(const QwenSparseIndexer &p, PoolTopShard *shards, int max_shards,
+                              const CPUPagedRows *pages = nullptr)
 {
+    const PreparedPools pools{p.pooled_keys, pages};
     validateReplayRoot(p.replay);
-    validateQwenSparseIndexer(p);
+    validateQwenSparseIndexer(p, pages != nullptr);
     const auto isa = nativeISA();
     validateReplay(*p.replay, p.row_capacity, p.token_capacity);
     validateQueryProgramReplay(p);
     if(p.transaction_prior && p.transaction_prior->row_capacity!=p.row_capacity)
         throw std::invalid_argument("QSA indexer transaction prior row geometry changed");
     const auto replay = *p.replay;
+    if (pages && (pages->rowBytes() != 128 * sizeof(float) || pages->firstFresh() != replay.prefix_tokens / 4 ||
+                  pages->rows() != (replay.prefix_tokens + replay.live_rows) / 4))
+        throw std::invalid_argument("CPU Qwen sparse indexer: the pages do not hold the pools of this step");
     if (p.rotary_source==QwenSparseRotarySource::TablePlanes &&
         static_cast<std::int64_t>(replay.position_origin) + replay.prefix_tokens + replay.live_rows > p.position_capacity)
         throw std::invalid_argument("CPU Qwen sparse indexer: RoPE position capacity exceeded");
@@ -452,7 +473,7 @@ void cpuQwenSparseIndexerImpl(const QwenSparseIndexer &p, PoolTopShard *shards, 
                     rawKey(p, block * 4), rawKey(p, block * 4 + 1),
                     rawKey(p, block * 4 + 2), rawKey(p, block * 4 + 3)};
                 preparePool(raw, p.key_norm, replay.position_origin + block * 4, p,
-                            p.pooled_keys + std::size_t(block) * 128);
+                            pools.fresh(block));
             }
             for (int row_head = queryHeads.first; row_head < queryHeads.end; ++row_head)
             {
@@ -493,7 +514,7 @@ void cpuQwenSparseIndexerImpl(const QwenSparseIndexer &p, PoolTopShard *shards, 
                         rawKey(p, block * 4), rawKey(p, block * 4 + 1),
                         rawKey(p, block * 4 + 2), rawKey(p, block * 4 + 3)};
                     preparePool(raw, p.key_norm, replay.position_origin + block * 4, p,
-                                p.pooled_keys + std::size_t(block) * 128);
+                                pools.fresh(block));
                 }
                 else
                 {
@@ -516,9 +537,7 @@ void cpuQwenSparseIndexerImpl(const QwenSparseIndexer &p, PoolTopShard *shards, 
                 const int b1 = std::min(blocks, (((tid + 1) * lines) / active_workers) * 16);
                 if (b0 < b1)
                 {
-                    scorePools(p.prepared_query,
-                               p.pooled_keys + std::size_t(b0) * 128,
-                               p.scores + b0, b1 - b0, isa);
+                    scorePools(p.prepared_query, pools, p.scores + b0, b0, b1 - b0, isa);
                     if (use_parallel_heap)
                         selectPoolShard(p.scores, b0, b1, shards[tid]);
                 }
@@ -579,7 +598,7 @@ void cpuQwenSparseIndexerImpl(const QwenSparseIndexer &p, PoolTopShard *shards, 
                     rawKey(p, block * 4), rawKey(p, block * 4 + 1),
                     rawKey(p, block * 4 + 2), rawKey(p, block * 4 + 3)};
                 preparePool(raw, p.key_norm, replay.position_origin + block * 4, p,
-                            p.pooled_keys + std::size_t(block) * 128);
+                            pools.fresh(block));
             }
             else
             {
@@ -607,7 +626,7 @@ void cpuQwenSparseIndexerImpl(const QwenSparseIndexer &p, PoolTopShard *shards, 
                 const int r1 = std::min(replay.live_rows, r0 + kRowTile);
                 const int b0 = bc * b_chunk;
                 const int b1 = std::min(max_rank_blocks, b0 + b_chunk);
-                scorePoolsMultiRowSlice(p, replay.prefix_tokens, r0, r1, b0, b1, isa);
+                scorePoolsMultiRowSlice(p, pools, replay.prefix_tokens, r0, r1, b0, b1, isa);
             }
             ::llaminar2::cpu::retainedTeamBarrier();
         }
@@ -642,6 +661,12 @@ void cpuQwenSparseIndexer(const QwenSparseIndexer &p)
     {
         cpuQwenSparseIndexerImpl(p, nullptr, 0);
     }
+}
+
+void cpuQwenSparseIndexer(const QwenSparseIndexer &p, const CPUPagedRows &pools)
+{
+    alignas(64) std::array<PoolTopShard, kMaxPoolTopShards> stack_shards{};
+    cpuQwenSparseIndexerImpl(p, stack_shards.data(), kMaxPoolTopShards, &pools);
 }
 
 /** @brief Select original CPU score frontiers without changing their arithmetic.
@@ -857,9 +882,14 @@ void cpuQwenSparseAttentionWithInvocation(const cpu_sparse::Invocation &invocati
     // The empty loop still participates in the retained team's completion edge.
     OMP_WORKSHARE_REGION(attention);
 }
-void cpuQwenSparseAttentionImpl(const QwenSparseAttention &p, float *cooperative_logits, int max_fused_groups)
+/** @brief Groups of query heads that one cooperative pass can fuse, and the floats it needs for their logits and weights. */
+constexpr int kMaxFusedGroups = 4;
+constexpr std::size_t kFusedGroupLogits = 2 * kMaxFusedGroups * 12 * ((static_cast<std::size_t>(QwenSparseSelected) + 15u) & ~std::size_t{15u});
+
+void cpuQwenSparseAttentionImpl(const QwenSparseAttention &p, float *cooperative_logits, int max_fused_groups,
+                                const CPUPagedRows *keys = nullptr, const CPUPagedRows *values = nullptr)
 {
-    const auto invocation = cpu_sparse::Invocation::bind(p);
+    const auto invocation = cpu_sparse::Invocation::bind(p, keys, values);
     cpuQwenSparseAttentionWithInvocation(invocation, cooperative_logits, max_fused_groups);
 }
 } // namespace
@@ -876,6 +906,12 @@ void cpuQwenSparseAttention(const QwenSparseAttention &p)
     {
         cpuQwenSparseAttentionImpl(p, nullptr, 1);
     }
+}
+
+void cpuQwenSparseAttention(const QwenSparseAttention &p, const CPUPagedRows &keys, const CPUPagedRows &values)
+{
+    alignas(64) std::array<float, kFusedGroupLogits> stack_logits;
+    cpuQwenSparseAttentionImpl(p, stack_logits.data(), kMaxFusedGroups, &keys, &values);
 }
 
 /** @brief Publish the exact original replay/raw-tail snapshot under one retained-team owner.
@@ -968,10 +1004,10 @@ public:
             OMP_SINGLE([&]() {
                 team_invocation_.emplace(cpu_sparse::Invocation::bind(p));
             });
-            cpuQwenSparseAttentionWithInvocation(*team_invocation_, cooperative_logits_.data(), 4);
+            cpuQwenSparseAttentionWithInvocation(*team_invocation_, cooperative_logits_.data(), kMaxFusedGroups);
             return;
         }
-        cpuQwenSparseAttentionImpl(p, cooperative_logits_.data(), 4);
+        cpuQwenSparseAttentionImpl(p, cooperative_logits_.data(), kMaxFusedGroups);
     }
     /** @copydoc IQwenSparseAttentionKernels::prepareReplay */
     void prepareReplay(const QwenSparsePrepareReplay &p,void *) const override { cpuQwenSparsePrepareReplay(p); }
@@ -985,8 +1021,7 @@ public:
         cpuQwenStateTransfer(qwenSparseCandidateTransfer(p));
     }
 private:
-    static constexpr std::size_t kPaddedSelected = (static_cast<std::size_t>(QwenSparseSelected) + 15u) & ~std::size_t{15u};
-    alignas(64) mutable std::array<float, 2 * 4 * 12 * kPaddedSelected> cooperative_logits_{};
+    alignas(64) mutable std::array<float, kFusedGroupLogits> cooperative_logits_{};
     alignas(64) mutable std::array<PoolTopShard, kMaxPoolTopShards> pool_shards_{};
     mutable std::optional<cpu_sparse::Invocation> team_invocation_{};
 };

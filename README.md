@@ -44,7 +44,7 @@ Llaminar is focused on and certified for the following flagship GGUF model famil
 * **Qwen 3.8 Flash Next (QFN, MoE)** — persistent cooperative prefill and decode megakernels, NativeQuantised support across the full quant spectrum (`UD-IQ1_M` through `Q8_0`), Q8_1 Hadamard KV cache, shared MTP speculative decoding (`--mtp-model`), and multi-GPU TP / ExpertOverlay placement (`4×MI50`, `4×MI50 + 2×CPU`, `8×MI50 PP 4+4`, `2×RTX 3090`, `2×RTX 3090 + 2×CPU`).
 * **NemoChonk Nano 95B-A7B (Mistral 5 MoE)** — persistent cooperative prefill and decode megakernels across ROCm, CUDA, and CPU, Gated Delta Product + NoPE sparse MQA/DSA hybrid attention, wide-residual latent-shortcut MoE, built-in `blk.40` dynamic MTP speculative decoding, 64K linear scaling, and PyTorch/HF KLD + 10-stage OpenCode certification on `4×MI50` and `2×RTX 3090`.
 * **Qwen 3.8 27B (Dense)** — persistent megakernels, dynamic MTP speculative decoding, vocabulary-sharded LM head, and single-GPU, TP, PP, and mixed-vendor CUDA + ROCm serving.
-* **DeepSeek-V4-Flash and Flash-Vision-Exp (MoE)** — CPU and CUDA, single request, image prompts, authored dense TP and speculative decoding on one CPU participant. ROCm is experimental: text on one GPU that holds the whole `UD-Q8_K_XL` model, no other quant. See `docs/v2/projects/2026-12/DEEPSEEK_V4.md` for supported placements.
+* **DeepSeek-V4-Flash and Flash-Vision-Exp (MoE)** — CPU and CUDA, concurrent requests on one CPU participant and a single request elsewhere, image prompts, authored dense TP and speculative decoding for a single request on one CPU participant. ROCm is experimental: text on one GPU that holds the whole `UD-Q8_K_XL` model, no other quant. See `docs/v2/projects/2026-12/DEEPSEEK_V4.md` for supported placements.
 
 Earlier GGUF families (Qwen 3.5 / 3.6 dense and MoE, Qwen 3 dense, and Qwen 2.5 dense) remain supported for backward compatibility.
 
@@ -441,6 +441,137 @@ For OpenAI-compatible apps, set the base URL to `http://127.0.0.1:8080/v1`.
 You can query `http://127.0.0.1:8080/v1/models` to find the loaded model's name.
 Stop the server with Ctrl+C, or run `docker stop llaminar` from another terminal
 before trying another example on the same devices.
+
+### Serve several requests at once
+
+By default the server runs one request at a time. `--parallel N` runs N
+requests at the same time with continuous batching. Up to 32 more requests
+wait in arrival order (or are still being delivered); beyond that the server
+answers HTTP 503. N is exact: if the system cannot run N requests at once,
+startup fails instead of serializing. A server on one CPU, and one whose model is
+split among CPU ranks by tensor parallelism, pipeline stages or both, uses
+continuous batching even at `--parallel 1`. So does a server on one CUDA GPU that holds
+the whole model, for Qwen3.5-MoE with or without MTP. Every other runner, including ROCm and
+several GPUs, runs its requests one after another and rejects larger values. `/stats`
+names the mode of the server. Dense Qwen2, Qwen3 and Qwen3.5 models do not start on one
+CUDA GPU at present: their graphs have more kernels per layer than the engine allows, and
+startup says so.
+
+On a single CPU participant the server keeps the KV cache of all requests in one
+shared paged pool instead of a separate cache per request. This choice follows
+from the topology and model alone, and holds for every supported model family,
+with MTP and with image prompts. A cached prefix with an image is reused only for
+the same image, and an image must fit in one prompt chunk
+(`--prefill-max-bucket-size`). With MTP the pool also holds the predictor's
+history of every request; both are cached, shared and moved together.
+
+On one CUDA GPU the pool lies in GPU memory, and requests are planned, computed and sampled
+on the device. New requests join, and tokens are delivered, after every window of 8 steps.
+Cached prefixes stay in GPU memory until running requests need it. With
+`--prefix-cache-storage ram` or `tiered` every finished prompt also goes to RAM, and with
+`tiered` from there to disk, where a restarted server finds it. When GPU memory is short,
+the youngest request moves to RAM and returns later. `disk` without RAM is refused there.
+For a hybrid model a prefix is reused where its recurrent state was saved: at the end of an
+earlier prompt, at its last full page, or at 4096 tokens and their doublings. Such a state
+is large (63 MB for Qwen3.5-35B-A3B), and a quarter of the RAM budget holds them, so a
+larger `--prefix-cache-ram-budget-mb` keeps more prompts reusable.
+With MTP a request drafts at most 3 tokens before each step there. `--mtp-depth-policy` chooses
+how many for each request by itself, and the smallest depth is 1. A request with DRY drafts none.
+MTP helps most with one or two clients. With many clients at once `--no-mtp` can give more tokens per second:
+Qwen3.6-35B-A3B on an RTX 3090 had 347 with MTP and 426 without it for 8 clients, and 265 and 172 for one.
+`--prefix-cache-block-size` must be a multiple of 16 there. Image prompts are refused, and a request can have 16 stop tokens and 32 DRY
+sequence breakers.
+
+With several CPU ranks every rank has such a pool for its part of the attention
+heads or for the layers of its pipeline stage, and a subdirectory of its own on
+disk. The budgets below are per rank, and all ranks use the smallest pool that any
+of them can hold. A step passes through all pipeline stages before the next one
+starts, so stages share out the memory of a model and do not add speed. Pipeline
+stages need a prefix cache without disk storage, one stage per rank, an attention
+layer in each stage, and `--no-mtp` for a model with MTP. Models with routed
+experts, DeepSeek-V4, NemoChonk and `qwen4exp` do not run over ranks this way yet.
+In all these cases requests run one after another. No server of several ranks takes
+image prompts.
+
+The prefix-cache flags size the pool:
+
+| Flag | Meaning |
+|---|---|
+| `--prefix-cache-ram-budget-mb` | Upper limit for all KV in RAM, running requests and cached prefixes alike. On CPU this covers the pool, retained terminal rows and, for a hybrid model, its recurrent checkpoints (at most a quarter of the budget). Without the flag the pool starts at 4096 MB, grows to hold one full-context request, shrinks to what the machine admits, and startup reports the size it chose. A value you set is exact: one the machine cannot admit, or one too small for a full-context request, is refused. |
+| `--prefix-cache-disk-budget-mb`, `--prefix-cache-disk-dir` | Upper limit and directory of the disk tier (default 32768). Each model, codec and page geometry gets its own subdirectory. |
+| `--prefix-cache-storage` | Which tiers keep cached prefixes (table below) |
+| `--prefix-cache-terminal-state on\|off` | On (default) retains one unsampled FP32 vocabulary row per pooled prefix record, and with MTP the hidden state of the last token. An exact hit samples with the new request’s settings without running prefill. Off leaves the final prompt token to compute. |
+| `--no-prefix-cache` | Turns prefix reuse off; every request starts fresh |
+
+| `--prefix-cache-storage` | Discrete GPU | Unified memory | CPU |
+|---|---|---|---|
+| `device` | GPU | GPU | RAM |
+| `ram` | GPU + RAM | GPU | RAM |
+| `disk` | GPU + disk | GPU + disk | RAM + disk |
+| `tiered` (default) | GPU + RAM + disk | GPU + disk | RAM + disk |
+
+The table describes the shared pool. Runs that do not use it yet keep the
+previous prefix cache: `ram` and `tiered` behave as before, `device` leaves
+the cache off, and `disk` is refused. To disable prefix caching, use
+`--no-prefix-cache`; `disabled` is not a storage mode. The shared CPU pool keeps
+the encoding of `--kv-cache-precision` in RAM and on disk; nothing is converted
+when a prefix moves. Choose `ram` to keep all retained prefixes in memory.
+
+A page covers `--prefix-cache-block-size` tokens. DeepSeek-V4 stores one row for up
+to 128 tokens, so its pages cover the next multiple of 128. DeepSeek-V4 and
+NemoChonk fix the format of their attention state themselves; `--kv-cache-precision`
+does not change it.
+
+Hybrid models, NemoChonk, DeepSeek-V4 and `qwen4exp` also have state that cannot be
+rewound. Their prefixes are therefore reusable only where that state was saved: at
+the last full page before the prompt end, at the prompt end (with terminal state on), and at
+4096, 8192, 16384… tokens. When memory for these checkpoints runs out, fewer
+prefixes are reusable; requests still run and give the same output.
+
+For pooled CPU chat requests, `prompt_cache_options.ttl` accepts `30m` or
+`12h`. The older `prompt_cache_retention` accepts `in_memory` (no priority)
+or `24h`. If both are present, the longer duration applies. A successful
+attachment renews the cached prefix's priority, including a RAM hit.
+Expiry removes priority, not data: idle entries yield to running work
+under pressure even before expiry.
+
+The shared pool keeps up to 256 idle prompts besides the running ones, fewer in a
+small pool. Within that number the RAM and disk budgets decide what stays. A
+prompt that finds no room when it finishes is not cached; its request is not
+affected.
+
+When memory runs out, the least useful prompts give up exactly the missing
+pages, last page first. With a disk tier a prompt is written once, before its
+first page leaves RAM, and pages that several prompts share are written once.
+Disk work runs beside the requests: only a request that needs those pages
+waits. If the disk fails, requests continue, and prompts stay cached in RAM as
+long as there is room.
+
+Requests whose longest possible answers do not fit in RAM together can still
+run together when there is a disk tier. That is the normal case for clients
+that send no `max_tokens`. If an older request then really needs memory and no
+cached prompt can yield, the youngest request pauses and its last pages move to
+disk, only as many as are missing. It continues with exactly the same result
+once there is room, before any new request starts. The oldest request is never
+paused. Without a disk tier, or when its budget is full, requests wait for each
+other instead.
+
+Prompts on disk survive a restart, including a crash. A server adopts only
+complete entries written by the same build on the same CPU instruction set, so
+an upgrade starts with an empty disk cache. If the disk budget was lowered, the
+prompts that no longer fit are dropped. A normal shutdown first writes the
+prompts that are only in RAM, the most useful ones first, as far as the disk
+budget goes; a crash loses them. A damaged entry fails the one request that
+needed it, with the reason, and is then forgotten.
+
+Each running server writes its entries to one file that never grows beyond the
+budget. Servers with the same model and settings also read each other's files:
+a prompt that one of them has moved to disk is a cache hit for the others. The
+file of a stopped server continues with the next one that starts. Until then it
+counts against the budget of the running servers, and it is removed when they
+need the space.
+
+See `llaminar2 serve --help` for the exact syntax.
 
 ## Planning and topology
 
@@ -1380,6 +1511,11 @@ Build in Release mode for representative performance:
 Models with complete MTP weights use dynamic MTP by default. Add `--no-mtp` to
 measure ordinary decoding and save a separate result for comparison.
 
+`--parallel N` runs the prompt in N requests at the same time and reports their
+tokens together. On one CPU, and on the CPU ranks described above, this measures the
+same continuous batching as the server. Other runners support it with MTP only and
+stop with an error otherwise.
+
 ### Read the numbers
 
 - **Prefill tok/s:** how quickly the model reads the prompt. The report gives
@@ -1473,9 +1609,13 @@ curl -X PUT http://localhost:8080/stats
 active/queued requests; cumulative and last-request token counts, timings,
 prefix reuse and MTP acceptance; and actual HTTP status-code counts. It reads
 bounded host observations and never queries or synchronizes the GPU. The
-inference worker stays serialized; up to 32 generation responses may be
-admitted, with excess requests receiving HTTP 503. Independent HTTP capacity
-keeps stats and discovery available while generations wait.
+response lease stays charged until the HTTP writer finishes or disconnects,
+even if generation has already released its slot. Independent HTTP capacity
+keeps stats and discovery available while generations wait. On pooled CPU
+runners, `prompt_cache_key` only labels a group of requests: identical prefixes
+are shared whatever their keys. Enabled lookups
+count both hits and misses. The per-request `usage.prompt_tokens_details.cached_tokens`
+and `prefix_cache.matched_tokens` count restored tokens, not allocated pages.
 
 `resources` contains process RSS/peak RSS, anonymous/file/shared RSS, swap,
 threads, open descriptors, CPU time/interval utilization and I/O counters;
@@ -1496,9 +1636,22 @@ explicit, rather than reporting zero usage. PUT does not reset OS gauges.
 It resets counters and the last-request record without clearing the prefix
 cache, changing the model, or interrupting inference. A request already
 executing remains visible under `requests.active`, but its eventual outcome
-is excluded from the new epoch. `active_in_current_epoch` makes that boundary
-explicit. Queued requests are counted when the inference worker starts them.
+is excluded from the new epoch. `active_in_current_epoch` counts the active
+requests that started in the current epoch, making that boundary explicit.
+A request that still waits for others is active too, in phase `setup`;
+`inference_queue.queued` counts only those.
 Uptime and request sequence numbers continue across resets.
+
+With continuous batching (`--parallel` N > 1) several requests
+are active at once: `requests.active` is their count, `active_requests` lists
+each with its own `sequence`, `phase`, `seconds` and `in_current_epoch`, and
+the scalar `active_phase`, `active_sequence` and `active_seconds` describe the
+oldest active request. `inference_queue.mode` is `continuous_batching`, or
+`one_at_a_time` for a runner without a page pool. `response_buffers`, admitted
+`responses`, `accepted_capacity` (running plus waiting), `executing`, `parallel`,
+running `active` and `queued` requests follow. `suspended` counts active requests
+whose memory older ones needed, `suspensions` all of them so far, and
+`committed_bytes` is what `PhysicalMemoryAuthority` granted for responses.
 
 | Field | Meaning |
 |---|---|

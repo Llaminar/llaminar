@@ -29,6 +29,10 @@
 
 #pragma once
 
+#include "execution/serving/ServingSession.h"
+#include "execution/serving/PooledServingSlotOwner.h"
+#include "execution/serving/ServingRanks.h"
+#include "execution/serving/CPUServingMTPState.h"
 #include "../../models/ModelGenerationPolicy.h"
 
 #include "IOrchestrationRunner.h"
@@ -63,28 +67,12 @@
 #include <string_view>
 #include <unordered_map>
 #include <utility>
+#include <deque>
+#include <map>
 #include <vector>
 
 namespace llaminar2
 {
-    /**
-     * @brief Prefix-cache key tokens of a multimodal prompt.
-     * @details Prefix keys hash token ids, but every image uses the same
-     * sentinel ids. Each position whose embedding is replaced by a prompt row
-     * is keyed instead by an FNV-1a hash of its sentinel id and the row's
-     * content hash (PromptEmbeddingRows::rowContentHash: exact FP32 bytes for
-     * host rows, the producing image inputs for device-produced rows), mapped
-     * to a negative id that no vocabulary token uses.
-     * Forwards always consume the real tokens; only lookup and harvest keys
-     * use this vector, so equal images share prefix state and different
-     * images never do.
-     * @param tokens Real prompt token ids.
-     * @param rows The request's replacement rows and position map.
-     * @return Same length as @p tokens.
-     */
-    std::vector<int32_t> promptEmbeddingPrefixKeyTokens(
-        const std::vector<int32_t> &tokens, const PromptEmbeddingRows &rows);
-
     class GlobalTPContext;
     struct GlobalPPTopology;
     class CapturedTransferRankSession;
@@ -327,6 +315,47 @@ namespace llaminar2
         GenerationResult forceDecodeToken(int32_t token) override;
         bool supportsDecodeStepBatch(int request_batch) const override;
         GenerationBatchResult decodeStepBatch(int request_batch) override;
+        int servingBatchCapacity() const override;
+        using IOrchestrationRunner::beginServingBatch;
+        bool beginServingBatch(int capacity,
+                               std::shared_ptr<PhysicalMemorySuballocationLease> decision_storage,
+                               std::function<void()> wakeup) override;
+        bool setupPooledServing(int capacity, std::function<void()> wakeup, std::string &error);
+        /** @return Whether the pages of a serving pool are spread over several ranks. */
+        bool servesOverRanks() const noexcept { return mpi_ctx_ && mpi_ctx_->world_size() > 1; }
+        /** @brief Every rank: open its pool, and tell the others whether that worked. */
+        bool openServingRank(int capacity, std::function<void()> wakeup, std::string &error);
+        /** @return The depth policy of MTP rounds on the pool, or empty without MTP. The rows add the executor. */
+        std::optional<ServingMTPBinding> servingMTPBinding() const;
+        /** @brief Begin the session over an opened pool. */
+        bool openServingSession(IServingRowExecutor &rows, int capacity,
+                                std::shared_ptr<PhysicalMemorySuballocationLease> decision_storage);
+
+        /**
+         * @brief Resolve the serving page and prefill chunk from existing settings.
+         * @return Page = the prefix-cache block size; chunk = the largest prefill
+         *         bucket (the code default when not authored).
+         */
+        ServingGeometry servingGeometry() const;
+        bool submitServingRequest(ServingBatchRequest request) override;
+        void cancelServingRequest(std::uint64_t id) override;
+        void grantServingTokens(std::uint64_t id, int tokens) override;
+        void forceServingToken(std::uint64_t id, int32_t token) override;
+        std::vector<ServingBatchEvent> stepServingBatch() override;
+        bool servingBatchIdle() const override;
+        bool servingBatchHasRunnableWork() const override;
+        std::string servingBatchUnsupportedReason() const override;
+        void recordServingLogits() override { records_serving_logits_ = true; }
+        std::string servingBatchFailure() const override
+        {
+            return serving_session_ ? serving_session_->failure() : std::string{};
+        }
+        ServingBatchOccupancy servingBatchOccupancy() const override
+        {
+            return serving_session_ ? serving_session_->occupancy() : ServingBatchOccupancy{};
+        }
+        void setServingTraceRecorder(std::shared_ptr<IServingTraceRecorder> recorder) override;
+        void endServingBatch() override;
         GenerationResult generate(
             const std::vector<int32_t> &prompt_tokens,
             int max_new_tokens,
@@ -415,10 +444,7 @@ namespace llaminar2
         PrefixRuntimeStateSnapshot prefixStateProbe(
             const PrefixProbeCapturePolicy &capture_policy = PrefixProbeCapturePolicy::fromEnvironment()) const override;
         DeviceId primaryDeviceId() const override;
-        std::shared_ptr<PhysicalMemoryAuthority> physicalMemoryAuthority() const override
-        {
-            return physical_memory_authority_;
-        }
+
 
         // =====================================================================
         // IOrchestrationRunner: Advanced
@@ -529,6 +555,9 @@ namespace llaminar2
             SET_STOP_TOKENS = 8,     ///< Install request stop policy (followed by count + token IDs)
             SET_MTP_REQUEST_POLICY = 9, ///< Select an admitted retained MTP lane
             YIELD_RETAINED_RUNNER = 10, ///< Return from the loop without retiring model state
+            SERVING_OPEN = 11,       ///< Open a pool for continuous batching (followed by its seats)
+            SERVING_OPERATION = 12,  ///< One operation of the session (followed by word count + words)
+            SERVING_CLOSE = 13,      ///< Release that pool
             SHUTDOWN = 99            ///< Exit the worker loop
         };
 
@@ -981,6 +1010,8 @@ namespace llaminar2
          * @return True when the existing admission is consistently published.
          */
         bool publishPhysicalMemoryAuthority();
+        /** @brief Shared physical-memory authority (null when unbacked). */
+        std::shared_ptr<PhysicalMemoryAuthority> physicalMemoryAuthority() const override;
 
         /**
          * @brief Validate that the model fits in device memory
@@ -1900,6 +1931,7 @@ namespace llaminar2
         std::vector<int32_t> stop_tokens_;
         Sampler sampler_;
         SamplingParams active_sampling_params_;                         // Current sampling params for decodeStep()
+        std::optional<bool> skip_decode_logits_;                        ///< What the caller said about decode logits; none if nothing.
         /** Immutable request entropy for ordinary/MTP draws, retained across budget continuations. */
         std::optional<GenerationRequestSeeds> generation_request_seeds_;
         ModelGenerationPolicy model_generation_policy_;              ///< Loaded revision's mode-specific defaults.
@@ -2355,6 +2387,45 @@ namespace llaminar2
             bool is_complete = false;
         };
         std::vector<BatchedDecodeRequestState> batched_request_states_;
+
+        /**
+         * @brief The continuous-batching session (runner-owned lifecycle).
+         *
+         * Exists while a serving batch is open; it drives slot-addressed rows
+         * of runner_ through serving_rows_adapter_.
+         */
+        std::unique_ptr<IServingRowExecutor> serving_rows_adapter_;
+        std::uint64_t serving_seconds_ = 0; ///< With several ranks: the time of the operation they carry out.
+        std::unique_ptr<IServingRankLink> serving_link_;
+        std::unique_ptr<ServingRankLeader> serving_leader_;     ///< On the session's rank.
+        std::unique_ptr<ServingRankFollower> serving_follower_; ///< On every other rank.
+        std::unique_ptr<IServingSession> serving_session_;
+        /// Why this CPU participant keeps a ring cache instead of the paged pool; empty with the pool.
+        std::string no_paged_pool_reason_;
+        /** @brief Passive tier observers of the packed pool; they outlive each serving session. */
+        std::shared_ptr<PrefixCacheTierTelemetry> pooled_ram_telemetry_, pooled_disk_telemetry_;
+        std::shared_ptr<PrefixCacheTelemetry> pooled_prefix_telemetry_;
+        std::shared_ptr<const PagedKVInstancePlan> admitted_packed_serving_kv_; ///< Frozen rank BOM input, never repriced per session.
+        /// Frozen MTP-shifted pool geometry beside the main pool; null without pooled MTP.
+        std::shared_ptr<const PagedKVInstancePlan> admitted_packed_serving_shifted_kv_;
+        bool records_serving_logits_ = false;
+        std::shared_ptr<const PagedKVInstancePlan> admitted_gpu_serving_lower_tier_; ///< RAM and disk below that session.
+        std::unique_ptr<PagedKVInstance> gpu_lower_instance_;                        ///< Pages in RAM.
+        std::unique_ptr<class GPUServingPooledTier> gpu_lower_tier_;                 ///< Before the instance that it borrows retires.
+        std::shared_ptr<const struct GPUServingGeometry> admitted_gpu_serving_; ///< Session on one GPU; its window belongs to the runner.
+        std::unique_ptr<PagedKVInstance> pooled_instance_;
+        /// MTP-shifted history instance (page role Shifted); null without pooled MTP.
+        std::unique_ptr<PagedKVInstance> pooled_shifted_instance_;
+        /// Request-owned pending main hidden rows of pooled MTP seats; null without pooled MTP.
+        std::unique_ptr<CPUServingMTPState> pooled_mtp_state_;
+        /** Seat state of the runner and the waiting hidden rows as one, for models that save both together. */
+        std::unique_ptr<JoinedServingSeatState> pooled_seat_state_;
+        std::unique_ptr<PooledServingSlotOwner> pooled_slots_;
+        /** @brief Detach pooled MTP from the runner and retire the seat owner, state and instances in order. */
+        void releasePooledServing() noexcept;
+        /** @brief Open the RAM and disk tier of a GPU serving session, if one was planned. @param arithmetic IServingWindowDevice::arithmeticIdentity(). */
+        bool openGPULowerTier(std::uint64_t arithmetic, std::function<void()> wakeup, std::string &error);
+        std::shared_ptr<IServingTraceRecorder> serving_trace_recorder_;
         bool batched_decode_active_{false};
         int decode_step_token_budget_{0};                               // Optional per-step cap; 0 means no authored count.
         std::optional<DecodeStepBudgetBoundary> decode_step_boundary_; ///< Required by the paired block controller.
@@ -2376,6 +2447,18 @@ namespace llaminar2
          * during plan construction and never changes during inference.
          */
         int mpi_coordinated_root_rank_{0};
+        /** @brief SEALED request/serving authority resolved BEFORE BOM
+         *  admission (the same vocabulary-head source the compute graph uses),
+         *  so the serving pool charge, the coordinated root and the public
+         *  frontend consume ONE authority — never a pre-graph default. */
+        /** @brief SEALED request authority (engaged only after the
+         *  sealRequestAuthority phase; nullopt = NOT YET SEALED — never a
+         *  valid-looking default 0). */
+        std::optional<int> sealed_request_authority_rank_;
+        /** @return The validated stages and transfers of a named-domain configuration. */
+        [[nodiscard]] GlobalPPTopology namedDomainTopology() const;
+        /** @brief Resolve/seal the request authority before BOM admission. */
+        int resolveSealedRequestAuthority();
         /** Sole typed authority for coordinated command admission. */
         MPIWorkerCommandLifecycle mpi_worker_command_lifecycle_{
             MPIWorkerCommandLifecycle::AcceptingCommands};

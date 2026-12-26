@@ -77,11 +77,16 @@ namespace llaminar2
          * ordinary decode while endpoint paths publish grouped-verifier
          * evidence.
          */
+        // One decode row of each of several requests on a GPU, or a short piece of a prompt. Every row must have the bytes of
+        // a decode of its request alone, which the kernels for grouped verifier rows give and those for a long prompt do not.
+        const bool gpu_serving_rows = device.is_gpu() && core_.config().servingDecodeRows() && !mtp_sidecar_context;
+        const bool grouped_main_rows = gpu_serving_rows ||
+            (core_.config().grouped_mtp_verifier && core_.config().compute_all_position_logits && !mtp_sidecar_context);
         const MoEOverlayServicePhaseHint routed_service_phase =
             mtp_sidecar_context || core_.config().grouped_mtp_verifier ||
                     core_.config().live_mtp_request_batch_condition
                 ? MoEOverlayServicePhaseHint::GroupedVerifier
-                : (total_tokens == 1
+                : (total_tokens == 1 || gpu_serving_rows
                        ? MoEOverlayServicePhaseHint::Decode
                        : MoEOverlayServicePhaseHint::Prefill);
         // Demand and measured service prices describe the same graph phase.
@@ -325,10 +330,7 @@ namespace llaminar2
         auto forceGpuSmallMMainVerifierPrefill = [&](DeviceId candidate)
         {
             return (candidate.is_cuda() || candidate.is_rocm()) &&
-                   total_tokens > 1 &&
-                   core_.config().grouped_mtp_verifier &&
-                   core_.config().compute_all_position_logits &&
-                   !mtp_sidecar_context;
+                   total_tokens > 1 && grouped_main_rows;
         };
         auto forceGroupedMoEVerifierPrefill = [&](DeviceId candidate)
         {
@@ -347,10 +349,7 @@ namespace llaminar2
             const bool gpu_grouped_verifier_rows =
                 (candidate.is_cuda() || candidate.is_rocm()) && total_tokens > 1;
             return (candidate.is_cpu() || gpu_grouped_verifier_rows) &&
-                   total_tokens >= 1 &&
-                   core_.config().grouped_mtp_verifier &&
-                   core_.config().compute_all_position_logits &&
-                   !mtp_sidecar_context;
+                   total_tokens >= 1 && grouped_main_rows;
         };
         auto forceDecodeEquivalentMoEVerifier = [&](DeviceId candidate)
         {
@@ -423,10 +422,7 @@ namespace llaminar2
          * that this request is not required to build.
          */
         const bool grouped_main_verifier_layer =
-            !mtp_sidecar_context &&
-            total_tokens > 1 &&
-            core_.config().grouped_mtp_verifier &&
-            core_.config().compute_all_position_logits &&
+            total_tokens > 1 && grouped_main_rows &&
             layer_idx >= core_.config().pp_layer_offset &&
             layer_idx < core_.config().pp_layer_offset + core_.config().n_layers;
         const RoutedExpertTier *resolved_local_tp_replicated_tier = nullptr;
@@ -437,7 +433,7 @@ namespace llaminar2
                 device,
                 &resolved_local_tp_replicated_tier);
         const bool ordinary_prefill_graph =
-            total_tokens > 1 &&
+            total_tokens > 1 && !gpu_serving_rows &&
             !mtp_sidecar_context &&
             !core_.config().compute_all_position_logits;
         /* Grouped MTP verification and sidecars are decode work even when
@@ -2624,6 +2620,21 @@ namespace llaminar2
             fused_params.input_buffer_id = buffers.idFor(BufferId::ATTN_PROJ);
             fused_params.residual_buffer_id = buffers.idFor(BufferId::HIDDEN_STATE);
             fused_params.norm_output_buffer_id = buffers.idFor(BufferId::NORMALIZED);
+            // The shared expert reads these rows next. The router and the routed experts have their own copy. With several
+            // requests the shared expert is one more group of routed rows and reads that copy, too.
+            fused_params.publish_q8 = !mtp_sidecar_context && !gpu_serving_rows && !predictor && !overlay_runtime_plan && layer.shared_expert_up &&
+                layer.shared_expert_down &&
+                core_.prefillPublishesQ8(device, total_tokens, batch_size, core_.config().d_model, buffers.normalized,
+                    layer.shared_expert_gate);
+
+            if (gpu_serving_rows && device.is_cuda() && total_tokens > 1 && !predictor && !use_expert_overlay && layer.moe_gate &&
+                layer.moe_gate->native_type() == TensorType::FP32 && core_.config().d_model % 32 == 0 &&
+                buffers.normalized && buffers.normalized->native_type() == TensorType::FP32 && debugEnv().gemm.cuda_moe_router_q8 &&
+                routerQ8Basis(debugEnv().gemm.moe_router_arithmetic) == RouterQ8Basis::Original)
+            {
+                fused_params.publish_q8 = true;
+                fused_params.q8_reader = ActivationQ8Reader::Router;
+            }
 
             graph.addNode(prefix + "ffn_norm",
                           ComputeStageFactory::createFusedResidualNorm(fused_params),
@@ -2713,7 +2724,7 @@ namespace llaminar2
             route_params.grouped_verifier_histogram_role = mapped_intermediate_shards
                 ? selectMappedMoEVerifierHistogramRole(grouped_main_verifier_layer, collect_runtime_histogram)
                 : selectMoEGroupedVerifierHistogramRole(
-                    forceGpuSmallMMainVerifierPrefill(device) &&
+                    forceGpuSmallMMainVerifierPrefill(device) && !gpu_serving_rows &&
                     use_expert_overlay &&
                     (projection_arena_.has_value() ||
                      (!masked_local_tp_overlay_decode_runtime_table &&
@@ -3092,9 +3103,10 @@ namespace llaminar2
                     masked_local_tp_apportioned_decode_runtime_table;
                 expert_params.force_grouped_verifier_prefill_for_decode =
                     forceGroupedMoEVerifierPrefill(stage_device);
+                // Rows of a serving step are no drafts: their routes count at once and wait for no acceptance.
                 expert_params.grouped_verifier_histogram_role =
                     selectMoEGroupedVerifierHistogramRole(
-                        forceGpuSmallMMainVerifierPrefill(stage_device),
+                        forceGpuSmallMMainVerifierPrefill(stage_device) && !gpu_serving_rows,
                         collect_runtime_histogram);
                 expert_params.force_decode_equivalent_verifier_prefill =
                     forceDecodeEquivalentMoEVerifier(stage_device);

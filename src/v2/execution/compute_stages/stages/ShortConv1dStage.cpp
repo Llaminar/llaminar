@@ -13,6 +13,7 @@
  */
 
 #include "ShortConv1dStage.h"
+#include "kernels/common/SeatStateScope.h"
 #ifdef HAVE_ROCM
 #include "kernels/rocm/gdn/ROCmShortConvolution.h"
 #endif
@@ -505,31 +506,26 @@ namespace llaminar2
         if(params_.device_id.is_gpu() || !rows || requests<=0 || requests!=params_.request_count ||
             !hasVerifierStateCapture() || !ensureVerifierStateCaptureWorkspaceBound())return false;
         if(requests==1)return IComputeStage::planCPUVerifierStateRestoreRows(rows,requests,plans);
-        auto *owner=dynamic_cast<ICPURequestStateBankView *>(params_.kernel);
-        if(!owner || !params_.conv_state)return false;
-        const auto bank=owner->cpuRequestStateBankView();
+        const int state=params_.channels*std::max(0,params_.kernel_size-1);
+        const auto live=cpuRequestStates(params_.serving_row_states,params_.kernel,params_.conv_state,requests,state);
         const auto *capture=cpuVerifierStateCaptureSource();
         const int stride=params_.request_seq_len;
-        if(!capture || stride<=0 || !bank.contains(requests,bank.stateElements) ||
-            verifier_capture_state_size_bound_<bank.stateElements ||
+        if(!capture || stride<=0 || live.empty() ||
+            verifier_capture_state_size_bound_<state ||
             (params_.request_seq_lens_host && params_.request_seq_lens_host->size()!=std::size_t(requests)))return false;
         // Only address metadata is borrowed from the current owner. No shared
         // backend workspace is rebound, and every request is checked before
         // the publisher can write any accepted state or clear capture bindings.
         for(int request=0;request<requests;++request) {
             const int row=rows[request];
-            const int live=params_.request_seq_lens_host ? (*params_.request_seq_lens_host)[request] : stride;
+            const int rows_used=params_.request_seq_lens_host ? (*params_.request_seq_lens_host)[request] : stride;
             const auto first=std::int64_t(request)*stride;
-            if(live<0 || live>stride || (row>=0 && (row<first || row>=first+live || row>=verifier_capture_rows_bound_)))return false;
+            if(rows_used<0 || rows_used>stride || (row>=0 && (row<first || row>=first+rows_used || row>=verifier_capture_rows_bound_)))return false;
             if(row<0)continue;
-            const auto bytes=std::size_t(bank.stateElements)*sizeof(float);
-            auto *destination=bank.storage.data()+std::size_t(request)*bank.stateElements;
             const auto *selected=capture+std::size_t(row)*verifier_capture_state_size_bound_;
-            plans.push_back({.status=CPUVerifierStateRestorePlanStatus::Ready,
-                .destination=destination,.source=selected,.bytes=bytes});
-            if(request==0 && params_.conv_state!=destination)
+            for(auto *destination:live[std::size_t(request)])
                 plans.push_back({.status=CPUVerifierStateRestorePlanStatus::Ready,
-                    .destination=params_.conv_state,.source=selected,.bytes=bytes});
+                    .destination=destination,.source=selected,.bytes=std::size_t(state)*sizeof(float)});
         }
         return true;
     }
@@ -763,6 +759,7 @@ namespace llaminar2
             //   - Arena inputs (GDN_QKV) via prepareForRead
             //   - Model weights (conv1d weight, bias) via contract.weight_tensors
             //   - Output (GDN_QKV) via prepareForWrite + markWritten
+            const SeatStateScope seat_states(params_.serving_seats, params_.serving_drafts);
             const float *d_input = static_cast<const float *>(input_base->gpu_data_ptr());
             const float *d_weight = static_cast<const float *>(weight_base->gpu_data_ptr());
             float *d_output = static_cast<float *>(const_cast<TensorBase *>(output_base)->gpu_data_ptr());
@@ -776,10 +773,10 @@ namespace llaminar2
             }
 
             const bool request_batched =
-                params_.request_count > 1 &&
+                (params_.request_count > 1 || params_.serving_drafts) &&
                 params_.request_seq_len > 0 &&
                 params_.seq_len == params_.request_count * params_.request_seq_len;
-            if (params_.request_count > 1 && !request_batched)
+            if ((params_.request_count > 1 || params_.serving_drafts) && !request_batched)
             {
                 LOG_ERROR("[ShortConv1dStage] Request-batched GPU short-conv requires flattened "
                           "seq_len == request_count * request_seq_len"
@@ -815,7 +812,7 @@ namespace llaminar2
             else if (request_batched)
             {
                 const int state_size = params_.channels * std::max(0, params_.kernel_size - 1);
-                if (!params_.request_seq_lens_device)
+                if (!params_.request_seq_lens_device && !params_.serving_seats)
                 {
                     LOG_ERROR("[ShortConv1dStage] GPU short-conv with dynamic real lengths requires device-owned request lengths");
                     return false;
@@ -932,6 +929,25 @@ namespace llaminar2
             {
                 LOG_ERROR("[ShortConv1dStage] CPU backend lacks request-owned live conv-state storage");
                 return false;
+            }
+            // Serving rows address persistent per-slot states for this call only.
+            struct ServingRowStateBinding
+            {
+                ITensorShortConvolution *kernel = nullptr;
+                ~ServingRowStateBinding()
+                {
+                    if (kernel)
+                        (void)kernel->bindServingRowStates(nullptr);
+                }
+            } serving_row_binding;
+            if (params_.serving_row_states)
+            {
+                if (!params_.kernel->bindServingRowStates(params_.serving_row_states))
+                {
+                    LOG_ERROR("[ShortConv1dStage] CPU kernel cannot address serving-row states");
+                    return false;
+                }
+                serving_row_binding.kernel = params_.kernel;
             }
             const bool ok =
                 params_.kernel->forwardBatchedRequestsWithHostSeqLens(

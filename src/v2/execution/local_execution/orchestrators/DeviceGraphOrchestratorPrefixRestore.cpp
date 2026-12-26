@@ -331,8 +331,7 @@ namespace llaminar2
                 prefix_config.moe_policy,
                 "ensure_prefix_cache_ready");
         }
-        if (!prefix_config.enabled ||
-            prefix_config.storage_mode == PrefixCacheStorageMode::Disabled)
+        if (!prefix_config.enabled)
         {
             disablePrefixCacheForRunner("feature disabled");
             return false;
@@ -340,6 +339,14 @@ namespace llaminar2
         if (prefix_config.storage_mode == PrefixCacheStorageMode::Device)
         {
             disablePrefixCacheForRunner("device-only prefix cache tier is not implemented yet");
+            return false;
+        }
+        if (prefix_config.storage_mode == PrefixCacheStorageMode::Disk)
+        {
+            // Startup refuses disk on the ring (ringPrefixCacheStorageRefusal);
+            // this guard keeps the ring cache from serving it as another tier
+            // combination.
+            disablePrefixCacheForRunner(ringPrefixCacheStorageRefusal(prefix_config));
             return false;
         }
         if (!state_.isInitialized() || !state_.kv_cache)

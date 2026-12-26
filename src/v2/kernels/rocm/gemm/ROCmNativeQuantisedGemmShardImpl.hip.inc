@@ -4608,6 +4608,7 @@ static bool launch_native_quantised_gemm(
         if (d_live_rows != nullptr)
         {
             full_tiles = false;
+            // The checked Q6_K twins of these tiles with two blocks are not compiled, because they spill.
             if constexpr (FMT == NATIVE_QUANTISED_GEMM_Q6_K)
             {
                 if (min_blocks == 2 &&

@@ -1,0 +1,186 @@
+/**
+ * @file Test__GPUServingPages.cpp
+ * @brief Pages of the GPU pool hold the bytes of the native storage layout, for every codec and without overlap.
+ */
+#include "execution/config/GPUServingSelection.h"
+#include "execution/serving/GPUServingCodecTables.h"
+#include "execution/serving/GPUServingGeometry.h"
+
+#include "kernels/cpu/turboquant/TurboQuantContext.h"
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <cmath>
+#include <span>
+#include <stdexcept>
+#include <vector>
+
+namespace
+{
+using namespace llaminar2;
+using paged_attention::Codec;
+
+TEST(Test__GPUServingPages, EverySectionHoldsTheRowsOfItsLayer)
+{
+    struct Case { KVCacheFamily family; KVStorageFormat format; Codec codec; };
+    for (const auto &c : std::vector<Case>{{KVCacheFamily::AttentionOnly, KVStorageFormat::FP32, Codec::FP32}, {KVCacheFamily::Hybrid, KVStorageFormat::FP16, Codec::FP16},
+             {KVCacheFamily::AttentionOnly, KVStorageFormat::BF16, Codec::BF16}, {KVCacheFamily::Hybrid, KVStorageFormat::Q8_1, Codec::Q8_1},
+             {KVCacheFamily::AttentionOnly, KVStorageFormat::Q8_1, Codec::AnchoredQ8_1}, {KVCacheFamily::AttentionOnly, KVStorageFormat::TQ4, Codec::AnchoredTQ4},
+             {KVCacheFamily::AttentionOnly, KVStorageFormat::TQ8, Codec::AnchoredTQ8}})
+        for (const int width : {64, 128, 256})
+            for (const int tokens : {16, 64, 256})
+            {
+                const GPUServingAttention a{.family = c.family, .format = c.format, .layers = 3, .query_heads = 12, .kv_heads = 2, .head_dim = width};
+                const auto pages = GPUServingPages::of(a, tokens, DeviceId::cuda(0));
+                const auto native = KVNativeStorageLayout::resolve(c.family, 2, width, c.format, DeviceId::cuda(0));
+                ASSERT_EQ(pages.layers.size(), 3u);
+                ASSERT_EQ(pages.sections.size(), 3u);
+                std::uint64_t end = 0;
+                for (int i = 0; i < 3; ++i)
+                {
+                    const auto &s = pages.sections[i];
+                    const auto &l = pages.layers[i];
+                    EXPECT_EQ(l.codec, c.codec);
+                    EXPECT_GE(s.offset, end) << "sections overlap";
+                    EXPECT_EQ(s.offset % 256, 0u);
+                    end = s.offset + s.lead_bytes + std::uint64_t(tokens) * s.row_bytes;
+                    // What a tier or an archive stores is lead and rows, without the padding of a frame.
+                    EXPECT_EQ(end - s.offset, native.archivePayload(tokens).totalBytes());
+                    EXPECT_EQ(l.section.rows_offset, s.offset + s.lead_bytes);
+                    EXPECT_EQ(l.section.basis_bytes, native.request_basis_bytes);
+                    EXPECT_EQ(l.section.key_head_bytes * 2, native.key_position_bytes);
+                    EXPECT_EQ(l.section.value_offset + l.section.value_head_bytes * 2, l.section.row_bytes);
+                    EXPECT_EQ(l.heads.per_key, 6);
+                }
+                EXPECT_LE(end, pages.frame_bytes);
+            }
+}
+
+TEST(Test__GPUServingPages, CodecTablesAreThoseOfTheRing)
+{
+    constexpr int kContext = 1000, kLayers = 3, kHeads = 2, kWidth = 64;
+    const TurboQuantContext rotations(kWidth);
+    const GPUServingCodecParameters model{.rope_theta = 1000000.0f, .rotary_width = 32, .turboquant = &rotations};
+    for (const auto codec : {Codec::FP16, Codec::Q8_1, Codec::AnchoredQ8_1, Codec::AnchoredTQ4, Codec::AnchoredTQ8})
+    {
+        const auto t = GPUServingCodecTables::of(codec, kContext, kLayers, kHeads, kWidth, model);
+        const auto priced = GPUServingCodecExtents::of(codec, kContext, kLayers, kHeads, kWidth);
+        EXPECT_LE(t.rope_low.size(), priced.rope_low);
+        EXPECT_LE(t.rope_high.size(), priced.rope_high);
+        EXPECT_EQ(t.rotation.size(), priced.rotation);
+        EXPECT_EQ(t.codes.size(), priced.codes);
+        EXPECT_EQ(t.rope_low.empty(), !paged_attention::isAnchored(codec));
+        if (t.rope_low.empty()) continue;
+        ASSERT_EQ(t.rope_pairs, 16);
+        // Both tables together turn by the angle of any position.
+        for (const int position : {0, 1, 255, 256, 257, 999})
+            for (const int pair : {0, 1, 15})
+            {
+                const auto *low = &t.rope_low[(position % 256 * 16 + pair) * 2], *high = &t.rope_high[(position / 256 * 16 + pair) * 2];
+                const double angle = position * std::pow(1000000.0, -2.0 * pair / 32);
+                EXPECT_NEAR(low[0] * high[0] - low[1] * high[1], std::cos(angle), 3e-7);
+                EXPECT_NEAR(low[1] * high[0] + low[0] * high[1], std::sin(angle), 3e-7);
+            }
+        if (t.rotation.empty()) continue;
+        for (int layer = 0; layer < kLayers; ++layer)
+            for (int head = 0; head < kHeads; ++head)
+            {
+                const auto &want = rotations.for_layer(layer).for_layer(head).rotation().matrix;
+                EXPECT_TRUE(std::ranges::equal(want, std::span(t.rotation).subspan((layer * kHeads + head) * kWidth * kWidth, kWidth * kWidth)));
+            }
+    }
+    auto missing = model;
+    missing.turboquant = nullptr;
+    EXPECT_THROW((void)GPUServingCodecTables::of(Codec::AnchoredTQ4, kContext, 1, 1, kWidth, missing), std::invalid_argument);
+    missing.rotary_width = 0;
+    EXPECT_THROW((void)GPUServingCodecTables::of(Codec::AnchoredQ8_1, kContext, 1, 1, kWidth, missing), std::invalid_argument);
+}
+
+TEST(Test__GPUServingPages, WhatTheKernelsDoNotHaveIsRefused)
+{
+    const GPUServingAttention good{.layers = 1, .query_heads = 4, .kv_heads = 2, .head_dim = 64};
+    const auto refused = [&](auto change, int tokens = 64) {
+        auto a = good;
+        change(a);
+        EXPECT_THROW((void)GPUServingPages::of(a, tokens, DeviceId::cuda(0)), std::invalid_argument);
+    };
+    EXPECT_NO_THROW((void)GPUServingPages::of(good, 64, DeviceId::rocm(0))) << "one layout for both backends";
+    refused([](auto &) {}, 24);
+    refused([](auto &) {}, 0);
+    refused([](auto &a) { a.query_heads = 5; });
+    refused([](auto &a) { a.layers = 0; });
+    refused([](auto &a) { a.format = KVStorageFormat::Q16_1; });
+    refused([](auto &a) { a.format = KVStorageFormat::TQ4; a.head_dim = 96; });
+    refused([](auto &a) { a.family = KVCacheFamily::Hybrid; a.format = KVStorageFormat::Q8_1; a.head_dim = 80; });
+    EXPECT_THROW((void)GPUServingPages::of(good, 64, DeviceId::cpu()), std::invalid_argument);
+}
+
+TEST(Test__GPUServingPages, ASessionTakesThePagesThatFit)
+{
+    GPUServingGeometry g;
+    g.seats = 4; g.context = 4000; g.page_rows = 64; g.most_chunk_rows = 512; g.most_steps = 8; g.vocabulary = 1000;
+    g.pages = GPUServingPages::of({.format = KVStorageFormat::FP16, .layers = 2, .query_heads = 4, .kv_heads = 2, .head_dim = 64}, 64, DeviceId::cuda(0));
+    ASSERT_EQ(g.pagesPerRequest(), 63u) << "the last page of this context is not full";
+    const auto everything = [&] { return g.frameBytes() + g.controlBytes(); };
+    ASSERT_TRUE(g.fit(std::size_t(1) << 40, 500));
+    EXPECT_EQ(g.frames, 500u) << "more pages than useful are not taken";
+    const std::size_t all = everything();
+    for (const std::size_t bytes : {all - 1, all - g.pages.frame_bytes * 100, all - g.pages.frame_bytes * 400})
+    {
+        ASSERT_TRUE(g.fit(bytes, 500));
+        EXPECT_LE(everything(), bytes);
+        ++g.frames;
+        EXPECT_GT(everything(), bytes) << "one more page would have fit";
+        --g.frames;
+        EXPECT_EQ(g.refusal(), "");
+    }
+    g.frames = 63;
+    const std::size_t one = everything();
+    EXPECT_TRUE(g.fit(one, 500));
+    EXPECT_FALSE(g.fit(one - 1, 500)) << "a request with a full context must fit";
+    EXPECT_FALSE(g.fit(0, 500));
+}
+
+/** @test Saved states are optional: they never take the memory that the pages of one full context need. */
+TEST(Test__GPUServingPages, SavedStatesTakeOnlyWhatOneContextLeaves)
+{
+    GPUServingGeometry g;
+    g.seats = 4; g.context = 4000; g.page_rows = 64; g.most_chunk_rows = 512; g.most_steps = 8; g.vocabulary = 1000;
+    g.pages = GPUServingPages::of({.format = KVStorageFormat::FP16, .layers = 2, .query_heads = 4, .kv_heads = 2, .head_dim = 64}, 64, DeviceId::cuda(0));
+    g.reuses_prefixes = true;
+    g.state_bytes = 1u << 20; g.state_spans = 2;
+    const auto [pages, others] = g.leastBytes();
+    const std::size_t least = pages + others;
+    const auto everything = [&] { return g.frameBytes() + g.controlBytes() + g.checkpointBytes(); };
+    EXPECT_FALSE(g.fit(least - 1, 500, 64));
+    ASSERT_TRUE(g.fit(least, 500, 64)) << "enough for one context is enough to start";
+    EXPECT_EQ(g.checkpoints, 0u);
+    EXPECT_EQ(g.frames, g.pagesPerRequest());
+    for (const std::size_t more : {std::size_t(4) * g.state_bytes, std::size_t(41) * g.state_bytes, std::size_t(4000) * g.state_bytes})
+    {
+        ASSERT_TRUE(g.fit(least + more, 500, 64));
+        EXPECT_EQ(g.checkpoints, std::min<std::size_t>(more / 4 / g.state_bytes, 64)) << more;
+        EXPECT_GE(g.frames, g.pagesPerRequest());
+        EXPECT_LE(everything(), least + more);
+        EXPECT_EQ(g.refusal(), "");
+    }
+    g.reuses_prefixes = false;
+    ASSERT_TRUE(g.fit(least + 400 * g.state_bytes, 500, 64));
+    EXPECT_EQ(g.checkpoints, 0u) << "nobody would read them";
+}
+
+TEST(Test__GPUServingPages, TheRouteSaysWhatIsMissing)
+{
+    const GPUServingFacts good{.serving = true, .single_cuda = true, .mtp = false, .architecture = "qwen35moe"};
+    EXPECT_EQ(gpuServingRefusal(good), "");
+    const auto refused = [&](auto change, const std::string &why) { auto f = good; change(f); EXPECT_NE(gpuServingRefusal(f).find(why), std::string::npos) << gpuServingRefusal(f); };
+    refused([](auto &f) { f.serving = false; }, "drives the runner");
+    refused([](auto &f) { f.single_cuda = false; }, "one CUDA device");
+    refused([](auto &f) { f.mtp = true; f.architecture = "qwen3"; }, "--mtp");
+    auto drafts = good;
+    drafts.mtp = true;
+    EXPECT_EQ(gpuServingRefusal(drafts), "") << "this predictor has serving bodies";
+    refused([](auto &f) { f.architecture = "deepseek4"; }, "no serving bodies");
+}
+} // namespace

@@ -26,9 +26,12 @@
  * relative checkpoints; its disabled policy leaves legacy arithmetic unchanged.
  */
 
+#include "kernels/common/ServingDraftTypes.h"
 #include "../../common/GatedNormActivation.h"
 #include "../ops/CUDAHelpers.cuh"
 #include "../../../utils/DebugEnv.h"
+#include "kernels/cuda/gemm/CUDADenseK32Activation.cuh"
+#include "kernels/common/SeatStateScope.h"
 #include "kernels/gdn/GDNDeinterleaveRows.h"
 #include "kernels/gdn/GDNInPlaceShortConv.h"
 #include "kernels/gdn/GDNMergedRecurrence.h"
@@ -465,6 +468,26 @@ namespace
         }
     };
 
+    /** @brief Keeps what each row does to the state, for serving_drafts::TracedState. The state itself is not written. */
+    template <int DK> struct CUDAGDNRowTrace final
+    {
+        static constexpr bool enabled = true, word_checkpoints = false, materialize_terminal = false;
+        float *rows; ///< Of the request and head of this block; a row has all heads.
+        int row_floats;
+
+        template <int, GDNRecurrenceStateLayout, int N> __device__ void checkpoint(unsigned, const float (&)[N], int, int, int) const {}
+        __device__ bool checkpointSlot(unsigned, std::size_t &) const { return false; }
+        __device__ void finish() const {}
+        template <int> __device__ void record(unsigned row, const float *key, float decay) const
+        {
+            if (blockIdx.y) return;
+            float *to = rows + static_cast<std::size_t>(row) * row_floats;
+            for (int k = threadIdx.x; k < DK; k += blockDim.x) to[k] = key[k];
+            if (threadIdx.x == 0) to[DK] = decay;
+        }
+        __device__ void correction(unsigned row, int vi, float delta) const { rows[static_cast<std::size_t>(row) * row_floats + DK + 1 + vi] = delta; }
+    };
+
     /**
      * @brief Single CUDA numeric body for planar and direct merged recurrence.
      * @tparam D_K Native64/128 key width.
@@ -523,7 +546,8 @@ namespace
         int snapshot_stride_floats,
         int max_snapshot_rows,
         int merged_key_heads = 0, int global_value_offset = 0,
-        CompactCapture compact_capture = {})
+        CompactCapture compact_capture = {},
+        const std::uint32_t *__restrict__ seats = nullptr) // Of each request, or null: request i has state i.
     {
         static_assert(CompactCapture::materialize_terminal || OutOfPlaceState,
             "Retained-only CUDA capture must read its explicit independent initial state");
@@ -552,13 +576,14 @@ namespace
             static_cast<size_t>(d_v);
         const float *state_source =
             OutOfPlaceState ? initial_state : updated_state;
+        const size_t bank = seats ? seats[request] : static_cast<unsigned>(request);
         const float *S_initial =
-            state_source + static_cast<size_t>(request) * request_state_stride +
+            state_source + bank * request_state_stride +
             static_cast<size_t>(h) * D_K * d_v;
         float *S_updated = nullptr;
         if constexpr (CompactCapture::materialize_terminal)
         {
-            S_updated = updated_state + static_cast<size_t>(request) * request_state_stride +
+            S_updated = updated_state + bank * request_state_stride +
                 static_cast<size_t>(h) * D_K * d_v;
         }
 
@@ -880,7 +905,8 @@ namespace
         int effective_row_idx,
         float *__restrict__ state_snapshots,
         int snapshot_stride_floats,
-        int max_snapshot_rows)
+        int max_snapshot_rows,
+        const std::uint32_t *__restrict__ seats)
     {
         cuda_gdn_recurrent_step_body<
             D_K, OutOfPlaceState, CUDAGDNInputLayout::ExpandedPlanar>(
@@ -888,7 +914,7 @@ namespace
             initial_state, updated_state, request_count, request_seq_len,
             n_heads, d_v, use_qk_l2norm, effective_seq_len_ptr,
             effective_row_idx, state_snapshots, snapshot_stride_floats,
-            max_snapshot_rows);
+            max_snapshot_rows, 0, 0, {}, seats);
     }
 
     /**
@@ -918,7 +944,8 @@ namespace
         int effective_row_idx,
         float *__restrict__ state_snapshots,
         int snapshot_stride_floats,
-        int max_snapshot_rows)
+        int max_snapshot_rows,
+        const std::uint32_t *__restrict__ seats)
     {
         cuda_gdn_recurrent_step_body<
             D_K, OutOfPlaceState, CUDAGDNInputLayout::ExpandedPlanar,
@@ -927,7 +954,7 @@ namespace
             initial_state, updated_state, request_count, request_seq_len,
             n_heads, d_v, use_qk_l2norm, effective_seq_len_ptr,
             effective_row_idx, state_snapshots, snapshot_stride_floats,
-            max_snapshot_rows);
+            max_snapshot_rows, 0, 0, {}, seats);
     }
 
     /**
@@ -959,7 +986,8 @@ namespace
         float *__restrict__ state_snapshots,
         int snapshot_stride_floats,
         int max_snapshot_rows,
-        int merged_key_heads, int global_value_offset)
+        int merged_key_heads, int global_value_offset,
+        const std::uint32_t *__restrict__ seats)
     {
         cuda_gdn_recurrent_step_body<
             D_K, OutOfPlaceState, CUDAGDNInputLayout::MergedPostConvolution>(
@@ -967,7 +995,7 @@ namespace
             initial_state, updated_state, request_count, request_seq_len,
             n_heads, d_v, use_qk_l2norm, effective_seq_len_ptr,
             effective_row_idx, state_snapshots, snapshot_stride_floats,
-            max_snapshot_rows, merged_key_heads, global_value_offset);
+            max_snapshot_rows, merged_key_heads, global_value_offset, {}, seats);
     }
 
     /**
@@ -998,7 +1026,8 @@ namespace
         float *__restrict__ state_snapshots,
         int snapshot_stride_floats,
         int max_snapshot_rows,
-        int merged_key_heads, int global_value_offset)
+        int merged_key_heads, int global_value_offset,
+        const std::uint32_t *__restrict__ seats)
     {
         cuda_gdn_recurrent_step_body<
             D_K, OutOfPlaceState, CUDAGDNInputLayout::MergedPostConvolution,
@@ -1007,7 +1036,23 @@ namespace
             initial_state, updated_state, request_count, request_seq_len,
             n_heads, d_v, use_qk_l2norm, effective_seq_len_ptr,
             effective_row_idx, state_snapshots, snapshot_stride_floats,
-            max_snapshot_rows, merged_key_heads, global_value_offset);
+            max_snapshot_rows, merged_key_heads, global_value_offset, {}, seats);
+    }
+
+    /** @brief The rows of a serving body with drafts, computed like single tokens. The state stays; the trace has what each row does to it. */
+    template <int D_K, GDNRecurrenceStateLayout Axes>
+    __global__ __launch_bounds__(kGdnRecurrentThreads, 2)
+    void cuda_gdn_traced_recurrent_step_kernel(
+        const float *__restrict__ merged, const float *__restrict__ alpha, const float *__restrict__ beta_raw, const float *__restrict__ A_log,
+        const float *__restrict__ dt_bias, float *__restrict__ output, const float *state, float *__restrict__ trace,
+        int request_count, int request_seq_len, int n_heads, int d_v, bool use_qk_l2norm, int merged_key_heads, int global_value_offset,
+        const std::uint32_t *__restrict__ seats)
+    {
+        const int request = blockIdx.x / n_heads, head = blockIdx.x % n_heads, floats = llaminar2::serving_drafts::recurrenceTraceFloats(D_K, d_v);
+        const CUDAGDNRowTrace<D_K> rows{trace + (static_cast<std::size_t>(request) * request_seq_len * n_heads + head) * floats, n_heads * floats};
+        cuda_gdn_recurrent_step_body<D_K, true, CUDAGDNInputLayout::MergedPostConvolution, Axes>(
+            merged, nullptr, nullptr, alpha, beta_raw, A_log, dt_bias, output, state, nullptr, request_count, request_seq_len,
+            n_heads, d_v, use_qk_l2norm, nullptr, 0, nullptr, 0, 0, merged_key_heads, global_value_offset, rows, seats);
     }
 
     /**
@@ -1060,7 +1105,8 @@ namespace
             initial_state, updated_state,                                      \
             request_count, request_seq_len, n_heads, d_v, use_qk_l2norm,       \
             effective_seq_len_ptr, effective_row_idx, state_snapshots,          \
-            snapshot_stride_floats, max_snapshot_rows)
+            snapshot_stride_floats, max_snapshot_rows,                         \
+            llaminar2::SeatStateScope::seats())
 #define LLAMINAR_LAUNCH_CUDA_GDN_VALUE_RECURRENT(D_K, OUT_OF_PLACE)                  \
     cuda_gdn_value_major_recurrent_step_kernel<D_K, OUT_OF_PLACE>                          \
         <<<grid, kGdnRecurrentThreads, shared_bytes, stream>>>(                 \
@@ -1068,7 +1114,8 @@ namespace
             initial_state, updated_state,                                      \
             request_count, request_seq_len, n_heads, d_v, use_qk_l2norm,       \
             effective_seq_len_ptr, effective_row_idx, state_snapshots,          \
-            snapshot_stride_floats, max_snapshot_rows)
+            snapshot_stride_floats, max_snapshot_rows,                         \
+            llaminar2::SeatStateScope::seats())
 
         if (state_layout == GDNRecurrenceStateLayout::KeyMajorValueContiguous)
         {
@@ -1194,7 +1241,8 @@ namespace
         int snapshot_stride_floats,
         int max_snapshot_rows,
         int request_count, int request_seq_len,
-        int n_heads, int d_v)
+        int n_heads, int d_v,
+        const std::uint32_t *__restrict__ seats)
     {
         static_assert(D_K % kGdnRecurrentRowSplit == 0);
         const int request = blockIdx.z;
@@ -1228,11 +1276,12 @@ namespace
         const int request_row_base = request * request_seq_len;
         const size_t request_state_stride =
             static_cast<size_t>(n_heads) * D_K * d_v;
+        const size_t bank = seats ? seats[request] : static_cast<unsigned>(request);
         const float *S_initial = initial_state +
-                                 static_cast<size_t>(request) * request_state_stride +
+                                 bank * request_state_stride +
                                  static_cast<size_t>(h) * D_K * d_v;
         float *S_updated = updated_state +
-                           static_cast<size_t>(request) * request_state_stride +
+                           bank * request_state_stride +
                            static_cast<size_t>(h) * D_K * d_v;
 
         extern __shared__ float smem[];
@@ -1434,12 +1483,13 @@ namespace
         int snapshot_stride_floats,
         int max_snapshot_rows,
         int request_count, int request_seq_len,
-        int n_heads, int d_v)
+        int n_heads, int d_v,
+        const std::uint32_t *__restrict__ seats)
     {
         cuda_gdn_chunk_forward_body<D_K, GDNRecurrenceStateLayout::KeyMajorValueContiguous> (
             Q, K, V, decay, beta, output, initial_state, updated_state,
             effective_seq_len_ptr, state_snapshots, snapshot_stride_floats,
-            max_snapshot_rows, request_count, request_seq_len, n_heads, d_v);
+            max_snapshot_rows, request_count, request_seq_len, n_heads, d_v, seats);
     }
 
     /**
@@ -1463,15 +1513,17 @@ namespace
         int snapshot_stride_floats,
         int max_snapshot_rows,
         int request_count, int request_seq_len,
-        int n_heads, int d_v)
+        int n_heads, int d_v,
+        const std::uint32_t *__restrict__ seats)
     {
         cuda_gdn_chunk_forward_body<D_K, GDNRecurrenceStateLayout::ValueMajorKeyContiguous> (
             Q, K, V, decay, beta, output, initial_state, updated_state,
             effective_seq_len_ptr, state_snapshots, snapshot_stride_floats,
-            max_snapshot_rows, request_count, request_seq_len, n_heads, d_v);
+            max_snapshot_rows, request_count, request_seq_len, n_heads, d_v, seats);
     }
 
     __global__ void cuda_gdn_prefill_preprocess_kernel(
+        const llaminar2::gdn::MergedPrefillSource source,
         float *__restrict__ Q,
         float *__restrict__ K,
         float *__restrict__ alpha,
@@ -1512,6 +1564,22 @@ namespace
 
         float *q_head = Q + row * qk_stride + h * d_k;
         float *k_head = K + row * qk_stride + h * d_k;
+        const float *q_source = q_head, *k_source = k_head;
+        if (source.merged)
+        {
+            const int key_width = source.key_heads * d_k;
+            const float *merged = source.merged +
+                static_cast<size_t>(row) * (2 * key_width + n_heads * source.value_width);
+            int source_head = (h + source.value_offset) % source.key_heads;
+            if (source_head < 0)
+                source_head += source.key_heads;
+            q_source = merged + source_head * d_k;
+            k_source = q_source + key_width;
+            const float *v_source = merged + 2 * key_width + h * source.value_width;
+            float *v_head = source.value + (static_cast<size_t>(row) * n_heads + h) * source.value_width;
+            for (int i = tid; i < source.value_width; i += block_size)
+                v_head[i] = v_source[i];
+        }
 
         // Decode uses one fixed warp to reduce D_K. Long prefill must use that
         // same tree so preprocessing does not introduce a batch-size-dependent
@@ -1526,7 +1594,7 @@ namespace
                 float q_sum = 0.0f;
                 for (int i = lane_id; i < d_k; i += 32)
                 {
-                    const float qv = q_head[i];
+                    const float qv = q_source[i];
                     q_sum += qv * qv;
                 }
                 for (int offset = 16; offset > 0; offset >>= 1)
@@ -1539,7 +1607,7 @@ namespace
             const float q_inv =
                 scale / sqrtf(norm_sum + 1e-6f);
             for (int i = tid; i < d_k; i += block_size)
-                q_head[i] *= q_inv;
+                q_head[i] = q_source[i] * q_inv;
             __syncthreads();
 
             if (tid < 32)
@@ -1547,7 +1615,7 @@ namespace
                 float k_sum = 0.0f;
                 for (int i = lane_id; i < d_k; i += 32)
                 {
-                    const float kv = k_head[i];
+                    const float kv = k_source[i];
                     k_sum += kv * kv;
                 }
                 for (int offset = 16; offset > 0; offset >>= 1)
@@ -1560,12 +1628,16 @@ namespace
             const float k_inv =
                 1.0f / sqrtf(norm_sum + 1e-6f);
             for (int i = tid; i < d_k; i += block_size)
-                k_head[i] *= k_inv;
+                k_head[i] = k_source[i] * k_inv;
         }
         else
         {
             for (int i = tid; i < d_k; i += block_size)
-                q_head[i] *= scale;
+            {
+                q_head[i] = q_source[i] * scale;
+                if (source.merged)
+                    k_head[i] = k_source[i];
+            }
         }
 
         if (tid == 0)
@@ -1593,8 +1665,15 @@ namespace
         const float *initial_conv_state,
         float *updated_conv_state,
         int channels, int kernel_size,
-        bool apply_silu)
+        bool apply_silu,
+        const std::uint32_t *__restrict__ seats)
     {
+        if (seats)
+        {
+            const size_t at = static_cast<size_t>(seats[0]) * channels * (kernel_size - 1);
+            initial_conv_state += at;
+            updated_conv_state += at;
+        }
         int ch = blockIdx.x * blockDim.x + threadIdx.x;
         if (ch >= channels)
             return;
@@ -1626,30 +1705,44 @@ namespace
         updated_conv_state[ch * ks_minus1 + ks_minus1 - 1] = raw_input;
     }
 
-    // =========================================================================
-    // Short Conv1d Kernel - Prefill (seq_len>1)
-    //
-    // One thread per (timestep, channel) pair.
-    // Performs full causal 1d convolution over sequence.
-    // =========================================================================
+    /** @brief Rows that one lane of the prefill convolution computes for its channel. */
+    constexpr int kShortConvPrefillRows = 8;
 
+    /**
+     * @brief Causal depthwise convolution of a prefill chunk, and the state it leaves behind.
+     *
+     * A lane owns one channel and kShortConvPrefillRows consecutive rows. Only the
+     * first rows of a chunk read the state from before it. The lanes that own them
+     * also write the state after the chunk, once they have read the old one, so no
+     * other lane can see it change. That needs no second kernel.
+     *
+     * @pre seq_len > kernel_size - 1, and the first block row holds all rows that
+     *      read the old state: kernel_size - 1 <= kShortConvPrefillRows.
+     */
     __global__ void cuda_short_conv1d_prefill_kernel(
         const float *__restrict__ input,  // [seq_len, channels]
         const float *__restrict__ weight, // [channels, kernel_size]
         const float *__restrict__ bias,   // [channels] or nullptr
         float *__restrict__ output,       // [seq_len, channels]
-        const float *__restrict__ initial_conv_state,
+        const float *initial_conv_state,
+        float *updated_conv_state,
         const int *__restrict__ effective_seq_len_ptr,
         float *__restrict__ state_snapshots,
         int snapshot_stride_floats,
         int max_snapshot_rows,
         int seq_len, int channels, int kernel_size,
-        bool apply_silu)
+        bool apply_silu,
+        const std::uint32_t *__restrict__ seats)
     {
-        int idx = blockIdx.x * blockDim.x + threadIdx.x;
+        if (seats)
+        {
+            const size_t at = static_cast<size_t>(seats[0]) * channels * (kernel_size - 1);
+            initial_conv_state += at;
+            updated_conv_state += at;
+        }
+        const int ch = blockIdx.x * blockDim.x + threadIdx.x;
         const int ks_minus1 = kernel_size - 1;
-        const int total = seq_len * channels;
-        if (idx >= total)
+        if (ch >= channels)
             return;
 
         int effective_seq_len = seq_len;
@@ -1658,44 +1751,44 @@ namespace
             const int raw_effective = *effective_seq_len_ptr;
             effective_seq_len = raw_effective < 1 ? 1 : (raw_effective > seq_len ? seq_len : raw_effective);
         }
+        const float *initial_state = initial_conv_state ? initial_conv_state + ch * ks_minus1 : nullptr;
+        // Row src_t of the history: this chunk, or the state from before it.
+        const auto history = [&](int src_t) {
+            return src_t >= 0 ? input[src_t * channels + ch] : (initial_state ? initial_state[ks_minus1 + src_t] : 0.0f);
+        };
 
-        int t = idx / channels;
-        int ch = idx % channels;
-
-        float sum = 0.0f;
-        if (t < effective_seq_len)
+        const int first_row = blockIdx.y * kShortConvPrefillRows;
+        for (int t = first_row; t < first_row + kShortConvPrefillRows && t < seq_len; ++t)
         {
-            for (int k = 0; k < kernel_size; k++)
+            float sum = 0.0f;
+            if (t < effective_seq_len)
             {
-                int src_t = t - ks_minus1 + k;
-                float val = 0.0f;
-                if (src_t >= 0)
-                    val = input[src_t * channels + ch];
-                else if (initial_conv_state)
-                    val = initial_conv_state[ch * ks_minus1 + ks_minus1 + src_t];
-                sum += val * weight[ch * kernel_size + k];
+                for (int k = 0; k < kernel_size; k++)
+                    sum += history(t - ks_minus1 + k) * weight[ch * kernel_size + k];
+                if (bias)
+                    sum += bias[ch];
+                if (apply_silu)
+                    sum = sum / (1.0f + expf(-sum));
             }
+            output[t * channels + ch] = sum;
 
-            if (bias)
-                sum += bias[ch];
-            if (apply_silu)
-                sum = sum / (1.0f + expf(-sum));
+            if (state_snapshots && t < effective_seq_len && t < max_snapshot_rows)
+            {
+                float *snapshot =
+                    state_snapshots +
+                    static_cast<size_t>(t) * static_cast<size_t>(snapshot_stride_floats) +
+                    static_cast<size_t>(ch) * static_cast<size_t>(ks_minus1);
+                for (int state_idx = 0; state_idx < ks_minus1; ++state_idx)
+                    snapshot[state_idx] = history(t - ks_minus1 + 1 + state_idx);
+            }
         }
-        output[t * channels + ch] = sum;
 
-        if (state_snapshots && t < effective_seq_len && t < max_snapshot_rows)
+        if (blockIdx.y == 0 && initial_state && updated_conv_state)
         {
-            float *snapshot =
-                state_snapshots +
-                static_cast<size_t>(t) * static_cast<size_t>(snapshot_stride_floats) +
-                static_cast<size_t>(ch) * static_cast<size_t>(ks_minus1);
+            // Ascending order reads each old entry before it is overwritten.
+            float *updated_state = updated_conv_state + ch * ks_minus1;
             for (int state_idx = 0; state_idx < ks_minus1; ++state_idx)
-            {
-                const int src_t = t - ks_minus1 + 1 + state_idx;
-                snapshot[state_idx] =
-                    (src_t >= 0) ? input[src_t * channels + ch]
-                                 : (initial_conv_state ? initial_conv_state[ch * ks_minus1 + ks_minus1 + src_t] : 0.0f);
-            }
+                updated_state[state_idx] = history(effective_seq_len - ks_minus1 + state_idx);
         }
     }
 
@@ -1722,8 +1815,15 @@ namespace
         int snapshot_stride_floats,
         int max_snapshot_rows,
         int seq_len, int channels, int kernel_size,
-        bool apply_silu)
+        bool apply_silu,
+        const std::uint32_t *__restrict__ seats)
     {
+        if (seats)
+        {
+            const size_t at = static_cast<size_t>(seats[0]) * channels * (kernel_size - 1);
+            initial_conv_state += at;
+            updated_conv_state += at;
+        }
         const int ch = blockIdx.x * blockDim.x + threadIdx.x;
         if (ch >= channels)
             return;
@@ -1824,39 +1924,6 @@ namespace
         }
     }
 
-    __global__ void cuda_short_conv1d_state_update_kernel(
-        const float *__restrict__ input,
-        const float *initial_conv_state,
-        float *updated_conv_state,
-        const int *__restrict__ effective_seq_len_ptr,
-        int seq_len, int channels, int kernel_size)
-    {
-        int ch = blockIdx.x * blockDim.x + threadIdx.x;
-        if (ch >= channels || !initial_conv_state || !updated_conv_state)
-            return;
-
-        const int ks_minus1 = kernel_size - 1;
-        if (ks_minus1 <= 0)
-            return;
-
-        int effective_seq_len = seq_len;
-        if (effective_seq_len_ptr)
-        {
-            const int raw_effective = *effective_seq_len_ptr;
-            effective_seq_len = raw_effective < 1 ? 1 : (raw_effective > seq_len ? seq_len : raw_effective);
-        }
-
-        const float *initial_state = initial_conv_state + ch * ks_minus1;
-        float *updated_state = updated_conv_state + ch * ks_minus1;
-        for (int state_idx = 0; state_idx < ks_minus1; ++state_idx)
-        {
-            const int src_t = effective_seq_len - ks_minus1 + state_idx;
-            updated_state[state_idx] =
-                (src_t >= 0 && src_t < effective_seq_len) ? input[src_t * channels + ch]
-                                                           : initial_state[ks_minus1 + src_t];
-        }
-    }
-
     /**
      * @brief Grouped short-conv for small request-local row groups.
      *
@@ -1880,7 +1947,9 @@ namespace
         int request_seq_len,
         int channels,
         int kernel_size,
-        bool apply_silu)
+        bool apply_silu,
+        const std::uint32_t *__restrict__ seats,
+        float *__restrict__ trace) // Rows that may not count: their input is kept, and the state stays.
     {
         const int ch = blockIdx.x * blockDim.x + threadIdx.x;
         const int request = blockIdx.y;
@@ -1891,7 +1960,7 @@ namespace
         if (ks_minus1 <= 0)
             return;
 
-        const int raw_real_len = request_seq_lens[request];
+        const int raw_real_len = request_seq_lens ? request_seq_lens[request] : request_seq_len;
         const int real_len =
             raw_real_len < 0 ? 0 :
             (raw_real_len > request_seq_len ? request_seq_len : raw_real_len);
@@ -1900,7 +1969,7 @@ namespace
             static_cast<size_t>(request_seq_len);
         const size_t element_base = row_base * static_cast<size_t>(channels);
         const size_t state_base =
-            static_cast<size_t>(request) *
+            static_cast<size_t>(seats ? seats[request] : static_cast<unsigned>(request)) *
             static_cast<size_t>(channels) *
             static_cast<size_t>(ks_minus1);
         const float *channel_initial_state =
@@ -1932,6 +2001,7 @@ namespace
                 if (apply_silu)
                     sum = sum / (1.0f + expf(-sum));
             }
+            if (trace) trace[element_base + static_cast<size_t>(t) * channels + ch] = input[element_base + static_cast<size_t>(t) * channels + ch];
             output[element_base + static_cast<size_t>(t) * channels + ch] = sum;
 
             const int snapshot_row =
@@ -1960,7 +2030,7 @@ namespace
         const bool terminal_state_is_snapshotted =
             state_snapshots != nullptr &&
             max_snapshot_rows >= request_count * request_seq_len;
-        if (!terminal_state_is_snapshotted)
+        if (!terminal_state_is_snapshotted && !trace)
         {
             for (int state_idx = 0; state_idx < ks_minus1; ++state_idx)
             {
@@ -2131,6 +2201,7 @@ namespace
      * later coalesced elements after the fixed reduction; arithmetic is unchanged
      * and no runtime-indexed local array imposes a hidden maximum group width.
      */
+    template <bool PublishQ8>
     __global__ void cuda_gated_rmsnorm_kernel(
         const float *__restrict__ input,
         const float *__restrict__ gate,
@@ -2143,7 +2214,8 @@ namespace
         int gamma_period, // gamma cycling period
         float eps,
         bool subtract_one,
-        llaminar2::GatedNormActivation gate_activation)
+        llaminar2::GatedNormActivation gate_activation,
+        llaminar2::ActivationQ8Target q8) // INT8 form of output for the next projection
     {
         int work_idx = blockIdx.x;
         if (work_idx >= total_work)
@@ -2214,7 +2286,11 @@ namespace
                     gate_act = 1.0f / (1.0f + expf(-gate_val));
                 else
                     gate_act = gate_val;
-                output[offset + j] = normalized * gamma_eff * gate_act;
+                const float value = normalized * gamma_eff * gate_act;
+                output[offset + j] = value;
+                if constexpr (PublishQ8)
+                    llaminar2::cuda::retained_projection::publishDenseK32Warp(
+                        q8, value, t, g * norm_dim + j - lane_id, static_cast<unsigned>(lane_id));
             }
         }
     }
@@ -2225,17 +2301,26 @@ namespace
     // output[i] = sigmoid(gate[i]) * input[i]
     // =========================================================================
 
+    template <bool PublishQ8>
     __global__ void cuda_attention_output_gate_kernel(
         const float *__restrict__ input,
         const float *__restrict__ gate,
         float *__restrict__ output,
-        int size)
+        int size,
+        llaminar2::ActivationQ8Target q8) // INT8 form of output for the next projection
     {
         int idx = blockIdx.x * blockDim.x + threadIdx.x;
         if (idx < size)
         {
             float sig = 1.0f / (1.0f + expf(-gate[idx]));
-            output[idx] = sig * input[idx];
+            const float value = sig * input[idx];
+            output[idx] = value;
+            if constexpr (PublishQ8)
+            {
+                const int lane = threadIdx.x & 31, first = idx - lane;
+                llaminar2::cuda::retained_projection::publishDenseK32Warp(
+                    q8, value, first / q8.columns, first % q8.columns, static_cast<unsigned>(lane));
+            }
         }
     }
 
@@ -2861,7 +2946,8 @@ extern "C"
         int max_snapshot_rows,
         const int *device_effective_seq_len,
         void *stream,
-        GDNRecurrenceStateLayout state_layout = GDNRecurrenceStateLayout::KeyMajorValueContiguous)
+        GDNRecurrenceStateLayout state_layout = GDNRecurrenceStateLayout::KeyMajorValueContiguous,
+        const llaminar2::gdn::MergedPrefillSource &source = {})
     {
         if (!llaminar2::validGDNRecurrenceStateLayout(state_layout)) return false;
         if (!Q || !K || !V || !alpha || !beta_raw || !A_log || !dt_bias ||
@@ -2888,7 +2974,10 @@ extern "C"
          * schedule. Ordinary long prefill has no complete capture matrix and
          * retains the throughput-oriented row-split implementation below.
          */
-        if (request_seq_len <= 8 || complete_verifier_capture)
+        const bool scalar_recurrence = request_seq_len <= 8 || complete_verifier_capture;
+        if (source.merged && (scalar_recurrence || !source.value || source.key_heads <= 0 || source.value_width != d_v))
+            return false; // The scalar recurrence reads split rows only.
+        if (scalar_recurrence)
         {
             if (llaminar2::debugEnv().runtime_debug.cuda_gdn_pointer_trace)
             {
@@ -2935,7 +3024,7 @@ extern "C"
 
         const int preprocess_blocks = seq_len * n_heads;
         cuda_gdn_prefill_preprocess_kernel<<<preprocess_blocks, 64, 0, (cudaStream_t)stream>>>(
-            const_cast<float *>(Q), const_cast<float *>(K),
+            source, const_cast<float *>(Q), const_cast<float *>(K),
             const_cast<float *>(alpha), const_cast<float *>(beta_raw),
             A_log, dt_bias,
             device_effective_seq_len,
@@ -2963,7 +3052,7 @@ extern "C"
                     snapshot_stride_floats,
                     max_snapshot_rows,
                     request_count, request_seq_len,
-                    n_heads, d_v);
+                    n_heads, d_v, llaminar2::SeatStateScope::seats());
             break;
         case 128:
             cuda_gdn_chunk_forward_kernel<128>
@@ -2975,7 +3064,7 @@ extern "C"
                     snapshot_stride_floats,
                     max_snapshot_rows,
                     request_count, request_seq_len,
-                    n_heads, d_v);
+                    n_heads, d_v, llaminar2::SeatStateScope::seats());
             break;
         default:
             fprintf(
@@ -2999,7 +3088,7 @@ extern "C"
                     snapshot_stride_floats,
                     max_snapshot_rows,
                     request_count, request_seq_len,
-                    n_heads, d_v);
+                    n_heads, d_v, llaminar2::SeatStateScope::seats());
             break;
         case 128:
             cuda_gdn_value_major_chunk_forward_kernel<128>
@@ -3011,7 +3100,7 @@ extern "C"
                     snapshot_stride_floats,
                     max_snapshot_rows,
                     request_count, request_seq_len,
-                    n_heads, d_v);
+                    n_heads, d_v, llaminar2::SeatStateScope::seats());
             break;
         default:
             fprintf(
@@ -3190,7 +3279,7 @@ extern "C"
                     state_snapshots,
                     snapshot_stride_floats,
                     max_snapshot_rows,
-                    seq_len, channels, kernel_size, apply_silu);
+                    seq_len, channels, kernel_size, apply_silu, llaminar2::SeatStateScope::seats());
             };
             if (input == output)
                 submit.template operator()<true>();
@@ -3204,7 +3293,7 @@ extern "C"
             cuda_short_conv1d_decode_kernel<<<blocks, threads, 0, (cudaStream_t)stream>>>(
                 input, weight, bias, output,
                 initial_conv_state, updated_conv_state,
-                channels, kernel_size, apply_silu);
+                channels, kernel_size, apply_silu, llaminar2::SeatStateScope::seats());
         }
         else if (seq_len <= 4)
         {
@@ -3218,7 +3307,7 @@ extern "C"
                     state_snapshots,
                     snapshot_stride_floats,
                     max_snapshot_rows,
-                    seq_len, channels, kernel_size, apply_silu);
+                    seq_len, channels, kernel_size, apply_silu, llaminar2::SeatStateScope::seats());
             };
             if (input == output && llaminar2::gdn::usesInPlaceShortConvHistory(seq_len, kernel_size))
                 submit.template operator()<true>();
@@ -3227,20 +3316,21 @@ extern "C"
         }
         else
         {
-            int total = seq_len * channels;
-            int threads = 256;
-            int blocks = (total + threads - 1) / threads;
-            cuda_short_conv1d_prefill_kernel<<<blocks, threads, 0, (cudaStream_t)stream>>>(
-                input, weight, bias, output, initial_conv_state,
+            if (kernel_size - 1 > kShortConvPrefillRows || seq_len < kernel_size)
+            {
+                fprintf(stderr, "[cudaGDN_short_conv1d] kernel size %d is not supported for %d rows\n", kernel_size, seq_len);
+                return false;
+            }
+            const int threads = 256;
+            const dim3 grid((channels + threads - 1) / threads,
+                            (seq_len + kShortConvPrefillRows - 1) / kShortConvPrefillRows);
+            cuda_short_conv1d_prefill_kernel<<<grid, threads, 0, (cudaStream_t)stream>>>(
+                input, weight, bias, output, initial_conv_state, updated_conv_state,
                 nullptr,
                 state_snapshots,
                 snapshot_stride_floats,
                 max_snapshot_rows,
-                seq_len, channels, kernel_size, apply_silu);
-            int state_blocks = (channels + threads - 1) / threads;
-            cuda_short_conv1d_state_update_kernel<<<state_blocks, threads, 0, (cudaStream_t)stream>>>(
-                input, initial_conv_state, updated_conv_state, nullptr,
-                seq_len, channels, kernel_size);
+                seq_len, channels, kernel_size, apply_silu, llaminar2::SeatStateScope::seats());
         }
 
         cudaError_t err = cudaGetLastError();
@@ -3285,7 +3375,7 @@ extern "C"
                     state_snapshots,
                     snapshot_stride_floats,
                     max_snapshot_rows,
-                    seq_len, channels, kernel_size, apply_silu);
+                    seq_len, channels, kernel_size, apply_silu, llaminar2::SeatStateScope::seats());
             };
             if (input == output)
                 submit.template operator()<true>();
@@ -3299,7 +3389,7 @@ extern "C"
             cuda_short_conv1d_decode_kernel<<<blocks, threads, 0, (cudaStream_t)stream>>>(
                 input, weight, bias, output,
                 initial_conv_state, updated_conv_state,
-                channels, kernel_size, apply_silu);
+                channels, kernel_size, apply_silu, llaminar2::SeatStateScope::seats());
         }
         else if (seq_len <= 4)
         {
@@ -3313,7 +3403,7 @@ extern "C"
                     state_snapshots,
                     snapshot_stride_floats,
                     max_snapshot_rows,
-                    seq_len, channels, kernel_size, apply_silu);
+                    seq_len, channels, kernel_size, apply_silu, llaminar2::SeatStateScope::seats());
             };
             if (input == output && llaminar2::gdn::usesInPlaceShortConvHistory(seq_len, kernel_size))
                 submit.template operator()<true>();
@@ -3322,21 +3412,21 @@ extern "C"
         }
         else
         {
-            int total = seq_len * channels;
-            int threads = 256;
-            int blocks = (total + threads - 1) / threads;
-            cuda_short_conv1d_prefill_kernel<<<blocks, threads, 0, (cudaStream_t)stream>>>(
-                input, weight, bias, output, initial_conv_state,
+            if (kernel_size - 1 > kShortConvPrefillRows || seq_len < kernel_size)
+            {
+                fprintf(stderr, "[cudaGDN_short_conv1d] kernel size %d is not supported for %d rows\n", kernel_size, seq_len);
+                return false;
+            }
+            const int threads = 256;
+            const dim3 grid((channels + threads - 1) / threads,
+                            (seq_len + kShortConvPrefillRows - 1) / kShortConvPrefillRows);
+            cuda_short_conv1d_prefill_kernel<<<grid, threads, 0, (cudaStream_t)stream>>>(
+                input, weight, bias, output, initial_conv_state, updated_conv_state,
                 device_effective_seq_len,
                 state_snapshots,
                 snapshot_stride_floats,
                 max_snapshot_rows,
-                seq_len, channels, kernel_size, apply_silu);
-            int state_blocks = (channels + threads - 1) / threads;
-            cuda_short_conv1d_state_update_kernel<<<state_blocks, threads, 0, (cudaStream_t)stream>>>(
-                input, initial_conv_state, updated_conv_state,
-                device_effective_seq_len,
-                seq_len, channels, kernel_size);
+                seq_len, channels, kernel_size, apply_silu, llaminar2::SeatStateScope::seats());
         }
 
         cudaError_t err = cudaGetLastError();
@@ -3368,12 +3458,12 @@ extern "C"
         float *state_snapshots,
         int snapshot_stride_floats,
         int max_snapshot_rows,
-        int device_idx, void *stream)
+        int device_idx, void *stream, float *trace)
     {
         cudaSetDevice(device_idx);
         if (!input || !weight || !output ||
             !initial_request_states || !updated_request_states ||
-            !device_request_seq_lens || !stream ||
+            (!device_request_seq_lens && !llaminar2::SeatStateScope::seats()) || !stream ||
             request_count <= 0 || request_seq_len <= 0 ||
             channels <= 0 || kernel_size <= 1)
         {
@@ -3399,7 +3489,13 @@ extern "C"
                 device_request_seq_lens,
                 state_snapshots, snapshot_stride_floats, max_snapshot_rows,
                 request_count, request_seq_len,
-                channels, kernel_size, apply_silu);
+                channels, kernel_size, apply_silu, llaminar2::SeatStateScope::seats(), trace);
+        }
+        else if (llaminar2::SeatStateScope::seats())
+        {
+            fprintf(stderr, "[cudaGDN_short_conv1d_batched] chunks of %d rows for %d requests have no form with state by seat\n",
+                request_seq_len, request_count);
+            return false;
         }
         else
         {
@@ -3447,10 +3543,12 @@ extern "C"
         float *output,
         int seq_len, int d_model, int norm_dim, int gamma_period,
         float eps, bool subtract_one, llaminar2::GatedNormActivation gate_activation,
-        int device_idx, void *stream)
+        int device_idx, void *stream, const llaminar2::ActivationQ8Target *q8)
     {
         if (!stream || !llaminar2::validGatedNormActivation(gate_activation))
             return false; // Exact-stream and immutable-policy contracts are mandatory.
+        if (q8 && (q8->rows != seq_len || q8->columns != d_model || norm_dim % 32 || d_model % norm_dim))
+            return false;
 
         cudaSetDevice(device_idx);
 
@@ -3459,10 +3557,16 @@ extern "C"
         int threads = (norm_dim <= 128) ? 128 : 256;
         int blocks = total_work;
 
-        cuda_gated_rmsnorm_kernel<<<blocks, threads, 0, (cudaStream_t)stream>>>(
-            input, gate, gamma, output,
-            total_work, n_groups, norm_dim, d_model, gamma_period,
-            eps, subtract_one, gate_activation);
+        if (q8)
+            cuda_gated_rmsnorm_kernel<true><<<blocks, threads, 0, (cudaStream_t)stream>>>(
+                input, gate, gamma, output,
+                total_work, n_groups, norm_dim, d_model, gamma_period,
+                eps, subtract_one, gate_activation, *q8);
+        else
+            cuda_gated_rmsnorm_kernel<false><<<blocks, threads, 0, (cudaStream_t)stream>>>(
+                input, gate, gamma, output,
+                total_work, n_groups, norm_dim, d_model, gamma_period,
+                eps, subtract_one, gate_activation, {});
 
         cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess)
@@ -3476,15 +3580,21 @@ extern "C"
     bool cudaGDN_attention_output_gate(
         const float *input, const float *gate, float *output,
         int size,
-        int device_idx, void *stream)
+        int device_idx, void *stream, const llaminar2::ActivationQ8Target *q8)
     {
+        if (q8 && (q8->columns % 32 || q8->rows * q8->columns != size))
+            return false;
         cudaSetDevice(device_idx);
 
         int threads = 256;
         int blocks = (size + threads - 1) / threads;
 
-        cuda_attention_output_gate_kernel<<<blocks, threads, 0, (cudaStream_t)stream>>>(
-            input, gate, output, size);
+        if (q8)
+            cuda_attention_output_gate_kernel<true><<<blocks, threads, 0, (cudaStream_t)stream>>>(
+                input, gate, output, size, *q8);
+        else
+            cuda_attention_output_gate_kernel<false><<<blocks, threads, 0, (cudaStream_t)stream>>>(
+                input, gate, output, size, {});
 
         cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess)
@@ -3562,13 +3672,13 @@ extern "C"
 namespace llaminar2::gdn
 {
     /**
-     * @brief Enqueue ordinary M1 recurrence directly over borrowed merged QKV.
+     * @brief Enqueue the same few recurrence rows of each request directly over borrowed merged QKV.
      * @param p Bound physical input, live/speculative state and snapshot envelope.
      * @param stream Exact caller-owned non-default CUDA stream.
      * @return False on invalid immutable admission or native enqueue failure.
      * @details Caller has already selected the CUDA device and resolved native
-     * state authority. This slice admits one ordinary row only; prefill and
-     * grouped/request-batched entrypoints retain their existing implementations.
+     * state authority. The rows of a request run one after another in each block, so this is for a few of
+     * them; longer chunks retain their existing implementations.
      * No allocation, transfer, synchronization or implicit alternate is used.
      */
     bool launchCUDAMergedRecurrence(const MergedRecurrenceInput& p, void* stream)
@@ -3578,7 +3688,7 @@ namespace llaminar2::gdn
             reinterpret_cast<std::uintptr_t>(stream) <= 2 ||
             !p.merged || !p.alpha || !p.beta_raw || !p.A_log || !p.dt_bias ||
             !p.output || !p.initial_state || !p.updated_state ||
-            p.rows.requests() != 1 || p.rows.rowsPerRequest() != 1 ||
+            p.rows.requests() < 1 || p.rows.rowsPerRequest() < 1 ||
             (p.key_width != 64 && p.key_width != 128) ||
             !validMergedRecurrenceStorage(p))
             return false;
@@ -3588,30 +3698,44 @@ namespace llaminar2::gdn
             (p.snapshots && (p.snapshot_stride_floats < state_floats ||
                              p.max_snapshot_rows < 1)))
             return false;
-        const dim3 grid(p.value_heads,
+        const dim3 grid(p.rows.requests() * p.value_heads,
             1 + (p.value_width - 1) / kGdnRecurrentColumnsPerBlock);
         const size_t shared_bytes =
             static_cast<size_t>(2 * p.key_width + 2 * kGdnRecurrentThreads) *
             sizeof(float);
         const auto native_stream = static_cast<cudaStream_t>(stream);
+        if (p.trace)
+        {
+            if (!llaminar2::SeatStateScope::seats() || p.rows.lengthOwner() || p.snapshots) return false;
+            const auto launch = [&]<int DK, GDNRecurrenceStateLayout Axes>() {
+                cuda_gdn_traced_recurrent_step_kernel<DK, Axes><<<grid, kGdnRecurrentThreads, shared_bytes, native_stream>>>(
+                    p.merged, p.alpha, p.beta_raw, p.A_log, p.dt_bias, p.output, p.initial_state, p.trace, p.rows.requests(), p.rows.rowsPerRequest(),
+                    p.value_heads, p.value_width, p.use_qk_l2norm, p.key_heads, p.global_value_offset, llaminar2::SeatStateScope::seats());
+            };
+            constexpr auto keys = GDNRecurrenceStateLayout::KeyMajorValueContiguous, values = GDNRecurrenceStateLayout::ValueMajorKeyContiguous;
+            const bool key_major = p.recurrence_layout == keys;
+            if (p.key_width == 64) key_major ? launch.template operator()<64, keys>() : launch.template operator()<64, values>();
+            else key_major ? launch.template operator()<128, keys>() : launch.template operator()<128, values>();
+            return cudaGetLastError() == cudaSuccess;
+        }
 #define LLAMINAR_LAUNCH_CUDA_GDN_MERGED(DK, OUT_OF_PLACE)                    \
         cuda_gdn_merged_recurrent_step_kernel<DK, OUT_OF_PLACE>              \
             <<<grid, kGdnRecurrentThreads, shared_bytes, native_stream>>>(     \
                 p.merged, nullptr, nullptr, p.alpha, p.beta_raw, p.A_log,      \
                 p.dt_bias, p.output, p.initial_state, p.updated_state,         \
-                1, 1, p.value_heads, p.value_width, p.use_qk_l2norm,           \
+                p.rows.requests(), p.rows.rowsPerRequest(), p.value_heads, p.value_width, p.use_qk_l2norm, \
                 p.rows.lengthOwner(), 0, p.snapshots,                        \
                 p.snapshot_stride_floats, p.max_snapshot_rows,               \
-                p.key_heads, p.global_value_offset)
+                p.key_heads, p.global_value_offset, llaminar2::SeatStateScope::seats())
 #define LLAMINAR_LAUNCH_CUDA_GDN_VALUE_MERGED(DK, OUT_OF_PLACE)                    \
         cuda_gdn_value_major_merged_recurrent_step_kernel<DK, OUT_OF_PLACE>              \
             <<<grid, kGdnRecurrentThreads, shared_bytes, native_stream>>>(     \
                 p.merged, nullptr, nullptr, p.alpha, p.beta_raw, p.A_log,      \
                 p.dt_bias, p.output, p.initial_state, p.updated_state,         \
-                1, 1, p.value_heads, p.value_width, p.use_qk_l2norm,           \
+                p.rows.requests(), p.rows.rowsPerRequest(), p.value_heads, p.value_width, p.use_qk_l2norm, \
                 p.rows.lengthOwner(), 0, p.snapshots,                        \
                 p.snapshot_stride_floats, p.max_snapshot_rows,               \
-                p.key_heads, p.global_value_offset)
+                p.key_heads, p.global_value_offset, llaminar2::SeatStateScope::seats())
         if (p.recurrence_layout == GDNRecurrenceStateLayout::KeyMajorValueContiguous)
         {
 
@@ -3716,6 +3840,19 @@ namespace llaminar2::gdn
             p.heads, p.key_width, p.value_width, p.normalize_qk,
             p.snapshots, p.snapshot_stride_floats, p.max_snapshot_rows,
             p.rows.lengthOwner(), stream, p.recurrence_layout);
+    }
+
+    bool launchCUDAMergedPrefill(const PlanarRecurrenceInput &p, const MergedPrefillSource &source, void *stream)
+    {
+        if (reinterpret_cast<std::uintptr_t>(stream) <= 2 || !source.merged ||
+            !validPlanarRecurrenceStorage(p) || !validCUDAPlanarPreprocessStorage(p)) return false;
+        return cuda_gdn_chunk_forward_batched_route(
+            p.query, p.key, p.value, p.alpha, p.beta_raw, p.A_log, p.dt_bias,
+            p.output, p.initial_state, p.updated_state,
+            p.rows.physicalRows(), p.rows.requests(), p.rows.rowsPerRequest(),
+            p.heads, p.key_width, p.value_width, p.normalize_qk,
+            p.snapshots, p.snapshot_stride_floats, p.max_snapshot_rows,
+            p.rows.lengthOwner(), stream, p.recurrence_layout, source);
     }
 
 }

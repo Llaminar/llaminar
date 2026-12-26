@@ -26,6 +26,8 @@
  * admitted CPU verifier instead borrows those committed banks for reading and
  * orders disjoint tentative producers before it returns.
  */
+#include "execution/compute_stages/stages/PooledKVBlockForward.h"
+#include "execution/serving/CPUServingStateBank.h"
 #include "DeepSeekV4Graph.h"
 #include "DeepSeekV4Hyperconnection.h"
 #include "execution/compute_stages/stages/deepseek4/DeepSeekV4GridVisitBinding.h"
@@ -398,7 +400,10 @@ GraphResolverConfig DeepSeekV4Graph::getResolverConfig(int seq_len) const
     const auto model = DeepSeekV4MemoryGeometry::fromConfig(*core_.config().deepseek_v4)
         .withIndexerStorage(deepseek4::indexerStorage(countedRoutedArithmetic()));
     const int rows = std::max(resolver.seq_len, core_.config().max_activation_rows);
-    applyDeepSeekV4BufferGeometry(resolver, model, rows, core_.config().max_seq_len, attentionShard(core_.config().default_device));
+    applyDeepSeekV4BufferGeometry(resolver, model, rows,
+        deepSeekV4BankContext(core_.config().paged_serving_state, core_.config().max_seq_len),
+        attentionShard(core_.config().default_device));
+    applyDeepSeekV4RequestContext(resolver, model, rows, core_.config().max_seq_len);
     // The persistent attention banks are written by participant-local device
     // stages. CPU participants still own ordinary host storage for them.
     for (const auto id : {BufferId::DSV4_RAW_RING, BufferId::DSV4_COMP_POOL, BufferId::DSV4_IDX_POOL,
@@ -1176,16 +1181,40 @@ std::optional<IntInput> DeepSeekV4Graph::imageTokens(int rows, DeviceId device) 
 DeepSeekV4StateLayout DeepSeekV4Graph::stateLayout() const
 {
     const auto &m = *core_.config().deepseek_v4;
-    auto layout = deepSeekV4StateLayout(m, 1, core_.config().max_seq_len,
+    const bool paged = core_.config().paged_serving_state;
+    const int context = core_.config().max_seq_len;
+    auto layout = deepSeekV4StateLayout(m, 1, deepSeekV4BankContext(paged, context),
         deepseek4::indexerStorage(countedRoutedArithmetic()));
     // The admitted score scratch fixes the bounded indexer pass height.
     const auto *scores = core_.buffers().layer_buffers.get(BufferId::DSV4_IDX_SCORES);
     if (!scores)
         throw std::invalid_argument("DeepSeek-V4 graph requires its admitted indexer score scratch");
-    if (scores->numel() % static_cast<std::size_t>(layout.csaPoolRows) != 0)
+    const auto blocks = static_cast<std::size_t>((context + 3) / 4);
+    if (scores->numel() % blocks != 0)
         throw std::logic_error("DeepSeek-V4 indexer score scratch is not a whole number of pool rows");
-    layout.indexerScoreRows = static_cast<int>(scores->numel() / static_cast<std::size_t>(layout.csaPoolRows));
+    layout.indexerScoreRows = static_cast<int>(scores->numel() / blocks);
     return layout;
+}
+
+void DeepSeekV4Graph::bindServingState(ComputeGraph &graph, int layer, const std::string &prefix) const
+{
+    const auto &input = core_.modelForwardInput();
+    if (!input.serving_state)
+        throw std::logic_error("A DeepSeek-V4 serving graph needs the state of its requests");
+    const auto at = DeepSeekV4MemoryGeometry::fromConfig(*core_.config().deepseek_v4).servingLayer(layer);
+    std::vector<DeepSeekV4PrimitiveStage::ServingState> requests;
+    for (auto *seat : input.servingSeats())
+    {
+        const auto region = [&](std::size_t index) { return input.serving_state->region(seat->slot(), at.region + index); };
+        auto &request = requests.emplace_back(DeepSeekV4PrimitiveStage::ServingState{.seat = seat, .ring = region(0)});
+        if (at.pool >= 0) request.main = {at.pool, region(1), region(2)};
+        if (at.indexer >= 0) request.indexer = {at.indexer, region(3), region(4)};
+    }
+    // The pages take the compressed kv of a layer before its indexer keys.
+    if (at.indexer >= 0) graph.addDependency(prefix + "idx_pool", prefix + "comp_pool");
+    for (const auto &name : graph.getExecutionOrder())
+        if (name.starts_with(prefix))
+            if (auto *stage = dynamic_cast<DeepSeekV4PrimitiveStage *>(graph.getNode(name)->stage.get())) stage->bindServing(requests);
 }
 
 ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
@@ -1195,8 +1224,8 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
 {
     (void)sequence_lengths;
     (void)sequence_lengths_device; // Row counts come from modelExtensionRows (one row authority).
-    if (batch_size != 1)
-        throw std::invalid_argument("DeepSeek-V4 graphs currently admit exactly one request per graph");
+    if (batch_size != 1 && !core_.config().paged_serving_state)
+        throw std::invalid_argument("DeepSeek-V4 graphs admit several requests only with paged serving state");
     const auto &m = *core_.config().deepseek_v4;
     const auto &policy = m.layer(layer_idx);
     const int rows = seq_len * batch_size;
@@ -1318,6 +1347,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
             .k = static_cast<int>(weight->tensor->shape()[1]),
             .a_buffer_id = buffers.idFor(input),
             .c_buffer_id = buffers.idFor(output),
+            .force_decode_equivalent_verifier_prefill = core_.config().serving_group_decode,
             .prepared_ref = core_.preparedRefForGraphWeight(weight, device),
             .prepared_store = core_.preparedWeightStore(),
         };
@@ -1615,6 +1645,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     // Bank writers read this layer's K_PROJ / compressor scratch: the next
     // layer (ordered after this terminal) must not overwrite it earlier.
     for (const auto &writer : bank_writers) graph.addDependency(wo_b, writer);
+    if (core_.config().paged_serving_state) bindServingState(graph, layer_idx, prefix);
 
     auto attentionResult = wo_b;
     if (tp)
