@@ -2,6 +2,7 @@
  * @file Test__DeepSeekV4DrafterManifestContract.cpp
  * @brief Authenticate explicit DSpark directory pairing without payloads or devices.
  */
+#include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
 #include "models/deepseek4/DeepSeekV4SpeculativePrice.h"
 #include "DeepSeekV4MetadataFixture.h"
 #include "models/deepseek4/DeepSeekV4DrafterManifest.h"
@@ -915,6 +916,12 @@ TEST(DeepSeekV4SpeculationPlanning, ResolvesTensorParallelPlacementsOnEveryRank)
                 card.compute_units = 132;
                 card.compute_capability_major = 9;
                 card.compute_capability_minor = 0;
+            }
+            if constexpr (!deepseek4::kDeepSeekV4HopperSplitCompiled)
+            {
+                // Without the Hopper prefill kernels the target itself is refused on these cards, with or without a drafter.
+                EXPECT_THROW((void)resolveWith(shared, hopper, 0, still), std::invalid_argument);
+                continue;
             }
             auto unequal = hopper;
             unequal.ranks.front().gpus.back().compute_capability_major = 8;
