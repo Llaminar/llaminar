@@ -13,6 +13,7 @@
  */
 
 #include "ShortConv1dStage.h"
+#include "kernels/common/HostRequestRows.h"
 #include "kernels/common/SeatStateScope.h"
 #ifdef HAVE_ROCM
 #include "kernels/rocm/gdn/ROCmShortConvolution.h"
@@ -49,6 +50,11 @@ namespace llaminar2
          * request_count is fixed by graph construction and is always positive
          * for a valid stage.
          */
+        if (params_.requests_without_stride)
+        {
+            params_.seq_len = std::max(0, seq_len); // All rows. The kernel compares them with the rows of the requests.
+            return;
+        }
         params_.request_seq_len = seq_len;
         if (seq_len <= 0 ||
             params_.request_count <= 0 ||
@@ -509,18 +515,19 @@ namespace llaminar2
         const int state=params_.channels*std::max(0,params_.kernel_size-1);
         const auto live=cpuRequestStates(params_.serving_row_states,params_.kernel,params_.conv_state,requests,state);
         const auto *capture=cpuVerifierStateCaptureSource();
-        const int stride=params_.request_seq_len;
-        if(!capture || stride<=0 || live.empty() ||
+        if(!capture || live.empty() ||
             verifier_capture_state_size_bound_<state ||
             (params_.request_seq_lens_host && params_.request_seq_lens_host->size()!=std::size_t(requests)))return false;
+        const std::vector<int> full_rows(params_.request_seq_lens_host ? 0 : static_cast<std::size_t>(requests),params_.request_seq_len);
+        HostRequestRows layout_of_rows;
+        if(!layout_of_rows.assign(params_.seq_len,params_.requests_without_stride ? 0 : params_.request_seq_len,
+            params_.request_seq_lens_host ? *params_.request_seq_lens_host : full_rows))return false;
         // Only address metadata is borrowed from the current owner. No shared
         // backend workspace is rebound, and every request is checked before
         // the publisher can write any accepted state or clear capture bindings.
         for(int request=0;request<requests;++request) {
-            const int row=rows[request];
-            const int rows_used=params_.request_seq_lens_host ? (*params_.request_seq_lens_host)[request] : stride;
-            const auto first=std::int64_t(request)*stride;
-            if(rows_used<0 || rows_used>stride || (row>=0 && (row<first || row>=first+rows_used || row>=verifier_capture_rows_bound_)))return false;
+            const int row=rows[request],rows_used=layout_of_rows.live(request),first=layout_of_rows.first(request);
+            if(row>=0 && (row<first || row>=first+rows_used || row>=verifier_capture_rows_bound_))return false;
             if(row<0)continue;
             const auto *selected=capture+std::size_t(row)*verifier_capture_state_size_bound_;
             for(auto *destination:live[std::size_t(request)])
@@ -905,8 +912,10 @@ namespace llaminar2
 
         const bool request_batched =
             params_.request_count > 1 &&
-            params_.request_seq_len > 0 &&
-            params_.seq_len == params_.request_count * params_.request_seq_len;
+            (params_.requests_without_stride ||
+             (params_.request_seq_len > 0 &&
+              params_.seq_len == params_.request_count * params_.request_seq_len));
+        const int request_stride = params_.requests_without_stride ? 0 : params_.request_seq_len;
         if (params_.request_count > 1 && !request_batched)
         {
             LOG_ERROR("[ShortConv1dStage] Request-batched CPU short-conv requires flattened "
@@ -954,7 +963,7 @@ namespace llaminar2
                     input_data, weight_data, bias_data,
                     output_data, params_.conv_state,
                     params_.seq_len, params_.request_count,
-                    params_.request_seq_len, params_.channels,
+                    request_stride, params_.channels,
                     params_.kernel_size,
                     params_.request_seq_lens_host->data(),
                     /*apply_silu=*/true);

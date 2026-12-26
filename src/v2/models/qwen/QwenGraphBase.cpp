@@ -24,6 +24,7 @@
 #include "../../memory/BufferId.h"
 #include "../../utils/Logger.h"
 
+#include <numeric>
 #include <algorithm>
 #include <stdexcept>
 #include <string>
@@ -1083,12 +1084,15 @@ namespace llaminar2
             ? forward_input_construction_->pooled_kv : nullptr;
         const auto *pooled_group = forward_input_construction_
             ? forward_input_construction_->pooled_kv_group : nullptr;
+        const auto *row_counts = forward_input_construction_ ? forward_input_construction_->serving_row_counts : nullptr;
         if (pooled || pooled_group)
         {
             if (!device.is_cpu() || kv_cache || (pooled && pooled_group) ||
                 (pooled && batch_size != 1) ||
                 (pooled_group && (pooled_group->empty() ||
-                    pooled_group->size() != static_cast<std::size_t>(batch_size))))
+                    pooled_group->size() != static_cast<std::size_t>(row_counts ? row_counts->size() : batch_size))) ||
+                (row_counts && (pooled || batch_size != 1 ||
+                    std::accumulate(row_counts->begin(), row_counts->end(), 0) != seq_len)))
                 throw std::invalid_argument("Packed KV requires one CPU seat per live request, without a ring cache");
 
             const std::span<PooledKVBlockForward *const> members = pooled
@@ -1096,16 +1100,19 @@ namespace llaminar2
                 : std::span<PooledKVBlockForward *const>(*pooled_group);
             if (!members.front()) throw std::invalid_argument("Packed KV forward has no owner");
             std::string dependency = rope_dependency;
+            int next_row = 0;
             for (std::size_t row = 0; row < members.size(); ++row)
             {
                 auto *member = members[row];
+                const int live_rows = row_counts ? (*row_counts)[row] : seq_len;
+                const int first_row = std::exchange(next_row, next_row + live_rows);
                 if (!member || member->pool() != members.front()->pool() || member->table() != members.front()->table())
                     throw std::invalid_argument("Packed KV forward members must share one native authority");
                 const auto node = pooled ? prefix + "kv_append" : prefix + "kv_append_r" + std::to_string(row);
                 graph.addNode(node, ComputeStageFactory::createPooledKVAppend({
                     .device_id = device, .K = buffers.K, .V = buffers.V, .forward = member,
-                    .layer_idx = pooledKVLayerFor(*member, kv_stage_layer), .live_rows = seq_len,
-                    .row_offset = static_cast<int>(row) * seq_len, .kv_rotation = config_.kv_rotation,
+                    .layer_idx = pooledKVLayerFor(*member, kv_stage_layer), .live_rows = live_rows,
+                    .row_offset = first_row, .kv_rotation = config_.kv_rotation,
                     .turboquant_ctx = config_.turboquant_ctx,
                     // A KV-only predictor graph has no attention reader of the layer; sparse
                     // attention reads the rows of the completed one.

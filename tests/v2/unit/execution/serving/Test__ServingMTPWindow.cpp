@@ -53,6 +53,8 @@ public:
     int refused_slot = -1;           ///< The pool has no room for this seat's verifiers.
     std::size_t drafts = 0, verifiers = 0, shortened = 0;
     std::size_t draft_calls = 0, verifier_calls = 0;
+    bool row_list = true;            ///< Requests with different numbers of drafts share a verifier.
+    std::size_t uneven = 0;          ///< Requests with other row numbers than the first one of their verifier.
 
     // Rows
     bool forwardServingRows(const std::vector<int> &slots, const std::vector<std::vector<int>> &rows) override
@@ -104,21 +106,24 @@ public:
         }
         return true;
     }
-    bool forwardServingVerifier(std::span<const int> slots, std::span<const std::int32_t> rows) override
+    bool sharesVerifierAcrossDraftCounts() const override { return row_list; }
+    bool forwardServingVerifier(std::span<const ServingVerifierRequest> requests) override
     {
         EXPECT_TRUE(staged_.empty()) << "the last verifier has been settled";
-        if (std::ranges::contains(slots, refused_slot)) return false;
+        if (std::ranges::contains(requests, refused_slot, &ServingVerifierRequest::slot)) return false;
         ++verifier_calls;
-        verifiers += slots.size();
-        rows_ = rows.size() / slots.size();
-        EXPECT_EQ(rows.size(), rows_ * slots.size());
+        verifiers += requests.size();
         logits_.clear();
-        for (std::size_t i = 0; i < slots.size(); ++i)
+        first_.clear();
+        for (const auto &request : requests)
         {
-            auto history = seats_.at(slots[i]);
-            EXPECT_LE(history.size() + rows_, static_cast<std::size_t>(kContext));
-            staged_.emplace_back(slots[i], Tokens{});
-            for (const auto token : rows.subspan(i * rows_, rows_))
+            EXPECT_TRUE(row_list || request.rows.size() == requests.front().rows.size());
+            uneven += request.rows.size() != requests.front().rows.size();
+            auto history = seats_.at(request.slot);
+            EXPECT_LE(history.size() + request.rows.size(), static_cast<std::size_t>(kContext));
+            staged_.emplace_back(request.slot, Tokens{});
+            first_.push_back(static_cast<int>(logits_.size()));
+            for (const auto token : request.rows)
             {
                 history.push_back(token);
                 staged_.back().second.push_back(token);
@@ -129,7 +134,7 @@ public:
     }
     const float *servingVerifierLogits(int request, int row) const override
     {
-        return servingRowLogits(request * static_cast<int>(rows_) + row);
+        return servingRowLogits(first_.at(static_cast<std::size_t>(request)) + row);
     }
     bool settleServingVerifier(std::span<const int> accepted) override
     {
@@ -152,7 +157,7 @@ private:
     std::map<int, Tokens> seats_;
     std::vector<std::vector<float>> logits_;
     std::vector<std::pair<int, Tokens>> staged_; ///< Verifier rows of every seat.
-    std::size_t rows_ = 0;                       ///< Verifier rows per seat.
+    std::vector<int> first_;                     ///< First verifier row of every seat.
 };
 
 /** @brief A request, and what its client does. */
@@ -237,7 +242,7 @@ MTPDepthPolicyConfig dynamicDepth(int min = 1)
  */
 TEST(ServingMTPWindow, RoundsGiveTheTokensOfPlainDecoding)
 {
-    std::size_t accepted = 0, rejected = 0, shortened = 0, stops = 0, calls = 0, rounds = 0;
+    std::size_t accepted = 0, rejected = 0, shortened = 0, stops = 0, calls = 0, rounds = 0, uneven = 0;
     for (unsigned seed = 1; seed <= 200; ++seed)
     {
         std::mt19937 random(seed);
@@ -269,9 +274,11 @@ TEST(ServingMTPWindow, RoundsGiveTheTokensOfPlainDecoding)
         for (const auto &[name, policy] : std::map<std::string, MTPDepthPolicyConfig>{
                  {"fixed", fixedDepth()}, {"dynamic", dynamicDepth()}, {"from zero", dynamicDepth(0)}})
             for (const float noise : {0.0f, 0.3f, 2.0f})
+            for (const bool row_list : {false, true})
             {
-                SCOPED_TRACE("seed " + std::to_string(seed) + " " + name + " noise " + std::to_string(noise));
+                SCOPED_TRACE("seed " + std::to_string(seed) + " " + name + " noise " + std::to_string(noise) + (row_list ? " row list" : " equal rows"));
                 HashModel model(policy, noise);
+                model.row_list = row_list;
                 const auto got = serve(model, clients);
                 std::uint64_t runs = 0, drafts = 0;
                 for (const auto &[id, outcome] : got)
@@ -293,8 +300,13 @@ TEST(ServingMTPWindow, RoundsGiveTheTokensOfPlainDecoding)
                 }
                 EXPECT_EQ(runs, model.verifiers);
                 EXPECT_EQ(drafts, model.drafts);
-                calls += model.verifier_calls;
-                rounds += model.verifiers;
+                if (row_list) EXPECT_EQ(model.verifier_calls, model.draft_calls) << "one verifier per step";
+                else
+                {
+                    calls += model.verifier_calls;
+                    rounds += model.verifiers;
+                }
+                uneven += model.uneven;
                 if (name != "dynamic") EXPECT_EQ(model.shortened, 0u) << "only the dynamic policy ends a chain";
                 shortened += model.shortened;
                 if (testing::Test::HasFailure()) return;
@@ -305,6 +317,7 @@ TEST(ServingMTPWindow, RoundsGiveTheTokensOfPlainDecoding)
     EXPECT_GT(shortened, 1000u);
     EXPECT_GT(stops, 100u);
     EXPECT_LT(calls * 5, rounds * 4) << "requests share verifiers";
+    EXPECT_GT(uneven, 1000u);
 }
 
 /**

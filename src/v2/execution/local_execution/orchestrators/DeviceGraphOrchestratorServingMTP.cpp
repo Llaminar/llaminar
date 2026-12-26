@@ -119,7 +119,8 @@ namespace llaminar2
     bool DeviceGraphOrchestrator::bindServingMTP(PooledServingSlotOwner *seats, CPUServingMTPState *state)
     {
         serving_verifier_slots_.clear();
-        serving_verifier_rows_ = 0;
+        serving_verifier_lengths_.clear();
+        serving_verifier_first_.clear();
         // Graphs bound to the previous session's seats never outlive them.
         retireServingShiftedSidecarGraphs();
         if (forward_engine_)
@@ -318,18 +319,31 @@ namespace llaminar2
         return true;
     }
 
-    bool DeviceGraphOrchestrator::forwardServingVerifier(std::span<const int> slots, std::span<const int32_t> rows)
+    bool DeviceGraphOrchestrator::sharesVerifierAcrossDraftCounts() const
+    {
+        return graph_builder_ && graph_builder_->servesVerifierRowList();
+    }
+
+    bool DeviceGraphOrchestrator::forwardServingVerifier(std::span<const ServingVerifierRequest> requests)
     {
         serving_row_error_.clear();
-        serving_verifier_rows_ = 0;
-        const auto count = static_cast<int>(slots.empty() ? 0 : rows.size() / slots.size());
+        serving_verifier_lengths_.clear();
+        serving_verifier_first_.clear();
+        const bool row_list = requests.size() > 1 && sharesVerifierAcrossDraftCounts();
         std::vector<PooledKVBlockForward *> seats;
-        bool valid = count >= 2 && count <= mtp_max_verifier_rows_ && rows.size() == slots.size() * static_cast<std::size_t>(count) &&
-            slots.size() <= static_cast<std::size_t>(state_.batch_size) && serving_verifier_slots_.empty() && serving_mtp_seats_;
-        for (std::size_t i = 0; valid && i < slots.size(); ++i)
+        std::vector<int> slots, counts;
+        std::vector<int32_t> rows;
+        bool valid = !requests.empty() && requests.size() <= static_cast<std::size_t>(state_.batch_size) &&
+            serving_verifier_slots_.empty() && serving_mtp_seats_;
+        for (std::size_t i = 0; valid && i < requests.size(); ++i)
         {
-            seats.push_back(serving_mtp_seats_->bindingFor(slots[i]));
-            valid = seats.back() && serving_mtp_state_->pendingRows(slots[i]) == 0 &&
+            const int count = static_cast<int>(requests[i].rows.size());
+            slots.push_back(requests[i].slot);
+            counts.push_back(count);
+            rows.insert(rows.end(), requests[i].rows.begin(), requests[i].rows.end());
+            seats.push_back(serving_mtp_seats_->bindingFor(requests[i].slot));
+            valid = count >= 2 && count <= mtp_max_verifier_rows_ && (row_list || count == counts.front()) &&
+                seats.back() && serving_mtp_state_->pendingRows(requests[i].slot) == 0 &&
                 seats.back()->position() + count <= state_.max_seq_len;
         }
         if (!valid)
@@ -358,15 +372,17 @@ namespace llaminar2
             }
         } binding{*this};
         pooled_verifier_forward_ = true;
-        serving_row_slots_.assign(slots.begin(), slots.end());
+        serving_row_slots_ = slots;
+        serving_verifier_lengths_ = counts;
         state_.positions.clear();
         std::vector<std::vector<int>> tokens;
         for (std::size_t i = 0; i < seats.size(); ++i)
         {
             state_.positions.push_back(seats[i]->position());
-            const auto own = rows.subspan(i * static_cast<std::size_t>(count), static_cast<std::size_t>(count));
-            tokens.emplace_back(own.begin(), own.end());
+            tokens.emplace_back(requests[i].rows.begin(), requests[i].rows.end());
         }
+        // One row of the batch holds the rows of all requests, one request after the other.
+        if (row_list) tokens = {std::vector<int>(rows.begin(), rows.end())};
         state_.sequence_lengths = state_.positions;
         serving_verifier_tokens_.assign(rows.begin(), rows.end());
         if (seats.size() == 1) setPooledDecodeBinding(seats.front());
@@ -377,26 +393,32 @@ namespace llaminar2
             return false;
         }
         const auto width = static_cast<std::size_t>(graph_builder_->config().residualWidth());
-        if (!std::ranges::all_of(seats, [&](const auto *seat) { return seat->ready() && seat->stagedRows() == count; }) ||
-            !state_.hidden || state_.hidden->numel() < rows.size() * width)
+        if (!state_.hidden || state_.hidden->numel() < rows.size() * width)
             throw std::logic_error("Pooled MTP verifier did not stage its complete rows");
         // Every row's hidden state waits for its successor until settlement.
-        const auto own = static_cast<std::size_t>(count) * width;
+        int next = 0;
         for (std::size_t i = 0; i < slots.size(); ++i)
-            serving_mtp_state_->setPending(slots[i], std::span<const float>(state_.hidden->fp32_data() + i * own, own));
-        serving_verifier_slots_.assign(slots.begin(), slots.end());
-        serving_verifier_rows_ = count;
+        {
+            if (!seats[i]->ready() || seats[i]->stagedRows() != counts[i])
+                throw std::logic_error("Pooled MTP verifier did not stage its complete rows");
+            serving_verifier_first_.push_back(next);
+            serving_mtp_state_->setPending(slots[i], std::span<const float>(
+                state_.hidden->fp32_data() + static_cast<std::size_t>(next) * width, static_cast<std::size_t>(counts[i]) * width));
+            next += counts[i];
+        }
+        serving_verifier_lengths_ = std::move(counts);
+        serving_verifier_slots_ = std::move(slots);
         PerfStatsCollector::addCounter("mtp", "verifier_forwards", 1.0, "decode", "cpu");
         return true;
     }
 
     const float *DeviceGraphOrchestrator::servingVerifierLogits(int request, int row) const
     {
-        if (row < 0 || row >= serving_verifier_rows_ || request < 0 ||
-            static_cast<std::size_t>(request) >= serving_verifier_slots_.size())
+        if (request < 0 || static_cast<std::size_t>(request) >= serving_verifier_slots_.size() ||
+            row < 0 || row >= serving_verifier_lengths_[static_cast<std::size_t>(request)])
             return nullptr;
         const float *base = getAllPositionLogits();
-        return base ? base + static_cast<std::size_t>(request * serving_verifier_rows_ + row) * static_cast<std::size_t>(state_.vocab_size)
+        return base ? base + static_cast<std::size_t>(serving_verifier_first_[static_cast<std::size_t>(request)] + row) * static_cast<std::size_t>(state_.vocab_size)
                     : nullptr;
     }
 
@@ -426,8 +448,9 @@ namespace llaminar2
             {
                 const auto accepted = accepted_rows[static_cast<std::size_t>(i)];
                 plans.steps.push_back({.request_index = i, .request_id = slots[static_cast<std::size_t>(i)],
-                    .draft_count = serving_verifier_rows_, .target_rows = serving_verifier_rows_ + 1, .accepted_count = accepted});
-                last_rows.push_back(i * serving_verifier_rows_ + accepted - 1);
+                    .draft_count = serving_verifier_lengths_[static_cast<std::size_t>(i)],
+                    .target_rows = serving_verifier_lengths_[static_cast<std::size_t>(i)] + 1, .accepted_count = accepted});
+                last_rows.push_back(serving_verifier_first_[static_cast<std::size_t>(i)] + accepted - 1);
             }
             auto *graph = forward_engine_->uncachedVerifierGraph();
             if (!graph)
@@ -450,7 +473,7 @@ namespace llaminar2
             const auto pairs = static_cast<std::size_t>(accepted_rows[i] - 1);
             const std::span<const float> hidden = serving_mtp_state_->pending(slot).first(pairs * width);
             const auto next = std::span<const int32_t>(serving_verifier_tokens_)
-                .subspan(i * static_cast<std::size_t>(serving_verifier_rows_) + 1, pairs);
+                .subspan(static_cast<std::size_t>(serving_verifier_first_[i]) + 1, pairs);
             if (pairs && !runServingShiftedRows({&slot, 1}, {&hidden, 1}, next, true))
                 return false;
             serving_mtp_state_->setPending(slot, serving_mtp_state_->pending(slot).subspan(pairs * width, width));

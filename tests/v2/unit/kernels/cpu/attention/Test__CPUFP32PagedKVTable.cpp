@@ -355,8 +355,9 @@ TEST(PooledKVBlockForward, GroupedBorrowJoinsOnlyAfterTheSingleConsumerSucceeds)
     c.open(3);
     ASSERT_TRUE(a.prepare(1));
     ASSERT_TRUE(b.prepare(1));
-    ASSERT_TRUE(c.prepare(1));
+    ASSERT_TRUE(c.prepare(2)); // The requests of a verifier have different numbers of drafts.
     std::array members{&a, &c, &b};
+    const std::array new_rows{1, 2, 1};
     std::array<PooledKVBlockForward::PooledKVReadViewLease, 3> reads;
     std::array<PagedKVReadView, 3> views;
     int calls = 0;
@@ -365,7 +366,7 @@ TEST(PooledKVBlockForward, GroupedBorrowJoinsOnlyAfterTheSingleConsumerSucceeds)
         const Section named{layer};
         for (std::size_t row = 0; row < members.size(); ++row)
         {
-            std::array<float, dimension> kv{};
+            std::vector<float> kv(static_cast<std::size_t>(new_rows[row]) * dimension);
             kv[0] = static_cast<float>(100 * layer + row);
             members[row]->writeLayer(named, kv, kv);
         }
@@ -389,7 +390,8 @@ TEST(PooledKVBlockForward, GroupedBorrowJoinsOnlyAfterTheSingleConsumerSucceeds)
                 {
                     EXPECT_TRUE(operands[row].valid());
                     const auto &native = *static_cast<const CPUFP32PagedKVView *>(operands[row].native_handle);
-                    EXPECT_EQ(native.rows(), 1);
+                    EXPECT_EQ(native.rows(), new_rows[row]);
+                    EXPECT_EQ(operands[row].rows, new_rows[row]);
                     EXPECT_EQ(native.key(0, 0)[0], static_cast<float>(100 * layer + row));
                     EXPECT_FALSE(members[row]->publication().live());
                 }
@@ -402,7 +404,7 @@ TEST(PooledKVBlockForward, GroupedBorrowJoinsOnlyAfterTheSingleConsumerSucceeds)
     for (auto *member : members)
     {
         member->commit();
-        EXPECT_EQ(member->position(), 1);
+        EXPECT_EQ(member->position(), member == &c ? 2 : 1);
         EXPECT_FALSE(member->ready());
     }
     c.clear();

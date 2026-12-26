@@ -208,9 +208,9 @@ void proposed(const ServingRankState &own, IServingRankLink &link, IServingMTPEx
 }
 
 /** @return False when nothing was submitted, on no rank. @throws When the forward failed after that. */
-bool verified(const ServingRankState &own, IServingMTPExecutor &rounds, std::span<const int> slots, std::span<const std::int32_t> rows)
+bool verified(const ServingRankState &own, IServingMTPExecutor &rounds, std::span<const ServingVerifierRequest> requests)
 {
-    if (rounds.forwardServingVerifier(slots, rows)) return true;
+    if (rounds.forwardServingVerifier(requests)) return true;
     if (!rounds.servingVerifierRefusedBeforeSubmission())
         throw std::runtime_error("the MTP verifier failed on this rank: " + own.rows->servingRowError());
     return false;
@@ -281,13 +281,15 @@ bool ServingRankLeader::Rounds::proposeServingDrafts(std::span<const ServingDraf
     return true;
 }
 
-bool ServingRankLeader::Rounds::forwardServingVerifier(std::span<const int> slots, std::span<const std::int32_t> rows)
+bool ServingRankLeader::Rounds::forwardServingVerifier(std::span<const ServingVerifierRequest> requests)
 {
-    std::vector<std::int32_t> words{static_cast<std::int32_t>(slots.size())};
-    words.insert(words.end(), slots.begin(), slots.end());
-    words.push_back(static_cast<std::int32_t>(rows.size()));
-    words.insert(words.end(), rows.begin(), rows.end());
-    return ranks_.everywhere(Verify, std::move(words), [&] { return verified(ranks_.own_, own_, slots, rows); });
+    std::vector<std::int32_t> words{static_cast<std::int32_t>(requests.size())};
+    for (const auto &request : requests)
+    {
+        words.insert(words.end(), {request.slot, static_cast<std::int32_t>(request.rows.size())});
+        words.insert(words.end(), request.rows.begin(), request.rows.end());
+    }
+    return ranks_.everywhere(Verify, std::move(words), [&] { return verified(ranks_.own_, own_, requests); });
 }
 
 bool ServingRankLeader::Rounds::settleServingVerifier(std::span<const int> accepted_rows)
@@ -505,9 +507,14 @@ void ServingRankFollower::run(std::span<const std::int32_t> operation)
     }
     case Verify:
     {
-        const auto named = in.list(), rows = in.list();
+        std::vector<ServingVerifierRequest> requests;
+        for (auto count = in.next(); count > 0; --count)
+        {
+            const int slot = in.next();
+            requests.push_back({.slot = slot, .rows = in.list()});
+        }
         in.end();
-        (void)verified(own_, rounds(), std::vector<int>(named.begin(), named.end()), rows);
+        (void)verified(own_, rounds(), requests);
         return;
     }
     case Settle:

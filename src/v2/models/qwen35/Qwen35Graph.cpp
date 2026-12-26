@@ -1169,6 +1169,9 @@ namespace llaminar2
         std::string prefix = "layer" + std::to_string(layer_idx) + "_";
         const std::string workspace_namespace = gdnWorkspaceRoleNamespace();
         int total_tokens = batch_size * seq_len;
+        // The seats of a verifier, whose rows follow each other in one row of the batch.
+        const auto *row_counts = forward_input_construction_ ? forward_input_construction_->serving_row_counts : nullptr;
+        const int requests = row_counts ? static_cast<int>(row_counts->size()) : batch_size;
         const bool live_state_allgather_available =
             gdnLiveStateAllGatherAvailable(total_tokens, device);
         /*
@@ -1268,9 +1271,9 @@ namespace llaminar2
                 ForwardGraphSubmissionIntent::WorkspaceDeclaration)
         {
             const auto *seats = forward_input_construction_->gdn_live_seats;
-            if (!seats || seats->size() != static_cast<std::size_t>(batch_size))
-                throw std::invalid_argument("A serving recurrent bank needs one seat per request row");
-            if (batch_size == 1)
+            if (!seats || seats->size() != static_cast<std::size_t>(requests))
+                throw std::invalid_argument("A serving recurrent bank needs one seat per request");
+            if (requests == 1)
             {
                 live_state = bank->getGDNSequenceState(layer_idx, seats->front());
                 LLAMINAR_ASSERTF(live_state != nullptr, "No GDN state for serving seat " << seats->front());
@@ -1355,10 +1358,10 @@ namespace llaminar2
          * capture-address bank alive, so append-only workspace growth retains
          * both allocations and can exhaust an otherwise healthy GPU.
          */
-        // A serving verifier on CPU has as many requests as got the same number of drafts.
+        // A serving verifier on CPU keeps the states after every row of its requests.
         const int verifier_state_capture_rows =
             !verifier_state_capture_supported ? 0
-            : device.is_cpu() ? batch_size * (resolveMTPMaximumDraftDepth(config_.mtp) + 1)
+            : device.is_cpu() ? requests * (resolveMTPMaximumDraftDepth(config_.mtp) + 1)
                               : resolveMTPMaxTargetQueryRows(config_.mtp);
         const bool force_decode_equivalent_gdn_verifier_prefill =
             config_.usesMTPGroupedDecodeEquivalentRows() &&
@@ -1582,9 +1585,10 @@ namespace llaminar2
                                      ? live_state->conv_state.data()
                                      : nullptr;
         conv_params.seq_len = total_tokens;
-        conv_params.request_count = batch_size;
+        conv_params.request_count = requests;
         conv_params.request_seq_len = seq_len;
-        conv_params.request_seq_lens_host = sequence_lengths;
+        conv_params.request_seq_lens_host = row_counts ? row_counts : sequence_lengths;
+        conv_params.requests_without_stride = row_counts != nullptr;
         conv_params.request_seq_lens_device = gdn_live_lengths_device;
         conv_params.channels = qkv_dim;
         conv_params.kernel_size = config_.gdn.conv_kernel_size;
@@ -1645,9 +1649,10 @@ namespace llaminar2
                                           ? live_state->recurrence_state.data()
                                           : nullptr;
         rec_params.seq_len = total_tokens;
-        rec_params.request_count = batch_size;
+        rec_params.request_count = requests;
         rec_params.request_seq_len = seq_len;
-        rec_params.request_seq_lens_host = sequence_lengths;
+        rec_params.request_seq_lens_host = row_counts ? row_counts : sequence_lengths;
+        rec_params.requests_without_stride = row_counts != nullptr;
         rec_params.request_seq_lens_device = gdn_live_lengths_device;
         rec_params.n_heads = n_v_heads;   // Recurrence runs with value head count
         rec_params.n_k_heads = n_k_heads; // Key head count for QKV split

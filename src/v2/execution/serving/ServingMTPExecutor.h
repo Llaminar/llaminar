@@ -14,8 +14,8 @@
  *     never consume another request's random draws, and it ends the chain when
  *     another draft is not worth its time. Chained proposal rows are
  *     seat-private and withdrawn before return.
- *  2. `forwardServingVerifier(slots, rows)` stages [fed token, drafts] of
- *     requests with the same number of drafts on their main histories, with
+ *  2. `forwardServingVerifier(requests)` stages [fed token, drafts] of
+ *     requests on their main histories, with
  *     every row computed by the serial one-row decode program, and exposes
  *     every row's logits.
  *  3. The session decides each row exactly as serial decode would, then
@@ -67,6 +67,13 @@ namespace llaminar2
         std::vector<int32_t> *drafts = nullptr; ///< Receives them: at least one, fewer than depth only when the selector ended the chain.
     };
 
+    /** @brief The rows of one request in a verifier. */
+    struct ServingVerifierRequest
+    {
+        int slot = -1;                 ///< Serving seat.
+        std::span<const int32_t> rows; ///< Its fed token, then its drafts: at most maxServingDraftDepth() + 1.
+    };
+
     /** @brief Seat-addressed MTP rounds on the pooled CPU serving route. */
     class IServingMTPExecutor
     {
@@ -89,13 +96,18 @@ namespace llaminar2
         virtual bool proposeServingDrafts(std::span<const ServingDraftRequest> requests) = 0;
 
         /**
-         * @brief Tentative verifier forward of one or more seats.
-         * @param slots Serving seats.
-         * @param rows For each seat its fed token followed by its drafts: the same number for
-         *        every seat, at most maxServingDraftDepth() + 1.
+         * @brief Whether requests with different numbers of drafts can share a verifier.
+         *
+         * If not, every request of a verifier needs the same number of rows. Models that lay out the state of their
+         * seats themselves still work this way.
+         */
+        virtual bool sharesVerifierAcrossDraftCounts() const = 0;
+
+        /**
+         * @brief Tentative verifier forward of one or more requests.
          * @return False on a model or page failure; nothing became history.
          */
-        virtual bool forwardServingVerifier(std::span<const int> slots, std::span<const int32_t> rows) = 0;
+        virtual bool forwardServingVerifier(std::span<const ServingVerifierRequest> requests) = 0;
 
         /** @return Logits of verifier row @p row of the @p request-th seat of the latest verifier forward, or null. */
         virtual const float *servingVerifierLogits(int request, int row) const = 0;

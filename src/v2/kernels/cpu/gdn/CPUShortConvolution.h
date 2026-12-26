@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include "kernels/common/HostRequestRows.h"
 #include "../../../tensors/TensorKernels.h"
 
 #include <vector>

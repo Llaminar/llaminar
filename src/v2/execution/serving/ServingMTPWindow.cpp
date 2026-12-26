@@ -31,7 +31,8 @@
  * the request's resolved seed and logical position.
  *
  * Requests share the forwards: step 3 runs for all of them together, and
- * steps 4 to 6 for all that got the same number of drafts.
+ * steps 4 to 6 too. Models that need equal rows run steps 4 to 6 for all that
+ * got the same number of drafts.
  */
 #include "execution/serving/ServingSession.h"
 
@@ -206,23 +207,24 @@ namespace llaminar2
                 return !round.drafts.empty() && round.drafts.size() <= static_cast<std::size_t>(round.planned); }))
             return false;
 
-        // Requests with the same number of drafts share a verifier.
-        std::map<std::size_t, std::vector<Round *>> by_drafts;
-        for (auto &round : rounds) by_drafts[round.drafts.size()].push_back(&round);
-        for (auto &[count, group] : by_drafts)
+        // All requests share a verifier, or those with the same number of drafts where the model needs that.
+        std::map<std::size_t, std::vector<Round *>> groups;
+        for (auto &round : rounds) groups[mtp.sharesVerifierAcrossDraftCounts() ? 0 : round.drafts.size()].push_back(&round);
+        for (auto &[key, group] : groups)
         {
             // 4. Verifier rows: the fed token, then the drafts.
             for (bool submitted = false; !submitted && !group.empty();)
             {
-                std::vector<int> slots;
-                std::vector<int32_t> tokens;
+                std::vector<std::vector<int32_t>> tokens;
+                std::vector<ServingVerifierRequest> verified;
                 for (const auto *round : group)
                 {
-                    slots.push_back(rows_[round->r].slot);
-                    tokens.push_back(rows_[round->r].last_token);
-                    tokens.insert(tokens.end(), round->drafts.begin(), round->drafts.end());
+                    tokens.push_back({rows_[round->r].last_token});
+                    tokens.back().insert(tokens.back().end(), round->drafts.begin(), round->drafts.end());
                 }
-                submitted = mtp.forwardServingVerifier(slots, tokens);
+                for (std::size_t i = 0; i < group.size(); ++i)
+                    verified.push_back({.slot = rows_[group[i]->r].slot, .rows = tokens[i]});
+                submitted = mtp.forwardServingVerifier(verified);
                 if (submitted) break;
                 if (!mtp.servingVerifierRefusedBeforeSubmission())
                     return false;
@@ -257,7 +259,7 @@ namespace llaminar2
             if (!mtp.settleServingVerifier(published))
                 return false;
             for (std::size_t i = 0; i < group.size(); ++i)
-                recordMTPRound(group[i]->r, group[i]->planned, static_cast<int>(count), decisions[i], channels);
+                recordMTPRound(group[i]->r, group[i]->planned, static_cast<int>(group[i]->drafts.size()), decisions[i], channels);
         }
         return true;
     }

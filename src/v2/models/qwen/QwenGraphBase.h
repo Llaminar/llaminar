@@ -88,6 +88,7 @@ namespace llaminar2
         void setCPUCurrentBatchLLEPPhysicalExecutor(ICPUCurrentBatchLLEPPhysicalExecutor *executor) override { ParticipantGraphCore::setCPUCurrentBatchLLEPPhysicalExecutor(executor); }
 
         bool setComputeAllPositionLogits(bool enabled) override { return ParticipantGraphCore::setComputeAllPositionLogits(enabled); }
+        bool servesVerifierRowList() const override { return true; }
         bool setGroupedMTPVerifier(bool enabled) override { return ParticipantGraphCore::setGroupedMTPVerifier(enabled); }
         bool setMTPVerifierOutcomeGraphMode(MTPVerifierOutcomeGraphMode mode) override { return ParticipantGraphCore::setMTPVerifierOutcomeGraphMode(mode); }
         bool setMTPVerifierOutcomeGraphBinding(const MTPVerifierOutcomeGraphBinding &binding) override { return ParticipantGraphCore::setMTPVerifierOutcomeGraphBinding(binding); }

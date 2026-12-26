@@ -115,6 +115,13 @@ namespace llaminar2
              */
             const std::vector<int> *request_seq_lens_host = nullptr;
             /**
+             * @brief The live rows of the requests follow each other, `seq_len` in all, without a common width.
+             *
+             * CPU serving only: requests of a verifier have different numbers of drafts. `request_seq_lens_host` names
+             * the rows of each request and `request_seq_len` is not used.
+             */
+            bool requests_without_stride = false;
+            /**
              * @brief CPU continuous-batching rows: request r's persistent slot
              *        recurrence state (advanced in place). Null otherwise.
              */

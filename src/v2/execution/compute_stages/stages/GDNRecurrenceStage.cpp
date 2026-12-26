@@ -27,6 +27,7 @@
  */
 
 #include "GDNRecurrenceStage.h"
+#include "kernels/common/HostRequestRows.h"
 #include "kernels/common/SeatStateScope.h"
 #include "kernels/cpu/gdn/CPUGatedDeltaNet.h"
 #include "kernels/gdn/GDNPlanarRecurrence.h"
@@ -305,6 +306,11 @@ namespace llaminar2
          * tensor.  Keep both views synchronized so request boundaries remain
          * stable when the same graph object is prepared or replayed again.
          */
+        if (params_.requests_without_stride)
+        {
+            params_.seq_len = std::max(0, seq_len); // All rows. The kernel compares them with the rows of the requests.
+            return;
+        }
         params_.request_seq_len = seq_len;
         if (seq_len <= 0 ||
             params_.request_count <= 0 ||
@@ -870,15 +876,18 @@ namespace llaminar2
         const CPUGDNStateLayout layout(params_.n_heads,params_.d_k,params_.d_v);
         const auto live=cpuRequestStates(params_.serving_row_states,params_.kernel,params_.recurrence_state,requests,layout.floats());
         const auto *capture=cpuVerifierStateCaptureWorkspace();
-        const int stride=params_.request_seq_len;
-        if(!capture || stride<=0 || live.empty() ||
+        if(!capture || live.empty() ||
             verifier_capture_state_size_bound_!=layout.floats() ||
             verifier_capture_rows_bound_%requests ||
             (params_.request_seq_lens_host && params_.request_seq_lens_host->size()!=std::size_t(requests)))return false;
+        const std::vector<int> full_rows(params_.request_seq_lens_host ? 0 : static_cast<std::size_t>(requests),params_.request_seq_len);
+        HostRequestRows layout_of_rows;
+        if(!layout_of_rows.assign(params_.seq_len,params_.requests_without_stride ? 0 : params_.request_seq_len,
+            params_.request_seq_lens_host ? *params_.request_seq_lens_host : full_rows))return false;
         const int width=verifier_capture_rows_bound_/requests;
         const size_t head_span=CPUSharedGDNSnapshots::headFloats(layout,width);
         const size_t slots=bound_workspace_->getBufferSize(speculativeStateSlotsBufferName())/sizeof(float);
-        if(stride>width || head_span>slots/static_cast<size_t>(requests)/params_.n_heads)return false;
+        if(layout_of_rows.width()>width || head_span>slots/static_cast<size_t>(requests)/params_.n_heads)return false;
         const size_t request_span=head_span*static_cast<size_t>(params_.n_heads);
         const auto *cpu_gdn = dynamic_cast<const CPUGatedDeltaNet *>(params_.kernel);
         const float *preserved_bank_base =
@@ -888,12 +897,10 @@ namespace llaminar2
         // full state snapshots. The publisher validates every slice and all
         // destination spans before scattering any accepted state.
         for(int request=0;request<requests;++request) {
-            const int row=rows[request];
-            const int rows_used=params_.request_seq_lens_host ? (*params_.request_seq_lens_host)[request] : stride;
-            const auto first=std::int64_t(request)*stride;
-            if(rows_used<0 || rows_used>stride || (row>=0 && (row<first || row>=first+rows_used || row>=verifier_capture_rows_bound_)))return false;
+            const int row=rows[request],rows_used=layout_of_rows.live(request),first=layout_of_rows.first(request);
+            if(row>=0 && (row<first || row>=first+rows_used || row>=verifier_capture_rows_bound_))return false;
             if(row<0)continue;
-            const int local_row=static_cast<int>(row-first);
+            const int local_row=row-first;
             auto *selected=const_cast<float *>(capture)+static_cast<size_t>(request)*request_span;
             for(int head=0;head<params_.n_heads;++head)
                 if(!CPUSharedGDNSnapshots(layout,selected+static_cast<size_t>(head)*head_span,width).validRow(local_row))
@@ -1705,8 +1712,10 @@ namespace llaminar2
         const int nkh = (params_.n_k_heads > 0) ? params_.n_k_heads : params_.n_heads;
         const bool request_batched =
             params_.request_count > 1 &&
-            params_.request_seq_len > 0 &&
-            params_.seq_len == params_.request_count * params_.request_seq_len;
+            (params_.requests_without_stride ||
+             (params_.request_seq_len > 0 &&
+              params_.seq_len == params_.request_count * params_.request_seq_len));
+        const int request_stride = params_.requests_without_stride ? 0 : params_.request_seq_len;
         if (params_.request_count > 1 && !request_batched)
         {
             LOG_ERROR("[GDNRecurrenceStage] Request-batched CPU recurrence requires flattened "
@@ -1780,7 +1789,7 @@ namespace llaminar2
                     params_.recurrence_state,
                     params_.seq_len,
                     params_.request_count,
-                    params_.request_seq_len,
+                    request_stride,
                     nkh,
                     params_.n_heads,
                     params_.d_k,
@@ -1941,7 +1950,7 @@ namespace llaminar2
                 alog_data, dtbias_data,
                 output_data, params_.recurrence_state,
                 params_.seq_len, params_.request_count,
-                params_.request_seq_len,
+                request_stride,
                 params_.n_heads, params_.d_k, params_.d_v,
                 params_.chunk_size, params_.use_qk_l2norm,
                 params_.request_seq_lens_host->data());

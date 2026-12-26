@@ -108,7 +108,8 @@ private:
         bool bindServingMTP(PooledServingSlotOwner *, CPUServingMTPState *) override { return false; } // Every rank has bound its own.
         int maxServingDraftDepth() const override { return own_.maxServingDraftDepth(); }
         bool proposeServingDrafts(std::span<const ServingDraftRequest> requests) override;
-        bool forwardServingVerifier(std::span<const int> slots, std::span<const std::int32_t> rows) override;
+        bool sharesVerifierAcrossDraftCounts() const override { return own_.sharesVerifierAcrossDraftCounts(); }
+        bool forwardServingVerifier(std::span<const ServingVerifierRequest> requests) override;
         const float *servingVerifierLogits(int request, int row) const override { return own_.servingVerifierLogits(request, row); }
         bool settleServingVerifier(std::span<const int> accepted_rows) override;
         bool servingVerifierRefusedBeforeSubmission() const override { return own_.servingVerifierRefusedBeforeSubmission(); }

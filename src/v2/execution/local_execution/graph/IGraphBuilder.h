@@ -786,6 +786,14 @@ namespace llaminar2
          * All bindings must share the SAME pool and table (one PMA instance).
          */
         const std::vector<PooledKVBlockForward *> *pooled_kv_group = nullptr;
+        /**
+         * @brief Rows of each seat of a CPU verifier, or null if every seat has @p seq_len rows.
+         *
+         * When set, the forward is one list of rows: `batch_size` is 1, `seq_len` counts the rows of all seats, and
+         * the rows of a seat follow those of the seat before it. Requests with different numbers of drafts share a
+         * verifier this way without padding rows.
+         */
+        const std::vector<int> *serving_row_counts = nullptr;
         /** @brief Fixed-size state of the serving seats of a model that lays it out itself, or null. */
         CPUServingStateBank *serving_state = nullptr;
         /** @return The seats of a serving step in row order, one per request; empty outside serving. */
@@ -1442,6 +1450,8 @@ namespace llaminar2
          * producing the terminal hidden state consumed by the first draft
          * sidecar.
          */
+        /** @return Whether a CPU verifier may be one list of rows, see ForwardInput::serving_row_counts. */
+        virtual bool servesVerifierRowList() const { return false; }
         virtual bool setGroupedMTPVerifier(bool enabled)
         {
             (void)enabled;

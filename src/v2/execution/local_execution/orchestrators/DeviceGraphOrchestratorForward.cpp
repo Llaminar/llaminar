@@ -506,6 +506,10 @@ namespace llaminar2
             batch_size == 1 && sparseQueryProgramCount() > 1u)
             cpu_prefill_proof = SparseQueryPrefillProof::admittedRange(state_.positions[0], seq_len);
 
+        // The requests of a verifier in one row of the batch, each with its own number of rows.
+        const std::vector<int> *row_counts = pooled_verifier_forward_ && batch_size == 1 &&
+            pooled_kv_binding_group_.size() > 1 ? &serving_verifier_lengths_ : nullptr;
+
         // Build host position rows only for a host-owned forward transaction.
         // Device-resident MTP condition rows already carry their authoritative
         // positions in the logical-state mailbox; constructing a host shadow
@@ -525,10 +529,12 @@ namespace llaminar2
         else if (!effective_position_ids_device)
         {
             position_ids.reserve(total_tokens);
-            for (int b = 0; b < batch_size; ++b)
+            const int sequences = row_counts ? static_cast<int>(row_counts->size()) : batch_size;
+            for (int b = 0; b < sequences; ++b)
             {
                 const int pos_offset = state_.positions[b];
-                for (int s = 0; s < seq_len; ++s)
+                const int own_rows = row_counts ? (*row_counts)[static_cast<std::size_t>(b)] : seq_len;
+                for (int s = 0; s < own_rows; ++s)
                     position_ids.push_back(pos_offset + s);
             }
         }
@@ -791,6 +797,7 @@ namespace llaminar2
         input.kv_cache = pooled_attached ? nullptr : state_.kv_cache.get();
         input.pooled_kv = pooled_kv_binding_;
         if (!pooled_kv_binding_group_.empty()) input.pooled_kv_group = &pooled_kv_binding_group_;
+        input.serving_row_counts = row_counts;
         input.gdn_live_state = serving_recurrent_bank_.get();
         input.serving_state = serving_state_bank_.get();
         if (input.gdn_live_state) input.gdn_live_seats = &serving_row_slots_;
@@ -832,7 +839,7 @@ namespace llaminar2
             packed_step.members = pooled_kv_binding_
                 ? std::span<PooledKVBlockForward *const>(&pooled_kv_binding_, 1)
                 : std::span<PooledKVBlockForward *const>(pooled_kv_binding_group_);
-            if (packed_step.members.empty() || packed_step.members.size() != static_cast<std::size_t>(batch_size) ||
+            if (packed_step.members.empty() || packed_step.members.size() != (row_counts ? row_counts->size() : static_cast<std::size_t>(batch_size)) ||
                 packed_step.members.size() > state_.positions.size() || !packed_step.members.front())
             {
                 LOG_ERROR("[DeviceGraphOrchestrator] Packed KV forward has no matching live cursor vector");
@@ -860,7 +867,7 @@ namespace llaminar2
             }
             for (auto *member : packed_step.members)
             {
-                if (!member->prepare(rows))
+                if (!member->prepare(row_counts ? (*row_counts)[packed_step.prepared] : rows))
                 {
                     LOG_ERROR("[DeviceGraphOrchestrator] Packed KV block or root admission refused before graph execution");
                     return std::nullopt;

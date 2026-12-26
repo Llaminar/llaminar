@@ -1916,9 +1916,15 @@ namespace llaminar2
             if (!q || !out || request_count <= 0 || !paged_views ||
                 !positions || !n_heads || !n_kv_heads || !head_dim)
                 return false;
-            const int rows = paged_views[0] ? paged_views[0]->rows - positions[0] : 0;
-            const auto total = static_cast<std::size_t>(request_count) * static_cast<std::size_t>(std::max(rows, 0));
-            if (rows <= 0 || q->rows() < total || out->rows() < total)
+            // A request owns the rows of its view after its position. They follow those of the request before it.
+            const auto rows_of = [&](int request) { return paged_views[request]->rows - positions[request]; };
+            std::size_t total = 0;
+            for (int request = 0; request < request_count; ++request)
+            {
+                if (!paged_views[request] || positions[request] < 0 || rows_of(request) <= 0) return false;
+                total += static_cast<std::size_t>(rows_of(request));
+            }
+            if (q->rows() < total || out->rows() < total)
                 return false;
             const std::size_t cols = q->cols();
             std::span<const float> query(q->fp32_data(), total * cols);
@@ -1931,17 +1937,19 @@ namespace llaminar2
                 if (view->dimension() != borrow->dimension || view->heads() != borrow->heads ||
                     view->rows() != borrow->rows || view->format() != borrow->format ||
                     view->format() != paged_views[0]->format || view->dimension() != head_dim ||
-                    view->heads() != n_kv_heads || positions[request] < 0 || positions[request] != view->rows() - rows)
+                    view->heads() != n_kv_heads)
                     return false;
             }
             const auto run = [&](int request, const attention::AttentionExecutionPolicy &schedule) {
                 const auto &view = *static_cast<const CPUNativePagedKVView *>(paged_views[request]->native_handle);
-                const auto first = static_cast<std::size_t>(request) * static_cast<std::size_t>(rows);
+                const int rows = rows_of(request);
+                std::size_t first = 0;
+                for (int before = 0; before < request; ++before) first += static_cast<std::size_t>(rows_of(before));
                 return compute_paged_native(query.subspan(first * cols, static_cast<std::size_t>(rows) * cols), view,
                     result.subspan(first * out->cols(), static_cast<std::size_t>(rows) * out->cols()), rows,
                     n_heads, causal, window_size, positions[request], head_start, gqa_n_rep, schedule);
             };
-            if (!shareTeamAmongRequests(paged_views, request_count, n_heads, rows))
+            if (!shareTeamAmongRequests(paged_views, positions, request_count, n_heads))
             {
                 for (int request = 0; request < request_count; ++request)
                     if (!run(request, policy)) return false;
@@ -1979,7 +1987,7 @@ namespace llaminar2
          * alone keeps at most one thread per head and row busy, or all threads once its
          * history is long enough to be split by context.
          */
-        static bool shareTeamAmongRequests(const PagedKVReadView *const *views, int requests, int heads, int rows)
+        static bool shareTeamAmongRequests(const PagedKVReadView *const *views, const int *positions, int requests, int heads)
         {
             const std::int64_t workers = std::max(1, omp_get_max_threads());
             if (requests < 2 || workers < 2 || ::llaminar::v2::inLexicalWorkshare()) return false;
@@ -1988,7 +1996,7 @@ namespace llaminar2
             for (int request = 0; request < requests; ++request)
             {
                 const std::int64_t spans = rounds(views[request]->rows, cpu::fa2_policy::kCanonicalContextPartitionRows);
-                const auto units = std::int64_t(heads) * rows;
+                const auto units = std::int64_t(heads) * (views[request]->rows - positions[request]);
                 const auto work = spans * units;
                 one_by_one += views[request]->rows >= cpu::fa2_policy::kMinimumContextParallelKVRows && workers > heads
                     ? rounds(work, workers) : spans * rounds(units, workers);

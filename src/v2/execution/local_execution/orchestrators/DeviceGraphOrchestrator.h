@@ -811,10 +811,13 @@ namespace llaminar2
         std::vector<int> serving_verifier_slots_;
         /** The next pooled forward is a verifier: keep its transactions staged. */
         bool pooled_verifier_forward_ = false;
-        /** Rows per seat of the latest verifier forward; its logits stay readable until the next forward. */
-        int serving_verifier_rows_ = 0;
-        /** Its rows of every seat, for the stages of the retained verifier graph. */
+        /**
+         * Rows of every seat of the latest verifier forward, for the stages of its retained graph too. Its logits stay
+         * readable until the next forward. Empty when there was none.
+         */
         std::vector<int> serving_verifier_lengths_;
+        /** First row of every seat of the latest verifier forward. */
+        std::vector<int> serving_verifier_first_;
         /** Tokens of the staged verifier: fed token and drafts of one seat after those of the other. */
         std::vector<int32_t> serving_verifier_tokens_;
         /** The latest serving forward produced one terminal row in the ordinary logits (MTP prefill). */
@@ -7480,7 +7483,9 @@ namespace llaminar2
         /** @copydoc IServingMTPExecutor::proposeServingDrafts */
         bool proposeServingDrafts(std::span<const ServingDraftRequest> requests) override;
         /** @copydoc IServingMTPExecutor::forwardServingVerifier */
-        bool forwardServingVerifier(std::span<const int> slots, std::span<const int32_t> rows) override;
+        bool forwardServingVerifier(std::span<const ServingVerifierRequest> requests) override;
+        /** @copydoc IServingMTPExecutor::sharesVerifierAcrossDraftCounts */
+        bool sharesVerifierAcrossDraftCounts() const override;
         /** @copydoc IServingMTPExecutor::servingVerifierLogits */
         const float *servingVerifierLogits(int request, int row) const override;
         /** @copydoc IServingMTPExecutor::settleServingVerifier */

@@ -2467,21 +2467,24 @@ namespace llaminar2
             {
                 return runner_.proposeServingDrafts(requests);
             }
-            bool forwardServingVerifier(std::span<const int> slots, std::span<const int32_t> rows) override
+            bool sharesVerifierAcrossDraftCounts() const override { return runner_.sharesVerifierAcrossDraftCounts(); }
+            bool forwardServingVerifier(std::span<const ServingVerifierRequest> requests) override
             {
                 refused_before_submission_ = false;
                 error_.clear();
-                const auto each = slots.empty() ? 0u : rows.size() / slots.size();
+                std::vector<int> slots;
                 std::vector<std::vector<int>> tokens;
-                for (std::size_t i = 0; i < slots.size(); ++i)
-                    tokens.emplace_back(rows.begin() + static_cast<std::ptrdiff_t>(i * each),
-                                        rows.begin() + static_cast<std::ptrdiff_t>((i + 1) * each));
-                if (!pooled_.hasRoom({slots.begin(), slots.end()}, tokens, error_))
+                for (const auto &request : requests)
+                {
+                    slots.push_back(request.slot);
+                    tokens.emplace_back(request.rows.begin(), request.rows.end());
+                }
+                if (!pooled_.hasRoom(slots, tokens, error_))
                 {
                     refused_before_submission_ = true;
                     return false;
                 }
-                return runner_.forwardServingVerifier(slots, rows);
+                return runner_.forwardServingVerifier(requests);
             }
             const float *servingVerifierLogits(int request, int row) const override
             {

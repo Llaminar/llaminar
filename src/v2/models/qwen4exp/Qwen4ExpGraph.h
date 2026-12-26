@@ -38,6 +38,8 @@ public:
     ComputeGraph buildMTPGraph(int depth,const MTPDepthWeights &weights,
         const MTPForwardInput &input,MTPForwardOutput &output);
     std::string architectureName() const override { return "qwen4exp"; }
+    /** @return False: sparse attention gives every request the same number of rows. */
+    bool servesVerifierRowList() const override { return false; }
     /**
      * @brief Retain shared MoE provenance and authenticate this graph's frozen attention base.
      * @param material Prefix identity being assembled before any cached payload is restored.

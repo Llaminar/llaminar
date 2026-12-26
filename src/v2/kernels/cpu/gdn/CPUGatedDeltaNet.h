@@ -21,6 +21,7 @@
 
 #pragma once
 
+#include "kernels/common/HostRequestRows.h"
 #include "../../../tensors/TensorKernels.h"
 #include "kernels/CPUGDNStateLayout.h"
 
@@ -430,6 +431,7 @@ namespace llaminar2
         size_t shared_slot_floats_ = 0; ///< Arena-admitted immutable checkpoint/log capacity.
         int shared_rows_ = 0, shared_heads_ = 0, shared_dk_ = 0, shared_dv_ = 0;
         int shared_width_ = 0, shared_requests_ = 0, shared_live_width_ = 0; ///< Published transaction identity.
+        bool shared_rows_strided_ = true; ///< False if the rows of the last call followed each other without a stride.
         bool shared_valid_ = false;
         const float *shared_preserved_initial_bank_ = nullptr; ///< Immutable initial bank preserved by runShared().
         const float *shared_preserved_slots_ = nullptr; ///< Exact shared slot pointer matching shared_preserved_initial_bank_.

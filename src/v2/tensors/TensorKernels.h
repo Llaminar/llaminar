@@ -4372,6 +4372,8 @@ namespace llaminar2
          * request matrix as grouped work, preserve one live state slot per
          * request, and zero padded rows.  Calling `forward()` once per request
          * is not a grouped implementation.
+         * @param request_seq_len Physical rows of each request. 0: the live rows
+         *        of the requests follow each other, `seq_len` in all, without padding.
          */
         virtual bool forwardBatchedRequestsWithHostSeqLens(
             const float *input, const float *weight, const float *bias,
@@ -5181,6 +5183,7 @@ namespace llaminar2
          * independent `(request, head)` work in one grouped region while each
          * head preserves serial timestep order.  Padded rows are inert and
          * produce zero output.
+         * @param request_seq_len Physical rows of each request, or 0 if their live rows follow each other.
          */
         virtual bool chunkForwardBatchedRequestsWithHostSeqLens(
             const float *Q, const float *K, const float *V,
@@ -5221,6 +5224,7 @@ namespace llaminar2
          * This contract combines request isolation with the modular Q/K head
          * mapping so production CPU batching does not first materialize three
          * temporary tensors.
+         * @param request_seq_len Physical rows of each request, or 0 if their live rows follow each other.
          */
         virtual bool chunkForwardBatchedMergedQKVWithHostSeqLens(
             const float *merged_qkv, int qkv_stride,

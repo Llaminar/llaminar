@@ -1049,7 +1049,8 @@ namespace llaminar2
             params_.active_query_rows_device || params_.execution_policy.key_cache.transformsOnRead() ||
             !params_.Q || !params_.output || params_.pooled_layer < 0 || params_.seq_len <= 0 ||
             params_.head_dim <= 0 || params_.batch_size <= 0 ||
-            members.size() != static_cast<std::size_t>(params_.batch_size) ||
+            // Several requests in one row of the batch: a verifier whose requests have different numbers of rows.
+            (members.size() != static_cast<std::size_t>(params_.batch_size) && (params_.batch_size != 1 || members.empty())) ||
             !attention::isValidHeadMapping({params_.n_heads, params_.n_kv_heads,
                 params_.head_start, params_.gqa_n_rep}))
         {
@@ -1104,16 +1105,19 @@ namespace llaminar2
                 auto &scratch = *pooled_operands_;
                 return PooledKVBlockForward::consumeLayerGroup(section, members, scratch.reads, scratch.views,
                     [&](std::span<const PagedKVReadView> views) {
+                        std::int64_t staged = 0;
                         for (std::size_t row = 0; row < views.size(); ++row)
                         {
-                            const int start = members[row]->position();
-                            if (views[row].rows - start != params_.seq_len) return false;
+                            const int start = members[row]->position(), own = views[row].rows - start;
+                            if (own <= 0 || (params_.batch_size > 1 && own != params_.seq_len)) return false;
+                            staged += own;
                             scratch.positions[row] = start;
                         }
+                        if (staged != rows) return false;
                         return in_native_basis([&] {
                             return kernel->compute_pooled_request_batch_decoder(
                                 params_.Q, scratch.pointers.data(), scratch.positions.data(),
-                                params_.output, params_.batch_size, params_.n_heads,
+                                params_.output, static_cast<int>(members.size()), params_.n_heads,
                                 params_.n_kv_heads, params_.head_dim, params_.causal, params_.window_size,
                                 params_.head_start, params_.gqa_n_rep, params_.execution_policy);
                         });
