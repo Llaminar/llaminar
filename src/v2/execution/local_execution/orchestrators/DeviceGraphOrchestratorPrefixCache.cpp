@@ -4104,6 +4104,30 @@ namespace llaminar2
             }
             probe.endpoint_bytes = owner->endpointArchiveBytes(0, probe.frontier);
             if (probe.endpoint_bytes) owner->exportEndpoint(0, probe.frontier, reserve(probe.endpoint_bytes), probe_stream);
+            std::vector<uint8_t> logits;
+            const size_t logits_bytes = prefix_layout_.terminal_logits_bytes;
+            if (state_.device_id.is_gpu() && logits_bytes)
+            {
+                auto *backend = getBackendFor(state_.device_id);
+                const uint8_t *source = nullptr;
+                size_t rows = 1, stride = 0;
+                if (dspark_cuda_program_)
+                {
+                    const size_t columns = arena_->getCols(BufferId::ALL_POSITION_LOGITS), local = logits_bytes / sizeof(float);
+                    rows = arena_->getRows(BufferId::ALL_POSITION_LOGITS);
+                    stride = columns * sizeof(float);
+                    source = static_cast<const uint8_t *>(arena_->getDevicePtr(BufferId::ALL_POSITION_LOGITS, state_.device_id));
+                    if (source && local != columns) source += static_cast<size_t>(localLogitsVocabOffset()) * sizeof(float);
+                    probe.verifier_logits.resize(rows);
+                }
+                else if (const auto row = currentPrefixArchiveLogits())
+                    source = static_cast<const uint8_t *>(row->tensor->gpu_data_ptr()) + row->slice.byteOffset();
+                logits.resize(rows * logits_bytes);
+                for (size_t row = 0; row < rows; ++row)
+                    if (!backend || !source || !backend->deviceToHostOnStream(logits.data() + row * logits_bytes, source + row * stride, logits_bytes,
+                            state_.device_id.gpu_ordinal(), probe_stream))
+                        throw std::runtime_error("Model auxiliary diagnostics could not read the logits");
+            }
             if (state_.device_id.is_gpu())
             {
                 auto *backend = getBackendFor(state_.device_id);
@@ -4112,6 +4136,9 @@ namespace llaminar2
             }
             for (size_t n = 0; n < probe.blocks.size(); ++n) probe.blocks[n].hash = hashByteBufferForPrefixProbe(payloads[n].data(), payloads[n].size());
             if (probe.endpoint_bytes) probe.endpoint_hash = hashByteBufferForPrefixProbe(payloads.back().data(), payloads.back().size());
+            for (size_t row = 0; row < probe.verifier_logits.size(); ++row)
+                probe.verifier_logits[row] = hashByteBufferForPrefixProbe(logits.data() + row * logits_bytes, logits_bytes);
+            if (probe.verifier_logits.empty() && !logits.empty()) probe.logits_hash = hashByteBufferForPrefixProbe(logits.data(), logits.size());
             snapshot.model_auxiliary.push_back(std::move(probe));
         }
 

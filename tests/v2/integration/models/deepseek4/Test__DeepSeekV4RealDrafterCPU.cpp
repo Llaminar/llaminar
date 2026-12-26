@@ -158,6 +158,7 @@ struct StateTrace
 {
     std::vector<std::int32_t> tokens;
     std::map<int, nlohmann::json> states; ///< By committed position: one entry per card, with the hashes of its banks.
+    std::map<int, nlohmann::json> logits; ///< By committed position: the hash of the logits behind it, per card. With a drafter, from the verifier.
     std::vector<TracedWindow> windows;    ///< Every window behind the first one.
 };
 
@@ -174,6 +175,7 @@ StateTrace traceState(OrchestrationRunner &runner, const Prompt &request, const 
     if (!runner.prefill(request.tokens)) throw std::runtime_error(runner.lastError());
     StateTrace out;
     TracedWindow before;
+    int previous = static_cast<int>(request.tokens.size()); // Frontier in front of the window.
     while (static_cast<int>(out.tokens.size()) < outputs)
     {
         const int left = outputs - static_cast<int>(out.tokens.size());
@@ -186,7 +188,8 @@ StateTrace traceState(OrchestrationRunner &runner, const Prompt &request, const 
         const auto summary = runner.requestRuntimeSummary();
         const TracedWindow now{.transactions = static_cast<int>(summary.mtp_verifier_runs), .accepted = static_cast<int>(summary.mtp_request.accepted_tokens),
             .rejected = static_cast<int>(summary.mtp_request.rejected_tokens)};
-        if (!out.tokens.empty()) out.windows.push_back({static_cast<int>(step.tokens.size()), now.transactions - before.transactions,
+        const bool first = out.tokens.empty();
+        if (!first) out.windows.push_back({static_cast<int>(step.tokens.size()), now.transactions - before.transactions,
             now.accepted - before.accepted, now.rejected - before.rejected});
         before = now;
         out.tokens.insert(out.tokens.end(), step.tokens.begin(), step.tokens.end());
@@ -205,6 +208,13 @@ StateTrace traceState(OrchestrationRunner &runner, const Prompt &request, const 
             state.push_back({{"carried_bytes", card.endpoint_bytes}, {"carried", card.endpoint_hash}, {"pools", std::move(pools)}});
         }
         out.states[frontier] = std::move(state);
+        const auto &cardsProbe = probe.model_auxiliary;
+        if (cardsProbe.front().verifier_logits.empty())
+            for (const auto &card : cardsProbe) out.logits[frontier].push_back(card.logits_hash);
+        else if (!first && out.windows.back().transactions == 1) // Only the rows of the last transaction are still there.
+            for (int row = 0; row < frontier - previous; ++row)
+                for (const auto &card : cardsProbe) out.logits[previous + row + 1].push_back(card.verifier_logits.at(row));
+        previous = frontier;
         if (step.is_complete) break;
     }
     return out;
@@ -313,7 +323,7 @@ struct ControlExchange
     {
         const auto item = [](const Observation &o) { return nlohmann::json{{"tokens", o.tokens}, {"logits", o.logits}}; };
         auto states = nlohmann::json::array();
-        for (const auto &[position, state] : control.state.states) states.push_back({position, state});
+        for (const auto &[position, state] : control.state.states) states.push_back({position, state, control.state.logits.at(position)});
         auto law = nlohmann::json::array();
         for (const auto &place : control.law) law.push_back(std::vector<std::pair<std::int32_t, int>>(place.begin(), place.end()));
         std::ofstream out(file);
@@ -341,7 +351,7 @@ struct ControlExchange
         };
         StateTrace state;
         json.at("state_tokens").get_to(state.tokens);
-        for (const auto &entry : json.at("states")) state.states[entry.at(0).get<int>()] = entry.at(1);
+        for (const auto &entry : json.at("states")) state.states[entry.at(0).get<int>()] = entry.at(1), state.logits[entry.at(0).get<int>()] = entry.at(2);
         TokenCounts law;
         for (int place = 0; place < kLawOutputs; ++place)
             for (const auto &entry : json.at("law").at(place)) law[place][entry.at(0).get<std::int32_t>()] = entry.at(1).get<int>();
@@ -602,6 +612,15 @@ void verifyPublicSpeculation(bool vision)
         EXPECT_EQ(state, ordinary->second) << "committed state differs from ordinary decode at position " << position;
         ++compared;
     }
+    // Every committed row of the verifier, over the whole vocabulary. Rejected rows follow another history.
+    for (const auto &[position, logits] : trace.logits)
+    {
+        const auto ordinary = stateControl.logits.find(position);
+        ASSERT_NE(ordinary, stateControl.logits.end()) << "ordinary decode has no logits behind position " << position;
+        EXPECT_EQ(logits, ordinary->second) << "verifier logits differ from ordinary decode behind position " << position;
+        for (const auto &hash : logits) EXPECT_NE(hash.get<std::uint64_t>(), 0u);
+    }
+    EXPECT_GT(trace.logits.size(), 0u);
     std::set<int> rejections; // Accepted proposals in front of a rejected one.
     int complete = 0;         // Transactions as wide as possible whose proposals were all accepted.
     auto windows = nlohmann::json::array();
@@ -614,7 +633,7 @@ void verifyPublicSpeculation(bool vision)
         else complete += w.accepted == most - 1;
     }
     std::cout << "RealDrafterState " << nlohmann::json{{"topology", topology.name}, {"method", method}, {"depth", depth ? std::to_string(*depth) : "auto"}, {"tokens", trace.tokens.size()},
-        {"positions", compared}, {"last_position", trace.states.empty() ? -1 : trace.states.rbegin()->first}, {"windows", std::move(windows)}}.dump() << '\n';
+        {"positions", compared}, {"logit_rows", trace.logits.size()}, {"last_position", trace.states.empty() ? -1 : trace.states.rbegin()->first}, {"windows", std::move(windows)}}.dump() << '\n';
     if (!inputs.contains("authored_response")) // A tiny model with an authored drafter does not reject on its own.
     {
         EXPECT_TRUE(rejections.contains(0)) << "no transaction had its first proposal rejected";

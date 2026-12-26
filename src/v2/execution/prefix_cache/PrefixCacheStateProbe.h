@@ -404,6 +404,13 @@ namespace llaminar2
         std::vector<Block> blocks;    ///< Layers without such rows are absent.
         size_t endpoint_bytes = 0;    ///< Rings and carried state of all layers together.
         uint64_t endpoint_hash = 0;
+        /**
+         * Hash of the current logits row of ordinary decode, over the vocabulary range that a prefix archive of this participant holds.
+         * Zero with a prepared CUDA drafter, whose logits are in verifier_logits.
+         */
+        uint64_t logits_hash = 0;
+        /// The same range of every row of the last grouped verifier forward. Row i follows the i-th input of that forward; rows that it did not run are stale.
+        std::vector<uint64_t> verifier_logits;
         bool operator==(const PrefixModelAuxiliaryProbe &) const = default;
     };
 
