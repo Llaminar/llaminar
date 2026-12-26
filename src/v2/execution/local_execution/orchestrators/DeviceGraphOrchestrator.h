@@ -760,12 +760,19 @@ namespace llaminar2
         /** Admitted geometry of a serving session on a GPU; then this runner has neither a ring nor recurrent state of its own. */
         std::shared_ptr<const struct GPUServingGeometry> gpu_serving_;
         std::unique_ptr<class GPUServingRecurrentStateBank> gpu_serving_recurrent_bank_;
-        std::shared_ptr<TensorBase> serving_logits_; ///< seats x vocabulary, for bodies of several requests.
+        std::shared_ptr<TensorBase> serving_logits_; ///< Rows x vocabulary, for bodies of several rows.
+        std::vector<std::shared_ptr<IPagedBodyRecorder>> declared_serving_bodies_; ///< Named by the declared graphs of the predictor.
         std::unique_ptr<class IServingWindowDevice> gpu_serving_window_; ///< Holds captures of this runner, see its reset in the destructor.
         /** @return Where a body leaves its logits, or null with a reason. */
         TensorBase *servingBodyLogits(int rows, bool piece, int seats, std::string &error);
         /** @return The input of a body, the same for its declaration and its capture. */
         ForwardInput servingBodyInput(const ServingBodyRequest &request, ForwardGraphSubmissionIntent intent) const;
+        /** @return The graph of the predictor for a serving body. Its layers and buffers are those of the model's MTP block. */
+        GraphBuildResult buildServingPredictorGraph(const ForwardInput &input);
+        /** @brief Declare the memory of every predictor body of the session. */
+        bool declareServingPredictorBodies(std::vector<std::unique_ptr<ComputeGraph>> &owned);
+        /** @return MTP owners of the ring route, or nothing in a session on the page pool: its window drafts and verifies itself. */
+        MTPRuntimeConfig ringMTPConfig() const;
         /** @brief Capture all bodies and build the window. */
         bool openGPUServingWindow();
         /**
@@ -4474,6 +4481,8 @@ namespace llaminar2
          * @details The recurrent state of a hybrid model lies in the bank of all seats.
          */
         std::optional<ServingBody> captureServingBody(const ServingBodyRequest &request, std::string &error) override;
+        /** @copydoc IServingBodySource::pairRows */
+        float *pairRows(int rows) override;
         /** @return The captured window of a serving session, or null. Its seats are the requests that run together. */
         class IServingWindowDevice *gpuServingWindow() override;
 

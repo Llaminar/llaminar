@@ -1956,6 +1956,27 @@ TEST_F(Test__ChatCompletionHandler, UnsupportedMTPSamplingReturns400BeforeInfere
     EXPECT_EQ(json::parse(response.json_body)["error"]["code"], UnsupportedMTPSamplingRequest::code);
 }
 
+/** @brief The paged pool computes DRY on the device, so a server with MTP takes such a request there. */
+TEST_F(Test__ChatCompletionHandler, PoolWithGPUMTPTakesDRYRequests)
+{
+    OrchestrationConfig config;
+    config.mtp.enabled = true;
+    runner_->setConfig(config);
+    RankExecutionPlan plan;
+    plan.runtime.mtp = config.mtp;
+    runner_->setExecutionPlan(plan);
+    ON_CALL(*runner_, primaryDeviceId()).WillByDefault(Return(DeviceId::cuda(0)));
+    runner_->serving_batch_refusal.clear();
+    EXPECT_TRUE(ChatRunnerMetadata::snapshot(*runner_).serves_batch);
+    // The lane of this test hands the sampling to the runner, so it arriving there shows the admission.
+    EXPECT_CALL(*runner_, setSamplingParams(::testing::Truly([](const SamplingParams &p) { return p.dry_multiplier == 0.8f; }))).Times(1);
+    ChatCompletionResponse error;
+    const auto request = ChatCompletionHandler::parseRequest(minimalRequest({{"dry_multiplier", 0.8}, {"temperature", 0.8}}), error);
+    ASSERT_TRUE(request);
+    const auto response = makeHandler()->handleRequest(*request);
+    EXPECT_EQ(response.json_body.find(UnsupportedMTPSamplingRequest::code), std::string::npos) << response.json_body;
+}
+
 /** @brief Typed admission rejection must not disguise a broken graph as a client error. */
 TEST_F(Test__ChatCompletionHandler, SamplingBackendFailureRemains500)
 {

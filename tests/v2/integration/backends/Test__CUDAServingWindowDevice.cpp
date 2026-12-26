@@ -39,13 +39,16 @@ using namespace llaminar2;
 using namespace serving_toy_model;
 constexpr int kLayers = 2, kVocabulary = 300;
 
-GPUServingGeometry geometryOf(std::uint32_t seats, std::uint32_t frames, KVStorageFormat format = KVStorageFormat::FP16)
+/** @param drafts With any, the model has a predictor with a page section of its own. */
+GPUServingGeometry geometryOf(std::uint32_t seats, std::uint32_t frames, KVStorageFormat format = KVStorageFormat::FP16, std::uint32_t drafts = 0, int layers = kLayers)
 {
     GPUServingGeometry g;
     g.seats = seats; g.context = 250; g.page_rows = 16; g.frames = frames;
     g.most_chunk_rows = 32; g.most_steps = 32; g.vocabulary = kVocabulary; g.reuses_prefixes = true;
-    g.pages = GPUServingPages::of({.format = format, .layers = kLayers, .query_heads = kQueries, .kv_heads = kKeys, .head_dim = kWidth},
+    g.pages = GPUServingPages::of({.format = format, .layers = layers, .query_heads = kQueries, .kv_heads = kKeys, .head_dim = kWidth},
         16, DeviceId::cuda(0));
+    g.most_drafts = drafts;
+    g.hidden_width = drafts ? kHidden : 0;
     return g;
 }
 /** @brief Recurrent layers for the toy model; only their states are used. */
@@ -86,39 +89,84 @@ public:
     explicit ToyModel(IWorkerGPUContext &context) : context_(context)
     {
         const auto size = [](int width) { return std::size_t(64) * width * kWidth * sizeof(float); };
-        for (auto [to, bytes] : {std::pair{&Q_, size(kQueries)}, {&K_, size(kKeys)}, {&V_, size(kKeys)}, {&out_, size(kQueries)}, {&logits_, std::size_t(64) * kVocabulary * sizeof(float)}})
+        for (auto [to, bytes] : {std::pair{&Q_, size(kQueries)}, {&K_, size(kKeys)}, {&V_, size(kKeys)}, {&out_, size(kQueries)}, {&logits_, std::size_t(65) * kVocabulary * sizeof(float)},
+                 {&pairs_, std::size_t(64) * kHidden * sizeof(float)}, {&hidden_, std::size_t(64) * kHidden * sizeof(float)}, {&predicted_, std::size_t(64) * kHidden * sizeof(float)},
+                 {&predictor_logits_, std::size_t(64) * kVocabulary * sizeof(float)}})
             if (cudaMalloc(to, bytes) != cudaSuccess) throw std::runtime_error("no memory for the toy model");
+        if (cudaMalloc(&seen_, sizeof(Seen)) != cudaSuccess || cudaMemset(seen_, 0, sizeof(Seen)) != cudaSuccess) throw std::runtime_error("no memory for the toy model");
     }
-    ~ToyModel() override { captures_.clear(); for (float *p : {Q_, K_, V_, out_, logits_}) cudaFree(p); }
+    ~ToyModel() override { captures_.clear(); for (float *p : {Q_, K_, V_, out_, logits_, pairs_, hidden_, predicted_, predictor_logits_}) cudaFree(p); cudaFree(seen_); }
+    float *pairRows(int rows) override { return rows <= 64 ? pairs_ : nullptr; }
+    /**
+     * @brief The predictor has the attention of the first layer. If that is the only one of the model, and the model has no
+     * recurrent part, both draw the same token, so a draft is wrong only if a KV row of the predictor is.
+     */
+    std::optional<ServingBody> capturePredictor(const ServingBodyRequest &r, IGPUGraphCapture &capture, std::string &error)
+    {
+        const auto stream = static_cast<cudaStream_t>(r.stream);
+        const bool drafts = r.kind == ServingBodyRequest::Kind::Predictor;
+        cudaError_t status = recordPairCheck(seen_, pairs_, r.tokens, r.positions, r.rows, r.width, stream);
+        if (status == cudaSuccess) status = recordProjection(0, r.tokens, r.positions, nullptr, Q_, K_, V_, r.rows, stream);
+        if (status == cudaSuccess) error = r.pages->append(0, K_, V_, stream);
+        if (error.empty() && drafts) error = r.pages->attend(0, Q_, out_, stream);
+        if (status == cudaSuccess && drafts) status = recordLogits(out_, 0, r.rows, predictor_logits_, kVocabulary, stream);
+        if (status == cudaSuccess && drafts) status = recordHidden(r.tokens, r.positions, predicted_, r.rows, stream);
+        const bool ended = capture.endCapture();
+        if (status != cudaSuccess) error = cudaGetErrorString(status);
+        if (!ended || !error.empty()) return std::nullopt;
+        return ServingBody{&capture, drafts ? predictor_logits_ : nullptr, drafts ? predicted_ : nullptr};
+    }
+    Seen seen(cudaStream_t stream) const
+    {
+        Seen s{};
+        EXPECT_EQ(cudaMemcpyAsync(&s, seen_, sizeof(s), cudaMemcpyDeviceToHost, stream), cudaSuccess);
+        EXPECT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+        return s;
+    }
     std::optional<ServingBody> captureServingBody(const ServingBodyRequest &r, std::string &error) override
     {
         ++bodies;
         auto &capture = captures_.emplace_back(context_.createGraphCapture(r.stream));
         const auto stream = static_cast<cudaStream_t>(r.stream);
         if (!capture->beginCapture()) { error = "no capture"; return std::nullopt; }
+        if (r.kind != ServingBodyRequest::Kind::Model) return capturePredictor(r, *capture, error);
+        const int layers = static_cast<int>(r.pages->binding().layers.size());
         cudaError_t status = cudaSuccess;
-        for (int layer = 0; layer < kLayers && status == cudaSuccess && error.empty(); ++layer)
+        for (int layer = 0; layer < layers && status == cudaSuccess && error.empty(); ++layer)
         {
             status = recordProjection(layer, r.tokens, r.positions, layer ? out_ : nullptr, Q_, K_, V_, r.rows, stream);
             if (status == cudaSuccess) error = r.pages->append(layer, K_, V_, stream);
-            if (error.empty() && !(skip_attention && layer == kLayers - 1)) error = r.pages->attend(layer, Q_, out_, stream);
-            if (status == cudaSuccess && bank && layer == 0)
-                for (const auto &span : bank->spans())
-                    if (status == cudaSuccess)
-                        status = recordRecurrence(span.bank, static_cast<int>(span.bytes / sizeof(float)), r.pages->binding().seats, r.tokens, out_, r.rows, r.piece, stream);
+            if (error.empty() && !(skip_attention && layer == layers - 1)) error = r.pages->attend(layer, Q_, out_, stream);
+            if (status == cudaSuccess && bank && uses_states && layer == 0)
+                for (std::size_t i = 0; i < 4 && status == cudaSuccess; ++i)
+                    status = recordRecurrence(stateOf(i), r.pages->binding().seats, r.tokens, out_, r.rows, r.width, !r.piece && r.width > 1, stream);
         }
         if (status == cudaSuccess) status = recordLogits(out_, r.piece ? r.rows - 1 : 0, r.piece ? 1 : r.rows, logitsOf(r), kVocabulary, stream);
+        if (status == cudaSuccess) status = recordHidden(r.tokens, r.positions, hidden_, r.rows, stream);
+        if (status == cudaSuccess && !r.piece) status = recordDecoded(seen_, r.rows, stream);
         const bool ended = capture->endCapture();
         if (status != cudaSuccess) error = cudaGetErrorString(status);
         if (!ended || !error.empty()) return std::nullopt;
-        return ServingBody{capture.get(), logitsOf(r)};
+        return ServingBody{capture.get(), logitsOf(r), hidden_};
     }
+    bool uses_states = true; ///< Whether the recurrent state changes the outputs.
     int bodies = 0;
     bool skip_attention = false;
     const GPUServingRecurrentStateBank *bank = nullptr; ///< With it the model has recurrent state.
 
 private:
+    /** @return State @p i of the bank: a recurrence and a convolution for each of its two layers. */
+    serving_drafts::TracedState stateOf(std::size_t i) const
+    {
+        if (!bank->traced().empty()) return bank->traced().at(i);
+        const auto &span = bank->spans().at(i);
+        const bool key_major = bank->layoutIdentity().front() == static_cast<std::uint64_t>(GDNRecurrenceStateLayout::KeyMajorValueContiguous);
+        return i % 2 ? serving_drafts::TracedState{span.bank, nullptr, span.bytes / sizeof(float), 0, 0, 0, 0, static_cast<int>(span.bytes / sizeof(float) / 3), 3, 0}
+                     : serving_drafts::TracedState{span.bank, nullptr, span.bytes / sizeof(float), 0, 4, 16, 16, 0, 0, key_major};
+    }
     IWorkerGPUContext &context_;
+    float *pairs_ = nullptr, *hidden_ = nullptr, *predicted_ = nullptr, *predictor_logits_ = nullptr;
+    Seen *seen_ = nullptr;
     float *Q_ = nullptr, *K_ = nullptr, *V_ = nullptr, *out_ = nullptr, *logits_ = nullptr;
     /** One output has another place than several, as in a real model. */
     float *logitsOf(const ServingBodyRequest &r) const { return r.piece || r.rows == 1 ? logits_ : logits_ + kVocabulary; }
@@ -269,21 +317,23 @@ struct Server
     bool permits = false; ///< Whether paced requests get outputs, a few at a time.
     long cached = 0; ///< Prompt tokens that came from the index.
     Server(IWorkerGPUContext &context, std::uint32_t seats, std::uint32_t frames, std::uint32_t steps, KVStorageFormat format = KVStorageFormat::FP16,
-           std::optional<std::uint32_t> checkpoints = {}, bool logits = false, IServingLowerTier *tier = nullptr)
-        : model(context), geometry(recording(geometryOf(seats, frames, format), logits, tier)), memory(prepare(context, checkpoints)),
+           std::optional<std::uint32_t> checkpoints = {}, bool logits = false, IServingLowerTier *tier = nullptr, std::uint32_t drafts = 0, bool uses_states = true, int layers = kLayers)
+        : model(context), geometry(recording(geometryOf(seats, frames, format, drafts, layers), logits, tier)), memory(prepare(context, checkpoints, uses_states)),
           device(geometry, context, memory, codecs(), model, bank.get()), session(device, 100, steps, tier)
     {
     }
-    std::shared_ptr<PhysicalMemoryAuthority> prepare(IWorkerGPUContext &context, std::optional<std::uint32_t> checkpoints)
+    std::shared_ptr<PhysicalMemoryAuthority> prepare(IWorkerGPUContext &context, std::optional<std::uint32_t> checkpoints, bool uses_states)
     {
+        model.uses_states = uses_states;
         if (!checkpoints) return admit(geometry.frameBytes(), geometry.controlBytes(), 0, 0, geometry.stagingBytes());
         const auto config = hybrid();
-        const auto states = GPUServingRecurrentStateBank::physicalBytes(config, static_cast<int>(geometry.seats));
-        geometry.state_bytes = 2 * sizeof(float) * (4 * 16 * 16 + 3 * (2 * 2 * 16 + 64));
-        geometry.state_spans = static_cast<std::uint32_t>(GPUServingRecurrentStateBank::spanCount(config));
+        const GPUServingRecurrentStateBank::Drafts drafts{static_cast<int>(geometry.hidden_width), geometry.most_drafts ? static_cast<int>(geometry.mostRows()) : 0};
+        const auto states = GPUServingRecurrentStateBank::physicalBytes(config, static_cast<int>(geometry.seats), drafts);
+        geometry.state_bytes = 2 * sizeof(float) * (4 * 16 * 16 + 3 * (2 * 2 * 16 + 64)) + geometry.hidden_width * sizeof(float);
+        geometry.state_spans = static_cast<std::uint32_t>(GPUServingRecurrentStateBank::spanCount(config, drafts));
         geometry.checkpoints = *checkpoints;
         auto authority = admit(geometry.frameBytes(), geometry.controlBytes(), states, (geometry.checkpointBytes() + 255) / 256 * 256, geometry.stagingBytes());
-        bank = std::make_unique<GPUServingRecurrentStateBank>(config, static_cast<int>(geometry.seats), DeviceId::cuda(0), context.defaultStream(), authority);
+        bank = std::make_unique<GPUServingRecurrentStateBank>(config, static_cast<int>(geometry.seats), DeviceId::cuda(0), context.defaultStream(), authority, drafts);
         model.bank = bank.get();
         return authority;
     }
@@ -367,6 +417,67 @@ TEST_F(Test__CUDAServingWindowDevice, EveryRequestGivesTheTokensItGivesAlone)
             }
             server.session.end();
             EXPECT_EQ(server.device.freeFrames(), frames) << "pages stayed behind";
+        }
+    });
+}
+
+/**
+ * @test With a predictor every request gives the tokens that it gives without one: greedy and sampled, with penalties, in
+ * company, with little memory, reused prefixes, suspension and a lower tier. The predictor always gets the hidden row before
+ * each token.
+ */
+TEST_F(Test__CUDAServingWindowDevice, DraftsChangeNoToken)
+{
+    onDevice([](IWorkerGPUContext &context) {
+        std::mt19937 random(211);
+        std::vector<ServingBatchRequest> requests;
+        for (std::uint64_t id = 1; id <= 48; ++id)
+        {
+            requests.push_back(randomRequest(id, random));
+            if (id % 4 == 0) requests.back().prompt = requests[random() % (id - 1)].prompt;
+            if (id % 8 == 0) for (int n = 1 + random() % 30; n; --n) requests.back().prompt.push_back(random() % kVocabulary);
+            requests.back().paced = id % 3 == 0;
+        }
+        std::string error;
+        for (const bool uses_states : {false, true})
+        {
+            std::map<std::uint64_t, Heard> alone;
+            for (const auto &r : requests)
+            {
+                Server one(context, 1, 16, 8, KVStorageFormat::FP16, 0, false, nullptr, 0, uses_states, 1);
+                ASSERT_NE(one.session.submit(r, error), ServingSubmissionOutcome::Refused) << error;
+                one.permits = true;
+                one.finish();
+                alone.merge(one.heard);
+            }
+            struct Case { std::uint32_t seats, frames, steps, drafts; bool tier; };
+            for (const Case c : {Case{1, 16, 8, 1, false}, {4, 64, 8, 1, false}, {4, 64, 5, 3, false}, {7, 36, 8, 2, false}, {5, 22, 6, 2, true}, {5, 22, 6, 1, true}})
+            {
+                SCOPED_TRACE(std::to_string(c.seats) + " seats, " + std::to_string(c.frames) + " pages, " + std::to_string(c.drafts) + " drafts" + (c.tier ? ", tier" : "") + (uses_states ? ", states" : ""));
+                MemoryTier tier(16, true);
+                Server server(context, c.seats, c.frames, c.steps, KVStorageFormat::FP16, 4, false, c.tier ? &tier : nullptr, c.drafts, uses_states);
+                for (const auto &r : requests) ASSERT_NE(server.session.submit(r, error), ServingSubmissionOutcome::Refused) << error;
+                server.permits = true;
+                server.finish();
+                ASSERT_EQ(server.session.failure(), "");
+                long outputs = 0;
+                for (const auto &r : requests)
+                {
+                    EXPECT_EQ(server.heard.at(r.id).tokens, alone.at(r.id).tokens) << "request " << r.id;
+                    EXPECT_EQ(server.heard.at(r.id).finish, alone.at(r.id).finish) << "request " << r.id;
+                    outputs += static_cast<long>(server.heard.at(r.id).tokens.size());
+                }
+                const auto seen = server.model.seen(static_cast<cudaStream_t>(context.defaultStream()));
+                EXPECT_EQ(seen.wrong, 0u) << "of " << seen.pairs << " hidden rows";
+                EXPECT_GT(seen.pairs, 2000u);
+                std::printf("%u drafts: %u rows for %ld outputs, %lu suspensions, %ld prompt tokens reused\n", c.drafts, seen.decoded, outputs,
+                    static_cast<unsigned long>(server.session.occupancy().suspensions), server.cached);
+                if (c.tier) { EXPECT_GT(server.session.occupancy().suspensions, 0u); }
+                // Without recurrent state both draw the same token. Then only the end of a request can leave a draft unused.
+                if (!uses_states) { EXPECT_LE(seen.decoded, outputs + static_cast<long>(requests.size()) * c.drafts); }
+                server.session.end();
+                EXPECT_EQ(server.device.freeFrames(), c.frames);
+            }
         }
     });
 }

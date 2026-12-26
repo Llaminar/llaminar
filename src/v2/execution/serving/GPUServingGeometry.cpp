@@ -5,6 +5,7 @@
 #include "execution/serving/GPUServingGeometry.h"
 
 #include "execution/serving/GPUServingCodecTables.h"
+#include "kernels/common/ServingDraftTypes.h"
 #include "kernels/common/ServingWindowTypes.h"
 
 #include <algorithm>
@@ -17,16 +18,22 @@ using namespace serving_window;
 using serving_step::Command;
 using serving_step::Seat;
 
+std::uint32_t GPUServingGeometry::mostRows() const
+{
+    std::uint32_t rows = 0;
+    for (std::uint32_t width = 1; width <= most_drafts + 1u; ++width) rows = std::max(rows, width * serving_step::mostRequests(seats, width));
+    return rows;
+}
 std::vector<GPUServingGeometry::Array> GPUServingGeometry::arrays() const
 {
     const auto &g = *this;
     const std::size_t seats = g.seats, vocabulary = g.vocabulary, context = g.context;
-    const std::size_t rows = std::max(g.seats, g.most_chunk_rows), shards = sampledShards(static_cast<int>(vocabulary));
+    const std::size_t decoded = g.mostRows(), rows = std::max(decoded, std::size_t(g.most_chunk_rows)), shards = sampledShards(static_cast<int>(vocabulary));
     std::size_t parts = 0, queries = 0, width = 0;
     if (!g.pages.layers.empty())
     {
         const auto &heads = g.pages.layers.front().heads;
-        parts = seats * paged_attention::mostParts(static_cast<int>(context));
+        parts = decoded * paged_attention::mostParts(static_cast<int>(context));
         queries = heads.queries;
         width = heads.width;
     }
@@ -46,19 +53,20 @@ std::vector<GPUServingGeometry::Array> GPUServingGeometry::arrays() const
         {"buckets", g.buckets() * sizeof(std::uint32_t)}, {"page_keys", g.buckets() ? seats * g.pagesPerRequest() * sizeof(std::uint64_t) : 0u},
         {"checkpoint_entries", g.checkpoints * sizeof(std::uint32_t)}, {"state_spans", g.state_spans * sizeof(StateSpan)},
         {"sections", g.pages.sections.size() * sizeof(CopiedSection)},
-        {"body_tokens", rows * sizeof(std::int32_t)}, {"body_positions", rows * sizeof(std::int32_t)}, {"fed", seats * sizeof(std::uint32_t)},
+        {"body_tokens", rows * sizeof(std::int32_t)}, {"body_positions", rows * sizeof(std::int32_t)}, {"fed", decoded * sizeof(std::uint32_t)},
         {"decode", sizeof(paged_attention::DecodeWork)}, {"piece", sizeof(paged_attention::PrefillWork)},
         {"summary_sum", parts * queries * width * sizeof(float)}, {"summary_highest", parts * queries * sizeof(float)},
         {"summary_total", parts * queries * sizeof(float)},
-        {"sampled", seats * sizeof(std::int32_t)}, {"settings", seats * sizeof(SeatSampling)},
-        {"candidates", seats * shards * kSampledCandidates * sizeof(float)}, {"candidate_tokens", seats * shards * kSampledCandidates * sizeof(int)},
-        {"mass", seats * shards * sizeof(float)},
+        {"sampled", decoded * sizeof(std::int32_t)}, {"settings", seats * sizeof(SeatSampling)},
+        {"candidates", decoded * shards * kSampledCandidates * sizeof(float)}, {"candidate_tokens", decoded * shards * kSampledCandidates * sizeof(int)},
+        {"mass", decoded * shards * sizeof(float)},
         {"history", seats * vocabulary * sizeof(std::int32_t)}, {"penalties", seats * vocabulary * sizeof(std::uint32_t)},
         {"dry", seats * sizeof(serving_penalty::DrySettings)}, {"matches", seats * 2 * context * sizeof(std::uint32_t)},
-        {"recorded_logits", g.records_logits ? seats * (g.most_steps + 1u) * vocabulary * sizeof(float) : 0u},
+        {"recorded_logits", g.records_logits ? seats * (g.mostOutputs() + g.most_drafts) * vocabulary * sizeof(float) : 0u},
         {"rope_low", codec.rope_low * sizeof(float)}, {"rope_high", codec.rope_high * sizeof(float)},
         {"rotation", codec.rotation * sizeof(float)}, {"codes", codec.codes * sizeof(float)},
-        {"known", seats * sizeof(ReportBinding::Known)}, {"report", sizeof(WindowReport) + seats * (g.most_steps + 1u) * sizeof(std::int32_t)},
+        {"body_drafts", g.most_drafts ? decoded * serving_step::kMaxDrafts * sizeof(std::int32_t) : 0u}, {"drafted", g.most_drafts ? seats * g.hidden_width * sizeof(float) : 0u}, {"traced_states", g.most_drafts ? g.state_spans * sizeof(serving_drafts::TracedState) : 0u},
+        {"known", seats * sizeof(ReportBinding::Known)}, {"report", sizeof(WindowReport) + seats * g.mostOutputs() * sizeof(std::int32_t)},
     };
 }
 
@@ -80,6 +88,10 @@ std::string GPUServingGeometry::refusal() const
     if (!page_rows || page_rows % 16u) return "the page size on a GPU must be a multiple of 16 tokens, it is " + std::to_string(page_rows);
     if (!context) return "a request needs a context";
     if (!most_chunk_rows || (most_chunk_rows & (most_chunk_rows - 1u))) return "the largest prompt chunk must be a power of two";
+    if (most_drafts > serving_step::kMaxDrafts) return "a GPU drafts at most " + std::to_string(serving_step::kMaxDrafts) + " tokens in a step";
+    static_assert(serving_step::kMaxBodyRows <= static_cast<std::uint32_t>(paged_attention::DecodeWork::kMaxRows));
+    // The hidden row behind a prefix is saved with its recurrent state.
+    if (most_drafts && (!hidden_width || pages.layers.size() < 2 || state_bytes < hidden_width * sizeof(float))) return "a predictor needs its page section and hidden rows";
     if (frames < pagesPerRequest()) return "the pool holds " + std::to_string(frames) + " pages, but one full request needs " + std::to_string(pagesPerRequest());
     if (frames > rules::PageEntry::kIndexMask) return "the pool has more pages than an entry can name";
     if (state_bytes % 4u || (state_bytes != 0u) != (state_spans != 0u)) return "the recurrent state of a seat has no usable size";

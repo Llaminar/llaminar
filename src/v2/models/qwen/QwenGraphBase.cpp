@@ -1293,8 +1293,8 @@ namespace llaminar2
         const auto &b = body.binding();
         if (!device.is_gpu() || kv_cache || forward_input_construction_->pooled_kv || forward_input_construction_->pooled_kv_group)
             throw std::invalid_argument("A serving body on a GPU has the page pool as the only owner of its KV");
-        if (sequence_lengths_device || b.rows != seq_len * batch_size || (b.decode ? seq_len : batch_size) != 1)
-            throw std::invalid_argument("A serving body has exact rows: one of each request, or some of one request");
+        if (sequence_lengths_device || b.rows != seq_len * batch_size || (b.decode ? seq_len != b.width : batch_size != 1))
+            throw std::invalid_argument("A serving body has exact rows: the same number of each request, or some of one request");
     }
 
     bool QwenGraphBase::constructsPooledKV() const noexcept
@@ -1305,6 +1305,9 @@ namespace llaminar2
 
     int QwenGraphBase::pooledKVLayer(int stage_layer) const
     {
+        // A predictor body names only its own layers, counted from zero.
+        if (const auto *body = forward_input_construction_ ? forward_input_construction_->paged_body : nullptr; body && body->binding().predictor)
+            return stage_layer;
         if (config_.layer_types.empty())
             return stage_layer;
         // The map names the layers of the whole model; a pipeline stage counts from its first one.

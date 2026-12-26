@@ -11,9 +11,11 @@
  */
 #pragma once
 
+#include "execution/local_execution/device/DeviceWorkspaceManager.h"
 #include "kernels/HybridGDNDeviceStateArena.h"
 #include "kernels/HybridKVCacheConfig.h"
 #include "kernels/IGDNLiveStateSource.h"
+#include "kernels/common/ServingDraftTypes.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -25,9 +27,21 @@ namespace llaminar2
 class IBackend;
 class PhysicalMemoryAuthority;
 
+/**
+ * @brief What the state bank of a model with a predictor has as well.
+ *
+ * The hidden row behind the tokens of a seat is a part of its state. A body with drafts leaves the states as they are and
+ * writes a trace of each row (ServingDraftTypes.h).
+ */
+struct GPUServingDraftRows
+{
+    int hidden_width = 0; ///< Zero without a predictor.
+    int rows = 0;         ///< Of the largest body with drafts.
+};
 class GPUServingRecurrentStateBank final : public IGDNLiveStateSource
 {
 public:
+    using Drafts = GPUServingDraftRows;
     /**
      * @brief Claim, allocate and clear the state of every seat, and create the kernels of each layer.
      * @param config Hybrid layer map and geometry of this participant.
@@ -36,12 +50,18 @@ public:
      *         layer with two state geometries: a single GPU has one, and seats are addressed by its size.
      */
     GPUServingRecurrentStateBank(const HybridKVCacheConfig &config, int seats, DeviceId device, void *initialization_stream,
-                                 std::shared_ptr<PhysicalMemoryAuthority> authority);
+                                 std::shared_ptr<PhysicalMemoryAuthority> authority, Drafts drafts = {});
     GPUServingRecurrentStateBank(const GPUServingRecurrentStateBank &) = delete;
     GPUServingRecurrentStateBank &operator=(const GPUServingRecurrentStateBank &) = delete;
 
     /** @return Bytes the bank claims as PhysicalMemoryOwner::RecurrentLiveState. */
-    static std::size_t physicalBytes(const HybridKVCacheConfig &config, int seats);
+    static std::size_t physicalBytes(const HybridKVCacheConfig &config, int seats, Drafts drafts = {});
+    /** @return The part of them that a predictor adds. */
+    static std::size_t draftBytes(const HybridGDNStateGeometry &geometry, int recurrent_layers, int conv_kernel, int seats, Drafts drafts);
+    /** @return The hidden row of each seat, or null. */
+    float *hidden() const noexcept { return hidden_; }
+    /** @return Each recurrent state with its trace, in the order of the blocks of the kernel that applies them. Empty without a predictor. */
+    const std::vector<serving_drafts::TracedState> &traced() const noexcept { return traced_; }
 
     /** @return Shape, kernels and device bank of a layer, or null for an attention layer. */
     HybridGDNLayerState *getGDNState(int layer) override;
@@ -58,7 +78,7 @@ public:
     /** @return All states in the order of an image. */
     const std::vector<Span> &spans() const noexcept { return spans_; }
     /** @return Spans that a bank for this configuration has. */
-    static std::size_t spanCount(const HybridKVCacheConfig &config);
+    static std::size_t spanCount(const HybridKVCacheConfig &config, Drafts drafts = {});
     /** @brief Give a seat the state of a request without tokens. @return False for a wrong seat or stream. */
     [[nodiscard]] bool resetSeat(int seat, void *stream);
     /** @brief Copy a seat to @p image on the device. @param bytes Must be seatBytes(). */
@@ -81,5 +101,8 @@ private:
     HybridGDNDeviceStateArena arena_;
     std::vector<HybridGDNLayerState> layers_;
     std::vector<Span> spans_;
+    std::unique_ptr<DeviceWorkspaceManager> draft_memory_; ///< Hidden rows and traces.
+    float *hidden_ = nullptr;
+    std::vector<serving_drafts::TracedState> traced_;
 };
 } // namespace llaminar2

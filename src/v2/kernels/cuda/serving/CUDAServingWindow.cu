@@ -34,26 +34,17 @@ __device__ cudaError_t sizeLaunch(cudaGraphDeviceNode_t node, dim3 blocks, bool 
     return status == cudaSuccess && runs ? cudaGraphKernelNodeSetGridDim(node, blocks) : status;
 }
 
-/** @brief Plan, then size the copy of shared pages to the pages of this step. @return Whether the step can run. */
-__device__ void nextBody(cudaGraphDeviceNode_t copies, const cudaGraphDeviceNode_t *restore, WindowBinding &b)
+/** @brief Plan. A saved state is copied to a seat in the turn that opens its step. */
+__global__ void nextBodyKernel(WindowBinding b) { serving_step::next(*b.state, *b.window); }
+__global__ void nextBodyWithStateKernel(cudaGraphDeviceNode_t restore, WindowBinding b)
 {
     const bool opens = !b.window->in_step;
     serving_step::next(*b.state, *b.window);
-    std::uint32_t pages = 0u;
-    if (opens && b.window->in_step)
-        for (std::uint32_t i = 0; i < b.window->step.copies; ++i) pages += b.window->step.copy[i].rows != 0u;
     // A copy that cannot be sized must not run with an old size: the window ends as failed.
-    cudaError_t status = sizeLaunch(copies, dim3(pages, b.section_count), pages != 0u);
-    if (status == cudaSuccess && restore) status = sizeLaunch(*restore, dim3(stateBlocks(b)), opens && b.window->in_step && b.window->step.restore);
-    if (status != cudaSuccess)
-    {
-        b.window->healthy = 0;
-        b.window->body = serving_step::caseCount(*b.state);
-    }
+    if (sizeLaunch(restore, dim3(stateBlocks(b)), opens && b.window->in_step && b.window->step.restore) == cudaSuccess) return;
+    b.window->healthy = 0;
+    b.window->body = serving_step::caseCount(*b.state);
 }
-
-__global__ void nextBodyKernel(cudaGraphDeviceNode_t copies, WindowBinding b) { nextBody(copies, nullptr, b); }
-__global__ void nextBodyWithStateKernel(cudaGraphDeviceNode_t copies, cudaGraphDeviceNode_t restore, WindowBinding b) { nextBody(copies, &restore, b); }
 
 /** @brief Copy the recurrent state of a seat into an image, or from one. A block has its range of the image. */
 __device__ void copyState(const serving_window::StateBinding &states, std::uint32_t seat, std::uint8_t *image, bool saves)
@@ -88,17 +79,6 @@ __device__ void copySection(std::uint8_t *to, const std::uint8_t *from, const Co
     for (std::uint64_t i = threadIdx.x; i < whole; i += kCopyLanes)
         reinterpret_cast<uint4 *>(to)[i] = reinterpret_cast<const uint4 *>(from)[i];
     for (std::uint64_t i = whole * 16u + threadIdx.x; i < bytes; i += kCopyLanes) to[i] = from[i];
-}
-/** @brief One block copies one section of one page: its lead and the rows that are in use. */
-__global__ void copyPagesKernel(WindowBinding b)
-{
-    const serving_step::Step &step = b.window->step;
-    std::uint32_t entry = 0u;
-    for (std::uint32_t seen = 0u;; ++entry)
-        if (step.copy[entry].rows && seen++ == blockIdx.x) break;
-    const serving_pages::PageCopy copy = step.copy[entry];
-    const CopiedSection section = b.sections[blockIdx.y];
-    copySection(b.frames + copy.to * b.frame_bytes + section.offset, b.frames + copy.from * b.frame_bytes + section.offset, section, copy.rows);
 }
 /** @return The frame of a page of a seat. */
 __device__ std::uint8_t *pageAt(const WindowBinding &b, std::uint32_t seat, std::uint32_t page)
@@ -173,6 +153,13 @@ __global__ void bodyInputKernel(WindowBinding b, BodyInput in, int rows, bool pi
         in.tokens[row] = serving_step::tokenAt(state, seat, position);
         in.positions[row] = static_cast<std::int32_t>(position);
         if (!piece) in.fed[row] = position + 1u;
+        if (!piece && in.drafted)
+        {
+            // Drafts stand behind the known tokens of their request.
+            const std::uint32_t known = state.seats[seat].tokens;
+            for (std::uint32_t i = 0; i < serving_step::kMaxDrafts; ++i)
+                in.drafted[row * serving_step::kMaxDrafts + i] = known + i <= position ? serving_step::tokenAt(state, seat, known + i) : -1;
+        }
     }
     if (row) return;
     window.logits = logits;
@@ -187,17 +174,23 @@ __global__ void bodyInputKernel(WindowBinding b, BodyInput in, int rows, bool pi
     paged_attention::planDecodeWork(*in.decode);
 }
 
-/** @brief Commit the outputs, then size the search for repetitions to the requests that got one. */
-__device__ void afterBody(cudaGraphDeviceNode_t repeats, const cudaGraphDeviceNode_t *save, WindowBinding &b)
+/** @brief Commit the outputs, then size the search for repetitions to the requests that got one, and the kernel that keeps what counts to those that ran. */
+__device__ void afterBody(cudaGraphDeviceNode_t repeats, const cudaGraphDeviceNode_t *save, WindowBinding &b, const cudaGraphDeviceNode_t *settle = nullptr, const DraftBinding *drafts = nullptr)
 {
     const bool ran = b.window->in_step;
     serving_step::after(*b.state, *b.window, b.sampled);
     cudaError_t status = sizeLaunch(repeats, dim3(b.window->repeats), b.window->repeats != 0u);
     if (status == cudaSuccess && save) status = sizeLaunch(*save, dim3(stateBlocks(b)), ran && !b.window->in_step && b.window->step.save);
+    if (status == cudaSuccess && settle) status = sizeLaunch(*settle, dim3(settleBlocks(*b.window, *drafts), b.window->settled), b.window->settled != 0u);
     if (status != cudaSuccess) b.window->healthy = 0;
 }
 __global__ void afterBodyKernel(cudaGraphDeviceNode_t repeats, WindowBinding b) { afterBody(repeats, nullptr, b); }
 __global__ void afterBodyWithStateKernel(cudaGraphDeviceNode_t repeats, cudaGraphDeviceNode_t save, WindowBinding b) { afterBody(repeats, &save, b); }
+__global__ void afterBodyWithDraftsAloneKernel(cudaGraphDeviceNode_t repeats, cudaGraphDeviceNode_t settle, WindowBinding b, DraftBinding d) { afterBody(repeats, nullptr, b, &settle, &d); }
+__global__ void afterBodyWithDraftsKernel(cudaGraphDeviceNode_t repeats, cudaGraphDeviceNode_t save, cudaGraphDeviceNode_t settle, WindowBinding b, DraftBinding d)
+{
+    afterBody(repeats, &save, b, &settle, &d);
+}
 
 /** @brief Smallest value among the lanes of the block. */
 __device__ __forceinline__ std::uint32_t blockLeast(std::uint32_t mine, std::uint32_t (&shared)[kRepeatLanes / 32])
@@ -276,6 +269,7 @@ __global__ void closeWindowKernel(WindowBinding b, ReportBinding r)
     known.tokens = request.tokens;
     if (seat) return;
     r.report->healthy = b.window->healthy;
+    r.report->refused = b.state->pages.refused;
     r.report->late = b.order->late;
 }
 
@@ -341,20 +335,19 @@ cudaError_t recordControlled(void *control_kernel, std::initializer_list<void *>
     return appendCUDASharedDeferredKernelChain(stream, group, 0, &control, control_arguments.size(), work);
 #endif
 }
-/** @brief The same for a launch and, with recurrent state, one of its copies behind it. */
-cudaError_t recordWithState(const WindowBinding &binding, void *without, void *with, void *work, int lanes, bool saves, cudaStream_t stream)
-{
-    WindowBinding b = binding;
-    void *of_work[]{&b}, *of_state[]{&b, &saves};
-    if (!binding.states.span_count) return recordControlled(without, {&b}, {{work, lanes, of_work}}, stream);
-    return recordControlled(with, {&b}, {{work, lanes, of_work}, {reinterpret_cast<void *>(copyStateKernel), kCopyLanes, of_state}}, stream);
-}
 } // namespace
 
 cudaError_t recordNextBody(const WindowBinding &binding, cudaStream_t stream)
 {
-    return recordWithState(binding, reinterpret_cast<void *>(nextBodyKernel), reinterpret_cast<void *>(nextBodyWithStateKernel),
-        reinterpret_cast<void *>(copyPagesKernel), kCopyLanes, false, stream);
+    if (!binding.states.span_count)
+    {
+        nextBodyKernel<<<1, 1, 0, stream>>>(binding);
+        return cudaGetLastError();
+    }
+    WindowBinding b = binding;
+    bool saves = false;
+    void *of_state[]{&b, &saves};
+    return recordControlled(reinterpret_cast<void *>(nextBodyWithStateKernel), {&b}, {{reinterpret_cast<void *>(copyStateKernel), kCopyLanes, of_state}}, stream);
 }
 cudaError_t recordBodyInput(const WindowBinding &binding, const BodyInput &input, int rows, bool piece, const float *logits, cudaStream_t stream)
 {
@@ -402,8 +395,27 @@ cudaError_t collectState(const WindowBinding &binding, std::uint32_t seat, std::
 }
 cudaError_t recordAfterBody(const WindowBinding &binding, cudaStream_t stream)
 {
-    return recordWithState(binding, reinterpret_cast<void *>(afterBodyKernel), reinterpret_cast<void *>(afterBodyWithStateKernel),
-        reinterpret_cast<void *>(findRepeatsKernel), kRepeatLanes, true, stream);
+    WindowBinding b = binding;
+    bool saves = true;
+    void *of_repeats[]{&b}, *of_state[]{&b, &saves};
+    const ControlledWork repeats{reinterpret_cast<void *>(findRepeatsKernel), kRepeatLanes, of_repeats};
+    if (!binding.states.span_count) return recordControlled(reinterpret_cast<void *>(afterBodyKernel), {&b}, {repeats}, stream);
+    return recordControlled(reinterpret_cast<void *>(afterBodyWithStateKernel), {&b}, {repeats, {reinterpret_cast<void *>(copyStateKernel), kCopyLanes, of_state}}, stream);
+}
+cudaError_t recordAfterBody(const WindowBinding &binding, const DraftBinding &drafts, cudaStream_t stream)
+{
+    if (!drafts.pending || !drafts.drafted || !drafts.hidden || !drafts.predicted || !drafts.width || (drafts.state_count && !drafts.states))
+        return cudaErrorInvalidValue;
+    WindowBinding b = binding;
+    DraftBinding d = drafts;
+    const serving_step::Window *window = binding.window;
+    bool saves = true;
+    void *of_repeats[]{&b}, *of_state[]{&b, &saves}, *of_settle[]{&window, &d};
+    const ControlledWork repeats{reinterpret_cast<void *>(findRepeatsKernel), kRepeatLanes, of_repeats}, settle{settleKernel(), kSettleLanes, of_settle};
+    // Without a prefix cache nobody saves a state.
+    if (!binding.states.span_count) return recordControlled(reinterpret_cast<void *>(afterBodyWithDraftsAloneKernel), {&b, &d}, {repeats, settle}, stream);
+    return recordControlled(reinterpret_cast<void *>(afterBodyWithDraftsKernel), {&b, &d},
+        {repeats, {reinterpret_cast<void *>(copyStateKernel), kCopyLanes, of_state}, settle}, stream);
 }
 cudaError_t recordLogitRecord(const WindowBinding &binding, const LogitRecord &record, const float *logits, const std::uint32_t *fed, int rows, cudaStream_t stream)
 {

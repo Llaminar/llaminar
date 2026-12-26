@@ -108,6 +108,8 @@ struct ModelCapabilities
     bool packed_cpu_kv = false;
     /** @brief The graph builds serving bodies over the page pool of one GPU. */
     bool paged_gpu_kv = false;
+    /** @brief Its predictor has serving bodies over the same pages. */
+    bool paged_gpu_predictor = false;
     /** @brief Owner of per-layer attention state (KV cache or model banks). */
     AttentionStateOwner attention_state = AttentionStateOwner::KVCache;
     /** @brief Source of the chat prompt format. */
@@ -186,9 +188,10 @@ struct ModelCapabilities
 constexpr ModelCapabilities modelCapabilitiesOf(std::string_view architecture) noexcept
 {
     // These builders implement the pooled QwenGraphBase append/read contract.
-    if (architecture == "qwen2" || architecture == "qwen3" ||
-        architecture == "qwen35" || architecture == "qwen35moe")
+    if (architecture == "qwen2" || architecture == "qwen3")
         return {.packed_cpu_kv = true, .paged_gpu_kv = true};
+    if (architecture == "qwen35" || architecture == "qwen35moe")
+        return {.packed_cpu_kv = true, .paged_gpu_kv = true, .paged_gpu_predictor = true};
     if (architecture == "qwen4exp")
         return {.packed_cpu_kv = true};
     if (architecture == kDeepSeekV4Architecture)

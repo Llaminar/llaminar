@@ -232,18 +232,19 @@ namespace llaminar2::test
      * predictor, and the token embedding as its head. Everything divides among one, two, three or
      * six participants. All layers change their input little, so predictor and model often agree.
      *
-     * @param experts Zero for a dense FFN. Otherwise Qwen3.5-MoE without a predictor: this many routed experts, four of
-     *        them for each row, and a shared one.
+     * @param experts Zero for a dense FFN. Otherwise Qwen3.5-MoE: this many routed experts, four of them for each row, and
+     *        a shared one.
+     * @param predictor Whether the model has its MTP predictor.
      */
-    inline void writeTinyQwen35(const std::string &path, int experts)
+    inline void writeTinyQwen35(const std::string &path, int experts, bool predictor)
     {
         constexpr int kWidth = 192, kHeads = 6, kKVHeads = 6, kHeadDim = 64, kDense = 576, kMainLayers = 6;
         constexpr int kStateHeads = 6, kKey = 64, kValue = 64;
         constexpr float kChange = 0.1f;
-        const int predictors = experts ? 0 : 1;
+        const int predictors = predictor ? 1 : 0;
         const std::uint32_t used = 4;
         std::vector<bool> recurrent{true, true, false, true, true, false, false};
-        recurrent.resize(static_cast<std::size_t>(kMainLayers + (experts ? 0 : 1)));
+        recurrent.resize(static_cast<std::size_t>(kMainLayers + predictors));
         TinyGGUF model(experts ? "qwen35moe" : "qwen35");
         model.number("tokenizer.ggml.token_count", std::uint32_t(kTinyVocabulary));
         for (const auto &[key, value] : std::vector<std::pair<std::string, std::uint32_t>>{
@@ -257,8 +258,9 @@ namespace llaminar2::test
         for (const auto &[key, value] : experts
                  ? std::vector<std::pair<std::string, std::uint32_t>>{{"expert_count", static_cast<std::uint32_t>(experts)}, {"expert_used_count", used},
                        {"expert_feed_forward_length", kDense}, {"expert_shared_feed_forward_length", kDense}}
-                 : std::vector<std::pair<std::string, std::uint32_t>>{{"feed_forward_length", kDense}, {"nextn_predict_layers", 1}})
+                 : std::vector<std::pair<std::string, std::uint32_t>>{{"feed_forward_length", kDense}})
             model.set(key, value);
+        if (predictor) model.set("nextn_predict_layers", std::uint32_t{1});
         model.set("attention.layer_norm_rms_epsilon", 1e-6f);
         model.set("rope.freq_base", 1e7f);
         model.set("rope.dimension_sections", std::vector<std::int32_t>{3, 3, 2, 0});
@@ -314,8 +316,9 @@ namespace llaminar2::test
         }
         model.write(path);
     }
-    inline void writeTinyQwen35(const std::string &path) { writeTinyQwen35(path, 0); }
-    inline void writeTinyQwen35MoE(const std::string &path) { writeTinyQwen35(path, 16); }
+    inline void writeTinyQwen35(const std::string &path) { writeTinyQwen35(path, 0, true); }
+    inline void writeTinyQwen35MoE(const std::string &path) { writeTinyQwen35(path, 16, false); }
+    inline void writeTinyQwen35MoEWithPredictor(const std::string &path) { writeTinyQwen35(path, 16, true); }
 
     /**
      * @brief NemoChonk: gated delta product and sparse attention layers in turn, each

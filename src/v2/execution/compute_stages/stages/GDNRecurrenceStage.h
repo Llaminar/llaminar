@@ -134,6 +134,7 @@ namespace llaminar2
              * With it, request r reads and writes the state in seat seats[r] of the bank, and every row is live.
              */
             const std::uint32_t *serving_seats = nullptr;
+            bool serving_drafts = false; ///< It is open which rows count: the state stays, and each row leaves a trace.
             int n_heads = 0;     ///< Value head count (recurrence operates with this)
             int n_k_heads = 0;   ///< Key head count (for QKV split; 0 = same as n_heads)
             int d_k = 0;         ///< Key head dimension

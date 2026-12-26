@@ -1329,7 +1329,7 @@ namespace llaminar2
         // =====================================================================
         if (device().is_gpu())
         {
-            const SeatStateScope seat_states(params_.serving_seats);
+            const SeatStateScope seat_states(params_.serving_seats, params_.serving_drafts);
             if(std::holds_alternative<GDNPreparedQKBinding>(params_.qk_contract)&&
                 (params_.seq_len!=1||params_.request_count!=1||
                 (params_.request_seq_len!=0&&params_.request_seq_len!=1)||
@@ -1357,8 +1357,8 @@ namespace llaminar2
             const int nkh = (params_.n_k_heads > 0) ? params_.n_k_heads : params_.n_heads;
             // This is immutable input geometry, not a recovery/capability branch.
             const bool prepared_qk=std::holds_alternative<GDNPreparedQKBinding>(params_.qk_contract);
-            // One token of each request of a serving body, or a few of one: the scalar recurrence straight from the merged rows.
-            const bool seat_step = params_.serving_seats && (params_.seq_len == params_.request_count ||
+            // One token of each request of a serving body, some with drafts, or a few of one: the scalar recurrence straight from the merged rows.
+            const bool seat_step = params_.serving_seats && (params_.serving_drafts || params_.seq_len == params_.request_count ||
                 (params_.request_count == 1 && params_.seq_len <= kServingDecodeRows));
             if (params_.serving_seats && (!merged_qkv || prepared_qk || params_.request_seq_lens_device ||
                                           (!seat_step && params_.request_count != 1)))

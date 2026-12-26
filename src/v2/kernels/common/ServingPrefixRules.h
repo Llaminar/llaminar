@@ -99,7 +99,7 @@ SERVING_PAGE_RULE std::uint32_t keepPage(PagePool &p, PrefixIndex &x, std::uint6
 SERVING_PAGE_RULE bool forgetPage(PagePool &p, PrefixIndex &x, std::uint32_t frame)
 {
     KeptPage &page = x.page[frame];
-    if (!p.frames[frame].kept || p.frames[frame].holders != 1u || p.frames[frame].readers || page.children) { ++p.refused; return false; }
+    if (!p.frames[frame].kept || p.frames[frame].holders != 1u || page.children) { ++p.refused; return false; }
     std::uint32_t *link = &x.bucket[page.key & (x.buckets - 1u)];
     while (*link != frame + 1u) link = &x.page[*link - 1u].next;
     *link = page.next;
@@ -126,7 +126,7 @@ SERVING_PAGE_RULE bool reclaim(PagePool &p, PrefixIndex &x, std::uint32_t frames
         for (std::uint32_t frame = 0; frame < p.frame_count; ++frame)
         {
             const FrameRecord &f = p.frames[frame];
-            if (!f.kept || f.holders != 1u || f.readers || x.page[frame].children) continue;
+            if (!f.kept || f.holders != 1u || x.page[frame].children) continue;
             if (oldest == p.frame_count || x.page[frame].used < x.page[oldest].used ||
                 (x.page[frame].used == x.page[oldest].used && x.page[frame].depth > x.page[oldest].depth)) oldest = frame;
         }

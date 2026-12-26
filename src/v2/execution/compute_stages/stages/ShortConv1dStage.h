@@ -91,6 +91,7 @@ namespace llaminar2
              * With it, request r reads and writes the state in seat seats[r] of the bank, and every row is live.
              */
             const std::uint32_t *serving_seats = nullptr;
+            bool serving_drafts = false; ///< It is open which rows count: the state stays, and each row leaves a trace.
             int channels = 0;            ///< Number of channels (= QKV dim)
             int kernel_size = 4;         ///< Convolution kernel width
             int layer_idx = -1;          ///< Logical model layer for stable graph workspace naming.

@@ -3974,6 +3974,12 @@ namespace llaminar2
         virtual void clearGPUStreamBinding() {}
 
         /**
+         * @brief Name the memory for the trace of each row of a body with drafts, see ServingDraftTypes.h.
+         * @return False if this backend has no such kernel.
+         */
+        virtual bool bindDraftTrace(float *trace) { (void)trace; return false; }
+
+        /**
          * @brief Bind cache-owned persistent GPU state before execution.
          *
          * GPU implementations must reject malformed or late bindings. CPU
@@ -4499,6 +4505,12 @@ namespace llaminar2
 
         /// Explicitly remove a borrowed GPU stream binding.
         virtual void clearGPUStreamBinding() {}
+
+        /**
+         * @brief Name the memory for the trace of each row of a body with drafts, see ServingDraftTypes.h.
+         * @return False if this backend has no such kernel.
+         */
+        virtual bool bindDraftTrace(float *trace) { (void)trace; return false; }
 
         /**
          * @brief Bind cache-owned persistent GPU state before execution.

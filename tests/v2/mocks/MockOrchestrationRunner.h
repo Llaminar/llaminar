@@ -122,6 +122,8 @@ namespace llaminar2::test
         MOCK_METHOD(void, clearCache, (), (override));
         MOCK_METHOD(bool, purgePrefixCache, (), (override));
         MOCK_METHOD(DeviceId, primaryDeviceId, (), (const, override));
+        std::string serving_batch_refusal = "unsupported runner"; ///< Empty for a runner that serves requests in a batch.
+        std::string servingBatchUnsupportedReason() const override { return serving_batch_refusal; }
         MOCK_METHOD(uint64_t, moeRuntimeMovementEpoch, (), (const, override));
         MOCK_METHOD(MoEOptimizationStatus, moeOptimizationStatus, (), (const, override));
         /** @return Passive completed ledger; expectations distinguish opt-in export from routine logs. */

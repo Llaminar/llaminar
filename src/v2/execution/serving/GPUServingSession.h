@@ -62,6 +62,8 @@ public:
     /** @return Whether a prompt can start with pages of earlier ones, and the tokens of a page. */
     virtual bool reusesPrefixes() const = 0;
     virtual int pageTokens() const = 0;
+    /** @return Drafts of a request in one step at most; zero for a model without a predictor. */
+    virtual int mostDrafts() const { return 0; }
     /** @return Why this server cannot run the request, or empty. Asked before the request is accepted. */
     virtual std::string refuses(const ServingBatchRequest &request) const = 0;
     /** @brief Put prompt, sampling settings and empty states into a seat, ordered before the next window. */

@@ -20,17 +20,102 @@ namespace llaminar2
 {
 IServingWindowDevice *DeviceGraphOrchestrator::gpuServingWindow() { return gpu_serving_window_.get(); }
 
-TensorBase *DeviceGraphOrchestrator::servingBodyLogits(int rows, bool piece, int seats, std::string &error)
+MTPRuntimeConfig DeviceGraphOrchestrator::ringMTPConfig() const
+{
+    return gpu_serving_ || !graph_builder_ ? MTPRuntimeConfig{} : graph_builder_->config().mtp;
+}
+
+float *DeviceGraphOrchestrator::pairRows(int rows)
+{
+    const auto &tensor = state_.prefix_terminal_hidden;
+    return tensor && rows > 0 && tensor->rows() >= static_cast<std::size_t>(rows) ? static_cast<float *>(tensor->gpu_data_ptr()) : nullptr;
+}
+
+GraphBuildResult DeviceGraphOrchestrator::buildServingPredictorGraph(const ForwardInput &input)
+{
+    const bool kv_only = input.serving_predictor == ForwardInput::ServingPredictor::KV;
+    const auto *bindings = selectMTPDecodeWeightBindings("serving predictor");
+    if (!bindings || bindings->mtp.depths.empty()) return GraphBuildResult("the model has no predictor weights");
+    const auto extension = [&](BufferId id) -> TensorBase * {
+        const auto found = state_.extension_buffers.find(id);
+        return found == state_.extension_buffers.end() ? nullptr : found->second.get();
+    };
+    if (!graph_builder_->validateMTPSidecarBuffers(kv_only, [&](BufferId id) { return extension(id) != nullptr; }) || !state_.prefix_terminal_hidden)
+        return GraphBuildResult("the predictor has no activation buffers");
+    MTPForwardOutput output{.logits = extension(BufferId::MTP_LOGITS), .hidden = extension(BufferId::MTP_HIDDEN), .embedding = extension(BufferId::MTP_EMBEDDING),
+        .norm_hidden = extension(BufferId::MTP_NORM_HIDDEN), .norm_embedding = extension(BufferId::MTP_NORM_EMBEDDING), .concat = extension(BufferId::MTP_CONCAT),
+        .projected = extension(BufferId::MTP_PROJECTED), .q = extension(BufferId::MTP_Q_PROJ), .k = extension(BufferId::MTP_K_PROJ), .v = extension(BufferId::MTP_V_PROJ),
+        .q_raw = extension(BufferId::MTP_FA_Q_RAW), .q_gate = extension(BufferId::MTP_FA_GATE), .attn_output = extension(BufferId::MTP_ATTN_OUTPUT),
+        .attn_proj = extension(BufferId::MTP_ATTN_PROJ), .gate = extension(BufferId::MTP_GATE_PROJ), .up = extension(BufferId::MTP_UP_PROJ), .ffn_output = extension(BufferId::MTP_FFN_OUTPUT)};
+    const int rows = input.batch_size * input.seq_len;
+    for (const TensorBase *tensor : {static_cast<TensorBase *>(state_.prefix_terminal_hidden.get()), output.embedding, output.norm_hidden, output.norm_embedding, output.concat, output.projected, output.k, output.v})
+        if (tensor->rows() < static_cast<std::size_t>(rows)) return GraphBuildResult("the buffers of the predictor are too small for " + std::to_string(rows) + " rows");
+    const auto &depth = bindings->mtp.depths.front();
+    if (!kv_only && depth.fa_block.moe_gate && graph_builder_->usesFragmentedMTPSidecarDiagnosticBuffers())
+        output.moe = MoEActivationBindings::bind(graph_builder_->config().moe.routed_compute_policy, rows, extension);
+    MTPForwardInput predictor;
+    predictor.capture_role = kv_only ? MTPSidecarCaptureRole::KVOnly : MTPSidecarCaptureRole::Full;
+    predictor.draft_token_ids_device = input.token_ids_device;
+    predictor.terminal_hidden = state_.prefix_terminal_hidden.get();
+    predictor.position_ids_device = input.position_ids_device;
+    predictor.batch_size = input.batch_size;
+    predictor.seq_len = input.seq_len;
+    predictor.paged_body = input.paged_body;
+    predictor.device_state_publication_stream = input.device_state_publication_stream;
+    predictor.device = input.device;
+    predictor.kv_cache_only = kv_only;
+    predictor.graph_submission_intent = input.graph_submission_intent;
+    ComputeGraph graph = graph_builder_->buildMTPGraph(0, depth, predictor, output);
+    if (!graph.size()) return GraphBuildResult("the model built no graph for its predictor");
+    ForwardOutput result;
+    result.logits = kv_only ? nullptr : output.logits;
+    result.hidden = kv_only ? nullptr : output.hidden;
+    return GraphBuildResult(std::move(graph), result);
+}
+
+bool DeviceGraphOrchestrator::declareServingPredictorBodies(std::vector<std::unique_ptr<ComputeGraph>> &owned)
+{
+    if (!gpu_serving_->most_drafts) return true;
+    void *const stream = explicitGPUStreamForOperation("serving_predictor_manifest");
+    const std::vector<paged_attention::Layer> layers{gpu_serving_->pages.layers.back()};
+    const int seats = static_cast<int>(gpu_serving_->seats), widest = static_cast<int>(gpu_serving_->most_drafts) + 1;
+    const auto declare = [&](ServingBodyRequest::Kind kind, int rows, int width, bool piece) {
+        auto body = declarePagedBody(layers, rows, piece, piece ? 1 : width, kind == ServingBodyRequest::Kind::Predictor, true);
+        auto result = buildForwardGraph(servingBodyInput({.kind = kind, .rows = rows, .width = piece ? rows : width, .seats = seats, .most_rows = static_cast<int>(gpu_serving_->mostRows()), .piece = piece,
+            .tokens = static_cast<const std::int32_t *>(request_token_ids_dev_), .positions = static_cast<const std::int32_t *>(request_position_ids_dev_), .pages = body.get(), .stream = stream},
+            ForwardGraphSubmissionIntent::WorkspaceDeclaration));
+        if (!result)
+        {
+            LOG_ERROR("[Serving] The predictor for " << rows << " rows cannot be declared: " << result.error());
+            return false;
+        }
+        declared_serving_bodies_.push_back(std::move(body));
+        owned.push_back(std::make_unique<ComputeGraph>(std::move(result.graph())));
+        return true;
+    };
+    using Kind = ServingBodyRequest::Kind;
+    const auto most = [&](int width) { return static_cast<int>(serving_step::mostRequests(gpu_serving_->seats, static_cast<std::uint32_t>(width))); };
+    for (int requests = 1; requests <= most(1); ++requests)
+        if (!declare(Kind::Predictor, requests, 1, false)) return false;
+    for (int width = 1; width <= widest; ++width)
+        for (int requests = 1; requests <= most(width); ++requests)
+            if (!declare(Kind::PredictorKV, requests * width, width, false)) return false;
+    for (int rows = 2; rows <= static_cast<int>(gpu_serving_->most_chunk_rows); rows *= 2)
+        if (!declare(Kind::PredictorKV, rows, rows, true)) return false;
+    return true;
+}
+
+TensorBase *DeviceGraphOrchestrator::servingBodyLogits(int rows, bool piece, int most_rows, std::string &error)
 {
     if (piece || rows == 1) return state_.logits.get();
-    // One bank for every number of requests: only one body runs at a time.
+    // One bank for every number of rows: only one body runs at a time.
     if (!serving_logits_)
         serving_logits_ = std::shared_ptr<TensorBase>(tensor_factory_->createFP32(
-            {static_cast<std::size_t>(seats), static_cast<std::size_t>(state_.vocab_size)}, state_.device_id).release());
-    if (!serving_logits_ || rows > seats || serving_logits_->shape().front() != static_cast<std::size_t>(seats) ||
+            {static_cast<std::size_t>(most_rows), static_cast<std::size_t>(state_.vocab_size)}, state_.device_id).release());
+    if (!serving_logits_ || rows > most_rows || serving_logits_->shape().front() != static_cast<std::size_t>(most_rows) ||
         !arena_->bindExternalBuffer(BufferId::ALL_POSITION_LOGITS, serving_logits_.get()))
     {
-        error = "the logits of " + std::to_string(rows) + " requests have no memory";
+        error = "the logits of " + std::to_string(rows) + " rows have no memory";
         return nullptr;
     }
     return serving_logits_.get();
@@ -45,8 +130,11 @@ ForwardInput DeviceGraphOrchestrator::servingBodyInput(const ServingBodyRequest 
     input.execution_role = ForwardExecutionRole::MainInference;
     input.execution_phase = request.piece ? ForwardExecutionPhase::Prefill : ForwardExecutionPhase::Decode;
     input.graph_submission_intent = intent;
-    input.batch_size = request.piece ? 1 : request.rows;
-    input.seq_len = input.real_seq_len = request.piece ? request.rows : 1;
+    input.batch_size = request.requests();
+    input.seq_len = input.real_seq_len = request.rows / input.batch_size;
+    using Kind = ServingBodyRequest::Kind;
+    input.serving_predictor = request.kind == Kind::Model ? ForwardInput::ServingPredictor::None :
+        request.kind == Kind::Predictor ? ForwardInput::ServingPredictor::Drafts : ForwardInput::ServingPredictor::KV;
     // Not a position: it only says that the request may have a history, which is always possible.
     input.position_offset = input.token_offset = 1;
     input.device_state_publication_stream = request.stream;
@@ -64,23 +152,36 @@ std::optional<ServingBody> DeviceGraphOrchestrator::captureServingBody(const Ser
     };
     if (!state_.device_id.is_gpu() || !graph_builder_ || !arena_ || !state_.logits) return fail("the model has no graph on a GPU");
     if (request.rows <= 0 || !request.tokens || !request.positions || !request.pages || !request.stream) return fail("the body has no rows, pages or stream");
-    ModelBuffers buffers = state_.toModelBuffers();
-    buffers.logits = servingBodyLogits(request.rows, request.piece, request.seats, error);
-    if (!buffers.logits) return std::nullopt;
-    setBuffers(buffers);
-    ensureForwardEngine();
     ForwardOutput output;
-    output.logits = buffers.logits;
-    output.hidden = state_.hidden.get();
+    const TensorBase *hidden = nullptr;
+    if (request.kind == ServingBodyRequest::Kind::Model)
+    {
+        ModelBuffers buffers = state_.toModelBuffers();
+        buffers.logits = servingBodyLogits(request.rows, request.piece, request.most_rows, error);
+        if (!buffers.logits) return std::nullopt;
+        setBuffers(buffers);
+        output.logits = buffers.logits;
+        output.hidden = state_.hidden.get();
+        hidden = state_.hidden.get();
+    }
+    else if (request.kind == ServingBodyRequest::Kind::Predictor)
+    {
+        output.logits = state_.extension_buffers.at(BufferId::MTP_LOGITS).get();
+        output.hidden = state_.extension_buffers.at(BufferId::MTP_HIDDEN).get();
+        hidden = state_.extension_buffers.at(BufferId::MTP_HIDDEN).get();
+        if (output.logits->rows() < static_cast<std::size_t>(request.rows)) return fail("the predictor has no memory for the logits of " + std::to_string(request.rows) + " rows");
+    }
+    ensureForwardEngine();
     std::optional<ForwardGraphSignature> signature;
     if (!forward_engine_->execute(servingBodyInput(request, ForwardGraphSubmissionIntent::MaterializeExecutableWithoutLaunch), output, *this, &signature) || !signature)
         return fail("the forward graph could not be captured (see the error above)");
     std::string detail;
     const auto body = forward_engine_->deviceLoopGraphTemplate(*signature, &detail);
     if (!body) return fail("the forward graph is not one complete capture: " + detail);
-    const auto *at = static_cast<const float *>(buffers.logits->gpu_data_ptr());
-    if (!at) return fail("the logits of the body have no device memory");
-    return ServingBody{body->capture, at};
+    if (request.kind == ServingBodyRequest::Kind::PredictorKV) return ServingBody{body->capture};
+    const auto at = [](const ITensor *tensor) { return static_cast<const float *>(dynamic_cast<const TensorBase &>(*tensor).gpu_data_ptr()); };
+    if (!output.logits || !at(output.logits)) return fail("the logits of the body have no device memory");
+    return ServingBody{body->capture, at(output.logits), hidden ? at(hidden) : nullptr};
 }
 
 bool DeviceGraphOrchestrator::openGPUServingWindow()

@@ -287,6 +287,7 @@ namespace llaminar2
         ToolCallFormat tool_call_format = ToolCallFormat::HERMES_2_PRO;
         DeviceId device = DeviceId::cpu();
         MTPRuntimeConfig mtp;
+        bool serves_batch = false; ///< Requests run in a serving session on the paged pool.
 
         static ChatRunnerMetadata snapshot(const IOrchestrationRunner &runner)
         {
@@ -298,6 +299,7 @@ namespace llaminar2
             metadata.tool_call_format = runner.getToolCallFormat();
             metadata.device = runner.primaryDeviceId();
             metadata.mtp = runner.executionPlan().runtime.mtp;
+            metadata.serves_batch = runner.servingBatchUnsupportedReason().empty();
             return metadata;
         }
     };

@@ -3205,7 +3205,8 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                 {
                     if (std::string geometry_error; !serving_geometry.aligned(&geometry_error))
                         return setError("Serving on the GPU is refused: " + geometry_error);
-                    participant.gpu_serving_request = GPUServingRequest{std::max(1, plan_.runtime.batch_size), serving_geometry, kGPUServingWindowSteps, {}, records_serving_logits_};
+                    participant.gpu_serving_request = GPUServingRequest{std::max(1, plan_.runtime.batch_size), serving_geometry, kGPUServingWindowSteps,
+                        gpuServingDrafts(resolveMTPRetainedDraftCapacity(plan_.runtime.mtp)), {}, records_serving_logits_};
                     participant.batch_size = 1;
                     // As on the CPU: every measured prompt is computed.
                     if (config_.benchmark_mode) plan_.runtime.prefix_cache.enabled = participant.prefix_cache.enabled = false;

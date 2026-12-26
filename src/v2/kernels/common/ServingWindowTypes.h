@@ -15,7 +15,7 @@
 
 namespace llaminar2::serving_window
 {
-/** @brief Where one kind of row lies in a frame, for the copy of a shared page. */
+/** @brief Where one kind of row lies in a frame, for the copies between a frame and the host. */
 struct CopiedSection
 {
     std::uint64_t offset;      ///< In the frame, a multiple of 256.
@@ -80,6 +80,7 @@ struct BodyInput
     std::int32_t *tokens;                   ///< One for each row.
     std::int32_t *positions;                ///< Of each row in its request.
     std::uint32_t *fed;                     ///< Tokens of each request in its pages after the body; for the sampler.
+    std::int32_t *drafted;                  ///< rows x kMaxDrafts: the drafts of the request up to this row, then -1. Null without a predictor.
     paged_attention::DecodeWork *decode;    ///< Attention of a body for several requests.
     paged_attention::PrefillWork *piece;    ///< Attention of a piece of a prompt.
 };
@@ -89,6 +90,7 @@ struct WindowReport
 {
     std::int32_t healthy;                               ///< Zero if the window could not run its work.
     std::uint32_t late;
+    std::uint32_t refused;                              ///< Operations against the page rules, see serving_pages::PagePool.
     std::uint32_t count[serving_step::kMaxSeats];       ///< New outputs of each seat.
     serving_step::Seat seat[serving_step::kMaxSeats];
 };
@@ -143,6 +145,7 @@ struct SamplerBinding
     const std::uint32_t *repeat_penalty; ///< seats x vocabulary, the bits of a float. Read for requests with DRY only.
     const std::uint32_t *seat;           ///< Of each row.
     const std::uint32_t *fed;            ///< Tokens of the request in its pages after this body; the key of its random number.
+    const std::int32_t *drafted;         ///< See BodyInput. A penalty counts them like outputs. Null: there are none.
     SamplerScratch scratch;
     std::int32_t *sampled;               ///< One token for each row.
 };

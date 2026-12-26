@@ -23,11 +23,14 @@ namespace llaminar2
 struct PagedBodyBinding
 {
     std::vector<paged_attention::Layer> layers;      ///< Attention layers in page section order.
-    const paged_attention::DecodeWork *decode = nullptr; ///< Set for a body of several requests with one row each.
+    const paged_attention::DecodeWork *decode = nullptr; ///< Set for a body of several requests with @c width rows each.
     const paged_attention::PrefillWork *piece = nullptr; ///< Set for a piece of one prompt. Exactly one of both is set.
     paged_attention::SummaryBank summaries{};        ///< Shared by all layers: they run one after another.
     const std::uint32_t *seats = nullptr;            ///< Seat of each request in the body, for recurrent state.
     int rows = 0;                                    ///< Exact rows of the body.
+    int width = 1;                                   ///< Rows of each request in a decode body. More than one: they are drafts, and the recurrent state waits.
+    bool attends = true;                             ///< False: the body only writes KV rows.
+    bool predictor = false;                          ///< The layers are those of the predictor, not of the model.
 };
 
 /** @brief Records the append and the attention of each layer of one body, in layer order. */
@@ -47,7 +50,7 @@ public:
     [[nodiscard]] virtual std::string append(int layer, const float *K, const float *V, void *stream) = 0;
     /** @brief Record the attention of a layer after its append. Q and @p out are rows x query heads x width. */
     [[nodiscard]] virtual std::string attend(int layer, const float *Q, float *out, void *stream) = 0;
-    /** @return Whether each layer recorded its append and its attention exactly once. */
+    /** @return Whether each layer recorded its append, and its attention if the body attends, exactly once. */
     [[nodiscard]] virtual bool complete() const noexcept = 0;
 
 protected:
@@ -62,7 +65,7 @@ private:
 [[nodiscard]] std::string validatePagedBodyBinding(const PagedBodyBinding &binding);
 
 /** @return A recorder for a graph that only declares its memory. It has the geometry of a body and records nothing. */
-[[nodiscard]] std::unique_ptr<IPagedBodyRecorder> declarePagedBody(std::vector<paged_attention::Layer> layers, int rows, bool piece);
+[[nodiscard]] std::unique_ptr<IPagedBodyRecorder> declarePagedBody(std::vector<paged_attention::Layer> layers, int rows, bool piece, int width = 1, bool attends = true, bool predictor = false);
 
 #if defined(HAVE_CUDA)
 /** @throws std::invalid_argument for a binding that the CUDA page kernels cannot run. */

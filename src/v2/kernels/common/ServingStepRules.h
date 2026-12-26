@@ -11,6 +11,10 @@
  * has padded rows, so its launches fit the work. Where a prompt is cut depends on where its computation starts
  * and on its length, never on other requests.
  *
+ * With a predictor a request can first draft some tokens. The model then computes the next token and the drafts together,
+ * and each row draws the token that it would draw alone. The drafts count as long as they are what is drawn, so they
+ * change the number of steps and never the tokens.
+ *
  * The pool may hold less than all running requests can grow to. A request takes pages only if afterwards some
  * order exists in which every request that holds pages can finish. So requests never wait for each other in a circle.
  */
@@ -22,7 +26,7 @@
 
 namespace llaminar2::serving_step
 {
-inline constexpr std::uint32_t kMaxSeats = 64, kMaxStopTokens = 16;
+inline constexpr std::uint32_t kMaxSeats = 64, kMaxStopTokens = 16, kMaxDrafts = 3;
 inline constexpr std::uint32_t kClosed = 0xffffffffu; ///< More than any growth.
 
 /** Ready: the prompt is computed and the first output drawn, but the request may not produce it yet. */
@@ -64,6 +68,8 @@ struct Seat
     std::uint32_t stays;          ///< Leaving and Away: whole pages that it keeps.
     std::uint32_t copied;         ///< Leaving and Away: the host has its rows from here on. While that is away_rows, it has no recurrent state either.
     std::uint32_t staged_rows;    ///< Rows in the staging memory, from the first row that the pool lacks.
+    std::uint32_t drafts;         ///< Tokens that it may draft before a row. None for DRY, which compares the whole text after each output. Fixed at admission.
+    std::uint32_t rounds, drafted, accepted; ///< Steps with drafts so far, and what became of the drafts.
 
     SERVING_PAGE_RULE std::uint32_t outputs() const { return tokens - prompt_tokens; }
     SERVING_PAGE_RULE bool mayProduce() const { return outputs() < permitted || tokens < forced_until; }
@@ -81,10 +87,9 @@ struct Step
     std::uint32_t decode_rows;              ///< Requests that decode; names the body. Zero runs none.
     std::uint32_t decode_seat[kMaxSeats];
     std::uint32_t decode_position[kMaxSeats];
+    std::uint32_t drafts[kMaxSeats];        ///< Tokens that each of them drafts in this step.
     Chunk prompt;                           ///< Runs as pieces, see pieceRows(). No rows: no prompt to compute.
     std::uint32_t prompt_ends;              ///< The chunk holds the last prompt token, so its last row gives an output.
-    std::uint32_t copies;                   ///< Page copies that run before any append.
-    serving_pages::PageCopy copy[kMaxSeats + 1];
     std::uint32_t held;                     ///< Requests that had work but no free pages.
     std::uint32_t loads;                    ///< The chunk is copied from the staging memory; it is one piece.
     std::uint32_t restore, save;            ///< Checkpoint slot + 1 to copy to the prompt's seat before its first piece, and from it after the last.
@@ -105,6 +110,7 @@ struct State
     std::uint32_t needy_frames;             ///< What it needed.
     std::uint32_t staging_rows;             ///< Rows that the host can stage at once; zero without a lower tier.
     const std::uint64_t *page_keys;         ///< seats x pages of a request: the chained key of each full page of its prompt.
+    std::uint32_t most_drafts;              ///< Zero without a predictor.
 };
 
 /** @return Places of a request in the token list. The last output of a full context is never fed, but it needs a place. */
@@ -128,18 +134,11 @@ SERVING_PAGE_RULE std::uint32_t mostPages(const State &s, std::uint32_t seat)
     const std::uint32_t rows = r.prompt_tokens + r.max_output - 1u;
     return serving_pages::pagesFor(s.pages, rows < r.prompt_tokens || rows > s.context ? s.context : rows);
 }
-/** @return Frames that a request still needs to finish. The next append copies a last page that others use as well. */
+/** @return Frames that a request still needs to finish. */
 SERVING_PAGE_RULE std::uint32_t growthOf(State &s, std::uint32_t seat)
 {
-    const std::uint32_t rows = s.pages.rows[seat], pages = serving_pages::pagesFor(s.pages, rows), most = mostPages(s, seat);
-    std::uint32_t growth = most > pages ? most - pages : 0u;
-    if (rows % s.pages.page_rows)
-    {
-        const auto tail = serving_pages::entryOf(s.pages, seat, pages - 1u);
-        const auto &frame = s.pages.frames[tail.index()];
-        growth += tail.readable() && (frame.holders > 1u || frame.readers);
-    }
-    return growth;
+    const std::uint32_t pages = serving_pages::pagesFor(s.pages, s.pages.rows[seat]), most = mostPages(s, seat);
+    return most > pages ? most - pages : 0u;
 }
 /** @return Frames that nobody but this request uses. They return to the pool when it ends. */
 SERVING_PAGE_RULE std::uint32_t releaseOf(State &s, std::uint32_t seat)
@@ -150,7 +149,7 @@ SERVING_PAGE_RULE std::uint32_t releaseOf(State &s, std::uint32_t seat)
         const auto entry = serving_pages::entryOf(s.pages, seat, page);
         if (!entry.readable()) continue;
         const auto &frame = s.pages.frames[entry.index()];
-        frames += frame.holders == 1u + frame.kept && !frame.readers; // A kept page can be freed when only the index holds it.
+        frames += frame.holders == 1u + frame.kept; // A kept page can be freed when only the index holds it.
     }
     return frames;
 }
@@ -205,7 +204,7 @@ SERVING_PAGE_RULE bool admit(State &s, std::uint32_t seat, const Seat &request)
     to.finish = Finish::None;
     to.tokens = to.forced_until = request.prompt_tokens;
     if (to.loadable > request.prompt_tokens || !s.staging_rows) to.loadable = 0u;
-    to.asks = to.staged_rows = 0u;
+    to.asks = to.staged_rows = to.rounds = to.drafted = to.accepted = 0u;
     return true;
 }
 SERVING_PAGE_RULE void finish(State &s, std::uint32_t seat, Finish why)
@@ -308,7 +307,7 @@ SERVING_PAGE_RULE void suspendForOlder(State &s, std::uint32_t seat, std::uint32
     for (std::uint32_t freed = 0u; page && freed < frames;)
     {
         const auto &frame = s.pages.frames[serving_pages::entryOf(s.pages, youngest, --page).index()];
-        freed += frame.holders == 1u + frame.kept && !frame.readers;
+        freed += frame.holders == 1u + frame.kept;
     }
     to.asks = to.staged_rows = 0u; // What the host may have staged comes too late.
     if (to.phase != Phase::Away)
@@ -321,11 +320,29 @@ SERVING_PAGE_RULE void suspendForOlder(State &s, std::uint32_t seat, std::uint32
     // One that was about to return may still have a copy of all it gives up.
     if (to.copied <= page * s.pages.page_rows) (void)leave(s, youngest, to.id, to.copied);
 }
+/**
+ * @return Tokens that a decoding request drafts in this step.
+ *
+ * Every row of the step can give an output, so all of them have to be allowed. Outputs of the host are not drawn. A
+ * draft is never a reason to wait: a request that finds pages for one row only goes on without drafts.
+ */
+SERVING_PAGE_RULE std::uint32_t draftsOf(State &s, std::uint32_t seat)
+{
+    const Seat &r = s.seats[seat];
+    std::uint32_t drafts = r.drafts < s.most_drafts ? r.drafts : s.most_drafts;
+    if (!drafts || r.tokens < r.forced_until) return 0u;
+    const auto limit = [&](std::uint32_t outputs) { if (outputs <= drafts) drafts = outputs ? outputs - 1u : 0u; };
+    limit(r.permitted - r.outputs());
+    limit(r.max_output - r.outputs());
+    limit(s.context - s.pages.rows[seat]);
+    const std::uint32_t frames = serving_pages::appendNeed(s.pages, seat, drafts + 1u).frames;
+    if (frames && (frames > s.pages.free_count + s.pages.idle || !(completes(s, seat, frames) || suspendable(s, seat, frames)))) return 0u;
+    return drafts;
+}
 /** @brief Take the pages for @p rows more rows of a request, or count it as held. */
 SERVING_PAGE_RULE bool takePages(State &s, Step &step, std::uint32_t seat, std::uint32_t rows)
 {
     const auto need = serving_pages::appendNeed(s.pages, seat, rows);
-    serving_pages::PageCopy copy;
     const std::uint32_t usable = s.pages.free_count + s.pages.idle;
     const bool safe = !need.frames || completes(s, seat, need.frames) || suspendable(s, seat, need.frames);
     if (need.frames > usable && suspendable(s, seat, need.frames) && (!s.needy || s.seats[seat].order < s.seats[s.needy - 1u].order))
@@ -334,12 +351,11 @@ SERVING_PAGE_RULE bool takePages(State &s, Step &step, std::uint32_t seat, std::
         s.needy_frames = need.frames;
     }
     if ((need.frames && (!safe || need.frames > usable || !serving_pages::reclaim(s.pages, s.prefixes, need.frames))) ||
-        !serving_pages::grantAppend(s.pages, seat, rows, copy))
+        !serving_pages::grantAppend(s.pages, seat, rows))
     {
         ++step.held;
         return false;
     }
-    step.copy[step.copies++] = copy; // Often without rows; commit() finds it at the place of its append.
     return true;
 }
 
@@ -459,7 +475,7 @@ SERVING_PAGE_RULE bool planReturn(State &s, Step &step, std::uint32_t seat)
 /** @brief Choose the work of a step and take its pages. */
 SERVING_PAGE_RULE void plan(State &s, Step &step)
 {
-    step.decode_rows = step.copies = step.held = step.prompt_ends = step.loads = step.restore = step.save = 0u;
+    step.decode_rows = step.held = step.prompt_ends = step.loads = step.restore = step.save = 0u;
     step.prompt = {0u, 0u, 0u};
     // Now, because a request that is part of a step cannot leave in it.
     if (s.needy)
@@ -471,8 +487,11 @@ SERVING_PAGE_RULE void plan(State &s, Step &step)
     InOrder running;
     for (std::uint32_t seat; (seat = running.next(s, Phase::Decode)) != s.seat_count;)
     {
-        if (!s.seats[seat].mayProduce() || !takePages(s, step, seat, 1u)) continue;
+        if (!s.seats[seat].mayProduce()) continue;
+        const std::uint32_t drafts = draftsOf(s, seat);
+        if (!takePages(s, step, seat, drafts + 1u)) continue;
         step.decode_seat[step.decode_rows] = seat;
+        step.drafts[step.decode_rows] = drafts;
         step.decode_position[step.decode_rows++] = s.pages.rows[seat];
     }
     // The oldest suspended request returns before a newer one starts.
@@ -589,22 +608,42 @@ SERVING_PAGE_RULE bool stage(State &s, std::uint32_t seat, std::uint64_t id, std
     return true;
 }
 
-SERVING_PAGE_RULE void finishDecodes(State &s, const Step &step, const std::int32_t *decoded)
+/** @brief Tokens that the requests of a step have drawn: some drafts that count, and one more. */
+struct Decoded
 {
-    for (std::uint32_t i = 0; i < step.decode_rows; ++i) addOutput(s, step.decode_seat[i], decoded[i]);
+    std::uint32_t accepted[kMaxSeats];      ///< Drafts that count. They stand behind the known tokens of the request.
+    std::int32_t token[kMaxSeats];          ///< The token after them.
+};
+SERVING_PAGE_RULE void finishDecodes(State &s, const Step &step, const Decoded &decoded)
+{
+    for (std::uint32_t i = 0; i < step.decode_rows; ++i)
+    {
+        const std::uint32_t seat = step.decode_seat[i];
+        for (std::uint32_t draft = 0; draft < decoded.accepted[i] && s.seats[seat].phase == Phase::Decode; ++draft)
+            addOutput(s, seat, tokenAt(s, seat, s.seats[seat].tokens));
+        if (s.seats[seat].phase == Phase::Decode) addOutput(s, seat, decoded.token[i]);
+    }
 }
 /**
  * @brief Make the rows of a step visible and add its outputs.
- * @param decoded One token for each decode row.
+ * @param decoded The tokens of the requests that decode.
  * @param first_output The token after the prompt, if prompt_ends.
  */
-SERVING_PAGE_RULE void commit(State &s, Step &step, const std::int32_t *decoded, std::int32_t first_output)
+SERVING_PAGE_RULE void commit(State &s, Step &step, const Decoded &decoded, std::int32_t first_output)
 {
     for (std::uint32_t i = 0; i < step.decode_rows; ++i)
-        serving_pages::commitAppend(s.pages, step.decode_seat[i], 1u, step.copy[i]);
+    {
+        const std::uint32_t seat = step.decode_seat[i], rows = s.pages.rows[seat];
+        serving_pages::commitAppend(s.pages, seat, step.drafts[i] + 1u);
+        serving_pages::truncate(s.pages, seat, rows + decoded.accepted[i] + 1u); // Rows of drafts that do not count.
+        Seat &to = s.seats[seat];
+        to.rounds += step.drafts[i] != 0u;
+        to.drafted += step.drafts[i];
+        to.accepted += decoded.accepted[i];
+    }
     if (step.prompt.rows)
     {
-        serving_pages::commitAppend(s.pages, step.prompt.seat, step.prompt.rows, step.copy[step.decode_rows]);
+        serving_pages::commitAppend(s.pages, step.prompt.seat, step.prompt.rows);
         const std::uint32_t seat = step.prompt.seat;
         keepPrefix(s, seat);
         Seat &to = s.seats[seat];
@@ -658,10 +697,19 @@ SERVING_PAGE_RULE bool apply(State &s, const Command &c)
 }
 
 /**
+ * Rows of the largest body for several requests: as many as the kernels for decode rows take at once. More rows would need
+ * more kernels than a graph may have, so a larger group of requests runs in several turns.
+ */
+inline constexpr std::uint32_t kMaxBodyRows = 16;
+/** @return Requests of the largest body with @p width rows for each. */
+SERVING_PAGE_RULE std::uint32_t mostRequests(std::uint32_t seats, std::uint32_t width) { return seats < kMaxBodyRows / width ? seats : kMaxBodyRows / width; }
+/**
  * @brief A window of steps as one captured loop runs it.
  *
- * Every turn of the loop runs one captured body: next() names it, and after() takes its tokens. A
- * step is one turn for the requests that decode and one for each piece of a prompt chunk. The pages of a
+ * Every turn of the loop runs one captured body: next() names it, and after() takes its tokens. A step has a turn of the
+ * predictor for each draft, one turn of the model for all requests with the same number of drafts (more if they are too many), and one for
+ * each piece of a prompt chunk. With a predictor, each turn of the model is followed by one that writes the KV of
+ * the predictor for the same rows: it needs only their tokens and the hidden row before each of them. The pages of a
  * step are taken before its first body and its results become visible after its last one.
  */
 struct Window
@@ -670,85 +718,185 @@ struct Window
     std::uint32_t body;               ///< Case of the captured body; caseCount() for none.
     std::uint32_t steps_left;
     std::uint32_t in_step, decoding;  ///< Whether a step is open, and whether this turn decodes.
+    /** First the turns that draft, by the drafts before them, then those that decode, by the number of drafts. */
+    std::uint32_t turn, passed;       ///< And the requests of this turn that earlier bodies have had.
+    std::uint32_t drafting;           ///< Whether the predictor drafts in this turn.
+    std::uint32_t following;          ///< Whether the predictor takes over the rows of the last turn.
+    std::uint32_t requests, width;    ///< The body has width rows for each of them. A piece of a prompt is one request.
+    std::uint32_t member[kMaxSeats];  ///< Request i of the body is this one of the step.
+    std::uint32_t owner[kMaxSeats];   ///< And this is its seat.
     std::uint32_t piece_done;         ///< Rows of the prompt chunk that are computed.
     // What the body reads. Row i belongs to seat[i]; a piece has consecutive positions of one seat.
     std::uint32_t rows;
-    std::uint32_t seat[kMaxSeats], position[kMaxSeats];
+    std::uint32_t seat[kMaxBodyRows], position[kMaxBodyRows];
     Step step;
     const float *logits;              ///< Of the last body, by row. Only passed on.
-    std::int32_t decoded[kMaxSeats];  ///< Tokens of the decode body, until the step ends.
+    Decoded decoded;                  ///< Until the step ends.
+    std::int32_t first_output;        ///< The same, for a prompt that is complete.
+    // What a request keeps of the body that has just run: its hidden row, and of a body with drafts its recurrent state, are those behind settle_row.
+    std::uint32_t settled, settle_width, settle_seat[kMaxSeats], settle_row[kMaxSeats];
+    std::uint32_t settles_drafts;     ///< The rows are those of the predictor; they only serve the next draft.
+    std::uint32_t settles_states;     ///< The body had drafts, so the recurrent state waits.
     std::uint32_t repeats, repeat_seat[kMaxSeats]; ///< Requests that got an output in this turn and look for repetitions.
 };
-/** @return Bodies of a session: 1 to @p seats rows of different requests, then pieces of 2, 4 and so on rows. */
-SERVING_PAGE_RULE std::uint32_t bodyCount(std::uint32_t seats, std::uint32_t most_chunk_rows)
+/** @return Bodies of a session without a predictor: one row of 1 to mostRequests() requests, then pieces of 2, 4 and so on rows. */
+SERVING_PAGE_RULE std::uint32_t plainBodyCount(std::uint32_t seats, std::uint32_t most_chunk_rows)
 {
-    std::uint32_t count = seats;
+    std::uint32_t count = mostRequests(seats, 1u);
     for (std::uint32_t rows = 2; rows <= most_chunk_rows; rows *= 2) ++count;
     return count;
 }
+/** @return Bodies of the model: the plain ones, and those for 1 to mostRequests() requests with one to @p drafts drafts each. */
+SERVING_PAGE_RULE std::uint32_t modelBodyCount(std::uint32_t seats, std::uint32_t most_chunk_rows, std::uint32_t drafts)
+{
+    std::uint32_t count = plainBodyCount(seats, most_chunk_rows);
+    for (std::uint32_t width = 2u; width <= drafts + 1u; ++width) count += mostRequests(seats, width);
+    return count;
+}
+/** @return Bodies of a session: those of the model, then the predictor for 1 to mostRequests() requests, and its KV for the rows of each body of the model. */
+SERVING_PAGE_RULE std::uint32_t bodyCount(std::uint32_t seats, std::uint32_t most_chunk_rows, std::uint32_t drafts)
+{
+    const std::uint32_t model = modelBodyCount(seats, most_chunk_rows, drafts);
+    return drafts ? 2u * model + mostRequests(seats, 1u) : model;
+}
 /** @return Cases of the captured loop: the bodies, and behind them the copy of staged rows if there is a lower tier. */
-SERVING_PAGE_RULE std::uint32_t caseCount(const State &s) { return bodyCount(s.seat_count, s.most_chunk_rows) + (s.staging_rows ? 1u : 0u); }
-/** @return The body for one token of @p rows requests. */
-SERVING_PAGE_RULE std::uint32_t decodeBody(std::uint32_t rows) { return rows - 1u; }
+SERVING_PAGE_RULE std::uint32_t caseCount(const State &s) { return bodyCount(s.seat_count, s.most_chunk_rows, s.most_drafts) + (s.staging_rows ? 1u : 0u); }
+/** @return The body for one token of @p requests requests and @p drafts drafts of each. */
+SERVING_PAGE_RULE std::uint32_t decodeBody(const State &s, std::uint32_t requests, std::uint32_t drafts)
+{
+    return requests - 1u + (drafts ? modelBodyCount(s.seat_count, s.most_chunk_rows, drafts - 1u) : 0u);
+}
+/** @return The predictor for one token of @p requests requests. */
+SERVING_PAGE_RULE std::uint32_t draftBody(const State &s, std::uint32_t requests)
+{
+    return requests - 1u + modelBodyCount(s.seat_count, s.most_chunk_rows, s.most_drafts);
+}
+/** @return The KV of the predictor for the rows of @p body. */
+SERVING_PAGE_RULE std::uint32_t followingBody(const State &s, std::uint32_t body)
+{
+    return body + mostRequests(s.seat_count, 1u) + modelBodyCount(s.seat_count, s.most_chunk_rows, s.most_drafts);
+}
 /** @return The body for a piece of @p rows rows, a power of two. One row is the same work as decoding one request. */
 SERVING_PAGE_RULE std::uint32_t pieceBody(std::uint32_t seats, std::uint32_t rows)
 {
-    std::uint32_t body = seats - 1u;
+    const std::uint32_t decodes = mostRequests(seats, 1u);
+    std::uint32_t body = decodes - 1u;
     for (; rows > 1u; rows /= 2) ++body;
-    return rows && body >= seats ? body : 0u;
+    return rows && body >= decodes ? body : 0u;
 }
 
 /** @return Whether the body of this turn computes the last token of a prompt. */
-SERVING_PAGE_RULE bool endsPrompt(const Window &w) { return w.in_step && !w.decoding && w.step.prompt_ends && w.piece_done + w.rows == w.step.prompt.rows; }
+SERVING_PAGE_RULE bool endsPrompt(const Window &w) { return w.in_step && !w.drafting && !w.decoding && !w.following && w.step.prompt_ends && w.piece_done + w.rows == w.step.prompt.rows; }
 SERVING_PAGE_RULE void openWindow(Window &w, std::uint32_t steps)
 {
     w.healthy = 1;
     w.complete = steps == 0u;
     w.steps_left = steps;
-    w.in_step = 0u;
+    w.in_step = w.following = 0u;
+}
+/** @brief Go on to the next body for several requests, beginning with those of the present turn that had none yet. @return False when none is left. */
+SERVING_PAGE_RULE bool findTurn(const State &s, Window &w)
+{
+    for (; w.turn <= 2u * s.most_drafts; ++w.turn, w.passed = 0u)
+    {
+        w.drafting = w.turn < s.most_drafts;
+        w.requests = 0u;
+        const std::uint32_t most = mostRequests(s.seat_count, w.drafting ? 1u : w.turn - s.most_drafts + 1u);
+        for (std::uint32_t i = 0, seen = 0; i < w.step.decode_rows && w.requests < most; ++i)
+            if ((w.drafting ? w.step.drafts[i] > w.turn : w.step.drafts[i] == w.turn - s.most_drafts) && seen++ >= w.passed) w.member[w.requests++] = i;
+        if (w.requests) return true;
+    }
+    w.drafting = 0u;
+    return false;
 }
 /** @brief Name the body of this turn; plan a step first if none is open. Without work the window ends. */
 SERVING_PAGE_RULE void next(State &s, Window &w)
 {
+    if (w.following) { w.body = followingBody(s, w.body); return; } // The same rows.
     w.rows = 0u;
     w.body = caseCount(s);
     if (!w.in_step)
     {
         plan(s, w.step);
+        if (s.pages.refused) { w.healthy = 0; return; } // The bookkeeping is wrong. Nothing may be written with it.
         if (!w.step.works()) { w.complete = 1; return; }
         w.in_step = 1u;
         w.piece_done = 0u;
-        w.decoding = w.step.decode_rows != 0u;
+        w.turn = w.passed = 0u;
+        w.decoding = findTurn(s, w) && !w.drafting;
     }
-    if (w.decoding)
+    if (w.drafting || w.decoding)
     {
-        w.rows = w.step.decode_rows;
-        w.body = decodeBody(w.rows);
-        for (std::uint32_t i = 0; i < w.rows; ++i)
+        const std::uint32_t drafts = w.drafting ? 0u : w.turn - s.most_drafts, ahead = w.drafting ? w.turn : 0u;
+        w.width = drafts + 1u;
+        w.rows = w.requests * w.width;
+        w.body = w.drafting ? draftBody(s, w.requests) : decodeBody(s, w.requests, drafts);
+        for (std::uint32_t row = 0; row < w.rows; ++row)
         {
-            w.seat[i] = w.step.decode_seat[i];
-            w.position[i] = w.step.decode_position[i];
+            const std::uint32_t i = w.member[row / w.width];
+            w.seat[row] = w.step.decode_seat[i];
+            w.position[row] = w.step.decode_position[i] + ahead + row % w.width;
+        }
+        for (std::uint32_t request = 0; request < w.requests; ++request) w.owner[request] = w.seat[request * w.width];
+        return;
+    }
+    w.requests = 1u;
+    w.rows = w.step.loads ? w.step.prompt.rows : pieceRows(w.step.prompt.rows - w.piece_done);
+    w.body = w.step.loads ? caseCount(s) - 1u : pieceBody(s.seat_count, w.rows);
+    w.seat[0] = w.owner[0] = w.step.prompt.seat;
+    w.position[0] = w.step.prompt.position + w.piece_done;
+    w.width = w.rows;
+}
+/** @brief Keep what the body of this turn has given, until the step ends. */
+SERVING_PAGE_RULE void takeResults(State &s, Window &w, const std::int32_t *sampled)
+{
+    w.settle_width = w.width;
+    w.settles_drafts = w.drafting;
+    w.settles_states = w.decoding && w.width > 1u;
+    const auto settle = [&](std::uint32_t seat, std::uint32_t row) { w.settle_seat[w.settled] = seat; w.settle_row[w.settled++] = row; };
+    if (w.drafting || w.decoding)
+    {
+        for (std::uint32_t request = 0; request < w.requests; ++request)
+        {
+            const std::uint32_t i = w.member[request], first = request * w.width, seat = w.seat[first];
+            if (w.drafting)
+            {
+                tokenAt(s, seat, w.position[first] + 1u) = sampled[first]; // Behind the known tokens, where the model reads it.
+                settle(seat, first);
+                continue;
+            }
+            std::uint32_t accepted = 0u;
+            while (accepted + 1u < w.width && sampled[first + accepted] == tokenAt(s, seat, w.position[first] + accepted + 1u)) ++accepted;
+            w.decoded.accepted[i] = accepted;
+            w.decoded.token[i] = sampled[first + accepted];
+            settle(seat, first + accepted);
         }
         return;
     }
-    w.rows = w.step.loads ? w.step.prompt.rows : pieceRows(w.step.prompt.rows - w.piece_done);
-    w.body = w.step.loads ? caseCount(s) - 1u : pieceBody(s.seat_count, w.rows);
-    w.seat[0] = w.step.prompt.seat;
-    w.position[0] = w.step.prompt.position + w.piece_done;
+    w.piece_done += w.rows;
+    w.first_output = sampled[0];
+    if (!w.step.loads) settle(w.seat[0], w.rows - 1u);
 }
-/** @param sampled The token after the last row of each request in the body. */
+/** @param sampled The token after each row of the body; after a piece of a prompt only the one after its last row. A following turn draws none. */
 SERVING_PAGE_RULE void after(State &s, Window &w, const std::int32_t *sampled)
 {
-    w.repeats = 0u;
+    w.repeats = w.settled = 0u;
     if (!w.in_step) return;
-    if (w.decoding)
+    if (w.following) w.following = 0u;
+    else
     {
-        for (std::uint32_t i = 0; i < w.rows; ++i) w.decoded[i] = sampled[i];
-        w.decoding = 0u;
+        takeResults(s, w, sampled);
+        w.following = s.most_drafts && w.settled && !w.settles_drafts; // Drafts and copied rows leave nothing to take over.
+        if (w.following) return;
     }
-    else w.piece_done += w.rows;
+    if (w.drafting || w.decoding)
+    {
+        w.passed += w.requests;
+        w.decoding = findTurn(s, w) && !w.drafting;
+        if (w.drafting || w.decoding) return;
+    }
     if (w.piece_done < w.step.prompt.rows) return;
-    commit(s, w.step, w.decoded, sampled[0]);
+    commit(s, w.step, w.decoded, w.first_output);
     const auto look = [&](std::uint32_t seat) {
         if (s.seats[seat].finds_repeats && s.seats[seat].phase == Phase::Decode) w.repeat_seat[w.repeats++] = seat;
     };

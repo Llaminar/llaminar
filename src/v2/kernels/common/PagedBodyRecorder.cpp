@@ -14,8 +14,9 @@ std::string validatePagedBodyBinding(const PagedBodyBinding &b)
     if (b.layers.empty()) return "a serving body needs at least one attention layer";
     if (!b.decode == !b.piece) return "a serving body is either one token of several requests or one piece of a prompt";
     if (b.rows <= 0) return "a serving body needs rows";
+    if (b.width <= 0 || b.rows % b.width || (b.piece && b.width != 1)) return "a serving body has the same number of rows for each request";
     if (b.decode && b.rows > paged_attention::DecodeWork::kMaxRows) return "a serving body has more requests than one step can hold";
-    if (b.decode && (!b.summaries.sum || !b.summaries.highest || !b.summaries.total)) return "a decode body needs its summary bank";
+    if (b.decode && b.attends && (!b.summaries.sum || !b.summaries.highest || !b.summaries.total)) return "a decode body needs its summary bank";
     if (!b.seats) return "a serving body needs the seats of its requests";
     for (const auto &layer : b.layers)
     {
@@ -38,10 +39,13 @@ namespace
 class DeclaredPagedBody final : public IPagedBodyRecorder
 {
 public:
-    DeclaredPagedBody(std::vector<paged_attention::Layer> layers, int rows, bool piece)
+    DeclaredPagedBody(std::vector<paged_attention::Layer> layers, int rows, bool piece, int width, bool attends, bool predictor)
     {
         b_.layers = std::move(layers);
         b_.rows = rows;
+        b_.width = width;
+        b_.attends = attends;
+        b_.predictor = predictor;
         if (piece) b_.piece = &piece_; else b_.decode = &decode_;
         b_.seats = &seat_;
     }
@@ -59,9 +63,9 @@ private:
 };
 } // namespace
 
-std::unique_ptr<IPagedBodyRecorder> declarePagedBody(std::vector<paged_attention::Layer> layers, int rows, bool piece)
+std::unique_ptr<IPagedBodyRecorder> declarePagedBody(std::vector<paged_attention::Layer> layers, int rows, bool piece, int width, bool attends, bool predictor)
 {
     if (layers.empty() || rows <= 0) throw std::invalid_argument("a declared body needs attention layers and rows");
-    return std::make_unique<DeclaredPagedBody>(std::move(layers), rows, piece);
+    return std::make_unique<DeclaredPagedBody>(std::move(layers), rows, piece, width, attends, predictor);
 }
 } // namespace llaminar2

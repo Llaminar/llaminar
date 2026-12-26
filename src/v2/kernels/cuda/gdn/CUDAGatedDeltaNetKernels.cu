@@ -26,6 +26,7 @@
  * relative checkpoints; its disabled policy leaves legacy arithmetic unchanged.
  */
 
+#include "kernels/common/ServingDraftTypes.h"
 #include "../../common/GatedNormActivation.h"
 #include "../ops/CUDAHelpers.cuh"
 #include "../../../utils/DebugEnv.h"
@@ -465,6 +466,26 @@ namespace
                 words[G::compact_min_live_rows_word] = __uint_as_float(policy.compact_min_live_rows);
             }
         }
+    };
+
+    /** @brief Keeps what each row does to the state, for serving_drafts::TracedState. The state itself is not written. */
+    template <int DK> struct CUDAGDNRowTrace final
+    {
+        static constexpr bool enabled = true, word_checkpoints = false, materialize_terminal = false;
+        float *rows; ///< Of the request and head of this block; a row has all heads.
+        int row_floats;
+
+        template <int, GDNRecurrenceStateLayout, int N> __device__ void checkpoint(unsigned, const float (&)[N], int, int, int) const {}
+        __device__ bool checkpointSlot(unsigned, std::size_t &) const { return false; }
+        __device__ void finish() const {}
+        template <int> __device__ void record(unsigned row, const float *key, float decay) const
+        {
+            if (blockIdx.y) return;
+            float *to = rows + static_cast<std::size_t>(row) * row_floats;
+            for (int k = threadIdx.x; k < DK; k += blockDim.x) to[k] = key[k];
+            if (threadIdx.x == 0) to[DK] = decay;
+        }
+        __device__ void correction(unsigned row, int vi, float delta) const { rows[static_cast<std::size_t>(row) * row_floats + DK + 1 + vi] = delta; }
     };
 
     /**
@@ -1016,6 +1037,22 @@ namespace
             n_heads, d_v, use_qk_l2norm, effective_seq_len_ptr,
             effective_row_idx, state_snapshots, snapshot_stride_floats,
             max_snapshot_rows, merged_key_heads, global_value_offset, {}, seats);
+    }
+
+    /** @brief The rows of a serving body with drafts, computed like single tokens. The state stays; the trace has what each row does to it. */
+    template <int D_K, GDNRecurrenceStateLayout Axes>
+    __global__ __launch_bounds__(kGdnRecurrentThreads, 2)
+    void cuda_gdn_traced_recurrent_step_kernel(
+        const float *__restrict__ merged, const float *__restrict__ alpha, const float *__restrict__ beta_raw, const float *__restrict__ A_log,
+        const float *__restrict__ dt_bias, float *__restrict__ output, const float *state, float *__restrict__ trace,
+        int request_count, int request_seq_len, int n_heads, int d_v, bool use_qk_l2norm, int merged_key_heads, int global_value_offset,
+        const std::uint32_t *__restrict__ seats)
+    {
+        const int request = blockIdx.x / n_heads, head = blockIdx.x % n_heads, floats = llaminar2::serving_drafts::recurrenceTraceFloats(D_K, d_v);
+        const CUDAGDNRowTrace<D_K> rows{trace + (static_cast<std::size_t>(request) * request_seq_len * n_heads + head) * floats, n_heads * floats};
+        cuda_gdn_recurrent_step_body<D_K, true, CUDAGDNInputLayout::MergedPostConvolution, Axes>(
+            merged, nullptr, nullptr, alpha, beta_raw, A_log, dt_bias, output, state, nullptr, request_count, request_seq_len,
+            n_heads, d_v, use_qk_l2norm, nullptr, 0, nullptr, 0, 0, merged_key_heads, global_value_offset, rows, seats);
     }
 
     /**
@@ -1911,7 +1948,8 @@ namespace
         int channels,
         int kernel_size,
         bool apply_silu,
-        const std::uint32_t *__restrict__ seats)
+        const std::uint32_t *__restrict__ seats,
+        float *__restrict__ trace) // Rows that may not count: their input is kept, and the state stays.
     {
         const int ch = blockIdx.x * blockDim.x + threadIdx.x;
         const int request = blockIdx.y;
@@ -1963,6 +2001,7 @@ namespace
                 if (apply_silu)
                     sum = sum / (1.0f + expf(-sum));
             }
+            if (trace) trace[element_base + static_cast<size_t>(t) * channels + ch] = input[element_base + static_cast<size_t>(t) * channels + ch];
             output[element_base + static_cast<size_t>(t) * channels + ch] = sum;
 
             const int snapshot_row =
@@ -1991,7 +2030,7 @@ namespace
         const bool terminal_state_is_snapshotted =
             state_snapshots != nullptr &&
             max_snapshot_rows >= request_count * request_seq_len;
-        if (!terminal_state_is_snapshotted)
+        if (!terminal_state_is_snapshotted && !trace)
         {
             for (int state_idx = 0; state_idx < ks_minus1; ++state_idx)
             {
@@ -3419,7 +3458,7 @@ extern "C"
         float *state_snapshots,
         int snapshot_stride_floats,
         int max_snapshot_rows,
-        int device_idx, void *stream)
+        int device_idx, void *stream, float *trace)
     {
         cudaSetDevice(device_idx);
         if (!input || !weight || !output ||
@@ -3450,7 +3489,7 @@ extern "C"
                 device_request_seq_lens,
                 state_snapshots, snapshot_stride_floats, max_snapshot_rows,
                 request_count, request_seq_len,
-                channels, kernel_size, apply_silu, llaminar2::SeatStateScope::seats());
+                channels, kernel_size, apply_silu, llaminar2::SeatStateScope::seats(), trace);
         }
         else if (llaminar2::SeatStateScope::seats())
         {
@@ -3665,6 +3704,20 @@ namespace llaminar2::gdn
             static_cast<size_t>(2 * p.key_width + 2 * kGdnRecurrentThreads) *
             sizeof(float);
         const auto native_stream = static_cast<cudaStream_t>(stream);
+        if (p.trace)
+        {
+            if (!llaminar2::SeatStateScope::seats() || p.rows.lengthOwner() || p.snapshots) return false;
+            const auto launch = [&]<int DK, GDNRecurrenceStateLayout Axes>() {
+                cuda_gdn_traced_recurrent_step_kernel<DK, Axes><<<grid, kGdnRecurrentThreads, shared_bytes, native_stream>>>(
+                    p.merged, p.alpha, p.beta_raw, p.A_log, p.dt_bias, p.output, p.initial_state, p.trace, p.rows.requests(), p.rows.rowsPerRequest(),
+                    p.value_heads, p.value_width, p.use_qk_l2norm, p.key_heads, p.global_value_offset, llaminar2::SeatStateScope::seats());
+            };
+            constexpr auto keys = GDNRecurrenceStateLayout::KeyMajorValueContiguous, values = GDNRecurrenceStateLayout::ValueMajorKeyContiguous;
+            const bool key_major = p.recurrence_layout == keys;
+            if (p.key_width == 64) key_major ? launch.template operator()<64, keys>() : launch.template operator()<64, values>();
+            else key_major ? launch.template operator()<128, keys>() : launch.template operator()<128, values>();
+            return cudaGetLastError() == cudaSuccess;
+        }
 #define LLAMINAR_LAUNCH_CUDA_GDN_MERGED(DK, OUT_OF_PLACE)                    \
         cuda_gdn_merged_recurrent_step_kernel<DK, OUT_OF_PLACE>              \
             <<<grid, kGdnRecurrentThreads, shared_bytes, native_stream>>>(     \

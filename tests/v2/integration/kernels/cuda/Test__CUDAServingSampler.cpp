@@ -63,7 +63,7 @@ public:
         for (int rows = 1; rows <= kRows; ++rows)
         {
             check(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
-            const auto status = recordSampler({logits.device, vocab, settings.device, history.device, repeats.device, seat.device, fed.device,
+            const auto status = recordSampler({logits.device, vocab, settings.device, history.device, repeats.device, seat.device, fed.device, nullptr,
                 {values_.device, tokens_.device, mass_.device}, sampled.device}, rows, stream_);
             cudaGraph_t graph{};
             check(cudaStreamEndCapture(stream_, &graph));

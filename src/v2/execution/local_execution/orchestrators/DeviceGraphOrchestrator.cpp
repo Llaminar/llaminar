@@ -3,6 +3,7 @@
  * @brief DeviceGraphOrchestrator core lifecycle, rendezvous, trace logger, and initialization.
  */
 #include "DeviceGraphOrchestratorInternal.h"
+#include "execution/serving/GPUServingGeometry.h"
 #include "execution/serving/GPUServingRecurrentStateBank.h"
 #include "execution/serving/GPUServingSession.h"
 #include "memory/DeviceArgmaxArenaGeometry.h"
@@ -2965,7 +2966,8 @@ namespace llaminar2
             .full_prefill_kv_handoff = config.dense_tp_enabled &&
                 config.dense_tp_decode_replicated && config.qkv_column_parallel,
             .terminal_hidden_rows = retained_mtp
-                ? static_cast<size_t>(resolveMTPTerminalHiddenRowCapacity(state_.batch_size, config.mtp)) : 0,
+                ? std::max(static_cast<size_t>(resolveMTPTerminalHiddenRowCapacity(state_.batch_size, config.mtp)),
+                    static_cast<size_t>(gpu_serving_ ? gpu_serving_->most_chunk_rows : 0u)) : 0,
             .terminal_hidden_columns = retained_mtp ? static_cast<size_t>(config.residualWidth()) : 0});
         for (const auto &entry : arena_layout.entries())
         {
@@ -3019,7 +3021,7 @@ namespace llaminar2
          */
         // The same declared execution projection is consumed by native memory admission.
         mtp_verifier_graph_family_ = resolveMTPVerifierGraphFamily(mtpVerifierExecutionRole());
-        mtp_graph_owner_plan_ = MTPGraphOwnerPlan(config.mtp, mtpVerifierGraphFamily(),
+        mtp_graph_owner_plan_ = MTPGraphOwnerPlan(ringMTPConfig(), mtpVerifierGraphFamily(),
             pp_stage_config_ && !pp_stage_config_->has_lm_head
                 ? MTPGenerationParentRole::PipelineFollower : MTPGenerationParentRole::Controller,
             sparseQueryProgramCount());

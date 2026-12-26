@@ -759,7 +759,7 @@ namespace llaminar2
             //   - Arena inputs (GDN_QKV) via prepareForRead
             //   - Model weights (conv1d weight, bias) via contract.weight_tensors
             //   - Output (GDN_QKV) via prepareForWrite + markWritten
-            const SeatStateScope seat_states(params_.serving_seats);
+            const SeatStateScope seat_states(params_.serving_seats, params_.serving_drafts);
             const float *d_input = static_cast<const float *>(input_base->gpu_data_ptr());
             const float *d_weight = static_cast<const float *>(weight_base->gpu_data_ptr());
             float *d_output = static_cast<float *>(const_cast<TensorBase *>(output_base)->gpu_data_ptr());
@@ -773,10 +773,10 @@ namespace llaminar2
             }
 
             const bool request_batched =
-                params_.request_count > 1 &&
+                (params_.request_count > 1 || params_.serving_drafts) &&
                 params_.request_seq_len > 0 &&
                 params_.seq_len == params_.request_count * params_.request_seq_len;
-            if (params_.request_count > 1 && !request_batched)
+            if ((params_.request_count > 1 || params_.serving_drafts) && !request_batched)
             {
                 LOG_ERROR("[ShortConv1dStage] Request-batched GPU short-conv requires flattened "
                           "seq_len == request_count * request_seq_len"

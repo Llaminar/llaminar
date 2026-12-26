@@ -24,7 +24,7 @@ public:
             if (!cuda::paged::supported(layer)) throw std::invalid_argument("the CUDA page kernels cannot run this attention layer");
         // Only the number of summaries follows from the histories; every other size is exact at capture.
         constexpr std::size_t kMost = cuda::paged::LiveSummaries::kMostLayers;
-        if (b_.decode)
+        if (b_.decode && b_.attends)
             for (std::size_t first = 0; first < b_.layers.size(); first += kMost)
                 live_.emplace_back(std::min(kMost, b_.layers.size() - first), b_.layers.front().heads.groups(), b_.decode);
     }
@@ -40,6 +40,7 @@ public:
         const auto status = b_.decode ? cuda::paged::append(l, b_.decode, K, V, blocks, native) : cuda::paged::append(l, b_.piece, K, V, blocks, native);
         if (status != cudaSuccess) return std::string("paged append: ") + cudaGetErrorString(status);
         ++appended_;
+        if (!b_.attends) ++attended_;
         return {};
     }
 

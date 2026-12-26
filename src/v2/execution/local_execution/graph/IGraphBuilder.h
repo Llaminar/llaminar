@@ -814,6 +814,14 @@ namespace llaminar2
          * seq_len rows. Seats and positions are device data. The runner owns the recorder; it must outlive the graph.
          */
         IPagedBodyRecorder *paged_body = nullptr;
+        /** @brief Which graph of the predictor this is, instead of one of the model. Only for a serving body. */
+        enum class ServingPredictor : std::uint8_t
+        {
+            None,
+            Drafts, ///< Logits and hidden rows for one row of each request.
+            KV,     ///< Only the KV rows.
+        };
+        ServingPredictor serving_predictor = ServingPredictor::None;
 
         // ----- Pipeline Parallelism -----
 

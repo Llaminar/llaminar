@@ -1403,7 +1403,8 @@ namespace llaminar2
 
         try
         {
-            requireSupportedMTPSamplingRequest(metadata_.device, metadata_.mtp, effective);
+            // A session on the pool has DRY on the device, and a request with DRY drafts nothing there.
+            if (!metadata_.serves_batch) requireSupportedMTPSamplingRequest(metadata_.device, metadata_.mtp, effective);
         }
         catch (const UnsupportedMTPSamplingRequest &error)
         {

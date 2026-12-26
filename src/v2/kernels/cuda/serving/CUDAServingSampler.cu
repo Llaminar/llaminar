@@ -46,6 +46,7 @@ struct Row
     const std::uint32_t *repeats;
     SeatSampling s;
     int vocabulary;
+    std::int32_t drafted[llaminar2::serving_step::kMaxDrafts];
 
     __device__ __forceinline__ bool greedy() const { return s.temperature == 0.0f || (s.top_k == 1u && s.top_p >= 1.0f); }
     /** @return Whether the best 256 tokens can decide without the mass of the others. */
@@ -56,7 +57,8 @@ struct Row
         const float value = logits[token];
         if (!s.penalized) return value;
         const std::int32_t encoded = history[token];
-        const int count = law::TokenPenaltyHistory::generatedCount(encoded);
+        int count = law::TokenPenaltyHistory::generatedCount(encoded);
+        for (const std::int32_t draft : drafted) count += draft == token;
         if (!count && !(s.repetition != 1.0f && law::TokenPenaltyHistory::inPrompt(encoded))) return value;
         float additive = (count ? s.presence : 0.0f) + s.frequency * static_cast<float>(count);
         if (s.repeats) additive += __uint_as_float(repeats[token]); // Only outputs have one, so they are counted as well.
@@ -67,9 +69,12 @@ struct Row
 __device__ __forceinline__ Row rowOf(const SamplerBinding &b, int row)
 {
     const std::uint32_t seat = b.seat[row];
-    return {b.logits + static_cast<std::size_t>(row) * b.vocabulary, b.history + static_cast<std::size_t>(seat) * b.vocabulary,
+    Row r{b.logits + static_cast<std::size_t>(row) * b.vocabulary, b.history + static_cast<std::size_t>(seat) * b.vocabulary,
         b.repeat_penalty + static_cast<std::size_t>(seat) * b.vocabulary,
-        b.settings[seat], b.vocabulary};
+        b.settings[seat], b.vocabulary, {}};
+    constexpr int kDrafts = llaminar2::serving_step::kMaxDrafts;
+    for (int i = 0; i < kDrafts; ++i) r.drafted[i] = b.drafted ? b.drafted[row * kDrafts + i] : -1;
+    return r;
 }
 
 /** @brief The best rank among the lanes of the block. */

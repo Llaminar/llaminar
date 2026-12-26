@@ -9,6 +9,7 @@
 #include "kernels/common/SeatStateScope.h"
 #include "kernels/cuda/gdn/CUDAGatedDeltaNet.h"
 #include "kernels/cuda/gdn/CUDAShortConvolution.h"
+#include "kernels/cuda/serving/CUDAServingDrafts.h"
 
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
@@ -55,6 +56,12 @@ protected:
 
     void SetUp() override { check(cudaStreamCreate(&stream)); }
     void TearDown() override { cudaStreamDestroy(stream); }
+    /** @brief Launch a kernel that another file defines. */
+    template <class... Arguments> void launchKernel(const void *kernel, dim3 grid, Arguments... arguments)
+    {
+        void *all[]{&arguments...};
+        check(cudaLaunchKernel(kernel, grid, dim3(cuda::serving::kSettleLanes), all, 0, stream));
+    }
     std::vector<float> normal(std::size_t n, float sigma = 1.0f)
     {
         std::normal_distribution<float> d(0.0f, sigma);
@@ -193,9 +200,132 @@ TEST_P(Test__CUDASeatStatesMerged, RowsOfAPieceAreThoseOfSingleTokens)
     EXPECT_TRUE(same(a.read(0, state), b.read(0, state)));
 }
 
+/**
+ * @brief Rows that may not count: a body leaves the states alone, and then those are applied that count.
+ *
+ * Outputs, states and hidden rows have the bytes of single tokens, for each number of rows that count and every order of
+ * seats. The graph is recorded once.
+ */
+class Test__CUDADraftRows : public Test__CUDASeatStates {};
+TEST_P(Test__CUDADraftRows, WhatCountsEqualsSingleTokens)
+{
+    constexpr int kHidden = 640;
+    // The second one is Qwen3.5-35B-A3B: two value heads share a query and a key.
+    struct Model { int heads, key_heads, key, value; };
+    for (const Model model : {Model{4, 4, 64, 128}, {32, 16, 128, 128}})
+    {
+    SCOPED_TRACE(std::to_string(model.heads) + " heads");
+    const int kHeads = model.heads, kKey = model.key, kValue = model.value, kWidth = 2 * model.key_heads * kKey + kHeads * kValue;
+    const std::size_t value = std::size_t(kHeads) * kValue, matrix = value * kKey, history = std::size_t(kWidth) * (kKernel - 1);
+    const int trace_floats = serving_drafts::recurrenceTraceFloats(kKey, kValue);
+    Floats input(std::size_t(rows) * kWidth), weight(kWidth * kKernel), alpha(std::size_t(rows) * kHeads), beta(alpha.count), a_log(kHeads), bias(kHeads);
+    input.write(normal(input.count)); weight.write(normal(weight.count, 0.5f)); alpha.write(normal(alpha.count)); beta.write(normal(beta.count));
+    a_log.write(normal(kHeads, 0.2f)); bias.write(normal(kHeads, 0.2f));
+    Floats hidden(std::size_t(rows) * kHidden), pending(std::size_t(kSeats) * kHidden), drafted(pending.count), pairs(hidden.count);
+    hidden.write(normal(hidden.count));
+    for (const auto layout : {GDNRecurrenceStateLayout::KeyMajorValueContiguous, GDNRecurrenceStateLayout::ValueMajorKeyContiguous})
+    {
+        Floats states(kSeats * matrix), inputs(kSeats * history), convolved(input.count), output(rows * value), trace(std::size_t(rows) * kHeads * trace_floats), kept(input.count);
+        const auto start_states = normal(states.count), start_inputs = normal(inputs.count), start_pending = normal(pending.count);
+        const auto convolve = [&](int requests, int count, const float *from, float *to, float *state, float *rows_kept) {
+            return cudaGDN_short_conv1d_batched(from, weight.device, nullptr, to, state, state, requests, count, kWidth, kKernel, true, nullptr, nullptr, 0, 0, 0, stream, rows_kept);
+        };
+        const auto recur = [&](int requests, int count, std::size_t first, const float *merged, float *to, float *state, float *rows_kept) {
+            return gdn::launchCUDAMergedRecurrence({.rows = DeviceRequestRowRanges::fullyActiveRequests(requests, count), .key_heads = model.key_heads, .value_heads = kHeads,
+                .key_width = kKey, .value_width = kValue, .global_value_offset = 0, .use_qk_l2norm = true, .merged = merged, .alpha = alpha.device + first * kHeads,
+                .beta_raw = beta.device + first * kHeads, .A_log = a_log.device, .dt_bias = bias.device, .output = to, .initial_state = state, .updated_state = state,
+                .snapshots = nullptr, .snapshot_stride_floats = 0, .max_snapshot_rows = 0, .recurrence_layout = layout, .trace = rows_kept}, stream);
+        };
+        serving_step::Window *window = nullptr;
+        serving_drafts::TracedState *traced = nullptr;
+        check(cudaMalloc(&window, sizeof(*window)));
+        check(cudaMalloc(&traced, 2 * sizeof(*traced)));
+        serving_drafts::TracedState of[2]{
+            {states.device, trace.device, matrix, 0, kHeads, kKey, kValue, 0, 0, layout == GDNRecurrenceStateLayout::KeyMajorValueContiguous},
+            {inputs.device, kept.device, history, 0, 0, 0, 0, kWidth, kKernel - 1, 0}};
+        of[1].first_block = serving_drafts::blocksOf(of[0]);
+        check(cudaMemcpy(traced, of, sizeof(of), cudaMemcpyHostToDevice));
+        const serving_drafts::DraftBinding binding{.hidden = hidden.device, .predicted = nullptr, .pending = pending.device, .drafted = drafted.device, .pairs = pairs.device,
+            .width = kHidden, .state_count = 2, .blocks = of[1].first_block + serving_drafts::blocksOf(of[1]), .states = traced};
+        serving_step::Window plan{};
+        plan.settled = s.requests;
+        plan.width = plan.settle_width = s.rows;
+        plan.settles_states = 1;
+        cudaGraph_t graph{};
+        cudaGraphExec_t exec{};
+        check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+        bool recorded = false;
+        {
+            const SeatStateScope scope(window->owner, true);
+            recorded = convolve(s.requests, s.rows, input.device, convolved.device, inputs.device, kept.device) &&
+                recur(s.requests, s.rows, 0, convolved.device, output.device, states.device, trace.device);
+        }
+        check(cuda::serving::recordPairs(window, binding, cuda::serving::PairSource::Model, rows, stream));
+        launchKernel(cuda::serving::settleKernel(), dim3(cuda::serving::settleBlocks(plan, binding), s.requests), window, binding);
+        check(cudaStreamEndCapture(stream, &graph));
+        ASSERT_TRUE(recorded);
+        check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        for (int replay = 0; replay < 2 * s.rows + 2; ++replay)
+        {
+            std::vector<std::uint32_t> order(kSeats);
+            for (int i = 0; i < kSeats; ++i) order[i] = i;
+            std::shuffle(order.begin(), order.end(), random);
+            for (int i = 0; i < s.requests; ++i)
+            {
+                plan.owner[i] = plan.settle_seat[i] = order[i];
+                plan.settle_row[i] = i * s.rows + (replay < s.rows ? replay : random() % s.rows);
+            }
+            check(cudaMemcpy(window, &plan, sizeof(plan), cudaMemcpyHostToDevice));
+            states.write(start_states); inputs.write(start_inputs); pending.write(start_pending);
+            check(cudaGraphLaunch(exec, stream));
+            check(cudaStreamSynchronize(stream));
+            const auto rows_out = output.read(0, output.count), rows_hidden = hidden.read(0, hidden.count), rows_pairs = pairs.read(0, pairs.count);
+            for (int seat = 0, i; seat < kSeats; ++seat)
+            {
+                i = static_cast<int>(std::ranges::find(order, static_cast<std::uint32_t>(seat)) - order.begin());
+                const auto part = [&](const std::vector<float> &v, std::size_t n, std::size_t at) { return std::vector<float>(v.begin() + at * n, v.begin() + (at + 1) * n); };
+                if (i >= s.requests)
+                {
+                    EXPECT_TRUE(same(states.read(seat * matrix, matrix), part(start_states, matrix, seat)));
+                    EXPECT_TRUE(same(inputs.read(seat * history, history), part(start_inputs, history, seat)));
+                    EXPECT_TRUE(same(pending.read(seat * kHidden, kHidden), part(start_pending, kHidden, seat)));
+                    continue;
+                }
+                SCOPED_TRACE("seat " + std::to_string(seat) + ", " + std::to_string(plan.settle_row[i] % s.rows + 1) + " of " + std::to_string(s.rows) + " rows count");
+                Floats state(matrix), remembered(history), one(kWidth), single(value);
+                state.write(part(start_states, matrix, seat)); remembered.write(part(start_inputs, history, seat));
+                std::uint32_t *zero = nullptr;
+                check(cudaMalloc(&zero, sizeof(*zero)));
+                check(cudaMemset(zero, 0, sizeof(*zero)));
+                const SeatStateScope scope(zero);
+                std::vector<float> kept_state, kept_inputs;
+                for (int row = i * s.rows; row < (i + 1) * s.rows; ++row)
+                {
+                    ASSERT_TRUE(convolve(1, 1, input.device + std::size_t(row) * kWidth, one.device, remembered.device, nullptr));
+                    ASSERT_TRUE(recur(1, 1, row, one.device, single.device, state.device, nullptr));
+                    check(cudaStreamSynchronize(stream));
+                    EXPECT_TRUE(same(single.read(0, value), part(rows_out, value, row))) << "output of row " << row;
+                    if (row == static_cast<int>(plan.settle_row[i])) { kept_state = state.read(0, matrix); kept_inputs = remembered.read(0, history); }
+                    EXPECT_TRUE(same(part(rows_pairs, kHidden, row), row % s.rows ? part(rows_hidden, kHidden, row - 1) : part(start_pending, kHidden, seat))) << "pair of row " << row;
+                }
+                check(cudaFree(zero));
+                EXPECT_TRUE(same(states.read(seat * matrix, matrix), kept_state));
+                EXPECT_TRUE(same(inputs.read(seat * history, history), kept_inputs));
+                EXPECT_TRUE(same(pending.read(seat * kHidden, kHidden), part(rows_hidden, kHidden, plan.settle_row[i])));
+            }
+        }
+        check(cudaGraphExecDestroy(exec));
+        check(cudaGraphDestroy(graph));
+        check(cudaFree(window));
+        check(cudaFree(traced));
+    }
+    }
+}
+
 const std::vector<Shape> kDecode{{1, 1}, {2, 1}, {3, 1}, {5, 1}, {7, 1}}, kPieces{{1, 2}, {1, 4}, {1, 8}, {1, 16}, {1, 64}, {1, 512}};
 INSTANTIATE_TEST_SUITE_P(Tokens, Test__CUDASeatStates, testing::ValuesIn(kDecode), nameOf);
 INSTANTIATE_TEST_SUITE_P(Chunks, Test__CUDASeatStates, testing::ValuesIn(kPieces), nameOf);
 INSTANTIATE_TEST_SUITE_P(Tokens, Test__CUDASeatStatesMerged, testing::ValuesIn(kDecode), nameOf);
+INSTANTIATE_TEST_SUITE_P(Drafts, Test__CUDADraftRows, testing::Values(Shape{1, 2}, Shape{1, 4}, Shape{2, 2}, Shape{3, 3}, Shape{7, 2}, Shape{7, 4}), nameOf);
 INSTANTIATE_TEST_SUITE_P(Pieces, Test__CUDASeatStatesMerged, testing::Values(Shape{1, 2}, Shape{1, 4}, Shape{1, 8}, Shape{1, 16}, Shape{3, 4}), nameOf);
 } // namespace

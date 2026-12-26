@@ -385,7 +385,7 @@ GraphArenaStorageLayout ActivationMemoryEstimator::declareSchemaStorage(
     const bool retained_mtp = geometry.retained_mtp_candidate_rows > 0;
     auto layout = GraphArenaStorageLayout::resolve(schema, resolver, {
         .full_prefill_kv_handoff = geometry.replicated_dense_decode,
-        .terminal_hidden_rows = retained_mtp ? std::max(static_cast<size_t>(geometry.batch_size), target_rows) : 0,
+        .terminal_hidden_rows = retained_mtp ? std::max({static_cast<size_t>(geometry.batch_size), target_rows, static_cast<size_t>(std::max(0, geometry.serving_pair_rows))}) : 0,
         .terminal_hidden_columns = retained_mtp ? (profile.flash_next
             ? static_cast<size_t>(profile.flash_next->residual_width)
             : profile.deepseek_v4 ? static_cast<size_t>(profile.deepseek_v4->hc) * profile.d_model

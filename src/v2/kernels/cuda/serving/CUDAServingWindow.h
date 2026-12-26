@@ -9,6 +9,7 @@
 #pragma once
 
 #include "kernels/common/ServingWindowTypes.h"
+#include "kernels/cuda/serving/CUDAServingDrafts.h"
 
 #include <cuda_runtime.h>
 
@@ -51,6 +52,8 @@ cudaError_t recordNextBody(const WindowBinding &binding, cudaStream_t stream);
 cudaError_t recordBodyInput(const WindowBinding &binding, const BodyInput &input, int rows, bool piece, const float *logits, cudaStream_t stream);
 /** @brief Take the tokens of the body and commit the step after its last one. */
 cudaError_t recordAfterBody(const WindowBinding &binding, cudaStream_t stream);
+/** @brief The same with a predictor: also keep what counts of a body, and the state of a seat then includes its hidden row. */
+cudaError_t recordAfterBody(const WindowBinding &binding, const DraftBinding &drafts, cudaStream_t stream);
 /** @brief Fill the report. Runs once, after the loop. */
 cudaError_t recordCloseWindow(const WindowBinding &binding, const ReportBinding &report, int seats, cudaStream_t stream);
 /**

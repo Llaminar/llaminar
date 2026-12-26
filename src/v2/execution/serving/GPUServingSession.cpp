@@ -4,6 +4,8 @@
  */
 #include "execution/serving/GPUServingSession.h"
 
+#include "execution/config/RuntimeConfig.h"
+
 #include <algorithm>
 #include <random>
 #include <stdexcept>
@@ -116,6 +118,23 @@ ServingBatchEvent GPUServingSession::eventOf(const Request &r) const
         event.pooled_hit = true;
         event.pooled_source_tier = r.found.rows && r.known.cached_tokens >= r.found.rows ? r.found.source : "device";
     }
+    if (const int drafts = device_.mostDrafts(); drafts && r.known.phase == Phase::Finished)
+    {
+        // The device draws every token with the key of its position, so a sampled draft is compared like a greedy one.
+        auto &report = event.mtp.emplace();
+        auto &summary = report.summary;
+        summary.enabled = true;
+        summary.stochastic_verify = !r.request.sampling.is_greedy();
+        summary.verify_mode = mtpVerifyModeToString(summary.stochastic_verify ? MTPVerifyMode::SpeculativeSampling : MTPVerifyMode::Greedy);
+        summary.depth_policy_mode = mtpDepthPolicyModeToString(MTPDepthPolicyMode::Fixed);
+        summary.current_depth = summary.max_depth = static_cast<int>(std::min<std::uint32_t>(r.known.drafts, static_cast<std::uint32_t>(drafts)));
+        summary.draft_steps = r.known.drafted;
+        summary.accepted_tokens = r.known.accepted;
+        summary.rejected_tokens = r.known.drafted - r.known.accepted;
+        summary.acceptance_rate = r.known.drafted ? static_cast<double>(r.known.accepted) / r.known.drafted : 0.0;
+        report.verifier_runs = r.known.rounds;
+        report.verifier_tokens = std::uint64_t{r.known.rounds} + r.known.drafted;
+    }
     return event;
 }
 
@@ -174,6 +193,8 @@ bool GPUServingSession::enter(Request &r, std::string &error)
         const auto &sampling = r.request.sampling;
         c.request.finds_repeats = sampling.dry_multiplier != 0.0f && sampling.dry_base >= 1.0f && sampling.dry_penalty_last_n != 0;
         c.request.counts_outputs = sampling.has_penalties();
+        // DRY compares whole texts after each output, so nothing can be drafted. Other penalties count the drafts of a row.
+        c.request.drafts = c.request.finds_repeats ? 0u : serving_step::kMaxDrafts;
         c.request.loadable = r.found.rows;
         r.copied = r.found.rows;
         r.whole = r.found.whole;

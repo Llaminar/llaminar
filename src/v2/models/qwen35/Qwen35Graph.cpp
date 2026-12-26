@@ -534,7 +534,7 @@ namespace llaminar2
             // A pooled serving seat is the shifted history's owner instead of a
             // ring cache; the packed route declares its workspaces before any
             // seat exists, with no cache owner.
-            (kv_cache_only && !input.pooled_kv &&
+            (kv_cache_only && !input.pooled_kv && !input.paged_body &&
              input.graph_submission_intent != ForwardGraphSubmissionIntent::WorkspaceDeclaration &&
              missing("kv_cache", input.kv_cache)) ||
             missing("mtp.fc", weights.fc) ||
@@ -1254,6 +1254,7 @@ namespace llaminar2
         const std::vector<float *> *serving_row_conv = nullptr;
         // A workspace declaration describes the graph before any seat exists.
         const std::uint32_t *body_seats = nullptr;
+        bool body_drafts = false; // It is open which rows count.
         if (bank && device.is_gpu())
         {
             // A captured body finds the seats of its rows on the device.
@@ -1261,6 +1262,7 @@ namespace llaminar2
             if (!body || sequence_lengths_device || body->binding().rows != total_tokens)
                 throw std::invalid_argument("A recurrent bank on a GPU serves exact rows of a serving body");
             body_seats = body->binding().seats;
+            body_drafts = body->binding().decode && body->binding().width > 1;
         }
         else if (bank && forward_input_construction_->graph_submission_intent !=
                 ForwardGraphSubmissionIntent::WorkspaceDeclaration)
@@ -1597,6 +1599,7 @@ namespace llaminar2
         conv_params.kernel = gdn_state->conv_kernel.get();
         conv_params.serving_row_states = serving_row_conv;
         conv_params.serving_seats = body_seats;
+        conv_params.serving_drafts = body_drafts;
 
         conv_params.qk_contract=qk_contract;
         conv_params.input_buffer_id = BufferId::GDN_QKV;
@@ -1678,6 +1681,7 @@ namespace llaminar2
         rec_params.kernel = gdn_state->rec_kernel.get();
         rec_params.serving_row_states = serving_row_recurrence;
         rec_params.serving_seats = body_seats;
+        rec_params.serving_drafts = body_drafts;
         rec_params.sequence_state_cache = kv_cache;
 
         graph.addNode(prefix + "gdn_recurrence",
@@ -1945,7 +1949,7 @@ namespace llaminar2
                 throw std::invalid_argument("Dense0 KV-only requires exact original rows/count and cache0/slot0");
         }
         ComputeGraph graph;
-        if (!kv_cache && !constructsPooledKV() &&
+        if (!kv_cache && !constructsPooledKV() && !forward_input_construction_->paged_body &&
             modelForwardInput().graph_submission_intent != ForwardGraphSubmissionIntent::WorkspaceDeclaration)
         {
             LOG_ERROR("[Qwen35Graph::buildMTPFAKVCacheAppendGraph] KV-only graph requires a KV cache or a pooled seat");

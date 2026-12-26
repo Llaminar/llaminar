@@ -177,11 +177,10 @@ public:
         Window &w = window_.host[0];
         openWindow(w, steps);
         const Toy toy{&state, &w, frames_.host.data(), sampled_.host.data(), nullptr, {}};
-        while (!w.complete)
+        while (w.healthy && !w.complete)
         {
             const bool opens = !w.in_step;
             next(state, w);
-            if (opens && w.in_step) copyPages(w.step);
             if (w.rows)
             {
                 decoded_together += w.decoding && w.rows > 1;
@@ -217,30 +216,22 @@ public:
         ASSERT_TRUE(penalties_.equal(stream_)) << "DRY penalties";
         const State device = state_.read(stream_)[0];
         ASSERT_EQ(device.pages.free_count, state.pages.free_count);
-        ASSERT_EQ(device.pages.next_serial, state.pages.next_serial);
         ASSERT_EQ(device.pages.refused, state.pages.refused);
     }
     Pair<WindowOrder> order{1};
     std::map<std::uint32_t, long> bodies;
-    long decoded_together = 0, held = 0, copied_rows = 0, repetitions = 0, forced = 0;
+    long decoded_together = 0, held = 0, repetitions = 0, forced = 0;
     std::size_t kernels = 0;
 
-    /** @brief Give seat @p to the first @p rows rows of @p from, on both sides, as a prefix hit does. */
-    void sharePages(std::uint32_t to, std::uint32_t from, std::uint32_t rows)
+    /** @brief Count one more holder of the last page of a seat, on both sides, as wrong bookkeeping would. */
+    void shareLastPage(std::uint32_t seat)
     {
-        ASSERT_TRUE(attachPrefix(state.pages, to, &entryOf(state.pages, from, 0), rows));
-        records_.upload(stream_); table_.upload(stream_); rows_.upload(stream_);
+        ++records_.host[entryOf(state.pages, seat, pagesFor(state.pages, rows_.host[seat]) - 1u).index()].holders;
+        records_.upload(stream_);
     }
+    std::int32_t healthy() const { return window_.read(stream_)[0].healthy; }
 
 private:
-    void copyPages(const Step &step)
-    {
-        for (std::uint32_t i = 0; i < step.copies; ++i) copied_rows += step.copy[i].rows;
-        for (std::uint32_t i = 0; i < step.copies; ++i)
-            for (const auto &section : sections_.host)
-                std::memcpy(&frames_.host[step.copy[i].to * kFrameBytes + section.offset], &frames_.host[step.copy[i].from * kFrameBytes + section.offset],
-                    step.copy[i].rows ? section.lead_bytes + step.copy[i].rows / section.row_tokens * section.row_bytes : 0);
-    }
     const IGPUGraphCapture *record(const std::function<cudaError_t()> &work)
     {
         captures_.push_back(context_.createGraphCapture(stream_));
@@ -253,10 +244,10 @@ private:
     {
         const WindowBinding &b = binding_;
         const Toy toy{state_.device, window_.device, frames_.device, sampled_.device, faults_.device,
-            {body_tokens_.device, positions_.device, fed_.device, decode_.device, piece_.device}};
+            {body_tokens_.device, positions_.device, fed_.device, nullptr, decode_.device, piece_.device}};
         const std::vector<DeviceControlledLoopEntryFragment> entry{{.name = "open window", .capture = record([&] { return recordOpenWindow(b, stream_); })}};
         std::vector<DeviceControlledLoopFragment> loop{{.name = "next body", .capture = record([&] { return recordNextBody(b, stream_); })}};
-        const std::uint32_t count = bodyCount(kSeats, kMostRows);
+        const std::uint32_t count = bodyCount(kSeats, kMostRows, 0u);
         names_.reserve(count);
         for (std::uint32_t body = 0; body < count; ++body)
         {
@@ -372,30 +363,24 @@ TEST_F(Test__CUDAServingWindow, RandomTrafficEqualsTheHostReplay)
         EXPECT_GT(s.held, 0) << "no request had to wait for pages";
         EXPECT_GT(s.decoded_together, 100);
         EXPECT_GT(s.repetitions, 1000) << "no output repeated others";
-        EXPECT_EQ(s.bodies.size(), bodyCount(kSeats, kMostRows)) << "a captured body never ran";
+        EXPECT_EQ(s.bodies.size(), bodyCount(kSeats, kMostRows, 0u)) << "a captured body never ran";
     });
 }
 
-TEST_F(Test__CUDAServingWindow, ASharedPageIsCopiedBeforeItIsWritten)
+/** @test The rules never let two requests hold a page that one of them still writes to. If it happens, the window ends as failed and writes nothing. */
+TEST_F(Test__CUDAServingWindow, AnAppendToASharedPageEndsTheWindow)
 {
     onDevice([](Session &s) {
-        Request r{std::vector<std::int32_t>(40, 11), 30, {}};
-        s.admit(0, 1, r, 1);
+        s.admit(0, 1, {std::vector<std::int32_t>(40, 11), 30, {}}, 1);
         s.window(3);
         ASSERT_NO_FATAL_FAILURE(s.expectEqual());
-        // Request 2 continues the same 40 tokens. Its last page is used by request 1 as well, eight rows long.
-        s.admit(1, 2, {std::vector<std::int32_t>(41, 11), 30, {}}, ~0u);
-        s.window(0);
-        s.sharePages(1, 0, 40);
+        EXPECT_EQ(s.healthy(), 1);
+        s.shareLastPage(0);
         s.command(Command::Kind::Permit, 0, 1, 100);
         s.window(1);
-        ASSERT_NO_FATAL_FAILURE(s.expectEqual());
-        // Both write in this step, and the original stays until the step commits. So each copies its eight rows.
-        EXPECT_EQ(s.copied_rows, 16);
-        s.window(100);
-        ASSERT_NO_FATAL_FAILURE(s.expectEqual());
-        EXPECT_EQ(s.seats.host[0].phase, Phase::Finished);
-        EXPECT_EQ(s.seats.host[1].phase, Phase::Finished);
+        ASSERT_NO_FATAL_FAILURE(s.expectEqual()) << "the device wrote something";
+        EXPECT_EQ(s.healthy(), 0);
+        EXPECT_EQ(s.state.pages.refused, 1u);
     });
 }
 

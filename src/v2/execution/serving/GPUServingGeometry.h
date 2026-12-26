@@ -25,11 +25,17 @@ struct GPUServingGeometry
     std::size_t state_bytes = 0;        ///< Recurrent state of one seat; zero for a model without it.
     std::uint32_t state_spans = 0;      ///< Places it is spread over.
     bool records_logits = false;        ///< Diagnostic: keep the logits of each output until the report.
+    std::uint32_t most_drafts = 0;      ///< Drafts of a request in one step; zero without a predictor. Then the last layer of the pages is the one of the predictor.
+    std::uint32_t hidden_width = 0;     ///< Of the rows that the predictor reads.
     std::uint32_t checkpoints = 0;      ///< Saved recurrent states. Such a model reuses a prefix only where one was saved.
 
     std::uint32_t away_pages = 0;       ///< Pages of suspended requests that the lower tier can always take. Zero: nobody is suspended.
     std::uint32_t staging_pages = 0;    ///< Pages that go to or come from a lower tier at once; zero without one.
 
+    /** @return Rows of the largest body for several requests. */
+    [[nodiscard]] std::uint32_t mostRows() const;
+    /** @return Outputs of a request that one report can hold: those of a window, and a first one that waited for a permission. */
+    [[nodiscard]] std::uint32_t mostOutputs() const { return most_steps * (most_drafts + 1u) + 1u; }
     /** @return Why no session can have this geometry, or empty. */
     [[nodiscard]] std::string refusal() const;
     /** @return Bytes of the frames, and of all other memory of the session on the device. */

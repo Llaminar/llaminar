@@ -1055,10 +1055,13 @@ develop has none for the host boundary.
   All layers use it. An entry says where the page is (absent, resident, in
   transfer, RAM, disk) and names it there. Zeroed memory means absent, so an
   entry that was never written cannot be read as frame 0.
-- A frame record holds the 64-bit serial, the number of holders and the number
-  of registered readers. A reader that outlives a step, and every storage
-  command, names frame and serial and never a table position. Copy on write can
-  then replace a table entry while an older reader still uses the old frame.
+- A frame record holds the number of holders. Requests share whole pages only, and
+  the prefix index keeps only full pages of a prompt, so the page under an append
+  belongs to one request and a GPU window never copies a page. An append that
+  finds a second holder is refused, and the window ends as failed (decision 83).
+  The host reads and writes pages only between two windows, on the stream of the
+  window, and names a request and a range of rows. So no reader outlives a step,
+  and the record needs neither a serial nor a count of readers.
 - An index entry also names its recurrent checkpoint and its terminal state.
   Their banks are priced by PMA beside the pool.
 - The rules of a step (who runs, which frames, when a request ends) are written once

@@ -7,10 +7,9 @@
  * these rules on device memory. A test runs the same code on host memory and
  * compares the state byte for byte.
  *
- * A frame returns to the free list when its last reference and its last reader
- * are gone. A reader that outlives a step holds the frame itself, by index and
- * serial, never a table position. Copy on write can therefore replace a table
- * entry while an older reader still uses the old frame.
+ * A frame returns to the free list when its last holder is gone. Requests share whole pages only: the prefix index
+ * keeps full pages of a prompt, and nothing cuts a request inside a page that others hold. So the page under an append
+ * always belongs to one request, and nothing is ever copied. An append that finds it otherwise is refused.
  */
 #pragma once
 
@@ -43,19 +42,9 @@ struct PageEntry
 };
 static_assert(sizeof(PageEntry) == 4);
 
-/** @brief One incarnation of a frame. Serials only grow and are never reused. */
-struct FrameName
-{
-    std::uint64_t serial;
-    std::uint32_t frame;
-    std::uint32_t reserved;
-};
-
 struct FrameRecord
 {
-    std::uint64_t serial;   ///< Incarnation; zero before the first use.
     std::uint32_t holders;  ///< Requests and kept prefixes that refer to the frame.
-    std::uint32_t readers;  ///< Registered readers that outlive a step.
     std::uint32_t assigned; ///< The frame is not on the free list.
     std::uint32_t kept;     ///< The prefix index is one of the holders.
 };
@@ -69,14 +58,10 @@ struct PagePool
     std::uint32_t *rows;        ///< Visible rows by request.
     std::uint32_t frame_count, requests, pages_per_request, page_rows;
     std::uint32_t free_count;
-    std::uint32_t refused;      ///< Stale or malformed operations; none of them changed anything else.
-    std::uint64_t next_serial;
+    std::uint32_t refused;      ///< Operations against these rules; none of them changed anything else. The window ends as failed.
     std::uint32_t idle;         ///< Frames that only the prefix index holds. They can be freed at any time.
     std::uint32_t reserved;
 };
-
-/** @brief A copy that has to run before the writer appends. */
-struct PageCopy { std::uint32_t from, to, rows; };
 
 SERVING_PAGE_RULE PageEntry &entryOf(PagePool &p, std::uint32_t request, std::uint32_t page)
 {
@@ -87,7 +72,7 @@ SERVING_PAGE_RULE std::uint32_t pagesFor(const PagePool &p, std::uint32_t rows) 
 SERVING_PAGE_RULE void freeIfUnused(PagePool &p, std::uint32_t frame)
 {
     FrameRecord &f = p.frames[frame];
-    if (!f.assigned || f.holders || f.readers) return;
+    if (!f.assigned || f.holders) return;
     f.assigned = 0;
     p.free_frames[p.free_count++] = frame;
 }
@@ -96,7 +81,7 @@ SERVING_PAGE_RULE void freeIfUnused(PagePool &p, std::uint32_t frame)
 SERVING_PAGE_RULE std::uint32_t assignFrame(PagePool &p)
 {
     const std::uint32_t frame = p.free_frames[--p.free_count];
-    p.frames[frame] = {++p.next_serial, 1u, 0u, 1u, 0u};
+    p.frames[frame] = {1u, 1u, 0u};
     return frame;
 }
 SERVING_PAGE_RULE void addHolder(PagePool &p, std::uint32_t frame)
@@ -112,29 +97,14 @@ SERVING_PAGE_RULE void dropHolder(PagePool &p, std::uint32_t frame)
     if (f.kept && f.holders == 1u) ++p.idle;
     freeIfUnused(p, frame);
 }
-SERVING_PAGE_RULE FrameName nameOf(const PagePool &p, std::uint32_t frame) { return {p.frames[frame].serial, frame, 0u}; }
-SERVING_PAGE_RULE bool names(const PagePool &p, FrameName n)
-{
-    return n.frame < p.frame_count && n.serial && p.frames[n.frame].assigned && p.frames[n.frame].serial == n.serial;
-}
 
-/** @brief Register a reader that outlives the step. @return False for another incarnation. */
-SERVING_PAGE_RULE bool beginRead(PagePool &p, FrameName n)
+/** @brief What an append of @p rows rows needs. */
+struct AppendNeed
 {
-    if (!names(p, n)) { ++p.refused; return false; }
-    ++p.frames[n.frame].readers;
-    return true;
-}
-SERVING_PAGE_RULE bool endRead(PagePool &p, FrameName n)
-{
-    if (!names(p, n) || !p.frames[n.frame].readers) { ++p.refused; return false; }
-    --p.frames[n.frame].readers;
-    freeIfUnused(p, n.frame);
-    return true;
-}
-
-/** @brief What an append of @p rows rows needs: new frames, one of them for a copy of a shared tail. */
-struct AppendNeed { std::uint32_t frames; bool copies_tail, fits; };
+    std::uint32_t frames;
+    bool shared; ///< Somebody else holds the page that it would write to. The rules never lead there.
+    bool fits;
+};
 SERVING_PAGE_RULE AppendNeed appendNeed(PagePool &p, std::uint32_t request, std::uint32_t rows)
 {
     const std::uint32_t have = p.rows[request], pages = pagesFor(p, have);
@@ -145,53 +115,24 @@ SERVING_PAGE_RULE AppendNeed appendNeed(PagePool &p, std::uint32_t request, std:
     {
         const PageEntry tail = entryOf(p, request, pages - 1u);
         if (!tail.readable()) return need;
-        const FrameRecord &f = p.frames[tail.index()];
-        need.copies_tail = f.holders > 1u || f.readers; // Another holder or a reader keeps the original.
-        need.frames += need.copies_tail;
+        need.shared = p.frames[tail.index()].holders > 1u;
     }
-    need.fits = need.frames <= p.free_count;
+    need.fits = !need.shared && need.frames <= p.free_count;
     return need;
 }
 
 /** @brief Grant all frames of an append or none. The rows become visible with commitAppend(). */
-SERVING_PAGE_RULE bool grantAppend(PagePool &p, std::uint32_t request, std::uint32_t rows, PageCopy &copy)
+SERVING_PAGE_RULE bool grantAppend(PagePool &p, std::uint32_t request, std::uint32_t rows)
 {
-    copy = {0u, 0u, 0u};
     const AppendNeed need = appendNeed(p, request, rows);
+    p.refused += need.shared;
     if (!need.fits) return false;
-    const std::uint32_t have = p.rows[request], pages = pagesFor(p, have);
-    if (need.copies_tail)
-    {
-        PageEntry &tail = entryOf(p, request, pages - 1u);
-        copy = {tail.index(), assignFrame(p), have % p.page_rows};
-        tail = PageEntry::make(PagePlace::Resident, copy.to);
-        // The source keeps its holder until the copy has run: commitAppend() drops it.
-    }
-    for (std::uint32_t page = pages; page < pagesFor(p, have + rows); ++page)
+    const std::uint32_t have = p.rows[request];
+    for (std::uint32_t page = pagesFor(p, have); page < pagesFor(p, have + rows); ++page)
         entryOf(p, request, page) = PageEntry::make(PagePlace::Resident, assignFrame(p));
     return true;
 }
-SERVING_PAGE_RULE void commitAppend(PagePool &p, std::uint32_t request, std::uint32_t rows, const PageCopy &copy)
-{
-    if (copy.rows) dropHolder(p, copy.from);
-    p.rows[request] += rows;
-}
-
-/** @brief Let an empty request start with the first @p rows rows of another history. Copies nothing. */
-SERVING_PAGE_RULE bool attachPrefix(PagePool &p, std::uint32_t request, const PageEntry *pages, std::uint32_t rows)
-{
-    const std::uint32_t count = pagesFor(p, rows);
-    if (p.rows[request] || count > p.pages_per_request) { ++p.refused; return false; }
-    for (std::uint32_t page = 0; page < count; ++page)
-        if (!pages[page].readable()) { ++p.refused; return false; }
-    for (std::uint32_t page = 0; page < count; ++page)
-    {
-        entryOf(p, request, page) = pages[page];
-        addHolder(p, pages[page].index());
-    }
-    p.rows[request] = rows;
-    return true;
-}
+SERVING_PAGE_RULE void commitAppend(PagePool &p, std::uint32_t request, std::uint32_t rows) { p.rows[request] += rows; }
 
 /** @brief Forget the rows after @p rows, for rejected drafts and at the end of a request. */
 SERVING_PAGE_RULE void truncate(PagePool &p, std::uint32_t request, std::uint32_t rows)

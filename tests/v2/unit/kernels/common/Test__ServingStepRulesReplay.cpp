@@ -15,6 +15,7 @@
 #include <numeric>
 #include <optional>
 #include <random>
+#include <tuple>
 #include <vector>
 
 namespace
@@ -35,7 +36,7 @@ public:
     std::vector<std::uint32_t> pieces; ///< Of the prompt chunk of the last step.
     ToySession(std::uint32_t seats, std::uint32_t frames, unsigned seed = 1)
         : seats_(seats), tokens_(seats * tokenStride(kContext)), records_(frames), free_(frames), rows_(seats),
-          table_(seats * kContext / kPageRows), bytes_(frames * kPageRows, -1)
+          table_(seats * kContext / kPageRows), bytes_(frames * kPageRows, -1), predictor_(frames * kPageRows)
     {
         std::iota(free_.begin(), free_.end(), 0u);
         std::shuffle(free_.begin(), free_.end(), std::mt19937(seed));
@@ -45,6 +46,9 @@ public:
     }
     State state{};
     bool recurrent = false; ///< The model has state besides its pages.
+    std::uint32_t wrong_drafts = 3; ///< One of so many drafts is wrong.
+    long drafted = 0, accepted = 0, rejected = 0, predictor_rows = 0;
+    std::uint32_t most_rows = 0; ///< Rows of the largest body for several requests.
     std::optional<std::uint32_t> start(std::uint64_t id, const Request &r, std::uint32_t permitted)
     {
         for (std::uint32_t seat = 0; seat < state.seat_count; ++seat)
@@ -57,6 +61,7 @@ public:
             request.prompt_tokens = r.prompt.size();
             request.max_output = r.max_output;
             request.permitted = permitted;
+            request.drafts = state.most_drafts;
             request.stop_count = r.stop.size();
             std::copy(r.stop.begin(), r.stop.end(), request.stop);
             EXPECT_TRUE(admit(state, seat, request));
@@ -74,16 +79,41 @@ public:
         {
             const bool opens = !window.in_step;
             next(state, window);
-            if (opens)
-                for (std::uint32_t i = 0; i < window.step.copies; ++i)
-                    for (std::uint32_t r = 0; r < window.step.copy[i].rows; ++r) row(window.step.copy[i].to, r) = row(window.step.copy[i].from, r);
             if (!window.rows) break;
-            if (opens && window.step.restore) recurrent_[window.step.prompt.seat] = saved_.at(window.step.restore - 1);
+            if (opens && window.step.restore) std::tie(recurrent_[window.step.prompt.seat], pending_[window.step.prompt.seat]) = saved_.at(window.step.restore - 1);
             worked = true;
             EXPECT_LT(window.body, caseCount(state));
+            if (window.following)
+            {
+                follow();
+                after(state, window, nullptr);
+                save();
+                if (!window.in_step) checkPredictor();
+                continue;
+            }
             std::vector<std::int32_t> sampled;
-            if (window.decoding)
-                for (std::uint32_t i = 0; i < window.rows; ++i) sampled.push_back(forward({window.seat[i], window.position[i], 1}));
+            // The model leaves its recurrent state as it was when it computes drafts. A state for every row waits for the choice.
+            std::vector<std::uint32_t> states(window.rows);
+            const bool drafting = window.drafting, decoding = window.decoding;
+            if (decoding || (!drafting && !window.step.loads)) hideRows();
+            if (drafting)
+                for (std::uint32_t i = 0; i < window.rows; ++i) sampled.push_back(draft(window.seat[i], window.position[i]));
+            else if (decoding)
+            {
+                EXPECT_EQ(window.rows, window.requests * window.width);
+                most_rows = std::max(most_rows, window.rows);
+                for (std::uint32_t request = 0; request < window.requests; ++request)
+                {
+                    const std::uint32_t seat = window.owner[request], live = recurrent_[seat];
+                    for (std::uint32_t row = request * window.width; row < (request + 1) * window.width; ++row)
+                    {
+                        EXPECT_EQ(window.seat[row], seat);
+                        sampled.push_back(forward({seat, window.position[row], 1}));
+                        states[row] = recurrent_[seat];
+                    }
+                    recurrent_[seat] = live;
+                }
+            }
             else if (window.step.loads)
             {
                 EXPECT_EQ(window.body, caseCount(state) - 1u);
@@ -95,7 +125,21 @@ public:
                 sampled.push_back(forward({window.seat[0], window.position[0], window.rows}));
             }
             after(state, window, sampled.data());
-            if (!window.in_step && window.step.save) saved_[window.step.save - 1] = recurrent_[window.step.prompt.seat];
+            EXPECT_EQ(window.settled != 0, drafting || decoding || !window.step.loads);
+            EXPECT_EQ(window.settles_drafts != 0, drafting);
+            if (window.settled) { EXPECT_EQ(window.settles_states != 0, decoding && window.settle_width > 1); }
+            if (!drafting)
+                for (std::uint32_t i = 0; i < window.settled; ++i) pending_[window.settle_seat[i]] = hidden_[window.settle_row[i]];
+            if (decoding)
+                for (std::uint32_t i = 0; i < window.settled; ++i)
+                {
+                    recurrent_[window.settle_seat[i]] = states[window.settle_row[i]];
+                    const std::uint32_t kept = window.settle_row[i] % window.settle_width;
+                    drafted += window.settle_width - 1;
+                    accepted += kept;
+                    rejected += window.settle_width - 1 - kept;
+                }
+            save();
         }
         step = window.step;
         return worked;
@@ -120,8 +164,17 @@ public:
     }
 
 private:
+    void save()
+    {
+        const std::uint32_t seat = window.step.prompt.seat;
+        if (!window.in_step && window.step.save) saved_[window.step.save - 1] = {recurrent_[seat], pending_[seat]};
+    }
     std::int32_t load(Chunk c)
     {
+        // The rows come with those of the predictor, and the state with the hidden row.
+        for (std::uint32_t p = c.position; p < c.position + c.rows; ++p)
+            predictor_[entryOf(state.pages, c.seat, p / kPageRows).index() * kPageRows + p % kPageRows] = pairOf(p ? hiddenOf(c.seat, p - 1) : 0, tokenAt(state, c.seat, p));
+        pending_[c.seat] = hiddenOf(c.seat, c.position + c.rows - 1);
         EXPECT_EQ(c.seat, staged.seat);
         EXPECT_EQ(c.position, staged.from);
         EXPECT_EQ(c.rows, staged.rows.size());
@@ -131,6 +184,58 @@ private:
         return staged.output;
     }
     std::int32_t &row(std::uint32_t frame, std::uint32_t r) { return bytes_[frame * kPageRows + r]; }
+    // The hidden row of a position stands for all tokens up to there. A KV row of the predictor has the hidden row before it and its own token.
+    std::uint32_t hiddenOf(std::uint32_t seat, std::uint32_t position)
+    {
+        std::uint32_t hash = 3;
+        for (std::uint32_t p = 0; p <= position; ++p) hash = hash * 37 + static_cast<std::uint32_t>(tokenAt(state, seat, p));
+        return hash;
+    }
+    static std::uint32_t pairOf(std::uint32_t hidden, std::int32_t token) { return hidden * 41 + static_cast<std::uint32_t>(token); }
+    /** @brief What the model gives besides its outputs: its hidden rows. The pairs for the predictor are made at once, because the pending row of a seat changes next. */
+    void hideRows()
+    {
+        hidden_.clear();
+        pairs_.clear();
+        const bool piece = !window.decoding;
+        for (std::uint32_t r = 0; r < window.rows; ++r)
+        {
+            const std::uint32_t seat = window.seat[piece ? 0 : r], position = piece ? window.position[0] + r : window.position[r];
+            if (!position) pending_[seat] = 0;
+            pairs_.push_back(pairOf(r % window.width ? hidden_.back() : pending_[seat], tokenAt(state, seat, position)));
+            hidden_.push_back(hiddenOf(seat, position));
+        }
+    }
+    void follow()
+    {
+        EXPECT_EQ(pairs_.size(), window.rows);
+        predictor_rows += window.rows;
+        const bool piece = !window.decoding;
+        for (std::uint32_t r = 0; r < window.rows; ++r)
+        {
+            const std::uint32_t seat = window.seat[piece ? 0 : r], position = piece ? window.position[0] + r : window.position[r];
+            predictor_[entryOf(state.pages, seat, position / kPageRows).index() * kPageRows + position % kPageRows] = pairs_[r];
+        }
+    }
+    /** @brief After a step the predictor has a right KV row for every row of a request. */
+    void checkPredictor()
+    {
+        for (std::uint32_t seat = 0; seat < state.seat_count; ++seat)
+            for (std::uint32_t p = 0; p < state.pages.rows[seat]; ++p)
+                ASSERT_EQ(predictor_[entryOf(state.pages, seat, p / kPageRows).index() * kPageRows + p % kPageRows],
+                    pairOf(p ? hiddenOf(seat, p - 1) : 0, tokenAt(state, seat, p))) << "seat " << seat << " row " << p;
+    }
+    /** @brief The predictor: often the token that the model will draw, sometimes another one. */
+    std::int32_t draft(std::uint32_t seat, std::uint32_t position)
+    {
+        std::uint32_t state_of = recurrent_[seat], hash = 17;
+        const std::uint32_t known = state.pages.rows[seat];
+        for (std::uint32_t p = known; p <= position; ++p) state_of = state_of * 33 + static_cast<std::uint32_t>(tokenAt(state, seat, p));
+        if (recurrent) hash = state_of;
+        for (std::uint32_t p = 0; p <= position; ++p)
+            hash = hash * 31 + static_cast<std::uint32_t>(p < known ? row(entryOf(state.pages, seat, p / kPageRows).index(), p % kPageRows) : tokenAt(state, seat, p));
+        return static_cast<std::int32_t>((hash % 97 + (hash / 97 % wrong_drafts == 0)) % 97);
+    }
     std::int32_t forward(Chunk c)
     {
         for (std::uint32_t p = c.position; p < c.position + c.rows; ++p)
@@ -150,8 +255,11 @@ private:
     std::vector<std::uint32_t> free_, rows_;
     std::vector<PageEntry> table_;
     std::vector<std::int32_t> bytes_;
+    std::vector<std::uint32_t> predictor_, hidden_, pairs_;
+    std::map<std::uint32_t, std::uint32_t> pending_; ///< By seat: the hidden row of its last token but one.
     std::uint32_t order_ = 0;
-    std::map<std::uint32_t, std::uint32_t> recurrent_, saved_; ///< By seat, and by checkpoint slot.
+    std::map<std::uint32_t, std::uint32_t> recurrent_; ///< By seat.
+    std::map<std::uint32_t, std::pair<std::uint32_t, std::uint32_t>> saved_; ///< By checkpoint slot: that and the hidden row.
 };
 
 Result alone(const Request &request, bool recurrent = false)
@@ -176,9 +284,15 @@ std::vector<Request> randomRequests(std::mt19937 &random, int count)
     return all;
 }
 
-TEST(Test__ServingStepRulesReplay, EveryRequestGivesTheTokensItGivesAlone)
+/**
+ * With drafts the same requests give the same tokens in fewer steps, however many drafts are wrong, and also when
+ * pages, permissions or the end of a request leave no room for them.
+ */
+class ServingStepRulesDrafts : public testing::TestWithParam<std::uint32_t> {};
+INSTANTIATE_TEST_SUITE_P(Drafts, ServingStepRulesDrafts, testing::Range(0u, kMaxDrafts + 1u));
+TEST_P(ServingStepRulesDrafts, EveryRequestGivesTheTokensItGivesAlone)
 {
-    long together = 0, held = 0, stops = 0, lengths = 0;
+    long together = 0, held = 0, stops = 0, lengths = 0, drafted = 0, accepted = 0, rejected = 0, followed = 0;
     for (unsigned seed = 1; seed <= 60; ++seed)
     {
         SCOPED_TRACE("seed " + std::to_string(seed));
@@ -186,6 +300,9 @@ TEST(Test__ServingStepRulesReplay, EveryRequestGivesTheTokensItGivesAlone)
         const auto requests = randomRequests(random, 12);
         // Room for the longest request, and little more: some steps must wait for pages.
         ToySession session(4, kContext / kPageRows + 14, seed);
+        session.state.most_drafts = GetParam();
+        session.recurrent = seed % 2;
+        session.wrong_drafts = 1 + seed % 5; // With one, no draft is right.
         std::map<std::uint32_t, std::size_t> running;
         std::size_t next = 0, finished = 0;
         for (int steps = 0; finished < requests.size(); ++steps)
@@ -203,8 +320,8 @@ TEST(Test__ServingStepRulesReplay, EveryRequestGivesTheTokensItGivesAlone)
                 const auto [seat, index] = *it;
                 if (session.state.seats[seat].phase != Phase::Finished) { ++it; continue; }
                 const Result got = session.result(seat);
-                ASSERT_EQ(got.output, alone(requests[index]).output) << "request " << index;
-                ASSERT_EQ(got.finish, alone(requests[index]).finish) << "request " << index;
+                ASSERT_EQ(got.output, alone(requests[index], seed % 2).output) << "request " << index;
+                ASSERT_EQ(got.finish, alone(requests[index], seed % 2).finish) << "request " << index;
                 (got.finish == Finish::Stop ? stops : lengths)++;
                 ASSERT_TRUE(release(session.state, seat, index + 1));
                 it = running.erase(it);
@@ -212,7 +329,17 @@ TEST(Test__ServingStepRulesReplay, EveryRequestGivesTheTokensItGivesAlone)
             }
         }
         ASSERT_EQ(session.state.pages.free_count, session.state.pages.frame_count) << "a page is lost";
+        ASSERT_LE(session.most_rows, std::min(4 * (GetParam() + 1), kMaxBodyRows));
+        drafted += session.drafted;
+        accepted += session.accepted;
+        rejected += session.rejected;
+        followed += session.predictor_rows;
     }
+    EXPECT_EQ(drafted, accepted + rejected);
+    EXPECT_EQ(drafted > 1000, GetParam() > 0);
+    EXPECT_EQ(accepted > 500, GetParam() > 0);
+    EXPECT_EQ(rejected > 500, GetParam() > 0);
+    EXPECT_EQ(followed > 1000, GetParam() > 0);
     EXPECT_GT(together, 100);
     EXPECT_GT(held, 100) << "no step had to wait for pages";
     EXPECT_GT(stops, 50);
@@ -316,12 +443,25 @@ TEST(Test__ServingStepRulesReplay, EveryShapeHasItsOwnBody)
 {
     std::map<std::uint32_t, std::uint32_t> rows_of;
     constexpr std::uint32_t kSeats = 6, kMost = 512;
-    for (std::uint32_t rows = 1; rows <= kSeats; ++rows) EXPECT_TRUE(rows_of.emplace(decodeBody(rows), rows).second);
+    State s{};
+    s.seat_count = kSeats;
+    s.most_chunk_rows = kMost;
+    for (std::uint32_t rows = 1; rows <= kSeats; ++rows) EXPECT_TRUE(rows_of.emplace(decodeBody(s, rows, 0), rows).second);
     for (std::uint32_t rows = 2; rows <= kMost; rows *= 2) EXPECT_TRUE(rows_of.emplace(pieceBody(kSeats, rows), rows).second);
-    EXPECT_EQ(pieceBody(kSeats, 1), decodeBody(1)) << "one row of one request is the same work";
-    EXPECT_EQ(rows_of.size(), bodyCount(kSeats, kMost));
-    EXPECT_EQ(rows_of.rbegin()->first + 1, bodyCount(kSeats, kMost)) << "no gap";
-    EXPECT_EQ(bodyCount(kSeats, kMost), 15u);
+    EXPECT_EQ(pieceBody(kSeats, 1), decodeBody(s, 1, 0)) << "one row of one request is the same work";
+    EXPECT_EQ(rows_of.size(), bodyCount(kSeats, kMost, 0));
+    EXPECT_EQ(rows_of.rbegin()->first + 1, bodyCount(kSeats, kMost, 0)) << "no gap";
+    EXPECT_EQ(bodyCount(kSeats, kMost, 0), 15u);
+    // Drafts put their bodies behind those.
+    s.most_drafts = 2;
+    for (std::uint32_t drafts = 1; drafts <= s.most_drafts; ++drafts)
+        for (std::uint32_t requests = 1; requests <= mostRequests(kSeats, drafts + 1); ++requests) EXPECT_TRUE(rows_of.emplace(decodeBody(s, requests, drafts), 0).second);
+    const auto model = rows_of;
+    for (std::uint32_t requests = 1; requests <= kSeats; ++requests) EXPECT_TRUE(rows_of.emplace(draftBody(s, requests), 0).second);
+    for (const auto &[body, rows] : model) EXPECT_TRUE(rows_of.emplace(followingBody(s, body), 0).second) << "the KV of the predictor behind body " << body;
+    EXPECT_EQ(rows_of.size(), bodyCount(kSeats, kMost, 2));
+    EXPECT_EQ(rows_of.rbegin()->first + 1, bodyCount(kSeats, kMost, 2)) << "no gap";
+    EXPECT_EQ(caseCount(s), 58u); // 16 rows are at most five requests with two drafts.
 }
 
 TEST(Test__ServingStepRulesReplay, LongWindowsGiveTheSameAsShortOnes)
@@ -365,6 +505,26 @@ TEST(Test__ServingStepRulesReplay, AFullContextEndsWithItsLength)
 }
 
 /** @brief A session whose requests can start with pages of others. */
+/** @test More requests than one body can have run in several turns of the same step. */
+TEST(Test__ServingStepRulesReplay, ManyRequestsShareAStepInSeveralTurns)
+{
+    std::mt19937 random(5);
+    auto requests = randomRequests(random, 40);
+    for (auto &r : requests) { r.prompt.resize(1 + r.prompt.size() % 12); r.max_output = 100; r.stop.clear(); } // All decode at the same time.
+    for (const std::uint32_t drafts : {0u, 2u})
+    {
+        ToySession session(40, 400);
+        session.state.most_drafts = drafts;
+        session.recurrent = true;
+        for (std::size_t i = 0; i < requests.size(); ++i) ASSERT_TRUE(session.start(i + 1, requests[i], ~0u));
+        std::uint32_t most = 0;
+        while (session.run()) most = std::max(most, session.step.decode_rows);
+        EXPECT_GT(most, kMaxBodyRows) << "one step was meant to be too large for a body";
+        EXPECT_LE(session.most_rows, kMaxBodyRows);
+        for (std::uint32_t seat = 0; seat < 40; ++seat) EXPECT_EQ(session.result(seat), alone(requests[seat], true)) << "request " << seat;
+    }
+}
+
 class ReusingSession : public ToySession
 {
 public:
@@ -373,6 +533,8 @@ public:
         : ToySession(seats, frames, 7), kept_(frames), known_(frames * kPageRows), buckets_(16), slots_(slots), keys_(seats * kContext / kPageRows)
     {
         recurrent = slots != 0;
+        // A hidden row belongs to a saved state like recurrent state, so a model with a predictor can reuse prefixes only with slots.
+        state.most_drafts = slots ? 2u : 0u;
         state.prefixes = {kept_.data(), known_.data(), buckets_.data(), 16u, 0u, 0u, slots_.data(), slots, recurrent};
         state.page_keys = keys_.data();
     }
@@ -650,6 +812,7 @@ TEST(Test__ServingStepRulesReplay, SuspendedRequestsGiveTheTokensTheyGiveAlone)
         EXPECT_GT(id, 300u);
         if (c.room) { EXPECT_GT(suspensions, 60u); EXPECT_GT(more, 2u) << "a request that is away gives up more"; EXPECT_GT(cancelled, 2u); }
         else { EXPECT_EQ(suspensions, 0u); }
+        EXPECT_EQ(session.accepted > 300, c.slots != 0);
     }
 }
 

@@ -149,7 +149,10 @@ TEST(Test__GPUServingPages, TheRouteSaysWhatIsMissing)
     const auto refused = [&](auto change, const std::string &why) { auto f = good; change(f); EXPECT_NE(gpuServingRefusal(f).find(why), std::string::npos) << gpuServingRefusal(f); };
     refused([](auto &f) { f.serving = false; }, "drives the runner");
     refused([](auto &f) { f.single_cuda = false; }, "one CUDA device");
-    refused([](auto &f) { f.mtp = true; }, "--mtp");
+    refused([](auto &f) { f.mtp = true; f.architecture = "qwen3"; }, "--mtp");
+    auto drafts = good;
+    drafts.mtp = true;
+    EXPECT_EQ(gpuServingRefusal(drafts), "") << "this predictor has serving bodies";
     refused([](auto &f) { f.architecture = "deepseek4"; }, "no serving bodies");
 }
 } // namespace

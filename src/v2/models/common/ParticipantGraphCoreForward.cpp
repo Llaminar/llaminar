@@ -4,6 +4,7 @@
  */
 
 #include "ParticipantGraphCore.h"
+#include "kernels/common/PagedBodyRecorder.h"
 #include "kernels/common/SeatStateScope.h"
 #include "../../collective/ILocalPPContext.h"
 #ifdef HAVE_ROCM
@@ -892,9 +893,9 @@ namespace llaminar2
             ~ServingGroupDecodeScope() { active = previous; }
         } serving_group_scope(
             config_.serving_group_decode,
-            (input.pooled_kv_group && input.pooled_kv_group->size() > 1) || (input.paged_body && input.batch_size > 1));
+            (input.pooled_kv_group && input.pooled_kv_group->size() > 1) || (input.paged_body && (input.batch_size > 1 || input.paged_body->binding().width > 1)));
         ServingGroupDecodeScope serving_piece_scope(config_.serving_prompt_piece,
-            input.paged_body && input.batch_size == 1 && input.seq_len > 1 && input.seq_len <= kServingDecodeRows);
+            input.paged_body && input.paged_body->binding().width == 1 && input.batch_size == 1 && input.seq_len > 1 && input.seq_len <= kServingDecodeRows);
 
         ForwardInput forward_input = input;
         ForwardOutput forward_output;

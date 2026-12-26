@@ -2999,6 +2999,7 @@ namespace llaminar2
 
     bool DeviceGraphOrchestrator::materializeMTPTerminalHiddenPublicationGraphs()
     {
+        if (gpu_serving_) return true; // The window hands the hidden rows to the predictor itself.
         if (!graph_builder_ || !retainsMTPGraphCapacity(graph_builder_->config().mtp) ||
             !state_.device_id.is_gpu())
         {

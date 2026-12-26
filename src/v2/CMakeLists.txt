@@ -459,6 +459,7 @@ if(HAVE_CUDA)
         kernels/cuda/paged/CUDAPagedAttention.cu       # Append and attention over the serving page pool, every KV codec
         kernels/cuda/serving/CUDAServingWindow.cu      # Control kernels of a captured serving window
         kernels/cuda/serving/CUDAServingSampler.cu     # Sampler with the settings of each request
+        kernels/cuda/serving/CUDAServingDrafts.cu      # Hidden rows for the predictor, and the state behind the drafts that count
         # Flash Attention 2 and Flash Decoding are physically sharded by family
         # and native KV type: seven complete, deterministic modules.
         kernels/cuda/attention/CUDAFlashAttentionShard0.cu

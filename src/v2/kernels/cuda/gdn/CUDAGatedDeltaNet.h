@@ -148,6 +148,7 @@ namespace llaminar2
          * Rebinding would let a captured kernel silently change addresses, so
          * even an otherwise valid second binding is rejected.
          */
+        bool bindDraftTrace(float *trace) override { draft_trace_ = trace; return trace != nullptr; }
         bool bindDeviceState(const GDNDeviceStateBinding &binding) override
         {
             if (device_state_bound_ || !binding.valid() ||
@@ -1024,7 +1025,8 @@ namespace llaminar2
             int requests, int rows_per_request, int n_k_heads, int n_heads, int d_k, int d_v,
             int global_v_head_offset, bool use_qk_l2norm) override
         {
-            if (!SeatStateScope::seats() || !stream_ || requests <= 0 || rows_per_request <= 0 || verifier_state_capture_)
+            if (!SeatStateScope::seats() || !stream_ || requests <= 0 || rows_per_request <= 0 || verifier_state_capture_ ||
+                (SeatStateScope::drafts() && !draft_trace_))
             {
                 LOG_ERROR("[CUDAGatedDeltaNet] a step by seat needs its seat list, a stream and no verifier");
                 return false;
@@ -1039,7 +1041,7 @@ namespace llaminar2
                 .global_value_offset = global_v_head_offset, .use_qk_l2norm = use_qk_l2norm,
                 .merged = merged_qkv, .alpha = alpha, .beta_raw = beta_raw, .A_log = A_log, .dt_bias = dt_bias, .output = output,
                 .initial_state = request_state_bank_, .updated_state = request_state_bank_,
-                .recurrence_layout = recurrence_layout_}, stream_);
+                .recurrence_layout = recurrence_layout_, .trace = SeatStateScope::drafts() ? draft_trace_ : nullptr}, stream_);
         }
 
         /** @return Whether a chunk takes the route that splits, prepares and runs in two kernels. */
@@ -1165,6 +1167,7 @@ namespace llaminar2
         float *secondary_gpu_state_ = nullptr;
         int secondary_state_size_ = 0;
         float *request_state_bank_ = nullptr;
+        float *draft_trace_ = nullptr; ///< What each row does to the state while it is open which rows count.
         size_t request_state_bank_floats_ = 0;
         int request_state_bank_capacity_ = 0;
         size_t deinterleave_scratch_size_ = 0;

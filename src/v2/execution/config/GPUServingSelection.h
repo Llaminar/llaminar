@@ -10,8 +10,10 @@
 
 #include "execution/config/PackedCPUServingSelection.h"
 #include "execution/config/RuntimeConfig.h"
+#include "kernels/common/ServingStepRules.h"
 #include "models/ModelCapabilities.h"
 
+#include <algorithm>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -33,7 +35,8 @@ inline std::string gpuServingRefusal(const GPUServingFacts &facts)
     if (!facts.single_cuda) return "the paged pool on a GPU needs one CUDA device that holds the whole model";
     if (!modelCapabilitiesOf(facts.architecture).paged_gpu_kv)
         return "the " + std::string(facts.architecture) + " graph has no serving bodies for a GPU yet";
-    if (facts.mtp) return "speculative decoding (--mtp) has no serving bodies on a GPU yet";
+    if (facts.mtp && !modelCapabilitiesOf(facts.architecture).paged_gpu_predictor)
+        return "the predictor of the " + std::string(facts.architecture) + " graph has no serving bodies on a GPU yet (--mtp)";
     return {};
 }
 
@@ -44,6 +47,9 @@ inline std::string gpuServingRefusal(const GPUServingFacts &facts)
  * launches and reads.
  */
 inline constexpr int kGPUServingWindowSteps = 8;
+
+/** @return Drafts of a request in one step: as many as the server may use, but not more than a window can hold. */
+inline int gpuServingDrafts(int capacity) { return std::clamp(capacity, 0, static_cast<int>(serving_step::kMaxDrafts)); }
 
 /** Recurrent states that a GPU keeps at most. Saving one looks at all of them to find the one used longest ago. */
 inline constexpr std::size_t kMostGPUServingCheckpoints = 64;
@@ -57,6 +63,7 @@ struct GPUServingRequest
     int seats = 0;                    ///< Requests that run together.
     ServingGeometry geometry{};       ///< Page and prompt chunk.
     int window_steps = 0;             ///< Steps of one launch.
+    int drafts = 0;                   ///< Tokens that a request drafts at most in one step; zero without a predictor.
     std::optional<PagedKVTierLimits> lower_tier{}; ///< RAM, and maybe disk, below the GPU. Absent: pages exist on the GPU only.
     bool records_logits = false;      ///< Diagnostic: requests may ask for the logits behind their outputs.
 };

@@ -3105,6 +3105,7 @@ namespace llaminar2
             LOG_ERROR("[DGO] MTP workspace-family manifest requires an empty dedicated owner");
             return false;
         }
+        if (gpu_serving_) return declareServingPredictorBodies(owned_mtp_graphs);
         if (!graph_builder_ ||
             !retainsMTPGraphCapacity(graph_builder_->config().mtp))
             return true;
@@ -3672,14 +3673,17 @@ namespace llaminar2
         // A serving session declares exactly the bodies that its window captures. Their recorders are never used, but the
         // graphs below name them, so they go last.
         std::vector<std::unique_ptr<IPagedBodyRecorder>> declared_bodies;
-        const auto declared_body = [&](int rows, bool piece) {
-            declared_bodies.push_back(declarePagedBody(gpu_serving_->pages.layers, rows, piece));
+        const auto declared_body = [&](int rows, bool piece, int width = 1) {
+            auto layers = gpu_serving_->pages.layers;
+            if (gpu_serving_->most_drafts) layers.pop_back(); // The predictor has the last one.
+            declared_bodies.push_back(declarePagedBody(std::move(layers), rows, piece, width));
             std::string error;
             ModelBuffers buffers = state_.toModelBuffers();
-            buffers.logits = servingBodyLogits(rows, piece, static_cast<int>(gpu_serving_->seats), error);
+            const int most_rows = static_cast<int>(gpu_serving_->mostRows());
+            buffers.logits = servingBodyLogits(rows, piece, most_rows, error);
             if (!buffers.logits) throw std::runtime_error(error);
             setBuffers(buffers);
-            return servingBodyInput({.rows = rows, .seats = static_cast<int>(gpu_serving_->seats), .piece = piece,
+            return servingBodyInput({.rows = rows, .width = piece ? rows : width, .seats = static_cast<int>(gpu_serving_->seats), .most_rows = most_rows, .piece = piece,
                 .tokens = static_cast<const std::int32_t *>(request_token_ids_dev_), .positions = static_cast<const std::int32_t *>(request_position_ids_dev_),
                 .pages = declared_bodies.back().get(), .stream = publication_stream}, ForwardGraphSubmissionIntent::WorkspaceDeclaration);
         };
@@ -3818,9 +3822,13 @@ namespace llaminar2
         }
         if (gpu_serving_)
         {
-            for (int rows = 2; rows <= static_cast<int>(gpu_serving_->seats); ++rows)
+            for (int rows = 2; rows <= static_cast<int>(serving_step::mostRequests(gpu_serving_->seats, 1u)); ++rows)
                 if (!append_forward_participant(declared_body(rows, false), WorkspaceGraphParticipantRole::Decode, "forward_workspace_family_serving_requests"))
                     return false;
+            for (int width = 2; width <= static_cast<int>(gpu_serving_->most_drafts) + 1; ++width)
+                for (int requests = 1; requests <= static_cast<int>(serving_step::mostRequests(gpu_serving_->seats, static_cast<std::uint32_t>(width))); ++requests)
+                    if (!append_forward_participant(declared_body(requests * width, false, width), WorkspaceGraphParticipantRole::Decode, "forward_workspace_family_serving_drafts"))
+                        return false;
             for (int rows = 2; rows <= static_cast<int>(gpu_serving_->most_chunk_rows); rows *= 2)
                 if (!append_forward_participant(declared_body(rows, true), WorkspaceGraphParticipantRole::Prefill, "forward_workspace_family_serving_piece"))
                     return false;
@@ -3984,7 +3992,7 @@ namespace llaminar2
         std::vector<int> grouped_verifier_request_lengths;
         // The widest one first: a later one leaves its rows in place. One seat stays bound.
         std::vector<std::size_t> verifier_widths;
-        if (retainsMTPGraphCapacity(graph_builder_->config().mtp) && mtp_max_verifier_rows_ > 1)
+        if (!gpu_serving_ && retainsMTPGraphCapacity(graph_builder_->config().mtp) && mtp_max_verifier_rows_ > 1)
         {
             if (declared_seats.size() > 1) verifier_widths.push_back(declared_seats.size());
             verifier_widths.push_back(1);
@@ -4088,7 +4096,7 @@ namespace llaminar2
         std::vector<int> mtp_condition_tokens;
         std::vector<int> mtp_condition_positions;
         std::vector<int> mtp_condition_sequence_lengths;
-        if (state_.device_id.is_gpu() &&
+        if (state_.device_id.is_gpu() && !gpu_serving_ &&
             retainsMTPGraphCapacity(graph_builder_->config().mtp))
         {
             /*

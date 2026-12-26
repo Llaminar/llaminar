@@ -45,6 +45,7 @@ public:
     std::uint64_t arithmeticIdentity() const override;
     bool reusesPrefixes() const override;
     int pageTokens() const override;
+    int mostDrafts() const override;
     std::string refuses(const ServingBatchRequest &request) const override;
     bool prepareSeat(int seat, const ServingBatchRequest &request, std::string &error) override;
     bool writeTokens(int seat, std::uint32_t first, std::span<const std::int32_t> tokens, std::string &error) override;

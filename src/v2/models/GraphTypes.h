@@ -1356,6 +1356,8 @@ namespace llaminar2
          * request. Excludes @p kv_cache.
          */
         PooledKVBlockForward *pooled_kv = nullptr;
+        /** @brief The pages of a GPU serving session, instead of a cache. */
+        IPagedBodyRecorder *paged_body = nullptr;
         /** @brief The seats of several requests, one row each, instead of @p pooled_kv. */
         const std::vector<PooledKVBlockForward *> *pooled_kv_group = nullptr;
         /**

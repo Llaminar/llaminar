@@ -567,6 +567,7 @@ namespace llaminar2
         if(input.graph_submission_intent!=ForwardGraphSubmissionIntent::WorkspaceDeclaration &&
             !executableForwardSubmissionIntent(input.graph_submission_intent))
             throw std::invalid_argument("DGO has an unknown forward graph construction intent");
+        if (input.serving_predictor != ForwardInput::ServingPredictor::None) return buildServingPredictorGraph(input);
         ForwardInput build_input = input;
         // P2 pooled decode: the runner attached a pooled binding (or a
         // GROUPED binding set); every forward graph built while attached
@@ -2646,7 +2647,7 @@ namespace llaminar2
                 ? static_cast<int>(std::ranges::count(config.layer_types, "full_attention")) : n_layers;
             const auto &heads = gpu_serving_->pages.layers.front().heads;
             if (!device.is_cuda() || batch_size != 1 || pp_stage_config_ || config.prefix_cache.enabled || !physical_memory_authority_ ||
-                gpu_serving_->pages.layers.size() != static_cast<std::size_t>(attention_layers) || gpu_serving_->context != static_cast<std::uint32_t>(max_seq_len) ||
+                gpu_serving_->pages.layers.size() != static_cast<std::size_t>(attention_layers) + (gpu_serving_->most_drafts ? 1u : 0u) || gpu_serving_->context != static_cast<std::uint32_t>(max_seq_len) ||
                 heads.queries != config.n_heads || heads.keys != config.n_kv_heads || heads.width != config.head_dim)
                 throw std::invalid_argument("The graph of a serving session on a GPU differs from its admitted geometry: " +
                     std::to_string(attention_layers) + " attention layers of " + std::to_string(config.n_heads) + "/" + std::to_string(config.n_kv_heads) + " x " +
@@ -2654,7 +2655,8 @@ namespace llaminar2
                     std::to_string(heads.queries) + "/" + std::to_string(heads.keys) + " x " + std::to_string(heads.width));
             if (config.hasRecurrentLayers())
                 gpu_serving_recurrent_bank_ = std::make_unique<GPUServingRecurrentStateBank>(participantHybridKVCacheConfig(config, device, 0, n_layers),
-                    static_cast<int>(gpu_serving_->seats), device, explicitGPUStreamForOperation("serving_recurrent_state"), physical_memory_authority_);
+                    static_cast<int>(gpu_serving_->seats), device, explicitGPUStreamForOperation("serving_recurrent_state"), physical_memory_authority_,
+                    GPUServingDraftRows{static_cast<int>(gpu_serving_->hidden_width), gpu_serving_->most_drafts ? static_cast<int>(gpu_serving_->mostRows()) : 0});
         }
         else if (!initializeKVCaches(batch_size, max_seq_len, n_layers, device, local_mpi_ctx))
         {
@@ -2675,7 +2677,7 @@ namespace llaminar2
         // Pooled MTP keeps no ring rollback sets: rejected verifier rows are
         // never published (commit of the visible prefix), and its only
         // rollback state is the serving MTP state bank on the same line.
-        if (packedCPUServingKeepsRingMTPCheckpoints(retainsMTPGraphCapacity(config.mtp),
+        if (!gpu_serving_ && packedCPUServingKeepsRingMTPCheckpoints(retainsMTPGraphCapacity(config.mtp),
                 packed_cpu_serving_kv_ != nullptr) &&
             !initializeLiveCheckpointStoragePool())
         {
@@ -2719,7 +2721,7 @@ namespace llaminar2
             // Every retained participant owns these initial arena publications,
             // including follower verifier-input banks and their ready events.
             // Predictor-only graph ownership does not remove common setup roots.
-            if (retainsMTPGraphCapacity(config.mtp) &&
+            if (retainsMTPGraphCapacity(ringMTPConfig()) &&
                 (!initializeAndPublishMTPTerminalHiddenArchiveOnStream(
                     initialization_stream,
                     "initial_inference_state") ||
