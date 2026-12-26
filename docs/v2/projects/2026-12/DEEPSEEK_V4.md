@@ -714,7 +714,7 @@ than two standard errors. How much each change contributes was not timed separat
 change: all 330 full-vocabulary rows including resets equal the previous build bit for bit, the
 kernel and verifier replays pass, and 2 CUDA + 2 CPU (static and dynamic) return the same 56 IDs each.
 
-### Decode time without the prompt restore
+### Decode metric
 
 Dec 26. Until now decode time per step was (time of the 130-ID requests − time of the two-ID requests) / 128.
 Both times include restoring the 32K prompt from RAM. The restore takes 60 to 280 ms, depends on other CPU
