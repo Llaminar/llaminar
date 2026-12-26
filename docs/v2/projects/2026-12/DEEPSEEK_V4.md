@@ -679,7 +679,9 @@ multi-row verifier replays pass, and 2 CUDA + 2 CPU (static and dynamic) return 
 
 - *Programmatic launch of the decode grids.* An isolated chain of grids saves 0.5 to 0.8 µs per
   boundary. In the server it cost 5.3% (5.142 against 4.885 ms, two services each): the grids
-  themselves became 3 to 5 µs longer. A different placement of blocks on SMs may be why; not proven.
+  themselves became 3 to 5 µs longer. The cause is open. It is not the placement of blocks on SMs: in an isolated
+  chain (Dec 26, both cards, equal and staggered block ends), every block lands where the schedule expects it. The chain also
+  shows that a cooperative grid starts only after the last block of its predecessor has left, so the grids never overlap.
 - *Requesting all kernel arguments at once.* The trace still shows 3.2 to 3.7 µs from the end of one
   grid until the next one has read its launch number. In that experimental image, 1.8 to 2.2 µs of
   it pass before the first instruction. An isolated chain needs 1.0 µs for this part, and 1.5 to
