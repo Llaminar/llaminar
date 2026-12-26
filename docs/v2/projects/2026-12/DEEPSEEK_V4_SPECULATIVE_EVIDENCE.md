@@ -124,7 +124,10 @@ The other top token of Vision-Exp is a near tie: PyTorch gives the two candidate
 **Public commands**, tiny models, `d669e5296`: `V2_Integration_CUDA_DeepSeekV4TinyPublic_*_cuda_tp2_*` holds `serve` (complete, streamed, stop string, seeded, after a
 disconnect, after a restart, with pictures), `oneshot` and a server started from `plan` to ordinary decode. All 5 pass. These drafters have no measured cost, so the depth is fixed.
 
-Open: the public commands on published weights and the mixed placement with this code.
+**Published weights**: on two cards `serve`, `oneshot` and a server started from `plan` equal ordinary decode for both methods at `d669e5296`, at automatic depth, 1 and 3. At `db49d8c8a`
+both drafters turn on without any option, one text each. On two cards with two CPU ranks, `serve` with tiny models and the `*_Text` tests with published weights pass there at fixed depth 3.
+
+Open: pictures on published weights through `serve`, a Release run of this code, and the full `ProductionTestPreflight`.
 
 ## GPU runs, December 24
 
