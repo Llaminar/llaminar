@@ -442,6 +442,7 @@ void verifyPublicSpeculation(bool vision)
             // The pair is too large beside the vision tower. It must be refused before anything is loaded, not fail later.
             EXPECT_FALSE(runner.initialize());
             EXPECT_NE(runner.lastError().find("ExpertOverlay"), std::string::npos) << runner.lastError();
+            EXPECT_NE(runner.lastError().find("--no-mtp"), std::string::npos) << runner.lastError();
             std::cout << "RealDrafterRefused " << runner.lastError() << '\n';
             return;
         }
