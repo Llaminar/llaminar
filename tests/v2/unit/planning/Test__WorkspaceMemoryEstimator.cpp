@@ -2814,6 +2814,34 @@ ModelMemoryProfile withoutQFNMainQueryMarker(ModelMemoryProfile profile)
 }
 }
 
+/** @test A server prices no draft shortlist, because its predictor computes all logits. */
+TEST(Test__WorkspaceMemoryEstimator, ServerPricesNoDraftShortlist)
+{
+    auto profile = qfnSelectedMainWorkspaceProfile();
+    profile.mtp_layer_count = 1;
+    profile.tensors.push_back({.name = "output.weight", .quant_type = "Q8_0",
+        .elements = size_t(profile.vocab_size) * size_t(profile.d_model), .K = profile.d_model, .layer_index = -1});
+    auto geometry = graphGeometry(DeviceId::cpu(), profile.d_ff, 1);
+    geometry.resident_graph_rows = 64;
+    geometry.max_context_rows = 4096;
+    geometry.last_layer = 47;
+    geometry.local_query_heads = profile.n_heads;
+    geometry.local_kv_heads = profile.n_kv_heads;
+    geometry.mtp_target_query_rows = 4;
+    geometry.mtp_dense_layout = MTPShiftedKVHeadLayout::FullModelPerParticipant;
+    geometry.mtp_terminal_logits_layout = MTPTerminalLogitsLayout::FullVocabularyPerParticipant;
+    geometry.cpu_execution = test::kSyntheticCPUExecutionGeometry;
+    const auto priced = [&](bool server) {
+        geometry.paged_serving_state = server;
+        return WorkspaceMemoryEstimator::estimate(profile, geometry);
+    };
+    const auto kept = [&](bool shortlist) {
+        return cpu::lm_head_shadow::terminalWorkspaceRequirements(profile.vocab_size, shortlist, shortlist).total_bytes_with_alignment();
+    };
+    ASSERT_GT(kept(true), kept(false));
+    EXPECT_EQ(priced(false) - priced(true), kept(true) - kept(false));
+}
+
 /** @test The actual selected main reader cannot acquire a nonexistent dense FA2 family. */
 TEST(Test__WorkspaceMemoryEstimator, QFNSelectedMainAttentionAdmission)
 {

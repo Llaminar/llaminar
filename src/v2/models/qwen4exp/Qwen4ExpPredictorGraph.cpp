@@ -479,7 +479,9 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
         std::optional<LMHeadStage::CPUShadowScreenConfig> cpu_shadow_cfg;
         const char *cpu_shadow_env = DebugEnv::envValue("LLAMINAR_CPU_MTP_LM_HEAD_SHADOW");
         const bool cpu_shadow_enabled = !cpu_shadow_env || !DebugEnv::isFalseyEnvValue(cpu_shadow_env);
-        if (device.is_cpu() && input.seq_len == 1 && !rows.tokens().countOwner() &&
+        // The shortlist holds the prompt tokens of one request for the whole participant. A server
+        // publishes none, and its depth policy and sampling laws read all logits.
+        if (device.is_cpu() && !config_.paged_serving_state && input.seq_len == 1 && !rows.tokens().countOwner() &&
             globals.headRows() >= kLMHeadShadowMinVocabShard &&
             globals.head().prepared.has_value() &&
             prepared_weight_store_ &&

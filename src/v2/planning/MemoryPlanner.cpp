@@ -2713,6 +2713,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                         cfg.mtp_enabled
                             ? cfg.mtp_target_query_rows
                             : 0,
+                    .paged_serving_state = cfg.packed_cpu_serving_request.has_value(),
                     .generation_request_capacity = cfg.generation_request_capacity,
                     .gpu_gdn_retention = gdn_retained,
                     .mtp_dense_layout = cfg.mtp_enabled && profile.flash_next_predictor

@@ -1297,8 +1297,9 @@ size_t cpuTerminalWorkspaceBytes(const ModelMemoryProfile &profile, const Worksp
     const auto shape = localWorkspaceMatrixShape(terminal, profile, geometry, schema.get(),
         geometry.mtp_terminal_logits_layout == MTPTerminalLogitsLayout::FullVocabularyPerParticipant);
     if (!shape.valid()) throw std::runtime_error("CPU output admission requires complete projection geometry");
-    // Only the predictor of Qwen4exp screens a draft shortlist.
-    const bool drafts = profile.flash_next.has_value() && geometry.mtp_target_query_rows > 0 && shape.output_columns >= kLMHeadShadowMinVocabShard;
+    // Only the predictor of Qwen4exp screens a draft shortlist, and not in a server: Qwen4ExpPredictorGraph.cpp.
+    const bool drafts = profile.flash_next.has_value() && !geometry.paged_serving_state && geometry.mtp_target_query_rows > 0 &&
+        shape.output_columns >= kLMHeadShadowMinVocabShard;
     return cpu::lm_head_shadow::terminalWorkspaceRequirements(shape.output_columns, drafts, drafts).total_bytes_with_alignment();
 }
 
