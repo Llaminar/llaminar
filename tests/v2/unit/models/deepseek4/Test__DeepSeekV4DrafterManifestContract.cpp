@@ -884,7 +884,16 @@ TEST(DeepSeekV4SpeculationPlanning, ResolvesTensorParallelPlacementsOnEveryRank)
             }
             auto moving = demanded;
             moving[1] = "dynamic";
-            EXPECT_THROW((void)resolve(0, moving), std::invalid_argument) << "experts must stay in place";
+            // Dynamic maintenance is the default. Where each card holds a shard of every expert none can move, and the plan turns it off.
+            if (admitted && ranks == 1)
+            {
+                const auto stationary = resolve(0, moving);
+                EXPECT_TRUE(stationary.rankPlan().speculation);
+                EXPECT_EQ(stationary.config().moe_rebalance.mode, MoERebalanceRuntimeMode::Off);
+            }
+            else EXPECT_THROW((void)resolve(0, moving), std::invalid_argument) << "experts must stay in place";
+            moving[1] = "observe";
+            EXPECT_THROW((void)resolve(0, moving), std::invalid_argument) << "a request to observe the routes is not dropped";
             auto unmapped = demanded;
             unmapped.push_back("--no-mmap");
             EXPECT_THROW((void)resolve(0, unmapped), std::invalid_argument) << "the drafter needs the mapped file";
