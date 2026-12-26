@@ -25,7 +25,7 @@ REQUEST_SECONDS = 600
 PROMPTS = ("List three prime numbers.", "Write one sentence about rivers and then repeat it twice.")
 LIMITS = (1, 2, 3, 7, 24)
 IMAGE_LIMITS = (1, 3, 64)
-IMAGE_QUESTION = "Which one colour fills most of this picture? Answer with that word first."
+IMAGE_QUESTION = "Which one colour fills most of this picture? Answer with that word first, then describe the picture in two sentences."
 GREEDY = {"temperature": 0}
 SAMPLED = {"temperature": 0.8, "top_k": 4, "top_p": 0.94, "seed": 42}
 COMMAND_SECONDS = 1800
@@ -222,29 +222,32 @@ def run(binary: Path, model: list, automatic: bool) -> None:
 
 def run_images(binary: Path, model: list, mmproj: Path, automatic: bool) -> None:
     """Hold speculative answers about pictures to ordinary decoding, across a changed picture and a text request."""
+    # Reasoning opens with the same words about any picture, so the answer itself is requested.
+    greedy, sampled_law = ({**law, "reasoning_effort": "none"} for law in (GREEDY, SAMPLED))
     first, second = (with_picture(IMAGE_QUESTION, seed) for seed in (1, 2))
     images = ["--mmproj", str(mmproj)]
     with serve(binary, [*model, "--no-mtp", *images]) as server:
-        control = {n: server.complete(first, n, GREEDY) for n in IMAGE_LIMITS}
-        changed = server.complete(second, IMAGE_LIMITS[-1], GREEDY)
-        text = server.complete(PROMPTS[0], IMAGE_LIMITS[-1], GREEDY)
+        control = {n: server.complete(first, n, greedy) for n in IMAGE_LIMITS}
+        changed = server.complete(second, IMAGE_LIMITS[-1], greedy)
+        text = server.complete(PROMPTS[0], IMAGE_LIMITS[-1], greedy)
         expect("ordinary decoding must not verify or draft", server.work(), (0, 0))
     if changed == control[IMAGE_LIMITS[-1]]:
         raise RuntimeError(f"both pictures gave the same control answer, so a stale picture would go unnoticed: {changed}")
+    print(f"pictures, answers of ordinary decoding: {control[IMAGE_LIMITS[-1]]['content'][:60]!r} and {changed['content'][:60]!r}")
     for options in ([], [*FIXED, "3"]):
         name = "pictures, " + (" ".join(options) or "defaults")
         with serve(binary, [*model, *options, *images]) as server:
             for limit, expected in control.items():
-                expect(f"{name}: complete, {limit} tokens", server.complete(first, limit, GREEDY), expected)
-                expect(f"{name}: streamed, {limit} tokens", server.stream(first, limit, GREEDY), expected)
+                expect(f"{name}: complete, {limit} tokens", server.complete(first, limit, greedy), expected)
+                expect(f"{name}: streamed, {limit} tokens", server.stream(first, limit, greedy), expected)
             # Every request so far carried a picture, so this work cannot come from a text request.
             expect_work(name, options, automatic, server.work())
             # Same tokens, other pixels: neither the target prefix nor the drafter context may survive.
-            expect(f"{name}: another picture", server.complete(second, IMAGE_LIMITS[-1], GREEDY), changed)
-            expect(f"{name}: text after a picture", server.complete(PROMPTS[0], IMAGE_LIMITS[-1], GREEDY), text)
-            expect(f"{name}: the first picture again", server.stream(first, IMAGE_LIMITS[-1], GREEDY), control[IMAGE_LIMITS[-1]])
-            sampled = server.complete(first, IMAGE_LIMITS[-1], SAMPLED)
-            expect(f"{name}: seeded request, streamed", server.stream(first, IMAGE_LIMITS[-1], SAMPLED), sampled)
+            expect(f"{name}: another picture", server.complete(second, IMAGE_LIMITS[-1], greedy), changed)
+            expect(f"{name}: text after a picture", server.complete(PROMPTS[0], IMAGE_LIMITS[-1], greedy), text)
+            expect(f"{name}: the first picture again", server.stream(first, IMAGE_LIMITS[-1], greedy), control[IMAGE_LIMITS[-1]])
+            sampled = server.complete(first, IMAGE_LIMITS[-1], sampled_law)
+            expect(f"{name}: seeded request, streamed", server.stream(first, IMAGE_LIMITS[-1], sampled_law), sampled)
             runs, drafted = server.work()
             print(f"{name}: {2 * len(control) + 4} requests match; {runs} verifier runs, {drafted} tokens drafted")
 
