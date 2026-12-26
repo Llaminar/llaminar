@@ -28,6 +28,8 @@ IMAGE_LIMITS = (1, 3, 24)
 GREEDY = {"temperature": 0}
 SAMPLED = {"temperature": 0.8, "top_k": 4, "top_p": 0.94, "seed": 42}
 COMMAND_SECONDS = 1800
+FIXED = ["--mtp-depth-policy", "fixed", "--mtp-draft-tokens"]
+UNPRICED = "adaptive depth has no measured cost on this placement"
 CARDS = "main=cuda:0,cuda:1;priority=0;scope=rank_local;backend=nccl;expert_compute=tensor-sharded"
 DENSE = ["--moe-continuation-dense-policy", "tensor-parallel", "--tp-allreduce-precision", "fp32"]
 
@@ -170,7 +172,17 @@ def expect(name: str, actual, expected) -> None:
         raise RuntimeError(f"{name}:\n  got      {actual}\n  expected {expected}")
 
 
-def run(binary: Path, model: list) -> None:
+def expect_work(name: str, options: list, automatic: bool, work: tuple) -> None:
+    """Hold the speculation counters to the options: a fixed depth always drafts, the defaults speculate only where automatic depth has a price."""
+    runs, drafted = work
+    if not options and not automatic:
+        expect(f"{name}: without a measured cost the embedded drafter must stay off", work, (0, 0))
+    # Adaptive depth may decline every proposal of an unsure drafter; a fixed depth may not.
+    elif runs <= 0 or (options and drafted <= 0):
+        raise RuntimeError(f"{name}: speculation was not active ({runs} verifier runs, {drafted} tokens drafted)")
+
+
+def run(binary: Path, model: list, automatic: bool) -> None:
     """Record ordinary decoding once, then hold every speculative configuration to it."""
     with serve(binary, [*model, "--no-mtp"]) as server:
         control = {(p, n): server.complete(p, n, GREEDY) for p in PROMPTS for n in LIMITS}
@@ -184,7 +196,7 @@ def run(binary: Path, model: list) -> None:
     with serve(binary, [*model, "--no-mtp"]) as server:
         expect("ordinary decoding after a restart", server.complete(PROMPTS[0], LIMITS[-1], GREEDY), longest)
         stopped = server.complete(PROMPTS[0], LIMITS[-1], GREEDY, stop=[stop])
-    for options in ([], ["--mtp-depth-policy", "fixed", "--mtp-draft-tokens", "1"], ["--mtp-depth-policy", "fixed", "--mtp-draft-tokens", "3"]):
+    for options in ([], [*FIXED, "1"], [*FIXED, "3"]):
         name = " ".join(options) or "defaults"
         with serve(binary, [*model, *options]) as server:
             for (prompt, limit), expected in control.items():
@@ -197,13 +209,11 @@ def run(binary: Path, model: list) -> None:
             server.abandon(PROMPTS[1], 200)
             expect(f"{name}: after a disconnect", server.complete(PROMPTS[0], LIMITS[-1], GREEDY), longest)
             runs, drafted = server.work()
-            # Adaptive depth may decline every proposal of an unsure drafter; a fixed depth may not.
-            if runs <= 0 or (options and drafted <= 0):
-                raise RuntimeError(f"{name}: speculation was not active ({runs} verifier runs, {drafted} tokens drafted)")
+            expect_work(name, options, automatic, (runs, drafted))
             print(f"{name}: {2 * len(control) + 5} requests match; {runs} verifier runs, {drafted} tokens drafted")
 
 
-def run_images(binary: Path, model: list, mmproj: Path) -> None:
+def run_images(binary: Path, model: list, mmproj: Path, automatic: bool) -> None:
     """Hold speculative answers about pictures to ordinary decoding, across a changed picture and a text request."""
     first, second = (with_picture("What is in this picture?", seed) for seed in (1, 2))
     images = ["--mmproj", str(mmproj)]
@@ -214,16 +224,14 @@ def run_images(binary: Path, model: list, mmproj: Path) -> None:
         expect("ordinary decoding must not verify or draft", server.work(), (0, 0))
     if changed == control[IMAGE_LIMITS[-1]]:
         raise RuntimeError("both pictures gave the same control answer, so a stale picture would go unnoticed")
-    for options in ([], ["--mtp-depth-policy", "fixed", "--mtp-draft-tokens", "3"]):
+    for options in ([], [*FIXED, "3"]):
         name = "pictures, " + (" ".join(options) or "defaults")
         with serve(binary, [*model, *options, *images]) as server:
             for limit, expected in control.items():
                 expect(f"{name}: complete, {limit} tokens", server.complete(first, limit, GREEDY), expected)
                 expect(f"{name}: streamed, {limit} tokens", server.stream(first, limit, GREEDY), expected)
             # Every request so far carried a picture, so this work cannot come from a text request.
-            runs, drafted = server.work()
-            if runs <= 0 or (options and drafted <= 0):
-                raise RuntimeError(f"{name}: pictures were not speculated on ({runs} verifier runs, {drafted} tokens drafted)")
+            expect_work(name, options, automatic, server.work())
             # Same tokens, other pixels: neither the target prefix nor the drafter context may survive.
             expect(f"{name}: another picture", server.complete(second, IMAGE_LIMITS[-1], GREEDY), changed)
             expect(f"{name}: text after a picture", server.complete(PROMPTS[0], IMAGE_LIMITS[-1], GREEDY), text)
@@ -244,7 +252,7 @@ def command(arguments: list) -> str:
     return re.sub(r"\x1b\[[0-9;]*m", "", done.stdout)
 
 
-def run_commands(binary: Path, model: list, target: Path, archive: str, backend: str, cards: int) -> None:
+def run_commands(binary: Path, model: list, target: Path, archive: str, automatic: bool, backend: str, cards: int) -> None:
     """Hold oneshot to ordinary decoding, then a server that applies the placement which plan chose for the same model."""
     def answer(options: list) -> tuple:
         output = command([binary, "oneshot", *model, *options, "-p", PROMPTS[1], "-n", str(LIMITS[-1]), "--temperature", "0"])
@@ -256,13 +264,22 @@ def run_commands(binary: Path, model: list, target: Path, archive: str, backend:
     ordinary, speculated = answer(["--no-mtp"])
     expect("oneshot --no-mtp must not speculate", speculated, False)
     expect("oneshot --no-mtp again, from the prefix archive", answer(["--no-mtp"]), (ordinary, False))
-    expect("oneshot with the defaults", answer([]), (ordinary, True))
+    expect("oneshot with the defaults", answer([]), (ordinary, automatic))
+    expect("oneshot with a fixed depth", answer([*FIXED, "3"]), (ordinary, True))
+    if not automatic:
+        try:
+            answer(["--mtp"])
+        except RuntimeError as error:
+            if UNPRICED not in str(error):
+                raise
+        else:
+            raise RuntimeError("--mtp without a measured cost must be refused, not ignored")
     print("oneshot: the response matches ordinary decoding")
 
     filters = ["--prefix-cache-disk-dir", archive, "--only-backends", backend] + (["--auto-device-counts", f"cuda={cards}"] if cards else [])
     with tempfile.TemporaryDirectory() as scratch:
         documents = {}
-        for name, options in {"off": ["--no-mtp"], "on": []}.items():
+        for name, options in {"off": ["--no-mtp"], "on": [] if automatic else [*FIXED, "3"]}.items():
             documents[name] = Path(scratch) / f"{name}.json"
             command([binary, "plan", "-m", target, "--context-length", "512", *filters, *options, "--output", documents[name]])
         with serve(binary, ["--config", documents["off"]]) as server:
@@ -286,7 +303,10 @@ def main() -> None:
     parser.add_argument("--placement", choices=("cpu", "cuda_tp2", "cuda_tp2_cpu2"), default="cpu")
     parser.add_argument("--gpu-experts", type=int, default=192, help="experts per layer on the cards where CPU ranks serve the others")
     parser.add_argument("--commands", action="store_true", help="check oneshot and plan instead of the server alone")
+    parser.add_argument("--automatic-depth", action="store_true",
+                        help="a cost was measured for this drafter on these cards, so it turns on by itself; always so on the CPU")
     args = parser.parse_args()
+    automatic = args.placement == "cpu" or (args.automatic_depth and args.placement == "cuda_tp2")
     if args.commands and args.placement == "cuda_tp2_cpu2":
         parser.error("plan chooses its placement itself, so --commands needs cpu or cuda_tp2")
     # Every check starts with an empty prefix archive; the one of the user would make its first request depend on earlier runs.
@@ -295,11 +315,11 @@ def main() -> None:
         if args.placement != "cuda_tp2_cpu2":
             model += ["--prefix-cache-disk-dir", archive]
         if args.commands:
-            run_commands(args.binary, model, args.target, archive, *(("cpu", 0) if args.placement == "cpu" else ("cuda", 2)))
+            run_commands(args.binary, model, args.target, archive, automatic, *(("cpu", 0) if args.placement == "cpu" else ("cuda", 2)))
         elif args.mmproj:
-            run_images(args.binary, model, args.mmproj)
+            run_images(args.binary, model, args.mmproj, automatic)
         else:
-            run(args.binary, model)
+            run(args.binary, model, automatic)
 
 
 if __name__ == "__main__":

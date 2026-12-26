@@ -11624,7 +11624,7 @@ if(HAVE_CUDA)
 endif()
 
 set(LLAMINAR_DSV4_REAL_DSPARK_DIRECTORY "" CACHE PATH
-    "Directory with real-sources.json for the Vision-Exp target with its embedded DSpark drafter; \"vision_fits\": false there expects a refusal of pictures")
+    "Directory with real-sources.json for the Vision-Exp target with its embedded DSpark drafter; \"vision_fits\": false there expects a refusal of pictures, \"automatic_depth\": true a drafter that turns on by itself on two cards")
 set(LLAMINAR_DSV4_REAL_NEXTN_DIRECTORY "" CACHE PATH
     "Directory with real-sources.json for the V4-Flash target with its embedded NextN drafter")
 add_executable(v2_test_deepseek4_real_drafter_cpu
@@ -11644,8 +11644,9 @@ function(add_dsv4_drafter_test name environment)
     set_property(TEST ${name} APPEND PROPERTY FIXTURES_REQUIRED ${name})
 endfunction()
 # The public commands against ordinary decoding on two cards: `serve` complete and streamed, with pictures, and `oneshot` with `plan`.
+# One more argument: --automatic-depth, if a cost was measured for this drafter on these cards, so that it turns on without an option.
 function(add_dsv4_public_command_tests name target mmproj gpu_experts timeout)
-    set(_script ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/integration/models/deepseek4/run_speculative_serve.py $<TARGET_FILE:llaminar2> ${target})
+    set(_script ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/integration/models/deepseek4/run_speculative_serve.py $<TARGET_FILE:llaminar2> ${target} ${ARGN})
     set(_common LABELS "V2;Integration;CUDA;MultiGPU;DeepSeekV4;MTP;Streaming;Regression"
         ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
         MPI_PROCS 1 NO_MPI NO_MODELS CUDA_DEVICES 2 RESOURCE_LOCK cuda_gpu_0 cuda_gpu_1 TIMEOUT ${timeout})
@@ -11757,8 +11758,13 @@ if(LLAMINAR_DSV4_REAL_DSPARK_DIRECTORY OR LLAMINAR_DSV4_REAL_NEXTN_DIRECTORY)
                 if(_no_mmproj OR (NOT _no_fits AND NOT _fits))
                     set(_mmproj "")
                 endif()
+                string(JSON _automatic ERROR_VARIABLE _no_automatic GET "${_json}" automatic_depth)
+                set(_depth "")
+                if(NOT _no_automatic AND _automatic)
+                    set(_depth --automatic-depth)
+                endif()
                 cmake_path(ABSOLUTE_PATH _target BASE_DIRECTORY "${LLAMINAR_DSV4_REAL_${_method}_DIRECTORY}" NORMALIZE)
-                add_dsv4_public_command_tests(V2_Integration_CUDA_DeepSeekV4RealPublic_${_method} "${_target}" "${_mmproj}" 192 7200)
+                add_dsv4_public_command_tests(V2_Integration_CUDA_DeepSeekV4RealPublic_${_method} "${_target}" "${_mmproj}" 192 7200 ${_depth})
             endif()
         endforeach()
         foreach(case IN ITEMS DSPARK_Text DSPARK_Vision NEXTN_Text)
