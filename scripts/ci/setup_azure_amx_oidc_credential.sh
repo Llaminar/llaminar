@@ -52,22 +52,53 @@ az group create \
     --tags llaminar-purpose=amx-ci-spot \
     -o none
 
-echo "==> Ensuring Entra ID application ${APP_NAME}"
-APP_ID="$(az ad app list --display-name "${APP_NAME}" --query '[0].appId' -o tsv)"
-if [[ -z "${APP_ID}" ]]; then
-    APP_ID="$(az ad app create --display-name "${APP_NAME}" --query appId -o tsv)"
+echo "==> Ensuring OIDC identity (${APP_NAME} Entra App, or ARM User-Assigned Managed Identity fallback)"
+IDENTITY_KIND="entra-app"
+APP_ID=""
+SP_OBJECT_ID=""
+if APP_ID="$(az ad app list --display-name "${APP_NAME}" --query '[0].appId' -o tsv 2>/dev/null)" && [[ -n "${APP_ID}" ]]; then
+    APP_OBJECT_ID="$(az ad app show --id "${APP_ID}" --query id -o tsv)"
+elif APP_ID="$(az ad app create --display-name "${APP_NAME}" --query appId -o tsv 2>/dev/null)" && [[ -n "${APP_ID}" ]]; then
+    APP_OBJECT_ID="$(az ad app show --id "${APP_ID}" --query id -o tsv)"
+else
+    IDENTITY_KIND="uami"
+    UAMI_NAME="id-${APP_NAME}"
+    echo "  [info] Entra App registration unavailable; creating RG-scoped User-Assigned Managed Identity ${UAMI_NAME}"
+    az identity create \
+        --subscription "${SUBSCRIPTION_ID}" \
+        --resource-group "${RESOURCE_GROUP}" \
+        --name "${UAMI_NAME}" \
+        --location "${LOCATION}" \
+        --tags llaminar-purpose=amx-ci-spot \
+        -o none
+    APP_ID="$(az identity show --subscription "${SUBSCRIPTION_ID}" -g "${RESOURCE_GROUP}" -n "${UAMI_NAME}" --query clientId -o tsv)"
+    SP_OBJECT_ID="$(az identity show --subscription "${SUBSCRIPTION_ID}" -g "${RESOURCE_GROUP}" -n "${UAMI_NAME}" --query principalId -o tsv)"
 fi
-APP_OBJECT_ID="$(az ad app show --id "${APP_ID}" --query id -o tsv)"
 
-SP_OBJECT_ID="$(az ad sp list --filter "appId eq '${APP_ID}'" --query '[0].id' -o tsv)"
-if [[ -z "${SP_OBJECT_ID}" ]]; then
-    SP_OBJECT_ID="$(az ad sp create --id "${APP_ID}" --query id -o tsv)"
+if [[ "${IDENTITY_KIND}" == "entra-app" ]]; then
+    SP_OBJECT_ID="$(az ad sp list --filter "appId eq '${APP_ID}'" --query '[0].id' -o tsv)"
+    if [[ -z "${SP_OBJECT_ID}" ]]; then
+        SP_OBJECT_ID="$(az ad sp create --id "${APP_ID}" --query id -o tsv)"
+    fi
 fi
 
 ensure_federated_cred() {
     local name="$1"
     local subject="$2"
     local desc="$3"
+    if [[ "${IDENTITY_KIND}" == "uami" ]]; then
+        az identity federated-credential create \
+            --subscription "${SUBSCRIPTION_ID}" \
+            --resource-group "${RESOURCE_GROUP}" \
+            --identity-name "id-${APP_NAME}" \
+            --name "${name}" \
+            --issuer "https://token.actions.githubusercontent.com" \
+            --subject "${subject}" \
+            --audiences "api://AzureADTokenExchange" \
+            -o none
+        echo "  [ok] UAMI federated credential ${name} -> ${subject}"
+        return 0
+    fi
     if az ad app federated-credential show --id "${APP_OBJECT_ID}" --federated-credential-id "${name}" >/dev/null 2>&1; then
         echo "  [ok] federated credential ${name} already exists"
         return 0

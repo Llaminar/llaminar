@@ -1759,6 +1759,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.cpp
     kernels/cpu/gemm/CPUNativeQuantisedStandaloneMoE.cpp
     kernels/cpu/gemm/CPUNativeQuantisedGroupedMoE.cpp
+    kernels/cpu/gemm/CPUNativeQuantisedCodebookPanelsAMX.cpp
     backends/InventoryPrinter.cpp
     backends/PCIeEnumeration.cpp
     backends/BackendManager.cpp

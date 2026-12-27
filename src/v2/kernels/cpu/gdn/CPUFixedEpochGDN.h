@@ -1194,7 +1194,7 @@ namespace llaminar2::cpu_gdn_epoch
 #if defined(__AVX512F__)
         if (activeISALevel() == ISALevel::AVX512)
         {
-            constexpr int v512 = Rows <= 2 ? 4 : 2;
+            constexpr int v512 = Rows <= 4 ? 4 : 2;
             for (; vi + v512 * 16 <= slice_cols; vi += v512 * 16)
                 projectPrecomputedTile<SIMD512, Rows, v512>(kw, slice_cols, slice_matrix, v_rows, x, c, phase, vi, output, output_stride);
             for (; vi + 32 <= slice_cols; vi += 32)

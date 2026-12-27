@@ -19,6 +19,7 @@
  */
 #pragma once
 #include "CPUNativeQuantisedGemv.h"
+#include "CPUNativeQuantisedCodebookPanelsAMX.h"
 #if defined(__AVX2__)
 #include "CPUNativeQuantisedCodebookPanelsAVX2.h"
 #endif
@@ -1935,6 +1936,27 @@ inline void cpuQ8ResidualProjectionWorkshare(const CPUNativeQuantisedPackedWeigh
   return;
  }
 #endif
+#if LLAMINAR_COMPILED_WITH_AMX
+ if (avx512 && codebook_panels_amx::canUseCodebookPanelAMX(packed, ISALevel::AVX512) &&
+     live * 2 >= codebook_panels_amx::codebookPanelMinRowsAMX(packed))
+ {
+  codebook_panels_amx::AMXWorkerRegionGuard amx_guard;
+  const bool use_nt = codebook_panels_amx::shouldUseNTStoreAMX(live, static_cast<std::size_t>(n), output);
+#pragma omp for schedule(static) nowait
+  for (std::int64_t chunk = 0; chunk < chunks; ++chunk)
+  {
+   const int valid = std::min<std::int64_t>(64, n - chunk * 64);
+   codebook_panels_amx::runCodebookTwoTermChunkPanelAMX(
+       packed, primary_base, residual_base, output, static_cast<std::size_t>(n),
+       live, static_cast<int>(chunk), valid, nullptr, nullptr, use_nt && valid == 64);
+  }
+  if (use_nt)
+   _mm_sfence();
+  if (!no_barrier)
+   ::llaminar2::cpu::retainedTeamBarrier();
+  return;
+ }
+#endif
 #if !defined(__aarch64__) && defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
  if (avx512 && (live == 2 || live == 3) && is_q8_0_direct && packed.usesSignedInt8SingleScale() &&
      team_nt > 1 && chunks > 0 && chunks < 4 * team_nt && (chunks % team_nt) != 0 && (n % 64) == 0)
@@ -2414,6 +2436,26 @@ inline void cpuQ8ResidualProjectionBranchSliceWorkshare(
    const std::int64_t t_end = t_begin + t_base + (tid_self < t_rem ? 1 : 0);
    exec_range(t_begin, t_end);
   }
+  ::llaminar2::cpu::retainedTeamBarrier();
+  return;
+ }
+#endif
+#if LLAMINAR_COMPILED_WITH_AMX
+ if (avx512 && codebook_panels_amx::canUseCodebookPanelAMX(packed, ISALevel::AVX512) &&
+     live * 2 >= codebook_panels_amx::codebookPanelMinRowsAMX(packed))
+ {
+  codebook_panels_amx::AMXWorkerRegionGuard amx_guard;
+  const bool use_nt = codebook_panels_amx::shouldUseNTStoreAMX(live, static_cast<std::size_t>(n), output);
+#pragma omp for schedule(static) nowait
+  for (std::int64_t lc = 0; lc < local_chunks; ++lc)
+  {
+   const int chunk = mapChunk(lc);
+   codebook_panels_amx::runCodebookTwoTermChunkPanelAMX(
+       packed, primary_base, residual_base, output, static_cast<std::size_t>(n),
+       live, chunk, 64, nullptr, nullptr, use_nt);
+  }
+  if (use_nt)
+   _mm_sfence();
   ::llaminar2::cpu::retainedTeamBarrier();
   return;
  }

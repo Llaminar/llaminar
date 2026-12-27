@@ -23314,6 +23314,20 @@ foreach(V2_CPU_WORKSPACE_ISA_LABEL IN LISTS V2_CPU_NATIVE_ISA_CELLS)
         ${V2_CPU_WORKSPACE_TEST}_TwoRowNarrowerTeams)
 endforeach()
 
+# Integration Test: CPU NativeQuantised AMX-INT8 0-ULP Parity across all 23 codebooks & 5 entrypoints
+add_executable(v2_integration_cpu_native_quantised_amx_parity
+    integration/kernels/cpu/native_quantised/Test__CPUNativeQuantisedAMXParity.cpp)
+target_link_libraries(v2_integration_cpu_native_quantised_amx_parity PRIVATE
+    llaminar2_core GTest::gtest GTest::gtest_main)
+target_include_directories(v2_integration_cpu_native_quantised_amx_parity PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR})
+add_v2_test(V2_Integration_CPU_NativeQuantisedAMXParity
+    COMMAND $<TARGET_FILE:v2_integration_cpu_native_quantised_amx_parity> --gtest_brief=1
+    LABELS "V2;Integration;ProductionTestPreflight;CPU;NativeQuantised;AMX;AllFormats;ByteExact;Regression"
+    MPI_PROCS 1 NO_MODELS
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CPU_NativeQuantisedAMXParity)
+
 # Integration Test: CPU NativeQuantised GEMV/GEMM Correctness (Q4_0, IQ4_NL)
 add_executable(v2_integration_cpu_native_quantised_verifier_workers
     integration/kernels/cpu/native_quantised/Test__CPUNativeQuantisedVerifierWorkers.cpp

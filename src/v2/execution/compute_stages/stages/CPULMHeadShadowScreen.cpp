@@ -10,6 +10,7 @@
 #include "kernels/cpu/gemm/CPUNativeQuantisedDecode.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedFP16.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedGemv.h"
+#include "kernels/cpu/gemm/CPUNativeQuantisedCodebookPanelsAMX.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedMultiScaleKernels.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedScalarReference.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedTileConfig.h"
@@ -3034,7 +3035,7 @@ bool CPULMHeadShadowEngine::executeMultiRowExactInTeam(
     float *const ub_base = mr_ub_.data();
     const std::size_t N_sz = static_cast<std::size_t>(N);
 
-    auto push_ub16_strip = [&](int r_base, int strip_rows, int col0, const float scores[8][16]) {
+    auto push_ub16_strip = [&](int r_base, int strip_rows, int col0, const float (*scores)[16]) {
 #if defined(__AVX512F__)
         if (isa >= ISALevel::AVX512)
         {
@@ -3141,6 +3142,75 @@ bool CPULMHeadShadowEngine::executeMultiRowExactInTeam(
     {
         const std::uint8_t *const mr_stream_end =
             slab_->q4_tiles.data() + static_cast<std::size_t>(t_end) * slab_->tile_stride_bytes;
+#if LLAMINAR_COMPILED_WITH_AMX
+        if (M >= 9 && native_quantised::codebook_panels_amx::canUseAMXInt8(isa))
+        {
+            // Single-pass 16-row AMX Q4_0 shadow scan: halves 127 MB shadow DRAM traffic
+            // vs 2x 8-row AVX-512 strips for M = 9..16 with 0-ULP bit-exact scores.
+            native_quantised::codebook_panels_amx::AMXWorkerRegionGuard amx_guard;
+            constexpr int kAMXShadowStrip = 16;
+            constexpr int kAMXTileBatch = 16;
+            thread_local std::vector<std::int8_t> a_amx_buf;
+            thread_local std::vector<float> da_amx_buf;
+            thread_local std::vector<float> neg8_amx_buf;
+            const std::size_t need_a = static_cast<std::size_t>(bpr) * 512u;
+            const std::size_t need_sc = static_cast<std::size_t>(bpr) * 16u;
+            if (a_amx_buf.size() < need_a)
+                a_amx_buf.resize(need_a, 0);
+            if (da_amx_buf.size() < need_sc)
+                da_amx_buf.resize(need_sc, 0.0f);
+            if (neg8_amx_buf.size() < need_sc)
+                neg8_amx_buf.resize(need_sc, 0.0f);
+            alignas(64) float batch_scores[kAMXTileBatch][16][16];
+
+            for (int r_base = 0; r_base < M; r_base += kAMXShadowStrip)
+            {
+                const int strip_rows = std::min(kAMXShadowStrip, M - r_base);
+                for (int kb = 0; kb < bpr; ++kb)
+                {
+                    std::int8_t *a_kb = a_amx_buf.data() + static_cast<std::size_t>(kb) * 512u;
+                    float *da_kb = da_amx_buf.data() + static_cast<std::size_t>(kb) * 16u;
+                    float *n8_kb = neg8_amx_buf.data() + static_cast<std::size_t>(kb) * 16u;
+                    for (int sr = 0; sr < strip_rows; ++sr)
+                    {
+                        const int r = r_base + sr;
+                        const std::size_t q_off = static_cast<std::size_t>(r) * static_cast<std::size_t>(bpr_pad4);
+                        std::memcpy(a_kb + static_cast<std::size_t>(sr) * 32u,
+                                    mr_act_.a_lo.data() + (q_off + static_cast<std::size_t>(kb)) * 16u, 16u);
+                        std::memcpy(a_kb + static_cast<std::size_t>(sr) * 32u + 16u,
+                                    mr_act_.a_hi.data() + (q_off + static_cast<std::size_t>(kb)) * 16u, 16u);
+                        da_kb[sr] = mr_act_.da[q_off + static_cast<std::size_t>(kb)];
+                        n8_kb[sr] = mr_act_.neg8_da_sumqs[q_off + static_cast<std::size_t>(kb)];
+                    }
+                    for (int sr = strip_rows; sr < kAMXShadowStrip; ++sr)
+                    {
+                        std::memset(a_kb + static_cast<std::size_t>(sr) * 32u, 0, 32u);
+                        da_kb[sr] = 0.0f;
+                        n8_kb[sr] = 0.0f;
+                    }
+                }
+                for (int t = t_begin; t < t_end; t += kAMXTileBatch)
+                {
+                    const int tc = std::min(kAMXTileBatch, t_end - t);
+                    native_quantised::codebook_panels_amx::dotQ4ShadowTile16BatchAMX(
+                        slab_->q4_tiles.data(),
+                        slab_->tile_stride_bytes,
+                        t,
+                        tc,
+                        mr_stream_end,
+                        a_amx_buf.data(),
+                        da_amx_buf.data(),
+                        neg8_amx_buf.data(),
+                        bpr,
+                        strip_rows,
+                        batch_scores);
+                    for (int ti = 0; ti < tc; ++ti)
+                        push_ub16_strip(r_base, strip_rows, (t + ti) * 16, batch_scores[ti]);
+                }
+            }
+        }
+        else
+#endif
         for (int t = t_begin; t < t_end; ++t)
         {
             const int col0 = t * 16;
