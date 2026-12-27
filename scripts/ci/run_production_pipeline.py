@@ -266,20 +266,60 @@ def device_lease():
         yield
 
 
-def image_rocm(isa: str) -> str:
-    """The ROCm backend switch of one image ISA: every x86 image ships it; ARM64 has none."""
+def image_cuda(isa: str, *, role: ImageRole = ImageRole.RUNTIME,
+               test_inventory: TestRunnerInventory = TestRunnerInventory.FULL_MATRIX) -> str:
+    """The CUDA backend switch of one image ISA/role.
+
+    Every shipped runtime image (including `:amx`) and non-AMX test runner builds
+    CUDA. The AMX PR test-runner (`amx-pr`) runs CPU-only AMX gates on ephemeral
+    2-vCPU Spot VMs without GPUs, so it disables CUDA in PR CI.
+    """
     if isa not in IMAGE_ISAS:
         raise ValueError(f"unknown image CPU ISA {isa!r}")
-    return "OFF" if isa == ARM64_PR_ISA else "ON"
+    if not isinstance(role, ImageRole):
+        raise TypeError("image CUDA selection requires a typed role")
+    if not isinstance(test_inventory, TestRunnerInventory):
+        raise TypeError("image CUDA selection requires a TestRunnerInventory")
+    if isa == AMX_ISA and role is ImageRole.TEST_RUNNER and test_inventory is TestRunnerInventory.AMX_PR:
+        return "OFF"
+    return "ON"
 
 
-def image_platform_arguments(isa: str) -> list[str]:
-    """Buildx arguments that differ per ISA; x86 images keep the Dockerfile defaults."""
+def image_rocm(isa: str, *, role: ImageRole = ImageRole.RUNTIME,
+               test_inventory: TestRunnerInventory = TestRunnerInventory.FULL_MATRIX) -> str:
+    """The ROCm backend switch of one image ISA/role.
+
+    Every shipped x86 runtime image (including `:amx`) ships ROCm; ARM64 has none,
+    and the CPU-only AMX PR test-runner (`amx-pr`) disables ROCm alongside CUDA.
+    """
+    if isa not in IMAGE_ISAS:
+        raise ValueError(f"unknown image CPU ISA {isa!r}")
+    if not isinstance(role, ImageRole):
+        raise TypeError("image ROCm selection requires a typed role")
+    if not isinstance(test_inventory, TestRunnerInventory):
+        raise TypeError("image ROCm selection requires a TestRunnerInventory")
+    if isa == ARM64_PR_ISA:
+        return "OFF"
+    if isa == AMX_ISA and role is ImageRole.TEST_RUNNER and test_inventory is TestRunnerInventory.AMX_PR:
+        return "OFF"
+    return "ON"
+
+
+def image_platform_arguments(isa: str, *, role: ImageRole = ImageRole.RUNTIME,
+                             test_inventory: TestRunnerInventory = TestRunnerInventory.FULL_MATRIX) -> list[str]:
+    """Buildx arguments that differ per ISA/role; shipped x86 images keep Dockerfile defaults."""
+    cuda = image_cuda(isa, role=role, test_inventory=test_inventory)
+    rocm = image_rocm(isa, role=role, test_inventory=test_inventory)
     if isa == ARM64_PR_ISA:
         return ["--platform", "linux/arm64",
-                "--build-arg", f"LLAMINAR_ENABLE_ROCM={image_rocm(isa)}",
+                "--build-arg", f"LLAMINAR_ENABLE_ROCM={rocm}",
                 "--build-arg", f"LLAMINAR_CUDA_ARCHS={ARM64_CUDA_ARCHS}"]
-    return []
+    arguments: list[str] = []
+    if cuda != "ON":
+        arguments.extend(["--build-arg", f"LLAMINAR_ENABLE_CUDA={cuda}"])
+    if rocm != "ON":
+        arguments.extend(["--build-arg", f"LLAMINAR_ENABLE_ROCM={rocm}"])
+    return arguments
 
 
 def require_image(image: dict, source: dict, isa: str, role: ImageRole, *,
@@ -299,7 +339,9 @@ def require_image(image: dict, source: dict, isa: str, role: ImageRole, *,
         raise ValueError("image admission requires an explicit image CPU ISA")
     expected = {"org.opencontainers.image.revision": source["revision"],
                 "org.llaminar.source_tree": source["tree"], "org.llaminar.build_type": "Release",
-                "org.llaminar.cpu_isa": isa, "org.llaminar.cuda": "ON", "org.llaminar.rocm": image_rocm(isa),
+                "org.llaminar.cpu_isa": isa,
+                "org.llaminar.cuda": image_cuda(isa, role=role, test_inventory=test_inventory),
+                "org.llaminar.rocm": image_rocm(isa, role=role, test_inventory=test_inventory),
                 "org.llaminar.image_role": role.value}
     if role is ImageRole.TEST_RUNNER:
         expected["org.llaminar.integration_skipped"] = "0"
@@ -508,7 +550,7 @@ def build(args, source: dict, directory: Path, *,
                    "--build-arg", f"LLAMINAR_TEST_UID={os.getuid()}",
                    "--build-arg", f"LLAMINAR_TEST_GID={os.getgid()}",
                    "--build-arg", f"LLAMINAR_CPU_ISA={args.cpu_isa}",
-                   *image_platform_arguments(args.cpu_isa),
+                   *image_platform_arguments(args.cpu_isa, role=role, test_inventory=test_inventory),
                    *ccache_arguments,
                    *toolchain_arguments,
                    *label_arguments,

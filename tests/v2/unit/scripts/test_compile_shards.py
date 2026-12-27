@@ -348,6 +348,77 @@ class CompileShardTests(unittest.TestCase):
                 test_cpp.resolve(),
             )
 
+    def test_measured_gpu_weights_profile_scales_unmeasured_targets_and_avoids_toolchain_inputs(self):
+        weights_file = ROOT / "scripts/ci/compile_shard_weights.json"
+        self.assertTrue(weights_file.is_file())
+        for inp in toolchain_cache.INPUTS:
+            self.assertFalse(
+                "scripts/ci/compile_shard_weights.json" == inp
+                or "scripts/ci/compile_shard_weights.json".startswith(inp + "/"),
+                inp,
+            )
+        profile = shard_mod.load_measured_target_weights(weights_file)
+        self.assertGreater(len(profile), 400)
+        self.assertIn("CUDAFlashAttentionShard3_PVW1.cu.o", profile)
+        self.assertIn("ROCmRetainedPrefillHCFFNShardFlexQ58.hip.o", profile)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            src_v2 = repo / "src/v2"
+            src_v2.mkdir(parents=True)
+            (src_v2 / "heavy.cu").write_text("// " + ("x" * 1000) + "\n", encoding="utf-8")
+            (src_v2 / "light.cu").write_text("// " + ("x" * 1000) + "\n", encoding="utf-8")
+            (src_v2 / "brand_new.cu").write_text("// " + ("x" * 2000) + "\n", encoding="utf-8")
+
+            targets = [
+                "CMakeFiles/cuda_backend.dir/heavy.cu.o",
+                "CMakeFiles/cuda_backend.dir/light.cu.o",
+                "CMakeFiles/cuda_backend.dir/brand_new.cu.o",
+            ]
+            measured = {"heavy.cu.o": 2000, "light.cu.o": 100}
+            w = shard_mod.estimate_target_weights(
+                targets, src_v2, repo / "build", measured_weights=measured
+            )
+            self.assertEqual(w[targets[0]], 2000 * shard_mod.MEASURED_WEIGHT_SCALE)
+            self.assertEqual(w[targets[1]], 100 * shard_mod.MEASURED_WEIGHT_SCALE)
+            # Unmeasured TU must be projected onto the measured scale, not raw #include bytes.
+            self.assertGreater(w[targets[2]], w[targets[1]])
+            self.assertLess(w[targets[2]], w[targets[0]] * 2)
+
+    def test_rocm_shard_configure_enables_dedicated_hip_pool_without_touching_other_kinds(self):
+        from unittest.mock import patch
+
+        captured: dict[str, list[str]] = {}
+        for kind in ("rocm", "cuda", "cpp"):
+            ns = shard_mod.parse_args([
+                "--build-dir", "build_v2_integration",
+                "--source-dir", "src/v2",
+                "--build-type", "Integration",
+                "--cpu-isa", "AVX2",
+                "--enable-cuda", "ON",
+                "--enable-rocm", "ON",
+                "--kind", kind,
+                "--shard-index", "0",
+                "--shard-count", "4",
+                "--export-dir", "/tmp/export",
+            ])
+            with patch.object(
+                shard_mod.subprocess,
+                "check_output",
+                side_effect=lambda cmd, **_: "gfx906;gfx1100" if cmd[0] == "bash" else "/usr/local/bin/ninja",
+            ), patch.object(shard_mod.subprocess, "run", side_effect=lambda cmd, **_: captured.__setitem__(kind, cmd)):
+                shard_mod.configure_release_build(ns, build_type="Integration", build_dir="build_v2_integration")
+        self.assertIn("-DLLAMINAR_COMPILE_SHARD_KIND=rocm", captured["rocm"])
+        self.assertNotIn("-DLLAMINAR_COMPILE_SHARD_KIND=rocm", captured["cuda"])
+        self.assertNotIn("-DLLAMINAR_COMPILE_SHARD_KIND=rocm", captured["cpp"])
+
+    def test_gpu_trainer_verification_libs_are_isolated_from_cross_backend_core(self):
+        cmake_txt = (ROOT / "tests/v2/CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertIn("add_library(v2_rocm_trainer_verification STATIC", cmake_txt)
+        self.assertIn("add_library(v2_cuda_trainer_verification STATIC", cmake_txt)
+        self.assertIn("target_link_libraries(v2_rocm_trainer_verification PRIVATE hip::host)", cmake_txt)
+        self.assertIn("target_link_libraries(v2_cuda_trainer_verification PRIVATE CUDA::cudart)", cmake_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -14264,6 +14264,26 @@ add_custom_command(OUTPUT "${_router_inventory_header}"
     COMMENT "Embedding validated MoE router geometry"
     VERBATIM
 )
+# Keep the single-backend GPU trainer verification kernels in isolated static
+# libraries (no llaminar2_core or cross-backend link edges) so parallel CI
+# cuda/rocm compile shards compile them directly instead of deferring them to
+# the serial test-runner assembly job, and every consumer compiles them once.
+if(HAVE_ROCM)
+    set_source_files_properties(
+        performance/kernels/native_quantised_dispatch/ROCmTrainerVerification.hip
+        PROPERTIES LANGUAGE HIP
+    )
+    add_library(v2_rocm_trainer_verification STATIC
+        performance/kernels/native_quantised_dispatch/ROCmTrainerVerification.hip
+    )
+    target_link_libraries(v2_rocm_trainer_verification PRIVATE hip::host)
+endif()
+if(HAVE_CUDA)
+    add_library(v2_cuda_trainer_verification STATIC
+        performance/kernels/native_quantised_dispatch/CUDATrainerVerification.cu
+    )
+    target_link_libraries(v2_cuda_trainer_verification PRIVATE CUDA::cudart)
+endif()
 add_executable(v2_perf_moe_verifier_prefill
     "${_router_inventory_header}"
     performance/kernels/moe/Perf__MoEVerifierPrefill.cpp
@@ -14276,20 +14296,6 @@ add_executable(v2_perf_moe_verifier_prefill
 )
 # Host OpenMP selection owns the runtime ABI even with HIP verification sources.
 set_property(TARGET v2_perf_moe_verifier_prefill PROPERTY LINKER_LANGUAGE CXX)
-if(HAVE_ROCM)
-    set_source_files_properties(
-        performance/kernels/native_quantised_dispatch/ROCmTrainerVerification.hip
-        PROPERTIES LANGUAGE HIP
-    )
-    target_sources(v2_perf_moe_verifier_prefill PRIVATE
-        performance/kernels/native_quantised_dispatch/ROCmTrainerVerification.hip
-    )
-endif()
-if(HAVE_CUDA)
-    target_sources(v2_perf_moe_verifier_prefill PRIVATE
-        performance/kernels/native_quantised_dispatch/CUDATrainerVerification.cu
-    )
-endif()
 target_link_libraries(v2_perf_moe_verifier_prefill
     llaminar2_core
     GTest::gtest
@@ -14305,10 +14311,13 @@ target_compile_definitions(v2_perf_moe_verifier_prefill PRIVATE
     LLAMINAR_NATIVE_QUANTISED_QWEN_RELEASE_CATALOG_PATH="${LLAMINAR_NATIVE_QUANTISED_QWEN_RELEASE_CATALOG}"
 )
 if(HAVE_CUDA)
-    target_link_libraries(v2_perf_moe_verifier_prefill CUDA::cudart)
+    target_link_libraries(v2_perf_moe_verifier_prefill
+        v2_cuda_trainer_verification
+        CUDA::cudart)
 endif()
 if(HAVE_ROCM)
     target_link_libraries(v2_perf_moe_verifier_prefill
+        v2_rocm_trainer_verification
         rocprofiler-sdk-roctx::rocprofiler-sdk-roctx)
 endif()
 add_v2_test(V2_Perf_MoEVerifierPrefill
@@ -14337,9 +14346,9 @@ endif()
 if(HAVE_CUDA)
     add_executable(v2_integration_cuda_trainer_verification
         integration/native_quantised_dispatch/Test__CUDATrainerVerification.cpp
-        performance/kernels/native_quantised_dispatch/CUDATrainerVerification.cu
     )
     target_link_libraries(v2_integration_cuda_trainer_verification PRIVATE
+        v2_cuda_trainer_verification
         GTest::gtest
         GTest::gtest_main
         CUDA::cudart
@@ -14361,9 +14370,9 @@ endif()
 if(HAVE_ROCM)
     add_executable(v2_integration_rocm_trainer_verification
         integration/native_quantised_dispatch/Test__ROCmTrainerVerification.cpp
-        performance/kernels/native_quantised_dispatch/ROCmTrainerVerification.hip
     )
     target_link_libraries(v2_integration_rocm_trainer_verification PRIVATE
+        v2_rocm_trainer_verification
         GTest::gtest
         GTest::gtest_main
         hip::host
@@ -15986,12 +15995,10 @@ if(HAVE_CUDA)
 endif()
 
 add_executable(v2_perf_cuda_native_quantised_gemm performance/kernels/cuda/gemm/Perf__CUDANativeQuantisedGemm.cpp)
-if(HAVE_CUDA)
-    target_sources(v2_perf_cuda_native_quantised_gemm PRIVATE
-        performance/kernels/native_quantised_dispatch/CUDATrainerVerification.cu
-    )
-endif()
 target_link_libraries(v2_perf_cuda_native_quantised_gemm llaminar2_core GTest::gtest GTest::gtest_main)
+if(HAVE_CUDA)
+    target_link_libraries(v2_perf_cuda_native_quantised_gemm v2_cuda_trainer_verification)
+endif()
 target_include_directories(v2_perf_cuda_native_quantised_gemm PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../../external/vendor)
 target_compile_definitions(v2_perf_cuda_native_quantised_gemm PRIVATE
@@ -26054,9 +26061,9 @@ if(HAVE_ROCM)
     # Outputs codebook-tagged candidate rows and best variant per shape for dispatch heuristic tuning.
     add_executable(v2_perf_native_quantised_sweep
         performance/kernels/rocm/Perf__NativeQuantised_Sweep.cpp
-        performance/kernels/native_quantised_dispatch/ROCmTrainerVerification.hip
     )
     target_link_libraries(v2_perf_native_quantised_sweep
+        v2_rocm_trainer_verification
         rocprofiler-sdk-roctx::rocprofiler-sdk-roctx
         llaminar2_core
         GTest::gtest
