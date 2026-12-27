@@ -194,7 +194,8 @@ struct CUDAServingWindowDevice::Impl
         for (const auto &s : g.pages.sections) sections.push_back({s.offset, s.lead_bytes, s.row_bytes, s.row_tokens});
         upload(at<CopiedSection>("sections"), sections.data(), sections.size() * sizeof(CopiedSection));
         std::vector<StateSpan> spans;
-        if (images)
+        // Seats have state also where no memory is left to save any: a lower tier copies it from and to the seats.
+        if (g.state_spans)
         {
             std::uint64_t offset = 0;
             for (const auto &span : recurrent->spans())
@@ -218,8 +219,8 @@ struct CUDAServingWindowDevice::Impl
         window = {state_at, at<serving_step::Window>("window"), at<WindowOrder>("order"), at<std::int32_t>("sampled"), pool_at, g.pages.frame_bytes,
             at<CopiedSection>("sections"), static_cast<std::uint32_t>(g.pages.sections.size()),
             {at<serving_penalty::DrySettings>("dry"), at<std::uint32_t>("matches"), at<std::uint32_t>("penalties")}, {}};
-        if (images)
-            window.states = {at<StateSpan>("state_spans"), static_cast<std::uint32_t>(spans.size()), static_cast<std::uint8_t *>(images->getBuffer("images")), g.state_bytes};
+        if (g.state_spans)
+            window.states = {at<StateSpan>("state_spans"), static_cast<std::uint32_t>(spans.size()), images ? static_cast<std::uint8_t *>(images->getBuffer("images")) : nullptr, g.state_bytes};
         if (g.cards > 1u) window.group = {at<serving_group::Words>("group"), at<float>("group_seen"), cards.abort, g.cards};
         input = {at<std::int32_t>("body_tokens"), at<std::int32_t>("body_positions"), at<std::uint32_t>("fed"), g.most_drafts ? at<std::int32_t>("body_drafts") : nullptr,
             at<paged_attention::DecodeWork>("decode"), at<paged_attention::PrefillWork>("piece")};
@@ -597,8 +598,10 @@ const ServingPageBuffer *CUDAServingWindowDevice::collect(int seat, std::uint32_
         auto &to = d.downward;
         const auto stream = static_cast<cudaStream_t>(d.stream);
         const std::size_t pages = (rows + d.g.page_rows - 1u) / d.g.page_rows;
-        if (pages > to.capacity() || (state != ServingStateSource::None && to.image.empty()) || (state == ServingStateSource::Checkpoint && !d.images))
+        if (pages > to.capacity() || (state != ServingStateSource::None && to.image.empty()))
             throw std::invalid_argument("rows of a request cannot be collected at once");
+        // Without room for saved states there is none for this request, which is what zero image tokens say.
+        if (state == ServingStateSource::Checkpoint && !d.images) state = ServingStateSource::None;
         const auto get = [&](void *bytes, const void *from, std::size_t size) {
             if (!d.backend->deviceToHostOnStream(bytes, from, size, d.ordinal, d.stream)) throw std::runtime_error("rows of a request could not be copied from the GPU");
         };

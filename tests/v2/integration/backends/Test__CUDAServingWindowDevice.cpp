@@ -373,12 +373,13 @@ TEST_F(Test__CUDAServingWindowDevice, PacedForcedAndCancelledRequestsDoNotDistur
 TEST_F(Test__CUDAServingWindowDevice, PagesThatWentDownAndUpGiveTheSameTokens)
 {
     onDevice([](IWorkerGPUContext &context) {
-        for (const bool recurrent : {false, true})
+        // Without room for a saved state a request still takes its own state down and up.
+        for (const auto &checkpoints : {std::optional<std::uint32_t>{}, {2u}, {0u}})
             for (const auto format : {KVStorageFormat::FP16, KVStorageFormat::TQ4})
             {
+                const bool recurrent = checkpoints.has_value();
                 if (recurrent && format != KVStorageFormat::FP16) continue;
-                SCOPED_TRACE(std::string(recurrent ? "recurrent, " : "attention only, ") + KVStorageFormatName(format));
-                const std::optional<std::uint32_t> checkpoints = recurrent ? std::optional<std::uint32_t>(2) : std::nullopt;
+                SCOPED_TRACE(std::string(recurrent ? "recurrent with " + std::to_string(*checkpoints) + " checkpoints, " : "attention only, ") + KVStorageFormatName(format));
                 std::mt19937 random(83 + recurrent);
                 std::vector<ServingBatchRequest> requests;
                 for (std::uint64_t id = 1; id <= 40; ++id)
@@ -417,7 +418,7 @@ TEST_F(Test__CUDAServingWindowDevice, PagesThatWentDownAndUpGiveTheSameTokens)
                     std::printf("start %d: %lu suspensions, %u rows down, %u stagings, %u whole and %u partial prompts from the tier\n", start,
                         static_cast<unsigned long>(server.session.occupancy().suspensions), tier.written, tier.readings, tier.whole, tier.parts);
                 }
-                EXPECT_GT(tier.parts, 0u);
+                if (!recurrent || *checkpoints) { EXPECT_GT(tier.parts, 0u); }
                 EXPECT_GT(tier.whole, 0u);
             }
     });
@@ -430,10 +431,12 @@ TEST_F(Test__CUDAServingWindowDevice, PagesThatWentDownAndUpGiveTheSameTokens)
 TEST_F(Test__CUDAServingWindowDevice, RamAndDiskGiveTheSameTokens)
 {
     onDevice([](IWorkerGPUContext &context) {
-        for (const auto &[recurrent, format] : {std::pair{false, KVStorageFormat::FP16}, {false, KVStorageFormat::FP32}, {false, KVStorageFormat::Q8_1}, {false, KVStorageFormat::TQ4}, {true, KVStorageFormat::FP16}})
+        using Case = std::pair<std::optional<std::uint32_t>, KVStorageFormat>;
+        for (const auto &[checkpoints, format] : {Case{std::nullopt, KVStorageFormat::FP16}, Case{std::nullopt, KVStorageFormat::FP32}, Case{std::nullopt, KVStorageFormat::Q8_1},
+                 Case{std::nullopt, KVStorageFormat::TQ4}, Case{2u, KVStorageFormat::FP16}, Case{0u, KVStorageFormat::FP16}})
         {
-            SCOPED_TRACE(std::string(recurrent ? "recurrent, " : "attention only, ") + KVStorageFormatName(format));
-            const std::optional<std::uint32_t> checkpoints = recurrent ? std::optional<std::uint32_t>(2) : std::nullopt;
+            const bool recurrent = checkpoints.has_value();
+            SCOPED_TRACE(std::string(recurrent ? "recurrent with " + std::to_string(*checkpoints) + " checkpoints, " : "attention only, ") + KVStorageFormatName(format));
             std::mt19937 random(131 + recurrent);
             std::vector<ServingBatchRequest> requests;
             for (std::uint64_t id = 1; id <= 60; ++id)

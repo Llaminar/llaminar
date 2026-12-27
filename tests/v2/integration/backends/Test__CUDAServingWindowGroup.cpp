@@ -254,9 +254,11 @@ TEST(CUDAServingWindowGroup, SharedPrefixesAndDraftsGiveTheSame)
 
 TEST(CUDAServingWindowGroup, SuspendedRequestsGiveTheSame)
 {
-    for (const bool recurrent : {false, true})
+    // Without room for a saved state a request still takes its own state down and up.
+    for (const auto &checkpoints : {std::optional<std::uint32_t>{}, {2u}, {0u}})
     {
-        const auto checkpoints = recurrent ? std::optional<std::uint32_t>(2) : std::nullopt;
+        const bool recurrent = checkpoints.has_value();
+        SCOPED_TRACE(recurrent ? std::to_string(*checkpoints) + " checkpoints" : "attention only");
         std::mt19937 random(83 + recurrent);
         auto requests = traffic(40, 83 + recurrent);
         for (auto &r : requests)
@@ -288,7 +290,7 @@ TEST(CUDAServingWindowGroup, SuspendedRequestsGiveTheSame)
             }
             EXPECT_GT(server.session->occupancy().suspensions, 0u) << "the pool was meant to be too small";
         }
-        EXPECT_GT(tier.parts, 0u);
+        if (!recurrent || *checkpoints) { EXPECT_GT(tier.parts, 0u); }
         EXPECT_GT(tier.whole, 0u);
     }
 }
