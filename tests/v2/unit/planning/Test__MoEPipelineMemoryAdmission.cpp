@@ -345,8 +345,8 @@ TEST(MoEPipelineMemoryAdmission, CandidatePricesTheCommunicatorsOfEveryStageOnce
     {
         SCOPED_TRACE(width);
         // Three stages on the same CUDA cards: one communicator each, or none with a single card.
-        const auto expected = nativeCollectiveUpperBytes(DeviceType::CUDA, width > 1 ? 3 : 0).value();
-        EXPECT_EQ(expected, width > 1 ? 2048 * mib : 0u);
+        const auto expected = nativeCollectiveUpperBytes(DeviceType::CUDA, width > 1 ? 3 : 0, false, true).value();
+        EXPECT_EQ(expected, width > 1 ? 1792 * mib : 0u);
         const auto admitted = AdmittedOrchestrationCandidate::admit(threeStageProposal(source, width), source, policy());
         for (const auto &device : admitted.devicePlans()) EXPECT_EQ(device.native_collective_bytes, expected) << device.device.toString();
         for (int card = 0; card < width; ++card)

@@ -1056,7 +1056,7 @@ namespace llaminar2
             const auto taken = before[i] - (*free_after)[i];
             const auto device = DeviceId::cuda(device_ordinals_[i]);
             const auto bound = static_cast<long long>(nativeCollectiveUpperBytes(
-                DeviceType::CUDA, 1, NativeCollectiveProcessMemory::heldBytes(device) != 0u).value());
+                DeviceType::CUDA, 1, NativeCollectiveProcessMemory::heldBytes(device) != 0u, num_devices_ == 2).value());
             const auto held = NativeCollectiveProcessMemory::charge(device, taken);
             charged_setup_bytes_.push_back(static_cast<std::size_t>(std::max(taken, 0ll)));
             LOG_INFO("[NCCLCoordinator] Setup memory on cuda:" << device_ordinals_[i] << ": this communicator "

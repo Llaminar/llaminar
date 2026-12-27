@@ -1927,7 +1927,7 @@ bool OrchestrationRunner::buildExecutionPlan()
             const auto device = address.toLocalDeviceId();
             if (!device.is_gpu()) return true; // Not a native collective.
             const auto held = NativeCollectiveProcessMemory::heldBytes(device);
-            const auto bound = nativeCollectiveUpperBytes(device.type, 1, held != 0u);
+            const auto bound = nativeCollectiveUpperBytes(device.type, 1, held != 0u, devices.size() == 2);
             if (!bound) continue;
             const auto &gpus = cluster_inventory_.ranks.at(plan_.rank).gpus;
             const auto observed = std::find_if(gpus.begin(), gpus.end(), [&](const auto &gpu)

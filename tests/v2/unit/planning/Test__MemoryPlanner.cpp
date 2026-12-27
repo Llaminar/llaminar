@@ -2747,6 +2747,8 @@ TEST(Test__MemoryPlanner, NativeCollectiveBoundsCoverTheMeasuredAmounts)
     constexpr std::size_t mib = std::size_t{1} << 20;
     EXPECT_GE(nativeCollectiveUpperBytes(DeviceType::CUDA, 1).value(), 710 * mib);
     EXPECT_GE(nativeCollectiveUpperBytes(DeviceType::CUDA, 1, true).value(), 292 * mib);
+    EXPECT_EQ(nativeCollectiveUpperBytes(DeviceType::CUDA, 1, false, true).value(), 768 * mib);
+    EXPECT_EQ(nativeCollectiveUpperBytes(DeviceType::CUDA, 1, true, true).value(), 512 * mib) << "a further one costs the same for a pair";
     EXPECT_EQ(nativeCollectiveUpperBytes(DeviceType::CUDA, 2).value(), 1536 * mib);
     EXPECT_EQ(nativeCollectiveUpperBytes(DeviceType::CUDA, 0).value(), 0u);
     EXPECT_FALSE(nativeCollectiveUpperBytes(DeviceType::ROCm, 1));
@@ -2762,9 +2764,14 @@ TEST(Test__MemoryPlanner, NativeCollectiveBoundsCountTheCommunicatorsOfEachCard)
     EXPECT_TRUE(nativeCollectiveBounds({{a}, {a, DeviceId::cpu()}, {r, DeviceId::rocm(1)}}).empty());
     const auto bounds = nativeCollectiveBounds({{a, b}, {b, c}, {a, b}, {c}});
     ASSERT_EQ(bounds.size(), 3u);
-    EXPECT_EQ(bounds[0].device, a); EXPECT_EQ(bounds[0].bytes, 1536 * mib);
-    EXPECT_EQ(bounds[1].device, b); EXPECT_EQ(bounds[1].bytes, 2048 * mib);
-    EXPECT_EQ(bounds[2].device, c); EXPECT_EQ(bounds[2].bytes, 1024 * mib);
+    EXPECT_EQ(bounds[0].device, a); EXPECT_EQ(bounds[0].bytes, 1280 * mib);
+    EXPECT_EQ(bounds[1].device, b); EXPECT_EQ(bounds[1].bytes, 1792 * mib);
+    EXPECT_EQ(bounds[2].device, c); EXPECT_EQ(bounds[2].bytes, 768 * mib);
+    // Nobody knows which communicator is the first, so one larger group decides for all of its cards.
+    const auto mixed = nativeCollectiveBounds({{a, b}, {a, b, c}});
+    ASSERT_EQ(mixed.size(), 3u);
+    EXPECT_EQ(mixed[0].bytes, 1536 * mib);
+    EXPECT_EQ(mixed[2].bytes, 1024 * mib);
 }
 
 /** @test Missing owners, duplicate identities, overflow and unmeasured large banks reject. */

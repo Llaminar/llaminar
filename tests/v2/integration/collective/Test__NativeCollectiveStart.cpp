@@ -72,7 +72,7 @@ void expectPlanned(const IOrchestrationRunner &runner)
         const auto device = DeviceId::cuda(card);
         const auto held = NativeCollectiveProcessMemory::heldBytes(device);
         EXPECT_GT(held, 100 * kMiB);
-        EXPECT_LE(held, nativeCollectiveUpperBytes(DeviceType::CUDA, 1).value());
+        EXPECT_LE(held, nativeCollectiveUpperBytes(DeviceType::CUDA, 1, false, true).value());
         EXPECT_EQ(planned[card], held) << "nothing was held at the first reading of this process";
         const auto *bom = runner.physicalMemoryAuthority()->admission()->plan().find({0, device});
         ASSERT_NE(bom, nullptr);
@@ -138,6 +138,6 @@ TEST(Test__NativeCollectiveStart, RefusedNormalRetainedAndAfterReset_CUDA2)
         const auto held = NativeCollectiveProcessMemory::heldBytes(DeviceId::cuda(card));
         EXPECT_GT(before.at(card), 0u) << "the library kept a part for the process";
         EXPECT_GT(held, nativeCollectiveUpperBytes(DeviceType::CUDA, 1, true).value()) << "more than a further communicator takes";
-        EXPECT_LE(held, nativeCollectiveUpperBytes(DeviceType::CUDA, 1).value());
+        EXPECT_LE(held, nativeCollectiveUpperBytes(DeviceType::CUDA, 1, false, true).value());
     }
 }

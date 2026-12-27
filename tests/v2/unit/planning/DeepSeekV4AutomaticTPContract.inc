@@ -180,7 +180,7 @@ TEST(DeepSeekV4TopologyAdmission, AutomaticDenseCUDACompetesAndMatchesAuthoredPl
     // additional to the 4-byte NCCL control, not a replacement for it. The bound
     // of the library itself is behind all of it, once per card.
     const auto &bill = authored.physicalAdmission().plan();
-    const auto library = *nativeCollectiveUpperBytes(DeviceType::CUDA, 1);
+    const auto library = *nativeCollectiveUpperBytes(DeviceType::CUDA, 1, false, true);
     for (const auto device : {DeviceId::cuda(0), DeviceId::cuda(1)})
     {
         const auto *gpu = bill.find({0, device});
