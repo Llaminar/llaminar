@@ -35,7 +35,8 @@ function(v2_cpu_secondary_envelope processor envelope flags_output definitions_o
         # Baseline x86-64 (SSE2) code generation, independent of the compiler's
         # configured default -march, with every optional envelope feature absent.
         set(flags "-march=x86-64")
-        set(definitions LLAMINAR_COMPILED_WITH_AVX2=0 LLAMINAR_COMPILED_WITH_AVX512=0 LLAMINAR_COMPILED_WITH_AMX=0
+        set(definitions LLAMINAR_COMPILED_WITH_AVX2=0 LLAMINAR_COMPILED_WITH_AVX512=0
+            LLAMINAR_COMPILED_WITH_AMX=0
             LLAMINAR_COMPILED_WITH_NEON=0 LLAMINAR_COMPILED_WITH_NEON_DOTPROD=0
             LLAMINAR_COMPILED_WITH_NEON_I8MM=0 LLAMINAR_COMPILED_WITH_FP16FML=0)
     else()
