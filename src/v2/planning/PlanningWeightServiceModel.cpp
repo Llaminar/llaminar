@@ -15,6 +15,7 @@
 #include "execution/moe/MoEOverlayCapacityResolver.h"
 #include "execution/moe/MoEExpertShardCohort.h"
 #include "AutomaticPlanningStartup.h"
+#include "loaders/ModelLoader.h"
 #include "tensors/NativeQuantisedFormatInfo.h"
 #include <algorithm>
 #include <cmath>
@@ -169,6 +170,7 @@ namespace llaminar2
         std::vector<PlanningWeightServiceSample> selected;
         std::optional<AutomaticOrchestrationRequest> request;
         bool separate_host_source = false;
+        bool measure_storage_read = false;
         acceptPlanningCostPreparation(context.mpi(), [&] {
             const bool include_mtp_predictor =
                 context.metadata().memoryProfile().mtp_layer_count > 0 &&
@@ -183,6 +185,9 @@ namespace llaminar2
             });
             separate_host_source=immutable && !request->allows(DeviceType::CPU) &&
                 !policy.isFixedHeadSharded() && policy.storage!=ImmutableRowStoragePreference::VRAM;
+            measure_storage_read = immutable && !policy.isFixedHeadSharded() &&
+                policy.storage != ImmutableRowStoragePreference::VRAM &&
+                policy.storage != ImmutableRowStoragePreference::RAM;
         });
         auto memory = PlanningKernelServiceCatalog::collect(context.mpi(), context.inventory(), *request,
             PlanningStreamingServicePlan{});
@@ -197,6 +202,18 @@ namespace llaminar2
         });
         if(host_request)host_source_memory=PlanningKernelServiceCatalog::collect(
             context.mpi(),context.inventory(),*host_request,PlanningStreamingServicePlan{});
+        // Cold SSD/file random-read service is measured independently on the real
+        // immutable-table artifact whenever mmap backing can be admitted; DRAM
+        // streaming bandwidth is never used as a proxy for SSD reads.
+        std::optional<PlanningStorageReadCatalog> storage_read;
+        if (measure_storage_read)
+        {
+            storage_read = PlanningStorageReadCatalog::collect(
+                context.mpi(), context.inventory(), [&]() {
+                    return PlanningStorageReadRequest::fromSource(
+                        context.rootSource().loader().immutableRowTableSource());
+                });
+        }
         std::vector<PlanningKernelServiceCatalog> kernels;
         for (const auto &sample : selected)
         {
@@ -235,12 +252,17 @@ namespace llaminar2
             });
         }
         if (!context.isRoot()) return std::nullopt;
-        return PlanningWeightServiceModel(std::move(*memory), std::move(kernels),std::move(host_source_memory));
+        return PlanningWeightServiceModel(std::move(*memory), std::move(kernels),
+            std::move(host_source_memory), std::move(storage_read));
     }
 
     PlanningWeightServiceModel::PlanningWeightServiceModel(PlanningKernelServiceCatalog memory,
-        std::vector<PlanningKernelServiceCatalog> kernels,std::optional<PlanningKernelServiceCatalog> host_source_memory)
-        : memory_(std::move(memory)), kernels_(std::move(kernels)),host_source_memory_(std::move(host_source_memory))
+        std::vector<PlanningKernelServiceCatalog> kernels,
+        std::optional<PlanningKernelServiceCatalog> host_source_memory,
+        std::optional<PlanningStorageReadCatalog> storage_read)
+        : memory_(std::move(memory)), kernels_(std::move(kernels)),
+          host_source_memory_(std::move(host_source_memory)),
+          storage_read_(std::move(storage_read))
     {
         if (!std::holds_alternative<PlanningStreamingServicePlan>(memory_.source()) || kernels_.empty())
             throw std::invalid_argument("Weight service needs independent streaming and kernel catalogs");
@@ -322,6 +344,19 @@ namespace llaminar2
         const auto &catalog=device.is_cpu() && host_source_memory_ ? *host_source_memory_ : memory_;
         return std::get<PlanningMemoryBandwidthObservation>(catalog.serviceFor(rank, device).observation)
             .service.secondsFor(PlanningWorkUnit::Bytes, bytes);
+    }
+
+    bool PlanningWeightServiceModel::hasStorageReadService(int rank) const noexcept
+    {
+        return storage_read_.has_value() && storage_read_->hasRank(rank);
+    }
+
+    double PlanningWeightServiceModel::storageReadSeconds(int rank, size_t row_bytes, size_t queries) const
+    {
+        if (!storage_read_)
+            throw std::invalid_argument(
+                "Immutable lookup cold SSD read cost lacks measured storage/random-read service; DRAM bandwidth cannot price SSD");
+        return storage_read_->secondsFor(rank, row_bytes, queries);
     }
 
     double PlanningWeightServiceModel::projectionSeconds(int rank, DeviceId device,

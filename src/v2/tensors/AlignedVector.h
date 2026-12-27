@@ -90,7 +90,7 @@ namespace llaminar2
         {
             Heap,
             AnonymousPageMapping,
-            ExactNodePageMapping, ///< Guarded anonymous root, with THP disabled before first touch.
+            ExactNodePageMapping, ///< Base-page (MADV_NOHUGEPAGE) anonymous root for exact-node NUMA binding.
         };
 
         // ========== Constructors ==========
@@ -809,6 +809,49 @@ namespace llaminar2
                 if (!ptr)
                     throw std::bad_alloc();
             }
+            else if (storage_kind == StorageKind::ExactNodePageMapping)
+            {
+#ifdef __linux__
+                // MPOL_BIND alone does not ensure local THP placement on all
+                // supported kernels under high-order fragmentation. Establish
+                // base pages (MADV_NOHUGEPAGE) while PROT_NONE before enabling
+                // read/write or first touch so khugepaged cannot collapse across
+                // neighbors. Unlike AnonymousPageMapping (which enables THP and
+                // requires PROT_NONE guards), base-page roots omit guard VMAs so
+                // Linux vma_merge() coalesces adjacent roots bound to the same
+                // NUMA node instead of exhausting vm.max_map_count on MoE models
+                // with tens of thousands of per-expert allocations. Roots bound
+                // to different NUMA nodes carry distinct mempolicies and never
+                // merge in the kernel.
+                void *mapping = ::mmap(
+                    nullptr,
+                    aligned_bytes,
+                    PROT_NONE,
+                    MAP_PRIVATE | MAP_ANONYMOUS,
+                    -1,
+                    0);
+                if (mapping == MAP_FAILED)
+                    throw std::bad_alloc();
+                if (::madvise(mapping, aligned_bytes, MADV_NOHUGEPAGE) != 0)
+                {
+                    const int error = errno;
+                    if (::munmap(mapping, aligned_bytes) != 0)
+                        std::terminate();
+                    throw std::system_error(error, std::generic_category(), "Exact CPU root base-page policy");
+                }
+                if (::mprotect(mapping, aligned_bytes, PROT_READ | PROT_WRITE) != 0)
+                {
+                    if (::munmap(mapping, aligned_bytes) != 0)
+                        std::terminate();
+                    throw std::bad_alloc();
+                }
+                ptr = mapping;
+#else
+                (void)aligned_bytes;
+                throw std::runtime_error(
+                    "AlignedVector exact-node page mappings require Linux");
+#endif
+            }
             else
             {
 #ifdef __linux__
@@ -841,19 +884,6 @@ namespace llaminar2
                 {
                     ::munmap(reservation, reserved_bytes);
                     throw std::bad_alloc();
-                }
-                // MPOL_BIND alone does not ensure local THP placement on all
-                // supported kernels under high-order fragmentation. Establish
-                // base pages for this exact-node root before first touch, not
-                // as a retry after any remotely placed bytes. Keep the existing
-                // fault policy and certify every page before publication.
-                if (storage_kind == StorageKind::ExactNodePageMapping &&
-                    ::madvise(ptr, aligned_bytes, MADV_NOHUGEPAGE) != 0)
-                {
-                    const int error = errno;
-                    if (::munmap(reservation, reserved_bytes) != 0)
-                        std::terminate();
-                    throw std::system_error(error, std::generic_category(), "Exact CPU root base-page policy");
                 }
                 // Keep exactly one inaccessible page on either side. Their
                 // extent is derived on release, so moves need no extra owner.
@@ -901,8 +931,14 @@ namespace llaminar2
                 return;
             }
 #ifdef __linux__
+            if (storage_kind == StorageKind::ExactNodePageMapping)
+            {
+                if (allocation_bytes == 0 || ::munmap(ptr, allocation_bytes) != 0)
+                    std::terminate();
+                return;
+            }
             const size_t page = runtimePageSize();
-            // The mapped owner includes two inaccessible virtual guards;
+            // The guarded AnonymousPageMapping owner includes two inaccessible virtual guards;
             // allocation_bytes continues to describe physical payload capacity.
             auto *mapping = reinterpret_cast<std::uint8_t *>(ptr) - page;
             if (allocation_bytes == 0 ||

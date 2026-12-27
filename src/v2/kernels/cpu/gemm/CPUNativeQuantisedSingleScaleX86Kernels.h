@@ -70,9 +70,18 @@ namespace llaminar2::cpu::native_quantised
             std::uint16_t high;
             std::memcpy(&low, planes + column / 2, sizeof(low));
             std::memcpy(&high, planes + 32 + column / 4, sizeof(high));
-            const auto bytes = _pdep_u64(low, 0x0f0f0f0f0f0f0f0full) |
-                _pdep_u64(high, 0x3030303030303030ull);
-            return std::bit_cast<I>(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(bytes)));
+            // Pure SIMD unpack avoids microcoded 18-cycle PDEP on AMD Zen 1/2 while remaining 100% bit-identical.
+            const __m128i lo_raw = _mm_cvtsi32_si128(static_cast<int>(low));
+            const __m128i lo_nib = _mm_and_si128(
+                _mm_unpacklo_epi8(lo_raw, _mm_srli_epi16(lo_raw, 4)), _mm_set1_epi8(15));
+            const __m256i lo_lanes = _mm256_cvtepu8_epi32(lo_nib);
+            const __m256i hi_lanes = _mm256_slli_epi32(
+                _mm256_and_si256(
+                    _mm256_srlv_epi32(_mm256_set1_epi32(static_cast<int>(high)),
+                                      _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14)),
+                    _mm256_set1_epi32(3)),
+                4);
+            return std::bit_cast<I>(_mm256_or_si256(lo_lanes, hi_lanes));
         }
     }
 
@@ -149,7 +158,9 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
      * AVX-512 has 32 vector registers, AVX2 sixteen.
      */
     template <int Codebook, int Lanes, std::size_t Rows>
-    inline constexpr int kSingleScaleStrips = Lanes == 16 && Rows == 1 ? (Codebook == 11 ? 2 : 4) : 1;
+    inline constexpr int kSingleScaleStrips =
+        Lanes == 16 && Rows == 1 ? (Codebook == 11 ? 2 : 4)
+        : (Lanes == 8 && Rows == 1 && Codebook == 7 ? 2 : 1);
 
     /**
      * @brief Physical identity of a single-scale coded leaf.
@@ -237,8 +248,7 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
         constexpr int bits = 0x08040201 << (4 * (Group % 2));
         if constexpr (Lanes == 8)
         {
-            const __m256i grid = _mm256_i32gather_epi32(reinterpret_cast<const int *>(kIQ3SGridPlus16.data()),
-                                                        std::bit_cast<__m256i>(index), 4);
+            const __m256i grid = std::bit_cast<__m256i>(SIMD<8>::grid4(kIQ3SGridPlus16.data(), index));
             // Negated bytes: 32 - u == (u ^ 0xff) + 33 (mod 256) where the sign is set.
             const __m256i mask = _mm256_set1_epi32(bits);
             const __m256i negative = _mm256_cmpeq_epi8(_mm256_and_si256(std::bit_cast<__m256i>(signs), mask), mask);
@@ -394,6 +404,366 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
         // plan's int arithmetic.
         requireSuperblockWalk(begin, end, geometry.blocks_per_row, geometry.phase);
         const std::uint8_t *const row_base = packed.interleavedBase() + geometry.blockOffset(chunk, 0);
+        if constexpr (Codebook == 7 && Lanes == 8 && Rows == 1 && !SingleSubchunk)
+        {
+            // Single-linear-pass block-outer Q5_K M=1 AVX2 kernel: walks the 64-col chunk
+            // monotonically once (100% sequential DRAM stream), keeps acc_buf[8][8] (256B)
+            // and superblock (d, dmin) (512B) in L1d, and computes 4-group INT16 pair sums
+            // per 8-col strip in <= 11 live YMMs (zero hot-loop spills, 2 vpmaddwd/strip/block).
+            const __m256i q5_shuf = _mm256_setr_epi32(
+                0, 0, 0x01010101, 0x01010101, 0x02020202, 0x02020202, 0x03030303, 0x03030303);
+            const __m256i q5_masks = _mm256_setr_epi32(
+                0x08040201, 0x80402010, 0x08040201, 0x80402010,
+                0x08040201, 0x80402010, 0x08040201, 0x80402010);
+            const __m256i q5_v16 = _mm256_set1_epi8(16);
+            const __m256i mask0f = _mm256_set1_epi8(0x0F);
+            const __m256i ones16 = _mm256_set1_epi16(1);
+            alignas(32) float reduced_buf[8][8]{};
+            alignas(32) float acc_buf[8][8];
+            alignas(32) float sb_d[8][8], sb_dmin[8][8];
+            int cur_sb_end = -1;
+            const int partition_count = Tree == Reduction::OrderedPartitions ? partitions : 1;
+            for (int partition = 0; partition < partition_count; ++partition)
+            {
+#pragma GCC unroll 8
+                for (int s = 0; s < 8; ++s)
+                    _mm256_store_ps(acc_buf[s],
+                        (Tree == Reduction::Contiguous && accumulate)
+                            ? _mm256_loadu_ps(output[0] + s * 8) : _mm256_setzero_ps());
+                const int first = Tree == Reduction::OrderedPartitions ? begin + partition * blocks_per_partition : begin;
+                const int last = Tree == Reduction::OrderedPartitions ? std::min(first + blocks_per_partition, end) : end;
+                for (int kb = first; kb < last;)
+                {
+                    if (kb >= cur_sb_end)
+                    {
+                        cur_sb_end = static_cast<int>(geometry.superblockEnd(kb));
+                        const std::uint8_t *const header = row_base + geometry.headerOffset(0, kb);
+                        for (int s = 0; s < 8; ++s)
+                        {
+                            const I word = L::template superblockWords<7>(header, s * 8);
+                            const F d_v = L::half(word);
+                            const F dm_v = L::half(word >> 16);
+                            std::memcpy(sb_d[s], &d_v, sizeof(F));
+                            std::memcpy(sb_dmin[s], &dm_v, sizeof(F));
+                        }
+                    }
+                    const int sub_end = std::min(last, cur_sb_end);
+                    const std::uint8_t *unit = row_base + geometry.blockOffset(0, kb);
+                    for (; kb < sub_end; ++kb, unit += block_stride)
+                    {
+                        const char *const pf = reinterpret_cast<const char *>(
+                            unit + ((kb + 1 < end) ? block_stride : 0u));
+                        const Q8_1Block &a = activation[0][kb];
+                        const float scale_a = nativeQuantisedFP16ScaleToFP32(a.d);
+                        auto q5_hi_vec = [&](const std::uint8_t *fifth) noexcept -> __m256i {
+                            std::uint32_t pk;
+                            std::memcpy(&pk, fifth, sizeof(pk));
+                            const __m256i qh = _mm256_set1_epi32(static_cast<int>(pk));
+                            const __m256i eq = _mm256_cmpeq_epi8(
+                                _mm256_and_si256(_mm256_shuffle_epi8(qh, q5_shuf), q5_masks), q5_masks);
+                            return _mm256_and_si256(eq, q5_v16);
+                        };
+                        for (int z = 0; z < 4; ++z)
+                        {
+                            const int s0 = z * 2;
+                            const int col0 = z * 16;
+                            _mm_prefetch(pf + z * 256 + 0, _MM_HINT_T0);
+                            _mm_prefetch(pf + z * 256 + 128, _MM_HINT_T0);
+                            if (z == 0)
+                            {
+                                _mm_prefetch(pf + 1024, _MM_HINT_T0);
+                                _mm_prefetch(pf + 1152, _MM_HINT_T0);
+                                _mm_prefetch(pf + data_stride, _MM_HINT_T0);
+                            }
+                            const std::uint8_t *const nb = unit + col0 * 4;
+                            const std::uint8_t *const fb = unit + 1024 + col0 / 2;
+                            alignas(32) std::int32_t d0_buf[2][8];
+                            {
+                                __m256i s16_0 = _mm256_setzero_si256(), s16_1 = _mm256_setzero_si256();
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+                                for (int g = 0; g < 2; ++g)
+                                {
+                                    const __m256i a_lo = std::bit_cast<__m256i>(activationWord<I>(a, g));
+                                    const __m256i raw0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(nb + g * 256 + 0));
+                                    const __m256i raw1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(nb + g * 256 + 32));
+                                    s16_0 = _mm256_add_epi16(s16_0, _mm256_maddubs_epi16(
+                                        _mm256_or_si256(_mm256_and_si256(raw0, mask0f), q5_hi_vec(fb + 32 * g + 0)), a_lo));
+                                    s16_1 = _mm256_add_epi16(s16_1, _mm256_maddubs_epi16(
+                                        _mm256_or_si256(_mm256_and_si256(raw1, mask0f), q5_hi_vec(fb + 32 * g + 4)), a_lo));
+                                    const __m256i a_hi = std::bit_cast<__m256i>(activationWord<I>(a, g + 4));
+                                    s16_0 = _mm256_add_epi16(s16_0, _mm256_maddubs_epi16(
+                                        _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(raw0, 4), mask0f), q5_hi_vec(fb + 32 * (g + 4) + 0)), a_hi));
+                                    s16_1 = _mm256_add_epi16(s16_1, _mm256_maddubs_epi16(
+                                        _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(raw1, 4), mask0f), q5_hi_vec(fb + 32 * (g + 4) + 4)), a_hi));
+                                }
+                                _mm256_store_si256(reinterpret_cast<__m256i *>(d0_buf[0]), _mm256_madd_epi16(s16_0, ones16));
+                                _mm256_store_si256(reinterpret_cast<__m256i *>(d0_buf[1]), _mm256_madd_epi16(s16_1, ones16));
+                            }
+                            __m256i s16_0 = _mm256_setzero_si256(), s16_1 = _mm256_setzero_si256();
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+                            for (int g = 2; g < 4; ++g)
+                            {
+                                const __m256i a_lo = std::bit_cast<__m256i>(activationWord<I>(a, g));
+                                const __m256i raw0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(nb + g * 256 + 0));
+                                const __m256i raw1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(nb + g * 256 + 32));
+                                s16_0 = _mm256_add_epi16(s16_0, _mm256_maddubs_epi16(
+                                    _mm256_or_si256(_mm256_and_si256(raw0, mask0f), q5_hi_vec(fb + 32 * g + 0)), a_lo));
+                                s16_1 = _mm256_add_epi16(s16_1, _mm256_maddubs_epi16(
+                                    _mm256_or_si256(_mm256_and_si256(raw1, mask0f), q5_hi_vec(fb + 32 * g + 4)), a_lo));
+                                const __m256i a_hi = std::bit_cast<__m256i>(activationWord<I>(a, g + 4));
+                                s16_0 = _mm256_add_epi16(s16_0, _mm256_maddubs_epi16(
+                                    _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(raw0, 4), mask0f), q5_hi_vec(fb + 32 * (g + 4) + 0)), a_hi));
+                                s16_1 = _mm256_add_epi16(s16_1, _mm256_maddubs_epi16(
+                                    _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(raw1, 4), mask0f), q5_hi_vec(fb + 32 * (g + 4) + 4)), a_hi));
+                            }
+                            const __m256i dots_pair[2] = {
+                                _mm256_add_epi32(_mm256_load_si256(reinterpret_cast<const __m256i *>(d0_buf[0])), _mm256_madd_epi16(s16_0, ones16)),
+                                _mm256_add_epi32(_mm256_load_si256(reinterpret_cast<const __m256i *>(d0_buf[1])), _mm256_madd_epi16(s16_1, ones16))
+                            };
+#pragma GCC unroll 2
+                            for (int idx = 0; idx < 2; ++idx)
+                            {
+                                const int s = s0 + idx;
+                                const int col = s * 8;
+                                const I code = zeroExtendBytes<8>(unit + data_stride + col) |
+                                               (L::nibbles(unit + data_stride + 64, col) << 8);
+                                const F scale0 = L::staged(load<F>(sb_d[s]) * L::toFloat(code & 63));
+                                const F scale1 = L::staged(-load<F>(sb_dmin[s]) * L::toFloat((code >> 6) & 63));
+                                _mm256_store_ps(acc_buf[s], accumulateCorrectedSingleScaleBlockAVX2Static<Policy>(
+                                    _mm256_load_ps(acc_buf[s]), dots_pair[idx],
+                                    std::bit_cast<__m256>(scale0), a.sum_qs,
+                                    std::bit_cast<__m256>(scale1), scale_a));
+                            }
+                        }
+                    }
+                }
+                if constexpr (Tree == Reduction::OrderedPartitions)
+                {
+                    for (int s = 0; s < 8; ++s)
+                    {
+                        const __m256 v = _mm256_load_ps(acc_buf[s]);
+                        _mm256_store_ps(reduced_buf[s],
+                            partition == 0 ? v : addOrderedAVX2(_mm256_load_ps(reduced_buf[s]), v));
+                    }
+                }
+                else
+                {
+                    for (int s = 0; s < 8; ++s)
+                        _mm256_storeu_ps(output[0] + s * 8, _mm256_load_ps(acc_buf[s]));
+                }
+            }
+            if constexpr (Tree == Reduction::OrderedPartitions)
+            {
+                for (int s = 0; s < 8; ++s)
+                    _mm256_storeu_ps(output[0] + s * 8, _mm256_load_ps(reduced_buf[s]));
+            }
+            return;
+        }
+        if constexpr (Codebook == 7 && Lanes == 8 && Rows == 2 && !SingleSubchunk)
+        {
+            // Single-linear-pass block-outer Q5_K M=2 (TwoTermQ8 / grouped) AVX2 kernel:
+            // eliminates the 8-pass strided DRAM walk, processes 2 strips (16 cols = 64B full
+            // cache line) per z with shared activation broadcasts across both strips, SIMD high-bit
+            // spread, and 4-group INT16 accumulation (2 vpmaddwd/strip/row/block, <= 14 live YMMs).
+            const __m256i q5_shuf = _mm256_setr_epi32(
+                0, 0, 0x01010101, 0x01010101, 0x02020202, 0x02020202, 0x03030303, 0x03030303);
+            const __m256i q5_masks = _mm256_setr_epi32(
+                0x08040201, static_cast<int>(0x80402010u), 0x08040201, static_cast<int>(0x80402010u),
+                0x08040201, static_cast<int>(0x80402010u), 0x08040201, static_cast<int>(0x80402010u));
+            const __m256i q5_v16 = _mm256_set1_epi8(16);
+            const __m256i mask0f = _mm256_set1_epi8(0x0F);
+            const __m256i ones16 = _mm256_set1_epi16(1);
+            alignas(32) float reduced_buf[2][8][8]{};
+            alignas(32) float acc_buf[2][8][8];
+            alignas(32) float sb_d[8][8], sb_dmin[8][8];
+            int cur_sb_end = -1;
+            const int partition_count = Tree == Reduction::OrderedPartitions ? partitions : 1;
+            for (int partition = 0; partition < partition_count; ++partition)
+            {
+#pragma GCC unroll 2
+                for (int r = 0; r < 2; ++r)
+                    for (int s = 0; s < 8; ++s)
+                        _mm256_store_ps(acc_buf[r][s],
+                            (Tree == Reduction::Contiguous && accumulate)
+                                ? _mm256_loadu_ps(output[r] + s * 8) : _mm256_setzero_ps());
+                const int first = Tree == Reduction::OrderedPartitions ? begin + partition * blocks_per_partition : begin;
+                const int last = Tree == Reduction::OrderedPartitions ? std::min(first + blocks_per_partition, end) : end;
+                for (int kb = first; kb < last;)
+                {
+                    if (kb >= cur_sb_end)
+                    {
+                        cur_sb_end = static_cast<int>(geometry.superblockEnd(kb));
+                        const std::uint8_t *const header = row_base + geometry.headerOffset(0, kb);
+                        for (int s = 0; s < 8; ++s)
+                        {
+                            const I word = L::template superblockWords<7>(header, s * 8);
+                            const F d_v = L::half(word);
+                            const F dm_v = L::half(word >> 16);
+                            std::memcpy(sb_d[s], &d_v, sizeof(F));
+                            std::memcpy(sb_dmin[s], &dm_v, sizeof(F));
+                        }
+                    }
+                    const int sub_end = std::min(last, cur_sb_end);
+                    const std::uint8_t *unit = row_base + geometry.blockOffset(0, kb);
+                    for (; kb < sub_end; ++kb, unit += block_stride)
+                    {
+                        const char *const pf = reinterpret_cast<const char *>(
+                            unit + ((kb + 1 < end) ? block_stride : 0u));
+                        const Q8_1Block &a0 = activation[0][kb];
+                        const Q8_1Block &a1 = activation[1][kb];
+                        const float scale_a0 = nativeQuantisedFP16ScaleToFP32(a0.d);
+                        const float scale_a1 = nativeQuantisedFP16ScaleToFP32(a1.d);
+                        auto q5_hi_vec = [&](const std::uint8_t *fifth) noexcept -> __m256i {
+                            std::uint32_t pk;
+                            std::memcpy(&pk, fifth, sizeof(pk));
+                            const __m256i qh = _mm256_set1_epi32(static_cast<int>(pk));
+                            const __m256i eq = _mm256_cmpeq_epi8(
+                                _mm256_and_si256(_mm256_shuffle_epi8(qh, q5_shuf), q5_masks), q5_masks);
+                            return _mm256_and_si256(eq, q5_v16);
+                        };
+                        for (int z = 0; z < 4; ++z)
+                        {
+                            const int s0 = z * 2;
+                            const int col0 = z * 16;
+                            _mm_prefetch(pf + z * 64 + 0, _MM_HINT_T0);
+                            _mm_prefetch(pf + z * 64 + 256, _MM_HINT_T0);
+                            _mm_prefetch(pf + z * 64 + 512, _MM_HINT_T0);
+                            _mm_prefetch(pf + z * 64 + 768, _MM_HINT_T0);
+                            _mm_prefetch(pf + 1024 + z * 64, _MM_HINT_T0);
+                            if (z == 0)
+                            {
+                                _mm_prefetch(pf + data_stride, _MM_HINT_T0);
+                                _mm_prefetch(pf + data_stride + 64, _MM_HINT_T0);
+                            }
+                            const std::uint8_t *const nb = unit + col0 * 4;
+                            const std::uint8_t *const fb = unit + 1024 + col0 / 2;
+                            alignas(32) std::int32_t d0_buf[2][2][8];
+                            {
+                                __m256i s0_r0 = _mm256_setzero_si256(), s0_r1 = _mm256_setzero_si256();
+                                __m256i s1_r0 = _mm256_setzero_si256(), s1_r1 = _mm256_setzero_si256();
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+                                for (int g = 0; g < 2; ++g)
+                                {
+                                    {
+                                        const __m256i raw0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(nb + g * 256 + 0));
+                                        const __m256i w0l = _mm256_or_si256(_mm256_and_si256(raw0, mask0f), q5_hi_vec(fb + 32 * g + 0));
+                                        s0_r0 = _mm256_add_epi16(s0_r0, _mm256_maddubs_epi16(w0l, std::bit_cast<__m256i>(activationWord<I>(a0, g))));
+                                        s0_r1 = _mm256_add_epi16(s0_r1, _mm256_maddubs_epi16(w0l, std::bit_cast<__m256i>(activationWord<I>(a1, g))));
+                                        const __m256i w0h = _mm256_or_si256(
+                                            _mm256_and_si256(_mm256_srli_epi16(raw0, 4), mask0f), q5_hi_vec(fb + 32 * (g + 4) + 0));
+                                        s0_r0 = _mm256_add_epi16(s0_r0, _mm256_maddubs_epi16(w0h, std::bit_cast<__m256i>(activationWord<I>(a0, g + 4))));
+                                        s0_r1 = _mm256_add_epi16(s0_r1, _mm256_maddubs_epi16(w0h, std::bit_cast<__m256i>(activationWord<I>(a1, g + 4))));
+                                    }
+                                    {
+                                        const __m256i raw1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(nb + g * 256 + 32));
+                                        const __m256i w1l = _mm256_or_si256(_mm256_and_si256(raw1, mask0f), q5_hi_vec(fb + 32 * g + 4));
+                                        s1_r0 = _mm256_add_epi16(s1_r0, _mm256_maddubs_epi16(w1l, std::bit_cast<__m256i>(activationWord<I>(a0, g))));
+                                        s1_r1 = _mm256_add_epi16(s1_r1, _mm256_maddubs_epi16(w1l, std::bit_cast<__m256i>(activationWord<I>(a1, g))));
+                                        const __m256i w1h = _mm256_or_si256(
+                                            _mm256_and_si256(_mm256_srli_epi16(raw1, 4), mask0f), q5_hi_vec(fb + 32 * (g + 4) + 4));
+                                        s1_r0 = _mm256_add_epi16(s1_r0, _mm256_maddubs_epi16(w1h, std::bit_cast<__m256i>(activationWord<I>(a0, g + 4))));
+                                        s1_r1 = _mm256_add_epi16(s1_r1, _mm256_maddubs_epi16(w1h, std::bit_cast<__m256i>(activationWord<I>(a1, g + 4))));
+                                    }
+                                }
+                                _mm256_store_si256(reinterpret_cast<__m256i *>(d0_buf[0][0]), _mm256_madd_epi16(s0_r0, ones16));
+                                _mm256_store_si256(reinterpret_cast<__m256i *>(d0_buf[0][1]), _mm256_madd_epi16(s0_r1, ones16));
+                                _mm256_store_si256(reinterpret_cast<__m256i *>(d0_buf[1][0]), _mm256_madd_epi16(s1_r0, ones16));
+                                _mm256_store_si256(reinterpret_cast<__m256i *>(d0_buf[1][1]), _mm256_madd_epi16(s1_r1, ones16));
+                            }
+                            __m256i s0_r0 = _mm256_setzero_si256(), s0_r1 = _mm256_setzero_si256();
+                            __m256i s1_r0 = _mm256_setzero_si256(), s1_r1 = _mm256_setzero_si256();
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+                            for (int g = 2; g < 4; ++g)
+                            {
+                                {
+                                    const __m256i raw0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(nb + g * 256 + 0));
+                                    const __m256i w0l = _mm256_or_si256(_mm256_and_si256(raw0, mask0f), q5_hi_vec(fb + 32 * g + 0));
+                                    s0_r0 = _mm256_add_epi16(s0_r0, _mm256_maddubs_epi16(w0l, std::bit_cast<__m256i>(activationWord<I>(a0, g))));
+                                    s0_r1 = _mm256_add_epi16(s0_r1, _mm256_maddubs_epi16(w0l, std::bit_cast<__m256i>(activationWord<I>(a1, g))));
+                                    const __m256i w0h = _mm256_or_si256(
+                                        _mm256_and_si256(_mm256_srli_epi16(raw0, 4), mask0f), q5_hi_vec(fb + 32 * (g + 4) + 0));
+                                    s0_r0 = _mm256_add_epi16(s0_r0, _mm256_maddubs_epi16(w0h, std::bit_cast<__m256i>(activationWord<I>(a0, g + 4))));
+                                    s0_r1 = _mm256_add_epi16(s0_r1, _mm256_maddubs_epi16(w0h, std::bit_cast<__m256i>(activationWord<I>(a1, g + 4))));
+                                }
+                                {
+                                    const __m256i raw1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(nb + g * 256 + 32));
+                                    const __m256i w1l = _mm256_or_si256(_mm256_and_si256(raw1, mask0f), q5_hi_vec(fb + 32 * g + 4));
+                                    s1_r0 = _mm256_add_epi16(s1_r0, _mm256_maddubs_epi16(w1l, std::bit_cast<__m256i>(activationWord<I>(a0, g))));
+                                    s1_r1 = _mm256_add_epi16(s1_r1, _mm256_maddubs_epi16(w1l, std::bit_cast<__m256i>(activationWord<I>(a1, g))));
+                                    const __m256i w1h = _mm256_or_si256(
+                                        _mm256_and_si256(_mm256_srli_epi16(raw1, 4), mask0f), q5_hi_vec(fb + 32 * (g + 4) + 4));
+                                    s1_r0 = _mm256_add_epi16(s1_r0, _mm256_maddubs_epi16(w1h, std::bit_cast<__m256i>(activationWord<I>(a0, g + 4))));
+                                    s1_r1 = _mm256_add_epi16(s1_r1, _mm256_maddubs_epi16(w1h, std::bit_cast<__m256i>(activationWord<I>(a1, g + 4))));
+                                }
+                            }
+                            const __m256i dots_pair[2][2] = {
+                                {
+                                    _mm256_add_epi32(_mm256_load_si256(reinterpret_cast<const __m256i *>(d0_buf[0][0])), _mm256_madd_epi16(s0_r0, ones16)),
+                                    _mm256_add_epi32(_mm256_load_si256(reinterpret_cast<const __m256i *>(d0_buf[0][1])), _mm256_madd_epi16(s0_r1, ones16))
+                                },
+                                {
+                                    _mm256_add_epi32(_mm256_load_si256(reinterpret_cast<const __m256i *>(d0_buf[1][0])), _mm256_madd_epi16(s1_r0, ones16)),
+                                    _mm256_add_epi32(_mm256_load_si256(reinterpret_cast<const __m256i *>(d0_buf[1][1])), _mm256_madd_epi16(s1_r1, ones16))
+                                }
+                            };
+#pragma GCC unroll 2
+                            for (int idx = 0; idx < 2; ++idx)
+                            {
+                                const int s = s0 + idx;
+                                const int col = s * 8;
+                                const I code = zeroExtendBytes<8>(unit + data_stride + col) |
+                                               (L::nibbles(unit + data_stride + 64, col) << 8);
+                                const __m256 sc = std::bit_cast<__m256>(L::staged(load<F>(sb_d[s]) * L::toFloat(code & 63)));
+                                const __m256 mn = std::bit_cast<__m256>(L::staged(-load<F>(sb_dmin[s]) * L::toFloat((code >> 6) & 63)));
+                                _mm256_store_ps(acc_buf[0][s], accumulateCorrectedSingleScaleBlockAVX2Static<Policy>(
+                                    _mm256_load_ps(acc_buf[0][s]), dots_pair[idx][0], sc, a0.sum_qs, mn, scale_a0));
+                                _mm256_store_ps(acc_buf[1][s], accumulateCorrectedSingleScaleBlockAVX2Static<Policy>(
+                                    _mm256_load_ps(acc_buf[1][s]), dots_pair[idx][1], sc, a1.sum_qs, mn, scale_a1));
+                            }
+                        }
+                    }
+                }
+                if constexpr (Tree == Reduction::OrderedPartitions)
+                {
+                    for (int r = 0; r < 2; ++r)
+                        for (int s = 0; s < 8; ++s)
+                        {
+                            const __m256 v = _mm256_load_ps(acc_buf[r][s]);
+                            _mm256_store_ps(reduced_buf[r][s],
+                                partition == 0 ? v : addOrderedAVX2(_mm256_load_ps(reduced_buf[r][s]), v));
+                        }
+                }
+                else
+                {
+                    for (int r = 0; r < 2; ++r)
+                        for (int s = 0; s < 8; ++s)
+                            _mm256_storeu_ps(output[r] + s * 8, _mm256_load_ps(acc_buf[r][s]));
+                }
+            }
+            if constexpr (Tree == Reduction::OrderedPartitions)
+            {
+                for (int r = 0; r < 2; ++r)
+                    for (int s = 0; s < 8; ++s)
+                        _mm256_storeu_ps(output[r] + s * 8, _mm256_load_ps(reduced_buf[r][s]));
+            }
+            return;
+        }
         const int pass_begin = SingleSubchunk ? (subchunk * Lanes) : 0;
         const int pass_end = SingleSubchunk ? (pass_begin + Lanes) : 64;
         for (int pass = pass_begin; pass < pass_end; pass += Lanes * strips)
@@ -494,6 +864,72 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
                         continue;
                     }
 #endif
+                    if constexpr (Codebook == 7 && Lanes == 8 && Rows >= 2 && strips == 1)
+                    {
+                        // Zero-spill multi-row (Rows = 2..4) AVX2 Q5_K superblock-outer path:
+                        // hoists superblock (d, dmin) once per superblock, keeps FP accumulators
+                        // in L1d stack across the inner g-loop so live YMMs stay <= 12.
+                        const I sb_word = L::template superblockWords<7>(header, pass);
+                        alignas(32) float sb_d_buf[8], sb_dm_buf[8];
+                        alignas(32) float acc_buf[Rows][8];
+                        const F sb_d_v = L::half(sb_word);
+                        const F sb_dm_v = L::half(sb_word >> 16);
+                        std::memcpy(sb_d_buf, &sb_d_v, sizeof(F));
+                        std::memcpy(sb_dm_buf, &sb_dm_v, sizeof(F));
+#pragma GCC unroll 4
+                        for (std::size_t r = 0; r < Rows; ++r)
+                            std::memcpy(acc_buf[r], &acc[r][0], sizeof(F));
+                        const __m256i ones16 = _mm256_set1_epi16(1);
+                        for (; kb < superblock_end; ++kb, unit += block_stride)
+                        {
+                            const char *const pf = reinterpret_cast<const char *>(
+                                unit + ((kb + 1 < last) ? block_stride : 0u));
+                            __m256i dots[Rows];
+#pragma GCC unroll 4
+                            for (std::size_t r = 0; r < Rows; ++r)
+                                dots[r] = _mm256_setzero_si256();
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+                            for (int g = 0; g < 4; ++g)
+                            {
+                                _mm_prefetch(pf + g * 256 + pass * 4, _MM_HINT_T0);
+                                const I raw = load<I>(unit + g * 256 + pass * 4);
+                                const __m256i w_lo = std::bit_cast<__m256i>(
+                                    (raw & 0x0F0F0F0F) | Ops::template q5High<Rows >= 3>(unit + 1024 + 32 * g + pass / 2));
+                                const __m256i w_hi = std::bit_cast<__m256i>(
+                                    ((raw >> 4) & 0x0F0F0F0F) | Ops::template q5High<Rows >= 3>(unit + 1024 + 32 * (g + 4) + pass / 2));
+#pragma GCC unroll 4
+                                for (std::size_t r = 0; r < Rows; ++r)
+                                {
+                                    const __m256i a_lo = std::bit_cast<__m256i>(activationWord<I>(activation[r][kb], g));
+                                    const __m256i a_hi = std::bit_cast<__m256i>(activationWord<I>(activation[r][kb], g + 4));
+                                    const __m256i p16 = _mm256_add_epi16(_mm256_maddubs_epi16(w_lo, a_lo),
+                                                                         _mm256_maddubs_epi16(w_hi, a_hi));
+                                    dots[r] = _mm256_add_epi32(dots[r], _mm256_madd_epi16(p16, ones16));
+                                }
+                            }
+                            const I code = zeroExtendBytes<8>(unit + data_stride + pass) |
+                                           (L::nibbles(unit + data_stride + 64, pass) << 8);
+                            const F scale0 = L::staged(load<F>(sb_d_buf) * L::toFloat(code & 63));
+                            const F scale1 = L::staged(-load<F>(sb_dm_buf) * L::toFloat((code >> 6) & 63));
+#pragma GCC unroll 4
+                            for (std::size_t r = 0; r < Rows; ++r)
+                            {
+                                const Q8_1Block &a = activation[r][kb];
+                                _mm256_store_ps(acc_buf[r], accumulateCorrectedSingleScaleBlockAVX2Static<Policy>(
+                                    _mm256_load_ps(acc_buf[r]), dots[r],
+                                    std::bit_cast<__m256>(scale0), a.sum_qs,
+                                    std::bit_cast<__m256>(scale1), nativeQuantisedFP16ScaleToFP32(a.d)));
+                            }
+                        }
+#pragma GCC unroll 4
+                        for (std::size_t r = 0; r < Rows; ++r)
+                            acc[r][0] = load<F>(acc_buf[r]);
+                        continue;
+                    }
                     for (; kb < superblock_end; ++kb, unit += block_stride)
                     {
                         // Re-read the L1-resident header in every block: hoisting its
@@ -830,6 +1266,666 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
             if (blocks_per_partition <= 0 ||
                 !admitsOrderedPartitionArithmetic(begin, end, partitions, blocks_per_partition))
                 throw std::invalid_argument("Multi-scale CPU tile requires an exact bounded ordered K tree");
+    }
+
+    /**
+     * @brief AVX2 Q4_K (5) or IQ4_XS (4) superblock-outer streaming tile (Rows = 1..4).
+     *
+     * Eliminates 8-pass half-cache-line thrashing and per-block superblock geometry/header
+     * reloads on AVX2: Q4_K M=1 streams 32 columns (4 YMMs = 2 full 64B cache lines) with
+     * 8-group INT16 accumulation (1 vpmaddwd/strip/block); IQ4_XS M=1 streams 16 columns
+     * (2 YMMs = 1 full 64B cache line) with hoisted superblock bases and shared abs(a);
+     * Rows = 2..4 stream 8 columns with hoisted superblock factors in a single DRAM pass.
+     * Ordered partitions retain superblock header caching across partition boundaries and
+     * exact addOrderedAVX2() folds (0-ULP bit-identical, NaN payloads included).
+     */
+    template <int Codebook, std::size_t Rows, Reduction Tree, CPUProjectionNumericalPolicy Policy, typename Packed>
+    LLAMINAR_MULTISCALE_EXACT inline void nibblePolicyAVX2(
+        const Packed &packed,
+        const std::array<const Q8_1Block *, Rows> &activation,
+        const std::array<float *, Rows> &output,
+        int chunk,
+        int begin,
+        int end,
+        bool accumulate,
+        int partitions,
+        int blocks_per_partition,
+        __m256i decode_lut)
+    {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#pragma clang fp reassociate(off)
+#endif
+        static_assert(Codebook == 4 || Codebook == 5);
+        static_assert(Rows >= 1 && Rows <= 4);
+        using Layout = SingleScaleLayout<Codebook>;
+        using Ops = SIMD<8>;
+        using I = typename Ops::I;
+        using F = typename Ops::F;
+        using L = coded_metadata::Lanes<Ops>;
+        constexpr auto encoding = Layout::encoding;
+        constexpr std::size_t data_stride = preparedDataStride(encoding, Codebook);
+        constexpr std::size_t block_stride = preparedInterleavedBlockStride(encoding, Layout::affine, Codebook);
+        const auto geometry = preparedBlockGeometry(encoding, Layout::affine, Codebook,
+                                                    static_cast<std::size_t>(packed.blocks_per_row),
+                                                    static_cast<std::size_t>(packed.superblock_phase));
+        requireSuperblockWalk(begin, end, geometry.blocks_per_row, geometry.phase);
+        const std::uint8_t *const row_base = packed.interleavedBase() + geometry.blockOffset(chunk, 0);
+        const int partition_count = Tree == Reduction::OrderedPartitions ? partitions : 1;
+
+        if constexpr (Codebook == 5 && Rows == 1)
+        {
+            // Single-linear-pass block-outer Q4_K M=1 AVX2 kernel: streams the 64-col chunk
+            // monotonically once (100% sequential DRAM stream), keeps acc_buf[8][8] (256B)
+            // and superblock (d, dmin) (512B) in L1d, processes two 32-col halves per block
+            // with 4 YMM 8-group INT16 accumulators (1 vpmaddwd/strip/block, <= 11 live YMMs).
+            const __m256i mask0f = _mm256_set1_epi8(0x0F);
+            const __m256i ones16 = _mm256_set1_epi16(1);
+            alignas(32) float reduced_buf[8][8]{};
+            alignas(32) float acc_buf[8][8];
+            alignas(32) float sb_d[8][8], sb_dmin[8][8];
+            int cur_sb_end = -1;
+            for (int partition = 0; partition < partition_count; ++partition)
+            {
+                for (int s = 0; s < 8; ++s)
+                    _mm256_store_ps(acc_buf[s],
+                        (Tree == Reduction::Contiguous && accumulate)
+                            ? _mm256_loadu_ps(output[0] + s * 8) : _mm256_setzero_ps());
+                const int first = Tree == Reduction::OrderedPartitions ? begin + partition * blocks_per_partition : begin;
+                const int last = Tree == Reduction::OrderedPartitions ? std::min(first + blocks_per_partition, end) : end;
+                for (int kb = first; kb < last;)
+                {
+                    if (kb >= cur_sb_end)
+                    {
+                        cur_sb_end = static_cast<int>(geometry.superblockEnd(kb));
+                        const std::uint8_t *const header = row_base + geometry.headerOffset(0, kb);
+                        for (int s = 0; s < 8; ++s)
+                        {
+                            const I w = L::template superblockWords<5>(header, s * 8);
+                            const F d_v = L::half(w);
+                            const F dm_v = L::half(w >> 16);
+                            std::memcpy(sb_d[s], &d_v, sizeof(F));
+                            std::memcpy(sb_dmin[s], &dm_v, sizeof(F));
+                        }
+                    }
+                    const int sub_end = std::min(last, cur_sb_end);
+                    const std::uint8_t *unit = row_base + geometry.blockOffset(0, kb);
+                    for (; kb < sub_end; ++kb, unit += block_stride)
+                    {
+                        const char *const pf = reinterpret_cast<const char *>(
+                            unit + ((kb + 1 < end) ? block_stride : 0u));
+                        const Q8_1Block &a = activation[0][kb];
+                        const float scale_a = nativeQuantisedFP16ScaleToFP32(a.d);
+                        const std::uint8_t *const planes = unit + data_stride;
+                        for (int half = 0; half < 2; ++half)
+                        {
+                            const int s0 = half * 4;
+                            const int col0 = half * 32;
+                            __m256i acc16_0 = _mm256_setzero_si256(), acc16_1 = _mm256_setzero_si256();
+                            __m256i acc16_2 = _mm256_setzero_si256(), acc16_3 = _mm256_setzero_si256();
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+                            for (int g = 0; g < 4; ++g)
+                            {
+                                _mm_prefetch(pf + g * 256 + col0 * 4, _MM_HINT_T0);
+                                _mm_prefetch(pf + g * 256 + col0 * 4 + 64, _MM_HINT_T0);
+                                const __m256i a_lo = std::bit_cast<__m256i>(activationWord<I>(a, g));
+                                const __m256i a_hi = std::bit_cast<__m256i>(activationWord<I>(a, g + 4));
+                                const std::uint8_t *const nb = unit + g * 256 + col0 * 4;
+                                auto step = [&](const std::uint8_t *p, __m256i &sv) noexcept {
+                                    const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p));
+                                    sv = _mm256_add_epi16(sv, _mm256_add_epi16(
+                                        _mm256_maddubs_epi16(_mm256_and_si256(raw, mask0f), a_lo),
+                                        _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(raw, 4), mask0f), a_hi)));
+                                };
+                                step(nb + 0, acc16_0);
+                                step(nb + 32, acc16_1);
+                                step(nb + 64, acc16_2);
+                                step(nb + 96, acc16_3);
+                            }
+                            if (half == 0)
+                                _mm_prefetch(pf + data_stride, _MM_HINT_T0);
+                            auto fin = [&](int idx, __m256i sv) noexcept {
+                                const int s = s0 + idx;
+                                const coded_metadata::Q4KBaseFactors<F> q4k{load<F>(sb_d[s]), load<F>(sb_dmin[s])};
+                                const auto factors = coded_metadata::reconstruct<5, Ops>(
+                                    q4kCodes<8>(planes, s * 8), q4k);
+                                _mm256_store_ps(acc_buf[s], accumulateCorrectedSingleScaleBlockAVX2Static<Policy>(
+                                    _mm256_load_ps(acc_buf[s]), _mm256_madd_epi16(sv, ones16),
+                                    std::bit_cast<__m256>(factors.primary), a.sum_qs,
+                                    std::bit_cast<__m256>(factors.secondary), scale_a));
+                            };
+                            fin(0, acc16_0);
+                            fin(1, acc16_1);
+                            fin(2, acc16_2);
+                            fin(3, acc16_3);
+                        }
+                    }
+                }
+                if constexpr (Tree == Reduction::OrderedPartitions)
+                {
+                    for (int s = 0; s < 8; ++s)
+                    {
+                        const __m256 v = _mm256_load_ps(acc_buf[s]);
+                        _mm256_store_ps(reduced_buf[s],
+                            partition == 0 ? v : addOrderedAVX2(_mm256_load_ps(reduced_buf[s]), v));
+                    }
+                }
+                else
+                {
+                    for (int s = 0; s < 8; ++s)
+                        _mm256_storeu_ps(output[0] + s * 8, _mm256_load_ps(acc_buf[s]));
+                }
+            }
+            if constexpr (Tree == Reduction::OrderedPartitions)
+            {
+                for (int s = 0; s < 8; ++s)
+                    _mm256_storeu_ps(output[0] + s * 8, _mm256_load_ps(reduced_buf[s]));
+            }
+            return;
+        }
+
+        if constexpr (Codebook == 5 && Rows == 2)
+        {
+            // Single-linear-pass block-outer Q4_K M=2 (TwoTermQ8 / grouped) AVX2 kernel:
+            // processes 2 strips (16 cols = full 64B cache line) per z with 4 INT16 accumulators
+            // across all 8 groups (only 4 vpmaddwd/16-cols), shared activation broadcasts across
+            // both strips, zero hot-loop spills (<= 11 live YMMs), and full cache-line prefetches.
+            const __m256i mask0f = _mm256_set1_epi8(0x0F);
+            const __m256i ones16 = _mm256_set1_epi16(1);
+            alignas(32) float reduced_buf[2][8][8]{};
+            alignas(32) float acc_buf[2][8][8];
+            alignas(32) float sb_d[8][8], sb_dmin[8][8];
+            int cur_sb_end = -1;
+            for (int partition = 0; partition < partition_count; ++partition)
+            {
+#pragma GCC unroll 2
+                for (int r = 0; r < 2; ++r)
+                    for (int s = 0; s < 8; ++s)
+                        _mm256_store_ps(acc_buf[r][s],
+                            (Tree == Reduction::Contiguous && accumulate)
+                                ? _mm256_loadu_ps(output[r] + s * 8) : _mm256_setzero_ps());
+                const int first = Tree == Reduction::OrderedPartitions ? begin + partition * blocks_per_partition : begin;
+                const int last = Tree == Reduction::OrderedPartitions ? std::min(first + blocks_per_partition, end) : end;
+                for (int kb = first; kb < last;)
+                {
+                    if (kb >= cur_sb_end)
+                    {
+                        cur_sb_end = static_cast<int>(geometry.superblockEnd(kb));
+                        const std::uint8_t *const header = row_base + geometry.headerOffset(0, kb);
+                        for (int s = 0; s < 8; ++s)
+                        {
+                            const I w = L::template superblockWords<5>(header, s * 8);
+                            const F d_v = L::half(w);
+                            const F dm_v = L::half(w >> 16);
+                            std::memcpy(sb_d[s], &d_v, sizeof(F));
+                            std::memcpy(sb_dmin[s], &dm_v, sizeof(F));
+                        }
+                    }
+                    const int sub_end = std::min(last, cur_sb_end);
+                    const std::uint8_t *unit = row_base + geometry.blockOffset(0, kb);
+                    for (; kb < sub_end; ++kb, unit += block_stride)
+                    {
+                        const char *const pf = reinterpret_cast<const char *>(
+                            unit + ((kb + 1 < end) ? block_stride : 0u));
+                        const Q8_1Block &a0 = activation[0][kb];
+                        const Q8_1Block &a1 = activation[1][kb];
+                        const float scale_a0 = nativeQuantisedFP16ScaleToFP32(a0.d);
+                        const float scale_a1 = nativeQuantisedFP16ScaleToFP32(a1.d);
+                        const std::uint8_t *const planes = unit + data_stride;
+                        for (int z = 0; z < 4; ++z)
+                        {
+                            const int s0 = z * 2;
+                            const int col0 = z * 16;
+                            _mm_prefetch(pf + z * 64 + 0, _MM_HINT_T0);
+                            _mm_prefetch(pf + z * 64 + 256, _MM_HINT_T0);
+                            _mm_prefetch(pf + z * 64 + 512, _MM_HINT_T0);
+                            _mm_prefetch(pf + z * 64 + 768, _MM_HINT_T0);
+                            if (z == 0)
+                            {
+                                _mm_prefetch(pf + data_stride, _MM_HINT_T0);
+                                _mm_prefetch(pf + data_stride + 64, _MM_HINT_T0);
+                            }
+                            const std::uint8_t *const nb = unit + col0 * 4;
+                            __m256i s0_r0 = _mm256_setzero_si256(), s0_r1 = _mm256_setzero_si256();
+                            __m256i s1_r0 = _mm256_setzero_si256(), s1_r1 = _mm256_setzero_si256();
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+                            for (int g = 0; g < 4; ++g)
+                            {
+                                const __m256i raw0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(nb + g * 256 + 0));
+                                const __m256i raw1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(nb + g * 256 + 32));
+                                {
+                                    const __m256i a_lo0 = std::bit_cast<__m256i>(activationWord<I>(a0, g));
+                                    const __m256i a_lo1 = std::bit_cast<__m256i>(activationWord<I>(a1, g));
+                                    const __m256i lo0 = _mm256_and_si256(raw0, mask0f);
+                                    const __m256i lo1 = _mm256_and_si256(raw1, mask0f);
+                                    s0_r0 = _mm256_add_epi16(s0_r0, _mm256_maddubs_epi16(lo0, a_lo0));
+                                    s0_r1 = _mm256_add_epi16(s0_r1, _mm256_maddubs_epi16(lo0, a_lo1));
+                                    s1_r0 = _mm256_add_epi16(s1_r0, _mm256_maddubs_epi16(lo1, a_lo0));
+                                    s1_r1 = _mm256_add_epi16(s1_r1, _mm256_maddubs_epi16(lo1, a_lo1));
+                                }
+                                {
+                                    const __m256i a_hi0 = std::bit_cast<__m256i>(activationWord<I>(a0, g + 4));
+                                    const __m256i a_hi1 = std::bit_cast<__m256i>(activationWord<I>(a1, g + 4));
+                                    const __m256i hi0 = _mm256_and_si256(_mm256_srli_epi16(raw0, 4), mask0f);
+                                    const __m256i hi1 = _mm256_and_si256(_mm256_srli_epi16(raw1, 4), mask0f);
+                                    s0_r0 = _mm256_add_epi16(s0_r0, _mm256_maddubs_epi16(hi0, a_hi0));
+                                    s0_r1 = _mm256_add_epi16(s0_r1, _mm256_maddubs_epi16(hi0, a_hi1));
+                                    s1_r0 = _mm256_add_epi16(s1_r0, _mm256_maddubs_epi16(hi1, a_hi0));
+                                    s1_r1 = _mm256_add_epi16(s1_r1, _mm256_maddubs_epi16(hi1, a_hi1));
+                                }
+                            }
+                            const __m256i dots_pair[2][2] = {
+                                {_mm256_madd_epi16(s0_r0, ones16), _mm256_madd_epi16(s0_r1, ones16)},
+                                {_mm256_madd_epi16(s1_r0, ones16), _mm256_madd_epi16(s1_r1, ones16)}
+                            };
+#pragma GCC unroll 2
+                            for (int idx = 0; idx < 2; ++idx)
+                            {
+                                const int s = s0 + idx;
+                                const coded_metadata::Q4KBaseFactors<F> q4k{load<F>(sb_d[s]), load<F>(sb_dmin[s])};
+                                const auto factors = coded_metadata::reconstruct<5, Ops>(q4kCodes<8>(planes, s * 8), q4k);
+                                const __m256 sc = std::bit_cast<__m256>(factors.primary);
+                                const __m256 mn = std::bit_cast<__m256>(factors.secondary);
+                                _mm256_store_ps(acc_buf[0][s], accumulateCorrectedSingleScaleBlockAVX2Static<Policy>(
+                                    _mm256_load_ps(acc_buf[0][s]), dots_pair[idx][0], sc, a0.sum_qs, mn, scale_a0));
+                                _mm256_store_ps(acc_buf[1][s], accumulateCorrectedSingleScaleBlockAVX2Static<Policy>(
+                                    _mm256_load_ps(acc_buf[1][s]), dots_pair[idx][1], sc, a1.sum_qs, mn, scale_a1));
+                            }
+                        }
+                    }
+                }
+                if constexpr (Tree == Reduction::OrderedPartitions)
+                {
+                    for (int r = 0; r < 2; ++r)
+                        for (int s = 0; s < 8; ++s)
+                        {
+                            const __m256 v = _mm256_load_ps(acc_buf[r][s]);
+                            _mm256_store_ps(reduced_buf[r][s],
+                                partition == 0 ? v : addOrderedAVX2(_mm256_load_ps(reduced_buf[r][s]), v));
+                        }
+                }
+                else
+                {
+                    for (int r = 0; r < 2; ++r)
+                        for (int s = 0; s < 8; ++s)
+                            _mm256_storeu_ps(output[r] + s * 8, _mm256_load_ps(acc_buf[r][s]));
+                }
+            }
+            if constexpr (Tree == Reduction::OrderedPartitions)
+            {
+                for (int r = 0; r < 2; ++r)
+                    for (int s = 0; s < 8; ++s)
+                        _mm256_storeu_ps(output[r] + s * 8, _mm256_load_ps(reduced_buf[r][s]));
+            }
+            return;
+        }
+
+        if constexpr (Codebook == 4 && Rows == 1)
+        {
+            // Single-linear-pass block-outer IQ4_XS M=1 AVX2 kernel: streams the 64-col chunk
+            // monotonically once (100% sequential DRAM stream), keeps acc_buf[8][8] (256B)
+            // and superblock d (256B) in L1d, processes 16-col quarters per block in <= 12 YMMs.
+            const __m256i mask0f = _mm256_set1_epi8(0x0F);
+            const __m256i ones16 = _mm256_set1_epi16(1);
+            alignas(32) float reduced_buf[8][8]{};
+            alignas(32) float acc_buf[8][8];
+            alignas(32) float sb_d[8][8];
+            int cur_sb_end = -1;
+            for (int partition = 0; partition < partition_count; ++partition)
+            {
+                for (int s = 0; s < 8; ++s)
+                    _mm256_store_ps(acc_buf[s],
+                        (Tree == Reduction::Contiguous && accumulate)
+                            ? _mm256_loadu_ps(output[0] + s * 8) : _mm256_setzero_ps());
+                const int first = Tree == Reduction::OrderedPartitions ? begin + partition * blocks_per_partition : begin;
+                const int last = Tree == Reduction::OrderedPartitions ? std::min(first + blocks_per_partition, end) : end;
+                for (int kb = first; kb < last;)
+                {
+                    if (kb >= cur_sb_end)
+                    {
+                        cur_sb_end = static_cast<int>(geometry.superblockEnd(kb));
+                        const std::uint8_t *const header = row_base + geometry.headerOffset(0, kb);
+                        for (int s = 0; s < 8; ++s)
+                        {
+                            const F d_v = iq4xsBases<8>(header, s * 8);
+                            std::memcpy(sb_d[s], &d_v, sizeof(F));
+                        }
+                    }
+                    const int sub_end = std::min(last, cur_sb_end);
+                    const std::uint8_t *unit = row_base + geometry.blockOffset(0, kb);
+                    for (; kb < sub_end; ++kb, unit += block_stride)
+                    {
+                        const char *const pf = reinterpret_cast<const char *>(
+                            unit + ((kb + 1 < end) ? block_stride : 0u));
+                        const Q8_1Block &a = activation[0][kb];
+                        const float scale_a = nativeQuantisedFP16ScaleToFP32(a.d);
+                        const std::uint8_t *const planes = unit + data_stride;
+                        for (int z = 0; z < 4; ++z)
+                        {
+                            const int s0 = z * 2;
+                            const int col0 = z * 16;
+                            _mm_prefetch(pf + z * 64 + 0, _MM_HINT_T0);
+                            _mm_prefetch(pf + z * 64 + 256, _MM_HINT_T0);
+                            _mm_prefetch(pf + z * 64 + 512, _MM_HINT_T0);
+                            _mm_prefetch(pf + z * 64 + 768, _MM_HINT_T0);
+                            if (z == 0)
+                            {
+                                _mm_prefetch(pf + data_stride, _MM_HINT_T0);
+                                _mm_prefetch(pf + data_stride + 64, _MM_HINT_T0);
+                            }
+                            const std::uint8_t *const nb = unit + col0 * 4;
+                            __m256i dot0 = _mm256_setzero_si256(), dot1 = _mm256_setzero_si256();
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+                            for (int g = 0; g < 4; ++g)
+                            {
+                                const __m256i raw0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(nb + g * 256 + 0));
+                                const __m256i raw1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(nb + g * 256 + 32));
+                                {
+                                    const __m256i av_lo = std::bit_cast<__m256i>(activationWord<I>(a, g));
+                                    const __m256i aa_lo = _mm256_abs_epi8(av_lo);
+                                    const __m256i wl0 = _mm256_shuffle_epi8(decode_lut, _mm256_and_si256(raw0, mask0f));
+                                    const __m256i wl1 = _mm256_shuffle_epi8(decode_lut, _mm256_and_si256(raw1, mask0f));
+                                    dot0 = _mm256_add_epi32(dot0, _mm256_madd_epi16(_mm256_maddubs_epi16(aa_lo, _mm256_sign_epi8(wl0, av_lo)), ones16));
+                                    dot1 = _mm256_add_epi32(dot1, _mm256_madd_epi16(_mm256_maddubs_epi16(aa_lo, _mm256_sign_epi8(wl1, av_lo)), ones16));
+                                }
+                                {
+                                    const __m256i av_hi = std::bit_cast<__m256i>(activationWord<I>(a, g + 4));
+                                    const __m256i aa_hi = _mm256_abs_epi8(av_hi);
+                                    const __m256i wh0 = _mm256_shuffle_epi8(decode_lut, _mm256_and_si256(_mm256_srli_epi16(raw0, 4), mask0f));
+                                    const __m256i wh1 = _mm256_shuffle_epi8(decode_lut, _mm256_and_si256(_mm256_srli_epi16(raw1, 4), mask0f));
+                                    dot0 = _mm256_add_epi32(dot0, _mm256_madd_epi16(_mm256_maddubs_epi16(aa_hi, _mm256_sign_epi8(wh0, av_hi)), ones16));
+                                    dot1 = _mm256_add_epi32(dot1, _mm256_madd_epi16(_mm256_maddubs_epi16(aa_hi, _mm256_sign_epi8(wh1, av_hi)), ones16));
+                                }
+                            }
+                            const __m256i dots[2] = {dot0, dot1};
+#pragma GCC unroll 2
+                            for (int idx = 0; idx < 2; ++idx)
+                            {
+                                const int s = s0 + idx;
+                                const F sc = coded_metadata::sourceScaleFactors<kNativeQuantisedIQ4XSSourceScaleCodebook, Ops>(
+                                    iq4xsCodes<8>(planes, s * 8), load<F>(sb_d[s])).primary;
+                                _mm256_store_ps(acc_buf[s], accumulateSingleScaleBlockAVX2Static<Policy>(
+                                    _mm256_load_ps(acc_buf[s]), dots[idx], std::bit_cast<__m256>(sc), scale_a));
+                            }
+                        }
+                    }
+                }
+                if constexpr (Tree == Reduction::OrderedPartitions)
+                {
+                    for (int s = 0; s < 8; ++s)
+                    {
+                        const __m256 v = _mm256_load_ps(acc_buf[s]);
+                        _mm256_store_ps(reduced_buf[s],
+                            partition == 0 ? v : addOrderedAVX2(_mm256_load_ps(reduced_buf[s]), v));
+                    }
+                }
+                else
+                {
+                    for (int s = 0; s < 8; ++s)
+                        _mm256_storeu_ps(output[0] + s * 8, _mm256_load_ps(acc_buf[s]));
+                }
+            }
+            if constexpr (Tree == Reduction::OrderedPartitions)
+            {
+                for (int s = 0; s < 8; ++s)
+                    _mm256_storeu_ps(output[0] + s * 8, _mm256_load_ps(reduced_buf[s]));
+            }
+            return;
+        }
+
+        // Rows = 2..4 (Q4_K and IQ4_XS): single-linear-pass block-outer streaming.
+        // Walks each 64-col chunk monotonically ONCE (instead of 8 strided 32B passes), computes
+        // activation FP16->FP32 scales and int8_min checks once per 64-col block, hoists abs(w)
+        // across all Rows for IQ4_XS when activations exclude -128, and stays <= 11 live YMMs.
+        const __m256i mask0f = _mm256_set1_epi8(0x0F);
+        const __m256i ones16 = _mm256_set1_epi16(1);
+        alignas(32) float reduced_buf[Rows][8][8]{};
+        alignas(32) float acc_buf[Rows][8][8];
+        alignas(32) float sb_d_buf[8][8], sb_dm_buf[8][8];
+        int cur_sb_end = -1;
+        for (int partition = 0; partition < partition_count; ++partition)
+        {
+#pragma GCC unroll 4
+            for (std::size_t r = 0; r < Rows; ++r)
+                for (int s = 0; s < 8; ++s)
+                    _mm256_store_ps(acc_buf[r][s],
+                        (Tree == Reduction::Contiguous && accumulate)
+                            ? _mm256_loadu_ps(output[r] + s * 8) : _mm256_setzero_ps());
+            const int first = Tree == Reduction::OrderedPartitions ? begin + partition * blocks_per_partition : begin;
+            const int last = Tree == Reduction::OrderedPartitions ? std::min(first + blocks_per_partition, end) : end;
+            for (int kb = first; kb < last;)
+            {
+                if (kb >= cur_sb_end)
+                {
+                    cur_sb_end = static_cast<int>(geometry.superblockEnd(kb));
+                    const std::uint8_t *const header = row_base + geometry.headerOffset(0, kb);
+                    for (int s = 0; s < 8; ++s)
+                    {
+                        const int col = s * 8;
+                        if constexpr (Codebook == 5)
+                        {
+                            const I w = L::template superblockWords<5>(header, col);
+                            const F d_v = L::half(w);
+                            const F dm_v = L::half(w >> 16);
+                            std::memcpy(sb_d_buf[s], &d_v, sizeof(F));
+                            std::memcpy(sb_dm_buf[s], &dm_v, sizeof(F));
+                        }
+                        else
+                        {
+                            const F d_v = iq4xsBases<8>(header, col);
+                            std::memcpy(sb_d_buf[s], &d_v, sizeof(F));
+                        }
+                    }
+                }
+                const int sub_end = std::min(last, cur_sb_end);
+                const std::uint8_t *unit = row_base + geometry.blockOffset(0, kb);
+                for (; kb < sub_end; ++kb, unit += block_stride)
+                {
+                    const char *const pf = reinterpret_cast<const char *>(
+                        unit + ((kb + 1 < end) ? block_stride : 0u));
+                    float act_scales[Rows];
+                    [[maybe_unused]] bool any_min = false;
+#pragma GCC unroll 4
+                    for (std::size_t r = 0; r < Rows; ++r)
+                    {
+                        act_scales[r] = nativeQuantisedFP16ScaleToFP32(activation[r][kb].d);
+                        if constexpr (Codebook == 4)
+                        {
+                            const __m256i qv = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(activation[r][kb].qs));
+                            any_min = any_min || (_mm256_movemask_epi8(_mm256_cmpeq_epi8(qv, _mm256_set1_epi8(-128))) != 0);
+                        }
+                    }
+                    const std::uint8_t *const planes = unit + data_stride;
+                    for (int s = 0; s < 8; ++s)
+                    {
+                        const int col = s * 8;
+                        if (s < 4)
+                        {
+                            _mm_prefetch(pf + s * 256 + 0, _MM_HINT_T0);
+                            _mm_prefetch(pf + s * 256 + 128, _MM_HINT_T0);
+                        }
+                        else if (s == 4)
+                        {
+                            _mm_prefetch(pf + data_stride, _MM_HINT_T0);
+                        }
+                        __m256i dots[Rows];
+                        if constexpr (Codebook == 5)
+                        {
+                            __m256i s16[Rows];
+#pragma GCC unroll 4
+                            for (std::size_t r = 0; r < Rows; ++r)
+                                s16[r] = _mm256_setzero_si256();
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+                            for (int g = 0; g < 4; ++g)
+                            {
+                                const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(unit + g * 256 + col * 4));
+                                const __m256i lo = _mm256_and_si256(raw, mask0f);
+                                const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(raw, 4), mask0f);
+#pragma GCC unroll 4
+                                for (std::size_t r = 0; r < Rows; ++r)
+                                {
+                                    const __m256i a_lo = std::bit_cast<__m256i>(activationWord<I>(activation[r][kb], g));
+                                    const __m256i a_hi = std::bit_cast<__m256i>(activationWord<I>(activation[r][kb], g + 4));
+                                    s16[r] = _mm256_add_epi16(s16[r], _mm256_add_epi16(
+                                        _mm256_maddubs_epi16(lo, a_lo), _mm256_maddubs_epi16(hi, a_hi)));
+                                }
+                            }
+#pragma GCC unroll 4
+                            for (std::size_t r = 0; r < Rows; ++r)
+                                dots[r] = _mm256_madd_epi16(s16[r], ones16);
+                            const coded_metadata::Q4KBaseFactors<F> q4k{load<F>(sb_d_buf[s]), load<F>(sb_dm_buf[s])};
+                            const auto factors = coded_metadata::reconstruct<5, Ops>(q4kCodes<8>(planes, col), q4k);
+                            const __m256 sc = std::bit_cast<__m256>(factors.primary);
+                            const __m256 mn = std::bit_cast<__m256>(factors.secondary);
+#pragma GCC unroll 4
+                            for (std::size_t r = 0; r < Rows; ++r)
+                                _mm256_store_ps(acc_buf[r][s], accumulateCorrectedSingleScaleBlockAVX2Static<Policy>(
+                                    _mm256_load_ps(acc_buf[r][s]), dots[r], sc, activation[r][kb].sum_qs, mn, act_scales[r]));
+                        }
+                        else
+                        {
+#pragma GCC unroll 4
+                            for (std::size_t r = 0; r < Rows; ++r)
+                                dots[r] = _mm256_setzero_si256();
+                            if (__builtin_expect(!any_min, 1))
+                            {
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+                                for (int g = 0; g < 4; ++g)
+                                {
+                                    const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(unit + g * 256 + col * 4));
+                                    const __m256i wl = _mm256_shuffle_epi8(decode_lut, _mm256_and_si256(raw, mask0f));
+                                    const __m256i wl_abs = _mm256_abs_epi8(wl);
+#pragma GCC unroll 4
+                                    for (std::size_t r = 0; r < Rows; ++r)
+                                    {
+                                        const __m256i a_lo = std::bit_cast<__m256i>(activationWord<I>(activation[r][kb], g));
+                                        const __m256i p = _mm256_maddubs_epi16(wl_abs, _mm256_sign_epi8(a_lo, wl));
+                                        dots[r] = _mm256_add_epi32(dots[r], _mm256_madd_epi16(p, ones16));
+                                    }
+                                    const __m256i wh = _mm256_shuffle_epi8(decode_lut, _mm256_and_si256(_mm256_srli_epi16(raw, 4), mask0f));
+                                    const __m256i wh_abs = _mm256_abs_epi8(wh);
+#pragma GCC unroll 4
+                                    for (std::size_t r = 0; r < Rows; ++r)
+                                    {
+                                        const __m256i a_hi = std::bit_cast<__m256i>(activationWord<I>(activation[r][kb], g + 4));
+                                        const __m256i p = _mm256_maddubs_epi16(wh_abs, _mm256_sign_epi8(a_hi, wh));
+                                        dots[r] = _mm256_add_epi32(dots[r], _mm256_madd_epi16(p, ones16));
+                                    }
+                                }
+                            }
+                            else
+                            {
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+                                for (int g = 0; g < 4; ++g)
+                                {
+                                    const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(unit + g * 256 + col * 4));
+                                    const __m256i wl = _mm256_shuffle_epi8(decode_lut, _mm256_and_si256(raw, mask0f));
+#pragma GCC unroll 4
+                                    for (std::size_t r = 0; r < Rows; ++r)
+                                    {
+                                        const __m256i a_lo = std::bit_cast<__m256i>(activationWord<I>(activation[r][kb], g));
+                                        const __m256i p = _mm256_maddubs_epi16(_mm256_abs_epi8(a_lo), _mm256_sign_epi8(wl, a_lo));
+                                        dots[r] = _mm256_add_epi32(dots[r], _mm256_madd_epi16(p, ones16));
+                                    }
+                                    const __m256i wh = _mm256_shuffle_epi8(decode_lut, _mm256_and_si256(_mm256_srli_epi16(raw, 4), mask0f));
+#pragma GCC unroll 4
+                                    for (std::size_t r = 0; r < Rows; ++r)
+                                    {
+                                        const __m256i a_hi = std::bit_cast<__m256i>(activationWord<I>(activation[r][kb], g + 4));
+                                        const __m256i p = _mm256_maddubs_epi16(_mm256_abs_epi8(a_hi), _mm256_sign_epi8(wh, a_hi));
+                                        dots[r] = _mm256_add_epi32(dots[r], _mm256_madd_epi16(p, ones16));
+                                    }
+                                }
+                            }
+                            const __m256 sc = std::bit_cast<__m256>(
+                                coded_metadata::sourceScaleFactors<kNativeQuantisedIQ4XSSourceScaleCodebook, Ops>(
+                                    iq4xsCodes<8>(planes, col), load<F>(sb_d_buf[s])).primary);
+#pragma GCC unroll 4
+                            for (std::size_t r = 0; r < Rows; ++r)
+                                _mm256_store_ps(acc_buf[r][s], accumulateSingleScaleBlockAVX2Static<Policy>(
+                                    _mm256_load_ps(acc_buf[r][s]), dots[r], sc, act_scales[r]));
+                        }
+                    }
+                }
+            }
+            if constexpr (Tree == Reduction::OrderedPartitions)
+            {
+#pragma GCC unroll 4
+                for (std::size_t r = 0; r < Rows; ++r)
+                    for (int s = 0; s < 8; ++s)
+                    {
+                        const __m256 v = _mm256_load_ps(acc_buf[r][s]);
+                        _mm256_store_ps(reduced_buf[r][s],
+                            partition == 0 ? v : addOrderedAVX2(_mm256_load_ps(reduced_buf[r][s]), v));
+                    }
+            }
+            else
+            {
+#pragma GCC unroll 4
+                for (std::size_t r = 0; r < Rows; ++r)
+                    for (int s = 0; s < 8; ++s)
+                        _mm256_storeu_ps(output[r] + s * 8, _mm256_load_ps(acc_buf[r][s]));
+            }
+        }
+        if constexpr (Tree == Reduction::OrderedPartitions)
+        {
+#pragma GCC unroll 4
+            for (std::size_t r = 0; r < Rows; ++r)
+                for (int s = 0; s < 8; ++s)
+                    _mm256_storeu_ps(output[r] + s * 8, _mm256_load_ps(reduced_buf[r][s]));
+        }
+    }
+
+    /** @brief AVX2 Q4_K (5) or IQ4_XS (4) superblock-coded nibble tile (Rows = 1..4). */
+    template <int Codebook, std::size_t Rows, Reduction Tree = Reduction::Contiguous, typename Packed>
+    inline void nibbleSingleScaleRowsAVX2(
+        const Packed &packed,
+        const std::array<const Q8_1Block *, Rows> &activation,
+        const std::array<float *, Rows> &output,
+        int chunk,
+        int begin,
+        int end,
+        bool accumulate,
+        __m256i decode_lut,
+        int partitions = 1,
+        int blocks_per_partition = 0)
+    {
+        static_assert(Codebook == 4 || Codebook == 5);
+        static_assert(Rows >= 1 && Rows <= 4);
+        if (packed.encoding != SingleScaleLayout<Codebook>::encoding || packed.is_asymmetric != (Codebook == 5))
+            throw std::invalid_argument("AVX2 coded nibble tile requires its admitted encoding and asymmetry");
+        requireSingleScaleTile<Tree>(packed, chunk, begin, end, partitions, blocks_per_partition);
+        // Preserve packed.numerical_policy identically to accumulateNibbleSegmentAVX2 /
+        // gemvAVX2OrderedPartitions (0-ULP bit-exact for both BackendNative and GPUAlignedExpert).
+        if (packed.numerical_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
+            return nibblePolicyAVX2<Codebook, Rows, Tree, CPUProjectionNumericalPolicy::GPUAlignedExpert>(
+                packed, activation, output, chunk, begin, end, accumulate, partitions, blocks_per_partition, decode_lut);
+        return nibblePolicyAVX2<Codebook, Rows, Tree, CPUProjectionNumericalPolicy::BackendNative>(
+            packed, activation, output, chunk, begin, end, accumulate, partitions, blocks_per_partition, decode_lut);
     }
 
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)

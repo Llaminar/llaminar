@@ -112,7 +112,7 @@ namespace llaminar2::cpu::native_quantised::x86_panel
     /** @return Row-tile height that keeps a strip's integer and FP32 accumulators in registers. */
     constexpr int rowTile(int strip) noexcept
     {
-        return strip == 16 ? 4 : 2;
+        return strip == wide_strip ? 2 : 4;
     }
 
     /**

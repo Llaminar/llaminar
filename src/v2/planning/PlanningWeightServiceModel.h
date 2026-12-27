@@ -14,6 +14,7 @@
 #pragma once
 #include "PlanningForwardWeightWork.h"
 #include "PlanningKernelServiceCatalog.h"
+#include "PlanningStorageReadMeasurement.h"
 
 namespace llaminar2
 {
@@ -68,11 +69,14 @@ namespace llaminar2
          * @param host_source_memory Optional CPU-only streaming service for immutable
          *        host-source roles when CPU is excluded from compute. It is not
          *        arithmetic evidence and never extends the main compute roster.
+         * @param storage_read Optional cold random-row storage read service for
+         *        mmap-backed immutable row tables; never substituted by DRAM.
          * @throws std::invalid_argument for wrong/duplicate families or missing endpoints.
          */
         PlanningWeightServiceModel(PlanningKernelServiceCatalog memory,
             std::vector<PlanningKernelServiceCatalog> kernels,
-            std::optional<PlanningKernelServiceCatalog> host_source_memory = std::nullopt);
+            std::optional<PlanningKernelServiceCatalog> host_source_memory = std::nullopt,
+            std::optional<PlanningStorageReadCatalog> storage_read = std::nullopt);
 
         /**
          * @brief Estimate an ordinary projection using its actual prepared format and local N/K.
@@ -141,6 +145,13 @@ namespace llaminar2
          * missing rank evidence is fatal and never borrows another CPU service. */
         double memorySeconds(int rank, DeviceId device, double traffic_bytes) const;
 
+        /** @return Whether @p rank has independently measured cold random-row storage read service. */
+        bool hasStorageReadService(int rank) const noexcept;
+
+        /** @return Cold random-row storage read seconds for @p queries rows of exact width @p row_bytes.
+         * Missing rank evidence or mismatched row width throws; DRAM bandwidth never substitutes for SSD. */
+        double storageReadSeconds(int rank, size_t row_bytes, size_t queries) const;
+
         /** @return Immutable streaming evidence for joining other compute families by physical observer. */
         const PlanningKernelServiceCatalog &streamingEvidence() const noexcept { return memory_; }
 
@@ -152,5 +163,6 @@ namespace llaminar2
         PlanningKernelServiceCatalog memory_;
         std::vector<PlanningKernelServiceCatalog> kernels_;
         std::optional<PlanningKernelServiceCatalog> host_source_memory_; ///< Separate CPU source role; not compute/arithmetic eligibility.
+        std::optional<PlanningStorageReadCatalog> storage_read_; ///< Measured cold random-row file read service for mmap immutable tables.
     };
 }
