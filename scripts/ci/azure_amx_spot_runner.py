@@ -130,8 +130,8 @@ write_files:
         mkfs.ext4 -F "$NVME_DEV"
         mount -o discard,noatime "$NVME_DEV" /mnt/nvme
       fi
-      mkdir -p /mnt/nvme/docker /mnt/nvme/work /mnt/nvme/repo
-      chown -R {ADMIN_USER}:{ADMIN_USER} /mnt/nvme/work /mnt/nvme/repo
+      mkdir -p /mnt/nvme/docker /mnt/nvme/work
+      chown -R {ADMIN_USER}:{ADMIN_USER} /mnt/nvme/work
       systemctl stop docker.service docker.socket || true
       mkdir -p /etc/docker
       printf '{{"data-root":"/mnt/nvme/docker"}}\\n' > /etc/docker/daemon.json
@@ -507,14 +507,14 @@ def run_amx_spot_test(args: argparse.Namespace) -> int:
             "--output", "/mnt/nvme/work/image-gate",
         ]
         remote_script = (
-            "bash -euo pipefail -c "
+            "bash --norc --noprofile -euo pipefail -c "
             + shlex.quote(
-                "rm -rf /mnt/nvme/repo /mnt/nvme/work/image-gate; "
-                "git clone -q /mnt/nvme/work/head.bundle /mnt/nvme/repo; "
+                "rm -rf /mnt/nvme/work/repo /mnt/nvme/work/image-gate; "
+                "git clone -q /mnt/nvme/work/head.bundle /mnt/nvme/work/repo; "
                 "rm -f /mnt/nvme/work/head.bundle; "
-                f"git -C /mnt/nvme/repo checkout -q {shlex.quote(head_sha)}; "
-                f"test \"$(git -C /mnt/nvme/repo rev-parse HEAD)\" = {shlex.quote(head_sha)}; "
-                "cd /mnt/nvme/repo; "
+                f"git -C /mnt/nvme/work/repo checkout -q {shlex.quote(head_sha)}; "
+                f"test \"$(git -C /mnt/nvme/work/repo rev-parse HEAD)\" = {shlex.quote(head_sha)}; "
+                "cd /mnt/nvme/work/repo; "
                 + " ".join(shlex.quote(part) for part in remote_gate_cmd)
             )
         )
@@ -524,7 +524,8 @@ def run_amx_spot_test(args: argparse.Namespace) -> int:
         # Always pull back compact gate evidence & logs before tearing down the VM.
         tar_fetch = subprocess.run(
             [*ssh_base_args(key_path, public_ip),
-             "test -d /mnt/nvme/work/image-gate && tar -C /mnt/nvme/work/image-gate -czf - ."],
+             "test -d /mnt/nvme/work/image-gate && "
+             "tar -C /mnt/nvme/work/image-gate --exclude='*/pr-tests-home' -czf - ."],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             check=False,
