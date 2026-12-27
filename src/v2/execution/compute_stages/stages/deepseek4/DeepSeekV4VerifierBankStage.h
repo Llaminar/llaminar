@@ -95,8 +95,8 @@ public:
             float epsilon;
             FloatBinding projectedKV, projectedScore;
             ImmutableWeightBinding ape, gain;
-            FloatBinding committedKV, committedScore;
-            IntBinding committedPool;
+            std::optional<FloatBinding> committedKV, committedScore; ///< Absent like DecodeRows::ring.
+            std::optional<IntBinding> committedPool;
         };
         struct Index
         {
@@ -112,7 +112,7 @@ public:
         RopePolicy rope;
         FloatBinding query, currentKeys;
         ImmutableWeightBinding sinks;
-        IntBinding ring;
+        std::optional<IntBinding> ring; ///< Absent for rows of different requests: their state is that of their seats (PreAttentionSeats), not of the arena.
         std::optional<Carry> attention, indexer;
         std::optional<Index> index;
         FloatBinding output, partial;

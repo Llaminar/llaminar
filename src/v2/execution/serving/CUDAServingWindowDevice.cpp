@@ -72,6 +72,7 @@ struct CUDAServingWindowDevice::Impl
     std::optional<std::chrono::steady_clock::time_point> last_end; ///< Of the last window.
     std::chrono::steady_clock::time_point started;
     PeerPushBinding cards{};              ///< The exchange of a group.
+    std::optional<PagedModelState> model_state; ///< Of a model that keeps its attention state itself.
     serving_step::State *state_at = nullptr;
     WindowBinding window{};
     BodyInput input{};
@@ -249,6 +250,13 @@ struct CUDAServingWindowDevice::Impl
             layer.section.pages_per_request = g.pagesPerRequest();
             layer.section.page_rows = g.page_rows;
         }
+        if (g.pages.layers.empty() && recurrent)
+        {
+            PagedModelState own{.table = state.pages.table, .frame_bytes = g.pages.frame_bytes, .pages_per_request = g.pagesPerRequest(), .page_tokens = g.page_rows};
+            for (const auto &s : g.pages.sections) own.sections.push_back({pool_at + s.offset + s.lead_bytes, s.row_bytes, s.row_tokens});
+            for (const auto &span : recurrent->spans()) own.regions.push_back(span.bank);
+            model_state = std::move(own);
+        }
     }
 
     const IGPUGraphCapture *record(const char *what, const std::function<cudaError_t(cudaStream_t)> &work)
@@ -311,11 +319,11 @@ struct CUDAServingWindowDevice::Impl
         const auto captured = [&](Kind kind, Shape shape) {
             IPagedBodyRecorder *recorder = nullptr;
             const auto &of = kind == Kind::Model ? layers : predictor;
-            if (!of.empty())
+            if (!of.empty() || model_state)
             {
                 const bool attends = kind != Kind::PredictorKV;
                 recorders.push_back(createCUDAPagedBodyRecorder({.layers = of, .decode = shape.piece ? nullptr : input.decode, .piece = shape.piece ? input.piece : nullptr,
-                    .summaries = shape.piece || !attends ? paged_attention::SummaryBank{} : summaries, .seats = owners, .rows = shape.rows, .width = shape.piece ? 1 : shape.width, .attends = attends, .predictor = kind != Kind::Model}));
+                    .summaries = shape.piece || !attends ? paged_attention::SummaryBank{} : summaries, .seats = owners, .rows = shape.rows, .width = shape.piece ? 1 : shape.width, .attends = attends, .predictor = kind != Kind::Model, .model = model_state}));
                 recorder = recorders.back().get();
             }
             std::string error;

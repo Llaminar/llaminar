@@ -9,6 +9,7 @@
 #include "kernels/cpu/turboquant/TurboQuantContext.h"
 #include "kernels/deepseek4/DeepSeekV4PagedEntries.h"
 #include "models/deepseek4/DeepSeekV4BufferLayout.h"
+#include "models/deepseek4/DeepSeekV4ServingSeats.h"
 
 #include <gtest/gtest.h>
 
@@ -142,6 +143,49 @@ TEST(Test__GPUServingPages, CompressedRowsAreFoundThroughThePageTable)
     EXPECT_TRUE(entries.readable(0, 63));
     EXPECT_FALSE(entries.readable(0, 64)) << "a page without a frame";
     EXPECT_EQ(deepseek4::PagedEntries::of(frames, 0, pages.frame_bytes, table.data(), kPages, 584, 192, 4).table, nullptr) << "48 rows of a page are no power of two";
+}
+
+/** @test A layer finds its own regions and sections in the memory of a session, whatever layers come before it. */
+TEST(Test__GPUServingPages, EveryLayerFindsItsOwnState)
+{
+    DeepSeekV4MemoryGeometry model;
+    model.window = 128; model.head_dim = 512; model.rope_dim = 64; model.index_head_dim = 128;
+    model.compress_ratios = {0, 4, 128, 4};
+    model.layers = 4;
+    const auto pages = GPUServingPages::of(model.servingState(), 256, DeviceId::cuda(0));
+    static serving_pages::PageEntry table[1];
+    static std::uint32_t seat[1];
+    auto *const frames = reinterpret_cast<std::uint8_t *>(std::uintptr_t(1) << 40); // Only addresses are computed.
+    PagedBodyBinding body{.seats = seat, .rows = 3};
+    body.model = PagedModelState{.table = table, .frame_bytes = pages.frame_bytes, .pages_per_request = 1, .page_tokens = 256};
+    for (const auto &s : pages.sections) body.model->sections.push_back({frames + s.offset, s.row_bytes, s.row_tokens});
+    const auto regions = model.servingState().regions;
+    ASSERT_EQ(regions.size(), 1u + 5u + 3u + 5u);
+    for (std::size_t i = 0; i < regions.size(); ++i) body.model->regions.push_back(reinterpret_cast<float *>((i + 1) << 20));
+    const auto region = [&](std::size_t i) { return body.model->regions[i]; };
+    const std::size_t first[]{0, 1, 6, 9};
+    const int section[]{-1, 0, 2, 3};
+    for (int layer = 0; layer < 4; ++layer)
+    {
+        const auto s = deepSeekV4ServingSeats(model, body, layer);
+        const std::size_t r = first[layer];
+        EXPECT_EQ(s.seat, seat);
+        EXPECT_EQ(s.ring, reinterpret_cast<std::uint8_t *>(region(r)));
+        EXPECT_EQ(s.attention.kv, layer ? region(r + 1) : nullptr);
+        EXPECT_EQ(s.attention.score, layer ? region(r + 2) : nullptr);
+        EXPECT_EQ(s.attention.entries.section, layer ? frames + pages.sections[section[layer]].offset : nullptr);
+        const bool indexed = model.compress_ratios[layer] == 4;
+        EXPECT_EQ(s.indexer.kv, indexed ? region(r + 3) : nullptr);
+        EXPECT_EQ(s.indexer.score, indexed ? region(r + 4) : nullptr);
+        EXPECT_EQ(s.indexer.entries.section, indexed ? frames + pages.sections[section[layer] + 1].offset : nullptr);
+    }
+    EXPECT_THROW((void)deepSeekV4ServingSeats(model, body, 4), std::invalid_argument);
+    auto other = body;
+    other.model->regions.pop_back();
+    EXPECT_THROW((void)deepSeekV4ServingSeats(model, other, 0), std::invalid_argument);
+    other = body;
+    other.width = 2;
+    EXPECT_THROW((void)deepSeekV4ServingSeats(model, other, 0), std::invalid_argument) << "a seat for each request is not one for each row";
 }
 
 TEST(Test__GPUServingPages, CodecTablesAreThoseOfTheRing)

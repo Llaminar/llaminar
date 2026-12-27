@@ -13,16 +13,28 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
 
 namespace llaminar2
 {
+/** @brief Memory of a session for a model that keeps its attention state itself, in the order in which it declares it (ModelServingState). */
+struct PagedModelState
+{
+    struct Section { std::uint8_t *rows; std::uint32_t row_bytes, row_tokens; }; ///< Rows of one kind in frame zero.
+    std::vector<Section> sections;
+    std::vector<float *> regions;                    ///< Each has a place for every seat.
+    const serving_pages::PageEntry *table = nullptr; ///< seats x pages_per_request.
+    std::uint64_t frame_bytes = 0;
+    std::uint32_t pages_per_request = 0, page_tokens = 0;
+};
+
 /** @brief The device memory and geometry one body is captured with. The runner owns all of it. */
 struct PagedBodyBinding
 {
-    std::vector<paged_attention::Layer> layers;      ///< Attention layers in page section order.
+    std::vector<paged_attention::Layer> layers;      ///< Attention layers in page section order. Empty with @c model.
     const paged_attention::DecodeWork *decode = nullptr; ///< Set for a body of several requests with @c width rows each.
     const paged_attention::PrefillWork *piece = nullptr; ///< Set for a piece of one prompt. Exactly one of both is set.
     paged_attention::SummaryBank summaries{};        ///< Shared by all layers: they run one after another.
@@ -31,6 +43,7 @@ struct PagedBodyBinding
     int width = 1;                                   ///< Rows of each request in a decode body. More than one: they are drafts, and the recurrent state waits.
     bool attends = true;                             ///< False: the body only writes KV rows.
     bool predictor = false;                          ///< The layers are those of the predictor, not of the model.
+    std::optional<PagedModelState> model{};          ///< Instead of layers. The kernels of the model record its attention, not the recorder.
 };
 
 /** @brief Records the append and the attention of each layer of one body, in layer order. */

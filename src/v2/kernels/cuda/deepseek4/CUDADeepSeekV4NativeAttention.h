@@ -76,6 +76,7 @@ namespace llaminar2::deepseek4::cuda
         GridVisit visit{}; ///< Optional terminal observation of the joined work grid.
         decode_flow::PreAttentionBank *flow = nullptr; ///< Persistent memory of DecodeAttentionLayout::HopperFlow, zero before its first launch.
         decode_flow::PreAttentionWeights exact{}; ///< FP8 planes of the same layout. They hold exactly the values of the BF16 operands of the cut.
+        bool paged = false; ///< The pools are sections of the pages of a serving session: rows of other sections lie between their rows. For PreAttentionRowsKind::Seats only.
     };
 
     enum class NativeAttentionDecodeMode : std::uint8_t { NotDecode, Direct, Spread, PreSum, GeneralDirect, GeneralSpread, Flow };
@@ -138,19 +139,7 @@ namespace llaminar2::deepseek4::cuda
         DraftBlock,///< Rows of a draft block: every row sees the committed window and the whole block, and nothing is committed.
         Seats      ///< Decode rows of different requests at any positions: a row sees and commits the state of its own seat only.
     };
-    /** @brief State of the requests of a serving session, for one layer. Which seat a row computes is device data. */
-    struct PreAttentionSeats
-    {
-        /** @brief One compressor: its carry with a place for each seat, and its entries in the pages. */
-        struct Compressor
-        {
-            float *kv = nullptr, *score = nullptr;
-            PagedEntries entries{};
-        };
-        const std::uint32_t *seat = nullptr;   ///< Of each row.
-        std::uint8_t *ring = nullptr;          ///< seats x window x entry.
-        Compressor attention{}, indexer{};     ///< Unused ones are empty.
-    };
+    using deepseek4::PreAttentionSeats;
 
     /**
      * @brief One launch of the pre-attention dataflow for all rows of a grouped target forward (CUDADeepSeekV4PreAttentionRowsFlow.cuh).

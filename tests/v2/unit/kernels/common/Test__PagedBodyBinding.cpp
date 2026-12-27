@@ -37,6 +37,27 @@ TEST(Test__PagedBodyBinding, AcceptsADecodeBodyAndAPieceOfAPrompt)
     EXPECT_EQ(validatePagedBodyBinding(b), "") << "a piece has no summaries and may have more rows than a step has requests";
 }
 
+TEST(Test__PagedBodyBinding, AModelWithItsOwnStateNeedsNoAttentionLayers)
+{
+    static float bank[1];
+    auto b = valid();
+    const auto section = b.layers.front().section;
+    b.layers.clear();
+    b.summaries = {};
+    b.model = PagedModelState{{{section.pool, 584, 4}, {section.pool, 584, 128}}, {bank, bank}, section.table, 4096, 4, 256};
+    EXPECT_EQ(validatePagedBodyBinding(b), "");
+    const auto refused = [&](auto change) {
+        auto c = b;
+        change(c);
+        return !validatePagedBodyBinding(c).empty();
+    };
+    EXPECT_TRUE(refused([](auto &c) { c.layers = valid().layers; })) << "both kinds of state";
+    EXPECT_TRUE(refused([](auto &c) { c.model->page_tokens = 192; })) << "half a row of 128 tokens";
+    EXPECT_TRUE(refused([](auto &c) { c.model->regions[1] = nullptr; }));
+    EXPECT_TRUE(refused([](auto &c) { c.model->table = nullptr; }));
+    EXPECT_TRUE(refused([](auto &c) { c.seats = nullptr; }));
+}
+
 TEST(Test__PagedBodyBinding, RefusesWhatOneBodyCannotShare)
 {
     static PrefillWork piece;

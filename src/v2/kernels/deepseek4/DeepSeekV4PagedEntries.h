@@ -51,4 +51,18 @@ struct PagedEntries
         return section + std::size_t(frame) * frame_bytes + std::size_t(entry & ((1u << shift) - 1u)) * entry_bytes;
     }
 };
+
+/** @brief State of the requests of a serving session, for one layer on one card. Which seat a row computes is device data. */
+struct PreAttentionSeats
+{
+    /** @brief One compressor: its carry with a place for each seat, and its entries in the pages. */
+    struct Compressor
+    {
+        float *kv = nullptr, *score = nullptr;
+        PagedEntries entries{};
+    };
+    const std::uint32_t *seat = nullptr;   ///< Of each row.
+    std::uint8_t *ring = nullptr;          ///< seats x window x entry.
+    Compressor attention{}, indexer{};     ///< Unused ones are empty.
+};
 } // namespace llaminar2::deepseek4

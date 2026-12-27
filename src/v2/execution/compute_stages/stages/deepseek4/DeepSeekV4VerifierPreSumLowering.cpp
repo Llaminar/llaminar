@@ -46,7 +46,7 @@ namespace
             : IComputeStage(device), ingress_(std::move(ingress)), banks_(std::move(banks)), output_(std::move(output)),
               contract_(ingress_->bufferContract()), decodeRows_(std::move(decodeRows))
         {
-            requireRegion(!decodeRows_ || (decodeRows_->replaced && decodeRows_->registry &&
+            requireRegion(!decodeRows_ || (decodeRows_->replaced && (decodeRows_->registry != nullptr) == !decodeRows_->seats &&
                 decodeRows_->byteOffset + decodeRows_->bytes <= decodeRows_->replaced->size_bytes() &&
                 decodeRows_->bankOffset + decodeRows_->bankBytes <= decodeRows_->replaced->size_bytes() &&
                 decodeRows_->bankBytes >= decode_flow::kPreRowBytes + 256u), "decode rows need their admitted memory for replaced state and the dataflow bank");
@@ -58,7 +58,7 @@ namespace
             // Replaced state and the dataflow bank of decode rows live in the verifier's own root.
             if (decodeRows_)
             {
-                requireRegion(decodeRows_->savedRoots.empty() == (decodeRows_->layer != 0u) && decodeRows_->tableOffset + decodeRows_->tableBytes <= decodeRows_->replaced->size_bytes() &&
+                requireRegion(decodeRows_->savedRoots.empty() == (decodeRows_->seats || decodeRows_->layer != 0u) && decodeRows_->tableOffset + decodeRows_->tableBytes <= decodeRows_->replaced->size_bytes() &&
                     (decodeRows_->layer + 1u) * sizeof(VerifierUndoLayer) <= decodeRows_->tableBytes, "the first layer saves the replaced state of all layers");
                 contract_.addPreallocatedInOut(BufferId::DSPARK_VERIFY_DECODE_ROWS, "INT32");
                 // The save reads the committed state of every layer. The grid of this layer names its own part already.
@@ -79,7 +79,7 @@ namespace
         std::size_t estimatedFlops() const override { return ingress_->estimatedFlops() + output_->estimatedFlops(); }
         GraphLaunchPreparationPolicy graphLaunchPreparationPolicy() const override { return GraphLaunchPreparationPolicy::CaptureOnly; }
         bool supportsGraphCaptureAfterLaunchPreparation() const override { return true; }
-        bool isGraphCapturable() const override { return program_.has_value() || rows_.has_value(); }
+        bool isGraphCapturable() const override { return program_.has_value() || rows_.has_value() || seatRows_.has_value(); }
         /** @return Before the first complete interval, compressor outputs are legitimately absent. */
         bool allowsZeroOutput() const override { return true; }
         StageBufferContract bufferContract() const override { return contract_; }
@@ -96,7 +96,7 @@ namespace
         }
         void bindWorkspace(DeviceWorkspaceManager *workspace) override
         {
-            requireRegion((!program_ && !rows_) || workspace == workspace_, "a recorded program cannot change its workspace");
+            requireRegion((!program_ && !rows_ && !seatRows_) || workspace == workspace_, "a recorded program cannot change its workspace");
             ingress_->bindWorkspace(workspace);
             output_->bindWorkspace(workspace);
             workspace_ = workspace;
@@ -109,7 +109,7 @@ namespace
         {
             requireRegion(context && context->deviceId() == device() && workspace_ && workspace_->device() == device() &&
                 reinterpret_cast<std::uintptr_t>(stream) > 2u && !isGraphCaptureActive(), "preparation needs the cold CUDA worker and its stream");
-            if (program_ || rows_) { verify(stream); return true; }
+            if (program_ || rows_ || seatRows_) { verify(stream); return true; }
             const auto reserve = sealCoResidentProcessors();
             ingress_->bindCoResidentProcessors(reserve);
             requireRegion(ingress_->prepareGraphLaunch(context, stream) && output_->prepareGraphLaunch(context, stream), "a projection owner is not ready");
@@ -139,12 +139,13 @@ namespace
             ingress_->requireInputs(execution);
             for (const auto &bank : banks_) bank->requireOperands(execution, contract_);
             for (auto *root : output_->fusedOutputRoots()) if (root) execution.requirePreparedOutput(root);
-            if (rows_)
+            if (decodeRows_)
             {
                 execution.requirePreparedOutput(decodeRows_->replaced);
                 for (const auto &[id, tensor] : decodeRows_->savedRoots) execution.requirePreparedOutput(tensor);
                 if (save_) save_->record(execution.nativeStream());
-                rows_->record(execution.nativeStream(), generation_);
+                if (seatRows_) seatRows_->record(execution.nativeStream(), generation_);
+                else rows_->record(execution.nativeStream(), generation_);
                 // The first grid of a row has completed the streams of the previous layer. DSpark observes them here.
                 if (tape_) cuda::recordVerifierRowsTape(tapeStreams_, tape_->retainedRows, tapeHC_, tapeHidden_, tape_->bank, tape_->layers,
                     tape_->ordinal, execution.nativeStream());
@@ -153,7 +154,7 @@ namespace
             ingress_->publishOutputs(execution);
             for (const auto &bank : banks_) bank->publishOutputs(execution);
             for (auto *root : output_->fusedOutputRoots()) if (root) execution.publish(root);
-            if (rows_)
+            if (decodeRows_)
             {
                 execution.publish(decodeRows_->replaced);
                 for (const auto &[id, tensor] : decodeRows_->savedRoots) execution.publish(tensor);
@@ -163,10 +164,19 @@ namespace
 
         std::uint64_t graphCaptureVariantSignature() const override
         {
-            if (program_ || rows_) verify(stream_);
+            if (program_ || rows_ || seatRows_) verify(stream_);
             std::uint64_t h = 14695981039346656037ull;
             const auto mix = [&](std::uint64_t v) { h = (h ^ v) * 1099511628211ull; };
             mix(decodeRows_ ? 0x726f7773ull + decodeRows_->byteOffset : 0ull);
+            if (decodeRows_ && decodeRows_->seats)
+            {
+                const auto &s = *decodeRows_->seats;
+                for (const void *p : {static_cast<const void *>(s.seat), static_cast<const void *>(s.ring), static_cast<const void *>(s.attention.kv), static_cast<const void *>(s.attention.score),
+                         static_cast<const void *>(s.attention.entries.section), static_cast<const void *>(s.attention.entries.table), static_cast<const void *>(s.indexer.kv),
+                         static_cast<const void *>(s.indexer.score), static_cast<const void *>(s.indexer.entries.section)})
+                    mix(reinterpret_cast<std::uintptr_t>(p));
+                mix(s.attention.entries.frame_bytes); mix(s.attention.entries.pages_per_request); mix(s.attention.entries.shift); mix(s.indexer.entries.shift);
+            }
             mix(reinterpret_cast<std::uintptr_t>(attentionSum_.endpoints));
             mix(ingress_->graphCaptureVariantSignature());
             for (const auto &bank : banks_) mix(bank->graphCaptureVariantSignature());
@@ -177,6 +187,7 @@ namespace
         {
             program_.reset();
             rows_.reset();
+            seatRows_.reset();
             save_.reset();
             tape_.reset();
             planes_ = {};
@@ -200,8 +211,8 @@ namespace
         /** @brief Fail on another stream, workspace or address than the recorded ones. */
         void verify(void *stream) const
         {
-            requireRegion((program_ || rows_) && stream && stream == stream_ && workspace_ && workspace_->id() == generation_, "the capture identity changed");
-            requireRegion(!rows_ || decodeRows_->replaced->gpu_data_ptr() == replacedBase_, "the bank for replaced state moved");
+            requireRegion((program_ || rows_ || seatRows_) && stream && stream == stream_ && workspace_ && workspace_->id() == generation_, "the capture identity changed");
+            requireRegion(!decodeRows_ || decodeRows_->replaced->gpu_data_ptr() == replacedBase_, "the bank for replaced state moved");
             if (decodeRows_ && decodeRows_->attentionSum) decodeRows_->attentionSum->verify(device(), attentionSum_);
             (void)ingress_->operands(stream);
             (void)output_->preSumCut(stream);
@@ -214,9 +225,23 @@ namespace
          * The verifier binds [rows, width] banks and the committed banks as read-only views beside pending ones. A row here takes its slice of
          * the activations, the position word of its row and the committed ring, pools and carries themselves, which it writes like a decode step.
          */
-        void prepareDecodeRows(const DeepSeekV4CUDAVerifierDecodeRows &s, NativeCoResidencyReservation reserve, void *stream)
+        void prepareDecodeRows(DeepSeekV4CUDAVerifierDecodeRows s, NativeCoResidencyReservation reserve, void *stream)
         {
             using namespace verifier_rows;
+            requireRegion((s.ring == nullptr) == decodeRows_->seats.has_value(), "rows have either the committed state of the arena or that of their seats");
+            if (decodeRows_->seats)
+            {
+                // Each row is sealed on the bank of seat zero and the section of frame zero. The launch replaces both by those of its request.
+                const auto &seats = *decodeRows_->seats;
+                s.ring = seats.ring;
+                const auto bind = [](DeepSeekV4CUDADecodeRowsCarry &c, const PreAttentionSeats::Compressor &from) {
+                    c.stateKV = from.kv;
+                    c.stateScore = from.score;
+                    c.pool = from.entries.section;
+                };
+                if (s.attentionCarry) bind(s.attention, seats.attention);
+                if (s.indexerCarry) bind(s.indexer, seats.indexer);
+            }
             const auto &all = ingress_->operands(stream);
             auto cut = output_->preSumCut(stream);
             if (decodeRows_->attentionSum) cut.sum = attentionSum_ = decodeRows_->attentionSum->bind(device());
@@ -283,9 +308,16 @@ namespace
                 }
                 native.flow = flow + r;
                 native.exact = weights;
+                native.paged = decodeRows_->seats.has_value();
                 auto last = slice(cut, r);
                 last.raw = native.raw;
                 rows.push_back(cuda::NativeAttentionProgram::preparePreSum(device(), first, native, last, generation_, reserve, DecodeAttentionLayout::HopperFlow));
+            }
+            if (decodeRows_->seats)
+            {
+                requireRegion(!ingress_->priorTape(stream), "rows of different requests feed no DSpark tape");
+                seatRows_.emplace(cuda::NativeAttentionRowsGrid::prepare(device(), rows, inputs, generation_, reserve, cuda::PreAttentionRowsKind::Seats, &*decodeRows_->seats));
+                return;
             }
             rows_.emplace(cuda::NativeAttentionRowsProgram::prepare(device(), rows, inputs,
                 std::span<std::byte>{static_cast<std::byte *>(replacedBase_) + decodeRows_->byteOffset, decodeRows_->bytes}, generation_, reserve));
@@ -312,6 +344,7 @@ namespace
         std::optional<cuda::VerifierPreSumProgram> program_;
         const std::optional<VerifierDecodeRows> decodeRows_;
         std::optional<cuda::NativeAttentionRowsProgram> rows_;
+        std::optional<cuda::NativeAttentionRowsGrid> seatRows_; ///< Instead of rows_ for rows of different requests.
         std::optional<cuda::VerifierSaveProgram> save_; ///< First layer only.
         std::array<std::shared_ptr<const ProjectionFP8PreparedOwner>, 6> planes_{}; ///< Kept while a capture embeds their addresses.
         std::optional<cuda::DSparkHCTape> tape_;

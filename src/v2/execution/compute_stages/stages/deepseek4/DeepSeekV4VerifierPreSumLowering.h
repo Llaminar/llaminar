@@ -6,6 +6,7 @@
 
 #include "DeepSeekV4InlineSum.h"
 #include "execution/local_execution/graph/GraphComposer.h"
+#include "kernels/deepseek4/DeepSeekV4PagedEntries.h"
 #include "kernels/deepseek4/DeepSeekV4VerifierUndo.h"
 
 #include <memory>
@@ -36,6 +37,8 @@ namespace llaminar2::deepseek4
         /** In the first layer only: roots of the committed ring and compressor carries. That stage saves the replaced state of all layers before its grid. */
         std::vector<std::pair<BufferId, TensorBase *>> savedRoots{};
         std::optional<InlineSum> attentionSum{};        ///< Present when the rows push their attention partials to the peers.
+        /** The rows belong to different requests, and this is their state. Nothing is saved then, because no row is ever rejected: registry is null, savedRoots empty. */
+        std::optional<PreAttentionSeats> seats{};
     };
 
     /** @brief The cold stages between the previous layer's FFN and this layer's attention sum, by role. */
