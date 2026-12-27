@@ -1874,9 +1874,9 @@ namespace llaminar2
                 if (device.is_cuda() && profile.deepseek_v4 &&
                     continuation != result.device_inputs.end() && continuation->gpu_serving_request && owns_stage_graphs)
                 {
-                    // Measured on 2x H100 NVL: 48 MiB at parallel=1, 80-86 MiB at parallel=8.
-                    // Keep the reservation above the measured window driver pool while dropping the 334 MiB General over-estimate.
-                    constexpr std::size_t kMeasuredServingWindowGraphFloor = std::size_t{96} << 20;
+                    // Measured on 2x H100 NVL: 48 MiB at parallel=1, 80-86 MiB at parallel=8 (default drafts=3),
+                    // 104-106 MiB at parallel=8 (drafts=5). Keep headroom while staying well below the 334 MiB General over-estimate.
+                    constexpr std::size_t kMeasuredServingWindowGraphFloor = std::size_t{128} << 20;
                     captured_graph_bytes = std::max(captured_graph_bytes, kMeasuredServingWindowGraphFloor);
                 }
                 // Keep source births distinct from the retained model family:
