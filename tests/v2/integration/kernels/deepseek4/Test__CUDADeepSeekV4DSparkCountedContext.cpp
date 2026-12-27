@@ -10,6 +10,7 @@
 #include "backends/cuda/CUDAGraphCapture.h"
 #include "backends/cuda/CUDAHardwareMetadata.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4DSparkCommittedSuffix.h"
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4VerifierUndo.h"
 #include "kernels/cuda/gemm/CUDADSparkCommittedQ8Projection.h"
 #include "kernels/cuda/gemm/CUDADeviceWorkspace.h"
 #include "kernels/cuda/gemm/CUDAQuantisedActivationProducers.h"
@@ -630,7 +631,7 @@ TEST(CUDADeepSeekV4DSparkCountedSuffixContract, RowsOfSeveralRequestsReachTheirO
     EXPECT_THROW(recordCUDADeepSeekV4DSparkCommittedSuffixKV(publication({owners.data(), seats - 1, true}, most), stream), std::invalid_argument);
     CUDAGraphCapture mixed_graph(stream, 0), single_graph(stream, 0);
     ASSERT_TRUE(mixed_graph.beginCapture());
-    check(cuda::serving::recordKeptRows(turn.data(), kept, most, stream));
+    check(llaminar2::cuda::serving::recordKeptRows(turn.data(), kept, most, stream));
     recordCUDADeepSeekV4DSparkCommittedSuffixKV(mixed, stream);
     ASSERT_TRUE(mixed_graph.endCapture() && mixed_graph.instantiate());
     ASSERT_TRUE(single_graph.beginCapture());
@@ -703,5 +704,234 @@ TEST(CUDADeepSeekV4DSparkCountedSuffixContract, RowsOfSeveralRequestsReachTheirO
     ASSERT_TRUE(single_graph.launch());
     expect(rows, 0, 5, 2, 30);
     compare();
+}
+
+/**
+ * @test Saving and restoring per-seat verifier rows across Window, HCA and CSA layers restores every rejected row's
+ *       ring entry and compressor carry in its own seat while keeping accepted rows and untouched seats unchanged.
+ */
+TEST(CUDADeepSeekV4DSparkCountedSuffixContract, ServingVerifierSaveAndUndoRestoresRejectedRowsBySeat)
+{
+    using namespace deepseek4;
+    check(cudaSetDevice(0));
+    constexpr unsigned seats = 6u, maximumRows = 6u, entryBytes = 584u, window = 16u;
+    struct LayerGeometry
+    {
+        unsigned attentionRows, attentionWidth, indexerRows, indexerWidth;
+    };
+    const std::array<LayerGeometry, 3> specs{{
+        {0u, 0u, 0u, 0u},      // Window-only
+        {256u, 64u, 0u, 0u},   // HCA (ratio 128 -> stateRows 256)
+        {8u, 64u, 8u, 32u},    // CSA (ratio 4 -> stateRows 8, plus indexer)
+    }};
+    struct LayerBuffers
+    {
+        std::vector<std::uint8_t> ring;
+        std::vector<float> attKV, attScore, idxKV, idxScore;
+        std::unique_ptr<DeviceArray<std::uint8_t>> dRing, dSaved;
+        std::unique_ptr<DeviceArray<float>> dAttKV, dAttScore, dIdxKV, dIdxScore;
+        VerifierUndoLayer desc{};
+    };
+    CapturedAttention owner;
+    const auto stream = owner.stream;
+    const DeviceId device = DeviceId::cuda(0);
+    std::array<LayerBuffers, 3> layers{};
+    std::vector<VerifierUndoLayer> descriptors(specs.size());
+    DeviceArray<std::byte> table(deepseek4::cuda::VerifierUndoProgram::tableBytes(specs.size()));
+    auto *const deviceTable = reinterpret_cast<VerifierUndoLayer *>(table.data());
+
+    for (std::size_t l = 0; l < specs.size(); ++l)
+    {
+        auto &b = layers[l];
+        const auto &s = specs[l];
+        b.ring.resize(std::size_t(seats) * window * entryBytes);
+        b.dRing = std::make_unique<DeviceArray<std::uint8_t>>(b.ring.size());
+        b.desc.ring = b.dRing->data();
+        b.desc.entryBytes = entryBytes;
+        b.desc.window = window;
+        if (s.attentionRows)
+        {
+            const std::size_t cells = std::size_t(seats) * s.attentionRows * s.attentionWidth;
+            b.attKV.resize(cells);
+            b.attScore.resize(cells);
+            b.dAttKV = std::make_unique<DeviceArray<float>>(cells);
+            b.dAttScore = std::make_unique<DeviceArray<float>>(cells);
+            b.desc.attentionKV = b.dAttKV->data();
+            b.desc.attentionScore = b.dAttScore->data();
+            b.desc.attentionRows = s.attentionRows;
+            b.desc.attentionWidth = s.attentionWidth;
+        }
+        if (s.indexerRows)
+        {
+            const std::size_t cells = std::size_t(seats) * s.indexerRows * s.indexerWidth;
+            b.idxKV.resize(cells);
+            b.idxScore.resize(cells);
+            b.dIdxKV = std::make_unique<DeviceArray<float>>(cells);
+            b.dIdxScore = std::make_unique<DeviceArray<float>>(cells);
+            b.desc.indexerKV = b.dIdxKV->data();
+            b.desc.indexerScore = b.dIdxScore->data();
+            b.desc.indexerRows = s.indexerRows;
+            b.desc.indexerWidth = s.indexerWidth;
+        }
+        b.dSaved = std::make_unique<DeviceArray<std::uint8_t>>(b.desc.bytes(maximumRows));
+        b.desc.saved = b.dSaved->data();
+        descriptors[l] = b.desc;
+        deepseek4::cuda::storeVerifierUndoLayer(b.desc, deviceTable + l, stream);
+    }
+    check(cudaStreamSynchronize(stream));
+
+    DeviceArray<std::int32_t> positions(maximumRows);
+    DeviceArray<std::uint32_t> rowSeats(maximumRows);
+    DeviceArray<serving_step::Window> turn(1);
+    const std::span<const std::byte> tableView{table.data(), deepseek4::cuda::VerifierUndoProgram::tableBytes(specs.size())};
+
+    EXPECT_THROW((void)deepseek4::cuda::VerifierSaveProgram::prepare(device, deviceTable, specs.size(), positions.data(), 4u, rowSeats.data(), 0u), std::invalid_argument);
+    EXPECT_THROW((void)deepseek4::cuda::VerifierSaveProgram::prepare(device, deviceTable, specs.size(), positions.data(), 4u, nullptr, 2u), std::invalid_argument);
+    EXPECT_THROW((void)deepseek4::cuda::VerifierUndoProgram::prepareServing(device, descriptors, maximumRows, nullptr, tableView), std::invalid_argument);
+    EXPECT_THROW((void)deepseek4::cuda::VerifierUndoProgram::prepareServing(device, {}, maximumRows, turn.data(), tableView), std::invalid_argument);
+    EXPECT_THROW((void)deepseek4::cuda::VerifierUndoProgram::prepareServing(device, descriptors, maximumRows, turn.data(), tableView.first(tableView.size() - 1u)),
+        std::invalid_argument);
+
+    const auto save4 = deepseek4::cuda::VerifierSaveProgram::prepare(device, deviceTable, specs.size(), positions.data(), 4u, rowSeats.data(), seats);
+    const auto save6 = deepseek4::cuda::VerifierSaveProgram::prepare(device, deviceTable, specs.size(), positions.data(), 6u, rowSeats.data(), seats);
+    const auto undo = deepseek4::cuda::VerifierUndoProgram::prepareServing(device, descriptors, maximumRows, turn.data(), tableView);
+
+    CUDAGraphCapture save4Graph(stream, 0), save6Graph(stream, 0), undoGraph(stream, 0);
+    ASSERT_TRUE(save4Graph.beginCapture());
+    save4.record(stream);
+    ASSERT_TRUE(save4Graph.endCapture() && save4Graph.instantiate());
+    ASSERT_TRUE(save6Graph.beginCapture());
+    save6.record(stream);
+    ASSERT_TRUE(save6Graph.endCapture() && save6Graph.instantiate());
+    ASSERT_TRUE(undoGraph.beginCapture());
+    undo.record(stream);
+    ASSERT_TRUE(undoGraph.endCapture() && undoGraph.instantiate());
+
+    struct Request { std::uint32_t seat, position, accepted; };
+    struct Round { unsigned rows, width; std::vector<Request> requests; };
+    const std::vector<Round> rounds{
+        {6u, 2u, {{4u, 15u, 0u}, {1u, 31u, 1u}, {5u, 0u, 0u}}},
+        {6u, 3u, {{2u, 7u, 0u}, {0u, 255u, 2u}}},
+        {4u, 2u, {{3u, 14u, 0u}, {5u, 6u, 0u}}},
+        {6u, 6u, {{1u, 13u, 2u}}},
+        {6u, 6u, {{1u, 19u, 5u}}},
+        {6u, 6u, {{4u, 253u, 0u}}},
+    };
+
+    const auto writeSlot = [&](LayerBuffers &b, unsigned seat, unsigned pos, std::uint32_t tag) {
+        const std::size_t ringOff = (std::size_t(seat) * window + std::size_t(pos % window)) * entryBytes;
+        for (std::size_t i = 0; i < entryBytes; ++i)
+            b.ring[ringOff + i] = static_cast<std::uint8_t>((tag * 37u + i * 13u + seat * 7u + pos) & 0xffu);
+        if (b.desc.attentionRows)
+        {
+            const std::size_t off = (std::size_t(seat) * b.desc.attentionRows + std::size_t(pos % b.desc.attentionRows)) * b.desc.attentionWidth;
+            for (std::size_t i = 0; i < b.desc.attentionWidth; ++i)
+            {
+                b.attKV[off + i] = static_cast<float>(tag * 100u + seat * 10u + i) * 0.25f;
+                b.attScore[off + i] = -static_cast<float>(tag * 100u + pos + i) * 0.125f;
+            }
+        }
+        if (b.desc.indexerRows)
+        {
+            const std::size_t off = (std::size_t(seat) * b.desc.indexerRows + std::size_t(pos % b.desc.indexerRows)) * b.desc.indexerWidth;
+            for (std::size_t i = 0; i < b.desc.indexerWidth; ++i)
+            {
+                b.idxKV[off + i] = static_cast<float>(tag * 50u + seat * 5u + i) * 0.5f;
+                b.idxScore[off + i] = -static_cast<float>(tag * 50u + pos + i) * 0.25f;
+            }
+        }
+    };
+
+    std::uint32_t seed = 1u;
+    for (const auto &round : rounds)
+    {
+        SCOPED_TRACE(::testing::Message() << "rows=" << round.rows << " width=" << round.width << " seed=" << seed);
+        // Seed distinct committed state across every layer and seat.
+        for (std::size_t l = 0; l < layers.size(); ++l)
+        {
+            auto &b = layers[l];
+            for (std::size_t i = 0; i < b.ring.size(); ++i) b.ring[i] = static_cast<std::uint8_t>((seed * 53u + l * 19u + i * 3u) & 0xffu);
+            b.dRing->upload(b.ring, stream);
+            for (std::size_t i = 0; i < b.attKV.size(); ++i)
+            {
+                b.attKV[i] = static_cast<float>((seed * 17u + l * 11u + i) % 1024u) - 512.f;
+                b.attScore[i] = static_cast<float>((seed * 29u + l * 7u + i) % 1024u) - 512.f;
+            }
+            if (b.dAttKV) { b.dAttKV->upload(b.attKV, stream); b.dAttScore->upload(b.attScore, stream); }
+            for (std::size_t i = 0; i < b.idxKV.size(); ++i)
+            {
+                b.idxKV[i] = static_cast<float>((seed * 31u + l * 13u + i) % 512u) - 256.f;
+                b.idxScore[i] = static_cast<float>((seed * 41u + l * 5u + i) % 512u) - 256.f;
+            }
+            if (b.dIdxKV) { b.dIdxKV->upload(b.idxKV, stream); b.dIdxScore->upload(b.idxScore, stream); }
+        }
+        std::vector<std::int32_t> pos(maximumRows, -999);
+        std::vector<std::uint32_t> who(maximumRows, 99u);
+        std::vector<serving_step::Window> w(1);
+        std::memset(static_cast<void *>(w.data()), 0, sizeof(w[0]));
+        w[0].settled = static_cast<std::uint32_t>(round.requests.size());
+        w[0].settle_width = round.width;
+        for (std::uint32_t i = 0; i < round.requests.size(); ++i)
+        {
+            const auto &r = round.requests[i];
+            w[0].settle_seat[i] = r.seat;
+            w[0].settle_row[i] = i * round.width + r.accepted;
+            for (std::uint32_t d = 0; d < round.width; ++d)
+            {
+                pos[i * round.width + d] = static_cast<std::int32_t>(r.position + d);
+                who[i * round.width + d] = r.seat;
+            }
+        }
+        positions.upload(pos, stream);
+        rowSeats.upload(who, stream);
+        turn.upload(w, stream);
+
+        // 1. Captured save before the forward mutates committed state.
+        ASSERT_TRUE((round.rows == 4u ? save4Graph : save6Graph).launch());
+
+        // 2. Simulate the forward writing all rows (accepted + rejected), while building expected post-undo state.
+        std::array<LayerBuffers, 3> expected{};
+        for (std::size_t l = 0; l < layers.size(); ++l)
+        {
+            expected[l].ring = layers[l].ring;
+            expected[l].attKV = layers[l].attKV;
+            expected[l].attScore = layers[l].attScore;
+            expected[l].idxKV = layers[l].idxKV;
+            expected[l].idxScore = layers[l].idxScore;
+            expected[l].desc = layers[l].desc;
+            for (std::uint32_t i = 0; i < round.requests.size(); ++i)
+            {
+                const auto &r = round.requests[i];
+                for (std::uint32_t d = 0; d < round.width; ++d)
+                {
+                    const std::uint32_t tag = seed * 1000u + static_cast<std::uint32_t>(l) * 100u + i * 10u + d + 1u;
+                    writeSlot(layers[l], r.seat, r.position + d, tag);
+                    if (d <= r.accepted) writeSlot(expected[l], r.seat, r.position + d, tag);
+                }
+            }
+            layers[l].dRing->upload(layers[l].ring, stream);
+            if (layers[l].dAttKV) { layers[l].dAttKV->upload(layers[l].attKV, stream); layers[l].dAttScore->upload(layers[l].attScore, stream); }
+            if (layers[l].dIdxKV) { layers[l].dIdxKV->upload(layers[l].idxKV, stream); layers[l].dIdxScore->upload(layers[l].idxScore, stream); }
+        }
+
+        // 3. Captured serving undo restores only rejected rows in each request's seat.
+        ASSERT_TRUE(undoGraph.launch());
+        for (std::size_t l = 0; l < layers.size(); ++l)
+        {
+            std::vector<std::uint8_t> gotRing(layers[l].ring.size());
+            layers[l].dRing->download(gotRing, stream);
+            std::vector<float> gotAttKV(layers[l].attKV.size()), gotAttScore(layers[l].attScore.size());
+            std::vector<float> gotIdxKV(layers[l].idxKV.size()), gotIdxScore(layers[l].idxScore.size());
+            if (layers[l].dAttKV) { layers[l].dAttKV->download(gotAttKV, stream); layers[l].dAttScore->download(gotAttScore, stream); }
+            if (layers[l].dIdxKV) { layers[l].dIdxKV->download(gotIdxKV, stream); layers[l].dIdxScore->download(gotIdxScore, stream); }
+            check(cudaStreamSynchronize(stream));
+            EXPECT_EQ(gotRing, expected[l].ring) << "layer " << l;
+            EXPECT_EQ(gotAttKV, expected[l].attKV) << "layer " << l;
+            EXPECT_EQ(gotAttScore, expected[l].attScore) << "layer " << l;
+            EXPECT_EQ(gotIdxKV, expected[l].idxKV) << "layer " << l;
+            EXPECT_EQ(gotIdxScore, expected[l].idxScore) << "layer " << l;
+        }
+        ++seed;
+    }
 }
 } // namespace llaminar2::test
