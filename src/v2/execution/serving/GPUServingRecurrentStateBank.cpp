@@ -1,11 +1,9 @@
 /**
  * @file GPUServingRecurrentStateBank.cpp
- * @brief Construction of the seat bank and the ordered operations on one seat.
+ * @brief Construction of the bank of a hybrid model.
  */
 #include "execution/serving/GPUServingRecurrentStateBank.h"
 
-#include "backends/BackendManager.h"
-#include "backends/IBackend.h"
 #include "kernels/KernelFactory.h"
 #include "planning/PhysicalMemoryAuthority.h"
 #include "tensors/TensorKernels.h"
@@ -63,14 +61,10 @@ std::size_t GPUServingRecurrentStateBank::draftBytes(const HybridGDNStateGeometr
 
 GPUServingRecurrentStateBank::GPUServingRecurrentStateBank(const HybridKVCacheConfig &config, int seats, DeviceId device,
     void *initialization_stream, std::shared_ptr<PhysicalMemoryAuthority> authority, Drafts drafts)
-    : device_(device), first_layer_(config.first_layer_index), seats_(seats)
+    : GPUServingSeatStates(device, seats), first_layer_(config.first_layer_index)
 {
     using llaminar::v2::kernels::KernelFactory;
-    if (!device.is_gpu()) throw std::invalid_argument("This recurrent state bank belongs to a GPU");
     requireConfig(config, seats);
-    backend_ = getBackendFor(device);
-    if (!backend_) throw std::invalid_argument("Serving recurrent state has no backend for " + device.toString());
-
     const auto geometry = config.gdnStateGeometry();
     layer_map_.build(config.layer_types);
     layers_.resize(static_cast<std::size_t>(layer_map_.gdnLayerCount()));
@@ -97,9 +91,9 @@ GPUServingRecurrentStateBank::GPUServingRecurrentStateBank(const HybridKVCacheCo
         if (!layer.conv_kernel || !layer.rec_kernel || !layer.rec_kernel->bindDeviceState(layer.recurrence_device_state) ||
             (layer.local_conv_state_size > 0 && !layer.conv_kernel->bindDeviceState(layer.conv_device_state)))
             throw std::runtime_error("Serving recurrent state could not bind the kernels of a layer");
-        spans_.push_back({layer.recurrence_device_state.request_state_bank, layer.local_recurrence_state_size * sizeof(float)});
+        addSpan({layer.recurrence_device_state.request_state_bank, layer.local_recurrence_state_size * sizeof(float)});
         if (layer.local_conv_state_size > 0)
-            spans_.push_back({layer.conv_device_state.request_state_bank, layer.local_conv_state_size * sizeof(float)});
+            addSpan({layer.conv_device_state.request_state_bank, layer.local_conv_state_size * sizeof(float)});
     }
     if (drafts.hidden_width)
     {
@@ -130,9 +124,8 @@ GPUServingRecurrentStateBank::GPUServingRecurrentStateBank(const HybridKVCacheCo
                 .heads = 0, .key_width = 0, .value_width = 0, .channels = channels, .history = history, .key_major = 0});
             convolutions += rows * channels;
         }
-        spans_.push_back({hidden_, drafts.hidden_width * sizeof(float)});
+        addSpan({hidden_, drafts.hidden_width * sizeof(float)});
     }
-    for (const auto &span : spans_) seat_bytes_ += span.bytes;
 }
 
 HybridGDNLayerState *GPUServingRecurrentStateBank::getGDNState(int layer)
@@ -147,45 +140,13 @@ const HybridGDNLayerState *GPUServingRecurrentStateBank::getGDNState(int layer) 
 }
 HybridGDNLayerState *GPUServingRecurrentStateBank::getGDNSequenceState(int layer, int seat)
 {
-    return seat < 0 || seat >= seats_ ? nullptr : getGDNState(layer);
+    return seat < 0 || seat >= seats() ? nullptr : getGDNState(layer);
 }
 
-template <class Run> bool GPUServingRecurrentStateBank::eachSpan(int seat, void *stream, Run &&run) const
-{
-    if (seat < 0 || seat >= seats_ || !stream) return false;
-    std::size_t offset = 0;
-    for (const auto &span : spans_)
-    {
-        if (!run(reinterpret_cast<std::uint8_t *>(span.bank) + static_cast<std::size_t>(seat) * span.bytes, offset, span.bytes)) return false;
-        offset += span.bytes;
-    }
-    return true;
-}
-bool GPUServingRecurrentStateBank::resetSeat(int seat, void *stream)
-{
-    const int ordinal = device_.toKernelDeviceIndex();
-    return eachSpan(seat, stream, [&](void *state, std::size_t, std::size_t bytes) { return backend_->memset(state, 0, bytes, ordinal, stream); });
-}
-bool GPUServingRecurrentStateBank::copySeat(int seat, void *image, std::size_t bytes, void *stream) const
-{
-    if (!image || bytes != seat_bytes_) return false;
-    const int ordinal = device_.toKernelDeviceIndex();
-    return eachSpan(seat, stream, [&](const void *state, std::size_t offset, std::size_t size) {
-        return backend_->deviceCopyAsync(static_cast<std::uint8_t *>(image) + offset, state, size, ordinal, stream);
-    });
-}
-bool GPUServingRecurrentStateBank::loadSeat(int seat, const void *image, std::size_t bytes, void *stream)
-{
-    if (!image || bytes != seat_bytes_) return false;
-    const int ordinal = device_.toKernelDeviceIndex();
-    return eachSpan(seat, stream, [&](void *state, std::size_t offset, std::size_t size) {
-        return backend_->deviceCopyAsync(state, static_cast<const std::uint8_t *>(image) + offset, size, ordinal, stream);
-    });
-}
 std::vector<std::uint64_t> GPUServingRecurrentStateBank::layoutIdentity() const
 {
     std::vector<std::uint64_t> ids{static_cast<std::uint64_t>(layers_.front().recurrence_layout)};
-    if (hidden_) ids.push_back(spans_.back().bytes); // An image with a hidden row is another one.
+    if (hidden_) ids.push_back(spans().back().bytes); // An image with a hidden row is another one.
     for (int local = 0; local < layer_map_.totalLayers(); ++local)
         if (layer_map_.toGDNIndex(local) >= 0) ids.push_back(static_cast<std::uint64_t>(first_layer_ + local));
     return ids;

@@ -11,6 +11,7 @@
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <functional>
 #include <random>
 #include <stdexcept>
@@ -60,7 +61,7 @@ protected:
         context.submitAndWait([&] { stream = context.defaultStream(); test(); });
     }
     using Image = std::vector<std::uint8_t>;
-    Image read(const GPUServingRecurrentStateBank &bank, int seat)
+    Image read(const GPUServingSeatStates &bank, int seat)
     {
         void *image = nullptr;
         check(cudaMalloc(&image, bank.seatBytes()));
@@ -71,7 +72,7 @@ protected:
         check(cudaFree(image));
         return host;
     }
-    void write(GPUServingRecurrentStateBank &bank, int seat, const Image &host)
+    void write(GPUServingSeatStates &bank, int seat, const Image &host)
     {
         void *image = nullptr;
         check(cudaMalloc(&image, host.size()));
@@ -149,6 +150,51 @@ TEST_F(Test__CUDAServingRecurrentStateBank, EveryLayerAddressesItsOwnBank)
         EXPECT_EQ(bank.layoutIdentity().size(), 7u);
         EXPECT_NE(bank.layoutIdentity(), GPUServingRecurrentStateBank(hybrid(), 1, DeviceId::cuda(0), stream,
             admit(GPUServingRecurrentStateBank::physicalBytes(hybrid(), 1))).layoutIdentity());
+    });
+}
+
+/** @test A model that declares its regions: each has a place for every seat, and an image has them in their order. */
+TEST_F(Test__CUDAServingRecurrentStateBank, DeclaredRegionsAreClearedSavedAndLoadedAlone)
+{
+    onDevice([&] {
+        const std::vector<std::size_t> regions{128 * 146, 8 * 1024, 8 * 1024, 4, 256 * 512};
+        const auto bytes = GPUServingRegionBank::physicalBytes(regions, kSeats);
+        const auto authority = admit(bytes);
+        {
+            GPUServingRegionBank bank(regions, kSeats, DeviceId::cuda(0), stream, authority);
+            EXPECT_EQ(claimed(*authority), bytes);
+            ASSERT_EQ(bank.spans().size(), regions.size());
+            std::size_t floats = 0;
+            for (std::size_t i = 0; i < regions.size(); ++i)
+            {
+                EXPECT_EQ(bank.spans()[i].bytes, regions[i] * sizeof(float));
+                EXPECT_EQ(reinterpret_cast<std::uintptr_t>(bank.spans()[i].bank) % 256u, 0u);
+                floats += regions[i];
+            }
+            EXPECT_EQ(bank.seatBytes(), floats * sizeof(float));
+            const Image zero(bank.seatBytes(), 0);
+            std::vector<Image> expected(kSeats, zero);
+            std::mt19937 random(9);
+            for (int seat = 0; seat < kSeats; ++seat)
+            {
+                EXPECT_EQ(read(bank, seat), zero) << "a new bank is empty";
+                for (auto &byte : expected[seat]) byte = static_cast<std::uint8_t>(random());
+                write(bank, seat, expected[seat]);
+            }
+            EXPECT_TRUE(bank.resetSeat(2, stream));
+            expected[2] = zero;
+            for (int seat = 0; seat < kSeats; ++seat) EXPECT_EQ(read(bank, seat), expected[seat]) << "seat " << seat;
+            // The regions of an image follow each other.
+            std::vector<std::uint8_t> third(regions[2] * sizeof(float));
+            check(cudaMemcpy(third.data(), bank.spans()[2].bank + 3 * regions[2], third.size(), cudaMemcpyDeviceToHost));
+            EXPECT_TRUE(std::equal(third.begin(), third.end(), expected[3].begin() + (regions[0] + regions[1]) * sizeof(float)));
+            EXPECT_FALSE(bank.resetSeat(kSeats, stream));
+            EXPECT_FALSE(bank.resetSeat(0, nullptr));
+        }
+        EXPECT_EQ(claimed(*authority), 0u);
+        EXPECT_THROW((void)GPUServingRegionBank::physicalBytes(std::vector<std::size_t>{6}, 1), std::invalid_argument);
+        EXPECT_THROW((void)GPUServingRegionBank::physicalBytes(std::vector<std::size_t>{}, 1), std::invalid_argument);
+        EXPECT_ANY_THROW(GPUServingRegionBank(regions, kSeats, DeviceId::cuda(0), stream, admit(bytes - 1))) << "more than was admitted";
     });
 }
 

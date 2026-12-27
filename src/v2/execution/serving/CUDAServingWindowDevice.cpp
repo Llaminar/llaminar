@@ -10,7 +10,7 @@
 #include "backends/IWorkerGPUContext.h"
 #include "backends/cuda/CUDAHardwareMetadata.h"
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
-#include "execution/serving/GPUServingRecurrentStateBank.h"
+#include "execution/serving/GPUServingSeatStates.h"
 #include "interfaces/IWorkspaceConsumer.h"
 #include "kernels/cuda/serving/CUDAServingSampler.h"
 #include "kernels/cuda/serving/CUDAServingWindow.h"
@@ -56,7 +56,7 @@ struct CUDAServingWindowDevice::Impl
     GPUServingGeometry g;
     IWorkerGPUContext &context;
     IBackend *backend;
-    GPUServingRecurrentStateBank *recurrent;
+    GPUServingSeatStates *recurrent;
     int ordinal;
     void *stream;
     DeviceWorkspaceManager frames, control;
@@ -83,7 +83,7 @@ struct CUDAServingWindowDevice::Impl
     std::unique_ptr<IGPUGraphCapture> graph;
     std::size_t graph_bytes = 0;
 
-    Impl(GPUServingGeometry geometry, IWorkerGPUContext &gpu, std::shared_ptr<PhysicalMemoryAuthority> memory, GPUServingRecurrentStateBank *bank)
+    Impl(GPUServingGeometry geometry, IWorkerGPUContext &gpu, std::shared_ptr<PhysicalMemoryAuthority> memory, GPUServingSeatStates *bank)
         : g(std::move(geometry)), context(gpu), backend(getBackendFor(DeviceId::cuda(gpu.deviceOrdinal()))), recurrent(bank), ordinal(gpu.deviceOrdinal()),
           stream(gpu.defaultStream()), frames(DeviceId::cuda(ordinal), aligned(g.frameBytes()), memory, PhysicalMemoryOwner::KVCache),
           control(DeviceId::cuda(ordinal), g.controlBytes(), memory, PhysicalMemoryOwner::SequenceMetadata), authority(std::move(memory))
@@ -401,7 +401,7 @@ struct CUDAServingWindowDevice::Impl
 };
 
 CUDAServingWindowDevice::CUDAServingWindowDevice(GPUServingGeometry geometry, IWorkerGPUContext &context, std::shared_ptr<PhysicalMemoryAuthority> authority,
-    const GPUServingCodecParameters &codec, IServingBodySource &source, GPUServingRecurrentStateBank *recurrent, const PeerPushBinding &exchange)
+    const GPUServingCodecParameters &codec, IServingBodySource &source, GPUServingSeatStates *recurrent, const PeerPushBinding &exchange)
 {
     if (auto reason = geometry.refusal(); !reason.empty()) throw std::invalid_argument(reason);
     if (geometry.most_drafts && (!recurrent || !recurrent->hidden())) throw std::invalid_argument("a session with a predictor needs the hidden rows of its seats");

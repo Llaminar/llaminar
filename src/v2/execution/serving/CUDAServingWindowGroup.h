@@ -30,7 +30,7 @@ public:
         IWorkerGPUContext *context = nullptr;
         std::shared_ptr<PhysicalMemoryAuthority> authority;
         IServingBodySource *source = nullptr;             ///< Its part of the model.
-        GPUServingRecurrentStateBank *recurrent = nullptr;
+        GPUServingSeatStates *recurrent = nullptr;
         PeerPushBinding exchange{};
     };
     /** @brief How the host ends a wait of the cards for each other. */

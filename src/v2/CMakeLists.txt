@@ -2613,6 +2613,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/serving/ServingMTPWindow.cpp
     execution/serving/CPUServingRecurrentStateBank.cpp
     execution/serving/GPUServingRecurrentStateBank.cpp
+    execution/serving/GPUServingSeatStates.cpp
     execution/serving/GPUServingCodecTables.cpp
     execution/serving/GPUServingGeometry.cpp
     execution/serving/GPUServingPages.cpp

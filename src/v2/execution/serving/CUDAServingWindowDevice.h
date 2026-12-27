@@ -27,7 +27,7 @@
 
 namespace llaminar2
 {
-class GPUServingRecurrentStateBank;
+class GPUServingSeatStates;
 class IGPUGraphCapture;
 class IWorkerGPUContext;
 class PhysicalMemoryAuthority;
@@ -46,12 +46,12 @@ public:
     /**
      * @brief Allocate, then capture every body. Runs on the worker of the device.
      * @param codec What anchored KV codecs need from the model.
-     * @param source Outlives the window. @param recurrent State bank of a hybrid model or null; outlives the window.
+     * @param source Outlives the window. @param recurrent State of the seats besides their pages, or null; outlives the window.
      * @param exchange Between the cards of a group, if GPUServingGeometry::cards is more than one; its storage outlives the window.
      * @throws std::exception with the reason if the session cannot be built.
      */
     CUDAServingWindowDevice(GPUServingGeometry geometry, IWorkerGPUContext &context, std::shared_ptr<PhysicalMemoryAuthority> authority,
-                            const GPUServingCodecParameters &codec, IServingBodySource &source, GPUServingRecurrentStateBank *recurrent,
+                            const GPUServingCodecParameters &codec, IServingBodySource &source, GPUServingSeatStates *recurrent,
                             const PeerPushBinding &exchange = {});
     ~CUDAServingWindowDevice() override;
 
