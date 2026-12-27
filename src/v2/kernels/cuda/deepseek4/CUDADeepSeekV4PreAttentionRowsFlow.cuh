@@ -988,7 +988,12 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                     for (put(frame.row, 0u); now() < rows; put(frame.row, now() + 1u))
                     {
                         const auto task = [&] { return turn(parked(frame.values) + now() * kValueBlocks); };
-                        if (task() >= plan().strip.pv || wave() >= plan().waves()) continue;
+                        if (task() >= plan().strip.pv) continue;
+                        if (wave() >= plan().waves())
+                        {
+                            put(frame.kept, parked(frame.kept) + 1u); // Rows can have different numbers of waves. This one keeps its place among the kept values.
+                            continue;
+                        }
                         auto &bank = *reinterpret_cast<ValueBank *>(storage);
                         auto &kept = reinterpret_cast<KeptValues *>(storage + kKeptAt)[parked(frame.kept)];
                         float m = 0.f, l = 0.f, o[4] = {};

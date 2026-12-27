@@ -442,7 +442,7 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
             program.record(stream_, generation);
             ASSERT_TRUE(grouped.endCapture());
             ASSERT_TRUE(grouped.instantiate());
-            for (const int start : {0, 2, 123, 2045, 2048, 32764, context - int(most)}) // From 2048 on, only the last rows of six score their pool.
+            for (const int start : {0, 2, 123, 2045, 2048, 32764, 65660, context - int(most)}) // From 2048 on, only the last rows of six score their pool. At 65663 a layer with ratio 128 begins to need a second wave of keys.
             {
                 SCOPED_TRACE(start);
                 // A forward that ranks no pool computes neither the index query nor the weights of its heads, which serial decode still leaves behind.
