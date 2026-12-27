@@ -13,6 +13,7 @@
  * execution, activation transport and model-context reuse are not impersonated.
  */
 #include "planning/ResolvedRankOrchestration.h"
+#include "execution/config/GPUServingSelection.h"
 #include "planning/SpeculativePlacement.h"
 #include "models/deepseek4/DeepSeekV4SpeculativePrice.h"
 #include "planning/PlanningModelMetadata.h"
@@ -889,6 +890,16 @@ namespace llaminar2
         // same immutable value, after simple MoE TP has normalized to overlay.
         const auto &profile = model.memoryProfile();
         const auto *overlay = config.moe_routed_expert_plan.get();
+        // If the GPUs of this rank hold the whole model together, experts included, a server opens one session over them.
+        if (overlay && config.servesRequests() && inventory.world_size == 1 && rank_plan.usesLocalTP() && !rank_plan.usesLocalPP() && !rank_plan.usesGlobalTP() &&
+            overlay->routed_tiers.size() == 1 && overlay->domains.size() == 1 &&
+            std::ranges::all_of(rank_plan.local_tp_devices, [](const auto &device) { return device.toLocalDeviceId().is_cuda(); }))
+        {
+            auto &runtime = rank_plan.runtime;
+            runtime.gpu_serving_group_refusal = gpuServingRefusal({.serving = true, .cuda_cards = static_cast<int>(rank_plan.local_tp_devices.size()),
+                .mtp = retainsMTPGraphCapacity(runtime.mtp), .drafter = static_cast<bool>(speculation), .images = !config.mmproj_path.empty(), .architecture = profile.architecture});
+            if (runtime.gpu_serving_group_refusal.empty()) runtime.gpu_serving_group_seats = std::exchange(runtime.batch_size, 1);
+        }
         if (profile.deepseek_v4 && rank_plan.usesLocalTP() && overlay && usesNativeSharedExpertTP(overlay))
         {
             // Other declared expert policies do not acquire a dense assignment;

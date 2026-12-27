@@ -216,30 +216,18 @@ namespace llaminar2
                 requireIdenticalOverlayGraphRowCandidates(
                     graph_row_candidates, overlay_world);
 
-                // All cards of this rank together hold the whole model, experts included. Then the session can take what everything else leaves.
-                const auto &expert_plan = *config_.moe_routed_expert_plan;
-                const bool cards_hold_model = (!overlay_world || overlay_world->world_size() <= 1) && plan_.usesLocalTP() && !plan_.usesLocalPP() &&
-                    !plan_.usesGlobalTP() && expert_plan.routed_tiers.size() == 1 && expert_plan.domains.size() == 1 &&
-                    std::ranges::all_of(plan_.local_tp_devices, [](const auto &device) { return device.toLocalDeviceId().is_cuda(); });
-                bool serves = false;
+                const bool serves = plan_.runtime.gpu_serving_group_seats > 0;
+                if (!plan_.runtime.gpu_serving_group_refusal.empty()) no_paged_pool_reason_ = plan_.runtime.gpu_serving_group_refusal;
                 std::optional<PagedKVTierLimits> serving_lower_tier;
-                if (config_.servesRequests() && cards_hold_model)
+                if (serves)
                 {
-                    const int cards = static_cast<int>(plan_.local_tp_devices.size());
-                    no_paged_pool_reason_ = gpuServingRefusal({.serving = true, .cuda_cards = cards, .mtp = retainsMTPGraphCapacity(plan_.runtime.mtp),
-                        .drafter = static_cast<bool>(plan_.speculation), .images = !config_.mmproj_path.empty(), .architecture = profile.architecture});
-                    serves = no_paged_pool_reason_.empty();
-                    if (serves)
-                    {
-                        // The seats belong to the session. All that is sized below, such as graph families and native handles, has one request.
-                        plan_.runtime.batch_size = 1;
-                        auto &prefix = plan_.runtime.prefix_cache;
-                        if (config_.benchmark_mode) prefix.enabled = false; // Every measured prompt is computed.
-                        auto pages = servingGeometry();
-                        if (const auto state = profile.servingState()) pages.page_tokens = servingPageTokens(pages.page_tokens, state->sections);
-                        if (std::string refusal; !resolveGPULowerTier(prefix, profile.mainLayerCount(), pages.page_tokens, false, cards, serving_lower_tier, refusal))
-                            throw std::invalid_argument(refusal);
-                    }
+                    auto &prefix = plan_.runtime.prefix_cache;
+                    if (config_.benchmark_mode) prefix.enabled = false; // Every measured prompt is computed.
+                    auto pages = servingGeometry();
+                    if (const auto state = profile.servingState()) pages.page_tokens = servingPageTokens(pages.page_tokens, state->sections);
+                    if (std::string refusal; !resolveGPULowerTier(prefix, profile.mainLayerCount(), pages.page_tokens, false,
+                            static_cast<int>(plan_.local_tp_devices.size()), serving_lower_tier, refusal))
+                        throw std::invalid_argument(refusal);
                 }
                 /*
                  * Resolve retained-family multiplicity with the same model
