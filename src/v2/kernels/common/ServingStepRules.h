@@ -125,6 +125,7 @@ struct State
     /** Seats x context, or null without image prompts: what identifies a prompt token, see promptKey(). */
     std::int32_t *prompt_keys;
     std::uint32_t counted_pieces;           ///< As in BodyLimits.
+    std::uint32_t block_drafts;             ///< As in BodyLimits.
 };
 
 /** @return Places of a request in the token list. The last output of a full context is never fed, but it needs a place. */
@@ -771,9 +772,11 @@ struct BodyLimits
      * Else the bodies read their number of rows. This is the size of the smallest one, a power of two, and a chunk is one piece.
      */
     std::uint32_t counted_pieces;
+    /** Zero: a body of the predictor gives one draft for each of its requests. Else it gives all drafts of one request together. */
+    std::uint32_t block_drafts;
     SERVING_PAGE_RULE std::uint32_t leastPiece() const { return counted_pieces ? counted_pieces : 2u; }
 };
-SERVING_PAGE_RULE BodyLimits bodyLimits(const State &s) { return {s.seat_count, s.most_body_rows, s.most_chunk_rows, s.counted_pieces}; }
+SERVING_PAGE_RULE BodyLimits bodyLimits(const State &s) { return {s.seat_count, s.most_body_rows, s.most_chunk_rows, s.counted_pieces, s.block_drafts}; }
 /** @return Requests of the largest body with @p width rows for each. */
 SERVING_PAGE_RULE std::uint32_t mostRequests(const BodyLimits &l, std::uint32_t width) { return l.seats < l.most_rows / width ? l.seats : l.most_rows / width; }
 /**
@@ -826,11 +829,13 @@ SERVING_PAGE_RULE std::uint32_t modelBodyCount(const BodyLimits &l, std::uint32_
     for (std::uint32_t width = 2u; width <= drafts + 1u; ++width) count += mostRequests(l, width);
     return count;
 }
-/** @return Bodies of a session: those of the model, then the predictor for 1 to mostRequests() requests, and its KV for the rows of each body of the model. */
+/** @return Requests of the largest body that drafts. */
+SERVING_PAGE_RULE std::uint32_t mostDrafting(const BodyLimits &l) { return l.block_drafts ? 1u : mostRequests(l, 1u); }
+/** @return Bodies of a session: those of the model, then the predictor for 1 to mostDrafting() requests, and its KV for the rows of each body of the model. */
 SERVING_PAGE_RULE std::uint32_t bodyCount(const BodyLimits &l, std::uint32_t drafts)
 {
     const std::uint32_t model = modelBodyCount(l, drafts);
-    return drafts ? 2u * model + mostRequests(l, 1u) : model;
+    return drafts ? 2u * model + mostDrafting(l) : model;
 }
 /** @return Cases of the captured loop: the bodies, and behind them the copy of staged rows if there is a lower tier. */
 SERVING_PAGE_RULE std::uint32_t caseCount(const State &s) { return bodyCount(bodyLimits(s), s.most_drafts) + (s.staging_rows ? 1u : 0u); }
@@ -839,7 +844,7 @@ SERVING_PAGE_RULE std::uint32_t decodeBody(const State &s, std::uint32_t request
 {
     return requests - 1u + (drafts ? modelBodyCount(bodyLimits(s), drafts - 1u) : 0u);
 }
-/** @return The predictor for one token of @p requests requests. */
+/** @return The predictor for one draft of @p requests requests, or for all drafts of one. */
 SERVING_PAGE_RULE std::uint32_t draftBody(const State &s, std::uint32_t requests)
 {
     return requests - 1u + modelBodyCount(bodyLimits(s), s.most_drafts);
@@ -847,7 +852,7 @@ SERVING_PAGE_RULE std::uint32_t draftBody(const State &s, std::uint32_t requests
 /** @return The KV of the predictor for the rows of @p body. */
 SERVING_PAGE_RULE std::uint32_t followingBody(const State &s, std::uint32_t body)
 {
-    return body + mostRequests(bodyLimits(s), 1u) + modelBodyCount(bodyLimits(s), s.most_drafts);
+    return body + mostDrafting(bodyLimits(s)) + modelBodyCount(bodyLimits(s), s.most_drafts);
 }
 /** @return The smallest body for a piece of @p rows rows. Without counted pieces, one row is the same work as decoding one request. */
 SERVING_PAGE_RULE std::uint32_t pieceBody(const BodyLimits &l, std::uint32_t rows)
@@ -874,7 +879,8 @@ SERVING_PAGE_RULE bool findTurn(const State &s, Window &w)
     {
         w.drafting = w.turn < s.most_drafts;
         w.requests = 0u;
-        const std::uint32_t most = mostRequests(bodyLimits(s), w.drafting ? 1u : w.turn - s.most_drafts + 1u);
+        if (w.drafting && s.block_drafts && w.turn) continue; // The first turn has given all of them.
+        const std::uint32_t most = w.drafting ? mostDrafting(bodyLimits(s)) : mostRequests(bodyLimits(s), w.turn - s.most_drafts + 1u);
         for (std::uint32_t i = 0, seen = 0; i < w.step.decode_rows && w.requests < most; ++i)
             if ((w.drafting ? w.step.drafts[i] > w.turn : w.step.drafts[i] == w.turn - s.most_drafts) && seen++ >= w.passed) w.member[w.requests++] = i;
         if (w.requests) return true;
@@ -934,7 +940,13 @@ SERVING_PAGE_RULE void takeResults(State &s, Window &w, const std::int32_t *samp
             const std::uint32_t i = w.member[request], first = request * w.width, seat = w.seat[first];
             if (w.drafting)
             {
-                tokenAt(s, seat, w.position[first] + 1u) = sampled[first]; // Behind the known tokens, where the model reads it.
+                // Behind the known tokens, where the model reads them.
+                if (s.block_drafts)
+                {
+                    for (std::uint32_t draft = 0; draft < w.step.drafts[i]; ++draft) tokenAt(s, seat, w.position[first] + 1u + draft) = sampled[draft];
+                    continue; // No draft follows, so there is no hidden row to keep.
+                }
+                tokenAt(s, seat, w.position[first] + 1u) = sampled[first];
                 settle(seat, first);
                 continue;
             }

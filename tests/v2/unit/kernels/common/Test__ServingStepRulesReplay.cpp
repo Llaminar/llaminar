@@ -64,6 +64,7 @@ public:
     std::uint32_t wrong_drafts = 3; ///< One of so many drafts is wrong.
     long drafted = 0, accepted = 0, rejected = 0, predictor_rows = 0;
     std::uint32_t most_rows = 0; ///< Rows of the largest body for several requests.
+    long block_turns = 0;        ///< Bodies that gave all drafts of a request.
     std::optional<std::uint32_t> start(std::uint64_t id, const Request &r, std::uint32_t permitted)
     {
         for (std::uint32_t seat = 0; seat < state.seat_count; ++seat)
@@ -129,7 +130,26 @@ public:
             const bool drafting = window.drafting, decoding = window.decoding;
             if (decoding || (!drafting && !window.step.loads)) hideRows();
             if (drafting)
-                for (std::uint32_t i = 0; i < window.rows; ++i) sampled.push_back(draft(window.seat[i], window.position[i]));
+            {
+                if (state.block_drafts)
+                {
+                    EXPECT_EQ(window.rows, 1u);
+                    EXPECT_EQ(window.turn, 0u);
+                    ++block_turns;
+                    // As the block of a real drafter: always complete, also when the request uses only some of it.
+                    const auto first = window.position[0] + 1u;
+                    std::vector<std::int32_t> before;
+                    for (std::uint32_t i = 0; i < state.most_drafts && first + i < tokenStride(kContext); ++i)
+                    {
+                        before.push_back(tokenAt(state, window.seat[0], first + i));
+                        sampled.push_back(draft(window.seat[0], window.position[0] + i));
+                        tokenAt(state, window.seat[0], first + i) = sampled.back(); // The next one reads it.
+                    }
+                    for (std::uint32_t i = 0; i < before.size(); ++i) tokenAt(state, window.seat[0], first + i) = before[i];
+                }
+                else
+                    for (std::uint32_t i = 0; i < window.rows; ++i) sampled.push_back(draft(window.seat[i], window.position[i]));
+            }
             else if (decoding)
             {
                 EXPECT_EQ(window.rows, window.requests * window.width);
@@ -158,7 +178,7 @@ public:
             }
             if (group.words && !llaminar2::serving_group::counts(window, group)) break;
             after(state, window, sampled.data());
-            EXPECT_EQ(window.settled != 0, drafting || decoding || !window.step.loads);
+            EXPECT_EQ(window.settled != 0, drafting ? !state.block_drafts : decoding || !window.step.loads);
             EXPECT_EQ(window.settles_drafts != 0, drafting);
             if (window.settled) { EXPECT_EQ(window.settles_states != 0, decoding && window.settle_width > 1); }
             if (!drafting)
@@ -501,11 +521,12 @@ TEST(Test__ServingStepRulesReplay, ADepthPolicyMovesTheDraftsAndNotTheTokens)
  * With drafts the same requests give the same tokens in fewer steps, however many drafts are wrong, and also when
  * pages, permissions or the end of a request leave no room for them.
  */
-class ServingStepRulesDrafts : public testing::TestWithParam<std::uint32_t> {};
-INSTANTIATE_TEST_SUITE_P(Drafts, ServingStepRulesDrafts, testing::Range(0u, kMaxDrafts + 1u));
+class ServingStepRulesDrafts : public testing::TestWithParam<std::tuple<std::uint32_t, bool>> {};
+INSTANTIATE_TEST_SUITE_P(Drafts, ServingStepRulesDrafts, testing::Combine(testing::Range(0u, kMaxDrafts + 1u), testing::Bool()));
 TEST_P(ServingStepRulesDrafts, EveryRequestGivesTheTokensItGivesAlone)
 {
-    long together = 0, held = 0, stops = 0, lengths = 0, drafted = 0, accepted = 0, rejected = 0, followed = 0;
+    const auto [drafts, block] = GetParam(); // A block has all drafts of a request at once.
+    long together = 0, held = 0, stops = 0, lengths = 0, drafted = 0, accepted = 0, rejected = 0, followed = 0, blocks = 0;
     for (unsigned seed = 1; seed <= 60; ++seed)
     {
         SCOPED_TRACE("seed " + std::to_string(seed));
@@ -513,7 +534,8 @@ TEST_P(ServingStepRulesDrafts, EveryRequestGivesTheTokensItGivesAlone)
         const auto requests = randomRequests(random, 12);
         // Room for the longest request, and little more: some steps must wait for pages.
         ToySession session(4, kContext / kPageRows + 14, seed);
-        session.state.most_drafts = GetParam();
+        session.state.most_drafts = drafts;
+        session.state.block_drafts = block;
         session.recurrent = seed % 2;
         session.wrong_drafts = 1 + seed % 5; // With one, no draft is right.
         std::map<std::uint32_t, std::size_t> running;
@@ -542,17 +564,19 @@ TEST_P(ServingStepRulesDrafts, EveryRequestGivesTheTokensItGivesAlone)
             }
         }
         ASSERT_EQ(session.state.pages.free_count, session.state.pages.frame_count) << "a page is lost";
-        ASSERT_LE(session.most_rows, std::min(4 * (GetParam() + 1), kMaxBodyRows));
+        ASSERT_LE(session.most_rows, std::min(4 * (drafts + 1), kMaxBodyRows));
         drafted += session.drafted;
         accepted += session.accepted;
         rejected += session.rejected;
         followed += session.predictor_rows;
+        blocks += session.block_turns;
     }
+    EXPECT_EQ(blocks > 100, block && drafts > 0);
     EXPECT_EQ(drafted, accepted + rejected);
-    EXPECT_EQ(drafted > 1000, GetParam() > 0);
-    EXPECT_EQ(accepted > 500, GetParam() > 0);
-    EXPECT_EQ(rejected > 500, GetParam() > 0);
-    EXPECT_EQ(followed > 1000, GetParam() > 0);
+    EXPECT_EQ(drafted > 1000, drafts > 0);
+    EXPECT_EQ(accepted > 500, drafts > 0);
+    EXPECT_EQ(rejected > 500, drafts > 0);
+    EXPECT_EQ(followed > 1000, drafts > 0);
     EXPECT_GT(together, 100);
     EXPECT_GT(held, 100) << "no step had to wait for pages";
     EXPECT_GT(stops, 50);
@@ -681,6 +705,14 @@ TEST(Test__ServingStepRulesReplay, EveryShapeHasItsOwnBody)
     EXPECT_EQ(rows_of.size(), bodyCount(limits, 2));
     EXPECT_EQ(rows_of.rbegin()->first + 1, bodyCount(limits, 2)) << "no gap";
     EXPECT_EQ(caseCount(s), 58u); // 16 rows are at most five requests with two drafts.
+    // A predictor that gives all drafts of a request at once has one body for that, in the same place.
+    s.block_drafts = 1;
+    auto blocks = model;
+    EXPECT_TRUE(blocks.emplace(draftBody(s, 1), 0).second);
+    for (const auto &[body, rows] : model) EXPECT_TRUE(blocks.emplace(followingBody(s, body), 0).second);
+    EXPECT_EQ(blocks.size(), caseCount(s));
+    EXPECT_EQ(blocks.rbegin()->first + 1, caseCount(s)) << "no gap";
+    EXPECT_EQ(caseCount(s), 58u - (kSeats - 1u));
 }
 
 TEST(Test__ServingStepRulesReplay, LongWindowsGiveTheSameAsShortOnes)
