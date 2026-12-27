@@ -89,6 +89,9 @@ void PackedDecodePostAttentionRowsProgram::record(void *stream, std::uint64_t wo
     auto table = impl_->table;
     auto *banks = impl_->banks;
     auto rows = impl_->rows;
+    for (unsigned r = 0; r < rows; ++r)
+        if (!admitsPostAttentionArguments(table.row[r], decode_flow::PostAttentionRowsSchedule::kGrid))
+            throw std::logic_error("DeepSeek-V4 post-attention rows would be launched with arguments that the dataflow does not compute");
     void *params[] = {&table, &banks, &rows};
     NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>::launch(impl_->admitted, params, decode_flow::PostAttentionRowsSchedule::kGrid, stream, workspaceGeneration);
 }
