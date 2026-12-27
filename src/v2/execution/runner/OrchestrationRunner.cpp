@@ -3510,7 +3510,8 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
             try
             {
                 demand = deepseek4::visionTowerMemoryDemand(config_.mmproj_path, *mpi_ctx_, profile.d_model,
-                                                            plan_.primary_device.toLocalDeviceId());
+                                                            plan_.primary_device.toLocalDeviceId(),
+                                                            config_.vision_tower_device == OrchestrationConfig::VisionTowerDevice::CPU);
             }
             catch (const std::exception &error)
             {

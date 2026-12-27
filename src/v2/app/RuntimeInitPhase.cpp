@@ -491,8 +491,13 @@ namespace llaminar2
                 // tower in its admitted VisionDeviceTower line; CPU: host
                 // tower). Multi-rank placements reject image requests at
                 // prefill admission.
+                if (config.vision_tower_device == OrchestrationConfig::VisionTowerDevice::GPU &&
+                    !runner->primaryDeviceId().is_cuda())
+                    throw std::invalid_argument("--vision-tower-device gpu requires a CUDA continuation");
+                const bool force_host_vision = config.vision_tower_device == OrchestrationConfig::VisionTowerDevice::CPU;
                 image_encoder = createPromptImageEncoder(config.mmproj_path, config.model_path, *mpi_ctx,
-                                                         runner->primaryDeviceId(), runner->physicalMemoryAuthority());
+                                                         runner->primaryDeviceId(), runner->physicalMemoryAuthority(),
+                                                         force_host_vision);
                 if (image_encoder)
                 {
                     const auto ids = tokenizer->encode(image_encoder->placeholderText(), false);

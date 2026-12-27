@@ -5023,7 +5023,7 @@ namespace llaminar2
                 LOG_ERROR("[DeviceGraphOrchestrator] This model has no prompt-embedding bank; multimodal rows are rejected");
             return !rows;
         }
-        if (bank->peer)
+        if (bank->peer && (!rows || rows->source() != PromptEmbeddingRowSource::Host))
         {
             // Dense TP: every member validates the complete compact suffix
             // against the same sealed route (original continuation producer,
@@ -5097,7 +5097,7 @@ namespace llaminar2
         if (!prompt_embedding_staging_.pending() || !staged || staged->rowCount() == 0 || !graph_builder_)
             return nullptr;
         const auto bank = graph_builder_->promptEmbeddingBank();
-        return bank && bank->peer ? bank->peer->context : nullptr;
+        return bank && bank->peer && staged->source() != PromptEmbeddingRowSource::Host ? bank->peer->context : nullptr;
     }
 
     bool DeviceGraphOrchestrator::admitPromptEmbeddingRowsOnDevice(IBackend &backend, void *stream)

@@ -46,6 +46,7 @@ namespace
     /** @brief Complete legal symbolic values for this document enum. */ \
     constexpr auto enumValues(Type *) { using E = Type; return std::array{__VA_ARGS__}; }
     ENUM(DeviceType, VALUE(CPU), VALUE(CUDA), VALUE(ROCm), VALUE(Vulkan), VALUE(Metal))
+    ENUM(OrchestrationConfig::VisionTowerDevice, VALUE(Auto), VALUE(CPU), VALUE(GPU))
     ENUM(OrchestrationPlanningMode, VALUE(InferFromPlacement), VALUE(Automatic), VALUE(Apply))
     ENUM(OrchestrationStrategy, VALUE(SingleDevice), VALUE(TensorParallel), VALUE(PipelineParallel), VALUE(ExpertOverlay))
     ENUM(AutomaticHostParticipation, VALUE(BestSubset), VALUE(AllDiscovered))
@@ -241,7 +242,7 @@ namespace
     X(cpu_global_tp_all_local) X(device_map) X(device_map_numa_explicit) X(domain_definitions) \
     X(pp_stage_definitions) X(tp_degree) X(tp_scope) X(tp_devices) X(tp_weights) X(tp_local_degree) \
     X(tp_global_degree) X(pp_degree) X(pp_split) X(cpu_layers) X(cpu_layers_first) X(default_backend) \
-    X(config_file_path) X(topology_string) X(topology_file_path) X(topology_tree) X(model_path) X(shared_predictor) X(mmproj_path) \
+    X(config_file_path) X(topology_string) X(topology_file_path) X(topology_tree) X(model_path) X(shared_predictor) X(mmproj_path) X(vision_tower_device) \
     X(max_seq_len) X(prefill_max_bucket_size) X(use_mmap) X(prompt) X(prompt_was_explicitly_provided) X(n_predict) X(batch_size) \
     X(n_threads) X(seed) X(parallel) X(temperature) X(top_k) X(top_p) X(deterministic) X(chat_mode) \
     X(single_shot_chat) X(system_prompt) X(chat_template_override) X(image_paths) X(benchmark_mode) \

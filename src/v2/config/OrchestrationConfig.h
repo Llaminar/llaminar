@@ -380,8 +380,12 @@ namespace llaminar2
         std::string model_path; ///< Path to GGUF model file
         /** Explicit optional shared predictor artifact; main metadata and globals remain authoritative. */
         std::optional<SharedPredictorGGUFSource> shared_predictor;
+        /** Explicit device placement for the --mmproj vision tower (auto keeps it on the continuation device). */
+        enum class VisionTowerDevice : std::uint8_t { Auto, CPU, GPU };
         /** Optional vision projector GGUF (llama.cpp mmproj); enables image input for vision checkpoints. */
         std::string mmproj_path;
+        /** Placement of the --mmproj vision tower; cpu keeps its weights/workspace in host RAM to save GPU VRAM. */
+        VisionTowerDevice vision_tower_device = VisionTowerDevice::Auto;
         int max_seq_len = 4096; ///< Maximum sequence length
         /**
          * Explicit captured-prefill cap, distinct from KV context capacity.

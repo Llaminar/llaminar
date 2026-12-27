@@ -272,7 +272,8 @@ namespace llaminar2
                 std::optional<VisionTowerMemoryDemand> vision_tower;
                 if (profile.deepseek_v4 && !config_.mmproj_path.empty())
                     vision_tower = deepseek4::visionTowerMemoryDemand(
-                        config_.mmproj_path, *mpi_ctx_, profile.d_model, plan_.primary_device.toLocalDeviceId());
+                        config_.mmproj_path, *mpi_ctx_, profile.d_model, plan_.primary_device.toLocalDeviceId(),
+                        config_.vision_tower_device == OrchestrationConfig::VisionTowerDevice::CPU);
                 const MoEOverlayMemoryPlanInputRequest memory_request{
                     .model = profile,
                     .rank_plan = plan_,

@@ -1568,6 +1568,19 @@ namespace llaminar2
             .setter = setters::assignString(&OrchestrationConfig::mmproj_path),
         });
         spec.add({
+            .long_name = "--vision-tower-device",
+            .category = "Model Configuration",
+            .value_label = "<auto|cpu|gpu>",
+            .description = "Device placement for the --mmproj vision tower (default: auto, same device as continuation; cpu saves GPU VRAM)",
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &config, const std::string &value) {
+                    if (value == "auto") config.vision_tower_device = OrchestrationConfig::VisionTowerDevice::Auto;
+                    else if (value == "cpu") config.vision_tower_device = OrchestrationConfig::VisionTowerDevice::CPU;
+                    else if (value == "gpu") config.vision_tower_device = OrchestrationConfig::VisionTowerDevice::GPU;
+                    else throw std::invalid_argument("--vision-tower-device must be one of: auto, cpu, gpu (got '" + value + "')");
+                }),
+        });
+        spec.add({
             .short_name = "-c",
             .long_name = "--context-length",
             .category = "Model Configuration",
