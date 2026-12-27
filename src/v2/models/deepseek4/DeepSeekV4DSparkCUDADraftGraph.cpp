@@ -119,8 +119,9 @@ ComputeGraph DSparkCUDADraftGraph::buildGreedyGraph(std::shared_ptr<const DeepSe
         append("dspark.draft.ingress", DSparkCUDADraftIngress::makeServingStage(owner, target, arena, {serving->frontier, serving->anchor}));
     else
         append("dspark.draft.ingress", DSparkCUDADraftIngress::makeStage(owner, target, arena, *cache));
-    const bool halves = owner->halves() != nullptr;
-    verify(!halves || split.communicator, "a split drafter needs the communicator of its participants");
+    const bool halves = owner->halves() && owner->halves()->hasDensePlanes();
+    const bool splitExperts = owner->halves() && !owner->halves()->hasDensePlanes();
+    verify(!(halves || splitExperts) || split.communicator, "a split drafter needs the communicator of its participants");
     for (std::size_t layer = 0; layer < m.stages(); ++layer)
     {
         const auto prefix = "dspark.draft." + std::to_string(layer);
@@ -133,7 +134,8 @@ ComputeGraph DSparkCUDADraftGraph::buildGreedyGraph(std::shared_ptr<const DeepSe
         }
         append(prefix + ".qkv", DSparkCUDAQKVWave::makeStage(owner, arena, layer));
         append(prefix + ".attention", DSparkCUDABlockAttention::makeStage(owner, arena, layer, seats ? &*seats : nullptr));
-        append(prefix + ".post", DSparkCUDADraftPost::makeStage(owner, arena, layer));
+        append(prefix + ".post", DSparkCUDADraftPost::makeStage(owner, arena, layer,
+            splitExperts ? std::optional<InlineSum>{InlineSum::between(*split.communicator, split.participant)} : std::nullopt));
     }
     const auto f = [&](B id) { return FloatBinding(*arena.getSharedTensor(id), id); };
     const auto w = [&](G role) -> TensorBase & { return *owner->global(role).tensor; };

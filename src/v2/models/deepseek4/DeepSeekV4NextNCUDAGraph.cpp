@@ -750,7 +750,7 @@ ComputeGraph NextNCUDAGraph::buildProposals(std::shared_ptr<const DeepSeekV4Prep
     const auto format = m.kvFormat();
     const auto positions = [&] { return IntInput(IntBinding(*position, B::DSPARK_POSITIONS)); };
     const auto pendingRing = [&] { return IntBinding(*pending, B::NEXTN_PENDING_RAW); };
-    const bool halves = owner->halves() != nullptr;
+    const bool halves = owner->halves() && owner->halves()->hasDensePlanes();
     require(!halves || split.communicator, "a split drafter needs the communicator of its participants");
     static_assert(kSplitHeadBlocks == CUDANextNSplitProposalProgram::kMaxBlocks);
     ContiguousFloatingPointWeightDescriptor headWeights{};

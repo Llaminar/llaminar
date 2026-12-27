@@ -368,8 +368,10 @@ DrafterPairedWeightRequirements DrafterPairedWeightRequirements::declare(ModelLo
     // Draft and target coexist and their same-name block roles must never share it.
     const ModelContextId id{reinterpret_cast<std::uintptr_t>(&draft)};
     auto weights = makeDrafterWeightPlan(*manifest, id, device);
-    if (half && (!device.is_cuda() || *half >= DrafterHalfLayout::kParticipants || !hasDrafterHalves(*manifest)))
-        throw std::invalid_argument("DeepSeek-V4 drafter halves need one of two CUDA participants and BF16 matrices of the published shape");
+    const bool fullHalves = hasDrafterHalves(*manifest);
+    const bool expertHalves = !fullHalves && hasDrafterExpertHalves(*manifest);
+    if (half && (!device.is_cuda() || *half >= DrafterHalfLayout::kParticipants || (!fullHalves && !expertHalves)))
+        throw std::invalid_argument("DeepSeek-V4 drafter halves need one of two CUDA participants and BF16 matrices or MXFP4 experts of the published shape");
     if (device.is_cpu())
     {
         const auto quote = quoteDrafterCPUWeightMemory(*manifest, draft, id, device);
@@ -377,7 +379,8 @@ DrafterPairedWeightRequirements DrafterPairedWeightRequirements::declare(ModelLo
     }
     const auto quote = quoteDrafterCUDAWeightMemory(*manifest, draft, id, device, half.has_value());
     if (!half) return {*manifest, draft, std::move(weights), quote.retainedBytes, quote.hostStagingPeakBytes, quote.packedStaging.staging_bytes};
-    const auto halves = quoteDrafterHalves(manifest->stages(), manifest->block().experts, device); // Loaded before the packed matrices, whose staging is not allocated yet.
+    const auto halves = fullHalves ? quoteDrafterHalves(manifest->stages(), manifest->block().experts, device)
+                                   : quoteDrafterExpertHalves(manifest->stages(), manifest->block().experts, device); // Loaded before the packed matrices, whose staging is not allocated yet.
     return {*manifest, draft, std::move(weights), quote.retainedBytes + halves.retainedBytes, std::max(quote.hostStagingPeakBytes, halves.hostStagingBytes),
         std::max(quote.packedStaging.staging_bytes, halves.staging.staging_bytes), half};
 }

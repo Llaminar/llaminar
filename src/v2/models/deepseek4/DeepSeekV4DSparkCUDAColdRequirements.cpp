@@ -10,6 +10,7 @@
 #include "DeepSeekV4DSparkCUDAControl.h"
 #include "DeepSeekV4DSparkCUDADraftGraph.h"
 #include "DeepSeekV4DSparkCUDADraftLayer.h"
+#include "DeepSeekV4DrafterHalfLoad.h"
 #include "backends/cuda/CUDAHardwareMetadata.h"
 #include "DeepSeekV4DSparkCUDAQKVWave.h"
 #include "DeepSeekV4DSparkCUDADraftPost.h"
@@ -64,10 +65,21 @@ std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements> DeepSeekV4DSparkCUDA
     if (serving && nextn)
         throw std::invalid_argument("DeepSeek-V4 GPU serving speculation currently requires a DSpark block drafter");
     std::optional<unsigned> half;
+    bool splitLayer = false;
 #ifdef HAVE_CUDA
-    if (const auto &hardware = cudaHardwareMetadata().at(participant.device.ordinal); members == 2 && rows == DeepSeekV4VerifierRows::DecodeRows &&
-        DSparkCUDADraftLayer::admits(manifest) && decode_flow::admitsDevice(hardware.sm_major, hardware.sm_minor, hardware.sm_count))
-        half = static_cast<unsigned>(member);
+    if (members == 2 && rows == DeepSeekV4VerifierRows::DecodeRows)
+    {
+        const auto &hardware = cudaHardwareMetadata().at(participant.device.ordinal);
+        if (DSparkCUDADraftLayer::admits(manifest) && decode_flow::admitsDevice(hardware.sm_major, hardware.sm_minor, hardware.sm_count))
+        {
+            half = static_cast<unsigned>(member);
+            splitLayer = true;
+        }
+        else if (!nextn && hasDrafterExpertHalves(manifest))
+        {
+            half = static_cast<unsigned>(member);
+        }
+    }
 #endif
     // Exact target verification shares the original target geometry and retained width.
     const DeepSeekV4VerifierWorkspace verifier(
@@ -134,25 +146,25 @@ std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements> DeepSeekV4DSparkCUDA
     std::vector<WorkspaceRequirements> participants;
     for (std::size_t layer = 0; layer < manifest.stages(); ++layer)
     {
-        if (half)
+        if (splitLayer)
         {
             participants.push_back(DSparkCUDADraftLayer::quoteWorkspace(manifest, layer));
             continue;
         }
         participants.push_back(DSparkCUDAQKVWave::quoteWorkspace(manifest, layer));
-        participants.push_back(DSparkCUDADraftPost::quoteWorkspace(manifest, layer));
+        participants.push_back(DSparkCUDADraftPost::quoteWorkspace(manifest, layer, half.has_value()));
     }
     participants.push_back(cuda::floating_gemm_workspace::projectionRequirements(manifest.blockSize(), manifest.block().vocab));
     if (nextn)
     {
         participants.push_back(NextNCUDAGraph::quoteJointWorkspace(manifest, participant.device));
         participants.push_back(NextNCUDAGraph::quoteContextWorkspace(manifest, participant.device));
-        if (half) participants.push_back(NextNCUDAGraph::quoteSplitHeadWorkspace(manifest, members));
-        if (half) participants.push_back(NextNCUDAGraph::quoteStepEntryWorkspace(manifest, members));
+        if (splitLayer) participants.push_back(NextNCUDAGraph::quoteSplitHeadWorkspace(manifest, members));
+        if (splitLayer) participants.push_back(NextNCUDAGraph::quoteStepEntryWorkspace(manifest, members));
     }
     else
     {
-        participants.push_back(DSparkCUDAMarkovStage::quoteWorkspace(manifest, half ? members : 1));
+        participants.push_back(DSparkCUDAMarkovStage::quoteWorkspace(manifest, splitLayer ? members : 1));
         participants.push_back(DSparkCUDACommittedContext::quoteWorkspace(manifest, participant.device, contextLimit));
     }
     participants.push_back(embedding_workspace::requirements({.graph_rows = manifest.blockSize()}));

@@ -352,7 +352,7 @@ bool DSparkCUDAMarkovStage::sharesVocabulary(const DeepSeekV4PreparedDrafter &ow
 #ifdef HAVE_CUDA
     const auto &m = owner.manifest();
     ContiguousFloatingPointWeightDescriptor d{};
-    return owner.halves() && headPlaneBytes(m, 2) && owner.global(G::MarkovOutput).tensor->native_type() != TensorType::Q8_0 &&
+    return owner.halves() && owner.halves()->hasDensePlanes() && headPlaneBytes(m, 2) && owner.global(G::MarkovOutput).tensor->native_type() != TensorType::Q8_0 &&
            head.exportContiguousFloatingPointWeights(d) && d.valid() && d.type == TensorType::BF16 && d.n == m.block().vocab && d.k == m.hidden();
 #else
     (void)owner; (void)head;
