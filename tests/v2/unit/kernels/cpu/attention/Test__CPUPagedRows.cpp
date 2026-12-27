@@ -293,7 +293,7 @@ TEST(CPUPagedRows, SharedAndWithdrawnRowsNeverMix)
 /** @test The bytes of a kept prefix restore every section, whole pages and a partly used last one. */
 TEST(CPUPagedRows, ExportedPagesRestoreEverySection)
 {
-    for (const int rows : {16, 37, 48, 63, 64})
+    for (const int rows : {3, 16, 37, 48, 63, 64})
     {
         SCOPED_TRACE(rows);
         Pool pool(true);
@@ -314,7 +314,11 @@ TEST(CPUPagedRows, ExportedPagesRestoreEverySection)
             auto &bytes = stored.emplace_back();
             const auto pieces = kept->pageBytes(page, live);
             if (live == kPage) EXPECT_EQ(pieces.size(), 1u) << "a full page is one span";
-            for (const auto piece : pieces) bytes.insert(bytes.end(), piece.begin(), piece.end());
+            for (const auto piece : pieces)
+            {
+                EXPECT_FALSE(piece.empty()) << "a section without complete rows has no piece";
+                bytes.insert(bytes.end(), piece.begin(), piece.end());
+            }
             EXPECT_EQ(bytes.size(), source.pageBytes(live));
         }
         kept.reset();
@@ -327,6 +331,7 @@ TEST(CPUPagedRows, ExportedPagesRestoreEverySection)
             auto from = std::span<const std::byte>(stored[page]);
             for (const auto target : import->pageTarget(page))
             {
+                EXPECT_FALSE(target.empty());
                 std::copy_n(from.begin(), target.size(), target.begin());
                 from = from.subspan(target.size());
             }

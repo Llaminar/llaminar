@@ -165,6 +165,13 @@ __global__ void bodyInputKernel(WindowBinding b, BodyInput in, int rows, bool pi
     serving_step::State &state = *b.state;
     serving_step::Window &window = *b.window;
     const int row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (piece)
+    {
+        // A body that counts its rows can be larger than the piece.
+        const int live = static_cast<int>(window.rows);
+        if (live <= 0 || live > rows) __trap();
+        rows = live;
+    }
     if (row < rows)
     {
         const std::uint32_t seat = window.seat[piece ? 0 : row], position = window.position[piece ? 0 : row] + (piece ? row : 0);

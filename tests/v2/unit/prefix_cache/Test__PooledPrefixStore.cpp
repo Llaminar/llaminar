@@ -168,7 +168,8 @@ struct Store
             auto got = std::make_shared<std::vector<std::byte>>(expected.size());
             std::string error = "not finished";
             const std::span<std::byte> whole(*got);
-            store->read({{extent, {whole.first(1), whole.subspan(1)}}}, shared,
+            const auto cut = std::min<std::size_t>(1, whole.size());
+            store->read({{extent, {whole.first(cut), whole.subspan(cut)}}}, shared,
                 [got, &error](const auto &outcome) { error = outcome.gone ? "gone" : outcome.error; });
             finish();
             if (!error.empty()) return error;
@@ -325,6 +326,28 @@ TEST(PooledPrefixStore, RestartFindsPrompts)
         (void)store.saveNow(young);
     }
     EXPECT_TRUE(Store(dir.path, 40, 8, /*layout=*/10)->takeFound().empty());
+}
+
+/** @test A last page that ends before its first complete row has no bytes. A restarted server and a neighbour still find its prompt. */
+TEST(PooledPrefixStore, APromptWhoseLastPageHasNoBytesIsFoundAgain)
+{
+    TempDir dir;
+    auto prompt = makePrompt(1, 3);
+    prompt.pages.back().clear();
+    {
+        Store store(dir.path);
+        EXPECT_EQ(store.verify(prompt, store.saveNow(prompt)), "");
+        Store neighbour(dir.path);
+        const auto shared = neighbour->shared();
+        ASSERT_EQ(shared.size(), 1u);
+        EXPECT_EQ(neighbour.verify(prompt, shared[0]->parts, shared[0]), "");
+    }
+    Store store(dir.path);
+    const auto found = store->takeFound();
+    ASSERT_EQ(found.size(), 1u);
+    EXPECT_EQ(store.verify(prompt, found[0].entry), "");
+    store->erase(found[0].entry);
+    EXPECT_EQ(store->freeSlots(), 40u);
 }
 
 /** @test A program without an identity is refused with both remedies, before it touches the directory or the files in it. */

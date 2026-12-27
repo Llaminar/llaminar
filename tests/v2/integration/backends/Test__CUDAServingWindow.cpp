@@ -384,6 +384,58 @@ TEST_F(Test__CUDAServingWindow, AnAppendToASharedPageEndsTheWindow)
     });
 }
 
+/** @test A body that counts its rows gets those of the piece, not its own size, and nothing is written behind them. */
+TEST_F(Test__CUDAServingWindow, APieceThatIsSmallerThanItsBodyNamesItsOwnRows)
+{
+    auto &context = GPUDeviceContextPool::instance().getNvidiaContext(0);
+    context.submitAndWait([&] {
+        const auto stream = static_cast<cudaStream_t>(context.defaultStream());
+        constexpr std::uint32_t kSeat = 1, kFirst = 7;
+        constexpr int kBody = 300; // More than one block.
+        Pair<std::int32_t> known{2 * tokenStride(400)}, tokens{kBody}, positions{kBody};
+        Pair<std::uint32_t> fed{1};
+        Pair<paged_attention::PrefillWork> work{1};
+        Pair<State> state{1};
+        Pair<Window> window{1};
+        std::iota(known.host.begin(), known.host.end(), 1000);
+        state.host[0].tokens = known.device;
+        state.host[0].seat_count = 2;
+        state.host[0].context = 400;
+        known.upload(stream);
+        state.upload(stream);
+        WindowBinding b{};
+        b.state = state.device;
+        b.window = window.device;
+        BodyInput in{};
+        in.tokens = tokens.device; in.positions = positions.device; in.fed = fed.device; in.piece = work.device;
+        for (const int rows : {1, 5, 256, 299, kBody})
+        {
+            SCOPED_TRACE(rows);
+            window.host[0].seat[0] = kSeat;
+            window.host[0].position[0] = kFirst;
+            window.host[0].rows = static_cast<std::uint32_t>(rows);
+            window.upload(stream);
+            std::ranges::fill(tokens.host, -1);
+            std::ranges::fill(positions.host, -1);
+            tokens.upload(stream);
+            positions.upload(stream);
+            for (int i = 0; i < rows; ++i)
+            {
+                tokens.host[i] = known.host[kSeat * tokenStride(400) + kFirst + i];
+                positions.host[i] = static_cast<int>(kFirst) + i;
+            }
+            check(recordBodyInput(b, in, kBody, true, nullptr, stream));
+            EXPECT_TRUE(tokens.equal(stream));
+            EXPECT_TRUE(positions.equal(stream));
+            EXPECT_EQ(fed.read(stream)[0], kFirst + rows);
+            const auto piece = work.read(stream)[0];
+            EXPECT_EQ(piece.rows, rows);
+            EXPECT_EQ(piece.first.request, kSeat);
+            EXPECT_EQ(piece.first.position, kFirst);
+        }
+    });
+}
+
 TEST_F(Test__CUDAServingWindow, AnIdleWindowEndsAtOnce)
 {
     onDevice([](Session &s) {

@@ -25,10 +25,11 @@ std::size_t cellBytes(std::size_t count)
     return count * sizeof(T);
 }
 
-/** @brief Add the bytes of the next layer, joined to the previous piece when memory continues. */
+/** @brief Add the bytes of the next section, joined to the previous piece when memory continues. A section without complete rows adds none. */
 template <typename Byte>
 void addPiece(std::vector<std::span<Byte>> &pieces, std::span<Byte> bytes)
 {
+    if (bytes.empty()) return;
     if (!pieces.empty() && pieces.back().data() + pieces.back().size() == bytes.data())
         pieces.back() = {pieces.back().data(), pieces.back().size() + bytes.size()};
     else

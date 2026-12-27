@@ -141,6 +141,12 @@ private:
     std::uint64_t total_ = 0;
 };
 
+/** @return The last page of a prompt that ends before the first complete row of the page: it takes no slot. Null if the digest is not that of nothing. */
+StoredExtentRef emptyExtent(std::uint64_t digest, std::shared_ptr<const PrefixStoreFile> file)
+{
+    return digest == Digest::of({}) ? std::make_shared<const StoredExtent>(StoredExtent{{}, 0u, digest, std::move(file)}) : nullptr;
+}
+
 bool writeAt(int fd, std::span<const std::byte> bytes, std::uint64_t offset)
 {
     while (!bytes.empty())
@@ -486,7 +492,8 @@ void PooledPrefixStore::adopt()
     std::vector<std::weak_ptr<const StoredExtent>> by_slot(slots_);
     const Claim claim = [&](std::vector<std::uint32_t> slots, std::uint64_t bytes, std::uint64_t digest) -> StoredExtentRef {
         const auto outside = [&](std::uint32_t slot) { return slot >= slots_; };
-        if (!bytes || slots.size() != slotsFor(bytes) || std::any_of(slots.begin(), slots.end(), outside)) return {};
+        if (slots.size() != slotsFor(bytes) || std::any_of(slots.begin(), slots.end(), outside)) return {};
+        if (!bytes) return emptyExtent(digest, {});
         // Prompts that share a page name the same slots for it.
         if (auto known = by_slot[slots.front()].lock())
             return known->slots == slots && known->bytes == bytes && known->digest == digest ? known : nullptr;
@@ -623,7 +630,7 @@ bool PooledPrefixStore::reserve(std::size_t slots)
 std::shared_ptr<StoredExtent> PooledPrefixStore::allocate(std::size_t bytes, bool reserved)
 {
     const auto count = slotsFor(bytes);
-    if (!count || count > (reserved ? reserved_ : freeSlots())) return {};
+    if (count > (reserved ? reserved_ : freeSlots())) return {};
     if (reserved) reserved_ -= count;
     auto extent = std::make_unique<StoredExtent>();
     extent->bytes = bytes;
@@ -1086,7 +1093,8 @@ void PooledPrefixStore::inspectNeighbours()
             const auto slots = (file->bytes - kFirstSlot + slot_bytes_ - 1) / slot_bytes_;
             const Claim claim = [&](std::vector<std::uint32_t> named, std::uint64_t bytes, std::uint64_t digest) -> StoredExtentRef {
                 const auto outside = [&](std::uint32_t slot) { return slot >= slots; };
-                if (!bytes || named.size() != slotsFor(bytes) || std::any_of(named.begin(), named.end(), outside)) return {};
+                if (named.size() != slotsFor(bytes) || std::any_of(named.begin(), named.end(), outside)) return {};
+                if (!bytes) return emptyExtent(digest, neighbour.file);
                 return std::make_shared<const StoredExtent>(StoredExtent{std::move(named), bytes, digest, neighbour.file});
             };
             std::vector<std::uint32_t> recent;
