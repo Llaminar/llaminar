@@ -2442,6 +2442,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     models/deepseek4/DeepSeekV4GraphConfigBuilder.cpp
     models/deepseek4/DeepSeekV4BufferLayout.cpp
     models/deepseek4/DeepSeekV4ServingSeats.cpp
+    models/deepseek4/DeepSeekV4ServingRows.cpp
     models/deepseek4/DeepSeekV4TensorParallelGeometry.cpp
     models/deepseek4/DeepSeekV4Hyperconnection.cpp
     models/deepseek4/DeepSeekV4Graph.cpp

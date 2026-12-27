@@ -164,6 +164,7 @@ struct CUDAServingWindowDevice::Impl
         state.seat_count = g.seats;
         state.context = g.context;
         state.most_chunk_rows = g.most_chunk_rows;
+        state.most_body_rows = g.most_body_rows;
         state.penalty_history = at<std::int32_t>("history");
         state.vocabulary = g.vocabulary;
         state.staging_rows = g.staging_pages * g.page_rows;
@@ -297,7 +298,7 @@ struct CUDAServingWindowDevice::Impl
             return recordAgreedBody(window, s); })}};
         // Bodies with the same number of outputs in the same place share a sampler.
         std::map<std::pair<int, const float *>, const IGPUGraphCapture *> samplers;
-        const std::uint32_t bodies = serving_step::bodyCount(g.seats, g.most_chunk_rows, g.most_drafts), of_model = serving_step::modelBodyCount(g.seats, g.most_chunk_rows, g.most_drafts);
+        const std::uint32_t bodies = serving_step::bodyCount(g.bodyLimits(), g.most_drafts), of_model = serving_step::modelBodyCount(g.bodyLimits(), g.most_drafts);
         // The predictor has the last page section, and its pages hold the same rows as those of the model.
         std::vector<paged_attention::Layer> layers = g.pages.layers, predictor;
         if (g.most_drafts)
@@ -347,10 +348,10 @@ struct CUDAServingWindowDevice::Impl
             place = hidden;
         };
         std::vector<Shape> shapes;
-        for (std::uint32_t requests = 1; requests <= serving_step::mostRequests(g.seats, 1u); ++requests) shapes.push_back({static_cast<int>(requests), 1, false});
+        for (std::uint32_t requests = 1; requests <= serving_step::mostRequests(g.bodyLimits(), 1u); ++requests) shapes.push_back({static_cast<int>(requests), 1, false});
         for (std::uint32_t rows = 2; rows <= g.most_chunk_rows; rows *= 2) shapes.push_back({static_cast<int>(rows), static_cast<int>(rows), true});
         for (std::uint32_t width = 2; width <= g.most_drafts + 1u; ++width)
-            for (std::uint32_t requests = 1; requests <= serving_step::mostRequests(g.seats, width); ++requests) shapes.push_back({static_cast<int>(requests * width), static_cast<int>(width), false});
+            for (std::uint32_t requests = 1; requests <= serving_step::mostRequests(g.bodyLimits(), width); ++requests) shapes.push_back({static_cast<int>(requests * width), static_cast<int>(width), false});
         if (shapes.size() != of_model) throw std::logic_error("the shapes of a serving window differ from the bodies that its rules name");
         for (std::uint32_t body = 0; body < of_model; ++body)
         {
@@ -368,7 +369,7 @@ struct CUDAServingWindowDevice::Impl
         for (std::uint32_t body = of_model; body < bodies; ++body)
         {
             const std::uint32_t requests = body - of_model + 1u;
-            if (requests <= serving_step::mostRequests(g.seats, 1u))
+            if (requests <= serving_step::mostRequests(g.bodyLimits(), 1u))
             {
                 const Shape shape{static_cast<int>(requests), 1, false};
                 names.push_back("serving drafts of " + std::to_string(requests));
@@ -382,7 +383,7 @@ struct CUDAServingWindowDevice::Impl
                 continue;
             }
             // Its tokens, positions and pages are still those of the body before it.
-            const Shape shape = shapes[requests - serving_step::mostRequests(g.seats, 1u) - 1u];
+            const Shape shape = shapes[requests - serving_step::mostRequests(g.bodyLimits(), 1u) - 1u];
             names.push_back("predictor KV of " + std::to_string(shape.rows) + (shape.piece ? " rows" : shape.width > 1 ? " drafted rows" : " requests"));
             add(body, {captured(Kind::PredictorKV, shape).capture});
         }

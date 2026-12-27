@@ -21,7 +21,7 @@ using serving_step::Seat;
 std::uint32_t GPUServingGeometry::mostRows() const
 {
     std::uint32_t rows = 0;
-    for (std::uint32_t width = 1; width <= most_drafts + 1u; ++width) rows = std::max(rows, width * serving_step::mostRequests(seats, width));
+    for (std::uint32_t width = 1; width <= most_drafts + 1u; ++width) rows = std::max(rows, width * serving_step::mostRequests(bodyLimits(), width));
     return rows;
 }
 std::vector<GPUServingGeometry::Array> GPUServingGeometry::arrays() const
@@ -91,6 +91,7 @@ std::string GPUServingGeometry::refusal() const
     if (!context) return "a request needs a context";
     if (!cards) return "a session needs a card";
     if (!most_chunk_rows || (most_chunk_rows & (most_chunk_rows - 1u))) return "the largest prompt chunk must be a power of two";
+    if (most_body_rows <= most_drafts || most_body_rows > serving_step::kMaxBodyRows) return "a body for several requests has room for one request with all its drafts, and at most " + std::to_string(serving_step::kMaxBodyRows) + " rows";
     if (most_drafts > serving_step::kMaxDrafts) return "a GPU drafts at most " + std::to_string(serving_step::kMaxDrafts) + " tokens in a step";
     static_assert(serving_step::kMaxBodyRows <= static_cast<std::uint32_t>(paged_attention::DecodeWork::kMaxRows));
     // The hidden row behind a prefix is saved with its recurrent state.

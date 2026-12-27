@@ -94,7 +94,7 @@ bool DeviceGraphOrchestrator::declareServingPredictorBodies(std::vector<std::uni
         return true;
     };
     using Kind = ServingBodyRequest::Kind;
-    const auto most = [&](int width) { return static_cast<int>(serving_step::mostRequests(gpu_serving_->seats, static_cast<std::uint32_t>(width))); };
+    const auto most = [&](int width) { return static_cast<int>(serving_step::mostRequests(gpu_serving_->bodyLimits(), static_cast<std::uint32_t>(width))); };
     for (int requests = 1; requests <= most(1); ++requests)
         if (!declare(Kind::Predictor, requests, 1, false)) return false;
     for (int width = 1; width <= widest; ++width)
@@ -107,7 +107,9 @@ bool DeviceGraphOrchestrator::declareServingPredictorBodies(std::vector<std::uni
 
 TensorBase *DeviceGraphOrchestrator::servingBodyLogits(int rows, bool piece, int most_rows, std::string &error)
 {
-    if (piece || rows == 1) return state_.logits.get();
+    // The decode bodies of a model that keeps its attention state itself share one builder, so they share one place as well.
+    const bool own_state = gpu_serving_->pages.layers.empty();
+    if (piece || (rows == 1 && !own_state)) return state_.logits.get();
     // One bank for every number of rows: only one body runs at a time.
     if (!serving_logits_)
         serving_logits_ = std::shared_ptr<TensorBase>(tensor_factory_->createFP32(
@@ -118,6 +120,9 @@ TensorBase *DeviceGraphOrchestrator::servingBodyLogits(int rows, bool piece, int
         error = "the logits of " + std::to_string(rows) + " rows have no memory";
         return nullptr;
     }
+    // That builder needs the address before the first graph exists.
+    if (own_state && !serving_logits_->gpu_data_ptr())
+        TransferEngine::prepareDeviceOutput(serving_logits_.get(), state_.device_id, explicitGPUStreamForOperation("serving_logits"));
     return serving_logits_.get();
 }
 

@@ -74,7 +74,7 @@ namespace llaminar2
     class ReadAheadNativeResourceFamily;
     class Qwen4ExpConfig;
     class DeepSeekV4Config;
-    namespace deepseek4 { class DeepSeekV4VerifierWorkspace; }
+    namespace deepseek4 { class DeepSeekV4VerifierWorkspace; class DeepSeekV4ServingRows; }
     class NemoChonkConfig;
     class ResolvedImmutableRowTablePlacement;
     class IKVCache;
@@ -145,6 +145,8 @@ namespace llaminar2
         std::shared_ptr<const DeepSeekV4Config> deepseek_v4;
         /// Exact participant-local DSpark tentative bank contract; null for ordinary target execution.
         std::shared_ptr<const deepseek4::DeepSeekV4VerifierWorkspace> deepseek_v4_verifier;
+        /** Memory for the decode bodies of a serving session on GPUs. The graph builds them with a builder of its own. */
+        std::shared_ptr<const deepseek4::DeepSeekV4ServingRows> deepseek_v4_serving_rows;
 
         /// Exact NemoChonk metadata contract. Null for non-NemoChonk models.
         std::shared_ptr<const NemoChonkConfig> nemochonk;

@@ -46,7 +46,7 @@ public:
         std::shuffle(free_.begin(), free_.end(), std::mt19937(seed));
         state = {seats_.data(), tokens_.data(),
             {records_.data(), free_.data(), table_.data(), rows_.data(), frames, seats, kContext / kPageRows, kPageRows, frames, 0, 0},
-            seats, kContext, kMostRows};
+            seats, kContext, kMostRows, kMaxBodyRows};
     }
     State state{};
     /** @brief Let every later request choose its depth by @p policy. */
@@ -659,21 +659,23 @@ TEST(Test__ServingStepRulesReplay, EveryShapeHasItsOwnBody)
     State s{};
     s.seat_count = kSeats;
     s.most_chunk_rows = kMost;
+    s.most_body_rows = kMaxBodyRows;
+    const BodyLimits limits = bodyLimits(s);
     for (std::uint32_t rows = 1; rows <= kSeats; ++rows) EXPECT_TRUE(rows_of.emplace(decodeBody(s, rows, 0), rows).second);
-    for (std::uint32_t rows = 2; rows <= kMost; rows *= 2) EXPECT_TRUE(rows_of.emplace(pieceBody(kSeats, rows), rows).second);
-    EXPECT_EQ(pieceBody(kSeats, 1), decodeBody(s, 1, 0)) << "one row of one request is the same work";
-    EXPECT_EQ(rows_of.size(), bodyCount(kSeats, kMost, 0));
-    EXPECT_EQ(rows_of.rbegin()->first + 1, bodyCount(kSeats, kMost, 0)) << "no gap";
-    EXPECT_EQ(bodyCount(kSeats, kMost, 0), 15u);
+    for (std::uint32_t rows = 2; rows <= kMost; rows *= 2) EXPECT_TRUE(rows_of.emplace(pieceBody(limits, rows), rows).second);
+    EXPECT_EQ(pieceBody(limits, 1), decodeBody(s, 1, 0)) << "one row of one request is the same work";
+    EXPECT_EQ(rows_of.size(), bodyCount(limits, 0));
+    EXPECT_EQ(rows_of.rbegin()->first + 1, bodyCount(limits, 0)) << "no gap";
+    EXPECT_EQ(bodyCount(limits, 0), 15u);
     // Drafts put their bodies behind those.
     s.most_drafts = 2;
     for (std::uint32_t drafts = 1; drafts <= s.most_drafts; ++drafts)
-        for (std::uint32_t requests = 1; requests <= mostRequests(kSeats, drafts + 1); ++requests) EXPECT_TRUE(rows_of.emplace(decodeBody(s, requests, drafts), 0).second);
+        for (std::uint32_t requests = 1; requests <= mostRequests(limits, drafts + 1); ++requests) EXPECT_TRUE(rows_of.emplace(decodeBody(s, requests, drafts), 0).second);
     const auto model = rows_of;
     for (std::uint32_t requests = 1; requests <= kSeats; ++requests) EXPECT_TRUE(rows_of.emplace(draftBody(s, requests), 0).second);
     for (const auto &[body, rows] : model) EXPECT_TRUE(rows_of.emplace(followingBody(s, body), 0).second) << "the KV of the predictor behind body " << body;
-    EXPECT_EQ(rows_of.size(), bodyCount(kSeats, kMost, 2));
-    EXPECT_EQ(rows_of.rbegin()->first + 1, bodyCount(kSeats, kMost, 2)) << "no gap";
+    EXPECT_EQ(rows_of.size(), bodyCount(limits, 2));
+    EXPECT_EQ(rows_of.rbegin()->first + 1, bodyCount(limits, 2)) << "no gap";
     EXPECT_EQ(caseCount(s), 58u); // 16 rows are at most five requests with two drafts.
 }
 
@@ -724,16 +726,19 @@ TEST(Test__ServingStepRulesReplay, ManyRequestsShareAStepInSeveralTurns)
     std::mt19937 random(5);
     auto requests = randomRequests(random, 40);
     for (auto &r : requests) { r.prompt.resize(1 + r.prompt.size() % 12); r.max_output = 100; r.stop.clear(); } // All decode at the same time.
-    for (const std::uint32_t drafts : {0u, 2u})
+    // Six rows are what the decode kernels of DeepSeek-V4 take: with two drafts a body then has two requests.
+    for (const auto &[drafts, body_rows] : {std::pair{0u, kMaxBodyRows}, {2u, kMaxBodyRows}, {0u, 6u}, {2u, 6u}, {0u, 1u}})
     {
+        SCOPED_TRACE(testing::Message() << drafts << " drafts, bodies of " << body_rows);
         ToySession session(40, 400);
         session.state.most_drafts = drafts;
+        session.state.most_body_rows = body_rows;
         session.recurrent = true;
         for (std::size_t i = 0; i < requests.size(); ++i) ASSERT_TRUE(session.start(i + 1, requests[i], ~0u));
         std::uint32_t most = 0;
         while (session.run()) most = std::max(most, session.step.decode_rows);
         EXPECT_GT(most, kMaxBodyRows) << "one step was meant to be too large for a body";
-        EXPECT_LE(session.most_rows, kMaxBodyRows);
+        EXPECT_EQ(session.most_rows, body_rows / (drafts + 1u) * (drafts + 1u)) << "the largest body is used";
         for (std::uint32_t seat = 0; seat < 40; ++seat) EXPECT_EQ(session.result(seat), alone(requests[seat], true)) << "request " << seat;
     }
 }

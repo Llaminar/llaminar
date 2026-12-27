@@ -3822,11 +3822,11 @@ namespace llaminar2
         }
         if (gpu_serving_)
         {
-            for (int rows = 2; rows <= static_cast<int>(serving_step::mostRequests(gpu_serving_->seats, 1u)); ++rows)
+            for (int rows = 2; rows <= static_cast<int>(serving_step::mostRequests(gpu_serving_->bodyLimits(), 1u)); ++rows)
                 if (!append_forward_participant(declared_body(rows, false), WorkspaceGraphParticipantRole::Decode, "forward_workspace_family_serving_requests"))
                     return false;
             for (int width = 2; width <= static_cast<int>(gpu_serving_->most_drafts) + 1; ++width)
-                for (int requests = 1; requests <= static_cast<int>(serving_step::mostRequests(gpu_serving_->seats, static_cast<std::uint32_t>(width))); ++requests)
+                for (int requests = 1; requests <= static_cast<int>(serving_step::mostRequests(gpu_serving_->bodyLimits(), static_cast<std::uint32_t>(width))); ++requests)
                     if (!append_forward_participant(declared_body(requests * width, false, width), WorkspaceGraphParticipantRole::Decode, "forward_workspace_family_serving_drafts"))
                         return false;
             for (int rows = 2; rows <= static_cast<int>(gpu_serving_->most_chunk_rows); rows *= 2)

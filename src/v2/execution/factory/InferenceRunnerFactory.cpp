@@ -27,6 +27,8 @@
 #include "execution/moe/MoERoutedExpertStartupSeeding.h"
 #include "InferenceRunnerFactory.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
+#include "execution/serving/GPUServingGeometry.h"
+#include "models/deepseek4/DeepSeekV4ServingRows.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
 #include "models/deepseek4/DeepSeekV4MappedShardDomain.h"
 #include "models/deepseek4/DeepSeekV4Config.h"
@@ -258,6 +260,16 @@ namespace llaminar2
 
     namespace
     {
+        /** @brief Give the graph of a GPU serving session the same row memory that the planner has priced. */
+        void bindServingRows(GraphConfig &graph, const InferenceRunnerConfig &config, DeviceId device)
+        {
+            if (!config.gpu_serving || !graph.deepseek_v4) return;
+            const auto &session = *config.gpu_serving;
+            graph.deepseek_v4_serving_rows = deepseek4::DeepSeekV4ServingRows::declare(DeepSeekV4MemoryGeometry::fromConfig(*graph.deepseek_v4),
+                {.device = device, .rows = static_cast<int>(session.mostRows()), .context = graph.max_seq_len, .cards = static_cast<int>(session.cards),
+                    .vocabulary = graph.vocab_size, .arithmetic = graph.deepseek_v4_routed_prefill_arithmetic});
+        }
+
         /**
          * @brief Resolve the model-setup memory authority at the factory edge.
          *
@@ -3395,6 +3407,7 @@ namespace llaminar2
         // This determines buffer types (FP32/Q8_1) and kernel selection
         graph_config.activation_precision = config.activation_precision;
         graph_config.deepseek_v4_routed_prefill_arithmetic = config.deepseek_v4_routed_prefill_arithmetic;
+        bindServingRows(graph_config, config, device);
         LOG_DEBUG("[InferenceRunner] Activation precision: " << activationPrecisionToString(config.activation_precision));
 
         // Propagate fused attention backend selection
@@ -4447,6 +4460,7 @@ namespace llaminar2
         graph_config.max_request_count = std::max(1, config.batch_size);
         graph_config.activation_precision = config.activation_precision;
         graph_config.deepseek_v4_routed_prefill_arithmetic = config.deepseek_v4_routed_prefill_arithmetic;
+        bindServingRows(graph_config, config, device);
         graph_config.fused_attention_backend = config.fused_attention_backend;
         // kv_cache_scale_k/v set by config builder — don't overwrite
         graph_config.kv_cache_precision = config.kv_cache_precision;

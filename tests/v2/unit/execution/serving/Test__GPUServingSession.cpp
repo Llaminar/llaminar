@@ -27,7 +27,7 @@ public:
     {
         std::iota(free_.begin(), free_.end(), 0u);
         state = {seats_.data(), tokens_.data(), {records_.data(), free_.data(), table_.data(), rows_.data(), frames, seats, kContext / kPageRows, kPageRows, frames, 0, 0},
-            seats, kContext, kChunk};
+            seats, kContext, kChunk, kMaxBodyRows};
     }
     State state{};
     int windows = 0, most_together = 0;

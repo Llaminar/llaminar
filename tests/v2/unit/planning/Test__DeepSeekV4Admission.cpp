@@ -53,11 +53,14 @@ TEST(DeepSeekV4Admission, SparseSpreadIdentitySeparatesAdmittedExtents)
 #include "planning/KVCacheMemoryEstimator.h"
 #include "planning/ModelMemoryProfile.h"
 #include "planning/MemoryPlanner.h"
+#include "models/deepseek4/DeepSeekV4ServingRows.h"
 #include "planning/PagedKVInstancePlan.h"
 #include "planning/CollectiveMemoryEstimator.h"
 #include "execution/config/RuntimeConfig.h"
 #include "execution/serving/GPUServingGeometry.h"
 #include "execution/serving/GPUServingSeatStates.h"
+#include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
+#include "kernels/deepseek4/DeepSeekV4ProjectionFP8Planes.h"
 #include "execution/prefix_cache/PrefixPayloadLayout.h"
 #include "execution/prefix_cache/PrefixCacheFingerprint.h"
 #include "kernels/deepseek4/DeepSeekV4ArchiveGeometry.h"
@@ -228,9 +231,14 @@ TEST(DeepSeekV4Admission, ArenaRegistersNoInheritedRootsTheGraphNeverBinds)
  */
 TEST(DeepSeekV4Admission, ServingSessionOnTwoCardsHasOneSize)
 {
-    auto directory = test::deepSeekV4MetadataFixture(512, {64, 16, 128, 32, 8, 32, 2, 64, 256});
+    auto directory = test::deepSeekV4MetadataFixture(512, {4096, 64, 512, 1024, 8, 1024, 64, 128, 2048}); // Widths of the published model: the FP8 planes need whole blocks.
     for (auto &tensor : directory.tensors)
         if (tensor.name.ends_with("ffn_gate_tid2eid.weight")) tensor.type = GGUFTensorType::I32;
+        else if (deepseek4::ProjectionFP8Identity::parse(tensor.name) || tensor.name.ends_with("_shexp.weight"))
+        {
+            tensor.type = GGUFTensorType::BF16;
+            tensor.size_bytes /= 2;
+        }
     const auto sources = directory.tensors;
     for (const auto &tensor : sources)
         if (tensor.name.ends_with(".indexer_compressor_kv.weight"))
@@ -259,6 +267,8 @@ TEST(DeepSeekV4Admission, ServingSessionOnTwoCardsHasOneSize)
             cfg.prefix_cache = PrefixCacheRuntimeConfig{};
             cfg.associated_host_memory = PhysicalMemoryResource{.world_rank = -1, .device = DeviceId::cpu(), .total_bytes = 512 * GiB, .admission_available_bytes = 512 * GiB};
             cfg.bindTensorParallelAssignment(shard);
+            cfg.deepseek_v4_resolved_routed_prefill_arithmetic = deepseek4::CountedRoutedArithmetic::GroupedBF16;
+            cfg.observed_cuda = ObservedCUDAArchitecture{.device = shard.device, .sm_major = 9, .sm_minor = 0};
             cfg.gpu_serving_request = GPUServingRequest{.seats = 4, .geometry = {.page_tokens = 256, .chunk_tokens = 512}, .window_steps = 8};
             if (lower) cfg.gpu_serving_request->lower_tier = PagedKVTierLimits{.pool_cap_bytes = 8 * GiB};
         }
@@ -272,8 +282,10 @@ TEST(DeepSeekV4Admission, ServingSessionOnTwoCardsHasOneSize)
     const auto session = plan.gpuServing();
     ASSERT_TRUE(session);
     EXPECT_EQ(session->cards, 2u);
+    EXPECT_EQ(session->most_body_rows, 6u) << "rows that the decode kernels take at once";
+    EXPECT_EQ(session->mostRows(), 4u);
     EXPECT_EQ(session->refusal(), "");
-    const auto state = profile.deepseek_v4->servingState();
+    const auto state = profile.deepseek_v4->withIndexerStorage(deepseek4::indexerStorage(deepseek4::CountedRoutedArithmetic::GroupedBF16)).servingState();
     EXPECT_EQ(session->pages.sections.size(), state.sections.size());
     EXPECT_EQ(session->state_spans, state.regions.size());
     EXPECT_TRUE(session->pages.layers.empty());
@@ -317,6 +329,22 @@ TEST(DeepSeekV4Admission, ServingSessionOnTwoCardsHasOneSize)
     const auto old = MemoryPlanner::plan(profile, ring);
     EXPECT_FALSE(old.gpuServing());
     EXPECT_LT(rowOf(plan, devices[0]).bytes(Owner::ActivationArena), rowOf(old, devices[0]).bytes(Owner::ActivationArena));
+
+    // Rows of more requests in one body: the arena grows by exactly what the graph will register.
+    const auto rowsFor = [&](DeviceId device, int rows) {
+        return deepseek4::DeepSeekV4ServingRows::declare(*profile.deepseek_v4, {.device = device, .rows = rows, .context = static_cast<int>(session->context), .cards = 2,
+            .vocabulary = static_cast<int>(profile.vocab_size), .arithmetic = deepseek4::CountedRoutedArithmetic::GroupedBF16})->bytes();
+    };
+    auto fewer = cardsWith(64 * GiB, 64 * GiB, false);
+    for (auto &cfg : fewer) cfg.gpu_serving_request->seats = 2;
+    const auto two = MemoryPlanner::plan(profile, fewer), four = MemoryPlanner::plan(profile, cardsWith(64 * GiB, 64 * GiB, false));
+    for (const auto device : devices)
+    {
+        EXPECT_GT(rowsFor(device, 4), rowsFor(device, 2));
+        EXPECT_EQ(rowOf(four, device).bytes(Owner::ActivationArena) - rowOf(two, device).bytes(Owner::ActivationArena),
+            rowsFor(device, 4) - rowsFor(device, 2) + 2 * profile.vocab_size * sizeof(float)) << "with the complete logits, which the session owns";
+    }
+    EXPECT_THROW((void)rowsFor(devices[0], 7), std::invalid_argument) << "more rows than a launch takes";
 
     auto different = cardsWith(64 * GiB, 64 * GiB, false);
     different[1].gpu_serving_request->seats = 3;

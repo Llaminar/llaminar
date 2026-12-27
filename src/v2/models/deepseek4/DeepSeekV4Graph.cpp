@@ -29,6 +29,7 @@
 #include "execution/compute_stages/stages/PooledKVBlockForward.h"
 #include "execution/serving/CPUServingStateBank.h"
 #include "DeepSeekV4Graph.h"
+#include "models/deepseek4/DeepSeekV4ServingRows.h"
 #include "models/deepseek4/DeepSeekV4ServingSeats.h"
 #include "DeepSeekV4Hyperconnection.h"
 #include "execution/compute_stages/stages/deepseek4/DeepSeekV4GridVisitBinding.h"
@@ -669,6 +670,7 @@ std::unique_ptr<DeepSeekV4Graph> DeepSeekV4Graph::makeCUDAExactVerifier(
     grouped.grouped_mtp_verifier = true;
     grouped.compute_all_position_logits = true;
     grouped.deepseek_v4_verifier = std::move(pending);
+    grouped.deepseek_v4_serving_rows = nullptr;
     // With the whole head every member reads the complete vocabulary matrix, a gigabyte in BF16, for the same logits. Each member projects the shard that
     // it holds anyway, and the gather puts the rows together: decision and sampling read the same complete logits as before.
     grouped.verifier_head_column_parallel = hasDenseAttentionTP();
@@ -808,6 +810,11 @@ ComputeGraph DeepSeekV4Graph::buildCUDAServingBody(const ForwardInput &input, Fo
 {
     const auto *body = input.paged_body ? &input.paged_body->binding() : nullptr;
     const bool piece = body && body->piece;
+    if (const auto &memory = core_.config().deepseek_v4_serving_rows; body && !piece && memory)
+    {
+        if (!serving_rows_builder_) serving_rows_builder_ = makeCUDAExactVerifier(*core_.arena(), memory->workspace());
+        return serving_rows_builder_->buildCUDAServingBody(input, output);
+    }
     if (!body || !body->model || body->width != 1 || body->rows != input.batch_size * input.seq_len || (piece ? input.batch_size : input.seq_len) != 1 || input.kv_cache ||
         input.device_prefill_chunk || (piece ? core_.config().deepseek_v4_verifier != nullptr || !hasDenseAttentionTP() : !verifierDecodeRows()))
         throw std::invalid_argument("DeepSeek-V4 serves a piece of one prompt or one token of each request, on the state of a session");

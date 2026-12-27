@@ -5,6 +5,7 @@
 #pragma once
 
 #include "execution/serving/GPUServingPages.h"
+#include "kernels/common/ServingStepRules.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -19,6 +20,7 @@ struct GPUServingGeometry
 {
     std::uint32_t seats = 0, context = 0, page_rows = 0, frames = 0;
     std::uint32_t most_chunk_rows = 0;  ///< Rows of a prompt chunk, a power of two.
+    std::uint32_t most_body_rows = serving_step::kMaxBodyRows; ///< Rows that the decode kernels of the model take at once.
     std::uint32_t most_steps = 0;       ///< Of a window.
     std::uint32_t vocabulary = 0;
     bool reuses_prefixes = false;       ///< Pages of finished prompts stay until the pool needs them.
@@ -34,6 +36,7 @@ struct GPUServingGeometry
     std::uint32_t away_pages = 0;       ///< Pages of suspended requests that the lower tier can always take. Zero: nobody is suspended.
     std::uint32_t staging_pages = 0;    ///< Pages that go to or come from a lower tier at once; zero without one.
 
+    [[nodiscard]] serving_step::BodyLimits bodyLimits() const { return {seats, most_body_rows, most_chunk_rows}; }
     /** @return Rows of the largest body for several requests. */
     [[nodiscard]] std::uint32_t mostRows() const;
     /** @return Outputs of a request that one report can hold: those of a window, and a first one that waited for a permission. */

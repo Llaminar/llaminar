@@ -123,10 +123,10 @@ public:
     /**
      * @brief Build one body of a serving session. Its recorder names the state of the requests (PagedBodyBinding::model).
      *
-     * One token of each request needs a builder of makeCUDAExactVerifier(). The rows are those of the grouped verifier, but each belongs to another
-     * request: they use the state of their seats, and none is ever rejected.
-     * A piece of one prompt needs the ordinary builder. It is an ordinary prefill chunk that uses the state of its seat.
-     * @throws std::invalid_argument for another body, or a builder of the other kind.
+     * A piece of one prompt is an ordinary prefill chunk that uses the state of its seat.
+     * For one token of each request, a second builder of makeCUDAExactVerifier() takes over. The rows are those of the grouped verifier, but each
+     * belongs to another request: they use the state of their seats, and none is ever rejected.
+     * @throws std::invalid_argument for another body, or without the memory for it (deepseek_v4_serving_rows).
      */
     ComputeGraph buildCUDAServingBody(const ForwardInput &input, ForwardOutput &output);
     ComputeGraph buildFullForwardGraph(const ForwardInput &input, ForwardOutput &output) override;
@@ -272,6 +272,7 @@ private:
     std::shared_ptr<const deepseek4::DeepSeekV4PreparedDrafter> cuda_prefill_tape_; ///< The sealed CUDA drafter of either method.
     /** @return The state that a layer uses in serving_body_. */
     deepseek4::PreAttentionSeats servingSeats(int layer) const;
+    std::unique_ptr<DeepSeekV4Graph> serving_rows_builder_; ///< Of the decode bodies of a serving session; made for the first one.
     const PagedBodyBinding *serving_body_ = nullptr; ///< While a body of a serving session is built: the state of its requests.
     std::shared_ptr<deepseek4::VerifierUndoRegistry> verifier_undo_; ///< Committed state that the layers of a decode-rows verifier report.
     const FrozenModelWeightSet *cuda_prefill_target_ = nullptr; ///< Owner of the embedding NextN joins; outlives this graph.

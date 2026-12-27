@@ -81,6 +81,8 @@
 #include "execution/prefix_cache/PrefixPayloadLayout.h"
 #include "models/deepseek4/DeepSeekV4BufferLayout.h"
 #include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
+#include "kernels/deepseek4/DeepSeekV4RowsFlow.h"
+#include "models/deepseek4/DeepSeekV4ServingRows.h"
 #include "execution/moe/MoEIntermediateShardArenaGeometry.h"
 #include "models/deepseek4/DeepSeekV4CUDAArrivalWork.h"
 #include "loaders/DeepSeekV4SharedFP8WeightRole.h"
@@ -718,10 +720,16 @@ int fixedHeadParticipants(const ModelMemoryProfile &profile,const DevicePlanConf
         throw std::invalid_argument("Fixed head lookup requires actual homogeneous full-main native rank-local GPU TP degree2/4/8");
     return p;
 }
+/** @return Decode rows that the GPU kernels of the model take in one launch. */
+std::uint32_t servingKernelRows(const ModelMemoryProfile &profile)
+{
+    return profile.deepseek_v4 ? deepseek4::decode_flow::PreAttentionRowsSchedule::kMaxRows : serving_step::kMaxBodyRows;
+}
 /** @return Rows of the largest body of a GPU serving session for several requests. */
-std::uint32_t servingBodyRows(const GPUServingRequest &request)
+std::uint32_t servingBodyRows(const ModelMemoryProfile &profile, const GPUServingRequest &request)
 {
     GPUServingGeometry geometry;
+    geometry.most_body_rows = servingKernelRows(profile);
     geometry.seats = static_cast<std::uint32_t>(request.seats);
     geometry.most_drafts = static_cast<std::uint32_t>(request.drafts);
     return geometry.mostRows();
@@ -1731,7 +1739,8 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             // window holds all of them once more, which is as much as each body has.
             const auto serving_bodies = [&](auto count) -> std::size_t {
                 const auto &request = *cfg.gpu_serving_request;
-                return 2u * count(static_cast<std::uint32_t>(request.seats), static_cast<std::uint32_t>(request.geometry.chunk_tokens), static_cast<std::uint32_t>(request.drafts));
+                return 2u * count(serving_step::BodyLimits{static_cast<std::uint32_t>(request.seats), servingKernelRows(profile),
+                    static_cast<std::uint32_t>(request.geometry.chunk_tokens)}, static_cast<std::uint32_t>(request.drafts));
             };
             const std::size_t executable_count = cfg.gpu_serving_request
                 ? serving_bodies(serving_step::modelBodyCount)
@@ -2283,7 +2292,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     const auto geometry = HybridGDNStateGeometry::resolve(profile.n_heads, 0, local_query_heads, profile.gdn_group_count, profile.gdn_time_step_rank,
                         profile.gdn_state_size, profile.gdn_inner_size, profile.gdn_conv_kernel_size);
                     live_recurrent_state_bytes += GPUServingRecurrentStateBank::draftBytes(geometry, gpu_seat_state_layers, profile.gdn_conv_kernel_size, serving->seats,
-                        {.hidden_width = profile.d_model, .rows = static_cast<int>(servingBodyRows(*serving))});
+                        {.hidden_width = profile.d_model, .rows = static_cast<int>(servingBodyRows(profile, *serving))});
                 }
                 }
             }
@@ -2602,6 +2611,11 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 activation_bytes = checkedAdd(activation_bytes, paired->arena().activationBytes(),
                     "DeepSeek-V4 DSpark CPU canonical activation roots");
             }
+            if (cfg.gpu_serving_request && profile.deepseek_v4)
+                activation_bytes = checkedAdd(activation_bytes, deepseek4::DeepSeekV4ServingRows::declare(*profile.deepseek_v4,
+                    {.device = cfg.device, .rows = static_cast<int>(servingBodyRows(profile, *cfg.gpu_serving_request)), .context = max_seq,
+                        .cards = cfg.total_shards, .vocabulary = static_cast<int>(profile.vocab_size), .arithmetic = cfg.deepseek_v4_resolved_routed_prefill_arithmetic})->bytes(),
+                    "rows of several serving requests");
             if (const auto &paired = cfg.dspark_cuda)
                 activation_bytes = checkedAdd(activation_bytes, paired->activationBytes(),
                     "DeepSeek-V4 DSpark CUDA canonical activation roots");
@@ -3135,7 +3149,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             .add(PhysicalMemoryOwner::ActivationArena, checkedAdd(checkedAdd(activation_bytes,
                 immutable_lookup_arena_bytes,"mandatory lookup execution arena"),
                 // The logits of a body for several requests.
-                cfg.gpu_serving_request ? checkedMultiply(checkedMultiply(static_cast<std::size_t>(servingBodyRows(*cfg.gpu_serving_request)),
+                cfg.gpu_serving_request ? checkedMultiply(checkedMultiply(static_cast<std::size_t>(servingBodyRows(profile, *cfg.gpu_serving_request)),
                     static_cast<std::size_t>(profile.vocab_size), "logits of the serving seats"), sizeof(float), "logits of the serving seats") : 0u,
                 "logits of the serving seats"))
             .add(
@@ -3416,6 +3430,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
         session.context = static_cast<std::uint32_t>(context);
         session.page_rows = static_cast<std::uint32_t>(request.geometry.page_tokens);
         session.most_chunk_rows = static_cast<std::uint32_t>(request.geometry.chunk_tokens);
+        session.most_body_rows = servingKernelRows(profile);
         session.most_steps = static_cast<std::uint32_t>(request.window_steps);
         session.vocabulary = static_cast<std::uint32_t>(profile.vocab_size);
         session.records_logits = request.records_logits;

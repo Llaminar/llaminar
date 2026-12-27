@@ -103,7 +103,7 @@ public:
         std::shuffle(free_.host.begin(), free_.host.end(), std::mt19937(5));
         const auto stateOf = [&](auto side) {
             return State{side(seats), side(tokens), {side(records_), side(free_), side(table_), side(rows_), kFrames, kSeats,
-                kContext / kPageRows, kPageRows, kFrames, 0, 0}, kSeats, kContext, kMostRows, side(history_), kVocabulary};
+                kContext / kPageRows, kPageRows, kFrames, 0, 0}, kSeats, kContext, kMostRows, kMaxBodyRows, side(history_), kVocabulary};
         };
         state = stateOf([](auto &p) { return p.host.data(); });
         state_.host[0] = stateOf([](auto &p) { return p.device; });
@@ -247,7 +247,7 @@ private:
             {body_tokens_.device, positions_.device, fed_.device, nullptr, decode_.device, piece_.device}};
         const std::vector<DeviceControlledLoopEntryFragment> entry{{.name = "open window", .capture = record([&] { return recordOpenWindow(b, stream_); })}};
         std::vector<DeviceControlledLoopFragment> loop{{.name = "next body", .capture = record([&] { return recordNextBody(b, stream_); })}};
-        const std::uint32_t count = bodyCount(kSeats, kMostRows, 0u);
+        const std::uint32_t count = bodyCount({kSeats, kMaxBodyRows, kMostRows}, 0u);
         names_.reserve(count);
         for (std::uint32_t body = 0; body < count; ++body)
         {
@@ -363,7 +363,7 @@ TEST_F(Test__CUDAServingWindow, RandomTrafficEqualsTheHostReplay)
         EXPECT_GT(s.held, 0) << "no request had to wait for pages";
         EXPECT_GT(s.decoded_together, 100);
         EXPECT_GT(s.repetitions, 1000) << "no output repeated others";
-        EXPECT_EQ(s.bodies.size(), bodyCount(kSeats, kMostRows, 0u)) << "a captured body never ran";
+        EXPECT_EQ(s.bodies.size(), bodyCount({kSeats, kMaxBodyRows, kMostRows}, 0u)) << "a captured body never ran";
     });
 }
 

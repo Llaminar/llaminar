@@ -10,6 +10,7 @@
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUGeneration.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
+#include "models/deepseek4/DeepSeekV4ServingRows.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDAGeneration.h"
 #include <fstream>
 #include <chrono>
@@ -2977,6 +2978,14 @@ namespace llaminar2
                 << "' -> " << bufferIdName(entry.id) << " [" << arena_->getRows(entry.id)
                 << "x" << arena_->getCols(entry.id) << "]");
         }
+        if (const auto &rows = config.deepseek_v4_serving_rows)
+            for (const auto &entry : rows->entries())
+            {
+                auto descriptor = entry.descriptor;
+                descriptor.storage = BufferDescriptor::StoragePolicy::DeviceOnly;
+                if (!arena_->registerBuffer(entry.id, descriptor))
+                    throw std::logic_error("The arena refused the serving rows of DeepSeek-V4: " + entry.descriptor.name);
+            }
         if (const auto &paired = dspark_cpu_cold_)
         {
             if (!physical_memory_authority_ || paired->participant() !=
