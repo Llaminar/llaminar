@@ -5,6 +5,7 @@
 #include "DeviceGraphOrchestratorInternal.h"
 #include "execution/serving/GPUServingGeometry.h"
 #include "execution/serving/GPUServingRecurrentStateBank.h"
+#include "execution/serving/GPUServingSeatStates.h"
 #include "execution/serving/GPUServingSession.h"
 #include "memory/DeviceArgmaxArenaGeometry.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"

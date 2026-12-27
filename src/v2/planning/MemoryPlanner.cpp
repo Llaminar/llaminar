@@ -2258,7 +2258,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 if (!cfg.device.is_cuda() || cfg.packed_cpu_serving_request || cfg.batch_size != 1 || cfg.total_shards != cards || (cards > 1 && !own) ||
                     cfg.mtp_enabled < (serving->drafts > 0) || (own && serving->drafts) ||
                     serving->seats <= 0 || cfg.first_layer != 0 || last_layer != profile.mainLayerCount() - 1 ||
-                    (own ? cards < 2 : persistent_state.main_full_attention_layers <= 0 || !modelCapabilitiesOf(profile.architecture).paged_gpu_kv))
+                    (own ? cards < 2 || !modelCapabilitiesOf(profile.architecture).paged_gpu_group : persistent_state.main_full_attention_layers <= 0 || !modelCapabilitiesOf(profile.architecture).paged_gpu_kv))
                     throw std::invalid_argument("The serving pool of a GPU differs from the geometry of its participant");
                 ++gpu_serving_cards;
                 if (own)
@@ -3417,7 +3417,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
         {
             const auto &other = *card.gpu_serving_request;
             if (other.seats != request.seats || other.geometry.page_tokens != request.geometry.page_tokens || other.geometry.chunk_tokens != request.geometry.chunk_tokens ||
-                other.window_steps != request.window_steps || other.drafts != request.drafts || other.records_logits != request.records_logits ||
+                other.window_steps != request.window_steps || other.drafts != request.drafts || other.records_logits != request.records_logits || other.most_bytes != request.most_bytes ||
                 other.lower_tier.has_value() != request.lower_tier.has_value() || card.prefix_cache.enabled != cfg.prefix_cache.enabled ||
                 card.prefix_cache.device_budget_bytes != cfg.prefix_cache.device_budget_bytes || rowOf(card).max_seq_len() != rowOf(cfg).max_seq_len())
                 throw std::invalid_argument("The cards of a GPU serving session have different requests");
@@ -3444,20 +3444,22 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
         session.pages = gpu_serving_own_state ? GPUServingPages::of(*gpu_serving_own_state, request.geometry.page_tokens, cfg.device)
                                               : GPUServingPages::of(*gpu_serving_attention, request.geometry.page_tokens, cfg.device);
         // Every seat can fill its context, and prompts that nobody runs may use the budget of the prefix cache on the device.
+        const bool smallest = request.most_bytes && !*request.most_bytes;
+        if (request.most_bytes && !smallest) left = std::min(left, *request.most_bytes);
         const std::size_t kept = cfg.prefix_cache.enabled ? cfg.prefix_cache.device_budget_bytes / session.pages.frame_bytes : 0;
         std::size_t staging = 0;
         if (request.lower_tier)
         {
             // At least one prompt chunk, and at most a sixteenth of the memory that is left.
             const std::size_t chunk = request.geometry.chunk_tokens / request.geometry.page_tokens;
-            session.staging_pages = static_cast<std::uint32_t>(std::clamp(left / 16 / session.pages.frame_bytes, chunk, std::max(chunk, kMostGPUServingStagingPages)));
+            session.staging_pages = static_cast<std::uint32_t>(std::clamp(smallest ? chunk : left / 16 / session.pages.frame_bytes, chunk, std::max(chunk, kMostGPUServingStagingPages)));
             staging = session.stagingBytes();
             if (staging >= left)
                 throw PhysicalMemoryCapacityExhausted("The GPU has " + std::to_string(left >> 20) + " MiB left for KV pages, and exchanging pages with RAM takes " +
                     std::to_string(staging >> 20) + " MiB of it; use a smaller context (-c), a lower --parallel, or --prefix-cache-storage device");
             left -= staging;
         }
-        if (!session.fit(left, std::size_t(session.seats) * session.pagesPerRequest() + kept, kMostGPUServingCheckpoints))
+        if (!session.fit(left, smallest ? session.pagesPerRequest() : std::size_t(session.seats) * session.pagesPerRequest() + kept, smallest ? 0 : kMostGPUServingCheckpoints))
         {
             const auto [pages, others] = session.leastBytes();
             const auto mib = [](std::size_t bytes) { return std::to_string((bytes + (std::size_t(1) << 20) - 1) >> 20) + " MiB"; };

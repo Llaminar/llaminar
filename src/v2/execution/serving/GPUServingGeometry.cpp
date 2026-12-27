@@ -102,6 +102,15 @@ std::string GPUServingGeometry::refusal() const
     if (!most_steps || !vocabulary || !pages.frame_bytes || pages.sections.empty()) return "the window, the vocabulary and the pages of a session cannot be empty";
     return {};
 }
+PagedModelState GPUServingGeometry::declaredModelState() const
+{
+    alignas(256) static std::uint8_t nowhere[256];
+    static const rules::PageEntry table{};
+    PagedModelState state{.table = &table, .frame_bytes = pages.frame_bytes, .pages_per_request = pagesPerRequest(), .page_tokens = page_rows};
+    for (const auto &section : pages.sections) state.sections.push_back({nowhere, section.row_bytes, section.row_tokens});
+    state.regions.assign(state_spans, reinterpret_cast<float *>(nowhere));
+    return state;
+}
 GPUServingPages GPUServingGeometry::joinedPages() const
 {
     GPUServingPages joined;

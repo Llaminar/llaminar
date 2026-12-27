@@ -108,6 +108,8 @@ struct ModelCapabilities
     bool packed_cpu_kv = false;
     /** @brief The graph builds serving bodies over the page pool of one GPU. */
     bool paged_gpu_kv = false;
+    /** @brief The same for several GPUs that compute every layer together. */
+    bool paged_gpu_group = false;
     /** @brief Its predictor has serving bodies over the same pages. */
     bool paged_gpu_predictor = false;
     /** @brief Owner of per-layer attention state (KV cache or model banks). */
@@ -205,6 +207,7 @@ constexpr ModelCapabilities modelCapabilitiesOf(std::string_view architecture) n
         caps.attention_state = AttentionStateOwner::ModelBanks;
         caps.chat_template = ModelChatTemplateSource::DeepSeekV4Native;
         caps.memory_geometry = ModelMemoryGeometry::DeepSeekV4;
+        caps.paged_gpu_group = true; // Its shards are the unit of the decode dataflow.
         // The resident ROCm layer programs own complete, undivided layers.
         // Shards, expert tiers and hosted experts have no ROCm program.
         caps.compute = {.cpu = true, .cuda = true, .rocm = true};

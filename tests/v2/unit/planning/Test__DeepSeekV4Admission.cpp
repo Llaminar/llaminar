@@ -330,6 +330,19 @@ TEST(DeepSeekV4Admission, ServingSessionOnTwoCardsHasOneSize)
     EXPECT_FALSE(old.gpuServing());
     EXPECT_LT(rowOf(plan, devices[0]).bytes(Owner::ActivationArena), rowOf(old, devices[0]).bytes(Owner::ActivationArena));
 
+    // Owners planned later, such as experts, need room: first learn how much, then give the session no more.
+    auto limited = cardsWith(64 * GiB, 64 * GiB, true);
+    for (auto &cfg : limited) cfg.gpu_serving_request->most_bytes = 0;
+    const auto probe = MemoryPlanner::plan(profile, limited).gpuServing();
+    EXPECT_EQ(probe->frames, probe->pagesPerRequest());
+    EXPECT_EQ(probe->checkpoints, 0u);
+    const auto takes = [](const GPUServingGeometry &g) { return g.frameBytes() + g.controlBytes() + g.checkpointBytes() + g.stagingBytes(); };
+    const std::size_t most = takes(*probe) + 100 * probe->pages.frame_bytes;
+    for (auto &cfg : limited) cfg.gpu_serving_request->most_bytes = most;
+    const auto bounded = MemoryPlanner::plan(profile, limited).gpuServing();
+    EXPECT_GT(bounded->frames, probe->frames);
+    EXPECT_LE(takes(*bounded), most);
+
     // Rows of more requests in one body: the arena grows by exactly what the graph will register.
     const auto rowsFor = [&](DeviceId device, int rows) {
         return deepseek4::DeepSeekV4ServingRows::declare(*profile.deepseek_v4, {.device = device, .rows = rows, .context = static_cast<int>(session->context), .cards = 2,

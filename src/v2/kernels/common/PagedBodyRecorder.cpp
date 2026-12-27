@@ -57,6 +57,7 @@ public:
         if (piece) b_.piece = &piece_; else b_.decode = &decode_;
         b_.seats = &seat_;
     }
+    DeclaredPagedBody(PagedModelState model, int rows, bool piece) : DeclaredPagedBody(std::vector<paged_attention::Layer>{}, rows, piece, 1, true, false) { b_.model = std::move(model); }
     const PagedBodyBinding &binding() const noexcept override { return b_; }
     std::string append(int, const float *, const float *, void *) override { return "a declared body cannot be recorded"; }
     std::string attend(int, const float *, float *, void *) override { return "a declared body cannot be recorded"; }
@@ -75,5 +76,10 @@ std::unique_ptr<IPagedBodyRecorder> declarePagedBody(std::vector<paged_attention
 {
     if (layers.empty() || rows <= 0) throw std::invalid_argument("a declared body needs attention layers and rows");
     return std::make_unique<DeclaredPagedBody>(std::move(layers), rows, piece, width, attends, predictor);
+}
+std::unique_ptr<IPagedBodyRecorder> declarePagedBody(PagedModelState model, int rows, bool piece)
+{
+    if (model.sections.empty() || model.regions.empty() || rows <= 0) throw std::invalid_argument("a declared body needs the state of its model and rows");
+    return std::make_unique<DeclaredPagedBody>(std::move(model), rows, piece);
 }
 } // namespace llaminar2

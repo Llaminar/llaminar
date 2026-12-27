@@ -14,6 +14,7 @@
 
 #if defined(HAVE_CUDA)
 #include "execution/serving/CUDAServingWindowDevice.h"
+#include "execution/serving/CUDAServingWindowGroup.h"
 #endif
 
 namespace llaminar2
@@ -189,28 +190,70 @@ std::optional<ServingBody> DeviceGraphOrchestrator::captureServingBody(const Ser
     return ServingBody{body->capture, at(output.logits), hidden ? at(hidden) : nullptr};
 }
 
+GPUServingCodecParameters DeviceGraphOrchestrator::servingCodecParameters() const
+{
+    const auto &config = graph_builder_->config();
+    return {.rope_theta = config.rope_theta, .rotary_width = static_cast<int>(static_cast<float>(config.head_dim) * config.partial_rotary_factor), .turboquant = config.turboquant_ctx};
+}
+
+bool DeviceGraphOrchestrator::servesInGPUGroup() const noexcept { return gpu_serving_ && gpu_serving_->cards > 1; }
+
+#if defined(HAVE_CUDA)
+void DeviceGraphOrchestrator::reportGPUServingWindow(const CUDAServingWindowDevice &window, double seconds) const
+{
+    LOG_INFO("[Serving] " << state_.device_id.toString() << " serves " << gpu_serving_->seats << " requests at once from " << gpu_serving_->frames << " pages of "
+        << gpu_serving_->page_rows << " tokens (" << (gpu_serving_->frameBytes() >> 20) << " MiB); one step has at most " << window.kernels() << " kernels, captured in "
+        << seconds << " s");
+    std::size_t planned = 0;
+    for (const auto &row : physical_memory_authority_->admission()->plan().resources())
+        if (row.resource().device == state_.device_id) planned += row.bytes(PhysicalMemoryOwner::NativeGraphExecutable);
+    // The driver decides what a graph takes; the plan can only estimate it. More than planned is memory that somebody else counts on.
+    const auto message = "[Serving] The graphs of the window take " + std::to_string(window.graphBytes() >> 20) + " MiB of GPU memory; the plan has " +
+        std::to_string(planned >> 20) + " MiB for them";
+    if (window.graphBytes() > planned) LOG_WARN(message); else LOG_INFO(message);
+}
+#endif
+
+std::unique_ptr<IServingWindowDevice> DeviceGraphOrchestrator::openGPUServingGroup(std::span<DeviceGraphOrchestrator *const> runners, ILocalTPContext &exchange)
+{
+#if defined(HAVE_CUDA)
+    const auto started = std::chrono::steady_clock::now();
+    std::vector<CUDAServingWindowGroup::Card> cards;
+    for (auto *runner : runners)
+    {
+        if (!runner || !runner->servesInGPUGroup() || runner->gpu_serving_ != runners.front()->gpu_serving_ || !runner->state_.device_id.is_cuda())
+            throw std::invalid_argument("the cards of a serving session were not set up for the same one");
+        auto &card = cards.emplace_back();
+        card.context = &GPUDeviceContextPool::instance().getNvidiaContext(runner->state_.device_id.cuda_ordinal());
+        card.authority = runner->physical_memory_authority_;
+        card.source = runner;
+        card.recurrent = runner->gpu_serving_region_bank_.get();
+        if (!exchange.exportPeerPushBinding(static_cast<int>(cards.size()) - 1, card.exchange))
+            throw std::runtime_error("the cards have no direct access to each other");
+    }
+    auto group = std::make_unique<CUDAServingWindowGroup>(*runners.front()->gpu_serving_, std::move(cards), runners.front()->servingCodecParameters(),
+        CUDAServingWindowGroup::Limits{.abort = [&exchange] { return exchange.signalNativeCompletionAbort(); }});
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    for (std::size_t i = 0; i < runners.size(); ++i) runners[i]->reportGPUServingWindow(group->card(i), seconds);
+    return group;
+#else
+    (void)runners; (void)exchange;
+    throw std::runtime_error("this build has no serving window for several GPUs");
+#endif
+}
+
 bool DeviceGraphOrchestrator::openGPUServingWindow()
 {
 #if defined(HAVE_CUDA)
     if (!state_.device_id.is_cuda()) return false;
+    if (servesInGPUGroup()) return gpu_serving_region_bank_ != nullptr;
     const auto started = std::chrono::steady_clock::now();
-    const auto &config = graph_builder_->config();
     try
     {
         auto window = std::make_unique<CUDAServingWindowDevice>(*gpu_serving_, GPUDeviceContextPool::instance().getNvidiaContext(state_.device_id.cuda_ordinal()),
-            physical_memory_authority_, GPUServingCodecParameters{.rope_theta = config.rope_theta,
-                .rotary_width = static_cast<int>(static_cast<float>(config.head_dim) * config.partial_rotary_factor), .turboquant = config.turboquant_ctx},
+            physical_memory_authority_, servingCodecParameters(),
             *this, gpu_serving_recurrent_bank_.get());
-        LOG_INFO("[Serving] " << state_.device_id.toString() << " serves " << gpu_serving_->seats << " requests at once from " << gpu_serving_->frames << " pages of "
-            << gpu_serving_->page_rows << " tokens (" << (gpu_serving_->frameBytes() >> 20) << " MiB); one step has at most " << window->kernels() << " kernels, captured in "
-            << std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count() << " s");
-        std::size_t planned = 0;
-        for (const auto &row : physical_memory_authority_->admission()->plan().resources())
-            if (row.resource().device == state_.device_id) planned += row.bytes(PhysicalMemoryOwner::NativeGraphExecutable);
-        // The driver decides what a graph takes; the plan can only estimate it. More than planned is memory that somebody else counts on.
-        const auto message = "[Serving] The graphs of the window take " + std::to_string(window->graphBytes() >> 20) + " MiB of GPU memory; the plan has " +
-            std::to_string(planned >> 20) + " MiB for them";
-        if (window->graphBytes() > planned) LOG_WARN(message); else LOG_INFO(message);
+        reportGPUServingWindow(*window, std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
         gpu_serving_window_ = std::move(window);
         return true;
     }

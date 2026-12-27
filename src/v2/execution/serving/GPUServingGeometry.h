@@ -5,6 +5,7 @@
 #pragma once
 
 #include "execution/serving/GPUServingPages.h"
+#include "kernels/common/PagedBodyRecorder.h"
 #include "kernels/common/ServingStepRules.h"
 
 #include <cstddef>
@@ -47,6 +48,8 @@ struct GPUServingGeometry
     [[nodiscard]] std::size_t frameBytes() const;
     /** @return The sections of one page on all cards, those of a card behind those of the card before it. A tier below the GPUs sees pages like this. */
     GPUServingPages joinedPages() const;
+    /** @return The state of a model without attention layers in @c pages, with placeholders for addresses: enough to declare a graph, not to capture it. */
+    PagedModelState declaredModelState() const;
     [[nodiscard]] std::size_t controlBytes() const;
     [[nodiscard]] std::size_t checkpointBytes() const { return (checkpoints * state_bytes + kArrayAlignment - 1) / kArrayAlignment * kArrayAlignment; }
     /**

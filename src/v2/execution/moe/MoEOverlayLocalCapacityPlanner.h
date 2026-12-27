@@ -193,6 +193,8 @@ namespace llaminar2
         /// Declares one continuation member's drafter; the second argument counts the members. Required when the
         /// rank plan speculates, so that expert capacity is resolved after the drafter's memory.
         std::function<void(DevicePlanConfig &, int)> declare_speculation;
+        /// Asks for a serving session on one continuation member, after its arithmetic is known. The same arguments. Absent: no session.
+        std::function<void(DevicePlanConfig &, int)> declare_serving;
     };
 
     /** @brief Rank-local fixed BOM plus the exact graph-row shape it priced. */

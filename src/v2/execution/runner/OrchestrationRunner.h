@@ -2430,6 +2430,17 @@ namespace llaminar2
         std::unique_ptr<PooledServingSlotOwner> pooled_slots_;
         /** @brief Detach pooled MTP from the runner and retire the seat owner, state and instances in order. */
         void releasePooledServing() noexcept;
+        /** @return The directory of this model and page geometry below @p parent. Empty, with a reason, if the model files cannot be identified. */
+        std::string pagedStoreDirectory(const std::string &parent, ActivationPrecision codec, int layers, int page_tokens, bool mtp, int first_layer, std::string &error);
+        /** @brief What lies below the pages of a GPU session of @p cards cards. @return False with a reason if the prefix cache asks for something that it cannot do. */
+        bool resolveGPULowerTier(const PrefixCacheRuntimeConfig &prefix, int layers, int page_tokens, bool mtp, int cards, std::optional<PagedKVTierLimits> &tier, std::string &error);
+        /** @brief Keep the admitted session of a plan, and count what its pages hold. */
+        void publishGPUServing(const MemoryPlan &plan);
+        /**
+         * @brief Ask for a session on one card of a model that several cards compute together.
+         * @param most_bytes See GPUServingRequest::most_bytes.
+         */
+        void requestGPUServingGroup(DevicePlanConfig &card, int cards, std::optional<std::size_t> most_bytes, const std::optional<PagedKVTierLimits> &lower_tier);
         /** @brief Open the RAM and disk tier of a GPU serving session, if one was planned. @param arithmetic IServingWindowDevice::arithmeticIdentity(). */
         bool openGPULowerTier(std::uint64_t arithmetic, std::function<void()> wakeup, std::string &error);
         std::shared_ptr<IServingTraceRecorder> serving_trace_recorder_;

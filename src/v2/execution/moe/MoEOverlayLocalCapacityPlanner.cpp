@@ -1328,6 +1328,10 @@ namespace llaminar2
                 for (auto &cfg : configs)
                     if (owner(cfg)) input.declare_speculation(cfg, static_cast<int>(members));
             }
+            if (input.declare_serving)
+                for (auto &cfg : configs)
+                    if (cfg.device.is_cuda() && cfg.execution_role == DeviceExecutionMemoryRole::ContinuationGraph)
+                        input.declare_serving(cfg, static_cast<int>(rank_plan.local_tp_devices.size()));
             return {.device_inputs = std::move(configs), .resource_devices = std::move(resource_devices),
                 .endpoint_devices = std::move(endpoint_devices), .activation_channel_plan = std::move(activation_channel_plan),
                 .cpu_joint=std::move(cpu_joint)};

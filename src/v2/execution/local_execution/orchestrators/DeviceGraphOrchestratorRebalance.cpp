@@ -5,6 +5,9 @@
 #include "DeviceGraphOrchestratorInternal.h"
 #include "execution/serving/GPUServingGeometry.h"
 #include "execution/serving/GPUServingRecurrentStateBank.h"
+#include "execution/serving/GPUServingSeatStates.h"
+#include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
+#include "models/deepseek4/DeepSeekV4BufferLayout.h"
 #include "models/deepseek4/DeepSeekV4MappedWidths.h"
 #include "models/CoreAttentionActivationLayout.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
@@ -2640,6 +2643,16 @@ namespace llaminar2
             // Every position keeps its token embedding until a request brings image rows.
             if (const auto bank = graph_builder_->promptEmbeddingBank())
                 std::memset(bank->map->raw_mutable_data(), 0, bank->map->size_bytes());
+        }
+        else if (gpu_serving_ && gpu_serving_->pages.layers.empty())
+        {
+            const auto state = config.deepseek_v4 ? std::optional(DeepSeekV4MemoryGeometry::fromConfig(*config.deepseek_v4)
+                .withIndexerStorage(deepseek4::indexerStorage(config.deepseek_v4_routed_prefill_arithmetic)).servingState()) : std::nullopt;
+            if (!state || !device.is_cuda() || batch_size != 1 || pp_stage_config_ || config.prefix_cache.enabled || !physical_memory_authority_ || gpu_serving_->most_drafts ||
+                gpu_serving_->state_spans != state->regions.size() || gpu_serving_->pages.sections.size() != state->sections.size() || gpu_serving_->context != static_cast<std::uint32_t>(max_seq_len))
+                throw std::invalid_argument("The graph of a serving session on GPUs keeps another state than its admitted geometry");
+            gpu_serving_region_bank_ = std::make_unique<GPUServingRegionBank>(state->regions, static_cast<int>(gpu_serving_->seats), device,
+                explicitGPUStreamForOperation("serving_state"), physical_memory_authority_);
         }
         else if (gpu_serving_)
         {

@@ -1340,7 +1340,7 @@ namespace llaminar2
 
     std::string DeviceGraphOrchestrator::servingRowsUnsupportedReason() const
     {
-        if (packed_cpu_serving_kv_ || gpu_serving_window_) return {};
+        if (packed_cpu_serving_kv_ || gpu_serving_window_ || servesInGPUGroup()) return {};
         if (!state_.device_id.is_cpu())
             return "continuous batching on " + state_.device_id.toString() +
                    " requires GPU retained serving execution, which is not implemented yet";
@@ -3676,7 +3676,7 @@ namespace llaminar2
         const auto declared_body = [&](int rows, bool piece, int width = 1) {
             auto layers = gpu_serving_->pages.layers;
             if (gpu_serving_->most_drafts) layers.pop_back(); // The predictor has the last one.
-            declared_bodies.push_back(declarePagedBody(std::move(layers), rows, piece, width));
+            declared_bodies.push_back(layers.empty() ? declarePagedBody(gpu_serving_->declaredModelState(), rows, piece) : declarePagedBody(std::move(layers), rows, piece, width));
             std::string error;
             ModelBuffers buffers = state_.toModelBuffers();
             const int most_rows = static_cast<int>(gpu_serving_->mostRows());

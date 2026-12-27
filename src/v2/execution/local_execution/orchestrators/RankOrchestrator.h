@@ -303,6 +303,8 @@ namespace llaminar2
             deepseek4::CountedRoutedArithmetic deepseek_v4_routed_prefill_arithmetic = deepseek4::kDefaultCountedRoutedArithmetic;
             /// DeepSeek-V4 speculation: one admitted declaration per device, or empty.
             std::vector<std::shared_ptr<const deepseek4::DeepSeekV4DSparkCUDAColdRequirements>> dspark_cuda;
+            /// A serving session over all devices, or null.
+            std::shared_ptr<const struct GPUServingGeometry> gpu_serving;
 
             /// Preserve the selected attention implementation across TP composition.
             FusedAttentionBackend fused_attention_backend = FusedAttentionBackend::JIT;
@@ -640,6 +642,9 @@ namespace llaminar2
         /** @copydoc IInferenceRunner::servingGraphPreparationKind */
         ServingGraphPreparationKind
         servingGraphPreparationKind() const noexcept override;
+        /** @copydoc IInferenceRunner::gpuServingWindow */
+        class IServingWindowDevice *gpuServingWindow() override;
+        std::string servingRowsUnsupportedReason() const override;
         /** @copydoc IInferenceRunner::materializeServingGraphFamilyWithoutLaunch */
         bool materializeServingGraphFamilyWithoutLaunch(
             const ServingGraphFamilyMaterializationPlan &plan) override;
@@ -2334,6 +2339,8 @@ namespace llaminar2
          * is the mandatory NCCL/RCCL graph-reference release order.
          */
         std::vector<std::unique_ptr<IInferenceRunner>> device_runners_;
+        /** The window of a serving session over all devices. It holds captures of device_runners_, so it goes before them. */
+        std::unique_ptr<class IServingWindowDevice> gpu_serving_group_;
         /** Original same-rank expert parent family; never inserted into the TP cohort. */
         std::shared_ptr<MoEOverlayParticipantGraphRunner> rank_local_expert_endpoints_;
 

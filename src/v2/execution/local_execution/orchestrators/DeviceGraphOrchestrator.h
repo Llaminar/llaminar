@@ -760,6 +760,7 @@ namespace llaminar2
         /** Admitted geometry of a serving session on a GPU; then this runner has neither a ring nor recurrent state of its own. */
         std::shared_ptr<const struct GPUServingGeometry> gpu_serving_;
         std::unique_ptr<class GPUServingRecurrentStateBank> gpu_serving_recurrent_bank_;
+        std::unique_ptr<class GPUServingRegionBank> gpu_serving_region_bank_; ///< Instead of it, for a model that keeps its attention state itself.
         std::shared_ptr<TensorBase> serving_logits_; ///< Rows x vocabulary, for bodies of several rows.
         std::vector<std::shared_ptr<IPagedBodyRecorder>> declared_serving_bodies_; ///< Named by the declared graphs of the predictor.
         std::unique_ptr<class IServingWindowDevice> gpu_serving_window_; ///< Holds captures of this runner, see its reset in the destructor.
@@ -773,8 +774,11 @@ namespace llaminar2
         bool declareServingPredictorBodies(std::vector<std::unique_ptr<ComputeGraph>> &owned);
         /** @return MTP owners of the ring route, or nothing in a session on the page pool: its window drafts and verifies itself. */
         MTPRuntimeConfig ringMTPConfig() const;
-        /** @brief Capture all bodies and build the window. */
+        /** @brief Capture all bodies and build the window. One card of several only gets ready: RankOrchestrator opens their windows together. */
         bool openGPUServingWindow();
+        struct GPUServingCodecParameters servingCodecParameters() const;
+        /** @brief Log what a new window takes. */
+        void reportGPUServingWindow(const class CUDAServingWindowDevice &window, double seconds) const;
         /**
          * Request-owned recurrent state of a hybrid model on the packed route.
          * Present exactly when the packed pool serves a model with GDN layers;
@@ -4489,6 +4493,14 @@ namespace llaminar2
         float *pairRows(int rows) override;
         /** @return The captured window of a serving session, or null. Its seats are the requests that run together. */
         class IServingWindowDevice *gpuServingWindow() override;
+        /**
+         * @brief Build the window of a session over the cards of @p runners, which compute every layer together.
+         * @param exchange Of these cards, in the order of @p runners. It outlives the window.
+         * @throws std::exception with the reason if a card cannot take part.
+         */
+        static std::unique_ptr<class IServingWindowDevice> openGPUServingGroup(std::span<DeviceGraphOrchestrator *const> runners, ILocalTPContext &exchange);
+        /** @return Whether this runner is a card of a session over several cards. */
+        bool servesInGPUGroup() const noexcept;
 
         /** @brief Why this runner has no serving seats, or empty: they exist only with the paged CPU pool. */
         std::string servingRowsUnsupportedReason() const override;

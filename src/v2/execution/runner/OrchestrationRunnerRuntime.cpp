@@ -4,6 +4,11 @@
  */
 
 #include "OrchestrationRunnerInternal.h"
+#include "execution/config/GPUServingSelection.h"
+#include "execution/config/PackedCPUServingSelection.h"
+#include "execution/serving/ModelServingState.h"
+#include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
+#include "utils/Sha256.h"
 #include "execution/serving/SingleRequestSession.h"
 #include "execution/serving/GPUServingGeometry.h"
 #include "execution/serving/GPUServingPooledTier.h"
@@ -12,6 +17,8 @@
 #include "models/deepseek4/DeepSeekV4SpeculativePlan.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
+#include <bit>
+#include <filesystem>
 #include <chrono>
 #include <numeric>
 #include <random>
@@ -2987,6 +2994,80 @@ namespace llaminar2
         pooled_instance_.reset();
         gpu_lower_tier_.reset();
         gpu_lower_instance_.reset();
+    }
+
+    std::string OrchestrationRunner::pagedStoreDirectory(const std::string &parent, ActivationPrecision codec, int layers, int page_tokens, bool mtp, int first_layer, std::string &error)
+    {
+        std::vector<std::filesystem::path> artifacts;
+        for (const auto &path : model_ctx_->artifactPaths()) artifacts.emplace_back(path);
+        const auto identity = sha256FileSetIdentityHex(artifacts, &error);
+        if (!identity)
+        {
+            error = "The disk tier of the KV pool cannot identify the loaded model artifact: " + error;
+            return {};
+        }
+        error.clear();
+        const auto &profile = planningModelMetadata().memoryProfile();
+        return (std::filesystem::path(parent) / packedCPUServingDiskSubdirectory(*identity, codec, layers, profile.n_kv_heads, profile.head_dim, page_tokens, mtp,
+            plan_.rank, mpi_ctx_ ? mpi_ctx_->world_size() : 1, first_layer)).string();
+    }
+
+    bool OrchestrationRunner::resolveGPULowerTier(const PrefixCacheRuntimeConfig &prefix, int layers, int page_tokens, bool mtp, int cards, std::optional<PagedKVTierLimits> &tier, std::string &error)
+    {
+        tier.reset();
+        if (!prefix.enabled || config_.benchmark_mode || prefix.storage_mode == PrefixCacheStorageMode::Device) return true;
+        if (prefix.storage_mode == PrefixCacheStorageMode::Disk)
+        {
+            error = "--prefix-cache-storage disk is not available for serving on a GPU yet: pages reach the disk through RAM; use tiered, ram or device";
+            return false;
+        }
+        if (error = packedCPUServingRamBudgetRefusal(prefix); !error.empty()) return false;
+        auto below = resolvePackedCPUServingLimits(prefix);
+        if (below.diskEnabled())
+        {
+            below.disk_dir = pagedStoreDirectory(below.disk_dir, resolveKVCacheStoragePrecision(plan_.runtime.kv_cache_precision, false), layers, page_tokens, mtp, 0, error);
+            if (!error.empty()) return false;
+            // Rows of a GPU have other bytes than those of a CPU, and a page of several cards has the rows of all of them.
+            below.disk_dir += cards > 1 ? ".cuda" + std::to_string(cards) : ".cuda";
+        }
+        tier = std::move(below);
+        return true;
+    }
+
+    void OrchestrationRunner::publishGPUServing(const MemoryPlan &plan)
+    {
+        admitted_gpu_serving_ = plan.gpuServing();
+        admitted_gpu_serving_lower_tier_ = plan.gpuServingLowerTier();
+        if (const auto &packed = admitted_packed_serving_kv_ ? admitted_packed_serving_kv_ : admitted_gpu_serving_lower_tier_; packed && plan_.runtime.prefix_cache.enabled)
+        {
+            // Retained prefixes share the pool with running requests, so the
+            // whole pool is the capacity they can reach.
+            const auto &pool = packed->pool_geometry;
+            pooled_ram_telemetry_ = std::make_shared<PrefixCacheTierTelemetry>(
+                pool.frames * pool.page.bytes() + packed->retained_state_bytes);
+            pooled_disk_telemetry_ = packed->disk
+                ? std::make_shared<PrefixCacheTierTelemetry>(packed->disk->quota_bytes) : nullptr;
+            pooled_prefix_telemetry_ = std::make_shared<PrefixCacheTelemetry>();
+            pooled_prefix_telemetry_->bind(pooled_ram_telemetry_, pooled_disk_telemetry_);
+        }
+    }
+
+    void OrchestrationRunner::requestGPUServingGroup(DevicePlanConfig &card, int cards, std::optional<std::size_t> most_bytes, const std::optional<PagedKVTierLimits> &lower_tier)
+    {
+        if (!deepseek4::requiresGroupedRoutedPrefillWorkspace(card.deepseek_v4_resolved_routed_prefill_arithmetic))
+        {
+            no_paged_pool_reason_ = "the serving bodies of this model need the weight encodings and the GPU generation of its decode dataflow";
+            return;
+        }
+        auto geometry = servingGeometry();
+        if (const auto state = planningModelMetadata().memoryProfile().servingState())
+            geometry.page_tokens = servingPageTokens(geometry.page_tokens, state->sections);
+        // A prompt chunk is one graph launch, and the graphs have that many rows.
+        geometry.chunk_tokens = static_cast<int>(std::bit_floor(static_cast<unsigned>(std::min(geometry.chunk_tokens, card.activation_seq_len))));
+        if (std::string error; !geometry.aligned(&error)) throw std::invalid_argument("Serving on " + std::to_string(cards) + " GPUs is refused: " + error);
+        card.gpu_serving_request = GPUServingRequest{.seats = std::max(1, config_.batch_size), .geometry = geometry, .window_steps = kGPUServingWindowSteps,
+            .drafts = 0, .lower_tier = lower_tier, .records_logits = records_serving_logits_, .most_bytes = most_bytes};
+        card.batch_size = 1;
     }
 
     bool OrchestrationRunner::openGPULowerTier(std::uint64_t arithmetic, std::function<void()> wakeup, std::string &error)

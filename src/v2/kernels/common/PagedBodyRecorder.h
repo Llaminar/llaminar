@@ -79,6 +79,8 @@ private:
 
 /** @return A recorder for a graph that only declares its memory. It has the geometry of a body and records nothing. */
 [[nodiscard]] std::unique_ptr<IPagedBodyRecorder> declarePagedBody(std::vector<paged_attention::Layer> layers, int rows, bool piece, int width = 1, bool attends = true, bool predictor = false);
+/** @brief The same for a model that keeps its attention state itself. @param model Its sections and regions; the addresses need not be memory. */
+[[nodiscard]] std::unique_ptr<IPagedBodyRecorder> declarePagedBody(PagedModelState model, int rows, bool piece);
 
 #if defined(HAVE_CUDA)
 /** @throws std::invalid_argument for a binding that the CUDA page kernels cannot run. */

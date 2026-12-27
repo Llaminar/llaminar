@@ -2929,11 +2929,11 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                 "Graph snapshot capture requires a complete pre-initialization device-memory capacity declaration");
         }
 
-        // MoE pipeline and ExpertOverlay runs always keep the ring prefix
-        // cache; the packed pool (dense single-participant CPU) is selected
-        // below for the remaining local path.
-        if (moe_pipeline_topology_ ||
-            (config_.moe_routed_expert_plan && config_.moe_routed_expert_plan->usesExpertOverlayAuthority()))
+        // MoE pipeline and ExpertOverlay runs keep the ring prefix cache,
+        // unless their GPUs opened a serving session. The packed pool (dense
+        // single-participant CPU) is selected below for the remaining path.
+        if (!admitted_gpu_serving_ && (moe_pipeline_topology_ ||
+            (config_.moe_routed_expert_plan && config_.moe_routed_expert_plan->usesExpertOverlayAuthority())))
         {
             const std::string refusal = ringPrefixCacheStorageRefusal(plan_.runtime.prefix_cache);
             if (!refusal.empty())
@@ -3195,20 +3195,7 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
             // KV geometry: servers sharing the prefix directory never
             // share (or retire) each other's extents.
             const auto store_directory = [&](const std::string &parent, ActivationPrecision codec, int layers, std::string &identity_error) {
-                std::vector<std::filesystem::path> artifacts;
-                for (const auto &path : model_ctx_->artifactPaths())
-                    artifacts.emplace_back(path);
-                const auto identity = sha256FileSetIdentityHex(artifacts, &identity_error);
-                if (!identity)
-                {
-                    identity_error = "The disk tier of the KV pool cannot identify the loaded model artifact: " + identity_error;
-                    return std::string{};
-                }
-                identity_error.clear();
-                return (std::filesystem::path(parent) /
-                    packedCPUServingDiskSubdirectory(*identity, codec, layers, profile.n_kv_heads,
-                        profile.head_dim, serving_geometry.page_tokens,
-                        device_configs.front().mtp_enabled, plan_.rank, ranks, stages ? plan_.first_layer : 0)).string();
+                return pagedStoreDirectory(parent, codec, layers, serving_geometry.page_tokens, device_configs.front().mtp_enabled, stages ? plan_.first_layer : 0, identity_error);
             };
             if (std::string geometry_error;
                 selection.packed() && !serving_geometry.aligned(&geometry_error))
@@ -3241,32 +3228,19 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                 auto &participant = device_configs.front();
                 const bool whole = ranks == 1 && !plan_.usesGlobalTP() && !plan_.usesLocalTP() && !plan_.usesLocalPP() && !stages &&
                     !config_.moe_routed_expert_plan && !retained_prepared_weight_plan_validated_;
-                no_paged_pool_reason_ = gpuServingRefusal({.serving = config_.servesRequests(), .single_cuda = whole,
-                    .mtp = retainsMTPGraphCapacity(plan_.runtime.mtp), .architecture = profile.architecture});
+                std::optional<PagedKVTierLimits> lower_tier;
+                no_paged_pool_reason_ = gpuServingRefusal({.serving = config_.servesRequests(), .cuda_cards = whole ? 1 : 0,
+                    .mtp = retainsMTPGraphCapacity(plan_.runtime.mtp), .drafter = static_cast<bool>(plan_.speculation), .architecture = profile.architecture});
                 if (no_paged_pool_reason_.empty())
                 {
                     if (std::string geometry_error; !serving_geometry.aligned(&geometry_error))
                         return setError("Serving on the GPU is refused: " + geometry_error);
+                    if (std::string refusal; !resolveGPULowerTier(prefix, attention_layers, serving_geometry.page_tokens, participant.mtp_enabled, 1, lower_tier, refusal)) return setError(refusal);
                     participant.gpu_serving_request = GPUServingRequest{std::max(1, plan_.runtime.batch_size), serving_geometry, kGPUServingWindowSteps,
-                        gpuServingDrafts(resolveMTPRetainedDraftCapacity(plan_.runtime.mtp)), {}, records_serving_logits_};
+                        gpuServingDrafts(resolveMTPRetainedDraftCapacity(plan_.runtime.mtp)), std::move(lower_tier), records_serving_logits_};
                     participant.batch_size = 1;
                     // As on the CPU: every measured prompt is computed.
                     if (config_.benchmark_mode) plan_.runtime.prefix_cache.enabled = participant.prefix_cache.enabled = false;
-                    if (prefix.enabled && prefix.storage_mode == PrefixCacheStorageMode::Disk)
-                        return setError("--prefix-cache-storage disk is not available for serving on a GPU yet: pages reach the disk through RAM; use tiered, ram or device");
-                    if (prefix.enabled && prefix.storage_mode != PrefixCacheStorageMode::Device)
-                    {
-                        if (const std::string refusal = packedCPUServingRamBudgetRefusal(prefix); !refusal.empty()) return setError(refusal);
-                        auto below = resolvePackedCPUServingLimits(prefix);
-                        if (below.diskEnabled())
-                        {
-                            std::string identity_error;
-                            below.disk_dir = store_directory(below.disk_dir, resolveKVCacheStoragePrecision(plan_.runtime.kv_cache_precision, false), attention_layers, identity_error);
-                            if (!identity_error.empty()) return setError(identity_error);
-                            below.disk_dir += ".cuda"; // Rows of a GPU have other bytes than those of a CPU.
-                        }
-                        participant.gpu_serving_request->lower_tier = std::move(below);
-                    }
                 }
                 else if (const std::string refusal = ringPrefixCacheStorageRefusal(prefix); !refusal.empty())
                     return setError(refusal);
@@ -3627,20 +3601,7 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
             return false;
         admitted_packed_serving_kv_ = plan.packedCPUServingKV();
         admitted_packed_serving_shifted_kv_ = plan.packedCPUServingShiftedKV();
-        admitted_gpu_serving_ = plan.gpuServing();
-        admitted_gpu_serving_lower_tier_ = plan.gpuServingLowerTier();
-        if (const auto &packed = admitted_packed_serving_kv_ ? admitted_packed_serving_kv_ : admitted_gpu_serving_lower_tier_; packed && plan_.runtime.prefix_cache.enabled)
-        {
-            // Retained prefixes share the pool with running requests, so the
-            // whole pool is the capacity they can reach.
-            const auto &pool = packed->pool_geometry;
-            pooled_ram_telemetry_ = std::make_shared<PrefixCacheTierTelemetry>(
-                pool.frames * pool.page.bytes() + packed->retained_state_bytes);
-            pooled_disk_telemetry_ = packed->disk
-                ? std::make_shared<PrefixCacheTierTelemetry>(packed->disk->quota_bytes) : nullptr;
-            pooled_prefix_telemetry_ = std::make_shared<PrefixCacheTelemetry>();
-            pooled_prefix_telemetry_->bind(pooled_ram_telemetry_, pooled_disk_telemetry_);
-        }
+        publishGPUServing(plan);
         if (admitted_packed_serving_shifted_kv_)
             LOG_INFO("Packed CPU MTP-shifted KV pool: " << (admitted_packed_serving_shifted_kv_->total_bytes >> 20)
                      << " MB (" << admitted_packed_serving_shifted_kv_->pool_geometry.frames << " pages)");
@@ -4125,6 +4086,13 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
         // Build config from execution plan via canonical factory
         auto mdo_config = RankOrchestrator::Config::fromPlan(plan_);
         mdo_config.dspark_cuda = dspark_cuda_requirements_;
+        mdo_config.gpu_serving = admitted_gpu_serving_;
+        if (mdo_config.gpu_serving)
+        {
+            // As on one device: the seats and the kept prompts belong to the session.
+            mdo_config.prefix_cache.enabled = false;
+            mdo_config.batch_size = 1;
+        }
         mdo_config.mtp_draft_diet = config_.mtp_draft_diet;
         if (retained_prepared_weight_plan_validated_)
         {

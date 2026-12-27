@@ -24,17 +24,22 @@ namespace llaminar2
 struct GPUServingFacts
 {
     bool serving = false;             ///< The command answers requests through a session.
-    bool single_cuda = false;         ///< One CUDA GPU computes the whole model, all experts included.
+    int cuda_cards = 0;               ///< CUDA cards that compute the whole model together, all experts included. Zero: another device layout.
     bool mtp = false;                 ///< The server keeps capacity for speculative decoding.
+    bool drafter = false;             ///< The drafts come from a model of their own.
+    bool images = false;              ///< Prompts can bring images.
     std::string_view architecture;
 };
 /** @return Why these facts keep the ring, or empty if the pool serves them. */
 inline std::string gpuServingRefusal(const GPUServingFacts &facts)
 {
     if (!facts.serving) return "the paged pool belongs to serving sessions; this command drives the runner directly";
-    if (!facts.single_cuda) return "the paged pool on a GPU needs one CUDA device that holds the whole model";
-    if (!modelCapabilitiesOf(facts.architecture).paged_gpu_kv)
-        return "the " + std::string(facts.architecture) + " graph has no serving bodies for a GPU yet";
+    if (facts.cuda_cards <= 0) return "the paged pool on a GPU needs CUDA devices that hold the whole model";
+    const auto &can = modelCapabilitiesOf(facts.architecture);
+    if (!(facts.cuda_cards == 1 ? can.paged_gpu_kv : can.paged_gpu_group))
+        return "the " + std::string(facts.architecture) + " graph has no serving bodies for " + (facts.cuda_cards == 1 ? "a single GPU yet" : "several GPUs yet");
+    if (facts.drafter) return "the drafter of the " + std::string(facts.architecture) + " model has no serving bodies on a GPU yet (--no-mtp leaves it out)";
+    if (facts.images && facts.cuda_cards > 1) return "image prompts have no serving bodies for several GPUs yet (--mmproj)";
     if (facts.mtp && !modelCapabilitiesOf(facts.architecture).paged_gpu_predictor)
         return "the predictor of the " + std::string(facts.architecture) + " graph has no serving bodies on a GPU yet (--mtp)";
     return {};
@@ -66,5 +71,10 @@ struct GPUServingRequest
     int drafts = 0;                   ///< Tokens that a request drafts at most in one step; zero without a predictor.
     std::optional<PagedKVTierLimits> lower_tier{}; ///< RAM, and maybe disk, below the GPU. Absent: pages exist on the GPU only.
     bool records_logits = false;      ///< Diagnostic: requests may ask for the logits behind their outputs.
+    /**
+     * Memory that the session may take on each card; more would be missing for owners that are planned after it. Zero: just what one full
+     * context takes, to learn how much the others leave. Absent: whatever the plan leaves.
+     */
+    std::optional<std::size_t> most_bytes{};
 };
 } // namespace llaminar2
