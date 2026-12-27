@@ -450,6 +450,7 @@ if(HAVE_CUDA)
         kernels/cuda/ops/CUDAPeerPushRowShardedKernels.cu # Row-sharded CUDA PeerPush RS/AG/LastRow for Sequence-Parallel HC
         kernels/cuda/ops/CUDAVocabDirectAllGatherKernels.cu # Track 25B direct row-major PeerPush vocabulary AllGather
         kernels/cuda/ops/CUDADistributedStochasticSamplerKernels.cu # Track 14A+11/14B Zero-AllGather distributed stochastic sampler & MTP reject
+        kernels/cuda/ops/CUDAFullVocabularySampler.cu # One draw from a complete vocabulary row, for requests without top-k
         kernels/cuda/ops/CUDASamplingKernels.cu        # Argmax + Top-K + Logit penalty kernels for GPU-side sampling
         kernels/cuda/ops/CUDASamplingSpeculativeKernels.cu # Speculative verify + processed-logit sampling kernels
         kernels/cuda/ops/CUDASamplingGenerationControlKernels.cu # Device generation control, commit boundary, MTP penalties
@@ -489,7 +490,13 @@ if(HAVE_CUDA)
         kernels/cuda/deepseek4/CUDADeepSeekV4Kernels.cu # DeepSeek-V4 HC, compressor, indexer, sparse attention, routing
         kernels/cuda/deepseek4/CUDADeepSeekV4HeadIngress.cu # Last TP FFN publication through normalized head input
         kernels/cuda/deepseek4/CUDADSparkGreedyMarkov.cu # retained original W1/W2 proposal and confidence
+        kernels/cuda/deepseek4/CUDADeepSeekV4CountedLaunches.cu # One control launch for a chain of counted kernels
+        kernels/cuda/deepseek4/CUDADeepSeekV4DraftExit.cu # Streams, head mix and head norm of a split drafter in one launch
+        kernels/cuda/deepseek4/CUDADeepSeekV4DraftHead.cu # Eight-bit copy of the vocabulary head for drafts
+        kernels/cuda/deepseek4/CUDANextNStepEntry.cu # Token, normalized rows and joint projection of a NextN step in one launch
+        kernels/cuda/deepseek4/CUDANextNSplitProposal.cu # NextN vocabulary head shared by the cards of a split drafter
         kernels/cuda/deepseek4/CUDADeepSeekV4DSparkCompactVerifier.cu # exact retained DSpark p/q comparison leaf
+        kernels/cuda/deepseek4/CUDADeepSeekV4DSparkFullVerifier.cu # Proposals under a target law without top-k
         kernels/cuda/deepseek4/CUDADeepSeekV4VerifierUndo.cu # restore of what rejected verifier rows replaced
         kernels/cuda/deepseek4/CUDADeepSeekV4SpeculativeBankPublish.cu # tentative raw pack and accepted native bank publication
         kernels/cuda/deepseek4/CUDADeepSeekV4VisionTower.cu # DeepSeek-V4 device vision tower (BF16 tensor-core ViT + aligner)

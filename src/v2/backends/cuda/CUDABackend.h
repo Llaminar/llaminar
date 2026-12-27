@@ -422,6 +422,8 @@ namespace llaminar2
             const void *threshold_position_device = nullptr,
             int threshold_position_offset = 0,
             const uint64_t *threshold_seed_device = nullptr) override;
+        bool supportsFullVocabularySampling() const override { return true; }
+        bool enqueueSampleFullVocabularyF32Device(const FullVocabularySampleArgs &args, int device_id, void *stream) override;
         bool enqueueSampleProcessedLogitsF32Device(
             const void *logits_device,
             int vocab_size,

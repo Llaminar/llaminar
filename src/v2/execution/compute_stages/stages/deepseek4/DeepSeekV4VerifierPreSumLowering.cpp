@@ -22,6 +22,7 @@
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4VerifierUndo.h"
 #include "tensors/Tensors.h"
 
+#include <algorithm>
 #include <array>
 #include <stdexcept>
 #include <string>
@@ -48,14 +49,23 @@ namespace
             requireRegion(!decodeRows_ || (decodeRows_->replaced && decodeRows_->registry &&
                 decodeRows_->byteOffset + decodeRows_->bytes <= decodeRows_->replaced->size_bytes() &&
                 decodeRows_->bankOffset + decodeRows_->bankBytes <= decodeRows_->replaced->size_bytes() &&
-                decodeRows_->bankBytes >= sizeof(decode_flow::PreAttentionBank) + 256u), "decode rows need their admitted memory for replaced state and the dataflow bank");
+                decodeRows_->bankBytes >= decode_flow::kPreRowBytes + 256u), "decode rows need their admitted memory for replaced state and the dataflow bank");
             // Reads of values that an earlier member writes are internal to the grid.
             GraphArenaDependencyTracker external;
             (void)external.observeStage(contract_);
             for (const auto &bank : banks_) appendResidentAttentionStage(contract_, external, bank->bufferContract());
             appendResidentAttentionStage(contract_, external, output_->bufferContract());
             // Replaced state and the dataflow bank of decode rows live in the verifier's own root.
-            if (decodeRows_) contract_.addPreallocatedInOut(BufferId::DSPARK_VERIFY_DECODE_ROWS, "INT32");
+            if (decodeRows_)
+            {
+                requireRegion(decodeRows_->savedRoots.empty() == (decodeRows_->layer != 0u) && decodeRows_->tableOffset + decodeRows_->tableBytes <= decodeRows_->replaced->size_bytes() &&
+                    (decodeRows_->layer + 1u) * sizeof(VerifierUndoLayer) <= decodeRows_->tableBytes, "the first layer saves the replaced state of all layers");
+                contract_.addPreallocatedInOut(BufferId::DSPARK_VERIFY_DECODE_ROWS, "INT32");
+                // The save reads the committed state of every layer. The grid of this layer names its own part already.
+                for (const auto &[id, tensor] : decodeRows_->savedRoots)
+                    if (std::ranges::none_of(contract_.inouts, [&](const auto &known) { return known.id == id; }))
+                        contract_.addPreallocatedInOut(id, tensorTypeName(tensor->native_type()));
+            }
         }
 
         ComputeStageType type() const override { return ComputeStageType::DEEPSEEK_V4_SPARSE_ATTENTION; }
@@ -132,6 +142,8 @@ namespace
             if (rows_)
             {
                 execution.requirePreparedOutput(decodeRows_->replaced);
+                for (const auto &[id, tensor] : decodeRows_->savedRoots) execution.requirePreparedOutput(tensor);
+                if (save_) save_->record(execution.nativeStream());
                 rows_->record(execution.nativeStream(), generation_);
                 // The first grid of a row has completed the streams of the previous layer. DSpark observes them here.
                 if (tape_) cuda::recordVerifierRowsTape(tapeStreams_, tape_->retainedRows, tapeHC_, tapeHidden_, tape_->bank, tape_->layers,
@@ -141,7 +153,11 @@ namespace
             ingress_->publishOutputs(execution);
             for (const auto &bank : banks_) bank->publishOutputs(execution);
             for (auto *root : output_->fusedOutputRoots()) if (root) execution.publish(root);
-            if (rows_) execution.publish(decodeRows_->replaced);
+            if (rows_)
+            {
+                execution.publish(decodeRows_->replaced);
+                for (const auto &[id, tensor] : decodeRows_->savedRoots) execution.publish(tensor);
+            }
             return true;
         }
 
@@ -161,6 +177,7 @@ namespace
         {
             program_.reset();
             rows_.reset();
+            save_.reset();
             tape_.reset();
             planes_ = {};
             attentionSum_ = {};
@@ -216,13 +233,17 @@ namespace
             // One bank per row, because the rows of a launch run at the same time. The layers share them: their launches follow each other on
             // this stream. Cleared whole, like armDecodeFlowBank().
             const auto bankBytesOfRows = static_cast<std::size_t>(s.rows) * sizeof(decode_flow::PreAttentionBank);
-            requireRegion(decodeRows_->bankBytes >= bankBytesOfRows + 256u, "decode rows need one dataflow bank per row");
+            // The inputs begin behind the banks of the widest launch, because launches of different width share the banks.
+            const auto capacity = (decodeRows_->bankBytes - 256u) / decode_flow::kPreRowBytes;
+            requireRegion(capacity >= static_cast<std::size_t>(s.rows), "decode rows need one dataflow bank per row");
             replacedBase_ = decodeRows_->replaced->gpu_data_ptr();
             requireRegion(replacedBase_ != nullptr, "the memory of decode rows is not on the device");
             auto *const bankBytes = static_cast<std::byte *>(replacedBase_) + decodeRows_->bankOffset;
             auto *const flow = reinterpret_cast<decode_flow::PreAttentionBank *>(bankBytes + (256u - reinterpret_cast<std::uintptr_t>(bankBytes) % 256u) % 256u);
             auto *const backend = getBackendFor(device());
-            requireRegion(backend && backend->memset(flow, 0, bankBytesOfRows, device().ordinal, stream), "decode rows could not clear their dataflow banks");
+            auto *const inputs = reinterpret_cast<decode_flow::PreAttentionRowInputs *>(flow + capacity);
+            requireRegion(backend && backend->memset(flow, 0, bankBytesOfRows, device().ordinal, stream) &&
+                backend->memset(inputs, 0, static_cast<std::size_t>(s.rows) * sizeof(*inputs), device().ordinal, stream), "decode rows could not clear their dataflow banks");
             const auto heads = static_cast<std::size_t>(s.heads), dim = static_cast<std::size_t>(s.format.headDim);
             const auto access = s.ratio == 4 ? CompressedAccess::Selected : s.ratio ? CompressedAccess::All : CompressedAccess::None;
             std::vector<cuda::NativeAttentionProgram> rows;
@@ -266,9 +287,14 @@ namespace
                 last.raw = native.raw;
                 rows.push_back(cuda::NativeAttentionProgram::preparePreSum(device(), first, native, last, generation_, reserve, DecodeAttentionLayout::HopperFlow));
             }
-            rows_.emplace(cuda::NativeAttentionRowsProgram::prepare(device(), rows,
+            rows_.emplace(cuda::NativeAttentionRowsProgram::prepare(device(), rows, inputs,
                 std::span<std::byte>{static_cast<std::byte *>(replacedBase_) + decodeRows_->byteOffset, decodeRows_->bytes}, generation_, reserve));
             decodeRows_->registry->report(decodeRows_->layer, rows_->undo());
+            auto *const table = reinterpret_cast<VerifierUndoLayer *>(static_cast<std::byte *>(replacedBase_) + decodeRows_->tableOffset);
+            cuda::storeVerifierUndoLayer(rows_->undo(), table + decodeRows_->layer, stream);
+            if (!decodeRows_->savedRoots.empty())
+                save_.emplace(cuda::VerifierSaveProgram::prepare(device(), table, decodeRows_->tableBytes / sizeof(VerifierUndoLayer), all.queryFinish.positions,
+                    static_cast<unsigned>(s.rows)));
             if (auto tape = ingress_->priorTape(stream))
             {
                 requireRegion(all.priorFFN && all.priorFFN->write.output && tape->retainedRows == s.rows, "decode rows observe the completed streams of every row");
@@ -286,6 +312,7 @@ namespace
         std::optional<cuda::VerifierPreSumProgram> program_;
         const std::optional<VerifierDecodeRows> decodeRows_;
         std::optional<cuda::NativeAttentionRowsProgram> rows_;
+        std::optional<cuda::VerifierSaveProgram> save_; ///< First layer only.
         std::array<std::shared_ptr<const ProjectionFP8PreparedOwner>, 6> planes_{}; ///< Kept while a capture embeds their addresses.
         std::optional<cuda::DSparkHCTape> tape_;
         const float *tapeStreams_ = nullptr;

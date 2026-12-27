@@ -2252,6 +2252,9 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 {
                     // Same authority as the live owner's prefixPayloadCapacityLayout().
                     prefix_capacity_layout.model_state_layers = persistent_state.main_model_owned_layers;
+                    // Each block also stores the drafter's context; without it the plan counted more, smaller blocks than the tier allocates.
+                    if (cfg.dspark_cuda)
+                        prefix_capacity_layout.drafter_endpoint.emplace(cfg.dspark_cuda->weights().manifest().contextLayout(), max_seq);
                     prefix_capacity_layout = deepSeekV4PrefixCapacityLayout(prefix_capacity_layout,
                         deepSeekV4ArchiveGeometry(profile.deepseek_v4->withIndexerStorage(
                             deepseek4::indexerStorage(cfg.deepseek_v4_resolved_routed_prefill_arithmetic)), max_seq));
@@ -2920,8 +2923,8 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     : 0u)
             .add(
                 PhysicalMemoryOwner::NativeGraphExecutable,
-                checkedAdd(captured_graph_bytes, immutable_lookup_executable_bytes,
-                    "native lookup terminal close executable"))
+                checkedAdd(checkedAdd(captured_graph_bytes, immutable_lookup_executable_bytes, "native lookup terminal close executable"),
+                    cfg.dspark_cuda ? cfg.dspark_cuda->driverReserveBytes() : 0u, "DeepSeek-V4 speculation driver reserve"))
             .add(
                 PhysicalMemoryOwner::GraphSnapshotArena,
                 graph_snapshot_bytes)

@@ -370,6 +370,9 @@ ALLOWANCES: tuple[Allowance, ...] = (
         # model, command, activation, prefill or request-dispatch wait budget.
         ("src/v2/execution/local_execution/orchestrators/PipelineDeviceGeneration.cpp", "PipelineDeviceGeneration::finishForwardOnly", "backend_event", 1),
         ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestratorDiagnostics.cpp", "DeviceGraphOrchestrator::copyDeviceSpeculativeOutcomesToHostForDiagnostics", "worker_stream", 1),
+        # Opt-in hash probe of the model's auxiliary state (hash_model_auxiliary_state, set by tests only). It reads a finished
+        # request: the queued copies have to be complete before they are hashed. No serving path asks for it.
+        ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestratorPrefixCache.cpp", "DeviceGraphOrchestrator::prefixStateProbe", "worker_stream", 1),
         ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestratorSampling.cpp", "DeviceGraphOrchestrator::finishDeviceResidentGenerationImpl", "backend_event", 1),
         # Rank's private final aggregation re-observes the query-only reader's
         # exact published terminal event after ALL participant result bridges.

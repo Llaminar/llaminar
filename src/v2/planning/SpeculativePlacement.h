@@ -51,4 +51,21 @@ namespace llaminar2::deepseek4
             return SpeculativePlacement::Unsupported;
         return SpeculativePlacement::WholeDevice;
     }
+
+    /**
+     * @return Whether the only domain of the plan holds a fixed shard of every routed expert on each participant, so that no expert can move.
+     * @details The authored counterpart of hasStationaryTensorShardTopology(), which needs the owner rank that the topology compiler binds later.
+     */
+    [[nodiscard]] inline bool shardsEveryExpertOnce(const OrchestrationConfig &config) noexcept
+    {
+        const auto &plan = config.moe_routed_expert_plan;
+        if (!plan || plan->domains.size() != 1 || plan->routed_tiers.size() != 1) return false;
+        const auto &domain = plan->domains.front();
+        const auto fixed = [](RoutedExpertAssignmentPolicy policy) {
+            return resolveRoutedExpertAssignmentPolicy(policy) == RoutedExpertAssignmentPolicy::StaticOwner;
+        };
+        return domain.participants.size() > 1 && domain.routed_compute_policy == RoutedExpertComputePolicy::TensorSharded &&
+            (domain.routed_phase_policy == RoutedExpertPhasePolicy::Unspecified || domain.routed_phase_policy == RoutedExpertPhasePolicy::Uniform) &&
+            fixed(domain.routed_decode_assignment_policy) && fixed(domain.routed_prefill_assignment_policy);
+    }
 } // namespace llaminar2::deepseek4

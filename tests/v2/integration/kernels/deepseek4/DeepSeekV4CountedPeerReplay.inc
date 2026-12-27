@@ -126,6 +126,9 @@ TEST_F(DeepSeekV4CUDAKernels, CountedPeerCSAReplay)
  *
  * Every graph holds two different sums that share the bank, as the attention and FFN sums of a layer do. One card reads its first bank 20 ms
  * late: without the retirement check of the producer the peer's second partial would replace the first one unread.
+ *
+ * Before every launch each card broadcasts once, as the owner of a request's image rows does. The acknowledgement of a broadcast shares the
+ * progress line with the published bank address. The address is read back before a kernel stores through it.
  */
 TEST_F(DeepSeekV4CUDAKernels, InlineBankSumReplay)
 {
@@ -145,6 +148,8 @@ TEST_F(DeepSeekV4CUDAKernels, InlineBankSumReplay)
     constexpr int cap = 512, columns = 512, reduction = 320;
     constexpr std::size_t cells = std::size_t(cap) * columns;
     std::array<std::array<std::vector<std::vector<std::uint16_t>>, 2>, degree> partial; // [card][sum][row count]
+    std::array<std::uintptr_t, degree> published{}; // Receive bank of each card, and whether its peer still reads that address.
+    std::array<int, degree> intact{};
     std::barrier ready(degree);
     const auto worker = [&](int p) {
         CUDA_OK(cudaSetDevice(p));
@@ -175,6 +180,8 @@ TEST_F(DeepSeekV4CUDAKernels, InlineBankSumReplay)
                 alternate(cells), first(cells);
             DeviceBuffer<float> bank(cells); // FP32 capacity: the packed sum fills the leading half.
             DeviceBuffer<int> live(1);
+            // Several blocks and passes of the streaming broadcast; the short form is a single packet block.
+            DeviceBuffer<float> rows(119u * 4096u);
             put(planes, values(planes.count));
             put(nextPlanes, values(planes.count));
             put(weights, values(weights.count));
@@ -224,6 +231,33 @@ TEST_F(DeepSeekV4CUDAKernels, InlineBankSumReplay)
                     put(alternate, std::vector<std::uint16_t>(cells, untouched));
                     put(live, std::vector<int>{counts[i]});
                     ready.arrive_and_wait();
+                    for (int root = 0; root < degree; ++root)
+                    {
+                        const std::size_t count = i % 2 ? 7u : rows.count;
+                        std::vector<float> sent(rows.count, float(p + 1));
+                        put(rows, sent);
+                        ASSERT_TRUE(tp->broadcastRawOnStream(rows.data, rows.data, count, CollectiveDataType::FLOAT32, root, p, stream, "image_rows"));
+                        CUDA_OK(cudaMemcpyAsync(sent.data(), rows.data, count * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                        CUDA_OK(cudaStreamSynchronize(stream));
+                        EXPECT_TRUE(std::all_of(sent.begin(), sent.begin() + std::ptrdiff_t(count), [&](float x) { return x == float(root + 1); }));
+                    }
+                    ready.arrive_and_wait(); // Both acknowledgements have arrived.
+                    {
+                        PeerPushEndpoint endpoint{};
+                        std::uint64_t address = 0;
+                        CUDA_OK(cudaMemcpyAsync(&endpoint, joined.sum.peer.endpoints + p, sizeof(endpoint), cudaMemcpyDeviceToHost, stream));
+                        CUDA_OK(cudaStreamSynchronize(stream));
+                        CUDA_OK(cudaMemcpyAsync(&address, endpoint.flags + PeerPushBank::line(joined.sum.peer.layout, 1 - p) + PeerPushBank::address_word,
+                            sizeof(address), cudaMemcpyDeviceToHost, stream));
+                        CUDA_OK(cudaStreamSynchronize(stream));
+                        published[p] = reinterpret_cast<std::uintptr_t>(receive[home]);
+                        ready.arrive_and_wait();
+                        const bool kept = address == published[1 - p];
+                        intact[p] = kept;
+                        ready.arrive_and_wait();
+                        ASSERT_TRUE(kept) << "a broadcast replaced the bank address of the peer by " << address;
+                        ASSERT_TRUE(intact[1 - p]) << "the peer lost the bank address of this card";
+                    }
                     if (int(i % 2) == p) std::this_thread::sleep_for(std::chrono::milliseconds(30));
                     ASSERT_TRUE(graph.launch());
                     CUDA_OK(cudaStreamSynchronize(stream));

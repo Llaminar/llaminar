@@ -342,6 +342,16 @@ TEST_P(CUDADeepSeekV4Speculation, TopOneLawMatchesSerial)
 TEST_P(CUDADeepSeekV4Speculation, SampledRequestReplays)
 { check({.method = GetParam(), .law = deepseek4::DSparkCUDACompactRequest{4, 0.95f, 0.8f}}, false); }
 
+/** @test Without top-k, a nucleus of one token must reproduce greedy decode, and the model's own default law repeats. */
+TEST_P(CUDADeepSeekV4Speculation, CompleteVocabularyWithOneTokenMatchesSerial)
+{ check({.method = GetParam(), .law = deepseek4::DSparkCUDACompactRequest{0, 1e-6f, 1.f}}, true); }
+TEST_P(CUDADeepSeekV4Speculation, CompleteVocabularyReplays)
+{ check({.method = GetParam(), .law = deepseek4::DSparkCUDACompactRequest{0, 1.f, 1.f}}, false); }
+
+/** @test The program that reads the token history must reproduce greedy decode while the request's penalties are neutral. */
+TEST_P(CUDADeepSeekV4Speculation, NeutralPenaltiesMatchSerial)
+{ check({.method = GetParam(), .law = deepseek4::DSparkCUDAGreedyRequest{.penalties = true}}, true); }
+
 /**
  * @test A Q8_0 drafter finds its workspace beside a target that has no Q8_0 matrix.
  * @details The one-row buffers of the joint NextN projection were once declared for decode only. The draft graph has another role, and the

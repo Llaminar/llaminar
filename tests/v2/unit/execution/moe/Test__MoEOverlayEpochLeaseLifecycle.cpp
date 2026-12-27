@@ -153,6 +153,23 @@ namespace llaminar2::test
     }
 
     /**
+     * @brief A captured generation parent begins at an empty ticket and never takes one that is in use.
+     *
+     * A fresh process that restored the whole prompt has run no forward. Its lease was refused, so ordinary decoding failed on two cards.
+     */
+    TEST(MoEOverlayEpochLeaseLifecycle, CompletePrefixHitBeginsTheInternalParentAtIdle)
+    {
+        using Action = MoEOverlayEpochInternalParentAction;
+        MoEOverlayEpochLeaseLifecycle fresh;
+        EXPECT_EQ(moeOverlayEpochInternalParentAction(fresh.load()), Action::BeginAtIdle);
+        EXPECT_EQ(moeOverlayEpochInternalParentAction(State::ExternalReader), Action::CloseExternalReader);
+        EXPECT_EQ(moeOverlayEpochInternalParentAction(State::ReleasePublished), Action::ConsumePublishedRelease);
+        for (const auto live : {State::ExternalSequence, State::HostedParent, State::CapturedMainForward, State::ExternalForward,
+                 State::HostedChildForward, State::CapturedHostedParent})
+            EXPECT_EQ(moeOverlayEpochInternalParentAction(live), Action::RejectLiveOwner);
+    }
+
+    /**
      * @brief Background observation never steals any live inference lease.
      *
      * This is exhaustive over the public state enum.  Most importantly, an

@@ -75,7 +75,7 @@ DeepSeekV4DSparkCUDAGeneration::DeepSeekV4DSparkCUDAGeneration(
 DeepSeekV4DSparkCUDAGeneration::~DeepSeekV4DSparkCUDAGeneration()
 {
     // Parents import every child definition; retire them first.
-    sampled_.reset();
+    other_.reset();
     greedy_.reset();
     if (ticketEvent_) backend_->destroyEvent(ticketEvent_, device_.ordinal);
 }
@@ -88,7 +88,7 @@ void DeepSeekV4DSparkCUDAGeneration::build(void *stream, const std::function<voi
     const bool nextn = sidecar_->manifest().method() == DrafterMethod::LearnedNextN;
     const DraftTensorParallel split{dynamic_cast<ILocalTPContext *>(graph_.config().tp_ctx), graph_.config().tp_device_idx};
     draft_ = nextn ? NextNCUDAGraph::buildProposals(sidecar_, *targetWeights_, arena_, cache_, blockRows_, split)
-                   : DSparkCUDADraftGraph::buildGreedy(sidecar_, *targetWeights_, arena_, cache_, split);
+                   : DSparkCUDADraftGraph::buildGreedy(sidecar_, *targetWeights_, arena_, cache_, std::max(1, width_ - 1), split);
     // Exact target family: one retained leaf per verifier width, sharing the original arena.
     // The original target already sealed its paired HC tape; the verifier borrows it.
     verifierBuilder_ = graph_.makeCUDAExactVerifier(arena_, verifier_);
@@ -175,6 +175,9 @@ void DeepSeekV4DSparkCUDAGeneration::prepare(DeviceGraphExecutor &executor, IDev
     responseDevice_ = response;
     stopsDevice_ = const_cast<std::int32_t *>(stops);
     seedDevice_ = static_cast<std::uint64_t *>(ordinary(B::SAMPLING_REQUEST_SEEDS));
+    require(arena_.getCols(B::MTP_GENERATED_TOKEN_COUNTS) == static_cast<std::size_t>(vocab), "token history does not cover the vocabulary");
+    history_ = {static_cast<std::int32_t *>(ordinary(B::MTP_GENERATED_TOKEN_COUNTS)),
+        static_cast<MTPGreedyPenaltyPolicy *>(ordinary(B::MTP_GREEDY_PENALTY_POLICY))};
     require(reinterpret_cast<std::uintptr_t>(selector) % alignof(std::uint64_t) == 0 &&
         reinterpret_cast<std::uintptr_t>(seedDevice_) % alignof(std::uint64_t) == 0, "price or seed root is misaligned");
     responseCapacity_ = responseCapacity;
@@ -263,7 +266,7 @@ void DeepSeekV4DSparkCUDAGeneration::prepare(DeviceGraphExecutor &executor, IDev
     const int outputs = width_;
     publishMember_ = &kernelMember("dspark response", [&] {
         runCUDADeepSeekV4DSparkFinalizeResponse(receipt, targetTokens, frontier,
-            {control, response, anchor, responseCapacity, vocab, boundary, outputs}, stream);
+            {control, response, anchor, responseCapacity, vocab, boundary, outputs}, stream, history_);
         if (host_) runCUDADeepSeekV4DSparkStopOnAbort(host_->abortWord(), control + kDeviceGenerationControlOk, stream);
     });
 
@@ -283,6 +286,7 @@ std::unique_ptr<DeepSeekV4DSparkCUDAGeneration::Program> DeepSeekV4DSparkCUDAGen
         return arena_.getDevicePtr(id, device_);
     };
     const auto *compact = std::get_if<DSparkCUDACompactRequest>(&law);
+    const auto penalties = std::visit([](const auto &request) { return request.penalties; }, law) ? history_ : DSparkPenaltyHistory{};
     const DSparkCUDAControlLayout layout(width_, kDSparkCUDADepthBandCapacity);
     const auto *frontier = cache_.deviceSequenceCachedTokenCountPtr();
     const ExplicitGPUStream stream(stream_);
@@ -307,8 +311,8 @@ std::unique_ptr<DeepSeekV4DSparkCUDAGeneration::Program> DeepSeekV4DSparkCUDAGen
         if (compact)
             recordDSparkCUDAArenaCompactTargetDecision(*backend_, device_, arena_,
                 {compact->topK, compact->topP, compact->temperature},
-                {seedDevice_, layout.comparisons(selectorDevice_)}, bound, stream);
-        else recordDSparkCUDAArenaGreedyTargetDecision(*backend_, device_, arena_, bound, stream);
+                {seedDevice_, layout.comparisons(selectorDevice_), penalties}, bound, stream);
+        else recordDSparkCUDAArenaGreedyTargetDecision(*backend_, device_, arena_, bound, stream, penalties);
     };
     if (ticketed_)
         for (int width = 1; width <= width_; ++width)
@@ -337,12 +341,22 @@ std::unique_ptr<DeepSeekV4DSparkCUDAGeneration::Program> DeepSeekV4DSparkCUDAGen
     bool recorded = false;
     try
     {
-        if (compact)
+        if (compact && !compact->topK)
+            recorded = backend_->enqueueSampleFullVocabularyF32Device({.logits = logits, .vocab = vocab_, .temperature = compact->temperature,
+                .topP = compact->topP, .seed = seedDevice_, .position = frontier, .penaltyCounts = penalties.counts, .penaltyPolicy = penalties.policy,
+                .token = anchorDevice_}, device_.ordinal, stream_);
+        else if (compact)
         {
             const auto view = dsparkCUDACompactTargetView(arena_, device_, logits);
-            recorded = backend_->enqueueBuildTopKTopPDistributionsF32Device(logits, 1, vocab_, vocab_, compact->topK,
-                           compact->topP, compact->temperature, device_.ordinal, stream_, view.ids, compact->topK, view.mass,
-                           view.partialValues, view.partialIds, view.partialCapacity) &&
+            const bool built = penalties.bound()
+                ? backend_->enqueueBuildTopKTopPDistributionsF32WithHistoryDevice(logits, 1, vocab_, vocab_, compact->topK,
+                      compact->topP, compact->temperature, device_.ordinal, stream_, view.ids, compact->topK, view.mass,
+                      view.partialValues, view.partialIds, view.partialCapacity,
+                      GenerationPenaltyHistory::committed(penalties.counts, penalties.policy))
+                : backend_->enqueueBuildTopKTopPDistributionsF32Device(logits, 1, vocab_, vocab_, compact->topK,
+                      compact->topP, compact->temperature, device_.ordinal, stream_, view.ids, compact->topK, view.mass,
+                      view.partialValues, view.partialIds, view.partialCapacity);
+            recorded = built &&
                 backend_->enqueueSampleDistributionF32Device(view.ids, view.mass, compact->topK, 0.f, device_.ordinal, stream_,
                     anchorDevice_, nullptr, 0, frontier, 0, seedDevice_);
         }
@@ -351,8 +365,12 @@ std::unique_ptr<DeepSeekV4DSparkCUDAGeneration::Program> DeepSeekV4DSparkCUDAGen
             const auto rows = arena_.getCols(B::DSPARK_VERIFY_GREEDY_IDS);
             auto *ids = static_cast<std::int32_t *>(root(B::DSPARK_VERIFY_GREEDY_IDS));
             auto *scores = static_cast<float *>(root(B::DSPARK_VERIFY_GREEDY_VALUES));
-            recorded = backend_->enqueueArgmaxF32BatchedRowsDevice(logits, 1, vocab_, device_.ordinal, stream_,
-                scores, anchorDevice_, scores + rows, ids + rows, static_cast<int>(rows));
+            recorded = penalties.bound()
+                ? backend_->enqueueArgmaxF32RowsWithHistoryDevice(logits, 1, vocab_,
+                      GenerationPenaltyHistory::committed(penalties.counts, penalties.policy), device_.ordinal, stream_,
+                      scores, anchorDevice_, scores + rows, ids + rows, static_cast<int>(rows))
+                : backend_->enqueueArgmaxF32BatchedRowsDevice(logits, 1, vocab_, device_.ordinal, stream_,
+                      scores, anchorDevice_, scores + rows, ids + rows, static_cast<int>(rows));
         }
     }
     catch (...) { (void)first->endCapture(); throw; }
@@ -419,15 +437,18 @@ void DeepSeekV4DSparkCUDAGeneration::admit(DSparkCUDAGenerationRequest request, 
     const Program *program = greedy_.get();
     if (const auto *compact = std::get_if<DSparkCUDACompactRequest>(&request.sampling))
     {
-        require(compact->topK > 0 && compact->topK <= std::min(vocab_, kMaxTopK) && compact->topP > 0.f && compact->topP <= 1.f &&
+        require(compact->topK >= 0 && compact->topK <= std::min(vocab_, kMaxTopK) && compact->topP > 0.f && compact->topP <= 1.f &&
             std::isfinite(compact->temperature) && compact->temperature > 0.f && request.seed != 0,
-            "sampled requests need top-k within the device sampler's support and a nonzero seed");
-        if (!sampled_ || sampled_->law != request.sampling)
+            "sampled requests need no top-k or one within the device sampler's support, and a nonzero seed");
+    }
+    if (request.sampling != DSparkCUDALaw(DSparkCUDAGreedyRequest{}))
+    {
+        if (!other_ || other_->law != request.sampling)
         {
-            sampled_.reset(); // Retire the previous law before its successor claims native graph storage.
-            sampled_ = record(request.sampling, worker);
+            other_.reset(); // Retire the previous law before its successor claims native graph storage.
+            other_ = record(request.sampling, worker);
         }
-        program = sampled_.get();
+        program = other_.get();
     }
     active_.emplace(Active{request.comparisons, request.seed, request.stops, request.price, program});
 }
@@ -476,8 +497,9 @@ void DeepSeekV4DSparkCUDAGeneration::publishFreshWindow(int budget, DSparkBudget
         !backend_->hostToDeviceOnStream(stopsDevice_, stopStaging_.data(), sizeof(stopStaging_), ordinal, stream_) ||
         !backend_->hostToDeviceOnStream(seedDevice_, &seedStaging_, sizeof(seedStaging_), ordinal, stream_))
         throw std::runtime_error("DeepSeek-V4 DSpark CUDA could not publish its request admission");
-    // Order the first condition after the ordinary prefill's logits producer.
-    if (!arena_.prepareForRead(B::LOGITS, device_, stream_) || !request.program->first->launch())
+    // Order the first condition after the ordinary prefill's logits producer, and every round after the admission of the token history.
+    if (!arena_.prepareForRead(B::LOGITS, device_, stream_) || !arena_.prepareForRead(B::MTP_GENERATED_TOKEN_COUNTS, device_, stream_) ||
+        !arena_.prepareForRead(B::MTP_GREEDY_PENALTY_POLICY, device_, stream_) || !request.program->first->launch())
         throw std::runtime_error("DeepSeek-V4 DSpark CUDA could not publish its first condition");
 }
 

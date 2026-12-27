@@ -2993,6 +2993,7 @@ namespace llaminar2
                                           child.mtp_kv_caches.begin(),
                                           child.mtp_kv_caches.end());
             snapshot.gdn_layers.insert(snapshot.gdn_layers.end(), child.gdn_layers.begin(), child.gdn_layers.end());
+            snapshot.model_auxiliary.insert(snapshot.model_auxiliary.end(), child.model_auxiliary.begin(), child.model_auxiliary.end());
             snapshot.prefill_graphs.insert(snapshot.prefill_graphs.end(),
                                            child.prefill_graphs.begin(),
                                            child.prefill_graphs.end());

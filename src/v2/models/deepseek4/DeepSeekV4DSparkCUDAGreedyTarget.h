@@ -5,8 +5,10 @@
 #pragma once
 
 #include "backends/ExplicitGPUStream.h"
+#include "backends/GenerationPenaltyHistory.h"
 #include "backends/IBackend.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkGenerationDecision.h"
+#include "kernels/deepseek4/DeepSeekV4DSparkPenalties.h"
 #include "memory/BufferArena.h"
 #include <stdexcept>
 
@@ -30,15 +32,21 @@ struct DSparkCUDAGreedyTargetView
  * @param view Stable pointers admitted before capture; logits are contiguous over the vocabulary.
  * @param decision Original coordinates and transient outputs for this width.
  * @param stream Explicit original stream ordering logits, greedy reduction and decision.
+ * @param penalties Token history of the request; unbound for the plain argmax.
  */
 inline void recordDSparkCUDAGreedyTargetDecision(IBackend &backend, DeviceId device, DSparkCUDAGreedyTargetView view,
-    const DSparkCUDAGenerationDecisionArgs &decision, ExplicitGPUStream stream)
+    const DSparkCUDAGenerationDecisionArgs &decision, ExplicitGPUStream stream, DSparkPenaltyHistory penalties = {})
 {
     if (!device.is_cuda() || decision.width <= 0 || decision.vocab <= 0 || !decision.targetInputTokens ||
         !view.logits || !view.ids || !view.scores || !view.partialIds || !view.partialScores || view.partialCapacity < decision.width)
         throw std::invalid_argument("DeepSeek-V4 greedy target decision requires admitted exact CUDA operands");
-    if (!backend.enqueueArgmaxF32BatchedRowsDevice(view.logits, decision.width, decision.vocab, device.ordinal,
-            stream.get(), view.scores, view.ids, view.partialScores, view.partialIds, view.partialCapacity))
+    const bool recorded = penalties.bound()
+        ? backend.enqueueArgmaxF32RowsWithHistoryDevice(view.logits, decision.width, decision.vocab,
+              GenerationPenaltyHistory::speculative(penalties.counts, penalties.policy, decision.targetInputTokens, decision.targetInputRows),
+              device.ordinal, stream.get(), view.scores, view.ids, view.partialScores, view.partialIds, view.partialCapacity)
+        : backend.enqueueArgmaxF32BatchedRowsDevice(view.logits, decision.width, decision.vocab, device.ordinal,
+              stream.get(), view.scores, view.ids, view.partialScores, view.partialIds, view.partialCapacity);
+    if (!recorded)
         throw std::runtime_error("DeepSeek-V4 greedy target argmax recording failed");
     runCUDADeepSeekV4DSparkDecide(decision, {view.ids, decision.targetInputTokens + 1},
         {view.ids, decision.width}, stream.get());
@@ -52,7 +60,7 @@ inline void recordDSparkCUDAGreedyTargetDecision(IBackend &backend, DeviceId dev
  * @param stream Explicit original producer-consumer timeline.
  */
 inline void recordDSparkCUDAArenaGreedyTargetDecision(IBackend &backend, DeviceId device, const BufferArena &arena,
-    DSparkCUDAGenerationDecisionArgs decision, ExplicitGPUStream stream)
+    DSparkCUDAGenerationDecisionArgs decision, ExplicitGPUStream stream, DSparkPenaltyHistory penalties = {})
 {
     using B = BufferId;
     if (!device.is_cuda() || decision.width <= 0 || decision.vocab <= 0 || decision.targetInputTokens ||
@@ -75,6 +83,6 @@ inline void recordDSparkCUDAArenaGreedyTargetDecision(IBackend &backend, DeviceI
     decision.publicationCounts = static_cast<std::int32_t *>(root(B::DSPARK_VERIFY_ACCEPTED_COUNTS));
     recordDSparkCUDAGreedyTargetDecision(backend, device,
         {static_cast<const float *>(root(B::ALL_POSITION_LOGITS)), ids, scores, ids + rows, scores + rows, decision.width},
-        decision, stream);
+        decision, stream, penalties);
 }
 } // namespace llaminar2::deepseek4

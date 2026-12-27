@@ -1582,11 +1582,12 @@ namespace llaminar2
         }
         const int targetSupport = std::min(sampling_math::kMaxTopK, dspark_cuda_requirements_.front()->weights().manifest().block().vocab);
         if (!std::isfinite(sampling.temperature) || sampling.temperature < 0.f ||
-            !(sampling.top_p > 0.f && sampling.top_p <= 1.f) || sampling.has_penalties() || sampling.top_k < 0 ||
+            !(sampling.top_p > 0.f && sampling.top_p <= 1.f) || sampling.top_k < 0 ||
+            (sampling.dry_multiplier != 0.f && sampling.dry_penalty_last_n != 0) ||
             (!sampling.is_greedy() && (plan_.speculation->verification() != MTPVerifyMode::SpeculativeSampling ||
-                sampling.top_k == 0 || sampling.top_k > targetSupport)))
-            throw std::invalid_argument("DeepSeek-V4 speculation on CUDA supports greedy or top-k (1 to " + std::to_string(targetSupport) +
-                ") / top-p sampling without penalties");
+                sampling.top_k > targetSupport)))
+            throw std::invalid_argument("DeepSeek-V4 speculation on CUDA supports greedy and sampled requests with top-p and top-k up to " +
+                std::to_string(targetSupport) + " or none, with presence, frequency and repetition penalties, but not DRY");
     }
 
     void OrchestrationRunner::setSamplingParams(const SamplingParams &params)

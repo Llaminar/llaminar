@@ -57,9 +57,10 @@ public:
      * @param model Target geometry.
      * @param pending Workspace of the retained widths.
      * @param localHeads Attention heads this participant owns; all heads for a whole target.
+     * @param members Participants of the target. With several, each projects its own vocabulary shard into a bank of its own and gathers the others.
      */
     [[nodiscard]] static std::vector<GraphArenaStorageEntry> declareCUDAExactVerifierActivations(
-        const DeepSeekV4Config &model, const deepseek4::DeepSeekV4VerifierWorkspace &pending, int localHeads);
+        const DeepSeekV4Config &model, const deepseek4::DeepSeekV4VerifierWorkspace &pending, int localHeads, int members = 1);
 
     [[nodiscard]] std::unique_ptr<DeepSeekV4Graph> makeCUDAExactVerifier(
         BufferArena &arena, std::shared_ptr<const deepseek4::DeepSeekV4VerifierWorkspace> pending);

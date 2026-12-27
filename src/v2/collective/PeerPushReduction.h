@@ -30,6 +30,8 @@ namespace llaminar2
         static constexpr std::size_t threads = 256;
         static constexpr std::size_t elements_per_block = 4 * threads;
         static constexpr std::size_t flag_stride = 64 / sizeof(std::uint64_t);
+        /** Last word of a progress line that the CUDA collectives write: word 0 is the epoch, this one acknowledges a broadcast. */
+        static constexpr std::size_t acknowledgement_word = 1;
 
         /** Columns of one sum that two adjacent kernels transport inline, and how many such sums may be open at once (rows of a grouped forward). */
         static constexpr std::size_t inline_channel_columns = 4096;

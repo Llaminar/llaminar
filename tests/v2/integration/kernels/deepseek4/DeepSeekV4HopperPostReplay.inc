@@ -320,6 +320,7 @@ TEST_F(DeepSeekV4CUDAKernels, PostAttentionFlowEqualsPhases)
  *
  * Dense random operands as above, on one card with complete streams. Rows differ in their streams, attention outputs, stream coefficients and
  * input tokens, so they choose different experts. The row counts cover one row, a partial set of stream blocks and the widest forward.
+ * The experts share 32 matrices, so rows use about as many matrices together as on real text (21 of 36 at six rows), and some rows name one matrix twice.
  * The test ends with the mean time of a launch per row count. That number is a diagnostic of this build, not a Release timing.
  */
 TEST_F(DeepSeekV4CUDAKernels, PostAttentionRowsFlowEqualsOneRow)
@@ -332,7 +333,7 @@ TEST_F(DeepSeekV4CUDAKernels, PostAttentionRowsFlowEqualsOneRow)
     using Desc = llaminar2::DeviceNativeQuantisedMatrixDesc;
     using Runtime = llaminar2::DeviceMoELayerRuntime;
     using Bank = decode_flow::PostAttentionBank;
-    constexpr int width = G::hidden, f = G::intermediate, hc = 4, mix = hc * (2 + hc), experts = 256, topK = 6, matrices = 8;
+    constexpr int width = G::hidden, f = G::intermediate, hc = 4, mix = hc * (2 + hc), experts = 256, topK = 6, matrices = 32;
     constexpr unsigned most = decode_flow::PostAttentionRowsSchedule::kMaxRows;
     constexpr float limit = 10.f, poison = -1799.125f;
     constexpr std::uint64_t generation = 112;
@@ -400,7 +401,6 @@ TEST_F(DeepSeekV4CUDAKernels, PostAttentionRowsFlowEqualsOneRow)
     DeviceBuffer<int> owners(topK), visits(llaminar2::sampling_math::kDeviceGenerationControlCount);
     DeviceBuffer<Runtime> runtime(1);
     DeviceBuffer<std::uint8_t> single(sizeof(Bank)), banks(most * sizeof(Bank));
-    DeviceBuffer<std::uint8_t> table(Rows::tableBytes(most));
     upload(mixer, randomVector(mixer.count, 9103, 0.01f));
     upload(mixScale, std::vector<float>{0.7f, 1.3f, 0.9f});
     upload(base, randomVector(mix, 9104, 0.5f));
@@ -431,49 +431,19 @@ TEST_F(DeepSeekV4CUDAKernels, PostAttentionRowsFlowEqualsOneRow)
         moved.up = matrix(i + 3, 1);
         moved.down = matrix(i + 3, 2);
     }
-    // The experts of a draft layer: whole matrices in a fixed table. Half h of expert i is its matrix in bank h above, so a participant that
-    // computes half h must publish the bytes of the grid that finds its experts in bank h.
+    // The experts of a draft layer: a fixed table per participant with matrices cut like those of a target layer. Participant h finds its experts in
+    // table h, which names the matrices of bank h above, so it must publish the bytes of the grid that finds them there.
     using Expert = llaminar2::DeviceMoEExpertDescriptor;
-    DeviceBuffer<std::uint8_t> wholePayload(payload.count * 2u), wholeExponents(exponents.count * 2u);
-    DeviceBuffer<Expert> wholeExperts(experts);
+    DeviceBuffer<Expert> staticExperts(2 * experts);
     {
-        const auto from = download(payload), scale = download(exponents);
-        std::vector<std::uint8_t> joined(wholePayload.count), factors(wholeExponents.count);
-        std::vector<Expert> named(experts);
-        for (int e = 0; e < matrices; ++e)
-            for (int role = 0; role < 3; ++role)
-            {
-                const std::size_t to = 3u * unsigned(e) + unsigned(role), packets = exponentBytes, run = role == 2 ? packets : std::size_t(f);
-                for (unsigned half = 0; half < 2u; ++half)
-                {
-                    const std::size_t at = 3u * unsigned((e + 3 * int(half)) % matrices) + unsigned(role);
-                    for (std::size_t p = 0; p < packets; p += run) // Down: one run of whole K blocks. Gate and Up: f packets per K block.
-                    {
-                        const std::size_t target = 2u * packets * to + 2u * p + half * run;
-                        std::copy_n(from.begin() + std::ptrdiff_t(at * payloadBytes + 16u * p), 16u * run, joined.begin() + std::ptrdiff_t(16u * target));
-                        std::copy_n(scale.begin() + std::ptrdiff_t(at * exponentBytes + p), run, factors.begin() + std::ptrdiff_t(target));
-                    }
-                }
-            }
-        for (int e = 0; e < experts; ++e)
-        {
-            const auto whole = [&](int role) {
-                auto d = matrix(e, role);
-                const std::size_t to = 3u * unsigned(e % matrices) + unsigned(role);
-                d.payload = wholePayload.data + 2u * payloadBytes * to;
-                d.scales = wholeExponents.data + 2u * exponentBytes * to;
-                (role == 2 ? d.k : d.n) = 2 * f;
-                d.blocks_per_row = static_cast<std::uint32_t>(d.k) / 32u;
-                return d;
-            };
-            named[e] = {.gate = whole(0), .up = whole(1), .down = whole(2), .logical_expert_id = e, .owner_participant = 0, .local_slot = e};
-        }
-        upload(wholePayload, joined);
-        upload(wholeExponents, factors);
-        upload(wholeExperts, named);
+        std::vector<Expert> named(staticExperts.count);
+        for (int half = 0; half < 2; ++half)
+            for (int e = 0; e < experts; ++e)
+                named[half * experts + e] = {.gate = matrix(e + 3 * half, 0), .up = matrix(e + 3 * half, 1), .down = matrix(e + 3 * half, 2),
+                    .logical_expert_id = e, .owner_participant = 0, .local_slot = e};
+        upload(staticExperts, named);
         CUDA_OK(cudaStreamSynchronize(stream_));
     }
-    DeviceBuffer<std::uint8_t> halfTables(2u * Rows::tableBytes(most));
     constexpr int vocabulary = 97;
     DeviceBuffer<std::int32_t> hashes(vocabulary * topK), token(most);
     {
@@ -526,7 +496,7 @@ TEST_F(DeepSeekV4CUDAKernels, PostAttentionRowsFlowEqualsOneRow)
             for (unsigned row = 0; row < count; ++row) bindings.push_back(bind(row, reinterpret_cast<Bank *>(banks.data) + row));
             upload(banks, std::vector<std::uint8_t>(banks.count, 0u));
             CUDA_OK(cudaStreamSynchronize(stream_));
-            const auto program = Rows::prepare(device, bindings, std::span<std::byte>{reinterpret_cast<std::byte *>(table.data), table.count}, stream_, generation);
+            const auto program = Rows::prepare(device, bindings, generation);
             ASSERT_EQ(program.rows(), count);
             llaminar2::CUDAGraphCapture grouped(stream_, ordinal);
             ASSERT_TRUE(grouped.beginCapture());
@@ -541,7 +511,7 @@ TEST_F(DeepSeekV4CUDAKernels, PostAttentionRowsFlowEqualsOneRow)
                 for (auto &b : drafted)
                 {
                     b.runtime = nullptr;
-                    b.staticExperts = backend::StaticExpertHalves{wholeExperts.data, half};
+                    b.staticExperts = backend::StaticExperts{staticExperts.data + half * unsigned(experts)};
                     // Two participants sum the halves later, so neither may put its half into the streams.
                     if (count % 2u == 0u) b.terminal = HCWriteArgs{.hidden = width};
                 }
@@ -550,12 +520,10 @@ TEST_F(DeepSeekV4CUDAKernels, PostAttentionRowsFlowEqualsOneRow)
                     auto early = drafted;
                     static llaminar2::PeerPushEndpoint nobody[1];
                     early[0].ffnSum.endpoints = nobody;
-                    EXPECT_THROW(Rows::prepare(device, early, std::span<std::byte>{reinterpret_cast<std::byte *>(halfTables.data) + half * Rows::tableBytes(most),
-                        Rows::tableBytes(most)}, stream_, generation), std::invalid_argument);
+                    EXPECT_THROW(Rows::prepare(device, early, generation), std::invalid_argument);
                 }
                 EXPECT_THROW(Post::prepare(device, drafted[0], generation).record(stream_, generation), std::logic_error);
-                const auto draft = Rows::prepare(device, drafted,
-                    std::span<std::byte>{reinterpret_cast<std::byte *>(halfTables.data) + half * Rows::tableBytes(most), Rows::tableBytes(most)}, stream_, generation);
+                const auto draft = Rows::prepare(device, drafted, generation);
                 halves.push_back(std::make_unique<llaminar2::CUDAGraphCapture>(stream_, ordinal));
                 ASSERT_TRUE(halves.back()->beginCapture());
                 draft.record(stream_, generation);
@@ -667,13 +635,8 @@ TEST_F(DeepSeekV4CUDAKernels, PostAttentionRowsFlowEqualsOneRow)
                 }
             }
             // Mean time of a launch with the operands of the last replay. Every launch repeats the same work.
-            constexpr unsigned repeats = 200;
-            CUDA_OK(cudaStreamSynchronize(stream_));
-            const auto begin = std::chrono::steady_clock::now();
-            for (unsigned i = 0; i < repeats; ++i) ASSERT_TRUE(grouped.launch());
-            CUDA_OK(cudaStreamSynchronize(stream_));
-            const double micro = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - begin).count() / repeats;
-            std::printf("POST_ROWS_FLOW rows=%u hashed=%d mean_us_per_launch=%.1f\n", count, int(hashed), micro);
+            const auto [warm, cold] = warmAndColdMicroseconds(stream_, [&] { return grouped.launch(); });
+            std::printf("POST_ROWS_FLOW rows=%u hashed=%d mean_us_per_launch=%.1f cold=%.1f\n", count, int(hashed), warm, cold);
         }
     }
 }

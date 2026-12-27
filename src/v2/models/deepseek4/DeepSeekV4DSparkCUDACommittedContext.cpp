@@ -74,6 +74,13 @@ struct Footprint
     }
 };
 
+/** @return Whether one launch projects the KV matrices of all layers, and a second one packs them. Q8_0 matrices keep a contraction of their own. */
+bool joinsLayers(const std::vector<CommittedProjectionQuote> &projections)
+{
+    return projections.size() > 2u && projections.size() - 1u <= kDSparkCommittedFamily &&
+        std::none_of(projections.begin() + 1, projections.end(), [](const auto &q) { return q.q8.has_value(); });
+}
+
 /** @brief Validate original formats and calculate actual maximum simultaneously live planes. */
 Footprint quote(const DeepSeekV4DrafterManifest &m, DeviceId device, int bucketRows)
 {
@@ -96,7 +103,9 @@ Footprint quote(const DeepSeekV4DrafterManifest &m, DeviceId device, int bucketR
     const auto &fc = f.projections.front();
     f.sites = fc.packSites() + fc.rowSites() + 1u; // The last one normalizes.
     const bool sharedPack = std::any_of(f.projections.begin() + 1, f.projections.end(), [](const auto &q) { return q.packSites() != 0; });
-    f.sites += (sharedPack ? 1u : 0u) + 2u * m.stages(); // A KV matrix is projected, then folded, normalized and packed in one node.
+    const bool joined = joinsLayers(f.projections);
+    if (joined) f.kvBytes *= m.stages(); // All layers are live at once.
+    f.sites += (sharedPack ? 1u : 0u) + 2u * (joined ? 1u : m.stages()); // A KV matrix is projected, then folded, normalized and packed in one node.
     return f;
 }
 
@@ -186,13 +195,31 @@ public:
         };
         const auto &fc = projections_.front();
         const auto *tape = static_cast<const float *>(operands_.capture->gpu_data_ptr());
+        // Without a Q8_0 matrix everything below is one chain with one control launch.
+        CUDACountedLaunches launches;
+        auto *const chain = !fc.matrix.quantized() && joinsLayers(footprint_.projections) ? &launches : nullptr;
         if (fc.matrix.quantized()) fc.matrix.recordPack(rows, tape, scratch, ordinal, stream);
-        fc.matrix.recordRows(rows, tape, scratch, projected, ordinal, stream);
-        recordCUDADeepSeekV4DSparkCommittedFCNorm(source, gain(fc), {projected, cells(fc.matrix.columns())}, m.normEps(), stream);
+        fc.matrix.recordRows(rows, tape, scratch, projected, ordinal, stream, chain);
+        recordCUDADeepSeekV4DSparkCommittedFCNorm(source, gain(fc), {projected, cells(fc.matrix.columns())}, m.normEps(), stream, chain);
         const auto packed = std::find_if(projections_.begin() + 1, projections_.end(), [](const Projection &p) { return p.matrix.quantized(); });
         if (packed != projections_.end()) packed->matrix.recordPack(rows, projected, scratch, ordinal, stream);
         auto *ring = static_cast<std::uint8_t *>(operands_.ring->gpu_data_ptr());
-        for (std::size_t l = 0; l < m.stages(); ++l)
+        if (joinsLayers(footprint_.projections))
+        {
+            std::vector<DSparkCommittedBF16Projection> matrices;
+            std::vector<DSparkCommittedSuffixKVArgs> layers;
+            for (std::size_t l = 0; l < m.stages(); ++l)
+            {
+                const auto &p = projections_[l + 1u];
+                const std::span<float> plane{latent + l * cells(p.matrix.columns()), cells(p.matrix.columns())};
+                matrices.push_back({p.matrix.floating(), {projected, cells(p.matrix.reduction())}, plane, p.matrix.columns(), p.matrix.reduction()});
+                layers.push_back({source, m.kvFormat(), m.rope(), m.normEps(), gain(p), plane, 1, {ring + l * layout_.stageBytes(), layout_.stageBytes()}});
+            }
+            recordCUDADeepSeekV4DSparkCommittedBF16({count, bucket_, footprint_.pitch}, matrices, stream, chain);
+            recordCUDADeepSeekV4DSparkCommittedSuffixKV(layers, stream, chain);
+            if (chain) chain->record(stream);
+        }
+        else for (std::size_t l = 0; l < m.stages(); ++l)
         {
             const auto &p = projections_[l + 1u];
             const auto tiles = p.matrix.recordTiles(rows, projected, scratch, latent, ordinal, stream);

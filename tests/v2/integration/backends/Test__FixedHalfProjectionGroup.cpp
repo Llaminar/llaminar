@@ -14,6 +14,9 @@
 #include "kernels/common/FloatingPointVerifierLaunch.h"
 #include "utils/TestTensorFactory.h"
 #include <gtest/gtest.h>
+#ifdef HAVE_CUDA
+#include "backends/cuda/CUDAHardwareMetadata.h"
+#endif
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -343,6 +346,98 @@ TEST(HeldRowProjection, CUDA)
                         ASSERT_EQ(std::bit_cast<uint32_t>(left[size_t(n)]), UINT32_C(0x7fc01234));
                         ASSERT_NE(std::bit_cast<uint32_t>(left[size_t(n) - 1u]), UINT32_C(0x7fc01234));
                     }
+    });
+}
+
+/**
+ * @test Two to six rows that share one read of a vocabulary matrix equal the original one-column kernel, row by row and bit for bit.
+ *
+ * The matrix is wide enough for the held-row schedule on every Hopper device, with a partly filled last round. Rows of 8,192 values use it for four rows only. Other devices keep their kernel and must give the same bits. Weights start on a 4-byte boundary and
+ * two bytes behind it. One launch has a device-owned live count below its physical rows: the rows behind it must stay untouched.
+ */
+TEST(HeldRowsProjection, CUDA)
+{
+    const auto device = DeviceId::cuda(0);
+    auto &context = GPUDeviceContextPool::instance().getContext(device);
+    context.submitAndWait([&]
+    {
+        auto *backend = getBackendFor(device);
+        void *stream = context.defaultStream();
+        requireHalf(backend && stream, "Held rows exact backend stream");
+        HalfObservationJoin join{backend, device, stream};
+        constexpr int most = 6, n = 25013;
+        const auto bits = [](float v) { return std::bit_cast<uint32_t>(v); };
+        for (const int encoding : {0, 1}) // FP16, BF16
+            for (const int k : {1024, 4096, 8192})
+            {
+                std::vector<uint16_t> words(size_t(n) * k + 2);
+                for (size_t i = 0; i < words.size(); ++i)
+                {
+                    const uint32_t h = uint32_t(i) * 2654435761u >> 9;
+                    words[i] = uint16_t((h & 0x8000u) | (encoding ? 0x3b00u + (h & 0x3ffu) : 0x2c00u + (h & 0x1fffu)));
+                }
+                std::vector<float> rows(size_t(most) * k);
+                for (size_t i = 0; i < rows.size(); ++i) rows[i] = (float((i * 7919) % 2003) - 1001.f) * 0x1.3p-9f;
+                const std::vector<float> poison(size_t(most) * n + 16u, std::bit_cast<float>(UINT32_C(0x7fc01234)));
+                auto input = TestTensorFactory::createFP32Zeros({rows.size()});
+                auto weights = std::make_unique<FP16Tensor>(std::vector<size_t>{words.size()}, words);
+                auto observed = TestTensorFactory::createFP32Zeros({poison.size()});
+                auto expected = TestTensorFactory::createFP32Zeros({poison.size()});
+                auto count = TestTensorFactory::createINT32({1});
+                auto pointers = TestTensorFactory::createINT32({3 * sizeof(void *) / sizeof(int32_t)});
+                requireHalf(input->allocateOnDevice(device, stream) && weights->ensureOnDevice(device, stream) && observed->allocateOnDevice(device, stream) &&
+                    expected->allocateOnDevice(device, stream) && count->allocateOnDevice(device, stream) && pointers->allocateOnDevice(device, stream),
+                    "Held rows admitted storage");
+                requireHalf(backend->hostToDevice(input->gpu_data_ptr(), rows.data(), rows.size() * 4, device.ordinal, stream), "Held rows input publication");
+                auto **a = static_cast<const float **>(pointers->gpu_data_ptr());
+                auto **b = a + 1;
+                auto **c = static_cast<float **>(pointers->gpu_data_ptr()) + 2;
+                for (const int shift : {0, 1})
+                {
+                    const auto project = [&](int m, int row, int first, int columns, void *output, const DeviceRowRange *live) {
+                        const auto *x = static_cast<const float *>(input->gpu_data_ptr()) + size_t(row) * k;
+                        const auto *w = reinterpret_cast<const float *>(static_cast<const uint16_t *>(weights->gpu_data_ptr()) + shift + size_t(first) * k);
+                        auto *y = static_cast<float *>(output) + size_t(row) * n + first;
+                        requireHalf(cudaFp32_stage_batched_projection_pointers(a, b, c, &x, &w, &y, 1, device.ordinal, stream) &&
+                            cudaFp32x16_tiny_batched_projection(a, b, c, m, columns, k, 1, encoding, device.ordinal, stream, live, nullptr),
+                            "Held rows projection launch");
+                    };
+                    requireHalf(backend->hostToDevice(expected->gpu_data_ptr(), poison.data(), poison.size() * 4, device.ordinal, stream), "Held rows poison");
+                    for (int row = 0; row < most; ++row)
+                        for (int first = 0; first < n; first += 200) project(1, row, first, std::min(200, n - first), expected->gpu_data_ptr(), nullptr);
+                    std::vector<float> right(poison.size());
+                    requireHalf(backend->deviceToHost(right.data(), expected->gpu_data_ptr(), right.size() * 4, device.ordinal, stream) &&
+                        backend->synchronizeStream(stream, device.ordinal), "Held rows oracle observation");
+                    for (int m = 2; m <= most; ++m)
+                        for (const int live : {m, m - 1, 0})
+                        {
+                            if (k == 8192 && m != 4) continue;
+                            SCOPED_TRACE(::testing::Message() << "encoding=" << encoding << " K=" << k << " shift=" << shift << " rows=" << m << " live=" << live);
+                            const auto range = DeviceRowRange::deviceCounted(m, static_cast<const int32_t *>(count->gpu_data_ptr()));
+                            requireHalf(backend->hostToDevice(count->gpu_data_ptr(), &live, sizeof(live), device.ordinal, stream) &&
+                                backend->hostToDevice(observed->gpu_data_ptr(), poison.data(), poison.size() * 4, device.ordinal, stream), "Held rows operand publication");
+                            auto graph = context.createGraphCapture(stream);
+                            {
+                                ScopedBackendGraphCapture capture(context, *graph, "held-rows projection");
+                                requireHalf(capture.begin(), "Held rows capture begin");
+                                project(m, 0, 0, n, observed->gpu_data_ptr(), live == m ? nullptr : &range);
+                                capture.finish();
+                            }
+                            std::vector<GPUGraphKernelNodeInfo> nodes;
+                            ASSERT_TRUE(graph->inspectKernelNodes(nodes));
+                            ASSERT_EQ(nodes.size(), 2u); // pointer publication and one projection
+                            const auto &hardware = cudaHardwareMetadata().at(device.ordinal);
+                            EXPECT_EQ(nodes[1].name.find("held_rows_projection") != std::string::npos, hardware.sm_major == 9 && hardware.sm_minor == 0) << nodes[1].name;
+                            EXPECT_EQ(nodes[1].local_memory_bytes_per_thread, 0u);
+                            requireHalf(graph->instantiate() && graph->launch() && graph->launch(), "Held rows retained replay");
+                            std::vector<float> left(poison.size());
+                            requireHalf(backend->deviceToHost(left.data(), observed->gpu_data_ptr(), left.size() * 4, device.ordinal, stream) &&
+                                backend->synchronizeStream(stream, device.ordinal), "Held rows observation complete");
+                            ASSERT_EQ(std::memcmp(left.data(), right.data(), size_t(live) * n * 4), 0);
+                            for (size_t i = size_t(live) * n; i < left.size(); ++i) ASSERT_EQ(bits(left[i]), UINT32_C(0x7fc01234)) << i;
+                        }
+                }
+            }
     });
 }
 /** @test CUDA short projection groups retain exact bytes with one native node. */

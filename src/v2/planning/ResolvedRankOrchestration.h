@@ -133,10 +133,11 @@ namespace llaminar2
          * @param config Explicit placement and serving policy.
          * @param model Metadata with a drafter pair.
          * @param world_size Execution ranks of the placement.
+         * @param leader Observed devices of the rank that owns the dense layers.
          * @return nullopt if the drafter's method is implemented for the complete request.
          */
         [[nodiscard]] static std::optional<std::string> speculationUnsupported(
-            const OrchestrationConfig &config, const PlanningModelMetadata &model, int world_size);
+            const OrchestrationConfig &config, const PlanningModelMetadata &model, int world_size, const RankInventory &leader);
 
         /** @return Whether the request demands @p model's drafter, so that a placement without it is an error. */
         [[nodiscard]] static bool speculationRequired(const OrchestrationConfig &config, const PlanningModelMetadata &model);

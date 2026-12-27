@@ -527,7 +527,7 @@ void compareOriginalForward(const ForwardSource &source, DrafterMethod method)
     const DSparkCPUGenerationRequest greedy{.sampling = DSparkCPUGreedyRequest{}, .comparisons = 2, .seed = 42, .stops = {}};
     auto adaptive = greedy;
     adaptive.depth = DSparkVerificationDepthMode::ConfidenceCost;
-    adaptive.price = speculativeTransactionPrice(method, DeviceType::CPU);
+    adaptive.price = speculativeTransactionPrice(method, SpeculativeCostCurve::CPU);
     // Equal cost for every depth always drafts to the cap; a steep one never pays for a proposal.
     constexpr std::array<std::uint64_t, 3> free{10, 10, 10}, steep{10, 1000, 2000};
     auto eager = adaptive, reluctant = adaptive;

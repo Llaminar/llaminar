@@ -153,7 +153,7 @@ struct DeviceGenerationAdmissionRequest
                 std::isfinite(ordinary_sampling->repetition_penalty) &&
                 ordinary_sampling->repetition_penalty > 0.0f &&
                 (ordinary_sampling->is_greedy() || (sampling_seeds &&
-                    ordinary_sampling->top_k > 0 && ordinary_sampling->top_k <= sampling_math::kMaxTopK)) &&
+                    ordinary_sampling->top_k >= 0 && ordinary_sampling->top_k <= sampling_math::kMaxTopK)) &&
                 (ordinary_sampling->dry_multiplier == 0 || ordinary_sampling->dry_penalty_last_n == 0))) &&
             (!sampling_seeds || (!depth_policy.isForwardOnly() &&
                 sampling_seeds->values().size() == static_cast<std::size_t>(request_count))) &&

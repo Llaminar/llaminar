@@ -41,14 +41,19 @@ struct WorkspaceGraphParticipant;
 namespace llaminar2::deepseek4
 {
 /** @brief Target policy that never reads draft probabilities or a random seed for greedy decisions. */
-struct DSparkCUDAGreedyRequest { bool operator==(const DSparkCUDAGreedyRequest &) const = default; };
+struct DSparkCUDAGreedyRequest
+{
+    bool penalties = false; ///< The values are resident request data; only their use is captured.
+    bool operator==(const DSparkCUDAGreedyRequest &) const = default;
+};
 
 
 /** @brief Explicit compact target law, independent of the authored compact draft law. */
 struct DSparkCUDACompactRequest
 {
-    int topK;
+    int topK; ///< 1 to 256, or 0 for the complete vocabulary.
     float topP, temperature;
+    bool penalties = false; ///< See DSparkCUDAGreedyRequest.
     bool operator==(const DSparkCUDACompactRequest &) const = default;
 };
 
@@ -250,12 +255,13 @@ private:
     std::vector<std::unique_ptr<IGPUGraphCapture>> children_, forwards_;
     const IGPUGraphCapture *gateMember_ = nullptr, *draftMember_ = nullptr, *selectMember_ = nullptr;
     const IGPUGraphCapture *banksMember_ = nullptr, *commitMember_ = nullptr, *advanceMember_ = nullptr, *publishMember_ = nullptr;
-    std::unique_ptr<Program> greedy_, sampled_; ///< The greedy law, and the latest compact law.
+    std::unique_ptr<Program> greedy_, other_; ///< Plain greedy, and the latest other law.
     IBackend *backend_ = nullptr;             ///< Original participant backend bound by prepare().
     // Stable device roots bound by prepare(); storage is owned by the original arena.
     std::int32_t *controlDevice_ = nullptr, *selectorDevice_ = nullptr, *anchorDevice_ = nullptr;
     std::int32_t *responseDevice_ = nullptr, *stopsDevice_ = nullptr;
     std::uint64_t *seedDevice_ = nullptr;
+    DSparkPenaltyHistory history_{}; ///< Token history of the ordinary runner; every round advances it.
     int responseCapacity_ = 0, vocab_ = 0;
     // Admission staging; each copy is retired by the window-boundary stream join before reuse.
     std::array<std::int32_t, sampling_math::kDeviceGenerationControlCount> controlStaging_{};

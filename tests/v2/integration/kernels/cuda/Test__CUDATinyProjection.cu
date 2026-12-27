@@ -14,6 +14,7 @@
  * per process and never enter production preflight.
  */
 #include <gtest/gtest.h>
+#include "backends/cuda/CUDAHardwareMetadata.h"
 #include "kernels/common/FloatingPointVerifierLaunch.h"
 #include "kernels/cuda/gemm/CUDATinyProjectionSharedKernel.cuh"
 #include <cuda_runtime.h>
@@ -36,6 +37,13 @@ extern "C" bool cudaFp32_stage_batched_projection_pointers(
 
 namespace
 {
+/** @brief The CUDA backend admits the hardware metadata in the product. These tests launch projections without a backend, and projections choose their grid from it. */
+struct HardwareAdmission final : ::testing::Environment
+{
+    void SetUp() override { llaminar2::initializeCUDAHardwareMetadata(); }
+};
+[[maybe_unused]] const auto *const hardwareAdmission = ::testing::AddGlobalTestEnvironment(new HardwareAdmission);
+
 /** @brief Throw a precise test diagnostic for a failed CUDA operation. */
 void checked(cudaError_t status)
 {

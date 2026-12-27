@@ -69,6 +69,13 @@ public:
     [[nodiscard]] const auto &activationEntries() const noexcept { return activations_; }
     /** @return Exact additive bytes of the admitted CUDA activation roots, not a live reservation. */
     [[nodiscard]] std::size_t activationBytes() const noexcept { return activation_bytes_; }
+    /**
+     * @return Device bytes to keep free of planned storage for driver allocations that no other entry of the plan covers.
+     * @details Two H100 with the published weights used up to 228 MB more on the first card than planned, with an allowance of 384 MiB for the native context
+     * already counted. About 124 MB of that also appear without a drafter. A drafter fills the cards further, so without this reserve the planner
+     * admitted a run that failed later, when it loaded the vision tower.
+     */
+    [[nodiscard]] static constexpr std::size_t driverReserveBytes() noexcept { return std::size_t{256} << 20; }
     /** @return Exact serial workspace family shared by the draft, verifier and context stages. */
     [[nodiscard]] const auto &workspace() const noexcept { return workspace_; }
     /** @return Original admitted target context, never the draft's larger positional extent. */

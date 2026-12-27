@@ -44,6 +44,17 @@ extern "C"
         const llaminar2::DeviceRowRange *row_range = nullptr,
         const llaminar2::DeviceRequestRowRanges *request_rows = nullptr);
 
+    /** @brief Publish the operand addresses of up to eight projections on @p stream, for the call below. */
+    bool cudaFp32_stage_batched_projection_pointers(
+        const float **d_A_array,
+        const float **d_B_array,
+        float **d_C_array,
+        const float *const *h_A_ptrs,
+        const float *const *h_B_ptrs,
+        float *const *h_C_ptrs,
+        int batch_count,
+        int device_id,
+        void *stream);
     /**
      * @brief Enqueue fixed-order floating projections.
      * @param d_A_array Persistent device pointers to FP32 input matrices [M,K].

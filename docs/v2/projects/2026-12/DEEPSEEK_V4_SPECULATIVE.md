@@ -19,13 +19,18 @@ The published `UD-Q8_K_XL` GGUF of Vision-Exp contains the target only. Export a
 | Placement | DSpark | NextN |
 |---|---|---|
 | One CPU participant | Admitted | Admitted |
-| One CUDA participant | Implemented, not admitted: tiny models pass on one H100 | Implemented, not admitted: tiny models pass on one H100 |
-| One local CUDA tensor-parallel domain | Implemented, not admitted: text equals ordinary decode, [as fast on code, slower on other text](DEEPSEEK_V4_SPECULATIVE_EVIDENCE.md#gpu-runs-december-24); pictures lack memory | Implemented, not admitted: text equals ordinary decode, [at best 5% faster on code, slower on other text](DEEPSEEK_V4_SPECULATIVE_EVIDENCE.md#gpu-runs-december-24) |
-| That domain with one CPU expert shard per GPU (2 CUDA + 2 CPU) | Implemented, not admitted: [text requests equal ordinary decode](DEEPSEEK_V4_SPECULATIVE_EVIDENCE.md#published-weights-public-requests); no speed measured, no prefix cache or pictures | Implemented, not admitted: same |
+| One CUDA card | Refused: only tiny models have passed | Refused: only tiny models have passed |
+| Two CUDA cards of one rank that share every layer | Admitted: text, committed state and logits equal ordinary decode, [1.85x as fast on code, 1.48x on other text](DEEPSEEK_V4_SPECULATIVE_EVIDENCE.md#gpu-runs-december-26); pictures need the BF16 drafter | Admitted: same equality, [1.70x as fast on code, 1.55x on other text](DEEPSEEK_V4_SPECULATIVE_EVIDENCE.md#gpu-runs-december-26) |
+| Those two cards with one CPU expert shard each (2 CUDA + 2 CPU) | Admitted with a fixed depth: [text requests equal ordinary decode](DEEPSEEK_V4_SPECULATIVE_EVIDENCE.md#gpu-runs-december-26); no speed measured, no pictures | Admitted with a fixed depth: same |
+| Three or more CUDA cards | Refused: never run | Refused: never run |
 | Other ExpertOverlay placements, such as one GPU with CPU experts | Not implemented | Not implemented |
 | ROCm, pipeline parallelism, more than one request | Not implemented | Not implemented |
 
-An embedded drafter is used automatically where its method is admitted. Elsewhere the target runs without it and
+The [DSpark paper](https://arxiv.org/abs/2607.05147) also schedules verification across all active requests by load. That part
+is not implemented: the depth is chosen for one request.
+
+An embedded drafter is used automatically where its method is admitted and the automatic depth has a measured cost: on the
+CPU, and on two Hopper cards with a BF16 drafter. Other admitted placements need `--mtp-depth-policy fixed`. Where the drafter is not used, the target runs without it and
 one warning says why. `--mtp`, `--mtp-model FILE` or an enabled configuration makes the same reason a startup
 error. `--no-mtp` turns speculation off and loads no drafter weight.
 
@@ -86,8 +91,9 @@ two grids of a layer computes all rows in one launch, with the results of serial
 ring entry and the compressor carries that each row will replace, and after the decision one launch restores them for
 the rows that the transaction does not commit (`DeepSeekV4VerifierUndo.h`). Everywhere else (exact Q8, for example
 V4-Flash with Q8_0 shared experts, and every other card) the rows read tentative banks beside the committed ones and
-the accepted prefix is published afterwards. The experts must stay in place
-(`--moe-residency-maintenance off`).
+the accepted prefix is published afterwards. The experts must stay in place.
+Where each card holds a shard of every expert none can move, so speculation turns the default maintenance off itself. With CPU experts it needs
+`--moe-residency-maintenance off`.
 
 **With CPU experts** the host has to arm the expert service before each target forward, so the request cannot run as one
 captured loop. Each member instead runs one transaction per device ticket:
@@ -117,8 +123,9 @@ The adaptive depth (`--mtp-depth-policy dynamic`, the default) takes the K with 
 It stops at the first proposal that does not improve the ratio. A search over the whole block would let a proposal's
 value decide whether it is tested, which changes the sampled distribution. Costs are a fixed table in
 `DeepSeekV4SpeculativePrice.h`, never a startup measurement, so repeating a seeded request repeats its text. The CPU
-table is [measured](DEEPSEEK_V4_SPECULATIVE_EVIDENCE.md#cost-of-a-transaction-on-the-cpu). CUDA has no table yet, so planning
-asks for `--mtp-depth-policy fixed` there.
+table is [measured](DEEPSEEK_V4_SPECULATIVE_EVIDENCE.md#cost-of-a-transaction-on-the-cpu), and so is the one for
+[two Hopper cards that share the drafter](DEEPSEEK_V4_SPECULATIVE_EVIDENCE.md#gpu-runs-december-26). Other CUDA placements
+have no table, so planning asks for `--mtp-depth-policy fixed` there. NextN drafts at most two steps on that pair of cards.
 
 On the CPU the first token comes straight from the prompt's logits and every later step publishes one transaction. CUDA
 publishes windows of at most 16 tokens; one that cannot hold another whole transaction ends early. So a seeded request
@@ -127,8 +134,14 @@ gives the same text with and without `stream`, and only the request's own limit 
 NextN pairs the residual at position p with the token at p + 1. The last committed residual is therefore carried
 until its token is known, and prefix-cache endpoints store it with the context ring.
 
-Sampling on the CPU supports the ordinary sampler's complete law, including penalties. The CUDA program supports
-greedy and top-k (up to 256) with top-p, without penalties.
+Sampling on the CPU supports the ordinary sampler's complete law. The CUDA program supports greedy requests, and sampled
+ones with top-p and a top-k of up to 256 or none, all with presence, frequency and repetition penalties. DRY is refused,
+as in ordinary decode on GPUs. A request without sampling fields uses the model's own law: temperature 1 without top-k.
+
+On CUDA both drafters propose their most likely token, also for sampled requests, and the target accepts it with its own
+probability. The paper draws the proposals from the drafter's distribution. Both give exactly the target's law. An
+offline comparison on 5,472 recorded DSpark rounds at temperature 1 estimated 3.17 tokens per round for drawn proposals
+and 3.10 for the most likely ones, so the simpler method stays.
 
 ## Tiny fixtures
 

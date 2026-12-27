@@ -3,7 +3,6 @@
  * @brief NextN row publishers and joint input, compiled with the native embedding decoders.
  */
 #include "CUDANextNInput.h"
-#include "backends/cuda/CUDADeferredKernelLaunch.h"
 #include <cmath>
 
 namespace
@@ -165,39 +164,13 @@ __global__ void nextNPublishProposalKernel(CUDANextNProposal a)
     a.proposals[a.step] = winner;
 }
 
-#if CUDART_VERSION >= 13000
-/** @brief Size one work node to `*count` CTAs, or to a fixed grid when any row exists. */
-__global__ void nextNGridKernel(cudaGraphDeviceNode_t work, const std::int32_t *count, int capacity, unsigned fixed)
-{
-    const int live = *count;
-    if (live < 0 || live > capacity) __trap();
-    if (cudaGraphKernelNodeSetEnabled(work, live != 0) != cudaSuccess ||
-        (live && cudaGraphKernelNodeSetGridDim(work, dim3(fixed ? fixed : static_cast<unsigned>(live))) != cudaSuccess))
-        __trap();
-}
-#endif
-
-/** @brief Record one kernel whose grid the device selects from a count. */
+/** @brief Add one kernel of `*count` CTAs, or of a fixed grid when any row exists, to @p chain or record it alone. */
 template <class... Args>
-void deferNextN(cudaStream_t stream, const std::int32_t *count, int capacity, unsigned fixed, const char *what, void *kernel, Args... args)
+void deferNextN(cudaStream_t stream, llaminar2::deepseek4::CUDACountedLaunches *chain, const std::int32_t *count, int capacity, unsigned fixed, void *kernel, const Args &...args)
 {
-#if CUDART_VERSION >= 13000
-    cudaGraphDeviceNode_t node{};
-    void *controlArgs[]{&node, &count, &capacity, &fixed};
-    void *workArgs[]{&args...};
-    cudaKernelNodeParams control{}, work{};
-    control.func = reinterpret_cast<void *>(nextNGridKernel);
-    control.gridDim = control.blockDim = dim3(1);
-    control.kernelParams = controlArgs;
-    work.func = kernel;
-    work.gridDim = dim3(1);
-    work.blockDim = dim3(kNextNThreads);
-    work.kernelParams = workArgs;
-    checkNextN(llaminar2::appendCUDADeferredKernelLaunch(stream, control, std::size(controlArgs), work), what);
-#else
-    (void)stream; (void)count; (void)capacity; (void)fixed; (void)kernel; ((void)args, ...);
-    throw std::runtime_error(std::string("NextN CUDA ") + what + " requires CUDA 13");
-#endif
+    llaminar2::deepseek4::CUDACountedLaunches alone;
+    (chain ? *chain : alone).add(kernel, {.count = count, .capacity = capacity, .kept = capacity, .fixed = fixed}, kNextNThreads, 0u, args...);
+    if (!chain) alone.record(stream);
 }
 
 /** @brief Require a complete, distinct row list. */
@@ -228,7 +201,7 @@ void recordCUDANextNStepRow(const CUDANextNStepSource &s, CUDANextNRows rows, in
     checkNextN(cudaGetLastError(), "step row");
 }
 
-void recordCUDANextNJoin(const CUDANextNJoin &a, void *exactStream)
+void recordCUDANextNJoin(const CUDANextNJoin &a, void *exactStream, CUDACountedLaunches *chain)
 {
     const auto stream = nextNStream(exactStream);
     requireRows(a.rows);
@@ -238,7 +211,7 @@ void recordCUDANextNJoin(const CUDANextNJoin &a, void *exactStream)
     const auto submit = [&]<TensorType Format>() -> cudaError_t {
         if (a.counted)
         {
-            deferNextN(stream, a.rows.counts + 1, a.capacity * a.hc, 0u, "join", reinterpret_cast<void *>(nextNJoinKernel<Format>), a);
+            deferNextN(stream, chain, a.rows.counts + 1, a.capacity * a.hc, 0u, reinterpret_cast<void *>(nextNJoinKernel<Format>), a);
             return cudaSuccess;
         }
         nextNJoinKernel<Format><<<a.capacity * a.hc, kNextNThreads, 0, stream>>>(a);
@@ -259,11 +232,11 @@ void recordCUDANextNJoin(const CUDANextNJoin &a, void *exactStream)
 }
 
 void recordCUDANextNCarry(const std::int32_t *count, int capacity, const float *residuals, float *carry, std::size_t width,
-    void *exactStream)
+    void *exactStream, CUDACountedLaunches *chain)
 {
     requireNextN(count && capacity > 0 && residuals && carry && residuals != carry && width > 0, "carry operands are incomplete");
     const auto blocks = static_cast<unsigned>((width + kNextNThreads - 1) / kNextNThreads);
-    deferNextN(nextNStream(exactStream), count, capacity, blocks, "carry", reinterpret_cast<void *>(nextNCarryKernel),
+    deferNextN(nextNStream(exactStream), chain, count, capacity, blocks, reinterpret_cast<void *>(nextNCarryKernel),
         count, residuals, carry, width);
 }
 
