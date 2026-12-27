@@ -129,7 +129,8 @@ ServingBatchEvent GPUServingSession::eventOf(const Request &r) const
     event.prompt_ready_at = r.prompt_ready_at;
     event.prompt_tokens = static_cast<int>(r.request.prompt.size());
     event.completion_tokens = r.seat < 0 ? 0 : static_cast<int>(r.known.outputs());
-    event.prefix_cache_enabled = device_.reusesPrefixes();
+    // A lower tier belongs to the prefix cache, and gives prompts back also where the device has no room to index any.
+    event.prefix_cache_enabled = tier_ || device_.reusesPrefixes();
     if (const int cached = static_cast<int>(r.known.cached_tokens))
     {
         event.cached_prompt_tokens = cached;

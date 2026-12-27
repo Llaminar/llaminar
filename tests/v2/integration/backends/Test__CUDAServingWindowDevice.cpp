@@ -135,6 +135,7 @@ struct Server
             auto &h = heard[e.id];
             h.tokens.insert(h.tokens.end(), e.tokens.begin(), e.tokens.end());
             h.finish = e.finish;
+            if (e.cached_prompt_tokens) { EXPECT_TRUE(e.prefix_cache_enabled) << "clients would hear of no reuse"; }
             logits[e.id].insert(logits[e.id].end(), e.logits.begin(), e.logits.end());
             if (e.finished()) { cached += e.cached_prompt_tokens; from[e.pooled_source_tier] += e.cached_prompt_tokens; }
             if (e.prompt_ready_at && !e.finished() && permits) session.grant(e.id, 1 + static_cast<int>(e.id % 5));
