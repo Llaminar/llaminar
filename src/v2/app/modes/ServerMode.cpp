@@ -914,6 +914,16 @@ namespace llaminar2
                 flushPerfStatsFromEnv();
                 return 1;
             }
+            if (!seats)
+                if (const auto refusal = runner->oneAtATimeServingRefusal(); !refusal.empty())
+                {
+                    LOG_ERROR("Serving is refused: " << refusal);
+                    if (mpi_coordinated)
+                        runner->shutdownMPIWorkers();
+                    runner->shutdown();
+                    flushPerfStatsFromEnv();
+                    return 1;
+                }
             const std::string serving_mode = seats ? "continuous_batching" : "one_at_a_time";
             PerfStatsCollector::addCounter("server", "serving_path", 1.0, "startup", {},
                                            {{"path", serving_mode},

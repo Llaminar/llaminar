@@ -848,6 +848,13 @@ namespace llaminar2
         /** @brief Why servingBatchCapacity() is zero; empty when serving is supported. */
         virtual std::string servingBatchUnsupportedReason() const { return "unsupported runner"; }
         /**
+         * @brief Why this runner must not serve one request after the other; empty when that is allowed.
+         *
+         * A block drafter (DSpark) drafts from per-seat rings that only a paged serving session owns. The serial decode path has no admitted
+         * drafter request in a server, so serving it there would fail on the first request: refuse at startup instead.
+         */
+        virtual std::string oneAtATimeServingRefusal() const { return {}; }
+        /**
          * @brief Diagnostic: let requests ask for the logits behind their outputs. Call it before initialize().
          *
          * On a GPU they never leave the device otherwise, and keeping them needs memory and a kernel in the graph.

@@ -345,6 +345,7 @@ namespace llaminar2
         bool servingBatchIdle() const override;
         bool servingBatchHasRunnableWork() const override;
         std::string servingBatchUnsupportedReason() const override;
+        std::string oneAtATimeServingRefusal() const override;
         void recordServingLogits() override { records_serving_logits_ = true; }
         std::string servingBatchFailure() const override
         {
