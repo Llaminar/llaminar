@@ -489,12 +489,19 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
             };
             const auto sameFloats = [](const std::vector<float> &x, const std::vector<float> &y) { return x.size() == y.size() && !std::memcmp(x.data(), y.data(), x.size() * sizeof(float)); };
             const auto patch = [](auto &image, std::size_t offset, const auto *from, std::size_t count) { std::copy_n(from, count, image.begin() + std::ptrdiff_t(offset)); };
-            for (const unsigned count : {1u, 3u, 4u, most})
+            EXPECT_THROW((void)backend::NativeAttentionRowsGrid::prepare(device, std::span(programs).first(4), rowInputs, generation,
+                llaminar2::NativeCoResidencyReservation::none(), backend::PreAttentionRowsKind::Seats, &state, 0u), std::invalid_argument);
+            EXPECT_THROW((void)backend::NativeAttentionRowsGrid::prepare(device, std::span(programs).first(4), rowInputs, generation,
+                llaminar2::NativeCoResidencyReservation::none(), backend::PreAttentionRowsKind::Seats, &state, 3u), std::invalid_argument);
+            EXPECT_THROW((void)backend::NativeAttentionRowsGrid::prepare(device, std::span(programs).first(4), rowInputs, generation,
+                llaminar2::NativeCoResidencyReservation::none(), backend::PreAttentionRowsKind::Verifier, nullptr, 2u), std::invalid_argument);
+            struct Shape { unsigned count, width; };
+            for (const auto [count, width] : std::array<Shape, 9>{{{1u, 1u}, {3u, 1u}, {4u, 1u}, {most, 1u}, {2u, 2u}, {4u, 2u}, {most, 2u}, {most, 3u}, {most, most}}})
             {
-                SCOPED_TRACE(count);
+                SCOPED_TRACE("count=" + std::to_string(count) + " width=" + std::to_string(width));
                 CUDA_OK(cudaStreamSynchronize(stream_));
                 const auto body = backend::NativeAttentionRowsGrid::prepare(device, std::span(programs).first(count), rowInputs, generation,
-                    llaminar2::NativeCoResidencyReservation::none(), backend::PreAttentionRowsKind::Seats, &state);
+                    llaminar2::NativeCoResidencyReservation::none(), backend::PreAttentionRowsKind::Seats, &state, width);
                 llaminar2::CUDAGraphCapture served(stream_, ordinal);
                 ASSERT_TRUE(served.beginCapture());
                 body.record(stream_, generation);
@@ -502,12 +509,40 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
                 ASSERT_EQ(served.computeNodeCount(), 1u);
                 ASSERT_TRUE(served.instantiate());
                 struct Case { std::array<int, most> position; std::array<std::uint32_t, most> seat; };
-                for (const auto &c : std::vector<Case>{
-                         {{0, 2047, 5, 32767, 2048, 127}, {3, 0, 7, 1, 6, 2}},
-                         {{3, 3, 3, 3, 3, 3}, {5, 4, 3, 2, 1, 0}},               // Every row completes an entry.
-                         {{65663, 700, 65535, 127, 2051, 65662}, {0, 1, 2, 3, 4, 5}}, // Rows with one and with two waves of keys, the longer one first.
-                         {{127, 65663, 255, 65791, 1, 66000}, {7, 6, 5, 4, 3, 2}},
-                         {{2050, 40003, 10000, 0, 32765, 126}, {2, 7, 1, 4, 0, 6}}})
+                const auto runsOf = [&](std::initializer_list<int> starts, std::initializer_list<std::uint32_t> chosenSeats) {
+                    Case c{};
+                    auto ps = starts.begin();
+                    auto ss = chosenSeats.begin();
+                    for (unsigned r = 0; r < most; ++r)
+                    {
+                        const unsigned g = r / width, k = r % width;
+                        c.position[r] = ps[g] + int(k);
+                        c.seat[r] = ss[g];
+                    }
+                    return c;
+                };
+                std::vector<Case> cases;
+                if (width == 1u)
+                {
+                    cases = {
+                        {{0, 2047, 5, 32767, 2048, 127}, {3, 0, 7, 1, 6, 2}},
+                        {{3, 3, 3, 3, 3, 3}, {5, 4, 3, 2, 1, 0}},               // Every row completes an entry.
+                        {{65663, 700, 65535, 127, 2051, 65662}, {0, 1, 2, 3, 4, 5}}, // Rows with one and with two waves of keys, the longer one first.
+                        {{127, 65663, 255, 65791, 1, 66000}, {7, 6, 5, 4, 3, 2}},
+                        {{2050, 40003, 10000, 0, 32765, 126}, {2, 7, 1, 4, 0, 6}},
+                    };
+                }
+                else
+                {
+                    // Multi-row requests: unranked (no scoring, late index commit) and ranked, crossing mod-4, mod-128 and multi-wave boundaries.
+                    cases = {
+                        runsOf({2, 126, 254}, {5, 2, 7}),
+                        runsOf({0, 3, 127}, {1, 4, 0}),
+                        runsOf({2047, 32766, 65662}, {3, 0, 6}),
+                        runsOf({65662, 2, 2046}, {7, 1, 4}),
+                    };
+                }
+                for (const auto &c : cases)
                 {
                     SCOPED_TRACE(c.position[0]);
                     bool ranked = false;
@@ -593,12 +628,22 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
                         }
                     if (HasFailure()) break; // One case is enough; the sections behind this one still run.
                 }
+                if (width == 1u)
                 for (const int start : {700, 32764})
                 {
                     upload(positions, std::vector<std::int32_t>(most, start));
                     CUDA_OK(cudaStreamSynchronize(stream_));
                     const auto [warm, cold] = warmAndColdMicroseconds(stream_, [&] { return served.launch(); });
                     std::printf("PRE_ROWS_FLOW ratio=%d start=%d rows=%u seats mean_us_per_launch=%.1f cold=%.1f\n", ratio, start, count, warm, cold);
+                }
+                else
+                {
+                    const auto timingCase = runsOf({32764, 700, 2048}, {0, 1, 2});
+                    upload(seatOfRow, std::vector<std::uint32_t>(timingCase.seat.begin(), timingCase.seat.end()));
+                    upload(positions, std::vector<std::int32_t>(timingCase.position.begin(), timingCase.position.end()));
+                    CUDA_OK(cudaStreamSynchronize(stream_));
+                    const auto [warm, cold] = warmAndColdMicroseconds(stream_, [&] { return served.launch(); });
+                    std::printf("PRE_ROWS_FLOW ratio=%d rows=%u width=%u seats mean_us_per_launch=%.1f cold=%.1f\n", ratio, count, width, warm, cold);
                 }
             }
         }

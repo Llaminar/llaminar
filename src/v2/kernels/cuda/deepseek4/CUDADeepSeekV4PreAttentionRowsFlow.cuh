@@ -22,7 +22,8 @@
  * context in slot order and then all rows of the block (DeepSeekV4DSparkBlockAttention.h), and the ring stays as it is. See `Block`.
  *
  * The rows of a serving body belong to different requests. Each has its own position, and its state is that of its seat: raw window and carry in
- * a bank with a place for each seat, pool entries and index keys in the pages of the session. No row sees another one. See `Seats`.
+ * a bank with a place for each seat, pool entries and index keys in the pages of the session. With drafts a request has several consecutive rows,
+ * and as many as every other one: they see each other like the rows of one forward. No row sees those of another request. See `Seats`.
  * Included after CUDADeepSeekV4PreAttentionFlow.cuh.
  */
 #pragma once
@@ -50,6 +51,7 @@ namespace llaminar2::deepseek4::cuda
         PreAttentionRow row[decode_flow::PreAttentionRowsSchedule::kMaxRows];
         decode_flow::PreAttentionRowInputs *inputs; ///< One per row.
         PreAttentionSeats seats;                    ///< Of a serving body only.
+        unsigned width = 1;                         ///< Of a serving body: rows of each request, one behind the other.
     };
     namespace pre_attention_flow
     {
@@ -325,7 +327,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
     }
 
     /**
-     * @brief foldRows() for rows of different requests: each one is a forward of its own.
+     * @brief foldRows() for a serving body: the rows of each request are a forward of its own.
      * @param at Position of a row. @param banks Its seatBanksOf(). @param from What they are banks of.
      */
     template <int Dim, CompressedStream Kind, IndexerStorage Storage, class At, class Banks, class Completes, class Await, class Ready>
@@ -333,10 +335,9 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                                               cuda_detail::CompressorIntervalScratch &bank)
     {
 #pragma unroll 1
-        for (unsigned r = 0; r < all.rows; ++r)
-            if (completes(r))
-                foldRows<Dim, Kind, Storage>(1u, int(at(r)), [&](unsigned) { return banks(r); }, [](unsigned) { return true; }, [&](unsigned) { await(r); },
-                                             [&](unsigned) { ready(r); }, false, nullptr, bank, SeatHome{all, from, r});
+        for (unsigned first = 0; first < all.rows; first += all.table.width)
+            foldRows<Dim, Kind, Storage>(all.table.width, int(at(first)), [&](unsigned r) { return banks(first + r); }, [&](unsigned r) { return completes(first + r); },
+                                         [&](unsigned r) { await(first + r); }, [&](unsigned r) { ready(first + r); }, false, nullptr, bank, SeatHome{all, from, first});
     }
     /** @brief commitRows() for rows of different requests. @param of seatStateOf() of a row. */
     template <int Dim, CompressedStream Kind, IndexerStorage Storage, class At, class Banks, class Of, class Completes, class Await, class Ready>
@@ -549,9 +550,9 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
     /** Where the row of a key is: a pool entry (>= 0), a ring slot (~slot), nowhere, or the projection of row j of this forward. */
     constexpr int kDead = INT_MIN, kForward = INT_MIN + 1;
     __device__ __forceinline__ bool ofForward(int id) { return unsigned(id - kForward) < kMaxRows; }
-    /** @param r Row that reads. @param position Its position. */
-    template <bool Selected, bool Block, bool Seats>
-    __device__ __forceinline__ void fetchRowSlots(const sparse::StripPlan &strip, unsigned r, int position, int first, int count, const flow::Packet *shortlist, unsigned tag, int *slots)
+    /** @param r Row that reads. @param before Rows of its request in front of it. @param position Its position. */
+    template <bool Selected, bool Block>
+    __device__ __forceinline__ void fetchRowSlots(const sparse::StripPlan &strip, unsigned r, unsigned before, int position, int first, int count, const flow::Packet *shortlist, unsigned tag, int *slots)
     {
         const int t = threadIdx.x, index = first + t;
         if (t < count)
@@ -565,7 +566,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
             else if (index < strip.raw)
             {
                 const int back = strip.raw - 1 - index; // Distance from the row that reads.
-                slot = back <= (Seats ? 0 : int(r)) ? kForward + (int(r) - back) : ~((position - back) & 127);
+                slot = back <= int(before) ? kForward + (int(r) - back) : ~((position - back) & 127);
             }
             else if (index < strip.live)
             {
@@ -646,12 +647,12 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
     }
     /** @brief stageValues() with the rows of this forward. */
     template <bool Selected, bool Block, bool Seats>
-    __device__ __forceinline__ void stageValueRows(const SparseAttentionArgs &a, const Forward &all, unsigned r, const AttentionPlan &p, unsigned task, int base, ValueBank &s)
+    __device__ __forceinline__ void stageValueRows(const SparseAttentionArgs &a, const Forward &all, unsigned r, unsigned before, const AttentionPlan &p, unsigned task, int base, ValueBank &s)
     {
         const int slice = task & 7, chunk = task / (8 * p.strip.groups);
         const int first = chunk * p.strip.per + base, count = min(10, min(p.strip.per - base, p.strip.tiles - first));
         const int i = threadIdx.x / 16, j = threadIdx.x & 15, d = slice * 64 + 4 * j;
-        fetchRowSlots<Selected, Block, Seats>(p.strip, Block ? all.rows : r, p.position, first * 16, count * 16, all.banks[r].shortlist, all.tag(r), s.slot[0]);
+        fetchRowSlots<Selected, Block>(p.strip, Block ? all.rows : r, before, p.position, first * 16, count * 16, all.banks[r].shortlist, all.tag(r), s.slot[0]);
 #pragma unroll 1
         for (int from = 0; from < count; from += 5)
         {
@@ -723,7 +724,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         static_assert(kMaxRows * kValueBlocks <= kKept * (Schedule::kMinimumGrid - kReserved - Schedule::kRowBlocks - decode_flow::kResidualWorkers));
     };
 
-    /** @tparam Selected Whether the layer reads a shortlist of its compressed pool. @tparam Block Rows of a draft block instead of verifier rows. @tparam Seats Rows of different requests. */
+    /** @tparam Selected Whether the layer reads a shortlist of its compressed pool. @tparam Block Rows of a draft block instead of verifier rows. @tparam Seats Rows of a serving body, PreAttentionRowTable::width for each request. */
     template <bool Selected, bool Block = false, bool Seats = false>
     __device__ __forceinline__ void execute(const DecodeIngressArgs &args, const ResidentSparseDecode &sparseArgs, const DecodeOutputArgs &after, const Weights &exact,
                                             const PreAttentionRowTable &table, Bank *banks, unsigned rows, std::uint8_t *storage)
@@ -758,11 +759,17 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         const auto b = [&] { return parked(frame.block); };
         const auto start = [&] { return parked(frame.start); };
         const auto at = [&](unsigned r) { return Seats ? parked(frame.position[r]) : start() + r; };
+        // Rows of the same request in front of row r, and the first one of that request.
+        const auto before = [&](unsigned r) { return Seats ? r % table.width : r; };
+        const auto first = [&](unsigned r) { return r - before(r); };
         __syncthreads();
         all.phase(0).arrive(Opened);
         // One block tests the positions, too: for all others the loads would be a second trip to memory before their first request.
-        // The rows of a serving body have positions of their own.
-        if (!Seats && flow::again(blockIdx.x + 1u) == gridDim.x && threadIdx.x < rows && unsigned(*all[threadIdx.x].position) != start() + threadIdx.x) cuda_detail::invalidDeviceState();
+        // In a serving body each request has a run of its own.
+        if (flow::again(blockIdx.x + 1u) == gridDim.x && threadIdx.x < rows &&
+            (unsigned(*all[threadIdx.x].position) != at(first(threadIdx.x)) + before(threadIdx.x) ||
+             (Seats && parked(frame.seat[threadIdx.x]) != parked(frame.seat[first(threadIdx.x)]))))
+            cuda_detail::invalidDeviceState();
         const auto compressed = [&] { return Selected || (!Block && args.compressedAttention.pool.pool); };
         static_assert(!(Block && (Selected || Seats)));
         if (Block && (args.compressedAttention.pool.pool || sparseArgs.attention.access != CompressedAccess::None)) cuda_detail::invalidDeviceState();
@@ -900,11 +907,13 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                 if (lastEntry != ~0u && first + kKeysPerTask > start() / 4u) all.phase(lastEntry).await(IndexCommit, 1u);
                 stageScoreKeys(indexer, most, first, bank);
             };
-            // Rows of different requests have keys of their own.
-            const auto stageOwn = [&](unsigned r, unsigned first) {
-                if (completes(r) && first + kKeysPerTask > at(r) / 4u) all.phase(r).await(IndexCommit, 1u);
+            // Different requests have keys of their own.
+            const auto stageOwn = [&](unsigned r, unsigned from) {
+#pragma unroll 1
+                for (unsigned j = first(r); j <= r; ++j)
+                    if (completes(j) && from + kKeysPerTask > at(j) / 4u) all.phase(j).await(IndexCommit, 1u);
                 const unsigned seat = parked(frame.seat[r]), visible = visibleKeys(r);
-                stageScoreKeys([&](unsigned k) { return static_cast<const std::uint8_t *>(table.seats.indexer.entries.at(seat, k < visible ? k : 0u)); }, first, bank);
+                stageScoreKeys([&](unsigned k) { return static_cast<const std::uint8_t *>(table.seats.indexer.entries.at(seat, k < visible ? k : 0u)); }, from, bank);
             };
             const bool early = !Seats && own < most && own + kKeysPerTask <= start() / 4u;
             if (early) stageScoreKeys(indexer, most, own, bank);
@@ -1060,15 +1069,15 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
             // Entries that rows up to r complete in this forward.
             const auto awaitEntries = [&](unsigned r) {
 #pragma unroll 1
-                for (unsigned j = Seats ? r : 0u; j <= r; ++j)
+                for (unsigned j = first(r); j <= r; ++j)
                     if (completes(j)) all.phase(j).await(EntryReady, 1u);
             };
             // With a shortlist, awaitEntries() is left to the caller: only the shortlist tells which task reads a new entry.
-            const auto awaitRows = [&](const AttentionPlan &plan, unsigned r, int first, int count) {
-                const int last = first + count - 1, raw = plan.strip.raw;
-                if (first < raw && last >= raw - (Block ? int(rows) : Seats ? 1 : 1 + int(r)))
+            const auto awaitRows = [&](const AttentionPlan &plan, unsigned r, int from, int count) {
+                const int last = from + count - 1, raw = plan.strip.raw;
+                if (from < raw && last >= raw - (Block ? int(rows) : 1 + int(before(r))))
 #pragma unroll 1
-                    for (unsigned j = Seats ? r : 0u; j < (Block ? rows : r + 1u); ++j) all.phase(j).await(RawReady, 1u);
+                    for (unsigned j = Block ? 0u : first(r); j < (Block ? rows : r + 1u); ++j) all.phase(j).await(RawReady, 1u);
                 if (Selected && last >= raw) all.phase(r).await(Picking, 1u);
                 if (!Selected && last >= plan.strip.live - 1) awaitEntries(r);
             };
@@ -1127,9 +1136,9 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                             const unsigned task = plan().task(job, 10 * wave());
                             const int tile = task / plan().strip.groups;
                             awaitRows(plan(), now(), tile * 16, 16);
-                            fetchRowSlots<Selected, Block, Seats>(plan().strip, Block ? rows : now(), plan().position, tile * 16, 16, banks[now()].shortlist, all.tag(now()), slots);
+                            fetchRowSlots<Selected, Block>(plan().strip, Block ? rows : now(), before(now()), plan().position, tile * 16, 16, banks[now()].shortlist, all.tag(now()), slots);
                             // Entries from there on are completed by this forward. All other key tasks go on without them.
-                            if (Selected && __syncthreads_or(slots[threadIdx.x & 15u] >= int((Seats ? at(now()) : start()) / 4u))) awaitEntries(now());
+                            if (Selected && __syncthreads_or(slots[threadIdx.x & 15u] >= int((Seats ? at(first(now())) : start()) / 4u))) awaitEntries(now());
                             stageKeys<Seats>(sparseArgs.attention, all, now(), slots[threadIdx.x & 15u], bank.keys[threadIdx.x >> 5]);
                             __syncthreads();
                             if (!wave()) all.phase(now()).await(Heads, heads);
@@ -1156,7 +1165,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                         float m = 0.f, l = 0.f, o[4] = {};
                         awaitRows(plan(), now(), 0, plan().strip.live);
                         if (Selected) awaitEntries(now()); // A value task reads one slice of every row.
-                        stageValueRows<Selected, Block, Seats>(sparseArgs.attention, all, now(), plan(), task(), 10 * wave(), bank);
+                        stageValueRows<Selected, Block, Seats>(sparseArgs.attention, all, now(), before(now()), plan(), task(), 10 * wave(), bank);
                         all.phase(now()).await(Logits, scored());
                         if (!Selected && wave()) kept.load(m, l, o);
                         multiplyValues(operands(), plan(), task(), 10 * wave(), bank, scores(), m, l, o, Results{banks[now()].discarded, true});

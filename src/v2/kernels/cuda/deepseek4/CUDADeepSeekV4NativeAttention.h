@@ -152,12 +152,13 @@ namespace llaminar2::deepseek4::cuda
          * @param rows Sealed one-row dataflows at consecutive positions, with consecutive banks and buffers of their own.
          * @param inputs One per row, cleared together with the banks.
          * @param seats For PreAttentionRowsKind::Seats: replaces the committed state that the rows were sealed with.
+         * @param width With seats: consecutive rows of each request. They see each other.
          * @throws std::invalid_argument For rows of different layers, shared banks or buffers, or a device without a resident block for every job.
          */
         [[nodiscard]] static NativeAttentionRowsGrid prepare(DeviceId device, std::span<const NativeAttentionProgram> rows,
             decode_flow::PreAttentionRowInputs *inputs, std::uint64_t workspaceGeneration,
             NativeCoResidencyReservation reserve = NativeCoResidencyReservation::none(), PreAttentionRowsKind kind = PreAttentionRowsKind::Verifier,
-            const PreAttentionSeats *seats = nullptr);
+            const PreAttentionSeats *seats = nullptr, unsigned width = 1);
         void record(void *stream, std::uint64_t workspaceGeneration) const;
     private:
         struct Impl;

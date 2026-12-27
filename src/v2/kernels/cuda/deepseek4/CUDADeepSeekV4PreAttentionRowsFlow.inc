@@ -101,7 +101,7 @@ namespace llaminar2::deepseek4::cuda
 
     NativeAttentionRowsGrid NativeAttentionRowsGrid::prepare(DeviceId device, std::span<const NativeAttentionProgram> rows,
         decode_flow::PreAttentionRowInputs *inputs, std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve, PreAttentionRowsKind kind,
-        const PreAttentionSeats *seats)
+        const PreAttentionSeats *seats, unsigned width)
     {
         const auto require = [](bool ok, const char *what) {
             if (!ok) throw std::invalid_argument(std::string("DeepSeek-V4 pre-attention rows: ") + what);
@@ -164,7 +164,7 @@ namespace llaminar2::deepseek4::cuda
         require(!draft || (!first.indexed && first.attention.access == CompressedAccess::None && !base.ingress.compressedAttention.pool.pool),
             "a draft block has a raw window only");
         const bool serving = kind == PreAttentionRowsKind::Seats;
-        require(serving == (seats != nullptr), "the rows of a serving body, and no others, need the state of their seats");
+        require(serving == (seats != nullptr) && (serving || width == 1u), "the rows of a serving body, and no others, need the state of their seats");
         if (serving)
         {
             const auto whole = [&](const PreAttentionSeats::Compressor &c, const CompressorGeometry &g) {
@@ -173,7 +173,9 @@ namespace llaminar2::deepseek4::cuda
             const auto &compressor = base.ingress.compressedAttention.pool, &keys = base.ingress.compressedIndexer.pool;
             require(seats->seat && seats->ring && reinterpret_cast<std::uintptr_t>(seats->ring) % 4u == 0u && (!compressor.pool || whole(seats->attention, compressor.geometry)) &&
                 (!first.indexed || whole(seats->indexer, keys.geometry)), "a serving body needs the raw window, the carry and the pages of its seats");
+            require(width && count % width == 0u, "every request of a serving body needs the same number of rows");
             table.seats = *seats;
+            table.width = width;
         }
         const auto function = serving ? first.indexed ? reinterpret_cast<const void *>(&deepSeekV4PreAttentionRowsFlowSeatsCSA) : reinterpret_cast<const void *>(&deepSeekV4PreAttentionRowsFlowSeatsWindowOrHCA)
                                       : draft ? reinterpret_cast<const void *>(&deepSeekV4PreAttentionRowsFlowDraftBlock) : first.indexed ? reinterpret_cast<const void *>(&deepSeekV4PreAttentionRowsFlowCSA)
