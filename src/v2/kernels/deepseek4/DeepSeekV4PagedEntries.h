@@ -52,6 +52,25 @@ struct PagedEntries
     }
 };
 
+/**
+ * @brief State of the one request whose prompt piece a kernel computes, or nothing.
+ *
+ * Without a seat the pointers beside it name the state of the only request, as one block. With a seat they name a bank with a place for each
+ * seat, and the pool lies in pages. The seat is device data, so a captured kernel serves whichever request the window has planned.
+ */
+struct PieceSeat
+{
+    const std::uint32_t *seat = nullptr;
+    PagedEntries entries{};
+    /** @return Address of pool entry @p k. @param pool, bytes The pool in one block and its entry size. */
+    template <class Byte> SERVING_PAGE_RULE Byte *entry(Byte *pool, std::uint32_t k, std::size_t bytes) const
+    {
+        return seat ? static_cast<Byte *>(entries.at(*seat, k)) : pool + std::size_t(k) * bytes;
+    }
+    /** @return Elements in front of the place of the request in a bank with @p each elements for a seat. */
+    SERVING_PAGE_RULE std::size_t skip(std::size_t each) const { return seat ? std::size_t(*seat) * each : 0u; }
+};
+
 /** @brief State of the requests of a serving session, for one layer on one card. Which seat a row computes is device data. */
 struct PreAttentionSeats
 {

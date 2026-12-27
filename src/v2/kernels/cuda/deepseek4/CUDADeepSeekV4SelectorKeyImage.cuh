@@ -30,7 +30,7 @@ __device__ __forceinline__ void publishKeyImage(const IndexerTopKArgs &args, uns
     // One warp copies one record: 32 words and, by lane 0, the scale.
     for (unsigned k = pre_attention::block() * 8u + tid / 32u; k < keys; k += pre_attention::stride() * 8u)
     {
-        const auto *const from = reinterpret_cast<const unsigned *>(args.pool + std::size_t(k) * kHopperIndexerFormat.entryBytes());
+        const auto *const from = reinterpret_cast<const unsigned *>(args.paged.entry(args.pool, k, kHopperIndexerFormat.entryBytes()));
         reinterpret_cast<unsigned *>(image.codes + std::size_t(k) * 128u)[lane] = from[lane];
         if (!lane) reinterpret_cast<unsigned *>(image.codes + std::size_t(image.capacity) * 128u)[k] = from[kHopperIndexerFormat.scaleOffset() / 4];
     }

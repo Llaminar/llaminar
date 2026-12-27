@@ -362,7 +362,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
             for (auto r = first + blockIdx.x; r < rows; r += gridDim.x)
             {
                 const auto p = cuda_detail::contiguousStart(a.raw.positions, static_cast<int>(r));
-                cuda_detail::packRawRingRow(a.raw, static_cast<int>(r), p + static_cast<int>(r), scratch.raw);
+                cuda_detail::packRawRingRow<true>(a.raw, static_cast<int>(r), p + static_cast<int>(r), scratch.raw);
                 __syncthreads();
             }
         }

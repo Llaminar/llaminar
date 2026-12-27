@@ -527,8 +527,8 @@ struct CompressorIntervalScratch
  * @param block Absolute interval known to have completed.
  * @param bank Exclusive CTA storage, already joined after its preceding use.
  */
-/** @brief Finalize the original ordered channel vector, irrespective of how its live tiles were produced. */
-template <class PoolArgs>
+/** @brief Finalize the original ordered channel vector, irrespective of how its live tiles were produced. @tparam Piece Whether @p a may name the seat of a prompt piece. */
+template <bool Piece = false, class PoolArgs>
 __device__ __forceinline__ void finishCompletedCompressorInterval(const PoolArgs &a, int block,
     float sq, CompressorIntervalScratch &bank, int destination = -1)
 {
@@ -552,7 +552,9 @@ __device__ __forceinline__ void finishCompletedCompressorInterval(const PoolArgs
     }
     __syncthreads();
     const int outputBlock = std::is_same_v<PoolArgs, CompressorPoolArgs> ? block : destination;
-    std::uint8_t *entry = a.pool + static_cast<std::size_t>(outputBlock) * g.entryBytes();
+    std::uint8_t *entry;
+    if constexpr (Piece) entry = a.paged.entry(a.pool, static_cast<std::uint32_t>(outputBlock), g.entryBytes());
+    else entry = a.pool + static_cast<std::size_t>(outputBlock) * g.entryBytes();
     if (g.stream == CompressedStream::Attention)
         packKVShared({d, g.ropeDim}, vec, exponents, entry);
     else
@@ -562,7 +564,7 @@ __device__ __forceinline__ void finishCompletedCompressorInterval(const PoolArgs
     }
 }
 
-template <class PoolArgs>
+template <bool Piece = false, class PoolArgs>
 __device__ __forceinline__ void publishCompletedCompressorInterval(const PoolArgs &a, int start, int block,
     CompressorIntervalScratch &bank, int destination = -1)
 {
@@ -574,13 +576,19 @@ __device__ __forceinline__ void publishCompletedCompressorInterval(const PoolArg
     const int d = g.headDim;
     const int first = block * g.ratio;
     const int entries = g.overlap() ? 2 * g.ratio : g.ratio;
+    // The seat is read anew at every use: the fold has no register free for its offset.
+    const auto carried = [&](int p, int ch) {
+        const auto cell = static_cast<unsigned>(p % states) * static_cast<unsigned>(width) + static_cast<unsigned>(ch);
+        if constexpr (Piece) return static_cast<unsigned>(a.paged.skip(static_cast<std::size_t>(states) * width)) + cell;
+        else return cell;
+    };
     // Projection of position p: the chunk scratch, else the carried state.
     const auto kvAt = [&](int p, int ch) {
         return p >= start ? a.kv[static_cast<std::size_t>(p - start) * width + ch]
-                          : a.stateKV[static_cast<std::size_t>(p % states) * width + ch];
+                          : a.stateKV[carried(p, ch)];
     };
     const auto scoreAt = [&](int p, int ch) {
-        if (p < start) return a.stateScore[static_cast<std::size_t>(p % states) * width + ch];
+        if (p < start) return a.stateScore[carried(p, ch)];
         const float local = a.score[static_cast<std::size_t>(p - start) * width + ch];
         if constexpr (std::is_same_v<PoolArgs, CompressorPoolArgs>)
             return local + a.ape[static_cast<std::size_t>(p % g.ratio) * width + ch];
@@ -612,7 +620,7 @@ __device__ __forceinline__ void publishCompletedCompressorInterval(const PoolArg
         vec[c] = value;
         sq = fmaf(value, value, sq);
     }
-    finishCompletedCompressorInterval(a, block, sq, bank, destination);
+    finishCompletedCompressorInterval<Piece>(a, block, sq, bank, destination);
 }
 
 /** @brief Fixed prefill writers still use one CTA's exclusive compact-pool scratch. */

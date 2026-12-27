@@ -287,7 +287,7 @@ PrefillIngressProgram PrefillIngressProgram::seal(DeviceId device, const Prefill
             : (g.ratio == 4 || g.ratio == 128) && g.ropeDim == p.rope.ropeDim &&
                 PackedKVEntryFormat{g.headDim, g.ropeDim}.valid();
         if (!original || !same(p.extent) || !p.positions || p.positions != b.rawFinish.positions ||
-            p.kv != original->kv.output || p.score != original->score.output || !p.ape || !p.gain || !p.pool ||
+            p.kv != original->kv.output || p.score != original->score.output || !p.ape || !p.gain || !p.pool || (p.paged.seat && !p.paged.entries.table) ||
             !state->stateKV || !state->stateScore || state->stateKV == state->stateScore ||
             p.stateKV != state->stateKV || p.stateScore != state->stateScore || g.stream != kind ||
             g.headDim <= 0 || g.headDim > kMaxHeadDim || g.poolRows <= 0 || !format ||

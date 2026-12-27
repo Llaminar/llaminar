@@ -101,13 +101,13 @@ __device__ __forceinline__ void stageCountedSparseRecords(const SparseAttentionA
         if (index < rawCount)
         {
             const int pos = rawFirst + index;
-            if (pos < start) source = a.rawRing + static_cast<std::size_t>(pos % a.window) * entryBytes;
+            if (pos < start) source = a.rawRing + (a.paged.skip(a.window) + static_cast<std::size_t>(pos % a.window)) * entryBytes;
         }
         else
         {
             int record = index - rawCount;
             if (a.access == CompressedAccess::Selected) record = a.selected[static_cast<std::size_t>(r) * a.topK + record];
-            if (record >= 0) source = a.pool + static_cast<std::size_t>(record) * entryBytes;
+            if (record >= 0) source = a.paged.entry(a.pool, static_cast<std::uint32_t>(record), entryBytes);
         }
         if (source)
         {

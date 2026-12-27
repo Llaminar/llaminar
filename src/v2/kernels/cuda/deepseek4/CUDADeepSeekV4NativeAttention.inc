@@ -484,7 +484,8 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
             identity.count || m != 1 || a.keyChunks != kDeepSeekV4SparseAttentionChunks || !a.partial) ||
         identity.first_physical_row != 0 || identity.repeats_per_row != 1 || !same(a.extent) || !same(raw.extent) ||
         !a.positions || raw.positions != a.positions || !a.query || !a.chunkKV || raw.kv != a.chunkKV || !a.rawRing ||
-        raw.ring != a.rawRing || !a.output || !a.sinks || !a.format.valid() || a.format.headDim > kMaxHeadDim ||
+        raw.ring != a.rawRing || raw.paged.seat != a.paged.seat || (a.paged.seat && (!prefill || (a.pool && !a.paged.entries.table))) ||
+        (b.indexer && (b.indexer->paged.seat != a.paged.seat || (a.paged.seat && !b.indexer->paged.entries.table))) || !a.output || !a.sinks || !a.format.valid() || a.format.headDim > kMaxHeadDim ||
         a.format.ropeDim != a.rope.ropeDim || raw.format.headDim != a.format.headDim || raw.format.ropeDim != a.format.ropeDim ||
         a.window <= 0 || raw.window != a.window || a.heads <= 0 ||
         (a.access != CompressedAccess::None && (!a.pool || a.ratio <= 0)) ||
@@ -536,7 +537,7 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
     if (b.originalWo)
     {
         const auto &output = *b.originalWo;
-        if (!output.raw || !same(output.raw->extent) || output.raw->ring != raw.ring || output.raw->kv != raw.kv ||
+        if (!output.raw || !same(output.raw->extent) || output.raw->ring != raw.ring || output.raw->paged.seat != raw.paged.seat || output.raw->kv != raw.kv ||
             output.raw->window != raw.window || output.raw->positions != raw.positions ||
             output.raw->format.headDim != raw.format.headDim || output.raw->format.ropeDim != raw.format.ropeDim ||
             !output.splitPlanes.empty() || output.lowRank.input != a.output ||
@@ -594,7 +595,7 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
         const auto &out = f->projection;
         if (out.bf16Sum != packedSum ||
             out.rows.captureIdentity() != identity || out.raw.positions != raw.positions ||
-            out.raw.ring != raw.ring || out.raw.kv != raw.kv || out.raw.window != raw.window ||
+            out.raw.ring != raw.ring || out.raw.paged.seat != raw.paged.seat || out.raw.kv != raw.kv || out.raw.window != raw.window ||
             out.stripe.input != a.output || f->stripeActivation != reinterpret_cast<std::uint16_t *>(a.output) ||
             reinterpret_cast<std::uintptr_t>(f->stripeActivation) % kSplitOutputAlignment ||
             !out.stripe.groups || std::uint64_t(out.stripe.groups)*out.stripe.reduction !=

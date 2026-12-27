@@ -184,7 +184,7 @@ namespace llaminar2::deepseek4::cuda::ingress
         bank.vec[threadIdx.x] = v0;
         bank.vec[threadIdx.x + Width / 2] = v1;
         const float sq = fmaf(v1, v1, fmaf(v0, v0, 0.0f));
-        cuda_detail::finishCompletedCompressorInterval(a, block, sq, bank);
+        cuda_detail::finishCompletedCompressorInterval<true>(a, block, sq, bank);
     }
 
     /** @brief Publish completed intervals from old carry before any CTA overwrites a surviving slot. */
@@ -210,7 +210,7 @@ namespace llaminar2::deepseek4::cuda::ingress
                     block * 128 >= start)
                     publishFreshR128Interval(a, start, block, *bank);
                 else
-                    cuda_detail::publishCompletedCompressorInterval(a, start, block, *bank);
+                    cuda_detail::publishCompletedCompressorInterval<true>(a, start, block, *bank);
             }
             else cuda_detail::publishCompletedCompressorInterval(a, start, block);
             __syncthreads(); // All readers of this CTA's packed-entry scratch complete before it is reused.
@@ -220,13 +220,14 @@ namespace llaminar2::deepseek4::cuda::ingress
         if (after != first) grid.sync();
         const int keep = min(static_cast<int>(rows), g.stateRows());
         const auto width = static_cast<unsigned>(g.projectionWidth());
+        const auto home = a.paged.skip(static_cast<std::size_t>(g.stateRows()) * width);
         for (auto cell = blockIdx.x * blockDim.x + threadIdx.x; cell < static_cast<unsigned>(keep) * width;
              cell += gridDim.x * blockDim.x)
         {
             const unsigned col = cell % width;
             const int pos = end - keep + static_cast<int>(cell / width);
             const auto from = static_cast<std::size_t>(pos - start) * width + col;
-            const auto into = static_cast<std::size_t>(pos % g.stateRows()) * width + col;
+            const auto into = home + static_cast<std::size_t>(pos % g.stateRows()) * width + col;
             state.stateKV[into] = a.kv[from];
             state.stateScore[into] = a.score[from] + a.ape[static_cast<std::size_t>(pos % g.ratio) * width + col];
         }
@@ -289,7 +290,7 @@ namespace llaminar2::deepseek4::cuda::ingress
                 if (!published)
                 {
                     if constexpr (Width == 128u) warp_rows::publishCarriedR4Interval(a, range.start, block, bank);
-                    else cuda_detail::publishCompletedCompressorInterval(a, range.start, block, bank);
+                    else cuda_detail::publishCompletedCompressorInterval<true>(a, range.start, block, bank);
                 }
                 __syncthreads();
             }
@@ -299,13 +300,14 @@ namespace llaminar2::deepseek4::cuda::ingress
         if (range.after != range.first) grid.sync();
         const int keep = min(static_cast<int>(rows), g.stateRows()), end = range.start + static_cast<int>(rows);
         const auto width = static_cast<unsigned>(g.projectionWidth());
+        const auto home = a.paged.skip(static_cast<std::size_t>(g.stateRows()) * width);
         for (auto cell = blockIdx.x * blockDim.x + threadIdx.x; cell < static_cast<unsigned>(keep) * width;
              cell += gridDim.x * blockDim.x)
         {
             const unsigned col = cell % width;
             const int pos = end - keep + static_cast<int>(cell / width);
             const auto from = static_cast<std::size_t>(pos - range.start) * width + col;
-            const auto into = static_cast<std::size_t>(pos % g.stateRows()) * width + col;
+            const auto into = home + static_cast<std::size_t>(pos % g.stateRows()) * width + col;
             state.stateKV[into] = a.kv[from];
             state.stateScore[into] = a.score[from] + a.ape[static_cast<std::size_t>(pos % g.ratio) * width + col];
         }

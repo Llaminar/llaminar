@@ -38,6 +38,7 @@
 #include "DeepSeekV4ShortlistStripe.cuh"
 
 #include "DeepSeekV4KVFormat.h"
+#include "DeepSeekV4PagedEntries.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -232,6 +233,7 @@ struct CompressorPoolArgs
     RopePolicy rope;                         ///< Rotation at block position b * ratio.
     std::uint8_t *pool = nullptr;            ///< [poolRows, entryBytes] packed completed entries.
     const CPUPagedRows *pages = nullptr;     ///< CPU serving: the entries of one request in its pages, instead of pool.
+    PieceSeat paged{};                       ///< CUDA serving: the request of a prompt piece. Decode rows use PreAttentionSeats.
 };
 
 /**
@@ -248,6 +250,7 @@ struct RawStoreArgs
     const std::int32_t *positions = nullptr; ///< [rows] contiguous absolute positions.
     const float *kv = nullptr;               ///< [rows, headDim] QAT-rounded kv.
     std::uint8_t *ring = nullptr;            ///< [window, entryBytes].
+    PieceSeat paged{};                       ///< As in CompressorPoolArgs; it has no entries here.
 };
 
 /**
@@ -279,6 +282,7 @@ struct IndexerTopKArgs
     unsigned stripeDegree = 0, stripeRank = 0; ///< Joined peer exchange only; local selection owns every row.
     const CPUPagedRows *pages = nullptr;     ///< CPU serving: the keys of one request in its pages, instead of pool.
     unsigned tailTile = 0;                   ///< Select only for the chunk's last rows from a multiple of this; 0 = every row.
+    PieceSeat paged{};                       ///< As in CompressorPoolArgs.
 };
 
 /** @brief Threads per GPU indexer-score CTA; each thread scores one pool block per sweep. */
@@ -453,6 +457,7 @@ struct SparseAttentionArgs
     const std::int32_t *rankMajor = nullptr;
     const CPUPagedRows *pages = nullptr;     ///< CPU serving: the compressed kv of one request in its pages, instead of pool.
     unsigned tailTile = 0;                   ///< Joined prefill: attend only for the last rows from a multiple of this; 0 = every row.
+    PieceSeat paged{};                       ///< As in CompressorPoolArgs. A layer without a pool has a seat for its raw window.
 };
 
 /**
