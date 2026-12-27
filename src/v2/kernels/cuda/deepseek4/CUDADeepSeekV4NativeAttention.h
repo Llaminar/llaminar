@@ -23,6 +23,7 @@
 
 #include "kernels/common/DeviceRowRange.h"
 #include "kernels/deepseek4/DeepSeekV4Kernels.h"
+#include "kernels/deepseek4/DeepSeekV4PagedEntries.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillDecodedKV.h"
 
 #include <memory>
@@ -134,7 +135,21 @@ namespace llaminar2::deepseek4::cuda
     enum class PreAttentionRowsKind
     {
         Verifier,  ///< Decode rows at consecutive positions: a row sees the rows before it, and all commit their attention state.
-        DraftBlock ///< Rows of a draft block: every row sees the committed window and the whole block, and nothing is committed.
+        DraftBlock,///< Rows of a draft block: every row sees the committed window and the whole block, and nothing is committed.
+        Seats      ///< Decode rows of different requests at any positions: a row sees and commits the state of its own seat only.
+    };
+    /** @brief State of the requests of a serving session, for one layer. Which seat a row computes is device data. */
+    struct PreAttentionSeats
+    {
+        /** @brief One compressor: its carry with a place for each seat, and its entries in the pages. */
+        struct Compressor
+        {
+            float *kv = nullptr, *score = nullptr;
+            PagedEntries entries{};
+        };
+        const std::uint32_t *seat = nullptr;   ///< Of each row.
+        std::uint8_t *ring = nullptr;          ///< seats x window x entry.
+        Compressor attention{}, indexer{};     ///< Unused ones are empty.
     };
 
     /**
@@ -147,11 +162,13 @@ namespace llaminar2::deepseek4::cuda
         /**
          * @param rows Sealed one-row dataflows at consecutive positions, with consecutive banks and buffers of their own.
          * @param inputs One per row, cleared together with the banks.
+         * @param seats For PreAttentionRowsKind::Seats: replaces the committed state that the rows were sealed with.
          * @throws std::invalid_argument For rows of different layers, shared banks or buffers, or a device without a resident block for every job.
          */
         [[nodiscard]] static NativeAttentionRowsGrid prepare(DeviceId device, std::span<const NativeAttentionProgram> rows,
             decode_flow::PreAttentionRowInputs *inputs, std::uint64_t workspaceGeneration,
-            NativeCoResidencyReservation reserve = NativeCoResidencyReservation::none(), PreAttentionRowsKind kind = PreAttentionRowsKind::Verifier);
+            NativeCoResidencyReservation reserve = NativeCoResidencyReservation::none(), PreAttentionRowsKind kind = PreAttentionRowsKind::Verifier,
+            const PreAttentionSeats *seats = nullptr);
         void record(void *stream, std::uint64_t workspaceGeneration) const;
     private:
         struct Impl;

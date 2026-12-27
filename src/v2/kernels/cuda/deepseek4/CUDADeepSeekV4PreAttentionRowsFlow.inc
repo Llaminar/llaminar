@@ -8,7 +8,7 @@ namespace llaminar2::deepseek4::cuda
     static_assert(sizeof(DecodeIngressArgs) + sizeof(ResidentSparseDecode) + sizeof(DecodeOutputArgs) + sizeof(decode_flow::PreAttentionWeights) +
                   sizeof(PreAttentionRowTable) + 32u < 32764u);
     /** Shared memory of one block: the slab of the one-row program and the launch numbers of the rows. */
-    inline constexpr unsigned kRowsSharedBytes = decode_flow::kSharedBytes + 96u;
+    inline constexpr unsigned kRowsSharedBytes = decode_flow::kSharedBytes + 144u;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
     static_assert(sizeof(pre_attention_rows::Frame) <= kRowsSharedBytes - decode_flow::kSharedBytes);
 #endif
@@ -53,6 +53,34 @@ namespace llaminar2::deepseek4::cuda
         backend::invalidDeviceState();
 #endif
     }
+    /** @brief Rows of different requests: one for each seat that the body serves. */
+    extern "C" __global__ __launch_bounds__(decode_flow::kThreads, decode_flow::kResidents) void deepSeekV4PreAttentionRowsFlowSeatsCSA(
+        const __grid_constant__ DecodeIngressArgs before, const __grid_constant__ ResidentSparseDecode a, const __grid_constant__ DecodeOutputArgs after,
+        const __grid_constant__ decode_flow::PreAttentionWeights exact, const __grid_constant__ PreAttentionRowTable table,
+        decode_flow::PreAttentionBank *banks, unsigned rows)
+    {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+        extern __shared__ __align__(16) std::uint8_t storage[];
+        visitGrid<GridRegion::PreSum>(a.visit, 1);
+        pre_attention_rows::execute<true, false, true>(before, a, after, exact, table, banks, rows, storage);
+#else
+        backend::invalidDeviceState();
+#endif
+    }
+    /** @brief Rows of different requests: one for each seat that the body serves. */
+    extern "C" __global__ __launch_bounds__(decode_flow::kThreads, decode_flow::kResidents) void deepSeekV4PreAttentionRowsFlowSeatsWindowOrHCA(
+        const __grid_constant__ DecodeIngressArgs before, const __grid_constant__ ResidentSparseDecode a, const __grid_constant__ DecodeOutputArgs after,
+        const __grid_constant__ decode_flow::PreAttentionWeights exact, const __grid_constant__ PreAttentionRowTable table,
+        decode_flow::PreAttentionBank *banks, unsigned rows)
+    {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+        extern __shared__ __align__(16) std::uint8_t storage[];
+        visitGrid<GridRegion::PreSum>(a.visit, 1);
+        pre_attention_rows::execute<false, false, true>(before, a, after, exact, table, banks, rows, storage);
+#else
+        backend::invalidDeviceState();
+#endif
+    }
 }
 
 namespace llaminar2::deepseek4::cuda
@@ -72,7 +100,8 @@ namespace llaminar2::deepseek4::cuda
     };
 
     NativeAttentionRowsGrid NativeAttentionRowsGrid::prepare(DeviceId device, std::span<const NativeAttentionProgram> rows,
-        decode_flow::PreAttentionRowInputs *inputs, std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve, PreAttentionRowsKind kind)
+        decode_flow::PreAttentionRowInputs *inputs, std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve, PreAttentionRowsKind kind,
+        const PreAttentionSeats *seats)
     {
         const auto require = [](bool ok, const char *what) {
             if (!ok) throw std::invalid_argument(std::string("DeepSeek-V4 pre-attention rows: ") + what);
@@ -134,7 +163,20 @@ namespace llaminar2::deepseek4::cuda
         const bool draft = kind == PreAttentionRowsKind::DraftBlock;
         require(!draft || (!first.indexed && first.attention.access == CompressedAccess::None && !base.ingress.compressedAttention.pool.pool),
             "a draft block has a raw window only");
-        const auto function = draft ? reinterpret_cast<const void *>(&deepSeekV4PreAttentionRowsFlowDraftBlock) : first.indexed ? reinterpret_cast<const void *>(&deepSeekV4PreAttentionRowsFlowCSA)
+        const bool serving = kind == PreAttentionRowsKind::Seats;
+        require(serving == (seats != nullptr), "the rows of a serving body, and no others, need the state of their seats");
+        if (serving)
+        {
+            const auto whole = [&](const PreAttentionSeats::Compressor &c, const CompressorGeometry &g) {
+                return c.kv && c.score && c.entries.table && c.entries.entry_bytes == static_cast<std::uint32_t>(g.entryBytes());
+            };
+            const auto &compressor = base.ingress.compressedAttention.pool, &keys = base.ingress.compressedIndexer.pool;
+            require(seats->seat && seats->ring && reinterpret_cast<std::uintptr_t>(seats->ring) % 4u == 0u && (!compressor.pool || whole(seats->attention, compressor.geometry)) &&
+                (!first.indexed || whole(seats->indexer, keys.geometry)), "a serving body needs the raw window, the carry and the pages of its seats");
+            table.seats = *seats;
+        }
+        const auto function = serving ? first.indexed ? reinterpret_cast<const void *>(&deepSeekV4PreAttentionRowsFlowSeatsCSA) : reinterpret_cast<const void *>(&deepSeekV4PreAttentionRowsFlowSeatsWindowOrHCA)
+                                      : draft ? reinterpret_cast<const void *>(&deepSeekV4PreAttentionRowsFlowDraftBlock) : first.indexed ? reinterpret_cast<const void *>(&deepSeekV4PreAttentionRowsFlowCSA)
                                             : reinterpret_cast<const void *>(&deepSeekV4PreAttentionRowsFlowWindowOrHCA);
         const auto admitted = Native::prepare(device, function, backend::kThreads, kRowsSharedBytes, workspaceGeneration, NativeResidentLaunchPolicy::Cooperative, reserve);
         const auto roles = decode_flow::PreAttentionSchedule::of(first.liveOutputBlocks, first.indexed ? 64u : 0u);
