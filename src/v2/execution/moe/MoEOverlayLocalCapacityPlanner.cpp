@@ -1859,8 +1859,26 @@ namespace llaminar2
                 // or continuation participants materialize these executables.
                 const bool owns_stage_graphs = device.is_gpu() &&
                     (endpoint_devices.contains(device) || continuation != result.device_inputs.end());
-                const std::size_t captured_graph_bytes = owns_stage_graphs
+                if (device.is_cuda() && profile.deepseek_v4 &&
+                    continuation != result.device_inputs.end() && continuation->gpu_serving_request &&
+                    captured_inventory.bounded_megakernel_executable_count == 0u)
+                {
+                    // DeepSeek-V4 paged CUDA serving bodies have <= 155 kernels (well below kBoundedMegakernelMaxNodes = 448).
+                    // Price them at the 4 MiB BoundedMegakernel unit rather than the 28 MiB General ring-graph unit.
+                    captured_inventory.bounded_megakernel_executable_count =
+                        captured_inventory.model_graph_identity_count * captured_inventory.model_graph_topology_variant_count +
+                        captured_inventory.auxiliary_executable_count;
+                }
+                std::size_t captured_graph_bytes = owns_stage_graphs
                     ? estimateCapturedGraphExecutableBytes(device, captured_inventory) : 0u;
+                if (device.is_cuda() && profile.deepseek_v4 &&
+                    continuation != result.device_inputs.end() && continuation->gpu_serving_request && owns_stage_graphs)
+                {
+                    // Measured on 2x H100 NVL: 48 MiB at parallel=1, 80-86 MiB at parallel=8.
+                    // Keep the reservation above the measured window driver pool while dropping the 334 MiB General over-estimate.
+                    constexpr std::size_t kMeasuredServingWindowGraphFloor = std::size_t{96} << 20;
+                    captured_graph_bytes = std::max(captured_graph_bytes, kMeasuredServingWindowGraphFloor);
+                }
                 // Keep source births distinct from the retained model family:
                 // saved Apply must quote both through the same original BOM.
                 std::size_t source_graph_bytes = 0;
