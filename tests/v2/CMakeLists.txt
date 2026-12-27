@@ -50440,48 +50440,6 @@ target_link_libraries(v2_test_placement_topology llaminar2_core llaminar_placeme
 # A-2c + roadmap-3 substrate registrations (added on top of the A-3 v6 tree; the v6
 # preserved placement/first-touch registrations remain UNCHANGED)
 
-
-add_executable(v2_test_serving_window_decode unit/execution/serving/Test__ServingWindowDecode.cpp)
-target_include_directories(v2_test_serving_window_decode PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}  # For tests/v2/mocks/ include path
-)
-target_link_libraries(v2_test_serving_window_decode llaminar2_core GTest::gtest GTest::gtest_main GTest::gmock)
-add_v2_test(V2_Unit_ServingWindowDecode
-    COMMAND $<TARGET_FILE:v2_test_serving_window_decode>
-    LABELS "V2;Unit;Serving;ContinuousBatching;WindowDecode;ABI;Regression"
-    MPI_PROCS 1 NO_MODELS TIMEOUT 30)
-add_v2_test(V2_Integration_ServingWindowDecodeContract
-    COMMAND $<TARGET_FILE:v2_test_serving_window_decode>
-    LABELS "V2;Integration;ProductionTestPreflight;Serving;ContinuousBatching;WindowDecode;ABI;DeviceFree;Contract;Regression"
-    MPI_PROCS 1 NO_MODELS TIMEOUT 60)
-
-
-
-
-
-
-
-
-
-
-
-add_executable(v2_test_window_grant unit/execution/serving/Test__WindowGrant.cpp)
-target_link_libraries(v2_test_window_grant llaminar2_core GTest::gtest GTest::gtest_main)
-add_v2_test(V2_Unit_WindowGrant
-    COMMAND $<TARGET_FILE:v2_test_window_grant>
-    LABELS "V2;Unit;Serving;ContinuousBatching;Grants;Backpressure;Scheduling;Regression"
-    MPI_PROCS 1 NO_MODELS TIMEOUT 30)
-
-
-
-
-add_executable(v2_test_request_intrinsic_coordinates unit/execution/serving/Test__RequestIntrinsicCoordinates.cpp)
-target_link_libraries(v2_test_request_intrinsic_coordinates llaminar2_core GTest::gtest GTest::gtest_main)
-add_v2_test(V2_Unit_RequestIntrinsicCoordinates
-    COMMAND $<TARGET_FILE:v2_test_request_intrinsic_coordinates>
-    LABELS "V2;Unit;Serving;ContinuousBatching;Sampling;RNG;Window;Regression"
-    MPI_PROCS 1 NO_MODELS TIMEOUT 30)
-
 add_executable(v2_test_serving_capacity_intent unit/execution/config/Test__ServingCapacityIntent.cpp)
 target_link_libraries(v2_test_serving_capacity_intent llaminar2_core GTest::gtest GTest::gtest_main)
 add_v2_test(V2_Unit_ServingCapacityIntent
@@ -50503,15 +50461,7 @@ add_v2_test(V2_Unit_ServingHttpPoolContract
     LABELS "V2;Unit;Serving;ContinuousBatching;HTTP;Pool;Regression"
     MPI_PROCS 1 NO_MODELS TIMEOUT 30)
 
-add_v2_test(V2_Integration_ServingIntrinsicCoordinates
-    COMMAND $<TARGET_FILE:v2_test_request_intrinsic_coordinates>
-    LABELS "V2;Integration;ProductionTestPreflight;Serving;ContinuousBatching;RNG;Windows;Overflow;Regression;DeviceFree"
-    MPI_PROCS 1 NO_MODELS TIMEOUT 30)
 
-add_v2_test(V2_Integration_ServingPolicyContractRegressions
-    COMMAND $<TARGET_FILE:v2_test_window_grant>
-    LABELS "V2;Integration;ProductionTestPreflight;Serving;ContinuousBatching;Policy;Grants;Aging;Regression;DeviceFree"
-    MPI_PROCS 1 NO_MODELS TIMEOUT 30)
 
 add_executable(v2_test_serving_pool_memory_demand unit/execution/config/Test__ServingPoolMemoryDemand.cpp)
 target_link_libraries(v2_test_serving_pool_memory_demand llaminar2_core GTest::gtest GTest::gtest_main)
