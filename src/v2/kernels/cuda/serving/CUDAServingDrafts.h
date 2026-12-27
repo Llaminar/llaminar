@@ -23,6 +23,12 @@ enum class PairSource
 cudaError_t recordPairs(const serving_step::Window *window, const DraftBinding &drafts, PairSource source, int rows, cudaStream_t stream);
 
 /**
+ * @brief Bring the rows that count to the front, behind a body with drafts of several requests. Their order stays.
+ * @param rows Of that body. A piece of a prompt needs no such kernel: all its rows count.
+ */
+cudaError_t recordKeptRows(const serving_step::Window *window, const serving_drafts::KeptRows &kept, int rows, cudaStream_t stream);
+
+/**
  * @brief The kernel that keeps what counts of the last body: the hidden row of each request, and the states behind its last row.
  *
  * Its grid is settleBlocks() by Window::settled.

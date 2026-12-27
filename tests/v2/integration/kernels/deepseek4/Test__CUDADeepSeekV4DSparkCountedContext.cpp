@@ -13,6 +13,7 @@
 #include "kernels/cuda/gemm/CUDADSparkCommittedQ8Projection.h"
 #include "kernels/cuda/gemm/CUDADeviceWorkspace.h"
 #include "kernels/cuda/gemm/CUDAQuantisedActivationProducers.h"
+#include "kernels/cuda/serving/CUDAServingDrafts.h"
 #include <cuda_runtime_api.h>
 #include <gtest/gtest.h>
 #include <algorithm>
@@ -591,5 +592,116 @@ TEST(CUDADeepSeekV4DSparkCountedSuffixContract, FinalizedKVPlanePreservesPackedR
         EXPECT_TRUE(std::equal(actual.begin(), actual.begin() + guard, poison.begin()));
         EXPECT_TRUE(std::equal(actual.end() - guard, actual.end(), poison.end() - guard));
     }
+}
+
+/**
+ * @test Rows that count go to the ring of their request, whichever requests a body has and however many of its drafts count.
+ * Each ring then has the bytes that the kernels for one request write, and the rings of other seats stay as they were.
+ */
+TEST(CUDADeepSeekV4DSparkCountedSuffixContract, RowsOfSeveralRequestsReachTheirOwnRings)
+{
+    using namespace deepseek4;
+    check(cudaSetDevice(0));
+    constexpr int width = 66, window = 8, seats = 5, limit = 90, most = 8;
+    constexpr PackedKVEntryFormat format{width, 2};
+    constexpr auto ringBytes = window * format.entryBytes();
+    constexpr float eps = 1e-6f;
+    const auto rope = RopePolicy::make(format.ropeDim, 10000.0f, 0, 1.0f, 32.0f, 1.0f);
+    const auto original = createCUDADeepSeekV4Kernels();
+    CapturedAttention owner;
+    const auto stream = owner.stream;
+    // The features of the body are at once the projected rows here: width columns, moved together by the first kernel.
+    DeviceArray<float> features(most * width), reference(window * width), gain(width);
+    DeviceArray<std::int32_t> count(1), positions(most), absolute(window);
+    DeviceArray<std::uint32_t> owners(most);
+    DeviceArray<std::uint8_t> rings(seats * ringBytes), control(seats * ringBytes);
+    DeviceArray<serving_step::Window> turn(1);
+    gain.upload(std::vector<float>(width, 0.9375f), stream);
+    const std::vector<std::uint8_t> poison(seats * ringBytes, 0x7d);
+    rings.upload(poison, stream); control.upload(poison, stream);
+
+    const serving_drafts::KeptRows kept{features.data(), width, most, count.data(), positions.data(), owners.data()};
+    const auto publication = [&](DSparkCommittedSeats of, int capacity) {
+        return DSparkCommittedSuffixKVArgs{{count.data(), positions.data(), capacity, window, limit, of}, format, rope, eps, {gain.data(), width},
+            {features.data(), std::size_t(std::min(capacity, window)) * width}, 1, {rings.data(), seats * ringBytes}};
+    };
+    const auto mixed = publication({owners.data(), seats, true}, most), single = publication({owners.data(), seats, false}, most);
+    EXPECT_THROW(recordCUDADeepSeekV4DSparkCommittedSuffixKV(publication({nullptr, seats, false}, most), stream), std::invalid_argument);
+    EXPECT_THROW(recordCUDADeepSeekV4DSparkCommittedSuffixKV(publication({owners.data(), seats - 1, true}, most), stream), std::invalid_argument);
+    CUDAGraphCapture mixed_graph(stream, 0), single_graph(stream, 0);
+    ASSERT_TRUE(mixed_graph.beginCapture());
+    check(cuda::serving::recordKeptRows(turn.data(), kept, most, stream));
+    recordCUDADeepSeekV4DSparkCommittedSuffixKV(mixed, stream);
+    ASSERT_TRUE(mixed_graph.endCapture() && mixed_graph.instantiate());
+    ASSERT_TRUE(single_graph.beginCapture());
+    recordCUDADeepSeekV4DSparkCommittedSuffixKV(single, stream);
+    ASSERT_TRUE(single_graph.endCapture() && single_graph.instantiate());
+
+    const auto rowsOf = [&](int seed) {
+        std::vector<float> rows(most * width);
+        for (std::size_t i = 0; i < rows.size(); ++i) rows[i] = static_cast<float>(static_cast<int>((i * 7 + seed * 13) % 43u) - 21) / 32.f;
+        return rows;
+    };
+    /** Rows [first, first + used) of the features, at consecutive positions, as the kernels for one request write them. */
+    const auto expect = [&](const std::vector<float> &rows, int first, int used, int seat, int position) {
+        std::vector<float> own(window * width, 0.f);
+        std::copy_n(rows.begin() + first * width, used * width, own.begin());
+        std::vector<std::int32_t> at(window, 0);
+        for (int i = 0; i < used; ++i) at[i] = position + i;
+        reference.upload(own, stream); absolute.upload(at, stream);
+        const RowExtent shape{used, nullptr};
+        original->headNormRope({.extent = shape, .heads = 1, .headDim = width, .normalize = true, .eps = eps, .gain = gain.data(), .rope = rope,
+            .positions = absolute.data(), .data = reference.data()}, stream);
+        original->rawStore({.extent = shape, .format = format, .window = window, .positions = absolute.data(), .kv = reference.data(),
+            .ring = control.data() + seat * ringBytes}, stream);
+        check(cudaStreamSynchronize(stream));
+    };
+    const auto compare = [&] {
+        std::vector<std::uint8_t> actual(poison.size()), expected(poison.size());
+        rings.download(actual, stream); control.download(expected, stream);
+        check(cudaStreamSynchronize(stream));
+        EXPECT_NE(expected, poison);
+        EXPECT_EQ(actual, expected);
+    };
+    struct Request { std::uint32_t seat, position, accepted; };
+    int seed = 0;
+    for (const auto &[each, requests] : std::vector<std::pair<std::uint32_t, std::vector<Request>>>{
+             {4, {{3, 6, 1}, {0, 40, 3}}}, {4, {{1, 15, 0}, {4, 7, 2}}}, {2, {{4, 10, 1}, {2, 0, 0}, {0, 44, 0}, {3, 8, 1}}}, {8, {{2, 1, 6}}}, {1, {{1, 16, 0}, {3, 10, 0}}}})
+    {
+        SCOPED_TRACE(++seed);
+        const auto rows = rowsOf(seed);
+        std::vector<serving_step::Window> w(1);
+        std::memset(static_cast<void *>(w.data()), 0, sizeof(w[0]));
+        w[0].settle_width = each;
+        std::int32_t live = 0;
+        for (std::uint32_t i = 0; i < requests.size(); ++i)
+        {
+            const auto &r = requests[i];
+            for (std::uint32_t row = 0; row < each; ++row) w[0].position[i * each + row] = r.position + row;
+            w[0].settle_seat[i] = r.seat;
+            w[0].settle_row[i] = i * each + r.accepted;
+            live += static_cast<std::int32_t>(r.accepted) + 1;
+        }
+        w[0].settled = static_cast<std::uint32_t>(requests.size());
+        turn.upload(w, stream);
+        features.upload(rows, stream);
+        ASSERT_TRUE(mixed_graph.launch());
+        std::vector<std::int32_t> got(1);
+        count.download(got, stream);
+        check(cudaStreamSynchronize(stream));
+        EXPECT_EQ(got[0], live);
+        for (std::uint32_t i = 0; i < requests.size(); ++i)
+            expect(rows, static_cast<int>(i * each), static_cast<int>(requests[i].accepted) + 1, static_cast<int>(requests[i].seat), static_cast<int>(requests[i].position));
+        compare();
+    }
+    // A piece of a prompt belongs to one seat, which one word names.
+    const auto rows = rowsOf(99);
+    features.upload(rows, stream);
+    count.upload(std::vector<std::int32_t>{5}, stream);
+    owners.upload(std::vector<std::uint32_t>{2, 77, 77, 77, 77, 77, 77, 77}, stream);
+    positions.upload(std::vector<std::int32_t>{30, 31, 32, 33, 34, -1, -1, -1}, stream);
+    ASSERT_TRUE(single_graph.launch());
+    expect(rows, 0, 5, 2, 30);
+    compare();
 }
 } // namespace llaminar2::test

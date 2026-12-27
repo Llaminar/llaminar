@@ -52,4 +52,14 @@ struct DraftBinding
     std::uint32_t state_count, blocks; ///< Without recurrent state zero.
     const TracedState *states;
 };
+/** @brief What a drafter with a context of its own takes over from a body of the model: only rows that count. */
+struct KeptRows
+{
+    float *features;             ///< rows x width, as the body left them. The rows that count come to the front.
+    std::uint32_t width;
+    std::uint32_t most_rows;     ///< Of any body for several requests.
+    std::int32_t *count;         ///< Rows that count.
+    std::int32_t *positions;     ///< Of each of them in its request.
+    std::uint32_t *seats;        ///< Whose they are.
+};
 } // namespace llaminar2::serving_drafts

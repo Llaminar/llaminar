@@ -54,6 +54,28 @@ __device__ __forceinline__ void applyConvolution(const TracedState &s, float *st
     }
 }
 
+constexpr int kKeptLanes = 256;
+__global__ void keepRowsKernel(const serving_step::Window *window, serving_drafts::KeptRows k, int rows)
+{
+    const std::uint32_t column = blockIdx.x * blockDim.x + threadIdx.x;
+    const bool lists = column == 0u;
+    std::uint32_t to = 0u;
+    for (std::uint32_t request = 0; request < window->settled; ++request)
+    {
+        const std::uint32_t last = window->settle_row[request], first = last - last % window->settle_width;
+        if (last >= static_cast<std::uint32_t>(rows)) __trap();
+        for (std::uint32_t row = first; row <= last; ++row, ++to)
+        {
+            // The place is never behind the row itself, and each thread goes through its column in order.
+            if (column < k.width && to != row) k.features[static_cast<std::uint64_t>(to) * k.width + column] = k.features[static_cast<std::uint64_t>(row) * k.width + column];
+            if (!lists) continue;
+            k.positions[to] = static_cast<std::int32_t>(window->position[row]);
+            k.seats[to] = window->settle_seat[request];
+        }
+    }
+    if (lists) *k.count = static_cast<std::int32_t>(to);
+}
+
 __global__ void applySettledRows(const serving_step::Window *window, DraftBinding d)
 {
     const std::uint32_t request = blockIdx.y, seat = window->settle_seat[request], last = window->settle_row[request];
@@ -84,6 +106,13 @@ cudaError_t recordPairs(const serving_step::Window *window, const DraftBinding &
     if (!window || !drafts.pairs || !drafts.pending || !drafts.width || (source == PairSource::Model ? !drafts.hidden : !drafts.drafted) || rows <= 0 || !stream)
         return cudaErrorInvalidValue;
     pairKernel<<<rows, 256, 0, stream>>>(window, drafts, source);
+    return cudaGetLastError();
+}
+cudaError_t recordKeptRows(const serving_step::Window *window, const serving_drafts::KeptRows &kept, int rows, cudaStream_t stream)
+{
+    if (!window || !kept.features || !kept.width || !kept.count || !kept.positions || !kept.seats || rows <= 0 || static_cast<std::uint32_t>(rows) > kept.most_rows || !stream)
+        return cudaErrorInvalidValue;
+    keepRowsKernel<<<(kept.width + kKeptLanes - 1u) / kKeptLanes, kKeptLanes, 0, stream>>>(window, kept, rows);
     return cudaGetLastError();
 }
 } // namespace llaminar2::cuda::serving
