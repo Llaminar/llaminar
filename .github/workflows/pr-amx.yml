@@ -340,14 +340,14 @@ jobs:
     needs: build-test-runner
     if: vars.AZURE_AMX_CLIENT_ID != ''
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 180
     permissions:
       contents: read
       packages: read
       id-token: write
     concurrency:
-      group: llaminar-pr-${{ github.event.pull_request.number || github.ref_name }}-amx-spot
-      cancel-in-progress: true
+      group: llaminar-azure-amx-spot-eastus2
+      cancel-in-progress: false
     env:
       AZURE_AMX_RESOURCE_GROUP: ${{ vars.AZURE_AMX_RESOURCE_GROUP || 'rg-llaminar-amx-ci-eastus2' }}
       AZURE_AMX_LOCATION: ${{ vars.AZURE_AMX_LOCATION || 'eastus2' }}
@@ -375,6 +375,8 @@ jobs:
             --vm-size "$AZURE_AMX_VM_SIZE" \
             --lease-id "$AMX_LEASE_ID" \
             --staged-image "$STAGED_REF" \
+            --self-destruct-minutes 180 \
+            --reap-age-minutes 210 \
             --output "$RUNNER_TEMP/llaminar-pr-amx-spot"
       - name: Guarantee Azure AMX Spot VM teardown
         if: always()

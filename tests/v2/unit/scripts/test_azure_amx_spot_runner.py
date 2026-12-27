@@ -62,10 +62,21 @@ class AzureAMXSpotRunnerTests(unittest.TestCase):
             )
 
     def test_cloud_init_mounts_nvme_and_sets_self_destruct_timer(self):
-        script = runner.build_cloud_init(90)
-        self.assertIn("--on-active=90m /sbin/poweroff", script)
-        self.assertIn('"/mnt/nvme/docker"', script)
-        self.assertIn("/var/lib/llaminar-amx-ready", script)
+        import yaml
+
+        script = runner.build_cloud_init(180)
+        parsed = yaml.safe_load(script)
+        self.assertEqual(parsed["runcmd"], [["/usr/bin/bash", "/usr/local/sbin/llaminar-amx-init.sh"]])
+        init_file = parsed["write_files"][0]
+        self.assertEqual(init_file["path"], "/usr/local/sbin/llaminar-amx-init.sh")
+        body = init_file["content"]
+        self.assertIn("#!/usr/bin/env bash", body)
+        self.assertIn("--on-active=180m /sbin/poweroff", body)
+        self.assertIn('"/mnt/nvme/docker"', body)
+        self.assertIn("/var/lib/llaminar-amx-ready", body)
+        # Prove the written init script passes bash syntax validation.
+        check = subprocess.run(["bash", "-n"], input=body, text=True, capture_output=True, check=False)
+        self.assertEqual(check.returncode, 0, msg=check.stderr)
         with self.assertRaises(ValueError):
             runner.build_cloud_init(0)
 
@@ -75,6 +86,8 @@ class AzureAMXSpotRunnerTests(unittest.TestCase):
         def fake_az(args, *, check=True, capture=True):
             calls.append(args)
             if args[:2] == ["resource", "list"]:
+                # Azure CLI forbids combining -g/--resource-group with --tag.
+                self.assertNotIn("--tag", args)
                 return subprocess.CompletedProcess(args, 0, stdout="[]", stderr="")
             return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
 
@@ -96,10 +109,16 @@ class AzureAMXSpotRunnerTests(unittest.TestCase):
                       "llaminar-lease": "stale-1", "llaminar-created-utc": "2026-12-26T15:00:00Z"}},
             {"tags": {"llaminar-purpose": runner.PURPOSE_TAG,
                       "llaminar-lease": "fresh-1", "llaminar-created-utc": "2026-12-26T18:30:00Z"}},
+            {"tags": {"llaminar-purpose": "unrelated",
+                      "llaminar-lease": "stale-other", "llaminar-created-utc": "2020-01-01T00:00:00Z"}},
         ]
         retired = []
-        with patch.object(runner, "run_az",
-                          return_value=subprocess.CompletedProcess([], 0, stdout=json.dumps(resources), stderr="")), \
+
+        def fake_az(args, *, check=True, capture=True):
+            self.assertNotIn("--tag", args)
+            return subprocess.CompletedProcess(args, 0, stdout=json.dumps(resources), stderr="")
+
+        with patch.object(runner, "run_az", side_effect=fake_az), \
              patch.object(runner, "teardown_lease", side_effect=lambda rg, lid: retired.append((rg, lid))):
             result = runner.reap_stale_leases("rg-amx", 120, now_utc=now)
         self.assertEqual(result, ["stale-1"])
