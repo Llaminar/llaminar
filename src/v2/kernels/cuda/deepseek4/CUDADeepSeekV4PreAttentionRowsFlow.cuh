@@ -582,12 +582,17 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         __syncthreads();
     }
     /** @param r Row that reads. */
-    template <bool Seats> __device__ __forceinline__ const std::uint8_t *entryOf(const SparseAttentionArgs &a, const Forward &all, unsigned r, int id)
+    template <bool Seats, bool Block = false> __device__ __forceinline__ const std::uint8_t *entryOf(const SparseAttentionArgs &a, const Forward &all, unsigned r, int id)
     {
         if constexpr (Seats)
         {
             if (id >= 0) return all.table.seats.attention.entries.at(parked(all.frame.seat[r]), unsigned(id));
             const auto *const ring = ringOf(all, a.window, r);
+            return id == kDead || ofForward(id) ? ring : ring + static_cast<std::size_t>(~id) * 584;
+        }
+        if constexpr (Block)
+        {
+            const auto *const ring = all.table.seats.ring ? ringOf(all, a.window, 0u) : a.rawRing;
             return id == kDead || ofForward(id) ? ring : ring + static_cast<std::size_t>(~id) * 584;
         }
         if (id == kDead || ofForward(id)) return a.rawRing; // Read and discarded.
@@ -598,7 +603,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         return unsigned(cuda_detail::exactKeyBF16(row[channel], true)) | (unsigned(cuda_detail::exactKeyBF16(row[channel + 1], true)) << 16);
     }
     /** @brief stageKeyRows() with the rows of this forward. */
-    template <bool Seats, class Rows>
+    template <bool Seats, bool Block, class Rows>
     __device__ __forceinline__ void stageKeys(const SparseAttentionArgs &a, const Forward &all, unsigned r, int slot, Rows &rows)
     {
         const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, offset = 8 * (lane & 7), d = 64 * warp + offset;
@@ -609,7 +614,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         for (int k = 0; k < 4; ++k)
         {
             id[k] = __shfl_sync(0xffffffffu, slot, k * 4 + (lane >> 3));
-            const std::uint8_t *const e = entryOf<Seats>(a, all, r, id[k]), *const codes = e + (exact ? 448 + 2 * offset : d);
+            const std::uint8_t *const e = entryOf<Seats, Block>(a, all, r, id[k]), *const codes = e + (exact ? 448 + 2 * offset : d);
             w[k][0] = issueWord(codes);
             w[k][1] = issueWord(codes + 4);
             w[k][2] = issueWord(exact ? codes + 8 : e + 576 + (warp & 4));
@@ -662,7 +667,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
             for (int k = 0; k < 5; ++k)
             {
                 id[k] = from + k < count ? s.slot[from + k][i] : kDead;
-                const std::uint8_t *const e = entryOf<Seats>(a, all, r, id[k]);
+                const std::uint8_t *const e = entryOf<Seats, Block>(a, all, r, id[k]);
                 word[k][0] = issueWord(e + (slice == 7 ? 448 + j * 8 : d));
                 word[k][1] = issueWord(e + (slice == 7 ? 452 + j * 8 : 576 + (slice & 4)));
             }
@@ -754,6 +759,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
             frame.block = decode_flow::logicalBlock(blockIdx.x, gridDim.x);
             frame.start = unsigned(*table.row[0].position);
             frame.grid = gridDim.x;
+            if constexpr (Block) frame.seat[0] = table.seats.seat ? table.seats.seat[0] : 0u;
         }
         const Forward all{table, banks, frame, rows};
         const auto b = [&] { return parked(frame.block); };
@@ -1139,7 +1145,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
                             fetchRowSlots<Selected, Block>(plan().strip, Block ? rows : now(), before(now()), plan().position, tile * 16, 16, banks[now()].shortlist, all.tag(now()), slots);
                             // Entries from there on are completed by this forward. All other key tasks go on without them.
                             if (Selected && __syncthreads_or(slots[threadIdx.x & 15u] >= int((Seats ? at(first(now())) : start()) / 4u))) awaitEntries(now());
-                            stageKeys<Seats>(sparseArgs.attention, all, now(), slots[threadIdx.x & 15u], bank.keys[threadIdx.x >> 5]);
+                            stageKeys<Seats, Block>(sparseArgs.attention, all, now(), slots[threadIdx.x & 15u], bank.keys[threadIdx.x >> 5]);
                             __syncthreads();
                             if (!wave()) all.phase(now()).await(Heads, heads);
                             else all.phase(now()).await(Values, unsigned(wave()) * plan().strip.pv); // These scores replace those of the last wave.

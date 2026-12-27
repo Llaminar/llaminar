@@ -151,7 +151,7 @@ namespace llaminar2::deepseek4::cuda
         /**
          * @param rows Sealed one-row dataflows at consecutive positions, with consecutive banks and buffers of their own.
          * @param inputs One per row, cleared together with the banks.
-         * @param seats For PreAttentionRowsKind::Seats: replaces the committed state that the rows were sealed with.
+         * @param seats For PreAttentionRowsKind::Seats (required) or PreAttentionRowsKind::DraftBlock (optional, seat and raw ring only): replaces the committed state that the rows were sealed with.
          * @param width With seats: consecutive rows of each request. They see each other.
          * @throws std::invalid_argument For rows of different layers, shared banks or buffers, or a device without a resident block for every job.
          */

@@ -164,16 +164,28 @@ namespace llaminar2::deepseek4::cuda
         require(!draft || (!first.indexed && first.attention.access == CompressedAccess::None && !base.ingress.compressedAttention.pool.pool),
             "a draft block has a raw window only");
         const bool serving = kind == PreAttentionRowsKind::Seats;
-        require(serving == (seats != nullptr) && (serving || width == 1u), "the rows of a serving body, and no others, need the state of their seats");
-        if (serving)
+        require((serving ? seats != nullptr : (draft || seats == nullptr)) && (serving || width == 1u),
+            "the rows of a serving body, or a draft block on seat rings, take the state of their seats");
+        if (seats)
         {
-            const auto whole = [&](const PreAttentionSeats::Compressor &c, const CompressorGeometry &g) {
-                return c.kv && c.score && c.entries.table && c.entries.entry_bytes == static_cast<std::uint32_t>(g.entryBytes());
-            };
-            const auto &compressor = base.ingress.compressedAttention.pool, &keys = base.ingress.compressedIndexer.pool;
-            require(seats->seat && seats->ring && reinterpret_cast<std::uintptr_t>(seats->ring) % 4u == 0u && (!compressor.pool || whole(seats->attention, compressor.geometry)) &&
-                (!first.indexed || whole(seats->indexer, keys.geometry)), "a serving body needs the raw window, the carry and the pages of its seats");
-            require(width && count % width == 0u, "every request of a serving body needs the same number of rows");
+            require(seats->seat && seats->ring && reinterpret_cast<std::uintptr_t>(seats->ring) % 4u == 0u,
+                "a serving body or draft block needs the seat word and aligned raw window");
+            if (serving)
+            {
+                const auto whole = [&](const PreAttentionSeats::Compressor &c, const CompressorGeometry &g) {
+                    return c.kv && c.score && c.entries.table && c.entries.entry_bytes == static_cast<std::uint32_t>(g.entryBytes());
+                };
+                const auto &compressor = base.ingress.compressedAttention.pool, &keys = base.ingress.compressedIndexer.pool;
+                require((!compressor.pool || whole(seats->attention, compressor.geometry)) && (!first.indexed || whole(seats->indexer, keys.geometry)),
+                    "a serving body needs the raw window, the carry and the pages of its seats");
+                require(width && count % width == 0u, "every request of a serving body needs the same number of rows");
+            }
+            else
+            {
+                require(!seats->attention.kv && !seats->attention.score && !seats->attention.entries.table &&
+                    !seats->indexer.kv && !seats->indexer.score && !seats->indexer.entries.table,
+                    "a draft block takes a seat word and raw window only");
+            }
             table.seats = *seats;
             table.width = width;
         }

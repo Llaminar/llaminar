@@ -413,6 +413,52 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
             EXPECT_LT(worstLow, productLimit);
             EXPECT_LT(worstSum, productLimit);
             std::printf("PRE_ROWS_FLOW draft rows=%u attention_error=%.2e low_rank_error=%.2e sum_error=%.2e other_kernel=%.2e\n", count, worstAttention, worstLow, worstSum, worstBetween);
+            if (count == most)
+            {
+                constexpr unsigned draftSeats = 6u;
+                DeviceBuffer<std::uint8_t> draftSeatRings(draftSeats * ring.count);
+                DeviceBuffer<std::uint32_t> draftSeatWord(1);
+                const backend::PreAttentionSeats draftSeatsArg{.seat = draftSeatWord.data, .ring = draftSeatRings.data};
+                backend::PreAttentionSeats badRing = draftSeatsArg;
+                badRing.ring = nullptr;
+                EXPECT_THROW((void)backend::NativeAttentionRowsGrid::prepare(device, std::span(programs).first(count), rowInputs, generation,
+                    llaminar2::NativeCoResidencyReservation::none(), backend::PreAttentionRowsKind::DraftBlock, &badRing), std::invalid_argument);
+                EXPECT_THROW((void)backend::NativeAttentionRowsGrid::prepare(device, std::span(programs).first(count), rowInputs, generation,
+                    llaminar2::NativeCoResidencyReservation::none(), backend::PreAttentionRowsKind::DraftBlock, &draftSeatsArg, 2u), std::invalid_argument);
+                const auto seatedDraft = backend::NativeAttentionRowsGrid::prepare(device, std::span(programs).first(count), rowInputs, generation,
+                    llaminar2::NativeCoResidencyReservation::none(), backend::PreAttentionRowsKind::DraftBlock, &draftSeatsArg);
+                llaminar2::CUDAGraphCapture seatedBlock(stream_, ordinal);
+                ASSERT_TRUE(seatedBlock.beginCapture());
+                seatedDraft.record(stream_, generation);
+                ASSERT_TRUE(seatedBlock.endCapture());
+                ASSERT_EQ(seatedBlock.computeNodeCount(), 1u);
+                ASSERT_TRUE(seatedBlock.instantiate());
+                for (const unsigned s : {0u, 3u, 5u})
+                    for (const int start : {0, 123, 2045})
+                    {
+                        SCOPED_TRACE(::testing::Message() << "draftSeat=" << s << " start=" << start);
+                        std::vector<std::uint8_t> bank(draftSeats * ring.count, 0x5bu);
+                        std::copy(ringSeed.begin(), ringSeed.end(), bank.begin() + std::ptrdiff_t(s) * std::ptrdiff_t(ring.count));
+                        upload(draftSeatRings, bank);
+                        upload(draftSeatWord, std::vector<std::uint32_t>{s});
+                        seed(start);
+                        ASSERT_TRUE(block.launch());
+                        CUDA_OK(cudaStreamSynchronize(stream_));
+                        std::vector<std::array<std::vector<float>, 3>> wanted;
+                        for (unsigned r = 0; r < count; ++r) wanted.push_back({download(rows[r]->attention), download(rows[r]->low), download(rows[r]->sum)});
+                        seed(start);
+                        ASSERT_TRUE(seatedBlock.launch());
+                        CUDA_OK(cudaStreamSynchronize(stream_));
+                        for (unsigned r = 0; r < count; ++r)
+                        {
+                            const std::array<std::vector<float>, 3> got{download(rows[r]->attention), download(rows[r]->low), download(rows[r]->sum)};
+                            for (std::size_t k = 0; k < 3; ++k)
+                                ASSERT_EQ(std::memcmp(got[k].data(), wanted[r][k].data(), got[k].size() * sizeof(float)), 0)
+                                    << "row " << r << " result " << k << " differed from single-ring DraftBlock";
+                        }
+                        ASSERT_EQ(download(draftSeatRings), bank) << "seated DraftBlock must not write any seat ring";
+                    }
+            }
         }
         // Rows of a serving body: each belongs to another request, with its own position, raw window, carry and pages.
         {
