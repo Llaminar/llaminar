@@ -2442,10 +2442,8 @@ namespace llaminar2
 
     std::string OrchestrationRunner::oneAtATimeServingRefusal() const
     {
-        if (!plan_.speculation || plan_.speculation->method() != DrafterMethod::DSparkBlock || !primaryDeviceId().is_gpu()) return {};
-        return "a DSpark drafter on a GPU is served by the paged serving session only, and this placement has none: " +
-            (no_paged_pool_reason_.empty() ? std::string("the session was not admitted") : no_paged_pool_reason_) +
-            "; start with --no-mtp or use a placement the session admits";
+        return oneAtATimeGPUDrafterRefusal(plan_.speculation && plan_.speculation->method() == DrafterMethod::DSparkBlock &&
+                                           primaryDeviceId().is_gpu(), no_paged_pool_reason_);
     }
 
     std::string OrchestrationRunner::servingBatchUnsupportedReason() const

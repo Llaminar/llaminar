@@ -325,6 +325,16 @@ TEST(Test__GPUServingPages, TheRouteSaysWhatIsMissing)
     EXPECT_EQ(gpuServingRefusal(drafter), "") << "the block drafter has serving bodies";
 }
 
+TEST(Test__GPUServingPages, ABlockDrafterOnAGPUNeverServesOneAfterTheOther)
+{
+    EXPECT_EQ(oneAtATimeGPUDrafterRefusal(false, "anything"), "") << "no block drafter, or a CPU: the ring may serve";
+    const auto why = oneAtATimeGPUDrafterRefusal(true, "no serving bodies for these weights");
+    EXPECT_NE(why.find("paged serving session only"), std::string::npos) << why;
+    EXPECT_NE(why.find("no serving bodies for these weights"), std::string::npos) << "the pool's own reason is kept";
+    EXPECT_NE(why.find("--no-mtp"), std::string::npos) << "the way out is named";
+    EXPECT_NE(oneAtATimeGPUDrafterRefusal(true, "").find("not admitted"), std::string::npos);
+}
+
 TEST(Test__GPUServingPages, BlockDrafterGeometryHasKeptRowsAndNoTracedStates)
 {
     GPUServingGeometry g;

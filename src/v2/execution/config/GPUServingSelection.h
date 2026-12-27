@@ -46,6 +46,23 @@ inline std::string gpuServingRefusal(const GPUServingFacts &facts)
 }
 
 /**
+ * @brief Whether a server may answer requests one after the other when the pool refused it.
+ *
+ * A block drafter (DSpark) on a GPU drafts from per-seat rings that only a paged session owns, and the serial decode has no
+ * admitted drafter request in a server, so the ring would fail on its first request.
+ * @param block_drafter_on_gpu The plan has a DSpark drafter and its primary device is a GPU.
+ * @param pool_refusal Why the pool refused (gpuServingRefusal or the planner); may be empty.
+ * @return Why the server must refuse to start, or empty if the ring may serve.
+ */
+inline std::string oneAtATimeGPUDrafterRefusal(bool block_drafter_on_gpu, std::string_view pool_refusal)
+{
+    if (!block_drafter_on_gpu) return {};
+    return "a DSpark drafter on a GPU is served by the paged serving session only, and this placement has none: " +
+        (pool_refusal.empty() ? std::string("the session was not admitted") : std::string(pool_refusal)) +
+        "; start with --no-mtp or use a placement the session admits";
+}
+
+/**
  * @brief Steps of one launch.
  *
  * New requests and cancellations wait for the end of a window, and a client gets its tokens then. A longer window saves
