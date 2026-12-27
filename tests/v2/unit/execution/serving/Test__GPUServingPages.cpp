@@ -185,7 +185,9 @@ TEST(Test__GPUServingPages, EveryLayerFindsItsOwnState)
     EXPECT_THROW((void)deepSeekV4ServingSeats(model, other, 0), std::invalid_argument);
     other = body;
     other.width = 2;
-    EXPECT_THROW((void)deepSeekV4ServingSeats(model, other, 0), std::invalid_argument) << "a seat for each request is not one for each row";
+    EXPECT_EQ(deepSeekV4ServingSeats(model, other, 0).seat, seat);
+    other.width = 0;
+    EXPECT_THROW((void)deepSeekV4ServingSeats(model, other, 0), std::invalid_argument);
 }
 
 TEST(Test__GPUServingPages, CodecTablesAreThoseOfTheRing)
@@ -319,5 +321,34 @@ TEST(Test__GPUServingPages, TheRouteSaysWhatIsMissing)
     auto drafter = cards;
     drafter.drafter = true;
     EXPECT_NE(gpuServingRefusal(drafter).find("--no-mtp"), std::string::npos);
+    drafter.block_drafter = true;
+    EXPECT_EQ(gpuServingRefusal(drafter), "") << "the block drafter has serving bodies";
+}
+
+TEST(Test__GPUServingPages, BlockDrafterGeometryHasKeptRowsAndNoTracedStates)
+{
+    GPUServingGeometry g;
+    g.seats = 4; g.context = 4000; g.page_rows = 64; g.most_chunk_rows = 512; g.most_body_rows = 12;
+    g.counted_pieces = 64; g.most_steps = 8; g.vocabulary = 1000; g.cards = 2;
+    g.most_drafts = 5; g.block_drafts = 5;
+    g.state_bytes = 1u << 20; g.state_spans = 4;
+    g.pages.frame_bytes = 4096;
+    g.pages.sections = {{0, 0, 64, 1}};
+    ASSERT_TRUE(g.fit(std::size_t(1) << 34, 500));
+    EXPECT_EQ(g.refusal(), "");
+    EXPECT_EQ(g.bodyLimits().block_drafts, 5u);
+    EXPECT_EQ(llaminar2::serving_step::mostDrafting(g.bodyLimits()), 1u);
+    const auto bytesOf = [&](const char *name) -> std::size_t {
+        const auto all = g.arrays();
+        const auto it = std::find_if(all.begin(), all.end(), [&](const auto &a) { return std::string_view(a.name) == name; });
+        return it == all.end() ? 0u : it->bytes;
+    };
+    EXPECT_GT(bytesOf("kept_count"), 0u);
+    EXPECT_GT(bytesOf("kept_positions"), 0u);
+    EXPECT_GT(bytesOf("kept_seats"), 0u);
+    EXPECT_EQ(bytesOf("traced_states"), 0u);
+    auto bad = g;
+    bad.most_drafts = 0;
+    EXPECT_NE(bad.refusal(), "");
 }
 } // namespace

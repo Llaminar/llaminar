@@ -535,7 +535,7 @@ TEST_P(ServingStepRulesDrafts, EveryRequestGivesTheTokensItGivesAlone)
         // Room for the longest request, and little more: some steps must wait for pages.
         ToySession session(4, kContext / kPageRows + 14, seed);
         session.state.most_drafts = drafts;
-        session.state.block_drafts = block;
+        session.state.block_drafts = block ? drafts : 0u;
         session.recurrent = seed % 2;
         session.wrong_drafts = 1 + seed % 5; // With one, no draft is right.
         std::map<std::uint32_t, std::size_t> running;
@@ -581,6 +581,41 @@ TEST_P(ServingStepRulesDrafts, EveryRequestGivesTheTokensItGivesAlone)
     EXPECT_GT(held, 100) << "no step had to wait for pages";
     EXPECT_GT(stops, 50);
     EXPECT_GT(lengths, 50);
+}
+
+TEST(Test__ServingStepRulesReplay, BlockDrafterStopsDraftingWhenContextLeavesLessThanABlock)
+{
+    constexpr std::uint32_t kBlock = 5u;
+    const Request request{std::vector<std::int32_t>(kContext - 7u, 11), 10u, {}};
+    ToySession session(2, kContext / kPageRows + 4, 7);
+    session.state.most_drafts = kBlock;
+    session.state.block_drafts = kBlock;
+    session.wrong_drafts = 1u; // Every draft is rejected so the frontier advances by 1 per step through the boundary.
+    const auto seat = session.start(1, request, ~0u).value();
+    bool sawBlockDraft = false, sawZeroDraftNearEnd = false;
+    for (int steps = 0; session.state.seats[seat].phase != Phase::Finished; ++steps)
+    {
+        ASSERT_LT(steps, 100);
+        const std::uint32_t before = session.state.pages.rows[seat];
+        const bool inDecode = session.state.seats[seat].phase == Phase::Decode;
+        session.run();
+        if (!inDecode) continue;
+        ASSERT_EQ(session.step.decode_rows, 1u);
+        if (kContext - before >= kBlock)
+        {
+            EXPECT_GT(session.step.drafts[0], 0u);
+            EXPECT_LE(before, kContext - kBlock);
+            sawBlockDraft = true;
+        }
+        else
+        {
+            EXPECT_EQ(session.step.drafts[0], 0u);
+            sawZeroDraftNearEnd = true;
+        }
+    }
+    EXPECT_TRUE(sawBlockDraft);
+    EXPECT_TRUE(sawZeroDraftNearEnd);
+    EXPECT_EQ(session.result(seat), alone(request, false));
 }
 
 TEST(Test__ServingStepRulesReplay, PiecesHaveCapturedSizesAndDependOnTheRequestAlone)

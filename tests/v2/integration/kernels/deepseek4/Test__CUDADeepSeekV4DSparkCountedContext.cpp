@@ -714,7 +714,7 @@ TEST(CUDADeepSeekV4DSparkCountedSuffixContract, ServingVerifierSaveAndUndoRestor
 {
     using namespace deepseek4;
     check(cudaSetDevice(0));
-    constexpr unsigned seats = 6u, maximumRows = 6u, entryBytes = 584u, window = 16u;
+    constexpr unsigned seats = 6u, maximumRows = 6u, perSeatRows = 6u, entryBytes = 584u, window = 16u;
     struct LayerGeometry
     {
         unsigned attentionRows, attentionWidth, indexerRows, indexerWidth;
@@ -789,20 +789,27 @@ TEST(CUDADeepSeekV4DSparkCountedSuffixContract, ServingVerifierSaveAndUndoRestor
     EXPECT_THROW((void)deepseek4::cuda::VerifierSaveProgram::prepare(device, deviceTable, specs.size(), positions.data(), 4u, nullptr, 2u), std::invalid_argument);
     EXPECT_THROW((void)deepseek4::cuda::VerifierUndoProgram::prepareServing(device, descriptors, maximumRows, nullptr, tableView), std::invalid_argument);
     EXPECT_THROW((void)deepseek4::cuda::VerifierUndoProgram::prepareServing(device, {}, maximumRows, turn.data(), tableView), std::invalid_argument);
-    EXPECT_THROW((void)deepseek4::cuda::VerifierUndoProgram::prepareServing(device, descriptors, maximumRows, turn.data(), tableView.first(tableView.size() - 1u)),
+    EXPECT_THROW((void)deepseek4::cuda::VerifierUndoProgram::prepareServing(device, descriptors, maximumRows, turn.data(), tableView.first(tableView.size() - 1u), perSeatRows),
+        std::invalid_argument);
+    EXPECT_THROW((void)deepseek4::cuda::VerifierSaveProgram::prepare(device, deviceTable, specs.size(), positions.data(), 6u, rowSeats.data(), seats, 4u),
         std::invalid_argument);
 
-    const auto save4 = deepseek4::cuda::VerifierSaveProgram::prepare(device, deviceTable, specs.size(), positions.data(), 4u, rowSeats.data(), seats);
-    const auto save6 = deepseek4::cuda::VerifierSaveProgram::prepare(device, deviceTable, specs.size(), positions.data(), 6u, rowSeats.data(), seats);
-    const auto undo = deepseek4::cuda::VerifierUndoProgram::prepareServing(device, descriptors, maximumRows, turn.data(), tableView);
+    const auto save4w2 = deepseek4::cuda::VerifierSaveProgram::prepare(device, deviceTable, specs.size(), positions.data(), 4u, rowSeats.data(), seats, 2u);
+    const auto save6w2 = deepseek4::cuda::VerifierSaveProgram::prepare(device, deviceTable, specs.size(), positions.data(), 6u, rowSeats.data(), seats, 2u);
+    const auto save6w3 = deepseek4::cuda::VerifierSaveProgram::prepare(device, deviceTable, specs.size(), positions.data(), 6u, rowSeats.data(), seats, 3u);
+    const auto save6w6 = deepseek4::cuda::VerifierSaveProgram::prepare(device, deviceTable, specs.size(), positions.data(), 6u, rowSeats.data(), seats, 6u);
+    const auto undo = deepseek4::cuda::VerifierUndoProgram::prepareServing(device, descriptors, maximumRows, turn.data(), tableView, perSeatRows);
 
-    CUDAGraphCapture save4Graph(stream, 0), save6Graph(stream, 0), undoGraph(stream, 0);
-    ASSERT_TRUE(save4Graph.beginCapture());
-    save4.record(stream);
-    ASSERT_TRUE(save4Graph.endCapture() && save4Graph.instantiate());
-    ASSERT_TRUE(save6Graph.beginCapture());
-    save6.record(stream);
-    ASSERT_TRUE(save6Graph.endCapture() && save6Graph.instantiate());
+    const auto captureSave = [&](const deepseek4::cuda::VerifierSaveProgram &save) {
+        auto graph = std::make_unique<CUDAGraphCapture>(stream, 0);
+        EXPECT_TRUE(graph->beginCapture());
+        save.record(stream);
+        EXPECT_TRUE(graph->endCapture() && graph->instantiate());
+        return graph;
+    };
+    const auto save4w2Graph = captureSave(save4w2), save6w2Graph = captureSave(save6w2), save6w3Graph = captureSave(save6w3),
+               save6w6Graph = captureSave(save6w6);
+    CUDAGraphCapture undoGraph(stream, 0);
     ASSERT_TRUE(undoGraph.beginCapture());
     undo.record(stream);
     ASSERT_TRUE(undoGraph.endCapture() && undoGraph.instantiate());
@@ -876,18 +883,18 @@ TEST(CUDADeepSeekV4DSparkCountedSuffixContract, ServingVerifierSaveAndUndoRestor
             const auto &r = round.requests[i];
             w[0].settle_seat[i] = r.seat;
             w[0].settle_row[i] = i * round.width + r.accepted;
+            who[i] = r.seat; // One seat per request (matches window.owner); slots >= requests stay poisoned (99).
             for (std::uint32_t d = 0; d < round.width; ++d)
-            {
                 pos[i * round.width + d] = static_cast<std::int32_t>(r.position + d);
-                who[i * round.width + d] = r.seat;
-            }
         }
         positions.upload(pos, stream);
         rowSeats.upload(who, stream);
         turn.upload(w, stream);
 
         // 1. Captured save before the forward mutates committed state.
-        ASSERT_TRUE((round.rows == 4u ? save4Graph : save6Graph).launch());
+        auto *saveGraph = round.rows == 4u ? save4w2Graph.get()
+            : (round.width == 2u ? save6w2Graph.get() : round.width == 3u ? save6w3Graph.get() : save6w6Graph.get());
+        ASSERT_TRUE(saveGraph->launch());
 
         // 2. Simulate the forward writing all rows (accepted + rejected), while building expected post-undo state.
         std::array<LayerBuffers, 3> expected{};

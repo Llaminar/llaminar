@@ -649,7 +649,10 @@ TEST_F(DeepSeekV4CUDAKernels, PreAttentionRowsFlowEqualsSerialRows)
                     upload(frames, frames0);
                     for (int i = 0; i < 2; ++i)
                         if (carries[i]) { upload(*seatKV[i], carries0[2 * i]); upload(*seatScore[i], carries0[2 * i + 1]); }
-                    upload(seatOfRow, std::vector<std::uint32_t>(c.seat.begin(), c.seat.end()));
+                    // PreAttentionSeats::seat has one seat per request (indexed by row / width); poison the tail to prove rows never read past requests.
+                    std::vector<std::uint32_t> requestSeats(most, 99u);
+                    for (unsigned g = 0; g < count / width; ++g) requestSeats[g] = c.seat[g * width];
+                    upload(seatOfRow, requestSeats);
                     upload(positions, at);
                     for (unsigned r = 0; r < count; ++r) rowInputsAt(r, at[r]);
                     CUDA_OK(cudaStreamSynchronize(stream_));
