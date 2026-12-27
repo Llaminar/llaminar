@@ -138,4 +138,17 @@ cudaError_t recordLogits(const float *outputs, int first, int rows, float *logit
     score<<<rows, 128, 0, stream>>>(outputs, first, logits, vocabulary);
     return cudaGetLastError();
 }
+namespace
+{
+__global__ void troubleKernel(const std::uint32_t *word, const volatile std::uint32_t *abort, float *logits)
+{
+    if (*word == 1u) logits[7] = 1e30f;
+    if (*word == 2u && abort) for (int i = 0; i < 20000000 && !*abort; ++i) {}
+}
+} // namespace
+cudaError_t recordTrouble(const std::uint32_t *word, const volatile std::uint32_t *abort, float *logits, cudaStream_t stream)
+{
+    troubleKernel<<<1, 1, 0, stream>>>(word, abort, logits);
+    return cudaGetLastError();
+}
 } // namespace serving_toy_model

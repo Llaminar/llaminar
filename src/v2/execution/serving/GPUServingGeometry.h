@@ -30,6 +30,7 @@ struct GPUServingGeometry
     std::uint32_t hidden_width = 0;     ///< Of the rows that the predictor reads.
     std::uint32_t checkpoints = 0;      ///< Saved recurrent states. Such a model reuses a prefix only where one was saved.
 
+    std::uint32_t cards = 1;            ///< Cards that compute each body together. Each has a session of this geometry.
     std::uint32_t away_pages = 0;       ///< Pages of suspended requests that the lower tier can always take. Zero: nobody is suspended.
     std::uint32_t staging_pages = 0;    ///< Pages that go to or come from a lower tier at once; zero without one.
 

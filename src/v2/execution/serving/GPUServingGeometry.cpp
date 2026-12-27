@@ -68,6 +68,7 @@ std::vector<GPUServingGeometry::Array> GPUServingGeometry::arrays() const
         {"depth_policies", g.most_drafts ? seats * sampling_math::kDeviceGenerationControlCount * sizeof(std::int32_t) : 0u},
         {"body_drafts", g.most_drafts ? decoded * serving_step::kMaxDrafts * sizeof(std::int32_t) : 0u}, {"drafted", g.most_drafts ? seats * g.hidden_width * sizeof(float) : 0u}, {"traced_states", g.most_drafts ? g.state_spans * sizeof(serving_drafts::TracedState) : 0u},
         {"known", seats * sizeof(ReportBinding::Known)}, {"report", sizeof(WindowReport) + seats * g.mostOutputs() * sizeof(std::int32_t)},
+        {"group", g.cards > 1u ? sizeof(serving_group::Words) : 0u}, {"group_seen", g.cards > 1u ? std::size_t(g.cards) * serving_group::kDigestFields * sizeof(float) : 0u},
     };
 }
 
@@ -88,6 +89,7 @@ std::string GPUServingGeometry::refusal() const
     if (!seats || seats > serving_step::kMaxSeats) return "a GPU serves 1 to " + std::to_string(serving_step::kMaxSeats) + " requests at once";
     if (!page_rows || page_rows % 16u) return "the page size on a GPU must be a multiple of 16 tokens, it is " + std::to_string(page_rows);
     if (!context) return "a request needs a context";
+    if (!cards) return "a session needs a card";
     if (!most_chunk_rows || (most_chunk_rows & (most_chunk_rows - 1u))) return "the largest prompt chunk must be a power of two";
     if (most_drafts > serving_step::kMaxDrafts) return "a GPU drafts at most " + std::to_string(serving_step::kMaxDrafts) + " tokens in a step";
     static_assert(serving_step::kMaxBodyRows <= static_cast<std::uint32_t>(paged_attention::DecodeWork::kMaxRows));

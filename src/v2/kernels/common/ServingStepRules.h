@@ -76,6 +76,7 @@ struct Seat
     std::uint32_t drafts;
     std::uint32_t rounds, drafted, accepted; ///< Steps with drafts so far, and what became of the drafts.
     std::uint32_t depth_changes;  ///< How often the depth policy has moved @c drafts.
+    std::uint32_t reserved;       ///< Always zero. Cards compare the bytes of a seat, so it has no padding.
 
     SERVING_PAGE_RULE std::uint32_t outputs() const { return tokens - prompt_tokens; }
     SERVING_PAGE_RULE bool mayProduce() const { return outputs() < permitted || tokens < forced_until; }

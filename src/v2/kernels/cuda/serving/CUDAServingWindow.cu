@@ -22,6 +22,7 @@ __global__ void openWindowKernel(WindowBinding b)
     order.late = 0u;
     for (std::uint32_t i = 0; i < order.commands; ++i) order.late += !serving_step::apply(*b.state, order.command[i]);
     serving_step::openWindow(*b.window, order.steps);
+    if (b.group.words) serving_group::open(*b.group.words);
 }
 
 /** Bytes of recurrent state that one block copies. */
@@ -34,6 +35,13 @@ __device__ cudaError_t sizeLaunch(cudaGraphDeviceNode_t node, dim3 blocks, bool 
     return status == cudaSuccess && runs ? cudaGraphKernelNodeSetGridDim(node, blocks) : status;
 }
 
+/** @brief A launch could not be sized. A window alone ends at once; a card in a group says so in its next digest. */
+__device__ void failWindow(const WindowBinding &b)
+{
+    if (b.group.words) b.group.words->failed |= serving_group::Failure::kLaunchSize;
+    else b.window->healthy = 0;
+}
+
 /** @brief Plan. A saved state is copied to a seat in the turn that opens its step. */
 __global__ void nextBodyKernel(WindowBinding b) { serving_step::next(*b.state, *b.window); }
 __global__ void nextBodyWithStateKernel(cudaGraphDeviceNode_t restore, WindowBinding b)
@@ -44,6 +52,16 @@ __global__ void nextBodyWithStateKernel(cudaGraphDeviceNode_t restore, WindowBin
     if (sizeLaunch(restore, dim3(stateBlocks(b)), opens && b.window->in_step && b.window->step.restore) == cudaSuccess) return;
     b.window->healthy = 0;
     b.window->body = serving_step::caseCount(*b.state);
+}
+
+/** @brief The same for a card in a group: plan and say what is planned. The exchange of the digests follows. */
+__global__ void proposeBodyKernel(WindowBinding b) { serving_group::propose(*b.state, *b.window, b.group); }
+/** @brief Behind that exchange. If a copy cannot be sized the body still runs, because it runs on the other cards. */
+__global__ void agreeBodyKernel(WindowBinding b) { (void)serving_group::agree(*b.state, *b.window, b.group); }
+__global__ void agreeBodyWithStateKernel(cudaGraphDeviceNode_t restore, WindowBinding b)
+{
+    const bool runs = serving_group::agree(*b.state, *b.window, b.group);
+    if (sizeLaunch(restore, dim3(stateBlocks(b)), runs && b.group.words->opens && b.window->step.restore) != cudaSuccess) failWindow(b);
 }
 
 /** @brief Copy the recurrent state of a seat into an image, or from one. A block has its range of the image. */
@@ -110,7 +128,7 @@ __device__ void prepareLoad(cudaGraphDeviceNode_t pages, const cudaGraphDeviceNo
     b.window->logits = logits;
     cudaError_t status = sizeLaunch(pages, dim3((w.rows + page_rows - 1u) / page_rows, b.section_count), w.rows != 0u);
     if (status == cudaSuccess && image) status = sizeLaunch(*image, dim3(stateBlocks(b)), serving_step::loadEnds(*b.state, w.seat[0], end));
-    if (status != cudaSuccess) b.window->healthy = 0;
+    if (status != cudaSuccess) failWindow(b);
 }
 __global__ void prepareLoadKernel(cudaGraphDeviceNode_t pages, WindowBinding b, std::uint32_t *fed, const float *logits) { prepareLoad(pages, nullptr, b, fed, logits); }
 __global__ void prepareLoadWithStateKernel(cudaGraphDeviceNode_t pages, cudaGraphDeviceNode_t image, WindowBinding b, std::uint32_t *fed, const float *logits)
@@ -121,7 +139,7 @@ constexpr std::uint32_t kLogitsOfBlock = 4096;
 /** @brief The logits behind a prompt go to its seat, from where the host can store them. */
 __global__ void sizePromptLogitsKernel(cudaGraphDeviceNode_t copy, WindowBinding b)
 {
-    if (sizeLaunch(copy, dim3((b.state->vocabulary + kLogitsOfBlock - 1u) / kLogitsOfBlock), serving_step::endsPrompt(*b.window)) != cudaSuccess) b.window->healthy = 0;
+    if (sizeLaunch(copy, dim3((b.state->vocabulary + kLogitsOfBlock - 1u) / kLogitsOfBlock), b.window->healthy && serving_step::endsPrompt(*b.window)) != cudaSuccess) failWindow(b);
 }
 __global__ void keepPromptLogitsKernel(WindowBinding b, float *of_seats)
 {
@@ -177,12 +195,21 @@ __global__ void bodyInputKernel(WindowBinding b, BodyInput in, int rows, bool pi
 /** @brief Commit the outputs, then size the search for repetitions to the requests that got one, and the kernel that keeps what counts to those that ran. */
 __device__ void afterBody(cudaGraphDeviceNode_t repeats, const cudaGraphDeviceNode_t *save, WindowBinding &b, const cudaGraphDeviceNode_t *settle = nullptr, const DraftBinding *drafts = nullptr)
 {
+    if (b.group.words && !serving_group::counts(*b.window, b.group))
+    {
+        // Nothing of this turn may count, and nothing follows it.
+        bool off = sizeLaunch(repeats, dim3(1), false) == cudaSuccess;
+        if (save) off &= sizeLaunch(*save, dim3(1), false) == cudaSuccess;
+        if (settle) off &= sizeLaunch(*settle, dim3(1), false) == cudaSuccess;
+        if (!off) failWindow(b);
+        return;
+    }
     const bool ran = b.window->in_step;
     serving_step::after(*b.state, *b.window, b.sampled);
     cudaError_t status = sizeLaunch(repeats, dim3(b.window->repeats), b.window->repeats != 0u);
     if (status == cudaSuccess && save) status = sizeLaunch(*save, dim3(stateBlocks(b)), ran && !b.window->in_step && b.window->step.save);
     if (status == cudaSuccess && settle) status = sizeLaunch(*settle, dim3(settleBlocks(*b.window, *drafts), b.window->settled), b.window->settled != 0u);
-    if (status != cudaSuccess) b.window->healthy = 0;
+    if (status != cudaSuccess) failWindow(b);
 }
 __global__ void afterBodyKernel(cudaGraphDeviceNode_t repeats, WindowBinding b) { afterBody(repeats, nullptr, b); }
 __global__ void afterBodyWithStateKernel(cudaGraphDeviceNode_t repeats, cudaGraphDeviceNode_t save, WindowBinding b) { afterBody(repeats, &save, b); }
@@ -271,6 +298,41 @@ __global__ void closeWindowKernel(WindowBinding b, ReportBinding r)
     r.report->healthy = b.window->healthy;
     r.report->refused = b.state->pages.refused;
     r.report->late = b.order->late;
+    if (!b.group.words) return;
+    r.report->stop = b.group.words->stop;
+    r.report->failed = b.group.words->failed;
+    r.report->fingerprint = 0u;
+}
+/** @brief Behind the report of a card in a group. A sum of integers does not depend on the order of the lanes. */
+__global__ void fingerprintKernel(WindowBinding b, WindowReport *report)
+{
+    const serving_step::State &s = *b.state;
+    const auto &p = s.pages;
+    const auto &x = s.prefixes;
+    const std::uint64_t lane = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x, lanes = static_cast<std::uint64_t>(gridDim.x) * blockDim.x;
+    unsigned long long sum = 0;
+    std::uint64_t array = 0;
+    const auto add = [&](const void *from, std::uint64_t bytes) {
+        ++array;
+        for (std::uint64_t i = lane; from && i < bytes / 4u; i += lanes)
+            sum += serving_group::mixed(serving_group::mixed((array << 56) + i) + static_cast<const std::uint32_t *>(from)[i]);
+    };
+    add(s.seats, s.seat_count * sizeof(serving_step::Seat));
+    add(s.tokens, static_cast<std::uint64_t>(s.seat_count) * serving_step::tokenStride(s.context) * 4u);
+    add(p.frames, p.frame_count * sizeof(serving_pages::FrameRecord));
+    add(p.free_frames, p.free_count * 4u);
+    add(p.table, static_cast<std::uint64_t>(p.requests) * p.pages_per_request * sizeof(serving_pages::PageEntry));
+    add(p.rows, p.requests * 4u);
+    if (x.buckets)
+    {
+        add(x.page, p.frame_count * sizeof(serving_pages::KeptPage));
+        add(x.tokens, static_cast<std::uint64_t>(p.frame_count) * p.page_rows * 4u);
+        add(x.bucket, x.buckets * 4u);
+        add(x.slot, x.slots * 4u);
+    }
+    if (!lane)
+        sum += serving_group::mixed(x.clock + 1u) + serving_group::mixed(p.free_count + 1u) * 3u + serving_group::mixed(p.idle + 1u) * 5u + serving_group::mixed(x.kept + 1u) * 7u;
+    atomicAdd(reinterpret_cast<unsigned long long *>(&report->fingerprint), sum);
 }
 
 /** @brief One row of blocks for each output of the body. A row inside a prompt decides nothing. */
@@ -348,6 +410,25 @@ cudaError_t recordNextBody(const WindowBinding &binding, cudaStream_t stream)
     bool saves = false;
     void *of_state[]{&b, &saves};
     return recordControlled(reinterpret_cast<void *>(nextBodyWithStateKernel), {&b}, {{reinterpret_cast<void *>(copyStateKernel), kCopyLanes, of_state}}, stream);
+}
+cudaError_t recordProposedBody(const WindowBinding &binding, cudaStream_t stream)
+{
+    if (!binding.group.words || !binding.group.seen || !binding.group.abort || binding.group.cards < 2u) return cudaErrorInvalidValue;
+    proposeBodyKernel<<<1, 1, 0, stream>>>(binding);
+    return cudaGetLastError();
+}
+cudaError_t recordAgreedBody(const WindowBinding &binding, cudaStream_t stream)
+{
+    if (!binding.group.words) return cudaErrorInvalidValue;
+    if (!binding.states.span_count)
+    {
+        agreeBodyKernel<<<1, 1, 0, stream>>>(binding);
+        return cudaGetLastError();
+    }
+    WindowBinding b = binding;
+    bool saves = false;
+    void *of_state[]{&b, &saves};
+    return recordControlled(reinterpret_cast<void *>(agreeBodyWithStateKernel), {&b}, {{reinterpret_cast<void *>(copyStateKernel), kCopyLanes, of_state}}, stream);
 }
 cudaError_t recordBodyInput(const WindowBinding &binding, const BodyInput &input, int rows, bool piece, const float *logits, cudaStream_t stream)
 {
@@ -429,6 +510,7 @@ cudaError_t recordCloseWindow(const WindowBinding &binding, const ReportBinding 
     if (seats <= 0 || seats > static_cast<int>(serving_step::kMaxSeats) || !report.known || !report.report || !report.outputs || !report.most_outputs)
         return cudaErrorInvalidValue;
     closeWindowKernel<<<seats, 32, 0, stream>>>(binding, report);
+    if (binding.group.words) fingerprintKernel<<<16, 256, 0, stream>>>(binding, report.report);
     return cudaGetLastError();
 }
 cudaError_t resetSeatPenalties(const WindowBinding &binding, std::int32_t *history, const std::int32_t *tokens, int vocabulary, int seat,

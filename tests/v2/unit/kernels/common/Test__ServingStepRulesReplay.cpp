@@ -6,15 +6,19 @@
  * order or commit therefore changes the output. Every request must give the tokens that it gives alone.
  */
 #include "execution/serving/PooledRecurrentCheckpoints.h"
+#include "kernels/common/ServingGroupRules.h"
 #include "kernels/common/ServingStepRules.h"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <barrier>
+#include <functional>
 #include <map>
 #include <numeric>
 #include <optional>
 #include <random>
+#include <thread>
 #include <tuple>
 #include <vector>
 
@@ -54,6 +58,9 @@ public:
         state.depth_policies = policies_.data();
     }
     bool recurrent = false; ///< The model has state besides its pages.
+    llaminar2::serving_group::Binding group{};   ///< With words, this is a card that computes with others.
+    std::function<void()> exchange;              ///< Of the digests.
+    std::function<void(std::uint32_t)> disturb;  ///< Before the plan of a turn, and with 0 behind it.
     std::uint32_t wrong_drafts = 3; ///< One of so many drafts is wrong.
     long drafted = 0, accepted = 0, rejected = 0, predictor_rows = 0;
     std::uint32_t most_rows = 0; ///< Rows of the largest body for several requests.
@@ -90,11 +97,20 @@ public:
     {
         pieces.clear();
         openWindow(window, steps);
+        if (group.words) llaminar2::serving_group::open(*group.words);
         bool worked = false;
         while (!window.complete)
         {
             const bool opens = !window.in_step;
-            next(state, window);
+            if (!group.words) next(state, window);
+            else
+            {
+                if (disturb) disturb(group.words->turn + 1);
+                llaminar2::serving_group::propose(state, window, group);
+                if (disturb) disturb(0);
+                exchange();
+                if (!llaminar2::serving_group::agree(state, window, group)) break;
+            }
             if (!window.rows) break;
             if (opens && window.step.restore) std::tie(recurrent_[window.step.prompt.seat], pending_[window.step.prompt.seat]) = saved_.at(window.step.restore - 1);
             worked = true;
@@ -140,6 +156,7 @@ public:
                 pieces.push_back(window.rows);
                 sampled.push_back(forward({window.seat[0], window.position[0], window.rows}));
             }
+            if (group.words && !llaminar2::serving_group::counts(window, group)) break;
             after(state, window, sampled.data());
             EXPECT_EQ(window.settled != 0, drafting || decoding || !window.step.loads);
             EXPECT_EQ(window.settles_drafts != 0, drafting);
@@ -300,6 +317,130 @@ std::vector<Request> randomRequests(std::mt19937 &random, int count)
         all.push_back(r);
     }
     return all;
+}
+
+/** @brief Sessions that compute each step together, each in its own thread, with an exchange like that of the cards. */
+class ToyGroup
+{
+public:
+    std::vector<ToySession> cards;
+    std::vector<llaminar2::serving_group::Words> words;
+    std::vector<std::uint32_t> abort;
+    ToyGroup(std::uint32_t count, std::uint32_t seats, std::uint32_t frames) : words(count), abort(count), seen_(count, std::vector<float>(count * llaminar2::serving_group::kDigestFields)), meet_(count)
+    {
+        cards.reserve(count);
+        for (std::uint32_t i = 0; i < count; ++i)
+        {
+            auto &card = cards.emplace_back(seats, frames);
+            card.group = {&words[i], seen_[i].data(), &abort[i], count};
+            card.exchange = [this, i] {
+                meet_.arrive_and_wait();
+                for (std::size_t j = 0; j < words.size() && !abort[i]; ++j) std::ranges::copy(words[j].digest, seen_[i].begin() + j * llaminar2::serving_group::kDigestFields);
+                meet_.arrive_and_wait();
+            };
+        }
+    }
+    bool run(std::uint32_t steps)
+    {
+        std::vector<std::thread> threads;
+        std::vector<char> worked(cards.size());
+        for (std::size_t i = 0; i < cards.size(); ++i) threads.emplace_back([&, i] { worked[i] = cards[i].run(steps); });
+        for (auto &t : threads) t.join();
+        return worked.front();
+    }
+
+private:
+    std::vector<std::vector<float>> seen_;
+    std::barrier<> meet_;
+};
+/** @test Cards that agree in every turn give each request the tokens that it gives alone, for any number of cards. */
+TEST(Test__ServingStepRulesReplay, CardsOfAGroupGiveTheTokensOfOneSession)
+{
+    for (const std::uint32_t count : {2u, 3u, 5u})
+        for (unsigned seed = 1; seed <= 12; ++seed)
+        {
+            SCOPED_TRACE(std::to_string(count) + " cards, seed " + std::to_string(seed));
+            std::mt19937 random(seed);
+            const auto requests = randomRequests(random, 6);
+            ToyGroup group(count, 3, kContext / kPageRows + 6);
+            for (auto &card : group.cards) { card.recurrent = seed % 2; card.state.most_drafts = seed % 3 ? kMaxDrafts : 0; }
+            std::map<std::uint32_t, std::size_t> running;
+            for (std::size_t next = 0, finished = 0, windows = 0; finished < requests.size(); ++windows)
+            {
+                ASSERT_LT(windows, 2000u) << "no progress";
+                while (next < requests.size())
+                {
+                    std::optional<std::uint32_t> seat;
+                    for (auto &card : group.cards) seat = card.start(next + 1, requests[next], ~0u);
+                    if (!seat) break;
+                    running[*seat] = next++;
+                }
+                group.run(1 + random() % 8);
+                for (std::size_t i = 0; i < count; ++i) { ASSERT_TRUE(group.cards[i].window.healthy); ASSERT_EQ(group.words[i].failed, 0u); }
+                for (auto at = running.begin(); at != running.end();)
+                {
+                    if (group.cards[0].state.seats[at->first].phase != Phase::Finished) { ++at; continue; }
+                    for (auto &card : group.cards)
+                    {
+                        EXPECT_EQ(card.result(at->first), alone(requests[at->second], seed % 2));
+                        EXPECT_TRUE(release(card.state, at->first, at->second + 1));
+                    }
+                    ++finished;
+                    at = running.erase(at);
+                }
+            }
+        }
+}
+/** @test Whatever differs on one card ends the window on all cards in the same turn, before a body runs, or in the turn after a failure. */
+TEST(Test__ServingStepRulesReplay, ADifferenceBetweenCardsEndsTheWindowOnAll)
+{
+    using llaminar2::serving_group::Failure;
+    using llaminar2::serving_group::Stop;
+    struct Case { const char *name; Stop stop; std::function<void(ToySession &, bool)> change; };
+    const std::vector<Case> cases{
+        {"a token", Stop::Different, [](ToySession &c, bool planned) { if (!planned) ++tokenAt(c.state, 0, c.state.seats[0].tokens - 1); }},
+        {"a position", Stop::Different, [](ToySession &c, bool planned) { if (!planned) ++c.state.pages.rows[0]; }},
+        {"a body", Stop::Different, [](ToySession &c, bool planned) { if (!planned) c.state.seats[1].permitted = c.state.seats[1].outputs(); }},
+        {"free pages", Stop::Different, [](ToySession &c, bool planned) { if (!planned) --c.state.pages.free_count; }},
+        {"a permission", Stop::Different, [](ToySession &c, bool planned) { if (!planned) --c.state.seats[1].permitted; }},
+        {"the steps", Stop::Different, [](ToySession &c, bool planned) { if (!planned) --c.window.steps_left; }},
+        {"no work", Stop::Different, [](ToySession &c, bool planned) { if (!planned) for (int s = 0; s < 2; ++s) c.state.seats[s].permitted = c.state.seats[s].outputs(); }},
+        {"a wrong page rule", Stop::Different, [](ToySession &c, bool planned) { if (!planned) ++c.state.pages.refused; }},
+        {"a launch size", Stop::Different, [](ToySession &c, bool planned) { if (!planned) c.group.words->failed |= Failure::kLaunchSize; }},
+    };
+    for (const auto &test : cases)
+        for (const std::uint32_t turn : {1u, 2u, 4u})
+            for (std::uint32_t faulty = 0; faulty < 3; ++faulty)
+            {
+                SCOPED_TRACE(std::string(test.name) + ", turn " + std::to_string(turn) + ", card " + std::to_string(faulty));
+                ToyGroup group(3, 2, 2 * kContext / kPageRows);
+                const Request request{{1, 2, 3, 4, 5}, 60, {}};
+                for (auto &card : group.cards) { card.start(1, request, 50); card.start(2, request, 50); }
+                for (int i = 0; i < 3; ++i) group.run(4); // Both prompts are done.
+                std::uint32_t at = 0;
+                auto &bad = group.cards[faulty];
+                bad.disturb = [&](std::uint32_t before) { if (before) at = before; if (at == turn) test.change(bad, !before); };
+                group.run(8);
+                for (std::size_t i = 0; i < group.cards.size(); ++i)
+                {
+                    EXPECT_FALSE(group.cards[i].window.healthy) << "card " << i;
+                    EXPECT_EQ(group.words[i].stop, test.stop) << "card " << i;
+                    EXPECT_EQ(group.words[i].turn, turn) << "card " << i;
+                }
+            }
+    // A failure that all cards have is no difference, and still ends the window.
+    ToyGroup group(2, 1, kContext / kPageRows);
+    for (auto &card : group.cards) card.start(1, {{1, 2, 3}, 20, {}}, ~0u);
+    group.run(8); // Ends with the prompt.
+    for (auto &card : group.cards) { card.disturb = [&card](std::uint32_t turn) { if (turn == 2) ++card.state.pages.refused; }; }
+    group.run(8);
+    for (std::size_t i = 0; i < 2; ++i) { EXPECT_EQ(group.words[i].stop, Stop::Failed); EXPECT_EQ(group.words[i].failed, Failure::kBookkeeping); }
+    // The host ends an exchange: no card counts what it has got.
+    ToyGroup stopped(2, 1, kContext / kPageRows);
+    for (auto &card : stopped.cards) card.start(1, {{1, 2, 3}, 20, {}}, ~0u);
+    stopped.abort = {1u, 1u};
+    stopped.run(8);
+    for (std::size_t i = 0; i < 2; ++i) { EXPECT_EQ(stopped.words[i].stop, Stop::Aborted); EXPECT_EQ(stopped.cards[i].state.seats[0].outputs(), 0u); }
 }
 
 /** @test A policy that moves the depth of each request changes the steps, never the tokens. A server that drafts well ends deep, one that drafts badly shallow. */

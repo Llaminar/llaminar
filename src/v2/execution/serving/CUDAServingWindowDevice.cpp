@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstring>
 #include <functional>
 #include <map>
@@ -69,6 +70,8 @@ struct CUDAServingWindowDevice::Impl
     std::size_t report_bytes = 0;
     void *done = nullptr;                 ///< Event after the report.
     std::optional<std::chrono::steady_clock::time_point> last_end; ///< Of the last window.
+    std::chrono::steady_clock::time_point started;
+    PeerPushBinding cards{};              ///< The exchange of a group.
     serving_step::State *state_at = nullptr;
     WindowBinding window{};
     BodyInput input{};
@@ -209,6 +212,7 @@ struct CUDAServingWindowDevice::Impl
             {at<serving_penalty::DrySettings>("dry"), at<std::uint32_t>("matches"), at<std::uint32_t>("penalties")}, {}};
         if (images)
             window.states = {at<StateSpan>("state_spans"), static_cast<std::uint32_t>(spans.size()), static_cast<std::uint8_t *>(images->getBuffer("images")), g.state_bytes};
+        if (g.cards > 1u) window.group = {at<serving_group::Words>("group"), at<float>("group_seen"), cards.abort, g.cards};
         input = {at<std::int32_t>("body_tokens"), at<std::int32_t>("body_positions"), at<std::uint32_t>("fed"), g.most_drafts ? at<std::int32_t>("body_drafts") : nullptr,
             at<paged_attention::DecodeWork>("decode"), at<paged_attention::PrefillWork>("piece")};
         reporting = {at<ReportBinding::Known>("known"), at<WindowReport>("report"),
@@ -277,7 +281,12 @@ struct CUDAServingWindowDevice::Impl
         const std::vector<DeviceControlledLoopEntryFragment> entry{{.name = "open serving window", .capture = record("open", [&](cudaStream_t s) { return recordOpenWindow(window, s); })}};
         const std::vector<DeviceControlledLoopEntryFragment> terminal{{.name = "close serving window",
             .capture = record("close", [&](cudaStream_t s) { return recordCloseWindow(window, reporting, static_cast<int>(g.seats), s); })}};
-        std::vector<DeviceControlledLoopFragment> loop{{.name = "next serving body", .capture = record("next body", [&](cudaStream_t s) { return recordNextBody(window, s); })}};
+        std::vector<DeviceControlledLoopFragment> loop{{.name = "next serving body", .capture = record("next body", [&](cudaStream_t s) {
+            if (!window.group.words) return recordNextBody(window, s);
+            if (const auto status = recordProposedBody(window, s); status != cudaSuccess) return status;
+            const float *digest = reinterpret_cast<const float *>(reinterpret_cast<const std::uint8_t *>(window.group.words) + offsetof(serving_group::Words, digest));
+            if (!launchCUDAPeerPushAllGatherFP32(cards, digest, window.group.seen, nullptr, 1, serving_group::kDigestFields, nullptr, nullptr, s)) return cudaErrorInvalidValue;
+            return recordAgreedBody(window, s); })}};
         // Bodies with the same number of outputs in the same place share a sampler.
         std::map<std::pair<int, const float *>, const IGPUGraphCapture *> samplers;
         const std::uint32_t bodies = serving_step::bodyCount(g.seats, g.most_chunk_rows, g.most_drafts), of_model = serving_step::modelBodyCount(g.seats, g.most_chunk_rows, g.most_drafts);
@@ -392,14 +401,17 @@ struct CUDAServingWindowDevice::Impl
 };
 
 CUDAServingWindowDevice::CUDAServingWindowDevice(GPUServingGeometry geometry, IWorkerGPUContext &context, std::shared_ptr<PhysicalMemoryAuthority> authority,
-    const GPUServingCodecParameters &codec, IServingBodySource &source, GPUServingRecurrentStateBank *recurrent)
+    const GPUServingCodecParameters &codec, IServingBodySource &source, GPUServingRecurrentStateBank *recurrent, const PeerPushBinding &exchange)
 {
     if (auto reason = geometry.refusal(); !reason.empty()) throw std::invalid_argument(reason);
     if (geometry.most_drafts && (!recurrent || !recurrent->hidden())) throw std::invalid_argument("a session with a predictor needs the hidden rows of its seats");
     if (recurrent ? recurrent->seats() < static_cast<int>(geometry.seats) || recurrent->seatBytes() != geometry.state_bytes || recurrent->spans().size() != geometry.state_spans
                   : geometry.state_bytes != 0u)
         throw std::invalid_argument("the recurrent state bank has another size than the session");
+    if (geometry.cards > 1u ? !exchange.endpoints || !exchange.abort || exchange.layout.participants != static_cast<int>(geometry.cards) : exchange.endpoints != nullptr)
+        throw std::invalid_argument("the exchange between the cards does not fit the session");
     impl_ = std::make_unique<Impl>(std::move(geometry), context, std::move(authority), recurrent);
+    impl_->cards = exchange;
     impl_->allocate(codec);
     const auto free = [&] {
         std::size_t bytes = 0, all = 0;
@@ -410,6 +422,7 @@ CUDAServingWindowDevice::CUDAServingWindowDevice(GPUServingGeometry geometry, IW
     if (const std::size_t after = free(); after < before) impl_->graph_bytes = before - after;
 }
 CUDAServingWindowDevice::~CUDAServingWindowDevice() = default;
+const GPUServingGeometry &CUDAServingWindowDevice::geometry() const { return impl_->g; }
 int CUDAServingWindowDevice::seats() const { return static_cast<int>(impl_->g.seats); }
 int CUDAServingWindowDevice::context() const { return static_cast<int>(impl_->g.context); }
 std::size_t CUDAServingWindowDevice::graphBytes() const { return impl_->graph_bytes; }
@@ -553,6 +566,10 @@ const ServingPageBuffer *CUDAServingWindowDevice::collect(int seat, std::uint32_
 }
 bool CUDAServingWindowDevice::run(std::span<const Command> commands, std::uint32_t steps, ServingWindowResult &result, std::string &error)
 {
+    return begin(commands, steps, error) && launch(error) && finish(result, error);
+}
+bool CUDAServingWindowDevice::begin(std::span<const Command> commands, std::uint32_t steps, std::string &error)
+{
     auto &d = *impl_;
     try
     {
@@ -561,15 +578,45 @@ bool CUDAServingWindowDevice::run(std::span<const Command> commands, std::uint32
         if (!commands.empty()) d.upload(commands_at, commands.data(), commands.size_bytes());
         const WindowOrder order{steps, static_cast<std::uint32_t>(commands.size()), 0u, 0u, commands_at};
         d.upload(d.window.order, &order, sizeof(order));
-        const auto started = std::chrono::steady_clock::now();
+        return true;
+    }
+    catch (const std::exception &e)
+    {
+        error = e.what();
+        return false;
+    }
+}
+bool CUDAServingWindowDevice::launch(std::string &error)
+{
+    auto &d = *impl_;
+    try
+    {
+        d.started = std::chrono::steady_clock::now();
         if (!d.graph->launch()) throw std::runtime_error("the serving window did not start");
         // The one thing the host reads: a small report, after everything the window did.
         if (!d.backend->deviceToHostOnStream(d.report, d.reporting.report, d.report_bytes, d.ordinal, d.stream)) throw std::runtime_error("the report of the serving window could not be read");
+        return true;
+    }
+    catch (const std::exception &e)
+    {
+        error = e.what();
+        return false;
+    }
+}
+bool CUDAServingWindowDevice::ended() { return cudaStreamQuery(static_cast<cudaStream_t>(impl_->stream)) != cudaErrorNotReady; }
+bool CUDAServingWindowDevice::finish(ServingWindowResult &result, std::string &error, ServingGroupReport *group)
+{
+    auto &d = *impl_;
+    try
+    {
         d.finishWindow();
+        const auto started = d.started;
         const auto ended = std::chrono::steady_clock::now();
         WindowReport report;
         std::memcpy(&report, d.report, sizeof(report));
+        if (group) *group = {report.stop, report.failed, report.fingerprint};
         if (report.refused) throw std::runtime_error("the page bookkeeping of a serving window is wrong: " + std::to_string(report.refused) + " operations were refused");
+        if (!report.healthy && group) throw std::runtime_error("the window ended early");
         if (!report.healthy) throw std::runtime_error("the GPU could not size the launches of a serving window");
         result.late = report.late;
         result.seats.assign(report.seat, report.seat + d.g.seats);
@@ -597,6 +644,8 @@ bool CUDAServingWindowDevice::run(std::span<const Command> commands, std::uint32
                 }
             }
         if (d.g.records_logits) d.finishWindow();
+        // Cards of a group run the same window, so the first one counts it.
+        if (d.g.cards > 1u && d.cards.rank) return true;
         const auto since = [](auto from, auto to) { return std::chrono::duration<double, std::milli>(to - from).count(); };
         const auto produced = std::accumulate(report.count, report.count + d.g.seats, 0u);
         PerfStatsCollector::addCounter("serving_window", "launches", 1.0, "decode");

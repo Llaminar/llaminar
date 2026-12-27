@@ -38,4 +38,9 @@ cudaError_t recordDecoded(Seen *seen, int rows, cudaStream_t stream);
 cudaError_t recordPairCheck(Seen *seen, const float *pairs, const std::int32_t *tokens, const std::int32_t *positions, int rows, int width, cudaStream_t stream);
 /** @brief Logits of @p rows rows from the outputs of the last layer, starting with row @p first. */
 cudaError_t recordLogits(const float *outputs, int first, int rows, float *logits, int vocabulary, cudaStream_t stream);
+/**
+ * @brief Do what the word asks for: nothing at 0, make one token certain at 1, wait for the abort word of the group at 2.
+ * The wait also ends by itself, so a test that fails leaves no kernel behind.
+ */
+cudaError_t recordTrouble(const std::uint32_t *word, const volatile std::uint32_t *abort, float *logits, cudaStream_t stream);
 } // namespace serving_toy_model

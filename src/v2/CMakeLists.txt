@@ -2980,6 +2980,7 @@ if(HAVE_CUDA)
         kernels/cuda/ops/CUDAOpsKernels.cpp           # RMSNorm, SwiGLU, RoPE, Embedding ITensor implementations
         kernels/cuda/paged/CUDAPagedBodyRecorder.cpp  # Append and attention of one captured serving body
         execution/serving/CUDAServingWindowDevice.cpp # Memory, capture and launch of a serving window
+        execution/serving/CUDAServingWindowGroup.cpp  # The windows of several cards as one
         kernels/cuda/attention/CUDAFlashAttentionKernelT.cpp  # Flash Attention ITensor implementation
         kernels/cuda/moe/CUDAMoEKernel.cpp            # MoE kernel adapter (lifecycle, IQ tables, router gate cache)
         kernels/cuda/moe/CUDAMoEKernelRouting.cpp     # MoE kernel adapter (routing, rebalance, grouping, descriptors)

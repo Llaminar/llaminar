@@ -31595,6 +31595,26 @@ if(HAVE_CUDA)
             ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1")
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_${_name})
     endforeach()
+    # One session over the windows of two cards. A test that ends the exchange for good runs in its own process.
+    add_executable(v2_integration_cuda_serving_window_group
+        integration/backends/Test__CUDAServingWindowGroup.cpp integration/backends/CUDAServingToyModel.cu)
+    target_include_directories(v2_integration_cuda_serving_window_group PRIVATE integration/backends ${CMAKE_CURRENT_SOURCE_DIR})
+    if(LLAMINAR_SHARED_CORE)
+        target_link_libraries(v2_integration_cuda_serving_window_group PRIVATE llaminar2_core GTest::gtest GTest::gtest_main)
+    else()
+        target_link_libraries(v2_integration_cuda_serving_window_group PRIVATE
+            -Wl,--start-group llaminar2_core -Wl,--whole-archive cuda_backend -Wl,--no-whole-archive -Wl,--end-group
+            GTest::gtest GTest::gtest_main)
+    endif()
+    foreach(_case IN ITEMS EveryRequestGivesWhatItGivesAlone SharedPrefixesAndDraftsGiveTheSame SuspendedRequestsGiveTheSame
+            ADifferenceEndsTheSessionBeforeAClientHearsOfIt AWindowThatTakesTooLongIsStopped)
+        add_v2_test(V2_Integration_CUDAServingWindowGroup_${_case}
+            COMMAND $<TARGET_FILE:v2_integration_cuda_serving_window_group> --gtest_filter=*.${_case}
+            LABELS "V2;Integration;ProductionTestPreflight;CUDA;HardwareOptional;Devices2;LocalHostDevices;LocalTP;Serving;PagedKV;Lifecycle;Regression"
+            MPI_PROCS 1 NO_MODELS TIMEOUT 180
+            ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1")
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDAServingWindowGroup_${_case})
+    endforeach()
     # The same through the runner, with the graph of a generated Qwen3.5-MoE.
     add_executable(v2_integration_continuous_batching_cuda
         integration/serving/Test__ContinuousBatchingCUDA.cpp

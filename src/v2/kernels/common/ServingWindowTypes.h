@@ -8,6 +8,7 @@
 #pragma once
 
 #include "kernels/common/PagedAttentionGeometry.h"
+#include "kernels/common/ServingGroupRules.h"
 #include "kernels/common/ServingPenaltyRules.h"
 #include "kernels/common/ServingStepRules.h"
 
@@ -72,6 +73,7 @@ struct WindowBinding
     std::uint32_t section_count;
     RepeatBinding repeats;
     StateBinding states;
+    serving_group::Binding group;     ///< Of a card that computes with others.
 };
 
 /** @brief What a captured body of the model reads. One set is enough: only one body runs at a time. */
@@ -93,6 +95,10 @@ struct WindowReport
     std::uint32_t refused;                              ///< Operations against the page rules, see serving_pages::PagePool.
     std::uint32_t count[serving_step::kMaxSeats];       ///< New outputs of each seat.
     serving_step::Seat seat[serving_step::kMaxSeats];
+    // Of a card in a group.
+    serving_group::Stop stop;
+    std::uint32_t failed;                               ///< serving_group::Failure bits.
+    std::uint64_t fingerprint;                          ///< Of the bookkeeping: seats, tokens, pages and the prefix index.
 };
 struct ReportBinding
 {

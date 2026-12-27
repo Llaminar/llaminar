@@ -46,6 +46,14 @@ cudaError_t recordOpenWindow(const WindowBinding &binding, cudaStream_t stream);
 /** @brief Plan or continue a step, name its body, and copy the shared pages that the step will write. */
 cudaError_t recordNextBody(const WindowBinding &binding, cudaStream_t stream);
 /**
+ * @brief For a card in a group, instead of recordNextBody(): plan the turn and write its digest.
+ *
+ * The caller records the exchange of serving_group::Words::digest into serving_group::Binding::seen behind this.
+ */
+cudaError_t recordProposedBody(const WindowBinding &binding, cudaStream_t stream);
+/** @brief Behind that exchange: let the body run on all cards, or end the window on all of them. */
+cudaError_t recordAgreedBody(const WindowBinding &binding, cudaStream_t stream);
+/**
  * @brief Record the first kernel of a body: its tokens, positions and attention work from the window.
  * @param rows Rows the body is captured for. @param piece Whether they belong to one request.
  */
