@@ -3365,7 +3365,7 @@ namespace llaminar2
 
         // Execution-specific settings
         graph_config.max_seq_len = config.max_seq_len;
-        graph_config.paged_serving_state = config.packed_cpu_serving_kv != nullptr;
+        graph_config.paged_serving_state = config.packed_cpu_serving_kv != nullptr || (config.gpu_serving && graph_config.deepseek_v4);
         std::string graph_row_capacity_error;
         const auto graph_row_capacity = resolveMaximumGraphActivationRows(
             config,
@@ -4426,7 +4426,7 @@ namespace llaminar2
 
         // Execution-specific settings
         graph_config.max_seq_len = config.max_seq_len;
-        graph_config.paged_serving_state = config.packed_cpu_serving_kv != nullptr;
+        graph_config.paged_serving_state = config.packed_cpu_serving_kv != nullptr || (config.gpu_serving && graph_config.deepseek_v4);
         graph_config.default_device = device;
         std::string graph_row_capacity_error;
         const auto graph_row_capacity = resolveMaximumGraphActivationRows(

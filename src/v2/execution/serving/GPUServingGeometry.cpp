@@ -101,6 +101,17 @@ std::string GPUServingGeometry::refusal() const
     if (!most_steps || !vocabulary || !pages.frame_bytes || pages.sections.empty()) return "the window, the vocabulary and the pages of a session cannot be empty";
     return {};
 }
+GPUServingPages GPUServingGeometry::joinedPages() const
+{
+    GPUServingPages joined;
+    for (std::uint32_t card = 0; card < cards; ++card, joined.frame_bytes += pages.frame_bytes)
+        for (auto section : pages.sections)
+        {
+            section.offset += joined.frame_bytes;
+            joined.sections.push_back(section);
+        }
+    return joined;
+}
 std::size_t GPUServingGeometry::frameBytes() const { return static_cast<std::size_t>(frames) * pages.frame_bytes; }
 namespace
 {

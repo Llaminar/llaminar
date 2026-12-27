@@ -45,10 +45,10 @@ class GPUServingPooledTier final : public IServingLowerTier
 public:
     /**
      * @param instance Pool in RAM with the codec and the page size of the device; outlives the tier.
-     * @param pages How the device lays out a frame.
+     * @param pages How the device lays out a frame; for several cards GPUServingGeometry::joinedPages(). @param page_rows Tokens of a page.
      * @param prompts Most prompts that the cache keeps.
      */
-    GPUServingPooledTier(PagedKVInstance &instance, const GPUServingPages &pages, int seats, std::size_t prompts, PooledPrefixCache::Clock clock = PooledPrefixCache::wallSeconds);
+    GPUServingPooledTier(PagedKVInstance &instance, GPUServingPages pages, std::uint32_t page_rows, int seats, std::size_t prompts, PooledPrefixCache::Clock clock = PooledPrefixCache::wallSeconds);
     ~GPUServingPooledTier() override;
     /** @brief The model has recurrent state of @p bytes for each request. Before the first request. */
     void bindRecurrent(std::size_t bytes, std::vector<std::uint64_t> identity, std::size_t images, std::shared_ptr<PhysicalMemoryAuthority> authority);
@@ -81,7 +81,7 @@ private:
     void unpin(Slot &slot);
 
     PooledHistories histories_;
-    const GPUServingPages &layout_;
+    const GPUServingPages layout_;
     const std::uint32_t page_rows_;
     std::unique_ptr<CollectedSeatState> state_; ///< Before the cache, whose bank reads it.
     PooledPrefixCache cache_;

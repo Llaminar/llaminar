@@ -992,7 +992,7 @@ private:
      * @return A pool whose pages have the sections of the GPU.
      */
     static PagedKVInstancePlan planGPUServingLowerTier(const ModelMemoryProfile &profile, const DevicePlanConfig &cfg, const GPUServingGeometry &session,
-        const GPUServingAttention &attention, int context, MemoryPlan &result);
+        KVStorageFormat format, int context, MemoryPlan &result);
 };
 
 } // namespace llaminar2

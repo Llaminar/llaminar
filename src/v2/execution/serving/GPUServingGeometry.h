@@ -42,6 +42,8 @@ struct GPUServingGeometry
     [[nodiscard]] std::string refusal() const;
     /** @return Bytes of the frames, and of all other memory of the session on the device. */
     [[nodiscard]] std::size_t frameBytes() const;
+    /** @return The sections of one page on all cards, those of a card behind those of the card before it. A tier below the GPUs sees pages like this. */
+    GPUServingPages joinedPages() const;
     [[nodiscard]] std::size_t controlBytes() const;
     [[nodiscard]] std::size_t checkpointBytes() const { return (checkpoints * state_bytes + kArrayAlignment - 1) / kArrayAlignment * kArrayAlignment; }
     /**

@@ -2999,10 +2999,10 @@ namespace llaminar2
             if (!instance) return false;
             gpu_lower_instance_ = std::make_unique<PagedKVInstance>(std::move(*instance));
             const auto &session = *admitted_gpu_serving_;
-            gpu_lower_tier_ = std::make_unique<GPUServingPooledTier>(*gpu_lower_instance_, session.pages, static_cast<int>(session.seats), session.seats + plan.idle_prefixes);
+            gpu_lower_tier_ = std::make_unique<GPUServingPooledTier>(*gpu_lower_instance_, session.joinedPages(), session.page_rows, static_cast<int>(session.seats), session.seats + plan.idle_prefixes);
             if (plan.terminal_rows) gpu_lower_tier_->cache().bindTerminalRows(vocabSize(), 0, plan.terminal_rows, DeviceId::cpu(), physical_memory_authority_);
             if (session.state_bytes)
-                gpu_lower_tier_->bindRecurrent(session.state_bytes, {session.state_bytes, session.state_spans}, plan.recurrent_checkpoint_images, physical_memory_authority_);
+                gpu_lower_tier_->bindRecurrent(session.cards * session.state_bytes, {session.state_bytes, session.state_spans, session.cards}, plan.recurrent_checkpoint_images, physical_memory_authority_);
             gpu_lower_tier_->cache().bindTelemetry(pooled_ram_telemetry_, pooled_disk_telemetry_);
             if (plan.disk) gpu_lower_tier_->cache().bindDisk(*plan.disk, prefixProducerIdentity(arithmetic), std::move(wakeup));
             return true;

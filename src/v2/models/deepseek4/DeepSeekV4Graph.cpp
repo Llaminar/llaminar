@@ -1747,7 +1747,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     // Bank writers read this layer's K_PROJ / compressor scratch: the next
     // layer (ordered after this terminal) must not overwrite it earlier.
     for (const auto &writer : bank_writers) graph.addDependency(wo_b, writer);
-    if (core_.config().paged_serving_state) bindServingState(graph, layer_idx, prefix);
+    if (core_.config().paged_serving_state && device.is_cpu()) bindServingState(graph, layer_idx, prefix);
 
     // This layer's controller publishes the smaller count before its first grid; all stages from the sum to the head borrow it.
     if (frontiers.terminal_row) core_.narrowPrefillCollectiveRows(frontiers.terminalCount());

@@ -79,7 +79,7 @@ struct PooledTier
         std::string refusal;
         instance = PagedKVInstance::create(host(PhysicalMemoryOwner::KVCache, plan.total_bytes), plan, cpu, CPUStoragePlacement::local(), &refusal);
         if (!instance) throw std::runtime_error(refusal);
-        tier = std::make_unique<GPUServingPooledTier>(*instance, pages, static_cast<int>(g.seats), kPrompts);
+        tier = std::make_unique<GPUServingPooledTier>(*instance, pages, g.page_rows, static_cast<int>(g.seats), kPrompts);
         const std::size_t logits = 6;
         tier->cache().bindTerminalRows(kVocabulary, 0, logits, cpu, host(PhysicalMemoryOwner::PrefixHostTier, 1u << 20));
         if (g.state_bytes) tier->bindRecurrent(g.state_bytes, {g.state_bytes}, 2 * g.seats + 3, host(PhysicalMemoryOwner::PrefixHostTier, 64u << 20));

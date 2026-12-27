@@ -47,8 +47,8 @@ bool CollectedSeatState::copySeat(int seat, std::span<float> image) const noexce
     return true;
 }
 
-GPUServingPooledTier::GPUServingPooledTier(PagedKVInstance &instance, const GPUServingPages &pages, int seats, std::size_t prompts, PooledPrefixCache::Clock clock)
-    : histories_(instance, nullptr), layout_(pages), page_rows_(pages.layers.at(0).section.page_rows),
+GPUServingPooledTier::GPUServingPooledTier(PagedKVInstance &instance, GPUServingPages pages, std::uint32_t page_rows, int seats, std::size_t prompts, PooledPrefixCache::Clock clock)
+    : histories_(instance, nullptr), layout_(std::move(pages)), page_rows_(page_rows),
       cache_(histories_, prompts, std::move(clock)), slots_(static_cast<std::size_t>(seats))
 {
 }

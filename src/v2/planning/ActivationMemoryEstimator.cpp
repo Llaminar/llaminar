@@ -374,7 +374,7 @@ GraphArenaStorageLayout ActivationMemoryEstimator::declareSchemaStorage(
                 throw std::invalid_argument("DeepSeek-V4 arena admission requires its original TP participant");
             const auto layout = profile.deepseek_v4->withIndexerStorage(geometry.indexer_storage);
             const auto partition = DeepSeekV4TensorParallelGeometry::partition(layout, geometry.total_shards);
-            applyDeepSeekV4BufferGeometry(resolver, layout, resolver.seq_len, geometry.context_tokens,
+            applyDeepSeekV4BufferGeometry(resolver, layout, resolver.seq_len, deepSeekV4BankContext(geometry.paged_serving_state, geometry.context_tokens),
                                          partition.shardForAssignment(*assignment));
         }
         else
@@ -770,7 +770,10 @@ std::size_t ActivationMemoryEstimator::deepSeekV4DeviceArenaBytes(const ModelMem
         checkedMultiply(profile.deepseek_v4->hc - 1u, profile.deepseek_v4->hidden, "trunk"), "trunk") * sizeof(float);
     const auto banks = profile.deepseek_v4->withIndexerStorage(geometry.indexer_storage);
     const auto partition = DeepSeekV4TensorParallelGeometry::partition(banks, geometry.total_shards);
-    if (dsv4 + trunk != partition.participantArenaExtensionBytes(geometry.shard_index, rows, geometry.context_tokens,
+    // A serving session keeps its pools in pages, so those of the arena have their smallest size.
+    const std::size_t in_pages = deepSeekV4PersistentPoolBytes(banks, geometry.context_tokens) -
+        deepSeekV4PersistentPoolBytes(banks, deepSeekV4BankContext(geometry.paged_serving_state, geometry.context_tokens));
+    if (dsv4 + trunk + in_pages != partition.participantArenaExtensionBytes(geometry.shard_index, rows, geometry.context_tokens,
             promptEmbeddingPublication(geometry)))
         throw std::logic_error("DeepSeek-V4 schema roots disagree with the declared extension inventory");
     if (geometry.routed_compute_policy == RoutedExpertComputePolicy::GateUpOwnedDownColumns)
