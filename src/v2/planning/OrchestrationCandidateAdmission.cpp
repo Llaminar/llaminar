@@ -441,9 +441,11 @@ namespace llaminar2
                         const auto *drafter = ranks[index].speculation ? &*ranks[index].speculation : nullptr;
                         const int drafts = drafter && drafter->method() == DrafterMethod::DSparkBlock ? gpuServingDrafts(drafter->comparisons()) : 0;
                         inputs.local_capacity.declare_serving = [&, lower_tier, drafts](DevicePlanConfig &card, int cards) {
+                            // Price the smallest session (one context, zero checkpoints) so routed experts fit first;
+                            // runtime admission then gives the remaining device memory to the shared pool.
                             (void)declareGPUServingGroup(card, {.profile = profile, .seats = serving.gpu_serving_group_seats,
                                 .block_size = serving.prefix_cache.block_size, .most_chunk_rows = config.prefill_max_bucket_size,
-                                .drafts = drafts, .lower_tier = lower_tier}, cards);
+                                .drafts = drafts, .lower_tier = lower_tier, .most_bytes = std::size_t{0}}, cards);
                         };
                     }
                     local.push_back(MoEOverlayLocalCapacityPlanner::plan(inputs.local_capacity));
