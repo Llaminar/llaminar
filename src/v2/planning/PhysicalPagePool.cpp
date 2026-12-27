@@ -165,7 +165,6 @@ PhysicalPagePool::FrameHandle PhysicalPagePool::assign(const Grant &grant)
         frame.return_commitment = false;
         frame.valid_tokens = 0;
         frame.committed_version = 0;
-        frame.readers_closed = false;
         frame.owned = true;
         frame.shared = false;
         frame.shared_references = 0;
@@ -277,7 +276,6 @@ void PhysicalPagePool::discard(const Grant &grant, FrameHandle handle)
     --request.assigned;
     frame.retiring = true;
     frame.return_commitment = true;
-    frame.readers_closed = true;
     if (!frame.pins) reclaim(frame);
 }
 
@@ -392,7 +390,7 @@ std::optional<PhysicalPagePool::AppendPlan> PhysicalPagePool::prepareExclusiveTa
     // the ONLY pin (its own; no foreign reader/borrower is allowed). On ANY
     // disagreement (including the frame being shared/retiring/reowned by the
     // D4 slot lifecycle or another reader) the exclusive-tail plan REFUSES as
-    // a plan refusal — the caller takes the COW/fresh-tail path, never a
+    // a plan refusal — the caller takes the fresh-tail path, never a
     // forward-aborting throw (the ORIGINAL layout-oracle semantics of the
     // invalid_argument are superseded by the plan-refusal contract).
     if (!prior.pool_ || prior.pool_.get() != this || prior.handle_ != handle ||
@@ -407,7 +405,6 @@ std::optional<PhysicalPagePool::AppendPlan> PhysicalPagePool::prepareExclusiveTa
     auto self = shared_from_this();
     ++frame.next_content_version;
     frame.writer = true;
-    const bool was_closed = std::exchange(frame.readers_closed, true);
     // The plan ADDS one pin: during the step the frame has TWO publications
     // (the prior prefix + the extending writer). The prior stays fully valid
     // (its bytes are an unchanged prefix; its read/share only refuse because
@@ -416,7 +413,7 @@ std::optional<PhysicalPagePool::AppendPlan> PhysicalPagePool::prepareExclusiveTa
     // pin, leaving one (the new publication) — never a double-unpin.
     ++frame.pins;
     return AppendPlan(std::move(self), handle, frame.next_content_version,
-        frame.valid_tokens, tokens, was_closed, frame.pins);
+        frame.valid_tokens, tokens, frame.pins);
 }
 std::optional<PhysicalPagePool::AppendPlan> PhysicalPagePool::prepareAppend(
     const Grant &grant, FrameHandle handle, int tokens)
@@ -432,16 +429,14 @@ std::optional<PhysicalPagePool::AppendPlan> PhysicalPagePool::prepareAppend(
     auto self = shared_from_this();
     ++frame.next_content_version;
     frame.writer = true;
-    const bool was_closed = std::exchange(frame.readers_closed, true);
     frame.pins = 1;
-    return AppendPlan(std::move(self), handle, frame.next_content_version, frame.valid_tokens, tokens, was_closed,
-        frame.pins);
+    return AppendPlan(std::move(self), handle, frame.next_content_version, frame.valid_tokens, tokens, frame.pins);
 }
 
 PhysicalPagePool::AppendPlan::AppendPlan(std::shared_ptr<PhysicalPagePool> pool, FrameHandle handle,
-    std::uint64_t version, int start, int count, bool readers_were_closed, std::size_t open_pins)
+    std::uint64_t version, int start, int count, std::size_t open_pins)
     : pool_(std::move(pool)), handle_(handle), version_(version), start_(start), count_(count),
-      readers_were_closed_(readers_were_closed), open_pins_(open_pins)
+      open_pins_(open_pins)
 {
     pool_->skipEmpty(frontier_, start_, start_ + count_);
 }
@@ -449,7 +444,7 @@ PhysicalPagePool::AppendPlan::~AppendPlan() { release(); }
 PhysicalPagePool::AppendPlan::AppendPlan(AppendPlan &&other) noexcept
     : pool_(std::move(other.pool_)), handle_(other.handle_), version_(other.version_),
       start_(other.start_), count_(other.count_), frontier_(other.frontier_),
-      readers_were_closed_(other.readers_were_closed_), open_pins_(other.open_pins_) {}
+      open_pins_(other.open_pins_) {}
 PhysicalPagePool::AppendPlan &PhysicalPagePool::AppendPlan::operator=(AppendPlan &&other) noexcept
 {
     if (this != &other)
@@ -457,7 +452,7 @@ PhysicalPagePool::AppendPlan &PhysicalPagePool::AppendPlan::operator=(AppendPlan
         release();
         pool_ = std::move(other.pool_); handle_ = other.handle_; version_ = other.version_;
         start_ = other.start_; count_ = other.count_; frontier_ = other.frontier_;
-        readers_were_closed_ = other.readers_were_closed_; open_pins_ = other.open_pins_;
+        open_pins_ = other.open_pins_;
     }
     return *this;
 }
@@ -533,7 +528,6 @@ PhysicalPagePool::CommittedPage PhysicalPagePool::AppendPlan::commit()
     frame.valid_tokens = start_ + count_;
     frame.committed_version = version_;
     frame.writer = false;
-    frame.readers_closed = false;
     // Transfer this plan's pin without an unowned interval. The old
     // publication, if any, retains its own pin and original byte extent.
     return CommittedPage(std::move(pool_), handle_, version_, start_ + count_);
@@ -559,74 +553,6 @@ void PhysicalPagePool::AppendPlan::release() noexcept
     if (!frame.writer || frame.generation != handle_.generation || frame.next_content_version != version_)
         std::terminate();
     frame.writer = false;
-    frame.readers_closed = readers_were_closed_;
-    pool_->unpin(handle_);
-    pool_.reset();
-}
-
-PhysicalPagePool::ReadAccess PhysicalPagePool::registerRead(const CommittedPage &page)
-{
-    auto &frame = requireFrame(page.handle_);
-    if (frame.retiring || frame.readers_closed || frame.writer ||
-        frame.committed_version != page.version_ || frame.valid_tokens != page.tokens_)
-        throw std::logic_error("Page reader registration uses a closed, retiring or obsolete publication");
-    if (frame.pins == std::numeric_limits<std::size_t>::max())
-        throw std::overflow_error("Page reader registration count exhausted");
-    auto self = shared_from_this();
-    ++frame.pins;
-    return ReadAccess(std::move(self), page.handle_, page.version_, page.tokens_);
-}
-
-PhysicalPagePool::ReadAccess::ReadAccess(std::shared_ptr<PhysicalPagePool> pool, FrameHandle handle,
-    std::uint64_t version, int tokens)
-    : pool_(std::move(pool)), handle_(handle), version_(version), tokens_(tokens) {}
-PhysicalPagePool::ReadAccess::~ReadAccess() { release(); }
-PhysicalPagePool::ReadAccess::ReadAccess(ReadAccess &&other) noexcept
-    : pool_(std::move(other.pool_)), handle_(other.handle_), version_(other.version_),
-      tokens_(other.tokens_), phase_(other.phase_) {}
-PhysicalPagePool::ReadAccess &PhysicalPagePool::ReadAccess::operator=(ReadAccess &&other) noexcept
-{
-    if (this != &other)
-    {
-        release();
-        pool_ = std::move(other.pool_); handle_ = other.handle_; version_ = other.version_;
-        tokens_ = other.tokens_; phase_ = other.phase_;
-    }
-    return *this;
-}
-std::span<const std::byte> PhysicalPagePool::ReadAccess::beginCPU()
-{
-    if (!pool_ || pool_->geometry_.page.sections.size() != 1)
-        throw std::logic_error("Access to a frame of several sections requires a named section");
-    return beginCPU(FrameSection{0});
-}
-std::span<const std::byte> PhysicalPagePool::ReadAccess::beginCPU(FrameSection section)
-{
-    if (!pool_ || phase_ != Phase::Registered)
-        throw std::logic_error("CPU page access must begin from its original registered lease");
-    const auto &frame = pool_->requireFrame(handle_);
-    if (frame.writer || frame.committed_version != version_ || frame.valid_tokens != tokens_)
-        throw std::logic_error("Registered CPU page reader lost its immutable content");
-    const auto bytes = pool_->extent(handle_, section, 0, tokens_);
-    // Closure rejects new readers, never an already registered one. Bind
-    // the named slice before advancing the reader's completion obligation.
-    phase_ = Phase::Executing;
-    return bytes;
-}
-void PhysicalPagePool::ReadAccess::completeCPU()
-{
-    if (!pool_ || phase_ != Phase::Executing)
-        throw std::logic_error("CPU page completion has no original executing consumer");
-    phase_ = Phase::Completed;
-    pool_->unpin(handle_);
-    pool_.reset();
-}
-void PhysicalPagePool::ReadAccess::release() noexcept
-{
-    if (!pool_) return;
-    // Destruction may cancel a not-yet-submitted registration. It is never
-    // evidence that executing work completed: losing that owner fails fatally.
-    if (phase_ == Phase::Executing) std::terminate();
     pool_->unpin(handle_);
     pool_.reset();
 }
@@ -667,12 +593,6 @@ const PhysicalMemoryAuthority *PhysicalPagePool::CommittedPage::issuer() const n
     return pool_ ? pool_->authority_.get() : nullptr;
 }
 
-PhysicalPagePool::ReadAccess PhysicalPagePool::CommittedPage::registerRead() const
-{
-    if (!pool_) throw std::logic_error("Page registration uses an empty publication");
-    return pool_->registerRead(*this);
-}
-
 void PhysicalPagePool::CommittedPage::release() noexcept
 {
     if (pool_) { pool_->unpin(handle_); pool_.reset(); }
@@ -688,7 +608,7 @@ PhysicalPagePool::SharedPage PhysicalPagePool::share(const CommittedPage &page)
 {
     if (!page.pool_) throw std::logic_error("Page sharing uses an empty publication");
     auto &frame = requireFrame(page.handle_);
-    if (frame.writer || frame.readers_closed || frame.return_commitment ||
+    if (frame.writer || frame.return_commitment ||
         frame.committed_version != page.version_ || frame.valid_tokens != page.tokens_)
         throw std::logic_error("Page sharing requires an open, current committed publication");
     if (frame.shared_references == std::numeric_limits<std::size_t>::max())
@@ -762,19 +682,6 @@ const PhysicalMemoryAuthority *PhysicalPagePool::SharedPage::issuer() const noex
 {
     return pool_ ? pool_->authority_.get() : nullptr;
 }
-PhysicalPagePool::ReadAccess PhysicalPagePool::SharedPage::registerRead() const
-{
-    if (!pool_) throw std::logic_error("Shared page registration uses an empty reference");
-    auto &frame = pool_->requireFrame(handle_);
-    if (!frame.shared || frame.retiring || frame.readers_closed || frame.writer ||
-        frame.committed_version != version_ || frame.valid_tokens != tokens_)
-        throw std::logic_error("Shared page registration uses a closed or obsolete publication");
-    if (frame.pins == std::numeric_limits<std::size_t>::max())
-        throw std::overflow_error("Shared page reader registration count exhausted");
-    auto self = pool_->shared_from_this();
-    ++frame.pins;
-    return ReadAccess(std::move(self), handle_, version_, tokens_);
-}
 PhysicalPagePool::SharedPage PhysicalPagePool::SharedPage::cloneForBorrow() const
 {
     if (!pool_) throw std::logic_error("Shared page clone uses an empty reference");
@@ -814,194 +721,6 @@ void PhysicalPagePool::unshare(FrameHandle handle) noexcept
             --protected_pages_;
         }
     }
-}
-
-std::optional<PhysicalPagePool::SharedPage> PhysicalPagePool::adoptShared(const Grant &grant, const SharedPage &source)
-{
-    (void)require(grant);
-    if (!source.pool_ || source.pool_.get() != this)
-        throw std::logic_error("Shared page adoption requires its original pool authority");
-    auto &frame = requireFrame(source.handle_);
-    if (!frame.shared || frame.retiring ||
-        frame.committed_version != source.version_ || frame.valid_tokens != source.tokens_)
-        throw std::logic_error("Shared page adoption uses a retired or obsolete reference");
-    if (frame.shared_references == std::numeric_limits<std::size_t>::max())
-        throw std::overflow_error("Shared page reference count exhausted");
-    ++frame.shared_references;
-    return SharedPage(std::shared_ptr<PhysicalPagePool>(shared_from_this()),
-        source.handle_, source.version_, source.tokens_);
-}
-
-std::optional<PhysicalPagePool::COWPlan> PhysicalPagePool::prepareCOW(
-    const Grant &grant, const SharedPage &source, int fresh_tokens)
-{
-    (void)require(grant);
-    if (!source.pool_ || source.pool_.get() != this)
-        throw std::logic_error("Copy-on-write requires the original pool authority");
-    auto &source_frame = requireFrame(source.handle_);
-    if (!source_frame.shared || !source_frame.shared_references || source_frame.retiring ||
-        source_frame.writer || source_frame.committed_version != source.version_ ||
-        source_frame.valid_tokens != source.tokens_)
-        throw std::logic_error("Copy-on-write requires an open, current shared source");
-    if (source_frame.shared_references == std::numeric_limits<std::size_t>::max())
-        throw std::overflow_error("Copy-on-write source reference count exhausted");
-    if (fresh_tokens <= 0 || fresh_tokens > geometry_.page.tokens - source.tokens_)
-        throw std::invalid_argument("Copy-on-write fresh extent exceeds the destination frame");
-    auto &request = requests_[grant.record_];
-    if (!request.remaining)
-        return std::nullopt; // No protected destination growth; refuse before any mutation.
-    std::size_t frame_index = frames_.size();
-    for (std::size_t i = 0; i < frames_.size(); ++i)
-        if (assignable(frames_[i])) { frame_index = i; break; }
-    if (frame_index == frames_.size())
-        return std::nullopt; // No free physical frame; refuse before any mutation.
-    auto &frame = frames_[frame_index];
-    if (frame.generation == std::numeric_limits<std::uint64_t>::max() ||
-        frame.next_content_version == std::numeric_limits<std::uint64_t>::max())
-        throw std::overflow_error("Copy-on-write identity issuance exhausted");
-    // All checks passed: convert G -> O exactly once and open the write plan.
-    ++frame.generation;
-    frame.record = grant.record_;
-    frame.request_generation = grant.generation_;
-    frame.return_commitment = false;
-    frame.valid_tokens = 0;
-    frame.committed_version = 0;
-    frame.readers_closed = true;
-    frame.owned = true;
-    frame.shared = false;
-    frame.shared_references = 0;
-    frame.retiring = false;
-    ++frame.next_content_version;
-    frame.writer = true;
-    frame.pins = 1;
-    const FrameHandle destination{pool_identity_, frame_index, frame.generation};
-    request_frames_[grant.record_ * geometry_.max_pages_per_request + request.assigned] = destination;
-    ++request.assigned;
-    --request.remaining;
-    // Keep the shared source alive through the copy, independent of the caller's reference.
-    ++source_frame.shared_references;
-    return COWPlan(std::shared_ptr<PhysicalPagePool>(shared_from_this()), destination,
-        source.handle_, frame.next_content_version, source.version_, source.tokens_, fresh_tokens);
-}
-
-PhysicalPagePool::COWPlan::COWPlan(std::shared_ptr<PhysicalPagePool> pool, FrameHandle destination,
-    FrameHandle source, std::uint64_t destination_version, std::uint64_t source_version,
-    int source_tokens, int fresh_tokens)
-    : pool_(std::move(pool)), destination_(destination), source_(source),
-      destination_version_(destination_version), source_version_(source_version),
-      source_tokens_(source_tokens), fresh_tokens_(fresh_tokens)
-{
-    pool_->skipEmpty(frontier_, source_tokens_, source_tokens_ + fresh_tokens_);
-}
-PhysicalPagePool::COWPlan::~COWPlan() { release(); }
-PhysicalPagePool::COWPlan::COWPlan(COWPlan &&other) noexcept
-    : pool_(std::move(other.pool_)), destination_(other.destination_), source_(other.source_),
-      destination_version_(other.destination_version_), source_version_(other.source_version_),
-      source_tokens_(other.source_tokens_), fresh_tokens_(other.fresh_tokens_), frontier_(other.frontier_),
-      source_copied_(other.source_copied_) {}
-PhysicalPagePool::COWPlan &PhysicalPagePool::COWPlan::operator=(COWPlan &&other) noexcept
-{
-    if (this != &other)
-    {
-        release();
-        pool_ = std::move(other.pool_); destination_ = other.destination_;
-        source_ = other.source_; destination_version_ = other.destination_version_;
-        source_version_ = other.source_version_; source_tokens_ = other.source_tokens_;
-        fresh_tokens_ = other.fresh_tokens_; frontier_ = other.frontier_;
-        source_copied_ = other.source_copied_;
-    }
-    return *this;
-}
-void PhysicalPagePool::COWPlan::copySource()
-{
-    if (!pool_ || source_copied_)
-        throw std::logic_error("Copy-on-write source copy must start once from its original empty destination");
-    pool_->requireWriter(destination_, destination_version_);
-    const auto &source = pool_->requireFrame(source_);
-    if (!source.shared || source.committed_version != source_version_ || source.valid_tokens != source_tokens_)
-        throw std::logic_error("Copy-on-write source lost its immutable shared content");
-    for (std::size_t section = 0; section < pool_->geometry_.page.sections.size(); ++section)
-    {
-        const auto bytes = pool_->extent(source_, FrameSection{section}, 0, source_tokens_);
-        std::copy(bytes.begin(), bytes.end(), pool_->extent(destination_, FrameSection{section}, 0, source_tokens_).begin());
-    }
-    source_copied_ = true;
-}
-bool PhysicalPagePool::COWPlan::overlaps(std::span<const std::byte> source) const
-{
-    if (!pool_) throw std::logic_error("Copy-on-write alias query uses an empty plan");
-    pool_->requireWriter(destination_, destination_version_);
-    return pool_->aliases(frontier_, destination_, source_tokens_, source_tokens_ + fresh_tokens_, source);
-}
-void PhysicalPagePool::COWPlan::copyNext(std::span<const std::byte> source)
-{
-    if (!pool_ || pool_->geometry_.page.sections.size() != 1)
-        throw std::logic_error("Copy-on-write of several sections requires a named section");
-    copyNext(FrameSection{0}, source);
-}
-void PhysicalPagePool::COWPlan::copyNext(FrameSection section, std::span<const std::byte> source)
-{
-    if (!pool_ || !source_copied_)
-        throw std::logic_error("Copy-on-write fragment requires its authenticated source first");
-    pool_->requireWriter(destination_, destination_version_);
-    pool_->copyFragment(frontier_, destination_, section, source_tokens_, source_tokens_ + fresh_tokens_, source);
-}
-PhysicalPagePool::StagedSection PhysicalPagePool::COWPlan::stagedSection(FrameSection section) const
-{
-    if (!pool_ || section.index >= frontier_.section)
-        throw std::logic_error("CPU attention cannot borrow an unfinished copy-on-write section");
-    return pool_->borrowStagedSection(destination_, destination_version_, section, source_tokens_ + fresh_tokens_);
-}
-PhysicalPagePool::CommittedPage PhysicalPagePool::COWPlan::commit()
-{
-    if (!pool_ || !source_copied_ || frontier_.section != pool_->geometry_.page.sections.size())
-        throw std::logic_error("Copy-on-write publication requires every shared and fresh section");
-    auto &destination = pool_->requireFrame(destination_);
-    auto &source = pool_->requireFrame(source_);
-    if (!destination.writer || destination.retiring || destination.next_content_version != destination_version_ ||
-        destination.valid_tokens != 0)
-        throw std::logic_error("Copy-on-write publication has revoked or reused destination ownership");
-    if (!source.shared || source.committed_version != source_version_ || source.valid_tokens != source_tokens_)
-        throw std::logic_error("Copy-on-write publication lost its shared source");
-    destination.valid_tokens = source_tokens_ + fresh_tokens_;
-    destination.committed_version = destination_version_;
-    destination.writer = false;
-    destination.readers_closed = false;
-    // Release the plan's extra shared-source reference, then transfer the
-    // destination pin to the new private publication.
-    pool_->unshare(source_);
-    return CommittedPage(std::move(pool_), destination_, destination_version_, source_tokens_ + fresh_tokens_);
-}
-PhysicalPagePool::CommittedPage PhysicalPagePool::COWPlan::commitVisible(int visible_fresh)
-{
-    if (!pool_ || !source_copied_ || frontier_.section != pool_->geometry_.page.sections.size())
-        throw std::logic_error("Copy-on-write publication requires every shared and fresh section");
-    if (visible_fresh <= 0 || visible_fresh > fresh_tokens_)
-        throw std::logic_error("Visible copy-on-write publication must cover a positive prefix of its fresh rows");
-    // The destination holds exactly the plan's own pin unless a staged
-    // borrow of the copy is still live.
-    if (pool_->requireFrame(destination_).pins != 1)
-        throw std::logic_error("Visible copy-on-write publication refuses while a staged borrow is live");
-    fresh_tokens_ = visible_fresh;
-    return commit();
-}
-void PhysicalPagePool::COWPlan::release() noexcept
-{
-    if (!pool_) return;
-    // A live plan always holds the extra source reference from prepareCOW.
-    // Losing it before retirement is an invariant failure, not a cleanup case.
-    pool_->unshare(source_);
-    if (destination_.index < pool_->frames_.size())
-    {
-        auto &destination = pool_->frames_[destination_.index];
-        if (destination.writer && destination.generation == destination_.generation &&
-            destination.next_content_version == destination_version_)
-        {
-            destination.writer = false;
-            pool_->unpin(destination_);
-        }
-    }
-    pool_.reset();
 }
 
 PhysicalPagePool::FramePin::FramePin(std::shared_ptr<PhysicalPagePool> pool, FrameHandle handle)
@@ -1081,29 +800,9 @@ std::optional<PhysicalPagePool::AppendPlan> PhysicalPagePool::Grant::prepareFres
         throw std::logic_error("Fresh native page write cannot reinterpret an existing prefix");
     return pool_->prepareAppend(*this, handle, tokens);
 }
-std::optional<PhysicalPagePool::SharedPage> PhysicalPagePool::Grant::adoptShared(const SharedPage &source)
-{
-    if (!pool_) throw std::logic_error("Shared adoption uses an empty page grant");
-    return pool_->adoptShared(*this, source);
-}
-std::optional<PhysicalPagePool::COWPlan> PhysicalPagePool::Grant::prepareCOW(const SharedPage &source, int fresh_tokens)
-{
-    if (!pool_) throw std::logic_error("Copy-on-write uses an empty page grant");
-    return pool_->prepareCOW(*this, source, fresh_tokens);
-}
 const PhysicalMemoryAuthority *PhysicalPagePool::Grant::issuer() const noexcept
 {
     return pool_ ? pool_->authority_.get() : nullptr;
-}
-
-void PhysicalPagePool::Grant::closeReaders(FrameHandle handle)
-{
-    if (!pool_) throw std::logic_error("Page closure uses an empty grant");
-    (void)pool_->require(*this);
-    auto &frame = pool_->requireFrame(handle);
-    if (frame.shared || frame.record != record_ || frame.request_generation != generation_ || frame.retiring || frame.writer)
-        throw std::logic_error("Page closure has no original private owner");
-    frame.readers_closed = true;
 }
 
 std::span<const PhysicalPagePool::FrameHandle> PhysicalPagePool::Grant::assignedFrames() const

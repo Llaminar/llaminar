@@ -35243,7 +35243,6 @@ set(PMA_TRACE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/paged_kv")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${PMA_TRACE_ROOT}/private_ownership_v1.txt"
     "${PMA_TRACE_ROOT}/private_append_v1.txt"
-    "${PMA_TRACE_ROOT}/private_readers_v1.txt"
     "${PMA_TRACE_ROOT}/attention_fp32_v1.txt"
     "${PMA_TRACE_ROOT}/private_tables_v2.txt"
     "${PMA_TRACE_ROOT}/attention_append_fp32_v2.txt"
@@ -35251,7 +35250,6 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${PMA_TRACE_ROOT}/pooled_append_decode_v1.txt")
 file(READ "${PMA_TRACE_ROOT}/private_ownership_v1.txt" PMA_OWNERSHIP_TRACE)
 file(READ "${PMA_TRACE_ROOT}/private_append_v1.txt" PMA_APPEND_TRACE)
-file(READ "${PMA_TRACE_ROOT}/private_readers_v1.txt" PMA_READER_TRACE)
 file(READ "${PMA_TRACE_ROOT}/attention_fp32_v1.txt" PMA_ATTENTION_TRACE)
 file(READ "${PMA_TRACE_ROOT}/private_tables_v2.txt" PMA_TABLE_TRACE)
 file(READ "${PMA_TRACE_ROOT}/attention_append_fp32_v2.txt" PMA_APPEND_ATTENTION_TRACE)

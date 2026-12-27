@@ -25,13 +25,17 @@ becomes visible, correction at the original valid end under a non-reused content
 version, and a byte publication surviving request retirement. The original
 ownership-only trace remains unchanged.
 
-`private_readers_v1.txt` adds actual registration, closure, request retirement,
-pressure refusal and subsequent CPU consumption of the original bytes. Capture:
-`CB-checkpoints/paged-p1-reader-recording.U0jSsn`. The first two recordings remain
-unchanged. CMake embeds these small retained fixtures into the test binary, so
+`private_sharing_v1.txt` records a shared page with several references: its frame
+stays occupied after the request and every reference but the last have gone, and
+is assigned again after that. It was recorded anew when copy-on-write, adoption
+and registered readers left the pool, because no production code used them; the
+recording of the readers was deleted with them. Capture requires
+`LLAMINAR_RECORD_PRIVATE_SHARE_TRACE`.
+
+CMake embeds these small retained fixtures into the test binary, so
 installed compiler/source-free runners do not depend on builder-local paths.
 
-Logical KV-table/operation-readable views, sharing/COW, tentative verifier
+Logical KV-table/operation-readable views, tentative verifier
 causality, native access/transfer completion and GPU traces remain separate
 future requirements. The raw-byte publication trace does not qualify a native
 KV codec, append kernel or attention consumer.

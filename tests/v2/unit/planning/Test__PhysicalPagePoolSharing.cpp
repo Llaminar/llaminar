@@ -1,10 +1,9 @@
 /**
  * @file Test__PhysicalPagePoolSharing.cpp
- * @brief Immutable sharing and partial-tail copy-on-write contracts.
+ * @brief Contracts of immutable shared pages.
  *
- * Constructed lifecycle/geometry tests, not recorded replay. They verify the
- * nine-token shared-tail example, peer adoption, refusal-before-mutation,
- * exact byte copies, old-source immutability and last-reference retirement.
+ * Constructed lifecycle/geometry tests, not recorded replay. They verify peer
+ * references, exact bytes, old-source immutability and last-reference retirement.
  */
 #include "planning/PhysicalPagePool.h"
 #include "kernels/cpu/attention/CPUFP32PagedKVTable.h"
@@ -46,11 +45,10 @@ PhysicalPagePool::CommittedPage writePage(PhysicalPagePool::Grant &grant, std::s
     return plan->commit();
 }
 
-const std::byte *base(PhysicalPagePool::SharedPage &page) { return page.read().data(); }
 }
 
-/** @test A shared immutable page adopts peers without copying and retires exactly on the last reference. */
-TEST(PhysicalPagePoolSharing, SharedImmutablePageAdoptsPeersAndRetiresOnce)
+/** @test A shared immutable page gets peers without copying and retires exactly on the last reference. */
+TEST(PhysicalPagePoolSharing, SharedImmutablePageGetsPeersAndRetiresOnce)
 {
     ShareFixture fx(2);
     std::byte bytes[16];
@@ -60,21 +58,20 @@ TEST(PhysicalPagePoolSharing, SharedImmutablePageAdoptsPeersAndRetiresOnce)
         auto page = writePage(first_grant, bytes);
         ASSERT_EQ(std::memcmp(page.read().data(), bytes, 16), 0);
 
-        // Peer adoption adds a logical reference, never a second physical frame.
+        // A peer adds a logical reference, never a second physical frame.
         auto second_grant = *fx.pool->tryAdmit(1);
         auto shared = page.share();
-        auto adopted = second_grant.adoptShared(shared);
-        ASSERT_TRUE(adopted);
-        EXPECT_EQ(std::memcmp(adopted->read().data(), bytes, 16), 0);
-        EXPECT_EQ(adopted->issuer(), fx.authority.get());
+        std::optional peer(shared.cloneForBorrow());
+        EXPECT_EQ(std::memcmp(peer->read().data(), bytes, 16), 0);
+        EXPECT_EQ(peer->issuer(), fx.authority.get());
         EXPECT_EQ(second_grant.remainingCommitment(), 1u); // No frame consumed.
 
         // Original private grant retirement cannot free the shared frame.
         first_grant = PhysicalPagePool::Grant();
         EXPECT_EQ(std::memcmp(shared.read().data(), bytes, 16), 0);
-        EXPECT_EQ(std::memcmp(adopted->read().data(), bytes, 16), 0);
+        EXPECT_EQ(std::memcmp(peer->read().data(), bytes, 16), 0);
 
-        adopted.reset();
+        peer.reset();
         EXPECT_EQ(std::memcmp(shared.read().data(), bytes, 16), 0);
         shared = PhysicalPagePool::SharedPage();
         page = PhysicalPagePool::CommittedPage(); // Original publication pin retires last.
@@ -90,55 +87,14 @@ TEST(PhysicalPagePoolSharing, SharedImmutablePageAdoptsPeersAndRetiresOnce)
     (void)plan->commit();
 }
 
-/** @test Partial-tail COW copies exactly the shared bytes and leaves the source immutable. */
-TEST(PhysicalPagePoolSharing, PartialTailCopyOnWritePreservesSourceAndExactBytes)
-{
-    // Nine-token shared tail: frame 0 holds 9/16 bytes; two writers each extend.
-    ShareFixture fx(3);
-    std::byte shared_bytes[16];
-    for (std::size_t i = 0; i < 16; ++i) shared_bytes[i] = static_cast<std::byte>(0x40 + i);
-    std::byte fresh[7];
-    for (std::size_t i = 0; i < 7; ++i) fresh[i] = static_cast<std::byte>(0x80 + i);
-
-    auto exporter = *fx.pool->tryAdmit(1);
-    // The shared source is a partial page: only its first nine bytes are valid.
-    auto shared_page = writePage(exporter, std::span<const std::byte>(shared_bytes, 9)).share();
-
-    // Writer A COW copies 9 shared + 7 fresh = 16 (one protected destination).
-    auto writer_a = *fx.pool->tryAdmit(1);
-    auto plan_a = writer_a.prepareCOW(shared_page, 7);
-    ASSERT_TRUE(plan_a);
-    plan_a->copySource();
-    EXPECT_EQ(std::memcmp(base(shared_page), shared_bytes, 9), 0); // source unchanged
-    plan_a->copyNext(fresh);
-    auto published_a = plan_a->commit();
-    ASSERT_EQ(std::memcmp(published_a.read().data(), shared_bytes, 9), 0);
-    ASSERT_EQ(std::memcmp(published_a.read().data() + 9, fresh, 7), 0);
-    EXPECT_EQ(std::memcmp(base(shared_page), shared_bytes, 9), 0);
-
-    // Writer B COW works concurrently; both published pages are independent.
-    auto writer_b = *fx.pool->tryAdmit(1);
-    auto plan_b = writer_b.prepareCOW(shared_page, 7);
-    ASSERT_TRUE(plan_b);
-    plan_b->copySource();
-    plan_b->copyNext(fresh);
-    auto published_b = plan_b->commit();
-    EXPECT_EQ(std::memcmp(published_a.read().data(), published_b.read().data(), 16), 0);
-
-    // Source still readable after both writers diverted.
-    EXPECT_EQ(std::memcmp(base(shared_page), shared_bytes, 9), 0);
-}
-
-/** @test A shared prefix enters an operation snapshot and peers stay byte-identical after COW divergence. */
+/** @test A shared prefix enters an operation snapshot and peers read the same bytes. */
 TEST(PhysicalPagePoolSharing, SharedPrefixEntersOperationSnapshotAndPeersRemainImmutable)
 {
     // One shared token, K and V of one FP32 coordinate each, borrowed by two
-    // request tables; one writer diverges via COW.
+    // request tables.
     // Pool + two tables share one PMA authority so attachment authentication holds.
     std::byte prefix[8];
     for (std::size_t i = 0; i < 8; ++i) prefix[i] = static_cast<std::byte>(0x20 + i);
-    std::byte fresh[8];
-    for (std::size_t i = 0; i < 8; ++i) fresh[i] = static_cast<std::byte>(0x50 + i);
     const auto device = DeviceId::cpu();
     const auto pool_geometry = test::testPool(3, test::kvPage(16, 1, 1), 3, 2);
     const CPUFP32PagedKVTableGeometry table_geometry{2, 8, 2, 8, 3};
@@ -176,18 +132,6 @@ TEST(PhysicalPagePoolSharing, SharedPrefixEntersOperationSnapshotAndPeersRemainI
         EXPECT_EQ(std::memcmp(view_b.key(0, 0), prefix, 8), 0);
     }
 
-    // B diverges through COW; A and the exporter still see the original bytes.
-    auto writer_b = *pool->tryAdmit(1);
-    auto cow = writer_b.prepareCOW(shared, 1);
-    ASSERT_TRUE(cow);
-    cow->copySource();
-    cow->copyNext(fresh);
-    auto private_b = cow->commit();
-    ASSERT_EQ(std::memcmp(private_b.read().data(), prefix, 8), 0);
-    ASSERT_EQ(std::memcmp(private_b.read().data() + 8, fresh, 8), 0);
-    EXPECT_EQ(std::memcmp(shared.read().data(), prefix, 8), 0);
-
-    // The shared reference in table A is still intact after B's private publication.
     {
         auto update_a2 = table_a->tryBeginUpdate();
         ASSERT_TRUE(update_a2);
@@ -197,7 +141,7 @@ TEST(PhysicalPagePoolSharing, SharedPrefixEntersOperationSnapshotAndPeersRemainI
     }
 }
 
-/** @test One frame writes and retires exact layer slices, preserving the old extent and COW source. */
+/** @test One frame writes and retires exact layer slices, preserving the old extent. */
 TEST(PhysicalPagePoolSharing, AllLayerFramePublishesExactSlicesAsOneVersion)
 {
     const auto device = DeviceId::cpu();
@@ -245,18 +189,14 @@ TEST(PhysicalPagePoolSharing, AllLayerFramePublishesExactSlicesAsOneVersion)
         EXPECT_EQ(std::memcmp(extent.data(), first[i], extent.size()), 0);
     }
 
-    auto reader = old.registerRead();
+    auto borrower = grant->pinFrame(frame);
     EXPECT_FALSE(grant->prepareExclusiveTail(frame, old, sizeof fresh));
-    EXPECT_THROW(reader.beginCPU(Section{3}), std::out_of_range);
-    EXPECT_EQ(reader.beginCPU(Section{2})[0], std::byte{33});
-    reader.completeCPU();
+    borrower = {};
     auto cancelled = grant->prepareExclusiveTail(frame, old, sizeof fresh);
     ASSERT_TRUE(cancelled);
     cancelled->copyNext(Section{0}, fresh);
     cancelled.reset();
-    auto recovered = old.registerRead();
-    EXPECT_EQ(recovered.beginCPU(Section{0}).size(), sizeof first[0]);
-    recovered.completeCPU();
+    EXPECT_EQ(old.readSection(Section{0}).size(), sizeof first[0]);
 
     auto extension = grant->prepareExclusiveTail(frame, old, sizeof fresh);
     ASSERT_TRUE(extension);
@@ -268,27 +208,6 @@ TEST(PhysicalPagePoolSharing, AllLayerFramePublishesExactSlicesAsOneVersion)
     EXPECT_EQ(old.readSection(Section{2}).size(), sizeof first[0]);
     EXPECT_EQ(current.readSection(Section{2})[sizeof first[0]], fresh[0]);
     EXPECT_THROW(old.share(), std::logic_error);
-
-    auto source = current.share();
-    auto destination = pool->tryAdmit(1);
-    ASSERT_TRUE(destination);
-    auto cow = destination->prepareCOW(source, sizeof fresh);
-    ASSERT_TRUE(cow);
-    cow->copySource();
-    const auto preceding = static_cast<std::size_t>(source.tokens());
-    for (std::size_t i = 0; i < geometry.page.sections.size(); ++i)
-        cow->copyNext(Section{i}, fresh);
-    auto derived = cow->commit();
-    for (std::size_t i = 0; i < geometry.page.sections.size(); ++i)
-    {
-        const auto prefix = source.readSection(Section{i});
-        const auto result = derived.readSection(Section{i});
-        ASSERT_EQ(result.size(), preceding + sizeof fresh);
-        EXPECT_EQ(std::memcmp(result.data(), prefix.data(), preceding), 0);
-        EXPECT_EQ(std::memcmp(result.data() + preceding, fresh, sizeof fresh), 0);
-    }
-    EXPECT_NE(derived.frameIdentity(), source.frameIdentity());
-    EXPECT_EQ(destination->assignedFrames().size(), 1u);
 }
 
 /** @test Aborted layered work does not recycle a staged slice before its borrower retires. */
@@ -335,7 +254,6 @@ TEST(PhysicalPagePoolSharing, RetiredGrantPublicationSharesOnePhysicalFrame)
     ASSERT_TRUE(grant);
     auto page = writePage(*grant, bytes);
     grant.reset();
-    EXPECT_THROW(page.registerRead(), std::logic_error);
 
     // Drop the new group while the publication still pins the bytes, then
     // re-form it. Neither transition acquires a second physical frame.
@@ -346,9 +264,7 @@ TEST(PhysicalPagePoolSharing, RetiredGrantPublicationSharesOnePhysicalFrame)
         EXPECT_EQ(shared.frameIdentity(), page.frameIdentity());
         EXPECT_EQ(peer.frameIdentity(), page.frameIdentity());
         EXPECT_FALSE(fx.pool->tryAdmit(1));
-        auto reader = peer.registerRead();
-        EXPECT_EQ(std::memcmp(reader.beginCPU().data(), bytes, sizeof(bytes)), 0);
-        reader.completeCPU();
+        EXPECT_EQ(std::memcmp(peer.read().data(), bytes, sizeof(bytes)), 0);
     }
 
     auto last = page.share();
@@ -358,7 +274,7 @@ TEST(PhysicalPagePoolSharing, RetiredGrantPublicationSharesOnePhysicalFrame)
     EXPECT_TRUE(fx.pool->tryAdmit(1));
 }
 
-/** @test Explicit discard closes new consumers, but its old reader and return commitment survive. */
+/** @test An explicit discard ends sharing; its promise returns only after the last borrower. */
 TEST(PhysicalPagePoolSharing, DiscardCannotBeReopenedByAPinnedPublication)
 {
     ShareFixture fx(1, /*frame_bytes=*/64, /*max_pages=*/1);
@@ -366,199 +282,46 @@ TEST(PhysicalPagePoolSharing, DiscardCannotBeReopenedByAPinnedPublication)
     auto grant = fx.pool->tryAdmit(1);
     ASSERT_TRUE(grant);
     auto page = writePage(*grant, bytes);
-    auto registered = page.registerRead();
+    auto borrower = grant->pinFrame(page.frameIdentity());
     grant->discardFrame(page.frameIdentity());
-    EXPECT_THROW(page.registerRead(), std::logic_error);
     EXPECT_THROW(page.share(), std::logic_error);
     EXPECT_EQ(grant->remainingCommitment(), 0u);
-    EXPECT_EQ(std::memcmp(registered.beginCPU().data(), bytes, sizeof(bytes)), 0);
+    EXPECT_EQ(std::memcmp(page.read().data(), bytes, sizeof(bytes)), 0);
 
     page = {};
     EXPECT_EQ(grant->remainingCommitment(), 0u);
-    registered.completeCPU();
+    borrower = {};
     EXPECT_EQ(grant->remainingCommitment(), 1u);
     EXPECT_FALSE(fx.pool->tryAdmit(1)); // The live grant owns the returned promise.
     grant.reset();
     EXPECT_TRUE(fx.pool->tryAdmit(1));
 }
 
-/** @test Retired-but-pinned shared frames are never reassigned while a retained reader lives. */
-TEST(PhysicalPagePoolSharing, RetainedReaderRetiringSharedFrameIsNeverReassigned)
+/** @test A retired shared frame that is still pinned is never assigned again. */
+TEST(PhysicalPagePoolSharing, PinnedRetiringSharedFrameIsNeverReassigned)
 {
     ShareFixture fx(3, 128, 2);
-    std::byte first_bytes[8];
-    std::byte prefix[8];
-    for (std::size_t i = 0; i < 8; ++i)
-    {
-        first_bytes[i] = static_cast<std::byte>(0x10 + i);
-        prefix[i] = static_cast<std::byte>(0x70 + i);
-    }
-
-    // Exporter 1 publishes a page and one reader registers; then exporter 1
-    // shares it and ALL shared/publication references retire while the reader
-    // stays executing. The frame is now !owned && !shared && retiring && pins.
+    const std::byte bytes[8]{std::byte{0x10}, std::byte{0x11}};
     auto exporter = *fx.pool->tryAdmit(1);
-    auto page = writePage(exporter, first_bytes);
-    auto reader = page.registerRead();
-    auto bytes = reader.beginCPU();
-    ASSERT_EQ(std::memcmp(bytes.data(), first_bytes, 8), 0);
+    auto page = writePage(exporter, bytes);
+    const auto retiring = page.frameIdentity();
+    auto borrower = exporter.pinFrame(retiring);
     auto shared = page.share();
-    shared = PhysicalPagePool::SharedPage();
-    page = PhysicalPagePool::CommittedPage();
+    shared = {};
+    page = {}; // Only the borrower is left: neither owned nor shared.
 
-    // A genuinely free frame supplies admission headroom, and a different
-    // shared source exists. The retiring frame must never be selected.
-    auto exporter2 = *fx.pool->tryAdmit(1);
-    auto other_source = writePage(exporter2, prefix);
-    auto other_shared = other_source.share();
-    auto writer = *fx.pool->tryAdmit(1);
-    auto cow = writer.prepareCOW(other_shared, 8);
-    ASSERT_TRUE(cow);
-    cow->copySource();
-    cow->copyNext(std::as_bytes(std::span(first_bytes, 8)).first(8));
-    auto published = cow->commit();
-    // The original reader's bytes remain intact and its completion is exact.
-    ASSERT_EQ(std::memcmp(bytes.data(), first_bytes, 8), 0);
-    reader.completeCPU();
-    EXPECT_EQ(std::memcmp(published.read().data(), prefix, 8), 0);
-}
-
-/** @test COW fresh fragments require the authenticated source copy before any write. */
-TEST(PhysicalPagePoolSharing, COWFreshFragmentRequiresAuthenticatedSourceFirst)
-{
-    ShareFixture fx(3, 128, 2);
-    std::byte prefix[8];
-    for (std::size_t i = 0; i < 8; ++i) prefix[i] = static_cast<std::byte>(0x40 + i);
-    std::byte combined[16];
-    for (std::size_t i = 0; i < 16; ++i) combined[i] = static_cast<std::byte>(0x80 + i);
-    auto exporter = *fx.pool->tryAdmit(1);
-    auto shared = writePage(exporter, prefix).share();
-
-    auto writer = *fx.pool->tryAdmit(1);
-    auto cow = writer.prepareCOW(shared, 8);
-    ASSERT_TRUE(cow);
-    // Fresh fragment before copySource must reject, including a combined extent
-    // that would pass the byte-count check through unsigned underflow.
-    EXPECT_THROW(cow->copyNext(std::span<const std::byte>(combined, 16)), std::logic_error);
-    EXPECT_THROW(cow->commit(), std::logic_error);
-    // Repeated source copy rejects; intermediate oversized fragment rejects.
-    cow->copySource();
-    EXPECT_THROW(cow->copySource(), std::logic_error);
-    EXPECT_THROW(cow->copyNext(std::span<const std::byte>(combined, 16)), std::logic_error);
-    cow->copyNext(std::span<const std::byte>(combined, 8));
-    auto published = cow->commit();
-    ASSERT_EQ(std::memcmp(published.read().data(), prefix, 8), 0);
-    ASSERT_EQ(std::memcmp(published.read().data() + 8, combined, 8), 0);
-}
-
-/** @test Sharing/COW preserve the conservation invariants P=O+F and allocation counts stay bounded. */
-TEST(PhysicalPagePoolSharing, ConservationInvariantHoldsThroughSharingAndCOW)
-{
-    ShareFixture fx(3, 128, 2);
-    std::byte prefix[8];
-    for (std::size_t i = 0; i < 8; ++i) prefix[i] = static_cast<std::byte>(0x30 + i);
-    const auto claimed = [&]() {
-        return fx.pool->geometry().frames;
-    };
-    auto exporter = *fx.pool->tryAdmit(1);
-    auto shared = writePage(exporter, prefix).share();
-    auto second = *fx.pool->tryAdmit(1);
-    auto adopted = second.adoptShared(shared);
-    ASSERT_TRUE(adopted);
-    // O unchanged by adoption: one shared frame, no second physical copy.
-    EXPECT_EQ(claimed(), 3u);
-    auto writer = *fx.pool->tryAdmit(1);
-    auto cow = writer.prepareCOW(shared, 8);
-    ASSERT_TRUE(cow);
-    cow->copySource();
-    cow->copyNext(std::as_bytes(std::span(prefix, 8)));
-    auto published = cow->commit();
-    // Shared source + COW destination + adopted reference still one frame each.
-    EXPECT_EQ(claimed(), 3u);
-    EXPECT_EQ(std::memcmp(published.read().data(), prefix, 8), 0);
-}
-
-/** @test A two-frame pool refuses the second simultaneous COW before mutation; serial completion fits. */
-TEST(PhysicalPagePoolSharing, TwoFramePoolRefusesSimultaneousCOWBeforeMutation)
-{
-    ShareFixture fx(2);
-    std::byte shared_bytes[16];
-    std::byte fresh[7]{};
-    auto exporter = *fx.pool->tryAdmit(1);
-    auto shared_page = writePage(exporter, shared_bytes).share();
-
-    // A's admission and destination fit: shared source + one private dest = 2.
-    auto writer_a = *fx.pool->tryAdmit(1);
-    auto plan_a = writer_a.prepareCOW(shared_page, 7);
-    ASSERT_TRUE(plan_a);
-    EXPECT_EQ(writer_a.remainingCommitment(), 0u);
-
-    // B cannot be admitted while A's destination is outstanding: refusal before mutation.
-    EXPECT_FALSE(fx.pool->tryAdmit(1));
-    EXPECT_EQ(std::memcmp(base(shared_page), shared_bytes, 16), 0);
-
-    // A publishes, then actually retires its private frame and request; B now fits.
-    plan_a->copySource();
-    plan_a->copyNext(fresh);
-    auto published_a = plan_a->commit();
-    writer_a.discardFrame(writer_a.assignedFrames().front());
-    published_a = PhysicalPagePool::CommittedPage(); // Last reader of A retires.
-    writer_a = PhysicalPagePool::Grant();             // A's whole request retires.
-    auto grant_b = fx.pool->tryAdmit(1);
-    ASSERT_TRUE(grant_b);
-    auto plan_b = grant_b->prepareCOW(shared_page, 7);
-    ASSERT_TRUE(plan_b);
-}
-
-/** @test Foreign pool, stale reference and misgeometry refusal never mutate owners. */
-TEST(PhysicalPagePoolSharing, ForeignAndStaleRefusalsPreserveOriginalOwners)
-{
-    ShareFixture fx(3);
-    ShareFixture foreign(3);
-    std::byte bytes[16]{};
-    auto grant = *fx.pool->tryAdmit(1);
-    auto shared = writePage(grant, bytes).share();
-
-    // Adopting from another pool is rejected before changing either owner.
-    auto foreign_grant = *foreign.pool->tryAdmit(1);
-    EXPECT_THROW(foreign_grant.adoptShared(shared), std::logic_error);
-    EXPECT_EQ(foreign_grant.remainingCommitment(), 1u);
-    EXPECT_NO_THROW(shared.read());
-
-    // Copy-on-write against a foreign pool refuses before mutation.
-    EXPECT_THROW(foreign_grant.prepareCOW(shared, 8), std::logic_error);
-    EXPECT_EQ(foreign_grant.remainingCommitment(), 1u);
-
-    // Oversized fresh extent refuses before assigning a destination.
-    auto local = *fx.pool->tryAdmit(1);
-    EXPECT_THROW(local.prepareCOW(shared, fx.pool->geometry().page.tokens),
-        std::invalid_argument);
-    EXPECT_EQ(local.remainingCommitment(), 1u);
-}
-
-/** @test Aborted COW retains the destination privately and cannot publish partial bytes. */
-TEST(PhysicalPagePoolSharing, AbortedCopyOnWriteCannotPublishPartialBytes)
-{
-    ShareFixture fx(3);
-    std::byte shared_bytes[16];
-    std::byte fresh[7]{};
-    auto exporter = *fx.pool->tryAdmit(1);
-    auto shared_page = writePage(exporter, shared_bytes).share();
     auto writer = *fx.pool->tryAdmit(2);
-    auto plan = writer.prepareCOW(shared_page, 7);
-    ASSERT_TRUE(plan);
-    plan->copySource();
-    EXPECT_THROW(plan->commit(), std::logic_error); // Fresh rows incomplete.
-    plan = PhysicalPagePool::COWPlan();              // Cancel the plan.
-    EXPECT_EQ(writer.remainingCommitment(), 1u);      // Destination remains assigned.
-    EXPECT_EQ(std::memcmp(base(shared_page), shared_bytes, 16), 0);
-    // The same writer can divert a fresh destination from the same source.
-    auto plan2 = writer.prepareCOW(shared_page, 7);
-    ASSERT_TRUE(plan2);
+    EXPECT_NE(writer.assignFrame().index, retiring.index);
+    EXPECT_NE(writer.assignFrame().index, retiring.index);
+    EXPECT_FALSE(fx.pool->tryAdmit(1));
+    borrower = {};
+    auto next = fx.pool->tryAdmit(1);
+    ASSERT_TRUE(next);
+    EXPECT_EQ(next->assignFrame().index, retiring.index);
 }
 
-/** @test Plan P1 same-frame reappend is refused while old readers pin; resumes after retirement. */
-TEST(PhysicalPagePoolSharing, SameFrameReappendWaitsForOldReaderRetirement)
+/** @test A same-frame append is refused while a borrower pins it, and resumes after that. */
+TEST(PhysicalPagePoolSharing, SameFrameAppendWaitsForItsBorrower)
 {
     ShareFixture fx(2, 128, 2);
     std::vector<std::byte> write(32, std::byte{0x11});
@@ -568,16 +331,12 @@ TEST(PhysicalPagePoolSharing, SameFrameReappendWaitsForOldReaderRetirement)
     ASSERT_TRUE(plan);
     plan->copyFrom(write);
     auto page = plan->commit();
-    // A registered reader pins the frame; a same-frame rewrite is refused
-    // because the frame already holds a live prefix (throws, no mutation).
-    auto reader = page.registerRead();
-    auto bytes = reader.beginCPU();
-    EXPECT_THROW(grant.prepareFreshWrite(frame, 32), std::logic_error);
-    EXPECT_EQ(std::memcmp(bytes.data(), write.data(), write.size()), 0);
-    reader.completeCPU();
+    EXPECT_THROW(grant.prepareFreshWrite(frame, 32), std::logic_error) << "the frame holds a prefix";
+    auto borrower = grant.pinFrame(frame);
     page = PhysicalPagePool::CommittedPage();
-    // After the reader retires the prefix still exists: prepareAppend on the
-    // same frame extends it without rewriting the original bytes.
+    EXPECT_FALSE(grant.prepareAppend(frame, 32));
+    borrower = {};
+    // The prefix still exists: the append extends it without rewriting its bytes.
     auto next = grant.prepareAppend(frame, 32);
     ASSERT_TRUE(next);
     std::vector<std::byte> next_bytes(32, std::byte{0x22});

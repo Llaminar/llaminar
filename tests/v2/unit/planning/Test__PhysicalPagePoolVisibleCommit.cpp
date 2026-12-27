@@ -4,7 +4,7 @@
  *
  * Contract tests (constructed, not replay) for the two pool operations MTP
  * verification uses to keep rejected rows out of history:
- *  - AppendPlan::commitVisible / COWPlan::commitVisible publish a positive
+ *  - AppendPlan::commitVisible publishes a positive
  *    prefix of a completed write (1, count - 1 and count bytes); zero, more
  *    than the write, an incomplete write and a live staged borrow are
  *    refused. Invisible bytes are unreadable and the next exclusive tail
@@ -87,38 +87,6 @@ TEST(PhysicalPagePoolVisibleCommit, AppendPublishesOnlyItsVisiblePrefix)
             EXPECT_EQ(std::memcmp(extended.read().data() + visible, next.data(), 8), 0);
         }
     }
-}
-
-/** @test A copy-on-write publishes the copied source plus a visible prefix of its fresh rows. */
-TEST(PhysicalPagePoolVisibleCommit, CopyOnWritePublishesSourcePlusVisibleFresh)
-{
-    VisibleFixture fx(4);
-    auto owner = *fx.pool->tryAdmit(1);
-    const auto source_bytes = pattern(16, 10);
-    const auto frame = owner.assignFrame();
-    auto write = owner.prepareFreshWrite(frame, 16);
-    ASSERT_TRUE(write);
-    write->copyFrom(source_bytes);
-    auto source = write->commit();
-    auto shared = source.share();
-    auto writer = *fx.pool->tryAdmit(1);
-    auto cow = writer.prepareCOW(shared, 12);
-    ASSERT_TRUE(cow);
-    cow->copySource();
-    EXPECT_THROW((void)cow->commitVisible(4), std::logic_error) << "fresh rows are incomplete";
-    const auto fresh = pattern(12, 100);
-    cow->copyNext(fresh);
-    EXPECT_THROW((void)cow->commitVisible(0), std::logic_error);
-    EXPECT_THROW((void)cow->commitVisible(13), std::logic_error);
-    {
-        auto borrow = cow->stagedSection(PhysicalPagePool::FrameSection{0});
-        EXPECT_THROW((void)cow->commitVisible(4), std::logic_error) << "a staged borrow is live";
-    }
-    auto page = cow->commitVisible(4);
-    ASSERT_EQ(page.tokens(), 20);
-    EXPECT_EQ(std::memcmp(page.read().data(), source_bytes.data(), 16), 0);
-    EXPECT_EQ(std::memcmp(page.read().data() + 16, fresh.data(), 4), 0);
-    EXPECT_EQ(std::memcmp(shared.read().data(), source_bytes.data(), 16), 0) << "the shared source is unchanged";
 }
 
 /** @test Unassigned promises return at once, exactly once, and never under a deferred discard. */

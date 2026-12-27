@@ -6,29 +6,24 @@ copy W 010203040506070809 | copied
 commit W P0 | published
 share SH0 P0 | 1:9
 read P0 | 1:010203040506070809
-adopt P0A Exporter SH0 | accepted
-drop-adopted P0A | released
-admit Writer1 1 | accepted
-cow C1 Writer1 SH0 7 | ready
-cow-source C1 | copied-source
-cow-next C1 0a0b0c0d0e0f10 | copied-fresh
-cow-commit C1 PW1 | published
-read PW1 | 1:0102030405060708090a0b0c0d0e0f10
-read P0 | 1:010203040506070809
-admit Writer2 1 | accepted
-cow C2 Writer2 SH0 7 | ready
-cow-source C2 | copied-source
-cow-next C2 11121314151617 | copied-fresh
-cow-commit C2 PW2 | published
-read PW2 | 1:01020304050607080911121314151617
-read P0 | 1:010203040506070809
-adopt P0B Exporter SH0 | accepted
-drop-adopted P0B | released
+borrow SH1 SH0 | 1:9
+borrow SH2 SH1 | 1:9
 drop-shared SH0 | released
-drop-page P0 | released
-drop-page PW1 | released
-drop-page PW2 | released
 drop-request Exporter | retired
-drop-request Writer1 | retired
-drop-request Writer2 | retired
+read P0 | 1:010203040506070809
+admit Full 3 | refused
+admit Writer 2 | accepted
+assign Writer | 1:1
+assign Writer | 2:1
+admit Late 1 | refused
+share SH3 P0 | 1:9
+drop-shared SH1 | released
+drop-shared SH2 | released
+drop-page P0 | released
+admit Late 1 | refused
+drop-shared SH3 | released
+admit Late 1 | accepted
+assign Late | 0:2
+drop-request Late | retired
+drop-request Writer | retired
 end | idle

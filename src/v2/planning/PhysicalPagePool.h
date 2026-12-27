@@ -140,37 +140,7 @@ public:
         const PhysicalMemoryAuthority *issuer_ = nullptr;
     };
 
-    /** @brief Registered synchronous CPU consumer; registration itself pins the old content. */
-    class ReadAccess final
-    {
-    public:
-        ReadAccess() = default;
-        ~ReadAccess();
-        ReadAccess(ReadAccess &&other) noexcept;
-        ReadAccess &operator=(ReadAccess &&other) noexcept;
-        ReadAccess(const ReadAccess &) = delete;
-        ReadAccess &operator=(const ReadAccess &) = delete;
-        /** @brief Start the original CPU access to a frame of one section; it must complete before destruction. */
-        std::span<const std::byte> beginCPU();
-        /** @brief Start the original lease on one explicit section of its retained frame. */
-        std::span<const std::byte> beginCPU(FrameSection section);
-        /** @brief Retire an actually completed synchronous CPU consumer, never a queued GPU operation. */
-        void completeCPU();
-    private:
-        friend class PhysicalPagePool;
-        enum class Phase : std::uint8_t { Registered, Executing, Completed };
-        ReadAccess(std::shared_ptr<PhysicalPagePool> pool, FrameHandle handle,
-            std::uint64_t version, int tokens);
-        void release() noexcept;
-        std::shared_ptr<PhysicalPagePool> pool_;
-        FrameHandle handle_;
-        std::uint64_t version_ = 0;
-        int tokens_ = 0;
-        Phase phase_ = Phase::Registered;
-    };
-
     class SharedPage;
-    class COWPlan;
     /** @brief Immutable completed CPU byte publication, retaining its exact frame incarnation. */
     class CommittedPage final
     {
@@ -193,8 +163,6 @@ public:
          * generation) — the D4 descriptor key: one descriptor per live frame,
          * publication roots reference the ordinal. */
         FrameHandle frameIdentity() const noexcept { return handle_; }
-        /** @brief Register one new consumer before view closure or request retirement. */
-        ReadAccess registerRead() const;
         /**
          * @brief Publish an immutable shared reference from this exact retained pin.
          * @return One reference in the shared group, with no additional frame charge.
@@ -237,8 +205,6 @@ public:
         const PhysicalMemoryAuthority *issuer() const noexcept;
         /** @return The EXACT shared frame incarnation (the D4 descriptor key). */
         FrameHandle frameIdentity() const noexcept { return handle_; }
-        /** @brief Register one consumer of the shared content before any closure or retirement. */
-        ReadAccess registerRead() const;
         /** @return Immutable shared content version. */
         std::uint64_t version() const noexcept { return version_; }
         /** @return Tokens that this reference shares in every section. */
@@ -256,55 +222,6 @@ public:
         int tokens_ = 0;
     };
 
-    /** @brief Copy-on-write destination: exact shared tokens first, then fresh private ones. */
-    class COWPlan final
-    {
-    public:
-        COWPlan() = default;
-        ~COWPlan();
-        COWPlan(COWPlan &&other) noexcept;
-        COWPlan &operator=(COWPlan &&other) noexcept;
-        COWPlan(const COWPlan &) = delete;
-        COWPlan &operator=(const COWPlan &) = delete;
-        /** @brief Copy the shared source's complete valid extent into the new empty destination. */
-        void copySource();
-        /** @brief Copy fresh rows of a destination of one section. */
-        void copyNext(std::span<const std::byte> source);
-        /** @brief Copy the next fresh fragment of the current section after its retained prefix. */
-        void copyNext(FrameSection section, std::span<const std::byte> source);
-        /** @return A finished section pinned for a synchronous consumer, not a publication. */
-        StagedSection stagedSection(FrameSection section) const;
-        /** @return Whether fresh rows alias any byte of the exclusive destination. */
-        bool overlaps(std::span<const std::byte> source) const;
-        /** @brief Publish the completed copy-on-write page as this writer's private publication. */
-        CommittedPage commit();
-        /**
-         * @brief Publish the copied source and only the first @p visible_fresh of the fresh tokens.
-         *
-         * The publication holds the tokens of the source plus the visible fresh
-         * ones. The others stay physically present but are unreadable through
-         * any publication, and the next exclusive tail append of the frame
-         * overwrites them.
-         * @throws std::logic_error Before every section completed, while a staged
-         *         borrow of this plan is live, or unless 0 < visible_fresh <= fresh tokens.
-         */
-        CommittedPage commitVisible(int visible_fresh);
-    private:
-        friend class PhysicalPagePool;
-        COWPlan(std::shared_ptr<PhysicalPagePool> pool, FrameHandle destination,
-            FrameHandle source, std::uint64_t destination_version,
-            std::uint64_t source_version, int source_tokens, int fresh_tokens);
-        void release() noexcept;
-        std::shared_ptr<PhysicalPagePool> pool_;
-        FrameHandle destination_;
-        FrameHandle source_;
-        std::uint64_t destination_version_ = 0;
-        std::uint64_t source_version_ = 0;
-        int source_tokens_ = 0;
-        int fresh_tokens_ = 0;
-        WriteFrontier frontier_; ///< Fresh progress; copied prefixes are independently authenticated.
-        bool source_copied_ = false; ///< Typed phase: fresh fragments require the authenticated source first.
-    };
     /** @brief Exclusive CPU append destination; not a readable page or committed history. */
     class AppendPlan final
     {
@@ -357,8 +274,7 @@ public:
     private:
         friend class PhysicalPagePool;
         AppendPlan(std::shared_ptr<PhysicalPagePool> pool, FrameHandle handle,
-            std::uint64_t version, int start, int count,
-            bool readers_were_closed, std::size_t open_pins);
+            std::uint64_t version, int start, int count, std::size_t open_pins);
         void release() noexcept;
         std::shared_ptr<PhysicalPagePool> pool_;
         FrameHandle handle_;
@@ -366,7 +282,6 @@ public:
         int start_ = 0; ///< Tokens of the page before this write.
         int count_ = 0; ///< Tokens that it adds.
         WriteFrontier frontier_; ///< Monotonic writes of the original append extent, section by section.
-        bool readers_were_closed_ = false; ///< Restore only on transaction cancellation.
         std::size_t open_pins_ = 0; ///< Frame pins when the plan opened; more means a live staged borrow.
     };
 
@@ -386,10 +301,6 @@ public:
         FrameHandle assignFrame();
         /** @brief Retire one private frame, restoring protected growth only after its last borrower completes. */
         void discardFrame(FrameHandle handle);
-        /** @brief Adopt one more immutable shared reference into this request's logical view. */
-        std::optional<SharedPage> adoptShared(const SharedPage &source);
-        /** @brief Prepare a copy-on-write destination, or empty before mutation when it cannot fit. */
-        std::optional<COWPlan> prepareCOW(const SharedPage &source, int fresh_tokens);
         /** @brief Retain an original private frame without exposing payload or readiness. */
         FramePin pinFrame(FrameHandle handle);
         /** @brief Prepare an exact private append, or defer while an existing borrower pins the frame. */
@@ -415,8 +326,6 @@ public:
         std::optional<AppendPlan> prepareFreshWrite(FrameHandle handle, int tokens);
         /** @return Original physical issuer identity, not another capacity ledger. */
         const PhysicalMemoryAuthority *issuer() const noexcept;
-        /** @brief Freeze admission of new readers before joining the existing access frontier. */
-        void closeReaders(FrameHandle handle);
         /** @return Current private frame grants in issuance order, not a request's logical KV table. */
         std::span<const FrameHandle> assignedFrames() const;
         /** @return Remaining guaranteed private growth for this unpublished request. */
@@ -498,7 +407,6 @@ private:
         std::uint64_t committed_version = 0;
         int valid_tokens = 0; ///< The live extent of every section of the committed frame.
         bool writer = false;
-        bool readers_closed = false;
         bool owned = false;
         bool retiring = false;
         bool shared = false;
@@ -550,10 +458,7 @@ private:
     Frame &requireWriter(FrameHandle frame, std::uint64_t version);
     /** @brief Pin a producer-validated completed section for one synchronous operation. */
     StagedSection borrowStagedSection(FrameHandle frame, std::uint64_t version, FrameSection section, int tokens);
-    ReadAccess registerRead(const CommittedPage &page);
     SharedPage share(const CommittedPage &page);
-    std::optional<SharedPage> adoptShared(const Grant &grant, const SharedPage &source);
-    std::optional<COWPlan> prepareCOW(const Grant &grant, const SharedPage &source, int fresh_tokens);
     void unshare(FrameHandle handle) noexcept;
     std::shared_ptr<PhysicalMemoryAuthority> authority_; ///< Exact issuer, never an independent capacity observation.
     const std::uint64_t pool_identity_; ///< Non-reused process incarnation, issued at setup only.

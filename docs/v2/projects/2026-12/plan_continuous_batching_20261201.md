@@ -768,15 +768,6 @@ Added by this PR as a transition:
 | Choosing between pool and ring (`PackedCPUServingSelection.h`) and the branches that follow it in the orchestrators, `QwenGraphBase`, `AttentionComputeStage` and `OrchestrationRunner` | One CPU participant against the rest | 8 |
 | Serving virtuals with a base body in `IInferenceRunner` and `IOrchestrationRunner` | Runners that do not serve on the new system | 8 |
 
-Added by this PR and used by no production code:
-
-| Piece | Evidence |
-|---|---|
-| `PhysicalPagePool`: `closeReaders`, `registerRead`, `adoptShared`, `prepareCOW` and what only they use | Only tests, among them the recorded reader and sharing traces |
-
-Each of these gets its first production caller in step 5, or is deleted in
-step 8.
-
 Code that assumes one KV partition per request, and therefore changes when
 its case moves to the pool:
 

@@ -194,50 +194,6 @@ TEST(PhysicalMemoryAuthority, PagePoolFP32OperandsUseLogicalPagesNotPhysicalStri
     EXPECT_THROW(CPUFP32PagedKVView(invalid, 2), std::invalid_argument);
 }
 
-/** @test Registration before CPU submission retains old bytes across closure, cancellation and delayed execution. */
-TEST(PhysicalMemoryAuthority, PagePoolRegisteredReadersCloseBeforeRetirement)
-{
-    const auto device = DeviceId::cpu();
-    const auto geometry = test::testPool(1, test::bytePage(32), 3, 1);
-    const auto bytes = PhysicalPagePool::physicalBytes(geometry, device);
-    PhysicalMemoryPlanBuilder builder;
-    builder.add(resource(0, device, bytes, bytes), PhysicalMemoryOwner::KVCache, bytes);
-    auto authority = std::make_shared<PhysicalMemoryAuthority>(
-        std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(builder.build()), 0);
-    auto pool = authority->createCPUPagePool(device, geometry, CPUStoragePlacement::local());
-    auto request = pool->tryAdmit(1);
-    ASSERT_TRUE(request);
-    const auto frame = request->assignFrame();
-    auto write = request->prepareAppend(frame, 4);
-    ASSERT_TRUE(write);
-    const std::byte payload[]{std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4}};
-    write->copyFrom(payload);
-    auto page = write->commit();
-    auto first = page.registerRead();
-    auto delayed = page.registerRead();
-    EXPECT_THROW(delayed.completeCPU(), std::logic_error);
-    request->closeReaders(frame);
-    EXPECT_THROW(page.registerRead(), std::logic_error);
-    const auto first_bytes = first.beginCPU();
-    EXPECT_TRUE(std::equal(first_bytes.begin(), first_bytes.end(), std::begin(payload)));
-    EXPECT_THROW(first.beginCPU(), std::logic_error);
-    first.completeCPU();
-    page = {};
-    EXPECT_FALSE(request->prepareAppend(frame, 1));
-    request.reset();
-    EXPECT_FALSE(pool->tryAdmit(1));
-    // It was registered before closure/cancel; it still owns the exact old bytes.
-    const auto delayed_bytes = delayed.beginCPU();
-    EXPECT_TRUE(std::equal(delayed_bytes.begin(), delayed_bytes.end(), std::begin(payload)));
-    EXPECT_FALSE(pool->tryAdmit(1));
-    delayed.completeCPU();
-    EXPECT_THROW(delayed.completeCPU(), std::logic_error);
-    auto replacement = pool->tryAdmit(1);
-    ASSERT_TRUE(replacement);
-    const auto next = replacement->assignFrame();
-    EXPECT_GT(next.generation, frame.generation);
-}
-
 /** @test Completed byte publications are immutable; aborted appends never advance visible extents. */
 TEST(PhysicalMemoryAuthority, PagePoolExclusiveAppendPublicationLifecycle)
 {

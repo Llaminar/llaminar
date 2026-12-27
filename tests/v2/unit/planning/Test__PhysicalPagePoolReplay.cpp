@@ -136,48 +136,6 @@ public:
             for (const auto byte : page.read()) result << std::hex << std::setw(2) << std::setfill('0') << std::to_integer<unsigned>(byte);
             outcome = result.str();
         }
-        else if (kind == "register")
-        {
-            std::string page;
-            if (!(input >> name >> page) || reads_.contains(name) || !pages_.contains(page)) fail();
-            reads_.emplace(name, pages_.at(page).registerRead());
-            outcome = "registered";
-        }
-        else if (kind == "close")
-        {
-            size_t ordinal;
-            if (!(input >> name >> ordinal) || !requests_.contains(name)) fail();
-            auto &grant = requests_.at(name);
-            if (ordinal >= grant.assignedFrames().size()) fail();
-            grant.closeReaders(grant.assignedFrames()[ordinal]);
-            outcome = "closed";
-        }
-        else if (kind == "consume")
-        {
-            if (!(input >> name) || !reads_.contains(name)) fail();
-            auto &access = reads_.at(name);
-            std::ostringstream result;
-            const auto bytes = access.beginCPU();
-            try
-            {
-                for (const auto byte : bytes)
-                    result << std::hex << std::setw(2) << std::setfill('0') << std::to_integer<unsigned>(byte);
-                outcome = result.str();
-            }
-            catch (...)
-            {
-                access.completeCPU();
-                reads_.erase(name);
-                throw;
-            }
-            access.completeCPU();
-            reads_.erase(name);
-        }
-        else if (kind == "drop-read")
-        {
-            if (!(input >> name) || reads_.erase(name) != 1) fail();
-            outcome = "aborted";
-        }
         else if (kind == "drop-plan")
         {
             if (!(input >> name) || plans_.erase(name) != 1) fail();
@@ -275,68 +233,17 @@ public:
             if (!(input >> name) || shareds_.erase(name) != 1) fail();
             outcome = "released";
         }
-        else if (kind == "adopt")
+        else if (kind == "borrow")
         {
-            std::string source, request;
-            if (!(input >> name >> request >> source) || adopted_.contains(name) || !shareds_.contains(source) || !requests_.contains(request)) fail();
-            auto reference = requests_.at(request).adoptShared(shareds_.at(source));
-            outcome = reference ? "accepted" : "refused";
-            if (reference) adopted_.emplace(name, std::move(*reference));
-        }
-        else if (kind == "drop-adopted")
-        {
-            if (!(input >> name) || adopted_.erase(name) != 1) fail();
-            outcome = "released";
-        }
-        else if (kind == "cow")
-        {
-            std::string request, source;
-            size_t fresh;
-            if (!(input >> name >> request >> source >> fresh) || cowplans_.contains(name) || !shareds_.contains(source) || !requests_.contains(request)) fail();
-            auto plan = requests_.at(request).prepareCOW(shareds_.at(source), fresh);
-            outcome = plan ? "ready" : "busy";
-            if (plan) cowplans_.emplace(name, std::move(*plan));
-        }
-        else if (kind == "cow-source")
-        {
-            if (!(input >> name) || !cowplans_.contains(name)) fail();
-            cowplans_.at(name).copySource();
-            outcome = "copied-source";
-        }
-        else if (kind == "cow-next")
-        {
-            std::string hex;
-            if (!(input >> name >> hex) || !cowplans_.contains(name) || hex.size() % 2) fail();
-            std::vector<std::byte> bytes;
-            for (size_t i = 0; i < hex.size(); i += 2)
-            {
-                const auto digit = [](char c) -> int {
-                    if (c >= '0' && c <= '9') return c - '0';
-                    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-                    throw std::invalid_argument("Noncanonical recorded cow byte");
-                };
-                bytes.push_back(static_cast<std::byte>(16 * digit(hex[i]) + digit(hex[i + 1])));
-            }
-            cowplans_.at(name).copyNext(bytes);
-            outcome = "copied-fresh";
-        }
-        else if (kind == "cow-commit")
-        {
-            std::string page;
-            if (!(input >> name >> page) || !cowplans_.contains(name) || pages_.contains(page)) fail();
-            pages_.emplace(page, cowplans_.at(name).commit());
-            cowplans_.erase(name);
-            outcome = "published";
-        }
-        else if (kind == "drop-cow")
-        {
-            if (!(input >> name) || cowplans_.erase(name) != 1) fail();
-            outcome = "aborted";
+            std::string source;
+            if (!(input >> name >> source) || shareds_.contains(name) || !shareds_.contains(source)) fail();
+            shareds_.emplace(name, shareds_.at(source).cloneForBorrow());
+            outcome = std::to_string(shareds_.at(name).version()) + ":" + std::to_string(shareds_.at(name).tokens());
         }
         else if (kind == "end")
         {
-            if (!requests_.empty() || !pins_.empty() || !plans_.empty() || !pages_.empty() || !reads_.empty() ||
-                !updates_.empty() || !snapshots_.empty() || !shareds_.empty() || !adopted_.empty() || !cowplans_.empty()) fail();
+            if (!requests_.empty() || !pins_.empty() || !plans_.empty() || !pages_.empty() ||
+                !updates_.empty() || !snapshots_.empty() || !shareds_.empty()) fail();
             outcome = "idle";
         }
         else fail();
@@ -354,12 +261,9 @@ private:
     std::map<std::string, PhysicalPagePool::FramePin> pins_;
     std::map<std::string, PhysicalPagePool::AppendPlan> plans_;
     std::map<std::string, PhysicalPagePool::CommittedPage> pages_;
-    std::map<std::string, PhysicalPagePool::ReadAccess> reads_;
     std::map<std::string, CPUFP32PagedKVTable::Update> updates_;
     std::map<std::string, CPUFP32PagedKVTable::Snapshot> snapshots_;
     std::map<std::string, PhysicalPagePool::SharedPage> shareds_;
-    std::map<std::string, PhysicalPagePool::SharedPage> adopted_;
-    std::map<std::string, PhysicalPagePool::COWPlan> cowplans_;
 };
 
 /** @brief Parse an explicitly versioned complete trace and compare the production authority's observations. */
@@ -421,7 +325,7 @@ TEST(PhysicalMemoryAuthority, PagePoolRecordedUnpublishedOwnershipReplay)
         std::ofstream output(record);
         ASSERT_TRUE(output.good());
         output << "pma-private-pages-v1 3 128 4 3 empty-zero-generations\n";
-        PrivatePageReplay runner({3, 128, 4, 3});
+        PrivatePageReplay runner(test::testPool(3, test::bytePage(128), 4, 3));
         for (const std::string command : {"admit A 2", "assign A", "pin P A 0", "admit B 1", "assign B",
             "admit C 1", "drop-request A", "admit C 1", "assign C", "admit D 1", "drop-pin P",
             "admit D 1", "assign D", "drop-request B", "drop-request C", "drop-request D",
@@ -429,8 +333,7 @@ TEST(PhysicalMemoryAuthority, PagePoolRecordedUnpublishedOwnershipReplay)
             "plan busy E 0 1", "drop-page V", "plan abort E 0 4", "copy abort ffffffff", "drop-plan abort",
             "plan correct E 0 2", "copy correct 0506", "commit correct V2", "read V2", "drop-request E",
             "read V2", "drop-page V2", "admit F 1", "assign F", "plan W2 F 0 4", "copy W2 0708090a",
-            "commit W2 V3", "register R V3", "close F 0", "drop-page V3", "drop-request F", "admit G 3",
-            "consume R", "admit G 3", "assign G", "drop-request G", "end"})
+            "commit W2 V3", "drop-page V3", "drop-request F", "end"})
             output << command << " | " << runner.execute(command) << '\n';
         output.close();
         ASSERT_TRUE(output.good());
@@ -442,29 +345,23 @@ TEST(PhysicalMemoryAuthority, PagePoolRecordedUnpublishedOwnershipReplay)
     EXPECT_NO_THROW(replay(input));
     std::istringstream appended(llaminar2::test::privatePageAppendTrace);
     EXPECT_NO_THROW(replay(appended));
-    std::istringstream readers(llaminar2::test::privatePageReaderTrace);
-    EXPECT_NO_THROW(replay(readers));
 }
 
-/** @test Recorded sharing, adoption and partial-tail COW transitions replay through real owners. */
-TEST(PhysicalMemoryAuthority, PagePoolRecordedSharingAndCOWReplayExactly)
+/** @test Recorded sharing, borrowing and last-reference transitions replay through real owners. */
+TEST(PhysicalMemoryAuthority, PagePoolRecordedSharingReplaysExactly)
 {
     if (const char *record = std::getenv("LLAMINAR_RECORD_PRIVATE_SHARE_TRACE"))
     {
         std::ofstream output(record);
         ASSERT_TRUE(output.good());
         output << "pma-private-pages-v1 3 128 4 3 empty-zero-generations\n";
-        PrivatePageReplay runner({3, 128, 4, 3});
+        PrivatePageReplay runner(test::testPool(3, test::bytePage(128), 4, 3));
         for (const std::string command : {"admit Exporter 1", "assign Exporter",
             "plan W Exporter 0 9", "copy W 010203040506070809", "commit W P0",
-            "share SH0 P0", "read P0", "adopt P0A Exporter SH0", "drop-adopted P0A",
-            "admit Writer1 1", "cow C1 Writer1 SH0 7", "cow-source C1", "cow-next C1 0a0b0c0d0e0f10",
-            "cow-commit C1 PW1", "read PW1", "read P0",
-            "admit Writer2 1", "cow C2 Writer2 SH0 7", "cow-source C2", "cow-next C2 11121314151617",
-            "cow-commit C2 PW2", "read PW2", "read P0",
-            "adopt P0B Exporter SH0", "drop-adopted P0B", "drop-shared SH0", "drop-page P0",
-            "drop-page PW1", "drop-page PW2", "drop-request Exporter", "drop-request Writer1",
-            "drop-request Writer2", "end"})
+            "share SH0 P0", "read P0", "borrow SH1 SH0", "borrow SH2 SH1", "drop-shared SH0",
+            "drop-request Exporter", "read P0", "admit Full 3", "admit Writer 2", "assign Writer", "assign Writer",
+            "admit Late 1", "share SH3 P0", "drop-shared SH1", "drop-shared SH2", "drop-page P0", "admit Late 1",
+            "drop-shared SH3", "admit Late 1", "assign Late", "drop-request Late", "drop-request Writer", "end"})
             output << command << " | " << runner.execute(command) << '\n';
         output.close();
         ASSERT_TRUE(output.good());
@@ -476,13 +373,13 @@ TEST(PhysicalMemoryAuthority, PagePoolRecordedSharingAndCOWReplayExactly)
     EXPECT_NO_THROW(replay(input));
 }
 
-/** @test Shared/COW replay rejects invented observations and missing terminal state. */
+/** @test Sharing replay rejects invented observations and missing terminal state. */
 TEST(PhysicalMemoryAuthority, PagePoolSharingReplayRejectsAlteredObservations)
 {
     for (const auto &[original, changed] : std::vector<std::pair<std::string, std::string>>{
-        {"cow C2 Writer2 SH0 7 | ready", "cow C2 Writer2 SH0 7 | busy"},
+        {"admit Full 3 | refused", "admit Full 3 | accepted"},
         {"share SH0 P0 | 1:9", "share SH0 P0 | 2:9"},
-        {"adopt P0A Exporter SH0 | accepted", "adopt P0A Exporter SH0 | refused"},
+        {"borrow SH1 SH0 | 1:9", "borrow SH1 SH0 | 1:8"},
         {"end | idle\n", ""}})
     {
         std::string corrupt(llaminar2::test::privatePageShareTrace);
@@ -502,7 +399,7 @@ TEST(PhysicalMemoryAuthority, PagePoolRecordedTableBanksReplayExactly)
         std::ofstream output(record);
         ASSERT_TRUE(output.good());
         output << "pma-private-pages-v2 3 128 4 3 empty-zero-generations table 1 2 2 2 64 0 empty-zero-versions fp32-le\n";
-        PrivatePageReplay runner({3, 128, 4, 3}, CPUFP32PagedKVTableGeometry{1, 2, 2, 2, 2});
+        PrivatePageReplay runner(test::testPool(3, test::kvPage(8, 1, 2), 4, 3), CPUFP32PagedKVTableGeometry{1, 2, 2, 2, 2});
         for (const std::string command : {"admit A 2", "assign A", "plan W A 0 32",
             "copy W 0000803f00000040000030410000404100004040000080400000504100006041", "commit W P",
             "table-begin U", "table-append U P 1 2", "table-commit U S", "table-borrow B S",
