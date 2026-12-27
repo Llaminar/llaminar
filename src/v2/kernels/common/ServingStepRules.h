@@ -124,7 +124,7 @@ struct State
     std::uint32_t growth[kMaxSeats], release[kMaxSeats];
     /** Seats x context, or null without image prompts: what identifies a prompt token, see promptKey(). */
     std::int32_t *prompt_keys;
-    std::uint32_t counts_pieces;            ///< The bodies for pieces read their number of rows, so a chunk is one piece.
+    std::uint32_t counted_pieces;           ///< As in BodyLimits.
 };
 
 /** @return Places of a request in the token list. The last output of a full context is never fed, but it needs a place. */
@@ -766,8 +766,14 @@ struct BodyLimits
     std::uint32_t seats;
     std::uint32_t most_rows;       ///< Of a body for several requests: as many as the decode kernels of the model take at once, 1 to kMaxBodyRows. A larger group of requests runs in several turns.
     std::uint32_t most_chunk_rows; ///< Of a piece of a prompt, a power of two.
+    /**
+     * Zero: a body computes a piece of exactly its size, a power of two, and a piece of one row is a decode body.
+     * Else the bodies read their number of rows. This is the size of the smallest one, a power of two, and a chunk is one piece.
+     */
+    std::uint32_t counted_pieces;
+    SERVING_PAGE_RULE std::uint32_t leastPiece() const { return counted_pieces ? counted_pieces : 2u; }
 };
-SERVING_PAGE_RULE BodyLimits bodyLimits(const State &s) { return {s.seat_count, s.most_body_rows, s.most_chunk_rows}; }
+SERVING_PAGE_RULE BodyLimits bodyLimits(const State &s) { return {s.seat_count, s.most_body_rows, s.most_chunk_rows, s.counted_pieces}; }
 /** @return Requests of the largest body with @p width rows for each. */
 SERVING_PAGE_RULE std::uint32_t mostRequests(const BodyLimits &l, std::uint32_t width) { return l.seats < l.most_rows / width ? l.seats : l.most_rows / width; }
 /**
@@ -806,11 +812,11 @@ struct Window
     std::uint32_t settles_states;     ///< The body had drafts, so the recurrent state waits.
     std::uint32_t repeats, repeat_seat[kMaxSeats]; ///< Requests that got an output in this turn and look for repetitions.
 };
-/** @return Bodies of a session without a predictor: one row of 1 to mostRequests() requests, then pieces of 2, 4 and so on rows. */
+/** @return Bodies of a session without a predictor: one row of 1 to mostRequests() requests, then pieces of leastPiece() rows, twice as many and so on. */
 SERVING_PAGE_RULE std::uint32_t plainBodyCount(const BodyLimits &l)
 {
     std::uint32_t count = mostRequests(l, 1u);
-    for (std::uint32_t rows = 2; rows <= l.most_chunk_rows; rows *= 2) ++count;
+    for (std::uint32_t rows = l.leastPiece(); rows <= l.most_chunk_rows; rows *= 2) ++count;
     return count;
 }
 /** @return Bodies of the model: the plain ones, and those for 1 to mostRequests() requests with one to @p drafts drafts each. */
@@ -843,13 +849,13 @@ SERVING_PAGE_RULE std::uint32_t followingBody(const State &s, std::uint32_t body
 {
     return body + mostRequests(bodyLimits(s), 1u) + modelBodyCount(bodyLimits(s), s.most_drafts);
 }
-/** @return The smallest body for a piece of @p rows rows. One row is the same work as decoding one request. */
+/** @return The smallest body for a piece of @p rows rows. Without counted pieces, one row is the same work as decoding one request. */
 SERVING_PAGE_RULE std::uint32_t pieceBody(const BodyLimits &l, std::uint32_t rows)
 {
-    const std::uint32_t decodes = mostRequests(l, 1u);
-    std::uint32_t body = decodes - 1u;
-    for (std::uint32_t last = rows ? rows - 1u : 0u; last; last /= 2u) ++body;
-    return body >= decodes ? body : 0u;
+    if (rows <= 1u && !l.counted_pieces) return 0u;
+    std::uint32_t body = mostRequests(l, 1u);
+    for (std::uint32_t size = l.leastPiece(); size < rows; size *= 2u) ++body;
+    return body;
 }
 
 /** @return Whether the body of this turn computes the last token of a prompt. */
@@ -908,7 +914,7 @@ SERVING_PAGE_RULE void next(State &s, Window &w)
         return;
     }
     w.requests = 1u;
-    w.rows = w.step.loads ? w.step.prompt.rows : pieceRows(w.step.prompt.rows - w.piece_done, s.counts_pieces);
+    w.rows = w.step.loads ? w.step.prompt.rows : pieceRows(w.step.prompt.rows - w.piece_done, s.counted_pieces);
     w.body = w.step.loads ? caseCount(s) - 1u : pieceBody(bodyLimits(s), w.rows);
     w.seat[0] = w.owner[0] = w.step.prompt.seat;
     w.position[0] = w.step.prompt.position + w.piece_done;

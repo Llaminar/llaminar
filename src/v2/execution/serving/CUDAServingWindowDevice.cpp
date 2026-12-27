@@ -168,7 +168,7 @@ struct CUDAServingWindowDevice::Impl
         state.context = g.context;
         state.most_chunk_rows = g.most_chunk_rows;
         state.most_body_rows = g.most_body_rows;
-        state.counts_pieces = g.counts_pieces;
+        state.counted_pieces = g.counted_pieces;
         if (g.image_tokens) state.prompt_keys = at<std::int32_t>("prompt_keys");
         state.penalty_history = at<std::int32_t>("history");
         state.vocabulary = g.vocabulary;
@@ -354,7 +354,7 @@ struct CUDAServingWindowDevice::Impl
         };
         std::vector<Shape> shapes;
         for (std::uint32_t requests = 1; requests <= serving_step::mostRequests(g.bodyLimits(), 1u); ++requests) shapes.push_back({static_cast<int>(requests), 1, false});
-        for (std::uint32_t rows = 2; rows <= g.most_chunk_rows; rows *= 2) shapes.push_back({static_cast<int>(rows), static_cast<int>(rows), true});
+        for (std::uint32_t rows = g.bodyLimits().leastPiece(); rows <= g.most_chunk_rows; rows *= 2) shapes.push_back({static_cast<int>(rows), static_cast<int>(rows), true});
         for (std::uint32_t width = 2; width <= g.most_drafts + 1u; ++width)
             for (std::uint32_t requests = 1; requests <= serving_step::mostRequests(g.bodyLimits(), width); ++requests) shapes.push_back({static_cast<int>(requests * width), static_cast<int>(width), false});
         if (shapes.size() != of_model) throw std::logic_error("the shapes of a serving window differ from the bodies that its rules name");

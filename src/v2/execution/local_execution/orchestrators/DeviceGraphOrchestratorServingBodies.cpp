@@ -101,7 +101,7 @@ bool DeviceGraphOrchestrator::declareServingPredictorBodies(std::vector<std::uni
     for (int width = 1; width <= widest; ++width)
         for (int requests = 1; requests <= most(width); ++requests)
             if (!declare(Kind::PredictorKV, requests * width, width, false)) return false;
-    for (int rows = 2; rows <= static_cast<int>(gpu_serving_->most_chunk_rows); rows *= 2)
+    for (int rows = static_cast<int>(gpu_serving_->bodyLimits().leastPiece()); rows <= static_cast<int>(gpu_serving_->most_chunk_rows); rows *= 2)
         if (!declare(Kind::PredictorKV, rows, rows, true)) return false;
     return true;
 }

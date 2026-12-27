@@ -22,7 +22,7 @@ struct GPUServingGeometry
     std::uint32_t seats = 0, context = 0, page_rows = 0, frames = 0;
     std::uint32_t most_chunk_rows = 0;  ///< Rows of a prompt chunk, a power of two.
     std::uint32_t most_body_rows = serving_step::kMaxBodyRows; ///< Rows that the decode kernels of the model take at once.
-    bool counts_pieces = false;         ///< The bodies for pieces of a prompt read their number of rows, so any number works.
+    std::uint32_t counted_pieces = 0;   ///< As in serving_step::BodyLimits.
     std::int32_t image_token = 0;       ///< Of @c image_tokens consecutive tokens whose embedding an image can replace.
     std::uint32_t image_tokens = 0;     ///< Zero without image prompts.
     std::uint32_t most_steps = 0;       ///< Of a window.
@@ -40,7 +40,7 @@ struct GPUServingGeometry
     std::uint32_t away_pages = 0;       ///< Pages of suspended requests that the lower tier can always take. Zero: nobody is suspended.
     std::uint32_t staging_pages = 0;    ///< Pages that go to or come from a lower tier at once; zero without one.
 
-    [[nodiscard]] serving_step::BodyLimits bodyLimits() const { return {seats, most_body_rows, most_chunk_rows}; }
+    [[nodiscard]] serving_step::BodyLimits bodyLimits() const { return {seats, most_body_rows, most_chunk_rows, counted_pieces}; }
     /** @return Rows of the largest body for several requests. */
     [[nodiscard]] std::uint32_t mostRows() const;
     /** @return Outputs of a request that one report can hold: those of a window, and a first one that waited for a permission. */

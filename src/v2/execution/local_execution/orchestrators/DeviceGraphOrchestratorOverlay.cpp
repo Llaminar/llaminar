@@ -3829,7 +3829,7 @@ namespace llaminar2
                 for (int requests = 1; requests <= static_cast<int>(serving_step::mostRequests(gpu_serving_->bodyLimits(), static_cast<std::uint32_t>(width))); ++requests)
                     if (!append_forward_participant(declared_body(requests * width, false, width), WorkspaceGraphParticipantRole::Decode, "forward_workspace_family_serving_drafts"))
                         return false;
-            for (int rows = 2; rows <= static_cast<int>(gpu_serving_->most_chunk_rows); rows *= 2)
+            for (int rows = static_cast<int>(gpu_serving_->bodyLimits().leastPiece()); rows <= static_cast<int>(gpu_serving_->most_chunk_rows); rows *= 2)
                 if (!append_forward_participant(declared_body(rows, true), WorkspaceGraphParticipantRole::Prefill, "forward_workspace_family_serving_piece"))
                     return false;
             maximum_prefill_seq_len = 1; // No other graph runs in this process.

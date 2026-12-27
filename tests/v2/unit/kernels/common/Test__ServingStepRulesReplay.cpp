@@ -664,6 +664,10 @@ TEST(Test__ServingStepRulesReplay, EveryShapeHasItsOwnBody)
     for (std::uint32_t rows = 1; rows <= kSeats; ++rows) EXPECT_TRUE(rows_of.emplace(decodeBody(s, rows, 0), rows).second);
     for (std::uint32_t rows = 2; rows <= kMost; rows *= 2) EXPECT_TRUE(rows_of.emplace(pieceBody(limits, rows), rows).second);
     EXPECT_EQ(pieceBody(limits, 1), decodeBody(s, 1, 0)) << "one row of one request is the same work";
+    // Bodies that count their rows: each piece has the smallest one that holds it, a single row as well.
+    const BodyLimits counted{.seats = 3, .most_rows = 6, .most_chunk_rows = 512, .counted_pieces = 64};
+    EXPECT_EQ(plainBodyCount(counted), 3u + 4u);
+    for (const auto [rows, body] : {std::pair{1u, 3u}, {2u, 3u}, {64u, 3u}, {65u, 4u}, {128u, 4u}, {129u, 5u}, {512u, 6u}}) EXPECT_EQ(pieceBody(counted, rows), body) << rows << " rows";
     EXPECT_EQ(rows_of.size(), bodyCount(limits, 0));
     EXPECT_EQ(rows_of.rbegin()->first + 1, bodyCount(limits, 0)) << "no gap";
     EXPECT_EQ(bodyCount(limits, 0), 15u);

@@ -82,6 +82,7 @@
 #include "models/deepseek4/DeepSeekV4BufferLayout.h"
 #include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
 #include "kernels/deepseek4/DeepSeekV4RowsFlow.h"
+#include "kernels/deepseek4/DeepSeekV4SharedFP8Geometry.h"
 #include "models/deepseek4/DeepSeekV4ImagePreprocess.h"
 #include "models/deepseek4/DeepSeekV4ServingRows.h"
 #include "execution/moe/MoEIntermediateShardArenaGeometry.h"
@@ -721,6 +722,8 @@ int fixedHeadParticipants(const ModelMemoryProfile &profile,const DevicePlanConf
         throw std::invalid_argument("Fixed head lookup requires actual homogeneous full-main native rank-local GPU TP degree2/4/8");
     return p;
 }
+/** @return BodyLimits::counted_pieces for this model. The prompt kernels of DeepSeek-V4 read their number of rows; the smallest has one tile of them. */
+std::uint32_t servingCountedPieces(const ModelMemoryProfile &profile) { return profile.deepseek_v4 ? deepseek4::SharedFP8Geometry::tileRows : 0u; }
 /** @return Decode rows that the GPU kernels of the model take in one launch. */
 std::uint32_t servingKernelRows(const ModelMemoryProfile &profile)
 {
@@ -1741,7 +1744,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             const auto serving_bodies = [&](auto count) -> std::size_t {
                 const auto &request = *cfg.gpu_serving_request;
                 return 2u * count(serving_step::BodyLimits{static_cast<std::uint32_t>(request.seats), servingKernelRows(profile),
-                    static_cast<std::uint32_t>(request.geometry.chunk_tokens)}, static_cast<std::uint32_t>(request.drafts));
+                    static_cast<std::uint32_t>(request.geometry.chunk_tokens), servingCountedPieces(profile)}, static_cast<std::uint32_t>(request.drafts));
             };
             const std::size_t executable_count = cfg.gpu_serving_request
                 ? serving_bodies(serving_step::modelBodyCount)
@@ -3444,7 +3447,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
         if (gpu_serving_own_state)
         {
             session.state_spans = static_cast<std::uint32_t>(gpu_serving_own_state->regions.size());
-            session.counts_pieces = true;
+            session.counted_pieces = servingCountedPieces(profile);
             if (profile.deepseek_v4->image_bank_rows)
             {
                 session.image_token = deepseek4::kImageSentinelBase;
