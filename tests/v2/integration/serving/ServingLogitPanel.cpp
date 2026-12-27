@@ -6,12 +6,19 @@
  * prompt and behind each forced token. scripts/ci/serving_logit_panel.py compares two runs.
  *
  * Usage: v2_serving_logit_panel <model.gguf> <cases.json> <output directory> <device> <KV codec> [complete|compact]
+ *        v2_serving_logit_panel <cases.json> <output directory> -- <options of llaminar2 serve>
+ *
+ * The second form serves any placement. llaminar_model_kld_canary takes the same cases and options and drives the runner
+ * without a session, so the two show whether a session changes a logit.
  *
  * `complete` writes `<case>.f32`: rows x vocabulary FP32 values. `compact` writes `<case>.top`: for each row the
  * 1,024 largest logits with their tokens, and the logarithm of the sum of the exponentials of all others.
  */
+#include "app/MPIBootstrapPhase.h"
+#include "app/RuntimeInitPhase.h"
 #include "backends/BackendManager.h"
 #include "backends/GPUDeviceProcessLifetime.h"
+#include "config/OrchestrationConfigParser.h"
 #include "execution/runner/IOrchestrationRunner.h"
 #include "utils/MPISessionOwner.h"
 #include "utils/TestOrchestrationHelper.h"
@@ -59,6 +66,8 @@ void writeLargest(std::ofstream &out, std::span<const float> row)
     out.write(reinterpret_cast<const char *>(&log_rest), sizeof(log_rest));
 }
 
+int observe(IOrchestrationRunner &runner, const std::string &cases, const std::string &output, bool compact);
+
 int run(const std::string &model, const std::string &cases, const std::string &output, const std::string &device, const std::string &codec, bool compact)
 {
     const bool cpu = device == "cpu";
@@ -72,7 +81,32 @@ int run(const std::string &model, const std::string &cases, const std::string &o
     auto runner = test::TestOrchestrationHelper::create(config);
     runner->recordServingLogits();
     if (!runner->initialize()) { std::cerr << runner->lastError() << '\n'; return 2; }
-    if (const auto reason = runner->servingBatchUnsupportedReason(); !reason.empty()) { std::cerr << "not on the page pool: " << reason << '\n'; return 3; }
+    const int failed = observe(*runner, cases, output, compact);
+    runner->shutdown();
+    return failed;
+}
+
+int runWithOptions(const std::string &cases, const std::string &output, std::vector<char *> options, int argc, char **argv)
+{
+    int count = static_cast<int>(options.size());
+    options.push_back(nullptr);
+    char **at = options.data();
+    auto config = OrchestrationConfigParser{}.parseArgs(count, at);
+    config.serve_mode = true;
+    config.deterministic = false;
+    const auto bootstrap = MPIBootstrapPhase{}.execute(config, argc, argv, MPIBootstrapArgumentPolicy::PreserveOriginalArguments);
+    if (bootstrap.action == BootstrapResult::Action::EXIT) return bootstrap.exit_code;
+    auto startup = RuntimeInitPhase().execute(config, count, at, [](IOrchestrationRunner &runner) { runner.recordServingLogits(); });
+    auto *const context = std::get_if<AppContext>(&startup);
+    if (!context || !context->runner) { std::cerr << "the model did not start\n"; return 2; }
+    const int failed = observe(*context->runner, cases, output, false);
+    context->runner->shutdown();
+    return failed;
+}
+
+int observe(IOrchestrationRunner &runner, const std::string &cases, const std::string &output, bool compact)
+{
+    if (const auto reason = runner.servingBatchUnsupportedReason(); !reason.empty()) { std::cerr << "not on the page pool: " << reason << '\n'; return 3; }
     std::filesystem::create_directories(output);
     std::ofstream digests(output + "/digests.txt");
     std::uint64_t id = 0;
@@ -90,17 +124,17 @@ int run(const std::string &model, const std::string &cases, const std::string &o
         request.sampling.temperature = 0.0f;
         request.sampling.top_k = 1;
         request.paced = request.record_logits = true;
-        if (!runner->beginServingBatch(1) || !runner->submitServingRequest(request)) { std::cerr << runner->lastError() << '\n'; return 4; }
-        for (const auto token : forced) runner->forceServingToken(request.id, token);
+        if (!runner.beginServingBatch(1) || !runner.submitServingRequest(request)) { std::cerr << runner.lastError() << '\n'; return 4; }
+        for (const auto token : forced) runner.forceServingToken(request.id, token);
         std::vector<float> logits;
-        while (!runner->servingBatchIdle() && runner->servingBatchFailure().empty())
-            for (const auto &event : runner->stepServingBatch())
+        while (!runner.servingBatchIdle() && runner.servingBatchFailure().empty())
+            for (const auto &event : runner.stepServingBatch())
             {
                 logits.insert(logits.end(), event.logits.begin(), event.logits.end());
                 if (!event.error.empty()) { std::cerr << name << ": " << event.error << '\n'; failed = 5; }
             }
-        runner->endServingBatch();
-        const auto vocabulary = static_cast<std::size_t>(runner->vocabSize());
+        runner.endServingBatch();
+        const auto vocabulary = static_cast<std::size_t>(runner.vocabSize());
         if (logits.size() != forced.size() * vocabulary) { std::cerr << name << ": " << logits.size() / vocabulary << " rows instead of " << forced.size() << '\n'; failed = 6; }
         std::ofstream out(output + "/" + name + (compact ? ".top" : ".f32"), std::ios::binary);
         for (std::size_t row = 0; (row + 1) * vocabulary <= logits.size(); ++row)
@@ -113,7 +147,6 @@ int run(const std::string &model, const std::string &cases, const std::string &o
             else out.write(reinterpret_cast<const char *>(values.data()), static_cast<std::streamsize>(values.size_bytes()));
         }
     }
-    runner->shutdown();
     return failed;
 }
 } // namespace
@@ -121,9 +154,16 @@ int run(const std::string &model, const std::string &cases, const std::string &o
 int main(int argc, char **argv)
 {
     if (auto terminal = MPISessionOwner::enterProcess(argc, argv)) return *terminal;
+    if (argc > 4 && std::string(argv[3]) == "--")
+    {
+        GPUDeviceProcessLifetime process;
+        std::vector<char *> options{argv[0]};
+        options.insert(options.end(), argv + 4, argv + argc);
+        return runWithOptions(argv[1], argv[2], std::move(options), argc, argv);
+    }
     if (argc < 6 || argc > 7)
     {
-        std::cerr << "usage: " << argv[0] << " <model.gguf> <cases.json> <output directory> <cpu|cuda:0> <KV codec> [complete|compact]\n";
+        std::cerr << "usage: " << argv[0] << " <model.gguf> <cases.json> <output directory> <cpu|cuda:0> <KV codec> [complete|compact]\n       " << argv[0] << " <cases.json> <output directory> -- <options of llaminar2 serve>\n";
         return 1;
     }
     GPUDeviceProcessLifetime process;
