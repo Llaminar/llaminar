@@ -113,7 +113,7 @@ namespace llaminar2::cpu::native_quantised
 
         auto do_quantize = [&]()
         {
-#if defined(__AVX512F__)
+#if defined(__AVX512F__) || defined(__AVX2__)
             if (M > 0 && M <= 16 && (K % 64) == 0 && K_blocks >= 8)
             {
                 const int pairs = K_blocks / 2;

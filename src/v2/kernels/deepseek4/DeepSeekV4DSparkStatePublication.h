@@ -10,6 +10,7 @@
  */
 #pragma once
 
+#include "kernels/deepseek4/DeepSeekV4DSparkPenalties.h"
 #include "DeepSeekV4DSparkGenerationDecision.h"
 
 #include <climits>
@@ -218,9 +219,12 @@ enum class DSparkWindowOrigin : std::uint8_t { NativeTransactions, MayStartWithA
 /** @brief Enqueue bounded transient commit scheduling on the exact CUDA producer/consumer timeline. */
 void runCUDADeepSeekV4DSparkScheduleAcceptedState(const DSparkGenerationDecision *decision, DSparkCommitWork work, void *exactStream);
 
-/** @brief Enqueue the sole response update ordered after the original CUDA cache-frontier publisher. */
+/**
+ * @brief Enqueue the sole response update ordered after the original CUDA cache-frontier publisher.
+ * @param history If bound and enabled for the request, it receives every token that this round adds to the response.
+ */
 void runCUDADeepSeekV4DSparkFinalizeResponse(const DSparkGenerationDecision *decision, const std::int32_t *targetTokens,
-    const std::int32_t *committedFrontier, DSparkResponsePublication output, void *exactStream);
+    const std::int32_t *committedFrontier, DSparkResponsePublication output, void *exactStream, DSparkPenaltyHistory history = {});
 } // namespace llaminar2::deepseek4
 
 #undef LLAMINAR_DSPARK_PUBLISH_HD

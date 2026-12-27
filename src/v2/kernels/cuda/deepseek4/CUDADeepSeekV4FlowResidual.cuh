@@ -111,8 +111,17 @@ namespace llaminar2::deepseek4::cuda::residual
         return {prior.sum, prior.write.block, prior.routed};
     }
 
-    /** @brief Update this worker's 128 columns of all four streams, and start its weight copies behind the critical requests. */
-    __device__ __forceinline__ void update(const HCWriteArgs &a, const float *weights, unsigned worker, Scratch &s, const Arriving &block)
+    /** @brief For grids in which nobody waits for the streams. */
+    struct NoHint
+    {
+        __device__ __forceinline__ void operator()() const {}
+    };
+    /**
+     * @brief Update this worker's 128 columns of all four streams, and start its weight copies behind the critical requests.
+     * @param arrived Called by one thread when its first requests have come back from memory.
+     */
+    template <class Arrived = NoHint>
+    __device__ __forceinline__ void update(const HCWriteArgs &a, const float *weights, unsigned worker, Scratch &s, const Arriving &block, const Arrived &arrived = {})
     {
         const unsigned t = threadIdx.x, q = t >> 3, j = t & 7u, column = 256u * q + kChains * worker + j;
         float x[4], coefficient = 0.f;
@@ -142,18 +151,21 @@ namespace llaminar2::deepseek4::cuda::residual
                 for (unsigned i = 0; i < 4; ++i) y[k] = fmaf(comb[4u * i + k], x[i], y[k]);
                 s.stream[16u * k + q][j] = y[k];
             }
+            if (!t) arrived();
 #pragma unroll
             for (unsigned k = 0; k < 4; ++k) a.output[k * 4096u + column] = y[k];
         }
         __syncthreads();
     }
     /** @brief The first cut of the model has no preceding block: read the streams as they are. */
-    __device__ __forceinline__ void loadStreams(const float *trunk, const float *weights, unsigned worker, Scratch &s)
+    template <class Arrived = NoHint>
+    __device__ __forceinline__ void loadStreams(const float *trunk, const float *weights, unsigned worker, Scratch &s, const Arrived &arrived = {})
     {
         const unsigned t = threadIdx.x, step = (t >> 3) & 31u, j = t & 7u;
         preload(weights, worker, s);
 #pragma unroll
         for (unsigned h = 0; h < 2; ++h) s.stream[step + 32u * h][j] = trunk[(step + 32u * h) * 256u + kChains * worker + j];
+        if (!t) arrived();
         __syncthreads();
     }
 

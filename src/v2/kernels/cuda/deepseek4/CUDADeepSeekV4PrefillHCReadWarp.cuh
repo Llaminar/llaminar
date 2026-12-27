@@ -186,6 +186,7 @@ namespace llaminar2::deepseek4::cuda::hc_warp
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
+#include "kernels/cuda/ops/CUDAInlineBankSum.cuh"
 namespace llaminar2::deepseek4::cuda::hc_row
 {
     inline constexpr unsigned kLogical = 256u, kHidden = 4096u, kWidth = 4u * kHidden;
@@ -398,8 +399,9 @@ namespace llaminar2::deepseek4::cuda::hc_row
     /**
      * @brief In-place BF16 HC write: four adjacent columns of one row per thread, every old stream read first.
      * Arithmetic is publishHCColumn's FP32 chain on the widened streams; each result is rounded once.
+     * @param received Partial result of the peer that is still to be added to a BF16 block, rounded once as the collective would, or null.
      */
-    __device__ __forceinline__ void writeBF16(const HCWriteArgs &h, unsigned rows, bool block16 = false)
+    __device__ __forceinline__ void writeBF16(const HCWriteArgs &h, unsigned rows, bool block16 = false, const std::uint16_t *received = nullptr)
     {
         if (h.hc != 4 || h.hidden != static_cast<int>(kHidden) || h.trunk != h.output ||
             (reinterpret_cast<std::uintptr_t>(h.block) & 15u) || (reinterpret_cast<std::uintptr_t>(h.trunk) & 15u))
@@ -413,7 +415,12 @@ namespace llaminar2::deepseek4::cuda::hc_row
             float4 block;
             if (block16)
             {
-                const uint2 w = *reinterpret_cast<const uint2 *>(reinterpret_cast<const std::uint16_t *>(h.block) + r * kHidden + d);
+                uint2 w = *reinterpret_cast<const uint2 *>(reinterpret_cast<const std::uint16_t *>(h.block) + r * kHidden + d);
+                if (received)
+                {
+                    const uint2 y = *reinterpret_cast<const uint2 *>(received + r * kHidden + d);
+                    w = make_uint2(::llaminar2::cuda::inline_bank_sum::addPair(w.x, y.x), ::llaminar2::cuda::inline_bank_sum::addPair(w.y, y.y));
+                }
                 block = make_float4(__uint_as_float(w.x << 16), __uint_as_float(w.x & 0xffff0000u),
                     __uint_as_float(w.y << 16), __uint_as_float(w.y & 0xffff0000u));
             }

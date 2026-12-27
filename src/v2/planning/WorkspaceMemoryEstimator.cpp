@@ -38,6 +38,7 @@
 #include "memory/CPUGroupedMoEStorageLayout.h"
 #include "execution/moe/MoEExpertProjectionOwnership.h"
 #include "planning/PersistentStateMemoryEstimator.h"
+#include "models/qwen4exp/Qwen4ExpCPUMegakernelWorkspace.h"
 #include "models/qwen4exp/Qwen4ExpPredictorProjectionGeometry.h"
 #include "models/qwen4exp/Qwen4ExpProjectionWorkspace.h"
 #include "models/qwen/LayerGraphIdentity.h"
@@ -1277,6 +1278,38 @@ WorkspaceRequirements exactCPUProjectionWorkspaceRequirements(const ModelMemoryP
             {.rows = terminalRows,
              .n = shape.output_columns, .k = shape.input_columns, .serial_n = serial_shape.output_columns,
              .workers = geometry.device_compute_units, .execution = geometry.cpu_execution}));
+    }
+    if (profile.flash_next && groupedRows == 0)
+    {
+        // Retained Qwen4Exp M=1 CPU megakernels (GDN, QSA, FFN, MTP0) declare
+        // cpu_megakernel_rounded_a and cpu_megakernel_ffn_routed_scratch inside
+        // the serial workspace family. Quote them from the same shared contract
+        // whenever this participant owns real Qwen4Exp projection payloads (K > 0)
+        // so --no-mtp admits the exact physical family requirement without
+        // inflating metadata-only (K == 0) synthetic estimator fixtures.
+        std::size_t max_float_k = 0;
+        bool has_routed = false;
+        for (const auto &tensor : profile.tensors)
+        {
+            if (tensor.K == 0 || !WorkspaceMemoryEstimator::ownsProjectionSource(tensor, profile, geometry))
+                continue;
+            if (tensor.K > max_float_k)
+                max_float_k = tensor.K;
+            if (isRoutedExpertWeight(tensor.name))
+                has_routed = true;
+        }
+        if (max_float_k > 0 || has_routed)
+        {
+            max_float_k = std::max(max_float_k, static_cast<std::size_t>(std::max({profile.d_model, profile.d_ff,
+                profile.expert_feed_forward_length})));
+            const std::size_t expert_inter = profile.expert_feed_forward_length > 0
+                ? static_cast<std::size_t>(profile.expert_feed_forward_length) : std::size_t{0};
+            const std::size_t top_k = profile.expert_used_count > 0
+                ? static_cast<std::size_t>(profile.expert_used_count) : std::size_t{0};
+            requirements.merge(qwen4ExpCPUMegakernelWorkspaceRequirements(
+                max_float_k, top_k, expert_inter,
+                static_cast<std::size_t>(std::max(0, profile.d_model)), has_routed));
+        }
     }
     return requirements;
 }
@@ -3003,8 +3036,10 @@ size_t WorkspaceMemoryEstimator::estimate(
                     const auto planned = deepseek4::HopperIngressPlan::resolve(formats).workspace(
                         checkedWorkspaceDimension(rows, "DeepSeek-V4 ingress rows"),
                         checkedWorkspaceDimension(trunk, "DeepSeek-V4 ingress trunk K"), m.hidden, m.q_rank,
-                        checkedWorkspaceDimension(mixer, "DeepSeek-V4 ingress HC N"));
-                    ingressBytes=std::max(ingressBytes,planned.split.bytes());
+                        checkedWorkspaceDimension(mixer, "DeepSeek-V4 ingress HC N"),
+                        w.indexer_q_b ? checkedWorkspaceDimension((static_cast<std::size_t>(std::max(1, geometry.max_context_rows)) + 3u) / 4u,
+                            "DeepSeek-V4 index pool rows") : 0);
+                    ingressBytes=std::max(ingressBytes,planned.bytes());
                 }
                 dsv4_launch_scratch.buffers.push_back(dsv4AliasedPlane({deepseek4::kPrefillIngressSplitBank, ingressBytes,
                     deepseek4::kIngressSplitAlignment, true, WorkspaceExecutionRegime::PrefillOnly}));
@@ -3019,13 +3054,13 @@ size_t WorkspaceMemoryEstimator::estimate(
         }
         // Dense CUDA TP owns a full-depth layer roster. One required bank
         // has the maximum original compressed pool size across serial layers.
-        if (geometry.total_shards > 1 && (m.csa_layers || m.hca_layers) && deepseek4::cuda::prefillDecodedKVCompiled())
+        if (geometry.total_shards > 1 && deepseek4::cuda::prefillDecodedKVCompiled())
         {
-            const int ratio = m.csa_layers ? 4 : 128;
+            const int ratio = m.csa_layers ? 4 : m.hca_layers ? 128 : 0; // Window layers alone need no pool rows.
             if (!hardware || deepseek4::deepSeekV4CountedHopperFixedKSelected(hardware->sm_major, hardware->sm_minor))
             {
                 const auto context = static_cast<std::size_t>(std::max(1, geometry.max_context_rows));
-                const auto pool = checkedWorkspaceDimension((context + ratio - 1) / ratio, "DeepSeek-V4 decoded KV pool rows");
+                const auto pool = ratio ? checkedWorkspaceDimension((context + ratio - 1) / ratio, "DeepSeek-V4 decoded KV pool rows") : 0;
                 const auto rows = checkedMultiply(geometry.batch_size, geometry.resident_graph_rows, "DeepSeek-V4 decoded KV chunk rows");
                 const deepseek4::PrefillDecodedKVLayout layout(m.head_dim, pool, m.window,
                     checkedWorkspaceDimension(rows, "DeepSeek-V4 decoded KV chunk rows"));

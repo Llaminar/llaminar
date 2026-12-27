@@ -25,7 +25,7 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 TOOLCHAIN_ROOT_ENV = "LLAMINAR_DOCKER_TOOLCHAIN_ROOT"
 X86_ISAS = ("AVX512", "AVX2")
-ARCHITECTURES = {isa: "amd64" for isa in X86_ISAS} | {"NEON": "arm64"}
+ARCHITECTURES = {isa: "amd64" for isa in (*X86_ISAS, "AMX")} | {"NEON": "arm64"}
 ISAS = tuple(ARCHITECTURES)
 SCHEMA = 1
 # This is the complete available context, not merely a cache-key approximation.
@@ -48,7 +48,7 @@ def git(*arguments: str) -> bytes:
 def identity(tree: str, isa: str) -> dict:
     """Bind the available dependency context, policy version and explicit ISA."""
     if isa not in ISAS:
-        raise ValueError("toolchain cache requires AVX512, AVX2 or NEON")
+        raise ValueError("toolchain cache requires AVX512, AVX2, AMX or NEON")
     entries = git("ls-tree", "-r", "-z", tree, "--", *INPUTS).split(b"\0")
     objects = [entry.decode() for entry in entries if entry]
     paths = [entry.split("\t", 1)[1] for entry in objects]

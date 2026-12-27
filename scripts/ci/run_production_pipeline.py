@@ -51,11 +51,15 @@ from production_artifacts import digest, image_identity, model_identities, ratch
 
 ROOT = Path(__file__).resolve().parents[2]
 SHIPPING_ISAS = ("AVX512", "AVX2")
+# AMX builds an x86-64 AVX-512 + Intel AMX runtime image published separately
+# under the `:amx` / `:master-amx` tags. Non-AMX Xeon GPU certification lanes
+# continue to use SHIPPING_ISAS (`AVX512` and `AVX2`).
+AMX_ISA = "AMX"
 # The native ARM64 PR lane builds its images through the same gate on
 # ubuntu-24.04-arm: NEON with CUDA for GB10 (sm_121) and no ROCm. It is not a
 # shipping publication ISA, so SHIPPING_ISAS stays the x86 publication pair.
 ARM64_PR_ISA = "NEON"
-IMAGE_ISAS = (*SHIPPING_ISAS, ARM64_PR_ISA)
+IMAGE_ISAS = (*SHIPPING_ISAS, AMX_ISA, ARM64_PR_ISA)
 ARM64_CUDA_ARCHS = "121"
 # A self-hosted ARC runner mounts this directory from the physical host.  It
 # is deliberately optional so normal developer builds continue to use the

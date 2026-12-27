@@ -114,7 +114,7 @@ namespace
     /** @brief Quote the same original operands before count materialization and before capture. */
     std::size_t ingressSplitBytes(DeviceId device, PrefillQueryArithmetic policy, int rows,
         const Projection &mix, const Projection &queryA, const Projection &queryB,
-        const HopperIngressPlan::Formats &formats)
+        const HopperIngressPlan::Formats &formats, int selectorRows)
     {
         if (policy != PrefillQueryArithmetic::CountedDenseTensorParallel) return 0;
         const auto &h = cudaHardwareMetadata().at(device.ordinal);
@@ -127,7 +127,7 @@ namespace
             queryA.n == queryB.k && sameFormat(Role::HCMixer,mix) && sameFormat(Role::MainQueryA,queryA) &&
             sameFormat(Role::MainQueryB,queryB),
             "DeepSeek-V4 Hopper ingress quote lost its original HC or Q-A/Q-B role or format");
-        return HopperIngressPlan::resolve(formats).workspace(rows,mix.k,queryA.k,queryB.k,mix.n).split.bytes();
+        return HopperIngressPlan::resolve(formats).workspace(rows,mix.k,queryA.k,queryB.k,mix.n,selectorRows).bytes();
     }
 
     /** @brief The named PMA quote is prefill-only; every layer overlays the same physical capacity. */
@@ -341,7 +341,7 @@ namespace
         /** @brief Preserve the original prepared images and prior FFN graph edge, not any live binding. */
         std::unique_ptr<PreSumIngressOwner> forPreSum(const ExactPrefillIngressRows &rows) const
         {
-            require(!workspace_ && !program_ && !cut_ && denseGridFor(rows) == rows.denseGrid && rows.denseGrid->joinsIngress(),
+            require(!workspace_ && !program_ && !cut_ && denseGridFor(rows) == rows.denseGrid,
                 "DeepSeek-V4 counted pre-sum must own the complete original cold ingress");
             auto next = std::make_unique<RetainedAttentionIngress>(device(), rows_, decl_);
             next->role_ = Role::PreSum;
@@ -529,6 +529,11 @@ namespace
                 require(!prefill() && (!verifier() || role_ == Role::PreSum), "DeepSeek-V4 only decode rows receive their prior sum inline");
                 priorSum_ = decl_.priorFFN->sum->bind(device());
             }
+            if (decl_.priorFFN && decl_.priorFFN->bankSum)
+            {
+                require(prefill() && prefill()->bf16Trunk, "DeepSeek-V4 only a packed prefill receives its prior sum in a bank");
+                priorBank_ = decl_.priorFFN->bankSum->bindBank(device(), *decl_.priorFFN->write.block.tensor);
+            }
             if (const auto *p = prefill())
             {
                 cuda::PrefillIngressBinding binding{p->rows, inv};
@@ -591,9 +596,9 @@ namespace
                 PerfStatsCollector::addCounter("deepseek4", "counted_hopper_split_ingress_nodes", 1.,
                     "graph_setup", device().toString(), {{"capacity_rows", std::to_string(extent().rows)},
                         {"split_bytes", std::to_string(splitBankBytes())}});
-            if (const auto *p = prefill(); p && p->denseGrid)
-                p->denseGrid->record(cuda::DenseTPPrefillGridControl::Role::Ingress, exec.nativeStream(), workspace_id_);
-            else std::visit([&](const auto &program) { program.record(exec.nativeStream(), workspace_id_); }, *program_);
+            const auto *p = prefill();
+            require(!p || !p->denseGrid, "DeepSeek-V4 counted TP ingress is recorded by its pre-sum");
+            std::visit([&](const auto &program) { program.record(exec.nativeStream(), workspace_id_); }, *program_);
             publishOutputs(exec);
             return true;
         }
@@ -671,8 +676,9 @@ namespace
             mix(decl_.compressor.has_value() ? 1u : 0u);
             mix(decl_.indexer.has_value() ? 1u : 0u);
             if (decl_.indexer) mixHead(decl_.indexer->finish);
-            mix(decl_.priorFFN ? (decl_.priorFFN->cohort ? 3u : decl_.priorFFN->routed ? 2u : decl_.priorFFN->sum ? 4u : 1u) : 0u);
+            mix(decl_.priorFFN ? (decl_.priorFFN->cohort ? 3u : decl_.priorFFN->routed ? 2u : decl_.priorFFN->sum ? 4u : decl_.priorFFN->bankSum ? 5u : 1u) : 0u);
             mix(reinterpret_cast<std::uintptr_t>(priorSum_.endpoints));
+            mix(reinterpret_cast<std::uintptr_t>(priorBank_.receive)); mix(reinterpret_cast<std::uintptr_t>(priorBank_.peer.endpoints));
             if (decl_.priorFFN) decl_.priorFFN->signature(mix, cohort_);
             if (decl_.priorFFN)
             {
@@ -759,12 +765,17 @@ namespace
         }
         /** @return Borrowed logical size for the fixed workspace admission, not issued live work. */
         std::size_t packElements() const noexcept { return pack_width_ * static_cast<std::size_t>(extent().rows); }
-        /** @return One bank for all three split lifetimes; validated again against exported device operands. */
+        /** @return Index pool rows whose keys the scorer stages in the retired ingress bank. */
+        int selectorRows() const
+        {
+            return decl_.indexer && decl_.indexer->compressor.state ? decl_.indexer->compressor.state->geometry.poolRows : 0;
+        }
+        /** @return One bank for the split lifetimes and the selector keys; validated again against exported device operands. */
         std::size_t splitBankBytes() const
         {
             const auto *p = prefill();
             return p ? ingressSplitBytes(device(), p->queryArithmetic, extent().rows, decl_.mixes, decl_.queryA, decl_.queryB,
-                ingressSources(decl_).formats()) : 0u;
+                ingressSources(decl_).formats(), selectorRows()) : 0u;
         }
         /** @return Ordinary original GEMM has one of the native floating storage types. */
         static bool floating(const Projection &p)
@@ -887,7 +898,7 @@ namespace
             const auto &prior = decl_.priorFFN.value();
             const auto &h = prior.write;
             return {{row, h.hc, h.hidden, ptr(h.block), ptr(h.post), ptr(h.comb), ptr(h.trunk), ptr(h.output)},
-                prior.routed ? ptr(*prior.routed) : nullptr, priorSum_, cohort_};
+                prior.routed ? ptr(*prior.routed) : nullptr, priorSum_, cohort_, priorBank_};
         }
         /** @return Original mutable pointer, whose lease has already been secured. */
         static float *ptr(FloatBinding x)
@@ -927,7 +938,7 @@ namespace
         {
             require((program_ || cut_) && workspace_ && stream && stream == stream_ && workspace_->id() == workspace_id_,
                 "DeepSeek-V4 ingress capture identity changed");
-            if (decl_.priorFFN) decl_.priorFFN->verify(device(), cohort_, priorSum_);
+            if (decl_.priorFFN) decl_.priorFFN->verify(device(), cohort_, priorSum_, priorBank_);
             const auto &transfer = TransferEngine::instance();
             for (const auto &v : views_) transfer.requireCapturedDeviceStorage(*v.lease, *v.binding.tensor, device(), v.extent());
             for (const auto &p : pools_) transfer.requireCapturedDeviceStorage(*p.lease, *p.binding.tensor, device(), p.extent());
@@ -959,6 +970,7 @@ namespace
         const LocalIngressRows rows_;
         const Declaration decl_;
         CohortRouteBroadcast cohort_{};
+        PeerPushBankBinding priorBank_{}; ///< Packed prefill form of priorSum_.
         PeerPushBinding priorSum_{}; ///< Resolved with the operands; checked again before every replay.
         std::vector<View> views_;
         std::vector<PoolView> pools_;
@@ -976,7 +988,7 @@ namespace
 
 void declareCountedAttentionIngressWorkspace(ComputeGraph &graph, const ForwardInput &declaration,
     GraphNodeRef normalized, GraphNodeRef queryA, GraphNodeRef queryBottleneck, GraphNodeRef queryB,
-    const HopperIngressPlan::Formats &formats)
+    const HopperIngressPlan::Formats &formats, int selectorRows)
 {
     const auto device = declaration.device;
     const int capacity = declaration.seq_len;
@@ -1033,7 +1045,7 @@ void declareCountedAttentionIngressWorkspace(ComputeGraph &graph, const ForwardI
         sameView(dynamic_cast<const TensorBase *>(b.A), b.a_buffer_id, bottleneck->data),
         "DeepSeek-V4 ingress workspace declaration lost original HC/Q operand roots or widths");
     const auto bytes = ingressSplitBytes(device, deepSeekV4QueryPrefillPolicy(PostAttentionBoundary::LocalIntermediateShard),
-        capacity, mix, a, b, formats);
+        capacity, mix, a, b, formats, selectorRows);
     if (bytes)
     {
         GraphComposer mutator(graph);

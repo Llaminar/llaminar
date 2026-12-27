@@ -260,6 +260,7 @@ __device__ __forceinline__ void publishRouted
     }
 }
 
+template<bool Interior>
 __device__ __forceinline__ void executeGroupedBF16Post(
     const NativePrefillPostArguments &args, unsigned resident,
     std::uint16_t *rounded, const GroupedBF16PostViews &ws,
@@ -283,8 +284,8 @@ __device__ __forceinline__ void executeGroupedBF16Post(
     auto &bank=*reinterpret_cast<grouped_bf16::Bank *>(storage);
     const auto grid=cooperative_groups::this_grid();
     static_assert(4 * sizeof(scored256::Stage) <= kGroupedBF16PostDynamicBytes);
-    grouped_bf16_phases::prefix(a.prefix, rows, scratch, grid, rounded,
-        reinterpret_cast<scored256::Stage *>(storage), sharedFP8.codes, sharedFP8.scales);
+    grouped_bf16_phases::prefix<Interior>(a.prefix, rows, scratch, grid, rounded,
+        reinterpret_cast<scored256::Stage *>(storage), sharedFP8.codes, sharedFP8.scales, ws.attentionSum);
     {
         // Three row panels share one N256 weight tile. The grid selector relies on this width.
         static_assert(shared_fp8::WideTileScratch::kWidth == 256 && H == 4096);
@@ -323,9 +324,12 @@ __device__ __forceinline__ void executeGroupedBF16Post(
     if (a.commit.topK!=Top || a.commit.trunk.hidden!=H) __trap();
     commitGrouped(a.commit, a.scatter.originalToGrouped,
         reinterpret_cast<const std::uint16_t *>(a.scatter.compactOutput), rows, grid,
-        a.prefix.hcTrunk == PrefillHCTrunk::BF16);
+        Interior, ws.ffnSum);
 }
 
+/** @brief The grouped post owner. Interior layers and the terminal layer differ in every access to the HC trunk: separate programs
+ * keep each form's code and conditions out of the other's registers and instruction cache. */
+template<bool Interior>
 static __global__ __launch_bounds__(grouped_bf16::kThreads) void groupedBF16SharedFP8Post(
     const __grid_constant__ NativePrefillPostArguments args, unsigned resident,
     std::uint16_t *rounded, const __grid_constant__ GroupedBF16PostViews ws,
@@ -334,12 +338,13 @@ static __global__ __launch_bounds__(grouped_bf16::kThreads) void groupedBF16Shar
     __shared__ Scratch scratch;
     extern __shared__ __align__(1024) unsigned char storage[];
     visitGrid<GridRegion::Post>(args.visit, args.rows);
-    executeGroupedBF16Post(args, resident, rounded, ws, fp8, scratch, storage);
+    executeGroupedBF16Post<Interior>(args, resident, rounded, ws, fp8, scratch, storage);
 }
 
-const void *groupedBF16SharedFP8PostEntry()
+const void *groupedBF16SharedFP8PostEntry(PrefillHCTrunk trunk)
 {
-    return reinterpret_cast<const void *>(groupedBF16SharedFP8Post);
+    return trunk == PrefillHCTrunk::BF16 ? reinterpret_cast<const void *>(groupedBF16SharedFP8Post<true>)
+                                         : reinterpret_cast<const void *>(groupedBF16SharedFP8Post<false>);
 }
 
 static_assert(grouped_bf16::kThreads == kGroupedBF16PostThreads);

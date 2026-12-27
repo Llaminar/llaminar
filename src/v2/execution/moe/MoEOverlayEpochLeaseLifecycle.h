@@ -122,6 +122,17 @@ namespace llaminar2
     };
 
     /**
+     * @brief How a captured generation parent, which acquires its own readers, takes over from the state before it.
+     */
+    enum class MoEOverlayEpochInternalParentAction : std::uint8_t
+    {
+        BeginAtIdle = 0,         ///< The ticket is empty and no release exists that could be joined.
+        CloseExternalReader,     ///< Publish the sole release of the reader that prefill left behind.
+        ConsumePublishedRelease, ///< Wait on the release that prefill or maintenance published.
+        RejectLiveOwner,         ///< Another inference owner still holds the ticket.
+    };
+
+    /**
      * @brief Owner of the inference-to-maintenance edge for one graph launch.
      *
      * Native conditional maintenance joins the committed inference timeline in
@@ -229,6 +240,39 @@ namespace llaminar2
             return Action::DeferToInferenceOwner;
         }
         return Action::DeferToInferenceOwner;
+    }
+
+    /**
+     * @brief Classify one lease for the first launch of a captured generation parent.
+     * @param state Complete semantic lease state before the parent.
+     * @return The only legal transition into the parent.
+     *
+     * Idle is legal: a fresh process that restores the whole prompt from the prefix archive runs no forward, so nothing ever acquired a reader.
+     * The caller joins the restored state itself; the lease carries only placement readers.
+     */
+    [[nodiscard]] constexpr MoEOverlayEpochInternalParentAction
+    moeOverlayEpochInternalParentAction(
+        MoEOverlayEpochLeaseState state) noexcept
+    {
+        using Action = MoEOverlayEpochInternalParentAction;
+        using State = MoEOverlayEpochLeaseState;
+        switch (state)
+        {
+        case State::Idle:
+            return Action::BeginAtIdle;
+        case State::ExternalReader:
+            return Action::CloseExternalReader;
+        case State::ReleasePublished:
+            return Action::ConsumePublishedRelease;
+        case State::ExternalSequence:
+        case State::HostedParent:
+        case State::CapturedHostedParent:
+        case State::CapturedMainForward:
+        case State::ExternalForward:
+        case State::HostedChildForward:
+            return Action::RejectLiveOwner;
+        }
+        return Action::RejectLiveOwner;
     }
 
     /**

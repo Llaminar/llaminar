@@ -19,6 +19,7 @@
 #include <span>
 
 namespace llaminar2 { class ITensorGemm; }
+namespace llaminar2::deepseek4 { class CUDACountedLaunches; }
 namespace llaminar2::deepseek4
 {
 /** @brief Shape, format and scratch of one matrix, known before any weight is loaded. */
@@ -59,6 +60,7 @@ struct CommittedProjectionRows
 {
     const std::int32_t *live;
     int capacity, pitch;
+    int common = 0; ///< See DSparkCommittedBF16Projection::common. Q8_0 matrices ignore it.
 };
 
 /** @brief The loaded matrix behind a quote. It borrows the prepared weight, whose owner must outlive every capture. */
@@ -71,6 +73,8 @@ public:
     [[nodiscard]] int columns() const noexcept { return quote_.columns; }
     [[nodiscard]] int reduction() const noexcept { return quote_.reduction; }
     [[nodiscard]] bool quantized() const noexcept { return quote_.q8.has_value(); }
+    /** @return The BF16 matrix. Empty for quantized(). */
+    [[nodiscard]] std::span<const std::uint16_t> floating() const noexcept { return floating_; }
     /** @return Whether the prepared weight is still the one that was resolved. */
     [[nodiscard]] bool unchanged() const;
     /** @return Part of a capture identity: weight address and arithmetic. */
@@ -78,15 +82,15 @@ public:
 
     /** @brief Record the activation pack. Matrices with the same input share one. Only for quantized(). */
     void recordPack(CommittedProjectionRows rows, const float *input, const CommittedProjectionScratch &scratch, int ordinal, void *stream) const;
-    /** @brief Record the product as finished FP32 rows at the pitch of the quote. */
-    void recordRows(CommittedProjectionRows rows, const float *input, const CommittedProjectionScratch &scratch, float *output, int ordinal, void *stream) const;
+    /** @brief Record the product as finished FP32 rows at the pitch of the quote. @param chain Takes the launch of a BF16 matrix; a Q8_0 matrix refuses one. */
+    void recordRows(CommittedProjectionRows rows, const float *input, const CommittedProjectionScratch &scratch, float *output, int ordinal, void *stream, CUDACountedLaunches *chain = nullptr) const;
     /** @brief The same for a consumer that folds ordered partial planes itself. @return Finished rows or planes. */
     [[nodiscard]] ::llaminar2::cuda::DSparkCommittedQ8TileOutput recordTiles(CommittedProjectionRows rows, const float *input,
-        const CommittedProjectionScratch &scratch, float *output, int ordinal, void *stream) const;
+        const CommittedProjectionScratch &scratch, float *output, int ordinal, void *stream, CUDACountedLaunches *chain = nullptr) const;
 
 private:
     CommittedProjection(const CommittedProjectionQuote &quote, ITensorGemm &engine) : quote_(quote), engine_(&engine) {}
-    void recordFloating(CommittedProjectionRows rows, const float *input, float *output, void *stream) const;
+    void recordFloating(CommittedProjectionRows rows, const float *input, float *output, void *stream, CUDACountedLaunches *chain) const;
 
     CommittedProjectionQuote quote_;
     ITensorGemm *engine_;

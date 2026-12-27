@@ -96,10 +96,11 @@ namespace llaminar2::deepseek4
     /** @brief Quote Hopper dense TP ingress from the non-executable maximum prefill declaration.
      * Its existing permanent request-length owner is authenticated structurally;
      * no count value is read and no executable chunk is constructed.
+     * @param selectorRows Index pool rows of a layer with an indexer, otherwise zero.
      */
     void declareCountedAttentionIngressWorkspace(ComputeGraph &graph, const ForwardInput &declaration,
         GraphNodeRef normalized, GraphNodeRef queryA, GraphNodeRef queryBottleneck, GraphNodeRef queryB,
-        const HopperIngressPlan::Formats &formats);
+        const HopperIngressPlan::Formats &formats, int selectorRows);
 
     /** @brief Contract the verifier projections only, leaving pending-bank writers independent. */
     void lowerAttentionIngress(ComputeGraph &graph, ExactVerifierIngressRows rows, DecodeIngressRegion region);

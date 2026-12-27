@@ -12,6 +12,7 @@
 #include "../../qwen4exp/Qwen4ExpKernels.h"
 #include "../../qwen4exp/Qwen4ExpValidation.h"
 #include "CPUQwen4ExpSIMD.h"
+#include "../../../utils/CPUFeatures.h"
 #include "../../../utils/OpenMPUtils.h"
 #include <algorithm>
 #include <cmath>
@@ -282,6 +283,14 @@ public:
         detail::validate(a);
         const int rows = liveRows(a.extent);
         const int vectorWidth = cpu_detail::vectorWidth();
+        const auto &cache_obs = cpu_cache_observation();
+        const std::size_t l3_bytes = cache_obs.shared_l3_bytes
+            ? static_cast<std::size_t>(cache_obs.shared_l3_bytes)
+            : static_cast<std::size_t>(cpu_l3_cache_size());
+        const std::size_t nt_threshold = std::max<std::size_t>(2u * 1024u * 1024u, l3_bytes / 2u);
+        const std::size_t written_bytes =
+            static_cast<std::size_t>(rows) * 4u * static_cast<std::size_t>(a.hidden) * 2u * sizeof(float);
+        const bool use_nt = (rows >= 32) && (written_bytes >= nt_threshold);
         auto work = [&]() {
 #pragma omp for schedule(static)
             for (std::size_t task = 0; task < static_cast<std::size_t>(rows) * 4; ++task)
@@ -293,8 +302,12 @@ public:
                     a.hidden, a.epsilon, gate,
                     a.residual + base, a.block + blockBase,
                     a.gain + (task % 4) * a.hidden,
-                    a.output + base, a.normalized + base, vectorWidth);
+                    a.output + base, a.normalized + base, vectorWidth, use_nt);
             }
+#if defined(__AVX2__)
+            if (use_nt && vectorWidth >= 8)
+                _mm_sfence();
+#endif
         };
         OMP_WORKSHARE_REGION(work);
     }

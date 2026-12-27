@@ -9,8 +9,8 @@
  *   compressor carry  slot position % stateRows       projectionWidth floats of KV and of score, for the attention pool and for the index pool
  *
  * Entries of the compressed pools need no copy: a row writes them at position / ratio, behind everything that an earlier position can read.
- * The verifier grid saves the replaced words of all rows before its first row, and one small launch after the decision writes them back
- * for the rows that the transaction does not commit.
+ * One launch before the first layer saves the replaced words of all rows in all layers, and one after the decision writes them back for the
+ * rows that the transaction does not commit.
  * Shared by host admission, device code and device-free tests.
  */
 #pragma once

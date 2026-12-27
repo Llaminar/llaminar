@@ -1503,6 +1503,9 @@ namespace llaminar2
             return false;
         }
 
+        /** @copydoc ILocalTPContext::announcePeerBank */
+        virtual bool announcePeerBank(int /*device_idx*/, std::uint16_t * /*bank*/) { return false; }
+
         /** @brief Enqueue rank-ordered FP32 or FP32-via-FP16 row-sharded ReduceScatter on one stream. */
         virtual bool peerPushReduceScatterRowsSingleDeviceOnStream(
             const float *send_buf, float *recv_buf, const std::int32_t *live_rows,

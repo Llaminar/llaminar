@@ -33,6 +33,23 @@ public:
         for (unsigned c = 0; c < columns; ++c) packets[c] = tag() << 32 | std::uint32_t(qat::bitsOf(partial[c]));
         put(inbox_, packets, slot(1 - rank_));
     }
+    /** @brief The other card already sent its part of the exchange after the open one. Its slot is free: neighbouring exchanges use different ones. */
+    void deliverNext(const std::vector<float> &partial)
+    {
+        advance();
+        deliver(partial);
+        epoch_ -= 1u; // Not across the wrap, where next() skips a number.
+    }
+    /** @return Whether the kernel closed exactly @p exchanges exchanges on the first lane and none on the others. */
+    ::testing::AssertionResult closedFirstLane(unsigned exchanges)
+    {
+        const auto flags = get(flags_);
+        auto wanted = epoch_;
+        for (unsigned i = 0; i < exchanges; ++i) wanted = next(wanted);
+        for (unsigned lane = 0; lane < columns / laneColumns; ++lane)
+            if (flags[flag(lane)] != (lane ? epoch_ : wanted)) return ::testing::AssertionFailure() << "lane " << lane << " shows epoch " << flags[flag(lane)];
+        return ::testing::AssertionSuccess();
+    }
     /** @return Whether the kernel closed the exchange that it received, on every lane. */
     ::testing::AssertionResult retired()
     {

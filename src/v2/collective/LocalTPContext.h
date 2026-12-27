@@ -161,6 +161,7 @@ namespace llaminar2
             const std::string &stage_name) override;
         bool supportsPeerPushRowShardedOnStream() const noexcept override;
         bool exportPeerPushBinding(int device_index, PeerPushBinding &out_binding) const noexcept override;
+        bool announcePeerBank(int device_index, std::uint16_t *bank) override;
         bool peerPushReduceScatterRowsOnStream(
             const float *send_buf, float *recv_buf, const std::int32_t *live_rows,
             std::size_t rows, std::size_t columns, bool via_fp16,

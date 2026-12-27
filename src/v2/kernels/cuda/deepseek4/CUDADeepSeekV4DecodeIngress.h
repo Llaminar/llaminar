@@ -8,6 +8,7 @@
  */
 #pragma once
 
+#include "collective/PeerPushBank.h"
 #include "collective/CohortRouteBroadcast.h"
 #include "kernels/common/NativeCooperativeKernel.h"
 #include "kernels/cuda/gemm/CUDAOriginalDecodeProjection.h"
@@ -64,11 +65,14 @@ namespace llaminar2::deepseek4::cuda
         const float *routed = nullptr;
         PeerPushBinding sum{}; ///< Declared inline sum of write.block, exclusive of both routed forms.
         CohortRouteBroadcast cohort{}; ///< Declared inline rooted publication, exclusive of a precomputed broadcast.
+        PeerPushBankBinding bankSum{}; ///< Packed prefill sum of write.block whose peer half waits in the receive bank, exclusive of all others.
 
         /** @brief Both FP32 sources must still be independent of the in-place trunk. */
         [[nodiscard]] bool validSources() const noexcept
         {
             if (!write.block || write.block == write.trunk) return false;
+            if (bankSum.active())
+                return !routed && !cohort.present() && !sum.endpoints && write.extent.liveRows && bankSum.peer.endpoints && bankSum.peer.abort;
             if (sum.endpoints)
                 return !routed && !cohort.present() && !write.extent.liveRows && write.extent.rows == 1 && sum.abort &&
                     sum.rank >= 0 && sum.rank < sum.layout.participants && std::size_t(write.hidden) <= sum.layout.bank_elements / 2u;

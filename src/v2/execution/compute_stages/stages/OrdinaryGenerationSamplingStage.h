@@ -42,7 +42,7 @@ public:
     /** @brief Immutable sampling law; each draw is keyed by live logical position. */
     struct Stochastic
     {
-        int top_k = 0; ///< Positive compact support, at most the supported sampler capacity.
+        int top_k = 0; ///< Compact support, at most the supported sampler capacity; 0 is the complete vocabulary.
         float top_p = 1.0F; ///< Nucleus mass in (0,1].
         float temperature = 1.0F; ///< Strictly positive, finite logit temperature.
         const uint64_t *seeds = nullptr; ///< One admitted device seed per request; bytes may change on reset.

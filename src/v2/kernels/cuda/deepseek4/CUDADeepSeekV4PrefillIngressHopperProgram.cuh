@@ -190,6 +190,8 @@ struct Ring
     }
 };
 
+#include "CUDADeepSeekV4PrefillIngressHCWriteMix.cuh"
+
 /** @brief Publish the original fixed-tree floating Q tile in the existing CTA ring. */
 template<wave::fp::NativeWeight Format>
 __device__ __forceinline__ void projectFloatingQ(const wave::ResidentProjection &p, const float *input,
@@ -477,17 +479,14 @@ __device__ __forceinline__ void accumulate(const CUtensorMap &codes, const Hoppe
         const std::uint8_t *const ea = activation+std::size_t(r)*(2u*std::size_t(reduction))+reduction;
         const std::uint8_t *const ew = weight.exponents+std::size_t(col/128u+panel)*blocks;
         float *const out = factors+threadIdx.x*kMaxBlocks;
-#pragma unroll 1
-        for (unsigned b = 0; b < blocks; ++b)
-        {
-            float factor = 1.f;
-            if (r < rows)
-            {
-                const unsigned following = b+1u < blocks ? unsigned(ea[b+1u])+ew[b+1u] : 254u;
-                factor = __uint_as_float((unsigned(ea[b])+ew[b]-following+127u)<<23);
-            }
-            out[b] = factor;
-        }
+        // Every byte is requested before the first is used: a tile waits for one round trip, not for one per block.
+        unsigned exponent[kMaxBlocks+1u];
+#pragma unroll
+        for (unsigned b = 0; b < kMaxBlocks; ++b) exponent[b] = b < blocks && r < rows ? unsigned(ea[b])+ew[b] : 254u;
+        exponent[kMaxBlocks] = 254u;
+#pragma unroll
+        for (unsigned b = 0; b < kMaxBlocks; ++b)
+            if (b < blocks) out[b] = r < rows ? __uint_as_float((exponent[b]-exponent[b+1u]+127u)<<23) : 1.f;
     }
 #pragma unroll 1
     for (unsigned i = 0; i < stages; ++i)
@@ -514,11 +513,15 @@ __device__ __forceinline__ void accumulate(const CUtensorMap &codes, const Hoppe
     }
 }
 
-/** @brief The original 512-coordinate RMS + rotary finish of one head from its two parked halves; one warp. */
+/**
+ * @brief The original 512-coordinate RMS + rotary finish of one head from its two parked halves; one warp.
+ * @param frequency Rotation frequency of this lane. It is a power that no row changes, so the tile computes it once.
+ */
 __device__ __forceinline__ void finishHead(const HeadNormRopeArgs &a, const float *lower, const float *upper,
-    unsigned task, bool bf16)
+    unsigned task, bool bf16, float frequency)
 {
     const unsigned lane = threadIdx.x & 31u;
+    const int position = a.positions[task / static_cast<unsigned>(a.heads)]; // requested before the shared reads
     float sums[8]{}, raw[16];
 #pragma unroll
     for (unsigned p = 0; p < 8; ++p)
@@ -542,8 +545,7 @@ __device__ __forceinline__ void finishHead(const HeadNormRopeArgs &a, const floa
     const float ob = __shfl_sync(0xffffffffu, raw[15], from + 1);
     const float x0 = __fmul_rn(lane < 16 ? ea : eb, inv);
     const float x1 = __fmul_rn(lane < 16 ? oa : ob, inv);
-    const float angle = static_cast<float>(a.positions[task / static_cast<unsigned>(a.heads)]) *
-        math::ropeFrequency(a.rope, lane);
+    const float angle = static_cast<float>(position) * frequency;
     const float c = cosf(angle), s = a.inverse ? -sinf(angle) : sinf(angle);
     const float y0 = x0 * c - x1 * s, y1 = __fmaf_rn(x0, s, __fmul_rn(x1, c));
     auto *const vec = a.data + static_cast<std::size_t>(task) * 512u;
@@ -583,6 +585,7 @@ __device__ __forceinline__ void head(const PrefillIngressArgs &a, const HopperIn
         for (unsigned e = 0; e < 64u; ++e) first[((e&2u) ? 8u*256u : 0u)+(e&1u)+8u*(e>>2)] = c(e);
     }
     accumulate(maps.queryCodes,maps.query8[0],bytes,a.query.reduction,rows,row,h*512u+256u,storage,ready,c);
+    const float frequency = math::ropeFrequency(a.queryFinish.rope, lane%32u);
     // Every transfer of the tile has been consumed: the ring carries the second half, 32 rows at a time.
 #pragma unroll 1
     for (unsigned part = 0; part < 2u; ++part)
@@ -598,7 +601,7 @@ __device__ __forceinline__ void head(const PrefillIngressArgs &a, const HopperIn
         for (unsigned r = 32u*part+threadIdx.x/32u; r < 32u*part+32u; r += Threads/32u)
             if (row+r < rows)
                 finishHead(a.queryFinish,lower+r*256u,upper+(r-32u*part)*256u,
-                    (row+r)*static_cast<unsigned>(a.queryFinish.heads)+h,a.fusedSparseQuery);
+                    (row+r)*static_cast<unsigned>(a.queryFinish.heads)+h,a.fusedSparseQuery,frequency);
         __syncthreads();
     }
 }
@@ -641,6 +644,9 @@ __device__ __forceinline__ void indexTile(const PrefillIngressArgs &a, const Hop
         for (unsigned e = 0; e < 64u; ++e) first[((e&2u) ? 8u*256u : 0u)+(e&1u)+8u*(e>>2)] = c(e);
     }
     __syncthreads();
+    // The rotated suffix covers the last two of the four 32-channel planes.
+    const float frequency[2] = {math::ropeFrequency(a.indexFinish.rope, (threadIdx.x%32u)/2u),
+        math::ropeFrequency(a.indexFinish.rope, 16u+(threadIdx.x%32u)/2u)};
 #pragma unroll 1
     for (unsigned t = threadIdx.x/32u; t < 2u*M; t += Threads/32u)
         if (row+t/2u < rows)
@@ -663,7 +669,7 @@ __device__ __forceinline__ void indexTile(const PrefillIngressArgs &a, const Hop
                     for (unsigned i = 0; i < 4u; ++i)
                         slot[h*128u+((l+32u*i)^((h&7u)<<4))] = __nv_cvt_float_to_fp8(x[i]/scale,__NV_SATFINITE,__NV_E4M3);
                     if (!l) reinterpret_cast<float *>(slot+IndexQuerySlot::scaleOffset)[h] = scale;
-                });
+                }, frequency);
         }
 }
 } // namespace query8
@@ -775,6 +781,7 @@ __device__ __forceinline__ void countedIngressPhase(const PrefillIngressArgs &a,
     static_assert(sizeof(cuda_detail::HCPrefillReadScratch) <= kHopperIngressDynamicShared &&
                   sizeof(hc_warp::Scratch) <= kHopperIngressDynamicShared &&
                   sizeof(cuda_detail::HeadNormRopeTileScratch) <= kHopperIngressDynamicShared &&
+                  sizeof(warp_rows::IntervalBank) <= kHopperIngressDynamicShared &&
                   sizeof(cuda_detail::CompressorIntervalScratch) <= kHopperIngressDynamicShared);
 
     __shared__ std::uint64_t ready[4];
@@ -808,8 +815,25 @@ __device__ __forceinline__ void countedIngressPhase(const PrefillIngressArgs &a,
             (prior.output && prior.output != a.mix.input)) cuda_detail::invalidDeviceState();
         if (prior.output)
         {
-            hc_row::writeBF16(prior, rows, true);
-            if (a.priorTape.bank) hc_row::tapeBF16(prior, rows, a.priorTape); // tap layers of a DSpark target only
+            // The FFN block is complete, or it is this participant's partial and the peer's half waits in the receive bank.
+            const auto &sum = a.priorFFN.bankSum;
+            if (sum.active())
+            {
+                if (!threadIdx.x) ::llaminar2::cuda::inline_bank_sum::await(sum.peer);
+                __syncthreads();
+            }
+            const auto &mix = a.mix.projections[0];
+            if (a.mix.count != 1 || mix.columns != int(hc_write_mix::kN) || mix.kind != wave::ResidentProjectionEncoding::F32)
+                cuda_detail::invalidDeviceState();
+            producePlane<16384u>(static_cast<const float *>(mix.floating), maps.mixerWeights, hc_write_mix::kN,
+                ingressPad(hc_write_mix::kN, kIngressMixTileN), 16384u);
+            joinSplit(grid);
+            hc_write_mix::project(prior, sum.receive, maps.mixer, mix.output, rows, storage, ready);
+            if (a.priorTape.bank) // tap layers of a DSpark target only
+            {
+                grid.sync(); // The tape reads words that other threads stored.
+                hc_row::tapeBF16(prior, rows, a.priorTape);
+            }
         }
     }
     else if (prior.output)
@@ -839,7 +863,7 @@ __device__ __forceinline__ void countedIngressPhase(const PrefillIngressArgs &a,
     const auto roundMixer = [&] {
         const auto mixerN=ingressPad(mix.columns,kIngressMixTileN);
         const auto packMixer = [&]<unsigned Reduction> {
-            if (!packPrior && !(PackedQuery && prior.output))
+            if (!packPrior)
                 producePlane<Reduction>(a.mix.input,maps.activation,rows,live,a.mix.reduction);
             // Unlike the stored BF16 projection weights below, this HC B
             // operand originates in FP32 and is rounded once for this member.
@@ -849,11 +873,17 @@ __device__ __forceinline__ void countedIngressPhase(const PrefillIngressArgs &a,
         if (a.mix.reduction == 16384u) packMixer.template operator()<16384u>();
         else packMixer.template operator()<0u>();
         joinSplit(grid);
-        Ring<kIngressMixTileN>::project(PackedQuery && prior.output ? maps.trunk : maps.a[0],maps.mixer,nullptr,
+        Ring<kIngressMixTileN>::project(maps.a[0],maps.mixer,nullptr,
             mix.output,rows,mix.columns,a.mix.reduction,ring,ready);
     };
     auto *compact = reinterpret_cast<cuda_detail::CompressorIntervalScratch *>(alignedStorage);
     const auto commit = [&] {
+        if constexpr (PackedQuery)
+        {
+            commitPrefillCompactRows<512>(a.compressedAttention, rows, grid, alignedStorage);
+            commitPrefillCompactRows<128>(a.compressedIndexer, rows, grid, alignedStorage);
+            return;
+        }
         commitPrefillCompactState<true>(a.compressedAttention, rows, grid, compact);
         commitPrefillCompactState<true>(a.compressedIndexer, rows, grid, compact);
     };
@@ -864,8 +894,10 @@ __device__ __forceinline__ void countedIngressPhase(const PrefillIngressArgs &a,
         commit();
         return;
     }
-    roundMixer();
+    if (!(PackedQuery && prior.output)) roundMixer(); // Otherwise the joint pass above has mixed.
     grid.sync();
+    if constexpr (PackedQuery) // The joins above end the last read of the receive bank.
+        if (a.priorFFN.bankSum.active() && !blockIdx.x && !threadIdx.x) ::llaminar2::cuda::inline_bank_sum::retire(a.priorFFN.bankSum.peer);
 
     // the CTA-owned read publishes the normalized wave's BF16 operand with its FP32 output.
     const auto fusedRead = [&] {
@@ -929,7 +961,11 @@ __device__ __forceinline__ void countedIngressPhase(const PrefillIngressArgs &a,
     grid.sync();
 
     auto &head=*reinterpret_cast<cuda_detail::HeadNormRopeTileScratch *>(alignedStorage);
-    finishIngressBottleneckAndRaw(a,rows,head);
+    if constexpr (PackedQuery)
+    {
+        if (!finishBottleneckAndRawRows(a.bottleneck, a.rawFinish, rows)) finishIngressBottleneckAndRaw(a,rows,head);
+    }
+    else finishIngressBottleneckAndRaw(a,rows,head);
     grid.sync();
     if constexpr (PackedQuery)
     {
@@ -947,14 +983,15 @@ __device__ __forceinline__ void countedIngressPhase(const PrefillIngressArgs &a,
         {
             const unsigned heads = static_cast<unsigned>(a.queryFinish.heads);
 #pragma unroll 1
-            for (unsigned task = blockIdx.x; task < live / M * heads; task += gridDim.x)
+            for (unsigned task = prefillTailFirst(rows, a.tailTile) / M * heads + blockIdx.x; task < live / M * heads; task += gridDim.x)
                 query8::head(a, maps, rows, task / heads * M, task % heads, alignedStorage, ready);
         }
         if constexpr (Region != IngressRegion::JoinedUnindexed) if (a.query.count == 2u)
         {
             const unsigned panels = a.query.projections[1].columns / 256u;
             if (a.indexFinish.heads != 64 || a.indexerArithmetic != IndexerArithmetic::HopperDirectQuery ||
-                a.indexFinish.headDim != 128 || a.query.projections[1].output != a.indexFinish.data ||
+                a.indexFinish.headDim != 128 || a.indexFinish.rope.ropeDim != 64 ||
+                a.query.projections[1].output != a.indexFinish.data ||
                 a.query.projections[1].columns != static_cast<unsigned>(a.indexFinish.heads) * 128u ||
                 a.query.projections[1].columns % 256u) cuda_detail::invalidDeviceState();
             // TMA supports arbitrary row origins; grouping begins at the first competitive row,
@@ -967,7 +1004,7 @@ __device__ __forceinline__ void countedIngressPhase(const PrefillIngressArgs &a,
                 {
                     const unsigned start = a.queryFinish.positions[0];
                     return a.stripeDegree ? ShortlistStripe::make(a.stripeDegree, a.stripeRank,
-                        a.rows.physicalRows(), start, rows) : ShortlistStripe::localQueries(start, rows);
+                        a.rows.physicalRows(), start, rows) : ShortlistStripe::localQueries(start, rows, prefillTailFirst(rows, a.tailTile));
                 }
                 else return ShortlistStripe{0, 0, 0, 0, 0, rows};
             }();
@@ -1018,12 +1055,5 @@ __device__ __forceinline__ void countedIngressPhase(const PrefillIngressArgs &a,
     commit();
 }
 
-template<IngressMember Member, class Operands = HopperIngressMaps, bool PackedQuery = false>
-__global__ __launch_bounds__(Threads,Member == IngressMember::HopperBF16 ? 2 : 1) void countedAttentionIngressHopperKernel(
-    const __grid_constant__ PrefillIngressArgs a, unsigned resident, const __grid_constant__ Operands operands)
-{
-    extern __shared__ __align__(1024) unsigned char storage[];
-    countedIngressPhase<Member, Operands, PackedQuery>(a, resident, operands, storage);
-}
 } // namespace
 } // namespace llaminar2::deepseek4::cuda::ingress

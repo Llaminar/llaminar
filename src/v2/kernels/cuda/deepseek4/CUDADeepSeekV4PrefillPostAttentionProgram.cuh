@@ -11,6 +11,7 @@
 
 
 #include "CUDADeepSeekV4PrefillPostAttentionPrefix.cuh"
+#include "collective/PeerPushBank.h"
 #include "CUDADeepSeekV4GridVisits.cuh"
 #include "CUDADeepSeekV4GroupedPostExperts.cuh"
 #include "CUDADeepSeekV4FloatingPrefillExperts.cuh"
@@ -200,6 +201,8 @@ namespace llaminar2::deepseek4::cuda::post_attention
         std::uint16_t *activation, *middle;
         std::uint8_t *grouped8 = nullptr; ///< E4M3 GateUp rows, upper half of the activation bank.
         float *scaleUp = nullptr;         ///< one scale per grouped GateUp row, just below grouped8.
+        PeerPushBankBinding attentionSum{}; ///< Active: the attention block is this participant's partial result, the peer's waits in its bank.
+        PeerPushBankBinding ffnSum{}; ///< Active: the packed FFN result also goes to the peer.
         CUtensorMap mapUp{}, mapDown{};   ///< [64 rows][64 bytes] SW64 boxes over grouped8 and the in-place middle codes.
     };
 
@@ -375,7 +378,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
         CountedRoutedArithmetic arithmetic, std::optional<shared_fp8::Wave> fp8);
 
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
-    [[nodiscard]] const void *groupedBF16SharedFP8PostEntry();
+    [[nodiscard]] const void *groupedBF16SharedFP8PostEntry(PrefillHCTrunk trunk);
 #endif
 
     /** @brief Import the selector and one native cooperative compute definition into the exact parent stream. */

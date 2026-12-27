@@ -278,6 +278,7 @@ struct IndexerTopKArgs
     std::int32_t *selected = nullptr;        ///< Compact send and local suffix for striped CSA.
     unsigned stripeDegree = 0, stripeRank = 0; ///< Joined peer exchange only; local selection owns every row.
     const CPUPagedRows *pages = nullptr;     ///< CPU serving: the keys of one request in its pages, instead of pool.
+    unsigned tailTile = 0;                   ///< Select only for the chunk's last rows from a multiple of this; 0 = every row.
 };
 
 /** @brief Threads per GPU indexer-score CTA; each thread scores one pool block per sweep. */
@@ -451,6 +452,7 @@ struct SparseAttentionArgs
     unsigned stripeDegree = 0;
     const std::int32_t *rankMajor = nullptr;
     const CPUPagedRows *pages = nullptr;     ///< CPU serving: the compressed kv of one request in its pages, instead of pool.
+    unsigned tailTile = 0;                   ///< Joined prefill: attend only for the last rows from a multiple of this; 0 = every row.
 };
 
 /**

@@ -13,6 +13,8 @@
 
 #include "loaders/MmapRegion.h"
 #include "loaders/MmapReclaimLifecycle.h"
+#include "../../mocks/MockBackend.h"
+#include "tensors/TensorClasses.h"
 
 #include <atomic>
 #include <chrono>
@@ -23,6 +25,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include <cstdlib>
 #include <fcntl.h>
@@ -343,6 +346,48 @@ namespace llaminar2::test
         EXPECT_EQ(source->available_bytes, region->size() - 37);
         EXPECT_FALSE(MmapRegion::resolveFileSource(&source, sizeof(source)).has_value())
             << "Heap addresses must never be mistaken for model-file ranges";
+    }
+
+    /**
+     * CUDA pins writable pages only. Asking it to pin weights in the read-only model mapping fails, and the driver logs a kernel message for
+     * each attempt. The request must therefore never reach the backend; ordinary heap weights are still pinned and released once.
+     */
+    TEST(Test__MmapRegion, CUDAPinsHeapWeightsButNeverTheModelFile)
+    {
+        class PinCounter final : public MockBackend
+        {
+        public:
+            PinCounter() : MockBackend(DeviceType::CUDA) {}
+            bool pinHostMemory(void *, std::size_t, int) override { return ++pins; }
+            bool unpinHostMemory(void *, int) override { return ++unpins; }
+            int pins = 0, unpins = 0;
+        } backend;
+        // The step of an upload that asks for pinned pages, without the device stream that a whole upload needs.
+        struct Weight final : Q8_0Tensor
+        {
+            using Q8_0Tensor::Q8_0Tensor;
+            bool pin(IBackend &to)
+            {
+                setBackendForTesting(&to);
+                gpu_device_ = DeviceId::cuda(0);
+                return ensureHostPinned();
+            }
+        };
+        const std::vector<std::size_t> shape{2, 32};
+        constexpr std::size_t bytes = 2 * sizeof(Q8_0Block);
+        TemporaryMmapFile file;
+        auto region = MmapRegion::create(file.path().string(), -1, false, MmapRegion::PrefaultPolicy::DemandPaged);
+        ASSERT_NE(region, nullptr);
+        ASSERT_GE(region->size(), bytes);
+        {
+            Weight mapped(shape, region->data(), bytes, std::make_shared<int>(0));
+            EXPECT_FALSE(mapped.pin(backend));
+            EXPECT_EQ(backend.pins, 0);
+            Weight heap(shape, std::vector<std::uint8_t>(bytes));
+            EXPECT_TRUE(heap.pin(backend));
+            EXPECT_EQ(backend.pins, 1);
+        }
+        EXPECT_EQ(backend.unpins, 1);
     }
 
     TEST(Test__MmapRegion, RequestedNumaBindFailureFailsFastByDefault)

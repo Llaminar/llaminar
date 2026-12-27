@@ -42,6 +42,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <numeric>
@@ -49,6 +50,7 @@
 #include <limits>
 #include <optional>
 #include <random>
+#include <stdexcept>
 #include <tuple>
 #include <vector>
 
@@ -59,11 +61,17 @@
 #include "kernels/deepseek4/DeepSeekV4SharedFP8WeightEncoding.h"
 
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT) && CUDART_VERSION >= 13000
+#include "backends/cuda/CUDAHardwareMetadata.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillPostAttention.h"
+#include "DeepSeekV4StandaloneIngressReplay.h"
+#include "DeepSeekV4StandaloneFusedWoReplay.h"
 #include "backends/BackendManager.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4CountedPreAttention.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4FusedWo.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillGridControl.h"
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4DraftExit.h"
+#include "kernels/cuda/deepseek4/CUDANextNSplitProposal.h"
+#include "kernels/cuda/deepseek4/CUDANextNStepEntry.h"
 #include "loaders/DeepSeekV4ProjectionFP8Source.h"
 #include "collective/LocalTPContext.h"
 #include "collective/RankOrderedPeerPushOptIn.h"
@@ -113,6 +121,32 @@ template <typename T> struct DeviceBuffer
     DeviceBuffer &operator=(const DeviceBuffer &) = delete;
 };
 
+/**
+ * @brief Mean time of a launch in microseconds, with a warm and with a cold L2.
+ *
+ * Repeating one launch keeps the weights in the L2 that all rows share. In a model, the other layers have replaced them. For the cold time, a fill that is larger
+ * than the L2 goes before every launch, and the time of the fills alone is subtracted.
+ */
+template <class Launch>
+std::array<double, 2> warmAndColdMicroseconds(cudaStream_t stream, const Launch &launch)
+{
+    constexpr int repeats = 200;
+    DeviceBuffer<std::uint8_t> flush(std::size_t{128} << 20);
+    const auto mean = [&](bool fill, bool run) {
+        if (cudaStreamSynchronize(stream) != cudaSuccess) throw std::runtime_error("the stream failed before the timing");
+        const auto begin = std::chrono::steady_clock::now();
+        for (int i = 0; i < repeats; ++i)
+        {
+            if (fill && cudaMemsetAsync(flush.data, i & 255, flush.count, stream) != cudaSuccess) throw std::runtime_error("the L2 flush failed");
+            if (run && !launch()) throw std::runtime_error("a timed launch failed");
+        }
+        if (cudaStreamSynchronize(stream) != cudaSuccess) throw std::runtime_error("a timed launch failed on the device");
+        return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - begin).count() / repeats;
+    };
+    const double warm = mean(false, true), both = mean(true, true), fills = mean(true, false);
+    return {warm, both - fills};
+}
+
 class DeepSeekV4CUDAKernels : public ::testing::Test
 {
 protected:
@@ -142,7 +176,7 @@ protected:
         std::barrier<> &ready;
     };
     const PeerReplay *peer_ = nullptr;
-    enum class GroupedReplay { Mixer, JoinedHCA, JoinedWindow, JoinedCSA, JoinedDecoded, TerminalWindow, TerminalHCA,
+    enum class GroupedReplay { Mixer, JoinedHCA, JoinedWindow, TransposedWindow, JoinedCSA, JoinedDecoded, TerminalWindow, TerminalHCA,
         InteriorHCA, InteriorCSA, ExactWindow, ExactHCA, ExactCSA, GeneralWindow, GeneralHCA, GeneralCSA,
         VariableWindow, VariableHCA, VariableCSA, MappedVerifier };
     static constexpr bool usesVariableHeads(GroupedReplay scenario) noexcept
@@ -170,7 +204,8 @@ protected:
     void replayCountedPreSum(GroupedReplay scenario, WoReplay woMode, DeviceBuffer<float> &postTrunk,
         const llaminar2::deepseek4::cuda::PackedPrefillPostAttentionProgram &post,
         const llaminar2::deepseek4::cuda::PackedPrefillPostAttentionProgram &oraclePost, DeviceBuffer<int> &visits,
-        llaminar2::DeviceRowRange rows, DeviceBuffer<int> &live, int ordinal, std::uint64_t generation, bool priorTape = false);
+        llaminar2::DeviceRowRange rows, DeviceBuffer<int> &live, int ordinal, std::uint64_t generation, bool priorTape = false,
+        const llaminar2::deepseek4::cuda::PackedPrefillPostAttentionProgram *keptPost = nullptr, DeviceBuffer<int> *keptRow = nullptr);
 #endif
 #if CUDART_VERSION >= 13000
     /** @brief Same 1M history, compact carries and reference graphs for both fixed-row grids. */
@@ -179,7 +214,7 @@ protected:
 #endif
     enum class HeadReplay { Original, MappedRoot, MappedReceiver, Direct, InlineSum };
     void replayHeadIngress(HeadReplay transport, int width = 256);
-    enum class PackedPostReplay { Arithmetic, JoinedGrid, PortablePreSum, PublishedVerifier };
+    enum class PackedPostReplay { Arithmetic, PortablePreSum, PublishedVerifier };
 
     /** @brief Replay arithmetic or observe the joined native graph's submitted work. */
     void replayPackedPrefillPost(int capacity, bool replayChunkExtents, int routerExperts = 0,
@@ -203,6 +238,7 @@ protected:
         int devices = 0;
         if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
             GTEST_FAIL() << "CUDA integration suite requires a CUDA device";
+        llaminar2::initializeCUDAHardwareMetadata(); // Done by the backend in the product. Projections choose their grid from it.
         ASSERT_EQ(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), cudaSuccess);
         cpu_ = createCPUDeepSeekV4Kernels();
         gpu_ = createCUDADeepSeekV4Kernels();
@@ -977,6 +1013,7 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeCompressorCommitReplay)
     }
 }
 
+#include "DeepSeekV4SeparateDecodeOutput.inc"
 #include "DeepSeekV4DecodeOutputReplay.inc"
 #include "DeepSeekV4DecodeIngressReplay.inc"
 #include "DeepSeekV4ScriptedPeer.inc"
@@ -1011,6 +1048,11 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeCompressorCommitReplay)
 #include "DeepSeekV4DSparkHCTapeReplay.inc"
 #include "DeepSeekV4DSparkGreedyMarkovReplay.inc"
 #include "DeepSeekV4DraftLatencyReplay.inc"
+#include "DeepSeekV4HCWriteMixReplay.inc"
+#include "DeepSeekV4HashRouterReplay.inc"
+#include "DeepSeekV4PreHCWriteMixReplay.inc"
+#include "DeepSeekV4PrefillRowFinishReplay.inc"
+#include "DeepSeekV4SelectorKeyImageReplay.inc"
 #include "DeepSeekV4PackedDecodePostAttentionReplay.inc"
 #include "DeepSeekV4HopperPostReplay.inc"
 

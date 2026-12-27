@@ -286,7 +286,7 @@ DrafterCPUWeightMemory quoteDrafterCPUWeightMemory(const DeepSeekV4DrafterManife
 }
 
 DrafterCUDAWeightMemory quoteDrafterCUDAWeightMemory(const DeepSeekV4DrafterManifest &m, ModelLoader &loader,
-                                                  ModelContextId id, DeviceId device)
+                                                  ModelContextId id, DeviceId device, bool expertsInHalves)
 {
     if (!device.is_valid() || !device.is_cuda())
         throw std::invalid_argument("DeepSeek-V4 drafter CUDA quote requires a CUDA participant");
@@ -314,6 +314,7 @@ DrafterCUDAWeightMemory quoteDrafterCUDAWeightMemory(const DeepSeekV4DrafterMani
         const bool expert = isRoutedExpertRole(req.role);
         if (dims.empty() || dims.size() > 3 || expert != (dims.size() == 3) || dims[0] % shape.native_group_elements)
             throw std::invalid_argument("DeepSeek-V4 drafter CUDA source has foreign whole-tensor geometry");
+        if (expert && expertsInHalves) continue;
         const auto columns = dims[0];
         // All logical matrices of one manifested expert parent are adjacent
         // and share K, format, and full-N stride. The loader coalesces them
@@ -374,9 +375,9 @@ DrafterPairedWeightRequirements DrafterPairedWeightRequirements::declare(ModelLo
         const auto quote = quoteDrafterCPUWeightMemory(*manifest, draft, id, device);
         return {*manifest, draft, std::move(weights), quote.retainedBytes, quote.stagingPeakBytes, 0};
     }
-    const auto quote = quoteDrafterCUDAWeightMemory(*manifest, draft, id, device);
+    const auto quote = quoteDrafterCUDAWeightMemory(*manifest, draft, id, device, half.has_value());
     if (!half) return {*manifest, draft, std::move(weights), quote.retainedBytes, quote.hostStagingPeakBytes, quote.packedStaging.staging_bytes};
-    const auto halves = quoteDrafterHalves(manifest->stages(), device); // Loaded before the packed matrices, whose staging is not allocated yet.
+    const auto halves = quoteDrafterHalves(manifest->stages(), manifest->block().experts, device); // Loaded before the packed matrices, whose staging is not allocated yet.
     return {*manifest, draft, std::move(weights), quote.retainedBytes + halves.retainedBytes, std::max(quote.hostStagingPeakBytes, halves.hostStagingBytes),
         std::max(quote.packedStaging.staging_bytes, halves.staging.staging_bytes), half};
 }

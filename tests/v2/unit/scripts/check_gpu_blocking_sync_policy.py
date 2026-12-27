@@ -373,6 +373,9 @@ ALLOWANCES: tuple[Allowance, ...] = (
         # model, command, activation, prefill or request-dispatch wait budget.
         ("src/v2/execution/local_execution/orchestrators/PipelineDeviceGeneration.cpp", "PipelineDeviceGeneration::finishForwardOnly", "backend_event", 1),
         ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestratorDiagnostics.cpp", "DeviceGraphOrchestrator::copyDeviceSpeculativeOutcomesToHostForDiagnostics", "worker_stream", 1),
+        # Opt-in hash probe of the model's auxiliary state (hash_model_auxiliary_state, set by tests only). It reads a finished
+        # request: the queued copies have to be complete before they are hashed. No serving path asks for it.
+        ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestratorPrefixCache.cpp", "DeviceGraphOrchestrator::prefixStateProbe", "worker_stream", 1),
         ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestratorSampling.cpp", "DeviceGraphOrchestrator::finishDeviceResidentGenerationImpl", "backend_event", 1),
         # Rank's private final aggregation re-observes the query-only reader's
         # exact published terminal event after ALL participant result bridges.
@@ -457,6 +460,8 @@ ALLOWANCES: tuple[Allowance, ...] = (
         ("src/v2/collective/backends/ROCmPeerPushResources.cpp", "ROCmPeerPushResources::publish", "raw_stream", 1),
         ("src/v2/collective/backends/ROCmPeerPushResources.cpp", "ROCmPeerPushResources::~ROCmPeerPushResources", "raw_stream", 1),
         ("src/v2/collective/backends/CUDAPeerPushResources.cpp", "CUDAPeerPushResources::publish", "raw_stream", 1),
+        # A participant tells its peer the address of its receive bank once, while the graph is bound and never during a capture.
+        ("src/v2/collective/backends/CUDAPeerPushResources.cpp", "CUDAPeerPushResources::acceptBank", "raw_stream", 1),
         ("src/v2/collective/backends/CUDAPeerPushResources.cpp", "CUDAPeerPushResources::~CUDAPeerPushResources", "raw_stream", 1),
         # Untimed planning observations retain their terminal host destinations,
         # including on failure from any one of the evidence plane copies.

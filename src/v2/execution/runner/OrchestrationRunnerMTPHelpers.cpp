@@ -2666,7 +2666,10 @@ namespace llaminar2
             .initial_target_counts = DeviceGenerationInitialTargetCounts(std::vector<int>{base}),
         };
         if (!admission.valid())
-            return fail("sampling law is not implemented by the captured ordinary sampler (bounded top-k and presence/frequency penalties are supported; DRY is not)");
+            return fail("sampling law is not implemented by the captured ordinary sampler (top-k up to 256 or none, top-p and penalties are supported; DRY is not)");
+        if (const auto *sampler = getBackendFor(runner_->primaryDeviceId()); !active_sampling_params_.is_greedy() && !active_sampling_params_.top_k &&
+            (!sampler || !sampler->supportsFullVocabularySampling()))
+            return fail("this backend samples with top-k 1 to 256 only; set top_k");
         if (!runner_->beginDeviceResidentGeneration(admission) ||
             !device_generation_admission_.admitController(budget))
             return fail("could not admit the complete response budget");

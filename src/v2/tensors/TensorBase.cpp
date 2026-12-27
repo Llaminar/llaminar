@@ -27,6 +27,7 @@
 #include "../backends/DeviceId.h"
 #include "../execution/local_execution/graph/GraphCaptureGuard.h"
 #include "../transfer/TransferEngine.h"
+#include "../loaders/MmapRegion.h"
 #include <stdexcept>
 #include <cmath>
 #include <algorithm>
@@ -770,6 +771,10 @@ namespace llaminar2
         }
 
         if (!gpu_device_.has_value() || !gpu_device_->is_gpu())
+            return false;
+        // A model file is mapped read-only, and cudaHostRegister pins writable pages only. The call would fail inside the driver, which
+        // logs a kernel message each time. These weights are uploaded from pageable memory.
+        if (gpu_device_->is_cuda() && MmapRegion::resolveFileSource(host_ptr, bytes))
             return false;
         IBackend *const backend = resolveBackend(*gpu_device_);
         const bool success = backend && backend->pinHostMemory(

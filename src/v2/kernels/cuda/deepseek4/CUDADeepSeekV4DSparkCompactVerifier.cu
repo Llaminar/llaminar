@@ -7,6 +7,7 @@
  * admitted support capacity, but only live slots feed the ordered residual CDF.
  */
 #include "backends/ExplicitGPUStream.h"
+#include "execution/mtp/MTPVerifierOutcomeGraph.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkCompactVerifier.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkStatePublication.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkVerifierRandom.h"
@@ -173,9 +174,19 @@ void launchDecision(const DSparkCUDAGenerationDecisionArgs &a, Rows rows, Bounda
 }
 /** @brief Publish the response only after observing the joined cache frontier. */
 __global__ void finalizeResponse(const DSparkGenerationDecision *decision, const std::int32_t *targetTokens,
-    const std::int32_t *committedFrontier, DSparkResponsePublication output)
+    const std::int32_t *committedFrontier, DSparkResponsePublication output, DSparkPenaltyHistory history)
 {
-    (void)finalizeDSparkResponse(*decision, targetTokens, *committedFrontier, output);
+    using namespace sampling_math;
+    const int before = output.control[kDeviceGenerationControlResponseTokenCount];
+    if (!finalizeDSparkResponse(*decision, targetTokens, *committedFrontier, output) || !history.counts || !history.policy || !history.policy->enabled) return;
+    for (int i = before, end = output.control[kDeviceGenerationControlResponseTokenCount]; i < end; ++i)
+    {
+        auto &count = history.counts[output.response[i]];
+        if (!TokenPenaltyHistory::canIncrement(count)) __trap();
+        ++count;
+    }
+    // A carried correction is the next anchor and has just been counted.
+    history.policy->first_token_already_in_history = output.control[kDeviceGenerationControlNextLeadingCommittedOutputCount];
 }
 /** @brief Report CUDA submission failure on the original timeline. */
 void verifyLaunch(const char *role)
@@ -335,13 +346,13 @@ void runCUDADeepSeekV4DSparkSelectDepth(const DSparkCUDAVerificationDepthArgs &a
 }
 
 void runCUDADeepSeekV4DSparkFinalizeResponse(const DSparkGenerationDecision *decision, const std::int32_t *targetTokens,
-    const std::int32_t *committedFrontier, DSparkResponsePublication output, void *exactStream)
+    const std::int32_t *committedFrontier, DSparkResponsePublication output, void *exactStream, DSparkPenaltyHistory history)
 {
     const auto stream = reinterpret_cast<cudaStream_t>(ExplicitGPUStream(exactStream).get());
     if (!decision || !targetTokens || !committedFrontier || !output.control || !output.response || !output.anchor ||
         output.responseCapacity <= 0 || output.vocab <= 0)
         throw std::invalid_argument("DeepSeek-V4 DSpark response needs a receipt, joined frontier and admitted response storage");
-    finalizeResponse<<<1, 1, 0, stream>>>(decision, targetTokens, committedFrontier, output);
+    finalizeResponse<<<1, 1, 0, stream>>>(decision, targetTokens, committedFrontier, output, history);
     if (const auto status = cudaGetLastError(); status != cudaSuccess)
         throw std::runtime_error(std::string("DeepSeek-V4 DSpark response launch failed: ") + cudaGetErrorString(status));
 }

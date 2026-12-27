@@ -23,7 +23,7 @@ endfunction()
 
 # @brief Resolve an explicit ISA and reject incompatible target/ISA pairs.
 # @param processor Target processor, independent of the machine running CMake.
-# @param requested Case-insensitive ISA name (AVX512, AVX2, NEON, NEON_DOTPROD or NEON_I8MM).
+# @param requested Case-insensitive ISA name (AVX512, AMX, AVX2, NEON, NEON_DOTPROD or NEON_I8MM).
 # @param flags_output Caller variable receiving space-separated compiler flags.
 # @param definitions_output Caller variable receiving compiled-ISA definitions.
 function(llaminar_cpu_instruction_set processor requested flags_output definitions_output)
@@ -65,21 +65,30 @@ function(llaminar_cpu_instruction_set processor requested flags_output definitio
         # baseline NEON and DotProd envelopes keep their declared -march
         # tokens unchanged so no binary silently requires FEAT_FHM.
         set(definitions LLAMINAR_COMPILED_WITH_AVX2=0 LLAMINAR_COMPILED_WITH_AVX512=0
+            LLAMINAR_COMPILED_WITH_AMX=0
             LLAMINAR_COMPILED_WITH_NEON=1 LLAMINAR_COMPILED_WITH_NEON_DOTPROD=${dotprod}
             LLAMINAR_COMPILED_WITH_NEON_I8MM=${i8mm}
             LLAMINAR_COMPILED_WITH_FP16FML=${llaminar_fp16fml})
     else()
         set(flags "-msse4.1 -mavx -mavx2 -mfma -mf16c -mbmi -mbmi2 -mpopcnt")
-        if(isa STREQUAL "AVX512")
+        if(isa STREQUAL "AVX512" OR isa STREQUAL "AMX")
             string(APPEND flags " -mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx512vnni")
             set(avx512 1)
+            if(isa STREQUAL "AMX")
+                string(APPEND flags " -mamx-tile -mamx-int8 -mamx-bf16")
+                set(amx 1)
+            else()
+                set(amx 0)
+            endif()
         elseif(isa STREQUAL "AVX2")
             set(avx512 0)
+            set(amx 0)
         else()
-            message(FATAL_ERROR "CPU ISA '${requested}' is incompatible with x86-64 target '${processor}'; use AVX512 or AVX2")
+            message(FATAL_ERROR "CPU ISA '${requested}' is incompatible with x86-64 target '${processor}'; use AVX512, AMX or AVX2")
         endif()
         set(definitions LLAMINAR_COMPILED_WITH_AVX2=1
-            LLAMINAR_COMPILED_WITH_AVX512=${avx512} LLAMINAR_COMPILED_WITH_NEON=0
+            LLAMINAR_COMPILED_WITH_AVX512=${avx512} LLAMINAR_COMPILED_WITH_AMX=${amx}
+            LLAMINAR_COMPILED_WITH_NEON=0
             LLAMINAR_COMPILED_WITH_NEON_DOTPROD=0 LLAMINAR_COMPILED_WITH_NEON_I8MM=0
             LLAMINAR_COMPILED_WITH_FP16FML=0)
     endif()
@@ -121,8 +130,8 @@ macro(llaminar_configure_cpu_instruction_set)
     endif()
     llaminar_default_cpu_isa("${LLAMINAR_CPU_TARGET_PROCESSOR}" LLAMINAR_CPU_DEFAULT_ISA)
     set(LLAMINAR_CPU_ISA "${LLAMINAR_CPU_DEFAULT_ISA}" CACHE STRING
-        "CPU code-generation envelope: AVX512/AVX2 on x86-64, NEON/NEON_DOTPROD/NEON_I8MM on AArch64")
-    set_property(CACHE LLAMINAR_CPU_ISA PROPERTY STRINGS AVX512 AVX2 NEON NEON_DOTPROD NEON_I8MM)
+        "CPU code-generation envelope: AVX512/AMX/AVX2 on x86-64, NEON/NEON_DOTPROD/NEON_I8MM on AArch64")
+    set_property(CACHE LLAMINAR_CPU_ISA PROPERTY STRINGS AVX512 AMX AVX2 NEON NEON_DOTPROD NEON_I8MM)
     string(TOUPPER "${LLAMINAR_CPU_ISA}" LLAMINAR_CPU_ISA_UPPER)
     llaminar_cpu_instruction_set("${LLAMINAR_CPU_TARGET_PROCESSOR}" "${LLAMINAR_CPU_ISA}"
         LLAMINAR_CPU_COMPILE_FLAGS LLAMINAR_CPU_COMPILE_DEFINITIONS)
@@ -153,6 +162,29 @@ int main()
         unset(CMAKE_REQUIRED_FLAGS)
         if(NOT llaminar_fp16fml_compiles)
             message(FATAL_ERROR "CPU ISA 'NEON_I8MM' requires the FP16FML extension (+fp16fml); the toolchain cannot assemble the declared envelope")
+        endif()
+    elseif(LLAMINAR_CPU_ISA_UPPER STREQUAL "AMX")
+        include(CheckCXXSourceCompiles)
+        set(CMAKE_REQUIRED_QUIET ON)
+        set(CMAKE_REQUIRED_FLAGS "${LLAMINAR_CPU_COMPILE_FLAGS}")
+        check_cxx_source_compiles([=[
+#include <immintrin.h>
+#if !defined(__AMX_TILE__) || !defined(__AMX_INT8__) || !defined(__AMX_BF16__)
+#error "the declared AMX envelope does not define __AMX_TILE__, __AMX_INT8__, and __AMX_BF16__"
+#endif
+int main()
+{
+    _tile_zero(0);
+    _tile_dpbssd(0, 1, 2);
+    _tile_dpbf16ps(0, 1, 2);
+    _tile_release();
+    return 0;
+}
+]=]
+            llaminar_amx_compiles)
+        unset(CMAKE_REQUIRED_FLAGS)
+        if(NOT llaminar_amx_compiles)
+            message(FATAL_ERROR "CPU ISA 'AMX' requires AMX-TILE, AMX-INT8 and AMX-BF16 (-mamx-tile -mamx-int8 -mamx-bf16); the toolchain cannot assemble the declared envelope")
         endif()
     endif()
     add_compile_definitions(${LLAMINAR_CPU_COMPILE_DEFINITIONS})

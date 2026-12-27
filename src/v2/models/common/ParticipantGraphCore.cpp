@@ -520,6 +520,8 @@ namespace llaminar2
     {
         if (!config_.lm_head_column_parallel || logits_local == nullptr)
             return false;
+        if (config_.verifier_head_column_parallel)
+            return true;
         if (useMirroredMTPHeadWeights())
             return false;
         return !useDecodeReplicatedDenseWeights();
@@ -655,6 +657,13 @@ namespace llaminar2
         return device.is_cuda() && rows > 1 && complete_rows && width > 0 && width % 32 == 0 && !config_.usesResidualTrunk() &&
                activation && activation->native_type() == TensorType::FP32 && next_weights &&
                native_quantised_formats::forQuantType(tensorTypeName(next_weights->native_type())) != nullptr;
+    }
+
+    void ParticipantGraphCore::narrowPrefillCollectiveRows(const std::int32_t *count)
+    {
+        if (!count || !prefill_collective_rows_)
+            throw std::logic_error("Narrowed prefill rows require a materialized chunk and a device count");
+        prefill_collective_rows_ = DeviceRowRange::deviceCounted(prefill_collective_rows_->capacity(), count);
     }
 
     ParticipantGraphCore::MirroredMTPHeadScope::MirroredMTPHeadScope(

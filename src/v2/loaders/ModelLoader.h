@@ -53,6 +53,7 @@ namespace llaminar2
     class TensorBase;
     class IMPIContext;
     class Qwen4ExpSidecarManifest;
+    struct ImmutableRowTableSource;
     namespace deepseek4 { class DeepSeekV4DrafterManifest; }
     class NemoChonkSidecarManifest;
 
@@ -391,6 +392,9 @@ namespace llaminar2
 
         /** @return Ordered complete main shard set followed by the explicitly selected predictor shards. */
         std::vector<std::string> artifactPaths() const;
+
+        /** @return Canonical immutable-row-table file/offset/geometry descriptor for per_layer_token_embd.weight. */
+        ImmutableRowTableSource immutableRowTableSource() const;
 
         /** @return Original Flash Next predictor directory paired with predictorManifest(), or nullptr. */
         const GGUFModel *ggufPredictorDirectory() const noexcept override;

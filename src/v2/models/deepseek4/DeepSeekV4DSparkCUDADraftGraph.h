@@ -46,10 +46,12 @@ public:
      * @param target Exact original target weight freeze, used by embedding and LM head.
      * @param arena Original materialized activation roots, including controller anchor and committed ring.
      * @param cache Original target cache supplying the device frontier for the proposal block.
+     * @param proposals Proposals that can be verified, at most the draft block. The layers compute the whole block, because its rows attend to each other;
+     *        the vocabulary head and the Markov recurrence stop there.
      * @param split Required when @p owner has halves: every layer then is one DSparkCUDADraftLayer. Unused otherwise.
      * @return A graph whose sole terminal is proposal publication.
      */
     [[nodiscard]] static ComputeGraph buildGreedy(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
-        const FrozenModelWeightSet &target, BufferArena &arena, const IKVCache &cache, DraftTensorParallel split = {});
+        const FrozenModelWeightSet &target, BufferArena &arena, const IKVCache &cache, int proposals, DraftTensorParallel split = {});
 };
 } // namespace llaminar2::deepseek4

@@ -1,0 +1,402 @@
+# @file pr-amx.yml
+# @brief Compile and stage the AMX PR test-runner on GitHub-hosted ubuntu-24.04 VMs,
+#        then execute pre-built AMX Unit + host tests on an ephemeral on-demand 2-vCPU
+#        Azure AMX Spot VM (zero compilation on the Spot VM; guaranteed teardown).
+name: PR — AMX
+
+on:
+  pull_request:
+    branches: [master]
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths-ignore:
+      - README.md
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+jobs:
+  toolchain:
+    if: >-
+      (github.event_name == 'workflow_dispatch') ||
+      (github.event_name == 'pull_request' && github.base_ref == 'master' &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       !github.event.pull_request.draft)
+    name: Prepare PR toolchain (AMX)
+    concurrency:
+      group: llaminar-pr-${{ github.event.pull_request.number || github.ref_name }}-toolchain-AMX
+      cancel-in-progress: true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      CPU_ISA: AMX
+    steps:
+      - &checkout
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          submodules: false
+          lfs: false
+          persist-credentials: false
+      - &prepare-vm
+        name: Prepare the disposable build VM
+        shell: bash
+        run: |
+          set -euo pipefail
+          for sdk in /usr/local/lib/android /usr/share/dotnet /usr/share/swift /usr/local/.ghcup; do
+            if [[ -d "$sdk" && ! -L "$sdk" ]]; then
+              sudo find "$sdk" -xdev -depth -delete
+            fi
+          done
+          df -h "$RUNNER_TEMP" "$(docker info --format '{{.DockerRootDir}}')"
+          sudo sysctl -w kernel.core_pattern=/proc/llaminar-core-disabled
+      - &buildx
+        uses: docker/setup-buildx-action@v4
+        with:
+          version: v0.38.1
+          driver: docker-container
+          driver-opts: |
+            network=host
+            image=moby/buildkit@sha256:c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe
+          cache-binary: false
+      - &registry-login
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - &cache-identity
+        name: Resolve the exact toolchain cache entry
+        id: toolchain-cache
+        shell: bash
+        run: |
+          set -euo pipefail
+          metadata=$(mktemp)
+          python3 scripts/ci/toolchain_cache.py prepare \
+            --root "$RUNNER_TEMP/toolchain-cache-identity" --cpu-isa "$CPU_ISA" \
+            --github-output "$metadata"
+          key=$(sed -n "s/^key_${CPU_ISA,,}=//p" "$metadata")
+          test -n "$key"
+          printf 'key=%s\npath=%s/llaminar-toolchains/%s\n' \
+            "$key" "$RUNNER_TEMP" "${CPU_ISA,,}" >> "$GITHUB_OUTPUT"
+      - name: Check for an exact handoff cache hit
+        id: lookup
+        uses: actions/cache/restore@v5
+        with:
+          key: ${{ steps.toolchain-cache.outputs.key }}
+          path: ${{ steps.toolchain-cache.outputs.path }}
+          lookup-only: true
+      - uses: ./.github/actions/cache-toolchain
+        if: steps.lookup.outputs.cache-hit != 'true'
+        with:
+          cpu-isa: AMX
+      - name: Confirm the prepared toolchain is available for compile shards
+        if: steps.lookup.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v5
+        with:
+          key: ${{ steps.toolchain-cache.outputs.key }}
+          path: ${{ steps.toolchain-cache.outputs.path }}
+          lookup-only: true
+          fail-on-cache-miss: true
+
+  compile-shards:
+    name: Compile PR shard (AMX / ${{ matrix.shard.id }})
+    needs: toolchain
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CPU_ISA: AMX
+    strategy:
+      fail-fast: false
+      matrix:
+        shard:
+          - { id: cuda-0, kind: cuda, index: 0, count: 4 }
+          - { id: cuda-1, kind: cuda, index: 1, count: 4 }
+          - { id: cuda-2, kind: cuda, index: 2, count: 4 }
+          - { id: cuda-3, kind: cuda, index: 3, count: 4 }
+          - { id: rocm-0, kind: rocm, index: 0, count: 3 }
+          - { id: rocm-1, kind: rocm, index: 1, count: 3 }
+          - { id: rocm-2, kind: rocm, index: 2, count: 3 }
+          - { id: cpp-0, kind: cpp, index: 0, count: 8 }
+          - { id: cpp-1, kind: cpp, index: 1, count: 8 }
+          - { id: cpp-2, kind: cpp, index: 2, count: 8 }
+          - { id: cpp-3, kind: cpp, index: 3, count: 8 }
+          - { id: cpp-4, kind: cpp, index: 4, count: 8 }
+          - { id: cpp-5, kind: cpp, index: 5, count: 8 }
+          - { id: cpp-6, kind: cpp, index: 6, count: 8 }
+          - { id: cpp-7, kind: cpp, index: 7, count: 8 }
+    concurrency:
+      group: llaminar-pr-${{ github.event.pull_request.number || github.ref_name }}-shard-AMX-${{ matrix.shard.id }}
+      cancel-in-progress: true
+    steps:
+      - *checkout
+      - *prepare-vm
+      - *buildx
+      - *registry-login
+      - *cache-identity
+      - name: Restore the prepared toolchain
+        uses: actions/cache/restore@v5
+        with:
+          key: ${{ steps.toolchain-cache.outputs.key }}
+          path: ${{ steps.toolchain-cache.outputs.path }}
+          fail-on-cache-miss: true
+      - name: Authenticate the restored OCI image before compiling
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/llaminar-toolchains"
+          python3 scripts/ci/toolchain_cache.py verify \
+            --root "$root" --cpu-isa "$CPU_ISA" --cache-hit true
+          printf 'LLAMINAR_DOCKER_TOOLCHAIN_ROOT=%s\n' "$root" >> "$GITHUB_ENV"
+      - &ccache-identity
+        name: Prepare PR compiler cache identity
+        id: ccache-key
+        shell: bash
+        env:
+          TOOLCHAIN_KEY: ${{ steps.toolchain-cache.outputs.key }}
+        run: |
+          set -euo pipefail
+          source_tree=$(git rev-parse HEAD^{tree})
+          test -n "$TOOLCHAIN_KEY"
+          test -n "$source_tree"
+          printf 'pr-prefix=llaminar-pr-ccache-v1-%s-\nmaster-prefix=llaminar-ccache-v1-%s-\npath=%s/llaminar-%s-ccache\nsource-tree=%s\n' \
+            "$TOOLCHAIN_KEY" "$TOOLCHAIN_KEY" "$RUNNER_TEMP" "${CPU_ISA,,}" "$source_tree" >> "$GITHUB_OUTPUT"
+      - name: Restore compiler objects
+        id: ccache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ steps.ccache-key.outputs.path }}
+          key: ${{ steps.ccache-key.outputs.pr-prefix }}${{ steps.ccache-key.outputs.source-tree }}
+          restore-keys: |
+            ${{ steps.ccache-key.outputs.pr-prefix }}
+            ${{ steps.ccache-key.outputs.master-prefix }}
+      - name: Seed the BuildKit compiler cache mount
+        if: steps.ccache.outputs.cache-matched-key != ''
+        continue-on-error: true
+        shell: bash
+        env:
+          CCACHE_PATH: ${{ steps.ccache-key.outputs.path }}
+        run: bash scripts/ci/transfer_buildkit_ccache.sh restore "$CCACHE_PATH"
+      - name: Compile Integration+Release object shard and export ccache delta
+        shell: bash
+        env:
+          SHARD_KIND: ${{ matrix.shard.kind }}
+          SHARD_INDEX: ${{ matrix.shard.index }}
+          SHARD_COUNT: ${{ matrix.shard.count }}
+          SOURCE_TREE: ${{ steps.ccache-key.outputs.source-tree }}
+        run: |
+          set -euo pipefail
+          exec python3 scripts/ci/run_compile_shard.py \
+            --cpu-isa "$CPU_ISA" \
+            --build-type Integration+Release \
+            --cmake-targets "v2_unit_gate v2_production_test_preflight_gate" \
+            --kind "$SHARD_KIND" \
+            --shard-index "$SHARD_INDEX" \
+            --shard-count "$SHARD_COUNT" \
+            --source-tree "$SOURCE_TREE" \
+            --network host \
+            --output "$RUNNER_TEMP/shard-export"
+      - name: Upload compiled PR shard delta
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-shard-${{ github.run_id }}-${{ github.run_attempt }}-AMX-${{ matrix.shard.id }}
+          path: |
+            ${{ runner.temp }}/shard-export/ccache-delta.tar
+            ${{ runner.temp }}/shard-export/shard-receipt.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  build-test-runner:
+    name: Build & stage PR test-runner (AMX)
+    needs: [toolchain, compile-shards]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      CPU_ISA: AMX
+    outputs:
+      staged_ref: ${{ steps.stage.outputs.staged_ref }}
+    concurrency:
+      group: llaminar-pr-${{ github.event.pull_request.number || github.ref_name }}-stage-AMX
+      cancel-in-progress: true
+    steps:
+      - *checkout
+      - *prepare-vm
+      - *buildx
+      - *registry-login
+      - *cache-identity
+      - name: Restore the prepared toolchain
+        uses: actions/cache/restore@v5
+        with:
+          key: ${{ steps.toolchain-cache.outputs.key }}
+          path: ${{ steps.toolchain-cache.outputs.path }}
+          fail-on-cache-miss: true
+      - name: Authenticate the restored OCI image before linking
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/llaminar-toolchains"
+          python3 scripts/ci/toolchain_cache.py verify \
+            --root "$root" --cpu-isa "$CPU_ISA" --cache-hit true
+          printf 'LLAMINAR_DOCKER_TOOLCHAIN_ROOT=%s\n' "$root" >> "$GITHUB_ENV"
+      - *ccache-identity
+      - name: Restore compiler objects
+        id: ccache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ steps.ccache-key.outputs.path }}
+          key: ${{ steps.ccache-key.outputs.pr-prefix }}${{ steps.ccache-key.outputs.source-tree }}
+          restore-keys: |
+            ${{ steps.ccache-key.outputs.pr-prefix }}
+            ${{ steps.ccache-key.outputs.master-prefix }}
+      - name: Download compiled PR shard deltas
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pr-shard-${{ github.run_id }}-${{ github.run_attempt }}-AMX-*
+          path: ${{ runner.temp }}/shard-deltas
+      - name: Merge PR shard compiler objects and guard receipts
+        shell: bash
+        env:
+          CCACHE_PATH: ${{ steps.ccache-key.outputs.path }}
+          SOURCE_TREE: ${{ steps.ccache-key.outputs.source-tree }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/merge_ccache_shards.py \
+            --shards-dir "$RUNNER_TEMP/shard-deltas" \
+            --ccache-dir "$CCACHE_PATH" \
+            --cpu-isa "$CPU_ISA" \
+            --source-tree "$SOURCE_TREE" \
+            --expected "cuda:4,rocm:3,cpp:8" \
+            --cleanup
+      - name: Seed the BuildKit compiler cache mount
+        continue-on-error: true
+        shell: bash
+        env:
+          CCACHE_PATH: ${{ steps.ccache-key.outputs.path }}
+        run: bash scripts/ci/transfer_buildkit_ccache.sh restore "$CCACHE_PATH"
+      - name: Generate OCI labels from git context
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ github.repository }}
+          labels: |
+            org.opencontainers.image.title=Llaminar AMX test runner
+            org.opencontainers.image.description=Sealed AMX Unit and host preflight runner
+            org.opencontainers.image.licenses=AGPL-3.0-only
+      - name: Build and stage digest-pinned AMX test-runner image
+        id: stage
+        shell: bash
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number || github.run_id }}
+          LLAMINAR_DOCKER_BUILD_CACHE_ACCESS: import-only
+          LLAMINAR_DOCKER_CCACHE_MAXSIZE: 8G
+          LLAMINAR_OCI_LABELS: ${{ steps.meta.outputs.labels }}
+        run: |
+          set -euo pipefail
+          export LLAMINAR_DOCKER_BUILD_CACHE_IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}:build-cache-master"
+          python3 scripts/ci/run_image_gate.py \
+            --stage-test-runner \
+            --cpu-isa AMX \
+            --output "$RUNNER_TEMP/llaminar-pr-stage-AMX" \
+            --image "ghcr.io/${GITHUB_REPOSITORY,,}:pr-${PR_NUMBER}"
+          staged_ref=$(python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d["variants"]["AMX"]["staged_ref"])' \
+            "$RUNNER_TEMP/llaminar-pr-stage-AMX/image-gate.json")
+          test -n "$staged_ref"
+          printf 'staged_ref=%s\n' "$staged_ref" >> "$GITHUB_OUTPUT"
+      - name: Export the BuildKit compiler cache mount
+        id: export-ccache
+        if: ${{ !cancelled() && steps.stage.outcome != 'skipped' && steps.ccache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        timeout-minutes: 15
+        shell: bash
+        env:
+          CCACHE_PATH: ${{ steps.ccache-key.outputs.path }}
+        run: bash scripts/ci/transfer_buildkit_ccache.sh save "$CCACHE_PATH"
+      - name: Save PR compiler objects
+        if: ${{ !cancelled() && steps.export-ccache.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ steps.ccache-key.outputs.path }}
+          key: ${{ steps.ccache-key.outputs.pr-prefix }}${{ steps.ccache-key.outputs.source-tree }}
+      - name: Retain AMX test-runner staging logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-${{ github.event.pull_request.number || github.run_id }}-build-AMX-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/llaminar-toolchains/*-toolchain.json
+            ${{ runner.temp }}/llaminar-pr-stage-AMX/image-gate.json
+            ${{ runner.temp }}/llaminar-pr-stage-AMX/*/build-*.log
+            ${{ runner.temp }}/llaminar-pr-stage-AMX/*/build-timeline.jsonl
+            ${{ runner.temp }}/llaminar-pr-stage-AMX/*/stage.log
+          if-no-files-found: warn
+          retention-days: 14
+
+  amx-spot-tests:
+    name: Unit + host tests on ephemeral Azure AMX Spot VM
+    needs: build-test-runner
+    if: vars.AZURE_AMX_CLIENT_ID != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: read
+      id-token: write
+    concurrency:
+      group: llaminar-pr-${{ github.event.pull_request.number || github.ref_name }}-amx-spot
+      cancel-in-progress: true
+    env:
+      AZURE_AMX_RESOURCE_GROUP: ${{ vars.AZURE_AMX_RESOURCE_GROUP || 'rg-llaminar-amx-ci-eastus2' }}
+      AZURE_AMX_LOCATION: ${{ vars.AZURE_AMX_LOCATION || 'eastus2' }}
+      AZURE_AMX_VM_SIZE: ${{ vars.AZURE_AMX_VM_SIZE || 'Standard_E2ds_v6' }}
+      AMX_LEASE_ID: pr-${{ github.event.pull_request.number || 'wd' }}-r${{ github.run_id }}-a${{ github.run_attempt }}
+    steps:
+      - *checkout
+      - name: Authenticate to Azure via GitHub OIDC (RG-scoped AMX Spot credential)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_AMX_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_AMX_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_AMX_SUBSCRIPTION_ID }}
+      - name: Spin up 2-vCPU AMX Spot VM, execute pre-built staged AMX tests, and tear down
+        shell: bash
+        env:
+          STAGED_REF: ${{ needs.build-test-runner.outputs.staged_ref }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/azure_amx_spot_runner.py run \
+            --resource-group "$AZURE_AMX_RESOURCE_GROUP" \
+            --location "$AZURE_AMX_LOCATION" \
+            --vm-size "$AZURE_AMX_VM_SIZE" \
+            --lease-id "$AMX_LEASE_ID" \
+            --staged-image "$STAGED_REF" \
+            --output "$RUNNER_TEMP/llaminar-pr-amx-spot"
+      - name: Guarantee Azure AMX Spot VM teardown
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/azure_amx_spot_runner.py teardown \
+            --resource-group "$AZURE_AMX_RESOURCE_GROUP" \
+            --lease-id "$AMX_LEASE_ID"
+      - name: Upload AMX Spot test evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-amx-spot-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/llaminar-pr-amx-spot
+          if-no-files-found: warn
+          overwrite: true
+          retention-days: 14
+
+  failed-job-logs:
+    needs: [toolchain, compile-shards, build-test-runner, amx-spot-tests]
+    if: always() && (needs.toolchain.result == 'failure' || needs.compile-shards.result == 'failure' || needs.build-test-runner.result == 'failure' || needs.amx-spot-tests.result == 'failure')
+    permissions:
+      actions: read
+    uses: ./.github/workflows/failed-job-logs.yml

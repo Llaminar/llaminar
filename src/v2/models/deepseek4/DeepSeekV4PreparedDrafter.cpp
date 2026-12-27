@@ -21,7 +21,7 @@ namespace llaminar2::deepseek4
 std::array<std::vector<DeviceNativeQuantisedMatrixDesc>, 3>
 DeepSeekV4PreparedDrafter::inspectCUDAExpertDirectory(std::size_t layer) const
 {
-    if (!device_.is_cuda() || layer >= manifest().stages())
+    if (!device_.is_cuda() || layer >= manifest().stages() || halves_)
         throw std::invalid_argument("DeepSeek-V4 drafter CUDA expert directory requires an original prepared draft layer");
     const auto &registry = manager_->expertGemmRegistry();
     const auto &g = manifest().block();
@@ -103,7 +103,7 @@ DeepSeekV4PreparedDrafter DeepSeekV4PreparedDrafter::materialize(std::shared_ptr
         if (!backend) throw std::logic_error("DeepSeek-V4 drafter halves have no CUDA backend");
         prepared.halves_ = DrafterHalves::load(prepared, *quote.half(), *backend, memory); // The matrices still have their host source.
     }
-    if (!prepared.manager_->prepareWeightsForDevice(prepared.frozen_, device, /*include_expert_jobs=*/true))
+    if (!prepared.manager_->prepareWeightsForDevice(prepared.frozen_, device, /*include_expert_jobs=*/!prepared.halves_)) // The halves hold this participant's part of the experts.
         throw std::runtime_error("DeepSeek-V4 drafter native paired weight preparation failed");
     return prepared;
 }

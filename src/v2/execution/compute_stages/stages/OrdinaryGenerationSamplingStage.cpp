@@ -49,7 +49,7 @@ void OrdinaryGenerationSamplingStage::validate() const
         throw std::invalid_argument("OrdinaryGenerationSamplingStage: invalid compact shard-argmax binding");
     if (const auto *policy = std::get_if<Stochastic>(&p.policy))
     {
-        if (policy->top_k <= 0 || policy->top_k > sampling_math::kMaxTopK ||
+        if (policy->top_k < 0 || (!policy->top_k && !p.backend->supportsFullVocabularySampling()) || policy->top_k > sampling_math::kMaxTopK ||
             policy->top_k > p.vocab_size || policy->top_k > w.capacity ||
             !std::isfinite(policy->top_p) || policy->top_p <= 0 || policy->top_p > 1 ||
             !std::isfinite(policy->temperature) || policy->temperature <= 0 ||
@@ -75,7 +75,20 @@ bool OrdinaryGenerationSamplingStage::execute(IDeviceContext *ctx)
         auto *logits = p.logits + static_cast<size_t>(request) * p.logits_row_stride;
         const auto *history = publication.history.counts +
             static_cast<size_t>(request) * publication.history.request_stride;
-        if (const auto *policy = std::get_if<Stochastic>(&p.policy))
+        const auto *policy = std::get_if<Stochastic>(&p.policy);
+        // The prefill frontier already names its logits. Decode has just
+        // consumed the pending condition, so its logits name position + 1.
+        // Publication advances that same position only after sampling.
+        const int offset = publication.source == sampling_math::OrdinaryGenerationSampleSource::DecodeLogits ? 1 : 0;
+        if (policy && !policy->top_k)
+        {
+            if (!p.backend->enqueueSampleFullVocabularyF32Device({.logits = logits, .vocab = p.vocab_size, .temperature = policy->temperature,
+                    .topP = policy->top_p, .seed = policy->seeds + request, .position = publication.frontier.cached_tokens + request,
+                    .positionOffset = offset, .penaltyCounts = p.penalties ? history : nullptr, .penaltyPolicy = p.penalties, .token = samples + request},
+                    p.device_id.gpu_ordinal(), stream))
+                return false;
+        }
+        else if (policy)
         {
             // Canonical model logits are read-only. Apply durable history while
             // loading candidates, before the unchanged Top-K/Top-P reduction.
@@ -92,10 +105,6 @@ bool OrdinaryGenerationSamplingStage::execute(IDeviceContext *ctx)
                       w.partial_values, w.partial_indices, w.partial_capacity);
             if (!built)
                 return false;
-            // The prefill frontier already names its logits. Decode has just
-            // consumed the pending condition, so its logits name position + 1.
-            // Publication advances that same position only after sampling.
-            const int offset = publication.source == sampling_math::OrdinaryGenerationSampleSource::DecodeLogits ? 1 : 0;
             if (!p.backend->enqueueSampleDistributionF32Device(
                     w.indices, w.values, policy->top_k, 0.0F,
                     p.device_id.gpu_ordinal(), stream, samples + request, nullptr,

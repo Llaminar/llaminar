@@ -10,6 +10,7 @@
 #pragma once
 
 #include "CUDADSparkDraftInput.h"
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4CountedLaunches.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -68,12 +69,15 @@ struct CUDANextNJoin
     float *output = nullptr;               ///< [capacity * hc, 2 * hidden].
 };
 
-/** @brief Record [normalized embedding | normalized residual stream], one CTA per live row and stream. */
-void recordCUDANextNJoin(const CUDANextNJoin &join, void *exactStream);
+/**
+ * @brief Record [normalized embedding | normalized residual stream], one CTA per live row and stream.
+ * @param chain Takes the counted launches instead of the stream. Its owner records them together, in order.
+ */
+void recordCUDANextNJoin(const CUDANextNJoin &join, void *exactStream, CUDACountedLaunches *chain = nullptr);
 
-/** @brief Copy residual `*count - 1` into the carry after the append consumed the previous one. */
+/** @brief Copy residual `*count - 1` into the carry after the append consumed the previous one. @p chain as for the join. */
 void recordCUDANextNCarry(const std::int32_t *count, int capacity, const float *residuals, float *carry,
-    std::size_t width, void *exactStream);
+    std::size_t width, void *exactStream, CUDACountedLaunches *chain = nullptr);
 
 /** @brief Copy the committed ring into the proposal ring, so proposals never write committed records. */
 void recordCUDANextNRingCopy(const void *ring, void *pending, std::size_t bytes, void *exactStream);

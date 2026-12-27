@@ -3,7 +3,9 @@
  * @brief Record one exact-width target leaf with an immutable admitted compact sampling policy.
  */
 #pragma once
+#include "kernels/deepseek4/DeepSeekV4DSparkFullVerifier.h"
 #include "backends/ExplicitGPUStream.h"
+#include "backends/GenerationPenaltyHistory.h"
 #include "backends/IBackend.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkCompactVerifier.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkGenerationDecision.h"
@@ -25,7 +27,7 @@ struct DSparkCUDACompactTargetView
 };
 
 /** @brief Fixed policy of this retained definition, not a mutable request law. */
-struct DSparkCUDACompactTargetPolicy { int topK; float topP, temperature; };
+struct DSparkCUDACompactTargetPolicy { int topK; float topP, temperature; }; ///< topK 0: the complete vocabulary.
 
 /**
  * @brief Record target p, genuine p/q comparisons and the native decision on one exact stream.
@@ -38,20 +40,36 @@ struct DSparkCUDACompactTargetPolicy { int topK; float topP, temperature; };
  * @param comparisons Transient comparison output; unused at width one.
  * @param decision Original coordinates and transient receipt/count outputs.
  * @param stream Explicit original producer-consumer stream.
+ * @param penalties Token history of the request; unbound for a law without penalties.
  */
 inline void recordDSparkCUDACompactTargetDecision(IBackend &backend, DeviceId device, DSparkCUDACompactTargetView view,
     DSparkCUDACompactTargetPolicy policy, DSparkCompactTable draft, const std::uint64_t *seed,
-    DSparkVerificationRow *comparisons, const DSparkCUDAGenerationDecisionArgs &decision, ExplicitGPUStream stream)
+    DSparkVerificationRow *comparisons, const DSparkCUDAGenerationDecisionArgs &decision, ExplicitGPUStream stream, DSparkPenaltyHistory penalties = {})
 {
     if (!device.is_cuda() || decision.width <= 0 || !decision.targetInputTokens || !decision.frontier || !seed ||
         !view.logits || !view.ids || !view.mass || !view.partialIds || !view.partialValues || view.partialCapacity <= 0 ||
-        policy.topK <= 0 || policy.topK > decision.vocab || policy.topK > sampling_math::kMaxTopK ||
+        policy.topK < 0 || policy.topK > decision.vocab || policy.topK > sampling_math::kMaxTopK ||
         !(policy.topP > 0 && policy.topP <= 1) || !(policy.temperature > 0) || !std::isfinite(policy.temperature) ||
         (decision.width > 1 && (!comparisons || !draft.ids || !draft.probability || draft.width <= 0)))
         throw std::invalid_argument("DeepSeek-V4 compact target decision requires admitted native CUDA p and q operands");
-    if (!backend.enqueueBuildTopKTopPDistributionsF32Device(view.logits, decision.width, decision.vocab, decision.vocab,
-            policy.topK, policy.topP, policy.temperature, device.ordinal, stream.get(), view.ids, policy.topK, view.mass,
-            view.partialValues, view.partialIds, view.partialCapacity))
+    if (!policy.topK)
+    {
+        if (draft.width > 1) throw std::invalid_argument("DeepSeek-V4 verification without top-k needs a drafter that proposes its best token");
+        runCUDADeepSeekV4DSparkFullVerifier({.logits = view.logits, .width = decision.width, .vocab = decision.vocab, .temperature = policy.temperature,
+            .topP = policy.topP, .input = decision.targetInputTokens, .seed = seed, .frontier = decision.frontier, .decisions = comparisons,
+            .next = view.ids, .mass = view.mass, .penalties = penalties}, stream.get());
+        runCUDADeepSeekV4DSparkDecide(decision, {comparisons}, {view.ids, view.mass, seed, 1, 1, decision.width}, stream.get());
+        return;
+    }
+    const bool recorded = penalties.bound()
+        ? backend.enqueueBuildTopKTopPDistributionsF32WithHistoryDevice(view.logits, decision.width, decision.vocab, decision.vocab,
+              policy.topK, policy.topP, policy.temperature, device.ordinal, stream.get(), view.ids, policy.topK, view.mass,
+              view.partialValues, view.partialIds, view.partialCapacity,
+              GenerationPenaltyHistory::speculative(penalties.counts, penalties.policy, decision.targetInputTokens, decision.targetInputRows))
+        : backend.enqueueBuildTopKTopPDistributionsF32Device(view.logits, decision.width, decision.vocab, decision.vocab,
+              policy.topK, policy.topP, policy.temperature, device.ordinal, stream.get(), view.ids, policy.topK, view.mass,
+              view.partialValues, view.partialIds, view.partialCapacity);
+    if (!recorded)
         throw std::runtime_error("DeepSeek-V4 compact target distribution recording failed");
     if (decision.width > 1)
         runCUDADeepSeekV4DSparkCompactVerifier({decision.width - 1, decision.vocab, {view.ids, view.mass, policy.topK},
@@ -65,6 +83,7 @@ struct DSparkCUDACompactRequestView
 {
     const std::uint64_t *seed;         ///< Resident request seed, published at admission.
     DSparkVerificationRow *comparisons; ///< One row per possible comparison; null for an anchor-only family.
+    DSparkPenaltyHistory penalties{};   ///< Token history, if the law has penalties.
 };
 
 /**
@@ -114,6 +133,6 @@ inline void recordDSparkCUDAArenaCompactTargetDecision(IBackend &backend, Device
         .rowStride = static_cast<int>(arena.getCols(B::DSPARK_SUPPORT))};
     recordDSparkCUDACompactTargetDecision(backend, device,
         dsparkCUDACompactTargetView(arena, device, static_cast<const float *>(root(B::ALL_POSITION_LOGITS))),
-        policy, draft, request.seed, request.comparisons, decision, stream);
+        policy, draft, request.seed, request.comparisons, decision, stream, request.penalties);
 }
 } // namespace llaminar2::deepseek4

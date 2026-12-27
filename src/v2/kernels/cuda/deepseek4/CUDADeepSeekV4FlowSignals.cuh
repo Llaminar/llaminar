@@ -89,6 +89,23 @@ namespace llaminar2::deepseek4::cuda::flow
         return w;
     }
 
+    /**
+     * @brief Contract on the arguments of a launch. They are the same for every block, so one block tests them, and a trap there ends the grid.
+     * Tested by all blocks, the contracts of a decode grid kept every SM busy for more than a microsecond before the first request left.
+     * The last block does it: in both flows it has nothing on the critical path at the start.
+     * The others only tell the compiler, which relies on these values as constants.
+     */
+    template <class Valid>
+    __device__ __forceinline__ void require(const Valid &valid)
+    {
+        if (again(blockIdx.x + 1u) == gridDim.x) // Opaque, or the compiler evaluates the contract everywhere and only guards the trap.
+        {
+            if (!valid()) __trap();
+            asm volatile("" ::: "memory");
+        }
+        __builtin_assume(valid());
+    }
+
     /** @brief Arrivals of one launch. Only thread zero of a block signals and polls. */
     struct Phase
     {
@@ -102,6 +119,15 @@ namespace llaminar2::deepseek4::cuda::flow
         {
             __syncthreads();
             if (!threadIdx.x) addRelease(counter(event));
+        }
+        /**
+         * @brief Count without publishing anything: the reader only learns when, and must not use data of this block. One thread.
+         * An arrival would wait until all earlier stores of its thread are visible, which the critical path cannot afford.
+         */
+        __device__ __forceinline__ void hint(unsigned event) const
+        {
+            unsigned old;
+            asm volatile("atom.add.relaxed.gpu.u32 %0,[%1],1;" : "=r"(old) : "l"(counter(event)) : "memory");
         }
         /** @brief Continue after @p count arrivals, with all their writes visible to the whole block. */
         __device__ __forceinline__ void await(unsigned event, unsigned count) const

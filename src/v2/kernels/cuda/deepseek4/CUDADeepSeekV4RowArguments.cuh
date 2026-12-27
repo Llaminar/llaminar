@@ -1,7 +1,7 @@
 /** @file CUDADeepSeekV4RowArguments.cuh
  * @brief Store the argument images of the rows of a grouped forward in device memory.
  *
- * A kernel for several rows reads one argument image per row from a table instead of its launch parameters. The table is written once, when the
+ * A kernel for several rows and layers reads its argument images from a table instead of its launch parameters. The table is written once, when the
  * program is prepared, by small launches on the stream that later runs the program. Nothing here runs inside a captured graph.
  */
 #pragma once

@@ -6,6 +6,10 @@
  * retained launch extents too: empty work records no kernel, a smaller leaf
  * never submits capacity rows, and its untouched output remains poisoned.
  */
+#include "execution/mtp/MTPVerifierOutcomeGraph.h"
+#include "kernels/deepseek4/DeepSeekV4DSparkFullVerifier.h"
+#include "kernels/deepseek4/DeepSeekV4DSparkVerifierRandom.h"
+#include "../../../utils/FullVocabularyOracle.h"
 #include "DeepSeekV4DSparkVerificationReplay.generated.h"
 #include "backends/BackendManager.h"
 #include "backends/cuda/CUDAGraphCapture.h"
@@ -16,6 +20,8 @@
 #include "kernels/deepseek4/DeepSeekV4DSparkDepthPolicy.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkCompactVerifier.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkGenerationDecision.h"
+#include <cmath>
+#include <random>
 #include <cuda_runtime_api.h>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -372,6 +378,102 @@ TEST(CUDADeepSeekV4DSparkCompactVerifierReplay, CompactTargetPointMassContract)
         EXPECT_EQ(result.next(), winner == 2 ? Next::FreshBonus : Next::CarriedCorrection);
         EXPECT_EQ(result.nextToken(), winner == 2 ? 4 : 5);
     }
+}
+/**
+ * @test Without top-k, acceptance, correction and the boundary draw of every row equal the host calculation over the sorted vocabulary.
+ * @details Rows with equal logits at the cutoff, without finite logits, and with one certain token are included. One capture serves all requests.
+ */
+TEST(CUDADeepSeekV4DSparkCompactVerifierReplay, CompleteVocabularyMatchesHostLaw)
+{
+    using namespace deepseek4;
+    constexpr int kWidth = 6, kVocab = 5003;
+    check(cudaSetDevice(0));
+    DeviceBuffer<float, kWidth * kVocab> logits;
+    DeviceBuffer<std::int32_t, kWidth + 1> tokens_;
+    DeviceBuffer<std::int32_t, kWidth> next;
+    DeviceBuffer<std::int32_t, kVocab> counts;
+    DeviceBuffer<MTPGreedyPenaltyPolicy, 1> policy;
+    DeviceBuffer<std::int32_t, 1> frontier;
+    DeviceBuffer<std::uint64_t, 1> seed;
+    DeviceBuffer<float, kWidth> mass;
+    DeviceBuffer<DSparkVerificationRow, kWidth> decisions;
+    TestStream stream;
+    std::mt19937 random(7);
+    std::normal_distribution<float> normal(0.f, 2.f);
+    static std::array<float, kWidth * kVocab> values;
+    std::array<std::int32_t, kWidth> tokens{};
+    for (int row = 0; row < kWidth; ++row)
+    {
+        float *const z = values.data() + row * kVocab;
+        for (int i = 0; i < kVocab; ++i) z[i] = row == 1 ? std::round(normal(random)) : normal(random);
+        if (row == 2) std::fill_n(z, kVocab, std::numeric_limits<float>::quiet_NaN());
+        if (row == 3) z[4711] = 90.f;
+        tokens[row] = static_cast<int>(row % 2 ? random() % kVocab : std::max_element(z, z + kVocab) - z);
+    }
+    logits.upload(values);
+    std::array<std::int32_t, kWidth + 1> input{17};
+    std::ranges::copy(tokens, input.begin() + 1);
+    tokens_.upload(input);
+    static std::array<std::int32_t, kVocab> history{};
+    for (int i = 0; i < kVocab; i += 5) history[i] = 1 + i % 3;
+    counts.upload(history);
+    int accepted = 0, corrected = 0;
+    // Without penalties, then with an anchor that is not yet counted, then with one that is.
+    for (const int law : {0, 1, 2})
+    {
+    static std::array<float, kWidth * kVocab> effective;
+    effective = values;
+    if (law)
+    {
+        policy.upload(std::array{MTPGreedyPenaltyPolicy{.presence_penalty = 0.75f, .frequency_penalty = 0.125f, .first_token_already_in_history = law - 1, .enabled = 1}});
+        for (int row = 0; row < kWidth; ++row)
+            for (int i = 0; i < kVocab; ++i)
+            {
+                int count = history[i];
+                for (int seen = law - 1; seen <= row; ++seen) count += input[seen] == i;
+                if (count) effective[row * kVocab + i] -= 0.75f + 0.125f * static_cast<float>(count);
+            }
+    }
+    for (const auto [temperature, topP] : {std::pair{1.f, 1.f}, {0.3f, 1.f}, {1.f, 0.95f}, {0.8f, 0.5f}, {1.f, 1e-4f}})
+        for (int width : {kWidth, 1, 3})
+        {
+            CUDAGraphCapture leaf(stream.handle, 0);
+            ASSERT_TRUE(leaf.beginCapture());
+            runCUDADeepSeekV4DSparkFullVerifier({.logits = logits.data(), .width = width, .vocab = kVocab, .temperature = temperature, .topP = topP,
+                .input = tokens_.data(), .seed = seed.data(), .frontier = frontier.data(), .decisions = decisions.data(), .next = next.data(),
+                .mass = mass.data(), .penalties = law ? DSparkPenaltyHistory{counts.data(), policy.data()} : DSparkPenaltyHistory{}}, stream.handle);
+            ASSERT_TRUE(leaf.endCapture());
+            ASSERT_TRUE(leaf.instantiate());
+            for (std::uint64_t request = 1; request <= 24; ++request)
+            {
+                const int start = static_cast<int>(request * 13);
+                seed.upload(std::array{request});
+                frontier.upload(std::array<std::int32_t, 1>{start});
+                ASSERT_TRUE(leaf.launch());
+                check(cudaStreamSynchronize(stream.handle));
+                const auto drawn = next.read();
+                const auto compared = decisions.read();
+                for (int row = 0; row < width; ++row)
+                {
+                    const auto draws = dsparkVerifierDraws(request, start, row);
+                    const float *const z = effective.data() + row * kVocab;
+                    const auto boundary = llaminar2::test::fullVocabularyOracle(z, kVocab, temperature, topP, -1, 0.f,
+                        dsparkVerifierUniform(request, start + row, DSparkVerifierDrawPurpose::BoundarySample));
+                    ASSERT_EQ(drawn[row], boundary.token) << "row " << row << " request " << request;
+                    if (row + 1 == width) continue;
+                    const auto expected = llaminar2::test::fullVocabularyOracle(z, kVocab, temperature, topP, tokens[row], draws.accept, draws.residual);
+                    ASSERT_EQ(compared[row].token, expected.token) << "row " << row << " request " << request;
+                    ASSERT_EQ(compared[row].decision, expected.token < 0 ? DSparkVerificationDecision::Invalid
+                        : expected.accepted ? DSparkVerificationDecision::Accepted : DSparkVerificationDecision::Corrected);
+                    ASSERT_NEAR(compared[row].acceptProbability, expected.probability, 1e-9);
+                    accepted += expected.accepted;
+                    corrected += expected.token >= 0 && !expected.accepted;
+                }
+            }
+        }
+    }
+    EXPECT_GT(accepted, 100);
+    EXPECT_GT(corrected, 100);
 }
 /** @test Retained selector overwrites every predicate but only writes live verifier operands. */
 TEST(CUDADeepSeekV4DSparkCompactVerifierReplay, ExactTargetWidthContract)

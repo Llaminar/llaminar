@@ -72,55 +72,98 @@ A simulation with these costs and invented confidences compared rules for the ad
 2.1%, so the simple rule stays. Against the best fixed depth for each case, the adaptive one was between 0.3% slower and 16% faster for
 DSpark, and between 7% slower and 17% faster for NextN, which has already paid for the proposal that it declines.
 
+## GPU runs, December 26
+
+Two H100 NVL cards, TP2, `UD-Q8_K_XL` targets with their own BF16 drafters, sources as named. The sources enable CUDA speculation
+since `bee8ea9f1`. The builds of earlier commits switched it on in `ModelCapabilities.h` and changed nothing else.
+
+Release server, `ba257e8a0` (contains #133), automatic depth, cards exclusive, no compiler on the machine, seven prompts of 23 to 37 tokens in three rounds, first round left out
+of the medians, greedy. All 42 texts equal those without a drafter:
+
+| | Median, coding | Median, general | First token | Accepted of drafted | Memory per card |
+|---|---:|---:|---:|---:|---:|
+| Off, both models | 226 tok/s | 226 tok/s | 0.13 s | n/a | 82,981 MiB |
+| DSpark, Vision-Exp | 419.2 tok/s (1.85x) | 334.2 tok/s (1.48x) | 0.10 s | 75% | 90,425 MiB |
+| NextN, V4-Flash | 360.1 tok/s (1.59x) | 335.8 tok/s (1.48x) | 0.11 s | 76% | 86,367 MiB |
+| vLLM 0.34 with DSpark, same session | 428.3 tok/s | 272.4 tok/s | 0.03 s | n/a | 92,109 MiB |
+
+NextN misses the target of 1.5x on general prompts. #133 made ordinary decode 4% faster; before it (`db49d8c8a`) the factors were 1.90x / 1.56x for DSpark and 1.70x / 1.55x for NextN.
+Coding is about level with vLLM, whose sessions varied between 402 and 428 tok/s. vLLM ran with five greedy proposals and without `enable_adaptive_verification`, which the
+model card recommends; that form is not measured. Other requests, same build, coding / general in tok/s; the 24 long texts equal those without a drafter:
+
+| | Vision-Exp, off | DSpark | V4-Flash, off | NextN | vLLM |
+|---|---:|---:|---:|---:|---:|
+| Temperature 1 | 214.8 / 215.0 | 405.1 / 333.1 | 214.7 / 214.9 | 351.8 / 315.3 | 409.3 / 253.0 |
+| Temperature 1, top-p 0.95 | 206.4 / 204.9 | 404.6 / 326.5 | 208.0 / 206.4 | 350.5 / 308.4 | not run |
+| Greedy, prompts of 10,000 to 12,000 tokens | 221.8 / 221.8 | 387.2 / 321.8 | 222.0 / 222.5 | 335.3 / 298.5 | not run |
+
+Stage times at every fixed depth, `60e728664`, diagnostic build with a stage clock, one prompt of 128 tokens per model. They are the source of the CUDA table in
+`DeepSeekV4SpeculativePrice.h`. All texts equal ordinary decode:
+
+| Rows verified | 1 | 2 | 3 | 4 | 5 | 6 |
+|---|---:|---:|---:|---:|---:|---:|
+| Verifier with DSpark | n/a | 6.00 ms | 6.93 ms | 8.04 ms | 9.38 ms | 10.34 ms |
+| Verifier with NextN | 5.39 ms (one pass) | 5.97 ms | 6.92 ms | 8.01 ms | n/a | n/a |
+
+The DSpark draft takes 0.77 ms for five proposals, a NextN step 0.25 ms. A simulation on recorded rounds finds no difference in speed beyond 0.3% between this table
+and the one before it, and a third NextN step about 6% slower on general prompts.
+
+**State and logits**, published weights, `1608bcd9e`, `V2_Integration_CUDA_DeepSeekV4RealDrafter_cuda_tp2_*`: an opt-in probe hashes the committed state and every
+verifier row over the whole vocabulary on each card. At each compared position both equal ordinary decode byte for byte:
+
+| Depth | 1 | 3 | 5 | automatic |
+|---|---:|---:|---:|---:|
+| Logit rows, DSpark / NextN | 198 / 197 | 194 / 190 | 190 / n/a | 192 / 193 |
+| State positions, DSpark / NextN | 104 / 103 | 66 / 62 | 54 / n/a | 67 / 73 |
+
+Rejections after every number of accepted proposals occur, as do complete rounds, a wrapped window, stop tokens inside a transaction and sampled frequencies within chance.
+
+**PyTorch**, `ba257e8a0`: ordinary decode on two cards against CPU/FP32 PyTorch on the same `UD-Q8_K_XL` file, the three histories of the accuracy panel, whole vocabulary. The logits
+of the verifier are those of ordinary decode, as shown above:
+
+| | Mean KL, prefill | Mean KL, decode | Worst row | Same top token |
+|---|---:|---:|---:|---:|
+| Vision-Exp | 0.0080 nats | 0.0095 nats | 0.0258 | 9 of 10 |
+| V4-Flash | 0.0157 nats | 0.0099 nats | 0.0319 | 10 of 10 |
+
+**Public commands**, tiny models, `d669e5296`: `V2_Integration_CUDA_DeepSeekV4TinyPublic_*_cuda_tp2_*` holds `serve` (complete, streamed, stop string, seeded, after a
+disconnect, after a restart, with pictures), `oneshot` and a server started from `plan` to ordinary decode. All 5 pass. These drafters have no measured cost, so the depth is fixed.
+
+**Sampling without top-k**: one draw needs one block of the card. Its token and its accept or reject decision equal an independent host calculation in 23,040 cases of
+a separate test program, and in `V2_Integration_CompleteVocabularySampling_CUDA` and `V2_Integration_CUDA_DeepSeekV4DSparkCompactVerifierReplay`, the latter also with
+penalties. On one card, on synthetic rows, a draw takes 0.21 to 0.24 ms without top-p. With top-p 0.95 it takes 0.55 ms on a peaked row and 1.4 ms on a flat one. Requests
+without sampling fields pass the tiny server test at depth 1 and 3 (`a60fb9dd7`): complete and streamed texts are the same.
+
+**Penalties**, greedy, two cards, fixed depth 3, compared with ordinary decode. Tiny models accept no proposals on these prompts; published weights do:
+
+| | Source | Equal texts | Texts changed by the penalty | Accepted of drafted |
+|---|---|---:|---:|---:|
+| Tiny DSpark and NextN, rewards for repetition | `a60fb9dd7` | 24 of 24 | 20 | 0 of 2,736 |
+| Vision-Exp, DSpark | `b2f7a949c` | 8 of 8 | 4 | 682 of 1,166 |
+| V4-Flash, NextN | `a60fb9dd7` | 8 of 8 | 3 | 577 of 1,224 |
+
+**Published weights** with BF16 drafters, `ba257e8a0`: on two cards `serve`, `oneshot` and a server started from `plan` equal ordinary decode for both methods at automatic
+depth, 1 and 3, and pictures through `serve` with DSpark at automatic depth and 3. Both drafters turn on without any option. Drafters in separate files give the same
+texts, too. On two cards with two CPU ranks `serve` and the `*_Text` tests pass at fixed depth 1 and 3 and at 3; without options nothing is drafted there, and pictures are not tested.
+
+**Complete gates**, `298dce322`: 16 of 1,164 unit tests fail, 14 known and two intermittent. `ProductionTestPreflight` without cards: 26 of 3,053 fail, none new. With cards: 805
+of 824 pass; 12 failures need more cards or cards without peer access, and seven fail in the same cases on `master` (`19648df11`). 133 cases for other GPUs were not run.
+
 ## GPU runs, December 24
 
-Two H100 NVL cards, TP2, sources of `672586056` (DSpark) and `16330b4f9` (NextN) with the GPU placements switched on for the test, cards exclusive, CPU shared with other jobs.
-**Both methods return the text of ordinary decode, but neither is clearly faster yet, so the placements stay off.**
+Two H100 NVL cards, TP2, GPU placements switched on for the test. These runs are superseded by those of December 26 and show where the speed came from. Texts equalled
+ordinary decode throughout. Release medians for coding / general prompts were 216.9 / 216.9 tok/s without a drafter, 213.2 / 154.3 with DSpark at five proposals (`672586056`, 20.5 ms
+per transaction) and at best 227.3 / 206.9 with NextN at two (`16330b4f9`, 12.1 ms). GPU clock readings of diagnostic builds, one prompt:
 
-Release server, Vision-Exp `UD-Q8_K_XL` with its BF16 drafter, seven prompts in three rounds, up to 1,024 greedy tokens, first round left out of the medians:
-
-| Prompt | Off | DSpark, 5 proposals | Ratio |
-|---|---:|---:|---:|
-| Coding: game / parser / cache | 217.0 / 216.8 / 216.9 tok/s | 226.0 / 213.2 / 191.7 tok/s | 1.04 / 0.98 / 0.88 |
-| General: code / explain / story / facts | 216.8 / 216.8 / 217.0 / 230.7 tok/s | 202.8 / 134.0 / 103.3 / 174.6 tok/s | 0.94 / 0.62 / 0.48 / 0.76 |
-| **Median, coding** | **216.9 tok/s** | **213.2 tok/s** | 0.98 |
-| **Median, general** | **216.9 tok/s** | **154.3 tok/s** | 0.71 |
-
-All 21 texts equal those without a drafter. A transaction takes 20.5 ms and yields 3.4 tokens on average. Each card holds 12 GiB more than without a drafter
-(82,985 → 95,025 MiB), because it still keeps whole drafter experts, of which it computes one half.
-
-The same prompts and rounds with V4-Flash `UD-Q8_K_XL` and its own NextN weights in BF16, all rows from one session. All 63 texts equal those without a drafter:
-
-| NextN proposals | Median, coding | Median, general | Time per transaction | Tokens per transaction | Memory per card |
-|---:|---:|---:|---:|---:|---:|
-| off | 216.7 tok/s | 216.8 tok/s | n/a | n/a | 82,985 MiB |
-| 1 | 216.6 tok/s | 207.9 tok/s | 9.1 ms | 1.9 | 87,687 MiB |
-| 2 | **227.3 tok/s** | 206.9 tok/s | 12.1 ms | 2.5 | 87,689 MiB |
-| 3 | 206.0 tok/s | 175.5 tok/s | 15.0 ms | 2.7 | 87,693 MiB |
-
-With Q8_0 drafter matrices and the sources of `672586056` the same three rows gave 172.4 / 165.5, 175.1 / 160.3 and 156.5 / 133.4 tok/s. Two changes made
-the difference, by GPU clock readings of a diagnostic build with three proposals on one prompt:
-
-| Part of a transaction | Before | After |
+| Change | Before | After |
 |---|---:|---:|
-| Three draft steps: each now runs on the two decode grids, split over the cards (`42baa63f9`) | 5.84 ms | 1.86 ms |
-| Update of the drafter's context: one warp per mixer output (`16330b4f9`) | 1.35 ms | 0.28 ms |
-| Verifier with four rows, unchanged | 13.2 ms | 13.2 ms |
-
-DSpark: GPU clock readings in a separate diagnostic build, one prompt of 128 tokens, five proposals:
-
-| Part | Drafter whole on each card (Q8_0) | Drafter split over the cards (BF16) |
-|---|---:|---:|
-| Drafter | 7.23 ms | 2.86 ms |
-| Verifier, first grid of all 43 layers, six rows | 9.70 ms | 9.74 ms |
-| Verifier, second grid of all 43 layers, six rows | 6.67 ms | 6.67 ms |
-| Target head | 1.09 ms | 1.09 ms |
-
-Before the first grid computed all rows in one launch, it took 17.7 ms (`8c1f7f31d`). One, three and five proposals give the same text as ordinary decode in
-these runs. On V4-Flash `UD-Q8_K_XL`, NextN with one, two and three proposals does too (one prompt of 128 tokens, sources of `6b2d72756`).
+| NextN, three draft steps on the two decode grids, split over the cards (`42baa63f9`) | 5.84 ms | 1.86 ms |
+| NextN, update of the drafter's context with one warp per mixer output (`16330b4f9`) | 1.35 ms | 0.28 ms |
+| DSpark, drafter split over the cards (BF16) instead of whole on each (Q8_0) | 7.23 ms | 2.86 ms |
+| DSpark verifier, first grid with all six rows in one launch (`8c1f7f31d` before) | 17.7 ms | 9.7 ms |
 
 **A launch failure (Xid 43)** ended the first run of the split drafter at `0595d577e`. Each card had put its own half of the FFN output into its residual streams, so the
-two cards drafted different tokens. `6038dc612` fixes that, and the runs above came after it. That this caused the failure is likely, not proven.
+two cards drafted different tokens. `6038dc612` fixes that, and later runs were clean. That this caused the failure is likely, not proven.
 
 ### Published weights, public requests
 
@@ -131,27 +174,21 @@ request, sources of `0497d2f66` (`b172d2f19` for the mixed placement with Q8_0 d
 |---|---|---|
 | Two cards; cold, cached, partly cached, sampled | BF16 and Q8_0 drafter: equal | BF16 (`UD-Q8_K_XL`) and Q8_0 (Q8_0 target): equal |
 | Two cards with two CPU ranks, at most 192 experts per layer on the cards; cold, repeated, sampled | BF16 and Q8_0 drafter: equal | BF16 and Q8_0: equal |
-| Two cards with a picture | **Fails: too little memory on the first card** | No vision tower |
+| Two cards with a picture | BF16: equal. Q8_0: refused, too little memory | No vision tower |
 
 - **Fixed by `0497d2f66`:** on two cards, `UD-Q8_K_XL` targets had other prompt logits with a drafter than without: up to 0.27, KL up to 1.5e-4, same first token.
   With a drafter the last prefill layer summed its attention output in BF16 instead of FP32.
-- **Pictures:** with the BF16 drafter the plan lacks a few MiB. With the Q8_0 drafter it fits by 33 MiB, and then the allocation of the vision tower fails.
-  The target alone passes. On several ranks the target itself refuses pictures.
+- **Pictures** run with the BF16 drafter at `14818b6b3`. With the Q8_0 drafter the plan refuses them at startup, because it now keeps 256 MiB per card free.
+  On several ranks the target itself refuses pictures.
 
 ## GPU runs, December 23
 
-Two H100 NVL cards, product sources of `c9dde6f16` with the GPU placements switched on for the test, Q8_0 drafters, fixed
-depth 3 unless noted. **Speculation is correct on two cards but much slower than ordinary decode, so the placements stay off.**
+Two H100 NVL cards, product sources of `c9dde6f16` with the GPU placements switched on, Q8_0 drafters, fixed depth 3 unless noted.
+Speculation was correct, but still much slower than ordinary decode.
 
 Published weights, `V2_Integration_CUDA_DeepSeekV4RealDrafter_cuda_tp2_*` with the test of `49910dfb4`: cold, fully cached and partly
 cached greedy requests return the tokens and prompt logits of the target-only run, and a seeded top-4 request repeats
-itself after a cache hit. The target-only run uses the exact routed prefill, as speculation does. Each request has 24 tokens:
-
-| Test | Requests | Transactions | Proposals accepted | Transactions with a rejection |
-|---|---|---|---|---|
-| `DSPARK_Text`, Vision-Exp | 6 | 64 | 78 of 180 | 44 |
-| `DSPARK_Vision`, Vision-Exp with a picture | 7 | 77 | 87 of 222 | 60 |
-| `NEXTN_Text`, V4-Flash | 6 | 70 | 72 of 196 | 56 |
+itself after a cache hit. The target-only run uses the exact routed prefill, as speculation does.
 
 Tiny models: `VerifierPreSumReplay`, `DSparkParentReplay`, `DSparkCompactVerifierReplay`, `ExactVerifierPublishedSharedReplay` and
 `PackedPrefillPostAttentionReplay` passed, as did all 13 one-card cases of `V2_Integration_CUDA_DeepSeekV4Speculation_*`.
@@ -159,30 +196,4 @@ Tiny models: `VerifierPreSumReplay`, `DSparkParentReplay`, `DSparkCompactVerifie
 **Two cards with two CPU ranks** ended with a driver fault (Xid 43) at `9eab0de7b`: the verifier's second grid stopped the device on every route owned by a
 CPU expert. `20fee58bb` lets it skip those routes; `V2_Integration_CUDA_DeepSeekV4MappedVerifierPostReplay` covers it.
 
-**Changed after these runs, never run on a GPU:** `e6a17b881` and `4e1ac6610` give the verifier's BF16 projections in both grids a tile that
-shares each weight read between up to four rows and needs no block join per step. An emulation of the tile on the CPU matches serial
-decode's sum in all 81,144 cells, and the kernels compile for sm_80, 86, 89, 90, 120 and 121 without spills. The gain is unknown.
-The correctness and speed results above do not cover these two commits.
-
-## GPU runs, December 22
-
-All on H100 NVL cards with Q8_0 drafters, fixed depth 3 unless noted. No run has qualified a placement.
-
-- **One card, tiny models (`73cae250c` without its prefill-chunk fix):** 9 of 9 `V2_Integration_CUDA_DeepSeekV4Speculation_*` cases passed.
-  Fixed and adaptive greedy output, and the sampled program restricted to one token, equal serial decode for both drafters.
-- **Two cards, V4-Flash with NextN (`73cae250c`):** 96 readable tokens in 30 transactions, 65 of 90 proposals
-  accepted. The same request with `--no-mtp` was not run, so equality with ordinary decode is unproven.
-- **Two cards, Vision-Exp with DSpark:** no output yet. The verifier rejected the target's BF16 shared experts. It now
-  evaluates BF16, FP16 and FP32 shared experts with the arithmetic of serial decode. The kernel replay of BF16 and FP32
-  passed on an H100 at a small shape (`V2_Integration_CUDA_DeepSeekV4PackedPrefillPostAttentionReplay`); no model has run it.
-- **Compute nodes:** the retained verifier widths are branches of one native SWITCH, of which one runs. A width had 606 nodes,
-  the NextN draft 48 and its context append 20, against the limit of 1024 per graph scope.
-- Pinning host memory failed during the two-card runs, so they give no load or first-token times.
-
-Since then a verifier layer records two persistent grids on every CUDA placement, like ordinary decode. The one before the
-attention sum (`deepSeekV4VerifierPreSum`) joins ingress, key packing, compression, index selection, attention and output
-projection, which were 6 launches on a window layer, 8 on a ratio-128 layer and 14 on a ratio-4 layer. It compiles for
-sm_80, 86, 89, 90, 120 and 121 without spills.
-
-Open: whole-model speed against `--no-mtp` on the CPU. On GPUs a faster verifier and drafter, a cost table for the adaptive depth and the
-mixed placement.
+Open: whole-model speed against `--no-mtp` on the CPU.

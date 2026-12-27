@@ -6189,6 +6189,80 @@ namespace llaminar2::cpu::native_quantised
 
         if (use_decode_equivalent_kpart)
         {
+#if defined(__AVX2__)
+            if (use_avx2 && !use_avx512 &&
+                verifier_policy_override == VerifierRowsPolicy::Auto &&
+                packed.usesSignedInt8SingleScale() && !packed.is_superblock && !packed.is_asymmetric &&
+                M >= 8 && serial_cfg.k_tiles > 1 && N_chunks > 0 &&
+                N_chunks * serial_cfg.k_tiles >= num_threads)
+            {
+                const int k_tiles = serial_cfg.k_tiles;
+                const int bpt = (K_blocks + k_tiles - 1) / k_tiles;
+                const size_t needed_partials =
+                    static_cast<size_t>(N_chunks) * static_cast<size_t>(k_tiles) *
+                    static_cast<size_t>(M) * 64u;
+                if (partial_storage.size() >= needed_partials)
+                {
+                    // 32-row L1d-tiled Q8_0 K-partitioned AVX2 prefill (e.g. hc_down M=576 N=256 K=8192):
+                    // each (chunk, kt) task streams one K-tile of weights once across all M rows using
+                    // projectSignedQ8PrefillChunkTileToBaseAVX2 (320+ GMAC/s vs 168 GMAC/s pairwise),
+                    // then reduces kt=0..k_tiles-1 in exact ascending order (0-ULP bit-identical!).
+                    const int total_prod = N_chunks * k_tiles;
+                    const bool ordered =
+                        packed.numerical_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert;
+                    auto run_kpart_q8 = [&]() {
+#pragma omp for schedule(static)
+                        for (int task = 0; task < total_prod; ++task)
+                        {
+                            const int chunk = task / k_tiles;
+                            const int kt = task % k_tiles;
+                            const int kb0 = kt * bpt;
+                            const int kb1 = std::min(kb0 + bpt, K_blocks);
+                            const int cols = std::min(64, N - chunk * 64);
+                            float *pbase = partial_storage.data() +
+                                static_cast<size_t>(task) * static_cast<size_t>(M) * 64u;
+                            projectSignedQ8PrefillChunkTileToBaseAVX2(
+                                packed, A_q8_all, pbase, chunk, kb0, kb1, 64u, cols, false, row_grid);
+                        }
+                        const int total_red = M * N_chunks;
+#pragma omp for schedule(static)
+                        for (int rtask = 0; rtask < total_red; ++rtask)
+                        {
+                            const int m = rtask / N_chunks;
+                            if (!row_grid.active(m))
+                                continue;
+                            const int chunk = rtask % N_chunks;
+                            const int cols = std::min(64, N - chunk * 64);
+                            float *dst = C + static_cast<size_t>(m) * static_cast<size_t>(ldc) +
+                                         static_cast<size_t>(chunk) * 64u;
+                            for (int c = 0; c < cols; c += 8)
+                            {
+                                const int rem = cols - c;
+                                auto load_p = [&](int kt) noexcept -> __m256 {
+                                    const float *src = partial_storage.data() +
+                                        (static_cast<size_t>(chunk * k_tiles + kt) * static_cast<size_t>(M) +
+                                         static_cast<size_t>(m)) * 64u + c;
+                                    return _mm256_loadu_ps(src);
+                                };
+                                __m256 acc = load_p(0);
+                                for (int kt = 1; kt < k_tiles; ++kt)
+                                    acc = ordered ? addOrderedAVX2(acc, load_p(kt)) : _mm256_add_ps(acc, load_p(kt));
+                                if (rem >= 8)
+                                    _mm256_storeu_ps(dst + c, acc);
+                                else
+                                {
+                                    alignas(32) float tail[8];
+                                    _mm256_store_ps(tail, acc);
+                                    std::memcpy(dst + c, tail, static_cast<size_t>(rem) * sizeof(float));
+                                }
+                            }
+                        }
+                    };
+                    OMP_WORKSHARE_REGION(run_kpart_q8);
+                    return;
+                }
+            }
+#endif
             gemm_native_quantised_preq_decode_equivalent_rows(
                 packed,
                 A_q8_all,
@@ -6302,7 +6376,24 @@ namespace llaminar2::cpu::native_quantised
             return;
         }
 
-        // N-major GEMM path: each N block owns all two-row tiles.
+        // N-major GEMM path: each N block owns all row tiles.
+        const bool use_avx2_q8_4row_ktiled =
+            !use_avx512 && use_avx2 && M >= 4 &&
+            !packed.is_asymmetric &&
+            packed.usesSignedInt8SingleScale();
+        const bool use_avx2_plain_nibble_ktiled =
+            !use_avx512 && use_avx2 && M >= 4 &&
+            packed.encoding == CPUNativeQuantisedEncoding::NibbleLUT;
+        const bool use_avx2_q6k_ktiled =
+            !use_avx512 && use_avx2 && M >= 4 &&
+            packed.usesQ6KNativeDualScale();
+        const bool use_avx2_q5_ktiled =
+            !use_avx512 && use_avx2 && M >= 4 &&
+            packed.encoding == CPUNativeQuantisedEncoding::Q5NativeSingleScale;
+        const bool use_avx2_compact_ktiled =
+            !use_avx512 && use_avx2 && M >= 4 &&
+            packed.usesCompactMultiScale() &&
+            packed.codebook_id >= 9 && packed.codebook_id <= 17;
         auto do_compute = [&]()
         {
 #pragma omp for schedule(static)
@@ -6310,6 +6401,71 @@ namespace llaminar2::cpu::native_quantised
             {
                 int chunk_start = block_idx * n_block_chunks;
                 int chunk_count = std::min(n_block_chunks, N_chunks - chunk_start);
+
+                if (use_avx2_q8_4row_ktiled)
+                {
+                    for (int ci = 0; ci < chunk_count; ++ci)
+                    {
+                        const int chunk = chunk_start + ci;
+                        const int n_cols_actual = std::min(64, N - chunk * 64);
+                        projectSignedQ8PrefillChunkTileAVX2(
+                            packed, A_q8_all, C, chunk, 0, K_blocks, ldc,
+                            n_cols_actual, /*accumulate_initial=*/false, row_grid);
+                    }
+                    continue;
+                }
+                if (use_avx2_plain_nibble_ktiled)
+                {
+                    for (int ci = 0; ci < chunk_count; ++ci)
+                    {
+                        const int chunk = chunk_start + ci;
+                        const int n_cols_actual = std::min(64, N - chunk * 64);
+                        projectPlainNibblePrefillChunkTileToBaseAVX2(
+                            packed, A_q8_all, C + static_cast<std::size_t>(chunk) * 64u, chunk,
+                            0, K_blocks, static_cast<std::size_t>(ldc), n_cols_actual,
+                            /*accumulate_initial=*/false, row_grid, decode_lut_256);
+                    }
+                    continue;
+                }
+                if (use_avx2_q6k_ktiled)
+                {
+                    for (int ci = 0; ci < chunk_count; ++ci)
+                    {
+                        const int chunk = chunk_start + ci;
+                        const int n_cols_actual = std::min(64, N - chunk * 64);
+                        projectQ6KPrefillChunkTileToBaseAVX2(
+                            packed, A_q8_all, C + static_cast<std::size_t>(chunk) * 64u, chunk,
+                            0, K_blocks, static_cast<std::size_t>(ldc), n_cols_actual,
+                            /*accumulate_initial=*/false, row_grid);
+                    }
+                    continue;
+                }
+                if (use_avx2_q5_ktiled)
+                {
+                    for (int ci = 0; ci < chunk_count; ++ci)
+                    {
+                        const int chunk = chunk_start + ci;
+                        const int n_cols_actual = std::min(64, N - chunk * 64);
+                        projectQ5PrefillChunkTileToBaseAVX2(
+                            packed, A_q8_all, C + static_cast<std::size_t>(chunk) * 64u, chunk,
+                            0, K_blocks, static_cast<std::size_t>(ldc), n_cols_actual,
+                            /*accumulate_initial=*/false, row_grid);
+                    }
+                    continue;
+                }
+                if (use_avx2_compact_ktiled)
+                {
+                    for (int ci = 0; ci < chunk_count; ++ci)
+                    {
+                        const int chunk = chunk_start + ci;
+                        const int n_cols_actual = std::min(64, N - chunk * 64);
+                        multi_scale::avx2_compact::projectCompactMultiScalePrefillChunkTileToBaseAVX2(
+                            packed, A_q8_all, C + static_cast<std::size_t>(chunk) * 64u, chunk,
+                            0, K_blocks, static_cast<std::size_t>(ldc), n_cols_actual,
+                            /*accumulate_initial=*/false, row_grid);
+                    }
+                    continue;
+                }
 
                 for (int kt = 0; kt < num_k_tiles; ++kt)
                 {
@@ -6725,7 +6881,68 @@ namespace llaminar2::cpu::native_quantised
                     M >= 6 &&
                     packed.usesSignedInt8SingleScale() &&
                     !packed.is_asymmetric;
-                const int row_tile_width = use_q8_six_row ? 6 : schedule.physical_row_tile;
+                const bool use_q8_four_row_avx2 =
+                    !publish_verifier_route &&
+                    !use_avx512 &&
+                    use_avx2 &&
+                    M >= 4 &&
+                    !packed.is_asymmetric &&
+                    packed.usesSignedInt8SingleScale();
+                const bool use_avx2_kpart_ktiled =
+                    !publish_verifier_route &&
+                    !use_avx512 &&
+                    use_avx2 &&
+                    row_grid.liveRows() >= 8 &&
+                    N_chunks * k_tiles >= std::max(1, omp_get_num_threads()) &&
+                    (use_q8_four_row_avx2 ||
+                     packed.encoding == CPUNativeQuantisedEncoding::NibbleLUT ||
+                     packed.usesQ6KNativeDualScale() ||
+                     packed.encoding == CPUNativeQuantisedEncoding::Q5NativeSingleScale ||
+                     (packed.usesCompactMultiScale() && packed.codebook_id >= 9 && packed.codebook_id <= 17));
+                if (use_avx2_kpart_ktiled)
+                {
+                    // K-tiled L1d-resident prefill per (chunk, kt) task: reads/decodes each weight
+                    // block once across all live rows instead of re-reading per 2/4-row tile,
+                    // then falls through to the exact ordered K-tile reduction below.
+                    const int total_ck = N_chunks * k_tiles;
+                    const std::size_t row_stride =
+                        static_cast<std::size_t>(N_chunks) * static_cast<std::size_t>(k_tiles) * 64u;
+#pragma omp for schedule(static)
+                    for (int ck = 0; ck < total_ck; ++ck)
+                    {
+                        const int chunk = ck / k_tiles;
+                        const int kt = ck % k_tiles;
+                        const int kb_start = orderedKTileBegin(kt, k_blocks_per_tile, K_blocks);
+                        const int kb_end = std::min(kb_start + k_blocks_per_tile, K_blocks);
+                        float *chunk_base = partial_sums +
+                            (static_cast<std::size_t>(chunk) * static_cast<std::size_t>(k_tiles) +
+                             static_cast<std::size_t>(kt)) * 64u;
+                        if (use_q8_four_row_avx2)
+                            projectSignedQ8PrefillChunkTileToBaseAVX2(
+                                packed, A_q8_all, chunk_base, chunk, kb_start, kb_end,
+                                row_stride, 64, /*accumulate_initial=*/false, row_grid);
+                        else if (packed.encoding == CPUNativeQuantisedEncoding::NibbleLUT)
+                            projectPlainNibblePrefillChunkTileToBaseAVX2(
+                                packed, A_q8_all, chunk_base, chunk, kb_start, kb_end,
+                                row_stride, 64, /*accumulate_initial=*/false, row_grid, decode_lut_256);
+                        else if (packed.usesQ6KNativeDualScale())
+                            projectQ6KPrefillChunkTileToBaseAVX2(
+                                packed, A_q8_all, chunk_base, chunk, kb_start, kb_end,
+                                row_stride, 64, /*accumulate_initial=*/false, row_grid);
+                        else if (packed.encoding == CPUNativeQuantisedEncoding::Q5NativeSingleScale)
+                            projectQ5PrefillChunkTileToBaseAVX2(
+                                packed, A_q8_all, chunk_base, chunk, kb_start, kb_end,
+                                row_stride, 64, /*accumulate_initial=*/false, row_grid);
+                        else
+                            multi_scale::avx2_compact::projectCompactMultiScalePrefillChunkTileToBaseAVX2(
+                                packed, A_q8_all, chunk_base, chunk, kb_start, kb_end,
+                                row_stride, 64, /*accumulate_initial=*/false, row_grid);
+                    }
+                }
+                else
+                {
+                const int row_tile_width = use_q8_six_row ? 6
+                    : (use_q8_four_row_avx2 ? 4 : schedule.physical_row_tile);
                 const int row_tile_count =
                     row_grid.tiles(row_tile_width);
                 const int total_shared_tile_tasks =
@@ -6760,6 +6977,25 @@ namespace llaminar2::cpu::native_quantised
                     const Q8_1Block *row0_q8 =
                         A_q8_all + static_cast<size_t>(row0) * K_blocks;
                     float *dst0 = partial_for_row(row0);
+
+                    if (use_q8_four_row_avx2 && tile_rows == 4)
+                    {
+                        projectSignedQ8AVX2<4>(
+                            packed,
+                            std::array{row0_q8, row0_q8 + K_blocks, row0_q8 + 2 * K_blocks, row0_q8 + 3 * K_blocks},
+                            std::array{dst0, partial_for_row(row0 + 1), partial_for_row(row0 + 2), partial_for_row(row0 + 3)},
+                            chunk, kb_start, kb_end, /*accumulate=*/false);
+                        continue;
+                    }
+                    if (use_q8_four_row_avx2 && tile_rows == 3)
+                    {
+                        projectSignedQ8AVX2<3>(
+                            packed,
+                            std::array{row0_q8, row0_q8 + K_blocks, row0_q8 + 2 * K_blocks},
+                            std::array{dst0, partial_for_row(row0 + 1), partial_for_row(row0 + 2)},
+                            chunk, kb_start, kb_end, /*accumulate=*/false);
+                        continue;
+                    }
 
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
                     if (use_q8_six_row && tile_rows == 6)
@@ -6879,6 +7115,7 @@ namespace llaminar2::cpu::native_quantised
                         gemv_avx2_chunk_non_nibble(
                             packed, row0_q8, dst0, chunk, kb_start, kb_end);
                     }
+                }
                 }
 
 #pragma omp for schedule(static)
@@ -8602,9 +8839,22 @@ namespace llaminar2::cpu::native_quantised
             // dense row bundles keep cache-sharing tiles on the same core.
             // This changes only ownership of disjoint outputs, never their
             // arithmetic policy, physical kernels, or increasing-K order.
-            const size_t workshare_chunk = std::max<size_t>(1,
-                std::min(shared_weight_task_run,
-                         total_full_k_tasks / static_cast<size_t>(num_threads)));
+            bool all_rows_one = true;
+            for (int p = 0; p < num_descs; ++p)
+            {
+                if (plans[static_cast<size_t>(p)].rows != 1)
+                {
+                    all_rows_one = false;
+                    break;
+                }
+            }
+            const size_t workshare_chunk = (all_rows_one &&
+                    total_full_k_tasks >= static_cast<size_t>(num_threads) * 2u)
+                ? std::max<size_t>(1, (total_full_k_tasks + static_cast<size_t>(num_threads) - 1u) /
+                                          static_cast<size_t>(num_threads))
+                : std::max<size_t>(1,
+                    std::min(shared_weight_task_run,
+                             total_full_k_tasks / static_cast<size_t>(num_threads)));
             if ((!omp_in_parallel() || omp_get_thread_num() == 0) &&
                 PerfStatsCollector::isDomainEnabled("kernel"))
                 PerfStatsCollector::addCounter("kernel",
@@ -11064,6 +11314,82 @@ namespace llaminar2::cpu::native_quantised
                 "CPU NativeQuantised fused decode bundle was rejected");
         }
     }
+
+#if defined(__AVX2__)
+    /**
+     * @brief Contiguous full-K AVX2 M=1 bundle workshare inside an active team (no trailing barrier).
+     *
+     * Eliminates cyclic `schedule(static, 1)` DRAM bank thrashing and per-layer fused-row planning
+     * across non-Q8_0 multi-projection decode bundles (e.g. Q4_K/Q5_K/Q6_K gdn_2_qkvz, qsa_2_qkv_key,
+     * shared_gate+up). Every worker executes a contiguous chunk range `[c_begin, c_end)` using the
+     * exact same leaf kernels and full-K order (`0..k_blocks`) as serial decode (0-ULP bit-identical).
+     * Returns true if executed, false if any descriptor requires K-partitioning or unsupported path.
+     */
+    inline bool gemv_native_quantised_bundle_avx2_contiguous_in_team(
+        const Q8_1Block *__restrict active_q8,
+        const FusedGemvDesc *descs,
+        int num_descs,
+        int k_blocks,
+        int on_cols_desc_idx = -1,
+        void (*on_cols_written)(int col_begin, int col_end, void *ctx) = nullptr,
+        void *on_cols_ctx = nullptr)
+    {
+        if (!active_q8 || !descs || num_descs < 1 || num_descs > 8 || k_blocks <= 0)
+            return false;
+        const int nt = std::max(1, omp_get_num_threads());
+        const auto &cache = CPUExecutionGeometry::local().cache;
+        std::array<int, 8> chunk_ends{};
+        __m256i luts[8];
+        int total_chunks = 0;
+        for (int p = 0; p < num_descs; ++p)
+        {
+            const auto &d = descs[p];
+            if (!d.packed || !d.output || d.bias != nullptr || d.N <= 0 ||
+                d.packed->blocks_per_row != k_blocks)
+                return false;
+            const int policy_n = d.policy_n > 0 ? d.policy_n : d.N;
+            const auto cfg = serialTileConfigForPreparedProjection(
+                d.packed->preparedFootprint(), d.packed->codebook_id,
+                d.packed->numerical_policy, policy_n, d.packed->K, nt, cache);
+            if (nativeQuantisedUsesKPartitions(cfg.k_tiles))
+                return false;
+            total_chunks += (d.N + 63) / 64;
+            chunk_ends[static_cast<size_t>(p)] = total_chunks;
+            luts[static_cast<size_t>(p)] = d.packed->usesNibbleLUT()
+                ? build_decode_lut_avx2_for_codebook(d.packed->codebook_id)
+                : _mm256_setzero_si256();
+        }
+        if (total_chunks < nt)
+            return false;
+        const int tid = omp_get_thread_num();
+        const int c_base = total_chunks / nt;
+        const int c_rem = total_chunks % nt;
+        const int c_begin = tid * c_base + std::min(tid, c_rem);
+        const int c_end = c_begin + c_base + (tid < c_rem ? 1 : 0);
+        int p = 0;
+        for (int gc = c_begin; gc < c_end; ++gc)
+        {
+            while (p + 1 < num_descs && gc >= chunk_ends[static_cast<size_t>(p)])
+                ++p;
+            const int prev_end = (p > 0) ? chunk_ends[static_cast<size_t>(p - 1)] : 0;
+            const int local_chunk = gc - prev_end;
+            const auto &d = descs[p];
+            const int col_start = local_chunk * 64;
+            const int valid = std::min(64, d.N - col_start);
+            alignas(32) float tail[64];
+            float *dst = (valid == 64) ? (d.output + col_start) : tail;
+            if (d.packed->usesNibbleLUT())
+                gemv_avx2_chunk_native(*d.packed, active_q8, dst, local_chunk, 0, k_blocks, luts[static_cast<size_t>(p)], false);
+            else
+                gemv_avx2_chunk_non_nibble(*d.packed, active_q8, dst, local_chunk, 0, k_blocks, false);
+            if (valid < 64)
+                std::memcpy(d.output + col_start, tail, static_cast<size_t>(valid) * sizeof(float));
+            if (p == on_cols_desc_idx && on_cols_written != nullptr)
+                on_cols_written(col_start, col_start + valid, on_cols_ctx);
+        }
+        return true;
+    }
+#endif
 
     // =========================================================================
     // Fused multi-input GEMV (single OMP region, different Q8_1 input per desc)

@@ -563,6 +563,10 @@ namespace llaminar2
         bool prefillPublishesQ8(DeviceId device, int rows, int batch_size, int width,
                                 const TensorBase *activation, const TensorBase *next_weights) const;
 
+        /** @brief From here to the end of this forward every stage keeps the chunk's row capacity, but takes its live count from @p count.
+         * The caller proves that a stage recorded before publishes it. The enclosing PrefillCollectiveRowsScope restores the chunk's count. */
+        void narrowPrefillCollectiveRows(const std::int32_t *count);
+
         bool hasLayerWeightSource() const;
         bool hasDecodeReplicatedDenseWeightSource() const;
         std::string describeDecodeReplicatedDenseBindingState() const;

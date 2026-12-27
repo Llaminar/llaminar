@@ -184,6 +184,85 @@ namespace llaminar2::cpu::native_quantised
     }
 
     /**
+     * @brief Compile-time-specialized variant of @ref accumulateSingleScaleBlockAVX2.
+     *
+     * Hoists the GPU-aligned vs BackendNative branch out of inner K-block loops so
+     * BackendNative paths emit clean FMA sequences without per-block policy branches
+     * while remaining 0-ULP bit-identical to @ref accumulateSingleScaleBlockAVX2.
+     */
+    template <CPUProjectionNumericalPolicy Policy>
+    LLAMINAR_GPU_ALIGNED_EXPERT_EXACT_FP_AVX2
+    inline __m256 accumulateSingleScaleBlockAVX2Static(
+        __m256 accumulator,
+        __m256i dot,
+        __m256 weight_scale,
+        float activation_scale) noexcept
+    {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#pragma clang fp reassociate(off)
+#endif
+        const __m256 activation = _mm256_set1_ps(activation_scale);
+        const __m256 dot_fp32 = _mm256_cvtepi32_ps(dot);
+        if constexpr (Policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
+        {
+            const __m256 combined_scale = persistRoundedAVX2(
+                _mm256_mul_ps(activation, weight_scale));
+            const __m256 contribution = persistRoundedAVX2(
+                _mm256_mul_ps(combined_scale, dot_fp32));
+            return addOrderedAVX2(accumulator, contribution);
+        }
+        const __m256 combined_scale =
+            _mm256_mul_ps(activation, weight_scale);
+        return _mm256_fmadd_ps(dot_fp32, combined_scale, accumulator);
+    }
+
+    /**
+     * @brief Compile-time-specialized variant of @ref accumulateCorrectedSingleScaleBlockAVX2.
+     */
+    template <CPUProjectionNumericalPolicy Policy>
+    LLAMINAR_GPU_ALIGNED_EXPERT_EXACT_FP_AVX2
+    inline __m256 accumulateCorrectedSingleScaleBlockAVX2Static(
+        __m256 accumulator,
+        __m256i dot,
+        __m256 weight_scale,
+        std::int32_t activation_sum,
+        __m256 weight_min,
+        float activation_scale) noexcept
+    {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#pragma clang fp reassociate(off)
+#endif
+        const __m256 activation = _mm256_set1_ps(activation_scale);
+        const __m256 dot_fp32 = _mm256_cvtepi32_ps(dot);
+        if constexpr (Policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
+        {
+            const __m256 scaled_weight = persistRoundedAVX2(
+                _mm256_mul_ps(activation, weight_scale));
+            const __m256 dot_contribution = persistRoundedAVX2(
+                _mm256_mul_ps(scaled_weight, dot_fp32));
+            const __m256 scaled_min = persistRoundedAVX2(
+                _mm256_mul_ps(activation, weight_min));
+            const __m256 correction = persistRoundedAVX2(
+                _mm256_mul_ps(
+                    scaled_min,
+                    _mm256_set1_ps(static_cast<float>(activation_sum))));
+            const __m256 completed_block = persistRoundedAVX2(
+                addOrderedAVX2(dot_contribution, correction));
+            return addOrderedAVX2(accumulator, completed_block);
+        }
+        accumulator = _mm256_fmadd_ps(
+            dot_fp32,
+            _mm256_mul_ps(activation, weight_scale),
+            accumulator);
+        const __m256 activation_correction = _mm256_set1_ps(
+            static_cast<float>(activation_sum) * activation_scale);
+        return _mm256_fmadd_ps(
+            activation_correction, weight_min, accumulator);
+    }
+
+    /**
      * @brief Append one asymmetric 32-value block to eight AVX2 output lanes.
      * @param accumulator Running FP32 output lanes.
      * @param dot Exact signed INT32 dot products.

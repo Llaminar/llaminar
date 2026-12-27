@@ -148,15 +148,18 @@ class ToolchainCacheTests(unittest.TestCase):
     def test_dedicated_avx512_cache_miss_uses_the_persistent_builder(self):
         """A warm AVX512 worker can produce a verified OCI image without a remote SDK round-trip."""
         action = yaml.safe_load((ROOT / ".github/actions/cache-toolchain/action.yml").read_text())
-        checkpoint, avx512, avx2 = [step for step in action["runs"]["steps"]
-                                    if step.get("with", {}).get("target") in {"gpu-sdk", "toolchain"}
-                                    and "NEON" not in step["if"]]
+        checkpoint, avx512, avx2, amx = [step for step in action["runs"]["steps"]
+                                         if step.get("with", {}).get("target") in {"gpu-sdk", "toolchain"}
+                                         and "NEON" not in step["if"]]
         self.assertNotIn("inputs.cpu-isa == 'AVX512'", checkpoint["if"])
         self.assertIn("inputs.cpu-isa == 'both'", checkpoint["if"])
         self.assertIn("inputs.cpu-isa == 'AVX2'", checkpoint["if"])
+        self.assertIn("inputs.cpu-isa == 'AMX'", checkpoint["if"])
         self.assertEqual(avx512["with"]["cache-from"], "type=registry,ref=${{ steps.cache.outputs.image }}-avx512")
         self.assertIn("type=oci,", avx512["with"]["outputs"])
         self.assertIn("type=gha,", avx2["with"]["cache-from"])
+        self.assertEqual(amx["with"]["build-args"], "LLAMINAR_CPU_ISA=AMX")
+        self.assertIn("type=gha,", amx["with"]["cache-from"])
 
     def test_dependency_key_survives_source_edits_and_rejects_each_dependency_change(self):
         before = cache.identity(self.tree, "AVX512")

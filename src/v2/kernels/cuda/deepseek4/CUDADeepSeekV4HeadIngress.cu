@@ -99,17 +99,17 @@ namespace
     }
 
     /**
-     * @brief The same program for the one row of a decode step, spread over 32 workers.
+     * @brief The same program for one decode row or the few rows of a grouped target forward, spread over 32 workers per row.
      *
      * Four mixers with 16,384 inputs each are 262 KB of weights, but on the tiles of the general program they are one block that walks through 64
      * dependent steps. With the read behind it, also one block, that took 85 us per token on an H100. Here worker w owns the eight summation chains
      * 8w .. 8w + 7 of every 256-chain dot product and the columns that feed them, as in CUDADeepSeekV4FlowResidual.cuh. Each chain still adds its
      * products in ascending order, and every fold is the 128, 64, ..., 1 tree of the general program, so all results keep their bits.
-     * The hidden row is written last. Until then its memory carries the partial sums from one grid barrier to the next.
+     * The hidden row is written last. Until then its memory carries the partial sums from one grid barrier to the next. Rows share nothing but the barriers.
      */
     namespace head_row
     {
-        constexpr unsigned kWorkers = 32, kChains = 8, kCopies = 4, kNorm = kCopies, kSums = kCopies + 1u, kMaxQuarter = 16;
+        constexpr unsigned kWorkers = 32, kMaxRows = 8, kChains = 8, kCopies = 4, kNorm = kCopies, kSums = kCopies + 1u, kMaxQuarter = 16;
         static_assert(kWorkers * kChains == threads);
         struct Scratch
         {
@@ -132,12 +132,12 @@ namespace
             for (int d = 16; d; d >>= 1) x = __fadd_rn(x, __shfl_down_sync(0xffffffffu, x, d));
             return x;
         }
-        /** @return Whether the memory and the shape of a decode row fit this form. */
+        /** @return Whether the memory and the shape of the rows fit this form. The sum of the FFN arrives here for a single row only. */
         inline bool admits(const HeadIngressBinding &b, const HeadWork &work)
         {
             const auto &h = b.read;
             const auto &mixer = work.mix.projections[0];
-            return !b.rows.countOwner() && b.rows.physicalRows() == 1 && !b.tape && !b.prior.cohort.topK && h.hc == int(kCopies) && h.gain &&
+            return !b.rows.countOwner() && b.rows.physicalRows() <= int(kMaxRows) && !b.selectedLength && !b.prior.cohort.topK && h.hc == int(kCopies) && h.gain &&
                    h.hidden % int(threads) == 0 && h.hidden >= int(kSums * threads) && h.hidden <= int(kMaxQuarter * threads) &&
                    mixer.kind == wave::ResidentProjectionEncoding::F32 && !(reinterpret_cast<std::uintptr_t>(mixer.floating) & 15u);
         }
@@ -146,12 +146,19 @@ namespace
     __global__ __launch_bounds__(threads) void terminalHeadRow(const __grid_constant__ HeadWork work)
     {
         using namespace head_row;
-        if (gridDim.x != kWorkers) cuda_detail::invalidDeviceState();
+        const unsigned rows = work.rows.physicalRows(), row = blockIdx.x / kWorkers;
+        if (gridDim.x != kWorkers * rows || (rows > 1u && work.prior.sum.endpoints)) cuda_detail::invalidDeviceState();
         const auto grid = cooperative_groups::this_grid();
         __shared__ Scratch s;
-        const auto &write = work.prior.write;
-        const auto &read = work.read;
-        const unsigned t = threadIdx.x, worker = blockIdx.x, width = read.hidden, quarter = width / threads, steps = kCopies * quarter;
+        auto write = work.prior.write;
+        auto read = work.read;
+        const unsigned width = read.hidden;
+        write.trunk += std::size_t(row) * kCopies * width;
+        write.output += std::size_t(row) * kCopies * width;
+        write.post += row * kCopies;
+        write.comb += row * kCopies * kCopies;
+        read.output += std::size_t(row) * width;
+        const unsigned t = threadIdx.x, worker = blockIdx.x % kWorkers, quarter = width / threads, steps = kCopies * quarter;
         const unsigned q = t >> 3, j = t & 7u, column = threads * q + kChains * worker + j; // of threads 0 .. 8 quarter - 1
         const bool owns = q < quarter;
         // ---- residual streams, and beside them the weights: 16 bytes per load, all requested before the first store
@@ -161,7 +168,7 @@ namespace
             {
                 namespace inlined = ::llaminar2::cuda::inline_rank_sum;
                 const auto &sum = work.prior.sum;
-                float value = work.prior.column(column);
+                float value = work.prior.column(row * width + column);
                 unsigned epoch = 0u;
                 inlined::FirstLook look;
                 if (sum.endpoints)
@@ -189,6 +196,14 @@ namespace
                 }
 #pragma unroll
                 for (unsigned k = 0; k < kCopies; ++k) write.output[k * width + column] = y[k];
+                if (work.tape.bank)
+                {
+                    // The capture keeps every row of a fixed forward: publishDSparkHCTapeColumn() without a skipped row.
+                    DSparkHCLaneMean mean{.retained = true};
+#pragma unroll
+                    for (unsigned k = 0; k < kCopies; ++k) mean(int(k), y[k]);
+                    work.tape.bank[(std::size_t(row) * work.tape.layers + work.tape.ordinal) * width + column] = __fdiv_rn(mean.value, float(kCopies));
+                }
             }
         }
         else if (const unsigned step = (t - threads / 2u) >> 1; step < steps)
@@ -234,7 +249,7 @@ namespace
         {
             const float rs = cuda_detail::originalRMSInverse(s.value[kNorm], int(steps * threads), read.normEps);
             s.coefficient[t] = math::sigmoid(s.value[t] * rs * read.scale[0] + read.base[t]) + read.hcEps;
-            if (!worker) work.mix.projections[0].output[t] = s.value[t];
+            if (!worker) work.mix.projections[0].output[row * kCopies + t] = s.value[t];
         }
         __syncthreads();
         // ---- collapse of this worker's columns, and the squares of its eight chains
@@ -244,7 +259,6 @@ namespace
 #pragma unroll
             for (unsigned k = 0; k < kCopies; ++k) hidden = fmaf(s.coefficient[k], s.stream[k * quarter + q][j], hidden);
             s.hidden[q][j] = hidden;
-            if (read.mixed) read.mixed[column] = hidden;
         }
         __syncthreads();
         if (t < kChains)
@@ -282,7 +296,7 @@ struct HeadIngressProgram::Impl
 {
     HeadWork work;
     NativeCooperativeKernelAdmission admission;
-    bool row; ///< terminalHeadRow instead of the general program.
+    bool spread; ///< terminalHeadRow instead of the general program.
 };
 
 HeadIngressProgram HeadIngressProgram::prepare(DeviceId device, const HeadIngressBinding &b,
@@ -322,14 +336,14 @@ HeadIngressProgram HeadIngressProgram::prepare(DeviceId device, const HeadIngres
     if (head_row::admits(b, work))
     {
         auto row = Native::prepare(device, reinterpret_cast<const void *>(terminalHeadRow), threads, 0, generation, NativeResidentLaunchPolicy::Cooperative, reserve);
-        if (row.maximumGrid() >= head_row::kWorkers) return HeadIngressProgram(std::make_shared<const Impl>(Impl{work, row, true}));
+        if (row.maximumGrid() >= head_row::kWorkers * unsigned(capacity)) return HeadIngressProgram(std::make_shared<const Impl>(Impl{work, row, true}));
     }
     auto admission = Native::prepare(device, reinterpret_cast<const void *>(terminalHeadIngress), threads, 0,
         generation, NativeResidentLaunchPolicy::Cooperative, reserve);
     return HeadIngressProgram(std::make_shared<const Impl>(Impl{work, admission, false}));
 }
 
-bool HeadIngressProgram::spreadsOneRow() const noexcept { return impl_ && impl_->row; }
+bool HeadIngressProgram::spreadsOneRow() const noexcept { return impl_ && impl_->spread; }
 
 void HeadIngressProgram::record(void *stream, std::uint64_t generation) const
 {
@@ -340,9 +354,9 @@ void HeadIngressProgram::record(void *stream, std::uint64_t generation) const
     auto work = impl_->work;
     auto resident = impl_->admission.maximumGrid();
     void *args[]{&work, &resident};
-    if (impl_->row)
+    if (impl_->spread)
     {
-        Native::launch(impl_->admission, args, head_row::kWorkers, stream, generation);
+        Native::launch(impl_->admission, args, head_row::kWorkers * static_cast<unsigned>(work.rows.physicalRows()), stream, generation);
         return;
     }
     if (!work.rows.countOwner())

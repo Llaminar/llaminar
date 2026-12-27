@@ -53,8 +53,21 @@ namespace
         pa::HostedTicketEndpoints ticket;
         GridVisit visit{};
         const void *staticExperts = nullptr; ///< Fixed descriptor table of a draft layer. Such a layer has no runtime table.
-        std::uint64_t expertHalf = 0;        ///< Which half of the middle width of static experts this participant computes.
     };
+
+    /**
+     * @return Whether the post-attention dataflow computes these arguments on @p grid blocks. The host proves it for the very arguments that it
+     *         records, and one block of the grid tests it once more.
+     */
+    __host__ __device__ __forceinline__ bool admitsPostAttentionArguments(const PackedDecodePostArguments &a, unsigned grid)
+    {
+        using Schedule = decode_flow::PostAttentionSchedule;
+        const auto &h = a.read;
+        return !(grid != Schedule::kGrid || h.hc != 4 || h.hidden != 4096 || h.head || !h.gain || a.mix.kind != native_projection::DecodeKind::F32 ||
+                a.mix.reduction != 16384 || a.mix.columns != 24 || a.routes.selection.experts != int(Schedule::kExperts) || a.routes.selection.topK != int(Schedule::kRoutes) ||
+                a.experts.routed.intermediate != 1024 || a.experts.width != 4096 || !a.sharedFloating.output || a.experts.shared.output ||
+                (reinterpret_cast<std::uintptr_t>(a.routerGate) & 15u));
+    }
 
     /** @brief CTA memory can be recycled only at a paired whole-grid producer/consumer frontier. */
     union PackedDecodePostScratch
@@ -562,7 +575,7 @@ PackedDecodePostAttentionProgram PackedDecodePostAttentionProgram::prepare(Devic
         (b.demand != DecodeDemandPublication::None && b.demand != DecodeDemandPublication::OriginalDeviceLedger) ||
         b.ffnMix.output != h.mixes || b.ffnMix.columns != (h.hc + 2) * h.hc || !h.output || !h.post || !h.comb ||
         (b.runtime != nullptr) == b.staticExperts.has_value() ||
-        (b.staticExperts && (!b.staticExperts->table || b.staticExperts->half > 1u || !b.flow || b.router.hashTable ||
+        (b.staticExperts && (!b.staticExperts->table || !b.flow || b.router.hashTable ||
             b.localOwnership != Owner::FullyReplicatedLocal || b.demand != DecodeDemandPublication::None)) ||
         experts <= 0 || experts > 1024 || topK <= 0 || topK > 16 || topK > experts ||
         (!b.router.hashTable && !b.router.selectionBias) || !std::isfinite(b.router.routeScale) || b.router.routeScale <= 0.f ||
@@ -710,7 +723,7 @@ PackedDecodePostAttentionProgram PackedDecodePostAttentionProgram::prepare(Devic
         .terminal = {b.canonical.data(), topK, b.routed.data(), sharedFloating.output ? sharedFloating.output : shared.output,
             b.combined.data(), t},
         .ticket = ticket, .visit = b.visit,
-        .staticExperts = b.staticExperts ? b.staticExperts->table : nullptr, .expertHalf = b.staticExperts ? b.staticExperts->half : 0u,
+        .staticExperts = b.staticExperts ? b.staticExperts->table : nullptr,
     };
     const auto entry = [&]<bool FloatingRoutes>() -> const void * {
         if (mapped)
@@ -771,6 +784,8 @@ void PackedDecodePostAttentionProgram::record(void *stream, std::uint64_t worksp
     if (impl_->args.staticExperts) throw std::logic_error("DeepSeek-V4 static experts run in the grid for several rows only");
     auto args = impl_->args;
     auto *flow = impl_->flow;
+    if (flow && !admitsPostAttentionArguments(args, impl_->blocks))
+        throw std::logic_error("DeepSeek-V4 post-attention dataflow would be launched with arguments that it does not compute");
     void *params[] = {&args, &flow}; // The programs with phases take the first one only.
     Boundary::launch(impl_->admitted, params, impl_->blocks, stream, workspaceGeneration);
 }

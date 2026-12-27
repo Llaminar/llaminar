@@ -49,12 +49,12 @@ class GroupedBarrierLifetime(unittest.TestCase):
                      'if(threadIdx.x==0u)barrierWait(bank.arrived[k&1],static_cast<unsigned>(k>>1)&1u);',
                      'fence.proxy.async.shared::cta;', '__syncthreads();',
                      'ifconstexpr(Consumer)commitFour(mma,thr,acc,s,panel);',
-                     'issueActivations(bank,p,k+1,stages,active);',
-                     'prefetchPacked<GateUp>(bank,p,k+2,stages);',
+                     'requestLoads<GateUp>(bank,p,k+1,k+2,stages,active);',
                      'ifconstexpr(Consumer)retireFour(acc);', '__syncthreads();', 'parkFragment(')
         self.assertIn('warpgroup_wait<0>();warpgroup_fence_operand(acc);', self.source)
-        self.assertEqual(self.loop.count('prefetchPacked<'), 1)
-        self.assertEqual(self.loop.count('issueActivations('), 1)
+        self.assertEqual(self.loop.count('requestLoads<'), 1)
+        # Whichever thread issues first, one arrival per phase carries every expected byte.
+        self.assertEqual(self.source.count('mbarrier.arrive.expect_tx.shared::cta.b64'), 2)
 
 
 if __name__ == '__main__':
