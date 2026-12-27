@@ -1743,8 +1743,10 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             // window holds all of them once more, which is as much as each body has.
             const auto serving_bodies = [&](auto count) -> std::size_t {
                 const auto &request = *cfg.gpu_serving_request;
+                const std::uint32_t block_drafts = (cfg.dspark_cuda && request.drafts) ? static_cast<std::uint32_t>(request.drafts) : 0u;
                 return 2u * count(serving_step::BodyLimits{static_cast<std::uint32_t>(request.seats), servingKernelRows(profile),
-                    static_cast<std::uint32_t>(request.geometry.chunk_tokens), servingCountedPieces(profile)}, static_cast<std::uint32_t>(request.drafts));
+                    static_cast<std::uint32_t>(request.geometry.chunk_tokens), servingCountedPieces(profile), block_drafts},
+                    static_cast<std::uint32_t>(request.drafts));
             };
             const std::size_t executable_count = cfg.gpu_serving_request
                 ? serving_bodies(serving_step::modelBodyCount)
@@ -3155,7 +3157,8 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             .add(
                 PhysicalMemoryOwner::NativeGraphExecutable,
                 checkedAdd(checkedAdd(captured_graph_bytes, immutable_lookup_executable_bytes, "native lookup terminal close executable"),
-                    cfg.dspark_cuda ? cfg.dspark_cuda->driverReserveBytes() : 0u, "DeepSeek-V4 speculation driver reserve"))
+                    // A paged serving window captures the drafter inside its own priced bodies; it does not keep the standalone ring graphs.
+                    (cfg.dspark_cuda && !cfg.gpu_serving_request) ? cfg.dspark_cuda->driverReserveBytes() : 0u, "DeepSeek-V4 speculation driver reserve"))
             .add(
                 PhysicalMemoryOwner::GraphSnapshotArena,
                 graph_snapshot_bytes)
