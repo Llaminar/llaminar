@@ -173,6 +173,8 @@ DeepSeekV4StateLayout deepSeekV4StateLayout(const DeepSeekV4Config &model, int m
     layout.window = model.window();
     layout.csaPoolRows = ceilDiv(contextTokens, 4);
     layout.hcaPoolRows = ceilDiv(contextTokens, 128);
+    layout.csaBlocks = layout.csaPoolRows;
+    layout.hcaBlocks = layout.hcaPoolRows;
     layout.indexerScoreRows = deepSeekV4IndexerScoreRows(maxRows, contextTokens);
     layout.kv = {model.headDim(), model.ropeDim()};
     layout.indexer = {model.indexerHeadDim(), storage};

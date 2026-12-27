@@ -819,7 +819,9 @@ namespace
             const auto carry = static_cast<std::size_t>(g.stateRows()) * g.projectionWidth();
             addExtent(p.stateKV, carry, kvRole, true, true);
             addExtent(p.stateScore, carry, scoreRole, true, true);
-            const auto bytes = static_cast<std::size_t>(g.poolRows) * g.entryBytes();
+            const auto *const piece = prefill();
+            require(p.poolInPages == (piece && piece->seats), "DeepSeek-V4 ingress has compressed rows in the pages of a session without its seat, or the other way round");
+            const auto bytes = (p.poolInPages ? 1u : static_cast<std::size_t>(g.poolRows)) * g.entryBytes();
             const PoolView pool{p.pool, bytes, {}};
             require(p.pool.tensor && p.pool.tensor->native_type() == TensorType::INT32 &&
                 p.pool.byteOffset <= p.pool.tensor->size_bytes() && bytes <= p.pool.tensor->size_bytes() - p.pool.byteOffset,

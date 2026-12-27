@@ -187,6 +187,8 @@ struct DeepSeekV4StateLayout
     int window = 0;               ///< Raw ring rows per sequence.
     int csaPoolRows = 0;          ///< Compressed pool rows of a ratio-4 layer.
     int hcaPoolRows = 0;          ///< Compressed pool rows of a ratio-128 layer.
+    int csaBlocks = 0, hcaBlocks = 0; ///< Compressed rows that a request can have. More than the pool rows when they lie in the pages of a session.
+    [[nodiscard]] bool inPages() const noexcept { return csaBlocks > csaPoolRows; }
     int indexerScoreRows = 0;     ///< Rows of one bounded indexer scoring pass.
     deepseek4::PackedKVEntryFormat kv;           ///< Raw ring / pool record.
     deepseek4::PackedIndexerKeyFormat indexer;   ///< Indexer pool record.

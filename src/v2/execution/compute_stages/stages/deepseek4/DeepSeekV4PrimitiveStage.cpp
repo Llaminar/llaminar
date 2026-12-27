@@ -213,7 +213,7 @@ DeepSeekV4PrimitiveStage::DeepSeekV4PrimitiveStage(Params params)
                 add(a.stateScore, sz(g.stateRows()), w, Access::Output, "committed_state_score");
             }
             addFP32Weight(a.gain, sz(g.headDim), "gain");
-            add(a.pool, sz(g.poolRows), sz(g.entryBytes() / 4), Access::Output, "pool");
+            add(a.pool, a.poolInPages ? 1u : sz(g.poolRows), sz(g.entryBytes() / 4), Access::Output, "pool");
         },
         [&](const RawStore &a) {
             require(a.format.valid() && a.format.headDim <= deepseek4::kMaxHeadDim, "raw record geometry is invalid");
@@ -226,7 +226,7 @@ DeepSeekV4PrimitiveStage::DeepSeekV4PrimitiveStage(Params params)
             addIntInput(a.positions, rows, "positions");
             add(a.query, rows, sz(a.heads) * sz(a.format.headDim), Access::Input, "query");
             add(a.weights, rows, sz(a.heads), Access::Input, "weights");
-            add(a.pool, sz(a.poolRows), sz(a.format.entryWords()), Access::Input, "pool");
+            add(a.pool, a.poolInPages ? 1u : sz(a.poolRows), sz(a.format.entryWords()), Access::Input, "pool");
             add(a.scores, sz(a.scoreRows), sz(a.poolRows), Access::Output, "scores");
             add(a.selected, rows, sz(a.topK), Access::Output, "selected");
         },
@@ -241,7 +241,7 @@ DeepSeekV4PrimitiveStage::DeepSeekV4PrimitiveStage(Params params)
             if (a.access != deepseek4::CompressedAccess::None)
             {
                 require(a.pool.has_value() && a.ratio > 0, "compressed access requires its pool");
-                add(*a.pool, sz(a.poolRows), sz(a.format.entryWords()), Access::Input, "pool");
+                add(*a.pool, a.poolInPages ? 1u : sz(a.poolRows), sz(a.format.entryWords()), Access::Input, "pool");
             }
             if (a.access == deepseek4::CompressedAccess::Selected)
             {

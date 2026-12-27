@@ -120,6 +120,7 @@ public:
         deepseek4::RopePolicy rope;
         IntBinding pool;                    ///< Persistent packed [poolRows, entryWords] INT32 words.
         CompressorCarry carry = CompressorCarry::SeparatePublication; ///< Exact original row ownership.
+        bool poolInPages = false;           ///< The arena only has a root without rows of a request; they lie in the pages of a session.
     };
     /** @brief Pack the chunk's last @c window kv rows into the persistent window ring. */
     struct RawStore
@@ -143,6 +144,7 @@ public:
         FloatBinding scores; ///< [scoreRows, poolRows] bounded scratch.
         IntBinding selected;                ///< [M, topK].
         int admittedContext = 0;                  ///< Exact context bound, not rounded pool capacity.
+        bool poolInPages = false;           ///< As in CompressorPool.
     };
     /** @brief Sparse sink attention with output de-rotation over chunk kv and packed records. */
     struct SparseAttention
@@ -164,6 +166,7 @@ public:
         std::optional<FloatBinding> splitDecodePartial;
         std::optional<IntInput> tokens;     ///< Vision: chunk token ids (image spans widen the window).
         deepseek4::ImageSentinelIds imageIds{};
+        bool poolInPages = false;           ///< As in CompressorPool.
     };
     /**
      * @brief Publish the forward's real rows to the canonical cache sequence frontier (GPU).

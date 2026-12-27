@@ -1287,6 +1287,11 @@ DeepSeekV4StateLayout DeepSeekV4Graph::stateLayout() const
     if (scores->numel() % blocks != 0)
         throw std::logic_error("DeepSeek-V4 indexer score scratch is not a whole number of pool rows");
     layout.indexerScoreRows = static_cast<int>(scores->numel() / blocks);
+    if (paged && core_.config().default_device.is_gpu())
+    {
+        layout.csaBlocks = static_cast<int>(blocks);
+        layout.hcaBlocks = (context + 127) / 128;
+    }
     return layout;
 }
 
@@ -1574,7 +1579,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
                 // peer binding later must never change ownership or topology.
                 const auto *tpContext = static_cast<ILocalTPContext *>(core_.config().tp_ctx);
                 return GridControl::IndexedCohort{m.heads(), m.outputGroups(), tpContext->degree(), rows,
-                    layout.csaPoolRows, layout.indexerScoreRows, tpContext->hasRankOrderedPeerPush()}.cut();
+                    layout.csaBlocks, layout.indexerScoreRows, tpContext->hasRankOrderedPeerPush()}.cut();
             }
             return policy.ratio ? Cut::JoinedTransposed : Cut::JoinedTransposedWindow;
         }();
@@ -1613,7 +1618,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     {
         const auto formats = ingressFormats();
         deepseek4::declareCountedAttentionIngressWorkspace(graph, core_.modelForwardInput(), composer.ref(normalized),
-            composer.ref(q_a), composer.ref(q_a_norm), composer.ref(q_b), formats, w.indexer_q_b ? layout.csaPoolRows : 0);
+            composer.ref(q_a), composer.ref(q_a_norm), composer.ref(q_b), formats, w.indexer_q_b ? layout.csaBlocks : 0);
     }
     bool lowersIngress = device.is_cuda() && (decode_row || prefill_rows);
 #else
@@ -1634,6 +1639,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     const auto compressedBank = [&](const std::string &name, const std::string &kv_dependency,
                                     const std::string &score_dependency, Stage::CompressorPool operation) {
         operation.carry = carry_policy;
+        operation.poolInPages = layout.inPages();
         return deepseek4::appendCompressedStatePublication(graph, prefix + name,
             {.device = device, .mpi = core_.mpiContext().get(), .rows = stage_rows, .pool = std::move(operation)},
             kv_dependency, score_dependency);
@@ -1644,7 +1650,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     if (policy.ratio != 0)
     {
         const deepseek4::CompressorGeometry geometry{policy.ratio, hd,
-            policy.ratio == 4 ? layout.csaPoolRows : layout.hcaPoolRows, deepseek4::CompressedStream::Attention,
+            policy.ratio == 4 ? layout.csaBlocks : layout.hcaBlocks, deepseek4::CompressedStream::Attention,
             policy.rope.ropeDim};
         pool_rows = geometry.poolRows;
         const auto state_offset = layout.compStateElementOffset(m, layer_idx);
@@ -1671,7 +1677,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
         if (policy.ratio == 4)
         {
             const int ihd = m.indexerHeadDim();
-            const deepseek4::CompressorGeometry indexer_geometry{4, ihd, layout.csaPoolRows,
+            const deepseek4::CompressorGeometry indexer_geometry{4, ihd, layout.csaBlocks,
                 deepseek4::CompressedStream::Indexer, 0, layout.indexer.storage};
             const auto istate = layout.indexerStateElementOffset(m, layer_idx);
             const auto ipool = layout.indexerPoolWordOffset(m, layer_idx);
@@ -1701,9 +1707,9 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
             if (indexer.carry != indexer.pool) bank_writers.push_back(indexer.carry);
             const float weight_scale = 1.0f / std::sqrt(static_cast<float>(ihd) * static_cast<float>(m.indexerHeads()));
             const auto topk = prim(prefix + "idx_topk", Stage::IndexerTopK{m.indexerHeads(), layout.indexer, 4,
-                m.indexerTopK(), layout.csaPoolRows, layout.indexerScoreRows, weight_scale, positions,
+                m.indexerTopK(), layout.csaBlocks, layout.indexerScoreRows, weight_scale, positions,
                 f32(BufferId::DSV4_IDX_Q), f32(BufferId::DSV4_IDX_W), i32at(BufferId::DSV4_IDX_POOL, ipool), f32(BufferId::DSV4_IDX_SCORES),
-                i32(BufferId::DSV4_IDX_SELECTED), core_.config().max_seq_len}, {i_q_rope, i_w, indexer.pool});
+                i32(BufferId::DSV4_IDX_SELECTED), core_.config().max_seq_len, layout.inPages()}, {i_q_rope, i_w, indexer.pool});
 #if defined(HAVE_CUDA) || defined(HAVE_ROCM)
             frontiers.shortlist_node = topk;
             shortlist = composer.ref(topk);
@@ -1728,7 +1734,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
         .operation = Stage::SparseAttention{shard.head_count, layout.kv, m.window(), policy.ratio, m.indexerTopK(), pool_rows,
             access, 1.0f / std::sqrt(static_cast<float>(hd)), policy.rope, positions, f32(BufferId::DSV4_Q),
             f32(BufferId::K_PROJ), raw_ring, pool, selected, gain(w.sinks, "attn_sinks"), f32(BufferId::DSV4_ATTN),
-            split_decode_partial, imageTokens(rows, device), imageSentinelIds()}}),
+            split_decode_partial, imageTokens(rows, device), imageSentinelIds(), layout.inPages()}}),
         device);
     for (const auto &dependency : attention_dependencies) graph.addDependency(prefix + "attention", dependency);
     // The window ring is overwritten only after attention read the previous window.
