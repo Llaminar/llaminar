@@ -24,7 +24,7 @@ both through one interface (`IServingSession`).
 |---|---|---|
 | 1, 2 | `serve` on one CPU participant: every model. Every KV codec, MTP on or off, prefix cache on or off, image prompts | **New** |
 | 3 | `serve` on CUDA or ROCm | One CUDA GPU with the whole model, Qwen3.5-MoE with and without MTP: **New**, without images. Otherwise old. Dense Qwen2, Qwen3 and Qwen3.5 have the code for the pool, but start on neither path while the kernel limit per layer stands: decode has 462 kernels for Qwen2.5-0.5B (224 allowed) and 558 for Qwen3.5-4B (288 allowed) |
-| 4 | `serve` with more than one participant in a rank (TP, PP), or with an ExpertOverlay plan | Old |
+| 4 | `serve` with more than one participant in a rank (TP, PP), or with an ExpertOverlay plan | DeepSeek-V4 Q8 on two CUDA cards that hold all experts: **New**, with RAM and disk below, and with its DSpark drafter (dense matrices BF16 or Q8_0). With the Q8_0 drafter memory allows about 2,048 tokens and three requests, it is slower than no drafter, and a repeated prompt was computed again instead of coming from RAM (open). Otherwise old. A GPU server with a DSpark drafter refuses to start where the pool does not serve it |
 | 5 | `serve` with more than one MPI rank | CPU ranks: **New** for attention and hybrid models. Tensor parallelism with MTP and the disk tier, pipeline stages without them. Routed experts, models with their own state, several stages on one rank, a stage without attention layers: old. Image prompts: refused, also on the old path |
 | 6 | `oneshot`, single-shot and interactive chat | One CPU participant, the GPU of case 3, and the ranks of case 5: **New**. Elsewhere `SingleRequestSession` |
 | 7 | `benchmark` | One CPU participant, the GPU of case 3, and the ranks of case 5: **New** (`BenchmarkSession`). Elsewhere the scalar runner calls and the fixed-group batch calls, with ring KV |
@@ -772,8 +772,6 @@ Added by this PR and used by no production code:
 
 | Piece | Evidence |
 |---|---|
-| `ServingWindowDecodeBridge.h` | No production file includes it |
-| `ServingWindowDecode.h`, `WindowGrant.h`, `RequestIntrinsicCoordinates.h` | Reached only through `IOrchestrationRunner::decodeServingWindow`, which has a base body that returns a diagnostic and no caller |
 | `PhysicalPagePool`: `closeReaders`, `registerRead`, `adoptShared`, `prepareCOW` and what only they use | Only tests, among them the recorded reader and sharing traces |
 
 Each of these gets its first production caller in step 5, or is deleted in
