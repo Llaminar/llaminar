@@ -1795,6 +1795,7 @@ std::unique_ptr<FusedWoProjectionOwner> makePreSumProjection(ComputeGraph &graph
 std::unique_ptr<FusedWoProjectionOwner> makeFusedWoProjectionOwner(ComputeGraph &graph,
     const ExactPrefillIngressRows &rows, const AttentionProjectionFrontier &frontier)
 {
+    rows.requireOwnState();
     const auto cut = originalAttentionProjectionCut(graph, rows.device, frontier,
         rows.bf16AttentionBlock ? NativeRowPayload::PackedBF16Sum : NativeRowPayload::Tensor);
     requirePost(cut.sum && cut.raw && rows.denseGrid,
@@ -1816,6 +1817,7 @@ std::unique_ptr<FusedWoProjectionOwner> makePreSumProjection(ComputeGraph &graph
 void lowerCountedLocalAttentionOutput(ComputeGraph &graph, ExactPrefillIngressRows rows,
     const AttentionProjectionFrontier &frontier)
 {
+    rows.requireOwnState();
     const auto device = rows.device;
     const auto cut = originalAttentionProjectionCut(graph, device, frontier);
     requirePost(!cut.sum && cut.raw, "DeepSeek-V4 whole local output cannot consume a collective or lose raw publication");

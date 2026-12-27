@@ -98,9 +98,9 @@ namespace
 /** @return The chunk's own rows, also where the stages behind the last attention already count fewer. */
 std::optional<deepseek4::ExactPrefillIngressRows> chunkRows(const ForwardInput &input, DeviceId device, const std::int32_t *positions)
 {
-    if (!input.device_prefill_chunk) return std::nullopt;
+    if (!input.device_prefill_chunk && !input.serving_piece_rows_device) return std::nullopt;
     return deepseek4::ExactPrefillIngressRows::from(&input, device,
-        {input.seq_len, NativeIntInput{device, input.device_prefill_chunk->chunk_real_rows_device, 1}}, positions);
+        {input.seq_len, NativeIntInput{device, prefillRowsOwner(input), 1}}, positions);
 }
 }
 #endif
@@ -798,11 +798,19 @@ std::vector<ComputeGraph> DeepSeekV4Graph::buildCUDAExactVerifierFamily(IKVCache
     return family;
 }
 
+deepseek4::PreAttentionSeats DeepSeekV4Graph::servingSeats(int layer) const
+{
+    return deepSeekV4ServingSeats(DeepSeekV4MemoryGeometry::fromConfig(*core_.config().deepseek_v4).withIndexerStorage(deepseek4::indexerStorage(countedRoutedArithmetic())),
+        *serving_body_, layer);
+}
+
 ComputeGraph DeepSeekV4Graph::buildCUDAServingBody(const ForwardInput &input, ForwardOutput &output)
 {
     const auto *body = input.paged_body ? &input.paged_body->binding() : nullptr;
-    if (!body || !body->model || !body->decode || body->width != 1 || body->rows != input.batch_size || input.seq_len != 1 || input.kv_cache || !verifierDecodeRows())
-        throw std::invalid_argument("DeepSeek-V4 serves one token of each request, on the state of a session and with decode rows");
+    const bool piece = body && body->piece;
+    if (!body || !body->model || body->width != 1 || body->rows != input.batch_size * input.seq_len || (piece ? input.batch_size : input.seq_len) != 1 || input.kv_cache ||
+        input.device_prefill_chunk || (piece ? core_.config().deepseek_v4_verifier != nullptr || !hasDenseAttentionTP() : !verifierDecodeRows()))
+        throw std::invalid_argument("DeepSeek-V4 serves a piece of one prompt or one token of each request, on the state of a session");
     struct Scope
     {
         const PagedBodyBinding *&at;
@@ -813,8 +821,9 @@ ComputeGraph DeepSeekV4Graph::buildCUDAServingBody(const ForwardInput &input, Fo
     ForwardInput rows = input;
     rows.batch_size = 1;
     rows.seq_len = rows.real_seq_len = body->rows;
-    rows.bucket_seq_len = 0;
-    rows.execution_role = ForwardExecutionRole::GroupedMTPVerifier;
+    rows.bucket_seq_len = piece ? body->rows : 0;
+    if (piece) rows.sequence_lengths_device = rows.serving_piece_rows_device = &body->piece->rows;
+    else rows.execution_role = ForwardExecutionRole::GroupedMTPVerifier;
     rows.position_offset = rows.token_offset = 0;
     rows.paged_body = nullptr;
     return buildForwardGraph(rows, output);
@@ -1236,7 +1245,7 @@ bool DeepSeekV4Graph::headReadsOneRow(int layer, DeviceId device) const
         cuda_prefill_publication_ == CUDAPrefillPublication::JoinedContext ||
         (cfg.moe.routed_expert_plan && deepseek4::MappedShardDomain::bind(*cfg.moe.routed_expert_plan).has_value()))
         return false;
-    return input->device_prefill_chunk && input->execution_phase == ForwardExecutionPhase::Prefill && input->batch_size == 1 &&
+    return prefillRowsOwner(*input) && input->execution_phase == ForwardExecutionPhase::Prefill && input->batch_size == 1 &&
         input->execution_role == ForwardExecutionRole::MainInference && input->seq_len > 1 && input->bucket_seq_len == input->seq_len &&
         executableForwardSubmissionIntent(input->graph_submission_intent);
 #else
@@ -1494,6 +1503,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
 #ifdef HAVE_CUDA
     auto prefill_rows = deepseek4::ExactPrefillIngressRows::from(
         core_.activeForwardInputConstruction(), device, stage_rows, positions_data);
+    if (prefill_rows && serving_body_) prefill_rows->seats = servingSeats(layer_idx);
     using GridControl = deepseek4::cuda::DenseTPPrefillGridControl;
     const bool countedTP = tp && prefill_rows && !workspace_declaration && device.is_cuda();
     const bool splitIngress = countedTP && deepseek4::deepSeekV4SplitIngressSelected(
@@ -1570,7 +1580,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
                 !core_.arena()->allocateDeviceStorage(id, device) || !root->gpu_data_ptr())
                 throw std::invalid_argument("DeepSeek-V4 terminal row requires its admitted arena root");
             frontiers.terminal_row = root;
-            kept = {static_cast<std::int32_t *>(root->gpu_data_ptr()), core_.modelForwardInput().device_prefill_chunk->chunk_token_ids_device};
+            kept = {static_cast<std::int32_t *>(root->gpu_data_ptr()), static_cast<const std::int32_t *>(core_.modelForwardInput().token_ids_device)};
         }
         prefill_rows->denseGrid = std::make_shared<GridControl>(device, prefill_rows->rows, prefill_rows->positions,
             policy.ratio == 4, cut, family, image, kept);
@@ -1949,7 +1959,7 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
             const auto bank = workspace.preBank(), table = workspace.replacedStateTable();
             firstRows = deepseek4::VerifierDecodeRows{local, root, replaced.byteOffset, replaced.bytes, bank.byteOffset, bank.bytes, table.byteOffset, table.bytes, serving_body_ ? nullptr : verifier_undo_};
             if (serving_body_)
-                firstRows->seats = deepSeekV4ServingSeats(DeepSeekV4MemoryGeometry::fromConfig(*core_.config().deepseek_v4).withIndexerStorage(*verifierDecodeRows()), *serving_body_, layer.layer);
+                firstRows->seats = servingSeats(layer.layer);
             else if (local == 0)
                 for (const auto id : {BufferId::DSV4_RAW_RING, BufferId::DSV4_COMP_RING_KV, BufferId::DSV4_COMP_RING_SCORE, BufferId::DSV4_IDX_RING_KV,
                          BufferId::DSV4_IDX_RING_SCORE})
@@ -2039,6 +2049,7 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
         const auto rows = core_.modelExtensionRows(input.seq_len, layer.device);
         const auto *const positions = static_cast<const std::int32_t *>(input.position_ids_device);
         auto prefill = chunkRows(input, layer.device, positions);
+        if (prefill && serving_body_) prefill->seats = servingSeats(layer.layer);
         const auto decode = deepseek4::ExactDecodeRow::from(&input, layer.device, rows, positions);
         if (!prefill && !decode)
             throw std::invalid_argument("DeepSeek-V4 dense TP post-attention requires its original exact row owner");

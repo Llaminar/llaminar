@@ -49,15 +49,17 @@ std::optional<ExactPrefillIngressRows> ExactPrefillIngressRows::from(const Forwa
 {
     if (!forward || !device.is_cuda() || forward->execution_phase != ForwardExecutionPhase::Prefill ||
         forward->execution_role != ForwardExecutionRole::MainInference ||
-        !executableForwardSubmissionIntent(forward->graph_submission_intent) || !forward->device_prefill_chunk)
+        !executableForwardSubmissionIntent(forward->graph_submission_intent) || (!forward->device_prefill_chunk && !forward->serving_piece_rows_device))
         return std::nullopt;
     const auto *count = stage.liveRows ? std::get_if<NativeIntInput>(&stage.liveRows->value) : nullptr;
-    const auto &chunk = *forward->device_prefill_chunk;
-    if (!devicePrefillChunkOwnsInput(*forward) || forward->device != device || stage.capacity != forward->seq_len ||
-        !positions || positions != chunk.chunk_position_ids_device || !count || count->owner != device ||
-        count->data != chunk.chunk_real_rows_device || count->capacity != 1)
+    const auto *const owner = prefillRowsOwner(*forward);
+    if (!owner || forward->device != device || stage.capacity != forward->seq_len ||
+        !positions || positions != forward->position_ids_device || !count || count->owner != device ||
+        count->data != owner || count->capacity != 1)
         throw std::invalid_argument("DeepSeek-V4 prefill ingress needs the original CUDA chunk and exact live-row owner");
-    return ExactPrefillIngressRows{device, DeviceRowRange::deviceCounted(stage.capacity, count->data), positions};
+    // A serving piece must never fall back to the arena banks: the graph has to name the state of its request.
+    return ExactPrefillIngressRows{.device = device, .rows = DeviceRowRange::deviceCounted(stage.capacity, count->data), .positions = positions,
+        .servingPiece = forward->serving_piece_rows_device != nullptr};
 }
 
 namespace
@@ -1071,6 +1073,7 @@ void declareCountedAttentionIngressWorkspace(ComputeGraph &graph, const ForwardI
 static void contractAttentionIngress(ComputeGraph &graph, LocalIngressRows rows, DecodeIngressRegion region)
 {
     const auto *p = std::get_if<ExactPrefillIngressRows>(&rows);
+    if (p) p->requireOwnState();
     const auto *v = std::get_if<ExactVerifierIngressRows>(&rows);
     if (v)
         require(v->positions.owner.is_cuda() && v->positions.data && v->width > 0 &&

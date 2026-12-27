@@ -822,6 +822,8 @@ namespace llaminar2
          * seq_len rows. Seats and positions are device data. The runner owns the recorder; it must outlive the graph.
          */
         IPagedBodyRecorder *paged_body = nullptr;
+        /** Live rows of a prompt piece whose model keeps its attention state itself: a word that the serving window writes on the device. See prefillRowsOwner(). */
+        const int32_t *serving_piece_rows_device = nullptr;
         /** @brief Which graph of the predictor this is, instead of one of the model. Only for a serving body. */
         enum class ServingPredictor : std::uint8_t
         {
@@ -1033,6 +1035,20 @@ namespace llaminar2
             input.position_ids_device == binding.chunk_position_ids_device &&
             input.position_policy == ForwardPositionPolicy::ExplicitRows &&
             input.sequence_lengths_device == binding.chunk_real_rows_device;
+    }
+
+    /**
+     * @brief The device word with the live rows of a prompt chunk, whoever materializes the chunk.
+     * @return Null unless every row input belongs to that owner: either a chunk of the ring, or a piece that a serving window has planned.
+     */
+    [[nodiscard]] inline const int32_t *prefillRowsOwner(const ForwardInput &input) noexcept
+    {
+        if (input.device_prefill_chunk)
+            return !input.serving_piece_rows_device && devicePrefillChunkOwnsInput(input) ? input.device_prefill_chunk->chunk_real_rows_device : nullptr;
+        const bool piece = input.serving_piece_rows_device && input.device.is_gpu() && input.batch_size == 1 && input.seq_len > 0 && !input.kv_cache &&
+            !input.token_ids && input.token_ids_device && !input.position_ids && input.position_ids_device &&
+            input.position_policy == ForwardPositionPolicy::ExplicitRows && input.sequence_lengths_device == input.serving_piece_rows_device;
+        return piece ? input.serving_piece_rows_device : nullptr;
     }
 
     /**

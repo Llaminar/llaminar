@@ -624,12 +624,12 @@ namespace llaminar2
         : owner_(owner), previous_(owner.prefill_collective_rows_)
     {
         std::optional<DeviceRowRange> rows;
-        if (input.device_prefill_chunk)
+        if (input.device_prefill_chunk || input.serving_piece_rows_device)
         {
-            if (!devicePrefillChunkOwnsInput(input))
+            const auto *const owner = prefillRowsOwner(input);
+            if (!owner)
                 throw std::invalid_argument("Native prefill collective has no authenticated chunk materializer");
-            rows = DeviceRowRange::deviceCounted(input.seq_len,
-                                                 input.device_prefill_chunk->chunk_real_rows_device);
+            rows = DeviceRowRange::deviceCounted(input.seq_len, owner);
         }
         owner_.prefill_collective_rows_ = rows;
     }
@@ -772,13 +772,12 @@ namespace llaminar2
         {
             if (input.execution_phase != ForwardExecutionPhase::Prefill ||
                 input.execution_role != ForwardExecutionRole::MainInference ||
-                !devicePrefillChunkOwnsInput(input) || !native ||
-                query->countOwner() != native->data ||
-                query->countOwner() != input.device_prefill_chunk->chunk_real_rows_device)
+                !native || query->countOwner() != native->data ||
+                query->countOwner() != prefillRowsOwner(input))
                 throw std::invalid_argument("Counted projection has a foreign native prefill query authority");
             return *query;
         }
-        if (input.device_prefill_chunk)
+        if (input.device_prefill_chunk || input.serving_piece_rows_device)
             throw std::invalid_argument("Counted projection is missing its authenticated native prefill scope");
         if (device.is_cpu())
         {

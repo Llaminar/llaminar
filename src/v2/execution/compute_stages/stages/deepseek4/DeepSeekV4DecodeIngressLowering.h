@@ -15,6 +15,8 @@
 #include "kernels/deepseek4/DeepSeekV4PrefillIngressPlan.h"
 
 #include <memory>
+#include <optional>
+#include <stdexcept>
 #include <variant>
 
 namespace llaminar2::deepseek4
@@ -34,6 +36,12 @@ namespace llaminar2::deepseek4
         bool bf16Trunk = false, terminalTrunk = false, bf16AttentionBlock = false;
         /** Of a serving session: the state of the request whose prompt piece this is. Every stage of the layer then uses it instead of the banks of the arena. */
         std::optional<PreAttentionSeats> seats{};
+        bool servingPiece = false; ///< The rows are a piece of a serving session, so @c seats is required.
+        /** @throws std::invalid_argument if a serving piece would use the banks of the arena, or a ring chunk the state of a seat. */
+        void requireOwnState() const
+        {
+            if (servingPiece != seats.has_value()) throw std::invalid_argument("DeepSeek-V4 prompt rows do not name the state that belongs to them");
+        }
         /** @brief Borrow only the prepared chunk count and original position bank, not a bucket guess. */
         [[nodiscard]] static std::optional<ExactPrefillIngressRows> from(const ForwardInput *forward,
             DeviceId device, const StageRows &stage, const std::int32_t *positions);

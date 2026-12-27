@@ -40,7 +40,7 @@ namespace llaminar2
 class FrozenModelWeightSet;
 class DeviceGraphOrchestrator;
 struct PagedBodyBinding;
-namespace deepseek4 { struct DSparkPrefillHCTapeBinding; struct DeepSeekV4VerifierAttentionLayerEdges; class DeepSeekV4DrafterManifest; class DeepSeekV4PreparedDrafter; class DSparkCPUExactTargetFamily; class VerifierUndoRegistry; }
+namespace deepseek4 { struct PreAttentionSeats; struct DSparkPrefillHCTapeBinding; struct DeepSeekV4VerifierAttentionLayerEdges; class DeepSeekV4DrafterManifest; class DeepSeekV4PreparedDrafter; class DSparkCPUExactTargetFamily; class VerifierUndoRegistry; }
 struct DeepSeekV4AttentionShard;
 
 /** @brief DeepSeek-V4 (deepseek4 GGUF) standalone graph builder. */
@@ -121,11 +121,12 @@ public:
 
     ComputeGraph buildForwardGraph(const ForwardInput &input, ForwardOutput &output) override;
     /**
-     * @brief Build one decode body of a serving session on a builder of makeCUDAExactVerifier().
+     * @brief Build one body of a serving session. Its recorder names the state of the requests (PagedBodyBinding::model).
      *
-     * Its rows are those of the grouped verifier, but each belongs to another request: they use the state of their seats, and none is ever rejected.
-     * @param input A body with one row for each request. Its recorder names the state (PagedBodyBinding::model).
-     * @throws std::invalid_argument for another body, or a builder whose rows do not run as decode rows.
+     * One token of each request needs a builder of makeCUDAExactVerifier(). The rows are those of the grouped verifier, but each belongs to another
+     * request: they use the state of their seats, and none is ever rejected.
+     * A piece of one prompt needs the ordinary builder. It is an ordinary prefill chunk that uses the state of its seat.
+     * @throws std::invalid_argument for another body, or a builder of the other kind.
      */
     ComputeGraph buildCUDAServingBody(const ForwardInput &input, ForwardOutput &output);
     ComputeGraph buildFullForwardGraph(const ForwardInput &input, ForwardOutput &output) override;
@@ -269,6 +270,8 @@ private:
      */
     [[nodiscard]] std::optional<deepseek4::DSparkPrefillHCTapeBinding> layerTape(int layer, const DeviceRowRange *rows = nullptr) const;
     std::shared_ptr<const deepseek4::DeepSeekV4PreparedDrafter> cuda_prefill_tape_; ///< The sealed CUDA drafter of either method.
+    /** @return The state that a layer uses in serving_body_. */
+    deepseek4::PreAttentionSeats servingSeats(int layer) const;
     const PagedBodyBinding *serving_body_ = nullptr; ///< While a body of a serving session is built: the state of its requests.
     std::shared_ptr<deepseek4::VerifierUndoRegistry> verifier_undo_; ///< Committed state that the layers of a decode-rows verifier report.
     const FrozenModelWeightSet *cuda_prefill_target_ = nullptr; ///< Owner of the embedding NextN joins; outlives this graph.

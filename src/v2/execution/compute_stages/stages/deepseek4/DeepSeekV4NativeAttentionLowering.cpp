@@ -59,8 +59,11 @@ namespace
         static AttentionAuthority from(const AttentionIngressRows &original)
         {
             if (const auto *prefill = std::get_if<ExactPrefillIngressRows>(&original))
+            {
+                prefill->requireOwnState();
                 return {prefill->device, prefill->rows, prefill->positions, cuda::NativeAttentionPhase::CountedPrefill,
                     prefill->denseGrid, {}, {}, prefill->seats};
+            }
             const auto &decode = std::get<ExactDecodeRow>(original);
             return {decode.device(), DeviceRowRange::fullyActive(1), decode.snapshot().position,
                 cuda::NativeAttentionPhase::FixedDecodePosition, {}};
