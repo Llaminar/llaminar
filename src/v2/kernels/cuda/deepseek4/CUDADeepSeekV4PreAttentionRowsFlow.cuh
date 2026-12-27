@@ -51,6 +51,21 @@ namespace llaminar2::deepseek4::cuda
         decode_flow::PreAttentionRowInputs *inputs; ///< One per row.
         PreAttentionSeats seats;                    ///< Of a serving body only.
     };
+    namespace pre_attention_flow
+    {
+        /** @return Whether a grid with the schedule @p roles computes @p rows rows with these operands. See admitsOperands() for who tests it. */
+        template <bool Selected>
+        __host__ __device__ __forceinline__ bool admitsRows(const DecodeIngressArgs &args, const ResidentSparseDecode &sparse, const DecodeOutputArgs &after,
+                                                            const decode_flow::PreAttentionSchedule &roles, unsigned rows)
+        {
+            using Schedule = decode_flow::PreAttentionSchedule;
+            const unsigned heads = unsigned(sparse.attention.heads), largest = heads > decode_flow::kResidualWorkers ? heads : decode_flow::kResidualWorkers;
+            return !(!rows || rows > decode_flow::PreAttentionRowsSchedule::kMaxRows || !roles.admits(heads) || roles.query < largest * rows ||
+                after.a.groups != int(Schedule::kGroups) || after.a.rank != 1024 || after.columns != 4096 ||
+                args.normalized.projections[0].columns != 1024 || args.normalized.projections[1].columns != 512 || args.bottleneck.count != (Selected ? 2u : 1u) ||
+                args.bottleneck.projections[0].columns != 16384 || (Selected && args.bottleneck.projections[1].columns != 8192));
+        }
+    }
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
@@ -724,10 +739,8 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         // Block ranges and limits, computed anew at every use: kept, they would occupy registers over the whole kernel.
         const auto roles = [&] { return Schedule::of(parked(frame.grid), indexHeads); };
         const Schedule whole = Schedule::of(gridDim.x, indexHeads); // roles() reads what the first threads store below.
-        if (!rows || rows > kMaxRows || !whole.admits(heads) || whole.query < max(residual::kWorkers, heads) * rows || after.a.groups != int(Schedule::kGroups) ||
-            after.a.rank != 1024 || after.columns != 4096 ||
-            args.normalized.projections[0].columns != 1024 || args.normalized.projections[1].columns != 512 || args.bottleneck.count != (Selected ? 2u : 1u) ||
-            args.bottleneck.projections[0].columns != 16384 || (Selected && args.bottleneck.projections[1].columns != 8192)) cuda_detail::invalidDeviceState();
+        static_assert(residual::kWorkers == decode_flow::kResidualWorkers);
+        flow::require([&] { return admitsRows<Selected>(args, sparseArgs, after, whole, rows); });
         if (threadIdx.x < rows) frame.tags[threadIdx.x] = flow::launchTag(banks[threadIdx.x].signals);
         if constexpr (Seats)
             if (threadIdx.x < rows)
@@ -747,7 +760,9 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         const auto at = [&](unsigned r) { return Seats ? parked(frame.position[r]) : start() + r; };
         __syncthreads();
         all.phase(0).arrive(Opened);
-        if (!Seats && threadIdx.x < rows && unsigned(*all[threadIdx.x].position) != start() + threadIdx.x) cuda_detail::invalidDeviceState();
+        // One block tests the positions, too: for all others the loads would be a second trip to memory before their first request.
+        // The rows of a serving body have positions of their own.
+        if (!Seats && flow::again(blockIdx.x + 1u) == gridDim.x && threadIdx.x < rows && unsigned(*all[threadIdx.x].position) != start() + threadIdx.x) cuda_detail::invalidDeviceState();
         const auto compressed = [&] { return Selected || (!Block && args.compressedAttention.pool.pool); };
         static_assert(!(Block && (Selected || Seats)));
         if (Block && (args.compressedAttention.pool.pool || sparseArgs.attention.access != CompressedAccess::None)) cuda_detail::invalidDeviceState();
@@ -777,12 +792,14 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
             auto &bank = *reinterpret_cast<residual::Scratch *>(storage);
             const auto *weights = static_cast<const float *>(args.mix.projections[0].floatingWeights);
             const auto &own = all[row];
-            if (own.prior) residual::update(writeOf(args, own), weights, worker, bank, residual::Arriving{own.priorSum, own.prior, own.routed});
-            else residual::loadStreams(own.streams, weights, worker, bank);
+            if (own.prior) residual::update(writeOf(args, own), weights, worker, bank, residual::Arriving{own.priorSum, own.prior, own.routed}, [&] { all.common().hint(Streams); });
+            else residual::loadStreams(own.streams, weights, worker, bank, [&] { all.common().hint(Streams); });
             residual::mix(banks[row].residual, all.tag(row), worker, bank);
             residual::collapse(readOf(args, own), banks[row].residual, all.tag(row), worker, bank);
             all.phase(row).arrive(Hidden);
         }
+        else if (holder() != ~0u && RowsSchedule::stateUnit(roles(), scoring(), b()) == RowsSchedule::kNone)
+            all.common().await(Streams, residual::kWorkers * rows); // As in the one-row program: weights that are needed later do not compete with the streams.
         const auto rawRow = [&] { return b() - 1u - RowsSchedule::lentBlocks(roles(), scoring()); }; // Huge for the blocks in front.
         if (rawRow() < rows)
         {

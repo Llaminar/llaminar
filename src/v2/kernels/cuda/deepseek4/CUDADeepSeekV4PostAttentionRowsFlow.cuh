@@ -155,16 +155,9 @@ namespace
         {
             Slab &s = rs.slab;
             const unsigned t = threadIdx.x, b = decode_flow::logicalBlock(blockIdx.x, Rows::kGrid);
-            {
-                const auto &a = table[0];
-                const auto &h = a.read;
-                if (gridDim.x != Rows::kGrid || !rows || rows > Rows::kMaxRows || h.hc != 4 || h.hidden != 4096 || h.head || !h.gain ||
-                    a.mix.kind != native_projection::DecodeKind::F32 || a.mix.reduction != 16384 || a.mix.columns != 24 ||
-                    a.routes.selection.experts != int(kExperts) || a.routes.selection.topK != int(kRoutes) || a.experts.routed.intermediate != 1024 ||
-                    a.experts.width != 4096 || !a.sharedFloating.output || a.experts.shared.output || (reinterpret_cast<std::uintptr_t>(a.routerGate) & 15u))
-                    cuda_detail::invalidDeviceState();
-                if (!Experts::kPlaced && a.routes.selection.hashTable) cuda_detail::invalidDeviceState();
-            }
+            flow::require([&] {
+                return rows && rows <= Rows::kMaxRows && admitsPostAttentionArguments(table[0], gridDim.x) && (Experts::kPlaced || !table[0].routes.selection.hashTable);
+            });
             const unsigned tag = flow::launchTag(banks[0].signals);
             const flow::Phase phase{banks[0].signals, tag};
             if (!t)

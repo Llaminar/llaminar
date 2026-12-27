@@ -198,6 +198,10 @@ namespace llaminar2::deepseek4::cuda
         auto table = impl_->table;
         auto *banks = impl_->banks;
         auto rows = impl_->rows;
+        const bool selected = sparse.attention.access == CompressedAccess::Selected;
+        const auto roles = decode_flow::PreAttentionSchedule::of(impl_->blocks, selected ? 64u : 0u);
+        if (!(selected ? pre_attention_flow::admitsRows<true>(before, sparse, after, roles, rows) : pre_attention_flow::admitsRows<false>(before, sparse, after, roles, rows)))
+            throw std::logic_error("DeepSeek-V4 pre-attention rows would be launched with arguments that the dataflow does not compute");
         void *params[]{&before, &sparse, &after, &exact, &table, &banks, &rows};
         Native::launch(impl_->admitted, params, impl_->blocks, stream, workspaceGeneration);
     }
