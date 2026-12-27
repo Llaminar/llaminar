@@ -337,6 +337,10 @@ namespace llaminar2
                 std::size_t selected_model_graph_identity_count = 0u;
                 int selected_prefill_segment_rows = 0;
                 std::string last_capacity_error;
+                std::string rejections; ///< Of every shape: the largest one usually lacks memory, the smallest is often not allowed at all.
+                const auto reject = [&](int rows) {
+                    rejections += (rejections.empty() ? "" : "; with ") + (rejections.empty() ? std::string{} : std::to_string(rows) + " rows: ") + last_capacity_error;
+                };
                 const auto fallback_allocators = [&]() {
                     std::vector<PhysicalMemoryAllocatorIdentity> allocs;
                     for (const auto &tier : config_.moe_routed_expert_plan->routed_tiers)
@@ -440,6 +444,7 @@ namespace llaminar2
                     if (!local_result.succeeded())
                     {
                         last_capacity_error = local_result.diagnostic("ExpertOverlay capacity");
+                        reject(candidate_rows);
                         LOG_DEBUG(
                             "[MoEOverlayCapacity] Rejected resident graph candidate "
                             << candidate_rows << " rows: "
@@ -559,6 +564,7 @@ namespace llaminar2
                     if (!complete_result.succeeded())
                     {
                         last_capacity_error = complete_result.diagnostic("ExpertOverlay capacity");
+                        reject(candidate_rows);
                         LOG_DEBUG(
                             "[MoEOverlayCapacity] Rejected resident graph candidate "
                             << candidate_rows << " rows: "
@@ -632,6 +638,7 @@ namespace llaminar2
                         {
                             last_capacity_error = table_result.diagnostic("Fixed-head complete row BOM");
                             if (!table_capacity_error.empty()) last_capacity_error += ": " + table_capacity_error;
+                            reject(candidate_rows);
                             LOG_DEBUG("[MoEOverlayCapacity] Rejected fixed-head resident graph candidate "
                                 << candidate_rows << " rows: " << last_capacity_error);
                             continue;
@@ -677,9 +684,7 @@ namespace llaminar2
                 {
                     throw std::runtime_error(
                         "ExpertOverlay has no resident captured-prefill shape with complete expert coverage under the physical BOM" +
-                        (last_capacity_error.empty()
-                             ? std::string{}
-                             : ": " + last_capacity_error) +
+                        (rejections.empty() ? std::string{} : ": " + rejections) +
                         (plan_.speculation ? "; this plan includes the drafter of the model, which --no-mtp leaves out" : ""));
                 }
 
