@@ -7,6 +7,7 @@
 #include "execution/serving/GPUServingGeometry.h"
 
 #include "kernels/cpu/turboquant/TurboQuantContext.h"
+#include "kernels/deepseek4/DeepSeekV4PagedEntries.h"
 #include "models/deepseek4/DeepSeekV4BufferLayout.h"
 
 #include <gtest/gtest.h>
@@ -95,6 +96,52 @@ TEST(Test__GPUServingPages, AModelWithItsOwnStateHasASectionForEachKindOfRow)
     EXPECT_THROW((void)GPUServingPages::of(state, 64, DeviceId::cuda(0)), std::invalid_argument) << "half a row of a layer with ratio 128";
     EXPECT_THROW((void)GPUServingPages::of(ModelServingState{}, 128, DeviceId::cuda(0)), std::invalid_argument);
     EXPECT_THROW((void)GPUServingPages::of(state, 128, DeviceId::cpu()), std::invalid_argument);
+}
+
+/** @test Every compressed row of every seat has a place of its own, inside the section and the frame that the table names. */
+TEST(Test__GPUServingPages, CompressedRowsAreFoundThroughThePageTable)
+{
+    using namespace serving_pages;
+    DeepSeekV4MemoryGeometry model;
+    model.window = 128; model.head_dim = 512; model.rope_dim = 64; model.index_head_dim = 128;
+    model.compress_ratios = {4, 128};
+    model.layers = 2;
+    constexpr std::uint32_t kTokens = 256, kSeats = 3, kPages = 5;
+    const auto pages = GPUServingPages::of(model.servingState(), kTokens, DeviceId::cuda(0));
+    std::vector<PageEntry> table(kSeats * kPages);
+    // Frames in an order that has nothing to do with seats or pages.
+    for (std::uint32_t i = 0; i < table.size(); ++i) table[i] = PageEntry::make(PagePlace::Resident, (i * 7u + 3u) % table.size());
+    auto *const frames = reinterpret_cast<std::uint8_t *>(std::uintptr_t(1) << 40); // Only addresses are computed.
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> places;
+    for (int layer = 0; layer < 2; ++layer)
+    {
+        const auto at = model.servingLayer(layer);
+        const std::uint32_t ratio = model.compress_ratios[layer];
+        for (const int index : {at.pool, at.indexer})
+        {
+            if (index < 0) continue;
+            const auto &s = pages.sections.at(index);
+            const auto entries = deepseek4::PagedEntries::of(frames, s.offset, pages.frame_bytes, table.data(), kPages, s.row_bytes, kTokens, ratio);
+            ASSERT_NE(entries.table, nullptr);
+            const std::uint32_t per_page = kTokens / ratio;
+            for (std::uint32_t seat = 0; seat < kSeats; ++seat)
+                for (std::uint32_t k = 0; k < kPages * per_page; ++k)
+                {
+                    ASSERT_TRUE(entries.readable(seat, k));
+                    const auto place = static_cast<std::uint64_t>(entries.at(seat, k) - frames);
+                    ASSERT_EQ(place, table[seat * kPages + k / per_page].index() * pages.frame_bytes + s.offset + k % per_page * s.row_bytes);
+                    places.push_back({place, place + s.row_bytes});
+                }
+            EXPECT_FALSE(entries.readable(0, kPages * per_page)) << "behind the context";
+        }
+    }
+    std::ranges::sort(places);
+    for (std::size_t i = 1; i < places.size(); ++i) ASSERT_LE(places[i - 1].second, places[i].first) << "two rows share bytes";
+    table[1] = PageEntry::make(PagePlace::Absent, 0);
+    const auto entries = deepseek4::PagedEntries::of(frames, 0, pages.frame_bytes, table.data(), kPages, 584, kTokens, 4);
+    EXPECT_TRUE(entries.readable(0, 63));
+    EXPECT_FALSE(entries.readable(0, 64)) << "a page without a frame";
+    EXPECT_EQ(deepseek4::PagedEntries::of(frames, 0, pages.frame_bytes, table.data(), kPages, 584, 192, 4).table, nullptr) << "48 rows of a page are no power of two";
 }
 
 TEST(Test__GPUServingPages, CodecTablesAreThoseOfTheRing)

@@ -1,0 +1,54 @@
+/**
+ * @file DeepSeekV4PagedEntries.h
+ * @brief Where a compressed row or an index key of a serving request lies.
+ *
+ * The pool of a layer grows with the context, so a request keeps it in pages. A kernel asks for entry k of a seat and gets
+ * its address through the page table of the session. State with a fixed size (raw window, compressor carry) has a bank with
+ * a place for each seat and needs the seat only.
+ *
+ * Which seat a row belongs to is device data: one captured body serves whatever requests the window has planned.
+ */
+#pragma once
+
+#include "kernels/common/ServingPageRules.h"
+
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+
+namespace llaminar2::deepseek4
+{
+/** @brief One section of the pages of a session: the compressed rows of one layer, or its index keys. */
+struct PagedEntries
+{
+    std::uint8_t *section = nullptr;               ///< Of frame zero.
+    const serving_pages::PageEntry *table = nullptr; ///< seats x pages_per_request.
+    std::uint64_t frame_bytes = 0;
+    std::uint32_t pages_per_request = 0;
+    std::uint32_t entry_bytes = 0;
+    std::uint32_t shift = 0;                       ///< A page has 2^shift entries.
+
+    /**
+     * @param page_tokens Tokens of a page. @param ratio Tokens of one entry.
+     * @return The binding, or one without a table if a page would not have a power of two of entries.
+     */
+    static PagedEntries of(std::uint8_t *frames, std::uint64_t section_offset, std::uint64_t frame_bytes, const serving_pages::PageEntry *table,
+                           std::uint32_t pages_per_request, std::uint32_t entry_bytes, std::uint32_t page_tokens, std::uint32_t ratio)
+    {
+        if (!frames || !table || !frame_bytes || !pages_per_request || !entry_bytes || !ratio || page_tokens % ratio || !std::has_single_bit(page_tokens / ratio)) return {};
+        return {frames + section_offset, table, frame_bytes, pages_per_request, entry_bytes, static_cast<std::uint32_t>(std::countr_zero(page_tokens / ratio))};
+    }
+    /** @return Whether the entry has a frame on this card. */
+    SERVING_PAGE_RULE bool readable(std::uint32_t seat, std::uint32_t entry) const
+    {
+        const std::uint32_t page = entry >> shift;
+        return page < pages_per_request && table[std::size_t(seat) * pages_per_request + page].readable();
+    }
+    /** @return Address of an entry that is readable(). */
+    SERVING_PAGE_RULE std::uint8_t *at(std::uint32_t seat, std::uint32_t entry) const
+    {
+        const auto frame = table[std::size_t(seat) * pages_per_request + (entry >> shift)].index();
+        return section + std::size_t(frame) * frame_bytes + std::size_t(entry & ((1u << shift) - 1u)) * entry_bytes;
+    }
+};
+} // namespace llaminar2::deepseek4
