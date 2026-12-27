@@ -123,6 +123,7 @@ class TestRunnerInventory(str, Enum):
     MODEL_FREE = "model-free"
     UNIT_ONLY = "unit-only"
     ARM64_PR = "arm64-pr"
+    AMX_PR = "amx-pr"
 
     @property
     def docker_matrix_argument(self) -> str:

@@ -70,11 +70,16 @@ class InstalledTestScope(str, Enum):
     PRODUCTION = "production"
     UNIT = "unit"
     ARM64_PR = "arm64-pr"
+    AMX_PR = "amx-pr"
 
     @property
     def ctest_label(self) -> str | None:
         """Return the additional CMake scope label, when this scope has one."""
-        return "ARM64PR" if self is InstalledTestScope.ARM64_PR else None
+        if self is InstalledTestScope.ARM64_PR:
+            return "ARM64PR"
+        if self is InstalledTestScope.AMX_PR:
+            return "AMX"
+        return None
 
 
 def inventory(build: Path, scope: InstalledTestScope = InstalledTestScope.PRODUCTION) -> dict:
@@ -99,11 +104,11 @@ def inventory(build: Path, scope: InstalledTestScope = InstalledTestScope.PRODUC
                     or (scope is InstalledTestScope.PRODUCTION and (
                         PRODUCTION_TEST_PREFLIGHT_LABEL in labels
                         or PRODUCTION_CAMPAIGN_NAME.search(name))))
-        if scope is InstalledTestScope.ARM64_PR:
+        if scope in (InstalledTestScope.ARM64_PR, InstalledTestScope.AMX_PR):
             required = scope.ctest_label in labels
             if required and set(labels) & {"CUDA", "ROCm", "Vulkan", "FullDeviceInventory",
                                            "HardwareOptional"}:
-                raise ValueError(f"ARM64 PR receipt requires host-only tests: {name}")
+                raise ValueError(f"{scope.value} receipt requires host-only tests: {name}")
         if not required:
             continue
         # CTest can omit the command entirely when it cannot resolve the test
@@ -145,13 +150,13 @@ def seal(path: Path, build: Path,
     """
     if not isinstance(scope, InstalledTestScope):
         raise TypeError("installed test sealing requires a typed scope")
-    if scope is InstalledTestScope.ARM64_PR:
+    if scope in (InstalledTestScope.ARM64_PR, InstalledTestScope.AMX_PR):
         units = discover_production_parity_unit_tests(build, scope_label=scope.ctest_label)
         registrations = discover_production_test_preflight_registrations(
             build, scope_label=scope.ctest_label)
         if not units or not registrations or any(
                 item.lane is not PreflightExecutionLane.HOST for item in registrations):
-            raise ValueError("ARM64 PR receipt requires nonempty Unit and host-only preflight")
+            raise ValueError(f"{scope.value} receipt requires nonempty Unit and host-only preflight")
         installed = inventory(build, scope)
         expected = set(units) | {item.name for item in registrations}
         labeled = {
@@ -159,7 +164,7 @@ def seal(path: Path, build: Path,
             if scope.ctest_label in _as_string_list(_property_map(test).get("LABELS", []))
         }
         if labeled != expected:
-            raise ValueError("ARM64 PR receipt contains a registration outside Unit and host preflight")
+            raise ValueError(f"{scope.value} receipt contains a registration outside Unit and host preflight")
     else:
         discover_production_parity_unit_tests(build)
         if scope is InstalledTestScope.PRODUCTION:

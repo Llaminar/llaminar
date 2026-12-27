@@ -316,7 +316,7 @@ jobs:
           CPU_ISA: ${{ matrix.cpu_isa }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           LLAMINAR_DOCKER_BUILD_CACHE_ACCESS: import-only
-          LLAMINAR_DOCKER_CCACHE_MAXSIZE: 8G
+          LLAMINAR_DOCKER_CCACHE_MAXSIZE: 16G
           LLAMINAR_OCI_LABELS: ${{ steps.meta.outputs.labels }}
         run: |
           set -euo pipefail

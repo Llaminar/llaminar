@@ -51,14 +51,16 @@ class CompileShardTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             ccache = Path(tmp) / "ccache"
             (ccache / "a/b").mkdir(parents=True)
-            (ccache / "llaminar-guard-receipts/v1").mkdir(parents=True)
+            (ccache / "llaminar-guard-receipts/v1/hip-inputs/ab").mkdir(parents=True)
             (ccache / "tmp").mkdir(parents=True)
 
-            # Pre-existing result blob and manifest.
+            # Pre-existing result blob, ccache manifest, and HIP device-input manifest.
             old_r = ccache / "a/b/existingR"
             old_m = ccache / "a/b/existingM"
+            old_hip_manifest = ccache / "llaminar-guard-receipts/v1/hip-inputs/ab/deadbeef.json"
             old_r.write_bytes(b"old-result-payload")
             old_m.write_bytes(b"old-manifest")
+            old_hip_manifest.write_bytes(b'{"v":512}\n')
             (ccache / "a/stats").write_text("0 0\n", encoding="utf-8")
             (ccache / "ccache.conf").write_text("max_size = 5G\n", encoding="utf-8")
 
@@ -70,10 +72,16 @@ class CompileShardTests(unittest.TestCase):
 
             # Simulate: LRU mtime bump on existingR (must NOT be re-exported),
             # header change appending to existingM (MUST be exported),
+            # same-size mtime update to hip-inputs manifest (MUST be exported),
             # brand-new result blob + guard receipt (MUST be exported),
             # and transient tmp/stats files (must NOT be exported).
             os.utime(old_r, ns=(before["a/b/existingR"][1] + 5_000_000_000,) * 2)
             old_m.write_bytes(b"old-manifest+new-entry")
+            old_hip_manifest.write_bytes(b'{"v":256}\n')
+            os.utime(
+                old_hip_manifest,
+                ns=(before["llaminar-guard-receipts/v1/hip-inputs/ab/deadbeef.json"][1] + 5_000_000_000,) * 2,
+            )
             (ccache / "a/b/newblobR").write_bytes(b"new-compiled-object")
             (ccache / "llaminar-guard-receipts/v1/deadbeef.json").write_text('{"ok":true}\n', encoding="utf-8")
             (ccache / "tmp/scratch").write_bytes(b"ignore")
@@ -81,8 +89,8 @@ class CompileShardTests(unittest.TestCase):
 
             tar_path = Path(tmp) / "ccache-delta.tar"
             count, receipts, size = shard_mod.export_ccache_delta(ccache, before, tar_path)
-            self.assertEqual(count, 3)
-            self.assertEqual(receipts, 1)
+            self.assertEqual(count, 4)
+            self.assertEqual(receipts, 2)
             self.assertGreater(size, 0)
             with tarfile.open(tar_path, "r") as archive:
                 names = sorted(m.name for m in archive.getmembers())
@@ -90,6 +98,7 @@ class CompileShardTests(unittest.TestCase):
                 "a/b/existingM",
                 "a/b/newblobR",
                 "llaminar-guard-receipts/v1/deadbeef.json",
+                "llaminar-guard-receipts/v1/hip-inputs/ab/deadbeef.json",
             ])
 
     def _write_shard_bundle(self, directory: Path, cpu_isa: str, tree: str, kind: str, idx: int, cnt: int, files: dict[str, bytes]):

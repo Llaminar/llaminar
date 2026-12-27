@@ -366,7 +366,10 @@ def select_delta_files(
             selected.append(rel)
             continue
         prev_size, prev_mtime_ns = prev
-        if size != prev_size or (rel.endswith("M") and mtime_ns != prev_mtime_ns):
+        if size != prev_size or (
+            (rel.endswith("M") or rel.startswith("llaminar-guard-receipts/v1/hip-inputs/"))
+            and mtime_ns != prev_mtime_ns
+        ):
             selected.append(rel)
     return sorted(selected)
 
@@ -595,7 +598,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--rocm-gpu-targets", default="")
     parser.add_argument("--build-jobs", default="")
     parser.add_argument("--ccache-dir", default="")
-    parser.add_argument("--ccache-maxsize", default="8G")
+    parser.add_argument("--ccache-maxsize", default="16G")
     parser.add_argument("--source-tree", default="")
     parser.add_argument("--kind", choices=VALID_KINDS, required=True)
     parser.add_argument("--shard-index", type=int, required=True)

@@ -6935,7 +6935,7 @@ add_test(NAME V2_Unit_AzureAMXSpotRunner
     COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_azure_amx_spot_runner.py)
 set_tests_properties(V2_Unit_AzureAMXSpotRunner PROPERTIES
-    LABELS "V2;Unit;BuildSystem;Container;PullRequest;Regression" TIMEOUT 30)
+    LABELS "V2;Unit;BuildSystem;Container;PullRequest;AMX;Regression" TIMEOUT 30)
 add_test(NAME V2_Integration_ToolchainCacheIdentity
     COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_toolchain_cache.py)
@@ -23399,6 +23399,17 @@ foreach(V2_VERIFIER_WORKER_ISA IN LISTS V2_CPU_NATIVE_ISA_CELLS)
         MPI_PROCS 1 NO_MODELS
         ENVIRONMENT "LLAMINAR_ISA_LEVEL=${V2_VERIFIER_WORKER_RUNTIME_ISA};LLAMINAR_PERF_STATS_JSON=1;LLAMINAR_PERF_STATS_FILTER=moe")
 endforeach()
+if(LLAMINAR_CPU_ISA_UPPER STREQUAL "AMX")
+    add_v2_test(V2_Integration_CPU_NativeQuantisedVerifierWorkers_AMX
+        COMMAND $<TARGET_FILE:v2_integration_cpu_native_quantised_verifier_workers> --gtest_brief=1
+            --gtest_filter=-CPUNativeQuantisedVerifierWorkers.DisabledDiagnosticsDoNotAllocate:CPUNativeQuantisedVerifierWorkers.MixedFormatExpertTransactionPreservesEveryProjection:CPUNativeQuantisedVerifierWorkers.PreparedStandaloneSingleRowFFNContract:CPUNativeQuantisedVerifierWorkers.IndexedGroupedDownPublishesOnlyItsFinalRouteRows:AllFormats/CPUQueryRowWork.*:CPUQueryRowWorkAdmission.*
+        LABELS "V2;Integration;ProductionTestPreflight;CPU;NativeQuantised;MTP;AllFormats;AMX;ByteExact;Regression"
+        MPI_PROCS 1
+        NO_MODELS
+        TIMEOUT 180
+        ENVIRONMENT "LLAMINAR_ISA_LEVEL=avx512;LLAMINAR_CPU_AMX=1;LLAMINAR_PERF_STATS_JSON=1;LLAMINAR_PERF_STATS_FILTER=kernel.cpu_native_quantised_verifier_worker_tasks")
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CPU_NativeQuantisedVerifierWorkers_AMX)
+endif()
 
 # Same defining equation through real runtime-selected AVX expert workers.
 foreach(V2_IQ2S_FUSED_ISA IN LISTS V2_CPU_NATIVE_ISA_CELLS)
@@ -23478,6 +23489,17 @@ if(LLAMINAR_CPU_ISA_UPPER STREQUAL "AVX512")
     )
     list(APPEND V2_CPU_MOVABLE_FLOATING_EXPERT_PREFLIGHT_TESTS
         V2_Integration_CPU_MovableFloatingExpertAllFormats_AVX512)
+endif()
+if(LLAMINAR_CPU_ISA_UPPER STREQUAL "AMX")
+    add_v2_test(V2_Integration_CPU_NativeQuantised_GEMV_AMX
+        COMMAND $<TARGET_FILE:v2_integration_cpu_native_quantised_gemv> --gtest_brief=1
+            --gtest_filter=-CPUNativeQuantisedGemvTest.MTP_RealQwen36GDNOutputWeightsMatchSerialDecodeRows:CPUNativeQuantisedGemvTest.NativeQuantisedPrefillKPartAllFormatsRuntimeMMatchesSerialDecode
+        LABELS "V2;Integration;ProductionTestPreflight;CPU;GEMM;GEMV;NativeQuantised;AMX;AllFormats;ByteExact;Regression"
+        MPI_PROCS 1
+        NO_MODELS
+        TIMEOUT 300
+        ENVIRONMENT "LLAMINAR_ISA_LEVEL=avx512;LLAMINAR_CPU_AMX=1")
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CPU_NativeQuantised_GEMV_AMX)
 endif()
 # x86 shared-K prefill and verifier-route cases; their bodies are x86-only.
 if(V2_CPU_TARGET_X86)

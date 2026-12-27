@@ -30,6 +30,7 @@ class AzureAMXSpotRunnerTests(unittest.TestCase):
         self.assertEqual(names["pip"], "amx-ci-pip-pr-134-run-99999-a1")
         self.assertEqual(names["nsg"], "amx-ci-nsg-pr-134-run-99999-a1")
         self.assertEqual(names["osdisk"], "amx-ci-osdisk-pr-134-run-99999-a1")
+        self.assertEqual(names["shutdown_schedule"], "shutdown-computevm-amx-ci-vm-pr-134-run-99999-a1")
         with self.assertRaises(ValueError):
             runner.sanitize_lease_id("!!")
 
@@ -61,17 +62,17 @@ class AzureAMXSpotRunnerTests(unittest.TestCase):
                 created_utc="2026-12-26T19:00:00Z",
             )
 
-    def test_cloud_init_mounts_nvme_and_sets_self_destruct_timer(self):
+    def test_cloud_init_mounts_nvme_and_enforces_two_hour_max_self_destruct_timer(self):
         import yaml
 
-        script = runner.build_cloud_init(180)
+        script = runner.build_cloud_init(120)
         parsed = yaml.safe_load(script)
         self.assertEqual(parsed["runcmd"], [["/usr/bin/bash", "/usr/local/sbin/llaminar-amx-init.sh"]])
         init_file = parsed["write_files"][0]
         self.assertEqual(init_file["path"], "/usr/local/sbin/llaminar-amx-init.sh")
         body = init_file["content"]
         self.assertIn("#!/usr/bin/env bash", body)
-        self.assertIn("--on-active=180m /sbin/poweroff", body)
+        self.assertIn("--on-active=120m /sbin/poweroff", body)
         self.assertIn('"/mnt/nvme/docker"', body)
         self.assertIn("/var/lib/llaminar-amx-ready", body)
         # Prove the written init script passes bash syntax validation.
@@ -79,8 +80,107 @@ class AzureAMXSpotRunnerTests(unittest.TestCase):
         self.assertEqual(check.returncode, 0, msg=check.stderr)
         with self.assertRaises(ValueError):
             runner.build_cloud_init(0)
+        with self.assertRaises(ValueError):
+            runner.build_cloud_init(121)
 
-    def test_teardown_deletes_all_lease_resources_and_verifies_empty(self):
+    def test_multi_region_slot_resolution_vnet_naming_and_failover(self):
+        self.assertEqual(runner.vnet_name_for_location("eastus2"), "vnet-llaminar-amx-ci")
+        self.assertEqual(runner.vnet_name_for_location("centralus"), "vnet-llaminar-amx-ci-centralus")
+        # Deterministic rotation preserves all unique regions across distinct leases.
+        pool = "eastus2,eastus,centralus,westus2"
+        locs_a = runner.resolve_candidate_locations("", pool, "pr-137-r1-a1")
+        locs_b = runner.resolve_candidate_locations("", pool, "pr-137-r1-a1")
+        self.assertEqual(locs_a, locs_b)
+        self.assertEqual(sorted(locs_a), sorted(["eastus2", "eastus", "centralus", "westus2"]))
+        self.assertEqual(runner.resolve_candidate_locations("westus3", "", "pr-137-r1-a1"), ["westus3"])
+
+        # Simulate LowPriorityCores on first region -> partial cleanup -> clean allocation on second region.
+        names = runner.lease_resource_names("pr-137-r2-a1")
+        calls = []
+
+        def fake_az(args, *, check=True, capture=True):
+            calls.append(args)
+            if args[:2] == ["vm", "create"]:
+                loc = args[args.index("--location") + 1]
+                if loc == "eastus2":
+                    return subprocess.CompletedProcess(
+                        args, 1, stdout="", stderr="Operation could not be completed: LowPriorityCores exceeded"
+                    )
+                return subprocess.CompletedProcess(
+                    args, 0,
+                    stdout=json.dumps({
+                        "id": f"/subscriptions/0000/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/{names['vm']}",
+                        "publicIpAddress": "203.0.113.55",
+                    }),
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+        with patch.object(runner, "ensure_network", side_effect=lambda rg, loc: runner.vnet_name_for_location(loc)), \
+             patch.object(runner, "run_az", side_effect=fake_az):
+            selected, info = runner.provision_spot_vm_with_failover(
+                resource_group="rg-amx",
+                candidate_locations=["eastus2", "centralus"],
+                vm_size="Standard_E2ds_v6",
+                image=runner.DEFAULT_IMAGE,
+                names=names,
+                controller_cidr="203.0.113.10/32",
+                ssh_pub_key_path=Path("/tmp/k.pub"),
+                cloud_init_path=Path("/tmp/c.yaml"),
+                created_utc="2026-12-27T10:00:00Z",
+                reap_age_minutes=120,
+            )
+        self.assertEqual(selected, "centralus")
+        self.assertEqual(info["publicIpAddress"], "203.0.113.55")
+        # Confirm centralus NIC referenced the regional shared VNet and eastus2 partial lease was cleaned up.
+        nic_creates = [c for c in calls if c[:3] == ["network", "nic", "create"]]
+        self.assertEqual(len(nic_creates), 2)
+        self.assertIn("vnet-llaminar-amx-ci-centralus", nic_creates[1])
+        self.assertTrue(any(c[:3] == ["network", "nic", "delete"] for c in calls))
+
+    def test_auto_shutdown_schedule_arms_within_two_hours_and_wraps_midnight(self):
+        self.assertEqual(
+            runner.compute_auto_shutdown_hhmm(datetime(2026, 12, 27, 23, 15, tzinfo=timezone.utc), 120),
+            "0115",
+        )
+        with self.assertRaises(ValueError):
+            runner.compute_auto_shutdown_hhmm(datetime(2026, 12, 27, 10, 0, tzinfo=timezone.utc), 121)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            names = runner.lease_resource_names("pr-137-r5-a1")
+            captured = []
+
+            def fake_az(args, *, check=True, capture=True):
+                captured.append(args)
+                return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+            vm_id = f"/subscriptions/1111/resourceGroups/rg-amx/providers/Microsoft.Compute/virtualMachines/{names['vm']}"
+            with patch.object(runner, "run_az", side_effect=fake_az):
+                runner.arm_auto_shutdown_schedule(
+                    vm_id=vm_id,
+                    location="centralus",
+                    names=names,
+                    created_utc="2026-12-27T10:00:00Z",
+                    shutdown_time_hhmm="1200",
+                    tmp_dir=Path(tmp),
+                )
+            self.assertEqual(len(captured), 1)
+            cmd = captured[0]
+            self.assertEqual(cmd[:3], ["rest", "--method", "PUT"])
+            uri = cmd[cmd.index("--uri") + 1]
+            self.assertIn(f"/providers/Microsoft.DevTestLab/schedules/{names['shutdown_schedule']}", uri)
+            body_arg = cmd[cmd.index("--body") + 1]
+            self.assertTrue(body_arg.startswith("@"))
+            payload = json.loads(Path(body_arg[1:]).read_text(encoding="utf-8"))
+            self.assertEqual(payload["location"], "centralus")
+            self.assertEqual(payload["tags"]["llaminar-lease"], names["lease_id"])
+            self.assertEqual(payload["properties"]["status"], "Enabled")
+            self.assertEqual(payload["properties"]["taskType"], "ComputeVmShutdownTask")
+            self.assertEqual(payload["properties"]["dailyRecurrence"]["time"], "1200")
+            self.assertEqual(payload["properties"]["timeZoneId"], "UTC")
+            self.assertEqual(payload["properties"]["targetResourceId"], vm_id)
+
+    def test_teardown_deletes_all_lease_resources_including_schedule_and_verifies_empty(self):
         calls = []
 
         def fake_az(args, *, check=True, capture=True):
@@ -94,6 +194,10 @@ class AzureAMXSpotRunnerTests(unittest.TestCase):
         with patch.object(runner, "run_az", side_effect=fake_az):
             runner.teardown_lease("rg-llaminar-amx-ci-eastus2", "pr-7-r1-a1")
         self.assertEqual(calls[0][:3], ["vm", "delete", "-g"])
+        self.assertTrue(any(
+            c[:2] == ["resource", "delete"] and "Microsoft.DevTestLab/schedules" in c
+            for c in calls
+        ))
         self.assertTrue(any(c[:3] == ["network", "nic", "delete"] for c in calls))
         self.assertTrue(any(c[:2] == ["disk", "delete"] for c in calls))
         self.assertTrue(any(c[:3] == ["network", "public-ip", "delete"] for c in calls))
@@ -129,6 +233,7 @@ class AzureAMXSpotRunnerTests(unittest.TestCase):
             args = argparse.Namespace(
                 resource_group="rg-llaminar-amx-ci-eastus2",
                 location="eastus2",
+                locations="",
                 vm_size="Standard_E2ds_v6",
                 image=runner.DEFAULT_IMAGE,
                 lease_id="pr-99-r1-a1",
@@ -136,7 +241,7 @@ class AzureAMXSpotRunnerTests(unittest.TestCase):
                 output=Path(tmp) / "out",
                 shard_index=0,
                 shard_count=1,
-                self_destruct_minutes=90,
+                self_destruct_minutes=120,
                 reap_age_minutes=120,
             )
             with patch.object(runner, "reap_stale_leases", return_value=[]), \
@@ -147,7 +252,7 @@ class AzureAMXSpotRunnerTests(unittest.TestCase):
                     runner.run_amx_spot_test(args)
             teardown.assert_called_once_with("rg-llaminar-amx-ci-eastus2", "pr-99-r1-a1")
 
-    def test_pr_amx_workflow_uses_oidc_prebuilt_stage_and_always_teardown(self):
+    def test_pr_amx_workflow_uses_oidc_prebuilt_amx_gate_multiregion_and_two_hour_cap(self):
         import yaml
 
         workflow_text = (ROOT / ".github/workflows/pr-amx.yml").read_text(encoding="utf-8")
@@ -156,14 +261,20 @@ class AzureAMXSpotRunnerTests(unittest.TestCase):
         self.assertIn("build-test-runner", workflow["jobs"])
         self.assertIn("amx-spot-tests", workflow["jobs"])
         self.assertIn("failed-job-logs", workflow["jobs"])
+        self.assertEqual(workflow["jobs"]["amx-spot-tests"]["timeout-minutes"], "120")
         self.assertIn("id-token: write", workflow_text)
         self.assertIn("azure/login@v2", workflow_text)
         self.assertNotIn("client-secret", workflow_text)
         self.assertIn("--build-type Integration+Release", workflow_text)
-        self.assertIn('--cmake-targets "v2_unit_gate v2_production_test_preflight_gate"', workflow_text)
+        self.assertIn("--cmake-targets v2_amx_pr_gate", workflow_text)
+        self.assertIn('--expected "cuda:4,rocm:3,cpp:4"', workflow_text)
+        self.assertIn("LLAMINAR_DOCKER_CCACHE_MAXSIZE: 16G", workflow_text)
         self.assertIn("--stage-test-runner", workflow_text)
         self.assertIn("--cpu-isa AMX", workflow_text)
         self.assertIn("azure_amx_spot_runner.py run", workflow_text)
+        self.assertIn('--locations "$AZURE_AMX_LOCATIONS"', workflow_text)
+        self.assertIn("--self-destruct-minutes 120", workflow_text)
+        self.assertIn("--reap-age-minutes 120", workflow_text)
         self.assertIn("if: always()", workflow_text)
         self.assertIn("azure_amx_spot_runner.py teardown", workflow_text)
         self.assertIn("Standard_E2ds_v6", workflow_text)

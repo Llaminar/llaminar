@@ -32,7 +32,7 @@ v2_add_core_free_test(V2_Integration_CPUHostCompileContract
         "--compiler-CXX=${CMAKE_CXX_COMPILER}"
         "--compiler-CUDA=${CMAKE_CUDA_COMPILER}"
         "--compiler-HIP=${CMAKE_HIP_COMPILER}"
-    LABELS V2 Integration DeviceFree ProductionTestPreflight)
+    LABELS V2 Integration DeviceFree ProductionTestPreflight AMX)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CPUHostCompileContract)
 
 # Simulated compiler identities exercise real CMake generation, not native codegen.
@@ -42,12 +42,12 @@ v2_add_core_free_test(V2_Unit_CPUHostGeneratedCommands
     COMMAND "${Python3_EXECUTABLE}" -m unittest discover
         -s "${CMAKE_CURRENT_LIST_DIR}/../../../scripts/ci"
         -p test_cpu_host_generated_commands.py
-    LABELS V2 Unit DeviceFree CI)
+    LABELS V2 Unit DeviceFree CI AMX)
 v2_add_core_free_test(V2_Integration_CPUHostGeneratedCommands
     COMMAND "${Python3_EXECUTABLE}" -m unittest discover
         -s "${CMAKE_CURRENT_LIST_DIR}/../../../scripts/ci"
         -p test_cpu_host_generated_commands.py
-    LABELS V2 Integration DeviceFree ProductionTestPreflight)
+    LABELS V2 Integration DeviceFree ProductionTestPreflight AMX)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CPUHostGeneratedCommands)
 
 # A configure-owned header fixture standard, independent of incidental CXXFLAGS.
