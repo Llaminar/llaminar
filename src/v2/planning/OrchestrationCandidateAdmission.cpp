@@ -17,6 +17,7 @@
 #include "planning/PlanningAdmissionPreparation.h"
 #include "config/OrchestrationStartupPolicy.h"
 #include "planning/RankMemoryPlanInputs.h"
+#include "planning/GPUServingDeclaration.h"
 #include "planning/LMHeadShadowAdmission.h"
 #include "planning/MoEOverlayMemoryPlanInputs.h"
 #include "planning/MoEOverlayPlanningInputs.h"
@@ -24,6 +25,7 @@
 #include "execution/local_execution/engine/PrefillBucketUtils.h"
 #include "loaders/ModelLoader.h"
 #include "models/deepseek4/DeepSeekV4SpeculativeAdmission.h"
+#include "models/deepseek4/DeepSeekV4SpeculativePlan.h"
 #include "utils/DebugEnv.h"
 #include "utils/PrefillGraphBucketDefaults.h"
 #include <algorithm>
@@ -430,6 +432,20 @@ namespace llaminar2
                             deepseek4::declareSpeculativeMemory(source.drafterLoader(), model, *ranks[index].speculation,
                                 config.top_k, member, members);
                         };
+                    // A server opens one session over these GPUs: price it as the runner will.
+                    if (const auto &serving = ranks[index].runtime; serving.gpu_serving_group_seats > 0)
+                    {
+                        std::optional<PagedKVTierLimits> lower_tier;
+                        if (const std::string refusal = gpuServingLowerTierLimits(serving.prefix_cache, config.benchmark_mode, lower_tier); !refusal.empty())
+                            throw std::invalid_argument(refusal);
+                        const auto *drafter = ranks[index].speculation ? &*ranks[index].speculation : nullptr;
+                        const int drafts = drafter && drafter->method() == DrafterMethod::DSparkBlock ? gpuServingDrafts(drafter->comparisons()) : 0;
+                        inputs.local_capacity.declare_serving = [&, lower_tier, drafts](DevicePlanConfig &card, int cards) {
+                            (void)declareGPUServingGroup(card, {.profile = profile, .seats = serving.gpu_serving_group_seats,
+                                .block_size = serving.prefix_cache.block_size, .most_chunk_rows = config.prefill_max_bucket_size,
+                                .drafts = drafts, .lower_tier = lower_tier}, cards);
+                        };
+                    }
                     local.push_back(MoEOverlayLocalCapacityPlanner::plan(inputs.local_capacity));
                     segments.push_back(inputs.prefill_segment_rows);
                     budgets.insert(budgets.end(), local.back().physical_budgets.begin(), local.back().physical_budgets.end());
