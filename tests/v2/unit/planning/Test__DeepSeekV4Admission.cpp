@@ -330,6 +330,25 @@ TEST(DeepSeekV4Admission, ServingSessionOnTwoCardsHasOneSize)
     EXPECT_FALSE(old.gpuServing());
     EXPECT_LT(rowOf(plan, devices[0]).bytes(Owner::ActivationArena), rowOf(old, devices[0]).bytes(Owner::ActivationArena));
 
+    // The session has its own pages for prefixes. It does not pay for the tiers of the ring's prefix cache, which nothing allocates beside it.
+    const auto tiered = [&](std::vector<DevicePlanConfig> cards) {
+        for (auto &cfg : cards)
+        {
+            cfg.prefix_cache.enabled = true;
+            cfg.prefix_cache.storage_mode = PrefixCacheStorageMode::Tiered;
+            cfg.prefix_cache.device_budget_bytes = cfg.prefix_cache.ram_budget_bytes = 4 * GiB;
+        }
+        return cards;
+    };
+    const auto priced = MemoryPlanner::plan(profile, tiered(cardsWith(64 * GiB, 64 * GiB, false)));
+    const auto ring_tiers = MemoryPlanner::plan(profile, tiered(ring));
+    for (const auto device : devices)
+    {
+        EXPECT_GT(rowOf(ring_tiers, device).bytes(Owner::PrefixDeviceTier), 0u);
+        EXPECT_EQ(rowOf(priced, device).bytes(Owner::PrefixDeviceTier), 0u);
+        EXPECT_EQ(rowOf(priced, device).bytes(Owner::PrefixArchiveStaging), priced.gpuServing()->stagingBytes());
+    }
+
     // Owners planned later, such as experts, need room: first learn how much, then give the session no more.
     auto limited = cardsWith(64 * GiB, 64 * GiB, true);
     for (auto &cfg : limited) cfg.gpu_serving_request->most_bytes = 0;

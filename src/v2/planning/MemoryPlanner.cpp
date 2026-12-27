@@ -2327,8 +2327,10 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 persistent_state.main_full_attention_layers > 0 ||
                 persistent_state.main_gdn_layers > 0 ||
                 persistent_state.main_model_owned_layers > 0;
+            // A serving session keeps its prefixes in its own pages, and prices them and the tiers below them further down.
             const bool prefix_enabled =
                 cfg.device.is_gpu() &&
+                !cfg.gpu_serving_request &&
                 cfg.prefix_cache.enabled &&
                 cfg.prefix_cache.storage_mode !=
                     PrefixCacheStorageMode::Device &&
