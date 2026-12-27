@@ -958,20 +958,6 @@ void DeepSeekV4Graph::appendCUDAPairedPrefill(ComputeGraph &graph, const Forward
     graph.advanceTerminal(predecessor, terminal);
 }
 
-void DeepSeekV4Graph::clearPromptEmbeddingBank(void *publicationStream)
-{
-    const auto bank = promptEmbeddingBank();
-    if (!bank) return;
-    const DeviceId device = core_.config().default_device;
-    const auto kernels = llaminar::v2::kernels::KernelFactory::createDeepSeekV4(device);
-    for (TensorBase *root : {bank->rows, bank->map})
-    {
-        TransferEngine::prepareDeviceOutput(root, device, publicationStream);
-        kernels->zeroBank(root->gpu_data_ptr(), root->size_bytes(), publicationStream);
-        TransferEngine::publishDeviceWrite(root, device, publicationStream);
-    }
-}
-
 void DeepSeekV4Graph::initializeCacheAuxiliaryState(IKVCache &cache, void *publicationStream)
 {
     if (core_.config().deepseek_v4_verifier)
@@ -996,7 +982,13 @@ void DeepSeekV4Graph::initializeCacheAuxiliaryState(IKVCache &cache, void *publi
     }
     (void)ExplicitGPUStream(publicationStream);
     const auto kernels = llaminar::v2::kernels::KernelFactory::createDeepSeekV4(device);
-    clearPromptEmbeddingBank(publicationStream);
+    if (bank)
+        for (TensorBase *root : {bank->rows, bank->map})
+        {
+            TransferEngine::prepareDeviceOutput(root, device, publicationStream);
+            kernels->zeroBank(root->gpu_data_ptr(), root->size_bytes(), publicationStream);
+            TransferEngine::publishDeviceWrite(root, device, publicationStream);
+        }
     for (const BufferId role : {BufferId::DSV4_RAW_RING, BufferId::DSV4_COMP_RING_KV, BufferId::DSV4_COMP_RING_SCORE,
                                 BufferId::DSV4_IDX_RING_KV, BufferId::DSV4_IDX_RING_SCORE})
     {

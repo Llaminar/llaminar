@@ -44,8 +44,7 @@ void DeviceGraphOrchestrator::materializeDeepSeekV4ServingRoots(void *stream)
     const auto &rows = graph_builder_->config().deepseek_v4_serving_rows;
     if (!rows) throw std::logic_error("A serving session of DeepSeek-V4 has no memory for its rows");
     for (const auto &entry : rows->entries()) materializeClearedRoot(entry.id, stream);
-    for (const auto id : kStateBanks) materializeClearedRoot(id, stream);
-    for (const auto id : kExpertRoots) materializeClearedRoot(id, stream);
+    for (const auto id : graph_roots_) materializeClearedRoot(id, stream);
 }
 
 void DeviceGraphOrchestrator::prepareDSparkCUDAProgram()

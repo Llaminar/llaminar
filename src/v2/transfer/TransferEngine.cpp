@@ -1030,7 +1030,8 @@ namespace llaminar2
         const void* pointer = tensor.gpu_data_ptr();
         if (!owner || !device.is_gpu() || tensor.current_device() != std::optional{device} ||
             !pointer || !bytes || bytes > tensor.size_bytes())
-            throw std::invalid_argument("Captured tensor has no exact materialized device span");
+            throw std::invalid_argument("Captured tensor '" + tensor.debugName() + "' has no exact materialized device span: it has " +
+                std::to_string(tensor.size_bytes()) + " bytes" + (pointer ? "" : " without device memory") + ", " + std::to_string(bytes) + " are needed on " + device.toString());
         auto lease = std::shared_ptr<CapturedDeviceStorageLease>(new CapturedDeviceStorageLease());
         lease->storage_owner_ = owner;
         lease->pointer_ = pointer; lease->bytes_ = bytes; lease->device_ = device;

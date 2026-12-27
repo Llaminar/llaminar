@@ -2971,8 +2971,10 @@ namespace llaminar2
                 ? std::max(static_cast<size_t>(resolveMTPTerminalHiddenRowCapacity(state_.batch_size, config.mtp)),
                     static_cast<size_t>(gpu_serving_ ? gpu_serving_->most_chunk_rows : 0u)) : 0,
             .terminal_hidden_columns = retained_mtp ? static_cast<size_t>(config.residualWidth()) : 0});
+        graph_roots_.clear();
         for (const auto &entry : arena_layout.entries())
         {
+            graph_roots_.push_back(entry.id);
             if (!arena_->registerBuffer(entry.id, entry.descriptor))
                 throw std::logic_error("Graph arena failed to register declared root: " + entry.descriptor.name);
             LOG_DEBUG("[DeviceGraphOrchestrator] Registered arena root: '" << entry.descriptor.name

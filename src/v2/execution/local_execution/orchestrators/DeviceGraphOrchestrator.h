@@ -1563,8 +1563,9 @@ namespace llaminar2
         void prepareDSparkCUDAProgram();
         /** @brief Give an admitted root of the arena its device memory and publish it as zeros, before a graph names its address. */
         void materializeClearedRoot(BufferId id, void *stream);
-        /** @brief The same for all that the serving bodies of DeepSeek-V4 use in the arena. */
+        /** @brief The same for all that the serving bodies of DeepSeek-V4 use in the arena. No other graph runs before them that would do it. */
         void materializeDeepSeekV4ServingRoots(void *stream);
+        std::vector<BufferId> graph_roots_; ///< Of the arena, as the memory plan has priced them.
         /** @brief Capture the paired parent once the native serving family sealed its serial workspace. */
         void captureDSparkCUDAProgram();
         /** @return Whether the entire paired CUDA program and its original shared workspace are ready. */
