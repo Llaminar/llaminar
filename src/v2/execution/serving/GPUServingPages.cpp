@@ -68,4 +68,22 @@ GPUServingPages GPUServingPages::of(const GPUServingAttention &a, int page_token
     }
     return result;
 }
+
+GPUServingPages GPUServingPages::of(const ModelServingState &state, int page_tokens, DeviceId device)
+{
+    if (!device.is_gpu()) throw std::invalid_argument("these pages belong to a GPU");
+    if (state.sections.empty()) throw std::invalid_argument("the model declares no rows for pages");
+    if (page_tokens <= 0 || page_tokens % 16)
+        throw std::invalid_argument("the page size on a GPU must be a multiple of 16 tokens, it is " + std::to_string(page_tokens));
+    GPUServingPages result;
+    const auto add = [&](const KVPageSection &section) {
+        if (!section.row_bytes || section.row_tokens <= 0 || page_tokens % section.row_tokens)
+            throw std::invalid_argument("a page of " + std::to_string(page_tokens) + " tokens cuts a row that stands for " + std::to_string(section.row_tokens));
+        result.sections.push_back({result.frame_bytes, static_cast<std::uint32_t>(section.lead_bytes), static_cast<std::uint32_t>(section.row_bytes), static_cast<std::uint32_t>(section.row_tokens)});
+        result.frame_bytes += (section.bytes(page_tokens) + kSectionAlignment - 1) / kSectionAlignment * kSectionAlignment;
+    };
+    for (const auto &section : state.sections) add(section);
+    for (const auto &section : state.predictor) add(section);
+    return result;
+}
 } // namespace llaminar2

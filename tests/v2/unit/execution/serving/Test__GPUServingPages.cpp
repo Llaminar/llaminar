@@ -7,6 +7,7 @@
 #include "execution/serving/GPUServingGeometry.h"
 
 #include "kernels/cpu/turboquant/TurboQuantContext.h"
+#include "models/deepseek4/DeepSeekV4BufferLayout.h"
 
 #include <gtest/gtest.h>
 
@@ -55,6 +56,45 @@ TEST(Test__GPUServingPages, EverySectionHoldsTheRowsOfItsLayer)
                 }
                 EXPECT_LE(end, pages.frame_bytes);
             }
+}
+
+/** @test Compressed rows of DeepSeek-V4: each layer has the sections that its graph names, and a page ends with a whole row in each. */
+TEST(Test__GPUServingPages, AModelWithItsOwnStateHasASectionForEachKindOfRow)
+{
+    DeepSeekV4MemoryGeometry model;
+    model.window = 128; model.head_dim = 512; model.rope_dim = 64; model.index_head_dim = 128;
+    model.compress_ratios = {0, 4, 128, 4};
+    model.layers = 4;
+    const auto state = model.servingState();
+    const int tokens = servingPageTokens(64, state.sections);
+    ASSERT_EQ(tokens, 128);
+    const auto pages = GPUServingPages::of(state, tokens, DeviceId::cuda(0));
+    EXPECT_TRUE(pages.layers.empty());
+    ASSERT_EQ(pages.sections.size(), 5u);
+    const auto entry = static_cast<std::uint32_t>(model.kvFormat().entryBytes()), key = static_cast<std::uint32_t>(model.indexerFormat().entryBytes());
+    EXPECT_EQ(entry, 584u);
+    std::uint64_t end = 0;
+    for (int layer = 0; layer < 4; ++layer)
+    {
+        const auto at = model.servingLayer(layer);
+        const auto ratio = model.compress_ratios[layer];
+        EXPECT_EQ(at.pool >= 0, ratio != 0);
+        EXPECT_EQ(at.indexer >= 0, ratio == 4);
+        for (const auto &[index, bytes] : {std::pair{at.pool, entry}, {at.indexer, key}})
+        {
+            if (index < 0) continue;
+            const auto &s = pages.sections.at(index);
+            EXPECT_EQ(s.offset % 256, 0u);
+            EXPECT_GE(s.offset, end) << "sections overlap";
+            EXPECT_EQ(s.row_bytes, bytes);
+            EXPECT_EQ(s.row_tokens, ratio);
+            end = s.offset + std::uint64_t(tokens / ratio) * s.row_bytes;
+        }
+    }
+    EXPECT_LE(end, pages.frame_bytes);
+    EXPECT_THROW((void)GPUServingPages::of(state, 64, DeviceId::cuda(0)), std::invalid_argument) << "half a row of a layer with ratio 128";
+    EXPECT_THROW((void)GPUServingPages::of(ModelServingState{}, 128, DeviceId::cuda(0)), std::invalid_argument);
+    EXPECT_THROW((void)GPUServingPages::of(state, 128, DeviceId::cpu()), std::invalid_argument);
 }
 
 TEST(Test__GPUServingPages, CodecTablesAreThoseOfTheRing)
