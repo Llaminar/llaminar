@@ -985,11 +985,15 @@ namespace llaminar2
         std::map<std::pair<bool, int>, bool> source_degree_support;
         // A demanded drafter constrains the placement like any other hard request.
         const bool speculation_required = ResolvedRankOrchestration::speculationRequired(request, model);
-        std::optional<std::string> rejected_speculation;
+        std::vector<std::string> rejected_speculation; ///< Every distinct reason: the placement the user meant need not be the last one tried.
         const auto rejectUnsupportedExactRequest = [&] {
-            if (!emitted && rejected_speculation)
-                throw std::invalid_argument("DeepSeek V4: no automatic placement can use the requested drafter: " +
-                    *rejected_speculation + ". Name one supported device, or use --no-mtp");
+            if (!emitted && !rejected_speculation.empty())
+            {
+                std::string reasons;
+                for (const auto &reason : rejected_speculation) reasons += (reasons.empty() ? "" : "; or: ") + reason;
+                throw std::invalid_argument("DeepSeek V4: no automatic placement can use the requested drafter: " + reasons +
+                    ". Name one supported device, or use --no-mtp");
+            }
             if (!emitted && policy->options().device_counts && rejected_shard_degree)
             {
                 const auto [gpu, degree] = *rejected_shard_degree;
@@ -1015,7 +1019,8 @@ namespace llaminar2
                         static_cast<int>(proposal.membership.discoveryRanks().size()),
                         inventory.ranks.at(proposal.membership.discoveryRanks().front())))
                 {
-                    rejected_speculation = std::move(reason);
+                    if (std::ranges::find(rejected_speculation, *reason) == rejected_speculation.end())
+                        rejected_speculation.push_back(std::move(*reason));
                     return;
                 }
             emitted = true;
