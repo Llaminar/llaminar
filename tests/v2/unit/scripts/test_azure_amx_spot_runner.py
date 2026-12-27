@@ -269,7 +269,7 @@ class AzureAMXSpotRunnerTests(unittest.TestCase):
         self.assertIn("--enable-rocm OFF", workflow_text)
         self.assertIn("--build-type Integration+Release", workflow_text)
         self.assertIn("--cmake-targets v2_amx_pr_gate", workflow_text)
-        self.assertIn('--expected "cpp:8"', workflow_text)
+        self.assertIn('--expected "cpp:12"', workflow_text)
         shard_kinds = {s["kind"] for s in workflow["jobs"]["compile-shards"]["strategy"]["matrix"]["shard"]}
         self.assertEqual(shard_kinds, {"cpp"})
         self.assertIn("LLAMINAR_DOCKER_CCACHE_MAXSIZE: 16G", workflow_text)

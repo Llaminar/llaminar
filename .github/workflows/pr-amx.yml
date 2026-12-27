@@ -106,21 +106,25 @@ jobs:
     name: Compile PR shard (AMX / ${{ matrix.shard.id }})
     needs: toolchain
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 180
     env:
       CPU_ISA: AMX
     strategy:
       fail-fast: false
       matrix:
         shard:
-          - { id: cpp-0, kind: cpp, index: 0, count: 8 }
-          - { id: cpp-1, kind: cpp, index: 1, count: 8 }
-          - { id: cpp-2, kind: cpp, index: 2, count: 8 }
-          - { id: cpp-3, kind: cpp, index: 3, count: 8 }
-          - { id: cpp-4, kind: cpp, index: 4, count: 8 }
-          - { id: cpp-5, kind: cpp, index: 5, count: 8 }
-          - { id: cpp-6, kind: cpp, index: 6, count: 8 }
-          - { id: cpp-7, kind: cpp, index: 7, count: 8 }
+          - { id: cpp-0, kind: cpp, index: 0, count: 12 }
+          - { id: cpp-1, kind: cpp, index: 1, count: 12 }
+          - { id: cpp-2, kind: cpp, index: 2, count: 12 }
+          - { id: cpp-3, kind: cpp, index: 3, count: 12 }
+          - { id: cpp-4, kind: cpp, index: 4, count: 12 }
+          - { id: cpp-5, kind: cpp, index: 5, count: 12 }
+          - { id: cpp-6, kind: cpp, index: 6, count: 12 }
+          - { id: cpp-7, kind: cpp, index: 7, count: 12 }
+          - { id: cpp-8, kind: cpp, index: 8, count: 12 }
+          - { id: cpp-9, kind: cpp, index: 9, count: 12 }
+          - { id: cpp-10, kind: cpp, index: 10, count: 12 }
+          - { id: cpp-11, kind: cpp, index: 11, count: 12 }
     concurrency:
       group: llaminar-pr-${{ github.event.pull_request.number || github.ref_name }}-shard-AMX-${{ matrix.shard.id }}
       cancel-in-progress: true
@@ -262,7 +266,7 @@ jobs:
             --ccache-dir "$CCACHE_PATH" \
             --cpu-isa "$CPU_ISA" \
             --source-tree "$SOURCE_TREE" \
-            --expected "cpp:8" \
+            --expected "cpp:12" \
             --cleanup
       - name: Seed the BuildKit compiler cache mount
         continue-on-error: true
