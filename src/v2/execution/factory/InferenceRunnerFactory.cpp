@@ -4608,6 +4608,7 @@ namespace llaminar2
         }
         if (config.pp_stage_config.has_value())
             deps.pp_stage_config = config.pp_stage_config.value();
+        deps.gpu_serving = config.gpu_serving;
         deps.dspark_cuda = config.dspark_cuda;
         if (auto concrete_model_ctx = std::dynamic_pointer_cast<ModelContext>(model_ctx))
             deps.weight_manager = concrete_model_ctx->concreteWeightManager();

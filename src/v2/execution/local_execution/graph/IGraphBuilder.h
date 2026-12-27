@@ -1239,6 +1239,8 @@ namespace llaminar2
          * request admission, before any graph reads it.
          */
         virtual std::optional<PromptEmbeddingBank> promptEmbeddingBank() const { return std::nullopt; }
+        /** @brief Clear these roots on a GPU, ordered on @p publicationStream: then every prompt position keeps its token embedding. */
+        virtual void clearPromptEmbeddingBank(void *publicationStream) { (void)publicationStream; }
 
         // =====================================================================
         // Core Graph Building Methods

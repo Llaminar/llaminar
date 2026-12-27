@@ -187,6 +187,7 @@ public:
     std::vector<MirroredLayerCheckpoint> mirroredLayerCheckpoints() const override { return moe_.mirroredLayerCheckpoints(); }
 
     std::optional<PromptEmbeddingBank> promptEmbeddingBank() const override;
+    void clearPromptEmbeddingBank(void *publicationStream) override;
 
 private:
     /** @brief Give the stages of one layer the state of the requests that a CPU serving step computes. */
