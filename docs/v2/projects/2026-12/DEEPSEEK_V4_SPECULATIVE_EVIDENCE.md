@@ -77,18 +77,25 @@ DSpark, and between 7% slower and 17% faster for NextN, which has already paid f
 Two H100 NVL cards, TP2, `UD-Q8_K_XL` targets with their own BF16 drafters, sources as named. The sources enable CUDA speculation
 since `bee8ea9f1`. The builds of earlier commits switched it on in `ModelCapabilities.h` and changed nothing else.
 
-Release server, `db49d8c8a`, automatic depth, cards exclusive, no compiler on the machine, seven prompts in three rounds, first round left out of the medians. All 42 texts equal
-those without a drafter:
+Release server, `ba257e8a0` (contains #133), automatic depth, cards exclusive, no compiler on the machine, seven prompts of 23 to 37 tokens in three rounds, first round left out
+of the medians, greedy. All 42 texts equal those without a drafter:
 
-| | Median, coding | Median, general | First token | Time per transaction | Tokens per transaction | Memory per card |
-|---|---:|---:|---:|---:|---:|---:|
-| Off, both models | 217.4 tok/s | 217.5 tok/s | 0.13 s | n/a | n/a | 82,985 MiB |
-| DSpark, Vision-Exp | 412.4 tok/s (1.90x) | 339.6 tok/s (1.56x) | 0.10 s | 8.71 ms | 3.1 | 90,429 MiB |
-| NextN, V4-Flash | 370.4 tok/s (1.70x) | 336.5 tok/s (1.55x) | 0.10 s | 7.35 ms | 2.5 | 86,371 MiB |
-| vLLM 0.34 with DSpark, same session | 406.2 tok/s | 271.5 tok/s | 0.03 s | n/a | n/a | 92,109 MiB |
+| | Median, coding | Median, general | First token | Accepted of drafted | Memory per card |
+|---|---:|---:|---:|---:|---:|
+| Off, both models | 226 tok/s | 226 tok/s | 0.13 s | n/a | 82,981 MiB |
+| DSpark, Vision-Exp | 419.2 tok/s (1.85x) | 334.2 tok/s (1.48x) | 0.10 s | 75% | 90,425 MiB |
+| NextN, V4-Flash | 360.1 tok/s (1.59x) | 335.8 tok/s (1.48x) | 0.11 s | 76% | 86,367 MiB |
+| vLLM 0.34 with DSpark, same session | 428.3 tok/s | 272.4 tok/s | 0.03 s | n/a | 92,109 MiB |
 
-Coding is level with vLLM, whose sessions varied between 401.6 and 418.7 tok/s. vLLM is about three times faster to the first token on these prompts of 23 to 37 tokens; it had no prefix hits.
-vLLM ran with five greedy proposals and without `enable_adaptive_verification`, which the model card recommends; that form is not measured.
+NextN misses the target of 1.5x on general prompts. #133 made ordinary decode 4% faster; before it (`db49d8c8a`) the factors were 1.90x / 1.56x for DSpark and 1.70x / 1.55x for NextN.
+Coding is about level with vLLM, whose sessions varied between 402 and 428 tok/s. vLLM ran with five greedy proposals and without `enable_adaptive_verification`, which the
+model card recommends; that form is not measured. Other requests, same build, coding / general in tok/s; the 24 long texts equal those without a drafter:
+
+| | Vision-Exp, off | DSpark | V4-Flash, off | NextN | vLLM |
+|---|---:|---:|---:|---:|---:|
+| Temperature 1 | 214.8 / 215.0 | 405.1 / 333.1 | 214.7 / 214.9 | 351.8 / 315.3 | 409.3 / 253.0 |
+| Temperature 1, top-p 0.95 | 206.4 / 204.9 | 404.6 / 326.5 | 208.0 / 206.4 | 350.5 / 308.4 | not run |
+| Greedy, prompts of 10,000 to 12,000 tokens | 221.8 / 221.8 | 387.2 / 321.8 | 222.0 / 222.5 | 335.3 / 298.5 | not run |
 
 Stage times at every fixed depth, `60e728664`, diagnostic build with a stage clock, one prompt of 128 tokens per model. They are the source of the CUDA table in
 `DeepSeekV4SpeculativePrice.h`. All texts equal ordinary decode:
@@ -111,15 +118,13 @@ verifier row over the whole vocabulary on each card. At each compared position b
 
 Rejections after every number of accepted proposals occur, as do complete rounds, a wrapped window, stop tokens inside a transaction and sampled frequencies within chance.
 
-**PyTorch**, `9b93d1107`: ordinary decode on two cards against CPU/FP32 PyTorch on the same `UD-Q8_K_XL` file, the three histories of the accuracy panel, whole vocabulary. The logits
+**PyTorch**, `ba257e8a0`: ordinary decode on two cards against CPU/FP32 PyTorch on the same `UD-Q8_K_XL` file, the three histories of the accuracy panel, whole vocabulary. The logits
 of the verifier are those of ordinary decode, as shown above:
 
 | | Mean KL, prefill | Mean KL, decode | Worst row | Same top token |
 |---|---:|---:|---:|---:|
-| Vision-Exp | 0.0073 nats | 0.0149 nats | 0.0869 | 9 of 10 |
-| V4-Flash | 0.0135 nats | 0.0154 nats | 0.0373 | 10 of 10 |
-
-The other top token of Vision-Exp is a near tie: PyTorch gives the two candidates 24.7% and 23.1%, the cards 22.7% and 24.4%.
+| Vision-Exp | 0.0080 nats | 0.0095 nats | 0.0258 | 9 of 10 |
+| V4-Flash | 0.0157 nats | 0.0099 nats | 0.0319 | 10 of 10 |
 
 **Public commands**, tiny models, `d669e5296`: `V2_Integration_CUDA_DeepSeekV4TinyPublic_*_cuda_tp2_*` holds `serve` (complete, streamed, stop string, seeded, after a
 disconnect, after a restart, with pictures), `oneshot` and a server started from `plan` to ordinary decode. All 5 pass. These drafters have no measured cost, so the depth is fixed.
@@ -137,12 +142,12 @@ without sampling fields pass the tiny server test at depth 1 and 3 (`a60fb9dd7`)
 | Vision-Exp, DSpark | `b2f7a949c` | 8 of 8 | 4 | 682 of 1,166 |
 | V4-Flash, NextN | `a60fb9dd7` | 8 of 8 | 3 | 577 of 1,224 |
 
-**Published weights**: on two cards `serve`, `oneshot` and a server started from `plan` equal ordinary decode for both methods at `d669e5296`, at automatic depth, 1 and 3. At `db49d8c8a`
-both drafters turn on without any option, one text each. On two cards with two CPU ranks, `serve` with tiny models and the `*_Text` tests with published weights pass there at fixed depth 3.
+**Published weights** with BF16 drafters, `ba257e8a0`: on two cards `serve`, `oneshot` and a server started from `plan` equal ordinary decode for both methods at automatic
+depth, 1 and 3, and pictures through `serve` with DSpark at automatic depth and 3. Both drafters turn on without any option. Drafters in separate files give the same
+texts, too. On two cards with two CPU ranks `serve` and the `*_Text` tests pass at fixed depth 1 and 3 and at 3; without options nothing is drafted there, and pictures are not tested.
 
-Pictures pass through `serve` with DSpark on two cards, at automatic depth and 3.
-
-Open: the complete unit suite and the full `ProductionTestPreflight`.
+**Complete gates**, `298dce322`: 16 of 1,164 unit tests fail, 14 known and two intermittent. `ProductionTestPreflight` without cards: 26 of 3,053 fail, none new. With cards: 805
+of 824 pass; 12 failures need more cards or cards without peer access, and seven fail in the same cases on `master` (`19648df11`). 133 cases for other GPUs were not run.
 
 ## GPU runs, December 24
 
