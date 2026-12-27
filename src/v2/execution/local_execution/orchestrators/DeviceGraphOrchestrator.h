@@ -1561,6 +1561,10 @@ namespace llaminar2
         [[nodiscard]] deepseek4::DSparkCPUForcedOutput forceDSparkCPUWindowToken(int token);
         /** @brief Seal the already admitted paired CUDA arena, prepared sidecar and serial workspace at startup. */
         void prepareDSparkCUDAProgram();
+        /** @brief Give an admitted root of the arena its device memory and publish it as zeros, before a graph names its address. */
+        void materializeClearedRoot(BufferId id, void *stream);
+        /** @brief The same for all that the serving bodies of DeepSeek-V4 use in the arena. */
+        void materializeDeepSeekV4ServingRoots(void *stream);
         /** @brief Capture the paired parent once the native serving family sealed its serial workspace. */
         void captureDSparkCUDAProgram();
         /** @return Whether the entire paired CUDA program and its original shared workspace are ready. */

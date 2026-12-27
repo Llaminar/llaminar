@@ -16,10 +16,38 @@
 #include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDAGeneration.h"
 #include "models/deepseek4/DeepSeekV4Graph.h"
+#include "models/deepseek4/DeepSeekV4ServingRows.h"
 #include "utils/PerfStatsCollector.h"
 
 namespace llaminar2
 {
+namespace
+{
+/** Attention state in the arena. In a serving session it lies in the seats, but the stages still name these roots. */
+constexpr std::array kStateBanks{BufferId::DSV4_RAW_RING, BufferId::DSV4_COMP_POOL, BufferId::DSV4_IDX_POOL, BufferId::DSV4_COMP_RING_KV,
+    BufferId::DSV4_COMP_RING_SCORE, BufferId::DSV4_IDX_RING_KV, BufferId::DSV4_IDX_RING_SCORE};
+/** The rows of a verifier and those of a session borrow them from ordinary decode. */
+constexpr std::array kExpertRoots{BufferId::MOE_EXPERT_INDICES, BufferId::MOE_EXPERT_WEIGHTS, BufferId::MOE_COMBINED_OUTPUT, BufferId::MOE_SHARED_EXPERT_OUTPUT};
+} // namespace
+
+void DeviceGraphOrchestrator::materializeClearedRoot(BufferId id, void *stream)
+{
+    auto *const backend = getBackendFor(state_.device_id);
+    auto *const root = arena_->allocateDeviceStorage(id, state_.device_id) ? dynamic_cast<TensorBase *>(arena_->getTensor(id)) : nullptr;
+    if (!backend || !root || !root->gpu_data_ptr() || !backend->memset(root->gpu_data_ptr(), 0, root->size_bytes(), state_.device_id.ordinal, stream))
+        throw std::runtime_error(std::string("An admitted root of the arena could not be prepared: ") + bufferIdName(id));
+    TransferEngine::publishDeviceWrite(root, state_.device_id, stream);
+}
+
+void DeviceGraphOrchestrator::materializeDeepSeekV4ServingRoots(void *stream)
+{
+    const auto &rows = graph_builder_->config().deepseek_v4_serving_rows;
+    if (!rows) throw std::logic_error("A serving session of DeepSeek-V4 has no memory for its rows");
+    for (const auto &entry : rows->entries()) materializeClearedRoot(entry.id, stream);
+    for (const auto id : kStateBanks) materializeClearedRoot(id, stream);
+    for (const auto id : kExpertRoots) materializeClearedRoot(id, stream);
+}
+
 void DeviceGraphOrchestrator::prepareDSparkCUDAProgram()
 {
     const auto &cold = dspark_cuda_cold_;
@@ -51,8 +79,7 @@ void DeviceGraphOrchestrator::prepareDSparkCUDAProgram()
         if (!arena_->allocateDeviceStorage(entry.id, state_.device_id))
             throw std::runtime_error("DeepSeek-V4 DSpark CUDA could not materialize admitted root " + entry.descriptor.name);
     // The exact verifier borrows the ordinary MoE scratch roots (serial family).
-    for (const auto id : {BufferId::MOE_EXPERT_INDICES, BufferId::MOE_EXPERT_WEIGHTS,
-             BufferId::MOE_COMBINED_OUTPUT, BufferId::MOE_SHARED_EXPERT_OUTPUT})
+    for (const auto id : kExpertRoots)
         if (!arena_->allocateDeviceStorage(id, state_.device_id))
             throw std::runtime_error(std::string("DeepSeek-V4 DSpark CUDA could not materialize ordinary root ") + bufferIdName(id));
     auto permit = GPUDeviceContextPool::instance().retainExistingPreparedContext(state_.device_id, pma);
@@ -70,32 +97,14 @@ void DeviceGraphOrchestrator::prepareDSparkCUDAProgram()
     // Publish a defined initial image of every paired root on the original
     // stream: retained capture admits only globally valid input bytes.
     {
-        const auto kernels = llaminar::v2::kernels::KernelFactory::createDeepSeekV4(state_.device_id);
-        if (!kernels) throw std::logic_error("DeepSeek-V4 DSpark CUDA has no native kernel owner");
-        for (const auto &entry : cold->activationEntries())
-        {
-            auto *root = dynamic_cast<TensorBase *>(arena_->getTensor(entry.id));
-            if (!root || !root->gpu_data_ptr()) throw std::logic_error("DeepSeek-V4 DSpark CUDA root lost its storage");
-            kernels->zeroBank(root->gpu_data_ptr(), root->size_bytes(), stream);
-            TransferEngine::publishDeviceWrite(root, state_.device_id, stream);
-        }
+        for (const auto &entry : cold->activationEntries()) materializeClearedRoot(entry.id, stream);
         // The exact target leaves read the original cache banks before the first
         // request prefill writes them; publish their empty image the same way.
-        std::vector<BufferId> borrowed{BufferId::DSV4_RAW_RING, BufferId::DSV4_COMP_POOL, BufferId::DSV4_IDX_POOL,
-            BufferId::DSV4_COMP_RING_KV, BufferId::DSV4_COMP_RING_SCORE, BufferId::DSV4_IDX_RING_KV,
-            BufferId::DSV4_IDX_RING_SCORE};
+        std::vector<BufferId> borrowed(kStateBanks.begin(), kStateBanks.end());
         // Learned NextN has no residual tape of its own: its context stage reads the target's final trunk.
         if (cold->weights().manifest().method() == DrafterMethod::LearnedNextN) borrowed.push_back(BufferId::HIDDEN_STATE);
         for (const auto id : borrowed)
-        {
-            if (!arena_->isRegistered(id)) continue;
-            if (!arena_->allocateDeviceStorage(id, state_.device_id))
-                throw std::runtime_error(std::string("DeepSeek-V4 DSpark CUDA could not materialize target root ") + bufferIdName(id));
-            auto *bank = dynamic_cast<TensorBase *>(arena_->getTensor(id));
-            if (!bank || !bank->gpu_data_ptr()) throw std::logic_error("DeepSeek-V4 DSpark CUDA target root lost its storage");
-            kernels->zeroBank(bank->gpu_data_ptr(), bank->size_bytes(), stream);
-            TransferEngine::publishDeviceWrite(bank, state_.device_id, stream);
-        }
+            if (arena_->isRegistered(id)) materializeClearedRoot(id, stream);
     }
     // The member graphs are declared with the ordinary serving graphs, after every overlay service is installed.
 }

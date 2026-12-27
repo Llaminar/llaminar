@@ -2654,6 +2654,7 @@ namespace llaminar2
             gpu_serving_region_bank_ = std::make_unique<GPUServingRegionBank>(state->regions, static_cast<int>(gpu_serving_->seats), device,
                 explicitGPUStreamForOperation("serving_state"), physical_memory_authority_);
             graph_builder_->clearPromptEmbeddingBank(explicitGPUStreamForOperation("serving_image_rows"));
+            materializeDeepSeekV4ServingRoots(explicitGPUStreamForOperation("serving_rows"));
         }
         else if (gpu_serving_)
         {

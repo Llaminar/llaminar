@@ -147,6 +147,8 @@ namespace llaminar2
         if (orchestrator.hasPreparedDSparkCPUProgram()) return true;
         // Its state lies in the serving seats, so opening the first session declares its graphs.
         if (graph_config.flash_next && graph_config.paged_serving_state) return true;
+        // The bodies of several cards read the expert services, which their rank installs later. It declares them with the window.
+        if (config.gpu_serving && config.gpu_serving->cards > 1) return true;
         if (!cpu_expert_family && !graph_config.requiresEagerWorkspaceFamilyManifest() && !config.gpu_serving)
             return true;
 
