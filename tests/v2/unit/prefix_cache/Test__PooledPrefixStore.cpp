@@ -347,7 +347,7 @@ TEST(PooledPrefixStore, APromptWhoseLastPageHasNoBytesIsFoundAgain)
     ASSERT_EQ(found.size(), 1u);
     EXPECT_EQ(store.verify(prompt, found[0].entry), "");
     store->erase(found[0].entry);
-    EXPECT_EQ(store->freeSlots(), 40u);
+    EXPECT_EQ(store->usedBytes(), 0u);
 }
 
 /** @test A program without an identity is refused with both remedies, before it touches the directory or the files in it. */
