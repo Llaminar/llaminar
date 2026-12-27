@@ -315,8 +315,10 @@ TEST_P(PipelineMTPStateOwnership, OrdinaryGenerationRunsThroughProductionOwner)
                     DeviceGenerationLoopTopology::FixedDepth,
                     greedy ? DeviceGenerationSamplingMode::Greedy : DeviceGenerationSamplingMode::Stochastic));
                 const int builds = graph->builds;
+                // Greedy leaves (value, token) pairs, sampling needs the whole row: the first sampled request adds one graph.
                 if (retained_forward_builds)
-                    EXPECT_EQ(builds, *retained_forward_builds) << "Request reset must preserve retained forward topology";
+                    EXPECT_EQ(builds, *retained_forward_builds + (!greedy && repetition == 0 ? 1 : 0))
+                        << "Request reset must preserve retained forward topology";
                 retained_forward_builds = builds;
                 ASSERT_TRUE(runner.launchDeviceResidentGeneration());
                 DeviceGenerationTerminalResult result;
