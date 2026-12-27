@@ -51,7 +51,7 @@ std::vector<GPUServingGeometry::Array> GPUServingGeometry::arrays() const
         {"table", seats * g.pagesPerRequest() * sizeof(rules::PageEntry)}, {"rows", seats * sizeof(std::uint32_t)},
         {"kept", g.buckets() ? g.frames * sizeof(rules::KeptPage) : 0u}, {"kept_tokens", g.buckets() ? std::size_t(g.frames) * g.page_rows * sizeof(std::int32_t) : 0u},
         {"buckets", g.buckets() * sizeof(std::uint32_t)}, {"page_keys", g.buckets() ? seats * g.pagesPerRequest() * sizeof(std::uint64_t) : 0u},
-        {"checkpoint_entries", g.checkpoints * sizeof(std::uint32_t)}, {"state_spans", g.state_spans * sizeof(StateSpan)},
+        {"prompt_keys", g.image_tokens ? seats * context * sizeof(std::int32_t) : 0u}, {"checkpoint_entries", g.checkpoints * sizeof(std::uint32_t)}, {"state_spans", g.state_spans * sizeof(StateSpan)},
         {"sections", g.pages.sections.size() * sizeof(CopiedSection)},
         {"body_tokens", rows * sizeof(std::int32_t)}, {"body_positions", rows * sizeof(std::int32_t)}, {"fed", decoded * sizeof(std::uint32_t)},
         {"decode", sizeof(paged_attention::DecodeWork)}, {"piece", sizeof(paged_attention::PrefillWork)},

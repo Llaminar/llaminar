@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 
@@ -47,6 +48,16 @@ public:
     virtual ~IServingBodySource() = default;
     /** @return Device memory from which the predictor reads the hidden row before each of its rows; null if there is no room for @p rows. */
     virtual float *pairRows(int rows) { (void)rows; return nullptr; }
+    /**
+     * @brief Bring the image rows of the next prompt to the device, ordered on @p stream. All cards of a session do it at the same time.
+     * @param rows Null for a prompt without images: then no token of it is replaced.
+     */
+    virtual bool admitPromptRows(std::shared_ptr<const struct PromptEmbeddingRows> rows, void *stream, std::string &error)
+    {
+        (void)rows; (void)stream;
+        error = "this model takes no images";
+        return false;
+    }
     /** @brief Capture a body once. @return Nothing, with the reason, if the model cannot give it. */
     virtual std::optional<ServingBody> captureServingBody(const ServingBodyRequest &request, std::string &error) = 0;
 };

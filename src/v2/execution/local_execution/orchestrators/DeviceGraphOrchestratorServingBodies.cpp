@@ -190,6 +190,14 @@ std::optional<ServingBody> DeviceGraphOrchestrator::captureServingBody(const Ser
     return ServingBody{body->capture, at(output.logits), hidden ? at(hidden) : nullptr};
 }
 
+bool DeviceGraphOrchestrator::admitPromptRows(std::shared_ptr<const PromptEmbeddingRows> rows, void *stream, std::string &error)
+{
+    auto *const backend = getBackendFor(state_.device_id);
+    if (backend && stagePromptEmbeddingRows(std::move(rows)) && admitPromptEmbeddingRowsOnDevice(*backend, stream)) return true;
+    error = "the images of the prompt could not be brought to " + state_.device_id.toString() + " (see the preceding error)";
+    return false;
+}
+
 GPUServingCodecParameters DeviceGraphOrchestrator::servingCodecParameters() const
 {
     const auto &config = graph_builder_->config();

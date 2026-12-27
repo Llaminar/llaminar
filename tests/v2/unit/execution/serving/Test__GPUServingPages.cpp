@@ -319,8 +319,5 @@ TEST(Test__GPUServingPages, TheRouteSaysWhatIsMissing)
     auto drafter = cards;
     drafter.drafter = true;
     EXPECT_NE(gpuServingRefusal(drafter).find("--no-mtp"), std::string::npos);
-    auto images = cards;
-    images.images = true;
-    EXPECT_NE(gpuServingRefusal(images).find("--mmproj"), std::string::npos);
 }
 } // namespace

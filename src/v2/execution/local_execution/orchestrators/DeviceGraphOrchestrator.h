@@ -4489,6 +4489,8 @@ namespace llaminar2
          * @details The recurrent state of a hybrid model lies in the bank of all seats.
          */
         std::optional<ServingBody> captureServingBody(const ServingBodyRequest &request, std::string &error) override;
+        /** @copydoc IServingBodySource::admitPromptRows */
+        bool admitPromptRows(std::shared_ptr<const PromptEmbeddingRows> rows, void *stream, std::string &error) override;
         /** @copydoc IServingBodySource::pairRows */
         float *pairRows(int rows) override;
         /** @return The captured window of a serving session, or null. Its seats are the requests that run together. */

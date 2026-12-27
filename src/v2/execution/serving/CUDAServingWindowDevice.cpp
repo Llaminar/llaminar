@@ -4,6 +4,8 @@
  */
 #include "execution/serving/CUDAServingWindowDevice.h"
 
+#include "execution/PromptEmbeddingRows.h"
+
 #include "backends/BackendManager.h"
 #include "backends/IBackend.h"
 #include "backends/IGPUGraphCapture.h"
@@ -61,6 +63,7 @@ struct CUDAServingWindowDevice::Impl
     void *stream;
     DeviceWorkspaceManager frames, control;
     std::unique_ptr<DeviceWorkspaceManager> images; ///< Saved recurrent states.
+    IServingBodySource *source = nullptr;           ///< Outlives the window.
     std::unique_ptr<DeviceWorkspaceManager> exchange; ///< With a lower tier: what goes to the host and comes from it.
     ServingPageBuffer upward, downward;   ///< Pinned.
     std::shared_ptr<PhysicalMemoryAuthority> authority;
@@ -165,6 +168,8 @@ struct CUDAServingWindowDevice::Impl
         state.context = g.context;
         state.most_chunk_rows = g.most_chunk_rows;
         state.most_body_rows = g.most_body_rows;
+        state.counts_pieces = g.counts_pieces;
+        if (g.image_tokens) state.prompt_keys = at<std::int32_t>("prompt_keys");
         state.penalty_history = at<std::int32_t>("history");
         state.vocabulary = g.vocabulary;
         state.staging_rows = g.staging_pages * g.page_rows;
@@ -427,6 +432,7 @@ CUDAServingWindowDevice::CUDAServingWindowDevice(GPUServingGeometry geometry, IW
         return cudaMemGetInfo(&bytes, &all) == cudaSuccess ? bytes : 0u;
     };
     const std::size_t before = free();
+    impl_->source = &source;
     impl_->capture(source);
     if (const std::size_t after = free(); after < before) impl_->graph_bytes = before - after;
 }
@@ -451,7 +457,19 @@ bool dryOf(const ServingBatchRequest &request, serving_penalty::DrySettings &d)
 
 std::string CUDAServingWindowDevice::refuses(const ServingBatchRequest &request) const
 {
-    if (request.prompt_rows) return "image input is not implemented yet for requests that a GPU serves together";
+    if (const auto &rows = request.prompt_rows)
+    {
+        if (!impl_->g.image_tokens) return "the model takes no images";
+        if (!rows->valid() || rows->position_rows.size() > request.prompt.size() || request.prompt_key.size() != request.prompt.size())
+            return "the image rows of a request must lie inside its prompt";
+        for (const auto &[first, last] : rows->atomic_spans)
+        {
+            if (last - first > static_cast<int>(impl_->g.most_chunk_rows))
+                return "an image of " + std::to_string(last - first) + " tokens does not fit in one prompt chunk of " + std::to_string(impl_->g.most_chunk_rows) + " (--prefill-max-bucket-size)";
+            for (int p = first + 1; p < last; ++p)
+                if (request.prompt_key[static_cast<std::size_t>(p)] >= 0) return "an image has a token without a row";
+        }
+    }
     if ((request.record_logit_digests || request.record_logits) && !impl_->g.records_logits)
         return "this session does not record logits; ask the runner for it before it starts";
     serving_penalty::DrySettings dry;
@@ -461,6 +479,13 @@ std::string CUDAServingWindowDevice::refuses(const ServingBatchRequest &request)
     for (const auto token : request.prompt)
         if (token < 0 || static_cast<std::uint32_t>(token) >= impl_->g.vocabulary) return "the prompt has a token outside the vocabulary: " + std::to_string(token);
     return {};
+}
+bool CUDAServingWindowDevice::usesPromptRows(const ServingBatchRequest &request) const
+{
+    // Text can contain the tokens of an image as well. Then nothing may replace them.
+    const auto &g = impl_->g;
+    return g.image_tokens && (request.prompt_rows || std::ranges::any_of(request.prompt, [&](std::int32_t token) {
+        return token >= g.image_token && static_cast<std::uint32_t>(token - g.image_token) < g.image_tokens; }));
 }
 bool CUDAServingWindowDevice::prepareSeat(int seat, const ServingBatchRequest &request, std::span<const std::int32_t> depth, std::string &error)
 {
@@ -485,12 +510,26 @@ bool CUDAServingWindowDevice::prepareSeat(int seat, const ServingBatchRequest &r
             if (depth.size() != sampling_math::kDeviceGenerationControlCount) throw std::invalid_argument("a request of a session with a predictor needs a depth policy");
             d.upload(d.at<std::int32_t>("depth_policies") + static_cast<std::size_t>(seat) * depth.size(), depth.data(), depth.size_bytes());
         }
+        const auto *known_as = &request.prompt;
+        std::vector<std::int32_t> prompt_keys;
+        if (d.g.image_tokens)
+        {
+            prompt_keys = request.prefixKey();
+            // See serving_step::promptKey().
+            for (auto &key : prompt_keys) if (key < 0) key &= ~1;
+            if (request.prompt_rows)
+                for (const auto &[first, last] : request.prompt_rows->atomic_spans)
+                    for (int p = first + 1; p < last; ++p) prompt_keys[static_cast<std::size_t>(p)] |= 1;
+            d.upload(d.at<std::int32_t>("prompt_keys") + static_cast<std::size_t>(seat) * d.g.context, prompt_keys.data(), prompt_keys.size() * sizeof(std::int32_t));
+            known_as = &prompt_keys;
+            if (usesPromptRows(request) && !d.source->admitPromptRows(request.prompt_rows, d.stream, error)) return false;
+        }
         if (d.g.buckets())
         {
             // The device compares tokens; the keys only tell it where to look.
             std::vector<std::uint64_t> keys(request.prompt.size() / d.g.page_rows);
             std::uint64_t key = 0u;
-            for (std::size_t page = 0; page < keys.size(); ++page) keys[page] = key = rules::pageKey(key, &request.prompt[page * d.g.page_rows], d.g.page_rows);
+            for (std::size_t page = 0; page < keys.size(); ++page) keys[page] = key = rules::pageKey(key, &(*known_as)[page * d.g.page_rows], d.g.page_rows);
             if (!keys.empty()) d.upload(d.at<std::uint64_t>("page_keys") + static_cast<std::size_t>(seat) * d.g.pagesPerRequest(), keys.data(), keys.size() * sizeof(std::uint64_t));
         }
         const int known = static_cast<int>(request.prompt.size());

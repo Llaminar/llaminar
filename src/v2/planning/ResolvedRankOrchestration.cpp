@@ -897,7 +897,7 @@ namespace llaminar2
         {
             auto &runtime = rank_plan.runtime;
             runtime.gpu_serving_group_refusal = gpuServingRefusal({.serving = true, .cuda_cards = static_cast<int>(rank_plan.local_tp_devices.size()),
-                .mtp = retainsMTPGraphCapacity(runtime.mtp), .drafter = static_cast<bool>(speculation), .images = !config.mmproj_path.empty(), .architecture = profile.architecture});
+                .mtp = retainsMTPGraphCapacity(runtime.mtp), .drafter = static_cast<bool>(speculation), .architecture = profile.architecture});
             if (runtime.gpu_serving_group_refusal.empty()) runtime.gpu_serving_group_seats = std::exchange(runtime.batch_size, 1);
         }
         if (profile.deepseek_v4 && rank_plan.usesLocalTP() && overlay && usesNativeSharedExpertTP(overlay))

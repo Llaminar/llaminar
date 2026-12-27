@@ -67,6 +67,8 @@ public:
     virtual int mostDrafts() const { return 0; }
     /** @return Why this server cannot run the request, or empty. Asked before the request is accepted. */
     virtual std::string refuses(const ServingBatchRequest &request) const = 0;
+    /** @return Whether the prompt needs the image rows of the device, or needs them empty. There is one set, so one such prompt is computed at a time. */
+    virtual bool usesPromptRows(const ServingBatchRequest &request) const { (void)request; return false; }
     /**
      * @brief Put prompt, sampling settings and empty states into a seat, ordered before the next window.
      * @param depth The depth policy of the request, a row of the generation controller; empty without a predictor.

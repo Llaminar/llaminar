@@ -4,6 +4,8 @@
  */
 #include "execution/serving/GPUServingSession.h"
 
+#include "execution/PromptEmbeddingRows.h"
+
 #include "execution/config/RuntimeConfig.h"
 #include "execution/mtp/MTPDeviceGenerationPolicy.h"
 
@@ -63,6 +65,7 @@ GPUServingSession::Request *GPUServingSession::find(std::uint64_t id)
 
 ServingSubmissionOutcome GPUServingSession::submit(ServingBatchRequest request, std::string &error)
 {
+    if (request.prompt_rows) request.prompt_key = promptEmbeddingPrefixKeyTokens(request.prompt, *request.prompt_rows);
     if (!failure_.empty())
         error = "Serving session failed: " + failure_;
     else if (request.prompt.empty() || request.max_new_tokens <= 0)
@@ -169,6 +172,12 @@ void GPUServingSession::admit(std::vector<ServingBatchEvent> &events)
         if (free == taken_.end()) return;
         Request &r = *it;
         if (r.seat >= 0) { ++it; continue; }
+        // Nobody passes it, because requests start in their order.
+        if (device_.usesPromptRows(r.request) && std::ranges::any_of(requests_, [this](const Request &other) {
+                const bool computes = other.opening || other.known.phase == Phase::Prompt ||
+                    ((other.known.phase == Phase::Leaving || other.known.phase == Phase::Away) && other.known.resumes == Phase::Prompt);
+                return other.seat >= 0 && computes && device_.usesPromptRows(other.request); }))
+            return;
         const int seat = static_cast<int>(free - taken_.begin());
         std::string error;
         r.seat = seat;

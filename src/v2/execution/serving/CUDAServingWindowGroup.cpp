@@ -163,6 +163,7 @@ std::uint64_t CUDAServingWindowGroup::arithmeticIdentity() const
 bool CUDAServingWindowGroup::reusesPrefixes() const { return card(0).reusesPrefixes(); }
 int CUDAServingWindowGroup::pageTokens() const { return card(0).pageTokens(); }
 int CUDAServingWindowGroup::mostDrafts() const { return card(0).mostDrafts(); }
+bool CUDAServingWindowGroup::usesPromptRows(const ServingBatchRequest &request) const { return impl_->windows.front()->usesPromptRows(request); }
 std::string CUDAServingWindowGroup::refuses(const ServingBatchRequest &request) const { return card(0).refuses(request); }
 bool CUDAServingWindowGroup::prepareSeat(int seat, const ServingBatchRequest &request, std::span<const std::int32_t> depth, std::string &error)
 {

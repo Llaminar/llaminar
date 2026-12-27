@@ -1034,10 +1034,9 @@ namespace llaminar2
                 // PMA or cost-model failure as an ordinary topology rejection.
                 try
                 {
-                    // A server has one request outside its session, see ResolvedRankOrchestration::resolve(). Image prompts have no such session.
-                    const bool session = default_config.servesRequests() && default_config.mmproj_path.empty();
+                    // A server has one request outside its session, see ResolvedRankOrchestration::resolve().
                     (void)deepseek4::DenseTPAdmission::bind(placement, model, default_config,
-                        session ? 1 : default_config.batch_size, default_config.mtp);
+                        default_config.servesRequests() ? 1 : default_config.batch_size, default_config.mtp);
                 }
                 catch (const std::invalid_argument &) { return; }
                 publish({strategy, std::move(membership), std::move(default_config)});

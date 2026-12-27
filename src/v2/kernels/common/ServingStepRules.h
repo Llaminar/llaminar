@@ -122,6 +122,9 @@ struct State
     std::uint32_t lost_policies;            ///< Policies whose state was wrong. The window ends as failed.
     /** Room for completes(), of each seat. Arrays of a function would be private memory of a GPU kernel. */
     std::uint32_t growth[kMaxSeats], release[kMaxSeats];
+    /** Seats x context, or null without image prompts: what identifies a prompt token, see promptKey(). */
+    std::int32_t *prompt_keys;
+    std::uint32_t counts_pieces;            ///< The bodies for pieces read their number of rows, so a chunk is one piece.
 };
 
 /** @return Places of a request in the token list. The last output of a full context is never fed, but it needs a place. */
@@ -131,11 +134,29 @@ SERVING_PAGE_RULE std::int32_t &tokenAt(State &s, std::uint32_t seat, std::uint3
     return s.tokens[static_cast<std::uint64_t>(seat) * tokenStride(s.context) + position];
 }
 /** @return Rows of the next piece of a chunk with @p left rows to go: the largest power of two that fits. */
-SERVING_PAGE_RULE std::uint32_t pieceRows(std::uint32_t left)
+SERVING_PAGE_RULE std::uint32_t pieceRows(std::uint32_t left, bool counts)
 {
+    if (counts) return left;
     std::uint32_t size = left;
     while (size & (size - 1u)) size &= size - 1u;
     return size;
+}
+
+/**
+ * @return The key of a prompt token for the prefix index: the token, or for a row of an image a negative number from its content.
+ *
+ * The lowest bit of a negative key says that no chunk may end before this row: the rows of an image see each other.
+ */
+SERVING_PAGE_RULE const std::int32_t *promptKey(State &s, std::uint32_t seat, std::uint32_t position)
+{
+    return s.prompt_keys ? s.prompt_keys + static_cast<std::uint64_t>(seat) * s.context + position : &tokenAt(s, seat, position);
+}
+/** @return Whether rows before @p position and from there on can be computed apart. */
+SERVING_PAGE_RULE bool divides(const State &s, std::uint32_t seat, std::uint32_t position)
+{
+    if (!s.prompt_keys || position >= s.seats[seat].prompt_tokens) return true;
+    const std::int32_t key = s.prompt_keys[static_cast<std::uint64_t>(seat) * s.context + position];
+    return key >= 0 || !(key & 1);
 }
 
 /** @return Pages of a request when it feeds its last token but one. The last output is never fed. */
@@ -384,13 +405,13 @@ SERVING_PAGE_RULE std::uint32_t attachPrefix(State &s, std::uint32_t seat)
     if (!s.prefixes.buckets) return 0u;
     ++s.prefixes.clock;
     const auto pageAfter = [&](std::uint32_t entry, std::uint32_t page) {
-        return serving_pages::findPage(s.pages, s.prefixes, to.domain, entry, pageKeyOf(s, seat, page), &tokenAt(s, seat, page * s.pages.page_rows));
+        return serving_pages::findPage(s.pages, s.prefixes, to.domain, entry, pageKeyOf(s, seat, page), promptKey(s, seat, page * s.pages.page_rows));
     };
     // First see how far the prefix is usable, then take it.
     std::uint32_t usable = 0u, checkpoint = 0u, entry = serving_pages::kNoEntry;
     for (std::uint32_t page = 0; (page + 1u) * s.pages.page_rows < to.prompt_tokens && (entry = pageAfter(entry, page)); ++page)
     {
-        if (s.prefixes.needs_checkpoint && !s.prefixes.page[entry - 1u].checkpoint) continue;
+        if ((s.prefixes.needs_checkpoint && !s.prefixes.page[entry - 1u].checkpoint) || !divides(s, seat, (page + 1u) * s.pages.page_rows)) continue;
         usable = page + 1u;
         checkpoint = s.prefixes.page[entry - 1u].checkpoint;
     }
@@ -413,9 +434,11 @@ inline constexpr std::uint32_t kFirstFrontier = 4096;
 SERVING_PAGE_RULE std::uint32_t nextCheckpoint(const State &s, std::uint32_t seat, std::uint32_t done)
 {
     if (!s.prefixes.buckets || !s.prefixes.needs_checkpoint) return 0u;
-    const std::uint32_t page = s.pages.page_rows, tail = (s.seats[seat].prompt_tokens - 1u) / page * page;
+    const std::uint32_t page = s.pages.page_rows;
+    std::uint32_t tail = (s.seats[seat].prompt_tokens - 1u) / page * page;
+    while (tail && !divides(s, seat, tail)) tail -= page;
     for (std::uint32_t frontier = (kFirstFrontier + page - 1u) / page * page; frontier < tail; frontier *= 2u)
-        if (frontier > done) return frontier;
+        if (frontier > done && divides(s, seat, frontier)) return frontier;
     return tail > done ? tail : 0u;
 }
 /** @brief Undo attachPrefix() for a request that has to wait. The index may have more or less when it is asked again. */
@@ -439,7 +462,7 @@ SERVING_PAGE_RULE void keepPrefix(State &s, std::uint32_t seat)
     {
         auto &place = serving_pages::entryOf(s.pages, seat, page);
         const std::uint32_t own = place.index();
-        const std::uint32_t entry = serving_pages::keepPage(s.pages, s.prefixes, to.domain, to.kept_entry, pageKeyOf(s, seat, page), &tokenAt(s, seat, page * s.pages.page_rows), own);
+        const std::uint32_t entry = serving_pages::keepPage(s.pages, s.prefixes, to.domain, to.kept_entry, pageKeyOf(s, seat, page), promptKey(s, seat, page * s.pages.page_rows), own);
         if (!entry) return;
         if (entry != own + 1u)
         {
@@ -473,7 +496,7 @@ SERVING_PAGE_RULE bool planReturn(State &s, Step &step, std::uint32_t seat)
     // Pages of its prompt may still be in the index, or be there again. Not earlier: a request that cannot return yet must not take any.
     for (std::uint32_t entry; s.prefixes.buckets && to.kept_pages * s.pages.page_rows == s.pages.rows[seat] && (to.kept_pages + 1u) * s.pages.page_rows <= to.prompt_tokens &&
              (to.kept_pages + 1u) * s.pages.page_rows < to.away_rows && // Its state comes with a row at least.
-             (entry = serving_pages::findPage(s.pages, s.prefixes, to.domain, to.kept_entry, pageKeyOf(s, seat, to.kept_pages), &tokenAt(s, seat, to.kept_pages * s.pages.page_rows))) &&
+             (entry = serving_pages::findPage(s.pages, s.prefixes, to.domain, to.kept_entry, pageKeyOf(s, seat, to.kept_pages), promptKey(s, seat, to.kept_pages * s.pages.page_rows))) &&
              serving_pages::attachPage(s.pages, s.prefixes, seat, entry);)
     {
         to.kept_entry = entry;
@@ -528,7 +551,9 @@ SERVING_PAGE_RULE void plan(State &s, Step &step)
         }
         // A chunk ends where the state is saved.
         const std::uint32_t save = nextCheckpoint(s, seat, done), room = save ? save - done : left;
-        const std::uint32_t rows = room < s.most_chunk_rows ? room : s.most_chunk_rows;
+        std::uint32_t rows = room < s.most_chunk_rows ? room : s.most_chunk_rows;
+        // The session refuses an image that is larger than a chunk, so there is always a place to end.
+        while (rows > 1u && !divides(s, seat, done + rows)) --rows;
         // Without pages it waits, and nobody passes it: requests start in their order.
         if (!takePages(s, step, seat, rows))
         {
@@ -818,13 +843,13 @@ SERVING_PAGE_RULE std::uint32_t followingBody(const State &s, std::uint32_t body
 {
     return body + mostRequests(bodyLimits(s), 1u) + modelBodyCount(bodyLimits(s), s.most_drafts);
 }
-/** @return The body for a piece of @p rows rows, a power of two. One row is the same work as decoding one request. */
+/** @return The smallest body for a piece of @p rows rows. One row is the same work as decoding one request. */
 SERVING_PAGE_RULE std::uint32_t pieceBody(const BodyLimits &l, std::uint32_t rows)
 {
     const std::uint32_t decodes = mostRequests(l, 1u);
     std::uint32_t body = decodes - 1u;
-    for (; rows > 1u; rows /= 2) ++body;
-    return rows && body >= decodes ? body : 0u;
+    for (std::uint32_t last = rows ? rows - 1u : 0u; last; last /= 2u) ++body;
+    return body >= decodes ? body : 0u;
 }
 
 /** @return Whether the body of this turn computes the last token of a prompt. */
@@ -883,7 +908,7 @@ SERVING_PAGE_RULE void next(State &s, Window &w)
         return;
     }
     w.requests = 1u;
-    w.rows = w.step.loads ? w.step.prompt.rows : pieceRows(w.step.prompt.rows - w.piece_done);
+    w.rows = w.step.loads ? w.step.prompt.rows : pieceRows(w.step.prompt.rows - w.piece_done, s.counts_pieces);
     w.body = w.step.loads ? caseCount(s) - 1u : pieceBody(bodyLimits(s), w.rows);
     w.seat[0] = w.owner[0] = w.step.prompt.seat;
     w.position[0] = w.step.prompt.position + w.piece_done;

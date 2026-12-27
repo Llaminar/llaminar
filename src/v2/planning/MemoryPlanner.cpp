@@ -82,6 +82,7 @@
 #include "models/deepseek4/DeepSeekV4BufferLayout.h"
 #include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
 #include "kernels/deepseek4/DeepSeekV4RowsFlow.h"
+#include "models/deepseek4/DeepSeekV4ImagePreprocess.h"
 #include "models/deepseek4/DeepSeekV4ServingRows.h"
 #include "execution/moe/MoEIntermediateShardArenaGeometry.h"
 #include "models/deepseek4/DeepSeekV4CUDAArrivalWork.h"
@@ -3440,7 +3441,16 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
         session.most_drafts = static_cast<std::uint32_t>(request.drafts);
         session.hidden_width = request.drafts ? static_cast<std::uint32_t>(profile.d_model) : 0u;
         session.state_spans += request.drafts != 0;
-        if (gpu_serving_own_state) session.state_spans = static_cast<std::uint32_t>(gpu_serving_own_state->regions.size());
+        if (gpu_serving_own_state)
+        {
+            session.state_spans = static_cast<std::uint32_t>(gpu_serving_own_state->regions.size());
+            session.counts_pieces = true;
+            if (profile.deepseek_v4->image_bank_rows)
+            {
+                session.image_token = deepseek4::kImageSentinelBase;
+                session.image_tokens = static_cast<std::uint32_t>(deepseek4::kImageSentinelCount);
+            }
+        }
         session.pages = gpu_serving_own_state ? GPUServingPages::of(*gpu_serving_own_state, request.geometry.page_tokens, cfg.device)
                                               : GPUServingPages::of(*gpu_serving_attention, request.geometry.page_tokens, cfg.device);
         // Every seat can fill its context, and prompts that nobody runs may use the budget of the prefix cache on the device.

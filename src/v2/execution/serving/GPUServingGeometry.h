@@ -22,6 +22,9 @@ struct GPUServingGeometry
     std::uint32_t seats = 0, context = 0, page_rows = 0, frames = 0;
     std::uint32_t most_chunk_rows = 0;  ///< Rows of a prompt chunk, a power of two.
     std::uint32_t most_body_rows = serving_step::kMaxBodyRows; ///< Rows that the decode kernels of the model take at once.
+    bool counts_pieces = false;         ///< The bodies for pieces of a prompt read their number of rows, so any number works.
+    std::int32_t image_token = 0;       ///< Of @c image_tokens consecutive tokens whose embedding an image can replace.
+    std::uint32_t image_tokens = 0;     ///< Zero without image prompts.
     std::uint32_t most_steps = 0;       ///< Of a window.
     std::uint32_t vocabulary = 0;
     bool reuses_prefixes = false;       ///< Pages of finished prompts stay until the pool needs them.
