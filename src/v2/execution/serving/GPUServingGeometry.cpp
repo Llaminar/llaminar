@@ -66,7 +66,8 @@ std::vector<GPUServingGeometry::Array> GPUServingGeometry::arrays() const
         {"rope_low", codec.rope_low * sizeof(float)}, {"rope_high", codec.rope_high * sizeof(float)},
         {"rotation", codec.rotation * sizeof(float)}, {"codes", codec.codes * sizeof(float)},
         {"depth_policies", g.most_drafts ? seats * sampling_math::kDeviceGenerationControlCount * sizeof(std::int32_t) : 0u},
-        {"body_drafts", g.most_drafts ? decoded * serving_step::kMaxDrafts * sizeof(std::int32_t) : 0u}, {"drafted", g.most_drafts ? seats * g.hidden_width * sizeof(float) : 0u}, {"traced_states", g.most_drafts ? g.state_spans * sizeof(serving_drafts::TracedState) : 0u},
+        {"body_drafts", g.most_drafts ? decoded * serving_step::kMaxDrafts * sizeof(std::int32_t) : 0u}, {"drafted", g.most_drafts ? seats * g.hidden_width * sizeof(float) : 0u}, {"traced_states", g.most_drafts && !g.block_drafts ? g.state_spans * sizeof(serving_drafts::TracedState) : 0u},
+        {"kept_count", g.block_drafts ? sizeof(std::int32_t) : 0u}, {"kept_positions", g.block_drafts ? decoded * sizeof(std::int32_t) : 0u}, {"kept_seats", g.block_drafts ? decoded * sizeof(std::uint32_t) : 0u},
         {"known", seats * sizeof(ReportBinding::Known)}, {"report", sizeof(WindowReport) + seats * g.mostOutputs() * sizeof(std::int32_t)},
         {"group", g.cards > 1u ? sizeof(serving_group::Words) : 0u}, {"group_seen", g.cards > 1u ? std::size_t(g.cards) * serving_group::kDigestFields * sizeof(float) : 0u},
     };
@@ -97,7 +98,8 @@ std::string GPUServingGeometry::refusal() const
     if (most_drafts > serving_step::kMaxDrafts) return "a GPU drafts at most " + std::to_string(serving_step::kMaxDrafts) + " tokens in a step";
     static_assert(serving_step::kMaxBodyRows <= static_cast<std::uint32_t>(paged_attention::DecodeWork::kMaxRows));
     // The hidden row behind a prefix is saved with its recurrent state.
-    if (most_drafts && (!hidden_width || pages.layers.size() < 2 || state_bytes < hidden_width * sizeof(float))) return "a predictor needs its page section and hidden rows";
+    if (block_drafts && (!most_drafts || most_drafts > block_drafts || hidden_width || !pages.layers.empty() || !state_bytes)) return "a block drafter needs its own model state and draft width";
+    if (most_drafts && !block_drafts && (!hidden_width || pages.layers.size() < 2 || state_bytes < hidden_width * sizeof(float))) return "a predictor needs its page section and hidden rows";
     if (frames < pagesPerRequest()) return "the pool holds " + std::to_string(frames) + " pages, but one full request needs " + std::to_string(pagesPerRequest());
     if (frames > rules::PageEntry::kIndexMask) return "the pool has more pages than an entry can name";
     if (state_bytes % 4u || (state_bytes != 0u) != (state_spans != 0u)) return "the recurrent state of a seat has no usable size";
@@ -108,7 +110,7 @@ PagedModelState GPUServingGeometry::declaredModelState() const
 {
     alignas(256) static std::uint8_t nowhere[256];
     static const rules::PageEntry table{};
-    PagedModelState state{.table = &table, .frame_bytes = pages.frame_bytes, .pages_per_request = pagesPerRequest(), .page_tokens = page_rows};
+    PagedModelState state{.table = &table, .frame_bytes = pages.frame_bytes, .pages_per_request = pagesPerRequest(), .page_tokens = page_rows, .seats = seats};
     for (const auto &section : pages.sections) state.sections.push_back({nowhere, section.row_bytes, section.row_tokens});
     state.regions.assign(state_spans, reinterpret_cast<float *>(nowhere));
     return state;

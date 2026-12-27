@@ -27,6 +27,7 @@ struct GPUServingFacts
     int cuda_cards = 0;               ///< CUDA cards that compute the whole model together, all experts included. Zero: another device layout.
     bool mtp = false;                 ///< The server keeps capacity for speculative decoding.
     bool drafter = false;             ///< The drafts come from a model of their own.
+    bool block_drafter = false;       ///< That drafter proposes a whole block at once (DSpark).
     std::string_view architecture;
 };
 /** @return Why these facts keep the ring, or empty if the pool serves them. */
@@ -37,8 +38,9 @@ inline std::string gpuServingRefusal(const GPUServingFacts &facts)
     const auto &can = modelCapabilitiesOf(facts.architecture);
     if (!(facts.cuda_cards == 1 ? can.paged_gpu_kv : can.paged_gpu_group))
         return "the " + std::string(facts.architecture) + " graph has no serving bodies for " + (facts.cuda_cards == 1 ? "a single GPU yet" : "several GPUs yet");
-    if (facts.drafter) return "the drafter of the " + std::string(facts.architecture) + " model has no serving bodies on a GPU yet (--no-mtp leaves it out)";
-    if (facts.mtp && !modelCapabilitiesOf(facts.architecture).paged_gpu_predictor)
+    if (facts.drafter && !(facts.block_drafter && can.paged_gpu_predictor))
+        return "the drafter of the " + std::string(facts.architecture) + " model has no serving bodies on a GPU yet (--no-mtp leaves it out)";
+    if (facts.mtp && !can.paged_gpu_predictor)
         return "the predictor of the " + std::string(facts.architecture) + " graph has no serving bodies on a GPU yet (--mtp)";
     return {};
 }

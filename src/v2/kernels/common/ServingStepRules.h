@@ -27,7 +27,7 @@
 
 namespace llaminar2::serving_step
 {
-inline constexpr std::uint32_t kMaxSeats = 64, kMaxStopTokens = 16, kMaxDrafts = 3;
+inline constexpr std::uint32_t kMaxSeats = 64, kMaxStopTokens = 16, kMaxDrafts = 5;
 inline constexpr std::uint32_t kClosed = 0xffffffffu; ///< More than any growth.
 
 /** Ready: the prompt is computed and the first output drawn, but the request may not produce it yet. */
@@ -364,6 +364,7 @@ SERVING_PAGE_RULE std::uint32_t draftsOf(State &s, std::uint32_t seat)
     const Seat &r = s.seats[seat];
     std::uint32_t drafts = r.drafts < s.most_drafts ? r.drafts : s.most_drafts;
     if (!drafts || r.tokens < r.forced_until) return 0u;
+    if (s.block_drafts && (!s.pages.rows[seat] || s.context - s.pages.rows[seat] < s.block_drafts)) return 0u;
     const auto limit = [&](std::uint32_t outputs) { if (outputs <= drafts) drafts = outputs ? outputs - 1u : 0u; };
     limit(r.permitted - r.outputs());
     limit(r.max_output - r.outputs());

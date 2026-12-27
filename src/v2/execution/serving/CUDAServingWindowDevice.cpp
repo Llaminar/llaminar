@@ -175,6 +175,7 @@ struct CUDAServingWindowDevice::Impl
         state.staging_rows = g.staging_pages * g.page_rows;
         state.away_pages = g.staging_pages ? g.away_pages : 0u;
         state.most_drafts = g.most_drafts;
+        state.block_drafts = g.block_drafts;
         if (g.most_drafts) state.depth_policies = at<std::int32_t>("depth_policies");
         if (g.buckets())
         {
@@ -203,7 +204,7 @@ struct CUDAServingWindowDevice::Impl
             }
             upload(at<StateSpan>("state_spans"), spans.data(), spans.size() * sizeof(StateSpan));
         }
-        if (g.most_drafts)
+        if (g.most_drafts && !g.block_drafts)
         {
             const auto &traced = recurrent->traced();
             auto *states = at<serving_drafts::TracedState>("traced_states");
@@ -258,7 +259,7 @@ struct CUDAServingWindowDevice::Impl
         }
         if (g.pages.layers.empty() && recurrent)
         {
-            PagedModelState own{.table = state.pages.table, .frame_bytes = g.pages.frame_bytes, .pages_per_request = g.pagesPerRequest(), .page_tokens = g.page_rows};
+            PagedModelState own{.table = state.pages.table, .frame_bytes = g.pages.frame_bytes, .pages_per_request = g.pagesPerRequest(), .page_tokens = g.page_rows, .seats = g.seats};
             for (const auto &s : g.pages.sections) own.sections.push_back({pool_at + s.offset + s.lead_bytes, s.row_bytes, s.row_tokens});
             for (const auto &span : recurrent->spans()) own.regions.push_back(span.bank);
             model_state = std::move(own);
@@ -306,13 +307,16 @@ struct CUDAServingWindowDevice::Impl
         const std::uint32_t bodies = serving_step::bodyCount(g.bodyLimits(), g.most_drafts), of_model = serving_step::modelBodyCount(g.bodyLimits(), g.most_drafts);
         // The predictor has the last page section, and its pages hold the same rows as those of the model.
         std::vector<paged_attention::Layer> layers = g.pages.layers, predictor;
-        if (g.most_drafts)
+        if (g.most_drafts && !g.block_drafts)
         {
             predictor.push_back(layers.back());
             layers.pop_back();
             const int pairs = static_cast<int>(std::max(g.mostRows(), g.most_chunk_rows));
             if (!(drafts.pairs = source.pairRows(pairs))) throw std::runtime_error("the model has no memory for the " + std::to_string(pairs) + " rows that its predictor reads");
         }
+        const serving_drafts::KeptRows kept_rows = g.block_drafts
+            ? serving_drafts::KeptRows{.count = at<std::int32_t>("kept_count"), .positions = at<std::int32_t>("kept_positions"), .seats = at<std::uint32_t>("kept_seats")}
+            : serving_drafts::KeptRows{};
         names.reserve(bodies);
         const auto add = [&](std::uint32_t body, std::initializer_list<const IGPUGraphCapture *> parts) {
             for (const auto *part : parts)
@@ -334,8 +338,10 @@ struct CUDAServingWindowDevice::Impl
             }
             std::string error;
             const auto body = source.captureServingBody({.kind = kind, .rows = shape.rows, .width = shape.piece ? shape.rows : shape.width, .seats = static_cast<int>(g.seats),
-                .most_rows = static_cast<int>(g.mostRows()), .piece = shape.piece, .tokens = input.tokens, .positions = input.positions, .pages = recorder, .stream = stream}, error);
-            if (!body || !body->capture || (kind != Kind::PredictorKV && !body->logits)) throw std::runtime_error(names.back() + ": " + (error.empty() ? "the model gave no graph" : error));
+                .most_rows = static_cast<int>(g.mostRows()), .piece = shape.piece, .tokens = input.tokens, .positions = input.positions, .pages = recorder, .stream = stream,
+                .window = window.window, .sampled = at<std::int32_t>("sampled"), .kept = kept_rows, .proposals = static_cast<int>(g.most_drafts)}, error);
+            const bool needs_logits = kind == Kind::Model || (kind == Kind::Predictor && !g.block_drafts);
+            if (!body || !body->capture || (needs_logits && !body->logits)) throw std::runtime_error(names.back() + ": " + (error.empty() ? "the model gave no graph" : error));
             if (recorder && !recorder->complete()) throw std::runtime_error(names.back() + ": the model left out the append or the attention of a layer");
             return *body;
         };
@@ -366,19 +372,28 @@ struct CUDAServingWindowDevice::Impl
             const auto model = captured(Kind::Model, shape);
             const auto *begin = record("body input", [&](cudaStream_t s) { return recordBodyInput(window, input, shape.rows, shape.piece, model.logits, s); });
             const auto *draw = draws(model.logits, shape.piece ? 1 : shape.rows, false);
-            if (!g.most_drafts) { add(body, {begin, model.capture, draw}); continue; }
+            if (!g.most_drafts || g.block_drafts) { add(body, {begin, model.capture, draw}); continue; }
             keeps(drafts.hidden, model.hidden);
             const auto *pairs = record("pairs", [&](cudaStream_t s) { return recordPairs(window.window, drafts, PairSource::Model, shape.rows, s); });
             add(body, {begin, model.capture, pairs, draw});
         }
+        const std::uint32_t drafting_bodies = serving_step::mostDrafting(g.bodyLimits());
         for (std::uint32_t body = of_model; body < bodies; ++body)
         {
             const std::uint32_t requests = body - of_model + 1u;
-            if (requests <= serving_step::mostRequests(g.bodyLimits(), 1u))
+            if (requests <= drafting_bodies)
             {
                 const Shape shape{static_cast<int>(requests), 1, false};
                 names.push_back("serving drafts of " + std::to_string(requests));
                 const auto model = captured(Kind::Predictor, shape);
+                if (g.block_drafts)
+                {
+                    const auto *begin = record("draft input", [&](cudaStream_t s) {
+                        return recordBodyInput(window, input, shape.rows, false, nullptr, s);
+                    });
+                    add(body, {begin, model.capture});
+                    continue;
+                }
                 keeps(drafts.predicted, model.hidden);
                 const auto *begin = record("draft input", [&](cudaStream_t s) {
                     const auto status = recordBodyInput(window, input, shape.rows, false, model.logits, s);
@@ -388,7 +403,7 @@ struct CUDAServingWindowDevice::Impl
                 continue;
             }
             // Its tokens, positions and pages are still those of the body before it.
-            const Shape shape = shapes[requests - serving_step::mostRequests(g.bodyLimits(), 1u) - 1u];
+            const Shape shape = shapes[requests - drafting_bodies - 1u];
             names.push_back("predictor KV of " + std::to_string(shape.rows) + (shape.piece ? " rows" : shape.width > 1 ? " drafted rows" : " requests"));
             add(body, {captured(Kind::PredictorKV, shape).capture});
         }
@@ -405,7 +420,7 @@ struct CUDAServingWindowDevice::Impl
                     .condition_word_device = body_word, .case_index = static_cast<int>(bodies)});
             loop.push_back({.name = "keep prompt logits", .capture = record("prompt logits", [&](cudaStream_t s) { return recordPromptLogits(window, exchangeAt<float>("prompt_logits"), s); })});
         }
-        loop.push_back({.name = "after serving body", .capture = record("after body", [&](cudaStream_t s) { return g.most_drafts ? recordAfterBody(window, drafts, s) : recordAfterBody(window, s); })});
+        loop.push_back({.name = "after serving body", .capture = record("after body", [&](cudaStream_t s) { return (g.most_drafts && !g.block_drafts) ? recordAfterBody(window, drafts, s) : recordAfterBody(window, s); })});
         graph = context.createGraphCapture(stream);
         if (!graph || !graph->buildDeviceControlledWhileLoop({.entry = entry, .iteration = loop, .terminal = terminal},
                 {.control_rows_device = &window.window->healthy, .control_stride = 2, .request_count = 1, .healthy_index = 0, .complete_index = 1}) ||
@@ -418,7 +433,7 @@ CUDAServingWindowDevice::CUDAServingWindowDevice(GPUServingGeometry geometry, IW
     const GPUServingCodecParameters &codec, IServingBodySource &source, GPUServingSeatStates *recurrent, const PeerPushBinding &exchange)
 {
     if (auto reason = geometry.refusal(); !reason.empty()) throw std::invalid_argument(reason);
-    if (geometry.most_drafts && (!recurrent || !recurrent->hidden())) throw std::invalid_argument("a session with a predictor needs the hidden rows of its seats");
+    if (geometry.most_drafts && !geometry.block_drafts && (!recurrent || !recurrent->hidden())) throw std::invalid_argument("a session with a predictor needs the hidden rows of its seats");
     if (recurrent ? recurrent->seats() < static_cast<int>(geometry.seats) || recurrent->seatBytes() != geometry.state_bytes || recurrent->spans().size() != geometry.state_spans
                   : geometry.state_bytes != 0u)
         throw std::invalid_argument("the recurrent state bank has another size than the session");

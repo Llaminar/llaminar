@@ -4,6 +4,8 @@
  */
 #pragma once
 
+#include "kernels/common/ServingDraftTypes.h"
+
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -13,6 +15,7 @@ namespace llaminar2
 {
 class IGPUGraphCapture;
 class IPagedBodyRecorder;
+namespace serving_step { struct Window; }
 
 /** @brief One body that a window needs. */
 struct ServingBodyRequest
@@ -33,6 +36,10 @@ struct ServingBodyRequest
     const std::int32_t *positions = nullptr;
     IPagedBodyRecorder *pages = nullptr;       ///< Append and attention of this body.
     void *stream = nullptr;
+    const serving_step::Window *window = nullptr; ///< Device window state, for block-drafter undo and kept-row compaction.
+    std::int32_t *sampled = nullptr;              ///< Device sampled output slots, written directly by a block drafter.
+    serving_drafts::KeptRows kept{};              ///< Device scratch for compacting kept rows behind a drafted decode body.
+    int proposals = 0;                            ///< Proposals written by a block drafter (<= block_drafts).
     /** @return Requests of the body. */
     int requests() const noexcept { return piece ? 1 : rows / width; }
 };

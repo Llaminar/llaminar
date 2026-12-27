@@ -28,7 +28,7 @@ struct PagedModelState
     std::vector<float *> regions;                    ///< Each has a place for every seat.
     const serving_pages::PageEntry *table = nullptr; ///< seats x pages_per_request.
     std::uint64_t frame_bytes = 0;
-    std::uint32_t pages_per_request = 0, page_tokens = 0;
+    std::uint32_t pages_per_request = 0, page_tokens = 0, seats = 0;
 };
 
 /** @brief The device memory and geometry one body is captured with. The runner owns all of it. */
@@ -80,7 +80,7 @@ private:
 /** @return A recorder for a graph that only declares its memory. It has the geometry of a body and records nothing. */
 [[nodiscard]] std::unique_ptr<IPagedBodyRecorder> declarePagedBody(std::vector<paged_attention::Layer> layers, int rows, bool piece, int width = 1, bool attends = true, bool predictor = false);
 /** @brief The same for a model that keeps its attention state itself. @param model Its sections and regions; the addresses need not be memory. */
-[[nodiscard]] std::unique_ptr<IPagedBodyRecorder> declarePagedBody(PagedModelState model, int rows, bool piece);
+[[nodiscard]] std::unique_ptr<IPagedBodyRecorder> declarePagedBody(PagedModelState model, int rows, bool piece, int width = 1, bool attends = true, bool predictor = false);
 
 #if defined(HAVE_CUDA)
 /** @throws std::invalid_argument for a binding that the CUDA page kernels cannot run. */

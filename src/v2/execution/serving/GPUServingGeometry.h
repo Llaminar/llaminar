@@ -33,6 +33,7 @@ struct GPUServingGeometry
     std::uint32_t state_spans = 0;      ///< Places it is spread over.
     bool records_logits = false;        ///< Diagnostic: keep the logits of each output until the report.
     std::uint32_t most_drafts = 0;      ///< Drafts of a request in one step; zero without a predictor. Then the last layer of the pages is the one of the predictor.
+    std::uint32_t block_drafts = 0;     ///< Non-zero for a block drafter (DSpark): its fixed draft block rows; all drafts of one request run together.
     std::uint32_t hidden_width = 0;     ///< Of the rows that the predictor reads.
     std::uint32_t checkpoints = 0;      ///< Saved recurrent states. Such a model reuses a prefix only where one was saved.
 
@@ -40,7 +41,7 @@ struct GPUServingGeometry
     std::uint32_t away_pages = 0;       ///< Pages of suspended requests that the lower tier can always take. Zero: nobody is suspended.
     std::uint32_t staging_pages = 0;    ///< Pages that go to or come from a lower tier at once; zero without one.
 
-    [[nodiscard]] serving_step::BodyLimits bodyLimits() const { return {seats, most_body_rows, most_chunk_rows, counted_pieces}; }
+    [[nodiscard]] serving_step::BodyLimits bodyLimits() const { return {seats, most_body_rows, most_chunk_rows, counted_pieces, block_drafts}; }
     /** @return Rows of the largest body for several requests. */
     [[nodiscard]] std::uint32_t mostRows() const;
     /** @return Outputs of a request that one report can hold: those of a window, and a first one that waited for a permission. */
