@@ -310,10 +310,22 @@ DeepSeekV4MemoryGeometry::ServingLayer DeepSeekV4MemoryGeometry::servingLayer(in
     }
 }
 
+std::size_t DeepSeekV4MemoryGeometry::servingDrafterRegion(std::size_t stage) const
+{
+    if (stage >= drafter_stages)
+        throw std::out_of_range("DeepSeek-V4 serving drafter stage exceeds declared drafter stages");
+    std::size_t region = 0;
+    for (const auto ratio : compress_ratios)
+        region += ratio == 4 ? 5 : ratio ? 3 : 1;
+    return region + stage;
+}
+
 ModelServingState DeepSeekV4MemoryGeometry::servingState() const
 {
     if (compress_ratios.size() != layers)
         throw std::logic_error("DeepSeek-V4 serving state needs the compression ratio of every layer");
+    if (drafter_stages && (!drafter_stage_bytes || drafter_stage_bytes % sizeof(float) != 0))
+        throw std::invalid_argument("DeepSeek-V4 serving drafter ring stage bytes must be a positive multiple of 4");
     ModelServingState state;
     for (const auto ratio : compress_ratios)
     {
@@ -330,6 +342,8 @@ ModelServingState DeepSeekV4MemoryGeometry::servingState() const
         state.sections.push_back({.row_bytes = static_cast<std::size_t>(indexerFormat().entryBytes()), .row_tokens = tokens});
         carried({tokens, static_cast<int>(index_head_dim), 1, deepseek4::CompressedStream::Indexer, 0});
     }
+    for (uint32_t stage = 0; stage < drafter_stages; ++stage)
+        state.regions.push_back(drafter_stage_bytes / sizeof(float));
     return state;
 }
 

@@ -3065,8 +3065,10 @@ namespace llaminar2
         // A prompt chunk is one graph launch, and the graphs have that many rows.
         geometry.chunk_tokens = static_cast<int>(std::bit_floor(static_cast<unsigned>(std::min(geometry.chunk_tokens, card.activation_seq_len))));
         if (std::string error; !geometry.aligned(&error)) throw std::invalid_argument("Serving on " + std::to_string(cards) + " GPUs is refused: " + error);
+        const int drafts = (plan_.speculation && plan_.speculation->method() == DrafterMethod::DSparkBlock)
+            ? gpuServingDrafts(plan_.speculation->comparisons()) : 0;
         card.gpu_serving_request = GPUServingRequest{.seats = plan_.runtime.gpu_serving_group_seats, .geometry = geometry, .window_steps = kGPUServingWindowSteps,
-            .drafts = 0, .lower_tier = lower_tier, .records_logits = records_serving_logits_, .most_bytes = most_bytes};
+            .drafts = drafts, .lower_tier = lower_tier, .records_logits = records_serving_logits_, .most_bytes = most_bytes};
         card.batch_size = 1;
     }
 

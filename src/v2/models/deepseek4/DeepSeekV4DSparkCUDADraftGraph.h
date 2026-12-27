@@ -40,6 +40,16 @@ public:
     [[nodiscard]] static std::vector<GraphArenaStorageEntry> declareActivations(
         const DeepSeekV4DrafterManifest &manifest, DeviceId device, int supportStride);
 
+    /** @brief Device controls and per-layer seat rings bound for one GPU serving draft graph. */
+    struct ServingDraftBinding
+    {
+        const std::int32_t *frontier = nullptr;
+        const std::int32_t *anchor = nullptr;
+        const std::uint32_t *seat = nullptr;
+        std::int32_t *proposals = nullptr;
+        std::vector<std::uint8_t *> rings;
+    };
+
     /**
      * @brief Build the retained greedy draft topology, without materialization or replay.
      * @param owner Prepared sidecar matching the original target participant.
@@ -53,5 +63,14 @@ public:
      */
     [[nodiscard]] static ComputeGraph buildGreedy(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
         const FrozenModelWeightSet &target, BufferArena &arena, const IKVCache &cache, int proposals, DraftTensorParallel split = {});
+
+    /** @brief Build the retained greedy draft topology over paged GPU serving seat rings and window controls. */
+    [[nodiscard]] static ComputeGraph buildServingGreedy(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
+        const FrozenModelWeightSet &target, BufferArena &arena, int proposals, DraftTensorParallel split, const ServingDraftBinding &serving);
+
+private:
+    [[nodiscard]] static ComputeGraph buildGreedyGraph(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
+        const FrozenModelWeightSet &target, BufferArena &arena, const IKVCache *cache, int proposals, DraftTensorParallel split,
+        const ServingDraftBinding *serving);
 };
 } // namespace llaminar2::deepseek4

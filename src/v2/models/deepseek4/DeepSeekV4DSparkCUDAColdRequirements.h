@@ -57,7 +57,11 @@ public:
         const PlanningModelMetadata &target, PhysicalMemoryAllocatorIdentity participant,
         int contextLimit, int targetRows, DSparkCUDACompactEnvelope compact,
         DSparkVerificationDepthMode depth = DSparkVerificationDepthMode::Fixed, int members = 1,
-        DeepSeekV4VerifierRows rows = DeepSeekV4VerifierRows::TentativeBanks, int member = 0);
+        DeepSeekV4VerifierRows rows = DeepSeekV4VerifierRows::TentativeBanks, int member = 0,
+        bool serving = false);
+
+    /** @return Whether these cold requirements were declared for paged GPU serving (per-seat rings, serving verifier workspace). */
+    [[nodiscard]] bool serving() const noexcept { return serving_; }
 
     /** @return Participants of the target's local tensor-parallel domain; 1 for a whole target. */
     [[nodiscard]] int members() const noexcept { return members_; }
@@ -96,7 +100,7 @@ private:
     DeepSeekV4DSparkCUDAColdRequirements(PhysicalMemoryAllocatorIdentity participant,
         DrafterPairedWeightRequirements weights, std::vector<GraphArenaStorageEntry> activations,
         std::size_t activationBytes, llaminar2::SerialWorkspaceFamilyPlan workspace,
-        DeepSeekV4VerifierWorkspace verifier, int contextLimit, DSparkVerificationDepthMode depth, int members);
+        DeepSeekV4VerifierWorkspace verifier, int contextLimit, DSparkVerificationDepthMode depth, int members, bool serving);
 
     const PhysicalMemoryAllocatorIdentity participant_;
     const DrafterPairedWeightRequirements weights_;
@@ -107,6 +111,7 @@ private:
     const int context_limit_;
     const DSparkVerificationDepthMode depth_;
     int members_; ///< Participants of the target's local tensor-parallel domain; 1 for a whole target.
+    const bool serving_;
 };
 } // namespace deepseek4
 } // namespace llaminar2

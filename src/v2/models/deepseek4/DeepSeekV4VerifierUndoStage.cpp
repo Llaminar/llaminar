@@ -20,12 +20,16 @@ namespace
     {
     public:
         VerifierUndoStage(TensorBase &root, std::vector<std::pair<BufferId, TensorBase *>> committed, DeepSeekV4ReplacedStateView table,
-            unsigned maximumRows, std::shared_ptr<const VerifierUndoRegistry> registry, DeepSeekV4VerifierBankReceipt receipt)
+            unsigned maximumRows, std::shared_ptr<const VerifierUndoRegistry> registry, DeepSeekV4VerifierBankReceipt receipt,
+            const serving_step::Window *window = nullptr, unsigned perSeatRows = 0u)
             : IComputeStage(receipt.owner), root_(root), committed_(std::move(committed)), table_(table), maximumRows_(maximumRows),
-              registry_(std::move(registry)), receipt_(receipt)
+              perSeatRows_(perSeatRows), registry_(std::move(registry)), receipt_(receipt), window_(window)
         {
-            if (!receipt.owner.is_cuda() || !registry_ || !receipt.executedRows || !receipt.acceptedRows || !maximumRows ||
-                root.home_device() != receipt.owner || table.byteOffset + table.bytes > root.size_bytes() || committed_.empty())
+            const bool serving = window_ != nullptr;
+            if (!receipt.owner.is_cuda() || !registry_ || !maximumRows || root.home_device() != receipt.owner ||
+                table.byteOffset + table.bytes > root.size_bytes() ||
+                (serving ? (!perSeatRows_ || perSeatRows_ > maximumRows_ || !committed_.empty())
+                         : (!receipt.executedRows || !receipt.acceptedRows || committed_.empty())))
                 throw std::invalid_argument("DeepSeek-V4 verifier undo requires its CUDA owner, the count words and the admitted state root");
             // It reads what the rows saved and writes the committed ring and carries of every layer.
             contract_.addPreallocatedInOut(table.root, "INT32");
@@ -53,8 +57,11 @@ namespace
             base_ = root_.gpu_data_ptr();
             if (!base_) throw std::runtime_error("DeepSeek-V4 verifier undo lost its device root");
             const auto &layers = registry_->complete();
-            program_.emplace(cuda::VerifierUndoProgram::prepare(device(), layers, maximumRows_, receipt_.executedRows, receipt_.acceptedRows,
-                std::span<std::byte>{static_cast<std::byte *>(base_) + table_.byteOffset, table_.bytes}));
+            const std::span<std::byte> tableSpan{static_cast<std::byte *>(base_) + table_.byteOffset, table_.bytes};
+            if (window_)
+                program_.emplace(cuda::VerifierUndoProgram::prepareServing(device(), layers, maximumRows_, window_, tableSpan, perSeatRows_));
+            else
+                program_.emplace(cuda::VerifierUndoProgram::prepare(device(), layers, maximumRows_, receipt_.executedRows, receipt_.acceptedRows, tableSpan));
             stream_ = stream;
             return true;
         }
@@ -75,7 +82,8 @@ namespace
         {
             std::uint64_t h = 14695981039346656037ull;
             for (const auto v : {reinterpret_cast<std::uintptr_t>(base_), reinterpret_cast<std::uintptr_t>(receipt_.executedRows),
-                                 reinterpret_cast<std::uintptr_t>(receipt_.acceptedRows), std::uintptr_t(maximumRows_), std::uintptr_t(table_.byteOffset)})
+                                 reinterpret_cast<std::uintptr_t>(receipt_.acceptedRows), reinterpret_cast<std::uintptr_t>(window_),
+                                 std::uintptr_t(maximumRows_), std::uintptr_t(perSeatRows_), std::uintptr_t(table_.byteOffset)})
                 h = (h ^ v) * 1099511628211ull;
             return h ? h : 1ull;
         }
@@ -95,8 +103,10 @@ namespace
         StageBufferContract contract_;
         const DeepSeekV4ReplacedStateView table_;
         const unsigned maximumRows_;
+        const unsigned perSeatRows_;
         const std::shared_ptr<const VerifierUndoRegistry> registry_;
         const DeepSeekV4VerifierBankReceipt receipt_;
+        const serving_step::Window *window_ = nullptr;
         std::optional<cuda::VerifierUndoProgram> program_;
         void *stream_ = nullptr;
         void *base_ = nullptr;
@@ -115,12 +125,28 @@ std::unique_ptr<IComputeStage> makeDeepSeekV4VerifierUndoStage(BufferArena &aren
         if (auto *const tensor = dynamic_cast<TensorBase *>(arena.getTensor(id))) committed.emplace_back(id, tensor);
     return std::make_unique<VerifierUndoStage>(*root, std::move(committed), table, static_cast<unsigned>(workspace.geometry().maxRows), std::move(registry), receipt);
 }
+std::unique_ptr<IComputeStage> makeDeepSeekV4ServingVerifierUndoStage(BufferArena &arena, const DeepSeekV4VerifierWorkspace &workspace,
+    std::shared_ptr<const VerifierUndoRegistry> registry, DeviceId owner, unsigned perSeatRows, const serving_step::Window *window)
+{
+    const auto table = workspace.replacedStateTable();
+    auto *const root = dynamic_cast<TensorBase *>(arena.getTensor(table.root));
+    if (!root) throw std::invalid_argument("DeepSeek-V4 verifier undo: the arena has no root for replaced state");
+    DeepSeekV4VerifierBankReceipt receipt{};
+    receipt.owner = owner;
+    return std::make_unique<VerifierUndoStage>(*root, std::vector<std::pair<BufferId, TensorBase *>>{}, table,
+        static_cast<unsigned>(workspace.geometry().maxRows), std::move(registry), receipt, window, perSeatRows);
+}
 } // namespace llaminar2::deepseek4
 #else
 namespace llaminar2::deepseek4
 {
 std::unique_ptr<IComputeStage> makeDeepSeekV4VerifierUndoStage(BufferArena &, const DeepSeekV4VerifierWorkspace &,
     std::shared_ptr<const VerifierUndoRegistry>, DeepSeekV4VerifierBankReceipt)
+{
+    throw std::logic_error("DeepSeek-V4 verifier undo is not compiled");
+}
+std::unique_ptr<IComputeStage> makeDeepSeekV4ServingVerifierUndoStage(BufferArena &, const DeepSeekV4VerifierWorkspace &,
+    std::shared_ptr<const VerifierUndoRegistry>, DeviceId, unsigned, const serving_step::Window *)
 {
     throw std::logic_error("DeepSeek-V4 verifier undo is not compiled");
 }

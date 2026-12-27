@@ -18,13 +18,13 @@ namespace llaminar2::deepseek4::cuda
 namespace
 {
     /** @brief One block per layer and row keeps what that row will replace. A descriptor that nobody stored stops the device. */
-    __global__ void saveVerifierRows(const VerifierUndoLayer *layers, const std::int32_t *positions, const std::uint32_t *seats, unsigned seatCount, unsigned rows)
+    __global__ void saveVerifierRows(const VerifierUndoLayer *layers, const std::int32_t *positions, const std::uint32_t *seats, unsigned seatCount, unsigned rows, unsigned perSeatRows)
     {
         const unsigned row = blockIdx.x % rows;
         const VerifierUndoLayer u = layers[blockIdx.x / rows];
         const int position = positions[row];
-        const unsigned seat = seats ? seats[row] : 0u;
-        if (!u.saved || !u.valid(rows) || position < 0 || seat >= seatCount) __trap();
+        const unsigned seat = seats ? seats[row / perSeatRows] : 0u;
+        if (!u.saved || !u.valid(perSeatRows) || position < 0 || seat >= seatCount) __trap();
         verifier_undo::save(u, row, static_cast<unsigned>(position), seat);
     }
 
@@ -45,7 +45,7 @@ namespace
         const std::uint32_t requests = window->settled, width = window->settle_width;
         if (!requests || !width || requests > maximumRows / width) __trap();
         const std::uint32_t rows = requests * width;
-        if (!u.saved || !u.valid(rows)) __trap();
+        if (!u.saved || !u.valid(width)) __trap();
 #pragma unroll 1
         for (std::uint32_t request = 0u; request < requests; ++request)
         {
@@ -106,16 +106,18 @@ struct VerifierSaveProgram::Impl
     const VerifierUndoLayer *table;
     const std::int32_t *positions;
     const std::uint32_t *seats;
-    unsigned layers, rows, seatCount;
+    unsigned layers, rows, seatCount, perSeatRows;
 };
 
 VerifierSaveProgram VerifierSaveProgram::prepare(DeviceId device, const VerifierUndoLayer *table, std::size_t layers, const std::int32_t *positions, unsigned rows,
-    const std::uint32_t *seats, unsigned seatCount)
+    const std::uint32_t *seats, unsigned seatCount, unsigned perSeatRows)
 {
+    const unsigned width = perSeatRows ? perSeatRows : rows;
     if (!device.is_cuda() || !table || reinterpret_cast<std::uintptr_t>(table) % 8u || !layers || !positions || !rows ||
-        rows > decode_flow::PreAttentionRowsSchedule::kMaxRows || !seatCount || (!seats && seatCount != 1u))
+        rows > decode_flow::PreAttentionRowsSchedule::kMaxRows || !seatCount || (!seats && (seatCount != 1u || width != rows)) ||
+        width == 0u || width > rows || rows % width != 0u)
         throw std::invalid_argument("DeepSeek-V4 verifier save: no descriptors, no position words, wrong seats or a wrong number of rows");
-    return VerifierSaveProgram(std::make_shared<const Impl>(Impl{table, positions, seats, static_cast<unsigned>(layers), rows, seatCount}));
+    return VerifierSaveProgram(std::make_shared<const Impl>(Impl{table, positions, seats, static_cast<unsigned>(layers), rows, seatCount, width}));
 }
 
 void VerifierSaveProgram::record(void *stream) const
@@ -123,7 +125,7 @@ void VerifierSaveProgram::record(void *stream) const
     const auto native = static_cast<cudaStream_t>(stream);
     if (!native || native == cudaStreamLegacy || native == cudaStreamPerThread)
         throw std::invalid_argument("DeepSeek-V4 verifier save requires the stream of its forward");
-    saveVerifierRows<<<impl_->layers * impl_->rows, 256, 0, native>>>(impl_->table, impl_->positions, impl_->seats, impl_->seatCount, impl_->rows);
+    saveVerifierRows<<<impl_->layers * impl_->rows, 256, 0, native>>>(impl_->table, impl_->positions, impl_->seats, impl_->seatCount, impl_->rows, impl_->perSeatRows);
     if (cudaGetLastError() != cudaSuccess) throw std::runtime_error("DeepSeek-V4 verifier save could not be recorded");
 }
 
@@ -150,15 +152,16 @@ VerifierUndoProgram VerifierUndoProgram::prepare(DeviceId device, std::span<cons
 }
 
 VerifierUndoProgram VerifierUndoProgram::prepareServing(DeviceId device, std::span<const VerifierUndoLayer> layers, unsigned maximumRows,
-    const serving_step::Window *window, std::span<const std::byte> table)
+    const serving_step::Window *window, std::span<const std::byte> table, unsigned perSeatRows)
 {
     const unsigned rows = maximumRows;
-    if (!device.is_cuda() || layers.empty() || !rows || !window || table.size() < tableBytes(layers.size()) ||
+    const unsigned width = perSeatRows ? perSeatRows : rows;
+    if (!device.is_cuda() || layers.empty() || !rows || !width || width > rows || !window || table.size() < tableBytes(layers.size()) ||
         reinterpret_cast<std::uintptr_t>(table.data()) % 8u)
         throw std::invalid_argument("DeepSeek-V4 verifier undo: no layer, no rows, no serving window or no descriptors");
     const auto *const images = reinterpret_cast<const VerifierUndoLayer *>(table.data());
     for (std::size_t i = 0; i < layers.size(); ++i)
-        if (!layers[i].valid(rows) || !layers[i].saved || reinterpret_cast<std::uintptr_t>(layers[i].saved) % 16u)
+        if (!layers[i].valid(width) || !layers[i].saved || reinterpret_cast<std::uintptr_t>(layers[i].saved) % 16u)
             throw std::invalid_argument("DeepSeek-V4 verifier undo: layer " + std::to_string(i) + " has no usable state or bank");
     return VerifierUndoProgram(std::make_shared<const Impl>(Impl{images, static_cast<unsigned>(layers.size()), rows, nullptr, nullptr, window}));
 }

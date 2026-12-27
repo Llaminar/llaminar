@@ -55,12 +55,13 @@ void DeviceGraphOrchestrator::prepareDSparkCUDAProgram()
     // A tensor-parallel member keeps its vocabulary shard for ordinary decode and a whole copy beside it.
     const auto *frozen = cold && cold->members() > 1 ? decode_replicated_dense_weight_set_.get() : frozenWeightSet();
     const auto &pma = physical_memory_authority_;
-    if (!cold || dspark_cuda_program_ || !graph || !model || !frozen || !preparedWeightStore() || !pma ||
+    const bool serving = static_cast<bool>(gpu_serving_);
+    if (!cold || dspark_cuda_program_ || dspark_cuda_sidecar_ || !graph || !model || !frozen || !preparedWeightStore() || !pma ||
         (cold->members() == 1 && (!mpi_ctx_ || mpi_ctx_->world_size() != 1)) || !state_.isInitialized() || state_.batch_size != 1 ||
         !state_.device_id.is_gpu() || cold->participant() != PhysicalMemoryAllocatorIdentity{pma->worldRank(), state_.device_id} ||
         state_.max_seq_len != cold->contextLimit() ||
         state_.activation_seq_len < cold->verifierWorkspace().geometry().maxRows ||
-        !arena_ || !arena_->usesPhysicalMemoryAuthority(*pma) || !state_.kv_cache ||
+        !arena_ || !arena_->usesPhysicalMemoryAuthority(*pma) || (!serving && !state_.kv_cache) || cold->serving() != serving ||
         forward_workspace_family_materialized_ || workspace_allocator_ || retainsMTPGraphCapacity(graph->config().mtp))
         throw std::invalid_argument("DeepSeek-V4 DSpark CUDA preparation requires the original cold CUDA continuation");
     const auto admitted = pma->admission();
@@ -77,22 +78,29 @@ void DeviceGraphOrchestrator::prepareDSparkCUDAProgram()
     for (const auto &entry : cold->activationEntries())
         if (!arena_->allocateDeviceStorage(entry.id, state_.device_id))
             throw std::runtime_error("DeepSeek-V4 DSpark CUDA could not materialize admitted root " + entry.descriptor.name);
+    auto permit = GPUDeviceContextPool::instance().retainExistingPreparedContext(state_.device_id, pma);
+    auto sidecar = std::make_shared<const deepseek4::DeepSeekV4PreparedDrafter>(
+        deepseek4::DeepSeekV4PreparedDrafter::materializeCUDA(model, cold->weights(), permit));
+    auto &worker = permit.worker();
+    auto *backend = getBackendFor(state_.device_id);
+    if (!backend) throw std::logic_error("DeepSeek-V4 DSpark CUDA has no owning backend");
+    void *const stream = worker->defaultStream();
+    if (serving)
+    {
+        for (const auto &entry : cold->activationEntries()) materializeClearedRoot(entry.id, stream);
+        dspark_cuda_sidecar_ = std::move(sidecar);
+        graph->sealCUDAPrefillHCTape(dspark_cuda_sidecar_);
+        return;
+    }
     // The exact verifier borrows the ordinary MoE scratch roots (serial family).
     for (const auto id : kExpertRoots)
         if (!arena_->allocateDeviceStorage(id, state_.device_id))
             throw std::runtime_error(std::string("DeepSeek-V4 DSpark CUDA could not materialize ordinary root ") + bufferIdName(id));
-    auto permit = GPUDeviceContextPool::instance().retainExistingPreparedContext(state_.device_id, pma);
-    auto sidecar = std::make_shared<const deepseek4::DeepSeekV4PreparedDrafter>(
-        deepseek4::DeepSeekV4PreparedDrafter::materializeCUDA(model, cold->weights(), permit));
     dspark_cuda_program_ = std::make_unique<deepseek4::DeepSeekV4DSparkCUDAGeneration>(*cold, *graph,
         *state_.kv_cache, *frozen, std::move(sidecar),
         deepseek4::DSparkDraftHeadPolicy{.topK = cold->weights().manifest().block().vocab, .topP = 1.f, .temperature = 1.f}, pma);
-    auto &worker = permit.worker();
-    auto *backend = getBackendFor(state_.device_id);
-    if (!backend) throw std::logic_error("DeepSeek-V4 DSpark CUDA has no owning backend");
     // Members are declared first so the serial workspace family covers them;
     // capture follows only after that family is sealed on the same stream.
-    void *const stream = worker->defaultStream();
     // Publish a defined initial image of every paired root on the original
     // stream: retained capture admits only globally valid input bytes.
     {
@@ -184,6 +192,7 @@ void DeviceGraphOrchestrator::retireDSparkCUDAProgram() noexcept
     // The retained executables of the target widths borrow the program's graphs.
     dspark_cuda_target_host_.reset();
     dspark_cuda_program_.reset();
+    dspark_cuda_sidecar_.reset();
     if (auto *graph = dynamic_cast<DeepSeekV4Graph *>(graph_builder_.get())) graph->retireCPUPairedPrefill();
 }
 } // namespace llaminar2

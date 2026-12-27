@@ -37,7 +37,7 @@ namespace deepseek4
 std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements> DeepSeekV4DSparkCUDAColdRequirements::declare(
     ModelLoader &loader, const PlanningModelMetadata &target, PhysicalMemoryAllocatorIdentity participant,
     int contextLimit, int targetRows, DSparkCUDACompactEnvelope compact, DSparkVerificationDepthMode depth, int members,
-    DeepSeekV4VerifierRows rows, int member)
+    DeepSeekV4VerifierRows rows, int member, bool serving)
 {
     target.requireOriginalDrafterPair(loader);
     const DeepSeekV4Config model(loader.getModel());
@@ -61,58 +61,71 @@ std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements> DeepSeekV4DSparkCUDA
                 activations.push_back(entry);
     };
     const bool nextn = manifest.method() == DrafterMethod::LearnedNextN;
+    if (serving && nextn)
+        throw std::invalid_argument("DeepSeek-V4 GPU serving speculation currently requires a DSpark block drafter");
     std::optional<unsigned> half;
 #ifdef HAVE_CUDA
     if (const auto &hardware = cudaHardwareMetadata().at(participant.device.ordinal); members == 2 && rows == DeepSeekV4VerifierRows::DecodeRows &&
         DSparkCUDADraftLayer::admits(manifest) && decode_flow::admitsDevice(hardware.sm_major, hardware.sm_minor, hardware.sm_count))
         half = static_cast<unsigned>(member);
 #endif
-    // The packed drafter ring is a dedicated root. DSpark also tapes HC means; NextN reads the target's final residual.
-    if (!nextn) append(std::array{DeepSeekV4Graph::declareCUDAPrefillHCTape(manifest, participant.device)});
-    append(std::array{DSparkCUDACommittedContext::declareRing(manifest, participant.device)});
-    // The proposal graph owns its ingress, wave, attention, post and head roots.
-    if (nextn) append(NextNCUDAGraph::declareActivations(manifest, participant.device, std::max(1, targetRows - 1)));
-    else append(DSparkCUDADraftGraph::declareActivations(manifest, participant.device, compact.proposalSupport));
     // Exact target verification shares the original target geometry and retained width.
     const DeepSeekV4VerifierWorkspace verifier(
         deepSeekV4ArchiveGeometry(model, contextLimit),
         DeepSeekV4VerifierWorkspaceGeometry{participant.device, targetRows, heads, model.headDim(),
             model.indexerTopK(), rows == DeepSeekV4VerifierRows::DecodeRows});
-    // The verifier family executes serially on the original participant arena,
-    // whose ordinary MoE scratch already covers every retained verifier row
-    // (the activation arena admits at least the retained width). Those roots are
-    // ordinary graph storage, not additional DSpark roots.
-    constexpr std::array ordinaryScratch{BufferId::MOE_EXPERT_INDICES, BufferId::MOE_EXPERT_WEIGHTS,
-        BufferId::MOE_COMBINED_OUTPUT, BufferId::MOE_SHARED_EXPERT_OUTPUT};
-    auto verifierRoots = DeepSeekV4Graph::declareCUDAExactVerifierActivations(model, verifier, heads, members);
-    std::erase_if(verifierRoots, [&](const GraphArenaStorageEntry &entry) {
-        return std::ranges::find(ordinaryScratch, entry.id) != ordinaryScratch.end();
-    });
-    append(verifierRoots);
-    // The draft anchor is a dedicated single-word root.
-    constexpr auto control = BufferTensorType::INT32;
-    activations.push_back({BufferId::MTP_CONDITION_TOKEN, {.name = "dspark_condition_token", .role = BufferRole::INPUT,
-        .shape = {1u, 1u}, .tensor_type = control, .device = participant.device}});
-    // The generation controller row and response ledger are the ordinary GPU
-    // runner's persistent request state; DSpark publishes through those roots.
-    // Request stop IDs use the canonical fixed-width speculative stop root.
-    activations.push_back({BufferId::MTP_VERIFIER_STOP_TOKENS, {.name = "dspark_stop_tokens", .role = BufferRole::INPUT,
-        .shape = {1u, static_cast<std::size_t>(sampling_math::kSpeculativeBatchMaxStopTokens)}, .tensor_type = control,
-        .device = participant.device}});
-    // Sampled requests build one compact target law per verified row. The ordinary
-    // runner registers the same roots for fewer rows and skips those declared here.
-    const auto lawRows = static_cast<std::size_t>(std::max(targetRows, MTPGraphOwnerPlan::kMinimumStochasticTargetRows));
-    constexpr std::size_t support = sampling_math::kMaxTopK, partialsPerRow = 128u * 64u;
-    for (const auto &[id, rows, columns, type] : {std::tuple{BufferId::STOCHASTIC_TARGET_TOKEN_IDS, lawRows, support, control},
-             std::tuple{BufferId::STOCHASTIC_TARGET_PROBS, lawRows, support, BufferTensorType::FP32},
-             std::tuple{BufferId::STOCHASTIC_TOPK_PARTIAL_IDXS, std::size_t{1}, lawRows * partialsPerRow, control},
-             std::tuple{BufferId::STOCHASTIC_TOPK_PARTIAL_VALS, std::size_t{1}, lawRows * partialsPerRow, BufferTensorType::FP32}})
-        activations.push_back({id, {.name = bufferIdName(id), .role = BufferRole::SCRATCH, .shape = {rows, columns},
-            .tensor_type = type, .device = participant.device}});
-    // Selector words, native predicates and the depth schedule share one typed root.
-    const DSparkCUDAControlLayout selector(targetRows, kDSparkCUDADepthBandCapacity);
-    activations.push_back({BufferId::DSPARK_CUDA_CONTROL, {.name = "dspark_cuda_control", .role = BufferRole::INOUT,
-        .shape = {1u, selector.words()}, .tensor_type = control, .device = participant.device}});
+    if (serving)
+    {
+        // In paged GPU serving, DeepSeekV4ServingRows owns the decode verifier workspace & local logits,
+        // GPUServingRegionBank owns per-seat drafter rings, and the serving window owns anchor/proposals.
+        // Only the HC tape and transient draft-graph activations live on this arena.
+        append(std::array{DeepSeekV4Graph::declareCUDAPrefillHCTape(manifest, participant.device)});
+        append(DSparkCUDADraftGraph::declareActivations(manifest, participant.device, compact.proposalSupport));
+    }
+    else
+    {
+        // The packed drafter ring is a dedicated root. DSpark also tapes HC means; NextN reads the target's final residual.
+        if (!nextn) append(std::array{DeepSeekV4Graph::declareCUDAPrefillHCTape(manifest, participant.device)});
+        append(std::array{DSparkCUDACommittedContext::declareRing(manifest, participant.device)});
+        // The proposal graph owns its ingress, wave, attention, post and head roots.
+        if (nextn) append(NextNCUDAGraph::declareActivations(manifest, participant.device, std::max(1, targetRows - 1)));
+        else append(DSparkCUDADraftGraph::declareActivations(manifest, participant.device, compact.proposalSupport));
+        // The verifier family executes serially on the original participant arena,
+        // whose ordinary MoE scratch already covers every retained verifier row
+        // (the activation arena admits at least the retained width). Those roots are
+        // ordinary graph storage, not additional DSpark roots.
+        constexpr std::array ordinaryScratch{BufferId::MOE_EXPERT_INDICES, BufferId::MOE_EXPERT_WEIGHTS,
+            BufferId::MOE_COMBINED_OUTPUT, BufferId::MOE_SHARED_EXPERT_OUTPUT};
+        auto verifierRoots = DeepSeekV4Graph::declareCUDAExactVerifierActivations(model, verifier, heads, members);
+        std::erase_if(verifierRoots, [&](const GraphArenaStorageEntry &entry) {
+            return std::ranges::find(ordinaryScratch, entry.id) != ordinaryScratch.end();
+        });
+        append(verifierRoots);
+        // The draft anchor is a dedicated single-word root.
+        constexpr auto control = BufferTensorType::INT32;
+        activations.push_back({BufferId::MTP_CONDITION_TOKEN, {.name = "dspark_condition_token", .role = BufferRole::INPUT,
+            .shape = {1u, 1u}, .tensor_type = control, .device = participant.device}});
+        // The generation controller row and response ledger are the ordinary GPU
+        // runner's persistent request state; DSpark publishes through those roots.
+        // Request stop IDs use the canonical fixed-width speculative stop root.
+        activations.push_back({BufferId::MTP_VERIFIER_STOP_TOKENS, {.name = "dspark_stop_tokens", .role = BufferRole::INPUT,
+            .shape = {1u, static_cast<std::size_t>(sampling_math::kSpeculativeBatchMaxStopTokens)}, .tensor_type = control,
+            .device = participant.device}});
+        // Sampled requests build one compact target law per verified row. The ordinary
+        // runner registers the same roots for fewer rows and skips those declared here.
+        const auto lawRows = static_cast<std::size_t>(std::max(targetRows, MTPGraphOwnerPlan::kMinimumStochasticTargetRows));
+        constexpr std::size_t support = sampling_math::kMaxTopK, partialsPerRow = 128u * 64u;
+        for (const auto &[id, rows, columns, type] : {std::tuple{BufferId::STOCHASTIC_TARGET_TOKEN_IDS, lawRows, support, control},
+                 std::tuple{BufferId::STOCHASTIC_TARGET_PROBS, lawRows, support, BufferTensorType::FP32},
+                 std::tuple{BufferId::STOCHASTIC_TOPK_PARTIAL_IDXS, std::size_t{1}, lawRows * partialsPerRow, control},
+                 std::tuple{BufferId::STOCHASTIC_TOPK_PARTIAL_VALS, std::size_t{1}, lawRows * partialsPerRow, BufferTensorType::FP32}})
+            activations.push_back({id, {.name = bufferIdName(id), .role = BufferRole::SCRATCH, .shape = {rows, columns},
+                .tensor_type = type, .device = participant.device}});
+        // Selector words, native predicates and the depth schedule share one typed root.
+        const DSparkCUDAControlLayout selector(targetRows, kDSparkCUDADepthBandCapacity);
+        activations.push_back({BufferId::DSPARK_CUDA_CONTROL, {.name = "dspark_cuda_control", .role = BufferRole::INOUT,
+            .shape = {1u, selector.words()}, .tensor_type = control, .device = participant.device}});
+    }
 
     std::size_t activationBytes = 0;
     for (const auto &entry : activations) activationBytes += entry.descriptor.sizeBytes();
@@ -149,17 +162,17 @@ std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements> DeepSeekV4DSparkCUDA
 
     auto weights = DrafterPairedWeightRequirements::declare(loader, participant.device, half);
     return std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements>(new DeepSeekV4DSparkCUDAColdRequirements(
-        participant, std::move(weights), std::move(activations), activationBytes, std::move(workspace), std::move(verifier), contextLimit, depth, members));
+        participant, std::move(weights), std::move(activations), activationBytes, std::move(workspace), std::move(verifier), contextLimit, depth, members, serving));
 }
 
 DeepSeekV4DSparkCUDAColdRequirements::DeepSeekV4DSparkCUDAColdRequirements(
     PhysicalMemoryAllocatorIdentity participant, DrafterPairedWeightRequirements weights,
     std::vector<GraphArenaStorageEntry> activations, std::size_t activationBytes,
     llaminar2::SerialWorkspaceFamilyPlan workspace, DeepSeekV4VerifierWorkspace verifier, int contextLimit,
-    DSparkVerificationDepthMode depth, int members)
+    DSparkVerificationDepthMode depth, int members, bool serving)
     : participant_(participant), weights_(std::move(weights)), activations_(std::move(activations)),
       activation_bytes_(activationBytes), workspace_(std::move(workspace)), verifier_(std::move(verifier)),
-      context_limit_(contextLimit), depth_(depth), members_(members)
+      context_limit_(contextLimit), depth_(depth), members_(members), serving_(serving)
 {}
 
 void DeepSeekV4DSparkCUDAColdRequirements::requireOriginal(const ModelMemoryProfile &profile,
@@ -177,7 +190,7 @@ void DeepSeekV4DSparkCUDAColdRequirements::requireOriginal(const ModelMemoryProf
         input.batch_size != 1 || input.total_shards != members_ || input.concurrent_workspace_owners != 1 ||
         input.cpu_serial_expert_storage || input.weight_residency.selectsRoutedExperts() != (members_ > 1) ||
         !originalLifetime || (weights_.half() && static_cast<int>(*weights_.half()) != input.shard_index) ||
-        input.mtp_enabled)
+        input.mtp_enabled || input.gpu_serving_request.has_value() != serving_)
         throw std::invalid_argument("DeepSeek-V4 DSpark CUDA cold plan does not match the original continuation or its tensor-parallel share");
 }
 

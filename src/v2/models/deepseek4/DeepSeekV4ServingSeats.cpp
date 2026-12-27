@@ -14,7 +14,7 @@ deepseek4::PreAttentionSeats deepSeekV4ServingSeats(const DeepSeekV4MemoryGeomet
     const auto require = [&](bool ok, const char *why) {
         if (!ok) throw std::invalid_argument("DeepSeek-V4 serving state of layer " + std::to_string(layer) + ": " + why);
     };
-    require(body.model && body.seats && body.width == 1, "the body has no state of the model with one row for each request");
+    require(body.model && body.seats && body.width >= 1, "the body has no state of the model with seat rows");
     const auto &session = *body.model;
     const auto declared = model.servingState();
     require(layer >= 0 && layer < static_cast<int>(model.compress_ratios.size()) && session.regions.size() == declared.regions.size() &&

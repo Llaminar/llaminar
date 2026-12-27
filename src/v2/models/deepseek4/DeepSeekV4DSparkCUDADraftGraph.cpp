@@ -70,18 +70,23 @@ std::vector<GraphArenaStorageEntry> DSparkCUDADraftGraph::declareActivations(
     return entries;
 }
 
-ComputeGraph DSparkCUDADraftGraph::buildGreedy(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
-    const FrozenModelWeightSet &target, BufferArena &arena, const IKVCache &cache, const int proposals, DraftTensorParallel split)
+ComputeGraph DSparkCUDADraftGraph::buildGreedyGraph(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
+    const FrozenModelWeightSet &target, BufferArena &arena, const IKVCache *cache, const int proposals, DraftTensorParallel split,
+    const DSparkCUDADraftGraph::ServingDraftBinding *serving)
 {
     verify(owner && owner->device().is_cuda() && arena.isAllocated(), "missing materialized original CUDA pair");
+    verify((cache != nullptr) != (serving != nullptr), "draft graph requires either IKVCache or ServingDraftBinding");
     const auto device = owner->device();
     const auto native = owner->target_->nativeContextPreparation();
     verify(native && arena.usesPhysicalMemoryAuthority(*native->memory()), "foreign PMA");
     const auto &m = owner->manifest();
     const auto &g = m.block();
+    if (serving)
+        verify(serving->frontier && serving->anchor && serving->seat && serving->proposals && serving->rings.size() == m.stages(),
+            "serving draft binding requires frontier, anchor, seat, proposals and one ring per stage");
     const auto stride = arena.getCols(B::DSPARK_SUPPORT);
     verify(stride > 0 && stride <= static_cast<std::size_t>(g.vocab), "invalid support stride");
-    for (const auto &[id, desc] : declareActivations(m, device, static_cast<int>(stride)))
+    for (const auto &[id, desc] : DSparkCUDADraftGraph::declareActivations(m, device, static_cast<int>(stride)))
     {
         const auto t = arena.getSharedTensor(id);
         verify(t && t->shape() == desc.shape && t->size_bytes() == desc.sizeBytes() &&
@@ -110,15 +115,21 @@ ComputeGraph DSparkCUDADraftGraph::buildGreedy(std::shared_ptr<const DeepSeekV4P
         if (!previous.empty()) graph.addDependency(name, previous);
         previous = name;
     };
-    append("dspark.draft.ingress", DSparkCUDADraftIngress::makeStage(owner, target, arena, cache));
+    if (serving)
+        append("dspark.draft.ingress", DSparkCUDADraftIngress::makeServingStage(owner, target, arena, {serving->frontier, serving->anchor}));
+    else
+        append("dspark.draft.ingress", DSparkCUDADraftIngress::makeStage(owner, target, arena, *cache));
     const bool halves = owner->halves() != nullptr;
     verify(!halves || split.communicator, "a split drafter needs the communicator of its participants");
+    verify(!serving || halves, "serving DSpark drafting requires a split CUDA drafter");
     for (std::size_t layer = 0; layer < m.stages(); ++layer)
     {
         const auto prefix = "dspark.draft." + std::to_string(layer);
         if (halves)
         {
-            append(prefix, DSparkCUDADraftLayer::makeStage(owner, arena, layer, InlineSum::between(*split.communicator, split.participant)));
+            std::optional<PreAttentionSeats> seats;
+            if (serving) seats.emplace(PreAttentionSeats{.seat = serving->seat, .ring = serving->rings[layer]});
+            append(prefix, DSparkCUDADraftLayer::makeStage(owner, arena, layer, InlineSum::between(*split.communicator, split.participant), seats));
             continue;
         }
         append(prefix + ".qkv", DSparkCUDAQKVWave::makeStage(owner, arena, layer));
@@ -148,9 +159,11 @@ ComputeGraph DSparkCUDADraftGraph::buildGreedy(std::shared_ptr<const DeepSeekV4P
                 .scale = gain(G::HCHeadScale), .base = gain(G::HCHeadBase), .gain = gain(G::OutputNorm),
                 .mixed = f(B::DSPARK_HEAD_RAW), .output = norm, .post = std::nullopt, .comb = std::nullopt}}));
     }
+    std::optional<DSparkCUDAMarkovStage::ServingEndpoints> endpoints;
+    if (serving) endpoints.emplace(DSparkCUDAMarkovStage::ServingEndpoints{serving->anchor, serving->proposals});
     if (auto *const matrix = store.gemmKernel(*head->prepared); halves && DSparkCUDAMarkovStage::sharesVocabulary(*owner, *matrix))
     {
-        append("dspark.head.markov", DSparkCUDAMarkovStage::makeSharedGreedy(owner, arena, proposals, *matrix, InlineSum::between(*split.communicator, split.participant)));
+        append("dspark.head.markov", DSparkCUDAMarkovStage::makeSharedGreedy(owner, arena, proposals, *matrix, InlineSum::between(*split.communicator, split.participant), endpoints));
         graph.setTerminalNode(previous);
         return graph;
     }
@@ -158,8 +171,20 @@ ComputeGraph DSparkCUDADraftGraph::buildGreedy(std::shared_ptr<const DeepSeekV4P
         .device_id = device, .A = norm.tensor, .B = head->tensor, .C = f(B::DSPARK_LOGITS).tensor,
         .m = proposals, .n = g.vocab, .k = hidden, .a_buffer_id = B::DSPARK_NORMALIZED, .c_buffer_id = B::DSPARK_LOGITS,
         .prepared_ref = head->prepared, .prepared_store = &store}, owner, head->tensor_owner));
-    append("dspark.head.markov", DSparkCUDAMarkovStage::makeGreedy(owner, arena, proposals));
+    append("dspark.head.markov", DSparkCUDAMarkovStage::makeGreedy(owner, arena, proposals, endpoints));
     graph.setTerminalNode(previous);
     return graph;
+}
+
+ComputeGraph DSparkCUDADraftGraph::buildGreedy(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
+    const FrozenModelWeightSet &target, BufferArena &arena, const IKVCache &cache, const int proposals, DraftTensorParallel split)
+{
+    return buildGreedyGraph(std::move(owner), target, arena, &cache, proposals, split, nullptr);
+}
+
+ComputeGraph DSparkCUDADraftGraph::buildServingGreedy(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
+    const FrozenModelWeightSet &target, BufferArena &arena, const int proposals, DraftTensorParallel split, const ServingDraftBinding &serving)
+{
+    return buildGreedyGraph(std::move(owner), target, arena, nullptr, proposals, split, &serving);
 }
 } // namespace llaminar2::deepseek4

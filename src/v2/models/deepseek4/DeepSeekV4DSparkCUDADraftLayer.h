@@ -15,9 +15,11 @@
 
 #include "execution/local_execution/device/WorkspaceDescriptor.h"
 #include "execution/compute_stages/stages/deepseek4/DeepSeekV4InlineSum.h"
+#include "kernels/deepseek4/DeepSeekV4PagedEntries.h"
 
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -49,10 +51,11 @@ public:
     [[nodiscard]] static WorkspaceRequirements quoteWorkspace(const DeepSeekV4DrafterManifest &manifest, std::size_t layer);
     /**
      * @param sum Endpoint of the communicator that joins both participants.
+     * @param seats Optional seat word and per-seat ring base when serving on paged session memory instead of DSPARK_RING.
      * @throws std::invalid_argument Without prepared halves or for a drafter that admits() refuses.
      */
     [[nodiscard]] static std::unique_ptr<IComputeStage> makeStage(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, BufferArena &arena,
-        std::size_t layer, InlineSum sum);
+        std::size_t layer, InlineSum sum, std::optional<PreAttentionSeats> seats = std::nullopt);
     /**
      * @brief The stages behind the last layer, whose FFN partial no other layer reads: its sum over both participants, then the update of the streams and the
      * raw and normalized head rows. A drafter that CUDADraftExit admits needs one launch behind the sum.

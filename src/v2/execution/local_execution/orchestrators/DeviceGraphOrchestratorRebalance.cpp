@@ -12,6 +12,7 @@
 #include "models/CoreAttentionActivationLayout.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUGeneration.h"
+#include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDAGeneration.h"
 #include "utils/DebugEnv.h"
 #include "utils/Logger.h"
@@ -2646,9 +2647,20 @@ namespace llaminar2
         }
         else if (gpu_serving_ && gpu_serving_->pages.layers.empty())
         {
-            const auto state = config.deepseek_v4 ? std::optional(DeepSeekV4MemoryGeometry::fromConfig(*config.deepseek_v4)
-                .withIndexerStorage(deepseek4::indexerStorage(config.deepseek_v4_routed_prefill_arithmetic)).servingState()) : std::nullopt;
-            if (!state || !device.is_cuda() || batch_size != 1 || pp_stage_config_ || config.prefix_cache.enabled || !physical_memory_authority_ || gpu_serving_->most_drafts ||
+            const auto state = [&]() -> std::optional<ModelServingState> {
+                if (!config.deepseek_v4) return std::nullopt;
+                auto geom = DeepSeekV4MemoryGeometry::fromConfig(*config.deepseek_v4)
+                    .withIndexerStorage(deepseek4::indexerStorage(config.deepseek_v4_routed_prefill_arithmetic));
+                if (dspark_cuda_cold_ && gpu_serving_->block_drafts)
+                {
+                    const auto &m = dspark_cuda_cold_->weights().manifest();
+                    geom = geom.withDrafterRings(static_cast<std::uint32_t>(m.stages()), m.contextLayout().stageBytes());
+                }
+                return geom.servingState();
+            }();
+            if (!state || !device.is_cuda() || batch_size != 1 || pp_stage_config_ || config.prefix_cache.enabled || !physical_memory_authority_ ||
+                (gpu_serving_->most_drafts && !gpu_serving_->block_drafts) ||
+                static_cast<bool>(gpu_serving_->block_drafts) != static_cast<bool>(dspark_cuda_cold_) ||
                 gpu_serving_->state_spans != state->regions.size() || gpu_serving_->pages.sections.size() != state->sections.size() || gpu_serving_->context != static_cast<std::uint32_t>(max_seq_len))
                 throw std::invalid_argument("The graph of a serving session on GPUs keeps another state than its admitted geometry");
             gpu_serving_region_bank_ = std::make_unique<GPUServingRegionBank>(state->regions, static_cast<int>(gpu_serving_->seats), device,

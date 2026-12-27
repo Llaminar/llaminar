@@ -188,6 +188,12 @@ public:
 
     std::optional<PromptEmbeddingBank> promptEmbeddingBank() const override;
 
+    /** @return Verifier undo registry populated by serving decode bodies with width > 1, if any. */
+    [[nodiscard]] std::shared_ptr<const deepseek4::VerifierUndoRegistry> servingVerifierUndo() const noexcept
+    {
+        return serving_rows_builder_ ? serving_rows_builder_->verifier_undo_ : verifier_undo_;
+    }
+
 private:
     /** @brief Give the stages of one layer the state of the requests that a CPU serving step computes. */
     void bindServingState(ComputeGraph &graph, int layer, const std::string &prefix) const;

@@ -3675,8 +3675,9 @@ namespace llaminar2
         std::vector<std::unique_ptr<IPagedBodyRecorder>> declared_bodies;
         const auto declared_body = [&](int rows, bool piece, int width = 1) {
             auto layers = gpu_serving_->pages.layers;
-            if (gpu_serving_->most_drafts) layers.pop_back(); // The predictor has the last one.
-            declared_bodies.push_back(layers.empty() ? declarePagedBody(gpu_serving_->declaredModelState(), rows, piece) : declarePagedBody(std::move(layers), rows, piece, width));
+            if (gpu_serving_->most_drafts && !layers.empty()) layers.pop_back(); // The predictor has the last one.
+            declared_bodies.push_back(layers.empty() ? declarePagedBody(gpu_serving_->declaredModelState(), rows, piece, piece ? 1 : width)
+                                                     : declarePagedBody(std::move(layers), rows, piece, piece ? 1 : width));
             std::string error;
             ModelBuffers buffers = state_.toModelBuffers();
             const int most_rows = static_cast<int>(gpu_serving_->mostRows());

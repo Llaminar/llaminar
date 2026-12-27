@@ -11,6 +11,14 @@
 #include "execution/serving/GPUServingGeometry.h"
 #include "execution/serving/GPUServingRecurrentStateBank.h"
 #include "kernels/common/PagedBodyRecorder.h"
+#include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
+#include "models/deepseek4/DeepSeekV4BufferLayout.h"
+#include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
+#include "models/deepseek4/DeepSeekV4DSparkCUDACommittedContext.h"
+#include "models/deepseek4/DeepSeekV4DSparkCUDADraftGraph.h"
+#include "models/deepseek4/DeepSeekV4Graph.h"
+#include "models/deepseek4/DeepSeekV4ServingRows.h"
+#include "models/deepseek4/DeepSeekV4VerifierUndoStage.h"
 
 #if defined(HAVE_CUDA)
 #include "execution/serving/CUDAServingWindowDevice.h"
@@ -35,6 +43,80 @@ float *DeviceGraphOrchestrator::pairRows(int rows)
 GraphBuildResult DeviceGraphOrchestrator::buildServingPredictorGraph(const ForwardInput &input)
 {
     const bool kv_only = input.serving_predictor == ForwardInput::ServingPredictor::KV;
+    if (gpu_serving_ && gpu_serving_->block_drafts)
+    {
+        if (!dspark_cuda_cold_ || !dspark_cuda_sidecar_ || !input.paged_body || !input.paged_body->binding().model || !graph_builder_->config().deepseek_v4)
+            return GraphBuildResult("DeepSeek-V4 serving drafter requires its prepared sidecar and seat state");
+        const auto &m = dspark_cuda_sidecar_->manifest();
+        const auto &binding = input.paged_body->binding();
+        const auto &model_state = *binding.model;
+        const auto geom = DeepSeekV4MemoryGeometry::fromConfig(*graph_builder_->config().deepseek_v4)
+            .withIndexerStorage(deepseek4::indexerStorage(graph_builder_->config().deepseek_v4_routed_prefill_arithmetic))
+            .withDrafterRings(static_cast<std::uint32_t>(m.stages()), m.contextLayout().stageBytes());
+        std::vector<std::uint8_t *> rings(m.stages());
+        for (std::size_t stage = 0; stage < m.stages(); ++stage)
+        {
+            const std::size_t idx = geom.servingDrafterRegion(stage);
+            if (idx >= model_state.regions.size() || !model_state.regions[idx])
+                return GraphBuildResult("DeepSeek-V4 serving drafter lost its per-seat ring region");
+            rings[stage] = reinterpret_cast<std::uint8_t *>(model_state.regions[idx]);
+        }
+        if (!kv_only)
+        {
+            const auto *frozen = dspark_cuda_cold_->members() > 1 ? decode_replicated_dense_weight_set_.get() : frozenWeightSet();
+            if (!frozen) return GraphBuildResult("DeepSeek-V4 serving drafter has no target vocabulary weights");
+            const deepseek4::DraftTensorParallel split{dynamic_cast<ILocalTPContext *>(graph_builder_->config().tp_ctx), graph_builder_->config().tp_device_idx};
+            const deepseek4::DSparkCUDADraftGraph::ServingDraftBinding serving{
+                .frontier = static_cast<const std::int32_t *>(input.position_ids_device),
+                .anchor = static_cast<const std::int32_t *>(input.token_ids_device),
+                .seat = binding.seats,
+                .proposals = input.serving_block_drafter.sampled,
+                .rings = std::move(rings)};
+            ComputeGraph graph = deepseek4::DSparkCUDADraftGraph::buildServingGreedy(
+                dspark_cuda_sidecar_, *frozen, *arena_, input.serving_block_drafter.proposals, split, serving);
+            return GraphBuildResult(std::move(graph), ForwardOutput{});
+        }
+        const bool piece = input.execution_phase == ForwardExecutionPhase::Prefill;
+        const int rows = input.batch_size * input.seq_len;
+        const int width = piece ? 1 : input.seq_len;
+        ComputeGraph graph;
+        if (piece)
+        {
+            if (!binding.piece) return GraphBuildResult("DeepSeek-V4 serving drafter piece has no row count");
+            auto stage = deepseek4::DSparkCUDACommittedContext::makeServingPieceStage(
+                dspark_cuda_sidecar_, *arena_, rows, &binding.piece->rows,
+                static_cast<const std::int32_t *>(input.position_ids_device), binding.seats, gpu_serving_->seats, std::move(rings));
+            const auto name = stage->name();
+            graph.addNode(name, std::move(stage), state_.device_id);
+            graph.setTerminalNode(name);
+            return GraphBuildResult(std::move(graph), ForwardOutput{});
+        }
+        auto commit = deepseek4::DSparkCUDACommittedContext::makeServingDecodeStage(
+            dspark_cuda_sidecar_, *arena_, rows, input.serving_block_drafter.window,
+            input.serving_block_drafter.kept, gpu_serving_->seats, std::move(rings));
+        const auto commit_name = commit->name();
+        if (width > 1)
+        {
+            auto *dsv4 = dynamic_cast<DeepSeekV4Graph *>(graph_builder_.get());
+            const auto &serving_rows = graph_builder_->config().deepseek_v4_serving_rows;
+            if (!dsv4 || !serving_rows || !dsv4->servingVerifierUndo())
+                return GraphBuildResult("DeepSeek-V4 serving verifier undo has no declared registry or workspace");
+            auto undo = deepseek4::makeDeepSeekV4ServingVerifierUndoStage(
+                *arena_, *serving_rows->workspace(), dsv4->servingVerifierUndo(), state_.device_id,
+                static_cast<unsigned>(width), input.serving_block_drafter.window);
+            const auto undo_name = undo->name();
+            graph.addNode(undo_name, std::move(undo), state_.device_id);
+            graph.addNode(commit_name, std::move(commit), state_.device_id);
+            graph.addDependency(commit_name, undo_name);
+            graph.setTerminalNode(commit_name);
+        }
+        else
+        {
+            graph.addNode(commit_name, std::move(commit), state_.device_id);
+            graph.setTerminalNode(commit_name);
+        }
+        return GraphBuildResult(std::move(graph), ForwardOutput{});
+    }
     const auto *bindings = selectMTPDecodeWeightBindings("serving predictor");
     if (!bindings || bindings->mtp.depths.empty()) return GraphBuildResult("the model has no predictor weights");
     const auto extension = [&](BufferId id) -> TensorBase * {
@@ -78,8 +160,40 @@ bool DeviceGraphOrchestrator::declareServingPredictorBodies(std::vector<std::uni
 {
     if (!gpu_serving_->most_drafts) return true;
     void *const stream = explicitGPUStreamForOperation("serving_predictor_manifest");
-    const std::vector<paged_attention::Layer> layers{gpu_serving_->pages.layers.back()};
     const int seats = static_cast<int>(gpu_serving_->seats), widest = static_cast<int>(gpu_serving_->most_drafts) + 1;
+    using Kind = ServingBodyRequest::Kind;
+    if (gpu_serving_->block_drafts)
+    {
+        static const serving_step::Window dummy_window{};
+        static std::int32_t dummy_i32 = 0;
+        static std::uint32_t dummy_u32 = 0;
+        const serving_drafts::KeptRows dummy_kept{.count = &dummy_i32, .positions = &dummy_i32, .seats = &dummy_u32};
+        const auto declare = [&](Kind kind, int rows, int width, bool piece) {
+            auto body = declarePagedBody(gpu_serving_->declaredModelState(), rows, piece, piece ? 1 : width, kind == Kind::Predictor, true);
+            auto result = buildForwardGraph(servingBodyInput({.kind = kind, .rows = rows, .width = piece ? rows : width, .seats = seats,
+                .most_rows = static_cast<int>(gpu_serving_->mostRows()), .piece = piece,
+                .tokens = static_cast<const std::int32_t *>(request_token_ids_dev_), .positions = static_cast<const std::int32_t *>(request_position_ids_dev_),
+                .pages = body.get(), .stream = stream, .window = &dummy_window, .sampled = &dummy_i32, .kept = dummy_kept,
+                .proposals = static_cast<int>(gpu_serving_->most_drafts)}, ForwardGraphSubmissionIntent::WorkspaceDeclaration));
+            if (!result)
+            {
+                LOG_ERROR("[Serving] The block drafter for " << rows << " rows cannot be declared: " << result.error());
+                return false;
+            }
+            declared_serving_bodies_.push_back(std::move(body));
+            owned.push_back(std::make_unique<ComputeGraph>(std::move(result.graph())));
+            return true;
+        };
+        if (!declare(Kind::Predictor, 1, 1, false)) return false;
+        const auto most = [&](int width) { return static_cast<int>(serving_step::mostRequests(gpu_serving_->bodyLimits(), static_cast<std::uint32_t>(width))); };
+        for (int width = 1; width <= widest; ++width)
+            for (int requests = 1; requests <= most(width); ++requests)
+                if (!declare(Kind::PredictorKV, requests * width, width, false)) return false;
+        for (int rows = static_cast<int>(gpu_serving_->bodyLimits().leastPiece()); rows <= static_cast<int>(gpu_serving_->most_chunk_rows); rows *= 2)
+            if (!declare(Kind::PredictorKV, rows, rows, true)) return false;
+        return true;
+    }
+    const std::vector<paged_attention::Layer> layers{gpu_serving_->pages.layers.back()};
     const auto declare = [&](ServingBodyRequest::Kind kind, int rows, int width, bool piece) {
         auto body = declarePagedBody(layers, rows, piece, piece ? 1 : width, kind == ServingBodyRequest::Kind::Predictor, true);
         auto result = buildForwardGraph(servingBodyInput({.kind = kind, .rows = rows, .width = piece ? rows : width, .seats = seats, .most_rows = static_cast<int>(gpu_serving_->mostRows()), .piece = piece,
@@ -94,7 +208,6 @@ bool DeviceGraphOrchestrator::declareServingPredictorBodies(std::vector<std::uni
         owned.push_back(std::make_unique<ComputeGraph>(std::move(result.graph())));
         return true;
     };
-    using Kind = ServingBodyRequest::Kind;
     const auto most = [&](int width) { return static_cast<int>(serving_step::mostRequests(gpu_serving_->bodyLimits(), static_cast<std::uint32_t>(width))); };
     for (int requests = 1; requests <= most(1); ++requests)
         if (!declare(Kind::Predictor, requests, 1, false)) return false;
@@ -141,6 +254,7 @@ ForwardInput DeviceGraphOrchestrator::servingBodyInput(const ServingBodyRequest 
     using Kind = ServingBodyRequest::Kind;
     input.serving_predictor = request.kind == Kind::Model ? ForwardInput::ServingPredictor::None :
         request.kind == Kind::Predictor ? ForwardInput::ServingPredictor::Drafts : ForwardInput::ServingPredictor::KV;
+    input.serving_block_drafter = {request.window, request.sampled, request.kept, request.proposals};
     // Not a position: it only says that the request may have a history, which is always possible.
     input.position_offset = input.token_offset = 1;
     input.device_state_publication_stream = request.stream;
@@ -170,7 +284,7 @@ std::optional<ServingBody> DeviceGraphOrchestrator::captureServingBody(const Ser
         output.hidden = state_.hidden.get();
         hidden = state_.hidden.get();
     }
-    else if (request.kind == ServingBodyRequest::Kind::Predictor)
+    else if (request.kind == ServingBodyRequest::Kind::Predictor && !gpu_serving_->block_drafts)
     {
         output.logits = state_.extension_buffers.at(BufferId::MTP_LOGITS).get();
         output.hidden = state_.extension_buffers.at(BufferId::MTP_HIDDEN).get();
@@ -184,7 +298,9 @@ std::optional<ServingBody> DeviceGraphOrchestrator::captureServingBody(const Ser
     std::string detail;
     const auto body = forward_engine_->deviceLoopGraphTemplate(*signature, &detail);
     if (!body) return fail("the forward graph is not one complete capture: " + detail);
-    if (request.kind == ServingBodyRequest::Kind::PredictorKV) return ServingBody{body->capture};
+    if (request.kind == ServingBodyRequest::Kind::PredictorKV ||
+        (request.kind == ServingBodyRequest::Kind::Predictor && gpu_serving_->block_drafts))
+        return ServingBody{body->capture};
     const auto at = [](const ITensor *tensor) { return static_cast<const float *>(dynamic_cast<const TensorBase &>(*tensor).gpu_data_ptr()); };
     if (!output.logits || !at(output.logits)) return fail("the logits of the body have no device memory");
     return ServingBody{body->capture, at(output.logits), hidden ? at(hidden) : nullptr};

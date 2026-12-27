@@ -1035,8 +1035,10 @@ namespace llaminar2
                 try
                 {
                     // A server has one request outside its session, see ResolvedRankOrchestration::resolve().
+                    // A DeepSeek-V4 drafter replaces the recurrent MTP projection; resolveSpeculation() clears config.mtp.
                     (void)deepseek4::DenseTPAdmission::bind(placement, model, default_config,
-                        default_config.servesRequests() ? 1 : default_config.batch_size, default_config.mtp);
+                        default_config.servesRequests() ? 1 : default_config.batch_size,
+                        model.drafterPair() ? MTPRuntimeConfig{} : default_config.mtp);
                 }
                 catch (const std::invalid_argument &) { return; }
                 publish({strategy, std::move(membership), std::move(default_config)});

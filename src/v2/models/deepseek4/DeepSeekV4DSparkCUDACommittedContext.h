@@ -10,9 +10,13 @@
 #include "DeepSeekV4PreparedDrafter.h"
 #include "execution/compute_stages/IComputeStage.h"
 #include "execution/local_execution/device/WorkspaceDescriptor.h"
+#include "kernels/common/ServingDraftTypes.h"
 #include "memory/GraphArenaStorageLayout.h"
 
-namespace llaminar2 { class BufferArena; }
+#include <cstdint>
+#include <vector>
+
+namespace llaminar2 { class BufferArena; namespace serving_step { struct Window; } }
 namespace llaminar2::deepseek4
 {
 /** @brief Ring geometry and required serial native workspace for this prefill bucket. */
@@ -46,6 +50,18 @@ public:
      */
     [[nodiscard]] static std::unique_ptr<IComputeStage> makeAcceptedStage(
         std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, BufferArena &arena, int maxRows);
+
+    /** @brief Publish a prompt piece's suffix into one request's per-seat drafter rings. */
+    [[nodiscard]] static std::unique_ptr<IComputeStage> makeServingPieceStage(
+        std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, BufferArena &arena, int bucketRows,
+        const std::int32_t *count, const std::int32_t *positions, const std::uint32_t *seat, std::uint32_t seatCount,
+        std::vector<std::uint8_t *> rings);
+
+    /** @brief Compact kept rows of a serving decode body and publish them into each seat's drafter rings. */
+    [[nodiscard]] static std::unique_ptr<IComputeStage> makeServingDecodeStage(
+        std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, BufferArena &arena, int maxRows,
+        const serving_step::Window *window, serving_drafts::KeptRows kept, std::uint32_t seatCount,
+        std::vector<std::uint8_t *> rings);
 
 private:
     enum class Source { CountedPrefill, AcceptedVerifier };

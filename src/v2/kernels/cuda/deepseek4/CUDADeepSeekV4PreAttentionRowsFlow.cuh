@@ -751,7 +751,7 @@ namespace llaminar2::deepseek4::cuda::pre_attention_rows
         if constexpr (Seats)
             if (threadIdx.x < rows)
             {
-                frame.seat[threadIdx.x] = table.seats.seat[threadIdx.x];
+                frame.seat[threadIdx.x] = table.seats.seat[threadIdx.x / table.width];
                 frame.position[threadIdx.x] = unsigned(*table.row[threadIdx.x].position);
             }
         if (!threadIdx.x)

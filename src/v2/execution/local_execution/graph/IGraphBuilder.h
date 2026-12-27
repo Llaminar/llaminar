@@ -21,6 +21,7 @@
 #include "ForwardGraphSubmissionIntent.h"
 #include "execution/mtp/MTPSidecarCaptureLayout.h"
 #include "DeviceDecodePositionBinding.h"
+#include "kernels/common/ServingDraftTypes.h"
 #include "kernels/common/SparseQueryExecutionProgram.h"
 #include "DeviceRequestQueryBinding.h"
 #include "models/qwen4exp/Qwen4ExpReplicatedPLEQuery.h"
@@ -48,6 +49,7 @@ namespace llaminar2
     class PooledKVBlockForward;
     class CPUServingStateBank;
     class IGDNLiveStateSource;
+    namespace serving_step { struct Window; }
     class IPagedBodyRecorder;
     // Forward declarations
     class TensorBase;
@@ -832,6 +834,15 @@ namespace llaminar2
             KV,     ///< Only the KV rows.
         };
         ServingPredictor serving_predictor = ServingPredictor::None;
+        /** @brief Device operands for a block-drafter serving predictor body (DSpark). */
+        struct ServingBlockDrafterInput
+        {
+            const serving_step::Window *window = nullptr;
+            std::int32_t *sampled = nullptr;
+            serving_drafts::KeptRows kept{};
+            int proposals = 0;
+        };
+        ServingBlockDrafterInput serving_block_drafter{};
 
         // ----- Pipeline Parallelism -----
 

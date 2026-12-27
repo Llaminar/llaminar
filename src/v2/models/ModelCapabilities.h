@@ -208,6 +208,7 @@ constexpr ModelCapabilities modelCapabilitiesOf(std::string_view architecture) n
         caps.chat_template = ModelChatTemplateSource::DeepSeekV4Native;
         caps.memory_geometry = ModelMemoryGeometry::DeepSeekV4;
         caps.paged_gpu_group = true; // Its shards are the unit of the decode dataflow.
+        caps.paged_gpu_predictor = true; // Its DSpark block drafter has serving bodies over seat rings.
         // The resident ROCm layer programs own complete, undivided layers.
         // Shards, expert tiers and hosted experts have no ROCm program.
         caps.compute = {.cpu = true, .cuda = true, .rocm = true};

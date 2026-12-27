@@ -3230,7 +3230,8 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                     !config_.moe_routed_expert_plan && !retained_prepared_weight_plan_validated_;
                 std::optional<PagedKVTierLimits> lower_tier;
                 no_paged_pool_reason_ = gpuServingRefusal({.serving = config_.servesRequests(), .cuda_cards = whole ? 1 : 0,
-                    .mtp = retainsMTPGraphCapacity(plan_.runtime.mtp), .drafter = static_cast<bool>(plan_.speculation), .architecture = profile.architecture});
+                    .mtp = retainsMTPGraphCapacity(plan_.runtime.mtp), .drafter = static_cast<bool>(plan_.speculation),
+                    .block_drafter = plan_.speculation && plan_.speculation->method() == DrafterMethod::DSparkBlock, .architecture = profile.architecture});
                 if (no_paged_pool_reason_.empty())
                 {
                     if (std::string geometry_error; !serving_geometry.aligned(&geometry_error))

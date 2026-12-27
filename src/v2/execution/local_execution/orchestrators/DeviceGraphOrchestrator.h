@@ -125,6 +125,7 @@ namespace llaminar2
         enum class DSparkCPUForcedOutput;
         class DeepSeekV4DSparkCUDAColdRequirements;
         class DeepSeekV4DSparkCUDAGeneration;
+        class DeepSeekV4PreparedDrafter;
         class ISpeculativeTargetHost;
         struct DSparkCUDAGenerationRequest;
         struct DSparkCUDAWindowResult;
@@ -10141,6 +10142,7 @@ namespace llaminar2
         std::unique_ptr<deepseek4::DSparkCPUGeneration> dspark_cpu_program_; ///< Retires before the ordinary graph, workspace and arena.
         std::shared_ptr<const deepseek4::DeepSeekV4DSparkCUDAColdRequirements> dspark_cuda_cold_; ///< Quoted by this exact runner's rank plan.
         std::unique_ptr<deepseek4::DeepSeekV4DSparkCUDAGeneration> dspark_cuda_program_; ///< Retires before the ordinary graph, workspace and arena.
+        std::shared_ptr<const deepseek4::DeepSeekV4PreparedDrafter> dspark_cuda_sidecar_; ///< GPU serving block drafter; retires before the arena.
         class DSparkCUDATargetHost;
         std::shared_ptr<deepseek4::ISpeculativeTargetHost> dspark_cuda_target_host_; ///< Tensor-parallel member only; retires before the program.
         /** @return Host that records, arms and launches the target forwards of this tensor-parallel member. */

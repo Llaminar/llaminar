@@ -94,14 +94,26 @@ struct DeepSeekV4MemoryGeometry
         std::size_t region = 0;
     };
     ServingLayer servingLayer(int layer) const;
-    /** @return Compressed rows in pages; raw window and carried compressor rows per request. */
+    /** @brief Index in servingState().regions of drafter stage @p stage's per-seat packed ring. */
+    std::size_t servingDrafterRegion(std::size_t stage) const;
+    /** @return Compressed rows in pages; raw window and carried compressor rows per request, plus any drafter stage rings. */
     ModelServingState servingState() const;
     /** @brief Runtime projection only: the checkpoint profile never selects a participant's storage. */
     deepseek4::IndexerStorage indexer_storage = deepseek4::IndexerStorage::MXFP4;
+    /** @brief Optional DSpark drafter raw-window stages stored per seat behind the target layer regions. */
+    uint32_t drafter_stages = 0;
+    std::size_t drafter_stage_bytes = 0;
     [[nodiscard]] DeepSeekV4MemoryGeometry withIndexerStorage(deepseek4::IndexerStorage storage) const
     {
         auto layout = *this;
         layout.indexer_storage = storage;
+        return layout;
+    }
+    [[nodiscard]] DeepSeekV4MemoryGeometry withDrafterRings(uint32_t stages, std::size_t stage_bytes) const
+    {
+        auto layout = *this;
+        layout.drafter_stages = stages;
+        layout.drafter_stage_bytes = stage_bytes;
         return layout;
     }
     /** @brief Packed indexer key record used by both the arena and archive formulas. */

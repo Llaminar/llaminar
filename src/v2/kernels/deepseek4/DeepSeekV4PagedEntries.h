@@ -80,7 +80,7 @@ struct PreAttentionSeats
         float *kv = nullptr, *score = nullptr;
         PagedEntries entries{};
     };
-    const std::uint32_t *seat = nullptr;   ///< Of each row.
+    const std::uint32_t *seat = nullptr;   ///< Of each request (indexed by row / width).
     std::uint8_t *ring = nullptr;          ///< seats x window x entry.
     Compressor attention{}, indexer{};     ///< Unused ones are empty.
 

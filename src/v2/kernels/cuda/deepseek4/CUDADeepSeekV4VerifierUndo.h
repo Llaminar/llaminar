@@ -34,11 +34,11 @@ namespace llaminar2::deepseek4::cuda
          * @param table Device array of @p layers descriptors. storeVerifierUndoLayer() fills it before the first launch.
          * @param positions Device words with the positions of the rows, one after the other. Read when the launch runs.
          * @param rows Exact rows of this forward.
-         * @param seats Optional device array of the seat of each row; null for one request (seat zero).
+         * @param seats Optional device array of one seat per request (indexed by row / perSeatRows); null for one request (seat zero).
          * @param seatCount Number of seats in the banks when @p seats is set; must be 1 when @p seats is null.
-         */
+         * @param perSeatRows Consecutive rows owned by each request (defaults to @p rows when zero). */
         [[nodiscard]] static VerifierSaveProgram prepare(DeviceId device, const VerifierUndoLayer *table, std::size_t layers, const std::int32_t *positions, unsigned rows,
-            const std::uint32_t *seats = nullptr, unsigned seatCount = 1u);
+            const std::uint32_t *seats = nullptr, unsigned seatCount = 1u, unsigned perSeatRows = 0u);
         /** @brief Record the launch on the stream of the forward. Its grid is layers times rows. */
         void record(void *stream) const;
     private:
@@ -75,7 +75,7 @@ namespace llaminar2::deepseek4::cuda
          * the rows behind each request's accepted prefix replaced in its seat.
          */
         [[nodiscard]] static VerifierUndoProgram prepareServing(DeviceId device, std::span<const VerifierUndoLayer> layers, unsigned maximumRows,
-            const serving_step::Window *window, std::span<const std::byte> table);
+            const serving_step::Window *window, std::span<const std::byte> table, unsigned perSeatRows = 0u);
         /** @brief Record the launch on the stream of the forward. Its grid is the number of layers. */
         void record(void *stream) const;
     private:

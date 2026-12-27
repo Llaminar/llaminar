@@ -46,7 +46,9 @@ namespace
             : IComputeStage(device), ingress_(std::move(ingress)), banks_(std::move(banks)), output_(std::move(output)),
               contract_(ingress_->bufferContract()), decodeRows_(std::move(decodeRows))
         {
-            requireRegion(!decodeRows_ || (decodeRows_->replaced && (decodeRows_->registry != nullptr) == !decodeRows_->seats &&
+            requireRegion(!decodeRows_ || (decodeRows_->replaced &&
+                (decodeRows_->registry != nullptr) == (!decodeRows_->seats || decodeRows_->seatWidth > 1u) &&
+                (!decodeRows_->seats || (decodeRows_->seatWidth >= 1u && (!decodeRows_->registry || decodeRows_->seatCount >= 1u))) &&
                 decodeRows_->byteOffset + decodeRows_->bytes <= decodeRows_->replaced->size_bytes() &&
                 decodeRows_->bankOffset + decodeRows_->bankBytes <= decodeRows_->replaced->size_bytes() &&
                 decodeRows_->bankBytes >= decode_flow::kPreRowBytes + 256u), "decode rows need their admitted memory for replaced state and the dataflow bank");
@@ -168,7 +170,13 @@ namespace
             std::uint64_t h = 14695981039346656037ull;
             const auto mix = [&](std::uint64_t v) { h = (h ^ v) * 1099511628211ull; };
             mix(decodeRows_ ? 0x726f7773ull + decodeRows_->byteOffset : 0ull);
-            if (decodeRows_ && decodeRows_->seats) decodeRows_->seats->identify(mix);
+            if (decodeRows_ && decodeRows_->seats)
+            {
+                decodeRows_->seats->identify(mix);
+                mix(decodeRows_->seatWidth);
+                mix(decodeRows_->seatCount);
+                mix(decodeRows_->registry != nullptr ? 1ull : 0ull);
+            }
             mix(reinterpret_cast<std::uintptr_t>(attentionSum_.endpoints));
             mix(ingress_->graphCaptureVariantSignature());
             for (const auto &bank : banks_) mix(bank->graphCaptureVariantSignature());
@@ -307,18 +315,46 @@ namespace
             }
             if (decodeRows_->seats)
             {
-                requireRegion(!ingress_->priorTape(stream), "rows of different requests feed no DSpark tape");
-                seatRows_.emplace(cuda::NativeAttentionRowsGrid::prepare(device(), rows, inputs, generation_, reserve, cuda::PreAttentionRowsKind::Seats, &*decodeRows_->seats));
-                return;
+                seatRows_.emplace(cuda::NativeAttentionRowsGrid::prepare(device(), rows, inputs, generation_, reserve, cuda::PreAttentionRowsKind::Seats, &*decodeRows_->seats, decodeRows_->seatWidth));
+                if (decodeRows_->registry)
+                {
+                    auto undo = rows[0].committedAttentionState();
+                    // Serving bodies read and write the per-seat banks in the serving pool, not the single-seat arena roots.
+                    undo.ring = decodeRows_->seats->ring;
+                    if (undo.attentionKV)
+                    {
+                        undo.attentionKV = decodeRows_->seats->attention.kv;
+                        undo.attentionScore = decodeRows_->seats->attention.score;
+                    }
+                    if (undo.indexerKV)
+                    {
+                        undo.indexerKV = decodeRows_->seats->indexer.kv;
+                        undo.indexerScore = decodeRows_->seats->indexer.score;
+                    }
+                    auto *const saved = static_cast<std::uint8_t *>(replacedBase_) + decodeRows_->byteOffset;
+                    requireRegion(undo.valid(decodeRows_->seatWidth) && decodeRows_->bytes >= undo.bytes(static_cast<std::uint32_t>(s.rows)) &&
+                        reinterpret_cast<std::uintptr_t>(saved) % 16u == 0u,
+                        "serving decode rows need a valid per-seat undo state and replaced-state bank");
+                    undo.saved = saved;
+                    decodeRows_->registry->report(decodeRows_->layer, undo);
+                    auto *const table = reinterpret_cast<VerifierUndoLayer *>(static_cast<std::byte *>(replacedBase_) + decodeRows_->tableOffset);
+                    cuda::storeVerifierUndoLayer(undo, table + decodeRows_->layer, stream);
+                    if (decodeRows_->layer == 0u)
+                        save_.emplace(cuda::VerifierSaveProgram::prepare(device(), table, decodeRows_->tableBytes / sizeof(VerifierUndoLayer), all.queryFinish.positions,
+                            static_cast<unsigned>(s.rows), decodeRows_->seats->seat, decodeRows_->seatCount, decodeRows_->seatWidth));
+                }
             }
-            rows_.emplace(cuda::NativeAttentionRowsProgram::prepare(device(), rows, inputs,
-                std::span<std::byte>{static_cast<std::byte *>(replacedBase_) + decodeRows_->byteOffset, decodeRows_->bytes}, generation_, reserve));
-            decodeRows_->registry->report(decodeRows_->layer, rows_->undo());
-            auto *const table = reinterpret_cast<VerifierUndoLayer *>(static_cast<std::byte *>(replacedBase_) + decodeRows_->tableOffset);
-            cuda::storeVerifierUndoLayer(rows_->undo(), table + decodeRows_->layer, stream);
-            if (!decodeRows_->savedRoots.empty())
-                save_.emplace(cuda::VerifierSaveProgram::prepare(device(), table, decodeRows_->tableBytes / sizeof(VerifierUndoLayer), all.queryFinish.positions,
-                    static_cast<unsigned>(s.rows)));
+            else
+            {
+                rows_.emplace(cuda::NativeAttentionRowsProgram::prepare(device(), rows, inputs,
+                    std::span<std::byte>{static_cast<std::byte *>(replacedBase_) + decodeRows_->byteOffset, decodeRows_->bytes}, generation_, reserve));
+                decodeRows_->registry->report(decodeRows_->layer, rows_->undo());
+                auto *const table = reinterpret_cast<VerifierUndoLayer *>(static_cast<std::byte *>(replacedBase_) + decodeRows_->tableOffset);
+                cuda::storeVerifierUndoLayer(rows_->undo(), table + decodeRows_->layer, stream);
+                if (!decodeRows_->savedRoots.empty())
+                    save_.emplace(cuda::VerifierSaveProgram::prepare(device(), table, decodeRows_->tableBytes / sizeof(VerifierUndoLayer), all.queryFinish.positions,
+                        static_cast<unsigned>(s.rows)));
+            }
             if (auto tape = ingress_->priorTape(stream))
             {
                 requireRegion(all.priorFFN && all.priorFFN->write.output && tape->retainedRows == s.rows, "decode rows observe the completed streams of every row");

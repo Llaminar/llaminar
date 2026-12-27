@@ -802,8 +802,14 @@ std::vector<ComputeGraph> DeepSeekV4Graph::buildCUDAExactVerifierFamily(IKVCache
 
 deepseek4::PreAttentionSeats DeepSeekV4Graph::servingSeats(int layer) const
 {
-    return deepSeekV4ServingSeats(DeepSeekV4MemoryGeometry::fromConfig(*core_.config().deepseek_v4).withIndexerStorage(deepseek4::indexerStorage(countedRoutedArithmetic())),
-        *serving_body_, layer);
+    auto geometry = DeepSeekV4MemoryGeometry::fromConfig(*core_.config().deepseek_v4)
+        .withIndexerStorage(deepseek4::indexerStorage(countedRoutedArithmetic()));
+    if (cuda_prefill_tape_)
+    {
+        const auto &m = cuda_prefill_tape_->manifest();
+        geometry = geometry.withDrafterRings(static_cast<uint32_t>(m.stages()), m.contextLayout().stageBytes());
+    }
+    return deepSeekV4ServingSeats(geometry, *serving_body_, layer);
 }
 
 ComputeGraph DeepSeekV4Graph::buildCUDAServingBody(const ForwardInput &input, ForwardOutput &output)
@@ -815,9 +821,10 @@ ComputeGraph DeepSeekV4Graph::buildCUDAServingBody(const ForwardInput &input, Fo
         if (!serving_rows_builder_) serving_rows_builder_ = makeCUDAExactVerifier(*core_.arena(), memory->workspace());
         return serving_rows_builder_->buildCUDAServingBody(input, output);
     }
-    if (!body || !body->model || body->width != 1 || body->rows != input.batch_size * input.seq_len || (piece ? input.batch_size : input.seq_len) != 1 || input.kv_cache ||
+    if (!body || !body->model || body->width < 1 || body->rows != input.batch_size * input.seq_len ||
+        (piece ? (input.batch_size != 1 || body->width != 1) : input.seq_len != body->width) || input.kv_cache ||
         input.device_prefill_chunk || (piece ? core_.config().deepseek_v4_verifier != nullptr || !hasDenseAttentionTP() : !verifierDecodeRows()))
-        throw std::invalid_argument("DeepSeek-V4 serves a piece of one prompt or one token of each request, on the state of a session");
+        throw std::invalid_argument("DeepSeek-V4 serves a piece of one prompt or tokens of each request, on the state of a session");
     struct Scope
     {
         const PagedBodyBinding *&at;
@@ -856,7 +863,7 @@ ComputeGraph DeepSeekV4Graph::buildForwardGraph(const ForwardInput &input, Forwa
                                  : (!input.token_ids || !input.position_ids || input.device_state_publication_stream)) ||
          !input.kv_cache != static_cast<bool>(serving_body_) || input.rehydrate_prefix_runtime_on_device))
         throw std::invalid_argument("DeepSeek-V4 verifier forward needs exact explicit rows and its original committed cache");
-    if (cuda_prefill_tape_ && input.execution_phase == ForwardExecutionPhase::Prefill &&
+    if (cuda_prefill_tape_ && !serving_body_ && input.execution_phase == ForwardExecutionPhase::Prefill &&
         input.graph_submission_intent != ForwardGraphSubmissionIntent::WorkspaceDeclaration)
         requireOriginalCUDAPrefillTapeInput(input);
     const bool pairedPrefill = cpu_prefill_sidecar_ && input.execution_phase == ForwardExecutionPhase::Prefill;
@@ -1968,11 +1975,17 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
             auto *const root = dynamic_cast<TensorBase *>(core_.arena()->getTensor(replaced.root));
             if (!hasDenseAttentionTP() || !root || root->home_device() != layer.device)
                 throw std::invalid_argument("DeepSeek-V4 verifier rows as decode rows need a tensor-parallel shard and their admitted arena root");
-            if (!verifier_undo_ && !serving_body_) verifier_undo_ = std::make_shared<deepseek4::VerifierUndoRegistry>(workspace.bankLayout().layers());
+            const bool servingUndo = serving_body_ && serving_body_->width > 1;
+            if (!verifier_undo_ && (!serving_body_ || servingUndo)) verifier_undo_ = std::make_shared<deepseek4::VerifierUndoRegistry>(workspace.bankLayout().layers());
             const auto bank = workspace.preBank(), table = workspace.replacedStateTable();
-            firstRows = deepseek4::VerifierDecodeRows{local, root, replaced.byteOffset, replaced.bytes, bank.byteOffset, bank.bytes, table.byteOffset, table.bytes, serving_body_ ? nullptr : verifier_undo_};
+            firstRows = deepseek4::VerifierDecodeRows{local, root, replaced.byteOffset, replaced.bytes, bank.byteOffset, bank.bytes, table.byteOffset, table.bytes,
+                (!serving_body_ || servingUndo) ? verifier_undo_ : nullptr};
             if (serving_body_)
+            {
                 firstRows->seats = servingSeats(layer.layer);
+                firstRows->seatWidth = static_cast<unsigned>(serving_body_->width);
+                firstRows->seatCount = serving_body_->model->seats;
+            }
             else if (local == 0)
                 for (const auto id : {BufferId::DSV4_RAW_RING, BufferId::DSV4_COMP_RING_KV, BufferId::DSV4_COMP_RING_SCORE, BufferId::DSV4_IDX_RING_KV,
                          BufferId::DSV4_IDX_RING_SCORE})

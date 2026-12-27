@@ -93,9 +93,10 @@ class MarkovStage final : public IComputeStage, public IWorkspaceConsumer
 public:
     /** @brief Pin the participant-local tensor roots and optional packed W1 handle. */
     MarkovStage(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, Roots roots,
-        std::shared_ptr<const PreparedEmbeddingWeights> lookup, const int stride, const int proposals, std::optional<SharedHead> head)
+        std::shared_ptr<const PreparedEmbeddingWeights> lookup, const int stride, const int proposals, std::optional<SharedHead> head,
+        std::optional<DSparkCUDAMarkovStage::ServingEndpoints> serving)
         : IComputeStage(owner->device()), owner_(std::move(owner)), roots_(std::move(roots)), lookup_(std::move(lookup)), stride_(stride), proposals_(proposals), head_(std::move(head)),
-          storage_(device(), addresses()), partials_(dsparkMarkovPartials(owner_->manifest().block().vocab)),
+          serving_(serving), storage_(device(), addresses()), partials_(dsparkMarkovPartials(owner_->manifest().block().vocab)),
           codesCount_(owner_->global(G::MarkovOutput).tensor->native_type() == TensorType::Q8_0 ? owner_->manifest().markovRank() : 0) {}
 
     /** @return Bounded serial argmax partitions and optional native K32 pack. */
@@ -127,7 +128,8 @@ public:
         verify(ctx && ctx->deviceId() == device() && program_ && isGraphCaptureActive(), "requires retained CUDA recording");
         const auto exec = gpuExecution();
         validate(exec.nativeStream());
-        for (auto i : {0u, 1u}) exec.requirePreparedInput(roots_[i].get());
+        if (roots_[0]) exec.requirePreparedInput(roots_[0].get());
+        exec.requirePreparedInput(roots_[1].get());
         exec.requirePreparedInput(head_ ? head_->input.get() : roots_[2].get());
         exec.requirePreparedInput(owner_->global(G::Confidence).tensor);
         if (!lookup_) exec.requirePreparedInput(owner_->global(G::MarkovInput).tensor);
@@ -146,7 +148,9 @@ public:
     /** @return Complete read/write roles at the proposal edge. */
     StageBufferContract bufferContract() const override
     {
-        auto out = StageBufferContract::build().addInput(ids[0], "INT32").addInput(ids[1], "FP32").addInput(head_ ? B::DSPARK_NORMALIZED : ids[2], "FP32");
+        auto out = StageBufferContract::build();
+        if (!serving_) out.addInput(ids[0], "INT32");
+        out.addInput(ids[1], "FP32").addInput(head_ ? B::DSPARK_NORMALIZED : ids[2], "FP32");
         for (unsigned i = 2; i < ids.size(); ++i) out.addOutput(ids[i], i == 7 || i == 8 ? "INT32" : "FP32");
         out.addWeight(owner_->global(G::Confidence).tensor);
         if (!lookup_) out.addWeight(owner_->global(G::MarkovInput).tensor);
@@ -162,6 +166,7 @@ public:
         fold(reinterpret_cast<std::uintptr_t>(owner_.get())); fold(stride_); fold(proposals_); fold(generation_);
         fold(reinterpret_cast<std::uintptr_t>(lookup_.get()));
         for (auto *t : addresses()) { fold(reinterpret_cast<std::uintptr_t>(t)); fold(reinterpret_cast<std::uintptr_t>(t->gpu_data_ptr())); }
+        if (serving_) { fold(reinterpret_cast<std::uintptr_t>(serving_->anchor)); fold(reinterpret_cast<std::uintptr_t>(serving_->proposals)); }
         if (head_) { fold(reinterpret_cast<std::uintptr_t>(head_->weights.data)); fold(reinterpret_cast<std::uintptr_t>(head_->peer.endpoints)); }
         for (const auto &l : leases_) fold(reinterpret_cast<std::uintptr_t>(l->data()));
         return h ? h : 1;
@@ -174,7 +179,7 @@ private:
     std::vector<TensorBase *> addresses() const
     {
         std::vector<TensorBase *> out;
-        for (const auto &t : roots_) out.push_back(t.get());
+        for (const auto &t : roots_) if (t) out.push_back(t.get());
         if (head_) out.push_back(head_->input.get());
         out.push_back(owner_->global(G::Confidence).tensor);
         if (!lookup_) out.push_back(owner_->global(G::MarkovInput).tensor);
@@ -210,6 +215,7 @@ private:
     const int stride_;
     const int proposals_; ///< Rows of the block that somebody can verify.
     std::optional<SharedHead> head_; ///< Set when the participants share the vocabulary.
+    const std::optional<DSparkCUDAMarkovStage::ServingEndpoints> serving_;
     PreparedStorage storage_;
     const std::size_t partials_, codesCount_;
     DeviceWorkspaceManager *workspace_ = nullptr;
@@ -275,13 +281,13 @@ bool MarkovStage::prepareGraphLaunch(IDeviceContext *ctx, void *stream)
     program_.emplace(CUDADSparkGreedyMarkovProgram::prepare(device(), {
         .rows = {vocab, m.hidden(), rank, f(1), f(3), f(4), f(2), f(5), confidence.gpu_data_ptr(),
                  format(confidence.native_type()), f(6)},
-        .blockRows = proposals_, .vocab = vocab, .anchor = static_cast<const std::int32_t *>(pointer(0)),
+        .blockRows = proposals_, .vocab = vocab, .anchor = serving_ ? serving_->anchor : static_cast<const std::int32_t *>(pointer(0)),
         .inputWeights = lookup_ ? lookup_->device_data : w1.gpu_data_ptr(), .inputFormat = w1.native_type(),
         .packedInput = lookup_ ? lookup_->layout : NativeEmbeddingLayout{}, .biasWeights = weights,
         .codes = codes, .scales = scales, .partialIds = bank<std::int32_t>(kIds, partials_),
         .partialValues = bank<float>(kValues, partials_), .supportStride = stride_,
         .support = static_cast<std::int32_t *>(pointer(7)), .probability = f(9),
-        .proposal = static_cast<std::int32_t *>(pointer(8)), .firstColumn = head_ ? head_->plane.first : 0, .columns = head_ ? head_->plane.columns : 0,
+        .proposal = serving_ ? serving_->proposals : static_cast<std::int32_t *>(pointer(8)), .firstColumn = head_ ? head_->plane.first : 0, .columns = head_ ? head_->plane.columns : 0,
         .peer = head_ ? head_->peer : PeerPushBinding{}, .bias = head_ ? head_->bias : CUDADraftHeadPlane{}}, generation_));
     stream_ = stream;
     return true;
@@ -354,23 +360,27 @@ bool DSparkCUDAMarkovStage::sharesVocabulary(const DeepSeekV4PreparedDrafter &ow
 #endif
 }
 
-std::unique_ptr<IComputeStage> DSparkCUDAMarkovStage::makeGreedy(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, BufferArena &arena, const int proposals)
+std::unique_ptr<IComputeStage> DSparkCUDAMarkovStage::makeGreedy(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, BufferArena &arena, const int proposals,
+    std::optional<ServingEndpoints> serving)
 {
-    return make(std::move(owner), arena, proposals, nullptr);
+    return make(std::move(owner), arena, proposals, nullptr, serving);
 }
 
 std::unique_ptr<IComputeStage> DSparkCUDAMarkovStage::makeSharedGreedy(
-    std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, BufferArena &arena, const int proposals, const ITensorGemm &head, const InlineSum &sum)
+    std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, BufferArena &arena, const int proposals, const ITensorGemm &head, const InlineSum &sum,
+    std::optional<ServingEndpoints> serving)
 {
     verify(owner && sharesVocabulary(*owner, head), "the participants cannot share this vocabulary head");
     const Shared shared{head, sum};
-    return make(std::move(owner), arena, proposals, &shared);
+    return make(std::move(owner), arena, proposals, &shared, serving);
 }
 
-std::unique_ptr<IComputeStage> DSparkCUDAMarkovStage::make(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, BufferArena &arena, const int proposals, const Shared *shared)
+std::unique_ptr<IComputeStage> DSparkCUDAMarkovStage::make(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, BufferArena &arena, const int proposals, const Shared *shared,
+    std::optional<ServingEndpoints> serving)
 {
 #ifdef HAVE_CUDA
     verify(owner && owner->device().is_cuda() && arena.isAllocated(), "missing original materialized CUDA pair");
+    verify(!serving || (serving->anchor && serving->proposals && serving->anchor != serving->proposals), "serving Markov endpoints require distinct anchor and proposals");
     const auto native = owner->target_->nativeContextPreparation();
     verify(native && arena.usesPhysicalMemoryAuthority(*native->memory()), "foreign PMA");
     const auto &m = owner->manifest();
@@ -381,13 +391,14 @@ std::unique_ptr<IComputeStage> DSparkCUDAMarkovStage::make(std::shared_ptr<const
     Roots roots;
     for (unsigned i = 0; i < roots.size(); ++i)
     {
+        if (i == 0 && serving) continue;
         auto t = arena.getSharedTensor(ids[i]);
         const auto integer = i == 0 || i == 7 || i == 8;
         verify(t && t->native_type() == (integer ? TensorType::INT32 : TensorType::FP32) &&
             (i == 0 ? t->size_bytes() == sizeof(std::int32_t) : t->shape() == declared[i].descriptor.shape),
             "missing exact canonical Markov activation");
         TransferEngine::instance().requireGPUActivationRoot(*t, *native->memory(), owner->device());
-        for (unsigned j = 0; j < i; ++j) verify(t->gpu_data_ptr() != roots[j]->gpu_data_ptr(), "aliased Markov root");
+        for (unsigned j = 0; j < i; ++j) verify(!roots[j] || t->gpu_data_ptr() != roots[j]->gpu_data_ptr(), "aliased Markov root");
         roots[i] = std::move(t);
     }
     const auto &w1 = owner->global(G::MarkovInput);
@@ -414,9 +425,9 @@ std::unique_ptr<IComputeStage> DSparkCUDAMarkovStage::make(std::shared_ptr<const
         TransferEngine::instance().requireGPUActivationRoot(*input, *native->memory(), owner->device());
         head.emplace(SharedHead{.input = std::move(input), .matrix = shared->head, .sum = shared->sum});
     }
-    return std::make_unique<MarkovStage>(std::move(owner), std::move(roots), std::move(lookup), static_cast<int>(stride), proposals, std::move(head));
+    return std::make_unique<MarkovStage>(std::move(owner), std::move(roots), std::move(lookup), static_cast<int>(stride), proposals, std::move(head), serving);
 #else
-    (void)owner; (void)arena; (void)proposals; (void)shared;
+    (void)owner; (void)arena; (void)proposals; (void)shared; (void)serving;
     throw std::invalid_argument("DeepSeek-V4 Markov requires native CUDA");
 #endif
 }

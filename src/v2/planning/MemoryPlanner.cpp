@@ -2256,11 +2256,20 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             }
             if (const auto &serving = cfg.gpu_serving_request)
             {
-                auto own = profile.deepseek_v4 ? std::optional(profile.deepseek_v4->withIndexerStorage(
-                    deepseek4::indexerStorage(cfg.deepseek_v4_resolved_routed_prefill_arithmetic)).servingState()) : std::nullopt;
+                auto own = [&]() -> std::optional<ModelServingState> {
+                    if (!profile.deepseek_v4) return std::nullopt;
+                    auto geom = profile.deepseek_v4->withIndexerStorage(
+                        deepseek4::indexerStorage(cfg.deepseek_v4_resolved_routed_prefill_arithmetic));
+                    if (cfg.dspark_cuda && serving->drafts)
+                    {
+                        const auto &m = cfg.dspark_cuda->weights().manifest();
+                        geom = geom.withDrafterRings(static_cast<std::uint32_t>(m.stages()), m.contextLayout().stageBytes());
+                    }
+                    return geom.servingState();
+                }();
                 const int cards = static_cast<int>(device_configs.size());
                 if (!cfg.device.is_cuda() || cfg.packed_cpu_serving_request || cfg.batch_size != 1 || cfg.total_shards != cards || (cards > 1 && !own) ||
-                    cfg.mtp_enabled < (serving->drafts > 0) || (own && serving->drafts) ||
+                    (own ? static_cast<bool>(cfg.dspark_cuda) != (serving->drafts > 0) : cfg.mtp_enabled < (serving->drafts > 0)) ||
                     serving->seats <= 0 || cfg.first_layer != 0 || last_layer != profile.mainLayerCount() - 1 ||
                     (own ? cards < 2 || !modelCapabilitiesOf(profile.architecture).paged_gpu_group : persistent_state.main_full_attention_layers <= 0 || !modelCapabilitiesOf(profile.architecture).paged_gpu_kv))
                     throw std::invalid_argument("The serving pool of a GPU differs from the geometry of its participant");
@@ -3447,6 +3456,9 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
         if (gpu_serving_own_state)
         {
             session.state_spans = static_cast<std::uint32_t>(gpu_serving_own_state->regions.size());
+            session.hidden_width = 0u;
+            session.block_drafts = (cfg.dspark_cuda && request.drafts)
+                ? static_cast<std::uint32_t>(cfg.dspark_cuda->weights().manifest().blockSize()) : 0u;
             session.counted_pieces = servingCountedPieces(profile);
             if (profile.deepseek_v4->image_bank_rows)
             {
