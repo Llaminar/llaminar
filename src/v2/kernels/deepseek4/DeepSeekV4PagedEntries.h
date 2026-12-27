@@ -83,5 +83,20 @@ struct PreAttentionSeats
     const std::uint32_t *seat = nullptr;   ///< Of each row.
     std::uint8_t *ring = nullptr;          ///< seats x window x entry.
     Compressor attention{}, indexer{};     ///< Unused ones are empty.
+
+    /** @brief The view of a prompt kernel. Its rows belong to one request, so @c seat has one word. */
+    PieceSeat piece(const Compressor &of) const { return {seat, of.entries}; }
+    PieceSeat pieceRing() const { return {seat, {}}; }
+    /** @brief Give every address and size that a captured kernel embeds to @p mix. */
+    template <class Mix> void identify(const Mix &mix) const
+    {
+        const auto address = [&](const void *p) { mix(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(p))); };
+        address(seat); address(ring);
+        for (const auto *c : {&attention, &indexer})
+        {
+            address(c->kv); address(c->score); address(c->entries.section); address(c->entries.table);
+            mix(c->entries.frame_bytes); mix(c->entries.pages_per_request); mix(c->entries.entry_bytes); mix(c->entries.shift);
+        }
+    }
 };
 } // namespace llaminar2::deepseek4

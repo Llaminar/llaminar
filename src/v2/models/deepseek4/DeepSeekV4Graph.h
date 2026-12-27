@@ -39,6 +39,7 @@ namespace llaminar2
 {
 class FrozenModelWeightSet;
 class DeviceGraphOrchestrator;
+struct PagedBodyBinding;
 namespace deepseek4 { struct DSparkPrefillHCTapeBinding; struct DeepSeekV4VerifierAttentionLayerEdges; class DeepSeekV4DrafterManifest; class DeepSeekV4PreparedDrafter; class DSparkCPUExactTargetFamily; class VerifierUndoRegistry; }
 struct DeepSeekV4AttentionShard;
 
@@ -119,6 +120,14 @@ public:
         const FrozenModelWeightSet *target = nullptr);
 
     ComputeGraph buildForwardGraph(const ForwardInput &input, ForwardOutput &output) override;
+    /**
+     * @brief Build one decode body of a serving session on a builder of makeCUDAExactVerifier().
+     *
+     * Its rows are those of the grouped verifier, but each belongs to another request: they use the state of their seats, and none is ever rejected.
+     * @param input A body with one row for each request. Its recorder names the state (PagedBodyBinding::model).
+     * @throws std::invalid_argument for another body, or a builder whose rows do not run as decode rows.
+     */
+    ComputeGraph buildCUDAServingBody(const ForwardInput &input, ForwardOutput &output);
     ComputeGraph buildFullForwardGraph(const ForwardInput &input, ForwardOutput &output) override;
     ComputeGraph buildPartialForwardGraph(
         const ForwardInput &input,
@@ -260,6 +269,7 @@ private:
      */
     [[nodiscard]] std::optional<deepseek4::DSparkPrefillHCTapeBinding> layerTape(int layer, const DeviceRowRange *rows = nullptr) const;
     std::shared_ptr<const deepseek4::DeepSeekV4PreparedDrafter> cuda_prefill_tape_; ///< The sealed CUDA drafter of either method.
+    const PagedBodyBinding *serving_body_ = nullptr; ///< While a body of a serving session is built: the state of its requests.
     std::shared_ptr<deepseek4::VerifierUndoRegistry> verifier_undo_; ///< Committed state that the layers of a decode-rows verifier report.
     const FrozenModelWeightSet *cuda_prefill_target_ = nullptr; ///< Owner of the embedding NextN joins; outlives this graph.
     enum class CUDAPrefillPublication { TapeOnly, JoinedContext };

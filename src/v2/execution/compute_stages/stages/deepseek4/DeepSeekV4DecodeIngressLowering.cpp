@@ -638,6 +638,7 @@ namespace
                 mix(reinterpret_cast<std::uintptr_t>(p->rows.countOwner()));
                 mix(p->rows.physicalRows());
                 mix(static_cast<unsigned>(p->queryArithmetic));
+                if (p->seats) p->seats->identify(mix);
                 mix(p->bf16Trunk); // The dense grid signature below includes the sparse operand layout.
                 if (const auto bytes = splitBankBytes())
                 {
@@ -831,6 +832,17 @@ namespace
         /** @return Native state arguments with exactly the original prepared FP32 and packed physical views. */
         cuda::IngressCompactStateBinding compactBinding(const Primitive::CompressorPool &p) const
         {
+            if (const auto *const piece = prefill(); piece && piece->seats)
+            {
+                const auto &seats = *piece->seats;
+                const auto &own = p.geometry.stream == CompressedStream::Indexer ? seats.indexer : seats.attention;
+                require(own.kv && own.score && own.entries.table && own.entries.entry_bytes == static_cast<std::uint32_t>(p.geometry.entryBytes()),
+                    "DeepSeek-V4 prompt piece lacks the carry or the pages of its request");
+                CompressorPoolArgs args{extent(), p.geometry, positions(), ptr(p.kv), ptr(p.score), weight(p.ape), own.kv, own.score,
+                    weight(p.gain), p.eps, p.rope, own.entries.section};
+                args.paged = seats.piece(own);
+                return {args, own.kv, own.score};
+            }
             auto *const kv = ptr(p.stateKV);
             auto *const score = ptr(p.stateScore);
             auto *const pool = reinterpret_cast<std::uint8_t *>(p.pool.tensor->gpu_data_ptr()) + p.pool.byteOffset;

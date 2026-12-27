@@ -168,15 +168,7 @@ namespace
             std::uint64_t h = 14695981039346656037ull;
             const auto mix = [&](std::uint64_t v) { h = (h ^ v) * 1099511628211ull; };
             mix(decodeRows_ ? 0x726f7773ull + decodeRows_->byteOffset : 0ull);
-            if (decodeRows_ && decodeRows_->seats)
-            {
-                const auto &s = *decodeRows_->seats;
-                for (const void *p : {static_cast<const void *>(s.seat), static_cast<const void *>(s.ring), static_cast<const void *>(s.attention.kv), static_cast<const void *>(s.attention.score),
-                         static_cast<const void *>(s.attention.entries.section), static_cast<const void *>(s.attention.entries.table), static_cast<const void *>(s.indexer.kv),
-                         static_cast<const void *>(s.indexer.score), static_cast<const void *>(s.indexer.entries.section)})
-                    mix(reinterpret_cast<std::uintptr_t>(p));
-                mix(s.attention.entries.frame_bytes); mix(s.attention.entries.pages_per_request); mix(s.attention.entries.shift); mix(s.indexer.entries.shift);
-            }
+            if (decodeRows_ && decodeRows_->seats) decodeRows_->seats->identify(mix);
             mix(reinterpret_cast<std::uintptr_t>(attentionSum_.endpoints));
             mix(ingress_->graphCaptureVariantSignature());
             for (const auto &bank : banks_) mix(bank->graphCaptureVariantSignature());

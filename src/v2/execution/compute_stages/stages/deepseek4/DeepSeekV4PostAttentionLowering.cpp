@@ -446,6 +446,12 @@ namespace
                     binding.raw = RawStoreArgs{e, raw_->format, raw_->window, pos->data,
                         fp32(raw_->kv.tensor, raw_->kv.byteOffset, m * raw_->format.headDim),
                         static_cast<std::uint8_t *>(retain(*raw_->ring.tensor, raw_->ring.tensor->size_bytes())) + raw_->ring.byteOffset};
+                    if (p && p->seats)
+                    {
+                        requirePost(p->seats->seat && p->seats->ring, "DeepSeek-V4 prompt piece lacks the raw window of its request");
+                        binding.raw->ring = p->seats->ring;
+                        binding.raw->paged = p->seats->pieceRing();
+                    }
                 }
                 if (capture_ == Capture::Fused)
                 {
@@ -539,6 +545,7 @@ namespace
             {
                 h = (h ^ p->bf16Trunk) * 1099511628211ull;
                 h = (h ^ p->bf16AttentionBlock) * 1099511628211ull;
+                if (p->seats) p->seats->identify([&](std::uint64_t v) { h = (h ^ v) * 1099511628211ull; });
             }
             if (fusedCut_) h = mixPrefillScratchAddress(mixPrefillScratchAddress(h, fusedCut_->stripeActivation), fusedCut_->projection.sum.receive);
             if (sumSource_) h = mixPrefillScratchAddress(h, sum_.endpoints);
