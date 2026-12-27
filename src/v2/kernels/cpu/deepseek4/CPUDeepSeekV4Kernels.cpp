@@ -811,11 +811,12 @@ void runCPUDeepSeekV4DSparkBlockAttention(const DSparkBlockAttentionArgs &a, std
             "DSpark block attention scratch does not cover live context");
     const auto stride = static_cast<std::size_t>(a.format.entryBytes());
     const auto isa = activeISALevel();
+    const auto *const ring = a.ring + static_cast<std::size_t>(a.seat ? *a.seat : 0u) * a.window * stride;
     // The fold order is physical, even after wrap. Decode each retained key
     // once (not once per query/head); inactive slots are never read.
     if (live != 0)
         forTasks(live, [&](int slot) {
-            cpu_keys::decode(isa, a.format, a.ring + slot * stride, decodedContext.data() + static_cast<std::size_t>(slot) * dim);
+            cpu_keys::decode(isa, a.format, ring + slot * stride, decodedContext.data() + static_cast<std::size_t>(slot) * dim);
         });
     attendRows(a.blockRows, a.heads, dim, a.scale, a.rope, a.query, a.sinks, a.output, [&](int row) { return frontier + row; }, [&](int) {
         // Unlike target attention, even the first query sees the last draft row.

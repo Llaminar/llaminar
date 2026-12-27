@@ -121,19 +121,18 @@ ComputeGraph DSparkCUDADraftGraph::buildGreedyGraph(std::shared_ptr<const DeepSe
         append("dspark.draft.ingress", DSparkCUDADraftIngress::makeStage(owner, target, arena, *cache));
     const bool halves = owner->halves() != nullptr;
     verify(!halves || split.communicator, "a split drafter needs the communicator of its participants");
-    verify(!serving || halves, "serving DSpark drafting requires a split CUDA drafter");
     for (std::size_t layer = 0; layer < m.stages(); ++layer)
     {
         const auto prefix = "dspark.draft." + std::to_string(layer);
+        std::optional<PreAttentionSeats> seats;
+        if (serving) seats.emplace(PreAttentionSeats{.seat = serving->seat, .ring = serving->rings[layer]});
         if (halves)
         {
-            std::optional<PreAttentionSeats> seats;
-            if (serving) seats.emplace(PreAttentionSeats{.seat = serving->seat, .ring = serving->rings[layer]});
             append(prefix, DSparkCUDADraftLayer::makeStage(owner, arena, layer, InlineSum::between(*split.communicator, split.participant), seats));
             continue;
         }
         append(prefix + ".qkv", DSparkCUDAQKVWave::makeStage(owner, arena, layer));
-        append(prefix + ".attention", DSparkCUDABlockAttention::makeStage(owner, arena, layer));
+        append(prefix + ".attention", DSparkCUDABlockAttention::makeStage(owner, arena, layer, seats ? &*seats : nullptr));
         append(prefix + ".post", DSparkCUDADraftPost::makeStage(owner, arena, layer));
     }
     const auto f = [&](B id) { return FloatBinding(*arena.getSharedTensor(id), id); };

@@ -592,7 +592,7 @@ __device__ __forceinline__ void sparseAttentionBody(const AttentionArgs &a, Publ
                         }
                         else
                         {
-                            const auto *entry = a.ring + static_cast<std::size_t>(index) * entryBytes;
+                            const auto *entry = a.ring + (static_cast<std::size_t>(a.seat ? *a.seat : 0u) * a.window + index) * entryBytes;
                             x = qat::decodeKVChannel(a.format, entry, d);
                             y = qat::decodeKVChannel(a.format, entry, d + 1);
                         }
