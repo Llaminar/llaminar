@@ -3198,8 +3198,32 @@ namespace llaminar2::cpu::native_quantised
                 _mm_sfence();
         }
 
-        int choosePrefillFullChunkRowBands(int m, int total_full_chunks, int workers, bool any_panel) noexcept
+        int choosePrefillFullChunkRowBands(
+            int m, int total_full_chunks, int workers, bool any_panel,
+            bool any_amx = false, int k_blocks = 0) noexcept
         {
+            if (any_amx && k_blocks > 0)
+            {
+                if (total_full_chunks <= 0)
+                    return 1;
+                const int l2_band = codebook_panels_amx::chooseCodebookL2TaskBandAMX(k_blocks);
+                const size_t a_bytes =
+                    static_cast<size_t>((m + 15) >> 4) * static_cast<size_t>(k_blocks) * 576u;
+                const size_t eff_l2 = codebook_panels_amx::detectedCacheSizesAMX().l2_bytes;
+                const int l2_bands =
+                    (total_full_chunks >= std::max(1, workers) * 4 && a_bytes > eff_l2 && m > l2_band)
+                        ? ((m + l2_band - 1) / l2_band)
+                        : 1;
+                if (workers <= 1)
+                    return l2_bands;
+                const int target_tasks = workers * 2;
+                const int parallel_bands = (total_full_chunks >= target_tasks)
+                    ? 1
+                    : ((target_tasks + total_full_chunks - 1) / total_full_chunks);
+                const int min_band = std::max(16, std::min(l2_band, 64) / 2);
+                const int max_by_rows = std::max(1, m / min_band);
+                return std::clamp(std::max(l2_bands, parallel_bands), 1, max_by_rows);
+            }
             if (workers <= 1 || total_full_chunks <= 0)
                 return 1;
             const int target_tasks = workers * (any_panel ? 2 : 4);
@@ -3392,7 +3416,8 @@ namespace llaminar2::cpu::native_quantised
                     return false;
             }
 
-            const int full_row_bands = choosePrefillFullChunkRowBands(m, total_full_chunks, workers, any_panel);
+            const int full_row_bands = choosePrefillFullChunkRowBands(
+                m, total_full_chunks, workers, any_panel, any_amx, k_blocks);
             const int half_row_bands = choosePrefillQ8RowBands(m, total_half_chunks, workers);
             const int amx_num_tiles = (m + 15) >> 4;
             bool any_amx_needs_sum = false;
@@ -3626,7 +3651,8 @@ namespace llaminar2::cpu::native_quantised
                 if (!dr_ptr)
                     return false;
             }
-            const int full_row_bands = choosePrefillFullChunkRowBands(m, fc, workers, is_panel || use_amx);
+            const int full_row_bands = choosePrefillFullChunkRowBands(
+                m, fc, workers, is_panel || use_amx, use_amx, k_blocks);
             const int half_row_bands = choosePrefillQ8RowBands(m, hc, workers);
             const int amx_num_tiles = (m + 15) >> 4;
             const bool amx_needs_sum = use_amx && codebook_panels_amx::codebookPanelNeedsSumAMX(packed);
@@ -3842,7 +3868,8 @@ namespace llaminar2::cpu::native_quantised
             const bool amx_needs_sum = use_amx && codebook_panels_amx::codebookPanelNeedsSumAMX(packed);
             const int full_chunks = (n + 63) / 64;
             const int workers = std::max(1, nativeQuantisedInvocationWorkerCount());
-            int row_bands = choosePrefillFullChunkRowBands(live * 2, full_chunks, workers, /*any_panel=*/true);
+            int row_bands = choosePrefillFullChunkRowBands(
+                live * 2, full_chunks, workers, /*any_panel=*/true, use_amx, bpr);
             const bool use_nt = use_amx &&
                 codebook_panels_amx::shouldUseNTStoreAMX(live, static_cast<size_t>(n), output);
             const int amx_pair_tiles = use_amx ? ((live + 7) >> 3) : 0;

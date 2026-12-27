@@ -100,9 +100,7 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
         inline void ensureAMXTileConfig(AMXCfgKind kind, int m_tile) noexcept
         {
             auto &st = threadAMXState();
-            const uint8_t mr = (st.region_depth > 0)
-                ? uint8_t{16u}
-                : static_cast<uint8_t>(std::clamp(m_tile, 1, 16));
+            const uint8_t mr = static_cast<uint8_t>(std::clamp(m_tile, 1, 16));
             if (st.active_kind == kind && st.active_rows == mr)
                 return;
 
@@ -148,7 +146,8 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
             explicit AMXTileScope(AMXCfgKind kind, int m_tile) noexcept
             {
                 standalone = (threadAMXState().region_depth == 0);
-                ensureAMXTileConfig(kind, m_tile);
+                if (m_tile > 0)
+                    ensureAMXTileConfig(kind, m_tile);
             }
 
             ~AMXTileScope() noexcept
@@ -177,15 +176,28 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
         }
 
         // =====================================================================
-        // 1-z Stack-Resident Panel Layouts (4.5–6.5 KiB active, 0 TLS, 0 aliasing)
+        // Compact Stack-Resident Panel Views (0 Dead Padding Across Any Depth)
         // =====================================================================
 
-        struct alignas(64) SingleZPanelAMX
+        struct SingleZPanelViewAMX
         {
-            alignas(64) int8_t q[kMaxPanelDepthAMX][8][64]; ///< [bi][g][64 signed int8]
-            alignas(64) float scale[kMaxPanelDepthAMX][16]; ///< [bi][16 FP32 scales]
-            alignas(64) float min[kMaxPanelDepthAMX][16];   ///< [bi][16 FP32 mins when HasMin]
+            int8_t (*q)[8][64] = nullptr; ///< [len][8][64 signed int8]
+            float (*scale)[16] = nullptr; ///< [len][16 FP32 scales]
+            float (*min)[16] = nullptr;   ///< [len][16 FP32 mins when HasMin, else nullptr]
         };
+
+        [[nodiscard]] inline SingleZPanelViewAMX makeCompactSingleZPanelView(
+            uint8_t *raw_64b_aligned,
+            int len,
+            bool has_min) noexcept
+        {
+            const size_t n = static_cast<size_t>(std::max(1, len));
+            return SingleZPanelViewAMX{
+                reinterpret_cast<int8_t (*)[8][64]>(raw_64b_aligned),
+                reinterpret_cast<float (*)[16]>(raw_64b_aligned + n * 512u),
+                has_min ? reinterpret_cast<float (*)[16]>(raw_64b_aligned + n * 576u) : nullptr,
+            };
+        }
 
         struct alignas(64) DualZPanelAMX
         {
@@ -312,19 +324,19 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
         }
 
         // =====================================================================
-        // =====================================================================
-        // 1-Pass Sequential All-z Single-Scale Weight Packers (20 KiB L1d-hot!)
+        // Single-Scale Weight Packers: 1-Pass All-z (M<=24) & Quarter-Major (M>24)
         // =====================================================================
 
-        template <PanelCodebookKindAMX Kind>
-        LLAMINAR_AMX_EXACT_NOINLINE void packSingleScaleAllZPanelAMX(
+        template <PanelCodebookKindAMX Kind, bool SingleZ>
+        LLAMINAR_AMX_EXACT_NOINLINE void packSingleScalePanelRangeAMX(
             const CPUNativeQuantisedPackedWeights &packed,
             int chunk,
-            int active_z,
+            int z_begin,
+            int z_end,
             int kb_begin,
             int kb_end,
             int prefetch_blocks,
-            SingleZPanelAMX (&panels)[4]) noexcept
+            SingleZPanelViewAMX *panels) noexcept
         {
 #if defined(__clang__)
 #pragma clang fp contract(off)
@@ -333,6 +345,11 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
             using Ops = multi_scale::SIMD<16>;
             using I = typename Ops::I;
             using L = coded_metadata::Lanes<Ops>;
+
+            const int z_hi = SingleZ ? (z_begin + 1) : z_end;
+            auto dst_panel = [&](int z) noexcept -> SingleZPanelViewAMX & {
+                return SingleZ ? panels[0] : panels[z];
+            };
 
             if constexpr (Kind == PanelCodebookKindAMX::Q4_0 ||
                           Kind == PanelCodebookKindAMX::Q4_1 ||
@@ -364,20 +381,32 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                     if (prefetch_blocks > 0 && bi + prefetch_blocks < len)
                     {
                         const char *pf = reinterpret_cast<const char *>(u + static_cast<size_t>(prefetch_blocks) * block_stride);
-                        for (size_t off = 0; off < block_stride; off += 128u)
-                            _mm_prefetch(pf + off, _MM_HINT_T1);
+                        if constexpr (SingleZ)
+                        {
+                            const size_t zoff = static_cast<size_t>(z_begin) * 64u;
+                            _mm_prefetch(pf + zoff + 0u, _MM_HINT_T0);
+                            _mm_prefetch(pf + zoff + 256u, _MM_HINT_T0);
+                            _mm_prefetch(pf + zoff + 512u, _MM_HINT_T0);
+                            _mm_prefetch(pf + zoff + 768u, _MM_HINT_T0);
+                        }
+                        else
+                        {
+                            for (size_t off = 0; off < block_stride; off += 128u)
+                                _mm_prefetch(pf + off, _MM_HINT_T1);
+                        }
                     }
                     if constexpr (Kind == PanelCodebookKindAMX::Q2_0)
                     {
-                        for (int z = 0; z < active_z; ++z)
+                        for (int z = z_begin; z < z_hi; ++z)
                         {
+                            auto &dp = dst_panel(z);
                             const int col = z * 16;
                             const __m512i raw0 = _mm512_loadu_si512(u + 0u * 256u + static_cast<size_t>(col) * 4u);
                             const __m512i raw1 = _mm512_loadu_si512(u + 1u * 256u + static_cast<size_t>(col) * 4u);
                             for (int sub = 0; sub < 4; ++sub)
                             {
-                                _mm512_store_si512(panels[z].q[bi][sub], _mm512_sub_epi8(unpackQ2_0SubgroupAVX512(raw0, sub), sub_1));
-                                _mm512_store_si512(panels[z].q[bi][sub + 4], _mm512_sub_epi8(unpackQ2_0SubgroupAVX512(raw1, sub), sub_1));
+                                _mm512_store_si512(dp.q[bi][sub], _mm512_sub_epi8(unpackQ2_0SubgroupAVX512(raw0, sub), sub_1));
+                                _mm512_store_si512(dp.q[bi][sub + 4], _mm512_sub_epi8(unpackQ2_0SubgroupAVX512(raw1, sub), sub_1));
                             }
                         }
                     }
@@ -385,8 +414,9 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                     {
                         for (int g = 0; g < 4; ++g)
                         {
-                            for (int z = 0; z < active_z; ++z)
+                            for (int z = z_begin; z < z_hi; ++z)
                             {
+                                auto &dp = dst_panel(z);
                                 const int col = z * 16;
                                 auto [l, h] = q5::decode16(u, col, g);
                                 __m512i lo = std::bit_cast<__m512i>(l);
@@ -396,8 +426,8 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                                     lo = _mm512_sub_epi8(lo, sub_16);
                                     hi = _mm512_sub_epi8(hi, sub_16);
                                 }
-                                _mm512_store_si512(panels[z].q[bi][g], lo);
-                                _mm512_store_si512(panels[z].q[bi][g + 4], hi);
+                                _mm512_store_si512(dp.q[bi][g], lo);
+                                _mm512_store_si512(dp.q[bi][g + 4], hi);
                             }
                         }
                     }
@@ -406,8 +436,9 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                         for (int g = 0; g < 4; ++g)
                         {
                             const uint8_t *const ug = u + static_cast<size_t>(g) * 256u;
-                            for (int z = 0; z < active_z; ++z)
+                            for (int z = z_begin; z < z_hi; ++z)
                             {
+                                auto &dp = dst_panel(z);
                                 const __m512i raw = _mm512_loadu_si512(ug + static_cast<size_t>(z) * 64u);
                                 __m512i lo = _mm512_and_si512(raw, mask_0F);
                                 __m512i hi = _mm512_and_si512(_mm512_srli_epi16(raw, 4), mask_0F);
@@ -426,20 +457,21 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                                     lo = _mm512_shuffle_epi8(mxfp4_lut, lo);
                                     hi = _mm512_shuffle_epi8(mxfp4_lut, hi);
                                 }
-                                _mm512_store_si512(panels[z].q[bi][g], lo);
-                                _mm512_store_si512(panels[z].q[bi][g + 4], hi);
+                                _mm512_store_si512(dp.q[bi][g], lo);
+                                _mm512_store_si512(dp.q[bi][g + 4], hi);
                             }
                         }
                     }
                     if constexpr (Kind == PanelCodebookKindAMX::MXFP4)
                     {
-                        for (int z = 0; z < active_z; ++z)
+                        for (int z = z_begin; z < z_hi; ++z)
                         {
+                            auto &dp = dst_panel(z);
                             const int col = z * 16;
                             const __m128i e = _mm_loadu_si128(reinterpret_cast<const __m128i *>(u + data_off + col));
                             const __m128i biased = _mm_subs_epu8(e, _mm_set1_epi8(1));
                             const __m512 sc = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu8_epi32(biased), 23));
-                            _mm512_store_ps(panels[z].scale[bi], sc);
+                            _mm512_store_ps(dp.scale[bi], sc);
                         }
                     }
                     else
@@ -448,17 +480,18 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                         const uint16_t *const mp = (Kind == PanelCodebookKindAMX::Q4_1 || Kind == PanelCodebookKindAMX::Q5_1)
                             ? packed.chunkMins(chunk, kb)
                             : nullptr;
-                        for (int z = 0; z < active_z; ++z)
+                        for (int z = z_begin; z < z_hi; ++z)
                         {
+                            auto &dp = dst_panel(z);
                             const int col = z * 16;
                             const __m512 sc = _mm512_cvtph_ps(_mm256_loadu_si256(
                                 reinterpret_cast<const __m256i *>(sp + col)));
-                            _mm512_store_ps(panels[z].scale[bi], sc);
+                            _mm512_store_ps(dp.scale[bi], sc);
                             if constexpr (Kind == PanelCodebookKindAMX::Q4_1 || Kind == PanelCodebookKindAMX::Q5_1)
                             {
                                 const __m512 mn = _mm512_cvtph_ps(_mm256_loadu_si256(
                                     reinterpret_cast<const __m256i *>(mp + col)));
-                                _mm512_store_ps(panels[z].min[bi], mn);
+                                _mm512_store_ps(dp.min[bi], mn);
                             }
                         }
                     }
@@ -502,13 +535,14 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                     I header_z[4]{};
                     typename Ops::F d_vec_z[4]{};
                     typename Ops::F min_vec_z[4]{};
-                    for (int z = 0; z < active_z; ++z)
+                    for (int z = z_begin; z < z_hi; ++z)
                     {
                         const int col = z * 16;
-                        header_z[z] = L::template superblockWords<meta_cb>(hdr, col);
-                        d_vec_z[z] = L::half(header_z[z]);
+                        const int slot = SingleZ ? 0 : z;
+                        header_z[slot] = L::template superblockWords<meta_cb>(hdr, col);
+                        d_vec_z[slot] = L::half(header_z[slot]);
                         if constexpr (is_affine)
-                            min_vec_z[z] = L::half(header_z[z] >> 16);
+                            min_vec_z[slot] = L::half(header_z[slot] >> 16);
                     }
 
                     for (int bi = 0; bi < sb_len; ++bi, u += geom.block_stride)
@@ -517,20 +551,30 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                         if (prefetch_blocks > 0 && bi + prefetch_blocks < sb_len)
                         {
                             const char *pf = reinterpret_cast<const char *>(u + static_cast<size_t>(prefetch_blocks) * geom.block_stride);
-                            for (size_t off = 0; off < geom.block_stride; off += 128u)
-                                _mm_prefetch(pf + off, _MM_HINT_T1);
+                            if constexpr (SingleZ)
+                            {
+                                const size_t zoff = static_cast<size_t>(z_begin) * 64u;
+                                _mm_prefetch(pf + zoff + 0u, _MM_HINT_T0);
+                                _mm_prefetch(pf + zoff + 256u, _MM_HINT_T0);
+                                _mm_prefetch(pf + zoff + 512u, _MM_HINT_T0);
+                                _mm_prefetch(pf + zoff + 768u, _MM_HINT_T0);
+                            }
+                            else
+                            {
+                                for (size_t off = 0; off < geom.block_stride; off += 128u)
+                                    _mm_prefetch(pf + off, _MM_HINT_T1);
+                            }
                         }
                         if constexpr (Kind == PanelCodebookKindAMX::Q4_K ||
                                       Kind == PanelCodebookKindAMX::Q5_K ||
                                       Kind == PanelCodebookKindAMX::IQ4_XS)
                         {
-                            // Linear sequential pass across g=0..3, z=0..active_z-1: reads every cache line
-                            // of the block in contiguous increasing order (100% DRAM hardware prefetcher hit!).
                             for (int g = 0; g < 4; ++g)
                             {
                                 const uint8_t *const ug = u + static_cast<size_t>(g) * 256u;
-                                for (int z = 0; z < active_z; ++z)
+                                for (int z = z_begin; z < z_hi; ++z)
                                 {
+                                    auto &dp = dst_panel(z);
                                     const I raw = multi_scale::load<I>(ug + static_cast<size_t>(z) * 64u);
                                     I low = raw & 0x0f0f0f0f;
                                     I high = (raw >> 4) & 0x0f0f0f0f;
@@ -547,28 +591,30 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                                         low |= std::bit_cast<I>(_mm512_maskz_set1_epi8(b_lo, 16));
                                         high |= std::bit_cast<I>(_mm512_maskz_set1_epi8(b_hi, 16));
                                     }
-                                    std::memcpy(panels[z].q[dst_bi][g], &low, 64);
-                                    std::memcpy(panels[z].q[dst_bi][g + 4], &high, 64);
+                                    std::memcpy(dp.q[dst_bi][g], &low, 64);
+                                    std::memcpy(dp.q[dst_bi][g + 4], &high, 64);
                                 }
                             }
                         }
                         else if constexpr (Kind == PanelCodebookKindAMX::IQ3_S)
                         {
-                            for (int z = 0; z < active_z; ++z)
+                            for (int z = z_begin; z < z_hi; ++z)
                             {
+                                auto &dp = dst_panel(z);
                                 const int col = z * 16;
 #pragma GCC unroll 1
                                 for (int g = 0; g < 8; ++g)
                                 {
                                     const I wv = multi_scale::decodeIQ3SGroup<16, Ops>(u, col, g) ^ static_cast<int>(0x80808080u);
-                                    std::memcpy(panels[z].q[dst_bi][g], &wv, 64);
+                                    std::memcpy(dp.q[dst_bi][g], &wv, 64);
                                 }
                             }
                         }
                         else if constexpr (Kind == PanelCodebookKindAMX::IQ3_XXS)
                         {
-                            for (int z = 0; z < active_z; ++z)
+                            for (int z = z_begin; z < z_hi; ++z)
                             {
+                                auto &dp = dst_panel(z);
                                 const int col = z * 16;
                                 const I w0 = multi_scale::payloadWord<12, Ops>(u, 0, col);
                                 const I w1 = multi_scale::payloadWord<12, Ops>(u, 1, col);
@@ -583,8 +629,8 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                                     Ops::gridPair(llaminar2::iq3xxs_grid64, idx_o, hi, unused);
                                     lo = Ops::template signGrid<0>(lo, signs);
                                     hi = Ops::template signGrid<1>(hi, signs);
-                                    std::memcpy(panels[z].q[dst_bi][2 * Q], &lo, 64);
-                                    std::memcpy(panels[z].q[dst_bi][2 * Q + 1], &hi, 64);
+                                    std::memcpy(dp.q[dst_bi][2 * Q], &lo, 64);
+                                    std::memcpy(dp.q[dst_bi][2 * Q + 1], &hi, 64);
                                 };
                                 decode_q.template operator()<0>();
                                 decode_q.template operator()<1>();
@@ -595,8 +641,9 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                         else // IQ2_XXS (15) or IQ1_S (16)
                         {
                             const uint64_t *const table = (CB == 16) ? llaminar2::iq1s_grid : llaminar2::iq2xxs_grid;
-                            for (int z = 0; z < active_z; ++z)
+                            for (int z = z_begin; z < z_hi; ++z)
                             {
+                                auto &dp = dst_panel(z);
                                 const int col = z * 16;
                                 const I w0 = multi_scale::payloadWord<CB, Ops>(u, 0, col);
                                 const I w1 = multi_scale::payloadWord<CB, Ops>(u, 1, col);
@@ -612,8 +659,8 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                                         lo = Ops::template signGrid<0>(lo, signs);
                                         hi = Ops::template signGrid<1>(hi, signs);
                                     }
-                                    std::memcpy(panels[z].q[dst_bi][2 * Q], &lo, 64);
-                                    std::memcpy(panels[z].q[dst_bi][2 * Q + 1], &hi, 64);
+                                    std::memcpy(dp.q[dst_bi][2 * Q], &lo, 64);
+                                    std::memcpy(dp.q[dst_bi][2 * Q + 1], &hi, 64);
                                 };
                                 decode_q.template operator()<0>();
                                 decode_q.template operator()<1>();
@@ -622,35 +669,37 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                             }
                         }
 
-                        for (int z = 0; z < active_z; ++z)
+                        for (int z = z_begin; z < z_hi; ++z)
                         {
+                            auto &dp = dst_panel(z);
                             const int col = z * 16;
+                            const int slot = SingleZ ? 0 : z;
                             if constexpr (Kind == PanelCodebookKindAMX::Q4_K || Kind == PanelCodebookKindAMX::Q5_K)
                             {
                                 const auto factors = coded_metadata::reconstruct<5, Ops>(
-                                    L::template code<CB>(u + data_off, col), {d_vec_z[z], min_vec_z[z]});
-                                std::memcpy(panels[z].scale[dst_bi], &factors.primary, 64);
-                                std::memcpy(panels[z].min[dst_bi], &factors.secondary, 64);
+                                    L::template code<CB>(u + data_off, col), {d_vec_z[slot], min_vec_z[slot]});
+                                std::memcpy(dp.scale[dst_bi], &factors.primary, 64);
+                                std::memcpy(dp.min[dst_bi], &factors.secondary, 64);
                             }
                             else if constexpr (Kind == PanelCodebookKindAMX::IQ4_XS)
                             {
                                 const auto sc = coded_metadata::sourceScaleFactors<meta_cb, Ops>(
-                                    L::template code<meta_cb>(u + data_off, col), d_vec_z[z]).primary;
-                                std::memcpy(panels[z].scale[dst_bi], &sc, 64);
+                                    L::template code<meta_cb>(u + data_off, col), d_vec_z[slot]).primary;
+                                std::memcpy(dp.scale[dst_bi], &sc, 64);
                             }
                             else if constexpr (Kind == PanelCodebookKindAMX::IQ3_S)
                             {
                                 const auto code = multi_scale::compactCode<11, Ops>(u, static_cast<int>(data_off), col);
-                                const auto sc = multi_scale::iq3sSourceScale<Ops>(code, header_z[z]);
-                                std::memcpy(panels[z].scale[dst_bi], &sc, 64);
+                                const auto sc = multi_scale::iq3sSourceScale<Ops>(code, header_z[slot]);
+                                std::memcpy(dp.scale[dst_bi], &sc, 64);
                             }
                             else
                             {
                                 const auto code = multi_scale::compactCode<CB, Ops>(u, static_cast<int>(data_off), col);
-                                const auto factors = coded_metadata::reconstruct<static_cast<uint8_t>(CB), Ops>(code, header_z[z]);
-                                std::memcpy(panels[z].scale[dst_bi], &factors.primary, 64);
+                                const auto factors = coded_metadata::reconstruct<static_cast<uint8_t>(CB), Ops>(code, header_z[slot]);
+                                std::memcpy(dp.scale[dst_bi], &factors.primary, 64);
                                 if constexpr (Kind == PanelCodebookKindAMX::IQ1_S)
-                                    std::memcpy(panels[z].min[dst_bi], &factors.secondary, 64);
+                                    std::memcpy(dp.min[dst_bi], &factors.secondary, 64);
                             }
                         }
                     }
@@ -661,7 +710,7 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
         }
 
         // =====================================================================
-        // Zero-Spill Single-Scale Epilogue & Consumer (FixedM=16 ZMM-Pinned!)
+        // Zero-Spill Single-Scale Epilogue & Ping-Pong / VNNI-Tail Consumers
         // =====================================================================
 
         template <CPUProjectionNumericalPolicy Policy, bool HasMin, bool ExactMultiScaleFP>
@@ -682,16 +731,14 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
             const __m512 va = _mm512_set1_ps(sa);
             if constexpr (ExactMultiScaleFP)
             {
-                __m512 cv = persistRoundedAVX512(
-                    _mm512_mul_ps(persistRoundedAVX512(_mm512_mul_ps(va, sc)), dot_f));
+                __m512 cv = _mm512_mul_ps(_mm512_mul_ps(va, sc), dot_f);
                 if constexpr (HasMin)
                 {
-                    const __m512 kv = persistRoundedAVX512(
-                        _mm512_mul_ps(persistRoundedAVX512(_mm512_mul_ps(va, mn)), _mm512_set1_ps(sum_f)));
+                    const __m512 kv = _mm512_mul_ps(_mm512_mul_ps(va, mn), _mm512_set1_ps(sum_f));
                     if constexpr (Policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
-                        cv = persistRoundedAVX512(addOrderedAVX512(cv, kv));
+                        cv = addOrderedAVX512(cv, kv);
                     else
-                        cv = persistRoundedAVX512(_mm512_add_ps(cv, kv));
+                        cv = _mm512_add_ps(cv, kv);
                 }
                 if constexpr (Policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
                     return addOrderedAVX512(acc, cv);
@@ -700,13 +747,15 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
             }
             else if constexpr (Policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
             {
-                const __m512 scaled_w = persistRoundedAVX512(_mm512_mul_ps(va, sc));
-                const __m512 dot_c = persistRoundedAVX512(_mm512_mul_ps(scaled_w, dot_f));
+                // Compiled under fp-contract=off / no-associative-math with ordered vaddps:
+                // preserves 0-ULP GPUAlignedExpert rounding without empty-asm scheduling fences.
+                const __m512 scaled_w = _mm512_mul_ps(va, sc);
+                const __m512 dot_c = _mm512_mul_ps(scaled_w, dot_f);
                 if constexpr (HasMin)
                 {
-                    const __m512 scaled_m = persistRoundedAVX512(_mm512_mul_ps(va, mn));
-                    const __m512 corr = persistRoundedAVX512(_mm512_mul_ps(scaled_m, _mm512_set1_ps(sum_f)));
-                    const __m512 blk = persistRoundedAVX512(addOrderedAVX512(dot_c, corr));
+                    const __m512 scaled_m = _mm512_mul_ps(va, mn);
+                    const __m512 corr = _mm512_mul_ps(scaled_m, _mm512_set1_ps(sum_f));
+                    const __m512 blk = addOrderedAVX512(dot_c, corr);
                     return addOrderedAVX512(acc, blk);
                 }
                 return addOrderedAVX512(acc, dot_c);
@@ -736,16 +785,116 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                 acc, _mm512_load_si512(c_row), sc, mn, sa, sum_f, sum_sa);
         }
 
+        /** @brief Fast exact sum of 32 signed int8 activation elements for signed VNNI tails. */
+        inline int32_t sum32SignedInt8AVX2(const int8_t *qs) noexcept
+        {
+            const __m256i sign8 = _mm256_set1_epi8(static_cast<char>(-128));
+            const __m256i zero = _mm256_setzero_si256();
+            const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(qs));
+            const __m256i sad = _mm256_sad_epu8(_mm256_xor_si256(v, sign8), zero);
+            const __m128i lo = _mm256_castsi256_si128(sad);
+            const __m128i hi = _mm256_extracti128_si256(sad, 1);
+            const __m128i s128 = _mm_add_epi64(lo, hi);
+            const int64_t total = _mm_cvtsi128_si64(s128) + _mm_extract_epi64(s128, 1);
+            return static_cast<int32_t>(total) - 4096;
+        }
+
         /**
-         * @brief Zero-spill 1-`z` Single-Scale AMX tile consumer (`FixedM` in {4, 8, 16}).
+         * @brief L1d-hot AVX-512 VNNI remainder tail (`FixedM` in {1..5}) consuming the already-unpacked
+         *        `SingleZPanelViewAMX` with zero `ldtilecfg` reconfiguration and 0-ULP parity.
+         */
+        template <CPUProjectionNumericalPolicy Policy, bool HasMin, bool ExactMultiScaleFP, bool WeightsNonNegative, int FixedM>
+        LLAMINAR_AMX_EXACT_NOINLINE void consumeSingleScaleZTileVNNITailAMX(
+            const SingleZPanelViewAMX &panel,
+            const int8_t *a_q8_tile,  ///< [panel_len][16][32]
+            const float *sa_tile,     ///< [panel_len][16]
+            const float *sum_f_tile,  ///< [panel_len][16]
+            const float *sum_sa_tile, ///< [panel_len][16]
+            int panel_len,
+            int col_offset,
+            float (*dst_buf)[kPanelChunkColsAMX],
+            PanelAccumModeAMX mode) noexcept
+        {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#pragma clang fp reassociate(off)
+#endif
+            const bool load_init = (mode == PanelAccumModeAMX::Accumulate);
+            const __m512i sign8 = _mm512_set1_epi8(static_cast<char>(-128));
+
+            __m512 fp[FixedM];
+#pragma GCC unroll 5
+            for (int r = 0; r < FixedM; ++r)
+                fp[r] = load_init ? _mm512_loadu_ps(dst_buf[r] + col_offset) : _mm512_setzero_ps();
+
+            for (int bi = 0; bi < panel_len; ++bi)
+            {
+                __m512i dot[FixedM];
+#pragma GCC unroll 5
+                for (int r = 0; r < FixedM; ++r)
+                    dot[r] = _mm512_setzero_si512();
+
+                const int8_t *const a_blk_i8 = a_q8_tile + static_cast<size_t>(bi) * 512u;
+                const int32_t *const a_blk = reinterpret_cast<const int32_t *>(a_blk_i8);
+#pragma GCC unroll 8
+                for (int g = 0; g < 8; ++g)
+                {
+                    __m512i w = _mm512_load_si512(panel.q[bi][g]);
+                    if constexpr (!WeightsNonNegative)
+                        w = _mm512_xor_si512(w, sign8);
+#pragma GCC unroll 5
+                    for (int r = 0; r < FixedM; ++r)
+                        dot[r] = _mm512_dpbusd_epi32(dot[r], w, _mm512_set1_epi32(a_blk[r * 8 + g]));
+                }
+
+                const __m512 sc = _mm512_load_ps(panel.scale[bi]);
+                const __m512 mn = HasMin ? _mm512_load_ps(panel.min[bi]) : _mm512_setzero_ps();
+                const float *const sa = sa_tile + static_cast<size_t>(bi) * 16u;
+                const float *const sf = HasMin ? (sum_f_tile + static_cast<size_t>(bi) * 16u) : nullptr;
+                const float *const ssa = HasMin ? (sum_sa_tile + static_cast<size_t>(bi) * 16u) : nullptr;
+#pragma GCC unroll 5
+                for (int r = 0; r < FixedM; ++r)
+                {
+                    if constexpr (!WeightsNonNegative)
+                    {
+                        const int32_t sum_a = HasMin ? static_cast<int32_t>(sf[r]) : sum32SignedInt8AVX2(a_blk_i8 + static_cast<size_t>(r) * 32u);
+                        dot[r] = _mm512_sub_epi32(dot[r], _mm512_set1_epi32(sum_a * 128));
+                    }
+                    fp[r] = accumSingleScaleDotAMX<Policy, HasMin, ExactMultiScaleFP>(
+                        fp[r], dot[r], sc, mn, sa[r], HasMin ? sf[r] : 0.0f, HasMin ? ssa[r] : 0.0f);
+                }
+            }
+
+            if (mode == PanelAccumModeAMX::FoldOrdered)
+            {
+#pragma GCC unroll 5
+                for (int r = 0; r < FixedM; ++r)
+                {
+                    const __m512 prev = _mm512_loadu_ps(dst_buf[r] + col_offset);
+                    if constexpr (Policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
+                        _mm512_storeu_ps(dst_buf[r] + col_offset, addOrderedAVX512(prev, fp[r]));
+                    else
+                        _mm512_storeu_ps(dst_buf[r] + col_offset, _mm512_add_ps(prev, fp[r]));
+                }
+            }
+            else
+            {
+#pragma GCC unroll 5
+                for (int r = 0; r < FixedM; ++r)
+                    _mm512_storeu_ps(dst_buf[r] + col_offset, fp[r]);
+            }
+        }
+
+        /**
+         * @brief Zero-spill ping-pong 1-`z` Single-Scale AMX tile consumer (`FixedM` in {4, 8, 12, 16}).
          *
-         * Keeps ALL `FixedM` accumulators `fp[0..FixedM-1]` strictly register-resident in ZMM
-         * registers across the entire `panel_len` K-slice (ZERO stack spills across every row
-         * count `1..16`!), storing strictly rows `[0, m_tile_runtime)` in the epilogue.
+         * Configures exact fractional `cfg.rows = m_tile_runtime`, keeps ALL `FixedM` accumulators
+         * strictly register-resident in ZMM registers, and overlaps TMUL `tdpbssd(next)` with
+         * AVX-512 FP32 drain of `c_buf[cur]`.
          */
         template <CPUProjectionNumericalPolicy Policy, bool HasMin, bool ExactMultiScaleFP, int FixedM>
         LLAMINAR_AMX_EXACT_NOINLINE void consumeSingleScaleZTileAMX(
-            const SingleZPanelAMX &panel,
+            const SingleZPanelViewAMX &panel,
             const int8_t *a_q8_tile,  ///< [panel_len][16][32]
             const float *sa_tile,     ///< [panel_len][16]
             const float *sum_f_tile,  ///< [panel_len][16]
@@ -760,7 +909,16 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
 #pragma clang fp contract(off)
 #pragma clang fp reassociate(off)
 #endif
-            alignas(64) int32_t c_buf[2][16][16]; // 2 KiB L1d-hot!
+            alignas(64) int32_t c_buf[2][16][16]; // 2 KiB L1d-hot
+            if (m_tile_runtime < FixedM)
+            {
+                const __m512i z = _mm512_setzero_si512();
+                for (int r = m_tile_runtime; r < FixedM; ++r)
+                {
+                    _mm512_store_si512(c_buf[0][r], z);
+                    _mm512_store_si512(c_buf[1][r], z);
+                }
+            }
             const bool load_init = (mode == PanelAccumModeAMX::Accumulate);
 
             __m512 fp[FixedM];
@@ -768,62 +926,59 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
             for (int r = 0; r < FixedM; ++r)
                 fp[r] = (load_init && r < m_tile_runtime) ? _mm512_loadu_ps(dst_buf[r] + col_offset) : _mm512_setzero_ps();
 
-            int bi = 0;
-            for (; bi + 2 <= panel_len; bi += 2)
-            {
+            auto launch0 = [&](int k) __attribute__((always_inline)) {
                 _tile_zero(0);
-                _tile_loadd(4, a_q8_tile + static_cast<size_t>(bi + 0) * 512u, 32);
-                _tile_loadd(5, panel.q[bi + 0][0], 64);
+                _tile_loadd(4, a_q8_tile + static_cast<size_t>(k) * 512u, 32);
+                _tile_loadd(5, panel.q[k][0], 64);
                 _tile_dpbssd(0, 4, 5);
+            };
+            auto launch1 = [&](int k) __attribute__((always_inline)) {
                 _tile_zero(1);
-                _tile_loadd(6, a_q8_tile + static_cast<size_t>(bi + 1) * 512u, 32);
-                _tile_loadd(7, panel.q[bi + 1][0], 64);
+                _tile_loadd(6, a_q8_tile + static_cast<size_t>(k) * 512u, 32);
+                _tile_loadd(7, panel.q[k][0], 64);
                 _tile_dpbssd(1, 6, 7);
-                _tile_stored(0, c_buf[0][0], 64);
-                _tile_stored(1, c_buf[1][0], 64);
-
-                const __m512 sc0 = _mm512_load_ps(panel.scale[bi + 0]);
-                const __m512 mn0 = HasMin ? _mm512_load_ps(panel.min[bi + 0]) : _mm512_setzero_ps();
-                const float *sa0 = sa_tile + static_cast<size_t>(bi + 0) * 16u;
-                const float *sf0 = HasMin ? (sum_f_tile + static_cast<size_t>(bi + 0) * 16u) : nullptr;
-                const float *ssa0 = HasMin ? (sum_sa_tile + static_cast<size_t>(bi + 0) * 16u) : nullptr;
+            };
+            auto drain = [&](int slot, int k) __attribute__((always_inline)) {
+                const __m512 sc = _mm512_load_ps(panel.scale[k]);
+                const __m512 mn = HasMin ? _mm512_load_ps(panel.min[k]) : _mm512_setzero_ps();
+                const float *const sa = sa_tile + static_cast<size_t>(k) * 16u;
+                const float *const sf = HasMin ? (sum_f_tile + static_cast<size_t>(k) * 16u) : nullptr;
+                const float *const ssa = HasMin ? (sum_sa_tile + static_cast<size_t>(k) * 16u) : nullptr;
 #pragma GCC unroll 16
                 for (int r = 0; r < FixedM; ++r)
                 {
                     fp[r] = accumSingleScaleRowAMX<Policy, HasMin, ExactMultiScaleFP>(
-                        fp[r], c_buf[0][r], sc0, mn0, sa0[r], HasMin ? sf0[r] : 0.0f, HasMin ? ssa0[r] : 0.0f);
+                        fp[r], c_buf[slot][r], sc, mn, sa[r], HasMin ? sf[r] : 0.0f, HasMin ? ssa[r] : 0.0f);
                 }
+            };
 
-                const __m512 sc1 = _mm512_load_ps(panel.scale[bi + 1]);
-                const __m512 mn1 = HasMin ? _mm512_load_ps(panel.min[bi + 1]) : _mm512_setzero_ps();
-                const float *sa1 = sa_tile + static_cast<size_t>(bi + 1) * 16u;
-                const float *sf1 = HasMin ? (sum_f_tile + static_cast<size_t>(bi + 1) * 16u) : nullptr;
-                const float *ssa1 = HasMin ? (sum_sa_tile + static_cast<size_t>(bi + 1) * 16u) : nullptr;
-#pragma GCC unroll 16
-                for (int r = 0; r < FixedM; ++r)
-                {
-                    fp[r] = accumSingleScaleRowAMX<Policy, HasMin, ExactMultiScaleFP>(
-                        fp[r], c_buf[1][r], sc1, mn1, sa1[r], HasMin ? sf1[r] : 0.0f, HasMin ? ssa1[r] : 0.0f);
-                }
-            }
-            for (; bi < panel_len; ++bi)
+            if (panel_len > 0)
             {
-                _tile_zero(0);
-                _tile_loadd(4, a_q8_tile + static_cast<size_t>(bi) * 512u, 32);
-                _tile_loadd(5, panel.q[bi][0], 64);
-                _tile_dpbssd(0, 4, 5);
-                _tile_stored(0, c_buf[0][0], 64);
-
-                const __m512 sc0 = _mm512_load_ps(panel.scale[bi]);
-                const __m512 mn0 = HasMin ? _mm512_load_ps(panel.min[bi]) : _mm512_setzero_ps();
-                const float *sa0 = sa_tile + static_cast<size_t>(bi) * 16u;
-                const float *sf0 = HasMin ? (sum_f_tile + static_cast<size_t>(bi) * 16u) : nullptr;
-                const float *ssa0 = HasMin ? (sum_sa_tile + static_cast<size_t>(bi) * 16u) : nullptr;
-#pragma GCC unroll 16
-                for (int r = 0; r < FixedM; ++r)
+                launch0(0);
+                int bi = 0;
+                for (; bi + 2 < panel_len; bi += 2)
                 {
-                    fp[r] = accumSingleScaleRowAMX<Policy, HasMin, ExactMultiScaleFP>(
-                        fp[r], c_buf[0][r], sc0, mn0, sa0[r], HasMin ? sf0[r] : 0.0f, HasMin ? ssa0[r] : 0.0f);
+                    launch1(bi + 1);
+                    _tile_stored(0, c_buf[0][0], 64);
+                    drain(0, bi + 0);
+
+                    launch0(bi + 2);
+                    _tile_stored(1, c_buf[1][0], 64);
+                    drain(1, bi + 1);
+                }
+                if (bi + 1 < panel_len)
+                {
+                    launch1(bi + 1);
+                    _tile_stored(0, c_buf[0][0], 64);
+                    drain(0, bi + 0);
+
+                    _tile_stored(1, c_buf[1][0], 64);
+                    drain(1, bi + 1);
+                }
+                else
+                {
+                    _tile_stored(0, c_buf[0][0], 64);
+                    drain(0, bi + 0);
                 }
             }
 
@@ -853,8 +1008,101 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
             }
         }
 
+        template <CPUProjectionNumericalPolicy Policy, bool HasMin, bool ExactMultiScaleFP, bool WeightsNonNegative>
+        inline void dispatchSingleScaleZTileAMX(
+            const SingleZPanelViewAMX &z_panel,
+            const int8_t *a_ptr,
+            const float *sa_ptr,
+            const float *sf_ptr,
+            const float *ssa_ptr,
+            int len,
+            int m_tile,
+            int col_off,
+            float (*dst)[kPanelChunkColsAMX],
+            PanelAccumModeAMX mode) noexcept
+        {
+            switch (m_tile)
+            {
+            case 1:
+                consumeSingleScaleZTileVNNITailAMX<Policy, HasMin, ExactMultiScaleFP, WeightsNonNegative, 1>(
+                    z_panel, a_ptr, sa_ptr, sf_ptr, ssa_ptr, len, col_off, dst, mode);
+                return;
+            case 2:
+                consumeSingleScaleZTileVNNITailAMX<Policy, HasMin, ExactMultiScaleFP, WeightsNonNegative, 2>(
+                    z_panel, a_ptr, sa_ptr, sf_ptr, ssa_ptr, len, col_off, dst, mode);
+                return;
+            case 3:
+                consumeSingleScaleZTileVNNITailAMX<Policy, HasMin, ExactMultiScaleFP, WeightsNonNegative, 3>(
+                    z_panel, a_ptr, sa_ptr, sf_ptr, ssa_ptr, len, col_off, dst, mode);
+                return;
+            case 4:
+                consumeSingleScaleZTileVNNITailAMX<Policy, HasMin, ExactMultiScaleFP, WeightsNonNegative, 4>(
+                    z_panel, a_ptr, sa_ptr, sf_ptr, ssa_ptr, len, col_off, dst, mode);
+                return;
+            case 5:
+                consumeSingleScaleZTileVNNITailAMX<Policy, HasMin, ExactMultiScaleFP, WeightsNonNegative, 5>(
+                    z_panel, a_ptr, sa_ptr, sf_ptr, ssa_ptr, len, col_off, dst, mode);
+                return;
+            default:
+                break;
+            }
+            if (m_tile <= 8)
+                consumeSingleScaleZTileAMX<Policy, HasMin, ExactMultiScaleFP, 8>(
+                    z_panel, a_ptr, sa_ptr, sf_ptr, ssa_ptr, len, m_tile, col_off, dst, mode);
+            else if (m_tile <= 12)
+                consumeSingleScaleZTileAMX<Policy, HasMin, ExactMultiScaleFP, 12>(
+                    z_panel, a_ptr, sa_ptr, sf_ptr, ssa_ptr, len, m_tile, col_off, dst, mode);
+            else
+                consumeSingleScaleZTileAMX<Policy, HasMin, ExactMultiScaleFP, 16>(
+                    z_panel, a_ptr, sa_ptr, sf_ptr, ssa_ptr, len, m_tile, col_off, dst, mode);
+        }
+
+        /**
+         * @brief Pack 1-`z` of interleaved Q8_0 weights into a compact contiguous `stride = 64`
+         *        `SingleZPanelViewAMX` with pre-converted FP32 scales.
+         *
+         * Eliminates `stride = 256` L1d set-aliasing and per-tile `_mm512_cvtph_ps` conversions
+         * across multi-tile bands for both short-K (`K = 256`) and large-K (`K >= 512`) Q8_Direct.
+         */
+        LLAMINAR_AMX_EXACT_NOINLINE void packQ8DirectZPanelAMX(
+            const uint8_t *base_kb_start,
+            size_t block_stride,
+            size_t data_off,
+            int z,
+            int len,
+            int prefetch_blocks,
+            SingleZPanelViewAMX &panel) noexcept
+        {
+            const int col = z * 16;
+            const size_t z_byte_off = static_cast<size_t>(z) * 64u;
+            for (int bi = 0; bi < len; ++bi)
+            {
+                const uint8_t *const u = base_kb_start + static_cast<size_t>(bi) * block_stride;
+                if (prefetch_blocks > 0 && bi + prefetch_blocks < len)
+                {
+                    const char *pf = reinterpret_cast<const char *>(
+                        u + static_cast<size_t>(prefetch_blocks) * block_stride + z_byte_off);
+                    _mm_prefetch(pf + 0, _MM_HINT_T0);
+                    _mm_prefetch(pf + 512, _MM_HINT_T0);
+                    _mm_prefetch(pf + 1024, _MM_HINT_T0);
+                    _mm_prefetch(pf + 1536, _MM_HINT_T0);
+                }
+                const uint8_t *const qsrc = u + z_byte_off;
+#pragma GCC unroll 8
+                for (int g = 0; g < 8; ++g)
+                {
+                    _mm512_store_si512(
+                        panel.q[bi][g],
+                        _mm512_loadu_si512(qsrc + static_cast<size_t>(g) * 256u));
+                }
+                const __m512 sc = _mm512_cvtph_ps(_mm256_loadu_si256(
+                    reinterpret_cast<const __m256i *>(reinterpret_cast<const uint16_t *>(u + data_off) + col)));
+                _mm512_store_ps(panel.scale[bi], sc);
+            }
+        }
+
         // =====================================================================
-        // Zero-Copy, Zero-Spill L1d-Pinned 1-z Q8_Direct AMX Consumer!
+        // Ping-Pong Direct & Compact Quarter-Major Q8_Direct Consumers
         // =====================================================================
 
         template <CPUProjectionNumericalPolicy Policy, int FixedM>
@@ -875,7 +1123,16 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
 #pragma clang fp contract(off)
 #pragma clang fp reassociate(off)
 #endif
-            alignas(64) int32_t c_buf[2][16][16]; // 2 KiB L1d-hot!
+            alignas(64) int32_t c_buf[2][16][16]; // 2 KiB L1d-hot
+            if (m_tile_runtime < FixedM)
+            {
+                const __m512i z0 = _mm512_setzero_si512();
+                for (int r = m_tile_runtime; r < FixedM; ++r)
+                {
+                    _mm512_store_si512(c_buf[0][r], z0);
+                    _mm512_store_si512(c_buf[1][r], z0);
+                }
+            }
             const bool load_init = (mode == PanelAccumModeAMX::Accumulate);
             const int col = z * 16;
             const size_t z_byte_off = static_cast<size_t>(z) * 64u;
@@ -885,62 +1142,75 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
             for (int r = 0; r < FixedM; ++r)
                 fp[r] = (load_init && r < m_tile_runtime) ? _mm512_loadu_ps(dst_buf[r] + col) : _mm512_setzero_ps();
 
-            int bi = 0;
-            for (; bi + 2 <= slice_len; bi += 2)
-            {
-                const uint8_t *const u0 = base_kb_start + static_cast<size_t>(bi + 0) * block_stride;
-                const uint8_t *const u1 = base_kb_start + static_cast<size_t>(bi + 1) * block_stride;
-                if (prefetch_blocks > 0 && bi + prefetch_blocks < slice_len)
+            auto prefetch_k = [&](int k) __attribute__((always_inline)) {
+                if (prefetch_blocks > 0 && k + prefetch_blocks < slice_len)
                 {
                     const char *pf = reinterpret_cast<const char *>(
-                        base_kb_start + static_cast<size_t>(bi + prefetch_blocks) * block_stride + z_byte_off);
+                        base_kb_start + static_cast<size_t>(k + prefetch_blocks) * block_stride + z_byte_off);
                     _mm_prefetch(pf + 0, _MM_HINT_T0);
                     _mm_prefetch(pf + 512, _MM_HINT_T0);
                     _mm_prefetch(pf + 1024, _MM_HINT_T0);
                     _mm_prefetch(pf + 1536, _MM_HINT_T0);
                 }
+            };
+            auto launch0 = [&](int k) __attribute__((always_inline)) {
+                const uint8_t *const u = base_kb_start + static_cast<size_t>(k) * block_stride;
                 _tile_zero(0);
-                _tile_loadd(4, a_q8_tile + static_cast<size_t>(bi + 0) * 512u, 32);
-                _tile_loadd(5, u0 + z_byte_off, 256);
+                _tile_loadd(4, a_q8_tile + static_cast<size_t>(k) * 512u, 32);
+                _tile_loadd(5, u + z_byte_off, 256);
                 _tile_dpbssd(0, 4, 5);
+            };
+            auto launch1 = [&](int k) __attribute__((always_inline)) {
+                const uint8_t *const u = base_kb_start + static_cast<size_t>(k) * block_stride;
                 _tile_zero(1);
-                _tile_loadd(6, a_q8_tile + static_cast<size_t>(bi + 1) * 512u, 32);
-                _tile_loadd(7, u1 + z_byte_off, 256);
+                _tile_loadd(6, a_q8_tile + static_cast<size_t>(k) * 512u, 32);
+                _tile_loadd(7, u + z_byte_off, 256);
                 _tile_dpbssd(1, 6, 7);
-                _tile_stored(0, c_buf[0][0], 64);
-                _tile_stored(1, c_buf[1][0], 64);
-
-                const __m512 sc0 = _mm512_cvtph_ps(_mm256_loadu_si256(
-                    reinterpret_cast<const __m256i *>(reinterpret_cast<const uint16_t *>(u0 + data_off) + col)));
-                const __m512 sc1 = _mm512_cvtph_ps(_mm256_loadu_si256(
-                    reinterpret_cast<const __m256i *>(reinterpret_cast<const uint16_t *>(u1 + data_off) + col)));
-                const float *sa0 = sa_tile + static_cast<size_t>(bi + 0) * 16u;
-                const float *sa1 = sa_tile + static_cast<size_t>(bi + 1) * 16u;
+            };
+            auto drain = [&](int slot, int k) __attribute__((always_inline)) {
+                const uint8_t *const u = base_kb_start + static_cast<size_t>(k) * block_stride;
+                const __m512 sc = _mm512_cvtph_ps(_mm256_loadu_si256(
+                    reinterpret_cast<const __m256i *>(reinterpret_cast<const uint16_t *>(u + data_off) + col)));
+                const float *const sa = sa_tile + static_cast<size_t>(k) * 16u;
 #pragma GCC unroll 16
                 for (int r = 0; r < FixedM; ++r)
                 {
                     fp[r] = accumSingleScaleRowAMX<Policy, false, false>(
-                        fp[r], c_buf[0][r], sc0, _mm512_setzero_ps(), sa0[r], 0.0f, 0.0f);
-                    fp[r] = accumSingleScaleRowAMX<Policy, false, false>(
-                        fp[r], c_buf[1][r], sc1, _mm512_setzero_ps(), sa1[r], 0.0f, 0.0f);
+                        fp[r], c_buf[slot][r], sc, _mm512_setzero_ps(), sa[r], 0.0f, 0.0f);
                 }
-            }
-            for (; bi < slice_len; ++bi)
+            };
+
+            if (slice_len > 0)
             {
-                const uint8_t *const u0 = base_kb_start + static_cast<size_t>(bi) * block_stride;
-                _tile_zero(0);
-                _tile_loadd(4, a_q8_tile + static_cast<size_t>(bi) * 512u, 32);
-                _tile_loadd(5, u0 + z_byte_off, 256);
-                _tile_dpbssd(0, 4, 5);
-                _tile_stored(0, c_buf[0][0], 64);
-                const __m512 sc0 = _mm512_cvtph_ps(_mm256_loadu_si256(
-                    reinterpret_cast<const __m256i *>(reinterpret_cast<const uint16_t *>(u0 + data_off) + col)));
-                const float *sa0 = sa_tile + static_cast<size_t>(bi) * 16u;
-#pragma GCC unroll 16
-                for (int r = 0; r < FixedM; ++r)
+                prefetch_k(0);
+                launch0(0);
+                int bi = 0;
+                for (; bi + 2 < slice_len; bi += 2)
                 {
-                    fp[r] = accumSingleScaleRowAMX<Policy, false, false>(
-                        fp[r], c_buf[0][r], sc0, _mm512_setzero_ps(), sa0[r], 0.0f, 0.0f);
+                    prefetch_k(bi + 1);
+                    launch1(bi + 1);
+                    _tile_stored(0, c_buf[0][0], 64);
+                    drain(0, bi + 0);
+
+                    prefetch_k(bi + 2);
+                    launch0(bi + 2);
+                    _tile_stored(1, c_buf[1][0], 64);
+                    drain(1, bi + 1);
+                }
+                if (bi + 1 < slice_len)
+                {
+                    prefetch_k(bi + 1);
+                    launch1(bi + 1);
+                    _tile_stored(0, c_buf[0][0], 64);
+                    drain(0, bi + 0);
+
+                    _tile_stored(1, c_buf[1][0], 64);
+                    drain(1, bi + 1);
+                }
+                else
+                {
+                    _tile_stored(0, c_buf[0][0], 64);
+                    drain(0, bi + 0);
                 }
             }
 
@@ -990,6 +1260,9 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
             else if (m_tile <= 8)
                 consumeQ8DirectZTileAMX<Policy, 8>(
                     base_kb_start, block_stride, data_off, a_q8_tile, sa_tile, slice_len, m_tile, z, prefetch_blocks, dst_buf, mode);
+            else if (m_tile <= 12)
+                consumeQ8DirectZTileAMX<Policy, 12>(
+                    base_kb_start, block_stride, data_off, a_q8_tile, sa_tile, slice_len, m_tile, z, prefetch_blocks, dst_buf, mode);
             else
                 consumeQ8DirectZTileAMX<Policy, 16>(
                     base_kb_start, block_stride, data_off, a_q8_tile, sa_tile, slice_len, m_tile, z, prefetch_blocks, dst_buf, mode);
@@ -1017,7 +1290,17 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
 #pragma clang fp contract(off)
 #pragma clang fp reassociate(off)
 #endif
+            const int m_rows = pair_rows_runtime * 2;
             alignas(64) int32_t c_buf[2][16][16]; // 2 KiB L1d-hot
+            if (m_rows < FixedM)
+            {
+                const __m512i z0 = _mm512_setzero_si512();
+                for (int r = m_rows; r < FixedM; ++r)
+                {
+                    _mm512_store_si512(c_buf[0][r], z0);
+                    _mm512_store_si512(c_buf[1][r], z0);
+                }
+            }
             const int col = z * 16;
             const size_t z_byte_off = static_cast<size_t>(z) * 64u;
 
@@ -1026,80 +1309,85 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
             for (int r = 0; r < FixedM; ++r)
                 fp[r] = _mm512_setzero_ps();
 
-            int bi = 0;
-            for (; bi + 2 <= bpr; bi += 2)
-            {
-                const uint8_t *const u0 = base_kb_start + static_cast<size_t>(bi + 0) * block_stride;
-                const uint8_t *const u1 = base_kb_start + static_cast<size_t>(bi + 1) * block_stride;
+            auto prefetch_k = [&](int k) __attribute__((always_inline)) {
                 if constexpr (!PreconvertedScales)
                 {
-                    if (prefetch_blocks > 0 && bi + prefetch_blocks < bpr)
+                    if (prefetch_blocks > 0 && k + prefetch_blocks < bpr)
                     {
                         const char *pf = reinterpret_cast<const char *>(
-                            base_kb_start + static_cast<size_t>(bi + prefetch_blocks) * block_stride + z_byte_off);
+                            base_kb_start + static_cast<size_t>(k + prefetch_blocks) * block_stride + z_byte_off);
                         _mm_prefetch(pf + 0, _MM_HINT_T0);
                         _mm_prefetch(pf + 512, _MM_HINT_T0);
                         _mm_prefetch(pf + 1024, _MM_HINT_T0);
                         _mm_prefetch(pf + 1536, _MM_HINT_T0);
                     }
                 }
+            };
+            auto launch0 = [&](int k) __attribute__((always_inline)) {
+                const uint8_t *const u = base_kb_start + static_cast<size_t>(k) * block_stride;
                 _tile_zero(0);
-                _tile_loadd(4, a_q8_tile + static_cast<size_t>(bi + 0) * 512u, 32);
-                _tile_loadd(5, u0 + z_byte_off, 256);
+                _tile_loadd(4, a_q8_tile + static_cast<size_t>(k) * 512u, 32);
+                _tile_loadd(5, u + z_byte_off, 256);
                 _tile_dpbssd(0, 4, 5);
+            };
+            auto launch1 = [&](int k) __attribute__((always_inline)) {
+                const uint8_t *const u = base_kb_start + static_cast<size_t>(k) * block_stride;
                 _tile_zero(1);
-                _tile_loadd(6, a_q8_tile + static_cast<size_t>(bi + 1) * 512u, 32);
-                _tile_loadd(7, u1 + z_byte_off, 256);
+                _tile_loadd(6, a_q8_tile + static_cast<size_t>(k) * 512u, 32);
+                _tile_loadd(7, u + z_byte_off, 256);
                 _tile_dpbssd(1, 6, 7);
-                _tile_stored(0, c_buf[0][0], 64);
-                _tile_stored(1, c_buf[1][0], 64);
-
-                const __m512 sc0 = [&]() noexcept -> __m512 {
+            };
+            auto drain = [&](int slot, int k) __attribute__((always_inline)) {
+                const __m512 sc = [&]() noexcept -> __m512 {
                     if constexpr (PreconvertedScales)
-                        return _mm512_load_ps(sc_z[bi + 0]);
+                        return _mm512_load_ps(sc_z[k]);
                     else
+                    {
+                        const uint8_t *const u = base_kb_start + static_cast<size_t>(k) * block_stride;
                         return _mm512_cvtph_ps(_mm256_loadu_si256(
-                            reinterpret_cast<const __m256i *>(reinterpret_cast<const uint16_t *>(u0 + data_off) + col)));
+                            reinterpret_cast<const __m256i *>(reinterpret_cast<const uint16_t *>(u + data_off) + col)));
+                    }
                 }();
-                const __m512 sc1 = [&]() noexcept -> __m512 {
-                    if constexpr (PreconvertedScales)
-                        return _mm512_load_ps(sc_z[bi + 1]);
-                    else
-                        return _mm512_cvtph_ps(_mm256_loadu_si256(
-                            reinterpret_cast<const __m256i *>(reinterpret_cast<const uint16_t *>(u1 + data_off) + col)));
-                }();
-                const float *sa0 = sa_tile + static_cast<size_t>(bi + 0) * 16u;
-                const float *sa1 = sa_tile + static_cast<size_t>(bi + 1) * 16u;
+                const float *const sa = sa_tile + static_cast<size_t>(k) * 16u;
 #pragma GCC unroll 16
                 for (int r = 0; r < FixedM; ++r)
                 {
                     fp[r] = accumSingleScaleRowAMX<Policy, false, false>(
-                        fp[r], c_buf[0][r], sc0, _mm512_setzero_ps(), sa0[r], 0.0f, 0.0f);
-                    fp[r] = accumSingleScaleRowAMX<Policy, false, false>(
-                        fp[r], c_buf[1][r], sc1, _mm512_setzero_ps(), sa1[r], 0.0f, 0.0f);
+                        fp[r], c_buf[slot][r], sc, _mm512_setzero_ps(), sa[r], 0.0f, 0.0f);
                 }
-            }
-            for (; bi < bpr; ++bi)
+            };
+
+            if (bpr > 0)
             {
-                const uint8_t *const u0 = base_kb_start + static_cast<size_t>(bi) * block_stride;
-                _tile_zero(0);
-                _tile_loadd(4, a_q8_tile + static_cast<size_t>(bi) * 512u, 32);
-                _tile_loadd(5, u0 + z_byte_off, 256);
-                _tile_dpbssd(0, 4, 5);
-                _tile_stored(0, c_buf[0][0], 64);
-                const __m512 sc0 = [&]() noexcept -> __m512 {
-                    if constexpr (PreconvertedScales)
-                        return _mm512_load_ps(sc_z[bi]);
-                    else
-                        return _mm512_cvtph_ps(_mm256_loadu_si256(
-                            reinterpret_cast<const __m256i *>(reinterpret_cast<const uint16_t *>(u0 + data_off) + col)));
-                }();
-                const float *sa0 = sa_tile + static_cast<size_t>(bi) * 16u;
-#pragma GCC unroll 16
-                for (int r = 0; r < FixedM; ++r)
+                prefetch_k(0);
+                launch0(0);
+                int bi = 0;
+                for (; bi + 2 < bpr; bi += 2)
                 {
-                    fp[r] = accumSingleScaleRowAMX<Policy, false, false>(
-                        fp[r], c_buf[0][r], sc0, _mm512_setzero_ps(), sa0[r], 0.0f, 0.0f);
+                    prefetch_k(bi + 1);
+                    launch1(bi + 1);
+                    _tile_stored(0, c_buf[0][0], 64);
+                    drain(0, bi + 0);
+
+                    prefetch_k(bi + 2);
+                    launch0(bi + 2);
+                    _tile_stored(1, c_buf[1][0], 64);
+                    drain(1, bi + 1);
+                }
+                if (bi + 1 < bpr)
+                {
+                    prefetch_k(bi + 1);
+                    launch1(bi + 1);
+                    _tile_stored(0, c_buf[0][0], 64);
+                    drain(0, bi + 0);
+
+                    _tile_stored(1, c_buf[1][0], 64);
+                    drain(1, bi + 1);
+                }
+                else
+                {
+                    _tile_stored(0, c_buf[0][0], 64);
+                    drain(0, bi + 0);
                 }
             }
 
@@ -1158,10 +1446,285 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                 consumeQ8DirectTwoTermZTileAMX<Policy, 8, PreconvertedScales>(
                     base_kb_start, block_stride, data_off, sc_z, a_q8_tile, sa_tile, bpr, pair_rows, z, cols_in_chunk,
                     prefetch_blocks, output_tile, output_ldc, col_off, use_nt_store);
+            else if (pair_rows <= 6)
+                consumeQ8DirectTwoTermZTileAMX<Policy, 12, PreconvertedScales>(
+                    base_kb_start, block_stride, data_off, sc_z, a_q8_tile, sa_tile, bpr, pair_rows, z, cols_in_chunk,
+                    prefetch_blocks, output_tile, output_ldc, col_off, use_nt_store);
             else
                 consumeQ8DirectTwoTermZTileAMX<Policy, 16, PreconvertedScales>(
                     base_kb_start, block_stride, data_off, sc_z, a_q8_tile, sa_tile, bpr, pair_rows, z, cols_in_chunk,
                     prefetch_blocks, output_tile, output_ldc, col_off, use_nt_store);
+        }
+
+        /**
+         * @brief Ping-pong TwoTermQ8 consumer over a compact `stride = 64` `SingleZPanelViewAMX`.
+         *
+         * Supports both single-slice direct fused output (`init_from_buf=false, store_fused=true`)
+         * and multi-slice large-K accumulation into a compact 16-col L1d-hot `partial_z_buf` before
+         * fusing `primary + residual` directly to `output` on the final K-slice.
+         */
+        template <CPUProjectionNumericalPolicy Policy, int FixedM>
+        LLAMINAR_AMX_EXACT_NOINLINE void consumeSingleScaleTwoTermZTileAMX(
+            const SingleZPanelViewAMX &panel,
+            const int8_t *a_q8_tile,
+            const float *sa_tile,
+            int panel_len,
+            int pair_rows_runtime,
+            int z,
+            int cols_in_chunk,
+            float (*partial_z_buf)[16],
+            bool init_from_buf,
+            bool store_fused,
+            float *output_tile,
+            size_t output_ldc,
+            size_t col_off,
+            bool use_nt_store) noexcept
+        {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#pragma clang fp reassociate(off)
+#endif
+            const int m_rows = pair_rows_runtime * 2;
+            alignas(64) int32_t c_buf[2][16][16];
+            if (m_rows < FixedM)
+            {
+                const __m512i z0 = _mm512_setzero_si512();
+                for (int r = m_rows; r < FixedM; ++r)
+                {
+                    _mm512_store_si512(c_buf[0][r], z0);
+                    _mm512_store_si512(c_buf[1][r], z0);
+                }
+            }
+
+            __m512 fp[FixedM];
+#pragma GCC unroll 16
+            for (int r = 0; r < FixedM; ++r)
+                fp[r] = (init_from_buf && r < m_rows) ? _mm512_load_ps(partial_z_buf[r]) : _mm512_setzero_ps();
+
+            auto launch0 = [&](int k) __attribute__((always_inline)) {
+                _tile_zero(0);
+                _tile_loadd(4, a_q8_tile + static_cast<size_t>(k) * 512u, 32);
+                _tile_loadd(5, panel.q[k][0], 64);
+                _tile_dpbssd(0, 4, 5);
+            };
+            auto launch1 = [&](int k) __attribute__((always_inline)) {
+                _tile_zero(1);
+                _tile_loadd(6, a_q8_tile + static_cast<size_t>(k) * 512u, 32);
+                _tile_loadd(7, panel.q[k][0], 64);
+                _tile_dpbssd(1, 6, 7);
+            };
+            auto drain = [&](int slot, int k) __attribute__((always_inline)) {
+                const __m512 sc = _mm512_load_ps(panel.scale[k]);
+                const float *const sa = sa_tile + static_cast<size_t>(k) * 16u;
+#pragma GCC unroll 16
+                for (int r = 0; r < FixedM; ++r)
+                {
+                    fp[r] = accumSingleScaleRowAMX<Policy, false, false>(
+                        fp[r], c_buf[slot][r], sc, _mm512_setzero_ps(), sa[r], 0.0f, 0.0f);
+                }
+            };
+
+            if (panel_len > 0)
+            {
+                launch0(0);
+                int bi = 0;
+                for (; bi + 2 < panel_len; bi += 2)
+                {
+                    launch1(bi + 1);
+                    _tile_stored(0, c_buf[0][0], 64);
+                    drain(0, bi + 0);
+
+                    launch0(bi + 2);
+                    _tile_stored(1, c_buf[1][0], 64);
+                    drain(1, bi + 1);
+                }
+                if (bi + 1 < panel_len)
+                {
+                    launch1(bi + 1);
+                    _tile_stored(0, c_buf[0][0], 64);
+                    drain(0, bi + 0);
+
+                    _tile_stored(1, c_buf[1][0], 64);
+                    drain(1, bi + 1);
+                }
+                else
+                {
+                    _tile_stored(0, c_buf[0][0], 64);
+                    drain(0, bi + 0);
+                }
+            }
+
+            if (store_fused)
+            {
+                const int col = z * 16;
+                const int valid_z = std::min(16, cols_in_chunk - col);
+                const bool full_z = (valid_z == 16);
+                const __mmask16 tail_mask = full_z
+                    ? static_cast<__mmask16>(0xFFFFu)
+                    : static_cast<__mmask16>((1u << static_cast<unsigned>(valid_z)) - 1u);
+                const bool allow_nt = use_nt_store && (cols_in_chunk == kPanelChunkColsAMX);
+                constexpr int kFixedPairs = FixedM / 2;
+#pragma GCC unroll 8
+                for (int p = 0; p < kFixedPairs; ++p)
+                {
+                    if (p < pair_rows_runtime)
+                    {
+                        const __m512 sum = _mm512_add_ps(fp[2 * p + 0], fp[2 * p + 1]);
+                        float *const dst = output_tile + static_cast<size_t>(p) * output_ldc + col_off + static_cast<size_t>(col);
+                        if (full_z)
+                        {
+                            if (allow_nt && ((reinterpret_cast<uintptr_t>(dst) & 63u) == 0u))
+                                _mm512_stream_ps(dst, sum);
+                            else
+                                _mm512_storeu_ps(dst, sum);
+                        }
+                        else
+                        {
+                            _mm512_mask_storeu_ps(dst, tail_mask, sum);
+                        }
+                    }
+                }
+            }
+            else
+            {
+#pragma GCC unroll 16
+                for (int r = 0; r < FixedM; ++r)
+                {
+                    if (r < m_rows)
+                        _mm512_store_ps(partial_z_buf[r], fp[r]);
+                }
+            }
+        }
+
+        /** @brief L1d-hot VNNI tail for 1..2 TwoTermQ8 pairs (2..4 rows) on compact `SingleZPanelViewAMX`. */
+        template <CPUProjectionNumericalPolicy Policy, int FixedM>
+        LLAMINAR_AMX_EXACT_NOINLINE void consumeSingleScaleTwoTermZTileVNNITailAMX(
+            const SingleZPanelViewAMX &panel,
+            const int8_t *a_q8_tile,
+            const float *sa_tile,
+            int panel_len,
+            int z,
+            int cols_in_chunk,
+            float (*partial_z_buf)[16],
+            bool init_from_buf,
+            bool store_fused,
+            float *output_tile,
+            size_t output_ldc,
+            size_t col_off,
+            bool use_nt_store) noexcept
+        {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#pragma clang fp reassociate(off)
+#endif
+            const __m512i sign8 = _mm512_set1_epi8(static_cast<char>(-128));
+            __m512 fp[FixedM];
+#pragma GCC unroll 4
+            for (int r = 0; r < FixedM; ++r)
+                fp[r] = init_from_buf ? _mm512_load_ps(partial_z_buf[r]) : _mm512_setzero_ps();
+
+            for (int bi = 0; bi < panel_len; ++bi)
+            {
+                __m512i dot[FixedM];
+#pragma GCC unroll 4
+                for (int r = 0; r < FixedM; ++r)
+                    dot[r] = _mm512_setzero_si512();
+
+                const int8_t *const a_blk_i8 = a_q8_tile + static_cast<size_t>(bi) * 512u;
+                const int32_t *const a_blk = reinterpret_cast<const int32_t *>(a_blk_i8);
+#pragma GCC unroll 8
+                for (int g = 0; g < 8; ++g)
+                {
+                    const __m512i w = _mm512_xor_si512(_mm512_load_si512(panel.q[bi][g]), sign8);
+#pragma GCC unroll 4
+                    for (int r = 0; r < FixedM; ++r)
+                        dot[r] = _mm512_dpbusd_epi32(dot[r], w, _mm512_set1_epi32(a_blk[r * 8 + g]));
+                }
+                const __m512 sc = _mm512_load_ps(panel.scale[bi]);
+                const float *const sa = sa_tile + static_cast<size_t>(bi) * 16u;
+#pragma GCC unroll 4
+                for (int r = 0; r < FixedM; ++r)
+                {
+                    const int32_t sum_a = sum32SignedInt8AVX2(a_blk_i8 + static_cast<size_t>(r) * 32u);
+                    dot[r] = _mm512_sub_epi32(dot[r], _mm512_set1_epi32(sum_a * 128));
+                    fp[r] = accumSingleScaleDotAMX<Policy, false, false>(
+                        fp[r], dot[r], sc, _mm512_setzero_ps(), sa[r], 0.0f, 0.0f);
+                }
+            }
+
+            if (store_fused)
+            {
+                const int col = z * 16;
+                const int valid_z = std::min(16, cols_in_chunk - col);
+                const bool full_z = (valid_z == 16);
+                const __mmask16 tail_mask = full_z
+                    ? static_cast<__mmask16>(0xFFFFu)
+                    : static_cast<__mmask16>((1u << static_cast<unsigned>(valid_z)) - 1u);
+                const bool allow_nt = use_nt_store && (cols_in_chunk == kPanelChunkColsAMX);
+                constexpr int kFixedPairs = FixedM / 2;
+#pragma GCC unroll 2
+                for (int p = 0; p < kFixedPairs; ++p)
+                {
+                    const __m512 sum = _mm512_add_ps(fp[2 * p + 0], fp[2 * p + 1]);
+                    float *const dst = output_tile + static_cast<size_t>(p) * output_ldc + col_off + static_cast<size_t>(col);
+                    if (full_z)
+                    {
+                        if (allow_nt && ((reinterpret_cast<uintptr_t>(dst) & 63u) == 0u))
+                            _mm512_stream_ps(dst, sum);
+                        else
+                            _mm512_storeu_ps(dst, sum);
+                    }
+                    else
+                    {
+                        _mm512_mask_storeu_ps(dst, tail_mask, sum);
+                    }
+                }
+            }
+            else
+            {
+#pragma GCC unroll 4
+                for (int r = 0; r < FixedM; ++r)
+                    _mm512_store_ps(partial_z_buf[r], fp[r]);
+            }
+        }
+
+        template <CPUProjectionNumericalPolicy Policy>
+        inline void dispatchSingleScaleTwoTermZTileAMX(
+            const SingleZPanelViewAMX &panel,
+            const int8_t *a_q8_tile,
+            const float *sa_tile,
+            int panel_len,
+            int pair_rows,
+            int z,
+            int cols_in_chunk,
+            float (*partial_z_buf)[16],
+            bool init_from_buf,
+            bool store_fused,
+            float *output_tile,
+            size_t output_ldc,
+            size_t col_off,
+            bool use_nt_store) noexcept
+        {
+            if (pair_rows == 1)
+                consumeSingleScaleTwoTermZTileVNNITailAMX<Policy, 2>(
+                    panel, a_q8_tile, sa_tile, panel_len, z, cols_in_chunk,
+                    partial_z_buf, init_from_buf, store_fused, output_tile, output_ldc, col_off, use_nt_store);
+            else if (pair_rows == 2)
+                consumeSingleScaleTwoTermZTileVNNITailAMX<Policy, 4>(
+                    panel, a_q8_tile, sa_tile, panel_len, z, cols_in_chunk,
+                    partial_z_buf, init_from_buf, store_fused, output_tile, output_ldc, col_off, use_nt_store);
+            else if (pair_rows <= 4)
+                consumeSingleScaleTwoTermZTileAMX<Policy, 8>(
+                    panel, a_q8_tile, sa_tile, panel_len, pair_rows, z, cols_in_chunk,
+                    partial_z_buf, init_from_buf, store_fused, output_tile, output_ldc, col_off, use_nt_store);
+            else if (pair_rows <= 6)
+                consumeSingleScaleTwoTermZTileAMX<Policy, 12>(
+                    panel, a_q8_tile, sa_tile, panel_len, pair_rows, z, cols_in_chunk,
+                    partial_z_buf, init_from_buf, store_fused, output_tile, output_ldc, col_off, use_nt_store);
+            else
+                consumeSingleScaleTwoTermZTileAMX<Policy, 16>(
+                    panel, a_q8_tile, sa_tile, panel_len, pair_rows, z, cols_in_chunk,
+                    partial_z_buf, init_from_buf, store_fused, output_tile, output_ldc, col_off, use_nt_store);
         }
 
         LLAMINAR_AMX_EXACT_NOINLINE void runQ8DirectTwoTermChunkAMX(
@@ -1175,10 +1738,13 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
             int chunk,
             int cols_in_chunk,
             bool use_nt_store,
-            const PrepackedAMXInputView *prepacked_a) noexcept
+            const PrepackedAMXInputView *prepacked_a,
+            bool output_is_chunk_local) noexcept
         {
             const int bpr = packed.blocks_per_row;
-            const size_t col_off = static_cast<size_t>(chunk) * static_cast<size_t>(kPanelChunkColsAMX);
+            const size_t col_off = output_is_chunk_local
+                ? size_t{0}
+                : static_cast<size_t>(chunk) * static_cast<size_t>(kPanelChunkColsAMX);
             if (bpr <= 0)
             {
                 for (int r = 0; r < live_rows; ++r)
@@ -1223,26 +1789,83 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                 }
             }
 
+            const auto plan = computeAMXCacheTilingPlan(
+                detectedCacheSizesAMX(), bpr, /*is_dual_scale=*/false, /*is_q8_direct=*/true);
             AMXTileScope tile_scope(AMXCfgKind::SingleScale, std::min(16, total_rows));
-            constexpr int kShortKBlocksMax = 16;
-            if (bpr <= kShortKBlocksMax)
+
+            if (num_ptiles >= 4)
             {
-                // Short-K (e.g. hc_*_read_up K=256, bpr=8): all 4 z-slices of the weight chunk (~17 KiB)
-                // + one pair-tile of A (~4 KiB) + pre-converted FP32 scales (~2 KiB) stay 100% L1d-hot.
-                // Loop pt-outer, z-inner so each pair-tile of A is read ONCE from L2 (4x L2 traffic cut)
-                // and every output row writes 64 contiguous floats directly with zero out_rows buffer!
-                alignas(64) float sc_cache[4][kShortKBlocksMax][16];
-                for (int bi = 0; bi < bpr; ++bi)
+                // Multi-tile TwoTermQ8 (4+ pair-tiles, live_rows >= 25):
+                // Pack 1-quarter contiguous stride-64 Q8 panels with pre-converted FP32 scales
+                // of depth `plan.k_quarter_depth` (32 on 48 KiB L1d, 16 on 32 KiB / SMT-2) once per
+                // K-slice, eliminating stride-256 L1d thrash and per-tile FP16 scale conversions.
+                const int q_depth = plan.k_quarter_depth;
+                const int band_pairs = std::max(8, (plan.outer_band_rows / 2) & ~7);
+                alignas(64) uint8_t qpanel_raw[kMaxQuarterPanelDepthAMX * 576u];
+                alignas(64) float partial_z_buf[kMaxOuterBandAMX_L2][16];
+
+                for (int pb0 = 0; pb0 < live_rows; pb0 += band_pairs)
                 {
-                    const uint16_t *const sp = reinterpret_cast<const uint16_t *>(
-                        w_start + static_cast<size_t>(bi) * block_stride + data_off);
+                    const int b_pairs = std::min(band_pairs, live_rows - pb0);
+                    const int pt_begin = pb0 >> 3;
+                    const int b_ptiles = (b_pairs + 7) >> 3;
+
                     for (int z = 0; z < active_z; ++z)
                     {
-                        _mm512_store_ps(
-                            sc_cache[z][bi],
-                            _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(sp + z * 16))));
+                        for (int kb = 0; kb < bpr; kb += q_depth)
+                        {
+                            const int len = std::min(q_depth, bpr - kb);
+                            SingleZPanelViewAMX zp = makeCompactSingleZPanelView(qpanel_raw, len, false);
+                            packQ8DirectZPanelAMX(
+                                w_start + static_cast<size_t>(kb) * block_stride,
+                                block_stride, data_off, z, len, plan.prefetch_blocks, zp);
+
+                            const bool init_from_buf = (kb > 0);
+                            const bool store_fused = (kb + len >= bpr);
+                            for (int lpt = 0; lpt < b_ptiles; ++lpt)
+                            {
+                                const int pt = pt_begin + lpt;
+                                const int r0_pair = pt * 8;
+                                const int pr = std::min(8, live_rows - r0_pair);
+                                const int8_t *a_ptr = nullptr;
+                                const float *sa_ptr = nullptr;
+                                if (use_prepacked)
+                                {
+                                    const int gt = pt + prepacked_a->row_tile_offset;
+                                    const size_t blk_off =
+                                        static_cast<size_t>(gt) * static_cast<size_t>(prepacked_a->k_blocks) +
+                                        static_cast<size_t>(kb);
+                                    a_ptr = prepacked_a->a_q8 + blk_off * 512u;
+                                    sa_ptr = prepacked_a->sa + blk_off * 16u;
+                                }
+                                else
+                                {
+                                    const size_t blk_off =
+                                        static_cast<size_t>(pt) * static_cast<size_t>(bpr) + static_cast<size_t>(kb);
+                                    a_ptr = a_scratch.a_q8.data() + blk_off * 512u;
+                                    sa_ptr = a_scratch.sa.data() + blk_off * 16u;
+                                }
+                                float *const out_tile = output + static_cast<size_t>(r0_pair) * output_ldc;
+                                float (*const pz)[16] = partial_z_buf + static_cast<size_t>(lpt * 16);
+                                if (gpu_aligned)
+                                    dispatchSingleScaleTwoTermZTileAMX<CPUProjectionNumericalPolicy::GPUAlignedExpert>(
+                                        zp, a_ptr, sa_ptr, len, pr, z, cols_in_chunk, pz, init_from_buf, store_fused,
+                                        out_tile, output_ldc, col_off, use_nt_store);
+                                else
+                                    dispatchSingleScaleTwoTermZTileAMX<CPUProjectionNumericalPolicy::BackendNative>(
+                                        zp, a_ptr, sa_ptr, len, pr, z, cols_in_chunk, pz, init_from_buf, store_fused,
+                                        out_tile, output_ldc, col_off, use_nt_store);
+                            }
+                        }
                     }
                 }
+                return;
+            }
+
+            // Small-tile TwoTermQ8 (1..3 pair-tiles, live_rows <= 24): zero weight copies with ping-pong
+            // TMUL/AVX-512 overlap and a single hoisted LDTILECFG (exact mr for live_rows <= 8, 16 for 9..24).
+            for (int z = 0; z < active_z; ++z)
+            {
                 for (int pt = 0; pt < num_ptiles; ++pt)
                 {
                     const int r0_pair = pt * 8;
@@ -1263,134 +1886,20 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                         sa_ptr = a_scratch.sa.data() + blk_off * 16u;
                     }
                     float *const out_tile = output + static_cast<size_t>(r0_pair) * output_ldc;
-                    for (int z = 0; z < active_z; ++z)
-                    {
-                        if (gpu_aligned)
-                            dispatchQ8DirectTwoTermZTileAMX<CPUProjectionNumericalPolicy::GPUAlignedExpert, true>(
-                                w_start, block_stride, data_off, sc_cache[z], a_ptr, sa_ptr, bpr, pr, z,
-                                cols_in_chunk, 0, out_tile, output_ldc, col_off, use_nt_store);
-                        else
-                            dispatchQ8DirectTwoTermZTileAMX<CPUProjectionNumericalPolicy::BackendNative, true>(
-                                w_start, block_stride, data_off, sc_cache[z], a_ptr, sa_ptr, bpr, pr, z,
-                                cols_in_chunk, 0, out_tile, output_ldc, col_off, use_nt_store);
-                    }
+                    if (gpu_aligned)
+                        dispatchQ8DirectTwoTermZTileAMX<CPUProjectionNumericalPolicy::GPUAlignedExpert, false>(
+                            w_start, block_stride, data_off, nullptr, a_ptr, sa_ptr, bpr, pr, z,
+                            cols_in_chunk, plan.prefetch_blocks, out_tile, output_ldc, col_off, use_nt_store);
+                    else
+                        dispatchQ8DirectTwoTermZTileAMX<CPUProjectionNumericalPolicy::BackendNative, false>(
+                            w_start, block_stride, data_off, nullptr, a_ptr, sa_ptr, bpr, pr, z,
+                            cols_in_chunk, plan.prefetch_blocks, out_tile, output_ldc, col_off, use_nt_store);
                 }
-            }
-            else
-            {
-                // Large-K (e.g. hc_*_read_down K=8192, bpr=256): loop z-outer, pt-inner so each z's
-                // 136 KiB weight strip stays L2-hot across all pair-tiles, while still fusing
-                // primary + residual directly into output with zero out_rows scratch buffer!
-                const auto plan = computeAMXCacheTilingPlan(
-                    detectedCacheSizesAMX(), bpr, /*is_dual_scale=*/false, /*is_q8_direct=*/true);
-                for (int z = 0; z < active_z; ++z)
-                {
-                    for (int pt = 0; pt < num_ptiles; ++pt)
-                    {
-                        const int r0_pair = pt * 8;
-                        const int pr = std::min(8, live_rows - r0_pair);
-                        const int8_t *a_ptr = nullptr;
-                        const float *sa_ptr = nullptr;
-                        if (use_prepacked)
-                        {
-                            const int gt = pt + prepacked_a->row_tile_offset;
-                            const size_t blk_off = static_cast<size_t>(gt) * static_cast<size_t>(prepacked_a->k_blocks);
-                            a_ptr = prepacked_a->a_q8 + blk_off * 512u;
-                            sa_ptr = prepacked_a->sa + blk_off * 16u;
-                        }
-                        else
-                        {
-                            const size_t blk_off = static_cast<size_t>(pt) * static_cast<size_t>(bpr);
-                            a_ptr = a_scratch.a_q8.data() + blk_off * 512u;
-                            sa_ptr = a_scratch.sa.data() + blk_off * 16u;
-                        }
-                        float *const out_tile = output + static_cast<size_t>(r0_pair) * output_ldc;
-                        if (gpu_aligned)
-                            dispatchQ8DirectTwoTermZTileAMX<CPUProjectionNumericalPolicy::GPUAlignedExpert, false>(
-                                w_start, block_stride, data_off, nullptr, a_ptr, sa_ptr, bpr, pr, z,
-                                cols_in_chunk, plan.prefetch_blocks, out_tile, output_ldc, col_off, use_nt_store);
-                        else
-                            dispatchQ8DirectTwoTermZTileAMX<CPUProjectionNumericalPolicy::BackendNative, false>(
-                                w_start, block_stride, data_off, nullptr, a_ptr, sa_ptr, bpr, pr, z,
-                                cols_in_chunk, plan.prefetch_blocks, out_tile, output_ldc, col_off, use_nt_store);
-                    }
-                }
-            }
-        }
-
-        template <CPUProjectionNumericalPolicy Policy, bool HasMin, bool ExactMultiScaleFP>
-        inline void dispatchSingleScaleZTileAMX(
-            const SingleZPanelAMX &z_panel,
-            const int8_t *a_ptr,
-            const float *sa_ptr,
-            const float *sf_ptr,
-            const float *ssa_ptr,
-            int len,
-            int m_tile,
-            int col_off,
-            float (*dst)[kPanelChunkColsAMX],
-            PanelAccumModeAMX mode) noexcept
-        {
-            if (m_tile <= 4)
-                consumeSingleScaleZTileAMX<Policy, HasMin, ExactMultiScaleFP, 4>(
-                    z_panel, a_ptr, sa_ptr, sf_ptr, ssa_ptr, len, m_tile, col_off, dst, mode);
-            else if (m_tile <= 8)
-                consumeSingleScaleZTileAMX<Policy, HasMin, ExactMultiScaleFP, 8>(
-                    z_panel, a_ptr, sa_ptr, sf_ptr, ssa_ptr, len, m_tile, col_off, dst, mode);
-            else if (m_tile <= 12)
-                consumeSingleScaleZTileAMX<Policy, HasMin, ExactMultiScaleFP, 12>(
-                    z_panel, a_ptr, sa_ptr, sf_ptr, ssa_ptr, len, m_tile, col_off, dst, mode);
-            else
-                consumeSingleScaleZTileAMX<Policy, HasMin, ExactMultiScaleFP, 16>(
-                    z_panel, a_ptr, sa_ptr, sf_ptr, ssa_ptr, len, m_tile, col_off, dst, mode);
-        }
-
-        /**
-         * @brief Pack 1-`z` of interleaved Q8_0 weights into a 4.5 KiB contiguous `SingleZPanelAMX`.
-         *
-         * Used when the entire K partition fits in a single L1d slice (`range_blocks <= slice_depth`,
-         * e.g. `K=256` TwoTermQ8 `hc_attn_read_up`/`hc_ffn_read_up` across 850 rows), packing each
-         * `z` ONCE across ALL tiles with zero `band_out` reloads and stride-64 `_tile_loadd`.
-         */
-        LLAMINAR_AMX_EXACT_NOINLINE void packQ8DirectZPanelAMX(
-            const uint8_t *base_kb_start,
-            size_t block_stride,
-            size_t data_off,
-            int z,
-            int len,
-            int prefetch_blocks,
-            SingleZPanelAMX &panel) noexcept
-        {
-            const int col = z * 16;
-            const size_t z_byte_off = static_cast<size_t>(z) * 64u;
-            for (int bi = 0; bi < len; ++bi)
-            {
-                const uint8_t *const u = base_kb_start + static_cast<size_t>(bi) * block_stride;
-                if (bi + prefetch_blocks < len)
-                {
-                    const char *pf = reinterpret_cast<const char *>(
-                        u + static_cast<size_t>(prefetch_blocks) * block_stride + z_byte_off);
-                    _mm_prefetch(pf + 0, _MM_HINT_T0);
-                    _mm_prefetch(pf + 512, _MM_HINT_T0);
-                    _mm_prefetch(pf + 1024, _MM_HINT_T0);
-                    _mm_prefetch(pf + 1536, _MM_HINT_T0);
-                }
-                const uint8_t *const qsrc = u + z_byte_off;
-#pragma GCC unroll 8
-                for (int g = 0; g < 8; ++g)
-                {
-                    _mm512_store_si512(
-                        panel.q[bi][g],
-                        _mm512_loadu_si512(qsrc + static_cast<size_t>(g) * 256u));
-                }
-                const __m512 sc = _mm512_cvtph_ps(_mm256_loadu_si256(
-                    reinterpret_cast<const __m256i *>(reinterpret_cast<const uint16_t *>(u + data_off) + col)));
-                _mm512_store_ps(panel.scale[bi], sc);
             }
         }
 
         // =====================================================================
-        // Drivers: Zero-Copy Full-K Q8_Direct & L1d-Pinned SingleScale
+        // Drivers: Quarter-Major Contiguous Q8_Direct & Compact SingleScale
         // =====================================================================
 
         LLAMINAR_AMX_EXACT_NOINLINE void runQ8DirectRangeAMX(
@@ -1408,8 +1917,15 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
             const PrepackedAMXInputView *prepacked_a) noexcept
         {
             const int range_blocks = kb_range_end - kb_range_begin;
+            const auto &cache = detectedCacheSizesAMX();
             const auto plan = computeAMXCacheTilingPlan(
-                detectedCacheSizesAMX(), range_blocks, /*is_dual_scale=*/false, /*is_q8_direct=*/true);
+                cache, range_blocks, /*is_dual_scale=*/false, /*is_q8_direct=*/true);
+            const int q_depth = plan.k_quarter_depth;
+            const size_t per_row_slice_bytes =
+                static_cast<size_t>(q_depth) * 36u + kPanelChunkColsAMX * sizeof(float);
+            const int outer_band = std::clamp(
+                (static_cast<int>((cache.l2_bytes / 2u) / per_row_slice_bytes) / 16) * 16,
+                plan.outer_band_rows, 512);
             const int active_z = activeZSubchunks(cols);
             const bool gpu_aligned = (packed.numerical_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert);
 
@@ -1423,62 +1939,132 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                  prepacked_a->total_rows >= strip_rows && prepacked_a->k_blocks >= kb_range_end);
 
             thread_local BandASliceScratch a_scratch;
+            thread_local std::vector<AlignedPanelChunkRowAMX> q8_part_buf;
             AMXTileScope tile_scope(AMXCfgKind::SingleScale, std::min(16, strip_rows));
-            const int tile_rows_pad = tile_scope.configuredRows();
             const int parts = std::max(1, k_tiles);
             const int total_tiles = (strip_rows + 15) >> 4;
 
-            // Fast short-K contiguous panel path (e.g. K=256 TwoTermQ8 hc_attn_read_up across 850 rows):
-            // when the entire K partition fits in ONE 1-z SingleZPanelAMX (`range_blocks <= k_slice_depth`)
-            // and there are multiple row tiles, pack each `z` ONCE across ALL tiles with zero `band_out` reloads!
-            if (k_tiles <= 1 && range_blocks <= plan.k_slice_depth && total_tiles >= 2)
+            // Multi-tile Q8_Direct (4+ tiles, M >= 49):
+            // Pack compact 1-quarter contiguous stride-64 panels with pre-converted FP32 scales
+            // of depth `q_depth` (32 on 48 KiB L1d, 48 on 64 KiB, 16 on 32 KiB / SMT-2) once per
+            // K-slice — amortizes the 512 B/block copy over >=4 tiles and eliminates stride-256 thrash.
+            if (total_tiles >= 4)
             {
-                if (!use_prepacked)
+                alignas(64) uint8_t qpanel_raw[kMaxQuarterPanelDepthAMX * 576u];
+                for (int b0 = 0; b0 < strip_rows; b0 += outer_band)
                 {
-                    packBandASliceAMX<false, false, false>(
-                        row_ptrs, nullptr, scale_ptrs, strip_rows, tile_rows_pad, kb_range_begin, range_blocks, a_scratch);
-                }
-                const uint8_t *const w_start = base_root + (chunk_origin + static_cast<size_t>(kb_range_begin)) * block_stride;
-                alignas(64) SingleZPanelAMX z_panel;
-                for (int z = 0; z < active_z; ++z)
-                {
-                    packQ8DirectZPanelAMX(w_start, block_stride, data_off, z, range_blocks, plan.prefetch_blocks, z_panel);
-                    const int col_off = z * 16;
-                    for (int t = 0; t < total_tiles; ++t)
+                    const int band_rows = std::min(outer_band, strip_rows - b0);
+                    const int num_tiles = (band_rows + 15) >> 4;
+                    const Q8_1Block *const *band_rows_ptr = row_ptrs ? (row_ptrs + b0) : nullptr;
+                    const float *const *band_scales_ptr = scale_ptrs ? (scale_ptrs + b0) : nullptr;
+                    float (*band_out)[kPanelChunkColsAMX] = out_buf + b0;
+
+                    auto run_q8_slice = [&](int kb, int len, float (*dst)[kPanelChunkColsAMX], PanelAccumModeAMX mode) {
+                        if (!use_prepacked)
+                        {
+                            packBandASliceAMX<false, false, false>(
+                                band_rows_ptr, nullptr, band_scales_ptr,
+                                band_rows, 16, kb, len, a_scratch);
+                        }
+                        const uint8_t *const w_start =
+                            base_root + (chunk_origin + static_cast<size_t>(kb)) * block_stride;
+                        SingleZPanelViewAMX zp = makeCompactSingleZPanelView(qpanel_raw, len, false);
+                        for (int z = 0; z < active_z; ++z)
+                        {
+                            packQ8DirectZPanelAMX(w_start, block_stride, data_off, z, len, plan.prefetch_blocks, zp);
+                            const int col_off = z * 16;
+                            for (int t = 0; t < num_tiles; ++t)
+                            {
+                                const int r0 = t * 16;
+                                const int m_tile = std::min(16, band_rows - r0);
+                                const int8_t *a_ptr = nullptr;
+                                const float *sa_ptr = nullptr;
+                                if (use_prepacked)
+                                {
+                                    const int gt = ((b0 + r0) >> 4) + prepacked_a->row_tile_offset;
+                                    const size_t blk_off =
+                                        static_cast<size_t>(gt) * static_cast<size_t>(prepacked_a->k_blocks) +
+                                        static_cast<size_t>(kb);
+                                    a_ptr = prepacked_a->a_q8 + blk_off * 512u;
+                                    sa_ptr = prepacked_a->sa + blk_off * 16u;
+                                }
+                                else
+                                {
+                                    const size_t blk_off = static_cast<size_t>(t) * static_cast<size_t>(len);
+                                    a_ptr = a_scratch.a_q8.data() + blk_off * 512u;
+                                    sa_ptr = a_scratch.sa.data() + blk_off * 16u;
+                                }
+                                if (gpu_aligned)
+                                    dispatchSingleScaleZTileAMX<CPUProjectionNumericalPolicy::GPUAlignedExpert, false, false, false>(
+                                        zp, a_ptr, sa_ptr, nullptr, nullptr, len, m_tile, col_off, dst + r0, mode);
+                                else
+                                    dispatchSingleScaleZTileAMX<CPUProjectionNumericalPolicy::BackendNative, false, false, false>(
+                                        zp, a_ptr, sa_ptr, nullptr, nullptr, len, m_tile, col_off, dst + r0, mode);
+                            }
+                        }
+                    };
+
+                    for (int kt = 0; kt < parts; ++kt)
                     {
-                        const int r0 = t * 16;
-                        const int m_tile = std::min(16, strip_rows - r0);
-                        const int8_t *a_ptr = nullptr;
-                        const float *sa_ptr = nullptr;
-                        if (use_prepacked)
+                        const int kb_start = (k_tiles <= 1) ? kb_range_begin : std::min(kb_range_begin + kt * bpt, kb_range_end);
+                        const int kb_end = (k_tiles <= 1) ? kb_range_end : std::min(kb_start + bpt, kb_range_end);
+                        if (kb_start >= kb_end)
                         {
-                            const int gt = t + prepacked_a->row_tile_offset;
-                            const size_t blk_off =
-                                static_cast<size_t>(gt) * static_cast<size_t>(prepacked_a->k_blocks) +
-                                static_cast<size_t>(kb_range_begin);
-                            a_ptr = prepacked_a->a_q8 + blk_off * 512u;
-                            sa_ptr = prepacked_a->sa + blk_off * 16u;
+                            if (kt == 0)
+                            {
+                                for (int r = 0; r < band_rows; ++r)
+                                    std::memset(band_out[r], 0, static_cast<size_t>(active_z) * 16u * sizeof(float));
+                            }
+                            else if (gpu_aligned)
+                            {
+                                const __m512 z = _mm512_setzero_ps();
+                                for (int r = 0; r < band_rows; ++r)
+                                    for (int zi = 0; zi < active_z; ++zi)
+                                        _mm512_storeu_ps(band_out[r] + zi * 16, addOrderedAVX512(_mm512_loadu_ps(band_out[r] + zi * 16), z));
+                            }
+                            continue;
+                        }
+                        const bool can_fold_direct = (kt > 0) && ((kb_end - kb_start) <= q_depth);
+                        if (kt == 0 || can_fold_direct)
+                        {
+                            for (int kb = kb_start; kb < kb_end; kb += q_depth)
+                            {
+                                const int end = std::min(kb + q_depth, kb_end);
+                                const PanelAccumModeAMX mode = can_fold_direct
+                                    ? PanelAccumModeAMX::FoldOrdered
+                                    : ((kb > kb_start) ? PanelAccumModeAMX::Accumulate : PanelAccumModeAMX::Write);
+                                run_q8_slice(kb, end - kb, band_out, mode);
+                            }
                         }
                         else
                         {
-                            const size_t blk_off = static_cast<size_t>(t) * static_cast<size_t>(range_blocks);
-                            a_ptr = a_scratch.a_q8.data() + blk_off * 512u;
-                            sa_ptr = a_scratch.sa.data() + blk_off * 16u;
+                            if (q8_part_buf.size() < static_cast<size_t>(band_rows))
+                                q8_part_buf.resize(static_cast<size_t>(band_rows));
+                            auto *part_ptr = reinterpret_cast<float (*)[kPanelChunkColsAMX]>(q8_part_buf.data());
+                            for (int kb = kb_start; kb < kb_end; kb += q_depth)
+                            {
+                                const int end = std::min(kb + q_depth, kb_end);
+                                run_q8_slice(kb, end - kb, part_ptr,
+                                             (kb > kb_start) ? PanelAccumModeAMX::Accumulate : PanelAccumModeAMX::Write);
+                            }
+                            for (int r = 0; r < band_rows; ++r)
+                            {
+                                for (int zi = 0; zi < active_z; ++zi)
+                                {
+                                    const int c = zi * 16;
+                                    const __m512 a = _mm512_loadu_ps(band_out[r] + c);
+                                    const __m512 b = _mm512_loadu_ps(part_ptr[r] + c);
+                                    _mm512_storeu_ps(band_out[r] + c, gpu_aligned ? addOrderedAVX512(a, b) : _mm512_add_ps(a, b));
+                                }
+                            }
                         }
-                        if (gpu_aligned)
-                            dispatchSingleScaleZTileAMX<CPUProjectionNumericalPolicy::GPUAlignedExpert, false, false>(
-                                z_panel, a_ptr, sa_ptr, nullptr, nullptr, range_blocks, m_tile, col_off, out_buf + r0, PanelAccumModeAMX::Write);
-                        else
-                            dispatchSingleScaleZTileAMX<CPUProjectionNumericalPolicy::BackendNative, false, false>(
-                                z_panel, a_ptr, sa_ptr, nullptr, nullptr, range_blocks, m_tile, col_off, out_buf + r0, PanelAccumModeAMX::Write);
                     }
                 }
                 return;
             }
 
-            // Zero-copy full-K streaming path for large-K dense projections (gdn_proj, gdn_out, wo_proj,
-            // qkv_proj, shared_expert_ffn) and single-tile MTP verifier calls: streams each entire K partition
-            // straight through ZMM16..31 with ZERO weight copies and ZERO intermediate `band_out` reloads!
+            // Small-tile Q8_Direct (1..3 tiles, M <= 48): zero weight copies with ping-pong TMUL/AVX-512 overlap
+            // and a single hoisted LDTILECFG (exact fractional mr for M <= 16, constant 16 for M in 17..48).
             for (int kt = 0; kt < parts; ++kt)
             {
                 const int kb_start = (k_tiles <= 1) ? kb_range_begin : std::min(kb_range_begin + kt * bpt, kb_range_end);
@@ -1503,7 +2089,7 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                 if (!use_prepacked)
                 {
                     packBandASliceAMX<false, false, false>(
-                        row_ptrs, nullptr, scale_ptrs, strip_rows, tile_rows_pad, kb_start, len, a_scratch);
+                        row_ptrs, nullptr, scale_ptrs, strip_rows, 16, kb_start, len, a_scratch);
                 }
                 const uint8_t *const w_start = base_root + (chunk_origin + static_cast<size_t>(kb_start)) * block_stride;
                 const PanelAccumModeAMX mode = (kt == 0) ? PanelAccumModeAMX::Write : PanelAccumModeAMX::FoldOrdered;
@@ -1530,13 +2116,12 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                             a_ptr = a_scratch.a_q8.data() + blk_off * 512u;
                             sa_ptr = a_scratch.sa.data() + blk_off * 16u;
                         }
-                        const int pf = (t == 0) ? plan.prefetch_blocks : 0;
                         if (gpu_aligned)
                             dispatchQ8DirectZTileAMX<CPUProjectionNumericalPolicy::GPUAlignedExpert>(
-                                w_start, block_stride, data_off, a_ptr, sa_ptr, len, m_tile, z, pf, out_buf + r0, mode);
+                                w_start, block_stride, data_off, a_ptr, sa_ptr, len, m_tile, z, plan.prefetch_blocks, out_buf + r0, mode);
                         else
                             dispatchQ8DirectZTileAMX<CPUProjectionNumericalPolicy::BackendNative>(
-                                w_start, block_stride, data_off, a_ptr, sa_ptr, len, m_tile, z, pf, out_buf + r0, mode);
+                                w_start, block_stride, data_off, a_ptr, sa_ptr, len, m_tile, z, plan.prefetch_blocks, out_buf + r0, mode);
                     }
                 }
             }
@@ -1631,12 +2216,26 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                 (Kind == PanelCodebookKindAMX::IQ3_XXS ||
                  Kind == PanelCodebookKindAMX::IQ2_XXS ||
                  Kind == PanelCodebookKindAMX::IQ1_S);
+            constexpr bool WeightsNonNegative =
+                (Kind == PanelCodebookKindAMX::Q4_K ||
+                 Kind == PanelCodebookKindAMX::Q5_K ||
+                 Kind == PanelCodebookKindAMX::Q4_1 ||
+                 Kind == PanelCodebookKindAMX::Q5_1);
 
             const int range_blocks = kb_range_end - kb_range_begin;
+            const auto &cache = detectedCacheSizesAMX();
             const auto plan = computeAMXCacheTilingPlan(
-                detectedCacheSizesAMX(), range_blocks, /*is_dual_scale=*/false, /*is_q8_direct=*/false);
-            const int slice_depth = plan.k_slice_depth;
-            const int outer_band = plan.outer_band_rows;
+                cache, range_blocks, /*is_dual_scale=*/false, /*is_q8_direct=*/false);
+            const int part_blocks = (k_tiles <= 1) ? range_blocks : std::min(bpt, range_blocks);
+            // Quarter-major only wins when a partition exceeds the all-z L1d depth (part_blocks > k_slice_depth)
+            // AND enough tiles (strip_rows > 64) amortize 4 separate z passes while out_buf grows beyond L1d.
+            const bool use_quarter_major = (strip_rows > 64) && (part_blocks > plan.k_slice_depth);
+            const int slice_depth = use_quarter_major ? plan.k_quarter_depth : plan.k_slice_depth;
+            const size_t per_row_slice_bytes =
+                static_cast<size_t>(slice_depth) * 36u + kPanelChunkColsAMX * sizeof(float);
+            const int outer_band = std::clamp(
+                (static_cast<int>((cache.l2_bytes / 2u) / per_row_slice_bytes) / 16) * 16,
+                plan.outer_band_rows, 512);
             const int active_z = activeZSubchunks(cols);
             const bool gpu_aligned = (packed.numerical_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert);
 
@@ -1645,12 +2244,19 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                  (!HasMin || (prepacked_a->sum_f != nullptr && prepacked_a->sum_sa != nullptr)) &&
                  prepacked_a->total_rows >= strip_rows && prepacked_a->k_blocks >= kb_range_end);
 
-            alignas(64) SingleZPanelAMX z_panels[4]; // 20 KiB active for depth=8 (10 KiB for depth=4) in L1d!
+            // Compact stack buffer with ZERO dead padding between q[len-1], scale[0], and min[0]:
+            // - Quarter-major (M > 64 & part_blocks > k_slice_depth): 1 quarter at Depth=32 on 48 KiB L1d = 20 KiB
+            //   pinned across row strips (4x fewer out_buf reloads vs Depth=8).
+            // - All-z 1-pass (M <= 64 or short partition): 4 quarters at Depth=8 = 20 KiB linear sequential DRAM unpack.
+            alignas(64) uint8_t panel_raw[std::max(
+                static_cast<size_t>(kMaxQuarterPanelDepthAMX) * 640u,
+                4u * static_cast<size_t>(kMaxPanelDepthAMX) * 640u)];
             thread_local BandASliceScratch a_scratch;
             thread_local std::vector<AlignedPanelChunkRowAMX> part_buf;
 
+            // Configure tile rows ONCE: exact fractional mr for single-tile (M <= 16), constant 16 for
+            // multi-tile (M > 16) to avoid serializing LDTILECFG pipeline flushes between full & tail tiles.
             AMXTileScope tile_scope(AMXCfgKind::SingleScale, std::min(16, strip_rows));
-            const int tile_rows_pad = tile_scope.configuredRows();
             const int parts = std::max(1, k_tiles);
 
             for (int b0 = 0; b0 < strip_rows; b0 += outer_band)
@@ -1666,16 +2272,12 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                     {
                         packBandASliceAMX<HasMin, false, false>(
                             band_rows_ptr, nullptr, band_scales_ptr,
-                            band_rows, tile_rows_pad, kb, len, a_scratch);
+                            band_rows, 16, kb, len, a_scratch);
                     }
-                    // 1-pass sequential linear DRAM unpack across all active_z subchunks into L1d z_panels[4].
-                    packSingleScaleAllZPanelAMX<Kind>(
-                        packed, chunk, active_z, kb, kb + len, plan.prefetch_blocks, z_panels);
                     const int next_kb = kb + len;
                     const int next_end = std::min(next_kb + slice_depth, part_kb_end);
-                    for (int z = 0; z < active_z; ++z)
-                    {
-                        // Overlap next superblock's cold-DRAM L2 prefetch with AMX TMUL compute on current z!
+
+                    auto consume_z = [&](const SingleZPanelViewAMX &zp, int z) {
                         if (next_kb < next_end)
                             prefetchSingleScaleSliceQuarterAMX<Kind>(packed, chunk, next_kb, next_end, z, active_z);
                         const int col_off = z * 16;
@@ -1706,12 +2308,34 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                             }
 
                             if (gpu_aligned)
-                                dispatchSingleScaleZTileAMX<CPUProjectionNumericalPolicy::GPUAlignedExpert, HasMin, ExactMultiScaleFP>(
-                                    z_panels[z], a_ptr, sa_ptr, sf_ptr, ssa_ptr, len, m_tile, col_off, dst + r0, mode);
+                                dispatchSingleScaleZTileAMX<CPUProjectionNumericalPolicy::GPUAlignedExpert, HasMin, ExactMultiScaleFP, WeightsNonNegative>(
+                                    zp, a_ptr, sa_ptr, sf_ptr, ssa_ptr, len, m_tile, col_off, dst + r0, mode);
                             else
-                                dispatchSingleScaleZTileAMX<CPUProjectionNumericalPolicy::BackendNative, HasMin, ExactMultiScaleFP>(
-                                    z_panels[z], a_ptr, sa_ptr, sf_ptr, ssa_ptr, len, m_tile, col_off, dst + r0, mode);
+                                dispatchSingleScaleZTileAMX<CPUProjectionNumericalPolicy::BackendNative, HasMin, ExactMultiScaleFP, WeightsNonNegative>(
+                                    zp, a_ptr, sa_ptr, sf_ptr, ssa_ptr, len, m_tile, col_off, dst + r0, mode);
                         }
+                    };
+
+                    if (use_quarter_major)
+                    {
+                        SingleZPanelViewAMX zp = makeCompactSingleZPanelView(panel_raw, len, HasMin);
+                        for (int z = 0; z < active_z; ++z)
+                        {
+                            packSingleScalePanelRangeAMX<Kind, true>(
+                                packed, chunk, z, z + 1, kb, kb + len, plan.prefetch_blocks, &zp);
+                            consume_z(zp, z);
+                        }
+                    }
+                    else
+                    {
+                        const size_t stride_z = static_cast<size_t>(len) * (HasMin ? 640u : 576u);
+                        SingleZPanelViewAMX z_views[4];
+                        for (int z = 0; z < active_z; ++z)
+                            z_views[z] = makeCompactSingleZPanelView(panel_raw + static_cast<size_t>(z) * stride_z, len, HasMin);
+                        packSingleScalePanelRangeAMX<Kind, false>(
+                            packed, chunk, 0, active_z, kb, kb + len, plan.prefetch_blocks, z_views);
+                        for (int z = 0; z < active_z; ++z)
+                            consume_z(z_views[z], z);
                     }
                 };
 
@@ -2006,16 +2630,16 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
 #pragma clang fp contract(off)
 #pragma clang fp reassociate(off)
 #endif
-            const __m512 lt = persistRoundedAVX512(_mm512_mul_ps(sl, _mm512_cvtepi32_ps(_mm512_load_si512(c_lo_row))));
-            const __m512 ht = persistRoundedAVX512(_mm512_mul_ps(sh, _mm512_cvtepi32_ps(_mm512_load_si512(c_hi_row))));
+            const __m512 lt = _mm512_mul_ps(sl, _mm512_cvtepi32_ps(_mm512_load_si512(c_lo_row)));
+            const __m512 ht = _mm512_mul_ps(sh, _mm512_cvtepi32_ps(_mm512_load_si512(c_hi_row)));
             const __m512 act_scale = _mm512_set1_ps(sa);
-            __m512 contrib = persistRoundedAVX512(_mm512_mul_ps(act_scale, persistRoundedAVX512(_mm512_add_ps(lt, ht))));
+            __m512 contrib = _mm512_mul_ps(act_scale, _mm512_add_ps(lt, ht));
             if constexpr (ExtraKind == DualScaleExtraKindAMX::Q2KEmin)
             {
-                const __m512 corr0 = persistRoundedAVX512(_mm512_mul_ps(e0, _mm512_set1_ps(static_cast<float>(sum0))));
-                const __m512 corr1 = persistRoundedAVX512(_mm512_mul_ps(e1, _mm512_set1_ps(static_cast<float>(sum1))));
-                const __m512 corr = persistRoundedAVX512(_mm512_mul_ps(act_scale, persistRoundedAVX512(_mm512_add_ps(corr0, corr1))));
-                contrib = persistRoundedAVX512(_mm512_add_ps(contrib, corr));
+                const __m512 corr0 = _mm512_mul_ps(e0, _mm512_set1_ps(static_cast<float>(sum0)));
+                const __m512 corr1 = _mm512_mul_ps(e1, _mm512_set1_ps(static_cast<float>(sum1)));
+                const __m512 corr = _mm512_mul_ps(act_scale, _mm512_add_ps(corr0, corr1));
+                contrib = _mm512_add_ps(contrib, corr);
             }
             else if constexpr (ExtraKind == DualScaleExtraKindAMX::IQ1MSigns)
             {
@@ -2025,14 +2649,12 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                 auto delta_v = [&](int bit, int s) __attribute__((always_inline)) -> __m512 {
                     const __m512i sb = _mm512_slli_epi32(_mm512_and_si512(_mm512_srli_epi32(signs, bit), one), 31);
                     const __m512 dv = _mm512_castsi512_ps(_mm512_xor_si512(base_bits, sb));
-                    return persistRoundedAVX512(_mm512_mul_ps(dv, _mm512_set1_ps(static_cast<float>(s))));
+                    return _mm512_mul_ps(dv, _mm512_set1_ps(static_cast<float>(s)));
                 };
-                const __m512 corr0 = persistRoundedAVX512(_mm512_mul_ps(
-                    persistRoundedAVX512(_mm512_add_ps(delta_v(3, qs[0]), delta_v(7, qs[1]))), sl));
-                const __m512 corr1 = persistRoundedAVX512(_mm512_mul_ps(
-                    persistRoundedAVX512(_mm512_add_ps(delta_v(11, qs[2]), delta_v(15, qs[3]))), sh));
-                const __m512 corr = persistRoundedAVX512(_mm512_mul_ps(act_scale, persistRoundedAVX512(_mm512_add_ps(corr0, corr1))));
-                contrib = persistRoundedAVX512(_mm512_add_ps(contrib, corr));
+                const __m512 corr0 = _mm512_mul_ps(_mm512_add_ps(delta_v(3, qs[0]), delta_v(7, qs[1])), sl);
+                const __m512 corr1 = _mm512_mul_ps(_mm512_add_ps(delta_v(11, qs[2]), delta_v(15, qs[3])), sh);
+                const __m512 corr = _mm512_mul_ps(act_scale, _mm512_add_ps(corr0, corr1));
+                contrib = _mm512_add_ps(contrib, corr);
             }
             return Ordered ? addOrderedAVX512(acc, contrib) : _mm512_add_ps(acc, contrib);
         }
@@ -2056,6 +2678,17 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
 #pragma clang fp reassociate(off)
 #endif
             alignas(64) int32_t c_buf[4][16][16]; // 4 KiB L1d-hot (2 blocks x lo+hi)!
+            if (m_tile_runtime < FixedM)
+            {
+                const __m512i z0 = _mm512_setzero_si512();
+                for (int r = m_tile_runtime; r < FixedM; ++r)
+                {
+                    _mm512_store_si512(c_buf[0][r], z0);
+                    _mm512_store_si512(c_buf[1][r], z0);
+                    _mm512_store_si512(c_buf[2][r], z0);
+                    _mm512_store_si512(c_buf[3][r], z0);
+                }
+            }
             const bool load_init = (mode == PanelAccumModeAMX::Accumulate);
 
             __m512 fp[FixedM];
@@ -2279,6 +2912,8 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                                 call_ds.template operator()<4>();
                             else if (m_tile <= 8)
                                 call_ds.template operator()<8>();
+                            else if (m_tile <= 12)
+                                call_ds.template operator()<12>();
                             else
                                 call_ds.template operator()<16>();
                         }
@@ -2495,8 +3130,51 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
             const __m512i mask0f = _mm512_set1_epi8(0x0F);
             alignas(64) int8_t b_buf[2][8][64];
             alignas(64) int32_t c_buf[2][16][16];
+            if (m_tile < FixedM)
+            {
+                const __m512i z0 = _mm512_setzero_si512();
+                for (int r = m_tile; r < FixedM; ++r)
+                {
+                    _mm512_store_si512(c_buf[0][r], z0);
+                    _mm512_store_si512(c_buf[1][r], z0);
+                }
+            }
             const int pairs = bpr >> 1;
             constexpr size_t kPairBytes = 576u;
+
+            auto prefetch_pair = [&](const uint8_t *pair_ptr) __attribute__((always_inline)) {
+                const uint8_t *pf_u8 = pair_ptr + 3u * kPairBytes;
+                if (pf_u8 + kPairBytes <= stream_end)
+                {
+                    const char *pf = reinterpret_cast<const char *>(pf_u8);
+                    _mm_prefetch(pf + 0u, _MM_HINT_T1);
+                    _mm_prefetch(pf + 128u, _MM_HINT_T1);
+                    _mm_prefetch(pf + 256u, _MM_HINT_T1);
+                    _mm_prefetch(pf + 384u, _MM_HINT_T1);
+                    _mm_prefetch(pf + 512u, _MM_HINT_T1);
+                }
+            };
+            auto unpack_b = [&](int slot, const uint8_t *nib_ptr) __attribute__((always_inline)) {
+#pragma GCC unroll 4
+                for (int j4 = 0; j4 < 4; ++j4)
+                {
+                    const __m512i raw = _mm512_loadu_si512(nib_ptr + static_cast<size_t>(j4) * 64u);
+                    _mm512_store_si512(b_buf[slot][j4], _mm512_and_si512(raw, mask0f));
+                    _mm512_store_si512(b_buf[slot][j4 + 4], _mm512_and_si512(_mm512_srli_epi16(raw, 4), mask0f));
+                }
+            };
+            auto launch0 = [&](int kb) __attribute__((always_inline)) {
+                _tile_zero(0);
+                _tile_loadd(4, a_amx + static_cast<size_t>(kb) * 512u, 32);
+                _tile_loadd(5, b_buf[0][0], 64);
+                _tile_dpbssd(0, 4, 5);
+            };
+            auto launch1 = [&](int kb) __attribute__((always_inline)) {
+                _tile_zero(1);
+                _tile_loadd(6, a_amx + static_cast<size_t>(kb) * 512u, 32);
+                _tile_loadd(7, b_buf[1][0], 64);
+                _tile_dpbssd(1, 6, 7);
+            };
 
             for (int ti = 0; ti < tile_count; ++ti)
             {
@@ -2506,85 +3184,66 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                 for (int r = 0; r < FixedM; ++r)
                     acc[r] = _mm512_setzero_ps();
 
-                for (int kp = 0; kp < pairs; ++kp, p += kPairBytes)
-                {
-                    const uint8_t *pf_u8 = p + 3u * kPairBytes;
-                    if (pf_u8 + kPairBytes <= stream_end)
-                    {
-                        const char *pf = reinterpret_cast<const char *>(pf_u8);
-                        _mm_prefetch(pf + 0u, _MM_HINT_T1);
-                        _mm_prefetch(pf + 128u, _MM_HINT_T1);
-                        _mm_prefetch(pf + 256u, _MM_HINT_T1);
-                        _mm_prefetch(pf + 384u, _MM_HINT_T1);
-                        _mm_prefetch(pf + 512u, _MM_HINT_T1);
-                    }
-                    for (int j4 = 0; j4 < 4; ++j4)
-                    {
-                        const __m512i raw0 = _mm512_loadu_si512(p + static_cast<size_t>(j4) * 64u);
-                        _mm512_store_si512(b_buf[0][j4], _mm512_and_si512(raw0, mask0f));
-                        _mm512_store_si512(b_buf[0][j4 + 4], _mm512_and_si512(_mm512_srli_epi16(raw0, 4), mask0f));
-                        const __m512i raw1 = _mm512_loadu_si512(p + 256u + static_cast<size_t>(j4) * 64u);
-                        _mm512_store_si512(b_buf[1][j4], _mm512_and_si512(raw1, mask0f));
-                        _mm512_store_si512(b_buf[1][j4 + 4], _mm512_and_si512(_mm512_srli_epi16(raw1, 4), mask0f));
-                    }
-                    const int kb0 = kp * 2;
-                    const int kb1 = kb0 + 1;
-                    _tile_zero(0);
-                    _tile_zero(1);
-                    _tile_loadd(4, a_amx + static_cast<size_t>(kb0) * 512u, 32);
-                    _tile_loadd(5, b_buf[0][0], 64);
-                    _tile_loadd(6, a_amx + static_cast<size_t>(kb1) * 512u, 32);
-                    _tile_loadd(7, b_buf[1][0], 64);
-                    _tile_dpbssd(0, 4, 5);
-                    _tile_dpbssd(1, 6, 7);
-                    _tile_stored(0, c_buf[0][0], 64);
-                    _tile_stored(1, c_buf[1][0], 64);
-
-                    const __m512 dw0 = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(p + 512u)));
-                    const __m512 dw1 = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(p + 544u)));
-                    const float *da0 = da_amx + static_cast<size_t>(kb0) * 16u;
-                    const float *n80 = neg8_amx + static_cast<size_t>(kb0) * 16u;
-                    const float *da1 = da_amx + static_cast<size_t>(kb1) * 16u;
-                    const float *n81 = neg8_amx + static_cast<size_t>(kb1) * 16u;
-
-#pragma GCC unroll 16
-                    for (int r = 0; r < FixedM; ++r)
-                    {
-                        const __m512 inner0 = _mm512_fmadd_ps(
-                            _mm512_cvtepi32_ps(_mm512_load_si512(c_buf[0][r])),
-                            _mm512_set1_ps(da0[r]), _mm512_set1_ps(n80[r]));
-                        acc[r] = _mm512_fmadd_ps(dw0, inner0, acc[r]);
-                        const __m512 inner1 = _mm512_fmadd_ps(
-                            _mm512_cvtepi32_ps(_mm512_load_si512(c_buf[1][r])),
-                            _mm512_set1_ps(da1[r]), _mm512_set1_ps(n81[r]));
-                        acc[r] = _mm512_fmadd_ps(dw1, inner1, acc[r]);
-                    }
-                }
-                if ((bpr & 1) != 0)
-                {
-                    const int kb = bpr - 1;
-                    for (int j4 = 0; j4 < 4; ++j4)
-                    {
-                        const __m512i raw0 = _mm512_loadu_si512(p + static_cast<size_t>(j4) * 64u);
-                        _mm512_store_si512(b_buf[0][j4], _mm512_and_si512(raw0, mask0f));
-                        _mm512_store_si512(b_buf[0][j4 + 4], _mm512_and_si512(_mm512_srli_epi16(raw0, 4), mask0f));
-                    }
-                    _tile_zero(0);
-                    _tile_loadd(4, a_amx + static_cast<size_t>(kb) * 512u, 32);
-                    _tile_loadd(5, b_buf[0][0], 64);
-                    _tile_dpbssd(0, 4, 5);
-                    _tile_stored(0, c_buf[0][0], 64);
-                    const __m512 dw = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(p + 256u)));
-                    const float *da = da_amx + static_cast<size_t>(kb) * 16u;
-                    const float *n8 = neg8_amx + static_cast<size_t>(kb) * 16u;
+                auto drain = [&](int slot, int kb, const uint8_t *dw_ptr) __attribute__((always_inline)) {
+                    const __m512 dw = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(dw_ptr)));
+                    const float *const da = da_amx + static_cast<size_t>(kb) * 16u;
+                    const float *const n8 = neg8_amx + static_cast<size_t>(kb) * 16u;
 #pragma GCC unroll 16
                     for (int r = 0; r < FixedM; ++r)
                     {
                         const __m512 inner = _mm512_fmadd_ps(
-                            _mm512_cvtepi32_ps(_mm512_load_si512(c_buf[0][r])),
+                            _mm512_cvtepi32_ps(_mm512_load_si512(c_buf[slot][r])),
                             _mm512_set1_ps(da[r]), _mm512_set1_ps(n8[r]));
                         acc[r] = _mm512_fmadd_ps(dw, inner, acc[r]);
                     }
+                };
+
+                if (pairs > 0)
+                {
+                    prefetch_pair(p);
+                    unpack_b(0, p);
+                    launch0(0);
+                    for (int kp = 0; kp < pairs; ++kp)
+                    {
+                        const int kb0 = kp * 2;
+                        const int kb1 = kb0 + 1;
+                        unpack_b(1, p + 256u);
+                        launch1(kb1);
+                        _tile_stored(0, c_buf[0][0], 64);
+                        drain(0, kb0, p + 512u);
+
+                        const uint8_t *const p_next = p + kPairBytes;
+                        if (kp + 1 < pairs)
+                        {
+                            prefetch_pair(p_next);
+                            unpack_b(0, p_next);
+                            launch0(kb1 + 1);
+                            _tile_stored(1, c_buf[1][0], 64);
+                            drain(1, kb1, p + 544u);
+                        }
+                        else if ((bpr & 1) != 0)
+                        {
+                            unpack_b(0, p_next);
+                            launch0(bpr - 1);
+                            _tile_stored(1, c_buf[1][0], 64);
+                            drain(1, kb1, p + 544u);
+                            _tile_stored(0, c_buf[0][0], 64);
+                            drain(0, bpr - 1, p_next + 256u);
+                        }
+                        else
+                        {
+                            _tile_stored(1, c_buf[1][0], 64);
+                            drain(1, kb1, p + 544u);
+                        }
+                        p = p_next;
+                    }
+                }
+                else if ((bpr & 1) != 0)
+                {
+                    unpack_b(0, p);
+                    launch0(0);
+                    _tile_stored(0, c_buf[0][0], 64);
+                    drain(0, 0, p + 256u);
                 }
 #pragma GCC unroll 16
                 for (int r = 0; r < FixedM; ++r)
@@ -2964,7 +3623,8 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
         const int16_t *low_pair_base,
         const float *scale_pair_base,
         bool use_nt_store,
-        const PrepackedAMXInputView *prepacked_a) noexcept
+        const PrepackedAMXInputView *prepacked_a,
+        bool output_is_chunk_local) noexcept
     {
         if (live_rows <= 0 || cols_in_chunk <= 0)
             return true;
@@ -2976,7 +3636,8 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
         {
             runQ8DirectTwoTermChunkAMX(
                 packed, primary_base, residual_base, scale_pair_base,
-                output, output_ldc, live_rows, chunk, cols_in_chunk, use_nt_store, prepacked_a);
+                output, output_ldc, live_rows, chunk, cols_in_chunk, use_nt_store, prepacked_a,
+                output_is_chunk_local);
             return true;
         }
 
@@ -3046,7 +3707,9 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
         if (!ok)
             return false;
 
-        const size_t col_off = static_cast<size_t>(chunk) * static_cast<size_t>(kPanelChunkColsAMX);
+        const size_t col_off = output_is_chunk_local
+            ? size_t{0}
+            : static_cast<size_t>(chunk) * static_cast<size_t>(kPanelChunkColsAMX);
         for (int r = 0; r < live_rows; ++r)
         {
             float *dst = output + static_cast<size_t>(r) * output_ldc + col_off;
@@ -3100,6 +3763,10 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                 a_amx, da_amx, neg8_amx, bpr, m_tile, out_tiles);
         else if (m_tile <= 8)
             dotQ4ShadowTile16BatchAMXImpl<8>(
+                tiles_base, tile_stride_bytes, tile_begin, tile_count, stream_end,
+                a_amx, da_amx, neg8_amx, bpr, m_tile, out_tiles);
+        else if (m_tile <= 12)
+            dotQ4ShadowTile16BatchAMXImpl<12>(
                 tiles_base, tile_stride_bytes, tile_begin, tile_count, stream_end,
                 a_amx, da_amx, neg8_amx, bpr, m_tile, out_tiles);
         else
@@ -3162,7 +3829,7 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
     bool runCodebookTwoTermChunkPanelAMX(
         const CPUNativeQuantisedPackedWeights &, const Q8_1Block *, const Q8_1Block *,
         float *, size_t, int, int, int, const int16_t *, const float *, bool,
-        const PrepackedAMXInputView *) noexcept
+        const PrepackedAMXInputView *, bool) noexcept
     {
         return false;
     }

@@ -54,6 +54,24 @@ foreach(cpu_mk_isa IN LISTS cpu_mk_isa_cells)
             "LLAMINAR_SKIP_ROCM_STARTUP=1" "LLAMINAR_ISA_LEVEL=${cpu_mk_runtime}")
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS ${cpu_strip_test_name})
 endforeach()
+if(LLAMINAR_CPU_ISA_UPPER STREQUAL "AMX")
+    add_v2_test(V2_Integration_RetainedCPUMegakernelReplay_amx
+        COMMAND $<TARGET_FILE:v2_test_retained_cpu_megakernel_replay>
+        LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;AMX;Qwen4Exp;MoE;Replay;Regression"
+        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 60
+        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1" "LLAMINAR_SKIP_CUDA_STARTUP=1"
+            "LLAMINAR_SKIP_ROCM_STARTUP=1" "LLAMINAR_ISA_LEVEL=avx512" "LLAMINAR_CPU_AMX=1")
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_RetainedCPUMegakernelReplay_amx)
+
+    add_v2_test(V2_Integration_CPUGroupedMoESkewedWholeExpertStripReplay_amx
+        COMMAND $<TARGET_FILE:v2_test_retained_cpu_megakernel_replay>
+            --gtest_filter=RetainedCPUMegakernelReplay.GroupedMoESkewedWholeExpertStripReplay
+        LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;AMX;MoE;ByteExact;Replay;Regression"
+        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 20
+        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1" "LLAMINAR_SKIP_CUDA_STARTUP=1"
+            "LLAMINAR_SKIP_ROCM_STARTUP=1" "LLAMINAR_ISA_LEVEL=avx512" "LLAMINAR_CPU_AMX=1")
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CPUGroupedMoESkewedWholeExpertStripReplay_amx)
+endif()
 
 add_executable(v2_test_cpu_mtp0_sidecar_replay
     unit/execution/qwen4exp/Test__CPUMTP0SidecarReplay.cpp
@@ -86,3 +104,12 @@ foreach(cpu_mk_isa IN LISTS cpu_mk_isa_cells)
             "LLAMINAR_SKIP_ROCM_STARTUP=1" "LLAMINAR_ISA_LEVEL=${cpu_mk_runtime}")
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS ${cpu_mtp0_test_name})
 endforeach()
+if(LLAMINAR_CPU_ISA_UPPER STREQUAL "AMX")
+    add_v2_test(V2_Integration_CPUMTP0SidecarReplay_amx
+        COMMAND $<TARGET_FILE:v2_test_cpu_mtp0_sidecar_replay>
+        LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;AMX;Qwen4Exp;MTP;Replay;Regression"
+        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 60
+        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1" "LLAMINAR_SKIP_CUDA_STARTUP=1"
+            "LLAMINAR_SKIP_ROCM_STARTUP=1" "LLAMINAR_ISA_LEVEL=avx512" "LLAMINAR_CPU_AMX=1")
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CPUMTP0SidecarReplay_amx)
+endif()

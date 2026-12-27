@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 #include "CPUNativeQuantisedPackedWeights.h"
 #include "tensors/BlockStructures.h"
@@ -30,6 +31,7 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
 {
     inline constexpr int kPanelChunkColsAMX = 64;
     inline constexpr int kMaxPanelDepthAMX = 16;
+    inline constexpr int kMaxQuarterPanelDepthAMX = 48;
     inline constexpr int kMaxOuterBandAMX = 128;
 
     /** @brief Exact compile-time AMX codebook panel specialization kinds (all 23 codebooks). */
@@ -222,27 +224,30 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
         const bool gpu_aligned = (p.numerical_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert);
         switch (classifyCodebookPanelAMX(p))
         {
-        case PanelCodebookKindAMX::Q8_Direct:
-            return 6;
-        case PanelCodebookKindAMX::IQ4_NL:
-            return gpu_aligned ? 24 : 8;
-        case PanelCodebookKindAMX::IQ4_XS:
-        case PanelCodebookKindAMX::IQ2_XXS:
-            return gpu_aligned ? 32 : 12;
-        case PanelCodebookKindAMX::Q5_K:
-            return gpu_aligned ? 48 : 24;
-        case PanelCodebookKindAMX::Q4_K:
-        case PanelCodebookKindAMX::Q4_0:
-        case PanelCodebookKindAMX::Q4_1:
-        case PanelCodebookKindAMX::Q5_0:
-        case PanelCodebookKindAMX::Q5_1:
         case PanelCodebookKindAMX::Q2_0:
         case PanelCodebookKindAMX::MXFP4:
-        case PanelCodebookKindAMX::IQ1_S:
-            return gpu_aligned ? 48 : 26;
+            return 8;
+        case PanelCodebookKindAMX::Q8_Direct:
+            return gpu_aligned ? 32 : 10;
+        case PanelCodebookKindAMX::Q5_0:
+        case PanelCodebookKindAMX::Q5_1:
+            return gpu_aligned ? 40 : 10;
+        case PanelCodebookKindAMX::Q4_0:
+        case PanelCodebookKindAMX::Q4_1:
+        case PanelCodebookKindAMX::IQ4_NL:
+        case PanelCodebookKindAMX::Q5_K:
+        case PanelCodebookKindAMX::IQ2_XXS:
         case PanelCodebookKindAMX::IQ3_S:
         case PanelCodebookKindAMX::IQ3_XXS:
-            return gpu_aligned ? 48 : 24;
+        case PanelCodebookKindAMX::IQ1_S:
+            if (gpu_aligned)
+                return (p.blocks_per_row < 32) ? 0x7fffffff : 48;
+            return 8;
+        case PanelCodebookKindAMX::Q4_K:
+        case PanelCodebookKindAMX::IQ4_XS:
+            if (gpu_aligned)
+                return (p.blocks_per_row < 32) ? 0x7fffffff : 48;
+            return 14;
         // 16-element DualScale sub-blocks utilize only 25% of AMX's 64B K-width per tdpbssd
         // while AVX-512 VNNI utilizes 100% of 512b vectors; route DualScale inference to AVX-512
         // while keeping all 6 DualScale AMX kernels intact and 0-ULP parity-verified.
@@ -276,7 +281,8 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
     struct AMXCacheTilingPlan
     {
         int k_burst = 2;                     ///< Concurrent TMUL blocks per burst (2 across SingleScale/Q8/DualScale)
-        int k_slice_depth = 8;               ///< Blocks unpacked per 1-z L1d K-slice (multiple of 4, in [4, 16])
+        int k_slice_depth = 8;               ///< Blocks unpacked per all-z / DualScale L1d K-slice (multiple of 4, in [4, 16])
+        int k_quarter_depth = 32;            ///< Blocks unpacked per 1-quarter L1d K-slice for M > 24 (multiple of 8, in [8, 48])
         int outer_band_rows = 96;            ///< Rows sharing one 1-z weight unpack (L1d+L2-bounded, multiple of 16, in [16, 256])
         int l2_task_band_rows = 128;         ///< OpenMP task row band keeping A_q8 + aux inside L2 (multiple of 16, in [16, 512])
         int prefetch_blocks = 2;             ///< Software prefetch lookahead in 32-element K blocks
@@ -345,7 +351,9 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
      *
      * Keeps `band_tiles * k_slice_depth * 576B (A_slice) + 1z_panel + c_buf` strictly inside
      * effective private L1d so ALL 4 `z` subchunks hit L1d on `A` without thrashing, while
-     * `l2_task_band_rows` bounds OpenMP task A working sets inside effective private L2.
+     * `k_quarter_depth` pins a compact 1-quarter panel (20 KiB at Depth=32 on 48 KiB L1d) across
+     * row strips for `M > 24` to cut `out_buf` reloads 4x, and `l2_task_band_rows` bounds OpenMP
+     * task A working sets inside effective private L2.
      */
     [[nodiscard]] inline constexpr AMXCacheTilingPlan computeAMXCacheTilingPlan(
         const DetectedCacheSizesAMX &cache,
@@ -361,10 +369,8 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
         const size_t eff_l1 = std::max<size_t>(size_t{16u * 1024u}, raw_l1 / active_smt);
         const size_t eff_l2 = std::max<size_t>(size_t{128u * 1024u}, raw_l2 / active_smt);
 
-        // 1. 1-z K-slice depth: size the 1-z contiguous weight slice so 1z_panel + multi-tile A_slice
-        //    fit strictly inside private L1d (e.g. depth=8, outer_band=96 on 48 KiB L1d; depth=12 on 64 KiB;
-        //    depth=4 on 32 KiB / SMT-2). Q8_Direct packs 1-z into a contiguous 576 B/block SingleZPanelAMX
-        //    for multi-tile bands (eliminating stride-256 tileloadd stalls and repeated FP16 scale conversions).
+        // 1a. All-z / DualScale K-slice depth: size compact all-z / DualScale panel so panel + A_slice
+        //     fit strictly inside private L1d (depth=8 on 48 KiB L1d, 12 on 64 KiB, 4 on 32 KiB / SMT-2).
         const size_t bytes_per_block_1z = is_q8_direct
             ? size_t{1152u}   // 1z contiguous Q8_0 panel (576 B) + A margin -> depth=8 on 48K, 12 on 64K, 4 on 32K
             : (is_dual_scale
@@ -375,14 +381,22 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
         const int aligned_depth = (raw_depth / 4) * 4;
         const int k_slice_depth = std::clamp(aligned_depth, 4, kMaxPanelDepthAMX);
 
+        // 1b. Quarter-major single-z K-slice depth for large M > 24 and large-K Q8_Direct:
+        //     45% of effective private L1d -> depth=32 (20 KiB) on 48 KiB SPR/EMR, 40/48 on 64 KiB GNR,
+        //     16 on 32 KiB / SMT-2, 8 on 16 KiB floor — always aligned to 8-block superblocks.
+        const size_t q_bytes_per_block = is_q8_direct ? size_t{576u} : size_t{640u};
+        const size_t l1_quarter_budget = (eff_l1 * 45u) / 100u;
+        const int raw_q_depth = static_cast<int>(l1_quarter_budget / q_bytes_per_block);
+        const int aligned_q_depth = (raw_q_depth / 8) * 8;
+        const int k_quarter_depth = std::clamp(aligned_q_depth, 8, kMaxQuarterPanelDepthAMX);
+
         // 2. TMUL accumulator burst width: burst=2 across all codebook families.
         //    SingleScale/Q8 use tmm0/1 (2 KiB c_buf); DualScale uses tmm0..3 for 2 blocks of lo+hi (4 KiB c_buf).
         const int k_burst = 2;
 
-        // 3. Outer row band (aligned to 16): keep the 1-z unpacked weight panel (4.5-6.5 KiB)
-        //    pinned in L1d while sizing the active A_q8 slice + row outputs to effective L2
-        //    so wide strips (e.g. M=97..224 hot MoE bands and dense prefill) decode weights 1.0x
-        //    instead of redundantly re-decoding weights every 96 rows.
+        // 3. Outer row band (aligned to 16): keep the 1-z unpacked weight panel pinned in L1d
+        //    while sizing the active A_q8 slice + row outputs to effective L2 so wide strips
+        //    (e.g. M=97..224 hot MoE bands and dense prefill) decode weights 1.0x.
         const size_t safe_kb = static_cast<size_t>(k_blocks > 0 ? k_blocks : 1);
         const size_t bytes_per_row_l2 = safe_kb * 44u + kPanelChunkColsAMX * sizeof(float);
         const size_t l2_band_budget = (eff_l2 * 35u) / 100u;
@@ -409,6 +423,7 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
         return AMXCacheTilingPlan{
             .k_burst = k_burst,
             .k_slice_depth = k_slice_depth,
+            .k_quarter_depth = k_quarter_depth,
             .outer_band_rows = outer_band_rows,
             .l2_task_band_rows = l2_task_band_rows,
             .prefetch_blocks = prefetch_blocks,
@@ -549,6 +564,154 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
         int32_t *dst_sum0 = nullptr,
         int32_t *dst_sum1 = nullptr) noexcept;
 
+    /**
+     * @brief Reusable grow-only backing storage for pre-packed AMX activation tiles.
+     *
+     * Shared by GroupedMoE, TwoTermQ8 ResidualCorrection, and SP-HC prefill so each
+     * worker or parallel team packs activations once per projection/band rather than
+     * per 64-column chunk. Contains zero SIMD types for clean cross-ISA compilation.
+     */
+    struct AMXPrepackBuffer
+    {
+        std::vector<int8_t> a_q8;
+        std::vector<float> sa;
+        std::vector<float> sf;
+        std::vector<float> ssa;
+        std::vector<int32_t> s0;
+        std::vector<int32_t> s1;
+
+        void ensure(size_t total_blks, bool need_sum, bool need_low)
+        {
+            if (a_q8.size() < total_blks * 512u) a_q8.resize(total_blks * 512u);
+            if (sa.size() < total_blks * 16u) sa.resize(total_blks * 16u);
+            if (need_sum)
+            {
+                if (sf.size() < total_blks * 16u) sf.resize(total_blks * 16u);
+                if (ssa.size() < total_blks * 16u) ssa.resize(total_blks * 16u);
+            }
+            if (need_low)
+            {
+                if (s0.size() < total_blks * 16u) s0.resize(total_blks * 16u);
+                if (s1.size() < total_blks * 16u) s1.resize(total_blks * 16u);
+            }
+        }
+
+        [[nodiscard]] PrepackedAMXInputView sliceView(
+            size_t blk_off, int rows, int k_blocks, bool need_sum, bool need_low) const noexcept
+        {
+            return PrepackedAMXInputView{
+                a_q8.data() + blk_off * 512u,
+                sa.data() + blk_off * 16u,
+                need_sum ? (sf.data() + blk_off * 16u) : nullptr,
+                need_sum ? (ssa.data() + blk_off * 16u) : nullptr,
+                need_low ? (s0.data() + blk_off * 16u) : nullptr,
+                need_low ? (s1.data() + blk_off * 16u) : nullptr,
+                rows,
+                k_blocks,
+                0};
+        }
+
+        [[nodiscard]] PrepackedAMXInputView packIndexed(
+            const Q8_1Block *const *row_ptrs,
+            const int16_t *const *low_ptrs,
+            const float *const *scale_ptrs,
+            int rows,
+            int k_blocks,
+            bool need_low,
+            bool need_sum = true) noexcept
+        {
+            const int nt = (rows + 15) >> 4;
+            const size_t nblk = static_cast<size_t>(nt) * static_cast<size_t>(k_blocks);
+            ensure(nblk, need_sum, need_low);
+            packAMXIndexedRows(
+                row_ptrs, low_ptrs, scale_ptrs, rows, k_blocks,
+                a_q8.data(), sa.data(),
+                need_sum ? sf.data() : nullptr, need_sum ? ssa.data() : nullptr,
+                need_low ? s0.data() : nullptr, need_low ? s1.data() : nullptr);
+            return sliceView(0u, rows, k_blocks, need_sum, need_low);
+        }
+
+        [[nodiscard]] PrepackedAMXInputView packTwoTerm(
+            const Q8_1Block *primary_base,
+            const Q8_1Block *residual_base,
+            const int16_t *low_pair_base,
+            const float *scale_pair_base,
+            int live_rows,
+            int k_blocks,
+            bool need_low,
+            bool need_sum) noexcept
+        {
+            const int num_ptiles = (live_rows + 7) >> 3;
+            const size_t nblk = static_cast<size_t>(num_ptiles) * static_cast<size_t>(k_blocks);
+            ensure(nblk, need_sum, need_low);
+            for (int pt = 0; pt < num_ptiles; ++pt)
+            {
+                const int r0_pair = pt * 8;
+                const int pr = std::min(8, live_rows - r0_pair);
+                const size_t dst_blk = static_cast<size_t>(pt) * static_cast<size_t>(k_blocks);
+                packAMXTwoTermTile(
+                    primary_base + static_cast<size_t>(r0_pair) * static_cast<size_t>(k_blocks),
+                    residual_base + static_cast<size_t>(r0_pair) * static_cast<size_t>(k_blocks),
+                    low_pair_base ? (low_pair_base + static_cast<size_t>(2 * r0_pair) * static_cast<size_t>(k_blocks)) : nullptr,
+                    scale_pair_base ? (scale_pair_base + static_cast<size_t>(2 * r0_pair) * static_cast<size_t>(k_blocks)) : nullptr,
+                    pr,
+                    k_blocks,
+                    a_q8.data() + dst_blk * 512u,
+                    sa.data() + dst_blk * 16u,
+                    need_sum ? (sf.data() + dst_blk * 16u) : nullptr,
+                    need_sum ? (ssa.data() + dst_blk * 16u) : nullptr,
+                    need_low ? (s0.data() + dst_blk * 16u) : nullptr,
+                    need_low ? (s1.data() + dst_blk * 16u) : nullptr);
+            }
+            return sliceView(0u, live_rows * 2, k_blocks, need_sum, need_low);
+        }
+
+        [[nodiscard]] const PrepackedAMXInputView *tryPackSingle(
+            const CPUNativeQuantisedPackedWeights *w,
+            const Q8_1Block *const *row_ptrs,
+            const int16_t *const *low_ptrs,
+            const float *const *scale_ptrs,
+            int rows,
+            int k_blocks,
+            int chunk_count,
+            ISALevel isa,
+            PrepackedAMXInputView &out_view) noexcept
+        {
+            if (chunk_count < 2 || !w || !canUseCodebookPanelAMX(*w, isa) ||
+                rows < codebookPanelMinRowsAMX(*w))
+            {
+                return nullptr;
+            }
+            out_view = packIndexed(
+                row_ptrs, low_ptrs, scale_ptrs, rows, k_blocks,
+                codebookPanelNeedsLowHalfSumAMX(*w), codebookPanelNeedsSumAMX(*w));
+            return &out_view;
+        }
+
+        [[nodiscard]] const PrepackedAMXInputView *tryPackPair(
+            const CPUNativeQuantisedPackedWeights *w0,
+            const CPUNativeQuantisedPackedWeights *w1,
+            const Q8_1Block *const *row_ptrs,
+            const int16_t *const *low_ptrs,
+            const float *const *scale_ptrs,
+            int rows,
+            int k_blocks,
+            ISALevel isa,
+            PrepackedAMXInputView &out_view) noexcept
+        {
+            const bool a0 = w0 && canUseCodebookPanelAMX(*w0, isa) && rows >= codebookPanelMinRowsAMX(*w0);
+            const bool a1 = w1 && canUseCodebookPanelAMX(*w1, isa) && rows >= codebookPanelMinRowsAMX(*w1);
+            if (!a0 && !a1)
+                return nullptr;
+            const bool need_low =
+                (a0 && codebookPanelNeedsLowHalfSumAMX(*w0)) || (a1 && codebookPanelNeedsLowHalfSumAMX(*w1));
+            const bool need_sum =
+                (a0 && codebookPanelNeedsSumAMX(*w0)) || (a1 && codebookPanelNeedsSumAMX(*w1));
+            out_view = packIndexed(row_ptrs, low_ptrs, scale_ptrs, rows, k_blocks, need_low, need_sum);
+            return &out_view;
+        }
+    };
+
     // =========================================================================
     // Five Unified 0-ULP AMX-INT8 Entrypoints (implemented in .cpp)
     // =========================================================================
@@ -618,7 +781,8 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
         const int16_t *low_pair_base = nullptr,
         const float *scale_pair_base = nullptr,
         bool use_nt_store = false,
-        const PrepackedAMXInputView *prepacked_a = nullptr) noexcept;
+        const PrepackedAMXInputView *prepacked_a = nullptr,
+        bool output_is_chunk_local = false) noexcept;
 
     /**
      * @brief Entrypoint 5: Single-pass 16-row AMX-INT8 Q4_0 shadow scan over one 16-col tile.

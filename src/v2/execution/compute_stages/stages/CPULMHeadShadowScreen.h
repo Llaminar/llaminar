@@ -292,6 +292,10 @@ namespace llaminar2::cpu::lm_head_shadow
             AlignedVector<std::int32_t> hi_pack;   ///< `[max_strips * bpr * 4 * 8]`.
             AlignedVector<float> da_pack;          ///< `[max_strips * bpr * 8]`.
             AlignedVector<float> neg8_pack;        ///< `[max_strips * bpr * 8]`.
+            // 16-row AMX tile layout `[amx_strip][kb][16 * 32]` populated once in parallel in Phase 1.
+            AlignedVector<std::int8_t> amx_a;      ///< `[max_amx_strips * bpr * 512]`.
+            AlignedVector<float> amx_da;           ///< `[max_amx_strips * bpr * 16]`.
+            AlignedVector<float> amx_neg8;         ///< `[max_amx_strips * bpr * 16]`.
             std::array<float, kMaxMultiRows> anorm{};
         };
 

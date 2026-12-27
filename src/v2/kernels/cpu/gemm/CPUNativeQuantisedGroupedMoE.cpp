@@ -1860,53 +1860,6 @@ namespace
     }
 #endif // __AVX512F__ && __AVX512VNNI__ && __AVX512BW__
 
-#if LLAMINAR_COMPILED_WITH_AMX
-    struct ThreadAMXPrepackScratch
-    {
-        std::vector<int8_t> a_q8;
-        std::vector<float> sa;
-        std::vector<float> sf;
-        std::vector<float> ssa;
-        std::vector<int32_t> s0;
-        std::vector<int32_t> s1;
-
-        codebook_panels_amx::PrepackedAMXInputView pack(
-            const Q8_1Block *const *row_ptrs,
-            const int16_t *const *low_ptrs,
-            const float *const *scale_ptrs,
-            int rows,
-            int k_blocks,
-            bool need_low,
-            bool need_sum = true) noexcept
-        {
-            const int nt = (rows + 15) >> 4;
-            const size_t nblk = static_cast<size_t>(nt) * static_cast<size_t>(k_blocks);
-            if (a_q8.size() < nblk * 512u) a_q8.resize(nblk * 512u);
-            if (sa.size() < nblk * 16u) sa.resize(nblk * 16u);
-            if (need_sum)
-            {
-                if (sf.size() < nblk * 16u) sf.resize(nblk * 16u);
-                if (ssa.size() < nblk * 16u) ssa.resize(nblk * 16u);
-            }
-            if (need_low)
-            {
-                if (s0.size() < nblk * 16u) s0.resize(nblk * 16u);
-                if (s1.size() < nblk * 16u) s1.resize(nblk * 16u);
-            }
-            codebook_panels_amx::packAMXIndexedRows(
-                row_ptrs, low_ptrs, scale_ptrs, rows, k_blocks,
-                a_q8.data(), sa.data(),
-                need_sum ? sf.data() : nullptr, need_sum ? ssa.data() : nullptr,
-                need_low ? s0.data() : nullptr, need_low ? s1.data() : nullptr);
-            return codebook_panels_amx::PrepackedAMXInputView{
-                a_q8.data(), sa.data(),
-                need_sum ? sf.data() : nullptr, need_sum ? ssa.data() : nullptr,
-                need_low ? s0.data() : nullptr, need_low ? s1.data() : nullptr,
-                rows, k_blocks, 0};
-        }
-    };
-#endif
-
     /**
      * @brief Compute one 64-column chunk for a strip of `strip_rows <= 32` rows
      *        in exact ascending K-partition FP32 reduction order.
@@ -4335,9 +4288,7 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
         thread_local std::vector<HotBandAMXMeta> hb_amx_metas;
         thread_local std::vector<codebook_panels_amx::PrepackedAMXInputView> hb_gu_views;
         thread_local std::vector<codebook_panels_amx::PrepackedAMXInputView> hb_dn_views;
-        thread_local std::vector<int8_t> hb_gu_a, hb_dn_a;
-        thread_local std::vector<float> hb_gu_sa, hb_gu_sf, hb_gu_ssa, hb_dn_sa, hb_dn_sf, hb_dn_ssa;
-        thread_local std::vector<int32_t> hb_gu_s0, hb_gu_s1, hb_dn_s0, hb_dn_s1;
+        thread_local codebook_panels_amx::AMXPrepackBuffer hb_gu_buf, hb_dn_buf;
         hb_amx_metas.clear();
         size_t hb_gu_total_blk = 0;
         size_t hb_dn_total_blk = 0;
@@ -4513,51 +4464,13 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
 #if LLAMINAR_COMPILED_WITH_AMX
         if (hb_gu_views.size() < num_hot_bands) hb_gu_views.resize(num_hot_bands);
         if (hb_dn_views.size() < num_hot_bands) hb_dn_views.resize(num_hot_bands);
-        if (any_hb_gu_amx)
-        {
-            if (hb_gu_a.size() < hb_gu_total_blk * 512u) hb_gu_a.resize(hb_gu_total_blk * 512u);
-            if (hb_gu_sa.size() < hb_gu_total_blk * 16u) hb_gu_sa.resize(hb_gu_total_blk * 16u);
-            if (any_hb_gu_sum)
-            {
-                if (hb_gu_sf.size() < hb_gu_total_blk * 16u) hb_gu_sf.resize(hb_gu_total_blk * 16u);
-                if (hb_gu_ssa.size() < hb_gu_total_blk * 16u) hb_gu_ssa.resize(hb_gu_total_blk * 16u);
-            }
-            if (any_hb_gu_low)
-            {
-                if (hb_gu_s0.size() < hb_gu_total_blk * 16u) hb_gu_s0.resize(hb_gu_total_blk * 16u);
-                if (hb_gu_s1.size() < hb_gu_total_blk * 16u) hb_gu_s1.resize(hb_gu_total_blk * 16u);
-            }
-        }
-        if (any_hb_dn_amx)
-        {
-            if (hb_dn_a.size() < hb_dn_total_blk * 512u) hb_dn_a.resize(hb_dn_total_blk * 512u);
-            if (hb_dn_sa.size() < hb_dn_total_blk * 16u) hb_dn_sa.resize(hb_dn_total_blk * 16u);
-            if (any_hb_dn_sum)
-            {
-                if (hb_dn_sf.size() < hb_dn_total_blk * 16u) hb_dn_sf.resize(hb_dn_total_blk * 16u);
-                if (hb_dn_ssa.size() < hb_dn_total_blk * 16u) hb_dn_ssa.resize(hb_dn_total_blk * 16u);
-            }
-            if (any_hb_dn_low)
-            {
-                if (hb_dn_s0.size() < hb_dn_total_blk * 16u) hb_dn_s0.resize(hb_dn_total_blk * 16u);
-                if (hb_dn_s1.size() < hb_dn_total_blk * 16u) hb_dn_s1.resize(hb_dn_total_blk * 16u);
-            }
-        }
+        if (any_hb_gu_amx) hb_gu_buf.ensure(hb_gu_total_blk, any_hb_gu_sum, any_hb_gu_low);
+        if (any_hb_dn_amx) hb_dn_buf.ensure(hb_dn_total_blk, any_hb_dn_sum, any_hb_dn_low);
         const HotBandAMXMeta *const hb_amx_ptr = hb_amx_metas.data();
         auto *const hb_gu_views_ptr = hb_gu_views.data();
         auto *const hb_dn_views_ptr = hb_dn_views.data();
-        int8_t *const hb_gu_a_ptr = any_hb_gu_amx ? hb_gu_a.data() : nullptr;
-        float *const hb_gu_sa_ptr = any_hb_gu_amx ? hb_gu_sa.data() : nullptr;
-        float *const hb_gu_sf_ptr = any_hb_gu_sum ? hb_gu_sf.data() : nullptr;
-        float *const hb_gu_ssa_ptr = any_hb_gu_sum ? hb_gu_ssa.data() : nullptr;
-        int32_t *const hb_gu_s0_ptr = any_hb_gu_low ? hb_gu_s0.data() : nullptr;
-        int32_t *const hb_gu_s1_ptr = any_hb_gu_low ? hb_gu_s1.data() : nullptr;
-        int8_t *const hb_dn_a_ptr = any_hb_dn_amx ? hb_dn_a.data() : nullptr;
-        float *const hb_dn_sa_ptr = any_hb_dn_amx ? hb_dn_sa.data() : nullptr;
-        float *const hb_dn_sf_ptr = any_hb_dn_sum ? hb_dn_sf.data() : nullptr;
-        float *const hb_dn_ssa_ptr = any_hb_dn_sum ? hb_dn_ssa.data() : nullptr;
-        int32_t *const hb_dn_s0_ptr = any_hb_dn_low ? hb_dn_s0.data() : nullptr;
-        int32_t *const hb_dn_s1_ptr = any_hb_dn_low ? hb_dn_s1.data() : nullptr;
+        auto *const hb_gu_buf_ptr = &hb_gu_buf;
+        auto *const hb_dn_buf_ptr = &hb_dn_buf;
 #endif
 
         int16_t *router_low_ptr = nullptr;
@@ -4699,17 +4612,17 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                         if (lows_p) lows_p[r] = router_low_ptr + boff;
                         if (scales_p) scales_p[r] = router_scale_ptr + boff;
                     }
-                    int8_t *const dst_a = hb_gu_a_ptr + hm.gu_blk_off * 512u;
-                    float *const dst_sa = hb_gu_sa_ptr + hm.gu_blk_off * 16u;
-                    float *const dst_sf = hm.gu_need_sum ? (hb_gu_sf_ptr + hm.gu_blk_off * 16u) : nullptr;
-                    float *const dst_ssa = hm.gu_need_sum ? (hb_gu_ssa_ptr + hm.gu_blk_off * 16u) : nullptr;
-                    int32_t *const dst_s0 = hm.gu_need_low ? (hb_gu_s0_ptr + hm.gu_blk_off * 16u) : nullptr;
-                    int32_t *const dst_s1 = hm.gu_need_low ? (hb_gu_s1_ptr + hm.gu_blk_off * 16u) : nullptr;
+                    int8_t *const dst_a = hb_gu_buf_ptr->a_q8.data() + hm.gu_blk_off * 512u;
+                    float *const dst_sa = hb_gu_buf_ptr->sa.data() + hm.gu_blk_off * 16u;
+                    float *const dst_sf = hm.gu_need_sum ? (hb_gu_buf_ptr->sf.data() + hm.gu_blk_off * 16u) : nullptr;
+                    float *const dst_ssa = hm.gu_need_sum ? (hb_gu_buf_ptr->ssa.data() + hm.gu_blk_off * 16u) : nullptr;
+                    int32_t *const dst_s0 = hm.gu_need_low ? (hb_gu_buf_ptr->s0.data() + hm.gu_blk_off * 16u) : nullptr;
+                    int32_t *const dst_s1 = hm.gu_need_low ? (hb_gu_buf_ptr->s1.data() + hm.gu_blk_off * 16u) : nullptr;
                     codebook_panels_amx::packAMXIndexedRows(
                         rows_p, lows_p, scales_p, sr, hm.gu_k_blocks,
                         dst_a, dst_sa, dst_sf, dst_ssa, dst_s0, dst_s1);
-                    hb_gu_views_ptr[hb] = codebook_panels_amx::PrepackedAMXInputView{
-                        dst_a, dst_sa, dst_sf, dst_ssa, dst_s0, dst_s1, sr, hm.gu_k_blocks, 0};
+                    hb_gu_views_ptr[hb] = hb_gu_buf_ptr->sliceView(
+                        hm.gu_blk_off, sr, hm.gu_k_blocks, hm.gu_need_sum, hm.gu_need_low);
                 }
                 // Implicit barrier publishes all hot-band Gate/Up AMX prepacks across workers.
             }
@@ -4809,12 +4722,12 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                                 ? (act_scale_ptr + static_cast<size_t>(exp_base + hm.strip_begin) * static_cast<size_t>(activation_blocks_per_row))
                                 : nullptr;
                         const int nt = (hm.strip_rows + 15) >> 4;
-                        int8_t *const dst_a = hb_dn_a_ptr + hm.dn_blk_off * 512u;
-                        float *const dst_sa = hb_dn_sa_ptr + hm.dn_blk_off * 16u;
-                        float *const dst_sf = hm.dn_need_sum ? (hb_dn_sf_ptr + hm.dn_blk_off * 16u) : nullptr;
-                        float *const dst_ssa = hm.dn_need_sum ? (hb_dn_ssa_ptr + hm.dn_blk_off * 16u) : nullptr;
-                        int32_t *const dst_s0 = hm.dn_need_low ? (hb_dn_s0_ptr + hm.dn_blk_off * 16u) : nullptr;
-                        int32_t *const dst_s1 = hm.dn_need_low ? (hb_dn_s1_ptr + hm.dn_blk_off * 16u) : nullptr;
+                        int8_t *const dst_a = hb_dn_buf_ptr->a_q8.data() + hm.dn_blk_off * 512u;
+                        float *const dst_sa = hb_dn_buf_ptr->sa.data() + hm.dn_blk_off * 16u;
+                        float *const dst_sf = hm.dn_need_sum ? (hb_dn_buf_ptr->sf.data() + hm.dn_blk_off * 16u) : nullptr;
+                        float *const dst_ssa = hm.dn_need_sum ? (hb_dn_buf_ptr->ssa.data() + hm.dn_blk_off * 16u) : nullptr;
+                        int32_t *const dst_s0 = hm.dn_need_low ? (hb_dn_buf_ptr->s0.data() + hm.dn_blk_off * 16u) : nullptr;
+                        int32_t *const dst_s1 = hm.dn_need_low ? (hb_dn_buf_ptr->s1.data() + hm.dn_blk_off * 16u) : nullptr;
                         for (int t = 0; t < nt; ++t)
                         {
                             const int r0 = t * 16;
@@ -4833,8 +4746,8 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                                 dst_s0 ? (dst_s0 + dst_blk * 16u) : nullptr,
                                 dst_s1 ? (dst_s1 + dst_blk * 16u) : nullptr);
                         }
-                        hb_dn_views_ptr[hb] = codebook_panels_amx::PrepackedAMXInputView{
-                            dst_a, dst_sa, dst_sf, dst_ssa, dst_s0, dst_s1, hm.strip_rows, hm.dn_k_blocks, 0};
+                        hb_dn_views_ptr[hb] = hb_dn_buf_ptr->sliceView(
+                            hm.dn_blk_off, hm.strip_rows, hm.dn_k_blocks, hm.dn_need_sum, hm.dn_need_low);
                     }
 #endif
                     while (qs->publish_lock.test_and_set(std::memory_order_acquire))
@@ -4972,31 +4885,15 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                     }
                 };
 #if LLAMINAR_COMPILED_WITH_AMX
-                thread_local ThreadAMXPrepackScratch tl_cold_pre;
-                const bool g_amx = g_info.packed &&
-                    codebook_panels_amx::canUseCodebookPanelAMX(*g_info.packed, isa) &&
-                    sr >= codebook_panels_amx::codebookPanelMinRowsAMX(*g_info.packed);
-                const bool u_amx = u_info.packed &&
-                    codebook_panels_amx::canUseCodebookPanelAMX(*u_info.packed, isa) &&
-                    sr >= codebook_panels_amx::codebookPanelMinRowsAMX(*u_info.packed);
-                if (g_amx || u_amx)
-                {
-                    const bool need_low =
-                        (g_amx && codebook_panels_amx::codebookPanelNeedsLowHalfSumAMX(*g_info.packed)) ||
-                        (u_amx && codebook_panels_amx::codebookPanelNeedsLowHalfSumAMX(*u_info.packed));
-                    const bool need_sum =
-                        (g_amx && codebook_panels_amx::codebookPanelNeedsSumAMX(*g_info.packed)) ||
-                        (u_amx && codebook_panels_amx::codebookPanelNeedsSumAMX(*u_info.packed));
-                    const auto gu_view = tl_cold_pre.pack(
-                        in_rows, gu_aux.low_sum_ptrs, gu_aux.scale_ptrs, sr,
-                        std::max(g_info.k_blocks, u_info.k_blocks), need_low, need_sum);
-                    run_cold_gu(&gu_view);
-                }
-                else
+                thread_local codebook_panels_amx::AMXPrepackBuffer tl_cold_pre;
+                codebook_panels_amx::PrepackedAMXInputView gu_view{};
+                const auto *const gu_pre = tl_cold_pre.tryPackPair(
+                    g_info.packed, u_info.packed, in_rows, gu_aux.low_sum_ptrs, gu_aux.scale_ptrs,
+                    sr, std::max(g_info.k_blocks, u_info.k_blocks), isa, gu_view);
+                run_cold_gu(gu_pre);
+#else
+                run_cold_gu(nullptr);
 #endif
-                {
-                    run_cold_gu(nullptr);
-                }
                 const Q8_1Block *swiglu_rows[kStripMaxRows];
                 const int16_t *swiglu_low_rows[kStripMaxRows];
                 const float *swiglu_scale_rows[kStripMaxRows];
@@ -5040,25 +4937,14 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                     }
                 };
 #if LLAMINAR_COMPILED_WITH_AMX
-                if (d_info.packed &&
-                    codebook_panels_amx::canUseCodebookPanelAMX(*d_info.packed, isa) &&
-                    sr >= codebook_panels_amx::codebookPanelMinRowsAMX(*d_info.packed))
-                {
-                    codebook_panels_amx::PrepackedAMXInputView dn_view{};
-                    const codebook_panels_amx::PrepackedAMXInputView *dn_pre = nullptr;
-                    if (down_n_chunks >= 2)
-                    {
-                        dn_view = tl_cold_pre.pack(
-                            swiglu_rows, dn_aux.low_sum_ptrs, dn_aux.scale_ptrs, sr, d_info.k_blocks,
-                            codebook_panels_amx::codebookPanelNeedsLowHalfSumAMX(*d_info.packed),
-                            codebook_panels_amx::codebookPanelNeedsSumAMX(*d_info.packed));
-                        dn_pre = &dn_view;
-                    }
-                    run_cold_dn(dn_pre);
-                    return;
-                }
-#endif
+                codebook_panels_amx::PrepackedAMXInputView dn_view{};
+                const auto *const dn_pre = tl_cold_pre.tryPackSingle(
+                    d_info.packed, swiglu_rows, dn_aux.low_sum_ptrs, dn_aux.scale_ptrs,
+                    sr, d_info.k_blocks, down_n_chunks, isa, dn_view);
+                run_cold_dn(dn_pre);
+#else
                 run_cold_dn(nullptr);
+#endif
             };
 
             for (;;)
@@ -5308,31 +5194,15 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                     }
                 };
 #if LLAMINAR_COMPILED_WITH_AMX
-                thread_local ThreadAMXPrepackScratch tl_sp_pre;
-                const bool g_amx = g_info.packed &&
-                    codebook_panels_amx::canUseCodebookPanelAMX(*g_info.packed, isa) &&
-                    sr >= codebook_panels_amx::codebookPanelMinRowsAMX(*g_info.packed);
-                const bool u_amx = u_info.packed &&
-                    codebook_panels_amx::canUseCodebookPanelAMX(*u_info.packed, isa) &&
-                    sr >= codebook_panels_amx::codebookPanelMinRowsAMX(*u_info.packed);
-                if (g_amx || u_amx)
-                {
-                    const bool need_low =
-                        (g_amx && codebook_panels_amx::codebookPanelNeedsLowHalfSumAMX(*g_info.packed)) ||
-                        (u_amx && codebook_panels_amx::codebookPanelNeedsLowHalfSumAMX(*u_info.packed));
-                    const bool need_sum =
-                        (g_amx && codebook_panels_amx::codebookPanelNeedsSumAMX(*g_info.packed)) ||
-                        (u_amx && codebook_panels_amx::codebookPanelNeedsSumAMX(*u_info.packed));
-                    const auto sp_gu_view = tl_sp_pre.pack(
-                        in_rows, gu_aux.low_sum_ptrs, gu_aux.scale_ptrs, sr,
-                        std::max(g_info.k_blocks, u_info.k_blocks), need_low, need_sum);
-                    run_sp_gu(&sp_gu_view);
-                }
-                else
+                thread_local codebook_panels_amx::AMXPrepackBuffer tl_sp_pre;
+                codebook_panels_amx::PrepackedAMXInputView sp_gu_view{};
+                const auto *const sp_gu_pre = tl_sp_pre.tryPackPair(
+                    g_info.packed, u_info.packed, in_rows, gu_aux.low_sum_ptrs, gu_aux.scale_ptrs,
+                    sr, std::max(g_info.k_blocks, u_info.k_blocks), isa, sp_gu_view);
+                run_sp_gu(sp_gu_pre);
+#else
+                run_sp_gu(nullptr);
 #endif
-                {
-                    run_sp_gu(nullptr);
-                }
 
                 // Down consumes the exact freshly published L1d-hot Q8_1 rows immediately.
                 const auto &d_desc = down_desc_ptr[static_cast<size_t>(e)];
@@ -5386,27 +5256,14 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                     }
                 };
 #if LLAMINAR_COMPILED_WITH_AMX
-                if (d_info.packed &&
-                    codebook_panels_amx::canUseCodebookPanelAMX(*d_info.packed, isa) &&
-                    sr >= codebook_panels_amx::codebookPanelMinRowsAMX(*d_info.packed))
-                {
-                    codebook_panels_amx::PrepackedAMXInputView sp_dn_view{};
-                    const codebook_panels_amx::PrepackedAMXInputView *sp_dn_pre = nullptr;
-                    if (down_n_chunks >= 2)
-                    {
-                        sp_dn_view = tl_sp_pre.pack(
-                            swiglu_rows, dn_aux.low_sum_ptrs, dn_aux.scale_ptrs, sr, d_info.k_blocks,
-                            codebook_panels_amx::codebookPanelNeedsLowHalfSumAMX(*d_info.packed),
-                            codebook_panels_amx::codebookPanelNeedsSumAMX(*d_info.packed));
-                        sp_dn_pre = &sp_dn_view;
-                    }
-                    run_sp_dn(sp_dn_pre);
-                }
-                else
+                codebook_panels_amx::PrepackedAMXInputView sp_dn_view{};
+                const auto *const sp_dn_pre = tl_sp_pre.tryPackSingle(
+                    d_info.packed, swiglu_rows, dn_aux.low_sum_ptrs, dn_aux.scale_ptrs,
+                    sr, d_info.k_blocks, down_n_chunks, isa, sp_dn_view);
+                run_sp_dn(sp_dn_pre);
+#else
+                run_sp_dn(nullptr);
 #endif
-                {
-                    run_sp_dn(nullptr);
-                }
             }
         };
         OMP_WORKSHARE_REGION(run_single_pass);
@@ -6017,33 +5874,17 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                 const auto &g_info = gate_info_ptr[static_cast<size_t>(e)];
                 const auto &u_info = up_info_ptr[static_cast<size_t>(e)];
 #if LLAMINAR_COMPILED_WITH_AMX
-                thread_local ThreadAMXPrepackScratch tl_ft_pre;
-                const bool g_amx = g_info.packed &&
-                    codebook_panels_amx::canUseCodebookPanelAMX(*g_info.packed, isa) &&
-                    sr >= codebook_panels_amx::codebookPanelMinRowsAMX(*g_info.packed);
-                const bool u_amx = u_info.packed &&
-                    codebook_panels_amx::canUseCodebookPanelAMX(*u_info.packed, isa) &&
-                    sr >= codebook_panels_amx::codebookPanelMinRowsAMX(*u_info.packed);
-                if (g_amx || u_amx)
-                {
-                    const bool need_low =
-                        (g_amx && codebook_panels_amx::codebookPanelNeedsLowHalfSumAMX(*g_info.packed)) ||
-                        (u_amx && codebook_panels_amx::codebookPanelNeedsLowHalfSumAMX(*u_info.packed));
-                    const bool need_sum =
-                        (g_amx && codebook_panels_amx::codebookPanelNeedsSumAMX(*g_info.packed)) ||
-                        (u_amx && codebook_panels_amx::codebookPanelNeedsSumAMX(*u_info.packed));
-                    const auto ft_gu_view = tl_ft_pre.pack(
-                        in_rows, gu_aux.low_sum_ptrs, gu_aux.scale_ptrs, sr,
-                        std::max(g_info.k_blocks, u_info.k_blocks), need_low, need_sum);
-                    runStripChunkOrdered(g_info, in_rows, sr, gate_buf, chunk, cols, isa, purpose, gu_aux, &ft_gu_view);
-                    runStripChunkOrdered(u_info, in_rows, sr, up_buf, chunk, cols, isa, purpose, gu_aux, &ft_gu_view);
-                }
-                else
+                thread_local codebook_panels_amx::AMXPrepackBuffer tl_ft_pre;
+                codebook_panels_amx::PrepackedAMXInputView ft_gu_view{};
+                const auto *const ft_gu_pre = tl_ft_pre.tryPackPair(
+                    g_info.packed, u_info.packed, in_rows, gu_aux.low_sum_ptrs, gu_aux.scale_ptrs,
+                    sr, std::max(g_info.k_blocks, u_info.k_blocks), isa, ft_gu_view);
+                runStripChunkOrdered(g_info, in_rows, sr, gate_buf, chunk, cols, isa, purpose, gu_aux, ft_gu_pre);
+                runStripChunkOrdered(u_info, in_rows, sr, up_buf, chunk, cols, isa, purpose, gu_aux, ft_gu_pre);
+#else
+                runStripChunkOrdered(g_info, in_rows, sr, gate_buf, chunk, cols, isa, purpose, gu_aux);
+                runStripChunkOrdered(u_info, in_rows, sr, up_buf, chunk, cols, isa, purpose, gu_aux);
 #endif
-                {
-                    runStripChunkOrdered(g_info, in_rows, sr, gate_buf, chunk, cols, isa, purpose, gu_aux);
-                    runStripChunkOrdered(u_info, in_rows, sr, up_buf, chunk, cols, isa, purpose, gu_aux);
-                }
 
                 const int q8_chunk_offset = chunk * 2;
                 for (int r = 0; r < sr; ++r)
@@ -6122,28 +5963,15 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                     }
                 };
 #if LLAMINAR_COMPILED_WITH_AMX
-                thread_local ThreadAMXPrepackScratch tl_ft_dn_pre;
-                if (d_info.packed &&
-                    codebook_panels_amx::canUseCodebookPanelAMX(*d_info.packed, isa) &&
-                    sr >= codebook_panels_amx::codebookPanelMinRowsAMX(*d_info.packed))
-                {
-                    codebook_panels_amx::PrepackedAMXInputView dn_view{};
-                    const codebook_panels_amx::PrepackedAMXInputView *dn_pre = nullptr;
-                    if (task.chunk_count >= 2)
-                    {
-                        dn_view = tl_ft_dn_pre.pack(
-                            swiglu_rows, dn_aux.low_sum_ptrs, dn_aux.scale_ptrs, sr, d_info.k_blocks,
-                            codebook_panels_amx::codebookPanelNeedsLowHalfSumAMX(*d_info.packed),
-                            codebook_panels_amx::codebookPanelNeedsSumAMX(*d_info.packed));
-                        dn_pre = &dn_view;
-                    }
-                    run_ft_dn(dn_pre);
-                }
-                else
+                thread_local codebook_panels_amx::AMXPrepackBuffer tl_ft_dn_pre;
+                codebook_panels_amx::PrepackedAMXInputView dn_view{};
+                const auto *const dn_pre = tl_ft_dn_pre.tryPackSingle(
+                    d_info.packed, swiglu_rows, dn_aux.low_sum_ptrs, dn_aux.scale_ptrs,
+                    sr, d_info.k_blocks, task.chunk_count, isa, dn_view);
+                run_ft_dn(dn_pre);
+#else
+                run_ft_dn(nullptr);
 #endif
-                {
-                    run_ft_dn(nullptr);
-                }
             }
         };
         OMP_WORKSHARE_REGION(run_fused_team);

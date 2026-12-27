@@ -171,18 +171,18 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
 
             constexpr int K = 512;
             constexpr int kBlocks = K / 32;
-            constexpr int kRowCases[] = {6, 10, 16, 28};
+            constexpr int kRowCases[] = {6, 10, 16, 19, 37};
             constexpr int kNValues[] = {64, 37};
             constexpr CPUProjectionNumericalPolicy kPolicies[] = {
                 CPUProjectionNumericalPolicy::BackendNative,
                 CPUProjectionNumericalPolicy::GPUAlignedExpert,
             };
 
-            const auto primary_fp = makeDeterministicInputs(28u * K, 1337u);
-            const auto residual_fp = makeDeterministicInputs(28u * K, 7331u);
+            const auto primary_fp = makeDeterministicInputs(37u * K, 1337u);
+            const auto residual_fp = makeDeterministicInputs(37u * K, 7331u);
             const auto bias = makeDeterministicInputs(64u, 9001u);
-            const auto primary_q8 = quantizeRowsQ8(primary_fp, 28, K);
-            const auto residual_q8 = quantizeRowsQ8(residual_fp, 28, K);
+            const auto primary_q8 = quantizeRowsQ8(primary_fp, 37, K);
+            const auto residual_q8 = quantizeRowsQ8(residual_fp, 37, K);
 
             const auto &formats = llaminar2::test::quantizedVerifierFormats();
             ASSERT_GE(formats.size(), 21u);
@@ -446,6 +446,100 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                                        amx_out[t][r], oracle, 16u);
                 }
             }
+        }
+
+        TEST(CPUNativeQuantisedAMXParityTest, QuarterMajorLargeKAndChunkLocalTwoTermAreZeroULPBitExact)
+        {
+            if (!canUseAMXInt8(activeISALevel()))
+                GTEST_SKIP() << "Host or build does not have active Intel AMX-INT8";
+
+            // K = 1536 (48 blocks): forces multi-slice quarter-major (k_quarter_depth=32 -> [0..32) + [32..48))
+            // across M=19 (16 + 3 VNNI tail) and M=37 (32 + 5 VNNI tail, M > 24 quarter-major), plus chunk=1
+            // TwoTermQ8 with output_is_chunk_local=true (SP-HC Phase 5 contract).
+            constexpr int kLargeK = 1536;
+            constexpr int kLargeBlocks = kLargeK / 32;
+            constexpr int kN = 128; // 2 chunks -> tests chunk=1 with output_is_chunk_local=true
+            constexpr int kRowCases[] = {19, 37};
+            constexpr CPUProjectionNumericalPolicy kPolicies[] = {
+                CPUProjectionNumericalPolicy::BackendNative,
+                CPUProjectionNumericalPolicy::GPUAlignedExpert,
+            };
+            const std::array<std::string, 5> kTargetFormats = {"Q4_K", "Q5_K", "Q5_0", "Q4_0", "Q8_0"};
+
+            const auto primary_fp = makeDeterministicInputs(37u * kLargeK, 15361u);
+            const auto residual_fp = makeDeterministicInputs(37u * kLargeK, 15362u);
+            const auto primary_q8 = quantizeRowsQ8(primary_fp, 37, kLargeK);
+            const auto residual_q8 = quantizeRowsQ8(residual_fp, 37, kLargeK);
+
+            const auto &formats = llaminar2::test::quantizedVerifierFormats();
+            int tested = 0;
+            for (const auto &fmt : formats)
+            {
+                if (std::find(kTargetFormats.begin(), kTargetFormats.end(), std::string(fmt.label)) ==
+                    kTargetFormats.end())
+                {
+                    continue;
+                }
+                ++tested;
+                SCOPED_TRACE(fmt.label);
+                auto weights = fmt.create({static_cast<size_t>(kN), static_cast<size_t>(kLargeK)}, 5151u);
+                ASSERT_NE(weights, nullptr) << fmt.label;
+
+                for (const auto policy : kPolicies)
+                {
+                    const std::string tag = std::string(fmt.label) + " K=1536 policy=" +
+                        (policy == CPUProjectionNumericalPolicy::GPUAlignedExpert ? "GPUAligned" : "BackendNative");
+                    CPUNativeQuantisedGemmKernel kernel(weights.get(), 0, -1, policy);
+                    ASSERT_TRUE(kernel.isValid()) << tag;
+                    const auto &packed = kernel.packedWeights();
+
+                    for (int M : kRowCases)
+                    {
+                        std::vector<float> out_ref(static_cast<size_t>(M) * static_cast<size_t>(kN), 0.0f);
+                        std::vector<float> out_amx(static_cast<size_t>(M) * static_cast<size_t>(kN), 0.0f);
+                        {
+                            ScopedAMXEnv off("0");
+                            ASSERT_TRUE(multiplyViaTensor(kernel, primary_fp.data(), out_ref.data(), M, kN, kLargeK)) << tag;
+                        }
+                        {
+                            ScopedAMXEnv on("1");
+                            ASSERT_TRUE(multiplyViaTensor(kernel, primary_fp.data(), out_amx.data(), M, kN, kLargeK)) << tag;
+                        }
+                        expectBitwiseEqual(tag + " multiply M=" + std::to_string(M),
+                                           out_amx.data(), out_ref.data(), out_ref.size());
+                    }
+
+                    // Test TwoTermQ8 with output_is_chunk_local=true at chunk=1 across live_rows={1, 10, 11}:
+                    // 1 -> single pair-tile, 10 -> 8 + 2 VNNI tail, 11 -> 8 + 3 AMX fractional tile.
+                    for (int live_rows : {1, 10, 11})
+                    {
+                        std::vector<float> full_out(static_cast<size_t>(live_rows) * static_cast<size_t>(kN), -999.0f);
+                        std::vector<float> local_out(static_cast<size_t>(live_rows) * 64u, -777.0f);
+                        AMXPrepackBuffer pre_buf;
+                        const auto pre_view = pre_buf.packTwoTerm(
+                            primary_q8.data(), residual_q8.data(), nullptr, nullptr,
+                            live_rows, kLargeBlocks,
+                            codebookPanelNeedsLowHalfSumAMX(packed), codebookPanelNeedsSumAMX(packed));
+                        ASSERT_TRUE(runCodebookTwoTermChunkPanelAMX(
+                            packed, primary_q8.data(), residual_q8.data(), full_out.data(),
+                            static_cast<size_t>(kN), live_rows, /*chunk=*/1, /*cols_in_chunk=*/64,
+                            nullptr, nullptr, false, &pre_view, /*output_is_chunk_local=*/false)) << tag;
+                        ASSERT_TRUE(runCodebookTwoTermChunkPanelAMX(
+                            packed, primary_q8.data(), residual_q8.data(), local_out.data(),
+                            /*output_ldc=*/64u, live_rows, /*chunk=*/1, /*cols_in_chunk=*/64,
+                            nullptr, nullptr, false, &pre_view, /*output_is_chunk_local=*/true)) << tag;
+                        for (int r = 0; r < live_rows; ++r)
+                        {
+                            expectBitwiseEqual(
+                                tag + " TwoTerm chunk_local live=" + std::to_string(live_rows) + " r=" + std::to_string(r),
+                                local_out.data() + static_cast<size_t>(r) * 64u,
+                                full_out.data() + static_cast<size_t>(r) * static_cast<size_t>(kN) + 64u,
+                                64u);
+                        }
+                    }
+                }
+            }
+            EXPECT_EQ(tested, static_cast<int>(kTargetFormats.size()));
         }
     } // namespace
 } // namespace llaminar2::cpu::native_quantised::codebook_panels_amx

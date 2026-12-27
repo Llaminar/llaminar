@@ -43,6 +43,7 @@
 #include "kernels/IKVCache.h"
 #include "kernels/KernelFactory.h"
 #include "kernels/cpu/CPUInvocationWorkspace.h"
+#include "kernels/cpu/gemm/CPUNativeQuantisedCodebookPanelsAMX.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedGemv.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedTileConfig.h"
@@ -388,6 +389,17 @@ namespace
                 std::memset(out_buf[r], 0, static_cast<size_t>(cols) * sizeof(float));
             return;
         }
+#if LLAMINAR_COMPILED_WITH_AMX
+        if (cpu::native_quantised::codebook_panels_amx::canUseCodebookPanelAMX(packed, isa) &&
+            !cpu::native_quantised::codebook_panels_amx::isDualScaleCodebookAMX(
+                cpu::native_quantised::codebook_panels_amx::classifyCodebookPanelAMX(packed)) &&
+            live_rows >= cpu::native_quantised::codebook_panels_amx::codebookPanelMinRowsAMX(packed))
+        {
+            CPUNativeQuantisedGemmKernel::project_multi_row_chunk_krange(
+                packed, row_ptrs, live_rows, out_buf, chunk, cols, kb_start, kb_end, isa);
+            return;
+        }
+#endif
         if (packed.usesCompactMultiScale())
         {
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
@@ -521,6 +533,9 @@ namespace
     {
         if (live_rows <= 0 || num_descs <= 0)
             return;
+#if LLAMINAR_COMPILED_WITH_AMX
+        cpu::native_quantised::codebook_panels_amx::AMXWorkerRegionGuard mtp_amx_guard;
+#endif
         const int workers = std::max(1, omp_get_num_threads());
         const int bpr = descs[0].packed->blocks_per_row;
 

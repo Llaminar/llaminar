@@ -46,19 +46,27 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
             const auto smt_ss = computeAMXCacheTilingPlan(kEMR, 64, false, false, true);
             const auto unk_ss = computeAMXCacheTilingPlan(kUnknown, 64, false, false, false);
 
-            // L1d adaptation: Granite Rapids 64 KiB selects a deeper 1-z K-slice than 48 KiB SPR/EMR,
-            // while small 32 KiB and SMT-contended 24 KiB shrink slice depth proportionally.
+            // L1d adaptation: Granite Rapids 64 KiB selects a deeper 1-z K-slice and quarter-major depth
+            // than 48 KiB SPR/EMR, while small 32 KiB and SMT-contended 24 KiB shrink proportionally.
             EXPECT_EQ(spr_ss.k_slice_depth, 8);
+            EXPECT_EQ(spr_ss.k_quarter_depth, 32);
             EXPECT_EQ(spr_ss.k_burst, 2);
             EXPECT_EQ(emr_ss.k_slice_depth, 8);
+            EXPECT_EQ(emr_ss.k_quarter_depth, 32);
             EXPECT_EQ(emr_ss.k_burst, 2);
             EXPECT_GT(gnr_ss.k_slice_depth, emr_ss.k_slice_depth);
             EXPECT_EQ(gnr_ss.k_slice_depth, 12);
+            EXPECT_GT(gnr_ss.k_quarter_depth, emr_ss.k_quarter_depth);
+            EXPECT_EQ(gnr_ss.k_quarter_depth, 40);
             EXPECT_EQ(gnr_ss.k_burst, 2);
             EXPECT_LT(sml_ss.k_slice_depth, emr_ss.k_slice_depth);
             EXPECT_EQ(sml_ss.k_slice_depth, 4);
+            EXPECT_LT(sml_ss.k_quarter_depth, emr_ss.k_quarter_depth);
+            EXPECT_EQ(sml_ss.k_quarter_depth, 16);
             EXPECT_EQ(smt_ss.k_slice_depth, 4);
+            EXPECT_EQ(smt_ss.k_quarter_depth, 16);
             EXPECT_EQ(unk_ss.k_slice_depth, sml_ss.k_slice_depth);
+            EXPECT_EQ(unk_ss.k_quarter_depth, sml_ss.k_quarter_depth);
             EXPECT_EQ(unk_ss.k_burst, sml_ss.k_burst);
 
             // L3 adaptation: NT-store threshold tracks half of detected shared L3 (never hardcoded).
@@ -89,13 +97,16 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
             EXPECT_EQ(smt_ds.k_burst, 2);
             EXPECT_EQ(smt_ds.k_slice_depth, 4);
 
-            // 3. Contiguous 1-z Q8_Direct uses burst=2, scales slice depth with L1d, and reaches outer_band=96 on 48K L1d.
+            // 3. Contiguous 1-z Q8_Direct uses burst=2, scales slice/quarter depth with L1d, and reaches outer_band>=96 on 48K L1d.
             const auto emr_q8 = computeAMXCacheTilingPlan(kEMR, 64, false, true, false);
             const auto gnr_q8 = computeAMXCacheTilingPlan(kGNR, 64, false, true, false);
             const auto sml_q8 = computeAMXCacheTilingPlan(kSmall, 64, false, true, false);
             EXPECT_EQ(emr_q8.k_slice_depth, 8);
+            EXPECT_EQ(emr_q8.k_quarter_depth, 32);
             EXPECT_EQ(gnr_q8.k_slice_depth, 12);
+            EXPECT_EQ(gnr_q8.k_quarter_depth, 48);
             EXPECT_EQ(sml_q8.k_slice_depth, 4);
+            EXPECT_EQ(sml_q8.k_quarter_depth, 24);
             EXPECT_GE(emr_q8.outer_band_rows, 96);
             EXPECT_EQ(emr_q8.k_burst, 2);
 

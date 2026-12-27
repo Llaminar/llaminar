@@ -816,15 +816,15 @@ endif()
 
 v2_add_core_free_test(V2_Unit_CPUISAProfile
     COMMAND $<TARGET_FILE:v2_unit_cpu_isa_profile>
-    LABELS V2 Unit CPU ARM DeviceFree ISA)
+    LABELS V2 Unit CPU ARM AMX DeviceFree ISA)
 v2_add_core_free_test(V2_Integration_CPUISAProfile
     COMMAND $<TARGET_FILE:v2_unit_cpu_isa_profile>
-    LABELS V2 Integration ProductionTestPreflight CPU ARM DeviceFree ISA Regression)
+    LABELS V2 Integration ProductionTestPreflight CPU ARM AMX DeviceFree ISA Regression)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CPUISAProfile)
 
 v2_add_core_free_test(V2_Integration_CPUCacheObservationNoInventedCapacity
     COMMAND $<TARGET_FILE:v2_unit_cpu_isa_profile> --gtest_filter=CPUCacheObservation.*
-    LABELS V2 Integration ProductionTestPreflight CPU DeviceFree ISA Geometry Regression)
+    LABELS V2 Integration ProductionTestPreflight CPU AMX DeviceFree ISA Geometry Regression)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CPUCacheObservationNoInventedCapacity)
 
 include("${CMAKE_CURRENT_LIST_DIR}/V2CPUAttentionKeyQ8Tests.cmake")
@@ -1689,7 +1689,7 @@ foreach(scope IN ITEMS Unit Integration)
     v2_add_core_free_test(V2_${scope}_CPUInstructionSetContract
         COMMAND "${CMAKE_COMMAND}" -P
             "${V2_CPU_ARCHITECTURE_ROOT}/tests/v2/unit/cmake/TestCPUInstructionSet.cmake"
-        LABELS ${labels})
+        LABELS ${labels} AMX)
     # Place mock ELF/Mach-O reader scripts under tests/v2/mpi-sessions, which is
     # mounted rw,exec inside read-only PR test-runner containers (Testing/ is noexec).
     v2_add_core_free_test(V2_${scope}_OpenMPNativeIdentityContract
