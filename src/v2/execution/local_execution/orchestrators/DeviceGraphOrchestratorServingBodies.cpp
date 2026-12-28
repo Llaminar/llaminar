@@ -8,6 +8,7 @@
 #include "DeviceGraphOrchestrator.h"
 
 #include "backends/GPUDeviceContextPool.h"
+#include "execution/serving/GPUServingCodecTables.h"
 #include "execution/serving/GPUServingGeometry.h"
 #include "execution/serving/GPUServingRecurrentStateBank.h"
 #include "kernels/common/PagedBodyRecorder.h"
