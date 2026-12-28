@@ -47,10 +47,9 @@ namespace
          * A half tile is 128 packets by 32 columns, 68 KB in four batches. Loading one batch, computing it and only then requesting the next one took 18 us per
          * half tile, although neither the products nor the bytes need half of that. So one batch travels while the other one is computed, across tiles, too.
          */
+        /** @brief Scratch for Routed Gate/Up: activations and partials only (payloads/exponents stream via direct __ldg). */
         struct HalfTileRing
         {
-            int4 payload[2][4][256]; ///< By batch, packet and thread. Every thread reads what it copied itself.
-            unsigned char exponent[2][32][32];
             struct { unsigned input[128][8]; float scale[128]; } row[2];
             float part[16][32];
         };
@@ -58,17 +57,6 @@ namespace
         __device__ __forceinline__ HalfTileRing &halfTiles(Slab &s) { return *reinterpret_cast<HalfTileRing *>(&s.ring); }
         /** @return First packet of batch @p batch for warp @p warp. Batches 0 and 1 fill the partials 0 to 7, batches 2 and 3 the others. */
         __device__ __forceinline__ unsigned firstPacket(unsigned batch, unsigned warp) { return (warp + (batch >> 1) * 8u) * 8u + (batch & 1u) * 4u; }
-        /** @brief Request one batch as one group. Every warp copies all that it reads, so it needs no other one to go on. @param first First column of the tile. */
-        __device__ __forceinline__ void requestBatch(const Pointers &matrix, unsigned first, unsigned batch, HalfTileRing &to)
-        {
-            const Plane w = plane(matrix);
-            const unsigned t = threadIdx.x, slot = batch & 1u, warp = t >> 5, lane = t & 31u;
-            const auto *payload = w.payload + firstPacket(batch, warp) * kMiddlePitch + first + lane;
-#pragma unroll
-            for (unsigned j = 0; j < 4; ++j) held_columns::copy16(&to.payload[slot][j][t], payload + j * kMiddlePitch);
-            if (lane < 8u) held_columns::copy16(to.exponent[slot][warp * 4u + (lane >> 1)] + (lane & 1u) * 16u, w.exponent + (firstPacket(batch, warp) + (lane >> 1)) * kMiddlePitch + first + (lane & 1u) * 16u);
-            held_columns::closeGroup();
-        }
         /** @brief Direct __ldg read of 4 MXFP4 packets + exponents into registers (bypasses HalfTileRing smem round-trip). */
         __device__ __forceinline__ float addBatchDirect(const Pointers &matrix, unsigned first, const HalfTileRing &ring, unsigned side, unsigned batch, float sum)
         {
@@ -80,14 +68,14 @@ namespace
             const std::size_t off3 = off2 + kMiddlePitch;
             const int4 p0 = __ldg(w.payload + off0);
             const int4 p1 = __ldg(w.payload + off1);
-            const int4 p2 = __ldg(w.payload + off2);
-            const int4 p3 = __ldg(w.payload + off3);
             const unsigned char e0 = __ldg(w.exponent + off0);
             const unsigned char e1 = __ldg(w.exponent + off1);
-            const unsigned char e2 = __ldg(w.exponent + off2);
-            const unsigned char e3 = __ldg(w.exponent + off3);
             sum = __fadd_rn(sum, contribution(ring.row[side].input[k], ring.row[side].scale[k], p0, e0));
             sum = __fadd_rn(sum, contribution(ring.row[side].input[k + 1u], ring.row[side].scale[k + 1u], p1, e1));
+            const int4 p2 = __ldg(w.payload + off2);
+            const int4 p3 = __ldg(w.payload + off3);
+            const unsigned char e2 = __ldg(w.exponent + off2);
+            const unsigned char e3 = __ldg(w.exponent + off3);
             sum = __fadd_rn(sum, contribution(ring.row[side].input[k + 2u], ring.row[side].scale[k + 2u], p2, e2));
             sum = __fadd_rn(sum, contribution(ring.row[side].input[k + 3u], ring.row[side].scale[k + 3u], p3, e3));
             return sum;
@@ -108,14 +96,6 @@ namespace
             to[part][lane] = __fadd_rn(first, contribution(d.input[r][k + 1u], d.scale[r][k + 1u], p1, e1));
         }
         /** @return @p sum plus the four packets of this thread, in ascending order. */
-        __device__ __forceinline__ float addBatch(const HalfTileRing &ring, unsigned side, unsigned batch, float sum)
-        {
-            const unsigned t = threadIdx.x, warp = t >> 5, slot = batch & 1u, k = firstPacket(batch, warp);
-#pragma unroll
-            for (unsigned j = 0; j < 4; ++j)
-                sum = __fadd_rn(sum, contribution(ring.row[side].input[k + j], ring.row[side].scale[k + j], ring.payload[slot][j][t], ring.exponent[slot][warp * 4u + j][t & 31u]));
-            return sum;
-        }
         /** @brief holdDownFrom(), but every warp copies what downPartial() reads in it. */
         __device__ __forceinline__ void holdDownOfWarp(const Pointers &matrix, unsigned stripe, Slab::Route &to)
         {
@@ -313,10 +293,6 @@ const auto request = [&](unsigned row) {
                     if (threadIdx.x < 128u) to.scale[threadIdx.x] = own.scale;
                     learnWhere(banks[row], half >> 6, 1u, half & 1u, parked(s, 1), &rs.matrix[side(ahead)]);
                 };
-                const auto request = [&](unsigned ahead, unsigned batch) {
-                    if (exists(ahead)) requestBatch(rs.matrix[side(ahead)], (job(ahead) % Rows::kJobsPerRow >> 1 & 31u) * 32u, batch, halfTiles(s));
-                    else held_columns::closeGroup(); // Nothing left to load. The number of groups stays the same.
-                };
                 __syncthreads();
                 if (!t) rs.side = 0u;
                 __syncthreads();
@@ -441,10 +417,6 @@ const auto request = [&](unsigned row) {
                 const auto job = [&](unsigned ahead) { return parkedWord(ahead ? rs.row : rs.job); };
                 const auto side = [&](unsigned ahead) { return parkedWord(rs.side) ^ ahead; };
                 const auto exists = [&](unsigned ahead) { return job(ahead) < rows * Rows::kDownJobsPerRow; };
-                const auto hold = [&](unsigned ahead, unsigned r) {
-                    if (exists(ahead)) holdDownOfWarp(downRows(s).routed[Rows::downRow(job(ahead))][r], Rows::downColumn(job(ahead)) / 16u, s.ring[r]);
-                    else held_columns::closeGroup(); // Nothing left to load. The number of groups stays the same.
-                };
                 const auto deal = [&] { return atomicAdd(flow::Phase{banks[0].signals, parked(s, 1)}.counter(DownDealt), 1u); };
                 __syncthreads();
                 if (const unsigned row = t / (4u * kRoutes), word = t % (4u * kRoutes); row < rows)
