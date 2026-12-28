@@ -402,7 +402,8 @@ TEST(DeepSeekV4DecodeFlow, PersistentBanksKeepTheirAlignment)
     EXPECT_EQ(offsetof(PreAttentionBank, residual) % sizeof(Packet), 0u);
     EXPECT_EQ(offsetof(PreAttentionBank, shortlist) % sizeof(Packet), 0u);
     EXPECT_EQ(offsetof(PostAttentionBank, gate) % sizeof(Packet), 0u);
-    // Both banks together are a few hundred kilobytes per participant.
-    EXPECT_LT(sizeof(PreAttentionBank) + sizeof(PostAttentionBank), std::size_t{256} << 10);
+    // Both banks together are about half a megabyte per participant: the 8-row
+    // dataflow tile keeps one overflow slot per value job (extraKept).
+    EXPECT_LT(sizeof(PreAttentionBank) + sizeof(PostAttentionBank), std::size_t{1} << 20);
 }
 }

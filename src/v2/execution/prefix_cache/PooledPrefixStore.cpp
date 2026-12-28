@@ -946,8 +946,13 @@ void PooledPrefixStore::run()
             --in_flight_;
             finished_.push_back(std::move(job));
         }
-        changed_.notify_all();
+        // The external wakeup precedes the internal notification: a waiter that
+        // returns on the notification must already observe this transfer's
+        // wakeup, so a consumer that reaps the finished job in poll() can rely
+        // on the callback having fired for it. The callback never runs under
+        // the mutex, so it may call back into the store.
         if (wakeup_) wakeup_();
+        changed_.notify_all();
     }
 }
 

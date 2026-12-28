@@ -61,6 +61,7 @@ TEST(DeepSeekV4Admission, SparseSpreadIdentitySeparatesAdmittedExtents)
 #include "execution/serving/GPUServingSeatStates.h"
 #include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
 #include "kernels/deepseek4/DeepSeekV4ProjectionFP8Planes.h"
+#include "kernels/deepseek4/DeepSeekV4RowsFlow.h"
 #include "execution/prefix_cache/PrefixPayloadLayout.h"
 #include "execution/prefix_cache/PrefixCacheFingerprint.h"
 #include "kernels/deepseek4/DeepSeekV4ArchiveGeometry.h"
@@ -231,6 +232,9 @@ TEST(DeepSeekV4Admission, ArenaRegistersNoInheritedRootsTheGraphNeverBinds)
  */
 TEST(DeepSeekV4Admission, ServingSessionOnTwoCardsHasOneSize)
 {
+#if !defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
+    GTEST_SKIP() << "the grouped verifier rows need the Hopper split object library linked into this build";
+#endif
     auto directory = test::deepSeekV4MetadataFixture(512, {4096, 64, 512, 1024, 8, 1024, 64, 128, 2048}); // Widths of the published model: the FP8 planes need whole blocks.
     for (auto &tensor : directory.tensors)
         if (tensor.name.ends_with("ffn_gate_tid2eid.weight")) tensor.type = GGUFTensorType::I32;
@@ -259,7 +263,11 @@ TEST(DeepSeekV4Admission, ServingSessionOnTwoCardsHasOneSize)
             cfg.device = shard.device;
             cfg.device_compute_units = 132;
             cfg.device_total_bytes = cfg.device_free_bytes = shard.local_rank ? second : first;
-            cfg.max_seq_len = 32768;
+            // 64K already shows the session against full-context banks, and
+            // still fits the fabricated 40 GiB smaller card: the state of a
+            // 1M context with several seats needs more card memory than this
+            // fixture hosts.
+            cfg.max_seq_len = 65536;
             cfg.activation_seq_len = 512;
             cfg.local_tp_backend = CollectiveBackendType::NCCL;
             cfg.total_shards = assignment.worldSize();
@@ -282,7 +290,7 @@ TEST(DeepSeekV4Admission, ServingSessionOnTwoCardsHasOneSize)
     const auto session = plan.gpuServing();
     ASSERT_TRUE(session);
     EXPECT_EQ(session->cards, 2u);
-    EXPECT_EQ(session->most_body_rows, 6u) << "rows that the decode kernels take at once";
+    EXPECT_EQ(session->most_body_rows, static_cast<std::uint32_t>(deepseek4::decode_flow::PreAttentionRowsSchedule::kMaxRows)) << "rows that the decode kernels take at once";
     EXPECT_EQ(session->mostRows(), 4u);
     EXPECT_EQ(session->refusal(), "");
     const auto state = profile.deepseek_v4->withIndexerStorage(deepseek4::indexerStorage(deepseek4::CountedRoutedArithmetic::GroupedBF16)).servingState();
@@ -376,7 +384,7 @@ TEST(DeepSeekV4Admission, ServingSessionOnTwoCardsHasOneSize)
         EXPECT_EQ(rowOf(four, device).bytes(Owner::ActivationArena) - rowOf(two, device).bytes(Owner::ActivationArena),
             rowsFor(device, 4) - rowsFor(device, 2) + 2 * profile.vocab_size * sizeof(float)) << "with the complete logits, which the session owns";
     }
-    EXPECT_THROW((void)rowsFor(devices[0], 7), std::invalid_argument) << "more rows than a launch takes";
+    EXPECT_THROW((void)rowsFor(devices[0], deepseek4::decode_flow::PreAttentionRowsSchedule::kMaxRows + 1), std::invalid_argument) << "more rows than a launch takes";
 
     auto different = cardsWith(64 * GiB, 64 * GiB, false);
     different[1].gpu_serving_request->seats = 3;
