@@ -519,6 +519,7 @@ struct DevicePlanConfig
         disabled.storage_mode = PrefixCacheStorageMode::Disabled;
         return disabled;
     }();
+    MoERoutedExpertStoragePolicy moe_expert_storage_policy; ///< Explicit Issue #76 SSD-backed routed-expert storage tier policy.
 
     // Runtime parameters
     int batch_size = 1;

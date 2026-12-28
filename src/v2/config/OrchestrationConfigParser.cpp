@@ -2797,6 +2797,105 @@ namespace llaminar2
                     ensureMoERoutedExpertPlacementPlan(c)->routed_tiers.push_back(parseMoERoutedExpertTierSpec(v));
                 }),
         });
+        spec.add({
+            .long_name = "--moe-expert-storage",
+            .category = "MoE Configuration",
+            .value_label = "<resident|ssd>",
+            .description = "Explicit routed-expert storage tier mode: resident (default, all routed experts in RAM) or ssd (stream routed experts on demand from original GGUF into a PMA-bounded RAM cache with predictive prefetch; never entered automatically on admission failure)",
+            .valid_values = {"resident", "ssd"},
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &c, const std::string &v)
+                {
+                    if (v == "resident")
+                        c.moe_expert_storage_policy.mode = MoERoutedExpertStorageMode::Resident;
+                    else if (v == "ssd")
+                        c.moe_expert_storage_policy.mode = MoERoutedExpertStorageMode::StorageBackedSSD;
+                    else
+                        throw std::invalid_argument("--moe-expert-storage requires resident or ssd");
+                }),
+        });
+        spec.add({
+            .long_name = "--moe-expert-storage-cache-mb",
+            .category = "MoE Configuration",
+            .value_label = "<MiB>",
+            .description = "Optional hard RAM ceiling in MiB for the SSD-backed routed-expert cache (0 = auto-size from remaining admitted PMA RAM)",
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &c, const std::string &v)
+                {
+                    const auto mb = parseNonNegativeSizeTValue(v, "--moe-expert-storage-cache-mb");
+                    constexpr std::size_t mib = 1024u * 1024u;
+                    if (mb > std::numeric_limits<std::size_t>::max() / mib)
+                        throw std::invalid_argument("--moe-expert-storage-cache-mb overflows bytes");
+                    c.moe_expert_storage_policy.cache_budget_bytes = mb * mib;
+                }),
+        });
+        spec.add({
+            .long_name = "--moe-expert-storage-cache-bytes",
+            .category = "MoE Configuration",
+            .value_label = "<bytes>",
+            .description = "Optional hard RAM ceiling in bytes for the SSD-backed routed-expert cache (0 = auto-size from remaining admitted PMA RAM)",
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &c, const std::string &v)
+                {
+                    c.moe_expert_storage_policy.cache_budget_bytes =
+                        parseNonNegativeSizeTValue(v, "--moe-expert-storage-cache-bytes");
+                }),
+        });
+        spec.add({
+            .long_name = "--moe-expert-storage-cache-slots",
+            .category = "MoE Configuration",
+            .value_label = "<N>",
+            .description = "Optional explicit slot cap for the SSD-backed routed-expert RAM cache (0 = bounded by RAM budget)",
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &c, const std::string &v)
+                {
+                    c.moe_expert_storage_policy.max_cached_experts =
+                        parseNonNegativeSizeTValue(v, "--moe-expert-storage-cache-slots");
+                }),
+        });
+        spec.add({
+            .long_name = "--moe-expert-storage-io-threads",
+            .category = "MoE Configuration",
+            .value_label = "<N>",
+            .description = "Async I/O and repack worker threads for SSD-backed routed experts (default: 2)",
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &c, const std::string &v)
+                {
+                    const auto n = parseNonNegativeSizeTValue(v, "--moe-expert-storage-io-threads");
+                    if (n < 1 || n > 32)
+                        throw std::invalid_argument("--moe-expert-storage-io-threads must be in [1, 32]");
+                    c.moe_expert_storage_policy.io_threads = static_cast<int>(n);
+                }),
+        });
+        spec.add({
+            .long_name = "--moe-expert-storage-direct-io",
+            .category = "MoE Configuration",
+            .value_label = "<on|off>",
+            .description = "Prefer O_DIRECT for GGUF routed-expert reads (default: on; falls back automatically to pread+POSIX_FADV_DONTNEED if unsupported)",
+            .valid_values = {"on", "off"},
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &c, const std::string &v)
+                {
+                    if (v == "on") c.moe_expert_storage_policy.use_direct_io = true;
+                    else if (v == "off") c.moe_expert_storage_policy.use_direct_io = false;
+                    else throw std::invalid_argument("--moe-expert-storage-direct-io requires on or off");
+                }),
+        });
+        spec.add({
+            .long_name = "--moe-expert-storage-prefetch",
+            .category = "MoE Configuration",
+            .value_label = "<all|exact|off>",
+            .description = "Predictive prefetch policy for SSD-backed routed experts: all (hash + intra-layer + cross-layer speculative), exact (hash + intra-layer only), or off",
+            .valid_values = {"all", "exact", "off"},
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &c, const std::string &v)
+                {
+                    if (v == "all") c.moe_expert_storage_policy.prefetch_mode = MoERoutedExpertPrefetchMode::All;
+                    else if (v == "exact") c.moe_expert_storage_policy.prefetch_mode = MoERoutedExpertPrefetchMode::ExactOnly;
+                    else if (v == "off") c.moe_expert_storage_policy.prefetch_mode = MoERoutedExpertPrefetchMode::Off;
+                    else throw std::invalid_argument("--moe-expert-storage-prefetch requires all, exact, or off");
+                }),
+        });
 
         // --- Native ngram storage --------------------------------------------
         spec.add({

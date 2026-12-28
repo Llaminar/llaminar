@@ -50,11 +50,13 @@
 #include "execution/local_execution/graph/SchemaFactoryRegistry.h"
 #include "execution/moe/MoEWorkspaceRequirements.h"
 #include "execution/moe/MoEOverlayCPUServiceMeasurement.h"
+#include "execution/compute_stages/stages/CPULMHeadShadowScreen.h"
 #include "execution/compute_stages/stages/TPAllreduceStage.h"
 #include "execution/compute_stages/ComputeStageUtils.h"
 #include "execution/compute_stages/stages/CPULMHeadShadowScreen.h"
 #include "interfaces/IWorkspaceConsumer.h"
 #include "kernels/common/FloatingPointGemmWorkspaceABI.h"
+#include "kernels/common/LMHeadShadowScreenContract.h"
 #include "kernels/rocm/gemm/ROCmFloatingPointGemmWorkspaceContract.h"
 #include "kernels/common/EmbeddingWorkspaceContract.h"
 #include "kernels/cpu/CPUInvocationWorkspace.h"
@@ -1352,7 +1354,29 @@ size_t exactCPUProjectionWorkspaceBytes(const ModelMemoryProfile& profile,
     }
     if (!geometry.device.is_cpu()) return 0u;
     auto target = exactCPUProjectionWorkspaceRequirements(profile, geometry, schema, 0);
-    if (!paired) return target.total_bytes_with_alignment();
+    const bool owns_terminal_weight = weightScopeOwnsTerminal(geometry.weight_components) &&
+        std::any_of(profile.tensors.begin(), profile.tensors.end(), [&](const TensorSizeInfo &tensor) {
+            return WorkspaceMemoryEstimator::ownsProjectionSource(tensor, profile, geometry) &&
+                   (isTerminalProjectionWeight(tensor.name) ||
+                    (workspaceSourceRole(tensor, profile, geometry) == WeightRole::Embedding &&
+                     isQuantizedMatrixWeight(tensor)));
+        });
+    const int terminal_vocab = geometry.local_vocab > 0 ? geometry.local_vocab : profile.vocab_size;
+    const bool needs_cpu_shadow_compact = owns_terminal_weight && terminal_vocab >= kLMHeadShadowMinVocabShard;
+    if (!paired)
+    {
+        if (needs_cpu_shadow_compact)
+        {
+            target.buffers.emplace_back(
+                cpu::lm_head_shadow::kLMHeadCPUShadowCompactResultBufferName,
+                sizeof(cpu::lm_head_shadow::CPULMHeadShadowCompactResult),
+                64,
+                true,
+                WorkspaceExecutionRegime::Any,
+                WorkspaceContentLifetime::SerialGraphFamily);
+        }
+        return target.total_bytes_with_alignment();
+    }
 
     const int workers = geometry.device_compute_units;
     const auto execution = geometry.cpu_execution;
@@ -1382,6 +1406,18 @@ size_t exactCPUProjectionWorkspaceBytes(const ModelMemoryProfile& profile,
     {
         append(exactCPUProjectionWorkspaceRequirements(profile, geometry, schema, rows));
         append(paired->contextRequirements(rows, workers, execution));
+    }
+    if (needs_cpu_shadow_compact)
+    {
+        WorkspaceRequirements shadow_compact;
+        shadow_compact.buffers.emplace_back(
+            cpu::lm_head_shadow::kLMHeadCPUShadowCompactResultBufferName,
+            sizeof(cpu::lm_head_shadow::CPULMHeadShadowCompactResult),
+            64,
+            true,
+            WorkspaceExecutionRegime::Any,
+            WorkspaceContentLifetime::SerialGraphFamily);
+        participants.push_back(std::move(shadow_compact));
     }
     const auto layout = DeviceWorkspaceManager::planSerialFamily(participants);
     if (!layout.valid())

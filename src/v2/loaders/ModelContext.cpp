@@ -59,6 +59,13 @@ namespace llaminar2
             return loader_.nativeWeightSourceGeometry(name);
         }
 
+        /** @copydoc IModelLoader::nativeWeightSourceFileLocation */
+        std::optional<NativeWeightSourceFileLocation> nativeWeightSourceFileLocation(
+            const std::string &name) const override
+        {
+            return loader_.nativeWeightSourceFileLocation(name);
+        }
+
         /** @copydoc IModelLoader::readNativeWeightSourceWindow */
         void readNativeWeightSourceWindow(
             const std::string &name, const NativeWeightSourceWindow &window,

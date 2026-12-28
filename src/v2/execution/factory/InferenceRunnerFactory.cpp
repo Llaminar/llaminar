@@ -73,6 +73,7 @@
 #include "../../utils/WeightLoadingProfiler.h"
 #include "../../kernels/cpu/turboquant/TurboQuantContext.h"
 #include "../../kernels/cpu/rotation/ActivationRotation.h"
+#include "../../execution/moe/CpuRoutedExpertStorageCache.h"
 #include "../../execution/moe/DecodeExpertHistogram.h"
 #include "../../execution/moe/MoEExpertOverlayExecutionPlan.h"
 #include "../../execution/moe/MoEExpertOverlayRuntimePlan.h"
@@ -1877,6 +1878,9 @@ namespace llaminar2
         bool dense_decode_mirrored_embedding_only = false;
         bool replicated_terminal_lm_head_only = false;
         bool replicated_terminal_bindings_only = false;
+        /** Skip eager CPU loading/packing of main-layer routed experts managed by Issue #76 SSD cache. */
+        bool exclude_cpu_storage_backed_routed_experts = false;
+        int storage_backed_main_layer_count = -1;
     };
 
     /**
@@ -2187,6 +2191,18 @@ namespace llaminar2
 
         for (const auto &[weight_name, is_optional] : validation.weights_to_load)
         {
+            if (options.exclude_cpu_storage_backed_routed_experts &&
+                device.is_cpu() &&
+                isRoutedExpertRole(inferWeightRole(weight_name)))
+            {
+                const int weight_layer = inferWeightLayer(weight_name);
+                if (weight_layer >= 0 &&
+                    (options.storage_backed_main_layer_count < 0 ||
+                     weight_layer < options.storage_backed_main_layer_count))
+                {
+                    continue;
+                }
+            }
             if (sidecar_subset_only &&
                 !replicated_mtp_sidecar_names.contains(weight_name))
             {
@@ -3617,6 +3633,81 @@ namespace llaminar2
             local_tp_ctx,
             graph_config.tp_ctx);
 
+        if (device.is_cpu() &&
+            graph_config.moe.num_experts > 0 &&
+            (config.cpu_expert_storage_cache || config.moe_expert_storage_policy.enabled()))
+        {
+            if (config.cpu_expert_storage_cache)
+            {
+                graph_config.moe.cpu_expert_storage_cache = config.cpu_expert_storage_cache;
+            }
+            else
+            {
+                auto loader = model_ctx->loader();
+                if (!loader)
+                {
+                    LOG_ERROR("[InferenceRunner] CPU MoE storage cache requires an open model loader");
+                    return nullptr;
+                }
+                const int storage_first_layer =
+                    config.pp_stage_config ? config.pp_stage_config->first_layer : 0;
+                const int storage_num_layers =
+                    config.pp_stage_config
+                        ? (config.pp_stage_config->last_layer - config.pp_stage_config->first_layer)
+                        : (graph_config.n_layers > 0 ? graph_config.n_layers : model_ctx->blockCount());
+                const int storage_expert_inter =
+                    graph_config.moe.intermediate_size > 0
+                        ? graph_config.moe.intermediate_size
+                        : graph_config.d_ff;
+                auto specs = CpuRoutedExpertStorageCacheGeometry::discoverLayerSpecs(
+                    *loader,
+                    storage_first_layer,
+                    storage_num_layers,
+                    graph_config.moe.num_experts,
+                    graph_config.d_model,
+                    storage_expert_inter,
+                    std::max(1, graph_config.moe.top_k),
+                    CPUProjectionNumericalPolicy::GPUAlignedExpert);
+                if (!specs.empty())
+                {
+                    auto pma = physicalMemoryAuthorityForModel(model_ctx);
+                    std::size_t admitted_budget = config.moe_expert_storage_policy.cache_budget_bytes;
+                    if (pma && pma->contains(device))
+                    {
+                        admitted_budget =
+                            pma->plannedBytes(device, PhysicalMemoryOwner::RoutedExpertWeights) +
+                            pma->plannedBytes(device, PhysicalMemoryOwner::ExpertMigrationStaging) +
+                            pma->plannedBytes(device, PhysicalMemoryOwner::RetainedHostServiceStorage);
+                    }
+                    else if (admitted_budget == 0u)
+                    {
+                        const auto host_cap = observeSystemMemoryCapacity();
+                        admitted_budget = host_cap.admission_available_bytes / 2u;
+                    }
+                    auto geometry = CpuRoutedExpertStorageCacheGeometry::resolve(
+                        std::move(specs),
+                        config.moe_expert_storage_policy,
+                        admitted_budget,
+                        CPUStoragePlacement::local());
+                    LOG_INFO("[InferenceRunner] Initialized CPU SSD MoE routed-expert storage cache: "
+                             << "layers=" << geometry.layers().size()
+                             << " classes=" << geometry.classes().size()
+                             << " slots=" << geometry.totalSlots()
+                             << " pool_mb=" << (geometry.slotPoolBytes() / (1024.0 * 1024.0))
+                             << " staging_mb=" << (geometry.stagingBytes() / (1024.0 * 1024.0))
+                             << " io_threads=" << geometry.policy().io_threads
+                             << " direct_io=" << (geometry.policy().use_direct_io ? "on" : "off")
+                             << " prefetch=" << toString(geometry.policy().prefetch_mode));
+                    graph_config.moe.cpu_expert_storage_cache =
+                        CpuRoutedExpertStorageCache::create(
+                            *loader,
+                            std::move(geometry),
+                            pma,
+                            device);
+                }
+            }
+        }
+
         // Create DeviceGraphOrchestrator with config
         LOG_DEBUG("[InferenceRunner] About to create DeviceGraphOrchestrator with mpi_ctx="
                   << (mpi_ctx ? "valid" : "nullptr")
@@ -4091,6 +4182,8 @@ namespace llaminar2
             graph_config,
             graph_config.tp_config != nullptr);
 
+        const bool exclude_cpu_storage_routed =
+            device.is_cpu() && graph_config.moe.cpu_expert_storage_cache != nullptr;
         auto weight_plan = buildSingleDeviceWeightPlan(
             *weight_mgr,
             *model_ctx,
@@ -4105,6 +4198,8 @@ namespace llaminar2
                 .tp_rank_override = graph_config.tp_config ? graph_config.local_rank : -1,
                 .replicate_routed_experts =
                     needsReplicatedRoutedExpertWeights(graph_config),
+                .exclude_cpu_storage_backed_routed_experts = exclude_cpu_storage_routed,
+                .storage_backed_main_layer_count = n_layers,
             });
         weight_plan = includeGraphLocalOverlayParticipantWeights(
             std::move(weight_plan),
@@ -4156,7 +4251,7 @@ namespace llaminar2
         if (!weight_mgr->prepareWeightsForDevice(
                 frozen_weights,
                 device,
-                /*include_expert_jobs=*/!overlay_runtime_plan_for_weight_prep))
+                /*include_expert_jobs=*/!overlay_runtime_plan_for_weight_prep && !exclude_cpu_storage_routed))
         {
             LOG_ERROR("[InferenceRunner] Binding-driven weight preparation failed for device "
                      << device.to_string());

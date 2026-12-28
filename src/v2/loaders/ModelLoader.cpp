@@ -2916,6 +2916,43 @@ namespace llaminar2
         return result;
     }
 
+    /** @copydoc IModelLoader::nativeWeightSourceFileLocation */
+    std::optional<IModelLoader::NativeWeightSourceFileLocation>
+    ModelLoader::nativeWeightSourceFileLocation(const std::string &name) const
+    {
+        if (predictor_loader_ && predictor_loader_->hasTensor(name))
+        {
+            if (repacked_q4_0_tensor_infos_.count(name))
+                return std::nullopt; // Transcoded view must go through readNativeWeightSourceWindow.
+            if (predictor_materialization_ != SharedPredictorMaterialization::Active)
+                return std::nullopt;
+            return predictor_loader_->nativeWeightSourceFileLocation(name);
+        }
+        if (!loaded_)
+            return std::nullopt;
+        const auto *info = model_.findTensor(name);
+        if (!info || info->dimensions.empty())
+            return std::nullopt;
+        uint64_t base = model_.data_offset;
+        std::string shard_path = file_path_;
+        if (model_.split_count > 1)
+        {
+            if (info->split_idx >= model_.split_count ||
+                info->split_idx >= model_.split_paths.size() ||
+                info->split_idx >= model_.split_data_offsets.size())
+                return std::nullopt;
+            base = model_.split_data_offsets[info->split_idx];
+            shard_path = model_.split_paths[info->split_idx];
+        }
+        if (shard_path.empty() || info->offset > std::numeric_limits<uint64_t>::max() - base)
+            return std::nullopt;
+        return NativeWeightSourceFileLocation{
+            .file_path = std::move(shard_path),
+            .data_offset = base + info->offset,
+            .byte_size = info->size_bytes,
+        };
+    }
+
     /** @copydoc IModelLoader::readNativeWeightSourceWindow */
     void ModelLoader::readNativeWeightSourceWindow(
         const std::string &name, const NativeWeightSourceWindow &window,

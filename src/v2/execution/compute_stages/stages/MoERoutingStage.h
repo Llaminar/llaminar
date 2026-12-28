@@ -248,6 +248,8 @@ namespace llaminar2
             const TensorBase *scoring_selection_bias = nullptr; ///< FP32 [num_experts] (score routing).
             const TensorBase *scoring_hash_table = nullptr;     ///< INT32 [vocab, top_k] (hash routing).
             const int32_t *scoring_token_ids = nullptr;         ///< [seq_len] token ids (hash routing, vision).
+            /** @brief Optional Issue #76 SSD-backed CPU routed-expert cache for Tier 2 exact prefetch. */
+            std::shared_ptr<class CpuRoutedExpertStorageCache> cpu_expert_storage_cache;
             float scoring_route_scale = 1.0f;                   ///< Post-normalization weight scale.
             /// Vision: FP32 [num_experts] exp_probs_b_vl for image-sentinel rows (every layer), or null.
             const TensorBase *scoring_image_bias = nullptr;

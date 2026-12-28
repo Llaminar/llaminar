@@ -50,8 +50,10 @@ namespace llaminar2
                 throw std::invalid_argument(
                     "Expert tier requires name=devices;priority=N");
             const std::string name = trim(head.substr(0, equal));
+            const std::string device_spec = trim(head.substr(equal + 1));
+            const bool is_storage_tier = (normalizedKey(device_spec) == "storage");
             std::string hardware = head;
-            std::string placement = name + "@" + name;
+            std::string placement = name + "@" + (is_storage_tier ? std::string("storage") : name);
             std::string field;
             std::set<std::string> keys;
             while (std::getline(input, field, ';'))
@@ -68,8 +70,24 @@ namespace llaminar2
                 if (key == "priority" || key == "memory_mb" ||
                     key == "max_experts_per_layer")
                     placement += ";" + field;
+                else if (is_storage_tier)
+                    throw std::invalid_argument(
+                        "Storage expert tier '" + name +
+                        "' holds no compute participants and does not accept compute option: " + key);
                 else
                     hardware += ";" + field;
+            }
+            if (is_storage_tier)
+            {
+                if (name.empty())
+                    throw std::invalid_argument("Storage expert tier requires a nonempty name");
+                RoutedExpertDomain empty_domain;
+                empty_domain.name = name;
+                RoutedExpertTier tier = parsePlacement(placement);
+                tier.kind = RoutedExpertTierKind::Storage;
+                tier.domain.clear();
+                tier.fallback = true;
+                return {std::move(empty_domain), std::move(tier)};
             }
             return {parseDomain(hardware), parsePlacement(placement)};
         }

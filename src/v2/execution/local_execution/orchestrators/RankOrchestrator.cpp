@@ -1392,6 +1392,7 @@ namespace llaminar2
                                                  runner_config.ngram_table_placement = config_.ngram_table_placement;
                                                  runner_config.retained_host_services = config_.retained_host_services;
                                                  runner_config.lm_head_shadow_screen_policy = config_.lm_head_shadow_screen_policy;
+                                                 runner_config.moe_expert_storage_policy = config_.moe_expert_storage_policy;
                                                  runner_config.ngram_replicated_ple_cohort = replicated_ple_cohort_;
                                                  runner_config.mtp = config_.mtp;
                                                  runner_config.mtp_draft_diet = config_.mtp_draft_diet;
@@ -1818,6 +1819,7 @@ namespace llaminar2
             runner_config.ngram_table_placement = child_config.ngram_table_placement;
             runner_config.retained_host_services = child_config.retained_host_services;
             runner_config.lm_head_shadow_screen_policy = child_config.lm_head_shadow_screen_policy;
+            runner_config.moe_expert_storage_policy = child_config.moe_expert_storage_policy;
             runner_config.mtp = child_config.mtp;
             runner_config.mtp_draft_diet = child_config.mtp_draft_diet;
             runner_config.routed_expert_compute_policy = child_config.routed_expert_compute_policy;

@@ -24,6 +24,7 @@
 #include "MoEDeviceRebalanceStage.h"
 #include "../../../kernels/KernelFactory.h"
 #include "../../../kernels/IMoEKernel.h"
+#include "../../../execution/moe/CpuRoutedExpertStorageCache.h"
 #include "../../../execution/moe/MoEWorkspaceRequirements.h"
 #include "../../../execution/local_execution/device/DeviceWorkspaceManager.h"
 #include "../../../interfaces/IWorkspaceConsumer.h"
@@ -2060,6 +2061,48 @@ namespace llaminar2
                     cached_routing_.expert_indices.data(),
                     cached_routing_.expert_weights.data(),
                     top_k);
+            }
+        }
+
+        if (params_.device_id.is_cpu() &&
+            params_.cpu_expert_storage_cache &&
+            params_.layer_idx >= 0 &&
+            params_.cpu_expert_storage_cache->managesLayer(params_.layer_idx) &&
+            params_.output_indices && params_.output_weights)
+        {
+            const float *idx_data = params_.output_indices->data();
+            const float *wt_data = params_.output_weights->data();
+            if (idx_data && wt_data)
+            {
+                const int logical_rows =
+                    params_.host_logical_row_count > 0
+                        ? std::min(params_.host_logical_row_count, seq_len)
+                        : seq_len;
+                const std::size_t max_wave =
+                    params_.cpu_expert_storage_cache->maxBatchPinSlots(params_.layer_idx);
+                std::vector<int> wave_experts;
+                wave_experts.reserve(std::min<std::size_t>(
+                    max_wave, static_cast<std::size_t>(logical_rows) * static_cast<std::size_t>(top_k)));
+                for (int r = 0; r < logical_rows && wave_experts.size() < max_wave; ++r)
+                {
+                    for (int k = 0; k < top_k && wave_experts.size() < max_wave; ++k)
+                    {
+                        const std::size_t slot =
+                            static_cast<std::size_t>(r) * static_cast<std::size_t>(top_k) +
+                            static_cast<std::size_t>(k);
+                        if (wt_data[slot] == 0.0f)
+                            continue;
+                        const int eid = static_cast<int>(idx_data[slot]);
+                        if (eid < 0 || eid >= num_experts)
+                            continue;
+                        if (std::find(wave_experts.begin(), wave_experts.end(), eid) == wave_experts.end())
+                            wave_experts.push_back(eid);
+                    }
+                }
+                if (!wave_experts.empty())
+                {
+                    params_.cpu_expert_storage_cache->prefetchExact(params_.layer_idx, wave_experts);
+                }
             }
         }
 

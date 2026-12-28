@@ -2724,6 +2724,10 @@ namespace llaminar2
                 device.is_gpu() && batch_size == 1
                     ? routed_live_rows
                     : nullptr;
+            route_params.cpu_expert_storage_cache =
+                device.is_cpu()
+                    ? core_.config().moe.cpu_expert_storage_cache
+                    : nullptr;
             if (policy_.configure_router)
                 policy_.configure_router(route_params, layer_idx, layer);
             route_params.output_indices = routing_indices;
@@ -3170,6 +3174,10 @@ namespace llaminar2
                 // GPU scratch buffers
                 expert_params.gate_scratch = buffers.get(buffers.idFor(BufferId::MOE_GATE_SCRATCH));
                 expert_params.up_scratch = buffers.get(buffers.idFor(BufferId::MOE_UP_SCRATCH));
+                expert_params.cpu_expert_storage_cache =
+                    stage_device.is_cpu()
+                        ? core_.config().moe.cpu_expert_storage_cache
+                        : nullptr;
 
                 return expert_params;
             };
@@ -3190,6 +3198,18 @@ namespace llaminar2
                                            const std::string &registry_domain_name = {},
                                            const MoEExpertOwnerParticipant *registry_participant = nullptr)
             {
+                if (stage_device.is_cpu() &&
+                    expert_params.cpu_expert_storage_cache &&
+                    expert_params.cpu_expert_storage_cache->managesLayer(layer_idx))
+                {
+                    expert_params.gate_exps = nullptr;
+                    expert_params.up_exps = nullptr;
+                    expert_params.down_exps = nullptr;
+                    expert_params.expert_gate_views.clear();
+                    expert_params.expert_up_views.clear();
+                    expert_params.expert_down_views.clear();
+                    return true;
+                }
                 auto withPlacementContext = [&](const std::string &reason)
                 {
                     if (placement_context.empty())
