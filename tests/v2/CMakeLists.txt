@@ -47248,10 +47248,11 @@ list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PooledImmutableFre
 # Register before canonical GPUProcessTestEntry finalization; installed runners
 # execute this precompiled CPU-only target and never load a vendor runtime.
 add_executable(v2_test_pooled_owner_pin_chain unit/kernels/qwen4exp/Test__PooledImmutableOwnerPinChain.cpp)
-# Pooled immutable sources are CUDA/ROCm-native objects (no CPU
-# implementation); every registration requires a GPU backend family.
+# The pooled immutable replays drive CUDA devices (DeviceType::CUDA), so the
+# registrations require the CUDA backend family; a ROCm-only build omits
+# them exactly as a CPU-only build does. ROCm coverage is a follow-up.
 if(TARGET v2_test_pooled_owner_pin_chain)
-    set_target_properties(v2_test_pooled_owner_pin_chain PROPERTIES V2_TEST_REQUIRED_BACKEND GPU)
+    set_target_properties(v2_test_pooled_owner_pin_chain PROPERTIES V2_TEST_REQUIRED_BACKEND CUDA)
 endif()
 target_include_directories(v2_test_pooled_owner_pin_chain PRIVATE "${REPO_ROOT}/src/v2" "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(v2_test_pooled_owner_pin_chain PRIVATE llaminar2_core GTest::gtest_main)
@@ -47494,10 +47495,11 @@ endforeach()
 # Original hit Grant64/native byte parsers and complete original-order reader DAG.
 # Both targets are compiled by the builder; installed runners require no SDK/compiler.
 add_executable(v2_test_pooled_hit_read_graph fixtures/qwen4exp/Test__PooledImmutableReadGraph.cpp)
-# Pooled immutable sources are CUDA/ROCm-native objects (no CPU
-# implementation); every registration requires a GPU backend family.
+# The pooled immutable replays drive CUDA devices (DeviceType::CUDA), so the
+# registrations require the CUDA backend family; a ROCm-only build omits
+# them exactly as a CPU-only build does. ROCm coverage is a follow-up.
 if(TARGET v2_test_pooled_hit_read_graph)
-    set_target_properties(v2_test_pooled_hit_read_graph PROPERTIES V2_TEST_REQUIRED_BACKEND GPU)
+    set_target_properties(v2_test_pooled_hit_read_graph PROPERTIES V2_TEST_REQUIRED_BACKEND CUDA)
 endif()
 target_include_directories(v2_test_pooled_hit_read_graph PRIVATE "${REPO_ROOT}/src/v2")
 target_link_libraries(v2_test_pooled_hit_read_graph PRIVATE llaminar2_core GTest::gtest_main)
@@ -47554,10 +47556,11 @@ list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PooledImmutableHit
 # Actual last-reader/nominal-gate/physical-terminal bodies and concrete original graph owners.
 add_executable(v2_test_pooled_retirement_body fixtures/qwen4exp/Test__PooledImmutableRetirementBody.cpp)
 add_executable(v2_test_pooled_retirement_graph fixtures/qwen4exp/Test__PooledImmutableRetirementGraph.cpp)
-# Pooled immutable sources are CUDA/ROCm-native objects (no CPU
-# implementation); every registration requires a GPU backend family.
+# The pooled immutable replays drive CUDA devices (DeviceType::CUDA), so the
+# registrations require the CUDA backend family; a ROCm-only build omits
+# them exactly as a CPU-only build does. ROCm coverage is a follow-up.
 if(TARGET v2_test_pooled_retirement_graph)
-    set_target_properties(v2_test_pooled_retirement_graph PROPERTIES V2_TEST_REQUIRED_BACKEND GPU)
+    set_target_properties(v2_test_pooled_retirement_graph PROPERTIES V2_TEST_REQUIRED_BACKEND CUDA)
 endif()
 foreach(_pooled_terminal_target v2_test_pooled_retirement_body v2_test_pooled_retirement_graph)
     target_include_directories(${_pooled_terminal_target} PRIVATE "${REPO_ROOT}/src/v2" "${CMAKE_CURRENT_SOURCE_DIR}")
