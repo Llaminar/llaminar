@@ -797,8 +797,8 @@ TEST(Test__ServingStepRulesReplay, ManyRequestsShareAStepInSeveralTurns)
     std::mt19937 random(5);
     auto requests = randomRequests(random, 40);
     for (auto &r : requests) { r.prompt.resize(1 + r.prompt.size() % 12); r.max_output = 100; r.stop.clear(); } // All decode at the same time.
-    // Six rows are what the decode kernels of DeepSeek-V4 take: with two drafts a body then has two requests.
-    for (const auto &[drafts, body_rows] : {std::pair{0u, kMaxBodyRows}, {2u, kMaxBodyRows}, {0u, 6u}, {2u, 6u}, {0u, 1u}})
+    // Eight rows are the tile width of DeepSeek-V4's decode megakernel: with two drafts a body has two requests, and larger --parallel values wave across turns.
+    for (const auto &[drafts, body_rows] : {std::pair{0u, kMaxBodyRows}, {2u, kMaxBodyRows}, {0u, 8u}, {2u, 8u}, {0u, 6u}, {2u, 6u}, {0u, 1u}})
     {
         SCOPED_TRACE(testing::Message() << drafts << " drafts, bodies of " << body_rows);
         ToySession session(40, 400);
