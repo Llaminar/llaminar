@@ -518,9 +518,8 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                     ? kNativeQuantisedIQ4XSSourceScaleCodebook
                     : static_cast<uint8_t>(CB);
 
-                const auto w = packed.readView();
-                const auto geo = w.geometry();
-                const auto *root = w.interleavedBase() + geo.rowBytes() * chunk;
+                const auto geo = packed.geometry();
+                const auto *root = packed.interleavedBase() + geo.rowBytes() * chunk;
                 const __m512i iq4_lut = _mm512_broadcast_i32x4(_mm_load_si128(
                     reinterpret_cast<const __m128i *>(avx2_luts::IQ4_NL_DECODE_LUT)));
 
@@ -2182,9 +2181,8 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                                                              CPUNativeQuantisedEncoding::CompactMultiScale;
                 constexpr bool is_affine = (Kind == PanelCodebookKindAMX::Q4_K || Kind == PanelCodebookKindAMX::Q5_K);
                 constexpr auto geom = preparedBlockGeometry(enc, is_affine, CB, 0);
-                const auto w = packed.readView();
-                const auto geo = w.geometry();
-                const auto *const root = w.interleavedBase() + geo.rowBytes() * chunk;
+                const auto geo = packed.geometry();
+                const auto *const root = packed.interleavedBase() + geo.rowBytes() * chunk;
                 const int sb_end = std::min(next_end, static_cast<int>(geo.superblockEnd(next_kb)));
                 if (z == 0)
                 {
@@ -2435,9 +2433,8 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
             const int col = z * 16;
             if constexpr (Kind == PanelCodebookKindAMX::Q6_K)
             {
-                const auto w = packed.readView();
-                const auto geo = w.geometry();
-                const auto *root = w.interleavedBase() + geo.rowBytes() * chunk;
+                const auto geo = packed.geometry();
+                const auto *root = packed.interleavedBase() + geo.rowBytes() * chunk;
                 const __m512i nibble_mask = _mm512_set1_epi8(0x0F);
                 const __m512i v10 = _mm512_set1_epi8(0x10);
                 const __m512i v20 = _mm512_set1_epi8(0x20);
@@ -2510,9 +2507,8 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                 constexpr auto enc = CPUNativeQuantisedEncoding::CompactMultiScale;
                 constexpr auto geom = preparedBlockGeometry(enc, /*affine=*/false, CB, 0);
                 constexpr auto data_off = preparedDataStride(enc, CB);
-                const auto w = packed.readView();
-                const auto geo = w.geometry();
-                const auto *root = w.interleavedBase() + geo.rowBytes() * chunk;
+                const auto geo = packed.geometry();
+                const auto *root = packed.interleavedBase() + geo.rowBytes() * chunk;
                 const __m512i sub_4 = _mm512_set1_epi8(4);
 
                 int out_base = 0;

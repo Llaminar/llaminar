@@ -1104,7 +1104,8 @@ namespace llaminar2
             plan->enabled = true;
             if (plan->continuation_dense_policy_intent != MoEContinuationDensePolicyIntent::Explicit)
                 plan->continuation_dense_policy_intent = MoEContinuationDensePolicyIntent::Automatic;
-            plan->domains.push_back(std::move(definition.domain));
+            if (!definition.tier.isStorageTier())
+                plan->domains.push_back(std::move(definition.domain));
             plan->routed_tiers.push_back(std::move(definition.tier));
         }
 

@@ -32,7 +32,7 @@
 #include <mutex>
 #include <unordered_map>
 
-#if defined(__AVX512F__) || defined(__AVX2__)
+#if defined(__AVX512F__) || defined(__AVX2__) || defined(__F16C__)
 #include <immintrin.h>
 #endif
 #if defined(__aarch64__) && defined(__ARM_NEON)
@@ -240,14 +240,14 @@ namespace
         std::uint16_t best_dh = 0u;
 
         auto fast_f32_to_f16 = [](float x) noexcept -> std::uint16_t {
-#if defined(__F16C__) || defined(__AVX512F__)
+#if defined(__F16C__)
             return static_cast<std::uint16_t>(_cvtss_sh(x, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
 #else
             return fp32_to_fp16(x);
 #endif
         };
         auto fast_f16_to_f32 = [](std::uint16_t h) noexcept -> float {
-#if defined(__F16C__) || defined(__AVX512F__)
+#if defined(__F16C__)
             return _cvtsh_ss(h);
 #else
             return fp16_to_fp32(h);

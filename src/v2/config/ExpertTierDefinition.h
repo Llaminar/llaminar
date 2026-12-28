@@ -124,6 +124,13 @@ namespace llaminar2
             tier.domain = trim(head.substr(at + 1));
             if (tier.name.empty() || tier.domain.empty())
                 throw std::invalid_argument("Expert tier requires a nonempty name and domain");
+            const bool is_storage_placement = (normalizedKey(tier.domain) == "storage");
+            if (is_storage_placement)
+            {
+                tier.kind = RoutedExpertTierKind::Storage;
+                tier.domain.clear();
+                tier.fallback = true;
+            }
             std::set<std::string> keys;
             std::string field;
             while (std::getline(input, field, ';'))

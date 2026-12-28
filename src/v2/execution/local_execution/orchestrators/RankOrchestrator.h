@@ -325,6 +325,7 @@ namespace llaminar2
             std::shared_ptr<const RetainedHostServiceDeclarations> retained_host_services; ///< SAME pre-quota rank declaration retained by every TP/PP child.
             LMHeadShadowScreenPolicy lm_head_shadow_screen_policy = LMHeadShadowScreenPolicy::Standard1Pass; ///< Track 70 PMA-admitted M=1 LMHead shadow screen policy.
             MoERoutedExpertStoragePolicy moe_expert_storage_policy; ///< Explicit Issue #76 SSD-backed routed-expert storage tier policy.
+            std::vector<AdmittedCpuRoutedExpertStorageGeometry> cpu_expert_storage_geometries; ///< Planner-admitted CPU SSD cache geometries.
 
             /// Multi-token prediction feature gates and verification mode.
             MTPRuntimeConfig mtp;

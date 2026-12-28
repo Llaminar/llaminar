@@ -652,9 +652,16 @@ namespace llaminar2
             return MoEOverlayAuthorityExecutionKind::Unresolved;
 
         bool observed_participant = false;
+        bool observed_storage_tier = false;
         bool all_gpu = true;
         for (const RoutedExpertTier &tier : plan.routed_tiers)
         {
+            if (tier.isStorageTier())
+            {
+                observed_storage_tier = true;
+                all_gpu = false;
+                continue;
+            }
             const auto domain_it = std::find_if(
                 plan.domains.begin(),
                 plan.domains.end(),
@@ -681,7 +688,7 @@ namespace llaminar2
                 all_gpu = all_gpu && participant.isGPU();
             }
         }
-        if (!observed_participant)
+        if (!observed_participant && !observed_storage_tier)
         {
             throw std::invalid_argument(
                 "ExpertOverlay authority execution requires at least one routed participant");

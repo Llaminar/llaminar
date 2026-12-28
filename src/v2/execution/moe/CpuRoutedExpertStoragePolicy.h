@@ -11,8 +11,10 @@
  */
 #pragma once
 
+#include "backends/DeviceId.h"
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <stdexcept>
 #include <string>
 
@@ -207,5 +209,24 @@ namespace llaminar2
         {
             return cache_misses_prefill + cache_misses_decode + cache_misses_verifier;
         }
+    };
+
+    class CpuRoutedExpertStorageCacheGeometry;
+
+    /**
+     * @brief Immutable planner-admitted CPU SSD routed-expert cache geometry bound to one stage/device.
+     *
+     * Persisted from MemoryPlanner into RuntimeConfig / InferenceRunnerConfig so runtime
+     * cache construction consumes the exact per-owner PMA budgets (RoutedExpertWeights,
+     * ExpertMigrationStaging, RetainedHostServiceStorage) and CPUStoragePlacement originally
+     * admitted during planning without re-solving from summed plannedBytes().
+     */
+    struct AdmittedCpuRoutedExpertStorageGeometry
+    {
+        int world_rank = 0;
+        DeviceId device = DeviceId::cpu();
+        int first_layer = 0;
+        int last_layer = -1; ///< Inclusive global last main layer covered by this geometry.
+        std::shared_ptr<const CpuRoutedExpertStorageCacheGeometry> geometry;
     };
 } // namespace llaminar2

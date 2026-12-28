@@ -3049,7 +3049,7 @@ namespace llaminar2
             // Release raw GGUF page-cache copies once transferred to caller staging/final buffers
             // so loading tens of GiB into packed RAM never triggers kernel reclaim storms against
             // our own process RSS. Round strictly inward to 4 KiB pages to leave adjacent tensors intact.
-            if (destination.size() >= 262144u) {
+            if (!skip_mmap_cache_eviction_ && destination.size() >= 262144u) {
                 constexpr uint64_t kPage = 4096u;
                 const uint64_t drop_begin = (file_offset + kPage - 1u) & ~(kPage - 1u);
                 const uint64_t drop_end = (file_offset + destination.size()) & ~(kPage - 1u);

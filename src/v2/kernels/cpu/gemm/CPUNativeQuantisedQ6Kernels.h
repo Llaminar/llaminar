@@ -72,11 +72,18 @@ namespace llaminar2::cpu::native_quantised
          * @param blocks Admitted number of logical K blocks in a prepared chunk row.
          * @return Canonical geometry with fixed Q6_K strides and a clamped final header.
          */
-        inline CPUNativeQuantisedBlockGeometry q6Geometry(int blocks) noexcept
+        inline CPUNativeQuantisedBlockGeometry q6Geometry(int blocks, std::uint8_t phase = 0u) noexcept
         {
             constexpr auto encoding = CPUNativeQuantisedEncoding::Q6KNativeDualScale;
             return {preparedInterleavedBlockStride(encoding, true, 8),
-                preparedSuperblockHeaderBytes(encoding, 8), static_cast<std::size_t>(blocks)};
+                preparedSuperblockHeaderBytes(encoding, 8), static_cast<std::size_t>(blocks),
+                static_cast<std::size_t>(phase & 7u)};
+        }
+
+        inline CPUNativeQuantisedBlockGeometry q6Geometry(
+            const CPUNativeQuantisedPackedWeights &packed) noexcept
+        {
+            return q6Geometry(packed.blocks_per_row, packed.superblock_phase);
         }
 
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
@@ -351,7 +358,7 @@ namespace llaminar2::cpu::native_quantised
                 throw std::invalid_argument(
                     "Native Q6_K AVX-512 kernel received another packed encoding");
 
-            const auto geometry = q6Geometry(packed.blocks_per_row);
+            const auto geometry = q6Geometry(packed);
             const auto *data = packed.interleavedBase() + geometry.blockOffset(chunk, 0);
             const __m512i nibble_mask = _mm512_set1_epi8(0x0F);
             const __m512i center = _mm512_set1_epi32(32);
@@ -676,7 +683,7 @@ namespace llaminar2::cpu::native_quantised
                     "Native Q6_K AVX-512 two-row kernel received another "
                     "packed encoding");
 
-            const auto geometry = q6Geometry(packed.blocks_per_row);
+            const auto geometry = q6Geometry(packed);
             const auto *data = packed.interleavedBase() + geometry.blockOffset(chunk, 0);
             const __m512i nibble_mask = _mm512_set1_epi8(0x0F);
             for (int z_base = 0; z_base < 4; z_base += 2)
@@ -887,7 +894,7 @@ namespace llaminar2::cpu::native_quantised
                     "Native Q6_K AVX-512 wide-row kernel received another "
                     "packed encoding");
 
-            const auto geometry = q6Geometry(packed.blocks_per_row);
+            const auto geometry = q6Geometry(packed);
             const auto *data = packed.interleavedBase() + geometry.blockOffset(chunk, 0);
             const __m512i nibble_mask = _mm512_set1_epi8(0x0F);
             for (int z = 0; z < 4; ++z)
@@ -911,10 +918,9 @@ namespace llaminar2::cpu::native_quantised
 
                 // A header serves all live blocks up to the source boundary.
                 // The caller's range may start inside a superblock or end early.
-                constexpr int blocks_per_superblock = native_quantised_superblock::kBlocksPerSuperblock;
                 for (int first = kb_start; first < kb_end;)
                 {
-                    const int last = first + std::min(blocks_per_superblock - first % blocks_per_superblock, kb_end - first);
+                    const int last = std::min(kb_end, static_cast<int>(geometry.superblockEnd(first)));
                     const auto *bases = reinterpret_cast<const std::uint16_t *>(data + geometry.headerOffset(0, first));
                     const auto *unit = data + geometry.blockOffset(0, first);
                     for (int kb = first; kb < last; ++kb, unit += geometry.block_stride)
@@ -1056,7 +1062,7 @@ namespace llaminar2::cpu::native_quantised
                 throw std::invalid_argument(
                     "Native Q6_K AVX-512 generic-row kernel received another packed encoding");
 
-            const auto geometry = q6Geometry(packed.blocks_per_row);
+            const auto geometry = q6Geometry(packed);
             const auto *data = packed.interleavedBase() + geometry.blockOffset(chunk, 0);
             const __m512i nibble_mask = _mm512_set1_epi8(0x0F);
             const int z_begin = SingleSubchunk ? z_sub : 0;
@@ -1071,10 +1077,9 @@ namespace llaminar2::cpu::native_quantised
                         fp[r][zs] = accumulate ? _mm512_loadu_ps(outputs[r] + (SingleSubchunk ? 0 : (z_base + zs) * 16))
                                                : _mm512_setzero_ps();
 
-                constexpr int blocks_per_superblock = native_quantised_superblock::kBlocksPerSuperblock;
                 for (int first = kb_start; first < kb_end;)
                 {
-                    const int last = first + std::min(blocks_per_superblock - first % blocks_per_superblock, kb_end - first);
+                    const int last = std::min(kb_end, static_cast<int>(geometry.superblockEnd(first)));
                     const auto *bases = reinterpret_cast<const std::uint16_t *>(data + geometry.headerOffset(0, first));
                     __m512 base_f32[ZSpan];
 #pragma GCC unroll 4
@@ -1260,11 +1265,10 @@ namespace llaminar2::cpu::native_quantised
                 throw std::invalid_argument(
                     "Native Q6_K AVX2 kernel received another packed encoding");
 
-            const auto geometry = q6Geometry(packed.blocks_per_row);
+            const auto geometry = q6Geometry(packed);
             const auto *data = packed.interleavedBase() + geometry.blockOffset(chunk, 0);
             const __m256i nibble_mask = _mm256_set1_epi8(0x0F);
             const __m256i ones16 = _mm256_set1_epi16(1);
-            constexpr int blocks_per_superblock = native_quantised_superblock::kBlocksPerSuperblock;
 
             auto scalesFromBase = [](__m256 base, const std::uint16_t *coefficients) noexcept -> SourceScalesAVX256 {
                 const __m256i words = _mm256_cvtepu16_epi32(
@@ -1308,7 +1312,7 @@ namespace llaminar2::cpu::native_quantised
                 alignas(32) float base_buf[8][8];
                 for (int first = kb_start; first < kb_end;)
                 {
-                    const int last = first + std::min(blocks_per_superblock - first % blocks_per_superblock, kb_end - first);
+                    const int last = std::min(kb_end, static_cast<int>(geometry.superblockEnd(first)));
                     const auto *bases = reinterpret_cast<const std::uint16_t *>(data + geometry.headerOffset(0, first));
                     for (int s = 0; s < 8; ++s)
                         _mm256_store_ps(base_buf[s], _mm256_cvtph_ps(_mm_load_si128(reinterpret_cast<const __m128i *>(bases + s * 8))));
@@ -1410,7 +1414,7 @@ namespace llaminar2::cpu::native_quantised
                 alignas(32) float fp_spill[Rows][8][8];
                 for (int first = kb_start; first < kb_end;)
                 {
-                    const int last = first + std::min(blocks_per_superblock - first % blocks_per_superblock, kb_end - first);
+                    const int last = std::min(kb_end, static_cast<int>(geometry.superblockEnd(first)));
                     const int nb = last - first;
                     const bool is_first_sb = (first == kb_start);
                     const bool is_last_sb = (last == kb_end);
@@ -1560,7 +1564,7 @@ namespace llaminar2::cpu::native_quantised
 
                 for (int first = kb_start; first < kb_end;)
                 {
-                    const int last = first + std::min(blocks_per_superblock - first % blocks_per_superblock, kb_end - first);
+                    const int last = std::min(kb_end, static_cast<int>(geometry.superblockEnd(first)));
                     const auto *bases = reinterpret_cast<const std::uint16_t *>(data + geometry.headerOffset(0, first));
                     alignas(32) float base_buf[8];
                     _mm256_store_ps(base_buf, _mm256_cvtph_ps(_mm_load_si128(reinterpret_cast<const __m128i *>(bases + segment * 8))));
@@ -1874,7 +1878,7 @@ namespace llaminar2::cpu::native_quantised
                 std::fill_n(dst, 64, 0.0f);
             return;
         }
-        const auto geometry = q6k_detail::q6Geometry(packed.blocks_per_row);
+        const auto geometry = q6k_detail::q6Geometry(packed);
         const auto *data = packed.interleavedBase() + geometry.blockOffset(chunk, 0);
         const int kb_total_end = std::min(p_end * bpt, blocks);
         const __m512i nibble_mask = _mm512_set1_epi8(0x0F);

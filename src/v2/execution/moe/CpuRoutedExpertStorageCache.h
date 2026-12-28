@@ -154,6 +154,36 @@ namespace llaminar2
             std::size_t available_ram_bytes,
             CPUStoragePlacement placement = CPUStoragePlacement::local());
 
+        /**
+         * @brief Resolve geometry strictly within independent per-owner PMA budgets without shifting across owners.
+         * @param layers Complete immutable per-layer routed specifications.
+         * @param policy Explicit user storage policy (must have `enabled() == true`).
+         * @param routed_expert_cap_bytes Maximum RoutedExpertWeights bytes available for slot pools.
+         * @param staging_cap_bytes Maximum ExpertMigrationStaging bytes available for I/O + repack buffers.
+         * @param metadata_cap_bytes Maximum RetainedHostServiceStorage bytes available for cache metadata.
+         * @param placement CPU allocation placement for exact physical byte rounding.
+         */
+        static CpuRoutedExpertStorageCacheGeometry resolveWithinOwnerBudgets(
+            std::vector<MoERoutedExpertStorageLayerSpec> layers,
+            const MoERoutedExpertStoragePolicy &policy,
+            std::size_t routed_expert_cap_bytes,
+            std::size_t staging_cap_bytes,
+            std::size_t metadata_cap_bytes,
+            CPUStoragePlacement placement = CPUStoragePlacement::local());
+
+        /**
+         * @brief Return the exact minimum required bytes (working floor + base staging + metadata) for planning.
+         */
+        [[nodiscard]] static std::size_t minimumRequiredBytes(
+            const std::vector<MoERoutedExpertStorageLayerSpec> &layers,
+            const MoERoutedExpertStoragePolicy &policy,
+            CPUStoragePlacement placement = CPUStoragePlacement::local());
+
+        /**
+         * @brief Bind open loader file locations onto a planner-admitted geometry without changing any byte counts or placement.
+         */
+        [[nodiscard]] CpuRoutedExpertStorageCacheGeometry bindLoaderFileLocations(IModelLoader &loader) const;
+
         /** @brief Contribute exact RoutedExpertWeights + ExpertMigrationStaging + RetainedHostServiceStorage BOM to PMA. */
         [[nodiscard]] PhysicalMemoryPlan bom(const PhysicalMemoryResource &resource) const;
 
@@ -383,6 +413,9 @@ namespace llaminar2
             int verify_depth,
             std::span<const std::int32_t> horizon_tokens,
             std::span<const float> draft_confidences = {});
+
+        /** @brief Invalidate any active H-OPT speculative draft horizon (e.g. on request reset or forced step). */
+        void clearDraftHorizon() noexcept;
 
         /**
          * @brief Record the active step's input token IDs for online `(token_id, layer) -> experts` learning

@@ -3378,6 +3378,9 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                       << " violates the eager pre-quantized fused contract");
             return false;
         }
+        requireAdmittedNativeQuantisedWeights(g.kernel->packed_);
+        requireAdmittedNativeQuantisedWeights(u.kernel->packed_);
+        requireAdmittedNativeQuantisedWeights(d.kernel->packed_);
         summed_rows += d.rows;
     }
     if (summed_rows != route_rows)
@@ -6133,6 +6136,9 @@ bool CPUNativeQuantisedGemmKernel::prepare_moe_grouped_verifier_plan(
         {
             return false;
         }
+        requireAdmittedNativeQuantisedWeights(g.kernel->packed_);
+        requireAdmittedNativeQuantisedWeights(u.kernel->packed_);
+        requireAdmittedNativeQuantisedWeights(d.kernel->packed_);
         scratch.expert_begins[e] = row_cursor;
         scratch.expert_order[e] = static_cast<int>(e);
         scratch.metadata->gate_info[e] = prepareMatrixInfoCached(

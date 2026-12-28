@@ -40,6 +40,7 @@
 #include <limits>
 #include <cstring>
 #include <stdexcept>
+#include <typeinfo>
 #include <vector>
 
 #ifdef __AVX512F__
@@ -212,8 +213,24 @@ namespace llaminar2::cpu::native_quantised
                 placement.allocatorDevice(),placement.storagePlacement(),CPUStorageInitialization::Uninitialized).allocate(original_memory)
             : placement.allocate<uint8_t>(geometry.native_bytes);
         initializeNativeWindowOutput(*fmt,N,K,placement,out);
+        auto isCanonicalFastRepackTensor = [](const TensorBase &tensor) noexcept -> bool
+        {
+            const std::type_info &ti = typeid(tensor);
+            return ti == typeid(Q4_0Tensor) || ti == typeid(IQ4_NLTensor) ||
+                   ti == typeid(Q4_1Tensor) || ti == typeid(MXFP4Tensor) ||
+                   ti == typeid(Q2_0Tensor) || ti == typeid(Q5_0Tensor) ||
+                   ti == typeid(Q5_1Tensor) || ti == typeid(Q8_0Tensor) ||
+                   ti == typeid(Q8_1Tensor) || ti == typeid(Q8_KTensor) ||
+                   ti == typeid(Q4_KTensor) || ti == typeid(Q6_KTensor) ||
+                   ti == typeid(IQ4_XSTensor) || ti == typeid(Q5_KTensor) ||
+                   ti == typeid(Q2_KTensor) || ti == typeid(Q3_KTensor) ||
+                   ti == typeid(IQ3_STensor) || ti == typeid(IQ3_XXSTensor) ||
+                   ti == typeid(IQ2_STensor) || ti == typeid(IQ2_XSTensor) ||
+                   ti == typeid(IQ2_XXSTensor) || ti == typeid(IQ1_STensor) ||
+                   ti == typeid(IQ1_MTensor);
+        };
         bool used_fast_path = false;
-        if (weights->raw_data() != nullptr && (K % 32) == 0)
+        if (weights->raw_data() != nullptr && (K % 32) == 0 && isCanonicalFastRepackTensor(*weights))
         {
             const size_t group_elems = nativeQuantisedSourceBlockElements(*fmt);
             const size_t group_bytes = native_block_bytes_for_format(fmt->codebook_id, fmt->is_superblock);

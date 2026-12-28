@@ -2227,6 +2227,8 @@ namespace llaminar2
 
         /// Explicit Issue #76 SSD-backed routed-expert storage tier policy (default resident).
         MoERoutedExpertStoragePolicy moe_expert_storage_policy;
+        /// Planner-admitted CPU SSD routed-expert cache geometries (exact per-owner PMA budgets & NUMA placement).
+        std::vector<AdmittedCpuRoutedExpertStorageGeometry> cpu_expert_storage_geometries;
 
         /// Multi-token prediction speculative decode configuration.
         MTPRuntimeConfig mtp;

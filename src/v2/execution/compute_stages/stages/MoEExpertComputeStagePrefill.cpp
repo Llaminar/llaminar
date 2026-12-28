@@ -3,7 +3,10 @@
  * @brief MoEExpertComputeStage prefill, decode-equivalent verifier, and LLEP routing execution.
  */
 #include "MoEExpertComputeStageInternal.h"
+#include "backends/CPUExecutionGeometry.h"
 #include "kernels/cpu/CPUInvocationWorkspace.h"
+#include "kernels/cpu/gemm/CPUProjectionWorkspaceContract.h"
+#include "kernels/cpu/gemm/CPUNativeQuantisedExecutionContract.h"
 #ifdef HAVE_CUDA
 #include "kernels/cuda/moe/CUDAMoEKernel.h"
 #endif
@@ -3426,12 +3429,66 @@ namespace llaminar2
             const int d_model = params_.d_model > 0 ? params_.d_model : n;
             const int intermediate = params_.expert_intermediate > 0 ? params_.expert_intermediate : k;
             const int down_rows = std::max(workspace_rows, workspace_top_k);
-            if (d_model > 0)
-                combined.merge(cpuProjectionQ8WorkspaceRequirements(workspace_rows, d_model));
-            if (intermediate > 0)
+            const auto &cache_layers = params_.cpu_expert_storage_cache->geometry().layers();
+            const MoERoutedExpertStorageLayerSpec *layer_spec = nullptr;
+            for (const auto &spec : cache_layers)
             {
-                combined.merge(cpuProjectionQ8WorkspaceRequirements(down_rows, intermediate));
+                if (spec.layer_idx == params_.layer_idx)
+                {
+                    layer_spec = &spec;
+                    break;
+                }
+            }
+            if (layer_spec && d_model > 0 && intermediate > 0)
+            {
+                const int workers = std::max(1, cpu::native_quantised::nativeQuantisedInvocationWorkerCount());
+                const auto exec_geom = CPUExecutionGeometry::local();
+                const CPUProjectionWorkspaceGeometry gate_up_geom{
+                    .rows = workspace_rows,
+                    .n = intermediate,
+                    .k = d_model,
+                    .serial_n = intermediate,
+                    .workers = workers,
+                    .execution = exec_geom,
+                    .numerical_policy = layer_spec->numerical_policy,
+                };
+                combined.merge(CPUProjectionWorkspaceContract::sourceNative(layer_spec->gate_type, gate_up_geom));
+                combined.merge(CPUProjectionWorkspaceContract::sourceNative(layer_spec->up_type, gate_up_geom));
+                const CPUProjectionWorkspaceGeometry down_geom{
+                    .rows = down_rows,
+                    .n = d_model,
+                    .k = intermediate,
+                    .serial_n = d_model,
+                    .workers = workers,
+                    .execution = exec_geom,
+                    .numerical_policy = layer_spec->numerical_policy,
+                };
+                combined.merge(CPUProjectionWorkspaceContract::sourceNative(layer_spec->down_type, down_geom));
                 combined.merge(cpuSwiGLUWorkspaceRequirements(workspace_rows, intermediate));
+            }
+            else
+            {
+                if (d_model > 0)
+                    combined.merge(cpuProjectionQ8WorkspaceRequirements(workspace_rows, d_model));
+                if (intermediate > 0)
+                {
+                    combined.merge(cpuProjectionQ8WorkspaceRequirements(down_rows, intermediate));
+                    combined.merge(cpuSwiGLUWorkspaceRequirements(workspace_rows, intermediate));
+                }
+                if (d_model > 0 && intermediate > 0)
+                {
+                    const int workers = std::max(1, cpu::native_quantised::nativeQuantisedInvocationWorkerCount());
+                    const auto exec_geom = CPUExecutionGeometry::local();
+                    const int gate_k_tiles = std::max(1, (d_model + 31) / 32);
+                    const int down_k_tiles = std::max(1, (intermediate + 31) / 32);
+                    const size_t gate_floats = cpuProjectionPartialEnvelopeFloats(
+                        workspace_rows, intermediate, gate_k_tiles, workers,
+                        static_cast<int>(exec_geom.maximum_native_row_tile));
+                    const size_t down_floats = cpuProjectionPartialEnvelopeFloats(
+                        down_rows, d_model, down_k_tiles, workers,
+                        static_cast<int>(exec_geom.maximum_native_row_tile));
+                    combined.merge(cpuProjectionPartialWorkspaceRequirements(std::max(gate_floats, down_floats)));
+                }
             }
         }
 

@@ -1173,6 +1173,48 @@ namespace llaminar2
              {"route", "grouped_tensor"},
              {"seq_len", std::to_string(seq_len)},
              {"layer", std::to_string(params_.layer_idx)}});
+        if (params_.device_id.is_cpu() &&
+            params_.cpu_expert_storage_cache &&
+            params_.layer_idx >= 0 &&
+            params_.cpu_expert_storage_cache->managesLayer(params_.layer_idx) &&
+            full_indices && full_output_weights)
+        {
+            const float *idx_data = full_indices->data();
+            const float *wt_data = full_output_weights->data();
+            if (idx_data && wt_data)
+            {
+                const int logical_rows =
+                    params_.host_logical_row_count > 0
+                        ? std::min(params_.host_logical_row_count, seq_len)
+                        : seq_len;
+                const std::size_t max_wave =
+                    params_.cpu_expert_storage_cache->maxBatchPinSlots(params_.layer_idx);
+                std::vector<int> wave_experts;
+                wave_experts.reserve(std::min<std::size_t>(
+                    max_wave, static_cast<std::size_t>(logical_rows) * static_cast<std::size_t>(top_k)));
+                for (int r = 0; r < logical_rows && wave_experts.size() < max_wave; ++r)
+                {
+                    for (int k = 0; k < top_k && wave_experts.size() < max_wave; ++k)
+                    {
+                        const std::size_t slot =
+                            static_cast<std::size_t>(r) * static_cast<std::size_t>(top_k) +
+                            static_cast<std::size_t>(k);
+                        if (wt_data[slot] == 0.0f)
+                            continue;
+                        const int eid = static_cast<int>(idx_data[slot]);
+                        if (eid < 0 || eid >= num_experts)
+                            continue;
+                        if (std::find(wave_experts.begin(), wave_experts.end(), eid) == wave_experts.end())
+                            wave_experts.push_back(eid);
+                    }
+                }
+                if (!wave_experts.empty())
+                {
+                    params_.cpu_expert_storage_cache->prefetchExact(params_.layer_idx, wave_experts);
+                }
+            }
+        }
+
         // Every executed candidate costs service, even when MTP later rejects
         // it. Preserve one whole invocation; request groups are concurrent work,
         // not serial samples. Accepted KV/GDN/token publication is independent.

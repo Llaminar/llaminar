@@ -24,16 +24,23 @@
 #include <cstring>
 #include <memory>
 #include <random>
+#include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #include "kernels/cpu/gemm/CPUNativeQuantisedCodebookPanelsAMX.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.h"
+#include "kernels/cpu/gemm/CPUNativeQuantisedWeightPacker.h"
 #include "tensors/FP16Utils.h"
 #include "tensors/SIMDHelpers.h"
 #include "tensors/Tensors.h"
 #include "utils/CPUProjectionTestWorkspace.h"
 #include "utils/DebugEnv.h"
+#include "utils/OpenMPUtils.h"
 #include "utils/QuantizedVerifierFormats.h"
 
 namespace llaminar2::cpu::native_quantised::codebook_panels_amx
@@ -730,6 +737,238 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
                 expectBitwiseEqual("MixedVerifier Q8_0 M=" + std::to_string(M), amx0.data(), ref0.data(), ref0.numel());
                 expectBitwiseEqual("MixedVerifier Q6_K M=" + std::to_string(M), amx1.data(), ref1.data(), ref1.numel());
             }
+        }
+
+        // Regression #1: multiply_lm_head_verifier_rows_cpu() invoked from every worker inside an
+        // already-active retained OpenMP team must populate all live rows in each worker's
+        // thread_local aux scratch (AMX, AVX-512, and AVX2) and match the serial M=1 oracle bit-for-bit.
+        TEST(CPUNativeQuantisedAMXParityTest, RetainedTeamLMHeadVerifierRowsMatchSerialOracle)
+        {
+            constexpr int N = 256;
+            constexpr int K = 512;
+            constexpr int kRowCases[] = {3, 5, 6, 16, 19};
+            const auto input_fp = makeDeterministicInputs(19u * K, 5151u);
+            const auto bias_fp = makeDeterministicInputs(N, 6161u);
+            FP32Tensor bias_tensor({static_cast<size_t>(N)});
+            std::memcpy(bias_tensor.mutable_data(), bias_fp.data(), static_cast<size_t>(N) * sizeof(float));
+
+            const std::array<const char *, 5> kFormats = {"Q8_0", "Q6_K", "Q4_K", "IQ4_NL", "Q4_0"};
+            const auto &formats = llaminar2::test::quantizedVerifierFormats();
+            for (const auto &fmt : formats)
+            {
+                if (std::find(kFormats.begin(), kFormats.end(), fmt.label) == kFormats.end())
+                    continue;
+                auto weights = fmt.create({static_cast<size_t>(N), static_cast<size_t>(K)}, 808u);
+                ASSERT_NE(weights, nullptr) << fmt.label;
+                CPUNativeQuantisedGemmKernel kernel(weights.get(), 0, -1, CPUProjectionNumericalPolicy::BackendNative);
+                ASSERT_TRUE(kernel.isValid());
+
+                // Build exact serial M=1 reference for all 19 rows (with bias).
+                std::vector<float> serial_ref(19u * static_cast<size_t>(N), 0.0f);
+                {
+                    ScopedAMXEnv off("0");
+                    for (int r = 0; r < 19; ++r)
+                    {
+                        FP32Tensor row_in({1u, static_cast<size_t>(K)});
+                        FP32Tensor row_out({1u, static_cast<size_t>(N)});
+                        std::memcpy(row_in.mutable_data(), input_fp.data() + static_cast<size_t>(r) * K, K * sizeof(float));
+                        ::llaminar2::test::CPUProjectionTestWorkspace ws(
+                            1, K, ::llaminar2::test::cpuProjectionTestRequirements(1, {&kernel}));
+                        ASSERT_TRUE(kernel.multiply_tensor(
+                            &row_in, &row_out, 1, N, K, true, 1.0f, 0.0f, &bias_tensor, nullptr, -1, ws.get()));
+                        std::memcpy(serial_ref.data() + static_cast<size_t>(r) * N, row_out.data(), N * sizeof(float));
+                    }
+                }
+
+                for (const char *amx_flag : {"0", "1"})
+                {
+                    ScopedAMXEnv amx_env(amx_flag);
+                    for (int M : kRowCases)
+                    {
+                        FP32Tensor in_t({static_cast<size_t>(M), static_cast<size_t>(K)});
+                        FP32Tensor out_t({static_cast<size_t>(M), static_cast<size_t>(N)});
+                        std::memcpy(in_t.mutable_data(), input_fp.data(), static_cast<size_t>(M) * K * sizeof(float));
+                        std::memset(out_t.mutable_data(), 0, out_t.size_bytes());
+
+                        ::llaminar2::test::CPUProjectionTestWorkspace ws(
+                            M, K, ::llaminar2::test::cpuProjectionTestRequirements(M, {&kernel}));
+
+                        // Invoke from EVERY worker of an already-active OpenMP parallel team,
+                        // mirroring LMHeadStage::execute() inside a retained lexical workshare.
+                        bool all_ok = true;
+                        ::llaminar::v2::noteOpenMPTeamFork();
+#pragma omp parallel num_threads(4) reduction(&& : all_ok)
+                        {
+                            const bool handled = kernel.multiply_lm_head_verifier_rows_cpu(
+                                &in_t, &out_t, M, M, N, K, &bias_tensor, 0, ws.get());
+                            all_ok = all_ok && handled;
+                        }
+                        if (all_ok)
+                        {
+                            expectBitwiseEqual(
+                                std::string("RetainedTeamLMHead ") + fmt.label + " M=" + std::to_string(M) +
+                                    " AMX=" + amx_flag,
+                                out_t.data(), serial_ref.data(), static_cast<size_t>(M) * N);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Regression #19: Phase-shifted (superblock_phase in 1..7) K-sharded Q6_K matrices must
+        // preserve exact superblock geometry and superblockEnd boundaries across M=1 GEMV and
+        // multi-row AVX-512 / AVX2 / AMX codebook panels.
+        TEST(CPUNativeQuantisedAMXParityTest, PhaseShiftedQ6KSuperblockParity)
+        {
+            const auto &q6_fmt = llaminar2::test::quantizedVerifierFormat("Q6_K");
+
+            constexpr int N = 128;       // 2 chunks (>= 2 chunks triggers rowBytes() misaddressing when phase dropped)
+            constexpr int full_K = 768;  // 24 blocks = 3 Q6_K superblocks
+            constexpr int slice_K = 256; // 8 blocks: with phase in 1..7 spans 2 superblocks (not 1!)
+            auto full_weights = q6_fmt.create({static_cast<size_t>(N), static_cast<size_t>(full_K)}, 1919u);
+            ASSERT_NE(full_weights, nullptr);
+            const auto *unpackable = dynamic_cast<const IINT8Unpackable *>(full_weights.get());
+            ASSERT_NE(unpackable, nullptr);
+            const auto *format_info = native_quantised_formats::forQuantType("Q6_K");
+            ASSERT_NE(format_info, nullptr);
+
+            // Reference full-width Q6_K kernel (phase = 0) evaluated on zero-padded K slices.
+            CPUNativeQuantisedGemmKernel full_kernel(
+                full_weights.get(), 0, -1, CPUProjectionNumericalPolicy::BackendNative);
+            ASSERT_TRUE(full_kernel.isValid());
+
+            const auto slice_in_fp = makeDeterministicInputs(19u * slice_K, 2929u);
+            const auto scratch_layout = NativePackGroupScratch::checked(*format_info);
+
+            for (uint8_t phase : {uint8_t{1}, uint8_t{3}, uint8_t{5}, uint8_t{7}})
+            {
+                CPUNativeQuantisedPackedWeights packed;
+                initializeNativeWindowOutput(
+                    *format_info, N, slice_K, CPUWeightStoragePlacement::local(), packed, phase);
+                const int blocks = slice_K / 32;
+                const int sb_begin = static_cast<int>(phase) / 8;
+                const int sb_end = (static_cast<int>(phase) + blocks - 1) / 8;
+                const int groups = sb_end - sb_begin + 1;
+                std::vector<uint64_t> scratch_words(
+                    (static_cast<size_t>(N) * static_cast<size_t>(groups) * scratch_layout.bytes + 7u) / 8u, 0u);
+                appendNativeWeightGroups(
+                    *unpackable, *format_info, full_K,
+                    /*source_row=*/0, /*source_kb=*/static_cast<int>(phase),
+                    /*rows=*/N, /*blocks=*/blocks,
+                    /*destination_row=*/0, /*destination_kb=*/0,
+                    std::as_writable_bytes(std::span(scratch_words)),
+                    packed, /*allow_omp=*/false);
+                packed.sealPublication();
+
+                CPUNativeQuantisedGemmKernel sliced_kernel(
+                    std::move(packed), CPUProjectionNumericalPolicy::BackendNative);
+                ASSERT_TRUE(sliced_kernel.isValid());
+                ASSERT_EQ(sliced_kernel.packedWeights().superblock_phase, phase);
+
+                for (int M : {1, 6, 16, 19})
+                {
+                    // Zero-padded full-K input with only [phase*32, phase*32 + slice_K) populated.
+                    std::vector<float> full_in(static_cast<size_t>(M) * full_K, 0.0f);
+                    for (int r = 0; r < M; ++r)
+                    {
+                        std::memcpy(
+                            full_in.data() + static_cast<size_t>(r) * full_K + static_cast<size_t>(phase) * 32u,
+                            slice_in_fp.data() + static_cast<size_t>(r) * slice_K,
+                            static_cast<size_t>(slice_K) * sizeof(float));
+                    }
+                    std::vector<float> expected(static_cast<size_t>(M) * N, 0.0f);
+                    {
+                        ScopedAMXEnv off("0");
+                        ASSERT_TRUE(multiplyViaTensor(full_kernel, full_in.data(), expected.data(), M, N, full_K));
+                    }
+
+                    for (const char *amx_flag : {"0", "1"})
+                    {
+                        ScopedAMXEnv amx_env(amx_flag);
+                        std::vector<float> actual(static_cast<size_t>(M) * N, 0.0f);
+                        ASSERT_TRUE(multiplyViaTensor(sliced_kernel, slice_in_fp.data(), actual.data(), M, N, slice_K));
+                        expectBitwiseEqual(
+                            "PhaseShiftedQ6K phase=" + std::to_string(phase) + " M=" + std::to_string(M) +
+                                " AMX=" + amx_flag,
+                            actual.data(), expected.data(), static_cast<size_t>(M) * N);
+                    }
+                }
+            }
+        }
+
+        // Regression #20: Unsealed packed weights (hasInterleavedData()==true, stale generation)
+        // must be rejected cleanly at outer entrypoints via requireAdmittedNativeQuantisedWeights()
+        // before entering any worker team or noexcept codebook panel packer (never std::terminate()).
+        TEST(CPUNativeQuantisedAMXParityTest, UnsealedPackedWeightsRejectPublicationBeforeNoexceptPanels)
+        {
+            GTEST_FLAG_SET(death_test_style, "threadsafe");
+            constexpr int N = 128;
+            constexpr int K = 256;
+            const auto input_fp = makeDeterministicInputs(8u * K, 3131u);
+
+            for (const char *fmt_name : {"Q8_0", "Q6_K"})
+            {
+                const auto &target = llaminar2::test::quantizedVerifierFormat(fmt_name);
+                auto weights = target.create({static_cast<size_t>(N), static_cast<size_t>(K)}, 4242u);
+                ASSERT_NE(weights, nullptr);
+                CPUNativeQuantisedGemmKernel kernel(weights.get(), 0, -1, CPUProjectionNumericalPolicy::BackendNative);
+                ASSERT_TRUE(kernel.isValid());
+                // Open rewrite leaves packed weights unsealed while hasInterleavedData() remains true.
+                (void)kernel.beginRetiredCPUNativeQuantisedRewrite();
+                ASSERT_TRUE(kernel.packedWeights().hasInterleavedData());
+
+                for (int M : {1, 8})
+                {
+                    FP32Tensor A({static_cast<size_t>(M), static_cast<size_t>(K)});
+                    FP32Tensor C({static_cast<size_t>(M), static_cast<size_t>(N)});
+                    std::memcpy(A.mutable_data(), input_fp.data(), static_cast<size_t>(M) * K * sizeof(float));
+                    ::llaminar2::test::CPUProjectionTestWorkspace ws(
+                        M, K, ::llaminar2::test::cpuProjectionTestRequirements(M, {&kernel}));
+
+                    EXPECT_DEATH_IF_SUPPORTED(
+                        (void)kernel.multiply_tensor(&A, &C, M, N, K, true, 1.0f, 0.0f, nullptr, nullptr, -1, ws.get()),
+                        "native CPU weight publication is not admitted");
+
+                    if (M == 8)
+                    {
+                        std::vector<ITensorGemm::TensorProjectionDesc> descs{{&kernel, &C, N, nullptr, "unsealed"}};
+                        EXPECT_DEATH_IF_SUPPORTED(
+                            (void)kernel.multiply_fused_tensor(&A, descs, M, K, nullptr, ws.get()),
+                            "native CPU weight publication is not admitted");
+
+                        EXPECT_DEATH_IF_SUPPORTED(
+                            (void)kernel.multiply_tensor_with_fused_swiglu(&A, &A, &C, M, N, K, 1.0f, 0.0f, ws.get()),
+                            "native CPU weight publication is not admitted");
+                    }
+                }
+            }
+        }
+
+        // Regression #17: Concurrent retainLMHeadShadowSlab() and releaseWeights() on a shared
+        // PreparedWeightStore kernel must be synchronized without data races or crashes.
+        TEST(CPUNativeQuantisedAMXParityTest, ConcurrentRetainAndReleaseLMHeadShadowSlabIsThreadSafe)
+        {
+            const auto &q8_fmt = llaminar2::test::quantizedVerifierFormat("Q8_0");
+            auto weights = q8_fmt.create({64u, 256u}, 7171u);
+            ASSERT_NE(weights, nullptr);
+            CPUNativeQuantisedGemmKernel kernel(weights.get(), 0, -1, CPUProjectionNumericalPolicy::BackendNative);
+
+            std::vector<std::thread> threads;
+            for (int t = 0; t < 4; ++t)
+            {
+                threads.emplace_back([&kernel, t]() {
+                    for (int iter = 0; iter < 64; ++iter)
+                    {
+                        auto slab = std::make_shared<int>(t * 1000 + iter);
+                        kernel.retainLMHeadShadowSlab(std::move(slab));
+                        if ((iter & 7) == 0)
+                            kernel.releaseWeights();
+                    }
+                });
+            }
+            for (auto &th : threads)
+                th.join();
+            kernel.releaseWeights();
         }
     } // namespace
 } // namespace llaminar2::cpu::native_quantised::codebook_panels_amx

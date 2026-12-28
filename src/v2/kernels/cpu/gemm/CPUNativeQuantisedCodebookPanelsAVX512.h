@@ -534,9 +534,8 @@ namespace llaminar2::cpu::native_quantised
                     ? kNativeQuantisedIQ4XSSourceScaleCodebook
                     : static_cast<uint8_t>(CB);
 
-                const auto w = packed.readView();
-                const auto geo = w.geometry();
-                const auto *root = w.interleavedBase() + geo.rowBytes() * chunk;
+                const auto geo = packed.geometry();
+                const auto *root = packed.interleavedBase() + geo.rowBytes() * chunk;
 
                 const __m512i sign80 = _mm512_set1_epi8(static_cast<char>(-128));
                 [[maybe_unused]] const __m512i iq4_lut = _mm512_xor_si512(
@@ -1205,16 +1204,15 @@ namespace llaminar2::cpu::native_quantised
             const int z_base = zh * 2;
             if constexpr (Kind == PanelCodebookKind::Q6_K)
             {
-                const auto geometry = q6k_detail::q6Geometry(packed.blocks_per_row);
+                const auto geometry = packed.geometry();
                 const auto *data = packed.interleavedBase() + geometry.blockOffset(chunk, 0);
                 const __m512i nibble_mask = _mm512_set1_epi8(0x0F);
                 const __m512i v10 = _mm512_set1_epi8(0x10);
                 const __m512i v20 = _mm512_set1_epi8(0x20);
-                constexpr int blocks_per_superblock = native_quantised_superblock::kBlocksPerSuperblock;
                 int out_base = 0;
                 for (int first = kb_begin; first < kb_end;)
                 {
-                    const int last = first + std::min(blocks_per_superblock - first % blocks_per_superblock, kb_end - first);
+                    const int last = std::min(kb_end, static_cast<int>(geometry.superblockEnd(first)));
                     const int sb_len = last - first;
                     const auto *bases = reinterpret_cast<const std::uint16_t *>(data + geometry.headerOffset(0, first));
                     const __m512 base_f32[2] = {
@@ -1288,9 +1286,8 @@ namespace llaminar2::cpu::native_quantised
                 constexpr auto enc = CPUNativeQuantisedEncoding::CompactMultiScale;
                 constexpr auto geom = preparedBlockGeometry(enc, /*affine=*/false, CB, 0);
                 constexpr auto data_off = preparedDataStride(enc, CB);
-                const auto w = packed.readView();
-                const auto geo = w.geometry();
-                const auto *root = w.interleavedBase() + geo.rowBytes() * chunk;
+                const auto geo = packed.geometry();
+                const auto *root = packed.interleavedBase() + geo.rowBytes() * chunk;
 
                 [[maybe_unused]] const __m512i mask03 = _mm512_set1_epi8(0x03);
                 [[maybe_unused]] const __m512i v4 = _mm512_set1_epi8(4);

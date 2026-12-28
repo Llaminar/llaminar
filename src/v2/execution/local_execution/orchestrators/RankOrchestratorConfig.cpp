@@ -251,6 +251,7 @@ namespace llaminar2
         config.retained_host_services = runtime.retained_host_services;
         config.lm_head_shadow_screen_policy = runtime.lm_head_shadow_screen_policy;
         config.moe_expert_storage_policy = runtime.moe_expert_storage_policy;
+        config.cpu_expert_storage_geometries = runtime.cpu_expert_storage_geometries;
         config.mtp = runtime.mtp;
         config.routed_expert_compute_policy = runtime.routed_expert_compute_policy;
         config.routed_expert_owner_order =

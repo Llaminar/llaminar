@@ -167,6 +167,8 @@ namespace llaminar2
         LMHeadShadowScreenPolicy lm_head_shadow_screen_policy = LMHeadShadowScreenPolicy::Standard1Pass;
         /// Explicit Issue #76 SSD-backed routed-expert storage tier policy (default resident).
         MoERoutedExpertStoragePolicy moe_expert_storage_policy;
+        /// Planner-admitted CPU SSD routed-expert cache geometries (exact per-owner PMA budgets & NUMA placement).
+        std::vector<AdmittedCpuRoutedExpertStorageGeometry> cpu_expert_storage_geometries;
         /// Optional pre-created PMA-admitted CPU SSD-backed routed-expert cache shared across graphs.
         std::shared_ptr<class CpuRoutedExpertStorageCache> cpu_expert_storage_cache;
 
@@ -383,6 +385,7 @@ namespace llaminar2
             config.retained_host_services = runtime.retained_host_services;
             config.lm_head_shadow_screen_policy = runtime.lm_head_shadow_screen_policy;
             config.moe_expert_storage_policy = runtime.moe_expert_storage_policy;
+            config.cpu_expert_storage_geometries = runtime.cpu_expert_storage_geometries;
             config.mtp = runtime.mtp;
             return config;
         }

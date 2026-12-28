@@ -27,6 +27,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <vector>
@@ -279,7 +280,10 @@ namespace llaminar2::cpu::native_quantised
         void retainLMHeadShadowSlab(std::shared_ptr<const void> slab) const
         {
             if (slab)
+            {
+                std::lock_guard<std::mutex> lock(retained_lm_head_shadow_slab_mutex_);
                 retained_lm_head_shadow_slab_ = std::move(slab);
+            }
         }
 
         /**
@@ -990,6 +994,7 @@ namespace llaminar2::cpu::native_quantised
 
         CPUNativeQuantisedPackedWeights packed_;
         bool valid_ = false;
+        mutable std::mutex retained_lm_head_shadow_slab_mutex_;
         mutable std::shared_ptr<const void> retained_lm_head_shadow_slab_;
 
         /** Arithmetic identity retained across detach/attach lifecycle events. */

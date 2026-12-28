@@ -980,11 +980,10 @@ namespace llaminar2::cpu::native_quantised
 #pragma clang fp reassociate(off)
 #endif
             const int K_blocks = packed.blocks_per_row;
-            const auto geometry = q6k_detail::q6Geometry(K_blocks);
+            const auto geometry = q6k_detail::q6Geometry(packed);
             const auto *const data = packed.interleavedBase() + geometry.blockOffset(chunk, 0);
             const __m256i nibble_mask = _mm256_set1_epi8(0x0F);
             const __m256i ones16 = _mm256_set1_epi16(1);
-            constexpr int kBlocksPerSB = native_quantised_superblock::kBlocksPerSuperblock;
             const int num_tiles = row_grid.tiles(4);
 
             if (kb_start >= kb_end)
@@ -1040,7 +1039,7 @@ namespace llaminar2::cpu::native_quantised
                 }
                 for (int first = kb_start; first < kb_end;)
                 {
-                    const int last = first + std::min(kBlocksPerSB - first % kBlocksPerSB, kb_end - first);
+                    const int last = std::min(kb_end, static_cast<int>(geometry.superblockEnd(first)));
                     const int nb = last - first;
                     // Hoist activation half-sums and scales ONCE across all 8 strips!
                     for (int ri = 0; ri < batch_rows; ++ri)
@@ -1205,11 +1204,10 @@ namespace llaminar2::cpu::native_quantised
 #pragma clang fp contract(off)
 #pragma clang fp reassociate(off)
 #endif
-            const auto geometry = q6k_detail::q6Geometry(packed.blocks_per_row);
+            const auto geometry = q6k_detail::q6Geometry(packed);
             const auto *const data = packed.interleavedBase() + geometry.blockOffset(chunk, 0);
             const __m256i nibble_mask = _mm256_set1_epi8(0x0F);
             const __m256i ones16 = _mm256_set1_epi16(1);
-            constexpr int kBlocksPerSB = native_quantised_superblock::kBlocksPerSuperblock;
             constexpr int kMaxRows = 64;
 
             for (int row_base = 0; row_base < strip_rows; row_base += kMaxRows)
@@ -1239,7 +1237,7 @@ namespace llaminar2::cpu::native_quantised
                     // ONCE across all 8 strips, and decodes each strip ONCE across all rows.
                     for (int first = p_first; first < p_last;)
                     {
-                        const int last = first + std::min(kBlocksPerSB - first % kBlocksPerSB, p_last - first);
+                        const int last = std::min(p_last, static_cast<int>(geometry.superblockEnd(first)));
                         const int nb = last - first;
                         const bool is_first_sb = (first == p_first);
                         int low_shift[kMaxRows][8];

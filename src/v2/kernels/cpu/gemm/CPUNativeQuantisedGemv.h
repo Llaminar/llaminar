@@ -11442,23 +11442,48 @@ namespace llaminar2::cpu::native_quantised
     inline void apply_bias_epilogue(float *C, const float *bias, int M, int N, int ldc,
         const ProjectionRowWork *work = nullptr)
     {
-        const CPUProjectionRowGrid row_grid(M,work);
-        for (int m = 0; m < M; ++m)
-        {
-            if(!row_grid.active(m))continue;
-            float *row = C + m * ldc;
+        const CPUProjectionRowGrid row_grid(M, work);
+        const auto add_row = [&](int m) {
+            if (!row_grid.active(m))
+                return;
+            float *row = C + static_cast<size_t>(m) * static_cast<size_t>(ldc);
             int j = 0;
 #if defined(__AVX512F__)
-            for (; j + 15 < N; j += 16)
+            if (activeISALevel() >= ISALevel::AVX512)
             {
-                __m512 c = _mm512_loadu_ps(row + j);
-                __m512 b = _mm512_loadu_ps(bias + j);
-                _mm512_storeu_ps(row + j, _mm512_add_ps(c, b));
+                for (; j + 15 < N; j += 16)
+                {
+                    __m512 c = _mm512_loadu_ps(row + j);
+                    __m512 b = _mm512_loadu_ps(bias + j);
+                    _mm512_storeu_ps(row + j, _mm512_add_ps(c, b));
+                }
+            }
+#endif
+#if defined(__AVX2__)
+            if (activeISALevel() >= ISALevel::AVX2)
+            {
+                for (; j + 7 < N; j += 8)
+                {
+                    __m256 c = _mm256_loadu_ps(row + j);
+                    __m256 b = _mm256_loadu_ps(bias + j);
+                    _mm256_storeu_ps(row + j, _mm256_add_ps(c, b));
+                }
             }
 #endif
             for (; j < N; ++j)
                 row[j] += bias[j];
+        };
+#ifdef _OPENMP
+        if (omp_in_parallel())
+        {
+#pragma omp for schedule(static)
+            for (int m = 0; m < M; ++m)
+                add_row(m);
+            return;
         }
+#endif
+        for (int m = 0; m < M; ++m)
+            add_row(m);
     }
 
     // =========================================================================

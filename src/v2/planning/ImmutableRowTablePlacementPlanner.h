@@ -138,6 +138,18 @@ public:
 
     /** @return Whether every actual PLE consumer is a GPU. */
     bool permitsVRAM() const noexcept;
+    /** @brief Record whether CPU routed experts explicitly stream from SSD under MoERoutedExpertStoragePolicy. */
+    ImmutableRowTablePlacementInput withCpuRoutedExpertsStreamingFromSsd(bool enabled) const
+    {
+        auto copy = *this;
+        copy.cpu_routed_experts_streaming_from_ssd_ = enabled;
+        return copy;
+    }
+    /** @return True when CPU routed experts explicitly stream from SSD. */
+    [[nodiscard]] bool cpuRoutedExpertsStreamingFromSsd() const noexcept
+    {
+        return cpu_routed_experts_streaming_from_ssd_;
+    }
 private:
     /**
      * @brief Only the checked factory binds source and observed resources.
@@ -159,6 +171,7 @@ private:
     std::shared_ptr<const ImmutableFixedHeadPipelineProjection> fixed_head_pipeline_;
     std::vector<PhysicalMemoryResource> gpu_resources_; ///< Source participants never become graph consumers.
     NativeGraphObjectGeometry graph_objects_; ///< Owner evidence; never this binary's ABI for a remote GPU.
+    bool cpu_routed_experts_streaming_from_ssd_ = false; ///< Explicit policy flag; never inferred from ExpertOverlay PMA owners.
 };
 /**
  * @brief Exact incremental mode costs, excluding table storage itself.

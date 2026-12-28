@@ -71,12 +71,7 @@ namespace llaminar2
             ((params_.cpu_shadow_screen.has_value() && params_.cpu_shadow_screen->mode != 0) ||
              (params_.cpu_verifier_compact_argmax.has_value() &&
               params_.cpu_verifier_compact_argmax->use_exact_certified_shadow));
-        const bool eager_decode_prewarm =
-            !params_.device_id.is_gpu() &&
-            params_.seq_len == 1 &&
-            params_.bias_tensor == nullptr &&
-            params_.serial_equivalent_partition_width == 0;
-        if ((want_cpu_shadow || eager_decode_prewarm) &&
+        if (want_cpu_shadow &&
             !llaminar::v2::inLexicalWorkshare() &&
             params_.prepared_store &&
             params_.prepared_ref.has_value() &&
@@ -86,8 +81,7 @@ namespace llaminar2
                     params_.prepared_store->gemmKernel(*params_.prepared_ref)))
             {
                 const auto &packed = native_kernel->packedWeights();
-                const bool size_ok = want_cpu_shadow || packed.N >= 32768;
-                if (size_ok && packed.hasInterleavedData() && packed.N > 0 && packed.K > 0 && (packed.K & 31) == 0)
+                if (packed.hasInterleavedData() && packed.N > 0 && packed.K > 0 && (packed.K & 31) == 0)
                 {
                     if (auto slab = cpu::lm_head_shadow::getOrBuildCPULMHeadShadowSlab(packed))
                     {

@@ -3156,6 +3156,34 @@ namespace llaminar2
             }
         }
 
+        std::optional<VisionTowerMemoryDemand> vision_demand;
+        if (profile.deepseek_v4 && !config_.mmproj_path.empty())
+        {
+            try
+            {
+                vision_demand = deepseek4::visionTowerMemoryDemand(
+                    config_.mmproj_path, *mpi_ctx_, profile.d_model,
+                    plan_.primary_device.toLocalDeviceId());
+            }
+            catch (const std::exception &error)
+            {
+                return setError(std::string("DeepSeek-V4 vision tower admission failed: ") + error.what());
+            }
+            const std::size_t host_vision_bytes =
+                vision_demand->bytesFor(DeviceId::cpu(), PhysicalMemoryOwner::VisionHostTower);
+            if (host_vision_bytes > 0u)
+            {
+                for (auto &cfg : device_configs)
+                {
+                    if (cfg.device.is_cpu() && cfg.world_rank == plan_.rank)
+                    {
+                        cfg.post_plan_host_admission_reserve_bytes += host_vision_bytes;
+                        break; // one rank host allocator line
+                    }
+                }
+            }
+        }
+
         const bool has_resident_graph_participant = std::any_of(
             device_configs.begin(),
             device_configs.end(),
@@ -3212,6 +3240,8 @@ namespace llaminar2
             return setError(msg);
         }
 
+        plan_.runtime.cpu_expert_storage_geometries = plan.cpu_expert_storage_geometries;
+
         PhysicalMemoryPlan final_plan=plan.physicalPlan();
         if(!retained_table)
         {
@@ -3247,18 +3277,9 @@ namespace llaminar2
         // peak. A CPU continuation holds the host tower (VisionHostTower); a
         // CUDA continuation holds the device tower (VisionDeviceTower on that
         // GPU) plus the host request/load bound (VisionHostTower).
-        if (profile.deepseek_v4 && !config_.mmproj_path.empty())
+        if (vision_demand)
         {
-            VisionTowerMemoryDemand demand;
-            try
-            {
-                demand = deepseek4::visionTowerMemoryDemand(config_.mmproj_path, *mpi_ctx_, profile.d_model,
-                                                            plan_.primary_device.toLocalDeviceId());
-            }
-            catch (const std::exception &error)
-            {
-                return setError(std::string("DeepSeek-V4 vision tower admission failed: ") + error.what());
-            }
+            const auto &demand = *vision_demand;
             PhysicalMemoryPlanBuilder builder(final_plan);
             bool host_line = false, device_line = !demand.device_tower.is_gpu();
             for (const auto &bom : final_plan.resources())

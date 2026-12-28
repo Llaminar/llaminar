@@ -139,6 +139,8 @@ void DSparkCPUGeneration::reset() noexcept
     std::fill_n(view_.response.control, kDeviceGenerationControlCount, 0);
     *view_.response.anchor = -1;
     view_.transaction = {};
+    if (storageCache_)
+        storageCache_->clearDraftHorizon();
 }
 
 bool DSparkCPUGeneration::fresh() const noexcept
@@ -433,9 +435,13 @@ DSparkCPUWindowResult DSparkCPUGeneration::decode(DeviceGraphExecutor &executor,
                     const std::int32_t tok = view_.targetInput.proposals[d];
                     if (tok < 0 || tok >= view_.response.vocab)
                         break;
-                    const float conf = (view_.confidence && std::isfinite(view_.confidence[d]))
-                                           ? std::clamp(view_.confidence[d], 0.0f, 1.0f)
-                                           : 1.0f;
+                    float conf = 1.0f;
+                    if (view_.confidence && std::isfinite(view_.confidence[d]))
+                    {
+                        const double c = static_cast<double>(view_.confidence[d]);
+                        const double e = std::exp(-std::fabs(c));
+                        conf = static_cast<float>(c < 0.0 ? e / (1.0 + e) : 1.0 / (1.0 + e));
+                    }
                     horizonTokens[hCount] = tok;
                     horizonConfs[hCount] = conf;
                     ++hCount;
@@ -499,6 +505,8 @@ DSparkCPUForcedOutput DSparkCPUGeneration::force(DeviceGraphExecutor &executor, 
     if (first < 0 || first >= view_.response.responseCapacity || contextLimit_ - frontier < carry + (stopped ? 0 : 1) ||
         !dsparkCountCanAdvance(c[kDeviceGenerationControlPublishedStateCommitCount], carry))
         return DSparkCPUForcedOutput::Rejected;
+    if (storageCache_)
+        storageCache_->clearDraftHorizon();
     if (carry != 0)
     {
         view_.transaction.before = frontier;

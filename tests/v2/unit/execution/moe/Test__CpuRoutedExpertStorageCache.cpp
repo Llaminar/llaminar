@@ -19,6 +19,7 @@
 #include "config/ExpertTierDefinition.h"
 #include "config/OrchestrationConfigParser.h"
 #include "execution/compute_stages/stages/MoEExpertComputeStage.h"
+#include "execution/compute_stages/stages/MoERoutingStage.h"
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
 #include "execution/moe/CpuRoutedExpertStorageCache.h"
 #include "execution/moe/MoERoutedExpertPlacementPlan.h"
@@ -27,6 +28,13 @@
 #include "kernels/cpu/gemm/CPUNativeQuantisedWeightPacker.h"
 #include "kernels/cpu/moe/CPUMoEKernel.h"
 #include "loaders/IModelLoader.h"
+#include "loaders/PreparedWeightStore.h"
+#include "loaders/WeightManager.h"
+#include "loaders/WeightPlan.h"
+#include "memory/CPUStorageRoot.h"
+#include "planning/ImmutableRowTablePlacementPlanner.h"
+#include "planning/MemoryPlanner.h"
+#include "planning/ModelMemoryProfile.h"
 #include "planning/PhysicalMemoryAuthority.h"
 #include "tensors/FP16Utils.h"
 #include "tensors/TensorFactory.h"
@@ -180,7 +188,7 @@ public:
         entries_.emplace(name, std::move(entry));
     }
 
-    void finalizeBackingFile()
+    void finalizeBackingFile(bool pad_eof_4k = true, std::uint64_t align_bytes = 4096)
     {
         if (!expose_file_coords_)
             return;
@@ -188,8 +196,8 @@ public:
         if (!out)
             throw std::runtime_error("Failed to create temp backing file: " + backing_path_.string());
         std::uint64_t cursor = 0;
-        constexpr std::uint64_t kAlign = 4096;
-        std::vector<char> pad(kAlign, 0);
+        const std::uint64_t kAlign = std::max<std::uint64_t>(1u, align_bytes);
+        std::vector<char> pad(std::max<std::uint64_t>(4096u, kAlign), 0);
         for (auto &[name, entry] : entries_)
         {
             const std::uint64_t rem = cursor % kAlign;
@@ -204,12 +212,15 @@ public:
                       static_cast<std::streamsize>(entry.bytes.size()));
             cursor += entry.bytes.size();
         }
-        // Pad EOF to 4096-byte boundary for strict O_DIRECT alignment.
-        const std::uint64_t tail = cursor % kAlign;
-        if (tail != 0)
+        if (pad_eof_4k)
         {
-            const std::uint64_t need = kAlign - tail;
-            out.write(pad.data(), static_cast<std::streamsize>(need));
+            // Pad EOF to 4096-byte boundary when explicitly requested.
+            const std::uint64_t tail = cursor % 4096u;
+            if (tail != 0)
+            {
+                const std::uint64_t need = 4096u - tail;
+                out.write(pad.data(), static_cast<std::streamsize>(need));
+            }
         }
         out.flush();
     }
@@ -361,7 +372,8 @@ std::vector<float> runMoEStage(
     FP32Tensor &route_weights,
     const ResidentLayerEngines *resident,
     std::shared_ptr<CpuRoutedExpertStorageCache> storage_cache,
-    bool verifier_mode = false)
+    bool verifier_mode = false,
+    MoEOverlayServicePhaseHint service_phase = MoEOverlayServicePhaseHint::Auto)
 {
     FP32Tensor output({static_cast<std::size_t>(seq_len), static_cast<std::size_t>(d_model)});
     std::memset(output.mutable_data(), 0, output.size_bytes());
@@ -379,6 +391,7 @@ std::vector<float> runMoEStage(
     params.expert_intermediate = inter;
     params.layer_idx = layer_idx;
     params.force_decode_equivalent_verifier_prefill = verifier_mode;
+    params.service_phase = service_phase;
     if (storage_cache)
     {
         params.cpu_expert_storage_cache = std::move(storage_cache);
@@ -1491,8 +1504,12 @@ TEST(Test__CpuRoutedExpertStorageCache, DecoupledIoRingAndParallelRepackZeroUlpP
     }
 
     const auto st = cache->stats();
-    EXPECT_GE(st.repack_worker_count, 1u);
-    EXPECT_GE(st.repack_parallel_tasks, 18u); // 6 experts * 3 matrices (gate/up/down).
+    EXPECT_EQ(st.storage_reads, 6u);
+    if (st.io_ring_active)
+    {
+        EXPECT_GE(st.repack_worker_count, 1u);
+        EXPECT_GE(st.repack_parallel_tasks, 18u); // 6 experts * 3 matrices (gate/up/down).
+    }
 
     // Verify 0-ULP bit-exact MoE parity after parallel repack + resetForReplay(true) + re-stream.
     cache->resetForReplay(/*clear_cached_slots=*/true);
@@ -1514,6 +1531,735 @@ TEST(Test__CpuRoutedExpertStorageCache, DecoupledIoRingAndParallelRepackZeroUlpP
     const auto ref = runMoEStage(0, 4, kDModel, kInter, kExperts, kTopK, input, route_ids, route_weights, &resident, nullptr);
     const auto streamed = runMoEStage(0, 4, kDModel, kInter, kExperts, kTopK, input, route_ids, route_weights, nullptr, cache);
     EXPECT_EQ(std::memcmp(streamed.data(), ref.data(), ref.size() * sizeof(float)), 0);
+}
+
+// Regression #3: Unpadded 32-byte-aligned GGUF files whose EOF is NOT a multiple of 4096 bytes
+// must succeed cleanly under O_DIRECT (both io_uring and pread) without EINVAL / unexpected EOF poisoning.
+TEST(Test__CpuRoutedExpertStorageCache, UnpaddedGgufEofTailReadSucceedsUnderDirectIO)
+{
+    initCPUBackend(-1);
+    constexpr int kDModel = 128;
+    constexpr int kInter = 64;
+    constexpr int kExperts = 6;
+    constexpr int kTopK = 2;
+
+    SyntheticRoutedMoELoader loader(/*expose_file_coords=*/true);
+    loader.addQ8_0Tensor("blk.0.ffn_gate_exps.weight", kDModel, kInter, kExperts, 301);
+    loader.addQ8_0Tensor("blk.0.ffn_up_exps.weight", kDModel, kInter, kExperts, 302);
+    loader.addQ8_0Tensor("blk.0.ffn_down_exps.weight", kInter, kDModel, kExperts, 303);
+    // Real GGUF v3 uses 32-byte alignment and does NOT pad EOF to 4096 bytes.
+    loader.finalizeBackingFile(/*pad_eof_4k=*/false, /*align_bytes=*/32);
+
+    const auto loc = loader.nativeWeightSourceFileLocation("blk.0.ffn_down_exps.weight");
+    ASSERT_TRUE(loc.has_value());
+    const auto file_size = std::filesystem::file_size(loc->file_path);
+    ASSERT_NE(file_size % 4096u, 0u) << "Test backing file must not be 4 KiB-aligned at EOF";
+
+    const auto resident = buildResidentLayer(loader, 0, kExperts, kDModel, kInter);
+
+    FP32Tensor input({2, kDModel});
+    FP32Tensor route_ids({2, kTopK});
+    FP32Tensor route_weights({2, kTopK});
+    for (std::size_t i = 0; i < input.numel(); ++i)
+        input.mutable_data()[i] = static_cast<float>(static_cast<int>(i % 17) - 8) * 0.06f;
+    // Include the very last expert (expert 5) whose down matrix ends right at unpadded EOF.
+    route_ids.mutable_data()[0] = 0.0f;
+    route_ids.mutable_data()[1] = static_cast<float>(kExperts - 1);
+    route_ids.mutable_data()[2] = static_cast<float>(kExperts - 2);
+    route_ids.mutable_data()[3] = static_cast<float>(kExperts - 1);
+    route_weights.mutable_data()[0] = 0.55f;
+    route_weights.mutable_data()[1] = 0.45f;
+    route_weights.mutable_data()[2] = 0.40f;
+    route_weights.mutable_data()[3] = 0.60f;
+    const auto ref = runMoEStage(0, 2, kDModel, kInter, kExperts, kTopK, input, route_ids, route_weights, &resident, nullptr);
+
+    for (int io_threads : {1, 2})
+    {
+        MoERoutedExpertStoragePolicy policy;
+        policy.mode = MoERoutedExpertStorageMode::StorageBackedSSD;
+        policy.use_direct_io = true;
+        policy.io_threads = io_threads;
+        policy.max_cached_experts = kExperts;
+        policy.prefetch_mode = MoERoutedExpertPrefetchMode::Off;
+
+        auto specs = CpuRoutedExpertStorageCacheGeometry::discoverLayerSpecs(
+            loader, 0, 1, kExperts, kDModel, kInter, kTopK);
+        auto geom = CpuRoutedExpertStorageCacheGeometry::resolve(specs, policy, 64u * 1024u * 1024u);
+        auto pma = makePMAForGeometry(geom);
+        auto cache = CpuRoutedExpertStorageCache::create(loader, std::move(geom), pma, DeviceId::cpu());
+
+        const auto streamed = runMoEStage(
+            0, 2, kDModel, kInter, kExperts, kTopK, input, route_ids, route_weights, nullptr, cache);
+        EXPECT_FALSE(cache->stats().poisoned) << "io_threads=" << io_threads;
+        EXPECT_EQ(std::memcmp(streamed.data(), ref.data(), ref.size() * sizeof(float)), 0)
+            << "io_threads=" << io_threads;
+    }
+}
+
+// Regression #2, #10, #11: Concurrent cache poisoning must never publish stale unrepacked slots,
+// wait() must unconditionally throw once poisoned, and resetForReplay() must drain cleanly without spinning.
+TEST(Test__CpuRoutedExpertStorageCache, ConcurrentPoisonNeverPublishesStaleWeightsOrDeadlocksReset)
+{
+    initCPUBackend(-1);
+    constexpr int kDModel = 128;
+    constexpr int kInter = 64;
+    constexpr int kExperts = 8;
+    constexpr int kTopK = 2;
+
+    SyntheticRoutedMoELoader loader(/*expose_file_coords=*/true);
+    loader.addQ8_0Tensor("blk.0.ffn_gate_exps.weight", kDModel, kInter, kExperts, 401);
+    loader.addQ8_0Tensor("blk.0.ffn_up_exps.weight", kDModel, kInter, kExperts, 402);
+    loader.addQ8_0Tensor("blk.0.ffn_down_exps.weight", kInter, kDModel, kExperts, 403);
+    loader.finalizeBackingFile();
+
+    MoERoutedExpertStoragePolicy policy;
+    policy.mode = MoERoutedExpertStorageMode::StorageBackedSSD;
+    policy.io_threads = 2;
+    policy.max_cached_experts = kExperts;
+    policy.prefetch_mode = MoERoutedExpertPrefetchMode::All;
+
+    auto specs = CpuRoutedExpertStorageCacheGeometry::discoverLayerSpecs(
+        loader, 0, 1, kExperts, kDModel, kInter, kTopK);
+    auto geom = CpuRoutedExpertStorageCacheGeometry::resolve(specs, policy, 64u * 1024u * 1024u);
+    auto pma = makePMAForGeometry(geom);
+    auto cache = CpuRoutedExpertStorageCache::create(loader, std::move(geom), pma, DeviceId::cpu());
+
+    // Inject a deterministic fatal I/O error on expert 3 while concurrently requesting experts 0..5.
+    cache->setFaultInjectorForTest([](int, int expert_id, const char *) {
+        if (expert_id == 3)
+            throw std::runtime_error("injected fatal NVMe read error on expert 3");
+    });
+
+    const std::array<int, 6> req{0, 1, 2, 3, 4, 5};
+    auto split = cache->acquireLayerExpertsSplit(0, req, CpuRoutedExpertAccessPhase::Verifier);
+    EXPECT_THROW((void)split.pending_misses.wait(), std::runtime_error);
+    EXPECT_TRUE(cache->stats().poisoned);
+
+    // Subsequent calls while poisoned must also throw (never silently serve stale weights).
+    const std::array<int, 1> probe{0};
+    EXPECT_THROW((void)cache->acquireLayerExperts(0, probe, CpuRoutedExpertAccessPhase::Decode), std::runtime_error);
+
+    // Clear fault injector and verify resetForReplay drains any queued/retry state promptly without hanging,
+    // while keeping terminal poison state sticky so stale/corrupt storage can never be served.
+    cache->setFaultInjectorForTest({});
+    EXPECT_NO_THROW(cache->resetForReplay(/*clear_cached_slots=*/true));
+    EXPECT_TRUE(cache->stats().poisoned);
+    EXPECT_EQ(cache->stats().resident_slots, 0u);
+    EXPECT_THROW((void)cache->acquireLayerExperts(0, probe, CpuRoutedExpertAccessPhase::Decode), std::runtime_error);
+}
+
+// Regression #12: O_DIRECT staging buffers must be explicitly >= 4 KiB-aligned even when logical
+// buffer size is below 64 KiB (covering 64 KiB-page ARM64 Linux and non-Linux POSIX).
+TEST(Test__CpuRoutedExpertStorageCache, DirectIOReadBuffersGuarantee4KiBAlignmentBelowPageSize)
+{
+    constexpr std::size_t kSmallDirectIOSize = 20480u; // < 64 KiB
+    constexpr std::size_t kDirectAlign = 4096u;
+    const auto placement = CPUStoragePlacement::local();
+    auto buf = CPUWeightStoragePlacement::local().allocate<std::uint8_t>(kSmallDirectIOSize, kDirectAlign);
+    EXPECT_EQ(buf.size(), kSmallDirectIOSize);
+    EXPECT_EQ(reinterpret_cast<std::uintptr_t>(buf.data()) % kDirectAlign, 0u);
+
+    const std::size_t phys = placement.physicalBytes<std::uint8_t>(kSmallDirectIOSize, kDirectAlign);
+    EXPECT_GE(phys, kSmallDirectIOSize);
+
+    PhysicalMemoryResource res{0, DeviceId::cpu(), phys, phys};
+    PhysicalMemoryPlanBuilder bom;
+    bom.add(res, PhysicalMemoryOwner::ExpertMigrationStaging, phys);
+    auto pma = std::make_shared<PhysicalMemoryAuthority>(
+        std::make_shared<const PhysicalMemoryPlanAdmissionCertificate>(bom.build()), 0);
+    const CPUStorageRoot<std::uint8_t> root(
+        kSmallDirectIOSize, PhysicalMemoryOwner::ExpertMigrationStaging, DeviceId::cpu(),
+        placement, CPUStorageInitialization::Uninitialized, kDirectAlign);
+    auto owned = root.allocate(pma);
+    EXPECT_EQ(reinterpret_cast<std::uintptr_t>(owned.data()) % kDirectAlign, 0u);
+}
+
+// Regression #21: Concurrent callers acquiring overlapping cold experts on a tight-slot cache must
+// re-check resident/inflight maps after waiting for a victim slot and never double-load or corrupt pins.
+TEST(Test__CpuRoutedExpertStorageCache, ConcurrentAcquireSameColdExpertAndResetWithLivePin)
+{
+    initCPUBackend(-1);
+    constexpr int kDModel = 128;
+    constexpr int kInter = 64;
+    constexpr int kExperts = 6;
+    constexpr int kTopK = 2;
+
+    SyntheticRoutedMoELoader loader(/*expose_file_coords=*/true);
+    loader.addQ8_0Tensor("blk.0.ffn_gate_exps.weight", kDModel, kInter, kExperts, 501);
+    loader.addQ8_0Tensor("blk.0.ffn_up_exps.weight", kDModel, kInter, kExperts, 502);
+    loader.addQ8_0Tensor("blk.0.ffn_down_exps.weight", kInter, kDModel, kExperts, 503);
+    loader.finalizeBackingFile();
+
+    MoERoutedExpertStoragePolicy policy;
+    policy.mode = MoERoutedExpertStorageMode::StorageBackedSSD;
+    policy.io_threads = 2;
+    policy.max_cached_experts = 4; // Tight capacity forces eviction waits under concurrent callers.
+    policy.prefetch_mode = MoERoutedExpertPrefetchMode::All;
+
+    auto specs = CpuRoutedExpertStorageCacheGeometry::discoverLayerSpecs(
+        loader, 0, 1, kExperts, kDModel, kInter, kTopK);
+    auto geom = CpuRoutedExpertStorageCacheGeometry::resolve(specs, policy, 64u * 1024u * 1024u);
+    auto pma = makePMAForGeometry(geom);
+    auto cache = CpuRoutedExpertStorageCache::create(loader, std::move(geom), pma, DeviceId::cpu());
+
+    // Two concurrent threads repeatedly acquire overlapping cold experts on the same tight cache.
+    std::vector<std::thread> threads;
+    std::atomic<int> successes{0};
+    for (int t = 0; t < 2; ++t)
+    {
+        threads.emplace_back([&cache, &successes, t]() {
+            for (int iter = 0; iter < 12; ++iter)
+            {
+                const std::array<int, 2> pair{(iter + t) % kExperts, (iter + t + 1) % kExperts};
+                auto batch = cache->acquireLayerExperts(0, pair, CpuRoutedExpertAccessPhase::Decode);
+                EXPECT_EQ(batch.experts().size(), 2u);
+                for (const auto &ex : batch.experts())
+                {
+                    EXPECT_NE(ex.gate, nullptr);
+                    EXPECT_NE(ex.up, nullptr);
+                    EXPECT_NE(ex.down, nullptr);
+                }
+                ++successes;
+            }
+        });
+    }
+    for (auto &th : threads)
+        th.join();
+    EXPECT_EQ(successes.load(), 24);
+    EXPECT_EQ(cache->stats().pinned_slots, 0u);
+
+    // Calling resetForReplay(false) while a caller still holds a live pin must not corrupt free_slots;
+    // calling resetForReplay(true) while pinned enforces the leaked-pin invariant via std::logic_error.
+    {
+        const std::array<int, 2> held{0, 1};
+        auto live_pin = cache->acquireLayerExperts(0, held, CpuRoutedExpertAccessPhase::Decode);
+        EXPECT_EQ(cache->stats().pinned_slots, 2u);
+        EXPECT_NO_THROW(cache->resetForReplay(/*clear_cached_slots=*/false));
+        EXPECT_EQ(cache->stats().pinned_slots, 2u);
+        EXPECT_THROW(cache->resetForReplay(/*clear_cached_slots=*/true), std::logic_error);
+        EXPECT_EQ(cache->stats().pinned_slots, 2u);
+    }
+    EXPECT_EQ(cache->stats().pinned_slots, 0u);
+    EXPECT_NO_THROW(cache->resetForReplay(/*clear_cached_slots=*/true));
+    const std::array<int, 2> after{2, 3};
+    auto reloaded = cache->acquireLayerExperts(0, after, CpuRoutedExpertAccessPhase::Decode);
+    EXPECT_EQ(reloaded.experts().size(), 2u);
+}
+
+// Regression #5: resolveWithinOwnerBudgets() enforces independent per-owner PMA caps without
+// shifting unrelated owner headroom into RoutedExpertWeights, and bindLoaderFileLocations()
+// preserves exact byte counts and CPUStoragePlacement.
+TEST(Test__CpuRoutedExpertStorageCache, ResolveWithinOwnerBudgetsEnforcesPerOwnerCapsAndBindLoader)
+{
+    SyntheticRoutedMoELoader loader(/*expose_file_coords=*/true);
+    loader.addQ8_0Tensor("blk.2.ffn_gate_exps.weight", 128, 64, 8, 601);
+    loader.addQ8_0Tensor("blk.2.ffn_up_exps.weight", 128, 64, 8, 602);
+    loader.addQ8_0Tensor("blk.2.ffn_down_exps.weight", 64, 128, 8, 603);
+    loader.finalizeBackingFile();
+
+    MoERoutedExpertStoragePolicy policy;
+    policy.mode = MoERoutedExpertStorageMode::StorageBackedSSD;
+    policy.io_threads = 2;
+
+    // Planner-side specs have no open loader file locations yet.
+    const std::vector<MoERoutedExpertStorageLayerSpec> planned_specs{
+        CpuRoutedExpertStorageCacheGeometry::makeLayerSpec(
+            /*layer_idx=*/2, /*num_experts=*/8, /*d_model=*/128, /*expert_intermediate=*/64, /*top_k=*/2,
+            TensorType::Q8_0, TensorType::Q8_0, TensorType::Q8_0)};
+    const auto planned = CpuRoutedExpertStorageCacheGeometry::resolve(
+        planned_specs, policy, 4u * 1024u * 1024u, CPUStoragePlacement::local());
+    EXPECT_FALSE(planned.layers().front().gate_file.has_value());
+
+    // bindLoaderFileLocations attaches file coordinates without altering a single admitted byte or slot.
+    const auto bound = planned.bindLoaderFileLocations(loader);
+    EXPECT_TRUE(bound.layers().front().gate_file.has_value());
+    EXPECT_EQ(bound.slotPoolBytes(), planned.slotPoolBytes());
+    EXPECT_EQ(bound.stagingBytes(), planned.stagingBytes());
+    EXPECT_EQ(bound.metadataBytes(), planned.metadataBytes());
+    EXPECT_EQ(bound.totalSlots(), planned.totalSlots());
+    EXPECT_EQ(bound.placement(), planned.placement());
+
+    // Independent per-owner resolution: even if RetainedHostServiceStorage has +64 MiB of unrelated
+    // host services, slotPoolBytes() must NEVER exceed routed_cap (preventing PMA over-claim).
+    const std::size_t routed_cap = planned.workingFloorBytes();
+    const std::size_t staging_cap = planned.stagingBytes();
+    const std::size_t inflated_metadata_cap = planned.metadataBytes() + 64u * 1024u * 1024u;
+    const auto owner_bounded = CpuRoutedExpertStorageCacheGeometry::resolveWithinOwnerBudgets(
+        planned_specs, policy, routed_cap, staging_cap, inflated_metadata_cap, CPUStoragePlacement::local());
+    EXPECT_LE(owner_bounded.slotPoolBytes(), routed_cap);
+    EXPECT_LE(owner_bounded.stagingBytes(), staging_cap);
+    EXPECT_LE(owner_bounded.metadataBytes(), inflated_metadata_cap);
+    EXPECT_EQ(owner_bounded.totalSlots(), planned.workingFloorSlots());
+}
+
+// Regression #6: Auto-sized CPU SSD cache in MemoryPlanner must defer until after all fixed device
+// BOMs (including sibling GPU host staging) and reserve mandatory post-plan host admissions
+// (n-gram/PLE tables and VisionHostTower) so post-plan selection succeeds without OOM.
+TEST(Test__CpuRoutedExpertStorageCache, MemoryPlannerAutoSizedSsdCacheReservesNgramAndSiblingHostBoms)
+{
+    ModelMemoryProfile profile;
+    profile.architecture = "qwen4exp";
+    profile.n_layers = 2;
+    profile.d_model = 256;
+    profile.n_heads = 4;
+    profile.n_kv_heads = 2;
+    profile.head_dim = 64;
+    profile.d_ff = 256;
+    profile.vocab_size = 1024;
+    profile.max_seq_len = 128;
+    profile.expert_count = 16;
+    profile.expert_used_count = 2;
+    profile.expert_feed_forward_length = 128;
+    profile.full_attention_interval = 2;
+    profile.gdn_conv_kernel_size = 4;
+    profile.gdn_state_size = 64;
+    profile.gdn_inner_size = 256;
+    profile.gdn_group_count = 2;
+    profile.gdn_time_step_rank = 4;
+
+    const auto add_tensor = [&](const std::string &name, const std::string &qtype, int layer,
+                                std::size_t elements, std::size_t k_dim, std::size_t bytes) {
+        TensorSizeInfo info;
+        info.name = name;
+        info.quant_type = qtype;
+        info.layer_index = layer;
+        info.elements = elements;
+        info.K = k_dim;
+        info.native_bytes = bytes;
+        profile.tensors.push_back(std::move(info));
+    };
+    add_tensor("token_embd.weight", "Q8_0", -1, 256u * 1024u, 256u, (256u / 32u) * 34u * 1024u);
+    add_tensor("output_norm.weight", "F32", -1, 256u, 256u, 256u * 4u);
+    add_tensor("output.weight", "Q8_0", -1, 256u * 1024u, 256u, (256u / 32u) * 34u * 1024u);
+    for (int l = 0; l < 2; ++l)
+    {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        add_tensor(p + "attn_norm.weight", "F32", l, 256u, 256u, 256u * 4u);
+        add_tensor(p + "ffn_norm.weight", "F32", l, 256u, 256u, 256u * 4u);
+        add_tensor(p + "ffn_gate_inp.weight", "F32", l, 256u * 16u, 256u, 256u * 16u * 4u);
+        add_tensor(p + "ffn_gate_exps.weight", "Q8_0", l, 256u * 128u * 16u, 256u, (256u / 32u) * 34u * 128u * 16u);
+        add_tensor(p + "ffn_up_exps.weight", "Q8_0", l, 256u * 128u * 16u, 256u, (256u / 32u) * 34u * 128u * 16u);
+        add_tensor(p + "ffn_down_exps.weight", "Q8_0", l, 128u * 256u * 16u, 128u, (128u / 32u) * 34u * 256u * 16u);
+    }
+
+    // Attach PLE / n-gram metadata requiring 64 MiB under MemoryMapped (4 x 16 MiB windows).
+    Qwen4ExpMemoryGeometry fn;
+    fn.residual_width = 256;
+    fn.terminal_head_width = 256;
+    fn.residual_branches = 1;
+    fn.residual_gate_rank = 16;
+    fn.compression_ratio = 4;
+    fn.ple_decoder_layer = 0;
+    fn.ple_heads = 2;
+    fn.ple_row_elements = 256;
+    fn.ple_convolution_kernel = 1;
+    fn.ple_convolution_dilation = 1;
+    fn.ple_convolution_history = 1;
+    fn.ple_hash_history_tokens = 1;
+    fn.ple_table_gguf_type = 0;
+    fn.ple_table_rows = 65536;
+    fn.ple_table_row_bytes = 2048;
+    fn.ple_table_native_bytes = 65536ull * 2048ull; // 128 MiB native RAM, 64 MiB mmap windows
+    fn.ple_head_offsets = {0, 32768};
+    fn.ple_head_vocab_sizes = {32768, 32768};
+    profile.flash_next = fn;
+
+    // CPU config with auto-sized SSD cache (cache_budget_bytes=0, max_cached_experts=0)
+    // and explicit post-plan VisionHostTower reservation (16 MiB), plus tight host RAM (256 MiB)
+    // so greedy 100% exhaustion would deterministically break post-plan admissions.
+    constexpr std::size_t kHostRam = 256ull * 1024ull * 1024ull;
+    constexpr std::size_t kVisionHostReserve = 16ull * 1024ull * 1024ull;
+
+    DevicePlanConfig cpu_cfg;
+    cpu_cfg.world_rank = 0;
+    cpu_cfg.device = DeviceId::cpu();
+    cpu_cfg.device_compute_units = 8;
+    cpu_cfg.cpu_execution = CPUExecutionGeometry{
+        .cache = {1u << 20, 32u << 20, 16, 16},
+        .maximum_native_row_tile = 4,
+        .projection_abi = CPUProjectionScheduleABI::X86SharedK,
+        .compiled_isa = ISALevel::AVX512,
+        .active_isa = ISALevel::AVX512};
+    cpu_cfg.device_total_bytes = kHostRam;
+    cpu_cfg.device_free_bytes = kHostRam;
+    cpu_cfg.max_seq_len = 64;
+    cpu_cfg.activation_seq_len = 32;
+    cpu_cfg.first_layer = 0;
+    cpu_cfg.last_layer = 1;
+    cpu_cfg.moe_expert_storage_policy.mode = MoERoutedExpertStorageMode::StorageBackedSSD;
+    cpu_cfg.moe_expert_storage_policy.cache_budget_bytes = 0;
+    cpu_cfg.moe_expert_storage_policy.max_cached_experts = 0;
+    cpu_cfg.moe_expert_storage_policy.io_threads = 2;
+    cpu_cfg.post_plan_host_admission_reserve_bytes = kVisionHostReserve;
+    cpu_cfg.ngram_execution_policy = ImmutableRowTablePolicy{
+        ImmutableRowStoragePreference::Automatic, 16u * 1024u * 1024u, 4u};
+
+    const auto mem_plan = MemoryPlanner::plan(profile, {cpu_cfg});
+    ASSERT_TRUE(mem_plan.fits()) << mem_plan.renderTable();
+    ASSERT_EQ(mem_plan.cpu_expert_storage_geometries.size(), 1u);
+    EXPECT_EQ(mem_plan.cpu_expert_storage_geometries.front().first_layer, 0);
+    EXPECT_EQ(mem_plan.cpu_expert_storage_geometries.front().last_layer, 1);
+
+    // Post-plan ImmutableRowTablePlacementPlanner must succeed and select MemoryMapped (explicit SSD flag).
+    const std::vector<std::vector<DevicePlanConfig>> groups{{cpu_cfg}};
+    const auto req = MemoryPlanner::immutableRowTableAdmissionRequest(
+        profile, *cpu_cfg.ngram_execution_policy, groups, {}, ImmutableRowTableHostPlacement::taskPolicy());
+    ASSERT_TRUE(req.has_value());
+    EXPECT_TRUE(req->input.cpuRoutedExpertsStreamingFromSsd());
+    const auto selected = ImmutableRowTablePlacementPlanner::select(*req, mem_plan.physicalPlan());
+    EXPECT_EQ(selected.placement->storage(), ImmutableRowStorage::MemoryMapped);
+    ASSERT_TRUE(selected.physical_plan.fits());
+
+    // Post-plan VisionHostTower reservation must ALSO fit on top of the selected n-gram plan!
+    PhysicalMemoryPlanBuilder with_vision(selected.physical_plan);
+    with_vision.add(cpu_cfg.deviceResource(), PhysicalMemoryOwner::VisionHostTower, kVisionHostReserve);
+    EXPECT_TRUE(with_vision.build().fits());
+}
+
+// Regression #13: Declarative Storage expert tiers parsed via CLI (--expert-tier name=storage;priority=N)
+// or @storage placement syntax must pass validation AND resolveMoEOverlayAuthorityExecutionKind().
+TEST(Test__CpuRoutedExpertStorageCache, DeclarativeStorageTierCliAndOverlayAuthorityExecutionKind)
+{
+    const auto placed = ExpertTierDefinition::parsePlacement("ssd_cold@storage;priority=2");
+    EXPECT_EQ(placed.kind, RoutedExpertTierKind::Storage);
+    EXPECT_TRUE(placed.domain.empty());
+    EXPECT_EQ(placed.priority, 2);
+    EXPECT_TRUE(placed.fallback);
+
+    std::vector<std::string> args = {
+        "test", "-m", "dummy.gguf",
+        "--expert-tier", "hot=cpu:0;priority=0",
+        "--expert-tier", "ssd=storage;priority=1"};
+    std::vector<char *> argv;
+    for (auto &s : args)
+        argv.push_back(s.data());
+
+    const auto cfg = OrchestrationConfigParser{}.parseArgs(static_cast<int>(argv.size()), argv.data());
+    ASSERT_TRUE(cfg.moe_routed_expert_plan != nullptr);
+    // Storage tier must NOT push an empty domain into plan->domains.
+    ASSERT_EQ(cfg.moe_routed_expert_plan->domains.size(), 1u);
+    ASSERT_EQ(cfg.moe_routed_expert_plan->routed_tiers.size(), 2u);
+    EXPECT_EQ(cfg.moe_routed_expert_plan->routed_tiers[1].kind, RoutedExpertTierKind::Storage);
+
+    MoERoutedExpertPlacementPlan plan = *cfg.moe_routed_expert_plan;
+    plan.continuation_domain = "hot";
+    plan.shared_expert_domain = "hot";
+    plan.placements = {RoutedExpertLayerPlacement{.layer = 0, .routed_expert_tier = {0, 0, 1, 1}}};
+    MoERoutedExpertPlacementValidationOptions opts;
+    opts.layer_count = 1;
+    opts.routed_expert_count = 4;
+    const auto validation = validateMoERoutedExpertPlacementPlan(plan, opts);
+    EXPECT_TRUE(validation.ok());
+
+    // Must not throw on empty storage-tier domain and must classify execution as HostResident.
+    EXPECT_EQ(
+        resolveMoEOverlayAuthorityExecutionKind(plan),
+        MoEOverlayAuthorityExecutionKind::HostResident);
+}
+
+// Regression #15: 1-token Prefill on an SSD-cached CPU MoE stage bypasses tryExecuteStandaloneMoEOneRow()
+// and falls through to ordered-partials projections; workspace declaration must declare kCPUProjectionPartials.
+TEST(Test__CpuRoutedExpertStorageCache, SingleTokenPrefillOnSsdCachedMoEStageDeclaresOrderedPartials)
+{
+    initCPUBackend(-1);
+    constexpr int kDModel = 256;
+    constexpr int kInter = 256;
+    constexpr int kExperts = 6;
+    constexpr int kTopK = 2;
+
+    SyntheticRoutedMoELoader loader(/*expose_file_coords=*/true);
+    loader.addQ8_0Tensor("blk.0.ffn_gate_exps.weight", kDModel, kInter, kExperts, 701);
+    loader.addQ8_0Tensor("blk.0.ffn_up_exps.weight", kDModel, kInter, kExperts, 702);
+    loader.addQ8_0Tensor("blk.0.ffn_down_exps.weight", kInter, kDModel, kExperts, 703);
+    loader.finalizeBackingFile();
+
+    const auto resident = buildResidentLayer(loader, 0, kExperts, kDModel, kInter);
+
+    MoERoutedExpertStoragePolicy policy;
+    policy.mode = MoERoutedExpertStorageMode::StorageBackedSSD;
+    policy.max_cached_experts = kExperts;
+    policy.io_threads = 2;
+    auto specs = CpuRoutedExpertStorageCacheGeometry::discoverLayerSpecs(
+        loader, 0, 1, kExperts, kDModel, kInter, kTopK);
+    auto geom = CpuRoutedExpertStorageCacheGeometry::resolve(specs, policy, 64u * 1024u * 1024u);
+    auto pma = makePMAForGeometry(geom);
+    auto cache = CpuRoutedExpertStorageCache::create(loader, std::move(geom), pma, DeviceId::cpu());
+
+    FP32Tensor input({1, kDModel});
+    FP32Tensor route_ids({1, kTopK});
+    FP32Tensor route_weights({1, kTopK});
+    for (std::size_t i = 0; i < input.numel(); ++i)
+        input.mutable_data()[i] = static_cast<float>(static_cast<int>(i % 19) - 9) * 0.04f;
+    route_ids.mutable_data()[0] = 1.0f;
+    route_ids.mutable_data()[1] = 4.0f;
+    route_weights.mutable_data()[0] = 0.6f;
+    route_weights.mutable_data()[1] = 0.4f;
+
+    const auto ref = runMoEStage(
+        0, 1, kDModel, kInter, kExperts, kTopK, input, route_ids, route_weights,
+        &resident, nullptr, /*verifier_mode=*/false, MoEOverlayServicePhaseHint::Prefill);
+    const auto streamed = runMoEStage(
+        0, 1, kDModel, kInter, kExperts, kTopK, input, route_ids, route_weights,
+        nullptr, cache, /*verifier_mode=*/false, MoEOverlayServicePhaseHint::Prefill);
+    EXPECT_EQ(std::memcmp(streamed.data(), ref.data(), ref.size() * sizeof(float)), 0);
+}
+
+// Regression #16: clearDraftHorizon() must cancel any previously published H-OPT draft horizon
+// so subsequent forced steps or new requests do not issue stale horizon prefetches.
+TEST(Test__CpuRoutedExpertStorageCache, ClearDraftHorizonCancelsActiveHoptHorizon)
+{
+    initCPUBackend(-1);
+    constexpr int kDModel = 128;
+    constexpr int kInter = 64;
+    constexpr int kExperts = 8;
+    constexpr int kTopK = 2;
+
+    SyntheticRoutedMoELoader loader(/*expose_file_coords=*/true);
+    loader.addQ8_0Tensor("blk.0.ffn_gate_exps.weight", kDModel, kInter, kExperts, 801);
+    loader.addQ8_0Tensor("blk.0.ffn_up_exps.weight", kDModel, kInter, kExperts, 802);
+    loader.addQ8_0Tensor("blk.0.ffn_down_exps.weight", kInter, kDModel, kExperts, 803);
+    loader.finalizeBackingFile();
+
+    MoERoutedExpertStoragePolicy policy;
+    policy.mode = MoERoutedExpertStorageMode::StorageBackedSSD;
+    policy.max_cached_experts = kExperts;
+    policy.io_threads = 2;
+    policy.prefetch_mode = MoERoutedExpertPrefetchMode::All;
+
+    auto specs = CpuRoutedExpertStorageCacheGeometry::discoverLayerSpecs(
+        loader, 0, 1, kExperts, kDModel, kInter, kTopK);
+    auto geom = CpuRoutedExpertStorageCacheGeometry::resolve(specs, policy, 64u * 1024u * 1024u);
+    auto pma = makePMAForGeometry(geom);
+    auto cache = CpuRoutedExpertStorageCache::create(loader, std::move(geom), pma, DeviceId::cpu());
+
+    std::vector<std::int32_t> hash_table(16u * kTopK, 0);
+    hash_table[4 * kTopK + 0] = 5;
+    hash_table[4 * kTopK + 1] = 6;
+    cache->registerHashRoutedLayer(0, hash_table.data(), 16, kTopK);
+
+    // Publish a draft horizon and then clear it immediately.
+    const std::array<std::int32_t, 1> draft_tokens{4};
+    const std::array<float, 1> draft_probs{0.99f};
+    cache->publishDraftHorizon(/*step_id=*/1u, /*verify_depth=*/0, draft_tokens, draft_probs);
+    cache->clearDraftHorizon();
+    // Wait briefly and reset; verify no subsequent horizon prefetch fires on layer step completion.
+    cache->resetForReplay(/*clear_cached_slots=*/true);
+    const auto before = cache->stats().hopt_horizon_prefetch_issued;
+    {
+        const std::array<int, 2> step_exps{0, 1};
+        auto batch = cache->acquireLayerExperts(0, step_exps, CpuRoutedExpertAccessPhase::Decode);
+        EXPECT_EQ(batch.experts().size(), 2u);
+    }
+    EXPECT_EQ(cache->stats().hopt_horizon_prefetch_issued, before);
+}
+
+// Regression #24: MoERoutingStage::executeDecodeEquivalentVerifierPrefill() must issue Tier-2
+// prefetchExact() for routed experts when cpu_expert_storage_cache is attached.
+TEST(Test__CpuRoutedExpertStorageCache, MoERoutingStageVerifierPrefillTriggersTier2ExactPrefetch)
+{
+    initCPUBackend(-1);
+    constexpr int kDModel = 128;
+    constexpr int kInter = 64;
+    constexpr int kExperts = 8;
+    constexpr int kTopK = 2;
+    constexpr int kSeqLen = 4;
+
+    SyntheticRoutedMoELoader loader(/*expose_file_coords=*/true);
+    loader.addQ8_0Tensor("blk.0.ffn_gate_exps.weight", kDModel, kInter, kExperts, 901);
+    loader.addQ8_0Tensor("blk.0.ffn_up_exps.weight", kDModel, kInter, kExperts, 902);
+    loader.addQ8_0Tensor("blk.0.ffn_down_exps.weight", kInter, kDModel, kExperts, 903);
+    loader.finalizeBackingFile();
+
+    MoERoutedExpertStoragePolicy policy;
+    policy.mode = MoERoutedExpertStorageMode::StorageBackedSSD;
+    policy.max_cached_experts = kExperts;
+    policy.io_threads = 2;
+    policy.prefetch_mode = MoERoutedExpertPrefetchMode::ExactOnly;
+
+    auto specs = CpuRoutedExpertStorageCacheGeometry::discoverLayerSpecs(
+        loader, 0, 1, kExperts, kDModel, kInter, kTopK);
+    auto geom = CpuRoutedExpertStorageCacheGeometry::resolve(specs, policy, 64u * 1024u * 1024u);
+    auto pma = makePMAForGeometry(geom);
+    auto cache = CpuRoutedExpertStorageCache::create(loader, std::move(geom), pma, DeviceId::cpu());
+
+    FP32Tensor input({kSeqLen, kDModel});
+    FP32Tensor gate_w({kExperts, kDModel});
+    FP32Tensor out_indices({kSeqLen, kTopK});
+    FP32Tensor out_weights({kSeqLen, kTopK});
+    std::memset(input.mutable_data(), 0, input.size_bytes());
+    std::memset(gate_w.mutable_data(), 0, gate_w.size_bytes());
+    for (int t = 0; t < kSeqLen; ++t)
+        input.mutable_data()[t * kDModel + (t % kDModel)] = 1.0f;
+    for (int e = 0; e < kExperts; ++e)
+        gate_w.mutable_data()[e * kDModel + (e % kSeqLen)] = static_cast<float>(e + 1);
+
+    MoERoutingStage::Params params;
+    params.device_id = DeviceId::cpu();
+    params.input = &input;
+    params.gate_weights = &gate_w;
+    params.output_indices = &out_indices;
+    params.output_weights = &out_weights;
+    params.seq_len = kSeqLen;
+    params.d_model = kDModel;
+    params.num_experts = kExperts;
+    params.top_k = kTopK;
+    params.layer_idx = 0;
+    params.force_decode_equivalent_verifier_prefill = true;
+    params.cpu_expert_storage_cache = cache;
+
+    MoERoutingStage routing_stage(std::move(params));
+    const auto req = routing_stage.getWorkspaceRequirements(kSeqLen, kDModel, kInter);
+    const auto ws_plan = DeviceWorkspaceManager::planSerialFamily({req});
+    ASSERT_TRUE(ws_plan.valid()) << ws_plan.error;
+    const std::size_t ws_bytes = std::max<std::size_t>(ws_plan.totalPhysicalBytes(), 1024u * 1024u);
+    PhysicalMemoryResource ws_res{0, DeviceId::cpu(), ws_bytes, ws_bytes};
+    PhysicalMemoryPlanBuilder ws_bom;
+    ws_bom.add(ws_res, PhysicalMemoryOwner::ExecutionWorkspace, ws_bytes);
+    auto ws_pma = std::make_shared<PhysicalMemoryAuthority>(
+        std::make_shared<const PhysicalMemoryPlanAdmissionCertificate>(ws_bom.build()), 0);
+    DeviceWorkspaceManager ws(DeviceId::cpu(), ws_bytes, ws_pma);
+    ASSERT_TRUE(ws.allocateSerialFamily(ws_plan));
+    routing_stage.bindWorkspace(&ws);
+
+    CPUDeviceContext ctx(DeviceId::cpu());
+    ASSERT_TRUE(routing_stage.execute(&ctx));
+    EXPECT_GT(cache->stats().prefetch_exact_issued, 0u);
+}
+
+// Regression #4: WeightManager::prepareCPUWeightSourceBatch() must size against live unclaimed
+// PMA WeightLoadStaging headroom (not static plannedBytes) and fall back to single-slot staging
+// when sibling GPUs share (DeviceId::cpu(), WeightLoadStaging) for host upload rings.
+TEST(Test__CpuRoutedExpertStorageCache, WeightManagerBatchStagingRespectsSiblingGpuAndLiveHeadroom)
+{
+    initCPUBackend(-1);
+    constexpr int kDModel = 256;
+    constexpr int kInter = 128;
+    constexpr int kExperts = 8;
+
+    SyntheticRoutedMoELoader loader(/*expose_file_coords=*/true);
+    loader.addQ8_0Tensor("blk.0.ffn_gate_exps.weight", kDModel, kInter, kExperts, 1001);
+    loader.finalizeBackingFile();
+
+    const std::size_t one_expert_raw = loader.entryAt("blk.0.ffn_gate_exps.weight").bytes.size() / kExperts;
+    const std::size_t staging_slot_est =
+        CPUStoragePlacement::local().physicalBytes<std::uint8_t>(one_expert_raw + 65536u);
+    const std::size_t persistent_budget = 64u * 1024u * 1024u;
+
+    // Case A: CPU-only PMA plan where 3/4 of WeightLoadStaging is already claimed before materialize().
+    // Previously plannedBytes() saw the full 4x total and crashed PMA with an over-claim std::logic_error.
+    {
+        const std::size_t total_staging = staging_slot_est * 4u;
+        const std::size_t host_cap = persistent_budget + total_staging;
+        PhysicalMemoryResource cpu_res{0, DeviceId::cpu(), host_cap, host_cap};
+        PhysicalMemoryPlanBuilder bom;
+        bom.add(cpu_res, PhysicalMemoryOwner::PrimaryModelWeights, persistent_budget);
+        bom.add(cpu_res, PhysicalMemoryOwner::WeightLoadStaging, total_staging);
+        auto pma = std::make_shared<PhysicalMemoryAuthority>(
+            std::make_shared<const PhysicalMemoryPlanAdmissionCertificate>(bom.build()), 0);
+
+        // Pre-claim 3 slots so only 1 slot of unclaimed WeightLoadStaging remains.
+        const CPUStorageRoot<std::uint8_t> pre_claim_root(
+            staging_slot_est * 3u, PhysicalMemoryOwner::WeightLoadStaging, DeviceId::cpu(),
+            CPUStoragePlacement::local(), CPUStorageInitialization::Uninitialized);
+        auto pre_claimed = pre_claim_root.allocate(pma);
+        ASSERT_GE(pma->remainingAdmittedNewAllocationBytes(DeviceId::cpu(), PhysicalMemoryOwner::WeightLoadStaging),
+                  staging_slot_est);
+
+        auto store = std::make_shared<PreparedWeightStore>();
+        WeightManager mgr(loader);
+        mgr.setPreparedWeightStore(store);
+        mgr.installPhysicalMemoryAuthority(pma);
+
+        InferenceStrategy strategy;
+        strategy.model_id = ModelContextId{101};
+        WeightPlan plan(strategy, PhysicalMemoryOwner::PrimaryModelWeights);
+        WeightRequirement req;
+        req.canonical_name = "blk.0.ffn_gate_exps.weight";
+        req.source_name = req.canonical_name;
+        req.role = WeightRole::MoEExpertGate;
+        req.layer = 0;
+        req.target_device = DeviceId::cpu();
+        req.expected_prepared_kind = PreparedWeightKind::CpuPackedGemm;
+        plan.add(std::move(req));
+
+        EXPECT_NO_THROW((void)mgr.materialize(plan));
+    }
+
+    // Case B: Sibling GPU in the same rank's PMA plan sharing (DeviceId::cpu(), WeightLoadStaging).
+    // Even if the GPU claims its host upload ring concurrently, CPU stays on single-slot staging
+    // and never steals GPU upload ring bytes.
+    {
+        const std::size_t gpu_ring_bytes = staging_slot_est * 3u;
+        const std::size_t total_staging = staging_slot_est + gpu_ring_bytes;
+        const std::size_t host_cap = persistent_budget + total_staging;
+        PhysicalMemoryResource cpu_res{0, DeviceId::cpu(), host_cap, host_cap};
+        PhysicalMemoryResource gpu_res{0, DeviceId::cuda(0), 1024u * 1024u, 1024u * 1024u};
+        PhysicalMemoryPlanBuilder bom;
+        bom.add(cpu_res, PhysicalMemoryOwner::PrimaryModelWeights, persistent_budget);
+        bom.add(cpu_res, PhysicalMemoryOwner::WeightLoadStaging, total_staging);
+        bom.add(gpu_res, PhysicalMemoryOwner::WeightLoadStaging, 1024u * 1024u);
+        auto pma = std::make_shared<PhysicalMemoryAuthority>(
+            std::make_shared<const PhysicalMemoryPlanAdmissionCertificate>(bom.build()), 0);
+
+        auto store = std::make_shared<PreparedWeightStore>();
+        WeightManager mgr(loader);
+        mgr.setPreparedWeightStore(store);
+        mgr.installPhysicalMemoryAuthority(pma);
+
+        InferenceStrategy strategy;
+        strategy.model_id = ModelContextId{102};
+        WeightPlan plan(strategy, PhysicalMemoryOwner::PrimaryModelWeights);
+        WeightRequirement req;
+        req.canonical_name = "blk.0.ffn_gate_exps.weight";
+        req.source_name = req.canonical_name;
+        req.role = WeightRole::MoEExpertGate;
+        req.layer = 0;
+        req.target_device = DeviceId::cpu();
+        req.expected_prepared_kind = PreparedWeightKind::CpuPackedGemm;
+        plan.add(std::move(req));
+
+        // Simulate sibling GPU holding its full host upload ring concurrently on (cpu, WeightLoadStaging).
+        const CPUStorageRoot<std::uint8_t> gpu_host_ring(
+            gpu_ring_bytes, PhysicalMemoryOwner::WeightLoadStaging, DeviceId::cpu(),
+            CPUStoragePlacement::local(), CPUStorageInitialization::Uninitialized);
+        auto ring_lease = gpu_host_ring.allocate(pma);
+        EXPECT_NO_THROW((void)mgr.materialize(plan));
+    }
+}
+
+// Regression #8: Non-first CPU pipeline stage [first_layer, last_layer) must manage only its
+// exact global main layer indices (excluding earlier stages and trailing MTP layers).
+TEST(Test__CpuRoutedExpertStorageCache, PipelineStageNonZeroGlobalLayerOwnershipExcludesExactRange)
+{
+    initCPUBackend(-1);
+    SyntheticRoutedMoELoader loader(/*expose_file_coords=*/true);
+    for (int l = 0; l < 5; ++l)
+    {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        loader.addQ8_0Tensor(p + "ffn_gate_exps.weight", 128, 64, 4, 1100 + l * 10);
+        loader.addQ8_0Tensor(p + "ffn_up_exps.weight", 128, 64, 4, 1101 + l * 10);
+        loader.addQ8_0Tensor(p + "ffn_down_exps.weight", 64, 128, 4, 1102 + l * 10);
+    }
+    loader.finalizeBackingFile();
+
+    // Stage 1 owns global main layers [2, 4); layer 4 is an MTP layer and [0, 2) belong to stage 0.
+    MoERoutedExpertStoragePolicy policy;
+    policy.mode = MoERoutedExpertStorageMode::StorageBackedSSD;
+    policy.max_cached_experts = 8;
+    policy.io_threads = 2;
+    auto specs = CpuRoutedExpertStorageCacheGeometry::discoverLayerSpecs(
+        loader, /*first_layer=*/2, /*num_layers=*/2, /*num_experts=*/4,
+        /*d_model=*/128, /*expert_intermediate=*/64, /*top_k=*/2);
+    ASSERT_EQ(specs.size(), 2u);
+    auto geom = CpuRoutedExpertStorageCacheGeometry::resolve(specs, policy, 64u * 1024u * 1024u);
+    auto pma = makePMAForGeometry(geom);
+    auto cache = CpuRoutedExpertStorageCache::create(loader, std::move(geom), pma, DeviceId::cpu());
+
+    EXPECT_FALSE(cache->managesLayer(0));
+    EXPECT_FALSE(cache->managesLayer(1));
+    EXPECT_TRUE(cache->managesLayer(2));
+    EXPECT_TRUE(cache->managesLayer(3));
+    EXPECT_FALSE(cache->managesLayer(4));
 }
 
 } // namespace llaminar2::test

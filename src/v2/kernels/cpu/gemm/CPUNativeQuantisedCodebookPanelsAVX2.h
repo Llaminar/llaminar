@@ -472,9 +472,8 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
             const __m256i lut_lo = buildIQ4LoLutAVX2();
             const __m256i lut_hi = buildIQ4HiLutAVX2();
 
-            const auto w = packed.readView();
-            const auto geo = w.geometry();
-            const auto *root = w.interleavedBase() + geo.rowBytes() * chunk;
+            const auto geo = packed.geometry();
+            const auto *root = packed.interleavedBase() + geo.rowBytes() * chunk;
             const int col0 = qp * 16;
 
             int out_base = 0;
@@ -1299,9 +1298,8 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
             constexpr auto data_off = preparedDataStride(enc, CB);
             constexpr uint8_t meta_cb = static_cast<uint8_t>(CB);
 
-            const auto w = packed.readView();
-            const auto geo = w.geometry();
-            const auto *root = w.interleavedBase() + geo.rowBytes() * chunk;
+            const auto geo = packed.geometry();
+            const auto *root = packed.interleavedBase() + geo.rowBytes() * chunk;
 
             int out_base = 0;
             for (int k_sb = kb_begin; k_sb < kb_end;)
@@ -2160,7 +2158,7 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
 
         if constexpr (Kind == PanelCodebookKindAVX2::Q6_K)
         {
-            const auto geometry = q6k_detail::q6Geometry(packed.blocks_per_row);
+            const auto geometry = packed.geometry();
             const auto *data = packed.interleavedBase() + geometry.blockOffset(chunk, 0);
             const __m256i nibble_mask = _mm256_set1_epi8(0x0F);
             const __m256i bit_masks = _mm256_setr_epi8(
@@ -2179,11 +2177,10 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
                 return _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(b, bit_masks), bit_masks), val);
             };
 
-            constexpr int blocks_per_superblock = native_quantised_superblock::kBlocksPerSuperblock;
             int out_base = 0;
             for (int first = kb_begin; first < kb_end;)
             {
-                const int last = first + std::min(blocks_per_superblock - first % blocks_per_superblock, kb_end - first);
+                const int last = std::min(kb_end, static_cast<int>(geometry.superblockEnd(first)));
                 const int sb_len = last - first;
                 const auto *bases = reinterpret_cast<const uint16_t *>(data + geometry.headerOffset(0, first));
                 const auto *unit_sb = data + geometry.blockOffset(0, first);
@@ -2252,9 +2249,8 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_avx2
             constexpr auto enc = CPUNativeQuantisedEncoding::CompactMultiScale;
             constexpr auto geom = preparedBlockGeometry(enc, /*affine=*/false, CB, 0);
             constexpr auto data_off = preparedDataStride(enc, CB);
-            const auto w = packed.readView();
-            const auto geo = w.geometry();
-            const auto *root = w.interleavedBase() + geo.rowBytes() * chunk;
+            const auto geo = packed.geometry();
+            const auto *root = packed.interleavedBase() + geo.rowBytes() * chunk;
 
             int out_base = 0;
             for (int k_sb = kb_begin; k_sb < kb_end;)

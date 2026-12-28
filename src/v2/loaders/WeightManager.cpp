@@ -2157,18 +2157,26 @@ namespace llaminar2
         if (!store->bindModelIdIfUnset(model_id))
             throw std::invalid_argument("CPU source population belongs to another original model store");
 
-        // Determine maximum concurrent worker slots that fit strictly inside the already-admitted
-        // PMA WeightLoadStaging quota and optional configured budget.
-        const size_t planned_staging = memory->plannedBytes(device, PhysicalMemoryOwner::WeightLoadStaging);
-        const size_t effective_cap = budget ? std::min(*budget, planned_staging) : planned_staging;
+        // Check whether any sibling GPU in this rank's PMA plan shares (DeviceId::cpu(), WeightLoadStaging)
+        // for pinned host upload rings. When sibling GPUs exist, unclaimed headroom in that shared CPU owner
+        // includes GPU upload rings that sibling LoadOrchestrator threads may claim concurrently without taking
+        // acquireCPUWeightSourceTransaction(); stay strictly within single-slot CPU staging in that case.
+        const auto &admitted_resources = memory->admission()->plan().resources();
+        const bool has_sibling_gpu = std::any_of(
+            admitted_resources.begin(),
+            admitted_resources.end(),
+            [rank = memory->worldRank()](const PhysicalMemoryBOM &bom) {
+                return bom.resource().world_rank == rank && bom.resource().device.is_gpu();
+            });
 #ifdef _OPENMP
         const size_t hw_threads = static_cast<size_t>(std::max(1, omp_get_max_threads()));
 #else
         const size_t hw_threads = 1u;
 #endif
 
-        // If fewer than 2 threads are active or no staging headroom is planned, keep exact single-source path.
-        if (hw_threads < 2u || effective_cap == 0u)
+        // If fewer than 2 threads are active or sibling GPUs share the CPU WeightLoadStaging pool,
+        // keep the exact single-source path so CPU never claims bytes reserved for sibling GPU upload rings.
+        if (hw_threads < 2u || has_sibling_gpu)
         {
             std::vector<WeightBinding> out;
             out.reserve(count);
@@ -2180,8 +2188,12 @@ namespace llaminar2
             return out;
         }
 
-        // Hold ONE shared CPU weight-source transaction for the entire homogeneous expert batch.
+        // Hold ONE shared CPU weight-source transaction for the entire homogeneous expert batch,
+        // then query live unclaimed PMA WeightLoadStaging headroom (not static plannedBytes).
         auto source_scope = memory->acquireCPUWeightSourceTransaction(device);
+        const size_t remaining_staging =
+            memory->remainingAdmittedNewAllocationBytes(device, PhysicalMemoryOwner::WeightLoadStaging);
+        const size_t effective_cap = budget ? std::min(*budget, remaining_staging) : remaining_staging;
 
         std::vector<std::optional<WeightBinding>> results(count);
         std::vector<std::unique_ptr<PreparedWeightStore::CPUPreparation>> preps(count);

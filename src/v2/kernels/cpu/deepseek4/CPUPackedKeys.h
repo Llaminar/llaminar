@@ -22,6 +22,10 @@
 #include <limits>
 #include <numeric>
 
+#if defined(__AVX512F__) || defined(__AVX2__)
+#include <immintrin.h>
+#endif
+
 namespace llaminar2::deepseek4::cpu_keys
 {
 /** @brief Keys of one tile: the lanes of the widest vector. */

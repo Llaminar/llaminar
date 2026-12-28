@@ -12,6 +12,7 @@
  */
 #pragma once
 
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -182,7 +183,16 @@ namespace llaminar2
 
         [[nodiscard]] bool active() const noexcept { return active_; }
         [[nodiscard]] std::uint32_t capacity() const noexcept { return sq_entries_; }
-        [[nodiscard]] std::uint32_t pendingSubmit() const noexcept { return pending_submit_; }
+        [[nodiscard]] std::uint32_t pendingSubmit() const noexcept
+        {
+#if LLAMINAR_HAS_LINUX_IO_URING_HEADER
+            if (!active_)
+                return 0u;
+            return unsubmittedSqes();
+#else
+            return pending_submit_;
+#endif
+        }
 
         /**
          * @brief Queue one non-blocking `IORING_OP_READ` SQE without entering the kernel.
@@ -217,7 +227,7 @@ namespace llaminar2
             sqe.user_data = user_data;
             sq_array_[sq_idx] = sq_idx;
             __atomic_store_n(sq_tail_, tail + 1u, __ATOMIC_RELEASE);
-            ++pending_submit_;
+            pending_submit_ = unsubmittedSqes();
             return true;
 #else
             (void)fd; (void)dst; (void)offset; (void)length; (void)user_data;
@@ -227,6 +237,10 @@ namespace llaminar2
 
         /**
          * @brief Submit all queued SQEs and optionally block until @p min_complete CQEs are ready.
+         *
+         * Computes remaining unsubmitted SQEs directly from `(*sq_tail_ - *sq_head_)` on both
+         * partial returns (`0 <= rc < to_submit`) and `EINTR` so no SQE is ever dropped.
+         *
          * @return 0 on success, or positive errno on fatal `io_uring_enter` failure.
          */
         [[nodiscard]] int enter(std::uint32_t min_complete) noexcept
@@ -234,25 +248,36 @@ namespace llaminar2
 #if LLAMINAR_HAS_LINUX_IO_URING_HEADER && defined(__NR_io_uring_enter)
             if (!active_)
                 return EINVAL;
-            std::uint32_t to_submit = pending_submit_;
-            pending_submit_ = 0u;
-            if (to_submit == 0u && min_complete == 0u)
-                return 0;
-            long rc = 0;
-            do
+            for (;;)
             {
-                rc = ::syscall(
+                const std::uint32_t to_submit = unsubmittedSqes();
+                pending_submit_ = to_submit;
+                const std::uint32_t ready = readyCqes();
+                const std::uint32_t wait_for = (min_complete > ready) ? min_complete : 0u;
+                if (to_submit == 0u && wait_for == 0u)
+                    return 0;
+
+                const long rc = ::syscall(
                     __NR_io_uring_enter,
                     ring_fd_,
                     to_submit,
-                    min_complete,
-                    min_complete > 0u ? IORING_ENTER_GETEVENTS : 0u,
+                    wait_for,
+                    wait_for > 0u ? IORING_ENTER_GETEVENTS : 0u,
                     nullptr,
                     0u);
-                if (rc < 0 && errno == EINTR)
-                    to_submit = 0u;
-            } while (rc < 0 && errno == EINTR);
-            return (rc < 0) ? errno : 0;
+                pending_submit_ = unsubmittedSqes();
+
+                if (rc < 0)
+                {
+                    if (errno == EINTR)
+                        continue;
+                    return errno;
+                }
+                if (pending_submit_ == 0u && (min_complete == 0u || readyCqes() >= min_complete))
+                    return 0;
+                if (rc == 0 && to_submit > 0u && pending_submit_ == to_submit && wait_for == 0u)
+                    return 0;
+            }
 #else
             (void)min_complete;
             return ENOSYS;
@@ -383,28 +408,13 @@ namespace llaminar2
                 const std::uint32_t min_complete = (inflight > 0u) ? 1u : 0u;
                 if (to_submit > 0u || min_complete > 0u)
                 {
-                    long rc = 0;
-                    do
+                    const int err = enter(min_complete);
+                    if (err != 0)
                     {
-                        rc = ::syscall(
-                            __NR_io_uring_enter,
-                            ring_fd_,
-                            to_submit,
-                            min_complete,
-                            min_complete > 0u ? IORING_ENTER_GETEVENTS : 0u,
-                            nullptr,
-                            0u);
-                        // After first syscall submits `to_submit`, don't re-report those SQEs on EINTR.
-                        if (rc < 0 && errno == EINTR)
-                            to_submit = 0u;
-                    } while (rc < 0 && errno == EINTR);
-
-                    if (rc < 0)
-                    {
-                        const int err = errno;
                         any_error = true;
+                        // Tear down the ring so kernel async I/O is cancelled before caller buffers are reused/freed.
+                        shutdown();
                         on_complete(ops.size(), err);
-                        // Cannot reliably wait further if io_uring_enter itself failed fatally.
                         return false;
                     }
                 }
@@ -507,7 +517,6 @@ namespace llaminar2
 
             std::size_t next_new = 0u;
             std::size_t inflight = 0u;
-            std::uint32_t queued_sqes = 0u;
             bool any_error = false;
 
             const auto submitOp = [&](std::size_t op_idx) -> bool
@@ -536,7 +545,7 @@ namespace llaminar2
                 sq_array_[sq_idx] = sq_idx;
                 __atomic_store_n(sq_tail_, tail + 1u, __ATOMIC_RELEASE);
                 ++inflight;
-                ++queued_sqes;
+                pending_submit_ = unsubmittedSqes();
                 return true;
             };
 
@@ -564,28 +573,12 @@ namespace llaminar2
 
             const auto enterRing = [&](std::uint32_t min_complete) -> bool
             {
-                std::uint32_t to_submit = queued_sqes;
-                queued_sqes = 0u;
-                if (to_submit == 0u && min_complete == 0u)
-                    return true;
-                long rc = 0;
-                do
+                const int err = enter(min_complete);
+                if (err != 0)
                 {
-                    rc = ::syscall(
-                        __NR_io_uring_enter,
-                        ring_fd_,
-                        to_submit,
-                        min_complete,
-                        min_complete > 0u ? IORING_ENTER_GETEVENTS : 0u,
-                        nullptr,
-                        0u);
-                    if (rc < 0 && errno == EINTR)
-                        to_submit = 0u;
-                } while (rc < 0 && errno == EINTR);
-                if (rc < 0)
-                {
-                    const int err = errno;
                     any_error = true;
+                    // Tear down the ring so kernel async I/O is cancelled before caller buffers are reused/freed.
+                    shutdown();
                     on_complete(ops.size(), nullptr, err);
                     return false;
                 }
@@ -658,6 +651,7 @@ namespace llaminar2
                     if (!any_error && (!retry_queue.empty() || next_new < ops.size()))
                     {
                         refillQueue();
+                        const std::uint32_t queued_sqes = unsubmittedSqes();
                         if (queued_sqes >= 4u || (queued_sqes > 0u && inflight * 2u < qd_limit))
                         {
                             if (!enterRing(/*min_complete=*/0u))
@@ -676,6 +670,22 @@ namespace llaminar2
         }
 
     private:
+#if LLAMINAR_HAS_LINUX_IO_URING_HEADER
+        [[nodiscard]] std::uint32_t unsubmittedSqes() const noexcept
+        {
+            const std::uint32_t head = __atomic_load_n(sq_head_, __ATOMIC_ACQUIRE);
+            const std::uint32_t tail = *sq_tail_;
+            return tail - head;
+        }
+
+        [[nodiscard]] std::uint32_t readyCqes() const noexcept
+        {
+            const std::uint32_t head = *cq_head_;
+            const std::uint32_t tail = __atomic_load_n(cq_tail_, __ATOMIC_ACQUIRE);
+            return tail - head;
+        }
+#endif
+
         bool active_ = false;
         std::uint32_t sq_entries_ = 0u;
         std::uint32_t pending_submit_ = 0u;

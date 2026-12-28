@@ -332,16 +332,32 @@ namespace
         return out;
     }
 
-    /** @brief Exact POSIX pread loop handling partial reads and EINTR; throws on any I/O error or EOF. */
-    void preadAllExact(int fd, void *dst, std::size_t bytes, std::uint64_t offset, const std::string &path)
+    /**
+     * @brief Exact POSIX pread loop handling partial reads, EINTR, and unpadded O_DIRECT EOF tails.
+     *
+     * Passes up to @p bytes (4 KiB-aligned for `O_DIRECT`) to `pread`, and succeeds as soon as at
+     * least @p min_required_bytes (`head_pad + raw_bytes`) have been transferred so real GGUF shards
+     * not padded to 4096 bytes never retry past EOF.
+     */
+    std::size_t preadAllExact(
+        int fd,
+        void *dst,
+        std::size_t bytes,
+        std::uint64_t offset,
+        const std::string &path,
+        std::size_t min_required_bytes = 0u)
     {
 #if !defined(_WIN32)
+        const std::size_t required = (min_required_bytes > 0u && min_required_bytes <= bytes)
+            ? min_required_bytes
+            : bytes;
         auto *ptr = static_cast<std::uint8_t *>(dst);
-        std::size_t remaining = bytes;
+        std::size_t done = 0u;
         std::uint64_t cur_off = offset;
-        while (remaining > 0)
+        while (done < required)
         {
-            const ssize_t n = ::pread(fd, ptr, remaining, static_cast<off_t>(cur_off));
+            const std::size_t remaining = bytes - done;
+            const ssize_t n = ::pread(fd, ptr + done, remaining, static_cast<off_t>(cur_off));
             if (n < 0)
             {
                 if (errno == EINTR)
@@ -356,14 +372,14 @@ namespace
                 throw std::runtime_error(
                     "MoE storage cache fatal unexpected EOF on '" + path +
                     "' at offset " + std::to_string(cur_off) +
-                    " with " + std::to_string(remaining) + " bytes remaining");
+                    " with " + std::to_string(required - done) + " required bytes remaining");
             }
-            ptr += static_cast<std::size_t>(n);
+            done += static_cast<std::size_t>(n);
             cur_off += static_cast<std::uint64_t>(n);
-            remaining -= static_cast<std::size_t>(n);
         }
+        return done;
 #else
-        (void)fd; (void)dst; (void)bytes; (void)offset; (void)path;
+        (void)fd; (void)dst; (void)bytes; (void)offset; (void)path; (void)min_required_bytes;
         throw std::runtime_error("POSIX pread unavailable on this platform");
 #endif
     }
@@ -717,6 +733,79 @@ std::vector<MoERoutedExpertStorageLayerSpec> CpuRoutedExpertStorageCacheGeometry
     return specs;
 }
 
+namespace
+{
+    void distributeSlotsAcrossClasses(
+        std::vector<CpuRoutedExpertStorageCacheGeometry::SizeClass> &classes,
+        std::size_t remaining_bytes,
+        std::size_t remaining_slot_cap,
+        bool bounded_by_explicit_slots)
+    {
+        double total_weight = 0.0;
+        for (const auto &cls : classes)
+        {
+            const std::size_t headroom_experts =
+                cls.total_logical_experts > cls.admitted_slots
+                    ? (cls.total_logical_experts - cls.admitted_slots)
+                    : 0u;
+            total_weight += static_cast<double>(headroom_experts) * static_cast<double>(cls.slot_alloc_bytes);
+        }
+
+        if (total_weight <= 0.0 || remaining_bytes == 0u || remaining_slot_cap == 0u)
+            return;
+
+        const std::size_t initial_remaining_bytes = remaining_bytes;
+        const std::size_t initial_remaining_slots = remaining_slot_cap;
+        for (auto &cls : classes)
+        {
+            const std::size_t headroom_experts =
+                cls.total_logical_experts > cls.admitted_slots
+                    ? (cls.total_logical_experts - cls.admitted_slots)
+                    : 0u;
+            if (headroom_experts == 0 || cls.slot_alloc_bytes == 0)
+                continue;
+            const double share =
+                (static_cast<double>(headroom_experts) * static_cast<double>(cls.slot_alloc_bytes)) / total_weight;
+            const std::size_t target_bytes = static_cast<std::size_t>(share * static_cast<double>(initial_remaining_bytes));
+            std::size_t extra = std::min({
+                target_bytes / cls.slot_alloc_bytes,
+                headroom_experts,
+                remaining_bytes / cls.slot_alloc_bytes,
+                remaining_slot_cap,
+            });
+            if (bounded_by_explicit_slots)
+            {
+                const std::size_t proportional_slots =
+                    static_cast<std::size_t>(share * static_cast<double>(initial_remaining_slots));
+                extra = std::min(extra, proportional_slots);
+            }
+            cls.admitted_slots += extra;
+            remaining_bytes -= extra * cls.slot_alloc_bytes;
+            remaining_slot_cap -= extra;
+        }
+
+        // Greedy top-up pass for leftover budget/slots so no usable RAM is wasted by integer rounding.
+        bool progress = true;
+        while (progress && remaining_slot_cap > 0u)
+        {
+            progress = false;
+            for (auto &cls : classes)
+            {
+                if (remaining_slot_cap == 0u)
+                    break;
+                if (cls.admitted_slots < cls.total_logical_experts &&
+                    remaining_bytes >= cls.slot_alloc_bytes)
+                {
+                    cls.admitted_slots += 1u;
+                    remaining_bytes -= cls.slot_alloc_bytes;
+                    remaining_slot_cap -= 1u;
+                    progress = true;
+                }
+            }
+        }
+    }
+} // namespace
+
 CpuRoutedExpertStorageCacheGeometry CpuRoutedExpertStorageCacheGeometry::resolve(
     std::vector<MoERoutedExpertStorageLayerSpec> layers,
     const MoERoutedExpertStoragePolicy &policy,
@@ -815,7 +904,8 @@ CpuRoutedExpertStorageCacheGeometry CpuRoutedExpertStorageCacheGeometry::resolve
     // Staging: one 4 KiB-aligned O_DIRECT buffer (+ 2 extra pages for arbitrary unaligned head/tail)
     // plus one 64B-aligned repack scratch buffer per I/O worker thread.
     geom.per_worker_read_buf_bytes_ = placement.physicalBytes<std::uint8_t>(
-        roundUp(max_raw_matrix_bytes, kDirectIOAlignment) + 2u * kDirectIOAlignment);
+        roundUp(max_raw_matrix_bytes, kDirectIOAlignment) + 2u * kDirectIOAlignment,
+        kDirectIOAlignment);
     geom.per_worker_repack_scratch_bytes_ = max_repack_scratch_bytes > 0
         ? placement.physicalBytes<std::uint8_t>(roundUp(max_repack_scratch_bytes, kDirectIOAlignment))
         : placement.physicalBytes<std::uint8_t>(kDirectIOAlignment);
@@ -878,7 +968,9 @@ CpuRoutedExpertStorageCacheGeometry CpuRoutedExpertStorageCacheGeometry::resolve
     // to prevent SMT thrashing during demand stalls) and up to 24 total O_DIRECT io_uring read staging
     // buffers (capped at 1.5% of effective budget so tight-budget tests and slot capacity are preserved).
     std::size_t remaining_bytes = effective_budget - required_floor_total;
-    std::size_t max_ring_extra_bytes = std::min(remaining_bytes, (effective_budget * 3u) / 200u);
+    const std::size_t ring_budget_cap =
+        (effective_budget / 200u) * 3u + ((effective_budget % 200u) * 3u) / 200u;
+    std::size_t max_ring_extra_bytes = std::min(remaining_bytes, ring_budget_cap);
     const std::size_t hw_threads = std::max<std::size_t>(1u, static_cast<std::size_t>(std::thread::hardware_concurrency()));
     const std::size_t phys_cores_est = std::max<std::size_t>(2u, hw_threads / 2u);
     const std::size_t target_repack_slots = std::max(workers, std::min<std::size_t>(phys_cores_est, 4u));
@@ -910,73 +1002,16 @@ CpuRoutedExpertStorageCacheGeometry CpuRoutedExpertStorageCacheGeometry::resolve
             remaining_bytes -= extra_bytes;
         }
     }
-    std::size_t remaining_slot_cap =
+    const std::size_t remaining_slot_cap =
         policy.max_cached_experts > 0
             ? (policy.max_cached_experts - geom.working_floor_slots_)
             : std::numeric_limits<std::size_t>::max();
 
-    double total_weight = 0.0;
-    for (const auto &cls : geom.classes_)
-    {
-        const std::size_t headroom_experts =
-            cls.total_logical_experts > cls.admitted_slots
-                ? (cls.total_logical_experts - cls.admitted_slots)
-                : 0u;
-        total_weight += static_cast<double>(headroom_experts) * static_cast<double>(cls.slot_alloc_bytes);
-    }
-
-    if (total_weight > 0.0 && remaining_bytes > 0 && remaining_slot_cap > 0)
-    {
-        const std::size_t initial_remaining_bytes = remaining_bytes;
-        const std::size_t initial_remaining_slots = remaining_slot_cap;
-        for (auto &cls : geom.classes_)
-        {
-            const std::size_t headroom_experts =
-                cls.total_logical_experts > cls.admitted_slots
-                    ? (cls.total_logical_experts - cls.admitted_slots)
-                    : 0u;
-            if (headroom_experts == 0 || cls.slot_alloc_bytes == 0)
-                continue;
-            const double share =
-                (static_cast<double>(headroom_experts) * static_cast<double>(cls.slot_alloc_bytes)) / total_weight;
-            const std::size_t target_bytes = static_cast<std::size_t>(share * static_cast<double>(initial_remaining_bytes));
-            std::size_t extra = std::min({
-                target_bytes / cls.slot_alloc_bytes,
-                headroom_experts,
-                remaining_bytes / cls.slot_alloc_bytes,
-                remaining_slot_cap,
-            });
-            if (policy.max_cached_experts > 0)
-            {
-                const std::size_t proportional_slots =
-                    static_cast<std::size_t>(share * static_cast<double>(initial_remaining_slots));
-                extra = std::min(extra, proportional_slots);
-            }
-            cls.admitted_slots += extra;
-            remaining_bytes -= extra * cls.slot_alloc_bytes;
-            remaining_slot_cap -= extra;
-        }
-
-        // Greedy top-up pass for leftover budget/slots so no usable RAM is wasted by integer rounding.
-        bool progress = true;
-        while (progress && remaining_slot_cap > 0)
-        {
-            progress = false;
-            for (auto &cls : geom.classes_)
-            {
-                if (remaining_slot_cap == 0)
-                    break;
-                if (cls.admitted_slots < cls.total_logical_experts &&
-                    remaining_bytes >= cls.slot_alloc_bytes)
-                {
-                    cls.admitted_slots += 1u;
-                    remaining_bytes -= cls.slot_alloc_bytes;
-                    remaining_slot_cap -= 1u;
-                    progress = true;
-                }
-            }
-        }
-    }
+    distributeSlotsAcrossClasses(
+        geom.classes_,
+        remaining_bytes,
+        remaining_slot_cap,
+        policy.max_cached_experts > 0);
 
     geom.total_slots_ = 0u;
     geom.slot_pool_bytes_ = 0u;
@@ -987,6 +1022,163 @@ CpuRoutedExpertStorageCacheGeometry CpuRoutedExpertStorageCacheGeometry::resolve
     }
 
     return geom;
+}
+
+CpuRoutedExpertStorageCacheGeometry CpuRoutedExpertStorageCacheGeometry::resolveWithinOwnerBudgets(
+    std::vector<MoERoutedExpertStorageLayerSpec> layers,
+    const MoERoutedExpertStoragePolicy &policy,
+    std::size_t routed_expert_cap_bytes,
+    std::size_t staging_cap_bytes,
+    std::size_t metadata_cap_bytes,
+    CPUStoragePlacement placement)
+{
+    // Build the exact base floor (working floor + base staging + metadata) without growing slots.
+    MoERoutedExpertStoragePolicy floor_policy = policy;
+    floor_policy.cache_budget_bytes = 0u;
+    floor_policy.max_cached_experts = 0u;
+    // Start by computing base floor via resolve with a large budget cap only for floor discovery,
+    // then strictly clamp every independent owner against its own cap.
+    CpuRoutedExpertStorageCacheGeometry base =
+        resolve(std::move(layers), floor_policy, std::numeric_limits<std::size_t>::max(), placement);
+    // Reset admitted slots and staging buffers back to exact working floor + base worker staging.
+    const std::size_t workers = static_cast<std::size_t>(policy.io_threads);
+    base.policy_ = policy;
+    base.io_ring_read_slots_ = workers;
+    base.repack_scratch_slots_ = workers;
+    base.staging_bytes_ = workers * (base.per_worker_read_buf_bytes_ + base.per_worker_repack_scratch_bytes_);
+    for (auto &cls : base.classes_)
+        cls.admitted_slots = cls.working_floor_slots;
+
+    if (base.working_floor_bytes_ > routed_expert_cap_bytes ||
+        base.staging_bytes_ > staging_cap_bytes ||
+        base.metadata_bytes_ > metadata_cap_bytes)
+    {
+        throw std::runtime_error(
+            "MoE storage tier admission rejected under per-owner PMA budgets: need routed=" +
+            std::to_string(base.working_floor_bytes_) + "/" + std::to_string(routed_expert_cap_bytes) +
+            " staging=" + std::to_string(base.staging_bytes_) + "/" + std::to_string(staging_cap_bytes) +
+            " metadata=" + std::to_string(base.metadata_bytes_) + "/" + std::to_string(metadata_cap_bytes));
+    }
+    if (policy.max_cached_experts > 0 && policy.max_cached_experts < base.working_floor_slots_)
+    {
+        throw std::runtime_error(
+            "MoE storage tier admission rejected: explicit max_cached_experts (" +
+            std::to_string(policy.max_cached_experts) +
+            ") is smaller than required working floor (" +
+            std::to_string(base.working_floor_slots_) + " slots)");
+    }
+
+    const std::size_t total_floor = base.working_floor_bytes_ + base.staging_bytes_ + base.metadata_bytes_;
+    if (policy.cache_budget_bytes > 0 && policy.cache_budget_bytes < total_floor)
+    {
+        throw std::runtime_error(
+            "MoE storage tier admission rejected: cache_budget_bytes (" +
+            std::to_string(policy.cache_budget_bytes) + ") < minimum floor (" +
+            std::to_string(total_floor) + ")");
+    }
+
+    // Grow extra staging strictly inside staging_cap_bytes (and optional policy.cache_budget_bytes).
+    std::size_t extra_staging_budget = staging_cap_bytes - base.staging_bytes_;
+    if (policy.cache_budget_bytes > 0)
+    {
+        const std::size_t total_extra = policy.cache_budget_bytes - total_floor;
+        extra_staging_budget = std::min(extra_staging_budget, total_extra);
+    }
+    const std::size_t hw_threads = std::max<std::size_t>(1u, static_cast<std::size_t>(std::thread::hardware_concurrency()));
+    const std::size_t phys_cores_est = std::max<std::size_t>(2u, hw_threads / 2u);
+    const std::size_t target_repack_slots = std::max(workers, std::min<std::size_t>(phys_cores_est, 4u));
+    if (base.repack_scratch_slots_ < target_repack_slots && base.per_worker_repack_scratch_bytes_ > 0u)
+    {
+        const std::size_t granted_repack = std::min(
+            target_repack_slots - base.repack_scratch_slots_,
+            extra_staging_budget / base.per_worker_repack_scratch_bytes_);
+        if (granted_repack > 0u)
+        {
+            const std::size_t extra_bytes = granted_repack * base.per_worker_repack_scratch_bytes_;
+            base.repack_scratch_slots_ += granted_repack;
+            base.staging_bytes_ += extra_bytes;
+            extra_staging_budget -= extra_bytes;
+        }
+    }
+    constexpr std::size_t kTargetIoRingReadSlots = 24u;
+    if (base.io_ring_read_slots_ < kTargetIoRingReadSlots && base.per_worker_read_buf_bytes_ > 0u)
+    {
+        const std::size_t granted_extra = std::min(
+            kTargetIoRingReadSlots - base.io_ring_read_slots_,
+            extra_staging_budget / base.per_worker_read_buf_bytes_);
+        if (granted_extra > 0u)
+        {
+            const std::size_t extra_bytes = granted_extra * base.per_worker_read_buf_bytes_;
+            base.io_ring_read_slots_ += granted_extra;
+            base.staging_bytes_ += extra_bytes;
+        }
+    }
+
+    // Grow slot pools strictly inside routed_expert_cap_bytes (and optional policy.cache_budget_bytes).
+    std::size_t extra_slot_bytes = routed_expert_cap_bytes - base.working_floor_bytes_;
+    if (policy.cache_budget_bytes > 0)
+    {
+        const std::size_t used_so_far = base.working_floor_bytes_ + base.staging_bytes_ + base.metadata_bytes_;
+        const std::size_t total_left =
+            policy.cache_budget_bytes > used_so_far ? (policy.cache_budget_bytes - used_so_far) : 0u;
+        extra_slot_bytes = std::min(extra_slot_bytes, total_left);
+    }
+    const std::size_t remaining_slot_cap =
+        policy.max_cached_experts > 0
+            ? (policy.max_cached_experts - base.working_floor_slots_)
+            : std::numeric_limits<std::size_t>::max();
+
+    distributeSlotsAcrossClasses(
+        base.classes_,
+        extra_slot_bytes,
+        remaining_slot_cap,
+        policy.max_cached_experts > 0);
+
+    base.total_slots_ = 0u;
+    base.slot_pool_bytes_ = 0u;
+    for (const auto &cls : base.classes_)
+    {
+        base.total_slots_ += cls.admitted_slots;
+        base.slot_pool_bytes_ += cls.admitted_slots * cls.slot_alloc_bytes;
+    }
+
+    return base;
+}
+
+std::size_t CpuRoutedExpertStorageCacheGeometry::minimumRequiredBytes(
+    const std::vector<MoERoutedExpertStorageLayerSpec> &layers,
+    const MoERoutedExpertStoragePolicy &policy,
+    CPUStoragePlacement placement)
+{
+    MoERoutedExpertStoragePolicy floor_policy = policy;
+    floor_policy.cache_budget_bytes = 0u;
+    floor_policy.max_cached_experts = 0u;
+    const auto geom = resolve(layers, floor_policy, std::numeric_limits<std::size_t>::max(), placement);
+    const std::size_t workers = static_cast<std::size_t>(policy.io_threads);
+    const std::size_t base_staging =
+        workers * (geom.per_worker_read_buf_bytes_ + geom.per_worker_repack_scratch_bytes_);
+    return geom.working_floor_bytes_ + base_staging + geom.metadata_bytes_;
+}
+
+CpuRoutedExpertStorageCacheGeometry CpuRoutedExpertStorageCacheGeometry::bindLoaderFileLocations(
+    IModelLoader &loader) const
+{
+    CpuRoutedExpertStorageCacheGeometry bound = *this;
+    for (auto &layer : bound.layers_)
+    {
+        if (!loader.hasTensor(layer.gate_name) ||
+            !loader.hasTensor(layer.up_name) ||
+            !loader.hasTensor(layer.down_name))
+        {
+            throw std::runtime_error(
+                "Planned CPU SSD storage cache layer " + std::to_string(layer.layer_idx) +
+                " tensors are absent from the open model loader");
+        }
+        layer.gate_file = loader.nativeWeightSourceFileLocation(layer.gate_name);
+        layer.up_file = loader.nativeWeightSourceFileLocation(layer.up_name);
+        layer.down_file = loader.nativeWeightSourceFileLocation(layer.down_name);
+    }
+    return bound;
 }
 
 PhysicalMemoryPlan CpuRoutedExpertStorageCacheGeometry::bom(const PhysicalMemoryResource &resource) const
@@ -1052,7 +1244,7 @@ struct CpuRoutedExpertStorageCache::Impl final
         std::uint32_t slot_index = 0u;
         bool is_speculative = false;
         bool is_exact_prefetch = false;
-        bool promoted_to_demand = false;
+        std::atomic<bool> promoted_to_demand{false};
         bool started = false;
         bool done = false;
         bool failed = false;
@@ -1231,10 +1423,10 @@ struct CpuRoutedExpertStorageCache::Impl final
     std::unordered_map<ExpertKey, std::shared_ptr<InflightJob>, ExpertKeyHash> inflight;
     std::vector<std::thread> workers;
     std::vector<std::thread> repack_workers;
-    bool stop_requested = false;
+    std::atomic<bool> stop_requested{false};
 
     // Fatal poisoning state (Issue #76: storage read failure is fatal, never a silent fallback).
-    bool poisoned = false;
+    std::atomic<bool> poisoned{false};
     std::string poison_error;
 
     // Predictive prefetch bindings (immutable after startup registration).
@@ -1327,7 +1519,7 @@ struct CpuRoutedExpertStorageCache::Impl final
         for (std::size_t w = 0; w < n_workers; ++w)
         {
             worker_scratches[w].read_buf =
-                staging_placement.allocate<std::uint8_t>(geometry.perWorkerReadBufferBytes());
+                staging_placement.allocate<std::uint8_t>(geometry.perWorkerReadBufferBytes(), kDirectIOAlignment);
             worker_scratches[w].repack_buf =
                 staging_placement.allocate<std::uint8_t>(geometry.perWorkerRepackScratchBytes());
         }
@@ -1337,7 +1529,7 @@ struct CpuRoutedExpertStorageCache::Impl final
         for (std::size_t i = 0; i < extra_ring_slots; ++i)
         {
             extra_ring_read_bufs[i] =
-                staging_placement.allocate<std::uint8_t>(geometry.perWorkerReadBufferBytes());
+                staging_placement.allocate<std::uint8_t>(geometry.perWorkerReadBufferBytes(), kDirectIOAlignment);
         }
         const std::size_t total_repack_slots = std::max(n_workers, geometry.repackScratchSlots());
         const std::size_t extra_repack_slots = total_repack_slots - n_workers;
@@ -2196,8 +2388,13 @@ struct CpuRoutedExpertStorageCache::Impl final
         std::uint64_t &io_ns_accum,
         std::uint64_t &bytes_read_accum)
     {
-        if (fault_injector)
-            fault_injector(layer_idx, expert_id, role);
+        FaultInjector local_fault_injector;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            local_fault_injector = fault_injector;
+        }
+        if (local_fault_injector)
+            local_fault_injector(layer_idx, expert_id, role);
 
         const auto t0 = std::chrono::steady_clock::now();
 #if !defined(_WIN32)
@@ -2212,26 +2409,28 @@ struct CpuRoutedExpertStorageCache::Impl final
                     it->second.direct_io ? (exact_offset & ~static_cast<std::uint64_t>(kDirectIOAlignment - 1u))
                                          : exact_offset;
                 const std::size_t head_pad = static_cast<std::size_t>(exact_offset - aligned_off);
+                const std::size_t min_required = head_pad + raw_bytes;
                 const std::size_t read_len =
-                    it->second.direct_io ? roundUp(head_pad + raw_bytes, kDirectIOAlignment)
+                    it->second.direct_io ? roundUp(min_required, kDirectIOAlignment)
                                          : raw_bytes;
                 if (read_len > scratch.read_buf.size())
                     throw std::runtime_error("MoE storage cache staging buffer too small for aligned read");
-                preadAllExact(it->second.fd, scratch.read_buf.data(), read_len, aligned_off, file_loc->file_path);
+                const std::size_t actual_read = preadAllExact(
+                    it->second.fd, scratch.read_buf.data(), read_len, aligned_off, file_loc->file_path, min_required);
                 if (!it->second.direct_io)
                 {
 #if defined(POSIX_FADV_DONTNEED)
                     (void)::posix_fadvise(
                         it->second.fd,
                         static_cast<off_t>(aligned_off),
-                        static_cast<off_t>(read_len),
+                        static_cast<off_t>(actual_read),
                         POSIX_FADV_DONTNEED);
 #endif
                 }
                 const auto t1 = std::chrono::steady_clock::now();
                 io_ns_accum += static_cast<std::uint64_t>(
                     std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
-                bytes_read_accum += read_len;
+                bytes_read_accum += actual_read;
                 out_raw_slice = {
                     reinterpret_cast<const std::byte *>(scratch.read_buf.data() + head_pad),
                     raw_bytes};
@@ -2450,7 +2649,22 @@ struct CpuRoutedExpertStorageCache::Impl final
         bool skip_repack = false;
         {
             std::lock_guard<std::mutex> lock(mutex);
-            skip_repack = task.job->failed || poisoned;
+            if (task.job->failed)
+            {
+                skip_repack = true;
+                ok = false;
+                err = !task.job->error_msg.empty()
+                    ? task.job->error_msg
+                    : "MoE storage cache expert read failed before repack";
+            }
+            else if (poisoned)
+            {
+                skip_repack = true;
+                ok = false;
+                err = !poison_error.empty()
+                    ? poison_error
+                    : "MoE storage cache poisoned before repack";
+            }
         }
 
         if (!skip_repack)
@@ -2660,9 +2874,9 @@ struct CpuRoutedExpertStorageCache::Impl final
         {
             if (job->failed)
                 throw std::runtime_error("MoE storage cache fatal read error: " + job->error_msg);
-            if (poisoned && !job->done)
-                throw std::runtime_error("MoE storage cache poisoned: " + poison_error);
         }
+        if (poisoned)
+            throw std::runtime_error("MoE storage cache poisoned: " + poison_error);
     }
 
     void executeJob(const std::shared_ptr<InflightJob> &job, WorkerScratch &scratch)
@@ -2793,8 +3007,13 @@ struct CpuRoutedExpertStorageCache::Impl final
                                              const char *role,
                                              std::size_t raw_bytes)
                     {
-                        if (fault_injector)
-                            fault_injector(job->layer_idx, job->expert_id, role);
+                        FaultInjector local_fault_injector;
+                        {
+                            std::lock_guard<std::mutex> lock(mutex);
+                            local_fault_injector = fault_injector;
+                        }
+                        if (local_fault_injector)
+                            local_fault_injector(job->layer_idx, job->expert_id, role);
                         if (file_loc && !file_loc->file_path.empty())
                         {
                             const auto it = open_files.find(file_loc->file_path);
@@ -2892,6 +3111,26 @@ struct CpuRoutedExpertStorageCache::Impl final
         pulled_exact.reserve(32u);
         pulled_spec.reserve(max_spec_pull);
 
+        auto abortRetryBufs = [&](const std::string &reason)
+        {
+            if (retry_buf_indices.empty())
+                return;
+            std::lock_guard<std::mutex> lock(mutex);
+            while (!retry_buf_indices.empty())
+            {
+                const std::size_t b = retry_buf_indices.back();
+                retry_buf_indices.pop_back();
+                if (b < ring_buf_count && active_ops[b].in_use)
+                {
+                    completeOneMatrixLocked(active_ops[b].job, /*mat_ok=*/false, reason, 0u, 0u, 0u);
+                    active_ops[b].in_use = false;
+                    active_ops[b].job.reset();
+                    free_ring_bufs.push_back(b);
+                }
+            }
+            completion_cv.notify_all();
+        };
+
         for (;;)
         {
             pulled_exact.clear();
@@ -2985,6 +3224,7 @@ struct CpuRoutedExpertStorageCache::Impl final
 
             if (should_exit)
             {
+                abortRetryBufs("MoE storage cache shutting down");
                 abortPendingMats(pending_exact_mats, "MoE storage cache shutting down");
                 abortPendingMats(pending_spec_mats, "MoE storage cache shutting down");
                 {
@@ -2998,6 +3238,7 @@ struct CpuRoutedExpertStorageCache::Impl final
 
             if (is_poisoned_now)
             {
+                abortRetryBufs(cur_poison_err);
                 abortPendingMats(pending_exact_mats, cur_poison_err);
                 abortPendingMats(pending_spec_mats, cur_poison_err);
                 if (inflight_sqes == 0u)
@@ -3120,6 +3361,8 @@ struct CpuRoutedExpertStorageCache::Impl final
 
             if (enter_err != 0)
             {
+                // Tear down the ring so no kernel DMA can outlive returned staging buffers.
+                io_ring.shutdown();
                 const std::string msg =
                     "MoE storage cache io_uring_enter failed (errno=" + std::to_string(enter_err) + ")";
                 {
@@ -3162,18 +3405,22 @@ struct CpuRoutedExpertStorageCache::Impl final
                     return;
 
                 auto &op = active_ops[buf_idx];
+                const bool abort_retry = stop_requested || poisoned;
                 if (res > 0)
                 {
                     op.done += static_cast<std::size_t>(res);
-                    if (op.done < op.read_len)
+                    const std::size_t min_required = op.head_pad + op.raw_bytes;
+                    if (op.done < min_required)
                     {
-                        if (!stop_requested)
+                        if (!abort_retry)
                         {
                             retry_buf_indices.push_back(buf_idx);
                         }
                         else
                         {
-                            failed_mats.push_back({std::move(op.job), "MoE storage cache shutting down"});
+                            failed_mats.push_back({
+                                std::move(op.job),
+                                stop_requested ? "MoE storage cache shutting down" : "MoE storage cache poisoned"});
                             op.in_use = false;
                             failed_return_bufs.push_back(buf_idx);
                         }
@@ -3185,7 +3432,7 @@ struct CpuRoutedExpertStorageCache::Impl final
 #if defined(POSIX_FADV_DONTNEED)
                         (void)::posix_fadvise(
                             op.fd, static_cast<off_t>(op.aligned_off),
-                            static_cast<off_t>(op.read_len), POSIX_FADV_DONTNEED);
+                            static_cast<off_t>(op.done), POSIX_FADV_DONTNEED);
 #endif
                     }
 
@@ -3195,7 +3442,7 @@ struct CpuRoutedExpertStorageCache::Impl final
                         .ring_buf_idx = buf_idx,
                         .head_pad = op.head_pad,
                         .raw_bytes = op.raw_bytes,
-                        .read_len = op.read_len,
+                        .read_len = op.done,
                     };
                     op.in_use = false;
                     if (!task.job->is_speculative || task.job->promoted_to_demand)
@@ -3205,13 +3452,15 @@ struct CpuRoutedExpertStorageCache::Impl final
                 }
                 else if (res == -EAGAIN || res == -EINTR)
                 {
-                    if (!stop_requested)
+                    if (!abort_retry)
                     {
                         retry_buf_indices.push_back(buf_idx);
                     }
                     else
                     {
-                        failed_mats.push_back({std::move(op.job), "MoE storage cache shutting down"});
+                        failed_mats.push_back({
+                            std::move(op.job),
+                            stop_requested ? "MoE storage cache shutting down" : "MoE storage cache poisoned"});
                         op.in_use = false;
                         failed_return_bufs.push_back(buf_idx);
                     }
@@ -3860,97 +4109,99 @@ CpuRoutedExpertStorageCache::SplitExpertAcquisition CpuRoutedExpertStorageCache:
         {
             const ExpertKey key{layer_idx, eid};
             const std::size_t fidx = impl_->flatIndex(layer_idx, eid);
-            if (impl_->expert_to_slot[fidx] >= 0)
-            {
-                const std::uint32_t sidx = static_cast<std::uint32_t>(impl_->expert_to_slot[fidx]);
-                auto &slot = impl_->slots[sidx];
-                if (slot.pin_count == 0)
-                    ++impl_->counters.pinned_slots;
-                ++slot.pin_count;
-                if (slot.loaded_by_speculative && !slot.ever_demanded)
-                {
-                    ++impl_->counters.prefetch_speculative_hits;
-                    slot.ever_demanded = true;
-                }
-                else if (!slot.ever_demanded)
-                {
-                    ++impl_->counters.prefetch_exact_hits;
-                    slot.ever_demanded = true;
-                }
-                impl_->touchResidentSlot(slot, allow_protected_promotion);
-                hit_slots.push_back(sidx);
-                hit_eids.push_back(eid);
-                recordHit();
-                continue;
-            }
-
-            if (auto inf_it = impl_->inflight.find(key); inf_it != impl_->inflight.end())
-            {
-                auto job = inf_it->second;
-                job->promoted_to_demand = true;
-                ++impl_->counters.prefetch_inflight_joins;
-                if (job->is_speculative)
-                    ++impl_->counters.prefetch_speculative_hits;
-                else if (job->is_exact_prefetch)
-                    ++impl_->counters.prefetch_exact_hits;
-                auto &slot = impl_->slots[job->slot_index];
-                if (slot.pin_count == 0)
-                    ++impl_->counters.pinned_slots;
-                ++slot.pin_count;
-                pending_state->expert_ids.push_back(eid);
-                pending_state->slot_indices.push_back(job->slot_index);
-                pending_state->jobs.push_back(job);
-                recordMiss();
-                impl_->promoteRepackTasksForJobLocked(job);
-                if (!job->started && job->is_speculative)
-                {
-                    auto qit = std::find(impl_->speculative_queue.begin(), impl_->speculative_queue.end(), job);
-                    if (qit != impl_->speculative_queue.end())
-                    {
-                        impl_->speculative_queue.erase(qit);
-                        impl_->exact_queue.push_front(job);
-                        woke_workers = true;
-                    }
-                }
-                continue;
-            }
 
             std::optional<std::uint32_t> victim;
+            bool resolved_existing = false;
             for (;;)
             {
                 if (impl_->poisoned)
                     throw std::runtime_error("MoE storage cache poisoned while waiting for slot: " + impl_->poison_error);
+
+                if (impl_->expert_to_slot[fidx] >= 0)
+                {
+                    const std::uint32_t sidx = static_cast<std::uint32_t>(impl_->expert_to_slot[fidx]);
+                    auto &slot = impl_->slots[sidx];
+                    if (slot.pin_count == 0)
+                        ++impl_->counters.pinned_slots;
+                    ++slot.pin_count;
+                    if (slot.loaded_by_speculative && !slot.ever_demanded)
+                    {
+                        ++impl_->counters.prefetch_speculative_hits;
+                        slot.ever_demanded = true;
+                    }
+                    else if (!slot.ever_demanded)
+                    {
+                        ++impl_->counters.prefetch_exact_hits;
+                        slot.ever_demanded = true;
+                    }
+                    impl_->touchResidentSlot(slot, allow_protected_promotion);
+                    hit_slots.push_back(sidx);
+                    hit_eids.push_back(eid);
+                    recordHit();
+                    resolved_existing = true;
+                    break;
+                }
+
+                if (auto inf_it = impl_->inflight.find(key); inf_it != impl_->inflight.end())
+                {
+                    auto job = inf_it->second;
+                    job->promoted_to_demand = true;
+                    ++impl_->counters.prefetch_inflight_joins;
+                    if (job->is_speculative)
+                        ++impl_->counters.prefetch_speculative_hits;
+                    else if (job->is_exact_prefetch)
+                        ++impl_->counters.prefetch_exact_hits;
+                    auto &slot = impl_->slots[job->slot_index];
+                    if (slot.pin_count == 0)
+                        ++impl_->counters.pinned_slots;
+                    ++slot.pin_count;
+                    pending_state->expert_ids.push_back(eid);
+                    pending_state->slot_indices.push_back(job->slot_index);
+                    pending_state->jobs.push_back(job);
+                    recordMiss();
+                    impl_->promoteRepackTasksForJobLocked(job);
+                    if (!job->started && job->is_speculative)
+                    {
+                        auto qit = std::find(impl_->speculative_queue.begin(), impl_->speculative_queue.end(), job);
+                        if (qit != impl_->speculative_queue.end())
+                        {
+                            impl_->speculative_queue.erase(qit);
+                            impl_->exact_queue.push_front(job);
+                            woke_workers = true;
+                        }
+                    }
+                    resolved_existing = true;
+                    break;
+                }
+
                 victim = impl_->tryAcquireVictimSlotLocked(
                     class_idx, layer_idx, eid, /*for_speculative=*/false, &batch_keys, use_hopt_tiers);
                 if (victim.has_value())
                     break;
+
                 bool reclaimed_spec = false;
-                for (auto qit = impl_->speculative_queue.begin(); qit != impl_->speculative_queue.end(); ++qit)
+                for (auto qit = impl_->speculative_queue.begin(); qit != impl_->speculative_queue.end();)
                 {
                     auto &spec_job = *qit;
+                    auto &s = impl_->slots[spec_job->slot_index];
                     if (!spec_job->started &&
-                        impl_->slots[spec_job->slot_index].class_idx == class_idx &&
-                        !spec_job->promoted_to_demand)
+                        s.class_idx == class_idx &&
+                        !spec_job->promoted_to_demand &&
+                        s.pin_count == 1u)
                     {
                         auto stolen = spec_job;
-                        impl_->speculative_queue.erase(qit);
+                        qit = impl_->speculative_queue.erase(qit);
                         impl_->inflight.erase(ExpertKey{stolen->layer_idx, stolen->expert_id});
-                        auto &s = impl_->slots[stolen->slot_index];
-                        if (s.pin_count > 0)
-                        {
-                            --s.pin_count;
-                            if (s.pin_count == 0 && impl_->counters.pinned_slots > 0)
-                                --impl_->counters.pinned_slots;
-                        }
+                        --s.pin_count;
+                        if (impl_->counters.pinned_slots > 0)
+                            --impl_->counters.pinned_slots;
                         stolen->done = true;
                         stolen->published = true;
-                        if (s.pin_count == 0)
-                        {
-                            victim = stolen->slot_index;
-                            reclaimed_spec = true;
-                            break;
-                        }
+                        victim = stolen->slot_index;
+                        reclaimed_spec = true;
+                        break;
                     }
+                    ++qit;
                 }
                 if (reclaimed_spec)
                     break;
@@ -3963,6 +4214,8 @@ CpuRoutedExpertStorageCache::SplitExpertAcquisition CpuRoutedExpertStorageCache:
                     impl_->notifyAllRepackWorkers();
                 impl_->completion_cv.wait(lock);
             }
+            if (resolved_existing)
+                continue;
 
             auto &slot = impl_->slots[*victim];
             if (slot.pin_count == 0)
@@ -4147,103 +4400,105 @@ CpuRoutedExpertStorageCache::PinnedExpertBatch CpuRoutedExpertStorageCache::acqu
         {
             const int eid = unique_experts[pos];
             const ExpertKey key{layer_idx, eid};
-
-            // Check again in case a background prefetch finished while waiting for a victim slot.
             const std::size_t fidx = impl_->flatIndex(layer_idx, eid);
-            if (impl_->expert_to_slot[fidx] >= 0)
-            {
-                const std::uint32_t sidx = static_cast<std::uint32_t>(impl_->expert_to_slot[fidx]);
-                auto &slot = impl_->slots[sidx];
-                if (slot.pin_count == 0)
-                    ++impl_->counters.pinned_slots;
-                ++slot.pin_count;
-                if (slot.loaded_by_speculative && !slot.ever_demanded)
-                {
-                    ++impl_->counters.prefetch_speculative_hits;
-                    slot.ever_demanded = true;
-                }
-                else if (!slot.ever_demanded)
-                {
-                    ++impl_->counters.prefetch_exact_hits;
-                    slot.ever_demanded = true;
-                }
-                impl_->touchResidentSlot(slot, allow_protected_promotion);
-                pinned_slots[pos] = sidx;
-                recordHit();
-                continue;
-            }
-
-            // Already in-flight? Join it without issuing a duplicate disk read!
-            if (auto inf_it = impl_->inflight.find(key); inf_it != impl_->inflight.end())
-            {
-                auto job = inf_it->second;
-                job->promoted_to_demand = true;
-                ++impl_->counters.prefetch_inflight_joins;
-                if (job->is_speculative)
-                    ++impl_->counters.prefetch_speculative_hits;
-                else if (job->is_exact_prefetch)
-                    ++impl_->counters.prefetch_exact_hits;
-                auto &slot = impl_->slots[job->slot_index];
-                if (slot.pin_count == 0)
-                    ++impl_->counters.pinned_slots;
-                ++slot.pin_count; // Caller's compute pin (held past job completion).
-                pinned_slots[pos] = job->slot_index;
-                pending_jobs.push_back(job);
-                pending_positions.push_back(pos);
-                recordMiss();
-                impl_->promoteRepackTasksForJobLocked(job);
-                // If still sitting in speculative_queue, move to exact_queue front so workers prioritize it!
-                if (!job->started && job->is_speculative)
-                {
-                    auto qit = std::find(impl_->speculative_queue.begin(), impl_->speculative_queue.end(), job);
-                    if (qit != impl_->speculative_queue.end())
-                    {
-                        impl_->speculative_queue.erase(qit);
-                        impl_->exact_queue.push_front(job);
-                        woke_workers = true;
-                    }
-                }
-                continue;
-            }
 
             // Acquire an unpinned victim slot (guaranteed to become available once any inflight prefetch finishes).
             std::optional<std::uint32_t> victim;
+            bool resolved_existing = false;
             for (;;)
             {
                 if (impl_->poisoned)
                     throw std::runtime_error("MoE storage cache poisoned while waiting for slot: " + impl_->poison_error);
+
+                // Check again on entry and after any completion_cv.wait() in case a background prefetch or
+                // concurrent caller already materialized or started loading this expert.
+                if (impl_->expert_to_slot[fidx] >= 0)
+                {
+                    const std::uint32_t sidx = static_cast<std::uint32_t>(impl_->expert_to_slot[fidx]);
+                    auto &slot = impl_->slots[sidx];
+                    if (slot.pin_count == 0)
+                        ++impl_->counters.pinned_slots;
+                    ++slot.pin_count;
+                    if (slot.loaded_by_speculative && !slot.ever_demanded)
+                    {
+                        ++impl_->counters.prefetch_speculative_hits;
+                        slot.ever_demanded = true;
+                    }
+                    else if (!slot.ever_demanded)
+                    {
+                        ++impl_->counters.prefetch_exact_hits;
+                        slot.ever_demanded = true;
+                    }
+                    impl_->touchResidentSlot(slot, allow_protected_promotion);
+                    pinned_slots[pos] = sidx;
+                    recordHit();
+                    resolved_existing = true;
+                    break;
+                }
+
+                // Already in-flight? Join it without issuing a duplicate disk read!
+                if (auto inf_it = impl_->inflight.find(key); inf_it != impl_->inflight.end())
+                {
+                    auto job = inf_it->second;
+                    job->promoted_to_demand = true;
+                    ++impl_->counters.prefetch_inflight_joins;
+                    if (job->is_speculative)
+                        ++impl_->counters.prefetch_speculative_hits;
+                    else if (job->is_exact_prefetch)
+                        ++impl_->counters.prefetch_exact_hits;
+                    auto &slot = impl_->slots[job->slot_index];
+                    if (slot.pin_count == 0)
+                        ++impl_->counters.pinned_slots;
+                    ++slot.pin_count; // Caller's compute pin (held past job completion).
+                    pinned_slots[pos] = job->slot_index;
+                    pending_jobs.push_back(job);
+                    pending_positions.push_back(pos);
+                    recordMiss();
+                    impl_->promoteRepackTasksForJobLocked(job);
+                    // If still sitting in speculative_queue, move to exact_queue front so workers prioritize it!
+                    if (!job->started && job->is_speculative)
+                    {
+                        auto qit = std::find(impl_->speculative_queue.begin(), impl_->speculative_queue.end(), job);
+                        if (qit != impl_->speculative_queue.end())
+                        {
+                            impl_->speculative_queue.erase(qit);
+                            impl_->exact_queue.push_front(job);
+                            woke_workers = true;
+                        }
+                    }
+                    resolved_existing = true;
+                    break;
+                }
+
                 victim = impl_->tryAcquireVictimSlotLocked(
                     class_idx, layer_idx, eid, /*for_speculative=*/false, &batch_keys, use_hopt_tiers);
                 if (victim.has_value())
                     break;
+
                 // Preempt any unstarted speculative job in this size class to reclaim its slot immediately.
                 bool reclaimed_spec = false;
-                for (auto qit = impl_->speculative_queue.begin(); qit != impl_->speculative_queue.end(); ++qit)
+                for (auto qit = impl_->speculative_queue.begin(); qit != impl_->speculative_queue.end();)
                 {
                     auto &spec_job = *qit;
+                    auto &s = impl_->slots[spec_job->slot_index];
                     if (!spec_job->started &&
-                        impl_->slots[spec_job->slot_index].class_idx == class_idx &&
-                        !spec_job->promoted_to_demand)
+                        s.class_idx == class_idx &&
+                        !spec_job->promoted_to_demand &&
+                        s.pin_count == 1u)
                     {
                         auto stolen = spec_job;
-                        impl_->speculative_queue.erase(qit);
+                        qit = impl_->speculative_queue.erase(qit);
                         impl_->inflight.erase(ExpertKey{stolen->layer_idx, stolen->expert_id});
-                        auto &s = impl_->slots[stolen->slot_index];
-                        if (s.pin_count > 0)
-                        {
-                            --s.pin_count;
-                            if (s.pin_count == 0 && impl_->counters.pinned_slots > 0)
-                                --impl_->counters.pinned_slots;
-                        }
+                        --s.pin_count;
+                        if (impl_->counters.pinned_slots > 0)
+                            --impl_->counters.pinned_slots;
                         stolen->done = true;
                         stolen->published = true;
-                        if (s.pin_count == 0)
-                        {
-                            victim = stolen->slot_index;
-                            reclaimed_spec = true;
-                            break;
-                        }
+                        victim = stolen->slot_index;
+                        reclaimed_spec = true;
+                        break;
                     }
+                    ++qit;
                 }
                 if (reclaimed_spec)
                     break;
@@ -4257,6 +4512,8 @@ CpuRoutedExpertStorageCache::PinnedExpertBatch CpuRoutedExpertStorageCache::acqu
                 // Wait for an in-flight background prefetch to complete and release its load pin.
                 impl_->completion_cv.wait(lock);
             }
+            if (resolved_existing)
+                continue;
 
             auto &slot = impl_->slots[*victim];
             // Two pins: +1 for the async job load (released when completion finalizes)
@@ -4670,6 +4927,18 @@ void CpuRoutedExpertStorageCache::publishDraftHorizon(
     }
 }
 
+void CpuRoutedExpertStorageCache::clearDraftHorizon() noexcept
+{
+    if (!impl_)
+        return;
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->hopt_horizon_active = false;
+    impl_->horizon_candidates.clear();
+    ++impl_->forecast_epoch;
+    if (impl_->forecast_epoch == 0u)
+        impl_->forecast_epoch = 1u;
+}
+
 void CpuRoutedExpertStorageCache::setActiveStepTokens(
     std::span<const std::int32_t> token_ids,
     CpuRoutedExpertAccessPhase phase)
@@ -5040,7 +5309,15 @@ void CpuRoutedExpertStorageCache::resetForReplay(bool clear_cached_slots)
                 if (slot.pin_count == 0 && impl_->counters.pinned_slots > 0)
                     --impl_->counters.pinned_slots;
             }
-            pool.free_slots.push_back(slot.slot_index);
+            if (slot.pin_count == 0)
+            {
+                pool.free_slots.push_back(slot.slot_index);
+            }
+            else
+            {
+                job->failed = true;
+                job->error_msg = "MoE storage cache job cancelled by resetForReplay";
+            }
             job->done = true;
             job->published = true;
             impl_->inflight.erase(ExpertKey{job->layer_idx, job->expert_id});
@@ -5048,6 +5325,7 @@ void CpuRoutedExpertStorageCache::resetForReplay(bool clear_cached_slots)
     };
     cancelQueue(impl_->speculative_queue);
     cancelQueue(impl_->exact_queue);
+    impl_->completion_cv.notify_all();
     if (impl_->io_ring.active())
         impl_->notifyAllRepackWorkers();
     impl_->completion_cv.wait(lock, [&]() { return impl_->inflight.empty(); });

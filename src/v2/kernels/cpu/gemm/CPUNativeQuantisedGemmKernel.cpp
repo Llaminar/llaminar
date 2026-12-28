@@ -372,6 +372,7 @@ namespace llaminar2::cpu::native_quantised
         int n,int k,DeviceWorkspaceManager*workspace)
 {
         cpu::native_quantised::validateCPUQ8ResidualSource(packed_,rows.physicalRows(),n,k);
+        requireAdmittedNativeQuantisedWeights(packed_);
         if(!input||!output||input->native_type()!=TensorType::FP32||output->native_type()!=TensorType::FP32||
             !input->isHostValid()||!output->isHostValid())
             throw std::invalid_argument("Two-term CPU Q8 requires prepared host-owned FP32 tensors");
@@ -405,6 +406,7 @@ namespace llaminar2::cpu::native_quantised
         const auto*input=&hc.raw;auto*activated=&hc.activated;
         validateHCResidualDownRows(rows,rows.physicalRows());
         cpu::native_quantised::validateCPUQ8ResidualSource(packed_,rows.physicalRows(),n,k);
+        requireAdmittedNativeQuantisedWeights(packed_);
         if(!input||!output||input->native_type()!=TensorType::FP32||output->native_type()!=TensorType::FP32||
             !input->isHostValid()||!output->isHostValid())
             throw std::invalid_argument("Two-term CPU Q8 requires prepared host-owned FP32 tensors");
@@ -509,6 +511,8 @@ namespace llaminar2::cpu::native_quantised
                       << " packed N=" << packed_.N << " K=" << packed_.K);
             return false;
         }
+
+        requireAdmittedNativeQuantisedWeights(packed_);
 
         const auto projection_work=projectionWorkFor(m);
         const auto *work=projection_work?&*projection_work:nullptr;
@@ -793,7 +797,10 @@ namespace llaminar2::cpu::native_quantised
 
     void CPUNativeQuantisedGemmKernel::releaseWeights()
 {
-        retained_lm_head_shadow_slab_.reset();
+        {
+            std::lock_guard<std::mutex> lock(retained_lm_head_shadow_slab_mutex_);
+            retained_lm_head_shadow_slab_.reset();
+        }
         {
             CPUNativeQuantisedPackedWeights empty;
             packed_ = std::move(empty);
@@ -853,6 +860,8 @@ namespace llaminar2::cpu::native_quantised
                       << ", required input=" << input_size << " output=" << output_size);
             return false;
         }
+
+        requireAdmittedNativeQuantisedWeights(packed_);
 
         const float *gate_fp32 = gate->data();
         const float *up_fp32 = up->data();
@@ -1200,6 +1209,7 @@ namespace llaminar2::cpu::native_quantised
                 return false;
             }
 
+            requireAdmittedNativeQuantisedWeights(vnni->packed_);
             vnni_kernels[i] = vnni;
             outputs[i] = projection.output->mutable_data();
             biases[i] = projection.bias ? projection.bias->data() : nullptr;
@@ -1434,6 +1444,7 @@ namespace llaminar2::cpu::native_quantised
                 return false;
             }
 
+            requireAdmittedNativeQuantisedWeights(vnni->packed_);
             vnni_kernels[i] = vnni;
         }
         for (size_t i = 0; i < projections.size(); ++i)
@@ -6072,6 +6083,7 @@ namespace llaminar2::cpu::native_quantised
             const bool use_nt = codebook_panels_amx::shouldUseNTStoreAMX(
                 live_rows, static_cast<size_t>(n), output_fp32);
             const CPUNativeQuantisedPackedWeights *const packed_ptr = &packed_;
+            const bool already_in_parallel = omp_in_parallel() != 0;
             const int lm_tiles = (live_rows + 15) >> 4;
             const size_t lm_nblk = static_cast<size_t>(lm_tiles) * static_cast<size_t>(K_blocks);
             thread_local PersistentAlignedScratch<int8_t> lm_amx_a;
@@ -6089,24 +6101,34 @@ namespace llaminar2::cpu::native_quantised
             const codebook_panels_amx::PrepackedAMXInputView lm_prepacked{
                 a_ptr, sa_ptr, sf_ptr, ssa_ptr, s0_ptr, s1_ptr, live_rows, K_blocks, 0
             };
+            auto pack_tile = [&](int t)
+            {
+                const int r0 = t * 16;
+                const int tr = std::min(16, live_rows - r0);
+                const size_t src_off = static_cast<size_t>(r0) * static_cast<size_t>(K_blocks);
+                const size_t dst_blk = static_cast<size_t>(t) * static_cast<size_t>(K_blocks);
+                codebook_panels_amx::packAMXContiguousTile(
+                    q8_all + src_off, nullptr, nullptr, tr, K_blocks, static_cast<size_t>(K_blocks),
+                    a_ptr + dst_blk * 512u, sa_ptr + dst_blk * 16u,
+                    sf_ptr + dst_blk * 16u, ssa_ptr + dst_blk * 16u,
+                    s0_ptr ? (s0_ptr + dst_blk * 16u) : nullptr,
+                    s1_ptr ? (s1_ptr + dst_blk * 16u) : nullptr);
+            };
             auto work = [&]()
             {
                 codebook_panels_amx::AMXWorkerRegionGuard amx_worker_guard;
                 if (a_ptr)
                 {
-#pragma omp for schedule(static)
-                    for (int t = 0; t < lm_tiles; ++t)
+                    if (already_in_parallel)
                     {
-                        const int r0 = t * 16;
-                        const int tr = std::min(16, live_rows - r0);
-                        const size_t src_off = static_cast<size_t>(r0) * static_cast<size_t>(K_blocks);
-                        const size_t dst_blk = static_cast<size_t>(t) * static_cast<size_t>(K_blocks);
-                        codebook_panels_amx::packAMXContiguousTile(
-                            q8_all + src_off, nullptr, nullptr, tr, K_blocks, static_cast<size_t>(K_blocks),
-                            a_ptr + dst_blk * 512u, sa_ptr + dst_blk * 16u,
-                            sf_ptr + dst_blk * 16u, ssa_ptr + dst_blk * 16u,
-                            s0_ptr ? (s0_ptr + dst_blk * 16u) : nullptr,
-                            s1_ptr ? (s1_ptr + dst_blk * 16u) : nullptr);
+                        for (int t = 0; t < lm_tiles; ++t)
+                            pack_tile(t);
+                    }
+                    else
+                    {
+#pragma omp for schedule(static)
+                        for (int t = 0; t < lm_tiles; ++t)
+                            pack_tile(t);
                     }
                 }
 #pragma omp for schedule(static)
@@ -6138,6 +6160,7 @@ namespace llaminar2::cpu::native_quantised
                 live_rows, static_cast<size_t>(n), output_fp32);
             const int row_bands = choosePrefillFullChunkRowBands(
                 live_rows, n_chunks, workers, /*any_panel=*/true, /*any_amx=*/false, K_blocks);
+            const bool already_in_parallel = omp_in_parallel() != 0;
             const size_t total_blks = static_cast<size_t>(live_rows) * static_cast<size_t>(K_blocks);
             thread_local PersistentAlignedScratch<float> lm_avx512_dr;
             thread_local PersistentAlignedScratch<int16_t> lm_avx512_low;
@@ -6151,36 +6174,46 @@ namespace llaminar2::cpu::native_quantised
             const int total_tasks = n_chunks * row_bands;
             const int base_band = live_rows / row_bands;
             const int rem_band = live_rows % row_bands;
+            auto fill_aux_row = [&](int row)
+            {
+                const size_t off = static_cast<size_t>(row) * static_cast<size_t>(K_blocks);
+                const Q8_1Block *const src_row = q8_all + off;
+                float *const dr_row = dr_ptr ? (dr_ptr + off) : nullptr;
+                int16_t *const low_row = low_ptr ? (low_ptr + off) : nullptr;
+                int16_t *const q5_row = q5_ptr ? (q5_ptr + off) : nullptr;
+                std::array<int16_t, 4> *const qsums_row = qsums_ptr ? (qsums_ptr + off) : nullptr;
+                for (int kb = 0; kb < K_blocks; ++kb)
+                {
+                    if (dr_row)
+                        dr_row[kb] = nativeQuantisedFP16ScaleToFP32(src_row[kb].d);
+                    if (low_row)
+                        low_row[kb] = static_cast<int16_t>(q6k_detail::activationLowHalfSum(src_row[kb]));
+                    if (q5_row)
+                        q5_row[kb] = static_cast<int16_t>(q5::sumQ8(src_row[kb].qs));
+                    if (qsums_row)
+                    {
+                        const auto qs = activationQuarterSums(src_row[kb].qs);
+                        qsums_row[kb] = {
+                            static_cast<int16_t>(qs[0]), static_cast<int16_t>(qs[1]),
+                            static_cast<int16_t>(qs[2]), static_cast<int16_t>(qs[3])
+                        };
+                    }
+                }
+            };
             auto work = [&]()
             {
                 if (dr_ptr || low_ptr || q5_ptr || qsums_ptr)
                 {
-#pragma omp for schedule(static)
-                    for (int row = 0; row < live_rows; ++row)
+                    if (already_in_parallel)
                     {
-                        const size_t off = static_cast<size_t>(row) * static_cast<size_t>(K_blocks);
-                        const Q8_1Block *const src_row = q8_all + off;
-                        float *const dr_row = dr_ptr ? (dr_ptr + off) : nullptr;
-                        int16_t *const low_row = low_ptr ? (low_ptr + off) : nullptr;
-                        int16_t *const q5_row = q5_ptr ? (q5_ptr + off) : nullptr;
-                        std::array<int16_t, 4> *const qsums_row = qsums_ptr ? (qsums_ptr + off) : nullptr;
-                        for (int kb = 0; kb < K_blocks; ++kb)
-                        {
-                            if (dr_row)
-                                dr_row[kb] = nativeQuantisedFP16ScaleToFP32(src_row[kb].d);
-                            if (low_row)
-                                low_row[kb] = static_cast<int16_t>(q6k_detail::activationLowHalfSum(src_row[kb]));
-                            if (q5_row)
-                                q5_row[kb] = static_cast<int16_t>(q5::sumQ8(src_row[kb].qs));
-                            if (qsums_row)
-                            {
-                                const auto qs = activationQuarterSums(src_row[kb].qs);
-                                qsums_row[kb] = {
-                                    static_cast<int16_t>(qs[0]), static_cast<int16_t>(qs[1]),
-                                    static_cast<int16_t>(qs[2]), static_cast<int16_t>(qs[3])
-                                };
-                            }
-                        }
+                        for (int row = 0; row < live_rows; ++row)
+                            fill_aux_row(row);
+                    }
+                    else
+                    {
+#pragma omp for schedule(static)
+                        for (int row = 0; row < live_rows; ++row)
+                            fill_aux_row(row);
                     }
                 }
 #pragma omp for schedule(dynamic, 1)
