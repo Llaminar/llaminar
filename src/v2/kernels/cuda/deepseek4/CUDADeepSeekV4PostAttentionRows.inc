@@ -32,6 +32,10 @@ extern "C" const void *llaminarPostAttentionDraftRowsFlowEntry() noexcept
 {
     return reinterpret_cast<const void *>(&postAttentionDraftRowsFlowKernel);
 }
+extern "C" const void *llaminarPostAttentionHostedRowsFlowEntry() noexcept
+{
+    return reinterpret_cast<const void *>(&postAttentionHostedRowsFlowKernel);
+}
 } // namespace llaminar2::deepseek4::cuda
 #else
 #include <vector>
@@ -40,6 +44,7 @@ namespace llaminar2::deepseek4::cuda
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
 extern "C" const void *llaminarPostAttentionRowsFlowEntry() noexcept;
 extern "C" const void *llaminarPostAttentionDraftRowsFlowEntry() noexcept;
+extern "C" const void *llaminarPostAttentionHostedRowsFlowEntry() noexcept;
 #endif
 static_assert(std::is_trivially_copyable_v<PackedDecodePostRowTable>);
 

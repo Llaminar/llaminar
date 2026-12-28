@@ -150,8 +150,9 @@ namespace
          * @param table One argument image per row. @param banks One bank per row; the counters and the launch number of the first serve all.
          * @param rows Rows of this launch, 1 to Rows::kMaxRows.
          */
-        template <class Experts>
-        __device__ __forceinline__ void execute(const PackedDecodePostArguments *table, Bank *banks, unsigned rows, Scratch &rs)
+        template <class Experts, bool Hosted = false>
+        __device__ __forceinline__ void execute(const PackedDecodePostArguments *table, Bank *banks, unsigned rows, Scratch &rs,
+            pa::HostedTicketScratch<decode_flow::kThreads> *hostedScratch = nullptr)
         {
             Slab &s = rs.slab;
             const unsigned t = threadIdx.x, b = decode_flow::logicalBlock(blockIdx.x, Rows::kGrid);
@@ -246,6 +247,15 @@ const auto request = [&](unsigned row) {
                     projectHeld<4096>(s.panel, own, s.early.gateUp, (col & 64u ? wave.up : wave.gate) + (col / 128u) * 64u + col % 64u);
                 }
                 flow::Phase{banks[0].signals, parked(s, 1)}.arrive(SharedGates);
+            }
+            if constexpr (Hosted)
+            {
+                // All blocks have completed residual/router/rank/pack and shared Gate/Up.
+                // Publish the mapped ticket now so CPU hosted experts run in parallel with
+                // local GPU routed Gate/Up, shared Down, and routed Down.
+                auto grid = cooperative_groups::this_grid();
+                grid.sync();
+                pa::publishHostedTicket(table[0].ticket.outbound, *hostedScratch, grid);
             }
             // ---- routed Gate/Up: job j is half (j & 1) of tile (j >> 1) % kTiles of row j / kJobsPerRow. The first job of a worker is its number, the
             // others are dealt out in ascending order: stripes have more to do besides than routers. Who computes a tile does not change it, and an Up
@@ -475,6 +485,13 @@ const auto request = [&](unsigned row) {
                     phase.close();
                 }
             }
+            if constexpr (Hosted)
+            {
+                // Join and retire the CPU hosted return after all local work completes.
+                auto grid = cooperative_groups::this_grid();
+                pa::materializeHostedTicket(table[0].ticket.inbound, *hostedScratch, grid);
+                pa::retireHostedTicket(table[0].ticket.inbound, grid);
+            }
         }
     }
 
@@ -484,14 +501,26 @@ const auto request = [&](unsigned row) {
     {
         visitGrid<GridRegion::Post>(table.row[0].visit, rows);
         __shared__ post_attention_rows::Scratch scratch;
-        post_attention_rows::execute<post_attention_flow::PlacedExperts>(table.row, banks, rows, scratch);
+        post_attention_rows::execute<post_attention_flow::PlacedExperts, false>(table.row, banks, rows, scratch);
     }
     /** @brief The same for the rows of a DSpark draft block, whose whole experts lie in a static table. */
     __global__ __launch_bounds__(decode_flow::kThreads, decode_flow::kResidents) void postAttentionDraftRowsFlowKernel(const __grid_constant__ PackedDecodePostRowTable table,
         decode_flow::PostAttentionBank *banks, unsigned rows)
     {
         __shared__ post_attention_rows::Scratch scratch;
-        post_attention_rows::execute<post_attention_flow::StaticExpertTable>(table.row, banks, rows, scratch);
+        post_attention_rows::execute<post_attention_flow::StaticExpertTable, false>(table.row, banks, rows, scratch);
+    }
+    /** @brief The same for hosted GPU+CPU expert tiers (stateless mapped ticket transport, no host sync). */
+    __global__ __launch_bounds__(decode_flow::kThreads, decode_flow::kResidents) void postAttentionHostedRowsFlowKernel(const __grid_constant__ PackedDecodePostRowTable table,
+        decode_flow::PostAttentionBank *banks, unsigned rows)
+    {
+        static_assert(sizeof(pa::HostedTicketScratch<decode_flow::kThreads>) <= sizeof(post_attention_flow::Slab::ring),
+            "HostedTicketScratch must fit inside the overlaid ring bank");
+        visitGrid<GridRegion::Post>(table.row[0].visit, rows);
+        __shared__ post_attention_rows::Scratch scratch;
+        // Overlay hosted ticket scratch onto the ring bank (disjoint lifetimes across grid.sync()).
+        auto *hostedScratch = reinterpret_cast<pa::HostedTicketScratch<decode_flow::kThreads> *>(&scratch.slab.ring);
+        post_attention_rows::execute<post_attention_flow::PlacedExperts, true>(table.row, banks, rows, scratch, hostedScratch);
     }
 }
 }
