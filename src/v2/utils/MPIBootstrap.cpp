@@ -72,6 +72,7 @@ namespace llaminar2
                 "LLAMINAR_PROFILING",
                 "LLAMINAR_QFN_CUDA_MAPPED_RETAINED_M1_HC_FFN_CANDIDATE",
                 "LLAMINAR_QFN_RETAINED_M1_HC_FFN_CANDIDATE",
+                "LLAMINAR_CPU_AMX",
             };
             for (const char *name : names)
             {

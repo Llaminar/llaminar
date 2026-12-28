@@ -975,8 +975,8 @@ esac
         self.assertEqual(jobs["compile-shards"]["needs"], "toolchain")
         self.assertEqual(jobs["compile-shards"]["strategy"]["matrix"]["cpu_isa"], ["AVX2"])
         self.assertEqual([s["id"] for s in jobs["compile-shards"]["strategy"]["matrix"]["shard"]], [
-            "cuda-0", "cuda-1", "cuda-2", "cuda-3",
-            "rocm-0", "rocm-1", "rocm-2",
+            "cuda-0", "cuda-1", "cuda-2", "cuda-3", "cuda-4", "cuda-5", "cuda-6",
+            "rocm-0", "rocm-1", "rocm-2", "rocm-3", "rocm-4",
             "cpp-0", "cpp-1", "cpp-2", "cpp-3", "cpp-4", "cpp-5", "cpp-6", "cpp-7",
         ])
         shard_run = next(s["run"] for s in jobs["compile-shards"]["steps"]
@@ -992,7 +992,7 @@ esac
         self.assertIn("--stage-test-runner", stage_run)
         merge_run = next(s["run"] for s in jobs["build-test-runner"]["steps"]
                          if "merge_ccache_shards.py" in s.get("run", ""))
-        self.assertIn('--expected "cuda:4,rocm:3,cpp:8"', merge_run)
+        self.assertIn('--expected "cuda:7,rocm:5,cpp:8"', merge_run)
 
         # AVX2 host shards run in parallel on GitHub cloud; GPU preflight pulls staged image on develop runner.
         self.assertEqual(jobs["avx2-host-shards"]["runs-on"], "ubuntu-24.04")
@@ -1201,6 +1201,55 @@ esac
                 gate._run_pr_scope(neon, directory, pr_runner.PRTestScope.HOST)
             with self.assertRaisesRegex(ValueError, "only the Unit \\+ host scope"):
                 gate._run_pr_scope(neon, directory, pr_runner.PRTestScope.GPU)
+
+    def test_stage_test_runner_builds_the_amx_pr_inventory_for_amx(self):
+        """The AMX PR stages its strict amx-pr test-runner inventory through the same driver."""
+        source = {"revision": "a" * 40, "tree": "tree", "dirty": False}
+        manifest = "sha256:" + "6" * 64
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "stage"
+            with patch.object(gate, "source_identity", return_value=source), \
+                 patch.object(gate, "build", return_value={"test-runner": {"id": "sha256:" + "7" * 64}}) as build, \
+                 patch.object(gate, "require_image") as admit, \
+                 patch.object(gate, "require_host_cpu_isa") as cpu, \
+                 patch.object(gate, "stage_runtime", return_value=manifest):
+                self.assertEqual(gate.main(["--stage-test-runner", "--cpu-isa", "AMX",
+                                            "--image", "ghcr.io/llaminar/llaminar:pr-137",
+                                            "--output", str(output)]), 0)
+            cpu.assert_not_called()
+            self.assertEqual(build.call_args.kwargs["test_inventory"], gate.TestRunnerInventory.AMX_PR)
+            self.assertEqual(admit.call_args.kwargs["test_inventory"], gate.TestRunnerInventory.AMX_PR)
+            variant = json.loads((output / "image-gate.json").read_text())["variants"]["AMX"]
+            self.assertEqual(variant["test_runner_inventory"], "amx-pr")
+            self.assertEqual(variant["staged_ref"], f"ghcr.io/llaminar/llaminar@{manifest}")
+
+    def test_amx_test_runner_runs_the_amx_scope_and_rejects_gpu_scope(self):
+        """The AMX image inventory label selects run_pr_tests --amx and its AMX report scope."""
+        amx = {"test-runner": {"id": "test-runner-amx",
+                               "labels": {"org.llaminar.test_runner_inventory": "amx-pr"}}}
+        report = {**pr_report(), "scope": pr_runner.AMX_REPORT_SCOPE}
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+
+            def run(command, log):
+                self.assertEqual(command[-1], "--amx")
+                gate.write_json(directory / "pr-tests/pr-tests.json", report)
+
+            with patch.object(gate.docker_paths, "device_args", return_value=[]), \
+                 patch.object(gate.docker_paths, "mounts", return_value=[]), \
+                 patch.object(gate, "run", side_effect=run), patch.object(gate.subprocess, "run"):
+                self.assertEqual(gate._run_pr_scope(amx, directory, pr_runner.PRTestScope.HOST), report)
+
+            def x86_scope(command, log):
+                gate.write_json(directory / "pr-tests/pr-tests.json", pr_report())
+
+            with patch.object(gate.docker_paths, "device_args", return_value=[]), \
+                 patch.object(gate.docker_paths, "mounts", return_value=[]), \
+                 patch.object(gate, "run", side_effect=x86_scope), patch.object(gate.subprocess, "run"), \
+                 self.assertRaisesRegex(ValueError, "incomplete or unsuccessful"):
+                gate._run_pr_scope(amx, directory, pr_runner.PRTestScope.HOST)
+            with self.assertRaisesRegex(ValueError, "only the Unit \\+ host scope"):
+                gate._run_pr_scope(amx, directory, pr_runner.PRTestScope.GPU)
 
     def test_aggregate_neon_shards_requires_the_arm64_report_scope(self):
         """ARM64 host shards aggregate like AVX2 host shards, under their own report scope."""

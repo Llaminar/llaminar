@@ -103,7 +103,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--enable-rocm", choices=("ON", "OFF"), default="ON")
     parser.add_argument("--rocm-gpu-targets", default="")
     parser.add_argument("--build-jobs", default="")
-    parser.add_argument("--ccache-maxsize", default="8G")
+    parser.add_argument("--ccache-maxsize", default="16G")
     parser.add_argument("--network", default="")
     parser.add_argument("--platform", default="")
     parser.add_argument("--toolchain-context", default="")

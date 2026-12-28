@@ -10,7 +10,7 @@ name: Unit and host gate
 #
 # Execution topology:
 #   1. Cloud toolchain restore (AVX2 on ubuntu-24.04)
-#   2. Cloud compile fan-out (15 shards for AVX2: cuda:4, rocm:3, cpp:8 on ubuntu-24.04)
+#   2. Cloud compile fan-out (20 shards for AVX2: cuda:7, rocm:5, cpp:8 on ubuntu-24.04)
 #      compiling both Integration (model-free) and Release (llaminar2) objects
 #   3. Cloud test-runner assembly & digest-pinned GHCR staging (AVX2 on ubuntu-24.04)
 #   4. Parallel test execution (zero compilation on any test runner!):
@@ -125,13 +125,18 @@ jobs:
       matrix:
         cpu_isa: [AVX2]
         shard:
-          - { id: cuda-0, kind: cuda, index: 0, count: 4 }
-          - { id: cuda-1, kind: cuda, index: 1, count: 4 }
-          - { id: cuda-2, kind: cuda, index: 2, count: 4 }
-          - { id: cuda-3, kind: cuda, index: 3, count: 4 }
-          - { id: rocm-0, kind: rocm, index: 0, count: 3 }
-          - { id: rocm-1, kind: rocm, index: 1, count: 3 }
-          - { id: rocm-2, kind: rocm, index: 2, count: 3 }
+          - { id: cuda-0, kind: cuda, index: 0, count: 7 }
+          - { id: cuda-1, kind: cuda, index: 1, count: 7 }
+          - { id: cuda-2, kind: cuda, index: 2, count: 7 }
+          - { id: cuda-3, kind: cuda, index: 3, count: 7 }
+          - { id: cuda-4, kind: cuda, index: 4, count: 7 }
+          - { id: cuda-5, kind: cuda, index: 5, count: 7 }
+          - { id: cuda-6, kind: cuda, index: 6, count: 7 }
+          - { id: rocm-0, kind: rocm, index: 0, count: 5 }
+          - { id: rocm-1, kind: rocm, index: 1, count: 5 }
+          - { id: rocm-2, kind: rocm, index: 2, count: 5 }
+          - { id: rocm-3, kind: rocm, index: 3, count: 5 }
+          - { id: rocm-4, kind: rocm, index: 4, count: 5 }
           - { id: cpp-0, kind: cpp, index: 0, count: 8 }
           - { id: cpp-1, kind: cpp, index: 1, count: 8 }
           - { id: cpp-2, kind: cpp, index: 2, count: 8 }
@@ -292,7 +297,7 @@ jobs:
             --ccache-dir "$CCACHE_PATH" \
             --cpu-isa "$CPU_ISA" \
             --source-tree "$SOURCE_TREE" \
-            --expected "cuda:4,rocm:3,cpp:8" \
+            --expected "cuda:7,rocm:5,cpp:8" \
             --cleanup
       - name: Seed the BuildKit compiler cache mount
         continue-on-error: true
@@ -316,7 +321,7 @@ jobs:
           CPU_ISA: ${{ matrix.cpu_isa }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           LLAMINAR_DOCKER_BUILD_CACHE_ACCESS: import-only
-          LLAMINAR_DOCKER_CCACHE_MAXSIZE: 8G
+          LLAMINAR_DOCKER_CCACHE_MAXSIZE: 16G
           LLAMINAR_OCI_LABELS: ${{ steps.meta.outputs.labels }}
         run: |
           set -euo pipefail

@@ -1,7 +1,8 @@
 # @file pr-amx.yml
-# @brief Compile and stage the AMX PR test-runner on GitHub-hosted ubuntu-24.04 VMs,
-#        then execute pre-built AMX Unit + host tests on an ephemeral on-demand 2-vCPU
-#        Azure AMX Spot VM (zero compilation on the Spot VM; guaranteed teardown).
+# @brief Compile and stage a CPU-only AMX PR test-runner (CUDA=OFF, ROCm=OFF) on
+#        GitHub-hosted ubuntu-24.04 VMs, then execute pre-built AMX Unit + host tests
+#        on an ephemeral on-demand 2-vCPU Azure AMX Spot VM (zero compilation on the
+#        Spot VM; guaranteed teardown). Shipped :amx runtime images in ci.yml keep CUDA+ROCm.
 name: PR — AMX
 
 on:
@@ -105,28 +106,25 @@ jobs:
     name: Compile PR shard (AMX / ${{ matrix.shard.id }})
     needs: toolchain
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 180
     env:
       CPU_ISA: AMX
     strategy:
       fail-fast: false
       matrix:
         shard:
-          - { id: cuda-0, kind: cuda, index: 0, count: 4 }
-          - { id: cuda-1, kind: cuda, index: 1, count: 4 }
-          - { id: cuda-2, kind: cuda, index: 2, count: 4 }
-          - { id: cuda-3, kind: cuda, index: 3, count: 4 }
-          - { id: rocm-0, kind: rocm, index: 0, count: 3 }
-          - { id: rocm-1, kind: rocm, index: 1, count: 3 }
-          - { id: rocm-2, kind: rocm, index: 2, count: 3 }
-          - { id: cpp-0, kind: cpp, index: 0, count: 8 }
-          - { id: cpp-1, kind: cpp, index: 1, count: 8 }
-          - { id: cpp-2, kind: cpp, index: 2, count: 8 }
-          - { id: cpp-3, kind: cpp, index: 3, count: 8 }
-          - { id: cpp-4, kind: cpp, index: 4, count: 8 }
-          - { id: cpp-5, kind: cpp, index: 5, count: 8 }
-          - { id: cpp-6, kind: cpp, index: 6, count: 8 }
-          - { id: cpp-7, kind: cpp, index: 7, count: 8 }
+          - { id: cpp-0, kind: cpp, index: 0, count: 12 }
+          - { id: cpp-1, kind: cpp, index: 1, count: 12 }
+          - { id: cpp-2, kind: cpp, index: 2, count: 12 }
+          - { id: cpp-3, kind: cpp, index: 3, count: 12 }
+          - { id: cpp-4, kind: cpp, index: 4, count: 12 }
+          - { id: cpp-5, kind: cpp, index: 5, count: 12 }
+          - { id: cpp-6, kind: cpp, index: 6, count: 12 }
+          - { id: cpp-7, kind: cpp, index: 7, count: 12 }
+          - { id: cpp-8, kind: cpp, index: 8, count: 12 }
+          - { id: cpp-9, kind: cpp, index: 9, count: 12 }
+          - { id: cpp-10, kind: cpp, index: 10, count: 12 }
+          - { id: cpp-11, kind: cpp, index: 11, count: 12 }
     concurrency:
       group: llaminar-pr-${{ github.event.pull_request.number || github.ref_name }}-shard-AMX-${{ matrix.shard.id }}
       cancel-in-progress: true
@@ -161,8 +159,8 @@ jobs:
           source_tree=$(git rev-parse HEAD^{tree})
           test -n "$TOOLCHAIN_KEY"
           test -n "$source_tree"
-          printf 'pr-prefix=llaminar-pr-ccache-v1-%s-\nmaster-prefix=llaminar-ccache-v1-%s-\npath=%s/llaminar-%s-ccache\nsource-tree=%s\n' \
-            "$TOOLCHAIN_KEY" "$TOOLCHAIN_KEY" "$RUNNER_TEMP" "${CPU_ISA,,}" "$source_tree" >> "$GITHUB_OUTPUT"
+          printf 'pr-prefix=llaminar-pr-cpu-ccache-v1-%s-\npath=%s/llaminar-%s-ccache\nsource-tree=%s\n' \
+            "$TOOLCHAIN_KEY" "$RUNNER_TEMP" "${CPU_ISA,,}" "$source_tree" >> "$GITHUB_OUTPUT"
       - name: Restore compiler objects
         id: ccache
         uses: actions/cache/restore@v5
@@ -171,7 +169,6 @@ jobs:
           key: ${{ steps.ccache-key.outputs.pr-prefix }}${{ steps.ccache-key.outputs.source-tree }}
           restore-keys: |
             ${{ steps.ccache-key.outputs.pr-prefix }}
-            ${{ steps.ccache-key.outputs.master-prefix }}
       - name: Seed the BuildKit compiler cache mount
         if: steps.ccache.outputs.cache-matched-key != ''
         continue-on-error: true
@@ -179,7 +176,7 @@ jobs:
         env:
           CCACHE_PATH: ${{ steps.ccache-key.outputs.path }}
         run: bash scripts/ci/transfer_buildkit_ccache.sh restore "$CCACHE_PATH"
-      - name: Compile Integration+Release object shard and export ccache delta
+      - name: Compile CPU-only Integration+Release object shard and export ccache delta
         shell: bash
         env:
           SHARD_KIND: ${{ matrix.shard.kind }}
@@ -190,8 +187,10 @@ jobs:
           set -euo pipefail
           exec python3 scripts/ci/run_compile_shard.py \
             --cpu-isa "$CPU_ISA" \
+            --enable-cuda OFF \
+            --enable-rocm OFF \
             --build-type Integration+Release \
-            --cmake-targets "v2_unit_gate v2_production_test_preflight_gate" \
+            --cmake-targets v2_amx_pr_gate \
             --kind "$SHARD_KIND" \
             --shard-index "$SHARD_INDEX" \
             --shard-count "$SHARD_COUNT" \
@@ -250,7 +249,6 @@ jobs:
           key: ${{ steps.ccache-key.outputs.pr-prefix }}${{ steps.ccache-key.outputs.source-tree }}
           restore-keys: |
             ${{ steps.ccache-key.outputs.pr-prefix }}
-            ${{ steps.ccache-key.outputs.master-prefix }}
       - name: Download compiled PR shard deltas
         uses: actions/download-artifact@v4
         with:
@@ -268,7 +266,7 @@ jobs:
             --ccache-dir "$CCACHE_PATH" \
             --cpu-isa "$CPU_ISA" \
             --source-tree "$SOURCE_TREE" \
-            --expected "cuda:4,rocm:3,cpp:8" \
+            --expected "cpp:12" \
             --cleanup
       - name: Seed the BuildKit compiler cache mount
         continue-on-error: true
@@ -283,7 +281,7 @@ jobs:
           images: ghcr.io/${{ github.repository }}
           labels: |
             org.opencontainers.image.title=Llaminar AMX test runner
-            org.opencontainers.image.description=Sealed AMX Unit and host preflight runner
+            org.opencontainers.image.description=Sealed CPU-only AMX test-runner (AMX CTest label)
             org.opencontainers.image.licenses=AGPL-3.0-only
       - name: Build and stage digest-pinned AMX test-runner image
         id: stage
@@ -291,7 +289,7 @@ jobs:
         env:
           PR_NUMBER: ${{ github.event.pull_request.number || github.run_id }}
           LLAMINAR_DOCKER_BUILD_CACHE_ACCESS: import-only
-          LLAMINAR_DOCKER_CCACHE_MAXSIZE: 8G
+          LLAMINAR_DOCKER_CCACHE_MAXSIZE: 16G
           LLAMINAR_OCI_LABELS: ${{ steps.meta.outputs.labels }}
         run: |
           set -euo pipefail
@@ -336,11 +334,11 @@ jobs:
           retention-days: 14
 
   amx-spot-tests:
-    name: Unit + host tests on ephemeral Azure AMX Spot VM
+    name: AMX tests on ephemeral Azure AMX Spot VM
     needs: build-test-runner
     if: vars.AZURE_AMX_CLIENT_ID != ''
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 120
     permissions:
       contents: read
       packages: read
@@ -350,7 +348,7 @@ jobs:
       cancel-in-progress: true
     env:
       AZURE_AMX_RESOURCE_GROUP: ${{ vars.AZURE_AMX_RESOURCE_GROUP || 'rg-llaminar-amx-ci-eastus2' }}
-      AZURE_AMX_LOCATION: ${{ vars.AZURE_AMX_LOCATION || 'eastus2' }}
+      AZURE_AMX_LOCATIONS: ${{ vars.AZURE_AMX_LOCATIONS || vars.AZURE_AMX_LOCATION || 'eastus2,eastus,centralus,westus2,westus3,southcentralus,northcentralus,canadacentral' }}
       AZURE_AMX_VM_SIZE: ${{ vars.AZURE_AMX_VM_SIZE || 'Standard_E2ds_v6' }}
       AMX_LEASE_ID: pr-${{ github.event.pull_request.number || 'wd' }}-r${{ github.run_id }}-a${{ github.run_attempt }}
     steps:
@@ -371,10 +369,12 @@ jobs:
           set -euo pipefail
           python3 scripts/ci/azure_amx_spot_runner.py run \
             --resource-group "$AZURE_AMX_RESOURCE_GROUP" \
-            --location "$AZURE_AMX_LOCATION" \
+            --locations "$AZURE_AMX_LOCATIONS" \
             --vm-size "$AZURE_AMX_VM_SIZE" \
             --lease-id "$AMX_LEASE_ID" \
             --staged-image "$STAGED_REF" \
+            --self-destruct-minutes 120 \
+            --reap-age-minutes 120 \
             --output "$RUNNER_TEMP/llaminar-pr-amx-spot"
       - name: Guarantee Azure AMX Spot VM teardown
         if: always()

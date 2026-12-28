@@ -3128,6 +3128,7 @@ namespace llaminar2
                 moe_rebalance.release_raw_weights = (std::atoi(moe_reb_release) != 0);
             reloadMoEExpertOverlayEnv();
             gemm.reload();
+            cpu_vnni.reload();
             profile.reload();
             rmsnorm.reload();
             attention.reload();

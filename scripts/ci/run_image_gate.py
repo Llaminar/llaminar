@@ -30,7 +30,7 @@ import uuid
 
 import docker_paths
 import platform
-from run_pr_tests import ARM64_REPORT_SCOPE, PRTestScope
+from run_pr_tests import AMX_REPORT_SCOPE, ARM64_REPORT_SCOPE, PRTestScope
 from production_artifacts import CPUISA, digest, image_identity, write_json, validate_preflight_qualification
 from run_production_cross_host_e2e import CPU_ISA_FEATURES
 from run_production_pipeline import (
@@ -57,15 +57,24 @@ class PRGPUCoverage(str, Enum):
 
 
 def pr_test_inventory(isa: str) -> TestRunnerInventory:
-    """The PR test-runner inventory of one ISA: x86 runs model-free, ARM64 its arm64-pr scope."""
+    """The PR test-runner inventory of one ISA: AMX runs amx-pr, ARM64 arm64-pr, others model-free."""
     if isa not in IMAGE_ISAS:
         raise ValueError(f"unknown image CPU ISA {isa!r}")
-    return TestRunnerInventory.ARM64_PR if isa == ARM64_PR_ISA else TestRunnerInventory.MODEL_FREE
+    if isa == ARM64_PR_ISA:
+        return TestRunnerInventory.ARM64_PR
+    if isa == AMX_ISA:
+        return TestRunnerInventory.AMX_PR
+    return TestRunnerInventory.MODEL_FREE
 
 
 def pr_host_report_scope(isa: str) -> str:
     """The scope a host shard's pr-tests.json declares for one ISA."""
-    return ARM64_REPORT_SCOPE if pr_test_inventory(isa) is TestRunnerInventory.ARM64_PR else PRTestScope.HOST.value
+    inv = pr_test_inventory(isa)
+    if inv is TestRunnerInventory.ARM64_PR:
+        return ARM64_REPORT_SCOPE
+    if inv is TestRunnerInventory.AMX_PR:
+        return AMX_REPORT_SCOPE
+    return PRTestScope.HOST.value
 
 
 def require_host_cpu_isa(isa: str) -> None:
@@ -213,13 +222,19 @@ def _run_pr_scope(
                "--build-dir", "build_v2_integration",
                "--installed-build-receipt", "/src/installed-tests.json",
                "--output", f"/ci-results/{prefix}"]
-    # The authenticated image label selects the inventory; ARM64 admits Unit + host only.
-    arm64 = ((images[ImageRole.TEST_RUNNER.value].get("labels") or {}).get(
-        "org.llaminar.test_runner_inventory") == TestRunnerInventory.ARM64_PR.value)
+    # The authenticated image label selects the inventory; ARM64/AMX admit scoped Unit + host only.
+    inventory_label = (images[ImageRole.TEST_RUNNER.value].get("labels") or {}).get(
+        "org.llaminar.test_runner_inventory")
+    arm64 = inventory_label == TestRunnerInventory.ARM64_PR.value
+    amx_pr = inventory_label == TestRunnerInventory.AMX_PR.value
     if arm64:
         if scope is not PRTestScope.HOST:
             raise ValueError("the ARM64 PR test-runner admits only the Unit + host scope")
         command.append("--arm64")
+    elif amx_pr:
+        if scope is not PRTestScope.HOST:
+            raise ValueError("the AMX PR test-runner admits only the Unit + host scope")
+        command.append("--amx")
     if scope is PRTestScope.GPU:
         command += ["--scope", scope.value]
     elif shard_count > 1:
@@ -258,7 +273,10 @@ def _run_pr_scope(
     report_path = directory / prefix / "pr-tests.json"
     report = json.loads(report_path.read_text())
     lanes_expected = expected_lanes if expected_lanes is not None else scope.lanes
-    if (report.get("scope") != (ARM64_REPORT_SCOPE if arm64 else scope.value) or report.get("complete") is not True
+    expected_scope = (ARM64_REPORT_SCOPE if arm64
+                      else AMX_REPORT_SCOPE if amx_pr
+                      else scope.value)
+    if (report.get("scope") != expected_scope or report.get("complete") is not True
             or report.get("return_code") != 0
             or set(report.get("lanes", {})) != set(lanes_expected)):
         raise ValueError(f"PR {scope.value} receipt is incomplete or unsuccessful")

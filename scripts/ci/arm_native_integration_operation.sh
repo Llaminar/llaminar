@@ -10,6 +10,9 @@
             export CCACHE_MAXSIZE=5G; \
             arm64_cmake_args="-DUSE_ONNX_HEURISTIC=OFF"; \
         fi; \
+        if [ -n "${LLAMINAR_CCACHE_MAXSIZE:-}" ]; then \
+            export CCACHE_MAXSIZE="${LLAMINAR_CCACHE_MAXSIZE}"; \
+        fi; \
         rocm_gpu_targets="$(bash scripts/docker/rocm-image-targets.sh "${ROCM_RUNTIME_GPU_TARGETS}")" || exit 1; \
         RCCL_CMAKE_ARGS=""; \
         if [ "${LLAMINAR_ENABLE_ROCM}" = "ON" ]; then \
@@ -32,6 +35,7 @@
             model-free) integration_targets="v2_unit_gate v2_production_test_preflight_gate" ;; \
             unit-only) integration_targets="v2_unit_gate" ;; \
             arm64-pr) integration_targets="v2_arm64_pr_gate" ;; \
+            amx-pr) integration_targets="v2_amx_pr_gate" ;; \
             *) echo "Unsupported test-runner inventory: ${LLAMINAR_TEST_RUNNER_INVENTORY}" >&2; exit 1 ;; \
         esac \
      && echo "==> [integration] cmake build (parallel; matrices=${LLAMINAR_BUILD_MODEL_PARITY_MATRICES})" \

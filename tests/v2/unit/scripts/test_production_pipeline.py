@@ -4397,6 +4397,69 @@ class CertificateTests(unittest.TestCase):
             test_inventory=pipeline.TestRunnerInventory.ARM64_PR).endswith("-neon-arm64-pr-test-runner"))
         self.assertNotIn("NEON", pipeline.SHIPPING_ISAS)
 
+    def test_amx_pr_test_runner_disables_cuda_and_rocm_while_runtime_keeps_both(self):
+        """AMX PR test-runner builds CPU-only while the shipped :amx runtime keeps CUDA+ROCm."""
+        amx_pr_labels = {
+            "org.opencontainers.image.revision": "revision",
+            "org.llaminar.source_tree": "tree",
+            "org.llaminar.build_type": "Release",
+            "org.llaminar.cpu_isa": "AMX",
+            "org.llaminar.cuda": "OFF",
+            "org.llaminar.rocm": "OFF",
+            "org.llaminar.image_role": "test-runner",
+            "org.llaminar.integration_skipped": "0",
+            "org.llaminar.test_runner_inventory": "amx-pr",
+        }
+        pipeline.require_image(
+            {"labels": amx_pr_labels}, self.source, "AMX", pipeline.ImageRole.TEST_RUNNER,
+            test_inventory=pipeline.TestRunnerInventory.AMX_PR,
+        )
+        for bad_key in ("org.llaminar.cuda", "org.llaminar.rocm"):
+            with self.subTest(bad_key=bad_key), self.assertRaises(ValueError):
+                pipeline.require_image(
+                    {"labels": {**amx_pr_labels, bad_key: "ON"}}, self.source, "AMX",
+                    pipeline.ImageRole.TEST_RUNNER, test_inventory=pipeline.TestRunnerInventory.AMX_PR,
+                )
+        self.assertEqual(
+            pipeline.image_platform_arguments(
+                "AMX", role=pipeline.ImageRole.TEST_RUNNER,
+                test_inventory=pipeline.TestRunnerInventory.AMX_PR,
+            ),
+            ["--build-arg", "LLAMINAR_ENABLE_CUDA=OFF", "--build-arg", "LLAMINAR_ENABLE_ROCM=OFF"],
+        )
+
+        amx_runtime_labels = {
+            "org.opencontainers.image.revision": "revision",
+            "org.llaminar.source_tree": "tree",
+            "org.llaminar.build_type": "Release",
+            "org.llaminar.cpu_isa": "AMX",
+            "org.llaminar.cuda": "ON",
+            "org.llaminar.rocm": "ON",
+            "org.llaminar.image_role": "runtime",
+        }
+        pipeline.require_image(
+            {"labels": amx_runtime_labels}, self.source, "AMX", pipeline.ImageRole.RUNTIME,
+        )
+        # Runtime images must still require CUDA=ON and ROCm=ON even if AMX_PR inventory is passed.
+        pipeline.require_image(
+            {"labels": amx_runtime_labels}, self.source, "AMX", pipeline.ImageRole.RUNTIME,
+            test_inventory=pipeline.TestRunnerInventory.AMX_PR,
+        )
+        for bad_key in ("org.llaminar.cuda", "org.llaminar.rocm"):
+            with self.subTest(runtime_bad_key=bad_key), self.assertRaises(ValueError):
+                pipeline.require_image(
+                    {"labels": {**amx_runtime_labels, bad_key: "OFF"}}, self.source, "AMX",
+                    pipeline.ImageRole.RUNTIME,
+                )
+        self.assertEqual(pipeline.image_platform_arguments("AMX"), [])
+        self.assertEqual(
+            pipeline.image_platform_arguments(
+                "AMX", role=pipeline.ImageRole.RUNTIME,
+                test_inventory=pipeline.TestRunnerInventory.AMX_PR,
+            ),
+            [],
+        )
+
     def test_test_runner_identity_is_required_before_certifying_complete_reports(self):
         """A matching runtime cannot excuse a stale or untested test runner."""
         self.write()

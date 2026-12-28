@@ -1368,7 +1368,6 @@ namespace llaminar2
         const bool use_v_slice_parallel =
             !capture_state_snapshots &&
             seq_len >= 16 &&
-            n_heads <= std::max(1, omp_in_parallel() ? omp_get_num_threads() : omp_get_max_threads()) * 2 &&
             d_k <= cpu_gdn_epoch::kMaxValueSliceKeyWidth &&
             d_v >= 128 &&
             (d_v % 64) == 0;
@@ -1608,17 +1607,35 @@ namespace llaminar2
                 // Implicit barrier above publishes pre_x_base, pre_c_base, and pre_f_base.
 
                 // Build an LPT-ordered slice list: subnormal-risk heads run FIRST with adaptive
-                // column width (8-col / 16 tasks when 1 head is subnormal; 16-col / 8 tasks per
-                // head when >=2 heads are subnormal so 2-3 heads finish in ONE wave with 2-ZMM
-                // flushTileSubnormalSafe<2> ILP); ordinary heads stay at L1d-optimal 32-col (16 KiB).
+                // column width (8-col when 1 head is subnormal; 16-col when >=2 heads are subnormal
+                // for 2-ZMM flushTileSubnormalSafe<2> ILP); ordinary heads derive `normal_cols`
+                // dynamically from runtime private L1d (`d_k * cols * sizeof(float) <= 40%` of L1d)
+                // so slice_matrix fits comfortably in L1d across 32/48/64 KiB cores.
                 struct VSliceTask { int head; int v_begin; int v_end; bool is_first_slice; };
-                std::array<VSliceTask, 512> slice_tasks;
-                int total_tasks = 0;
-                const int normal_cols = ((d_v % 32) == 0) ? 32 : cpu_gdn_epoch::kMaxValueSliceCols;
+                thread_local std::vector<VSliceTask> slice_tasks;
+                slice_tasks.clear();
+                const auto &cache_obs = cpu_cache_observation();
+                const size_t raw_l1d = cache_obs.private_l1d_bytes
+                    ? static_cast<size_t>(cache_obs.private_l1d_bytes)
+                    : static_cast<size_t>(cpu_l1_cache_size());
+                const size_t priv_l1d = raw_l1d > 0 ? raw_l1d : size_t{32u * 1024u};
+                const size_t l1d_budget = (priv_l1d * 40u) / 100u;
+                const size_t bytes_per_col = static_cast<size_t>(std::max(1, d_k)) * sizeof(float);
+                int normal_cols = 16;
+                for (int cand : {64, 32, 16})
+                {
+                    if (cand <= cpu_gdn_epoch::kMaxValueSliceCols &&
+                        (d_v % cand) == 0 &&
+                        static_cast<size_t>(cand) * bytes_per_col <= l1d_budget)
+                    {
+                        normal_cols = cand;
+                        break;
+                    }
+                }
                 bool use_fine_subnormal_split = false;
 #if defined(__AVX512F__) && defined(__AVX512VL__) && defined(__AVX512DQ__) && defined(__AVX512BW__)
                 if (activeISALevel() >= ISALevel::AVX512)
-                    use_fine_subnormal_split = ((d_v % 8) == 0) && (n_heads * (d_v / 8) <= 512);
+                    use_fine_subnormal_split = ((d_v % 8) == 0);
 #endif
                 auto head_has_subnormal = [&](int head) noexcept {
                     const uint8_t *hf = pre_f_base + static_cast<size_t>(head) * max_epochs;
@@ -1646,9 +1663,10 @@ namespace llaminar2
                         const int cols = is_sub ? subnormal_cols : normal_cols;
                         const int v_slices = d_v / cols;
                         for (int s = 0; s < v_slices; ++s)
-                            slice_tasks[total_tasks++] = {head, s * cols, (s + 1) * cols, s == 0};
+                            slice_tasks.push_back({head, s * cols, (s + 1) * cols, s == 0});
                     }
                 }
+                const int total_tasks = static_cast<int>(slice_tasks.size());
                 auto run_slice = [&](int task) -> CPUFixedEpochObservations
                 {
                     const auto &st = slice_tasks[task];

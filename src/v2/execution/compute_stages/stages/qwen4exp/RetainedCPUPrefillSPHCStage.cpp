@@ -14,6 +14,7 @@
 #include "execution/local_execution/graph/LocalMegakernelLowering.h"
 #include "kernels/KernelFactory.h"
 #include "kernels/cpu/CPUInvocationWorkspace.h"
+#include "kernels/cpu/gemm/CPUNativeQuantisedCodebookPanelsAMX.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.h"
 #include "kernels/cpu/gemm/CPUQ8ResidualCorrection.h"
 #include "kernels/cpu/gemm/FloatingPointGemmKernel.h"
@@ -1202,6 +1203,27 @@ namespace llaminar2
                     (static_cast<size_t>(b.row_count) * padded_row_stride <= norm_numel);
                 b.norm_branch_stride = use_padded_norm ? padded_br_stride : static_cast<size_t>(hidden_);
                 b.norm_row_stride = use_padded_norm ? padded_row_stride : (4u * static_cast<size_t>(hidden_));
+#if LLAMINAR_COMPILED_WITH_AMX
+                if (b.row_count > 0)
+                {
+                    const int down_chunks_prep = dp.N / 64 + ((inject_native_ && b.inject_out) ? 1 : 0);
+                    if (down_chunks_prep > b.workers &&
+                        codebook_panels_amx::canUseCodebookPanelAMX(dp, ISALevel::AVX512) &&
+                        b.row_count >= codebook_panels_amx::codebookPanelMinRowsAMX(dp))
+                    {
+                        const size_t down_tiles = static_cast<size_t>((b.row_count + 15) >> 4);
+                        amx_down_pre_.ensure(down_tiles * static_cast<size_t>(dp.blocks_per_row), false, false);
+                    }
+                    const auto &up_p = up_native_->packedWeights();
+                    if (up_p.blocks_per_row > kSPHCQ8UpTileBlocks &&
+                        codebook_panels_amx::canUseCodebookPanelAMX(up_p, ISALevel::AVX512) &&
+                        b.row_count * 2 >= codebook_panels_amx::codebookPanelMinRowsAMX(up_p))
+                    {
+                        const size_t up_ptiles = static_cast<size_t>((b.row_count + 7) >> 3);
+                        amx_up_pre_.ensure(up_ptiles * static_cast<size_t>(up_p.blocks_per_row), false, false);
+                    }
+                }
+#endif
                 fused_ = b;
                 two_term_failed_.store(false, std::memory_order_relaxed);
                 return true;
@@ -1213,6 +1235,9 @@ namespace llaminar2
                 const auto &b = fused_;
                 if (b.row_count <= 0)
                     return true;
+#if LLAMINAR_COMPILED_WITH_AMX
+                codebook_panels_amx::AMXWorkerRegionGuard sphc_amx_guard;
+#endif
 
                 const int rc = b.row_count;
                 const int H = hidden_;
@@ -1384,10 +1409,146 @@ namespace llaminar2
                 if (observe_sub && tid == 0)
                     tp_p3_start = Clock::now();
 
-                // Phase 3: L1d-resident 4-block unpacked 4z single-pass hc_down (+ optional native Q8
-                // hc_inject) with balanced chunk-local row strips. Working set = 8 KiB u8_w + 1 KiB
-                // f32_sc + 8 KiB part + 4.5 KiB q8_norm = 21.5 KiB (< 32 KiB L1d).
+                // Phase 3: hc_down (+ optional native Q8 hc_inject). Uses AMX with parallel once-per-call
+                // pre-packing when active, falling back to L1d-resident 4-block unpacked 4z AVX-512 VNNI.
                 const int has_native_inject = (inject_native_ && b.inject_out) ? 1 : 0;
+#if LLAMINAR_COMPILED_WITH_AMX
+                const bool use_amx_down =
+                    codebook_panels_amx::canUseCodebookPanelAMX(down_packed, ISALevel::AVX512) &&
+                    rc >= codebook_panels_amx::codebookPanelMinRowsAMX(down_packed);
+                if (use_amx_down)
+                {
+                    const int amx_down_tiles = (rc + 15) >> 4;
+                    const size_t down_pre_need =
+                        static_cast<size_t>(amx_down_tiles) * static_cast<size_t>(bpr_down) * 512u;
+                    const bool prepack_down_shared =
+                        (down_chunks + has_native_inject) > nt &&
+                        amx_down_pre_.a_q8.size() >= down_pre_need;
+                    if (prepack_down_shared)
+                    {
+#pragma omp for schedule(static)
+                        for (int t = 0; t < amx_down_tiles; ++t)
+                        {
+                            const int r0 = t * 16;
+                            const int tr = std::min(16, rc - r0);
+                            const size_t src_off = static_cast<size_t>(r0) * static_cast<size_t>(bpr_down);
+                            const size_t dst_blk = static_cast<size_t>(t) * static_cast<size_t>(bpr_down);
+                            codebook_panels_amx::packAMXContiguousTile(
+                                b.q8_norm + src_off, nullptr, nullptr, tr, bpr_down, static_cast<size_t>(bpr_down),
+                                amx_down_pre_.a_q8.data() + dst_blk * 512u,
+                                amx_down_pre_.sa.data() + dst_blk * 16u,
+                                nullptr, nullptr, nullptr, nullptr);
+                        }
+                        // Implicit barrier publishes amx_down_pre_ across all workers.
+                    }
+                    const int down_tile_bands = std::max(1, std::min(amx_down_tiles, chooseBalancedStripCount(down_chunks, rc, nt)));
+                    const int base_t = amx_down_tiles / down_tile_bands;
+                    const int rem_t = amx_down_tiles % down_tile_bands;
+                    const int total_down_tasks = (down_chunks + has_native_inject) * down_tile_bands;
+#pragma omp for schedule(static)
+                    for (int task = 0; task < total_down_tasks; ++task)
+                    {
+                        const int chunk_idx = task / down_tile_bands;
+                        const int strip_idx = task % down_tile_bands;
+                        const int tile_begin = strip_idx * base_t + std::min(strip_idx, rem_t);
+                        const int band_tiles = base_t + (strip_idx < rem_t ? 1 : 0);
+                        const int r_begin = tile_begin * 16;
+                        const int strip_rows = std::min(rc - r_begin, band_tiles * 16);
+                        if (strip_rows <= 0)
+                            continue;
+                        const codebook_panels_amx::PrepackedAMXInputView band_pre{
+                            amx_down_pre_.a_q8.data(), amx_down_pre_.sa.data(),
+                            nullptr, nullptr, nullptr, nullptr,
+                            strip_rows, bpr_down, tile_begin};
+                        const codebook_panels_amx::PrepackedAMXInputView *const band_pre_ptr =
+                            prepack_down_shared ? &band_pre : nullptr;
+                        if (chunk_idx < down_chunks)
+                        {
+                            codebook_panels_amx::runCodebookContiguousBandPanelAMX(
+                                down_packed,
+                                b.q8_norm + static_cast<size_t>(r_begin) * static_cast<size_t>(bpr_down),
+                                nullptr, nullptr, strip_rows, bpr_down,
+                                b.down_out + static_cast<size_t>(r_begin) * static_cast<size_t>(n_down),
+                                static_cast<size_t>(n_down), nullptr, chunk_idx,
+                                b.down_k_tiles, b.down_bpt, 64, false, band_pre_ptr);
+                        }
+                        else
+                        {
+                            const auto &ip = inject_native_->packedWeights();
+                            const int cols = ip.N;
+                            if (codebook_panels_amx::canUseCodebookPanelAMX(ip, ISALevel::AVX512) &&
+                                strip_rows >= codebook_panels_amx::codebookPanelMinRowsAMX(ip))
+                            {
+                                codebook_panels_amx::runCodebookContiguousBandPanelAMX(
+                                    ip,
+                                    b.q8_norm + static_cast<size_t>(r_begin) * static_cast<size_t>(bpr_down),
+                                    nullptr, nullptr, strip_rows, ip.blocks_per_row,
+                                    b.inject_out + static_cast<size_t>(r_begin) * static_cast<size_t>(cols),
+                                    static_cast<size_t>(cols), nullptr, 0,
+                                    b.inject_k_tiles, b.inject_bpt, cols, false, band_pre_ptr);
+                            }
+                            else
+                            {
+                                const int vec_cols = (cols <= 16) ? 16 : (cols <= 32 ? 32 : 64);
+                                const int k_tiles = b.inject_k_tiles;
+                                const int bpt = b.inject_bpt;
+                                const int k_blocks = ip.blocks_per_row;
+                                const bool inj_ordered = (ip.numerical_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert);
+                                const int r_end = r_begin + strip_rows;
+                                for (int r0 = r_begin; r0 < r_end; r0 += 6)
+                                {
+                                    const int live = std::min(6, r_end - r0);
+                                    const Q8_1Block *rq[6];
+                                    for (int rr = 0; rr < 6; ++rr)
+                                        rq[rr] = b.q8_norm + static_cast<size_t>(r0 + std::min(rr, live - 1)) * static_cast<size_t>(bpr_down);
+                                    alignas(64) float acc[6][64];
+                                    alignas(64) float part[6][64];
+                                    for (int kt = 0; kt < k_tiles; ++kt)
+                                    {
+                                        const int kb_start = (k_tiles <= 1) ? 0 : orderedKTileBegin(kt, bpt, k_blocks);
+                                        const int kb_end = (k_tiles <= 1) ? k_blocks : std::min(kb_start + bpt, k_blocks);
+                                        float (*const dst_tile)[64] = (kt == 0) ? acc : part;
+                                        if (kb_start < kb_end)
+                                        {
+                                            gemm_6row_unsigned_int8_2z_direct(
+                                                ip, rq[0], rq[1], rq[2], rq[3], rq[4], rq[5],
+                                                dst_tile[0], dst_tile[1], dst_tile[2],
+                                                dst_tile[3], dst_tile[4], dst_tile[5],
+                                                0, kb_start, kb_end, cols);
+                                        }
+                                        else
+                                        {
+                                            for (int rr = 0; rr < live; ++rr)
+                                                std::memset(dst_tile[rr], 0, static_cast<size_t>(vec_cols) * sizeof(float));
+                                        }
+                                        if (kt > 0)
+                                        {
+                                            for (int rr = 0; rr < live; ++rr)
+                                            {
+                                                for (int c = 0; c < vec_cols; c += 16)
+                                                {
+                                                    const __m512 a_v = _mm512_load_ps(acc[rr] + c);
+                                                    const __m512 p_v = _mm512_load_ps(part[rr] + c);
+                                                    _mm512_store_ps(acc[rr] + c,
+                                                        inj_ordered ? addOrderedAVX512(a_v, p_v) : _mm512_add_ps(a_v, p_v));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    for (int rr = 0; rr < live; ++rr)
+                                    {
+                                        std::memcpy(
+                                            b.inject_out + static_cast<size_t>(r0 + rr) * static_cast<size_t>(cols),
+                                            acc[rr], static_cast<size_t>(cols) * sizeof(float));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                else
+#endif
+                {
                 const int down_strips = chooseBalancedStripCount(down_chunks, rc, nt);
                 const int total_down_tasks = (down_chunks + has_native_inject) * down_strips;
                 const bool down_ordered =
@@ -1526,52 +1687,177 @@ namespace llaminar2
                         }
                     }
                 }
+                }
                 // Implicit barrier publishes down_out & native inject_out; q8_norm is now dead and reused below.
                 if (observe_sub && tid == 0)
                     tp_p4_start = Clock::now();
 
-                // Phase 4: In-team HC /4 SiLU activation + TwoTermQ8 primary/residual quantization.
+                // Phase 4: In-team HC /4 SiLU activation + TwoTermQ8 primary/residual quantization
+                // (+ fused zero-extra-barrier AMX TwoTerm pair-tile pre-packing when AMX is active).
                 const bool do_hc_act = desc_.up_params.hc_residual_down.has_value() || desc_.act_op.has_value();
+#if LLAMINAR_COMPILED_WITH_AMX
+                // Short-K (bpr_up <= 8) fits all 8 Q8 blocks in 16 KiB L1d and fuses TwoTerm +
+                // sigmoid + residualRead directly in AVX-512 ZMM registers with zero stack spill
+                // and without triggering AMX turbo downclock immediately before norm/MoE stages.
+                const bool use_amx_up =
+                    (bpr_up > kSPHCQ8UpTileBlocks) &&
+                    codebook_panels_amx::canUseCodebookPanelAMX(up_packed, ISALevel::AVX512) &&
+                    rc * 2 >= codebook_panels_amx::codebookPanelMinRowsAMX(up_packed);
+#else
+                constexpr bool use_amx_up = false;
+#endif
+                const int up_ptiles = (rc + 7) >> 3;
 #pragma omp for schedule(static)
-                for (int row = 0; row < rc; ++row)
+                for (int pt = 0; pt < up_ptiles; ++pt)
                 {
-                    const size_t base = static_cast<size_t>(row) * static_cast<size_t>(k_up);
-                    const float *src_fp32 = b.down_out + base;
-                    if (do_hc_act)
+                    const int r0 = pt * 8;
+                    const int pr = std::min(8, rc - r0);
+                    bool tile_failed = false;
+                    for (int rr = 0; rr < pr; ++rr)
                     {
-                        qwen4exp::cpu_detail::residualDownChannels(
-                            b.down_out + base, b.act_out + base, 0, k_up, 16);
-                        src_fp32 = b.act_out + base;
-                    }
-                    bool row_failed = false;
-                    for (int blk = 0; blk < bpr_up; ++blk)
-                    {
-                        const size_t off = static_cast<size_t>(row) * static_cast<size_t>(bpr_up) +
-                                           static_cast<size_t>(blk);
-                        if (!quantizeTwoTermQ8BlockChecked(
-                                src_fp32 + static_cast<size_t>(blk) * 32u,
-                                b.primary_q8[off],
-                                b.residual_q8[off],
-                                up_packed.numerical_policy,
-                                true))
+                        const int row = r0 + rr;
+                        const size_t base = static_cast<size_t>(row) * static_cast<size_t>(k_up);
+                        const float *src_fp32 = b.down_out + base;
+                        if (do_hc_act)
                         {
-                            row_failed = true;
+                            qwen4exp::cpu_detail::residualDownChannels(
+                                b.down_out + base, b.act_out + base, 0, k_up, 16);
+                            src_fp32 = b.act_out + base;
+                        }
+                        for (int blk = 0; blk < bpr_up; ++blk)
+                        {
+                            const size_t off = static_cast<size_t>(row) * static_cast<size_t>(bpr_up) +
+                                               static_cast<size_t>(blk);
+                            if (!quantizeTwoTermQ8BlockChecked(
+                                    src_fp32 + static_cast<size_t>(blk) * 32u,
+                                    b.primary_q8[off],
+                                    b.residual_q8[off],
+                                    up_packed.numerical_policy,
+                                    true))
+                            {
+                                tile_failed = true;
+                            }
                         }
                     }
-                    if (row_failed)
+                    if (tile_failed)
+                    {
                         two_term_failed_.store(true, std::memory_order_relaxed);
+                    }
+#if LLAMINAR_COMPILED_WITH_AMX
+                    else if (use_amx_up)
+                    {
+                        const size_t src_blk = static_cast<size_t>(r0) * static_cast<size_t>(bpr_up);
+                        const size_t dst_blk = static_cast<size_t>(pt) * static_cast<size_t>(bpr_up);
+                        codebook_panels_amx::packAMXTwoTermTile(
+                            b.primary_q8 + src_blk, b.residual_q8 + src_blk, nullptr, nullptr,
+                            pr, bpr_up,
+                            amx_up_pre_.a_q8.data() + dst_blk * 512u,
+                            amx_up_pre_.sa.data() + dst_blk * 16u,
+                            nullptr, nullptr, nullptr, nullptr);
+                    }
+#endif
                 }
-                // Implicit barrier publishes primary_q8, residual_q8, and two_term_failed_.
+                // Implicit barrier publishes primary_q8, residual_q8, amx_up_pre_, and two_term_failed_.
                 if (two_term_failed_.load(std::memory_order_relaxed))
                     return false;
                 if (observe_sub && tid == 0)
                     tp_p5_start = Clock::now();
 
-                // Phase 5: Branch-outer L1d-unpacked, fully inlined register-resident 4z TwoTermQ8
-                // hc_up + residualRead across ALL nt cores. Coalescing consecutive strips with the
-                // same column chunk `c` on each core unpacks each 18 KiB (c, br) weight tile ONCE
-                // instead of 7x and keeps all 8 FP32 accumulators purely in ZMM registers (0 stack fp).
+                // Phase 5: Branch-outer TwoTermQ8 hc_up + residualRead across ALL nt cores.
                 const __m512 vquarter = _mm512_set1_ps(0.25f);
+#if LLAMINAR_COMPILED_WITH_AMX
+                if (use_amx_up)
+                {
+                    constexpr int kSPHCUpAMXBufRows = 64; // Exact multiple of 8 pair-tiles (16 KiB gate + 16 KiB sum)
+                    const int up_strips = std::max(1, std::min(up_ptiles, chooseBalancedStripCount(branch_chunks, rc, nt)));
+                    const int total_up_tasks = branch_chunks * up_strips;
+                    const int task_begin = (total_up_tasks * tid) / nt;
+                    const int task_end = (total_up_tasks * (tid + 1)) / nt;
+                    alignas(64) float gate_buf[kSPHCUpAMXBufRows][64];
+                    alignas(64) float sum_buf[kSPHCUpAMXBufRows][64];
+
+                    for (int task = task_begin; task < task_end;)
+                    {
+                        const int c = task / up_strips;
+                        const int strip_first = task % up_strips;
+                        int task_next = task + 1;
+                        while (task_next < task_end && (task_next / up_strips) == c)
+                            ++task_next;
+                        const int strip_last = (task_next - 1) % up_strips;
+                        task = task_next;
+
+                        const int pt_begin = (up_ptiles * strip_first) / up_strips;
+                        const int pt_end = (up_ptiles * (strip_last + 1)) / up_strips;
+                        const int run_begin = pt_begin * 8;
+                        const int run_end = std::min(rc, pt_end * 8);
+                        if (run_begin >= run_end)
+                            continue;
+
+                        const int col_off = c * 64;
+                        for (int blk_r = run_begin; blk_r < run_end; blk_r += kSPHCUpAMXBufRows)
+                        {
+                            const int blk_end = std::min(blk_r + kSPHCUpAMXBufRows, run_end);
+                            const int blk_rows = blk_end - blk_r;
+                            const codebook_panels_amx::PrepackedAMXInputView blk_pre{
+                                amx_up_pre_.a_q8.data(), amx_up_pre_.sa.data(),
+                                nullptr, nullptr, nullptr, nullptr,
+                                blk_rows * 2, bpr_up, blk_r >> 3};
+                            for (int br = 0; br < 4; ++br)
+                            {
+                                const int phys_chunk = br * branch_chunks + c;
+                                codebook_panels_amx::runCodebookTwoTermChunkPanelAMX(
+                                    up_packed,
+                                    b.primary_q8 + static_cast<size_t>(blk_r) * static_cast<size_t>(bpr_up),
+                                    b.residual_q8 + static_cast<size_t>(blk_r) * static_cast<size_t>(bpr_up),
+                                    gate_buf[0], 64u, blk_rows, phys_chunk, 64,
+                                    nullptr, nullptr, false, &blk_pre, /*output_is_chunk_local=*/true);
+                                const size_t br_col_off = static_cast<size_t>(br) * norm_br_stride + static_cast<size_t>(col_off);
+                                for (int rr = 0; rr < blk_rows; ++rr)
+                                {
+                                    const int row = blk_r + rr;
+                                    const float *const nrow =
+                                        b.norm_out + static_cast<size_t>(row) * norm_row_stride + br_col_off;
+                                    const __m512 s0 = qwen4exp::cpu_detail::sigmoid(_mm512_load_ps(gate_buf[rr] +  0));
+                                    const __m512 s1 = qwen4exp::cpu_detail::sigmoid(_mm512_load_ps(gate_buf[rr] + 16));
+                                    const __m512 s2 = qwen4exp::cpu_detail::sigmoid(_mm512_load_ps(gate_buf[rr] + 32));
+                                    const __m512 s3 = qwen4exp::cpu_detail::sigmoid(_mm512_load_ps(gate_buf[rr] + 48));
+                                    const __m512 n0 = _mm512_loadu_ps(nrow +  0);
+                                    const __m512 n1 = _mm512_loadu_ps(nrow + 16);
+                                    const __m512 n2 = _mm512_loadu_ps(nrow + 32);
+                                    const __m512 n3 = _mm512_loadu_ps(nrow + 48);
+                                    const __m512 p0 = (br == 0) ? _mm512_setzero_ps() : _mm512_load_ps(sum_buf[rr] +  0);
+                                    const __m512 p1 = (br == 0) ? _mm512_setzero_ps() : _mm512_load_ps(sum_buf[rr] + 16);
+                                    const __m512 p2 = (br == 0) ? _mm512_setzero_ps() : _mm512_load_ps(sum_buf[rr] + 32);
+                                    const __m512 p3 = (br == 0) ? _mm512_setzero_ps() : _mm512_load_ps(sum_buf[rr] + 48);
+                                    const __m512 a0 = _mm512_fmadd_ps(s0, n0, p0);
+                                    const __m512 a1 = _mm512_fmadd_ps(s1, n1, p1);
+                                    const __m512 a2 = _mm512_fmadd_ps(s2, n2, p2);
+                                    const __m512 a3 = _mm512_fmadd_ps(s3, n3, p3);
+                                    if (br == 3)
+                                    {
+                                        float *const out_row =
+                                            b.mixed_all + static_cast<size_t>(b.row_start + row) * h +
+                                            static_cast<size_t>(col_off);
+                                        _mm512_storeu_ps(out_row +  0, _mm512_mul_ps(a0, vquarter));
+                                        _mm512_storeu_ps(out_row + 16, _mm512_mul_ps(a1, vquarter));
+                                        _mm512_storeu_ps(out_row + 32, _mm512_mul_ps(a2, vquarter));
+                                        _mm512_storeu_ps(out_row + 48, _mm512_mul_ps(a3, vquarter));
+                                    }
+                                    else
+                                    {
+                                        _mm512_store_ps(sum_buf[rr] +  0, a0);
+                                        _mm512_store_ps(sum_buf[rr] + 16, a1);
+                                        _mm512_store_ps(sum_buf[rr] + 32, a2);
+                                        _mm512_store_ps(sum_buf[rr] + 48, a3);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                else
+#endif
+                {
                 const int up_strips = chooseBalancedStripCount(branch_chunks, rc, nt);
                 const int total_up_tasks = branch_chunks * up_strips;
                 const int task_begin = (total_up_tasks * tid) / nt;
@@ -1715,6 +2001,7 @@ namespace llaminar2
                             }
                         }
                     }
+                }
                 }
 #pragma omp barrier
                 if (observe_sub && tid == 0)
@@ -1862,6 +2149,10 @@ namespace llaminar2
             FusedBindings fused_{};
             bool team_prepared_ = false;
             std::atomic<bool> two_term_failed_{false};
+#if LLAMINAR_COMPILED_WITH_AMX
+            cpu::native_quantised::codebook_panels_amx::AMXPrepackBuffer amx_down_pre_{};
+            cpu::native_quantised::codebook_panels_amx::AMXPrepackBuffer amx_up_pre_{};
+#endif
 #endif
         };
 

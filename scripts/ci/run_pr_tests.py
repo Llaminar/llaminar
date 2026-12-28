@@ -37,6 +37,8 @@ from run_production_parity_campaigns import (
 
 ## Report scope of the ARM64 PR inventory (Unit + host only, ARM64PR label).
 ARM64_REPORT_SCOPE = "arm64-unit-and-host"
+## Report scope of the AMX PR inventory (Unit + host only, AMX label).
+AMX_REPORT_SCOPE = "amx-unit-and-host"
 
 
 class PRTestScope(str, Enum):
@@ -147,6 +149,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--build-dir", type=Path, required=True)
     parser.add_argument("--installed-build-receipt", type=Path, required=True)
     parser.add_argument("--arm64", action="store_true")
+    parser.add_argument("--amx", action="store_true")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--scope", type=PRTestScope, choices=[scope.value for scope in PRTestScope],
                         default=PRTestScope.HOST)
@@ -161,6 +164,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--gpu-lanes", default="",
                         help="hardware-preflight only: comma-separated subset of cuda,rocm,exclusive")
     args = parser.parse_args(argv)
+    if args.arm64 and args.amx:
+        parser.error("--arm64 and --amx are mutually exclusive")
     if args.shard_count <= 0 or not (0 <= args.shard_index < args.shard_count):
         parser.error("invalid --shard-index / --shard-count")
     if args.scope is PRTestScope.GPU and args.shard_count != 1:
@@ -185,6 +190,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.scope is not PRTestScope.HOST:
             raise ValueError("the ARM64 PR scope only admits Unit and host preflight")
         installed_scope = InstalledTestScope.ARM64_PR
+    elif args.amx:
+        if platform.system() != "Linux" or platform.machine() not in ("x86_64", "AMD64"):
+            raise ValueError("the AMX PR scope requires a native Linux x86_64 host")
+        if args.scope is not PRTestScope.HOST:
+            raise ValueError("the AMX PR scope only admits Unit and host preflight")
+        installed_scope = InstalledTestScope.AMX_PR
     validate(args.installed_build_receipt, build, installed_scope)
     scope_label = installed_scope.ctest_label
     registrations = discover_production_test_preflight_registrations(build, scope_label=scope_label)
@@ -241,7 +252,9 @@ def main(argv: list[str] | None = None) -> int:
             })
             return 0
         lanes = tuple((lane, plan[lane], 1) for lane in selected_gpu_lanes)
-    report_scope = ARM64_REPORT_SCOPE if args.arm64 else args.scope.value
+    report_scope = (ARM64_REPORT_SCOPE if args.arm64
+                    else AMX_REPORT_SCOPE if args.amx
+                    else args.scope.value)
     report = {"schema": 1, "scope": report_scope, "complete": False,
               "return_code": None, "lanes": {}}
     if args.scope is PRTestScope.HOST and args.shard_count > 1:
