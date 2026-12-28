@@ -365,9 +365,10 @@ SERVING_PAGE_RULE std::uint32_t draftsOf(State &s, std::uint32_t seat, std::uint
     std::uint32_t drafts = r.drafts < s.most_drafts ? r.drafts : s.most_drafts;
     if (!drafts || r.tokens < r.forced_until) return 0u;
     if (s.block_drafts && (!s.pages.rows[seat] || s.context - s.pages.rows[seat] < s.block_drafts)) return 0u;
-    // Under dynamic depth policy, cap drafts per request so all live decoders fit in one
-    // target forward (s.most_body_rows) instead of splitting into multiple forwards + serial drafts.
-    if (s.block_drafts && s.depth_policies && live_decoders > 1u)
+    // Under dynamic depth policy, pick the largest draft count that fits all live decoders
+    // in one target forward (s.most_body_rows) and strictly improves expected tokens per
+    // microsecond using only past completed-round acceptance counts (zero selection bias).
+    if (s.block_drafts && s.depth_policies && live_decoders > 0u)
     {
         const std::int32_t *policy = s.depth_policies + static_cast<std::uint64_t>(seat) * sampling_math::kDeviceGenerationControlCount;
         if (policy[sampling_math::kDeviceGenerationControlDepthPolicyMode] == static_cast<int>(sampling_math::DeviceGenerationPolicyMode::Dynamic))
@@ -375,6 +376,39 @@ SERVING_PAGE_RULE std::uint32_t draftsOf(State &s, std::uint32_t seat, std::uint
             const std::uint32_t max_width = s.most_body_rows / live_decoders;
             const std::uint32_t load_cap = max_width > 1u ? max_width - 1u : 0u;
             if (drafts > load_cap) drafts = load_cap;
+            if (drafts > 0u)
+            {
+                // 2x H100 NVL measured curve (us): target(r) = 3700 + 1800*r, draft_block = 1150 per request.
+                constexpr double kBaseUs = 3700.0;
+                constexpr double kPerRowUs = 1800.0;
+                constexpr double kDraftUs = 1150.0;
+                const double n = static_cast<double>(live_decoders);
+                const double base_cost = kBaseUs + kPerRowUs * n;
+                const double base_rate = n / base_cost;
+                // Beta(4, 2) prior (~0.67) matches measured DSpark acceptance while decaying cleanly to observed rate.
+                const double p = (static_cast<double>(r.accepted) + 4.0) / (static_cast<double>(r.drafted) + 6.0);
+                double surv = 1.0;
+                double progress = 1.0;
+                double best_rate = base_rate;
+                std::uint32_t best_k = 0u;
+                for (std::uint32_t k = 1u; k <= drafts; ++k)
+                {
+                    surv *= p;
+                    progress += surv;
+                    const double k_cost = kBaseUs + kPerRowUs * n * static_cast<double>(k + 1u) + n * kDraftUs;
+                    const double k_rate = (n * progress) / k_cost;
+                    if (k_rate > best_rate)
+                    {
+                        best_rate = k_rate;
+                        best_k = k;
+                    }
+                    else
+                    {
+                        break;
+                    }
+                }
+                drafts = best_k;
+            }
         }
     }
     const auto limit = [&](std::uint32_t outputs) { if (outputs <= drafts) drafts = outputs ? outputs - 1u : 0u; };
