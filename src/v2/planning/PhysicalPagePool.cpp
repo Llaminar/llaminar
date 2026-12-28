@@ -98,7 +98,7 @@ PhysicalPagePool::PhysicalPagePool(std::shared_ptr<PhysicalMemoryAuthority> auth
 {
     (void)physicalBytes(geometry_, device, placement);
     backing_ = CPUStorageRoot<std::byte>(geometry_.frames * frame_bytes_,
-        PhysicalMemoryOwner::KVCache, device, placement).allocate(authority);
+        PhysicalMemoryOwner::KVCache, device, placement, CPUStorageInitialization::Uninitialized).allocate(authority);
     frames_ = CPUStorageRoot<Frame>(geometry_.frames, PhysicalMemoryOwner::KVCache, device, placement).allocate(authority);
     requests_ = CPUStorageRoot<Request>(geometry_.request_records, PhysicalMemoryOwner::KVCache, device, placement).allocate(authority);
     request_frames_ = CPUStorageRoot<FrameHandle>(geometry_.request_records * geometry_.max_pages_per_request,
