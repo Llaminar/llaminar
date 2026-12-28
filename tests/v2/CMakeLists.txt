@@ -35294,6 +35294,7 @@ list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ServingPageRulesRe
 # The rules of a GPU serving session on host memory: what the captured window runs, and the host side that drives it.
 foreach(_serving_rule IN ITEMS
         "serving_step_rules|kernels/common/Test__ServingStepRulesReplay.cpp|ServingStepRules|Replay"
+        "serving_draft_scheduler|kernels/common/Test__ServingDraftSchedulerReplay.cpp|ServingDraftScheduler|Replay"
         "serving_penalty_rules|kernels/common/Test__ServingPenaltyRulesReplay.cpp|ServingPenaltyRules|Replay"
         "gpu_serving_session|execution/serving/Test__GPUServingSession.cpp|GPUServingSession|Lifecycle"
         "gpu_serving_pages|execution/serving/Test__GPUServingPages.cpp|GPUServingPages|Geometry"
