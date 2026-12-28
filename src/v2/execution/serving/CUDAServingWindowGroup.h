@@ -37,7 +37,7 @@ public:
     struct Limits
     {
         std::function<bool()> abort;                      ///< Set the abort word of the exchange on every card.
-        std::function<bool(std::string &error)> poll;     ///< Optional host-side work (e.g. hosted expert tickets) interleaved while waiting for cards; return false to abort the window.
+        std::function<bool(std::string &error)> poll;     ///< Optional host-side work (e.g. hosted expert tickets) interleaved while waiting for cards; return false to abort the window (ignored during abort teardown so in-flight tickets can drain).
         std::chrono::milliseconds window{60000};          ///< Longer than any legal window.
         std::chrono::milliseconds after_abort{10000};     ///< Until all cards have ended then.
     };

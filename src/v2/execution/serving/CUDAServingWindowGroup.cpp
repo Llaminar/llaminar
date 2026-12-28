@@ -103,10 +103,10 @@ struct CUDAServingWindowGroup::Impl
                 }
             }
             if (remaining == 0) return true;
-            if (limits.poll && poll_error)
+            if (limits.poll)
             {
                 std::string why;
-                if (!limits.poll(why))
+                if (!limits.poll(why) && poll_error)
                 {
                     *poll_error = why.empty() ? "host poll callback failed while serving window was active" : std::move(why);
                     return false;
