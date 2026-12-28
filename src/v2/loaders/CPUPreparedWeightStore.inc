@@ -17,7 +17,7 @@ PreparedWeightStore::CPUPreparation::CPUPreparation(std::unique_ptr<Impl> value)
 PreparedWeightStore::CPUPreparation::~CPUPreparation()=default;
 std::optional<NativeWeightLoadStagingRequest> PreparedWeightStore::CPUPreparation::stagingRequest() const{return impl_->writer->stagingRequest();}
 const CPUPreparedWeightSource& PreparedWeightStore::CPUPreparation::source() const & noexcept{return impl_->writer->source();}
-void PreparedWeightStore::CPUPreparation::append(const NativeWeightSourceWindow& w,std::span<const std::byte> bytes,std::span<std::byte> scratch){impl_->writer->append(w,bytes,scratch);}
+void PreparedWeightStore::CPUPreparation::append(const NativeWeightSourceWindow& w,std::span<const std::byte> bytes,std::span<std::byte> scratch,bool allow_omp){impl_->writer->append(w,bytes,scratch,allow_omp);}
 void PreparedWeightStore::CPUPreparation::readDirect(const NativeWeightSourceWindow& w,const std::function<void(std::span<std::byte>)>& read){impl_->writer->readDirect(w,read);}
 std::unique_ptr<PreparedWeightStore::CPUPreparation> PreparedWeightStore::beginCPUPreparation(
     WeightBinding original,CPUPreparedWeightSource source,PhysicalMemoryOwner owner,CPUStoragePlacement node) {

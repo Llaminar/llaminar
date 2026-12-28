@@ -43,11 +43,6 @@ namespace llaminar2
     // LMHeadStage Implementation
     // =============================================================================
 
-    LMHeadStage::LMHeadStage(Params params)
-        : IComputeStage(params.device_id), params_(std::move(params))
-    {
-    }
-
     struct LMHeadStage::RetainedCPUSingleRowState
     {
         cpu::native_quantised::CPUNativeQuantisedGemmKernel *kernel = nullptr;
@@ -59,6 +54,7 @@ namespace llaminar2
         const std::int32_t *draft_shortlist_ptr = nullptr;
         int draft_shortlist_max_extra = 0;
         cpu::lm_head_shadow::CPULMHeadShadowCompactResult *compact_result_ptr = nullptr;
+        std::shared_ptr<const cpu::lm_head_shadow::CPULMHeadShadowSlab> prewarmed_shadow_slab;
         cpu::lm_head_shadow::CPULMHeadShadowEngine shadow_engine;
         cpu::lm_head_shadow::CPUVerifierCompactArgmaxScratch verifier_argmax_scratch;
         bool shadow_ready = false;
@@ -66,6 +62,43 @@ namespace llaminar2
         bool multi_row_verifier = false;
         bool ready = false;
     };
+
+    LMHeadStage::LMHeadStage(Params params)
+        : IComputeStage(params.device_id), params_(std::move(params))
+    {
+        const bool want_cpu_shadow =
+            !params_.device_id.is_gpu() &&
+            ((params_.cpu_shadow_screen.has_value() && params_.cpu_shadow_screen->mode != 0) ||
+             (params_.cpu_verifier_compact_argmax.has_value() &&
+              params_.cpu_verifier_compact_argmax->use_exact_certified_shadow));
+        const bool eager_decode_prewarm =
+            !params_.device_id.is_gpu() &&
+            params_.seq_len == 1 &&
+            params_.bias_tensor == nullptr &&
+            params_.serial_equivalent_partition_width == 0;
+        if ((want_cpu_shadow || eager_decode_prewarm) &&
+            !llaminar::v2::inLexicalWorkshare() &&
+            params_.prepared_store &&
+            params_.prepared_ref.has_value() &&
+            params_.prepared_store->contains(*params_.prepared_ref))
+        {
+            if (auto *native_kernel = dynamic_cast<cpu::native_quantised::CPUNativeQuantisedGemmKernel *>(
+                    params_.prepared_store->gemmKernel(*params_.prepared_ref)))
+            {
+                const auto &packed = native_kernel->packedWeights();
+                const bool size_ok = want_cpu_shadow || packed.N >= 32768;
+                if (size_ok && packed.hasInterleavedData() && packed.N > 0 && packed.K > 0 && (packed.K & 31) == 0)
+                {
+                    if (auto slab = cpu::lm_head_shadow::getOrBuildCPULMHeadShadowSlab(packed))
+                    {
+                        native_kernel->retainLMHeadShadowSlab(slab);
+                        retained_cpu_state_ = std::make_unique<RetainedCPUSingleRowState>();
+                        retained_cpu_state_->prewarmed_shadow_slab = std::move(slab);
+                    }
+                }
+            }
+        }
+    }
 
     struct LMHeadStage::FusedCompletionState
     {

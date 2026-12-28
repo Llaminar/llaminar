@@ -58,7 +58,7 @@ public:
      * @param scratch Consumer subrange of the SAME admitted source arena.
      * @throws std::invalid_argument For foreign, duplicate, gapped or unaligned input or insufficient scratch.
      */
-    void append(const NativeWeightSourceWindow& window,std::span<const std::byte> native,std::span<std::byte> scratch);
+    void append(const NativeWeightSourceWindow& window,std::span<const std::byte> native,std::span<std::byte> scratch,bool allow_omp=true);
     /**
      * @brief Read an unchanged representation directly into its one final root without transient source storage.
      * @param window Next exact original rectangle in source order.

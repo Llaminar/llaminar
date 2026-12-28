@@ -14,6 +14,11 @@
 #include <array>
 #include <optional>
 
+namespace llaminar2
+{
+class CpuRoutedExpertStorageCache;
+}
+
 namespace llaminar2::deepseek4
 {
 /** @brief Target policy that never reads draft probabilities or a random seed for greedy decisions. */
@@ -171,5 +176,7 @@ private:
     ComputeGraph greedyDraft_, compactDraft_;
     std::optional<Active> active_;
     RuntimePriceCalibrator priceCalibrator_;
+    std::shared_ptr<CpuRoutedExpertStorageCache> storageCache_;
+    std::uint64_t horizonStep_ = 0u;
 };
 } // namespace llaminar2::deepseek4

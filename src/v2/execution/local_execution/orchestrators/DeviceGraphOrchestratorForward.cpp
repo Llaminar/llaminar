@@ -3,6 +3,7 @@
  * @brief DeviceGraphOrchestrator method shard (17631..22590).
  */
 #include "DeviceGraphOrchestratorInternal.h"
+#include "execution/moe/CpuRoutedExpertStorageCache.h"
 #include "models/deepseek4/DeepSeekV4MappedWidths.h"
 #include "utils/DebugEnv.h"
 #include "utils/Logger.h"
@@ -684,6 +685,20 @@ namespace llaminar2
             new_phase == InferencePhase::DECODE
                 ? ForwardExecutionPhase::Decode
                 : ForwardExecutionPhase::Prefill;
+        if (!state_.device_id.is_gpu() && tokens && seq_len > 0 && batch_size == 1 &&
+            execution_role != ForwardExecutionRole::GroupedMTPVerifier &&
+            graph_builder_ && graph_builder_->config().moe.cpu_expert_storage_cache)
+        {
+            const auto storage_phase =
+                new_phase == InferencePhase::DECODE
+                    ? CpuRoutedExpertAccessPhase::Decode
+                    : CpuRoutedExpertAccessPhase::Prefill;
+            graph_builder_->config().moe.cpu_expert_storage_cache->setActiveStepTokens(
+                std::span<const std::int32_t>(
+                    reinterpret_cast<const std::int32_t *>(tokens),
+                    static_cast<std::size_t>(seq_len)),
+                storage_phase);
+        }
         // CPU request positions are host-owned. GPU prefill uses the original
         // accepted ingress proof in forwardPrefillChunkSchedule instead.
         if (cpu_prefill_proof) {

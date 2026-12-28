@@ -8,6 +8,7 @@
 #include "DeepSeekV4NextNCPUGraph.h"
 #include "execution/local_execution/device/WorkspaceAllocator.h"
 #include "execution/local_execution/graph/DeviceGraphExecutor.h"
+#include "execution/moe/CpuRoutedExpertStorageCache.h"
 #include "memory/BufferArena.h"
 #include "tensors/TensorClasses.h"
 #include "utils/Logger.h"
@@ -15,6 +16,7 @@
 #include <algorithm>
 #include <chrono>
 #include <climits>
+#include <cmath>
 
 namespace llaminar2::deepseek4
 {
@@ -91,7 +93,8 @@ DSparkCPUGeneration::DSparkCPUGeneration(const DSparkCPUCanonicalStorage &storag
       state_(target_, {.owner = device_, .originalFrontier = &view_.transaction.before,
           .executedRows = &view_.transaction.evaluated, .acceptedRows = &view_.transaction.accepted}, sidecar),
       greedyDraft_(buildDraft(sidecar, targetWeights, view_.transaction, view_.response.anchor, DSparkDraftHeadPolicy::greedy(), arena_)),
-      compactDraft_(buildDraft(sidecar, targetWeights, view_.transaction, view_.response.anchor, authoredDraft, arena_))
+      compactDraft_(buildDraft(sidecar, targetWeights, view_.transaction, view_.response.anchor, authoredDraft, arena_)),
+      storageCache_(original.config().moe.cpu_expert_storage_cache)
 {
     require(authoredDraft.selection == DSparkDraftSelection::Stochastic && authoredDraft.topK == storage.proposalSupport(),
         "paired native generation needs the exact authored compact draft law alongside greedy");
@@ -410,6 +413,40 @@ DSparkCPUWindowResult DSparkCPUGeneration::decode(DeviceGraphExecutor &executor,
         const auto depth = capacity > 0 ? propose(executor, context, live, capacity, forcedDepth)
             : chooseDSparkVerificationDepth(request.depth, live, nullptr, activePrice(request));
         if (!depth.valid()) throw std::runtime_error("DeepSeek-V4 drafter published an invalid confidence");
+        if (storageCache_)
+        {
+            const int availableDrafts =
+                (capacity > 0)
+                    ? (method_ == DrafterMethod::DSparkBlock ? blockRows_ : depth.proposals)
+                    : 0;
+            std::array<std::int32_t, 32> horizonTokens{};
+            std::array<float, 32> horizonConfs{};
+            std::size_t hCount = 0;
+            horizonTokens[hCount] = anchor;
+            horizonConfs[hCount] = 1.0f;
+            ++hCount;
+            const int clampedDrafts = std::min(availableDrafts, static_cast<int>(horizonTokens.size()) - 1);
+            if (view_.targetInput.proposals && clampedDrafts > 0)
+            {
+                for (int d = 0; d < clampedDrafts; ++d)
+                {
+                    const std::int32_t tok = view_.targetInput.proposals[d];
+                    if (tok < 0 || tok >= view_.response.vocab)
+                        break;
+                    const float conf = (view_.confidence && std::isfinite(view_.confidence[d]))
+                                           ? std::clamp(view_.confidence[d], 0.0f, 1.0f)
+                                           : 1.0f;
+                    horizonTokens[hCount] = tok;
+                    horizonConfs[hCount] = conf;
+                    ++hCount;
+                }
+            }
+            storageCache_->publishDraftHorizon(
+                ++horizonStep_,
+                depth.proposals,
+                std::span<const std::int32_t>(horizonTokens.data(), hCount),
+                std::span<const float>(horizonConfs.data(), hCount));
+        }
         const auto tTarget0 = timingProbe ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         computeTarget(executor, context, depth, before, anchor);
         bounds.proposals = depth.proposals;
@@ -465,6 +502,12 @@ DSparkCPUForcedOutput DSparkCPUGeneration::force(DeviceGraphExecutor &executor, 
     if (carry != 0)
     {
         view_.transaction.before = frontier;
+        if (storageCache_ && view_.response.anchor)
+        {
+            const std::int32_t anchorTok = *view_.response.anchor;
+            storageCache_->setActiveStepTokens(
+                std::span<const std::int32_t>(&anchorTok, 1), CpuRoutedExpertAccessPhase::Decode);
+        }
         computeTarget(executor, context, {0}, frontier, *view_.response.anchor);
         view_.transaction.accepted = 1;
         state_.publish(executor, context);

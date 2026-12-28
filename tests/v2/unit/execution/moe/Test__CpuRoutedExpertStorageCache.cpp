@@ -1212,4 +1212,308 @@ TEST(Test__CpuRoutedExpertStorageCache, MultiRowRouterBatchAndPooledRingPrefetch
     EXPECT_GE(cache->stats().prefetch_speculative_hits, 4u);
 }
 
+TEST(Test__CpuRoutedExpertStorageCache, HoptThreeTierNextUseEvictionOrderAndStrictStepEligibility)
+{
+    initCPUBackend(-1);
+    constexpr int kDModel = 128;
+    constexpr int kInter = 64;
+    constexpr int kExperts = 8;
+    constexpr int kTopK = 2;
+
+    SyntheticRoutedMoELoader loader(/*expose_file_coords=*/true);
+    for (int l = 0; l < 2; ++l)
+    {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        loader.addQ8_0Tensor(p + "ffn_gate_exps.weight", kDModel, kInter, kExperts, 70 + l * 10);
+        loader.addQ8_0Tensor(p + "ffn_up_exps.weight", kDModel, kInter, kExperts, 71 + l * 10);
+        loader.addQ8_0Tensor(p + "ffn_down_exps.weight", kInter, kDModel, kExperts, 72 + l * 10);
+    }
+    loader.finalizeBackingFile();
+
+    // Part A: Verify exact 3-tier next-use eviction order (Tier 0 Unforecast -> Tier 1 Secondary -> Tier 2 farthest nu_top).
+    {
+        MoERoutedExpertStoragePolicy policy;
+        policy.mode = MoERoutedExpertStorageMode::StorageBackedSSD;
+        policy.max_cached_experts = 4; // Exact 4-slot cache (working floor = max(2*top_k, 4) = 4).
+        policy.io_threads = 1;
+        policy.prefetch_mode = MoERoutedExpertPrefetchMode::Off;
+
+        auto specs = CpuRoutedExpertStorageCacheGeometry::discoverLayerSpecs(loader, 0, 2, kExperts, kDModel, kInter, kTopK);
+        auto geom = CpuRoutedExpertStorageCacheGeometry::resolve(specs, policy, 64u * 1024u * 1024u);
+        ASSERT_EQ(geom.totalSlots(), 4u);
+        auto pma = makePMAForGeometry(geom);
+        auto cache = CpuRoutedExpertStorageCache::create(loader, std::move(geom), pma, DeviceId::cpu());
+
+        // Hash table for layer 0: tok 10 -> {0,1} (j=0), tok 11 -> {2,3} (j=1), tok 12 -> {4,5} (j=2).
+        std::vector<std::int32_t> hash_table(16u * kTopK, 0);
+        hash_table[10 * kTopK + 0] = 0;
+        hash_table[10 * kTopK + 1] = 1;
+        hash_table[11 * kTopK + 0] = 2;
+        hash_table[11 * kTopK + 1] = 3;
+        hash_table[12 * kTopK + 0] = 4;
+        hash_table[12 * kTopK + 1] = 5;
+        cache->registerHashRoutedLayer(0, hash_table.data(), 16, kTopK);
+
+        // Fill all 4 slots: (0,6) Unforecast, (1,7) Secondary via Signal 3 persistence, (0,2) Top-K j=1, (0,4) Top-K j=2.
+        {
+            const std::array<int, 3> l0_init{6, 2, 4};
+            auto b0 = cache->acquireLayerExperts(0, l0_init, CpuRoutedExpertAccessPhase::Decode);
+            EXPECT_EQ(b0.experts().size(), 3u);
+        }
+        {
+            const std::array<int, 1> l1_init{7};
+            auto b1 = cache->acquireLayerExperts(1, l1_init, CpuRoutedExpertAccessPhase::Decode);
+            EXPECT_EQ(b1.experts().size(), 1u);
+            const std::array<int, 2> l1_route{7, 7};
+            cache->observeLayerRouting(1, l1_route.data(), /*rows=*/1, kTopK, CpuRoutedExpertAccessPhase::Decode);
+        }
+        ASSERT_TRUE(cache->isResidentForTest(0, 6));
+        ASSERT_TRUE(cache->isResidentForTest(1, 7));
+        ASSERT_TRUE(cache->isResidentForTest(0, 2));
+        ASSERT_TRUE(cache->isResidentForTest(0, 4));
+
+        // Publish horizon with K_v = 0, K_d = 2: tok 10 (step 10), tok 11 (step 11), tok 12 (step 12).
+        const std::array<std::int32_t, 3> horizon{10, 11, 12};
+        cache->publishDraftHorizon(/*step_id=*/10u, /*verify_depth=*/0, horizon);
+        EXPECT_EQ(cache->stats().hopt_horizons_published, 1u);
+
+        // Miss 1: acquire (0, 0) -> must evict Tier 0 Unforecast (0, 6) first.
+        {
+            const std::array<int, 1> req{0};
+            auto b = cache->acquireLayerExperts(0, req, CpuRoutedExpertAccessPhase::Decode);
+            EXPECT_EQ(b.experts().size(), 1u);
+        }
+        EXPECT_FALSE(cache->isResidentForTest(0, 6));
+        EXPECT_TRUE(cache->isResidentForTest(1, 7));
+        EXPECT_TRUE(cache->isResidentForTest(0, 2));
+        EXPECT_TRUE(cache->isResidentForTest(0, 4));
+        EXPECT_TRUE(cache->isResidentForTest(0, 0));
+
+        // Miss 2: acquire (0, 1) -> must evict Tier 1 Secondary (1, 7) before Tier 2 Top-K (0, 2)/(0, 4).
+        {
+            const std::array<int, 1> req{1};
+            auto b = cache->acquireLayerExperts(0, req, CpuRoutedExpertAccessPhase::Decode);
+            EXPECT_EQ(b.experts().size(), 1u);
+        }
+        EXPECT_FALSE(cache->isResidentForTest(1, 7));
+        EXPECT_TRUE(cache->isResidentForTest(0, 2));
+        EXPECT_TRUE(cache->isResidentForTest(0, 4));
+        EXPECT_TRUE(cache->isResidentForTest(0, 0));
+        EXPECT_TRUE(cache->isResidentForTest(0, 1));
+
+        // Miss 3: acquire (0, 3) -> all 4 residents are Tier 2 Top-K with nu: (0,0)=20, (0,1)=20, (0,2)=22, (0,4)=24.
+        // Belady OPT (Tier 2) must evict farthest nu_top = (0, 4)!
+        {
+            const std::array<int, 1> req{3};
+            auto b = cache->acquireLayerExperts(0, req, CpuRoutedExpertAccessPhase::Decode);
+            EXPECT_EQ(b.experts().size(), 1u);
+        }
+        EXPECT_FALSE(cache->isResidentForTest(0, 4));
+        EXPECT_TRUE(cache->isResidentForTest(0, 0));
+        EXPECT_TRUE(cache->isResidentForTest(0, 1));
+        EXPECT_TRUE(cache->isResidentForTest(0, 2));
+        EXPECT_TRUE(cache->isResidentForTest(0, 3));
+    }
+
+    // Part B: Verify strict step victim eligibility refuses to evict current-step residents for future-step prefetch.
+    {
+        MoERoutedExpertStoragePolicy policy;
+        policy.mode = MoERoutedExpertStorageMode::StorageBackedSSD;
+        policy.max_cached_experts = 4;
+        policy.io_threads = 1;
+        policy.prefetch_mode = MoERoutedExpertPrefetchMode::All;
+
+        auto specs = CpuRoutedExpertStorageCacheGeometry::discoverLayerSpecs(loader, 0, 2, kExperts, kDModel, kInter, kTopK);
+        auto geom = CpuRoutedExpertStorageCacheGeometry::resolve(specs, policy, 64u * 1024u * 1024u);
+        ASSERT_EQ(geom.totalSlots(), 4u);
+        auto pma = makePMAForGeometry(geom);
+        auto cache = CpuRoutedExpertStorageCache::create(loader, std::move(geom), pma, DeviceId::cpu());
+
+        std::vector<std::int32_t> hash_table(16u * kTopK, 0);
+        hash_table[10 * kTopK + 0] = 0;
+        hash_table[10 * kTopK + 1] = 1;
+        hash_table[11 * kTopK + 0] = 2;
+        hash_table[11 * kTopK + 1] = 3;
+        cache->registerHashRoutedLayer(0, hash_table.data(), 16, kTopK);
+
+        // Train online prior (confirmations >= 2) so layer 1 experts {0, 1} are Tier 2 Top-K at step base_step for tok 10.
+        const std::array<std::int32_t, 1> tok10{10};
+        const std::array<int, 2> l1_exps{0, 1};
+        cache->setActiveStepTokens(tok10, CpuRoutedExpertAccessPhase::Prefill);
+        cache->observeLayerRouting(1, l1_exps.data(), /*rows=*/1, kTopK, CpuRoutedExpertAccessPhase::Prefill);
+        cache->observeLayerRouting(1, l1_exps.data(), /*rows=*/1, kTopK, CpuRoutedExpertAccessPhase::Prefill);
+
+        // Load all 4 current-step experts into the 4 slots.
+        {
+            const std::array<int, 2> l0_req{0, 1};
+            auto b0 = cache->acquireLayerExperts(0, l0_req, CpuRoutedExpertAccessPhase::Decode);
+            const std::array<int, 2> l1_req{0, 1};
+            auto b1 = cache->acquireLayerExperts(1, l1_req, CpuRoutedExpertAccessPhase::Decode);
+        }
+
+        // Publish horizon: tok 10 (j=0, step 20) -> {(0,0),(0,1),(1,0),(1,1)}, tok 11 (j=1, step 21) -> {(0,2),(0,3)}.
+        const std::array<std::int32_t, 2> horizon{10, 11};
+        cache->publishDraftHorizon(/*step_id=*/20u, /*verify_depth=*/0, horizon);
+
+        // Trigger end-of-step prefetch for future step 21 candidates (0,2) and (0,3) under strict step eligibility.
+        std::vector<float> dummy_hidden(kDModel, 0.0f);
+        cache->prefetchSpeculativeFromHidden(/*next_layer=*/2, dummy_hidden.data(), /*rows=*/1, kDModel);
+        cache->resetForReplay(/*clear_cached_slots=*/false); // Drain background queues cleanly without clearing slots.
+
+        // All 4 current-step residents (step 20 <= candidate_step 21) must remain protected and skip counter must rise!
+        EXPECT_TRUE(cache->isResidentForTest(0, 0));
+        EXPECT_TRUE(cache->isResidentForTest(0, 1));
+        EXPECT_TRUE(cache->isResidentForTest(1, 0));
+        EXPECT_TRUE(cache->isResidentForTest(1, 1));
+        EXPECT_FALSE(cache->isResidentForTest(0, 2));
+        EXPECT_FALSE(cache->isResidentForTest(0, 3));
+        EXPECT_GE(cache->stats().hopt_prefetch_step_skips, 1u);
+    }
+}
+
+TEST(Test__CpuRoutedExpertStorageCache, HoptDraftBeyondVerificationAndEndOfStepPrefetch)
+{
+    initCPUBackend(-1);
+    constexpr int kDModel = 128;
+    constexpr int kInter = 64;
+    constexpr int kExperts = 8;
+    constexpr int kTopK = 2;
+
+    SyntheticRoutedMoELoader loader(/*expose_file_coords=*/true);
+    for (int l = 0; l < 2; ++l)
+    {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        loader.addQ8_0Tensor(p + "ffn_gate_exps.weight", kDModel, kInter, kExperts, 90 + l * 10);
+        loader.addQ8_0Tensor(p + "ffn_up_exps.weight", kDModel, kInter, kExperts, 91 + l * 10);
+        loader.addQ8_0Tensor(p + "ffn_down_exps.weight", kInter, kDModel, kExperts, 92 + l * 10);
+    }
+    loader.finalizeBackingFile();
+
+    MoERoutedExpertStoragePolicy policy;
+    policy.mode = MoERoutedExpertStorageMode::StorageBackedSSD;
+    policy.max_cached_experts = 16;
+    policy.io_threads = 2;
+    policy.prefetch_mode = MoERoutedExpertPrefetchMode::All;
+
+    auto specs = CpuRoutedExpertStorageCacheGeometry::discoverLayerSpecs(loader, 0, 2, kExperts, kDModel, kInter, kTopK);
+    auto geom = CpuRoutedExpertStorageCacheGeometry::resolve(specs, policy, 64u * 1024u * 1024u);
+    auto pma = makePMAForGeometry(geom);
+    auto cache = CpuRoutedExpertStorageCache::create(loader, std::move(geom), pma, DeviceId::cpu());
+
+    std::vector<std::int32_t> hash_table(16u * kTopK, 0);
+    hash_table[1 * kTopK + 0] = 0;
+    hash_table[1 * kTopK + 1] = 1;
+    hash_table[2 * kTopK + 0] = 2;
+    hash_table[2 * kTopK + 1] = 3;
+    hash_table[3 * kTopK + 0] = 4;
+    hash_table[3 * kTopK + 1] = 5;
+    cache->registerHashRoutedLayer(0, hash_table.data(), 16, kTopK);
+
+    // Train online zero-sidecar token prior for layer 1 on tok 2 -> {6, 7} (confirmations >= 2).
+    const std::array<std::int32_t, 1> tok2{2};
+    const std::array<int, 2> l1_tok2_exps{6, 7};
+    cache->setActiveStepTokens(tok2, CpuRoutedExpertAccessPhase::Prefill);
+    cache->observeLayerRouting(1, l1_tok2_exps.data(), /*rows=*/1, kTopK, CpuRoutedExpertAccessPhase::Prefill);
+    cache->observeLayerRouting(1, l1_tok2_exps.data(), /*rows=*/1, kTopK, CpuRoutedExpertAccessPhase::Prefill);
+
+    // Publish DSpark-style K_v = 0, K_d = 2 horizon [1, 2, 3] with confidences [1.0, 0.85, 0.70].
+    const std::array<std::int32_t, 3> horizon{1, 2, 3};
+    const std::array<float, 3> confs{1.0f, 0.85f, 0.70f};
+    cache->publishDraftHorizon(/*step_id=*/1u, /*verify_depth=*/0, horizon, confs);
+
+    // Wait for immediate j == 0 exact hash prefetch of (0, 0) and (0, 1).
+    for (int wait = 0; wait < 100; ++wait)
+    {
+        if (cache->isResidentForTest(0, 0) && cache->isResidentForTest(0, 1))
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    EXPECT_TRUE(cache->isResidentForTest(0, 0));
+    EXPECT_TRUE(cache->isResidentForTest(0, 1));
+
+    // Trigger end-of-step horizon prefetch (next_layer == 2, past final layer) exploiting LMHead+Drafter window.
+    std::vector<float> hidden(kDModel, 0.0f);
+    cache->prefetchSpeculativeFromHidden(/*next_layer=*/2, hidden.data(), /*rows=*/1, kDModel);
+    for (int wait = 0; wait < 100; ++wait)
+    {
+        if (cache->isResidentForTest(0, 2) && cache->isResidentForTest(0, 3) &&
+            cache->isResidentForTest(1, 6) && cache->isResidentForTest(1, 7))
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    EXPECT_TRUE(cache->isResidentForTest(0, 2));
+    EXPECT_TRUE(cache->isResidentForTest(0, 3));
+    EXPECT_TRUE(cache->isResidentForTest(1, 6));
+    EXPECT_TRUE(cache->isResidentForTest(1, 7));
+
+    const auto st = cache->stats();
+    EXPECT_EQ(st.hopt_horizons_published, 1u);
+    EXPECT_GE(st.hopt_horizon_prefetch_issued, 4u);
+}
+
+TEST(Test__CpuRoutedExpertStorageCache, DecoupledIoRingAndParallelRepackZeroUlpParity)
+{
+    initCPUBackend(-1);
+    constexpr int kDModel = 256;
+    constexpr int kInter = 256;
+    constexpr int kExperts = 8;
+    constexpr int kTopK = 2;
+
+    SyntheticRoutedMoELoader loader(/*expose_file_coords=*/true);
+    loader.addQ8_0Tensor("blk.0.ffn_gate_exps.weight", kDModel, kInter, kExperts, 111);
+    loader.addQ8_0Tensor("blk.0.ffn_up_exps.weight", kDModel, kInter, kExperts, 112);
+    loader.addQ8_0Tensor("blk.0.ffn_down_exps.weight", kInter, kDModel, kExperts, 113);
+    loader.finalizeBackingFile();
+
+    // Build resident reference engines on the exact same Q8_0 weights.
+    const auto resident = buildResidentLayer(loader, 0, kExperts, kDModel, kInter);
+
+    MoERoutedExpertStoragePolicy policy;
+    policy.mode = MoERoutedExpertStorageMode::StorageBackedSSD;
+    policy.max_cached_experts = 8;
+    policy.io_threads = 2;
+    policy.prefetch_mode = MoERoutedExpertPrefetchMode::All;
+
+    auto specs = CpuRoutedExpertStorageCacheGeometry::discoverLayerSpecs(loader, 0, 1, kExperts, kDModel, kInter, kTopK);
+    auto geom = CpuRoutedExpertStorageCacheGeometry::resolve(specs, policy, 64u * 1024u * 1024u);
+    EXPECT_GE(geom.repackScratchSlots(), 1u);
+    auto pma = makePMAForGeometry(geom);
+    auto cache = CpuRoutedExpertStorageCache::create(loader, std::move(geom), pma, DeviceId::cpu());
+
+    // Stream 6 cold experts through decoupled io_uring + demand-turbo parallel repack pool.
+    {
+        const std::array<int, 6> cold_exps{0, 1, 2, 3, 4, 5};
+        auto split = cache->acquireLayerExpertsSplit(0, cold_exps, CpuRoutedExpertAccessPhase::Verifier);
+        EXPECT_TRUE(split.ready_hits.empty());
+        EXPECT_FALSE(split.pending_misses.empty());
+        auto materialized = split.pending_misses.wait();
+        EXPECT_EQ(materialized.experts().size(), 6u);
+    }
+
+    const auto st = cache->stats();
+    EXPECT_GE(st.repack_worker_count, 1u);
+    EXPECT_GE(st.repack_parallel_tasks, 18u); // 6 experts * 3 matrices (gate/up/down).
+
+    // Verify 0-ULP bit-exact MoE parity after parallel repack + resetForReplay(true) + re-stream.
+    cache->resetForReplay(/*clear_cached_slots=*/true);
+    EXPECT_EQ(cache->stats().resident_slots, 0u);
+
+    FP32Tensor input({4, kDModel});
+    FP32Tensor route_ids({4, kTopK});
+    FP32Tensor route_weights({4, kTopK});
+    for (std::size_t i = 0; i < input.numel(); ++i)
+        input.mutable_data()[i] = static_cast<float>(static_cast<int>(i % 23) - 11) * 0.05f;
+    for (int t = 0; t < 4; ++t)
+    {
+        route_ids.mutable_data()[t * 2 + 0] = static_cast<float>(t);
+        route_ids.mutable_data()[t * 2 + 1] = static_cast<float>(t + 2);
+        route_weights.mutable_data()[t * 2 + 0] = 0.65f;
+        route_weights.mutable_data()[t * 2 + 1] = 0.35f;
+    }
+
+    const auto ref = runMoEStage(0, 4, kDModel, kInter, kExperts, kTopK, input, route_ids, route_weights, &resident, nullptr);
+    const auto streamed = runMoEStage(0, 4, kDModel, kInter, kExperts, kTopK, input, route_ids, route_weights, nullptr, cache);
+    EXPECT_EQ(std::memcmp(streamed.data(), ref.data(), ref.size() * sizeof(float)), 0);
+}
+
 } // namespace llaminar2::test

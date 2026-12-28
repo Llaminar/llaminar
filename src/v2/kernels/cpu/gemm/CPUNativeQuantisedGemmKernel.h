@@ -270,6 +270,19 @@ namespace llaminar2::cpu::native_quantised
         const CPUNativeQuantisedPackedWeights &packedWeights() const { return packed_; }
 
         /**
+         * @brief Retain an auxiliary CPU LM-head shadow slab for the exact lifetime of this weight.
+         *
+         * Keeps a shadow slab pre-warmed during eager graph-family materialization alive after
+         * temporary workspace-declaration graphs retire, while releasing it automatically when
+         * the model unloads or `releaseWeights()` runs.
+         */
+        void retainLMHeadShadowSlab(std::shared_ptr<const void> slab) const
+        {
+            if (slab)
+                retained_lm_head_shadow_slab_ = std::move(slab);
+        }
+
+        /**
          * @brief Allocate and seal a zero-initialized preallocated PMA-leased slot for in-place repacking.
          *
          * Keeps publication generation ownership (`beginRewrite()` / `sealPublication()`) strictly inside
@@ -977,6 +990,7 @@ namespace llaminar2::cpu::native_quantised
 
         CPUNativeQuantisedPackedWeights packed_;
         bool valid_ = false;
+        mutable std::shared_ptr<const void> retained_lm_head_shadow_slab_;
 
         /** Arithmetic identity retained across detach/attach lifecycle events. */
         CPUProjectionNumericalPolicy numerical_policy_ =

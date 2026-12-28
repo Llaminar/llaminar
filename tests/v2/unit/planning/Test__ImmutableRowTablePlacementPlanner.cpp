@@ -259,4 +259,22 @@ TEST(ImmutableRowTablePlacementPlanner, AdaptiveFullRAMDeclaresSourceOnceAndReje
         redundant=policy;redundant.gpu_adaptive.source_backing=static_cast<AdaptiveImmutableRowBacking>(99);EXPECT_THROW(redundant.validate(),std::invalid_argument);
     }
 }
+/** @test Automatic n-gram placement prefers mmap when CPU routed experts stream from SSD, while explicit RAM still succeeds. */
+TEST(ImmutableRowTablePlacementPlanner, CPUSSDRoutedExpertCachePrefersMmapUnderAutomaticButAllowsExplicitRAM)
+{
+    const std::array consumers{resource(DeviceId::cpu())};
+    PhysicalMemoryPlanBuilder builder;
+    builder.add(consumers.front(), PhysicalMemoryOwner::PrimaryModelWeights, 1u << 20);
+    builder.add(consumers.front(), PhysicalMemoryOwner::RoutedExpertWeights, 64u << 20);
+    builder.add(consumers.front(), PhysicalMemoryOwner::ExpertMigrationStaging, 4u << 20);
+    const auto frozen = builder.build();
+
+    const auto auto_selected = ImmutableRowTablePlacementPlanner::select(
+        request(ImmutableRowStoragePreference::Automatic), input(consumers), frozen, eligible());
+    EXPECT_EQ(auto_selected.placement->storage(), ImmutableRowStorage::MemoryMapped);
+
+    const auto ram_selected = ImmutableRowTablePlacementPlanner::select(
+        request(ImmutableRowStoragePreference::RAM), input(consumers), frozen, eligible());
+    EXPECT_EQ(ram_selected.placement->storage(), ImmutableRowStorage::RAM);
+}
 }

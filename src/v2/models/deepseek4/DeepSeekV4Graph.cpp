@@ -108,10 +108,14 @@ public:
     {
         if (cache_ && token_ids_ && seq_len_ > 0)
         {
-            cache_->prefetchHashRoutedLayers(
-                std::span<const std::int32_t>(
-                    reinterpret_cast<const std::int32_t *>(token_ids_),
-                    static_cast<std::size_t>(seq_len_)));
+            const std::span<const std::int32_t> tok_span(
+                reinterpret_cast<const std::int32_t *>(token_ids_),
+                static_cast<std::size_t>(seq_len_));
+            if (seq_len_ > 16)
+            {
+                cache_->setActiveStepTokens(tok_span, CpuRoutedExpertAccessPhase::Prefill);
+            }
+            cache_->prefetchHashRoutedLayers(tok_span);
         }
         return true;
     }

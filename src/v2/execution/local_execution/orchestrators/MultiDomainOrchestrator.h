@@ -154,6 +154,9 @@ namespace llaminar2
         bool setMoEOverlayCollectiveRequestGeneration(
             uint64_t generation_id) override;
 
+        /** @copydoc IInferenceRunner::cpuExpertStorageCache */
+        std::shared_ptr<CpuRoutedExpertStorageCache> cpuExpertStorageCache() const noexcept override;
+
         /**
          * @brief Get logits from last forward pass
          * @return Pointer to logits [vocab_size], or nullptr if unavailable

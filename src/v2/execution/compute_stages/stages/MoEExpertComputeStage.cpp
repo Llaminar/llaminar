@@ -3266,6 +3266,12 @@ namespace llaminar2
                     phase == MoEOverlayServicePhaseHint::GroupedVerifier
                         ? CpuRoutedExpertAccessPhase::Verifier
                         : CpuRoutedExpertAccessPhase::Decode;
+                params_.cpu_expert_storage_cache->observeLayerRouting(
+                    params_.layer_idx,
+                    routing_int_indices,
+                    /*rows=*/1,
+                    top_k,
+                    access_phase);
                 // Enqueue current layer's demand misses FIRST (and pin resident hits immediately)
                 // BEFORE issuing any speculative L+1 prefetch so speculation never blocks demand!
                 decode_storage_split = params_.cpu_expert_storage_cache->acquireLayerExpertsSplit(
@@ -3304,10 +3310,17 @@ namespace llaminar2
                             break;
                         }
                     }
-                    if (hits_all_native &&
-                        phase == MoEOverlayServicePhaseHint::Decode &&
-                        !cpu_joint_invocation_layer_ &&
+                    const size_t down_act_blocks =
+                        static_cast<size_t>(intermediate) / Q8_1Block::BLOCK_SIZE;
+                    const bool have_one_row_q8_ws =
                         bound_workspace_ &&
+                        CPUInvocationWorkspace::available<Q8_1Block>(bound_workspace_, kCPUProjectionQ8).size() >=
+                            static_cast<size_t>(unique_active_count) * down_act_blocks;
+                    if (hits_all_native &&
+                        (phase == MoEOverlayServicePhaseHint::Decode ||
+                         phase == MoEOverlayServicePhaseHint::GroupedVerifier) &&
+                        !cpu_joint_invocation_layer_ &&
+                        have_one_row_q8_ws &&
                         CPUNativeQuantisedGemmKernel::standaloneMoEOneRowWorkers(
                             d_model, intermediate, static_cast<size_t>(unique_active_count)) > 0)
                     {
@@ -3571,7 +3584,11 @@ namespace llaminar2
                         miss_batch.release();
                         cpu_prepared_decode_completed = true;
                     }
-                    else if (phase == MoEOverlayServicePhaseHint::Decode &&
+                    else if ((phase == MoEOverlayServicePhaseHint::Decode ||
+                              phase == MoEOverlayServicePhaseHint::GroupedVerifier) &&
+                             bound_workspace_ &&
+                             CPUInvocationWorkspace::available<Q8_1Block>(bound_workspace_, kCPUProjectionQ8).size() >=
+                                 routes * (static_cast<size_t>(intermediate) / Q8_1Block::BLOCK_SIZE) &&
                              CPUNativeQuantisedGemmKernel::standaloneMoEOneRowWorkers(d_model, intermediate, routes))
                     {
                         // Keep the prepared schedule's operand staging and
@@ -4244,6 +4261,23 @@ namespace llaminar2
                 static_cast<size_t>(num_experts), 0u);
         }
 
+        const bool observe_storage_routing = usesCpuStorageCache();
+        int observed_routing_small[256];
+        std::vector<int> observed_routing_large;
+        int *observed_routing_ptr = nullptr;
+        if (observe_storage_routing)
+        {
+            if (route_slot_capacity <= 256u)
+            {
+                observed_routing_ptr = observed_routing_small;
+            }
+            else
+            {
+                observed_routing_large.resize(route_slot_capacity, -1);
+                observed_routing_ptr = observed_routing_large.data();
+            }
+        }
+
         for (int row = 0; row < seq_len; ++row)
         {
             int routing_int_indices[16] = {};
@@ -4268,11 +4302,15 @@ namespace llaminar2
                 if (weight == 0.0f)
                 {
                     routing_int_indices[route] = -1;
+                    if (observed_routing_ptr)
+                        observed_routing_ptr[flat_slot] = -1;
                     continue;
                 }
 
                 const int expert_id = static_cast<int>(routing_idx_data[flat_slot]);
                 routing_int_indices[route] = expert_id;
+                if (observed_routing_ptr)
+                    observed_routing_ptr[flat_slot] = expert_id;
                 if (expert_id < 0 || expert_id >= num_experts)
                 {
                     LOG_ERROR("[MoEExpertComputeStage] CPU grouped-row invalid expert id "
@@ -4378,6 +4416,20 @@ namespace llaminar2
                 cpu_grouped_route_slots_.push_back(
                     {row, route, expert_id, row_weights[route]});
             }
+        }
+
+        if (observe_storage_routing && observed_routing_ptr)
+        {
+            const auto observe_phase =
+                verifier_rows ? CpuRoutedExpertAccessPhase::Verifier
+                              : (decode_rows ? CpuRoutedExpertAccessPhase::Decode
+                                             : CpuRoutedExpertAccessPhase::Prefill);
+            params_.cpu_expert_storage_cache->observeLayerRouting(
+                params_.layer_idx,
+                observed_routing_ptr,
+                seq_len,
+                top_k,
+                observe_phase);
         }
 
         if (record_route_distribution)

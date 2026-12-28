@@ -179,6 +179,13 @@ namespace llaminar2
         std::uint64_t prefetch_speculative_wasted = 0;
         std::uint64_t prefetch_inflight_joins = 0;
 
+        std::uint64_t hopt_horizons_published = 0;
+        std::uint64_t hopt_horizon_prefetch_issued = 0;
+        std::uint64_t hopt_prefetch_overruns = 0;
+        std::uint64_t hopt_prefetch_step_skips = 0;
+        std::uint64_t hopt_safety_factor_milli = 950;
+        std::uint64_t repack_parallel_tasks = 0;
+
         std::size_t total_slots = 0;
         std::size_t resident_slots = 0;
         std::size_t pinned_slots = 0;
@@ -186,6 +193,7 @@ namespace llaminar2
         std::size_t slot_pool_bytes = 0;
         std::size_t staging_bytes = 0;
         std::size_t io_ring_queue_depth = 0;
+        std::size_t repack_worker_count = 0;
         bool direct_io_active = false;
         bool io_ring_active = false;
         bool poisoned = false;

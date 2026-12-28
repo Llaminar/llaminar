@@ -177,10 +177,119 @@ namespace llaminar2
             cqes_ = nullptr;
 #endif
             active_ = false;
+            pending_submit_ = 0u;
         }
 
         [[nodiscard]] bool active() const noexcept { return active_; }
         [[nodiscard]] std::uint32_t capacity() const noexcept { return sq_entries_; }
+        [[nodiscard]] std::uint32_t pendingSubmit() const noexcept { return pending_submit_; }
+
+        /**
+         * @brief Queue one non-blocking `IORING_OP_READ` SQE without entering the kernel.
+         * @return true if enqueued; false if the submission queue is currently full or ring inactive.
+         */
+        [[nodiscard]] bool trySubmitRead(
+            int fd,
+            std::uint8_t *dst,
+            std::uint64_t offset,
+            std::size_t length,
+            std::uint64_t user_data) noexcept
+        {
+#if LLAMINAR_HAS_LINUX_IO_URING_HEADER && defined(__NR_io_uring_enter)
+            if (!active_ || length == 0u)
+                return false;
+            const std::uint32_t head = __atomic_load_n(sq_head_, __ATOMIC_ACQUIRE);
+            const std::uint32_t tail = *sq_tail_;
+            if ((tail - head) >= sq_entries_)
+                return false;
+            const std::uint32_t mask = *sq_ring_mask_;
+            const std::uint32_t sq_idx = tail & mask;
+            const std::uint32_t chunk = static_cast<std::uint32_t>(
+                length > (1u << 30u) ? (1u << 30u) : length);
+
+            io_uring_sqe &sqe = sqes_[sq_idx];
+            std::memset(&sqe, 0, sizeof(sqe));
+            sqe.opcode = IORING_OP_READ;
+            sqe.fd = fd;
+            sqe.off = offset;
+            sqe.addr = reinterpret_cast<std::uint64_t>(dst);
+            sqe.len = chunk;
+            sqe.user_data = user_data;
+            sq_array_[sq_idx] = sq_idx;
+            __atomic_store_n(sq_tail_, tail + 1u, __ATOMIC_RELEASE);
+            ++pending_submit_;
+            return true;
+#else
+            (void)fd; (void)dst; (void)offset; (void)length; (void)user_data;
+            return false;
+#endif
+        }
+
+        /**
+         * @brief Submit all queued SQEs and optionally block until @p min_complete CQEs are ready.
+         * @return 0 on success, or positive errno on fatal `io_uring_enter` failure.
+         */
+        [[nodiscard]] int enter(std::uint32_t min_complete) noexcept
+        {
+#if LLAMINAR_HAS_LINUX_IO_URING_HEADER && defined(__NR_io_uring_enter)
+            if (!active_)
+                return EINVAL;
+            std::uint32_t to_submit = pending_submit_;
+            pending_submit_ = 0u;
+            if (to_submit == 0u && min_complete == 0u)
+                return 0;
+            long rc = 0;
+            do
+            {
+                rc = ::syscall(
+                    __NR_io_uring_enter,
+                    ring_fd_,
+                    to_submit,
+                    min_complete,
+                    min_complete > 0u ? IORING_ENTER_GETEVENTS : 0u,
+                    nullptr,
+                    0u);
+                if (rc < 0 && errno == EINTR)
+                    to_submit = 0u;
+            } while (rc < 0 && errno == EINTR);
+            return (rc < 0) ? errno : 0;
+#else
+            (void)min_complete;
+            return ENOSYS;
+#endif
+        }
+
+        /**
+         * @brief Reap all currently ready CQEs without blocking and invoke `on_cqe(user_data, res)`.
+         * @return Number of CQEs reaped.
+         */
+        template <typename OnCqeFn>
+        std::size_t reapCqes(OnCqeFn &&on_cqe) noexcept
+        {
+#if LLAMINAR_HAS_LINUX_IO_URING_HEADER
+            if (!active_)
+                return 0u;
+            std::uint32_t cq_head = *cq_head_;
+            const std::uint32_t cq_tail = __atomic_load_n(cq_tail_, __ATOMIC_ACQUIRE);
+            const std::uint32_t cq_mask = *cq_ring_mask_;
+            std::size_t count = 0u;
+            while (cq_head != cq_tail)
+            {
+                const io_uring_cqe &cqe = cqes_[cq_head & cq_mask];
+                const std::uint64_t ud = cqe.user_data;
+                const std::int32_t res = cqe.res;
+                ++cq_head;
+                ++count;
+                on_cqe(ud, res);
+            }
+            if (count > 0u)
+                __atomic_store_n(cq_head_, cq_head, __ATOMIC_RELEASE);
+            return count;
+#else
+            (void)on_cqe;
+            return 0u;
+#endif
+        }
 
         /**
          * @brief Execute a batch of positioned reads concurrently at up to @p max_qd in flight.
@@ -569,6 +678,7 @@ namespace llaminar2
     private:
         bool active_ = false;
         std::uint32_t sq_entries_ = 0u;
+        std::uint32_t pending_submit_ = 0u;
 #if LLAMINAR_HAS_LINUX_IO_URING_HEADER
         int ring_fd_ = -1;
         void *sq_ptr_ = nullptr;

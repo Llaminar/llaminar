@@ -48,6 +48,7 @@
 
 #include "CPUNativeQuantisedDecode.h"
 #include "CPUNativeQuantisedEncoding.h"
+#include "CPUNativeQuantisedFastRepack.h"
 #include "CPUNativeQuantisedWeightView.h"
 #include "CPUNativeQuantisedPackedWeights.h"
 #include "CPUNativeQuantisedPreparedFootprint.h"
@@ -211,24 +212,42 @@ namespace llaminar2::cpu::native_quantised
                 placement.allocatorDevice(),placement.storagePlacement(),CPUStorageInitialization::Uninitialized).allocate(original_memory)
             : placement.allocate<uint8_t>(geometry.native_bytes);
         initializeNativeWindowOutput(*fmt,N,K,placement,out);
-        const int group_blocks=fmt->is_superblock?8:1;
-        const size_t groups=(size_t(blocks_per_row)+group_blocks-1)/group_blocks;
-        auto bytes=std::span<std::byte>(reinterpret_cast<std::byte*>(scratch.data()),scratch.size());
-        if(geometry.maximum_units_per_window>=groups)
+        bool used_fast_path = false;
+        if (weights->raw_data() != nullptr && (K % 32) == 0)
         {
-            const int rows_per_window=static_cast<int>(std::min(size_t{64},geometry.maximum_units_per_window/groups));
-            for(int row=0;row<N;row+=rows_per_window)
-                appendNativeWeightGroups(*unpackable,*fmt,K,row_start+row,0,std::min(rows_per_window,N-row),
-                    blocks_per_row,row,0,bytes,out);
+            const size_t group_elems = nativeQuantisedSourceBlockElements(*fmt);
+            const size_t group_bytes = native_block_bytes_for_format(fmt->codebook_id, fmt->is_superblock);
+            if (group_elems > 0u && group_bytes > 0u && (size_t(K) % group_elems) == 0u)
+            {
+                const size_t row_bytes = (size_t(K) / group_elems) * group_bytes;
+                const auto *raw_base = static_cast<const std::byte *>(weights->raw_data()) +
+                    size_t(row_start) * row_bytes;
+                used_fast_path = tryFastRepackNativeWindow(
+                    weights->native_type(), N, K, /*destination_row=*/0, /*destination_kb=*/0,
+                    std::span<const std::byte>(raw_base, size_t(N) * row_bytes), out, /*allow_omp=*/true);
+            }
         }
-        else
+        if (!used_fast_path)
         {
-            // Even one full source row may exceed the cap. Visit native
-            // K groups in order, without rebuilding a row-sized shadow.
-            const int blocks_per_window=static_cast<int>(geometry.maximum_units_per_window)*group_blocks;
-            for(int row=0;row<N;++row)for(int kb=0;kb<blocks_per_row;kb+=blocks_per_window)
-                appendNativeWeightGroups(*unpackable,*fmt,K,row_start+row,kb,1,
-                    std::min(blocks_per_window,blocks_per_row-kb),row,kb,bytes,out);
+            const int group_blocks=fmt->is_superblock?8:1;
+            const size_t groups=(size_t(blocks_per_row)+group_blocks-1)/group_blocks;
+            auto bytes=std::span<std::byte>(reinterpret_cast<std::byte*>(scratch.data()),scratch.size());
+            if(geometry.maximum_units_per_window>=groups)
+            {
+                const int rows_per_window=static_cast<int>(std::min(size_t{64},geometry.maximum_units_per_window/groups));
+                for(int row=0;row<N;row+=rows_per_window)
+                    appendNativeWeightGroups(*unpackable,*fmt,K,row_start+row,0,std::min(rows_per_window,N-row),
+                        blocks_per_row,row,0,bytes,out);
+            }
+            else
+            {
+                // Even one full source row may exceed the cap. Visit native
+                // K groups in order, without rebuilding a row-sized shadow.
+                const int blocks_per_window=static_cast<int>(geometry.maximum_units_per_window)*group_blocks;
+                for(int row=0;row<N;++row)for(int kb=0;kb<blocks_per_row;kb+=blocks_per_window)
+                    appendNativeWeightGroups(*unpackable,*fmt,K,row_start+row,kb,1,
+                        std::min(blocks_per_window,blocks_per_row-kb),row,kb,bytes,out);
+            }
         }
         out.sealPublication();
         return true;

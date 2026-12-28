@@ -793,6 +793,7 @@ namespace llaminar2::cpu::native_quantised
 
     void CPUNativeQuantisedGemmKernel::releaseWeights()
 {
+        retained_lm_head_shadow_slab_.reset();
         {
             CPUNativeQuantisedPackedWeights empty;
             packed_ = std::move(empty);

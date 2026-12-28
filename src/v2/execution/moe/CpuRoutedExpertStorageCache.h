@@ -170,6 +170,7 @@ namespace llaminar2
         [[nodiscard]] std::size_t perWorkerReadBufferBytes() const noexcept { return per_worker_read_buf_bytes_; }
         [[nodiscard]] std::size_t perWorkerRepackScratchBytes() const noexcept { return per_worker_repack_scratch_bytes_; }
         [[nodiscard]] std::size_t ioRingReadSlots() const noexcept { return io_ring_read_slots_; }
+        [[nodiscard]] std::size_t repackScratchSlots() const noexcept { return repack_scratch_slots_; }
         [[nodiscard]] std::size_t stagingBytes() const noexcept { return staging_bytes_; }
         [[nodiscard]] std::size_t metadataBytes() const noexcept { return metadata_bytes_; }
         [[nodiscard]] std::size_t totalAdmittedBytes() const noexcept
@@ -190,6 +191,7 @@ namespace llaminar2
         std::size_t per_worker_read_buf_bytes_ = 0;
         std::size_t per_worker_repack_scratch_bytes_ = 0;
         std::size_t io_ring_read_slots_ = 0;
+        std::size_t repack_scratch_slots_ = 0;
         std::size_t staging_bytes_ = 0;
         std::size_t metadata_bytes_ = 0;
     };
@@ -363,10 +365,57 @@ namespace llaminar2
         void prefetchHashRoutedLayers(std::span<const std::int32_t> token_ids);
 
         /**
-         * @brief Tier 3: speculatively predict and prefetch @p next_layer experts using layer L's hidden state.
+         * @brief H-OPT (arXiv:2612.35846): publish speculative draft horizon `[base, draft_1..draft_Kd]`
+         *        before target verification to drive tiered next-use eviction and budgeted horizon prefetch.
          *
-         * Computes `hidden @ W_gate_{next_layer}^T` for small batches (`rows <= 8`) and enqueues
-         * missed experts at low speculative priority into non-polluting probation/free slots.
+         * Maps token position `d` to target-step offset `j(d) = d / (verify_depth + 1)` and logical access
+         * time `tau(d, l) = L * (step_id + j(d)) + l`, populating exact hash-routed layers (e.g. DSV4
+         * layers 0..2) across all drafted tokens (`K_d >= K_v`) plus online token-routing priors for
+         * score-routed layers, and immediately enqueueing exact `j == 0` prefetches before layer 0 starts.
+         *
+         * @param step_id Monotonically increasing target verification step ordinal.
+         * @param verify_depth Number of drafted tokens verified in the upcoming target step (`K_v >= 0`).
+         * @param horizon_tokens Anchor token at index 0 followed by `K_d >= K_v` drafted tokens.
+         * @param draft_confidences Optional per-token confidences aligned with @p horizon_tokens (empty = 1.0).
+         */
+        void publishDraftHorizon(
+            std::uint64_t step_id,
+            int verify_depth,
+            std::span<const std::int32_t> horizon_tokens,
+            std::span<const float> draft_confidences = {});
+
+        /**
+         * @brief Record the active step's input token IDs for online `(token_id, layer) -> experts` learning
+         *        during prefill or non-speculative decode.
+         */
+        void setActiveStepTokens(
+            std::span<const std::int32_t> token_ids,
+            CpuRoutedExpertAccessPhase phase);
+
+        /**
+         * @brief Observe actual target routing for @p layer_idx to train the zero-sidecar online
+         *        token-routing prior and advance H-OPT's logical clock and overrun controller.
+         *
+         * @param layer_idx Model-global layer index.
+         * @param routing_expert_ids Flat `[rows, top_k]` selected expert IDs for this layer.
+         * @param rows Number of tokens in this step (`seq_len`).
+         * @param top_k Experts per token.
+         * @param phase Execution phase (Prefill/Decode/Verifier).
+         */
+        void observeLayerRouting(
+            int layer_idx,
+            const int *routing_expert_ids,
+            int rows,
+            int top_k,
+            CpuRoutedExpertAccessPhase phase);
+
+        /**
+         * @brief Tier 3 + H-OPT: speculatively predict and budget-prefetch upcoming experts using layer L's hidden state.
+         *
+         * Projects `hidden @ W_gate_{next_layer}^T` to populate H-OPT `nu_top` (top-k) and `nu_sec` (ranks
+         * `k+1..4k`), checks preceding prefetch batch completion for H-OPT overrun feedback, and dispatches
+         * up to `b_l = floor(s * W_l / c)` nonresident candidates ordered by earliest `nu_top` (including
+         * future-step draft-horizon experts at the end of the final layer).
          */
         void prefetchSpeculativeFromHidden(
             int next_layer,
@@ -386,6 +435,9 @@ namespace llaminar2
         /** @brief Test-only deterministic fault injection: return false or throw to simulate a fatal storage read error. */
         using FaultInjector = std::function<void(int layer_idx, int expert_id, const char *role)>;
         void setFaultInjectorForTest(FaultInjector injector);
+
+        /** @brief Test-only helper: inspect whether `(layer_idx, expert_id)` is currently resident in RAM. */
+        [[nodiscard]] bool isResidentForTest(int layer_idx, int expert_id) const noexcept;
 
         /** @return Coherent snapshot of lifetime storage, cache, and prefetch telemetry. */
         [[nodiscard]] CpuRoutedExpertStorageStats stats() const;

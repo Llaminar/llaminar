@@ -70,6 +70,65 @@ inline void initializeNativeWindowOutput(const NativeQuantisedFormatInfo& format
 }
 
 /**
+ * @brief Direct raw-GGUF-to-interleaved fast path for 64-row-aligned full-K windows.
+ *
+ * Produces byte-identical (`memcmp == 0`) interleaved output to `appendNativeWeightGroups()`
+ * across all 23 cataloged native quantised codebooks without per-window TensorFactory
+ * construction, virtual `packVnniBlock()` dispatch, or per-group scratch zeroing.
+ *
+ * @return true if handled directly; false to fall back to `appendNativeWeightGroups()`.
+ */
+inline bool tryFastRepackNativeWindow(
+    TensorType original_type,
+    int rows,
+    int columns,
+    int destination_row,
+    int destination_kb,
+    std::span<const std::byte> native,
+    CPUNativeQuantisedPackedWeights &out,
+    bool allow_omp = true)
+{
+    if (rows <= 0 || columns <= 0 || destination_row < 0 || destination_kb != 0 ||
+        (destination_row & 63) != 0 || columns != out.K || (columns & 31) != 0 ||
+        destination_row + rows > out.N ||
+        ((rows & 63) != 0 && destination_row + rows != out.N) ||
+        out.superblock_phase != 0 ||
+        out.native_interleaved.size() != out.preparedBytes())
+    {
+        return false;
+    }
+    const size_t chunk0 = static_cast<size_t>(destination_row) / 64u;
+    const size_t chunk_count = static_cast<size_t>(rows + 63) / 64u;
+    const size_t row_chunk_stride = out.geometry().rowBytes();
+    const size_t byte_off = chunk0 * row_chunk_stride;
+    const size_t byte_len = chunk_count * row_chunk_stride;
+    if (byte_off > out.native_interleaved.size() ||
+        byte_len > out.native_interleaved.size() - byte_off)
+    {
+        return false;
+    }
+
+    CPUNativeQuantisedPackedWeights sub_meta{};
+    sub_meta.N = rows;
+    sub_meta.K = out.K;
+    sub_meta.N_padded = static_cast<int>(chunk_count * 64u);
+    sub_meta.blocks_per_row = out.blocks_per_row;
+    sub_meta.payload_bytes = out.payload_bytes;
+    sub_meta.codebook_id = out.codebook_id;
+    sub_meta.is_asymmetric = out.is_asymmetric;
+    sub_meta.is_superblock = out.is_superblock;
+    sub_meta.encoding = out.encoding;
+    sub_meta.data_stride = out.data_stride;
+    sub_meta.interleaved_block_stride = out.interleaved_block_stride;
+    sub_meta.superblock_phase = 0;
+
+    const auto interleaved = out.native_interleaved.beginRewrite();
+    return tryFastRepackInPlaceFromRawNative(
+        original_type, rows, columns, native, sub_meta,
+        interleaved.subspan(byte_off, byte_len), allow_omp);
+}
+
+/**
  * @brief Append actual source rows/native groups into their one final destination.
  * @param source Actual readable native source/window object, not whole-parent metadata.
  * @param format Same original source descriptor used to initialize output and scratch.
