@@ -69,6 +69,44 @@ namespace
             if (lane < 8u) held_columns::copy16(to.exponent[slot][warp * 4u + (lane >> 1)] + (lane & 1u) * 16u, w.exponent + (firstPacket(batch, warp) + (lane >> 1)) * kMiddlePitch + first + (lane & 1u) * 16u);
             held_columns::closeGroup();
         }
+        /** @brief Direct __ldg read of 4 MXFP4 packets + exponents into registers (bypasses HalfTileRing smem round-trip). */
+        __device__ __forceinline__ float addBatchDirect(const Pointers &matrix, unsigned first, const HalfTileRing &ring, unsigned side, unsigned batch, float sum)
+        {
+            const Plane w = plane(matrix);
+            const unsigned t = threadIdx.x, warp = t >> 5, lane = t & 31u, k = firstPacket(batch, warp);
+            const std::size_t off0 = std::size_t(k) * kMiddlePitch + first + lane;
+            const std::size_t off1 = off0 + kMiddlePitch;
+            const std::size_t off2 = off1 + kMiddlePitch;
+            const std::size_t off3 = off2 + kMiddlePitch;
+            const int4 p0 = __ldg(w.payload + off0);
+            const int4 p1 = __ldg(w.payload + off1);
+            const int4 p2 = __ldg(w.payload + off2);
+            const int4 p3 = __ldg(w.payload + off3);
+            const unsigned char e0 = __ldg(w.exponent + off0);
+            const unsigned char e1 = __ldg(w.exponent + off1);
+            const unsigned char e2 = __ldg(w.exponent + off2);
+            const unsigned char e3 = __ldg(w.exponent + off3);
+            sum = __fadd_rn(sum, contribution(ring.row[side].input[k], ring.row[side].scale[k], p0, e0));
+            sum = __fadd_rn(sum, contribution(ring.row[side].input[k + 1u], ring.row[side].scale[k + 1u], p1, e1));
+            sum = __fadd_rn(sum, contribution(ring.row[side].input[k + 2u], ring.row[side].scale[k + 2u], p2, e2));
+            sum = __fadd_rn(sum, contribution(ring.row[side].input[k + 3u], ring.row[side].scale[k + 3u], p3, e3));
+            return sum;
+        }
+        /** @brief Direct __ldg read of one routed Down matrix pair (bypasses s.ring[6] smem round-trip). */
+        template <class Activations>
+        __device__ __forceinline__ void downPartialDirect(const Activations &d, unsigned r, const Pointers &matrix, unsigned stripe, float (&to)[16][16])
+        {
+            const Plane w = plane(matrix);
+            const unsigned part = threadIdx.x >> 4, lane = threadIdx.x & 15u, k = 2u * part;
+            const std::size_t off0 = std::size_t(k) * 4096u + stripe * 16u + lane;
+            const std::size_t off1 = off0 + 4096u;
+            const int4 p0 = __ldg(w.payload + off0);
+            const int4 p1 = __ldg(w.payload + off1);
+            const unsigned char e0 = __ldg(w.exponent + off0);
+            const unsigned char e1 = __ldg(w.exponent + off1);
+            const float first = __fadd_rn(0.f, contribution(d.input[r][k], d.scale[r][k], p0, e0));
+            to[part][lane] = __fadd_rn(first, contribution(d.input[r][k + 1u], d.scale[r][k + 1u], p1, e1));
+        }
         /** @return @p sum plus the four packets of this thread, in ascending order. */
         __device__ __forceinline__ float addBatch(const HalfTileRing &ring, unsigned side, unsigned batch, float sum)
         {
@@ -283,36 +321,30 @@ const auto request = [&](unsigned row) {
                 if (!t) rs.side = 0u;
                 __syncthreads();
                 prepare(0u);
-                request(0u, 0u);
-                request(0u, 1u);
 #pragma unroll 1
                 while (exists(0u))
                 {
                     {
                         float sum = 0.f;
+                        const unsigned firstCol = (job(0u) % Rows::kJobsPerRow >> 1 & 31u) * 32u;
 #pragma unroll 1
                         for (unsigned batch = 0; batch < 4u; ++batch)
                         {
                             unsigned next = 0u;
-                            if (!batch && !threadIdx.x) // Its number is there before the batch is computed.
-                            {
+                            if (!batch && !threadIdx.x)
                                 next = Rows::kWorkers + atomicAdd(flow::Phase{banks[0].signals, parked(s, 1)}.counter(Dealt), 1u);
-                            }
-                            held_columns::awaitAllBut<1>();
-                            __syncwarp(); // The exponents were copied by other threads of this warp.
-                            sum = addBatch(halfTiles(s), side(0u), batch, sum);
+                            sum = addBatchDirect(rs.matrix[side(0u)], firstCol, halfTiles(s), side(0u), batch, sum);
                             if (batch & 1u)
                             {
                                 halfTiles(s).part[(threadIdx.x >> 5) + (batch >> 1) * 8u][threadIdx.x & 31u] = sum;
                                 sum = 0.f;
                             }
                             if (!batch && !threadIdx.x) rs.row = next;
-                            // Now the slot is free: nobody else reads this warp's part of it. Barriers of the block took more time than the products, so there is only one, with
-                            // which everybody sees the next job. prepare() ends with another one if that job exists, so its matrix is known before batch 2 requests it.
-                            if (batch == 1u) __syncthreads();
-                            else __syncwarp();
-                            request(batch >> 1, batch ^ 2u);
-                            if (batch == 1u) prepare(1u);
+                            if (batch == 1u)
+                            {
+                                __syncthreads();
+                                prepare(1u);
+                            }
                         }
                     }
                     __syncthreads(); // All partials are complete.
@@ -425,9 +457,6 @@ const auto request = [&](unsigned row) {
                     rs.side = 0u;
                 }
                 __syncthreads();
-                // The weights do not depend on the activations: those of the first job travel while the last half tiles of its row are computed elsewhere.
-#pragma unroll 1
-                for (unsigned r = 0; r < kRoutes; ++r) hold(0u, r);
                 // The sums of the attention outputs use the same communicators. Their retirement, which precedes Coefficients, opens the exchanges of these sums.
                 flow::Phase{banks[0].signals, parked(s, 1)}.awaitBoth(SharedOut, kStripes, Coefficients, rows);
                 if (exists(0u))
@@ -440,25 +469,17 @@ const auto request = [&](unsigned row) {
                 {
                     if (!t) rs.row = deal();
                     __syncthreads();
-                    // The activations of the next job travel during this one if it belongs to another row, whose half tiles must be complete then.
                     const auto turns = [&] { return exists(1u) && Rows::downRow(job(1u)) != Rows::downRow(job(0u)); };
                     if (turns()) flow::Phase{banks[0].signals, parked(s, 1)}.await(RowGates + Rows::downRow(job(1u)), kTiles);
                     {
                         RoutedPart next = requestRouted(table[Rows::downRow(job(turns() ? 1u : 0u))]);
-                        const float shared = t < 16u ? table[Rows::downRow(job(0u))].sharedFloating.output[Rows::downColumn(job(0u)) + t] : 0.f;
+                        const unsigned curRow = Rows::downRow(job(0u)), curStripe = Rows::downColumn(job(0u)) / 16u;
+                        const float shared = t < 16u ? table[curRow].sharedFloating.output[curStripe * 16u + t] : 0.f;
+                        if (t < 16u) rs.sharedOut[t] = shared;
 #pragma unroll 1
-                        for (unsigned r = 0; r < kRoutes; r += 2u)
-                        {
-                            held_columns::awaitAllBut<kRoutes - 2u>(); // Six matrices are on their way, the oldest two are next.
-                            if (!r && t < 16u) rs.sharedOut[t] = shared;
-                            __syncwarp(); // As in Gate/Up: slots and partials of the warps are disjoint.
-                            downPartial(activationsOf(s, side(0u)), r, s.ring[r], s.down.part[r]);
-                            downPartial(activationsOf(s, side(0u)), r + 1u, s.ring[r + 1u], s.down.part[r + 1u]);
-                            __syncwarp();
-                            hold(1u, r);
-                            hold(1u, r + 1u);
-                            if (!r && turns()) storeRouted(next, activationsOf(s, side(1u)));
-                        }
+                        for (unsigned r = 0; r < kRoutes; ++r)
+                            downPartialDirect(activationsOf(s, side(0u)), r, downRows(s).routed[curRow][r], curStripe, s.down.part[r]);
+                        if (turns()) storeRouted(next, activationsOf(s, side(1u)));
                     }
                     __syncthreads(); // foldRoutes() reads the partials of all warps.
                     const float routed = foldRoutes(s.down, downRows(s).order[Rows::downRow(job(0u))]);
