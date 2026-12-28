@@ -2443,7 +2443,9 @@ namespace llaminar2
 
     std::string OrchestrationRunner::oneAtATimeServingRefusal() const
     {
-        return oneAtATimeGPUDrafterRefusal(plan_.speculation && plan_.speculation->method() == DrafterMethod::DSparkBlock &&
+        return oneAtATimeGPUDrafterRefusal(plan_.speculation &&
+                                           (plan_.speculation->method() == DrafterMethod::DSparkBlock ||
+                                            plan_.speculation->method() == DrafterMethod::LearnedNextN) &&
                                            primaryDeviceId().is_gpu(), no_paged_pool_reason_);
     }
 
@@ -3054,7 +3056,9 @@ namespace llaminar2
 
     void OrchestrationRunner::requestGPUServingGroup(DevicePlanConfig &card, int cards, std::optional<std::size_t> most_bytes, const std::optional<PagedKVTierLimits> &lower_tier)
     {
-        const int drafts = (plan_.speculation && plan_.speculation->method() == DrafterMethod::DSparkBlock)
+        const int drafts = (plan_.speculation &&
+                            (plan_.speculation->method() == DrafterMethod::DSparkBlock ||
+                             plan_.speculation->method() == DrafterMethod::LearnedNextN))
             ? gpuServingDrafts(plan_.speculation->comparisons()) : 0;
         const std::string refusal = declareGPUServingGroup(card, {.profile = planningModelMetadata().memoryProfile(),
             .seats = plan_.runtime.gpu_serving_group_seats, .block_size = plan_.runtime.prefix_cache.block_size,

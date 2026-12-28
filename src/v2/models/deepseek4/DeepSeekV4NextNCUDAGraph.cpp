@@ -13,6 +13,7 @@
 #include "execution/compute_stages/stages/GEMMStage.h"
 #include "execution/compute_stages/stages/deepseek4/DeepSeekV4PrimitiveStage.h"
 #include "kernels/cuda/ops/CUDANextNInput.h"
+#include "kernels/common/ServingStepRules.h"
 #include "memory/BufferArena.h"
 #ifdef HAVE_CUDA
 #include "backends/BackendManager.h"
@@ -776,6 +777,210 @@ std::unique_ptr<IComputeStage> NextNCUDAGraph::makeServingPieceStage(
     return std::make_unique<ContextStage>(std::move(owner), std::move(sealed), footprint, std::move(scratch), std::move(record));
 #else
     (void)owner; (void)target; (void)arena; (void)capacity; (void)count; (void)tokens; (void)positions; (void)seat; (void)seatCount; (void)rings;
+    throw std::invalid_argument("DeepSeek-V4 NextN CUDA graph needs a CUDA build");
+#endif
+}
+
+std::unique_ptr<IComputeStage> NextNCUDAGraph::makeServingDecodeStage(
+    std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, const FrozenModelWeightSet &target, BufferArena &arena,
+    int maxRows, int width, const serving_step::Window *window, const std::int32_t *windowTokens,
+    std::uint32_t seatCount, std::uint8_t *rings)
+{
+#ifdef HAVE_CUDA
+    require(owner && maxRows > 0 && width > 0 && width <= maxRows && maxRows % width == 0 &&
+        window && windowTokens && seatCount > 0 && rings,
+        "serving decode append needs arena, window, tokens, seats and rings");
+    const auto &m = owner->manifest();
+    const auto &g = m.block();
+    const auto device = owner->device();
+    auto footprint = quoteContext(m, device);
+    const auto maxRequests = static_cast<std::uint32_t>(maxRows / width);
+    const auto hcWidth = static_cast<std::size_t>(g.hcWidth);
+    const auto native = owner->target_->nativeContextPreparation();
+    require(native != nullptr, "target has no CUDA memory owner");
+    const Arena roots(*owner, arena, native->memory());
+    const auto trunk = roots.f(B::HIDDEN_STATE), ring = roots.i(B::DSPARK_RING);
+    const auto layout = m.contextLayout();
+    require(trunk->size_bytes() >= static_cast<std::size_t>(maxRows) * hcWidth * sizeof(float) &&
+        ring->size_bytes() == layout.ringBytes(), "serving decode source does not cover its admitted rows");
+    const auto words = roots.i(B::NEXTN_ROW_TOKENS), rowPositions = roots.i(B::NEXTN_ROW_POSITIONS);
+    const auto joint = roots.f(B::NEXTN_JOINT), input = roots.f(B::NEXTN_CONTEXT_TRUNK), mix = roots.f(B::NEXTN_CONTEXT_MIX),
+        norm = roots.f(B::NEXTN_CONTEXT_NORM);
+    const auto embedding = targetEmbedding(*owner, target);
+    const auto raw = [&](S role) -> TensorBase & { return *owner->stage(0, role).tensor; };
+    auto &mixer = raw(S::HCAttnFn), &scale = raw(S::HCAttnScale), &base = raw(S::HCAttnBase), &gain = raw(S::AttentionNorm),
+         &kvGain = raw(S::KVNorm);
+
+    // Slice metadata + accepted residuals live in the stage's own device workspace (zero new arena roots).
+    struct SliceStage final : public IComputeStage, public IWorkspaceConsumer
+    {
+        std::shared_ptr<ContextStage> inner;
+        std::shared_ptr<const WorkspaceBufferLease> sliceCount, sliceTokens, slicePositions, sliceSeat, sliceResiduals;
+        WorkspaceRequirements sliceReqs;
+        DeviceWorkspaceManager *ws = nullptr;
+        std::size_t tokensBytes = 0, positionsBytes = 0, residualsBytes = 0;
+        SliceStage(std::shared_ptr<ContextStage> s, int w, std::size_t hcW)
+            : IComputeStage(s->device()), inner(std::move(s)),
+              tokensBytes(static_cast<std::size_t>(w) * sizeof(std::int32_t)),
+              positionsBytes(static_cast<std::size_t>(w) * sizeof(std::int32_t)),
+              residualsBytes(static_cast<std::size_t>(w) * hcW * sizeof(float))
+        {
+            sliceReqs = inner->getWorkspaceRequirements(0, 0, 0);
+            sliceReqs.buffers.emplace_back("nextn.serving.slice.count", sizeof(std::int32_t), 256u, true, WorkspaceExecutionRegime::Any);
+            sliceReqs.buffers.emplace_back("nextn.serving.slice.tokens", tokensBytes, 256u, true, WorkspaceExecutionRegime::Any);
+            sliceReqs.buffers.emplace_back("nextn.serving.slice.positions", positionsBytes, 256u, true, WorkspaceExecutionRegime::Any);
+            sliceReqs.buffers.emplace_back("nextn.serving.slice.seat", sizeof(std::uint32_t), 256u, true, WorkspaceExecutionRegime::Any);
+            sliceReqs.buffers.emplace_back("nextn.serving.slice.residuals", residualsBytes, 256u, true, WorkspaceExecutionRegime::Any);
+        }
+        WorkspaceRequirements getWorkspaceRequirements(int, int, int) const override { return sliceReqs; }
+        void bindWorkspace(DeviceWorkspaceManager *workspace) override { ws = workspace; inner->bindWorkspace(workspace); }
+        DeviceWorkspaceManager *getWorkspace() const override { return ws; }
+        bool hasWorkspace() const override { return ws != nullptr; }
+        bool prepareGraphLaunch(IDeviceContext *ctx, void *stream) override
+        {
+            if (!sliceCount && ws && ws->isAllocated())
+            {
+                sliceCount = ws->retainBuffer("nextn.serving.slice.count", 0, sizeof(std::int32_t));
+                sliceTokens = ws->retainBuffer("nextn.serving.slice.tokens", 0, tokensBytes);
+                slicePositions = ws->retainBuffer("nextn.serving.slice.positions", 0, positionsBytes);
+                sliceSeat = ws->retainBuffer("nextn.serving.slice.seat", 0, sizeof(std::uint32_t));
+                sliceResiduals = ws->retainBuffer("nextn.serving.slice.residuals", 0, residualsBytes);
+            }
+            return inner->prepareGraphLaunch(ctx, stream);
+        }
+        bool execute(IDeviceContext *ctx) override
+        {
+            inner->setGPUStream(requireGPUStream());
+            return inner->execute(ctx);
+        }
+        bool supportsBackend(ComputeBackendType b) const override { return inner->supportsBackend(b); }
+        ComputeStageType type() const override { return inner->type(); }
+        std::string name() const override { return "nextn_cuda_serving_decode_context"; }
+        GraphLaunchPreparationPolicy graphLaunchPreparationPolicy() const override { return inner->graphLaunchPreparationPolicy(); }
+        bool supportsGraphCaptureAfterLaunchPreparation() const override { return inner->supportsGraphCaptureAfterLaunchPreparation(); }
+        bool isGraphCapturable() const override { return inner->isGraphCapturable(); }
+        bool allowsZeroOutput() const override { return true; }
+        bool supportsPaddedPrefillRealLengthContract() const override { return true; }
+        bool supportsLazyPrefillGraphCapturePreflight() const override { return true; }
+        StageBufferContract bufferContract() const override { return inner->bufferContract(); }
+        std::uint64_t graphCaptureVariantSignature() const override { return inner->graphCaptureVariantSignature(); }
+        std::size_t cudaLiveArrivalSites() const noexcept { return inner->cudaLiveArrivalSites(); }
+        StageDumpInfo buildDumpInfoImpl() const override { return inner->getDumpInfo(); }
+    };
+
+    Sealed sealed{.inputs = {trunk, ring}, .outputs = {words, rowPositions, joint, input, mix, norm, ring},
+        .weights = {&mixer, &scale, &base, &gain, &kvGain, owner->global(G::EmbeddingNorm).tensor, owner->global(G::HiddenNorm).tensor},
+        .contract = StageBufferContract::build()
+            .addInput(B::HIDDEN_STATE, "FP32").addInOut(B::DSPARK_RING, "INT32").addOutput(B::NEXTN_ROW_TOKENS, "INT32")
+            .addOutput(B::NEXTN_ROW_POSITIONS, "INT32").addOutput(B::NEXTN_JOINT, "FP32").addOutput(B::NEXTN_CONTEXT_TRUNK, "FP32")
+            .addOutput(B::NEXTN_CONTEXT_MIX, "FP32").addOutput(B::NEXTN_CONTEXT_NORM, "FP32"),
+        .identity = {static_cast<std::uint64_t>(maxRows), static_cast<std::uint64_t>(width), footprint.sites(),
+            reinterpret_cast<std::uintptr_t>(window), reinterpret_cast<std::uintptr_t>(windowTokens),
+            static_cast<std::uint64_t>(seatCount), reinterpret_cast<std::uintptr_t>(rings),
+            reinterpret_cast<std::uintptr_t>(embedding.tensor), reinterpret_cast<std::uintptr_t>(embedding.packed.get())}};
+    if (!embedding.packed) sealed.weights.push_back(embedding.tensor);
+
+    auto *const ringBytesPtr = cells<std::uint8_t>(*ring);
+    auto *const carry = reinterpret_cast<float *>(ringBytesPtr + layout.carryOffset());
+    const auto rows = rowViews(*words, cells<std::int32_t>(*rowPositions), m.window());
+    const auto ringBytes = layout.ringBytes();
+    const std::span<const float> kvGains{cells<const float>(kvGain), static_cast<std::size_t>(m.kvFormat().headDim)};
+    const std::span<std::uint8_t> records{ringBytesPtr, layout.stageBytes()};
+    auto scratch = std::make_shared<ContextStage::Native>();
+    struct SliceHolder { CUDANextNServingSlice slice; };
+    auto holder = std::make_shared<SliceHolder>();
+    auto record = [=, format = m.kvFormat(), rope = m.rope(), eps = m.normEps(), hidden = m.hidden(), win = m.window(),
+                   contextLimit = m.contextLimit(), hc = g.hc, ordinal = device.ordinal,
+                   hcEps = g.hcEps, sinkhornIters = g.sinkhornIterations, vocab = g.vocab,
+                   trunkPtr = cells<const float>(*trunk),
+                   jointInput = cells<const float>(*joint), jointOutput = cells<float>(*input),
+                   mixPtr = cells<float>(*mix), kvInput = cells<float>(*norm),
+                   mixerFmt = weightFormat(mixer), mixerPtr = mixer.gpu_data_ptr(),
+                   scalePtr = cells<const float>(scale), basePtr = cells<const float>(base), gainPtr = cells<const float>(gain),
+                   join = joinOperands(*owner, embedding, rows, m.window(), true, carry, nullptr, cells<float>(*joint))](void *stream) {
+        const auto &n = *scratch;
+        const auto &sl = holder->slice;
+        const CUDANextNCommittedSource committed{.count = sl.count, .tokens = sl.tokens, .positions = sl.positions,
+            .capacity = width, .window = win, .contextLimit = contextLimit, .vocab = vocab};
+        auto joinCall = join;
+        joinCall.residuals = sl.residuals;
+        const RowExtent extent{win, rows.counts};
+        const GroupedProjectionArgs mixing{.extent = extent, .groups = 1, .rank = hc, .groupWidth = static_cast<int>(hcWidth),
+            .format = mixerFmt, .weight = mixerPtr, .input = jointOutput, .output = mixPtr};
+        const HCReadArgs read{.extent = extent, .hc = hc, .hidden = hidden, .head = true, .normEps = eps, .hcEps = hcEps,
+            .sinkhornIters = sinkhornIters, .trunk = jointOutput, .mixes = mixPtr,
+            .scale = scalePtr, .base = basePtr, .gain = gainPtr,
+            .outputEps = eps, .output = kvInput};
+        for (std::uint32_t req = 0; req < maxRequests; ++req)
+        {
+            recordCUDANextNServingSlice(&window->settled, window->settle_row, window->settle_seat, &window->settle_width,
+                window->position, windowTokens, trunkPtr, req, width, maxRows, hcWidth, sl, stream);
+            recordCUDANextNSeatRingCopy(rings, sl.seat, ringBytes, ringBytesPtr, nullptr, 0, stream, sl.count);
+            recordCUDANextNCommittedRows(committed, rows, hc, stream);
+            CUDACountedLaunches launches;
+            auto *const chain = n.joint->quantized() || n.kv->quantized() ? nullptr : &launches;
+            recordCUDANextNJoin(joinCall, stream, chain);
+            const CommittedProjectionRows streams{rows.counts + 1, footprint.streams, footprint.streams, hc == kDSparkForkedRows && hidden % 2048 == 0 ? hidden : 0};
+            const CommittedProjectionRows keys{rows.counts, win, win};
+            if (n.joint->quantized()) n.joint->recordPack(streams, jointInput, n.scratch, ordinal, stream);
+            n.joint->recordRows(streams, jointInput, n.scratch, jointOutput, ordinal, stream, chain);
+            recordCUDADeepSeekV4NextNContextRead(mixing, read, stream, chain);
+            if (n.kv->quantized()) n.kv->recordPack(keys, kvInput, n.scratch, ordinal, stream);
+            const auto tiles = n.kv->recordTiles(keys, kvInput, n.scratch, static_cast<float *>(n.latent->data()), ordinal, stream, chain);
+            const DSparkCommittedSuffixKVArgs publication{{rows.counts, rows.positions, win, win, contextLimit}, format, rope, eps, kvGains,
+                {tiles.data, static_cast<std::size_t>(win) * n.kv->columns() * tiles.planes}, tiles.planes, records};
+            recordCUDADeepSeekV4DSparkCommittedSuffixKV(std::span{&publication, 1u}, stream, chain);
+            recordCUDANextNCarry(sl.count, width, joinCall.residuals, carry, hcWidth, stream, chain);
+            if (chain) chain->record(stream);
+            recordCUDANextNSeatRingStore(ringBytesPtr, ringBytes, rings, sl.seat, stream, sl.count);
+        }
+    };
+    auto inner = std::make_shared<ContextStage>(std::move(owner), std::move(sealed), footprint, std::move(scratch), std::move(record));
+    struct BoundSliceStage final : public IComputeStage, public IWorkspaceConsumer
+    {
+        std::unique_ptr<SliceStage> impl;
+        std::shared_ptr<SliceHolder> holder;
+        BoundSliceStage(std::unique_ptr<SliceStage> s, std::shared_ptr<SliceHolder> h) : IComputeStage(s->device()), impl(std::move(s)), holder(std::move(h)) {}
+        WorkspaceRequirements getWorkspaceRequirements(int a, int b, int c) const override { return impl->getWorkspaceRequirements(a, b, c); }
+        void bindWorkspace(DeviceWorkspaceManager *w) override { impl->bindWorkspace(w); }
+        DeviceWorkspaceManager *getWorkspace() const override { return impl->getWorkspace(); }
+        bool hasWorkspace() const override { return impl->hasWorkspace(); }
+        bool prepareGraphLaunch(IDeviceContext *ctx, void *stream) override
+        {
+            const bool ok = impl->prepareGraphLaunch(ctx, stream);
+            if (ok)
+            {
+                holder->slice = {
+                    .count = static_cast<std::int32_t *>(impl->sliceCount->data()),
+                    .tokens = static_cast<std::int32_t *>(impl->sliceTokens->data()),
+                    .positions = static_cast<std::int32_t *>(impl->slicePositions->data()),
+                    .seat = static_cast<std::uint32_t *>(impl->sliceSeat->data()),
+                    .residuals = static_cast<float *>(impl->sliceResiduals->data()),
+                };
+            }
+            return ok;
+        }
+        bool execute(IDeviceContext *ctx) override
+        {
+            impl->setGPUStream(requireGPUStream());
+            return impl->execute(ctx);
+        }
+        bool supportsBackend(ComputeBackendType b) const override { return impl->supportsBackend(b); }
+        ComputeStageType type() const override { return impl->type(); }
+        std::string name() const override { return impl->name(); }
+        GraphLaunchPreparationPolicy graphLaunchPreparationPolicy() const override { return impl->graphLaunchPreparationPolicy(); }
+        bool supportsGraphCaptureAfterLaunchPreparation() const override { return impl->supportsGraphCaptureAfterLaunchPreparation(); }
+        bool isGraphCapturable() const override { return impl->isGraphCapturable(); }
+        bool allowsZeroOutput() const override { return true; }
+        bool supportsPaddedPrefillRealLengthContract() const override { return true; }
+        bool supportsLazyPrefillGraphCapturePreflight() const override { return true; }
+        StageBufferContract bufferContract() const override { return impl->bufferContract(); }
+        std::uint64_t graphCaptureVariantSignature() const override { return impl->graphCaptureVariantSignature(); }
+        StageDumpInfo buildDumpInfoImpl() const override { return impl->getDumpInfo(); }
+    };
+    return std::make_unique<BoundSliceStage>(std::make_unique<SliceStage>(std::move(inner), width, hcWidth), std::move(holder));
+#else
+    (void)owner; (void)target; (void)arena; (void)maxRows; (void)width; (void)window; (void)windowTokens; (void)seatCount; (void)rings;
     throw std::invalid_argument("DeepSeek-V4 NextN CUDA graph needs a CUDA build");
 #endif
 }

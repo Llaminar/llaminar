@@ -62,8 +62,6 @@ std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements> DeepSeekV4DSparkCUDA
                 activations.push_back(entry);
     };
     const bool nextn = manifest.method() == DrafterMethod::LearnedNextN;
-    if (serving && nextn)
-        throw std::invalid_argument("DeepSeek-V4 GPU serving speculation currently requires a DSpark block drafter");
     std::optional<unsigned> half;
     bool splitLayer = false;
 #ifdef HAVE_CUDA
@@ -90,9 +88,17 @@ std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements> DeepSeekV4DSparkCUDA
     {
         // In paged GPU serving, DeepSeekV4ServingRows owns the decode verifier workspace & local logits,
         // GPUServingRegionBank owns per-seat drafter rings, and the serving window owns anchor/proposals.
-        // Only the HC tape and transient draft-graph activations live on this arena.
-        append(std::array{DeepSeekV4Graph::declareCUDAPrefillHCTape(manifest, participant.device)});
-        append(DSparkCUDADraftGraph::declareActivations(manifest, participant.device, compact.proposalSupport));
+        if (nextn)
+        {
+            append(std::array{DSparkCUDACommittedContext::declareRing(manifest, participant.device)});
+            append(NextNCUDAGraph::declareActivations(manifest, participant.device, std::max(1, targetRows - 1)));
+        }
+        else
+        {
+            // Only the HC tape and transient draft-graph activations live on this arena.
+            append(std::array{DeepSeekV4Graph::declareCUDAPrefillHCTape(manifest, participant.device)});
+            append(DSparkCUDADraftGraph::declareActivations(manifest, participant.device, compact.proposalSupport));
+        }
     }
     else
     {

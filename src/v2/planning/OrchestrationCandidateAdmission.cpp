@@ -439,7 +439,8 @@ namespace llaminar2
                         if (const std::string refusal = gpuServingLowerTierLimits(serving.prefix_cache, config.benchmark_mode, lower_tier); !refusal.empty())
                             throw std::invalid_argument(refusal);
                         const auto *drafter = ranks[index].speculation ? &*ranks[index].speculation : nullptr;
-                        const int drafts = drafter && drafter->method() == DrafterMethod::DSparkBlock ? gpuServingDrafts(drafter->comparisons()) : 0;
+                        const int drafts = drafter && (drafter->method() == DrafterMethod::DSparkBlock || drafter->method() == DrafterMethod::LearnedNextN)
+                            ? gpuServingDrafts(drafter->comparisons()) : 0;
                         inputs.local_capacity.declare_serving = [&, lower_tier, drafts](DevicePlanConfig &card, int cards) {
                             // Price the smallest session (one context, zero checkpoints) so routed experts fit first;
                             // runtime admission then gives the remaining device memory to the shared pool.

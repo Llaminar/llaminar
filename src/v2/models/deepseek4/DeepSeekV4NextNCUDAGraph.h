@@ -24,6 +24,7 @@ class FrozenModelWeightSet;
 class IKVCache;
 }
 
+namespace llaminar2::serving_step { struct Window; }
 namespace llaminar2::deepseek4
 {
 class DeepSeekV4DrafterManifest;
@@ -79,6 +80,20 @@ public:
         std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, const FrozenModelWeightSet &target, BufferArena &arena,
         int capacity, const std::int32_t *count, const std::int32_t *tokens, const std::int32_t *positions,
         const std::uint32_t *seat, std::uint32_t seatCount, std::uint8_t *rings);
+
+    /**
+     * @brief Build a serving decode/verifier context append updating each settled request's ring + carry in @p rings.
+     * @param maxRows Total rows in the target body (maxRequests * maxWidth).
+     * @param width Rows per request in this body (1 for plain decode, drafts+1 for verifier).
+     * @param window Device serving window holding settled/settle_row/settle_seat/settle_width/position.
+     * @param windowTokens Device token IDs of the target body [maxRows].
+     * @param seatCount Total seats in @p rings.
+     * @param rings Contiguous per-seat ring+carry storage (stride = manifest.contextLayout().ringBytes()).
+     */
+    [[nodiscard]] static std::unique_ptr<IComputeStage> makeServingDecodeStage(
+        std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, const FrozenModelWeightSet &target, BufferArena &arena,
+        int maxRows, int width, const serving_step::Window *window, const std::int32_t *windowTokens,
+        std::uint32_t seatCount, std::uint8_t *rings);
 
     /** @brief Device controls and contiguous per-seat rings (stageBytes + carryBytes each) bound for GPU serving. */
     struct ServingDraftBinding

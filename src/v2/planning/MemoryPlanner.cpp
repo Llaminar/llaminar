@@ -3465,7 +3465,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             session.state_spans = static_cast<std::uint32_t>(gpu_serving_own_state->regions.size());
             session.hidden_width = 0u;
             session.block_drafts = (cfg.dspark_cuda && request.drafts)
-                ? static_cast<std::uint32_t>(cfg.dspark_cuda->weights().manifest().blockSize()) : 0u;
+                ? static_cast<std::uint32_t>(cfg.dspark_cuda->weights().manifest().proposalLimit()) : 0u;
             session.counted_pieces = servingCountedPieces(profile);
             if (profile.deepseek_v4->image_bank_rows)
             {

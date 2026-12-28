@@ -567,7 +567,8 @@ namespace llaminar2
         const bool paged_gpu_serving = config.servesRequests() &&
             placement == deepseek4::SpeculativePlacement::LocalCUDATensorParallel &&
             gpuServingRefusal({.serving = true, .cuda_cards = static_cast<int>(cards), .drafter = true,
-                .block_drafter = pair.method == DrafterMethod::DSparkBlock, .architecture = model.memoryProfile().architecture}).empty();
+                .block_drafter = pair.method == DrafterMethod::DSparkBlock || pair.method == DrafterMethod::LearnedNextN,
+                .architecture = model.memoryProfile().architecture}).empty();
         if ((!paged_gpu_serving && config.batch_size != 1) || config.mtp.max_request_batch != 1)
             return "it serves one request at a time";
         // Cards that each hold a shard of every expert have no other place for one, so the default of dynamic maintenance has nothing to do there.
@@ -905,7 +906,8 @@ namespace llaminar2
             auto &runtime = rank_plan.runtime;
             runtime.gpu_serving_group_refusal = gpuServingRefusal({.serving = true, .cuda_cards = static_cast<int>(rank_plan.local_tp_devices.size()),
                 .mtp = retainsMTPGraphCapacity(runtime.mtp), .drafter = static_cast<bool>(speculation),
-                .block_drafter = speculation && speculation->method() == DrafterMethod::DSparkBlock, .architecture = profile.architecture});
+                .block_drafter = speculation && (speculation->method() == DrafterMethod::DSparkBlock || speculation->method() == DrafterMethod::LearnedNextN),
+                .architecture = profile.architecture});
             if (runtime.gpu_serving_group_refusal.empty()) runtime.gpu_serving_group_seats = std::exchange(runtime.batch_size, 1);
         }
         if (profile.deepseek_v4 && rank_plan.usesLocalTP() && overlay && usesNativeSharedExpertTP(overlay))

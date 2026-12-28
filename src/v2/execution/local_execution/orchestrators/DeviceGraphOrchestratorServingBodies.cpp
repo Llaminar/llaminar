@@ -17,6 +17,7 @@
 #include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDACommittedContext.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDADraftGraph.h"
+#include "models/deepseek4/DeepSeekV4NextNCUDAGraph.h"
 #include "models/deepseek4/DeepSeekV4Graph.h"
 #include "models/deepseek4/DeepSeekV4ServingRows.h"
 #include "models/deepseek4/DeepSeekV4VerifierUndoStage.h"
@@ -63,11 +64,25 @@ GraphBuildResult DeviceGraphOrchestrator::buildServingPredictorGraph(const Forwa
                 return GraphBuildResult("DeepSeek-V4 serving drafter lost its per-seat ring region");
             rings[stage] = reinterpret_cast<std::uint8_t *>(model_state.regions[idx]);
         }
+        const bool is_nextn = m.method() == DrafterMethod::LearnedNextN;
         if (!kv_only)
         {
             const auto *frozen = dspark_cuda_cold_->members() > 1 ? decode_replicated_dense_weight_set_.get() : frozenWeightSet();
             if (!frozen) return GraphBuildResult("DeepSeek-V4 serving drafter has no target vocabulary weights");
             const deepseek4::DraftTensorParallel split{dynamic_cast<ILocalTPContext *>(graph_builder_->config().tp_ctx), graph_builder_->config().tp_device_idx};
+            if (is_nextn)
+            {
+                const deepseek4::NextNCUDAGraph::ServingDraftBinding serving{
+                    .frontier = static_cast<const std::int32_t *>(input.position_ids_device),
+                    .anchor = static_cast<const std::int32_t *>(input.token_ids_device),
+                    .seat = binding.seats,
+                    .proposals = input.serving_block_drafter.sampled,
+                    .rings = rings.front(),
+                    .seatCount = gpu_serving_->seats};
+                ComputeGraph graph = deepseek4::NextNCUDAGraph::buildServingGreedy(
+                    dspark_cuda_sidecar_, *frozen, *arena_, input.serving_block_drafter.proposals, split, serving);
+                return GraphBuildResult(std::move(graph), ForwardOutput{});
+            }
             const deepseek4::DSparkCUDADraftGraph::ServingDraftBinding serving{
                 .frontier = static_cast<const std::int32_t *>(input.position_ids_device),
                 .anchor = static_cast<const std::int32_t *>(input.token_ids_device),
@@ -85,17 +100,43 @@ GraphBuildResult DeviceGraphOrchestrator::buildServingPredictorGraph(const Forwa
         if (piece)
         {
             if (!binding.piece) return GraphBuildResult("DeepSeek-V4 serving drafter piece has no row count");
-            auto stage = deepseek4::DSparkCUDACommittedContext::makeServingPieceStage(
-                dspark_cuda_sidecar_, *arena_, rows, &binding.piece->rows,
-                static_cast<const std::int32_t *>(input.position_ids_device), binding.seats, gpu_serving_->seats, std::move(rings));
+            std::unique_ptr<IComputeStage> stage;
+            if (is_nextn)
+            {
+                const auto *frozen = dspark_cuda_cold_->members() > 1 ? decode_replicated_dense_weight_set_.get() : frozenWeightSet();
+                if (!frozen) return GraphBuildResult("DeepSeek-V4 serving NextN has no target embedding weights");
+                stage = deepseek4::NextNCUDAGraph::makeServingPieceStage(
+                    dspark_cuda_sidecar_, *frozen, *arena_, rows, &binding.piece->rows,
+                    static_cast<const std::int32_t *>(input.token_ids_device),
+                    static_cast<const std::int32_t *>(input.position_ids_device),
+                    binding.seats, gpu_serving_->seats, rings.front());
+            }
+            else
+            {
+                stage = deepseek4::DSparkCUDACommittedContext::makeServingPieceStage(
+                    dspark_cuda_sidecar_, *arena_, rows, &binding.piece->rows,
+                    static_cast<const std::int32_t *>(input.position_ids_device), binding.seats, gpu_serving_->seats, std::move(rings));
+            }
             const auto name = stage->name();
             graph.addNode(name, std::move(stage), state_.device_id);
             graph.setTerminalNode(name);
             return GraphBuildResult(std::move(graph), ForwardOutput{});
         }
-        auto commit = deepseek4::DSparkCUDACommittedContext::makeServingDecodeStage(
-            dspark_cuda_sidecar_, *arena_, rows, input.serving_block_drafter.window,
-            input.serving_block_drafter.kept, gpu_serving_->seats, std::move(rings));
+        std::unique_ptr<IComputeStage> commit;
+        if (is_nextn)
+        {
+            const auto *frozen = dspark_cuda_cold_->members() > 1 ? decode_replicated_dense_weight_set_.get() : frozenWeightSet();
+            if (!frozen) return GraphBuildResult("DeepSeek-V4 serving NextN has no target embedding weights");
+            commit = deepseek4::NextNCUDAGraph::makeServingDecodeStage(
+                dspark_cuda_sidecar_, *frozen, *arena_, rows, width, input.serving_block_drafter.window,
+                static_cast<const std::int32_t *>(input.token_ids_device), gpu_serving_->seats, rings.front());
+        }
+        else
+        {
+            commit = deepseek4::DSparkCUDACommittedContext::makeServingDecodeStage(
+                dspark_cuda_sidecar_, *arena_, rows, input.serving_block_drafter.window,
+                input.serving_block_drafter.kept, gpu_serving_->seats, std::move(rings));
+        }
         const auto commit_name = commit->name();
         if (width > 1)
         {
