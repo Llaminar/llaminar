@@ -49,6 +49,7 @@
 #include "kernels/cpu/CPURetainedTeamBarrier.h"
 #include "kernels/cpu/gdn/CPUGatedDeltaNet.h"
 #include "kernels/cpu/gdn/CPUShortConvolution.h"
+#include "kernels/cpu/gemm/CPUNativeQuantisedCodebookPanelsAMX.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedGemv.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedScalarReference.h"
@@ -436,14 +437,26 @@ namespace
     {
         if (live_rows <= 0 || num_descs <= 0)
             return;
+#if LLAMINAR_COMPILED_WITH_AMX
+        cpu::native_quantised::codebook_panels_amx::AMXWorkerRegionGuard gv_bundle_amx_guard;
+#endif
         const int workers = std::max(1, omp_get_num_threads());
         const auto &cache = CPUExecutionGeometry::local().cache;
         const int bpr = descs[0].packed->blocks_per_row;
-        constexpr int kMaxPrivateVerifierBlocks = 256;
+        constexpr int kMaxPrivateVerifierBlocks = 640;
+        static const size_t l1d_bytes = []() noexcept -> size_t {
+            const auto &obs = cpu_cache_observation();
+            const size_t l1 = obs.private_l1d_bytes ? static_cast<size_t>(obs.private_l1d_bytes)
+                                                    : static_cast<size_t>(cpu_l1_cache_size());
+            return std::max<size_t>(16u * 1024u, l1 > 0 ? l1 : size_t{32u * 1024u});
+        }();
+        const int l1_verifier_block_cap = std::min(
+            kMaxPrivateVerifierBlocks,
+            static_cast<int>((l1d_bytes / 2u) / sizeof(Q8_1Block)));
         alignas(64) Q8_1Block local_q8[kMaxPrivateVerifierBlocks];
         const Q8_1Block *row_ptrs[kMaxVerifierRows];
         const int total_act_blks = live_rows * bpr;
-        if (workers > 1 && total_act_blks > 0 && total_act_blks <= kMaxPrivateVerifierBlocks)
+        if (workers > 1 && total_act_blks > 0 && total_act_blks <= l1_verifier_block_cap)
         {
             const int tid = omp_get_thread_num();
             const int start = (tid * total_act_blks) / workers;

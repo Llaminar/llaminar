@@ -233,6 +233,86 @@ void iq4Rows(const std::byte *source,int width,std::size_t stride,std::size_t co
     };
     OMP_WORKSHARE_REGION(work);
 }
+/** @brief Decode original Q8_0 blocks via native SIMD without publishing padded coordinates. */
+void q8_0Rows(const std::byte *source,int width,std::size_t stride,std::size_t count,float *output)
+{
+    const auto isa=lookupISA();
+    const auto *blocks=reinterpret_cast<const Q8_0Block *>(source);
+    const auto blocksPerRow=stride/sizeof(Q8_0Block);
+    const auto blockCount=count*blocksPerRow;
+    const bool completeRows=width%32==0;
+    auto work=[&] {
+#pragma omp for schedule(static)
+        for(std::size_t b=0;b<blockCount;++b)
+        {
+            const auto column=completeRows?0:(b%blocksPerRow)*32;
+            const int valid=completeRows?32:std::min<std::size_t>(32,std::size_t(width)-column);
+            auto *destination=output+(completeRows?b*32:(b/blocksPerRow)*width+column);
+            const auto &block=blocks[b];
+            const float scale=native_embedding::half(block.d);
+#if LLAMINAR_COMPILED_WITH_NEON
+            if(isa==ISALevel::NEON||isa==ISALevel::NEONDotProd)
+            {
+                const auto d=vdupq_n_f32(scale);
+                int c=0;
+                for(;c+8<=valid;c+=8)
+                {
+                    const auto q8=vld1_s8(block.qs+c);
+                    const auto q16=vmovl_s8(q8);
+                    vst1q_f32(destination+c,neon_fp32::multiply(d,vcvtq_f32_s32(vmovl_s16(vget_low_s16(q16)))));
+                    vst1q_f32(destination+c+4,neon_fp32::multiply(d,vcvtq_f32_s32(vmovl_s16(vget_high_s16(q16)))));
+                }
+                for(;c<valid;++c)destination[c]=native_embedding::decode<TensorType::Q8_0>(&block,c,{});
+                continue;
+            }
+#endif
+#if defined(__AVX512F__)
+            if(isa==ISALevel::AVX512)
+            {
+                const auto d=_mm512_set1_ps(scale);
+                const auto low=_mm_loadu_si128(reinterpret_cast<const __m128i *>(block.qs));
+                const auto first=static_cast<__mmask16>(valid>=16?0xffffu:(1u<<valid)-1u);
+                _mm512_mask_storeu_ps(destination,first,_mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(low)),d));
+                if(valid>16)
+                {
+                    const auto high=_mm_loadu_si128(reinterpret_cast<const __m128i *>(block.qs+16));
+                    const auto last=static_cast<__mmask16>((1u<<(valid-16))-1u);
+                    _mm512_mask_storeu_ps(destination+16,last,_mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(high)),d));
+                }
+                continue;
+            }
+#endif
+#if defined(__AVX2__)
+            if(isa==ISALevel::AVX2||isa==ISALevel::AVX512)
+            {
+                const auto d=_mm256_set1_ps(scale);
+                const auto low=_mm_loadu_si128(reinterpret_cast<const __m128i *>(block.qs));
+                const auto high=_mm_loadu_si128(reinterpret_cast<const __m128i *>(block.qs+16));
+                const auto write=[&]<int Offset>(__m128i codes)
+                {
+                    if(valid<=Offset)return;
+                    const auto result=_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(codes)),d);
+                    if(valid>=Offset+8)_mm256_storeu_ps(destination+Offset,result);
+                    else
+                    {
+                        const auto lanes=_mm256_setr_epi32(0,1,2,3,4,5,6,7);
+                        const auto live=_mm256_cmpgt_epi32(_mm256_set1_epi32(valid-Offset),lanes);
+                        _mm256_maskstore_ps(destination+Offset,live,result);
+                    }
+                };
+                write.template operator()<0>(low);
+                write.template operator()<8>(_mm_srli_si128(low,8));
+                write.template operator()<16>(high);
+                write.template operator()<24>(_mm_srli_si128(high,8));
+                continue;
+            }
+#endif
+            for(int c=0;c<valid;++c)
+                destination[c]=native_embedding::decode<TensorType::Q8_0>(&block,c,{});
+        }
+    };
+    OMP_WORKSHARE_REGION(work);
+}
 /** @brief Distribute original coordinates for formats with the shared scalar source decoder.
  * @tparam Format Unchanged original quantized representation.
  * @param width Exact live row elements; @param stride Complete physical row bytes.
@@ -283,6 +363,7 @@ void decodeCPUImmutableLookupRows(TensorType format,int width,std::size_t stride
     if(format==TensorType::FP16)return floatingRows<TensorType::FP16>(rows,size,output);
     if(format==TensorType::BF16)return floatingRows<TensorType::BF16>(rows,size,output);
     if(format==TensorType::IQ4_NL)return iq4Rows(rows,width,stride,count,output);
+    if(format==TensorType::Q8_0)return q8_0Rows(rows,width,stride,count,output);
     switch(format)
     {
 #define QFN_DECODE_CASE(F) case TensorType::F:return decodeRows<TensorType::F>(width,stride,rows,count,output);

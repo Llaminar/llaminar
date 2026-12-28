@@ -3679,13 +3679,24 @@ namespace llaminar2::cpu::native_quantised
 
         auto do_gemv = [&]()
         {
-            // Stage small activation rows into thread-private L1d stack memory in staggered
-            // order to avoid 28-core L3 HitM snoop stalls when streaming large weight matrices
-            // (e.g. LMHead 124k×2048 -> 64 Q8_1 blocks = 2.3 KiB) immediately after quantization.
-            alignas(64) Q8_1Block local_q8[64];
+            // Stage compact activation rows into thread-private L1d stack memory in staggered
+            // order to avoid multi-core L3 HitM snoop stalls when streaming large weight matrices
+            // (e.g. QFN LMHead/QKV/GDN K=2560 -> 80 Q8_1 blocks = 2.88 KiB). Bound dynamically
+            // against runtime-detected L1d size (<= L1d/4) for cache-adaptive portability.
+            constexpr int kMaxLocalQ8Blocks = 128;
+            static const size_t l1d_bytes = []() noexcept -> size_t {
+                const auto &obs = cpu_cache_observation();
+                const size_t l1 = obs.private_l1d_bytes ? static_cast<size_t>(obs.private_l1d_bytes)
+                                                        : static_cast<size_t>(cpu_l1_cache_size());
+                return std::max<size_t>(16u * 1024u, l1 > 0 ? l1 : size_t{32u * 1024u});
+            }();
+            const int l1_block_cap = std::min(
+                kMaxLocalQ8Blocks,
+                static_cast<int>((l1d_bytes / 4u) / sizeof(Q8_1Block)));
+            alignas(64) Q8_1Block local_q8[kMaxLocalQ8Blocks];
             const Q8_1Block *a_ptr = A_q8;
             const int nt = omp_get_num_threads();
-            if (nt > 1 && K_blocks > 0 && K_blocks <= 64)
+            if (nt > 1 && K_blocks > 0 && K_blocks <= l1_block_cap)
             {
                 const int tid = omp_get_thread_num();
                 const int start = (tid * K_blocks) / nt;
