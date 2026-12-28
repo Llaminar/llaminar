@@ -23428,7 +23428,7 @@ if(LLAMINAR_CPU_ISA_UPPER STREQUAL "AMX")
         LABELS "V2;Integration;ProductionTestPreflight;CPU;NativeQuantised;MTP;AllFormats;AMX;ByteExact;Regression"
         MPI_PROCS 1
         NO_MODELS
-        TIMEOUT 180
+        TIMEOUT 120
         ENVIRONMENT "LLAMINAR_ISA_LEVEL=avx512;LLAMINAR_CPU_AMX=1;LLAMINAR_PERF_STATS_JSON=1;LLAMINAR_PERF_STATS_FILTER=kernel.cpu_native_quantised_verifier_worker_tasks")
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CPU_NativeQuantisedVerifierWorkers_AMX)
     add_v2_test(V2_Integration_CPU_NativeQuantisedPreparedSingleRowFFN_AMX
@@ -23556,7 +23556,7 @@ if(LLAMINAR_CPU_ISA_UPPER STREQUAL "AMX")
         LABELS "V2;Integration;ProductionTestPreflight;CPU;GEMM;GEMV;NativeQuantised;AMX;AllFormats;ByteExact;Regression"
         MPI_PROCS 1
         NO_MODELS
-        TIMEOUT 300
+        TIMEOUT 120
         ENVIRONMENT "LLAMINAR_ISA_LEVEL=avx512;LLAMINAR_CPU_AMX=1")
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CPU_NativeQuantised_GEMV_AMX)
 endif()
