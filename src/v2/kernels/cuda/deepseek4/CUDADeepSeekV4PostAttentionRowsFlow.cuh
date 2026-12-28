@@ -364,8 +364,47 @@ const auto request = [&](unsigned row) {
                 }
                 held_columns::awaitAllBut<0>();
             }
-            // ---- routed Down and the sum of the FFN: sixteen columns of one row per job, dealt out in ascending order of the rows
-            if (stripeBlock || routerBlock)
+            // ---- single jobs complete before Down so all 396 blocks (not just 342) run Routed Down jobs
+            if (parked(s, 0) >= Rows::kFirstSingle)
+            {
+                const unsigned single = parked(s, 0) - Rows::kFirstSingle, kind = single / Rows::kMaxRows, row = single % Rows::kMaxRows, tag = parked(s, 1);
+                const flow::Phase phase{banks[0].signals, tag};
+                __syncthreads();
+                if (kind < Rows::kKinds && row < rows)
+                {
+                    const auto &a = table[row];
+                    if (kind == Rows::kSwiGLU)
+                    {
+                        phase.await(SharedGates, kStripes);
+                        const auto wave = waveOf(a, banks[row]);
+                        const shared_fp8::SharedDownInput live(wave.gate);
+                        packSharedRow(wave, live);
+                        phase.arrive(SharedRow);
+                    }
+                    if (kind == Rows::kCoefficients)
+                    {
+                        residual::finish(a.read, banks[row].residual, tag, a.mix.output, s.fold);
+                        if (a.output.sum.endpoints) ::llaminar2::cuda::inline_rank_sum::retire(a.output.sum, 4096u);
+                        phase.arrive(Coefficients);
+                        phase.await(Hidden, residual::kWorkers * rows); // The readers normalize the row themselves; the declared output follows here.
+                        residual::publishHidden(a.read, banks[row].residual, s.fold[0]);
+                    }
+                    if constexpr (Experts::kPlaced)
+                    if (kind == Rows::kClerk)
+                    {
+                        // Checks and records of the choice, beside the expert math. A failed check traps before this kernel ends, so its output is never used.
+                        phase.await(Ranked, rows);
+                        const auto held = rank_experts::plan_body::acquire(a.experts.routes);
+                        rank_experts::plan_body::publishWarps(a.experts.routes, held, s.selected, [](int, const void *, const auto &) {});
+                    }
+                }
+                if (single == Rows::kRanker * Rows::kMaxRows) // the ranker of the first row
+                {
+                    phase.await(Opened, Rows::kGrid);
+                    phase.close();
+                }
+            }
+            // ---- routed Down and the sum of the FFN: all resident blocks participate (396 vs 342: +15.8% active blocks/SM)
             {
                 const auto job = [&](unsigned ahead) { return parkedWord(ahead ? rs.row : rs.job); };
                 const auto side = [&](unsigned ahead) { return parkedWord(rs.side) ^ ahead; };
@@ -452,46 +491,6 @@ const auto request = [&](unsigned row) {
                     __syncthreads();
                 }
                 held_columns::awaitAllBut<0>();
-            }
-            // ---- single jobs that nobody waits for at once
-            if (parked(s, 0) >= Rows::kFirstSingle)
-            {
-                const unsigned single = parked(s, 0) - Rows::kFirstSingle, kind = single / Rows::kMaxRows, row = single % Rows::kMaxRows, tag = parked(s, 1);
-                const flow::Phase phase{banks[0].signals, tag};
-                __syncthreads();
-                if (kind < Rows::kKinds && row < rows)
-                {
-                    const auto &a = table[row];
-                    if (kind == Rows::kSwiGLU)
-                    {
-                        phase.await(SharedGates, kStripes);
-                        const auto wave = waveOf(a, banks[row]);
-                        const shared_fp8::SharedDownInput live(wave.gate);
-                        packSharedRow(wave, live);
-                        phase.arrive(SharedRow);
-                    }
-                    if (kind == Rows::kCoefficients)
-                    {
-                        residual::finish(a.read, banks[row].residual, tag, a.mix.output, s.fold);
-                        if (a.output.sum.endpoints) ::llaminar2::cuda::inline_rank_sum::retire(a.output.sum, 4096u);
-                        phase.arrive(Coefficients);
-                        phase.await(Hidden, residual::kWorkers * rows); // The readers normalize the row themselves; the declared output follows here.
-                        residual::publishHidden(a.read, banks[row].residual, s.fold[0]);
-                    }
-                    if constexpr (Experts::kPlaced)
-                    if (kind == Rows::kClerk)
-                    {
-                        // Checks and records of the choice, beside the expert math. A failed check traps before this kernel ends, so its output is never used.
-                        phase.await(Ranked, rows);
-                        const auto held = rank_experts::plan_body::acquire(a.experts.routes);
-                        rank_experts::plan_body::publishWarps(a.experts.routes, held, s.selected, [](int, const void *, const auto &) {});
-                    }
-                }
-                if (single == Rows::kRanker * Rows::kMaxRows) // the ranker of the first row
-                {
-                    phase.await(Opened, Rows::kGrid);
-                    phase.close();
-                }
             }
             if constexpr (Hosted)
             {
