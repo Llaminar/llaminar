@@ -428,12 +428,20 @@ const auto request = [&](unsigned row) {
                     if (t < 16u)
                     {
                         const unsigned column = Rows::downColumn(job(0u)) + t;
-                        const float combined = a.terminal.shared ? __fadd_rn(rs.sharedOut[t], routed) : routed;
-                        a.terminal.routed[column] = routed;
-                        a.terminal.combined[column] = combined;
-                        if (a.terminal.trunk.output) // One card: the FFN output goes straight into the streams.
-                            cuda_detail::publishHCColumn(a.terminal.trunk, 0u, static_cast<int>(column), combined);
-                        if (a.experts.ffnSum.endpoints) ::llaminar2::cuda::inline_rank_sum::send(a.experts.ffnSum, column, combined, epoch);
+                        if constexpr (!Hosted)
+                        {
+                            const float combined = a.terminal.shared ? __fadd_rn(rs.sharedOut[t], routed) : routed;
+                            a.terminal.routed[column] = routed;
+                            a.terminal.combined[column] = combined;
+                            if (a.terminal.trunk.output) // One card: the FFN output goes straight into the streams.
+                                cuda_detail::publishHCColumn(a.terminal.trunk, 0u, static_cast<int>(column), combined);
+                            if (a.experts.ffnSum.endpoints) ::llaminar2::cuda::inline_rank_sum::send(a.experts.ffnSum, column, combined, epoch);
+                        }
+                        else
+                        {
+                            // Keep only local routed fragment until CPU hosted contributions arrive and fold.
+                            a.terminal.routed[column] = routed;
+                        }
                     }
                     __syncthreads(); // The next job refills the partials.
                     if (!t)
@@ -487,9 +495,11 @@ const auto request = [&](unsigned row) {
             }
             if constexpr (Hosted)
             {
-                // Join and retire the CPU hosted return after all local work completes.
+                // Join CPU hosted canonical routes, fold in exact serial router order, then retire the borrowed bank.
                 auto grid = cooperative_groups::this_grid();
                 pa::materializeHostedTicket(table[0].ticket.inbound, *hostedScratch, grid);
+                for (unsigned row = 0; row < rows; ++row)
+                    pa::commitPreweightedFFN(table[row].terminal, 1u, grid);
                 pa::retireHostedTicket(table[0].ticket.inbound, grid);
             }
         }

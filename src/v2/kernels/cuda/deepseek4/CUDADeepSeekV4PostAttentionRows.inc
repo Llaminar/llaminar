@@ -77,7 +77,11 @@ PackedDecodePostAttentionRowsProgram PackedDecodePostAttentionRowsProgram::prepa
             throw std::invalid_argument("DeepSeek-V4 post-attention rows: the rows belong to different layers");
         sealed.push_back(PackedDecodePostAttentionProgram::prepare(device, rows[r], workspaceGeneration));
     }
-    const auto admitted = Boundary::prepare(device, rows[0].staticExperts ? llaminarPostAttentionDraftRowsFlowEntry() : llaminarPostAttentionRowsFlowEntry(), kThreads, 0u, workspaceGeneration, NativeResidentLaunchPolicy::Cooperative, reserve);
+    const bool isHosted = sealed[0].impl_->args.ticket.outbound.valid();
+    const void *const entry = rows[0].staticExperts ? llaminarPostAttentionDraftRowsFlowEntry()
+        : isHosted ? llaminarPostAttentionHostedRowsFlowEntry()
+                   : llaminarPostAttentionRowsFlowEntry();
+    const auto admitted = Boundary::prepare(device, entry, kThreads, 0u, workspaceGeneration, NativeResidentLaunchPolicy::Cooperative, reserve);
     if (!S::admits(admitted.maximumGrid(), count))
         throw std::invalid_argument("DeepSeek-V4 post-attention rows: the device does not keep the whole grid resident");
     PackedDecodePostRowTable table{};
