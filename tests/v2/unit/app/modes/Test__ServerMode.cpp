@@ -240,3 +240,42 @@ TEST(Test__ServerMode, OpenAIModelDiscoveryRoute_ReturnsLoadedModel)
         R"({"data":[{"created":0,"id":"Qwen3.5-122B-A10B-UD-Q8_K_XL","object":"model","owned_by":"llaminar"}],"object":"list"})");
 }
 
+TEST(Test__ServerMode, OpenAIBearerAuth_EnforcesOnlyOnV1NonOptions)
+{
+    httplib::Server server;
+    server.set_pre_routing_handler([](const httplib::Request &req, httplib::Response &res) {
+        return authorizeOpenAIBearerRequest("s3cr3t", req, res)
+                   ? httplib::Server::HandlerResponse::Unhandled
+                   : httplib::Server::HandlerResponse::Handled;
+    });
+    server.Get("/health", [](const httplib::Request &, httplib::Response &res) { res.set_content("ok", "text/plain"); });
+    server.Options("/v1/models", [](const httplib::Request &, httplib::Response &res) { res.status = 204; });
+    registerOpenAIModelDiscoveryEndpoint(server, "loaded", {"DeepSeek-V4-Flash"});
+
+    const int port = server.bind_to_any_port("127.0.0.1");
+    ASSERT_GT(port, 0);
+    std::thread serving_thread([&server] { server.listen_after_bind(); });
+
+    httplib::Client client("127.0.0.1", port);
+    client.set_connection_timeout(std::chrono::seconds(2));
+
+    const auto health = client.Get("/health");
+    const auto preflight = client.Options("/v1/models");
+    const auto missing = client.Get("/v1/models");
+    const auto wrong = client.Get("/v1/models", httplib::Headers{{"Authorization", "Bearer nope"}});
+    const auto valid = client.Get("/v1/models", httplib::Headers{{"Authorization", "Bearer s3cr3t"}});
+
+    server.stop();
+    serving_thread.join();
+
+    ASSERT_TRUE(health && preflight && missing && wrong && valid);
+    EXPECT_EQ(health->status, 200);
+    EXPECT_EQ(preflight->status, 204);
+    EXPECT_EQ(missing->status, 401);
+    EXPECT_EQ(wrong->status, 401);
+    EXPECT_EQ(valid->status, 200);
+    EXPECT_EQ(
+        valid->body,
+        R"({"data":[{"created":0,"id":"DeepSeek-V4-Flash","object":"model","owned_by":"llaminar"}],"object":"list"})");
+}
+

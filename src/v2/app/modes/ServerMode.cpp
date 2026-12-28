@@ -111,6 +111,26 @@ namespace llaminar2
                    });
     }
 
+    bool authorizeOpenAIBearerRequest(const std::string &api_key,
+                                      const httplib::Request &req,
+                                      httplib::Response &res)
+    {
+        if (api_key.empty() || req.method == "OPTIONS" || req.path.rfind("/v1/", 0) != 0)
+            return true;
+        const std::string expected = "Bearer " + api_key;
+        const auto auth = req.get_header_value("Authorization");
+        unsigned char diff = auth.size() == expected.size() ? 0u : 1u;
+        for (std::size_t i = 0; i < expected.size() && i < auth.size(); ++i)
+            diff |= static_cast<unsigned char>(auth[i] ^ expected[i]);
+        if (diff == 0u)
+            return true;
+        res.status = 401;
+        res.set_content(
+            R"({"error":{"message":"Unauthorized","type":"invalid_request_error","code":"invalid_api_key"}})",
+            "application/json");
+        return false;
+    }
+
     namespace
     {
         using SteadyClock = std::chrono::steady_clock;
@@ -961,22 +981,8 @@ namespace llaminar2
             svr.set_pre_routing_handler(
                 [&request_log_state, api_key = config.api_key](const httplib::Request &req, httplib::Response &res) {
                     request_log_state.start(req);
-                    if (!api_key.empty() && req.method != "OPTIONS" && req.path.rfind("/v1/", 0) == 0)
-                    {
-                        const std::string expected = "Bearer " + api_key;
-                        const auto auth = req.get_header_value("Authorization");
-                        unsigned char diff = auth.size() == expected.size() ? 0u : 1u;
-                        for (std::size_t i = 0; i < expected.size() && i < auth.size(); ++i)
-                            diff |= static_cast<unsigned char>(auth[i] ^ expected[i]);
-                        if (diff != 0u)
-                        {
-                            res.status = 401;
-                            res.set_content(
-                                R"({"error":{"message":"Unauthorized","type":"invalid_request_error","code":"invalid_api_key"}})",
-                                "application/json");
-                            return httplib::Server::HandlerResponse::Handled;
-                        }
-                    }
+                    if (!authorizeOpenAIBearerRequest(api_key, req, res))
+                        return httplib::Server::HandlerResponse::Handled;
                     return httplib::Server::HandlerResponse::Unhandled;
                 });
 

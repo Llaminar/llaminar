@@ -88,6 +88,19 @@ namespace llaminar2
                                               std::string model_name,
                                               std::vector<std::string> aliases = {});
 
+    /**
+     * @brief Enforce optional Bearer token authentication on `/v1/*` routes.
+     *
+     * Leaves `/health`, `/stats`, and `OPTIONS` CORS preflight open. Uses a
+     * constant-time byte comparison when @p api_key is non-empty and writes an
+     * OpenAI-compatible 401 JSON body on mismatch.
+     *
+     * @return true if the request is authorized, false if a 401 response was written.
+     */
+    bool authorizeOpenAIBearerRequest(const std::string &api_key,
+                                      const httplib::Request &req,
+                                      httplib::Response &res);
+
     /** @brief Produces the "inference_queue" section of /stats without visiting the runner. */
     using InferenceQueueStatsSource = std::function<nlohmann::json()>;
 
