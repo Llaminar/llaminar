@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -29,6 +30,21 @@ import uuid
 HIP_TEXT_AUDIT_OUT_ENV = "LLAMINAR_GPU_TEXT_GUARD_HIP_AUDIT_OUT"
 DISABLE_RECEIPT_CACHE_ENV = "LLAMINAR_DISABLE_GUARD_RECEIPT_CACHE"
 RECEIPT_SCHEMA = 1
+HIP_INPUT_MANIFEST_MAX_ENTRIES = 8
+_HIP_PREPROC_ENV_KEYS = (
+    "CPATH",
+    "C_INCLUDE_PATH",
+    "CPLUS_INCLUDE_PATH",
+    "OBJC_INCLUDE_PATH",
+    "HIP_PATH",
+    "ROCM_PATH",
+    "HIP_CLANG_PATH",
+    "DEVICE_LIB_PATH",
+    "HIP_DEVICE_LIB_PATH",
+    "SOURCE_DATE_EPOCH",
+    "SDKROOT",
+    "SYSROOT",
+)
 
 
 class SpillGuardError(RuntimeError):
@@ -186,6 +202,261 @@ def _store_spill_receipt(root: Path, key: str, reports: list[str]) -> None:
         {"schema": RECEIPT_SCHEMA, "kind": "hip-spill", "key": key, "reports": reports},
         sort_keys=True,
     ) + "\n"
+    try:
+        shard.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(payload, encoding="utf-8")
+        os.replace(tmp, target)
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _parse_depfile_prerequisites(depfile_text: str) -> list[str]:
+    """Parse Make-escaped prerequisite file paths from one Clang device depfile."""
+    out: list[str] = []
+    i = 0
+    n = len(depfile_text)
+    while i < n:
+        ch = depfile_text[i]
+        if ch == "\\" and i + 1 < n and depfile_text[i + 1] == "\n":
+            out.append(" ")
+            i += 2
+            continue
+        if ch == "\n":
+            break
+        out.append(ch)
+        i += 1
+    line = "".join(out)
+    colon = -1
+    escaped = False
+    for index, character in enumerate(line):
+        if character == ":" and not escaped:
+            colon = index
+            break
+        escaped = character == "\\" and not escaped
+    if colon <= 0:
+        return []
+    after = line[colon + 1:]
+    tokens: list[str] = []
+    buf: list[str] = []
+    i = 0
+    n = len(after)
+    while i < n:
+        ch = after[i]
+        if ch in (" ", "\t", "\r"):
+            if buf:
+                tokens.append("".join(buf))
+                buf = []
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            nxt = after[i + 1]
+            if nxt in (" ", "#", ":", "\\"):
+                buf.append(nxt)
+                i += 2
+                continue
+        if ch == "$" and i + 1 < n and after[i + 1] == "$":
+            buf.append("$")
+            i += 2
+            continue
+        buf.append(ch)
+        i += 1
+    if buf:
+        tokens.append("".join(buf))
+    return tokens
+
+
+def _resolve_compiler_identity(compiler_arg: str) -> list[object] | None:
+    """Bind direct-mode HIP preprocessing manifests to the exact compiler binary on disk."""
+    resolved = compiler_arg if os.sep in compiler_arg else shutil.which(compiler_arg)
+    if not resolved:
+        return None
+    try:
+        real = Path(resolved).resolve()
+        if not real.is_file():
+            return None
+        st = real.stat()
+    except OSError:
+        return None
+    return [compiler_arg, str(real), st.st_size, st.st_mtime_ns]
+
+
+def _hip_input_manifest_key(base: list[str], targets: list[str]) -> str | None:
+    """Compute a content-addressed manifest key for one HIP TU compile invocation."""
+    compiler_id = _resolve_compiler_identity(base[0])
+    if compiler_id is None:
+        return None
+    payload = json.dumps(
+        {
+            "schema": RECEIPT_SCHEMA,
+            "kind": "hip-dev-inputs",
+            "compiler": compiler_id,
+            "cwd": os.getcwd(),
+            "base": base,
+            "targets": targets,
+            "env": [[key, os.environ.get(key)] for key in _HIP_PREPROC_ENV_KEYS],
+        },
+        sort_keys=True,
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _hip_input_manifest_path(root: Path, key: str) -> Path:
+    return root / "hip-inputs" / key[:2] / f"{key}.json"
+
+
+def _is_valid_manifest_entry(entry: object, targets: list[str] | None = None) -> bool:
+    """Validate structure of one stored HIP direct-mode manifest entry (fail closed)."""
+    if not isinstance(entry, dict):
+        return False
+    files = entry.get("files")
+    identities = entry.get("identities")
+    dependencies = entry.get("dependencies")
+    if not isinstance(files, list) or not files:
+        return False
+    for pair in files:
+        if (
+            not isinstance(pair, list)
+            or len(pair) != 2
+            or not isinstance(pair[0], str)
+            or not pair[0]
+            or not isinstance(pair[1], str)
+            or len(pair[1]) != 64
+        ):
+            return False
+    if not isinstance(identities, list) or not identities:
+        return False
+    if not isinstance(dependencies, list) or len(dependencies) != len(identities):
+        return False
+    if any(not isinstance(dep, str) or not dep for dep in dependencies):
+        return False
+    if targets is not None and len(identities) != len(targets):
+        return False
+    for idx, item in enumerate(identities):
+        if (
+            not isinstance(item, dict)
+            or set(item.keys()) != {"target", "preprocessed_sha256", "diagnostic_sha256"}
+            or not isinstance(item["target"], str)
+            or not isinstance(item["preprocessed_sha256"], str)
+            or not isinstance(item["diagnostic_sha256"], str)
+        ):
+            return False
+        if targets is not None and item["target"] != targets[idx]:
+            return False
+    return True
+
+
+def _load_hip_input_manifest(
+    root: Path,
+    key: str,
+    targets: list[str],
+) -> tuple[list[dict[str, str]], list[str]] | None:
+    """Return cached device identities & depfiles iff every recorded header SHA-256 matches."""
+    path = _hip_input_manifest_path(root, key)
+    try:
+        if not path.is_file() or path.is_symlink():
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if (
+        not isinstance(data, dict)
+        or data.get("schema") != RECEIPT_SCHEMA
+        or data.get("kind") != "hip-dev-inputs"
+        or data.get("key") != key
+        or not isinstance(data.get("entries"), list)
+    ):
+        return None
+    digest_cache: dict[str, str | None] = {}
+    for entry in data["entries"]:
+        if not _is_valid_manifest_entry(entry, targets):
+            continue
+        matched = True
+        for file_path, expected_sha256 in entry["files"]:
+            actual = digest_cache.get(file_path, "")
+            if actual == "":
+                candidate = Path(file_path)
+                try:
+                    actual = _file_sha256(candidate) if candidate.is_file() else None
+                except OSError:
+                    actual = None
+                digest_cache[file_path] = actual
+            if actual != expected_sha256:
+                matched = False
+                break
+        if matched:
+            return entry["identities"], entry["dependencies"]
+    return None
+
+
+def _collect_hip_input_file_hashes(dependencies: list[str]) -> list[list[str]] | None:
+    """Hash every unique file referenced by the compiler-emitted device depfiles."""
+    unique_paths: set[str] = set()
+    for depfile_text in dependencies:
+        parsed = _parse_depfile_prerequisites(depfile_text)
+        if not parsed:
+            return None
+        for token in parsed:
+            unique_paths.add(os.path.abspath(token))
+    if not unique_paths:
+        return None
+    # Verify project/non-system headers first so edits fail fast on lookup.
+    ordered = sorted(unique_paths, key=lambda item: (item.startswith(("/usr/", "/opt/")), item))
+    recorded: list[list[str]] = []
+    for file_path in ordered:
+        candidate = Path(file_path)
+        try:
+            if not candidate.is_file():
+                return None
+            recorded.append([file_path, _file_sha256(candidate)])
+        except OSError:
+            return None
+    return recorded
+
+
+def _store_hip_input_manifest(
+    root: Path,
+    key: str,
+    files: list[list[str]],
+    identities: list[dict[str, str]],
+    dependencies: list[str],
+) -> None:
+    """Atomically append/promote one verified HIP device-input entry in CCACHE_DIR."""
+    target = _hip_input_manifest_path(root, key)
+    existing_entries: list[dict[str, object]] = []
+    try:
+        if target.is_file() and not target.is_symlink():
+            data = json.loads(target.read_text(encoding="utf-8"))
+            if (
+                isinstance(data, dict)
+                and data.get("schema") == RECEIPT_SCHEMA
+                and data.get("kind") == "hip-dev-inputs"
+                and data.get("key") == key
+                and isinstance(data.get("entries"), list)
+            ):
+                existing_entries = [
+                    item for item in data["entries"]
+                    if _is_valid_manifest_entry(item) and item.get("files") != files
+                ]
+    except (OSError, ValueError):
+        existing_entries = []
+    entries = [
+        {"files": files, "identities": identities, "dependencies": dependencies},
+        *existing_entries,
+    ][:HIP_INPUT_MANIFEST_MAX_ENTRIES]
+    payload = json.dumps(
+        {
+            "schema": RECEIPT_SCHEMA,
+            "kind": "hip-dev-inputs",
+            "key": key,
+            "entries": entries,
+        },
+        sort_keys=True,
+    ) + "\n"
+    shard = target.parent
+    tmp = shard / f".{key}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
     try:
         shard.mkdir(parents=True, exist_ok=True)
         tmp.write_text(payload, encoding="utf-8")
@@ -577,13 +848,23 @@ def compile_hip(command: list[str], output: Path) -> subprocess.CompletedProcess
                 dependency.read_text(),
             )
 
-        if len(targets) > 1:
-            with ThreadPoolExecutor(max_workers=len(targets)) as executor:
-                processed = list(executor.map(preprocess_target, enumerate(targets)))
+        receipt_root = _receipt_cache_root(expanded) if cached else None
+        manifest_key = _hip_input_manifest_key(base, targets) if cached else None
+        manifest_hit = (
+            _load_hip_input_manifest(receipt_root, manifest_key, targets)
+            if receipt_root is not None and manifest_key is not None
+            else None
+        )
+        if manifest_hit is not None:
+            identities, dependencies = manifest_hit
         else:
-            processed = [preprocess_target((0, targets[0]))]
-        identities = [item[0] for item in processed]
-        dependencies = [item[1] for item in processed]
+            if len(targets) > 1:
+                with ThreadPoolExecutor(max_workers=len(targets)) as executor:
+                    processed = list(executor.map(preprocess_target, enumerate(targets)))
+            else:
+                processed = [preprocess_target((0, targets[0]))]
+            identities = [item[0] for item in processed]
+            dependencies = [item[1] for item in processed]
         environment = dict(os.environ)
         if cached:
             identity = root / "device-input-identity.json"
@@ -601,6 +882,14 @@ def compile_hip(command: list[str], output: Path) -> subprocess.CompletedProcess
                                 capture_output=True, check=False, env=environment)
         if result.returncode == 0:
             depfiles[0].write_text(merged_device_dependencies(depfiles[0].read_text(), dependencies))
+            if cached and manifest_hit is None and manifest_key is not None:
+                store_root = _receipt_cache_root(expanded)
+                if store_root is not None:
+                    recorded_files = _collect_hip_input_file_hashes(dependencies)
+                    if recorded_files is not None:
+                        _store_hip_input_manifest(
+                            store_root, manifest_key, recorded_files, identities, dependencies
+                        )
         return result
 
 

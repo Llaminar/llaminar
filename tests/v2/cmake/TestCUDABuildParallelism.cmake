@@ -36,3 +36,14 @@ check_build_policy(2048 32 1 1)
 check_build_policy(15983 4 2 2)
 check_build_policy(64000 16 14 0)
 check_build_policy(98304 16 0 0)
+
+# Dedicated ROCm compile shards run only hipcc without C++ test compiles or links,
+# so 4-vCPU / 16 GiB hosted runners can keep all 4 CPUs active without changing nvcc_threads.
+set(LLAMINAR_COMPILE_SHARD_KIND "rocm")
+check_build_policy(15983 4 4 2)
+check_build_policy(15701 4 4 2)
+check_build_policy(2048 32 1 1)
+check_build_policy(31277 32 9 1)
+set(LLAMINAR_COMPILE_SHARD_KIND "cuda")
+check_build_policy(15983 4 2 2)
+unset(LLAMINAR_COMPILE_SHARD_KIND)

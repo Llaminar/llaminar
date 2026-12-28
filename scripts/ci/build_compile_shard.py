@@ -21,6 +21,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import statistics
 import subprocess
 import sys
 import tarfile
@@ -31,6 +32,8 @@ VALID_KINDS = ("cuda", "rocm", "cpp")
 CPP_OBJECT_SUFFIXES = (".cpp.o", ".c.o", ".cc.o", ".cxx.o")
 INCLUDE_RE = re.compile(r'^\s*#\s*include\s+"([^"]+)"', re.M)
 EXCLUDED_CCACHE_BASENAMES = frozenset({"stats", "stats.lock", "ccache.conf"})
+DEFAULT_WEIGHTS_PATH = Path(__file__).resolve().with_name("compile_shard_weights.json")
+MEASURED_WEIGHT_SCALE = 100
 
 
 def classify_object_target(target: str) -> str | None:
@@ -165,6 +168,8 @@ def resolve_object_source_path(obj_target: str, source_root: Path, build_dir: Pa
             candidates.append(source_root / subdir / rel_norm)
             candidates.append(repo_root / subdir / rel_norm)
         candidates.append(repo_root / rel_norm)
+        if rel.startswith("src/"):
+            candidates.append(repo_root / rel.removeprefix("src/"))
         if not rel.startswith("__"):
             candidates.append(Path("/") / rel)
         for candidate in candidates:
@@ -230,14 +235,45 @@ def _compute_include_weight(
     return total
 
 
+def load_measured_target_weights(path: Path = DEFAULT_WEIGHTS_PATH) -> dict[str, int]:
+    """Load committed per-object measured compile-time weights for LPT shard balancing."""
+    if not path.is_file():
+        return {}
+    document = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(document, dict) or document.get("schema") != 1:
+        raise ValueError(f"unsupported compile shard weights schema in {path}")
+    raw_targets = document.get("targets")
+    if not isinstance(raw_targets, dict):
+        raise ValueError(f"compile shard weights missing targets map in {path}")
+    weights: dict[str, int] = {}
+    for name, value in raw_targets.items():
+        if not isinstance(name, str) or not name or type(value) is not int or value <= 0:
+            raise ValueError(f"invalid compile shard weight entry in {path}: {name!r}={value!r}")
+        weights[name] = value
+    return weights
+
+
 def estimate_target_weights(
-    targets: list[str], source_root: Path, build_dir: Path
+    targets: list[str],
+    source_root: Path,
+    build_dir: Path,
+    *,
+    measured_weights: dict[str, int] | None = None,
 ) -> dict[str, int]:
-    """Compute deterministic positive compile weights for LPT shard balancing."""
+    """Compute deterministic positive compile weights for LPT shard balancing.
+
+    Heavy template-instantiated CUDA/HIP shards can take 10x longer per header
+    byte than thin wrappers. When committed measured weights exist for objects
+    in @p targets, use those measured weights directly and project any newly
+    added unmeasured objects in the same batch onto the same scale via the
+    median measured-to-include-bytes ratio. When no targets match measured
+    weights (for example C++ shards or isolated unit fixtures), fall back to
+    exact unique transitive `#include` bytes.
+    """
+    profile = load_measured_target_weights() if measured_weights is None else measured_weights
     file_size_cache: dict[Path, int] = {}
     direct_includes_cache: dict[Path, list[Path]] = {}
-    memo: dict[Path, int] = {}
-    weights: dict[str, int] = {}
+    include_weights: dict[str, int] = {}
     for target in targets:
         src = resolve_object_source_path(target, source_root, build_dir)
         weight = 1
@@ -277,7 +313,28 @@ def estimate_target_weights(
                     direct_includes_cache[cur] = includes
                 stack.extend(direct_includes_cache[cur])
             weight = max(1, total)
-        weights[target] = weight
+        include_weights[target] = weight
+
+    matched = [target for target in targets if Path(target).name in profile]
+    if not matched:
+        return include_weights
+
+    ratios = [
+        profile[Path(target).name] / include_weights[target]
+        for target in matched
+        if include_weights[target] > 1
+    ]
+    fallback_scale = statistics.median(ratios) if ratios else (1.0 / 1000.0)
+    median_measured = statistics.median(profile[Path(target).name] for target in matched)
+    weights: dict[str, int] = {}
+    for target in targets:
+        measured = profile.get(Path(target).name)
+        if measured is not None:
+            weights[target] = max(1, int(measured) * MEASURED_WEIGHT_SCALE)
+        elif include_weights[target] > 1:
+            weights[target] = max(1, int(round(include_weights[target] * fallback_scale * MEASURED_WEIGHT_SCALE)))
+        else:
+            weights[target] = max(1, int(round(median_measured * MEASURED_WEIGHT_SCALE)))
     return weights
 
 
@@ -366,7 +423,10 @@ def select_delta_files(
             selected.append(rel)
             continue
         prev_size, prev_mtime_ns = prev
-        if size != prev_size or (rel.endswith("M") and mtime_ns != prev_mtime_ns):
+        if size != prev_size or (
+            (rel.endswith("M") or rel.startswith("llaminar-guard-receipts/v1/hip-inputs/"))
+            and mtime_ns != prev_mtime_ns
+        ):
             selected.append(rel)
     return sorted(selected)
 
@@ -458,6 +518,8 @@ def configure_release_build(
         ])
     if args.target_arch == "arm64":
         cmake_cmd.append("-DUSE_ONNX_HEURISTIC=OFF")
+    if args.kind == "rocm":
+        cmake_cmd.append("-DLLAMINAR_COMPILE_SHARD_KIND=rocm")
 
     print(
         f"==> [shard {args.kind}-{args.shard_index}/{args.shard_count}] "
@@ -595,7 +657,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--rocm-gpu-targets", default="")
     parser.add_argument("--build-jobs", default="")
     parser.add_argument("--ccache-dir", default="")
-    parser.add_argument("--ccache-maxsize", default="8G")
+    parser.add_argument("--ccache-maxsize", default="16G")
     parser.add_argument("--source-tree", default="")
     parser.add_argument("--kind", choices=VALID_KINDS, required=True)
     parser.add_argument("--shard-index", type=int, required=True)

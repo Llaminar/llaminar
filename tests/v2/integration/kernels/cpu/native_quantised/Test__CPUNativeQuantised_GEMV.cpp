@@ -46,6 +46,7 @@
 #include "kernels/cpu/gemm/FloatingPointGemmKernel.h"
 #endif
 #include "kernels/cpu/gemm/CPUNativeOrderedKTile.h"
+#include "kernels/cpu/gemm/CPUNativeQuantisedCodebookPanelsAMX.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedCodebookPanelsAVX512.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedCodebookPanelsAVX2.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.h"
@@ -3513,7 +3514,9 @@ namespace
                 EXPECT_EQ(record.tags.at("task_grid"), "full_chunk_row_bands");
                 EXPECT_GE(
                     std::stoi(record.tags.at("m")),
-                    record.tags.at("isa") == "AVX2" ? 8 : 16);
+                    record.tags.at("isa") == "AMX"
+                        ? 6
+                        : (record.tags.at("isa") == "AVX2" ? 8 : 16));
             }
             EXPECT_GT(std::stoi(record.tags.at("parallel_tasks")), 0);
             if (record.tags.at("route") == "two_row_pair_grid")
@@ -3879,9 +3882,11 @@ namespace
         }
 
         // Formats whose prepared encoding has an x86 decode-once panel. Every
-        // launch here has at least 17 live rows and one worker, so Auto must
-        // select the dense packed panel for exactly these formats.
+        // launch here has at least 17 live rows and one worker; AMX-only panel
+        // formats (MXFP4, Q2_0) enter the AMX L1 panel once rows reach their
+        // policy-aware crossover threshold.
         [[maybe_unused]] size_t panel_formats = 0;
+        [[maybe_unused]] uint64_t expected_panel_launches = 0;
         for (const auto &format : ALL_FORMATS)
         {
             SCOPED_TRACE(format.name);
@@ -3890,7 +3895,7 @@ namespace
             CPUNativeQuantisedGemmKernel kernel(weights.get());
             ASSERT_TRUE(kernel.isValid()) << format.name;
 #if !defined(__aarch64__)
-            const bool has_l1_panel =
+            const bool has_always_panel =
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
                 (activeISALevel() >= ISALevel::AVX512 &&
                  ((kernel.packedWeights().usesSignedInt8SingleScale() &&
@@ -3901,10 +3906,31 @@ namespace
                 (activeISALevel() == ISALevel::AVX2 &&
                  codebook_panels_avx2::supportsCodebookPanelAVX2(kernel.packedWeights())) ||
 #endif
-                false;
-            panel_formats += (has_l1_panel ||
-                x86_panel::formatFor(kernel.packedWeights().encoding,
+                (x86_panel::formatFor(kernel.packedWeights().encoding,
                     kernel.packedWeights().codebook_id) != x86_panel::Format::None);
+            const bool has_amx_only_panel = !has_always_panel &&
+#if LLAMINAR_COMPILED_WITH_AMX
+                codebook_panels_amx::canUseCodebookPanelAMX(
+                    kernel.packedWeights(), activeISALevel());
+#else
+                false;
+#endif
+            panel_formats += (has_always_panel || has_amx_only_panel) ? 1u : 0u;
+            if (has_always_panel)
+            {
+                expected_panel_launches += expected_prefill_launches_per_format;
+            }
+            else if (has_amx_only_panel)
+            {
+                const int min_amx_rows = codebook_panels_amx::codebookPanelMinRowsAMX(kernel.packedWeights());
+                for (const auto &tc : row_cases)
+                {
+                    if (tc.active_rows >= min_amx_rows)
+                        ++expected_panel_launches;
+                    if (tc.bucket_rows != tc.active_rows && tc.bucket_rows >= min_amx_rows)
+                        ++expected_panel_launches;
+                }
+            }
 #endif
 
             std::vector<float> serial(
@@ -4017,8 +4043,8 @@ namespace
             << "Every CPU all-format M-totality cell must execute one real "
                "production grouped prefill route";
         EXPECT_GT(panel_formats, 0u);
-        EXPECT_EQ(observed_panel_launches, panel_formats * expected_prefill_launches_per_format)
-            << "Exactly the panel formats' launches (all >= 16 live rows, one worker) take the packed panel";
+        EXPECT_EQ(observed_panel_launches, expected_panel_launches)
+            << "Exactly the eligible panel launches (all >= 16 live rows on AVX2/AVX-512, or >= AMX threshold for AMX-only formats) take the packed panel";
 
         #endif
         PerfStatsCollector::reset();
@@ -4405,7 +4431,9 @@ namespace
                 EXPECT_EQ(record.tags.at("task_grid"), "full_chunk_row_bands");
                 EXPECT_GE(
                     std::stoi(record.tags.at("m")),
-                    record.tags.at("isa") == "AVX2" ? 8 : 16);
+                    record.tags.at("isa") == "AMX"
+                        ? 6
+                        : (record.tags.at("isa") == "AVX2" ? 8 : 16));
                 packed_panel_launches += record.count;
                 kpart_launches += record.count;
                 continue;

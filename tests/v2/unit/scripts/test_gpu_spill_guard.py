@@ -725,6 +725,102 @@ class ReceiptCacheAndSinglePassHandoffTest(unittest.TestCase):
                 {"architecture": "gfx906", "name": "helper_fn", "text_bytes": 4096, "private_bytes": 0, "is_kernel": False},
             ])
 
+    def test_hip_device_input_manifest_cache_skips_preprocess_and_fails_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ccache_dir = root / "ccache"
+            fake_compiler = root / "clang++"
+            fake_compiler.write_text("#!/bin/sh\n", encoding="utf-8")
+            src = root / "kernel.hip"
+            src.write_text("// hip source\n", encoding="utf-8")
+            hdr = root / "device dim.inc"
+            hdr.write_text("constexpr unsigned kWords = 512;\n", encoding="utf-8")
+            output = root / "kernel.hip.o"
+            depfile = root / "kernel.hip.o.d"
+            command = [
+                "ccache", str(fake_compiler),
+                "--offload-arch=gfx906", "--offload-arch=gfx1100",
+                "-MD", "-MF", str(depfile), "-o", str(output), "-x", "hip", "-c", str(src),
+            ]
+            escaped_hdr = str(hdr).replace(" ", "\\ ")
+            preprocess_calls: list[str] = []
+            identities_seen: list[str] = []
+
+            def run(argv, **kwargs):
+                if "--offload-device-only" in argv:
+                    target = next(arg.partition("=")[2] for arg in argv if arg.startswith("--offload-arch="))
+                    preprocess_calls.append(target)
+                    text = hdr.read_text(encoding="utf-8")
+                    if "#error" in text:
+                        return subprocess.CompletedProcess(argv, 1, "", "invalid device header")
+                    Path(argv[argv.index("-o") + 1]).write_text(f"{target}:{text}", encoding="utf-8")
+                    Path(argv[argv.index("-dependency-file") + 2]).write_text(
+                        f"hip-device-input: {src} \\\n  {escaped_hdr}\n",
+                        encoding="utf-8",
+                    )
+                elif "--get-config" in argv:
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                else:
+                    # Simulate ccache creating CCACHE_DIR on first invocation (cold512).
+                    ccache_dir.mkdir(exist_ok=True)
+                    identities_seen.append(Path(kwargs["env"]["CCACHE_EXTRAFILES"]).read_text(encoding="utf-8"))
+                    depfile.write_text(f"{output}: {src}\n", encoding="utf-8")
+                    output.write_bytes(b"hip-obj")
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            with patch.dict(guard.os.environ, {"CCACHE_DIR": str(ccache_dir)}, clear=False), \
+                    patch.object(guard.subprocess, "run", side_effect=run):
+                # 1. Cold compile runs device preprocessing for both targets and stores manifest.
+                self.assertEqual(guard.compile_hip(command, output).returncode, 0)
+                self.assertEqual(len(preprocess_calls), 2)
+                self.assertIn(escaped_hdr, depfile.read_text(encoding="utf-8"))
+
+                # 2. Warm repeat skips clang++ -E completely while keeping identical identity & depfile.
+                preprocess_calls.clear()
+                self.assertEqual(guard.compile_hip(command, output).returncode, 0)
+                self.assertEqual(preprocess_calls, [])
+                self.assertEqual(identities_seen[0], identities_seen[1])
+                self.assertIn(escaped_hdr, depfile.read_text(encoding="utf-8"))
+
+                # 3. Header edit invalidates manifest -> re-runs preprocessing & appends 2nd entry.
+                hdr.write_text("constexpr unsigned kWords = 256;\n", encoding="utf-8")
+                self.assertEqual(guard.compile_hip(command, output).returncode, 0)
+                self.assertEqual(len(preprocess_calls), 2)
+                self.assertNotEqual(identities_seen[1], identities_seen[2])
+
+                # 4. Restoring original header hits multi-entry manifest without re-preprocessing.
+                preprocess_calls.clear()
+                hdr.write_text("constexpr unsigned kWords = 512;\n", encoding="utf-8")
+                self.assertEqual(guard.compile_hip(command, output).returncode, 0)
+                self.assertEqual(preprocess_calls, [])
+                self.assertEqual(identities_seen[0], identities_seen[3])
+
+                # 5. Invalid header misses manifest and fails preprocessing closed.
+                hdr.write_text("#error broken\n", encoding="utf-8")
+                with self.assertRaisesRegex(guard.SpillGuardError, "device input preprocessing failed"):
+                    guard.compile_hip(command, output)
+                self.assertEqual(len(preprocess_calls), 2)
+
+                # 6. Compiler change (size/mtime) misses manifest even with valid header restored.
+                preprocess_calls.clear()
+                hdr.write_text("constexpr unsigned kWords = 512;\n", encoding="utf-8")
+                fake_compiler.write_text("#!/bin/sh\n# upgraded compiler\n", encoding="utf-8")
+                self.assertEqual(guard.compile_hip(command, output).returncode, 0)
+                self.assertEqual(len(preprocess_calls), 2)
+
+                # 7. Corrupt manifest JSON falls back safely to full preprocessing.
+                preprocess_calls.clear()
+                for manifest in (ccache_dir / "llaminar-guard-receipts" / "v1" / "hip-inputs").rglob("*.json"):
+                    manifest.write_text("{corrupt", encoding="utf-8")
+                self.assertEqual(guard.compile_hip(command, output).returncode, 0)
+                self.assertEqual(len(preprocess_calls), 2)
+
+                # 8. Opt-out env disables manifest reuse completely.
+                preprocess_calls.clear()
+                with patch.dict(guard.os.environ, {guard.DISABLE_RECEIPT_CACHE_ENV: "1"}, clear=False):
+                    self.assertEqual(guard.compile_hip(command, output).returncode, 0)
+                self.assertEqual(len(preprocess_calls), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

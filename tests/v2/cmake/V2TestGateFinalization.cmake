@@ -33,6 +33,33 @@ function(v2_register_arm64_pr_gate tests)
     add_custom_target(v2_arm64_pr_gate DEPENDS ${targets})
 endfunction()
 
+# @brief Derive the AMX PR build and CTest scope strictly from AMX-labeled registrations.
+# @param tests Final configure-time test inventory for this directory.
+function(v2_register_amx_pr_gate tests)
+    set(targets llaminar2)
+    foreach(test IN LISTS tests)
+        get_property(labels TEST ${test} PROPERTY LABELS)
+        if(NOT "AMX" IN_LIST labels OR
+           NOT ("Unit" IN_LIST labels OR "ProductionTestPreflight" IN_LIST labels))
+            continue()
+        endif()
+        get_property(fixtures TEST ${test} PROPERTY FIXTURES_REQUIRED)
+        get_property(files TEST ${test} PROPERTY REQUIRED_FILES)
+        if(fixtures OR files OR "CUDA" IN_LIST labels OR "ROCm" IN_LIST labels OR
+           "Vulkan" IN_LIST labels OR "FullDeviceInventory" IN_LIST labels OR
+           "HardwareOptional" IN_LIST labels)
+            message(FATAL_ERROR "AMX PR registration must be model-free and host-only: ${test}")
+        endif()
+        # A native test's GTest skip must fail even when its process exits zero.
+        set_property(TEST ${test} APPEND PROPERTY FAIL_REGULAR_EXPRESSION
+            "\\[ *SKIPPED *\\]")
+        get_property(build_targets GLOBAL PROPERTY "V2_TEST_BUILD_TARGETS_${test}")
+        list(APPEND targets ${build_targets})
+    endforeach()
+    list(REMOVE_DUPLICATES targets)
+    add_custom_target(v2_amx_pr_gate DEPENDS ${targets})
+endfunction()
+
 # Finalize this directory only after all of its test declarations have executed.
 function(v2_finalize_test_gates)
     # CTest's unrestricted parallel level is expressed in logical CPUs, whereas
@@ -113,6 +140,10 @@ function(v2_finalize_test_gates)
            LLAMINAR_CPU_ISA_UPPER STREQUAL "NEON" AND
            NOT (HAVE_ROCM OR HAVE_VULKAN))
             v2_register_arm64_pr_gate("${V2_CONFIGURED_TESTS}")
+        endif()
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
+           LLAMINAR_CPU_ISA_UPPER STREQUAL "AMX")
+            v2_register_amx_pr_gate("${V2_CONFIGURED_TESTS}")
         endif()
     endif()
 endfunction()

@@ -15,11 +15,6 @@ function(llaminar_configure_cuda_ninja_pools memory_mib processors)
         if(memory_slots LESS 1)
             set(memory_slots 1)
         endif()
-        # Prevent mixed waves of compiles and links from spending the same RAM.
-        set_property(GLOBAL APPEND PROPERTY JOB_POOLS "native_build=${memory_slots}")
-        set(CMAKE_JOB_POOL_COMPILE native_build PARENT_SCOPE)
-        set(CMAKE_JOB_POOL_LINK native_build PARENT_SCOPE)
-        set(LLAMINAR_CUDA_DEVICE_LINK_POOL native_build PARENT_SCOPE)
         # On machines below 2 GiB per default Ninja job, parallel architecture
         # passes also caused a distinct CUDA frontend peak during cold builds.
         math(EXPR cuda_parallel_mib "2048 * ${ninja_slots}")
@@ -40,6 +35,26 @@ function(llaminar_configure_cuda_ninja_pools memory_mib processors)
         else()
             set(nvcc_threads 0)
         endif()
+        # Dedicated ROCm compile shards compile only .hip.o translation units
+        # (no heavy C++ test TUs, no nvcc -t 2, and no host/device links).
+        # Because hipcc compiles offload targets serially per TU, capping
+        # native_build to 2 leaves half of a 4-vCPU runner idle. Reserve 3 GiB
+        # for BuildKit/OS and 3 GiB per concurrent hipcc job, capped at CPUs.
+        if(DEFINED LLAMINAR_COMPILE_SHARD_KIND AND LLAMINAR_COMPILE_SHARD_KIND STREQUAL "rocm")
+            math(EXPR hip_usable_mib "${memory_mib} - 3072")
+            math(EXPR hip_slots "${hip_usable_mib} / 3072")
+            if(hip_slots GREATER processors)
+                set(hip_slots "${processors}")
+            endif()
+            if(hip_slots GREATER memory_slots)
+                set(memory_slots "${hip_slots}")
+            endif()
+        endif()
+        # Prevent mixed waves of compiles and links from spending the same RAM.
+        set_property(GLOBAL APPEND PROPERTY JOB_POOLS "native_build=${memory_slots}")
+        set(CMAKE_JOB_POOL_COMPILE native_build PARENT_SCOPE)
+        set(CMAKE_JOB_POOL_LINK native_build PARENT_SCOPE)
+        set(LLAMINAR_CUDA_DEVICE_LINK_POOL native_build PARENT_SCOPE)
         set(LLAMINAR_NVCC_THREADS "${nvcc_threads}" PARENT_SCOPE)
         message(STATUS "V2: native build pool=${memory_slots}, nvcc threads=${nvcc_threads} (${memory_mib} MiB, ${processors} CPUs)")
     else()

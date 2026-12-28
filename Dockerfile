@@ -448,6 +448,7 @@ ARG LLAMINAR_TEST_RUNNER_INVENTORY
 RUN case "${LLAMINAR_BUILD_MODEL_PARITY_MATRICES}:${LLAMINAR_TEST_RUNNER_INVENTORY}" in \
         ON:full-matrix|OFF:model-free|OFF:unit-only) ;; \
         OFF:arm64-pr) test "${TARGETARCH}:${LLAMINAR_CPU_ISA}:${LLAMINAR_ENABLE_CUDA}:${LLAMINAR_ENABLE_ROCM}:${LLAMINAR_SKIP_INTEGRATION}" = "arm64:NEON:ON:OFF:0" ;; \
+        OFF:amx-pr) test "${TARGETARCH}:${LLAMINAR_CPU_ISA}:${LLAMINAR_SKIP_INTEGRATION}" = "amd64:AMX:0" ;; \
         *) echo "Invalid test-runner inventory: matrices=${LLAMINAR_BUILD_MODEL_PARITY_MATRICES}, inventory=${LLAMINAR_TEST_RUNNER_INVENTORY}" >&2; exit 1 ;; \
     esac
 
@@ -512,6 +513,7 @@ RUN python3 scripts/ci/arm_native_build_evidence.py assert
 RUN if [ "${LLAMINAR_SKIP_INTEGRATION}" != "1" ]; then \
       case "${LLAMINAR_TEST_RUNNER_INVENTORY}" in \
           arm64-pr) receipt_scope=arm64-pr ;; \
+          amx-pr) receipt_scope=amx-pr ;; \
           unit-only) receipt_scope=unit ;; \
           *) receipt_scope=production ;; \
       esac; \

@@ -2057,7 +2057,7 @@ list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_GDNOutputResidualS
 add_v2_test(V2_Integration_Q8ResidualCorrectionCPU
     COMMAND $<TARGET_FILE:v2_test_qwen4exp_primitives>
             --gtest_filter=Q8ResidualCorrection.*
-    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;Qwen4Exp;Kernels;ByteExact;Regression"
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;AMX;Qwen4Exp;Kernels;ByteExact;Regression"
     MPI_PROCS 1 NO_MODELS TIMEOUT 30)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_Q8ResidualCorrectionCPU)
 
@@ -6985,24 +6985,24 @@ add_test(NAME V2_Unit_ImageGate
             ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_image_gate.py
 )
 set_tests_properties(V2_Unit_ImageGate PROPERTIES
-    LABELS "V2;Unit;BuildSystem;Container;Preflight;Publication;Regression"
+    LABELS "V2;Unit;BuildSystem;Container;Preflight;Publication;AMX;Regression"
     TIMEOUT 30
 )
 add_test(NAME V2_Unit_ToolchainCacheIdentity
     COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_toolchain_cache.py)
 set_tests_properties(V2_Unit_ToolchainCacheIdentity PROPERTIES
-    LABELS "V2;Unit;BuildSystem;Container;Cache;Regression" TIMEOUT 30)
+    LABELS "V2;Unit;BuildSystem;Container;Cache;AMX;Regression" TIMEOUT 30)
 add_test(NAME V2_Unit_CompileShards
     COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_compile_shards.py)
 set_tests_properties(V2_Unit_CompileShards PROPERTIES
-    LABELS "V2;Unit;BuildSystem;Container;Cache;Regression" TIMEOUT 30)
+    LABELS "V2;Unit;BuildSystem;Container;Cache;AMX;Regression" TIMEOUT 30)
 add_test(NAME V2_Unit_AzureAMXSpotRunner
     COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_azure_amx_spot_runner.py)
 set_tests_properties(V2_Unit_AzureAMXSpotRunner PROPERTIES
-    LABELS "V2;Unit;BuildSystem;Container;PullRequest;Regression" TIMEOUT 30)
+    LABELS "V2;Unit;BuildSystem;Container;PullRequest;AMX;Regression" TIMEOUT 30)
 add_test(NAME V2_Integration_ToolchainCacheIdentity
     COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_toolchain_cache.py)
@@ -7204,7 +7204,7 @@ foreach(cpu_codegen_gate IN ITEMS Unit Integration)
     add_test(NAME V2_${cpu_codegen_gate}_CPUCodegenAttributeSourcePolicyNegativeControls
         COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_cpu_codegen_attribute_policy.py)
-    set(cpu_codegen_labels "V2;${cpu_codegen_gate};CPU;DeviceFree;NativeQuantised;SourcePolicy;Regression")
+    set(cpu_codegen_labels "V2;${cpu_codegen_gate};CPU;AMX;DeviceFree;NativeQuantised;SourcePolicy;Regression")
     if(cpu_codegen_gate STREQUAL "Integration")
         list(APPEND cpu_codegen_labels "ProductionTestPreflight")
     endif()
@@ -14493,6 +14493,26 @@ add_custom_command(OUTPUT "${_router_inventory_header}"
     COMMENT "Embedding validated MoE router geometry"
     VERBATIM
 )
+# Keep the single-backend GPU trainer verification kernels in isolated static
+# libraries (no llaminar2_core or cross-backend link edges) so parallel CI
+# cuda/rocm compile shards compile them directly instead of deferring them to
+# the serial test-runner assembly job, and every consumer compiles them once.
+if(HAVE_ROCM)
+    set_source_files_properties(
+        performance/kernels/native_quantised_dispatch/ROCmTrainerVerification.hip
+        PROPERTIES LANGUAGE HIP
+    )
+    add_library(v2_rocm_trainer_verification STATIC
+        performance/kernels/native_quantised_dispatch/ROCmTrainerVerification.hip
+    )
+    target_link_libraries(v2_rocm_trainer_verification PRIVATE hip::host)
+endif()
+if(HAVE_CUDA)
+    add_library(v2_cuda_trainer_verification STATIC
+        performance/kernels/native_quantised_dispatch/CUDATrainerVerification.cu
+    )
+    target_link_libraries(v2_cuda_trainer_verification PRIVATE CUDA::cudart)
+endif()
 add_executable(v2_perf_moe_verifier_prefill
     "${_router_inventory_header}"
     performance/kernels/moe/Perf__MoEVerifierPrefill.cpp
@@ -14505,20 +14525,6 @@ add_executable(v2_perf_moe_verifier_prefill
 )
 # Host OpenMP selection owns the runtime ABI even with HIP verification sources.
 set_property(TARGET v2_perf_moe_verifier_prefill PROPERTY LINKER_LANGUAGE CXX)
-if(HAVE_ROCM)
-    set_source_files_properties(
-        performance/kernels/native_quantised_dispatch/ROCmTrainerVerification.hip
-        PROPERTIES LANGUAGE HIP
-    )
-    target_sources(v2_perf_moe_verifier_prefill PRIVATE
-        performance/kernels/native_quantised_dispatch/ROCmTrainerVerification.hip
-    )
-endif()
-if(HAVE_CUDA)
-    target_sources(v2_perf_moe_verifier_prefill PRIVATE
-        performance/kernels/native_quantised_dispatch/CUDATrainerVerification.cu
-    )
-endif()
 target_link_libraries(v2_perf_moe_verifier_prefill
     llaminar2_core
     GTest::gtest
@@ -14534,10 +14540,13 @@ target_compile_definitions(v2_perf_moe_verifier_prefill PRIVATE
     LLAMINAR_NATIVE_QUANTISED_QWEN_RELEASE_CATALOG_PATH="${LLAMINAR_NATIVE_QUANTISED_QWEN_RELEASE_CATALOG}"
 )
 if(HAVE_CUDA)
-    target_link_libraries(v2_perf_moe_verifier_prefill CUDA::cudart)
+    target_link_libraries(v2_perf_moe_verifier_prefill
+        v2_cuda_trainer_verification
+        CUDA::cudart)
 endif()
 if(HAVE_ROCM)
     target_link_libraries(v2_perf_moe_verifier_prefill
+        v2_rocm_trainer_verification
         rocprofiler-sdk-roctx::rocprofiler-sdk-roctx)
 endif()
 add_v2_test(V2_Perf_MoEVerifierPrefill
@@ -14566,9 +14575,9 @@ endif()
 if(HAVE_CUDA)
     add_executable(v2_integration_cuda_trainer_verification
         integration/native_quantised_dispatch/Test__CUDATrainerVerification.cpp
-        performance/kernels/native_quantised_dispatch/CUDATrainerVerification.cu
     )
     target_link_libraries(v2_integration_cuda_trainer_verification PRIVATE
+        v2_cuda_trainer_verification
         GTest::gtest
         GTest::gtest_main
         CUDA::cudart
@@ -14590,9 +14599,9 @@ endif()
 if(HAVE_ROCM)
     add_executable(v2_integration_rocm_trainer_verification
         integration/native_quantised_dispatch/Test__ROCmTrainerVerification.cpp
-        performance/kernels/native_quantised_dispatch/ROCmTrainerVerification.hip
     )
     target_link_libraries(v2_integration_rocm_trainer_verification PRIVATE
+        v2_rocm_trainer_verification
         GTest::gtest
         GTest::gtest_main
         hip::host
@@ -16233,12 +16242,10 @@ if(HAVE_CUDA)
 endif()
 
 add_executable(v2_perf_cuda_native_quantised_gemm performance/kernels/cuda/gemm/Perf__CUDANativeQuantisedGemm.cpp)
-if(HAVE_CUDA)
-    target_sources(v2_perf_cuda_native_quantised_gemm PRIVATE
-        performance/kernels/native_quantised_dispatch/CUDATrainerVerification.cu
-    )
-endif()
 target_link_libraries(v2_perf_cuda_native_quantised_gemm llaminar2_core GTest::gtest GTest::gtest_main)
+if(HAVE_CUDA)
+    target_link_libraries(v2_perf_cuda_native_quantised_gemm v2_cuda_trainer_verification)
+endif()
 target_include_directories(v2_perf_cuda_native_quantised_gemm PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../../external/vendor)
 target_compile_definitions(v2_perf_cuda_native_quantised_gemm PRIVATE
@@ -23932,6 +23939,20 @@ foreach(V2_CPU_WORKSPACE_ISA_LABEL IN LISTS V2_CPU_NATIVE_ISA_CELLS)
         ${V2_CPU_WORKSPACE_TEST}_TwoRowNarrowerTeams)
 endforeach()
 
+# Integration Test: CPU NativeQuantised AMX-INT8 0-ULP Parity across all 23 codebooks & 5 entrypoints
+add_executable(v2_integration_cpu_native_quantised_amx_parity
+    integration/kernels/cpu/native_quantised/Test__CPUNativeQuantisedAMXParity.cpp)
+target_link_libraries(v2_integration_cpu_native_quantised_amx_parity PRIVATE
+    llaminar2_core GTest::gtest GTest::gtest_main)
+target_include_directories(v2_integration_cpu_native_quantised_amx_parity PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR})
+add_v2_test(V2_Integration_CPU_NativeQuantisedAMXParity
+    COMMAND $<TARGET_FILE:v2_integration_cpu_native_quantised_amx_parity> --gtest_brief=1
+    LABELS "V2;Integration;ProductionTestPreflight;CPU;NativeQuantised;AMX;AllFormats;ByteExact;Regression"
+    MPI_PROCS 1 NO_MODELS
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CPU_NativeQuantisedAMXParity)
+
 # Integration Test: CPU NativeQuantised GEMV/GEMM Correctness (Q4_0, IQ4_NL)
 add_executable(v2_integration_cpu_native_quantised_verifier_workers
     integration/kernels/cpu/native_quantised/Test__CPUNativeQuantisedVerifierWorkers.cpp
@@ -24003,6 +24024,69 @@ foreach(V2_VERIFIER_WORKER_ISA IN LISTS V2_CPU_NATIVE_ISA_CELLS)
         MPI_PROCS 1 NO_MODELS
         ENVIRONMENT "LLAMINAR_ISA_LEVEL=${V2_VERIFIER_WORKER_RUNTIME_ISA};LLAMINAR_PERF_STATS_JSON=1;LLAMINAR_PERF_STATS_FILTER=moe")
 endforeach()
+if(LLAMINAR_CPU_ISA_UPPER STREQUAL "AMX")
+    add_v2_test(V2_Integration_CPU_QueryRowWork_AMX
+        COMMAND $<TARGET_FILE:v2_integration_cpu_native_quantised_verifier_workers>
+            --gtest_filter=AllFormats/CPUQueryRowWork.*:CPUQueryRowWorkAdmission.*
+            --gtest_brief=1
+        LABELS "V2;Integration;ProductionTestPreflight;CPU;QwenFlashNext;AllFormats;AMX;ByteExact;Regression"
+        MPI_PROCS 1 NO_MODELS
+        ENVIRONMENT "LLAMINAR_ISA_LEVEL=avx512;LLAMINAR_CPU_AMX=1")
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CPU_QueryRowWork_AMX)
+    add_v2_test(V2_Integration_CPU_NativeQuantisedProjectionCapacity_AMX
+        COMMAND $<TARGET_FILE:v2_integration_cpu_native_quantised_verifier_workers>
+            --gtest_filter=CPUNativeQuantisedProjectionCapacity.*
+        LABELS "V2;Integration;ProductionTestPreflight;CPU;NativeQuantised;MoE;AllFormats;AMX;ByteExact;Regression"
+        MPI_PROCS 1 NO_MODELS
+        ENVIRONMENT "LLAMINAR_ISA_LEVEL=avx512;LLAMINAR_CPU_AMX=1")
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CPU_NativeQuantisedProjectionCapacity_AMX)
+    add_v2_test(V2_Integration_CPU_NativeQuantisedVerifierWorkers_AMX
+        COMMAND $<TARGET_FILE:v2_integration_cpu_native_quantised_verifier_workers> --gtest_brief=1
+            --gtest_filter=-CPUNativeQuantisedVerifierWorkers.DisabledDiagnosticsDoNotAllocate:CPUNativeQuantisedVerifierWorkers.MixedFormatExpertTransactionPreservesEveryProjection:CPUNativeQuantisedVerifierWorkers.PreparedStandaloneSingleRowFFNContract:CPUNativeQuantisedVerifierWorkers.IndexedGroupedDownPublishesOnlyItsFinalRouteRows:AllFormats/CPUQueryRowWork.*:CPUQueryRowWorkAdmission.*
+        LABELS "V2;Integration;ProductionTestPreflight;CPU;NativeQuantised;MTP;AllFormats;AMX;ByteExact;Regression"
+        MPI_PROCS 1
+        NO_MODELS
+        TIMEOUT 120
+        ENVIRONMENT "LLAMINAR_ISA_LEVEL=avx512;LLAMINAR_CPU_AMX=1;LLAMINAR_PERF_STATS_JSON=1;LLAMINAR_PERF_STATS_FILTER=kernel.cpu_native_quantised_verifier_worker_tasks")
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CPU_NativeQuantisedVerifierWorkers_AMX)
+    add_v2_test(V2_Integration_CPU_NativeQuantisedPreparedSingleRowFFN_AMX
+        COMMAND $<TARGET_FILE:v2_integration_cpu_native_quantised_verifier_workers>
+            --gtest_filter=CPUNativeQuantisedVerifierWorkers.PreparedStandaloneSingleRowFFNContract
+        LABELS "V2;Integration;ProductionTestPreflight;CPU;NativeQuantised;MoE;QwenFlashNext;AllFormats;AMX;ByteExact;Regression"
+        MPI_PROCS 1 NO_MODELS
+        ENVIRONMENT "LLAMINAR_ISA_LEVEL=avx512;LLAMINAR_CPU_AMX=1;LLAMINAR_PERF_STATS_JSON=1;LLAMINAR_PERF_STATS_FILTER=kernel.cpu_native_quantised_moe_prepared_phase_plans")
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CPU_NativeQuantisedPreparedSingleRowFFN_AMX)
+    add_v2_test(V2_Integration_CPU_NativeQuantisedDisabledDiagnostics_AMX
+        COMMAND $<TARGET_FILE:v2_integration_cpu_native_quantised_verifier_workers>
+            --gtest_filter=CPUNativeQuantisedVerifierWorkers.DisabledDiagnosticsDoNotAllocate
+            --gtest_brief=1
+        LABELS "V2;Integration;ProductionTestPreflight;CPU;NativeQuantised;MTP;AllFormats;AMX;ByteExact;NoAllocation;Regression"
+        MPI_PROCS 1 NO_MODELS
+        ENVIRONMENT "LLAMINAR_ISA_LEVEL=avx512;LLAMINAR_CPU_AMX=1;LLAMINAR_PERF_STATS_JSON=1;LLAMINAR_PERF_STATS_FILTER=moe")
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CPU_NativeQuantisedDisabledDiagnostics_AMX)
+    add_v2_test(V2_Integration_CPU_NativeQuantisedMixedFormatFFN_AMX
+        COMMAND $<TARGET_FILE:v2_integration_cpu_native_quantised_verifier_workers>
+            --gtest_filter=CPUNativeQuantisedVerifierWorkers.MixedFormatExpertTransactionPreservesEveryProjection
+            --gtest_brief=1
+        LABELS "V2;Integration;ProductionTestPreflight;CPU;NativeQuantised;MTP;AllFormats;MixedFormats;AMX;ByteExact;NoAllocation;Regression"
+        MPI_PROCS 1 NO_MODELS
+        ENVIRONMENT "LLAMINAR_ISA_LEVEL=avx512;LLAMINAR_CPU_AMX=1;LLAMINAR_PERF_STATS_JSON=1;LLAMINAR_PERF_STATS_FILTER=moe")
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CPU_NativeQuantisedMixedFormatFFN_AMX)
+    add_v2_test(V2_Integration_CPU_NativeQuantisedIndexedGroupedDown_AMX
+        COMMAND $<TARGET_FILE:v2_integration_cpu_native_quantised_verifier_workers>
+            --gtest_filter=CPUNativeQuantisedVerifierWorkers.IndexedGroupedDownPublishesOnlyItsFinalRouteRows
+        LABELS "V2;Integration;ProductionTestPreflight;CPU;NativeQuantised;MoE;MTP;AllFormats;AMX;ByteExact;NoAllocation;Regression"
+        MPI_PROCS 1 NO_MODELS
+        ENVIRONMENT "LLAMINAR_ISA_LEVEL=avx512;LLAMINAR_CPU_AMX=1;LLAMINAR_PERF_STATS_JSON=1;LLAMINAR_PERF_STATS_FILTER=moe")
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CPU_NativeQuantisedIndexedGroupedDown_AMX)
+    add_v2_test(V2_Integration_CPUIQ2SFusedMoEOriginalEquation_AMX
+        COMMAND $<TARGET_FILE:v2_integration_cpu_native_quantised_verifier_workers>
+            --gtest_filter=CPUNativeQuantisedVerifierWorkers.IQ2SOriginalSourceEquationInFusedExpertTransaction
+        LABELS "V2;Integration;ProductionTestPreflight;CPU;AMX;MoE;IQ2_S;OriginalEquation;Regression"
+        MPI_PROCS 1 NO_MODELS
+        ENVIRONMENT "LLAMINAR_ISA_LEVEL=avx512;LLAMINAR_CPU_AMX=1")
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CPUIQ2SFusedMoEOriginalEquation_AMX)
+endif()
 
 # Same defining equation through real runtime-selected AVX expert workers.
 foreach(V2_IQ2S_FUSED_ISA IN LISTS V2_CPU_NATIVE_ISA_CELLS)
@@ -24082,6 +24166,17 @@ if(LLAMINAR_CPU_ISA_UPPER STREQUAL "AVX512")
     )
     list(APPEND V2_CPU_MOVABLE_FLOATING_EXPERT_PREFLIGHT_TESTS
         V2_Integration_CPU_MovableFloatingExpertAllFormats_AVX512)
+endif()
+if(LLAMINAR_CPU_ISA_UPPER STREQUAL "AMX")
+    add_v2_test(V2_Integration_CPU_NativeQuantised_GEMV_AMX
+        COMMAND $<TARGET_FILE:v2_integration_cpu_native_quantised_gemv> --gtest_brief=1
+            --gtest_filter=-CPUNativeQuantisedGemvTest.MTP_RealQwen36GDNOutputWeightsMatchSerialDecodeRows:CPUNativeQuantisedGemvTest.NativeQuantisedPrefillKPartAllFormatsRuntimeMMatchesSerialDecode
+        LABELS "V2;Integration;ProductionTestPreflight;CPU;GEMM;GEMV;NativeQuantised;AMX;AllFormats;ByteExact;Regression"
+        MPI_PROCS 1
+        NO_MODELS
+        TIMEOUT 120
+        ENVIRONMENT "LLAMINAR_ISA_LEVEL=avx512;LLAMINAR_CPU_AMX=1")
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CPU_NativeQuantised_GEMV_AMX)
 endif()
 # x86 shared-K prefill and verifier-route cases; their bodies are x86-only.
 if(V2_CPU_TARGET_X86)
@@ -26640,9 +26735,9 @@ if(HAVE_ROCM)
     # Outputs codebook-tagged candidate rows and best variant per shape for dispatch heuristic tuning.
     add_executable(v2_perf_native_quantised_sweep
         performance/kernels/rocm/Perf__NativeQuantised_Sweep.cpp
-        performance/kernels/native_quantised_dispatch/ROCmTrainerVerification.hip
     )
     target_link_libraries(v2_perf_native_quantised_sweep
+        v2_rocm_trainer_verification
         rocprofiler-sdk-roctx::rocprofiler-sdk-roctx
         llaminar2_core
         GTest::gtest
@@ -33744,6 +33839,14 @@ foreach(V2_GDN_READOUT_ISA IN LISTS V2_CPU_NATIVE_ISA_CELLS)
         ENVIRONMENT "LLAMINAR_ISA_LEVEL=${V2_GDN_READOUT_RUNTIME_ISA};OMP_NUM_THREADS=1")
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CPUFixedEpochGDN_${V2_GDN_READOUT_ISA})
 endforeach()
+if(LLAMINAR_CPU_ISA_UPPER STREQUAL "AMX")
+    add_v2_test(V2_Integration_CPUFixedEpochGDN_AMX
+        COMMAND $<TARGET_FILE:v2_test_cpu_fixed_epoch_gdn>
+        LABELS "V2;Integration;ProductionTestPreflight;CPU;AMX;DeviceFree;GDN;ByteExact;Regression"
+        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+        ENVIRONMENT "LLAMINAR_ISA_LEVEL=avx512;LLAMINAR_CPU_AMX=1;OMP_NUM_THREADS=1")
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CPUFixedEpochGDN_AMX)
+endif()
 add_executable(v2_test_gdn_kernels unit/execution/Test__GDNKernels.cpp)
 target_link_libraries(v2_test_gdn_kernels
     llaminar2_core
@@ -33780,21 +33883,21 @@ add_v2_test(V2_Unit_GDNPrefillDecodeEquivalence_CPU
     COMMAND $<TARGET_FILE:v2_test_gdn_kernels>
             --gtest_filter=Test__GDNKernels.CPUGatedDeltaNetLongPrefillMTotalityMatchesSerialDecodeByteExact
             --gtest_brief=1
-    LABELS "V2;Unit;ARM;CPU;GatedDeltaNet;Prefill;DecodeEquivalent;ByteExact;MTotality;FP32;Regression"
+    LABELS "V2;Unit;ARM;AMX;CPU;GatedDeltaNet;Prefill;DecodeEquivalent;ByteExact;MTotality;FP32;Regression"
     MPI_PROCS 1
 )
 add_v2_test(V2_Unit_GDNPrefillThreadTotality_CPU
     COMMAND $<TARGET_FILE:v2_test_gdn_kernels>
             --gtest_filter=Test__GDNKernels.CPUGatedDeltaNetPrefillIsByteExactAcrossPositiveThreadCounts
             --gtest_brief=1
-    LABELS "V2;Unit;ARM;CPU;GatedDeltaNet;Prefill;DecodeEquivalent;ByteExact;ThreadTotality;OpenMP;Regression"
+    LABELS "V2;Unit;ARM;AMX;CPU;GatedDeltaNet;Prefill;DecodeEquivalent;ByteExact;ThreadTotality;OpenMP;Regression"
     MPI_PROCS 1
 )
 add_v2_test(V2_Unit_GDNMergedQKVDecodeEquivalence_CPU
     COMMAND $<TARGET_FILE:v2_test_gdn_kernels>
             --gtest_filter=Test__GDNKernels.CPUMergedQKVOrdinaryPathMatchesSerialDecodeByteExact:Test__GDNKernels.Recurrence_CPUMergedQKVUsesMandatoryDirectKernel
             --gtest_brief=1
-    LABELS "V2;Unit;ARM;CPU;GatedDeltaNet;MergedQKV;Prefill;DecodeEquivalent;ByteExact;MTotality;TensorParallel;Regression"
+    LABELS "V2;Unit;ARM;AMX;CPU;GatedDeltaNet;MergedQKV;Prefill;DecodeEquivalent;ByteExact;MTotality;TensorParallel;Regression"
     MPI_PROCS 1
 )
 if(HAVE_ROCM)
@@ -33819,7 +33922,7 @@ add_v2_test(V2_Integration_CPU_GDNSubnormalHeadWorksharing
     COMMAND $<TARGET_FILE:v2_test_gdn_kernels>
             --gtest_filter=Test__GDNKernels.CPUGatedDeltaNetSubnormalHeadsRemainSerialRowByteExact
             --gtest_brief=1
-    LABELS "V2;Integration;ProductionTestPreflight;ARM;CPU;GatedDeltaNet;Prefill;MTP;ThreadTotality;ByteExact;Regression"
+    LABELS "V2;Integration;ProductionTestPreflight;ARM;AMX;CPU;GatedDeltaNet;Prefill;MTP;ThreadTotality;ByteExact;Regression"
     MPI_PROCS 1
     NO_MODELS
 )
@@ -40236,7 +40339,7 @@ target_link_libraries(v2_integration_q8_residual_correction_gdn_cpu PRIVATE
 add_v2_test(V2_Integration_Q8ResidualCorrectionGDNCPU
     COMMAND $<TARGET_FILE:v2_integration_q8_residual_correction_gdn_cpu>
         --gtest_filter=Q8ResidualCorrectionGDNCPU.ActualPreparedStageRetainsOriginalSourceAndLiveRows
-    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;GDN;Qwen4Exp;Kernels;ByteExact;Regression"
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;AMX;GDN;Qwen4Exp;Kernels;ByteExact;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 120
     ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1"
         "LLAMINAR_SKIP_CUDA_STARTUP=1" "LLAMINAR_SKIP_ROCM_STARTUP=1")
@@ -40244,7 +40347,7 @@ list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_Q8ResidualCorrecti
 add_v2_test(V2_Integration_Qwen4ExpCPUProjectionSmoke
     COMMAND $<TARGET_FILE:v2_integration_q8_residual_correction_gdn_cpu>
         --gtest_filter=Q8ResidualCorrectionGDNCPU.QFNSmallGroupedPrefillAndDecode
-    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;ARM;Qwen4Exp;FA;GDN;ByteExact"
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;ARM;AMX;Qwen4Exp;FA;GDN;ByteExact"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_Qwen4ExpCPUProjectionSmoke)
 # Append each alias before canonical inventory closure. Existing native target
@@ -41172,7 +41275,7 @@ endforeach()
 add_v2_test(V2_Integration_Q8ResidualCorrectionFACPU
     COMMAND $<TARGET_FILE:v2_integration_q8_residual_correction_gdn_cpu>
         --gtest_filter=Q8ResidualCorrectionGDNCPU.FAActualComposerRetainsOriginalSourceAndLiveRows
-    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;Qwen4Exp;FA;Kernels;ByteExact;Regression"
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;AMX;Qwen4Exp;FA;Kernels;ByteExact;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 120
     ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_Q8ResidualCorrectionFACPU)
@@ -41659,13 +41762,13 @@ target_sources(v2_integration_cpu_native_quantised_gemv PRIVATE
 add_v2_test(V2_Integration_CPU_GDNQKVTwoTermOriginalBundle
     COMMAND $<TARGET_FILE:v2_integration_cpu_native_quantised_gemv>
         --gtest_filter=GDNQKVBundle.CPUOriginalSourcesCompactBundle
-    LABELS "V2;Integration;ProductionTestPreflight;CPU;GDN;NativeQuantised;Q8_0;FP16RNE;ByteExact;Workspace;Regression"
+    LABELS "V2;Integration;ProductionTestPreflight;CPU;AMX;GDN;NativeQuantised;Q8_0;FP16RNE;ByteExact;Workspace;Regression"
     MPI_PROCS 1 NO_MODELS TIMEOUT 120
     ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1")
 add_v2_test(V2_Integration_GDNQKVTwoTermBindingContract
     COMMAND $<TARGET_FILE:v2_test_gdn_kernels>
         --gtest_filter=Test__GDNKernels.Projection_QKVTwoTermFourDistinctSourcesSmallCPU
-    LABELS "V2;Integration;ProductionTestPreflight;CPU;GDN;PreparedWeights;DeviceFree;ByteExact;Workspace;Regression"
+    LABELS "V2;Integration;ProductionTestPreflight;CPU;AMX;GDN;PreparedWeights;DeviceFree;ByteExact;Workspace;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
     ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1")
 if(HAVE_CUDA)
@@ -41692,7 +41795,7 @@ list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
 add_v2_test(V2_Integration_GDNQKVTwoTermMixedSourceContract
     COMMAND $<TARGET_FILE:v2_test_gdn_kernels>
         --gtest_filter=Test__GDNKernels.Projection_QKVTwoTermMixedNativeSourcesSmallCPU
-    LABELS "V2;Integration;ProductionTestPreflight;CPU;GDN;PreparedWeights;DeviceFree;Q4_0;Q8_0;FP16RNE;ByteExact;Workspace;Regression"
+    LABELS "V2;Integration;ProductionTestPreflight;CPU;AMX;GDN;PreparedWeights;DeviceFree;Q4_0;Q8_0;FP16RNE;ByteExact;Workspace;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
     ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1")
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS

@@ -3498,7 +3498,7 @@ namespace llaminar2
                     if constexpr (ISA == ISALevel::AVX512)
                     {
                         const int col_tiles = (N + 3) / 4;
-                        if (row_tiles >= 4 && row_tiles * col_tiles >= workers)
+                        if (row_tiles >= 1 && row_tiles * col_tiles >= workers)
                         {
 #pragma omp for collapse(2) schedule(static)
                             for (int row_tile = 0; row_tile < row_tiles; ++row_tile)

@@ -210,6 +210,36 @@ if(HAVE_CUDA AND HAVE_ROCM)
 endif()
 
 # =============================================================================
+# Ninja Build Parallelism & Dependency Optimization
+# =============================================================================
+# Enforce the native_build RAM pool for ALL Ninja builds (including CPU-only
+# AMX PR shards where HAVE_CUDA=OFF), otherwise Ninja launches processors+2
+# concurrent -O3 C++ compilers and OOM-kills 16 GiB hosted runners.
+# CMAKE_OPTIMIZE_DEPENDENCIES removes spurious order-only edges from test
+# object compilations to libllaminar2_core.so (preserving custom-target edges
+# like generated headers) so compile shards do not redundantly build core.
+set(LLAMINAR_NVCC_THREADS 0)
+if(CMAKE_GENERATOR MATCHES "Ninja")
+    if(NOT HAVE_CUDA)
+    set(CMAKE_OPTIMIZE_DEPENDENCIES ON)
+endif()
+    include(ProcessorCount)
+    include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/CUDABuildParallelism.cmake")
+    ProcessorCount(_build_processors)
+    cmake_host_system_information(RESULT _build_memory_mib QUERY TOTAL_PHYSICAL_MEMORY)
+    if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND EXISTS "/sys/fs/cgroup/memory.max")
+        file(STRINGS "/sys/fs/cgroup/memory.max" _cgroup_memory_bytes LIMIT_COUNT 1)
+        if(_cgroup_memory_bytes MATCHES "^[0-9]+$")
+            math(EXPR _cgroup_memory_mib "${_cgroup_memory_bytes} / 1048576")
+            if(_cgroup_memory_mib LESS _build_memory_mib)
+                set(_build_memory_mib "${_cgroup_memory_mib}")
+            endif()
+        endif()
+    endif()
+    llaminar_configure_cuda_ninja_pools("${_build_memory_mib}" "${_build_processors}")
+endif()
+
+# =============================================================================
 # CUDA Backend Configuration
 # =============================================================================
 if(HAVE_CUDA)
@@ -286,24 +316,6 @@ if(HAVE_CUDA)
             "-DCMAKE_CUDA_ARCHITECTURES=86.")
     endif()
     message(STATUS "V2: CUDA architectures: ${CMAKE_CUDA_ARCHITECTURES}")
-    
-    set(LLAMINAR_NVCC_THREADS 0)
-    if(CMAKE_GENERATOR MATCHES "Ninja")
-        include(ProcessorCount)
-        include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/CUDABuildParallelism.cmake")
-        ProcessorCount(_build_processors)
-        cmake_host_system_information(RESULT _build_memory_mib QUERY TOTAL_PHYSICAL_MEMORY)
-        if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND EXISTS "/sys/fs/cgroup/memory.max")
-            file(STRINGS "/sys/fs/cgroup/memory.max" _cgroup_memory_bytes LIMIT_COUNT 1)
-            if(_cgroup_memory_bytes MATCHES "^[0-9]+$")
-                math(EXPR _cgroup_memory_mib "${_cgroup_memory_bytes} / 1048576")
-                if(_cgroup_memory_mib LESS _build_memory_mib)
-                    set(_build_memory_mib "${_cgroup_memory_mib}")
-                endif()
-            endif()
-        endif()
-        llaminar_configure_cuda_ninja_pools("${_build_memory_mib}" "${_build_processors}")
-    endif()
     set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -t ${LLAMINAR_NVCC_THREADS}")
     
     # CUDA optimization flags for Release builds
@@ -1771,6 +1783,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.cpp
     kernels/cpu/gemm/CPUNativeQuantisedStandaloneMoE.cpp
     kernels/cpu/gemm/CPUNativeQuantisedGroupedMoE.cpp
+    kernels/cpu/gemm/CPUNativeQuantisedCodebookPanelsAMX.cpp
     backends/InventoryPrinter.cpp
     backends/PCIeEnumeration.cpp
     backends/BackendManager.cpp
