@@ -2530,13 +2530,12 @@ target_link_libraries(v2_unit_cpu_routed_expert_storage_cache
 )
 add_v2_test(V2_Unit_CpuRoutedExpertStorageCache
     COMMAND $<TARGET_FILE:v2_unit_cpu_routed_expert_storage_cache>
-    LABELS "V2;Unit;Integration;ProductionTestPreflight;AMX;CPU;MoE;DeepSeekV4;Replay;Regression"
+    LABELS "V2;Unit;AMX;CPU;DeviceFree;MoE;DeepSeekV4;Replay;Regression"
     MPI_PROCS 1
     NO_MODELS
     NO_MPI
-    TIMEOUT 180
+    TIMEOUT 60
 )
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Unit_CpuRoutedExpertStorageCache)
 
 # Test: MoE Expert Overlay Runtime Plan - resolved domain roles and rank plans
 add_executable(v2_unit_moe_expert_overlay_runtime_plan
