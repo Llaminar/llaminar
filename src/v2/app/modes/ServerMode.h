@@ -67,9 +67,11 @@ namespace llaminar2
      * such as OpenWebUI from needing a special health-only integration.
      *
      * @param model_name Stable identifier advertised by the loaded server.
+     * @param aliases Optional explicit model-id aliases advertised instead of @p model_name.
      * @return JSON body for `GET /v1/models`.
      */
-    std::string openAIModelListResponse(const std::string &model_name);
+    std::string openAIModelListResponse(const std::string &model_name,
+                                        const std::vector<std::string> &aliases = {});
 
     /**
      * @brief Register immutable OpenAI-compatible model discovery on a server.
@@ -80,9 +82,11 @@ namespace llaminar2
      *
      * @param server HTTP server that owns the route.
      * @param model_name Stable identifier for the already-admitted model.
+     * @param aliases Optional explicit model-id aliases advertised on `GET /v1/models`.
      */
     void registerOpenAIModelDiscoveryEndpoint(httplib::Server &server,
-                                              std::string model_name);
+                                              std::string model_name,
+                                              std::vector<std::string> aliases = {});
 
     /** @brief Produces the "inference_queue" section of /stats without visiting the runner. */
     using InferenceQueueStatsSource = std::function<nlohmann::json()>;

@@ -73,34 +73,41 @@ using json = nlohmann::json;
 
 namespace llaminar2
 {
-    std::string openAIModelListResponse(const std::string &model_name)
+    std::string openAIModelListResponse(const std::string &model_name,
+                                        const std::vector<std::string> &aliases)
     {
         /*
          * This endpoint names the already-admitted model only.  It must not
          * scan directories, load a second GGUF, or touch runner state: HTTP
          * model discovery is intentionally independent of the live graph.
          */
-        return json{{"object", "list"},
-                    {"data", json::array({{
-                         {"id", model_name},
-                         {"object", "model"},
-                         {"created", 0},
-                         {"owned_by", "llaminar"},
-                     }})}}
-            .dump();
+        json data = json::array();
+        const auto append = [&data](const std::string &id) {
+            data.push_back({{"id", id},
+                            {"object", "model"},
+                            {"created", 0},
+                            {"owned_by", "llaminar"}});
+        };
+        if (aliases.empty())
+            append(model_name);
+        else
+            for (const auto &alias : aliases)
+                if (!alias.empty())
+                    append(alias);
+        return json{{"object", "list"}, {"data", std::move(data)}}.dump();
     }
 
     void registerOpenAIModelDiscoveryEndpoint(httplib::Server &server,
-                                              std::string model_name)
+                                              std::string model_name,
+                                              std::vector<std::string> aliases)
     {
         // The route owns its copy: config/runner setup may leave scope before
         // the HTTP event loop stops, while discovery must remain immutable.
-        server.Get("/v1/models", [model_name = std::move(model_name)](
+        server.Get("/v1/models", [body = openAIModelListResponse(model_name, aliases)](
                                      const httplib::Request &,
                                      httplib::Response &res)
                    {
-                       res.set_content(openAIModelListResponse(model_name),
-                                       "application/json");
+                       res.set_content(body, "application/json");
                    });
     }
 
@@ -952,8 +959,24 @@ namespace llaminar2
     #endif
 
             svr.set_pre_routing_handler(
-                [&request_log_state](const httplib::Request &req, httplib::Response &) {
+                [&request_log_state, api_key = config.api_key](const httplib::Request &req, httplib::Response &res) {
                     request_log_state.start(req);
+                    if (!api_key.empty() && req.method != "OPTIONS" && req.path.rfind("/v1/", 0) == 0)
+                    {
+                        const std::string expected = "Bearer " + api_key;
+                        const auto auth = req.get_header_value("Authorization");
+                        unsigned char diff = auth.size() == expected.size() ? 0u : 1u;
+                        for (std::size_t i = 0; i < expected.size() && i < auth.size(); ++i)
+                            diff |= static_cast<unsigned char>(auth[i] ^ expected[i]);
+                        if (diff != 0u)
+                        {
+                            res.status = 401;
+                            res.set_content(
+                                R"({"error":{"message":"Unauthorized","type":"invalid_request_error","code":"invalid_api_key"}})",
+                                "application/json");
+                            return httplib::Server::HandlerResponse::Handled;
+                        }
+                    }
                     return httplib::Server::HandlerResponse::Unhandled;
                 });
 
@@ -973,7 +996,7 @@ namespace llaminar2
             // OpenAI clients commonly discover a server's usable model before
             // presenting it in their UI.  The response is immutable for this
             // server lifetime because its model was admitted before bind(2).
-            registerOpenAIModelDiscoveryEndpoint(svr, model_name);
+            registerOpenAIModelDiscoveryEndpoint(svr, model_name, config.served_model_names);
             HttpProcessStatsOptions process_options;
             process_options.filesystems.push_back(std::filesystem::absolute(config.model_path).parent_path());
             if (runner->executionPlan().runtime.prefix_cache.enabled &&

@@ -469,8 +469,10 @@ namespace llaminar2
         bool local_requests = false;          ///< The command runs requests in a serving session without HTTP (oneshot, chat, benchmark).
         /** @return Whether requests run in a serving session. */
         bool servesRequests() const noexcept { return serve_mode || local_requests; }
-        int serve_port = 8080;                ///< Server port (--port)
-        std::string serve_host = "127.0.0.1"; ///< Server bind address (--host)
+        int serve_port = 8080;                        ///< Server port (--port)
+        std::string serve_host = "127.0.0.1";         ///< Server bind address (--host)
+        std::vector<std::string> served_model_names;  ///< Optional model aliases advertised on GET /v1/models (--served-model-name)
+        std::string api_key;                          ///< Optional Bearer token required on /v1/* routes (--api-key)
 
         // =========================================================================
         // Fused Attention Configuration

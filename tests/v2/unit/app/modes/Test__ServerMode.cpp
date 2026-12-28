@@ -204,6 +204,9 @@ TEST(Test__ServerMode, OpenAIModelListResponse_AdvertisesLoadedModel)
     EXPECT_EQ(
         openAIModelListResponse("Qwen3.5-122B-A10B-UD-Q8_K_XL"),
         R"({"data":[{"created":0,"id":"Qwen3.5-122B-A10B-UD-Q8_K_XL","object":"model","owned_by":"llaminar"}],"object":"list"})");
+    EXPECT_EQ(
+        openAIModelListResponse("DeepSeek-V4-00001", {"DeepSeek-V4-Flash", "DeepSeek-V4-Flash-Vision-Exp"}),
+        R"({"data":[{"created":0,"id":"DeepSeek-V4-Flash","object":"model","owned_by":"llaminar"},{"created":0,"id":"DeepSeek-V4-Flash-Vision-Exp","object":"model","owned_by":"llaminar"}],"object":"list"})");
 }
 
 /**

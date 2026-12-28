@@ -1796,6 +1796,26 @@ namespace llaminar2
             .description = "Server bind address (default: 127.0.0.1)",
             .setter = setters::assignString(&OrchestrationConfig::serve_host),
         });
+        spec.add({
+            .long_name = "--served-model-name",
+            .category = "Server Configuration",
+            .value_label = "<name>",
+            .description = "Model id alias returned by GET /v1/models (repeatable)",
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &c, const std::string &v)
+                {
+                    if (v.empty())
+                        throw std::invalid_argument("--served-model-name requires a non-empty value");
+                    c.served_model_names.push_back(v);
+                }),
+        });
+        spec.add({
+            .long_name = "--api-key",
+            .category = "Server Configuration",
+            .value_label = "<key>",
+            .description = "Require Authorization: Bearer <key> on /v1/* endpoints",
+            .setter = setters::assignString(&OrchestrationConfig::api_key),
+        });
 
         // --- Fused Attention -------------------------------------------------
         spec.add({
